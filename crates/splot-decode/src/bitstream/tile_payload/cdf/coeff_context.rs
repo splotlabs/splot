@@ -22,7 +22,8 @@ pub(crate) const HF_2D_CONTEXT_OFFSET: [usize; 3] = [0, 5, 10];
 
 /// Every neighbour offset `[row, col]` the `coeff_base` and `coeff_br`
 /// contexts of class index `tx_class` read.
-pub(crate) fn context_offsets(tx_class: usize) -> [[usize; 2]; SIG_REF_DIFF_OFFSET_NUM] {
+#[inline]
+pub fn context_offsets(tx_class: usize) -> [[usize; 2]; SIG_REF_DIFF_OFFSET_NUM] {
     SIG_OFFSETS[tx_class_idx(tx_class)].map(|[r, c]| [r as usize, c as usize])
 }
 
@@ -57,7 +58,8 @@ fn level_near(
     u32::from(level[(base & LEVEL_INDEX_MASK) + (offset & LEVEL_INDEX_MASK)]).min(limit)
 }
 
-pub(crate) const fn coeff_base_eob_ctx(c: usize, bwl: u32, height: usize) -> usize {
+#[inline]
+pub const fn coeff_base_eob_ctx(c: usize, bwl: u32, height: usize) -> usize {
     let num_coeffs = match height.checked_shl(bwl) {
         Some(v) => v,
         None => usize::MAX,
@@ -73,7 +75,8 @@ pub(crate) const fn coeff_base_eob_ctx(c: usize, bwl: u32, height: usize) -> usi
     }
 }
 
-pub(crate) const fn coeff_base_bob_ctx(bob: usize, seg_eob: usize) -> usize {
+#[inline]
+pub const fn coeff_base_bob_ctx(bob: usize, seg_eob: usize) -> usize {
     if bob <= seg_eob >> 3 {
         0
     } else if bob <= seg_eob >> 2 {
@@ -84,13 +87,13 @@ pub(crate) const fn coeff_base_bob_ctx(bob: usize, seg_eob: usize) -> usize {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CoeffBrContext {
-    pub(crate) row: usize,
-    pub(crate) col: usize,
-    pub(crate) stride: usize,
-    pub(crate) plane: usize,
-    pub(crate) is_lf: bool,
-    pub(crate) tx_class: usize,
+pub struct CoeffBrContext {
+    pub row: usize,
+    pub col: usize,
+    pub stride: usize,
+    pub plane: usize,
+    pub is_lf: bool,
+    pub tx_class: usize,
 }
 
 impl CoeffBrContext {
@@ -99,7 +102,7 @@ impl CoeffBrContext {
         reason = "measured: plain inline leaves two out-of-line calls in the level loop"
     )]
     #[inline(always)]
-    pub(crate) fn ctx(self, level: &LevelGrid) -> usize {
+    pub fn ctx(self, level: &LevelGrid) -> usize {
         let is_dc = self.row == 0 && self.col == 0;
         let class_idx = tx_class_idx(self.tx_class);
         let mag = match class_idx {
@@ -156,18 +159,18 @@ fn idtx_neighbour_mag(level: &[u8], row: usize, col: usize, stride: usize, clamp
 }
 
 #[inline]
-pub(crate) fn coeff_base_idtx_ctx(level: &[u8], row: usize, col: usize, stride: usize) -> usize {
+pub fn coeff_base_idtx_ctx(level: &[u8], row: usize, col: usize, stride: usize) -> usize {
     idtx_neighbour_mag(level, row, col, stride, 3) as usize
 }
 
 #[inline]
-pub(crate) fn coeff_br_idtx_ctx(level: &[u8], row: usize, col: usize, stride: usize) -> usize {
+pub fn coeff_br_idtx_ctx(level: &[u8], row: usize, col: usize, stride: usize) -> usize {
     let mag = idtx_neighbour_mag(level, row, col, stride, MAX_BASE_BR_RANGE - 1);
     mag.min(6) as usize
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CoeffBaseSelection {
+pub enum CoeffBaseSelection {
     Ph { ctx: usize },
     LfUv { ctx: usize },
     Uv { ctx: usize },
@@ -176,15 +179,15 @@ pub(crate) enum CoeffBaseSelection {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CoeffBaseContext {
-    pub(crate) row: usize,
-    pub(crate) col: usize,
-    pub(crate) stride: usize,
-    pub(crate) plane: usize,
-    pub(crate) is_lf: bool,
-    pub(crate) is_hidden: bool,
-    pub(crate) c: usize,
-    pub(crate) tx_class: usize,
+pub struct CoeffBaseContext {
+    pub row: usize,
+    pub col: usize,
+    pub stride: usize,
+    pub plane: usize,
+    pub is_lf: bool,
+    pub is_hidden: bool,
+    pub c: usize,
+    pub tx_class: usize,
 }
 
 impl CoeffBaseContext {
@@ -193,7 +196,7 @@ impl CoeffBaseContext {
         reason = "the coefficient loop calls this per coefficient; keep it inlined beside the encoder facade"
     )]
     #[inline(always)]
-    pub(crate) fn select(&self, level: &LevelGrid) -> CoeffBaseSelection {
+    pub fn select(&self, level: &LevelGrid) -> CoeffBaseSelection {
         let class_idx = tx_class_idx(self.tx_class);
         let mag = match class_idx {
             1 => self.neighbour_mag::<1>(level),
@@ -323,7 +326,7 @@ fn dc_sign_votes(line: &[u8], start: usize, len: usize) -> i32 {
 }
 
 #[inline]
-pub(crate) const fn idtx_sign_ctx(
+pub const fn idtx_sign_ctx(
     quant_sign: &[i8],
     level: &[u8],
     row: usize,

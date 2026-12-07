@@ -4,8 +4,9 @@
 //! Frame-level TIP choices: `tip_global_wtd_index` (§ 5.18.2) and per-frame
 //! `allow_tip_hole_fill` (§ 5.18.2, § 7.10.3).
 
-use splot_core::headers::frame::{FrameFilterParams, FrameHeaderCore};
-use splot_decode::encoder_syntax::{IntraTileSyntax, Partition, PartitionNode, tile_count};
+use crate::encoder_syntax::{IntraTileSyntax, Partition, PartitionNode, tile_count};
+use crate::headers::FrameFilterParams;
+use splot_core::headers::frame::FrameHeaderCore;
 
 use crate::error::Result;
 use crate::frame::SourceFrame;

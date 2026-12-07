@@ -5,13 +5,13 @@
 //! coefficient subset, rounded, clipped and refined on the predicted squared
 //! error, priced with the exact bank bits.
 
+use crate::encoder_syntax::{pc_wiener_filter_set_index, pc_wiener_subclass_table};
 use splot_core::headers::frame::{
     CoreSeqRestorationView, CoreSeqView, WienerNsCoeffs, WienerNsFrameFilterBank,
     WienerNsFrameFilterClass, wiener_ns_coeff_range, wiener_ns_tap_present,
     write_frame_wiener_ns_filter,
 };
 use splot_core::write::BitWriter;
-use splot_decode::encoder_syntax::{pc_wiener_filter_set_index, pc_wiener_subclass_table};
 
 use super::super::ccso::rd;
 use super::super::{Search, coding};

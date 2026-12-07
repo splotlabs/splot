@@ -3,10 +3,7 @@
 
 //! Unit tests for the bounded IntrABC syntax handoff ([`super`]).
 
-use splot_core::headers::frame::{
-    FrameSize, InterControl, IntrabcParams, MvPrecision, TxMode, build_minimal_intra_clk_core,
-    build_minimal_intra_sequence_header,
-};
+use splot_core::headers::frame::{FrameSize, InterControl, IntrabcParams, MvPrecision, TxMode};
 use splot_core::headers::sequence::DrlReorder;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::{CdfUpdateMode, Symbol, SymbolDecoder, SymbolDecoderConfig};
@@ -119,8 +116,7 @@ fn ordinary_neighbour() -> IntrabcBlockPrelude {
 }
 
 fn selectable_fixture() -> (SequenceHeader, FrameHeaderCore) {
-    let mut sequence = build_minimal_intra_sequence_header().unwrap();
-    let (mut core, _) = build_minimal_intra_clk_core().unwrap();
+    let (mut sequence, mut core) = crate::test_support::minimal_intra_sequence_and_core();
     sequence
         .inter
         .as_mut()

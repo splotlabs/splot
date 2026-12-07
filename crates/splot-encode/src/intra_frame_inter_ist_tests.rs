@@ -7,8 +7,8 @@
 use super::large_inter::{in_first_inter_frame, preset6};
 use super::mvpred::top_left;
 use super::*;
+use crate::encoder_syntax::{IntraModes, Ist};
 use crate::preset::PresetParams;
-use splot_decode::encoder_syntax::{IntraModes, Ist};
 
 /// Preset 6 with `inter_ist` and `inter_ddt`.
 fn with_tools(inter_ist: bool, inter_ddt: bool) -> &'static PresetParams {

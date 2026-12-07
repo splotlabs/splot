@@ -35,10 +35,10 @@ mod compound_mask;
 mod optflow;
 mod refinemv;
 use blend::{blend_compound_average, clip_samples_into};
+pub use optflow::RefinedUnits;
 use optflow::{CompoundMotionGrid, MotionCell};
 pub(crate) use optflow::{
-    RefinedUnits, TipUnits, predict_refined_block, predict_tip_units, refine_block_units,
-    refine_tip_units,
+    TipUnits, predict_refined_block, predict_tip_units, refine_block_units, refine_tip_units,
 };
 use refinemv::TipSearchScratch;
 
@@ -51,7 +51,7 @@ pub(crate) const fn mc_planes(pixel_format: PixelFormat) -> [(PlaneId, u32, u32)
         (PlaneId::V, sub_x, sub_y),
     ]
 }
-pub(crate) const CWP_EQUAL: i16 = 8;
+pub const CWP_EQUAL: i16 = 8;
 
 /// The warp samples clipped to `0..=max_sample`; `N` is 16 or 64.
 fn clip_and_pack_warp_samples<T: ReconSample, const N: usize>(
@@ -69,7 +69,7 @@ pub(super) const fn optflow_unit_size(luma_w: usize, luma_h: usize) -> usize {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct McBlockRect {
+pub struct McBlockRect {
     pub(crate) luma_x: usize,
     pub(crate) luma_y: usize,
     pub(crate) luma_w: usize,
@@ -81,7 +81,7 @@ pub(crate) struct McBlockRect {
 }
 
 impl McBlockRect {
-    pub(crate) const fn from_luma_rect(
+    pub const fn from_luma_rect(
         luma_x: usize,
         luma_y: usize,
         luma_w: usize,
@@ -134,7 +134,7 @@ const fn ceil_shift(value: usize, shift: u32) -> usize {
     (value >> shift) + (value & ((1 << shift) - 1) != 0) as usize
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CompoundBlend {
+pub enum CompoundBlend {
     Average {
         implicit_mask: bool,
         cwp_weight: i16,
@@ -149,14 +149,15 @@ pub(crate) enum CompoundBlend {
 }
 
 impl CompoundBlend {
-    pub(crate) const fn average_with_implicit_mask(implicit_mask: bool) -> Self {
+    pub const fn average_with_implicit_mask(implicit_mask: bool) -> Self {
         Self::Average {
             implicit_mask,
             cwp_weight: CWP_EQUAL,
         }
     }
 
-    pub(crate) const fn average_with_cwp_weight(self, cwp_weight: i16) -> Self {
+    #[must_use]
+    pub const fn average_with_cwp_weight(self, cwp_weight: i16) -> Self {
         match self {
             Self::Average { implicit_mask, .. } => Self::Average {
                 implicit_mask,
@@ -720,6 +721,23 @@ fn predict_plane<T: ReconSample>(
         subpel_predict_block_into_with(backend, &view, &params, output)?;
     }
     Ok(sink.write_rect_with(backend, plane, target, &staged, params.w)?)
+}
+
+#[expect(clippy::too_many_arguments)]
+pub fn plane_prediction_u16(
+    info: DecodedFrameInfo,
+    reference: ReferenceSamples<'_, u16>,
+    plane: PlaneId,
+    rect: McBlockRect,
+    mv: MotionVector,
+    interp: InterpolationFilter,
+    sub_x: u32,
+    sub_y: u32,
+    offset: ByteOffset,
+) -> Result<(ReferencePlaneView<'_, u16>, PlaneRect, SubpelPredictParams)> {
+    plane_prediction(
+        info, reference, plane, rect, mv, interp, sub_x, sub_y, offset,
+    )
 }
 
 #[expect(clippy::too_many_arguments)]

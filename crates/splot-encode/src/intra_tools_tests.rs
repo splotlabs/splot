@@ -95,7 +95,7 @@ fn mrl_preset() -> &'static PresetParams {
 
 /// Preset 9 with every IST set.
 fn ist_preset() -> &'static PresetParams {
-    preset_with(|p| p.ist_sets = splot_decode::encoder_syntax::IST_SETS)
+    preset_with(|p| p.ist_sets = crate::encoder_syntax::IST_SETS)
 }
 
 /// Streams of `on` in every chroma format and both bit depths decode to the
@@ -947,9 +947,7 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let bv_search = crate::intrabc::BvSearch::new(luma, stride, (width, height));
     residual.intrabc = Some(&bv_search);
     for _ in 0..6 {
-        let tree = PartitionTree::Leaf(LeafChoice::largest(
-            splot_decode::encoder_syntax::IntraModes::DC,
-        ));
+        let tree = PartitionTree::Leaf(LeafChoice::largest(crate::encoder_syntax::IntraModes::DC));
         writer
             .write_superblock(
                 &SuperblockDecision {
@@ -969,25 +967,24 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let refs = syntax.intrabc_ref_bvs(&leaf).unwrap();
     assert_eq!(refs.len(), 4);
     let vectors = syntax.intrabc_vectors(&leaf).unwrap();
-    let adapting_rate = |syntax: &mut splot_decode::encoder_syntax::IntraTileSyntax,
-                         bv: MotionVector,
-                         drl: usize| {
-        let snap = syntax.snapshot(node).unwrap();
-        let mut sink = crate::rd::coeff_rate::RateSink::adapting();
-        syntax
-            .write_intrabc_modes(
-                &leaf,
-                splot_decode::encoder_syntax::IntrabcModes {
-                    bv,
-                    drl,
-                    morph: false,
-                },
-                &mut sink,
-            )
-            .unwrap();
-        syntax.restore(&snap).unwrap();
-        sink.bits
-    };
+    let adapting_rate =
+        |syntax: &mut crate::encoder_syntax::IntraTileSyntax, bv: MotionVector, drl: usize| {
+            let snap = syntax.snapshot(node).unwrap();
+            let mut sink = crate::rd::coeff_rate::RateSink::adapting();
+            syntax
+                .write_intrabc_modes(
+                    &leaf,
+                    crate::encoder_syntax::IntrabcModes {
+                        bv,
+                        drl,
+                        morph: false,
+                    },
+                    &mut sink,
+                )
+                .unwrap();
+            syntax.restore(&snap).unwrap();
+            sink.bits
+        };
     let far = (2..refs.len())
         .find(|&i| refs[i] != refs[0] && refs[i] != refs[1])
         .expect("expected a distinct far BVP reference");
@@ -1364,7 +1361,7 @@ fn search_picks_cctx_pairs_and_mhccp_leaves() {
         choice.inter.is_none()
             && matches!(
                 choice.modes.uv_mode,
-                splot_decode::encoder_syntax::ChromaMode::Mhccp { .. }
+                crate::encoder_syntax::ChromaMode::Mhccp { .. }
             )
     };
     let leaves: usize = trees.iter().map(|tree| leaves(tree, mhccp)).sum();
@@ -1404,7 +1401,7 @@ fn wave_frame(config: &Config) -> SourceFrame {
 fn search_picks_ist_blocks() {
     let config = config(64, 64, BitDepth::Eight, 9, 90);
     let shared = preset_with(|p| {
-        (p.ist_sets, p.sdp) = (splot_decode::encoder_syntax::IST_SETS, false);
+        (p.ist_sets, p.sdp) = (crate::encoder_syntax::IST_SETS, false);
         p.partition_early_exit = crate::preset::Levels::all(false);
     });
     let coder = IntraFrameCoder::with_preset(&config, shared).unwrap();

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Configuration, errors and parity summary of the ordinary non-FSC
-//! coefficient base/level pass (see [`super::transform_block`]).
+//! coefficient base/level pass (see `super::transform_block`).
 //!
 //! Feature tracking: `DECODE-COEFF-BASE-DERIVED-LEVEL-PASS`.
 
@@ -17,7 +17,7 @@ const PHTHRESH: usize = 4;
 /// value: bits 0-2 `tcqState`, bit 3 the `sumAbs1` parity, bits 4-7 the
 /// nonzero count capped below `is_hidden`'s threshold decision.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct CoeffBaseFirstPassSummary {
+pub struct CoeffBaseFirstPassSummary {
     packed: u32,
 }
 
@@ -28,12 +28,12 @@ const SUMMARY_COUNT_MASK: u32 = 0b1111;
 
 impl CoeffBaseFirstPassSummary {
     #[must_use]
-    pub(crate) const fn sum_abs1(self) -> u32 {
+    pub const fn sum_abs1(self) -> u32 {
         (self.packed >> SUMMARY_PARITY_SHIFT) & 1
     }
 
     #[must_use]
-    pub(crate) const fn is_hidden(self) -> bool {
+    pub const fn is_hidden(self) -> bool {
         ((self.packed >> SUMMARY_COUNT_SHIFT) & SUMMARY_COUNT_MASK) >= PHTHRESH as u32
     }
 
@@ -43,7 +43,7 @@ impl CoeffBaseFirstPassSummary {
 
     #[expect(clippy::inline_always, reason = "measured: per-coefficient update")]
     #[inline(always)]
-    pub(crate) fn update_after_level<const TCQ: bool, const PH: bool>(
+    pub fn update_after_level<const TCQ: bool, const PH: bool>(
         &mut self,
         scan_index: usize,
         level: u32,
@@ -67,7 +67,7 @@ impl CoeffBaseFirstPassSummary {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CoeffBaseDerivedLevelPassError {
+pub enum CoeffBaseDerivedLevelPassError {
     #[error("coefficient quant length {quant_len} exceeds the block's {coeff_count} coefficients")]
     QuantLenExceedsBlock {
         quant_len: usize,
@@ -84,7 +84,8 @@ pub(crate) enum CoeffBaseDerivedLevelPassError {
 }
 
 /// The `tx_class` index of the context tables (2D, horizontal, vertical).
-pub(crate) const fn tx_class_index(tx_class: TransformClass) -> usize {
+#[inline]
+pub const fn tx_class_index(tx_class: TransformClass) -> usize {
     match tx_class {
         TransformClass::TwoD => 0,
         TransformClass::Horizontal => 1,

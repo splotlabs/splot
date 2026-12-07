@@ -315,7 +315,7 @@ fn lr_unit_ranges(
 
 /// The restoration units `read_lr` codes at superblock root `call`, in syntax
 /// order, as `(plane, unit_row, unit_col, tool)` (§ 5.20.10.4).
-pub(crate) fn superblock_lr_units(
+pub fn superblock_lr_units(
     frame: TilePartitionFrameFacts,
     call: TilePartitionCall,
     tile_bounds: TilePartitionBounds,
@@ -349,7 +349,7 @@ type LrUnitSlot = (usize, usize, usize, TilePartitionLoopRestorationPlaneTool);
 
 /// The source blocks the walk records for an active `RESTORE_PC_WIENER` unit.
 #[inline]
-pub(crate) fn pc_wiener_unit_source_blocks(
+pub fn pc_wiener_unit_source_blocks(
     frame: TilePartitionFrameFacts,
     tile_bounds: TilePartitionBounds,
     plane: usize,

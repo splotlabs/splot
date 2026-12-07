@@ -10,7 +10,7 @@ use crate::tile::block_context::{BlockRect, FrameTileCtx, TxShape};
 
 mod chroma_pair;
 mod palette;
-pub(crate) use palette::palette_color_index_context;
+pub use palette::palette_color_index_context;
 mod plan;
 mod plane_execution;
 mod reconstruct_dispatch;
@@ -22,7 +22,7 @@ use crate::bitstream::tile_payload::{
 };
 #[cfg(test)]
 use plan::MAX_RESIDUAL_PLANES;
-pub(crate) use plan::ResidualPlanInput;
+pub use plan::ResidualPlanInput;
 #[cfg(test)]
 use plane_execution::{
     CctxRole, ParsedResidualPlane, ParsedResidualPlaneKind, ParsedTransformUnit,
@@ -43,13 +43,13 @@ const DCT_DCT: usize = 0;
 const IDTX: usize = 9;
 
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct GeneralIntraResidualPlan {
+pub struct GeneralIntraResidualPlan {
     planes: Vec<ResidualPlanePlan>,
     frame: FrameTileCtx,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RectLumaPlan {
+pub enum RectLumaPlan {
     Palette {
         palette: LumaPalette,
         use_tcq: bool,
@@ -118,7 +118,7 @@ pub(crate) enum RectLumaPlan {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RectChromaPlan {
+pub enum RectChromaPlan {
     Mode(SupportedChromaMode, Option<DpcmDirection>),
     Directional {
         mode: SupportedChromaMode,
@@ -133,7 +133,7 @@ pub(crate) enum RectChromaPlan {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-pub(crate) enum ResidualPlanError {
+pub enum ResidualPlanError {
     #[error("residual plan geometry is inconsistent with the AV2 block-size domain")]
     InvalidGeometry,
     #[error("failed to allocate general-intra residual plan storage for the {plane:?} plane")]
@@ -183,17 +183,16 @@ enum ResidualReconstructionPlan {
 }
 
 /// Deblock metadata recorder for residual reconstruction.
-pub(crate) struct DeblockRecorder<'a> {
-    pub(crate) needs: crate::filters::wienerns_lr::FilterRecordNeeds,
-    pub(crate) blocks: &'a mut Vec<crate::filters::deblock::DeblockBlock>,
-    pub(crate) chroma_blocks: &'a mut crate::filters::deblock::ChromaDeblockRecords,
-    pub(crate) tx_skip_records:
-        &'a mut Vec<crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord>,
-    pub(crate) block_r: usize,
-    pub(crate) block_c: usize,
-    pub(crate) chroma_subsampling: (u32, u32),
-    pub(crate) qindex: u16,
-    pub(crate) lossless: bool,
+pub struct DeblockRecorder<'a> {
+    pub needs: crate::filters::wienerns_lr::FilterRecordNeeds,
+    pub blocks: &'a mut Vec<crate::filters::deblock::DeblockBlock>,
+    pub chroma_blocks: &'a mut crate::filters::deblock::ChromaDeblockRecords,
+    pub tx_skip_records: &'a mut Vec<crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord>,
+    pub block_r: usize,
+    pub block_c: usize,
+    pub chroma_subsampling: (u32, u32),
+    pub qindex: u16,
+    pub lossless: bool,
 }
 
 impl DeblockRecorder<'_> {
@@ -201,13 +200,7 @@ impl DeblockRecorder<'_> {
     /// unit, as V's has the same geometry ([`ChromaDeblockRecords`]).
     ///
     /// [`ChromaDeblockRecords`]: crate::filters::deblock::ChromaDeblockRecords
-    pub(crate) fn record_chroma_unit(
-        &mut self,
-        plane_id: PlaneId,
-        x: usize,
-        y: usize,
-        tx_size: usize,
-    ) {
+    pub fn record_chroma_unit(&mut self, plane_id: PlaneId, x: usize, y: usize, tx_size: usize) {
         if !self.needs.deblock || plane_id != PlaneId::U {
             return;
         }
@@ -224,7 +217,7 @@ impl DeblockRecorder<'_> {
         }
     }
 
-    pub(crate) fn record_luma_unit(
+    pub fn record_luma_unit(
         &mut self,
         r: usize,
         c: usize,

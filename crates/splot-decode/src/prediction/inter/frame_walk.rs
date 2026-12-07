@@ -40,7 +40,7 @@ pub(super) struct InterWalkPrologue<'payload> {
 
 /// Validated geometry shared by every stage of one frame decode.
 #[derive(Clone, Copy)]
-pub(crate) struct FrameDecodeGeometry {
+pub struct FrameDecodeGeometry {
     frame_size: FrameSize,
     info: DecodedFrameInfo,
     mi_rows: usize,
@@ -53,7 +53,7 @@ pub(crate) struct FrameDecodeGeometry {
 
 impl FrameDecodeGeometry {
     /// Derives all frame geometry before pending state or decode storage is created.
-    pub(crate) fn new(
+    pub fn new(
         core: &FrameHeaderCore,
         sequence: &SequenceHeader,
         bit_depth: BitDepth,
@@ -114,11 +114,11 @@ impl FrameDecodeGeometry {
         self.info
     }
 
-    pub(crate) const fn mi_dimensions(self) -> (usize, usize) {
+    pub const fn mi_dimensions(self) -> (usize, usize) {
         (self.mi_rows, self.mi_cols)
     }
 
-    pub(crate) const fn sb_h4(self) -> usize {
+    pub const fn sb_h4(self) -> usize {
         self.sb_h4
     }
 
@@ -142,7 +142,7 @@ impl FrameDecodeGeometry {
         field
     }
 
-    pub(crate) fn new_motion_field(
+    pub fn new_motion_field(
         self,
         reference_order_hints: &[Option<u32>],
         cell_pool: Option<Arc<crate::support::decode_buffers::TemporalCellPool>>,
@@ -316,7 +316,7 @@ pub(super) fn required_inter_quantizer_deltas(
 /// tiles one after another and numbers their units in frame superblock order.
 /// Every other frame keeps the fused walk.
 #[must_use]
-pub(crate) fn splittable_inter_frame(obu_type: ObuType, core: &FrameHeaderCore) -> bool {
+pub fn splittable_inter_frame(obu_type: ObuType, core: &FrameHeaderCore) -> bool {
     use splot_core::headers::frame::FrameHeaderParseStatus;
     (match core.status {
         FrameHeaderParseStatus::InterHeaderComplete => matches!(
@@ -340,7 +340,7 @@ pub(crate) fn splittable_inter_frame(obu_type: ObuType, core: &FrameHeaderCore) 
 /// Everything reconstruction reads is owned here. Entropy products publish to
 /// the canonical `PipelineFrame`, while the reference update records header
 /// metadata before reconstruction runs after the next frame's entropy pass.
-pub(crate) struct DeferredInterWalk {
+pub struct DeferredInterWalk {
     parse: InterFrameParse,
     parse_progress: Arc<super::ParseProgress>,
     payload_scratch: crate::bitstream::tile_payload::TilePayloadScratch,
@@ -348,7 +348,7 @@ pub(crate) struct DeferredInterWalk {
 
 /// The half of an inter walk that is settled before the § 8.2 pass reads its
 /// first unit, so the scheduled reconstruction can be built while the pass runs.
-pub(crate) struct InterWalkEarly<T: ReconSample> {
+pub struct InterWalkEarly<T: ReconSample> {
     pub(crate) core: Arc<FrameHeaderCore>,
     pub(crate) motion: MotionFieldHandle,
     pub(crate) workspace: Option<CurrentFrameWorkspace<T>>,
@@ -369,7 +369,7 @@ pub(crate) struct InterWalkEarly<T: ReconSample> {
     pub(crate) lossless_cells: Option<[Vec<bool>; 2]>,
 }
 
-pub(crate) struct InterFrameStart<'payload, T: ReconSample> {
+pub struct InterFrameStart<'payload, T: ReconSample> {
     pub(crate) records: FrameFilterRecords,
     pub(crate) candidate: DecodePlannedObu,
     pub(crate) core: Arc<FrameHeaderCore>,
@@ -558,7 +558,7 @@ impl<T: ReconSample> InterFrameStart<'_, T> {
 /// batches exist -- and can claim units -- while the pass runs. The pass owns
 /// everything it reads, so it runs as its own row on any worker. It holds no
 /// sample: the pass compiles once for every bit depth.
-pub(crate) struct PendingInterWalk {
+pub struct PendingInterWalk {
     unit: UnitBytes,
     work_units: Vec<DecodeTileWorkUnit>,
     records: FrameFilterRecords,
@@ -687,7 +687,7 @@ enum TileJobSlot {
     clippy::large_enum_variant,
     reason = "transient return value from parse_tile; FrameDone is moved immediately into deferred"
 )]
-pub(crate) enum TileParseOutcome {
+pub enum TileParseOutcome {
     Paused,
     TileDone,
     FrameDone(DeferredInterWalk),
@@ -697,7 +697,7 @@ pub(crate) enum TileParseOutcome {
 /// starts from the frame's initial CDFs with its own symbol decoder and
 /// above contexts (§ 8.2.2), so the tiles parse at once; the row that ends
 /// the last tile merges them in tile order and saves the CDFs (§ 8.2.4).
-pub(crate) struct TileParseJobs {
+pub struct TileParseJobs {
     tiles: Vec<Mutex<Option<TileJobSlot>>>,
     rest: RwLock<Option<TileWalkRest>>,
     core: Arc<FrameHeaderCore>,

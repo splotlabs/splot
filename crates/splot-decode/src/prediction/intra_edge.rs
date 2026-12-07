@@ -17,13 +17,13 @@ use crate::pipeline::reconstruct::{
 };
 
 #[derive(Clone, Copy)]
-pub(crate) struct IntraEdgeCtx {
-    pub(crate) enable_ibp: bool,
-    pub(crate) enable_intra_edge_filter: bool,
-    pub(crate) above_smooth: bool,
-    pub(crate) left_smooth: bool,
-    pub(crate) chroma_above_smooth: bool,
-    pub(crate) chroma_left_smooth: bool,
+pub struct IntraEdgeCtx {
+    pub enable_ibp: bool,
+    pub enable_intra_edge_filter: bool,
+    pub above_smooth: bool,
+    pub left_smooth: bool,
+    pub chroma_above_smooth: bool,
+    pub chroma_left_smooth: bool,
 }
 
 impl IntraEdgeCtx {

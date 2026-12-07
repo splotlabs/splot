@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use proptest::prelude::*;
-use splot_core::headers::frame::{
-    CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles,
-    KeyFrameTxParams, build_encoder_sequence_header, build_key_frame_header,
-};
-use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
-use splot_decode::encoder_syntax::{
+use crate::encoder_syntax::{
     CoeffLevels, IntraTileSyntax, TransformBlock, TxType, recon_params, tcq_index, tcq_next_state,
     tcq_quantizer,
 };
+use crate::headers::{
+    EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
+    build_encoder_sequence_header, build_key_frame_header,
+};
+use proptest::prelude::*;
+use splot_core::headers::frame::CoreSeqView;
+use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use splot_recon::{BitDepth, PlaneId, QuantizerDeltas, dequant_coefficient};
 
 use super::super::rdoq::{BIT, CoeffRates, LevelContext, base_levels, golomb_bits};
@@ -111,7 +112,7 @@ fn tcq_syntax(bit_depth: BitDepthIdc) -> IntraTileSyntax {
             allow_tcq: true,
             ..KeyFrameTxParams::default()
         },
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     IntraTileSyntax::new(&seq, &core, &refs_for(&seq), 0).unwrap()
@@ -125,7 +126,7 @@ const fn tx(plane: usize, tx_size: usize, tx_type: TxType) -> TransformBlock {
         y: 0,
         tx_size,
         fills_block: true,
-        ist: splot_decode::encoder_syntax::Ist::OFF,
+        ist: crate::encoder_syntax::Ist::OFF,
         cctx: 0,
     }
 }

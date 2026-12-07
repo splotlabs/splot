@@ -39,7 +39,7 @@ pub enum RectPartitionType {
 /// `AboveMiSizes` neighbours, read once. Entries are partition-context bit
 /// masks: bit `k` is set when the neighbour's log2 extent is at most `k`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PartitionContextInput {
+pub struct PartitionContextInput {
     b_size: BlockSize,
     plane_start: u8,
     /// `LeftMiSizes[ PlaneStart ]` at `r` and `r + bh4 / 2`.
@@ -160,7 +160,7 @@ impl PartitionContextInput {
 /// the block are the last blocks written to the luma `AboveMiSizes` /
 /// `LeftMiSizes` lines (see `TileMiSizeState`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct SquareSplitContextInput {
+pub struct SquareSplitContextInput {
     b_size: BlockSize,
     /// 0 for an unavailable neighbour, which gives the same context bit.
     above: u8,
@@ -188,11 +188,7 @@ impl SquareSplitContextInput {
     }
 
     #[cfg(test)]
-    pub(crate) fn new(
-        b_size: usize,
-        above: Option<u8>,
-        left: Option<u8>,
-    ) -> Result<Self, TileCdfError> {
+    pub fn new(b_size: usize, above: Option<u8>, left: Option<u8>) -> Result<Self, TileCdfError> {
         Ok(Self::from_neighbours(
             checked_block_size(b_size)?,
             above,

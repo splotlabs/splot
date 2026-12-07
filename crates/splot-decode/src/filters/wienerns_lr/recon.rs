@@ -6,7 +6,7 @@
 //! [`WienerNsLrReconSink`] wraps a reconstructed [`CurrentFrameWorkspace`] produced
 //! by the unified decode engine and runs the shared §7.2 in-loop filter chain
 //! (deblock → CDEF → CCSO → loop-restoration) over it via
-//! [`WienerNsLrReconSink::into_filtered_frame`]. The module also exposes the
+//! `WienerNsLrReconSink::into_filtered_frame`. The module also exposes the
 //! §7.13.2.17 intra edge-filter-strength selection and the §7.17 chroma-transform
 //! deblock helper used by the surrounding filter code.
 
@@ -23,7 +23,7 @@ use crate::block_evidence::{BlockEvidenceState, DecodeStage};
 
 const MI_SIZE: usize = 4;
 
-pub(crate) struct WienerNsLrReconSink<T: ReconSample> {
+pub struct WienerNsLrReconSink<T: ReconSample> {
     workspace: Option<CurrentFrameWorkspace<T>>,
     info: splot_recon::DecodedFrameInfo,
     plane_sizes: [Option<splot_recon::PlaneSize>; 3],
@@ -511,18 +511,36 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         let (frame, _shell) = frontier.run_inline(backend)?.finish(writer);
         frame
     }
+}
+
+impl WienerNsLrReconSink<u16> {
+    pub fn into_filtered_frame_u16(
+        self,
+        backend: splot_core::simd::SimdBackend,
+        core: Arc<splot_core::headers::frame::FrameHeaderCore>,
+        disable_loopfilters_across_tiles: bool,
+        deblock_quant_deltas: crate::filters::deblock::DeblockQuantDeltas,
+    ) -> FrozenFrame<u16> {
+        self.into_filtered_frame(
+            backend,
+            core,
+            disable_loopfilters_across_tiles,
+            deblock_quant_deltas,
+            None,
+        )
+    }
 
     /// Runs loop restoration alone over a workspace that already holds the
     /// post-CDEF/CCSO frame while reading § 7.20.2
     /// (`docs/spec/av2/1.0.0/07-decoding-process.md`) rows past each stripe
     /// (and lossless samples) from `deblocked`.
-    pub(crate) fn into_restored_frame(
+    pub fn into_restored_frame(
         self,
         backend: splot_core::simd::SimdBackend,
         mut core: splot_core::headers::frame::FrameHeaderCore,
         disable_loopfilters_across_tiles: bool,
-        deblocked: &DecodedFrame<T>,
-    ) -> FrozenFrame<T> {
+        deblocked: &DecodedFrame<u16>,
+    ) -> FrozenFrame<u16> {
         let (a, b) = (deblocked.info(), self.info);
         if a.bit_depth() != b.bit_depth()
             || a.pixel_format() != b.pixel_format()
@@ -1905,7 +1923,7 @@ fn take_all_in_place<T: ReconSample>(
     })
 }
 
-pub(crate) fn lr_pipeline_state_error() -> crate::error::DecodeError {
+pub fn lr_pipeline_state_error() -> crate::error::DecodeError {
     crate::error::DecodeHeaderStateError::InvalidLoopRestorationFilterState.into()
 }
 
@@ -2060,7 +2078,7 @@ fn mi_extent(log2_width: u32, log2_height: u32) -> (usize, usize) {
 }
 
 mod final_filters;
-pub(crate) use final_filters::clipped_lr_source_block;
+pub use final_filters::clipped_lr_source_block;
 
 #[cfg(test)]
 #[derive(Clone, Debug)]

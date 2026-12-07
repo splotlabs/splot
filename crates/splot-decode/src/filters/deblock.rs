@@ -53,7 +53,7 @@ impl DeblockPredictionUnit {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct DeblockSubPuSize {
+pub struct DeblockSubPuSize {
     pub(crate) width: u16,
     pub(crate) height: u16,
 }
@@ -66,7 +66,7 @@ impl DeblockSubPuSize {
         }
     }
 
-    pub(crate) const fn square(size: usize) -> Self {
+    pub const fn square(size: usize) -> Self {
         Self::new(size, size)
     }
 }
@@ -75,7 +75,7 @@ impl DeblockSubPuSize {
 /// § 7.17.2 `TxRowBase`/`TxColBase`, its extent in luma mode-info units, its
 /// transform size and the block facts its edges read.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct DeblockBlock {
+pub struct DeblockBlock {
     pub(crate) r: u16,
     pub(crate) c: u16,
     pub(crate) n4w: u8,
@@ -85,17 +85,17 @@ pub(crate) struct DeblockBlock {
     pub(crate) lossless: bool,
     pub(crate) qindex: u16,
     pub(crate) prediction: DeblockPredictionUnit,
-    pub(crate) sub_pu_size: Option<DeblockSubPuSize>,
+    pub sub_pu_size: Option<DeblockSubPuSize>,
 }
 
 /// The chroma transform records of a frame, which U and V share: § 5.20.7.24
 /// `store_tx_info` writes both planes' transform sizes and bases from the same
 /// `transform_block` calls, and every other § 7.17.2 input of a chroma edge is
 /// indexed by `plane > 0`.
-pub(crate) type ChromaDeblockRecords = Vec<DeblockBlock>;
+pub type ChromaDeblockRecords = Vec<DeblockBlock>;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct DeblockQuantDeltas {
+pub struct DeblockQuantDeltas {
     u_ac: i32,
     v_ac: i32,
 }
@@ -1064,6 +1064,7 @@ struct PlanePass {
     allow_df_sub_pu: bool,
 }
 
+#[inline]
 fn deblock_plane_row_bounds(
     passes: [Option<PlanePass>; 2],
     height: usize,
@@ -1505,6 +1506,7 @@ fn q_clamped(qindex: u32, delta: i32, bit_depth: BitDepth) -> u32 {
     adjusted.clamp(1, max_quantizer_index(bit_depth))
 }
 
+#[inline]
 fn adaptive_strength(lvl: u32, bit_depth: BitDepth) -> (i32, i32) {
     let q_ind = deblock_side_threshold_index(lvl, bit_depth);
     let side_threshold = SIDE_THRESHOLDS[q_ind];

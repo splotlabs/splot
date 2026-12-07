@@ -142,7 +142,8 @@ pub(crate) fn unsupported_feature_at(
     unsupported_with_spec(reason, Some(byte_offset), message, spec_section)
 }
 
-pub(crate) fn malformed_tile_payload(
+#[doc(hidden)]
+pub fn malformed_tile_payload(
     byte_offset: ByteOffset,
     spec_section: &'static str,
     error: impl core::fmt::Display,

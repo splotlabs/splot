@@ -5,8 +5,8 @@
 //! frames in coded streams.
 
 use super::*;
+use crate::encoder_syntax::{EncoderSyntaxError, IntraTileSyntax};
 use crate::preset::PresetContext;
-use splot_decode::encoder_syntax::{EncoderSyntaxError, IntraTileSyntax};
 
 /// The qindex of every frame, where each format chooses regions.
 const QP: u16 = 140;

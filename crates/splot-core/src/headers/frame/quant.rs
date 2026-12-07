@@ -170,7 +170,6 @@ impl CoreSeqQuantView {
 /// Deltas not signalled by the gated reads are `0`, exactly as the spec
 /// initializes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct QuantizationParams {
     /// `base_q_idx` (`f(8)` for 8-bit streams, `f(9)` otherwise).
     pub base_q_idx: u32,
@@ -219,7 +218,6 @@ pub struct QmSetLevels {
 /// Parsed `setup_qm_params()` (AV2 v1.0.0 § 5.18.6.2,
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-6-2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct SetupQmParams {
     /// `using_qmatrix`.
     pub using_qmatrix: bool,
@@ -281,7 +279,7 @@ pub struct LosslessInfo {
 ///   `ignoreDeltaQ == 0`).
 ///
 /// Pure function of parsed data; no decoder state is consulted.
-pub(crate) fn get_qindex_ignore_delta_q(
+pub fn get_qindex_ignore_delta_q(
     quant: &CoreSeqQuantView,
     base_q_idx: u32,
     segmentation: &SegmentationParams,

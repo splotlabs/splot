@@ -74,22 +74,22 @@ pub(crate) fn cdef_frame_strengths(
     Some(())
 }
 
-pub(crate) const CDEF_UNIT_UNSET: u8 = u8::MAX;
+pub const CDEF_UNIT_UNSET: u8 = u8::MAX;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CdefUnitGrid {
+pub struct CdefUnitGrid {
     rows: usize,
     cols: usize,
     values: Vec<u8>,
 }
 
 impl CdefUnitGrid {
-    pub(crate) fn new(rows: usize, cols: usize, values: Vec<u8>) -> Result<Self, CdefError> {
+    pub fn new(rows: usize, cols: usize, values: Vec<u8>) -> Result<Self, CdefError> {
         validate_grid_len(rows, cols, values.len())?;
         Ok(Self { rows, cols, values })
     }
 
-    pub(crate) fn into_values(self) -> Vec<u8> {
+    pub fn into_values(self) -> Vec<u8> {
         self.values
     }
 
@@ -1273,6 +1273,7 @@ fn plane_rows<T: ReconSample>(
 
 /// The § 7.18.1 luma and chroma filters of the block at `ctx`, given its
 /// § 7.18.2 direction and variance.
+#[inline]
 fn block_filters(ctx: &CdefBlockCtx, y_dir: usize, var: i32) -> [CdefBlockFilter; 2] {
     cdef_strengths(ctx.params, ctx.coeff_shift, (ctx.sub_x, ctx.sub_y)).filters(y_dir, var)
 }
@@ -1792,7 +1793,7 @@ fn filter_pad_into<T: ReconSample>(
 const CDEF_TAP_REACH: usize = 2;
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CdefError {
+pub enum CdefError {
     #[error("CDEF geometry computation went out of range")]
     Geometry,
     #[error("CDEF workspace sample access went out of bounds")]

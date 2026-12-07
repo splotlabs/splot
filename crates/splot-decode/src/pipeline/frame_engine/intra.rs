@@ -4,7 +4,7 @@
 //! Intra (key / intra-only) frame decode through the unified block engine.
 //!
 //! An intra frame runs the same shared block walk as inter frames
-//! ([`decode_inter_blocks`]) with a null reference set (`num_total_refs == 0`), so
+//! (`decode_inter_blocks`) with a null reference set (`num_total_refs == 0`), so
 //! every block takes the `is_inter == 0` arm and reconstructs through the shared
 //! general-intra block parser. The
 //! frame-level loop filters run through the same shared `into_filtered_frame` sink
@@ -170,7 +170,7 @@ pub(crate) fn walk_intra_frame<T: ReconSample>(
     ))
 }
 
-pub(crate) fn build_frame_qm_levels(core: &FrameHeaderCore) -> Option<QmFrameLevels> {
+pub fn build_frame_qm_levels(core: &FrameHeaderCore) -> Option<QmFrameLevels> {
     let qm = core.setup_qm_params.filter(|qm| qm.using_qmatrix)?;
     let levels_le8 = core
         .lossless_info

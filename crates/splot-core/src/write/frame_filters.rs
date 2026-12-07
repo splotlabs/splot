@@ -4,34 +4,6 @@
 //! AV2 frame-header **loop-filter** writers (`ENC-BITSTREAM-WRITER`) — the inverses of the
 //! § 5.18.5.2 / § 5.18.7.9 / § 5.18.7.10 loop-filter parsers in
 //! [`crate::headers::frame`]:
-//!
-//! - [`write_deblocking_filter_params`] — `deblocking_filter_params()` (§ 5.18.5.2,
-//!   `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-5-2`): the `apply_deblocking_filter`
-//!   flags (read from the bitstream on the direct arm or copied from the resolved multi-frame
-//!   header on the MFH-update arm) and the per-index `df_delta_q_present` / `df_delta_q`
-//!   cascade.
-//! - [`write_gdf_params`] — `gdf_params()` (§ 5.18.7.9,
-//!   `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-9`): `gdf_frame_enable`, the gated
-//!   `gdf_per_block`, and `gdf_pic_qc_idx` / `gdf_pic_scale_idx`.
-//! - [`write_cdef_params`] — `cdef_params()` (§ 5.18.7.10,
-//!   `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-10`): `cdef_frame_enable`,
-//!   `cdef_damping`, `cdef_strengths`, `cdef_on_skip_txfm_frame_enable`, and the per-strength
-//!   luma/chroma sets.
-//!
-//! Serializes a parsed structure back to bits via [`BitWriter`].
-//! Each writer threads the same gating inputs the parser receives (the [`CoreSeqFilterView`]
-//! sequence flags, `coded_lossless`, `num_planes`, the [`MfhDeblockingView`] /
-//! [`GdfGeometry`]) and validates the whole structure before any bit is written
-//! (reject-before-write): every reject path leaves `writer.bit_len() == 0`.
-//!
-//! **Canonical encodings (semantic round-trip universal; byte-exact on the canonical
-//! subset).** Two CDEF strength fields admit a redundant encoding of the same modeled value,
-//! exactly like the quantization writer's `read_delta_q`-zero collapse
-//! ([`crate::write::frame_quant`], § 5.18.6.3). The parser reads a `cdef_*_pri_zero` flag and,
-//! only when it is `0`, an `f(4)` strength; a stored strength of `0` therefore has two coded
-//! forms (`*_pri_zero == 1`, or `*_pri_zero == 0` with a coded `f(4)` zero). The writer always
-//! emits the shorter `*_pri_zero == 1` form, so `parse(write(x)) == x` holds for every
-//! parser-reachable model while byte-exactness is guaranteed only on the canonical subset.
 
 use crate::headers::frame::{
     CdefParams, CoreSeqFilterView, DeblockingFilterParams, GdfGeometry, GdfParams,
@@ -41,57 +13,18 @@ use crate::headers::sequence::CdefOnSkipTxfm;
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 
-/// `CdefDamping` lower bound (AV2 v1.0.0 § 5.18.7.10,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-10`): `cdef_damping_minus_3` is
-/// `f(2)`, so `CdefDamping = cdef_damping_minus_3 + 3` is `3..=6`.
 const CDEF_DAMPING_MIN: u8 = 3;
-/// `CdefDamping` upper bound (see [`CDEF_DAMPING_MIN`]).
 const CDEF_DAMPING_MAX: u8 = 6;
-/// `CdefStrengths` lower bound (AV2 v1.0.0 § 5.18.7.10): `cdef_strengths_minus_1` is `f(3)`,
-/// so `CdefStrengths = cdef_strengths_minus_1 + 1` is `1..=8`.
 const CDEF_STRENGTHS_MIN: u8 = 1;
-/// `cdef_y_pri_strength` / `cdef_uv_pri_strength` are `f(4)` when coded (AV2 v1.0.0
-/// § 5.18.7.10), so each fits `0..16`.
 const CDEF_PRI_STRENGTH_MAX_PLUS_1: u8 = 16;
-/// `gdf_pic_qc_idx` / `gdf_pic_scale_idx` are `f(2)` (AV2 v1.0.0 § 5.18.7.9), so each fits
-/// `0..4`.
 const GDF_IDX_MAX_PLUS_1: u8 = 4;
 
 /// Writes `deblocking_filter_params()` (AV2 v1.0.0 § 5.18.5.2,
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-5-2`), the inverse of
 /// [`crate::headers::frame::parse_deblocking_filter_params`].
 ///
-/// When `coded_lossless`, the parser writes no bits and leaves the whole structure at its
-/// all-default value, so the model must be all-default. Otherwise the
-/// `apply_deblocking_filter` flags come from one of two arms: on the MFH-update arm
-/// (`mfh.is_some_and(|v| v.mfh_deblocking_filter_update)`) the parser copies the flags from
-/// the resolved multi-frame header and reads no `apply` bits, so the model's flags must equal
-/// that derived array; on the direct arm the writer emits `apply[0]` / `apply[1]` `f(1)` and,
-/// when `num_planes > 1 && (apply[0] || apply[1])`, the chroma pair `apply[2]` / `apply[3]`
-/// `f(1)` (with the chroma pair inferred `false` when not coded). Then for `i in 0..4`: when
-/// `apply[i]`, `df_delta_q_present[i]` `f(1)` and, when present, `df_delta_q[i]` recoded as
-/// `f(dfParBits)` (the parser stores `DfDeltaQ[i] = raw - (1 << (dfParBits - 1))`); when
-/// absent, the offset is inferred (`DfDeltaQ[0]` for `i == 1`, else `0`). When `!apply[i]`,
-/// nothing is written and the offset is inferred `0`.
-///
-/// `df_par_bits_minus_2` is the § 5.4.10 sequence field; `write_allow_df_sub_pu` is the
-/// caller-derived `enable_df_sub_pu && FrameType == INTER_FRAME` gate of the `allow_df_sub_pu`
-/// `f(1)`, written first; `mfh` is the resolved multi-frame header's deblocking-update state
-/// on the `cur_mfh_id > 0` path (`None` on the direct path).
-/// The model is fully validated before any bit is written (reject-before-write).
-///
 /// # Errors
-/// - [`WriteError::NonCanonicalFrameHeader`] when `allow_df_sub_pu` is `true` but the gate is
-///   closed or the frame is `coded_lossless`.
-/// - [`WriteError::BitWidthTooLarge`] if `dfParBits = df_par_bits_minus_2 + 2` exceeds `32` on
-///   the non-`coded_lossless` path (the `f(dfParBits)` field width the reader could never have
-///   consumed). On the `coded_lossless` path the width is never coded, so it is not checked —
-///   matching the parser, which returns the all-default structure before deriving `dfParBits`.
-/// - [`WriteError::NonCanonicalFrameHeader`] if a `coded_lossless` model is non-default; if a
-///   stored `apply_deblocking_filter` flag disagrees with the MFH-derived array or with an
-///   inferred chroma `false`; if a gated-off `df_delta_q_present` / `df_delta_q` is non-default;
-///   if an absent `df_delta_q[i]` disagrees with its inferred value; or if a coded
-///   `df_delta_q[i]` falls outside the `f(dfParBits)` domain.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_deblocking_filter_params(
     writer: &mut BitWriter,
     params: &DeblockingFilterParams,
@@ -136,9 +69,6 @@ pub fn write_deblocking_filter_params(
     Ok(())
 }
 
-/// The re-derived § 5.18.5.2 state the deblocking writer needs before emitting any bit: which
-/// `apply` arm is active, whether the chroma `apply` pair is coded, and the `dfParBits` width
-/// plus its `half` offset.
 struct DeblockingPlan {
     /// `mfh.is_some_and(|v| v.mfh_deblocking_filter_update)`: on the MFH-update arm the apply
     /// flags are copied with no bits read.
@@ -152,9 +82,6 @@ struct DeblockingPlan {
     half: i64,
 }
 
-/// Validates a [`DeblockingFilterParams`] is a model the § 5.18.5.2
-/// (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-5-2`) parser could have produced, and
-/// re-derives the [`DeblockingPlan`], before any bit is written.
 fn check_deblocking_encodable(
     params: &DeblockingFilterParams,
     coded_lossless: bool,
@@ -245,24 +172,8 @@ fn check_deblocking_encodable(
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-9`), the inverse of
 /// [`crate::headers::frame::parse_gdf_params`].
 ///
-/// When `coded_lossless || !filter.enable_gdf` the parser writes no bits and leaves
-/// `gdf_frame_enable == false` with every `Option` `None`, so the model must match. Otherwise
-/// `gdf_frame_enable` is inferred `1` for a single picture (no bit) or written `f(1)`; when
-/// it is `false` the structure returns with no further bits. When `true`, `gdf_per_block` is
-/// written `f(1)` only when `gdf_per_block_is_coded` holds (else inferred `0` and the stored
-/// value must be `Some(false)`), then `gdf_pic_qc_idx` and `gdf_pic_scale_idx` `f(2)`.
-///
-/// `geometry` is the parsed `tile_info()` geometry that drives the `gdf_per_block` gate
-/// (shared with the parser via `gdf_per_block_is_coded` so the two never drift). The model
-/// is fully validated before any bit is written (reject-before-write).
-///
 /// # Errors
-/// [`WriteError::NonCanonicalFrameHeader`] if a disabled (`coded_lossless || !enable_gdf`)
-/// model is not `gdf_frame_enable == false` with all-`None` options; if a single-picture model
-/// has `gdf_frame_enable == false`; if a `gdf_frame_enable == false` model has any `Some`
-/// option; if a `gdf_frame_enable == true` model has any `None` option; if `gdf_per_block` is
-/// `Some(true)` while its bit is inferred `0`; or if `gdf_pic_qc_idx` / `gdf_pic_scale_idx`
-/// is `>= 4` (outside its `f(2)` field).
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_gdf_params(
     writer: &mut BitWriter,
     params: &GdfParams,
@@ -295,9 +206,6 @@ pub fn write_gdf_params(
     Ok(())
 }
 
-/// Validates a [`GdfParams`] is a model the § 5.18.7.9
-/// (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-9`) parser could have produced,
-/// before any bit is written. Returns whether the `gdf_per_block` bit is coded.
 fn check_gdf_encodable(
     params: GdfParams,
     coded_lossless: bool,
@@ -368,30 +276,8 @@ fn check_gdf_encodable(
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-10`), the inverse of
 /// [`crate::headers::frame::parse_cdef_params`].
 ///
-/// When `coded_lossless || !filter.enable_cdef` the parser writes no bits and leaves
-/// `cdef_frame_enable == false` with every `Option` `None` and no strength sets, so the model
-/// must match. Otherwise `cdef_frame_enable` is inferred `1` for a single picture (no bit) or
-/// written `f(1)`; when `false` the structure returns with no further bits. When `true`,
-/// `cdef_damping_minus_3 = CdefDamping - 3` `f(2)`, `cdef_strengths_minus_1 = CdefStrengths - 1`
-/// `f(3)`, then `cdef_on_skip_txfm_frame_enable` per [`CdefOnSkipTxfm`] (`f(1)` for `Adaptive`,
-/// inferred for `AlwaysOn` / `Disabled`), and `CdefStrengths` strength sets.
-///
-/// **Canonicalization** (see the module docs): each `*_pri_strength` of `0` is written as the
-/// shorter `*_pri_zero == 1` form (no `f(4)`). Each `*_sec_strength` reverses the parser's
-/// `3 -> 4` remap: the stored value is in `{0, 1, 2, 4}` and is recoded as `f(2)` of
-/// `if v == 4 { 3 } else { v }`.
-///
-/// The model is fully validated before any bit is written (reject-before-write).
-///
 /// # Errors
-/// [`WriteError::NonCanonicalFrameHeader`] if a disabled model is non-default; if a
-/// single-picture model has `cdef_frame_enable == false`; if a `cdef_frame_enable == false`
-/// model carries any `Some` / strength set; if an enabled model has any `None` option; if
-/// `cdef_damping` is outside `3..=6` or `cdef_strengths` outside `1..=8`; if `strengths.len()`
-/// disagrees with `cdef_strengths`; if `cdef_on_skip_txfm_frame_enable` disagrees with an
-/// inferred `AlwaysOn` / `Disabled` value; if a `*_pri_strength` is `>= 16`; if a
-/// `*_sec_strength` is not in `{0, 1, 2, 4}`; or if a `num_planes <= 1` model carries a
-/// non-zero `uv_*` strength.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_cdef_params(
     writer: &mut BitWriter,
     params: &CdefParams,
@@ -436,10 +322,6 @@ pub fn write_cdef_params(
     Ok(())
 }
 
-/// Writes a CDEF primary-strength field (AV2 v1.0.0 § 5.18.7.10,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-10`): `cdef_*_pri_zero` `f(1)` and,
-/// when the strength is non-zero, the strength `f(4)`. Canonicalizes a `0` strength to the
-/// `*_pri_zero == 1` form (validated to be in the `f(4)` domain up front).
 fn write_cdef_pri_strength(writer: &mut BitWriter, strength: u8) -> WriteResult<()> {
     if strength == 0 {
         writer.write_bit(1)
@@ -449,18 +331,11 @@ fn write_cdef_pri_strength(writer: &mut BitWriter, strength: u8) -> WriteResult<
     }
 }
 
-/// Writes a CDEF secondary-strength field (AV2 v1.0.0 § 5.18.7.10,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-10`): the stored value is in
-/// `{0, 1, 2, 4}` (the parser remaps the coded `f(2)` value `3 -> 4`), so the coded value is
-/// `if v == 4 { 3 } else { v }`, written `f(2)`. The domain is validated up front.
 fn write_cdef_sec_strength(writer: &mut BitWriter, strength: u8) -> WriteResult<()> {
     let coded = if strength == 4 { 3 } else { strength };
     writer.write_bits_u8(coded, 2)
 }
 
-/// Validates a [`CdefParams`] is a model the § 5.18.7.10
-/// (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-10`) parser could have produced,
-/// before any bit is written.
 fn check_cdef_encodable(
     params: &CdefParams,
     coded_lossless: bool,
@@ -546,9 +421,6 @@ fn check_cdef_encodable(
     Ok(())
 }
 
-/// Validates a `cdef_on_skip_txfm_frame_enable` against its [`CdefOnSkipTxfm`] arm (AV2 v1.0.0
-/// § 5.18.7.10): `Adaptive` reads `f(1)` (any value); `AlwaysOn` infers `true`; `Disabled`
-/// infers `false`.
 fn check_cdef_on_skip_txfm(value: Option<bool>, arm: CdefOnSkipTxfm) -> WriteResult<()> {
     match (arm, value) {
         (CdefOnSkipTxfm::AlwaysOn, Some(false)) | (CdefOnSkipTxfm::Disabled, Some(true)) => {
@@ -560,8 +432,6 @@ fn check_cdef_on_skip_txfm(value: Option<bool>, arm: CdefOnSkipTxfm) -> WriteRes
     }
 }
 
-/// Validates a CDEF primary-strength value (AV2 v1.0.0 § 5.18.7.10): when coded it is `f(4)`,
-/// so it must fit `0..16` (a `0` is canonicalized to the `*_pri_zero == 1` form).
 fn check_cdef_pri_strength(strength: u8) -> WriteResult<()> {
     if strength >= CDEF_PRI_STRENGTH_MAX_PLUS_1 {
         return Err(WriteError::NonCanonicalFrameHeader {
@@ -571,9 +441,6 @@ fn check_cdef_pri_strength(strength: u8) -> WriteResult<()> {
     Ok(())
 }
 
-/// Validates a CDEF secondary-strength value (AV2 v1.0.0 § 5.18.7.10): the parser remaps the
-/// coded `f(2)` value `3 -> 4`, so a stored value must be in `{0, 1, 2, 4}` (`3` is impossible
-/// and anything above `4` could not have been produced).
 fn check_cdef_sec_strength(strength: u8) -> WriteResult<()> {
     if matches!(strength, 0 | 1 | 2 | 4) {
         Ok(())

@@ -60,7 +60,7 @@ impl ReconstructBlockSetup {
     }
 }
 
-pub(crate) fn resolve_secondary_inverse_transform(
+pub fn resolve_secondary_inverse_transform(
     block: CoeffBlock<'_>,
     log2_width: u32,
     log2_height: u32,

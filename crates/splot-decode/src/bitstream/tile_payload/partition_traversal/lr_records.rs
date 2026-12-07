@@ -11,7 +11,7 @@ use super::{
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum LrUnitRestorationType {
+pub enum LrUnitRestorationType {
     None,
     PcWiener,
     WienerNonsep,
@@ -24,8 +24,8 @@ impl LrUnitRestorationType {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct WienerNsLrSourceBlock {
-    pub(crate) restoration_type: LrUnitRestorationType,
+pub struct WienerNsLrSourceBlock {
+    pub restoration_type: LrUnitRestorationType,
     pub(crate) plane: usize,
     pub(crate) unit_row: usize,
     pub(crate) unit_col: usize,
@@ -33,10 +33,10 @@ pub(crate) struct WienerNsLrSourceBlock {
     pub(crate) tile_mi_row_start: usize,
     pub(crate) tile_mi_row_end: usize,
     pub(crate) tile_mi_col_end: usize,
-    pub(crate) x: usize,
-    pub(crate) y: usize,
-    pub(crate) width: usize,
-    pub(crate) height: usize,
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
     pub(crate) luma_start_x: usize,
     pub(crate) luma_end_x: usize,
     pub(crate) luma_start_y: usize,
@@ -96,7 +96,7 @@ impl WienerNsLrSourceBlock {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct WienerNsLrUnitFilter {
+pub struct WienerNsLrUnitFilter {
     pub(crate) plane: usize,
     pub(crate) unit_row: usize,
     pub(crate) unit_col: usize,
@@ -112,6 +112,7 @@ pub(super) struct WienerNsLrUnitActivity {
 }
 
 impl WienerNsLrUnitActivity {
+    #[inline]
     fn record_source_block(
         &mut self,
         block: WienerNsLrSourceBlock,

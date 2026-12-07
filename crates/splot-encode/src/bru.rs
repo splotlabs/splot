@@ -6,11 +6,10 @@
 
 use std::sync::Arc;
 
-use splot_core::headers::frame::{
-    BruFrameParams, CoreSeqView, FrameFilterParams, KeyFrameTxParams, RESTRICTED_ORDER_HINT,
-};
+use crate::encoder_syntax::{BruMode, EncoderReferences};
+use crate::headers::{BruFrameParams, FrameFilterParams, KeyFrameTxParams};
+use splot_core::headers::frame::{CoreSeqView, RESTRICTED_ORDER_HINT};
 use splot_core::types::ExtendedLayerId;
-use splot_decode::encoder_syntax::{BruMode, EncoderReferences};
 use splot_recon::{BitDepth, PixelFormat, PlaneId, PlaneRef};
 
 use crate::encoder::CodedFrame;

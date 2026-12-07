@@ -8,7 +8,7 @@
 //! [`Config::tier`] for the list. The decoder model of [`Config::decoder_model`]
 //! (Annex E) needs such a level.
 
-use splot_core::headers::frame::{
+use crate::headers::{
     EncoderStreamParams, EncoderToolFlags, FrameFilterParams, KeyFrameTxParams,
     build_key_frame_header, encode_buffer_removal_timing_obu,
 };
@@ -173,7 +173,7 @@ fn check(
         0,
         &FrameFilterParams::default(),
         KeyFrameTxParams::default(),
-        tiles,
+        &tiles,
     )
     .map_err(coding("level tile check"))?;
     let info = key.tile_info.as_ref().ok_or(Error::Unsupported {

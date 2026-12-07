@@ -14,7 +14,7 @@ use super::{
 pub(super) const MAX_LUMA_TRANSFORM_PARTITION_UNITS: usize = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct LumaTransformPartitionContext {
+pub struct LumaTransformPartitionContext {
     block_size: BlockSize,
 }
 
@@ -24,11 +24,11 @@ impl LumaTransformPartitionContext {
         Self { block_size }
     }
 
-    pub(crate) const fn block_size(self) -> BlockSize {
+    pub const fn block_size(self) -> BlockSize {
         self.block_size
     }
 
-    pub(crate) fn max_tx_size(self) -> usize {
+    pub fn max_tx_size(self) -> usize {
         MAX_TX_SIZE_RECT[self.block_size.index()] as usize
     }
 }
@@ -116,13 +116,14 @@ static LAYOUTS: [[Layout; PARTITIONS.len()]; TX_WIDTH.len()] = {
 };
 
 #[derive(Clone, Debug)]
-pub(crate) struct LumaTransformPartitionUnits {
+pub struct LumaTransformPartitionUnits {
     x: usize,
     y: usize,
     units: &'static [Unit],
 }
 
 impl LumaTransformPartitionUnits {
+    #[inline]
     pub(super) fn new(
         x: usize,
         y: usize,

@@ -56,18 +56,16 @@ macro_rules! residual_capture_path {
     };
 }
 
-pub(crate) mod cctx;
+pub mod cctx;
 mod luma_transform_partition;
-pub(crate) mod reconstruct;
+pub mod reconstruct;
 
 pub(crate) use cctx::add_cctx_pair_residual_in_place_with;
 #[cfg(test)]
 pub(crate) use cctx::reconstruct_general_intra_chroma_cctx_pair_with_predictions;
 #[cfg(test)]
 use luma_transform_partition::MAX_LUMA_TRANSFORM_PARTITION_UNITS;
-pub(crate) use luma_transform_partition::{
-    LumaTransformPartitionContext, LumaTransformPartitionUnits,
-};
+pub use luma_transform_partition::{LumaTransformPartitionContext, LumaTransformPartitionUnits};
 use reconstruct::reconstruct_block_setup;
 #[cfg(test)]
 pub(crate) use reconstruct::reconstruct_general_intra_coeff_block_rect_with_prediction_into;
@@ -110,7 +108,7 @@ const V_ADST: usize = 12;
 const H_ADST: usize = 13;
 const V_FLIPADST: usize = 14;
 const H_FLIPADST: usize = 15;
-pub(crate) const ZERO_QUANTIZER_DELTAS: QuantizerDeltas = QuantizerDeltas {
+pub const ZERO_QUANTIZER_DELTAS: QuantizerDeltas = QuantizerDeltas {
     y_dc: 0,
     u_dc: 0,
     v_dc: 0,
@@ -121,11 +119,11 @@ const NUM_CUSTOM_QMS: usize = 15;
 use std::{cell::RefCell, sync::Arc};
 
 #[derive(Clone, Debug)]
-pub(crate) struct FrameUserQmLevel {
-    pub(crate) transforms: [[Option<QmUserPlane>; 3]; 3],
+pub struct FrameUserQmLevel {
+    pub transforms: [[Option<QmUserPlane>; 3]; 3],
 }
 
-pub(crate) type FrameUserQmLevels = Arc<[Option<FrameUserQmLevel>; NUM_CUSTOM_QMS]>;
+pub type FrameUserQmLevels = Arc<[Option<FrameUserQmLevel>; NUM_CUSTOM_QMS]>;
 
 struct FrameQuantizerTls {
     deltas: core::cell::Cell<QuantizerDeltas>,
@@ -156,15 +154,20 @@ thread_local! {
 
 macro_rules! frame_cell_scope {
     ($name:ident, $field:ident, $value:ty) => {
-        pub(crate) struct $name($value);
+        pub struct $name($value, core::marker::PhantomData<*const ()>);
 
         impl $name {
-            pub(crate) fn install(value: $value) -> Self {
-                Self(FRAME_QUANTIZER_TLS.with(|tls| tls.$field.replace(value)))
+            #[inline]
+            pub fn install(value: $value) -> Self {
+                Self(
+                    FRAME_QUANTIZER_TLS.with(|tls| tls.$field.replace(value)),
+                    core::marker::PhantomData,
+                )
             }
         }
 
         impl Drop for $name {
+            #[inline]
             fn drop(&mut self) {
                 FRAME_QUANTIZER_TLS.with(|tls| tls.$field.set(self.0));
             }
@@ -174,13 +177,13 @@ macro_rules! frame_cell_scope {
 
 /// Installs the frame quantizer deltas, which also clears the quantizers
 /// cached against the previous ones.
-pub(crate) struct FrameQuantizerDeltasScope(QuantizerDeltas);
+pub struct FrameQuantizerDeltasScope(QuantizerDeltas, core::marker::PhantomData<*const ()>);
 
 impl FrameQuantizerDeltasScope {
-    pub(crate) fn install(value: QuantizerDeltas) -> Self {
+    pub fn install(value: QuantizerDeltas) -> Self {
         FRAME_QUANTIZER_TLS.with(|tls| {
             tls.clear_cache();
-            Self(tls.deltas.replace(value))
+            Self(tls.deltas.replace(value), core::marker::PhantomData)
         })
     }
 }
@@ -196,6 +199,7 @@ impl Drop for FrameQuantizerDeltasScope {
 
 /// The § 7.14.2 `(get_dc_quant, get_ac_quant)` of `plane` at `qindex` under
 /// the installed frame deltas, cached per plane.
+#[inline]
 pub(super) fn current_quantizers(plane: PlaneId, qindex: u32, bit_depth: BitDepth) -> (u32, u32) {
     let key = qindex.wrapping_add(1) & 0xFF_FFFF | u32::from(bit_depth.bits()) << 24;
     let index = match plane {
@@ -221,11 +225,17 @@ pub(super) fn current_quantizers(plane: PlaneId, qindex: u32, bit_depth: BitDept
 frame_cell_scope!(FrameQmScope, qm, Option<QmFrameLevels>);
 frame_cell_scope!(FrameQmSegmentScope, segment_id, usize);
 
-pub(crate) struct FrameUserQmScope(Option<FrameUserQmLevels>);
+pub struct FrameUserQmScope(
+    Option<FrameUserQmLevels>,
+    core::marker::PhantomData<*const ()>,
+);
 
 impl FrameUserQmScope {
-    pub(crate) fn install(levels: Option<FrameUserQmLevels>) -> Self {
-        Self(FRAME_USER_QM.with(|cell| cell.replace(levels)))
+    pub fn install(levels: Option<FrameUserQmLevels>) -> Self {
+        Self(
+            FRAME_USER_QM.with(|cell| cell.replace(levels)),
+            core::marker::PhantomData,
+        )
     }
 }
 
@@ -248,7 +258,7 @@ pub(crate) fn current_segment_lossless(work_unit: &DecodeTileWorkUnit) -> Option
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct FrameQuantizerSnapshot {
+pub struct FrameQuantizerSnapshot {
     deltas: QuantizerDeltas,
     qm: Option<QmFrameLevels>,
     user_qm: Option<FrameUserQmLevels>,
@@ -307,6 +317,7 @@ fn block_qm_level(
     })
 }
 
+#[inline]
 fn resolve_block_qm(
     plane_id: PlaneId,
     plane_tx_type: usize,
@@ -340,7 +351,7 @@ fn resolve_block_qm(
 }
 
 #[cfg(feature = "block-evidence")]
-pub(crate) fn evidence_dequant_params(
+pub fn evidence_dequant_params(
     qindex: u32,
     plane: PlaneId,
     (width, height): (usize, usize),
@@ -371,12 +382,12 @@ const D203_PRED: usize = 7;
 const D67_PRED: usize = 8;
 const SMOOTH_H_PRED: usize = 11;
 const TX_SET_DCTONLY: usize = 0;
-pub(crate) const TX_SET_WIDE_64: usize = 1;
-pub(crate) const TX_SET_HIGH_64: usize = 2;
-pub(crate) const TX_SET_WIDE_32: usize = 3;
-pub(crate) const TX_SET_HIGH_32: usize = 4;
+pub const TX_SET_WIDE_64: usize = 1;
+pub const TX_SET_HIGH_64: usize = 2;
+pub const TX_SET_WIDE_32: usize = 3;
+pub const TX_SET_HIGH_32: usize = 4;
 const TX_SET_INTRA_1: usize = 5;
-pub(crate) const TX_SET_INTRA_2: usize = 6;
+pub const TX_SET_INTRA_2: usize = 6;
 const TX_SET_INTER_1: usize = 5;
 const TX_SET_INTER_2: usize = 6;
 const TX_SET_DCT_IDTX: usize = 7;
@@ -410,7 +421,7 @@ impl LumaTxPartition {
     ///
     /// The `TxPartitionType` rows are `TX_PARTITION_TYPE_ROW_LEN` wide, so the
     /// symbol decoder cannot return above `Vert5`.
-    pub(crate) const fn from_partition_type_symbol(symbol: u8) -> Self {
+    pub const fn from_partition_type_symbol(symbol: u8) -> Self {
         const PARTITIONS: [LumaTxPartition; 7] = [
             LumaTxPartition::Split,
             LumaTxPartition::Horz,
@@ -473,7 +484,7 @@ const TX_TYPE_INTER_INV_SET2: [usize; 12] = [
 const TX_TYPE_INTER_INV_SET3: [usize; 2] = [IDTX, DCT_DCT];
 const TX_TYPE_INTER_INV_SET4: [usize; 4] = [DCT_DCT, V_DCT, H_DCT, IDTX];
 const INTER_TX_TYPE_INDEX_COUNT: usize = 8;
-pub(crate) const IST_DIR_SIZE: usize = 7;
+pub const IST_DIR_SIZE: usize = 7;
 const IST_REDUCE_SET_SIZE_ADST_ADST: usize = 4;
 
 #[doc = "AV2 § 7.15.3 secondary transform process inverse IST maps."]
@@ -511,7 +522,7 @@ const INV_MOST_PROBABLE_STX_MAPPING_ADST: [[u8; IST_REDUCE_SET_SIZE_ADST_ADST]; 
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct LumaTransformTypeContext {
+pub struct LumaTransformTypeContext {
     y_mode: IntraYMode,
     angle_delta_y: i8,
     mrl_index: u8,
@@ -540,7 +551,7 @@ impl LumaTransformTypeContext {
     }
 
     #[must_use]
-    pub(crate) const fn y_mode(self) -> IntraYMode {
+    pub const fn y_mode(self) -> IntraYMode {
         self.y_mode
     }
 
@@ -559,19 +570,19 @@ impl LumaTransformTypeContext {
 /// transform-tool path, which every sequence takes: the intra transform set has
 /// more than one type whatever the § 5.4.8 tool flags say.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct TransformToolResidualPolicy {
+pub struct TransformToolResidualPolicy {
     pub(crate) luma: Option<LumaTransformTypeContext>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct IntraIstSyntax {
-    pub(crate) sec_tx_type: u8,
-    pub(crate) most_probable_stx_set: Option<u8>,
+pub struct IntraIstSyntax {
+    pub sec_tx_type: u8,
+    pub most_probable_stx_set: Option<u8>,
 }
 
 #[cfg(feature = "block-evidence")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CoefficientCoding {
+pub enum CoefficientCoding {
     Ordinary,
     ForwardSkip,
     HiddenDcParity,
@@ -587,24 +598,24 @@ pub(crate) enum CoefficientCoding {
 /// as narrow as its AV2 range so the per-block records it travels in stay
 /// small.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct LumaCoeffBlock {
-    pub(crate) quant_start: u32,
-    pub(crate) quant_len: u16,
-    pub(crate) eob: u16,
-    pub(crate) zero_tail: u16,
-    pub(crate) plane_tx_type: u8,
-    pub(crate) cctx_type: Option<u8>,
-    pub(crate) intra_ist: Option<IntraIstSyntax>,
-    pub(crate) scan_order: bool,
+pub struct LumaCoeffBlock {
+    pub quant_start: u32,
+    pub quant_len: u16,
+    pub eob: u16,
+    pub zero_tail: u16,
+    pub plane_tx_type: u8,
+    pub cctx_type: Option<u8>,
+    pub intra_ist: Option<IntraIstSyntax>,
+    pub scan_order: bool,
     #[cfg(feature = "block-evidence")]
-    pub(crate) coding: CoefficientCoding,
-    pub(crate) use_tcq: bool,
-    pub(crate) lossless: bool,
+    pub coding: CoefficientCoding,
+    pub use_tcq: bool,
+    pub lossless: bool,
 }
 
 impl LumaCoeffBlock {
     /// A block with no coefficients of its own.
-    pub(crate) const fn empty(plane_tx_type: usize, lossless: bool) -> Self {
+    pub const fn empty(plane_tx_type: usize, lossless: bool) -> Self {
         Self {
             quant_start: 0,
             quant_len: 0,
@@ -677,7 +688,7 @@ impl LumaCoeffBlock {
 /// coefficients in the row's arena -- so reconstruction pairs them up once and
 /// passes the pair down instead of an owned buffer per block.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct CoeffBlock<'a> {
+pub struct CoeffBlock<'a> {
     block: &'a LumaCoeffBlock,
     /// This block's coefficients, already narrowed to its own span.
     pub(crate) quant: &'a [i32],
@@ -690,7 +701,7 @@ impl<'a> CoeffBlock<'a> {
     ///
     /// Returns [`GeneralIntraResidualError::CoeffSpanOutOfRange`] when the
     /// block's span does not lie inside the arena.
-    pub(crate) fn new(
+    pub fn new(
         block: &'a LumaCoeffBlock,
         arena: &'a [i32],
     ) -> Result<Self, GeneralIntraResidualError> {
@@ -725,7 +736,7 @@ impl core::ops::Deref for CoeffBlock<'_> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct PositionedLumaCoeffBlock {
+pub struct PositionedLumaCoeffBlock {
     pub(crate) x: u32,
     pub(crate) y: u32,
     pub(crate) tx_size: u8,
@@ -760,7 +771,7 @@ impl PositionedLumaCoeffBlock {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum GeneralIntraResidualError {
+pub enum GeneralIntraResidualError {
     #[error("transform block coefficient span lies outside its row arena")]
     CoeffSpanOutOfRange,
     #[error("general intra luma coefficient context state failed: {source}")]
@@ -833,10 +844,10 @@ pub(crate) fn luma_transform_record_starts_in_frame(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct LumaTransformPartitionRecord {
-    pub(crate) x: usize,
-    pub(crate) y: usize,
-    pub(crate) tx_size: usize,
+pub struct LumaTransformPartitionRecord {
+    pub x: usize,
+    pub y: usize,
+    pub tx_size: usize,
     pub(crate) middle: bool,
 }
 
@@ -865,7 +876,7 @@ pub(crate) fn read_intra_luma_tx_partition(
 /// The § 5.20.6.3 `(allowHorz, allowVert)` of a block that reads
 /// `tx_do_partition`, or `None` when the block codes no partition symbol.
 #[inline]
-pub(crate) fn luma_tx_partition_allows(
+pub fn luma_tx_partition_allows(
     context: LumaTransformPartitionContext,
 ) -> Result<Option<(bool, bool)>, GeneralIntraResidualError> {
     let mi_size = context.block_size().index();
@@ -974,7 +985,7 @@ pub(crate) fn read_luma_tx_partition_type(
     })
 }
 
-pub(crate) fn luma_transform_records_for_partition(
+pub fn luma_transform_records_for_partition(
     start_x: usize,
     start_y: usize,
     tx_size: usize,
@@ -988,7 +999,7 @@ pub(crate) fn luma_transform_records_for_partition(
     )
 }
 
-pub(crate) fn block_size_table_usize(
+pub fn block_size_table_usize(
     table: &[i32],
     table_name: &'static str,
     index: usize,
@@ -1008,7 +1019,7 @@ pub(crate) fn block_size_table_usize(
 /// One transform block of a plane residual (§ 5.20.7.27), at plane sample
 /// position `(x, y)`.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PlaneCoeffBlock {
+pub struct PlaneCoeffBlock {
     pub(crate) plane: usize,
     pub(crate) tx_size: usize,
     pub(crate) x: usize,
@@ -1163,7 +1174,8 @@ pub(crate) fn decode_general_intra_plane_coeffs(
 
 /// The § 8.3.2 `all_zero` CDF of the transform block at `[x4, y4, w4, h4]` (plane 4x4 units).
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn txb_skip_selector(
+#[inline]
+pub fn txb_skip_selector(
     context: &TileCoeffContextState,
     plane: usize,
     tx_size: usize,
@@ -1437,7 +1449,7 @@ struct TransformToolResidualInput<'f> {
 /// § 5.20.7.27 `is_cctx_allowed` block-geometry clause: cross-chroma transforms
 /// stay available for 4:2:0 and for chroma plane residual blocks under 32
 /// samples in either dimension.
-pub(crate) const fn is_cctx_geometry_allowed(
+pub const fn is_cctx_geometry_allowed(
     is_420: bool,
     plane_width: usize,
     plane_height: usize,
@@ -1562,7 +1574,7 @@ fn ensure_transform_tool_residual_handoff(
     reason = "a predicate on the per-block coefficient path"
 )]
 #[inline(always)]
-pub(crate) const fn dct_forced(
+pub const fn dct_forced(
     is_inter: bool,
     plane: usize,
     eob: usize,
@@ -1619,7 +1631,7 @@ const fn intra_ist_can_read_sec_tx_type(luma_tx_type: usize) -> bool {
     matches!(luma_tx_type, DCT_DCT | ADST_ADST)
 }
 
-pub(crate) fn intra_ist_most_probable_stx_selector(
+pub fn intra_ist_most_probable_stx_selector(
     tx_size: usize,
     luma_tx_type: usize,
 ) -> Result<TileCdfSelector, GeneralIntraResidualError> {
@@ -1638,10 +1650,7 @@ fn most_probable_stx_uses_adst(
     Ok(luma_tx_type == ADST_ADST && tx_width >= 8 && tx_height >= 8)
 }
 
-pub(crate) fn ist_eob_limit(
-    tx_size: usize,
-    tx_type: usize,
-) -> Result<usize, GeneralIntraResidualError> {
+pub fn ist_eob_limit(tx_size: usize, tx_type: usize) -> Result<usize, GeneralIntraResidualError> {
     let (tx_width, tx_height) = tx_size_dimensions(tx_size)?;
     if tx_width < 8 || tx_height < 8 {
         Ok(IST_4X4_HEIGHT)
@@ -1751,16 +1760,16 @@ fn read_active_inter_transform_type(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct LongTxSetShape {
+pub struct LongTxSetShape {
     wide_or_high: usize,
-    pub(crate) long_side_dct_is_forced: bool,
+    pub long_side_dct_is_forced: bool,
 }
 
 /// Splits a long transform set into its two independent bits.
 ///
 /// Only the four long sets reach here, and for those both bits are predicates
 /// over `tx_set`, so neither needs a fallible lookup.
-pub(crate) const fn long_tx_set_shape(tx_set: usize) -> LongTxSetShape {
+pub const fn long_tx_set_shape(tx_set: usize) -> LongTxSetShape {
     LongTxSetShape {
         wide_or_high: matches!(tx_set, TX_SET_HIGH_64 | TX_SET_HIGH_32) as usize,
         long_side_dct_is_forced: matches!(tx_set, TX_SET_WIDE_64 | TX_SET_HIGH_64),
@@ -1785,7 +1794,7 @@ fn read_long_side_dct_symbol(
 /// `is_long_side_dct` and `wide_or_high` are binary, and the `IntraTxTypeLong`
 /// and `InterTxTypeLong` rows are five wide, so `tx_type` is 0..=3. Every index
 /// is therefore a literal and the lookup is total.
-pub(crate) const fn long_tx_type_from_index(
+pub const fn long_tx_type_from_index(
     shape: LongTxSetShape,
     is_long_side_dct: usize,
     tx_type: usize,
@@ -1838,7 +1847,7 @@ fn inter_tx_type_long_ctx(tx_size: usize, eob: usize) -> Result<usize, GeneralIn
 ///
 /// Every `Md_Idx_To_Type` entry is a transform type in 0..=14, so widening the
 /// table's `i32` to `usize` is total.
-pub(crate) fn md_idx_luma_tx_type(
+pub fn md_idx_luma_tx_type(
     tx_size: usize,
     luma_context: LumaTransformTypeContext,
     intra_tx_type: usize,
@@ -1912,7 +1921,7 @@ fn transform_set(
     )
 }
 
-pub(crate) fn transform_set_from_flags(
+pub fn transform_set_from_flags(
     reduced_tx_set: usize,
     enable_chroma_dctonly: bool,
     plane: usize,
@@ -1993,7 +2002,7 @@ fn tx_size_dimensions(tx_size: usize) -> Result<(usize, usize), GeneralIntraResi
 }
 
 #[cfg(test)]
-pub(crate) fn tx_size_from_dimensions(width: usize, height: usize) -> Option<usize> {
+pub fn tx_size_from_dimensions(width: usize, height: usize) -> Option<usize> {
     if !width.is_power_of_two() || !height.is_power_of_two() {
         return None;
     }
@@ -2070,7 +2079,7 @@ const MAX_ADJUSTED_COEFFS: usize = 32 * 32;
 
 const MAX_ORIGINAL_SAMPLES: usize = 64 * 64;
 
-pub(crate) struct ResidualScratch {
+pub struct ResidualScratch {
     dequant: [i32; MAX_ADJUSTED_COEFFS],
     dequant_pair: [i32; MAX_ADJUSTED_COEFFS],
     residual: [i32; MAX_ORIGINAL_SAMPLES],
@@ -2147,7 +2156,7 @@ fn intra_secondary_transform_kernel(
 /// The § 7.14.4 dequantization and § 7.15.4 inverse-transform parameters the
 /// decoder uses for a `plane_tx_type` block of `segment_id` without secondary
 /// transforms, in a frame with the quantizer matrices `qm` and plane `deltas`.
-pub(crate) fn block_recon_params(
+pub fn block_recon_params(
     qindex: u32,
     plane_id: PlaneId,
     (log2_width, log2_height): (u32, u32),
@@ -2179,7 +2188,7 @@ pub(crate) fn block_recon_params(
 
 /// The § 5.20.7.29 transform type of a lossy intra chroma block, which codes no
 /// transform-type symbol: `Mode_To_Txfm` of `uv_mode`, or `DCT_DCT` outside the set.
-pub(crate) fn intra_chroma_plane_tx_type(
+pub fn intra_chroma_plane_tx_type(
     plane: usize,
     tx_size: usize,
     uv_mode: usize,
@@ -2205,7 +2214,7 @@ pub(crate) fn intra_chroma_plane_tx_type(
 
 /// The chroma plane type the decoder derives for an inter block of
 /// `tx_size` whose collocated luma type is `chroma_inter_tx_type`.
-pub(crate) fn inter_chroma_plane_tx_type(
+pub fn inter_chroma_plane_tx_type(
     plane: usize,
     tx_size: usize,
     chroma_inter_tx_type: usize,
@@ -2228,11 +2237,11 @@ pub(crate) fn inter_chroma_plane_tx_type(
     )
 }
 
-/// Sends every type [`read_active_inter_transform_type`] returns for luma
+/// Sends every type `read_active_inter_transform_type` returns for luma
 /// block `tx_size` of set `tx_set` with `eob`, and the `(CDF row, value)`
 /// symbols that select it, to `emit` in symbol order; `arity` gives the symbol
 /// count of a row.
-pub(crate) fn inter_tx_type_symbols(
+pub fn inter_tx_type_symbols(
     tx_size: usize,
     tx_set: usize,
     eob: usize,
@@ -2310,7 +2319,8 @@ pub(crate) fn inter_tx_type_symbols(
     Ok(())
 }
 
-pub(crate) fn txb_skip_tx_size_ctx(tx_size: usize) -> usize {
+#[inline]
+pub fn txb_skip_tx_size_ctx(tx_size: usize) -> usize {
     TX_GEOMETRY
         .get(tx_size)
         .map_or(0, |tx| usize::from(tx.size_ctx))

@@ -332,7 +332,7 @@ fn chroma_420_pads_the_plane_without_points() {
             };
             assert_eq!(other.as_slice(), padded, "{name}");
             assert!(
-                splot_core::headers::frame::encode_film_grain_obu(
+                crate::headers::encode_film_grain_obu(
                     splot_core::headers::sequence::ChromaFormatIdc::try_new(u32::from(
                         chroma.chroma_format_idc()
                     ))
@@ -472,7 +472,7 @@ fn padded_420_chroma_with_nonzero_lag_codes_valid_ar() {
     assert_eq!(model.ar_coeffs_cb.len(), expected_taps);
     assert_eq!(model.ar_coeffs_cr, vec![0; expected_taps]);
     assert!(
-        splot_core::headers::frame::encode_film_grain_obu(
+        crate::headers::encode_film_grain_obu(
             splot_core::headers::sequence::ChromaFormatIdc::Yuv420,
             &model,
             splot_core::types::ExtendedLayerId::BASE,
@@ -665,12 +665,14 @@ fn grain_modes_calibrate_block_size_overlap_and_clipping() {
 /// Helper building a luma-only [`FilmGrainModel`] with constant scaling `scale`
 /// and lag-1 luma AR coefficients `ar`.
 fn test_slot_model(scale: u32, ar: [i32; 4]) -> FilmGrainModel {
-    let mut model = FilmGrainModel::default();
-    model.num_y_points = 2;
-    model.point_y = vec![
-        FilmGrainScalingPoint::new(16, scale),
-        FilmGrainScalingPoint::new(240, scale),
-    ];
+    let mut model = FilmGrainModel {
+        num_y_points: 2,
+        point_y: vec![
+            FilmGrainScalingPoint::new(16, scale),
+            FilmGrainScalingPoint::new(240, scale),
+        ],
+        ..Default::default()
+    };
     if ar != [0; 4] {
         model.ar_coeff_lag = 1;
         model.ar_coeffs_y = ar.to_vec();

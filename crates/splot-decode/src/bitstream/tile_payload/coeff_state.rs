@@ -31,7 +31,7 @@ pub(crate) const LEVEL_INDEX_MASK: usize = MAX_PADDED_COEFF_LEN.next_power_of_tw
 /// always indexes it, so neighbour reads need no bounds checks.
 pub(crate) const LEVEL_GRID_LEN: usize = 2 * (LEVEL_INDEX_MASK + 1);
 /// A block's level grid; entries past its padded extent are zero.
-pub(crate) type LevelGrid = [u8; LEVEL_GRID_LEN];
+pub type LevelGrid = [u8; LEVEL_GRID_LEN];
 static ZERO_LEVEL_GRID: LevelGrid = [0; LEVEL_GRID_LEN];
 
 static ZERO_QUANT_SIGN: [i8; MAX_PADDED_COEFF_LEN] = [0; MAX_PADDED_COEFF_LEN];
@@ -91,7 +91,7 @@ impl Drop for TransformCoeffBlockState {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TransformCoeffBlockState {
+pub struct TransformCoeffBlockState {
     width: usize,
     height: usize,
     /// Padded extent of the block inside `level`.
@@ -115,7 +115,7 @@ impl TransformCoeffBlockState {
         reason = "measured: an out-of-line return spills the state through memory"
     )]
     #[inline(always)]
-    pub(crate) fn new(width: usize, height: usize) -> Result<Self, TileCoeffStateError> {
+    pub fn new(width: usize, height: usize) -> Result<Self, TileCoeffStateError> {
         Self::allocation(width, height)?;
         let level_len = LEVEL_STRIDE * (height + LEVEL_GRID_PAD);
         let (mut level, used_len, mut quant_sign, sign_end) =
@@ -138,7 +138,7 @@ impl TransformCoeffBlockState {
         })
     }
 
-    pub(crate) fn ensure_quant_sign(&mut self) {
+    pub fn ensure_quant_sign(&mut self) {
         if self.quant_sign.is_empty() {
             let mut buffer = core::mem::take(&mut self.quant_sign);
             if buffer.len() > self.level_len {
@@ -155,37 +155,38 @@ impl TransformCoeffBlockState {
     }
 
     #[must_use]
-    pub(crate) const fn width(&self) -> usize {
+    #[inline]
+    pub const fn width(&self) -> usize {
         self.width
     }
 
     #[must_use]
-    pub(crate) const fn height(&self) -> usize {
+    #[inline]
+    pub const fn height(&self) -> usize {
         self.height
     }
 
     #[must_use]
     #[inline]
-    pub(crate) fn level(&self) -> &LevelGrid {
+    pub fn level(&self) -> &LevelGrid {
         self.level.first_chunk().unwrap_or(&ZERO_LEVEL_GRID)
     }
 
-    pub(crate) fn level_mut(&mut self) -> &mut [u8] {
+    #[inline]
+    pub fn level_mut(&mut self) -> &mut [u8] {
         &mut self.level
     }
 
     /// Row stride of the padded level and sign grids.
     #[must_use]
-    #[expect(
-        clippy::unused_self,
-        reason = "callers stay agnostic of the fixed stride"
-    )]
-    pub(crate) const fn level_stride(&self) -> usize {
+    #[inline]
+    pub const fn level_stride(&self) -> usize {
         LEVEL_STRIDE
     }
 
     #[must_use]
-    pub(crate) fn quant_sign(&self) -> &[i8] {
+    #[inline]
+    pub fn quant_sign(&self) -> &[i8] {
         if self.quant_sign.is_empty() {
             &ZERO_QUANT_SIGN[..self.level_len]
         } else {
@@ -194,7 +195,7 @@ impl TransformCoeffBlockState {
     }
 
     #[inline]
-    pub(crate) fn set_level(
+    pub fn set_level(
         &mut self,
         row: usize,
         col: usize,
@@ -207,7 +208,7 @@ impl TransformCoeffBlockState {
     }
 
     #[inline]
-    pub(crate) fn set_quant_sign(
+    pub fn set_quant_sign(
         &mut self,
         row: usize,
         col: usize,
@@ -246,7 +247,7 @@ impl TransformCoeffBlockState {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
-pub(crate) struct TileCoeffContextState {
+pub struct TileCoeffContextState {
     plane_row_origins: [usize; PLANE_COUNT],
     plane_col_origins: [usize; PLANE_COUNT],
     plane_rows: [usize; PLANE_COUNT],
@@ -292,7 +293,7 @@ impl TileCoeffContextState {
     ///
     /// The decoder holds one of these for the whole stream, so a steady-state
     /// tile zeroes the lines the last one left rather than sizing new ones.
-    pub(crate) fn reset_for_tile_chroma(
+    pub fn reset_for_tile_chroma(
         &mut self,
         mi_rows: Range<usize>,
         mi_cols: Range<usize>,
@@ -353,12 +354,12 @@ impl TileCoeffContextState {
     }
 
     /// The above context line of `plane`, see [`DC_CATEGORY_SHIFT`].
-    pub(crate) fn above_line(&self, plane: usize) -> Result<&[u8], TileCoeffStateError> {
+    pub fn above_line(&self, plane: usize) -> Result<&[u8], TileCoeffStateError> {
         Ok(&self.above[validate_plane(plane)?])
     }
 
     /// The left context line of `plane`, see [`DC_CATEGORY_SHIFT`].
-    pub(crate) fn left_line(&self, plane: usize) -> Result<&[u8], TileCoeffStateError> {
+    pub fn left_line(&self, plane: usize) -> Result<&[u8], TileCoeffStateError> {
         Ok(&self.left[validate_plane(plane)?])
     }
 
@@ -380,7 +381,7 @@ impl TileCoeffContextState {
         Ok((&self.above[plane], &self.left[plane], levels, nonzero))
     }
 
-    pub(crate) fn local_x4(&self, plane: usize, x4: usize) -> Result<usize, TileCoeffStateError> {
+    pub fn local_x4(&self, plane: usize, x4: usize) -> Result<usize, TileCoeffStateError> {
         let plane = validate_plane(plane)?;
         local_context_coordinate(
             "above",
@@ -390,7 +391,7 @@ impl TileCoeffContextState {
         )
     }
 
-    pub(crate) fn local_y4(&self, plane: usize, y4: usize) -> Result<usize, TileCoeffStateError> {
+    pub fn local_y4(&self, plane: usize, y4: usize) -> Result<usize, TileCoeffStateError> {
         let plane = validate_plane(plane)?;
         local_context_coordinate(
             "left",
@@ -403,7 +404,7 @@ impl TileCoeffContextState {
     /// Calls `visit` with the context entries over luma 4x4 rows `rows` and
     /// columns `cols`, a chroma plane's over that span shifted by the chroma
     /// subsampling `(x, y)` and rounded outwards, for the encoder facade's rollback.
-    pub(crate) fn visit_region(
+    pub fn visit_region(
         &mut self,
         rows: &Range<usize>,
         cols: &Range<usize>,
@@ -438,7 +439,7 @@ impl TileCoeffContextState {
     }
 
     #[inline]
-    pub(crate) fn update_after_coeffs(
+    pub fn update_after_coeffs(
         &mut self,
         input: CoeffContextUpdate,
     ) -> Result<(), TileCoeffStateError> {
@@ -582,18 +583,18 @@ pub(crate) struct CoeffBlockLines {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CoeffContextUpdate {
-    pub(crate) plane: usize,
-    pub(crate) x4: usize,
-    pub(crate) y4: usize,
-    pub(crate) w4: usize,
-    pub(crate) h4: usize,
-    pub(crate) cul_level: u8,
-    pub(crate) dc_category: u8,
+pub struct CoeffContextUpdate {
+    pub plane: usize,
+    pub x4: usize,
+    pub y4: usize,
+    pub w4: usize,
+    pub h4: usize,
+    pub cul_level: u8,
+    pub dc_category: u8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CoeffContextReset {
+pub struct CoeffContextReset {
     pub(crate) plane: usize,
     pub(crate) c: usize,
     pub(crate) r: usize,
@@ -604,7 +605,7 @@ pub(crate) struct CoeffContextReset {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum TileCoeffStateError {
+pub enum TileCoeffStateError {
     #[error("coefficient context state dimensions must be nonzero, got {mi_rows}x{mi_cols}")]
     EmptyTileDimensions { mi_rows: usize, mi_cols: usize },
     #[error("invalid adjusted transform {axis} {value}; expected 1..={MAX_ADJUSTED_TX_EXTENT}")]

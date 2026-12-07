@@ -20,23 +20,23 @@ use crate::filters::cdef::{CDEF_UNIT_UNSET, CdefUnitGrid};
 
 use super::{frame_sb_size4, selectable_missing_quantization_error, selectable_symbol_read_error};
 
-pub(crate) mod ccso;
-pub(crate) mod gdf;
+pub mod ccso;
+pub mod gdf;
 
 const MI_SIZE: usize = 4;
 const CDEF_UNIT_MI: usize = 16;
-pub(crate) const DELTA_Q_SMALL: usize = 7;
+pub const DELTA_Q_SMALL: usize = 7;
 const DELTA_Q_REM_BITS_WIDTH: u32 = 3;
 const DELTA_Q_SIGN_BIT_WIDTH: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct WienerNsLrTxSkipTransformRecord {
-    pub(crate) row: u16,
-    pub(crate) col: u16,
-    pub(crate) rows: u8,
-    pub(crate) cols: u8,
-    pub(crate) skip_flag: bool,
-    pub(crate) empty: bool,
+pub struct WienerNsLrTxSkipTransformRecord {
+    pub row: u16,
+    pub col: u16,
+    pub rows: u8,
+    pub cols: u8,
+    pub skip_flag: bool,
+    pub empty: bool,
 }
 
 impl WienerNsLrTxSkipTransformRecord {
@@ -93,7 +93,7 @@ pub(crate) struct DeltaQState {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CdefState {
+pub struct CdefState {
     window: UnitWindow,
     values: Vec<u8>,
     sb_size4: usize,
@@ -102,7 +102,7 @@ pub(crate) struct CdefState {
 /// The units of a frame's filter-unit grid that one state holds: all of them
 /// for the frame state, one tile's for a tile state.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct UnitWindow {
+pub struct UnitWindow {
     row_start: usize,
     col_start: usize,
     rows: usize,
@@ -162,7 +162,7 @@ impl UnitWindow {
     }
 
     /// The units in raster order, which is their coding order.
-    pub(crate) fn units(self) -> impl Iterator<Item = (usize, usize)> {
+    pub fn units(self) -> impl Iterator<Item = (usize, usize)> {
         (self.row_start..self.row_start + self.rows).flat_map(move |row| {
             (self.col_start..self.col_start + self.cols).map(move |col| (row, col))
         })
@@ -193,7 +193,7 @@ pub(crate) const CCSO_SYMBOL_VALUES: usize = 2;
 pub(crate) const MI_SIZE_LOG2: u32 = 2;
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-pub(crate) enum SelectableTransformRecordError {
+pub enum SelectableTransformRecordError {
     #[error("selectable transform dimensions must be nonzero, got h4={h4}, w4={w4}")]
     EmptyTransform { h4: usize, w4: usize },
     #[error("selectable transform dimensions {width}x{height} do not map to a valid TxSize")]
@@ -366,7 +366,7 @@ impl CdefState {
         })
     }
 
-    pub(crate) fn new_reusing(
+    pub fn new_reusing(
         mi_rows: usize,
         mi_cols: usize,
         sequence: &SequenceHeader,
@@ -475,7 +475,7 @@ impl CdefState {
         self.fill_units(frontier.r, frontier.c, n4w, n4h, strength)
     }
 
-    pub(crate) fn cdef_index0_ctx_at(
+    pub fn cdef_index0_ctx_at(
         &self,
         mi_row: usize,
         mi_col: usize,
@@ -511,7 +511,7 @@ impl CdefState {
         Ok(ctx)
     }
 
-    pub(crate) fn fill_units(
+    pub fn fill_units(
         &mut self,
         mi_row: usize,
         mi_col: usize,
@@ -549,7 +549,7 @@ impl CdefState {
         reason = "measured: the read_for_block guard reads it"
     )]
     #[inline(always)]
-    pub(crate) fn value(&self, row: usize, col: usize) -> Result<Option<usize>> {
+    pub fn value(&self, row: usize, col: usize) -> Result<Option<usize>> {
         let index = self.index(row, col)?;
         let value = self.values[index];
         Ok((value != CDEF_UNIT_UNSET).then_some(usize::from(value)))
@@ -583,7 +583,7 @@ impl CdefState {
             .ok_or_else(selectable_state_error)
     }
 
-    pub(crate) fn into_grid(self) -> Result<CdefUnitGrid> {
+    pub fn into_grid(self) -> Result<CdefUnitGrid> {
         if !self.window.is_frame() {
             return Err(selectable_state_error());
         }
@@ -705,7 +705,7 @@ fn read_delta_q_abs(
     Ok(delta_q_abs_bits as usize + delta_q_large_base + (DELTA_Q_SMALL - 2))
 }
 
-pub(crate) fn updated_current_q_index(
+pub fn updated_current_q_index(
     current_q_index: i32,
     reduced_delta_q_index: i32,
     delta_q_res: u8,
@@ -716,7 +716,7 @@ pub(crate) fn updated_current_q_index(
     current_q_index.saturating_add(delta).clamp(1, max_q)
 }
 
-pub(crate) fn delta_q_is_coded_for_block(
+pub fn delta_q_is_coded_for_block(
     block_size: usize,
     sb_size4: usize,
     skip: bool,

@@ -4,10 +4,10 @@
 //! Edge-replicated source planes and block distortion helpers shared across
 //! frame coding, mode decision, motion search, and palette search.
 
+use crate::encoder_syntax::{TransformBlock, tx_log2};
 use crate::frame::SourceFrame;
 use crate::kernels::{BlockDims, kernels};
 use crate::tile_writer::TileWriterError;
-use splot_decode::encoder_syntax::{TransformBlock, tx_log2};
 use splot_recon::{PixelFormat, PlaneSize};
 
 /// Source planes extended by edge replication to cover every coded block;

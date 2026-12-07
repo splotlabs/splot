@@ -3,4 +3,4 @@
 
 //! Decode-side residual orchestration.
 
-pub(crate) mod pipeline;
+pub mod pipeline;

@@ -5,11 +5,15 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use super::*;
-use splot_core::headers::frame::{FrameTiles, build_key_frame_header};
-use splot_decode::encoder_syntax::LeafBlock;
+use crate::encoder_syntax::LeafBlock;
+use crate::headers::{FrameTiles, build_key_frame_header};
 
 use crate::config::{RateControlMode, TileLayout};
 use crate::encoder::Encoder;
+use crate::encoder_syntax::{
+    Bawp, COMPOUND_MODES, CompoundType, INTERINTRA_MODES, INTERP_FILTERS, InterIntra,
+    JMVD_AMVD_SCALE_MODES, JMVD_SCALE_MODES, MAX_CWP_NUM, TxPartition,
+};
 use crate::gop::{GopFrame, GopStep};
 use crate::mode_decision::TrialCoder;
 use crate::preset::{Levels, PRESETS, Preset, PresetParams};
@@ -21,10 +25,6 @@ use crate::test_support::{
 use crate::tile_writer::{
     CompoundModes, InterMode, InterModes, InterPrediction, LeafChoice, MotionVector, PARTITIONS,
     PartitionTree,
-};
-use splot_decode::encoder_syntax::{
-    Bawp, COMPOUND_MODES, CompoundType, INTERINTRA_MODES, INTERP_FILTERS, InterIntra,
-    JMVD_AMVD_SCALE_MODES, JMVD_SCALE_MODES, MAX_CWP_NUM, TxPartition,
 };
 
 /// Smooth curved surfaces (quadratic in x and y, a slow ripple) that the
@@ -893,8 +893,8 @@ fn superblock_search_is_deterministic_and_rolls_back() {
         let tx =
             tx_choice::key_frame_tx_params(&frame.preset, crate::preset::PresetContext::default());
         let header = FrameFilterParams::default();
-        let core =
-            build_key_frame_header(&frame.view, 90, 0, &header, tx, FrameTiles::default()).unwrap();
+        let core = build_key_frame_header(&frame.view, 90, 0, &header, tx, &FrameTiles::default())
+            .unwrap();
         let mut writer =
             KeyFrameTileWriter::new(&frame.sequence, &core, &refs_for(&frame.sequence), 0).unwrap();
         let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
@@ -1230,7 +1230,7 @@ pub(super) fn is_global(choice: &LeafChoice) -> bool {
     match choice.inter {
         Some(InterPrediction::Single(modes)) => modes.mode == InterMode::Global,
         Some(InterPrediction::Compound(modes)) => {
-            modes.mode == splot_decode::encoder_syntax::CompoundMode::GlobalGlobal
+            modes.mode == crate::encoder_syntax::CompoundMode::GlobalGlobal
         }
         _ => false,
     }
@@ -1401,7 +1401,7 @@ fn random_modes(
             if syntax.compound_bases(leaf, &modes).is_err() {
                 continue;
             }
-            if modes.amvd && modes.mode == splot_decode::encoder_syntax::CompoundMode::JointNew {
+            if modes.amvd && modes.mode == crate::encoder_syntax::CompoundMode::JointNew {
                 let refused = CompoundModes {
                     jmvd_scale_mode: JMVD_AMVD_SCALE_MODES,
                     ..modes
@@ -1411,7 +1411,7 @@ fn random_modes(
                     "{refused:?}"
                 );
             }
-            let new_new = splot_decode::encoder_syntax::CompoundMode::NewNew;
+            let new_new = crate::encoder_syntax::CompoundMode::NewNew;
             let refused = CompoundModes {
                 local_warp: true,
                 ..modes
@@ -1850,8 +1850,8 @@ struct ToolCount<'a, 'b>(&'a mut SourceResidualCoder<'b>, [usize; 2]);
 impl ResidualCoder for ToolCount<'_, '_> {
     fn palette_map(
         &mut self,
-        leaf: &splot_decode::encoder_syntax::LeafBlock,
-        palette: &splot_decode::encoder_syntax::Palette,
+        leaf: &crate::encoder_syntax::LeafBlock,
+        palette: &crate::encoder_syntax::Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {
         self.0.palette_map(leaf, palette)
     }
@@ -1873,7 +1873,7 @@ impl ResidualCoder for ToolCount<'_, '_> {
         tx_types: &[TxType],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
         let decision = self.0.code_luma(syntax, tx, prediction, tx_types)?;
-        self.1[0] += usize::from(decision.ist != splot_decode::encoder_syntax::Ist::OFF);
+        self.1[0] += usize::from(decision.ist != crate::encoder_syntax::Ist::OFF);
         Ok(decision)
     }
 

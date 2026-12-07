@@ -103,7 +103,7 @@ impl<T> Default for PoolState<T> {
 
 /// Byte-capped LIFO pool shared by one decode context.
 #[derive(Debug)]
-pub(crate) struct BufferPool<T>(Mutex<PoolState<T>>);
+pub struct BufferPool<T>(Mutex<PoolState<T>>);
 
 impl<T> Default for BufferPool<T> {
     fn default() -> Self {

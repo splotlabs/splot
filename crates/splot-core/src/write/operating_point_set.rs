@@ -4,28 +4,6 @@
 //! The `operating_point_set_obu()` writer (AV2 v1.0.0 § 5.10, § 5.11,
 //! § 5.11.1-§ 5.11.5, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-10`) — the
 //! inverse of [`crate::headers::operating_point_set::parse_operating_point_set`].
-//!
-//! The OBU is identified by `(obu_xlayer_id, ops_id)`. `obu_xlayer_id`
-//! ([`GLOBAL_XLAYER_ID`](crate::types::GLOBAL_XLAYER_ID) vs a local id) selects the
-//! global vs local syntax branches just as it does in the parser, so this writer
-//! takes it as an argument (threaded from the OBU header by the dispatch). The OPS
-//! header (§ 5.10) is `ops_reset_flag` `f(1)`, `ops_id` `f(4)`, `ops_cnt` `f(3)`,
-//! and — only when `ops_cnt > 0` — `ops_priority` `f(4)`, `ops_intent` `f(7)`,
-//! `ops_intent_present_flag` `f(1)`, `ops_ptl_present_flag` `f(1)`,
-//! `ops_color_info_present_flag` `f(1)`, and either `ops_mlayer_info_idc` `f(2)`
-//! (global) or `ops_reserved_2bits` `f(2)` (local), followed by `ops_cnt`
-//! `operating_point_payload()` structures (§ 5.11). Each payload is `ops_data_size`
-//! `leb128()`, the gated body, then `byte_alignment()`. `OBU_OPERATING_POINT_SET`
-//! is an **extensible** OBU type, so the OBU tail is the dispatch's generic
-//! extensible tail (`obu_extension_flag = 0` then `trailing_bits()`); this writer
-//! emits the body, not the tail.
-//!
-//! Every value the § 5.11 parser derives from the parse context rather than reading
-//! from the wire — the per-payload `index` (the loop counter), the `xlayer_entries`
-//! drawn from the `ops_xlayer_map` set bits in ascending order, the per-payload
-//! `computed_size_bytes` (`opsBytes`), and the gated `Option`/source presence flags
-//! — is re-derived here and a model that disagrees is rejected before any bit is
-//! written, so `read(write(x)) == x` holds for every parser-produced model.
 
 use crate::headers::operating_point_set::{
     OperatingPointPayload, OperatingPointSet, OpsColorInfo, OpsDecoderModelInfo, OpsMlayerInfo,
@@ -35,37 +13,20 @@ use crate::types::ExtendedLayerId;
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 
-/// `ops_id` is `f(4)`.
 const OPS_ID_BITS: u32 = 4;
-/// `ops_cnt` is `f(3)`.
 const OPS_COUNT_BITS: u32 = 3;
-/// `ops_priority` is `f(4)`.
 const OPS_PRIORITY_BITS: u32 = 4;
-/// `ops_intent` / `ops_op_intent` is `f(7)`.
 const OPS_INTENT_BITS: u32 = 7;
-/// Shared 2-bit field (`ops_mlayer_info_idc`, `ops_reserved_2bits`,
-/// `ops_ptl_reserved_2bits`).
 const OPS_RESERVED_2BITS: u32 = 2;
-/// `ops_xlayer_map` is `f(31)` (`MAX_NUM_XLAYERS - 1`); bit `j` selects layer `j`.
 const OPS_XLAYER_MAP_BITS: u32 = 31;
-/// `ops_mlayer_map` is `f(8)` (`MAX_NUM_MLAYERS`).
 const OPS_MLAYER_MAP_BITS: u32 = 8;
-/// `ops_tlayer_map` is `f(4)` (`MAX_NUM_TLAYERS`).
 const OPS_TLAYER_MAP_BITS: u32 = 4;
-/// `ops_embedded_ops_id` is `f(4)`.
 const OPS_EMBEDDED_OPS_ID_BITS: u32 = 4;
-/// `ops_embedded_op_index` is `f(3)`.
 const OPS_EMBEDDED_OP_INDEX_BITS: u32 = 3;
-/// `ops_initial_display_delay_minus_1` is `f(4)`.
 const OPS_INITIAL_DISPLAY_DELAY_BITS: u32 = 4;
-/// `ops_color_description_idc` is `rg(2)`.
 const OPS_COLOR_DESCRIPTION_RG: u32 = 2;
-/// 8-bit color fields (`ops_color_primaries`, `ops_transfer_characteristics`,
-/// `ops_matrix_coefficients`).
 const OPS_COLOR_F8: u32 = 8;
-/// The number of extended layers selectable by `ops_xlayer_map` (bits `0..30`).
 const OPS_XLAYER_MAP_LAYERS: u8 = 31;
-/// The number of embedded layers selectable by `ops_mlayer_map` (bits `0..7`).
 const OPS_MLAYER_MAP_LAYERS: u8 = 8;
 
 /// Writes an `operating_point_set_obu()` body (AV2 v1.0.0 § 5.10, § 5.11), the
@@ -76,83 +37,21 @@ const OPS_MLAYER_MAP_LAYERS: u8 = 8;
 /// the typed body only.
 ///
 /// # Errors
-/// - [`WriteError::WriterNotByteAligned`] if `writer` is not byte-aligned (an OBU
-///   payload begins on a byte boundary).
-/// - [`WriteError::NonCanonicalOperatingPointSet`] for a constructed model the
-///   § 5.10/§ 5.11 parser could never produce, so it would not round-trip. The
-///   `what` label names the offending field:
-///   - `"xlayer_id"`: `obu_xlayer_id` disagrees with `ops.xlayer_id` (the parser
-///     stores the OBU's id on the model, so the writer's scope argument must match).
-///   - `"reset_branch_field"`: a header field whose presence is gated on
-///     `ops_cnt > 0` (`priority` / `intent`) is present when `ops_cnt == 0` or
-///     absent when `ops_cnt > 0`.
-///   - `"intent_present_reset"` / `"ptl_present_reset"` / `"color_present_reset"`:
-///     a present-flag that the parser forces `false` when `ops_cnt == 0` is `true`.
-///   - `"mlayer_info_idc_scope"`: `mlayer_info_idc` is `Some` for a non-global or
-///     reset OPS, or `None` for a global OPS with `ops_cnt > 0` (the parser reads
-///     it only on the global, `ops_cnt > 0` branch).
-///   - `"local_reserved_scope"`: `local_reserved_2bits` is `Some` for a global or
-///     reset OPS, or `None` for a local OPS with `ops_cnt > 0`.
-///   - `"payload_count"`: `payloads.len()` disagrees with `ops_cnt`.
-///   - `"payload_index"`: a payload `index` disagrees with its position (the parser
-///     loop counter).
-///   - `"op_intent_gate"`: a payload `op_intent` presence disagrees with
-///     `intent_present`.
-///   - `"aggregate_info_gate"`: the global top-level `ops_aggregate_info()` presence
-///     disagrees with `ptl_present`, or a local payload carries one (it never does).
-///   - `"color_info_gate"`: a payload `color_info` presence disagrees with
-///     `color_info_present`.
-///   - `"xlayer_map_scope"`: `xlayer_map` is `Some` for a local or `None` for a
-///     global payload.
-///   - `"xlayer_entries"`: the entries do not match the `xlayer_map` set bits in
-///     ascending order (global), or a local payload does not carry exactly one
-///     entry whose `xlayer_id` equals the OBU's.
-///   - `"entry_ptl_gate"`: an entry's `ptl_info` presence disagrees with
-///     `ptl_present` (the global per-layer PTL, or the local single-entry PTL), or
-///     its `target_xlayer_id` disagrees with the entry layer.
-///   - `"local_entry_mlayer"`: a local entry's mlayer source is not `Explicit`
-///     (the parser always codes `ops_mlayer_info()` for a local OPS).
-///   - `"global_mlayer_source"`: a global entry's mlayer source does not match what
-///     `ops_mlayer_info_idc` codes (`idc 0`/`3` → `Absent`, `idc 1` → `Explicit`,
-///     `idc 2` → `Explicit`/`Inherited`).
-///   - `"color_triple_gate"`: an `ops_color_info()` explicit-triple presence
-///     disagrees with `color_description_idc == 0`.
-///   - `"mlayer_tlayer_maps"`: an `ops_mlayer_info()` `tlayer_maps` set does not
-///     match the `mlayer_map` set bits in ascending order.
-///   - `"ops_computed_size"`: a payload's stored `computed_size_bytes` (`opsBytes`)
-///     disagrees with the byte length the writer re-derives from the emitted body — a
-///     parse measurement a reparse would overwrite, so a disagreement could not
-///     round-trip. (The declared `ops_data_size`, by contrast, is emitted verbatim even
-///     when it disagrees with the body — the parser preserves that § 6.10.2
-///     non-conformance, so the writer reproduces it rather than rejecting.)
-/// - [`WriteError::ValueTooWide`] / [`WriteError::ValueOutOfRange`] from the
-///   primitive writers for a field value outside its descriptor's domain.
-///
-/// All checks run before any bit reaches `writer` (the body is drafted into a
-/// scratch and appended only on full success), so a rejected model leaves `writer`
-/// unchanged and the writer never panics.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_operating_point_set(
     writer: &mut BitWriter,
     ops: &OperatingPointSet,
     obu_xlayer_id: ExtendedLayerId,
 ) -> WriteResult<()> {
-    if !writer.is_byte_aligned() {
-        return Err(WriteError::WriterNotByteAligned);
-    }
+    writer.draft_aligned(|scratch| {
+        ensure_ops(ops.xlayer_id == obu_xlayer_id, "xlayer_id")?;
+        scratch.write_flag(ops.reset_flag)?;
+        scratch.write_bits_u8(ops.ops_id, OPS_ID_BITS)?;
+        scratch.write_bits_u8(ops.ops_cnt, OPS_COUNT_BITS)?;
 
-    if ops.xlayer_id != obu_xlayer_id {
-        return Err(non_canonical("xlayer_id"));
-    }
-    let is_global = obu_xlayer_id.is_global();
-
-    let mut scratch = BitWriter::new();
-    scratch.write_flag(ops.reset_flag)?;
-    scratch.write_bits_u8(ops.ops_id, OPS_ID_BITS)?;
-    scratch.write_bits_u8(ops.ops_cnt, OPS_COUNT_BITS)?;
-
-    if ops.ops_cnt == 0 {
-        reject_reset_invariants(ops)?;
-    } else {
+        if ops.ops_cnt == 0 {
+            return reject_reset_invariants(ops);
+        }
         let priority = ops
             .priority
             .ok_or_else(|| non_canonical("reset_branch_field"))?;
@@ -164,68 +63,47 @@ pub fn write_operating_point_set(
         scratch.write_flag(ops.intent_present)?;
         scratch.write_flag(ops.ptl_present)?;
         scratch.write_flag(ops.color_info_present)?;
-        if is_global {
-            let idc = ops
-                .mlayer_info_idc
-                .ok_or_else(|| non_canonical("mlayer_info_idc_scope"))?;
-            if ops.local_reserved_2bits.is_some() {
-                return Err(non_canonical("local_reserved_scope"));
-            }
-            scratch.write_bits_u8(idc, OPS_RESERVED_2BITS)?;
+        let scope_2bits = if obu_xlayer_id.is_global() {
+            ensure_ops(ops.local_reserved_2bits.is_none(), "local_reserved_scope")?;
+            ops.mlayer_info_idc
+                .ok_or_else(|| non_canonical("mlayer_info_idc_scope"))?
         } else {
-            let reserved = ops
-                .local_reserved_2bits
-                .ok_or_else(|| non_canonical("local_reserved_scope"))?;
-            if ops.mlayer_info_idc.is_some() {
-                return Err(non_canonical("mlayer_info_idc_scope"));
-            }
-            scratch.write_bits_u8(reserved, OPS_RESERVED_2BITS)?;
-        }
+            ensure_ops(ops.mlayer_info_idc.is_none(), "mlayer_info_idc_scope")?;
+            ops.local_reserved_2bits
+                .ok_or_else(|| non_canonical("local_reserved_scope"))?
+        };
+        scratch.write_bits_u8(scope_2bits, OPS_RESERVED_2BITS)?;
 
-        if ops.payloads.len() != usize::from(ops.ops_cnt) {
-            return Err(non_canonical("payload_count"));
-        }
+        ensure_ops(
+            ops.payloads.len() == usize::from(ops.ops_cnt),
+            "payload_count",
+        )?;
         for (index, payload) in ops.payloads.iter().enumerate() {
-            if usize::from(payload.index) != index {
-                return Err(non_canonical("payload_index"));
-            }
-            write_operating_point_payload(&mut scratch, ops, obu_xlayer_id, payload)?;
+            ensure_ops(usize::from(payload.index) == index, "payload_index")?;
+            write_operating_point_payload(scratch, ops, obu_xlayer_id, payload)?;
         }
-    }
-
-    writer.append(&scratch)
+        Ok(())
+    })
 }
 
-/// Rejects a reset (`ops_cnt == 0`) OPS that stores any of the `ops_cnt > 0`-gated
-/// fields, which the § 5.10 parser leaves `None`/`false`/empty.
 fn reject_reset_invariants(ops: &OperatingPointSet) -> WriteResult<()> {
-    if ops.priority.is_some() || ops.intent.is_some() {
-        return Err(non_canonical("reset_branch_field"));
-    }
-    if ops.intent_present {
-        return Err(non_canonical("intent_present_reset"));
-    }
-    if ops.ptl_present {
-        return Err(non_canonical("ptl_present_reset"));
-    }
-    if ops.color_info_present {
-        return Err(non_canonical("color_present_reset"));
-    }
-    if ops.mlayer_info_idc.is_some() {
-        return Err(non_canonical("mlayer_info_idc_scope"));
-    }
-    if ops.local_reserved_2bits.is_some() {
-        return Err(non_canonical("local_reserved_scope"));
-    }
-    if !ops.payloads.is_empty() {
-        return Err(non_canonical("payload_count"));
+    for (ok, what) in [
+        (
+            ops.priority.is_none() && ops.intent.is_none(),
+            "reset_branch_field",
+        ),
+        (!ops.intent_present, "intent_present_reset"),
+        (!ops.ptl_present, "ptl_present_reset"),
+        (!ops.color_info_present, "color_present_reset"),
+        (ops.mlayer_info_idc.is_none(), "mlayer_info_idc_scope"),
+        (ops.local_reserved_2bits.is_none(), "local_reserved_scope"),
+        (ops.payloads.is_empty(), "payload_count"),
+    ] {
+        ensure_ops(ok, what)?;
     }
     Ok(())
 }
 
-/// Writes one `operating_point_payload()` (AV2 v1.0.0 § 5.11): `ops_data_size`
-/// `leb128()`, the gated body, then `byte_alignment()`. `opsBytes` is re-derived
-/// from the emitted body and must equal the model's declared `ops_data_size`.
 fn write_operating_point_payload(
     scratch: &mut BitWriter,
     ops: &OperatingPointSet,
@@ -278,13 +156,6 @@ fn write_operating_point_payload(
     scratch.append(&body)
 }
 
-/// Writes the top-level PTL structure of a payload in parse order (before
-/// `ops_color_info()`): `ops_aggregate_info()` for a global OPS (gated on
-/// `ops_ptl_present_flag`), or the single `ops_seq_profile_tier_level_info()` for a
-/// local OPS (also gated, targeting the OBU's own layer, stored on the lone entry).
-/// For the local branch the single xlayer entry is validated structurally here (so
-/// its PTL can be written in parse order); the entry's `ops_mlayer_info()` is written
-/// later by [`write_xlayer_section`].
 fn write_top_level_ptl(
     body: &mut BitWriter,
     ops: &OperatingPointSet,
@@ -326,10 +197,6 @@ fn write_top_level_ptl(
     Ok(())
 }
 
-/// Writes the payload's xlayer section (§ 5.11): for a global OPS, `ops_xlayer_map`
-/// `f(31)` then a per-set-bit loop of the optional per-layer PTL and the
-/// `ops_mlayer_info_idc`-driven mlayer source; for a local OPS, the single entry's
-/// `ops_mlayer_info()`.
 fn write_xlayer_section(
     body: &mut BitWriter,
     ops: &OperatingPointSet,
@@ -362,8 +229,6 @@ fn write_xlayer_section(
     Ok(())
 }
 
-/// Writes one global xlayer entry: its optional per-layer PTL (gated on
-/// `ops_ptl_present_flag`) then the `ops_mlayer_info_idc`-driven mlayer source.
 fn write_global_entry(
     body: &mut BitWriter,
     ops: &OperatingPointSet,
@@ -374,8 +239,6 @@ fn write_global_entry(
     write_global_mlayer_source(body, ops.mlayer_info_idc, &entry.mlayer)
 }
 
-/// Writes an entry's `ops_seq_profile_tier_level_info()` (§ 5.11.2) when
-/// `ops_ptl_present_flag` is set, rejecting a presence/target mismatch.
 fn write_entry_ptl(
     body: &mut BitWriter,
     ops: &OperatingPointSet,
@@ -404,11 +267,6 @@ fn write_entry_ptl(
     Ok(())
 }
 
-/// Writes a global entry's mlayer source per `ops_mlayer_info_idc` (§ 5.11): `idc 0`
-/// and the reserved `idc 3` code nothing (`Absent`); `idc 1` codes
-/// `ops_mlayer_info()` (`Explicit`); `idc 2` codes `ops_mlayer_explicit_info_flag`
-/// then either `ops_mlayer_info()` (`Explicit`) or the embedded reference
-/// (`Inherited`). A source that disagrees with `idc` is rejected.
 fn write_global_mlayer_source(
     body: &mut BitWriter,
     mlayer_info_idc: Option<u8>,
@@ -441,16 +299,12 @@ fn write_global_mlayer_source(
     }
 }
 
-/// Writes `ops_decoder_model_info()` (AV2 v1.0.0 § 5.11.3).
 fn write_ops_decoder_model_info(body: &mut BitWriter, dm: &OpsDecoderModelInfo) -> WriteResult<()> {
     body.write_uvlc(dm.decoder_buffer_delay)?;
     body.write_uvlc(dm.encoder_buffer_delay)?;
     body.write_flag(dm.low_delay_mode_flag)
 }
 
-/// Writes `ops_color_info()` (AV2 v1.0.0 § 5.11.4): `ops_color_description_idc`
-/// `rg(2)`, the explicit color triple iff that idc is `0`, then
-/// `ops_full_range_flag` `f(1)`.
 fn write_ops_color_info(body: &mut BitWriter, color: &OpsColorInfo) -> WriteResult<()> {
     body.write_rg(color.color_description_idc, OPS_COLOR_DESCRIPTION_RG)?;
     if color.color_description_idc == 0 {
@@ -475,25 +329,28 @@ fn write_ops_color_info(body: &mut BitWriter, color: &OpsColorInfo) -> WriteResu
     body.write_flag(color.full_range_flag)
 }
 
-/// Writes `ops_mlayer_info()` (AV2 v1.0.0 § 5.11.5): `ops_mlayer_map` `f(8)` then
-/// one `ops_tlayer_map` `f(4)` per set bit of the map in ascending order. The
-/// `tlayer_maps` set must match the map's set bits exactly to round-trip.
 fn write_ops_mlayer_info(body: &mut BitWriter, mlayer: &OpsMlayerInfo) -> WriteResult<()> {
     let expected = (0..OPS_MLAYER_MAP_LAYERS).filter(|j| mlayer.mlayer_map & (1u8 << j) != 0);
-    if mlayer.tlayer_maps.len() != expected.clone().count() {
-        return Err(non_canonical("mlayer_tlayer_maps"));
-    }
+    ensure_ops(
+        mlayer.tlayer_maps.len() == expected.clone().count(),
+        "mlayer_tlayer_maps",
+    )?;
     body.write_bits_u8(mlayer.mlayer_map, OPS_MLAYER_MAP_BITS)?;
     for (&(layer, tlayer_map), expected_layer) in mlayer.tlayer_maps.iter().zip(expected) {
-        if layer != expected_layer {
-            return Err(non_canonical("mlayer_tlayer_maps"));
-        }
+        ensure_ops(layer == expected_layer, "mlayer_tlayer_maps")?;
         body.write_bits_u8(tlayer_map, OPS_TLAYER_MAP_BITS)?;
     }
     Ok(())
 }
 
-/// Helper constructing the OPS-specific non-canonical reject with a stable `what`.
+fn ensure_ops(cond: bool, what: &'static str) -> WriteResult<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(non_canonical(what))
+    }
+}
+
 fn non_canonical(what: &'static str) -> WriteError {
     WriteError::NonCanonicalOperatingPointSet { what }
 }

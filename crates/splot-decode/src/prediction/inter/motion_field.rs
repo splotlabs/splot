@@ -41,10 +41,10 @@ impl MotionBandSlot {
 ///
 /// The canonical `PipelineFrame` owns this handle before reconstruction derives
 /// the field. Reconstruction fills it exactly once; `RuntimeReferenceBuffer`
-/// resolves it from the retained frame in `build_store`, and [`Self::field`]
+/// resolves it from the retained frame in `build_store`, and `Self::field`
 /// fails closed rather than reporting an absent field as no motion.
 #[derive(Clone, Debug)]
-pub(crate) struct MotionFieldHandle(Arc<MotionFieldPublication>);
+pub struct MotionFieldHandle(Arc<MotionFieldPublication>);
 
 impl MotionFieldHandle {
     #[cfg(test)]
@@ -53,7 +53,7 @@ impl MotionFieldHandle {
     }
 
     /// Names a field that is already derived.
-    pub(crate) fn settled(field: TemporalMotionField) -> Self {
+    pub fn settled(field: TemporalMotionField) -> Self {
         let layout = field.layout();
         let metadata = field.metadata();
         let field = Arc::new(field);

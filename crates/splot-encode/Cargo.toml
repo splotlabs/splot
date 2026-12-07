@@ -18,7 +18,7 @@ workspace = true
 [dependencies]
 fearless_simd.workspace = true
 md-5.workspace = true
-splot-core.workspace = true
+splot-core = { workspace = true, features = ["bitstream-writer"] }
 splot-decode.workspace = true
 splot-parallel.workspace = true
 splot-recon.workspace = true

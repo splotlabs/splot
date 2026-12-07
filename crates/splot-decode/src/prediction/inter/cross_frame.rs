@@ -93,7 +93,7 @@ pub(crate) fn resolve_cdf_load(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn choose_primary_secondary_ref_frame(
+pub fn choose_primary_secondary_ref_frame(
     signal_primary_ref_frame: Option<bool>,
     primary_ref_frame: Option<u8>,
     ref_frame_idx: &[u32],

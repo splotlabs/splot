@@ -107,7 +107,7 @@ impl CompoundDerivedMvState {
         global_mvs: [MotionVector; 2],
         temporal: Option<&TemporalMvView<'_>>,
     ) {
-        let pending = core::mem::replace(&mut self.pending, FixedStack::new());
+        let pending = core::mem::take(&mut self.pending);
         for source in pending.iter() {
             self.derive(
                 block,

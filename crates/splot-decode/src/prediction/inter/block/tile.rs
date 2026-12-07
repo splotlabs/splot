@@ -18,7 +18,7 @@ pub(super) use admission::project_temporal_band;
 
 use admission::TileCommit;
 pub(super) use admission::prepare_scheduled_tile;
-pub(crate) use admission::{ScheduledTileRecon, ScheduledTileWorkspace};
+pub use admission::{ScheduledTileRecon, ScheduledTileWorkspace};
 
 use super::super::MotionFieldHandle;
 use super::temporal::MotionFieldUnits;

@@ -18,7 +18,7 @@ use super::UnitWindow;
 use crate::bitstream::tile_payload::BlockSymbolTraceReadError;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct GdfState {
+pub struct GdfState {
     active: bool,
     block_size: usize,
     gdf_size4_mask: usize,
@@ -30,7 +30,7 @@ pub(crate) struct GdfState {
 impl GdfState {
     /// Lays out one tile's state, on the grid a spent tile state left when
     /// `spare` carries one.
-    pub(crate) fn for_tile(
+    pub fn for_tile(
         &self,
         mi_rows: Range<usize>,
         mi_cols: Range<usize>,
@@ -60,7 +60,7 @@ impl GdfState {
         })
     }
 
-    pub(crate) fn new(
+    pub fn new(
         mi_rows: usize,
         mi_cols: usize,
         sequence: &SequenceHeader,
@@ -158,7 +158,7 @@ impl GdfState {
     /// `frontier` codes (§ 5.20.10.3), if any.
     #[expect(clippy::inline_always, reason = "measured: a per-leaf guard")]
     #[inline(always)]
-    pub(crate) fn unit_for(&self, frontier: &DecodeBlockFrontier) -> Option<(usize, usize)> {
+    pub fn unit_for(&self, frontier: &DecodeBlockFrontier) -> Option<(usize, usize)> {
         if !self.active
             || frontier.is_chroma_part()
             || (frontier.r | frontier.c) & self.gdf_size4_mask != 0
@@ -172,12 +172,12 @@ impl GdfState {
     }
 
     /// The units of this tile state in raster order, which is their coding order.
-    pub(crate) fn units(&self) -> impl Iterator<Item = (usize, usize)> {
+    pub fn units(&self) -> impl Iterator<Item = (usize, usize)> {
         self.window.units()
     }
 
     /// `GdfBlkSize`, `0` when no block codes `use_gdf`.
-    pub(crate) const fn block_size(&self) -> usize {
+    pub const fn block_size(&self) -> usize {
         self.block_size
     }
 

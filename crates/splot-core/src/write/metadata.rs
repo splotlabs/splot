@@ -3,32 +3,6 @@
 
 //! AV2 metadata-OBU **writers** (`ENC-BITSTREAM-WRITER`) — the exact inverses of the
 //! § 5.17 metadata parsers in [`crate::headers::metadata`]:
-//!
-//! - [`write_metadata_short_obu`] — `metadata_short_obu()` (AV2 v1.0.0 § 5.17.2,
-//!   `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-2`): the 1-byte `muh_*` header, the
-//!   `metadata_type` `leb128()` (reproduced byte-exactly), and (unless cancelled) the bounded
-//!   `metadata_unit()`.
-//! - [`write_metadata_group_obu`] — `metadata_group_obu()` (AV2 v1.0.0 § 5.17.3,
-//!   `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-3`): the 1-byte group header, the
-//!   `metadata_unit_cnt_minus_1` `leb128()`, and each per-unit header + bounded
-//!   `metadata_unit()` with layer targeting and priority.
-//! - [`write_metadata_unit`] — `metadata_unit(metadataPayloadSize)` (AV2 v1.0.0 § 5.17.1,
-//!   `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-1`) plus the § 6.16.1
-//!   `metadata_unit_remaining_bit` zero padding to the declared size.
-//! - [`write_metadata_payload`] — the typed § 5.17.4 – § 5.17.13 child payloads, selected by
-//!   `metadata_type`.
-//!
-//! Serializes a parsed structure back to bits via [`BitWriter`]. The composing writers
-//! (`metadata_short_obu()`, `metadata_group_obu()`, and each unit) draft into a local scratch
-//! [`BitWriter`] and only [`BitWriter::append`] to the caller on full success, so a mid-composition
-//! reject never touches the caller (reject-before-write: every reject path leaves
-//! `writer.bit_len()` unchanged). The OBU `trailing_bits()` / `obuPayloadSize` are *not* written
-//! here — that is the OBU writer's job; these emit only the metadata-OBU payload content.
-//!
-//! The length-summarized payloads (ITU-T T.35, ICC, user data, and reserved/unknown raw) are not
-//! fully modeled by the parser, so their opaque bytes are supplied separately via a `passthrough`
-//! slice and re-emitted verbatim; the fully-modeled payloads and the cancel arms require an empty
-//! `passthrough`.
 
 use crate::headers::metadata::{
     BandUnits, BandingComponent, BandingHintsDetail, MetadataBandingHints,
@@ -40,38 +14,28 @@ use crate::types::ExtendedLayerId;
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 
-/// `muh_layer_idc` value `LAYER_VALUES` (AV2 § 6.16.3): the metadata applies to an explicitly
-/// signaled set of layer values, so the layer maps are present.
 const LAYER_VALUES: u8 = 3;
-/// `muh_layer_idc` / `muh_persistence_idc` are `f(3)` (AV2 § 5.17.2 / § 5.17.3), so they fit `0..8`.
 const F3_MAX_PLUS_1: u8 = 8;
-/// `muh_reserved_zero_2bits` is `f(2)` and `metadata_necessity_idc` is `f(2)` — both fit `0..4`.
 const F2_MAX_PLUS_1: u8 = 4;
-/// `metadata_application_id` is `f(5)`, so it fits `0..32`.
 const F5_MAX_PLUS_1: u8 = 32;
-/// `muh_header_size` is `f(7)`, so it fits `0..128`.
 const MUH_HEADER_SIZE_MAX_PLUS_1: u8 = 128;
-/// `metadata_unit_cnt_minus_1` must be `< 16383` (AV2 § 5.17.3), the parser's bound.
 const METADATA_UNIT_CNT_MAX: u32 = 16383;
 
-/// Writes `value` as a `leb128()` (AV2 v1.0.0 § 4.11.6) occupying exactly `len` bytes (`1..=8`),
-/// padding a minimal encoding with continuation groups so a non-minimal parsed encoding
-/// round-trips byte-exactly. Byte `i` (0-based) is `((value >> (7*i)) & 0x7f)`, OR'd with `0x80`
-/// for every byte but the last; [`crate::bitio::BitReader::read_leb128`] then reparses to `value`
-/// consuming exactly `len` bytes.
-///
-/// # Errors
-/// Returns [`WriteError::NonCanonicalMetadata`] with the given `what` label if `len == 0`,
-/// `len > 8`, or `len < minimal_leb_len(value)` (the value needs more 7-bit groups than `len`).
+fn ensure_meta(cond: bool, what: &'static str) -> WriteResult<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(WriteError::NonCanonicalMetadata { what })
+    }
+}
+
 fn write_leb128_with_len(
     writer: &mut BitWriter,
     value: u32,
     len: usize,
     what: &'static str,
 ) -> WriteResult<()> {
-    if len == 0 || len > 8 || len < minimal_leb_len(value) {
-        return Err(WriteError::NonCanonicalMetadata { what });
-    }
+    ensure_meta(len != 0 && len <= 8 && len >= minimal_leb_len(value), what)?;
     for i in 0..len {
         let group = ((u64::from(value) >> (7 * i)) & 0x7f) as u8;
         let byte = if i < len - 1 { group | 0x80 } else { group };
@@ -80,7 +44,6 @@ fn write_leb128_with_len(
     Ok(())
 }
 
-/// Number of 7-bit groups a minimal `leb128()` encoding of `value` occupies (`1..=5`).
 fn minimal_leb_len(value: u32) -> usize {
     let mut remaining = value;
     let mut len = 1usize;
@@ -91,42 +54,19 @@ fn minimal_leb_len(value: u32) -> usize {
     len
 }
 
-/// Rejects a non-canonical `metadata_type` (AV2 § 6.16, Table 6.17): a
-/// [`MetadataType::Reserved`]`(v)` whose `v` the parser's [`MetadataType::from_value`] re-maps to a
-/// NAMED variant (`v` in `1..=10`) could never have been produced by the parser, and emitting its
-/// `leb128(v)` would reparse as that named type — breaking `read(write(x)) == x`. Mirrors the
-/// § 5.2.2 [`WriteError::NonCanonicalObuType`](crate::write::error::WriteError::NonCanonicalObuType)
-/// guard. Checked before any bit is written.
 fn check_canonical_metadata_type(metadata_type: MetadataType) -> WriteResult<()> {
-    if MetadataType::from_value(metadata_type.value()) != metadata_type {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "metadata_type_canonical",
-        });
-    }
-    Ok(())
+    ensure_meta(
+        MetadataType::from_value(metadata_type.value()) == metadata_type,
+        "metadata_type_canonical",
+    )
 }
 
 /// Writes `metadata_short_obu()` (AV2 v1.0.0 § 5.17.2,
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-2`), the inverse of
 /// [`crate::headers::metadata::parse_metadata_short`].
 ///
-/// Writes the 1-byte `muh_*` header, the `metadata_type` `leb128()` reproduced from the stored
-/// `metadata_type_leb128_bytes`, and — unless `muh_cancel_flag` — the bounded `metadata_unit()`
-/// with the same `passthrough`. The OBU `trailing_bits()` are the OBU writer's job. Drafted into a
-/// scratch [`BitWriter`] and appended only on full success, so a reject leaves `writer` untouched.
-///
-/// `passthrough` is the opaque length-summarized payload bytes for the unit (for the
-/// length-summarized payloads); it must be empty for a cancelled OBU and for fully-modeled
-/// payloads.
-///
 /// # Errors
-/// [`WriteError::WriterNotByteAligned`] if `writer` is not on a byte boundary;
-/// [`WriteError::NonCanonicalMetadata`]: a `muh_layer_idc` / `muh_persistence_idc` outside its
-/// `f(3)` field (`muh_field_domain`); a non-canonical `metadata_type` (`metadata_type_canonical`);
-/// a `unit` whose presence disagrees with `muh_cancel_flag` (`short_cancel_unit`); a non-empty
-/// `passthrough` on a cancelled OBU (`passthrough_len`); a `metadata_type_leb128_bytes` that cannot
-/// encode the value (`metadata_type_leb_len`); or any [`write_metadata_unit`] reject. Never writes a
-/// bit on error.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_metadata_short_obu(
     writer: &mut BitWriter,
     obu: &MetadataShortObu,
@@ -135,27 +75,17 @@ pub fn write_metadata_short_obu(
     if !writer.is_byte_aligned() {
         return Err(WriteError::WriterNotByteAligned);
     }
-    if obu.muh_layer_idc >= F3_MAX_PLUS_1 || obu.muh_persistence_idc >= F3_MAX_PLUS_1 {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "muh_field_domain",
-        });
-    }
+    ensure_meta(
+        obu.muh_layer_idc < F3_MAX_PLUS_1 && obu.muh_persistence_idc < F3_MAX_PLUS_1,
+        "muh_field_domain",
+    )?;
     check_canonical_metadata_type(obu.metadata_type)?;
+    ensure_meta(
+        obu.muh_cancel_flag != obu.unit.is_some(),
+        "short_cancel_unit",
+    )?;
     if obu.muh_cancel_flag {
-        if obu.unit.is_some() {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "short_cancel_unit",
-            });
-        }
-        if !passthrough.is_empty() {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "passthrough_len",
-            });
-        }
-    } else if obu.unit.is_none() {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "short_cancel_unit",
-        });
+        ensure_meta(passthrough.is_empty(), "passthrough_len")?;
     }
 
     let mut scratch = BitWriter::new();
@@ -170,11 +100,10 @@ pub fn write_metadata_short_obu(
         "metadata_type_leb_len",
     )?;
     if let Some(unit) = obu.unit.as_ref() {
-        if unit.metadata_type != obu.metadata_type {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "type_payload_mismatch",
-            });
-        }
+        ensure_meta(
+            unit.metadata_type == obu.metadata_type,
+            "type_payload_mismatch",
+        )?;
         write_metadata_unit(&mut scratch, unit, passthrough)?;
     }
     writer.append(&scratch)
@@ -184,18 +113,8 @@ pub fn write_metadata_short_obu(
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-3`), the inverse of
 /// [`crate::headers::metadata::parse_metadata_group`].
 ///
-/// Writes the 1-byte group header, the `metadata_unit_cnt_minus_1` `leb128()` (minimal — its byte
-/// count is not modeled), and each per-unit header + bounded `metadata_unit()`. `obu_xlayer_id`
-/// selects the global-vs-local layer-map branch exactly as the parser does. `passthrough[i]` is the
-/// opaque slice for unit `i`; `passthrough.len()` must equal `obu.units.len()`. Drafted into a
-/// scratch [`BitWriter`] and appended only on full success.
-///
 /// # Errors
-/// [`WriteError::WriterNotByteAligned`] if `writer` is not on a byte boundary;
-/// [`WriteError::NonCanonicalMetadata`]: a `passthrough` length that disagrees with the unit count
-/// (`group_passthrough_count`); an empty or over-large unit count (`group_unit_count`); a
-/// `metadata_necessity_idc` / `metadata_application_id` outside its field (`group_header_domain`);
-/// or any per-unit reject. Never writes a bit on error.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_metadata_group_obu(
     writer: &mut BitWriter,
     obu: &MetadataGroupObu,
@@ -205,27 +124,20 @@ pub fn write_metadata_group_obu(
     if !writer.is_byte_aligned() {
         return Err(WriteError::WriterNotByteAligned);
     }
-    if passthrough.len() != obu.units.len() {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "group_passthrough_count",
-        });
-    }
-    if obu.units.is_empty() {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "group_unit_count",
-        });
-    }
+    ensure_meta(
+        passthrough.len() == obu.units.len(),
+        "group_passthrough_count",
+    )?;
+    ensure_meta(!obu.units.is_empty(), "group_unit_count")?;
     let cnt_minus_1 = (obu.units.len() - 1) as u64;
-    if cnt_minus_1 >= u64::from(METADATA_UNIT_CNT_MAX) {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "group_unit_count",
-        });
-    }
-    if obu.metadata_necessity_idc >= F2_MAX_PLUS_1 || obu.metadata_application_id >= F5_MAX_PLUS_1 {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "group_header_domain",
-        });
-    }
+    ensure_meta(
+        cnt_minus_1 < u64::from(METADATA_UNIT_CNT_MAX),
+        "group_unit_count",
+    )?;
+    ensure_meta(
+        obu.metadata_necessity_idc < F2_MAX_PLUS_1 && obu.metadata_application_id < F5_MAX_PLUS_1,
+        "group_header_domain",
+    )?;
 
     let mut scratch = BitWriter::new();
     scratch.write_flag(obu.metadata_is_suffix)?;
@@ -238,12 +150,6 @@ pub fn write_metadata_group_obu(
     writer.append(&scratch)
 }
 
-/// The opaque `passthrough` byte length a standalone [`MetadataUnit`] consumes when written by
-/// [`write_metadata_unit`] (AV2 v1.0.0 § 5.17.9 – § 5.17.13,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-9`): the length-summarized blob length for
-/// the four blob payloads (ITU-T T.35, ICC, user-data, unknown-raw), else `0` (a fully-modeled
-/// payload carries no passthrough). Mirrors the per-payload `require_passthrough_len` checks in
-/// [`write_metadata_payload`]; the round-trip harness uses it to size the metadata passthrough.
 pub(crate) fn metadata_unit_passthrough_len(unit: &MetadataUnit) -> usize {
     match &unit.payload {
         MetadataPayload::ItutT35(p) => p.payload_len,
@@ -254,11 +160,6 @@ pub(crate) fn metadata_unit_passthrough_len(unit: &MetadataUnit) -> usize {
     }
 }
 
-/// The opaque `passthrough` byte length the metadata-group unit `unit` consumes when written by
-/// [`write_metadata_group_obu`] (AV2 v1.0.0 § 5.17.3,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-3`): `0` for a cancelled unit (it carries no
-/// `metadata_unit`), else its inner unit's [`metadata_unit_passthrough_len`]. Lets a caller holding
-/// one flat passthrough split it per unit; [`write_metadata_group_obu_flat`] is that caller.
 pub(crate) fn metadata_group_unit_passthrough_len(unit: &MetadataGroupUnit) -> usize {
     if unit.muh_cancel_flag {
         return 0;
@@ -276,11 +177,7 @@ pub(crate) fn metadata_group_unit_passthrough_len(unit: &MetadataGroupUnit) -> u
 /// without the caller pre-splitting.
 ///
 /// # Errors
-/// Every [`write_metadata_group_obu`] error, plus [`WriteError::NonCanonicalMetadata`] with
-/// `what == "group_passthrough_len"` when the per-unit blob lengths do not sum to exactly
-/// `passthrough.len()` (the flat blob does not match the modeled units). The split uses
-/// checked slice bounds, so a constructed over-large blob length rejects rather than
-/// panicking. Never writes a bit on error.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_metadata_group_obu_flat(
     writer: &mut BitWriter,
     obu: &MetadataGroupObu,
@@ -300,27 +197,20 @@ pub fn write_metadata_group_obu_flat(
         slices.push(unit_bytes);
         remaining = rest;
     }
-    if !remaining.is_empty() {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "group_passthrough_len",
-        });
-    }
+    ensure_meta(remaining.is_empty(), "group_passthrough_len")?;
     write_metadata_group_obu(writer, obu, obu_xlayer_id, &slices)
 }
 
-/// Writes one `metadata_group_obu()` per-unit header plus its `metadata_unit()` (AV2 v1.0.0
-/// § 5.17.3), into the caller’s whole-group scratch writer.
 fn write_metadata_group_unit(
     writer: &mut BitWriter,
     unit: &MetadataGroupUnit,
     obu_xlayer_id: ExtendedLayerId,
     passthrough: &[u8],
 ) -> WriteResult<()> {
-    if unit.muh_header_size >= MUH_HEADER_SIZE_MAX_PLUS_1 {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "muh_header_size_domain",
-        });
-    }
+    ensure_meta(
+        unit.muh_header_size < MUH_HEADER_SIZE_MAX_PLUS_1,
+        "muh_header_size_domain",
+    )?;
     check_canonical_metadata_type(unit.metadata_type)?;
 
     writer.write_leb128(unit.metadata_type.value())?;
@@ -328,11 +218,7 @@ fn write_metadata_group_unit(
     writer.write_flag(unit.muh_cancel_flag)?;
 
     if unit.muh_cancel_flag {
-        if !passthrough.is_empty() {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "passthrough_len",
-            });
-        }
+        ensure_meta(passthrough.is_empty(), "passthrough_len")?;
         write_group_unit_cancel(writer, unit)?;
     } else {
         write_group_unit_body(writer, unit, obu_xlayer_id, passthrough)?;
@@ -340,36 +226,26 @@ fn write_metadata_group_unit(
     Ok(())
 }
 
-/// Writes the cancelled `metadata_group_obu()` per-unit tail (AV2 v1.0.0 § 5.17.3,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-3`): all `muh_*`
-/// fields and the unit are absent, and `muh_header_size` zero header-extension bytes follow.
 fn write_group_unit_cancel(scratch: &mut BitWriter, unit: &MetadataGroupUnit) -> WriteResult<()> {
-    if unit.muh_payload_size.is_some()
-        || unit.muh_layer_idc.is_some()
-        || unit.muh_persistence_idc.is_some()
-        || unit.muh_priority.is_some()
-        || unit.muh_reserved_zero_2bits.is_some()
-        || unit.muh_xlayer_map.is_some()
-        || !unit.muh_mlayer_maps.is_empty()
-        || unit.unit.is_some()
-    {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "group_cancel_fields",
-        });
-    }
-    if unit.header_extension_len != usize::from(unit.muh_header_size) {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "muh_header_size",
-        });
-    }
+    ensure_meta(
+        unit.muh_payload_size.is_none()
+            && unit.muh_layer_idc.is_none()
+            && unit.muh_persistence_idc.is_none()
+            && unit.muh_priority.is_none()
+            && unit.muh_reserved_zero_2bits.is_none()
+            && unit.muh_xlayer_map.is_none()
+            && unit.muh_mlayer_maps.is_empty()
+            && unit.unit.is_none(),
+        "group_cancel_fields",
+    )?;
+    ensure_meta(
+        unit.header_extension_len == usize::from(unit.muh_header_size),
+        "muh_header_size",
+    )?;
     scratch.write_zero_bits((unit.header_extension_len as u64).saturating_mul(8));
     Ok(())
 }
 
-/// Writes the non-cancel `metadata_group_obu()` per-unit body (AV2 v1.0.0 § 5.17.3,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-3`): the
-/// `muh_payload_size` `leb128()` padded to fill `muh_header_size`, the two fixed `muh_*` bytes,
-/// the layer maps, the header-extension bytes, and the bounded `metadata_unit()`.
 fn write_group_unit_body(
     scratch: &mut BitWriter,
     unit: &MetadataGroupUnit,
@@ -392,18 +268,14 @@ fn write_group_unit_body(
         unit.unit.as_ref(),
     )
     else {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "group_noncancel_fields",
-        });
+        return ensure_meta(false, "group_noncancel_fields").map(|()| unreachable!());
     };
-    if muh_layer_idc >= F3_MAX_PLUS_1
-        || muh_persistence_idc >= F3_MAX_PLUS_1
-        || muh_reserved_zero_2bits >= F2_MAX_PLUS_1
-    {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "muh_field_domain",
-        });
-    }
+    ensure_meta(
+        muh_layer_idc < F3_MAX_PLUS_1
+            && muh_persistence_idc < F3_MAX_PLUS_1
+            && muh_reserved_zero_2bits < F2_MAX_PLUS_1,
+        "muh_field_domain",
+    )?;
 
     let layer_map_bytes = check_layer_maps(unit, muh_layer_idc, obu_xlayer_id)?;
 
@@ -415,23 +287,19 @@ fn write_group_unit_body(
         .ok_or(WriteError::NonCanonicalMetadata {
             what: "muh_header_size",
         })?;
-    if !(1..=8).contains(&payload_size_bytes)
-        || payload_size_bytes < minimal_leb_len(muh_payload_size)
-    {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "muh_payload_size_leb_len",
-        });
-    }
-    if metadata_unit.payload_size != muh_payload_size as usize {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "muh_payload_size",
-        });
-    }
-    if metadata_unit.metadata_type != unit.metadata_type {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "type_payload_mismatch",
-        });
-    }
+    ensure_meta(
+        (1..=8).contains(&payload_size_bytes)
+            && payload_size_bytes >= minimal_leb_len(muh_payload_size),
+        "muh_payload_size_leb_len",
+    )?;
+    ensure_meta(
+        metadata_unit.payload_size == muh_payload_size as usize,
+        "muh_payload_size",
+    )?;
+    ensure_meta(
+        metadata_unit.metadata_type == unit.metadata_type,
+        "type_payload_mismatch",
+    )?;
 
     write_leb128_with_len(
         scratch,
@@ -448,8 +316,6 @@ fn write_group_unit_body(
     write_metadata_unit(scratch, metadata_unit, passthrough)
 }
 
-/// Validates the modeled `muh_xlayer_map` / `muh_mlayer_maps` against the § 6.16.3 layer-map branch
-/// and returns the number of bytes they occupy in `muh_header_size`.
 fn check_layer_maps(
     unit: &MetadataGroupUnit,
     muh_layer_idc: u8,
@@ -457,37 +323,30 @@ fn check_layer_maps(
 ) -> WriteResult<usize> {
     if muh_layer_idc == LAYER_VALUES {
         if obu_xlayer_id.is_global() {
-            let Some(xlayer_map) = unit.muh_xlayer_map else {
-                return Err(WriteError::NonCanonicalMetadata {
+            let xlayer_map = unit
+                .muh_xlayer_map
+                .ok_or(WriteError::NonCanonicalMetadata {
                     what: "layer_map_presence",
-                });
-            };
+                })?;
             let set_bits = (xlayer_map & 0x7fff_ffff).count_ones() as usize;
-            if unit.muh_mlayer_maps.len() != set_bits {
-                return Err(WriteError::NonCanonicalMetadata {
-                    what: "layer_map_count",
-                });
-            }
+            ensure_meta(unit.muh_mlayer_maps.len() == set_bits, "layer_map_count")?;
             Ok(4 + set_bits)
         } else {
-            if unit.muh_xlayer_map.is_some() || unit.muh_mlayer_maps.len() != 1 {
-                return Err(WriteError::NonCanonicalMetadata {
-                    what: "layer_map_count",
-                });
-            }
+            ensure_meta(
+                unit.muh_xlayer_map.is_none() && unit.muh_mlayer_maps.len() == 1,
+                "layer_map_count",
+            )?;
             Ok(1)
         }
     } else {
-        if unit.muh_xlayer_map.is_some() || !unit.muh_mlayer_maps.is_empty() {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "layer_map_count",
-            });
-        }
+        ensure_meta(
+            unit.muh_xlayer_map.is_none() && unit.muh_mlayer_maps.is_empty(),
+            "layer_map_count",
+        )?;
         Ok(0)
     }
 }
 
-/// Writes the § 6.16.3 layer maps in parser order (validated by [`check_layer_maps`]).
 fn write_layer_maps(
     scratch: &mut BitWriter,
     unit: &MetadataGroupUnit,
@@ -508,16 +367,8 @@ fn write_layer_maps(
 /// `metadata_unit_remaining_bit` zero padding to the declared `payload_size`, the inverse of
 /// `parse_metadata_unit`.
 ///
-/// The typed payload is drafted into a local scratch via [`write_metadata_payload`]; it must not
-/// exceed `payload_size * 8` bits. The drafted payload is appended and the remaining bits up to the
-/// declared size are written as zero padding (§ 6.16.1 "can take any value" — the writer emits the
-/// canonical zero). Validated before any bit is written to the caller.
-///
 /// # Errors
-/// [`WriteError::NonCanonicalMetadata`]: a `metadata_type` that disagrees with the payload variant
-/// (`type_payload_mismatch`); a `payload_size` inconsistent with the payload (`unit_payload_size`);
-/// a typed payload that overflows the declared size (`payload_overflows_size`); or any
-/// [`write_metadata_payload`] reject. Never writes a bit to the caller on error.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_metadata_unit(
     writer: &mut BitWriter,
     unit: &MetadataUnit,
@@ -529,31 +380,22 @@ pub fn write_metadata_unit(
     write_metadata_payload(&mut scratch, &unit.payload, passthrough)?;
     let typed_bits = scratch.bit_len();
     let target_bits = (unit.payload_size as u64).saturating_mul(8);
-    if typed_bits > target_bits {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "payload_overflows_size",
-        });
-    }
+    ensure_meta(typed_bits <= target_bits, "payload_overflows_size")?;
     writer.append(&scratch)?;
     writer.write_zero_bits(target_bits - typed_bits);
     Ok(())
 }
 
-/// Validates a [`MetadataUnit`]'s `metadata_type` matches its payload variant and its
-/// `payload_size` is consistent with the payload (AV2 v1.0.0 § 5.17.1 / § 6.16.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-1`).
 fn check_unit_type_and_size(unit: &MetadataUnit) -> WriteResult<()> {
     check_canonical_metadata_type(unit.metadata_type)?;
-    if !type_matches_payload(unit.metadata_type, &unit.payload) {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "type_payload_mismatch",
-        });
-    }
-    if unit.payload_size as u64 > u64::from(u32::MAX) {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "unit_payload_size",
-        });
-    }
+    ensure_meta(
+        type_matches_payload(unit.metadata_type, &unit.payload),
+        "type_payload_mismatch",
+    )?;
+    ensure_meta(
+        u32::try_from(unit.payload_size).is_ok(),
+        "unit_payload_size",
+    )?;
     let consistent = match &unit.payload {
         MetadataPayload::IccProfile(p) => unit.payload_size == p.payload_len,
         MetadataPayload::UnknownRaw(p) => unit.payload_size == p.raw_len,
@@ -566,55 +408,18 @@ fn check_unit_type_and_size(unit: &MetadataUnit) -> WriteResult<()> {
         }
         _ => true,
     };
-    if !consistent {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "unit_payload_size",
-        });
-    }
-    Ok(())
+    ensure_meta(consistent, "unit_payload_size")
 }
 
 /// Returns `true` if `metadata_type` selects `payload`'s variant (AV2 § 6.16, Table 6.17).
-pub const fn type_matches_payload(metadata_type: MetadataType, payload: &MetadataPayload) -> bool {
-    matches!(
-        (metadata_type, payload),
-        (MetadataType::HdrCll, MetadataPayload::HdrCll(_))
-            | (MetadataType::HdrMdcv, MetadataPayload::HdrMdcv(_))
-            | (MetadataType::ItutT35, MetadataPayload::ItutT35(_))
-            | (MetadataType::Timecode, MetadataPayload::Timecode(_))
-            | (
-                MetadataType::DecodedFrameHash,
-                MetadataPayload::DecodedFrameHash(_)
-            )
-            | (MetadataType::BandingHints, MetadataPayload::BandingHints(_))
-            | (MetadataType::IccProfile, MetadataPayload::IccProfile(_))
-            | (MetadataType::ScanType, MetadataPayload::ScanType(_))
-            | (
-                MetadataType::TemporalPointInfo,
-                MetadataPayload::TemporalPointInfo(_)
-            )
-            | (
-                MetadataType::UserDataUnregistered,
-                MetadataPayload::UserDataUnregistered(_)
-            )
-            | (MetadataType::Reserved(_), MetadataPayload::UnknownRaw(_))
-    )
-}
+pub use crate::headers::metadata::type_matches_payload;
 
 /// Writes the typed metadata payload (AV2 v1.0.0 § 5.17.4 – § 5.17.13,
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-4`), the inverse of
 /// `parse_metadata_payload`.
 ///
-/// `passthrough` carries the opaque length-summarized bytes for the four blob payloads (ITU-T
-/// T.35, ICC, user data, and reserved/unknown raw); it must be empty for the fully-modeled
-/// payloads. All multi-bit fields are written MSB-first (`f(n)`).
-///
 /// # Errors
-/// [`WriteError::NonCanonicalMetadata`] for any field out of its `f(n)` domain, an `Option`
-/// presence that disagrees with its gating flag, a vector length that disagrees with its derived
-/// count, or a `passthrough` length that disagrees with the modeled blob length; plus any
-/// underlying [`WriteError`] from a primitive write. Never writes a bit to the caller on error
-/// (each blob and field is validated before its write).
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_metadata_payload(
     writer: &mut BitWriter,
     payload: &MetadataPayload,
@@ -667,32 +472,14 @@ pub fn write_metadata_payload(
     }
 }
 
-/// Rejects a non-empty `passthrough` for a fully-modeled payload (AV2 v1.0.0 § 5.17,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17`).
 fn require_empty_passthrough(passthrough: &[u8]) -> WriteResult<()> {
-    if passthrough.is_empty() {
-        Ok(())
-    } else {
-        Err(WriteError::NonCanonicalMetadata {
-            what: "passthrough_len",
-        })
-    }
+    ensure_meta(passthrough.is_empty(), "passthrough_len")
 }
 
-/// Rejects a `passthrough` whose length disagrees with the modeled blob length (AV2 v1.0.0 § 5.17,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17`).
 fn require_passthrough_len(passthrough: &[u8], expected: usize) -> WriteResult<()> {
-    if passthrough.len() == expected {
-        Ok(())
-    } else {
-        Err(WriteError::NonCanonicalMetadata {
-            what: "passthrough_len",
-        })
-    }
+    ensure_meta(passthrough.len() == expected, "passthrough_len")
 }
 
-/// Writes `metadata_hdr_mdcv()` (AV2 v1.0.0 § 5.17.6,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-6`).
 fn write_hdr_mdcv(writer: &mut BitWriter, p: &MetadataHdrMdcv) -> WriteResult<()> {
     for i in 0..3 {
         writer.write_bits(u32::from(p.primary_chromaticity_x[i]), 16)?;
@@ -704,19 +491,15 @@ fn write_hdr_mdcv(writer: &mut BitWriter, p: &MetadataHdrMdcv) -> WriteResult<()
     writer.write_bits(p.luminance_min, 32)
 }
 
-/// Writes `metadata_itut_t35()` (AV2 v1.0.0 § 5.17.4,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-4`).
 fn write_itut_t35(
     writer: &mut BitWriter,
     p: &MetadataItutT35,
     passthrough: &[u8],
 ) -> WriteResult<()> {
-    let ext_present = p.itu_t_t35_country_code == 0xFF;
-    if ext_present != p.itu_t_t35_country_code_extension_byte.is_some() {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "itut_t35_extension",
-        });
-    }
+    ensure_meta(
+        (p.itu_t_t35_country_code == 0xFF) == p.itu_t_t35_country_code_extension_byte.is_some(),
+        "itut_t35_extension",
+    )?;
     require_passthrough_len(passthrough, p.payload_len)?;
     writer.write_bits_u8(p.itu_t_t35_country_code, 8)?;
     if let Some(ext) = p.itu_t_t35_country_code_extension_byte {
@@ -725,8 +508,6 @@ fn write_itut_t35(
     writer.write_le(passthrough)
 }
 
-/// Writes `metadata_timecode()` (AV2 v1.0.0 § 5.17.7,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-7`).
 fn write_timecode(writer: &mut BitWriter, p: &MetadataTimecode) -> WriteResult<()> {
     check_timecode_encodable(p)?;
 
@@ -762,86 +543,61 @@ fn write_timecode(writer: &mut BitWriter, p: &MetadataTimecode) -> WriteResult<(
     Ok(())
 }
 
-/// Validates a [`MetadataTimecode`]'s presence chains and field domains (AV2 v1.0.0 § 5.17.7,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-7`), before any
-/// bit is written.
 fn check_timecode_encodable(p: &MetadataTimecode) -> WriteResult<()> {
-    if p.counting_type >= 32
-        || p.n_frames >= 512
-        || p.seconds_value.is_some_and(|v| v >= 64)
-        || p.minutes_value.is_some_and(|v| v >= 64)
-        || p.hours_value.is_some_and(|v| v >= 32)
-        || p.time_offset_length >= 32
-    {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "timecode_domain",
-        });
-    }
+    ensure_meta(
+        p.counting_type < 32
+            && p.n_frames < 512
+            && p.seconds_value.is_none_or(|v| v < 64)
+            && p.minutes_value.is_none_or(|v| v < 64)
+            && p.hours_value.is_none_or(|v| v < 32)
+            && p.time_offset_length < 32,
+        "timecode_domain",
+    )?;
     if p.full_timestamp_flag {
-        if p.seconds_value.is_none() || p.minutes_value.is_none() || p.hours_value.is_none() {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "timecode_presence",
-            });
-        }
-    } else if (p.minutes_value.is_some() && p.seconds_value.is_none())
-        || (p.hours_value.is_some() && p.minutes_value.is_none())
-    {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "timecode_presence",
-        });
+        ensure_meta(
+            p.seconds_value.is_some() && p.minutes_value.is_some() && p.hours_value.is_some(),
+            "timecode_presence",
+        )?;
+    } else {
+        ensure_meta(
+            (p.minutes_value.is_none() || p.seconds_value.is_some())
+                && (p.hours_value.is_none() || p.minutes_value.is_some()),
+            "timecode_presence",
+        )?;
     }
-    if (p.time_offset_length > 0) != p.time_offset_value.is_some() {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "timecode_presence",
-        });
-    }
+    ensure_meta(
+        (p.time_offset_length > 0) == p.time_offset_value.is_some(),
+        "timecode_presence",
+    )?;
     if let Some(offset) = p.time_offset_value {
         let length = u32::from(p.time_offset_length);
-        if length < 32 && offset >= (1u32 << length) {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "timecode_domain",
-            });
-        }
+        ensure_meta(length >= 32 || offset < (1u32 << length), "timecode_domain")?;
     }
     Ok(())
 }
 
-/// Writes `metadata_scan_type()` (AV2 v1.0.0 § 5.17.10,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-10`).
 fn write_scan_type(writer: &mut BitWriter, p: MetadataScanType) -> WriteResult<()> {
-    if p.mps_pic_struct_type >= 32 || p.mps_source_scan_type_idc >= 4 {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "scan_type_domain",
-        });
-    }
+    ensure_meta(
+        p.mps_pic_struct_type < 32 && p.mps_source_scan_type_idc < 4,
+        "scan_type_domain",
+    )?;
     writer.write_bits_u8(p.mps_pic_struct_type, 5)?;
     writer.write_bits_u8(p.mps_source_scan_type_idc, 2)?;
     writer.write_flag(p.mps_duplicate_flag)
 }
 
-/// Writes `metadata_decoded_frame_hash()` (AV2 v1.0.0 § 5.17.12,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-12`).
 fn write_decoded_frame_hash(
     writer: &mut BitWriter,
     p: &MetadataDecodedFrameHash,
 ) -> WriteResult<()> {
-    if p.hash_type >= 16 || p.reserved >= 2 {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "frame_hash_domain",
-        });
-    }
-    if p.per_plane {
-        let expected = if p.is_monochrome { 1 } else { 3 };
-        if p.plane_hashes.len() != expected || p.frame_hash.is_some() {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "frame_hash_presence",
-            });
-        }
-    } else if !p.plane_hashes.is_empty() || p.frame_hash.is_none() {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "frame_hash_presence",
-        });
-    }
+    ensure_meta(p.hash_type < 16 && p.reserved < 2, "frame_hash_domain")?;
+    let expected = if p.is_monochrome { 1 } else { 3 };
+    let valid_presence = if p.per_plane {
+        p.plane_hashes.len() == expected && p.frame_hash.is_none()
+    } else {
+        p.plane_hashes.is_empty() && p.frame_hash.is_some()
+    };
+    ensure_meta(valid_presence, "frame_hash_presence")?;
 
     writer.write_bits_u8(p.hash_type, 4)?;
     writer.write_flag(p.per_plane)?;
@@ -858,14 +614,11 @@ fn write_decoded_frame_hash(
     Ok(())
 }
 
-/// Writes `metadata_banding_hints()` (AV2 v1.0.0 § 5.17.8,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-8`).
 fn write_banding_hints(writer: &mut BitWriter, p: &MetadataBandingHints) -> WriteResult<()> {
-    if !p.coding_banding_present_flag && p.hints.is_some() {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "banding_hints_presence",
-        });
-    }
+    ensure_meta(
+        p.coding_banding_present_flag || p.hints.is_none(),
+        "banding_hints_presence",
+    )?;
     if let Some(detail) = p.hints.as_ref() {
         check_banding_detail_encodable(detail)?;
     }
@@ -881,19 +634,16 @@ fn write_banding_hints(writer: &mut BitWriter, p: &MetadataBandingHints) -> Writ
     Ok(())
 }
 
-/// Validates a [`BandingHintsDetail`] (AV2 v1.0.0 § 5.17.8,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-8`) before any bit is written.
 fn check_banding_detail_encodable(detail: &BandingHintsDetail) -> WriteResult<()> {
-    let expected_components = if detail.three_color_components_flag {
+    let expected = if detail.three_color_components_flag {
         3
     } else {
         1
     };
-    if detail.components.len() != expected_components {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "banding_component_count",
-        });
-    }
+    ensure_meta(
+        detail.components.len() == expected,
+        "banding_component_count",
+    )?;
     for component in &detail.components {
         if component.banding_in_component_present_flag {
             let (Some(width), Some(step)) = (
@@ -904,17 +654,13 @@ fn check_banding_detail_encodable(detail: &BandingHintsDetail) -> WriteResult<()
                     what: "banding_component_fields",
                 });
             };
-            if width >= 64 || step >= 16 {
-                return Err(WriteError::NonCanonicalMetadata {
-                    what: "banding_component_domain",
-                });
-            }
-        } else if component.max_band_width_minus_4.is_some()
-            || component.max_band_step_minus_1.is_some()
-        {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "banding_component_fields",
-            });
+            ensure_meta(width < 64 && step < 16, "banding_component_domain")?;
+        } else {
+            ensure_meta(
+                component.max_band_width_minus_4.is_none()
+                    && component.max_band_step_minus_1.is_none(),
+                "banding_component_fields",
+            )?;
         }
     }
     if let Some(band_units) = detail.band_units.as_ref() {
@@ -923,45 +669,35 @@ fn check_banding_detail_encodable(detail: &BandingHintsDetail) -> WriteResult<()
     Ok(())
 }
 
-/// Validates a [`BandUnits`] (AV2 v1.0.0 § 5.17.8,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-8`) before any bit is written.
 fn check_band_units_encodable(band_units: &BandUnits) -> WriteResult<()> {
-    if band_units.num_band_units_rows_minus_1 >= 32 || band_units.num_band_units_cols_minus_1 >= 32
-    {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "band_units_domain",
-        });
-    }
+    ensure_meta(
+        band_units.num_band_units_rows_minus_1 < 32 && band_units.num_band_units_cols_minus_1 < 32,
+        "band_units_domain",
+    )?;
     let rows = usize::from(band_units.num_band_units_rows_minus_1) + 1;
     let cols = usize::from(band_units.num_band_units_cols_minus_1) + 1;
-    if let Some(varying) = band_units.varying_size.as_ref()
-        && (varying.band_block_in_luma_samples >= 8
-            || varying.vert_size_in_band_blocks_minus_1.len() != rows
-            || varying.horz_size_in_band_blocks_minus_1.len() != cols
-            || varying
-                .vert_size_in_band_blocks_minus_1
-                .iter()
-                .any(|&v| v >= 32)
-            || varying
-                .horz_size_in_band_blocks_minus_1
-                .iter()
-                .any(|&v| v >= 32))
-    {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "band_units_varying",
-        });
+    if let Some(varying) = band_units.varying_size.as_ref() {
+        ensure_meta(
+            varying.band_block_in_luma_samples < 8
+                && varying.vert_size_in_band_blocks_minus_1.len() == rows
+                && varying.horz_size_in_band_blocks_minus_1.len() == cols
+                && varying
+                    .vert_size_in_band_blocks_minus_1
+                    .iter()
+                    .all(|&v| v < 32)
+                && varying
+                    .horz_size_in_band_blocks_minus_1
+                    .iter()
+                    .all(|&v| v < 32),
+            "band_units_varying",
+        )?;
     }
-    if band_units.banding_in_band_unit_present.len() != rows.saturating_mul(cols) {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "band_units_present_count",
-        });
-    }
-    Ok(())
+    ensure_meta(
+        band_units.banding_in_band_unit_present.len() == rows.saturating_mul(cols),
+        "band_units_present_count",
+    )
 }
 
-/// Writes a [`BandingHintsDetail`] (AV2 v1.0.0 § 5.17.8,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-8`), validated by
-/// [`check_banding_detail_encodable`].
 fn write_banding_detail(writer: &mut BitWriter, detail: &BandingHintsDetail) -> WriteResult<()> {
     writer.write_flag(detail.three_color_components_flag)?;
     for component in &detail.components {
@@ -974,8 +710,6 @@ fn write_banding_detail(writer: &mut BitWriter, detail: &BandingHintsDetail) -> 
     Ok(())
 }
 
-/// Writes one [`BandingComponent`] (AV2 v1.0.0 § 5.17.8,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-8`).
 fn write_banding_component(writer: &mut BitWriter, component: BandingComponent) -> WriteResult<()> {
     writer.write_flag(component.banding_in_component_present_flag)?;
     if let (Some(width), Some(step)) = (
@@ -988,9 +722,6 @@ fn write_banding_component(writer: &mut BitWriter, component: BandingComponent) 
     Ok(())
 }
 
-/// Writes a [`BandUnits`] (AV2 v1.0.0 § 5.17.8,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-8`), validated by
-/// [`check_band_units_encodable`].
 fn write_band_units(writer: &mut BitWriter, band_units: &BandUnits) -> WriteResult<()> {
     writer.write_bits_u8(band_units.num_band_units_rows_minus_1, 5)?;
     writer.write_bits_u8(band_units.num_band_units_cols_minus_1, 5)?;
@@ -1004,8 +735,6 @@ fn write_band_units(writer: &mut BitWriter, band_units: &BandUnits) -> WriteResu
     Ok(())
 }
 
-/// Writes a [`VaryingBandUnits`] (AV2 v1.0.0 § 5.17.8,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-8`).
 fn write_varying_band_units(writer: &mut BitWriter, varying: &VaryingBandUnits) -> WriteResult<()> {
     writer.write_bits_u8(varying.band_block_in_luma_samples, 3)?;
     for &vert in &varying.vert_size_in_band_blocks_minus_1 {
@@ -1017,14 +746,6 @@ fn write_varying_band_units(writer: &mut BitWriter, varying: &VaryingBandUnits) 
     Ok(())
 }
 
-/// Reparses a `metadata_short_obu()` payload, used by the tests; kept here so the `include!`d test
-/// files can drive a true round-trip without re-exporting the parser's private helpers.
-///
-/// The writer emits only the metadata-OBU payload *content* (header + type + unit); the OBU
-/// `trailing_bits()` are the OBU writer's job, so `parse_metadata_short` is driven with
-/// `obuPayloadSize = bytes.len() + 1` (the missing one-byte trailing_bits), matching the
-/// `metadataPayloadSize = obuPayloadSize - 2 - Leb128Bytes` derivation (§ 5.17.2). The parser
-/// bounds the unit to `metadataPayloadSize` and never reads the absent trailing byte.
 #[cfg(test)]
 fn reparse_short(bytes: &[u8]) -> crate::error::Result<MetadataShortObu> {
     let mut reader = crate::bitio::BitReader::new(bytes, crate::span::ByteOffset::new(0));

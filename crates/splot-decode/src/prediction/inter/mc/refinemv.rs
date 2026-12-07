@@ -870,6 +870,7 @@ fn tip_refinemv_sad<S: Simd, const N: usize>(
     })
 }
 
+#[inline]
 fn search_range_allowed(candidates: [MotionVector; 2]) -> bool {
     candidates.into_iter().all(|mv| {
         [mv.row, mv.col].into_iter().all(|component| {

@@ -29,6 +29,29 @@ const MAX_UNSCALED_TILE: usize = 256;
 /// block to reference 0, zero motion vector, skip, and `EIGHTTAP_SHARP`. With bridge
 /// frame filters disabled by § 5.18.2, the resulting coded frame is a sharp-filtered,
 /// zero-motion prediction from the selected reference, including reference scaling.
+#[expect(clippy::too_many_arguments)]
+pub fn reconstruct_u16(
+    backend: splot_core::simd::SimdBackend,
+    held: &HeldFrameSamples<'_, u16>,
+    partition: SequencePartitionConfig,
+    frame_is_intra: bool,
+    frame_size: FrameSize,
+    visible: PlaneRect,
+    output_index: u64,
+    offset: ByteOffset,
+) -> Result<DecodedFrame<u16>> {
+    reconstruct(
+        backend,
+        held,
+        partition,
+        frame_is_intra,
+        frame_size,
+        visible,
+        output_index,
+        offset,
+    )
+}
+
 #[cold]
 #[inline(never)]
 #[expect(clippy::too_many_arguments)]
@@ -157,7 +180,7 @@ fn visit_bridge_rects(
 /// motion vector (§ 5.20.5.2, § 7.2).
 #[cold]
 #[inline(never)]
-pub(crate) fn motion_field(
+pub fn motion_field(
     frame_size: FrameSize,
     sb_h4: usize,
     current_order_hint: u32,

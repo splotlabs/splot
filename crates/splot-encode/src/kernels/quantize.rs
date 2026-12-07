@@ -36,7 +36,7 @@ use splot_recon::{BitDepth, qm_weighted_quantizer};
 use super::{KernelBuffer, KernelError};
 
 /// The largest coded `Quant` magnitude.
-const MAX_LEVEL: u32 = splot_decode::encoder_syntax::MAX_QUANT_MAGNITUDE - 1;
+const MAX_LEVEL: u32 = crate::encoder_syntax::MAX_QUANT_MAGNITUDE - 1;
 
 /// The § 7.14.4 `dqHigh & 0xFFFFFF` mask width.
 const PRODUCT_BITS: u32 = 24;

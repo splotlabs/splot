@@ -9,7 +9,7 @@
 use super::super::find_mv_stack::reduce_warp_model;
 use super::*;
 
-pub(crate) fn read_warp_inter_mode_syntax(
+pub(super) fn read_warp_inter_mode_syntax(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     force_integer_mv: bool,
@@ -294,7 +294,7 @@ fn read_warp_newmv_tail(
     })
 }
 
-pub(crate) fn inter_mv_read_config(core: &FrameHeaderCore) -> Result<MvReadConfig> {
+pub fn inter_mv_read_config(core: &FrameHeaderCore) -> Result<MvReadConfig> {
     let precision = core
         .inter
         .as_ref()
@@ -304,7 +304,7 @@ pub(crate) fn inter_mv_read_config(core: &FrameHeaderCore) -> Result<MvReadConfi
 }
 
 /// The frame-level AV2 § 5.20.7.13 `is_mvd_sign_derive_allowed` guards.
-pub(crate) fn frame_mvd_sign_derivation_allowed(
+pub fn frame_mvd_sign_derivation_allowed(
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,
     frame_config: MvReadConfig,
@@ -319,7 +319,7 @@ pub(crate) fn frame_mvd_sign_derivation_allowed(
 
 /// AV2 § 5.20.7.13 `is_mvd_sign_derive_allowed` of a block whose frame
 /// passes [`frame_mvd_sign_derivation_allowed`] as `frame_allowed`.
-pub(crate) const fn inter_mvd_sign_derivation_allowed(
+pub const fn inter_mvd_sign_derivation_allowed(
     frame_allowed: bool,
     single_mode: u8,
     use_amvd: bool,
@@ -332,7 +332,7 @@ pub(crate) const fn inter_mvd_sign_derivation_allowed(
 }
 
 /// AV2 § 5.20.7.13 block-scope guards for `is_mvd_sign_derive_allowed`.
-pub(crate) fn mvd_sign_derivation_block_scope_allowed(
+pub fn mvd_sign_derivation_block_scope_allowed(
     motion_mode: MotionMode,
     skip_mode: bool,
     compound_ref_mv_idx: Option<usize>,
@@ -346,7 +346,7 @@ pub(crate) fn mvd_sign_derivation_block_scope_allowed(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn read_warp_extend_syntax(
+pub(super) fn read_warp_extend_syntax(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     sequence: &SequenceHeader,
@@ -383,7 +383,7 @@ pub(crate) fn read_warp_extend_syntax(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(crate) fn read_warp_newmv_delta_syntax(
+pub(super) fn read_warp_newmv_delta_syntax(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     sequence: &SequenceHeader,
@@ -417,7 +417,7 @@ pub(crate) fn read_warp_newmv_delta_syntax(
     })
 }
 
-pub(crate) fn read_warpmv_delta_syntax(
+pub(super) fn read_warpmv_delta_syntax(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     mv_config: MvReadConfig,
@@ -486,7 +486,7 @@ fn read_warp_ref_idx(
     Ok(ref_warp_idx)
 }
 
-pub(super) const WEDGE_ANGLE_DIST_TO_INDEX: [[i8; 4]; 20] = [
+pub const WEDGE_ANGLE_DIST_TO_INDEX: [[i8; 4]; 20] = [
     [-1, 0, 1, 2],
     [3, 4, 5, 6],
     [7, 8, 9, 10],
@@ -750,7 +750,7 @@ fn read_warp_delta_param(
     Ok(warp_delta_scale(value, negative, high_precision))
 }
 
-pub(super) const fn warp_delta_scale(value: u8, negative: bool, high_precision: bool) -> i32 {
+pub const fn warp_delta_scale(value: u8, negative: bool, high_precision: bool) -> i32 {
     let step_bits = WARP_DELTA_STEP_BITS + 1 - high_precision as u32;
     let magnitude = (value as i32) << step_bits;
     if negative { -magnitude } else { magnitude }

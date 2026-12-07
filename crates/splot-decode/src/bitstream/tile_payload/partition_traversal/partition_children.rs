@@ -19,7 +19,7 @@ use super::{
 const MAX_CHILD_CALLS: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TilePartitionChildCalls {
+pub struct TilePartitionChildCalls {
     calls: [TilePartitionCall; MAX_CHILD_CALLS],
     chroma_refs: [ChromaRefGeometry; MAX_CHILD_CALLS],
     len: usize,
@@ -34,18 +34,18 @@ impl TilePartitionChildCalls {
         }
     }
 
-    pub(crate) fn as_slice(&self) -> &[TilePartitionCall] {
+    pub fn as_slice(&self) -> &[TilePartitionCall] {
         &self.calls[..self.len]
     }
 
     /// The inherited chroma reference block of each call in [`Self::as_slice`].
-    pub(crate) fn chroma_refs(&self) -> &[ChromaRefGeometry] {
+    pub fn chroma_refs(&self) -> &[ChromaRefGeometry] {
         &self.chroma_refs[..self.len]
     }
 }
 
 /// Where a partition's child calls go, in syntax order.
-pub(crate) trait ChildCallSink {
+pub trait ChildCallSink {
     type Error: From<TilePartitionTraversalError>;
 
     /// `chroma_ref` is the block `call` inherits as its chroma reference
@@ -296,7 +296,7 @@ fn push_four_way_children<S: ChildCallSink>(
 }
 
 /// `call`'s child calls; `chroma_ref` is `call`'s own chroma reference block.
-pub(crate) fn child_calls(
+pub fn child_calls(
     call: TilePartitionCall,
     chroma_ref: ChromaRefGeometry,
     partition: PartitionType,

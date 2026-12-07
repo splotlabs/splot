@@ -8,22 +8,22 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct BawpParseInput {
-    pub(crate) allow_bawp: bool,
-    pub(crate) reference_scaled: bool,
-    pub(crate) frame_is_switch: bool,
-    pub(crate) single_mode: u8,
-    pub(crate) use_amvd: bool,
-    pub(crate) n4w: usize,
-    pub(crate) n4h: usize,
-    pub(crate) has_chroma: bool,
-    pub(crate) avail_up: bool,
-    pub(crate) avail_left: bool,
+pub struct BawpParseInput {
+    pub allow_bawp: bool,
+    pub reference_scaled: bool,
+    pub frame_is_switch: bool,
+    pub single_mode: u8,
+    pub use_amvd: bool,
+    pub n4w: usize,
+    pub n4h: usize,
+    pub has_chroma: bool,
+    pub avail_up: bool,
+    pub avail_left: bool,
 }
 
 /// Whether a single-reference block of `input` reads `use_bawp`
 /// (§ 5.20.7.6).
-pub(crate) const fn bawp_signal_allowed(input: BawpParseInput) -> bool {
+pub const fn bawp_signal_allowed(input: BawpParseInput) -> bool {
     input.allow_bawp
         && !input.reference_scaled
         && !input.frame_is_switch
@@ -32,7 +32,7 @@ pub(crate) const fn bawp_signal_allowed(input: BawpParseInput) -> bool {
         && input.n4h >= 2
 }
 
-pub(crate) fn read_bawp_syntax(
+pub fn read_bawp_syntax(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     input: BawpParseInput,
@@ -78,7 +78,7 @@ pub(crate) fn read_bawp_syntax(
     })
 }
 
-pub(crate) fn explicit_bawp_context(single_mode: u8, use_amvd: bool) -> usize {
+pub fn explicit_bawp_context(single_mode: u8, use_amvd: bool) -> usize {
     if single_mode == SINGLE_MODE_NEARMV {
         0
     } else if single_mode == SINGLE_MODE_NEWMV && use_amvd {

@@ -337,7 +337,7 @@ fn ext_segmentation_exercises_skip_globalmv_temporal_ext_and_per_segment_qm() {
 fn ext_segmentation_keeps_globalmv_lambda_neutral_and_respects_chroma_changes() {
     let mut preset = *crate::preset::Preset::new(6).unwrap().params();
     preset.segmentation = 2;
-    let mut inter_header = splot_core::headers::frame::EncoderSegmentation::default();
+    let mut inter_header = crate::headers::EncoderSegmentation::default();
     inter_header.alt_q[0] = Some(-10);
     inter_header.globalmv_mask = 1 << crate::segmentation::GLOBALMV_SEGMENT;
     assert_eq!(
@@ -348,7 +348,7 @@ fn ext_segmentation_keeps_globalmv_lambda_neutral_and_respects_chroma_changes() 
         ),
         0
     );
-    let mut intra_header = splot_core::headers::frame::EncoderSegmentation::default();
+    let mut intra_header = crate::headers::EncoderSegmentation::default();
     intra_header.alt_q[usize::from(crate::segmentation::GLOBALMV_SEGMENT)] = Some(10);
     assert!(
         crate::segmentation::segment_lambda_log2(

@@ -38,7 +38,7 @@ fn cdef_index0_context_uses_zero_strength_neighbours_in_same_superblock() {
 
 #[test]
 fn cdef_index0_context_uses_the_frame_superblock_size() {
-    let mut sequence = splot_core::headers::frame::build_minimal_intra_sequence_header().unwrap();
+    let (mut sequence, _) = crate::test_support::minimal_intra_sequence_and_core();
     let partition = sequence.partition.as_mut().unwrap();
     partition.use_256x256_superblock = true;
     partition.use_128x128_superblock = false;

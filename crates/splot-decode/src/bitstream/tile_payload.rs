@@ -5,29 +5,28 @@
 //!
 //! Feature tracking: `DECODE-TILE-PAYLOAD-BOUNDARY`.
 
-mod block_decoded_state;
-mod cdf;
-mod coeff_loop;
-mod coeff_state;
-pub mod encoder_syntax;
-mod general_intra_block;
-mod general_intra_residual;
+pub mod block_decoded_state;
+pub mod cdf;
+pub mod coeff_loop;
+pub mod coeff_state;
+pub mod general_intra_block;
+pub mod general_intra_residual;
 mod input;
-mod intra_joint_modes;
-mod mi_size_state;
-mod partition;
-mod partition_allowed;
-mod partition_size;
-mod partition_traversal;
+pub mod intra_joint_modes;
+pub mod mi_size_state;
+pub mod partition;
+pub mod partition_allowed;
+pub mod partition_size;
+pub mod partition_traversal;
 #[cfg(test)]
 #[path = "tile_payload/test_support_tests.rs"]
 mod test_support;
-mod tile_frontier;
+pub mod tile_frontier;
 
 use core::fmt;
 use std::sync::Arc;
 
-use cdf::{TileCdfError, TileCdfPolicyInput, TileCdfWorkUnitBoundary, tile_cdf_save_policy};
+pub use cdf::{TileCdfError, TileCdfPolicyInput, TileCdfWorkUnitBoundary, tile_cdf_save_policy};
 use splot_core::headers::tile_group::{TileFramingDefect, TileGroupFraming};
 use splot_core::segment::MAX_SEGMENTS;
 use splot_core::span::{ByteOffset, ByteSpan};
@@ -36,17 +35,17 @@ use splot_core::types::ObuType;
 
 use crate::{DecodeLimitError, DecodeLimitName, DecodeLimitOp, DecodeLimits};
 
-pub(crate) use block_decoded_state::{TileBlockDecodedState, TileBlockDecodedStateError};
+pub use block_decoded_state::{TileBlockDecodedState, TileBlockDecodedStateError};
 #[cfg(test)]
-pub(crate) use cdf::block_context::IntraJointMode;
+pub use cdf::block_context::IntraJointMode;
+pub use cdf::block_context::IntraYMode;
 pub use cdf::block_context::SupportedChromaMode;
-pub(crate) use cdf::block_context::{
-    IntraYMode, IntraYModeClass, MrlSelection, SupportedDirectionalLumaMode,
-};
-pub(crate) use cdf::block_read::{BlockSymbolTraceReadError, read_row, row_at};
-pub(crate) use cdf::{
-    COMPOUND_MODE_NON_JOINT_CDF_ROW_LEN, COMPOUND_MODE_SAME_REFS_CDF_ROW_LEN, FrameCdfSubset,
-    MvCdfSelector, PB_MV_PRECISION_CDF_ROW_LEN, TileCdfSelector, TileCdfSubset,
+pub(crate) use cdf::block_context::{IntraYModeClass, MrlSelection, SupportedDirectionalLumaMode};
+pub use cdf::block_read::BlockSymbolTraceReadError;
+pub(crate) use cdf::block_read::{read_row, row_at};
+pub(crate) use cdf::{COMPOUND_MODE_NON_JOINT_CDF_ROW_LEN, COMPOUND_MODE_SAME_REFS_CDF_ROW_LEN};
+pub use cdf::{
+    FrameCdfSubset, MvCdfSelector, PB_MV_PRECISION_CDF_ROW_LEN, TileCdfSelector, TileCdfSubset,
 };
 #[cfg(test)]
 pub(crate) use coeff_loop::{
@@ -56,7 +55,7 @@ pub(crate) use coeff_loop::{
     read_quant::CoeffReadQuantError,
 };
 pub(crate) use coeff_loop::{CoeffParseErrorClass, classify_coeff_parse_error};
-pub(crate) use coeff_state::{CoeffContextReset, TileCoeffContextState, TileCoeffStateError};
+pub use coeff_state::{CoeffContextReset, TileCoeffContextState, TileCoeffStateError};
 #[cfg(test)]
 pub(crate) use general_intra_block::GeneralIntraLumaBlockMode;
 pub(crate) use general_intra_block::{
@@ -65,18 +64,23 @@ pub(crate) use general_intra_block::{
     decode_general_intra_block_modes_with_fsc_context, decode_general_intra_chroma_block_mode,
     read_lossless_luma_tx_size, read_lossless_tx_size,
 };
+pub use general_intra_residual::LumaTxPartition;
 #[cfg(not(feature = "block-evidence"))]
 pub(crate) use general_intra_residual::decode_general_intra_plane_coeffs;
 #[cfg(feature = "block-evidence")]
 pub(crate) use general_intra_residual::decode_general_intra_plane_coeffs_observed as decode_general_intra_plane_coeffs;
 #[cfg(test)]
 pub(crate) use general_intra_residual::reconstruct_general_intra_chroma_cctx_pair_with_predictions;
+pub use general_intra_residual::{
+    CoeffBlock, GeneralIntraResidualError, IntraIstSyntax, LumaCoeffBlock,
+};
+#[cfg(feature = "block-evidence")]
+pub(crate) use general_intra_residual::{CoefficientCoding, evidence_dequant_params};
 pub(crate) use general_intra_residual::{
-    CoeffBlock, FrameQmScope, FrameQmSegmentScope, FrameQuantizerDeltasScope,
-    FrameQuantizerSnapshot, FrameUserQmLevel, FrameUserQmLevels, FrameUserQmScope,
-    GeneralIntraResidualError, IntraIstSyntax, LumaCoeffBlock, LumaTransformPartitionContext,
-    LumaTransformTypeContext, LumaTxPartition, PlaneCoeffBlock, PositionedLumaCoeffBlock,
-    ResidualScratch, TransformToolResidualPolicy, add_cctx_pair_residual_in_place_with,
+    FrameQmScope, FrameQmSegmentScope, FrameQuantizerDeltasScope, FrameQuantizerSnapshot,
+    FrameUserQmLevel, FrameUserQmLevels, FrameUserQmScope, LumaTransformPartitionContext,
+    LumaTransformTypeContext, PlaneCoeffBlock, PositionedLumaCoeffBlock, ResidualScratch,
+    TransformToolResidualPolicy, add_cctx_pair_residual_in_place_with,
     add_general_intra_coeff_block_residual_in_place_with, current_segment_lossless,
     is_cctx_geometry_allowed, luma_partition_record_fills_block,
     luma_transform_record_starts_in_frame, luma_transform_records_for_partition,
@@ -85,8 +89,6 @@ pub(crate) use general_intra_residual::{
     reconstruct_general_intra_coeff_block_rect_with_prediction_into_with,
     reconstruct_inter_coeff_block_residual_rect_into_with, with_residual_scratch,
 };
-#[cfg(feature = "block-evidence")]
-pub(crate) use general_intra_residual::{CoefficientCoding, evidence_dequant_params};
 #[cfg(test)]
 pub(crate) use general_intra_residual::{
     reconstruct_general_intra_coeff_block_rect_with_prediction_into, tx_size_from_dimensions,
@@ -99,40 +101,41 @@ pub(crate) use input::{
     TileFactsKind, TileGroupPositionFacts, plan_derived_tile_payload_boundary_with_scratch,
 };
 #[cfg(test)]
-pub(crate) use intra_joint_modes::IntraNeighbours;
-pub(crate) use intra_joint_modes::{
+pub use intra_joint_modes::IntraNeighbours;
+pub use intra_joint_modes::{
     FrameSegmentIdMap, LumaPalette, PALETTE_MAX_SIZE, TileSegmentIdState, TileSegmentIdStateError,
     neg_deinterleave,
 };
 #[cfg(test)]
-pub(crate) use mi_size_state::{PartitionNeighbours, UvEdges};
+pub use mi_size_state::{PartitionNeighbours, UvEdges};
 #[cfg(test)]
-pub(crate) use partition::PartitionDecisionError;
-#[cfg(test)]
-pub(crate) use partition_allowed::PartitionTreeType;
-pub(crate) use partition_allowed::get_plane_residual_size;
-pub(crate) use partition_size::BlockSize;
-pub(crate) use partition_traversal::BRU_ACTIVE;
-pub(crate) use partition_traversal::BRU_INACTIVE;
-pub(crate) use partition_traversal::LrUnitRestorationType;
-#[cfg(any(test, feature = "block-evidence"))]
-pub(crate) use partition_traversal::TilePartitionCall;
-pub(crate) use partition_traversal::TilePartitionTraversalUnsupported;
+pub use partition::PartitionDecisionError;
+pub use partition::PartitionType;
+#[doc(hidden)]
+pub use partition_allowed::PartitionTreeType;
+pub use partition_allowed::get_plane_residual_size;
+pub use partition_size::BlockSize;
+pub use partition_traversal::BRU_ACTIVE;
+pub use partition_traversal::BRU_INACTIVE;
+pub(crate) use partition_traversal::LeafDecoder;
+pub use partition_traversal::LrUnitRestorationType;
+pub use partition_traversal::TilePartitionCall;
+pub use partition_traversal::TilePartitionTraversalUnsupported;
 #[cfg(test)]
 pub(crate) use partition_traversal::tests::make_work_unit as make_test_work_unit;
 #[cfg(test)]
 pub(crate) use partition_traversal::tests::make_work_unit_at as make_test_work_unit_at;
-pub(crate) use partition_traversal::{
+pub use partition_traversal::{
     ChromaRefGeometry, DecodeBlockFrontier, DecodeBlockPart, DecodedLeafPublication,
-    GeneralIntraLeafMode, GeneralIntraPartitionTreeOutput, GeneralIntraTreeWalkError, LeafDecoder,
+    GeneralIntraLeafMode, GeneralIntraPartitionTreeOutput, GeneralIntraTreeWalkError,
     LeafNeighbours, TileTraversalStorage, visit_bridge_partition_leaves,
 };
-pub(crate) use partition_traversal::{
+pub use partition_traversal::{
     TilePartitionTraversalError, WienerNsLrSourceBlock, WienerNsLrUnitFilter,
 };
 #[cfg(test)]
 pub(crate) use test_support::encode_symbol_sequence;
-pub(crate) use tile_frontier::{
+pub use tile_frontier::{
     GeneralIntraMultiblockCursor, GeneralIntraMultiblockError, TilePartitionFrontierError,
     bridge_partition_frame_facts,
 };
@@ -515,7 +518,7 @@ impl DecodeTileWorkUnit {
     }
 
     #[must_use]
-    pub(crate) const fn cdf(&self) -> &TileCdfWorkUnitBoundary {
+    pub const fn cdf(&self) -> &TileCdfWorkUnitBoundary {
         &self.cdf
     }
 

@@ -11,7 +11,7 @@ use super::{CoeffLoopContextError, CoeffQuantPassError};
 pub(crate) mod geometry;
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CoeffOrdinaryPassError {
+pub enum CoeffOrdinaryPassError {
     #[error("ordinary coefficient pass scan walk failed: {0}")]
     Scan(#[from] CoeffLoopContextError),
     #[error("ordinary coefficient pass derived base/level first pass failed: {0}")]
@@ -25,7 +25,7 @@ pub(crate) enum CoeffOrdinaryPassError {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CoeffOrdinaryBranchError {
+pub enum CoeffOrdinaryBranchError {
     #[error("ordinary coefficient branch invalid transform size index {tx_size}")]
     InvalidTransformSize { tx_size: usize },
     #[error(

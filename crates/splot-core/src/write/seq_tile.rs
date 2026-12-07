@@ -5,37 +5,6 @@
 //! [`write_sequence_header`] (`ENC-BITSTREAM-WRITER`) — the inverses of the
 //! § 5.4.10 / § 5.4.2 parsers and `parse_sequence_header` in
 //! [`crate::headers::sequence`]:
-//!
-//! - [`write_sequence_filter_config`] — `sequence_filter_config()` (§ 5.4.10,
-//!   `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-10`).
-//! - [`write_sequence_tile_config`] — `sequence_tile_config()` (§ 5.4.2,
-//!   `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-2`), delegating to a
-//!   `write_tile_params` that re-derives the exact `tile_params()` signaled bits
-//!   (§ 5.18.7.3, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-3`) from the
-//!   stored [`TileParams`] / `SeqSbColStarts` / `SeqSbRowStarts` against the level/tier
-//!   superblock scaling tables.
-//! - [`write_sequence_header`] — `sequence_header_obu()` payload (§ 5.4.1,
-//!   `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`), composing the
-//!   general fields, the § 5.4.3 – § 5.4.8 config cascade, the filter config, the tile
-//!   config, and `film_grain_params_present` in § 5.4.1 read order. It writes the
-//!   **payload only** — the OBU header (§ 5.2.2) and `trailing_bits()` (§ 5.2.3) are the
-//!   caller's job, matching how the parser separates `open_bitstream_unit` from
-//!   `parse_sequence_header`.
-//!
-//! Serializes a parsed header back to bits via [`BitWriter`]. The universal contract is semantic `read(write(x)) == x` for every
-//! model the parser can produce:
-//! `parse_sequence_header(write_sequence_header(h)) == h`.
-//!
-//! **Re-derive, never store raw bits.** The tile config does not store the signaled
-//! `uniform_tile_spacing_flag` / `increment_tile_*_log2` / `width_in_sbs_minus_1`
-//! `ns()` bits; it stores the *derived* [`TileParams`] and the superblock start arrays.
-//! `write_tile_params` reproduces the exact bit sequence by re-running the parser's
-//! § 5.18.7.3 derivation forward (using the parser's level/tier scaling table) and
-//! a model whose derived state the parser could never have produced is rejected up front
-//! with a typed [`WriteError`] *before any bit is written* (reject-before-write). A
-//! reserved-level header the parser left as a bounded residual
-//! (`SequenceHeader::unimplemented_at`) cannot be re-emitted at all and is rejected with
-//! [`WriteError::UnwritableSequenceHeader`].
 
 use super::seq_config::check_field_width;
 #[cfg(test)]
@@ -58,43 +27,14 @@ use crate::write::seq_config::{
 };
 use crate::write::seq_header::{check_general_encodable, write_sequence_header_general};
 
-/// `seq_level_idx` value reserved for the unconstrained (no-level) tile case
-/// (AV2 v1.0.0 § 5.18.7.3: `if (seq_level_idx != 31)`). Duplicated locally because the
-/// parser's copy in [`crate::tile`] is private.
 const NO_LEVEL_IDX: u8 = 31;
 
 /// Writes `sequence_filter_config()` (AV2 v1.0.0 § 5.4.10,
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-10`), the exact inverse of
 /// [`crate::headers::sequence::parse_sequence_filter_config`].
 ///
-/// `single_picture` (`single_picture_header_flag`) and `seq_sb_size`
-/// (`get_seq_sb_size()`) are threaded in from the general / partition configs — never
-/// re-derived. `single_picture` gates the `CdefOnSkipTxfm` encoding (a single-picture
-/// header infers [`CdefOnSkipTxfm::Adaptive`] with no bits); `seq_sb_size` gates
-/// `gdf_unit_matches_sb_size` (signaled only when `enable_gdf && seq_sb_size == 64×64`).
-///
-/// Field writes (in § 5.4.10 read order): `disable_loopfilters_across_tiles`,
-/// `enable_cdef`, `enable_gdf` each `f(1)`; `gdf_unit_matches_sb_size` `f(1)` (only when
-/// `enable_gdf && seq_sb_size == Block64x64`); `enable_restoration` `f(1)`; when
-/// restoration is enabled, `lr_pc_wiener_disabled`, `lr_wiener_nonsep_disabled`,
-/// `lr_tools_uv_present` each `f(1)` and `lr_uv_wiener_nonsep_disabled` `f(1)` (only when
-/// `lr_tools_uv_present`, else mirrored from `lr_wiener_nonsep_disabled`); `enable_ccso`
-/// `f(1)`; `ccso_unit_matches_sb_size` `f(1)` (only when `enable_ccso`); the
-/// `CdefOnSkipTxfm` bit pattern (only when `!single_picture`); `df_par_bits_minus_2`
-/// `f(2)`. `lr_uv_pc_wiener_disabled` is always inferred `= enable_restoration` and is
-/// never signaled.
-///
-/// The model is fully validated before any bit is written.
-///
 /// # Errors
-/// - [`WriteError::NonCanonicalSequenceValue`] if a derived/inferred field disagrees with
-///   the § 5.4.10 re-derivation: `gdf_unit_matches_sb_size` set while its gate is false;
-///   `lr_uv_pc_wiener_disabled != enable_restoration`; the restoration fields non-default
-///   while `!enable_restoration`; `lr_uv_wiener_nonsep_disabled` not mirroring
-///   `lr_wiener_nonsep_disabled` while `!lr_tools_uv_present`; `lr_tools_uv_present` set
-///   while `!enable_restoration`; `ccso_unit_matches_sb_size` set while `!enable_ccso`; or
-///   `cdef_on_skip_txfm != Adaptive` while `single_picture`.
-/// - [`WriteError::ValueTooWide`] if `df_par_bits_minus_2` exceeds `f(2)`.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_sequence_filter_config(
     writer: &mut BitWriter,
     config: &SequenceFilterConfig,
@@ -139,7 +79,6 @@ pub fn write_sequence_filter_config(
     Ok(())
 }
 
-/// Validates that `config` is a model the § 5.4.10 parser could have produced.
 fn check_filter_encodable(
     config: &SequenceFilterConfig,
     single_picture: bool,
@@ -187,11 +126,6 @@ fn check_filter_encodable(
     Ok(())
 }
 
-/// The level/tier-derived bounds `tile_params()` (AV2 § 5.18.7.3) computes from the
-/// frame dimensions before reading any bit: the superblock grid, the per-axis tile-count
-/// log2 limits, and `minLog2Tiles`. Recomputed here exactly as
-/// [`crate::tile::parse_tile_layout`] does, so the writer's increment-loop / `ns()`
-/// inversions land on the same bit boundaries.
 pub(crate) struct TileGrid {
     mi_cols: u32,
     mi_rows: u32,
@@ -204,9 +138,6 @@ pub(crate) struct TileGrid {
     min_log2_tiles: u8,
 }
 
-/// Recomputes the § 5.18.7.3 pre-bit grid/scaling bounds, or `None` for a reserved
-/// `seq_level_idx` (no defined scaling factor — the parser's `Error::Unimplemented`
-/// case, which the writer surfaces as [`WriteError::UnwritableSequenceHeader`]).
 pub(crate) fn compute_tile_grid(input: &TileParamsInput) -> Option<TileGrid> {
     let sb4x4 = num_4x4_blocks_wide(input.sb_size);
     let sb_shift = mi_width_log2(input.sb_size);
@@ -248,28 +179,8 @@ pub(crate) fn compute_tile_grid(input: &TileParamsInput) -> Option<TileGrid> {
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-2`), the exact inverse of
 /// [`crate::headers::sequence::parse_sequence_tile_config`].
 ///
-/// `input` is the `tile_params(maxFrameWidth, maxFrameHeight, seqSbSize, seqSbSize, 0)`
-/// argument the parser builds from the general header and partition config (the sequence
-/// call site always passes `is_bridge = false`; an `is_bridge = true` input is rejected up
-/// front — see Errors).
-///
-/// Field writes (in § 5.4.2 read order): `seq_tile_info_present_flag` `f(1)`; when set,
-/// `allow_tile_info_change` `f(1)` then the `tile_params()` bits (see
-/// `write_tile_params`).
-///
-/// The model is fully validated before any bit is written.
-///
 /// # Errors
-/// - [`WriteError::NonCanonicalSequenceValue`] (`what = "is_bridge"`) if `input.is_bridge`
-///   is set — a bridge layout is a § 5.18.7.4 frame concept, never a § 5.4.2 sequence config.
-/// - [`WriteError::UnwritableSequenceHeader`] if `seq_tile_info_present_flag` is set but
-///   `params` is `None` (a reserved-level residual the parser could not model — its tile
-///   bits were never parsed, so they cannot be re-emitted).
-/// - [`WriteError::NonCanonicalSequenceValue`] if the `Option` payloads
-///   (`allow_tile_info_change` / `params`) or the recorded `seq_sb_col_starts` /
-///   `seq_sb_row_starts` disagree with the § 5.18.7.3 re-derivation.
-/// - [`WriteError::ValueOutOfRange`] if a non-uniform `width_in_sbs_minus_1` /
-///   `height_in_sbs_minus_1` lies outside its `ns()` domain.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_sequence_tile_config(
     writer: &mut BitWriter,
     config: &SequenceTileConfig,
@@ -302,8 +213,6 @@ pub fn write_sequence_tile_config(
     )
 }
 
-/// Validates that `config` is a model the § 5.4.2 parser could have produced, including
-/// the reserved-level residual and the full `tile_params()` derivation.
 fn check_tile_encodable(config: &SequenceTileConfig, input: &TileParamsInput) -> WriteResult<()> {
     if input.is_bridge {
         return Err(WriteError::NonCanonicalSequenceValue { what: "is_bridge" });
@@ -349,28 +258,8 @@ fn check_tile_encodable(config: &SequenceTileConfig, input: &TileParamsInput) ->
 
 /// Writes the `tile_params()` (§ 5.18.7.3) bits at the sequence call site, the inverse of
 /// the § 5.18.7.3 read loop in [`crate::tile::parse_tile_layout`].
-///
-/// The model stores the *derived* [`TileParams`] (counts, log2 sizes, the
-/// `uniform_spacing` flag, the superblock grid) and the `sb_col_starts` /
-/// `sb_row_starts` arrays — not the signaled bits. This function re-derives the exact
-/// bits:
-///
-/// - `uniform_tile_spacing_flag` `f(1)` (the sequence call site is never a bridge).
-/// - **Uniform branch:** the column increment run — `increment_tile_cols_log2` `f(1)`
-///   ones until the loop target is reached, then a terminating `0` if the loop has not
-///   hit `maxLog2TileCols`. The loop target is the smallest `tileColsLog2` (from
-///   `minLog2TileCols` up) whose `uniform_spacing()` reproduces the stored column starts.
-///   The row increment run is the analogue, starting from
-///   `Max(minLog2Tiles - tileColsLog2, 0)`.
-/// - **Non-uniform branch:** for each column start, `width_in_sbs_minus_1`
-///   `ns(Min(sbCols - startSb, maxTileWidthSb))` of `size - 1`; then, with `maxTileAreaSb`
-///   recomputed from `minLog2Tiles` and `maxTileHeightSb` from the widest column, for each
-///   row start, `height_in_sbs_minus_1` `ns(Min(sbRows - startSb, maxTileHeightSb))`.
-///
-/// Pre-validated by [`check_tile_params_encodable`]; this function re-runs the same
-/// derivation and so cannot fail on a validated model (it still propagates `ns()` errors
-/// defensively).
-pub(crate) fn write_tile_params(
+#[doc(hidden)]
+pub fn write_tile_params(
     writer: &mut BitWriter,
     params: &TileParams,
     sb_col_starts: &[u32],
@@ -428,8 +317,9 @@ pub(crate) fn write_tile_params(
 /// [`write_tile_params`] code it.
 ///
 /// # Errors
-/// [`WriteError::NonCanonicalSequenceValue`] for a reserved `seq_level_idx`.
-pub(crate) fn uniform_tile_layout(
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+#[doc(hidden)]
+pub fn uniform_tile_layout(
     input: &TileParamsInput,
     cols_log2: u8,
     rows_log2: u8,
@@ -467,11 +357,9 @@ pub(crate) fn uniform_tile_layout(
 /// column and row run to the frame edge.
 ///
 /// # Errors
-/// [`WriteError::NonCanonicalSequenceValue`] for a reserved `seq_level_idx`, starts
-/// that are not `0` then strictly increasing inside the frame, or more than
-/// `MAX_TILE_COLS` columns or `MAX_TILE_ROWS` rows; [`WriteError::ValueOutOfRange`] for
-/// a tile wider than `maxTileWidthSb` or higher than `maxTileHeightSb`.
-pub(crate) fn explicit_tile_layout(
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+#[doc(hidden)]
+pub fn explicit_tile_layout(
     input: &TileParamsInput,
     sb_col_starts: &[u32],
     sb_row_starts: &[u32],
@@ -509,9 +397,6 @@ pub(crate) fn explicit_tile_layout(
     })
 }
 
-/// Writes the `increment_tile_*_log2` unary run for the uniform branch (§ 5.18.7.3): one
-/// `1` bit per increment from `start` to `target`, then a terminating `0` when `target`
-/// is below `max` (the parser breaks on a `0` bit; at `max` the loop exits without a bit).
 fn write_increment_run(writer: &mut BitWriter, start: u8, target: u8, max: u8) -> WriteResult<()> {
     writer.write_tu(
         u32::from(target.saturating_sub(start)),
@@ -519,9 +404,6 @@ fn write_increment_run(writer: &mut BitWriter, start: u8, target: u8, max: u8) -
     )
 }
 
-/// Recovers the increment-loop target for the uniform branch along one axis: the smallest
-/// `tile*Log2` in `[min_log2, max_log2]` whose `uniform_spacing()` at `mi_size` reproduces
-/// `expected_starts`.
 fn uniform_axis_log2_target(
     min_log2: u8,
     max_log2: u8,
@@ -539,10 +421,6 @@ fn uniform_axis_log2_target(
     Err(WriteError::NonCanonicalSequenceValue { what })
 }
 
-/// Writes the non-uniform column / row `ns()` runs (§ 5.18.7.3), the inverse of the two
-/// `for ( ; startSb < sb*; )` loops. Tile sizes are recovered as the deltas between
-/// consecutive `sb_*_starts` (the last running to the grid edge), so
-/// `width_in_sbs_minus_1 = size - 1`.
 fn write_non_uniform_tile_params(
     writer: &mut BitWriter,
     sb_col_starts: &[u32],
@@ -574,9 +452,6 @@ fn write_non_uniform_tile_params(
     Ok(())
 }
 
-/// Validates that `params` / the start arrays are a layout the § 5.18.7.3 parser could
-/// have produced, before any tile bit is written. Re-derives the layout forward and
-/// checks the stored summary against it, and that every `ns()` value is in domain.
 fn check_tile_params_encodable(
     params: &TileParams,
     sb_col_starts: &[u32],
@@ -638,8 +513,6 @@ fn check_tile_params_encodable(
     Ok(())
 }
 
-/// Validates a non-uniform layout's `ns()` domains and that the re-derived counts /
-/// log2 / coverage match the stored summary.
 fn check_non_uniform_layout(
     params: &TileParams,
     sb_col_starts: &[u32],
@@ -693,8 +566,6 @@ fn check_non_uniform_layout(
     Ok(())
 }
 
-/// Validates that `starts` begins at 0, is strictly increasing, and stays below `bound`
-/// (so the recovered per-tile delta sizes are all >= 1 and the last tile runs to `bound`).
 fn check_starts_monotonic(starts: &[u32], bound: u32, what: &'static str) -> WriteResult<()> {
     if starts.is_empty() || starts[0] != 0 {
         return Err(WriteError::NonCanonicalSequenceValue { what });
@@ -716,30 +587,8 @@ fn check_starts_monotonic(starts: &[u32], bound: u32, what: &'static str) -> Wri
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`), the inverse of
 /// [`crate::headers::sequence::parse_sequence_header`].
 ///
-/// Writes the § 5.4.1 payload in read order: the general fields (§ 5.4.1), then the
-/// partition (§ 5.4.3), segment (§ 5.4.4), intra (§ 5.4.5), inter (§ 5.4.6), scc
-/// (§ 5.4.7), transform/quant/entropy (§ 5.4.8) configs, then the filter config
-/// (§ 5.4.10), the tile config (§ 5.4.2), and finally `film_grain_params_present`. The
-/// gating values (`monochrome`, `single_picture`, `seq_sb_size`, and the
-/// `tile_params()` input) are recomputed exactly as `parse_sequence_header` does and
-/// threaded into the child writers.
-///
-/// This writes the **payload only**: the OBU header (§ 5.2.2) and `trailing_bits()`
-/// (§ 5.2.3) are composed by the caller (matching how the parser separates
-/// `open_bitstream_unit` from `parse_sequence_header`).
-///
-/// The whole header is validated up front: every child config's `check_*_encodable`
-/// runs (transitively, via the child writers) before any bit is emitted, so a rejected
-/// header leaves `writer` unchanged.
-///
 /// # Errors
-/// - [`WriteError::UnwritableSequenceHeader`] if `header.unimplemented_at` is set or the
-///   tile config carries a reserved-level residual: the un-modeled tail cannot be
-///   re-emitted, so the header is rejected before any bit.
-/// - [`WriteError::WriterNotByteAligned`] if `writer` is not on a byte boundary (the
-///   § 5.4.1 payload begins byte-aligned, immediately after the OBU header).
-/// - any child-config [`WriteError`] (field width, descriptor domain, or a non-canonical
-///   derived/inferred value) — all raised before the first bit.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_sequence_header(writer: &mut BitWriter, header: &SequenceHeader) -> WriteResult<()> {
     if !writer.is_byte_aligned() {
         return Err(WriteError::WriterNotByteAligned);
@@ -814,20 +663,10 @@ pub fn write_sequence_header(writer: &mut BitWriter, header: &SequenceHeader) ->
     Ok(())
 }
 
-/// Returns the child config or a [`WriteError::NonCanonicalSequenceValue`] labeled
-/// `what` — a fully-parsed header always has every child `Some`, so a `None` here is a
-/// hand-built model the parser could never have produced.
 fn unwrap_config<'a, T>(config: Option<&'a T>, what: &'static str) -> WriteResult<&'a T> {
     config.ok_or(WriteError::NonCanonicalSequenceValue { what })
 }
 
-/// Validates that the WHOLE `header` is re-emittable before any bit is written, so a
-/// rejected header leaves the writer untouched. Rejects the un-modeled reserved-level
-/// residual and the missing-child case, then runs every child config's
-/// `check_*_encodable` (general, partition, segment, intra, inter, scc, tq-entropy,
-/// filter, tile) with the same gating values `write_sequence_header` will use. This is
-/// the up-front face of reject-before-write for the composite § 5.4.1 structure: no bit
-/// is emitted for any header that any child would reject mid-stream.
 fn check_sequence_header_encodable(header: &SequenceHeader) -> WriteResult<()> {
     if let Some(feature) = header.unimplemented_at {
         return Err(WriteError::UnwritableSequenceHeader { feature });

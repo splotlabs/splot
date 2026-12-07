@@ -1032,7 +1032,7 @@ fn complete_stripe(layout: &mut ProgressLayout, stripe: usize) -> usize {
 
 /// A shared borrow of one frame's published filtered prefix.
 #[derive(Clone, Copy)]
-pub(crate) struct PublishedFrame<'a, T: ReconSample> {
+pub struct PublishedFrame<'a, T: ReconSample> {
     progress: &'a FrameProgress<T>,
     luma_rows: NonZeroUsize,
     chroma_rows: usize,
@@ -1126,6 +1126,7 @@ impl<'a, T: ReconSample> PublishedStorage<'a, T> {
     }
 }
 
+#[inline]
 fn taken_workspace() -> DecodeError {
     unsupported(
         "decoded_frame_progress_taken",
@@ -1134,6 +1135,7 @@ fn taken_workspace() -> DecodeError {
     )
 }
 
+#[inline]
 fn live_direct_lease() -> DecodeError {
     unsupported(
         "decoded_frame_progress_live_direct_lease",

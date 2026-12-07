@@ -16,7 +16,7 @@ const MAX_WARP_SB_HITS: u32 = 64;
 const WARP_BANK_REFS: usize = 7;
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct WarpParamBank {
+pub struct WarpParamBank {
     entries: [[[i32; 6]; WARP_PARAM_BANK_SIZE]; WARP_BANK_REFS],
     sizes: [usize; WARP_BANK_REFS],
     starts: [usize; WARP_BANK_REFS],
@@ -31,7 +31,7 @@ impl Default for WarpParamBank {
 }
 
 impl WarpParamBank {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             entries: [[IDENTITY_WARP_PARAMS; WARP_PARAM_BANK_SIZE]; WARP_BANK_REFS],
             sizes: [0; WARP_BANK_REFS],
@@ -50,7 +50,7 @@ impl WarpParamBank {
     }
 
     #[inline]
-    pub(crate) fn reset_for_leaf(
+    pub fn reset_for_leaf(
         &mut self,
         grid: &NeighbourMvGrid,
         mi_row: usize,
@@ -153,13 +153,13 @@ impl WarpParamBank {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct WarpParamStack {
+pub struct WarpParamStack {
     pub(super) slots: [[i32; 6]; MAX_WARP_REF_CANDIDATES],
     pub(super) num_found: usize,
 }
 
 impl WarpParamStack {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             slots: [IDENTITY_WARP_PARAMS; MAX_WARP_REF_CANDIDATES],
             num_found: 0,
@@ -182,6 +182,12 @@ impl WarpParamStack {
         {
             self.insert(params);
         }
+    }
+}
+
+impl Default for WarpParamStack {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

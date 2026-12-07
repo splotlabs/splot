@@ -13,7 +13,7 @@ use crate::DecodeHeaderStateError;
 /// The cells of one refined block and the scratch that derives and predicts
 /// them, kept by the caller so that no block allocates or zeroes them.
 #[derive(Debug)]
-pub(crate) struct RefinedUnits {
+pub struct RefinedUnits {
     cells: Vec<MotionCell>,
     columns: usize,
     /// The luma size cells are indexed by: the optical-flow cell, or 16 for
@@ -300,6 +300,7 @@ pub(crate) fn refine_block_units<T: ReconSample>(
 }
 
 /// The first `len` samples of `buffer`, grown without shrinking.
+#[inline]
 fn grown(buffer: &mut Vec<u16>, len: usize) -> &mut [u16] {
     if buffer.len() < len {
         buffer.resize(len, 0);

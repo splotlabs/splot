@@ -55,7 +55,8 @@ pub(crate) struct ActiveFilmGrain {
     pub(crate) grain_seed: u16,
 }
 
-pub(crate) fn deblock_quant_deltas(
+#[doc(hidden)]
+pub fn deblock_quant_deltas(
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,
 ) -> deblock::DeblockQuantDeltas {
@@ -69,7 +70,8 @@ pub(crate) fn deblock_quant_deltas(
     deblock::DeblockQuantDeltas::from_frame_quant(quant, seq_quant.base_uv_ac_delta_q)
 }
 
-pub(crate) struct PipelineFrame {
+#[doc(hidden)]
+pub struct PipelineFrame {
     pub(crate) frame: PipelineFrameSlot,
     pub(crate) display_grain: Option<ActiveFilmGrain>,
     pub(crate) output_effects: super::output_effects::FrameOutputEffects,
@@ -403,7 +405,8 @@ pub(super) fn validate_sequence(sequence: &SequenceHeader, offset: ByteOffset) -
     Ok(())
 }
 
-pub(crate) fn derive_visible_luma_rect(
+#[doc(hidden)]
+pub fn derive_visible_luma_rect(
     sequence: &SequenceHeader,
     frame_width: u32,
     frame_height: u32,
@@ -602,11 +605,13 @@ pub(crate) fn parse_frame_core_with_reference(
 
 /// AV2 § 5.18.2 `keyFrame` (from the OBU type, not `FrameType`) or `FrameType == SWITCH_FRAME`;
 /// consumed by the § 7.23 `RefValid` update (mirror `07-decoding-process.md` line 14100).
-pub(crate) fn is_key_or_switch(core: &FrameHeaderCore) -> bool {
+#[doc(hidden)]
+pub fn is_key_or_switch(core: &FrameHeaderCore) -> bool {
     core.is_key_frame || core.frame_type == Some(FrameType::Switch)
 }
 
-pub(crate) fn frame_ref_update_from_core(
+#[doc(hidden)]
+pub fn frame_ref_update_from_core(
     core: &FrameHeaderCore,
     offset: ByteOffset,
     embedded_layer_id: EmbeddedLayerId,

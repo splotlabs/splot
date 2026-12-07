@@ -12,13 +12,13 @@
 //! exact `ccso_blk` rate of the adapting CDF, and refits the offsets on the
 //! units that stay on.
 
+use crate::encoder_syntax::{
+    CcsoBlockMap, CcsoGrid, EncoderReferences, FrameStart, ccso_offset, ccso_taps, tile_count,
+};
 use splot_core::headers::frame::{CcsoOffsets, CcsoPlaneParams, ccso_quant_step};
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::symbol::Symbol;
 use splot_core::symbol_encoder::adapt_cdf_u16;
-use splot_decode::encoder_syntax::{
-    CcsoBlockMap, CcsoGrid, EncoderReferences, FrameStart, ccso_offset, ccso_taps, tile_count,
-};
 use splot_parallel::WorkerPool;
 use splot_recon::{DecodedFrame, PlaneId};
 

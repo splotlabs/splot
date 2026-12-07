@@ -102,7 +102,7 @@ pub(super) struct StageSamples {
 }
 
 impl StageSamples {
-    pub(super) fn new(plane: PlaneId, region: PlaneRect, extent: PlaneRect) -> Self {
+    pub fn new(plane: PlaneId, region: PlaneRect, extent: PlaneRect) -> Self {
         Self {
             plane,
             region,

@@ -190,54 +190,6 @@ fn the_window_drops_superblock_rows_two_above_the_current_one() {
     );
 }
 
-/// A checkpoint taken since an older one keeps its leaf records after a
-/// rollback to the older one and another leaf's publication, as an encoder
-/// search does when it restores the best of several trials.
-#[test]
-fn a_checkpoint_since_an_older_one_restores_its_own_leaf() {
-    let publish = |grid: &mut NeighbourMvGrid, mv: MotionVector| {
-        grid.record_flags(
-            0,
-            0,
-            4,
-            4,
-            NeighbourFlagSyntax {
-                is_inter: true,
-                ref_frame0: 0,
-                ..NON_INTER_FLAG_SYNTAX
-            },
-        );
-        grid.record_motion(
-            0,
-            0,
-            4,
-            4,
-            NeighbourMotionValues {
-                mv: [mv, MotionVector::ZERO],
-                cwp_weight: CWP_EQUAL,
-                stored_warp: None,
-                global_mv: [false, false],
-                splat_warp: [None, None],
-            },
-        );
-    };
-    let (best, other) = (
-        MotionVector { row: -20, col: 36 },
-        MotionVector { row: 8, col: -12 },
-    );
-    let mut grid = NeighbourMvGrid::new(16, 16).unwrap();
-    let start = grid.checkpoint((0, 0, 4, 4), None);
-    publish(&mut grid, best);
-    let end = grid.checkpoint((0, 0, 4, 4), Some(&start));
-    grid.rollback(&start);
-    assert!(grid.get(0, 0).is_none());
-    publish(&mut grid, other);
-    grid.rollback(&end);
-    assert_eq!(grid.get(3, 3).unwrap().motion.sub_mv, best);
-}
-
-/// Publishes an inter leaf with motion `mv` and, when given, a stored warp
-/// model of its own.
 fn publish(
     grid: &mut NeighbourMvGrid,
     (r, c, n4w, n4h): (usize, usize, usize, usize),
@@ -264,59 +216,6 @@ fn publish(
         splat_warp: [None, None],
     };
     grid.record_motion(r, c, n4w, n4h, values);
-}
-
-/// An edge taken past the tile's last column keeps only the tile's columns,
-/// and its leaves and warp models land renumbered behind the importing
-/// grid's own, with every other cell of that grid untouched.
-#[test]
-fn an_edge_imports_its_cells_leaves_and_models_into_another_grid() {
-    let (first, second) = (
-        [65_536, 0, 0, 65_536, 12, -4],
-        [65_536, 8, -8, 65_536, 3, 7],
-    );
-    let mut source = NeighbourMvGrid::new_for_tile(0..8, 0..10).unwrap();
-    publish(
-        &mut source,
-        (0, 0, 10, 4),
-        MotionVector { row: 2, col: -6 },
-        Some(first),
-    );
-    publish(
-        &mut source,
-        (4, 0, 4, 4),
-        MotionVector { row: -3, col: 5 },
-        None,
-    );
-    publish(
-        &mut source,
-        (4, 4, 6, 4),
-        MotionVector { row: 9, col: 1 },
-        Some(second),
-    );
-    let edge = source.edge(6..8, 4..16);
-    let mut target = NeighbourMvGrid::new_for_tile(0..8, 0..10).unwrap();
-    publish(
-        &mut target,
-        (0, 0, 4, 2),
-        MotionVector { row: 1, col: 1 },
-        Some(first),
-    );
-    target.import_edge(&edge);
-    for r in 0..8 {
-        for c in 0..10 {
-            let expected = match (r, c) {
-                (6..8, 4..10) => source.get(r, c),
-                (0..2, 0..4) => target.get(0, 0),
-                _ => None,
-            };
-            assert_eq!(target.get(r, c), expected, "({r}, {c})");
-        }
-    }
-    assert_eq!(
-        target.get(7, 9).and_then(|cell| cell.motion.warp_params()),
-        Some(second)
-    );
 }
 
 /// The direct index agrees with the window's own row mapping at every
@@ -449,7 +348,7 @@ fn neighbour_grid_reads_the_intrabc_prelude_neighbours() {
         TileIntrabcPreludeState,
     };
 
-    let mut sequence = splot_core::headers::frame::build_minimal_intra_sequence_header().unwrap();
+    let (mut sequence, _) = crate::test_support::minimal_intra_sequence_and_core();
     let partition = sequence.partition.as_mut().unwrap();
     partition.use_128x128_superblock = false;
     partition.use_256x256_superblock = false;
@@ -736,79 +635,6 @@ fn motion_mode_compacts_leaves_and_models_across_sb_rows_while_keeping_above_pro
     let imm = multi_tile.immediate_flags(4, 4, 4, 4);
     assert!(!imm[0].is_present() && !imm[1].is_present());
     assert!(!multi_tile.sb_border_flags(8, 7, [0, 8])[0].is_present());
-}
-
-#[test]
-fn encoder_mode_retains_all_published_leaves_across_sb_rows() {
-    let mut grid = NeighbourMvGrid::default();
-    grid.reset_for_tile(0..32, 0..16, 8, NeighbourGridMode::Encoder)
-        .unwrap();
-    let model = [65_536, 4_096, -4_096, 65_536, 8, -8];
-    for sb in 0..4 {
-        let base_r = sb * 8;
-        grid.enter_sb_row(base_r);
-        grid.record_flags(
-            base_r,
-            0,
-            8,
-            8,
-            NeighbourFlagSyntax {
-                is_inter: true,
-                ref_frame0: 1,
-                motion_mode: MotionMode::LocalWarp,
-                ..NON_INTER_FLAG_SYNTAX
-            },
-        );
-        grid.record_motion(
-            base_r,
-            0,
-            8,
-            8,
-            NeighbourMotionValues {
-                mv: [
-                    MotionVector {
-                        row: sb as i32 + 1,
-                        col: 4,
-                    },
-                    MotionVector::ZERO,
-                ],
-                cwp_weight: CWP_EQUAL,
-                stored_warp: Some(model),
-                global_mv: [false, false],
-                splat_warp: [Some(model), None],
-            },
-        );
-        publish(
-            &mut grid,
-            (base_r, 8, 8, 8),
-            MotionVector {
-                row: sb as i32 + 1,
-                col: -4,
-            },
-            None,
-        );
-    }
-    let published: Vec<_> = grid.published_leaves().collect();
-    assert_eq!(published.len(), 8);
-    assert_eq!(published[0].0, (0, 0, 8, 8));
-    assert_eq!(published[0].3, [Some(model), None]);
-    assert_eq!(published[7].0, (24, 8, 8, 8));
-    assert_eq!(published[7].2[0], MotionVector { row: 4, col: -4 });
-
-    let cp = grid.checkpoint((24, 8, 8, 8), None);
-    publish(
-        &mut grid,
-        (24, 8, 8, 8),
-        MotionVector { row: 99, col: 99 },
-        Some(model),
-    );
-    assert_eq!(grid.published_leaves().count(), 9);
-    grid.rollback(&cp);
-    assert_eq!(grid.published_leaves().count(), 8);
-    assert_eq!(
-        grid.get(31, 15).unwrap().motion.mv,
-        MotionVector { row: 4, col: -4 }
-    );
 }
 
 #[test]

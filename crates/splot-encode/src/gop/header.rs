@@ -3,20 +3,22 @@
 
 //! The frame-level tools, frame headers and OBUs of the planned frames.
 
-use splot_core::headers::frame::{
-    BruFrameParams, CoreSeqView, EncodedFrameHeader, EncoderHeaderError, EncoderStreamParams,
-    FrameFilmGrain, FrameFilterParams, FrameHeaderCore, FrameSize, FrameTiles, InterFrameParams,
-    InterpolationFilter, KeyFrameTxParams, REFS_PER_FRAME, ShowExistingFrameOptions,
-    SwitchFrameParams, TipGlobalMv, build_hidden_key_frame_header, build_inter_frame_header,
+use crate::encoder_syntax::EncoderReferences;
+use crate::headers::{
+    BruFrameParams, EncodedFrameHeader, EncoderHeaderError, EncoderStreamParams, FrameFilmGrain,
+    FrameFilterParams, FrameTiles, InterFrameParams, KeyFrameTxParams, ShowExistingFrameOptions,
+    SwitchFrameParams, build_hidden_key_frame_header, build_inter_frame_header,
     build_intra_only_frame_header, build_key_frame_header, build_open_loop_key_frame_header,
     build_tip_output_frame_header, encode_inter_frame_obu_with_bru, encode_key_frame_temporal_unit,
     encode_show_existing_frame_obu_in_xlayer, encode_temporal_delimiter_obu,
     encode_tip_output_frame_obu,
 };
+use splot_core::headers::frame::{
+    CoreSeqView, FrameHeaderCore, FrameSize, InterpolationFilter, REFS_PER_FRAME, TipGlobalMv,
+};
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::tile::{MAX_TILE_COLS, MAX_TILE_ROWS, TileStarts};
 use splot_core::types::{ExtendedLayerId, TemporalLayerId};
-use splot_decode::encoder_syntax::EncoderReferences;
 
 use crate::config::{Config, TileLayout};
 use crate::error::{Error, Result, coding};
@@ -297,7 +299,7 @@ impl GopFrame {
                     .map_err(header_error)?
             }
             FrameType::Key => {
-                build_key_frame_header(view, qindex, self.order_hint, filters, tx, tiles)
+                build_key_frame_header(view, qindex, self.order_hint, filters, tx, &tiles)
                     .map_err(header_error)?
             }
             FrameType::Inter => {

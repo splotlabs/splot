@@ -307,7 +307,7 @@ struct TileRecon<T: ReconSample> {
 }
 
 /// Owned state shared by one admission job per parsed reconstruction unit.
-pub(crate) struct ScheduledTileRecon<T: ReconSample> {
+pub struct ScheduledTileRecon<T: ReconSample> {
     recon: TileRecon<T>,
     filter_count: usize,
     frontier: Mutex<ScheduledFrontier<T>>,
@@ -326,7 +326,7 @@ pub(crate) struct ScheduledTileRecon<T: ReconSample> {
 
 /// Producer-slot storage retained after every scheduled frame reader retires.
 #[derive(Default)]
-pub(crate) struct ScheduledTileWorkspace<T: ReconSample> {
+pub struct ScheduledTileWorkspace<T: ReconSample> {
     pub(crate) payload: crate::bitstream::tile_payload::TilePayloadScratch,
     prepass_block_decoded: TileBlockDecodedState,
     grids: Vec<NeighbourMvGrid>,

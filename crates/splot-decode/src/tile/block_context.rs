@@ -126,7 +126,7 @@ impl TxShape {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PlaneBlock {
+pub struct PlaneBlock {
     x: u32,
     y: u32,
     width4: u16,
@@ -143,11 +143,11 @@ impl PlaneBlock {
         self.y as usize
     }
 
-    pub(crate) const fn width4(self) -> usize {
+    pub const fn width4(self) -> usize {
         self.width4 as usize
     }
 
-    pub(crate) const fn height4(self) -> usize {
+    pub const fn height4(self) -> usize {
         self.height4 as usize
     }
 
@@ -222,7 +222,7 @@ pub(crate) const fn normalize_intra_corner_counts(
 
 /// The frame and tile facts shared by every block of one tile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct FrameTileCtx {
+pub struct FrameTileCtx {
     frame_mi_cols: u16,
     frame_mi_rows: u16,
     tile_mi_col_start: u16,
@@ -233,7 +233,7 @@ pub(crate) struct FrameTileCtx {
 }
 
 impl FrameTileCtx {
-    pub(crate) const fn new(
+    pub const fn new(
         frame_mi_cols: usize,
         frame_mi_rows: usize,
         bit_depth: BitDepth,
@@ -266,12 +266,8 @@ impl FrameTileCtx {
         self.chroma
     }
 
-    pub(crate) fn with_tile_bounds(
-        mut self,
-        row_start: usize,
-        col_start: usize,
-        col_end: usize,
-    ) -> Self {
+    #[must_use]
+    pub fn with_tile_bounds(mut self, row_start: usize, col_start: usize, col_end: usize) -> Self {
         let frame_mi_rows = self.frame_mi_rows();
         let frame_mi_cols = self.frame_mi_cols();
         let col_start = col_start.min(frame_mi_cols);
@@ -352,7 +348,7 @@ impl FrameTileCtx {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct BlockCtx {
+pub struct BlockCtx {
     block: BlockRect,
     tx: TxShape,
     chroma_ref: Option<(BlockRect, TxShape)>,
@@ -425,7 +421,7 @@ impl BlockCtx {
         self.chroma_ref
     }
 
-    pub(crate) fn plane_block(self, plane: PlaneId) -> PlaneBlock {
+    pub fn plane_block(self, plane: PlaneId) -> PlaneBlock {
         let (block, tx) = self.plane_geometry(plane);
         self.frame.plane_block(block, tx, plane)
     }

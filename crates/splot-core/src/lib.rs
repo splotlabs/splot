@@ -13,8 +13,8 @@
 //! - [`ivf`] — IVF container envelopes around Annex B payloads
 //!   (`AV2-IVF-CONTAINER`)
 //! - [`types`] — strongly-typed `obu_type` and layer ids (AV2 Table 6.1, § 6.2.2)
-//! - [`write`](mod@write) — bitstream **writer** primitives, the inverse of
-//!   [`bitio`] (`ENC-BITSTREAM-WRITER`)
+//! - `write` (feature `bitstream-writer`) — bitstream **writer** primitives,
+//!   the inverse of [`bitio`] (`ENC-BITSTREAM-WRITER`)
 //!
 //! Design rules enforced here:
 //!
@@ -41,6 +41,7 @@ pub mod span;
 pub mod stream;
 pub mod stream_reader;
 pub mod symbol;
+#[cfg(any(test, feature = "bitstream-writer"))]
 pub mod symbol_encoder;
 pub mod syntax;
 pub mod tables;
@@ -48,6 +49,7 @@ pub mod tables;
 mod test_support;
 pub mod tile;
 pub mod types;
+#[cfg(any(test, feature = "bitstream-writer"))]
 pub mod write;
 
 /// Shared MSB-first bit-writer test helper (test-only; see `test_bits::Bits`).

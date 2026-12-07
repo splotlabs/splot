@@ -19,15 +19,16 @@
 
 use std::collections::BTreeMap;
 
-use splot_core::headers::frame::{
-    CdefStrengthSet, CdefStrengthSets, FrameFilterParams, FrameHeaderCore, MAX_CDEF_STRENGTH_SETS,
-};
-use splot_core::headers::sequence::{CdefOnSkipTxfm, SequenceHeader, SuperblockSize};
-use splot_decode::encoder_syntax::{
+use crate::encoder_syntax::{
     EncoderReferences, FilterRecorder, FrameStart, GdfFlags, IntraTileSyntax, LeafBlock, LrLayout,
     LrUnit, LrUnitType, Palette, TileEnd, TransformBlock, apply_loop_filters, cdef_unit_grid,
     merge_tiles,
 };
+use crate::headers::FrameFilterParams;
+use splot_core::headers::frame::{
+    CdefStrengthSet, CdefStrengthSets, FrameHeaderCore, MAX_CDEF_STRENGTH_SETS,
+};
+use splot_core::headers::sequence::{CdefOnSkipTxfm, SequenceHeader, SuperblockSize};
 use splot_parallel::WorkerPool;
 use splot_recon::{DecodedFrame, PlaneId};
 

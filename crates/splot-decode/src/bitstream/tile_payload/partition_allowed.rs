@@ -60,7 +60,7 @@ impl BlockGeometry {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PartitionTreeType {
+pub enum PartitionTreeType {
     Shared,
     LumaPart,
     ChromaPart,
@@ -84,10 +84,7 @@ pub(crate) struct PartitionFeatureFlags {
 
 impl PartitionFeatureFlags {
     #[must_use]
-    pub(crate) const fn new(
-        enable_ext_partitions: bool,
-        enable_uneven_4way_partitions: bool,
-    ) -> Self {
+    pub const fn new(enable_ext_partitions: bool, enable_uneven_4way_partitions: bool) -> Self {
         Self {
             enable_ext_partitions,
             enable_uneven_4way_partitions,
@@ -96,7 +93,7 @@ impl PartitionFeatureFlags {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PartitionAllowedInput {
+pub struct PartitionAllowedInput {
     r: usize,
     c: usize,
     mi_rows: usize,
@@ -160,7 +157,7 @@ impl PartitionAllowedInput {
 /// read (10..14, or 10 for none) and implied rectangle direction (14..16).
 /// A nonempty allowed set keeps valid memo entries distinct from zero.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PartitionDecisionFacts(u16);
+pub struct PartitionDecisionFacts(u16);
 
 const UNREAD_SHIFT: u16 = 10;
 const RECT_SHIFT: u16 = 14;
@@ -184,11 +181,11 @@ impl PartitionDecisionFacts {
         Self(allowed.bits() | (unread as u16) << UNREAD_SHIFT | rect << RECT_SHIFT)
     }
 
-    pub(crate) const fn allowed(self) -> AllowedPartitions {
+    pub const fn allowed(self) -> AllowedPartitions {
         AllowedPartitions::from_bits(self.0)
     }
 
-    pub(crate) const fn unread_partition(self) -> Option<PartitionType> {
+    pub const fn unread_partition(self) -> Option<PartitionType> {
         let index = (self.0 >> UNREAD_SHIFT & 15) as usize;
         if index < PartitionType::ALL.len() {
             Some(PartitionType::ALL[index])
@@ -205,7 +202,7 @@ impl PartitionDecisionFacts {
         }
     }
 
-    pub(crate) const fn read_partition_decision_input(
+    pub const fn read_partition_decision_input(
         self,
         partition_context: PartitionContextInput,
         square_split_context: SquareSplitContextInput,
@@ -219,7 +216,7 @@ impl PartitionDecisionFacts {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum PartitionAllowedError {
+pub enum PartitionAllowedError {
     #[error("partition allowance size lookup failed: {0}")]
     Size(#[from] PartitionSizeError),
     #[error("{coordinate} coordinate overflow: {base} + {offset}")]
@@ -236,7 +233,7 @@ pub(crate) enum PartitionAllowedError {
     },
 }
 
-pub(crate) fn partition_decision_facts(
+pub fn partition_decision_facts(
     input: PartitionAllowedInput,
 ) -> Result<(PartitionDecisionFacts, Option<PartitionType>), PartitionAllowedError> {
     let implied = partition_implied(input)?;
@@ -363,7 +360,7 @@ pub(crate) fn derive_memo_facts<E: From<PartitionAllowedError>>(
     Ok(facts)
 }
 
-pub(crate) fn get_plane_residual_size(
+pub fn get_plane_residual_size(
     sub_size: BlockSize,
     plane: usize,
     subsampling_x: bool,

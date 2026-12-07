@@ -16,8 +16,8 @@
 
 use std::collections::VecDeque;
 
+use crate::headers::{FrameFilmGrain, ObuLayerScope, encode_film_grain_slot_obu};
 use splot_core::headers::film_grain::{FilmGrainModel, MAX_FILM_GRAIN};
-use splot_core::headers::frame::{FrameFilmGrain, ObuLayerScope, encode_film_grain_slot_obu};
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
 use splot_recon::PixelFormat;

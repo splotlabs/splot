@@ -21,7 +21,7 @@ const MAX_RESIDUAL_CHUNKS: usize = MAX_RESIDUAL_CHUNKS_PER_AXIS * MAX_RESIDUAL_C
 pub(super) const MAX_DEFERRED_CHROMA_PLANES: usize = MAX_RESIDUAL_CHUNKS * CHROMA_PLANES.len();
 pub(super) const MAX_RESIDUAL_PLANES: usize = MAX_RESIDUAL_CHUNKS + MAX_DEFERRED_CHROMA_PLANES;
 
-pub(crate) enum ResidualPlanInput {
+pub enum ResidualPlanInput {
     Rect {
         luma_plan: RectLumaPlan,
         chroma_plan: Option<RectChromaPlan>,
@@ -115,7 +115,7 @@ impl GeneralIntraResidualPlan {
         )
     }
 
-    pub(crate) fn collect(
+    pub fn collect(
         spare: Option<Self>,
         block_ctx: BlockCtx,
         input: ResidualPlanInput,
@@ -137,7 +137,7 @@ impl GeneralIntraResidualPlan {
 
     /// The planned transform blocks in syntax order as
     /// `(plane, x, y, tx_size, tx_fills_residual_block)`, positions in plane samples.
-    pub(crate) fn transform_blocks(
+    pub fn transform_blocks(
         &self,
     ) -> impl Iterator<Item = (usize, usize, usize, usize, bool)> + '_ {
         self.planes.iter().map(|plane| {

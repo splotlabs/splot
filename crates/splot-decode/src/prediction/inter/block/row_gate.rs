@@ -86,7 +86,7 @@ struct ListReach {
 /// have published before the row's reconstruction may run, and zero when the
 /// row reads nothing through that list.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct RowReferenceBounds {
+pub struct RowReferenceBounds {
     needs: [u32; MAX_LISTS],
     settle: bool,
 }

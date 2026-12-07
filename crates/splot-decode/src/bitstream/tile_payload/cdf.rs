@@ -6,12 +6,12 @@
 #[macro_use]
 mod layout;
 
-pub(crate) mod block_context;
+pub mod block_context;
 pub(crate) mod block_read;
-mod block_rows;
-pub(crate) mod coeff_context;
+pub mod block_rows;
+pub mod coeff_context;
 mod coeff_rows;
-pub(crate) mod context;
+pub mod context;
 mod lifecycle;
 pub(crate) mod partition_read;
 mod util;
@@ -38,13 +38,13 @@ use splot_core::tables::cdf::{
     DEFAULT_TX_PARTITION_TYPE_REDUCED_CDF, DEFAULT_USE_GDF_CDF,
 };
 
-pub(crate) use self::block_rows::BlockCdfRows;
+pub use self::block_rows::BlockCdfRows;
 pub use self::block_rows::MvCdfSelector;
-pub(crate) use self::block_rows::{
+pub use self::block_rows::PB_MV_PRECISION_CDF_ROW_LEN;
+pub use self::block_rows::{
     COMPOUND_MODE_NON_JOINT_CDF_ROW_LEN, COMPOUND_MODE_SAME_REFS_CDF_ROW_LEN, EobPtSize,
-    PB_MV_PRECISION_CDF_ROW_LEN,
 };
-pub(crate) use self::coeff_rows::{CoeffBaseRow, CoeffCdfRows, CoeffCdfSelector, CoeffLevelRows};
+pub use self::coeff_rows::{CoeffBaseRow, CoeffCdfRows, CoeffCdfSelector, CoeffLevelRows};
 #[cfg(any(debug_assertions, fuzzing, test))]
 pub(in crate::bitstream::tile_payload::cdf) use self::util::cdf_store_valid;
 pub(in crate::bitstream::tile_payload::cdf) use self::util::{
@@ -121,7 +121,7 @@ impl CoeffCdfQContext {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TileCdfPolicyInput {
+pub struct TileCdfPolicyInput {
     tile_cols: u32,
     tile_rows: u32,
     enable_avg_cdf: bool,
@@ -131,7 +131,7 @@ pub(crate) struct TileCdfPolicyInput {
 
 impl TileCdfPolicyInput {
     #[must_use]
-    pub(crate) const fn new(
+    pub const fn new(
         tile_cols: u32,
         tile_rows: u32,
         enable_avg_cdf: bool,
@@ -158,21 +158,21 @@ impl TileCdfPolicyInput {
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TileCdfSavePolicy {
+pub struct TileCdfSavePolicy {
     pub(super) num_log2: u8,
     pub(super) copy_cdf: bool,
     pub(super) avg_cdf: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct FrameCdfSubset {
+pub struct FrameCdfSubset {
     rows: Box<TileCdfRows>,
 }
 
 impl FrameCdfSubset {
     /// The default bank of `base_q_idx` 0.
     #[must_use]
-    pub(crate) fn from_defaults() -> Self {
+    pub fn from_defaults() -> Self {
         Self::default_for_base_q(0)
     }
 
@@ -208,15 +208,16 @@ impl FrameCdfSubset {
         );
     }
 
+    #[inline]
     #[must_use]
-    pub(crate) fn tile_copy(&self) -> TileCdfSubset {
+    pub fn tile_copy(&self) -> TileCdfSubset {
         TileCdfSubset {
             rows: self.rows.clone(),
         }
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TileCdfSubset {
+pub struct TileCdfSubset {
     rows: Box<TileCdfRows>,
 }
 
@@ -228,18 +229,27 @@ impl TileCdfSubset {
         self.rows.row_mut(selector)
     }
 
+    #[inline]
+    pub fn encoder_row_mut(
+        &mut self,
+        selector: TileCdfSelector,
+    ) -> Result<&mut [u16], TileCdfError> {
+        self.rows.row_mut(selector)
+    }
+
     pub(crate) fn reset_from_frame(&mut self, frame: &FrameCdfSubset) {
         self.rows.clone_from(&frame.rows);
     }
 
     /// Copies every row of `other` in place.
-    pub(crate) fn copy_from(&mut self, other: &Self) {
+    pub fn copy_from(&mut self, other: &Self) {
         self.rows.clone_from(&other.rows);
     }
 
     /// Averages every row as the tile-average update averages four tiles:
     /// three of them these rows and one `other`.
-    pub(crate) fn blend_three_to_one(&mut self, other: &Self) {
+    #[inline]
+    pub fn blend_three_to_one(&mut self, other: &Self) {
         let own = self.rows.clone();
         for (tile_num, rows) in (0..).zip([&*own, &*own, &*own, &*other.rows]) {
             self.rows.avg_from_tile(tile_num, rows, 2);
@@ -248,7 +258,8 @@ impl TileCdfSubset {
 
     /// The address and `u16` length of the row table, so the encoder facade
     /// can key a row by its offset.
-    pub(crate) fn rows_span(&self) -> (usize, usize) {
+    #[inline]
+    pub fn rows_span(&self) -> (usize, usize) {
         (
             core::ptr::from_ref::<TileCdfRows>(&self.rows).addr(),
             size_of::<TileCdfRows>() / size_of::<u16>(),
@@ -281,7 +292,7 @@ impl SavedCdfSubset {
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TileCdfWorkUnitBoundary {
+pub struct TileCdfWorkUnitBoundary {
     update_mode: CdfUpdateMode,
     save_policy: TileCdfSavePolicy,
     frame_cdfs: Arc<FrameCdfSubset>,
@@ -341,7 +352,7 @@ impl TileCdfWorkUnitBoundary {
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TileCdfSelector {
+pub enum TileCdfSelector {
     DoSplit {
         plane_start: usize,
         ctx: usize,
@@ -680,7 +691,7 @@ pub(crate) enum TileCdfSelector {
 macro_rules! tile_cdf_arrays {
     ($($variant:ident => $label:literal),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        pub(crate) enum TileCdfArray {
+        pub enum TileCdfArray {
             $($variant),+
         }
 
@@ -804,7 +815,7 @@ macro_rules! cdf_selector_axes {
     ($($(#[$meta:meta])* $variant:ident => $name:literal,)*) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         #[repr(u8)]
-        pub(crate) enum CdfSelectorAxis {
+        pub enum CdfSelectorAxis {
             $($(#[$meta])* $variant,)*
         }
 
@@ -862,7 +873,7 @@ impl fmt::Display for CdfSelectorAxis {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-pub(crate) enum TileCdfError {
+pub enum TileCdfError {
     #[error("{array} selector {index_name}={actual} is outside 0..{max_exclusive}")]
     SelectorOutOfRange {
         array: TileCdfArray,
@@ -904,11 +915,13 @@ impl TileCdfError {
         actual: usize,
         max_exclusive: usize,
     ) -> Self {
+        let [actual, max_exclusive] =
+            [actual, max_exclusive].map(|v| u32::try_from(v).unwrap_or(u32::MAX));
         Self::SelectorOutOfRange {
             array,
             index_name,
-            actual: u32::try_from(actual).unwrap_or(u32::MAX),
-            max_exclusive: u32::try_from(max_exclusive).unwrap_or(u32::MAX),
+            actual,
+            max_exclusive,
         }
     }
 }
@@ -918,7 +931,7 @@ impl fmt::Display for TileCdfArray {
         f.write_str(self.as_str())
     }
 }
-pub(crate) fn tile_cdf_save_policy(
+pub fn tile_cdf_save_policy(
     input: TileCdfPolicyInput,
     tile_num: u32,
 ) -> Result<TileCdfSavePolicy, TileCdfError> {

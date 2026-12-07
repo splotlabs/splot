@@ -4,42 +4,15 @@
 //! AV2 frame-header **size / configuration** writers (`ENC-BITSTREAM-WRITER`) — the
 //! inverses of the § 5.18.4 `frame_size()` and § 5.18.3 `screen_content_params()` /
 //! `intrabc_params()` parsers in [`crate::headers::frame`]:
-//!
-//! - [`write_frame_size`] — `frame_size()` (§ 5.18.4.1,
-//!   `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-4-1`): the override `f(n)`
-//!   width/height, or no bits on the non-override default path.
-//! - [`write_screen_content_params`] — `screen_content_params()` (§ 5.18.3.3,
-//!   `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-3-3`): the `SELECT`-gated
-//!   `allow_screen_content_tools` / `force_integer_mv` flags.
-//! - [`write_intrabc_params`] — `intrabc_params()` (§ 5.18.3.4,
-//!   `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-3-4`): `allow_intrabc` plus the
-//!   conditionally-coded `allow_global_intrabc` / `allow_local_intrabc` / `change_bvp_drl`
-//!   / `max_bvp_drl_bits_minus_1` fields recorded on [`IntrabcParams`].
-//!
-//! Each writer threads the same gating inputs the parser receives (the sequence-forced
-//! SCC/MV flags, `frame_size_override_flag`, `frame_is_intra`, …) and validates the whole
-//! structure before any bit is written (reject-before-write): a value the parser could not
-//! have produced — a width that overflows its `f(n)` field, a derived/inferred flag that
-//! disagrees with its gate, or an `Option` whose presence disagrees with the syntax — is
-//! rejected with a typed [`WriteError`]. The round-trip is byte-exact, not merely semantic:
-//! [`IntrabcParams`] carries every `intrabc_params()` field.
 
 use crate::headers::frame::{FrameSize, IntrabcParams};
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 
-/// `SELECT_SCREEN_CONTENT_TOOLS`: the `seq_force_screen_content_tools` value meaning the
-/// frame codes `allow_screen_content_tools` (AV2 v1.0.0 § 3 / § 6.4.7,
-/// `docs/spec/av2/1.0.0/06-syntax-structures-semantics.md#s-6-4-7`). Mirrors the private
-/// constant in [`crate::headers::frame`]'s `config` module.
 const SELECT_SCREEN_CONTENT_TOOLS: u8 = 2;
 
-/// `SELECT_INTEGER_MV`: the `seq_force_integer_mv` value meaning the frame codes
-/// `force_integer_mv` (AV2 v1.0.0 § 3 / § 6.4.7,
-/// `docs/spec/av2/1.0.0/06-syntax-structures-semantics.md#s-6-4-7`).
 const SELECT_INTEGER_MV: u8 = 2;
 
-/// Returns `true` if `value` fits in an `n`-bit fixed field (`f(n)`).
 fn fits_in_bits(value: u32, n: u32) -> bool {
     n >= u32::BITS || value < (1u32 << n)
 }
@@ -48,16 +21,8 @@ fn fits_in_bits(value: u32, n: u32) -> bool {
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-4-1`), the inverse of the
 /// `parse_frame_size` parser.
 ///
-/// When `frame_size_override_flag` is set, `frame_width_minus_1` `f(frame_width_bits)` and
-/// `frame_height_minus_1` `f(frame_height_bits)` are written; otherwise no bit is written
-/// (the dimensions come from the multi-frame-header defaults, so `size` must equal
-/// `default_dims`). The model is fully validated before any bit is written.
-///
 /// # Errors
-/// - [`WriteError::ValueTooWide`] if an overridden `frame_width_minus_1` /
-///   `frame_height_minus_1` does not fit its `f(n)` field.
-/// - [`WriteError::NonCanonicalFrameHeader`] if a dimension is `0` (the parser derives
-///   `frame_*_minus_1 + 1 >= 1`), or the non-override `size` does not equal `default_dims`.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_frame_size(
     writer: &mut BitWriter,
     size: &FrameSize,
@@ -81,8 +46,6 @@ pub fn write_frame_size(
     Ok(())
 }
 
-/// Validates a [`FrameSize`] is a model the § 5.18.4.1
-/// (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-4-1`) parser could have produced.
 fn check_frame_size_encodable(
     size: FrameSize,
     frame_size_override_flag: bool,
@@ -128,16 +91,8 @@ fn check_frame_size_encodable(
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-3-3`), the inverse of
 /// `parse_screen_content_params_full`.
 ///
-/// `allow_screen_content_tools` is coded only when
-/// `seq_force_screen_content_tools == SELECT`; otherwise it is inferred from the sequence
-/// force value. `force_integer_mv` is coded only when `allow_screen_content_tools` and
-/// `seq_force_integer_mv == SELECT`; otherwise it is inferred. The model is fully validated
-/// before any bit is written.
-///
 /// # Errors
-/// [`WriteError::NonCanonicalFrameHeader`] if `allow_screen_content_tools` or
-/// `force_integer_mv` is an inferred (non-coded) value that disagrees with the sequence
-/// force values.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_screen_content_params(
     writer: &mut BitWriter,
     allow_screen_content_tools: bool,
@@ -161,7 +116,6 @@ pub fn write_screen_content_params(
     Ok(())
 }
 
-/// Validates the `screen_content_params()` inferred branches.
 fn check_screen_content_encodable(
     allow_screen_content_tools: bool,
     force_integer_mv: bool,
@@ -191,17 +145,8 @@ fn check_screen_content_encodable(
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-3-4`), the inverse of
 /// `parse_intrabc_params_full`.
 ///
-/// Writes `allow_intrabc` `f(1)`; then, when `allow_intrabc`, the `frame_is_intra`-gated
-/// `allow_global_intrabc` (and `allow_local_intrabc` when it is set) and the
-/// `allow_frame_max_bvp_drl_bits`-gated `change_bvp_drl` (and `max_bvp_drl_bits_minus_1`
-/// `ns(2)` when it is set). Each conditionally-coded field on [`IntrabcParams`] must be
-/// `Some` exactly when its gate selects it. The model is fully validated before any bit.
-///
 /// # Errors
-/// - [`WriteError::NonCanonicalFrameHeader`] if an `Option` field's presence disagrees with
-///   its gate (e.g. `allow_global_intrabc` present while `!allow_intrabc`).
-/// - [`WriteError::ValueOutOfRange`] if `max_bvp_drl_bits_minus_1` is outside the `ns(2)`
-///   domain.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_intrabc_params(
     writer: &mut BitWriter,
     params: &IntrabcParams,
@@ -251,10 +196,6 @@ pub fn write_intrabc_params(
     Ok(())
 }
 
-/// Validates an [`IntrabcParams`] is a model the § 5.18.3.4
-/// (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-3-4`) parser could have produced: each
-/// conditionally-read field is `Some` exactly when its gate selects it (and absent
-/// otherwise), and `max_bvp_drl_bits_minus_1` lies in the `ns(2)` domain.
 fn check_intrabc_encodable(
     params: &IntrabcParams,
     frame_is_intra: bool,

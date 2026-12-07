@@ -42,7 +42,7 @@ pub(super) struct TemporalBandResult {
     pub(super) spare_trajectories: Option<OwnedTrajectoryFields>,
 }
 
-pub(crate) struct TemporalBandPlan {
+pub struct TemporalBandPlan {
     /// Bounded by the projection queue, so the list is inline; every entry is
     /// `Some`, the `Option` only supplies the `Default` an inline list needs.
     pub(super) projections: splot_core::tile::InlineVec<
@@ -338,7 +338,7 @@ pub(super) enum TrajectoryView<'a> {
 /// Read-only resolve-pass view of a [`TemporalMvContext`] with the active
 /// band's trajectory grid borrowed directly off the slot.
 #[derive(Clone, Copy)]
-pub(crate) struct TemporalMvView<'a> {
+pub struct TemporalMvView<'a> {
     pub(super) context: &'a TemporalMvContext,
     pub(super) trajectories: TrajectoryView<'a>,
 }
@@ -451,7 +451,7 @@ impl TemporalMvView<'_> {
 
 /// Owns a band's trajectory grid while `resolve` runs, returning it to the
 /// context's shared pool once the band finishes (or retains it on retry).
-pub(crate) struct BandTrajectoriesGuard<'a> {
+pub struct BandTrajectoriesGuard<'a> {
     pub(super) context: &'a TemporalMvContext,
     pub(super) band: usize,
     pub(super) trajectories: Option<OwnedTrajectoryFields>,

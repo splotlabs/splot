@@ -24,7 +24,7 @@ const V_DCT: usize = 10;
 const TX_TYPE_MAP_UNIT_4X4: usize = 4;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct InterLumaTxTypeMap {
+pub struct InterLumaTxTypeMap {
     row: usize,
     col: usize,
     rows: usize,
@@ -40,7 +40,7 @@ impl InterLumaTxTypeMap {
         Ok(map)
     }
 
-    pub(super) fn reset(&mut self, row: usize, col: usize, rows: usize, cols: usize) -> Result<()> {
+    pub fn reset(&mut self, row: usize, col: usize, rows: usize, cols: usize) -> Result<()> {
         let len = rows.checked_mul(cols).ok_or_else(residual_geometry_error)?;
         self.values
             .try_reserve_exact(len.saturating_sub(self.values.len()))
@@ -53,13 +53,7 @@ impl InterLumaTxTypeMap {
         Ok(())
     }
 
-    pub(super) fn update(
-        &mut self,
-        row: usize,
-        col: usize,
-        tx_size: usize,
-        tx_type: usize,
-    ) -> Result<()> {
+    pub fn update(&mut self, row: usize, col: usize, tx_size: usize, tx_type: usize) -> Result<()> {
         let tx_w4 = tx_size_dimension(&TX_WIDTH, tx_size)? / MI_SIZE;
         let tx_h4 = tx_size_dimension(&TX_HEIGHT, tx_size)? / MI_SIZE;
         let tx_type = u8::try_from(tx_type).map_err(|_| residual_geometry_error())?;
@@ -81,7 +75,7 @@ impl InterLumaTxTypeMap {
         Ok(())
     }
 
-    pub(super) fn chroma_inter_tx_type(
+    pub fn chroma_inter_tx_type(
         &self,
         mi_row: usize,
         mi_col: usize,
@@ -559,11 +553,11 @@ impl InterChromaGroup {
 pub(crate) type ResidualUnit = (usize, usize, usize, usize, bool);
 
 /// The transform blocks of an inter leaf with its largest luma transforms,
-/// in the § 5.20.7.23 order [`read_inter_residual`] reads them: the luma
+/// in the § 5.20.7.23 order `read_inter_residual` reads them: the luma
 /// blocks of each 64x64 chunk, each followed at the first chunk of a chroma
 /// group by the U blocks, then the V blocks, of the group; a `lossless` leaf
 /// groups no chunks and codes 4x4 chroma blocks.
-pub(crate) fn inter_residual_units(
+pub fn inter_residual_units(
     frontier: &DecodeBlockFrontier,
     chroma: ChromaFormatIdc,
     lossless: bool,
@@ -647,7 +641,7 @@ fn record_inter_residual_chroma_pair(
     Ok(())
 }
 
-pub(super) fn push_inter_residual_block(
+pub fn push_inter_residual_block(
     blocks: &mut Vec<InterResidualBlock>,
     plane: ReconPlaneId,
     x4: usize,
@@ -777,7 +771,7 @@ pub(super) fn residual_geometry_error() -> crate::error::DecodeError {
 /// 0. For a sub-8x8 luma block the two differ: the chroma reference is anchored
 /// at the group's base and spans the whole group, so clearing from the luma
 /// position leaves the group's leading chroma columns holding a stale level.
-pub(crate) fn reset_inter_skip_coeff_contexts(
+pub fn reset_inter_skip_coeff_contexts(
     coeff_ctx: &mut TileCoeffContextState,
     frontier: &DecodeBlockFrontier,
     n4w: usize,

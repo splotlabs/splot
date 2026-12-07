@@ -18,7 +18,7 @@
 
 use std::cell::RefCell;
 
-use splot_decode::encoder_syntax::{IntraTileSyntax, MotionVector};
+use crate::encoder_syntax::{IntraTileSyntax, MotionVector};
 use splot_recon::{
     InterpolationFilter, ReferencePlaneView, subpel_predict_block_strided_into_with,
 };

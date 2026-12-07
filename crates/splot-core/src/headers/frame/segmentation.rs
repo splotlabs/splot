@@ -100,7 +100,6 @@ pub struct MfhSegView {
 /// Parsed `segmentation_params()` (AV2 v1.0.0 § 5.18.7.1,
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-1`) on the intra path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct SegmentationParams {
     /// `segmentation_enabled`.
     pub segmentation_enabled: bool,

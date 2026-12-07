@@ -14,7 +14,7 @@ const BRU_SUPPORT: u8 = 1;
 const BRU_UNSET: u8 = u8::MAX;
 
 /// One `bru_mode` per superblock, in raster order.
-pub(crate) struct BruModeMap {
+pub struct BruModeMap {
     sb_shift: u32,
     sb_cols: usize,
     modes: Box<[AtomicU8]>,
@@ -57,7 +57,7 @@ impl BruModeMap {
     /// The map of a frame of `mi_rows` x `mi_cols` 4x4 units and `sb_size4`
     /// units per superblock side, every superblock initialized to `BRU_UNSET`
     /// until tile parsing publishes its decoded `bru_mode`.
-    pub(crate) fn new(mi_rows: usize, mi_cols: usize, sb_size4: usize) -> Option<Self> {
+    pub fn new(mi_rows: usize, mi_cols: usize, sb_size4: usize) -> Option<Self> {
         let sb_shift = sb_size4.checked_ilog2()?;
         let sb_cols = mi_cols.div_ceil(sb_size4);
         let sb_rows = mi_rows.div_ceil(sb_size4);
@@ -76,7 +76,7 @@ impl BruModeMap {
     }
 
     /// Records the `bru_mode` of the superblock holding `(mi_row, mi_col)`.
-    pub(crate) fn set(&self, mi_row: usize, mi_col: usize, mode: u8) {
+    pub fn set(&self, mi_row: usize, mi_col: usize, mode: u8) {
         if let Some(cell) = self.modes.get(self.index(mi_row, mi_col)) {
             cell.store(mode, Ordering::Release);
         }
@@ -124,7 +124,7 @@ impl BruModeMap {
     /// soon as a rectangle covers them. Clipping preserves rectangle overlap.
     /// When one enclosing rectangle contains no inactive cells, the check
     /// can accept every region inside it without merging their rectangles.
-    pub(crate) fn validate_regions(
+    pub fn validate_regions(
         &self,
         invalid: impl Fn(usize, usize) -> crate::error::DecodeError,
     ) -> Result<()> {

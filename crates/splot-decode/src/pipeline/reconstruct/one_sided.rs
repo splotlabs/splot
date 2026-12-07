@@ -68,8 +68,8 @@ pub(crate) struct OneSidedEdgeFilter {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct OneSidedAboveMrl {
-    pub mrl_index: usize,
-    pub above_mrl_index: usize,
+    pub(crate) mrl_index: usize,
+    pub(crate) above_mrl_index: usize,
 }
 
 #[expect(clippy::too_many_arguments)]

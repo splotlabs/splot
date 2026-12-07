@@ -18,10 +18,10 @@ use super::{
 };
 
 const CCSO_PLANES: usize = 3;
-pub(crate) const CCSO_OFFSET: [i32; 8] = [0, 1, -1, 3, -3, 7, -7, -10];
+pub const CCSO_OFFSET: [i32; 8] = [0, 1, -1, 3, -3, 7, -7, -10];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CcsoUnitGrid {
+pub struct CcsoUnitGrid {
     active: bool,
     shift: u32,
     plane_enabled: [bool; CCSO_PLANES],
@@ -59,7 +59,7 @@ impl CcsoUnitGrid {
         Ok(())
     }
 
-    pub(crate) fn new(
+    pub fn new(
         active: bool,
         shift: u32,
         plane_enabled: [bool; CCSO_PLANES],
@@ -101,19 +101,19 @@ impl CcsoUnitGrid {
         self.shift + 2
     }
 
-    pub(crate) const fn shift(&self) -> u32 {
+    pub const fn shift(&self) -> u32 {
         self.shift
     }
 
-    pub(crate) const fn grid_rows(&self) -> usize {
+    pub const fn grid_rows(&self) -> usize {
         self.grid_rows
     }
 
-    pub(crate) const fn grid_cols(&self) -> usize {
+    pub const fn grid_cols(&self) -> usize {
         self.grid_cols
     }
 
-    pub(crate) fn plane_blocks(&self, plane: usize) -> Option<&[u8]> {
+    pub fn plane_blocks(&self, plane: usize) -> Option<&[u8]> {
         self.blocks.get(plane).map(Vec::as_slice)
     }
 
@@ -1192,7 +1192,7 @@ fn ccso_score(diff: i32, quant_step: i32, edge_clf: bool) -> usize {
     }
 }
 
-pub(crate) fn ccso_sample_offsets(ext_filter: u8) -> Result<[(isize, isize); 2], CcsoError> {
+pub fn ccso_sample_offsets(ext_filter: u8) -> Result<[(isize, isize); 2], CcsoError> {
     match ext_filter {
         0 => Ok([(0, -1), (0, 1)]),
         1 => Ok([(-1, 0), (1, 0)]),
@@ -1214,7 +1214,7 @@ const fn plane_id(plane: usize) -> PlaneId {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CcsoError {
+pub enum CcsoError {
     #[error("CCSO geometry is inconsistent")]
     Geometry,
     #[error("CCSO parameters are inconsistent")]

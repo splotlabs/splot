@@ -4,32 +4,6 @@
 //! The `content_interpretation_obu()` writer (AV2 v1.0.0 § 5.15,
 //! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-15`) — the inverse of
 //! [`crate::headers::content_interpretation::parse_content_interpretation`].
-//!
-//! The OBU is `ci_scan_type_idc` `f(2)`, four optional-structure present flags
-//! (`ci_color_description_present_flag`, `ci_chroma_sample_position_present_flag`,
-//! `ci_aspect_ratio_info_present_flag`, `ci_timing_info_present_flag`), then
-//! `ci_reserved_2bit` `f(2)`, followed by the four optional structures in that
-//! order. Each present flag is the model's matching `Option` presence, so the writer
-//! derives the flag bit from `Option::is_some()` rather than from a stored field.
-//!
-//! `ci_color_description()` is `ci_color_description_idc` `rg(2)`, the explicit
-//! `(ci_color_primaries, ci_transfer_characteristics, ci_matrix_coefficients)`
-//! triple iff that idc is `0`, then `ci_full_range_flag` `f(1)`.
-//! `ci_chroma_sample_position()` codes `ci_chroma_sample_position_top` `uvlc()` and —
-//! only when `ci_scan_type_idc != 1` — `ci_chroma_sample_position_bottom` `uvlc()`
-//! (otherwise the bottom is inferred equal to the top). `ci_aspect_ratio_info()` is
-//! `ci_aspect_ratio_idc` `f(8)` plus the explicit `ci_sar_width` / `ci_sar_height`
-//! `uvlc()` pair iff that idc is `255`. `ci_timing_info()` is the § 5.4.12
-//! `timing_info()` structure shared with [`crate::headers::sequence`], inverted by
-//! the private `write_timing_info` helper below.
-//!
-//! `ci_color_description_idc` in `6..=127`, `ci_aspect_ratio_idc` in `17..=254`, a
-//! reserved `ci_scan_type_idc`, and a non-zero `ci_reserved_2bit` are values the
-//! § 5.15 parser preserves verbatim (§ 6.14 flags them, but the parser returns
-//! `Ok`), so the writer reproduces each verbatim and never rejects it.
-//! `OBU_CONTENT_INTERPRETATION` is an **extensible** OBU type (§ 5.2.1), so the OBU
-//! tail is the dispatch's generic extensible tail (`obu_extension_flag = 0` then
-//! `trailing_bits()`); this writer emits the body, not the tail.
 
 use crate::headers::content_interpretation::{
     AspectRatioInfo, ChromaSamplePosition, ColorDescription, ContentInterpretation,
@@ -38,19 +12,10 @@ use crate::headers::sequence::TimingInfo;
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 
-/// `ci_scan_type_idc` and `ci_reserved_2bit` are `f(2)`.
 const F2: u32 = 2;
-/// `ci_color_description_idc` is `rg(2)`.
 const COLOR_DESCRIPTION_RG: u32 = 2;
-/// The explicit color triple fields (`ci_color_primaries`,
-/// `ci_transfer_characteristics`, `ci_matrix_coefficients`) and `ci_aspect_ratio_idc`
-/// are `f(8)`.
 const F8: u32 = 8;
-/// `num_units_in_display_tick` / `time_scale` are `f(32)`.
 const TIMING_F32: u32 = 32;
-/// `ci_aspect_ratio_idc == 255` selects the explicit `ci_sar_width` / `ci_sar_height`
-/// pair; every other value uses the `Aspect_Ratio_Width` / `Aspect_Ratio_Height`
-/// table.
 const ASPECT_RATIO_EXTENDED_SAR: u8 = 255;
 
 /// Writes a `content_interpretation_obu()` body (AV2 v1.0.0 § 5.15), the inverse of
@@ -59,39 +24,7 @@ const ASPECT_RATIO_EXTENDED_SAR: u8 = 255;
 /// ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
-/// - [`WriteError::WriterNotByteAligned`] if `writer` is not byte-aligned (an OBU
-///   payload begins on a byte boundary).
-/// - [`WriteError::NonCanonicalContentInterpretation`] for a constructed model the
-///   § 5.15 parser could never produce, so it would not round-trip. The `what` label
-///   names the offending field:
-///   - `"color_primaries_idc"`: `ColorDescription::primaries` is `Some` while
-///     `color_description_idc != 0`, or `None` while it is `0` (the parser reads the
-///     triple iff the idc is `0`).
-///   - `"chroma_bottom_progressive"`: `ci_scan_type_idc == 1` (progressive) but the
-///     chroma `top` and `bottom` differ (the parser infers `bottom == top` and codes
-///     no bottom, so a differing pair could never have been parsed).
-///   - `"extended_sar_idc"`: `AspectRatioInfo::extended_sar` is `Some` while
-///     `aspect_ratio_idc != 255`, or `None` while it is `255` (the parser reads the
-///     explicit SAR iff the idc is `255`).
-///   - `"timing_num_ticks_gate"`: `TimingInfo::num_ticks_per_picture_minus_1`
-///     presence disagrees with `equal_picture_interval` (the parser reads the value
-///     iff the flag is set).
-///   - `"timing_display_tick_zero"` / `"timing_time_scale_zero"`: a zero
-///     `num_units_in_display_tick` / `time_scale`, which the § 6.4.12 parser rejects
-///     (so the value is parser-unproducible and its bytes would not reparse).
-/// - [`WriteError::ValueTooWide`] / [`WriteError::ValueOutOfRange`] from the
-///   primitive writers for a field value outside its descriptor's domain (e.g. a
-///   `ci_color_description_idc` whose `rg(2)` quotient is `>= 32`, which the parser
-///   could not have produced).
-///
-/// Values the parser tolerates verbatim — a reserved `ci_color_description_idc`
-/// (`6..=127`), a reserved `ci_aspect_ratio_idc` (`17..=254`), a reserved
-/// `ci_scan_type_idc`, and a non-zero `ci_reserved_2bit` — are reproduced exactly,
-/// never rejected.
-///
-/// All checks run before any bit reaches `writer` (the body is drafted into a
-/// scratch and appended only on full success), so a rejected model leaves `writer`
-/// unchanged and the writer never panics.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_content_interpretation(
     writer: &mut BitWriter,
     ci: &ContentInterpretation,
@@ -128,10 +61,6 @@ pub fn write_content_interpretation(
     writer.append(&scratch)
 }
 
-/// Writes `ci_color_description()` (AV2 v1.0.0 § 5.15): `ci_color_description_idc`
-/// `rg(2)`, the explicit color triple iff that idc is `0`, then `ci_full_range_flag`
-/// `f(1)`. A reserved idc (`6..=127`) is reproduced verbatim; only a
-/// `primaries`-vs-idc disagreement is rejected.
 fn write_color_description(scratch: &mut BitWriter, color: &ColorDescription) -> WriteResult<()> {
     scratch.write_rg(color.color_description_idc, COLOR_DESCRIPTION_RG)?;
     if color.color_description_idc == 0 {
@@ -147,11 +76,6 @@ fn write_color_description(scratch: &mut BitWriter, color: &ColorDescription) ->
     scratch.write_flag(color.full_range_flag)
 }
 
-/// Writes `ci_chroma_sample_position()` (AV2 v1.0.0 § 5.15):
-/// `ci_chroma_sample_position_top` `uvlc()` and — only when `ci_scan_type_idc != 1` —
-/// `ci_chroma_sample_position_bottom` `uvlc()`. For a progressive frame the bottom is
-/// inferred equal to the top and not coded, so a model whose progressive bottom
-/// differs from its top could not have been parsed.
 fn write_chroma_sample_position(
     scratch: &mut BitWriter,
     is_progressive_frame: bool,
@@ -168,10 +92,6 @@ fn write_chroma_sample_position(
     Ok(())
 }
 
-/// Writes `ci_aspect_ratio_info()` (AV2 v1.0.0 § 5.15): `ci_aspect_ratio_idc` `f(8)`
-/// plus the explicit `ci_sar_width` / `ci_sar_height` `uvlc()` pair iff that idc is
-/// `255`. A reserved idc (`17..=254`) is reproduced verbatim; only an
-/// `extended_sar`-vs-idc disagreement is rejected.
 fn write_aspect_ratio_info(scratch: &mut BitWriter, aspect: &AspectRatioInfo) -> WriteResult<()> {
     scratch.write_bits_u8(aspect.aspect_ratio_idc, F8)?;
     if aspect.aspect_ratio_idc == ASPECT_RATIO_EXTENDED_SAR {
@@ -186,19 +106,6 @@ fn write_aspect_ratio_info(scratch: &mut BitWriter, aspect: &AspectRatioInfo) ->
     Ok(())
 }
 
-/// Writes `timing_info()` (AV2 v1.0.0 § 5.4.12,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-12`), the inverse of
-/// [`crate::headers::sequence::parse_timing_info`]: `num_units_in_display_tick`
-/// `f(32)`, `time_scale` `f(32)`, `equal_picture_interval` `f(1)`, then —
-/// only when that flag is set — `num_ticks_per_picture_minus_1` `uvlc()`.
-///
-/// The § 6.4.12 ranges the parser enforces map to writer rejects: a zero
-/// `num_units_in_display_tick` or `time_scale` is rejected up front (the `f(32)` primitive
-/// accepts any `u32`, so the non-zero bound is not enforced by the domain and is checked
-/// explicitly), the `uvlc()` bound caps `num_ticks_per_picture_minus_1` to the parser's
-/// `(1 << 32) - 2`, and the `num_ticks_per_picture_minus_1`-vs-`equal_picture_interval`
-/// presence gate is enforced. All three reject before any bit reaches `scratch`, so a
-/// parser-unproducible model never produces bytes that fail to reparse.
 fn write_timing_info(scratch: &mut BitWriter, timing: &TimingInfo) -> WriteResult<()> {
     if timing.num_units_in_display_tick == 0 {
         return Err(non_canonical("timing_display_tick_zero"));
@@ -220,8 +127,6 @@ fn write_timing_info(scratch: &mut BitWriter, timing: &TimingInfo) -> WriteResul
     Ok(())
 }
 
-/// Helper constructing the content-interpretation-specific non-canonical reject with
-/// a stable `what`.
 fn non_canonical(what: &'static str) -> WriteError {
     WriteError::NonCanonicalContentInterpretation { what }
 }

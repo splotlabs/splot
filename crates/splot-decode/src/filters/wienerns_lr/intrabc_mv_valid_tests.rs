@@ -543,8 +543,7 @@ fn local_ibc_state_and_slot_reset_across_tiles_without_stale_state() {
     assert!(state.is_coded(20, 36));
     assert_eq!(state.buffers().cur(), (1, 2));
 
-    let mut sequence = splot_core::headers::frame::build_minimal_intra_sequence_header().unwrap();
-    let (mut enabled_core, _) = splot_core::headers::frame::build_minimal_intra_clk_core().unwrap();
+    let (mut sequence, mut enabled_core) = crate::test_support::minimal_intra_sequence_and_core();
     enabled_core.allow_intrabc = Some(true);
     enabled_core.intrabc = Some(splot_core::headers::frame::IntrabcParams {
         allow_intrabc: true,

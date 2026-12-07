@@ -605,49 +605,55 @@ impl InterReconCommand {
         shared: &ReconShared<'_, T>,
         interintra_scratch: &mut super::interintra::InterIntraScratch<T>,
     ) -> Result<()> {
-        let _segment_scope = FrameQmSegmentScope::install(usize::from(self.segment_id));
-        match sink {
-            CurrentFrameSurface::Frame(workspace) => {
+        let lists = (shared.ref_frame_idx, shared.ref_facts, &shared.held);
+        match &mut *sink {
+            CurrentFrameSurface::Frame(workspace)
+                if self.placed.block.interintra.is_some() || self.placed.block.bawp.enabled =>
+            {
                 super::prediction::reconstruct_placed_inter_block(
                     backend,
                     interintra_scratch,
                     workspace,
                     &self.placed,
-                    residual_blocks,
-                    residual_coeffs,
                     block_decoded,
-                    (shared.ref_frame_idx, shared.ref_facts, &shared.held),
+                    lists,
                     shared.reference,
-                    self.qindex,
-                    shared.luma_use_tcq,
-                    shared.residual_use_ddt,
                     shared.bit_depth,
                     super::sequence_enables_ibp(shared.sequence),
                     shared.tile_offset,
                 )?;
             }
-            sink @ (CurrentFrameSurface::Rect(_) | CurrentFrameSurface::OwnedRect(_)) => {
-                super::prediction::reconstruct_pure_inter_block(
-                    backend,
-                    sink,
-                    &self.placed,
-                    residual_blocks,
-                    residual_coeffs,
-                    (shared.ref_frame_idx, shared.ref_facts, &shared.held),
-                    shared.reference,
-                    self.qindex,
-                    shared.luma_use_tcq,
-                    shared.residual_use_ddt,
-                    shared.bit_depth,
-                    shared.tile_offset,
-                )?;
-            }
+            surface => super::prediction::reconstruct_pure_inter_block(
+                backend,
+                surface,
+                &self.placed,
+                lists,
+                shared.reference,
+                shared.tile_offset,
+            )?,
+        }
+        #[cfg(feature = "block-evidence")]
+        super::prediction::capture_inter_prediction(sink, &self.placed);
+        if let Some(residual) = self.placed.block.residual.as_ref() {
+            let _segment_scope = FrameQmSegmentScope::install(usize::from(self.segment_id));
+            super::super::add_inter_residual_to_workspace(
+                backend,
+                sink,
+                residual,
+                residual_blocks,
+                residual_coeffs,
+                self.qindex,
+                shared.luma_use_tcq,
+                shared.residual_use_ddt,
+                shared.bit_depth,
+            )?;
         }
         Ok(())
     }
 
     /// Reconstructs a § 7.13.3.2 TIP block or a refined compound block in
     /// one pass, deriving its § 7.22 records unless a motion pass already did.
+    #[inline(never)]
     fn reconstruct_unit_block<T: ReconSample>(
         &self,
         backend: splot_core::simd::SimdBackend,
@@ -657,7 +663,6 @@ impl InterReconCommand {
         shared: &ReconShared<'_, T>,
         (tip_scratch, refined): (&mut TipReconstructScratch, &mut mc::RefinedUnits),
     ) -> Result<()> {
-        let _segment_scope = FrameQmSegmentScope::install(usize::from(self.segment_id));
         let records = (!self.motion_derived).then_some(temporal_records);
         if let Some(flags) = self.refined() {
             super::prediction::predict_refined_inter_block(
@@ -700,6 +705,7 @@ impl InterReconCommand {
         let Some(block_residual) = self.placed.block.residual.as_ref() else {
             return Ok(());
         };
+        let _segment_scope = FrameQmSegmentScope::install(usize::from(self.segment_id));
         super::super::add_inter_residual_to_workspace(
             backend,
             sink,

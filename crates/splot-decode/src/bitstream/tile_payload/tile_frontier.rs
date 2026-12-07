@@ -21,7 +21,7 @@ const BLOCK_128X128_INDEX: usize = 15;
 const BLOCK_256X256_INDEX: usize = 18;
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum TilePartitionFrontierError {
+pub enum TilePartitionFrontierError {
     #[error("partition frontier missing fact: {fact}")]
     MissingFact { fact: &'static str },
     #[error("partition traversal failed: {0}")]
@@ -33,14 +33,14 @@ pub(crate) enum TilePartitionFrontierError {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum GeneralIntraMultiblockError<E> {
+pub enum GeneralIntraMultiblockError<E> {
     #[error("general intra multi-block setup failed: {0}")]
     Setup(#[from] TilePartitionFrontierError),
     #[error("general intra multi-block tree walk failed: {0}")]
     Walk(GeneralIntraTreeWalkError<E>),
 }
 
-pub(crate) struct GeneralIntraMultiblockCursor<S> {
+pub struct GeneralIntraMultiblockCursor<S> {
     tree: GeneralIntraPartitionTreeCursor<S>,
     mi_size_state: TileMiSizeState,
 }
@@ -142,7 +142,7 @@ impl<'payload> GeneralIntraMultiblockCursor<SymbolDecoder<'payload>> {
     }
 }
 
-pub(crate) fn minimal_partition_frame_facts(
+pub fn minimal_partition_frame_facts(
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,
 ) -> Result<TilePartitionFrameFacts, TilePartitionFrontierError> {
@@ -197,7 +197,7 @@ pub(crate) fn minimal_partition_frame_facts(
 /// (AV2 § 5.18.2, § 5.20.2.1, § 5.20.3.1).
 #[cold]
 #[inline(never)]
-pub(crate) fn bridge_partition_frame_facts(
+pub fn bridge_partition_frame_facts(
     partition: SequencePartitionConfig,
     frame_is_intra: bool,
     mi_rows: usize,

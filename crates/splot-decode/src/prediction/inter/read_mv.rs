@@ -12,34 +12,34 @@ const MAX_COL_TRUNCATED_UNARY_VAL: usize = 2;
 const NUM_CTX_COL_MV_INDEX: usize = 4;
 pub(crate) const MV_LOW: i32 = -(1 << 16);
 pub(crate) const MV_UPP: i32 = 1 << 16;
-pub(crate) const AMVD_INDEX_TO_MVD: [i32; 9] = [0, 2, 4, 6, 8, 16, 32, 64, 128];
+pub const AMVD_INDEX_TO_MVD: [i32; 9] = [0, 2, 4, 6, 8, 16, 32, 64, 128];
 
-pub(crate) const MV_PRECISION_EIGHT_PEL: u8 = 0;
-pub(crate) const MV_PRECISION_FOUR_PEL: u8 = 1;
+pub const MV_PRECISION_EIGHT_PEL: u8 = 0;
+pub const MV_PRECISION_FOUR_PEL: u8 = 1;
 pub(crate) const MV_PRECISION_TWO_PEL: u8 = 2;
-pub(crate) const MV_PRECISION_ONE_PEL: u8 = 3;
-pub(crate) const MV_PRECISION_HALF_PEL: u8 = 4;
-pub(crate) const MV_PRECISION_QUARTER_PEL: u8 = 5;
+pub const MV_PRECISION_ONE_PEL: u8 = 3;
+pub const MV_PRECISION_HALF_PEL: u8 = 4;
+pub const MV_PRECISION_QUARTER_PEL: u8 = 5;
 pub(crate) const MV_PRECISION_EIGHTH_PEL: u8 = 6;
 
 pub(crate) const MV_INTRABC_CONTEXT: usize = 1;
 const INTER_MV_CONTEXT: usize = 0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct MvReadConfig {
+pub struct MvReadConfig {
     precision: u8,
     mv_ctx: usize,
 }
 
 impl MvReadConfig {
-    pub(crate) const fn inter(precision: u8) -> Self {
+    pub const fn inter(precision: u8) -> Self {
         Self {
             precision,
             mv_ctx: INTER_MV_CONTEXT,
         }
     }
 
-    pub(crate) const fn intrabc(precision: u8) -> Self {
+    pub const fn intrabc(precision: u8) -> Self {
         Self {
             precision,
             mv_ctx: MV_INTRABC_CONTEXT,
@@ -54,7 +54,7 @@ impl MvReadConfig {
 /// The source of the § 5.20.7.20 `read_mv` symbols: the decoder reads them,
 /// and the encoder facade answers them for a target difference, so both run
 /// the one `read_mv` branching.
-pub(crate) trait MvSymbols {
+pub trait MvSymbols {
     /// An `S()` symbol coded with the `read_mv` row of `selector`.
     fn symbol(
         &mut self,
@@ -107,7 +107,7 @@ impl MvSymbols for SymbolDecoder<'_> {
 
 /// The joint shell classes of shell set `0` at `precision`; set `1` codes
 /// the classes from this one on.
-pub(crate) const fn shell_set0_classes(precision: u8) -> i32 {
+pub const fn shell_set0_classes(precision: u8) -> i32 {
     ((11 + precision) >> 1) as i32
 }
 
@@ -121,7 +121,7 @@ pub(crate) const fn mv_clamp_to_integer(v: i32) -> i32 {
     }
 }
 
-pub(crate) fn lower_mv_precision(precision: u8, mv: MotionVector) -> MotionVector {
+pub fn lower_mv_precision(precision: u8, mv: MotionVector) -> MotionVector {
     if precision >= MV_PRECISION_EIGHTH_PEL {
         return mv;
     }
@@ -146,7 +146,7 @@ pub(crate) fn lower_mv_precision(precision: u8, mv: MotionVector) -> MotionVecto
     }
 }
 
-pub(crate) fn read_newmv_amvd_block_mvd<S: MvSymbols + ?Sized>(
+pub fn read_newmv_amvd_block_mvd<S: MvSymbols + ?Sized>(
     cdfs: &mut TileCdfSubset,
     symbols: &mut S,
     tile_offset: ByteOffset,
@@ -175,7 +175,7 @@ pub(crate) fn read_newmv_block_mvd_with_config(
     apply_inter_mvd_signs(diff, symbols, tile_offset, config, false, 1)
 }
 
-pub(crate) fn read_newmv_block_mvd_magnitude_with_config<S: MvSymbols + ?Sized>(
+pub fn read_newmv_block_mvd_magnitude_with_config<S: MvSymbols + ?Sized>(
     cdfs: &mut TileCdfSubset,
     symbols: &mut S,
     tile_offset: ByteOffset,
@@ -189,7 +189,7 @@ pub(crate) fn read_newmv_block_mvd_magnitude_with_config<S: MvSymbols + ?Sized>(
     })
 }
 
-pub(crate) fn apply_inter_mvd_signs<S: MvSymbols + ?Sized>(
+pub fn apply_inter_mvd_signs<S: MvSymbols + ?Sized>(
     magnitude: MotionVector,
     symbols: &mut S,
     tile_offset: ByteOffset,
@@ -208,7 +208,7 @@ pub(crate) fn apply_inter_mvd_signs<S: MvSymbols + ?Sized>(
     Ok(signed)
 }
 
-pub(crate) fn apply_inter_mvd_sign_pair<S: MvSymbols + ?Sized>(
+pub fn apply_inter_mvd_sign_pair<S: MvSymbols + ?Sized>(
     first: MotionVector,
     second: MotionVector,
     symbols: &mut S,
@@ -236,6 +236,7 @@ fn apply_inter_mvd_sign_vector_set<S: MvSymbols + ?Sized, const N: usize>(
     derive_last_sign: bool,
     derive_threshold: usize,
 ) -> Result<[MotionVector; N]> {
+    validate_config(config, tile_offset)?;
     let shift = u32::from(MV_PRECISION_EIGHTH_PEL - config.precision());
     let mut nonzero_count = 0usize;
     let mut sum = 0i32;

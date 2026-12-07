@@ -152,3 +152,56 @@ pub(crate) fn copy_rows_to_workspace<T: ReconSample>(
         }
     }
 }
+
+pub(crate) fn minimal_intra_sequence_and_core() -> (
+    splot_core::headers::sequence::SequenceHeader,
+    splot_core::headers::frame::FrameHeaderCore,
+) {
+    use splot_core::annexb::parse_annex_b_obus;
+    use splot_core::bitio::BitReader;
+    use splot_core::headers::frame::{
+        FrameHeaderParseInput, FrameReferenceStateView, parse_frame_header_core,
+    };
+    use splot_core::headers::sequence::parse_sequence_header;
+    use splot_core::ivf::parse_ivf_partial;
+    use splot_core::span::ByteOffset;
+    use splot_core::types::ObuType;
+
+    let ivf =
+        include_bytes!("../../../tests/conformance/vectors/valid/syn-flat-intra-64x64-minimal.ivf");
+    let stream = parse_ivf_partial(ivf);
+    assert!(stream.error.is_none());
+    let obus = parse_annex_b_obus(stream.frames[0].payload).unwrap();
+    let seq_payload = obus
+        .iter()
+        .find(|obu| obu.header.obu_type == ObuType::SequenceHeader)
+        .unwrap()
+        .payload;
+    let mut seq =
+        parse_sequence_header(&mut BitReader::new(seq_payload, ByteOffset::new(0))).unwrap();
+    if let Some(p) = seq.partition.as_mut() {
+        p.use_128x128_superblock = false;
+        p.use_256x256_superblock = false;
+    }
+    let clk_payload = obus
+        .iter()
+        .find(|obu| obu.header.obu_type == ObuType::ClosedLoopKey)
+        .unwrap()
+        .payload;
+    let mut reader = BitReader::new(clk_payload, ByteOffset::new(0));
+    assert!(reader.read_flag().unwrap());
+    let core = parse_frame_header_core(
+        &mut reader,
+        &FrameHeaderParseInput {
+            obu_type: ObuType::ClosedLoopKey,
+            obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
+            obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
+            first_picture_in_tu: true,
+            active_sequence: Some(&seq),
+            mfh_record: None,
+            reference_state: FrameReferenceStateView::unknown(),
+        },
+    )
+    .unwrap();
+    (seq, core)
+}

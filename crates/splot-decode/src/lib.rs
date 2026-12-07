@@ -11,7 +11,8 @@
 //! threads. The stream planners consume either bounded
 //! raw bytes or already parsed `splot-core` stream facts; the runtime decodes
 //! planned streams to hash, raw, or Y4M byte output, or discards decoded output.
-//! [`encoder_syntax`] lends the tile parser's contexts and CDF rows to `splot-encode`.
+//! [`encoder_syntax`] exposes shared coding-block value types for block evidence
+//! and encoder decision traces.
 //! Enable the `block-evidence` Cargo feature to capture bounded block records.
 //!
 //! Feature tracking: `INFRA-DECODER-CRATE-SCAFFOLDING`,
@@ -64,11 +65,14 @@ pub(crate) use baseline_simd;
 mod bitstream;
 #[cfg(feature = "block-evidence")]
 pub mod block_evidence;
+#[doc(hidden)]
+pub mod codec_shared;
 pub mod context;
 mod decoder;
 pub mod diagnostic;
-pub use bitstream::tile_payload::encoder_syntax;
+pub mod encoder_syntax;
 pub mod error;
+#[doc(hidden)]
 mod filters;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -77,14 +81,18 @@ pub mod fuzzing;
 pub mod hash_report;
 mod output;
 mod pipeline;
+#[doc(hidden)]
 mod prediction;
 mod reference;
+#[doc(hidden)]
 mod residual;
 pub mod runtime;
+#[doc(hidden)]
 mod support;
 #[cfg(test)]
 #[path = "test_support_tests.rs"]
 mod test_support;
+#[doc(hidden)]
 mod tile;
 
 pub use bitstream::stream_plan;

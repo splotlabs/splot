@@ -12,11 +12,11 @@ use crate::tile::superblock_of;
 pub(crate) const MAX_REF_MV_STACK_SIZE: usize = 6;
 
 pub(crate) const MAX_WARP_REF_CANDIDATES: usize = 4;
-/// `need` of [`find_mv_stack_upto`] that builds the whole stack.
-pub(crate) const ALL_CANDIDATES: usize = usize::MAX;
+/// `need` of `find_mv_stack_upto` that builds the whole stack.
+pub const ALL_CANDIDATES: usize = usize::MAX;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct FixedStack<T, const N: usize> {
+pub struct FixedStack<T, const N: usize> {
     entries: [T; N],
     len: usize,
 }
@@ -40,9 +40,15 @@ impl<T: Default, const N: usize> FixedStack<T, N> {
     }
 }
 
+impl<T: Default, const N: usize> Default for FixedStack<T, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T: Copy, const N: usize> FixedStack<T, N> {
     /// An empty stack whose unused slots hold `fill`.
-    pub(crate) const fn filled(fill: T) -> Self {
+    pub const fn filled(fill: T) -> Self {
         Self {
             entries: [fill; N],
             len: 0,
@@ -51,7 +57,7 @@ impl<T: Copy, const N: usize> FixedStack<T, N> {
 }
 
 impl<T, const N: usize> FixedStack<T, N> {
-    pub(crate) fn try_push(&mut self, entry: T) -> bool {
+    pub fn try_push(&mut self, entry: T) -> bool {
         let Some(slot) = self.entries.get_mut(self.len) else {
             return false;
         };
@@ -81,8 +87,8 @@ impl<T, const N: usize> core::ops::DerefMut for FixedStack<T, N> {
     }
 }
 
-pub(crate) const TIP_REF_FRAME: i8 = 7;
-pub(crate) const INTRABC_REF_FRAME: i8 = -2;
+pub const TIP_REF_FRAME: i8 = 7;
+pub const INTRABC_REF_FRAME: i8 = -2;
 
 const GM_TRANS_ONLY_PREC_DIFF: u32 = WARPEDMODEL_PREC_BITS - 3;
 
@@ -97,22 +103,23 @@ mod warp_bank;
 use derived::{CompoundScanState, DerivedMvState};
 use extra_search::{compound_extra_search, extra_search};
 use neighbour_grid::{ABSENT_NEIGHBOUR_FLAGS, NeighbourCell, NeighbourFlags, ProbedLeaf};
-pub(crate) use neighbour_grid::{
-    BlockPrecisionRecord, GridCheckpoint, GridEdge, NON_INTER_FLAG_SYNTAX, NeighbourFlagSyntax,
+pub use neighbour_grid::{
+    BlockPrecisionRecord, GridPlanes, LeafRecord, NON_INTER_FLAG_SYNTAX, NeighbourFlagSyntax,
     NeighbourGridMode, NeighbourMotionValues, NeighbourMvGrid, ZERO_NEIGHBOUR_MOTION_VALUES,
     compound_motion_mode,
 };
-pub(crate) use temporal::{
+pub use temporal::reference_order_hints;
+pub use temporal::{
     MotionFieldLayout, OrderHintMvContext, OwnedTrajectoryFields, OwnedTrajectoryScratch,
     StoredTemporalCell, TemporalBandPlan, TemporalMotionBand, TemporalMotionBlock,
     TemporalMotionField, TemporalMotionFieldMetadata, TemporalMvContext, TemporalMvView,
-    TemporalProjectionConfig, TipReferencePair, reference_order_hints, restricted_reference_mask,
+    TemporalProjectionConfig, TipReferencePair, restricted_reference_mask,
     tip_reference_pair_from_hints,
 };
-pub(crate) use warp_bank::{WarpParamBank, WarpParamStack};
+pub use warp_bank::{WarpParamBank, WarpParamStack};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
-pub(crate) enum MotionMode {
+pub enum MotionMode {
     Simple,
     InterIntra,
     LocalWarp,
@@ -124,16 +131,16 @@ const SWITCHABLE_FILTERS: u8 = 3;
 const INTER_FILTER_COMP_OFFSET: usize = SWITCHABLE_FILTERS as usize + 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct MvBlockContext {
-    pub(crate) mi_row: usize,
-    pub(crate) mi_col: usize,
-    pub(crate) bw4: usize,
-    pub(crate) bh4: usize,
-    pub(crate) sb_h4: usize,
-    pub(crate) ref_frame0: i8,
-    pub(crate) ref_frame1: Option<i8>,
-    pub(crate) mi_rows: usize,
-    pub(crate) mi_cols: usize,
+pub struct MvBlockContext {
+    pub mi_row: usize,
+    pub mi_col: usize,
+    pub bw4: usize,
+    pub bh4: usize,
+    pub sb_h4: usize,
+    pub ref_frame0: i8,
+    pub ref_frame1: Option<i8>,
+    pub mi_rows: usize,
+    pub mi_cols: usize,
 }
 
 impl MvBlockContext {
@@ -259,19 +266,19 @@ fn mode_ctx_match_newmv(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ModeContext {
-    pub(crate) new_mv_context: usize,
-    pub(crate) warp_mv_count: usize,
-    pub(crate) warp_sample_found: bool,
-    pub(crate) warp_sample_found1: bool,
-    pub(crate) extend_delta: (i32, i32),
+pub struct ModeContext {
+    pub new_mv_context: usize,
+    pub warp_mv_count: usize,
+    pub warp_sample_found: bool,
+    pub warp_sample_found1: bool,
+    pub extend_delta: (i32, i32),
 }
 
-pub(crate) fn find_mode_ctx(grid: &NeighbourMvGrid, block: &MvBlockContext) -> ModeContext {
+pub fn find_mode_ctx(grid: &NeighbourMvGrid, block: &MvBlockContext) -> ModeContext {
     find_mode_ctx_with_tip(grid, block, None)
 }
 
-pub(crate) fn find_mode_ctx_with_tip(
+pub fn find_mode_ctx_with_tip(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
     tip_ref_pair: Option<(i8, i8)>,
@@ -369,7 +376,7 @@ pub(crate) fn warp_ctx_from_neighbours(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct BlockNeighbourContext {
+pub struct BlockNeighbourContext {
     cells: [NeighbourFlags; 2],
     cell_count: usize,
     npos_cells: [NeighbourFlags; 2],
@@ -381,7 +388,7 @@ pub(crate) struct BlockNeighbourContext {
 impl BlockNeighbourContext {
     const MAX_NEIGHBOUR_REFS: usize = 7;
 
-    pub(crate) fn is_inter_ctx(&self) -> usize {
+    pub fn is_inter_ctx(&self) -> usize {
         let intra = |n: usize| self.cell_count > n && !self.cells[n].is_inter();
         match (self.cell_count, intra(0), intra(1)) {
             (2, true, true) => 3,
@@ -390,19 +397,20 @@ impl BlockNeighbourContext {
         }
     }
 
-    pub(crate) fn skip_mode_ctx(&self) -> usize {
+    pub fn skip_mode_ctx(&self) -> usize {
         self.cells
             .map(|cell| usize::from(cell.skip_mode()))
             .iter()
             .sum()
     }
 
-    pub(crate) fn skip_ctx(&self) -> usize {
+    pub fn skip_ctx(&self) -> usize {
         self.cells.map(|cell| usize::from(cell.skip())).iter().sum()
     }
 
     /// The § 8.3.2 `count_refs` of references `0..7`, one per nibble.
-    pub(crate) fn ref_counts(&self) -> u32 {
+    #[inline]
+    pub fn ref_counts(&self) -> u32 {
         let mut ref_counts = 0u32;
         for cell in self.cells.iter().take(self.cell_count) {
             if !cell.is_inter() {
@@ -439,7 +447,7 @@ impl BlockNeighbourContext {
         default
     }
 
-    pub(crate) fn tip_mode_ctx(&self) -> usize {
+    pub fn tip_mode_ctx(&self) -> usize {
         self.cells
             .iter()
             .take(self.cell_count)
@@ -449,7 +457,8 @@ impl BlockNeighbourContext {
 
     /// The § 8.3.2 comp-mode context; `backward[r]` says whether logical
     /// reference `r` lies after the current frame.
-    pub(crate) fn comp_mode_ctx(&self, backward: &[bool]) -> usize {
+    #[inline]
+    pub fn comp_mode_ctx(&self, backward: &[bool]) -> usize {
         let is_backward = |cell| is_backward_ref_frame(cell, backward);
         match self.cell_count {
             0 => 1,
@@ -505,7 +514,8 @@ impl BlockNeighbourContext {
         }
     }
 
-    pub(crate) fn interp_filter_ctx(&self, ref_frame0: i8, ref_frame1_is_inter: bool) -> usize {
+    #[inline]
+    pub fn interp_filter_ctx(&self, ref_frame0: i8, ref_frame1_is_inter: bool) -> usize {
         let mut neighbour_filter_type = [SWITCHABLE_FILTERS; 2];
         for (slot, cell) in self.npos_cells.iter().take(self.npos_count).enumerate() {
             if neighbour_matches_ref(*cell, ref_frame0) {
@@ -527,7 +537,7 @@ impl BlockNeighbourContext {
         ctx
     }
 
-    pub(crate) fn amvd_ctx(&self, ref_frame0: i8) -> usize {
+    pub fn amvd_ctx(&self, ref_frame0: i8) -> usize {
         self.cells
             .iter()
             .take(self.cell_count)
@@ -535,7 +545,7 @@ impl BlockNeighbourContext {
             .count()
     }
 
-    pub(crate) fn use_extend_warp_ctx(&self) -> usize {
+    pub fn use_extend_warp_ctx(&self) -> usize {
         self.npos_cells
             .iter()
             .take(self.npos_count)
@@ -543,14 +553,15 @@ impl BlockNeighbourContext {
             .count()
     }
 
-    pub(crate) fn use_local_warp_ctx(&self) -> usize {
+    #[inline]
+    pub fn use_local_warp_ctx(&self) -> usize {
         let cells = self.npos_cells.iter().take(self.npos_count);
         usize::from(cells.clone().any(|cell| cell.is_warp()))
             + cells.filter(|cell| cell.is_local_warp()).count()
     }
 
     /// The § 8.3.2 `use_intrabc` context.
-    pub(crate) fn intrabc_ctx(&self) -> usize {
+    pub fn intrabc_ctx(&self) -> usize {
         self.npos_cells
             .iter()
             .take(self.npos_count)
@@ -566,6 +577,7 @@ impl BlockNeighbourContext {
             .count()
     }
 
+    #[inline]
     pub(crate) fn pb_mv_precision_ctx(&self, frame_precision: u8) -> usize {
         usize::from(
             self.npos_cells
@@ -578,7 +590,7 @@ impl BlockNeighbourContext {
 
 /// The § 8.3.2 `single_ref` / `comp_ref` context of `ref_idx` from the
 /// [`BlockNeighbourContext::ref_counts`] `counts`.
-pub(crate) const fn ref_count_ctx(counts: u32, num_total_refs: usize, ref_idx: usize) -> usize {
+pub const fn ref_count_ctx(counts: u32, num_total_refs: usize, ref_idx: usize) -> usize {
     let refs = if num_total_refs < 7 {
         num_total_refs
     } else {
@@ -597,7 +609,7 @@ pub(crate) const fn ref_count_ctx(counts: u32, num_total_refs: usize, ref_idx: u
     reason = "measured: per-leaf neighbour contexts"
 )]
 #[inline(always)]
-pub(crate) fn block_neighbour_ctx(
+pub fn block_neighbour_ctx(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
 ) -> BlockNeighbourContext {
@@ -644,7 +656,7 @@ fn is_backward_ref_frame(cell: NeighbourFlags, backward: &[bool]) -> bool {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct MvStack {
+pub struct MvStack {
     stack: FixedStack<(MotionVector, (i32, i32)), MAX_REF_MV_STACK_SIZE>,
     warp: Option<WarpParamStack>,
 }
@@ -656,12 +668,13 @@ impl MvStack {
         self.stack.get(idx)
     }
 
+    #[inline]
     pub(crate) fn candidate(&self, idx: usize) -> MotionVector {
         self.entry(idx).map_or(MotionVector::ZERO, |entry| entry.0)
     }
 
     /// The candidates in stack order.
-    pub(crate) fn candidates(&self) -> impl Iterator<Item = MotionVector> + '_ {
+    pub fn candidates(&self) -> impl Iterator<Item = MotionVector> + '_ {
         self.stack.iter().map(|&(mv, _)| mv)
     }
 
@@ -679,11 +692,7 @@ impl MvStack {
 
 /// AV2 § 7.12.2.2 `get_warp_motion_vector()` for a block center. The identity
 /// model moves no sample, and the precision and border clamps keep zero.
-pub(crate) fn warp_predicted_mv(
-    params: [i32; 6],
-    block: &MvBlockContext,
-    precision: u8,
-) -> MotionVector {
+pub fn warp_predicted_mv(params: [i32; 6], block: &MvBlockContext, precision: u8) -> MotionVector {
     if params
         .iter()
         .zip(IDENTITY_WARP_PARAMS)
@@ -737,6 +746,7 @@ impl CompoundMvStack {
         }
     }
 
+    #[inline]
     pub(crate) fn candidate(&self, idx: usize) -> CompoundMvCandidate {
         self.stack.get(idx).copied().unwrap_or_default()
     }
@@ -913,7 +923,7 @@ impl Default for RefMvBankEntry {
 }
 
 #[derive(Clone, PartialEq)]
-pub(crate) struct RefMvBank {
+pub struct RefMvBank {
     entries: [[RefMvBankEntry; REF_MV_BANK_SIZE]; BANK_REFS_PER_FRAME as usize],
     sizes: [usize; BANK_REFS_PER_FRAME as usize],
     starts: [usize; BANK_REFS_PER_FRAME as usize],
@@ -924,7 +934,7 @@ pub(crate) struct RefMvBank {
 }
 
 impl RefMvBank {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             entries: [[RefMvBankEntry::default(); REF_MV_BANK_SIZE]; BANK_REFS_PER_FRAME as usize],
             sizes: [0; BANK_REFS_PER_FRAME as usize],
@@ -963,7 +973,7 @@ impl RefMvBank {
     }
 
     #[inline]
-    pub(crate) fn reset_for_leaf(
+    pub fn reset_for_leaf(
         &mut self,
         grid: &NeighbourMvGrid,
         mi_row: usize,
@@ -1030,7 +1040,8 @@ impl RefMvBank {
         }
     }
 
-    pub(crate) fn update_count_for_non_inter(
+    #[inline]
+    pub fn update_count_for_non_inter(
         &mut self,
         mi_row: usize,
         mi_col: usize,
@@ -1045,7 +1056,8 @@ impl RefMvBank {
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn update_for_block(
+    #[inline]
+    pub fn update_for_block(
         &mut self,
         ref_frame0: i8,
         ref_frame1: Option<i8>,
@@ -1158,7 +1170,8 @@ impl RefMvBank {
         }
     }
 
-    pub(crate) fn intrabc_candidates(&self) -> FixedStack<MotionVector, REF_MV_BANK_SIZE> {
+    #[inline]
+    pub fn intrabc_candidates(&self) -> FixedStack<MotionVector, REF_MV_BANK_SIZE> {
         let list = Self::list_index(INTRABC_REF_FRAME, None);
         let key = Self::bank_key(INTRABC_REF_FRAME, None);
         let count = self.sizes[list];
@@ -1231,6 +1244,12 @@ impl RefMvBank {
                 return;
             }
         }
+    }
+}
+
+impl Default for RefMvBank {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

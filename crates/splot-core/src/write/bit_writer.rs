@@ -3,41 +3,10 @@
 
 //! A minimal, panic-free, MSB-first bit writer that is the exact inverse of
 //! [`crate::bitio::BitReader`] (`ENC-BITSTREAM-WRITER`).
-//!
-//! Every primitive emits the bits the matching reader descriptor would consume,
-//! so the foundational writer property holds for every value the writer accepts:
-//!
-//! ```text
-//! read(write(x)) == x
-//! ```
-//!
-//! Bits are packed most-significant-bit first, matching the `f(n)` descriptor
-//! (AV2 v1.0.0 § 4.11.2, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-2`) and every
-//! reader primitive built on it. The writer never panics: values or widths the
-//! corresponding reader could never have produced are rejected with a typed
-//! [`WriteError`].
-//!
-//! `leb128()` and other byte-granular descriptors are only meaningful at
-//! byte-aligned positions (the AV2 syntax guarantees this at every site); the
-//! writer emits whole 8-bit groups regardless of the current bit position, exactly
-//! as [`crate::bitio::BitReader::read_leb128`] consumes them.
 
 use crate::write::error::{WriteError, WriteResult};
 
 /// Writes fixed-width bit fields MSB-first, the inverse of [`crate::bitio::BitReader`].
-///
-/// The writer accumulates bits into an in-progress byte and flushes a completed
-/// byte to an internal buffer every eight bits. [`BitWriter::into_bytes`] returns
-/// the buffer, zero-padding any trailing partial byte so the result is whole bytes.
-/// That zero padding is the `byte_alignment()` rule (AV2 v1.0.0 § 5.2.4,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-2-4`) — all-zero bits — and is
-/// what [`BitWriter::align_to_byte`] and [`BitWriter::into_bytes`] emit.
-///
-/// This is **not** `trailing_bits()` (AV2 v1.0.0 § 5.2.3,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-2-3`), which writes a
-/// `trailing_one_bit == 1` marker *before* the zero padding. OBU payload tails
-/// use [`BitWriter::write_trailing_bits`] to emit that marker and its padding;
-/// `align_to_byte` / `into_bytes` alone would produce an invalid tail.
 #[derive(Debug, Default, Clone)]
 pub struct BitWriter {
     /// Completed bytes, in emission order.
@@ -87,7 +56,8 @@ impl BitWriter {
     /// Writes a single bit (MSB-first).
     ///
     /// # Errors
-    /// Returns [`WriteError::ValueTooWide`] if `bit` is not `0` or `1`.
+    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    #[inline]
     pub fn write_bit(&mut self, bit: u8) -> WriteResult<()> {
         if bit > 1 {
             return Err(WriteError::ValueTooWide {
@@ -109,11 +79,9 @@ impl BitWriter {
     /// [`crate::bitio::BitReader::read_flag`] and the boolean spelling of
     /// [`BitWriter::write_bit`] for the AV2 `f(1)` flag idiom.
     ///
-    /// `true` emits a `1` bit and `false` emits a `0` bit.
-    ///
     /// # Errors
-    /// Never fails (the encoded bit is always `0` or `1`); returns [`WriteResult`]
-    /// for symmetry with the other primitives.
+    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    #[inline]
     pub fn write_flag(&mut self, flag: bool) -> WriteResult<()> {
         self.write_bit(u8::from(flag))
     }
@@ -122,8 +90,8 @@ impl BitWriter {
     /// [`crate::bitio::BitReader::read_bits`].
     ///
     /// # Errors
-    /// Returns [`WriteError::BitWidthTooLarge`] if `n > 32`, or
-    /// [`WriteError::ValueTooWide`] if `value` does not fit in `n` bits.
+    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    #[inline]
     pub fn write_bits(&mut self, value: u32, n: u32) -> WriteResult<()> {
         if n > 32 {
             return Err(WriteError::BitWidthTooLarge {
@@ -155,8 +123,8 @@ impl BitWriter {
     /// [`crate::bitio::BitReader::read_bits_u8`].
     ///
     /// # Errors
-    /// Returns [`WriteError::BitWidthTooLarge`] if `n > 8`, or
-    /// [`WriteError::ValueTooWide`] if `value` does not fit in `n` bits.
+    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    #[inline]
     pub fn write_bits_u8(&mut self, value: u8, n: u32) -> WriteResult<()> {
         if n > 8 {
             return Err(WriteError::BitWidthTooLarge {
@@ -171,12 +139,8 @@ impl BitWriter {
     /// `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-7`), the
     /// inverse of [`crate::bitio::BitReader::read_su`].
     ///
-    /// The value is encoded as its `n`-bit two's-complement pattern, MSB-first.
-    ///
     /// # Errors
-    /// Returns [`WriteError::BitWidthTooLarge`] if `n == 0` or `n > 32`, or
-    /// [`WriteError::ValueOutOfRange`] if `value` is outside the signed range
-    /// `-(2^(n-1)) ..= 2^(n-1) - 1`.
+    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
     pub fn write_su(&mut self, value: i32, n: u32) -> WriteResult<()> {
         if n == 0 || n > 32 {
             return Err(WriteError::BitWidthTooLarge {
@@ -208,9 +172,7 @@ impl BitWriter {
     /// [`crate::bitio::BitReader::read_uvlc`].
     ///
     /// # Errors
-    /// Returns [`WriteError::ValueOutOfRange`] if `value == u32::MAX`, which would
-    /// require 32 leading zero bits — an AV2 conformance violation the reader never
-    /// produces.
+    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
     pub fn write_uvlc(&mut self, value: u32) -> WriteResult<()> {
         let m = u64::from(value) + 1;
         if m > u64::from(u32::MAX) {
@@ -236,8 +198,7 @@ impl BitWriter {
     /// [`crate::bitio::BitReader::read_svlc`].
     ///
     /// # Errors
-    /// Returns [`WriteError::ValueOutOfRange`] if `value == i32::MIN`, whose
-    /// magnitude exceeds the `uvlc()` conformance bound.
+    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
     pub fn write_svlc(&mut self, value: i32) -> WriteResult<()> {
         let v = if value > 0 {
             2 * i64::from(value) - 1
@@ -258,8 +219,7 @@ impl BitWriter {
     /// descriptor is the slice length.
     ///
     /// # Errors
-    /// Never fails for whole bytes; returns [`WriteResult`] for symmetry with the
-    /// other primitives.
+    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
     pub fn write_le(&mut self, bytes: &[u8]) -> WriteResult<()> {
         if self.is_byte_aligned() {
             self.bytes.extend_from_slice(bytes);
@@ -275,8 +235,7 @@ impl BitWriter {
     /// `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-5`).
     ///
     /// # Errors
-    /// Returns [`WriteError::ByteWidthTooLarge`] if `n > 8`, or
-    /// [`WriteError::ValueTooWide`] if `value` does not fit in `n` bytes.
+    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
     pub fn write_le_u64(&mut self, value: u64, n: u32) -> WriteResult<()> {
         if n > 8 {
             return Err(WriteError::ByteWidthTooLarge {
@@ -297,13 +256,8 @@ impl BitWriter {
     /// `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-6`) in its canonical
     /// minimal-length form, the inverse of [`crate::bitio::BitReader::read_leb128`].
     ///
-    /// Every `u32` is encodable (in one to five bytes), so this never fails. The
-    /// reader accepts non-minimal encodings too, so byte-exact round-tripping is
-    /// only guaranteed for canonically-encoded inputs; `read(write(x)) == x` always
-    /// holds.
-    ///
     /// # Errors
-    /// Never fails; returns [`WriteResult`] for symmetry with the other primitives.
+    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
     pub fn write_leb128(&mut self, value: u32) -> WriteResult<()> {
         let mut remaining = value;
         if self.is_byte_aligned() {
@@ -338,9 +292,7 @@ impl BitWriter {
     /// [`crate::bitio::BitReader::read_ns`].
     ///
     /// # Errors
-    /// Returns [`WriteError::ZeroWidth`] if `n == 0`, or
-    /// [`WriteError::ValueOutOfRange`] if `value >= n` (the descriptor encodes
-    /// `0 ..= n - 1`).
+    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
     #[expect(clippy::many_single_char_names)]
     pub fn write_ns(&mut self, value: u32, n: u32) -> WriteResult<()> {
         if n == 0 {
@@ -372,8 +324,7 @@ impl BitWriter {
     /// final `0` is omitted when `value == mx` (the all-ones form, the descriptor's maximum).
     ///
     /// # Errors
-    /// Returns [`WriteError::ValueOutOfRange`] if `value > mx` (the descriptor encodes
-    /// `0 ..= mx`), checked before any bit is written.
+    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
     pub fn write_tu(&mut self, value: u32, mx: u32) -> WriteResult<()> {
         if value > mx {
             return Err(WriteError::ValueOutOfRange {
@@ -402,9 +353,7 @@ impl BitWriter {
     /// `value >> n` one bits, a terminating zero bit, then an `n`-bit remainder.
     ///
     /// # Errors
-    /// Returns [`WriteError::BitWidthTooLarge`] if `n > 32`, or
-    /// [`WriteError::ValueOutOfRange`] if `value >> n >= 32` (the reader's unary
-    /// prefix must terminate within 32 bits).
+    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
     pub fn write_rg(&mut self, value: u32, n: u32) -> WriteResult<()> {
         if n > 32 {
             return Err(WriteError::BitWidthTooLarge {
@@ -442,7 +391,6 @@ impl BitWriter {
         }
     }
 
-    /// Writes `n` zero bits, bulk-filling full zero bytes once byte-aligned.
     pub(crate) fn write_zero_bits(&mut self, mut n: u64) {
         if self.nbits != 0 {
             let pad = u64::from(8 - self.nbits);
@@ -470,13 +418,8 @@ impl BitWriter {
     /// `trailing_one_bit == 1` followed by `nb_bits - 1` `trailing_zero_bit == 0`
     /// bits, the inverse of [`crate::obu::parse_trailing_bits`].
     ///
-    /// Unlike [`BitWriter::align_to_byte`] — which emits `byte_alignment()`
-    /// (§ 5.2.4, all-zero padding) — `trailing_bits()` writes the leading `1` marker
-    /// bit first; the two are not interchangeable for an OBU payload tail.
-    ///
     /// # Errors
-    /// Returns [`WriteError::EmptyTrailingBits`] if `nb_bits == 0` (the parser
-    /// rejects an empty trailing-bits field).
+    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
     pub fn write_trailing_bits(&mut self, nb_bits: u64) -> WriteResult<()> {
         if nb_bits == 0 {
             return Err(WriteError::EmptyTrailingBits);
@@ -490,15 +433,8 @@ impl BitWriter {
     /// byte — onto this writer, MSB-first, preserving the exact bit sequence regardless of
     /// either writer's current alignment.
     ///
-    /// This is the "commit" step of the scratch-writer pattern: a composing writer drafts a
-    /// whole structure into a local [`BitWriter`], and on full success appends that draft to
-    /// the caller's writer. When a draft step fails the caller's writer is never touched, so
-    /// the composition is reject-before-write as a whole even though its sub-writers each
-    /// validate independently.
-    ///
     /// # Errors
-    /// Propagates [`WriteError`] from the underlying [`BitWriter::write_bit`] (never fails
-    /// for a `0`/`1` bit, so this returns `Ok` for any well-formed `other`).
+    /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
     pub fn append(&mut self, other: &BitWriter) -> WriteResult<()> {
         self.write_le(&other.bytes)?;
         if other.nbits != 0 {
@@ -507,8 +443,27 @@ impl BitWriter {
         Ok(())
     }
 
+    pub(crate) fn draft(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> WriteResult<()>,
+    ) -> WriteResult<()> {
+        let mut scratch = Self::new();
+        f(&mut scratch)?;
+        self.append(&scratch)
+    }
+
+    pub(crate) fn draft_aligned(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> WriteResult<()>,
+    ) -> WriteResult<()> {
+        if !self.is_byte_aligned() {
+            return Err(WriteError::WriterNotByteAligned);
+        }
+        self.draft(f)
+    }
+
     /// Consumes the writer and returns the written bytes, zero-padding any trailing
-    /// partial byte (see the type-level note on alignment).
+    /// partial byte.
     #[must_use]
     pub fn into_bytes(mut self) -> Vec<u8> {
         self.align_to_byte();

@@ -11,14 +11,14 @@
 //! store and size-accounted independently of when the pixels land.
 //!
 //! Each frame's § 7.2 filter phase is handed to the row scheduler and its
-//! handle starts [pending](RefFrameSlot::pending); the work publishes samples through a
+//! handle starts `pending`; the work publishes samples through a
 //! single-use [`FrameSlotWriter`]. The driver tracks the frames whose filter
-//! phase it has not collected in an [`InflightRing`] bounded by the resolved
+//! phase it has not collected in an `InflightRing` bounded by the resolved
 //! frame-delay depth, and is the only thread that ever blocks on a slot: it
 //! harvests the oldest in-flight entries only once admitting a new frame would
 //! overlap more frames than that depth, and before reading a frame's pixels it
 //! waits for that frame. A frame's own pixel references are gated inside its
-//! walk instead ([`crate::prediction::inter::PixelReferenceGate`]), so the
+//! walk instead (`crate::prediction::inter::PixelReferenceGate`), so the
 //! walk's parse work overlaps a reference frame's filter phase. Row works
 //! never wait on any slot; the driver parks until the work it waits for
 //! publishes.
@@ -60,7 +60,7 @@ impl<T: ReconSample> SlotValue<T> {
 }
 
 /// An owned handle to one decoded reference frame and its known geometry.
-pub(crate) struct RefFrameSlot<T: ReconSample> {
+pub struct RefFrameSlot<T: ReconSample> {
     cell: Arc<CompletionCell<SlotValue<T>>>,
     progress: Option<Arc<FrameProgress<T>>>,
     progressive: bool,
@@ -71,7 +71,7 @@ pub(crate) struct RefFrameSlot<T: ReconSample> {
 
 impl<T: ReconSample> RefFrameSlot<T> {
     /// Wraps an already reconstructed frame in a settled handle.
-    pub(crate) fn completed(frame: SharedFrame<T>) -> Self {
+    pub fn completed(frame: SharedFrame<T>) -> Self {
         let info = frame.get().info();
         Self {
             cell: Arc::new(CompletionCell::completed(SlotValue::Ready(frame))),
@@ -305,7 +305,7 @@ impl<T: ReconSample> RefFrameSlot<T> {
 /// Both endings also publish a terminal row watermark, so a consumer that
 /// stated a row threshold against the frame's progress is released whichever
 /// way the phase ended instead of waiting for a row that will never land.
-pub(crate) struct FrameSlotWriter<T: ReconSample> {
+pub struct FrameSlotWriter<T: ReconSample> {
     cell: Arc<CompletionCell<SlotValue<T>>>,
     pub(super) progress: Arc<FrameProgress<T>>,
     info: DecodedFrameInfo,

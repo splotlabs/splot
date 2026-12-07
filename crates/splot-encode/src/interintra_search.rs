@@ -9,7 +9,7 @@
 //! `warp_interintra` the best `WARPMV` of a leaf tries `warp_inter_intra`
 //! the same way.
 
-use splot_decode::encoder_syntax::{Bawp, INTERINTRA_MODES, InterIntra, WarpModes};
+use crate::encoder_syntax::{Bawp, INTERINTRA_MODES, InterIntra, WarpModes};
 
 use super::*;
 

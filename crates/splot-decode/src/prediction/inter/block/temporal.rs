@@ -20,7 +20,7 @@ fn temporal_ref_order_hint(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(super) fn temporal_motion_block(
+pub fn temporal_motion_block(
     reference: &ReferenceMetadata,
     ref_frame_idx: &[u32],
     mi_row: usize,

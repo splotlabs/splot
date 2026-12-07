@@ -9,14 +9,14 @@
 //! § 5.18.2 / § 6.12). Blocks larger than 8x8 use the built-in AV2 matrix at
 //! [`USER_QM_LEVEL`] (§ 7.14.4 `useUserQm`).
 
-use splot_core::headers::frame::{ObuLayerScope, encode_quantizer_matrix_obu};
+use crate::encoder_syntax::{EncoderUserQm, FrameStart};
+use crate::headers::{ObuLayerScope, encode_quantizer_matrix_obu};
 use splot_core::headers::quantizer_matrix::{
     FundamentalQmTransform, QuantizerMatrixLevel, QuantizerMatrixObu, UserDefinedQmPlane,
     UserDefinedQmTransform,
 };
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::types::ExtendedLayerId;
-use splot_decode::encoder_syntax::{EncoderUserQm, FrameStart};
 use splot_recon::{DequantBlockParams, QmDequant, QmUserPlane};
 
 use crate::error::{Error, Result};
@@ -295,7 +295,7 @@ pub(crate) fn block_user_weights<'a>(
 /// `8x8`, `8x4`, and `4x8` matrices of `level` as user-defined matrices.
 #[cfg(test)]
 pub(crate) fn builtin_as_user_obu(level: u8, chroma: ChromaFormatIdc) -> QuantizerMatrixObu {
-    use splot_decode::encoder_syntax::{TxType, recon_params};
+    use crate::encoder_syntax::{TxType, recon_params};
     use splot_recon::{BitDepth, PlaneId, QmFrameLevels, QuantizerDeltas};
 
     let qm_levels = QmFrameLevels {

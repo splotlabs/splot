@@ -18,13 +18,13 @@ use super::{
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CcsoState {
+pub struct CcsoState {
     pub(crate) active: bool,
     pub(crate) shift: u32,
     pub(crate) plane_enabled: [bool; CCSO_PLANES],
     pub(crate) sb_reuse: [bool; CCSO_PLANES],
     pub(crate) blocks: [Vec<u8>; CCSO_PLANES],
-    pub(crate) window: UnitWindow,
+    pub window: UnitWindow,
     /// Where a [`Self::load_reused_blocks`] error points.
     reuse_offset: ByteOffset,
 }
@@ -32,7 +32,7 @@ pub(crate) struct CcsoState {
 impl CcsoState {
     /// Lays out one tile's state, on the grids a spent tile state left when
     /// `spare` carries one.
-    pub(crate) fn try_for_tile(
+    pub fn try_for_tile(
         &self,
         mi_rows: Range<usize>,
         mi_cols: Range<usize>,
@@ -84,7 +84,7 @@ impl CcsoState {
 
     /// The frame's state with no block read yet; the planes it reuses stay
     /// zero until [`Self::load_reused_blocks`], which the parse never reads.
-    pub(crate) fn new(
+    pub fn new(
         mi_rows: usize,
         mi_cols: usize,
         sequence: &SequenceHeader,
@@ -213,7 +213,7 @@ impl CcsoState {
 
     /// The `(unitRow, unitCol)` whose `ccso_blk` a block at `(r, c)` reads
     /// (§ 5.20.10.2), or `None` when it reads none.
-    pub(crate) fn unit_at(&self, r: usize, c: usize) -> Option<(usize, usize)> {
+    pub fn unit_at(&self, r: usize, c: usize) -> Option<(usize, usize)> {
         let unit_mask = (1usize << self.shift) - 1;
         (self.active && r & unit_mask == 0 && c & unit_mask == 0)
             .then_some((r >> self.shift, c >> self.shift))
@@ -221,7 +221,7 @@ impl CcsoState {
 
     /// The `ccso_blk` context of `plane` at `unit` in a tile starting at MI
     /// column `tile_col_start`, or `None` when the plane codes no flag.
-    pub(crate) fn blk_ctx(
+    pub fn blk_ctx(
         &self,
         plane: usize,
         (unit_row, unit_col): (usize, usize),
@@ -248,7 +248,8 @@ impl CcsoState {
             .unwrap_or(0)
     }
 
-    pub(crate) fn set_block_value(
+    #[inline]
+    pub fn set_block_value(
         &mut self,
         plane: usize,
         unit_row: usize,
@@ -349,7 +350,7 @@ impl CcsoState {
     }
 }
 
-pub(crate) fn ccso_mi_width_log2(sequence: &SequenceHeader, core: &FrameHeaderCore) -> Result<u32> {
+pub fn ccso_mi_width_log2(sequence: &SequenceHeader, core: &FrameHeaderCore) -> Result<u32> {
     let filter = sequence.filter.as_ref();
     let frame_is_intra = core.frame_is_intra.ok_or_else(selectable_state_error)?;
     let sb_mi_width_log2 = super::frame_sb_size4(sequence, frame_is_intra)?.trailing_zeros();

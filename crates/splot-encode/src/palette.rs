@@ -4,7 +4,7 @@
 //! Luma palette search: the most frequent values of a leaf, refined by one
 //! k-means step, and the color map of a palette leaf.
 
-use splot_decode::encoder_syntax::{LeafBlock, PALETTE_COLORS, Palette};
+use crate::encoder_syntax::{LeafBlock, PALETTE_COLORS, Palette};
 
 use crate::intra_frame::PaddedSource;
 use crate::kernels::kernels;

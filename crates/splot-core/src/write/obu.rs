@@ -8,11 +8,6 @@
 //! `docs/spec/av2/1.0.0/annex-b-length-delimited-bitstream-format.md#s-annex-b-2`)
 //! (`AV2-5.2.2-OBU-HEADER`, with trailing bits in
 //! [`crate::write::BitWriter::write_trailing_bits`] for `AV2-5.2.3-TRAILING-BITS`).
-//!
-//! Serializes a parsed [`ObuHeader`] back to bytes via [`BitWriter`]. The universal contract is
-//! semantic `read(write(x)) == x` for every header the parser can produce;
-//! byte-exactness additionally holds for canonical encodings (a no-extension header
-//! with parser-inferable layer ids, and a minimal-length Annex B size prefix).
 
 use crate::obu::ObuHeader;
 use crate::types::{EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType};
@@ -26,23 +21,7 @@ use crate::write::error::{WriteError, WriteResult};
 /// [`write_annexb_obu`]).
 ///
 /// # Errors
-/// - [`WriteError::WriterNotByteAligned`] if the writer is not on a byte boundary
-///   (the OBU header is byte-granular).
-/// - [`WriteError::InconsistentHeader`] if `has_header_extension` disagrees with
-///   `header_size_bytes` (the flag is `true` iff the header is two bytes).
-/// - [`WriteError::NonInferableLayerIds`] if a no-extension header carries layer ids
-///   the parser could never infer (`obu_mlayer_id != 0`, or `obu_xlayer_id` not equal
-///   to the § 5.2.2 inference). Such ids cannot be represented without the extension
-///   byte, so the writer rejects them instead of silently dropping them — keeping
-///   `read(write(x)) == x` true for every header it accepts.
-/// - [`WriteError::ValueTooWide`] if any field exceeds its bit width
-///   (`obu_type` f(5), `obu_tlayer_id` f(2), or with the extension `obu_mlayer_id`
-///   f(3) / `obu_xlayer_id` f(5)) — unreachable for a parser-produced header.
-/// - [`WriteError::NonCanonicalObuType`] if `obu_type` is an `ObuType::Reserved(raw)`
-///   the parser would reparse as a different variant.
-///
-/// All checks run before any byte is written, so a rejected header leaves the writer
-/// unchanged.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_obu_header(writer: &mut BitWriter, header: &ObuHeader) -> WriteResult<()> {
     if !writer.is_byte_aligned() {
         return Err(WriteError::WriterNotByteAligned);
@@ -60,13 +39,6 @@ pub fn write_obu_header(writer: &mut BitWriter, header: &ObuHeader) -> WriteResu
     }
 }
 
-/// Returns `Ok(())` if `header` is one the § 5.2.2 parser could have produced — its
-/// `has_header_extension` flag agrees with `header_size_bytes`, and (without the
-/// extension) its layer ids equal the parser's inference. Checked before any bytes are
-/// written so an unrepresentable header never leaves a partial encoding in the writer.
-///
-/// # Errors
-/// [`WriteError::InconsistentHeader`] or [`WriteError::NonInferableLayerIds`].
 fn check_header_encodable(header: ObuHeader) -> WriteResult<()> {
     let expected_size = if header.has_header_extension { 2 } else { 1 };
     if header.header_size_bytes != expected_size {
@@ -101,9 +73,6 @@ fn check_header_encodable(header: ObuHeader) -> WriteResult<()> {
     Ok(())
 }
 
-/// Returns `Ok(())` if `value` fits in `width_bits`, else [`WriteError::ValueTooWide`]
-/// — the same bound `write_bits_u8` enforces, checked up front so a rejected header
-/// never leaves a partial encoding in the writer.
 fn check_field_width(value: u8, width_bits: u32) -> WriteResult<()> {
     if u32::from(value) >= (1u32 << width_bits) {
         return Err(WriteError::ValueTooWide {
@@ -120,10 +89,7 @@ fn check_field_width(value: u8, width_bits: u32) -> WriteResult<()> {
 /// public for symmetry and direct testing.
 ///
 /// # Errors
-/// - [`WriteError::WriterNotByteAligned`] if the writer is not on a byte boundary
-///   (the extension is a whole byte).
-/// - [`WriteError::ValueTooWide`] if `embedded_layer_id` exceeds 3 bits or
-///   `extended_layer_id` exceeds 5 bits (unreachable for parser-produced values).
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_obu_header_extension(
     writer: &mut BitWriter,
     embedded_layer_id: EmbeddedLayerId,
@@ -138,9 +104,6 @@ pub fn write_obu_header_extension(
     writer.write_bits_u8(extended_layer_id.get(), 5)
 }
 
-/// Computes an Annex B OBU's `num_bytes_in_obu` (`header_size_bytes + payload_len`),
-/// or errors if it overflows the LEB128 `u32` size domain. Extracted so the overflow
-/// path is unit-testable without allocating a `u32::MAX`-byte payload.
 fn obu_total_len(header_size_bytes: u8, payload_len: usize) -> WriteResult<u32> {
     let total = u64::from(header_size_bytes).saturating_add(payload_len as u64);
     u32::try_from(total).map_err(|_| WriteError::ObuTooLarge { total })
@@ -152,17 +115,8 @@ fn obu_total_len(header_size_bytes: u8, payload_len: usize) -> WriteResult<u32> 
 /// `docs/spec/av2/1.0.0/annex-b-length-delimited-bitstream-format.md#s-annex-b-2`).
 /// The inverse of one [`crate::annexb`] OBU envelope.
 ///
-/// The size is emitted as canonical minimal-length LEB128, so byte-exact round-trip
-/// holds only for inputs whose original size prefix was minimal; semantic round-trip
-/// (`read(write(x)) == x`) always holds. The writer must be byte-aligned (Annex B OBUs
-/// are byte-granular); the header and payload writes preserve that. All checks run
-/// before any byte is written, so a rejected call leaves the writer unchanged.
-///
 /// # Errors
-/// - [`WriteError::WriterNotByteAligned`] if the writer is not on a byte boundary.
-/// - [`WriteError::ObuTooLarge`] if `header_size_bytes + payload.len()` exceeds
-///   `u32::MAX`.
-/// - Propagates [`write_obu_header`] errors.
+/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_annexb_obu(
     writer: &mut BitWriter,
     header: &ObuHeader,

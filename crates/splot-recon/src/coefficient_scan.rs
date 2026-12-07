@@ -162,6 +162,7 @@ pub const fn coefficient_scan_position(
 ///
 /// # Errors
 /// Returns [`ReconError::InvalidScanShape`] if `w` / `h` are not each 4/8/16/32.
+#[inline]
 pub fn coefficient_scan_slice(w: usize, h: usize, class: TransformClass) -> Result<&'static [u16]> {
     let invalid = || ReconError::InvalidScanShape { w, h };
     if !matches!(w, 4 | 8 | 16 | 32) || !matches!(h, 4 | 8 | 16 | 32) {

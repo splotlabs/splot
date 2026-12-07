@@ -14,10 +14,10 @@ const MI_SIZE: usize = 4;
 const WIENERNS_LR_TX_SKIP_UNWRITTEN: u8 = u8::MAX;
 
 pub(crate) mod intrabc_mv_valid;
-pub(crate) mod intrabc_records;
-pub(crate) mod intrabc_ref_mv_stack;
-pub(crate) mod recon;
-pub(crate) mod tx_records;
+pub mod intrabc_records;
+pub mod intrabc_ref_mv_stack;
+pub mod recon;
+pub mod tx_records;
 
 pub(crate) use self::recon::chroma_transform_deblock_block;
 
@@ -29,16 +29,39 @@ pub(crate) fn recon_final_filter_sink<T: splot_recon::ReconSample>(
 ) -> recon::WienerNsLrReconSink<T> {
     recon::WienerNsLrReconSink::for_final_filtering(workspace, luma_width, luma_height, bit_depth)
 }
-pub(crate) use self::tx_records::WienerNsLrTxSkipTransformRecord;
+
+#[expect(clippy::too_many_arguments)]
+pub fn recon_final_filter_sink_u16(
+    workspace: splot_recon::CurrentFrameWorkspace<u16>,
+    luma_width: usize,
+    luma_height: usize,
+    bit_depth: splot_recon::BitDepth,
+    records: FrameFilterRecords,
+    cdef_grid: Option<crate::filters::cdef::CdefUnitGrid>,
+    ccso_grid: Option<std::sync::Arc<crate::filters::ccso::CcsoUnitGrid>>,
+    cfl_ds_filter_index: u8,
+    gdf_grid: Option<crate::filters::gdf::GdfBlockGrid>,
+    gdf_reference: Option<crate::filters::gdf::GdfReferenceContext>,
+) -> recon::WienerNsLrReconSink<u16> {
+    let mut sink = recon_final_filter_sink(workspace, luma_width, luma_height, bit_depth);
+    sink.set_filter_records(records);
+    sink.set_cdef_grid(cdef_grid);
+    sink.set_ccso_grid(ccso_grid);
+    sink.set_cfl_ds_filter_index(cfl_ds_filter_index);
+    sink.set_gdf_grid(gdf_grid);
+    sink.set_gdf_reference_context(gdf_reference);
+    sink
+}
+pub use self::tx_records::WienerNsLrTxSkipTransformRecord;
 
 #[derive(Clone, Copy)]
-pub(crate) struct FilterRecordNeeds {
+pub struct FilterRecordNeeds {
     pub(crate) deblock: bool,
     pub(crate) tx_skip: bool,
 }
 
 impl FilterRecordNeeds {
-    pub(crate) const ALL: Self = Self {
+    pub const ALL: Self = Self {
         deblock: true,
         tx_skip: true,
     };
@@ -105,14 +128,14 @@ fn lr_uses_tx_skip(core: &splot_core::headers::frame::FrameHeaderCore) -> bool {
 }
 
 #[derive(Default)]
-pub(crate) struct FrameFilterRecords {
-    pub(crate) deblock_blocks: Vec<crate::filters::deblock::DeblockBlock>,
-    pub(crate) chroma_deblock_blocks: crate::filters::deblock::ChromaDeblockRecords,
+pub struct FrameFilterRecords {
+    pub deblock_blocks: Vec<crate::filters::deblock::DeblockBlock>,
+    pub chroma_deblock_blocks: crate::filters::deblock::ChromaDeblockRecords,
     /// Whether any luma / chroma deblock block carries `sub_pu_size.is_some()`.
-    pub(crate) has_deblock_sub_pu: [bool; 2],
-    pub(crate) tx_skip_records: Vec<WienerNsLrTxSkipTransformRecord>,
-    pub(crate) lr_source_blocks: Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>,
-    pub(crate) lr_unit_filters: Vec<crate::bitstream::tile_payload::WienerNsLrUnitFilter>,
+    pub has_deblock_sub_pu: [bool; 2],
+    pub tx_skip_records: Vec<WienerNsLrTxSkipTransformRecord>,
+    pub lr_source_blocks: Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>,
+    pub lr_unit_filters: Vec<crate::bitstream::tile_payload::WienerNsLrUnitFilter>,
     /// The per-stripe lists the filter phase borrows and hands back.
     pub(crate) stripes: FilterStripeLists,
     /// The deblock grid vectors, borrowed and handed back the same way.
@@ -120,15 +143,15 @@ pub(crate) struct FrameFilterRecords {
     /// The decode's reusable storage, which the next frame's workspace is taken
     /// from and returns to.
     pub(crate) buffers: Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
-    pub(crate) cdef_grid_values: Vec<u8>,
+    pub cdef_grid_values: Vec<u8>,
     pub(crate) cdef_strengths: Vec<crate::filters::cdef::CdefFrameParams>,
-    pub(crate) tx_skip_grid_values: Vec<u8>,
-    pub(crate) cdef_skip_grid_values: Vec<u8>,
-    pub(crate) lossless_cells: [Vec<bool>; 2],
+    pub tx_skip_grid_values: Vec<u8>,
+    pub cdef_skip_grid_values: Vec<u8>,
+    pub lossless_cells: [Vec<bool>; 2],
     /// Spent stripe input windows, for the next filter phase to fill.
-    pub(crate) filter_windows: Vec<splot_recon::RetiredFramePlanes>,
+    pub filter_windows: Vec<splot_recon::RetiredFramePlanes>,
     /// The frame's `BruModes`, `None` when `use_bru == 0`.
-    pub(crate) bru_modes: Option<std::sync::Arc<crate::filters::bru::BruModeMap>>,
+    pub bru_modes: Option<std::sync::Arc<crate::filters::bru::BruModeMap>>,
 }
 
 /// The per-stripe lists one frame's filter phase works through.
@@ -255,7 +278,7 @@ pub(crate) struct WienerNsLrTxSkipLookup {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct WienerNsLrTxSkipGrid {
+pub struct WienerNsLrTxSkipGrid {
     rows: usize,
     cols: usize,
     values: Vec<u8>,
@@ -291,7 +314,7 @@ impl WienerNsLrTxSkipGrid {
     }
 
     /// Row `row` from column `col` to its end, checked to hold `len` values.
-    pub(crate) fn run(&self, row: usize, col: usize, len: usize) -> ReconResult<&[u8]> {
+    pub fn run(&self, row: usize, col: usize, len: usize) -> ReconResult<&[u8]> {
         col.checked_add(len)
             .filter(|&end| row < self.rows && end <= self.cols)
             .and_then(|_| {
@@ -356,7 +379,7 @@ pub(crate) fn derive_cdef_skip_grid(
     })
 }
 
-pub(crate) fn derive_wienerns_lr_tx_skip_grid_reusing(
+pub fn derive_wienerns_lr_tx_skip_grid_reusing(
     rows: usize,
     cols: usize,
     records: &[WienerNsLrTxSkipTransformRecord],
@@ -535,7 +558,7 @@ fn wienerns_lr_tx_skip_record_span(
     Ok((start, end_row, width))
 }
 
-pub(crate) fn wienerns_lr_source_block_bounds(
+pub fn wienerns_lr_source_block_bounds(
     block: &crate::bitstream::tile_payload::WienerNsLrSourceBlock,
     subsampling_x: u8,
     subsampling_y: u8,

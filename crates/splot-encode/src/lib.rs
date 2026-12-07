@@ -12,7 +12,7 @@
 //! output. Speed presets are rows of [`PRESETS`]; rate control goes through
 //! [`RateController`], fed by a lookahead that detects scene cuts and models
 //! how much later frames reuse each frame. The key-frame tile writer takes CDF rows, contexts and
-//! partition rules from `splot_decode::encoder_syntax`; every coded frame is
+//! partition rules from `crate::encoder_syntax`; every coded frame is
 //! tested against the decoders' output.
 //!
 //! Licensed under PolyForm Noncommercial 1.0.0; commercial use requires a
@@ -35,12 +35,15 @@ mod cfl_filter;
 pub mod config;
 pub mod content;
 pub mod encoder;
+#[doc(hidden)]
+pub mod encoder_syntax;
 pub mod error;
 pub mod frame;
 mod global_motion;
 mod global_motion_search;
 mod gop;
 mod grain;
+pub(crate) mod headers;
 mod hme;
 mod intra_frame;
 mod intrabc;

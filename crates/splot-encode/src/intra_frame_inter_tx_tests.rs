@@ -6,8 +6,8 @@
 use super::large_inter::{in_first_inter_frame, preset6};
 use super::mvpred::top_left;
 use super::*;
+use crate::encoder_syntax::TxPartition;
 use crate::preset::PresetParams;
-use splot_decode::encoder_syntax::TxPartition;
 
 /// Fast 128x128 superblock preset with `inter_tx_split`.
 fn with_split(inter_tx_split: u8) -> &'static PresetParams {

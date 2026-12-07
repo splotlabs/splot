@@ -15,6 +15,7 @@ use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::layer_config_record::{
     LayerConfigurationRecord, parse_layer_config_record,
 };
+use splot_core::headers::metadata::type_matches_payload;
 use splot_core::headers::metadata::{
     MetadataType, MetadataUnit, parse_metadata_group, parse_metadata_short,
 };
@@ -27,7 +28,6 @@ use splot_core::hls::{MAX_MFH_NUM, MfhId, MultiFrameHeaderRecord, parse_multi_fr
 use splot_core::obu::finish_obu_payload;
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType};
-use splot_core::write::metadata::type_matches_payload;
 use splot_recon::QmUserPlane;
 
 use super::{PipelineFrameRate, unsupported_feature_at, unsupported_with_spec};

@@ -255,12 +255,12 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
         (
             "cfl_downsample/31",
             31,
-            &splot_decode::encoder_syntax::CFL_FILTERS_420[1],
+            &crate::encoder_syntax::CFL_FILTERS_420[1],
         ),
         (
             "cfl_downsample/4",
             4,
-            &splot_decode::encoder_syntax::CFL_FILTERS_420[1],
+            &crate::encoder_syntax::CFL_FILTERS_420[1],
         ),
     ] {
         let luma_width = 2 * chroma_width;

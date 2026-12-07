@@ -31,7 +31,7 @@ const MAX_CELLS: usize = 64;
 /// writes them. Cells right of the superblock (`x >= sbSize4`) stay 0 for
 /// `y >= 0`, so they need no storage either.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct TileBlockDecodedState {
+pub struct TileBlockDecodedState {
     subsampling_x: usize,
     subsampling_y: usize,
     num_planes: usize,
@@ -85,7 +85,7 @@ impl TileBlockDecodedState {
 
     /// Lays this state out for another tile.
     #[inline]
-    pub(crate) fn reset(
+    pub fn reset(
         &mut self,
         num_planes: usize,
         subsampling_x: usize,
@@ -130,7 +130,7 @@ impl TileBlockDecodedState {
         Ok(())
     }
 
-    pub(crate) const fn num_planes(&self) -> usize {
+    pub const fn num_planes(&self) -> usize {
         self.num_planes
     }
 
@@ -139,7 +139,7 @@ impl TileBlockDecodedState {
     }
 
     #[inline]
-    pub(crate) fn clear_superblock(&mut self, r: usize, c: usize) {
+    pub fn clear_superblock(&mut self, r: usize, c: usize) {
         for plane in 0..self.num_planes {
             let (sub_x, sub_y) = self.subsampling(plane);
             let rows = self.plane_rows[plane];
@@ -265,71 +265,30 @@ impl TileBlockDecodedState {
             .count()
     }
 
-    pub(crate) const fn sb_size4(&self) -> usize {
+    #[inline]
+    pub const fn sb_size4(&self) -> usize {
         self.sb_size4
     }
 
-    pub(crate) fn snapshot_rows(
-        &self,
-        luma_rows: &core::ops::Range<usize>,
-    ) -> BlockDecodedSnapshot {
-        let mut ranges = [(0u8, 0u8); MAX_PLANES];
-        let mut total = 0usize;
-        let sb_mask = self.sb_size4.saturating_sub(1);
-        for (plane, range) in ranges.iter_mut().enumerate().take(self.num_planes) {
-            let sub_y = self.subsampling(plane).1;
-            let limit = self.plane_rows[plane];
-            let (start, end) = if luma_rows.is_empty() || limit == 0 {
-                (0, 0)
-            } else {
-                let y0 = (luma_rows.start & sb_mask) >> sub_y;
-                let y1 = ((((luma_rows.end - 1) & sb_mask) >> sub_y) + 1).min(limit);
-                if y0 <= y1 { (y0, y1) } else { (0, limit) }
-            };
-            *range = (start as u8, end as u8);
-            total += end - start;
-        }
-        let mut words = if total <= 8 {
-            BlockDecodedWords::Inline([0; 8])
-        } else {
-            BlockDecodedWords::Heap(Vec::with_capacity(total))
-        };
-        let mut pos = 0usize;
-        for (plane, &(start, end)) in ranges.iter().enumerate().take(self.num_planes) {
-            let slice = &self.rows[plane][usize::from(start)..usize::from(end)];
-            match &mut words {
-                BlockDecodedWords::Inline(buf) => {
-                    buf[pos..pos + slice.len()].copy_from_slice(slice);
-                    pos += slice.len();
-                }
-                BlockDecodedWords::Heap(vec) => vec.extend_from_slice(slice),
-            }
-        }
-        BlockDecodedSnapshot { ranges, words }
+    #[inline]
+    pub const fn sub_y(&self, plane: usize) -> usize {
+        self.subsampling(plane).1
     }
 
-    pub(crate) fn restore_rows(&mut self, snapshot: &BlockDecodedSnapshot) {
-        let words = match &snapshot.words {
-            BlockDecodedWords::Inline(buf) => buf.as_slice(),
-            BlockDecodedWords::Heap(vec) => vec.as_slice(),
-        };
-        let mut pos = 0usize;
-        for (plane, &(start, end)) in snapshot.ranges.iter().enumerate().take(self.num_planes) {
-            let dst = &mut self.rows[plane][usize::from(start)..usize::from(end)];
-            dst.copy_from_slice(&words[pos..pos + dst.len()]);
-            pos += dst.len();
-        }
+    #[inline]
+    pub const fn plane_rows(&self, plane: usize) -> usize {
+        self.plane_rows[plane]
     }
-}
 
-pub(crate) struct BlockDecodedSnapshot {
-    ranges: [(u8, u8); MAX_PLANES],
-    words: BlockDecodedWords,
-}
+    #[inline]
+    pub fn raw_rows(&self, plane: usize) -> &[u64] {
+        &self.rows[plane]
+    }
 
-enum BlockDecodedWords {
-    Inline([u64; 8]),
-    Heap(Vec<u64>),
+    #[inline]
+    pub fn raw_rows_mut(&mut self, plane: usize) -> &mut [u64] {
+        &mut self.rows[plane]
+    }
 }
 
 const fn plane_subsampling(
@@ -345,7 +304,7 @@ const fn plane_subsampling(
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum TileBlockDecodedStateError {
+pub enum TileBlockDecodedStateError {
     #[error("BlockDecoded state requires 1..=3 planes, got {num_planes}")]
     InvalidPlanes { num_planes: usize },
     #[error("BlockDecoded state requires a non-empty superblock")]

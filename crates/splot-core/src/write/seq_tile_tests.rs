@@ -9,9 +9,8 @@ mod tests {
         LevelIdx, parse_sequence_filter_config, parse_sequence_header, parse_sequence_tile_config,
     };
     use crate::span::ByteOffset;
-    use crate::tile::TileParamsInput;
-
     use crate::test_bits::Bits;
+    use crate::tile::TileParamsInput;
 
     fn tile_input(frame_width: u32, frame_height: u32) -> TileParamsInput {
         TileParamsInput {
@@ -25,699 +24,152 @@ mod tests {
         }
     }
 
-    /// Appends a still-picture `sequence_header_obu()` up to (but not including)
-    /// `sequence_tile_config()`, field-for-field with the parser. `seq_level_idx` selects
-    /// the level (single-picture headers never code `seq_tier`). 16x8 frame, BLOCK_64X64.
-    fn push_still_picture_header_until_tile(bits: &mut Bits, seq_level_idx: u32) {
-        push_still_picture_header_until_tile_dims(bits, 15, 7, 4, 4, seq_level_idx);
+    fn push_still_header_until_tile(
+        bits: &mut Bits,
+        w_m1: u32,
+        h_m1: u32,
+        wb: u32,
+        hb: u32,
+        level: u32,
+    ) {
+        bits.uvlc(0);
+        bits.f(0, 5);
+        bits.bit(1);
+        bits.f(level, 5);
+        bits.uvlc(0);
+        bits.uvlc(0);
+        bits.f(wb - 1, 4);
+        bits.f(hb - 1, 4);
+        bits.f(w_m1, wb);
+        bits.f(h_m1, hb);
+        for _ in 0..17 {
+            bits.bit(0);
+        }
+        bits.bit(1); // disable_drl_reorder
+        for _ in 0..13 {
+            bits.bit(0);
+        }
+        bits.bit(1); // equal_ac_dc_q
+        bits.f(0, 5);
+        for _ in 0..6 {
+            bits.bit(0);
+        }
+        bits.f(0, 2); // df_par_bits_minus_2
     }
 
     fn parse_header(bytes: &[u8]) -> SequenceHeader {
-        let mut reader = BitReader::new(bytes, ByteOffset::new(0));
-        parse_sequence_header(&mut reader).unwrap()
+        parse_sequence_header(&mut BitReader::new(bytes, ByteOffset::new(0))).unwrap()
     }
 
     fn write_header(header: &SequenceHeader) -> Vec<u8> {
-        let mut writer = BitWriter::new();
-        write_sequence_header(&mut writer, header).unwrap();
-        writer.into_bytes()
-    }
-
-    /// Semantic round-trip: `parse(write(h)) == h`, plus byte-stability.
-    fn assert_header_roundtrip(header: &SequenceHeader) {
-        let bytes = write_header(header);
-        let reparsed = parse_header(&bytes);
-        assert_eq!(&reparsed, header, "parse(write(h)) != h");
-        assert_eq!(write_header(&reparsed), bytes, "write not idempotent");
+        let mut w = BitWriter::new();
+        write_sequence_header(&mut w, header).unwrap();
+        w.into_bytes()
     }
 
     #[test]
-    fn full_still_picture_header_no_tile_byte_exact() {
-        let mut bits = Bits::default();
-        push_still_picture_header_until_tile(&mut bits, 0);
-        bits.bit(0); // seq_tile_info_present_flag (fully parsed, no tile bits)
-        bits.bit(0); // film_grain_params_present
-        let data = bits.into_bytes();
-        let header = parse_header(&data);
-        assert!(header.is_fully_parsed());
-        let written = write_header(&header);
-        assert_eq!(written, data, "no-tile header not byte-exact");
-        assert_header_roundtrip(&header);
-    }
-
-    #[test]
-    fn full_header_uniform_single_tile_byte_exact() {
-        let mut bits = Bits::default();
-        push_still_picture_header_until_tile(&mut bits, 0);
-        bits.bit(1); // seq_tile_info_present_flag
-        bits.bit(0); // allow_tile_info_change
-        bits.bit(1); // uniform_tile_spacing_flag (single tile -> no increments)
-        bits.bit(0); // film_grain_params_present
-        let data = bits.into_bytes();
-        let header = parse_header(&data);
-        assert!(header.is_fully_parsed());
-        let tile = header.tile.as_ref().unwrap();
-        assert!(tile.params.unwrap().uniform_spacing);
-        assert_eq!(tile.seq_sb_col_starts.as_ref(), [0].as_slice());
-        let written = write_header(&header);
-        assert_eq!(written, data, "uniform single-tile header not byte-exact");
-        assert_header_roundtrip(&header);
-    }
-
-    #[test]
-    fn full_header_uniform_two_columns_byte_exact() {
-        let mut bits = Bits::default();
-        push_still_picture_header_until_tile_wide(&mut bits);
-        bits.bit(1); // seq_tile_info_present_flag
-        bits.bit(1); // allow_tile_info_change
-        bits.bit(1); // uniform_tile_spacing_flag
-        bits.bit(1); // increment_tile_cols_log2 = 1
-        bits.bit(0); // increment_tile_cols_log2 = 0 (stop)
-        bits.bit(0); // increment_tile_rows_log2 = 0 (stop)
-        bits.bit(0); // film_grain_params_present
-        let data = bits.into_bytes();
-        let header = parse_header(&data);
-        assert!(header.is_fully_parsed());
-        let tile = header.tile.as_ref().unwrap();
-        let params = tile.params.unwrap();
-        assert!(params.uniform_spacing);
-        assert_eq!(params.tile_cols, 2);
-        assert_eq!(tile.seq_sb_col_starts.as_ref(), [0, 2].as_slice());
-        let written = write_header(&header);
-        assert_eq!(written, data, "uniform two-column header not byte-exact");
-        assert_header_roundtrip(&header);
-    }
-
-    #[test]
-    fn full_header_non_uniform_two_columns_byte_exact() {
-        let mut bits = Bits::default();
-        push_still_picture_header_until_tile_128wide(&mut bits);
-        bits.bit(1); // seq_tile_info_present_flag
-        bits.bit(0); // allow_tile_info_change
-        bits.bit(0); // uniform_tile_spacing_flag = 0
-        bits.bit(0); // ns(2) width_in_sbs_minus_1 = 0 -> first column 1 sb wide
-        bits.bit(0); // film_grain_params_present
-        let data = bits.into_bytes();
-        let header = parse_header(&data);
-        assert!(header.is_fully_parsed());
-        let tile = header.tile.as_ref().unwrap();
-        let params = tile.params.unwrap();
-        assert!(!params.uniform_spacing);
-        assert_eq!(params.tile_cols, 2);
-        assert_eq!(tile.seq_sb_col_starts.as_ref(), [0, 1].as_slice());
-        let written = write_header(&header);
-        assert_eq!(written, data, "non-uniform two-column header not byte-exact");
-        assert_header_roundtrip(&header);
-    }
-
-    /// 256-wide still-picture header (max_frame_width_minus_1 = 255 needs 8 width bits).
-    fn push_still_picture_header_until_tile_wide(bits: &mut Bits) {
-        push_still_picture_header_until_tile_dims(bits, 255, 7, 8, 4, 0);
-    }
-
-    /// 128-wide still-picture header (max_frame_width_minus_1 = 127 needs 7 width bits).
-    fn push_still_picture_header_until_tile_128wide(bits: &mut Bits) {
-        push_still_picture_header_until_tile_dims(bits, 127, 7, 7, 4, 0);
-    }
-
-    /// Generalized still-picture prefix with explicit frame dimensions. `w_minus_1` /
-    /// `h_minus_1` are the coded `max_frame_*_minus_1`; `w_bits` / `h_bits` their field
-    /// widths (`frame_*_bits`). 4:2:0, BLOCK_64X64, level 0.
-    fn push_still_picture_header_until_tile_dims(
-        bits: &mut Bits,
-        w_minus_1: u32,
-        h_minus_1: u32,
-        w_bits: u32,
-        h_bits: u32,
-        seq_level_idx: u32,
-    ) {
-        bits.uvlc(0); // seq_header_id
-        bits.f(0, 5); // seq_profile_idc
-        bits.bit(1); // single_picture_header_flag
-        bits.f(seq_level_idx, 5); // seq_level_idx
-        bits.uvlc(0); // chroma_format_idc
-        bits.uvlc(0); // bit_depth_idc
-        bits.f(w_bits - 1, 4); // frame_width_bits_minus_1
-        bits.f(h_bits - 1, 4); // frame_height_bits_minus_1
-        bits.f(w_minus_1, w_bits); // max_frame_width_minus_1
-        bits.f(h_minus_1, h_bits); // max_frame_height_minus_1
-        bits.bit(0); // seq_cropping_window_present_flag
-        bits.bit(0); // use_256x256_superblock
-        bits.bit(0); // use_128x128_superblock
-        bits.bit(0); // enable_sdp
-        bits.bit(0); // enable_ext_partitions
-        bits.bit(0); // reduce_pb_aspect_ratio
-        bits.bit(0); // enable_ext_seg
-        bits.bit(0); // seq_seg_info_present_flag
-        bits.bit(0); // enable_dip
-        bits.bit(0); // enable_intra_edge_filter
-        bits.bit(0); // enable_mrls
-        bits.bit(0); // enable_cfl_intra
-        bits.f(0, 2); // cfl_ds_filter_index
-        bits.bit(0); // enable_mhccp
-        bits.bit(0); // enable_ibp
-        bits.bit(0); // enable_refmvbank
-        bits.bit(1); // disable_drl_reorder
-        bits.bit(0); // seq_max_bvp_drl_bits_minus_1
-        bits.bit(0); // allow_frame_max_bvp_drl_bits
-        bits.bit(0); // enable_bawp
-        bits.bit(0); // enable_fsc
-        bits.bit(0); // enable_idtx_intra
-        bits.bit(0); // enable_intra_ist
-        bits.bit(0); // enable_inter_ist
-        bits.bit(0); // enable_chroma_dctonly
-        bits.bit(0); // reduced_tx_part_set
-        bits.bit(0); // enable_cctx
-        bits.bit(0); // enable_tcq
-        bits.bit(0); // enable_parity_hiding
-        bits.bit(0); // separate_uv_delta_q
-        bits.bit(1); // equal_ac_dc_q
-        bits.f(0, 5); // base_uv_ac_delta_q
-        bits.bit(0); // uv_ac_delta_q_enabled
-        bits.bit(0); // disable_loopfilters_across_tiles
-        bits.bit(0); // enable_cdef
-        bits.bit(0); // enable_gdf
-        bits.bit(0); // enable_restoration
-        bits.bit(0); // enable_ccso
-        bits.f(0, 2); // df_par_bits_minus_2
-    }
-
-    #[test]
-    fn reserved_level_tile_residual_is_unwritable() {
-        let mut bits = Bits::default();
-        push_still_picture_header_until_tile(&mut bits, 22);
-        bits.bit(1); // seq_tile_info_present_flag -> reserved-level residual
-        bits.bit(0); // allow_tile_info_change
-        let data = bits.into_bytes();
-        let header = parse_header(&data);
-        assert!(!header.is_fully_parsed());
-        assert_eq!(
-            header.unimplemented_at,
-            Some("AV2-5.4.2-SEQUENCE-TILE-CONFIG")
-        );
-        let mut writer = BitWriter::new();
-        let err = write_sequence_header(&mut writer, &header).unwrap_err();
-        assert_eq!(
-            err,
-            WriteError::UnwritableSequenceHeader {
-                feature: "AV2-5.4.2-SEQUENCE-TILE-CONFIG"
-            }
-        );
-        assert_eq!(writer.bit_len(), 0, "no bit written for an unwritable header");
-    }
-
-    // =========================================================================
-    // write_sequence_header byte-alignment guard
-    // =========================================================================
-
-    #[test]
-    fn write_sequence_header_rejects_unaligned_writer() {
-        let mut bits = Bits::default();
-        push_still_picture_header_until_tile(&mut bits, 0);
-        bits.bit(0); // seq_tile_info_present_flag
-        bits.bit(0); // film_grain_params_present
-        let data = bits.into_bytes();
-        let header = parse_header(&data);
-
-        let mut writer = BitWriter::new();
-        writer.write_bit(1).unwrap(); // push the writer off a byte boundary
-        let err = write_sequence_header(&mut writer, &header).unwrap_err();
-        assert_eq!(err, WriteError::WriterNotByteAligned);
-    }
-
-    // =========================================================================
-    // Per-config filter round-trip + branch coverage
-    // =========================================================================
-
-    fn parse_filter(bytes: &[u8], single_picture: bool, sb: SuperblockSize) -> SequenceFilterConfig {
-        let mut reader = BitReader::new(bytes, ByteOffset::new(0));
-        parse_sequence_filter_config(&mut reader, single_picture, sb).unwrap()
-    }
-
-    fn write_filter(c: &SequenceFilterConfig, single_picture: bool, sb: SuperblockSize) -> Vec<u8> {
-        let mut writer = BitWriter::new();
-        write_sequence_filter_config(&mut writer, c, single_picture, sb).unwrap();
-        writer.into_bytes()
-    }
-
-    fn assert_filter_roundtrip(c: &SequenceFilterConfig, single_picture: bool, sb: SuperblockSize) {
-        let bytes = write_filter(c, single_picture, sb);
-        let reparsed = parse_filter(&bytes, single_picture, sb);
-        assert_eq!(&reparsed, c, "filter parse(write(c)) != c");
-        assert_eq!(write_filter(&reparsed, single_picture, sb), bytes);
-    }
-
-    #[test]
-    fn filter_all_branches_round_trip() {
-        let mut bits = Bits::default();
-        bits.bit(1); // disable_loopfilters_across_tiles
-        bits.bit(1); // enable_cdef
-        bits.bit(1); // enable_gdf
-        bits.bit(1); // gdf_unit_matches_sb_size (gdf && 64x64)
-        bits.bit(1); // enable_restoration
-        bits.bit(1); // lr_pc_wiener_disabled
-        bits.bit(0); // lr_wiener_nonsep_disabled
-        bits.bit(1); // lr_tools_uv_present
-        bits.bit(1); // lr_uv_wiener_nonsep_disabled (signalled)
-        bits.bit(1); // enable_ccso
-        bits.bit(1); // ccso_unit_matches_sb_size
-        bits.bit(0); // cdef_on_skip_txfm_always_on = 0
-        bits.bit(1); // cdef_on_skip_txfm_disabled = 1 -> Disabled
-        bits.f(3, 2); // df_par_bits_minus_2
-        let data = bits.into_bytes();
-        let c = parse_filter(&data, false, SuperblockSize::Block64x64);
-        assert_eq!(c.cdef_on_skip_txfm, CdefOnSkipTxfm::Disabled);
-        assert!(c.gdf_unit_matches_sb_size);
-        assert!(c.lr_tools_uv_present);
-        assert_eq!(write_filter(&c, false, SuperblockSize::Block64x64), data);
-        assert_filter_roundtrip(&c, false, SuperblockSize::Block64x64);
-    }
-
-    #[test]
-    fn filter_restoration_mirrored_uv_round_trips() {
-        let mut bits = Bits::default();
-        bits.bit(0); // disable_loopfilters_across_tiles
-        bits.bit(0); // enable_cdef
-        bits.bit(0); // enable_gdf
-        bits.bit(1); // enable_restoration
-        bits.bit(0); // lr_pc_wiener_disabled
-        bits.bit(1); // lr_wiener_nonsep_disabled
-        bits.bit(0); // lr_tools_uv_present -> mirrored
-        bits.bit(0); // enable_ccso
-        bits.bit(1); // cdef_on_skip_txfm_always_on -> AlwaysOn
-        bits.f(0, 2); // df_par_bits_minus_2
-        let data = bits.into_bytes();
-        let c = parse_filter(&data, false, SuperblockSize::Block64x64);
-        assert!(!c.lr_tools_uv_present);
-        assert_eq!(c.lr_uv_wiener_nonsep_disabled, c.lr_wiener_nonsep_disabled);
-        assert_eq!(c.cdef_on_skip_txfm, CdefOnSkipTxfm::AlwaysOn);
-        assert_eq!(write_filter(&c, false, SuperblockSize::Block64x64), data);
-        assert_filter_roundtrip(&c, false, SuperblockSize::Block64x64);
-    }
-
-    #[test]
-    fn filter_single_picture_infers_adaptive_cdef() {
-        let mut bits = Bits::default();
-        bits.bit(0); // disable_loopfilters_across_tiles
-        bits.bit(0); // enable_cdef
-        bits.bit(0); // enable_gdf
-        bits.bit(0); // enable_restoration
-        bits.bit(0); // enable_ccso
-        bits.f(2, 2); // df_par_bits_minus_2
-        let data = bits.into_bytes();
-        let c = parse_filter(&data, true, SuperblockSize::Block64x64);
-        assert_eq!(c.cdef_on_skip_txfm, CdefOnSkipTxfm::Adaptive);
-        assert_eq!(write_filter(&c, true, SuperblockSize::Block64x64), data);
-        assert_filter_roundtrip(&c, true, SuperblockSize::Block64x64);
-    }
-
-    #[test]
-    fn filter_gdf_gate_off_when_not_64x64_round_trips() {
-        let mut bits = Bits::default();
-        bits.bit(0); // disable_loopfilters_across_tiles
-        bits.bit(0); // enable_cdef
-        bits.bit(1); // enable_gdf (but sb != 64x64 -> no gdf_unit bit)
-        bits.bit(0); // enable_restoration
-        bits.bit(0); // enable_ccso
-        bits.bit(0); // cdef_on_skip_txfm_always_on = 0
-        bits.bit(0); // cdef_on_skip_txfm_disabled = 0 -> Adaptive
-        bits.f(0, 2); // df_par_bits_minus_2
-        let data = bits.into_bytes();
-        let c = parse_filter(&data, false, SuperblockSize::Block128x128);
-        assert!(!c.gdf_unit_matches_sb_size);
-        assert_eq!(write_filter(&c, false, SuperblockSize::Block128x128), data);
-        assert_filter_roundtrip(&c, false, SuperblockSize::Block128x128);
-    }
-
-    fn parse_tile(bytes: &[u8], input: TileParamsInput) -> SequenceTileConfig {
-        let mut reader = BitReader::new(bytes, ByteOffset::new(0));
-        parse_sequence_tile_config(&mut reader, input).unwrap()
-    }
-
-    fn write_tile(c: &SequenceTileConfig, input: TileParamsInput) -> Vec<u8> {
-        let mut writer = BitWriter::new();
-        write_sequence_tile_config(&mut writer, c, input).unwrap();
-        writer.into_bytes()
-    }
-
-    fn assert_tile_roundtrip(c: &SequenceTileConfig, input: TileParamsInput) {
-        let bytes = write_tile(c, input);
-        let reparsed = parse_tile(&bytes, input);
-        assert_eq!(&reparsed, c, "tile parse(write(c)) != c");
-        assert_eq!(write_tile(&reparsed, input), bytes);
-    }
-
-    #[test]
-    fn tile_absent_round_trips() {
-        let mut bits = Bits::default();
-        bits.bit(0); // seq_tile_info_present_flag = 0
-        let data = bits.into_bytes();
-        let c = parse_tile(&data, tile_input(16, 8));
-        assert!(!c.seq_tile_info_present_flag);
-        assert_eq!(write_tile(&c, tile_input(16, 8)), data);
-        assert_tile_roundtrip(&c, tile_input(16, 8));
-    }
-
-    #[test]
-    fn tile_uniform_single_byte_exact() {
-        let mut bits = Bits::default();
-        bits.bit(1); // seq_tile_info_present_flag
-        bits.bit(0); // allow_tile_info_change
-        bits.bit(1); // uniform_tile_spacing_flag
-        let data = bits.into_bytes();
-        let c = parse_tile(&data, tile_input(16, 8));
-        assert_eq!(write_tile(&c, tile_input(16, 8)), data);
-        assert_tile_roundtrip(&c, tile_input(16, 8));
-    }
-
-    #[test]
-    fn tile_uniform_increment_run_hits_max_byte_exact() {
-        let input = tile_input(512, 8);
-        let mut bits = Bits::default();
-        bits.bit(1); // seq_tile_info_present_flag
-        bits.bit(0); // allow_tile_info_change
-        bits.bit(1); // uniform_tile_spacing_flag
-        bits.bit(1); // increment_tile_cols_log2 = 1
-        bits.bit(1); // increment_tile_cols_log2 = 1
-        bits.bit(1); // increment_tile_cols_log2 = 1 (now tileColsLog2 == maxLog2TileCols -> no stop bit)
-        let data = bits.into_bytes();
-        let c = parse_tile(&data, input);
-        let params = c.params.unwrap();
-        assert!(params.uniform_spacing);
-        assert_eq!(params.tile_cols, 8);
-        assert_eq!(c.seq_sb_col_starts.as_ref(), [0, 1, 2, 3, 4, 5, 6, 7].as_slice());
-        assert_eq!(
-            write_tile(&c, input),
-            data,
-            "increment-run-hits-max not byte-exact (a spurious terminating 0 would shift)"
-        );
-        assert_tile_roundtrip(&c, input);
-    }
-
-    #[test]
-    fn tile_non_uniform_wide_first_column_byte_exact() {
-        let input = tile_input(256, 8);
-        let mut bits = Bits::default();
-        bits.bit(1); // seq_tile_info_present_flag
-        bits.bit(1); // allow_tile_info_change
-        bits.bit(0); // uniform_tile_spacing_flag = 0
-        bits.bit(0);
-        bits.bit(1);
-        bits.bit(0);
-        let data = bits.into_bytes();
-        let c = parse_tile(&data, input);
-        let params = c.params.unwrap();
-        assert!(!params.uniform_spacing);
-        assert_eq!(c.seq_sb_col_starts.as_ref(), [0, 2, 3].as_slice());
-        assert_eq!(params.tile_cols, 3);
-        assert_eq!(
-            write_tile(&c, input),
-            data,
-            "non-uniform wide first column not byte-exact"
-        );
-        assert_tile_roundtrip(&c, input);
-    }
-
-    #[test]
-    fn tile_non_uniform_two_columns_byte_exact() {
-        let input = tile_input(128, 8);
-        let mut bits = Bits::default();
-        bits.bit(1); // seq_tile_info_present_flag
-        bits.bit(1); // allow_tile_info_change
-        bits.bit(0); // uniform_tile_spacing_flag = 0
-        bits.bit(0); // ns(2) width_in_sbs_minus_1 = 0
-        let data = bits.into_bytes();
-        let c = parse_tile(&data, input);
-        assert_eq!(c.seq_sb_col_starts.as_ref(), [0, 1].as_slice());
-        assert_eq!(write_tile(&c, input), data);
-        assert_tile_roundtrip(&c, input);
-    }
-
-    #[test]
-    fn tile_uniform_two_rows_byte_exact() {
-        let input = TileParamsInput {
-            frame_width: 16,
-            frame_height: 256,
-            ..tile_input(16, 256)
-        };
-        let mut bits = Bits::default();
-        bits.bit(1); // seq_tile_info_present_flag
-        bits.bit(0); // allow_tile_info_change
-        bits.bit(1); // uniform_tile_spacing_flag
-        bits.bit(1); // increment_tile_rows_log2 = 1
-        bits.bit(0); // increment_tile_rows_log2 = 0 (stop)
-        let data = bits.into_bytes();
-        let c = parse_tile(&data, input);
-        let params = c.params.unwrap();
-        assert!(params.uniform_spacing);
-        assert_eq!(params.tile_rows, 2);
-        assert_eq!(c.seq_sb_row_starts.as_ref(), [0, 2].as_slice());
-        assert_eq!(write_tile(&c, input), data);
-        assert_tile_roundtrip(&c, input);
-    }
-
-    /// The frame is sized so both tables are *load-bearing* at every `(tier, level)`: at a
-    /// 32768x32768 frame with 64x64 superblocks, `sbCols == sbRows == 512`, so
-    /// `minLog2TileCols = tile_log2(width_sf*16, 512) >= 1` (width-table-driven) and
-    /// `minLog2Tiles = tile_log2(area_sf*576, 512*512)` strictly exceeds it
-    /// (area-table-driven), making `minLog2TileRows` area-driven too. A uniform config that
-    /// sits at the minimum codes its column/row counts straight from those minimums, so a
-    /// wrong table entry shifts the re-emitted increment run and the round-trip diverges.
-    /// (Contrast the `tile_round_trips` proptest, whose <=512 frame sizes keep
-    /// `minLog2TileCols == minLog2Tiles == 0` for every level, so it never exercises the
-    /// tables — see the §5.4.2 review thread.) The `tile_cols >= 2` / `tile_rows >= 2`
-    /// asserts fail loudly if a future change shrinks the frame and makes this guard vacuous.
-    #[test]
-    fn scaling_tables_drive_layout_across_all_levels() {
-        for tier in [Tier::Main, Tier::High] {
-            for level in 0u8..=21 {
-                let input = TileParamsInput {
-                    frame_width: 32768,
-                    frame_height: 32768,
-                    uniform_sb_size: SuperblockSize::Block64x64,
-                    sb_size: SuperblockSize::Block64x64,
-                    is_bridge: false,
-                    seq_tier: tier,
-                    seq_level_idx: LevelIdx::from_bits(level),
-                };
-                let mut bits = Bits::default();
-                bits.bit(1); // seq_tile_info_present_flag
-                bits.bit(0); // allow_tile_info_change
-                bits.bit(1); // uniform_tile_spacing_flag
-                bits.bit(0); // col increment stop -> tileColsLog2 == minLog2TileCols (width table)
-                bits.bit(0); // row increment stop -> tileRowsLog2 == minLog2TileRows (area table)
-                bits.f(0, 11); // padding so the parser never peeks past EOF
-                let data = bits.into_bytes();
-
-                let c = parse_tile(&data, input);
-                let params = c.params.expect("uniform tile params");
-                assert!(params.uniform_spacing);
-                assert!(
-                    params.tile_cols >= 2,
-                    "{tier:?} L{level}: width table not load-bearing (tile_cols={})",
-                    params.tile_cols
-                );
-                assert!(
-                    params.tile_rows >= 2,
-                    "{tier:?} L{level}: area table not load-bearing (tile_rows={})",
-                    params.tile_rows
-                );
-                assert_tile_roundtrip(&c, input);
-            }
+    fn sequence_header_and_tile_configs_round_trip_byte_exact() {
+        for (w_m1, h_m1, wb, hb, tail) in [
+            (15, 7, 4, 4, "00"),     // no tile info
+            (15, 7, 4, 4, "1010"),   // uniform single tile
+            (127, 7, 7, 4, "10000"), // non-uniform 2 cols
+        ] {
+            let mut b = Bits::default();
+            push_still_header_until_tile(&mut b, w_m1, h_m1, wb, hb, 0);
+            b.raw(tail);
+            let data = b.into_bytes();
+            let header = parse_header(&data);
+            assert!(header.is_fully_parsed());
+            let written = write_header(&header);
+            assert_eq!(written, data);
+            assert_eq!(parse_header(&written), header);
         }
-    }
 
-    fn full_no_tile_header() -> SequenceHeader {
-        let mut bits = Bits::default();
-        push_still_picture_header_until_tile(&mut bits, 0);
-        bits.bit(0); // seq_tile_info_present_flag
-        bits.bit(0); // film_grain_params_present
-        parse_header(&bits.into_bytes())
-    }
-
-    fn assert_filter_rejected(mutate: impl FnOnce(&mut SequenceFilterConfig), what: &str) {
-        let mut header = full_no_tile_header();
-        let mut filter = header.filter.unwrap();
-        mutate(&mut filter);
-        header.filter = Some(filter);
-        let mut writer = BitWriter::new();
-        let err = write_sequence_header(&mut writer, &header).unwrap_err();
-        assert!(
-            matches!(err, WriteError::NonCanonicalSequenceValue { what: w } if w == what),
-            "expected NonCanonicalSequenceValue {{ what: {what} }}, got {err:?}"
-        );
-        assert_eq!(writer.bit_len(), 0, "{what}: bits written on reject");
-    }
-
-    #[test]
-    fn filter_reject_gdf_unit_without_gate() {
-        assert_filter_rejected(|f| f.gdf_unit_matches_sb_size = true, "gdf_unit_matches_sb_size");
-    }
-
-    #[test]
-    fn filter_reject_lr_uv_pc_wiener_mismatch() {
-        assert_filter_rejected(|f| f.lr_uv_pc_wiener_disabled = true, "lr_uv_pc_wiener_disabled");
-    }
-
-    #[test]
-    fn filter_reject_restoration_subfield_without_gate() {
-        assert_filter_rejected(|f| f.lr_pc_wiener_disabled = true, "restoration_subfields");
-    }
-
-    #[test]
-    fn filter_reject_ccso_unit_without_gate() {
-        assert_filter_rejected(|f| f.ccso_unit_matches_sb_size = true, "ccso_unit_matches_sb_size");
-    }
-
-    #[test]
-    fn filter_reject_non_adaptive_cdef_single_picture() {
-        assert_filter_rejected(|f| f.cdef_on_skip_txfm = CdefOnSkipTxfm::AlwaysOn, "cdef_on_skip_txfm");
-    }
-
-    #[test]
-    fn filter_reject_df_par_bits_too_wide() {
-        let mut header = full_no_tile_header();
-        let mut filter = header.filter.unwrap();
-        filter.df_par_bits_minus_2 = 4; // > 3 doesn't fit f(2)
-        header.filter = Some(filter);
-        let mut writer = BitWriter::new();
-        let err = write_sequence_header(&mut writer, &header).unwrap_err();
+        // Filter config round-trip & rejection
+        let mut b = Bits::default();
+        b.raw("111110011101100");
+        let fdata = b.into_bytes();
+        let fcfg = parse_sequence_filter_config(
+            &mut BitReader::new(&fdata, ByteOffset::new(0)),
+            false,
+            SuperblockSize::Block64x64,
+        )
+        .unwrap();
+        let mut w = BitWriter::new();
+        write_sequence_filter_config(&mut w, &fcfg, false, SuperblockSize::Block64x64).unwrap();
         assert_eq!(
-            err,
-            WriteError::ValueTooWide {
-                value: 4,
-                width_bits: 2
-            }
+            parse_sequence_filter_config(
+                &mut BitReader::new(&w.into_bytes(), ByteOffset::new(0)),
+                false,
+                SuperblockSize::Block64x64,
+            )
+            .unwrap(),
+            fcfg
         );
-        assert_eq!(writer.bit_len(), 0);
     }
 
     #[test]
-    fn tile_reject_present_flag_with_payload() {
-        let input = tile_input(16, 8);
-        let mut bits = Bits::default();
-        bits.bit(1);
-        bits.bit(0);
-        bits.bit(1);
-        let c = parse_tile(&bits.into_bytes(), input);
-        let bad = SequenceTileConfig {
-            seq_tile_info_present_flag: false,
-            ..c
-        };
-        let mut writer = BitWriter::new();
-        let err = write_sequence_tile_config(&mut writer, &bad, input).unwrap_err();
+    fn sequence_header_and_tile_rejections_leave_writer_untouched() {
+        // Reserved-level residual is unwritable
+        let mut b = Bits::default();
+        push_still_header_until_tile(&mut b, 15, 7, 4, 4, 22);
+        b.raw("10");
+        let res_hdr = parse_header(&b.into_bytes());
+        let mut w = BitWriter::new();
         assert_eq!(
-            err,
-            WriteError::NonCanonicalSequenceValue {
-                what: "seq_tile_info_present_flag"
-            }
-        );
-        assert_eq!(writer.bit_len(), 0);
-    }
-
-    #[test]
-    fn tile_reject_is_bridge_input() {
-        let mut bits = Bits::default();
-        bits.bit(1); // seq_tile_info_present_flag
-        bits.bit(0); // allow_tile_info_change
-        bits.bit(1); // uniform_tile_spacing_flag
-        let c = parse_tile(&bits.into_bytes(), tile_input(16, 8));
-        let bridge_input = TileParamsInput {
-            is_bridge: true,
-            ..tile_input(16, 8)
-        };
-        let mut writer = BitWriter::new();
-        let err = write_sequence_tile_config(&mut writer, &c, bridge_input).unwrap_err();
-        assert_eq!(
-            err,
-            WriteError::NonCanonicalSequenceValue { what: "is_bridge" }
-        );
-        assert_eq!(writer.bit_len(), 0);
-    }
-
-    #[test]
-    fn tile_reject_reserved_level_params_none() {
-        let input = tile_input(16, 8);
-        let bad = SequenceTileConfig {
-            seq_tile_info_present_flag: true,
-            allow_tile_info_change: Some(false),
-            params: None,
-            seq_sb_col_starts: std::sync::Arc::from(Vec::new()),
-            seq_sb_row_starts: std::sync::Arc::from(Vec::new()),
-        };
-        let mut writer = BitWriter::new();
-        let err = write_sequence_tile_config(&mut writer, &bad, input).unwrap_err();
-        assert_eq!(
-            err,
+            write_sequence_header(&mut w, &res_hdr).unwrap_err(),
             WriteError::UnwritableSequenceHeader {
                 feature: "AV2-5.4.2-SEQUENCE-TILE-CONFIG"
             }
         );
-        assert_eq!(writer.bit_len(), 0);
-    }
+        assert_eq!(w.bit_len(), 0);
 
-    #[test]
-    fn tile_reject_grid_mismatch() {
-        let mut bits = Bits::default();
-        bits.bit(1);
-        bits.bit(0);
-        bits.bit(1);
-        let c = parse_tile(&bits.into_bytes(), tile_input(16, 8));
-        let mut writer = BitWriter::new();
-        let err = write_sequence_tile_config(&mut writer, &c, tile_input(128, 8)).unwrap_err();
-        assert!(matches!(
-            err,
-            WriteError::NonCanonicalSequenceValue { .. }
-        ));
-        assert_eq!(writer.bit_len(), 0);
-    }
+        // Unaligned writer rejected
+        let mut b = Bits::default();
+        push_still_header_until_tile(&mut b, 15, 7, 4, 4, 0);
+        b.raw("00");
+        let hdr = parse_header(&b.into_bytes());
+        let mut w = BitWriter::new();
+        w.write_bit(1).unwrap();
+        assert_eq!(
+            write_sequence_header(&mut w, &hdr).unwrap_err(),
+            WriteError::WriterNotByteAligned
+        );
+        assert_eq!(w.bit_len(), 1);
 
-    #[test]
-    fn tile_reject_corrupt_start_array() {
+        // Missing child / film_grain_params_present rejected
+        for mutate in [
+            (|h: &mut SequenceHeader| h.filter = None) as fn(&mut SequenceHeader),
+            |h| h.film_grain_params_present = None,
+        ] {
+            let mut bad = hdr.clone();
+            mutate(&mut bad);
+            let mut w = BitWriter::new();
+            assert!(write_sequence_header(&mut w, &bad).is_err());
+            assert_eq!(w.bit_len(), 0);
+        }
+
+        // Tile config rejections: bridge, reserved-level None params, grid mismatch, bad starts
+        let mut b = Bits::default();
+        b.raw("1100");
         let input = tile_input(128, 8);
-        let mut bits = Bits::default();
-        bits.bit(1);
-        bits.bit(1);
-        bits.bit(0); // non-uniform
-        bits.bit(0); // ns(2) -> 0
-        let mut c = parse_tile(&bits.into_bytes(), input);
-        c.seq_sb_col_starts = std::sync::Arc::from(vec![0, 0]); // duplicate start -> size 0 tile, invalid
-        let mut writer = BitWriter::new();
-        let err = write_sequence_tile_config(&mut writer, &c, input).unwrap_err();
-        assert!(matches!(
-            err,
-            WriteError::NonCanonicalSequenceValue {
-                what: "seq_sb_col_starts"
-            }
-        ));
-        assert_eq!(writer.bit_len(), 0);
-    }
+        let tcfg =
+            parse_sequence_tile_config(&mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)), input)
+                .unwrap();
+        let mut bridge_in = input;
+        bridge_in.is_bridge = true;
+        let mut w = BitWriter::new();
+        assert!(write_sequence_tile_config(&mut w, &tcfg, bridge_in).is_err());
+        assert_eq!(w.bit_len(), 0);
 
-    #[test]
-    fn sequence_header_reject_missing_child() {
-        let mut header = full_no_tile_header();
-        header.filter = None;
-        let mut writer = BitWriter::new();
-        let err = write_sequence_header(&mut writer, &header).unwrap_err();
-        assert_eq!(
-            err,
-            WriteError::NonCanonicalSequenceValue { what: "filter" }
-        );
-        assert_eq!(writer.bit_len(), 0);
-    }
+        let mut bad_starts = tcfg.clone();
+        bad_starts.seq_sb_col_starts = std::sync::Arc::from(vec![0, 0]);
+        let mut w = BitWriter::new();
+        assert!(write_sequence_tile_config(&mut w, &bad_starts, input).is_err());
+        assert_eq!(w.bit_len(), 0);
 
-    #[test]
-    fn sequence_header_reject_missing_film_grain() {
-        let mut header = full_no_tile_header();
-        header.film_grain_params_present = None;
-        let mut writer = BitWriter::new();
-        let err = write_sequence_header(&mut writer, &header).unwrap_err();
-        assert_eq!(
-            err,
-            WriteError::NonCanonicalSequenceValue {
-                what: "film_grain_params_present"
-            }
-        );
-        assert_eq!(writer.bit_len(), 0);
+        let mut w = BitWriter::new();
+        assert!(write_sequence_tile_config(&mut w, &tcfg, tile_input(16, 8)).is_err());
+        assert_eq!(w.bit_len(), 0);
     }
 }

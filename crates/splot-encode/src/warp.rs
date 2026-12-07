@@ -17,7 +17,7 @@
 //! layer whose frames rarely pick it; such a layer probes again every
 //! [`WARP_PROBE_FRAMES`] frames.
 
-use splot_decode::encoder_syntax::{
+use crate::encoder_syntax::{
     EncoderSyntaxError, IntraTileSyntax, LeafBlock, MotionVector, WARP_CANDIDATES,
     WARP_DELTA_LOW_MAX, WarpModel, WarpModes,
 };

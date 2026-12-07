@@ -79,7 +79,7 @@ const _: () = {
 /// A valid `bSize`: every constructor checks the index is below
 /// `BLOCK_SIZES`, so the table reads below cannot fail.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct BlockSize(u8);
+pub struct BlockSize(u8);
 
 impl BlockSize {
     pub(crate) fn new(index: usize) -> Result<Self, PartitionSizeError> {
@@ -89,7 +89,8 @@ impl BlockSize {
         Ok(Self(index as u8))
     }
 
-    pub(crate) const fn index(self) -> usize {
+    #[inline]
+    pub const fn index(self) -> usize {
         self.0 as usize
     }
 
@@ -99,29 +100,29 @@ impl BlockSize {
     }
 
     #[inline]
-    pub(crate) const fn num_4x4_wide(self) -> usize {
+    pub const fn num_4x4_wide(self) -> usize {
         self.num_4x4()[1]
     }
 
     #[inline]
-    pub(crate) const fn num_4x4_high(self) -> usize {
+    pub const fn num_4x4_high(self) -> usize {
         self.num_4x4()[0]
     }
 
     /// `[Num_4x4_Blocks_High, Num_4x4_Blocks_Wide]`.
     #[inline]
-    pub(crate) const fn num_4x4(self) -> [usize; 2] {
+    pub const fn num_4x4(self) -> [usize; 2] {
         let [high, wide] = NUM_4X4[self.0 as usize & 31];
         [high as usize, wide as usize]
     }
 
     #[inline]
-    pub(crate) const fn width_samples(self) -> usize {
+    pub const fn width_samples(self) -> usize {
         self.num_4x4_wide() * 4
     }
 
     #[inline]
-    pub(crate) const fn height_samples(self) -> usize {
+    pub const fn height_samples(self) -> usize {
         self.num_4x4_high() * 4
     }
 
@@ -148,7 +149,7 @@ impl BlockSize {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-pub(crate) enum PartitionSizeError {
+pub enum PartitionSizeError {
     #[error("{table} block-size index {b_size} is outside 0..{max_exclusive}")]
     BlockSizeOutOfRange {
         table: &'static str,

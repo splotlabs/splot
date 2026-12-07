@@ -14,21 +14,21 @@ use super::{ReferenceMetadata, malformed_frame_header};
 use crate::Result;
 
 impl ReferenceMetadata {
-    pub(crate) fn slot_tlayer_id(&self, slot: usize) -> Option<TemporalLayerId> {
+    pub fn slot_tlayer_id(&self, slot: usize) -> Option<TemporalLayerId> {
         self.ref_tlayer_id
             .get(slot)
             .copied()
             .map(TemporalLayerId::from_bits)
     }
 
-    pub(crate) fn slot_mlayer_id(&self, slot: usize) -> Option<EmbeddedLayerId> {
+    pub fn slot_mlayer_id(&self, slot: usize) -> Option<EmbeddedLayerId> {
         self.ref_mlayer_id
             .get(slot)
             .copied()
             .map(EmbeddedLayerId::from_bits)
     }
 
-    pub(crate) fn header_view(&self) -> FrameReferenceStateView<'_> {
+    pub fn header_view(&self) -> FrameReferenceStateView<'_> {
         let view = FrameReferenceStateView::from_slots_with_base_q_idx(
             &self.ref_valid,
             &self.ref_order_hint,

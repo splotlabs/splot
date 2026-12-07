@@ -5,7 +5,7 @@
 //! no TIP frame, so each vector is scored by the decoder's own TIP luma
 //! prediction (§ 7.13.3) plus the exact mode and difference rate.
 
-use splot_decode::encoder_syntax::SingleMvs;
+use crate::encoder_syntax::SingleMvs;
 
 use super::*;
 

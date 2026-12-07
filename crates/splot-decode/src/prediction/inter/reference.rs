@@ -93,7 +93,7 @@ enum SampleSource<'a, T: ReconSample> {
 
 /// One reference frame's samples as one block's prediction reads them.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ReferenceSamples<'a, T: ReconSample> {
+pub struct ReferenceSamples<'a, T: ReconSample> {
     source: SampleSource<'a, T>,
     /// The per-frame [`PlaneScaling::of_reference_planes`] of this reference.
     scalings: &'a [PlaneScaling; 2],
@@ -365,7 +365,7 @@ pub(crate) fn warp_plane_last_row(
 /// when the borrow was taken; the borrow takes no lock, so it may live across
 /// that frame's later stripes and its freeze.
 #[derive(Clone, Copy)]
-pub(crate) enum HeldFrameSamples<'a, T: ReconSample> {
+pub enum HeldFrameSamples<'a, T: ReconSample> {
     /// The slot has settled; every row is final.
     Settled(&'a DecodedFrame<T>),
     /// The slot is still filtering; only its published prefix is final.
@@ -375,7 +375,7 @@ pub(crate) enum HeldFrameSamples<'a, T: ReconSample> {
 impl<'a, T: ReconSample> HeldFrameSamples<'a, T> {
     /// Resolves the held borrow into the samples blocks read, with the
     /// reference's per-frame `scalings`.
-    pub(crate) fn samples(self, scalings: &'a [PlaneScaling; 2]) -> ReferenceSamples<'a, T> {
+    pub fn samples(self, scalings: &'a [PlaneScaling; 2]) -> ReferenceSamples<'a, T> {
         match self {
             Self::Settled(frame) => ReferenceSamples::settled_with(frame, scalings),
             Self::Filtering(published) => ReferenceSamples::publishing_with(&published, scalings),
@@ -383,7 +383,7 @@ impl<'a, T: ReconSample> HeldFrameSamples<'a, T> {
     }
 
     /// The held frame's decoded geometry.
-    pub(crate) fn info(&self) -> DecodedFrameInfo {
+    pub fn info(&self) -> DecodedFrameInfo {
         match self {
             Self::Settled(frame) => frame.info(),
             Self::Filtering(published) => published.storage().info(),

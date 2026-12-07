@@ -6,11 +6,9 @@
 //! inferred defaults, truncated/malformed error reporting, and hostile-input
 //! limits.
 
+use splot_core::annexb::parse_annex_b_obus;
 use splot_core::bitio::BitReader;
-use splot_core::headers::frame::{
-    FrameHeaderParseInput, FrameReferenceStateView, encode_minimal_intra_clk_tile_group_obu,
-    encode_minimal_intra_sequence_header_obu,
-};
+use splot_core::headers::frame::{FrameHeaderParseInput, FrameReferenceStateView};
 use splot_core::headers::tile_group::{TileGroupLayout, parse_tile_group_structure_observed};
 use splot_core::headers::{
     parse_atlas_segment_observed, parse_buffer_removal_timing_observed,
@@ -22,6 +20,7 @@ use splot_core::headers::{
     parse_sequence_header_observed, parse_tile_group_prefix_observed, parse_timing_info_observed,
 };
 use splot_core::hls::{parse_msdo_observed, parse_multi_frame_header_observed};
+use splot_core::ivf::parse_ivf_partial;
 use splot_core::obu::{
     ObuHeader, dispatch_obu_payload_observed, read_obu_header_from_slice_observed,
 };
@@ -212,14 +211,16 @@ fn metadata_short_sub_reader_preserves_obu_payload_relative_bit_spans() {
 
 #[test]
 fn sequence_and_frame_headers_observe_full_syntax_and_inferred_fields() {
-    let seq_obu = encode_minimal_intra_sequence_header_obu().expect("encode seq obu");
-    let seq_header = read_obu_header_from_slice_observed(
-        &seq_obu[1..],
-        ByteOffset::new(1),
-        &mut SyntaxRecorder::with_default_limits(),
-    )
-    .expect("seq obu header");
-    let seq_bytes = &seq_obu[1 + usize::from(seq_header.header_size_bytes)..];
+    let ivf =
+        include_bytes!("../../../tests/conformance/vectors/valid/syn-flat-intra-64x64-minimal.ivf");
+    let parsed_ivf = parse_ivf_partial(ivf);
+    assert!(parsed_ivf.error.is_none());
+    let obus = parse_annex_b_obus(parsed_ivf.frames[0].payload).expect("parse obus");
+    let seq_bytes = obus
+        .iter()
+        .find(|obu| obu.header.obu_type == ObuType::SequenceHeader)
+        .expect("seq obu")
+        .payload;
     let mut reader = BitReader::new(seq_bytes, ByteOffset::new(100));
     let mut rec = SyntaxRecorder::with_default_limits();
     let parsed_seq = parse_sequence_header_observed(&mut reader, &mut rec).expect("parse seq");
@@ -234,9 +235,13 @@ fn sequence_and_frame_headers_observe_full_syntax_and_inferred_fields() {
             .any(|f| f.name == "seq_tier" && f.inferred == Some(SyntaxValue::Unsigned(0)))
     );
 
-    let tg_payload = encode_minimal_intra_clk_tile_group_obu(&[0x00, 0x80]).expect("encode tg");
+    let tg_payload = obus
+        .iter()
+        .find(|obu| obu.header.obu_type == ObuType::ClosedLoopKey)
+        .expect("clk obu")
+        .payload;
 
-    let mut prefix_reader = BitReader::new(&tg_payload, ByteOffset::new(0));
+    let mut prefix_reader = BitReader::new(tg_payload, ByteOffset::new(0));
     let mut prefix_rec = SyntaxRecorder::with_default_limits();
     let prefix = parse_tile_group_prefix_observed(
         &mut prefix_reader,
@@ -253,7 +258,7 @@ fn sequence_and_frame_headers_observe_full_syntax_and_inferred_fields() {
         f.name == "frame_header_present_flag" && f.inferred == Some(SyntaxValue::Bool(true))
     }));
 
-    let mut fh_reader = BitReader::new(&tg_payload, ByteOffset::new(0));
+    let mut fh_reader = BitReader::new(tg_payload, ByteOffset::new(0));
     assert!(fh_reader.read_flag().expect("first tg bit"));
     let mut fh_rec = SyntaxRecorder::with_default_limits();
     let input = FrameHeaderParseInput {
@@ -335,14 +340,16 @@ fn truncated_and_malformed_headers_report_prefix_fields_and_located_error() {
 
 #[test]
 fn hostile_input_limits_hold_and_still_capture_errors() {
-    let seq_obu = encode_minimal_intra_sequence_header_obu().expect("encode seq obu");
-    let seq_header = read_obu_header_from_slice_observed(
-        &seq_obu[1..],
-        ByteOffset::new(1),
-        &mut SyntaxRecorder::with_default_limits(),
-    )
-    .expect("seq obu header");
-    let seq_bytes = &seq_obu[1 + usize::from(seq_header.header_size_bytes)..];
+    let ivf =
+        include_bytes!("../../../tests/conformance/vectors/valid/syn-flat-intra-64x64-minimal.ivf");
+    let parsed_ivf = parse_ivf_partial(ivf);
+    assert!(parsed_ivf.error.is_none());
+    let obus = parse_annex_b_obus(parsed_ivf.frames[0].payload).expect("parse obus");
+    let seq_bytes = obus
+        .iter()
+        .find(|obu| obu.header.obu_type == ObuType::SequenceHeader)
+        .expect("seq obu")
+        .payload;
 
     let mut reader = BitReader::new(seq_bytes, ByteOffset::new(0));
     let mut rec = SyntaxRecorder::new(SyntaxLimits::new(5, 1));

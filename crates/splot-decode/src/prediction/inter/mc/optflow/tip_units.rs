@@ -13,7 +13,7 @@ use crate::DecodeHeaderStateError;
 /// The refined units of one TIP block and the scratch that predicts them,
 /// kept by the caller so that no block allocates or zeroes them.
 #[derive(Debug, Default)]
-pub(crate) struct TipUnits {
+pub struct TipUnits {
     pub(super) cells: Vec<MotionCell>,
     pub(super) fullpel_runs: bool,
     search: super::super::TipSearchScratch,

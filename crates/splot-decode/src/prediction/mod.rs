@@ -3,13 +3,13 @@
 
 //! Decode-side prediction selection and prediction helper orchestration.
 
-pub(crate) mod chroma;
-pub(crate) mod inter;
-pub(crate) mod intra_edge;
+pub mod chroma;
+pub mod inter;
+pub mod intra_edge;
 
 /// Failure to construct a tile-local grid from validated geometry.
 #[derive(Debug)]
-pub(crate) enum TileGridConstructionError {
+pub enum TileGridConstructionError {
     EmptyDimensions,
     ReversedDimensions,
     AreaOverflow,

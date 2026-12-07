@@ -4,10 +4,11 @@
 //! The Wiener-NS normal equations read the § 7.20.2 source samples of the
 //! decoder's restoration.
 
-use splot_core::headers::frame::{
-    CoreSeqView, EncoderStreamParams, EncoderToolFlags, FrameTiles, KeyFrameTxParams,
+use crate::headers::{
+    EncoderStreamParams, EncoderToolFlags, FrameTiles, KeyFrameTxParams,
     build_encoder_sequence_header, build_key_frame_header,
 };
+use splot_core::headers::frame::CoreSeqView;
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect,
@@ -266,7 +267,7 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
         0,
         &filters,
         KeyFrameTxParams::default(),
-        FrameTiles {
+        &FrameTiles {
             cols_log2: case.tiles.0,
             rows_log2: case.tiles.1,
             size_bytes: 4,
@@ -435,12 +436,12 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
 /// post-CDEF frame as its own stripe border.
 #[test]
 fn candidates_restore_like_the_full_chain() {
-    use splot_core::headers::frame::{
-        CdefStrengthSet, CdefStrengthSets, WienerNsCoeffs, WienerNsFrameFilterClass,
-    };
-    use splot_decode::encoder_syntax::{
+    use crate::encoder_syntax::{
         EncoderReferences, FilterRecorder, IntraTileSyntax, Ist, TransformBlock, TxType,
         cdef_unit_grid,
+    };
+    use splot_core::headers::frame::{
+        CdefStrengthSet, CdefStrengthSets, WienerNsCoeffs, WienerNsFrameFilterClass,
     };
 
     let (width, height) = (128usize, 128usize);
@@ -519,7 +520,7 @@ fn candidates_restore_like_the_full_chain() {
         0,
         &cdef_only,
         KeyFrameTxParams::default(),
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     let mut recorder = FilterRecorder::new(&seq, &cdef_core).unwrap();
@@ -584,7 +585,7 @@ fn candidates_restore_like_the_full_chain() {
         0,
         &cdef_only,
         KeyFrameTxParams::default(),
-        FrameTiles::default(),
+        &FrameTiles::default(),
     )
     .unwrap();
     let units = Units::new(&seq, &full_core, cdef_out.info()).unwrap();

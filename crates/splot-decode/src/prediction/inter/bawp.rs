@@ -20,7 +20,7 @@ const SHIFT: u32 = 8;
 /// [`bawp_template_counts`] caps the template side at 16 luma samples.
 const MAX_TEMPLATE_EXTENT: usize = 16;
 
-pub(super) const fn to_fullmv(mv: i32) -> i32 {
+pub const fn to_fullmv(mv: i32) -> i32 {
     (mv + 3 + if mv >= 0 { 1 } else { 0 }) >> 3
 }
 

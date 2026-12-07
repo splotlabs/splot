@@ -417,7 +417,7 @@ pub(super) struct OwnedTrajectoryBand<'s> {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct OwnedTrajectoryScratch {
+pub struct OwnedTrajectoryScratch {
     pub(super) positions: Vec<TrajectoryPositions>,
     /// Stamps this band's position records, so a new band clears them by
     /// moving to the next epoch instead of rewriting every record.
@@ -450,7 +450,7 @@ impl OwnedTrajectoryScratch {
 }
 
 #[derive(Debug)]
-pub(crate) struct OwnedTrajectoryFields {
+pub struct OwnedTrajectoryFields {
     cells: Vec<PackedTrajectoryMv>,
     rows: GridRows,
 }

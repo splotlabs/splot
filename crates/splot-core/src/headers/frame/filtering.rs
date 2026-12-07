@@ -144,7 +144,6 @@ impl DeblockingFilterParams {
 /// Fields after `gdf_frame_enable` are present only when GDF is frame-enabled (the
 /// disabled path returns early per the mirror).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct GdfParams {
     /// `gdf_frame_enable`: `0` when `CodedLossless || !enable_gdf`, inferred `1` for a
     /// single picture, else read (§ 5.18.7.9).
@@ -259,7 +258,6 @@ impl<'a> IntoIterator for &'a CdefStrengthSets {
 /// Fields after `cdef_frame_enable` are present only when CDEF is frame-enabled (the
 /// disabled paths return early per the mirror).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct CdefParams {
     /// `cdef_frame_enable`: `0` when `CodedLossless || !enable_cdef`, inferred `1` for
     /// a single picture, else read (§ 5.18.7.10).
@@ -564,7 +562,8 @@ pub fn gdf_block_size(gdf_unit_matches_sb_size: bool, geometry: GdfGeometry<'_>)
 /// loop-filtering across tiles is disabled in a multi-tile frame; otherwise the bit is
 /// inferred `0` and `false` is returned. `gdf_frame_enable` must already be `1` for this
 /// gate to be consulted.
-pub(crate) fn gdf_per_block_is_coded(filter: CoreSeqFilterView, geometry: GdfGeometry<'_>) -> bool {
+#[inline]
+pub fn gdf_per_block_is_coded(filter: CoreSeqFilterView, geometry: GdfGeometry<'_>) -> bool {
     let gdf_blk_size = gdf_block_size(filter.gdf_unit_matches_sb_size, geometry);
 
     let frame_exceeds_block = geometry.mi_cols.saturating_mul(MI_SIZE) > gdf_blk_size

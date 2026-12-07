@@ -92,7 +92,7 @@ pub(crate) fn avm_decode_with_args(
     name: &str,
     extra_args: &[&str],
 ) -> Vec<u8> {
-    let delimiter = splot_core::headers::frame::encode_temporal_delimiter_obu().unwrap();
+    let delimiter = crate::headers::encode_temporal_delimiter_obu().unwrap();
     let mut records: Vec<Vec<u8>> = Vec::new();
     for unit in units {
         match records.last_mut() {
@@ -219,7 +219,7 @@ pub(crate) fn avm_decode_segments(
     name: &str,
 ) -> Vec<Vec<u8>> {
     assert!(!frames.is_empty(), "{name}: empty frame layout list");
-    let delimiter = splot_core::headers::frame::encode_temporal_delimiter_obu().unwrap();
+    let delimiter = crate::headers::encode_temporal_delimiter_obu().unwrap();
     let mut records: Vec<Vec<u8>> = Vec::new();
     for unit in units {
         match records.last_mut() {
@@ -282,8 +282,8 @@ pub(crate) fn avm_decode_segments(
 /// An empty reference buffer for the key frames of `seq`.
 pub(crate) fn refs_for(
     seq: &splot_core::headers::sequence::SequenceHeader,
-) -> splot_decode::encoder_syntax::EncoderReferences {
-    splot_decode::encoder_syntax::EncoderReferences::new(seq).unwrap()
+) -> crate::encoder_syntax::EncoderReferences {
+    crate::encoder_syntax::EncoderReferences::new(seq).unwrap()
 }
 
 /// A small deterministic generator (xorshift64*).

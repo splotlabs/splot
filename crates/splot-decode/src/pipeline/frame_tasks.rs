@@ -954,7 +954,7 @@ pub(crate) struct SplitFrames<T: SplitSample> {
 }
 
 impl<T: SplitSample> SplitFrames<T> {
-    pub(crate) fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self {
+    pub fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self {
         let threads = threads.max(1);
         let workers = Arc::new(inter::InterReconScratchPool::new(threads));
         Self {
@@ -1689,7 +1689,7 @@ pub(crate) struct SamplePools<T: SplitSample> {
 }
 
 impl<T: SplitSample> SamplePools<T> {
-    fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self {
+    pub fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self {
         let mut scratch = inter::InterDecodeScratch::default();
         scratch.set_decode_buffers(buffers);
         Self {
@@ -1731,7 +1731,7 @@ pub(crate) struct RowPools {
 }
 
 impl RowPools {
-    pub(crate) fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self {
+    pub fn new(depth: usize, threads: usize, buffers: &Arc<DecodeBuffers>) -> Self {
         Self {
             depth,
             threads,

@@ -17,6 +17,7 @@ pub(super) struct MotionCell {
 }
 
 impl MotionCell {
+    #[inline]
     pub(super) fn from_optflow(base_mvs: [MotionVector; 2], delta: [[i32; 2]; 2]) -> Self {
         let mut refined = [[0i32; 2]; 2];
         for reference in 0..2 {
@@ -121,6 +122,7 @@ fn subblock_reference_area_size(
 }
 
 #[expect(clippy::too_many_arguments)]
+#[inline]
 pub(super) fn tip_optflow_motion_cell_strided(
     backend: splot_core::simd::SimdBackend,
     pred0: &[u16],
@@ -732,7 +734,8 @@ mod refined;
 mod tip_units;
 
 use fullpel_runs::{predict_fullpel_runs, uniform_fullpel_params};
-pub(crate) use refined::{RefinedUnits, predict_refined_block, refine_block_units};
+pub use refined::RefinedUnits;
+pub(crate) use refined::{predict_refined_block, refine_block_units};
 pub(crate) use tip_units::{TipUnits, predict_tip_units, refine_tip_units};
 
 #[cfg(test)]
