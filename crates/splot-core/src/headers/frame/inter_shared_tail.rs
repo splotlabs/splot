@@ -11,15 +11,15 @@
 
 use crate::error::{Error, Result};
 use crate::headers::frame::filtering::{
-    GdfGeometry, MfhDeblockingView, parse_cdef_params_with_reader,
-    parse_deblocking_filter_params_with_reader, parse_gdf_params_with_reader,
+    GdfGeometry, parse_cdef_params_with_reader, parse_deblocking_filter_params_with_reader,
+    parse_gdf_params_with_reader,
 };
 use crate::headers::frame::global_motion::{
     GlobalMotionInput, GlobalMotionParams, GlobalMotionReferenceState,
     parse_global_motion_params_with_reader,
 };
 use crate::headers::frame::info::{
-    CoreSeqView, FrameHeaderCore, FrameHeaderParseStatus, FrameReferenceStateView,
+    FrameHeaderCore, FrameHeaderParseStatus, FrameReferenceStateView,
 };
 use crate::headers::frame::inter::{InterControl, PRIMARY_REF_NONE};
 use crate::headers::frame::quant::{
@@ -30,11 +30,12 @@ use crate::headers::frame::restoration::{
     LrGeometry, LrTemporalReferenceView, parse_ccso_params_for_inter_with_reader,
     parse_ccso_params_with_reader, parse_lr_params_for_inter_with_reader,
 };
-use crate::headers::frame::segmentation::MfhSegView;
 use crate::headers::frame::tail::{
     FilmGrainConfig, TxMode, parse_film_grain_config_with_reader, read_tx_mode_with_reader,
 };
 use crate::headers::frame::tiling::parse_tile_info_with_reader;
+use crate::headers::sequence::SequenceHeader;
+use crate::hls::MultiFrameHeaderRecord;
 use crate::syntax::{SyntaxObserver, SyntaxReader};
 
 use super::RESTRICTED_ORDER_HINT;
@@ -43,21 +44,9 @@ use super::info::FrameType;
 /// The Feature ID for an inter shared-tail coverage stop.
 const FRAME_HEADER_INFO_FEATURE: &str = "AV2-5.18.2-FRAME-HEADER-INFO";
 
-/// `DELTAWARP` (AV2 v1.0.0 § 3): the delta-warp motion-mode index, gating
-/// `allow_warpmv_mode` (`frame_enabled_motion_modes[DELTAWARP]`, § 5.18.2 mirror :5327).
 const DELTAWARP: usize = 3;
 
-/// MFH-derived state for an inter shared-tail parse.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct InterMfhState<'a> {
-    pub(crate) seg: Option<&'a MfhSegView>,
-    pub(crate) deblocking: Option<&'a MfhDeblockingView>,
-    pub(crate) missing: bool,
-}
-
-/// The parsed § 5.18.2 inter-tail coding-mode arms after `ccso_params()` (AV2 v1.0.0
-/// § 5.18.2, mirror :5307-5341). Every field is exactly determined by the reached bits and
-/// the already-parsed sequence / inter-control state.
+/// The parsed § 5.18.2 inter-tail coding-mode arms after `ccso_params()` (AV2 v1.0.0 § 5.18.2, mirror :5307-5341). Every field is exactly determined by the reached bits and the already-parsed sequence / inter-control state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct InterTail {
@@ -82,30 +71,25 @@ pub struct InterTail {
     pub film_grain: FilmGrainConfig,
 }
 
-/// Parses the § 5.18.2 inter shared tail (mirror :5183-5343) into `core`, after the inter
-/// control region reached `InterStop::ReachedSharedTail`. The reader is positioned at the
-/// shared `tile_info()` (mirror :5183).
-///
-/// On a clean parse of the modeled minimal subset the shared-tail facts are recorded on the
-/// shared `core` fields (`tile_info`, `quantization_params`, `segmentation_params`,
-/// `setup_qm_params`, `delta_q_params`, `lossless_info`, the loop-filter cluster) and the
-/// inter-tail facts on `core.inter_tail`, and the status is set to
-/// [`FrameHeaderParseStatus::InterHeaderComplete`]. Anything outside the modeled subset
-/// stops with [`FrameHeaderParseStatus::UnsupportedUntilFeature`].
-///
-/// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends
-/// mid-field (the caller converts this to a facts-preserving truncation status), or another
-/// typed descriptor error if a sub-parser rejects its inputs.
 pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     core: &mut FrameHeaderCore,
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     control: &InterControl,
     frame_type: FrameType,
-    mfh: InterMfhState<'_>,
+    mfh: Option<&MultiFrameHeaderRecord>,
     reference_state: &FrameReferenceStateView<'_>,
 ) -> Result<()> {
+    let (Some(seg), Some(filter), Some(inter)) = (
+        seq.segment.as_ref(),
+        seq.filter.as_ref(),
+        seq.inter.as_ref(),
+    ) else {
+        core.status = FrameHeaderParseStatus::UnsupportedUntilFeature {
+            feature_id: FRAME_HEADER_INFO_FEATURE,
+        };
+        return Ok(());
+    };
     let tip_frame_as_output = false;
     let num_total_refs = control.num_total_refs.unwrap_or(0);
 
@@ -115,20 +99,19 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
         };
         return Ok(());
     };
-    core.tile_info =
-        match parse_tile_info_with_reader(sr, &seq.tile, frame_size, false, false, false) {
-            Ok(tile_info) => Some(tile_info),
-            Err(Error::Unimplemented { feature }) => {
-                core.status = FrameHeaderParseStatus::UnsupportedUntilFeature {
-                    feature_id: feature,
-                };
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
-    let quantization = parse_quantization_params_with_reader(sr, &seq.quant, tip_frame_as_output)?;
+    core.tile_info = match parse_tile_info_with_reader(sr, seq, frame_size, false, false, false) {
+        Ok(tile_info) => Some(tile_info),
+        Err(Error::Unimplemented { feature }) => {
+            core.status = FrameHeaderParseStatus::UnsupportedUntilFeature {
+                feature_id: feature,
+            };
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    let quantization = parse_quantization_params_with_reader(sr, seq, tip_frame_as_output)?;
 
-    if mfh.missing {
+    if !core.cur_mfh_id.is_zero() && mfh.is_none() {
         core.status = FrameHeaderParseStatus::UnsupportedUntilFeature {
             feature_id: FRAME_HEADER_INFO_FEATURE,
         };
@@ -139,8 +122,8 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
     let Some(segmentation) =
         crate::headers::frame::segmentation::parse_inter_segmentation_params_with_reader(
             sr,
-            &seq.seg,
-            mfh.seg,
+            seg,
+            mfh,
             derived_primary_is_none,
             frame_type == FrameType::Switch,
         )?
@@ -150,28 +133,28 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
         };
         return Ok(());
     };
-    let qm = parse_setup_qm_params_with_reader(sr, &seq.quant, segmentation.segmentation_enabled)?;
+    let qm = parse_setup_qm_params_with_reader(sr, seq, segmentation.segmentation_enabled)?;
     let delta_q = parse_delta_q_params_with_reader(sr, quantization.base_q_idx)?;
 
     let lossless = parse_lossless_info_with_reader(
         sr,
-        &seq.quant,
+        seq,
         &quantization,
         &qm,
         delta_q,
         &segmentation,
-        seq.seg.max_segments,
+        seg.max_segments,
     )?;
     let coded_lossless = lossless.coded_lossless;
 
-    let read_allow_df_sub_pu = seq.filter.enable_df_sub_pu && frame_type == FrameType::Inter;
+    let read_allow_df_sub_pu = inter.enable_df_sub_pu && frame_type == FrameType::Inter;
     core.deblocking_filter_params = Some(parse_deblocking_filter_params_with_reader(
         sr,
         coded_lossless,
-        seq.quant.num_planes,
-        seq.filter.df_par_bits_minus_2,
+        seq.num_planes(),
+        filter.df_par_bits_minus_2,
         read_allow_df_sub_pu,
-        mfh.deblocking,
+        mfh,
     )?);
     let gdf = {
         let Some(tile_info) = core.tile_info.as_ref() else {
@@ -181,7 +164,7 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
             return Ok(());
         };
         let geometry = GdfGeometry {
-            sb_size: seq.tile.frame_sb_size(false),
+            sb_size: seq.frame_sb_size(false),
             mi_cols: tile_info.mi_col_starts.last().copied().unwrap_or(0),
             mi_rows: tile_info.mi_row_starts.last().copied().unwrap_or(0),
             tile_cols: tile_info.tile_cols,
@@ -189,18 +172,13 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
             mi_col_starts: &tile_info.mi_col_starts,
             mi_row_starts: &tile_info.mi_row_starts,
         };
-        parse_gdf_params_with_reader(sr, coded_lossless, seq.filter, geometry)?
+        parse_gdf_params_with_reader(sr, coded_lossless, seq, geometry)?
     };
     core.gdf_params = Some(gdf);
 
-    core.cdef_params = Some(parse_cdef_params_with_reader(
-        sr,
-        coded_lossless,
-        seq.quant.num_planes,
-        seq.filter,
-    )?);
+    core.cdef_params = Some(parse_cdef_params_with_reader(sr, coded_lossless, seq)?);
 
-    let lr_geometry = LrGeometry::new(seq.tile.frame_sb_size(false), seq.chroma_format_idc);
+    let lr_geometry = LrGeometry::new(seq.frame_sb_size(false), seq.general.chroma_format_idc);
     let lr_num_total_refs = if frame_type == FrameType::Switch {
         0
     } else {
@@ -211,8 +189,8 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
     let lr_params = match parse_lr_params_for_inter_with_reader(
         sr,
         coded_lossless,
-        seq.quant.num_planes,
-        seq.restoration,
+        seq.num_planes(),
+        filter,
         lr_geometry,
         lr_num_total_refs,
         lr_reference_filter_counts,
@@ -240,15 +218,9 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
     core.lr_params = Some(lr_params);
 
     core.ccso_params = Some(if frame_type == FrameType::Switch {
-        parse_ccso_params_with_reader(sr, coded_lossless, seq.quant.num_planes, seq.ccso)?
+        parse_ccso_params_with_reader(sr, coded_lossless, seq)?
     } else {
-        parse_ccso_params_for_inter_with_reader(
-            sr,
-            coded_lossless,
-            seq.quant.num_planes,
-            seq.ccso,
-            num_total_refs,
-        )?
+        parse_ccso_params_for_inter_with_reader(sr, coded_lossless, seq, num_total_refs)?
     });
 
     store_shared_facts(core, &segmentation, qm, delta_q, lossless, quantization);
@@ -365,18 +337,21 @@ pub fn lr_reference_filters<'a>(
     (counts, entries)
 }
 
-/// Parses the § 5.18.2 inter tail after `ccso_params()` (mirror :5307-5341) and sets the
-/// terminal status. On a clean parse of the modeled subset the tail is stored on
-/// `core.inter_tail` and the status is [`FrameHeaderParseStatus::InterHeaderComplete`].
 fn parse_inter_tail_arms<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     core: &mut FrameHeaderCore,
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     control: &InterControl,
     frame_type: FrameType,
     coded_lossless: bool,
     reference_state: &FrameReferenceStateView<'_>,
 ) -> Result<()> {
+    let Some(inter) = seq.inter.as_ref() else {
+        core.status = FrameHeaderParseStatus::UnsupportedUntilFeature {
+            feature_id: FRAME_HEADER_INFO_FEATURE,
+        };
+        return Ok(());
+    };
     let tx_mode = read_tx_mode_with_reader(sr, coded_lossless)?;
 
     let reference_select = sr.read_flag("reference_select")?;
@@ -389,7 +364,7 @@ fn parse_inter_tail_arms<O: SyntaxObserver>(
         false
     };
 
-    let allow_bawp = if seq.inter.enable_bawp {
+    let allow_bawp = if inter.enable_bawp {
         sr.read_flag("allow_bawp")?
     } else {
         sr.inferred_bool("allow_bawp", "!enable_bawp", false);
@@ -418,7 +393,7 @@ fn parse_inter_tail_arms<O: SyntaxObserver>(
         &GlobalMotionInput {
             frame_is_intra: false,
             frame_type,
-            enable_global_motion: seq.inter.enable_global_motion,
+            enable_global_motion: inter.enable_global_motion,
             num_total_refs,
             ref_frame_idx: &control.ref_frame_idx,
             reference_state: match (
@@ -461,7 +436,7 @@ fn parse_inter_tail_arms<O: SyntaxObserver>(
     let input = crate::headers::frame::tail::FrameTailInput {
         coded_lossless,
         film_grain_params_present,
-        single_picture_header_flag: seq.single_picture_header_flag,
+        single_picture_header_flag: seq.general.single_picture_header_flag,
         immediate_output_frame: core.immediate_output_frame.unwrap_or(false),
         implicit_output_frame: core.implicit_output_frame.unwrap_or(false),
     };
@@ -590,10 +565,6 @@ mod tests {
         assert_eq!(samples[2], [Some(4), Some(3), Some(2)]);
     }
 
-    /// A reference slot with a non-zero class count but no retained taps (a
-    /// `frame_filters_on` plane whose bank is absent, stored as `None`) must
-    /// still contribute a count-sized `None` placeholder so the entry list
-    /// stays positionally aligned with the reference filter count.
     #[test]
     fn reference_filter_entries_keep_placeholder_for_none_taps() {
         let valid = [true];

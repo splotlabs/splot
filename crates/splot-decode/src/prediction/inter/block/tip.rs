@@ -1404,11 +1404,9 @@ pub(crate) fn deblock_output<T: ReconSample>(
         let quant = core
             .quantization_params
             .ok_or(DecodeHeaderStateError::IncompleteTipOutput)?;
-        let tq = sequence
-            .transform_quant_entropy
-            .as_ref()
-            .ok_or(DecodeHeaderStateError::MissingSequenceTransformQuantEntropy)?;
-        let seq_quant = CoreSeqQuantView::from_sequence_configs(&sequence.general, tq);
+        if sequence.transform_quant_entropy.is_none() {
+            return Err(DecodeHeaderStateError::MissingSequenceTransformQuantEntropy.into());
+        }
         let interpolation_filter = output_interpolation_filter(inter)?;
         let enable_tip_refinemv = sequence
             .inter
@@ -1419,7 +1417,7 @@ pub(crate) fn deblock_output<T: ReconSample>(
             workspace,
             output_prediction_unit_size(enable_tip_refinemv, interpolation_filter),
             quant,
-            seq_quant.base_uv_ac_delta_q,
+            sequence.base_uv_ac_delta_q(),
             core.tile_info
                 .as_ref()
                 .map(|tile| (tile.mi_col_starts.as_ref(), tile.mi_row_starts.as_ref())),

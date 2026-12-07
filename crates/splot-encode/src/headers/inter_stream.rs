@@ -30,7 +30,6 @@ use splot_core::headers::frame::get_ref_frames::get_relative_dist;
 use splot_core::headers::frame::global_motion::{
     DEFAULT_WARP_PARAMS, REFS_PER_FRAME, base_prediction,
 };
-use splot_core::headers::frame::info::build_inter_seq_view;
 use splot_core::headers::frame::inter::{
     derive_pre_size_implicit_refs, ref_dims, tip_weight_coded,
 };
@@ -39,8 +38,8 @@ use splot_core::headers::frame::inter_shared_tail::lr_reference_filters;
 use splot_core::headers::frame::parse_core_body;
 use splot_core::headers::frame::size::ceil_log2;
 use splot_core::headers::frame::{
-    CcsoPlaneParams, CoreSeqView, FrameHeaderCore, FrameHeaderParseStatus, FrameReferenceStateView,
-    FrameSize, FrameType, IntrabcParams, TipFrameMode, TxMode, init_core_from_prefix,
+    CcsoPlaneParams, FrameHeaderCore, FrameHeaderParseStatus, FrameReferenceStateView, FrameSize,
+    FrameType, IntrabcParams, TipFrameMode, TxMode, init_core_from_prefix,
     parse_core_body_in_layers, parse_frame_header_prefix,
 };
 use splot_core::headers::frame::{DELTAWARP, INTERINTRA};
@@ -272,7 +271,7 @@ pub struct EncodedFrameHeader {
 /// or a switch frame it cannot code (a leading frame, or a RAS frame without
 /// its long-term reference).
 pub fn build_inter_frame_header(
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     refs: &FrameReferenceStateView<'_>,
     params: &InterFrameParams,
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
@@ -296,7 +295,7 @@ pub fn build_inter_frame_header(
             lr_luma_unit_size: params
                 .filters
                 .lr_luma_unit_size
-                .filter(|_| !seq.restoration.lr_pc_wiener_disabled), // bankless: PC-Wiener
+                .filter(|_| seq.filter.is_some_and(|f| !f.lr_pc_wiener_disabled)), // bankless: PC-Wiener
             lr_luma_wiener_ns: None,
             lr_chroma_wiener_ns: [None; 2],
             ccso: params.filters.ccso.map(|plane| CcsoPlaneParams {
@@ -326,7 +325,7 @@ pub fn build_inter_frame_header(
         .ok_or(EncoderHeaderError::Incomplete)?;
     let mut num_total_refs = inter.num_total_refs.unwrap_or(0);
     if let Some(limit) = params.explicit_refs {
-        if !seq.inter.explicit_ref_frame_map || limit == 0 {
+        if !seq_inter(seq)?.explicit_ref_frame_map || limit == 0 {
             return Err(unsupported(
                 "an explicit reference map the sequence does not allow",
             ));
@@ -376,7 +375,7 @@ pub fn build_inter_frame_header(
 #[cold]
 #[inline(never)]
 fn build_switch_frame_header(
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     refs: &FrameReferenceStateView<'_>,
     params: &InterFrameParams,
     switch: SwitchFrameParams,
@@ -391,12 +390,12 @@ fn build_switch_frame_header(
     let ras_map: Vec<u32>;
     let implicit_map;
     let map = if let SwitchFrameParams::Ras { long_term_id: id } = switch {
-        let bits = seq.long_term_frame_id_bits;
+        let bits = u32::from(seq_inter(seq)?.long_term_frame_id_bits);
         if bits == 0 || id >= (1 << bits) - 1 {
             return Err(unsupported("ref_long_term_id"));
         }
         let (valid, ids) = (refs.ref_valid.unwrap_or(&[]), refs.ref_long_term_id);
-        ras_map = (0..seq.num_ref_frames)
+        ras_map = (0..u32::from(seq_inter(seq)?.num_ref_frames))
             .filter(|&slot| {
                 valid.get(slot as usize) == Some(&true)
                     && ids.and_then(|ids| ids.get(slot as usize)) == Some(&Some(id))
@@ -441,7 +440,7 @@ fn build_switch_frame_header(
 /// Parses the bits of `params` with `primary_ref_frame` over a map of
 /// `num_total_refs` references.
 fn parse_inter_frame_header(
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     refs: &FrameReferenceStateView<'_>,
     params: &InterFrameParams,
     map: (Option<u32>, u32),
@@ -455,7 +454,7 @@ fn parse_inter_frame_header(
         taps: [&entries[0], &entries[1], &entries[2]],
     };
     let weight_coded = tip_weight_coded(
-        &build_inter_seq_view(seq),
+        seq,
         refs,
         (ref_frame_idx, params.order_hint),
         false,
@@ -495,7 +494,7 @@ fn parse_inter_frame_header(
 }
 
 pub(super) fn parse_encoded_header_in_layers(
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     refs: &FrameReferenceStateView<'_>,
     layers: ObuLayerScope,
     multi_frame_header: bool,
@@ -534,7 +533,7 @@ pub(super) fn parse_encoded_header_in_layers(
 }
 
 fn parse_encoded_header(
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     refs: &FrameReferenceStateView<'_>,
     params: &InterFrameParams,
     obu_type: ObuType,
@@ -572,7 +571,7 @@ pub(super) const fn ref_scale_valid(frame: FrameSize, ref_w: u32, ref_h: u32) ->
 #[inline(never)]
 fn write_frame_size_with_refs(
     w: &mut BitWriter,
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     refs: &FrameReferenceStateView<'_>,
     size_refs: &[u32],
     frame_size: FrameSize,
@@ -593,21 +592,27 @@ fn write_frame_size_with_refs(
         }
     }
     if !found {
-        w.write_bits(frame_size.width - 1, seq.frame_width_bits)?;
-        w.write_bits(frame_size.height - 1, seq.frame_height_bits)?;
+        w.write_bits(
+            frame_size.width - 1,
+            u32::from(seq.general.frame_width_bits.get()),
+        )?;
+        w.write_bits(
+            frame_size.height - 1,
+            u32::from(seq.general.frame_height_bits.get()),
+        )?;
     }
     Ok(())
 }
 
 fn inter_frame_header_bits(
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     refs: &FrameReferenceStateView<'_>,
     params: &InterFrameParams,
     (primary_ref_frame, num_total_refs): (Option<u32>, u32),
     (lr_refs, gm): (LrReferenceFilters<'_>, &GmBase),
     (weight_coded, explicit, coded_map): (bool, Option<&[u32]>, Option<bool>),
 ) -> Result<(Vec<u8>, u64), EncoderHeaderError> {
-    if seq.single_picture_header_flag {
+    if seq.general.single_picture_header_flag {
         return Err(EncoderHeaderError::SinglePictureView);
     }
     let (frame_size, override_size) = resolved_frame_size(seq, params.tx.frame_size)?;
@@ -622,8 +627,11 @@ fn inter_frame_header_bits(
     if params.switch.is_none() {
         w.write_flag(override_size)?; // frame_size_override_flag
     }
-    let order_hint_mask = (1u32 << seq.order_hint_bits) - 1;
-    w.write_bits(params.order_hint & order_hint_mask, seq.order_hint_bits)?;
+    let order_hint_mask = (1u32 << u32::from(seq_inter(seq)?.order_hint_bits)) - 1;
+    w.write_bits(
+        params.order_hint & order_hint_mask,
+        u32::from(seq_inter(seq)?.order_hint_bits),
+    )?;
     let choose = params.tx.choose_primary_ref_frame;
     if params.switch.is_none() {
         w.write_flag(!choose)?; // signal_primary_ref_frame
@@ -632,26 +640,35 @@ fn inter_frame_header_bits(
             w.write_bits(primary_ref_frame.unwrap_or(PRIMARY_REF_NONE), 3)?; // primary_ref_frame
         }
     }
-    if seq.seq_force_screen_content_tools == 1 {
+    if seq_sc(seq)?.seq_force_screen_content_tools == 1 {
         return Err(unsupported("forced screen content tools"));
     }
     match params.switch {
         Some(SwitchFrameParams::Ras { .. }) => {}
         Some(SwitchFrameParams::Switch | SwitchFrameParams::Restricted) => {
-            w.write_bits(params.refresh_frame_flags, seq.num_ref_frames)?;
+            w.write_bits(
+                params.refresh_frame_flags,
+                u32::from(seq_inter(seq)?.num_ref_frames),
+            )?;
         }
         None => write_refresh_frame_flags(&mut w, seq, params.refresh_frame_flags)?,
     }
     write_explicit_ref_map(&mut w, seq, explicit, params.switch.is_none())?;
     if params.switch.is_some() {
-        w.write_bits(frame_size.width - 1, seq.frame_width_bits)?; // frame_width_minus_1
-        w.write_bits(frame_size.height - 1, seq.frame_height_bits)?; // frame_height_minus_1
+        w.write_bits(
+            frame_size.width - 1,
+            u32::from(seq.general.frame_width_bits.get()),
+        )?; // frame_width_minus_1
+        w.write_bits(
+            frame_size.height - 1,
+            u32::from(seq.general.frame_height_bits.get()),
+        )?; // frame_height_minus_1
     } else if override_size {
         if let Some(slots) = explicit {
             write_frame_size_with_refs(&mut w, seq, refs, slots, frame_size)?;
         } else {
             let pre_size = derive_pre_size_implicit_refs(
-                &build_inter_seq_view(seq),
+                seq,
                 refs,
                 params.order_hint,
                 params.mlayer,
@@ -661,10 +678,10 @@ fn inter_frame_header_bits(
             write_frame_size_with_refs(&mut w, seq, refs, &pre_size, frame_size)?;
         }
     }
-    if params.bru.is_some() && !seq.inter.enable_bru {
+    if params.bru.is_some() && !seq_inter(seq)?.enable_bru {
         return Err(unsupported("use_bru without enable_bru"));
     }
-    let bru_inactive = if seq.inter.enable_bru && params.switch.is_none() {
+    let bru_inactive = if seq_inter(seq)?.enable_bru && params.switch.is_none() {
         w.write_flag(params.bru.is_some())?; // use_bru
         if let Some(bru) = params.bru {
             if !params.show_frame {
@@ -691,25 +708,25 @@ fn inter_frame_header_bits(
         let bit_len = w.bit_len();
         return Ok((w.into_bytes(), bit_len));
     }
-    if params.use_ref_frame_mvs && !seq.inter.enable_ref_frame_mvs {
+    if params.use_ref_frame_mvs && !seq_inter(seq)?.enable_ref_frame_mvs {
         return Err(unsupported(
             "use_ref_frame_mvs without enable_ref_frame_mvs",
         ));
     }
-    if seq.inter.enable_ref_frame_mvs && params.switch.is_none() {
+    if seq_inter(seq)?.enable_ref_frame_mvs && params.switch.is_none() {
         w.write_flag(params.use_ref_frame_mvs)?;
     }
     if params.use_ref_frame_mvs
         && num_total_refs > 1
-        && seq.tile.frame_sb_size(false) != SuperblockSize::Block64x64
+        && seq.frame_sb_size(false) != SuperblockSize::Block64x64
     {
         w.write_flag(false)?; // tmvp_sample_step_minus_1
     }
-    let tip_gate = seq.inter.enable_tip && params.use_ref_frame_mvs && num_total_refs >= 2;
+    let tip_gate = seq_inter(seq)?.enable_tip && params.use_ref_frame_mvs && num_total_refs >= 2;
     if tip_gate {
         w.write_flag(params.tip_weight.is_some())?; // tip_frame_mode
     }
-    if seq.inter.enable_opfl_refine == REFINE_AUTO {
+    if seq_inter(seq)?.enable_opfl_refine == REFINE_AUTO {
         match params.opfl_refine_type {
             1 => w.write_bits(1, 1)?, // opfl_refine_type = REFINE_SWITCHABLE
             refine @ (0 | 2) => {
@@ -720,18 +737,19 @@ fn inter_frame_header_bits(
         }
     }
     if let (true, Some(weight)) = (tip_gate, params.tip_weight) {
-        if seq.inter.enable_tip_hole_fill {
+        if seq_inter(seq)?.enable_tip_hole_fill {
             w.write_flag(params.tip_hole_fill)?; // allow_tip_hole_fill
         }
         write_tip_weight(&mut w, weight, weight_coded)?;
     }
-    let coded_integer_mv = seq.seq_force_screen_content_tools == 2 && seq.seq_force_integer_mv == 2;
+    let coded_integer_mv =
+        seq_sc(seq)?.seq_force_screen_content_tools == 2 && seq_sc(seq)?.seq_force_integer_mv == 2;
     if params.force_integer_mv && (!coded_integer_mv || params.high_precision_mv) {
         return Err(unsupported("force_integer_mv the sequence does not select"));
     }
-    if seq.seq_force_screen_content_tools == 2 {
+    if seq_sc(seq)?.seq_force_screen_content_tools == 2 {
         w.write_flag(true)?; // allow_screen_content_tools
-        if seq.seq_force_integer_mv == 2 {
+        if seq_sc(seq)?.seq_force_integer_mv == 2 {
             w.write_flag(params.force_integer_mv)?;
         }
     }
@@ -745,10 +763,16 @@ fn inter_frame_header_bits(
         allow_intrabc: tx.allow_intrabc,
         allow_global_intrabc: None,
         allow_local_intrabc: None,
-        change_bvp_drl: (tx.allow_intrabc && seq.allow_frame_max_bvp_drl_bits).then_some(false),
+        change_bvp_drl: (tx.allow_intrabc && seq_inter(seq)?.allow_frame_max_bvp_drl_bits)
+            .then_some(false),
         max_bvp_drl_bits_minus_1: None,
     };
-    write_intrabc_params(&mut w, &intrabc, false, seq.allow_frame_max_bvp_drl_bits)?;
+    write_intrabc_params(
+        &mut w,
+        &intrabc,
+        false,
+        seq_inter(seq)?.allow_frame_max_bvp_drl_bits,
+    )?;
     if !params.force_integer_mv {
         w.write_flag(!params.high_precision_mv)?; // use_qtr_precision_mv
     }
@@ -759,8 +783,8 @@ fn inter_frame_header_bits(
     if !params.switchable_interp_filter {
         w.write_bits(EIGHTTAP, 2)?; // interpolation_filter
     }
-    let modes = seq.inter.seq_enabled_motion_modes;
-    if !seq.inter.seq_frame_motion_modes_present_flag && modes.contains(&true) {
+    let modes = seq_inter(seq)?.seq_enabled_motion_modes;
+    if !seq_inter(seq)?.seq_frame_motion_modes_present_flag && modes.contains(&true) {
         return Err(unsupported("motion modes every frame enables"));
     }
     let warp = params.warp && modes[DELTAWARP];
@@ -791,7 +815,7 @@ fn inter_frame_header_bits(
     if params.switch.is_none() {
         w.write_flag(params.skip_mode_present)?;
     }
-    if seq.inter.enable_bawp {
+    if seq_inter(seq)?.enable_bawp {
         w.write_flag(true)?; // allow_bawp
     }
     if warp {
@@ -810,7 +834,7 @@ fn inter_frame_header_bits(
 /// NumTotalRefs`, and with `global_motion_predict` also each `our_ref` and
 /// `their_ref` that § 6.17.9.1 allows. Ties keep the earlier base.
 fn cheapest_gm_base(
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     refs: &FrameReferenceStateView<'_>,
     params: &InterFrameParams,
     num_total_refs: u32,
@@ -893,13 +917,13 @@ fn cheapest_gm_base(
 /// `None` for a reference that reads no model.
 fn write_global_motion(
     w: &mut BitWriter,
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     params: &InterFrameParams,
     (num_total_refs, gm): (u32, &GmBase),
 ) -> Result<(), EncoderHeaderError> {
     let predictions = &gm.predictions;
     let used = params.global_motion.iter().any(Option::is_some);
-    if !seq.inter.enable_global_motion {
+    if !seq_inter(seq)?.enable_global_motion {
         return if used {
             Err(unsupported("global motion without enable_global_motion"))
         } else {
@@ -953,11 +977,11 @@ fn write_global_motion(
 /// too-wide `base_q_idx`, `filters` or `tx` the sequence cannot carry, or bits
 /// that do not parse to a complete intra header with `refs`.
 pub fn build_intra_only_frame_header(
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     refs: &FrameReferenceStateView<'_>,
     params: &InterFrameParams,
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
-    if seq.single_picture_header_flag {
+    if seq.general.single_picture_header_flag {
         return Err(EncoderHeaderError::SinglePictureView);
     }
     let (frame_size, override_size) = resolved_frame_size(seq, params.tx.frame_size)?;
@@ -967,8 +991,11 @@ pub fn build_intra_only_frame_header(
     w.write_flag(params.show_frame)?; // immediate_output_frame
     write_implicit_output(&mut w, seq, params)?;
     w.write_flag(override_size)?; // frame_size_override_flag
-    let order_hint_mask = (1u32 << seq.order_hint_bits) - 1;
-    w.write_bits(params.order_hint & order_hint_mask, seq.order_hint_bits)?;
+    let order_hint_mask = (1u32 << u32::from(seq_inter(seq)?.order_hint_bits)) - 1;
+    w.write_bits(
+        params.order_hint & order_hint_mask,
+        u32::from(seq_inter(seq)?.order_hint_bits),
+    )?;
     write_refresh_frame_flags(&mut w, seq, params.refresh_frame_flags)?;
     let obu_type = params.tile_group_type();
     intra_header_from_head(
@@ -995,17 +1022,17 @@ pub fn build_intra_only_frame_header(
 /// the sequence cannot carry, or bits that do not parse to a complete key
 /// header with `refs`.
 pub fn build_open_loop_key_frame_header(
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     refs: &FrameReferenceStateView<'_>,
     params: &InterFrameParams,
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
-    if seq.single_picture_header_flag {
+    if seq.general.single_picture_header_flag {
         return Err(EncoderHeaderError::SinglePictureView);
     }
     if params.show_frame || params.leading {
         return Err(unsupported("a shown or leading open-loop key frame"));
     }
-    let bits = seq.long_term_frame_id_bits;
+    let bits = u32::from(seq_inter(seq)?.long_term_frame_id_bits);
     if params.tx.long_term_id_plus_1 >> bits != 0 {
         return Err(unsupported("long_term_id_plus_1"));
     }
@@ -1018,21 +1045,27 @@ pub fn build_open_loop_key_frame_header(
     }
     write_implicit_output(&mut w, seq, params)?;
     w.write_flag(override_size)?; // frame_size_override_flag
-    let order_hint_mask = (1u32 << seq.order_hint_bits) - 1;
-    w.write_bits(params.order_hint & order_hint_mask, seq.order_hint_bits)?;
+    let order_hint_mask = (1u32 << u32::from(seq_inter(seq)?.order_hint_bits)) - 1;
+    w.write_bits(
+        params.order_hint & order_hint_mask,
+        u32::from(seq_inter(seq)?.order_hint_bits),
+    )?;
     let flags = params.refresh_frame_flags;
-    if flags == 0 || flags >> seq.num_ref_frames != 0 {
+    if flags == 0 || flags >> u32::from(seq_inter(seq)?.num_ref_frames) != 0 {
         return Err(unsupported("refresh_frame_flags of an open-loop key frame"));
     }
-    if seq.enable_short_refresh_frame_flags {
+    if seq_inter(seq)?.enable_short_refresh_frame_flags {
         if flags.count_ones() > 1 {
             return Err(unsupported(
                 "short refresh_frame_flags of more than one slot",
             ));
         }
-        w.write_bits(flags.trailing_zeros(), ceil_log2(seq.num_ref_frames))?; // frame_to_refresh
+        w.write_bits(
+            flags.trailing_zeros(),
+            ceil_log2(u32::from(seq_inter(seq)?.num_ref_frames)),
+        )?; // frame_to_refresh
     } else {
-        w.write_bits(flags, seq.num_ref_frames)?;
+        w.write_bits(flags, u32::from(seq_inter(seq)?.num_ref_frames))?;
     }
     let kind = (ObuType::OpenLoopKey, FrameType::Key);
     intra_header_from_head(seq, refs, params, w, kind, (frame_size, override_size))
@@ -1042,7 +1075,7 @@ pub fn build_open_loop_key_frame_header(
 /// `w` with the key-frame tail of `params`, and parses it with `refs` as a
 /// frame of `obu_type` that must be `frame_type`.
 fn intra_header_from_head(
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     refs: &FrameReferenceStateView<'_>,
     params: &InterFrameParams,
     mut w: BitWriter,
@@ -1259,14 +1292,16 @@ fn write_group_tiles(
 /// that is not shown ([`WriteError::NonCanonicalFrameHeader`]), or bits that
 /// do not parse to a complete TIP output header with `refs`.
 pub fn build_tip_output_frame_header(
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     refs: &FrameReferenceStateView<'_>,
     params: &InterFrameParams,
     ref_frame_idx: &[u32],
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
-    let inter = &seq.inter;
+    let Some(inter) = seq.inter.as_ref() else {
+        return Err(EncoderHeaderError::Incomplete);
+    };
     let num_total_refs = ref_frame_idx.len();
-    if seq.single_picture_header_flag {
+    if seq.general.single_picture_header_flag {
         return Err(EncoderHeaderError::SinglePictureView);
     }
     if !inter.enable_tip_output || !inter.enable_ref_frame_mvs || num_total_refs < 2 {
@@ -1285,7 +1320,7 @@ pub fn build_tip_output_frame_header(
         Some(_) => return Err(unsupported("TipInterpFilter")),
     };
     if params.tip_deblocking
-        && (!seq.filter.enable_df_sub_pu || params.tiles != FrameTiles::default())
+        && (!seq_inter(seq)?.enable_df_sub_pu || params.tiles != FrameTiles::default())
     {
         return Err(unsupported(
             "TIP deblocking without enable_df_sub_pu or in tiles",
@@ -1300,15 +1335,18 @@ pub fn build_tip_output_frame_header(
     w.write_flag(params.show_frame)?; // immediate_output_frame
     write_implicit_output(&mut w, seq, params)?;
     w.write_flag(override_size)?; // frame_size_override_flag
-    let order_hint_mask = (1u32 << seq.order_hint_bits) - 1;
-    w.write_bits(params.order_hint & order_hint_mask, seq.order_hint_bits)?;
+    let order_hint_mask = (1u32 << u32::from(seq_inter(seq)?.order_hint_bits)) - 1;
+    w.write_bits(
+        params.order_hint & order_hint_mask,
+        u32::from(seq_inter(seq)?.order_hint_bits),
+    )?;
     w.write_flag(true)?; // signal_primary_ref_frame
     w.write_bits(PRIMARY_REF_NONE, 3)?; // primary_ref_frame
     write_refresh_frame_flags(&mut w, seq, params.refresh_frame_flags)?;
     write_explicit_ref_map(&mut w, seq, None, true)?;
     if override_size {
         let pre_size = derive_pre_size_implicit_refs(
-            &build_inter_seq_view(seq),
+            seq,
             refs,
             params.order_hint,
             params.mlayer,
@@ -1318,19 +1356,13 @@ pub fn build_tip_output_frame_header(
         write_frame_size_with_refs(&mut w, seq, refs, &pre_size, frame_size)?;
     }
     w.write_flag(true)?; // use_ref_frame_mvs
-    if seq.tile.frame_sb_size(false) != SuperblockSize::Block64x64 {
+    if seq.frame_sb_size(false) != SuperblockSize::Block64x64 {
         w.write_flag(false)?; // tmvp_sample_step_minus_1
     }
     if inter.enable_tip_hole_fill {
         w.write_flag(params.tip_hole_fill)?; // allow_tip_hole_fill
     }
-    let weight_coded = tip_weight_coded(
-        &build_inter_seq_view(seq),
-        refs,
-        (ref_frame_idx, params.order_hint),
-        true,
-        0,
-    );
+    let weight_coded = tip_weight_coded(seq, refs, (ref_frame_idx, params.order_hint), true, 0);
     write_tip_weight(&mut w, weight, weight_coded.unwrap_or(true))?;
     w.write_flag(mv == TipGlobalMv::default())?; // tip_mv_zero
     if mv != TipGlobalMv::default() {
@@ -1346,16 +1378,21 @@ pub fn build_tip_output_frame_header(
     }
     if inter.enable_tip_explicit_qp {
         let plane = plane_quantization(seq, params.base_q_idx, params.tx);
-        let dc = |ac| if seq.quant.equal_ac_dc_q { ac } else { 0 };
+        let equal_ac_dc_q = seq
+            .transform_quant_entropy
+            .as_ref()
+            .ok_or(EncoderHeaderError::Incomplete)?
+            .equal_ac_dc_q;
+        let dc = |ac| if equal_ac_dc_q { ac } else { 0 };
         let quant = QuantizationParams {
             delta_q_y_dc: 0,
             delta_q_u_dc: dc(plane.delta_q_u_ac),
             delta_q_v_dc: dc(plane.delta_q_v_ac),
             ..plane
         };
-        write_quantization_params(&mut w, &quant, &seq.quant, true)?;
+        write_quantization_params(&mut w, &quant, seq, true)?;
     }
-    if seq.filter.enable_df_sub_pu {
+    if seq_inter(seq)?.enable_df_sub_pu {
         w.write_flag(params.tip_deblocking)?; // allow_df_sub_pu
         if params.tip_deblocking {
             w.write_flag(true)?; // apply_deblocking_filter_tip
@@ -1476,7 +1513,7 @@ pub struct MetadataObuScope {
 /// frame codes `cur_mfh_id = 1`.
 #[cfg(test)]
 pub fn encode_show_existing_frame_obu(
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     frame_to_show_map_idx: u32,
     order_hint: Option<u32>,
     film_grain: Option<FrameFilmGrain>,
@@ -1503,7 +1540,7 @@ pub fn encode_show_existing_frame_obu(
 /// Returns [`EncoderHeaderError`] if `options.xlayer` is outside `0..=30`, or
 /// for any error of [`encode_show_existing_frame_obu`].
 pub fn encode_show_existing_frame_obu_in_xlayer(
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     frame_to_show_map_idx: u32,
     order_hint: Option<u32>,
     film_grain: Option<FrameFilmGrain>,
@@ -1523,10 +1560,10 @@ pub fn encode_show_existing_frame_obu_in_xlayer(
     } else {
         ObuType::RegularSef
     };
-    if frame_to_show_map_idx >= seq.num_ref_frames {
+    if frame_to_show_map_idx >= u32::from(seq_inter(seq)?.num_ref_frames) {
         return Err(unsupported("frame_to_show_map_idx"));
     }
-    if seq.single_picture_header_flag {
+    if seq.general.single_picture_header_flag {
         return Err(unsupported(
             "show_existing_frame in a single-picture sequence",
         ));
@@ -1535,12 +1572,15 @@ pub fn encode_show_existing_frame_obu_in_xlayer(
         .ok_or(EncoderHeaderError::Incomplete)?;
     let mut w = BitWriter::new();
     write_mfh_reference(&mut w, seq, multi_frame_header)?;
-    w.write_bits(frame_to_show_map_idx, ceil_log2(seq.num_ref_frames))?;
+    w.write_bits(
+        frame_to_show_map_idx,
+        ceil_log2(u32::from(seq_inter(seq)?.num_ref_frames)),
+    )?;
     w.write_flag(order_hint.is_none())?; // derive_sef_order_hint
     if let Some(order_hint) = order_hint {
         w.write_bits(
-            order_hint & ((1 << seq.order_hint_bits) - 1),
-            seq.order_hint_bits,
+            order_hint & ((1 << u32::from(seq_inter(seq)?.order_hint_bits)) - 1),
+            u32::from(seq_inter(seq)?.order_hint_bits),
         )?; // sef_order_hint
     }
     write_film_grain_config(&mut w, seq, true, film_grain)?;
@@ -2109,20 +2149,23 @@ pub(super) fn annexb_obu(
 /// `frame_to_refresh` of at most one slot.
 pub(super) fn write_refresh_frame_flags(
     w: &mut BitWriter,
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     flags: u32,
 ) -> Result<(), EncoderHeaderError> {
-    if !seq.enable_short_refresh_frame_flags {
-        return Ok(w.write_bits(flags, seq.num_ref_frames)?);
+    if !seq_inter(seq)?.enable_short_refresh_frame_flags {
+        return Ok(w.write_bits(flags, u32::from(seq_inter(seq)?.num_ref_frames))?);
     }
-    if flags.count_ones() > 1 || flags >> seq.num_ref_frames != 0 {
+    if flags.count_ones() > 1 || flags >> u32::from(seq_inter(seq)?.num_ref_frames) != 0 {
         return Err(unsupported(
             "short refresh_frame_flags of more than one slot",
         ));
     }
     w.write_flag(flags != 0)?; // has_refresh_frame_flags
     if flags != 0 {
-        w.write_bits(flags.trailing_zeros(), ceil_log2(seq.num_ref_frames))?; // frame_to_refresh
+        w.write_bits(
+            flags.trailing_zeros(),
+            ceil_log2(u32::from(seq_inter(seq)?.num_ref_frames)),
+        )?; // frame_to_refresh
     }
     Ok(())
 }
@@ -2132,17 +2175,17 @@ pub(super) fn write_refresh_frame_flags(
 /// `ref_frame_idx` (§ 5.18.2).
 fn write_explicit_ref_map(
     w: &mut BitWriter,
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     explicit: Option<&[u32]>,
     flag_coded: bool,
 ) -> Result<(), EncoderHeaderError> {
-    if seq.inter.explicit_ref_frame_map && flag_coded {
+    if seq_inter(seq)?.explicit_ref_frame_map && flag_coded {
         w.write_flag(explicit.is_some())?; // frame_explicit_ref_frame_map
     }
     if let Some(map) = explicit {
         w.write_bits(u32::try_from(map.len()).unwrap_or(u32::MAX), 3)?; // num_total_refs
         for &index in map {
-            w.write_bits(index, ceil_log2(seq.num_ref_frames))?; // ref_frame_idx
+            w.write_bits(index, ceil_log2(u32::from(seq_inter(seq)?.num_ref_frames)))?; // ref_frame_idx
         }
     }
     Ok(())
@@ -2152,7 +2195,7 @@ fn write_explicit_ref_map(
 /// its `num_key_ref_frames = 1` and `ref_long_term_id` (§ 5.18.2).
 fn write_switch_head(
     w: &mut BitWriter,
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     switch: SwitchFrameParams,
 ) -> Result<(), EncoderHeaderError> {
     match switch {
@@ -2161,7 +2204,10 @@ fn write_switch_head(
         SwitchFrameParams::Ras { long_term_id } => {
             w.write_flag(false)?;
             w.write_bits(1, 3)?; // num_key_ref_frames
-            w.write_bits(long_term_id, seq.long_term_frame_id_bits)?; // ref_long_term_id
+            w.write_bits(
+                long_term_id,
+                u32::from(seq_inter(seq)?.long_term_frame_id_bits),
+            )?; // ref_long_term_id
         }
     }
     Ok(())
@@ -2171,18 +2217,31 @@ fn write_switch_head(
 /// output order (§ 5.18.2).
 fn write_implicit_output(
     w: &mut BitWriter,
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     params: &InterFrameParams,
 ) -> Result<(), EncoderHeaderError> {
-    if params.implicit_output && (params.show_frame || seq.monotonic_output_order_flag) {
+    if params.implicit_output && (params.show_frame || seq.general.monotonic_output_order_flag) {
         return Err(unsupported(
             "implicit output of a shown frame or in monotonic order",
         ));
     }
-    if !params.show_frame && !seq.monotonic_output_order_flag {
+    if !params.show_frame && !seq.general.monotonic_output_order_flag {
         w.write_flag(params.implicit_output)?; // implicit_output_frame
     }
     Ok(())
+}
+
+fn seq_inter(
+    seq: &SequenceHeader,
+) -> Result<&splot_core::headers::sequence::SequenceInterConfig, EncoderHeaderError> {
+    seq.inter.as_ref().ok_or(EncoderHeaderError::Incomplete)
+}
+fn seq_sc(
+    seq: &SequenceHeader,
+) -> Result<&splot_core::headers::sequence::SequenceSccConfig, EncoderHeaderError> {
+    seq.screen_content
+        .as_ref()
+        .ok_or(EncoderHeaderError::Incomplete)
 }
 
 fn unsupported(what: &'static str) -> EncoderHeaderError {

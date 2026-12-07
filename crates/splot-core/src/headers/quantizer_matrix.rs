@@ -37,9 +37,6 @@ const INITIAL_QM_QUANT: u8 = 32;
 
 /// One of the three fundamental quantizer-matrix transform shapes
 /// `Fundamental_Tx_Size[3] = { TX_8X8, TX_8X4, TX_4X8 }` (AV2 v1.0.0 § 5.4.11).
-///
-/// The width/height come from the AV2 `Tx_Width` / `Tx_Height` tables (§ 9) for
-/// `TX_8X8` (8x8), `TX_8X4` (8 wide, 4 high), and `TX_4X8` (4 wide, 8 high).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FundamentalQmTransform {
     /// `TX_8X8` (`t == 0`): 8x8, the `qm_8x8_is_symmetric` path.
@@ -179,9 +176,7 @@ pub struct UserDefinedQmPlane {
     pub width: u8,
     /// Matrix height in samples.
     pub height: u8,
-    /// Row-major `height * width` coefficients (`UserQm[level][t][plane][row][col]`).
-    /// Coefficients are in `1..=255`; a `quant2 == 0` result triggers coefficient
-    /// repeat (the last value is replicated to the end) rather than a stored `0`.
+    /// Row-major `height * width` coefficients (`UserQm[level][t][plane][row][col]`). Coefficients are in `1..=255`; a `quant2 == 0` result triggers coefficient repeat (the last value is replicated to the end) rather than a stored `0`.
     pub values: Vec<u8>,
 }
 
@@ -199,17 +194,8 @@ impl UserDefinedQmPlane {
 
 /// Parses a `quantizer_matrix_obu()` (AV2 v1.0.0 § 5.13).
 ///
-/// The defining layer ids (`obu_tlayer_id` / `obu_mlayer_id`, used for per-level HLS
-/// availability, § 6.12) come from the OBU header rather than the payload, so the
-/// validator reads them from the OBU envelope instead of threading them through here.
-///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`],
-/// [`Error::InvalidUvlc`], or
-/// [`Error::BitWidthTooLarge`] from
-/// [`BitReader`] when the input is truncated or a descriptor is malformed, or
-/// [`Error::InvalidQuantizerMatrix`] when a
-/// `quant_delta` is outside the conformant `-128..=127` range (AV2 § 6.4.11).
+/// Returns [`Error::UnexpectedEof`], [`Error::InvalidUvlc`], or [`Error::BitWidthTooLarge`] from [`BitReader`] when the input is truncated or a descriptor is malformed, or [`Error::InvalidQuantizerMatrix`] when a `quant_delta` is outside the conformant `-128..=127` range (AV2 § 6.4.11).
 pub fn parse_quantizer_matrix(reader: &mut BitReader<'_>) -> Result<QuantizerMatrixObu> {
     let mut noop = NoopObserver;
     let mut sr = SyntaxReader::new(reader, &mut noop);
@@ -220,8 +206,7 @@ pub fn parse_quantizer_matrix(reader: &mut BitReader<'_>) -> Result<QuantizerMat
 /// fields and bit spans to `observer`.
 ///
 /// # Errors
-/// Returns descriptor errors, [`Error::UnexpectedEof`], or
-/// [`Error::InvalidQuantizerMatrix`].
+/// Returns descriptor errors, [`Error::UnexpectedEof`], or [`Error::InvalidQuantizerMatrix`].
 pub fn parse_quantizer_matrix_observed(
     reader: &mut BitReader<'_>,
     observer: &mut dyn SyntaxObserver,
@@ -416,9 +401,6 @@ const DIAGONAL_SCAN_8X8: [usize; 64] = build_diagonal_scan_2d(8, 8);
 const DIAGONAL_SCAN_8X4: [usize; 32] = build_diagonal_scan_2d(8, 4);
 const DIAGONAL_SCAN_4X8: [usize; 32] = build_diagonal_scan_2d(4, 8);
 
-/// Returns the AV2 2D (up-right diagonal) coefficient scan for a fundamental
-/// `width`-by-`height` matrix (`8x8`, `8x4`, `4x8`): `get_scan(txSz, TX_CLASS_2D)`
-/// (AV2 v1.0.0 § 5.20.7.30).
 pub(crate) const fn diagonal_scan_2d(width: usize, height: usize) -> &'static [usize] {
     match (width, height) {
         (8, 8) => &DIAGONAL_SCAN_8X8,

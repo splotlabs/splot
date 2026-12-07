@@ -75,9 +75,7 @@ impl BitWriter {
         Ok(())
     }
 
-    /// Writes a boolean flag as a single bit, the inverse of
-    /// [`crate::bitio::BitReader::read_flag`] and the boolean spelling of
-    /// [`BitWriter::write_bit`] for the AV2 `f(1)` flag idiom.
+    /// Writes a boolean flag as a single bit, the inverse of [`crate::bitio::BitReader::read_flag`] and the boolean spelling of [`BitWriter::write_bit`] for the AV2 `f(1)` flag idiom.
     ///
     /// # Errors
     /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -135,9 +133,7 @@ impl BitWriter {
         self.write_bits(u32::from(value), n)
     }
 
-    /// Writes an AV2 `su(n)` signed integer descriptor (AV2 v1.0.0 § 4.11.7,
-    /// `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-7`), the
-    /// inverse of [`crate::bitio::BitReader::read_su`].
+    /// Writes an AV2 `su(n)` signed integer descriptor (AV2 v1.0.0 § 4.11.7, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-7`), the inverse of [`crate::bitio::BitReader::read_su`].
     ///
     /// # Errors
     /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -167,9 +163,7 @@ impl BitWriter {
         self.write_bits(coded, n)
     }
 
-    /// Writes an AV2 `uvlc()` descriptor (AV2 v1.0.0 § 4.11.3,
-    /// `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-3`), the inverse of
-    /// [`crate::bitio::BitReader::read_uvlc`].
+    /// Writes an AV2 `uvlc()` descriptor (AV2 v1.0.0 § 4.11.3, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-3`), the inverse of [`crate::bitio::BitReader::read_uvlc`].
     ///
     /// # Errors
     /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -193,9 +187,7 @@ impl BitWriter {
         }
     }
 
-    /// Writes an AV2 `svlc()` signed variable-length descriptor (AV2 v1.0.0
-    /// § 4.11.4, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-4`), the inverse of
-    /// [`crate::bitio::BitReader::read_svlc`].
+    /// Writes an AV2 `svlc()` signed variable-length descriptor (AV2 v1.0.0 § 4.11.4, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-4`), the inverse of [`crate::bitio::BitReader::read_svlc`].
     ///
     /// # Errors
     /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -214,9 +206,7 @@ impl BitWriter {
         self.write_uvlc(v as u32)
     }
 
-    /// Writes raw little-endian bytes for an AV2 `le(n)` descriptor (AV2 v1.0.0
-    /// § 4.11.5, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-5`). The `n` of the
-    /// descriptor is the slice length.
+    /// Writes raw little-endian bytes for an AV2 `le(n)` descriptor (AV2 v1.0.0 § 4.11.5, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-5`). The `n` of the descriptor is the slice length.
     ///
     /// # Errors
     /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -252,9 +242,7 @@ impl BitWriter {
         self.write_le(&value.to_le_bytes()[..n as usize])
     }
 
-    /// Writes an AV2 `leb128()` descriptor (AV2 v1.0.0 § 4.11.6,
-    /// `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-6`) in its canonical
-    /// minimal-length form, the inverse of [`crate::bitio::BitReader::read_leb128`].
+    /// Writes an AV2 `leb128()` descriptor (AV2 v1.0.0 § 4.11.6, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-6`) in its canonical minimal-length form, the inverse of [`crate::bitio::BitReader::read_leb128`].
     ///
     /// # Errors
     /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -287,9 +275,7 @@ impl BitWriter {
         Ok(())
     }
 
-    /// Writes an AV2 `ns(n)` non-symmetric integer descriptor (AV2 v1.0.0 § 4.11.8,
-    /// `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-8`), the inverse of
-    /// [`crate::bitio::BitReader::read_ns`].
+    /// Writes an AV2 `ns(n)` non-symmetric integer descriptor (AV2 v1.0.0 § 4.11.8, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-8`), the inverse of [`crate::bitio::BitReader::read_ns`].
     ///
     /// # Errors
     /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -318,10 +304,7 @@ impl BitWriter {
         }
     }
 
-    /// Writes an AV2 `tu(mx)` truncated-unary descriptor (AV2 v1.0.0 § 4.11.9,
-    /// `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-9`), the inverse of the `read_tu`
-    /// reader helper: `value` `1`-bits followed by a terminating `0`-bit, except that the
-    /// final `0` is omitted when `value == mx` (the all-ones form, the descriptor's maximum).
+    /// Writes an AV2 `tu(mx)` truncated-unary descriptor (AV2 v1.0.0 § 4.11.9, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-9`), the inverse of the `read_tu` reader helper: `value` `1`-bits followed by a terminating `0`-bit, except that the final `0` is omitted when `value == mx` (the all-ones form, the descriptor's maximum).
     ///
     /// # Errors
     /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -347,10 +330,7 @@ impl BitWriter {
         }
     }
 
-    /// Writes an AV2 `rg(n)` Rice-Golomb descriptor (AV2 v1.0.0 § 4.11.10,
-    /// `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-10`), the inverse of
-    /// [`crate::bitio::BitReader::read_rg`]: a unary quotient prefix of
-    /// `value >> n` one bits, a terminating zero bit, then an `n`-bit remainder.
+    /// Writes an AV2 `rg(n)` Rice-Golomb descriptor (AV2 v1.0.0 § 4.11.10, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-10`), the inverse of [`crate::bitio::BitReader::read_rg`]: a unary quotient prefix of `value >> n` one bits, a terminating zero bit, then an `n`-bit remainder.
     ///
     /// # Errors
     /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -377,11 +357,7 @@ impl BitWriter {
         self.write_bits(remainder, n)
     }
 
-    /// Pads the in-progress byte to the next byte boundary with zero bits, the
-    /// inverse of [`crate::bitio::BitReader::byte_align_zero`] (AV2 v1.0.0 § 5.2.4 /
-    /// § 6.2.4, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-2-4`). This is
-    /// `byte_alignment()`, not `trailing_bits()` (§ 5.2.3) — see the type-level docs.
-    /// A no-op when already byte-aligned.
+    /// Pads the in-progress byte to the next byte boundary with zero bits, the inverse of [`crate::bitio::BitReader::byte_align_zero`] (AV2 v1.0.0 § 5.2.4 / § 6.2.4, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-2-4`). This is `byte_alignment()`, not `trailing_bits()` (§ 5.2.3) — see the type-level docs. A no-op when already byte-aligned.
     pub fn align_to_byte(&mut self) {
         if self.nbits != 0 {
             let pad = 8 - u32::from(self.nbits);
@@ -413,10 +389,7 @@ impl BitWriter {
         }
     }
 
-    /// Writes AV2 `trailing_bits(nbBits)` (AV2 v1.0.0 § 5.2.3,
-    /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-2-3`): a single
-    /// `trailing_one_bit == 1` followed by `nb_bits - 1` `trailing_zero_bit == 0`
-    /// bits, the inverse of [`crate::obu::parse_trailing_bits`].
+    /// Writes AV2 `trailing_bits(nbBits)` (AV2 v1.0.0 § 5.2.3, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-2-3`): a single `trailing_one_bit == 1` followed by `nb_bits - 1` `trailing_zero_bit == 0` bits, the inverse of [`crate::obu::parse_trailing_bits`].
     ///
     /// # Errors
     /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -429,9 +402,7 @@ impl BitWriter {
         Ok(())
     }
 
-    /// Appends every bit `other` holds — its completed bytes and any in-progress partial
-    /// byte — onto this writer, MSB-first, preserving the exact bit sequence regardless of
-    /// either writer's current alignment.
+    /// Appends every bit `other` holds — its completed bytes and any in-progress partial byte — onto this writer, MSB-first, preserving the exact bit sequence regardless of either writer's current alignment.
     ///
     /// # Errors
     /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -691,9 +662,6 @@ mod tests {
         }
     }
 
-    /// Decodes a `tu(mx)` value MSB-first, mirroring `read_tu` in
-    /// `crate::headers::frame::restoration` (private there), so the writer can be
-    /// round-tripped here without re-exporting it.
     fn read_tu(r: &mut BitReader<'_>, mx: u32) -> u32 {
         for idx in 0..mx {
             if r.read_bit().unwrap() == 0 {
@@ -857,9 +825,6 @@ mod proptests {
             prop_assert_eq!(read_back(&bytes).read_leb128().unwrap(), value);
         }
 
-        /// `ns(n)`: round-trips values in `0..n` across the full width domain,
-        /// including the high `w == 32` paths where `n` has its top bit set
-        /// (`n >= 2^31`, up to `u32::MAX`).
         #[test]
         fn roundtrip_ns(
             n in prop_oneof![1u32..=100_000, (1u32 << 31)..=u32::MAX],

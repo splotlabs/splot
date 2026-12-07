@@ -104,9 +104,7 @@ impl EntropySymbol {
         self.scope_tag
     }
 
-    /// Estimates the coding cost as `log2(range / interval)` for CDF reads.
-    /// Each equiprobable bypass bit costs one bit. Returns `None` if a CDF
-    /// interval is empty or exceeds the range. The estimate excludes termination and padding.
+    /// Estimates the coding cost as `log2(range / interval)` for CDF reads. Each equiprobable bypass bit costs one bit. Returns `None` if a CDF interval is empty or exceeds the range. The estimate excludes termination and padding.
     #[must_use]
     pub fn estimated_bits(self) -> Option<f64> {
         if self.coding != EntropyCoding::Cdf {

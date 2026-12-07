@@ -6,9 +6,10 @@
 //! [`crate::headers::frame`]:
 
 use crate::headers::frame::{
-    CoreSeqQuantView, DeltaQParams, LosslessInfo, MAX_PIC_QM_NUM, QmSetLevels, QuantizationParams,
+    DeltaQParams, LosslessInfo, MAX_PIC_QM_NUM, QmSetLevels, QuantizationParams,
     SegmentationParams, SetupQmParams, ceil_log2, get_qindex_ignore_delta_q,
 };
+use crate::headers::sequence::SequenceHeader;
 use crate::segment::MAX_SEGMENTS;
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
@@ -18,10 +19,7 @@ const DELTA_Q_MAX: i32 = (1 << 6) - 1;
 
 const QM_LEVEL_MAX_PLUS_1: u8 = 16;
 
-/// Writes `read_delta_q()` (AV2 v1.0.0 § 5.18.6.3,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-6-3`), the inverse of
-/// [`crate::headers::frame::read_delta_q`]: `delta_coded` `f(1)`, then `delta_q` `su(7)`
-/// when coded.
+/// Writes `read_delta_q()` (AV2 v1.0.0 § 5.18.6.3, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-6-3`), the inverse of [`crate::headers::frame::read_delta_q`]: `delta_coded` `f(1)`, then `delta_q` `su(7)` when coded.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -45,43 +43,47 @@ fn check_delta_q_encodable(delta_q: i32) -> WriteResult<()> {
     Ok(())
 }
 
-/// Writes `quantization_params()` (AV2 v1.0.0 § 5.18.6.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-6-1`), the inverse of
-/// [`crate::headers::frame::parse_quantization_params`].
+/// Writes `quantization_params()` (AV2 v1.0.0 § 5.18.6.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-6-1`), the inverse of [`crate::headers::frame::parse_quantization_params`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_quantization_params(
     writer: &mut BitWriter,
     params: &QuantizationParams,
-    quant: &CoreSeqQuantView,
+    seq: &SequenceHeader,
     tip_frame_as_output: bool,
 ) -> WriteResult<()> {
-    check_quantization_encodable(params, quant, tip_frame_as_output)?;
+    let tq = seq
+        .transform_quant_entropy
+        .as_ref()
+        .ok_or(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.4.8-SEQUENCE-TQ-ENTROPY-CONFIG",
+        })?;
+    check_quantization_encodable(params, seq, tip_frame_as_output)?;
 
-    let n = if quant.bit_depth == 8 { 8 } else { 9 };
+    let n = if seq.bit_depth() == 8 { 8 } else { 9 };
     writer.write_bits(params.base_q_idx, n)?;
 
-    if !tip_frame_as_output && quant.y_dc_delta_q_enabled {
+    if !tip_frame_as_output && tq.y_dc_delta_q_enabled {
         write_read_delta_q(writer, params.delta_q_y_dc)?;
     }
-    if quant.num_planes > 1
-        && (quant.uv_ac_delta_q_enabled || (!tip_frame_as_output && quant.uv_dc_delta_q_enabled))
+    if seq.num_planes() > 1
+        && (tq.uv_ac_delta_q_enabled || (!tip_frame_as_output && tq.uv_dc_delta_q_enabled))
     {
-        if quant.separate_uv_delta_q {
+        if tq.separate_uv_delta_q {
             writer.write_flag(params.diff_uv_delta)?;
         }
-        if !tip_frame_as_output && quant.uv_dc_delta_q_enabled {
+        if !tip_frame_as_output && tq.uv_dc_delta_q_enabled {
             write_read_delta_q(writer, params.delta_q_u_dc)?;
         }
-        if quant.uv_ac_delta_q_enabled {
+        if tq.uv_ac_delta_q_enabled {
             write_read_delta_q(writer, params.delta_q_u_ac)?;
         }
         if params.diff_uv_delta {
-            if !tip_frame_as_output && quant.uv_dc_delta_q_enabled {
+            if !tip_frame_as_output && tq.uv_dc_delta_q_enabled {
                 write_read_delta_q(writer, params.delta_q_v_dc)?;
             }
-            if quant.uv_ac_delta_q_enabled {
+            if tq.uv_ac_delta_q_enabled {
                 write_read_delta_q(writer, params.delta_q_v_ac)?;
             }
         }
@@ -99,23 +101,29 @@ fn ensure_hdr(cond: bool, what: &'static str) -> WriteResult<()> {
 
 fn check_quantization_encodable(
     params: &QuantizationParams,
-    quant: &CoreSeqQuantView,
+    seq: &SequenceHeader,
     tip_frame_as_output: bool,
 ) -> WriteResult<()> {
-    let n = if quant.bit_depth == 8 { 8 } else { 9 };
+    let tq = seq
+        .transform_quant_entropy
+        .as_ref()
+        .ok_or(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.4.8-SEQUENCE-TQ-ENTROPY-CONFIG",
+        })?;
+    let n = if seq.bit_depth() == 8 { 8 } else { 9 };
     if params.base_q_idx >= (1u32 << n) {
         return Err(WriteError::ValueTooWide {
             value: u64::from(params.base_q_idx),
             width_bits: n,
         });
     }
-    if !tip_frame_as_output && quant.y_dc_delta_q_enabled {
+    if !tip_frame_as_output && tq.y_dc_delta_q_enabled {
         check_delta_q_encodable(params.delta_q_y_dc)?;
     } else {
         ensure_hdr(params.delta_q_y_dc == 0, "delta_q_y_dc")?;
     }
-    let chroma_block = quant.num_planes > 1
-        && (quant.uv_ac_delta_q_enabled || (!tip_frame_as_output && quant.uv_dc_delta_q_enabled));
+    let chroma_block = seq.num_planes() > 1
+        && (tq.uv_ac_delta_q_enabled || (!tip_frame_as_output && tq.uv_dc_delta_q_enabled));
     if !chroma_block {
         return ensure_hdr(
             !params.diff_uv_delta
@@ -127,17 +135,17 @@ fn check_quantization_encodable(
         );
     }
     ensure_hdr(
-        quant.separate_uv_delta_q || !params.diff_uv_delta,
+        tq.separate_uv_delta_q || !params.diff_uv_delta,
         "diff_uv_delta",
     )?;
-    let uv_dc_coded = !tip_frame_as_output && quant.uv_dc_delta_q_enabled;
-    let uv_ac_coded = quant.uv_ac_delta_q_enabled;
+    let uv_dc_coded = !tip_frame_as_output && tq.uv_dc_delta_q_enabled;
+    let uv_ac_coded = tq.uv_ac_delta_q_enabled;
     check_chroma_ac(params.delta_q_u_ac, uv_ac_coded, "delta_q_u_ac")?;
     check_chroma_dc(
         params.delta_q_u_dc,
         params.delta_q_u_ac,
         uv_dc_coded,
-        quant.equal_ac_dc_q,
+        tq.equal_ac_dc_q,
         "delta_q_u_dc",
     )?;
     if params.diff_uv_delta {
@@ -146,7 +154,7 @@ fn check_quantization_encodable(
             params.delta_q_v_dc,
             params.delta_q_v_ac,
             uv_dc_coded,
-            quant.equal_ac_dc_q,
+            tq.equal_ac_dc_q,
             "delta_q_v_dc",
         )?;
     } else {
@@ -189,19 +197,23 @@ fn check_chroma_dc(
     }
 }
 
-/// Writes `setup_qm_params()` (AV2 v1.0.0 § 5.18.6.2,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-6-2`), the inverse of
-/// [`crate::headers::frame::parse_setup_qm_params`].
+/// Writes `setup_qm_params()` (AV2 v1.0.0 § 5.18.6.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-6-2`), the inverse of [`crate::headers::frame::parse_setup_qm_params`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_setup_qm_params(
     writer: &mut BitWriter,
     qm: &SetupQmParams,
-    quant: &CoreSeqQuantView,
+    seq: &SequenceHeader,
     segmentation_enabled: bool,
 ) -> WriteResult<()> {
-    check_setup_qm_encodable(qm, quant, segmentation_enabled)?;
+    let tq = seq
+        .transform_quant_entropy
+        .as_ref()
+        .ok_or(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.4.8-SEQUENCE-TQ-ENTROPY-CONFIG",
+        })?;
+    check_setup_qm_encodable(qm, seq, segmentation_enabled)?;
 
     writer.write_flag(qm.using_qmatrix)?;
     if !qm.using_qmatrix {
@@ -213,12 +225,12 @@ pub fn write_setup_qm_params(
     let qm_num = usize::from(qm.pic_qm_num_minus_1) + 1;
     for level in qm.levels.iter().take(qm_num) {
         writer.write_bits_u8(level.qm_y, 4)?;
-        if quant.num_planes > 1 {
+        if seq.num_planes() > 1 {
             let same_as_y = level.qm_u == level.qm_y && level.qm_v == level.qm_y;
             writer.write_flag(same_as_y)?;
             if !same_as_y {
                 writer.write_bits_u8(level.qm_u, 4)?;
-                if quant.separate_uv_delta_q {
+                if tq.separate_uv_delta_q {
                     writer.write_bits_u8(level.qm_v, 4)?;
                 }
             }
@@ -229,9 +241,15 @@ pub fn write_setup_qm_params(
 
 fn check_setup_qm_encodable(
     qm: &SetupQmParams,
-    quant: &CoreSeqQuantView,
+    seq: &SequenceHeader,
     segmentation_enabled: bool,
 ) -> WriteResult<()> {
+    let tq = seq
+        .transform_quant_entropy
+        .as_ref()
+        .ok_or(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.4.8-SEQUENCE-TQ-ENTROPY-CONFIG",
+        })?;
     if !qm.using_qmatrix {
         return ensure_hdr(
             qm.pic_qm_num_minus_1 == 0 && qm.levels.iter().all(|l| *l == QmSetLevels::default()),
@@ -252,13 +270,10 @@ fn check_setup_qm_encodable(
     for (i, level) in qm.levels.iter().enumerate() {
         if i < qm_num {
             check_qm_level_value(level.qm_y)?;
-            if quant.num_planes > 1 {
+            if seq.num_planes() > 1 {
                 check_qm_level_value(level.qm_u)?;
                 check_qm_level_value(level.qm_v)?;
-                ensure_hdr(
-                    quant.separate_uv_delta_q || level.qm_v == level.qm_u,
-                    "qm_v",
-                )?;
+                ensure_hdr(tq.separate_uv_delta_q || level.qm_v == level.qm_u, "qm_v")?;
             } else {
                 ensure_hdr(level.qm_u == 0 && level.qm_v == 0, "qm_monochrome")?;
             }
@@ -279,9 +294,7 @@ fn check_qm_level_value(value: u8) -> WriteResult<()> {
     Ok(())
 }
 
-/// Writes `delta_q_params()` (AV2 v1.0.0 § 5.18.7.8,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-8`), the inverse of
-/// [`crate::headers::frame::parse_delta_q_params`].
+/// Writes `delta_q_params()` (AV2 v1.0.0 § 5.18.7.8, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-8`), the inverse of [`crate::headers::frame::parse_delta_q_params`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -313,9 +326,7 @@ fn check_delta_q_params_encodable(dq: DeltaQParams, base_q_idx: u32) -> WriteRes
     Ok(())
 }
 
-/// Writes the § 5.18.2 per-segment lossless/QM derivation tail (AV2 v1.0.0 § 5.18.2,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`), the inverse of
-/// [`crate::headers::frame::parse_lossless_info`].
+/// Writes the § 5.18.2 per-segment lossless/QM derivation tail (AV2 v1.0.0 § 5.18.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`), the inverse of [`crate::headers::frame::parse_lossless_info`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -323,16 +334,22 @@ fn check_delta_q_params_encodable(dq: DeltaQParams, base_q_idx: u32) -> WriteRes
 pub fn write_lossless_info(
     writer: &mut BitWriter,
     info: &LosslessInfo,
-    quant: &CoreSeqQuantView,
+    seq: &SequenceHeader,
     quantization: &QuantizationParams,
     qm: &SetupQmParams,
     delta_q: &DeltaQParams,
     segmentation: &SegmentationParams,
     max_segments: u8,
 ) -> WriteResult<()> {
+    let tq = seq
+        .transform_quant_entropy
+        .as_ref()
+        .ok_or(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.4.8-SEQUENCE-TQ-ENTROPY-CONFIG",
+        })?;
     let derived = check_lossless_encodable(
         info,
-        quant,
+        seq,
         quantization,
         qm,
         *delta_q,
@@ -355,37 +372,42 @@ pub fn write_lossless_info(
         }
     }
 
-    if !derived.coded_lossless && quant.choose_tcq_per_frame {
+    if !derived.coded_lossless && tq.choose_tcq_per_frame {
         writer.write_flag(info.allow_tcq)?;
     }
-    if !derived.coded_lossless && quant.enable_parity_hiding && !info.allow_tcq {
+    if !derived.coded_lossless && tq.enable_parity_hiding && !info.allow_tcq {
         writer.write_flag(info.allow_parity_hiding)?;
     }
     Ok(())
 }
 
 struct DerivedLossless {
-    /// `min(max_segments, MAX_SEGMENTS)`: the spec loop bound.
     count: usize,
-    /// Re-derived `CodedLossless`.
     coded_lossless: bool,
-    /// Recovered `qm_index` per segment (meaningful only for non-lossless segments when
-    /// `using_qmatrix`; `0` otherwise).
     qm_indices: [u8; MAX_SEGMENTS],
 }
 
 fn check_lossless_encodable(
     info: &LosslessInfo,
-    quant: &CoreSeqQuantView,
+    seq: &SequenceHeader,
     quantization: &QuantizationParams,
     qm: &SetupQmParams,
     delta_q: DeltaQParams,
     segmentation: &SegmentationParams,
     max_segments: u8,
 ) -> WriteResult<DerivedLossless> {
-    check_setup_qm_encodable(qm, quant, segmentation.segmentation_enabled)?;
+    let tq = seq
+        .transform_quant_entropy
+        .as_ref()
+        .ok_or(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.4.8-SEQUENCE-TQ-ENTROPY-CONFIG",
+        })?;
+    check_setup_qm_encodable(qm, seq, segmentation.segmentation_enabled)?;
 
     let count = usize::from(max_segments).min(MAX_SEGMENTS);
+    let base_y_dc = i64::from(seq.base_y_dc_delta_q());
+    let base_uv_dc = i64::from(seq.base_uv_dc_delta_q());
+    let base_uv_ac = i64::from(seq.base_uv_ac_delta_q());
 
     let mut coded_lossless = true;
     let mut has_lossless_segment = false;
@@ -399,14 +421,14 @@ fn check_lossless_encodable(
         .take(count)
     {
         let qindex =
-            get_qindex_ignore_delta_q(quant, quantization.base_q_idx, segmentation, segment_id);
+            get_qindex_ignore_delta_q(seq, quantization.base_q_idx, segmentation, segment_id);
         let lossless = qindex == 0
             && !delta_q.delta_q_present
-            && i64::from(quantization.delta_q_y_dc) + i64::from(quant.base_y_dc_delta_q) <= 0
-            && i64::from(quantization.delta_q_u_dc) + i64::from(quant.base_uv_dc_delta_q) <= 0
-            && i64::from(quantization.delta_q_v_dc) + i64::from(quant.base_uv_dc_delta_q) <= 0
-            && i64::from(quantization.delta_q_u_ac) + i64::from(quant.base_uv_ac_delta_q) <= 0
-            && i64::from(quantization.delta_q_v_ac) + i64::from(quant.base_uv_ac_delta_q) <= 0;
+            && i64::from(quantization.delta_q_y_dc) + base_y_dc <= 0
+            && i64::from(quantization.delta_q_u_dc) + base_uv_dc <= 0
+            && i64::from(quantization.delta_q_v_dc) + base_uv_dc <= 0
+            && i64::from(quantization.delta_q_u_ac) + base_uv_ac <= 0
+            && i64::from(quantization.delta_q_v_ac) + base_uv_ac <= 0;
 
         ensure_hdr(stored_lossless == lossless, "lossless_array")?;
         if lossless {
@@ -440,13 +462,13 @@ fn check_lossless_encodable(
         "has_lossless_segment",
     )?;
 
-    if coded_lossless || !quant.choose_tcq_per_frame {
+    if coded_lossless || !tq.choose_tcq_per_frame {
         ensure_hdr(
-            info.allow_tcq == (!coded_lossless && quant.enable_tcq),
+            info.allow_tcq == (!coded_lossless && tq.enable_tcq),
             "allow_tcq",
         )?;
     }
-    let ph_coded = !coded_lossless && quant.enable_parity_hiding && !info.allow_tcq;
+    let ph_coded = !coded_lossless && tq.enable_parity_hiding && !info.allow_tcq;
     ensure_hdr(ph_coded || !info.allow_parity_hiding, "allow_parity_hiding")?;
 
     Ok(DerivedLossless {

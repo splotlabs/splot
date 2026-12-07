@@ -29,12 +29,7 @@ const OPS_COLOR_F8: u32 = 8;
 const OPS_XLAYER_MAP_LAYERS: u8 = 31;
 const OPS_MLAYER_MAP_LAYERS: u8 = 8;
 
-/// Writes an `operating_point_set_obu()` body (AV2 v1.0.0 § 5.10, § 5.11), the
-/// inverse of [`crate::headers::operating_point_set::parse_operating_point_set`].
-/// `obu_xlayer_id` is the OBU's `obu_xlayer_id` (it selects the global vs local
-/// branches and must equal `ops.xlayer_id`). The OBU header and the extensible OBU
-/// tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes
-/// the typed body only.
+/// Writes an `operating_point_set_obu()` body (AV2 v1.0.0 § 5.10, § 5.11), the inverse of [`crate::headers::operating_point_set::parse_operating_point_set`]. `obu_xlayer_id` is the OBU's `obu_xlayer_id` (it selects the global vs local branches and must equal `ops.xlayer_id`). The OBU header and the extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.

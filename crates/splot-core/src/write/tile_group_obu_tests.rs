@@ -16,8 +16,12 @@ mod obu_tests {
     use crate::types::ObuType;
 
 
-    fn base_seq() -> CoreSeqView {
-        CoreSeqView::new_minimal_intra(4096, 2304).expect("4096x2304 is a valid maximum")
+    fn base_seq() -> SequenceHeader {
+        let mut seq = SequenceHeader::minimal_intra(4096, 2304).expect("4096x2304 is a valid maximum");
+        let inter = seq.inter.as_mut().unwrap();
+        inter.order_hint_bits = 4;
+        inter.num_ref_frames = 8;
+        seq
     }
 
     use crate::write::frame_header_core::tests::clk_direct_reference_bits as clk_frame_header_bits;
@@ -29,7 +33,7 @@ mod obu_tests {
         reader: &mut BitReader<'_>,
         obu_type: ObuType,
         first_pic: bool,
-        seq: &CoreSeqView,
+        seq: &SequenceHeader,
     ) -> FrameHeaderCore {
         let prefix = parse_frame_header_prefix(reader, obu_type, Some(first_pic)).unwrap();
         let mut core = init_core_from_prefix(&prefix, obu_type, first_pic);
@@ -44,8 +48,8 @@ mod obu_tests {
         core
     }
 
-    /// Builds a valid single-tile `FrameHeaderCore` + `CoreSeqView` by parsing the CLK fixture.
-    fn valid_core() -> (FrameHeaderCore, CoreSeqView) {
+    /// Builds a valid single-tile `FrameHeaderCore` + `SequenceHeader` by parsing the CLK fixture.
+    fn valid_core() -> (FrameHeaderCore, SequenceHeader) {
         let seq = base_seq();
         let data = clk_frame_header_bits().into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));

@@ -12,8 +12,8 @@ pub(crate) use tile::{
 
 use splot_core::headers::frame::InterpolationFilter as FrameInterpolationFilter;
 use splot_core::headers::frame::{
-    CoreSeqQuantView, FrameHeaderCore, FrameType, GlobalMotionRef, GmType, RESTRICTED_ORDER_HINT,
-    TipFrameMode, TxMode, get_qindex,
+    FrameHeaderCore, FrameType, GlobalMotionRef, GmType, RESTRICTED_ORDER_HINT, TipFrameMode,
+    TxMode, get_qindex,
 };
 use splot_core::headers::sequence::{ChromaFormatIdc, DrlReorder, SequenceHeader};
 use splot_core::span::ByteOffset;
@@ -1214,11 +1214,10 @@ fn segment_block_qindex(
     else {
         return current_qindex;
     };
-    let Some(tq) = sequence.transform_quant_entropy.as_ref() else {
+    if sequence.transform_quant_entropy.is_none() {
         return current_qindex;
-    };
-    let quant = CoreSeqQuantView::from_sequence_configs(&sequence.general, tq);
-    get_qindex(&quant, current_qindex, seg, segment_id)
+    }
+    get_qindex(sequence, current_qindex, seg, segment_id)
 }
 
 /// AV2 § 6.4 `drl_reorder` mode this sequence signals.

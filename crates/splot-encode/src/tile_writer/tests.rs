@@ -6,7 +6,6 @@ use crate::headers::{
     build_encoder_sequence_header, build_key_frame_header, encode_key_frame_temporal_unit,
 };
 use crate::test_support::refs_for;
-use splot_core::headers::frame::CoreSeqView;
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use std::collections::HashSet;
 
@@ -702,7 +701,7 @@ fn encode_case(
         tools: case.tools,
     })
     .unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let core = build_key_frame_header(
         &view,
         case.base_q_idx,
@@ -889,7 +888,7 @@ fn superblock_sized_skipped_leaf_keeps_current_qindex() {
         tools: case.tools,
     })
     .unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let core = build_key_frame_header(
         &view,
         50,
@@ -1427,7 +1426,7 @@ fn rejects_unsupported_decisions() {
     })
     .unwrap();
     let core = build_key_frame_header(
-        &CoreSeqView::from_sequence(&seq).unwrap(),
+        &seq.clone(),
         50,
         0,
         &FrameFilterParams::default(),
@@ -1466,7 +1465,7 @@ fn headers(tools: EncoderToolFlags) -> (SequenceHeader, FrameHeaderCore) {
     })
     .unwrap();
     let core = build_key_frame_header(
-        &CoreSeqView::from_sequence(&seq).unwrap(),
+        &seq.clone(),
         50,
         0,
         &FrameFilterParams::default(),
@@ -1744,7 +1743,7 @@ fn cfl_chroma_of_a_128x128_leaf_reads_the_whole_luma() {
         tools: case.tools,
     })
     .unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let core = build_key_frame_header(
         &view,
         case.base_q_idx,

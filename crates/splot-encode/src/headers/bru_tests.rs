@@ -107,7 +107,7 @@ fn sequence_header_enable_bru_round_trips() {
 #[test]
 fn inter_header_bru_active_and_off_round_trip_across_ref_counts() {
     let seq = bru_sequence(256, 128, true, false);
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
 
     for (ref_count, bru_ref) in [(1usize, 0u32), (2, 0), (2, 1), (3, 2)] {
         let slots = RefSlots::with_count(256, 128, ref_count);
@@ -197,7 +197,7 @@ fn inter_header_bru_active_and_off_round_trip_across_ref_counts() {
 fn inter_header_bru_inactive_emits_early_return_and_trailing_bits_obu() {
     for film_grain in [false, true] {
         let seq = bru_sequence(128, 128, true, film_grain);
-        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        let view = seq.clone();
         let slots = RefSlots::with_count(128, 128, 2);
         let params = InterFrameParams {
             base_q_idx: 90,
@@ -243,9 +243,9 @@ fn inter_header_bru_inactive_emits_early_return_and_trailing_bits_obu() {
 #[test]
 fn inter_header_bru_rejects_invalid_combinations() {
     let seq_no_bru = bru_sequence(128, 128, false, false);
-    let view_no_bru = CoreSeqView::from_sequence(&seq_no_bru).unwrap();
+    let view_no_bru = seq_no_bru.clone();
     let seq_bru = bru_sequence(128, 128, true, false);
-    let view_bru = CoreSeqView::from_sequence(&seq_bru).unwrap();
+    let view_bru = seq_bru.clone();
     let slots = RefSlots::with_count(128, 128, 2);
 
     let base = InterFrameParams {

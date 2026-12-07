@@ -2,40 +2,18 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
+use crate::headers::sequence::MLayerDependencyMap;
 use crate::span::ByteOffset;
 
 use crate::test_bits::Bits;
 
-fn inter_seq() -> InterSeqView {
-    InterSeqView {
-        num_ref_frames: 8,
-        enable_short_refresh_frame_flags: false,
-        explicit_ref_frame_map: true,
-        enable_ref_frame_mvs: true,
-        enable_bru: false,
-        enable_tip: false,
-        enable_tip_output: false,
-        enable_tip_hole_fill: false,
-        enable_refinemv: false,
-        enable_tip_refinemv: false,
-        seq_max_drl_bits_minus_1: 0,
-        allow_frame_max_drl_bits: false,
-        seq_frame_motion_modes_present_flag: false,
-        seq_enabled_motion_modes: [false; MOTION_MODES],
-        enable_opfl_refine: 0,
-        max_mlayer_id: 0,
-        mlayer_dependency_map: MLayerDependencyMap::default_for(EmbeddedLayerId::from_bits(0)),
-        tlayer_dependency_map: TLayerDependencyMap::default_for(
-            TemporalLayerId::BASE,
-            EmbeddedLayerId::from_bits(0),
-        ),
-        seq_force_screen_content_tools: 0,
-        seq_force_integer_mv: 0,
-        allow_frame_max_bvp_drl_bits: false,
-        frame_width_bits: 12,
-        frame_height_bits: 12,
-        sb_size: SuperblockSize::Block128x128,
-    }
+fn inter_seq() -> SequenceHeader {
+    let mut seq = SequenceHeader::minimal_intra(4096, 2304).unwrap();
+    let inter = seq.inter.as_mut().unwrap();
+    inter.num_ref_frames = 8;
+    inter.explicit_ref_frame_map = true;
+    inter.enable_ref_frame_mvs = true;
+    seq
 }
 
 fn inter_ctx() -> InterFrameContext {
@@ -79,8 +57,8 @@ fn frame_max_drl_bits_round_trips_the_reference_quniform_code_for_all_defaults()
             let data = bits.into_bytes();
             let mut reader = BitReader::new(&data, ByteOffset::new(0));
             let mut seq = inter_seq();
-            seq.allow_frame_max_drl_bits = true;
-            seq.seq_max_drl_bits_minus_1 = seq_minus_1;
+            seq.inter.as_mut().unwrap().allow_frame_max_drl_bits = true;
+            seq.inter.as_mut().unwrap().seq_max_drl_bits_minus_1 = seq_minus_1;
             let mut control = InterControl::default();
             parse_inter_control_into(
                 &mut reader,
@@ -139,8 +117,11 @@ fn inter_mv_precision_paths_preserve_following_bit_alignment() {
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let mut seq = inter_seq();
         if force_integer_mv {
-            seq.seq_force_screen_content_tools = 1;
-            seq.seq_force_integer_mv = 1;
+            seq.screen_content
+                .as_mut()
+                .unwrap()
+                .seq_force_screen_content_tools = 1;
+            seq.screen_content.as_mut().unwrap().seq_force_integer_mv = 1;
         }
         let mut control = InterControl::default();
         parse_inter_control_into(
@@ -229,7 +210,7 @@ fn bridge_overwrite_uses_short_refresh_flag_syntax() {
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
-    seq.enable_short_refresh_frame_flags = true;
+    seq.inter.as_mut().unwrap().enable_short_refresh_frame_flags = true;
     let ctx = InterFrameContext {
         obu_type: ObuType::BridgeFrame,
         obu_mlayer_id: EmbeddedLayerId::BASE,
@@ -349,7 +330,7 @@ fn opfl_refine_auto_preserves_following_bit_alignment() {
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let mut seq = inter_seq();
-        seq.enable_opfl_refine = REFINE_AUTO;
+        seq.inter.as_mut().unwrap().enable_opfl_refine = REFINE_AUTO;
         let ctx = inter_ctx();
         let rs = FrameReferenceStateView::unknown();
         let mut control = InterControl::default();
@@ -375,7 +356,7 @@ fn inter_implicit_map_stops_unmodeled() {
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
-    seq.explicit_ref_frame_map = false;
+    seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
     let ctx = inter_ctx();
     let rs = FrameReferenceStateView::unknown();
     let mut control = InterControl::default();
@@ -405,7 +386,7 @@ fn inter_implicit_map_one_valid_slot_reaches_shared_tail() {
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
-    seq.explicit_ref_frame_map = false;
+    seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
     let mut ctx = inter_ctx();
     ctx.default_frame_size = Some(FrameSize::new(64, 64));
     let mut ref_valid = [false; NUM_REF_FRAMES];
@@ -444,7 +425,7 @@ fn inter_implicit_map_no_valid_slot_reaches_shared_tail_with_zero_refs() {
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
-    seq.explicit_ref_frame_map = false;
+    seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
     let ctx = inter_ctx();
     let ref_valid = [false; NUM_REF_FRAMES];
     let ref_oh = [0u32; NUM_REF_FRAMES];
@@ -470,7 +451,7 @@ fn inter_implicit_map_two_valid_slots_stops_unmodeled() {
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let mut seq = inter_seq();
-        seq.explicit_ref_frame_map = false;
+        seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
         let mut ctx = inter_ctx();
         ctx.order_hint = Some(order_hint);
         let mut ref_valid = [false; NUM_REF_FRAMES];
@@ -510,7 +491,7 @@ fn inter_implicit_map_two_valid_slots_with_base_q_idx_ranks_exact() {
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
-    seq.explicit_ref_frame_map = false;
+    seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
     let mut ctx = inter_ctx();
     ctx.order_hint = Some(10);
     let mut ref_valid = [false; NUM_REF_FRAMES];
@@ -549,7 +530,7 @@ fn inter_implicit_map_two_valid_slots_incomplete_ranking_inputs_stop_unmodeled()
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
-    seq.explicit_ref_frame_map = false;
+    seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
     let mut ctx = inter_ctx();
     ctx.order_hint = Some(10);
     let mut ref_valid = [false; NUM_REF_FRAMES];
@@ -577,7 +558,7 @@ fn inter_implicit_map_two_valid_slots_incomplete_ranking_inputs_stop_unmodeled()
 #[test]
 fn inter_implicit_map_allowed_frames_filters_disallowed_valid_slot() {
     let mut seq = inter_seq();
-    seq.explicit_ref_frame_map = false;
+    seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
     let ctx = inter_ctx();
     let mut ref_valid = [false; NUM_REF_FRAMES];
     ref_valid[0] = true;
@@ -598,7 +579,7 @@ fn inter_implicit_map_allowed_frames_filters_disallowed_valid_slot() {
 #[test]
 fn inter_implicit_map_appends_each_restricted_slot() {
     let mut seq = inter_seq();
-    seq.explicit_ref_frame_map = false;
+    seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
     let mut ctx = inter_ctx();
     ctx.order_hint = Some(4);
     let mut ref_valid = [false; NUM_REF_FRAMES];
@@ -622,7 +603,7 @@ fn inter_implicit_map_appends_each_restricted_slot() {
 #[test]
 fn inter_implicit_map_intersects_ras_and_allowed_frames_masks() {
     let mut seq = inter_seq();
-    seq.explicit_ref_frame_map = false;
+    seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
     let mut ctx = inter_ctx();
     ctx.ras_long_term_ref_mask = Some((1 << 1) | (1 << 2));
     let mut ref_valid = [false; NUM_REF_FRAMES];
@@ -656,7 +637,7 @@ fn inter_ref_idx_out_of_buffer_range_is_flagged() {
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
-    seq.num_ref_frames = 20;
+    seq.inter.as_mut().unwrap().num_ref_frames = 20;
     let ctx = inter_ctx();
     let rs = FrameReferenceStateView::unknown();
     let mut control = InterControl::default();
@@ -688,7 +669,7 @@ fn parse_ref_idx_with_num_ref_frames_6(idx: u32) -> InterControl {
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
-    seq.num_ref_frames = 6;
+    seq.inter.as_mut().unwrap().num_ref_frames = 6;
     let ctx = inter_ctx();
     let rs = FrameReferenceStateView::unknown();
     let mut control = InterControl::default();
@@ -839,7 +820,7 @@ fn bru_triple_reads_and_inactive_returns() {
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
-    seq.enable_bru = true;
+    seq.inter.as_mut().unwrap().enable_bru = true;
     let ctx = inter_ctx();
     let rs = FrameReferenceStateView::unknown();
     let mut control = InterControl::default();
@@ -877,8 +858,8 @@ fn tip_gate_stops_poisoned_on_tip_frame_mode() {
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let mut seq = inter_seq();
-        seq.enable_tip = true;
-        seq.enable_tip_output = tip_output_obu;
+        seq.inter.as_mut().unwrap().enable_tip = true;
+        seq.inter.as_mut().unwrap().enable_tip_output = tip_output_obu;
         let mut ctx = inter_ctx();
         if tip_output_obu {
             ctx.obu_type = ObuType::RegularTip;
@@ -925,10 +906,10 @@ fn tip_output_derives_opfl_refine_without_reads() {
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
-    seq.enable_tip = true;
-    seq.enable_tip_output = true;
-    seq.enable_tip_refinemv = true;
-    seq.enable_opfl_refine = REFINE_AUTO;
+    seq.inter.as_mut().unwrap().enable_tip = true;
+    seq.inter.as_mut().unwrap().enable_tip_output = true;
+    seq.inter.as_mut().unwrap().enable_tip_refinemv = true;
+    seq.inter.as_mut().unwrap().enable_opfl_refine = REFINE_AUTO;
     let mut ctx = inter_ctx();
     ctx.obu_type = ObuType::RegularTip;
     let rs = FrameReferenceStateView::unknown();
@@ -962,8 +943,8 @@ fn tip_output_retains_signed_global_mv_and_regular_filter() {
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
-    seq.enable_tip = true;
-    seq.enable_tip_output = true;
+    seq.inter.as_mut().unwrap().enable_tip = true;
+    seq.inter.as_mut().unwrap().enable_tip_output = true;
     let mut ctx = inter_ctx();
     ctx.obu_type = ObuType::RegularTip;
     let ref_valid = [true, true, false, false, false, false, false, false];
@@ -995,8 +976,8 @@ fn tip_output_eof_before_prediction_controls_is_error() {
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
-    seq.enable_tip = true;
-    seq.enable_tip_output = true;
+    seq.inter.as_mut().unwrap().enable_tip = true;
+    seq.inter.as_mut().unwrap().enable_tip_output = true;
     let mut ctx = inter_ctx();
     ctx.obu_type = ObuType::RegularTip;
     let ref_valid = [true, true, false, false, false, false, false, false];
@@ -1028,8 +1009,8 @@ fn non_output_tip_obu_consumes_coded_tip_mode() {
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
-    seq.enable_tip = true;
-    seq.enable_tip_output = false;
+    seq.inter.as_mut().unwrap().enable_tip = true;
+    seq.inter.as_mut().unwrap().enable_tip_output = false;
     let mut ctx = inter_ctx();
     ctx.obu_type = ObuType::RegularTip;
     let rs = FrameReferenceStateView::unknown();
@@ -1067,10 +1048,11 @@ fn tip_as_ref_retains_coded_and_inferred_weights() {
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let mut seq = inter_seq();
-        seq.enable_tip = true;
-        seq.enable_tip_hole_fill = true;
-        seq.enable_tip_refinemv = equal_weight;
-        seq.enable_opfl_refine = if equal_weight { REFINE_ALL as u8 } else { 0 };
+        seq.inter.as_mut().unwrap().enable_tip = true;
+        seq.inter.as_mut().unwrap().enable_tip_hole_fill = true;
+        seq.inter.as_mut().unwrap().enable_tip_refinemv = equal_weight;
+        seq.inter.as_mut().unwrap().enable_opfl_refine =
+            if equal_weight { REFINE_ALL as u8 } else { 0 };
         let mut ctx = inter_ctx();
         ctx.order_hint = Some(if equal_weight { 5 } else { 0 });
         let ref_valid = [true, true, false, false, false, false, false, false];
@@ -1390,9 +1372,10 @@ fn frame_header_core_inter_fixture_reaches_inter_header_complete() {
 #[test]
 fn implicit_ref_map_filters_slots_by_mlayer_dependency_map() {
     let mut seq = inter_seq();
-    seq.max_mlayer_id = 2;
-    seq.mlayer_dependency_map = MLayerDependencyMap::default_for(EmbeddedLayerId::from_bits(2));
-    seq.tlayer_dependency_map = crate::headers::sequence::TLayerDependencyMap::default_for(
+    seq.general.max_mlayer_id = EmbeddedLayerId::from_bits(2);
+    seq.general.mlayer_dependency_map =
+        MLayerDependencyMap::default_for(EmbeddedLayerId::from_bits(2));
+    seq.general.tlayer_dependency_map = crate::headers::sequence::TLayerDependencyMap::default_for(
         TemporalLayerId::BASE,
         EmbeddedLayerId::from_bits(2),
     );

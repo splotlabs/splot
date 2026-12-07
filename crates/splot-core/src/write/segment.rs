@@ -17,9 +17,7 @@ const MAXQ_BITS: i32 = 255 + 4 * 24;
 
 const SEGMENTATION_FEATURE_MAX: [i32; SEG_LVL_MAX] = [MAXQ_BITS, 0, 0];
 
-/// Writes `seg_info(numSegments)` (AV2 v1.0.0 § 5.4.9,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-9`), the exact inverse of
-/// [`crate::segment::parse_seg_info`].
+/// Writes `seg_info(numSegments)` (AV2 v1.0.0 § 5.4.9, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-9`), the exact inverse of [`crate::segment::parse_seg_info`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.

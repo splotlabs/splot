@@ -257,14 +257,8 @@ pub struct AtlasLabelSegmentInfo {
 
 /// Parses `atlas_segment_info_obu()` (AV2 v1.0.0 § 5.9).
 ///
-/// The full § 5.9 syntax is read; the parser never skips payload bits. The mode value
-/// and the per-mode segment / region counts are range-checked before any loop, so a
-/// malformed count cannot drive an unbounded parse.
-///
 /// # Errors
-/// Returns descriptor errors (`uvlc`), [`Error::InvalidAtlasSegment`] for an
-/// invalid mode, segment or region count, or duplicate input stream ID. Returns
-/// [`Error::UnexpectedEof`] if the payload ends mid-field.
+/// Returns descriptor errors (`uvlc`), [`Error::InvalidAtlasSegment`] for an invalid mode, segment or region count, or duplicate input stream ID. Returns [`Error::UnexpectedEof`] if the payload ends mid-field.
 pub fn parse_atlas_segment(reader: &mut BitReader<'_>) -> Result<AtlasSegment> {
     let mut noop = NoopObserver;
     let mut sr = SyntaxReader::new(reader, &mut noop);
@@ -274,8 +268,7 @@ pub fn parse_atlas_segment(reader: &mut BitReader<'_>) -> Result<AtlasSegment> {
 /// Parses an atlas payload and checks its mode against the OBU extended layer ID.
 ///
 /// # Errors
-/// Returns the errors from [`parse_atlas_segment`] or
-/// [`Error::InvalidAtlasSegment`] if a multistream mode uses local scope.
+/// Returns the errors from [`parse_atlas_segment`] or [`Error::InvalidAtlasSegment`] if a multistream mode uses local scope.
 pub fn parse_scoped_atlas_segment(
     reader: &mut BitReader<'_>,
     xlayer: ExtendedLayerId,
@@ -289,8 +282,7 @@ pub fn parse_scoped_atlas_segment(
 /// fields and bit spans to `observer`.
 ///
 /// # Errors
-/// Returns descriptor errors, [`Error::InvalidAtlasSegment`], or
-/// [`Error::UnexpectedEof`].
+/// Returns descriptor errors, [`Error::InvalidAtlasSegment`], or [`Error::UnexpectedEof`].
 pub fn parse_atlas_segment_observed(
     reader: &mut BitReader<'_>,
     observer: &mut dyn SyntaxObserver,

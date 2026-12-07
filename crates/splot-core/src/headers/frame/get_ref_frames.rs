@@ -19,9 +19,7 @@ pub(crate) const NUM_REF_FRAMES: usize = 16;
 /// of reference frames that can be used by a frame, bounding `ActiveNumRefFrames`.
 pub(crate) const REFS_PER_FRAME: u32 = 7;
 
-/// `RESTRICTED_OH` (AV2 v1.0.0 § 3): the sentinel order hint marking a restricted reference
-/// frame. § 7.7 excludes a slot whose `RefOrderHint` equals this from the scored set, then
-/// (when `checkRes && !IsBridge`) appends any remaining restricted slots at the end.
+/// `RESTRICTED_OH` (AV2 v1.0.0 § 3): the sentinel order hint marking a restricted reference frame. § 7.7 excludes a slot whose `RefOrderHint` equals this from the scored set, then (when `checkRes && !IsBridge`) appends any remaining restricted slots at the end.
 pub const RESTRICTED_OH: i32 = -1;
 
 /// [`RESTRICTED_OH`] as stored in the unsigned `RefOrderHint` and `OrderHints`
@@ -36,17 +34,8 @@ const DIST_WEIGHT_BITS: u32 = 6;
 /// `Dist_Score_Lookup` (§ 7.7).
 const DECAY_DIST_CAP: i32 = 6;
 
-/// `Dist_Score_Lookup[ DECAY_DIST_CAP + 1 ]` (AV2 v1.0.0 § 7.7,
-/// `docs/spec/av2/1.0.0/07-decoding-process.md#s-7-7`): the decay score table indexed by
-/// `Min(tDist, DECAY_DIST_CAP)` in the `maxDisp <= OrderHint` scoring arm.
 const DIST_SCORE_LOOKUP: [i32; (DECAY_DIST_CAP as usize) + 1] = [0, 64, 96, 112, 120, 124, 126];
 
-/// One reference-frame buffer slot's saved state, as § 7.7 reads it (AV2 v1.0.0 § 7.23 sets
-/// each field on the reference-frame update; § 7.7 consumes them).
-///
-/// Every field is named for the spec variable it mirrors. `order_hint` carries `RefOrderHint`
-/// as a signed value so the `RESTRICTED_OH` (`-1`) sentinel is representable distinctly from a
-/// real order hint of `0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RefSlot {
     /// `RefValid[ i ]` (§ 7.23): whether the slot holds a usable reference frame.
@@ -71,10 +60,6 @@ pub(crate) struct RefSlot {
     pub height: u32,
 }
 
-/// The per-frame and per-slot inputs to `get_ref_frames()` (AV2 v1.0.0 § 7.7).
-///
-/// The caller fills `slots[0..num_ref_frames]`; entries at or beyond `num_ref_frames` are
-/// ignored (the § 7.7 loops run `i = 0 .. NumRefFrames - 1`).
 #[derive(Debug, Clone)]
 pub(crate) struct GetRefFramesInput<'a> {
     /// `NumRefFrames` (§ 5.4.6): the active reference-slot count; bounds the § 7.7 loops.
@@ -89,9 +74,7 @@ pub(crate) struct GetRefFramesInput<'a> {
     /// `obu_tlayer_id` (§ 5.2.2): the current frame's temporal-layer id, used in the
     /// dependency-map gate.
     pub obu_tlayer_id: u8,
-    /// `AllowedFrames` (§ 5.18.2 :4539): the bitmask of slots eligible for selection (`-1`
-    /// when every slot is allowed). Modeled as a signed value so the spec's `-1` all-ones
-    /// default is representable; only the low `NUM_REF_FRAMES` bits are tested.
+    /// `AllowedFrames` (§ 5.18.2 :4539): the bitmask of slots eligible for selection (`-1` when every slot is allowed). Modeled as a signed value so the spec's `-1` all-ones default is representable; only the low `NUM_REF_FRAMES` bits are tested.
     pub allowed_frames: i32,
     /// `IsBridge` (§ 5.18.2): a bridge frame restricts the distinct-reference loop to its
     /// `bridge_frame_ref_idx` slot and skips the trailing restricted-frame append.
@@ -130,18 +113,7 @@ impl GetRefFramesInput<'_> {
     }
 }
 
-/// A stack-resident list of at most `REFS_PER_FRAME` `u32` values, replacing the
-/// per-inter-frame `Vec<u32>` that backed the reference map. It holds both
-/// `ref_frame_idx[0..NumTotalRefs]` (slot indices, § 7.7) and the parallel
-/// `OrderHints[0..NumTotalRefs]` (§ 5.18.2 mirror :4711); each is indexed `0..NumTotalRefs`.
-/// `NumTotalRefs <= ActiveNumRefFrames <= REFS_PER_FRAME` always (the explicit path reads
-/// `num_total_refs` as `f(3)`, `<= 7`; the implicit § 7.7 path caps at `ActiveNumRefFrames`),
-/// so the fixed backing never overflows.
-///
-/// Derefs to `[u32]`, so every read (`len`, `get`, `first`, iteration, slicing) matches the
-/// former `Vec<u32>` surface. `push` and its [`FromIterator`] stop silently at capacity;
-/// callers are bounded by construction, so the cap is a total-function guard, not a
-/// truncation path.
+/// A stack-resident list of at most `REFS_PER_FRAME` `u32` values, replacing the per-inter-frame `Vec<u32>` that backed the reference map. It holds both `ref_frame_idx[0..NumTotalRefs]` (slot indices, § 7.7) and the parallel `OrderHints[0..NumTotalRefs]` (§ 5.18.2 mirror :4711); each is indexed `0..NumTotalRefs`. `NumTotalRefs <= ActiveNumRefFrames <= REFS_PER_FRAME` always (the explicit path reads `num_total_refs` as `f(3)`, `<= 7`; the implicit § 7.7 path caps at `ActiveNumRefFrames`), so the fixed backing never overflows.
 #[derive(Clone, Default)]
 pub struct RefIdxBuf {
     entries: [u32; REFS_PER_FRAME as usize],
@@ -241,9 +213,7 @@ struct Ranked {
     layer: u8,
 }
 
-/// `get_relative_dist( a, b )` (AV2 v1.0.0 § 5.18.3.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-3-1`): the signed distance between two
-/// order hints, with the `RESTRICTED_OH` sentinel arms.
+/// `get_relative_dist( a, b )` (AV2 v1.0.0 § 5.18.3.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-3-1`): the signed distance between two order hints, with the `RESTRICTED_OH` sentinel arms.
 #[inline]
 pub fn get_relative_dist(a: i32, b: i32) -> i32 {
     if a == RESTRICTED_OH && b == RESTRICTED_OH {
@@ -334,9 +304,6 @@ fn first_slot_with_ref(slots: &[RefSlot], i: usize) -> bool {
             .any(|slot| slot.valid && slot.counter == slots[i].counter)
 }
 
-/// `valid_ref_frame_size( checkRes, slot )` (AV2 v1.0.0 § 7.7): the resolution-compatibility
-/// gate. When `checkRes` is false this is always `true`; otherwise the current frame must be
-/// within the spec's scale window of the reference's stored size.
 fn valid_ref_frame_size(check_res: bool, frame_w: u32, frame_h: u32, slot: &RefSlot) -> bool {
     if !check_res {
         return true;
@@ -347,17 +314,6 @@ fn valid_ref_frame_size(check_res: bool, frame_w: u32, frame_h: u32, slot: &RefS
         && frame_h <= slot.height.saturating_mul(16)
 }
 
-/// `get_ref_frames( checkRes )` (AV2 v1.0.0 § 7.7,
-/// `docs/spec/av2/1.0.0/07-decoding-process.md#s-7-7`).
-///
-/// Derives `NumTotalRefs` and `ref_frame_idx[]` from the saved reference-frame state. The
-/// implementation is total and panic-free: every index is bounded by `NUM_REF_FRAMES`, every
-/// arithmetic step uses widened integer types, and the result is the ranked slot list the
-/// inter header would otherwise need bits to encode.
-///
-/// `check_res` is the § 7.7 `checkRes` input: the first inter-header call (mirror :4607)
-/// passes `false` (resolution unknown — `frame_size()` runs after), the second (mirror :4647)
-/// passes `true` once `FrameWidth` / `FrameHeight` are resolved.
 pub(crate) fn get_ref_frames(input: &GetRefFramesInput<'_>, check_res: bool) -> GetRefFrames {
     let num_ref_frames = (input.num_ref_frames as usize).min(NUM_REF_FRAMES);
     let active_num_ref_frames = REFS_PER_FRAME.min(input.num_ref_frames);
@@ -552,19 +508,6 @@ mod tests {
         }
     }
 
-    /// AV2 § 7.7 worked example — the minimal `syn-key-inter-64x64` inter frame.
-    ///
-    /// After the CLK key frame (`refresh_frame_flags == 255`, § 7.23 :14132 `first` rule),
-    /// only slot 0 is `RefValid` (slots 1..15 take `(KEY) ? first(0) : 1 == 0`). The key
-    /// stored `RefOrderHint[0] == 0`, `RefBaseQIdx[0] == 70` (the fixture's `base_q_idx`),
-    /// `RefFrameWidth/Height[0] == 64`. The inter frame has `OrderHint == 1`, single spatial
-    /// layer (`obu_mlayer_id == obu_tlayer_id == 0`), `AllowedFrames == -1`.
-    ///
-    /// EXPECTED (derived by hand from § 7.7): `first_slot_with_ref(0) == 1` (only valid
-    /// slot), all others `0` (`!RefValid`). One distinct reference → `mapOrderHint[0] = 0`,
-    /// scored once → `NRanked == 1`. `ActiveNumRefFrames == Min(7, 8) == 7`, so
-    /// `NumTotalRefs == Min(1, 7) == 1`, `ref_frame_idx == [0]`. checkRes is irrelevant here
-    /// (no restricted frame; `valid_ref_frame_size` holds: `2*64 >= 64`, `64 <= 16*64`).
     #[test]
     fn minimal_single_valid_slot_after_key_yields_one_ref() {
         let mut input = base_input();
@@ -598,12 +541,6 @@ mod tests {
         assert!(res.ref_frame_idx.is_empty());
     }
 
-    /// AV2 § 7.7 `first_slot_with_ref` — two valid slots that store the same decoded frame
-    /// (equal `RefCounter`) collapse to one distinct reference (the lowest-indexed slot).
-    ///
-    /// Slots 0 and 3 both valid with `RefCounter == 5`; slot 3 is suppressed because slot 0
-    /// (valid, same counter) precedes it. Only slot 0 is scored → `NumTotalRefs == 1`,
-    /// `ref_frame_idx == [0]`.
     #[test]
     fn equal_ref_counter_collapses_to_first_slot() {
         let mut input = base_input();
@@ -625,16 +562,6 @@ mod tests {
         assert_eq!(res.ref_frame_idx, vec![0]);
     }
 
-    /// AV2 § 7.7 scoring + `bubble_sort_ref_scores` — two distinct references rank by score.
-    ///
-    /// Worked by hand with `OrderHint == 10`, both refs in the past (`maxDisp <= OrderHint`,
-    /// the `Dist_Score_Lookup` arm), identical dims `64x64` (`refRatio == FloorLog2(4096) ==
-    /// 12`, `score -= 12 << 5 == 384` for both), single layer (`tDist == Abs(dispDiff)`):
-    ///   slot 0: d = 8, dispDiff = get_relative_dist(10, 8) = 2, tDist = 2,
-    ///           score = Dist_Score_Lookup[2] + 0 + q(40) - 384 = 96 + 40 - 384 = -248.
-    ///   slot 1: d = 5, dispDiff = 5, tDist = 5,
-    ///           score = Dist_Score_Lookup[5] + 0 + q(40) - 384 = 124 + 40 - 384 = -220.
-    /// Ascending sort → slot 0 (-248) before slot 1 (-220): ref_frame_idx == [0, 1].
     #[test]
     fn two_distinct_refs_rank_by_score() {
         let mut input = base_input();
@@ -664,12 +591,6 @@ mod tests {
         assert_eq!(res.ref_frame_idx, vec![0, 1]);
     }
 
-    /// AV2 § 7.7 — `ActiveNumRefFrames == Min(REFS_PER_FRAME, NumRefFrames)` caps the result.
-    ///
-    /// Eight distinct valid references (NumRefFrames == 8) but `ActiveNumRefFrames == Min(7,
-    /// 8) == 7`, so `NumTotalRefs == 7` and only seven slots are kept. (None is dropped by
-    /// `get_unmapped_ref`: `NRanked == 8 > 7` triggers the drop, marking one score
-    /// `0x7fffffff`, which the sort pushes to the end and the `Min(8, 7)` cut removes.)
     #[test]
     fn active_num_ref_frames_caps_the_result() {
         let mut input = base_input();
@@ -728,14 +649,6 @@ mod tests {
         assert_eq!(res1.ref_frame_idx, vec![0, 1]);
     }
 
-    /// AV2 § 7.7 `valid_ref_frame_size` — on the `checkRes == 1` call a reference whose
-    /// stored size is outside the current frame's scale window is dropped from the scored set.
-    ///
-    /// A 1280x720 frame against a 64x64 reference: `FrameWidth(1280) <= 16 * 64 == 1024` is
-    /// FALSE, so `valid_ref_frame_size` returns 0 and the ref's `mapOrderHint` stays `-1`. On
-    /// `checkRes == 0` (size unknown) the same ref is admitted. This is the gate that, for a
-    /// resolution-incompatible reference, makes the second `get_ref_frames()` call yield fewer
-    /// references than the first.
     #[test]
     fn check_res_drops_resolution_incompatible_reference() {
         let mut input = base_input();

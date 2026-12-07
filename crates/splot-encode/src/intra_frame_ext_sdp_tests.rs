@@ -130,7 +130,7 @@ fn the_facade_codes_region_type_where_the_decoder_reads_it() {
         crate::gop::frame_tools((&coder.preset, PresetContext::default()), &coder.tiles, 90);
     let core = plan
         .header(
-            &coder.view,
+            &coder.sequence,
             &coder.references,
             90,
             &FrameFilterParams::default(),

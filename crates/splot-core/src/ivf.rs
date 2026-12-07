@@ -115,10 +115,6 @@ pub enum IvfFrameRead<'a> {
 }
 
 /// Stateful cursor over IVF frame records after a parsed header.
-///
-/// This exposes the single-sourced IVF frame parser one record at a time,
-/// allowing higher-level crates to apply their own limits between frame records
-/// without copying container parsing logic.
 #[derive(Debug, Clone)]
 pub struct IvfFrameCursor<'a> {
     input: &'a [u8],
@@ -148,8 +144,7 @@ impl<'a> IvfFrameCursor<'a> {
     /// Parses the next IVF frame record, warning, or end marker.
     ///
     /// # Errors
-    /// Returns the first structural IVF frame-header or frame-payload error. The
-    /// cursor is not advanced on error.
+    /// Returns the first structural IVF frame-header or frame-payload error.
     pub fn next_frame_record(&mut self) -> Result<IvfFrameRead<'a>, IvfError> {
         if !self.has_remaining() {
             self.finished = true;
@@ -344,8 +339,7 @@ pub fn is_ivf(input: &[u8]) -> bool {
 /// Parses a complete IVF header.
 ///
 /// # Errors
-/// Returns [`IvfError`] for a truncated header, invalid signature, or header length
-/// smaller than the 32-byte baseline. The parser never panics on malformed input.
+/// Returns [`IvfError`] for a truncated header, invalid signature, or header length smaller than the 32-byte baseline. The parser never panics on malformed input.
 pub fn parse_ivf_header(input: &[u8]) -> Result<IvfHeader, IvfError> {
     let wire = input
         .first_chunk::<IVF_HEADER_SIZE_BYTES>()
@@ -442,8 +436,7 @@ pub fn parse_ivf_partial(input: &[u8]) -> PartialIvfParse<'_> {
 /// Writes a baseline 32-byte IVF header.
 ///
 /// # Errors
-/// Returns any I/O error from `writer`, or [`io::ErrorKind::InvalidInput`] if the
-/// supplied header length is smaller than 32 bytes.
+/// Returns any I/O error from `writer`, or [`io::ErrorKind::InvalidInput`] if the supplied header length is smaller than 32 bytes.
 pub fn write_ivf_header<W: io::Write + ?Sized>(
     writer: &mut W,
     header: &IvfHeader,
@@ -483,8 +476,7 @@ pub fn write_ivf_header<W: io::Write + ?Sized>(
 /// Writes one IVF frame record and payload.
 ///
 /// # Errors
-/// Returns any I/O error from `writer`, or [`io::ErrorKind::InvalidInput`] if the
-/// payload is larger than the IVF 32-bit frame-size field can represent.
+/// Returns any I/O error from `writer`, or [`io::ErrorKind::InvalidInput`] if the payload is larger than the IVF 32-bit frame-size field can represent.
 pub fn write_ivf_frame<W: io::Write + ?Sized>(
     writer: &mut W,
     pts: u64,

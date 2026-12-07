@@ -169,7 +169,7 @@ pub(crate) fn emit_bridges_for_frame(
             },
         };
         let header =
-            build_bridge_frame_header(&coder.view, &coder.references.header_view(), &params)
+            build_bridge_frame_header(&coder.sequence, &coder.references.header_view(), &params)
                 .map_err(coding("bridge frame header"))?;
         if out.is_empty() && plan.opens_temporal_unit {
             let td =

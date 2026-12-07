@@ -8,9 +8,10 @@
 
 use crate::headers::frame::FrameTailInput;
 use crate::headers::frame::{
-    CoreSeqView, FrameHeaderCore, FrameHeaderParseStatus, FrameType, GdfGeometry, LrGeometry,
-    MfhFrameView, ceil_log2,
+    FrameHeaderCore, FrameHeaderParseStatus, FrameType, GdfGeometry, LrGeometry, ceil_log2,
 };
+use crate::headers::sequence::SequenceHeader;
+use crate::hls::MultiFrameHeaderRecord;
 use crate::types::ObuType;
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
@@ -75,12 +76,19 @@ enum RefreshFlagsArm {
 }
 
 fn refresh_flags_arm(
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     obu_type: ObuType,
     frame_type: FrameType,
     refresh_frame_flags: u32,
 ) -> WriteResult<RefreshFlagsArm> {
-    let bits = ceil_log2(seq.num_ref_frames);
+    let inter = seq
+        .inter
+        .as_ref()
+        .ok_or(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.4.6-SEQUENCE-INTER-CONFIG",
+        })?;
+    let num_ref_frames = u32::from(inter.num_ref_frames);
+    let bits = ceil_log2(num_ref_frames);
     let single_bit_index = |flags: u32| -> Option<u32> {
         if flags == 0 || !flags.is_power_of_two() {
             return None;
@@ -94,22 +102,22 @@ fn refresh_flags_arm(
     };
 
     if frame_type == FrameType::Key {
-        if obu_type == ObuType::ClosedLoopKey && seq.max_mlayer_id == 0 {
-            if refresh_frame_flags != all_frames_mask(seq.num_ref_frames) {
+        if obu_type == ObuType::ClosedLoopKey && seq.general.max_mlayer_id.get() == 0 {
+            if refresh_frame_flags != all_frames_mask(num_ref_frames) {
                 return reject("refresh_frame_flags");
             }
             Ok(RefreshFlagsArm::InferredAllFrames)
-        } else if seq.enable_short_refresh_frame_flags {
+        } else if inter.enable_short_refresh_frame_flags {
             match single_bit_index(refresh_frame_flags) {
                 Some(frame_to_refresh) => Ok(RefreshFlagsArm::ShortKey { frame_to_refresh }),
                 None => reject("refresh_frame_flags"),
             }
-        } else if fits_in_f(refresh_frame_flags, seq.num_ref_frames) {
+        } else if fits_in_f(refresh_frame_flags, num_ref_frames) {
             Ok(RefreshFlagsArm::Direct)
         } else {
             reject("refresh_frame_flags")
         }
-    } else if seq.enable_short_refresh_frame_flags {
+    } else if inter.enable_short_refresh_frame_flags {
         if refresh_frame_flags == 0 {
             Ok(RefreshFlagsArm::ShortIntraOnly {
                 has_flags: false,
@@ -124,7 +132,7 @@ fn refresh_flags_arm(
                 None => reject("refresh_frame_flags"),
             }
         }
-    } else if fits_in_f(refresh_frame_flags, seq.num_ref_frames) {
+    } else if fits_in_f(refresh_frame_flags, num_ref_frames) {
         Ok(RefreshFlagsArm::Direct)
     } else {
         reject("refresh_frame_flags")
@@ -133,11 +141,19 @@ fn refresh_flags_arm(
 
 fn write_refresh_frame_flags(
     writer: &mut BitWriter,
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
     arm: RefreshFlagsArm,
     refresh_frame_flags: u32,
 ) -> WriteResult<()> {
-    let bits = ceil_log2(seq.num_ref_frames);
+    let num_ref_frames = u32::from(
+        seq.inter
+            .as_ref()
+            .ok_or(WriteError::UnwritableSequenceHeader {
+                feature: "AV2-5.4.6-SEQUENCE-INTER-CONFIG",
+            })?
+            .num_ref_frames,
+    );
+    let bits = ceil_log2(num_ref_frames);
     match arm {
         RefreshFlagsArm::InferredAllFrames => Ok(()),
         RefreshFlagsArm::ShortKey { frame_to_refresh } => writer.write_bits(frame_to_refresh, bits),
@@ -151,7 +167,7 @@ fn write_refresh_frame_flags(
             }
             Ok(())
         }
-        RefreshFlagsArm::Direct => writer.write_bits(refresh_frame_flags, seq.num_ref_frames),
+        RefreshFlagsArm::Direct => writer.write_bits(refresh_frame_flags, num_ref_frames),
     }
 }
 
@@ -170,10 +186,22 @@ struct IntraGlue {
 
 fn check_frame_header_core_encodable(
     core: &FrameHeaderCore,
-    seq: &CoreSeqView,
-    mfh: Option<&MfhFrameView>,
+    seq: &SequenceHeader,
+    mfh: Option<&MultiFrameHeaderRecord>,
     first_picture_in_tu: bool,
 ) -> WriteResult<IntraGlue> {
+    if !seq.is_core_ready() {
+        return Err(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.18.2-FRAME-HEADER-INFO",
+        });
+    }
+    let inter = seq
+        .inter
+        .as_ref()
+        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?;
+    let num_ref_frames = u32::from(inter.num_ref_frames);
+    let order_hint_bits = u32::from(inter.order_hint_bits);
+    let long_term_frame_id_bits = u32::from(inter.long_term_frame_id_bits);
     ensure(
         core.status == FrameHeaderParseStatus::IntraHeaderComplete,
         "status",
@@ -192,7 +220,7 @@ fn check_frame_header_core_encodable(
         matches!(frame_type, FrameType::Key | FrameType::IntraOnly),
         "frame_type",
     )?;
-    let (obu_type, single_picture) = (core.obu_type, seq.single_picture_header_flag);
+    let (obu_type, single_picture) = (core.obu_type, seq.general.single_picture_header_flag);
     ensure(
         single_picture || (!obu_type.is_sef() && !obu_type.is_tip_frame()),
         "frame_type",
@@ -262,17 +290,15 @@ fn check_frame_header_core_encodable(
             "immediate_output_frame",
         ),
         (
-            !(immediate_output_frame || seq.monotonic_output_order_flag) || !implicit_output_frame,
+            !(immediate_output_frame || seq.general.monotonic_output_order_flag)
+                || !implicit_output_frame,
             "implicit_output_frame",
         ),
         (
             !single_picture || !frame_size_override_flag,
             "frame_size_override_flag",
         ),
-        (
-            fits_in_f(order_hint_lsb, seq.order_hint_bits),
-            "order_hint_lsb",
-        ),
+        (fits_in_f(order_hint_lsb, order_hint_bits), "order_hint_lsb"),
         (
             core.allow_intrabc == core.intrabc.as_ref().map(|i| i.allow_intrabc),
             "allow_intrabc",
@@ -297,7 +323,7 @@ fn check_frame_header_core_encodable(
         )?;
         let plus_1_u32 = require(u32::try_from(plus_1).ok(), "long_term_id")?;
         ensure(
-            fits_in_f(plus_1_u32, seq.long_term_frame_id_bits),
+            fits_in_f(plus_1_u32, long_term_frame_id_bits),
             "long_term_id",
         )?;
     } else {
@@ -305,14 +331,14 @@ fn check_frame_header_core_encodable(
     }
     let ref_lt_coded = !single_picture
         && (obu_type == ObuType::RasFrame || obu_type == ObuType::OpenLoopKey)
-        && seq.long_term_frame_id_bits != 0;
+        && long_term_frame_id_bits != 0;
     if ref_lt_coded {
         let len = u32::try_from(core.ref_long_term_ids.len()).unwrap_or(u32::MAX);
         ensure(fits_in_f(len, 3), "ref_long_term_ids")?;
         ensure(
             core.ref_long_term_ids
                 .iter()
-                .all(|&id| fits_in_f(id, seq.long_term_frame_id_bits)),
+                .all(|&id| fits_in_f(id, long_term_frame_id_bits)),
             "ref_long_term_ids",
         )?;
     } else {
@@ -320,12 +346,10 @@ fn check_frame_header_core_encodable(
     }
 
     let derived_forbidden = ref_lt_coded
-        && seq.long_term_frame_id_bits < u32::BITS
-        && core.ref_long_term_ids.contains(
-            &1u32
-                .wrapping_shl(seq.long_term_frame_id_bits)
-                .wrapping_sub(1),
-        );
+        && long_term_frame_id_bits < u32::BITS
+        && core
+            .ref_long_term_ids
+            .contains(&1u32.wrapping_shl(long_term_frame_id_bits).wrapping_sub(1));
     ensure(
         core.forbidden_ref_long_term_id == derived_forbidden,
         "forbidden_ref_long_term_id",
@@ -334,7 +358,7 @@ fn check_frame_header_core_encodable(
     if core.is_bridge {
         let idx = require(core.bridge_frame_ref_idx, "bridge_frame_ref_idx")?;
         ensure(
-            fits_in_f(idx, ceil_log2(seq.num_ref_frames)),
+            fits_in_f(idx, ceil_log2(num_ref_frames)),
             "bridge_frame_ref_idx",
         )?;
     } else {
@@ -356,18 +380,15 @@ fn check_frame_header_core_encodable(
     })
 }
 
-/// Writes the whole intra `frame_header_info()` (AV2 v1.0.0 § 5.18.2,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`), the exact inverse of
-/// [`parse_frame_header_core`](crate::headers::frame::parse_frame_header_core) on the
-/// [`FrameHeaderParseStatus::IntraHeaderComplete`] path.
+/// Writes the whole intra `frame_header_info()` (AV2 v1.0.0 § 5.18.2).
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_frame_header_core(
     writer: &mut BitWriter,
     core: &FrameHeaderCore,
-    seq: &CoreSeqView,
-    mfh: Option<&MfhFrameView>,
+    seq: &SequenceHeader,
+    mfh: Option<&MultiFrameHeaderRecord>,
     first_picture_in_tu: bool,
 ) -> WriteResult<()> {
     let glue = check_frame_header_core_encodable(core, seq, mfh, first_picture_in_tu)?;
@@ -380,10 +401,29 @@ pub fn write_frame_header_core(
 fn write_intra_header_into(
     scratch: &mut BitWriter,
     core: &FrameHeaderCore,
-    seq: &CoreSeqView,
-    mfh: Option<&MfhFrameView>,
+    seq: &SequenceHeader,
+    mfh: Option<&MultiFrameHeaderRecord>,
     glue: &IntraGlue,
 ) -> WriteResult<()> {
+    let inter = seq
+        .inter
+        .as_ref()
+        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?;
+    let scc = seq
+        .screen_content
+        .as_ref()
+        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?;
+    let seg = seq
+        .segment
+        .as_ref()
+        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?;
+    let filter = seq
+        .filter
+        .as_ref()
+        .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?;
+    let num_ref_frames = u32::from(inter.num_ref_frames);
+    let long_term_frame_id_bits = u32::from(inter.long_term_frame_id_bits);
+    let order_hint_bits = u32::from(inter.order_hint_bits);
     let obu_type = core.obu_type;
 
     let prefix = reconstruct_prefix(core)?;
@@ -395,7 +435,7 @@ fn write_intra_header_into(
             .ok_or(WriteError::NonCanonicalFrameHeader {
                 what: "bridge_frame_ref_idx",
             })?;
-        scratch.write_bits(idx, ceil_log2(seq.num_ref_frames))?;
+        scratch.write_bits(idx, ceil_log2(num_ref_frames))?;
     }
 
     if !glue.single_picture {
@@ -405,7 +445,7 @@ fn write_intra_header_into(
             if obu_type == ObuType::Switch || obu_type == ObuType::RasFrame {
                 return reject("frame_type");
             }
-            scratch.write_bit(0)?; // frame_is_inter == 0 -> INTRA_ONLY_FRAME
+            scratch.write_bit(0)?;
         }
 
         if glue.frame_type == FrameType::Key {
@@ -419,10 +459,10 @@ fn write_intra_header_into(
                     what: "long_term_id",
                 }
             })?;
-            scratch.write_bits(plus_1, seq.long_term_frame_id_bits)?;
+            scratch.write_bits(plus_1, long_term_frame_id_bits)?;
         }
         let ref_lt_coded = (obu_type == ObuType::RasFrame || obu_type == ObuType::OpenLoopKey)
-            && seq.long_term_frame_id_bits != 0;
+            && long_term_frame_id_bits != 0;
         if ref_lt_coded {
             let num = require(
                 u32::try_from(core.ref_long_term_ids.len()).ok(),
@@ -430,14 +470,14 @@ fn write_intra_header_into(
             )?;
             scratch.write_bits(num, 3)?;
             for &id in &core.ref_long_term_ids {
-                scratch.write_bits(id, seq.long_term_frame_id_bits)?;
+                scratch.write_bits(id, long_term_frame_id_bits)?;
             }
         }
 
         if obu_type != ObuType::OpenLoopKey {
             scratch.write_flag(glue.immediate_output_frame)?;
         }
-        if !(glue.immediate_output_frame || seq.monotonic_output_order_flag) {
+        if !(glue.immediate_output_frame || seq.general.monotonic_output_order_flag) {
             scratch.write_flag(glue.implicit_output_frame)?;
         }
     }
@@ -445,21 +485,24 @@ fn write_intra_header_into(
     if !glue.single_picture {
         scratch.write_flag(glue.frame_size_override_flag)?;
     }
-    scratch.write_bits(glue.order_hint_lsb, seq.order_hint_bits)?;
+    scratch.write_bits(glue.order_hint_lsb, order_hint_bits)?;
     write_refresh_frame_flags(scratch, seq, glue.refresh_arm, glue.refresh_frame_flags)?;
 
     let default_dims = if core.cur_mfh_id.is_zero() {
-        Some((seq.max_frame_width, seq.max_frame_height))
+        Some((
+            seq.general.max_frame_width.get(),
+            seq.general.max_frame_height.get(),
+        ))
     } else {
-        mfh.map(|view| view.default_dims)
+        mfh.map(|record| record.default_dims(seq))
     };
     let frame_size = require(core.frame_size, "frame_size")?;
     write_frame_size(
         scratch,
         &frame_size,
         glue.frame_size_override_flag,
-        seq.frame_width_bits,
-        seq.frame_height_bits,
+        u32::from(seq.general.frame_width_bits.get()),
+        u32::from(seq.general.frame_height_bits.get()),
         default_dims,
     )?;
 
@@ -472,32 +515,25 @@ fn write_intra_header_into(
         scratch,
         allow_scc,
         force_imv,
-        seq.seq_force_screen_content_tools,
-        seq.seq_force_integer_mv,
+        scc.seq_force_screen_content_tools,
+        scc.seq_force_integer_mv,
     )?;
 
     let intrabc = require(core.intrabc.as_ref(), "intrabc")?;
-    write_intrabc_params(scratch, intrabc, true, seq.allow_frame_max_bvp_drl_bits)?;
+    write_intrabc_params(scratch, intrabc, true, inter.allow_frame_max_bvp_drl_bits)?;
     scratch.write_flag(glue.disable_cdf_update)?;
 
     let tile_info = require(core.tile_info.as_ref(), "tile_info")?;
-    write_tile_info(
-        scratch, tile_info, &seq.tile, frame_size, true, false, false,
-    )?;
+    write_tile_info(scratch, tile_info, seq, frame_size, true, false, false)?;
 
     let quantization = require(core.quantization_params.as_ref(), "quantization_params")?;
-    write_quantization_params(scratch, quantization, &seq.quant, false)?;
+    write_quantization_params(scratch, quantization, seq, false)?;
 
     let segmentation = require(core.segmentation_params.as_ref(), "segmentation_params")?;
-    write_segmentation_params(
-        scratch,
-        segmentation,
-        &seq.seg,
-        mfh.and_then(|v| v.seg.as_ref()),
-    )?;
+    write_segmentation_params(scratch, segmentation, seg, mfh)?;
 
     let qm = require(core.setup_qm_params.as_ref(), "setup_qm_params")?;
-    write_setup_qm_params(scratch, qm, &seq.quant, segmentation.segmentation_enabled)?;
+    write_setup_qm_params(scratch, qm, seq, segmentation.segmentation_enabled)?;
 
     let delta_q = require(core.delta_q_params.as_ref(), "delta_q_params")?;
     write_delta_q_params(scratch, delta_q, quantization.base_q_idx)?;
@@ -506,12 +542,12 @@ fn write_intra_header_into(
     write_lossless_info(
         scratch,
         lossless,
-        &seq.quant,
+        seq,
         quantization,
         qm,
         delta_q,
         segmentation,
-        seq.seg.max_segments,
+        seg.max_segments,
     )?;
 
     let coded_lossless = glue.coded_lossless;
@@ -523,15 +559,15 @@ fn write_intra_header_into(
         scratch,
         deblocking,
         coded_lossless,
-        seq.quant.num_planes,
-        seq.filter.df_par_bits_minus_2,
-        seq.filter.enable_df_sub_pu && core.frame_type == Some(FrameType::Inter),
-        mfh.map(|view| &view.deblocking),
+        seq.num_planes(),
+        filter.df_par_bits_minus_2,
+        inter.enable_df_sub_pu && core.frame_type == Some(FrameType::Inter),
+        mfh,
     )?;
 
     let gdf = require(core.gdf_params.as_ref(), "gdf_params")?;
     let geometry = GdfGeometry {
-        sb_size: seq.tile.frame_sb_size(true),
+        sb_size: seq.frame_sb_size(true),
         mi_cols: tile_info.mi_col_starts.last().copied().unwrap_or(0),
         mi_rows: tile_info.mi_row_starts.last().copied().unwrap_or(0),
         tile_cols: tile_info.tile_cols,
@@ -539,36 +575,24 @@ fn write_intra_header_into(
         mi_col_starts: &tile_info.mi_col_starts,
         mi_row_starts: &tile_info.mi_row_starts,
     };
-    write_gdf_params(scratch, gdf, coded_lossless, &seq.filter, geometry)?;
+    write_gdf_params(scratch, gdf, coded_lossless, seq, geometry)?;
 
     let cdef = require(core.cdef_params.as_ref(), "cdef_params")?;
-    write_cdef_params(
-        scratch,
-        cdef,
-        coded_lossless,
-        seq.quant.num_planes,
-        &seq.filter,
-    )?;
+    write_cdef_params(scratch, cdef, coded_lossless, seq)?;
 
     let lr = require(core.lr_params.as_ref(), "lr_params")?;
-    let lr_geometry = LrGeometry::new(seq.tile.frame_sb_size(true), seq.chroma_format_idc);
+    let lr_geometry = LrGeometry::new(seq.frame_sb_size(true), seq.general.chroma_format_idc);
     write_lr_params(
         scratch,
         lr,
         coded_lossless,
-        seq.quant.num_planes,
-        &seq.restoration,
+        seq.num_planes(),
+        filter,
         lr_geometry,
     )?;
 
     let ccso = require(core.ccso_params.as_ref(), "ccso_params")?;
-    write_ccso_params(
-        scratch,
-        ccso,
-        coded_lossless,
-        seq.quant.num_planes,
-        &seq.ccso,
-    )?;
+    write_ccso_params(scratch, ccso, coded_lossless, seq)?;
 
     let tail = require(core.intra_tail.as_ref(), "intra_tail")?;
     let film_grain_params_present =
@@ -579,7 +603,7 @@ fn write_intra_header_into(
         &FrameTailInput {
             coded_lossless,
             film_grain_params_present,
-            single_picture_header_flag: seq.single_picture_header_flag,
+            single_picture_header_flag: seq.general.single_picture_header_flag,
             immediate_output_frame: glue.immediate_output_frame,
             implicit_output_frame: glue.implicit_output_frame,
         },
@@ -622,8 +646,8 @@ fn parse_core_body_for_test(
     data: &[u8],
     obu_type: ObuType,
     first_pic: bool,
-    seq: &CoreSeqView,
-    mfh: Option<&MfhFrameView>,
+    seq: &SequenceHeader,
+    mfh: Option<&MultiFrameHeaderRecord>,
 ) -> crate::error::Result<FrameHeaderCore> {
     use crate::headers::frame::{
         FrameReferenceStateView, init_core_from_prefix, parse_core_body, parse_frame_header_prefix,

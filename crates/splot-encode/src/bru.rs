@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use crate::encoder_syntax::{BruMode, EncoderReferences};
 use crate::headers::{BruFrameParams, FrameFilterParams, KeyFrameTxParams};
-use splot_core::headers::frame::{CoreSeqView, RESTRICTED_ORDER_HINT};
+use splot_core::headers::frame::RESTRICTED_ORDER_HINT;
+use splot_core::headers::sequence::SequenceHeader;
 use splot_core::types::ExtendedLayerId;
 use splot_recon::{BitDepth, PixelFormat, PlaneId, PlaneRef};
 
@@ -57,7 +58,7 @@ pub(crate) fn prepare_bru_frame(
             modes: None,
         }),
         BruFramePlan::Inactive => Ok(BruPrepared::Inactive(Box::new(code_bru_inactive_frame(
-            &coder.view,
+            &coder.sequence,
             &coder.references,
             plan,
             (qindex, tools.0),
@@ -65,7 +66,7 @@ pub(crate) fn prepare_bru_frame(
         )?))),
         BruFramePlan::Active { sb_modes, sb_cols } => {
             let params = resolve_bru_active(
-                &coder.view,
+                &coder.sequence,
                 &coder.references,
                 plan,
                 (qindex, source.plane_sizes()[0], coder.chroma),
@@ -524,7 +525,7 @@ pub(crate) fn tile_actives(
 #[cold]
 #[inline(never)]
 pub(crate) fn resolve_bru_active(
-    view: &CoreSeqView,
+    view: &SequenceHeader,
     refs: &EncoderReferences,
     plan: &GopFrame,
     (qindex, luma_size, chroma): (u32, splot_recon::PlaneSize, PixelFormat),
@@ -590,7 +591,7 @@ pub(crate) fn resolve_bru_active(
 #[cold]
 #[inline(never)]
 pub(crate) fn code_bru_inactive_frame(
-    view: &CoreSeqView,
+    view: &SequenceHeader,
     refs: &EncoderReferences,
     plan: &GopFrame,
     (qindex, tx): (u32, KeyFrameTxParams),

@@ -5,12 +5,11 @@
 //! inverses of the § 5.18.7.11 / § 5.18.7.12 parsers in [`crate::headers::frame`]:
 
 use crate::headers::frame::{
-    CCSO_INPUT_INTERVAL, CcsoParams, CoreSeqCcsoView, CoreSeqRestorationView,
-    DECODE_NUM_FILTER_CLASSES, FrameRestorationType, LrGeometry, LrParams, LrPlaneParams,
-    RESTORATION_TILESIZE_MAX, ccso_quant_step, default_restoration_size, lr_plane_tool_table,
-    write_frame_wiener_ns_filter,
+    CCSO_INPUT_INTERVAL, CcsoParams, DECODE_NUM_FILTER_CLASSES, FrameRestorationType, LrGeometry,
+    LrParams, LrPlaneParams, RESTORATION_TILESIZE_MAX, ccso_quant_step, default_restoration_size,
+    lr_plane_tool_table, write_frame_wiener_ns_filter,
 };
-use crate::headers::sequence::SuperblockSize;
+use crate::headers::sequence::{SequenceFilterConfig, SequenceHeader, SuperblockSize};
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 
@@ -19,9 +18,7 @@ const CCSO_QUANT_IDX_MAX_PLUS_1: u8 = 4;
 const CCSO_EXT_FILTER_MAX_PLUS_1: u8 = 8;
 const CCSO_OFFSET_IDX_MAX: u8 = 7;
 
-/// Writes `lr_params()` (AV2 v1.0.0 § 5.18.7.11,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-11`), the inverse of
-/// [`crate::headers::frame::parse_lr_params`].
+/// Writes `lr_params()` (AV2 v1.0.0 § 5.18.7.11, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-11`), the inverse of [`crate::headers::frame::parse_lr_params`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -30,22 +27,20 @@ pub fn write_lr_params(
     params: &LrParams,
     coded_lossless: bool,
     num_planes: u8,
-    view: &CoreSeqRestorationView,
+    filter: &SequenceFilterConfig,
     geometry: LrGeometry,
 ) -> WriteResult<()> {
     write_lr_params_for_inter(
         writer,
         params,
         (coded_lossless, num_planes),
-        view,
+        filter,
         geometry,
         LrReferenceFilters::default(),
     )
 }
 
-/// The reference state the inter `lr_params()` reads (§ 5.18.7.11): `NumTotalRefs`
-/// (`0` for an intra or switch frame) and, per plane, the count and retained taps of
-/// the § 5.20.10.6 `search_frame_filters` entries in order.
+/// The reference state the inter `lr_params()` reads (§ 5.18.7.11): `NumTotalRefs` (`0` for an intra or switch frame) and, per plane, the count and retained taps of the § 5.20.10.6 `search_frame_filters` entries in order.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LrReferenceFilters<'a> {
     /// `numRefFrames` of § 5.18.7.11.
@@ -65,11 +60,11 @@ pub fn write_lr_params_for_inter(
     writer: &mut BitWriter,
     params: &LrParams,
     (coded_lossless, num_planes): (bool, u8),
-    view: &CoreSeqRestorationView,
+    filter: &SequenceFilterConfig,
     geometry: LrGeometry,
     refs: LrReferenceFilters<'_>,
 ) -> WriteResult<()> {
-    let plan = check_lr_encodable(params, coded_lossless, num_planes, *view, geometry)?;
+    let plan = check_lr_encodable(params, coded_lossless, num_planes, filter, geometry)?;
 
     if plan.disabled {
         return Ok(());
@@ -78,7 +73,7 @@ pub fn write_lr_params_for_inter(
     let mut w = BitWriter::new();
     for (plane, plane_params) in params.planes.iter().enumerate() {
         let is_chroma = plane > 0;
-        let (index_to_tool, n) = lr_plane_tool_table(*view, is_chroma);
+        let (index_to_tool, n) = lr_plane_tool_table(filter, is_chroma);
         let tool = plane_params.restoration_type.to_tool();
         let tool_index = index_to_tool
             .iter()
@@ -113,7 +108,7 @@ pub fn write_lr_params_for_inter(
                 &mut w,
                 plane,
                 (refs.counts[plane], refs.taps[plane]),
-                *view,
+                filter,
                 bank,
             )?;
         }
@@ -178,7 +173,7 @@ fn check_lr_encodable(
     params: &LrParams,
     coded_lossless: bool,
     num_planes: u8,
-    view: CoreSeqRestorationView,
+    filter: &SequenceFilterConfig,
     geometry: LrGeometry,
 ) -> WriteResult<LrPlan> {
     for (plane, p) in params.planes.iter().enumerate() {
@@ -210,7 +205,7 @@ fn check_lr_encodable(
         return Err(WriteError::NonCanonicalFrameHeader { what: "lr_size" });
     }
 
-    if coded_lossless || !view.enable_restoration {
+    if coded_lossless || !filter.enable_restoration {
         if params.uses_lr
             || !params.planes.is_empty()
             || params.loop_restoration_size != default_restoration_size(geometry)
@@ -238,7 +233,7 @@ fn check_lr_encodable(
     let mut uses_chroma_lr = false;
     for (plane, plane_params) in params.planes.iter().enumerate() {
         let is_chroma = plane > 0;
-        let (index_to_tool, n) = lr_plane_tool_table(view, is_chroma);
+        let (index_to_tool, n) = lr_plane_tool_table(filter, is_chroma);
         let tool = plane_params.restoration_type.to_tool();
         match index_to_tool.iter().position(|&t| t == tool) {
             Some(idx) if (idx as u32) < n => {}
@@ -354,10 +349,7 @@ fn write_lr_size_shift(
     writer.write_flag(shift == 2)
 }
 
-/// Writes `ccso_params()` (AV2 v1.0.0 § 5.18.7.12,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-12`), the inverse of
-/// [`crate::headers::frame::parse_ccso_params`]. Byte-exact via the surfaced
-/// [`ccso_offset_idx`](crate::headers::frame::CcsoPlaneParams::ccso_offset_idx).
+/// Writes `ccso_params()` (AV2 v1.0.0 § 5.18.7.12, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-12`), the inverse of [`crate::headers::frame::parse_ccso_params`]. Byte-exact via the surfaced [`ccso_offset_idx`](crate::headers::frame::CcsoPlaneParams::ccso_offset_idx).
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -365,19 +357,24 @@ pub fn write_ccso_params(
     writer: &mut BitWriter,
     params: &CcsoParams,
     coded_lossless: bool,
-    num_planes: u8,
-    view: &CoreSeqCcsoView,
+    seq: &SequenceHeader,
 ) -> WriteResult<()> {
-    check_ccso_encodable(params, coded_lossless, num_planes, *view)?;
+    let filter = seq
+        .filter
+        .as_ref()
+        .ok_or(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.4.10-SEQUENCE-FILTER-CONFIG",
+        })?;
+    check_ccso_encodable(params, coded_lossless, seq)?;
 
-    if coded_lossless || !view.enable_ccso {
+    if coded_lossless || !filter.enable_ccso {
         return Ok(());
     }
 
     let Some(frame_flag) = params.ccso_frame_flag else {
         return Ok(());
     };
-    if !view.single_picture_header_flag {
+    if !seq.general.single_picture_header_flag {
         writer.write_flag(frame_flag)?;
     }
     if !frame_flag {
@@ -443,10 +440,16 @@ pub fn write_ccso_plane_params(
 fn check_ccso_encodable(
     params: &CcsoParams,
     coded_lossless: bool,
-    num_planes: u8,
-    view: CoreSeqCcsoView,
+    seq: &SequenceHeader,
 ) -> WriteResult<()> {
-    if coded_lossless || !view.enable_ccso {
+    let filter = seq
+        .filter
+        .as_ref()
+        .ok_or(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.4.10-SEQUENCE-FILTER-CONFIG",
+        })?;
+    let num_planes = seq.num_planes();
+    if coded_lossless || !filter.enable_ccso {
         if params.ccso_frame_flag.is_some() || !params.planes.is_empty() {
             return Err(WriteError::NonCanonicalFrameHeader {
                 what: "ccso_disabled",
@@ -455,7 +458,7 @@ fn check_ccso_encodable(
         return Ok(());
     }
 
-    if view.single_picture_header_flag {
+    if seq.general.single_picture_header_flag {
         if params.ccso_frame_flag != Some(true) {
             return Err(WriteError::NonCanonicalFrameHeader {
                 what: "ccso_frame_flag",

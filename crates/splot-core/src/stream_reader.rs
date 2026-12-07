@@ -39,20 +39,12 @@ use crate::types::ObuType;
 /// declared unit larger than this is rejected rather than allocated.
 pub const DEFAULT_MAX_UNIT_BYTES: usize = 256 * 1024 * 1024;
 
-/// Maximum bytes appended to the reused buffer per read attempt. The buffer grows
-/// only as bytes actually arrive, so a truncated unit that *declares* a large
-/// (but not present) size never forces an allocation near the per-unit cap.
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 /// One framed unit borrowed from the reader's reused buffer.
-///
-/// The borrow is valid only until the next reader call (push-then-drop): parse or
-/// copy what you need before requesting the next unit.
 #[derive(Debug)]
 pub enum StreamUnit<'a> {
-    /// One Annex B OBU's bytes (`[leb128 length ++ OBU]`). Parse with
-    /// [`crate::annexb::parse_annex_b_obus_partial_at`] at `offset` (the absolute
-    /// offset of the length prefix) to reproduce the in-memory OBU envelope.
+    /// One Annex B OBU's bytes (`[leb128 length ++ OBU]`). Parse with [`crate::annexb::parse_annex_b_obus_partial_at`] at `offset` (the absolute offset of the length prefix) to reproduce the in-memory OBU envelope.
     AnnexBObu {
         /// Absolute offset of this OBU's length prefix in the stream.
         offset: ByteOffset,
@@ -114,14 +106,7 @@ impl TemporalUnit<'_> {
     }
 }
 
-/// Whether `unit`, the bytes of one whole temporal unit, is a random access
-/// point: it opens with a temporal delimiter, and a sequence header comes
-/// before its first frame, which is an `OBU_CLOSED_LOOP_KEY`,
-/// `OBU_OPEN_LOOP_KEY` or `OBU_RAS_FRAME`.
-///
-/// A decoder can only start at such a unit. The test reads OBU headers and
-/// does not check the order of the other OBUs, so a decoder can still refuse
-/// a unit it accepts.
+/// Whether `unit`, the bytes of one whole temporal unit, is a random access point: it opens with a temporal delimiter, and a sequence header comes before its first frame, which is an `OBU_CLOSED_LOOP_KEY`, `OBU_OPEN_LOOP_KEY` or `OBU_RAS_FRAME`.
 #[must_use]
 pub fn is_random_access_point(unit: &[u8]) -> bool {
     let mut obus = AnnexBObuCursor::new(unit, ByteOffset::new(0));
@@ -248,10 +233,6 @@ impl<R: Read> TemporalUnitReader<R> {
     }
 
     /// Borrows the most recent IVF payload that the reader still owns.
-    ///
-    /// Returns `None` before a successful IVF read and after EOF, a warning,
-    /// an error, a seek, or a call to [`Self::next_temporal_unit_into`].
-    /// A complete empty payload that the reader owns returns `Some(&[])`.
     #[must_use]
     pub fn last_ivf_payload(&self) -> Option<&[u8]> {
         self.last_ivf_payload_valid.then_some(self.buf.as_slice())
@@ -266,10 +247,7 @@ impl<R: Read> TemporalUnitReader<R> {
     /// Reads the next framed unit, or `Ok(None)` at clean end of stream.
     ///
     /// # Errors
-    /// Returns [`ReaderError`] for a non-EOF I/O error, an over-cap unit, or a
-    /// terminal IVF container error. A malformed-but-reportable Annex B tail is
-    /// **not** an error here: it is returned as unit bytes whose parse produces
-    /// the diagnostic.
+    /// Returns [`ReaderError`] for a non-EOF I/O error, an over-cap unit, or a terminal IVF container error. A malformed-but-reportable Annex B tail is **not** an error here: it is returned as unit bytes whose parse produces the diagnostic.
     pub fn next_unit(&mut self) -> Result<Option<StreamUnit<'_>>, ReaderError> {
         self.last_ivf_payload_valid = false;
         if self.done {
@@ -283,26 +261,13 @@ impl<R: Read> TemporalUnitReader<R> {
 
     /// Reads the next whole temporal unit, or `Ok(None)` at end of stream.
     ///
-    /// This method returns each IVF frame record as one unit, even if the
-    /// record contains multiple temporal delimiters. Annex B OBUs are collected from one
-    /// temporal delimiter up to the next, so peak memory is one temporal unit.
-    /// A trailing IVF container warning ends the stream here and stays in
-    /// [`Self::ivf_warning`]. Use either this or [`Self::next_unit`] on one
-    /// reader, not both.
-    ///
     /// # Errors
-    /// Returns what [`Self::next_unit`] returns, and
-    /// [`ReaderError::UnitTooLarge`] when the OBUs of one Annex B unit exceed
-    /// the per-unit cap together.
+    /// Returns what [`Self::next_unit`] returns, and [`ReaderError::UnitTooLarge`] when the OBUs of one Annex B unit exceed the per-unit cap together.
     pub fn next_temporal_unit(&mut self) -> Result<Option<TemporalUnit<'_>>, ReaderError> {
         self.read_temporal_unit(|storage| storage.as_slice())
     }
 
-    /// Reads a temporal unit and exchanges its storage with `destination`.
-    /// The returned unit borrows `destination`, so reading the next unit
-    /// does not invalidate its bytes. On end of stream or error, the
-    /// destination stays unchanged. After a successful IVF transfer,
-    /// [`Self::last_ivf_payload`] returns `None`.
+    /// Reads a temporal unit and exchanges its storage with `destination`. The returned unit borrows `destination`, so reading the next unit does not invalidate its bytes. On end of stream or error, the destination stays unchanged. After a successful IVF transfer, [`Self::last_ivf_payload`] returns `None`.
     ///
     /// # Errors
     /// Returns the same errors as [`Self::next_temporal_unit`].
@@ -395,11 +360,6 @@ impl<R: Read> TemporalUnitReader<R> {
         self.warning.as_ref()
     }
 
-    /// Resolves the container format on first use by probing up to 4 bytes.
-    ///
-    /// Matches [`crate::ivf::is_ivf`]: exactly `DKIF` ⇒ IVF; anything else
-    /// (including fewer than 4 bytes) ⇒ Annex B. The probed bytes are buffered and
-    /// later consumed as unit bytes, so nothing is lost.
     fn detect_format(&mut self) -> Result<BitstreamFormat, ReaderError> {
         if let Some(format) = self.format {
             return Ok(format);
@@ -443,12 +403,6 @@ impl<R: Read> TemporalUnitReader<R> {
         }
     }
 
-    /// Appends up to `want` bytes to `self.buf`, draining `pending` first. Returns
-    /// the count read (`< want` only at EOF) and advances `pos` by that count.
-    ///
-    /// The buffer grows in bounded [`READ_CHUNK_BYTES`] increments as bytes
-    /// arrive, so a truncated unit declaring a large size never eagerly allocates
-    /// it; the per-unit cap remains the hard ceiling for units truly that large.
     fn read_into_buf(&mut self, want: usize) -> Result<usize, ReaderError> {
         let mut got = 0;
         let avail = self.pending_len - self.pending_pos;
@@ -619,12 +573,8 @@ impl<R: Read + Seek> TemporalUnitReader<R> {
     /// Moves the reader to a unit that [`Self::next_temporal_unit`] yielded
     /// from this stream, so the next call yields that unit again.
     ///
-    /// A list of positions is a seek index of the file: one forward pass
-    /// builds it with one unit in memory at a time.
-    ///
     /// # Errors
-    /// Returns [`ReaderError`] when the stream start cannot be read or the
-    /// underlying seek fails.
+    /// Returns [`ReaderError`] when the stream start cannot be read or the underlying seek fails.
     pub fn seek(&mut self, position: UnitPosition) -> Result<(), ReaderError> {
         self.last_ivf_payload_valid = false;
         if self.detect_format()? == BitstreamFormat::Ivf {

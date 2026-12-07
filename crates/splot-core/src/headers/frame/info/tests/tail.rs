@@ -10,9 +10,9 @@ fn frame_header_core_inter_mv_precision_eof_boundaries_are_truncation() {
     for (order_hint_bits, use_qtr_precision_mv, expected_bits) in [(4, None, 32), (11, Some(0), 40)]
     {
         let mut seq = base_seq();
-        seq.order_hint_bits = order_hint_bits;
-        seq.inter.explicit_ref_frame_map = true;
-        seq.inter.enable_ref_frame_mvs = true;
+        seq.inter.as_mut().unwrap().order_hint_bits = order_hint_bits;
+        seq.inter.as_mut().unwrap().explicit_ref_frame_map = true;
+        seq.inter.as_mut().unwrap().enable_ref_frame_mvs = true;
         let mut bits = Bits::default();
         bits.uvlc(0); // cur_mfh_id == 0
         bits.uvlc(0); // seq_header_id_in_frame_header
@@ -20,7 +20,7 @@ fn frame_header_core_inter_mv_precision_eof_boundaries_are_truncation() {
         bits.bit(0); // immediate_output_frame
         bits.bit(0); // implicit_output_frame
         bits.bit(0); // frame_size_override_flag
-        bits.f(0, order_hint_bits); // order_hint
+        bits.f(0, u32::from(order_hint_bits)); // order_hint
         bits.bit(1); // signal_primary_ref_frame
         bits.bit(0); // disable_cross_frame_cdf_init
         bits.f(0, 3); // primary_ref_frame
@@ -133,7 +133,7 @@ fn frame_header_core_inter_mfh_default_frame_size_uses_mfh_dims() {
         height_minus_1: 32 - 1,
     });
     let record = mfh_record(mfh_size, None);
-    let view = MfhFrameView::from_record(&record, &seq);
+    let view = record;
 
     let mut bits = Bits::default();
     bits.uvlc(1); // cur_mfh_id == 1, resolved from the MFH view.
@@ -185,7 +185,7 @@ fn frame_header_core_inter_mfh_default_frame_size_uses_mfh_dims() {
 #[test]
 fn closed_loop_key_display_order_hint_is_not_extended_past_the_lsb_window() {
     let mut seq = base_seq();
-    seq.order_hint_bits = 7;
+    seq.inter.as_mut().unwrap().order_hint_bits = 7;
     let valid = [true];
     let hints = [68];
     let lsbs = [68];
@@ -227,8 +227,8 @@ fn display_order_hint_filters_reference_slots_by_tlayer_dependency_map() {
     use crate::types::{EmbeddedLayerId, TemporalLayerId};
 
     let mut seq = base_seq();
-    seq.order_hint_bits = 7;
-    seq.tlayer_dependency_map = TLayerDependencyMap::default_for(
+    seq.inter.as_mut().unwrap().order_hint_bits = 7;
+    seq.general.tlayer_dependency_map = TLayerDependencyMap::default_for(
         TemporalLayerId::from_bits(2),
         EmbeddedLayerId::from_bits(0),
     );
@@ -280,9 +280,10 @@ fn display_order_hint_filters_reference_slots_by_mlayer_dependency_map() {
     use crate::types::{EmbeddedLayerId, TemporalLayerId};
 
     let mut seq = base_seq();
-    seq.order_hint_bits = 7;
-    seq.mlayer_dependency_map = MLayerDependencyMap::default_for(EmbeddedLayerId::from_bits(2));
-    seq.tlayer_dependency_map = TLayerDependencyMap::default_for(
+    seq.inter.as_mut().unwrap().order_hint_bits = 7;
+    seq.general.mlayer_dependency_map =
+        MLayerDependencyMap::default_for(EmbeddedLayerId::from_bits(2));
+    seq.general.tlayer_dependency_map = TLayerDependencyMap::default_for(
         TemporalLayerId::from_bits(1),
         EmbeddedLayerId::from_bits(2),
     );

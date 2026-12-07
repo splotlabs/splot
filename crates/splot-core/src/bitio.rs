@@ -39,9 +39,6 @@ pub(crate) fn be_window(data: &[u8], byte_index: usize) -> u64 {
 }
 
 /// Reads fixed-width bit fields MSB-first, matching the AV2 `f(n)` descriptor.
-///
-/// The reader borrows a byte slice and tracks an absolute [`ByteOffset`] base so
-/// that errors and diagnostics report positions relative to the whole bitstream.
 #[derive(Debug)]
 pub struct BitReader<'a> {
     data: &'a [u8],
@@ -132,9 +129,6 @@ impl<'a> BitReader<'a> {
 
     /// Reads a single bit as a boolean flag, matching the AV2 `f(1)` flag idiom.
     ///
-    /// Returns `true` when the bit is `1` and `false` when it is `0`; this is the
-    /// boolean spelling of [`Self::read_bit`] used for every `*_flag` syntax element.
-    ///
     /// # Errors
     /// Returns [`Error::UnexpectedEof`] at end of input.
     #[inline]
@@ -145,9 +139,7 @@ impl<'a> BitReader<'a> {
     /// Reads `n` bits (MSB-first) into a `u32`.
     ///
     /// # Errors
-    /// Returns [`Error::BitWidthTooLarge`] if `n > 32`, or [`Error::UnexpectedEof`]
-    /// if fewer than `n` bits remain (the reader is then positioned at end of
-    /// input, matching the per-bit consumption it replaces).
+    /// Returns [`Error::BitWidthTooLarge`] if `n > 32`, or [`Error::UnexpectedEof`] if fewer than `n` bits remain (the reader is then positioned at end of input, matching the per-bit consumption it replaces).
     #[inline]
     pub fn read_bits(&mut self, n: u32) -> Result<u32> {
         if n > 32 {
@@ -195,8 +187,7 @@ impl<'a> BitReader<'a> {
     /// Reads `n` bits (MSB-first) into a `u8`.
     ///
     /// # Errors
-    /// Returns [`Error::BitWidthTooLarge`] if `n > 8`, or [`Error::UnexpectedEof`]
-    /// if fewer than `n` bits remain.
+    /// Returns [`Error::BitWidthTooLarge`] if `n > 8`, or [`Error::UnexpectedEof`] if fewer than `n` bits remain.
     #[inline]
     pub fn read_bits_u8(&mut self, n: u32) -> Result<u8> {
         if n > 8 {
@@ -210,13 +201,8 @@ impl<'a> BitReader<'a> {
 
     /// Reads an AV2 `su(n)` signed integer descriptor (AV2 v1.0.0 § 4.11.7).
     ///
-    /// The value is the `n`-bit unsigned field read MSB-first, sign-extended:
-    /// `signMask = 1 << (n - 1)`; if the sign bit is set, `value -= 2 * signMask`.
-    /// The bottom `n` bits of the result equal the coded unsigned value.
-    ///
     /// # Errors
-    /// Returns [`Error::BitWidthTooLarge`] if `n == 0` or `n > 32`, or
-    /// [`Error::UnexpectedEof`] if fewer than `n` bits remain.
+    /// Returns [`Error::BitWidthTooLarge`] if `n == 0` or `n > 32`, or [`Error::UnexpectedEof`] if fewer than `n` bits remain.
     #[inline]
     pub fn read_su(&mut self, n: u32) -> Result<i32> {
         if n == 0 || n > 32 {
@@ -233,12 +219,8 @@ impl<'a> BitReader<'a> {
 
     /// Reads an AV2 `uvlc()` descriptor (AV2 v1.0.0 § 4.11.3).
     ///
-    /// AV2 differs from AV1 here: `leadingZeros >= 32` is a conformance
-    /// violation, and no `(1 << 32) - 1` sentinel value is returned.
-    ///
     /// # Errors
-    /// Returns [`Error::UnexpectedEof`] if the code is truncated, or
-    /// [`Error::InvalidUvlc`] if the code has 32 or more leading zero bits.
+    /// Returns [`Error::UnexpectedEof`] if the code is truncated, or [`Error::InvalidUvlc`] if the code has 32 or more leading zero bits.
     pub fn read_uvlc(&mut self) -> Result<u32> {
         if let Some(window) = try_be_u64(self.data, self.byte_pos) {
             let bit_pos = u32::from(self.bit_pos);
@@ -280,13 +262,8 @@ impl<'a> BitReader<'a> {
 
     /// Reads an AV2 `svlc()` signed variable-length descriptor (AV2 v1.0.0 § 4.11.4).
     ///
-    /// The unsigned [`Self::read_uvlc`] value `v` maps to a signed integer via
-    /// `half = (v + 1) >> 1`; the result is `half` when `v` is odd and `-half` when
-    /// `v` is even, so `0 -> 0`, `1 -> 1`, `2 -> -1`, `3 -> 2`, `4 -> -2`.
-    ///
     /// # Errors
-    /// Propagates [`Error::UnexpectedEof`] or [`Error::InvalidUvlc`] from
-    /// [`Self::read_uvlc`] (the only failure paths; `svlc()` reads no further bits).
+    /// Propagates [`Error::UnexpectedEof`] or [`Error::InvalidUvlc`] from [`Self::read_uvlc`] (the only failure paths; `svlc()` reads no further bits).
     pub fn read_svlc(&mut self) -> Result<i32> {
         let value = self.read_uvlc()?;
         let half = ((value + 1) >> 1) as i32;
@@ -295,20 +272,8 @@ impl<'a> BitReader<'a> {
 
     /// Reads an AV2 `leb128()` descriptor (AV2 v1.0.0 § 4.11.6).
     ///
-    /// The value is encoded in up to eight little-endian groups of seven bits, each
-    /// group preceded by a continuation bit (the most-significant bit of the byte):
-    /// a set continuation bit means another group follows. AV2 requires the decoded
-    /// value to fit in `u32` and to use at most eight bytes.
-    ///
-    /// `leb128()` only appears at byte-aligned positions in the AV2 syntax; this
-    /// reader consumes whole 8-bit groups via [`Self::read_bits_u8`] regardless of the
-    /// current bit position, so it never panics, but its value is only meaningful when
-    /// the reader is byte-aligned (the spec guarantees this at every `leb128()` site).
-    ///
     /// # Errors
-    /// Returns [`Error::UnexpectedEof`] if the code is truncated, or
-    /// [`Error::InvalidLeb128`] if it uses more than eight bytes or the decoded value
-    /// exceeds `(1 << 32) - 1`.
+    /// Returns [`Error::UnexpectedEof`] if the code is truncated, or [`Error::InvalidLeb128`] if it uses more than eight bytes or the decoded value exceeds `(1 << 32) - 1`.
     pub fn read_leb128(&mut self) -> Result<u32> {
         let start_offset = self.byte_offset();
         let mut value: u64 = 0;
@@ -332,8 +297,7 @@ impl<'a> BitReader<'a> {
     /// Reads an AV2 `ns(n)` non-symmetric integer descriptor (AV2 v1.0.0 § 4.11.8).
     ///
     /// # Errors
-    /// Returns [`Error::InvalidNs`] if `n == 0`, or [`Error::UnexpectedEof`] if
-    /// the encoded value is truncated.
+    /// Returns [`Error::InvalidNs`] if `n == 0`, or [`Error::UnexpectedEof`] if the encoded value is truncated.
     pub fn read_ns(&mut self, n: u32) -> Result<u32> {
         if n == 0 {
             return Err(Error::InvalidNs {
@@ -361,16 +325,8 @@ impl<'a> BitReader<'a> {
 
     /// Reads an AV2 `rg(n)` Rice-Golomb descriptor (AV2 v1.0.0 § 4.11.10).
     ///
-    /// The value is `(q << n) + remainder`, where `q` is the number of leading one
-    /// bits before the first zero bit and `remainder` is the following `n`-bit
-    /// suffix. AV2 § 4.11.10 requires the descriptor never return a value less than
-    /// 0, i.e. the unary prefix must terminate (a zero bit must appear) within 32
-    /// iterations.
-    ///
     /// # Errors
-    /// Returns [`Error::BitWidthTooLarge`] if `n > 32`, [`Error::InvalidRg`] if the
-    /// unary prefix does not terminate within 32 bits or the value does not fit in a
-    /// `u32`, or [`Error::UnexpectedEof`] if the code is truncated.
+    /// Returns [`Error::BitWidthTooLarge`] if `n > 32`, [`Error::InvalidRg`] if the unary prefix does not terminate within 32 bits or the value does not fit in a `u32`, or [`Error::UnexpectedEof`] if the code is truncated.
     pub fn read_rg(&mut self, n: u32) -> Result<u32> {
         if n > 32 {
             return Err(Error::BitWidthTooLarge {
@@ -437,18 +393,6 @@ impl<'a> BitReader<'a> {
     /// Splits off a sub-reader over the next `n` bytes and advances this reader past
     /// them.
     ///
-    /// The returned reader is bounded to exactly `n` bytes, so any descriptor that
-    /// reads past `n` bytes returns [`Error::UnexpectedEof`]. This is how a length-
-    /// bounded payload — `metadata_unit(metadataPayloadSize)` (AV2 v1.0.0 § 5.17.1) —
-    /// prevents child syntax from overreading its declared size: the parent advances by
-    /// exactly `n` bytes regardless of how much of the sub-reader the child consumes
-    /// (the trailing `metadata_unit_remaining_bit` bits, § 6.16.1, are skipped).
-    ///
-    /// The reader must be byte-aligned. Every AV2 site that bounds a payload by a byte
-    /// count (`metadata_unit`, `lcr_global_payload`, ...) is byte-aligned because its
-    /// preceding syntax is whole bytes, so this precondition holds for all inputs; it is
-    /// asserted in debug builds.
-    ///
     /// # Errors
     /// Returns [`Error::UnexpectedEof`] if fewer than `n` bytes remain.
     pub fn take_bytes(&mut self, n: usize) -> Result<BitReader<'a>> {
@@ -497,8 +441,7 @@ impl<'a> BitReader<'a> {
     /// (AV2 v1.0.0 § 5.2.4 / § 6.2.4).
     ///
     /// # Errors
-    /// Returns [`Error::InvalidByteAlignment`] if an alignment bit is non-zero,
-    /// or [`Error::UnexpectedEof`] if the reader cannot reach a byte boundary.
+    /// Returns [`Error::InvalidByteAlignment`] if an alignment bit is non-zero, or [`Error::UnexpectedEof`] if the reader cannot reach a byte boundary.
     pub fn byte_align_zero(&mut self) -> Result<()> {
         if self.bit_pos == 0 {
             return Ok(());
@@ -524,9 +467,6 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
-    /// Consumes a valid `trailing_bits(nb_bits)` tail to end-of-slice in O(bytes),
-    /// returning `true` on success. Returns `false` without mutating the reader on
-    /// any malformed or partial-slice input so callers can run exact bit-offset errors.
     pub(crate) fn try_consume_valid_trailing_bits(&mut self, nb_bits: u64) -> bool {
         if nb_bits == 0 || nb_bits != self.remaining_bits() {
             return false;

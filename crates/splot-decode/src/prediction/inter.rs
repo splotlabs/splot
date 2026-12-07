@@ -7,9 +7,9 @@ use splot_core::bitio::BitReader;
 use std::sync::Arc;
 
 use splot_core::headers::frame::{
-    CoreSeqQuantView, FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType,
-    QuantizationParams, RESTRICTED_ORDER_HINT, RefIdxBuf, SefTrailingBits, SlotFrameFilterTaps,
-    TipFrameMode, get_relative_dist, parse_frame_header_core,
+    FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType, QuantizationParams,
+    RESTRICTED_ORDER_HINT, RefIdxBuf, SefTrailingBits, SlotFrameFilterTaps, TipFrameMode,
+    get_relative_dist, parse_frame_header_core,
 };
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::hls::{MfhId, MultiFrameHeaderRecord};
@@ -2400,28 +2400,29 @@ pub fn effective_quantizer_deltas(
     sequence: &SequenceHeader,
     quantization: &QuantizationParams,
 ) -> Option<QuantizerDeltas> {
-    let tq = sequence.transform_quant_entropy.as_ref()?;
-    let seq_quant = CoreSeqQuantView::from_sequence_configs(&sequence.general, tq);
-    let chroma = seq_quant.num_planes != 1;
+    sequence.transform_quant_entropy.as_ref()?;
+    let chroma = sequence.num_planes() != 1;
+    let base_uv_dc = sequence.base_uv_dc_delta_q();
+    let base_uv_ac = sequence.base_uv_ac_delta_q();
     Some(QuantizerDeltas {
-        y_dc: quantization.delta_q_y_dc + seq_quant.base_y_dc_delta_q,
+        y_dc: quantization.delta_q_y_dc + sequence.base_y_dc_delta_q(),
         u_dc: if chroma {
-            quantization.delta_q_u_dc + seq_quant.base_uv_dc_delta_q
+            quantization.delta_q_u_dc + base_uv_dc
         } else {
             0
         },
         v_dc: if chroma {
-            quantization.delta_q_v_dc + seq_quant.base_uv_dc_delta_q
+            quantization.delta_q_v_dc + base_uv_dc
         } else {
             0
         },
         u_ac: if chroma {
-            quantization.delta_q_u_ac + seq_quant.base_uv_ac_delta_q
+            quantization.delta_q_u_ac + base_uv_ac
         } else {
             0
         },
         v_ac: if chroma {
-            quantization.delta_q_v_ac + seq_quant.base_uv_ac_delta_q
+            quantization.delta_q_v_ac + base_uv_ac
         } else {
             0
         },

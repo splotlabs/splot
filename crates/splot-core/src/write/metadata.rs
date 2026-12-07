@@ -61,9 +61,7 @@ fn check_canonical_metadata_type(metadata_type: MetadataType) -> WriteResult<()>
     )
 }
 
-/// Writes `metadata_short_obu()` (AV2 v1.0.0 § 5.17.2,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-2`), the inverse of
-/// [`crate::headers::metadata::parse_metadata_short`].
+/// Writes `metadata_short_obu()` (AV2 v1.0.0 § 5.17.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-2`), the inverse of [`crate::headers::metadata::parse_metadata_short`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -109,9 +107,7 @@ pub fn write_metadata_short_obu(
     writer.append(&scratch)
 }
 
-/// Writes `metadata_group_obu()` (AV2 v1.0.0 § 5.17.3,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-3`), the inverse of
-/// [`crate::headers::metadata::parse_metadata_group`].
+/// Writes `metadata_group_obu()` (AV2 v1.0.0 § 5.17.3, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-3`), the inverse of [`crate::headers::metadata::parse_metadata_group`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -167,14 +163,7 @@ pub(crate) fn metadata_group_unit_passthrough_len(unit: &MetadataGroupUnit) -> u
     unit.unit.as_ref().map_or(0, metadata_unit_passthrough_len)
 }
 
-/// Writes a `metadata_group_obu()` (AV2 v1.0.0 § 5.17.3,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-3`) from a single flat `passthrough` holding
-/// every unit's length-summarized blob bytes concatenated in unit order — the form the unified OBU
-/// dispatch ([`crate::write::write_complete_obu`]) holds, where the per-unit split is not available.
-/// Splits `passthrough` per unit by each unit's modeled blob length (the private
-/// `metadata_group_unit_passthrough_len`) and delegates to [`write_metadata_group_obu`], so a
-/// multi-unit group (cancelled, fully-modeled, and length-summarized units in any mix) round-trips
-/// without the caller pre-splitting.
+/// Writes a `metadata_group_obu()` (AV2 v1.0.0 § 5.17.3, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-3`) from a single flat `passthrough` holding every unit's length-summarized blob bytes concatenated in unit order — the form the unified OBU dispatch ([`crate::write::write_complete_obu`]) holds, where the per-unit split is not available. Splits `passthrough` per unit by each unit's modeled blob length (the private `metadata_group_unit_passthrough_len`) and delegates to [`write_metadata_group_obu`], so a multi-unit group (cancelled, fully-modeled, and length-summarized units in any mix) round-trips without the caller pre-splitting.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -362,10 +351,7 @@ fn write_layer_maps(
     scratch.write_le(&unit.muh_mlayer_maps)
 }
 
-/// Writes `metadata_unit(metadataPayloadSize)` (AV2 v1.0.0 § 5.17.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-1`) plus the § 6.16.1
-/// `metadata_unit_remaining_bit` zero padding to the declared `payload_size`, the inverse of
-/// `parse_metadata_unit`.
+/// Writes `metadata_unit(metadataPayloadSize)` (AV2 v1.0.0 § 5.17.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-1`) plus the § 6.16.1 `metadata_unit_remaining_bit` zero padding to the declared `payload_size`, the inverse of `parse_metadata_unit`.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -414,9 +400,7 @@ fn check_unit_type_and_size(unit: &MetadataUnit) -> WriteResult<()> {
 /// Returns `true` if `metadata_type` selects `payload`'s variant (AV2 § 6.16, Table 6.17).
 pub use crate::headers::metadata::type_matches_payload;
 
-/// Writes the typed metadata payload (AV2 v1.0.0 § 5.17.4 – § 5.17.13,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-4`), the inverse of
-/// `parse_metadata_payload`.
+/// Writes the typed metadata payload (AV2 v1.0.0 § 5.17.4 – § 5.17.13, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-4`), the inverse of `parse_metadata_payload`.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.

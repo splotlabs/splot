@@ -7,8 +7,8 @@
 //! [`crate::headers::frame`]:
 
 use crate::bitio::BitReader;
-use crate::headers::frame::{CoreSeqTileView, FrameSize, TileInfo, uniform_eligible};
-use crate::headers::sequence::SuperblockSize;
+use crate::headers::frame::{FrameSize, TileInfo, uniform_eligible};
+use crate::headers::sequence::{SequenceHeader, SuperblockSize};
 use crate::span::ByteOffset;
 use crate::tile::{
     ReuseTileParamsInput, TileParams, TileParamsInput, mi_width_log2, num_4x4_blocks_wide,
@@ -35,12 +35,18 @@ fn branch_sb_shift2(uniform: bool, seq_sb_size: SuperblockSize, sb_size: Superbl
 }
 
 fn compute_tile_info_grid(
-    tile: &CoreSeqTileView,
+    seq: &SequenceHeader,
     frame_size: FrameSize,
     frame_is_intra: bool,
     is_bridge: bool,
 ) -> WriteResult<TileInfoGrid> {
-    let sb_size = tile.frame_sb_size(frame_is_intra);
+    let tile = seq
+        .tile
+        .as_ref()
+        .ok_or(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.18.7-SEGMENTATION-TILING",
+        })?;
+    let sb_size = seq.frame_sb_size(frame_is_intra);
     let sb4x4 = num_4x4_blocks_wide(sb_size);
     let sb_shift = mi_width_log2(sb_size);
     let mi_cols = 2 * (frame_size.width.saturating_add(7) >> 3);
@@ -50,19 +56,19 @@ fn compute_tile_info_grid(
 
     let have_tile_params = !is_bridge && tile.seq_tile_info_present_flag;
 
-    let eligible = match (have_tile_params, tile.seq_tile_params.as_ref()) {
+    let eligible = match (have_tile_params, tile.params.as_ref()) {
         (false, _) => false,
         (true, None) => {
             return Err(WriteError::UnwritableSequenceHeader {
                 feature: "AV2-5.18.7-SEGMENTATION-TILING",
             });
         }
-        (true, Some(seq)) => {
-            if seq.uniform_spacing {
-                uniform_eligible(seq.tile_rows_log2, sb_rows)
-                    && uniform_eligible(seq.tile_cols_log2, sb_cols)
+        (true, Some(sp)) => {
+            if sp.uniform_spacing {
+                uniform_eligible(sp.tile_rows_log2, sb_rows)
+                    && uniform_eligible(sp.tile_cols_log2, sb_cols)
             } else {
-                seq.sb_cols == sb_cols && seq.sb_rows == sb_rows
+                sp.sb_cols == sb_cols && sp.sb_rows == sb_rows
             }
         }
     };
@@ -75,31 +81,38 @@ fn compute_tile_info_grid(
     })
 }
 
-/// Writes `tile_info()` (AV2 v1.0.0 § 5.18.7.2,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-2`), the byte-exact inverse of
-/// [`crate::headers::frame::parse_tile_info`].
+/// Writes `tile_info()` (AV2 v1.0.0 § 5.18.7.2).
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_tile_info(
     writer: &mut BitWriter,
     info: &TileInfo,
-    tile: &CoreSeqTileView,
+    seq: &SequenceHeader,
     frame_size: FrameSize,
     frame_is_intra: bool,
     is_bridge: bool,
     tip_frame_as_output: bool,
 ) -> WriteResult<()> {
+    let (Some(partition), Some(tq), Some(tile)) = (
+        seq.partition.as_ref(),
+        seq.transform_quant_entropy.as_ref(),
+        seq.tile.as_ref(),
+    ) else {
+        return Err(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.18.7-SEGMENTATION-TILING",
+        });
+    };
     let grid = check_tile_info_encodable(
         info,
-        tile,
+        seq,
         frame_size,
         frame_is_intra,
         is_bridge,
         tip_frame_as_output,
     )?;
 
-    if grid.eligible && tile.allow_tile_info_change {
+    if grid.eligible && tile.allow_tile_info_change.unwrap_or(false) {
         writer.write_flag(info.reuse_tile_info)?;
     }
 
@@ -110,20 +123,24 @@ pub fn write_tile_info(
             .ok_or(WriteError::NonCanonicalFrameHeader {
                 what: "tile_params",
             })?;
-        let sb_shift2 = branch_sb_shift2(params.uniform_spacing, tile.seq_sb_size, grid.sb_size);
+        let sb_shift2 = branch_sb_shift2(
+            params.uniform_spacing,
+            partition.seq_sb_size(),
+            grid.sb_size,
+        );
         let (sb_col_starts, sb_row_starts) = explicit_sb_starts(info, sb_shift2);
         write_tile_params(
             writer,
             params,
             &sb_col_starts,
             &sb_row_starts,
-            &explicit_input(tile, frame_size, &grid, is_bridge),
+            &explicit_input(seq, frame_size, &grid, is_bridge)?,
         )?;
     }
 
     let multi_tile = info.tile_cols > 1 || info.tile_rows > 1;
     if multi_tile && !is_bridge && !tip_frame_as_output {
-        if !tile.enable_avg_cdf || tile.avg_cdf_type == 0 {
+        if !tq.enable_avg_cdf || tq.avg_cdf_type == 0 {
             let n = u32::from(info.tile_rows_log2) + u32::from(info.tile_cols_log2);
             writer.write_bits(info.context_update_tile_id, n)?;
         }
@@ -169,33 +186,45 @@ fn sb_dims(grid: &TileInfoGrid) -> (u32, u32) {
 }
 
 fn explicit_input(
-    tile: &CoreSeqTileView,
+    seq: &SequenceHeader,
     frame_size: FrameSize,
     grid: &TileInfoGrid,
     is_bridge: bool,
-) -> TileParamsInput {
-    TileParamsInput {
+) -> WriteResult<TileParamsInput> {
+    let partition = seq
+        .partition
+        .as_ref()
+        .ok_or(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.18.7-SEGMENTATION-TILING",
+        })?;
+    Ok(TileParamsInput {
         frame_width: frame_size.width,
         frame_height: frame_size.height,
-        uniform_sb_size: tile.seq_sb_size,
+        uniform_sb_size: partition.seq_sb_size(),
         sb_size: grid.sb_size,
         is_bridge,
-        seq_tier: tile.seq_tier,
-        seq_level_idx: tile.seq_level_idx,
-    }
+        seq_tier: seq.general.seq_tier,
+        seq_level_idx: seq.general.seq_level_idx,
+    })
 }
 
 fn check_tile_info_encodable(
     info: &TileInfo,
-    tile: &CoreSeqTileView,
+    seq: &SequenceHeader,
     frame_size: FrameSize,
     frame_is_intra: bool,
     is_bridge: bool,
     tip_frame_as_output: bool,
 ) -> WriteResult<TileInfoGrid> {
-    let grid = compute_tile_info_grid(tile, frame_size, frame_is_intra, is_bridge)?;
+    let tile = seq
+        .tile
+        .as_ref()
+        .ok_or(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.18.7-SEGMENTATION-TILING",
+        })?;
+    let grid = compute_tile_info_grid(seq, frame_size, frame_is_intra, is_bridge)?;
 
-    let reuse_signaled = grid.eligible && tile.allow_tile_info_change;
+    let reuse_signaled = grid.eligible && tile.allow_tile_info_change.unwrap_or(false);
     if !reuse_signaled {
         let inferred = grid.eligible;
         if info.reuse_tile_info != inferred {
@@ -206,52 +235,58 @@ fn check_tile_info_encodable(
     }
 
     if info.reuse_tile_info {
-        check_reuse_layout(info, tile, &grid)?;
+        check_reuse_layout(info, seq, &grid)?;
     } else {
-        check_explicit_layout(info, tile, frame_size, &grid, is_bridge)?;
+        check_explicit_layout(info, seq, frame_size, &grid, is_bridge)?;
     }
 
-    check_trailing_fields(info, tile, is_bridge, tip_frame_as_output)?;
+    check_trailing_fields(info, seq, is_bridge, tip_frame_as_output)?;
     Ok(grid)
 }
 
 fn check_reuse_layout(
     info: &TileInfo,
-    tile: &CoreSeqTileView,
+    seq: &SequenceHeader,
     grid: &TileInfoGrid,
 ) -> WriteResult<()> {
+    let (Some(partition), Some(tile)) = (seq.partition.as_ref(), seq.tile.as_ref()) else {
+        return Err(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.18.7-SEGMENTATION-TILING",
+        });
+    };
     if info.tile_params.is_some() {
         return Err(WriteError::NonCanonicalFrameHeader {
             what: "tile_params",
         });
     }
-    let seq = tile
-        .seq_tile_params
+    let sp = tile
+        .params
         .as_ref()
         .ok_or(WriteError::NonCanonicalFrameHeader {
             what: "reuse_tile_info",
         })?;
+    let seq_sb_size = partition.seq_sb_size();
 
-    let (seq_sb_row_starts, seq_sb_col_starts): (&[u32], &[u32]) = if seq.uniform_spacing {
+    let (seq_sb_row_starts, seq_sb_col_starts): (&[u32], &[u32]) = if sp.uniform_spacing {
         (&[], &[])
     } else {
         (&tile.seq_sb_row_starts, &tile.seq_sb_col_starts)
     };
     let reused = reuse_tile_params(ReuseTileParamsInput {
-        uniform_spacing: seq.uniform_spacing,
+        uniform_spacing: sp.uniform_spacing,
         seq_sb_row_starts,
-        seq_tile_rows: seq.tile_rows,
-        seq_tile_rows_log2: seq.tile_rows_log2,
+        seq_tile_rows: sp.tile_rows,
+        seq_tile_rows_log2: sp.tile_rows_log2,
         seq_sb_col_starts,
-        seq_tile_cols: seq.tile_cols,
-        seq_tile_cols_log2: seq.tile_cols_log2,
-        seq_sb_size: tile.seq_sb_size,
+        seq_tile_cols: sp.tile_cols,
+        seq_tile_cols_log2: sp.tile_cols_log2,
+        seq_sb_size,
         sb_size: grid.sb_size,
         mi_cols: grid.mi_cols,
         mi_rows: grid.mi_rows,
     });
 
-    let sb_shift2 = branch_sb_shift2(seq.uniform_spacing, tile.seq_sb_size, grid.sb_size);
+    let sb_shift2 = branch_sb_shift2(sp.uniform_spacing, seq_sb_size, grid.sb_size);
     let mi_col_starts = reused
         .sb_col_starts
         .iter()
@@ -279,11 +314,17 @@ fn check_reuse_layout(
 
 fn check_explicit_layout(
     info: &TileInfo,
-    tile: &CoreSeqTileView,
+    seq: &SequenceHeader,
     frame_size: FrameSize,
     grid: &TileInfoGrid,
     is_bridge: bool,
 ) -> WriteResult<()> {
+    let partition = seq
+        .partition
+        .as_ref()
+        .ok_or(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.18.7-SEGMENTATION-TILING",
+        })?;
     let params = info
         .tile_params
         .as_ref()
@@ -291,7 +332,7 @@ fn check_explicit_layout(
             what: "tile_params",
         })?;
 
-    let input = explicit_input(tile, frame_size, grid, is_bridge);
+    let input = explicit_input(seq, frame_size, grid, is_bridge)?;
 
     if is_bridge {
         return check_bridge_layout(info, params, &input, grid);
@@ -301,7 +342,11 @@ fn check_explicit_layout(
             what: "tile_params_level",
         });
     }
-    let sb_shift2 = branch_sb_shift2(params.uniform_spacing, tile.seq_sb_size, grid.sb_size);
+    let sb_shift2 = branch_sb_shift2(
+        params.uniform_spacing,
+        partition.seq_sb_size(),
+        grid.sb_size,
+    );
     let (sb_col_starts, sb_row_starts) = explicit_sb_starts(info, sb_shift2);
 
     if params.uniform_spacing {
@@ -359,14 +404,20 @@ fn check_bridge_layout(
 
 fn check_trailing_fields(
     info: &TileInfo,
-    tile: &CoreSeqTileView,
+    seq: &SequenceHeader,
     is_bridge: bool,
     tip_frame_as_output: bool,
 ) -> WriteResult<()> {
+    let tq = seq
+        .transform_quant_entropy
+        .as_ref()
+        .ok_or(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.18.7-SEGMENTATION-TILING",
+        })?;
     let multi_tile = info.tile_cols > 1 || info.tile_rows > 1;
     let trailing_read = multi_tile && !is_bridge && !tip_frame_as_output;
     if trailing_read {
-        if !tile.enable_avg_cdf || tile.avg_cdf_type == 0 {
+        if !tq.enable_avg_cdf || tq.avg_cdf_type == 0 {
             let n = u32::from(info.tile_rows_log2) + u32::from(info.tile_cols_log2);
             if n > u32::BITS {
                 return Err(WriteError::BitWidthTooLarge {

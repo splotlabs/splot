@@ -1,101 +1,16 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Frame-header segmentation parameters (AV2 v1.0.0 § 5.18.7.1,
-//! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-1`).
-//!
-//! Models `segmentation_params()` on the intra path and the inter paths whose
-//! `DerivedPrimaryRefFrame` availability is known, for both reference forms:
-//! the direct sequence reference (`cur_mfh_id == 0`) and the resolved multi-frame
-//! header reference (`cur_mfh_id > 0`). When `DerivedPrimaryRefFrame == PRIMARY_REF_NONE`,
-//! `segmentation_update_map` is inferred `1` and `segmentation_temporal_update` is inferred
-//! `0`; otherwise the inter path reads the map flags.
-//!
-//! The `haveSegParams` / `allowChange` / `mfhId` derivation follows § 5.18.7.1:
-//! - When `cur_mfh_id > 0 && mfh_seg_info_present_flag[cur_mfh_id]` (the resolved MFH
-//!   passed as [`MfhSegView`]): `haveSegParams = (mfh_ext_seg_flag == enable_ext_seg)`,
-//!   `allowChange = haveSegParams && mfh_allow_seg_info_change`, `mfhId = cur_mfh_id`,
-//!   and a `reuse_seg_info` copy draws from `MfhFeatureEnabled` / `MfhFeatureData`.
-//! - Otherwise the sequence branch (`seq_seg_info_present_flag`, `mfhId = 0`) or the
-//!   zero fallback applies, exactly as before.
-//!
-//! A `cur_mfh_id > 0` reference whose in-band MFH is unresolvable is never passed
-//! here: the caller keeps the unsupported/Unknown routing instead of guessing.
-//!
-//! Fresh feature data is parsed with the existing `seg_info(MaxSegments)` helper
-//! ([`crate::segment::parse_seg_info`], AV2 § 5.4.9).
+//! Frame-header segmentation parameters (AV2 v1.0.0 § 5.18.7.1).
 
 use crate::bitio::BitReader;
 use crate::error::Result;
 use crate::headers::sequence::SequenceSegmentConfig;
-use crate::segment::{
-    MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature, SegmentInfo, parse_seg_info_with_reader,
-};
+use crate::hls::MultiFrameHeaderRecord;
+use crate::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature, parse_seg_info_with_reader};
 use crate::syntax::{NoopObserver, SyntaxObserver, SyntaxReader};
 
-/// `SEG_LVL_SKIP`: index of the skip segment feature (AV2 v1.0.0 § 3,
-/// `docs/spec/av2/1.0.0/03-symbols.md`), the `SegIdPreSkip` threshold in
-/// § 5.18.7.1.
 const SEG_LVL_SKIP: usize = 1;
-
-/// Sequence-derived inputs for `segmentation_params()` (AV2 v1.0.0 § 5.18.7.1),
-/// gathered from `sequence_segment_config()` (AV2 § 5.4.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CoreSeqSegView {
-    /// `seq_seg_info_present_flag` (AV2 § 5.4.4): selects the sequence branch of
-    /// the `haveSegParams` derivation (§ 5.18.7.1).
-    pub seq_seg_info_present_flag: bool,
-    /// `seq_allow_seg_info_change` (AV2 § 5.4.4). Only consulted when
-    /// `seq_seg_info_present_flag` is set (`false` here when not signalled).
-    pub seq_allow_seg_info_change: bool,
-    /// `enable_ext_seg` (AV2 § 5.4.4), used by the `cur_mfh_id > 0` branch's
-    /// `mfh_ext_seg_flag == enable_ext_seg` comparison (§ 5.18.7.1).
-    pub enable_ext_seg: bool,
-    /// `MaxSegments` (AV2 § 5.4.4: `16` when `enable_ext_seg`, else `8`), the
-    /// `seg_info()` argument and the loop bound for `LastActiveSegId` (§ 5.18.7.1)
-    /// and the § 5.18.2 lossless derivation.
-    pub max_segments: u8,
-    /// The stored sequence feature data (`SeqFeatureEnabled` / `SeqFeatureData`,
-    /// AV2 § 5.4.4 / § 5.4.9), reused when `reuse_seg_info` is `1` with
-    /// `mfhId == 0` (§ 5.18.7.1). Present only when `seq_seg_info_present_flag`.
-    pub seq_segment_info: Option<SegmentInfo>,
-}
-
-impl CoreSeqSegView {
-    /// Builds the segmentation view from the parsed `sequence_segment_config()`
-    /// (AV2 v1.0.0 § 5.4.4).
-    #[must_use]
-    pub(crate) fn from_sequence_config(segment: &SequenceSegmentConfig) -> Self {
-        Self {
-            seq_seg_info_present_flag: segment.seq_seg_info_present_flag,
-            seq_allow_seg_info_change: segment.seq_allow_seg_info_change.unwrap_or(false),
-            enable_ext_seg: segment.enable_ext_seg,
-            max_segments: segment.max_segments,
-            seq_segment_info: segment.segment_info,
-        }
-    }
-}
-
-/// The resolved multi-frame header's segment-info inputs for `segmentation_params()`
-/// on the `cur_mfh_id > 0` path (AV2 v1.0.0 § 5.18.7.1, the
-/// `cur_mfh_id > 0 && mfh_seg_info_present_flag[cur_mfh_id]` branch).
-///
-/// Built from a [`crate::hls::MultiFrameHeaderRecord`] only when
-/// `mfh_seg_info_present_flag` is set (the gate that selects this branch); the caller
-/// passes `None` otherwise (including the `cur_mfh_id == 0` direct-reference path),
-/// which leaves the sequence/zero derivation in effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MfhSegView {
-    /// `mfh_ext_seg_flag[cur_mfh_id]` (AV2 § 5.7): compared with `enable_ext_seg` to
-    /// derive `haveSegParams` (§ 5.18.7.1).
-    pub mfh_ext_seg_flag: bool,
-    /// `mfh_allow_seg_info_change[cur_mfh_id]` (AV2 § 5.7): the `allowChange` input
-    /// (only when `haveSegParams`).
-    pub mfh_allow_seg_info_change: bool,
-    /// `MfhFeatureEnabled[mfhId]` / `MfhFeatureData[mfhId]` (AV2 § 5.7 / § 5.4.9):
-    /// the data a `reuse_seg_info` copy draws from on this path.
-    pub mfh_segment_info: SegmentInfo,
-}
 
 /// Parsed `segmentation_params()` (AV2 v1.0.0 § 5.18.7.1,
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-1`) on the intra path.
@@ -106,9 +21,7 @@ pub struct SegmentationParams {
     /// `reuse_seg_info` (read when `allowChange`, else inferred `haveSegParams`;
     /// meaningful only when `segmentation_enabled`).
     pub reuse_seg_info: bool,
-    /// `FeatureEnabled` / `FeatureData` per segment and feature: all-zero when
-    /// segmentation is disabled, the stored sequence data when `reuse_seg_info`,
-    /// or freshly parsed `seg_info(MaxSegments)` (AV2 § 5.4.9) otherwise.
+    /// `FeatureEnabled` / `FeatureData` per segment and feature: all-zero when segmentation is disabled, the stored sequence data when `reuse_seg_info`, or freshly parsed `seg_info(MaxSegments)` (AV2 § 5.4.9) otherwise.
     pub features: [[SegmentFeature; SEG_LVL_MAX]; MAX_SEGMENTS],
     /// `segmentation_update_map` (intra path: inferred `1` when
     /// `segmentation_enabled`, since `DerivedPrimaryRefFrame == PRIMARY_REF_NONE`).
@@ -121,23 +34,14 @@ pub struct SegmentationParams {
     pub last_active_seg_id: u8,
 }
 
-/// Parses `segmentation_params()` (AV2 v1.0.0 § 5.18.7.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-1`) on the intra path.
-///
-/// `mfh` carries the resolved multi-frame header's segment-info inputs for the
-/// `cur_mfh_id > 0 && mfh_seg_info_present_flag[cur_mfh_id]` branch; pass `None` for
-/// the `cur_mfh_id == 0` direct-reference path (or any path where that gate is `0`),
-/// which keeps the sequence/zero derivation. A `cur_mfh_id > 0` reference whose
-/// in-band MFH is unresolvable is never parsed here (the caller keeps Unknown
-/// routing).
+/// Parses `segmentation_params()` (AV2 v1.0.0 § 5.18.7.1) on the intra path.
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or a typed
-/// descriptor error if the payload ends or is malformed mid-field.
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or a typed descriptor error if the payload ends or is malformed mid-field.
 pub fn parse_segmentation_params(
     reader: &mut BitReader<'_>,
-    seg: &CoreSeqSegView,
-    mfh: Option<&MfhSegView>,
+    seg: &SequenceSegmentConfig,
+    mfh: Option<&MultiFrameHeaderRecord>,
 ) -> Result<SegmentationParams> {
     let mut noop = NoopObserver;
     let mut sr = SyntaxReader::new(reader, &mut noop);
@@ -146,8 +50,8 @@ pub fn parse_segmentation_params(
 
 pub(crate) fn parse_segmentation_params_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
-    seg: &CoreSeqSegView,
-    mfh: Option<&MfhSegView>,
+    seg: &SequenceSegmentConfig,
+    mfh: Option<&MultiFrameHeaderRecord>,
 ) -> Result<SegmentationParams> {
     sr.in_struct("segmentation_params", Some("5.18.7.1"), |sr| {
         let segmentation_enabled = sr.read_flag("segmentation_enabled")?;
@@ -158,8 +62,8 @@ pub(crate) fn parse_segmentation_params_with_reader<O: SyntaxObserver>(
 #[cfg(test)]
 pub(crate) fn parse_inter_segmentation_params(
     reader: &mut BitReader<'_>,
-    seg: &CoreSeqSegView,
-    mfh: Option<&MfhSegView>,
+    seg: &SequenceSegmentConfig,
+    mfh: Option<&MultiFrameHeaderRecord>,
     derived_primary_is_none: Option<bool>,
     frame_is_switch: bool,
 ) -> Result<Option<SegmentationParams>> {
@@ -176,8 +80,8 @@ pub(crate) fn parse_inter_segmentation_params(
 
 pub(crate) fn parse_inter_segmentation_params_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
-    seg: &CoreSeqSegView,
-    mfh: Option<&MfhSegView>,
+    seg: &SequenceSegmentConfig,
+    mfh: Option<&MultiFrameHeaderRecord>,
     derived_primary_is_none: Option<bool>,
     frame_is_switch: bool,
 ) -> Result<Option<SegmentationParams>> {
@@ -202,8 +106,8 @@ pub(crate) fn parse_inter_segmentation_params_with_reader<O: SyntaxObserver>(
 
 fn parse_segmentation_params_body<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
-    seg: &CoreSeqSegView,
-    mfh: Option<&MfhSegView>,
+    seg: &SequenceSegmentConfig,
+    mfh: Option<&MultiFrameHeaderRecord>,
     segmentation_enabled: bool,
     derived_primary_is_none: bool,
     frame_is_switch: bool,
@@ -214,18 +118,21 @@ fn parse_segmentation_params_body<O: SyntaxObserver>(
     let mut segmentation_temporal_update = false;
 
     if segmentation_enabled {
-        let (have_seg_params, allow_change, reuse_source) = if let Some(mfh) = mfh {
-            let have = mfh.mfh_ext_seg_flag == seg.enable_ext_seg;
-            (
-                have,
-                have && mfh.mfh_allow_seg_info_change,
-                Some(mfh.mfh_segment_info),
-            )
-        } else if seg.seq_seg_info_present_flag {
-            (true, seg.seq_allow_seg_info_change, seg.seq_segment_info)
-        } else {
-            (false, false, None)
-        };
+        let (have_seg_params, allow_change, reuse_source) =
+            if let Some((mfh_ext, mfh_allow, mfh_info)) =
+                mfh.and_then(MultiFrameHeaderRecord::seg_info)
+            {
+                let have = mfh_ext == seg.enable_ext_seg;
+                (have, have && mfh_allow, Some(mfh_info))
+            } else if seg.seq_seg_info_present_flag {
+                (
+                    true,
+                    seg.seq_allow_seg_info_change.unwrap_or(false),
+                    seg.segment_info,
+                )
+            } else {
+                (false, false, None)
+            };
 
         reuse_seg_info = if allow_change {
             sr.read_flag("reuse_seg_info")?
@@ -292,36 +199,34 @@ fn parse_segmentation_params_body<O: SyntaxObserver>(
 mod tests {
     use super::*;
     use crate::error::Error;
+    use crate::headers::sequence::SequenceHeaderId;
+    use crate::hls::{MfhId, MultiFrameHeaderRecord};
+    use crate::segment::SegmentInfo;
     use crate::span::ByteOffset;
-
     use crate::test_bits::Bits;
 
-    /// A view with no sequence segment info signalled (§ 5.4.4
-    /// `seq_seg_info_present_flag == 0`).
-    fn no_seq_info_view(max_segments: u8) -> CoreSeqSegView {
-        CoreSeqSegView {
-            seq_seg_info_present_flag: false,
-            seq_allow_seg_info_change: false,
+    fn no_seq_info_view(max_segments: u8) -> SequenceSegmentConfig {
+        SequenceSegmentConfig {
             enable_ext_seg: max_segments == 16,
             max_segments,
-            seq_segment_info: None,
+            seq_seg_info_present_flag: false,
+            seq_allow_seg_info_change: None,
+            segment_info: None,
         }
     }
 
-    /// A view carrying stored sequence feature data (§ 5.4.4
-    /// `seq_seg_info_present_flag == 1`) with segment 7, feature 2 enabled.
-    fn seq_info_view(allow_change: bool) -> CoreSeqSegView {
+    fn seq_info_view(allow_change: bool) -> SequenceSegmentConfig {
         let mut features = [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
         features[7][2] = SegmentFeature {
             enabled: true,
             data: 0,
         };
-        CoreSeqSegView {
-            seq_seg_info_present_flag: true,
-            seq_allow_seg_info_change: allow_change,
+        SequenceSegmentConfig {
             enable_ext_seg: false,
             max_segments: 8,
-            seq_segment_info: Some(SegmentInfo {
+            seq_seg_info_present_flag: true,
+            seq_allow_seg_info_change: Some(allow_change),
+            segment_info: Some(SegmentInfo {
                 num_segments: 8,
                 features,
             }),
@@ -432,7 +337,7 @@ mod tests {
         assert!(params.reuse_seg_info);
         assert_eq!(
             params.features,
-            view.seq_segment_info.unwrap().features,
+            view.segment_info.unwrap().features,
             "reuse copies SeqFeatureEnabled/SeqFeatureData"
         );
         assert!(params.segmentation_update_map);
@@ -452,7 +357,7 @@ mod tests {
         let params = parse_segmentation_params(&mut reader, &view, None).unwrap();
         assert_eq!(reader.consumed_bits(), 2);
         assert!(params.reuse_seg_info);
-        assert_eq!(params.features, view.seq_segment_info.unwrap().features);
+        assert_eq!(params.features, view.segment_info.unwrap().features);
         assert_eq!(params.last_active_seg_id, 7);
     }
 
@@ -500,22 +405,21 @@ mod tests {
         ));
     }
 
-    /// An MFH segmentation view carrying stored feature data with segment 3,
-    /// feature 0 (SEG_LVL_ALT_Q) enabled.
-    fn mfh_seg_view(ext_seg: bool, allow_change: bool) -> MfhSegView {
+    fn mfh_seg_view(ext_seg: bool, allow_change: bool) -> MultiFrameHeaderRecord {
         let mut features = [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
         features[3][0] = SegmentFeature {
             enabled: true,
             data: 9,
         };
-        MfhSegView {
-            mfh_ext_seg_flag: ext_seg,
-            mfh_allow_seg_info_change: allow_change,
-            mfh_segment_info: SegmentInfo {
-                num_segments: 8,
-                features,
-            },
-        }
+        let mut mfh = MultiFrameHeaderRecord::minimal(MfhId::from_raw(1), SequenceHeaderId::ZERO);
+        mfh.mfh_seg_info_present_flag = true;
+        mfh.mfh_ext_seg_flag = Some(ext_seg);
+        mfh.mfh_allow_seg_info_change = Some(allow_change);
+        mfh.mfh_segment_info = Some(SegmentInfo {
+            num_segments: 8,
+            features,
+        });
+        mfh
     }
 
     #[test]
@@ -699,6 +603,7 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     use super::*;
+    use crate::segment::SegmentInfo;
     use crate::span::ByteOffset;
     use proptest::prelude::*;
 
@@ -728,12 +633,12 @@ mod proptests {
                 enabled: true,
                 data: stored_data,
             };
-            let seg = CoreSeqSegView {
-                seq_seg_info_present_flag,
-                seq_allow_seg_info_change,
+            let seg = SequenceSegmentConfig {
                 enable_ext_seg,
                 max_segments,
-                seq_segment_info: has_stored_info.then_some(SegmentInfo {
+                seq_seg_info_present_flag,
+                seq_allow_seg_info_change: Some(seq_allow_seg_info_change),
+                segment_info: has_stored_info.then_some(SegmentInfo {
                     num_segments: max_segments.min(MAX_SEGMENTS as u8),
                     features,
                 }),
@@ -743,13 +648,19 @@ mod proptests {
                 enabled: true,
                 data: mfh_data,
             };
-            let mfh = with_mfh.then_some(MfhSegView {
-                mfh_ext_seg_flag,
-                mfh_allow_seg_info_change,
-                mfh_segment_info: SegmentInfo {
+            let mfh = with_mfh.then(|| {
+                let mut rec = MultiFrameHeaderRecord::minimal(
+                    crate::hls::MfhId::from_raw(1),
+                    crate::headers::sequence::SequenceHeaderId::ZERO,
+                );
+                rec.mfh_seg_info_present_flag = true;
+                rec.mfh_ext_seg_flag = Some(mfh_ext_seg_flag);
+                rec.mfh_allow_seg_info_change = Some(mfh_allow_seg_info_change);
+                rec.mfh_segment_info = Some(SegmentInfo {
                     num_segments: max_segments.min(MAX_SEGMENTS as u8),
                     features: mfh_features,
-                },
+                });
+                rec
             });
             let mut reader = BitReader::new(&data, ByteOffset::new(0));
             let _ = parse_segmentation_params(&mut reader, &seg, mfh.as_ref());

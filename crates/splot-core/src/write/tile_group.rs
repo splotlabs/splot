@@ -6,18 +6,18 @@
 //! `tile_group_payload()` framing parser in [`crate::headers::tile_group`], plus the composing
 //! `tile_group_obu()` writer that sequences them:
 
-use crate::headers::frame::{CoreSeqView, FrameHeaderCore, MfhFrameView};
+use crate::headers::frame::FrameHeaderCore;
+use crate::headers::sequence::SequenceHeader;
 use crate::headers::tile_group::{
     RecordedFrameHeaderBits, TileGroupFraming, TileGroupLayout, TileGroupStructure,
     TileGroupStructureOutcome,
 };
+use crate::hls::MultiFrameHeaderRecord;
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 use crate::write::frame_header_core::write_frame_header_core;
 
-/// Writes the § 5.19 `tile_group_obu()` structure (AV2 v1.0.0 § 5.19,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-19`), the exact inverse of
-/// [`crate::headers::tile_group::parse_tile_group_structure`] on the intra path.
+/// Writes the § 5.19 `tile_group_obu()` structure (AV2 v1.0.0 § 5.19, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-19`), the exact inverse of [`crate::headers::tile_group::parse_tile_group_structure`] on the intra path.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -29,9 +29,7 @@ pub fn write_tile_group_structure(
     write_tile_group_structure_with_bru(writer, structure, layout, None)
 }
 
-/// Writes the § 5.19 `tile_group_obu()` structure, emitting per-tile
-/// `bru_tile_active` flags before `byte_alignment()` when `bru_tile_active`
-/// is `Some` (`use_bru == 1`).
+/// Writes the § 5.19 `tile_group_obu()` structure, emitting per-tile `bru_tile_active` flags before `byte_alignment()` when `bru_tile_active` is `Some` (`use_bru == 1`).
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -127,9 +125,7 @@ fn check_tile_group_structure_encodable(
     Ok(())
 }
 
-/// Writes the § 5.20.1 `tile_group_payload()` per-tile framing (AV2 v1.0.0 § 5.20.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-20-1`), the exact inverse of
-/// [`crate::headers::tile_group::parse_tile_group_framing`] on the intra (non-bridge) path.
+/// Writes the § 5.20.1 `tile_group_payload()` per-tile framing (AV2 v1.0.0 § 5.20.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-20-1`), the exact inverse of [`crate::headers::tile_group::parse_tile_group_framing`] on the intra (non-bridge) path.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -215,12 +211,7 @@ fn check_tile_group_payload_encodable(
     Ok(())
 }
 
-/// Writes a whole **first-tile-group** `tile_group_obu()` payload (AV2 v1.0.0 § 5.19,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-19`), the inverse of the sequence
-/// [`parse_tile_group_prefix`](crate::headers::tile_group::parse_tile_group_prefix), `frame_header()`,
-/// [`parse_tile_group_structure`](crate::headers::tile_group::parse_tile_group_structure), and
-/// [`parse_tile_group_framing`](crate::headers::tile_group::parse_tile_group_framing) for
-/// `is_first_tile_group == 1`.
+/// Writes a whole **first-tile-group** `tile_group_obu()` payload (AV2 v1.0.0 § 5.19, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-19`), the inverse of the sequence [`parse_tile_group_prefix`](crate::headers::tile_group::parse_tile_group_prefix), `frame_header()`, [`parse_tile_group_structure`](crate::headers::tile_group::parse_tile_group_structure), and [`parse_tile_group_framing`](crate::headers::tile_group::parse_tile_group_framing) for `is_first_tile_group == 1`.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -228,8 +219,8 @@ fn check_tile_group_payload_encodable(
 pub fn write_tile_group_obu(
     writer: &mut BitWriter,
     core: &FrameHeaderCore,
-    seq: &CoreSeqView,
-    mfh: Option<&MfhFrameView>,
+    seq: &SequenceHeader,
+    mfh: Option<&MultiFrameHeaderRecord>,
     first_picture_in_tu: bool,
     structure: &TileGroupStructure,
     framing: &TileGroupFraming,
@@ -282,13 +273,7 @@ pub fn write_tile_group_obu(
     writer.append(&scratch)
 }
 
-/// Writes a whole **non-first-tile-group** (continuation) `tile_group_obu()` payload (AV2 v1.0.0
-/// § 5.19, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-19`), the inverse of
-/// [`parse_tile_group_prefix`](crate::headers::tile_group::parse_tile_group_prefix) on the
-/// `is_first_tile_group == 0` path, the `frame_header_copy()` region (§ 5.18.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-1`),
-/// [`parse_tile_group_structure`](crate::headers::tile_group::parse_tile_group_structure), and
-/// [`parse_tile_group_framing`](crate::headers::tile_group::parse_tile_group_framing).
+/// Writes a whole **non-first-tile-group** (continuation) `tile_group_obu()` payload (AV2 v1.0.0 § 5.19, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-19`), the inverse of [`parse_tile_group_prefix`](crate::headers::tile_group::parse_tile_group_prefix) on the `is_first_tile_group == 0` path, the `frame_header_copy()` region (§ 5.18.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-1`), [`parse_tile_group_structure`](crate::headers::tile_group::parse_tile_group_structure), and [`parse_tile_group_framing`](crate::headers::tile_group::parse_tile_group_framing).
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.

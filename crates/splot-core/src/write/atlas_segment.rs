@@ -22,10 +22,7 @@ const MAX_NUM_ATLAS_SEGMENTS: u32 = 256;
 const MAX_ATLAS_COLS: u32 = 64;
 const MAX_ATLAS_ROWS: u32 = 64;
 
-/// Writes an `atlas_segment_info_obu()` body (AV2 v1.0.0 § 5.9), the inverse of
-/// [`crate::headers::atlas_segment::parse_atlas_segment`]. The OBU header and the
-/// extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]);
-/// this writes the typed body only.
+/// Writes an `atlas_segment_info_obu()` body (AV2 v1.0.0 § 5.9), the inverse of [`crate::headers::atlas_segment::parse_atlas_segment`]. The OBU header and the extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.

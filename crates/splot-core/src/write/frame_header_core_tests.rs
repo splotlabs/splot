@@ -11,20 +11,24 @@ pub(super) mod tests {
     /// A representative non-single-picture sequence view (mirrors `info.rs::tests::base_seq`):
     /// OrderHintBits 4, NumRefFrames 8, no long-term ids, full refresh signaling, screen
     /// content forced off, 12-bit frame dimensions, 4096x2304 maximum, grain absent.
-    fn base_seq() -> CoreSeqView {
-        CoreSeqView::new_minimal_intra(4096, 2304).expect("4096x2304 is a valid maximum")
+    fn base_seq() -> SequenceHeader {
+        let mut seq = SequenceHeader::minimal_intra(4096, 2304).expect("4096x2304 is a valid maximum");
+        let inter = seq.inter.as_mut().unwrap();
+        inter.order_hint_bits = 4;
+        inter.num_ref_frames = 8;
+        seq
     }
 
     fn parse(
         data: &[u8],
         obu_type: ObuType,
         first_pic: bool,
-        seq: &CoreSeqView,
+        seq: &SequenceHeader,
     ) -> FrameHeaderCore {
         parse_core_body_for_test(data, obu_type, first_pic, seq, None).unwrap()
     }
 
-    fn write_core(core: &FrameHeaderCore, seq: &CoreSeqView, first_pic: bool) -> Vec<u8> {
+    fn write_core(core: &FrameHeaderCore, seq: &SequenceHeader, first_pic: bool) -> Vec<u8> {
         let mut writer = BitWriter::new();
         write_frame_header_core(&mut writer, core, seq, None, first_pic).unwrap();
         writer.into_bytes()
@@ -58,7 +62,7 @@ pub(super) mod tests {
         data: &[u8],
         obu_type: ObuType,
         first_pic: bool,
-        seq: &CoreSeqView,
+        seq: &SequenceHeader,
     ) -> FrameHeaderCore {
         let core = parse(data, obu_type, first_pic, seq);
         assert_eq!(
@@ -285,7 +289,7 @@ pub(super) mod tests {
             offset: crate::span::ByteOffset::new(0),
         };
         let seq = base_seq();
-        let view = MfhFrameView::from_record(&record, &seq);
+        let view = record;
 
         let mut bits = Bits::default();
         bits.uvlc(1); // cur_mfh_id == 1
@@ -325,7 +329,7 @@ pub(super) mod tests {
     }
 
     /// Builds a valid CLK intra core for mutation in the rejection tests.
-    fn valid_core() -> (FrameHeaderCore, CoreSeqView) {
+    fn valid_core() -> (FrameHeaderCore, SequenceHeader) {
         let seq = base_seq();
         let data = clk_direct_reference_bits().into_bytes();
         let core = parse(&data, ObuType::ClosedLoopKey, true, &seq);
@@ -338,7 +342,7 @@ pub(super) mod tests {
     /// derivation matches (a genuine parsed core is accepted apart from the mutated field).
     fn assert_rejected_what(
         core: &FrameHeaderCore,
-        seq: &CoreSeqView,
+        seq: &SequenceHeader,
         first_pic: bool,
         what: &'static str,
     ) {
@@ -429,8 +433,8 @@ pub(super) mod tests {
     #[test]
     fn reject_refresh_flags_arm_cannot_represent() {
         let mut seq = base_seq();
-        seq.enable_short_refresh_frame_flags = true;
-        seq.max_mlayer_id = 1; // CLK no longer takes the inferred all-frames arm
+        seq.inter.as_mut().unwrap().enable_short_refresh_frame_flags = true;
+        seq.general.max_mlayer_id = crate::types::EmbeddedLayerId::from_bits(1); // CLK no longer takes the inferred all-frames arm
         let mut bits = Bits::default();
         bits.uvlc(0);
         bits.uvlc(0);
@@ -470,9 +474,7 @@ pub(super) mod tests {
     #[test]
     fn single_picture_open_loop_key_round_trips() {
         let mut seq = base_seq();
-        seq.single_picture_header_flag = true;
-        seq.filter.single_picture_header_flag = true;
-        seq.ccso.single_picture_header_flag = true;
+        seq.general.single_picture_header_flag = true;
         let mut bits = Bits::default();
         bits.uvlc(0); // cur_mfh_id == 0
         bits.uvlc(0); // seq_header_id
@@ -499,11 +501,9 @@ pub(super) mod tests {
 
     /// A representative single-picture sequence (mirrors `single_picture_key_round_trips`),
     /// with `single_picture_header_flag` set on every sub-view that consults it.
-    fn single_picture_seq() -> CoreSeqView {
+    fn single_picture_seq() -> SequenceHeader {
         let mut seq = base_seq();
-        seq.single_picture_header_flag = true;
-        seq.filter.single_picture_header_flag = true;
-        seq.ccso.single_picture_header_flag = true;
+        seq.general.single_picture_header_flag = true;
         seq
     }
 
@@ -532,7 +532,7 @@ pub(super) mod tests {
 
     /// Builds a valid single-picture CLK intra core for mutation in the single-picture-gated
     /// rejection tests.
-    fn valid_single_picture_core() -> (FrameHeaderCore, CoreSeqView) {
+    fn valid_single_picture_core() -> (FrameHeaderCore, SequenceHeader) {
         let seq = single_picture_seq();
         let data = single_picture_clk_bits().into_bytes();
         let core = parse(&data, ObuType::ClosedLoopKey, true, &seq);
@@ -565,7 +565,7 @@ pub(super) mod tests {
             mfh_apply_deblocking_filter: [false; 4],
             offset: crate::span::ByteOffset::new(0),
         };
-        let view = MfhFrameView::from_record(&record, &seq);
+        let view = record;
         let mut writer = BitWriter::new();
         let err = write_frame_header_core(&mut writer, &core, &seq, Some(&view), true).unwrap_err();
         assert_eq!(err, WriteError::NonCanonicalFrameHeader { what: "mfh_record" });
@@ -657,7 +657,7 @@ pub(super) mod tests {
     #[test]
     fn reject_non_single_bridge_intra_model() {
         let (mut core, seq) = valid_core();
-        assert!(!seq.single_picture_header_flag);
+        assert!(!seq.general.single_picture_header_flag);
         core.obu_type = ObuType::BridgeFrame;
         core.is_bridge = true;
         core.bridge_frame_ref_idx = Some(0);
@@ -759,8 +759,7 @@ pub(super) mod tests {
     #[test]
     fn reject_single_picture_bridge() {
         let mut seq = base_seq();
-        seq.single_picture_header_flag = true;
-        seq.filter.single_picture_header_flag = true;
+        seq.general.single_picture_header_flag = true;
         let mut bits = Bits::default();
         bits.uvlc(0); // seq_header_id_in_frame_header
         bits.f(5, 3); // bridge_frame_ref_idx = 5 f(CeilLog2(8) == 3) — read before single-pic

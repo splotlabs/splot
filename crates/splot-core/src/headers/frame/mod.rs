@@ -31,10 +31,9 @@ pub use config::IntrabcParams;
 pub(crate) use config::{parse_intrabc_params_full, parse_screen_content_params_full};
 pub use filtering::gdf_per_block_is_coded;
 pub use filtering::{
-    CdefParams, CdefStrengthSet, CdefStrengthSets, CoreSeqFilterView, DeblockingFilterParams,
-    GdfGeometry, GdfParams, InterpolationFilter, MAX_CDEF_STRENGTH_SETS, MfhDeblockingView,
-    gdf_block_size, parse_cdef_params, parse_deblocking_filter_params, parse_gdf_params,
-    read_interpolation_filter,
+    CdefParams, CdefStrengthSet, CdefStrengthSets, DeblockingFilterParams, GdfGeometry, GdfParams,
+    InterpolationFilter, MAX_CDEF_STRENGTH_SETS, gdf_block_size, parse_cdef_params,
+    parse_deblocking_filter_params, parse_gdf_params, read_interpolation_filter,
 };
 pub use get_ref_frames::{
     RESTRICTED_OH, RESTRICTED_ORDER_HINT, RefIdxBuf, ReferenceOrder, ReferenceOrderEntry,
@@ -47,9 +46,8 @@ pub use global_motion::{
     inverse_recenter, parse_global_motion_params, read_global_param, scale_warp_model,
 };
 pub use info::{
-    CoreSeqInterView, CoreSeqView, FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus,
-    FrameReferenceStateView, FrameType, MfhFrameView, SefTrailingBits, parse_frame_header_core,
-    parse_frame_header_core_observed,
+    FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameReferenceStateView,
+    FrameType, SefTrailingBits, parse_frame_header_core, parse_frame_header_core_observed,
 };
 pub use info::{init_core_from_prefix, parse_core_body, parse_core_body_in_layers};
 pub use inter::{
@@ -59,27 +57,23 @@ pub use inter::{
 pub use inter_shared_tail::chosen_primary_is_none;
 pub use quant::get_qindex_ignore_delta_q;
 pub use quant::{
-    CoreSeqQuantView, DeltaQParams, LosslessInfo, MAX_PIC_QM_NUM, QmSetLevels, QuantizationParams,
-    SetupQmParams, get_qindex, parse_delta_q_params, parse_lossless_info,
-    parse_quantization_params, parse_setup_qm_params, read_delta_q,
+    DeltaQParams, LosslessInfo, MAX_PIC_QM_NUM, QmSetLevels, QuantizationParams, SetupQmParams,
+    get_qindex, parse_delta_q_params, parse_lossless_info, parse_quantization_params,
+    parse_setup_qm_params, read_delta_q,
 };
 #[cfg(any(test, feature = "bitstream-writer"))]
 pub use restoration::write_frame_wiener_ns_filter;
 pub use restoration::{
-    CCSO_BAND_NUM, CcsoOffsets, CcsoParams, CcsoPlaneParams, CoreSeqCcsoView,
-    CoreSeqRestorationView, DECODE_NUM_FILTER_CLASSES, FrameRestorationType, LrGeometry, LrParams,
-    LrPlaneParams, LrTemporalReferenceView, MAX_CCSO_OFFSETS, MAX_WIENER_NS_CLASSES,
-    SlotFrameFilterTaps, WienerNsCoeffs, WienerNsFrameFilterBank, WienerNsFrameFilterClass,
-    ccso_quant_step, parse_ccso_params, parse_lr_params, parse_lr_params_for_inter,
-    wiener_ns_coeff_range, wiener_ns_tap_present,
+    CCSO_BAND_NUM, CcsoOffsets, CcsoParams, CcsoPlaneParams, DECODE_NUM_FILTER_CLASSES,
+    FrameRestorationType, LrGeometry, LrParams, LrPlaneParams, LrTemporalReferenceView,
+    MAX_CCSO_OFFSETS, MAX_WIENER_NS_CLASSES, SlotFrameFilterTaps, WienerNsCoeffs,
+    WienerNsFrameFilterBank, WienerNsFrameFilterClass, ccso_quant_step, parse_ccso_params,
+    parse_lr_params, parse_lr_params_for_inter, wiener_ns_coeff_range, wiener_ns_tap_present,
 };
-/// The § 5.18.7.11 / § 5.18.7.12 helpers and constants the
-/// `crate::write::frame_restoration` writer shares with the parser so the two never drift:
-/// the size-signaling base/default and the `indexToTool` table.
 pub use restoration::{
     CCSO_INPUT_INTERVAL, RESTORATION_TILESIZE_MAX, default_restoration_size, lr_plane_tool_table,
 };
-pub use segmentation::{CoreSeqSegView, MfhSegView, SegmentationParams, parse_segmentation_params};
+pub use segmentation::{SegmentationParams, parse_segmentation_params};
 #[cfg(test)]
 pub(crate) use size::parse_frame_size;
 pub use size::{FrameSize, ceil_log2, floor_log2};
@@ -88,13 +82,9 @@ pub use tail::{
     parse_intra_tail, read_tx_mode,
 };
 pub use tiling::uniform_eligible;
-pub use tiling::{CoreSeqTileView, TileInfo, parse_tile_info};
+pub use tiling::{TileInfo, parse_tile_info};
 
 /// A prefix-only parse of the AV2 frame header (AV2 v1.0.0 § 5.18.1 / § 5.18.2).
-///
-/// Only the activation/reference fields are modeled. The `is_*` flags are derived
-/// from `obu_type` (AV2 § 5.18.2), and `seq_header_id_in_frame_header` keeps the raw
-/// `uvlc` value so an out-of-range id can be reported distinctly from an absent one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FrameHeaderPrefix {
@@ -109,13 +99,7 @@ pub struct FrameHeaderPrefix {
     pub is_bridge: bool,
     /// `IsRegular`: derived from `obu_type` per AV2 § 5.18.2.
     pub is_regular: bool,
-    /// `startCVS`: `obu_type == OBU_CLOSED_LOOP_KEY && FirstPictureInTU`
-    /// (AV2 § 5.18.2). `FirstPictureInTU` is decoder state the caller supplies.
-    /// `None` only when the carried type is `OBU_CLOSED_LOOP_KEY` *and* the caller
-    /// withheld `FirstPictureInTU` (the stateless dispatch front door): startCVS is
-    /// then unknown rather than fabricated `false`. For every non-CLK type
-    /// the derivation does not consult `FirstPictureInTU`, so it is always
-    /// `Some(false)` regardless of the input.
+    /// `startCVS`: `obu_type == OBU_CLOSED_LOOP_KEY && FirstPictureInTU` (AV2 § 5.18.2). `FirstPictureInTU` is decoder state the caller supplies. `None` only when the carried type is `OBU_CLOSED_LOOP_KEY` *and* the caller withheld `FirstPictureInTU` (the stateless dispatch front door): startCVS is then unknown rather than fabricated `false`. For every non-CLK type the derivation does not consult `FirstPictureInTU`, so it is always `Some(false)` regardless of the input.
     pub starts_cvs: Option<bool>,
     /// `cur_mfh_id` (inferred `0` for bridge frames). The raw value may be out of
     /// range; gate on [`MfhId::in_range`].
@@ -123,9 +107,7 @@ pub struct FrameHeaderPrefix {
     /// `seq_header_id_in_frame_header` raw `uvlc` value, present only when
     /// `cur_mfh_id == 0`. May be out of range (`>= MAX_SEQ_NUM`).
     pub seq_header_id_in_frame_header: Option<u32>,
-    /// The directly referenced sequence header when `cur_mfh_id == 0` and
-    /// `seq_header_id_in_frame_header` is in range. `None` when out of range or when
-    /// `cur_mfh_id > 0` (the validator resolves that path through the MFH record).
+    /// The directly referenced sequence header when `cur_mfh_id == 0` and `seq_header_id_in_frame_header` is in range. `None` when out of range or when `cur_mfh_id > 0` (the validator resolves that path through the MFH record).
     pub referenced_sequence_header_id: Option<SequenceHeaderId>,
     /// Bits consumed by this prefix parse (not the whole frame header).
     pub consumed_bits: u64,
@@ -145,21 +127,8 @@ pub(crate) const fn derive_is_regular(obu_type: ObuType) -> bool {
 
 /// Parses the `frame_header_info()` activation prefix (AV2 v1.0.0 § 5.18.2).
 ///
-/// `obu_type` is the OBU whose payload this frame header belongs to, and
-/// `first_picture_in_tu` is the decoder-state `FirstPictureInTU` used only to derive
-/// `startCVS`. Pass `Some(known)` on a stateful path that tracks `FirstPictureInTU`;
-/// pass `None` on the stateless dispatch front door that does not. Per AV2 § 5.18.2,
-/// `startCVS = obu_type == OBU_CLOSED_LOOP_KEY && FirstPictureInTU`, so the derivation
-/// consults the input *only* for `OBU_CLOSED_LOOP_KEY`: a non-CLK type is always
-/// `Some(false)`, and a CLK with a withheld input is `None` (unknown, not a
-/// fabricated `false`). The parser reads `cur_mfh_id` (unless this is a bridge frame,
-/// where it is inferred `0`) and, when `cur_mfh_id == 0`, `seq_header_id_in_frame_header`.
-/// It stops immediately afterward.
-///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or
-/// [`Error::InvalidUvlc`](crate::error::Error::InvalidUvlc) if the payload ends or is
-/// malformed before the activation fields can be read.
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or [`Error::InvalidUvlc`](crate::error::Error::InvalidUvlc) if the payload ends or is malformed before the activation fields can be read.
 pub fn parse_frame_header_prefix(
     reader: &mut BitReader<'_>,
     obu_type: ObuType,
@@ -174,8 +143,7 @@ pub fn parse_frame_header_prefix(
 /// while reporting syntax fields and bit spans to `observer`.
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or
-/// [`Error::InvalidUvlc`](crate::error::Error::InvalidUvlc).
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or [`Error::InvalidUvlc`](crate::error::Error::InvalidUvlc).
 pub fn parse_frame_header_prefix_observed(
     reader: &mut BitReader<'_>,
     obu_type: ObuType,

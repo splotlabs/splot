@@ -10,8 +10,8 @@ use splot_core::bitio::BitReader;
 
 use splot_core::headers::film_grain::{FilmGrainModel, MAX_FILM_GRAIN, parse_film_grain};
 use splot_core::headers::frame::{
-    CoreSeqQuantView, FilmGrainConfig, FrameHeaderCore, FrameHeaderParseInput,
-    FrameHeaderParseStatus, FrameReferenceStateView, FrameType, parse_frame_header_core,
+    FilmGrainConfig, FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus,
+    FrameReferenceStateView, FrameType, parse_frame_header_core,
 };
 use splot_core::headers::sequence::{
     ChromaFormatIdc, CroppingWindow, ProfileIdc, SequenceHeader, parse_sequence_header,
@@ -60,14 +60,13 @@ pub fn deblock_quant_deltas(
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,
 ) -> deblock::DeblockQuantDeltas {
-    let (Some(tq), Some(quant)) = (
-        sequence.transform_quant_entropy.as_ref(),
-        core.quantization_params,
-    ) else {
+    let Some(quant) = core.quantization_params else {
         return deblock::DeblockQuantDeltas::ZERO;
     };
-    let seq_quant = CoreSeqQuantView::from_sequence_configs(&sequence.general, tq);
-    deblock::DeblockQuantDeltas::from_frame_quant(quant, seq_quant.base_uv_ac_delta_q)
+    if sequence.transform_quant_entropy.is_none() {
+        return deblock::DeblockQuantDeltas::ZERO;
+    }
+    deblock::DeblockQuantDeltas::from_frame_quant(quant, sequence.base_uv_ac_delta_q())
 }
 
 #[doc(hidden)]

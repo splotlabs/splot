@@ -7,7 +7,7 @@ use crate::encoder_syntax::{
 use crate::headers::{FrameFilterParams, FrameTiles, KeyFrameTxParams, build_key_frame_header};
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
-use splot_core::headers::frame::{CcsoOffsets, CcsoPlaneParams, CoreSeqView};
+use splot_core::headers::frame::{CcsoOffsets, CcsoPlaneParams};
 use splot_core::headers::frame::{
     FrameHeaderCore, FrameHeaderParseInput, FrameReferenceStateView, parse_frame_header_core,
 };
@@ -326,7 +326,7 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
     let coded = coded.pop().unwrap();
     let (seq, _) = headers(&coded.temporal_unit);
     assert_eq!(seq.filter.unwrap().disable_loopfilters_across_tiles, tiled);
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let (_, recon, start, ..) = coded.reference.unwrap();
     let cases = [
         ccso_plane((false, 2, false), (1, 0, 3), |k| ((k * 5 + 3) % 8) as u8),

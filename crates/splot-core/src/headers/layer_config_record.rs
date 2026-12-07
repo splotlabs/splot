@@ -231,9 +231,7 @@ pub struct LcrFormatInfo {
 pub struct LcrXlayerColorInfo {
     /// `layer_color_description_idc[isGlobal][xId]` (`rg(2)`).
     pub color_description_idc: u32,
-    /// `(layer_color_primaries, layer_transfer_characteristics,
-    /// layer_matrix_coefficients)` (`f(8)` each), present only when
-    /// `layer_color_description_idc == 0`.
+    /// `(layer_color_primaries, layer_transfer_characteristics, layer_matrix_coefficients)` (`f(8)` each), present only when `layer_color_description_idc == 0`.
     pub primaries: Option<(u8, u8, u8)>,
     /// `layer_full_range_flag` (`f(1)`).
     pub full_range_flag: bool,
@@ -299,15 +297,8 @@ pub struct LcrEmbeddedLayer {
 /// Parses `layer_config_record_obu()` (AV2 v1.0.0 § 5.8) for an OBU whose header
 /// carries `xlayer_id`.
 ///
-/// The full § 5.8 syntax is read; the parser never skips payload bits. Reserved-zero
-/// fields are retained rather than rejected, so `splot-validate` can report a non-zero
-/// value (AV2 § 6.8).
-///
 /// # Errors
-/// Returns descriptor errors (`uvlc`/`rg`/`leb128`), [`Error::InvalidByteAlignment`]
-/// for non-zero alignment bits, [`Error::InvalidLayerConfigRecord`] if a global
-/// payload's parsed content exceeds its declared size, or [`Error::UnexpectedEof`] if
-/// the payload ends mid-field.
+/// Returns descriptor errors (`uvlc`/`rg`/`leb128`), [`Error::InvalidByteAlignment`] for non-zero alignment bits, [`Error::InvalidLayerConfigRecord`] if a global payload's parsed content exceeds its declared size, or [`Error::UnexpectedEof`] if the payload ends mid-field.
 pub fn parse_layer_config_record(
     reader: &mut BitReader<'_>,
     xlayer_id: ExtendedLayerId,
@@ -321,8 +312,7 @@ pub fn parse_layer_config_record(
 /// fields and bit spans to `observer`.
 ///
 /// # Errors
-/// Returns descriptor errors, [`Error::InvalidByteAlignment`],
-/// [`Error::InvalidLayerConfigRecord`], or [`Error::UnexpectedEof`].
+/// Returns descriptor errors, [`Error::InvalidByteAlignment`], [`Error::InvalidLayerConfigRecord`], or [`Error::UnexpectedEof`].
 pub fn parse_layer_config_record_observed(
     reader: &mut BitReader<'_>,
     xlayer_id: ExtendedLayerId,
@@ -814,10 +804,6 @@ mod tests {
 
     use crate::test_bits::Bits;
 
-    /// The fixed `lcr_global_info()` prefix with every optional section absent.
-    ///
-    /// `xlayer_map` selects the associated extended layers; the three present flags and
-    /// the atlas flag are caller-controlled, the rest are zero.
     fn global_prefix(
         global_id: u32,
         xlayer_map: u32,
@@ -846,9 +832,6 @@ mod tests {
         bits
     }
 
-    /// A minimal `lcr_xlayer_info()` with all present flags clear (one byte: four flag
-    /// bits then four alignment bits). When `global_atlas` is set, the else-branch
-    /// `f(8)` atlas triple follows for the global case.
     fn minimal_xlayer_info(global_atlas: bool) -> Bits {
         let mut bits = Bits::default();
         bits.bit(0); // lcr_rep_info_present_flag

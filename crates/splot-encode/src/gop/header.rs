@@ -14,7 +14,7 @@ use crate::headers::{
     encode_tip_output_frame_obu,
 };
 use splot_core::headers::frame::{
-    CoreSeqView, FrameHeaderCore, FrameSize, InterpolationFilter, REFS_PER_FRAME, TipGlobalMv,
+    FrameHeaderCore, FrameSize, InterpolationFilter, REFS_PER_FRAME, TipGlobalMv,
 };
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::tile::{MAX_TILE_COLS, MAX_TILE_ROWS, TileStarts};
@@ -34,7 +34,7 @@ use super::{GopFrame, ShowExistingFlags, SwitchKind};
 pub(crate) fn frame_tiles(
     config: &Config,
     preset: &PresetParams,
-    (params, view): (&EncoderStreamParams, &CoreSeqView),
+    (params, view): (&EncoderStreamParams, &SequenceHeader),
 ) -> Result<FrameTiles> {
     let refused = |reason| Error::InvalidTiles {
         tiles: Box::new(config.tiles.clone()),
@@ -200,7 +200,7 @@ pub(crate) type FrameTools = (
 /// `tlayer` of the frame it shows; with `multi_frame_header` it codes
 /// `cur_mfh_id = 1`.
 pub(crate) fn show_existing_unit(
-    view: &CoreSeqView,
+    view: &SequenceHeader,
     slot: u32,
     order_hint: Option<u32>,
     (film_grain, multi_frame_header, sef_flags, metadata): (
@@ -254,7 +254,7 @@ impl GopFrame {
     /// `OrderHint`, so the `OrderHint` the decoder derives must equal it.
     pub(crate) fn header(
         &self,
-        view: &CoreSeqView,
+        view: &SequenceHeader,
         refs: &EncoderReferences,
         qindex: u32,
         filters: &FrameFilterParams,
@@ -273,7 +273,7 @@ impl GopFrame {
     /// [`Self::header`] with optional § 5.18.2 BRU parameters.
     pub(crate) fn header_with_bru(
         &self,
-        view: &CoreSeqView,
+        view: &SequenceHeader,
         refs: &EncoderReferences,
         qindex: u32,
         filters: &FrameFilterParams,
@@ -334,7 +334,7 @@ impl GopFrame {
     #[cfg(test)]
     pub(crate) fn temporal_unit(
         &self,
-        seq_view: (&SequenceHeader, &CoreSeqView),
+        seq: &SequenceHeader,
         refs: &EncoderReferences,
         (qindex, filters, (tx, compound, mv_tools, layout)): (u32, &FrameFilterParams, FrameTools),
         core: &FrameHeaderCore,
@@ -342,7 +342,7 @@ impl GopFrame {
         obus: (&[u8], &[u8], ExtendedLayerId),
     ) -> Result<Vec<u8>> {
         self.temporal_unit_with_bru(
-            seq_view,
+            seq,
             refs,
             (qindex, filters, (tx, compound, mv_tools, layout)),
             core,
@@ -357,7 +357,7 @@ impl GopFrame {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn temporal_unit_with_bru(
         &self,
-        (seq, view): (&SequenceHeader, &CoreSeqView),
+        seq: &SequenceHeader,
         refs: &EncoderReferences,
         (qindex, filters, (tx, compound, mv_tools, layout)): (u32, &FrameFilterParams, FrameTools),
         core: &FrameHeaderCore,
@@ -387,7 +387,7 @@ impl GopFrame {
                 });
             }
             let tools = (tx, compound, mv_tools, layout);
-            let core = self.header(view, refs, qindex, filters, tools)?;
+            let core = self.header(seq, refs, qindex, filters, tools)?;
             return encode_key_frame_temporal_unit(
                 seq,
                 &core,
@@ -399,7 +399,7 @@ impl GopFrame {
             .map_err(header_error);
         }
         let header = inter_header(
-            view,
+            seq,
             refs,
             &self.inter_params(
                 refs,
@@ -440,7 +440,7 @@ impl GopFrame {
     #[inline(never)]
     pub(crate) fn bru_inactive_unit(
         &self,
-        view: &CoreSeqView,
+        view: &SequenceHeader,
         refs: &EncoderReferences,
         bru_slot: u32,
         (qindex, tx): (u32, KeyFrameTxParams),
@@ -514,7 +514,7 @@ impl GopFrame {
     /// coded only with `enable_tip_explicit_qp`.
     pub(crate) fn tip_output_unit(
         &self,
-        view: &CoreSeqView,
+        view: &SequenceHeader,
         refs: &EncoderReferences,
         ref_frame_idx: &[u32],
         (tip, film_grain, plane_delta_q, frame_size): (
@@ -643,7 +643,7 @@ impl GopFrame {
 /// loaded from its reference, as the decoder loads them (§ 5.18.7.12); the
 /// `INTRA_ONLY_FRAME` header of `params` when `intra_only`.
 fn inter_header(
-    view: &CoreSeqView,
+    view: &SequenceHeader,
     refs: &EncoderReferences,
     params: &InterFrameParams,
     intra_only: bool,
@@ -663,7 +663,7 @@ fn inter_header(
 /// the reference the decoder derives (§ 5.18.2) is the explicit one, which
 /// keeps the CDFs and every `DerivedPrimaryRefFrame` use.
 fn choose_inter_header(
-    view: &CoreSeqView,
+    view: &SequenceHeader,
     refs: &EncoderReferences,
     params: &InterFrameParams,
 ) -> core::result::Result<EncodedFrameHeader, EncoderHeaderError> {

@@ -31,16 +31,6 @@ pub(crate) struct ScreenContentParams {
     pub force_integer_mv: bool,
 }
 
-/// Parses `screen_content_params()` (AV2 v1.0.0 § 5.18.3.3) and returns both
-/// `allow_screen_content_tools` and `force_integer_mv`.
-///
-/// `seq_force_screen_content_tools` and `seq_force_integer_mv` come from the active
-/// sequence's `sequence_scc_config()` (§ 5.4.7). When a field is forced by the
-/// sequence, no bit is read; only the `SELECT_*` sentinel reads a flag.
-///
-/// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if a signaled
-/// flag cannot be read.
 #[cfg(test)]
 pub(crate) fn parse_screen_content_params_full(
     reader: &mut BitReader<'_>,
@@ -99,9 +89,7 @@ pub(crate) fn parse_screen_content_params_with_reader<O: SyntaxObserver>(
     })
 }
 
-/// Every field `intrabc_params()` reads (AV2 v1.0.0 § 5.18.3.4). Each conditionally-read
-/// field is `Some` exactly when the bit was present in the bitstream, so the structure is a
-/// faithful, byte-exact record of the syntax (consumed by the § 5.18.3.4 writer).
+/// Every field `intrabc_params()` reads (AV2 v1.0.0 § 5.18.3.4). Each conditionally-read field is `Some` exactly when the bit was present in the bitstream, so the structure is a faithful, byte-exact record of the syntax (consumed by the § 5.18.3.4 writer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntrabcParams {
     /// `allow_intrabc` `f(1)` (always read).
@@ -117,19 +105,6 @@ pub struct IntrabcParams {
     pub max_bvp_drl_bits_minus_1: Option<u32>,
 }
 
-/// Parses `intrabc_params()` (AV2 v1.0.0 § 5.18.3.4) and returns every field it reads.
-///
-/// `frame_is_intra` is `FrameIsIntra`; `allow_frame_max_bvp_drl_bits` comes from the
-/// active sequence's `sequence_inter_config()` (§ 5.4.6). The conditionally-read
-/// `allow_global_intrabc` / `allow_local_intrabc` / `change_bvp_drl` /
-/// `max_bvp_drl_bits_minus_1` are `Some` exactly when their bit was present, so the result
-/// records the syntax byte-for-byte even though the decode process derives nothing from them
-/// on the modeled path.
-///
-/// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or
-/// [`Error::InvalidNs`](crate::error::Error::InvalidNs) if a signaled field is
-/// truncated.
 #[cfg(test)]
 pub(crate) fn parse_intrabc_params_full(
     reader: &mut BitReader<'_>,

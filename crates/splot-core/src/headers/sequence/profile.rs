@@ -6,21 +6,7 @@
 
 use super::ChromaFormatIdc;
 
-/// The AV2 profile a `seq_profile_idc` (AV2 v1.0.0 § 5.4.1) or `multistream_profile_idc`
-/// (§ 5.6) value names. Both 5-bit fields share this value space, defined by Annex A.2
-/// Table A.1 (docs/spec/av2/1.0.0/annex-a-profiles-levels-and-tiers.md, mirror lines 59-90).
-/// Feature: `AV2-A-PROFILES`.
-///
-/// The raw 5-bit value returned by [`Self::get`] is the canonical identity: equality,
-/// ordering, hashing, and the [`Self::is_reserved`] / [`Self::is_configurable`] classifiers
-/// are all defined in terms of it, not the enum variant. [`Self::from_bits`] (the only
-/// constructor the parsers use) masks its argument to 5 bits and places `5..=30` in
-/// `Reserved`, so every value the codebase produces is canonical (`Reserved` holds only
-/// `5..=30`). Defining the traits on `get()` means even a hand-constructed `Reserved(31)`
-/// behaves as the value 31 (== `Configurable`) rather than corrupting ordering or
-/// classification — the public `Reserved(u8)` payload cannot break the value-space invariant.
-/// Reserved values are parseable but conform to no profile of this version (the validator
-/// flags them via `annex-a/profile-reserved`).
+/// The AV2 profile a `seq_profile_idc` (AV2 v1.0.0 § 5.4.1) or `multistream_profile_idc` (§ 5.6) value names. Both 5-bit fields share this value space, defined by Annex A.2 Table A.1 (docs/spec/av2/1.0.0/annex-a-profiles-levels-and-tiers.md, mirror lines 59-90). Feature: `AV2-A-PROFILES`.
 #[derive(Debug, Clone, Copy)]
 pub enum ProfileIdc {
     /// `Main_420_10_IP0` (`seq_profile_idc == 0`, Table A.1 line 64).
@@ -36,16 +22,12 @@ pub enum ProfileIdc {
     /// Reserved (`seq_profile_idc` in `5..=30`, Table A.1 line 85); conforms to no profile.
     /// `from_bits` only ever places `5..=30` here.
     Reserved(u8),
-    /// `Configurable` (`seq_profile_idc == 31`, Table A.1 line 87): constraints come from
-    /// `chroma_format_idc` / `bit_depth_idc` / `SeqMaxMlayerCnt` and the multi-sequence
-    /// configuration, not the profile id.
+    /// `Configurable` (`seq_profile_idc == 31`, Table A.1 line 87): constraints come from `chroma_format_idc` / `bit_depth_idc` / `SeqMaxMlayerCnt` and the multi-sequence configuration, not the profile id.
     Configurable,
 }
 
 impl ProfileIdc {
-    /// Creates a profile id from the 5-bit `seq_profile_idc` / `multistream_profile_idc`
-    /// field. The argument is masked to 5 bits, so every input maps to a canonical value
-    /// (reserved values `5..=30` keep their raw value in `Reserved`).
+    /// Creates a profile id from the 5-bit `seq_profile_idc` / `multistream_profile_idc` field. The argument is masked to 5 bits, so every input maps to a canonical value (reserved values `5..=30` keep their raw value in `Reserved`).
     #[must_use]
     pub const fn from_bits(value: u8) -> Self {
         match value & 0x1F {
@@ -73,9 +55,7 @@ impl ProfileIdc {
         }
     }
 
-    /// Returns `true` for a reserved profile (`seq_profile_idc` in `5..=30`, Table A.1
-    /// line 85), which conforms to no profile of this version. Defined on the raw value so a
-    /// hand-constructed `Reserved(31)` is correctly not reserved (it is the value 31).
+    /// Returns `true` for a reserved profile (`seq_profile_idc` in `5..=30`, Table A.1 line 85), which conforms to no profile of this version. Defined on the raw value so a hand-constructed `Reserved(31)` is correctly not reserved (it is the value 31).
     #[must_use]
     pub const fn is_reserved(self) -> bool {
         matches!(self.get(), 5..=30)
@@ -88,10 +68,7 @@ impl ProfileIdc {
         self.get() == 31
     }
 
-    /// Returns `true` when `chroma` is in this profile's allowed `chroma_format_idc` set
-    /// (Table A.1, mirror lines 61-90): 400 and 420 for profiles 0-2, plus 422 for
-    /// profile 3, plus 444 for profile 4, and every format for Configurable. A reserved
-    /// profile has no allowed set and returns `false`.
+    /// Returns `true` when `chroma` is in this profile's allowed `chroma_format_idc` set (Table A.1, mirror lines 61-90): 400 and 420 for profiles 0-2, plus 422 for profile 3, plus 444 for profile 4, and every format for Configurable. A reserved profile has no allowed set and returns `false`.
     #[must_use]
     pub const fn allows_chroma(self, chroma: ChromaFormatIdc) -> bool {
         match self.get() {
@@ -112,9 +89,7 @@ impl ProfileIdc {
         }
     }
 
-    /// Returns `BitrateProfileFactor` (Annex A.2 Table A.2) in thousandths:
-    /// 1000 for profiles 0-2, 1667 for 3 and 2500 for 4. The Configurable
-    /// and reserved profiles define none.
+    /// Returns `BitrateProfileFactor` (Annex A.2 Table A.2) in thousandths: 1000 for profiles 0-2, 1667 for 3 and 2500 for 4. The Configurable and reserved profiles define none.
     #[must_use]
     pub const fn bitrate_factor_milli(self) -> Option<u32> {
         match self.get() {

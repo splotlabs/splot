@@ -108,9 +108,6 @@ pub(super) fn write_aggregate_info_fields(
     writer.write_bits_u8(max_interop, 4)
 }
 
-/// Writes the shared 16-bit sequence profile/tier/level layout used by
-/// `lcr_seq_profile_tier_level_info()` (§ 5.8.4) and
-/// `ops_seq_profile_tier_level_info()` (§ 5.11.2).
 pub(super) fn write_seq_ptl_fields(
     writer: &mut BitWriter,
     profile_idc: u8,

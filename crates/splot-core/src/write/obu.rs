@@ -14,11 +14,7 @@ use crate::types::{EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType};
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 
-/// Writes an OBU header (AV2 v1.0.0 § 5.2.2,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-2-2`), the inverse of
-/// [`crate::obu::read_obu_header_from_slice`]. MSB-first: one byte without the
-/// extension, two bytes with it. No size prefix is written (Annex B framing is
-/// [`write_annexb_obu`]).
+/// Writes an OBU header (AV2 v1.0.0 § 5.2.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-2-2`), the inverse of [`crate::obu::read_obu_header_from_slice`]. MSB-first: one byte without the extension, two bytes with it. No size prefix is written (Annex B framing is [`write_annexb_obu`]).
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -83,10 +79,7 @@ fn check_field_width(value: u8, width_bits: u32) -> WriteResult<()> {
     Ok(())
 }
 
-/// Writes the one-byte OBU extension (`obu_mlayer_id` f(3), `obu_xlayer_id` f(5);
-/// AV2 v1.0.0 § 5.2.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-2-2`). Called
-/// by [`write_obu_header`] when the extension is present;
-/// public for symmetry and direct testing.
+/// Writes the one-byte OBU extension (`obu_mlayer_id` f(3), `obu_xlayer_id` f(5); AV2 v1.0.0 § 5.2.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-2-2`). Called by [`write_obu_header`] when the extension is present; public for symmetry and direct testing.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -109,11 +102,7 @@ fn obu_total_len(header_size_bytes: u8, payload_len: usize) -> WriteResult<u32> 
     u32::try_from(total).map_err(|_| WriteError::ObuTooLarge { total })
 }
 
-/// Writes one Annex B framed OBU: `leb128(num_bytes_in_obu)` then the OBU header then
-/// the payload bytes, where `num_bytes_in_obu == header_size_bytes + payload.len()`
-/// (AV2 v1.0.0 Annex B § B.2,
-/// `docs/spec/av2/1.0.0/annex-b-length-delimited-bitstream-format.md#s-annex-b-2`).
-/// The inverse of one [`crate::annexb`] OBU envelope.
+/// Writes one Annex B framed OBU: `leb128(num_bytes_in_obu)` then the OBU header then the payload bytes, where `num_bytes_in_obu == header_size_bytes + payload.len()` (AV2 v1.0.0 Annex B § B.2, `docs/spec/av2/1.0.0/annex-b-length-delimited-bitstream-format.md#s-annex-b-2`). The inverse of one [`crate::annexb`] OBU envelope.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.

@@ -13,8 +13,8 @@ use crate::headers::stream::{
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{
-    CoreSeqView, FrameHeaderParseInput, FrameHeaderParseStatus, FrameReferenceStateView, FrameSize,
-    FrameType, QuantizationParams, parse_frame_header_core,
+    FrameHeaderParseInput, FrameHeaderParseStatus, FrameReferenceStateView, FrameSize, FrameType,
+    QuantizationParams, parse_frame_header_core,
 };
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use splot_core::span::ByteOffset;
@@ -90,7 +90,10 @@ fn test_seq(
     num_ref_frames: u8,
     short_refresh: bool,
     seq_header_id: u8,
-) -> (splot_core::headers::sequence::SequenceHeader, CoreSeqView) {
+) -> (
+    splot_core::headers::sequence::SequenceHeader,
+    splot_core::headers::sequence::SequenceHeader,
+) {
     test_seq_with_tlayer(
         width,
         height,
@@ -108,7 +111,10 @@ fn test_seq_with_tlayer(
     short_refresh: bool,
     seq_header_id: u8,
     max_tlayer_id: u8,
-) -> (splot_core::headers::sequence::SequenceHeader, CoreSeqView) {
+) -> (
+    splot_core::headers::sequence::SequenceHeader,
+    splot_core::headers::sequence::SequenceHeader,
+) {
     let params = EncoderStreamParams {
         width,
         height,
@@ -124,7 +130,7 @@ fn test_seq_with_tlayer(
         },
     };
     let seq = build_encoder_sequence_header(&params).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     (seq, view)
 }
 
@@ -362,7 +368,7 @@ fn bridge_frame_rejects_invalid_oversized_out_of_scale_and_truncated_inputs() {
         },
     };
     let sp_seq = build_encoder_sequence_header(&sp_params).unwrap();
-    let sp_view = CoreSeqView::from_sequence(&sp_seq).unwrap();
+    let sp_view = sp_seq.clone();
     assert!(matches!(
         build_bridge_frame_header(
             &sp_view,

@@ -57,9 +57,6 @@ impl BufferRemovalTiming {
     }
 
     /// Returns `(br_ops_id, br_ops_cnt)` for the OPS-dependent form, else `None`.
-    ///
-    /// Lets callers in other crates resolve the referenced OPS without matching the
-    /// `#[non_exhaustive]` enum.
     #[must_use]
     pub fn ops_reference(&self) -> Option<(u8, u8)> {
         match self {
@@ -108,9 +105,7 @@ pub struct BufferRemovalOpTiming {
 /// Parses a `buffer_removal_timing_obu()` (AV2 v1.0.0 § 5.12).
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or
-/// [`Error::InvalidRg`](crate::error::Error::InvalidRg) from [`BitReader`] when the
-/// input is truncated or a `rg(4)` code is malformed.
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or [`Error::InvalidRg`](crate::error::Error::InvalidRg) from [`BitReader`] when the input is truncated or a `rg(4)` code is malformed.
 pub fn parse_buffer_removal_timing(reader: &mut BitReader<'_>) -> Result<BufferRemovalTiming> {
     let mut noop = NoopObserver;
     let mut sr = SyntaxReader::new(reader, &mut noop);
@@ -121,9 +116,7 @@ pub fn parse_buffer_removal_timing(reader: &mut BitReader<'_>) -> Result<BufferR
 /// syntax fields and bit spans to `observer`.
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or
-/// [`Error::InvalidRg`](crate::error::Error::InvalidRg) when the input is
-/// truncated or a `rg(4)` code is malformed.
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or [`Error::InvalidRg`](crate::error::Error::InvalidRg) when the input is truncated or a `rg(4)` code is malformed.
 pub fn parse_buffer_removal_timing_observed(
     reader: &mut BitReader<'_>,
     observer: &mut dyn SyntaxObserver,

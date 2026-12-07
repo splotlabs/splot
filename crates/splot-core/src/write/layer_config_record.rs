@@ -38,10 +38,7 @@ impl XlayerCtx {
     }
 }
 
-/// Writes a `layer_config_record_obu()` body (AV2 v1.0.0 § 5.8), the inverse of
-/// [`crate::headers::layer_config_record::parse_layer_config_record`]. The OBU header and
-/// the extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]);
-/// this writes the typed body only.
+/// Writes a `layer_config_record_obu()` body (AV2 v1.0.0 § 5.8), the inverse of [`crate::headers::layer_config_record::parse_layer_config_record`]. The OBU header and the extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.

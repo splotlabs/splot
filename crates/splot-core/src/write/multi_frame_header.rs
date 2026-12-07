@@ -14,10 +14,7 @@ const FRAME_SIZE_BITS_F4: u32 = 4;
 const EXT_SEG_NUM_SEGMENTS: u8 = 16;
 const BASE_SEG_NUM_SEGMENTS: u8 = 8;
 
-/// Writes a `multi_frame_header_obu()` body (AV2 v1.0.0 § 5.7), the inverse of
-/// [`crate::hls::parse_multi_frame_header`]. The OBU header and the extensible OBU tail
-/// are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed
-/// body only.
+/// Writes a `multi_frame_header_obu()` body (AV2 v1.0.0 § 5.7), the inverse of [`crate::hls::parse_multi_frame_header`]. The OBU header and the extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.

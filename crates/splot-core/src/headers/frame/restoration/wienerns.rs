@@ -14,7 +14,7 @@ use crate::write::bit_writer::BitWriter;
 #[cfg(any(test, feature = "bitstream-writer"))]
 use crate::write::error::{WriteError, WriteResult};
 
-use super::CoreSeqRestorationView;
+use crate::headers::sequence::SequenceFilterConfig;
 
 const WIENER_NS_LUMA_COEFFS: usize = 16;
 const WIENER_NS_CHROMA_COEFFS: usize = 18;
@@ -77,7 +77,7 @@ const SHUFFLED_INDEX: [usize; 64] = [
 ];
 
 /// The resolved frame-level `FrameLrWienerNs[plane]` bank.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct WienerNsFrameFilterBank {
     /// One resolved class entry per `numClasses`, held inline: AV2 bounds a
     /// bank at `MAX_WIENER_NS_CLASSES` classes.
@@ -92,7 +92,7 @@ pub const MAX_WIENER_NS_CLASSES: usize = 16;
 pub type WienerNsCoeffs = crate::tile::InlineVec<i16, WIENER_NS_CHROMA_COEFFS>;
 
 /// One class from a resolved frame-level Wiener NS filter bank.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct WienerNsFrameFilterClass {
     /// The frame-filter match index selected before the merge flags, or the class ordinal
     /// for a bank copied by the frame-header temporal-prediction arm.
@@ -103,6 +103,7 @@ pub struct WienerNsFrameFilterClass {
     /// `refBank[c]`; the frame-level fixed-coded path always selects bank slot `0`.
     pub ref_bank: u8,
     /// The decoded subset for an explicitly coded class, or `None` when `merged`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub subset: Option<u8>,
     /// `wiener_ns_uv_sym`, only meaningful for chroma classes with `subset > 0`.
     pub wiener_ns_uv_sym: bool,
@@ -110,12 +111,6 @@ pub struct WienerNsFrameFilterClass {
     pub coeffs: WienerNsCoeffs,
 }
 
-/// Parses a § 5.18 frame-level Wiener-NS filter bank. `ref_taps` are the
-/// retained taps of the § 5.18 `search_frame_filters` reference entries, in
-/// order; a `Some(None)` entry is a stored reference whose bank was LR
-/// temporal-copied rather than locally parsed, so a match that selects it
-/// fails closed. An absent entry (a counts-only caller supplies no taps)
-/// keeps the bit-exact index parse with the unresolved value's zero seed.
 #[cfg(test)]
 fn parse_frame_wiener_ns_filter_for_test(
     reader: &mut BitReader<'_>,
@@ -123,7 +118,7 @@ fn parse_frame_wiener_ns_filter_for_test(
     num_filter_classes: u8,
     num_ref_filters: usize,
     ref_taps: &[Option<&[i16]>],
-    view: CoreSeqRestorationView,
+    view: &SequenceFilterConfig,
 ) -> Result<WienerNsFrameFilterBank> {
     SyntaxReader::with_noop(reader, |sr| {
         parse_frame_wiener_ns_filter(
@@ -143,7 +138,7 @@ pub(super) fn parse_frame_wiener_ns_filter<O: SyntaxObserver>(
     num_filter_classes: u8,
     num_ref_filters: usize,
     ref_taps: &[Option<&[i16]>],
-    view: CoreSeqRestorationView,
+    view: &SequenceFilterConfig,
 ) -> Result<WienerNsFrameFilterBank> {
     sr.in_struct("read_wienerns_filter", Some("5.20.10.6"), |sr| {
         let plane_is_chroma = plane > 0;
@@ -261,9 +256,7 @@ pub(super) fn parse_frame_wiener_ns_filter<O: SyntaxObserver>(
     })
 }
 
-/// The coefficient range `min..=max` of tap `j` of a luma or chroma filter
-/// (`Wiener_Ns_Taps_Min`, `Wiener_Ns_Taps_K`, § 5.20.10.6), or `None` past the
-/// last coefficient.
+/// The coefficient range `min..=max` of tap `j` of a luma or chroma filter (`Wiener_Ns_Taps_Min`, `Wiener_Ns_Taps_K`, § 5.20.10.6), or `None` past the last coefficient.
 #[must_use]
 pub fn wiener_ns_coeff_range(chroma: bool, j: usize) -> Option<(i16, i16)> {
     let plane = usize::from(chroma);
@@ -282,20 +275,16 @@ pub fn wiener_ns_tap_present(chroma: bool, subset: usize, j: usize) -> bool {
         .unwrap_or(false)
 }
 
-/// Writes `bank` as `read_wienerns_filter(plane, 0, 0, 1)` (§ 5.20.10.6), the
-/// inverse of the § 5.18.7.11 bank parse with the same reference inputs.
-/// Nothing is written when the bank is not one the parser could produce.
+/// Writes `bank` as `read_wienerns_filter(plane, 0, 0, 1)` (§ 5.20.10.6), the inverse of the § 5.18.7.11 bank parse with the same reference inputs. Nothing is written when the bank is not one the parser could produce.
 ///
 /// # Errors
-/// [`WriteError::NonCanonicalFrameHeader`] (`lr_frame_filter_bank`) for a class
-/// count, match index, subset or coefficient the syntax cannot code, or a
-/// merged class whose coefficients differ from its match.
+/// [`WriteError::NonCanonicalFrameHeader`] (`lr_frame_filter_bank`) for a class count, match index, subset or coefficient the syntax cannot code, or a merged class whose coefficients differ from its match.
 #[cfg(any(test, feature = "bitstream-writer"))]
 pub fn write_frame_wiener_ns_filter(
     writer: &mut BitWriter,
     plane: usize,
     (num_ref_filters, ref_taps): (usize, &[Option<&[i16]>]),
-    view: CoreSeqRestorationView,
+    view: &SequenceFilterConfig,
     bank: &WienerNsFrameFilterBank,
 ) -> WriteResult<()> {
     let bad = || WriteError::NonCanonicalFrameHeader {
@@ -698,11 +687,6 @@ const fn group_base(group: usize, group_counts: [usize; 3]) -> usize {
     }
 }
 
-/// § 5.18 `fill_first_slot_of_bank_with_filter_match` value resolution: match
-/// `m == 0` seeds zero, `m < numClasses` copies an earlier class of the frame
-/// bank, `m < numClasses + numRefFilters` copies the matched REFERENCE frame's
-/// retained taps (`RefFrameLrWienerNs`, 05:17763-17780), and the remainder
-/// translates a sampled PC-Wiener filter offset by both group sizes.
 fn filter_match_coeff(
     plane_is_chroma: bool,
     match_index: usize,
@@ -766,13 +750,12 @@ mod tests {
         BitReader::new(data, ByteOffset::new(0))
     }
 
-    fn restoration_without_pc_wiener() -> CoreSeqRestorationView {
-        CoreSeqRestorationView {
+    fn restoration_without_pc_wiener() -> SequenceFilterConfig {
+        SequenceFilterConfig {
             enable_restoration: true,
             lr_pc_wiener_disabled: true,
-            lr_wiener_nonsep_disabled: false,
             lr_uv_pc_wiener_disabled: true,
-            lr_uv_wiener_nonsep_disabled: false,
+            ..SequenceFilterConfig::default()
         }
     }
 
@@ -790,7 +773,7 @@ mod tests {
             2,
             0,
             &[],
-            restoration_without_pc_wiener(),
+            &restoration_without_pc_wiener(),
         )
         .unwrap();
 
@@ -823,7 +806,7 @@ mod tests {
             1,
             1,
             &ref_taps,
-            restoration_without_pc_wiener(),
+            &restoration_without_pc_wiener(),
         )
         .unwrap();
 
@@ -845,7 +828,7 @@ mod tests {
             1,
             1,
             &[],
-            restoration_without_pc_wiener(),
+            &restoration_without_pc_wiener(),
         )
         .unwrap();
 
@@ -871,7 +854,7 @@ mod tests {
             1,
             1,
             &ref_taps,
-            restoration_without_pc_wiener(),
+            &restoration_without_pc_wiener(),
         );
         assert!(matches!(
             outcome,
@@ -894,7 +877,7 @@ mod tests {
             1,
             1,
             &[],
-            restoration_without_pc_wiener(),
+            &restoration_without_pc_wiener(),
         )
         .unwrap();
 
@@ -923,7 +906,7 @@ mod tests {
             1,
             0,
             &[],
-            restoration_without_pc_wiener(),
+            &restoration_without_pc_wiener(),
         )
         .unwrap();
 
@@ -937,10 +920,8 @@ mod tests {
 
     #[test]
     fn pc_wiener_group_is_sized_from_the_capped_reference_count() {
-        let view = CoreSeqRestorationView {
-            lr_pc_wiener_disabled: false,
-            ..restoration_without_pc_wiener()
-        };
+        let mut view = restoration_without_pc_wiener();
+        view.lr_pc_wiener_disabled = false;
         let mut bits = Bits::default();
         bits.bit(1); // c=0 leaves the predicted reference group.
         bits.bit(1); // and selects the sampled PC-Wiener group.
@@ -950,7 +931,7 @@ mod tests {
         let parse = |num_ref_filters| {
             let mut r = reader(&data);
             let bank =
-                parse_frame_wiener_ns_filter_for_test(&mut r, 0, 1, num_ref_filters, &[], view);
+                parse_frame_wiener_ns_filter_for_test(&mut r, 0, 1, num_ref_filters, &[], &view);
             (bank.unwrap(), r.consumed_bits())
         };
 
@@ -967,7 +948,7 @@ mod tests {
                 1,
                 0,
                 &[],
-                restoration_without_pc_wiener()
+                &restoration_without_pc_wiener()
             )
             .is_err()
         );
@@ -986,13 +967,8 @@ mod tests {
             let plane = (next() % 3) as usize;
             let num_classes = (1 + next() % 16) as u8;
             let num_ref_filters = (next() % 64) as usize;
-            let view = CoreSeqRestorationView {
-                enable_restoration: true,
-                lr_pc_wiener_disabled: next() & 1 == 1,
-                lr_wiener_nonsep_disabled: false,
-                lr_uv_pc_wiener_disabled: true,
-                lr_uv_wiener_nonsep_disabled: false,
-            };
+            let mut view = restoration_without_pc_wiener();
+            view.lr_pc_wiener_disabled = next() & 1 == 1;
             let len = 4 + (next() % 60) as usize;
             let data: Vec<u8> = (0..len).map(|_| next() as u8).collect();
             let mut r = reader(&data);
@@ -1002,7 +978,7 @@ mod tests {
                 num_classes,
                 num_ref_filters,
                 &[],
-                view,
+                &view,
             );
             parsed += u32::from(result.is_ok());
         }

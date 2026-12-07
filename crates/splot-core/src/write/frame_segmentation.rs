@@ -7,7 +7,9 @@
 //! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-1`) on the intra path
 //! (`ENC-BITSTREAM-WRITER`).
 
-use crate::headers::frame::{CoreSeqSegView, MfhSegView, SegmentationParams};
+use crate::headers::frame::SegmentationParams;
+use crate::headers::sequence::SequenceSegmentConfig;
+use crate::hls::MultiFrameHeaderRecord;
 use crate::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature, SegmentInfo};
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
@@ -19,18 +21,18 @@ const ALL_DISABLED: [[SegmentFeature; SEG_LVL_MAX]; MAX_SEGMENTS] =
     [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
 
 fn derive_seg_params(
-    seg: &CoreSeqSegView,
-    mfh: Option<&MfhSegView>,
+    seg: &SequenceSegmentConfig,
+    mfh: Option<&MultiFrameHeaderRecord>,
 ) -> (bool, bool, Option<SegmentInfo>) {
-    if let Some(mfh) = mfh {
-        let have = mfh.mfh_ext_seg_flag == seg.enable_ext_seg;
-        (
-            have,
-            have && mfh.mfh_allow_seg_info_change,
-            Some(mfh.mfh_segment_info),
-        )
+    if let Some((mfh_ext, mfh_allow, mfh_info)) = mfh.and_then(MultiFrameHeaderRecord::seg_info) {
+        let have = mfh_ext == seg.enable_ext_seg;
+        (have, have && mfh_allow, Some(mfh_info))
     } else if seg.seq_seg_info_present_flag {
-        (true, seg.seq_allow_seg_info_change, seg.seq_segment_info)
+        (
+            true,
+            seg.seq_allow_seg_info_change.unwrap_or(false),
+            seg.segment_info,
+        )
     } else {
         (false, false, None)
     }
@@ -56,33 +58,27 @@ fn derive_seg_id_state(
     (seg_id_pre_skip, last_active_seg_id)
 }
 
-/// Writes `segmentation_params()` (AV2 v1.0.0 § 5.18.7.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-1`) on the intra path, the exact
-/// inverse of [`crate::headers::frame::parse_segmentation_params`].
+/// Writes `segmentation_params()` (AV2 v1.0.0 § 5.18.7.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-1`) on the intra path, the exact inverse of [`crate::headers::frame::parse_segmentation_params`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_segmentation_params(
     writer: &mut BitWriter,
     params: &SegmentationParams,
-    seg: &CoreSeqSegView,
-    mfh: Option<&MfhSegView>,
+    seg: &SequenceSegmentConfig,
+    mfh: Option<&MultiFrameHeaderRecord>,
 ) -> WriteResult<()> {
     write_inter_segmentation_params(writer, params, (seg, mfh), None)
 }
 
-/// [`write_segmentation_params`] of a frame whose `DerivedPrimaryRefFrame`
-/// is not `PRIMARY_REF_NONE` when `coded_map` is `Some(frame_is_switch)`:
-/// `segmentation_update_map` `f(1)` and, when it is 1 outside a switch
-/// frame, `segmentation_temporal_update` `f(1)` follow the feature data
-/// (§ 5.18.7.1). `None` is the inferred path of [`write_segmentation_params`].
+/// Writes inter `segmentation_params()` (AV2 v1.0.0 § 5.18.7.1).
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_inter_segmentation_params(
     writer: &mut BitWriter,
     params: &SegmentationParams,
-    (seg, mfh): (&CoreSeqSegView, Option<&MfhSegView>),
+    (seg, mfh): (&SequenceSegmentConfig, Option<&MultiFrameHeaderRecord>),
     coded_map: Option<bool>,
 ) -> WriteResult<()> {
     check_segmentation_encodable(params, seg, mfh, coded_map)?;
@@ -116,8 +112,8 @@ pub fn write_inter_segmentation_params(
 
 fn check_segmentation_encodable(
     params: &SegmentationParams,
-    seg: &CoreSeqSegView,
-    mfh: Option<&MfhSegView>,
+    seg: &SequenceSegmentConfig,
+    mfh: Option<&MultiFrameHeaderRecord>,
     coded_map: Option<bool>,
 ) -> WriteResult<()> {
     if params.segmentation_enabled {

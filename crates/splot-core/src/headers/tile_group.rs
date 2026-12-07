@@ -29,18 +29,8 @@ pub struct TileGroupHeaderPrefix {
 
 /// Parses the `tile_group_obu()` prefix (AV2 v1.0.0 § 5.19).
 ///
-/// `obu_type` is the tile-group OBU type, and `first_picture_in_tu` is forwarded
-/// unchanged to the frame-header prefix parser for `startCVS` derivation (AV2
-/// § 5.18.2). Pass `Some(known)` on a stateful path that tracks `FirstPictureInTU`;
-/// pass `None` on the stateless dispatch front door. The parser reads
-/// `is_first_tile_group`, infers or reads `frame_header_present_flag`, and parses the
-/// [`FrameHeaderPrefix`] only for the first tile group. It stops before tile payload
-/// syntax.
-///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`] or a
-/// descriptor error if the payload ends or is malformed before the prefix fields can
-/// be read.
+/// Returns [`Error::UnexpectedEof`] or a descriptor error if the payload ends or is malformed before the prefix fields can be read.
 pub fn parse_tile_group_prefix(
     reader: &mut BitReader<'_>,
     obu_type: ObuType,
@@ -55,8 +45,7 @@ pub fn parse_tile_group_prefix(
 /// syntax fields and bit spans to `observer`.
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`] or a descriptor error if the payload ends
-/// or is malformed before the prefix fields can be read.
+/// Returns [`Error::UnexpectedEof`] or a descriptor error if the payload ends or is malformed before the prefix fields can be read.
 pub fn parse_tile_group_prefix_observed(
     reader: &mut BitReader<'_>,
     obu_type: ObuType,
@@ -103,12 +92,7 @@ pub(crate) fn parse_tile_group_prefix_with_reader<O: SyntaxObserver>(
     })
 }
 
-/// The frame's tile layout supplied to [`parse_tile_group_structure`], derived from the
-/// coded frame's first tile group's parsed `tile_info()` (AV2 v1.0.0 § 5.18.7.2): every
-/// tile group of one coded frame shares the same `NumTiles` / `TileColsLog2` /
-/// `TileRowsLog2`, because `frame_header(isFirst==0)` is a bit-copy of the first header
-/// (§ 5.18.1). A non-first tile group therefore takes this layout from the coded frame's
-/// first tile group (the validator/inspector hold that paired first header's core).
+/// The frame's tile layout supplied to [`parse_tile_group_structure`], derived from the coded frame's first tile group's parsed `tile_info()` (AV2 v1.0.0 § 5.18.7.2): every tile group of one coded frame shares the same `NumTiles` / `TileColsLog2` / `TileRowsLog2`, because `frame_header(isFirst==0)` is a bit-copy of the first header (§ 5.18.1). A non-first tile group therefore takes this layout from the coded frame's first tile group (the validator/inspector hold that paired first header's core).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TileGroupLayout {
@@ -132,10 +116,7 @@ impl From<&TileInfo> for TileGroupLayout {
 }
 
 impl TileGroupLayout {
-    /// Builds a layout from the parsed tile counts and log2 sizes. `num_tiles` is
-    /// computed as `tile_cols * tile_rows` with a saturating multiply so a degenerate
-    /// (out-of-domain) layout cannot overflow; AV2-legal layouts have
-    /// `num_tiles <= MAX_TILE_COLS * MAX_TILE_ROWS`.
+    /// Builds a layout from the parsed tile counts and log2 sizes.
     #[must_use]
     pub fn new(tile_cols: u32, tile_rows: u32, tile_cols_log2: u8, tile_rows_log2: u8) -> Self {
         Self {
@@ -147,28 +128,13 @@ impl TileGroupLayout {
 
     /// `tileBits = TileColsLog2 + TileRowsLog2` (AV2 § 5.19, mirror :8483): the width of
     /// the `tg_start` / `tg_end` `f(tileBits)` reads.
-    ///
-    /// Each log2 is bounded by `tile_log2(1, 64) == 6` for an AV2-legal layout
-    /// (`MAX_TILE_COLS == MAX_TILE_ROWS == 64`), so `tileBits <= 12`. The sum is computed
-    /// in `u32` and capped at 32 so a hostile/out-of-domain layout cannot request a read
-    /// wider than [`BitReader::read_bits`] accepts (it would otherwise return
-    /// `BitWidthTooLarge`); the cap only affects inputs already outside the AV2 domain.
     #[must_use]
     pub fn tile_bits(self) -> u32 {
         (u32::from(self.tile_cols_log2) + u32::from(self.tile_rows_log2)).min(32)
     }
 }
 
-/// A parse of the `tile_group_obu()` § 5.19 structure *after* the optional
-/// `frame_header()` (AV2 v1.0.0 § 5.19, mirror :8465-8527), on the intra path where
-/// `use_bru` / `bru_inactive` are the derived constants `0`.
-///
-/// This covers `NumTiles`, the optional `tile_start_and_end_present_flag` (read only when
-/// `NumTiles > 1`, mirror :8469-8473), the `tg_start` / `tg_end` `f(tileBits)` reads (or
-/// their inference to `0 .. NumTiles - 1` when the flag is absent/zero, mirror
-/// :8475-8493), the closing `byte_alignment()` (mirror :8519), and the `headerBytes` /
-/// remaining-`sz` payload boundary (mirror :8521-8527). The § 5.20 `tile_group_payload()`
-/// body is intentionally left unparsed (owned by `AV2-5.20-TILE-GROUP-PAYLOAD`).
+/// A parse of the `tile_group_obu()` § 5.19 structure *after* the optional `frame_header()` (AV2 v1.0.0 § 5.19, mirror :8465-8527), on the intra path where `use_bru` / `bru_inactive` are the derived constants `0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TileGroupStructure {
     /// `tile_start_and_end_present_flag` (inferred `0` when `NumTiles == 1`, mirror
@@ -182,15 +148,9 @@ pub struct TileGroupStructure {
     pub tg_end: u32,
     /// Where the parse stopped relative to the modeled structure.
     pub outcome: TileGroupStructureOutcome,
-    /// `headerBytes = (endBitPos - startBitPos) / 8` over the WHOLE `tile_group_obu()`
-    /// header (from the first bit of `tile_group_obu()` through `byte_alignment()`,
-    /// mirror :8523), or `None` when the parse stopped before `byte_alignment()`
-    /// completed (a truncation). `tile_group_payload(sz)` then runs over the remaining
-    /// `sz - headerBytes` bytes.
+    /// `headerBytes = (endBitPos - startBitPos) / 8` over the WHOLE `tile_group_obu()` header (from the first bit of `tile_group_obu()` through `byte_alignment()`, mirror :8523), or `None` when the parse stopped before `byte_alignment()` completed (a truncation). `tile_group_payload(sz)` then runs over the remaining `sz - headerBytes` bytes.
     pub header_bytes: Option<u64>,
-    /// `sz - headerBytes`: the byte length of the unparsed § 5.20 `tile_group_payload()`
-    /// region (mirror :8525-8527), or `None` when `header_bytes` is unknown. The payload
-    /// bytes themselves are not parsed here (named residual: `AV2-5.20-TILE-GROUP-PAYLOAD`).
+    /// `sz - headerBytes`: the byte length of the unparsed § 5.20 `tile_group_payload()` region (mirror :8525-8527), or `None` when `header_bytes` is unknown. The payload bytes themselves are not parsed here (named residual: `AV2-5.20-TILE-GROUP-PAYLOAD`).
     pub payload_size: Option<u64>,
 }
 
@@ -221,17 +181,9 @@ impl TileGroupStructure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TileGroupStructureOutcome {
-    /// The whole modeled structure parsed: the tile-group range (`tg_start`/`tg_end`),
-    /// `byte_alignment()`, and the `headerBytes` payload boundary are all known. The
-    /// § 5.20 payload region (`payload_size` bytes) stays unparsed by design.
+    /// The whole modeled structure parsed: the tile-group range (`tg_start`/`tg_end`), `byte_alignment()`, and the `headerBytes` payload boundary are all known. The § 5.20 payload region (`payload_size` bytes) stays unparsed by design.
     Complete,
-    /// The OBU payload ran out **inside** the modeled § 5.19 region (the
-    /// `tile_start_and_end_present_flag` / `tg_start` / `tg_end` reads, or the
-    /// `byte_alignment()` pad). The fields read before the EOF are preserved on the
-    /// returned [`TileGroupStructure`]; the unreached fields keep their inferred /
-    /// default values and `header_bytes` / `payload_size` stay `None`. Like the
-    /// frame-header truncation precedent, this is a payload-bounds condition surfaced as
-    /// a status, not a hard parse error.
+    /// The OBU payload ran out **inside** the modeled § 5.19 region (the `tile_start_and_end_present_flag` / `tg_start` / `tg_end` reads, or the `byte_alignment()` pad). The fields read before the EOF are preserved on the returned [`TileGroupStructure`]; the unreached fields keep their inferred / default values and `header_bytes` / `payload_size` stay `None`. Like the frame-header truncation precedent, this is a payload-bounds condition surfaced as a status, not a hard parse error.
     Truncated,
 }
 
@@ -249,32 +201,8 @@ impl TileGroupStructureOutcome {
 /// Parses the `tile_group_obu()` § 5.19 structure that follows the optional
 /// `frame_header()`, on the intra path (AV2 v1.0.0 § 5.19, mirror :8465-8527).
 ///
-/// `reader` must be the **same** reader the `tile_group_obu()` prefix was read from,
-/// positioned at the first bit **after** `frame_header()` (i.e. right after
-/// [`parse_tile_group_prefix`] / [`parse_frame_header_copy`] returns) and constructed at
-/// the OBU payload start (`startBitPos`). The function reads `headerBytes` from
-/// `reader.consumed_bits()` (which already spans `is_first_tile_group`,
-/// `frame_header_present_flag`, and `frame_header()`), so it never re-reads the header.
-///
-/// `layout` is the coded frame's tile layout (from the first tile group's `tile_info()`),
-/// and `sz` is the OBU payload size in bytes (§ 5.2.1); `header_bytes` and `payload_size`
-/// are derived from `headerBytes` and `sz`.
-///
-/// # BRU precondition
-///
-/// This entry is only valid when `bru_inactive == 0` and `use_bru == 0`, which the
-/// § 5.18.2 intra path derives as constants (mirror :4127-4129 / :4653): the
-/// `bru_inactive` early-return `trailing_bits()` arm (mirror :8453-8463) and the
-/// `use_bru` `bru_tile_active` loop (mirror :8495-8517) are dead on the intra path, so
-/// neither is read here. A caller that cannot establish the intra precondition must not
-/// call this (the inter BRU arms are owned by `frame-header-inter-reference-paths`).
-///
 /// # Errors
-/// Never returns an error for a payload-bounds (EOF) condition — a truncation inside the
-/// modeled region is reported via [`TileGroupStructureOutcome::Truncated`] with the facts
-/// read so far preserved (the established EOF-preserves-facts pattern). Returns
-/// [`Error::InvalidByteAlignment`] when a `byte_alignment()` pad bit is non-zero
-/// (§ 6.2.4: `zero_bit` must be `0`) — a decidable structural defect, not a truncation.
+/// Never returns an error for a payload-bounds (EOF) condition — a truncation inside the modeled region is reported via [`TileGroupStructureOutcome::Truncated`] with the facts read so far preserved (the established EOF-preserves-facts pattern). Returns [`Error::InvalidByteAlignment`] when a `byte_alignment()` pad bit is non-zero (§ 6.2.4: `zero_bit` must be `0`) — a decidable structural defect, not a truncation.
 pub fn parse_tile_group_structure(
     reader: &mut BitReader<'_>,
     layout: TileGroupLayout,
@@ -287,8 +215,7 @@ pub fn parse_tile_group_structure(
 /// § 5.19) while reporting syntax fields and bit spans to `observer`.
 ///
 /// # Errors
-/// Returns [`Error::InvalidByteAlignment`] when a `byte_alignment()` pad bit is
-/// non-zero.
+/// Returns [`Error::InvalidByteAlignment`] when a `byte_alignment()` pad bit is non-zero.
 pub fn parse_tile_group_structure_observed(
     reader: &mut BitReader<'_>,
     layout: TileGroupLayout,
@@ -415,44 +342,25 @@ pub(crate) fn parse_tile_group_structure_with_reader<O: SyntaxObserver>(
     })
 }
 
-/// The byte framing of one tile inside `tile_group_payload()` (AV2 v1.0.0 § 5.20.1,
-/// mirror :8553-8640): where its `tile_size_minus_1 le(TileSizeBytes)` length field (if
-/// any) and its `tileSize`-byte coded-tile region sit relative to the start of the
-/// `tile_group_payload()` region.
-///
-/// All offsets are relative to the **first byte of `tile_group_payload()`** (the
-/// byte-aligned position right after the § 5.19 `byte_alignment()`, i.e. `headerBytes`
-/// into the OBU payload). A caller anchors a diagnostic at the absolute bitstream offset
-/// by adding `obu.payload_offset() + headerBytes + size_field_offset`.
+/// The byte framing of one tile inside `tile_group_payload()` (AV2 v1.0.0 § 5.20.1, mirror :8553-8640): where its `tile_size_minus_1 le(TileSizeBytes)` length field (if any) and its `tileSize`-byte coded-tile region sit relative to the start of the `tile_group_payload()` region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TileFraming {
     /// `TileNum` (AV2 § 5.20.1, mirror :8553): the zero-based tile index within the frame.
     pub tile_num: u32,
-    /// Byte offset of this tile's `tile_size_minus_1 le(TileSizeBytes)` length field within
-    /// the `tile_group_payload()` region, or `None` for the last tile and for every tile of
-    /// a bridge frame (neither reads a size field, mirror :8559-8571).
+    /// Byte offset of this tile's `tile_size_minus_1 le(TileSizeBytes)` length field within the `tile_group_payload()` region, or `None` for the last tile and for every tile of a bridge frame (neither reads a size field, mirror :8559-8571).
     pub size_field_offset: Option<u64>,
-    /// Byte offset of this tile's `tileSize`-byte coded-tile region within the
-    /// `tile_group_payload()` region (right after the size field, or at the region cursor
-    /// for the last/bridge tiles).
+    /// Byte offset of this tile's `tileSize`-byte coded-tile region within the `tile_group_payload()` region (right after the size field, or at the region cursor for the last/bridge tiles).
     pub tile_data_offset: u64,
-    /// `tileSize` (AV2 § 5.20.1, mirror :8557 / :8569): the coded-tile byte length. For the
-    /// last tile this is the remaining `sz` (mirror :8557); otherwise it is
-    /// `tile_size_minus_1 + 1` (mirror :8569).
+    /// `tileSize` (AV2 § 5.20.1, mirror :8557 / :8569): the coded-tile byte length. For the last tile this is the remaining `sz` (mirror :8557); otherwise it is `tile_size_minus_1 + 1` (mirror :8569).
     pub tile_size: u64,
 }
 
-/// A provable § 5.20.1 tile-framing defect: a point where the per-tile bookkeeping
-/// (mirror :8559-8571) cannot be satisfied by the bytes the `tile_group_payload()` region
-/// actually contains. Both arms are decidable from the framing alone (no symbol decode).
+/// A provable § 5.20.1 tile-framing defect: a point where the per-tile bookkeeping (mirror :8559-8571) cannot be satisfied by the bytes the `tile_group_payload()` region actually contains. Both arms are decidable from the framing alone (no symbol decode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TileFramingDefect {
-    /// The `tile_size_minus_1 le(TileSizeBytes)` length field of a non-last, non-bridge tile
-    /// runs past the end of the `tile_group_payload()` region — the size field itself is
-    /// truncated (AV2 § 4.11.5 `le(n)` reads exactly `n` bytes; § 6.2.1 requires the OBU
-    /// payload to contain every mandatory syntax element).
+    /// The `tile_size_minus_1 le(TileSizeBytes)` length field of a non-last, non-bridge tile runs past the end of the `tile_group_payload()` region — the size field itself is truncated (AV2 § 4.11.5 `le(n)` reads exactly `n` bytes; § 6.2.1 requires the OBU payload to contain every mandatory syntax element).
     SizeFieldTruncated {
         /// `TileNum` of the tile whose size field is truncated.
         tile_num: u32,
@@ -462,23 +370,14 @@ pub enum TileFramingDefect {
         /// region ended (`< TileSizeBytes`).
         available: u64,
     },
-    /// A non-bridge tile's `tileSize` is zero, which can never satisfy the arithmetic
-    /// exit requirement: `init_symbol(tileSize)` sets `SymbolMaxBits = 8 * sz - 15`
-    /// (§ 8.2.2, mirror `08-parsing-process.md`:87), the counter only ever decreases
-    /// during decoding (:327), and § 8.2.4 (:342) requires `SymbolMaxBits >= -14` at
-    /// `exit_symbol()` — a zero-size tile starts at `-15`, below the floor, so the
-    /// defect is decidable from framing alone. Bridge tiles run no `init_symbol`
-    /// (§ 5.20.1 gates it on `!IsBridge`), so they are exempt.
+    /// A non-bridge tile's `tileSize` is zero, which can never satisfy the arithmetic exit requirement: `init_symbol(tileSize)` sets `SymbolMaxBits = 8 * sz - 15` (§ 8.2.2, mirror `08-parsing-process.md`:87), the counter only ever decreases during decoding (:327), and § 8.2.4 (:342) requires `SymbolMaxBits >= -14` at `exit_symbol()` — a zero-size tile starts at `-15`, below the floor, so the defect is decidable from framing alone. Bridge tiles run no `init_symbol` (§ 5.20.1 gates it on `!IsBridge`), so they are exempt.
     ZeroSizeTile {
         /// `TileNum` of the zero-size tile.
         tile_num: u32,
         /// Byte offset of the tile's (empty) data region within the payload region.
         tile_data_offset: u64,
     },
-    /// A non-last tile's `tileSize + TileSizeBytes` exceeds the remaining `sz`, so the
-    /// § 5.20.1 bookkeeping `sz -= tileSize + TileSizeBytes` (mirror :8571) would go
-    /// negative: the coded-tile region the size field claims runs past the bytes the
-    /// payload region still holds.
+    /// A non-last tile's `tileSize + TileSizeBytes` exceeds the remaining `sz`, so the § 5.20.1 bookkeeping `sz -= tileSize + TileSizeBytes` (mirror :8571) would go negative: the coded-tile region the size field claims runs past the bytes the payload region still holds.
     TileSizeOverflowsPayload {
         /// `TileNum` of the overflowing tile.
         tile_num: u32,
@@ -534,11 +433,6 @@ impl TileFramingDefect {
 
 /// The result of parsing the § 5.20.1 per-tile framing over a `tile_group_payload()` region
 /// (AV2 v1.0.0 § 5.20.1, mirror :8553-8640).
-///
-/// `tiles` records the framing of every tile that could be framed before a defect (if any);
-/// a conformant tile group has one record per tile in `tg_start ..= tg_end` and `defect`
-/// is `None`. When a defect is found, `tiles` holds the records up to (but not including)
-/// the offending tile and `defect` carries the provable violation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TileGroupFraming {
@@ -565,9 +459,7 @@ impl TileGroupFraming {
         Self::tiles(&[tile_size], 1)
     }
 
-    /// Builds the framing of tiles of `tile_sizes` bytes laid out in order, each but
-    /// the last after a `TileSizeBytes`-byte size field (§ 5.20.1). The first
-    /// zero-length tile has [`TileFramingDefect::ZeroSizeTile`], matching the parser.
+    /// Builds the framing of tiles of `tile_sizes` bytes laid out in order, each but the last after a `TileSizeBytes`-byte size field (§ 5.20.1). The first zero-length tile has [`TileFramingDefect::ZeroSizeTile`], matching the parser.
     #[must_use]
     pub fn tiles(tile_sizes: &[u64], tile_size_bytes: u32) -> Self {
         let mut offset = 0u64;
@@ -604,22 +496,6 @@ impl TileGroupFraming {
 
 /// Parses the § 5.20.1 per-tile framing of a `tile_group_payload()` region (AV2 v1.0.0
 /// § 5.20.1, mirror :8553-8640).
-///
-/// `payload` is the `tile_group_payload()` region — the `payload_size` bytes after the
-/// § 5.19 `byte_alignment()` (the structure's `payload_size`). `tg_start` / `tg_end` are the
-/// inclusive tile range (§ 5.19), `tile_size_bytes` is `TileSizeBytes` from the parsed
-/// `tile_info()` (§ 6.17.7.3; `1 ..= 4`), and `is_bridge` is the frame-level `IsBridge`.
-///
-/// The function walks the loop verbatim: each non-last, non-bridge tile reads
-/// `tile_size_minus_1 le(TileSizeBytes)` (mirror :8565), sets `tileSize = +1` (mirror :8569),
-/// and bookkeeps `sz -= tileSize + TileSizeBytes` (mirror :8571); the last tile takes the
-/// remaining `sz` (mirror :8557); a bridge frame's tiles read no size field and consume no
-/// bookkeeping (the `else if ( !IsBridge )` arm is skipped, mirror :8559). It records each
-/// tile's framing and stops at the first provable defect.
-///
-/// Zero-size non-bridge tiles are rejected as [`TileFramingDefect::ZeroSizeTile`].
-/// Other symbol-decoder exit requirements depend on decoding the tile content.
-/// Defects are returned in [`TileGroupFraming::defect`].
 #[must_use]
 pub fn parse_tile_group_framing(
     payload: &[u8],
@@ -778,21 +654,7 @@ fn walk_tile_group_framing(
     None
 }
 
-/// `NumFrameHeaderBits` plus the exact bits of a completed first frame header, recorded
-/// so a non-first tile group's `frame_header_copy()` can be checked bit-for-bit against
-/// it (AV2 v1.0.0 § 5.18.1, mirror :3924 / :3973-3981; § 6.17.1).
-///
-/// `frame_header(isFirst=1)` records `NumFrameHeaderBits = get_position() - startBitPos`
-/// over `frame_header_info()` (mirror :3920-3924). `frame_header(isFirst=0)` is
-/// `frame_header_copy()` — exactly `NumFrameHeaderBits` raw `header_bit` `f(1)` reads
-/// (mirror :3973-3981). The bits start at the **first bit of `frame_header()`** — *not*
-/// the `tile_group_obu()` `is_first_tile_group` flag before it (§ 6.17.1 mirror :4303-4305:
-/// "the duplicate copies have a different bit alignment within bytes"). So the recorded
-/// region begins right after that flag, where `frame_header_info()` does, and spans
-/// `NumFrameHeaderBits`.
-///
-/// The bit count is bounded by the OBU payload (already bounded), and the bits are stored
-/// MSB-first packed into bytes so the comparison reads no further than the recorded length.
+/// `NumFrameHeaderBits` plus the exact bits of a completed first frame header, recorded so a non-first tile group's `frame_header_copy()` can be checked bit-for-bit against it (AV2 v1.0.0 § 5.18.1, mirror :3924 / :3973-3981; § 6.17.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RecordedFrameHeaderBits {
@@ -823,18 +685,8 @@ impl RecordedFrameHeaderBits {
 
     /// Records `num_frame_header_bits` bits starting at `reader`'s current position.
     ///
-    /// `reader` is positioned at the **first bit of `frame_header()`** (after the
-    /// `tile_group_obu()` `is_first_tile_group` flag for a tile-group OBU). The reader is
-    /// left advanced by `num_frame_header_bits` bits on success. On EOF the partial result
-    /// is discarded and the error is returned (the caller only records a *completed* first
-    /// header, so this path is not expected, but it is handled without panicking).
-    ///
     /// # Errors
-    /// Returns [`Error::UnexpectedEof`] if fewer than
-    /// `num_frame_header_bits` bits remain. The remaining-bits check runs **before** the
-    /// backing buffer is allocated, so a caller-supplied count larger than the reader's
-    /// payload returns the structured error rather than attempting a `ceil(n/8)`-byte
-    /// allocation (which would abort the process for a huge count — a no-panic violation).
+    /// Returns [`Error::UnexpectedEof`] if fewer than `num_frame_header_bits` bits remain. The remaining-bits check runs **before** the backing buffer is allocated, so a caller-supplied count larger than the reader's payload returns the structured error rather than attempting a `ceil(n/8)`-byte allocation (which would abort the process for a huge count — a no-panic violation).
     pub fn record(reader: &mut BitReader<'_>, num_frame_header_bits: u64) -> Result<Self> {
         let mut recorded = Self {
             num_frame_header_bits: 0,
@@ -881,9 +733,7 @@ impl RecordedFrameHeaderBits {
         self.num_frame_header_bits
     }
 
-    /// The recorded bit at offset `index` (MSB-first), or `None` when `index` is at or
-    /// beyond [`Self::num_frame_header_bits`]. Used by the § 6.17.1 copy check and by the
-    /// non-first tile-group writer to re-emit `frame_header_copy()` verbatim.
+    /// The recorded bit at offset `index` (MSB-first), or `None` when `index` is at or beyond [`Self::num_frame_header_bits`]. Used by the § 6.17.1 copy check and by the non-first tile-group writer to re-emit `frame_header_copy()` verbatim.
     #[must_use]
     pub fn bit(&self, index: u64) -> Option<bool> {
         if index >= self.num_frame_header_bits {
@@ -920,18 +770,12 @@ pub enum FrameHeaderCopyOutcome {
     /// All `NumFrameHeaderBits` copy bits were present and bit-identical to the first
     /// header (§ 6.17.1: `header_bit[ i ]` is equal to the value of the bit at offset `i`).
     Matches,
-    /// All `NumFrameHeaderBits` copy bits were present, but `header_bit[ mismatch_bit ]`
-    /// differs from the first header's bit at that offset — a § 6.17.1 conformance defect.
-    /// `mismatch_bit` is the **first** differing bit offset (zero-based from the start of
-    /// the copy region), so the diagnostic can anchor precisely.
+    /// All `NumFrameHeaderBits` copy bits were present, but `header_bit[ mismatch_bit ]` differs from the first header's bit at that offset — a § 6.17.1 conformance defect. `mismatch_bit` is the **first** differing bit offset (zero-based from the start of the copy region), so the diagnostic can anchor precisely.
     Mismatch {
         /// The first bit offset (zero-based) at which the copy differs from the first header.
         mismatch_bit: u64,
     },
-    /// The payload ended before `NumFrameHeaderBits` copy bits could be read
-    /// (`available_bits < NumFrameHeaderBits`) — a § 5.18.1 / § 6.2.1 truncation. The copy
-    /// bits read so far all matched (a mismatch within the available prefix is reported as
-    /// [`Self::Mismatch`] instead, since a differing bit is decidable even when truncated).
+    /// The payload ended before `NumFrameHeaderBits` copy bits could be read (`available_bits < NumFrameHeaderBits`) — a § 5.18.1 / § 6.2.1 truncation. The copy bits read so far all matched (a mismatch within the available prefix is reported as [`Self::Mismatch`] instead, since a differing bit is decidable even when truncated).
     Truncated {
         /// The number of copy bits that were available before the payload ended.
         available_bits: u64,
@@ -952,23 +796,6 @@ impl FrameHeaderCopyOutcome {
 
 /// Parses the non-first tile group's `frame_header_copy()` region and compares it
 /// bit-for-bit against a recorded first header (AV2 v1.0.0 § 5.18.1 / § 6.17.1).
-///
-/// `reader` must be positioned at the **first bit of the copy region** — i.e. right after
-/// the `tile_group_obu()` `is_first_tile_group` (`0`) and `frame_header_present_flag`
-/// (`1`) flags, where `frame_header_copy()` begins (mirror :8435-8451). The function reads
-/// up to `recorded.num_frame_header_bits()` `header_bit` `f(1)` values, advancing the
-/// reader past every bit it could read. It returns:
-///
-/// - [`FrameHeaderCopyOutcome::Mismatch`] at the first differing bit (decidable even if the
-///   payload later truncates — a differing bit within the available prefix is a definite
-///   § 6.17.1 violation);
-/// - [`FrameHeaderCopyOutcome::Truncated`] when the payload ends before
-///   `NumFrameHeaderBits` bits and every available bit matched; or
-/// - [`FrameHeaderCopyOutcome::Matches`] when all `NumFrameHeaderBits` bits were read and
-///   matched.
-///
-/// The reader is left positioned after the last copy bit read; the § 5.19 tail beyond the
-/// copy region (tile data) is intentionally left unparsed.
 #[must_use]
 pub fn parse_frame_header_copy(
     reader: &mut BitReader<'_>,
@@ -1206,9 +1033,6 @@ mod tests {
 
     // --- § 5.19 post-frame-header structure (parse_tile_group_structure) ---
 
-    /// Builds a reader pre-positioned `prefix_bits` into a payload (simulating the
-    /// is_first_tile_group [+ frame_header_present_flag] + frame_header() span the
-    /// caller already consumed), with `structure_bits` appended afterward.
     fn structure_reader(prefix_bits: u32, structure: &Bits) -> Vec<u8> {
         let mut bits = Bits::default();
         for _ in 0..prefix_bits {
@@ -1707,9 +1531,6 @@ mod proptests {
             }
         }
 
-        /// Recording a huge bit count from a small payload must EOF cleanly (the documented
-        /// UnexpectedEof) instead of pre-allocating ceil(n/8) bytes and OOM-aborting — the
-        /// remaining-bits guard must run before the allocation.
         #[test]
         fn record_huge_count_short_reader_never_oom(
             data in proptest::collection::vec(any::<u8>(), 0..16),
@@ -1721,11 +1542,6 @@ mod proptests {
             prop_assert!(is_eof);
         }
 
-        /// The § 5.19 structure parser must never panic on arbitrary input or tile
-        /// layout, and a successful (non-byte-alignment-defect) parse must never consume
-        /// more than the available payload. The only non-EOF error it may return is
-        /// InvalidByteAlignment (a §6.2.4 zero-bit defect); a payload-bounds EOF is always
-        /// the Truncated outcome, never an error.
         #[test]
         fn parse_tile_group_structure_never_panics(
             data in proptest::collection::vec(any::<u8>(), 0..64),
@@ -1750,10 +1566,6 @@ mod proptests {
             }
         }
 
-        /// The §5.20.1 framing parser must never panic over arbitrary payload bytes, tile
-        /// ranges, TileSizeBytes, or IsBridge — and its recorded framing must stay within the
-        /// region (every recorded offset/size is bounded by the region length, and the
-        /// per-tile bookkeeping never overruns).
         #[test]
         fn parse_tile_group_framing_never_panics(
             payload in proptest::collection::vec(any::<u8>(), 0..128),

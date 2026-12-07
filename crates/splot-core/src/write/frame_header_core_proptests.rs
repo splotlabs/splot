@@ -83,12 +83,15 @@ mod proptests {
     /// A `base_seq()`-shaped view (OrderHintBits 4, NumRefFrames 8, screen content off,
     /// 12-bit dims, 4096x2304 max) with grain / short-refresh / monotonic toggles for the
     /// property generator.
-    fn proptest_seq(grain: bool, short_refresh: bool, monotonic: bool) -> CoreSeqView {
-        let mut seq = CoreSeqView::new_minimal_intra(4096, 2304).unwrap();
-        seq.enable_short_refresh_frame_flags = short_refresh;
-        seq.monotonic_output_order_flag = monotonic;
+    fn proptest_seq(grain: bool, short_refresh: bool, monotonic: bool) -> SequenceHeader {
+        let mut seq = SequenceHeader::minimal_intra(4096, 2304).unwrap();
+        let inter = seq.inter.as_mut().unwrap();
+        inter.order_hint_bits = 4;
+        inter.num_ref_frames = 8;
+        inter.enable_short_refresh_frame_flags = short_refresh;
+        seq.general.monotonic_output_order_flag = monotonic;
         seq.film_grain_params_present = Some(grain);
-        seq.tile.seq_level_idx = LevelIdx::from_bits(0);
+        seq.general.seq_level_idx = LevelIdx::from_bits(0);
         seq
     }
 }

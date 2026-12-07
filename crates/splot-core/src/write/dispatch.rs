@@ -22,10 +22,7 @@ use crate::write::operating_point_set::write_operating_point_set;
 use crate::write::quantizer_matrix::write_quantizer_matrix;
 use crate::write::seq_tile::write_sequence_header;
 
-/// Writes one complete OBU — the § 5.2.2 header then the payload + tail — the inverse of a
-/// parsed (`ObuHeader`, `ParsedObu`) pair. Equivalent to [`write_obu_header`] followed by
-/// [`write_obu_payload`] with `is_extensible` derived from `header.obu_type`. The Annex B
-/// size prefix is [`crate::write::write_annexb_obu`]'s job, not this writer's.
+/// Writes one complete OBU — the § 5.2.2 header then the payload + tail — the inverse of a parsed (`ObuHeader`, `ParsedObu`) pair. Equivalent to [`write_obu_header`] followed by [`write_obu_payload`] with `is_extensible` derived from `header.obu_type`. The Annex B size prefix is [`crate::write::write_annexb_obu`]'s job, not this writer's.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -63,10 +60,7 @@ pub fn write_complete_obu(
     writer.append(&scratch)
 }
 
-/// Writes one OBU payload — the typed body plus the § 5.2.1 / § 6.2.1 OBU tail — the inverse
-/// of one [`crate::obu::dispatch_obu_payload`] arm followed by
-/// [`crate::obu::finish_obu_payload`]. The OBU header is [`write_obu_header`] /
-/// [`write_complete_obu`]; the Annex B size prefix is [`crate::write::write_annexb_obu`].
+/// Writes one OBU payload — the typed body plus the § 5.2.1 / § 6.2.1 OBU tail — the inverse of one [`crate::obu::dispatch_obu_payload`] arm followed by [`crate::obu::finish_obu_payload`]. The OBU header is [`write_obu_header`] / [`write_complete_obu`]; the Annex B size prefix is [`crate::write::write_annexb_obu`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.

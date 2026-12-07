@@ -10,7 +10,7 @@ use crate::headers::{
 };
 use crate::test_support::{Rng, refs_for};
 use proptest::prelude::*;
-use splot_core::headers::frame::{CoreSeqView, FrameHeaderCore};
+use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SequenceHeader, SuperblockSize};
 use splot_core::symbol::Symbol;
 use splot_core::symbol_encoder::SymbolEncoder;
@@ -166,7 +166,7 @@ fn headers(
         tools: EncoderToolFlags::default(),
     })
     .unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let core = build_key_frame_header(
         &view,
         qindex,

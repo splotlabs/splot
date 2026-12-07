@@ -29,9 +29,7 @@ pub(super) fn check_field_width(value: u64, width_bits: u32) -> WriteResult<()> 
     }
 }
 
-/// Writes `sequence_partition_config()` (AV2 v1.0.0 § 5.4.3,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-3`), the exact inverse of
-/// [`crate::headers::sequence::parse_sequence_partition_config`].
+/// Writes `sequence_partition_config()` (AV2 v1.0.0 § 5.4.3, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-3`), the exact inverse of [`crate::headers::sequence::parse_sequence_partition_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -109,10 +107,7 @@ pub(crate) fn check_partition_encodable(
     Ok(())
 }
 
-/// Writes `sequence_segment_config()` (AV2 v1.0.0 § 5.4.4,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-4`), the exact inverse of
-/// [`crate::headers::sequence::parse_sequence_segment_config`]. It delegates to
-/// [`crate::write::write_seg_info`] for the `seg_info(MaxSegments)` body (§ 5.4.9).
+/// Writes `sequence_segment_config()` (AV2 v1.0.0 § 5.4.4, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-4`), the exact inverse of [`crate::headers::sequence::parse_sequence_segment_config`]. It delegates to [`crate::write::write_seg_info`] for the `seg_info(MaxSegments)` body (§ 5.4.9).
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -165,9 +160,7 @@ pub(crate) fn check_segment_encodable(config: &SequenceSegmentConfig) -> WriteRe
     Ok(())
 }
 
-/// Writes `sequence_intra_config()` (AV2 v1.0.0 § 5.4.5,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-5`), the exact inverse of
-/// [`crate::headers::sequence::parse_sequence_intra_config`].
+/// Writes `sequence_intra_config()` (AV2 v1.0.0 § 5.4.5, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-5`), the exact inverse of [`crate::headers::sequence::parse_sequence_intra_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -220,9 +213,7 @@ fn write_drl_reorder(writer: &mut BitWriter, reorder: DrlReorder) -> WriteResult
     }
 }
 
-/// Writes `sequence_inter_config()` (AV2 v1.0.0 § 5.4.6,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-6`), the exact inverse of
-/// [`crate::headers::sequence::parse_sequence_inter_config`].
+/// Writes `sequence_inter_config()` (AV2 v1.0.0 § 5.4.6, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-6`), the exact inverse of [`crate::headers::sequence::parse_sequence_inter_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -430,9 +421,7 @@ pub(crate) fn check_inter_encodable(
     Ok(())
 }
 
-/// Writes `sequence_scc_config()` (AV2 v1.0.0 § 5.4.7,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-7`), the exact inverse of
-/// [`crate::headers::sequence::parse_sequence_scc_config`].
+/// Writes `sequence_scc_config()` (AV2 v1.0.0 § 5.4.7, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-7`), the exact inverse of [`crate::headers::sequence::parse_sequence_scc_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -498,9 +487,7 @@ pub(crate) fn check_scc_encodable(
     Ok(())
 }
 
-/// Writes `sequence_transform_quant_entropy_config()` (AV2 v1.0.0 § 5.4.8,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-8`), the exact inverse of
-/// [`crate::headers::sequence::parse_sequence_transform_quant_entropy_config`].
+/// Writes `sequence_transform_quant_entropy_config()` (AV2 v1.0.0 § 5.4.8, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-8`), the exact inverse of [`crate::headers::sequence::parse_sequence_transform_quant_entropy_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.

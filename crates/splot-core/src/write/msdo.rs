@@ -14,9 +14,7 @@ const F5: u32 = 5;
 const LARGE_PICTURE_IDC_BITS: u32 = 3;
 const TIER_BITS: u32 = 1;
 
-/// Writes a `multistream_decoder_operation_obu()` body (AV2 v1.0.0 § 5.6), the inverse of
-/// [`crate::hls::parse_msdo`]. The OBU header and the `trailing_bits()` tail are the dispatch's job
-/// ([`crate::write::write_complete_obu`]); this writes the typed body only.
+/// Writes a `multistream_decoder_operation_obu()` body (AV2 v1.0.0 § 5.6), the inverse of [`crate::hls::parse_msdo`]. The OBU header and the `trailing_bits()` tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.

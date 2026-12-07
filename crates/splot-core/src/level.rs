@@ -143,10 +143,6 @@ impl MultistreamDecoderOperation {
     }
 
     /// Computes the static frame and tile maxima in decoder mode 1 (Annex A.4).
-    /// The native sequence level supplies the per-stream limits. The aggregate
-    /// level and the stream's allocation can reduce them. Returns `None` for
-    /// an undeclared layer or an unmapped sequence level. For aggregate levels
-    /// 0–3, Splot uses the AVM level-4.0 width, height, tile-column and header-rate cells.
     #[must_use]
     pub fn frame_level_limits(
         &self,
@@ -177,10 +173,7 @@ impl MultistreamDecoderOperation {
 }
 
 impl FrameLevelLimits {
-    /// Checks the Annex A.4 video reference-frame limit. Returns the signaled
-    /// count and the maximum on a proved violation. Without a frame, this
-    /// checks the sequence allocation before a decoder creates its buffers.
-    /// The syntax already bounds the count by `8 << explicit_num_ref_frames`.
+    /// Checks the Annex A.4 video reference-frame limit.
     #[must_use]
     pub fn excess_ref_frames(
         &self,
@@ -199,10 +192,7 @@ impl FrameLevelLimits {
         (u64::from(count) > slots).then_some((count, slots as u8))
     }
 
-    /// `8 * MaxPicSize / (max_frame_width * max_frame_height)` of
-    /// `MaxLevelRefFrames` (Annex A.4), one less with `reserve`: a frame with
-    /// `DecodeCount` 2 that is not a closed-loop key frame, or any such frame
-    /// when `max_mlayer_id` is not 0.
+    /// `8 * MaxPicSize / (max_frame_width * max_frame_height)` of `MaxLevelRefFrames` (Annex A.4), one less with `reserve`: a frame with `DecodeCount` 2 that is not a closed-loop key frame, or any such frame when `max_mlayer_id` is not 0.
     #[must_use]
     pub fn ref_frame_slots(&self, sequence: &SequenceHeader, reserve: bool) -> Option<u64> {
         let area = u64::from(sequence.general.max_frame_width.get())

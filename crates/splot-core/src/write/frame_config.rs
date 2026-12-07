@@ -17,9 +17,7 @@ fn fits_in_bits(value: u32, n: u32) -> bool {
     n >= u32::BITS || value < (1u32 << n)
 }
 
-/// Writes `frame_size()` (AV2 v1.0.0 § 5.18.4.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-4-1`), the inverse of the
-/// `parse_frame_size` parser.
+/// Writes `frame_size()` (AV2 v1.0.0 § 5.18.4.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-4-1`), the inverse of the `parse_frame_size` parser.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -87,9 +85,7 @@ fn check_frame_size_encodable(
     Ok(())
 }
 
-/// Writes `screen_content_params()` (AV2 v1.0.0 § 5.18.3.3,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-3-3`), the inverse of
-/// `parse_screen_content_params_full`.
+/// Writes `screen_content_params()` (AV2 v1.0.0 § 5.18.3.3, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-3-3`), the inverse of `parse_screen_content_params_full`.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -141,9 +137,7 @@ fn check_screen_content_encodable(
     Ok(())
 }
 
-/// Writes `intrabc_params()` (AV2 v1.0.0 § 5.18.3.4,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-3-4`), the inverse of
-/// `parse_intrabc_params_full`.
+/// Writes `intrabc_params()` (AV2 v1.0.0 § 5.18.3.4, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-3-4`), the inverse of `parse_intrabc_params_full`.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.

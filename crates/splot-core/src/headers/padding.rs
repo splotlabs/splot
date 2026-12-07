@@ -24,9 +24,6 @@ use crate::syntax::{
 };
 
 /// Parsed `padding_obu()` syntax (AV2 v1.0.0 § 5.16).
-///
-/// The payload is split at the last non-zero byte: `padding_len` bytes of
-/// `obu_padding_byte` followed by `trailing_len` bytes of `trailing_bits()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaddingObu {
     /// Number of leading `obu_padding_byte` values (the bytes before the last non-zero
@@ -39,16 +36,8 @@ pub struct PaddingObu {
 
 /// Parses `padding_obu()` from `payload` (AV2 v1.0.0 § 5.16 / § 6.15).
 ///
-/// `payload` is the OBU payload (`obuPayloadSize` bytes) and `payload_offset` is its
-/// absolute start offset. The parser consumes the entire payload — the leading
-/// `obu_padding_byte` values and the `trailing_bits()` that begin at the last non-zero
-/// byte — so the caller must not additionally run the generic OBU trailing-bits logic
-/// for `OBU_PADDING` (that would double-consume the trailing bits).
-///
 /// # Errors
-/// Returns [`Error::InvalidPadding`] with [`PaddingErrorKind::AllZeroPayload`] for a
-/// non-empty all-zero payload, or [`PaddingErrorKind::InvalidTrailingBits`] if the bytes
-/// from the last non-zero byte are not a valid `trailing_bits()` pattern.
+/// Returns [`Error::InvalidPadding`] with [`PaddingErrorKind::AllZeroPayload`] for a non-empty all-zero payload, or [`PaddingErrorKind::InvalidTrailingBits`] if the bytes from the last non-zero byte are not a valid `trailing_bits()` pattern.
 pub fn parse_padding_obu(payload: &[u8], payload_offset: ByteOffset) -> Result<PaddingObu> {
     let mut noop = NoopObserver;
     parse_padding_obu_impl(payload, payload_offset, &mut noop)
@@ -58,9 +47,7 @@ pub fn parse_padding_obu(payload: &[u8], payload_offset: ByteOffset) -> Result<P
 /// fields and bit spans to `observer`.
 ///
 /// # Errors
-/// Returns [`Error::InvalidPadding`] with [`PaddingErrorKind::AllZeroPayload`] for a
-/// non-empty all-zero payload, or [`PaddingErrorKind::InvalidTrailingBits`] if the bytes
-/// from the last non-zero byte are not a valid `trailing_bits()` pattern.
+/// Returns [`Error::InvalidPadding`] with [`PaddingErrorKind::AllZeroPayload`] for a non-empty all-zero payload, or [`PaddingErrorKind::InvalidTrailingBits`] if the bytes from the last non-zero byte are not a valid `trailing_bits()` pattern.
 pub fn parse_padding_obu_observed(
     payload: &[u8],
     payload_offset: ByteOffset,

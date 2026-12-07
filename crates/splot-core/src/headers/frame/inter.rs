@@ -24,7 +24,7 @@ use crate::headers::frame::get_ref_frames::{
     get_ref_frames, get_relative_dist,
 };
 use crate::headers::frame::size::{FrameSize, ceil_log2};
-use crate::headers::sequence::{MLayerDependencyMap, SuperblockSize, TLayerDependencyMap};
+use crate::headers::sequence::{SequenceHeader, SuperblockSize};
 use crate::syntax::{SyntaxObserver, SyntaxReader};
 use crate::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
 
@@ -65,12 +65,6 @@ const PRIMARY_REF_CHOOSE: u8 = 8;
 /// `REFINE_NONE` (AV2 v1.0.0 § 3).
 const REFINE_NONE: u32 = 0;
 
-/// `REFINE_SWITCHABLE` (AV2 v1.0.0 Table 6.5, § 6.17.2 mirror :947): the `opfl_refine_type`
-/// value at which `frame_opfl_refine_type()` does not read `opfl_refine_all` (§ 5.18.3.2
-/// mirror :5601, `if ( opfl_refine_type != REFINE_SWITCHABLE )`). `opfl_refine_type` is read
-/// as `f(1)`, so its value space is {0, 1}: a value of 2 here would make the inequality
-/// always true and consume an extra `opfl_refine_all` bit, mis-positioning every following
-/// field.
 const REFINE_SWITCHABLE: u32 = 1;
 
 /// `REFINE_ALL` (AV2 v1.0.0 § 3).
@@ -167,34 +161,19 @@ impl TipGlobalMv {
 }
 
 /// Why the inter control-region parse stopped (a **coverage** stop, never a truncation).
-///
-/// The variants split into the two classes the module documents: a derivation
-/// that needs unmodeled syntax, and a derivation that needs reference-state facts the
-/// model has not proven for the consumed slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InterStop {
-    /// A § 5.18.2 derivation this phase does not model is required to continue
-    /// (`get_ref_frames()` for the implicit reference map). The facts parsed before it are
-    /// preserved. The TIP block's `get_past_future_cur_ref_lists()` past/future ref counts
-    /// are a reference-state derivation and stop with [`Self::PoisonedReferenceState`].
+    /// A § 5.18.2 derivation this phase does not model is required to continue (`get_ref_frames()` for the implicit reference map). The facts parsed before it are preserved. The TIP block's `get_past_future_cur_ref_lists()` past/future ref counts are a reference-state derivation and stop with [`Self::PoisonedReferenceState`].
     UnmodeledDerivation,
-    /// A § 5.18.2 derivation that affects a bit position needs a reference slot the
-    /// model has not proven valid (`frame_size_with_refs()` / `frame_size_with_bridge()`
-    /// dims, or the TIP block's `usesEqualWeight` past/future ref counts). The facts
-    /// parsed before it are preserved.
+    /// A § 5.18.2 derivation that affects a bit position needs a reference slot the model has not proven valid (`frame_size_with_refs()` / `frame_size_with_bridge()` dims, or the TIP block's `usesEqualWeight` past/future ref counts). The facts parsed before it are preserved.
     PoisonedReferenceState,
-    /// The inter control region parsed through every modeled field up to (and not
-    /// including) the shared tail (`tile_info()` onward, mirror :5183), and `bru_inactive`
-    /// / `IsBridge` were not set (so the early-return arm at mirror :4971/:5045 is not
-    /// taken). The caller continues into the shared tail.
+    /// The inter control region parsed through every modeled field up to (and not including) the shared tail (`tile_info()` onward, mirror :5183), and `bru_inactive` / `IsBridge` were not set (so the early-return arm at mirror :4971/:5045 is not taken). The caller continues into the shared tail.
     ReachedSharedTail,
     /// BRU inactivity or a bridge selects the early-return tail (§ 5.18.2).
     /// The caller completes that tail when its reference-derived state is available.
     BruInactiveOrBridgeReturn,
-    /// `TipFrameMode == TIP_FRAME_AS_OUTPUT`, so the control region selects the TIP-output
-    /// terminal tail (mirror :4945-5031). The caller continues with its quantization,
-    /// deblocking, conditional tile-info, and film-grain reads before the return at :5177.
+    /// `TipFrameMode == TIP_FRAME_AS_OUTPUT`, so the control region selects the TIP-output terminal tail (mirror :4945-5031). The caller continues with its quantization, deblocking, conditional tile-info, and film-grain reads before the return at :5177.
     TipAsOutputReturn,
 }
 
@@ -223,11 +202,7 @@ pub struct InterControl {
     pub signal_primary_ref_frame: Option<bool>,
     /// `disable_cross_frame_cdf_init` (mirror :4387), when read.
     pub disable_cross_frame_cdf_init: Option<bool>,
-    /// `disable_cdf_update` (mirror :5041), read on the ordinary inter / switch path —
-    /// the `else` arm of `if ( TipFrameMode == TIP_FRAME_AS_OUTPUT || bru_inactive ||
-    /// IsBridge )` — immediately before the shared-tail `tile_info()` (mirror :5183).
-    /// `None` on the early-return arms (TIP-as-output / bru-inactive / bridge), which take
-    /// the `if` branch and never read this bit.
+    /// `disable_cdf_update` (mirror :5041), read on the ordinary inter / switch path — the `else` arm of `if ( TipFrameMode == TIP_FRAME_AS_OUTPUT || bru_inactive || IsBridge )` — immediately before the shared-tail `tile_info()` (mirror :5183). `None` on the early-return arms (TIP-as-output / bru-inactive / bridge), which take the `if` branch and never read this bit.
     pub disable_cdf_update: Option<bool>,
     /// `primary_ref_frame` (mirror :4393), when read or inferred.
     pub primary_ref_frame: Option<u8>,
@@ -293,79 +268,11 @@ pub struct InterControl {
     /// The coded `max_bvp_drl_bits_minus_1` `ns(2)` of § 5.18.3.4, when
     /// `change_bvp_drl` was set on the inter path.
     pub max_bvp_drl_bits_minus_1: Option<u32>,
-    /// `true` when a parsed `ref_frame_idx[i]` names an index at or beyond the **active**
-    /// reference-slot count (`idx >= NumRefFrames`). AV2 § 6.17.2 (mirror :4605-4606)
-    /// requires `RefValid[ ref_frame_idx[i] ] == 1`, and RefValid is defined only over the
-    /// active slots `0..NumRefFrames-1`; an index >= NumRefFrames names a slot outside that
-    /// buffer, so it is an unconditional violation decidable from the parsed value alone (it
-    /// arises because the read width `CeilLog2(NumRefFrames)` over-covers a non-power-of-two
-    /// NumRefFrames — e.g. 6 -> 3 bits -> values up to 7). This active bound subsumes the
-    /// `NUM_REF_FRAMES` (16) buffer bound, since NumRefFrames <= NUM_REF_FRAMES always.
-    /// Recorded for the validator. The in-range proven-invalid case (`RefValid[idx] == false`
-    /// for `idx < NumRefFrames`) is decided separately by the validator's §7.23
-    /// reference-state check (`ValidatorContext::reference_state_checks`), not by this flag —
-    /// the parser cannot distinguish an Unknown slot from a proven-invalid one here.
+    /// `true` when a parsed `ref_frame_idx[i]` names an index at or beyond the **active** reference-slot count (`idx >= NumRefFrames`). AV2 § 6.17.2 (mirror :4605-4606) requires `RefValid[ ref_frame_idx[i] ] == 1`, and RefValid is defined only over the active slots `0..NumRefFrames-1`; an index >= NumRefFrames names a slot outside that buffer, so it is an unconditional violation decidable from the parsed value alone (it arises because the read width `CeilLog2(NumRefFrames)` over-covers a non-power-of-two NumRefFrames — e.g. 6 -> 3 bits -> values up to 7). This active bound subsumes the `NUM_REF_FRAMES` (16) buffer bound, since NumRefFrames <= NUM_REF_FRAMES always. Recorded for the validator. The in-range proven-invalid case (`RefValid[idx] == false` for `idx < NumRefFrames`) is decided separately by the validator's §7.23 reference-state check (`ValidatorContext::reference_state_checks`), not by this flag — the parser cannot distinguish an Unknown slot from a proven-invalid one here.
     pub has_invalid_ref_frame_idx: bool,
 }
 
-/// Sequence-derived scalars the inter control region consumes (AV2 v1.0.0 § 5.4.x),
-/// gathered alongside the intra `CoreSeqView` by the caller. Named per the spec fields.
-#[derive(Debug, Clone, Copy)]
-pub struct InterSeqView {
-    /// `NumRefFrames` (§ 5.4.6): the active reference-slot count.
-    pub num_ref_frames: u32,
-    /// `enable_short_refresh_frame_flags` (§ 5.4.6).
-    pub enable_short_refresh_frame_flags: bool,
-    /// `explicit_ref_frame_map` (§ 5.4.6).
-    pub explicit_ref_frame_map: bool,
-    /// `enable_ref_frame_mvs` (§ 5.4.6).
-    pub enable_ref_frame_mvs: bool,
-    /// `enable_bru` (§ 5.4.6).
-    pub enable_bru: bool,
-    /// `enable_tip` (§ 5.4.6).
-    pub enable_tip: bool,
-    /// `enable_tip_output` (§ 5.4.6): `EnableTipOutput` for the § 5.18.2
-    /// `tip_frame_mode` derived-versus-coded arm.
-    pub enable_tip_output: bool,
-    /// `enable_tip_hole_fill` (§ 5.4.6).
-    pub enable_tip_hole_fill: bool,
-    /// `enable_refinemv` (§ 5.4.6).
-    pub enable_refinemv: bool,
-    /// `enable_tip_refinemv` (§ 5.4.6).
-    pub enable_tip_refinemv: bool,
-    /// `seq_max_drl_bits_minus_1` (§ 5.4.6).
-    pub seq_max_drl_bits_minus_1: u32,
-    /// `allow_frame_max_drl_bits` (§ 5.4.6).
-    pub allow_frame_max_drl_bits: bool,
-    /// `seq_frame_motion_modes_present_flag` (§ 5.4.6).
-    pub seq_frame_motion_modes_present_flag: bool,
-    /// `seq_enabled_motion_modes[INTERINTRA..MOTION_MODES]` (§ 5.4.6).
-    pub seq_enabled_motion_modes: [bool; MOTION_MODES],
-    /// `enable_opfl_refine` (§ 5.4.6): selects the `frame_opfl_refine_type()` arm
-    /// (§ 5.18.3.2). `REFINE_AUTO` (`3`) reads bits; otherwise it reads none.
-    pub enable_opfl_refine: u8,
-    /// `max_mlayer_id` (§ 5.4.1): selects the RAS `refresh_frame_flags` derivation arm.
-    pub max_mlayer_id: u8,
-    /// `MLayerDependencyMap` (§ 5.4.1).
-    pub mlayer_dependency_map: MLayerDependencyMap,
-    /// `TLayerDependencyMap` (§ 5.4.1).
-    pub tlayer_dependency_map: TLayerDependencyMap,
-    /// `seq_force_screen_content_tools` (§ 5.4.7).
-    pub seq_force_screen_content_tools: u8,
-    /// `seq_force_integer_mv` (§ 5.4.7).
-    pub seq_force_integer_mv: u8,
-    /// `allow_frame_max_bvp_drl_bits` (§ 5.4.6): gates `intrabc_params()`'s DRL change.
-    pub allow_frame_max_bvp_drl_bits: bool,
-    /// `frame_width_bits` (`frame_width_bits_minus_1 + 1`, § 5.4.1).
-    pub frame_width_bits: u32,
-    /// `frame_height_bits` (`frame_height_bits_minus_1 + 1`, § 5.4.1).
-    pub frame_height_bits: u32,
-    /// The frame `SbSize` for the inter path (`frame_sb_size(false)`, mirror :4317-4329).
-    pub sb_size: SuperblockSize,
-}
-
-/// Per-frame inputs the inter control region needs that the caller derives from the
-/// already-parsed prefix / output-control region (AV2 v1.0.0 § 5.18.2).
+/// Per-frame inputs the inter control region needs (AV2 v1.0.0 § 5.18.2).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InterFrameContext {
     /// The OBU type (selects TIP / switch / RAS arms via `is_tip_frame()` etc.).
@@ -391,9 +298,6 @@ pub(crate) struct InterFrameContext {
     pub ras_long_term_ref_mask: Option<u32>,
 }
 
-/// `RefValid[idx]` from the modeled reference state: `true` only when the slot is in
-/// range and the model proved it valid; `Unknown` / out-of-range / no-buffer all yield
-/// `false` (the parser must not treat an unproven slot as available).
 fn ref_valid(reference_state: &FrameReferenceStateView<'_>, idx: u32) -> bool {
     reference_state
         .ref_valid
@@ -450,27 +354,25 @@ fn tip_ref_counts(
 }
 
 /// Whether a TIP frame over `ref_frame_idx` at `order_hint` codes
-/// `tip_global_wtd_index` (§ 5.18.2): a `TIP_FRAME_AS_OUTPUT` frame with
-/// `as_output`, else a `TIP_FRAME_AS_REF` frame whose coded
-/// `opfl_refine_type` is `frame_opfl`; `None` when `refs` cannot count its
-/// past and future references.
+/// `tip_global_wtd_index` (§ 5.18.2).
 pub fn tip_weight_coded(
-    seq: &InterSeqView,
+    seq: &SequenceHeader,
     refs: &FrameReferenceStateView<'_>,
     (ref_frame_idx, order_hint): (&[u32], u32),
     as_output: bool,
     frame_opfl: u32,
 ) -> Option<bool> {
+    let inter = seq.inter.as_ref()?;
     let (past, future) = tip_ref_counts(refs, ref_frame_idx, order_hint)?;
     let opfl_refine_type = if as_output {
-        tip_output_opfl_refine_type(seq)
-    } else if seq.enable_opfl_refine == REFINE_AUTO {
+        tip_output_opfl_refine_type(inter)
+    } else if inter.enable_opfl_refine == REFINE_AUTO {
         frame_opfl
     } else {
-        u32::from(seq.enable_opfl_refine)
+        u32::from(inter.enable_opfl_refine)
     };
     Some(tip_unequal_weighted_allowed(
-        seq,
+        inter,
         past,
         future,
         opfl_refine_type,
@@ -478,32 +380,21 @@ pub fn tip_weight_coded(
 }
 
 fn tip_unequal_weighted_allowed(
-    seq: &InterSeqView,
+    inter: &crate::headers::sequence::SequenceInterConfig,
     num_past_refs: usize,
     num_future_refs: usize,
     opfl_refine_type: u32,
 ) -> bool {
     let has_both_sides_refs = num_past_refs > 0 && num_future_refs > 0;
     !has_both_sides_refs
-        || !seq.enable_tip_refinemv
-        || (opfl_refine_type == REFINE_NONE && !seq.enable_refinemv)
+        || !inter.enable_tip_refinemv
+        || (opfl_refine_type == REFINE_NONE && !inter.enable_refinemv)
 }
 
-/// Parses the non-intra control region (AV2 § 5.18.2) into a caller-owned `control`, so the
-/// fields parsed before any [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof)
-/// survive on the caller's `control` rather than being dropped with a local value. This is
-/// the facts-preserving entry the core parser uses to convert an EOF inside the modeled
-/// inter / bridge control region into a truncation status: on `Err(UnexpectedEof)`
-/// the caller keeps `control`'s partial facts and records the truncation; on `Ok` the region
-/// reached one of its modeled coverage stops.
-///
-/// # Errors
-/// Returns a typed error if the payload ends or is malformed before a modeled field can be
-/// read; the partial facts up to that point remain on `control`.
 #[cfg(test)]
 pub(crate) fn parse_inter_control_into(
     reader: &mut BitReader<'_>,
-    seq: &InterSeqView,
+    seq: &SequenceHeader,
     ctx: &InterFrameContext,
     reference_state: &FrameReferenceStateView<'_>,
     frame_size_override_flag: bool,
@@ -523,7 +414,7 @@ pub(crate) fn parse_inter_control_into(
 
 pub(crate) fn parse_inter_control_into_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
-    seq: &InterSeqView,
+    seq: &SequenceHeader,
     ctx: &InterFrameContext,
     reference_state: &FrameReferenceStateView<'_>,
     frame_size_override_flag: bool,
@@ -589,10 +480,14 @@ pub(crate) fn parse_inter_control_into_with_reader<O: SyntaxObserver>(
 
 fn read_inter_refresh_frame_flags<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
-    seq: &InterSeqView,
+    seq: &SequenceHeader,
     ctx: &InterFrameContext,
     control: &InterControl,
 ) -> Result<Option<u32>> {
+    let Some(inter) = seq.inter.as_ref() else {
+        return Ok(None);
+    };
+    let num_ref_frames = u32::from(inter.num_ref_frames);
     if ctx.is_bridge {
         let overwrite = control.bridge_frame_overwrite_flag.unwrap_or(false);
         if !overwrite {
@@ -605,26 +500,24 @@ fn read_inter_refresh_frame_flags<O: SyntaxObserver>(
             );
             return Ok(Some(mask));
         }
-        if seq.enable_short_refresh_frame_flags {
+        if inter.enable_short_refresh_frame_flags {
             return if sr.read_flag("has_refresh_frame_flags")? {
-                let idx = sr.read_bits("frame_to_refresh", ceil_log2(seq.num_ref_frames))?;
+                let idx = sr.read_bits("frame_to_refresh", ceil_log2(num_ref_frames))?;
                 Ok(Some(1u32.wrapping_shl(idx)))
             } else {
                 sr.inferred_u64("refresh_frame_flags", "!has_refresh_frame_flags", 0);
                 Ok(Some(0))
             };
         }
-        return Ok(Some(
-            sr.read_bits("refresh_frame_flags", seq.num_ref_frames)?,
-        ));
+        return Ok(Some(sr.read_bits("refresh_frame_flags", num_ref_frames)?));
     }
 
-    if ctx.obu_type == ObuType::RasFrame && seq.max_mlayer_id == 0 {
+    if ctx.obu_type == ObuType::RasFrame && seq.general.max_mlayer_id.get() == 0 {
         let Some(long_term_refs) = ctx.ras_long_term_ref_mask else {
             return Ok(None);
         };
         let all_frames = 1u32
-            .checked_shl(seq.num_ref_frames)
+            .checked_shl(num_ref_frames)
             .unwrap_or(0)
             .wrapping_sub(1);
         let mask = all_frames & !long_term_refs;
@@ -637,35 +530,37 @@ fn read_inter_refresh_frame_flags<O: SyntaxObserver>(
     }
 
     if ctx.frame_type == FrameType::Switch {
-        return Ok(Some(
-            sr.read_bits("refresh_frame_flags", seq.num_ref_frames)?,
-        ));
+        return Ok(Some(sr.read_bits("refresh_frame_flags", num_ref_frames)?));
     }
 
-    if seq.enable_short_refresh_frame_flags {
+    if inter.enable_short_refresh_frame_flags {
         let has = sr.read_flag("has_refresh_frame_flags")?;
         if has {
-            let frame_to_refresh =
-                sr.read_bits("frame_to_refresh", ceil_log2(seq.num_ref_frames))?;
+            let frame_to_refresh = sr.read_bits("frame_to_refresh", ceil_log2(num_ref_frames))?;
             return Ok(Some(1u32.wrapping_shl(frame_to_refresh)));
         }
         sr.inferred_u64("refresh_frame_flags", "!has_refresh_frame_flags", 0);
         return Ok(Some(0));
     }
 
-    Ok(Some(
-        sr.read_bits("refresh_frame_flags", seq.num_ref_frames)?,
-    ))
+    Ok(Some(sr.read_bits("refresh_frame_flags", num_ref_frames)?))
 }
 
 fn parse_inter_reference_region<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
-    seq: &InterSeqView,
+    seq: &SequenceHeader,
     ctx: &InterFrameContext,
     reference_state: &FrameReferenceStateView<'_>,
     frame_size_override_flag: bool,
     control: &mut InterControl,
 ) -> Result<()> {
+    let (Some(inter), Some(scc)) = (seq.inter.as_ref(), seq.screen_content.as_ref()) else {
+        control.stop = Some(InterStop::UnmodeledDerivation);
+        return Ok(());
+    };
+    let num_ref_frames = u32::from(inter.num_ref_frames);
+    let frame_width_bits = u32::from(seq.general.frame_width_bits.get());
+    let frame_height_bits = u32::from(seq.general.frame_height_bits.get());
     let is_tip = ctx.obu_type.is_tip_frame();
 
     let explicit_ref_frame_map = if ctx.frame_type == FrameType::Switch || ctx.is_bridge {
@@ -675,7 +570,7 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
             true,
         );
         true
-    } else if seq.explicit_ref_frame_map {
+    } else if inter.explicit_ref_frame_map {
         sr.read_flag("frame_explicit_ref_frame_map")?
     } else {
         sr.inferred_bool(
@@ -701,7 +596,7 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
     };
     control.num_total_refs = Some(num_total_refs);
 
-    let ref_idx_bits = ceil_log2(seq.num_ref_frames);
+    let ref_idx_bits = ceil_log2(num_ref_frames);
     let mut ref_frame_idx = RefIdxBuf::default();
     for i in 0..num_total_refs {
         let idx = if ctx.is_bridge {
@@ -713,7 +608,7 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
         } else {
             break;
         };
-        let active_slot_bound = seq.num_ref_frames.min(NUM_REF_FRAMES as u32);
+        let active_slot_bound = num_ref_frames.min(NUM_REF_FRAMES as u32);
         if idx >= active_slot_bound {
             control.has_invalid_ref_frame_idx = true;
         }
@@ -724,13 +619,11 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
     }
 
     if ctx.is_bridge {
-        let n_w = seq.frame_width_bits;
-        let n_h = seq.frame_height_bits;
         let bridge_w = sr
-            .read_bits("bridge_frame_width_minus_1", n_w)?
+            .read_bits("bridge_frame_width_minus_1", frame_width_bits)?
             .saturating_add(1);
         let bridge_h = sr
-            .read_bits("bridge_frame_height_minus_1", n_h)?
+            .read_bits("bridge_frame_height_minus_1", frame_height_bits)?
             .saturating_add(1);
         if let Some((ref_w, ref_h)) = ctx
             .bridge_frame_ref_idx
@@ -746,10 +639,10 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
             parse_frame_size_with_refs(sr, seq, reference_state, &control.ref_frame_idx)?;
     } else if frame_size_override_flag {
         let w = sr
-            .read_bits("frame_width_minus_1", seq.frame_width_bits)?
+            .read_bits("frame_width_minus_1", frame_width_bits)?
             .saturating_add(1);
         let h = sr
-            .read_bits("frame_height_minus_1", seq.frame_height_bits)?
+            .read_bits("frame_height_minus_1", frame_height_bits)?
             .saturating_add(1);
         control.frame_size = Some(FrameSize::new(w, h));
     } else if let Some(size) = ctx.default_frame_size {
@@ -784,7 +677,7 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
         })
         .collect();
 
-    if seq.enable_bru && ctx.frame_type == FrameType::Inter && !is_tip && !ctx.is_bridge {
+    if inter.enable_bru && ctx.frame_type == FrameType::Inter && !is_tip && !ctx.is_bridge {
         let use_bru = sr.read_flag("use_bru")?;
         control.use_bru = Some(use_bru);
         if use_bru {
@@ -804,7 +697,7 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
     let bru_inactive = control.bru_inactive.unwrap_or(false);
 
     let use_ref_frame_mvs = if ctx.frame_type == FrameType::Switch
-        || !seq.enable_ref_frame_mvs
+        || !inter.enable_ref_frame_mvs
         || ctx.is_bridge
         || bru_inactive
     {
@@ -815,13 +708,16 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
     };
     control.use_ref_frame_mvs = Some(use_ref_frame_mvs);
 
-    if use_ref_frame_mvs && num_total_refs > 1 && seq.sb_size != SuperblockSize::Block64x64 {
+    if use_ref_frame_mvs
+        && num_total_refs > 1
+        && seq.frame_sb_size(false) != SuperblockSize::Block64x64
+    {
         control.tmvp_sample_step_minus_1 = Some(sr.read_flag("tmvp_sample_step_minus_1")?);
     }
 
-    let tip_gate = seq.enable_tip && use_ref_frame_mvs && num_total_refs >= 2 && !bru_inactive;
+    let tip_gate = inter.enable_tip && use_ref_frame_mvs && num_total_refs >= 2 && !bru_inactive;
     if tip_gate {
-        let tip_frame_mode = if is_tip && seq.enable_tip_output {
+        let tip_frame_mode = if is_tip && inter.enable_tip_output {
             TipFrameMode::AsOutput
         } else if sr.read_flag("use_tip_frame_as_ref")? {
             TipFrameMode::AsRef
@@ -835,13 +731,13 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
         }
 
         let opfl_refine_type = if tip_frame_mode == TipFrameMode::AsOutput {
-            tip_output_opfl_refine_type(seq)
+            tip_output_opfl_refine_type(inter)
         } else {
-            read_frame_opfl_refine_type(sr, seq.enable_opfl_refine)?
+            read_frame_opfl_refine_type(sr, inter.enable_opfl_refine)?
         };
         control.opfl_refine_type = Some(opfl_refine_type);
         let allow_tip_hole_fill =
-            if tip_frame_mode != TipFrameMode::Disabled && seq.enable_tip_hole_fill {
+            if tip_frame_mode != TipFrameMode::Disabled && inter.enable_tip_hole_fill {
                 sr.read_flag("allow_tip_hole_fill")?
             } else {
                 sr.inferred_bool(
@@ -861,7 +757,7 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
             };
             control.tip_global_wtd_index = Some(
                 if tip_unequal_weighted_allowed(
-                    seq,
+                    inter,
                     num_past_refs,
                     num_future_refs,
                     opfl_refine_type,
@@ -908,7 +804,7 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
         control.tip_global_wtd_index = Some(0);
         if !bru_inactive && !ctx.is_bridge {
             control.opfl_refine_type =
-                Some(read_frame_opfl_refine_type(sr, seq.enable_opfl_refine)?);
+                Some(read_frame_opfl_refine_type(sr, inter.enable_opfl_refine)?);
         }
     }
 
@@ -917,23 +813,23 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
         return Ok(());
     }
 
-    let scc = parse_screen_content_params_with_reader(
+    let scc_params = parse_screen_content_params_with_reader(
         sr,
-        seq.seq_force_screen_content_tools,
-        seq.seq_force_integer_mv,
+        scc.seq_force_screen_content_tools,
+        scc.seq_force_integer_mv,
     )?;
-    control.allow_screen_content_tools = Some(scc.allow_screen_content_tools);
-    let intrabc = parse_intrabc_params_with_reader(sr, false, seq.allow_frame_max_bvp_drl_bits)?;
+    control.allow_screen_content_tools = Some(scc_params.allow_screen_content_tools);
+    let intrabc = parse_intrabc_params_with_reader(sr, false, inter.allow_frame_max_bvp_drl_bits)?;
     control.allow_intrabc = Some(intrabc.allow_intrabc);
     control.max_bvp_drl_bits_minus_1 = intrabc.max_bvp_drl_bits_minus_1;
 
-    let mut max_drl_bits_minus_1 = seq.seq_max_drl_bits_minus_1;
-    if seq.allow_frame_max_drl_bits {
+    let mut max_drl_bits_minus_1 = inter.seq_max_drl_bits_minus_1;
+    if inter.allow_frame_max_drl_bits {
         let change_drl = sr.read_flag("change_drl")?;
         if change_drl {
             let n = MAX_REF_MV_STACK_SIZE - 2;
             let mut value = sr.read_ns("max_drl_bits_minus_1", n)?;
-            if value >= seq.seq_max_drl_bits_minus_1 {
+            if value >= inter.seq_max_drl_bits_minus_1 {
                 value += 1;
             }
             max_drl_bits_minus_1 = value;
@@ -941,7 +837,7 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
     }
     control.max_drl_bits_minus_1 = Some(max_drl_bits_minus_1);
 
-    let mv_precision = if scc.force_integer_mv {
+    let mv_precision = if scc_params.force_integer_mv {
         sr.absent("use_qtr_precision_mv", "force_integer_mv");
         MvPrecision::OnePel
     } else {
@@ -958,15 +854,15 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
         }
     };
     control.mv_precision = Some(mv_precision);
-    control.force_integer_mv = Some(scc.force_integer_mv);
+    control.force_integer_mv = Some(scc_params.force_integer_mv);
 
     control.interpolation_filter = Some(read_interpolation_filter_with_reader(sr)?);
 
     let mut motion_modes = [false; MOTION_MODES];
     for (mode, enabled) in motion_modes.iter_mut().enumerate().skip(INTERINTRA) {
-        if !seq.seq_frame_motion_modes_present_flag {
-            *enabled = seq.seq_enabled_motion_modes[mode];
-        } else if seq.seq_enabled_motion_modes[mode] {
+        if !inter.seq_frame_motion_modes_present_flag {
+            *enabled = inter.seq_enabled_motion_modes[mode];
+        } else if inter.seq_enabled_motion_modes[mode] {
             *enabled = sr.in_loop_item("mode", mode, |sr| {
                 sr.read_flag("frame_enabled_motion_modes")
             })?;
@@ -1019,8 +915,8 @@ fn read_frame_opfl_refine_type<O: SyntaxObserver>(
     })
 }
 
-fn tip_output_opfl_refine_type(seq: &InterSeqView) -> u32 {
-    if !seq.enable_tip_refinemv || u32::from(seq.enable_opfl_refine) == REFINE_NONE {
+fn tip_output_opfl_refine_type(inter: &crate::headers::sequence::SequenceInterConfig) -> u32 {
+    if !inter.enable_tip_refinemv || u32::from(inter.enable_opfl_refine) == REFINE_NONE {
         REFINE_NONE
     } else {
         REFINE_ALL
@@ -1029,7 +925,7 @@ fn tip_output_opfl_refine_type(seq: &InterSeqView) -> u32 {
 
 fn parse_frame_size_with_refs<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
-    seq: &InterSeqView,
+    seq: &SequenceHeader,
     reference_state: &FrameReferenceStateView<'_>,
     ref_frame_idx: &[u32],
 ) -> Result<Option<FrameSize>> {
@@ -1041,28 +937,31 @@ fn parse_frame_size_with_refs<O: SyntaxObserver>(
             }
         }
         let w = sr
-            .read_bits("frame_width_minus_1", seq.frame_width_bits)?
+            .read_bits(
+                "frame_width_minus_1",
+                u32::from(seq.general.frame_width_bits.get()),
+            )?
             .saturating_add(1);
         let h = sr
-            .read_bits("frame_height_minus_1", seq.frame_height_bits)?
+            .read_bits(
+                "frame_height_minus_1",
+                u32::from(seq.general.frame_height_bits.get()),
+            )?
             .saturating_add(1);
         Ok(Some(FrameSize::new(w, h)))
     })
 }
 
-/// Derives the implicit map via AV2 § 7.7 with single-layer dependency defaults.
-/// Multiple valid slots require complete quantizer, order-hint, and dimension slices
-/// (and frame dimensions for `check_res`). At most one valid slot needs no ranking score.
-/// Returns `None` when required state is unavailable.
 fn derive_implicit_ref_map(
-    seq: &InterSeqView,
+    seq: &SequenceHeader,
     ctx: &InterFrameContext,
     reference_state: &FrameReferenceStateView<'_>,
     check_res: bool,
     frame_size: Option<FrameSize>,
 ) -> Option<GetRefFrames> {
+    let inter = seq.inter.as_ref()?;
     let ref_valid = reference_state.ref_valid?;
-    let num_ref_frames = (seq.num_ref_frames as usize).min(NUM_REF_FRAMES);
+    let num_ref_frames = usize::from(inter.num_ref_frames).min(NUM_REF_FRAMES);
 
     let allowed_frames = ctx.ras_long_term_ref_mask.unwrap_or(u32::MAX)
         & reference_state.allowed_frames.unwrap_or(u32::MAX);
@@ -1077,13 +976,14 @@ fn derive_implicit_ref_map(
             *v && ((allowed_frames >> i) & 1) != 0
                 && ref_mlayers.is_none_or(|layers| {
                     layers.get(i).copied().is_some_and(|ref_mlayer| {
-                        seq.mlayer_dependency_map
+                        seq.general
+                            .mlayer_dependency_map
                             .depends_on(ctx.obu_mlayer_id, EmbeddedLayerId::from_bits(ref_mlayer))
                     })
                 })
                 && ref_tlayers.is_none_or(|layers| {
                     layers.get(i).copied().is_some_and(|ref_tlayer| {
-                        seq.tlayer_dependency_map.depends_on(
+                        seq.general.tlayer_dependency_map.depends_on(
                             ctx.obu_mlayer_id,
                             ctx.obu_tlayer_id,
                             TemporalLayerId::from_bits(ref_tlayer),
@@ -1148,7 +1048,7 @@ fn derive_implicit_ref_map(
     let (frame_width, frame_height) = frame_size.map_or((0, 0), |fs| (fs.width, fs.height));
 
     let input = GetRefFramesInput {
-        num_ref_frames: seq.num_ref_frames,
+        num_ref_frames: u32::from(inter.num_ref_frames),
         slots,
         order_hint: i32::try_from(current_order_hint).unwrap_or(i32::MAX),
         obu_mlayer_id: ctx.obu_mlayer_id.get(),
@@ -1158,8 +1058,8 @@ fn derive_implicit_ref_map(
         bridge_frame_ref_idx: 0,
         frame_width,
         frame_height,
-        mlayer_dependency_map: Some(&seq.mlayer_dependency_map),
-        tlayer_dependency_map: Some(&seq.tlayer_dependency_map),
+        mlayer_dependency_map: Some(&seq.general.mlayer_dependency_map),
+        tlayer_dependency_map: Some(&seq.general.tlayer_dependency_map),
     };
     Some(get_ref_frames(&input, check_res))
 }
@@ -1167,7 +1067,7 @@ fn derive_implicit_ref_map(
 /// Derives the pre-size implicit reference map (`get_ref_frames(0)`, § 5.18.2 / § 7.7)
 /// used by `frame_size_with_refs()` (§ 5.18.4.3).
 pub fn derive_pre_size_implicit_refs(
-    seq: &InterSeqView,
+    seq: &SequenceHeader,
     reference_state: &FrameReferenceStateView<'_>,
     order_hint: u32,
     obu_mlayer_id: EmbeddedLayerId,

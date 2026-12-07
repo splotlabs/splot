@@ -835,7 +835,7 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
     let tiled_coder = IntraFrameCoder::with_preset(&tiled, preset).unwrap();
     let tiled_core = tiled_plan
         .header(
-            &tiled_coder.view,
+            &tiled_coder.sequence,
             &tiled_coder.references,
             90,
             &FrameFilterParams::default(),
@@ -924,7 +924,7 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let key = crate::gop::plan(0, config.keyint);
     let core = key
         .header(
-            &coder.view,
+            &coder.sequence,
             &coder.references,
             90,
             &FrameFilterParams::default(),

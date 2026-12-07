@@ -309,9 +309,6 @@ pub struct RecordedSyntaxError {
 }
 
 /// Observer receiving AV2 syntax structure, field, and error events during parsing.
-///
-/// Events arrive in exact bitstream parse order. Every [`Self::enter_scope`] is
-/// matched by a corresponding [`Self::exit_scope`], even when parsing fails.
 pub trait SyntaxObserver {
     /// Called when entering a syntax structure, loop iteration, or condition.
     fn enter_scope(&mut self, scope: ScopeKind);
@@ -373,9 +370,6 @@ impl<T: SyntaxObserver + ?Sized> SyntaxObserver for &mut T {
 }
 
 /// Zero-sized observer that discards all events at zero runtime cost.
-///
-/// Standard `parse_*` entrypoints monomorphize internal parsers with this type
-/// so no observer work survives optimization on the decode path.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopObserver;
 
@@ -498,12 +492,6 @@ impl SyntaxTrace {
 }
 
 /// Bounded [`SyntaxObserver`] that records events into a [`SyntaxTrace`].
-///
-/// Enforces [`SyntaxLimits::max_elements`] and [`SyntaxLimits::max_depth`] so
-/// hostile or deeply nested inputs cannot cause unbounded allocation. Scope
-/// entries and exits in the resulting [`SyntaxTrace`] are always balanced, and
-/// any terminal parse error is still captured even if element recording hit its
-/// limit.
 #[derive(Debug, Clone)]
 pub struct SyntaxRecorder {
     limits: SyntaxLimits,

@@ -116,9 +116,7 @@ pub enum SequenceHeaderErrorKind {
 /// that prevent further parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum LayerConfigRecordErrorKind {
-    /// The bits parsed for `lcr_global_payload(n, sz)` exceeded the declared
-    /// `sz * 8` payload bits (AV2 § 5.8.5: `RemainingLcrPayloadBits` would be
-    /// negative).
+    /// The bits parsed for `lcr_global_payload(n, sz)` exceeded the declared `sz * 8` payload bits (AV2 § 5.8.5: `RemainingLcrPayloadBits` would be negative).
     #[error("lcr_global_payload parsed content exceeds the declared lcr_data_size * 8 bits")]
     PayloadSizeOverflow,
 }
@@ -137,14 +135,10 @@ pub enum AtlasSegmentErrorKind {
     /// The atlas names the same input stream more than once (AV2 § 6.9.4 / § 6.9.6).
     #[error("Each atlas input stream ID must be unique")]
     DuplicateInputStreamId,
-    /// A region-grid dimension (`ats_num_region_columns_minus_1` /
-    /// `ats_num_region_rows_minus_1`) reaches `MAX_ATLAS_COLS` / `MAX_ATLAS_ROWS`
-    /// (AV2 § 6.9.3.1), which would drive an out-of-range loop.
+    /// A region-grid dimension (`ats_num_region_columns_minus_1` / `ats_num_region_rows_minus_1`) reaches `MAX_ATLAS_COLS` / `MAX_ATLAS_ROWS` (AV2 § 6.9.3.1), which would drive an out-of-range loop.
     #[error("atlas region columns/rows must be less than MAX_ATLAS_COLS / MAX_ATLAS_ROWS")]
     RegionDimensionOutOfRange,
-    /// A segment count (`numSegments` / `ats_num_atlas_segments_minus_1` /
-    /// `ats_msi_num_atlas_segments_minus_1`) reaches `MAX_NUM_ATLAS_SEGMENTS`
-    /// (AV2 § 6.9.6), which would drive an out-of-range loop.
+    /// A segment count (`numSegments` / `ats_num_atlas_segments_minus_1` / `ats_msi_num_atlas_segments_minus_1`) reaches `MAX_NUM_ATLAS_SEGMENTS` (AV2 § 6.9.6), which would drive an out-of-range loop.
     #[error("atlas segment count must be less than or equal to MAX_NUM_ATLAS_SEGMENTS")]
     SegmentCountOutOfRange,
 }
@@ -200,9 +194,7 @@ pub enum SymbolCdfErrorKind {
         /// Offending value.
         value: i32,
     },
-    /// A cumulative probability entry is smaller than its predecessor. AV2
-    /// § 8.2.6 adaptation can drive adjacent entries equal, so equal adjacent
-    /// entries are accepted and only a strict decrease is rejected.
+    /// A cumulative probability entry is smaller than its predecessor.
     #[error("CDF cumulative entry {index} must not be less than entry {previous_index}")]
     DecreasingCumulative {
         /// Previous cumulative CDF index.
@@ -295,18 +287,13 @@ pub enum TileParamsErrorKind {
 /// prevent further parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum MetadataErrorKind {
-    /// A metadata unit's declared payload size is too small to hold the parsed content:
-    /// either `obuPayloadSize - 2 - Leb128Bytes` underflows for a short OBU (§ 5.17.2),
-    /// or the child syntax would read past `metadataPayloadSize` so
-    /// `remainingMuPayloadBits` would be negative (§ 6.16.1).
+    /// A metadata unit's declared payload size is too small to hold the parsed content: either `obuPayloadSize - 2 - Leb128Bytes` underflows for a short OBU (§ 5.17.2), or the child syntax would read past `metadataPayloadSize` so `remainingMuPayloadBits` would be negative (§ 6.16.1).
     #[error("metadata unit payload size is too small for the parsed content")]
     UnitPayloadUnderflow,
     /// `metadata_unit_cnt_minus_1` is not less than 16383 (AV2 § 6.16.3).
     #[error("metadata_unit_cnt_minus_1 must be less than 16383")]
     GroupUnitCountTooLarge,
-    /// A metadata group unit's `headerRemainingBytes` would go negative: `muh_header_size`
-    /// does not account for `Leb128Bytes`, the fixed header fields, and the layer maps
-    /// (AV2 § 5.17.3 / § 6.16.3).
+    /// A metadata group unit's `headerRemainingBytes` would go negative: `muh_header_size` does not account for `Leb128Bytes`, the fixed header fields, and the layer maps (AV2 § 5.17.3 / § 6.16.3).
     #[error("muh_header_size is too small for the metadata unit header fields")]
     GroupHeaderUnderflow,
 }
@@ -381,9 +368,7 @@ pub enum Error {
         kind: RgErrorKind,
     },
 
-    /// A `quantizer_matrix_obu()` / `user_defined_qm()` value violated AV2 § 5.13 /
-    /// § 6.4.11 (for example a `quant_delta` outside the conformant `-128..=127`
-    /// range).
+    /// A `quantizer_matrix_obu()` / `user_defined_qm()` value violated AV2 § 5.13 / § 6.4.11 (for example a `quant_delta` outside the conformant `-128..=127` range).
     #[error(
         "invalid quantizer matrix at byte {offset}.{bit_offset}: quant_delta {quant_delta} must be in -128..=127"
     )]

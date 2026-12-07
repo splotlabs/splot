@@ -29,9 +29,7 @@ use crate::write::seq_header::{check_general_encodable, write_sequence_header_ge
 
 const NO_LEVEL_IDX: u8 = 31;
 
-/// Writes `sequence_filter_config()` (AV2 v1.0.0 § 5.4.10,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-10`), the exact inverse of
-/// [`crate::headers::sequence::parse_sequence_filter_config`].
+/// Writes `sequence_filter_config()` (AV2 v1.0.0 § 5.4.10, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-10`), the exact inverse of [`crate::headers::sequence::parse_sequence_filter_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -175,9 +173,7 @@ pub(crate) fn compute_tile_grid(input: &TileParamsInput) -> Option<TileGrid> {
     })
 }
 
-/// Writes `sequence_tile_config()` (AV2 v1.0.0 § 5.4.2,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-2`), the exact inverse of
-/// [`crate::headers::sequence::parse_sequence_tile_config`].
+/// Writes `sequence_tile_config()` (AV2 v1.0.0 § 5.4.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-2`), the exact inverse of [`crate::headers::sequence::parse_sequence_tile_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -311,10 +307,7 @@ pub fn write_tile_params(
     Ok(())
 }
 
-/// The § 5.18.7.3 layout that a uniform `tile_params()` of `cols_log2` x `rows_log2`
-/// tiles over `input` decodes to: each log2 is clamped into its `[min, max]` loop range
-/// (`minLog2TileRows` follows the coded column count), as the increment runs of
-/// [`write_tile_params`] code it.
+/// The § 5.18.7.3 layout that a uniform `tile_params()` of `cols_log2` x `rows_log2` tiles over `input` decodes to: each log2 is clamped into its `[min, max]` loop range (`minLog2TileRows` follows the coded column count), as the increment runs of [`write_tile_params`] code it.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -352,9 +345,7 @@ pub fn uniform_tile_layout(
     })
 }
 
-/// The § 5.18.7.3 non-uniform layout (`uniform_tile_spacing_flag = 0`) whose tiles start
-/// at `sb_col_starts` and `sb_row_starts`, superblocks of `input.sb_size`; the last
-/// column and row run to the frame edge.
+/// The § 5.18.7.3 non-uniform layout (`uniform_tile_spacing_flag = 0`) whose tiles start at `sb_col_starts` and `sb_row_starts`, superblocks of `input.sb_size`; the last column and row run to the frame edge.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -583,9 +574,7 @@ fn check_starts_monotonic(starts: &[u32], bound: u32, what: &'static str) -> Wri
     Ok(())
 }
 
-/// Writes the `sequence_header_obu()` payload (AV2 v1.0.0 § 5.4.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`), the inverse of
-/// [`crate::headers::sequence::parse_sequence_header`].
+/// Writes the `sequence_header_obu()` payload (AV2 v1.0.0 § 5.4.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`), the inverse of [`crate::headers::sequence::parse_sequence_header`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.

@@ -22,15 +22,9 @@ use crate::error::{Error, MetadataErrorKind, Result};
 use crate::syntax::{NoopObserver, SyntaxDescriptor, SyntaxObserver, SyntaxReader, SyntaxValue};
 use crate::types::ExtendedLayerId;
 
-/// `muh_layer_idc` value `LAYER_VALUES` (AV2 § 6.16.3): the metadata applies to an
-/// explicitly signaled set of layer values, so the `muh_xlayer_map` / `muh_mlayer_map`
-/// maps are present.
 const LAYER_VALUES: u8 = 3;
 
 /// AV2 `metadata_type` (AV2 v1.0.0 § 6.16, Table 6.17).
-///
-/// Values `0` and `11` and greater are reserved for AOMedia use and are preserved as
-/// [`MetadataType::Reserved`] so the raw value round-trips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetadataType {
     /// `1` — `METADATA_TYPE_HDR_CLL`.
@@ -387,9 +381,7 @@ pub struct MetadataGroupUnit {
     /// `muh_xlayer_map` (`f(32)`), present only when `muh_layer_idc == LAYER_VALUES` and
     /// the OBU is global. AV2 § 6.16.3 requires bit 31 to be zero.
     pub muh_xlayer_map: Option<u32>,
-    /// The `muh_mlayer_map` (`f(8)`) bytes: one per set `muh_xlayer_map` bit when global,
-    /// a single byte when local. AV2 § 6.16.3 requires bit `m` to be zero for `m` less
-    /// than `obu_mlayer_id`.
+    /// The `muh_mlayer_map` (`f(8)`) bytes: one per set `muh_xlayer_map` bit when global, a single byte when local. AV2 § 6.16.3 requires bit `m` to be zero for `m` less than `obu_mlayer_id`.
     pub muh_mlayer_maps: Vec<u8>,
     /// Number of `muh_header_extension_byte` values (consumed and ignored).
     pub header_extension_len: usize,

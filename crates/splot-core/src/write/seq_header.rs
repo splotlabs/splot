@@ -26,9 +26,7 @@ const fn seq_tier_bit(tier: Tier) -> u8 {
     }
 }
 
-/// Writes the general sequence-header fields through the dependency maps (AV2 v1.0.0
-/// § 5.4.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`), the exact inverse of
-/// [`crate::headers::sequence::parse_sequence_header_general`].
+/// Writes the general sequence-header fields through the dependency maps (AV2 v1.0.0 § 5.4.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`), the exact inverse of [`crate::headers::sequence::parse_sequence_header_general`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -210,10 +208,7 @@ pub(crate) fn check_general_encodable(general: &SequenceHeaderGeneral) -> WriteR
     Ok(())
 }
 
-/// Writes `seq_cropping_window_present_flag` and (when set) the four `uvlc` cropping
-/// offsets (AV2 v1.0.0 § 5.4.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`),
-/// the inverse of the parser's `parse_cropping_window`. When the flag is clear the four
-/// offsets are inferred to `0` and no bits follow.
+/// Writes `seq_cropping_window_present_flag` and (when set) the four `uvlc` cropping offsets (AV2 v1.0.0 § 5.4.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`), the inverse of the parser's `parse_cropping_window`. When the flag is clear the four offsets are inferred to `0` and no bits follow.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -251,12 +246,7 @@ fn check_cropping_window_encodable(general: &SequenceHeaderGeneral) -> WriteResu
     )
 }
 
-/// Writes `seq_decoder_model_info()` (AV2 v1.0.0 § 5.4.13,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-13`), the inverse of
-/// [`crate::headers::sequence::parse_sequence_decoder_model_info`]: `decoder_buffer_delay`
-/// (`uvlc`), `encoder_buffer_delay` (`uvlc`), `low_delay_mode_flag` (`f(1)`). The struct
-/// has no internal gating (the §5.4.1 caller's `seq_decoder_model_info_present_flag` gates
-/// it), so there are no canonicality hazards here.
+/// Writes `seq_decoder_model_info()` (AV2 v1.0.0 § 5.4.13, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-13`), the inverse of [`crate::headers::sequence::parse_sequence_decoder_model_info`]: `decoder_buffer_delay` (`uvlc`), `encoder_buffer_delay` (`uvlc`), `low_delay_mode_flag` (`f(1)`). The struct has no internal gating (the §5.4.1 caller's `seq_decoder_model_info_present_flag` gates it), so there are no canonicality hazards here.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -286,9 +276,7 @@ fn check_decoder_model_info_encodable(info: &SequenceDecoderModelInfo) -> WriteR
     Ok(())
 }
 
-/// Writes the §5.4.1 dependency-map region (AV2 v1.0.0 § 5.4.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`), the inverse of the parser's
-/// `parse_dependency_maps`.
+/// Writes the §5.4.1 dependency-map region (AV2 v1.0.0 § 5.4.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`), the inverse of the parser's `parse_dependency_maps`.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -474,9 +462,6 @@ mod tests {
         assert_eq!(write(&reparsed), bytes, "write not idempotent");
     }
 
-    /// A single-picture general header is byte-exact: the fixture ends on a byte
-    /// boundary (the parser test `valid_single_picture_prefix` is byte-aligned),
-    /// so the writer reproduces it exactly.
     #[test]
     fn single_picture_prefix_byte_exact() {
         let mut bits = Bits::default();
@@ -498,10 +483,6 @@ mod tests {
         assert_semantic_roundtrip(&general);
     }
 
-    /// A non-single-picture header with a decoder-model cascade and a cropping
-    /// window. The fixture is padded to a byte boundary with a final mlayer/tlayer
-    /// absence; the comparison is semantic (mid-byte tail), and byte-exact over the
-    /// whole-byte prefix.
     #[test]
     fn non_single_picture_with_cropping_and_delay_round_trips() {
         let mut bits = Bits::default();
@@ -1011,9 +992,6 @@ mod proptests {
     use crate::test_bits::Bits;
     use proptest::prelude::*;
 
-    /// Builds a parser-reachable general-header byte fixture from primitive choices,
-    /// honoring every §5.4.1 gate so the parser accepts it (and so the writer never
-    /// rejects the parsed model).
     #[expect(clippy::too_many_arguments)]
     fn build_general_fixture(
         single_picture: bool,

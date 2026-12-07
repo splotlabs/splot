@@ -62,7 +62,7 @@ pub(crate) struct FrameSegmentationPlan {
 )]
 pub(crate) fn configure_frame(
     preset: &PresetParams,
-    view: &splot_core::headers::frame::CoreSeqView,
+    view: &splot_core::headers::sequence::SequenceHeader,
     refs: &EncoderReferences,
     plan: &GopFrame,
     source: &SourceFrame,

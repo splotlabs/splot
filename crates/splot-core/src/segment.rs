@@ -52,9 +52,6 @@ impl SegmentFeature {
 }
 
 /// Parsed `seg_info(numSegments)` (AV2 v1.0.0 § 5.4.9).
-///
-/// `features[i][j]` holds the `(enabled, data)` pair for segment `i` and feature `j`;
-/// segments beyond [`SegmentInfo::num_segments`] are disabled with zero data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentInfo {
     /// `numSegments` actually parsed (8 or 16 at the sequence/MFH call sites).
@@ -77,15 +74,8 @@ impl SegmentInfo {
 
 /// Parses `seg_info(numSegments)` (AV2 v1.0.0 § 5.4.9).
 ///
-/// `num_segments` is `MaxSegments` from the caller (8 or 16). It is capped at
-/// [`MAX_SEGMENTS`] so an out-of-range caller value cannot index out of bounds; the
-/// sequence and multi-frame-header call sites only ever pass 8 or 16. Unused feature
-/// slots stay disabled with zero data.
-///
 /// # Errors
-/// Returns descriptor errors or
-/// [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends
-/// mid-field.
+/// Returns descriptor errors or [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends mid-field.
 pub fn parse_seg_info(reader: &mut BitReader<'_>, num_segments: u8) -> Result<SegmentInfo> {
     let mut noop = NoopObserver;
     let mut sr = SyntaxReader::new(reader, &mut noop);

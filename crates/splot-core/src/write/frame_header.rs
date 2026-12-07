@@ -85,9 +85,7 @@ fn uvlc_bit_len(value: u32) -> u64 {
     2 * leading_zeros + 1
 }
 
-/// Writes the § 5.18.2 (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`)
-/// frame-header activation prefix, the exact inverse of
-/// [`parse_frame_header_prefix`](crate::headers::frame::parse_frame_header_prefix).
+/// Writes the § 5.18.2 (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`) frame-header activation prefix, the exact inverse of [`parse_frame_header_prefix`](crate::headers::frame::parse_frame_header_prefix).
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.

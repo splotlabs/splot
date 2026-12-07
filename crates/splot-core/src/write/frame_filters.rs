@@ -6,10 +6,11 @@
 //! [`crate::headers::frame`]:
 
 use crate::headers::frame::{
-    CdefParams, CoreSeqFilterView, DeblockingFilterParams, GdfGeometry, GdfParams,
-    MAX_CDEF_STRENGTH_SETS, MfhDeblockingView, gdf_per_block_is_coded,
+    CdefParams, DeblockingFilterParams, GdfGeometry, GdfParams, MAX_CDEF_STRENGTH_SETS,
+    gdf_per_block_is_coded,
 };
-use crate::headers::sequence::CdefOnSkipTxfm;
+use crate::headers::sequence::{CdefOnSkipTxfm, SequenceHeader};
+use crate::hls::MultiFrameHeaderRecord;
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 
@@ -19,9 +20,7 @@ const CDEF_STRENGTHS_MIN: u8 = 1;
 const CDEF_PRI_STRENGTH_MAX_PLUS_1: u8 = 16;
 const GDF_IDX_MAX_PLUS_1: u8 = 4;
 
-/// Writes `deblocking_filter_params()` (AV2 v1.0.0 § 5.18.5.2,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-5-2`), the inverse of
-/// [`crate::headers::frame::parse_deblocking_filter_params`].
+/// Writes `deblocking_filter_params()` (AV2 v1.0.0 § 5.18.5.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-5-2`), the inverse of [`crate::headers::frame::parse_deblocking_filter_params`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -32,7 +31,7 @@ pub fn write_deblocking_filter_params(
     num_planes: u8,
     df_par_bits_minus_2: u8,
     write_allow_df_sub_pu: bool,
-    mfh: Option<&MfhDeblockingView>,
+    mfh: Option<&MultiFrameHeaderRecord>,
 ) -> WriteResult<()> {
     if params.allow_df_sub_pu && (coded_lossless || !write_allow_df_sub_pu) {
         return Err(WriteError::NonCanonicalFrameHeader {
@@ -87,7 +86,7 @@ fn check_deblocking_encodable(
     coded_lossless: bool,
     num_planes: u8,
     df_par_bits_minus_2: u8,
-    mfh: Option<&MfhDeblockingView>,
+    mfh: Option<&MultiFrameHeaderRecord>,
 ) -> WriteResult<DeblockingPlan> {
     if coded_lossless {
         if params.apply_deblocking_filter != [false; 4]
@@ -168,9 +167,7 @@ fn check_deblocking_encodable(
     })
 }
 
-/// Writes `gdf_params()` (AV2 v1.0.0 § 5.18.7.9,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-9`), the inverse of
-/// [`crate::headers::frame::parse_gdf_params`].
+/// Writes `gdf_params()` (AV2 v1.0.0 § 5.18.7.9, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-9`), the inverse of [`crate::headers::frame::parse_gdf_params`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -178,16 +175,22 @@ pub fn write_gdf_params(
     writer: &mut BitWriter,
     params: &GdfParams,
     coded_lossless: bool,
-    filter: &CoreSeqFilterView,
+    seq: &SequenceHeader,
     geometry: GdfGeometry<'_>,
 ) -> WriteResult<()> {
-    let per_block_coded = check_gdf_encodable(*params, coded_lossless, *filter, geometry)?;
+    let filter = seq
+        .filter
+        .as_ref()
+        .ok_or(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.4.10-SEQUENCE-FILTER-CONFIG",
+        })?;
+    let per_block_coded = check_gdf_encodable(*params, coded_lossless, seq, geometry)?;
 
     if coded_lossless || !filter.enable_gdf {
         return Ok(());
     }
 
-    if !filter.single_picture_header_flag {
+    if !seq.general.single_picture_header_flag {
         writer.write_flag(params.gdf_frame_enable)?;
     }
     if !params.gdf_frame_enable {
@@ -209,9 +212,15 @@ pub fn write_gdf_params(
 fn check_gdf_encodable(
     params: GdfParams,
     coded_lossless: bool,
-    filter: CoreSeqFilterView,
+    seq: &SequenceHeader,
     geometry: GdfGeometry<'_>,
 ) -> WriteResult<bool> {
+    let filter = seq
+        .filter
+        .as_ref()
+        .ok_or(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.4.10-SEQUENCE-FILTER-CONFIG",
+        })?;
     if coded_lossless || !filter.enable_gdf {
         if params.gdf_frame_enable
             || params.gdf_per_block.is_some()
@@ -225,7 +234,7 @@ fn check_gdf_encodable(
         return Ok(false);
     }
 
-    if filter.single_picture_header_flag && !params.gdf_frame_enable {
+    if seq.general.single_picture_header_flag && !params.gdf_frame_enable {
         return Err(WriteError::NonCanonicalFrameHeader {
             what: "gdf_frame_enable",
         });
@@ -272,9 +281,7 @@ fn check_gdf_encodable(
     Ok(per_block_coded)
 }
 
-/// Writes `cdef_params()` (AV2 v1.0.0 § 5.18.7.10,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-10`), the inverse of
-/// [`crate::headers::frame::parse_cdef_params`].
+/// Writes `cdef_params()` (AV2 v1.0.0 § 5.18.7.10).
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -282,16 +289,22 @@ pub fn write_cdef_params(
     writer: &mut BitWriter,
     params: &CdefParams,
     coded_lossless: bool,
-    num_planes: u8,
-    filter: &CoreSeqFilterView,
+    seq: &SequenceHeader,
 ) -> WriteResult<()> {
-    check_cdef_encodable(params, coded_lossless, num_planes, *filter)?;
+    let filter = seq
+        .filter
+        .as_ref()
+        .ok_or(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.4.10-SEQUENCE-FILTER-CONFIG",
+        })?;
+    let num_planes = seq.num_planes();
+    check_cdef_encodable(params, coded_lossless, seq)?;
 
     if coded_lossless || !filter.enable_cdef {
         return Ok(());
     }
 
-    if !filter.single_picture_header_flag {
+    if !seq.general.single_picture_header_flag {
         writer.write_flag(params.cdef_frame_enable)?;
     }
     if !params.cdef_frame_enable {
@@ -339,9 +352,15 @@ fn write_cdef_sec_strength(writer: &mut BitWriter, strength: u8) -> WriteResult<
 fn check_cdef_encodable(
     params: &CdefParams,
     coded_lossless: bool,
-    num_planes: u8,
-    filter: CoreSeqFilterView,
+    seq: &SequenceHeader,
 ) -> WriteResult<()> {
+    let filter = seq
+        .filter
+        .as_ref()
+        .ok_or(WriteError::UnwritableSequenceHeader {
+            feature: "AV2-5.4.10-SEQUENCE-FILTER-CONFIG",
+        })?;
+    let num_planes = seq.num_planes();
     if coded_lossless || !filter.enable_cdef {
         if params.cdef_frame_enable
             || params.cdef_damping.is_some()
@@ -356,7 +375,7 @@ fn check_cdef_encodable(
         return Ok(());
     }
 
-    if filter.single_picture_header_flag && !params.cdef_frame_enable {
+    if seq.general.single_picture_header_flag && !params.cdef_frame_enable {
         return Err(WriteError::NonCanonicalFrameHeader {
             what: "cdef_frame_enable",
         });

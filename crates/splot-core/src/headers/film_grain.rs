@@ -57,9 +57,6 @@ pub struct FilmGrainSlotUpdate {
 }
 
 /// One scaling-function point: `(value, scaling)` (AV2 v1.0.0 § 5.18.10.2).
-///
-/// `value` is the cumulative point coordinate (`point_*_value`, the per-point
-/// increments summed); `scaling` is `point_*_scaling`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FilmGrainScalingPoint {
@@ -131,11 +128,6 @@ pub struct FilmGrainModel {
     pub film_grain_block_size: bool,
 }
 
-/// Returns `(subX, subY)` for an `fgm_chroma_idc` (AV2 v1.0.0 § 5.14).
-///
-/// Out-of-range values (`> 3`, a § 6.13 conformance violation handled by the
-/// validator) fall back to `(false, false)`; `subX` / `subY` are not used by
-/// `film_grain_model()` itself, so the fallback only affects the preserved summary.
 pub(crate) const fn chroma_subsampling(chroma_idc: u32) -> (bool, bool) {
     #[expect(clippy::match_same_arms)]
     match chroma_idc {
@@ -148,15 +140,8 @@ pub(crate) const fn chroma_subsampling(chroma_idc: u32) -> (bool, bool) {
 
 /// Parses a `film_grain_obu()` (AV2 v1.0.0 § 5.14).
 ///
-/// The defining layer ids (`obu_tlayer_id` / `obu_mlayer_id`, used for per-slot HLS
-/// availability, § 6.13) come from the OBU header rather than the payload, so the
-/// validator reads them from the OBU envelope instead of threading them through here.
-///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof),
-/// [`Error::InvalidUvlc`](crate::error::Error::InvalidUvlc), or
-/// [`Error::BitWidthTooLarge`](crate::error::Error::BitWidthTooLarge) from
-/// [`BitReader`] when the input is truncated or a descriptor is malformed.
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof), [`Error::InvalidUvlc`](crate::error::Error::InvalidUvlc), or [`Error::BitWidthTooLarge`](crate::error::Error::BitWidthTooLarge) from [`BitReader`] when the input is truncated or a descriptor is malformed.
 pub fn parse_film_grain(reader: &mut BitReader<'_>) -> Result<FilmGrainObu> {
     let mut noop = NoopObserver;
     let mut sr = SyntaxReader::new(reader, &mut noop);
@@ -167,8 +152,7 @@ pub fn parse_film_grain(reader: &mut BitReader<'_>) -> Result<FilmGrainObu> {
 /// fields and bit spans to `observer`.
 ///
 /// # Errors
-/// Returns descriptor or [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof)
-/// errors when the input is truncated or malformed.
+/// Returns descriptor or [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) errors when the input is truncated or malformed.
 pub fn parse_film_grain_observed(
     reader: &mut BitReader<'_>,
     observer: &mut dyn SyntaxObserver,

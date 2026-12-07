@@ -13,10 +13,7 @@ const BR_OPS_ID_BITS: u32 = 4;
 const BR_OPS_COUNT_BITS: u32 = 3;
 const BR_TIME_RG_ORDER: u32 = 4;
 
-/// Writes a `buffer_removal_timing_obu()` body (AV2 v1.0.0 § 5.12), the inverse of
-/// [`crate::headers::buffer_removal_timing::parse_buffer_removal_timing`]. The OBU header and the
-/// `trailing_bits()` tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes
-/// the typed body only.
+/// Writes a `buffer_removal_timing_obu()` body (AV2 v1.0.0 § 5.12), the inverse of [`crate::headers::buffer_removal_timing::parse_buffer_removal_timing`]. The OBU header and the `trailing_bits()` tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.

@@ -191,7 +191,7 @@ mod tests {
         KeyFrameTxParams, build_bridge_frame_header, build_encoder_sequence_header,
         build_key_frame_header,
     };
-    use splot_core::headers::frame::{CoreSeqView, FrameSize};
+    use splot_core::headers::frame::FrameSize;
     use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
     use splot_recon::{
         BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneId,
@@ -273,7 +273,7 @@ mod tests {
                 },
             };
             let seq = build_encoder_sequence_header(&params).unwrap();
-            let view = CoreSeqView::from_sequence(&seq).unwrap();
+            let view = seq.clone();
             let mut refs = EncoderReferences::new(&seq).unwrap();
 
             let key_core = build_key_frame_header(

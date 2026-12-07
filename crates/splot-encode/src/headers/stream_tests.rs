@@ -44,7 +44,7 @@ fn reparse_sequence(seq: &SequenceHeader) -> SequenceHeader {
     parse_sequence_header(&mut BitReader::new(&bytes, ByteOffset::new(0))).unwrap()
 }
 
-fn reparse_core(core: &FrameHeaderCore, view: &CoreSeqView) -> FrameHeaderCore {
+fn reparse_core(core: &FrameHeaderCore, view: &SequenceHeader) -> FrameHeaderCore {
     let mut w = BitWriter::new();
     write_frame_header_core(&mut w, core, view, None, true).unwrap();
     let bytes = w.into_bytes();
@@ -83,7 +83,7 @@ fn headers_round_trip_for_every_size_bit_depth_and_superblock() {
                 assert_eq!(seq.partition.unwrap().seq_sb_size(), sb);
                 assert_eq!(reparse_sequence(&seq), seq);
 
-                let view = CoreSeqView::from_sequence(&seq).unwrap();
+                let view = seq.clone();
                 let max_q = if bit_depth == BitDepthIdc::Eight {
                     255
                 } else {
@@ -298,7 +298,7 @@ fn every_tool_flag_reaches_the_parsed_header() {
     );
     assert_eq!(reparse_sequence(&seq), seq);
 
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let core = build_key_frame_header(
         &view,
         100,
@@ -366,7 +366,7 @@ fn filter_params_reach_the_parsed_header() {
         p.tools.loop_restoration = true;
         p.tools.ccso = true;
         let seq = build_encoder_sequence_header(&p).unwrap();
-        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        let view = seq.clone();
         let lr_sizes: &[u32] = if sb == SuperblockSize::Block64x64 {
             &[64, 128, 256, 512]
         } else {
@@ -471,7 +471,7 @@ fn wiener_ns_bank_reaches_the_parsed_header() {
     let mut p = params(200, 136, BitDepthIdc::Eight, SuperblockSize::Block64x64);
     p.tools.loop_restoration = true;
     let seq = build_encoder_sequence_header(&p).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     for switchable in [false, true] {
         let filters = FrameFilterParams {
             lr_luma_unit_size: Some(64),
@@ -562,7 +562,7 @@ fn chroma_wiener_ns_banks_reach_the_parsed_header() {
     let mut p = params(200, 136, BitDepthIdc::Eight, SuperblockSize::Block64x64);
     p.tools.loop_restoration = true;
     let seq = build_encoder_sequence_header(&p).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let choice = |bank| {
         Some(FrameWienerNs {
             switchable: false,
@@ -612,7 +612,7 @@ fn gdf_params_reach_the_parsed_header() {
         let mut p = params(width, height, BitDepthIdc::Eight, sb);
         p.tools.gdf = true;
         let seq = build_encoder_sequence_header(&p).unwrap();
-        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        let view = seq.clone();
         let tiles = FrameTiles {
             cols_log2,
             ..FrameTiles::default()
@@ -660,7 +660,7 @@ fn rejects_filters_the_sequence_cannot_carry() {
         SuperblockSize::Block64x64,
     ))
     .unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let cdef = FrameFilterParams {
         cdef_damping: 3,
         cdef_strengths: CdefStrengthSets::from_slice(&[CdefStrengthSet::default()]).unwrap(),
@@ -730,7 +730,7 @@ fn rejects_out_of_range_inputs() {
         SuperblockSize::Block64x64,
     ))
     .unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     assert!(matches!(
         build_key_frame_header(
             &view,
@@ -818,7 +818,7 @@ fn temporal_unit_carries_delimiter_sequence_and_frame() {
         SuperblockSize::Block64x64,
     ))
     .unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let core = build_key_frame_header(
         &view,
         60,
@@ -883,7 +883,7 @@ fn uniform_tiles_round_trip_through_header_and_tile_group() {
         SuperblockSize::Block64x64,
     ))
     .unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     for (cols_log2, rows_log2, cols, rows) in [
         (0, 0, 1, 1),
         (1, 0, 2, 1),
@@ -1016,7 +1016,7 @@ fn explicit_tiles_round_trip_and_bad_starts_are_refused() {
         let seq =
             build_encoder_sequence_header(&params(width, height, BitDepthIdc::Eight, sb_size))
                 .unwrap();
-        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        let view = seq.clone();
         let key = |tiles| {
             build_key_frame_header(
                 &view,
@@ -1090,7 +1090,7 @@ fn wide_deblocking_offsets_parse_back() {
     let seq = build_encoder_sequence_header(&p).unwrap();
     assert_eq!(seq.filter.unwrap().df_par_bits_minus_2, 3);
     assert_eq!(reparse_sequence(&seq), seq);
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let filters = FrameFilterParams {
         deblocking: [true, true, false, false],
         deblocking_delta_q: [-16, 15, 0, 0],
@@ -1135,8 +1135,8 @@ fn explicit_slot_counts_reach_the_parsed_sequence() {
         for short in [false, true] {
             let seq = build_encoder_sequence_header(&stream(Some(slots), short)).unwrap();
             assert_eq!(seq.inter.unwrap().num_ref_frames, slots);
-            let view = CoreSeqView::from_sequence(&seq).unwrap();
-            assert_eq!(view.num_ref_frames, u32::from(slots));
+            let view = seq.clone();
+            assert_eq!(view.inter.unwrap().num_ref_frames, slots);
             let bytes = sequence_header_bits(&stream(Some(slots), short)).unwrap();
             let cut = &bytes[..bytes.len() - 1];
             let parsed = parse_sequence_header(&mut BitReader::new(cut, ByteOffset::new(0)));
@@ -1164,7 +1164,7 @@ fn key_frames_code_their_long_term_ids() {
     for bits in [1, 3, 7] {
         let seq = build_encoder_sequence_header(&stream(bits)).unwrap();
         assert_eq!(seq.inter.unwrap().long_term_frame_id_bits, bits);
-        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        let view = seq.clone();
         let key = |long_term_id_plus_1| {
             let tx = KeyFrameTxParams {
                 long_term_id_plus_1,
@@ -1202,7 +1202,7 @@ fn plane_delta_q_reaches_the_parsed_headers() {
         },
         ..params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64)
     };
-    let key = |view: &CoreSeqView, plane_delta_q| {
+    let key = |view: &SequenceHeader, plane_delta_q| {
         let tx = KeyFrameTxParams {
             plane_delta_q,
             ..KeyFrameTxParams::default()
@@ -1220,8 +1220,8 @@ fn plane_delta_q_reaches_the_parsed_headers() {
         for d in [[-5, 0, 0], [0, 7, 7], [0, 0, -9], [-64, 63, -2], [3, 4, 4]] {
             let seq = build_encoder_sequence_header(&stream(chroma, d)).unwrap();
             assert_eq!(reparse_sequence(&seq), seq);
-            let view = CoreSeqView::from_sequence(&seq).unwrap();
-            let quant = &view.quant;
+            let view = seq.clone();
+            let quant = view.transform_quant_entropy.as_ref().unwrap();
             assert_eq!(quant.y_dc_delta_q_enabled, d[0] != 0);
             assert_eq!(quant.uv_ac_delta_q_enabled, !mono && d[1..] != [0, 0]);
             assert_eq!(quant.separate_uv_delta_q, !mono && d[1] != d[2]);
@@ -1264,13 +1264,10 @@ fn plane_delta_q_reaches_the_parsed_headers() {
                 assert!(parsed != Ok(complete), "{d:?} cut at {len}");
             }
         }
-        let off = CoreSeqView::from_sequence(
-            &build_encoder_sequence_header(&stream(chroma, [0; 3])).unwrap(),
-        )
-        .unwrap();
+        let off = build_encoder_sequence_header(&stream(chroma, [0; 3])).unwrap();
         assert!(key(&off, [-1, 0, 0]).is_err());
         let y_only = build_encoder_sequence_header(&stream(chroma, [2, 0, 0])).unwrap();
-        let y_only = CoreSeqView::from_sequence(&y_only).unwrap();
+        let y_only = y_only.clone();
         assert_ne!(key(&y_only, [2, 1, 1]).is_err(), mono);
         assert!(key(&y_only, [64, 0, 0]).is_err());
     }
@@ -1287,7 +1284,7 @@ fn lossless_key_frame_parses_as_coded_lossless() {
         p.tools.loop_restoration = true;
         p.tools.ccso = true;
         let seq = build_encoder_sequence_header(&p).unwrap();
-        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        let view = seq.clone();
         let lossless = KeyFrameTxParams {
             tx_mode: TxMode::Only4x4,
             ..KeyFrameTxParams::default()
@@ -1410,12 +1407,7 @@ fn max_tlayer_id_reaches_the_parsed_sequence() {
         assert!(!seq.general.tlayer_dependency_present_flag);
         let default = TLayerDependencyMap::default_for(max_id, EmbeddedLayerId::BASE);
         assert_eq!(seq.general.tlayer_dependency_map, default);
-        assert_eq!(
-            CoreSeqView::from_sequence(&seq)
-                .unwrap()
-                .tlayer_dependency_map,
-            default
-        );
+        assert_eq!(seq.clone().general.tlayer_dependency_map, default);
         let bytes = sequence_header_bits(&stream(max)).unwrap();
         let cut = &bytes[..bytes.len() - 1];
         let parsed = parse_sequence_header(&mut BitReader::new(cut, ByteOffset::new(0)));
@@ -1701,7 +1693,7 @@ fn local_lcr_and_ops_round_trip_negative_and_eof() {
             assert!(!ok, "truncated OPS at {cut} bytes must fail");
         }
 
-        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        let view = seq.clone();
         let core = build_key_frame_header(
             &view,
             60,
@@ -1805,7 +1797,7 @@ fn embedded_layers_sequence_clk_lcr_ops_round_trip_negative_and_eof() {
             .is_err()
         );
 
-        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        let view = seq.clone();
         let core = build_key_frame_header(
             &view,
             60,
@@ -1934,7 +1926,7 @@ fn extended_layer_and_single_atlas_round_trip_negative_and_eof() {
     p.tools.seq_lcr_id = LcrId::from_bits(1);
     p.tools.max_mlayer_id = EmbeddedLayerId::from_bits(1);
     let seq = build_encoder_sequence_header(&p).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let core = build_key_frame_header(
         &view,
         60,
@@ -2120,8 +2112,8 @@ fn order_hint_bits_and_hidden_key_header_round_trip_and_reject_invalid() {
         let mut p = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
         p.tools.order_hint_bits = Some(bits);
         let seq = build_encoder_sequence_header(&p).unwrap();
-        let view = CoreSeqView::from_sequence(&seq).unwrap();
-        assert_eq!(view.order_hint_bits, u32::from(bits));
+        let view = seq.clone();
+        assert_eq!(view.inter.unwrap().order_hint_bits, bits);
         let max_hint = (1u32 << bits) - 1;
         let core = build_key_frame_header(
             &view,
@@ -2145,7 +2137,7 @@ fn order_hint_bits_and_hidden_key_header_round_trip_and_reject_invalid() {
     p.tools.order_hint_bits = Some(16);
     p.tools.film_grain = true;
     let seq = build_encoder_sequence_header(&p).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let hidden = build_hidden_key_frame_header(
         &view,
         60,
@@ -2210,7 +2202,7 @@ fn order_hint_bits_and_hidden_key_header_round_trip_and_reject_invalid() {
     let mut still = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
     still.tools.single_picture = true;
     let still_seq = build_encoder_sequence_header(&still).unwrap();
-    let still_view = CoreSeqView::from_sequence(&still_seq).unwrap();
+    let still_view = still_seq.clone();
     assert!(
         build_hidden_key_frame_header(
             &still_view,
@@ -2242,7 +2234,7 @@ fn film_grain_slots_and_fgm_ids_round_trip() {
     let mut p = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
     p.tools.film_grain = true;
     let seq = build_encoder_sequence_header(&p).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
 
     let model = FilmGrainModel {
         num_y_points: 2,

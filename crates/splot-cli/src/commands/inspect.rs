@@ -34,11 +34,11 @@ use splot_core::headers::content_interpretation::{
 };
 use splot_core::headers::film_grain::{FilmGrainObu, parse_film_grain};
 use splot_core::headers::frame::{
-    CcsoParams, CcsoPlaneParams, CdefParams, CdefStrengthSet, CdefStrengthSets,
-    DeblockingFilterParams, DeltaQParams, FilmGrainConfig, FrameHeaderCore, FrameHeaderParseInput,
-    FrameHeaderParseStatus, FrameHeaderPrefix, FrameHeaderTail, FrameReferenceStateView, FrameType,
-    GdfParams, InterControl, InterStop, InterpolationFilter, LosslessInfo, LrParams, MvPrecision,
-    QuantizationParams, SefTrailingBits, SegmentationParams, SetupQmParams, TileInfo, TipFrameMode,
+    CcsoParams, CcsoPlaneParams, CdefParams, DeblockingFilterParams, DeltaQParams, FilmGrainConfig,
+    FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameHeaderPrefix,
+    FrameHeaderTail, FrameReferenceStateView, FrameSize, FrameType, GdfParams, InterControl,
+    InterStop, InterpolationFilter, LosslessInfo, MvPrecision, QmSetLevels, QuantizationParams,
+    SefTrailingBits, SegmentationParams, SetupQmParams, TileInfo, TipFrameMode,
     parse_frame_header_core,
 };
 use splot_core::headers::metadata::{
@@ -603,11 +603,6 @@ fn inspect_frame_views(
     (Some(FrameHeaderCoreView::new(&core)), tile_view)
 }
 
-/// Parses the § 5.19 `tile_group_obu()` structure from the reader continuation left by
-/// [`parse_frame_header_core`]. Decidable only for a tile-group OBU whose frame header
-/// reached [`FrameHeaderParseStatus::IntraHeaderComplete`] on the intra path with a
-/// parsed `tile_info()`; `None` otherwise (the BRU-undecidable stop documented on
-/// [`tile_group_structure_view`]).
 fn parse_inspect_tile_structure(
     reader: &mut BitReader<'_>,
     core: &FrameHeaderCore,
@@ -624,14 +619,6 @@ fn parse_inspect_tile_structure(
     parse_tile_group_structure(reader, TileGroupLayout::from(tile_info), payload_len as u64).ok()
 }
 
-/// Surfaces the `frame_header_copy()` region of a non-first tile group (AV2 § 5.18.1).
-///
-/// A non-first tile group (`is_first_tile_group == 0`) with `frame_header_present_flag ==
-/// 1` carries `frame_header_copy()` — a bit copy of the first tile group's frame header
-/// (§ 5.18.1 mirror :3960-3981). The inspector is stateless per OBU, so it surfaces the
-/// *presence* and start position of the copy region; the § 6.17.1 bit-identity comparison
-/// against the first header (`frame-header/copy-bits-mismatch` /
-/// `frame-header/copy-bits-truncated`) is a stateful validator check, not surfaced here.
 fn frame_header_copy_view(
     obu: &ObuEnvelope<'_>,
     prefix: Option<FramePayloadPrefix>,
@@ -653,13 +640,6 @@ fn frame_header_copy_view(
     })
 }
 
-/// A non-first tile group's `frame_header_copy()` presence view for `--json`.
-///
-/// The copy region's start is byte+bit precise: `copy_region_start_byte` is the
-/// absolute byte offset of the byte containing the region's first bit, and
-/// `copy_region_start_bit` is that bit's MSB-first position (`0..=7`) within the byte.
-/// The region begins after the two `tile_group_obu()` prefix bits, so a byte-only
-/// position would be ambiguous about whether the prefix bits are copy bits.
 #[derive(Serialize)]
 struct FrameHeaderCopyView {
     payload_kind: &'static str,
@@ -668,10 +648,6 @@ struct FrameHeaderCopyView {
     compared: bool,
 }
 
-/// The § 5.19 `tile_group_obu()` structure after `frame_header()` for `--json` (AV2
-/// § 5.19). Surfaced only for the first tile group of an intra-complete coded frame
-/// (`status` records whether the structure parsed fully or truncated); `header_bytes` /
-/// `payload_size` record the `headerBytes` / unparsed § 5.20 payload boundary.
 #[derive(Serialize)]
 struct TileGroupStructureView {
     payload_kind: &'static str,
@@ -693,9 +669,6 @@ struct TileGroupStructureView {
     tile_framing_defect: Option<&'static str>,
 }
 
-/// One tile's § 5.20.1 byte framing for `--json`: its `tile_size_minus_1` length-field offset
-/// (absent for the last/bridge tiles) and its `tileSize`-byte coded-tile region, all as byte
-/// offsets relative to the `tile_group_payload()` region start (AV2 § 5.20.1).
 #[derive(Serialize)]
 struct TileFramingView {
     tile_num: u32,
@@ -705,9 +678,6 @@ struct TileFramingView {
     tile_size: u64,
 }
 
-/// A prefix-only view of a parsed `frame_header_info()` for `--json`. The
-/// `payload_kind` / `prefix_status` labels make explicit that this is not a complete
-/// frame header (AV2 § 5.18 is only prefix-parsed).
 #[derive(Serialize)]
 struct FrameHeaderPrefixView {
     payload_kind: &'static str,
@@ -739,11 +709,6 @@ impl FrameHeaderPrefixView {
     }
 }
 
-/// Resolves the sequence header a frame references from the inspector's running map of
-/// seen sequence headers, using the already-parsed activation prefix: a `cur_mfh_id == 0`
-/// frame references one directly (`referenced_sequence_header_id`); a `cur_mfh_id > 0`
-/// frame references it through the resolved multi-frame header's `mfh_seq_header_id`
-/// (AV2 § 5.18.2 `load_sequence_header`).
 fn resolve_inspect_sequence<'a>(
     prefix: &FrameHeaderPrefix,
     sequences: &'a [Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize],
@@ -757,23 +722,6 @@ fn resolve_inspect_sequence<'a>(
     sequences.get(usize::from(seq_id.get()))?.as_deref()
 }
 
-/// Surfaces the § 5.19 `tile_group_obu()` structure after `frame_header()` for the first
-/// tile group of an intra-complete coded frame (AV2 § 5.19). Decidable only when the
-/// frame header reaches [`FrameHeaderParseStatus::IntraHeaderComplete`] on the intra path
-/// (so `use_bru`/`bru_inactive` derive to 0 and the BRU arms are dead) with a parsed
-/// `tile_info()`; otherwise `None` (the BRU-undecidable stop).
-///
-/// A continuation tile group (`is_first_tile_group == 0`) is deliberately not surfaced
-/// here: its § 5.19 structure derives from the first tile group of the same coded frame
-/// in the same layer triple, and that pairing is the validator's state — the
-/// `(xlayer, mlayer, tlayer)` key plus the segmenter's `FrameBoundary` decisions
-/// (including the Ambiguous poison). A most-recent-first heuristic would mis-pair
-/// interleaved-layer streams and fabricate a false framing view, so the per-OBU
-/// inspector omits the view instead (the same scoping as [`frame_header_copy_view`],
-/// which surfaces presence only). The continuation's framing IS validated — the
-/// `tile-payload/*` diagnostics run on continuations via the validator's recorded
-/// first-header layout. A stateful inspect surface for continuations is a named
-/// residual of `AV2-5.20-TILE-GROUP-PAYLOAD`.
 fn tile_group_structure_view(
     obu: &ObuEnvelope<'_>,
     core: &FrameHeaderCore,
@@ -834,9 +782,6 @@ fn tile_group_structure_view(
     })
 }
 
-/// Resolves a frame's `cur_mfh_id` (> 0, in range) from the already-parsed activation
-/// prefix to the in-band multi-frame-header record that defines it, if one has been seen.
-/// `None` for a `cur_mfh_id == 0` direct reference or an unresolved id.
 fn resolve_inspect_mfh<'a>(
     prefix: &FrameHeaderPrefix,
     multi_frame_headers: &'a [Option<Box<MultiFrameHeaderRecord>>; MAX_MFH_NUM as usize],
@@ -874,7 +819,7 @@ struct FrameHeaderCoreView {
     #[serde(skip_serializing_if = "Option::is_none")]
     refresh_frame_flags: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    frame_size: Option<FrameSizeView>,
+    frame_size: Option<FrameSize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bridge_frame_ref_idx: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -882,21 +827,21 @@ struct FrameHeaderCoreView {
     #[serde(skip_serializing_if = "Option::is_none")]
     tile_layout: Option<TileLayoutView>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    quantization: Option<QuantizationParamsView>,
+    quantization: Option<QuantizationParams>,
     #[serde(skip_serializing_if = "Option::is_none")]
     segmentation: Option<SegmentationParamsView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     qm_params: Option<SetupQmParamsView>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    delta_q: Option<DeltaQParamsView>,
+    delta_q: Option<DeltaQParams>,
     #[serde(skip_serializing_if = "Option::is_none")]
     lossless: Option<LosslessInfoView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     deblocking: Option<DeblockingFilterParamsView>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    gdf: Option<GdfParamsView>,
+    gdf: Option<GdfParams>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    cdef: Option<CdefParamsView>,
+    cdef: Option<CdefParams>,
     #[serde(skip_serializing_if = "Option::is_none")]
     lr: Option<LrParamsView>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -904,16 +849,11 @@ struct FrameHeaderCoreView {
     #[serde(skip_serializing_if = "Option::is_none")]
     intra_tail: Option<FrameHeaderTailView>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    sef_film_grain: Option<FilmGrainConfigView>,
-    /// The §5.2.1 / §5.2.3 show-existing-frame `trailing_bits()` classification (stable
-    /// label), present only on a completed SEF header. A value other than `"valid"` means
-    /// the SEF payload tail is non-conformant (surfaced as a diagnostic by the validator).
+    sef_film_grain: Option<FilmGrainConfig>,
+    /// The §5.2.1 / §5.2.3 show-existing-frame `trailing_bits()` classification (stable label), present only on a completed SEF header. A value other than `"valid"` means the SEF payload tail is non-conformant (surfaced as a diagnostic by the validator).
     #[serde(skip_serializing_if = "Option::is_none")]
     sef_trailing_bits: Option<&'static str>,
-    /// The parsed §5.18.2 non-intra control region (inter / switch / TIP path), present
-    /// only when the frame is non-intra. Surfaces the primary-reference signaling, the
-    /// explicit reference map, the reference-grounded frame size, the BRU triple, the MV
-    /// precision / interpolation filter / motion modes, and the inter stop class.
+    /// The parsed §5.18.2 non-intra control region (inter / switch / TIP path), present only when the frame is non-intra.
     #[serde(skip_serializing_if = "Option::is_none")]
     inter: Option<InterControlView>,
     consumed_bits: u64,
@@ -940,7 +880,7 @@ struct InterControlView {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     ref_frame_idx: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    frame_size: Option<FrameSizeView>,
+    frame_size: Option<FrameSize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     use_bru: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -979,10 +919,7 @@ impl InterControlView {
             explicit_ref_frame_map: inter.explicit_ref_frame_map,
             num_total_refs: inter.num_total_refs,
             ref_frame_idx: inter.ref_frame_idx.to_vec(),
-            frame_size: inter.frame_size.map(|size| FrameSizeView {
-                width: size.width,
-                height: size.height,
-            }),
+            frame_size: inter.frame_size,
             use_bru: inter.use_bru,
             bru_ref: inter.bru_ref,
             bru_inactive: inter.bru_inactive,
@@ -1001,14 +938,6 @@ impl InterControlView {
     }
 }
 
-/// A frame's parsed luma dimensions for `--json`.
-#[derive(Serialize)]
-struct FrameSizeView {
-    width: u32,
-    height: u32,
-}
-
-/// A parsed frame `tile_info()` layout for `--json` (AV2 § 5.18.7.2).
 #[derive(Serialize)]
 struct TileLayoutView {
     reuse_tile_info: bool,
@@ -1022,47 +951,19 @@ struct TileLayoutView {
 }
 
 impl TileLayoutView {
-    fn new(tile_info: &TileInfo) -> Self {
+    fn new(t: &TileInfo) -> Self {
         Self {
-            reuse_tile_info: tile_info.reuse_tile_info,
-            tile_cols: tile_info.tile_cols,
-            tile_rows: tile_info.tile_rows,
-            tile_cols_log2: tile_info.tile_cols_log2,
-            tile_rows_log2: tile_info.tile_rows_log2,
-            context_update_tile_id: tile_info.context_update_tile_id,
-            tile_size_bytes: tile_info.tile_size_bytes,
+            reuse_tile_info: t.reuse_tile_info,
+            tile_cols: t.tile_cols,
+            tile_rows: t.tile_rows,
+            tile_cols_log2: t.tile_cols_log2,
+            tile_rows_log2: t.tile_rows_log2,
+            context_update_tile_id: t.context_update_tile_id,
+            tile_size_bytes: t.tile_size_bytes,
         }
     }
 }
 
-/// Parsed `quantization_params()` for `--json` (AV2 § 5.18.6.1).
-#[derive(Serialize)]
-struct QuantizationParamsView {
-    base_q_idx: u32,
-    delta_q_y_dc: i32,
-    delta_q_u_dc: i32,
-    delta_q_u_ac: i32,
-    delta_q_v_dc: i32,
-    delta_q_v_ac: i32,
-    diff_uv_delta: bool,
-}
-
-impl QuantizationParamsView {
-    fn new(params: &QuantizationParams) -> Self {
-        Self {
-            base_q_idx: params.base_q_idx,
-            delta_q_y_dc: params.delta_q_y_dc,
-            delta_q_u_dc: params.delta_q_u_dc,
-            delta_q_u_ac: params.delta_q_u_ac,
-            delta_q_v_dc: params.delta_q_v_dc,
-            delta_q_v_ac: params.delta_q_v_ac,
-            diff_uv_delta: params.diff_uv_delta,
-        }
-    }
-}
-
-/// One enabled `FeatureEnabled[i][j]` / `FeatureData[i][j]` entry for `--json`
-/// (AV2 § 5.18.7.1). Disabled features are omitted to keep the summary compact.
 #[derive(Serialize)]
 struct SegmentFeatureView {
     segment_id: u8,
@@ -1070,7 +971,6 @@ struct SegmentFeatureView {
     data: i32,
 }
 
-/// Parsed `segmentation_params()` for `--json` (AV2 § 5.18.7.1).
 #[derive(Serialize)]
 struct SegmentationParamsView {
     segmentation_enabled: bool,
@@ -1110,22 +1010,11 @@ impl SegmentationParamsView {
     }
 }
 
-/// One `(qm_y[i], qm_u[i], qm_v[i])` level set for `--json` (AV2 § 5.18.6.2).
-#[derive(Serialize)]
-#[expect(clippy::struct_field_names)]
-struct QmSetLevelsView {
-    qm_y: u8,
-    qm_u: u8,
-    qm_v: u8,
-}
-
-/// Parsed `setup_qm_params()` for `--json` (AV2 § 5.18.6.2). `levels` carries only
-/// the `pic_qm_num_minus_1 + 1` parsed sets, and only when `using_qmatrix`.
 #[derive(Serialize)]
 struct SetupQmParamsView {
     using_qmatrix: bool,
     pic_qm_num_minus_1: u8,
-    levels: Vec<QmSetLevelsView>,
+    levels: Vec<QmSetLevels>,
 }
 
 impl SetupQmParamsView {
@@ -1138,38 +1027,11 @@ impl SetupQmParamsView {
         Self {
             using_qmatrix: params.using_qmatrix,
             pic_qm_num_minus_1: params.pic_qm_num_minus_1,
-            levels: params
-                .levels
-                .iter()
-                .take(qm_num)
-                .map(|set| QmSetLevelsView {
-                    qm_y: set.qm_y,
-                    qm_u: set.qm_u,
-                    qm_v: set.qm_v,
-                })
-                .collect(),
+            levels: params.levels[..qm_num].to_vec(),
         }
     }
 }
 
-/// Parsed `delta_q_params()` for `--json` (AV2 § 5.18.7.8).
-#[derive(Serialize)]
-struct DeltaQParamsView {
-    delta_q_present: bool,
-    delta_q_res: u8,
-}
-
-impl DeltaQParamsView {
-    fn new(params: DeltaQParams) -> Self {
-        Self {
-            delta_q_present: params.delta_q_present,
-            delta_q_res: params.delta_q_res,
-        }
-    }
-}
-
-/// The § 5.18.2 per-segment lossless derivation and `allow_tcq` /
-/// `allow_parity_hiding` summary for `--json`.
 #[derive(Serialize)]
 struct LosslessInfoView {
     coded_lossless: bool,
@@ -1189,7 +1051,6 @@ impl LosslessInfoView {
     }
 }
 
-/// Parsed `deblocking_filter_params()` for `--json` (AV2 § 5.18.5.2).
 #[derive(Serialize)]
 struct DeblockingFilterParamsView {
     apply_deblocking_filter: [bool; 4],
@@ -1207,97 +1068,6 @@ impl DeblockingFilterParamsView {
     }
 }
 
-/// Parsed `gdf_params()` for `--json` (AV2 § 5.18.7.9). The per-frame fields are
-/// omitted when GDF is not frame-enabled.
-#[derive(Serialize)]
-#[expect(clippy::struct_field_names)]
-struct GdfParamsView {
-    gdf_frame_enable: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    gdf_per_block: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    gdf_pic_qc_idx: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    gdf_pic_scale_idx: Option<u8>,
-}
-
-impl GdfParamsView {
-    fn new(params: GdfParams) -> Self {
-        Self {
-            gdf_frame_enable: params.gdf_frame_enable,
-            gdf_per_block: params.gdf_per_block,
-            gdf_pic_qc_idx: params.gdf_pic_qc_idx,
-            gdf_pic_scale_idx: params.gdf_pic_scale_idx,
-        }
-    }
-}
-
-/// One CDEF strength set for `--json` (AV2 § 5.18.7.10).
-#[derive(Serialize)]
-#[expect(clippy::struct_field_names)]
-struct CdefStrengthSetView {
-    y_pri_strength: u8,
-    y_sec_strength: u8,
-    uv_pri_strength: u8,
-    uv_sec_strength: u8,
-}
-
-impl CdefStrengthSetView {
-    fn new(set: CdefStrengthSet) -> Self {
-        Self {
-            y_pri_strength: set.y_pri_strength,
-            y_sec_strength: set.y_sec_strength,
-            uv_pri_strength: set.uv_pri_strength,
-            uv_sec_strength: set.uv_sec_strength,
-        }
-    }
-}
-
-/// Parsed `cdef_params()` for `--json` (AV2 § 5.18.7.10). The per-frame fields are
-/// omitted when CDEF is not frame-enabled.
-#[derive(Serialize)]
-struct CdefParamsView {
-    cdef_frame_enable: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cdef_damping: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cdef_strengths: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cdef_on_skip_txfm_frame_enable: Option<bool>,
-    #[serde(skip_serializing_if = "CdefStrengthSetsView::is_empty")]
-    strengths: CdefStrengthSetsView,
-}
-
-impl CdefParamsView {
-    fn new(params: &CdefParams) -> Self {
-        Self {
-            cdef_frame_enable: params.cdef_frame_enable,
-            cdef_damping: params.cdef_damping,
-            cdef_strengths: params.cdef_strengths,
-            cdef_on_skip_txfm_frame_enable: params.cdef_on_skip_txfm_frame_enable,
-            strengths: CdefStrengthSetsView(params.strengths),
-        }
-    }
-}
-
-struct CdefStrengthSetsView(CdefStrengthSets);
-
-impl CdefStrengthSetsView {
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-impl Serialize for CdefStrengthSetsView {
-    fn serialize<S>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.collect_seq(self.0.iter().copied().map(CdefStrengthSetView::new))
-    }
-}
-
-/// One plane's parsed `lr_params()` state for `--json` (AV2 § 5.18.7.11).
 #[derive(Serialize)]
 struct LrPlaneParamsView {
     restoration_type: &'static str,
@@ -1305,29 +1075,9 @@ struct LrPlaneParamsView {
     #[serde(skip_serializing_if = "Option::is_none")]
     num_filter_classes: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    frame_filter_bank: Option<WienerNsFrameFilterBankView>,
+    frame_filter_bank: Option<splot_core::headers::frame::WienerNsFrameFilterBank>,
 }
 
-/// Parsed frame-level Wiener NS bank for `--json` (AV2 § 5.20.10.6).
-#[derive(Serialize)]
-struct WienerNsFrameFilterBankView {
-    classes: Vec<WienerNsFrameFilterClassView>,
-}
-
-/// One frame-level Wiener NS class for `--json` (AV2 § 5.20.10.6).
-#[derive(Serialize)]
-struct WienerNsFrameFilterClassView {
-    match_index: u8,
-    merged: bool,
-    ref_bank: u8,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    subset: Option<u8>,
-    wiener_ns_uv_sym: bool,
-    coeffs: Vec<i16>,
-}
-
-/// Parsed `lr_params()` for `--json` (AV2 § 5.18.7.11). The per-plane entries are empty
-/// when loop restoration is disabled (the early return).
 #[derive(Serialize)]
 struct LrParamsView {
     uses_lr: bool,
@@ -1336,43 +1086,7 @@ struct LrParamsView {
     planes: Vec<LrPlaneParamsView>,
 }
 
-impl LrParamsView {
-    fn new(params: &LrParams) -> Self {
-        Self {
-            uses_lr: params.uses_lr,
-            loop_restoration_size: params.loop_restoration_size,
-            planes: params
-                .planes
-                .iter()
-                .map(|plane| LrPlaneParamsView {
-                    restoration_type: plane.restoration_type.label(),
-                    frame_filters_on: plane.frame_filters_on,
-                    num_filter_classes: plane.num_filter_classes,
-                    frame_filter_bank: plane.frame_filter_bank.as_ref().map(|bank| {
-                        WienerNsFrameFilterBankView {
-                            classes: bank
-                                .classes
-                                .iter()
-                                .map(|class| WienerNsFrameFilterClassView {
-                                    match_index: class.match_index,
-                                    merged: class.merged,
-                                    ref_bank: class.ref_bank,
-                                    subset: class.subset,
-                                    wiener_ns_uv_sym: class.wiener_ns_uv_sym,
-                                    coeffs: class.coeffs.to_vec(),
-                                })
-                                .collect(),
-                        }
-                    }),
-                })
-                .collect(),
-        }
-    }
-}
-
-/// One plane's parsed `ccso_params()` state for `--json` (AV2 § 5.18.7.12).
 #[derive(Serialize)]
-// Field names are the AV2 § 5.18.7.12 syntax-element names and the stable `--json` key contract.
 #[expect(clippy::struct_field_names)]
 struct CcsoPlaneParamsView {
     ccso_planes: bool,
@@ -1390,8 +1104,6 @@ struct CcsoPlaneParamsView {
     ccso_edge_clf: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ccso_max_band_log2: Option<u8>,
-    /// The per-plane `ccso_offset_idx` values (§ 5.18.7.12), omitted when CCSO is off for the
-    /// plane (no offsets are coded).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     ccso_offset_idx: Vec<u8>,
 }
@@ -1412,8 +1124,6 @@ impl CcsoPlaneParamsView {
     }
 }
 
-/// Parsed `ccso_params()` for `--json` (AV2 § 5.18.7.12). `ccso_frame_flag` is omitted
-/// when CCSO is disabled (the early return leaves all planes off).
 #[derive(Serialize)]
 struct CcsoParamsView {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1431,31 +1141,6 @@ impl CcsoParamsView {
     }
 }
 
-/// Parsed `film_grain_config()` for `--json` (AV2 § 5.18.10.1). `fgm_id` / `grain_seed`
-/// are omitted when `apply_grain` is `0`.
-#[derive(Serialize)]
-struct FilmGrainConfigView {
-    apply_grain: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fgm_id: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    grain_seed: Option<u16>,
-}
-
-impl FilmGrainConfigView {
-    fn new(config: FilmGrainConfig) -> Self {
-        Self {
-            apply_grain: config.apply_grain,
-            fgm_id: config.fgm_id,
-            grain_seed: config.grain_seed,
-        }
-    }
-}
-
-/// Parsed § 5.18.2 intra tail for `--json` (`read_tx_mode()` § 5.18.8.1,
-/// `frame_reference_mode()` § 5.18.8.3, `skip_mode_params()` § 5.18.8.2, the inferred
-/// `allow_bawp` / `allow_warpmv_mode`, `reduced_tx_set`, `global_motion_params()`
-/// § 5.18.9.1 intra arm, and `film_grain_config()` § 5.18.10.1).
 #[derive(Serialize)]
 struct FrameHeaderTailView {
     tx_mode: &'static str,
@@ -1465,7 +1150,7 @@ struct FrameHeaderTailView {
     allow_warpmv_mode: bool,
     reduced_tx_set: u8,
     use_global_motion: bool,
-    film_grain: FilmGrainConfigView,
+    film_grain: FilmGrainConfig,
 }
 
 impl FrameHeaderTailView {
@@ -1478,7 +1163,7 @@ impl FrameHeaderTailView {
             allow_warpmv_mode: tail.allow_warpmv_mode,
             reduced_tx_set: tail.reduced_tx_set,
             use_global_motion: tail.use_global_motion,
-            film_grain: FilmGrainConfigView::new(tail.film_grain),
+            film_grain: tail.film_grain,
         }
     }
 }
@@ -1497,34 +1182,41 @@ impl FrameHeaderCoreView {
             implicit_output_frame: core.implicit_output_frame,
             order_hint_lsb: core.order_hint_lsb,
             refresh_frame_flags: core.refresh_frame_flags,
-            frame_size: core.frame_size.map(|size| FrameSizeView {
-                width: size.width,
-                height: size.height,
-            }),
+            frame_size: core.frame_size,
             bridge_frame_ref_idx: core.bridge_frame_ref_idx,
             frame_to_show_map_idx: core.frame_to_show_map_idx,
             tile_layout: core.tile_info.as_ref().map(TileLayoutView::new),
-            quantization: core
-                .quantization_params
-                .as_ref()
-                .map(QuantizationParamsView::new),
+            quantization: core.quantization_params,
             segmentation: core
                 .segmentation_params
                 .as_ref()
                 .map(SegmentationParamsView::new),
             qm_params: core.setup_qm_params.as_ref().map(SetupQmParamsView::new),
-            delta_q: core.delta_q_params.map(DeltaQParamsView::new),
+            delta_q: core.delta_q_params,
             lossless: core.lossless_info.as_ref().map(LosslessInfoView::new),
             deblocking: core
                 .deblocking_filter_params
                 .as_ref()
                 .map(DeblockingFilterParamsView::new),
-            gdf: core.gdf_params.map(GdfParamsView::new),
-            cdef: core.cdef_params.as_ref().map(CdefParamsView::new),
-            lr: core.lr_params.as_ref().map(LrParamsView::new),
+            gdf: core.gdf_params,
+            cdef: core.cdef_params,
+            lr: core.lr_params.as_ref().map(|params| LrParamsView {
+                uses_lr: params.uses_lr,
+                loop_restoration_size: params.loop_restoration_size,
+                planes: params
+                    .planes
+                    .iter()
+                    .map(|plane| LrPlaneParamsView {
+                        restoration_type: plane.restoration_type.label(),
+                        frame_filters_on: plane.frame_filters_on,
+                        num_filter_classes: plane.num_filter_classes,
+                        frame_filter_bank: plane.frame_filter_bank,
+                    })
+                    .collect(),
+            }),
             ccso: core.ccso_params.as_ref().map(CcsoParamsView::new),
             intra_tail: core.intra_tail.as_ref().map(FrameHeaderTailView::new),
-            sef_film_grain: core.sef_film_grain.map(FilmGrainConfigView::new),
+            sef_film_grain: core.sef_film_grain,
             sef_trailing_bits: core.sef_trailing_bits.map(SefTrailingBits::label),
             inter: core.inter.as_ref().map(InterControlView::new),
             consumed_bits: core.consumed_bits,
@@ -1614,14 +1306,6 @@ struct SequenceChildrenView {
     film_grain_params_present: bool,
 }
 
-/// A serializable summary of how much OBU payload syntax is currently parsed.
-///
-/// For the 11 frame-carrying OBU types the stateless dispatcher reaches only the
-/// `prefix_parsed_awaiting_state` status (its § 5.18.2 / § 5.19 activation prefix; the
-/// rest needs the activated sequence header). The richer, state-aware surface for those
-/// OBUs is the per-record `frame_header_prefix` / `frame_header_core` /
-/// `frame_header_copy` / `tile_group_structure` views, which thread the running
-/// sequence-header and multi-frame-header state.
 #[derive(Serialize)]
 struct InspectPayloadStatus {
     status: &'static str,
@@ -1681,14 +1365,6 @@ impl InspectPayloadStatus {
     }
 }
 
-/// Runs `splot inspect`.
-///
-/// Exit codes: `0` on success, `1` if a structural parse error is hit (the OBUs
-/// parsed before it are still printed), and `2` (via an `Err`) for I/O failures.
-///
-/// # Errors
-/// Returns an error if the input file cannot be read or the output cannot be
-/// serialized.
 pub(crate) fn run(args: &InspectArgs) -> Result<ExitCode> {
     let data = read_input(&args.input)?;
     let parsed = parse_bitstream_partial(&data);

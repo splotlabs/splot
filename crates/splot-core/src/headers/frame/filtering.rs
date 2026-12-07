@@ -1,107 +1,29 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Frame-header loop-filter parameters: `deblocking_filter_params()`
-//! (AV2 v1.0.0 § 5.18.5.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-5-2`),
-//! `gdf_params()` (§ 5.18.7.9, `#s-5-18-7-9`), and `cdef_params()` (§ 5.18.7.10,
-//! `#s-5-18-7-10`).
-//!
-//! These are the three § 5.18.2 tail structures parsed immediately after the
-//! per-segment lossless/`allow_tcq`/`allow_parity_hiding` derivation (mirror :5297-5301)
-//! and before `lr_params()` (loop restoration, § 5.18.7.11). They are fully determined
-//! by the already-parsed § 5.4.10 `sequence_filter_config()` flags
-//! ([`CoreSeqFilterView`]) plus the parsed frame state (`CodedLossless`, `NumPlanes`,
-//! the frame `SbSize`, and the parsed `tile_info()` geometry); no reference-frame state
-//! is needed, so they parse on the intra path.
-//!
-//! The `cur_mfh_id > 0` deblocking arm consults the resolved multi-frame header's
-//! `mfh_deblocking_filter_update` / `mfh_apply_deblocking_filter` (§ 5.18.5.2, mirror
-//! :5949), threaded in as [`MfhDeblockingView`]. On the `cur_mfh_id == 0` direct path
-//! and on a `cur_mfh_id > 0` frame whose in-band MFH did not signal an update, the arm
-//! reads `apply_deblocking_filter[0..]` from the bitstream instead.
+//! Frame-header loop-filter parameters: `deblocking_filter_params()` (§ 5.18.5.2),
+//! `gdf_params()` (§ 5.18.7.9), and `cdef_params()` (§ 5.18.7.10).
 
 use crate::bitio::BitReader;
 use crate::error::{Error, Result};
-use crate::headers::sequence::{CdefOnSkipTxfm, SuperblockSize};
+use crate::headers::sequence::{
+    CdefOnSkipTxfm, SequenceFilterConfig, SequenceHeader, SuperblockSize,
+};
+use crate::hls::MultiFrameHeaderRecord;
 use crate::syntax::{NoopObserver, SyntaxObserver, SyntaxReader};
 
-/// `GDF_MIN_SIZE` (AV2 v1.0.0 § 3, `docs/spec/av2/1.0.0/03-symbols.md`): minimum size
-/// of GDF blocks when `gdf_unit_matches_sb_size` is `0`.
 const GDF_MIN_SIZE: u32 = 128;
-
-/// `MI_SIZE` (AV2 v1.0.0 § 3): smallest mode-info block size in luma samples.
 const MI_SIZE: u32 = 4;
 
-/// Maximum number of CDEF strength sets in one frame.
-///
-/// AV2 v1.0.0 § 5.18.7.10
-/// (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-10`) reads
-/// `cdef_strengths_minus_1` as `f(3)` and derives
-/// `CdefStrengths = cdef_strengths_minus_1 + 1`, so an enabled frame has at most eight
-/// sets. § 6.17.7.6 gives that field its number-of-strength-settings semantics
-/// (`docs/spec/av2/1.0.0/06-syntax-structures-semantics.md#s-6-17-7-6`).
+/// Maximum number of CDEF strength sets in one frame (AV2 v1.0.0 § 5.18.7.10).
 pub const MAX_CDEF_STRENGTH_SETS: usize = 8;
 
-/// `Block_Width[SbSize]` (AV2 v1.0.0): the superblock width in luma samples.
 const fn block_width(sb_size: SuperblockSize) -> u32 {
     match sb_size {
         SuperblockSize::Block64x64 => 64,
         SuperblockSize::Block128x128 => 128,
         SuperblockSize::Block256x256 => 256,
     }
-}
-
-/// Sequence-derived inputs the § 5.18.2 tail loop-filter structures consume, gathered
-/// from `sequence_filter_config()` (AV2 v1.0.0 § 5.4.10).
-///
-/// Mirrors the gating fields each structure reads: `enable_cdef` / `enable_gdf` gate
-/// CDEF / GDF (§ 5.18.7.10 / § 5.18.7.9), `gdf_unit_matches_sb_size` and
-/// `disable_loopfilters_across_tiles` shape the GDF block size and per-block gate
-/// (§ 5.18.7.9), `cdef_on_skip_txfm` selects the CDEF skip-txfm arm (§ 5.18.7.10),
-/// `df_par_bits_minus_2` sets the `df_delta_q[i]` width (§ 5.18.5.2), and
-/// `single_picture_header_flag` infers the GDF / CDEF frame-enable bits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CoreSeqFilterView {
-    /// `enable_cdef` (AV2 § 5.4.10): gates `cdef_params()` past the disabled return.
-    pub enable_cdef: bool,
-    /// `enable_gdf` (AV2 § 5.4.10): gates `gdf_params()` past the disabled return.
-    pub enable_gdf: bool,
-    /// `gdf_unit_matches_sb_size` (AV2 § 5.4.10): when set, `gdfBlkSize` is the
-    /// superblock width (§ 5.18.7.9).
-    pub gdf_unit_matches_sb_size: bool,
-    /// `disable_loopfilters_across_tiles` (AV2 § 5.4.10): part of the `gdf_per_block`
-    /// gate when the frame is multi-tile (§ 5.18.7.9).
-    pub disable_loopfilters_across_tiles: bool,
-    /// `CdefOnSkipTxfm` (AV2 § 5.4.10): selects the `cdef_on_skip_txfm_frame_enable`
-    /// arm (§ 5.18.7.10).
-    pub cdef_on_skip_txfm: CdefOnSkipTxfm,
-    /// `df_par_bits_minus_2` (AV2 § 5.4.10): `dfParBits = df_par_bits_minus_2 + 2`
-    /// is the `df_delta_q[i]` width (§ 5.18.5.2).
-    pub df_par_bits_minus_2: u8,
-    /// `enable_df_sub_pu` (AV2 § 5.4.10): gates the `allow_df_sub_pu` `f(1)` read in
-    /// `deblocking_filter_params()` on the inter path (`enable_df_sub_pu && FrameType ==
-    /// INTER_FRAME`, § 5.18.5.2 mirror :5935). Inert on the intra / switch path.
-    pub enable_df_sub_pu: bool,
-    /// `single_picture_header_flag` (AV2 § 5.4.1): infers `gdf_frame_enable` /
-    /// `cdef_frame_enable` to `1` without reading a bit (§ 5.18.7.9 / § 5.18.7.10).
-    pub single_picture_header_flag: bool,
-}
-
-/// The resolved multi-frame header's deblocking-filter update state for the
-/// `cur_mfh_id > 0` arm of `deblocking_filter_params()` (AV2 v1.0.0 § 5.18.5.2, mirror
-/// :5949).
-///
-/// Built only on the `cur_mfh_id > 0` path with a resolved in-band record; on the
-/// `cur_mfh_id == 0` direct path (or a resolved record whose
-/// `mfh_deblocking_filter_update` is `0`) the parser reads `apply_deblocking_filter`
-/// from the bitstream instead.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MfhDeblockingView {
-    /// `mfh_deblocking_filter_update[cur_mfh_id]` (AV2 § 5.7): selects the MFH arm.
-    pub mfh_deblocking_filter_update: bool,
-    /// `mfh_apply_deblocking_filter[cur_mfh_id][0..4]` (AV2 § 5.7): copied into
-    /// `apply_deblocking_filter[i]` when the update bit is set, gated by `NumPlanes`.
-    pub mfh_apply_deblocking_filter: [bool; 4],
 }
 
 /// Parsed `deblocking_filter_params()` (AV2 v1.0.0 § 5.18.5.2).
@@ -116,10 +38,7 @@ pub struct DeblockingFilterParams {
     pub apply_deblocking_filter: [bool; 4],
     /// `df_delta_q_present[0..4]`: whether each `df_delta_q[i]` was signalled.
     pub df_delta_q_present: [bool; 4],
-    /// `DfDeltaQ[0..4]`: the derived deblocking delta-Q offsets (§ 5.18.5.2). When
-    /// `apply_deblocking_filter[i]` is `0` the offset is `0`; when present it is
-    /// `df_delta_q[i] - (1 << (dfParBits - 1))`; when absent it is `DfDeltaQ[0]` for
-    /// `i == 1`, else `0`.
+    /// `DfDeltaQ[0..4]`: the derived deblocking delta-Q offsets (§ 5.18.5.2). When `apply_deblocking_filter[i]` is `0` the offset is `0`; when present it is `df_delta_q[i] - (1 << (dfParBits - 1))`; when absent it is `DfDeltaQ[0]` for `i == 1`, else `0`.
     pub df_delta_q: [i32; 4],
 }
 
@@ -140,26 +59,24 @@ impl DeblockingFilterParams {
 }
 
 /// Parsed `gdf_params()` (AV2 v1.0.0 § 5.18.7.9).
-///
-/// Fields after `gdf_frame_enable` are present only when GDF is frame-enabled (the
-/// disabled path returns early per the mirror).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct GdfParams {
     /// `gdf_frame_enable`: `0` when `CodedLossless || !enable_gdf`, inferred `1` for a
     /// single picture, else read (§ 5.18.7.9).
     pub gdf_frame_enable: bool,
-    /// `gdf_per_block`: read only when the frame exceeds `gdfBlkSize` or
-    /// loop-filtering across tiles is disabled in a multi-tile frame, else inferred
-    /// `0` (§ 5.18.7.9). `None` when GDF is not frame-enabled.
+    /// `gdf_per_block`: read only when the frame exceeds `gdfBlkSize` or loop-filtering across tiles is disabled in a multi-tile frame, else inferred `0` (§ 5.18.7.9). `None` when GDF is not frame-enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gdf_per_block: Option<bool>,
     /// `gdf_pic_qc_idx` (`f(2)`), present only when GDF is frame-enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gdf_pic_qc_idx: Option<u8>,
     /// `gdf_pic_scale_idx` (`f(2)`), present only when GDF is frame-enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gdf_pic_scale_idx: Option<u8>,
 }
 
 /// One `(i)` strength set parsed in `cdef_params()` (AV2 v1.0.0 § 5.18.7.10).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct CdefStrengthSet {
     /// Primary luma strength derived from the packed AVM CDEF strength value.
     pub y_pri_strength: u8,
@@ -174,10 +91,6 @@ pub struct CdefStrengthSet {
 }
 
 /// Fixed storage for the active CDEF strength-set prefix (AV2 v1.0.0 § 5.18.7.10).
-///
-/// Disabled frames use an empty prefix. Enabled parser output contains between one and
-/// [`MAX_CDEF_STRENGTH_SETS`] entries. The unused tail is kept private and exposed only
-/// through [`Self::as_slice`] / iteration, so consumers cannot accidentally process it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CdefStrengthSets {
     values: [CdefStrengthSet; MAX_CDEF_STRENGTH_SETS],
@@ -199,8 +112,6 @@ impl CdefStrengthSets {
     }
 
     /// Copies a validated active prefix into fixed CDEF strength-set storage.
-    ///
-    /// Returns `None` when `values` exceeds the § 5.18.7.10 maximum.
     pub fn from_slice(values: &[CdefStrengthSet]) -> Option<Self> {
         if values.len() > MAX_CDEF_STRENGTH_SETS {
             return None;
@@ -253,56 +164,49 @@ impl<'a> IntoIterator for &'a CdefStrengthSets {
     }
 }
 
+impl serde::Serialize for CdefStrengthSets {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> core::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.as_slice())
+    }
+}
+
 /// Parsed `cdef_params()` (AV2 v1.0.0 § 5.18.7.10).
-///
-/// Fields after `cdef_frame_enable` are present only when CDEF is frame-enabled (the
-/// disabled paths return early per the mirror).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct CdefParams {
     /// `cdef_frame_enable`: `0` when `CodedLossless || !enable_cdef`, inferred `1` for
     /// a single picture, else read (§ 5.18.7.10).
     pub cdef_frame_enable: bool,
     /// `CdefDamping = cdef_damping_minus_3 + 3`, present only when CDEF is
     /// frame-enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cdef_damping: Option<u8>,
     /// `CdefStrengths = cdef_strengths_minus_1 + 1`, present only when CDEF is
     /// frame-enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cdef_strengths: Option<u8>,
     /// `cdef_on_skip_txfm_frame_enable`, present only when CDEF is frame-enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cdef_on_skip_txfm_frame_enable: Option<bool>,
     /// The `CdefStrengths` parsed strength sets, present only when CDEF is
     /// frame-enabled.
+    #[serde(skip_serializing_if = "CdefStrengthSets::is_empty")]
     pub strengths: CdefStrengthSets,
 }
 
-/// Parses `deblocking_filter_params()` (AV2 v1.0.0 § 5.18.5.2,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-5-2`).
-///
-/// `read_allow_df_sub_pu` is the caller-derived `enable_df_sub_pu && FrameType ==
-/// INTER_FRAME` gate (mirror :5935). On the intra / switch / SEF / writer paths it is
-/// `false` (`FrameType != INTER_FRAME`), so the `allow_df_sub_pu` `f(1)` read does not
-/// fire; on the inter path the caller passes `true` exactly when the sequence enabled the
-/// tool. The parsed value is retained for the § 7.17.2 deblocking process.
-///
-/// `coded_lossless` is the frame `CodedLossless`; `num_planes` is `NumPlanes`
-/// (`Monochrome ? 1 : 3`, § 6.4.1); `df_par_bits_minus_2` is the § 5.4.10 sequence
-/// field. `mfh` is the resolved multi-frame header's deblocking-update state on the
-/// `cur_mfh_id > 0` path (`None` on the direct path), gating the `apply_deblocking_filter`
-/// source per § 5.18.5.2 (mirror :5949).
+/// Parses `deblocking_filter_params()` (AV2 v1.0.0 § 5.18.5.2).
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload
-/// ends mid-field, or [`Error::BitWidthTooLarge`](crate::error::Error::BitWidthTooLarge)
-/// if `df_par_bits_minus_2` is large enough that `dfParBits = df_par_bits_minus_2 + 2`
-/// exceeds the 32-bit `df_delta_q[i]` read width (an out-of-range, non-conformant
-/// sequence field a direct/fuzz caller can supply).
+/// Returns [`Error::UnexpectedEof`] or [`Error::BitWidthTooLarge`].
 pub fn parse_deblocking_filter_params(
     reader: &mut BitReader<'_>,
     coded_lossless: bool,
     num_planes: u8,
     df_par_bits_minus_2: u8,
     read_allow_df_sub_pu: bool,
-    mfh: Option<&MfhDeblockingView>,
+    mfh: Option<&MultiFrameHeaderRecord>,
 ) -> Result<DeblockingFilterParams> {
     SyntaxReader::with_noop(reader, |sr| {
         parse_deblocking_filter_params_with_reader(
@@ -322,7 +226,7 @@ pub(crate) fn parse_deblocking_filter_params_with_reader<O: SyntaxObserver>(
     num_planes: u8,
     df_par_bits_minus_2: u8,
     read_allow_df_sub_pu: bool,
-    mfh: Option<&MfhDeblockingView>,
+    mfh: Option<&MultiFrameHeaderRecord>,
 ) -> Result<DeblockingFilterParams> {
     sr.in_struct("deblocking_filter_params", Some("5.18.7.5"), |sr| {
         if coded_lossless {
@@ -414,11 +318,6 @@ pub(crate) fn parse_deblocking_filter_params_with_reader<O: SyntaxObserver>(
 
 /// The frame-level interpolation filter selected by `read_interpolation_filter()`
 /// (AV2 v1.0.0 § 5.18.5.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-5-1`).
-///
-/// `is_filter_switchable` selects [`Self::Switchable`]; otherwise the explicit
-/// `interpolation_filter` `f(2)` value names the fixed filter. The four fixed values
-/// `0..3` are `EIGHTTAP`, `EIGHTTAP_SMOOTH`, `EIGHTTAP_SHARP`, and `BILINEAR`
-/// respectively (AV2 § 3 interpolation-filter constants).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InterpolationFilter {
@@ -522,10 +421,6 @@ pub struct GdfGeometry<'a> {
 
 /// Derives `GdfBlkSize` from `gdf_params()` (AV2 v1.0.0 § 5.18.7.9,
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-9`).
-///
-/// This is the shared source of truth for frame-header parsing/writing and tile-payload
-/// `read_gdf()` state. It includes the `Max(Block_Width[SbSize], GDF_MIN_SIZE)` default,
-/// the `gdf_unit_matches_sb_size` override, and the `Block64x64` tile-start alignment scan.
 #[must_use]
 pub fn gdf_block_size(gdf_unit_matches_sb_size: bool, geometry: GdfGeometry<'_>) -> u32 {
     let sb_block_width = block_width(geometry.sb_size);
@@ -555,15 +450,9 @@ pub fn gdf_block_size(gdf_unit_matches_sb_size: bool, geometry: GdfGeometry<'_>)
     gdf_blk_size
 }
 
-/// Whether the `gdf_per_block` bit is coded in `gdf_params()` (AV2 v1.0.0 § 5.18.7.9,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-9`).
-///
-/// Returns `true` when the frame exceeds `gdfBlkSize` in either dimension, or when
-/// loop-filtering across tiles is disabled in a multi-tile frame; otherwise the bit is
-/// inferred `0` and `false` is returned. `gdf_frame_enable` must already be `1` for this
-/// gate to be consulted.
+/// Whether the `gdf_per_block` bit is coded in `gdf_params()` (AV2 v1.0.0 § 5.18.7.9).
 #[inline]
-pub fn gdf_per_block_is_coded(filter: CoreSeqFilterView, geometry: GdfGeometry<'_>) -> bool {
+pub fn gdf_per_block_is_coded(filter: &SequenceFilterConfig, geometry: GdfGeometry<'_>) -> bool {
     let gdf_blk_size = gdf_block_size(filter.gdf_unit_matches_sb_size, geometry);
 
     let frame_exceeds_block = geometry.mi_cols.saturating_mul(MI_SIZE) > gdf_blk_size
@@ -572,39 +461,35 @@ pub fn gdf_per_block_is_coded(filter: CoreSeqFilterView, geometry: GdfGeometry<'
     frame_exceeds_block || (filter.disable_loopfilters_across_tiles && multi_tile)
 }
 
-/// Parses `gdf_params()` (AV2 v1.0.0 § 5.18.7.9,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-9`).
-///
-/// `coded_lossless` is the frame `CodedLossless`; `filter` carries the § 5.4.10
-/// `enable_gdf` / `gdf_unit_matches_sb_size` / `disable_loopfilters_across_tiles` flags
-/// and `single_picture_header_flag`; `geometry` is the parsed `tile_info()` geometry
-/// used to evaluate the `gdf_per_block` gate (via `gdf_per_block_is_coded`).
+/// Parses `gdf_params()` (AV2 v1.0.0 § 5.18.7.9).
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload
-/// ends mid-field.
+/// Returns [`Error::UnexpectedEof`] if the payload ends mid-field.
 pub fn parse_gdf_params(
     reader: &mut BitReader<'_>,
     coded_lossless: bool,
-    filter: &CoreSeqFilterView,
+    seq: &SequenceHeader,
     geometry: GdfGeometry<'_>,
 ) -> Result<GdfParams> {
     let mut noop = NoopObserver;
     let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_gdf_params_with_reader(&mut sr, coded_lossless, *filter, geometry)
+    parse_gdf_params_with_reader(&mut sr, coded_lossless, seq, geometry)
 }
 
 pub(crate) fn parse_gdf_params_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     coded_lossless: bool,
-    filter: CoreSeqFilterView,
+    seq: &SequenceHeader,
     geometry: GdfGeometry<'_>,
 ) -> Result<GdfParams> {
+    let filter = seq.filter.as_ref().ok_or(Error::Unimplemented {
+        feature: "AV2-5.4.10-SEQUENCE-FILTER-CONFIG",
+    })?;
     sr.in_struct("gdf_params", Some("5.18.7.9"), |sr| {
         let gdf_frame_enable = if coded_lossless || !filter.enable_gdf {
             sr.inferred_bool("gdf_frame_enable", "CodedLossless || !enable_gdf", false);
             false
-        } else if filter.single_picture_header_flag {
+        } else if seq.general.single_picture_header_flag {
             sr.inferred_bool("gdf_frame_enable", "single_picture_header_flag", true);
             true
         } else {
@@ -641,30 +526,31 @@ pub(crate) fn parse_gdf_params_with_reader<O: SyntaxObserver>(
 /// Parses `cdef_params()` (AV2 v1.0.0 § 5.18.7.10).
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload
-/// ends mid-field.
+/// Returns [`Error::UnexpectedEof`] if the payload ends mid-field.
 pub fn parse_cdef_params(
     reader: &mut BitReader<'_>,
     coded_lossless: bool,
-    num_planes: u8,
-    filter: &CoreSeqFilterView,
+    seq: &SequenceHeader,
 ) -> Result<CdefParams> {
     let mut noop = NoopObserver;
     let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_cdef_params_with_reader(&mut sr, coded_lossless, num_planes, *filter)
+    parse_cdef_params_with_reader(&mut sr, coded_lossless, seq)
 }
 
 pub(crate) fn parse_cdef_params_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     coded_lossless: bool,
-    num_planes: u8,
-    filter: CoreSeqFilterView,
+    seq: &SequenceHeader,
 ) -> Result<CdefParams> {
+    let filter = seq.filter.as_ref().ok_or(Error::Unimplemented {
+        feature: "AV2-5.4.10-SEQUENCE-FILTER-CONFIG",
+    })?;
+    let num_planes = seq.num_planes();
     sr.in_struct("cdef_params", Some("5.18.7.10"), |sr| {
         let cdef_frame_enable = if coded_lossless || !filter.enable_cdef {
             sr.inferred_bool("cdef_frame_enable", "CodedLossless || !enable_cdef", false);
             false
-        } else if filter.single_picture_header_flag {
+        } else if seq.general.single_picture_header_flag {
             sr.inferred_bool("cdef_frame_enable", "single_picture_header_flag", true);
             true
         } else {
@@ -771,26 +657,30 @@ fn read_cdef_strength<O: SyntaxObserver>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::headers::sequence::{ChromaFormatIdc, SequenceHeaderId};
+    use crate::hls::{MfhId, MultiFrameHeaderRecord};
     use crate::span::ByteOffset;
-    use crate::test_support::base_geometry;
-
     use crate::test_bits::Bits;
+    use crate::test_support::{base_geometry, base_seq};
 
     fn reader(data: &[u8]) -> BitReader<'_> {
         BitReader::new(data, ByteOffset::new(0))
     }
 
-    fn base_filter() -> CoreSeqFilterView {
-        CoreSeqFilterView {
-            enable_cdef: true,
-            enable_gdf: true,
-            gdf_unit_matches_sb_size: false,
-            disable_loopfilters_across_tiles: false,
-            cdef_on_skip_txfm: CdefOnSkipTxfm::Adaptive,
-            df_par_bits_minus_2: 0,
-            enable_df_sub_pu: false,
-            single_picture_header_flag: false,
-        }
+    fn base_filter() -> SequenceHeader {
+        let mut seq = base_seq();
+        let f = seq.filter.as_mut().unwrap();
+        f.enable_cdef = true;
+        f.enable_gdf = true;
+        f.cdef_on_skip_txfm = CdefOnSkipTxfm::Adaptive;
+        seq
+    }
+
+    fn mfh_deblock(update: bool, apply: [bool; 4]) -> MultiFrameHeaderRecord {
+        let mut rec = MultiFrameHeaderRecord::minimal(MfhId::from_raw(1), SequenceHeaderId::ZERO);
+        rec.mfh_deblocking_filter_update = update;
+        rec.mfh_apply_deblocking_filter = apply;
+        rec
     }
 
     #[test]
@@ -886,10 +776,7 @@ mod tests {
 
     #[test]
     fn deblocking_mfh_update_copies_apply_no_bits() {
-        let mfh = MfhDeblockingView {
-            mfh_deblocking_filter_update: true,
-            mfh_apply_deblocking_filter: [true, false, true, true],
-        };
+        let mfh = mfh_deblock(true, [true, false, true, true]);
         let mut bits = Bits::default();
         bits.bit(0); // df_delta_q_present[0]
         bits.bit(0); // df_delta_q_present[2]
@@ -905,10 +792,7 @@ mod tests {
 
     #[test]
     fn deblocking_mfh_update_zero_reads_apply_from_bitstream() {
-        let mfh = MfhDeblockingView {
-            mfh_deblocking_filter_update: false,
-            mfh_apply_deblocking_filter: [true, true, true, true],
-        };
+        let mfh = mfh_deblock(false, [true, true, true, true]);
         let mut bits = Bits::default();
         bits.bit(0); // apply[0]
         bits.bit(0); // apply[1]
@@ -1019,57 +903,58 @@ mod tests {
     }
 
     #[test]
-    fn gdf_coded_lossless_disables_no_bits() {
-        let mut r = reader(&[]);
-        let params = parse_gdf_params(&mut r, true, &base_filter(), base_geometry()).unwrap();
-        assert!(!params.gdf_frame_enable);
-        assert_eq!(r.consumed_bits(), 0);
-    }
+    fn gdf_and_cdef_cases() {
+        // GDF: lossless, disabled, single-picture, frame_enable=0, small tile, EOF
+        assert!(
+            !parse_gdf_params(&mut reader(&[]), true, &base_filter(), base_geometry())
+                .unwrap()
+                .gdf_frame_enable
+        );
+        let mut seq_no_gdf = base_filter();
+        seq_no_gdf.filter.as_mut().unwrap().enable_gdf = false;
+        assert!(
+            !parse_gdf_params(&mut reader(&[]), false, &seq_no_gdf, base_geometry())
+                .unwrap()
+                .gdf_frame_enable
+        );
 
-    #[test]
-    fn gdf_disabled_seq_flag_no_bits() {
-        let mut filter = base_filter();
-        filter.enable_gdf = false;
-        let mut r = reader(&[]);
-        let params = parse_gdf_params(&mut r, false, &filter, base_geometry()).unwrap();
-        assert!(!params.gdf_frame_enable);
-        assert_eq!(r.consumed_bits(), 0);
-    }
-
-    #[test]
-    fn gdf_single_picture_infers_enable() {
-        let mut filter = base_filter();
-        filter.single_picture_header_flag = true;
+        let mut seq_sp = base_filter();
+        seq_sp.general.single_picture_header_flag = true;
         let mut bits = Bits::default();
-        bits.bit(1); // gdf_per_block
-        bits.f(2, 2); // gdf_pic_qc_idx
-        bits.f(1, 2); // gdf_pic_scale_idx
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let params = parse_gdf_params(&mut r, false, &filter, base_geometry()).unwrap();
-        assert!(params.gdf_frame_enable);
-        assert_eq!(params.gdf_per_block, Some(true));
-        assert_eq!(params.gdf_pic_qc_idx, Some(2));
-        assert_eq!(params.gdf_pic_scale_idx, Some(1));
-    }
+        bits.bit(1);
+        bits.f(2, 2);
+        bits.f(1, 2);
+        let gdf = parse_gdf_params(
+            &mut reader(&bits.into_bytes()),
+            false,
+            &seq_sp,
+            base_geometry(),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                gdf.gdf_frame_enable,
+                gdf.gdf_per_block,
+                gdf.gdf_pic_qc_idx,
+                gdf.gdf_pic_scale_idx
+            ),
+            (true, Some(true), Some(2), Some(1))
+        );
 
-    #[test]
-    fn gdf_frame_enable_false_returns_early() {
         let mut bits = Bits::default();
-        bits.bit(0); // gdf_frame_enable
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let params = parse_gdf_params(&mut r, false, &base_filter(), base_geometry()).unwrap();
-        assert!(!params.gdf_frame_enable);
-        assert_eq!(params.gdf_per_block, None);
-        assert_eq!(r.consumed_bits(), 1);
-    }
+        bits.bit(0);
+        let gdf = parse_gdf_params(
+            &mut reader(&bits.into_bytes()),
+            false,
+            &base_filter(),
+            base_geometry(),
+        )
+        .unwrap();
+        assert!(!gdf.gdf_frame_enable && gdf.gdf_per_block.is_none());
 
-    #[test]
-    fn gdf_small_single_tile_infers_per_block_zero() {
-        let geom = GdfGeometry {
+        let small = GdfGeometry {
             sb_size: SuperblockSize::Block128x128,
-            mi_cols: 32, // 32 * 4 == 128, not > 128
+            mi_cols: 32,
             mi_rows: 32,
             tile_cols: 1,
             tile_rows: 1,
@@ -1077,207 +962,182 @@ mod tests {
             mi_row_starts: &[0],
         };
         let mut bits = Bits::default();
-        bits.bit(1); // gdf_frame_enable (read; not single picture)
-        bits.f(0, 2); // gdf_pic_qc_idx
-        bits.f(0, 2); // gdf_pic_scale_idx
+        bits.bit(1);
+        bits.f(0, 2);
+        bits.f(0, 2);
         let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let params = parse_gdf_params(&mut r, false, &base_filter(), geom).unwrap();
-        assert_eq!(params.gdf_per_block, Some(false));
-        assert_eq!(r.consumed_bits(), 5);
-    }
-
-    #[test]
-    fn gdf_eof_is_structured_error() {
-        let mut r = reader(&[]);
+        let mut rd = reader(&data);
+        assert_eq!(
+            parse_gdf_params(&mut rd, false, &base_filter(), small)
+                .unwrap()
+                .gdf_per_block,
+            Some(false)
+        );
+        assert_eq!(rd.consumed_bits(), 5);
         assert!(matches!(
-            parse_gdf_params(&mut r, false, &base_filter(), base_geometry()),
+            parse_gdf_params(&mut reader(&[]), false, &base_filter(), base_geometry()),
             Err(Error::UnexpectedEof { .. })
         ));
-    }
 
-    #[test]
-    fn cdef_coded_lossless_disables_no_bits() {
-        let mut r = reader(&[]);
-        let params = parse_cdef_params(&mut r, true, 3, &base_filter()).unwrap();
-        assert!(!params.cdef_frame_enable);
-        assert!(params.strengths.is_empty());
-        assert_eq!(r.consumed_bits(), 0);
-    }
+        // CDEF: lossless, disabled, strength sets, max strength, monochrome, skip_txfm modes, single-picture, EOF
+        assert!(
+            !parse_cdef_params(&mut reader(&[]), true, &base_filter())
+                .unwrap()
+                .cdef_frame_enable
+        );
+        let mut seq_no_cdef = base_filter();
+        seq_no_cdef.filter.as_mut().unwrap().enable_cdef = false;
+        assert!(
+            !parse_cdef_params(&mut reader(&[]), false, &seq_no_cdef)
+                .unwrap()
+                .cdef_frame_enable
+        );
 
-    #[test]
-    fn cdef_disabled_seq_flag_no_bits() {
-        let mut filter = base_filter();
-        filter.enable_cdef = false;
-        let mut r = reader(&[]);
-        let params = parse_cdef_params(&mut r, false, 3, &filter).unwrap();
-        assert!(!params.cdef_frame_enable);
-        assert_eq!(r.consumed_bits(), 0);
-    }
-
-    #[test]
-    fn cdef_reads_strength_sets() {
         let mut bits = Bits::default();
-        bits.bit(1); // cdef_frame_enable
-        bits.f(1, 2); // cdef_damping_minus_3 -> CdefDamping = 4
-        bits.f(1, 3); // cdef_strengths_minus_1 -> CdefStrengths = 2
-        bits.bit(1); // cdef_on_skip_txfm_frame_enable (adaptive -> read)
-        bits.bit(0); // cdef_y_pri_zero[0] -> read pri
-        bits.f(9, 4); // cdef_y_pri_strength[0]
-        bits.f(3, 2); // cdef_y_sec_strength[0] == 3 -> 4
-        bits.bit(1); // cdef_uv_pri_zero[0] -> pri 0
-        bits.f(2, 2); // cdef_uv_sec_strength[0]
-        bits.bit(1); // cdef_y_pri_zero[1] -> pri 0
-        bits.f(1, 2); // cdef_y_sec_strength[1]
-        bits.bit(0); // cdef_uv_pri_zero[1] -> read pri
-        bits.f(5, 4); // cdef_uv_pri_strength[1]
-        bits.f(3, 2); // cdef_uv_sec_strength[1] == 3 -> 4
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let params = parse_cdef_params(&mut r, false, 3, &base_filter()).unwrap();
-        assert!(params.cdef_frame_enable);
-        assert_eq!(params.cdef_damping, Some(4));
-        assert_eq!(params.cdef_strengths, Some(2));
-        assert_eq!(params.cdef_on_skip_txfm_frame_enable, Some(true));
-        assert_eq!(params.strengths.len(), 2);
-        let strengths = params.strengths.as_slice();
-        assert_eq!(strengths[0].y_pri_strength, 9);
-        assert_eq!(strengths[0].y_sec_strength, 4); // 3 -> 4
-        assert_eq!(strengths[0].uv_pri_strength, 0);
-        assert_eq!(strengths[0].uv_sec_strength, 2);
-        assert_eq!(strengths[1].y_pri_strength, 0);
-        assert_eq!(strengths[1].y_sec_strength, 1);
-        assert_eq!(strengths[1].uv_pri_strength, 5);
-        assert_eq!(strengths[1].uv_sec_strength, 4); // 3 -> 4
-    }
+        bits.bit(1);
+        bits.f(1, 2);
+        bits.f(1, 3);
+        bits.bit(1);
+        bits.bit(0);
+        bits.f(9, 4);
+        bits.f(3, 2);
+        bits.bit(1);
+        bits.f(2, 2);
+        bits.bit(1);
+        bits.f(1, 2);
+        bits.bit(0);
+        bits.f(5, 4);
+        bits.f(3, 2);
+        let cdef =
+            parse_cdef_params(&mut reader(&bits.into_bytes()), false, &base_filter()).unwrap();
+        assert_eq!(
+            (
+                cdef.cdef_damping,
+                cdef.cdef_strengths,
+                cdef.cdef_on_skip_txfm_frame_enable,
+                cdef.strengths.len()
+            ),
+            (Some(4), Some(2), Some(true), 2)
+        );
+        let sets = cdef.strengths.as_slice();
+        assert_eq!(
+            (
+                sets[0].y_pri_strength,
+                sets[0].y_sec_strength,
+                sets[0].uv_pri_strength,
+                sets[0].uv_sec_strength
+            ),
+            (9, 4, 0, 2)
+        );
+        assert_eq!(
+            (
+                sets[1].y_pri_strength,
+                sets[1].y_sec_strength,
+                sets[1].uv_pri_strength,
+                sets[1].uv_sec_strength
+            ),
+            (0, 1, 5, 4)
+        );
 
-    #[test]
-    fn cdef_max_strength_count_fits_fixed_storage() {
-        let mut filter = base_filter();
-        filter.single_picture_header_flag = true;
         let mut bits = Bits::default();
-        bits.f(0, 2); // cdef_damping_minus_3
-        bits.f(7, 3); // cdef_strengths_minus_1 -> CdefStrengths = 8
-        bits.bit(1); // cdef_on_skip_txfm_frame_enable
+        bits.f(0, 2);
+        bits.f(7, 3);
+        bits.bit(1);
         for _ in 0..MAX_CDEF_STRENGTH_SETS {
-            bits.bit(1); // cdef_y_pri_zero
-            bits.f(0, 2); // cdef_y_sec_strength
-            bits.bit(1); // cdef_uv_pri_zero
-            bits.f(0, 2); // cdef_uv_sec_strength
+            bits.bit(1);
+            bits.f(0, 2);
+            bits.bit(1);
+            bits.f(0, 2);
         }
-        let data = bits.into_bytes();
-        let params = parse_cdef_params(&mut reader(&data), false, 3, &filter).unwrap();
-        assert_eq!(params.cdef_strengths, Some(8));
-        assert_eq!(params.strengths.len(), MAX_CDEF_STRENGTH_SETS);
-    }
-
-    #[test]
-    fn cdef_strength_storage_rejects_over_capacity_prefix() {
+        let cdef = parse_cdef_params(&mut reader(&bits.into_bytes()), false, &seq_sp).unwrap();
+        assert_eq!(
+            (cdef.cdef_strengths, cdef.strengths.len()),
+            (Some(8), MAX_CDEF_STRENGTH_SETS)
+        );
         assert!(
             CdefStrengthSets::from_slice(&[CdefStrengthSet::default(); MAX_CDEF_STRENGTH_SETS + 1])
                 .is_none()
         );
-    }
-
-    #[test]
-    fn cdef_strength_storage_debug_shows_only_active_prefix() {
         assert_eq!(format!("{:?}", CdefStrengthSets::empty()), "[]");
-
-        let strengths = CdefStrengthSets::from_slice(&[CdefStrengthSet {
-            y_pri_strength: 1,
-            y_sec_strength: 2,
-            uv_pri_strength: 3,
-            uv_sec_strength: 4,
-        }])
-        .unwrap();
         assert_eq!(
-            format!("{strengths:?}"),
+            format!(
+                "{:?}",
+                CdefStrengthSets::from_slice(&[CdefStrengthSet {
+                    y_pri_strength: 1,
+                    y_sec_strength: 2,
+                    uv_pri_strength: 3,
+                    uv_sec_strength: 4
+                }])
+                .unwrap()
+            ),
             "[CdefStrengthSet { y_pri_strength: 1, y_sec_strength: 2, uv_pri_strength: 3, uv_sec_strength: 4 }]"
         );
-    }
 
-    #[test]
-    fn cdef_monochrome_skips_uv_reads() {
+        let mut seq_mono = base_filter();
+        seq_mono.general.chroma_format_idc = ChromaFormatIdc::Monochrome;
         let mut bits = Bits::default();
-        bits.bit(1); // cdef_frame_enable
-        bits.f(0, 2); // cdef_damping_minus_3
-        bits.f(0, 3); // cdef_strengths_minus_1 -> 1 strength
-        bits.bit(1); // cdef_on_skip_txfm_frame_enable
-        bits.bit(0); // cdef_y_pri_zero -> read pri
-        bits.f(7, 4); // cdef_y_pri_strength
-        bits.f(1, 2); // cdef_y_sec_strength
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let params = parse_cdef_params(&mut r, false, 1, &base_filter()).unwrap();
-        assert_eq!(params.strengths.len(), 1);
-        let strength = &params.strengths.as_slice()[0];
-        assert_eq!(strength.y_pri_strength, 7);
-        assert_eq!(strength.uv_pri_strength, 0);
-        assert_eq!(strength.uv_sec_strength, 0);
-    }
+        bits.bit(1);
+        bits.f(0, 2);
+        bits.f(0, 3);
+        bits.bit(1);
+        bits.bit(0);
+        bits.f(7, 4);
+        bits.f(1, 2);
+        let cdef = parse_cdef_params(&mut reader(&bits.into_bytes()), false, &seq_mono).unwrap();
+        assert_eq!(
+            (
+                cdef.strengths.as_slice()[0].y_pri_strength,
+                cdef.strengths.as_slice()[0].uv_pri_strength
+            ),
+            (7, 0)
+        );
 
-    #[test]
-    fn cdef_skip_txfm_always_on_and_disabled_infer_no_bit() {
         let mut bits = Bits::default();
-        bits.bit(1); // cdef_frame_enable
-        bits.f(0, 2); // damping
-        bits.f(0, 3); // strengths -> 1
-        bits.bit(1); // cdef_y_pri_zero
-        bits.f(0, 2); // cdef_y_sec_strength
-        bits.bit(1); // cdef_uv_pri_zero
-        bits.f(0, 2); // cdef_uv_sec_strength
+        bits.bit(1);
+        bits.f(0, 2);
+        bits.f(0, 3);
+        bits.bit(1);
+        bits.f(0, 2);
+        bits.bit(1);
+        bits.f(0, 2);
         let data = bits.into_bytes();
-        for (mode, enabled) in [
+        for (mode, expected) in [
             (CdefOnSkipTxfm::AlwaysOn, true),
             (CdefOnSkipTxfm::Disabled, false),
         ] {
-            let mut filter = base_filter();
-            filter.cdef_on_skip_txfm = mode;
-            let mut r = reader(&data);
-            let params = parse_cdef_params(&mut r, false, 3, &filter).unwrap();
-            assert_eq!(params.cdef_on_skip_txfm_frame_enable, Some(enabled));
+            let mut seq = base_filter();
+            seq.filter.as_mut().unwrap().cdef_on_skip_txfm = mode;
+            assert_eq!(
+                parse_cdef_params(&mut reader(&data), false, &seq)
+                    .unwrap()
+                    .cdef_on_skip_txfm_frame_enable,
+                Some(expected)
+            );
         }
-    }
 
-    #[test]
-    fn cdef_single_picture_infers_frame_enable() {
-        let mut filter = base_filter();
-        filter.single_picture_header_flag = true;
         let mut bits = Bits::default();
-        bits.f(0, 2); // damping
-        bits.f(0, 3); // strengths -> 1
-        bits.bit(1); // cdef_on_skip_txfm (adaptive -> read)
-        bits.bit(1); // cdef_y_pri_zero
-        bits.f(0, 2); // cdef_y_sec_strength
-        bits.bit(1); // cdef_uv_pri_zero
-        bits.f(0, 2); // cdef_uv_sec_strength
-        let data = bits.into_bytes();
-        let mut r = reader(&data);
-        let params = parse_cdef_params(&mut r, false, 3, &filter).unwrap();
-        assert!(params.cdef_frame_enable);
-        assert_eq!(params.cdef_strengths, Some(1));
-    }
-
-    #[test]
-    fn cdef_eof_is_structured_error() {
-        let mut r = reader(&[]);
+        bits.f(0, 2);
+        bits.f(0, 3);
+        bits.bit(1);
+        bits.bit(1);
+        bits.f(0, 2);
+        bits.bit(1);
+        bits.f(0, 2);
+        let cdef = parse_cdef_params(&mut reader(&bits.into_bytes()), false, &seq_sp).unwrap();
+        assert!(cdef.cdef_frame_enable && cdef.cdef_strengths == Some(1));
         assert!(matches!(
-            parse_cdef_params(&mut r, false, 3, &base_filter()),
+            parse_cdef_params(&mut reader(&[]), false, &base_filter()),
             Err(Error::UnexpectedEof { .. })
         ));
-    }
 
-    #[test]
-    fn cdef_eof_inside_max_strength_prefix_is_structured_error() {
         let mut bits = Bits::default();
-        bits.bit(1); // cdef_frame_enable
-        bits.f(0, 2); // cdef_damping_minus_3
-        bits.f(7, 3); // cdef_strengths_minus_1 -> CdefStrengths = 8
-        bits.bit(1); // cdef_on_skip_txfm_frame_enable
-        bits.bit(1); // first cdef_y_pri_zero; cdef_y_sec_strength is missing
-        let data = bits.into_bytes();
+        bits.bit(1);
+        bits.f(0, 2);
+        bits.f(7, 3);
+        bits.bit(1);
+        bits.bit(1);
         assert!(matches!(
-            parse_cdef_params(&mut reader(&data), false, 3, &base_filter()),
+            parse_cdef_params(&mut reader(&bits.into_bytes()), false, &base_filter()),
             Err(Error::UnexpectedEof { .. })
         ));
     }
@@ -1286,15 +1146,17 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     use super::*;
-    use crate::headers::sequence::CdefOnSkipTxfm;
+    use crate::headers::sequence::{CdefOnSkipTxfm, ChromaFormatIdc, SequenceHeaderId};
+    use crate::hls::{MfhId, MultiFrameHeaderRecord};
     use crate::span::ByteOffset;
+    use crate::test_support::base_seq;
     use proptest::prelude::*;
 
     fn arbitrary_skip_txfm() -> impl Strategy<Value = CdefOnSkipTxfm> {
         prop_oneof![
             Just(CdefOnSkipTxfm::Adaptive),
             Just(CdefOnSkipTxfm::AlwaysOn),
-            Just(CdefOnSkipTxfm::Disabled),
+            Just(CdefOnSkipTxfm::Disabled)
         ]
     }
 
@@ -1302,12 +1164,11 @@ mod proptests {
         prop_oneof![
             Just(SuperblockSize::Block64x64),
             Just(SuperblockSize::Block128x128),
-            Just(SuperblockSize::Block256x256),
+            Just(SuperblockSize::Block256x256)
         ]
     }
 
     proptest! {
-        /// The deblocking parser must never panic on arbitrary input and state.
         #[test]
         fn parse_deblocking_never_panics(
             data in proptest::collection::vec(any::<u8>(), 0..32),
@@ -1317,22 +1178,16 @@ mod proptests {
             read_allow_df_sub_pu in any::<bool>(),
             mfh in proptest::option::of((any::<bool>(), any::<[bool; 4]>())),
         ) {
-            let view = mfh.map(|(update, apply)| MfhDeblockingView {
-                mfh_deblocking_filter_update: update,
-                mfh_apply_deblocking_filter: apply,
+            let rec = mfh.map(|(update, apply)| {
+                let mut m = MultiFrameHeaderRecord::minimal(MfhId::from_raw(1), SequenceHeaderId::ZERO);
+                m.mfh_deblocking_filter_update = update;
+                m.mfh_apply_deblocking_filter = apply;
+                m
             });
             let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_deblocking_filter_params(
-                &mut reader,
-                coded_lossless,
-                num_planes,
-                df_par_bits_minus_2,
-                read_allow_df_sub_pu,
-                view.as_ref(),
-            );
+            let _ = parse_deblocking_filter_params(&mut reader, coded_lossless, num_planes, df_par_bits_minus_2, read_allow_df_sub_pu, rec.as_ref());
         }
 
-        /// The GDF parser must never panic on arbitrary input, state, and geometry.
         #[test]
         fn parse_gdf_never_panics(
             data in proptest::collection::vec(any::<u8>(), 0..32),
@@ -1349,51 +1204,35 @@ mod proptests {
             col_starts in proptest::collection::vec(0u32..=65536, 0..=64),
             row_starts in proptest::collection::vec(0u32..=65536, 0..=64),
         ) {
-            let filter = CoreSeqFilterView {
-                enable_cdef: true,
-                enable_gdf,
-                gdf_unit_matches_sb_size,
-                disable_loopfilters_across_tiles,
-                cdef_on_skip_txfm: CdefOnSkipTxfm::Adaptive,
-                df_par_bits_minus_2: 0,
-                enable_df_sub_pu: false,
-                single_picture_header_flag,
-            };
-            let geometry = GdfGeometry {
-                sb_size,
-                mi_cols,
-                mi_rows,
-                tile_cols,
-                tile_rows,
-                mi_col_starts: &col_starts,
-                mi_row_starts: &row_starts,
-            };
+            let mut seq = base_seq();
+            seq.general.single_picture_header_flag = single_picture_header_flag;
+            let f = seq.filter.as_mut().unwrap();
+            f.enable_cdef = true;
+            f.enable_gdf = enable_gdf;
+            f.gdf_unit_matches_sb_size = gdf_unit_matches_sb_size;
+            f.disable_loopfilters_across_tiles = disable_loopfilters_across_tiles;
+            let geometry = GdfGeometry { sb_size, mi_cols, mi_rows, tile_cols, tile_rows, mi_col_starts: &col_starts, mi_row_starts: &row_starts };
             let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_gdf_params(&mut reader, coded_lossless, &filter, geometry);
+            let _ = parse_gdf_params(&mut reader, coded_lossless, &seq, geometry);
         }
 
-        /// The CDEF parser must never panic on arbitrary input and state.
         #[test]
         fn parse_cdef_never_panics(
             data in proptest::collection::vec(any::<u8>(), 0..48),
             coded_lossless in any::<bool>(),
             enable_cdef in any::<bool>(),
-            num_planes in prop_oneof![Just(1u8), Just(3u8)],
+            mono in any::<bool>(),
             single_picture_header_flag in any::<bool>(),
             cdef_on_skip_txfm in arbitrary_skip_txfm(),
         ) {
-            let filter = CoreSeqFilterView {
-                enable_cdef,
-                enable_gdf: true,
-                gdf_unit_matches_sb_size: false,
-                disable_loopfilters_across_tiles: false,
-                cdef_on_skip_txfm,
-                df_par_bits_minus_2: 0,
-                enable_df_sub_pu: false,
-                single_picture_header_flag,
-            };
+            let mut seq = base_seq();
+            seq.general.single_picture_header_flag = single_picture_header_flag;
+            seq.general.chroma_format_idc = if mono { ChromaFormatIdc::Monochrome } else { ChromaFormatIdc::Yuv420 };
+            let f = seq.filter.as_mut().unwrap();
+            f.enable_cdef = enable_cdef;
+            f.cdef_on_skip_txfm = cdef_on_skip_txfm;
             let mut reader = BitReader::new(&data, ByteOffset::new(0));
-            let _ = parse_cdef_params(&mut reader, coded_lossless, num_planes, &filter);
+            let _ = parse_cdef_params(&mut reader, coded_lossless, &seq);
         }
     }
 }

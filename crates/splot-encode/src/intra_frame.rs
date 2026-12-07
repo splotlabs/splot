@@ -18,7 +18,7 @@ use crate::headers::{
 #[cfg(test)]
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::frame::{
-    CoreSeqView, FrameSize, InterpolationFilter, RESTRICTED_ORDER_HINT, TipGlobalMv,
+    FrameSize, InterpolationFilter, RESTRICTED_ORDER_HINT, TipGlobalMv,
 };
 use splot_core::headers::sequence::{
     BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, LcrId, SequenceHeader, SuperblockSize,
@@ -76,7 +76,6 @@ const DEADZONE_ROUNDING_Q8: u32 = 96;
 pub(crate) struct IntraFrameCoder {
     params: EncoderStreamParams,
     pub(crate) sequence: SequenceHeader,
-    pub(crate) view: CoreSeqView,
     pub(crate) bit_depth: BitDepth,
     pub(crate) chroma: PixelFormat,
     preset: PresetParams,
@@ -254,9 +253,6 @@ impl IntraFrameCoder {
     }
 
     /// The stream of `config` and `preset`. A single picture codes no
-    /// temporal layers, implicit output or extended SDP, and no GDF in a frame
-    /// inside one GDF block (`GDF_MIN_SIZE` 128): § 5.18.7.9 infers
-    /// `gdf_frame_enable = 1` and codes no `gdf_per_block` there.
     fn stream_params(
         config: &Config,
         preset: &PresetParams,
@@ -420,7 +416,7 @@ impl IntraFrameCoder {
         seq_header_id: u8,
     ) -> Result<Self> {
         let params = Self::stream_params(config, preset, seq_header_id)?;
-        let (sequence, view, references) = sequence_state(&params)?;
+        let (sequence, references) = sequence_state(&params)?;
         let xlayer = ExtendedLayerId::from_bits(config.extended_layer);
         let lcr_mode = preset
             .layer_records
@@ -430,7 +426,7 @@ impl IntraFrameCoder {
         } else {
             Vec::new()
         };
-        let tiles = frame_tiles(config, preset, (&params, &view))?;
+        let tiles = frame_tiles(config, preset, (&params, &sequence))?;
         let user_qm =
             user_qm::UserQmConfig::for_preset(preset, sequence.general.chroma_format_idc)?;
         Ok(Self {
@@ -444,7 +440,6 @@ impl IntraFrameCoder {
             presentation: crate::content::PresentationClock::default(),
             multi_frame_header: config.multi_frame_header,
             sequence,
-            view,
             bit_depth: config.bit_depth,
             chroma: config.chroma,
             preset: *preset,
@@ -612,7 +607,7 @@ impl FrameCoder for IntraFrameCoder {
         ]
         .concat();
         let mut unit = gop::show_existing_unit(
-            &self.view,
+            &self.sequence,
             slot,
             order_hint,
             (film_grain, self.multi_frame_header, flags, &metadata),
@@ -684,7 +679,7 @@ impl FrameCoder for IntraFrameCoder {
 /// Checks the frame setup without starting a worker pool.
 pub(crate) fn check_frame_setup(config: &Config, preset: &PresetParams) -> Result<()> {
     let params = IntraFrameCoder::stream_params(config, preset, 0)?;
-    let (sequence, view) = sequence_view(&params)?;
+    let sequence = sequence_view(&params)?;
     let xlayer = ExtendedLayerId::from_bits(config.extended_layer);
     let lcr_mode = preset
         .layer_records
@@ -692,26 +687,26 @@ pub(crate) fn check_frame_setup(config: &Config, preset: &PresetParams) -> Resul
     if config.atlas || lcr_mode > 0 {
         crate::content::pre_sequence_obus(config.atlas, lcr_mode, &sequence, xlayer)?;
     }
-    frame_tiles(config, preset, (&params, &view))?;
+    frame_tiles(config, preset, (&params, &sequence))?;
     crate::content::content_obus(config, xlayer, 0)?;
     Ok(())
 }
 
-pub(crate) fn sequence_view(params: &EncoderStreamParams) -> Result<(SequenceHeader, CoreSeqView)> {
+pub(crate) fn sequence_view(params: &EncoderStreamParams) -> Result<SequenceHeader> {
     let sequence = build_encoder_sequence_header(params).map_err(coding("sequence header"))?;
-    let view = CoreSeqView::from_sequence(&sequence).ok_or(Error::Unsupported {
-        what: "an incomplete sequence header",
-    })?;
-    Ok((sequence, view))
+    if !sequence.is_core_ready() {
+        return Err(Error::Unsupported {
+            what: "an incomplete sequence header",
+        });
+    }
+    Ok(sequence)
 }
 
-/// The sequence header of the stream, its view and empty references.
-fn sequence_state(
-    params: &EncoderStreamParams,
-) -> Result<(SequenceHeader, CoreSeqView, EncoderReferences)> {
-    let (sequence, view) = sequence_view(params)?;
+/// The sequence header of the stream and empty references.
+fn sequence_state(params: &EncoderStreamParams) -> Result<(SequenceHeader, EncoderReferences)> {
+    let sequence = sequence_view(params)?;
     let references = EncoderReferences::new(&sequence).map_err(coding("reference buffer"))?;
-    Ok((sequence, view, references))
+    Ok((sequence, references))
 }
 
 impl IntraFrameCoder {
@@ -725,7 +720,7 @@ impl IntraFrameCoder {
     fn set_tools(&mut self, tools: EncoderToolFlags) -> Result<()> {
         if tools != self.params.tools {
             self.params.tools = tools;
-            (self.sequence, self.view, self.references) = sequence_state(&self.params)?;
+            (self.sequence, self.references) = sequence_state(&self.params)?;
             let lcr_mode = self
                 .preset
                 .layer_records
@@ -752,10 +747,6 @@ impl IntraFrameCoder {
     }
 
     /// The `(qindex offset, lambda log2 Q8)` of each superblock of `plan`
-    /// from its block importances, plus [`tpl::ssim_lambda_log2`] of `source`
-    /// at `ssim_aq`; empty without either or when every offset
-    /// snaps to 0 at the `delta_q_res` step, which codes no `delta_q_present`
-    /// and keeps the frame lambda.
     fn superblock_quant(&self, plan: &GopFrame, source: &SourceFrame) -> Vec<(i16, i16)> {
         let resized =
             crate::resize::frame_size_override(source, (self.params.width, self.params.height))
@@ -804,7 +795,10 @@ impl IntraFrameCoder {
         plan: &GopFrame,
         source: &SourceFrame,
     ) -> (usize, usize, usize) {
-        let sb = match self.view.frame_sb_size(plan.frame_type == FrameType::Key) {
+        let sb = match self
+            .sequence
+            .frame_sb_size(plan.frame_type == FrameType::Key)
+        {
             SuperblockSize::Block64x64 => 64,
             SuperblockSize::Block128x128 => 128,
             SuperblockSize::Block256x256 => 256,
@@ -946,7 +940,7 @@ impl IntraFrameCoder {
             && !self.global_models.is_empty()
         {
             let probe = plan.header(
-                &self.view,
+                &self.sequence,
                 &self.references,
                 qindex,
                 &FrameFilterParams::default(),
@@ -966,7 +960,7 @@ impl IntraFrameCoder {
         let segments = if self.preset.segmentation > 0 {
             crate::segmentation::configure_frame(
                 &self.preset,
-                &self.view,
+                &self.sequence,
                 &self.references,
                 plan,
                 source,
@@ -1005,7 +999,7 @@ impl IntraFrameCoder {
         tools.0.film_grain = film_grain;
         if tools.2.3.is_some() || tools.2.5 != 0 {
             let probe = plan.header(
-                &self.view,
+                &self.sequence,
                 &self.references,
                 qindex,
                 &FrameFilterParams::default(),
@@ -1031,7 +1025,7 @@ impl IntraFrameCoder {
             }
             if self.preset.opfl_refine_choose && tools.2.5 != gop::REFINE_NONE {
                 let probe = plan.header(
-                    &self.view,
+                    &self.sequence,
                     &self.references,
                     qindex,
                     &FrameFilterParams::default(),
@@ -1056,7 +1050,14 @@ impl IntraFrameCoder {
             (None, None)
         };
         let header = |f: &FrameFilterParams| {
-            plan.header_with_bru(&self.view, &self.references, qindex, f, tools, bru_params)
+            plan.header_with_bru(
+                &self.sequence,
+                &self.references,
+                qindex,
+                f,
+                tools,
+                bru_params,
+            )
         };
         let core = header(&FrameFilterParams::default())?;
         let start = self
@@ -1319,7 +1320,7 @@ impl IntraFrameCoder {
         )?;
         let tiles: Vec<&[u8]> = tiles.iter().map(Vec::as_slice).collect();
         let temporal_unit = plan.temporal_unit_with_bru(
-            (&self.sequence, &self.view),
+            &self.sequence,
             &self.references,
             (qindex, &filters, tools),
             &core,
@@ -1380,13 +1381,6 @@ impl IntraFrameCoder {
     }
 
     /// The frame `plan`, coded normally at `qindex` with TIP choice `tip`
-    /// and film grain `film_grain` as `coded`, as a `TIP_FRAME_AS_OUTPUT`
-    /// frame with the same film grain and prefix `grain_obu` when its RD cost
-    /// times 100 is at most `PresetParams::tip_output` times that of `coded`;
-    /// both distortions are the squared error of every plane. The TIP frame
-    /// takes the candidate of least RD cost that
-    /// `PresetParams::tip_output_search` (and `PresetParams::tip_hole_fill_choose`)
-    /// tries. The caller keeps `coded` when this fails.
     fn tip_output_frame(
         &self,
         source: &SourceFrame,
@@ -1430,7 +1424,7 @@ impl IntraFrameCoder {
                 hole_fill,
             };
             let (core, temporal_unit) = plan.tip_output_unit(
-                &self.view,
+                &self.sequence,
                 &self.references,
                 ref_frame_idx,
                 (choice, film_grain, self.preset.plane_delta_q(), frame_size),
@@ -1991,9 +1985,6 @@ impl ResidualCoder for SourceResidualCoder<'_> {
 
 impl SourceResidualCoder<'_> {
     /// The levels of `u` and `v` rotated by each of the preset's
-    /// `cctx_candidates` CCTX rotations that leave V the least energy, with
-    /// their `cctx_type`, least energy first. One candidate is tried only when
-    /// it leaves less than the smaller plain plane.
     fn rotated_pairs(
         &mut self,
         syntax: &mut IntraTileSyntax,
@@ -2086,9 +2077,6 @@ impl SourceResidualCoder<'_> {
     }
 
     /// The levels of the forward coefficients `coeffs` of `tx`: the
-    /// coefficients themselves in a lossless frame, where § 7.14.4 dequantizes
-    /// a level `l` to `8 * l`, else [`Self::quantize`]. The lossless copy stays
-    /// out of `quantize`, whose lossy code it would slow down.
     fn levels(
         &mut self,
         syntax: &mut IntraTileSyntax,
@@ -2194,9 +2182,6 @@ impl SourceResidualCoder<'_> {
     }
 
     /// The source residual of `tx` over `prediction` and its primary forward
-    /// transform into `coeffs`, with the block's dequantization parameters;
-    /// a lossless `tx` with a `dpcm` direction codes its residual differences,
-    /// a lossless IDTX `tx` the residual itself (§ 7.15.4).
     fn forward(
         &self,
         tx: &TransformBlock,
@@ -2309,9 +2294,6 @@ impl SourceResidualCoder<'_> {
     }
 
     /// The model cost of luma block `tx` in RDOQ units: the coefficient-domain
-    /// squared error of its plain deadzone levels plus lambda times their
-    /// frozen rate; `None` when the decoder would infer another type for those
-    /// levels or cannot code them. The caller sets the scalar trial.
     fn model_cost(
         &self,
         syntax: &mut IntraTileSyntax,

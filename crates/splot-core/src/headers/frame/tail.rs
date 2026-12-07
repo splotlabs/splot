@@ -37,10 +37,7 @@ impl TxMode {
 }
 
 /// Parsed `film_grain_config()` (AV2 v1.0.0 § 5.18.10.1, mirror :8163).
-///
-/// Only the in-band syntax elements are modeled; `load_grain_model( fgm_id )` reads no
-/// bits (§ 6.17.10.1), so no film-grain model is parsed here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct FilmGrainConfig {
     /// `apply_grain`. Inferred `0` when `!film_grain_params_present` or neither output
@@ -48,18 +45,15 @@ pub struct FilmGrainConfig {
     pub apply_grain: bool,
     /// `fgm_id` (`f(3)`), present only when `apply_grain` (selects the loaded model
     /// slot via `load_grain_model( fgm_id )`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fgm_id: Option<u8>,
     /// `grain_seed` (`f(16)`), present only when `apply_grain`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub grain_seed: Option<u16>,
 }
 
 /// Parsed § 5.18.2 intra-tail structures (AV2 v1.0.0 § 5.18.2,
 /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`, mirror :5307-5341).
-///
-/// Every field is determined by `FrameIsIntra`, `CodedLossless`, and the parsed
-/// sequence/output state, so the whole tail is exactly decidable on the intra path. The
-/// no-bit inferred fields (`reference_select`, `skip_mode_present`, `allow_bawp`,
-/// `allow_warpmv_mode`, `use_global_motion`) are recorded as derivations, not reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FrameHeaderTail {
@@ -86,11 +80,6 @@ pub struct FrameHeaderTail {
 }
 
 /// Sequence/frame inputs the § 5.18.2 intra tail consumes (AV2 v1.0.0 § 5.18.2).
-///
-/// All values are already known to the core parser when the tail is reached: the
-/// derived `CodedLossless` (from `parse_lossless_info`), `film_grain_params_present`
-/// (§ 5.4.1), `single_picture_header_flag` (§ 5.4.1), and the two parsed output flags
-/// (`immediate_output_frame` / `implicit_output_frame`).
 #[derive(Debug, Clone, Copy)]
 pub struct FrameTailInput {
     /// `CodedLossless`, gating `read_tx_mode()` (§ 5.18.8.1).
@@ -109,12 +98,8 @@ pub struct FrameTailInput {
 
 /// Reads `read_tx_mode()` (AV2 v1.0.0 § 5.18.8.1, mirror :7634).
 ///
-/// `CodedLossless == 1` forces `TxMode = ONLY_4X4` with no bit read; otherwise
-/// `tx_mode_select` `f(1)` selects `TX_MODE_SELECT` (`1`) or `TX_MODE_LARGEST` (`0`).
-///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload
-/// ends before `tx_mode_select` can be read.
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends before `tx_mode_select` can be read.
 pub fn read_tx_mode(reader: &mut BitReader<'_>, coded_lossless: bool) -> Result<TxMode> {
     let mut noop = NoopObserver;
     let mut sr = SyntaxReader::new(reader, &mut noop);
@@ -144,8 +129,7 @@ pub(crate) fn read_tx_mode_with_reader<O: SyntaxObserver>(
 /// `apply_grain` is determined by the given inputs.
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload
-/// ends before a needed `apply_grain` / `fgm_id` / `grain_seed` field can be read.
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends before a needed `apply_grain` / `fgm_id` / `grain_seed` field can be read.
 pub fn parse_film_grain_config(
     reader: &mut BitReader<'_>,
     input: &FrameTailInput,
@@ -197,8 +181,7 @@ pub(crate) fn parse_film_grain_config_with_reader<O: SyntaxObserver>(
 /// Parses the full § 5.18.2 intra tail after `ccso_params()`.
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload
-/// ends partway through the tail.
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends partway through the tail.
 pub fn parse_intra_tail(
     reader: &mut BitReader<'_>,
     input: &FrameTailInput,

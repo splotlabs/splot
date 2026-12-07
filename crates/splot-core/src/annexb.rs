@@ -45,12 +45,8 @@ impl<'a> ObuEnvelope<'a> {
 
     /// Dispatches this OBU's payload according to its parsed `obu_type`.
     ///
-    /// Structural Annex B parsing remains header-first and payload-bounded; this
-    /// helper lets callers opt into the currently implemented payload syntax.
-    ///
     /// # Errors
-    /// Returns typed parser errors for payload syntax that is implemented but
-    /// malformed.
+    /// Returns typed parser errors for payload syntax that is implemented but malformed.
     pub fn payload_status(&self) -> Result<PayloadStatus<'a, ParsedObu>> {
         dispatch_obu_payload(self.header, self.payload, self.payload_offset())
     }
@@ -67,10 +63,6 @@ pub struct PartialParse<'a> {
 }
 
 /// Stateful cursor over an AV2 Annex B length-delimited bitstream.
-///
-/// This exposes the single-sourced structural OBU parser one envelope at a
-/// time, allowing higher-level crates to apply their own limits between OBUs
-/// without copying Annex B parsing logic.
 #[derive(Debug, Clone)]
 pub struct AnnexBObuCursor<'a> {
     input: &'a [u8],
@@ -99,8 +91,7 @@ impl<'a> AnnexBObuCursor<'a> {
     /// Parses the next OBU envelope, or `Ok(None)` once the input is exhausted.
     ///
     /// # Errors
-    /// Returns the first malformed length prefix, bounded OBU header, or
-    /// out-of-range OBU size error. The cursor is not advanced on error.
+    /// Returns the first malformed length prefix, bounded OBU header, or out-of-range OBU size error.
     pub fn next_obu(&mut self) -> Result<Option<ObuEnvelope<'a>>> {
         if !self.has_remaining() {
             return Ok(None);
@@ -114,22 +105,12 @@ impl<'a> AnnexBObuCursor<'a> {
 
 /// Parses an AV2 Annex B bitstream, keeping every OBU parsed before the first
 /// structural error together with that error (AV2 v1.0.0 Annex B § B.2).
-///
-/// Unlike [`parse_annex_b_obus`], the parseable prefix is never discarded, so a
-/// validator can still run checks on the OBUs that precede a later malformed OBU.
-/// The parser never panics on malformed input.
 #[must_use]
 pub fn parse_annex_b_obus_partial(input: &[u8]) -> PartialParse<'_> {
     parse_annex_b_obus_partial_at(input, ByteOffset::new(0))
 }
 
-/// Parses an AV2 Annex B bitstream whose first byte appears at `base_offset` in
-/// a larger container, retaining every OBU parsed before the first structural
-/// error (AV2 v1.0.0 Annex B § B.2).
-///
-/// This is used by container demuxers such as [`crate::ivf`] so OBU offsets in
-/// diagnostics stay relative to the original input rather than the frame-local
-/// payload slice.
+/// Parses an AV2 Annex B bitstream whose first byte appears at `base_offset` in a larger container, retaining every OBU parsed before the first structural error (AV2 v1.0.0 Annex B § B.2).
 #[must_use]
 pub fn parse_annex_b_obus_partial_at(input: &[u8], base_offset: ByteOffset) -> PartialParse<'_> {
     let mut obus = Vec::new();
@@ -159,9 +140,7 @@ pub fn parse_annex_b_obus_partial_at(input: &[u8], base_offset: ByteOffset) -> P
 /// (AV2 v1.0.0 Annex B § B.2).
 ///
 /// # Errors
-/// Returns an [`Error`] describing the first malformed length prefix, header, or
-/// out-of-range size. The parser never panics on malformed input. Use
-/// [`parse_annex_b_obus_partial`] to retain the OBUs parsed before the error.
+/// Returns an [`Error`] describing the first malformed length prefix, header, or out-of-range size. The parser never panics on malformed input. Use [`parse_annex_b_obus_partial`] to retain the OBUs parsed before the error.
 pub fn parse_annex_b_obus(input: &[u8]) -> Result<Vec<ObuEnvelope<'_>>> {
     let partial = parse_annex_b_obus_partial(input);
     match partial.error {

@@ -15,9 +15,6 @@ use crate::syntax::{NoopObserver, SyntaxDescriptor, SyntaxObserver, SyntaxReader
 use super::get_ref_frames::{RESTRICTED_OH, RESTRICTED_ORDER_HINT, get_relative_dist};
 use super::info::FrameType;
 
-/// `WARPEDMODEL_PREC_BITS` (AV2 v1.0.0 § 3): internal precision of warped motion models.
-/// The fractional precision every `gm_params` value is stored with (mirror :8002 derives
-/// `precDiff` from it).
 pub(crate) const WARPEDMODEL_PREC_BITS: u32 = 16;
 
 /// `GM_ALPHA_PREC_BITS` (AV2 v1.0.0 § 3): fractional bits for the non-translational
@@ -55,17 +52,13 @@ const ROTZOOM: u8 = 1;
 /// `AFFINE` (AV2 v1.0.0 § 3): general affine warp model (`GmType` value `2`).
 const AFFINE: u8 = 2;
 
-/// `REFS_PER_FRAME` (AV2 v1.0.0 § 3): the per-frame `GmType` / `gm_params` table size
-/// (mirror :7778). Every reference is initialised to the identity warp before the inter
-/// arm overwrites the active `0..NumTotalRefs` entries.
+/// `REFS_PER_FRAME` (AV2 v1.0.0 § 3): the per-frame `GmType` / `gm_params` table size (mirror :7778). Every reference is initialised to the identity warp before the inter arm overwrites the active `0..NumTotalRefs` entries.
 pub const REFS_PER_FRAME: usize = 7;
 
 /// One frame's § 7.23 `SavedGmParams[slot]` table.
 pub type SavedGlobalMotionParams = [[i32; 6]; REFS_PER_FRAME];
 
-/// One frame's § 7.23 `SavedOrderHints[slot]` table, with
-/// [`RESTRICTED_ORDER_HINT`] for `RESTRICTED_OH` as in the rest of the
-/// frame-header reference-state API.
+/// One frame's § 7.23 `SavedOrderHints[slot]` table, with [`RESTRICTED_ORDER_HINT`] for `RESTRICTED_OH` as in the rest of the frame-header reference-state API.
 pub type SavedGlobalMotionOrderHints = [u32; REFS_PER_FRAME];
 
 /// Cross-frame § 7.23 state consumed by the inter `global_motion_params()` arm.
@@ -83,9 +76,7 @@ pub struct GlobalMotionReferenceState<'a> {
     pub saved_gm_params: &'a [SavedGlobalMotionParams],
 }
 
-/// `Default_Warp_Params[6]` (AV2 v1.0.0 § 7, mirror :4702): the identity warp model. Index
-/// `i % 3 == 2` (the diagonal scale terms 2 and 5) is `1 << WARPEDMODEL_PREC_BITS`; every
-/// other term is `0` (mirror :7784-7786 derives the same identity initialiser).
+/// `Default_Warp_Params[6]` (AV2 v1.0.0 § 7, mirror :4702): the identity warp model. Index `i % 3 == 2` (the diagonal scale terms 2 and 5) is `1 << WARPEDMODEL_PREC_BITS`; every other term is `0` (mirror :7784-7786 derives the same identity initialiser).
 pub const DEFAULT_WARP_PARAMS: [i32; 6] = [
     0,
     0,
@@ -132,24 +123,13 @@ impl GmType {
     }
 }
 
-/// Why the § 5.18.9.1 inter global-motion parse stopped before reading every reference's
-/// warp model — a **coverage** stop, never a truncation. Both variants name a cross-frame
-/// fact the model does not carry.
+/// Why the § 5.18.9.1 inter global-motion parse stopped before reading every reference's warp model — a **coverage** stop, never a truncation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GlobalMotionStop {
-    /// The base-warp `our_ref != NumTotalRefs` arm (mirror :7826-7846) needs
-    /// `RefNumTotalRefs[ ref_frame_idx[ our_ref ] ]` (the referenced frame's reference
-    /// count) to test `> 0` and to size the `their_ref ns(...)` read, plus the referenced
-    /// frame's `SavedGmParams` / `SavedOrderHints`. None of that per-slot saved state is
-    /// modeled, and the next read's width depends on it, so the parse stops here. The
-    /// facts parsed before it (`use_global_motion`, `our_ref`) are preserved.
+    /// The base-warp `our_ref != NumTotalRefs` arm (mirror :7826-7846) needs `RefNumTotalRefs[ ref_frame_idx[ our_ref ] ]` (the referenced frame's reference count) to test `> 0` and to size the `their_ref ns(...)` read, plus the referenced frame's `SavedGmParams` / `SavedOrderHints`. None of that per-slot saved state is modeled, and the next read's width depends on it, so the parse stops here. The facts parsed before it (`use_global_motion`, `our_ref`) are preserved.
     RefNumTotalRefsUnmodeled,
-    /// The per-reference warp loop (mirror :7853-7857) reads warp bits for a reference only
-    /// when `dist != 0 && OrderHints[ ref ] != RESTRICTED_OH`, and `OrderHint` /
-    /// `OrderHints[ ref ]` are cross-frame order-hint state. The *presence* of the first
-    /// per-reference bit therefore depends on unmodeled state, so the parse stops at the
-    /// loop boundary with `use_global_motion` and the base selection preserved.
+    /// The per-reference warp loop (mirror :7853-7857) reads warp bits for a reference only when `dist != 0 && OrderHints[ ref ] != RESTRICTED_OH`, and `OrderHint` / `OrderHints[ ref ]` are cross-frame order-hint state. The *presence* of the first per-reference bit therefore depends on unmodeled state, so the parse stops at the loop boundary with `use_global_motion` and the base selection preserved.
     OrderHintsUnmodeled,
 }
 
@@ -164,25 +144,19 @@ impl GlobalMotionStop {
     }
 }
 
-/// The parsed § 5.18.9.1 inter global-motion state. Every field exactly determined by the
-/// reached bits is `Some`; a [`GlobalMotionStop`] records where the cross-frame boundary
-/// halted the parse.
+/// The parsed § 5.18.9.1 inter global-motion state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct GlobalMotionParams {
     /// `use_global_motion` (mirror :7798). `false` is recorded both for an explicit
     /// `use_global_motion == 0` (whole structure returns) and is never inferred otherwise.
     pub use_global_motion: bool,
-    /// `our_ref` (mirror :7816-7822): the base-warp reference selector. `NumTotalRefs` for
-    /// a `SWITCH_FRAME` (inferred, no bits), otherwise the `ns(NumTotalRefs + 1)` value.
-    /// `None` when `use_global_motion == 0` (the structure returned before this).
+    /// `our_ref` (mirror :7816-7822): the base-warp reference selector. `NumTotalRefs` for a `SWITCH_FRAME` (inferred, no bits), otherwise the `ns(NumTotalRefs + 1)` value. `None` when `use_global_motion == 0` (the structure returned before this).
     pub our_ref: Option<u32>,
     /// Where the parse stopped at the cross-frame boundary, when it did. `None` means the
     /// structure returned cleanly (intra/disabled return or `use_global_motion == 0`).
     pub stop: Option<GlobalMotionStop>,
-    /// The per-reference warp models, indexed `0..REFS_PER_FRAME`. Populated only when the
-    /// per-reference loop is reached (which requires the cross-frame `OrderHints` state);
-    /// at the stop every entry is the identity initialiser (mirror :7780-7788).
+    /// The per-reference warp models, indexed `0..REFS_PER_FRAME`. Populated only when the per-reference loop is reached (which requires the cross-frame `OrderHints` state); at the stop every entry is the identity initialiser (mirror :7780-7788).
     pub references: [GlobalMotionRef; REFS_PER_FRAME],
 }
 
@@ -209,10 +183,7 @@ impl GlobalMotionRef {
     }
 }
 
-/// Inputs the § 5.18.9.1 inter arm consumes from the already-parsed frame / sequence state
-/// (AV2 v1.0.0 § 5.18.9.1). All are known to the core parser when the shared tail is
-/// reached: the derived `FrameType`, `FrameIsIntra`, the sequence `enable_global_motion`
-/// (§ 5.4.6), and the inter control region's `NumTotalRefs` / `ref_frame_idx`.
+/// Inputs the § 5.18.9.1 inter arm consumes from the already-parsed frame / sequence state (AV2 v1.0.0 § 5.18.9.1).
 #[derive(Debug, Clone, Copy)]
 pub struct GlobalMotionInput<'a> {
     /// `FrameIsIntra` — the structure returns immediately when set (mirror :7792).
@@ -237,15 +208,8 @@ pub struct GlobalMotionInput<'a> {
 /// Parses the § 5.18.9.1 `global_motion_params()` inter arm
 /// (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-9`, mirror :7776-7931).
 ///
-/// Returns a [`GlobalMotionParams`] carrying every exactly-determined field plus the
-/// terminal [`GlobalMotionStop`] (if the cross-frame boundary was reached). On the
-/// intra / disabled return (`FrameIsIntra || !enable_global_motion`) or an explicit
-/// `use_global_motion == 0`, the result is the identity warp with no stop.
-///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends
-/// before a mandated field (`use_global_motion`, `our_ref`) can be read. A cross-frame
-/// boundary stops with `Ok` and a [`GlobalMotionStop`], never an error and never a guess.
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends before a mandated field (`use_global_motion`, `our_ref`) can be read. A cross-frame boundary stops with `Ok` and a [`GlobalMotionStop`], never an error and never a guess.
 pub fn parse_global_motion_params(
     reader: &mut BitReader<'_>,
     input: &GlobalMotionInput<'_>,
@@ -528,10 +492,7 @@ fn order_hint_to_spec(reader: &BitReader<'_>, raw: u32) -> Result<i32> {
     }
 }
 
-/// `PrevGmParams` of a reference with order hint `ref_hint`
-/// ([`RESTRICTED_ORDER_HINT`] is `RESTRICTED_OH`) in a frame with order hint `order_hint` whose
-/// `baseParams` and `baseDistance` are `base` (§ 5.18.9.1); `None` where the
-/// reference reads no model.
+/// `PrevGmParams` of a reference with order hint `ref_hint` ([`RESTRICTED_ORDER_HINT`] is `RESTRICTED_OH`) in a frame with order hint `order_hint` whose `baseParams` and `baseDistance` are `base` (§ 5.18.9.1); `None` where the reference reads no model.
 pub fn base_prediction(
     order_hint: u32,
     ref_hint: u32,
@@ -625,19 +586,10 @@ fn invalid_global_motion(
     }
 }
 
-/// Reads `read_global_param( ref, idx )` (AV2 v1.0.0 § 5.18.9.2, mirror :7988-8014) for one
-/// `gm_params[ ref ][ idx ]`, given the reference value `prev_gm_param = PrevGmParams[ ref
-/// ][ idx ]` (`scale_warp_model()` output — cross-frame, supplied by the caller).
-///
-/// The bit position is **independent** of `prev_gm_param`: the subexp chain reads its bits
-/// from `decode_subexp( 2*mx + 1, 3 )` (mirror :8076), which depends only on `mx` and `k`,
-/// and `prev_gm_param` only recenters the already-decoded value (mirror :8054-8062). The
-/// returned value is the signed warp coefficient at `WARPEDMODEL_PREC_BITS` precision.
+/// Reads `read_global_param( ref, idx )` (AV2 v1.0.0 § 5.18.9.2, mirror :7988-8014) for one `gm_params[ ref ][ idx ]`, given the reference value `prev_gm_param = PrevGmParams[ ref ][ idx ]` (`scale_warp_model()` output — cross-frame, supplied by the caller).
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the subexp code
-/// is truncated, or [`Error::InvalidNs`](crate::error::Error::InvalidNs) for a degenerate
-/// `ns(0)` (unreachable for the spec `mx`).
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the subexp code is truncated, or [`Error::InvalidNs`](crate::error::Error::InvalidNs) for a degenerate `ns(0)` (unreachable for the spec `mx`).
 pub fn read_global_param(
     reader: &mut BitReader<'_>,
     idx: usize,
@@ -705,19 +657,8 @@ pub fn decode_unsigned_subexp_with_ref(
 
 /// `decode_subexp( numSyms, k )` (AV2 v1.0.0 § 5.18.9.5, mirror :8076-8122).
 ///
-/// The growth variables (`mk`, `a`, the `f(b2)` width) are computed in `u32` so a
-/// constructed input that forces `subexp_more_bits == 1` repeatedly cannot overflow the
-/// `1 << b2` shift before the `numSyms <= mk + 3*a` guard terminates the loop. For the spec
-/// callers `numSyms = 2*mx + 1 <= 32767`, so `b2` stays small; the widening only hardens the
-/// standalone helper against arbitrary inputs (the proptest panic-freedom contract).
-///
-/// `numSyms <= 0` yields a degenerate `ns(0)` on the first iteration and surfaces as
-/// [`Error::InvalidNs`](crate::error::Error::InvalidNs) rather than a panic.
-///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the code is
-/// truncated, or [`Error::InvalidNs`](crate::error::Error::InvalidNs) for a degenerate
-/// `ns(0)` range.
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the code is truncated, or [`Error::InvalidNs`](crate::error::Error::InvalidNs) for a degenerate `ns(0)` range.
 pub fn decode_subexp(reader: &mut BitReader<'_>, num_syms: i32, k: u32) -> Result<i32> {
     let num_syms_u = u32::try_from(num_syms).unwrap_or(0);
     let mut i: u32 = 0;
@@ -750,11 +691,6 @@ pub fn decode_subexp(reader: &mut BitReader<'_>, num_syms: i32, k: u32) -> Resul
 }
 
 /// `inverse_recenter( r, v )` (AV2 v1.0.0 § 5.18.9.6, mirror :8134-8142).
-///
-/// All branches use wrapping `i32` operations so the bounded warp arithmetic is exact and
-/// stays panic-free for arbitrary `i32`
-/// inputs from the proptest, using `wrapping_*` only where the spec's unbounded integers
-/// would otherwise be modeled — here the warp ranges keep every value well inside i64).
 #[must_use]
 pub fn inverse_recenter(r: i32, v: i32) -> i32 {
     if v > r.wrapping_mul(2) {
@@ -1305,10 +1241,6 @@ mod proptests {
     use proptest::prelude::*;
 
     proptest! {
-        /// The subexp leaves must never panic over arbitrary warp bit patterns / params —
-        /// the constructed-input overflow audit (the `1 << b2` growth in decode_subexp, the
-        /// `2 * r` in inverse_recenter) is enforced by exercising the chain with adversarial
-        /// inputs.
         #[test]
         fn decode_subexp_never_panics(
             data in proptest::collection::vec(any::<u8>(), 0..64),
@@ -1319,9 +1251,6 @@ mod proptests {
             let _ = decode_subexp(&mut reader, num_syms, k);
         }
 
-        /// decode_signed_subexp_with_ref must never panic over arbitrary bounds / ref / bits
-        /// (the `high - low` / `r - low` / `2 * r` arithmetic is bounded for warp inputs but
-        /// must stay panic-free for the constructed range here).
         #[test]
         fn decode_signed_subexp_with_ref_never_panics(
             data in proptest::collection::vec(any::<u8>(), 0..64),

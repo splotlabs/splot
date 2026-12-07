@@ -21,11 +21,6 @@ use crate::types::{EmbeddedLayerId, TemporalLayerId};
 pub const MAX_MFH_NUM: u32 = 16;
 
 /// A `cur_mfh_id` / `mfhId` multi-frame-header identifier (AV2 v1.0.0 § 5.7 / § 6.17).
-///
-/// The value `0` is the special "no multi-frame header" case: a frame header with
-/// `cur_mfh_id == 0` references a sequence header directly via
-/// `seq_header_id_in_frame_header`. Stored multi-frame headers use
-/// `mfhId = mfh_id_minus_1 + 1`, which conformance bounds to `1..MAX_MFH_NUM`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MfhId(u32);
 
@@ -65,9 +60,6 @@ impl MfhId {
 
 /// HLS availability record for a parsed multi-frame header OBU (AV2 v1.0.0 § 5.7 /
 /// § 7.3.8.7), consumed by the frame-header `cur_mfh_id` reference check.
-///
-/// Carries the frame-size, segmentation, and deblocking defaults consumed by
-/// frame headers with `cur_mfh_id > 0` (§ 5.18.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MultiFrameHeaderRecord {
     /// `mfhId = mfh_id_minus_1 + 1` (in range, `< MAX_MFH_NUM`).
@@ -78,9 +70,7 @@ pub struct MultiFrameHeaderRecord {
     pub mfh_tlayer_id: TemporalLayerId,
     /// `MfhMLayerId[mfhId]`: the multi-frame header OBU's `obu_mlayer_id`.
     pub mfh_mlayer_id: EmbeddedLayerId,
-    /// `mfh_frame_size_present_flag` payload, when present (AV2 § 5.7). `None` is the
-    /// omitted-size case: § 5.18.2 (:4101) infers the dimensions to the sequence
-    /// maxima when this is absent, applied at § 5.18.4.1 consumption.
+    /// `mfh_frame_size_present_flag` payload, when present (AV2 § 5.7). `None` is the omitted-size case: § 5.18.2 (:4101) infers the dimensions to the sequence maxima when this is absent, applied at § 5.18.4.1 consumption.
     pub mfh_frame_size: Option<MfhFrameSize>,
     /// `mfh_seg_info_present_flag` (AV2 § 5.7): gates the § 5.18.7.1 MFH arm.
     pub mfh_seg_info_present_flag: bool,
@@ -90,21 +80,68 @@ pub struct MultiFrameHeaderRecord {
     /// `mfh_allow_seg_info_change`, present when `mfh_seg_info_present_flag`
     /// (AV2 § 5.7); the § 5.18.7.1 `allowChange` input.
     pub mfh_allow_seg_info_change: Option<bool>,
-    /// Parsed `seg_info(mfh_ext_seg_flag ? 16 : 8)` (`MfhFeatureEnabled[mfhId]` /
-    /// `MfhFeatureData[mfhId]`, AV2 § 5.7 / § 5.4.9), present when
-    /// `mfh_seg_info_present_flag`. Reused by the § 5.18.7.1 `reuse_seg_info` arm.
+    /// Parsed `seg_info(mfh_ext_seg_flag ? 16 : 8)` (`MfhFeatureEnabled[mfhId]` / `MfhFeatureData[mfhId]`, AV2 § 5.7 / § 5.4.9), present when `mfh_seg_info_present_flag`. Reused by the § 5.18.7.1 `reuse_seg_info` arm.
     pub mfh_segment_info: Option<SegmentInfo>,
-    /// `mfh_deblocking_filter_update[mfhId]` (AV2 § 5.7): selects the § 5.18.5.2
-    /// `cur_mfh_id > 0` deblocking arm, where `apply_deblocking_filter` is copied from
-    /// the MFH instead of read from the frame header.
+    /// `mfh_deblocking_filter_update[mfhId]` (AV2 § 5.7): selects the § 5.18.5.2 `cur_mfh_id > 0` deblocking arm, where `apply_deblocking_filter` is copied from the MFH instead of read from the frame header.
     pub mfh_deblocking_filter_update: bool,
-    /// `mfh_apply_deblocking_filter[mfhId][0..4]` (AV2 § 5.7): copied into
-    /// `apply_deblocking_filter[i]` by § 5.18.5.2 (mirror :5951-5965) when
-    /// `mfh_deblocking_filter_update` is set, gated by `NumPlanes`. All `false` when no
-    /// update was signalled.
+    /// `mfh_apply_deblocking_filter[mfhId][0..4]` (AV2 § 5.7): copied into `apply_deblocking_filter[i]` by § 5.18.5.2 (mirror :5951-5965) when `mfh_deblocking_filter_update` is set, gated by `NumPlanes`. All `false` when no update was signalled.
     pub mfh_apply_deblocking_filter: [bool; 4],
     /// Source byte offset of the multi-frame header OBU that produced this record.
     pub offset: ByteOffset,
+}
+
+impl MultiFrameHeaderRecord {
+    /// Builds a minimal MFH record carrying no frame-size, segmentation, or deblocking overrides.
+    #[must_use]
+    pub const fn minimal(mfh_id: MfhId, mfh_seq_header_id: SequenceHeaderId) -> Self {
+        Self {
+            mfh_id,
+            mfh_seq_header_id,
+            mfh_tlayer_id: TemporalLayerId::BASE,
+            mfh_mlayer_id: EmbeddedLayerId::BASE,
+            mfh_frame_size: None,
+            mfh_seg_info_present_flag: false,
+            mfh_ext_seg_flag: None,
+            mfh_allow_seg_info_change: None,
+            mfh_segment_info: None,
+            mfh_deblocking_filter_update: false,
+            mfh_apply_deblocking_filter: [false; 4],
+            offset: ByteOffset::new(0),
+        }
+    }
+
+    /// Resolves `(FrameWidth, FrameHeight)` defaults for `cur_mfh_id > 0` (AV2 § 5.18.2 / § 5.18.4.1).
+    #[inline]
+    #[must_use]
+    pub const fn default_dims(&self, seq: &crate::headers::sequence::SequenceHeader) -> (u32, u32) {
+        match self.mfh_frame_size {
+            Some(size) => (
+                size.width_minus_1.saturating_add(1),
+                size.height_minus_1.saturating_add(1),
+            ),
+            None => (
+                seq.general.max_frame_width.get(),
+                seq.general.max_frame_height.get(),
+            ),
+        }
+    }
+
+    /// Returns `(mfh_ext_seg_flag, mfh_allow_seg_info_change, mfh_segment_info)` when signalled.
+    #[inline]
+    #[must_use]
+    pub const fn seg_info(&self) -> Option<(bool, bool, SegmentInfo)> {
+        if !self.mfh_seg_info_present_flag {
+            return None;
+        }
+        match (
+            self.mfh_ext_seg_flag,
+            self.mfh_allow_seg_info_change,
+            self.mfh_segment_info,
+        ) {
+            (Some(ext), Some(allow), Some(info)) => Some((ext, allow, info)),
+            _ => None,
+        }
+    }
 }
 
 /// Maximum number of sub-streams an MSDO can signal: `num_streams_minus_2` is
@@ -173,13 +210,8 @@ impl MultistreamDecoderOperation {
 
 /// Parses `multistream_decoder_operation_obu()` (AV2 v1.0.0 § 5.6).
 ///
-/// The per-substream loop runs `num_streams_minus_2 + 2` times exactly as signalled;
-/// the `num_streams_minus_2 <= 2` conformance bound (§ 6.6) is enforced by the
-/// validator, not by truncating the parse.
-///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the
-/// payload ends mid-field.
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends mid-field.
 pub fn parse_msdo(reader: &mut BitReader<'_>) -> Result<MultistreamDecoderOperation> {
     let mut noop = NoopObserver;
     let mut sr = SyntaxReader::new(reader, &mut noop);
@@ -190,8 +222,7 @@ pub fn parse_msdo(reader: &mut BitReader<'_>) -> Result<MultistreamDecoderOperat
 /// syntax fields and bit spans to `observer`.
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the
-/// payload ends mid-field.
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends mid-field.
 pub fn parse_msdo_observed(
     reader: &mut BitReader<'_>,
     observer: &mut dyn SyntaxObserver,
@@ -264,8 +295,6 @@ pub struct MfhFrameSize {
 }
 
 /// Parsed `multi_frame_header_obu()` syntax (AV2 v1.0.0 § 5.7).
-///
-/// Carries the fields used for HLS availability and frame-header references.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MultiFrameHeader {
     /// `mfh_seq_header_id`.
@@ -309,14 +338,10 @@ impl MultiFrameHeader {
     }
 }
 
-/// Parses `multi_frame_header_obu()` syntax in full (AV2 § 5.7), including
-/// `seg_info(mfh_ext_seg_flag ? 16 : 8)` (§ 5.4.9) when `mfh_seg_info_present_flag` is
-/// set.
+/// Parses `multi_frame_header_obu()` syntax in full (AV2 § 5.7), including `seg_info(mfh_ext_seg_flag ? 16 : 8)` (§ 5.4.9) when `mfh_seg_info_present_flag` is set.
 ///
 /// # Errors
-/// Returns descriptor errors or
-/// [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends
-/// mid-field.
+/// Returns descriptor errors or [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends mid-field.
 pub fn parse_multi_frame_header(reader: &mut BitReader<'_>) -> Result<MultiFrameHeader> {
     let mut noop = NoopObserver;
     let mut sr = SyntaxReader::new(reader, &mut noop);
@@ -327,9 +352,7 @@ pub fn parse_multi_frame_header(reader: &mut BitReader<'_>) -> Result<MultiFrame
 /// and bit spans to `observer`.
 ///
 /// # Errors
-/// Returns descriptor errors or
-/// [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends
-/// mid-field.
+/// Returns descriptor errors or [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends mid-field.
 pub fn parse_multi_frame_header_observed(
     reader: &mut BitReader<'_>,
     observer: &mut dyn SyntaxObserver,

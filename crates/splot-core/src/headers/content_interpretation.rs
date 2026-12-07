@@ -15,9 +15,7 @@ use crate::error::Result;
 use crate::headers::sequence::{TimingInfo, parse_timing_info_with_reader};
 use crate::syntax::{NoopObserver, SyntaxObserver, SyntaxReader};
 
-/// `ci_scan_type_idc` (AV2 v1.0.0 § 5.15 / § 6.14): how to interpret pictures in a
-/// CVS in terms of progressive or interlace samples (0 unspecified, 1 progressive
-/// frame, 2 interlace field, 3 interlace complementary field-pair).
+/// `ci_scan_type_idc` (AV2 v1.0.0 § 5.15 / § 6.14): how to interpret pictures in a CVS in terms of progressive or interlace samples (0 unspecified, 1 progressive frame, 2 interlace field, 3 interlace complementary field-pair).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScanTypeIdc(u8);
 
@@ -34,9 +32,7 @@ impl ScanTypeIdc {
         self.0
     }
 
-    /// `true` when `ci_scan_type_idc == 1` (progressive frame). When false, the
-    /// content-interpretation OBU codes a separate bottom chroma sample position
-    /// (AV2 § 5.15).
+    /// `true` when `ci_scan_type_idc == 1` (progressive frame). When false, the content-interpretation OBU codes a separate bottom chroma sample position (AV2 § 5.15).
     #[must_use]
     pub const fn is_progressive_frame(self) -> bool {
         self.0 == 1
@@ -65,9 +61,6 @@ pub struct ColorDescription {
     pub full_range_flag: bool,
 }
 
-/// The unspecified `(CP_UNSPECIFIED, TC_UNSPECIFIED, MC_UNSPECIFIED)` color-primaries
-/// triple (AV2 § 6.14: each constant is `2`). It is the default when no color
-/// description is present and the derived value of any reserved color id.
 const UNSPECIFIED_COLOR_PRIMARIES: ColorPrimariesTriple = triple(2, 2, 2);
 
 const fn triple(
@@ -83,18 +76,9 @@ const fn triple(
 }
 
 /// Derived color information for AV2 § 6.14 "same information" comparisons.
-///
-/// A content-interpretation OBU can encode the same color information in more than
-/// one way (an explicit triple with `ci_color_description_idc == 0`, a Table 6.13
-/// preset id, a reserved id, or by omitting the color description entirely — all of
-/// which resolve to a defined value), so two layers carry the same information iff
-/// their *derived* values match. See [`ColorDescription::derived`] and
-/// [`ContentInterpretation::derived_color`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DerivedColorInfo {
-    /// The H.273 code points: the explicit triple for `idc == 0`, the Table 6.13
-    /// preset for `idc` in `1..=5`, or the unspecified `(2, 2, 2)` for a reserved
-    /// `idc` (`6..=127`), which decoders ignore.
+    /// The H.273 code points: the explicit triple for `idc == 0`, the Table 6.13 preset for `idc` in `1..=5`, or the unspecified `(2, 2, 2)` for a reserved `idc` (`6..=127`), which decoders ignore.
     pub code_points: ColorPrimariesTriple,
     /// `ci_full_range_flag`.
     pub full_range: bool,
@@ -110,9 +94,7 @@ impl DerivedColorInfo {
 }
 
 impl ColorDescription {
-    /// The shortest description of the H.273 `code_points` with
-    /// `full_range_flag`: the Table 6.13 preset id whose triple they equal, else
-    /// the explicit triple.
+    /// The shortest description of the H.273 `code_points` with `full_range_flag`: the Table 6.13 preset id whose triple they equal, else the explicit triple.
     #[must_use]
     pub fn from_code_points(code_points: ColorPrimariesTriple, full_range_flag: bool) -> Self {
         let preset = |color_description_idc| Self {
@@ -130,11 +112,7 @@ impl ColorDescription {
             })
     }
 
-    /// Returns the derived color information per AV2 § 6.14 (Table 6.13): the explicit
-    /// values for `idc == 0`, the preset triple for `idc` in `1..=5`, or the
-    /// unspecified `(2, 2, 2)` for a reserved `idc` (`6..=127`), which decoders ignore
-    /// (so it carries the same color information as an absent or explicitly
-    /// unspecified description).
+    /// Returns the derived color information per AV2 § 6.14 (Table 6.13): the explicit values for `idc == 0`, the preset triple for `idc` in `1..=5`, or the unspecified `(2, 2, 2)` for a reserved `idc` (`6..=127`), which decoders ignore (so it carries the same color information as an absent or explicitly unspecified description).
     #[must_use]
     pub fn derived(&self) -> DerivedColorInfo {
         let code_points = match self.color_description_idc {
@@ -205,9 +183,7 @@ pub struct AspectRatioInfo {
 }
 
 impl AspectRatioInfo {
-    /// The shortest description of the sample aspect ratio `width:height`: the
-    /// `ci_aspect_ratio_idc` in `1..=16` whose ratio it equals, else the explicit
-    /// pair (AV2 § 5.15). A zero term is the unspecified ratio.
+    /// The shortest description of the sample aspect ratio `width:height`: the `ci_aspect_ratio_idc` in `1..=16` whose ratio it equals, else the explicit pair (AV2 § 5.15). A zero term is the unspecified ratio.
     #[must_use]
     pub fn from_sample_aspect_ratio(width: u32, height: u32) -> Self {
         let table = |aspect_ratio_idc| Self {
@@ -227,17 +203,7 @@ impl AspectRatioInfo {
             .unwrap_or(explicit)
     }
 
-    /// Returns the derived sample aspect ratio as a *normalized* `(width, height)`
-    /// ratio (AV2 § 5.15): the explicit SAR for `ci_aspect_ratio_idc == 255`, the
-    /// `Aspect_Ratio_Width`/`Aspect_Ratio_Height` entry for `idc` in `0..=16`, or
-    /// `None` for a reserved `idc` (`17..=254`, which is itself a § 6.14 conformance
-    /// violation flagged elsewhere).
-    ///
-    /// § 5.15 defines the SAR as a ratio "in the same arbitrary units", so the pair
-    /// is reduced by its greatest common divisor (e.g. `2:2` derives to `1:1`), and
-    /// any pair with a zero dimension — which § 5.15 defines as unspecified — maps to
-    /// the single canonical `(0, 0)`. This makes the value suitable for "same
-    /// information" comparisons.
+    /// Returns the derived sample aspect ratio as a *normalized* `(width, height)` ratio (AV2 § 5.15): the explicit SAR for `ci_aspect_ratio_idc == 255`, the `Aspect_Ratio_Width`/`Aspect_Ratio_Height` entry for `idc` in `0..=16`, or `None` for a reserved `idc` (`17..=254`, which is itself a § 6.14 conformance violation flagged elsewhere).
     #[must_use]
     pub fn derived_sar(&self) -> Option<(u32, u32)> {
         let raw = if self.aspect_ratio_idc == 255 {
@@ -251,9 +217,6 @@ impl AspectRatioInfo {
     }
 }
 
-/// Reduces a sample aspect ratio to lowest terms for "same information" comparison
-/// (AV2 § 5.15). A zero in either dimension means the SAR is unspecified, mapped to
-/// the canonical `(0, 0)`.
 fn normalize_sample_aspect_ratio(width: u32, height: u32) -> (u32, u32) {
     if width == 0 || height == 0 {
         return (0, 0);
@@ -306,10 +269,6 @@ impl ContentInterpretation {
     }
 
     /// Returns whether two declarations contain different known information.
-    ///
-    /// The comparison uses the derived color and aspect ratio values (AV2
-    /// § 6.14). Reserved bits and an undecidable aspect ratio do not establish
-    /// differences.
     #[must_use]
     pub fn information_differs(&self, other: &Self) -> bool {
         self.scan_type_idc != other.scan_type_idc
@@ -322,20 +281,14 @@ impl ContentInterpretation {
             )
     }
 
-    /// Returns the derived color information, resolving an absent color description
-    /// to its § 5.15 default (`*_UNSPECIFIED`, full range 0). Suitable for § 6.14
-    /// "same information" comparisons across OBUs regardless of how (or whether) the
-    /// color description is signalled.
+    /// Returns the derived color information, resolving an absent color description to its § 5.15 default (`*_UNSPECIFIED`, full range 0). Suitable for § 6.14 "same information" comparisons across OBUs regardless of how (or whether) the color description is signalled.
     #[must_use]
     pub fn derived_color(&self) -> DerivedColorInfo {
         self.color_description
             .map_or(DerivedColorInfo::UNSPECIFIED, |c| c.derived())
     }
 
-    /// Returns the derived sample aspect ratio (normalized, see
-    /// [`AspectRatioInfo::derived_sar`]), resolving an absent aspect ratio to the
-    /// unspecified `(0, 0)`. Returns `None` only for a reserved `ci_aspect_ratio_idc`
-    /// (`17..=254`), which is itself a § 6.14 conformance violation flagged elsewhere.
+    /// Returns the derived sample aspect ratio (normalized, see [`AspectRatioInfo::derived_sar`]), resolving an absent aspect ratio to the unspecified `(0, 0)`. Returns `None` only for a reserved `ci_aspect_ratio_idc` (`17..=254`), which is itself a § 6.14 conformance violation flagged elsewhere.
     #[must_use]
     pub fn derived_sample_aspect_ratio(&self) -> Option<(u32, u32)> {
         self.aspect_ratio.map_or(Some((0, 0)), |a| a.derived_sar())
@@ -344,16 +297,8 @@ impl ContentInterpretation {
 
 /// Parses `content_interpretation_obu()` (AV2 v1.0.0 § 5.15).
 ///
-/// The full syntax is read, including the optional color-description,
-/// chroma-sample-position, aspect-ratio, and timing branches. The parser never
-/// skips payload bits.
-///
 /// # Errors
-/// Returns descriptor errors (`rg`/`uvlc`), the local timing-range
-/// [`Error::InvalidSequenceHeader`](crate::error::Error::InvalidSequenceHeader)
-/// violations from `parse_timing_info()`, or
-/// [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends
-/// mid-field.
+/// Returns descriptor errors (`rg`/`uvlc`), the local timing-range [`Error::InvalidSequenceHeader`](crate::error::Error::InvalidSequenceHeader) violations from `parse_timing_info()`, or [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends mid-field.
 pub fn parse_content_interpretation(reader: &mut BitReader<'_>) -> Result<ContentInterpretation> {
     let mut noop = NoopObserver;
     let mut sr = SyntaxReader::new(reader, &mut noop);
@@ -364,8 +309,7 @@ pub fn parse_content_interpretation(reader: &mut BitReader<'_>) -> Result<Conten
 /// syntax fields and bit spans to `observer`.
 ///
 /// # Errors
-/// Returns descriptor errors, [`Error::InvalidSequenceHeader`](crate::error::Error::InvalidSequenceHeader),
-/// or [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof).
+/// Returns descriptor errors, [`Error::InvalidSequenceHeader`](crate::error::Error::InvalidSequenceHeader), or [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof).
 pub fn parse_content_interpretation_observed(
     reader: &mut BitReader<'_>,
     observer: &mut dyn SyntaxObserver,

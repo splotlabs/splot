@@ -47,9 +47,7 @@ pub enum WriteError {
         width_bits: u32,
     },
 
-    /// A value lies outside the range the descriptor can encode (`su(n)` signed
-    /// range, `ns(n)` `0..n`, `uvlc`/`svlc` conformance bound, or `rg(n)` whose
-    /// unary prefix would not terminate within 32 bits).
+    /// A value lies outside the range the descriptor can encode (`su(n)` signed range, `ns(n)` `0..n`, `uvlc`/`svlc` conformance bound, or `rg(n)` whose unary prefix would not terminate within 32 bits).
     #[error("the {descriptor} descriptor cannot encode value {value}")]
     ValueOutOfRange {
         /// The AV2 descriptor name (`"su"`, `"ns"`, `"uvlc"`, `"svlc"`, `"rg"`).
@@ -59,16 +57,11 @@ pub enum WriteError {
         value: i64,
     },
 
-    /// `trailing_bits(0)` was requested. The parser rejects an empty trailing-bits
-    /// field (AV2 v1.0.0 § 5.2.3,
-    /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-2-3`, always writes at least
-    /// the `trailing_one_bit`), so the writer never produces one.
+    /// `trailing_bits(0)` was requested. The parser rejects an empty trailing-bits field (AV2 v1.0.0 § 5.2.3, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-2-3`, always writes at least the `trailing_one_bit`), so the writer never produces one.
     #[error("trailing_bits requires at least one bit")]
     EmptyTrailingBits,
 
-    /// An [`ObuHeader`](crate::obu::ObuHeader)'s `has_header_extension` flag
-    /// disagrees with its `header_size_bytes` (the flag is `true` iff the header is
-    /// two bytes). Such a header could never have been produced by the parser.
+    /// An [`ObuHeader`](crate::obu::ObuHeader)'s `has_header_extension` flag disagrees with its `header_size_bytes` (the flag is `true` iff the header is two bytes). Such a header could never have been produced by the parser.
     #[error(
         "OBU header extension flag ({flag}) is inconsistent with header_size_bytes ({size_bytes})"
     )]
@@ -79,11 +72,7 @@ pub enum WriteError {
         size_bytes: u8,
     },
 
-    /// A no-extension [`ObuHeader`](crate::obu::ObuHeader) carries layer ids that the
-    /// AV2 v1.0.0 § 5.2.2 (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-2-2`)
-    /// parser could never infer (it derives `obu_mlayer_id = 0` and `obu_xlayer_id`
-    /// to `GLOBAL_XLAYER_ID` for the global-scope types or `0` otherwise). Such ids are unrepresentable without the extension byte, so the
-    /// writer rejects them rather than silently dropping them.
+    /// A no-extension [`ObuHeader`](crate::obu::ObuHeader) carries layer ids that the AV2 v1.0.0 § 5.2.2 (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-2-2`) parser could never infer (it derives `obu_mlayer_id = 0` and `obu_xlayer_id` to `GLOBAL_XLAYER_ID` for the global-scope types or `0` otherwise). Such ids are unrepresentable without the extension byte, so the writer rejects them rather than silently dropping them.
     #[error(
         "no-extension OBU header has non-inferable layer ids (mlayer {embedded}, xlayer {extended})"
     )]
@@ -94,25 +83,18 @@ pub enum WriteError {
         extended: u8,
     },
 
-    /// An Annex B OBU's total byte count (`header_size_bytes + payload.len()`)
-    /// exceeds the LEB128 `u32` size domain (AV2 v1.0.0 § 4.11.6,
-    /// `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-6`).
+    /// An Annex B OBU's total byte count (`header_size_bytes + payload.len()`) exceeds the LEB128 `u32` size domain (AV2 v1.0.0 § 4.11.6, `docs/spec/av2/1.0.0/04-conventions.md#s-4-11-6`).
     #[error("OBU size {total} exceeds the u32 leb128 domain")]
     ObuTooLarge {
         /// The computed total byte count that does not fit in a `u32`.
         total: u64,
     },
 
-    /// A byte-granular framer (e.g. `write_annexb_obu`) was given a writer that is
-    /// not on a byte boundary; the bytes it emits would be mis-positioned. The error
-    /// is returned before any byte is written.
+    /// A byte-granular framer (e.g. `write_annexb_obu`) was given a writer that is not on a byte boundary; the bytes it emits would be mis-positioned. The error is returned before any byte is written.
     #[error("writer is not byte-aligned")]
     WriterNotByteAligned,
 
-    /// An [`ObuHeader`](crate::obu::ObuHeader)'s `obu_type` is a non-canonical
-    /// `ObuType::Reserved(raw)` whose raw value the § 5.2.2 parser maps to a
-    /// different variant on reparse (e.g. `Reserved(1)` reparses as a named type), so
-    /// writing it would break `read(write(x)) == x`. Rejected before any byte.
+    /// An [`ObuHeader`](crate::obu::ObuHeader)'s `obu_type` is a non-canonical `ObuType::Reserved(raw)` whose raw value the § 5.2.2 parser maps to a different variant on reparse (e.g. `Reserved(1)` reparses as a named type), so writing it would break `read(write(x)) == x`. Rejected before any byte.
     #[error("non-canonical obu_type with raw value {raw}")]
     NonCanonicalObuType {
         /// The header's `obu_type.raw()`.
@@ -127,14 +109,7 @@ pub enum WriteError {
         what: &'static str,
     },
 
-    /// A [`SequenceHeader`](crate::headers::sequence::SequenceHeader) the AV2 v1.0.0
-    /// § 5.4.2 (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-2`) parser could not
-    /// fully parse: `seq_tile_info_present_flag == 1` while `seq_level_idx` is a reserved
-    /// (non-conformant) level with no defined `tile_params()` (§ 5.18.7.3) bit layout, so
-    /// the parser left a bounded residual (`SequenceHeader::unimplemented_at` /
-    /// `SequenceTileConfig::unimplemented_at`) and never modeled the tile bits or any
-    /// payload after them. The un-modeled tail cannot be re-emitted, so the writer rejects
-    /// the whole header before writing any bit rather than producing a truncated stream.
+    /// A [`SequenceHeader`](crate::headers::sequence::SequenceHeader) the AV2 v1.0.0 § 5.4.2 (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-2`) parser could not fully parse: `seq_tile_info_present_flag == 1` while `seq_level_idx` is a reserved (non-conformant) level with no defined `tile_params()` (§ 5.18.7.3) bit layout, so the parser left a bounded residual (`SequenceHeader::unimplemented_at` / `SequenceTileConfig::unimplemented_at`) and never modeled the tile bits or any payload after them. The un-modeled tail cannot be re-emitted, so the writer rejects the whole header before writing any bit rather than producing a truncated stream.
     #[error("sequence header is not fully parsed (stopped at {feature})")]
     UnwritableSequenceHeader {
         /// The owning Feature ID at which the parser stopped (e.g.
@@ -151,9 +126,6 @@ pub enum WriteError {
     },
 
     /// A tile-group structure or payload cannot be reproduced (§ 5.19 / § 5.20.1).
-    /// Inverted or out-of-range tile ranges are also rejected under § 6.18, even
-    /// when the parser preserves them.
-    /// See `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-19`, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-20-1`.
     #[error(
         "non-canonical {what}: tile-group value cannot be reproduced by the §5.19/§5.20.1 parser"
     )]
@@ -201,8 +173,6 @@ pub enum WriteError {
     },
 
     /// A multi-frame-header value disagrees with its derived fields (§ 5.7).
-    /// Out-of-conformance IDs preserved by the parser are reproduced verbatim.
-    /// See `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-7`.
     #[error(
         "non-canonical {what}: multi-frame-header value cannot be reproduced by the §5.7 parser"
     )]
@@ -212,8 +182,6 @@ pub enum WriteError {
     },
 
     /// A content-interpretation value disagrees with its derived fields (§ 5.15).
-    /// Reserved values preserved by the parser are reproduced verbatim.
-    /// See `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-15`.
     #[error(
         "non-canonical {what}: content-interpretation value cannot be reproduced by the §5.15 parser"
     )]
@@ -223,8 +191,6 @@ pub enum WriteError {
     },
 
     /// An atlas-segment value disagrees with its mode, counts or presence flags (§ 5.9).
-    /// Descriptive segment IDs preserved by the parser are reproduced verbatim.
-    /// See `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-9`.
     #[error("non-canonical {what}: atlas-segment value cannot be reproduced by the §5.9 parser")]
     NonCanonicalAtlasSegment {
         /// Stable label for the offending field.
@@ -232,8 +198,6 @@ pub enum WriteError {
     },
 
     /// A layer-configuration-record value disagrees with its scope, maps, sizes or presence flags (§ 5.8).
-    /// Reserved fields and IDs are reproduced within their descriptor domains.
-    /// See `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-8`.
     #[error(
         "non-canonical {what}: layer-config-record value cannot be reproduced by the §5.8 parser"
     )]
@@ -243,9 +207,6 @@ pub enum WriteError {
     },
 
     /// A film-grain value cannot be reproduced (§ 5.14 / § 5.18.10.2).
-    /// Widths absent from the model are canonicalized; semantic equality does not
-    /// imply byte equality.
-    /// See `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-14`, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-10-2`.
     #[error("non-canonical {what}: film-grain value cannot be reproduced by the §5.14 parser")]
     NonCanonicalFilmGrain {
         /// Stable label for the offending field.
@@ -253,9 +214,6 @@ pub enum WriteError {
     },
 
     /// A quantizer-matrix value cannot be reproduced (§ 5.13 / § 5.4.11).
-    /// Coefficients are emitted without optional wire compression; semantic
-    /// equality does not imply byte equality.
-    /// See `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-13`, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-11`.
     #[error(
         "non-canonical {what}: quantizer-matrix value cannot be reproduced by the §5.13 parser"
     )]
@@ -304,12 +262,7 @@ pub enum WriteError {
         limit: usize,
     },
 
-    /// An [`ObuHeader`](crate::obu::ObuHeader)'s `obu_type` does not select the
-    /// [`ParsedObu`](crate::obu::ParsedObu) payload variant it was paired with in the complete-OBU
-    /// writer (e.g. a `SequenceHeader` header with a `Padding` payload). The § 5.2.1 OBU dispatch
-    /// routes a single `obu_type` to exactly one payload syntax, so such a pair could never have come
-    /// from parsing one OBU; writing it would reparse as the header's type and break
-    /// `read(write(x)) == x`. Rejected before any bit is written.
+    /// An [`ObuHeader`](crate::obu::ObuHeader)'s `obu_type` does not select the [`ParsedObu`](crate::obu::ParsedObu) payload variant it was paired with in the complete-OBU writer (e.g. a `SequenceHeader` header with a `Padding` payload). The § 5.2.1 OBU dispatch routes a single `obu_type` to exactly one payload syntax, so such a pair could never have come from parsing one OBU; writing it would reparse as the header's type and break `read(write(x)) == x`. Rejected before any bit is written.
     #[error("OBU header type does not select the {payload} payload")]
     ObuTypePayloadMismatch {
         /// The mispaired payload's syntax name ([`ParsedObu::syntax_name`](crate::obu::ParsedObu::syntax_name)).

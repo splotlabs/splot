@@ -51,9 +51,6 @@ pub const fn mi_width_log2(sb_size: SuperblockSize) -> u32 {
     }
 }
 
-/// `Tile_Width_Scaling_Factor[2][31]` (AV2 v1.0.0 § A): indexed by `seq_tier`
-/// (Main = 0, High = 1) and `seq_level_idx` (0..=30). Reserved level indices (22..=30)
-/// are `0` and are treated as "no defined scaling".
 const TILE_WIDTH_SCALING_FACTOR: [[u32; 31]; 2] = [
     [
         4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -95,10 +92,6 @@ pub(crate) fn tile_scaling_factors(tier: Tier, level_idx: u8) -> Option<(u32, u3
 
 /// `tile_log2(blkSize, target)` (AV2 v1.0.0 § 5.18.7.7): the smallest `k` such that
 /// `blkSize << k >= target`.
-///
-/// `k` is capped at 32 so a degenerate `blkSize == 0` (which the spec loop would
-/// never terminate on) returns a bounded value instead of looping forever; real
-/// call sites always pass `blkSize >= 1`.
 #[must_use]
 pub fn tile_log2(blk_size: u32, target: u32) -> u8 {
     let mut k = 0u32;
@@ -120,13 +113,7 @@ pub struct TileSpacing {
     pub count: u32,
 }
 
-/// `uniform_spacing(tileLog2, mis, sbSize)` (AV2 v1.0.0 § 5.18.7.5): distributes `mis`
-/// mode-info units across `1 << tileLog2` roughly-equal tiles and returns their
-/// superblock start positions and count.
-///
-/// AV2 syntax always passes a `mis` bounded by the sequence-header frame-dimension
-/// limit (≤ ~131072 for the widest legal frame), but the rounding-up arithmetic uses
-/// `saturating_add` so the function stays panic-free for an arbitrary `u32`.
+/// `uniform_spacing(tileLog2, mis, sbSize)` (AV2 v1.0.0 § 5.18.7.5): distributes `mis` mode-info units across `1 << tileLog2` roughly-equal tiles and returns their superblock start positions and count.
 #[must_use]
 pub fn uniform_spacing(tile_log2: u8, mis: u32, sb_size: SuperblockSize) -> TileSpacing {
     let sb4x4 = num_4x4_blocks_wide(sb_size);
@@ -179,12 +166,6 @@ pub struct TileParamsInput {
 }
 
 /// Parsed `tile_params()` result (AV2 v1.0.0 § 5.18.7.3).
-///
-/// Holds the derived tile counts and log2 sizes, the superblock grid dimensions, the
-/// uniform-spacing flag, and whether the column/row tile starts covered the frame
-/// exactly (`covers_cols` / `covers_rows`). For any decodable stream the `ns()`-bounded
-/// non-uniform loops make coverage exact, so the coverage flags are a defensive,
-/// never-false-positive cross-check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TileParams {
     /// `TileCols`.
@@ -201,20 +182,13 @@ pub struct TileParams {
     pub sb_rows: u32,
     /// `uniform_tile_spacing_flag`.
     pub uniform_spacing: bool,
-    /// Whether the tile column starts summed to exactly `sbCols` (always `true` for a
-    /// uniform layout; the non-uniform `ns()` bound also guarantees it for decodable
-    /// streams).
+    /// Whether the tile column starts summed to exactly `sbCols` (always `true` for a uniform layout; the non-uniform `ns()` bound also guarantees it for decodable streams).
     pub covers_cols: bool,
     /// Whether the tile row starts summed to exactly `sbRows`.
     pub covers_rows: bool,
 }
 
 /// A list with a fixed ceiling, held inline instead of on the heap.
-///
-/// AV2 bounds several per-frame lists -- tile starts, loop-restoration planes,
-/// a Wiener filter bank's classes -- so they fit in the header they belong to
-/// rather than in a vector allocated for every frame. Dereferences to `[T]`,
-/// which leaves readers using it exactly as the slice it replaces.
 #[derive(Clone, Copy, Debug, Eq)]
 pub struct InlineVec<T, const N: usize> {
     values: [T; N],
@@ -227,6 +201,15 @@ impl<T: Default, const N: usize> Default for InlineVec<T, N> {
             values: core::array::from_fn(|_| T::default()),
             len: 0,
         }
+    }
+}
+
+impl<T: serde::Serialize, const N: usize> serde::Serialize for InlineVec<T, N> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> core::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(&self.values[..self.len])
     }
 }
 
@@ -262,9 +245,6 @@ impl<T, const N: usize> InlineVec<T, N> {
     }
 
     /// Appends every item that fits, dropping any beyond the capacity.
-    ///
-    /// For lists a bound already covers, where a caller that has checked the
-    /// bound would only restate it at every element.
     pub fn extend_within(&mut self, items: impl IntoIterator<Item = T>) {
         for item in items {
             if self.push(item).is_none() {
@@ -342,10 +322,7 @@ pub type TileStarts = InlineVec<u32, MAX_TILE_STARTS>;
 /// Entries a [`TileStarts`] holds.
 pub const MAX_TILE_STARTS: usize = MAX_TILE_COLS as usize + 1;
 
-/// Full `tile_params()` result (AV2 v1.0.0 § 5.18.7.3): the [`TileParams`] summary
-/// plus the superblock start arrays and the returned `sbShift`, which the
-/// frame-level `tile_info()` (§ 5.18.7.2) needs to derive `MiColStarts` /
-/// `MiRowStarts` (`MiColStarts[i] = sbColStarts[i] << sbShift2`).
+/// Full `tile_params()` result (AV2 v1.0.0 § 5.18.7.3): the [`TileParams`] summary plus the superblock start arrays and the returned `sbShift`, which the frame-level `tile_info()` (§ 5.18.7.2) needs to derive `MiColStarts` / `MiRowStarts` (`MiColStarts[i] = sbColStarts[i] << sbShift2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TileLayout {
     /// The derived tile counts, log2 sizes, grid dimensions, and coverage flags.
@@ -354,23 +331,14 @@ pub struct TileLayout {
     pub sb_col_starts: TileStarts,
     /// `sbRowStarts[0..TileRows]`.
     pub sb_row_starts: TileStarts,
-    /// The returned `sbShift` (`Mi_Width_Log2[uniformSbSize]` for a uniform layout —
-    /// reassigned inside the uniform branch — else `Mi_Width_Log2[sbSize]`), the
-    /// `sbShift2` of the § 5.18.7.2 caller.
+    /// The returned `sbShift` (`Mi_Width_Log2[uniformSbSize]` for a uniform layout — reassigned inside the uniform branch — else `Mi_Width_Log2[sbSize]`), the `sbShift2` of the § 5.18.7.2 caller.
     pub sb_shift2: u32,
 }
 
-/// Parses `tile_params(frameWidth, frameHeight, uniformSbSize, sbSize, isBridge)`
-/// (AV2 v1.0.0 § 5.18.7.3), keeping the superblock start arrays and the returned
-/// `sbShift` for the § 5.18.7.2 `MiColStarts` / `MiRowStarts` derivation.
+/// Parses `tile_params(frameWidth, frameHeight, uniformSbSize, sbSize, isBridge)` (AV2 v1.0.0 § 5.18.7.3), keeping the superblock start arrays and the returned `sbShift` for the § 5.18.7.2 `MiColStarts` / `MiRowStarts` derivation.
 ///
 /// # Errors
-/// Returns [`Error::Unimplemented`] when `seq_level_idx` is a reserved level index
-/// (no defined scaling factor, so the bit layout is undefined — a non-conformant
-/// stream), or [`Error::InvalidTileParams`] when a non-uniform layout exceeds the
-/// § 6.17.7.2 tile-count limits. Returns descriptor errors or
-/// [`Error::UnexpectedEof`] if the payload ends
-/// mid-field.
+/// Returns [`Error::Unimplemented`] when `seq_level_idx` is a reserved level index (no defined scaling factor, so the bit layout is undefined — a non-conformant stream), or [`Error::InvalidTileParams`] when a non-uniform layout exceeds the § 6.17.7.2 tile-count limits. Returns descriptor errors or [`Error::UnexpectedEof`] if the payload ends mid-field.
 pub fn parse_tile_layout(reader: &mut BitReader<'_>, input: TileParamsInput) -> Result<TileLayout> {
     let mut noop = NoopObserver;
     let mut sr = SyntaxReader::new(reader, &mut noop);
@@ -564,10 +532,7 @@ pub(crate) fn parse_tile_layout_with_reader<O: SyntaxObserver>(
     })
 }
 
-/// Inputs to [`reuse_tile_params`] (AV2 v1.0.0 § 5.18.7.4): the stored sequence tile
-/// layout (`SeqSbRowStarts`, `SeqTileRows`, `SeqTileRowsLog2`, `SeqSbColStarts`,
-/// `SeqTileCols`, `SeqTileColsLog2` from § 5.18.7.2's call site), the superblock
-/// sizes, and the frame `MiCols` / `MiRows` the spec function reads as globals.
+/// Inputs to [`reuse_tile_params`] (AV2 v1.0.0 § 5.18.7.4): the stored sequence tile layout (`SeqSbRowStarts`, `SeqTileRows`, `SeqTileRowsLog2`, `SeqSbColStarts`, `SeqTileCols`, `SeqTileColsLog2` from § 5.18.7.2's call site), the superblock sizes, and the frame `MiCols` / `MiRows` the spec function reads as globals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReuseTileParamsInput<'a> {
     /// `uniformSpacing` (`SeqUniformTileSpacingFlag` at the § 5.18.7.2 call site).
@@ -594,9 +559,7 @@ pub struct ReuseTileParamsInput<'a> {
     pub mi_rows: u32,
 }
 
-/// Result of [`reuse_tile_params`] (AV2 v1.0.0 § 5.18.7.4), mirroring the spec's
-/// `(sbRowStarts, tileRows, tileRowsLog2, sbColStarts, tileCols, tileColsLog2,
-/// sbShift)` return tuple.
+/// Result of [`reuse_tile_params`] (AV2 v1.0.0 § 5.18.7.4), mirroring the spec's `(sbRowStarts, tileRows, tileRowsLog2, sbColStarts, tileCols, tileColsLog2, sbShift)` return tuple.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReuseTileParams {
     /// `sbRowStarts[0..tileRows]`.
@@ -616,13 +579,7 @@ pub struct ReuseTileParams {
     pub sb_shift2: u32,
 }
 
-/// `reuse_tile_params(uniformSpacing, sbRowStarts, tileRows, tileRowsLog2,
-/// sbColStarts, tileCols, tileColsLog2, seqSbSize, sbSize)` (AV2 v1.0.0
-/// § 5.18.7.4): re-derives the frame tile layout from the stored sequence layout.
-///
-/// The uniform branch recomputes the start arrays via `uniform_spacing()`
-/// (§ 5.18.7.5) at the frame `MiCols` / `MiRows`; the non-uniform branch passes the
-/// stored start arrays and tile counts through. No bits are read.
+/// `reuse_tile_params(uniformSpacing, sbRowStarts, tileRows, tileRowsLog2, sbColStarts, tileCols, tileColsLog2, seqSbSize, sbSize)` (AV2 v1.0.0 § 5.18.7.4): re-derives the frame tile layout from the stored sequence layout.
 #[must_use]
 pub fn reuse_tile_params(input: ReuseTileParamsInput<'_>) -> ReuseTileParams {
     if input.uniform_spacing {
@@ -1021,9 +978,6 @@ mod proptests {
     }
 
     proptest! {
-        /// `tile_params()` must never panic on arbitrary input or parameters across
-        /// the AV2-legal frame-size domain. The grid arithmetic at the `u32` extreme
-        /// is covered deterministically by `extreme_frame_dimensions_do_not_panic`.
         #[test]
         fn parse_tile_params_never_panics(
             data in proptest::collection::vec(any::<u8>(), 0..64),
@@ -1046,11 +1000,6 @@ mod proptests {
             });
         }
 
-        /// `tile_log2()` must never panic for any input (it caps its shift amount).
-        /// `uniform_spacing()` must not panic for `mis` across the full `u32` range
-        /// (its rounding-up arithmetic saturates). `tile_log2` for `uniform_spacing` is
-        /// bounded here only to keep the produced start vector small — a large
-        /// `tile_log2` is a misuse outside the AV2 domain.
         #[test]
         fn tile_helpers_never_panic(
             blk in any::<u32>(),

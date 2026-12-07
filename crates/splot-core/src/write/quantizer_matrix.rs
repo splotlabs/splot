@@ -18,10 +18,7 @@ const INITIAL_QM_QUANT: i32 = 32;
 const QUANT_MODULUS: i32 = 256;
 const QUANT_DELTA_MAX: i32 = 127;
 
-/// Writes a `quantizer_matrix_obu()` body (AV2 v1.0.0 § 5.13), the inverse of
-/// [`crate::headers::quantizer_matrix::parse_quantizer_matrix`], canonicalizing to the long form
-/// (see the module docs). The OBU header and the non-extensible OBU tail are the dispatch's job
-/// ([`crate::write::write_complete_obu`]); this writes the typed body only.
+/// Writes a `quantizer_matrix_obu()` body (AV2 v1.0.0 § 5.13), the inverse of [`crate::headers::quantizer_matrix::parse_quantizer_matrix`], canonicalizing to the long form (see the module docs). The OBU header and the non-extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -29,9 +26,7 @@ pub fn write_quantizer_matrix(writer: &mut BitWriter, qm: &QuantizerMatrixObu) -
     write_quantizer_matrix_with(writer, qm, false)
 }
 
-/// Writes a `quantizer_matrix_obu()` body (AV2 v1.0.0 § 5.13 / § 5.4.11) using
-/// the § 5.4.11 `qm_copy_from_previous_plane`, `qm_8x8_is_symmetric`, and
-/// `qm_4x8_is_transpose_of_8x4` flags whenever the plane values allow them.
+/// Writes a `quantizer_matrix_obu()` body (AV2 v1.0.0 § 5.13 / § 5.4.11) using the § 5.4.11 `qm_copy_from_previous_plane`, `qm_8x8_is_symmetric`, and `qm_4x8_is_transpose_of_8x4` flags whenever the plane values allow them.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.

@@ -131,7 +131,7 @@ fn inter_headers_parse_with_the_reference_state() {
                 SuperblockSize::Block256x256,
             ] {
                 let seq = sequence(width, height, bit_depth, sb);
-                let view = CoreSeqView::from_sequence(&seq).unwrap();
+                let view = seq.clone();
                 let slots = Slots::after_key(width, height, 4);
                 for (show_frame, filters, compound, high_precision_mv, primary_slot) in [
                     (true, FrameFilterParams::default(), false, false, None),
@@ -235,7 +235,7 @@ fn inter_headers_parse_with_the_reference_state() {
 #[test]
 fn order_hints_unwrap_against_the_reference_slots() {
     let seq = sequence(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let slots = Slots::after_key(64, 64, 300);
     let params = InterFrameParams {
         base_q_idx: 90,
@@ -299,7 +299,7 @@ fn reference_frame_mvs_parse_over_one_and_two_references() {
             },
         };
         let seq = build_encoder_sequence_header(&stream).unwrap();
-        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        let view = seq.clone();
         for refs in [1, 2] {
             let mut slots = Slots::after_key(64, 64, 4);
             slots.valid[1] = refs == 2;
@@ -328,7 +328,7 @@ fn reference_frame_mvs_parse_over_one_and_two_references() {
         }
         stream.tools.ref_frame_mvs = false;
         let seq = build_encoder_sequence_header(&stream).unwrap();
-        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        let view = seq.clone();
         let params = InterFrameParams {
             base_q_idx: 90,
             order_hint: 5,
@@ -344,7 +344,7 @@ fn reference_frame_mvs_parse_over_one_and_two_references() {
 #[test]
 fn inter_obu_carries_the_recorded_header_and_tile() {
     let seq = sequence(130, 66, BitDepthIdc::Ten, SuperblockSize::Block64x64);
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let slots = Slots::after_key(130, 66, 0);
     let header = build_inter_frame_header(
         &view,
@@ -423,7 +423,7 @@ fn tile_group_ranges_split_the_tiles_evenly() {
 #[test]
 fn show_existing_frame_obu_parses_complete() {
     let seq = sequence(17, 9, BitDepthIdc::Eight, SuperblockSize::Block64x64);
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let obu =
         encode_show_existing_frame_obu(&view, 5, None, None, (false, false, TemporalLayerId::BASE))
             .unwrap();
@@ -482,7 +482,7 @@ fn multi_frame_header_obu_and_references_parse_back() {
             .is_err()
     );
     let seq = sequence(17, 9, BitDepthIdc::Eight, SuperblockSize::Block64x64);
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     for multi_frame_header in [false, true] {
         let tx = KeyFrameTxParams {
             multi_frame_header,
@@ -522,7 +522,7 @@ fn multi_frame_header_obu_and_references_parse_back() {
 #[test]
 fn show_existing_frame_obu_codes_an_explicit_order_hint() {
     let seq = sequence(17, 9, BitDepthIdc::Eight, SuperblockSize::Block64x64);
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let slots = Slots::after_key(17, 9, 7);
     let input = FrameHeaderParseInput {
         obu_type: ObuType::RegularSef,
@@ -572,7 +572,7 @@ fn film_grain_headers_code_the_seed_and_the_model() {
         },
     };
     let seq = build_encoder_sequence_header(&params).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     assert_eq!(view.film_grain_params_present, Some(true));
     let tx = KeyFrameTxParams {
         film_grain: Some(FrameFilmGrain::new(0, 0xa5c3)),
@@ -602,8 +602,7 @@ fn film_grain_headers_code_the_seed_and_the_model() {
     .unwrap();
     assert!(parse_annex_b_obus_partial(&sef).error.is_none());
     params.tools.film_grain = false;
-    let plain =
-        CoreSeqView::from_sequence(&build_encoder_sequence_header(&params).unwrap()).unwrap();
+    let plain = build_encoder_sequence_header(&params.clone()).unwrap();
     assert!(
         encode_show_existing_frame_obu(
             &plain,
@@ -885,7 +884,7 @@ fn metadata_obus_parse_back() {
 #[test]
 fn rejects_out_of_range_inter_inputs() {
     let seq = sequence(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let slots = Slots::after_key(64, 64, 0);
     let params = InterFrameParams {
         base_q_idx: 0,
@@ -973,7 +972,7 @@ fn tip_output_header_parses_complete_and_needs_tip_output() {
         ..InterFrameParams::default()
     };
     let seq = build_encoder_sequence_header(&stream).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let header = build_tip_output_frame_header(&view, &slots.view(), &params, &[0, 1]).unwrap();
     assert_eq!(header.core.obu_type, ObuType::RegularTip);
     let inter = header.core.inter.as_ref().unwrap();
@@ -1006,8 +1005,7 @@ fn tip_output_header_parses_complete_and_needs_tip_output() {
     };
     assert!(build_tip_output_frame_header(&view, &slots.view(), &seeded, &[0, 1]).is_err());
     stream.tools.film_grain = true;
-    let grain_view =
-        CoreSeqView::from_sequence(&build_encoder_sequence_header(&stream).unwrap()).unwrap();
+    let grain_view = build_encoder_sequence_header(&stream.clone()).unwrap();
     for (params, expected) in [
         (seeded, (true, Some(5), Some(0x5a3c))),
         (params, (false, None, None)),
@@ -1023,7 +1021,7 @@ fn tip_output_header_parses_complete_and_needs_tip_output() {
     stream.tools.film_grain = false;
     stream.tools.tip_output = false;
     let seq = build_encoder_sequence_header(&stream).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     assert!(build_tip_output_frame_header(&view, &slots.view(), &params, &[0, 1]).is_err());
 }
 
@@ -1072,7 +1070,7 @@ fn tip_output_options_round_trip() {
     ];
     for explicit_qp in [false, true] {
         let seq = build_encoder_sequence_header(&stream(explicit_qp)).unwrap();
-        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        let view = seq.clone();
         for (mv, (filter, parsed), deblocking) in [
             (TipGlobalMv::new(3, -2), filters[0], false),
             (TipGlobalMv::new(0, 15), filters[1], true),
@@ -1116,7 +1114,7 @@ fn tip_output_options_round_trip() {
         }
     }
     let seq = build_encoder_sequence_header(&stream(false)).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     for bad in [
         InterFrameParams {
             tip_global_mv: TipGlobalMv::new(16, 0),
@@ -1136,7 +1134,7 @@ fn tip_output_options_round_trip() {
     let mut plain = stream(false);
     plain.tools.df_sub_pu = false;
     let seq = build_encoder_sequence_header(&plain).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let deblocked = InterFrameParams {
         tip_deblocking: true,
         ..base
@@ -1166,7 +1164,7 @@ fn opfl_refine_type_parses_with_and_without_tip() {
         assert!(
             inter.enable_refinemv && inter.enable_opfl_refine == 3 && !inter.enable_tip_refinemv
         );
-        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        let view = seq.clone();
         let mut slots = Slots::after_key(64, 64, 4);
         slots.valid[1] = true;
         slots.hints[1] = 8;
@@ -1220,7 +1218,7 @@ fn tip_weight_follows_tip_refinement() {
             seq.inter.as_ref().unwrap().enable_tip_refinemv,
             tip_refinemv
         );
-        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        let view = seq.clone();
         let mut slots = Slots::after_key(64, 64, 4);
         slots.valid[1] = true;
         slots.hints[1] = 8;
@@ -1277,7 +1275,7 @@ fn warp_frames_code_their_motion_modes_and_allow_warpmv_mode() {
         },
     };
     let seq = build_encoder_sequence_header(&stream).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let slots = Slots::after_key(64, 64, 4);
     for warp in [false, true] {
         let params = InterFrameParams {
@@ -1297,13 +1295,7 @@ fn warp_frames_code_their_motion_modes_and_allow_warpmv_mode() {
         assert_eq!(modes, Some([false, false, warp, warp, warp]));
         assert_eq!(header.core.inter_tail.unwrap().allow_warpmv_mode, warp);
     }
-    let plain = CoreSeqView::from_sequence(&sequence(
-        64,
-        64,
-        BitDepthIdc::Eight,
-        SuperblockSize::Block64x64,
-    ))
-    .unwrap();
+    let plain = sequence(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
     let params = InterFrameParams {
         base_q_idx: 90,
         order_hint: 5,
@@ -1328,7 +1320,7 @@ fn global_motion_models_round_trip_through_the_parser() {
         },
     };
     let seq = build_encoder_sequence_header(&stream).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let mut slots = Slots::after_key(64, 64, 4);
     slots.valid[1] = true;
     slots.hints[1] = 8;
@@ -1426,7 +1418,7 @@ fn global_motion_models_round_trip_through_the_parser() {
 #[test]
 fn cdf_controls_parse_back_and_cut_headers_fail() {
     let seq = sequence(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let slots = Slots::after_key(64, 64, 0);
     let params = InterFrameParams {
         base_q_idx: 90,
@@ -1534,7 +1526,7 @@ fn inter_frames_code_allow_intrabc_with_the_implied_local_area() {
     for drl in [false, true] {
         let mut seq = sequence(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
         seq.inter.as_mut().unwrap().allow_frame_max_bvp_drl_bits = drl;
-        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        let view = seq.clone();
         let slots = Slots::after_key(64, 64, 0);
         let params = InterFrameParams {
             base_q_idx: 90,
@@ -1632,7 +1624,7 @@ fn assert_cut_header_fails(
 fn ccso_reuse_planes_parse_back_and_cut_headers_fail() {
     let sb = SuperblockSize::Block64x64;
     let seq = sequence(64, 64, BitDepthIdc::Eight, sb);
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let slots = Slots::after_key(64, 64, 0);
     let coded = filters(sb);
     let reuse = |ccso_ref_idx| FrameFilterParams {
@@ -1713,7 +1705,7 @@ fn global_motion_predict_codes_their_ref_and_the_same_models() {
         },
     })
     .unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let mut slots = Slots::after_key(64, 64, 4);
     slots.valid[1] = true;
     slots.hints[1] = 8;
@@ -1794,8 +1786,11 @@ fn short_refresh_flags_code_one_slot_or_none() {
         },
     };
     let seqs = [false, true].map(|short| build_encoder_sequence_header(&stream(short)).unwrap());
-    let [long, short] = [0, 1].map(|i| CoreSeqView::from_sequence(&seqs[i]).unwrap());
-    assert!(!long.enable_short_refresh_frame_flags && short.enable_short_refresh_frame_flags);
+    let [long, short] = [0, 1].map(|i| seqs[i].clone());
+    assert!(
+        !long.inter.unwrap().enable_short_refresh_frame_flags
+            && short.inter.unwrap().enable_short_refresh_frame_flags
+    );
     let mut slots = Slots::after_key(64, 64, 4);
     slots.valid[1] = true;
     slots.hints[1] = 8;
@@ -1810,7 +1805,7 @@ fn short_refresh_flags_code_one_slot_or_none() {
         ..InterFrameParams::default()
     };
     for (flags, saved) in [(0, 7), (0b10, 4), (0b1000_0000, 4)] {
-        let bits = |view: &CoreSeqView| {
+        let bits = |view: &SequenceHeader| {
             let header = build_inter_frame_header(view, &slots.view(), &params(flags)).unwrap();
             assert_eq!(header.core.refresh_frame_flags, Some(flags), "{flags:#b}");
             assert_eq!(
@@ -1867,9 +1862,12 @@ fn sequence_tile_info_is_reused_or_coded_per_frame() {
         });
         let seqs = [None, present]
             .map(|seq_tiles| build_encoder_sequence_header(&stream(seq_tiles)).unwrap());
-        let [plain, seq] = [0, 1].map(|i| CoreSeqView::from_sequence(&seqs[i]).unwrap());
-        assert!(seq.tile.seq_tile_info_present_flag && seq.tile.allow_tile_info_change == allow);
-        assert_eq!(seq.tile.seq_tile_params.unwrap().tile_cols, 2);
+        let [plain, seq] = [0, 1].map(|i| seqs[i].clone());
+        assert!(
+            seq.tile.as_ref().unwrap().seq_tile_info_present_flag
+                && seq.tile.as_ref().unwrap().allow_tile_info_change == Some(allow)
+        );
+        assert_eq!(seq.tile.as_ref().unwrap().params.unwrap().tile_cols, 2);
         let slots = Slots::after_key(256, 64, 0);
         let params = |cols_log2| InterFrameParams {
             base_q_idx: 90,
@@ -1880,10 +1878,10 @@ fn sequence_tile_info_is_reused_or_coded_per_frame() {
             tiles: tiles(cols_log2),
             ..InterFrameParams::default()
         };
-        let inter = |view: &CoreSeqView, cols_log2| {
+        let inter = |view: &SequenceHeader, cols_log2| {
             build_inter_frame_header(view, &slots.view(), &params(cols_log2))
         };
-        let key = |view: &CoreSeqView, cols_log2| {
+        let key = |view: &SequenceHeader, cols_log2| {
             crate::headers::build_key_frame_header(
                 view,
                 90,
@@ -1941,7 +1939,7 @@ fn explicit_reference_maps_code_the_first_default_references() {
         },
     };
     let seqs = [false, true].map(|map| build_encoder_sequence_header(&stream(map)).unwrap());
-    let [implicit, explicit] = [0, 1].map(|i| CoreSeqView::from_sequence(&seqs[i]).unwrap());
+    let [implicit, explicit] = [0, 1].map(|i| seqs[i].clone());
     let mut slots = Slots::after_key(64, 64, 4);
     for slot in 1..4 {
         slots.valid[slot] = true;
@@ -1990,7 +1988,7 @@ fn explicit_reference_maps_code_the_first_default_references() {
 fn intra_only_headers_keep_the_other_slots() {
     for sb in [SuperblockSize::Block64x64, SuperblockSize::Block256x256] {
         let seq = sequence(200, 136, BitDepthIdc::Eight, sb);
-        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        let view = seq.clone();
         let slots = Slots::after_key(200, 136, 4);
         for (show_frame, refresh_frame_flags, filters) in [
             (true, 0b10, FrameFilterParams::default()),
@@ -2064,7 +2062,7 @@ fn intra_only_headers_keep_the_other_slots() {
 #[test]
 fn open_loop_key_headers_keep_the_other_slots() {
     let seq = sequence(200, 136, BitDepthIdc::Eight, SuperblockSize::Block64x64);
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let slots = Slots::after_key(200, 136, 4);
     let params = InterFrameParams {
         base_q_idx: 90,
@@ -2186,7 +2184,7 @@ fn hidden_frames_code_implicit_output() {
         [false, true].map(|implicit| build_encoder_sequence_header(&stream(implicit)).unwrap());
     assert!(seqs[0].general.monotonic_output_order_flag);
     assert!(!seqs[1].general.monotonic_output_order_flag);
-    let [monotonic, free] = [0, 1].map(|i| CoreSeqView::from_sequence(&seqs[i]).unwrap());
+    let [monotonic, free] = [0, 1].map(|i| seqs[i].clone());
     let slots = Slots::after_key(64, 64, 0);
     let params = |show_frame, implicit_output, film_grain| InterFrameParams {
         base_q_idx: 90,
@@ -2241,7 +2239,7 @@ fn temporal_layer_headers_read_only_the_slots_of_their_layer() {
         },
     })
     .unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let mut slots = Slots::after_key(64, 64, 0);
     slots.valid[1] = true;
     slots.hints[1] = 255;
@@ -2298,7 +2296,7 @@ fn switch_and_ras_headers_parse_back() {
         },
     };
     let seq = build_encoder_sequence_header(&stream(3)).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let mut slots = Slots::after_key(200, 136, 0);
     for slot in 1..3 {
         slots.valid[slot] = true;
@@ -2424,7 +2422,7 @@ fn switch_and_ras_headers_parse_back() {
     assert!(bad(ras_of(5, 0b1111_1110)));
     assert!(bad(ras_of(7, 0b1111_1110)));
     let no_ids = build_encoder_sequence_header(&stream(0)).unwrap();
-    let no_ids = CoreSeqView::from_sequence(&no_ids).unwrap();
+    let no_ids = no_ids.clone();
     assert!(build_inter_frame_header(&no_ids, &refs, &ras).is_err());
 }
 
@@ -2443,7 +2441,7 @@ fn inter_frame_mlayer_extension_and_dependency_gating() {
         },
     })
     .unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let mut slots = Slots::after_key(64, 64, 0);
     slots.valid[4] = true;
     slots.hints[4] = 0;

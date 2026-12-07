@@ -14,10 +14,7 @@ use crate::syntax::NoopObserver;
 use crate::syntax::{SyntaxObserver, SyntaxReader};
 
 /// A frame's luma dimensions, derived from `frame_size()` (AV2 v1.0.0 § 5.18.4.1).
-///
-/// `width`/`height` are `FrameWidth`/`FrameHeight` (`frame_width_minus_1 + 1` and
-/// `frame_height_minus_1 + 1`), each at least `1`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct FrameSize {
     /// `FrameWidth` in luma samples.
@@ -36,8 +33,6 @@ impl FrameSize {
 
 /// `CeilLog2(x)`: the number of bits needed to code a value in `0..x`
 /// (AV2 v1.0.0 § 4.8, `docs/spec/av2/1.0.0/04-conventions.md#s-4-8`).
-///
-/// Returns `0` for `x < 2`, matching the spec's `CeilLog2(0) == CeilLog2(1) == 0`.
 #[inline]
 #[must_use]
 pub const fn ceil_log2(x: u32) -> u32 {
@@ -55,23 +50,6 @@ pub const fn floor_log2(x: u64) -> u32 {
     if x < 2 { 0 } else { x.ilog2() }
 }
 
-/// Parses `frame_size()` for the paths whose dimensions are exactly known
-/// (AV2 v1.0.0 § 5.18.4.1).
-///
-/// `frame_width_bits`/`frame_height_bits` are `n` (`frame_*_bits_minus_1 + 1`) from
-/// the active sequence header. `default_dims` is `(FrameWidth, FrameHeight)` for the
-/// non-override path — `Some` only when the multi-frame-header default dimensions are
-/// known (i.e. `cur_mfh_id == 0`, where they equal the sequence maximum per
-/// § 5.18.2). When `frame_size_override_flag` is set, the explicit `f(n)` width/height
-/// are read regardless of `default_dims`, so the reader always advances by the same
-/// number of bits the spec consumes.
-///
-/// Returns `Ok(None)` when the non-override path's dimensions are not modeled (no
-/// bits are read in that case, so the caller's bit position is still correct).
-///
-/// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the
-/// payload ends before an overridden width/height can be read.
 #[cfg(test)]
 pub(crate) fn parse_frame_size(
     reader: &mut BitReader<'_>,

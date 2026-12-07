@@ -14,16 +14,7 @@ pub const MAX_NUM_TLAYERS: usize = 4;
 /// `MAX_NUM_MLAYERS` used by sequence-header dependency maps (AV2 § 5.4.1).
 pub const MAX_NUM_MLAYERS: usize = 8;
 
-/// Derived `MLayerDependencyMap[currLayer][refLayer]` (AV2 § 5.4.1): `true` when
-/// embedded layer `currLayer` may depend on embedded layer `refLayer`
-/// (`mlayer_dependency_map` "specifies the embedded layer dependencies", § 6.4.1).
-///
-/// The § 5.4.1 default fill is the lower-triangular pattern clipped to
-/// `max_mlayer_id` (`refLayer <= currLayer && currLayer <= max_mlayer_id`). When
-/// `mlayer_dependency_present_flag` is set, signaled bits replace rows
-/// `1..=max_mlayer_id` (the diagonal is itself signaled and may be 0); row 0 keeps
-/// the default. The mirror also spells this variable `MlayerDependencyMap` in
-/// § 6.8.9 / § 6.10.7.
+/// Derived `MLayerDependencyMap[currLayer][refLayer]` (AV2 § 5.4.1): `true` when embedded layer `currLayer` may depend on embedded layer `refLayer` (`mlayer_dependency_map` "specifies the embedded layer dependencies", § 6.4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MLayerDependencyMap([u8; MAX_NUM_MLAYERS]);
 
@@ -39,10 +30,7 @@ const fn layer_map_bit(
 }
 
 impl MLayerDependencyMap {
-    /// Builds the § 5.4.1 default fill:
-    /// `MLayerDependencyMap[currLayer][refLayer] = refLayer <= currLayer &&
-    /// currLayer <= max_mlayer_id` over all `MAX_NUM_MLAYERS x MAX_NUM_MLAYERS`
-    /// entries.
+    /// Builds the § 5.4.1 default fill: `MLayerDependencyMap[currLayer][refLayer] = refLayer <= currLayer && currLayer <= max_mlayer_id` over all `MAX_NUM_MLAYERS x MAX_NUM_MLAYERS` entries.
     #[must_use]
     pub fn default_for(max_mlayer_id: EmbeddedLayerId) -> Self {
         let max_mlayer = usize::from(max_mlayer_id.get()).min(MAX_NUM_MLAYERS - 1);
@@ -61,9 +49,6 @@ impl MLayerDependencyMap {
         layer_map_bit(self.0, curr, reference)
     }
 
-    /// Stores a signaled `mlayer_dependency_map` bit; out-of-range indices (never
-    /// produced by the parser, whose loop bounds come from the 3-bit
-    /// `max_mlayer_id`) are ignored rather than panicking.
     pub(super) fn set(&mut self, curr_layer: u8, ref_layer: u8, value: bool) {
         if ref_layer < MAX_NUM_MLAYERS as u8
             && let Some(row) = self.0.get_mut(usize::from(curr_layer))
@@ -77,13 +62,7 @@ impl MLayerDependencyMap {
         }
     }
 
-    /// Derives `MLayerPresenceMap` (AV2 § 5.4.1, mirror
-    /// `docs/spec/av2/1.0.0/05-syntax-structures.md` :583-601): the reflexive-transitive
-    /// closure of this `MLayerDependencyMap`, computed verbatim per the spec double loop.
-    /// `MLayerPresenceMap[mlayerId][refMlayer]` is `1` when embedded layer `refMlayer` is
-    /// (transitively) present whenever `mlayerId` is decoded — i.e. `mlayerId == refMlayer`,
-    /// or `mlayerId` depends on `refMlayer`, or `mlayerId` depends on some layer that
-    /// (transitively) requires `refMlayer`.
+    /// Derives `MLayerPresenceMap` (AV2 § 5.4.1, mirror `docs/spec/av2/1.0.0/05-syntax-structures.md` :583-601): the reflexive-transitive closure of this `MLayerDependencyMap`, computed verbatim per the spec double loop. `MLayerPresenceMap[mlayerId][refMlayer]` is `1` when embedded layer `refMlayer` is (transitively) present whenever `mlayerId` is decoded — i.e. `mlayerId == refMlayer`, or `mlayerId` depends on `refMlayer`, or `mlayerId` depends on some layer that (transitively) requires `refMlayer`.
     #[must_use]
     pub fn presence_map(&self) -> MLayerPresenceMap {
         let mut presence = [0u8; MAX_NUM_MLAYERS];
@@ -108,11 +87,7 @@ impl MLayerDependencyMap {
     }
 }
 
-/// Derived `MLayerPresenceMap[mlayerId][refMlayer]` (AV2 § 5.4.1): `true` when embedded
-/// layer `refMlayer` is present (transitively required) whenever embedded layer `mlayerId`
-/// is decoded. It is the reflexive-transitive closure of [`MLayerDependencyMap`] and is
-/// consumed by the § 5.18.2 `reset_qm()` SWITCH/RAS arm
-/// (`MLayerPresenceMap[QmMLayerId[level]][obu_mlayer_id]`, mirror :5352).
+/// Derived `MLayerPresenceMap[mlayerId][refMlayer]` (AV2 § 5.4.1): `true` when embedded layer `refMlayer` is present (transitively required) whenever embedded layer `mlayerId` is decoded. It is the reflexive-transitive closure of [`MLayerDependencyMap`] and is consumed by the § 5.18.2 `reset_qm()` SWITCH/RAS arm (`MLayerPresenceMap[QmMLayerId[level]][obu_mlayer_id]`, mirror :5352).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MLayerPresenceMap([u8; MAX_NUM_MLAYERS]);
 
@@ -126,11 +101,6 @@ impl MLayerPresenceMap {
     }
 
     /// Returns the nearest source of content interpretation for each embedded layer.
-    ///
-    /// A direct declaration returns its own layer. An absent declaration
-    /// inherits from the highest lower present layer with established parameters
-    /// (AV2 § 6.14 and § 7.3.8.11). Follow the returned sources to find the
-    /// original declaration or a layer with initialized defaults.
     #[must_use]
     pub fn content_interpretation_sources(
         &self,
@@ -148,27 +118,12 @@ impl MLayerPresenceMap {
     }
 }
 
-/// Derived `TLayerDependencyMap[mLayer][currTLayer][refTLayer]` (AV2 § 5.4.1):
-/// `true` when, within embedded layer `mLayer`, temporal layer `currTLayer` may
-/// depend on temporal layer `refTLayer` (`tlayer_dependency_map` "specifies the
-/// temporal layer dependencies", § 6.4.1).
-///
-/// The § 5.4.1 default fill is `refTLayer <= currTLayer && currTLayer <=
-/// max_tlayer_id && mLayer <= max_mlayer_id`. When
-/// `tlayer_dependency_present_flag` is set, signaled bits replace rows
-/// `currTLayer 1..=max_tlayer_id`; with `multi_tlayer_dependency_map_present_flag
-/// == 0` the bits are signaled only for embedded layer 0 and replicated to
-/// embedded layers `1..=max_mlayer_id` (§ 6.4.1: "the same values are used for
-/// all embedded layers"). The mirror also spells this variable
-/// `TlayerDependencyMap` in § 6.8.9 / § 6.10.7.
+/// Derived `TLayerDependencyMap[mLayer][currTLayer][refTLayer]` (AV2 § 5.4.1): `true` when, within embedded layer `mLayer`, temporal layer `currTLayer` may depend on temporal layer `refTLayer` (`tlayer_dependency_map` "specifies the temporal layer dependencies", § 6.4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TLayerDependencyMap([u16; MAX_NUM_MLAYERS]);
 
 impl TLayerDependencyMap {
-    /// Builds the § 5.4.1 default fill:
-    /// `TLayerDependencyMap[mLayer][currTLayer][refTLayer] = refTLayer <=
-    /// currTLayer && currTLayer <= max_tlayer_id && mLayer <= max_mlayer_id` over
-    /// all `MAX_NUM_MLAYERS x MAX_NUM_TLAYERS x MAX_NUM_TLAYERS` entries.
+    /// Builds the § 5.4.1 default fill: `TLayerDependencyMap[mLayer][currTLayer][refTLayer] = refTLayer <= currTLayer && currTLayer <= max_tlayer_id && mLayer <= max_mlayer_id` over all `MAX_NUM_MLAYERS x MAX_NUM_TLAYERS x MAX_NUM_TLAYERS` entries.
     #[must_use]
     pub fn default_for(max_tlayer_id: TemporalLayerId, max_mlayer_id: EmbeddedLayerId) -> Self {
         let max_tlayer = usize::from(max_tlayer_id.get()).min(MAX_NUM_TLAYERS - 1);
@@ -202,10 +157,6 @@ impl TLayerDependencyMap {
                 .is_some_and(|&bits| (bits >> (c * MAX_NUM_TLAYERS as u8 + r)) & 1 != 0)
     }
 
-    /// Stores a signaled (or row-0-replicated) `tlayer_dependency_map` bit;
-    /// out-of-range indices (never produced by the parser, whose loop bounds come
-    /// from the 2-bit `max_tlayer_id` and 3-bit `max_mlayer_id`) are ignored
-    /// rather than panicking.
     fn set(&mut self, m_layer: u8, curr_tlayer: u8, ref_tlayer: u8, value: bool) {
         if curr_tlayer < MAX_NUM_TLAYERS as u8
             && ref_tlayer < MAX_NUM_TLAYERS as u8
@@ -235,9 +186,6 @@ pub(super) struct DependencyMaps {
     pub(super) tlayer_dependency_map: TLayerDependencyMap,
 }
 
-/// Parses the § 5.4.1 dependency-map region: both maps receive their
-/// unconditional default fill first, then the signaled override bits (when
-/// present) replace entries following the spec's loop structure exactly.
 pub(super) fn parse_dependency_maps<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     max_tlayer_id: TemporalLayerId,

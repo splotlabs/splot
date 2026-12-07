@@ -3,19 +3,16 @@
 
 use super::*;
 use splot_core::bitio::BitReader;
-use splot_core::headers::frame::{CoreSeqRestorationView, LrGeometry, parse_lr_params_for_inter};
-use splot_core::headers::sequence::{ChromaFormatIdc, SuperblockSize};
+use splot_core::headers::frame::{LrGeometry, parse_lr_params_for_inter};
+use splot_core::headers::sequence::{ChromaFormatIdc, SequenceFilterConfig, SuperblockSize};
 use splot_core::span::ByteOffset;
 
 #[test]
 fn temporal_frame_wiener_ns_without_local_bank_keeps_lr_unit_syntax_enabled() {
-    let restoration = CoreSeqRestorationView {
-        enable_restoration: true,
-        lr_pc_wiener_disabled: true,
-        lr_wiener_nonsep_disabled: false,
-        lr_uv_pc_wiener_disabled: true,
-        lr_uv_wiener_nonsep_disabled: false,
-    };
+    let mut restoration = SequenceFilterConfig::default();
+    restoration.enable_restoration = true;
+    restoration.lr_pc_wiener_disabled = true;
+    restoration.lr_uv_pc_wiener_disabled = true;
     let geometry = LrGeometry::new(SuperblockSize::Block128x128, ChromaFormatIdc::Yuv420);
     let payload = [0xe4];
     let mut reader = BitReader::new(&payload, ByteOffset::new(0));
@@ -23,7 +20,7 @@ fn temporal_frame_wiener_ns_without_local_bank_keeps_lr_unit_syntax_enabled() {
         &mut reader,
         false,
         3,
-        restoration,
+        &restoration,
         geometry,
         1,
         [0; 3],
@@ -48,20 +45,17 @@ fn temporal_frame_wiener_ns_without_local_bank_keeps_lr_unit_syntax_enabled() {
 
 #[test]
 fn switchable_luma_without_frame_filter_keeps_lr_unit_syntax_enabled() {
-    let restoration = CoreSeqRestorationView {
-        enable_restoration: true,
-        lr_pc_wiener_disabled: false,
-        lr_wiener_nonsep_disabled: false,
-        lr_uv_pc_wiener_disabled: true,
-        lr_uv_wiener_nonsep_disabled: true,
-    };
+    let mut restoration = SequenceFilterConfig::default();
+    restoration.enable_restoration = true;
+    restoration.lr_uv_pc_wiener_disabled = true;
+    restoration.lr_uv_wiener_nonsep_disabled = true;
     let geometry = LrGeometry::new(SuperblockSize::Block128x128, ChromaFormatIdc::Monochrome);
     let mut reader = BitReader::new(&[0xd0], ByteOffset::new(0));
     let lr = parse_lr_params_for_inter(
         &mut reader,
         false,
         1,
-        restoration,
+        &restoration,
         geometry,
         1,
         [0; 3],

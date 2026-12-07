@@ -56,11 +56,6 @@ const OPS_EMBEDDED_OP_INDEX_BITS: u32 = 3;
 const OPS_INITIAL_DISPLAY_DELAY_BITS: u32 = 4;
 
 /// Parsed `operating_point_set_obu()` syntax (AV2 v1.0.0 § 5.10).
-///
-/// The OPS is identified by `(xlayer_id, ops_id)`. `ops_cnt == 0` is a reset rather
-/// than an active zero-operating-point set, so `payloads` is empty and the optional
-/// header fields are absent. When `ops_cnt > 0`, the header fields are present and
-/// `payloads` holds exactly `ops_cnt` parsed operating points.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperatingPointSet {
     /// `obu_xlayer_id` of the OBU carrying this OPS. `GLOBAL_XLAYER_ID` marks a
@@ -124,10 +119,7 @@ pub struct OperatingPointPayload {
     pub index: u8,
     /// `ops_data_size` (`leb128()`): the declared payload size in bytes.
     pub declared_size_bytes: u32,
-    /// `opsBytes`: the byte count actually parsed for this payload, measured from
-    /// after `ops_data_size` through the closing `byte_alignment()`. Conformance
-    /// requires it to equal [`OperatingPointPayload::declared_size_bytes`]
-    /// (§ 6.10.2).
+    /// `opsBytes`: the byte count actually parsed for this payload, measured from after `ops_data_size` through the closing `byte_alignment()`. Conformance requires it to equal [`OperatingPointPayload::declared_size_bytes`] (§ 6.10.2).
     pub computed_size_bytes: u32,
     /// `ops_op_intent` (`f(7)`): present when `ops_intent_present_flag` is set.
     pub op_intent: Option<u8>,
@@ -257,15 +249,8 @@ pub struct OpsMlayerInfo {
 
 /// Parses an `operating_point_set_obu()` (AV2 v1.0.0 § 5.10).
 ///
-/// `xlayer_id` is the OBU's `obu_xlayer_id`, which selects the global vs local
-/// syntax branches. The parser reads the full known OPS syntax; the caller is
-/// responsible for the extensible OBU tail via `finish_obu_payload()`.
-///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) and the
-/// other descriptor errors from [`BitReader`] when the input is truncated or a
-/// variable-length code is malformed. Reserved-nonzero values are preserved for the
-/// validator and are not parse errors.
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) and the other descriptor errors from [`BitReader`] when the input is truncated or a variable-length code is malformed. Reserved-nonzero values are preserved for the validator and are not parse errors.
 pub fn parse_operating_point_set(
     reader: &mut BitReader<'_>,
     xlayer_id: ExtendedLayerId,
@@ -629,10 +614,6 @@ mod tests {
         parse_operating_point_set(&mut reader, xlayer)
     }
 
-    /// Builds the body of one `operating_point_payload()` (everything after
-    /// `ops_data_size`), so the caller can prepend a correct or deliberately-wrong
-    /// `ops_data_size`. Returns `(body, byte_len)` where `byte_len` is the aligned
-    /// `opsBytes`.
     fn local_payload_body(mlayer_map: u8) -> (Bits, u32) {
         let mut body = Bits::default();
         body.bit(0); // ops_decoder_model_info_for_this_op_present_flag

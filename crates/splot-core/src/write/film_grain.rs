@@ -27,10 +27,7 @@ const SCAL_WIDTH_MAX: u32 = 8;
 const COEF_WIDTH_MIN: u32 = 5;
 const COEF_WIDTH_MAX: u32 = 8;
 
-/// Writes a `film_grain_obu()` body (AV2 v1.0.0 § 5.14), the inverse of
-/// [`crate::headers::film_grain::parse_film_grain`]. The OBU header and the
-/// `trailing_bits()` tail are the dispatch's job ([`crate::write::write_complete_obu`]);
-/// this writes the typed body only.
+/// Writes a `film_grain_obu()` body (AV2 v1.0.0 § 5.14), the inverse of [`crate::headers::film_grain::parse_film_grain`]. The OBU header and the `trailing_bits()` tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.

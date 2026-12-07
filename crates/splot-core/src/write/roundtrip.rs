@@ -71,9 +71,7 @@ fn zero_fill_recover(payload: &[u8], len: usize) -> WriteResult<Vec<u8>> {
     Ok(vec![0u8; len])
 }
 
-/// Round-trips one OBU: recovers the passthrough, writes the complete OBU via
-/// [`crate::write::write_complete_obu`], frames it with the Annex B size prefix, reparses, and
-/// reports whether the reparsed `ParsedObu` equals `parsed`.
+/// Round-trips one OBU: recovers the passthrough, writes the complete OBU via [`crate::write::write_complete_obu`], frames it with the Annex B size prefix, reparses, and reports whether the reparsed `ParsedObu` equals `parsed`.
 #[must_use]
 pub fn roundtrip_obu(header: &ObuHeader, payload: &[u8], parsed: &ParsedObu) -> RoundtripOutcome {
     let Ok(passthrough) = recover_roundtrip_passthrough(payload, parsed) else {

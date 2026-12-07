@@ -14,29 +14,30 @@ use crate::span::ByteOffset;
 
 use crate::test_bits::Bits;
 
-fn base_seq() -> CoreSeqView {
-    CoreSeqView::new_minimal_intra(4096, 2304).expect("4096x2304 is a valid maximum")
+fn base_seq() -> SequenceHeader {
+    let mut seq = SequenceHeader::minimal_intra(4096, 2304).expect("4096x2304 is a valid maximum");
+    seq.inter.as_mut().unwrap().order_hint_bits = 4;
+    seq.inter.as_mut().unwrap().num_ref_frames = 8;
+    seq
 }
 
 /// Parses the activation prefix then the core body, returning the result and the
-/// total bits consumed (prefix + body). `cur_mfh_id == 0` paths pass no MFH state.
 fn parse_body(
     data: &[u8],
     obu_type: ObuType,
     first_picture_in_tu: bool,
-    seq: &CoreSeqView,
+    seq: &SequenceHeader,
 ) -> Result<(FrameHeaderCore, u64)> {
     parse_body_with_mfh(data, obu_type, first_picture_in_tu, seq, None)
 }
 
 /// Like [`parse_body`] but resolves a `cur_mfh_id > 0` reference against `mfh_view`
-/// (the in-band multi-frame-header state) when present.
 fn parse_body_with_mfh(
     data: &[u8],
     obu_type: ObuType,
     first_picture_in_tu: bool,
-    seq: &CoreSeqView,
-    mfh_view: Option<&MfhFrameView>,
+    seq: &SequenceHeader,
+    mfh_view: Option<&MultiFrameHeaderRecord>,
 ) -> Result<(FrameHeaderCore, u64)> {
     parse_body_with_ref(
         data,
@@ -49,13 +50,12 @@ fn parse_body_with_mfh(
 }
 
 /// Like [`parse_body_with_mfh`] but threads a modeled reference state into the core
-/// body (the inter reference paths consume it).
 fn parse_body_with_ref(
     data: &[u8],
     obu_type: ObuType,
     first_picture_in_tu: bool,
-    seq: &CoreSeqView,
-    mfh_view: Option<&MfhFrameView>,
+    seq: &SequenceHeader,
+    mfh_view: Option<&MultiFrameHeaderRecord>,
     reference_state: &FrameReferenceStateView<'_>,
 ) -> Result<(FrameHeaderCore, u64)> {
     let mut reader = BitReader::new(data, ByteOffset::new(0));
@@ -132,8 +132,6 @@ fn frame_header_core_reads_direct_sequence_reference() {
 }
 
 /// A fixed in-band multi-frame-header record resolving `cur_mfh_id` for the
-/// `cur_mfh_id > 0` core path. `mfh_frame_size` / `mfh_seg_info_present_flag`
-/// control which § 5.18.4.1 / § 5.18.7.1 arm is exercised.
 fn mfh_record(
     mfh_frame_size: Option<crate::hls::MfhFrameSize>,
     seg: Option<&(bool, bool, SegmentInfo)>,
@@ -179,7 +177,7 @@ fn frame_header_core_mfh_deblocking_update_copies_apply_no_apply_bits() {
         height_minus_1: 1080 - 1,
     });
     let record = mfh_record_with_deblocking(mfh_size, true, [true, false, true, true]);
-    let view = MfhFrameView::from_record(&record, &base_seq());
+    let view = record;
 
     let mut bits = Bits::default();
     bits.uvlc(1); // cur_mfh_id == 1
@@ -223,20 +221,13 @@ fn frame_header_core_mfh_deblocking_update_copies_apply_no_apply_bits() {
 }
 
 /// A `base_seq()` whose `order_hint_bits` is widened to 5 so the intra body built by
-/// [`intra_body_up_to_filter_cluster`] ends on a byte boundary, putting the start of
-/// the loop-filter cluster exactly at bit 48 (byte 6). This lets the truncation tests
-/// land an EOF at a precise byte without disturbing the preceding structures.
-fn byte_aligned_filter_seq() -> CoreSeqView {
+fn byte_aligned_filter_seq() -> SequenceHeader {
     let mut seq = base_seq();
-    seq.order_hint_bits = 5;
+    seq.inter.as_mut().unwrap().order_hint_bits = 5;
     seq
 }
 
 /// Builds an intra CLK frame-header body parsed cleanly through the § 5.18.2 structure
-/// cluster (frame_size 16x16, both output flags 0) up to and including
-/// `delta_q_present`, i.e. positioned exactly at the start of the loop-filter cluster.
-/// The caller appends the loop-filter bits and applies the truncation. Paired with
-/// [`byte_aligned_filter_seq`] (`order_hint_bits == 5`) the cluster starts at bit 48.
 fn intra_body_up_to_filter_cluster() -> Bits {
     let mut bits = Bits::default();
     bits.uvlc(0); // cur_mfh_id == 0
@@ -258,8 +249,6 @@ fn intra_body_up_to_filter_cluster() -> Bits {
 }
 
 /// Asserts the control-region facts parsed before the loop-filter cluster survived a
-/// mid-cluster truncation: the parse returned Ok, the frame size and output flags are
-/// intact, and the status records the truncation.
 fn assert_truncated_filter_cluster_preserves_facts(core: &FrameHeaderCore) {
     assert_eq!(
         core.status,
@@ -313,7 +302,7 @@ fn frame_header_core_eof_inside_deblocking_filter_params_preserves_facts() {
 #[test]
 fn frame_header_core_eof_inside_gdf_params_preserves_facts() {
     let mut seq = byte_aligned_filter_seq();
-    seq.filter.enable_gdf = true; // gdf_params() reads bits instead of short-circuiting
+    seq.filter.as_mut().unwrap().enable_gdf = true; // gdf_params() reads bits instead of short-circuiting
     let mut bits = intra_body_up_to_filter_cluster();
     bits.bit(1); // apply_deblocking_filter[0]
     bits.bit(1); // apply_deblocking_filter[1]
@@ -347,7 +336,7 @@ fn frame_header_core_eof_inside_gdf_params_preserves_facts() {
 #[test]
 fn frame_header_core_eof_inside_cdef_params_preserves_facts() {
     let mut seq = byte_aligned_filter_seq();
-    seq.filter.enable_cdef = true; // cdef_params() reads bits instead of short-circuiting
+    seq.filter.as_mut().unwrap().enable_cdef = true; // cdef_params() reads bits instead of short-circuiting
     let mut bits = intra_body_up_to_filter_cluster();
     bits.bit(1); // apply_deblocking_filter[0]
     bits.bit(1); // apply_deblocking_filter[1]
@@ -380,9 +369,9 @@ fn frame_header_core_eof_inside_cdef_params_preserves_facts() {
 #[test]
 fn frame_header_core_intra_tail_parses_lr_ccso_and_tail_to_completion() {
     let mut seq = byte_aligned_filter_seq();
-    seq.restoration.enable_restoration = true;
-    seq.restoration.lr_uv_pc_wiener_disabled = true;
-    seq.ccso.enable_ccso = true;
+    seq.filter.as_mut().unwrap().enable_restoration = true;
+    seq.filter.as_mut().unwrap().lr_uv_pc_wiener_disabled = true;
+    seq.filter.as_mut().unwrap().enable_ccso = true;
     let mut bits = intra_body_up_to_filter_cluster();
     bits.bit(0); // apply_deblocking_filter[0]
     bits.bit(0); // apply_deblocking_filter[1]
@@ -423,10 +412,10 @@ fn frame_header_core_intra_tail_parses_lr_ccso_and_tail_to_completion() {
 #[test]
 fn frame_header_core_frame_filters_on_parses_wienerns_bank() {
     let mut seq = byte_aligned_filter_seq();
-    seq.restoration.enable_restoration = true;
-    seq.restoration.lr_pc_wiener_disabled = true;
-    seq.restoration.lr_uv_pc_wiener_disabled = true;
-    seq.ccso.enable_ccso = true;
+    seq.filter.as_mut().unwrap().enable_restoration = true;
+    seq.filter.as_mut().unwrap().lr_pc_wiener_disabled = true;
+    seq.filter.as_mut().unwrap().lr_uv_pc_wiener_disabled = true;
+    seq.filter.as_mut().unwrap().enable_ccso = true;
     let mut bits = intra_body_up_to_filter_cluster();
     bits.bit(0); // apply_deblocking_filter[0]
     bits.bit(0); // apply_deblocking_filter[1]
@@ -476,7 +465,7 @@ fn frame_header_core_frame_filters_on_parses_wienerns_bank() {
 #[test]
 fn frame_header_core_eof_inside_ccso_params_preserves_facts() {
     let mut seq = byte_aligned_filter_seq();
-    seq.ccso.enable_ccso = true;
+    seq.filter.as_mut().unwrap().enable_ccso = true;
     let mut bits = intra_body_up_to_filter_cluster();
     bits.bit(1); // apply_deblocking_filter[0]
     bits.bit(1); // apply_deblocking_filter[1]
@@ -508,7 +497,7 @@ fn frame_header_core_eof_inside_ccso_params_preserves_facts() {
 #[test]
 fn frame_header_core_eof_inside_intra_tail_preserves_cluster_facts() {
     let mut seq = byte_aligned_filter_seq();
-    seq.ccso.enable_ccso = true;
+    seq.filter.as_mut().unwrap().enable_ccso = true;
     let mut bits = intra_body_up_to_filter_cluster();
     bits.bit(0); // apply_deblocking_filter[0]
     bits.bit(0); // apply_deblocking_filter[1]
@@ -837,7 +826,7 @@ fn frame_header_core_mfh_default_dims_parse_through_tile_info() {
         height_minus_1: 1080 - 1,
     });
     let record = mfh_record(mfh_size, None); // mfh_seg_info_present_flag == 0
-    let view = MfhFrameView::from_record(&record, &base_seq());
+    let view = record;
 
     let mut bits = Bits::default();
     bits.uvlc(1); // cur_mfh_id == 1
@@ -888,8 +877,8 @@ fn frame_header_core_mfh_default_dims_parse_through_tile_info() {
 #[test]
 fn frame_header_core_mfh_omitted_size_infers_sequence_maxima() {
     let record = mfh_record(None, None); // no mfh_frame_size, no seg info
-    let view = MfhFrameView::from_record(&record, &base_seq());
-    assert_eq!(view.default_dims, (4096, 2304));
+    let view = record;
+    assert_eq!(view.default_dims(&base_seq()), (4096, 2304));
 
     let mut bits = Bits::default();
     bits.uvlc(1); // cur_mfh_id == 1
@@ -952,7 +941,7 @@ fn frame_header_core_mfh_segmentation_arm_reuses_mfh_feature_data() {
             },
         )),
     );
-    let view = MfhFrameView::from_record(&record, &base_seq());
+    let view = record;
 
     let mut bits = Bits::default();
     bits.uvlc(1); // cur_mfh_id == 1
@@ -1006,10 +995,16 @@ fn frame_header_core_mfh_segmentation_arm_reuses_mfh_feature_data() {
 #[test]
 fn frame_header_core_intra_tail_parses_full_structure_cluster() {
     let mut seq = base_seq();
-    seq.quant.choose_tcq_per_frame = true;
-    seq.quant.enable_parity_hiding = true;
-    seq.filter.enable_gdf = true;
-    seq.filter.enable_cdef = true;
+    seq.transform_quant_entropy
+        .as_mut()
+        .unwrap()
+        .choose_tcq_per_frame = true;
+    seq.transform_quant_entropy
+        .as_mut()
+        .unwrap()
+        .enable_parity_hiding = true;
+    seq.filter.as_mut().unwrap().enable_gdf = true;
+    seq.filter.as_mut().unwrap().enable_cdef = true;
     let mut bits = Bits::default();
     bits.uvlc(0); // cur_mfh_id == 0
     bits.uvlc(0); // seq_header_id_in_frame_header
@@ -1186,8 +1181,8 @@ fn frame_header_core_intra_only_reads_refresh_frame_flags() {
 #[test]
 fn frame_header_core_single_picture_path() {
     let mut seq = base_seq();
-    seq.single_picture_header_flag = true;
-    seq.filter.single_picture_header_flag = true;
+    seq.general.single_picture_header_flag = true;
+    seq.general.single_picture_header_flag = true;
     let mut bits = Bits::default();
     bits.uvlc(0); // cur_mfh_id == 0
     bits.uvlc(0); // seq_header_id_in_frame_header
@@ -1224,8 +1219,8 @@ fn frame_header_core_single_picture_path() {
 #[test]
 fn frame_header_core_single_picture_bridge_reads_prefix_then_bridge_return() {
     let mut seq = base_seq();
-    seq.single_picture_header_flag = true;
-    seq.filter.single_picture_header_flag = true;
+    seq.general.single_picture_header_flag = true;
+    seq.general.single_picture_header_flag = true;
     let mut bits = Bits::default();
     bits.uvlc(0); // seq_header_id_in_frame_header
     bits.f(5, 3); // bridge_frame_ref_idx = 5 f(CeilLog2(8) == 3) — read before single-pic
@@ -1323,11 +1318,14 @@ fn frame_header_core_single_picture_bridge_reads_prefix_then_bridge_return() {
 #[test]
 fn frame_header_core_single_picture_bridge_reads_scc_and_intrabc_conditionals() {
     let mut seq = base_seq();
-    seq.single_picture_header_flag = true;
-    seq.filter.single_picture_header_flag = true;
-    seq.enable_short_refresh_frame_flags = true; // overwrite==1 -> has_refresh + frame_to_refresh
-    seq.seq_force_screen_content_tools = 2; // SELECT_SCREEN_CONTENT_TOOLS -> read the bit
-    seq.seq_force_integer_mv = 2; // SELECT_INTEGER_MV -> read force_integer_mv when SCC on
+    seq.general.single_picture_header_flag = true;
+    seq.general.single_picture_header_flag = true;
+    seq.inter.as_mut().unwrap().enable_short_refresh_frame_flags = true; // overwrite==1 -> has_refresh + frame_to_refresh
+    seq.screen_content
+        .as_mut()
+        .unwrap()
+        .seq_force_screen_content_tools = 2; // SELECT_SCREEN_CONTENT_TOOLS -> read the bit
+    seq.screen_content.as_mut().unwrap().seq_force_integer_mv = 2; // SELECT_INTEGER_MV -> read force_integer_mv when SCC on
     let mut bits = Bits::default();
     bits.uvlc(0); // seq_header_id_in_frame_header
     bits.f(5, 3); // bridge_frame_ref_idx = 5
@@ -1367,8 +1365,8 @@ fn frame_header_core_single_picture_bridge_reads_scc_and_intrabc_conditionals() 
 #[test]
 fn frame_header_core_single_picture_bridge_eof_in_prefix_is_truncation() {
     let mut seq = base_seq();
-    seq.single_picture_header_flag = true;
-    seq.filter.single_picture_header_flag = true;
+    seq.general.single_picture_header_flag = true;
+    seq.general.single_picture_header_flag = true;
     let mut bits = Bits::default();
     bits.uvlc(0); // seq_header_id_in_frame_header (1 bit)
     bits.f(5, 3); // bridge_frame_ref_idx = 5 (3 bits)
@@ -1401,8 +1399,8 @@ fn frame_header_core_single_picture_bridge_eof_in_prefix_is_truncation() {
 #[test]
 fn frame_header_core_single_picture_bridge_reads_film_grain_tail() {
     let mut seq = base_seq();
-    seq.single_picture_header_flag = true;
-    seq.filter.single_picture_header_flag = true;
+    seq.general.single_picture_header_flag = true;
+    seq.general.single_picture_header_flag = true;
     seq.film_grain_params_present = Some(true);
     let mut bits = Bits::default();
     bits.uvlc(0); // seq_header_id_in_frame_header (1 bit)
@@ -1461,8 +1459,8 @@ fn frame_header_core_single_picture_bridge_reads_film_grain_tail() {
 #[test]
 fn frame_header_core_single_picture_bridge_waits_for_tile_state_before_film_grain() {
     let mut seq = base_seq();
-    seq.single_picture_header_flag = true;
-    seq.filter.single_picture_header_flag = true;
+    seq.general.single_picture_header_flag = true;
+    seq.general.single_picture_header_flag = true;
     seq.film_grain_params_present = Some(true);
     let mut bits = Bits::default();
     bits.uvlc(0); // seq_header_id (1 bit)
@@ -1702,8 +1700,8 @@ fn frame_header_core_inter_implicit_map_stops_unmodeled() {
 #[test]
 fn frame_header_core_inter_explicit_map_reaches_shared_tail() {
     let mut seq = base_seq();
-    seq.inter.explicit_ref_frame_map = true;
-    seq.inter.enable_ref_frame_mvs = true;
+    seq.inter.as_mut().unwrap().explicit_ref_frame_map = true;
+    seq.inter.as_mut().unwrap().enable_ref_frame_mvs = true;
     let mut bits = Bits::default();
     bits.uvlc(0); // cur_mfh_id == 0
     bits.uvlc(0); // seq_header_id_in_frame_header
@@ -1752,19 +1750,15 @@ fn frame_header_core_inter_explicit_map_reaches_shared_tail() {
 }
 
 /// A 64x64 minimal-tool inter sequence view matching the verified
-/// `syn-2frame-inter-64x64` fixture's config: a single reusable uniform 1x1 tile (so
-/// `tile_info()` reads no bits), restoration and CCSO disabled (the shared-tail admission
-/// gate's verified subset), and `enable_df_sub_pu` on (so the inter deblocking arm reads
-/// `allow_df_sub_pu`). Used to build COMPLETE inter headers in the focused tests below.
-fn minimal_inter_seq_64() -> CoreSeqView {
+fn minimal_inter_seq_64() -> SequenceHeader {
     use crate::tile::TileParams;
-    let mut seq = CoreSeqView::new_minimal_intra(64, 64).expect("64x64 is valid");
-    seq.inter.explicit_ref_frame_map = false;
-    seq.inter.enable_ref_frame_mvs = true;
-    seq.filter.enable_df_sub_pu = true;
-    seq.tile.seq_tile_info_present_flag = true;
-    seq.tile.allow_tile_info_change = false;
-    seq.tile.seq_tile_params = Some(TileParams {
+    let mut seq = SequenceHeader::minimal_intra(64, 64).expect("64x64 is valid");
+    seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
+    seq.inter.as_mut().unwrap().enable_ref_frame_mvs = true;
+    seq.inter.as_mut().unwrap().enable_df_sub_pu = true;
+    seq.tile.as_mut().unwrap().seq_tile_info_present_flag = true;
+    seq.tile.as_mut().unwrap().allow_tile_info_change = Some(false);
+    seq.tile.as_mut().unwrap().params = Some(TileParams {
         tile_cols: 1,
         tile_rows: 1,
         tile_cols_log2: 0,
@@ -1779,10 +1773,6 @@ fn minimal_inter_seq_64() -> CoreSeqView {
 }
 
 /// Builds the inter control-region prefix (activation + output flags + the implicit-map
-/// reference control region) for `minimal_inter_seq_64`, up to and including
-/// `disable_cdf_update` (the shared-tail boundary, mirror :5041). The caller appends the
-/// shared tail. With one valid reference slot the implicit `get_ref_frames()` derives
-/// `NumTotalRefs == 1`, `ref_frame_idx == [0]` (no bits).
 fn minimal_inter_control_prefix(bits: &mut Bits) {
     bits.uvlc(0); // cur_mfh_id == 0
     bits.uvlc(0); // seq_header_id_in_frame_header
@@ -1809,7 +1799,6 @@ fn minimal_inter_shared_tail_before_lr(bits: &mut Bits) {
 }
 
 /// The post-key reference state the fixture parse uses: only slot 0 valid (OrderHint 0,
-/// 64x64), so the implicit map resolves to the single-reference case.
 fn one_valid_ref_64() -> (
     [bool; NUM_REF_FRAMES],
     [u32; NUM_REF_FRAMES],
@@ -1868,23 +1857,22 @@ fn wrapped_display_order_hint_drives_implicit_reference_ranking() {
     assert_eq!(core.inter.unwrap().ref_frame_idx, vec![0, 1]);
 }
 
-fn tip_output_seq_64() -> CoreSeqView {
-    let mut seq = CoreSeqView::new_minimal_intra(64, 64).expect("64x64 is valid");
-    seq.inter.explicit_ref_frame_map = true;
-    seq.inter.enable_ref_frame_mvs = true;
-    seq.inter.enable_tip = true;
-    seq.inter.enable_tip_output = true;
-    seq.inter.enable_tip_hole_fill = true;
-    seq.inter.enable_tip_explicit_qp = true;
-    seq.inter.enable_tip_refinemv = true;
-    seq.inter.enable_opfl_refine = 1;
-    seq.filter.enable_df_sub_pu = true;
+fn tip_output_seq_64() -> SequenceHeader {
+    let mut seq = SequenceHeader::minimal_intra(64, 64).expect("64x64 is valid");
+    seq.inter.as_mut().unwrap().explicit_ref_frame_map = true;
+    seq.inter.as_mut().unwrap().enable_ref_frame_mvs = true;
+    seq.inter.as_mut().unwrap().enable_tip = true;
+    seq.inter.as_mut().unwrap().enable_tip_output = true;
+    seq.inter.as_mut().unwrap().enable_tip_hole_fill = true;
+    seq.inter.as_mut().unwrap().enable_tip_explicit_qp = true;
+    seq.inter.as_mut().unwrap().enable_tip_refinemv = true;
+    seq.inter.as_mut().unwrap().enable_opfl_refine = 1;
+    seq.inter.as_mut().unwrap().enable_df_sub_pu = true;
     seq.film_grain_params_present = Some(true);
     seq
 }
 
 /// Builds an exactly byte-aligned TIP-as-output header through `tip_sharp`. The two
-/// references straddle order hint 4, so equal weighting is inferred and no weight bits read.
 fn tip_output_control_prefix(bits: &mut Bits) {
     bits.uvlc(0); // cur_mfh_id
     bits.uvlc(0); // seq_header_id_in_frame_header
@@ -1960,8 +1948,8 @@ fn frame_header_core_tip_output_parses_terminal_tail() {
 #[test]
 fn frame_header_core_tip_output_infers_disabled_tail_gates() {
     let mut seq = tip_output_seq_64();
-    seq.inter.enable_tip_explicit_qp = false;
-    seq.filter.enable_df_sub_pu = false;
+    seq.inter.as_mut().unwrap().enable_tip_explicit_qp = false;
+    seq.inter.as_mut().unwrap().enable_df_sub_pu = false;
     seq.film_grain_params_present = Some(false);
     let mut bits = Bits::default();
     tip_output_control_prefix(&mut bits);
@@ -2056,9 +2044,9 @@ fn frame_header_core_inter_shared_tail_reads_inter_arms_with_asymmetric_values()
 #[test]
 fn frame_header_core_inter_missing_lr_reference_taps_is_a_coverage_stop() {
     let mut seq = minimal_inter_seq_64();
-    seq.restoration.enable_restoration = true;
-    seq.restoration.lr_pc_wiener_disabled = true;
-    seq.restoration.lr_uv_pc_wiener_disabled = true;
+    seq.filter.as_mut().unwrap().enable_restoration = true;
+    seq.filter.as_mut().unwrap().lr_pc_wiener_disabled = true;
+    seq.filter.as_mut().unwrap().lr_uv_pc_wiener_disabled = true;
     let mut bits = Bits::default();
     minimal_inter_control_prefix(&mut bits);
     minimal_inter_shared_tail_before_lr(&mut bits);
@@ -2113,7 +2101,7 @@ fn frame_header_core_inter_mfh_segmentation_reuses_mfh_feature_data() {
     );
     record.mfh_deblocking_filter_update = true;
     record.mfh_apply_deblocking_filter = [true, false, true, true];
-    let view = MfhFrameView::from_record(&record, &seq);
+    let view = record;
 
     let mut bits = Bits::default();
     bits.uvlc(1); // cur_mfh_id == 1, resolved from the MFH view.
@@ -2248,7 +2236,7 @@ fn frame_header_core_inter_shared_tail_segmentation_on_stops_unmodeled() {
 #[test]
 fn frame_header_core_inter_shared_tail_ccso_on_reaches_complete_tail() {
     let mut seq = minimal_inter_seq_64();
-    seq.ccso.enable_ccso = true;
+    seq.filter.as_mut().unwrap().enable_ccso = true;
     let mut bits = Bits::default();
     minimal_inter_control_prefix(&mut bits);
     bits.f(0, 16);
@@ -2271,7 +2259,7 @@ fn frame_header_core_inter_shared_tail_ccso_on_reaches_complete_tail() {
 #[test]
 fn frame_header_core_inter_eof_inside_control_region_is_truncation() {
     let mut seq = base_seq();
-    seq.inter.explicit_ref_frame_map = true;
+    seq.inter.as_mut().unwrap().explicit_ref_frame_map = true;
     let mut bits = Bits::default();
     bits.uvlc(0); // cur_mfh_id == 0
     bits.uvlc(0); // seq_header_id_in_frame_header
@@ -2348,7 +2336,7 @@ fn frame_header_core_bridge_eof_inside_control_region_is_truncation() {
 #[test]
 fn frame_header_core_ras_with_unknown_reference_state_stops_after_long_term_ids() {
     let mut seq = base_seq();
-    seq.long_term_frame_id_bits = 4;
+    seq.inter.as_mut().unwrap().long_term_frame_id_bits = 4;
     let mut bits = Bits::default();
     bits.uvlc(0); // cur_mfh_id == 0
     bits.uvlc(0); // seq_header_id_in_frame_header
@@ -2381,7 +2369,7 @@ fn frame_header_core_ras_with_unknown_reference_state_stops_after_long_term_ids(
 #[test]
 fn frame_header_core_flags_reserved_ref_long_term_id() {
     let mut seq = base_seq();
-    seq.long_term_frame_id_bits = 4;
+    seq.inter.as_mut().unwrap().long_term_frame_id_bits = 4;
     let mut bits = Bits::default();
     bits.uvlc(0); // cur_mfh_id == 0
     bits.uvlc(0); // seq_header_id_in_frame_header
@@ -2396,7 +2384,7 @@ fn frame_header_core_flags_reserved_ref_long_term_id() {
 #[test]
 fn frame_header_core_eof_in_ref_long_term_id_loop() {
     let mut seq = base_seq();
-    seq.long_term_frame_id_bits = 4;
+    seq.inter.as_mut().unwrap().long_term_frame_id_bits = 4;
     let mut bits = Bits::default();
     bits.uvlc(0); // cur_mfh_id == 0
     bits.uvlc(0); // seq_header_id_in_frame_header
@@ -2410,7 +2398,7 @@ fn frame_header_core_eof_in_ref_long_term_id_loop() {
 #[test]
 fn frame_header_core_olk_reads_long_term_ids_then_intra_tail() {
     let mut seq = base_seq();
-    seq.long_term_frame_id_bits = 4;
+    seq.inter.as_mut().unwrap().long_term_frame_id_bits = 4;
     let mut bits = Bits::default();
     bits.uvlc(0); // cur_mfh_id == 0
     bits.uvlc(0); // seq_header_id_in_frame_header
@@ -2451,7 +2439,7 @@ fn frame_header_core_olk_reads_long_term_ids_then_intra_tail() {
 #[test]
 fn display_order_hint_extends_past_the_coded_lsb_window() {
     let mut seq = base_seq();
-    seq.order_hint_bits = 7;
+    seq.inter.as_mut().unwrap().order_hint_bits = 7;
     let (valid, hints, lsbs, implicit, immediate, widths, heights) =
         ([true], [118], [118], [false], [true], [64], [64]);
     let rs = FrameReferenceStateView::from_slots(&valid, &hints, &widths, &heights)
@@ -2471,7 +2459,7 @@ fn display_order_hint_extends_past_the_coded_lsb_window() {
 #[test]
 fn display_order_hint_ignores_non_showable_references() {
     let mut seq = base_seq();
-    seq.order_hint_bits = 7;
+    seq.inter.as_mut().unwrap().order_hint_bits = 7;
     let (valid, hints, lsbs, output, widths, heights) = ([true], [118], [118], [false], [64], [64]);
     let rs = FrameReferenceStateView::from_slots(&valid, &hints, &widths, &heights)
         .with_single_layer_order_hint_state(&lsbs, &output, &output);

@@ -61,6 +61,7 @@ pub struct SequencePartitionConfig {
 
 impl SequencePartitionConfig {
     /// Returns `get_seq_sb_size()` (AV2 § 5.18.7.6).
+    #[inline]
     #[must_use]
     pub const fn seq_sb_size(&self) -> SuperblockSize {
         if self.use_256x256_superblock {
@@ -71,12 +72,26 @@ impl SequencePartitionConfig {
             SuperblockSize::Block64x64
         }
     }
+
+    /// Derives frame `SbSize` (AV2 § 5.18.2): 256×256 superblocks use 128×128 on intra frames.
+    #[inline]
+    #[must_use]
+    pub const fn frame_sb_size(&self, frame_is_intra: bool) -> SuperblockSize {
+        if self.use_256x256_superblock {
+            if frame_is_intra {
+                SuperblockSize::Block128x128
+            } else {
+                SuperblockSize::Block256x256
+            }
+        } else if self.use_128x128_superblock {
+            SuperblockSize::Block128x128
+        } else {
+            SuperblockSize::Block64x64
+        }
+    }
 }
 
 /// Parses `sequence_partition_config()` (AV2 v1.0.0 § 5.4.3).
-///
-/// `monochrome` is `Monochrome` and `single_picture` is `single_picture_header_flag`
-/// from the general header; both gate conditional fields.
 ///
 /// # Errors
 /// Returns [`Error::UnexpectedEof`] if the payload ends mid-field.
@@ -271,9 +286,10 @@ pub(crate) fn parse_sequence_intra_config_with_reader<O: SyntaxObserver>(
 }
 
 /// DRL reordering mode derived from `disable_drl_reorder` / `constrain_drl_reorder` (AV2 § 5.4.6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DrlReorder {
     /// `DRL_REORDER_DISABLED`.
+    #[default]
     Disabled,
     /// `DRL_REORDER_CONSTRAINT`.
     Constraint,
@@ -282,10 +298,7 @@ pub enum DrlReorder {
 }
 
 /// `sequence_inter_config()` (AV2 v1.0.0 § 5.4.6 / § 6.4.6).
-///
-/// Fields not read on the `single_picture_header_flag` branch carry the spec's
-/// inferred values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SequenceInterConfig {
     /// `seq_enabled_motion_modes[INTERINTRA..MOTION_MODES]`; index `0` (`SIMPLE`) is always `0`.
@@ -376,9 +389,6 @@ fn read_drl_reorder<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Resu
 }
 
 /// Parses `sequence_inter_config()` (AV2 v1.0.0 § 5.4.6).
-///
-/// This reads sequence-level inter tool flags only; it does not model motion
-/// estimation, reference management, or any decoding process.
 ///
 /// # Errors
 /// Returns [`Error::UnexpectedEof`] or descriptor errors if the payload is malformed.
@@ -633,7 +643,7 @@ pub(crate) fn parse_sequence_scc_config_with_reader<O: SyntaxObserver>(
 }
 
 /// `sequence_transform_quant_entropy_config()` (AV2 v1.0.0 § 5.4.8 / § 6.4.8).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SequenceTqEntropyConfig {
     /// `enable_fsc`.
@@ -845,7 +855,7 @@ pub enum CdefOnSkipTxfm {
 }
 
 /// `sequence_filter_config()` (AV2 v1.0.0 § 5.4.10 / § 6.4.10).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SequenceFilterConfig {
     /// `disable_loopfilters_across_tiles`.
@@ -878,10 +888,22 @@ pub struct SequenceFilterConfig {
     pub df_par_bits_minus_2: u8,
 }
 
+impl SequenceFilterConfig {
+    /// Returns `lr_tools_disable[is_chroma][tool]` for `tool` in `{1 (PC_WIENER), 2 (WIENER_NONSEP)}`.
+    #[inline]
+    #[must_use]
+    pub const fn lr_tool_disabled(&self, is_chroma: bool, tool: usize) -> bool {
+        match (is_chroma, tool) {
+            (false, 1) => self.lr_pc_wiener_disabled,
+            (false, 2) => self.lr_wiener_nonsep_disabled,
+            (true, 1) => self.lr_uv_pc_wiener_disabled,
+            (true, 2) => self.lr_uv_wiener_nonsep_disabled,
+            _ => false,
+        }
+    }
+}
+
 /// Parses `sequence_filter_config()` (AV2 v1.0.0 § 5.4.10).
-///
-/// `seq_sb_size` is `get_seq_sb_size()` from the partition config; it gates
-/// `gdf_unit_matches_sb_size`. Only sequence-level filter tool flags are read.
 ///
 /// # Errors
 /// Returns [`Error::UnexpectedEof`] if the payload ends mid-field.
@@ -991,12 +1013,7 @@ pub struct SequenceTileConfig {
     /// Parsed `tile_params()` (§ 5.18.7.3), present when tile info is signalled and the
     /// sequence level is not reserved.
     pub params: Option<TileParams>,
-    /// `SeqSbColStarts[0..SeqTileCols]` (AV2 § 5.4.2: the `sbColStarts` returned by the
-    /// `tile_params()` call at mirror
-    /// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-2` :654-656). Recorded at parse
-    /// time so the frame § 5.18.7.4 non-uniform `reuse_tile_params()` branch can rebuild
-    /// the layout. Empty when tile info is not signalled or the level is reserved (no
-    /// parsed [`Self::params`]). Bounded by `MAX_TILE_COLS`.
+    /// `SeqSbColStarts[0..SeqTileCols]` (AV2 § 5.4.2: the `sbColStarts` returned by the `tile_params()` call at mirror `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-2` :654-656). Recorded at parse time so the frame § 5.18.7.4 non-uniform `reuse_tile_params()` branch can rebuild the layout. Empty when tile info is not signalled or the level is reserved (no parsed [`Self::params`]). Bounded by `MAX_TILE_COLS`.
     pub seq_sb_col_starts: std::sync::Arc<[u32]>,
     /// `SeqSbRowStarts[0..SeqTileRows]` (AV2 § 5.4.2; the `sbRowStarts` companion of
     /// [`Self::seq_sb_col_starts`]). Bounded by `MAX_TILE_ROWS`.
@@ -1004,9 +1021,7 @@ pub struct SequenceTileConfig {
 }
 
 impl SequenceTileConfig {
-    /// Returns the owning Feature ID if tile info is present but `tile_params()` could
-    /// not be parsed because `seq_level_idx` is a reserved (non-conformant) level with
-    /// no defined tile bit layout. `None` for any valid sequence header.
+    /// Returns the owning Feature ID if tile info is present but `tile_params()` could not be parsed because `seq_level_idx` is a reserved (non-conformant) level with no defined tile bit layout. `None` for any valid sequence header.
     #[must_use]
     pub const fn unimplemented_at(&self) -> Option<&'static str> {
         if self.seq_tile_info_present_flag && self.params.is_none() {
@@ -1019,17 +1034,6 @@ impl SequenceTileConfig {
 
 /// Parses `sequence_tile_config()` (AV2 § 5.4.2), including `tile_params()`
 /// (§ 5.18.7.3) when `seq_tile_info_present_flag` is set.
-///
-/// `tile_params_input` carries the frame dimensions, superblock size, tier, and level
-/// that `tile_params()` needs; the caller builds it from the parsed general header and
-/// partition config (`is_bridge` is `false` at the sequence call site). A reserved
-/// `seq_level_idx` has no defined tile bit layout, so the params are left `None` (a
-/// bounded residual reported by [`SequenceTileConfig::unimplemented_at`]).
-///
-/// The `tile_params()` call at AV2 § 5.4.2 returns `SeqSbColStarts` / `SeqSbRowStarts`
-/// (mirror `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-2` :654-656); these are
-/// retained on [`SequenceTileConfig`] for the frame § 5.18.7.4 non-uniform
-/// `reuse_tile_params()` branch.
 ///
 /// # Errors
 /// Returns descriptor errors or [`Error::UnexpectedEof`] if the payload ends mid-field.
@@ -1085,7 +1089,5 @@ pub(crate) fn parse_sequence_tile_config_with_reader<O: SyntaxObserver>(
     })
 }
 
-/// The largest `NumRefFrames` a sequence header can signal (AV2 v1.0.0 § 5.5.2):
-/// `num_ref_frames_minus_1` is `f(4)`, so the reference store never holds more
-/// than sixteen slots.
+/// The largest `NumRefFrames` a sequence header can signal (AV2 v1.0.0 § 5.5.2): `num_ref_frames_minus_1` is `f(4)`, so the reference store never holds more than sixteen slots.
 pub const MAX_REF_FRAMES: usize = 16;

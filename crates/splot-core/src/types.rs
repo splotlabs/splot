@@ -69,8 +69,6 @@ impl EmbeddedLayerId {
 }
 
 /// `obu_xlayer_id`: extended layer id of an OBU (5 bits; AV2 § 6.2.2).
-///
-/// The value [`GLOBAL_XLAYER_ID`] (31) denotes global scope.
 #[derive(
     Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -107,9 +105,6 @@ impl ExtendedLayerId {
 }
 
 /// AV2 OBU type (`obu_type`; AV2 v1.0.0 Table 6.1).
-///
-/// Raw values `26..=31` (and any other out-of-range value) are preserved as
-/// [`ObuType::Reserved`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ObuType {
     /// `0` — reserved.

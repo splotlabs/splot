@@ -18,10 +18,7 @@ const F8: u32 = 8;
 const TIMING_F32: u32 = 32;
 const ASPECT_RATIO_EXTENDED_SAR: u8 = 255;
 
-/// Writes a `content_interpretation_obu()` body (AV2 v1.0.0 § 5.15), the inverse of
-/// [`crate::headers::content_interpretation::parse_content_interpretation`]. The OBU
-/// header and the extensible OBU tail are the dispatch's job
-/// ([`crate::write::write_complete_obu`]); this writes the typed body only.
+/// Writes a `content_interpretation_obu()` body (AV2 v1.0.0 § 5.15), the inverse of [`crate::headers::content_interpretation::parse_content_interpretation`]. The OBU header and the extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.

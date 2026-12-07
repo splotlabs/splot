@@ -10,7 +10,7 @@ use crate::headers::{InterFrameParams, SwitchFrameParams, build_inter_frame_head
 use splot_core::headers::frame::{FrameHeaderParseInput, parse_frame_header_core};
 use splot_core::headers::sequence::ChromaFormatIdc;
 
-fn base_stream(ext_seg: bool, chroma: ChromaFormatIdc) -> (SequenceHeader, CoreSeqView) {
+fn base_stream(ext_seg: bool, chroma: ChromaFormatIdc) -> (SequenceHeader, SequenceHeader) {
     let params = EncoderStreamParams {
         width: 136,
         height: 72,
@@ -23,7 +23,7 @@ fn base_stream(ext_seg: bool, chroma: ChromaFormatIdc) -> (SequenceHeader, CoreS
         },
     };
     let seq = build_encoder_sequence_header(&params).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     (seq, view)
 }
 
@@ -308,7 +308,7 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
         },
     })
     .unwrap();
-    let ras_view = CoreSeqView::from_sequence(&ras_seq).unwrap();
+    let ras_view = ras_seq.clone();
     let mut ras_slots = RefSlots::after_key();
     ras_slots.widths = [128; 8];
     ras_slots.heights = [128; 8];
@@ -318,7 +318,7 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
         base_q_idx: 100,
         order_hint: 1,
         primary_slot: None,
-        refresh_frame_flags: ((1 << ras_view.num_ref_frames) - 1) & !1,
+        refresh_frame_flags: ((1 << ras_view.inter.unwrap().num_ref_frames) - 1) & !1,
         show_frame: true,
         switch: Some(SwitchFrameParams::Ras { long_term_id: 3 }),
         tx: KeyFrameTxParams {

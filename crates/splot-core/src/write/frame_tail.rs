@@ -11,9 +11,7 @@ use crate::write::error::{WriteError, WriteResult};
 const FGM_ID_MAX_PLUS_1: u8 = 8;
 const REDUCED_TX_SET_MAX_PLUS_1: u8 = 4;
 
-/// Writes `read_tx_mode()` (AV2 v1.0.0 § 5.18.8.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-8-1`), the inverse of
-/// [`crate::headers::frame::read_tx_mode`].
+/// Writes `read_tx_mode()` (AV2 v1.0.0 § 5.18.8.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-8-1`), the inverse of [`crate::headers::frame::read_tx_mode`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -38,9 +36,7 @@ pub fn write_tx_mode(
     writer.write_bit(bit)
 }
 
-/// Writes `film_grain_config()` (AV2 v1.0.0 § 5.18.10.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-10-1`), the inverse of
-/// [`crate::headers::frame::parse_film_grain_config`].
+/// Writes `film_grain_config()` (AV2 v1.0.0 § 5.18.10.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-10-1`), the inverse of [`crate::headers::frame::parse_film_grain_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -107,10 +103,7 @@ fn check_film_grain_encodable(fg: FilmGrainConfig, input: FrameTailInput) -> Wri
     Ok(())
 }
 
-/// Writes the § 5.18.2 intra tail (AV2 v1.0.0 § 5.18.2,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`), the inverse of
-/// [`crate::headers::frame::parse_intra_tail`]: `read_tx_mode()`, the no-bit intra inferences,
-/// `reduced_tx_set` `f(2)`, and `film_grain_config()`.
+/// Writes the § 5.18.2 intra tail (AV2 v1.0.0 § 5.18.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`), the inverse of [`crate::headers::frame::parse_intra_tail`]: `read_tx_mode()`, the no-bit intra inferences, `reduced_tx_set` `f(2)`, and `film_grain_config()`.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
