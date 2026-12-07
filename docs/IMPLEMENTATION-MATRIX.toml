@@ -22660,3 +22660,35 @@ tests = ["crates/splot-encode/src/tx_choice.rs::tests::tx_eob_skip_thresholds_an
 commands = ["cargo test -p splot-encode tx_eob_skip --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_tx_eob_skip_frames_like_splot --locked -- --include-ignored"]
 fixtures = []
 diagnostics = []
+
+[[feature]]
+id = "ENC-FAST-FILTER-SEARCH"
+name = "Fast per-frame-kind in-loop filter search"
+category = "encoder"
+kind = "encoder-tool"
+spec_sections = []
+sources = []
+crate = "splot-encode"
+module = "crates/splot-encode/src/loop_filter.rs"
+change_id = "feat/encode-fast-filter-search"
+owner = "encoder"
+risk = "low"
+notes = "PresetParams::fast_filter_search (Levels<u8> in 0..=3, default 0 in every PRESETS row for Pass-1 byte-identity). Level 1 probes 4 coarse CDEF entries plus 2 neighbors with cdef_strengths <= 4, caps GDF to 4 candidates, and skips Wiener-NS normal-equation refit when the temporal reference bank improves plane SSE by at least 2%. Level 2 uses 4 coarse CDEF entries with cdef_strengths <= 2 and tied chroma strength, skips Wiener-NS least-squares fitting in favor of PC-Wiener or temporal banks, caps GDF to 2 candidates, and evaluates only the first CCSO ladder entry without band-only or edge-classifier variants. Level 3 uses qindex-default deblocking, a 2-candidate single-set CDEF check, skips CCSO/Wiener-NS/GDF on non-reference frames, and skips pass-2 tile replay when no tile-level filter syntax is active."
+
+[feature.status]
+mapped = "done"
+types = "not-applicable"
+parse = "not-applicable"
+validate = "done"
+write = "not-applicable"
+encode = "done"
+decode_check = "done"
+tests = "done"
+avm_diff = "done"
+perf = "done"
+
+[feature.proof]
+tests = ["crates/splot-encode/src/loop_filter_tests.rs::fast_filter_search_helpers_and_frame_context_match_coder", "crates/splot-encode/src/loop_filter_tests.rs::fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic", "crates/splot-encode/src/loop_filter_tests.rs::avm_decodes_fast_filter_search_frames_like_splot", "crates/splot-encode/src/preset_tests.rs::every_field_is_monotone_from_slow_to_fast"]
+commands = ["cargo test -p splot-encode fast_filter_search --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_fast_filter_search_frames_like_splot --locked -- --include-ignored"]
+fixtures = []
+diagnostics = []

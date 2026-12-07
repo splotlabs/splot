@@ -198,6 +198,8 @@ impl Search<'_> {
             .map_or_else(Vec::new, |cdf| vec![0u16; cdf.len()]);
         let mut best: Option<(i128, FrameGdf, Vec<u8>)> = None;
         for (gdf, core, deltas) in tried {
+            #[cfg(test)]
+            super::record_trial(self.trial_counts.as_ref(), |c| &c.gdf_candidates);
             let (flags, cost) = match (grid, start.as_deref()) {
                 (Some(grid), Some(start)) => {
                     self.gdf_flags(&core, grid, &deltas, start, &mut row)?

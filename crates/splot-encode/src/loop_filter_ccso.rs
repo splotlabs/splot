@@ -64,6 +64,11 @@ pub(super) struct CcsoInput<'a> {
     /// With `reuse`, a plane may also take `sb_reuse_ccso`: the saved
     /// `ccso_blk` flags of a reference (`ccso_reuse` 2).
     pub(super) reuse_blocks: bool,
+    /// When true (`fast_filter_search >= 2`), evaluate only the first ladder
+    /// candidate without band-only or edge-classifier variants.
+    pub(super) fast: bool,
+    #[cfg(test)]
+    pub(super) trial_counts: Option<&'a std::sync::Arc<super::TrialCounts>>,
 }
 
 /// The CCSO parameters of each plane and `ccso_blk` per plane and unit.
@@ -155,6 +160,16 @@ pub(super) fn search(
     candidates: usize,
     bo_band_log2: u8,
 ) -> Result<CcsoChoice> {
+    let candidates = if input.fast {
+        candidates.min(1)
+    } else {
+        candidates
+    };
+    let bo_band_log2 = if input.fast {
+        bo_band_log2.min(3)
+    } else {
+        bo_band_log2
+    };
     let grid = CcsoGrid::new(input.seq, input.core).map_err(coding("ccso grid"))?;
     let ladder = &ladder(candidates);
     let planes = if input.filtered.plane(PlaneId::U).is_some() {
@@ -192,8 +207,8 @@ pub(super) fn search(
             .map_err(coding("ccso_blk CDF"))?;
         let mut merged_buf = Vec::new();
         let mut best: Option<PlaneChoice> = None;
-        for variant in
-            variants(ladder, bo_band_log2).filter(|variant| !forced() || variant.band_log2 > 3)
+        for variant in variants(ladder, bo_band_log2, input.fast)
+            .filter(|variant| !forced() || variant.band_log2 > 3)
         {
             if variant.stats_log2 == 6 {
                 merge_into(&bands, variant, &mut merged_buf);
@@ -213,7 +228,7 @@ pub(super) fn search(
         }
         let mut reuse = reuse_choices(input, (plane, &cdfs, grid), &reused)?;
         for (ref_index, on) in reused.blocks(plane) {
-            for variant in variants(ladder, bo_band_log2) {
+            for variant in variants(ladder, bo_band_log2, input.fast) {
                 if variant.stats_log2 == 6 {
                     merge_into(&bands, variant, &mut merged_buf);
                 } else {
@@ -484,11 +499,15 @@ fn ladder(count: usize) -> Vec<(u8, u8, u8)> {
 /// with `ccso_ext_filter` and `ccso_quant_idx` `0` (one per scale), and the
 /// band and edge classes of each candidate; then the band offsets of those
 /// candidates with `ccso_max_band_log2` `4..=bo_band_log2`.
-fn variants(ladder: &[(u8, u8, u8)], bo_band_log2: u8) -> impl Iterator<Item = Variant> + '_ {
+fn variants(
+    ladder: &[(u8, u8, u8)],
+    bo_band_log2: u8,
+    fast: bool,
+) -> impl Iterator<Item = Variant> + '_ {
     let wide = ladder
         .iter()
         .enumerate()
-        .filter(|&(_, &(ext, _, quant))| (ext, quant) == (0, 0))
+        .filter(move |&(_, &(ext, _, quant))| !fast && (ext, quant) == (0, 0))
         .flat_map(move |(candidate, _)| {
             (4..=bo_band_log2).map(move |band_log2| Variant {
                 candidate,
@@ -501,9 +520,9 @@ fn variants(ladder: &[(u8, u8, u8)], bo_band_log2: u8) -> impl Iterator<Item = V
     ladder
         .iter()
         .enumerate()
-        .flat_map(|(candidate, &(ext, scale, quant))| {
-            let edge = ccso_quant_step(scale, quant) != 0;
-            let bo_only = (ext, quant) == (0, 0);
+        .flat_map(move |(candidate, &(ext, scale, quant))| {
+            let edge = !fast && ccso_quant_step(scale, quant) != 0;
+            let bo_only = !fast && (ext, quant) == (0, 0);
             (0..4u8).flat_map(move |band_log2| {
                 let variant = |bo_only, edge_clf| Variant {
                     candidate,
@@ -549,6 +568,8 @@ fn evaluate(
     (ladder, variant): (&[(u8, u8, u8)], Variant),
     (fixed, flags): (FixedParams<'_>, Option<&[bool]>),
 ) -> Result<PlaneChoice> {
+    #[cfg(test)]
+    super::record_trial(input.trial_counts, |c| &c.ccso_variants);
     let (ext_filter, scale, quant) = ladder[variant.candidate];
     let classes = variant.classes();
     let unit_count = merged.len() / classes;

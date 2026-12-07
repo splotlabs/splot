@@ -70,6 +70,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.subpel_depth <= slow.subpel_depth);
         assert!(fast.eighth_pel_max_qindex <= slow.eighth_pel_max_qindex);
         assert!(fast.loop_filter_search <= slow.loop_filter_search);
+        assert!(at_most(&slow.fast_filter_search, &fast.fast_filter_search));
         assert!(fast.mini_gop_size <= slow.mini_gop_size);
         assert!(fast.bitrate_mini_gop_size <= slow.bitrate_mini_gop_size);
         assert!(fast.lookahead_frames <= slow.lookahead_frames);
@@ -460,6 +461,8 @@ fn validate_rejects_unsupported_ranges() {
         (&[("chroma_lambda_pct", "24")], "chroma_lambda_pct"),
         (&[("chroma_lambda_pct", "201")], "chroma_lambda_pct"),
         (&[("tx_eob_skip", "3")], "tx_eob_skip"),
+        (&[("fast_filter_search", "4")], "fast_filter_search"),
+        (&[("fast_filter_search", "0,1,2,4")], "fast_filter_search"),
         (&[("cdef_strengths", "0")], "cdef_strengths"),
         (&[("ccso_candidates", "113")], "ccso_candidates"),
         (&[("ccso_bo_band_log2", "7")], "ccso_bo_band_log2"),
