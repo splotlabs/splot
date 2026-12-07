@@ -4553,7 +4553,7 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/sequence.rs::minimal_intra"]
+tests = ["crates/splot-core/src/write/frame_header_core_tests.rs::tests"]
 commands = ["cargo test -p splot-core frame_header_core"]
 fixtures = []
 diagnostics = []
@@ -4585,7 +4585,7 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/sequence.rs::minimal_intra"]
+tests = ["crates/splot-core/src/write/frame_header_core_tests.rs::tests"]
 commands = ["cargo test -p splot-core frame_header_core"]
 fixtures = []
 diagnostics = []

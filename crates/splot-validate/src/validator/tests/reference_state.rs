@@ -557,12 +557,29 @@ fn tip_ref_pair_validation_and_truncation_safety() {
         .and_then(|d| d.byte_offset)
         .expect("annex_b fixture contains TIP OBU")
         .get() as usize;
-    let cut = (tip_pos + 3).min(annex_b.len().saturating_sub(1));
-    assert!(tip_pos > 0 && cut > tip_pos);
-    let report = validate(&annex_b[..cut]);
-    assert!(!has_err(
-        &report,
-        "frame-header/tip-ref-pair-ineligible-frame-type"
-    ));
-    assert!(!report.is_conformant());
+    let obus = splot_core::annexb::parse_annex_b_obus(&annex_b).unwrap();
+    let mut prefix = splot_core::write::BitWriter::new();
+    let mut tip_obu = None;
+    for o in obus {
+        if o.offset.get() as usize == tip_pos {
+            tip_obu = Some(o);
+            break;
+        }
+        splot_core::write::write_annexb_obu(&mut prefix, &o.header, o.payload).unwrap();
+    }
+    let tip_obu = tip_obu.expect("located TIP OBU in Annex B stream");
+    let prefix_bytes = prefix.into_bytes();
+    let mut truncated = prefix_bytes;
+    let mut w = splot_core::write::BitWriter::new();
+    splot_core::write::write_annexb_obu(&mut w, &tip_obu.header, &tip_obu.payload[..2]).unwrap();
+    truncated.extend_from_slice(&w.into_bytes());
+    let report = validate(&truncated);
+    assert!(
+        has_err(&report, "frame-header/truncated-frame-header"),
+        "expected truncated TIP frame header: {report}"
+    );
+    assert!(
+        !has_err(&report, "frame-header/tip-ref-pair-ineligible-frame-type"),
+        "truncated TIP header must not fire tip-ref-pair error: {report}"
+    );
 }

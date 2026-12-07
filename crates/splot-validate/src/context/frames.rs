@@ -1254,19 +1254,14 @@ pub(super) struct ReferenceStateTracker {
     layers: [Option<Box<ReferenceHeaderState>>; 32],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum FrameRefUpdate {
-    ClkReset {
-        num_ref_frames: usize,
-        refresh_frame_flags: u32,
-        facts: RefSlotFacts,
-        saved_gm: (SavedGlobalMotionOrderHints, SavedGlobalMotionParams),
-    },
     Refresh {
+        clk_reset: Option<usize>,
         refresh_frame_flags: u32,
         is_key_or_switch: bool,
         facts: RefSlotFacts,
-        saved_gm: (SavedGlobalMotionOrderHints, SavedGlobalMotionParams),
+        saved_gm: Box<(SavedGlobalMotionOrderHints, SavedGlobalMotionParams)>,
     },
     SefNoUpdate,
     PoisonAll,
@@ -1275,27 +1270,21 @@ pub(super) enum FrameRefUpdate {
 impl ReferenceStateTracker {
     pub(super) fn apply(&mut self, xlayer: ExtendedLayerId, update: &FrameRefUpdate) {
         let layer = self.layers[usize::from(xlayer.get())].get_or_insert_default();
-        match *update {
-            FrameRefUpdate::ClkReset {
-                num_ref_frames,
-                refresh_frame_flags,
-                facts,
-                saved_gm,
-            } => {
-                layer.clk_reset(num_ref_frames);
-                layer.apply_refresh(refresh_frame_flags, true, facts);
-                layer.set_saved_gm(refresh_frame_flags, true, saved_gm.0, saved_gm.1);
-            }
+        match update {
             FrameRefUpdate::Refresh {
+                clk_reset,
                 refresh_frame_flags,
                 is_key_or_switch,
                 facts,
                 saved_gm,
             } => {
-                layer.apply_refresh(refresh_frame_flags, is_key_or_switch, facts);
+                if let Some(n) = *clk_reset {
+                    layer.clk_reset(n);
+                }
+                layer.apply_refresh(*refresh_frame_flags, *is_key_or_switch, *facts);
                 layer.set_saved_gm(
-                    refresh_frame_flags,
-                    is_key_or_switch,
+                    *refresh_frame_flags,
+                    *is_key_or_switch,
                     saved_gm.0,
                     saved_gm.1,
                 );
@@ -1331,10 +1320,8 @@ impl ReferenceStateTracker {
             .as_deref()
             .map_or(RefSlotState::Unknown, |layer| layer.slot(idx))
     }
-    pub(super) fn layer_slots(&self, xlayer: ExtendedLayerId) -> &[RefSlotState] {
-        self.layers[usize::from(xlayer.get())]
-            .as_deref()
-            .map_or(&[], |layer| layer.slots.as_slice())
+    pub(super) fn layer(&self, xlayer: ExtendedLayerId) -> Option<&ReferenceHeaderState> {
+        self.layers[usize::from(xlayer.get())].as_deref()
     }
 
     #[expect(clippy::option_option)]
@@ -1391,6 +1378,7 @@ impl ValidatorContext {
             self.reference_state
                 .apply(header.extended_layer_id, &update);
             if let FrameRefUpdate::Refresh {
+                clk_reset: None,
                 refresh_frame_flags,
                 ..
             } = update
@@ -1424,16 +1412,10 @@ impl ValidatorContext {
         if core.show_existing_frame == Some(true) {
             return FrameRefUpdate::SefNoUpdate;
         }
-        let quantizer = core
-            .quantization_params
-            .map(|q| (q.base_q_idx, q.delta_q_u_ac, q.delta_q_v_ac))
-            .or_else(|| {
-                infer_tip_output_quantizer(
-                    core,
-                    obu.header.extended_layer_id,
-                    &self.reference_state,
-                )
-            });
+        let quantizer = ReferenceHeaderState::effective_quantizer(
+            self.reference_state.layer(obu.header.extended_layer_id),
+            core,
+        );
         let (
             Some(refresh_frame_flags),
             Some(frame_type),
@@ -1474,26 +1456,21 @@ impl ValidatorContext {
             tlayer_id: obu.header.temporal_layer_id.get(),
             num_total_refs,
         };
-        let saved_gm = (saved_order_hints, saved_gm_params);
-        if core.starts_cvs && obu.header.obu_type == ObuType::ClosedLoopKey {
-            let num_ref_frames = self.active_sequence_by_xlayer
-                [usize::from(obu.header.extended_layer_id.get())]
-            .and_then(|seq_id| {
-                self.hls
-                    .sequence_header(obu.header.extended_layer_id, seq_id)
-            })
-            .and_then(|seq| seq.inter.as_ref())
-            .map_or(MAX_REF_FRAMES, |inter| usize::from(inter.num_ref_frames));
-            return FrameRefUpdate::ClkReset {
-                num_ref_frames,
-                refresh_frame_flags,
-                facts,
-                saved_gm,
-            };
-        }
+        let saved_gm = Box::new((saved_order_hints, saved_gm_params));
+        let clk_reset =
+            (core.starts_cvs && obu.header.obu_type == ObuType::ClosedLoopKey).then(|| {
+                self.active_sequence_by_xlayer[usize::from(obu.header.extended_layer_id.get())]
+                    .and_then(|seq_id| {
+                        self.hls
+                            .sequence_header(obu.header.extended_layer_id, seq_id)
+                    })
+                    .and_then(|seq| seq.inter.as_ref())
+                    .map_or(MAX_REF_FRAMES, |inter| usize::from(inter.num_ref_frames))
+            });
         FrameRefUpdate::Refresh {
+            clk_reset,
             refresh_frame_flags,
-            is_key_or_switch: is_key_or_switch(frame_type),
+            is_key_or_switch: clk_reset.is_some() || is_key_or_switch(frame_type),
             facts,
             saved_gm,
         }
@@ -1618,8 +1595,11 @@ impl ValidatorContext {
         if inter
             .tip_frame_mode
             .is_some_and(|mode| mode != TipFrameMode::Disabled)
-            && let Some([(past_slot, past), (future_slot, future)]) =
-                tip_reference_pair(core, inter, xlayer, &self.reference_state)
+            && let Some(order_hint) = core.order_hint
+            && let Some([(past_slot, past), (future_slot, future)]) = self
+                .reference_state
+                .layer(xlayer)
+                .and_then(|s| s.tip_reference_pair(order_hint, &inter.ref_frame_idx))
             && !past.is_motion_field_eligible_by_frame_type()
             && !future.is_motion_field_eligible_by_frame_type()
         {
@@ -1635,51 +1615,4 @@ impl ValidatorContext {
             );
         }
     }
-}
-
-fn tip_reference_pair<'a>(
-    core: &FrameHeaderCore,
-    inter: &InterControl,
-    xlayer: ExtendedLayerId,
-    reference_state: &'a ReferenceStateTracker,
-) -> Option<[(u32, &'a RefSlotFacts); 2]> {
-    use splot_core::headers::frame::{REFS_PER_FRAME, ReferenceOrder, ReferenceOrderEntry};
-    use splot_core::tile::InlineVec;
-    let current = i32::try_from(core.order_hint?).ok()?;
-    let slots = reference_state.layer_slots(xlayer);
-    let facts = |index: usize| slots.get(index).and_then(RefSlotState::facts);
-    let mut refs = InlineVec::<ReferenceOrderEntry, REFS_PER_FRAME>::default();
-    for &slot in &inter.ref_frame_idx {
-        let index = slot as usize;
-        let hint = facts(index)?.order_hint;
-        if hint != RESTRICTED_ORDER_HINT {
-            refs.push(ReferenceOrderEntry::new(index, hint)?)?;
-        }
-    }
-    let [past, future] = ReferenceOrder::new(&mut refs, current).tip_pair()?;
-    Some([
-        (past.index as u32, facts(past.index)?),
-        (future.index as u32, facts(future.index)?),
-    ])
-}
-
-fn infer_tip_output_quantizer(
-    core: &FrameHeaderCore,
-    xlayer: ExtendedLayerId,
-    reference_state: &ReferenceStateTracker,
-) -> Option<(u32, i32, i32)> {
-    let inter = core.inter.as_ref()?;
-    if inter.tip_frame_mode != Some(TipFrameMode::AsOutput) {
-        return None;
-    }
-    let [(_, past), (_, future)] = tip_reference_pair(core, inter, xlayer, reference_state)?;
-    Some((
-        u32::try_from((u64::from(past.base_q_idx) + u64::from(future.base_q_idx) + 1) >> 1).ok()?,
-        ((i64::from(past.delta_q_u_ac) + i64::from(future.delta_q_u_ac) + 1) >> 1)
-            .try_into()
-            .ok()?,
-        ((i64::from(past.delta_q_v_ac) + i64::from(future.delta_q_v_ac) + 1) >> 1)
-            .try_into()
-            .ok()?,
-    ))
 }

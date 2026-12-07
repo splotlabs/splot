@@ -8,11 +8,12 @@ use std::sync::Arc;
 use crate::headers::sequence::{MAX_NUM_MLAYERS, MAX_REF_FRAMES, MLayerPresenceMap};
 use crate::types::{EmbeddedLayerId, ObuType};
 
-use super::get_ref_frames::RESTRICTED_ORDER_HINT;
+use super::get_ref_frames::{RESTRICTED_ORDER_HINT, ReferenceOrder, ReferenceOrderEntry};
 use super::global_motion::{
     GlobalMotionRef, REFS_PER_FRAME, SavedGlobalMotionOrderHints, SavedGlobalMotionParams,
 };
-use super::info::FrameType;
+use super::info::{FrameHeaderCore, FrameType};
+use super::inter::TipFrameMode;
 use super::restoration::{LrParams, SlotFrameFilterTaps};
 
 /// Identity global-motion state for a frame with no references (§ 7.23).
@@ -481,6 +482,64 @@ impl ReferenceHeaderState {
             }
         }
         mask
+    }
+
+    /// Selects the § 7.9 TIP past/future reference pair for `order_hint` and `ref_frame_idx`.
+    #[must_use]
+    pub fn tip_reference_pair(
+        &self,
+        order_hint: u32,
+        ref_frame_idx: &[u32],
+    ) -> Option<[(u32, &RefSlotFacts); 2]> {
+        let current = i32::try_from(order_hint).ok()?;
+        let mut refs = crate::tile::InlineVec::<ReferenceOrderEntry, REFS_PER_FRAME>::default();
+        for &slot in ref_frame_idx {
+            let index = slot as usize;
+            let hint = self.valid_facts(index)?.order_hint;
+            if hint != RESTRICTED_ORDER_HINT {
+                refs.push(ReferenceOrderEntry::new(index, hint)?)?;
+            }
+        }
+        let [past, future] = ReferenceOrder::new(&mut refs, current).tip_pair()?;
+        Some([
+            (past.index as u32, self.valid_facts(past.index)?),
+            (future.index as u32, self.valid_facts(future.index)?),
+        ])
+    }
+
+    /// Returns `(base_q_idx, delta_q_u_ac, delta_q_v_ac)` from `core`, inferring § 5.18.2 TIP output quantizer from `state` when omitted.
+    #[must_use]
+    pub fn effective_quantizer(
+        state: Option<&Self>,
+        core: &FrameHeaderCore,
+    ) -> Option<(u32, i32, i32)> {
+        if let Some(q) = core.quantization_params {
+            return Some((q.base_q_idx, q.delta_q_u_ac, q.delta_q_v_ac));
+        }
+        let inter = core.inter.as_ref()?;
+        if inter.tip_frame_mode != Some(TipFrameMode::AsOutput) {
+            return None;
+        }
+        let [(_, past), (_, future)] =
+            state?.tip_reference_pair(core.order_hint?, &inter.ref_frame_idx)?;
+        let avg = |a: i64, b: i64| (a + b + 1) >> 1;
+        Some((
+            u32::try_from(avg(
+                i64::from(past.base_q_idx),
+                i64::from(future.base_q_idx),
+            ))
+            .ok()?,
+            i32::try_from(avg(
+                i64::from(past.delta_q_u_ac),
+                i64::from(future.delta_q_u_ac),
+            ))
+            .ok()?,
+            i32::try_from(avg(
+                i64::from(past.delta_q_v_ac),
+                i64::from(future.delta_q_v_ac),
+            ))
+            .ok()?,
+        ))
     }
 
     fn open_loop_refresh_mask(&self) -> Option<u32> {

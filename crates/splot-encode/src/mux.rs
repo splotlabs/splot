@@ -829,18 +829,15 @@ fn inspect_frame_obu(
     };
     let immediate = core.immediate_output_frame.unwrap_or(false);
     let implicit = core.implicit_output_frame.unwrap_or(false);
-    if let (Some(lsb), Some(full), Some(refresh)) = (
+    if let (Some(lsb), Some(full), Some(refresh), Some((base_q_idx, delta_q_u_ac, delta_q_v_ac))) = (
         core.order_hint_lsb,
         resolved_full_hint,
         core.refresh_frame_flags,
+        ReferenceHeaderState::effective_quantizer(Some(ref_order), &core),
     ) {
         let frame_type = core.frame_type.unwrap_or(FrameType::Key);
         let is_key_or_switch = matches!(frame_type, FrameType::Key | FrameType::Switch);
         let (num_total_refs, saved_hints, saved_gm) = core.saved_global_motion_state();
-        let (base_q_idx, delta_q_u_ac, delta_q_v_ac) =
-            core.quantization_params.map_or((0, 0, 0), |q| {
-                (q.base_q_idx, q.delta_q_u_ac, q.delta_q_v_ac)
-            });
         let facts = RefSlotFacts {
             order_hint: full,
             order_hint_lsb: lsb,

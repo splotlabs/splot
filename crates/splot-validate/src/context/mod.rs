@@ -13,9 +13,8 @@ use splot_core::headers::content_interpretation::ContentInterpretation;
 use splot_core::headers::film_grain::{FilmGrainObu, FilmGrainScalingPoint, MAX_FILM_GRAIN};
 use splot_core::headers::frame::{
     CCSO_BAND_NUM, CcsoParams, FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus,
-    FrameHeaderPrefix, FrameType, InterControl, RESTRICTED_ORDER_HINT, RefSlotFacts, RefSlotState,
-    ReferenceHeaderState, SetupQmParams, TileInfo, TipFrameMode, is_key_or_switch,
-    parse_frame_header_core, parse_frame_header_prefix,
+    FrameHeaderPrefix, FrameType, RefSlotFacts, RefSlotState, ReferenceHeaderState, SetupQmParams,
+    TileInfo, TipFrameMode, is_key_or_switch, parse_frame_header_core, parse_frame_header_prefix,
 };
 use splot_core::headers::layer_config_record::{
     LayerConfigurationRecord, LcrGlobalInfo, LcrRepInfo,
