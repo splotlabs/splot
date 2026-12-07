@@ -85,7 +85,7 @@ pub(crate) fn estimate(
         };
         for reference in references {
             if level >= 2 {
-                let Some(motion) = lookahead.motion_blocks_only(display, reference, sources) else {
+                let Some(motion) = lookahead.motion_blocks_only(display, reference) else {
                     continue;
                 };
                 let (Some(now), Some(then)) = (sources(display), sources(reference)) else {
@@ -112,7 +112,7 @@ pub(crate) fn estimate(
                 }
                 continue;
             }
-            let Some(motion) = lookahead.motion(display, reference, sources) else {
+            let Some(motion) = lookahead.motion(display, reference) else {
                 continue;
             };
             let pairs = pairs(motion, &intra, (cols, rows), block);

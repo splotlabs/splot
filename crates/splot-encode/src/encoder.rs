@@ -803,19 +803,19 @@ impl Encoder {
                 self.lookahead.block_luma(),
             ),
         });
-        let (pending, last_coded) = (&self.pending, &self.last_coded);
-        let sources = |display: u64| match display.checked_sub(next) {
-            Some(index) => pending.get(usize::try_from(index).ok()?),
-            None => last_coded.as_ref().filter(|_| display + 1 == next),
-        };
         self.lookahead
             .prefetch_pairs(&plan_motion_pairs(&plan, coded_before));
-        let model = tpl::analyze(&mut self.lookahead, &plan, coded_before, blocks, &sources);
+        let model = tpl::analyze(&mut self.lookahead, &plan, coded_before, blocks);
         self.cancel.check()?;
         if let Some(fields) = self.lookahead.fields() {
             self.coder.set_open_loop_motion(fields);
         }
         if self.coder.wants_global_motion() {
+            let (pending, last_coded) = (&self.pending, &self.last_coded);
+            let sources = |display: u64| match display.checked_sub(next) {
+                Some(index) => pending.get(usize::try_from(index).ok()?),
+                None => last_coded.as_ref().filter(|_| display + 1 == next),
+            };
             let lambda = crate::rd::Lambda::from_qindex(
                 u32::from(self.qindex_estimate()),
                 self.config.bit_depth,

@@ -181,12 +181,7 @@ impl Lookahead {
     /// `reference`; `None` when either frame is not held. The open-loop
     /// motion of the pair is searched once using the cached full-resolution
     /// levels held by the lookahead window and its blocks kept.
-    pub(crate) fn motion(
-        &mut self,
-        current: u64,
-        reference: u64,
-        _sources: Sources<'_>,
-    ) -> Option<&[BlockMotion]> {
+    pub(crate) fn motion(&mut self, current: u64, reference: u64) -> Option<&[BlockMotion]> {
         if !self.motion.contains_key(&(current, reference)) {
             let searched = self.search_pair((current, reference))?;
             self.keep((current, reference), searched);
@@ -199,6 +194,15 @@ impl Lookahead {
     /// pool when available and are committed in input order, so output does not
     /// depend on the thread count.
     pub(crate) fn prefetch_pairs(&mut self, pairs: &[(u64, u64)]) {
+        self.prefetch_pairs_with(pairs, Self::search_pair);
+    }
+
+    /// Implementation of [`Self::prefetch_pairs`] parameterized by the pair
+    /// search function.
+    fn prefetch_pairs_with<F>(&mut self, pairs: &[(u64, u64)], search: F)
+    where
+        F: Fn(&Self, (u64, u64)) -> Option<(FrameMotion, Vec<BlockMotion>)> + Send + Sync,
+    {
         if self.cancel.is_cancelled() {
             return;
         }
@@ -217,7 +221,7 @@ impl Lookahead {
             return;
         }
         let searched = map_pairs(self.pool.as_ref(), pending, |pair| {
-            (pair, self.search_pair(pair))
+            (pair, search(self, pair))
         });
         for (pair, result) in searched {
             if let Some(found) = result {
@@ -234,7 +238,6 @@ impl Lookahead {
         &self,
         current: u64,
         reference: u64,
-        _sources: Sources<'_>,
     ) -> Option<Cow<'_, [BlockMotion]>> {
         if let Some(cached) = self.motion.get(&(current, reference)) {
             return Some(Cow::Borrowed(cached.as_slice()));
@@ -462,7 +465,7 @@ pub(crate) mod tests {
             !lookahead.push(&frame(&config, 1, 4, 0), 1),
             "a pan is no cut"
         );
-        let motion = lookahead.motion(1, 0, &|_| None).unwrap();
+        let motion = lookahead.motion(1, 0).unwrap();
         assert!(
             motion.iter().filter(|block| block.mv == (-2, 0)).count() >= 18,
             "{motion:?}"
@@ -472,8 +475,8 @@ pub(crate) mod tests {
             "a new texture is a cut"
         );
         lookahead.retain_from(1);
-        assert!(lookahead.intra(0).is_none() && lookahead.motion(1, 0, &|_| None).is_none());
-        assert!(lookahead.motion(2, 1, &|_| None).is_some());
+        assert!(lookahead.intra(0).is_none() && lookahead.motion(1, 0).is_none());
+        assert!(lookahead.motion(2, 1).is_some());
     }
 
     /// Above 1080p the analysis runs on the quarter level in blocks of 32
@@ -491,7 +494,7 @@ pub(crate) mod tests {
         lookahead.push(&crate::hme::tests::smooth(&config, 0), 0);
         lookahead.push(&crate::hme::tests::moved(&config, 1, quadrant), 1);
         let intra = lookahead.intra(1).unwrap().to_vec();
-        let motion = lookahead.motion(1, 0, &|_| None).unwrap();
+        let motion = lookahead.motion(1, 0).unwrap();
         let clear = |v: usize, edge: usize, split: usize| {
             v >= 128 && v + 32 + 128 <= edge && (v + 32 + 128 <= split || v >= split + 128)
         };
@@ -516,7 +519,7 @@ pub(crate) mod tests {
         lookahead.push(&frame(&config, 0, 0, 0), 0);
         lookahead.push(&frame(&config, 1, 1, 0), 1);
         assert_eq!(lookahead.grid(), (1, 1));
-        let motion = lookahead.motion(1, 0, &|_| None).unwrap();
+        let motion = lookahead.motion(1, 0).unwrap();
         assert!(motion.len() == 1 && motion[0].cost < u32::MAX, "{motion:?}");
     }
 
@@ -549,18 +552,7 @@ pub(crate) mod tests {
     /// 1, 2 and 8 threads, as well as byte-identical encoded streams.
     #[test]
     fn prefetch_pairs_matches_across_thread_counts_and_uses_pool() {
-        let pool = WorkerPool::new(splot_parallel::ThreadCount::from_count_or_auto(2)).unwrap();
-        let mapped = map_pairs(Some(&pool), (0..16usize).collect(), |index| {
-            let on_worker = std::thread::current()
-                .name()
-                .is_some_and(|name| name.starts_with("splot-worker-"));
-            (index, on_worker)
-        });
-        assert_eq!(mapped.len(), 16);
-        for (expected, (index, on_worker)) in mapped.into_iter().enumerate() {
-            assert_eq!(index, expected);
-            assert!(on_worker, "item {index} did not run on the worker pool");
-        }
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let config = Config::new(192, 128);
         let frames: Vec<SourceFrame> = (0..9u64)
@@ -593,12 +585,36 @@ pub(crate) mod tests {
             for (index, src) in frames.iter().enumerate() {
                 lookahead.push(src, index as u64);
             }
-            lookahead.prefetch_pairs(&pairs);
+            assert!(!lookahead.motion.contains_key(&(8, 0)));
+            assert!(lookahead.kept_motion((8, 0)).is_none());
+            let worker_hits = AtomicUsize::new(0);
+            lookahead.prefetch_pairs_with(&pairs, |la, pair| {
+                if std::thread::current()
+                    .name()
+                    .is_some_and(|name| name.starts_with("splot-worker-"))
+                {
+                    worker_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                la.search_pair(pair)
+            });
+            let hits = worker_hits.load(Ordering::Relaxed);
+            if threads > 1 {
+                assert!(
+                    hits > 0,
+                    "expected worker-pool execution for threads={threads}"
+                );
+            } else {
+                assert_eq!(hits, 0);
+            }
+            assert!(
+                lookahead.motion.contains_key(&(8, 0)) && lookahead.kept_motion((8, 0)).is_some(),
+                "prefetch_pairs must populate both motion and fields caches"
+            );
             let blocks: Vec<((u64, u64), Vec<BlockMotion>)> = pairs
                 .iter()
                 .copied()
                 .filter(|&(_, r)| r < 9)
-                .map(|(c, r)| ((c, r), lookahead.motion(c, r, &|_| None).unwrap().to_vec()))
+                .map(|(c, r)| ((c, r), lookahead.motion(c, r).unwrap().to_vec()))
                 .collect();
             let fields: Vec<_> = pairs
                 .iter()
@@ -615,6 +631,19 @@ pub(crate) mod tests {
         let baseline = run(1);
         assert_eq!(run(2), baseline);
         assert_eq!(run(8), baseline);
+
+        let mut direct = Lookahead::new(
+            &config,
+            config.preset.params(),
+            Some(WorkerPool::new(splot_parallel::ThreadCount::from_count_or_auto(2)).unwrap()),
+        );
+        for (index, src) in frames.iter().enumerate() {
+            direct.push(src, index as u64);
+        }
+        assert!(!direct.motion.contains_key(&(8, 0)));
+        assert!(direct.kept_motion((8, 0)).is_none());
+        direct.prefetch_pairs(&pairs);
+        assert!(direct.motion.contains_key(&(8, 0)) && direct.kept_motion((8, 0)).is_some());
 
         let encode = |threads: usize| {
             let mut cfg = Config::new(96, 64);
