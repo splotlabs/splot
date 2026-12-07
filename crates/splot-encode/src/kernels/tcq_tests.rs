@@ -88,6 +88,85 @@ fn trellis_assumptions_are_the_decoder_rules() {
     assert_eq!(lanes.len(), 2 * STATES);
 }
 
+/// Deterministic tie-breaking, saturation, unreached-lane, permutation, and
+/// wide-lambda parity between [`SimdKernels::tcq_step`] and [`ScalarKernels::tcq_step`].
+#[test]
+fn simd_step_matches_scalar_on_ties_and_extremes() {
+    let cases = [
+        (
+            [100; STATES],
+            Branches {
+                dist: [[10; STATES], [10; STATES], [10; STATES]],
+                rate: [[5; STATES], [5; STATES], [5; STATES]],
+            },
+            300,
+        ),
+        (
+            [0, 1, 2, 3, 4, 5, 6, 7],
+            Branches {
+                dist: [
+                    [10, 20, 30, 40, 50, 60, 70, 80],
+                    [20, 10, 30, 50, 40, 70, 60, 80],
+                    [15, 15, 25, 45, 45, 65, 65, 75],
+                ],
+                rate: [
+                    [3, 9, 1, 7, 4, 2, 8, 6],
+                    [9, 3, 1, 2, 8, 4, 7, 6],
+                    [5, 6, 7, 8, 1, 2, 3, 4],
+                ],
+            },
+            1024,
+        ),
+        (
+            [
+                UNREACHED,
+                MAX_COST,
+                MAX_COST - 5,
+                UNREACHED,
+                0,
+                MAX_COST,
+                UNREACHED,
+                MAX_COST - 1,
+            ],
+            Branches {
+                dist: [
+                    [1, MAX_DIST, 1, 0, MAX_DIST, 1, 2, 1],
+                    [0, MAX_DIST, 2, 1, 0, MAX_DIST, 1, 1],
+                    [2, 1, MAX_DIST, 1, 1, 1, MAX_DIST, 1],
+                ],
+                rate: [
+                    [10, 20, 30, 40, 50, 60, 70, 80],
+                    [10, 20, 30, 40, 50, 60, 70, 80],
+                    [5, 15, 25, 35, 45, 55, 65, 75],
+                ],
+            },
+            1 << 20,
+        ),
+        (
+            [10, 20, 30, 40, 50, 60, 70, 80],
+            Branches {
+                dist: [
+                    [1, 2, 3, 4, 5, 6, 7, 8],
+                    [2, 1, 4, 3, 6, 5, 8, 7],
+                    [3, 3, 2, 2, 7, 7, 6, 6],
+                ],
+                rate: [
+                    [1, 2, 3, 4, 5, 6, 7, 8],
+                    [2, 1, 4, 3, 6, 5, 8, 7],
+                    [4, 3, 2, 1, 8, 7, 6, 5],
+                ],
+            },
+            (1u64 << 32) + 7,
+        ),
+    ];
+    for (prev, b, lambda) in cases {
+        assert_eq!(
+            SimdKernels.tcq_step(&prev, &b, lambda),
+            ScalarKernels.tcq_step(&prev, &b, lambda),
+        );
+    }
+}
+
 /// A key frame with TCQ: the rows the rates read, and its blocks.
 fn tcq_syntax(bit_depth: BitDepthIdc) -> IntraTileSyntax {
     let seq = build_encoder_sequence_header(&EncoderStreamParams {

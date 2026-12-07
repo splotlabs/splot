@@ -18,7 +18,10 @@
 //! [`EncoderKernels::tcq_step`] adds the branch metrics of all states at once
 //! and keeps the survivors.
 
-use fearless_simd::{Level, Select as _, Simd, SimdBase as _, SimdInt as _, dispatch, u64x8};
+use fearless_simd::{
+    Bytes as _, Level, MaskNarrow as _, Select as _, Simd, SimdBase as _, SimdCombine as _,
+    SimdInt as _, SimdMask as _, SimdSplit as _, dispatch, mask8x16, mask16x8, u8x16, u32x8, u64x8,
+};
 
 use crate::encoder_syntax::MAX_QUANT_MAGNITUDE;
 use crate::encoder_syntax::{CoeffLevels, TCQ_STATES, TxType, tcq_next_state, tcq_quantizer};
@@ -112,41 +115,104 @@ pub(crate) fn step_simd(prev: &[u64; TCQ_STATES], b: &Branches, lambda: u64) -> 
     dispatch!(Level::baseline(), simd => step_kernel(simd, prev, b, lambda))
 }
 
+/// Reorders the eight even-parity and eight odd-parity branch lanes into the
+/// [`FIRST`] and [`SECOND`] predecessor lanes of each next TCQ state.
+#[inline]
+fn permute_branches<S: Simd>(even: u64x8<S>, odd: u64x8<S>) -> (u64x8<S>, u64x8<S>) {
+    let (e_lo, e_hi) = even.split();
+    let (o_lo, o_hi) = odd.split();
+    let (first_lo, second_hi) = e_lo.deinterleave(o_hi);
+    let (first_hi, second_lo) = o_lo.deinterleave(e_hi);
+    (first_lo.combine(first_hi), second_lo.combine(second_hi))
+}
+
+/// Packed `FIRST` followed by `SECOND` lane indices for 16-byte pick swizzle.
+const PICK_SWIZZLE: [u8; 2 * TCQ_STATES] = [
+    FIRST[0] as u8,
+    FIRST[1] as u8,
+    FIRST[2] as u8,
+    FIRST[3] as u8,
+    FIRST[4] as u8,
+    FIRST[5] as u8,
+    FIRST[6] as u8,
+    FIRST[7] as u8,
+    SECOND[0] as u8,
+    SECOND[1] as u8,
+    SECOND[2] as u8,
+    SECOND[3] as u8,
+    SECOND[4] as u8,
+    SECOND[5] as u8,
+    SECOND[6] as u8,
+    SECOND[7] as u8,
+];
+
+/// Base pick bytes: `EVEN | (s << 2)` for lanes `0..8`, `ODD | (s << 2)` for lanes `8..16`.
+const BASE_PICKS: [u8; 2 * TCQ_STATES] = [
+    EVEN as u8,
+    EVEN as u8 | (1 << 2),
+    EVEN as u8 | (2 << 2),
+    EVEN as u8 | (3 << 2),
+    EVEN as u8 | (4 << 2),
+    EVEN as u8 | (5 << 2),
+    EVEN as u8 | (6 << 2),
+    EVEN as u8 | (7 << 2),
+    ODD as u8,
+    ODD as u8 | (1 << 2),
+    ODD as u8 | (2 << 2),
+    ODD as u8 | (3 << 2),
+    ODD as u8 | (4 << 2),
+    ODD as u8 | (5 << 2),
+    ODD as u8 | (6 << 2),
+    ODD as u8 | (7 << 2),
+];
+
 #[inline]
 fn step_kernel<S: Simd>(simd: S, prev: &[u64; TCQ_STATES], b: &Branches, lambda: u64) -> Survivors {
+    let lambda32 = u32::try_from(lambda).ok().map(|v| u32x8::splat(simd, v));
     let j = |k: usize| {
-        let rate = u64x8::from_fn(simd, |s| u64::from(b.rate[k][s]));
-        (u64x8::load_array_ref(simd, &b.dist[k]) << 16).saturating_add(rate * lambda)
+        let rates = u32x8::load_array_ref(simd, &b.rate[k]);
+        let rate_cost = if let Some(lam) = lambda32 {
+            let (lo, hi) = simd.widening_mul_u32x8(rates, lam);
+            lo.combine(hi)
+        } else {
+            let (lo, hi) = simd.widen_u32x8(rates);
+            lo.combine(hi) * lambda
+        };
+        (u64x8::load_array_ref(simd, &b.dist[k]) << 16).saturating_add(rate_cost)
     };
     let (zero, even) = (j(ZERO), j(EVEN));
     let take_zero = zero.simd_le(even);
     let prev = u64x8::load_array_ref(simd, prev);
-    let reached = prev.simd_ne(UNREACHED);
     let unreached = u64x8::splat(simd, UNREACHED);
-    let extend = |j: u64x8<S>| reached.select(prev.saturating_add(j).min(MAX_COST), unreached);
-    let lane = u64x8::from_fn(simd, |s| s as u64) << 2;
-    let even_pick = lane
-        | take_zero.select(
-            u64x8::splat(simd, ZERO as u64),
-            u64x8::splat(simd, EVEN as u64),
-        );
-    let mut cost = [0; 2 * TCQ_STATES];
-    let mut picks = [0; 2 * TCQ_STATES];
-    let (even_cost, odd_cost) = cost.split_at_mut(TCQ_STATES);
-    extend(take_zero.select(zero, even)).store_slice(even_cost);
-    extend(j(ODD)).store_slice(odd_cost);
-    let (even_picks, odd_picks) = picks.split_at_mut(TCQ_STATES);
-    even_pick.store_slice(even_picks);
-    (lane | ODD as u64).store_slice(odd_picks);
-    let gather = |lanes: &[u64; 2 * TCQ_STATES], at: [usize; TCQ_STATES]| {
-        u64x8::from_fn(simd, |t| lanes[at[t]])
+    let is_unreached = prev.simd_eq(unreached);
+    let extend = |j: u64x8<S>| {
+        let sum = prev.saturating_add(j);
+        let overflow = sum.simd_eq(unreached) & !is_unreached;
+        sum + overflow.to_vector().bitcast::<u64x8<S>>()
     };
-    let (first, second) = (gather(&cost, FIRST), gather(&cost, SECOND));
+    let even_cost = extend(take_zero.select(zero, even));
+    let odd_cost = extend(j(ODD));
+    let (first, second) = permute_branches(even_cost, odd_cost);
     let take_second = second.simd_lt(first);
-    let pick = take_second.select(gather(&picks, SECOND), gather(&picks, FIRST));
+
+    let masks: u8x16<S> = mask16x8::from(take_zero)
+        .narrow(mask16x8::from(take_second))
+        .to_vector()
+        .bitcast();
+    let zero_adj =
+        masks & u8x16::load_array(simd, [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let all_picks = u8x16::load_array(simd, BASE_PICKS) - zero_adj;
+    let permuted = simd.swizzle_dyn_u8x16(all_picks, u8x16::load_array(simd, PICK_SWIZZLE));
+    let second_picks = simd.slide_u8x16::<TCQ_STATES>(permuted, permuted);
+    let take_second_lo =
+        mask8x16::from_vector(simd.slide_u8x16::<TCQ_STATES>(masks, masks).bitcast());
+    let picked = *take_second_lo.select(second_picks, permuted);
+
     (
         *take_second.select(second, first),
-        core::array::from_fn(|t| pick[t] as u8),
+        [
+            picked[0], picked[1], picked[2], picked[3], picked[4], picked[5], picked[6], picked[7],
+        ],
     )
 }
 
