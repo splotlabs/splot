@@ -2051,17 +2051,15 @@ impl SourceResidualCoder<'_> {
             let eobs = [u_eob, eob(v, levels[1])?];
             let mut distortion = 0;
             for (index, tx) in [u, v].into_iter().enumerate() {
-                let prediction = predictions[index];
                 if eobs[index] == 0 {
-                    distortion += self.source.sse(tx, prediction)?;
+                    distortion += self.source.sse(tx, predictions[index])?;
                 } else {
-                    let quant = (self.qindex, self.bit_depth);
                     tx_choice::reconstruct(
                         syntax,
-                        prediction,
+                        predictions[index],
                         tx,
                         levels[index],
-                        quant,
+                        (self.qindex, self.bit_depth),
                         &mut self.recon,
                     )?;
                     distortion += self.source.sse(tx, &self.recon.recon)?;
@@ -2070,10 +2068,11 @@ impl SourceResidualCoder<'_> {
             distortion
         };
         let mut sink = RateSink::frozen();
-        let rate = block_rate(syntax, &mut sink, u, levels[0], false)?;
-        let rate = rate + block_rate(syntax, &mut sink, v, levels[1], u_eob != 0)?;
-        let cost = RdCost { distortion, rate };
-        Ok(cost.cost(self.lambda))
+        let rate = block_rate(syntax, &mut sink, u, levels[0], false)?
+            + block_rate(syntax, &mut sink, v, levels[1], u_eob != 0)?;
+        let (sx, sy) = self.source.subsampling();
+        let lambda = Lambda::for_chroma(self.lambda, self.preset.chroma_lambda_pct, sx, sy);
+        Ok(RdCost { distortion, rate }.cost(lambda))
     }
 
     /// The levels of the forward coefficients `coeffs` of `tx`: the
@@ -2175,10 +2174,10 @@ impl SourceResidualCoder<'_> {
             tx_type: tx.tx_type,
             qm: user_qm::resolve_block_weights(params, user_4x4)?,
         };
-        let lambda_q8 = self
-            .lambda
-            .coefficient_q8(Quantizer::dq_denom_without_tcq(log2_w, log2_h));
-        Ok((block, lambda_q8))
+        let (l, pct) = (self.lambda, self.preset.chroma_lambda_pct);
+        let dq = Quantizer::dq_denom_without_tcq(log2_w, log2_h);
+        let q8 = l.plane_coefficient_q8(tx.plane, dq, pct, self.source.subsampling());
+        Ok((block, q8))
     }
 
     /// The source residual of `tx` over `prediction` and its primary forward

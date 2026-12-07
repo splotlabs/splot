@@ -675,20 +675,18 @@ fn choose_inter_header(
         ..*params
     };
     let header = build_inter_frame_header(view, refs.header_view(), &explicit)?;
-    if !params.tx.choose_primary_ref_frame {
-        return Ok(header);
-    }
-    let chosen = build_inter_frame_header(view, refs.header_view(), params)?;
     let coded = header
         .core
         .inter
         .as_ref()
         .and_then(|inter| inter.primary_ref_frame);
-    Ok(if refs.primary_ref_frame(&chosen.core) == coded {
-        chosen
-    } else {
-        header
-    })
+    if !params.tx.choose_primary_ref_frame
+        || params.switch.is_some()
+        || refs.chosen_primary_ref_frame(&header.core) != coded
+    {
+        return Ok(header);
+    }
+    build_inter_frame_header(view, refs.header_view(), params)
 }
 
 /// The switch fields of a RAS frame that references `ref_slots`, the key

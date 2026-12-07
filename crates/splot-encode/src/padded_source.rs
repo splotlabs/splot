@@ -16,6 +16,7 @@ pub(crate) struct PaddedSource {
     planes: [Vec<u16>; 3],
     strides: [usize; 3],
     visible: [Option<PlaneSize>; 3],
+    subsampling: (u8, u8),
 }
 
 impl PaddedSource {
@@ -26,14 +27,12 @@ impl PaddedSource {
         height: usize,
     ) -> Self {
         let sizes = source.plane_sizes();
-        let (sub_x, sub_y) = (
-            usize::from(format.subsampling_x()),
-            usize::from(format.subsampling_y()),
-        );
+        let (sub_x, sub_y) = (format.subsampling_x(), format.subsampling_y());
+        let (sub_x_u, sub_y_u) = (usize::from(sub_x), usize::from(sub_y));
         let strides = [
             width,
-            width.div_ceil(1 << sub_x),
-            width.div_ceil(1 << sub_x),
+            width.div_ceil(1 << sub_x_u),
+            width.div_ceil(1 << sub_x_u),
         ];
         let planes = core::array::from_fn(|plane| {
             let Some(&size) = sizes.get(plane) else {
@@ -42,7 +41,7 @@ impl PaddedSource {
             let (w, h) = if plane == 0 {
                 (width, height)
             } else {
-                (strides[plane], height.div_ceil(1 << sub_y))
+                (strides[plane], height.div_ceil(1 << sub_y_u))
             };
             let src = &source.planes()[plane];
             let mut out = Vec::with_capacity(w * h);
@@ -57,7 +56,13 @@ impl PaddedSource {
             planes,
             strides,
             visible: core::array::from_fn(|p| sizes.get(p).copied()),
+            subsampling: (sub_x, sub_y),
         }
+    }
+
+    /// Chroma horizontal and vertical subsampling shifts `(sub_x, sub_y)`.
+    pub(crate) const fn subsampling(&self) -> (u8, u8) {
+        self.subsampling
     }
 
     /// The luma plane, its stride, and its padded `(width, height)`.

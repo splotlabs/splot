@@ -1478,6 +1478,83 @@ fn avm_decodes_vq_tuned_frames_like_splot() {
     assert_avm_decodes(preset_with(|p| (p.ssim_aq, p.psy_rd) = (30, 50)), "vq");
 }
 
+/// Lowering `chroma_lambda_pct` lowers chroma distortion on 4:2:0 and 4:4:4
+/// while matching `splot decode` and staying byte-identical across 1, 2 and 8
+/// threads.
+#[test]
+fn chroma_lambda_lowers_chroma_distortion_and_is_thread_deterministic() {
+    let neutral = preset_with(|p| p.cctx = true);
+    let boosted = preset_with(|p| (p.chroma_lambda_pct, p.cctx) = (60, true));
+    for chroma in [PixelFormat::Yuv420, PixelFormat::Yuv444] {
+        let mut cfg = config(136, 72, BitDepth::Eight, 9, 120);
+        cfg.chroma = chroma;
+        let sizes = cfg.plane_sizes().unwrap();
+        let y_len = sizes[0].width() * sizes[0].height();
+        let uv_len = sizes[1].width() * sizes[1].height() + sizes[2].width() * sizes[2].height();
+        let frame_len = y_len + uv_len;
+        let source_uv: Vec<u8> = (0..3)
+            .flat_map(|index| {
+                let src = panning_frame(&cfg, index);
+                src.planes()[1..3]
+                    .iter()
+                    .flatten()
+                    .map(|&s| s as u8)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let chroma_sse = |recon: &[u8]| -> u64 {
+            recon
+                .chunks_exact(frame_len)
+                .flat_map(|frame| &frame[y_len..])
+                .zip(&source_uv)
+                .map(|(&r, &s)| u64::from(r.abs_diff(s)).pow(2))
+                .sum()
+        };
+        let (base_units, base_recon, _) = tool_stream((1, chroma, BitDepth::Eight), neutral);
+        let (boost_units, boost_recon, _) = tool_stream((1, chroma, BitDepth::Eight), boosted);
+        assert_same_samples(
+            &decode(&boost_units.concat()),
+            &boost_recon,
+            "chroma_lambda",
+        );
+        assert_ne!(boost_units, base_units, "{chroma:?}");
+        let base_sse = chroma_sse(&base_recon);
+        let boost_sse = chroma_sse(&boost_recon);
+        assert!(
+            boost_sse < base_sse,
+            "{chroma:?}: boosted chroma SSE {boost_sse} not below baseline {base_sse}"
+        );
+        for threads in [2, 8] {
+            assert_eq!(
+                tool_stream((threads, chroma, BitDepth::Eight), boosted).0,
+                boost_units,
+                "{chroma:?} {threads}T"
+            );
+        }
+    }
+}
+
+/// AVM decodes `chroma_lambda_pct = 60` key and inter frames like splot on
+/// 4:2:0 and 4:4:4.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_chroma_lambda_frames_like_splot() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    let boosted = preset_with(|p| (p.chroma_lambda_pct, p.cctx) = (60, true));
+    assert_avm_decodes(boosted, "chroma_lambda_420");
+    let (units, recon, _) = tool_stream((2, PixelFormat::Yuv444, BitDepth::Eight), boosted);
+    let avm = avm_decode(
+        &avmdec,
+        &units,
+        (136, 72),
+        BitDepth::Eight,
+        "chroma_lambda_444",
+    );
+    assert!(avm == recon, "chroma_lambda_444: AVM output differs");
+}
+
 /// The units, the encoder recon and the frame headers of a key frame and
 /// three inter frames of panning content at preset 6 and qp 220 in two
 /// tiles, with
