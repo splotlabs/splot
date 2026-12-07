@@ -3,6 +3,8 @@
 
 //! Frame-unit role mapping, tile-group checks, and § 7.23 reference-frame state tracking.
 
+use std::borrow::Cow;
+
 use splot_core::headers::frame::{SavedGlobalMotionOrderHints, SavedGlobalMotionParams};
 use splot_core::headers::sequence::MAX_REF_FRAMES;
 
@@ -209,24 +211,26 @@ pub(super) fn tile_group_framing_checks(
     else {
         return;
     };
-    let num_tiles_in_group = u64::from(structure.tg_end - structure.tg_start) + 1;
     let tile_size_bytes = match tile_size_bytes_field {
         Some(tsb) if (1..=4).contains(&tsb) => tsb,
-        None if num_tiles_in_group == 1 => 1,
+        None if structure.tg_end == structure.tg_start => 1,
         _ => return,
     };
     let start = usize::try_from(header_bytes).unwrap_or(usize::MAX);
     let end = usize::try_from(header_bytes.saturating_add(payload_size)).unwrap_or(usize::MAX);
-    let Some(region) = obu.payload.get(start..end.min(obu.payload.len())) else {
-        return;
-    };
-    let Some(defect) = check_tile_group_framing(
-        region,
-        structure.tg_start,
-        structure.tg_end,
-        tile_size_bytes,
-        false,
-    ) else {
+    let Some(defect) = obu
+        .payload
+        .get(start..end.min(obu.payload.len()))
+        .and_then(|region| {
+            check_tile_group_framing(
+                region,
+                structure.tg_start,
+                structure.tg_end,
+                tile_size_bytes,
+                false,
+            )
+        })
+    else {
         return;
     };
     let anchor = ByteOffset::new(
@@ -383,46 +387,31 @@ impl ReferenceStateTracker {
         }
     }
 
+    pub(super) fn layer(&self, xlayer: ExtendedLayerId) -> Option<&ReferenceHeaderState> {
+        self.layers[usize::from(xlayer.get())].as_deref()
+    }
+
+    pub(super) fn layer_mut(
+        &mut self,
+        xlayer: ExtendedLayerId,
+    ) -> Option<&mut ReferenceHeaderState> {
+        self.layers[usize::from(xlayer.get())].as_deref_mut()
+    }
+
     pub(super) fn prepare_for_frame(
         &mut self,
         xlayer: ExtendedLayerId,
         obu_type: ObuType,
         first_picture_in_tu: bool,
     ) {
-        if let Some(layer) = self.layers[usize::from(xlayer.get())].as_deref_mut() {
+        if let Some(layer) = self.layer_mut(xlayer) {
             layer.prepare_for_frame(obu_type, first_picture_in_tu);
-        }
-    }
-
-    pub(super) fn note_frame(
-        &mut self,
-        xlayer: ExtendedLayerId,
-        mlayer: EmbeddedLayerId,
-        obu_type: ObuType,
-        first_picture_in_tu: bool,
-        refresh_frame_flags: u32,
-    ) {
-        if let Some(layer) = self.layers[usize::from(xlayer.get())].as_deref_mut() {
-            layer.note_open_loop_frame(mlayer, obu_type, first_picture_in_tu, refresh_frame_flags);
         }
     }
 
     pub(super) fn slot(&self, xlayer: ExtendedLayerId, idx: usize) -> RefSlotState {
         self.layer(xlayer)
             .map_or(RefSlotState::Unknown, |l| l.slot(idx))
-    }
-
-    pub(super) fn layer(&self, xlayer: ExtendedLayerId) -> Option<&ReferenceHeaderState> {
-        self.layers[usize::from(xlayer.get())].as_deref()
-    }
-
-    #[expect(clippy::option_option)]
-    pub(super) fn slot_long_term_id(
-        &self,
-        xlayer: ExtendedLayerId,
-        idx: usize,
-    ) -> Option<Option<u32>> {
-        self.layer(xlayer).and_then(|l| l.slot_long_term_id(idx))
     }
 
     pub(super) fn known_for(&self, xlayer: ExtendedLayerId) -> Option<&ReferenceHeaderState> {
@@ -471,9 +460,9 @@ impl ValidatorContext {
             refresh_frame_flags,
             ..
         } = update
+            && let Some(layer) = self.reference_state.layer_mut(header.extended_layer_id)
         {
-            self.reference_state.note_frame(
-                header.extended_layer_id,
+            layer.note_open_loop_frame(
                 header.embedded_layer_id,
                 header.obu_type,
                 first_picture_in_tu,
@@ -482,22 +471,40 @@ impl ValidatorContext {
         }
     }
 
+    fn effective_ref_state<'a>(
+        &'a self,
+        obu: &ObuEnvelope<'_>,
+        core: &FrameHeaderCore,
+    ) -> Option<Cow<'a, ReferenceHeaderState>> {
+        let xlayer = obu.header.extended_layer_id;
+        let layer = self.reference_state.layer(xlayer)?;
+        Some(
+            self.active_sequence_for(xlayer)
+                .map_or(Cow::Borrowed(layer), |seq| {
+                    layer.with_switch_restriction(
+                        core,
+                        obu.header.embedded_layer_id,
+                        seq.general.mlayer_dependency_map.presence_map(),
+                    )
+                }),
+        )
+    }
+
     pub(super) fn derive_ref_update(
         &self,
         obu: &ObuEnvelope<'_>,
         core: Option<&FrameHeaderCore>,
     ) -> FrameRefUpdate {
-        let Some(core) = core else {
+        let Some(core) = core.filter(|c| {
+            matches!(
+                c.status,
+                FrameHeaderParseStatus::IntraHeaderComplete
+                    | FrameHeaderParseStatus::InterHeaderComplete
+                    | FrameHeaderParseStatus::ShowExistingFrameComplete
+            )
+        }) else {
             return FrameRefUpdate::PoisonAll;
         };
-        if !matches!(
-            core.status,
-            FrameHeaderParseStatus::IntraHeaderComplete
-                | FrameHeaderParseStatus::InterHeaderComplete
-                | FrameHeaderParseStatus::ShowExistingFrameComplete
-        ) {
-            return FrameRefUpdate::PoisonAll;
-        }
         if core.show_existing_frame == Some(true) {
             return FrameRefUpdate::SefNoUpdate;
         }
@@ -505,7 +512,7 @@ impl ValidatorContext {
         (|| -> Option<FrameRefUpdate> {
             let (base_q_idx, delta_q_u_ac, delta_q_v_ac) =
                 ReferenceHeaderState::effective_quantizer(
-                    self.reference_state.layer(xlayer),
+                    self.effective_ref_state(obu, core).as_deref(),
                     core,
                 )?;
             let (frame_type, size) = (core.frame_type?, core.frame_size?);
@@ -595,28 +602,26 @@ impl ValidatorContext {
                 format!("inter frame ref_frame_idx names invalid reference slot {idx}"),
             );
         }
-        if let Some(size) = core.frame_size {
-            for &idx in &inter.ref_frame_idx {
-                let RefSlotState::Valid(facts) = self.reference_state.slot(xlayer, idx as usize)
-                else {
-                    continue;
+        if let Some(size) = core.frame_size
+            && let Some((idx, facts)) = inter.ref_frame_idx.iter().find_map(|&idx| {
+                let RefSlotState::Valid(f) = self.reference_state.slot(xlayer, idx as usize) else {
+                    return None;
                 };
-                if size.width.saturating_mul(2) < facts.width
-                    || size.height.saturating_mul(2) < facts.height
-                    || size.width > facts.width.saturating_mul(16)
-                    || size.height > facts.height.saturating_mul(16)
-                {
-                    err(
-                        "frame-header/ref-frame-scale-ratio",
-                        "6.17.2",
-                        format!(
-                            "inter frame {}x{} reference slot {idx} ({}x{}) violates 1/16..=2x scaling ratio",
-                            size.width, size.height, facts.width, facts.height
-                        ),
-                    );
-                    break;
-                }
-            }
+                (size.width.saturating_mul(2) < f.width
+                    || size.height.saturating_mul(2) < f.height
+                    || size.width > f.width.saturating_mul(16)
+                    || size.height > f.height.saturating_mul(16))
+                .then_some((idx, f))
+            })
+        {
+            err(
+                "frame-header/ref-frame-scale-ratio",
+                "6.17.2",
+                format!(
+                    "inter frame {}x{} reference slot {idx} ({}x{}) violates 1/16..=2x scaling ratio",
+                    size.width, size.height, facts.width, facts.height
+                ),
+            );
         }
         if inter.use_bru == Some(true)
             && let Some(bru_ref) = inter.bru_ref
@@ -648,55 +653,41 @@ impl ValidatorContext {
                 );
             }
         }
-        if obu.header.obu_type == ObuType::RasFrame {
-            for &idx in &inter.ref_frame_idx {
-                let Some(slot_lt) = self.reference_state.slot_long_term_id(xlayer, idx as usize)
-                else {
-                    continue;
-                };
-                if !slot_lt.is_some_and(|id| core.ref_long_term_ids.contains(&id)) {
-                    err(
-                        "frame-header/ras-ref-long-term-id-not-in-use",
-                        "6.17.2",
-                        format!(
-                            "OBU_RAS_FRAME slot {idx} RefLongTermId {slot_lt:?} is not in ref_long_term_ids {:?}",
-                            core.ref_long_term_ids
-                        ),
-                    );
-                    break;
-                }
-            }
+        if obu.header.obu_type == ObuType::RasFrame
+            && let Some(layer) = self.reference_state.layer(xlayer)
+            && let Some((idx, slot_lt)) = inter.ref_frame_idx.iter().find_map(|&idx| {
+                let lt = layer.slot_long_term_id(idx as usize)?;
+                (!lt.is_some_and(|id| core.ref_long_term_ids.contains(&id))).then_some((idx, lt))
+            })
+        {
+            err(
+                "frame-header/ras-ref-long-term-id-not-in-use",
+                "6.17.2",
+                format!(
+                    "OBU_RAS_FRAME slot {idx} RefLongTermId {slot_lt:?} is not in ref_long_term_ids {:?}",
+                    core.ref_long_term_ids
+                ),
+            );
         }
         if inter
             .tip_frame_mode
             .is_some_and(|mode| mode != TipFrameMode::Disabled)
             && let Some(order_hint) = core.order_hint
-            && let Some(layer) = self.reference_state.layer(xlayer)
-        {
-            let state =
-                self.active_sequence_for(xlayer)
-                    .map_or(std::borrow::Cow::Borrowed(layer), |seq| {
-                        layer.with_switch_restriction(
-                            core,
-                            obu.header.embedded_layer_id,
-                            seq.general.mlayer_dependency_map.presence_map(),
-                        )
-                    });
-            if let Some([(past_slot, past), (future_slot, future)]) =
+            && let Some(state) = self.effective_ref_state(obu, core)
+            && let Some([(past_slot, past), (future_slot, future)]) =
                 state.tip_reference_pair(order_hint, &inter.ref_frame_idx)
-                && !past.is_motion_field_eligible_by_frame_type()
-                && !future.is_motion_field_eligible_by_frame_type()
-            {
-                err(
-                    "frame-header/tip-ref-pair-ineligible-frame-type",
-                    "7.9",
-                    format!(
-                        "TIP frame ClosestPast (slot {past_slot}, {}) / ClosestFuture (slot {future_slot}, {}) pair has no inter-eligible reference",
-                        past.frame_type.label(),
-                        future.frame_type.label(),
-                    ),
-                );
-            }
+            && !past.is_motion_field_eligible_by_frame_type()
+            && !future.is_motion_field_eligible_by_frame_type()
+        {
+            err(
+                "frame-header/tip-ref-pair-ineligible-frame-type",
+                "7.9",
+                format!(
+                    "TIP frame ClosestPast (slot {past_slot}, {}) / ClosestFuture (slot {future_slot}, {}) pair has no inter-eligible reference",
+                    past.frame_type.label(),
+                    future.frame_type.label(),
+                ),
+            );
         }
     }
 }
