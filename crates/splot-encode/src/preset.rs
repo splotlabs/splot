@@ -543,7 +543,7 @@ pub struct PresetParams {
     pub mrl_trials: u8,
     /// `most_probable_stx_set` values whose three kernels a luma block ranks
     /// by kept energy in a leaf's final trial when its plain levels code
-    /// `eob > 1`; the best gets one RD trial. `0` disables intra IST. `7` at
+    /// `eob > 1`; the best gets one RD trial. `0` disables intra IST. `4` at
     /// p0 with `intra_ist_rd`; `0` in p1..p10.
     pub ist_sets: u8,
     /// An intra luma block gives an RD trial to every kernel of the
@@ -1782,7 +1782,7 @@ preset_table! {
         "Residual threshold for testing inter transform splits. Zero disables this test."
         inter_tx_split:        [   24,    24,    24,    24,    24,    24,    24,     0,     0,     0,     0],
         "Number of intra secondary transform sets to test."
-        ist_sets:              [    7,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        ist_sets:              [    4,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Use rate-distortion trials to select intra secondary transforms."
         intra_ist_rd:          [ true, false, false, false, false, false, false, false, false, false, false],
         "Test cross-chroma transform rotation in the final leaf trial."

@@ -6059,7 +6059,7 @@ module = "crates/splot-encode/src/kernels/ist.rs"
 change_id = "enc-intra-ist-rd"
 owner = "encoder"
 risk = "medium"
-notes = "PresetParams::ist_sets (7 at p0, 0 in p1..p10; 0 disables enable_intra_ist) and PresetParams::intra_ist_rd (on at p0, off in p1..p10): in a leaf's final trial, each DCT_DCT or ADST_ADST luma type whose plain levels code eob > 1 tries the three kernels of its first ist_sets most_probable_stx_set values; with intra_ist_rd on, every kernel gets an RD trial in place of ranking by kept forward energy. The forward IST (std::simd and scalar) is the transpose of the decoder's kernel over splot_recon::secondary_transform_layout, which the decoder's inverse shares. The encoder_syntax facade carries Ist in TransformBlock, writes sec_tx_type and most_probable_stx_set, and reconstructs with the decoder's secondary transform; a block whose final levels code no sec_tx_type is recoded without IST."
+notes = "PresetParams::ist_sets (4 at p0, 0 in p1..p10; 0 disables enable_intra_ist) and PresetParams::intra_ist_rd (on at p0, off in p1..p10): in a leaf's final trial, each DCT_DCT or ADST_ADST luma type whose plain levels code eob > 1 tries the three kernels of its first ist_sets most_probable_stx_set values; with intra_ist_rd on, every kernel gets an RD trial in place of ranking by kept forward energy. The forward IST (std::simd and scalar) is the transpose of the decoder's kernel over splot_recon::secondary_transform_layout, which the decoder's inverse shares. The encoder_syntax facade carries Ist in TransformBlock, writes sec_tx_type and most_probable_stx_set, and reconstructs with the decoder's secondary transform; a block whose final levels code no sec_tx_type is recoded without IST."
 
 [feature.status]
 mapped = "done"

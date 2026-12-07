@@ -214,7 +214,7 @@ fn p0_tool_placement_and_screen_sdp_reset() {
             p0.inter_ist_rd,
             p0.inter_ddt,
         ),
-        (7, true, true, true, true)
+        (4, true, true, true, true)
     );
     assert_eq!(
         (
