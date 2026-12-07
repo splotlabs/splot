@@ -461,15 +461,15 @@ pub(super) fn compare_timing_across_embedded_layers(
         u64::from(new.equal_picture_interval),
         u64::from(existing.equal_picture_interval),
     );
-    if let (Some(ot), Some(nt)) = (
+    if let (Some(old_ticks), Some(new_ticks)) = (
         existing.num_ticks_per_picture_minus_1,
         new.num_ticks_per_picture_minus_1,
     ) {
         check(
             "sequence-header/timing-num-ticks-mismatch",
             "num_ticks_per_picture_minus_1",
-            u64::from(nt),
-            u64::from(ot),
+            u64::from(new_ticks),
+            u64::from(old_ticks),
         );
     }
     diags
@@ -502,14 +502,7 @@ impl ValidatorContext {
             return;
         }
         self.repaired_post_rap_in_tu[clk_idx] = Some(tu_index);
-        let resent: Vec<(
-            ExtendedLayerId,
-            EmbeddedLayerId,
-            ContentInterpretation,
-            ByteOffset,
-            bool,
-            bool,
-        )> = self
+        let resent: Vec<_> = self
             .content_interpretations
             .iter()
             .filter(|((ci_xlayer, _), record)| {

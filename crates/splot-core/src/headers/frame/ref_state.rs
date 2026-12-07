@@ -83,7 +83,7 @@ impl RefSlotFacts {
     /// AV2 § 7.9 `is_ref_motion_field_eligible_by_frame_type`.
     #[must_use]
     pub const fn is_motion_field_eligible_by_frame_type(&self) -> bool {
-        !matches!(self.frame_type, FrameType::Key | FrameType::IntraOnly)
+        !self.is_intra_frame()
     }
 
     /// Whether `RefFrameType[i] == INTER_FRAME`.
@@ -108,7 +108,7 @@ impl RefSlotFacts {
 /// One reference-frame slot's modeled § 7.23 validity and facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefSlotState {
-    /// Slot state is unestablished or poisoned (mid-stream join or unparseable prior refresh).
+    /// Slot state is unestablished or poisoned (mid-stream join or unparsable prior refresh).
     Unknown,
     /// `RefValid[i] == 0` is proven (cleared by CLK/OLK/key/switch invalidation).
     Invalid,
