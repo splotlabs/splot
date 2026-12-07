@@ -24,7 +24,7 @@ use splot_recon::{BitDepth, PlaneId};
 
 use crate::gop::GopFrame;
 use crate::kernels::{BlockDims, kernels};
-use crate::lookahead::{BLOCK, Lookahead, Sources};
+use crate::lookahead::{BLOCK, Lookahead};
 use crate::rate_control::FrameType;
 use crate::rd::log2_q8;
 
@@ -118,13 +118,12 @@ struct Node {
 /// Runs the model over `plan`, the coded frames of the window in coding
 /// order; `coded_before` is the last frame coded before the window. Returns
 /// one entry per frame of `plan`, in the same order, with block importances
-/// for the frames of `blocks_model`. The motion search reads `sources`.
+/// for the frames of `blocks_model`.
 pub(crate) fn analyze(
     lookahead: &mut Lookahead,
     plan: &[GopFrame],
     coded_before: Option<u64>,
     blocks_model: Option<BlockModel>,
-    sources: Sources<'_>,
 ) -> Vec<TplFrame> {
     let (cols, rows) = lookahead.grid();
     let blocks = cols * rows;
@@ -144,7 +143,7 @@ pub(crate) fn analyze(
         let mut best = intra.clone();
         let mut source = vec![[None; 2]; blocks];
         for reference in past.into_iter().chain(future) {
-            let Some(motion) = lookahead.motion(display, reference, sources) else {
+            let Some(motion) = lookahead.motion(display, reference) else {
                 continue;
             };
             for (index, block) in motion.iter().enumerate() {
@@ -496,8 +495,7 @@ mod tests {
                 GopStep::ShowExisting { .. } => None,
             })
             .collect();
-        let sources = |display: u64| frames.get(usize::try_from(display).ok()?);
-        analyze(&mut lookahead, &plan, None, None, &sources)
+        analyze(&mut lookahead, &plan, None, None)
     }
 
     /// Centred superblock moves keep the frame lambda on average: a few

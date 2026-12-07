@@ -6,7 +6,7 @@
 //! order, which outputs the frames in send order. A call codes only as far as
 //! its packet needs, and [`Encoder::progress`] reports how far a call has come.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use crate::encoder_syntax::{FrameStart, TileEnd};
@@ -803,17 +803,19 @@ impl Encoder {
                 self.lookahead.block_luma(),
             ),
         });
-        let (pending, last_coded) = (&self.pending, &self.last_coded);
-        let sources = |display: u64| match display.checked_sub(next) {
-            Some(index) => pending.get(usize::try_from(index).ok()?),
-            None => last_coded.as_ref().filter(|_| display + 1 == next),
-        };
-        let model = tpl::analyze(&mut self.lookahead, &plan, coded_before, blocks, &sources);
+        self.lookahead
+            .prefetch_pairs(&plan_motion_pairs(&plan, coded_before));
+        let model = tpl::analyze(&mut self.lookahead, &plan, coded_before, blocks);
         self.cancel.check()?;
         if let Some(fields) = self.lookahead.fields() {
             self.coder.set_open_loop_motion(fields);
         }
         if self.coder.wants_global_motion() {
+            let (pending, last_coded) = (&self.pending, &self.last_coded);
+            let sources = |display: u64| match display.checked_sub(next) {
+                Some(index) => pending.get(usize::try_from(index).ok()?),
+                None => last_coded.as_ref().filter(|_| display + 1 == next),
+            };
             let lambda = crate::rd::Lambda::from_qindex(
                 u32::from(self.qindex_estimate()),
                 self.config.bit_depth,
@@ -1442,6 +1444,33 @@ fn plan_info(window: &[FramePlanInfo], frame: &GopFrame) -> Option<FramePlanInfo
         .iter()
         .find(|info| info.display_index == frame.display_index)
         .copied()
+}
+
+/// Collects the `(frame, reference)` open-loop motion pairs queried for `plan`
+/// in coding order.
+fn plan_motion_pairs(plan: &[GopFrame], coded_before: Option<u64>) -> Vec<(u64, u64)> {
+    let mut coded: BTreeSet<u64> = coded_before.into_iter().collect();
+    let mut pairs = Vec::with_capacity(plan.len() * 2);
+    for frame in plan {
+        if frame.frame_type == FrameType::Key {
+            coded.clear();
+        }
+        let display = frame.display_index;
+        if let Some(&past) = coded.range(..display).next_back() {
+            pairs.push((display, past));
+        }
+        if let Some(&future) = coded
+            .range((
+                core::ops::Bound::Excluded(display),
+                core::ops::Bound::Unbounded,
+            ))
+            .next()
+        {
+            pairs.push((display, future));
+        }
+        coded.insert(display);
+    }
+    pairs
 }
 
 /// The hidden and the shown frames coded after `steps[0]` in its temporal
