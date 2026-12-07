@@ -403,6 +403,14 @@ impl EncoderReferences {
         if inter.signal_primary_ref_frame != Some(false) {
             return inter.primary_ref_frame;
         }
+        self.chosen_primary_ref_frame(core)
+    }
+
+    /// The `primary_ref_frame` that § 5.18.2 `choose_primary_secondary_ref_frame`
+    /// derives for `core` under `PRIMARY_REF_CHOOSE` (`PRIMARY_REF_NONE` when
+    /// none qualifies). `None` for a frame without an inter header.
+    pub fn chosen_primary_ref_frame(&self, core: &FrameHeaderCore) -> Option<u8> {
+        let inter = core.inter.as_ref()?;
         let state = &self.state;
         let (derived, _) =
             splot_decode::codec_shared::prediction::inter::cross_frame::choose_primary_secondary_ref_frame(
