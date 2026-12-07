@@ -5,9 +5,12 @@
 //! mode a preset codes, and the reconstruction a transform-type trial measures.
 //! The RD search prices each choice with the writer's own syntax.
 
-use crate::encoder_syntax::{IntraTileSyntax, TransformBlock, recon_params_for_segment, tx_log2};
+use crate::encoder_syntax::{
+    IntraTileSyntax, Ist, TransformBlock, TxType, recon_params_for_segment, tx_log2,
+};
 use crate::headers::KeyFrameTxParams;
 use splot_core::headers::frame::TxMode;
+use splot_core::tile::InlineVec;
 use splot_recon::{
     BitDepth, KernelSelection, PlaneId,
     reconstruct_transform_block_residual_with_secondary_and_backend,
@@ -63,6 +66,115 @@ pub(crate) fn qm_level(preset: &PresetParams, qindex: u32, bit_depth: BitDepth) 
 /// The number of offered luma types `preset` tries: `2 * tx_type_depth + 1`.
 pub(crate) const fn tx_type_candidates(preset: &PresetParams) -> usize {
     2 * preset.tx_type_depth as usize + 1
+}
+
+/// Luma transform-type search plan for one transform block.
+pub(crate) struct LumaTypePlan<'a> {
+    /// Offered luma transform types capped to the preset's depth.
+    pub(crate) offered: &'a [TxType],
+    /// Number of offered types to evaluate with exact RD cost.
+    pub(crate) keep: usize,
+    /// Number of secondary transform sets to evaluate on this block.
+    pub(crate) ist_sets: u8,
+    /// Minimum `eob` probe passed to [`IntraTileSyntax::ist_coded`].
+    pub(crate) ist_probe: usize,
+    /// Whether to evaluate every allowed IST kernel by RD cost.
+    pub(crate) ist_rd: bool,
+    /// Whether the type search uses scalar quantization before re-coding the winner.
+    pub(crate) scalar_types: bool,
+    /// Residual-guided early-exit level (`PresetParams::tx_eob_skip`).
+    pub(crate) eob_skip: u8,
+}
+
+/// Builds the luma transform-type search plan for `preset` and `tx_types`.
+pub(crate) fn plan_luma_types<'a>(
+    preset: &PresetParams,
+    tx_types: &'a [TxType],
+    inter: bool,
+    trial: bool,
+) -> LumaTypePlan<'a> {
+    let count = tx_type_candidates(preset).min(tx_types.len());
+    let offered = &tx_types[..count];
+    let keep = match preset.tx_type_model_keep {
+        0 => count,
+        keep => usize::from(keep).min(count),
+    };
+    let ist_sets = if inter {
+        u8::from(preset.inter_ist && !trial)
+    } else {
+        preset.ist_sets
+    };
+    let (ist_probe, ist_rd) = if inter {
+        (4, preset.inter_ist_rd)
+    } else {
+        (2, preset.intra_ist_rd)
+    };
+    LumaTypePlan {
+        offered,
+        keep,
+        ist_sets,
+        ist_probe,
+        ist_rd,
+        scalar_types: (keep > 1 || ist_sets > 0) && !preset.tcq_type_trellis,
+        eob_skip: preset.tx_eob_skip,
+    }
+}
+
+impl LumaTypePlan<'_> {
+    /// Whether the block codes only `tx_types[0]` without a type or IST search.
+    pub(crate) const fn direct_only(&self, candidate: bool) -> bool {
+        candidate || (self.offered.len() == 1 && self.ist_sets == 0)
+    }
+
+    /// Whether `DCT_DCT` should be probed first for residual-guided early exit.
+    pub(crate) fn can_eob_skip(&self) -> bool {
+        self.eob_skip > 0 && self.offered.len() > 1 && self.offered.contains(&TxType::DctDct)
+    }
+}
+
+/// Whether a `DCT_DCT` decision with quantized `eob` triggers early exit at
+/// `level`: `0` never, `1` when `eob == 0`, `2` when `eob <= 1`.
+pub(crate) const fn tx_eob_skip_accepts(level: u8, eob: usize) -> bool {
+    eob < level as usize
+}
+
+/// Every secondary transform of the first `sets` sets that `tx` can code.
+pub(crate) fn ist_kernels(
+    syntax: &mut IntraTileSyntax,
+    tx: &TransformBlock,
+    sets: u8,
+) -> Result<InlineVec<Ist, 12>> {
+    let mut out = InlineVec::empty(Ist::OFF);
+    for set in 0..sets.min(syntax.ist_sets(tx)?) {
+        for sec_tx_type in 1..=3 {
+            let ist = Ist { sec_tx_type, set };
+            if syntax
+                .secondary_transform(&TransformBlock { ist, ..*tx })?
+                .is_some()
+            {
+                out.push(ist);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Luma transform blocks accepted early by `tx_eob_skip` (tests only).
+    pub(crate) static TX_EOB_SKIPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// Luma transform-type evaluations executed by `code_luma` and `model_order` (tests only).
+    pub(crate) static TX_TYPE_EVALS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_eob_skip() {
+    TX_EOB_SKIPS.set(TX_EOB_SKIPS.get() + 1);
+}
+
+#[cfg(test)]
+pub(crate) fn record_tx_evals(count: usize) {
+    TX_TYPE_EVALS.set(TX_TYPE_EVALS.get() + count);
 }
 
 /// The buffers of [`reconstruct`]: the row-major reconstruction, then the
@@ -132,4 +244,34 @@ pub(crate) fn reconstruct(
         recon,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preset::PRESETS;
+
+    #[test]
+    fn tx_eob_skip_thresholds_and_plan_guard() {
+        assert!(!tx_eob_skip_accepts(0, 0));
+        assert!(!tx_eob_skip_accepts(0, 1));
+        assert!(tx_eob_skip_accepts(1, 0));
+        assert!(!tx_eob_skip_accepts(1, 1));
+        assert!(!tx_eob_skip_accepts(1, 2));
+        assert!(tx_eob_skip_accepts(2, 0));
+        assert!(tx_eob_skip_accepts(2, 1));
+        assert!(!tx_eob_skip_accepts(2, 2));
+
+        let mut params = PRESETS[6];
+        let offered = [TxType::AdstAdst, TxType::DctDct, TxType::FlipadstDct];
+        assert!(!plan_luma_types(&params, &offered, false, false).can_eob_skip());
+
+        params.tx_eob_skip = 1;
+        assert!(plan_luma_types(&params, &offered, false, false).can_eob_skip());
+        assert!(!plan_luma_types(&params, &[TxType::DctDct], false, false).can_eob_skip());
+        assert!(
+            !plan_luma_types(&params, &[TxType::AdstAdst, TxType::Idtx], false, false)
+                .can_eob_skip()
+        );
+    }
 }
