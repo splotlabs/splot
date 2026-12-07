@@ -630,44 +630,52 @@ fn fast_filter_search_helpers_and_frame_context_match_coder() {
     });
     assert!(super::needs_tile_replay(&params));
 
-    let mut config = Config::new(136, 72);
-    config.preset = Preset::new(9).unwrap();
-    config.rate_control = RateControlMode::ConstantQp { qp: 160 };
-    config.threads = ThreadCount::from(1);
-    config.preset_overrides = vec![("mini_gop_size".into(), "4".into())];
-    let counts = std::sync::Arc::new(super::TrialCounts::default());
-    super::ACTIVE_TRIAL_COUNTS
-        .with(|slot| *slot.borrow_mut() = Some(std::sync::Arc::clone(&counts)));
-    let _guard = TrialCountGuard;
-    let mut coder = IntraFrameCoder::new(&config).unwrap();
-    let mut planner = crate::gop::GopPlanner::new(config.keyint, 4);
-    let mut queued = 5usize;
-    let mut expected_contexts = Vec::new();
-    while let Some(len) = planner.next_len(queued, true) {
-        queued -= len;
-        for step in planner.plan(len).unwrap() {
-            if let crate::gop::GopStep::Code(plan) = step {
-                let frame = source(&config, plan.display_index as u32 + 1);
-                expected_contexts.push(coder.preset_context(&plan, 160));
-                let mut coded = coder
-                    .encode_wave(&[(&frame, plan, 160)])
-                    .unwrap()
-                    .pop()
-                    .unwrap();
-                coder.commit(&mut coded).unwrap();
+    for explicit_refs in ["0", "2"] {
+        let mut config = Config::new(136, 72);
+        config.preset = Preset::new(9).unwrap();
+        config.rate_control = RateControlMode::ConstantQp { qp: 160 };
+        config.threads = ThreadCount::from(1);
+        config.preset_overrides = vec![
+            ("mini_gop_size".into(), "4".into()),
+            ("explicit_refs".into(), explicit_refs.into()),
+        ];
+        let counts = std::sync::Arc::new(super::TrialCounts::default());
+        super::ACTIVE_TRIAL_COUNTS
+            .with(|slot| *slot.borrow_mut() = Some(std::sync::Arc::clone(&counts)));
+        let _guard = TrialCountGuard;
+        let mut coder = IntraFrameCoder::new(&config).unwrap();
+        let mut planner = crate::gop::GopPlanner::new(config.keyint, 4);
+        let mut queued = 5usize;
+        let mut expected_contexts = Vec::new();
+        while let Some(len) = planner.next_len(queued, true) {
+            queued -= len;
+            for step in planner.plan(len).unwrap() {
+                if let crate::gop::GopStep::Code(plan) = step {
+                    let frame = source(&config, plan.display_index as u32 + 1);
+                    expected_contexts.push(coder.preset_context(&plan, 160));
+                    let mut coded = coder
+                        .encode_wave(&[(&frame, plan, 160)])
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+                    coder.commit(&mut coded).unwrap();
+                }
             }
         }
+        let derived_contexts = counts.frame_contexts.lock().unwrap().clone();
+        assert_eq!(
+            derived_contexts, expected_contexts,
+            "explicit_refs={explicit_refs}"
+        );
+        let mut seen_kinds = [false; 4];
+        for ctx in derived_contexts {
+            seen_kinds[ctx.frame as usize] = true;
+        }
+        assert_eq!(
+            seen_kinds, [true; 4],
+            "expected Key, Base, Mid, and Leaf frames (explicit_refs={explicit_refs})"
+        );
     }
-    let derived_contexts = counts.frame_contexts.lock().unwrap().clone();
-    assert_eq!(derived_contexts, expected_contexts);
-    let mut seen_kinds = [false; 4];
-    for ctx in derived_contexts {
-        seen_kinds[ctx.frame as usize] = true;
-    }
-    assert_eq!(
-        seen_kinds, [true; 4],
-        "expected Key, Base, Mid, and Leaf frames"
-    );
 }
 
 /// `fast_filter_search` level `0` matches the default bitstream identically;

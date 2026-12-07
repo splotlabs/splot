@@ -485,7 +485,7 @@ pub(crate) fn finish_frame(
     let luma = recon.coded_luma_size();
     let (cdef_rows, cdef_cols) =
         cdef_unit_grid((luma.height().div_ceil(4), luma.width().div_ceil(4)));
-    let context = frame_preset_context(&pass.core, source, qindex);
+    let context = frame_preset_context(&pass.core, refs, source, qindex);
     let fast_level = preset.fast_filter_search.at(context);
     #[cfg(test)]
     let trial_counts = ACTIVE_TRIAL_COUNTS.with(|slot| slot.borrow().clone());
@@ -1246,10 +1246,11 @@ fn deblock_ladder(bits: u32) -> impl Iterator<Item = i32> {
 }
 
 /// Derives the [`PresetContext`] of a frame from its first-pass header,
-/// source dimensions, and base quantizer index.
+/// reference buffer, source dimensions, and base quantizer index.
 #[inline(never)]
 pub(super) fn frame_preset_context(
     core: &FrameHeaderCore,
+    refs: &EncoderReferences,
     source: &SourceFrame,
     qindex: u32,
 ) -> PresetContext {
@@ -1259,11 +1260,10 @@ pub(super) fn frame_preset_context(
     } else if core.refresh_frame_flags == Some(0) {
         FrameKind::Leaf
     } else if core.order_hint.is_some_and(|oh| {
-        core.inter.as_ref().is_some_and(|inter| {
-            inter
-                .order_hints
-                .iter()
-                .any(|&ref_oh| ref_oh != RESTRICTED_ORDER_HINT && ref_oh > oh)
+        let view = refs.header_view();
+        (0..16).any(|slot| {
+            view.valid_facts(slot)
+                .is_some_and(|f| f.order_hint != RESTRICTED_ORDER_HINT && f.order_hint > oh)
         })
     }) {
         FrameKind::Mid
