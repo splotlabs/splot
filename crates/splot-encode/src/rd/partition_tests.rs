@@ -522,6 +522,7 @@ fn levels_limit_the_searched_blocks() {
         origin: (0, 0),
         stride: 4,
         cells: vec![8; 16],
+        floors: Vec::new(),
         window,
     };
     let root = (0, 0, 5, 5);
@@ -639,6 +640,7 @@ fn a_forced_partition_outside_the_window_still_codes() {
         origin: (0, 0),
         stride: 4,
         cells: vec![10; 16],
+        floors: Vec::new(),
         window: 0,
     };
     let mut coder = Synthetic::new(24, cost);
@@ -927,4 +929,210 @@ fn sdp_chroma_searches_under_the_budget_the_luma_tree_leaves() {
     assert_eq!(visit(Some(l)), (None, false));
     assert_eq!(visit(Some(l + c)), (None, true));
     assert_eq!(visit(Some(l + c + 1)), (Some(l + c), true));
+}
+
+/// `hme_depth_floor = 0` keeps `floors` empty and yields the exact same
+/// `Levels` and guided search as plain first-pass partition levels.
+#[test]
+fn hme_depth_floor_zero_matches_plain_first_pass_levels() {
+    use crate::rd::partition::{first_pass_levels, search_guided};
+    let preset = PresetParams {
+        pd_window: crate::preset::Levels::all(3),
+        pd0_leaf_bits: 8,
+        hme_depth_floor: crate::preset::Levels::all(0),
+        ..PRESETS[6]
+    };
+    let fields = [Some(field(|_, _, _| 0))];
+    let levels = first_pass_levels(
+        &fields,
+        (0, 0, 64),
+        (unit_lambda(), 0),
+        (&preset, crate::preset::PresetContext::default()),
+    )
+    .unwrap();
+    assert!(levels.floors.is_empty());
+    assert_eq!(levels.cells, vec![12; 64]);
+
+    let busy = |(.., w, h): Rect| RdCost {
+        distortion: 1 << (2 * (w + h)),
+        rate: Bits::whole(1),
+    };
+    let mut coder = Synthetic::new(64, busy);
+    search_guided(
+        &mut coder,
+        (0, 0, 6, 6),
+        &full_search(),
+        unit_lambda(),
+        Some(&levels),
+    )
+    .unwrap();
+    assert!(
+        coder.evaluated.contains_key(&(0, 0, 5, 5)),
+        "window 3 with floor off should still explore 32x32 children"
+    );
+}
+
+/// Uniform low-SAD squares raise `floors` and clamp `cells`, blocking deeper
+/// splits inside `search_guided` even when `pd_window` would allow them, while
+/// leaving an unfloored moving quadrant free to split; 10-bit `depth = 2`
+/// scales the SAD threshold identically.
+#[test]
+fn hme_depth_floor_clamps_uniform_low_sad_and_blocks_deeper_splits() {
+    use crate::rd::partition::{first_pass_levels, search_guided};
+    let preset = PresetParams {
+        pd_window: crate::preset::Levels::all(3),
+        pd0_leaf_bits: 8,
+        hme_depth_floor: crate::preset::Levels::all(4),
+        ..PRESETS[6]
+    };
+    let in_hot = |size: usize, col: usize, row: usize| {
+        let side = 8usize << size;
+        col * side < 32 && row * side < 32
+    };
+    let fields = [Some(field(|size, col, row| {
+        let side = 8u32 << size;
+        if size == 3 || in_hot(size, col, row) {
+            side * side * 4
+        } else {
+            side * side / 8
+        }
+    }))];
+    let ctx = crate::preset::PresetContext::default();
+    let levels =
+        first_pass_levels(&fields, (0, 0, 64), (unit_lambda(), 0), (&preset, ctx)).unwrap();
+    for (idx, (&cell, &floor)) in levels.cells.iter().zip(&levels.floors).enumerate() {
+        let (col, row) = (idx % 8, idx / 8);
+        if col < 4 && row < 4 {
+            assert_eq!(floor, 0, "hot quadrant cell ({col}, {row})");
+        } else {
+            assert_eq!(
+                (cell, floor),
+                (10, 10),
+                "static quadrant cell ({col}, {row})"
+            );
+        }
+    }
+
+    let lambda_10 = Lambda {
+        scale_q16: unit_lambda().scale_q16,
+        ..Lambda::from_qindex(100, splot_recon::BitDepth::Ten).unwrap()
+    };
+    let lambda_10_levels =
+        first_pass_levels(&fields, (0, 0, 64), (lambda_10, 2), (&preset, ctx)).unwrap();
+    assert_eq!(lambda_10_levels.floors.len(), 64);
+
+    let busy = |(.., w, h): Rect| RdCost {
+        distortion: 1 << (2 * (w + h)),
+        rate: Bits::whole(1),
+    };
+    let mut coder = Synthetic::new(64, busy);
+    let (tree, _) = search_guided(
+        &mut coder,
+        (0, 0, 6, 6),
+        &full_search(),
+        unit_lambda(),
+        Some(&levels),
+    )
+    .unwrap();
+    let mut found = Vec::new();
+    leaves(&coder, (0, 0, 6, 6), &tree, &mut found);
+    assert!(
+        found
+            .iter()
+            .any(|&(x, y, w, h)| x < 32 && y < 32 && w < 5 && h < 5),
+        "hot quadrant should still split below 32x32: {found:?}"
+    );
+    assert!(
+        coder
+            .evaluated
+            .keys()
+            .filter(|&&(x, y, ..)| x >= 32 || y >= 32)
+            .all(|&(.., w, h)| w + h >= 10),
+        "floored static quadrants should never open children below 32x32"
+    );
+}
+
+/// A single hot quadrant inside an otherwise flat square rejects the depth
+/// floor on every enclosing square, and a high-SAD uniform square also stays
+/// unfloored.
+#[test]
+fn hme_depth_floor_rejects_hot_quadrant_and_high_sad() {
+    use crate::rd::partition::first_pass_levels;
+    let preset = PresetParams {
+        pd_window: crate::preset::Levels::all(3),
+        pd0_leaf_bits: 8,
+        hme_depth_floor: crate::preset::Levels::all(4),
+        ..PRESETS[6]
+    };
+    let ctx = crate::preset::PresetContext::default();
+
+    let one_hot_8x8 = [Some(field(
+        |_, col, row| {
+            if col == 0 && row == 0 { 40 } else { 0 }
+        },
+    ))];
+    let levels =
+        first_pass_levels(&one_hot_8x8, (0, 0, 64), (unit_lambda(), 0), (&preset, ctx)).unwrap();
+    assert_eq!(levels.floors[0], 0, "hot 8x8 cell must stay unfloored");
+    assert_eq!(
+        levels.floors[1], 0,
+        "enclosing 16x16 with hot 8x8 must stay unfloored"
+    );
+    assert_eq!(
+        levels.floors[2], 8,
+        "sibling static 16x16 in the same 32x32 floors at 16x16"
+    );
+    assert_eq!(
+        levels.floors[4], 10,
+        "sibling static 32x32 quadrant floors at 32x32"
+    );
+
+    let high_sad = [Some(field(|size, _, _| {
+        let side = 8u32 << size;
+        side * side * 2
+    }))];
+    let high =
+        first_pass_levels(&high_sad, (0, 0, 64), (unit_lambda(), 0), (&preset, ctx)).unwrap();
+    assert!(
+        high.floors.iter().all(|&f| f == 0),
+        "high-SAD uniform block must not raise the depth floor: {:?}",
+        high.floors
+    );
+}
+
+/// A floored square overlapping a frame edge still allows the forced split at
+/// the edge root and codes valid leaves inside the frame.
+#[test]
+fn hme_depth_floor_handles_frame_edge_forced_split() {
+    use crate::rd::partition::{Levels, search_guided};
+    let cost = |(_, _, w, h): Rect| RdCost {
+        distortion: u64::from(3u32 << (w + h)),
+        rate: Bits::whole(1),
+    };
+    let levels = Levels {
+        origin: (0, 0),
+        stride: 4,
+        cells: vec![10; 16],
+        floors: vec![10; 16],
+        window: 3,
+    };
+    let mut coder = Synthetic::new(24, cost);
+    let (tree, _) = search_guided(
+        &mut coder,
+        (0, 0, 5, 5),
+        &full_search(),
+        unit_lambda(),
+        Some(&levels),
+    )
+    .unwrap();
+    let mut found = Vec::new();
+    leaves(&coder, (0, 0, 5, 5), &tree, &mut found);
+    assert_eq!(coder.coded, found);
+    assert!(
+        found
+            .iter()
+            .all(|&(x, y, w, h)| x + (1 << w) <= 24 && y + (1 << h) <= 24)
+    );
+    let area: u32 = found.iter().map(|&(.., w, h)| 1 << (w + h)).sum();
+    assert_eq!(area, 24 * 24);
 }

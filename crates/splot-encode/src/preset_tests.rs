@@ -100,6 +100,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.ext_four_way_margin <= slow.ext_four_way_margin);
         assert!(at_most(&fast.pd_window, &slow.pd_window));
         assert!(fast.pd0_leaf_bits >= slow.pd0_leaf_bits);
+        assert!(at_most(&slow.hme_depth_floor, &fast.hme_depth_floor));
         assert!(fast.ref_intra_margin <= slow.ref_intra_margin);
         assert!(fast.ref_intra_refresh >= slow.ref_intra_refresh);
         assert!(fast.ccso_candidates <= slow.ccso_candidates);
@@ -270,6 +271,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
     params.set("motion_range", "48,48,32,24")?;
     params.set("mds0_budgets", "4,2,2/4,2,2/2,1,1/2,1,1")?;
     params.set("pd_window", "3")?;
+    params.set("hme_depth_floor", "4")?;
     params.set("hme_ref_prune", "4")?;
     let expected = PresetParams {
         gdf_candidates: 4,
@@ -280,6 +282,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
         motion_range: Levels::by_frame([48, 48, 32, 24]),
         mds0_budgets: Levels::by_frame([[4, 2, 2], [4, 2, 2], [2, 1, 1], [2, 1, 1]]),
         pd_window: Levels::all(3),
+        hme_depth_floor: Levels::all(4),
         hme_ref_prune: 4,
         ..PRESETS[6]
     };
@@ -303,6 +306,9 @@ fn set_rejects_unknown_fields_and_bad_values() {
         ("gdf_candidates", "-1"),
         ("hme_ref_prune", "256"),
         ("hme_ref_prune", "-1"),
+        ("hme_depth_floor", "256"),
+        ("hme_depth_floor", "-1"),
+        ("hme_depth_floor", "1,2"),
         ("motion_range", "65536"),
         ("rdoq", "2"),
         ("full_trials", "true"),
@@ -487,6 +493,7 @@ fn validate_rejects_unsupported_ranges() {
         (&[("intrabc_morph", "1"), ("bawp", "0")], "intrabc_morph"),
         (&[("intrabc_inter", "1")], "intrabc_inter"),
         (&[("layer_records", "3")], "layer_records"),
+        (&[("hme_depth_floor", "33")], "hme_depth_floor"),
     ] {
         let mut params = PRESETS[6];
         for (name, value) in overrides {

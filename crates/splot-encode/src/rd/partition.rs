@@ -260,24 +260,36 @@ pub(crate) struct Levels {
     pub(crate) stride: usize,
     /// One level per cell, row-major.
     pub(crate) cells: Vec<u8>,
+    /// Optional per-cell minimum level floor from open-loop uniformity (`0` = none).
+    pub(crate) floors: Vec<u8>,
     /// The binary partition levels tried around the cell levels.
     pub(crate) window: u8,
 }
 
 impl Levels {
+    /// Cell column and row ranges covered by a block at `(x, y)` of log2 size
+    /// `(w, h)`; `None` when the block starts before the grid origin.
+    fn cell_range(
+        &self,
+        (x, y): (usize, usize),
+        (w, h): (u32, u32),
+    ) -> Option<(core::ops::Range<usize>, core::ops::Range<usize>)> {
+        let left = x.checked_sub(self.origin.0)?;
+        let top = y.checked_sub(self.origin.1)?;
+        let rows = self.cells.len() / self.stride.max(1);
+        Some((
+            (left >> 3)..((left + (1 << w)).div_ceil(8)).min(self.stride),
+            (top >> 3)..((top + (1 << h)).div_ceil(8)).min(rows),
+        ))
+    }
+
     /// Whether a block at `origin` of luma log2 size `(w, h)` may code
     /// `NONE` (`children` is `None`), or a split whose largest child has
     /// level `children`; a block over no cell may code any.
-    fn allows(&self, (x, y): (usize, usize), (w, h): (u32, u32), children: Option<u8>) -> bool {
-        let (Some(left), Some(top)) = (x.checked_sub(self.origin.0), y.checked_sub(self.origin.1))
-        else {
+    fn allows(&self, origin: (usize, usize), (w, h): (u32, u32), children: Option<u8>) -> bool {
+        let Some((cols, rows)) = self.cell_range(origin, (w, h)) else {
             return true;
         };
-        let rows = self.cells.len() / self.stride.max(1);
-        let (cols, rows) = (
-            (left >> 3)..((left + (1 << w)).div_ceil(8)).min(self.stride),
-            (top >> 3)..((top + (1 << h)).div_ceil(8)).min(rows),
-        );
         let mut range: Option<(u8, u8)> = None;
         for row in rows {
             for col in cols.clone() {
@@ -297,6 +309,26 @@ impl Levels {
             Some(child) => child.saturating_add(self.window) >= lo,
         }
     }
+
+    /// Whether a child block at `origin` of luma log2 size `(w, h)` stays at
+    /// or above the open-loop depth floor of every 8x8 cell it covers.
+    fn allows_floor(&self, origin: (usize, usize), (w, h): (u32, u32)) -> bool {
+        if self.floors.len() != self.cells.len() {
+            return true;
+        }
+        let Some((cols, rows)) = self.cell_range(origin, (w, h)) else {
+            return true;
+        };
+        let min_side_level = (w.min(h) * 2) as u8;
+        for row in rows {
+            for col in cols.clone() {
+                if min_side_level < self.floors[row * self.stride + col] {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -305,6 +337,8 @@ thread_local! {
     pub(crate) static BREAKOUTS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     /// `INTRA_REGION` trials on this thread that beat their shared tree.
     pub(crate) static REGIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// Squares on this thread clamped by the open-loop adaptive depth floor.
+    pub(crate) static DEPTH_FLOORS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 /// What a searched node found: its tree, or a budget it found no tree under
@@ -434,15 +468,21 @@ fn search<S: PartitionSearch>(
         let mut allowed_mask = 0u32;
         for (i, (partition, children)) in candidates.iter().enumerate() {
             let mut largest = None;
+            let mut fits_floor = true;
             for &child in children {
-                let (w, h) = coder.block_log2(child)?;
-                largest = largest.max(Some((w + h) as u8));
+                let child_size = coder.block_log2(child)?;
+                largest = largest.max(Some((child_size.0 + child_size.1) as u8));
+                if fits_floor && coder.in_frame(child) {
+                    fits_floor = levels.allows_floor(coder.origin(child), child_size);
+                }
             }
-            if levels.allows(
-                origin,
-                size,
-                largest.filter(|_| *partition != Partition::None),
-            ) {
+            if fits_floor
+                && levels.allows(
+                    origin,
+                    size,
+                    largest.filter(|_| *partition != Partition::None),
+                )
+            {
                 allowed_mask |= 1u32 << i;
             }
         }
@@ -773,12 +813,36 @@ fn recode<S: PartitionSearch>(
     Ok(cost)
 }
 
+/// Parameters for the open-loop adaptive partition depth floor.
+#[derive(Clone, Copy)]
+struct DepthFloor {
+    level: u8,
+    sad_scale: u64,
+    depth: u32,
+}
+
+impl DepthFloor {
+    /// Whether a square of side `side` with open-loop SAD `sad` and quadrant
+    /// SAD bounds `(min_child_sad, max_child_sad)` satisfies both the
+    /// QP-scaled normalized SAD threshold and the quadrant uniformity guard.
+    fn accepts(self, sad: u64, min_child_sad: u64, max_child_sad: u64, side: usize) -> bool {
+        let samples = u128::from((side * side) as u64);
+        let thresh = (u128::from(self.sad_scale) * samples) >> (12 + self.depth);
+        let spread = u128::from(max_child_sad.saturating_sub(min_child_sad));
+        u128::from(sad) <= thresh
+            && u128::from(max_child_sad) * 4 <= thresh
+            && spread * 16 <= u128::from(min_child_sad) * u128::from(self.level) + thresh
+    }
+}
+
 /// The first-pass (PD0) partition levels of the square superblock `(left,
 /// top, side)` from the lookahead motion `fields` alone: each square of side
 /// 64 down to 8 costs its least open-loop SAD over the references plus
 /// `preset.pd0_leaf_bits` at the SAD-domain `lambda` (scaled to 8-bit SAD by
-/// `depth` bits), and splits when its four quadrants cost less. `None` when
-/// a reference lacks motion for a square.
+/// `depth` bits), and splits when its four quadrants cost less. When
+/// `preset.hme_depth_floor` is nonzero, uniform low-SAD squares of side at
+/// least 16 clamp their cell floor so [`Levels::allows`] forbids deeper
+/// splits. `None` when a reference lacks motion for a square.
 pub(crate) fn first_pass_levels(
     fields: &[Option<Arc<FrameMotion>>],
     (left, top, side): (usize, usize, usize),
@@ -789,32 +853,43 @@ pub(crate) fn first_pass_levels(
         return None;
     }
     let leaf_cost = lambda.qp_scaled(u64::from(preset.pd0_leaf_bits)) >> (8 + depth);
+    let floor_level = preset.hme_depth_floor.at(context);
+    let floor = (floor_level > 0).then(|| DepthFloor {
+        level: floor_level,
+        sad_scale: lambda.qp_scaled(u64::from(floor_level)),
+        depth,
+    });
     let stride = side / 8;
     let mut levels = Levels {
         origin: (left, top),
         stride,
         cells: vec![0; stride * stride],
+        floors: if floor.is_some() {
+            vec![0; stride * stride]
+        } else {
+            Vec::new()
+        },
         window: preset.pd_window.at(context),
     };
     let quarter = side.min(64);
     for y in (top..top + side).step_by(quarter) {
         for x in (left..left + side).step_by(quarter) {
-            first_pass_square(fields, (x, y, quarter), leaf_cost, &mut levels)?;
+            first_pass_square(fields, (x, y, quarter), leaf_cost, floor, &mut levels)?;
         }
     }
     Some(levels)
 }
 
-/// The first-pass cost of the square `(x, y, s)` and its best subdivision
-/// into squares down to 8, whose levels it writes into `levels` (a leaf
-/// overwrites what its quadrants wrote); `None` when a reference lacks
-/// motion for a square.
+/// The first-pass cost, best open-loop SAD, and quadrant uniformity of the
+/// square `(x, y, s)`, writing its subdivision levels (and any adaptive depth
+/// floor) into `levels`; `None` when a reference lacks motion for a square.
 fn first_pass_square(
     fields: &[Option<Arc<FrameMotion>>],
     (x, y, s): (usize, usize, usize),
     leaf_cost: u64,
+    floor: Option<DepthFloor>,
     levels: &mut Levels,
-) -> Option<u64> {
+) -> Option<(u64, u64, bool)> {
     let size = s.ilog2() as usize - 3;
     let mut sad = u64::MAX;
     for field in fields.iter().flatten() {
@@ -827,19 +902,26 @@ fn first_pass_square(
         }
     }
     let leaf = sad.checked_add(leaf_cost);
+    let mut floored = false;
     if s > 8 {
         let half = s / 2;
         let mut split = 0u64;
+        let mut min_child_sad = u64::MAX;
+        let mut max_child_sad = 0u64;
+        let mut all_uniform = true;
         for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
-            split = split.saturating_add(first_pass_square(
-                fields,
-                (x + dx, y + dy, half),
-                leaf_cost,
-                levels,
-            )?);
+            let (child_cost, child_sad, child_uniform) =
+                first_pass_square(fields, (x + dx, y + dy, half), leaf_cost, floor, levels)?;
+            split = split.saturating_add(child_cost);
+            min_child_sad = min_child_sad.min(child_sad);
+            max_child_sad = max_child_sad.max(child_sad);
+            all_uniform &= child_uniform;
         }
-        if leaf.is_none_or(|leaf| split < leaf) {
-            return Some(split);
+        floored = leaf.is_some()
+            && all_uniform
+            && floor.is_some_and(|floor| floor.accepts(sad, min_child_sad, max_child_sad, s));
+        if !floored && leaf.is_none_or(|leaf| split < leaf) {
+            return Some((split, sad, false));
         }
     }
     let leaf = leaf?;
@@ -847,10 +929,18 @@ fn first_pass_square(
     let level = 2 * s.ilog2() as u8;
     for row in (y - origin.1) / 8..(y - origin.1 + s) / 8 {
         for col in (x - origin.0) / 8..(x - origin.0 + s) / 8 {
-            levels.cells[row * stride + col] = level;
+            let idx = row * stride + col;
+            levels.cells[idx] = level;
+            if floored {
+                levels.floors[idx] = level;
+            }
         }
     }
-    Some(leaf)
+    #[cfg(test)]
+    if floored {
+        DEPTH_FLOORS.set(DEPTH_FLOORS.get() + 1);
+    }
+    Some((leaf, sad, s == 8 || floored))
 }
 
 type Candidates<N> = Vec<(Partition, Vec<N>)>;

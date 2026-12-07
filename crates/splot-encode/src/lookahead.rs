@@ -101,8 +101,13 @@ impl Lookahead {
             motion: BTreeMap::new(),
             fields: (preset.me_seeds > 0
                 || preset.compound_skip_sad > 0
-                || preset.hme_ref_prune > 0)
-                .then(OpenLoopMotion::new),
+                || preset.hme_ref_prune > 0
+                || preset
+                    .hme_depth_floor
+                    .values()
+                    .iter()
+                    .any(|&floor| floor > 0))
+            .then(OpenLoopMotion::new),
             last_ratio: 0,
             cancel: crate::cancel::CancelToken::default(),
         }
@@ -535,16 +540,22 @@ pub(crate) mod tests {
             me_seeds: 0,
             compound_skip_sad: 0,
             hme_ref_prune: 0,
+            hme_depth_floor: crate::preset::Levels::all(0),
             ..*config.preset.params()
         };
         let prune_only = PresetParams {
             hme_ref_prune: 4,
             ..off
         };
+        let floor_only = PresetParams {
+            hme_depth_floor: crate::preset::Levels::all(2),
+            ..off
+        };
         for (preset, kept) in [
             (off, false),
             (*config.preset.params(), true),
             (prune_only, true),
+            (floor_only, true),
         ] {
             let mut lookahead = Lookahead::new(&config, &preset, None);
             lookahead.push(&frame(&config, 0, 0, 0), 0);
