@@ -46,6 +46,18 @@ impl DeltaQ {
             pending: false,
         }
     }
+
+    /// Frame `base_q_idx`.
+    pub(super) const fn base(&self) -> i32 {
+        self.base
+    }
+
+    /// Resets `CurrentQIndex` to `base_q_idx` for a fresh superblock row.
+    pub(super) const fn reset(&mut self) {
+        self.coded = self.base;
+        self.planned = (self.base, 0);
+        self.pending = false;
+    }
 }
 
 impl IntraTileSyntax {

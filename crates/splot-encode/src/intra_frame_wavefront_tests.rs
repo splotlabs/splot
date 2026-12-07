@@ -78,9 +78,11 @@ type WavefrontCase = (
 const TEN_420: (BitDepth, PixelFormat) = (BitDepth::Ten, PixelFormat::Yuv420);
 
 /// 64x64 superblocks in 3x3, in two tile columns, in two tile rows (the second
-/// starts below the frame top), with offsets that clip at `MaxQ`, and in 4:2:2
-/// and 4:4:4; 128x128 superblocks in 3x2 with offsets and in two tile columns.
-const WAVEFRONT_CASES: [WavefrontCase; 8] = [
+/// starts below the frame top), with offsets that clip at `MaxQ`, in 4:2:2
+/// and 4:4:4, in a single-column 4-row tile (reusing one row facade with
+/// initial CDFs), and in a 4x4 multi-row grid with offsets across two tile
+/// columns; 128x128 superblocks in 3x2 with offsets and in two tile columns.
+const WAVEFRONT_CASES: [WavefrontCase; 10] = [
     ((9, 6), (136, 136, 120), TEN_420, (0, 0), false),
     ((9, 6), (264, 136, 160), TEN_420, (1, 0), false),
     ((10, 6), (136, 200, 150), TEN_420, (0, 1), false),
@@ -107,6 +109,20 @@ const WAVEFRONT_CASES: [WavefrontCase; 8] = [
     ),
     ((9, 7), (264, 136, 140), TEN_420, (0, 0), true),
     ((9, 7), (392, 136, 140), TEN_420, (1, 0), false),
+    (
+        (10, 6),
+        (64, 256, 140),
+        (BitDepth::Eight, PixelFormat::Yuv420),
+        (0, 0),
+        true,
+    ),
+    (
+        (10, 6),
+        (264, 256, 150),
+        (BitDepth::Eight, PixelFormat::Yuv420),
+        (1, 0),
+        true,
+    ),
 ];
 
 /// Wavefront key and inter frames, with every loop filter of the preset row,
@@ -114,22 +130,29 @@ const WAVEFRONT_CASES: [WavefrontCase; 8] = [
 /// and differ from the raster-order search.
 #[test]
 fn wavefront_streams_decode_to_the_encoder_recon_on_any_thread_count() {
+    let reuses_before = crate::wavefront::row_reuses();
     each_case(WAVEFRONT_CASES.into_iter().enumerate(), |(index, case)| {
         let on = with_wavefront(case.0.0, case.0.1, true);
         let (one, recon) = wavefront_stream(1, on, case);
         let name = format!("{case:?}");
         assert_same_samples(&decode(&one.concat()), &recon, &name);
-        if matches!(index, 1 | 6) {
+        if matches!(index, 1 | 6 | 8 | 9) {
             for threads in [2, 8] {
                 assert!(
                     wavefront_stream(threads, on, case).0 == one,
                     "{name}: {threads} threads"
                 );
             }
-            let off = wavefront_stream(2, with_wavefront(case.0.0, case.0.1, false), case).0;
-            assert_ne!(off, one, "{name}: the wavefront changes no byte");
+            if index != 8 {
+                let off = wavefront_stream(2, with_wavefront(case.0.0, case.0.1, false), case).0;
+                assert_ne!(off, one, "{name}: the wavefront changes no byte");
+            }
         }
     });
+    assert!(
+        crate::wavefront::row_reuses() > reuses_before,
+        "wavefront did not recycle any row facade across multi-row tiles"
+    );
 }
 
 #[test]

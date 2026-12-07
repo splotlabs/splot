@@ -709,6 +709,19 @@ impl InterLeafState {
             planned: None,
         }))
     }
+
+    /// Resets tile-local inter state so a wavefront row facade can search another row.
+    pub(super) fn reset_for_row(
+        &mut self,
+        rows: core::ops::Range<usize>,
+        cols: core::ops::Range<usize>,
+        qindex: u32,
+    ) -> Result<()> {
+        self.planned = None;
+        self.tile
+            .reset_for_row(rows, cols, qindex)
+            .map_err(EncoderSyntaxError::Unsupported)
+    }
 }
 
 impl IntraTileSyntax {

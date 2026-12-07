@@ -835,6 +835,9 @@ pub struct TileEnd {
     segment_ids: Option<splot_decode::codec_shared::tile_payload::TileSegmentIdState>,
 }
 
+/// Saved initial CDFs of a tile for single-column wavefront row reuse.
+pub(crate) struct SavedTileCdfs(TileCdfSubset);
+
 /// One tile's CDF rows, neighbour state, and reconstruction.
 pub struct IntraTileSyntax {
     backend: SimdBackend,
@@ -1011,6 +1014,51 @@ impl IntraTileSyntax {
             .clear_superblock(root.0.r(), root.0.c());
         self.enter_inter_superblock(root.0.r());
         self.begin_delta_q();
+    }
+
+    /// Clones the current tile CDF subset so a reused wavefront row can restore it.
+    pub(crate) fn save_cdfs(&self) -> SavedTileCdfs {
+        SavedTileCdfs(self.cdfs.clone())
+    }
+
+    /// Resets per-row syntax state while retaining large tile workspace and scratch buffers.
+    pub(crate) fn reset_for_row(&mut self, initial_cdfs: Option<&SavedTileCdfs>) -> Result<()> {
+        let (rows, cols) = self.tile.clone();
+        let base_q_idx = self.delta_q.base();
+        self.tools.scalar_trial = false;
+        self.recon.set_leaf(None);
+        if let Some(saved) = initial_cdfs {
+            self.cdfs.copy_from(&saved.0);
+        }
+        self.coeff
+            .reset_for_tile_chroma(rows.clone(), cols.clone(), self.chroma)
+            .map_err(rule("coefficient contexts"))?;
+        self.mi_sizes =
+            TileMiSizeState::new_for_tile(rows.clone(), cols.clone(), self.frame.sb_size())
+                .map_err(rule("MI-size state"))?;
+        self.intra_facts =
+            TileIntraFactsState::new_for_tile(rows.clone(), cols.clone(), self.sb_size4)
+                .map_err(rule("neighbour state"))?;
+        if let Some(inter) = &mut self.inter {
+            inter.reset_for_row(rows.clone(), cols.clone(), base_q_idx as u32)?;
+        }
+        self.journal.clear();
+        self.sdp = SdpPartitionState::default();
+        self.delta_q.reset();
+        if let Some(segments) = &mut self.segments {
+            segments.reset((rows, cols), base_q_idx as u32)?;
+        }
+        self.apply_qindex(base_q_idx);
+        self.cctx_leaf = false;
+        self.fsc_leaf = false;
+        self.dpcm_leaf = [None; 2];
+        self.next_dpcm = dpcm::Dpcm::OFF;
+        self.lossless_tx_size_leaf = false;
+        self.next_lossless_tx_size = false;
+        self.palette_map.clear();
+        self.palette_unit.clear();
+        self.mode_symbols.clear();
+        Ok(())
     }
 
     /// Whether `node` starts inside the frame; nodes outside code nothing.
