@@ -167,21 +167,91 @@ fn interp_filter_search_placement() {
     assert_eq!(PRESETS.map(|params| params.interp_filter_search), [0; 11]);
 }
 
-/// The measured placement of inter IST and DDT: off in every row (see
+/// The measured placement of inter IST and DDT: on at p0, off in p1..p10 (see
 /// `ENC-INTER-IST-DDT`).
 #[test]
 fn inter_ist_and_ddt_placement() {
-    assert_eq!(
-        PRESETS.map(|params| (params.inter_ist, params.inter_ddt)),
-        [(false, false); 11]
-    );
+    assert_eq!((PRESETS[0].inter_ist, PRESETS[0].inter_ddt), (true, true));
+    for params in &PRESETS[1..] {
+        assert_eq!((params.inter_ist, params.inter_ddt), (false, false));
+    }
 }
 
-/// The measured placement of the MVD tools: off in every row (see
-/// `ENC-MV-CODING`).
+/// The measured placement of the MVD tools: `[false, true, true]` at p0, off
+/// in p1..p10 (see `ENC-MV-CODING`).
 #[test]
 fn mvd_tools_placement() {
-    assert_eq!(PRESETS.map(|params| params.mvd_tools), [[false; 3]; 11]);
+    assert_eq!(PRESETS[0].mvd_tools, [false, true, true]);
+    for params in &PRESETS[1..] {
+        assert_eq!(params.mvd_tools, [false; 3]);
+    }
+}
+
+/// The measured p0 batch 3a tool placement and the screen preset SDP reset.
+#[test]
+fn p0_batch3a_placement_and_screen_sdp_reset() {
+    let p0 = &PRESETS[0];
+    assert_eq!(
+        (
+            p0.ext_partitions,
+            p0.ext_three_way_margin,
+            p0.ext_four_way_margin,
+            p0.sdp_chroma_search,
+            p0.extended_sdp,
+        ),
+        (0, 0, 0, 1, 0)
+    );
+    assert_eq!(
+        (p0.cfl_zero_alpha, p0.mhccp, p0.dip, p0.dip_trials),
+        (true, true, true, 4)
+    );
+    assert_eq!(
+        (
+            p0.ist_sets,
+            p0.intra_ist_rd,
+            p0.inter_ist,
+            p0.inter_ist_rd,
+            p0.inter_ddt,
+        ),
+        (0, false, true, true, true)
+    );
+    assert_eq!(
+        (
+            p0.jmvd_scales,
+            p0.warp_interintra,
+            p0.compound_local_warp,
+            p0.drl_bits,
+            p0.drl_reorder_always,
+            p0.mv_traj,
+            p0.primary_ref_choose,
+        ),
+        (5, 2, true, 5, true, true, true)
+    );
+    assert_eq!(
+        (
+            p0.tip_output_search,
+            p0.opfl_refine_all,
+            p0.global_motion,
+            p0.global_motion_predict,
+            p0.interintra,
+            p0.interintra_search,
+            p0.tip_newmv,
+        ),
+        (2, true, 2, true, true, 1, true)
+    );
+    assert_eq!(
+        (
+            p0.ccso_reuse,
+            p0.lr_unit_sizes,
+            p0.lr_chroma_unit_sizes,
+            p0.cdef_pairs,
+            p0.cdef_damping_search,
+            p0.df_sub_pu,
+        ),
+        (2, 4, 4, 64, true, true)
+    );
+    assert!(!SCREEN_PRESETS[0].sdp);
+    assert_eq!(SCREEN_PRESETS[0].sdp_chroma_search, 0);
 }
 
 #[test]

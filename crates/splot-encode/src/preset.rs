@@ -269,8 +269,8 @@ pub struct PresetParams {
     /// `7` lost at p0 (2026-11-21, paris f10: Y +0.13%, 6:1:1 +0.16%).
     pub compound_refs: u8,
     /// `jmvd_scale_mode` values a `JOINT_NEWMV` candidate tries, `1..=5`
-    /// (`JOINT_NEWMV_SCALE_FACTOR_CNT`, § 3). `1` (scale 0 only) in every
-    /// row: `5` lost at p0 (2026-11-21, paris f10: Y +0.12%).
+    /// (`JOINT_NEWMV_SCALE_FACTOR_CNT`, § 3). `5` at p0 (p0 batch 3); `1`
+    /// (scale 0 only) in p1..p10.
     pub jmvd_scales: u8,
     /// Same-reference compound pairs also try `NEAR_NEWMV` and `NEW_NEWMV`
     /// (§ 5.20.7.6 `compound_mode_same_refs`), not only `NEAR_NEARMV`. Off
@@ -278,8 +278,8 @@ pub struct PresetParams {
     pub same_ref_modes: bool,
     /// With adaptive MVD (`mvd_tools[0]`), each compound `NEWMV` trial also
     /// tries `use_amvd` (§ 5.20.7.6 `allow_amvd_mode`), `JOINT_NEWMV` with
-    /// the scales below `JOINT_AMVD_SCALE_FACTOR_CNT`. Off in every row (not
-    /// measured at p0; `mvd_tools` is off in every row).
+    /// the scales below `JOINT_AMVD_SCALE_FACTOR_CNT`. Off in every row
+    /// (`mvd_tools[0]` is off in every row).
     pub compound_amvd: bool,
     /// With adaptive MVD (`mvd_tools[0]`), the TIP `NEWMV` of `tip_newmv`
     /// also tries `use_amvd` (§ 5.20.7.6 `allow_amvd_mode`) and keeps the
@@ -287,10 +287,10 @@ pub struct PresetParams {
     pub tip_amvd: bool,
     /// With `warp`, the best `WARPMV` of a leaf also tries each smooth-mask
     /// `warp_inter_intra` mode (§ 5.20.7.15), and at `2` each wedge, by luma
-    /// SATD, `0..=2`. `0` in every row (not measured at p0).
+    /// SATD, `0..=2`. `2` at p0 (p0 batch 3); `0` in p1..p10.
     pub warp_interintra: u8,
     /// With `warp`, each compound `NEW_NEWMV` trial also tries
-    /// `use_local_warp` (§ 5.20.7.14). Off in every row (not measured at p0).
+    /// `use_local_warp` (§ 5.20.7.14). On at p0 (p0 batch 3); off in p1..p10.
     pub compound_local_warp: bool,
     /// Inter frames start from the saved CDFs of a reference frame instead of
     /// the default CDFs, and the sequence enables CDF averaging.
@@ -554,8 +554,8 @@ pub struct PresetParams {
     /// plane, `6` tries every rotation.
     pub cctx_candidates: u8,
     /// The chroma candidates of a CFL leaf include the three MHCCP
-    /// directions; off disables `enable_mhccp`. Off in every row: its
-    /// `cfl_mhccp` flags lose luma BD-rate.
+    /// directions; off disables `enable_mhccp`. On at p0 (p0 batch 3); off in
+    /// p1..p10.
     pub mhccp: bool,
     /// The winning luma mode of an intra leaf gets one RD trial with
     /// `fsc_mode`; off disables `enable_fsc`. Off in every row: it pays only
@@ -646,8 +646,8 @@ pub struct PresetParams {
     /// chroma plane when that plane's SATD is lowest there (§ 5.20.7.32).
     pub cfl_zero_alpha: bool,
     /// The DIP prediction with the lowest SATD gets one RD trial when it
-    /// beats the best angular SATD; off disables `enable_dip`. Off in every
-    /// row: the `use_dip` flag cost offsets its wins (2026-10-25).
+    /// beats the best angular SATD; off disables `enable_dip`. On at p0 (p0
+    /// batch 3); off in p1..p10.
     pub dip: bool,
     /// DIP predictions by SATD that get an RD trial: `1` gives the best one
     /// a trial when it beats the best angular SATD; more drop that gate.
@@ -685,14 +685,13 @@ pub struct PresetParams {
     /// (always without the deblock search).
     pub df_sub_pu: bool,
     /// `enable_inter_ddt`: inter ADST and FDST sides of length 8 or 16
-    /// transform with the DDT kernels. Off in every row (2026-10-25): it
-    /// measured BD-rate neutral at p6 (park_joy -0.00%, niklas +0.03%).
+    /// transform with the DDT kernels. On at p0 (p0 batch 3); off in p1..p10
+    /// (p6 measured park_joy -0.00%, niklas +0.03%).
     pub inter_ddt: bool,
     /// `enable_inter_ist`: in a leaf's final trial, a `DCT_DCT` inter luma
     /// block of at least 16x16 ranks the three secondary kernels by kept
-    /// energy and gives the best one an RD trial. Off in every row
-    /// (2026-10-25): every such block with `eob > 3` then pays a
-    /// `sec_tx_type` symbol, and p6 measured park_joy -0.06%, paris +0.34%.
+    /// energy and gives the best one an RD trial. On at p0 (p0 batch 3); off
+    /// in p1..p10 (p6 measured park_joy -0.06%, paris +0.34%).
     pub inter_ist: bool,
     /// With `inter_ist`, an inter luma block gives an RD trial to every
     /// kernel in place of the one that keeps the most energy.
@@ -783,9 +782,9 @@ pub struct PresetParams {
     /// `use_global_motion` with the models the lookahead estimates; `2`
     /// estimates `ROTZOOM` and `AFFINE` models (§ 5.18.9.1) from quarter-sample
     /// vectors and keeps one only where its § 7.13.3.19 block warp beats the zero
-    /// model and the best translation by its parameter bits. Off in every row
-    /// (2026-10-30): at `1` p6 measured paris +0.01%, niklas +0.00%, park_joy
-    /// +0.49%; the lookahead vectors are too coarse.
+    /// model and the best translation by its parameter bits. `2` at p0 (p0
+    /// batch 3); `0` in p1..p10 (at `1`, p6 measured paris +0.01%, niklas
+    /// +0.00%, park_joy +0.49%).
     pub global_motion: u8,
     /// With `global_motion`, inter frames code the `our_ref` and `their_ref`
     /// (§ 5.18.9.1) of the fewest parameter bits; off, `our_ref =
@@ -808,14 +807,13 @@ pub struct PresetParams {
     /// Inter-intra (`seq_enabled_motion_modes[INTERINTRA]`): the cheapest
     /// single-reference `NEWMV` of a leaf adds its best smooth-mask
     /// `interintra_mode` by luma SATD, and with `interintra_search` its best
-    /// wedge inter-intra, to the RD trials. Off in every row
-    /// (2026-10-30): at p6 it measured park_joy +0.39% Y (-0.05% YUV) and
-    /// paris +0.13% Y for 3% more CPU, largely the `inter_intra` flag every
-    /// eligible block codes.
+    /// wedge inter-intra, to the RD trials. On at p0 (p0 batch 3); off in
+    /// p1..p10 (at p6 it measured park_joy +0.39% Y, -0.05% YUV, and paris
+    /// +0.13% Y for 3% more CPU).
     pub interintra: bool,
     /// With `interintra`, the leaf also tries its best wedge inter-intra
-    /// (`wedge_interintra`, § 5.20.7.15) in the RD trials, `0..=1`. `0` in
-    /// every row (not measured at p0).
+    /// (`wedge_interintra`, § 5.20.7.15) in the RD trials, `0..=1`. `1` at p0
+    /// (p0 batch 3); `0` in p1..p10.
     pub interintra_search: u8,
     /// Block adaptive weighted prediction (`enable_bawp`, every inter frame
     /// codes `allow_bawp = 1`): the cheapest single-reference `NEWMV` of a
@@ -830,9 +828,8 @@ pub struct PresetParams {
     /// (2026-11-21, paris f10: Y +0.03%, 6:1:1 +0.10%).
     pub bawp_search: u8,
     /// TIP blocks also try `NEWMV` (`tip_pred_mode = 1`, § 5.20.7.6): a
-    /// pattern search scored by the decoder's TIP prediction. Off in every
-    /// row until a p0 table; p0 paris f10 measured Y -0.22%, 6:1:1 -0.19%
-    /// at 1.024x instructions (2026-11-21).
+    /// pattern search scored by the decoder's TIP prediction. On at p0 (p0
+    /// batch 3); off in p1..p10.
     pub tip_newmv: bool,
     /// Staged mode decision: the inter candidates of a leaf that each class
     /// (`[MVP, NEWMV, compound]`) keeps for the all-plane trials, lowest
@@ -1712,7 +1709,7 @@ preset_table! {
         "Allow separate luma and chroma partition trees."
         sdp:                   [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Search more chroma partitions when separate partition trees are active." [0, 1]
-        sdp_chroma_search:     [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        sdp_chroma_search:     [    1,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Search for isolated chroma regions in separate partition trees." [0, 2]
         extended_sdp:          [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
     }
@@ -1732,13 +1729,13 @@ preset_table! {
         "Select the chroma-from-luma downsampling filter from the first frame."
         cfl_filter:            [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Allow zero alpha in one plane of the explicit chroma-from-luma candidate."
-        cfl_zero_alpha:        [false, false, false, false, false, false, false, false, false, false, false],
+        cfl_zero_alpha:        [ true, false, false, false, false, false, false, false, false, false, false],
         "Test multi-hypothesis cross-component prediction on chroma-from-luma leaves."
-        mhccp:                 [false, false, false, false, false, false, false, false, false, false, false],
+        mhccp:                 [ true, false, false, false, false, false, false, false, false, false, false],
         "Test the best derived intra prediction when its SATD is lower than the best angular prediction."
-        dip:                   [false, false, false, false, false, false, false, false, false, false, false],
+        dip:                   [ true, false, false, false, false, false, false, false, false, false, false],
         "Number of derived intra prediction candidates to test."
-        dip_trials:            [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
+        dip_trials:            [    4,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
     }
     Transform {
         "Number of ranked candidates that receive full quantization and transform search. Use 255 for all candidates or 0 for only the final leaf trial."
@@ -1782,11 +1779,11 @@ preset_table! {
         "Number of cross-chroma transform candidates to test."
         cctx_candidates:       [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Allow secondary transforms on inter luma blocks."
-        inter_ist:             [false, false, false, false, false, false, false, false, false, false, false],
+        inter_ist:             [ true, false, false, false, false, false, false, false, false, false, false],
         "Test each allowed inter secondary transform with a rate-distortion trial. Requires inter_ist."
-        inter_ist_rd:          [false, false, false, false, false, false, false, false, false, false, false],
+        inter_ist_rd:          [ true, false, false, false, false, false, false, false, false, false, false],
         "Allow data-driven transforms on inter blocks."
-        inter_ddt:             [false, false, false, false, false, false, false, false, false, false, false],
+        inter_ddt:             [ true, false, false, false, false, false, false, false, false, false, false],
     }
     Inter {
         "Full-pel motion search radius in luma samples. Values of 128 or more have the same effect."
@@ -1822,7 +1819,7 @@ preset_table! {
         "Number of closest references to use in compound pairs." [1, 7]
         compound_refs:         [    3,     3,     3,     3,     3,     3,     3,     3,     3,     3,     3],
         "Number of joint motion-vector difference scales to test." [1, 5]
-        jmvd_scales:           [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
+        jmvd_scales:           [    5,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Test more compound modes that use the same reference twice."
         same_ref_modes:        [false, false, false, false, false, false, false, false, false, false, false],
         "Test adaptive motion-vector differences for compound motion. Requires the first mvd_tools flag."
@@ -1830,21 +1827,21 @@ preset_table! {
         "Test adaptive motion-vector differences for TIP NEWMV. Requires the first mvd_tools flag and tip_newmv."
         tip_amvd:              [false, false, false, false, false, false, false, false, false, false, false],
         "Test warp with smooth inter-intra masks, or also wedge masks at level 2. Requires warp." [0, 2]
-        warp_interintra:       [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        warp_interintra:       [    2,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Test local warp for compound NEW_NEWMV. Requires warp."
-        compound_local_warp:   [false, false, false, false, false, false, false, false, false, false, false],
+        compound_local_warp:   [ true, false, false, false, false, false, false, false, false, false, false],
         "Allow inter searches on large leaves."
         large_inter:           [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Predict motion vectors from projected reference motion fields."
         mv_prediction:         [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Number of motion-vector stack entries to test, minus one." [1, 5]
-        drl_bits:              [    3,     3,     3,     3,     3,     3,     3,     1,     1,     1,     1],
+        drl_bits:              [    5,     3,     3,     3,     3,     3,     3,     1,     1,     1,     1],
         "Allow dynamic reference list reordering without its usual constraint. Requires mv_prediction."
-        drl_reorder_always:    [false, false, false, false, false, false, false, false, false, false, false],
+        drl_reorder_always:    [ true, false, false, false, false, false, false, false, false, false, false],
         "Allow motion trajectory projection. Requires mv_prediction."
-        mv_traj:               [false, false, false, false, false, false, false, false, false, false, false],
+        mv_traj:               [ true, false, false, false, false, false, false, false, false, false, false],
         "Flags for adaptive motion-vector differences, derived motion-vector sign, and flexible motion-vector precision, in that order."
-        mvd_tools:             [[false; 3], [false; 3], [false; 3], [false; 3], [false; 3], [false; 3], [false; 3], [false; 3], [false; 3], [false; 3], [false; 3]],
+        mvd_tools:             [[false, true, true], [false; 3], [false; 3], [false; 3], [false; 3], [false; 3], [false; 3], [false; 3], [false; 3], [false; 3], [false; 3]],
         "Interpolation filter search depth. Zero uses the EIGHTTAP filter." [0, 2]
         interp_filter_search:  [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Carry symbol probabilities from a reference frame into an inter frame."
@@ -1858,7 +1855,7 @@ preset_table! {
         "Save symbol probabilities from the first tile at 0 or the middle tile at 1." [0, 1]
         cdf_update_tile:       [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Omit the primary reference index when the decoder can derive the same reference."
-        primary_ref_choose:    [false, false, false, false, false, false, false, false, false, false, false],
+        primary_ref_choose:    [ true, false, false, false, false, false, false, false, false, false, false],
         "Number of bits for long-term key-frame identifiers. Requires open_loop_key to be zero." [0, 7]
         long_term_id_bits:     [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Show a hidden reference frame without a show-existing frame."
@@ -1892,7 +1889,7 @@ preset_table! {
         "Threshold for outputting a TIP prediction, as a percentage. Zero disables TIP output." [0, 200]
         tip_output:            [  100,   100,   100,   100,   100,   100,   100,   100,   100,   100,   100],
         "Extra search for TIP output parameters." [0, 2]
-        tip_output_search:     [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        tip_output_search:     [    2,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Allow explicit TIP quantizers. Requires tip_output and df_sub_pu."
         tip_explicit_qp:       [false, false, false, false, false, false, false, false, false, false, false],
         "Allow TIP to fill gaps in projected motion. Requires tip."
@@ -1902,7 +1899,7 @@ preset_table! {
         "Enable optical flow refinement of compound predictions."
         opfl:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Refine all eligible compound predictions. Requires opfl."
-        opfl_refine_all:       [false, false, false, false, false, false, false, false, false, false, false],
+        opfl_refine_all:       [ true, false, false, false, false, false, false, false, false, false, false],
         "Choose per-frame optical flow refinement type (none, switchable, or all)."
         opfl_refine_choose:    [false, false, false, false, false, false, false, false, false, false, false],
         "Score use_optflow in the compound shortlist and compare compound types against it on REFINE_SWITCHABLE frames. Requires opfl or opfl_refine_choose."
@@ -1914,23 +1911,23 @@ preset_table! {
         "Warped motion search level. Zero disables warp." [0, 2]
         warp:                  [    2,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Global motion search level. Zero disables global motion search." [0, 2]
-        global_motion:         [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        global_motion:         [    2,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Predict global motion parameters from reference frames. Requires global_motion."
-        global_motion_predict: [false, false, false, false, false, false, false, false, false, false, false],
+        global_motion_predict: [ true, false, false, false, false, false, false, false, false, false, false],
         "Number of compound prediction types to search beyond the basic type." [0, super::MAX_COMPOUND_TYPES as i32]
         compound_types:        [    2,     1,     1,     1,     1,     1,     1,     1,     1,     0,     0],
         "Allow implicit masks in compound prediction."
         implicit_mask:         [false, false, false, false, false, false, false, false, false, false, false],
         "Test a blend of inter and intra predictions."
-        interintra:            [false, false, false, false, false, false, false, false, false, false, false],
+        interintra:            [ true, false, false, false, false, false, false, false, false, false, false],
         "Test wedge masks as well as smooth inter-intra masks. Requires interintra." [0, 1]
-        interintra_search:     [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        interintra_search:     [    1,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Allow block adaptive weighted prediction."
         bawp:                  [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Search extra block adaptive weights. Requires bawp." [0, 2]
         bawp_search:           [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Test NEWMV for temporal interpolated prediction."
-        tip_newmv:             [false, false, false, false, false, false, false, false, false, false, false],
+        tip_newmv:             [ true, false, false, false, false, false, false, false, false, false, false],
     }
     Filters {
         "Search depth for deblocking and CDEF parameters." [0, 3]
@@ -1940,7 +1937,7 @@ preset_table! {
         "Maximum log2 band count for CCSO band-only offsets." [3, 6]
         ccso_bo_band_log2:     [    3,     3,     3,     3,     3,     3,     3,     3,     3,     3,     3],
         "Control which earlier CCSO parameters to test again." [0, 2]
-        ccso_reuse:            [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        ccso_reuse:            [    2,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Code ccso_unit_matches_sb_size: CCSO units use the superblock size. Requires ccso_candidates."
         ccso_unit_sb:          [false, false, false, false, false, false, false, false, false, false, false],
         "Code gdf_unit_matches_sb_size: GDF units use the superblock size. Requires gdf_candidates and max_block_log2 of at most 6."
@@ -1948,9 +1945,9 @@ preset_table! {
         "Search depth for the nonseparable luma Wiener filter."
         wiener_ns:             [    2,     2,     2,     2,     2,     2,     2,     1,     1,     1,     1],
         "Number of luma loop restoration unit sizes to test." [1, 4]
-        lr_unit_sizes:         [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
+        lr_unit_sizes:         [    4,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Number of chroma loop restoration unit sizes to test." [1, 4]
-        lr_chroma_unit_sizes:  [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
+        lr_chroma_unit_sizes:  [    4,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Search depth for the nonseparable chroma Wiener filter."
         wiener_ns_chroma:      [    2,     2,     2,     2,     2,     2,     2,     1,     1,     1,     1],
         "Code lr_tools_disable for luma PC-Wiener, luma Wiener-NS and chroma Wiener-NS, such as 1,0,0."
@@ -1962,9 +1959,9 @@ preset_table! {
         "Maximum number of CDEF strength sets to signal in a frame." [1, 8]
         cdef_strengths:        [    8,     8,     8,     8,     8,     8,     8,     8,     8,     8,     8],
         "Number of CDEF primary and secondary strength pairs to test. Zero uses loop_filter_search." [0, 64]
-        cdef_pairs:            [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        cdef_pairs:            [   64,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Search all allowed CDEF damping values."
-        cdef_damping_search:   [false, false, false, false, false, false, false, false, false, false, false],
+        cdef_damping_search:   [ true, false, false, false, false, false, false, false, false, false, false],
         "Code CdefOnSkipTxfm: 0 adaptive (cdef_on_skip chooses), 1 always on, 2 disabled." [0, 2]
         cdef_on_skip_mode:     [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Test applying CDEF to skipped transform blocks."
@@ -1974,7 +1971,7 @@ preset_table! {
         "Number of bits available for deblocking offsets." [3, 5]
         deblock_offset_bits:   [    3,     3,     3,     3,     3,     3,     3,     3,     3,     3,     3],
         "Deblock edges inside prediction units."
-        df_sub_pu:             [false, false, false, false, false, false, false, false, false, false, false],
+        df_sub_pu:             [ true, false, false, false, false, false, false, false, false, false, false],
     }
     ScreenContent {
         "Test forward skip coding on the best intra luma mode."
@@ -2097,6 +2094,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             lossless_palette: true,
             lossless_intrabc: true,
             sdp: false,
+            sdp_chroma_search: 0,
             none_breakout: Levels::all(0),
             leaf_reuse: Levels::all(0),
             ..rows[i]
