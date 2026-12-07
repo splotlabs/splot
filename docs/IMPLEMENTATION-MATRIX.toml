@@ -22628,3 +22628,35 @@ tests = ["crates/splot-encode/src/rd/tests.rs::chroma_lambda_attenuates_by_subsa
 commands = ["cargo test -p splot-encode chroma_lambda --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_chroma_lambda_frames_like_splot --locked -- --include-ignored"]
 fixtures = []
 diagnostics = []
+
+[[feature]]
+id = "ENC-TX-EOB-SKIP"
+name = "Residual-guided luma transform-type early exit"
+category = "encoder"
+kind = "encoder-tool"
+spec_sections = []
+sources = []
+crate = "splot-encode"
+module = "crates/splot-encode/src/tx_choice.rs"
+change_id = "feat/encode-tx-eob-skip"
+owner = "encoder"
+risk = "low"
+notes = "PresetParams::tx_eob_skip (0..=2, default 0 in every PRESETS row for Pass-1 byte-identity). When enabled and DCT_DCT is in the offered luma candidate set, code_luma probes DCT_DCT before model ranking and the type search loop; level 1 accepts DCT_DCT early when quantized eob == 0 and level 2 accepts when eob <= 1, skipping model_order and remaining transform-type evaluations while caching the DCT_DCT decision for reuse when the block continues to the full search."
+
+[feature.status]
+mapped = "done"
+types = "not-applicable"
+parse = "not-applicable"
+validate = "done"
+write = "not-applicable"
+encode = "done"
+decode_check = "done"
+tests = "done"
+avm_diff = "done"
+perf = "done"
+
+[feature.proof]
+tests = ["crates/splot-encode/src/tx_choice.rs::tests::tx_eob_skip_thresholds_and_plan_guard", "crates/splot-encode/src/preset_tests.rs::every_field_is_monotone_from_slow_to_fast", "crates/splot-encode/src/intra_tools_tests.rs::tx_eob_skip_skips_zero_and_dc_blocks_and_is_thread_deterministic", "crates/splot-encode/src/intra_tools_tests.rs::avm_decodes_tx_eob_skip_frames_like_splot"]
+commands = ["cargo test -p splot-encode tx_eob_skip --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_tx_eob_skip_frames_like_splot --locked -- --include-ignored"]
+fixtures = []
+diagnostics = []
