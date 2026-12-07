@@ -243,10 +243,14 @@ impl GeneralIntraResidualPlan {
         mut coeffs: LumaCoeffBlock,
     ) -> core::result::Result<(ResidualPlanePlan, LumaCoeffBlock), GeneralIntraResidualError> {
         let plane = self.unit(index)?;
-        let nonzero = quant
-            .iter()
-            .rposition(|&q| q != 0)
-            .map_or(0, |last| last + 1);
+        let nonzero = if eob == 0 {
+            0
+        } else {
+            quant
+                .iter()
+                .rposition(|&q| q != 0)
+                .map_or(0, |last| last + 1)
+        };
         coeffs.eob = eob as u16;
         coeffs.quant_start = 0;
         coeffs.quant_len = nonzero as u16;

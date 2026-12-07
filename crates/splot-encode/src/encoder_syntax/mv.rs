@@ -256,7 +256,7 @@ pub(super) fn write_mvds_with(
         match step {
             MvStep::Symbol(selector, value) => {
                 let selector = TileCdfSelector::ReadMv(selector);
-                let row = cdfs.row_mut(selector).map_err(rule("CDF row"))?;
+                let row = cdfs.encoder_row_mut(selector).map_err(rule("CDF row"))?;
                 journal.log(base, CdfRow::Tile(selector), row);
                 sink.symbol(row, Symbol::new(value))
             }

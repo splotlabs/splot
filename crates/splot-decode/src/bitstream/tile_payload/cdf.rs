@@ -222,7 +222,18 @@ pub struct TileCdfSubset {
 }
 
 impl TileCdfSubset {
-    pub fn row_mut(&mut self, selector: TileCdfSelector) -> Result<&mut [u16], TileCdfError> {
+    pub(crate) fn row_mut(
+        &mut self,
+        selector: TileCdfSelector,
+    ) -> Result<&mut [u16], TileCdfError> {
+        self.rows.row_mut(selector)
+    }
+
+    #[inline]
+    pub fn encoder_row_mut(
+        &mut self,
+        selector: TileCdfSelector,
+    ) -> Result<&mut [u16], TileCdfError> {
         self.rows.row_mut(selector)
     }
 

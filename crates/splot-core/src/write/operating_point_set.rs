@@ -44,82 +44,62 @@ pub fn write_operating_point_set(
     obu_xlayer_id: ExtendedLayerId,
 ) -> WriteResult<()> {
     writer.draft_aligned(|scratch| {
-        if ops.xlayer_id != obu_xlayer_id {
-            return Err(non_canonical("xlayer_id"));
-        }
-        let is_global = obu_xlayer_id.is_global();
-
+        ensure_ops(ops.xlayer_id == obu_xlayer_id, "xlayer_id")?;
         scratch.write_flag(ops.reset_flag)?;
         scratch.write_bits_u8(ops.ops_id, OPS_ID_BITS)?;
         scratch.write_bits_u8(ops.ops_cnt, OPS_COUNT_BITS)?;
 
         if ops.ops_cnt == 0 {
-            reject_reset_invariants(ops)?;
+            return reject_reset_invariants(ops);
+        }
+        let priority = ops
+            .priority
+            .ok_or_else(|| non_canonical("reset_branch_field"))?;
+        let intent = ops
+            .intent
+            .ok_or_else(|| non_canonical("reset_branch_field"))?;
+        scratch.write_bits_u8(priority, OPS_PRIORITY_BITS)?;
+        scratch.write_bits_u8(intent, OPS_INTENT_BITS)?;
+        scratch.write_flag(ops.intent_present)?;
+        scratch.write_flag(ops.ptl_present)?;
+        scratch.write_flag(ops.color_info_present)?;
+        let scope_2bits = if obu_xlayer_id.is_global() {
+            ensure_ops(ops.local_reserved_2bits.is_none(), "local_reserved_scope")?;
+            ops.mlayer_info_idc
+                .ok_or_else(|| non_canonical("mlayer_info_idc_scope"))?
         } else {
-            let priority = ops
-                .priority
-                .ok_or_else(|| non_canonical("reset_branch_field"))?;
-            let intent = ops
-                .intent
-                .ok_or_else(|| non_canonical("reset_branch_field"))?;
-            scratch.write_bits_u8(priority, OPS_PRIORITY_BITS)?;
-            scratch.write_bits_u8(intent, OPS_INTENT_BITS)?;
-            scratch.write_flag(ops.intent_present)?;
-            scratch.write_flag(ops.ptl_present)?;
-            scratch.write_flag(ops.color_info_present)?;
-            if is_global {
-                let idc = ops
-                    .mlayer_info_idc
-                    .ok_or_else(|| non_canonical("mlayer_info_idc_scope"))?;
-                if ops.local_reserved_2bits.is_some() {
-                    return Err(non_canonical("local_reserved_scope"));
-                }
-                scratch.write_bits_u8(idc, OPS_RESERVED_2BITS)?;
-            } else {
-                let reserved = ops
-                    .local_reserved_2bits
-                    .ok_or_else(|| non_canonical("local_reserved_scope"))?;
-                if ops.mlayer_info_idc.is_some() {
-                    return Err(non_canonical("mlayer_info_idc_scope"));
-                }
-                scratch.write_bits_u8(reserved, OPS_RESERVED_2BITS)?;
-            }
+            ensure_ops(ops.mlayer_info_idc.is_none(), "mlayer_info_idc_scope")?;
+            ops.local_reserved_2bits
+                .ok_or_else(|| non_canonical("local_reserved_scope"))?
+        };
+        scratch.write_bits_u8(scope_2bits, OPS_RESERVED_2BITS)?;
 
-            if ops.payloads.len() != usize::from(ops.ops_cnt) {
-                return Err(non_canonical("payload_count"));
-            }
-            for (index, payload) in ops.payloads.iter().enumerate() {
-                if usize::from(payload.index) != index {
-                    return Err(non_canonical("payload_index"));
-                }
-                write_operating_point_payload(scratch, ops, obu_xlayer_id, payload)?;
-            }
+        ensure_ops(
+            ops.payloads.len() == usize::from(ops.ops_cnt),
+            "payload_count",
+        )?;
+        for (index, payload) in ops.payloads.iter().enumerate() {
+            ensure_ops(usize::from(payload.index) == index, "payload_index")?;
+            write_operating_point_payload(scratch, ops, obu_xlayer_id, payload)?;
         }
         Ok(())
     })
 }
 
 fn reject_reset_invariants(ops: &OperatingPointSet) -> WriteResult<()> {
-    if ops.priority.is_some() || ops.intent.is_some() {
-        return Err(non_canonical("reset_branch_field"));
-    }
-    if ops.intent_present {
-        return Err(non_canonical("intent_present_reset"));
-    }
-    if ops.ptl_present {
-        return Err(non_canonical("ptl_present_reset"));
-    }
-    if ops.color_info_present {
-        return Err(non_canonical("color_present_reset"));
-    }
-    if ops.mlayer_info_idc.is_some() {
-        return Err(non_canonical("mlayer_info_idc_scope"));
-    }
-    if ops.local_reserved_2bits.is_some() {
-        return Err(non_canonical("local_reserved_scope"));
-    }
-    if !ops.payloads.is_empty() {
-        return Err(non_canonical("payload_count"));
+    for (ok, what) in [
+        (
+            ops.priority.is_none() && ops.intent.is_none(),
+            "reset_branch_field",
+        ),
+        (!ops.intent_present, "intent_present_reset"),
+        (!ops.ptl_present, "ptl_present_reset"),
+        (!ops.color_info_present, "color_present_reset"),
+        (ops.mlayer_info_idc.is_none(), "mlayer_info_idc_scope"),
+        (ops.local_reserved_2bits.is_none(), "local_reserved_scope"),
+        (ops.payloads.is_empty(), "payload_count"),
+    ] {
+        ensure_ops(ok, what)?;
     }
     Ok(())
 }
@@ -351,17 +331,24 @@ fn write_ops_color_info(body: &mut BitWriter, color: &OpsColorInfo) -> WriteResu
 
 fn write_ops_mlayer_info(body: &mut BitWriter, mlayer: &OpsMlayerInfo) -> WriteResult<()> {
     let expected = (0..OPS_MLAYER_MAP_LAYERS).filter(|j| mlayer.mlayer_map & (1u8 << j) != 0);
-    if mlayer.tlayer_maps.len() != expected.clone().count() {
-        return Err(non_canonical("mlayer_tlayer_maps"));
-    }
+    ensure_ops(
+        mlayer.tlayer_maps.len() == expected.clone().count(),
+        "mlayer_tlayer_maps",
+    )?;
     body.write_bits_u8(mlayer.mlayer_map, OPS_MLAYER_MAP_BITS)?;
     for (&(layer, tlayer_map), expected_layer) in mlayer.tlayer_maps.iter().zip(expected) {
-        if layer != expected_layer {
-            return Err(non_canonical("mlayer_tlayer_maps"));
-        }
+        ensure_ops(layer == expected_layer, "mlayer_tlayer_maps")?;
         body.write_bits_u8(tlayer_map, OPS_TLAYER_MAP_BITS)?;
     }
     Ok(())
+}
+
+fn ensure_ops(cond: bool, what: &'static str) -> WriteResult<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(non_canonical(what))
+    }
 }
 
 fn non_canonical(what: &'static str) -> WriteError {

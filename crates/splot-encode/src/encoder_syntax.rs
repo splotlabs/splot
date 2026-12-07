@@ -267,7 +267,7 @@ impl<S: SymbolSink> PartitionSymbols for PartitionWriter<'_, S> {
         };
         let (base, _) = cdfs.rows_span();
         let row = cdfs
-            .row_mut(selector)
+            .encoder_row_mut(selector)
             .map_err(PartitionDecisionError::from)?;
         self.journal.log(base, CdfRow::Tile(selector), row);
         self.sink
@@ -1380,6 +1380,7 @@ impl IntraTileSyntax {
         self.intra_neighbours(leaf).y_mode_index_ctx()
     }
 
+    #[inline]
     fn logged_row(
         &mut self,
         key: CdfRow,
@@ -1397,9 +1398,10 @@ impl IntraTileSyntax {
         Ok(row)
     }
 
+    #[inline]
     fn tile_row(&mut self, selector: TileCdfSelector) -> Result<&mut [u16]> {
         self.logged_row(CdfRow::Tile(selector), "CDF row", |cdfs| {
-            cdfs.row_mut(selector)
+            cdfs.encoder_row_mut(selector)
         })
     }
 }

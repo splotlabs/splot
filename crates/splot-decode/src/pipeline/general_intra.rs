@@ -492,7 +492,6 @@ pub fn rect_luma_plan(
     )
 }
 
-#[inline]
 fn rect_luma_mrl_plan_for_parts(
     y_mode: IntraYMode,
     angle_delta_y: i8,
@@ -603,7 +602,6 @@ fn rect_luma_plan_for_mode(
     Err(crate::DecodeHeaderStateError::InvalidGeneralIntraModeState)
 }
 
-#[inline]
 fn directional_p_angle_for_luma(
     y_mode: IntraYMode,
     angle_delta_y: i8,

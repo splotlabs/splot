@@ -540,19 +540,17 @@ fn adapt_lanes<const N: usize>(
 ) {
     let shrunk = value - (value >> rate);
     let grown = value + ((u16x8::splat(token, CDF_PROB_SCALE as u16) - value) >> rate);
-    let index = i16x8::load_array(token, [0, 1, 2, 3, 4, 5, 6, 7]);
-    let adapted = index
-        .simd_lt(i16x8::splat(token, N as i16 - 1))
-        .select(below.select(shrunk, grown), value);
-    if row_lanes::<N>() >= 8 {
+    let adapted = below.select(shrunk, grown);
+    if N == 8 {
         adapted.store_slice(&mut cdf[..8]);
     } else {
         let words = *adapted.bitcast::<u64x2<LaneToken>>().as_array();
-        for (lane, entry) in cdf.iter_mut().take(4).enumerate() {
+        let low = if N == 3 { 2 } else { 4 };
+        for (lane, entry) in cdf[..low].iter_mut().enumerate() {
             *entry = (words[0] >> (16 * lane)) as u16;
         }
-        if row_lanes::<N>() == 5 {
-            cdf[4] = words[1] as u16;
+        for (lane, entry) in cdf[4..].iter_mut().take(N.saturating_sub(5)).enumerate() {
+            *entry = (words[1] >> (16 * lane)) as u16;
         }
     }
 }

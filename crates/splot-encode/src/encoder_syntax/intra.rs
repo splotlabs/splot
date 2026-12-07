@@ -1215,6 +1215,7 @@ impl IntraTileSyntax {
         general_intra_block_ctx(&leaf.frontier, frame)
     }
 
+    #[inline]
     pub(super) fn put(
         &mut self,
         symbols: &mut impl SymbolSink,

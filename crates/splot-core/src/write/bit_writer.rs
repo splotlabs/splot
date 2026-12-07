@@ -57,6 +57,7 @@ impl BitWriter {
     ///
     /// # Errors
     /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    #[inline]
     pub fn write_bit(&mut self, bit: u8) -> WriteResult<()> {
         if bit > 1 {
             return Err(WriteError::ValueTooWide {
@@ -80,6 +81,7 @@ impl BitWriter {
     ///
     /// # Errors
     /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    #[inline]
     pub fn write_flag(&mut self, flag: bool) -> WriteResult<()> {
         self.write_bit(u8::from(flag))
     }
@@ -89,6 +91,7 @@ impl BitWriter {
     ///
     /// # Errors
     /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    #[inline]
     pub fn write_bits(&mut self, value: u32, n: u32) -> WriteResult<()> {
         if n > 32 {
             return Err(WriteError::BitWidthTooLarge {
@@ -121,6 +124,7 @@ impl BitWriter {
     ///
     /// # Errors
     /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+    #[inline]
     pub fn write_bits_u8(&mut self, value: u8, n: u32) -> WriteResult<()> {
         if n > 8 {
             return Err(WriteError::BitWidthTooLarge {

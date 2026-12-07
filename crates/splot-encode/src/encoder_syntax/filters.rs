@@ -96,7 +96,7 @@ impl FrameStart {
     pub fn ccso_blk_cdf(&self, plane: usize, ctx: usize) -> Result<Vec<u16>> {
         let mut cdfs = self.cdfs.tile_copy();
         let row = cdfs
-            .row_mut(TileCdfSelector::CcsoBlk { plane, ctx })
+            .encoder_row_mut(TileCdfSelector::CcsoBlk { plane, ctx })
             .map_err(rule("CDF row"))?;
         Ok(row.to_vec())
     }
@@ -110,7 +110,9 @@ impl FrameStart {
     /// Returns [`EncoderSyntaxError::Rule`] for an invalid tool or plane.
     pub fn lr_symbol_cdf(&self, symbol: LrSymbol) -> Result<Vec<u16>> {
         let mut cdfs = self.cdfs.tile_copy();
-        let row = cdfs.row_mut(symbol.selector()).map_err(rule("CDF row"))?;
+        let row = cdfs
+            .encoder_row_mut(symbol.selector())
+            .map_err(rule("CDF row"))?;
         Ok(row.to_vec())
     }
 }

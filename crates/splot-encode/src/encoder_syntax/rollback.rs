@@ -107,7 +107,7 @@ pub(super) enum CdfRow {
 impl CdfRow {
     fn get(self, cdfs: &mut TileCdfSubset) -> Result<&mut [u16]> {
         match self {
-            Self::Tile(selector) => cdfs.row_mut(selector).map_err(rule("CDF row")),
+            Self::Tile(selector) => cdfs.encoder_row_mut(selector).map_err(rule("CDF row")),
             Self::Coeff(selector) => cdfs
                 .coeff_rows_mut()
                 .row_mut(selector)
