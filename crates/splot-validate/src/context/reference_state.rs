@@ -17,21 +17,29 @@ fn core_output_class(core: Option<&FrameHeaderCore>) -> Option<bool> {
     }
 }
 
+fn frame_seg_role(
+    obu_type: ObuType,
+    is_first_tile_group: Option<bool>,
+    output: Option<bool>,
+) -> SegRole {
+    match obu_type {
+        ObuType::LeadingSef | ObuType::RegularSef => SegRole::SefFrame,
+        ObuType::BridgeFrame => SegRole::BridgeFrame { output },
+        ObuType::LeadingTip | ObuType::RegularTip => SegRole::TipFrame { output },
+        _ if obu_type.is_tile_group() => SegRole::TileFrame {
+            is_first_tile_group,
+            output,
+        },
+        _ => SegRole::Padding,
+    }
+}
+
 impl ValidatorContext {
     pub(super) fn prelim_seg_role_for_frame(
         obu_type: ObuType,
         is_first_tile_group: Option<bool>,
     ) -> SegRole {
-        match obu_type {
-            ObuType::LeadingSef | ObuType::RegularSef => SegRole::SefFrame,
-            ObuType::BridgeFrame => SegRole::BridgeFrame { output: None },
-            ObuType::LeadingTip | ObuType::RegularTip => SegRole::TipFrame { output: None },
-            _ if obu_type.is_tile_group() => SegRole::TileFrame {
-                is_first_tile_group,
-                output: None,
-            },
-            _ => SegRole::Padding,
-        }
+        frame_seg_role(obu_type, is_first_tile_group, None)
     }
 
     pub(super) fn seg_role_for(&self, obu: &ObuEnvelope<'_>, frame: &ObservedFrame) -> SegRole {
@@ -44,18 +52,14 @@ impl ValidatorContext {
             ObuType::MetadataShort | ObuType::MetadataGroup => SegRole::Metadata {
                 is_suffix: metadata_is_suffix(obu),
             },
-            ObuType::LeadingSef | ObuType::RegularSef => SegRole::SefFrame,
             ObuType::BridgeFrame => SegRole::BridgeFrame {
                 output: self.bridge_output_class(obu),
             },
-            ObuType::LeadingTip | ObuType::RegularTip => SegRole::TipFrame {
-                output: core_output_class(frame.core.as_ref()),
-            },
-            t if t.is_tile_group() => SegRole::TileFrame {
-                is_first_tile_group: frame.is_first_tile_group,
-                output: core_output_class(frame.core.as_ref()),
-            },
-            _ => SegRole::Padding,
+            t => frame_seg_role(
+                t,
+                frame.is_first_tile_group,
+                core_output_class(frame.core.as_ref()),
+            ),
         }
     }
 
@@ -498,73 +502,60 @@ impl ValidatorContext {
             return FrameRefUpdate::SefNoUpdate;
         }
         let xlayer = obu.header.extended_layer_id;
-        let quantizer =
-            ReferenceHeaderState::effective_quantizer(self.reference_state.layer(xlayer), core);
-        let (
-            Some(refresh_frame_flags),
-            Some(frame_type),
-            Some(order_hint),
-            Some(order_hint_lsb),
-            Some(size),
-            Some((base_q_idx, delta_q_u_ac, delta_q_v_ac)),
-            Some(implicit_output_frame),
-            Some(immediate_output_frame),
-        ) = (
-            core.refresh_frame_flags,
-            core.frame_type,
-            core.order_hint,
-            core.order_hint_lsb,
-            core.frame_size,
-            quantizer,
-            core.implicit_output_frame,
-            core.immediate_output_frame,
-        )
-        else {
-            return FrameRefUpdate::PoisonAll;
-        };
-        let (num_total_refs, saved_order_hints, saved_gm_params) = core.saved_global_motion_state();
-        let facts = RefSlotFacts {
-            order_hint,
-            order_hint_lsb,
-            width: size.width,
-            height: size.height,
-            base_q_idx,
-            delta_q_u_ac,
-            delta_q_v_ac,
-            implicit_output_frame,
-            immediate_output_frame,
-            frame_type,
-            long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
-            lr_frame_filter_class_counts: RefSlotFacts::lr_class_counts(core.lr_params.as_ref()),
-            mlayer_id: obu.header.embedded_layer_id.get(),
-            tlayer_id: obu.header.temporal_layer_id.get(),
-            num_total_refs,
-        };
-        let seq = self.active_sequence_for(xlayer);
-        let clk_reset =
-            (core.starts_cvs && obu.header.obu_type == ObuType::ClosedLoopKey).then(|| {
-                seq.and_then(|s| s.inter.as_ref())
-                    .map_or(MAX_REF_FRAMES, |inter| usize::from(inter.num_ref_frames))
-            });
-        let restrict_switch = (frame_type == FrameType::Switch
-            && core.restricted_prediction_switch == Some(true))
-        .then(|| {
-            seq.map(|s| {
+        (|| -> Option<FrameRefUpdate> {
+            let (base_q_idx, delta_q_u_ac, delta_q_v_ac) =
+                ReferenceHeaderState::effective_quantizer(
+                    self.reference_state.layer(xlayer),
+                    core,
+                )?;
+            let (frame_type, size) = (core.frame_type?, core.frame_size?);
+            let (num_total_refs, saved_order_hints, saved_gm_params) =
+                core.saved_global_motion_state();
+            let facts = RefSlotFacts {
+                order_hint: core.order_hint?,
+                order_hint_lsb: core.order_hint_lsb?,
+                width: size.width,
+                height: size.height,
+                base_q_idx,
+                delta_q_u_ac,
+                delta_q_v_ac,
+                implicit_output_frame: core.implicit_output_frame?,
+                immediate_output_frame: core.immediate_output_frame?,
+                frame_type,
+                long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
+                lr_frame_filter_class_counts: RefSlotFacts::lr_class_counts(
+                    core.lr_params.as_ref(),
+                ),
+                mlayer_id: obu.header.embedded_layer_id.get(),
+                tlayer_id: obu.header.temporal_layer_id.get(),
+                num_total_refs,
+            };
+            let seq = self.active_sequence_for(xlayer);
+            let clk_reset = (core.starts_cvs && obu.header.obu_type == ObuType::ClosedLoopKey)
+                .then(|| {
+                    seq.and_then(|s| s.inter.as_ref())
+                        .map_or(MAX_REF_FRAMES, |inter| usize::from(inter.num_ref_frames))
+                });
+            let restrict_switch = (frame_type == FrameType::Switch
+                && core.restricted_prediction_switch == Some(true))
+            .then_some(seq)
+            .flatten()
+            .map(|s| {
                 (
                     obu.header.embedded_layer_id,
                     s.general.mlayer_dependency_map.presence_map(),
                 )
+            });
+            Some(FrameRefUpdate::Refresh {
+                clk_reset,
+                restrict_switch,
+                refresh_frame_flags: core.refresh_frame_flags?,
+                is_key_or_switch: clk_reset.is_some() || is_key_or_switch(frame_type),
+                facts,
+                saved_gm: Box::new((saved_order_hints, saved_gm_params)),
             })
-        })
-        .flatten();
-        FrameRefUpdate::Refresh {
-            clk_reset,
-            restrict_switch,
-            refresh_frame_flags,
-            is_key_or_switch: clk_reset.is_some() || is_key_or_switch(frame_type),
-            facts,
-            saved_gm: Box::new((saved_order_hints, saved_gm_params)),
-        }
+        })()
+        .unwrap_or(FrameRefUpdate::PoisonAll)
     }
 
     pub(super) fn reference_state_checks(
@@ -680,22 +671,32 @@ impl ValidatorContext {
             .tip_frame_mode
             .is_some_and(|mode| mode != TipFrameMode::Disabled)
             && let Some(order_hint) = core.order_hint
-            && let Some([(past_slot, past), (future_slot, future)]) = self
-                .reference_state
-                .layer(xlayer)
-                .and_then(|s| s.tip_reference_pair(order_hint, &inter.ref_frame_idx))
-            && !past.is_motion_field_eligible_by_frame_type()
-            && !future.is_motion_field_eligible_by_frame_type()
+            && let Some(layer) = self.reference_state.layer(xlayer)
         {
-            err(
-                "frame-header/tip-ref-pair-ineligible-frame-type",
-                "7.9",
-                format!(
-                    "TIP frame ClosestPast (slot {past_slot}, {}) / ClosestFuture (slot {future_slot}, {}) pair has no inter-eligible reference",
-                    past.frame_type.label(),
-                    future.frame_type.label(),
-                ),
-            );
+            let state =
+                self.active_sequence_for(xlayer)
+                    .map_or(std::borrow::Cow::Borrowed(layer), |seq| {
+                        layer.with_switch_restriction(
+                            core,
+                            obu.header.embedded_layer_id,
+                            seq.general.mlayer_dependency_map.presence_map(),
+                        )
+                    });
+            if let Some([(past_slot, past), (future_slot, future)]) =
+                state.tip_reference_pair(order_hint, &inter.ref_frame_idx)
+                && !past.is_motion_field_eligible_by_frame_type()
+                && !future.is_motion_field_eligible_by_frame_type()
+            {
+                err(
+                    "frame-header/tip-ref-pair-ineligible-frame-type",
+                    "7.9",
+                    format!(
+                        "TIP frame ClosestPast (slot {past_slot}, {}) / ClosestFuture (slot {future_slot}, {}) pair has no inter-eligible reference",
+                        past.frame_type.label(),
+                        future.frame_type.label(),
+                    ),
+                );
+            }
         }
     }
 }

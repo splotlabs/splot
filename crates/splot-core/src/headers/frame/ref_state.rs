@@ -434,14 +434,11 @@ impl ReferenceHeaderState {
         } else if first_picture_in_tu && obu_type.is_regular_frame() {
             self.finish_open_loop();
         }
-        self.allowed_frames = if !first_picture_in_tu
+        self.allowed_frames = (!first_picture_in_tu
             && obu_type.is_regular_frame()
-            && obu_type != ObuType::OpenLoopKey
-        {
-            self.open_loop_refresh_mask()
-        } else {
-            None
-        };
+            && obu_type != ObuType::OpenLoopKey)
+            .then(|| self.open_loop_refresh_mask())
+            .flatten();
     }
 
     /// Records a parsed frame's refresh flags into open-loop key tracking (§ 5.18.2).
@@ -465,7 +462,7 @@ impl ReferenceHeaderState {
         }
     }
 
-    /// Restricts `RefOrderHint` for switch-frame layers per `MLayerPresenceMap`, returning a bitmask of restricted slots.
+    /// Restricts `RefOrderHint` for switch-frame layers per `MLayerPresenceMap[RefMLayerId[i]][obu_mlayer_id]`, returning a bitmask of restricted slots.
     pub fn restrict_for_switch(
         &mut self,
         current_layer: EmbeddedLayerId,
@@ -475,13 +472,32 @@ impl ReferenceHeaderState {
         let bound = self.active_len();
         for (i, slot) in self.slots[..bound].iter_mut().enumerate() {
             if let RefSlotState::Valid(facts) = slot
-                && presence.is_present(current_layer, EmbeddedLayerId::from_bits(facts.mlayer_id))
+                && presence.is_present(EmbeddedLayerId::from_bits(facts.mlayer_id), current_layer)
             {
                 facts.order_hint = RESTRICTED_ORDER_HINT;
                 mask |= 1u32 << i;
             }
         }
         mask
+    }
+
+    /// Returns `self`, or a switch-restricted copy when `core` is a restricted `SWITCH` frame (§ 5.18.2).
+    #[must_use]
+    pub fn with_switch_restriction<'a>(
+        &'a self,
+        core: &FrameHeaderCore,
+        mlayer: EmbeddedLayerId,
+        presence: MLayerPresenceMap,
+    ) -> std::borrow::Cow<'a, Self> {
+        if core.frame_type == Some(FrameType::Switch)
+            && core.restricted_prediction_switch == Some(true)
+        {
+            let mut copy = self.clone();
+            copy.restrict_for_switch(mlayer, presence);
+            std::borrow::Cow::Owned(copy)
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        }
     }
 
     /// Selects the § 7.9 TIP past/future reference pair for `order_hint` and `ref_frame_idx`.
@@ -522,23 +538,11 @@ impl ReferenceHeaderState {
         }
         let [(_, past), (_, future)] =
             state?.tip_reference_pair(core.order_hint?, &inter.ref_frame_idx)?;
-        let avg = |a: i64, b: i64| (a + b + 1) >> 1;
+        let avg = |a: i32, b: i32| ((i64::from(a) + i64::from(b) + 1) >> 1) as i32;
         Some((
-            u32::try_from(avg(
-                i64::from(past.base_q_idx),
-                i64::from(future.base_q_idx),
-            ))
-            .ok()?,
-            i32::try_from(avg(
-                i64::from(past.delta_q_u_ac),
-                i64::from(future.delta_q_u_ac),
-            ))
-            .ok()?,
-            i32::try_from(avg(
-                i64::from(past.delta_q_v_ac),
-                i64::from(future.delta_q_v_ac),
-            ))
-            .ok()?,
+            ((u64::from(past.base_q_idx) + u64::from(future.base_q_idx) + 1) >> 1) as u32,
+            avg(past.delta_q_u_ac, future.delta_q_u_ac),
+            avg(past.delta_q_v_ac, future.delta_q_v_ac),
         ))
     }
 
@@ -585,5 +589,42 @@ mod tests {
         s.clk_reset(4);
         assert!(s.valid_facts(5).is_none() && s.slot(5) == RefSlotState::Unknown);
         assert!(s.has_unknown_slots_below(6) && !s.has_unknown_active_slots());
+    }
+
+    #[test]
+    fn restrict_for_switch_follows_spec_presence_direction() {
+        use crate::headers::sequence::MLayerDependencyMap;
+
+        let l0 = EmbeddedLayerId::from_bits(0);
+        let l1 = EmbeddedLayerId::from_bits(1);
+        let presence = MLayerDependencyMap::default_for(l1).presence_map();
+        assert!(presence.is_present(l1, l0) && !presence.is_present(l0, l1));
+
+        let mut base = ReferenceHeaderState::empty(4);
+        let mut f0 = RefSlotFacts::minimal(64, 64, 10);
+        f0.mlayer_id = 0;
+        let mut f1 = RefSlotFacts::minimal(64, 64, 11);
+        f1.mlayer_id = 1;
+        base.slots[0] = RefSlotState::Valid(f0);
+        base.slots[1] = RefSlotState::Valid(f1);
+
+        let mut on_l0 = base.clone();
+        assert_eq!(on_l0.restrict_for_switch(l0, presence), 0b11);
+        assert_eq!(
+            on_l0.valid_facts(0).unwrap().order_hint,
+            RESTRICTED_ORDER_HINT
+        );
+        assert_eq!(
+            on_l0.valid_facts(1).unwrap().order_hint,
+            RESTRICTED_ORDER_HINT
+        );
+
+        let mut on_l1 = base;
+        assert_eq!(on_l1.restrict_for_switch(l1, presence), 0b10);
+        assert_eq!(on_l1.valid_facts(0).unwrap().order_hint, 10);
+        assert_eq!(
+            on_l1.valid_facts(1).unwrap().order_hint,
+            RESTRICTED_ORDER_HINT
+        );
     }
 }
