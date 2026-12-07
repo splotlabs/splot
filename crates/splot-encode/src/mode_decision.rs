@@ -100,6 +100,9 @@ thread_local! {
     pub(crate) static NEWMV_PRUNED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     /// References pruned by coarse open-loop/pyramid SAD on this thread.
     pub(crate) static HME_REF_PRUNED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// Inter leaves that broke out early on a zero-coefficient skip candidate
+    /// on this thread.
+    pub(crate) static SKIP_EARLY_BREAKOUTS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     /// Inter candidates that MDS0 dropped on this thread.
     pub(crate) static MDS0_PRUNED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     /// Leaves that skipped the intra search by the reference statistics on
@@ -589,7 +592,6 @@ impl TrialCoder<'_, '_> {
     /// listed are dropped); then, per distinct skip-mode vector pair, the
     /// skip-DRL index of the lowest exact price, and the compound shortlist.
     fn inter_candidates(&mut self, leaf: &LeafBlock) -> Result<Vec<LeafChoice>> {
-        self.scored.clear();
         let mut out: Vec<((usize, MotionVector), LeafChoice)> = Vec::new();
         let mut push = |mv: MotionVector, modes: InterModes| {
             let key = (modes.ref_frame, mv);
@@ -2270,6 +2272,96 @@ impl PartitionSearch for TrialCoder<'_, '_> {
 }
 
 impl TrialCoder<'_, '_> {
+    /// Scores the cheapest zero-MVD inter candidates (`SkipMode` DRL 0, plus
+    /// `GLOBALMV` and `NEARMV` DRL 0 on the first active non-BRU reference)
+    /// and returns the coded leaf early when the best candidate passes the
+    /// QP-scaled SATD pre-check, codes zero residual coefficients across all
+    /// planes, and stays within `(level / 64) * lambda` distortion per luma
+    /// sample.
+    #[cold]
+    #[inline(never)]
+    fn try_early_skip_breakout(
+        &mut self,
+        node: PartitionNode,
+        leaf: &LeafBlock,
+        start: &SyntaxSnapshot,
+        level: u8,
+    ) -> Result<Option<(RdCost, LeafChoice)>> {
+        #[cfg(test)]
+        if self.preset.compound_types == FORCED_COMPOUND_TYPES
+            || FORCE_INTERINTRA.get()
+            || FORCE_INTRABC.get()
+        {
+            return Ok(None);
+        }
+        let (w, h) = leaf.dimensions()?;
+        let samples = u128::from(w as u64 * h as u64);
+        let tile = if w.min(h) >= 8 { 8u64 } else { 4u64 };
+        let lambda_q16 = u128::from(self.lambda.sse_per_bit_q16());
+        let sad_lambda_q8 = self.lambda.sse_per_bit_q16().isqrt();
+        let mut best: Option<(u64, u64, InterPrediction)> = None;
+        let mut consider = |this: &mut Self, prediction: InterPrediction| -> Result<()> {
+            if let Some((satd, bits)) = this.luma_score(leaf, prediction)? {
+                let score = satd + tile * ((bits.0 * sad_lambda_q8) >> 16);
+                if best.is_none_or(|(best_score, ..)| score < best_score) {
+                    best = Some((score, satd, prediction));
+                }
+            }
+            Ok(())
+        };
+        if self.preset.compound_candidates > 0 && self.syntax.skip_mode_allowed(leaf) {
+            consider(self, InterPrediction::SkipMode { drl: 0 })?;
+        }
+        let bru_ref = self.syntax.bru_ref();
+        if let Some(ref_frame) =
+            (0..self.syntax.reference_count()).find(|&ref_frame| bru_ref != Some(ref_frame))
+        {
+            let mvs = self.syntax.single_mvs(leaf, ref_frame)?;
+            let global = InterModes {
+                ref_frame,
+                mode: InterMode::Global,
+                drl: 0,
+                mv: MotionVector::default(),
+                filter: InterpolationFilter::EightTap,
+                precision: None,
+                amvd: false,
+                interintra: None,
+                bawp: None,
+            };
+            consider(self, InterPrediction::Single(global))?;
+            if let Some(&near_mv) = mvs.near.first()
+                && near_mv != mvs.global
+            {
+                consider(
+                    self,
+                    InterPrediction::Single(InterModes {
+                        mode: InterMode::Near,
+                        ..global
+                    }),
+                )?;
+            }
+        }
+        let Some((_, satd, prediction)) = best else {
+            return Ok(None);
+        };
+        let satd_limit_q8 = (u128::from(level) * lambda_q16).isqrt();
+        if (u128::from(satd) << 12) > u128::from(tile) * samples * satd_limit_q8 {
+            return Ok(None);
+        }
+        let choice = LeafChoice::inter(prediction);
+        let cost = self.code_leaf(node, choice)?;
+        if !self.coded
+            && (u128::from(cost.distortion) << 22) <= u128::from(level) * lambda_q16 * samples
+        {
+            #[cfg(test)]
+            SKIP_EARLY_BREAKOUTS.set(SKIP_EARLY_BREAKOUTS.get() + 1);
+            return Ok(Some((cost, choice)));
+        }
+        self.syntax.set_scalar_trial(false);
+        self.syntax.restore(start)?;
+        Ok(None)
+    }
+
     /// RD-chooses the intra choice of the leaf, then compares it with the
     /// inter candidates over all planes, then codes the whole leaf.
     fn search_leaf(&mut self, node: PartitionNode) -> Result<(RdCost, LeafChoice)> {
@@ -2279,9 +2371,18 @@ impl TrialCoder<'_, '_> {
             let choice = self.chroma_choice(&leaf, &start)?;
             return Ok((self.code_leaf(node, choice)?, choice));
         }
+        self.scored.clear();
         let mut candidates = Vec::new();
         let (w, h) = leaf.dimensions()?;
         let inter = self.syntax.inter_allowed(&leaf) && (self.preset.large_inter || w.max(h) <= 64);
+        if inter {
+            let level = self.preset.skip_early_breakout.at(self.coder.context);
+            if level > 0
+                && let Some(early) = self.try_early_skip_breakout(node, &leaf, &start, level)?
+            {
+                return Ok(early);
+            }
+        }
         let skip_intra = inter
             && self.reference_intra.is_some_and(|cells| {
                 leaf_rect(&leaf).is_ok_and(|rect| !cells.near(rect, self.preset.ref_intra_margin))
