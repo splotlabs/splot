@@ -262,7 +262,8 @@ fn lcr_ptl_batch_1() {
                 level: 5,
                 tier: 1,
                 max_mlayer_id: 1,
-            })
+            }),
+            frame_obu_direct_seq_ref(CLK_HEADER, 0)
         ];
         let report = validate(&data);
         assert!(

@@ -69,7 +69,7 @@ pub fn write_segmentation_params(
     write_inter_segmentation_params(writer, params, (seg, mfh), None)
 }
 
-/// Writes inter `segmentation_params()` (AV2 v1.0.0 § 5.18.7.1).
+/// Writes inter `segmentation_params()` (AV2 v1.0.0 § 5.18.7.1); `coded_map` is `None` when no primary reference exists (omits map flags), `Some(false)` for regular inter frames (codes update and temporal flags), or `Some(true)` for switch frames (codes update flag only).
 ///
 /// # Errors
 /// Returns [`crate::write::WriteError`] if the model is non-canonical or a field is out of range.

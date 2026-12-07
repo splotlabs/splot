@@ -1235,9 +1235,20 @@ fn frame_header_core_show_existing_frame_derives_order_hint() {
     let mut bits = Bits::default();
     crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(2, 3), raw("11") }
     let data = bits.into_bytes();
-    let (core, _) = parse_body(&data, ObuType::RegularSef, true, &base_seq()).unwrap();
+    let mut rs = ReferenceHeaderState::empty(8);
+    rs.slots[2] = RefSlotState::Valid(RefSlotFacts::minimal(64, 64, 7));
+    let (core, _) = parse_body_with_ref(
+        &data,
+        ObuType::RegularSef,
+        true,
+        &base_seq(),
+        None,
+        Some(&rs),
+    )
+    .unwrap();
     assert_eq!(core.show_existing_frame, Some(true));
     assert_eq!(core.frame_to_show_map_idx, Some(2));
+    assert_eq!(core.order_hint, Some(7));
     assert_eq!(
         core.order_hint_lsb, None,
         "order hint is derived from the slot, not signaled"

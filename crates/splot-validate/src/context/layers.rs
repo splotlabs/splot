@@ -16,9 +16,15 @@ pub(super) struct GlobalLcrRecord {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct LcrLayerDetails {
-    pub(super) maps: Option<LcrEmbeddedMaps>,
-    pub(super) ptl: Option<LcrPtlSnapshot>,
-    pub(super) rep_info: Option<LcrRepInfoSnapshot>,
+    pub(super) maps: Option<(
+        splot_core::headers::layer_config_record::LcrEmbeddedLayerInfo,
+        ByteOffset,
+    )>,
+    pub(super) ptl: Option<(
+        splot_core::headers::layer_config_record::LcrSeqProfileTierLevelInfo,
+        ByteOffset,
+    )>,
+    pub(super) rep_info: Option<(LcrRepInfo, ByteOffset)>,
 }
 
 #[derive(Debug, Clone)]
@@ -28,81 +34,6 @@ pub(super) struct LcrAssociation {
     pub(super) global_reference: Option<u8>,
     pub(super) global_record: Option<GlobalLcrRecord>,
     pub(super) details: LcrLayerDetails,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct LcrEmbeddedMaps {
-    pub(super) mlayer_map: u8,
-    pub(super) tlayer_maps: Vec<(u8, u8)>,
-    pub(super) max_expected: Vec<(u8, Option<u32>, Option<u32>)>,
-    pub(super) offset: ByteOffset,
-}
-
-impl LcrEmbeddedMaps {
-    fn from_info(
-        embedded: &splot_core::headers::layer_config_record::LcrEmbeddedLayerInfo,
-        offset: ByteOffset,
-    ) -> Self {
-        Self {
-            mlayer_map: embedded.mlayer_map,
-            tlayer_maps: embedded
-                .layers
-                .iter()
-                .map(|l| (l.mlayer_index, l.tlayer_map))
-                .collect(),
-            max_expected: embedded
-                .layers
-                .iter()
-                .map(|l| (l.mlayer_index, l.max_expected_width, l.max_expected_height))
-                .collect(),
-            offset,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct LcrPtlSnapshot {
-    pub(super) seq_profile_idc: u8,
-    pub(super) max_level_idx: u8,
-    pub(super) tier_flag: u8,
-    pub(super) max_mlayer_count: u8,
-    pub(super) offset: ByteOffset,
-}
-
-impl LcrPtlSnapshot {
-    fn from_info(
-        ptl: splot_core::headers::layer_config_record::LcrSeqProfileTierLevelInfo,
-        offset: ByteOffset,
-    ) -> Self {
-        Self {
-            seq_profile_idc: ptl.seq_profile_idc.get(),
-            max_level_idx: ptl.max_level_idx,
-            tier_flag: u8::from(ptl.tier_flag),
-            max_mlayer_count: ptl.max_mlayer_count,
-            offset,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct LcrRepInfoSnapshot {
-    pub(super) max_pic_width: u32,
-    pub(super) max_pic_height: u32,
-    pub(super) format: Option<LcrFormatInfo>,
-    pub(super) cropping: Option<CroppingWindow>,
-    pub(super) offset: ByteOffset,
-}
-
-impl LcrRepInfoSnapshot {
-    fn from_info(rep_info: &LcrRepInfo, offset: ByteOffset) -> Self {
-        Self {
-            max_pic_width: rep_info.max_pic_width,
-            max_pic_height: rep_info.max_pic_height,
-            format: rep_info.format_info,
-            cropping: rep_info.cropping_window,
-            offset,
-        }
-    }
 }
 
 pub(super) use splot_core::hls_state::ops::{mlayer_closure_violation, tlayer_closure_violation};
@@ -171,7 +102,7 @@ impl ValidatorContext {
                         ExtendedLayerId::from_bits(ptl.xlayer_id),
                     );
                     self.hls.global_lcr_details.entry(key).or_default().ptl =
-                        Some(LcrPtlSnapshot::from_info(*ptl, obu.offset));
+                        Some((*ptl, obu.offset));
                 }
                 for payload in &info.payloads {
                     let key = (
@@ -180,10 +111,10 @@ impl ValidatorContext {
                     );
                     let entry = self.hls.global_lcr_details.entry(key).or_default();
                     if let Some(embedded) = &payload.xlayer_info.embedded_layer_info {
-                        entry.maps = Some(LcrEmbeddedMaps::from_info(embedded, obu.offset));
+                        entry.maps = Some((embedded.clone(), obu.offset));
                     }
                     if let Some(rep_info) = &payload.xlayer_info.rep_info {
-                        entry.rep_info = Some(LcrRepInfoSnapshot::from_info(rep_info, obu.offset));
+                        entry.rep_info = Some((*rep_info, obu.offset));
                     }
                 }
             }
@@ -249,16 +180,10 @@ impl ValidatorContext {
                     maps: info
                         .xlayer_info
                         .embedded_layer_info
-                        .as_ref()
-                        .map(|e| LcrEmbeddedMaps::from_info(e, obu.offset)),
-                    ptl: info
-                        .seq_ptl_info
-                        .map(|p| LcrPtlSnapshot::from_info(p, obu.offset)),
-                    rep_info: info
-                        .xlayer_info
-                        .rep_info
-                        .as_ref()
-                        .map(|r| LcrRepInfoSnapshot::from_info(r, obu.offset)),
+                        .clone()
+                        .map(|e| (e, obu.offset)),
+                    ptl: info.seq_ptl_info.map(|p| (p, obu.offset)),
+                    rep_info: info.xlayer_info.rep_info.map(|r| (r, obu.offset)),
                 };
                 if details.maps.is_some() || details.ptl.is_some() || details.rep_info.is_some() {
                     self.hls
@@ -538,12 +463,12 @@ impl ValidatorContext {
                     ),
                 ),
                 MsdoLcrViolation::SubStreamPtlMissing { .. } => continue,
-                MsdoLcrViolation::SubStreamPtlMismatch { sub_xlayer_id, .. } => {
-                    let Some(sub) = msdo
-                        .sub_streams()
-                        .iter()
-                        .find(|s| s.sub_xlayer_id == sub_xlayer_id)
-                    else {
+                MsdoLcrViolation::SubStreamPtlMismatch {
+                    sub_index,
+                    sub_xlayer_id,
+                    ..
+                } => {
+                    let Some(sub) = msdo.sub_streams().get(sub_index) else {
                         continue;
                     };
                     let Some(ptl) = global
@@ -725,45 +650,50 @@ impl ValidatorContext {
             general.max_frame_width.get(),
             general.max_frame_height.get(),
         );
-        if let Some(maps) = association.details.maps.as_ref() {
+        if let Some((ref maps, maps_offset)) = association.details.maps {
             let seq_tag = pack_seq_tag(xlayer, seq_header_id);
             let base_key = pack_lcr_key(xlayer, seq_header_id, lcr_is_global, lcr_id, 0);
             if let Some((c, r)) =
                 mlayer_closure_violation(maps.mlayer_map, general.mlayer_dependency_map)
-                && self
-                    .emitted_once
-                    .insert(("dep_lcr_m", base_key, maps.offset.get(), 0, seq_tag))
+                && self.dep_emitted.entry(seq_tag).or_default().insert((
+                    "dep_lcr_m",
+                    base_key,
+                    maps_offset.get(),
+                    0,
+                ))
             {
                 report.err(
                     "lcr/mlayer-dependency-missing",
                     "6.8.9",
-                    maps.offset,
+                    maps_offset,
                     format!("activated {scope} layer configuration record {lcr_id} includes embedded layer {c} but not embedded layer {r} for extended layer {x}, which the activated sequence header {sid}'s MLayerDependencyMap[{c}][{r}] requires"),
                 );
             }
-            for &(m, tmask) in &maps.tlayer_maps {
+            for layer in &maps.layers {
+                let m = layer.mlayer_index;
                 if let Some((c, r)) =
-                    tlayer_closure_violation(m, tmask, &general.tlayer_dependency_map)
-                    && self.emitted_once.insert((
+                    tlayer_closure_violation(m, layer.tlayer_map, &general.tlayer_dependency_map)
+                    && self.dep_emitted.entry(seq_tag).or_default().insert((
                         "dep_lcr_t",
                         base_key,
-                        maps.offset.get(),
+                        maps_offset.get(),
                         u64::from(m),
-                        seq_tag,
                     ))
                 {
                     report.err(
                         "lcr/tlayer-dependency-missing",
                         "6.8.9",
-                        maps.offset,
+                        maps_offset,
                         format!("activated {scope} layer configuration record {lcr_id} includes temporal layer {c} of embedded layer {m} but not temporal layer {r} for extended layer {x}, which the activated sequence header {sid}'s TLayerDependencyMap[{m}][{c}][{r}] requires"),
                     );
                 }
             }
-            for &(m_idx, width, height) in &maps.max_expected {
-                for (is_w, val, max, dim) in
-                    [(true, width, hw, "width"), (false, height, hh, "height")]
-                {
+            for layer in &maps.layers {
+                let m_idx = layer.mlayer_index;
+                for (is_w, val, max, dim) in [
+                    (true, layer.max_expected_width, hw, "width"),
+                    (false, layer.max_expected_height, hh, "height"),
+                ] {
                     if let Some(v) = val
                         && v > max
                         && self.emitted_once.insert((
@@ -775,7 +705,7 @@ impl ValidatorContext {
                                 lcr_id,
                                 m_idx * 2 + u8::from(is_w),
                             ),
-                            maps.offset.get(),
+                            maps_offset.get(),
                             u64::from(v),
                             u64::from(max),
                         ))
@@ -783,20 +713,20 @@ impl ValidatorContext {
                         report.err(
                             "lcr/max-expected-dims-exceed-sequence-max",
                             "6.8.9",
-                            maps.offset,
+                            maps_offset,
                             format!("activated {scope} layer configuration record {lcr_id}'s expected dimension for extended layer {x} exceeds the maximum from sequence header {sid} activated for that layer: lcr_max_expected_{dim}[{m_idx}] {v} > max_frame_{dim}_minus_1 + 1 = {max} (§ 6.8.9)"),
                         );
                     }
                 }
             }
         }
-        if let Some(ptl) = association.details.ptl {
+        if let Some((ptl, ptl_offset)) = association.details.ptl {
             let checks = [
                 (
                     0u8,
                     "lcr/ptl-profile-exceeds-max",
                     u32::from(general.seq_profile_idc.get()),
-                    u32::from(ptl.seq_profile_idc),
+                    u32::from(ptl.seq_profile_idc.get()),
                     "seq_profile_idc",
                     "lcr_seq_profile_idc",
                 ),
@@ -830,7 +760,7 @@ impl ValidatorContext {
                     && self.emitted_once.insert((
                         rule_id,
                         pack_lcr_key(xlayer, seq_header_id, lcr_is_global, lcr_id, field),
-                        ptl.offset.get(),
+                        ptl_offset.get(),
                         u64::from(lmax),
                         u64::from(hv),
                     ))
@@ -838,19 +768,19 @@ impl ValidatorContext {
                     report.err(
                         rule_id,
                         "6.8.5",
-                        ptl.offset,
+                        ptl_offset,
                         format!("sequence header {sid} activated for extended layer {x} has {hname} {hv}, exceeding the activated {scope} layer configuration record {lcr_id}'s {lname}[{x}] = {lmax} (§ 6.8.5)"),
                     );
                 }
             }
         }
-        if let Some(rep) = association.details.rep_info {
+        if let Some((ref rep, rep_offset)) = association.details.rep_info {
             let mut emit = |field: u8, lv: u32, hv: u32, fragment: String| {
                 if lv != hv
                     && self.emitted_once.insert((
                         "lcr/rep-info-mismatch",
                         pack_lcr_key(xlayer, seq_header_id, lcr_is_global, lcr_id, field),
-                        rep.offset.get(),
+                        rep_offset.get(),
                         u64::from(lv),
                         u64::from(hv),
                     ))
@@ -858,55 +788,42 @@ impl ValidatorContext {
                     report.err(
                         "lcr/rep-info-mismatch",
                         "6.8.8",
-                        rep.offset,
+                        rep_offset,
                         format!("activated {scope} layer configuration record {lcr_id}'s rep info for extended layer {x} disagrees with sequence header {sid} activated for that layer: {fragment} (§ 6.8.8)"),
                     );
                 }
             };
-            emit(
-                0,
-                rep.max_pic_width,
-                hw,
-                format!(
-                    "lcr_max_pic_width {} != max_frame_width_minus_1 + 1 = {hw}",
-                    rep.max_pic_width
-                ),
-            );
-            emit(
-                1,
-                rep.max_pic_height,
-                hh,
-                format!(
-                    "lcr_max_pic_height {} != max_frame_height_minus_1 + 1 = {hh}",
-                    rep.max_pic_height
-                ),
-            );
-            if let Some(fmt) = rep.format {
-                let (bd, cf) = (
-                    u32::from(general.bit_depth_idc.get()),
-                    u32::from(general.chroma_format_idc.get()),
-                );
+            for (field, lv, hv, dim) in [
+                (0, rep.max_pic_width, hw, "width"),
+                (1, rep.max_pic_height, hh, "height"),
+            ] {
                 emit(
-                    2,
-                    fmt.bit_depth_idc,
-                    bd,
-                    format!(
-                        "lcr_bit_depth_idc {} != bit_depth_idc {bd}",
-                        fmt.bit_depth_idc
-                    ),
-                );
-                emit(
-                    3,
-                    fmt.chroma_format_idc,
-                    cf,
-                    format!(
-                        "lcr_chroma_format_idc {} != chroma_format_idc {cf}",
-                        fmt.chroma_format_idc
-                    ),
+                    field,
+                    lv,
+                    hv,
+                    format!("lcr_max_pic_{dim} {lv} != max_frame_{dim}_minus_1 + 1 = {hv}"),
                 );
             }
+            if let Some(fmt) = rep.format_info {
+                for (field, lv, hv, name) in [
+                    (
+                        2,
+                        fmt.bit_depth_idc,
+                        u32::from(general.bit_depth_idc.get()),
+                        "bit_depth_idc",
+                    ),
+                    (
+                        3,
+                        fmt.chroma_format_idc,
+                        u32::from(general.chroma_format_idc.get()),
+                        "chroma_format_idc",
+                    ),
+                ] {
+                    emit(field, lv, hv, format!("lcr_{name} {lv} != {name} {hv}"));
+                }
+            }
             let (lcp, hcp) = (
-                u32::from(rep.cropping.is_some()),
+                u32::from(rep.cropping_window.is_some()),
                 u32::from(general.seq_cropping_window_present_flag),
             );
             emit(
@@ -917,7 +834,7 @@ impl ValidatorContext {
                     "lcr_cropping_window_present_flag {lcp} != seq_cropping_window_present_flag {hcp}"
                 ),
             );
-            if let Some(lcr) = rep.cropping {
+            if let Some(lcr) = rep.cropping_window {
                 let crop = general.cropping_window;
                 for (field, lv, hv, name) in [
                     (5, lcr.left, crop.left, "left"),
@@ -1079,12 +996,15 @@ impl ValidatorContext {
                 continue;
             };
             let seq_tag = pack_seq_tag(entry.xlayer_id, seq_header_id);
-            let ops_key = u64::from(entry.payload_index);
+            let ops_key = (u64::from(ops_id) << 32) | u64::from(entry.payload_index);
             if let Some((curr, reference)) =
                 mlayer_closure_violation(entry.info.mlayer_map, general.mlayer_dependency_map)
-                && self
-                    .emitted_once
-                    .insert(("dep_ops_m", ops_key, ops_offset.get(), 0, seq_tag))
+                && self.dep_emitted.entry(seq_tag).or_default().insert((
+                    "dep_ops_m",
+                    ops_key,
+                    ops_offset.get(),
+                    0,
+                ))
             {
                 report.err(
                     "ops/mlayer-dependency-missing",
@@ -1101,12 +1021,11 @@ impl ValidatorContext {
             for &(mlayer, tlayer_mask) in &entry.info.tlayer_maps {
                 if let Some((curr, reference)) =
                     tlayer_closure_violation(mlayer, tlayer_mask, &general.tlayer_dependency_map)
-                    && self.emitted_once.insert((
+                    && self.dep_emitted.entry(seq_tag).or_default().insert((
                         "dep_ops_t",
                         ops_key,
                         ops_offset.get(),
                         u64::from(mlayer),
-                        seq_tag,
                     ))
                 {
                     report.err(

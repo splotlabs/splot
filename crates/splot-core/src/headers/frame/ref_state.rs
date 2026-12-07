@@ -13,7 +13,7 @@ use super::global_motion::{
     GlobalMotionRef, REFS_PER_FRAME, SavedGlobalMotionOrderHints, SavedGlobalMotionParams,
 };
 use super::info::FrameType;
-use super::restoration::SlotFrameFilterTaps;
+use super::restoration::{LrParams, SlotFrameFilterTaps};
 
 /// Identity global-motion state for a frame with no references (§ 7.23).
 pub const IDENTITY_GLOBAL_MOTION: (u32, SavedGlobalMotionOrderHints, SavedGlobalMotionParams) = (
@@ -102,6 +102,19 @@ impl RefSlotFacts {
     #[must_use]
     pub const fn chroma_ac_deltas(&self) -> [i32; 2] {
         [self.delta_q_u_ac, self.delta_q_v_ac]
+    }
+    /// Extracts per-plane Wiener-NS frame filter class counts from parsed loop-restoration parameters.
+    #[must_use]
+    pub fn lr_class_counts(lr_params: Option<&LrParams>) -> [u8; 3] {
+        let mut counts = [0; 3];
+        if let Some(lr) = lr_params {
+            for (p, params) in lr.planes.iter().enumerate() {
+                if params.frame_filters_on {
+                    counts[p] = params.num_filter_classes.unwrap_or(1);
+                }
+            }
+        }
+        counts
     }
 }
 
@@ -214,13 +227,20 @@ impl ReferenceHeaderState {
         }
     }
 
+    /// Returns whether any slot in `0..bound` (clamped to `MAX_REF_FRAMES`) is `Unknown`.
+    #[inline]
+    #[must_use]
+    pub fn has_unknown_slots_below(&self, bound: usize) -> bool {
+        self.slots[..bound.min(MAX_REF_FRAMES)]
+            .iter()
+            .any(|s| matches!(s, RefSlotState::Unknown))
+    }
+
     /// Returns whether any active slot below `num_ref_frames` is `Unknown`.
     #[inline]
     #[must_use]
     pub fn has_unknown_active_slots(&self) -> bool {
-        self.slots[..self.active_len()]
-            .iter()
-            .any(|s| matches!(s, RefSlotState::Unknown))
+        self.has_unknown_slots_below(self.active_len())
     }
 
     /// Returns the state of slot `idx`, or `Unknown` when out of bounds.
@@ -233,18 +253,20 @@ impl ReferenceHeaderState {
             .unwrap_or(RefSlotState::Unknown)
     }
 
-    /// Returns whether slot `idx` is proven valid.
+    /// Returns whether active slot `idx` is proven valid.
     #[inline]
     #[must_use]
     pub fn is_valid(&self, idx: usize) -> bool {
-        self.slots.get(idx).is_some_and(RefSlotState::is_valid)
+        idx < self.active_len() && self.slots[idx].is_valid()
     }
 
-    /// Borrows facts for slot `idx` if proven valid.
+    /// Borrows facts for active slot `idx` if proven valid.
     #[inline]
     #[must_use]
     pub fn valid_facts(&self, idx: usize) -> Option<&RefSlotFacts> {
-        self.slots.get(idx).and_then(RefSlotState::facts)
+        (idx < self.active_len())
+            .then(|| self.slots[idx].facts())
+            .flatten()
     }
 
     /// Borrows stored facts for a valid slot, zero/identity defaults for an active invalid slot, or `None` when `idx` is outside `active_len()` or `Unknown`.
@@ -326,8 +348,9 @@ impl ReferenceHeaderState {
             .as_deref()
             .copied()
             .unwrap_or([(IDENTITY_GLOBAL_MOTION.1, IDENTITY_GLOBAL_MOTION.2); MAX_REF_FRAMES]);
+        let bound = self.active_len();
         let mut first = true;
-        for (i, entry) in table.iter_mut().enumerate() {
+        for (i, entry) in table[..bound].iter_mut().enumerate() {
             if (refresh_frame_flags >> i) & 1 != 1 {
                 continue;
             }
@@ -339,12 +362,11 @@ impl ReferenceHeaderState {
         self.saved_gm = Some(Arc::new(table));
     }
 
-    /// Applies § 5.18.2 CLK reset: invalidates `0..num_ref_frames` and resets counters.
+    /// Applies § 5.18.2 CLK reset: invalidates `0..num_ref_frames`, clears upper slots, and resets counters.
     pub fn clk_reset(&mut self, num_ref_frames: usize) {
         let bound = num_ref_frames.min(MAX_REF_FRAMES);
-        for slot in &mut self.slots[..bound] {
-            *slot = RefSlotState::Invalid;
-        }
+        self.slots[..bound].fill(RefSlotState::Invalid);
+        self.slots[bound..].fill(RefSlotState::Unknown);
         self.next_counter = 0;
         self.num_ref_frames = bound as u8;
         self.open_loop_refresh = None;
@@ -356,9 +378,8 @@ impl ReferenceHeaderState {
     /// Marks all active slots `Invalid` without resetting `num_ref_frames` or `next_counter`.
     pub fn invalidate_all(&mut self) {
         let bound = self.active_len();
-        for slot in &mut self.slots[..bound] {
-            *slot = RefSlotState::Invalid;
-        }
+        self.slots[..bound].fill(RefSlotState::Invalid);
+        self.slots[bound..].fill(RefSlotState::Unknown);
         self.open_loop_refresh = None;
         self.allowed_frames = None;
     }
@@ -386,9 +407,10 @@ impl ReferenceHeaderState {
         is_key_or_switch: bool,
         facts: RefSlotFacts,
     ) -> u32 {
+        let bound = self.active_len();
         let counter = self.advance_counter();
         let mut first = true;
-        for (i, slot) in self.slots.iter_mut().enumerate() {
+        for (i, slot) in self.slots[..bound].iter_mut().enumerate() {
             if (refresh_frame_flags >> i) & 1 != 1 {
                 continue;
             }
@@ -480,5 +502,29 @@ impl ReferenceHeaderState {
                 *slot = RefSlotState::Invalid;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_bounds_clk_shrink_and_long_term_id_invariants() {
+        let mut s = ReferenceHeaderState::empty(6);
+        let mut f = RefSlotFacts::minimal(64, 64, 3);
+        f.long_term_id = Some(5);
+        assert_eq!(s.apply_refresh(0b0100_0101, true, f), 0);
+        assert!(s.is_valid(0) && s.slot_long_term_id(0) == Some(Some(5)));
+        assert_eq!(s.slot(2), RefSlotState::Invalid);
+        assert_eq!(s.slot(6), RefSlotState::Unknown);
+        assert!(s.valid_facts(6).is_none());
+        let mut f2 = RefSlotFacts::minimal(128, 128, 4);
+        f2.frame_type = FrameType::Inter;
+        assert_eq!(s.apply_refresh(0b0010_0000, false, f2), 1);
+        assert!(s.valid_facts(5).is_some() && s.counters[5] == 1);
+        s.clk_reset(4);
+        assert!(s.valid_facts(5).is_none() && s.slot(5) == RefSlotState::Unknown);
+        assert!(s.has_unknown_slots_below(6) && !s.has_unknown_active_slots());
     }
 }

@@ -1095,14 +1095,22 @@ mod tests {
         );
         let mut b = Bits::default();
         crate::test_bits::tbits! { b; raw("110"), f(0, 2), f(0, 2), f(1, 3), bit(1), f(0, 2) }
-        for _ in 0..9 {
+        for _ in 0..4 {
             b.tu(0, 7);
         }
         b.raw("00");
-        let p = parse_ccso_params(&mut reader(&b.into_bytes()), false, &ccso_enabled()).unwrap();
+        let expected_bits = b.bits.len() as u64;
+        let bytes = b.into_bytes();
+        let mut r = reader(&bytes);
+        let p = parse_ccso_params(&mut r, false, &ccso_enabled()).unwrap();
         assert_eq!(
-            (p.planes[0].ccso_ext_filter, p.planes[0].ccso_edge_clf),
-            (Some(1), Some(true))
+            (
+                p.planes[0].ccso_ext_filter,
+                p.planes[0].ccso_edge_clf,
+                p.planes[0].ccso_offset_idx.len(),
+                r.consumed_bits()
+            ),
+            (Some(1), Some(true), 4, expected_bits)
         );
         let mut b = Bits::default();
         crate::test_bits::tbits! { b; raw("110"), f(0, 2), f(3, 2), f(0, 3), f(0, 2) }

@@ -468,5 +468,7 @@ fn validator_truncated_frame_header_silent_on_complete_and_coverage_stops() {
         td_and_frame_core_seq(FrameCoreSeq::base()),
         frame_obu_mfh_ref(CLK_HEADER, 1)
     ];
-    assert_no_err(&validate(&mfh), "frame-header/truncated-frame-header");
+    let mfh_report = validate(&mfh);
+    assert_no_err(&mfh_report, "frame-header/truncated-frame-header");
+    assert_err(&mfh_report, "hls/unavailable-multi-frame-header");
 }

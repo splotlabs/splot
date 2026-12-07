@@ -545,15 +545,21 @@ fn tip_ref_pair_validation_and_truncation_safety() {
     assert!(saw_trunc);
     let mut annex_b = Vec::new();
     let mut pos = 32;
-    let mut last_start = 0;
     while pos + 12 <= invalid.len() {
         let size = u32::from_le_bytes(invalid[pos..pos + 4].try_into().unwrap()) as usize;
         pos += 12;
-        last_start = annex_b.len();
         annex_b.extend_from_slice(&invalid[pos..pos + size]);
         pos += size;
     }
-    let report = validate(&annex_b[..last_start + 8]);
+    let tip_pos = validate(&annex_b)
+        .errors()
+        .find(|d| d.rule_id == "frame-header/tip-ref-pair-ineligible-frame-type")
+        .and_then(|d| d.byte_offset)
+        .expect("annex_b fixture contains TIP OBU")
+        .get() as usize;
+    let cut = (tip_pos + 3).min(annex_b.len().saturating_sub(1));
+    assert!(tip_pos > 0 && cut > tip_pos);
+    let report = validate(&annex_b[..cut]);
     assert!(!has_err(
         &report,
         "frame-header/tip-ref-pair-ineligible-frame-type"

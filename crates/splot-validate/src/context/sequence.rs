@@ -241,8 +241,7 @@ impl ValidatorContext {
         });
         if agreement_inputs_changed {
             let seq_tag = u64::from(xlayer.get()) | (u64::from(seq_header_id.get()) << 8);
-            self.emitted_once
-                .retain(|key| !(key.0.starts_with("dep_") && key.4 == seq_tag));
+            self.dep_emitted.remove(&seq_tag);
         }
         let external_hls_suppresses = external_declares_sequence_header(options);
         if self.active_sequence_by_xlayer[usize::from(xlayer.get())] == Some(seq_header_id) {

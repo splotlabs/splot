@@ -841,9 +841,11 @@ mod tests {
             levels,
         };
         let mut b = Bits::default();
-        crate::test_bits::tbits! { b; ns(1, 3), ns(2, 3) }
+        b.f(2, 2);
+        let bytes = b.into_bytes();
+        let mut r = BitReader::new(&bytes, ByteOffset::new(0));
         let info = parse_lossless_info(
-            &mut BitReader::new(&b.into_bytes(), ByteOffset::new(0)),
+            &mut r,
             &base_seq(),
             &quant_params(40),
             &qm_multi,
@@ -852,6 +854,7 @@ mod tests {
             2,
         )
         .unwrap();
+        assert_eq!(r.consumed_bits(), 2);
         assert!(
             info.lossless_array[0]
                 && !info.lossless_array[1]

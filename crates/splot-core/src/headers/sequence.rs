@@ -807,7 +807,10 @@ impl SequenceHeader {
                 num_ref_frames: 8,
                 ..SequenceInterConfig::default()
             }),
-            screen_content: Some(SequenceSccConfig::default()),
+            screen_content: Some(SequenceSccConfig {
+                seq_force_screen_content_tools: 0,
+                seq_force_integer_mv: 2,
+            }),
             transform_quant_entropy: Some(SequenceTqEntropyConfig {
                 base_y_dc_delta_q: 23,
                 base_uv_dc_delta_q: 23,

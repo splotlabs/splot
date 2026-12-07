@@ -477,59 +477,62 @@ fn write_itut_t35(
 }
 
 fn write_timecode(writer: &mut BitWriter, p: &MetadataTimecode) -> WriteResult<()> {
-    ensure_meta(
-        p.counting_type < 32
-            && p.n_frames < 512
-            && p.seconds_value.is_none_or(|v| v < 64)
-            && p.minutes_value.is_none_or(|v| v < 64)
-            && p.hours_value.is_none_or(|v| v < 32)
-            && p.time_offset_length < 32,
-        "timecode_domain",
-    )?;
-    writer.write_bits_u8(p.counting_type, 5)?;
-    writer.write_flag(p.full_timestamp_flag)?;
-    writer.write_flag(p.discontinuity_flag)?;
-    writer.write_flag(p.cnt_dropped_flag)?;
-    writer.write_bits(u32::from(p.n_frames), 9)?;
-    if p.full_timestamp_flag {
-        let (Some(s), Some(m), Some(h)) = (p.seconds_value, p.minutes_value, p.hours_value) else {
-            return Err(WriteError::NonCanonicalMetadata {
-                what: "timecode_presence",
-            });
-        };
-        writer.write_bits_u8(s, 6)?;
-        writer.write_bits_u8(m, 6)?;
-        writer.write_bits_u8(h, 5)?;
-    } else {
+    writer.draft(|writer| {
         ensure_meta(
-            (p.minutes_value.is_none() || p.seconds_value.is_some())
-                && (p.hours_value.is_none() || p.minutes_value.is_some()),
-            "timecode_presence",
+            p.counting_type < 32
+                && p.n_frames < 512
+                && p.seconds_value.is_none_or(|v| v < 64)
+                && p.minutes_value.is_none_or(|v| v < 64)
+                && p.hours_value.is_none_or(|v| v < 32)
+                && p.time_offset_length < 32,
+            "timecode_domain",
         )?;
-        writer.write_flag(p.seconds_value.is_some())?;
-        if let Some(seconds) = p.seconds_value {
-            writer.write_bits_u8(seconds, 6)?;
-            writer.write_flag(p.minutes_value.is_some())?;
-            if let Some(minutes) = p.minutes_value {
-                writer.write_bits_u8(minutes, 6)?;
-                writer.write_flag(p.hours_value.is_some())?;
-                if let Some(hours) = p.hours_value {
-                    writer.write_bits_u8(hours, 5)?;
+        writer.write_bits_u8(p.counting_type, 5)?;
+        writer.write_flag(p.full_timestamp_flag)?;
+        writer.write_flag(p.discontinuity_flag)?;
+        writer.write_flag(p.cnt_dropped_flag)?;
+        writer.write_bits(u32::from(p.n_frames), 9)?;
+        if p.full_timestamp_flag {
+            let (Some(s), Some(m), Some(h)) = (p.seconds_value, p.minutes_value, p.hours_value)
+            else {
+                return Err(WriteError::NonCanonicalMetadata {
+                    what: "timecode_presence",
+                });
+            };
+            writer.write_bits_u8(s, 6)?;
+            writer.write_bits_u8(m, 6)?;
+            writer.write_bits_u8(h, 5)?;
+        } else {
+            ensure_meta(
+                (p.minutes_value.is_none() || p.seconds_value.is_some())
+                    && (p.hours_value.is_none() || p.minutes_value.is_some()),
+                "timecode_presence",
+            )?;
+            writer.write_flag(p.seconds_value.is_some())?;
+            if let Some(seconds) = p.seconds_value {
+                writer.write_bits_u8(seconds, 6)?;
+                writer.write_flag(p.minutes_value.is_some())?;
+                if let Some(minutes) = p.minutes_value {
+                    writer.write_bits_u8(minutes, 6)?;
+                    writer.write_flag(p.hours_value.is_some())?;
+                    if let Some(hours) = p.hours_value {
+                        writer.write_bits_u8(hours, 5)?;
+                    }
                 }
             }
         }
-    }
-    ensure_meta(
-        (p.time_offset_length > 0) == p.time_offset_value.is_some(),
-        "timecode_presence",
-    )?;
-    writer.write_bits_u8(p.time_offset_length, 5)?;
-    if let Some(offset) = p.time_offset_value {
-        let len = u32::from(p.time_offset_length);
-        ensure_meta(len >= 32 || offset < (1u32 << len), "timecode_domain")?;
-        writer.write_bits(offset, len)?;
-    }
-    Ok(())
+        ensure_meta(
+            (p.time_offset_length > 0) == p.time_offset_value.is_some(),
+            "timecode_presence",
+        )?;
+        writer.write_bits_u8(p.time_offset_length, 5)?;
+        if let Some(offset) = p.time_offset_value {
+            let len = u32::from(p.time_offset_length);
+            ensure_meta(len >= 32 || offset < (1u32 << len), "timecode_domain")?;
+            writer.write_bits(offset, len)?;
+        }
+        Ok(())
+    })
 }
 
 fn write_scan_type(writer: &mut BitWriter, p: MetadataScanType) -> WriteResult<()> {

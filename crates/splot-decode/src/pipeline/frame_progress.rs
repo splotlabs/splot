@@ -492,7 +492,7 @@ impl<T: ReconSample> FrameProgress<T> {
         }
     }
 
-    /// Borrows at most the first `rows` rows of one plane that are below the watermark, for as long as the slot the caller reads through lives; see [`PublishedFrame::of_slot`].
+    /// Borrows at most the first `rows` rows of one plane below the watermark for the slot's lifetime; the acquire watermark load publishes prior writes, rows below it are never mutated again, and freeze transfers the same backing allocation into the borrowed slot (see [`PublishedFrame::of_slot`]).
     fn published_plane(&self, plane: PlaneId, rows: usize) -> Option<PublishedPlane<'_, T>> {
         let storage = self.planes[plane.index()]?;
         let readable = self.readable_rows(plane, self.published_luma_rows());

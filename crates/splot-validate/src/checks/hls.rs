@@ -188,7 +188,10 @@ fn check_layer_config_record_semantics(
                     "lcr/config-idc-reserved",
                     "6.8.4",
                     obu.offset,
-                    format!("lcr_config_idc {} is reserved", aggregate.config_idc),
+                    format!(
+                        "lcr_config_idc {} is reserved (Annex A.3 Table A.5 defines multi-sequence configurations 0..=2; 3..=63 are reserved for future extensions of this specification)",
+                        aggregate.config_idc
+                    ),
                 );
             }
             if splot_core::level::is_reserved_level(aggregate.aggregate_level_idx) {
@@ -197,7 +200,7 @@ fn check_layer_config_record_semantics(
                     "6.8.4",
                     obu.offset,
                     format!(
-                        "lcr_aggregate_level_idx {} is reserved",
+                        "lcr_aggregate_level_idx {} is reserved (Annex A.4 Table A.7 reserves level indices 22..=30)",
                         aggregate.aggregate_level_idx
                     ),
                 );
@@ -207,7 +210,10 @@ fn check_layer_config_record_semantics(
                     "lcr/max-interop-reserved",
                     "6.8.4",
                     obu.offset,
-                    format!("lcr_max_interop {} is reserved", aggregate.max_interop),
+                    format!(
+                        "lcr_max_interop {} is reserved (Annex A.3 Table A.3 defines interoperability points 0, 1, 2, and 15; 3..=14 are reserved)",
+                        aggregate.max_interop
+                    ),
                 );
             }
         }

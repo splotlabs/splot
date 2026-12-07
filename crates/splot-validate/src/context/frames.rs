@@ -99,15 +99,10 @@ impl ValidatorContext {
             self.note_annex_a_iop_activation(xlayer, obu.offset, options);
         }
         let is_clk = obu.header.obu_type == ObuType::ClosedLoopKey;
-        if previous != Some(seq_id) || newly_confirmed || is_clk {
-            let external_hls_suppresses = matches!(
-                &options.external_hls,
-                ExternalHlsMode::Provided(set) if set.declares_any_sequence_header()
-            );
-            if !external_hls_suppresses {
-                let byte_offset = obu.offset.saturating_add(1);
-                self.retroactive_distinct_mlayer_check(xlayer, byte_offset, report);
-            }
+        if (previous != Some(seq_id) || newly_confirmed || is_clk)
+            && !external_declares_sequence_header(options)
+        {
+            self.retroactive_distinct_mlayer_check(xlayer, obu.offset.saturating_add(1), report);
         }
         self.check_monotonic_output_order_agreement(xlayer, obu.offset, options, report);
         self.check_seq_buffer_delay_sum(obu.header.extended_layer_id, obu.offset, options, report);
@@ -1462,14 +1457,6 @@ impl ValidatorContext {
             return FrameRefUpdate::PoisonAll;
         };
         let (num_total_refs, saved_order_hints, saved_gm_params) = core.saved_global_motion_state();
-        let mut lr_frame_filter_class_counts = [0; 3];
-        if let Some(lr) = core.lr_params.as_ref() {
-            for (p, params) in lr.planes.iter().enumerate() {
-                if params.frame_filters_on {
-                    lr_frame_filter_class_counts[p] = params.num_filter_classes.unwrap_or(1);
-                }
-            }
-        }
         let facts = RefSlotFacts {
             order_hint,
             order_hint_lsb,
@@ -1482,7 +1469,7 @@ impl ValidatorContext {
             immediate_output_frame,
             frame_type,
             long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
-            lr_frame_filter_class_counts,
+            lr_frame_filter_class_counts: RefSlotFacts::lr_class_counts(core.lr_params.as_ref()),
             mlayer_id: obu.header.embedded_layer_id.get(),
             tlayer_id: obu.header.temporal_layer_id.get(),
             num_total_refs,

@@ -91,7 +91,7 @@ impl LayerMetadataTracker {
         }
     }
 
-    /// Observes an OBU.
+    /// Observes an OBU, returning the completed TU index when a global temporal delimiter closes a pending TU (`None` otherwise).
     pub fn observe(&mut self, obu: &ObuEnvelope<'_>) -> Option<u64> {
         let xlayer = obu.header.extended_layer_id;
         let obu_type = obu.header.obu_type;

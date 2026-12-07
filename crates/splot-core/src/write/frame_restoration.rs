@@ -325,6 +325,7 @@ pub fn write_ccso_plane_params(writer: &mut BitWriter, plane: &CcsoPlaneParams) 
             plane.reuse_ccso || plane.sb_reuse_ccso || plane.ccso_ref_idx.is_some(),
             "ccso_inter_reuse",
         )?;
+        reject_fh(!plane.ccso_planes, "ccso_plane_fields")?;
         let (
             Some(bo_only),
             Some(scale_idx),

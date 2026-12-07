@@ -288,6 +288,8 @@ pub enum MsdoLcrViolation {
     },
     /// Sub-stream PTL field disagrees with global LCR.
     SubStreamPtlMismatch {
+        /// Index of the offending entry in `msdo.sub_streams()`.
+        sub_index: usize,
         /// Extended layer id.
         sub_xlayer_id: u8,
         /// Disagreeing PTL field.
@@ -358,7 +360,7 @@ pub fn check_msdo_global_lcr_agreement(
         }
     }
     if lcr.seq_ptl_info_present {
-        for sub in msdo.sub_streams() {
+        for (sub_index, sub) in msdo.sub_streams().iter().enumerate() {
             let Some(ptl) = lcr
                 .seq_ptl_infos
                 .iter()
@@ -371,6 +373,7 @@ pub fn check_msdo_global_lcr_agreement(
             };
             if sub.sub_stream_max_profile != ptl.seq_profile_idc.get() {
                 on_violation(MsdoLcrViolation::SubStreamPtlMismatch {
+                    sub_index,
                     sub_xlayer_id: sub.sub_xlayer_id,
                     field: SubStreamPtlField::Profile,
                     msdo: sub.sub_stream_max_profile,
@@ -379,6 +382,7 @@ pub fn check_msdo_global_lcr_agreement(
             }
             if sub.sub_stream_max_level != ptl.max_level_idx {
                 on_violation(MsdoLcrViolation::SubStreamPtlMismatch {
+                    sub_index,
                     sub_xlayer_id: sub.sub_xlayer_id,
                     field: SubStreamPtlField::Level,
                     msdo: sub.sub_stream_max_level,
@@ -387,6 +391,7 @@ pub fn check_msdo_global_lcr_agreement(
             }
             if (sub.sub_stream_max_tier != 0) != ptl.tier_flag {
                 on_violation(MsdoLcrViolation::SubStreamPtlMismatch {
+                    sub_index,
                     sub_xlayer_id: sub.sub_xlayer_id,
                     field: SubStreamPtlField::Tier,
                     msdo: sub.sub_stream_max_tier,

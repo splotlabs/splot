@@ -277,16 +277,18 @@ pub fn lr_reference_filters<'a>(
         let classes = facts.lr_frame_filter_class_counts;
         counts[0] = counts[0].saturating_add(usize::from(classes[0]));
         counts[1] = counts[1].saturating_add(usize::from(classes[1]) + usize::from(classes[2]));
-        let Some(planes) = state.lr_filter_taps(slot) else {
-            continue;
-        };
-        entries[0].extend_within(
-            (0..usize::from(classes[0])).map(|class| planes[0].get(class).map(AsRef::as_ref)),
-        );
-        for (plane, checks) in [(1usize, [1usize, 2usize]), (2, [2, 1])] {
-            for check in checks {
-                if classes[check] > 0 {
-                    let _ = entries[plane].push(planes[check].first().map(AsRef::as_ref));
+        if state.lr_frame_filter_taps.is_some() {
+            let planes = state.lr_filter_taps(slot);
+            entries[0].extend_within(
+                (0..usize::from(classes[0]))
+                    .map(|class| planes.and_then(|p| p[0].get(class)).map(AsRef::as_ref)),
+            );
+            for (plane, checks) in [(1usize, [1usize, 2usize]), (2, [2, 1])] {
+                for check in checks {
+                    if classes[check] > 0 {
+                        let _ = entries[plane]
+                            .push(planes.and_then(|p| p[check].first()).map(AsRef::as_ref));
+                    }
                 }
             }
         }

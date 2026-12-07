@@ -364,12 +364,19 @@ fn msdo_substream_cases_4() {
         for level in [21, 22, 30, 31] {
             let data = msdo_with_allocation(0, true, &[(0, 0, 4, 0), (1, 0, 4, 0)], None, level);
             let report = validate(&data);
-            let offset = report
+            let err = report
                 .errors()
-                .find(|d| d.rule_id == "annex-a/level-reserved")
-                .and_then(|d| d.byte_offset)
-                .map(splot_core::span::ByteOffset::get);
-            assert_eq!(offset, (22..=30).contains(&level).then_some(1), "{report}");
+                .find(|d| d.rule_id == "annex-a/level-reserved");
+            if (22..=30).contains(&level) {
+                assert_eq!(
+                    err.and_then(|d| d.byte_offset)
+                        .map(splot_core::span::ByteOffset::get),
+                    Some(1),
+                    "{report}"
+                );
+            } else {
+                assert!(err.is_none(), "{report}");
+            }
         }
     }
 }

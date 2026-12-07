@@ -884,8 +884,8 @@ fn derive_implicit_ref_map(
     frame_size: Option<FrameSize>,
 ) -> Option<GetRefFrames> {
     let inter = seq.inter.as_ref()?;
-    let state = reference_state.filter(|s| !s.has_unknown_active_slots())?;
     let num_ref_frames = usize::from(inter.num_ref_frames).min(NUM_REF_FRAMES);
+    let state = reference_state.filter(|s| !s.has_unknown_slots_below(num_ref_frames))?;
     let allowed_frames =
         ctx.ras_long_term_ref_mask.unwrap_or(u32::MAX) & state.allowed_frames.unwrap_or(u32::MAX);
     let valid_count = (0..num_ref_frames)

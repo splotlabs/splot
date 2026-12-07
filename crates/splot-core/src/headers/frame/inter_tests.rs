@@ -316,20 +316,44 @@ fn inter_implicit_map_no_valid_slot_reaches_shared_tail_with_zero_refs() {
 
 #[test]
 fn inter_implicit_map_two_valid_slots_with_base_q_idx_ranks_exact() {
-    let mut bits = Bits::default();
-    crate::test_bits::tbits! { bits; raw("00"), f(0, 8), raw("00000"), f(2, 2), bit(0) }
-    let data = bits.into_bytes();
-    let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
     seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
     let mut ctx = inter_ctx();
     ctx.order_hint = Some(10);
-    let rs = test_ref_state(&[(0, 4096, 2304, 8, 40), (1, 4096, 2304, 5, 40)]);
-    let mut control = InterControl::default();
-    parse_inter_control_into(&mut reader, &seq, &ctx, Some(&rs), false, &mut control).unwrap();
-    assert_eq!(control.num_total_refs, Some(2));
-    assert_eq!(control.ref_frame_idx, vec![0, 1]);
-    assert_eq!(control.stop, Some(InterStop::ReachedSharedTail));
+    for (q0, q1, expected) in [(10, 200, vec![0, 1]), (200, 10, vec![1, 0])] {
+        let mut bits = Bits::default();
+        crate::test_bits::tbits! { bits; raw("00"), f(0, 8), raw("00000"), f(2, 2), bit(0) }
+        let data = bits.into_bytes();
+        let mut reader = BitReader::new(&data, ByteOffset::new(0));
+        let rs = test_ref_state(&[(0, 4096, 2304, 8, q0), (1, 4096, 2304, 8, q1)]);
+        let mut control = InterControl::default();
+        parse_inter_control_into(&mut reader, &seq, &ctx, Some(&rs), false, &mut control).unwrap();
+        assert_eq!(control.num_total_refs, Some(2));
+        assert_eq!(control.ref_frame_idx, expected);
+        assert_eq!(control.stop, Some(InterStop::ReachedSharedTail));
+    }
+    let mut partial_taps = ReferenceHeaderState::empty(2);
+    let mut f = RefSlotFacts::minimal(64, 64, 1);
+    f.lr_frame_filter_class_counts = [1, 0, 0];
+    partial_taps.slots[0] = RefSlotState::Valid(f);
+    partial_taps.slots[1] = RefSlotState::Valid(f);
+    let mut slot0_taps: crate::headers::frame::restoration::SlotFrameFilterTaps =
+        core::array::from_fn(|_| {
+            crate::tile::InlineVec::empty(
+                crate::headers::frame::restoration::WienerNsCoeffs::default(),
+            )
+        });
+    let coeffs =
+        crate::headers::frame::restoration::WienerNsCoeffs::from_iter_checked([1i16; 12]).unwrap();
+    let _ = slot0_taps[0].push(coeffs);
+    partial_taps.lr_frame_filter_taps = Some(std::sync::Arc::from([slot0_taps]));
+    let (counts, entries) = crate::headers::frame::inter_shared_tail::lr_reference_filters(
+        Some(&partial_taps),
+        &[1, 0],
+        2,
+    );
+    assert_eq!(counts[0], 2);
+    assert_eq!(&entries[0][..], &[None, Some([1i16; 12].as_slice())]);
 }
 
 #[test]

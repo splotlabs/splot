@@ -127,7 +127,8 @@ fn lcr_rep_info_batch_1() {
                 chroma_format_idc: 0,
                 bit_depth_idc: 0,
                 cropping: Some((1, 2, 3, 4)),
-            })
+            }),
+            frame_obu_direct_seq_ref(CLK_HEADER, 0)
         ];
         assert_no_err(&validate(&data), "lcr/rep-info-mismatch");
     }
@@ -143,7 +144,8 @@ fn lcr_rep_info_batch_1() {
                 chroma_format_idc: 2,
                 bit_depth_idc: 1,
                 cropping: None,
-            })
+            }),
+            frame_obu_direct_seq_ref(CLK_HEADER, 0)
         ];
         assert_no_err(&validate(&data), "lcr/rep-info-mismatch");
     }
@@ -159,7 +161,8 @@ fn lcr_rep_info_batch_1() {
                 chroma_format_idc: 0,
                 bit_depth_idc: 0,
                 cropping: None,
-            })
+            }),
+            frame_obu_direct_seq_ref(CLK_HEADER, 0)
         ];
         assert_no_err(&validate(&data), "lcr/rep-info-mismatch");
     }

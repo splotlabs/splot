@@ -22,8 +22,8 @@ use splot_core::annexb::{ObuEnvelope, parse_annex_b_obus};
 use splot_core::bitio::BitReader;
 use splot_core::headers::content_interpretation::{ColorPrimariesTriple, DerivedColorInfo};
 use splot_core::headers::frame::{
-    FrameHeaderParseInput, FrameHeaderParseStatus, RefSlotFacts, RefSlotState,
-    ReferenceHeaderState, SefTrailingBits, parse_frame_header_core, parse_frame_header_prefix,
+    FrameHeaderParseInput, FrameHeaderParseStatus, FrameType, RefSlotFacts, ReferenceHeaderState,
+    SefTrailingBits, parse_frame_header_core, parse_frame_header_prefix,
 };
 use splot_core::headers::layer_config_record::LayerConfigurationRecord;
 use splot_core::headers::sequence::{
@@ -759,6 +759,7 @@ fn inspect_frame_obu(
     } else {
         ref_order.num_ref_frames = num_refs as u8;
     }
+    ref_order.prepare_for_frame(obu_type, first_picture_in_tu);
     let input = FrameHeaderParseInput {
         obu_type,
         obu_mlayer_id: obu.header.embedded_layer_id,
@@ -828,17 +829,45 @@ fn inspect_frame_obu(
     };
     let immediate = core.immediate_output_frame.unwrap_or(false);
     let implicit = core.implicit_output_frame.unwrap_or(false);
-    if let (Some(lsb), Some(full)) = (core.order_hint_lsb, resolved_full_hint) {
-        let refresh = core.refresh_frame_flags.unwrap_or(0);
-        let mut facts = RefSlotFacts::minimal(frame_w, frame_h, full);
-        facts.order_hint_lsb = lsb;
-        facts.immediate_output_frame = immediate;
-        facts.implicit_output_frame = implicit;
-        for slot in 0..num_refs {
-            if refresh & (1u32 << slot) != 0 {
-                ref_order.slots[slot] = RefSlotState::Valid(facts);
-            }
-        }
+    if let (Some(lsb), Some(full), Some(refresh)) = (
+        core.order_hint_lsb,
+        resolved_full_hint,
+        core.refresh_frame_flags,
+    ) {
+        let frame_type = core.frame_type.unwrap_or(FrameType::Key);
+        let is_key_or_switch = matches!(frame_type, FrameType::Key | FrameType::Switch);
+        let (num_total_refs, saved_hints, saved_gm) = core.saved_global_motion_state();
+        let (base_q_idx, delta_q_u_ac, delta_q_v_ac) =
+            core.quantization_params.map_or((0, 0, 0), |q| {
+                (q.base_q_idx, q.delta_q_u_ac, q.delta_q_v_ac)
+            });
+        let facts = RefSlotFacts {
+            order_hint: full,
+            order_hint_lsb: lsb,
+            width: frame_w,
+            height: frame_h,
+            base_q_idx,
+            delta_q_u_ac,
+            delta_q_v_ac,
+            implicit_output_frame: implicit,
+            immediate_output_frame: immediate,
+            frame_type,
+            long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
+            lr_frame_filter_class_counts: RefSlotFacts::lr_class_counts(core.lr_params.as_ref()),
+            mlayer_id: obu.header.embedded_layer_id.get(),
+            tlayer_id: obu.header.temporal_layer_id.get(),
+            num_total_refs,
+        };
+        ref_order.apply_refresh(refresh, is_key_or_switch, facts);
+        ref_order.set_saved_gm(refresh, is_key_or_switch, saved_hints, saved_gm);
+        ref_order.note_open_loop_frame(
+            obu.header.embedded_layer_id,
+            obu_type,
+            first_picture_in_tu,
+            refresh,
+        );
+    } else {
+        ref_order.poison_all();
     }
 
     let is_output = if obu_type == ObuType::BridgeFrame {

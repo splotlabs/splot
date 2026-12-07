@@ -1406,3 +1406,60 @@ fn avm_decodes_multistream_mux_all_layers_and_select_ops() {
         );
     }
 }
+
+#[test]
+fn inspect_frame_obu_preserves_inter_type_ref_count_and_distinct_counters() {
+    let mut cfg = Config::new(64, 64);
+    cfg.preset = Preset::new(10).unwrap();
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 100 };
+    let (data, _) = encode_stream(&cfg, 3, 7);
+    let mut seqs: [Option<SequenceHeader>; SEQ_SLOTS] = core::array::from_fn(|_| None);
+    let mfhs: [Option<MultiFrameHeaderRecord>; MFH_SLOTS] = core::array::from_fn(|_| None);
+    let mut active = None;
+    let mut ref_order = ReferenceHeaderState::unknown();
+    let (mut max_tiles, mut max_cols) = (0, 0);
+    let mut first = true;
+    for obu in parse_annex_b_obus(&data).unwrap() {
+        match obu.header.obu_type {
+            ObuType::TemporalDelimiter => first = true,
+            ObuType::SequenceHeader => {
+                if let PayloadStatus::Parsed(ParsedObu::SequenceHeader(s)) =
+                    obu.payload_status().unwrap()
+                {
+                    let id = usize::from(s.general.seq_header_id.get());
+                    seqs[id] = Some(*s);
+                }
+            }
+            t if is_frame_bearing(t) => {
+                let (mut dims, mut doh) = (None, TuDoh::default());
+                inspect_frame_obu(
+                    &obu,
+                    0,
+                    first,
+                    &seqs,
+                    &mfhs,
+                    &mut active,
+                    &mut ref_order,
+                    &mut max_tiles,
+                    &mut max_cols,
+                    &mut dims,
+                    &mut doh,
+                )
+                .unwrap();
+                first = false;
+            }
+            _ => {}
+        }
+    }
+    let inter_slots: Vec<_> = (0..ref_order.active_len())
+        .filter_map(|i| {
+            ref_order
+                .valid_facts(i)
+                .filter(|f| f.is_inter())
+                .map(|f| (i, f.num_total_refs, ref_order.counters[i]))
+        })
+        .collect();
+    assert!(!inter_slots.is_empty(), "expected refreshed inter slot");
+    assert!(inter_slots.iter().all(|&(_, n, _)| n >= 1));
+    assert!(ref_order.next_counter >= 3);
+}

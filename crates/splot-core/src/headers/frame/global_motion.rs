@@ -241,24 +241,29 @@ pub(crate) fn parse_global_motion_params_with_reader<O: SyntaxObserver>(
         let mut base_params = DEFAULT_WARP_PARAMS;
         let mut base_distance = 1;
         if our_ref != input.num_total_refs {
-            let Ok(our_ref) = usize::try_from(our_ref) else {
+            let Ok(our_ref_idx) = usize::try_from(our_ref) else {
                 let err = invalid_global_motion(
                     sr.reader(),
                     GlobalMotionErrorKind::ReferenceCountOutOfRange,
                 );
                 return sr.fail(sr.rel_bit(), None, err);
             };
-            let ref_idx = mapped_reference_slot(sr.reader(), input.ref_frame_idx, our_ref, state)
-                .map_err(|err| {
-                let _ = sr.fail::<()>(sr.rel_bit(), None, err);
-                invalid_global_motion(sr.reader(), GlobalMotionErrorKind::ReferenceSlotOutOfRange)
-            })?;
+            let ref_idx =
+                mapped_reference_slot(sr.reader(), input.ref_frame_idx, our_ref_idx, state)
+                    .map_err(|err| {
+                        let _ = sr.fail::<()>(sr.rel_bit(), None, err);
+                        invalid_global_motion(
+                            sr.reader(),
+                            GlobalMotionErrorKind::ReferenceSlotOutOfRange,
+                        )
+                    })?;
             let Some(facts) = state.state.slot_facts_or_default(ref_idx) else {
-                let err = invalid_global_motion(
-                    sr.reader(),
-                    GlobalMotionErrorKind::ReferenceSlotOutOfRange,
-                );
-                return sr.fail(sr.rel_bit(), None, err);
+                return Ok(GlobalMotionParams {
+                    use_global_motion: true,
+                    our_ref: Some(our_ref),
+                    stop: Some(GlobalMotionStop::RefNumTotalRefsUnmodeled),
+                    references,
+                });
             };
             let our_hint = order_hint_to_spec(sr.reader(), facts.order_hint)?;
             if our_hint == RESTRICTED_OH {
@@ -312,14 +317,25 @@ pub(crate) fn parse_global_motion_params_with_reader<O: SyntaxObserver>(
             .take(count)
             .enumerate()
         {
-            let Ok(slot) = usize::try_from(slot) else {
+            let Some(slot) = usize::try_from(slot)
+                .ok()
+                .filter(|&s| s < state.state.active_len())
+            else {
                 let err = invalid_global_motion(
                     sr.reader(),
                     GlobalMotionErrorKind::ReferenceSlotOutOfRange,
                 );
                 return sr.fail(sr.rel_bit(), None, err);
             };
-            let order_hint = reference_order_hint(sr.reader(), slot, state)?;
+            let Some(facts) = state.state.slot_facts_or_default(slot) else {
+                return Ok(GlobalMotionParams {
+                    use_global_motion: true,
+                    our_ref: Some(our_ref),
+                    stop: Some(GlobalMotionStop::OrderHintsUnmodeled),
+                    references,
+                });
+            };
+            let order_hint = order_hint_to_spec(sr.reader(), facts.order_hint)?;
             let dist = get_relative_dist(current_order_hint, order_hint);
             if dist == 0 || order_hint == RESTRICTED_OH {
                 continue;
@@ -405,21 +421,6 @@ fn mapped_reference_slot(
         ));
     }
     Ok(slot)
-}
-
-fn reference_order_hint(
-    reader: &BitReader<'_>,
-    slot: usize,
-    state: GlobalMotionReferenceState<'_>,
-) -> Result<i32> {
-    let raw = state
-        .state
-        .slot_facts_or_default(slot)
-        .ok_or_else(|| {
-            invalid_global_motion(reader, GlobalMotionErrorKind::ReferenceSlotOutOfRange)
-        })?
-        .order_hint;
-    order_hint_to_spec(reader, raw)
 }
 
 fn order_hint_to_spec(reader: &BitReader<'_>, raw: u32) -> Result<i32> {

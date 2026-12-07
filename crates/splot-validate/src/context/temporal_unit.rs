@@ -503,10 +503,9 @@ impl ValidatorContext {
                 ..CiFirstCeluState::default()
             };
         }
-        let migrated_epoch = self.cvs.cvs_generation_epoch(xlayer);
         for (key, baseline) in &mut self.ops_buffer_delay_sums {
-            if key.xlayer == xlayer && baseline.tu_index == tu_index {
-                baseline.scope.cvs_epoch = migrated_epoch;
+            if (key.xlayer == xlayer || key.xlayer.is_global()) && baseline.tu_index == tu_index {
+                baseline.scope.cvs_epoch = self.cvs.cvs_generation_epoch(key.xlayer);
             }
         }
         self.flush_scan_type_scope(xlayer, tu_index, report);

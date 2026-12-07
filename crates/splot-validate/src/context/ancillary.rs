@@ -148,11 +148,16 @@ impl ValidatorContext {
                 Some(QmObserveViolation::DuplicateLevelBetweenFrames { overlap_mask }) => {
                     for level in 0..NUM_CUSTOM_QMS {
                         if overlap_mask & (1 << level) != 0 {
+                            let prior = state.qm.slots[level].as_ref().map_or_else(String::new, |r| {
+                                let m = r.mlayer_id.map_or_else(|| "-1".to_owned(), |v| v.to_string());
+                                let t = r.tlayer_id.map_or_else(|| "-1".to_owned(), |v| v.to_string());
+                                format!(" (previously specified by a quantizer matrix OBU at embedded layer {m}, temporal layer {t}, data_present={}, num_planes={})", r.data_present, r.num_planes)
+                            });
                             report.err(
                                 "qm/duplicate-level-between-frames",
                                 "6.12",
                                 obu.offset,
-                                format!("quantizer matrix level {level} is specified twice between coded frames"),
+                                format!("quantizer matrix level {level} is specified twice between coded frames{prior}"),
                             );
                         }
                     }
@@ -345,22 +350,26 @@ impl ValidatorContext {
             let overlap = state.film_grain.updated_slots_since_coded_frame & fg.update_flags;
             for slot in 0..MAX_FILM_GRAIN {
                 if overlap & (1 << slot) != 0 {
+                    let prior = state.film_grain.available[slot].map_or_else(String::new, |r| {
+                        format!(" (previously updated by a film grain OBU at embedded layer {}, temporal layer {}, fgm_chroma_idc {})", r.mlayer_id.get(), r.tlayer_id.get(), r.chroma_idc)
+                    });
                     report.err(
                         "film-grain/duplicate-slot-in-coded-frame-unit",
                         "6.13",
                         obu.offset,
-                        format!("film grain slot {slot} is updated more than once in the same coded frame unit"),
+                        format!("film grain slot {slot} is updated more than once in the same coded frame unit{prior}"),
                     );
                 }
             }
         }
         for update in &fg.models {
             let (model, slot) = (&update.model, update.slot);
-            for (ch, count, points) in [
+            let channels = [
                 ("y", model.num_y_points, &model.point_y),
                 ("cb", model.num_cb_points, &model.point_cb),
                 ("cr", model.num_cr_points, &model.point_cr),
-            ] {
+            ];
+            for (ch, count, _) in channels {
                 if count > MAX_FILM_GRAIN_SCALING_POINTS {
                     report.err(
                         "film-grain/scaling-points-out-of-range",
@@ -369,6 +378,8 @@ impl ValidatorContext {
                         format!("film grain slot {slot} num_{ch}_points {count} > {MAX_FILM_GRAIN_SCALING_POINTS}"),
                     );
                 }
+            }
+            for (ch, _, points) in channels {
                 emit_scaling_point_order_diagnostics(ch, points, slot, obu, report);
             }
             if fg.sub_x && fg.sub_y && (model.num_cb_points == 0) != (model.num_cr_points == 0) {
@@ -431,8 +442,12 @@ pub(super) fn compare_timing_across_embedded_layers(
 ) -> Vec<Diagnostic> {
     let (new_m, old_m) = (obu.header.embedded_layer_id.get(), existing_mlayer.get());
     let mut diags = Vec::new();
-    let mut check = |rule: &'static str, name: &str, nv: u64, ov: u64| {
-        if nv != ov {
+    let mut check = |rule: &'static str,
+                     name: &str,
+                     diff: bool,
+                     nv: &dyn std::fmt::Display,
+                     ov: &dyn std::fmt::Display| {
+        if diff {
             diags.push(
                 Diagnostic::error(
                     rule,
@@ -446,20 +461,23 @@ pub(super) fn compare_timing_across_embedded_layers(
     check(
         "sequence-header/timing-display-tick-mismatch",
         "num_units_in_display_tick",
-        u64::from(new.num_units_in_display_tick),
-        u64::from(existing.num_units_in_display_tick),
+        new.num_units_in_display_tick != existing.num_units_in_display_tick,
+        &new.num_units_in_display_tick,
+        &existing.num_units_in_display_tick,
     );
     check(
         "sequence-header/timing-time-scale-mismatch",
         "time_scale",
-        u64::from(new.time_scale),
-        u64::from(existing.time_scale),
+        new.time_scale != existing.time_scale,
+        &new.time_scale,
+        &existing.time_scale,
     );
     check(
         "sequence-header/timing-equal-picture-interval-mismatch",
         "equal_picture_interval",
-        u64::from(new.equal_picture_interval),
-        u64::from(existing.equal_picture_interval),
+        new.equal_picture_interval != existing.equal_picture_interval,
+        &new.equal_picture_interval,
+        &existing.equal_picture_interval,
     );
     if let (Some(old_ticks), Some(new_ticks)) = (
         existing.num_ticks_per_picture_minus_1,
@@ -468,8 +486,9 @@ pub(super) fn compare_timing_across_embedded_layers(
         check(
             "sequence-header/timing-num-ticks-mismatch",
             "num_ticks_per_picture_minus_1",
-            u64::from(new_ticks),
-            u64::from(old_ticks),
+            new_ticks != old_ticks,
+            &new_ticks,
+            &old_ticks,
         );
     }
     diags

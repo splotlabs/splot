@@ -321,7 +321,8 @@ fn layer_dependency_core_cases_1() {
         let data = obus![
             temporal_delimiter_obu(),
             local_lcr_obu_with_embedded(0, 5, 0b11, &[0b11, 0b11]),
-            annex_b_obu(0x04, &sequence_header_payload_with_lcr(0, 5, 1, 1),)
+            annex_b_obu(0x04, &sequence_header_payload_with_lcr(0, 5, 1, 1)),
+            frame_obu_direct_seq_ref(CLK_HEADER, 0)
         ];
         assert_no_errs(
             &validate(&data),

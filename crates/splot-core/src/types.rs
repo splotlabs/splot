@@ -142,15 +142,14 @@ impl XLayerSet {
     /// Returns `true` if `id` is present.
     #[must_use]
     pub const fn contains(self, id: ExtendedLayerId) -> bool {
-        (self.0 & (1u32 << id.get())) != 0
+        (self.0 & layer_bit(id.get(), 32)) != 0
     }
 
     /// Inserts `id`, returning `true` if it was not previously set.
     pub const fn insert(&mut self, id: ExtendedLayerId) -> bool {
-        let bit = 1u32 << id.get();
-        let added = (self.0 & bit) == 0;
-        self.0 |= bit;
-        added
+        let prev = self.0;
+        self.0 |= layer_bit(id.get(), 32);
+        self.0 != prev
     }
 
     /// Clears all bits.
@@ -214,15 +213,14 @@ impl MLayerSet {
     /// Returns `true` if `id` is present.
     #[must_use]
     pub const fn contains(self, id: EmbeddedLayerId) -> bool {
-        (self.0 & (1u8 << id.get())) != 0
+        (self.0 & layer_bit(id.get(), 8) as u8) != 0
     }
 
     /// Inserts `id`, returning `true` if it was not previously set.
     pub const fn insert(&mut self, id: EmbeddedLayerId) -> bool {
-        let bit = 1u8 << id.get();
-        let added = (self.0 & bit) == 0;
-        self.0 |= bit;
-        added
+        let prev = self.0;
+        self.0 |= layer_bit(id.get(), 8) as u8;
+        self.0 != prev
     }
 
     /// Iterates present embedded layers in ascending id order.
@@ -230,6 +228,10 @@ impl MLayerSet {
     pub const fn iter(self) -> MLayerIter {
         MLayerIter(self.0 as u32)
     }
+}
+
+const fn layer_bit(id: u8, limit: u8) -> u32 {
+    if id < limit { 1u32 << id } else { 0 }
 }
 
 /// Ascending iterator over [`MLayerSet`].

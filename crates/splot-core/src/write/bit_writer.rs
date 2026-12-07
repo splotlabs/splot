@@ -411,9 +411,13 @@ impl BitWriter {
         &mut self,
         f: impl FnOnce(&mut Self) -> WriteResult<()>,
     ) -> WriteResult<()> {
-        let mut scratch = Self::new();
-        f(&mut scratch)?;
-        self.append(&scratch)
+        let (len, current, nbits) = (self.bytes.len(), self.current, self.nbits);
+        let res = f(self);
+        if res.is_err() {
+            self.bytes.truncate(len);
+            (self.current, self.nbits) = (current, nbits);
+        }
+        res
     }
     pub(crate) fn draft_aligned(
         &mut self,

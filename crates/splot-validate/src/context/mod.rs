@@ -18,7 +18,7 @@ use splot_core::headers::frame::{
     parse_frame_header_core, parse_frame_header_prefix,
 };
 use splot_core::headers::layer_config_record::{
-    LayerConfigurationRecord, LcrFormatInfo, LcrGlobalInfo, LcrRepInfo,
+    LayerConfigurationRecord, LcrGlobalInfo, LcrRepInfo,
 };
 use splot_core::headers::metadata::{
     MetadataPayload, MetadataScanType, MetadataTimecode, MetadataUnit,
@@ -26,8 +26,8 @@ use splot_core::headers::metadata::{
 use splot_core::headers::operating_point_set::{OperatingPointSet, OpsMlayerSource};
 use splot_core::headers::quantizer_matrix::{NUM_CUSTOM_QMS, QuantizerMatrixObu};
 use splot_core::headers::sequence::{
-    CroppingWindow, MAX_NUM_MLAYERS, MAX_SEQ_NUM, MLayerPresenceMap, SequenceHeader,
-    SequenceHeaderGeneral, SequenceHeaderId, Tier, TimingInfo,
+    MAX_NUM_MLAYERS, MAX_SEQ_NUM, MLayerPresenceMap, SequenceHeader, SequenceHeaderGeneral,
+    SequenceHeaderId, Tier, TimingInfo,
 };
 use splot_core::headers::tile_group::{
     FrameHeaderCopyOutcome, RecordedFrameHeaderBits, TileFramingDefect, TileGroupLayout,
@@ -89,6 +89,7 @@ pub(crate) struct ValidatorContext {
     cvs: CvsTracker,
     frames_seen_in_tu: XLayerSet,
     emitted_once: BTreeSet<(&'static str, u64, u64, u64, u64)>,
+    dep_emitted: BTreeMap<u64, BTreeSet<(&'static str, u64, u64, u64)>>,
     frame_confirmed_xlayers: XLayerSet,
     lcr_associations: BTreeMap<(ExtendedLayerId, SequenceHeaderId), LcrAssociation>,
     global_lcr_group_start: Option<u64>,
