@@ -37,14 +37,12 @@ fn decode_out_of_tier_y4m_text_mode_emits_unsupported_feature_without_touching_o
     let output = temp_output("y4m");
     let original_output = b"existing output must remain untouched";
     std::fs::write(&output, original_output).expect("write temporary output sentinel");
-
     let out = splot(&[
         "decode",
         input.to_str().unwrap(),
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -73,7 +71,6 @@ fn decode_out_of_tier_y4m_json_mode_emits_unsupported_feature_object() {
     let output = temp_output("y4m");
     let original_output = b"json mode output sentinel";
     std::fs::write(&output, original_output).expect("write temporary output sentinel");
-
     let out = splot(&[
         "decode",
         "--json",
@@ -81,7 +78,6 @@ fn decode_out_of_tier_y4m_json_mode_emits_unsupported_feature_object() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stderr.is_empty(), "stderr was not empty");
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -103,7 +99,6 @@ fn decode_y4m_source_error_wins_before_missing_output_parent() {
     let root = temp_dir("source-error-before-output-root");
     let missing_parent = root.join("missing");
     let output = missing_parent.join("out.y4m");
-
     let out = splot(&[
         "decode",
         "--json",
@@ -113,7 +108,6 @@ fn decode_y4m_source_error_wins_before_missing_output_parent() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stderr.is_empty(), "stderr was not empty");
     assert!(
@@ -133,9 +127,7 @@ fn decode_y4m_source_error_wins_before_missing_output_parent() {
 #[test]
 fn decode_explicit_y4m_output_format_requires_output_path() {
     let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-
     let out = splot(&["decode", "--output-format", "y4m", input.to_str().unwrap()]);
-
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -151,7 +143,6 @@ fn decode_explicit_y4m_output_format_matches_implicit_no_touch_behavior() {
     let output = temp_output("y4m");
     let original_output = b"explicit y4m output sentinel";
     std::fs::write(&output, original_output).expect("write temporary output sentinel");
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -160,7 +151,6 @@ fn decode_explicit_y4m_output_format_matches_implicit_no_touch_behavior() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -177,7 +167,6 @@ fn decode_explicit_y4m_output_format_matches_implicit_no_touch_behavior() {
 fn decode_explicit_y4m_success_for_minimal_fixture() {
     let input = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
     let output = temp_output("y4m");
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -186,7 +175,6 @@ fn decode_explicit_y4m_success_for_minimal_fixture() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     assert!(out.stderr.is_empty(), "stderr was not empty");
@@ -198,7 +186,6 @@ fn decode_annex_b_y4m_uses_explicit_frame_rate_and_exact_oracle_payload() {
     let input = conformance_vector("syn-2seq-compatible-intra-64x64.obu");
     let raw_output = temp_output("raw");
     let y4m_output = temp_output("y4m");
-
     let raw = splot(&[
         "decode",
         "--output-format",
@@ -210,7 +197,6 @@ fn decode_annex_b_y4m_uses_explicit_frame_rate_and_exact_oracle_payload() {
     assert_eq!(raw.status.code(), Some(0));
     assert!(raw.stdout.is_empty(), "stdout was not empty");
     assert!(raw.stderr.is_empty(), "stderr was not empty");
-
     let y4m = splot(&[
         "decode",
         "--frame-rate",
@@ -222,7 +208,6 @@ fn decode_annex_b_y4m_uses_explicit_frame_rate_and_exact_oracle_payload() {
     assert_eq!(y4m.status.code(), Some(0));
     assert!(y4m.stdout.is_empty(), "stdout was not empty");
     assert!(y4m.stderr.is_empty(), "stderr was not empty");
-
     let raw = std::fs::read(&raw_output).unwrap();
     assert_eq!(raw.len(), 12_288);
     assert_eq!(
@@ -235,7 +220,6 @@ fn decode_annex_b_y4m_uses_explicit_frame_rate_and_exact_oracle_payload() {
 fn decode_frame_rate_rejects_invalid_values_before_reading_input() {
     let missing_input = temp_path("missing-input", "obu");
     let output = temp_output("y4m");
-
     for frame_rate in ["30", "30:1:1", "0:1", "1:0", "4294967296:1"] {
         let out = splot(&[
             "decode",
@@ -255,7 +239,6 @@ fn decode_frame_rate_rejects_invalid_values_before_reading_input() {
 fn decode_frame_rate_rejects_non_y4m_output_before_reading_input() {
     let missing_input = temp_path("missing-input", "obu");
     let output = temp_output("raw");
-
     let out = splot(&[
         "decode",
         "--frame-rate",
@@ -266,7 +249,6 @@ fn decode_frame_rate_rejects_non_y4m_output_before_reading_input() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     assert!(!output.exists(), "invalid mode created output");
@@ -281,7 +263,6 @@ fn decode_empty_ivf_reports_typed_frame_set_error_without_touching_output() {
     let output = temp_output("y4m");
     let original_output = b"empty IVF must not replace typed output";
     std::fs::write(&output, original_output).expect("write temporary output sentinel");
-
     let out = splot(&[
         "decode",
         "--json",
@@ -291,7 +272,6 @@ fn decode_empty_ivf_reports_typed_frame_set_error_without_touching_output() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stderr.is_empty(), "stderr was not empty");
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -314,7 +294,6 @@ fn decode_implicit_y4m_success_matches_explicit_output() {
     let input = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
     let implicit = temp_output("y4m");
     let explicit = temp_output("y4m");
-
     let implicit_out = splot(&[
         "decode",
         input.to_str().unwrap(),
@@ -329,7 +308,6 @@ fn decode_implicit_y4m_success_matches_explicit_output() {
         "-o",
         explicit.to_str().unwrap(),
     ]);
-
     assert_eq!(implicit_out.status.code(), Some(0));
     assert_eq!(explicit_out.status.code(), Some(0));
     assert!(
@@ -362,7 +340,6 @@ fn decode_y4m_success_replaces_existing_output_and_cleans_temp_file() {
     let output = dir.join("out.y4m");
     std::fs::write(&output, b"old y4m bytes").expect("write temporary output sentinel");
     let before_entries = read_dir_names(&dir);
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -371,7 +348,6 @@ fn decode_y4m_success_replaces_existing_output_and_cleans_temp_file() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     assert!(out.stderr.is_empty(), "stderr was not empty");
@@ -383,7 +359,6 @@ fn decode_y4m_success_replaces_existing_output_and_cleans_temp_file() {
 #[test]
 fn decode_y4m_writes_to_null_device() {
     let input = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -392,7 +367,6 @@ fn decode_y4m_writes_to_null_device() {
         "-o",
         "/dev/null",
     ]);
-
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     assert!(out.stderr.is_empty(), "stderr was not empty");
@@ -409,19 +383,16 @@ fn decode_y4m_streams_to_stdout_pipe_and_redirected_file() {
             .current_dir(&dir)
             .output()
             .expect("failed to run splot");
-
         assert_eq!(out.status.code(), Some(0), "output {output}");
         assert!(out.stderr.is_empty(), "stderr was not empty for {output}");
         assert_eq!(out.stdout, expected_minimal_y4m(), "output {output}");
         assert!(read_dir_names(&dir).is_empty(), "{output} created a file");
-
         let redirected = temp_output("y4m");
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_splot"))
             .args(["decode", input.to_str().unwrap(), "-o", output])
             .stdout(std::fs::File::create(&redirected).unwrap())
             .output()
             .expect("failed to run splot");
-
         assert_eq!(out.status.code(), Some(0), "redirected {output}");
         assert!(out.stderr.is_empty(), "stderr was not empty for {output}");
         assert_eq!(std::fs::read(&redirected).unwrap(), expected_minimal_y4m());
@@ -439,7 +410,6 @@ fn decode_y4m_exits_quietly_when_stdout_reader_closes() {
         .spawn()
         .expect("failed to run splot");
     drop(child.stdout.take());
-
     let out = child.wait_with_output().expect("failed to wait for splot");
     assert_eq!(out.status.code(), Some(0));
     assert!(
@@ -452,9 +422,7 @@ fn decode_y4m_exits_quietly_when_stdout_reader_closes() {
 #[test]
 fn decode_y4m_stdout_output_sends_json_diagnostic_to_stderr() {
     let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-
     let out = splot(&["decode", "--json", input.to_str().unwrap(), "-o", "-"]);
-
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     let json: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
@@ -482,7 +450,6 @@ exec "$1" decode --output-format y4m "$2" -o "$out"
         .current_dir(&dir)
         .output()
         .expect("failed to run shell-wrapped splot command");
-
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     assert!(
@@ -521,7 +488,6 @@ fn decode_y4m_outputs_are_thread_deterministic() {
         std::fs::read(&output).unwrap()
     };
     let expected = expected_minimal_y4m();
-
     assert_eq!(decode("1"), expected);
     assert_eq!(decode("auto"), expected);
     assert_eq!(decode("2"), expected);
@@ -556,7 +522,6 @@ fn decode_y4m_outputs_are_frame_delay_deterministic() {
         std::fs::read(&output).unwrap()
     };
     let expected = expected_minimal_y4m();
-
     assert_eq!(decode("1"), expected);
     assert_eq!(decode("2"), expected);
     assert_eq!(decode("auto"), expected);
@@ -568,7 +533,6 @@ fn decode_y4m_missing_output_parent_emits_output_error_json() {
     let dir = temp_dir("missing-output-parent-root");
     let missing_parent = dir.join("missing");
     let output = missing_parent.join("out.y4m");
-
     let out = splot(&[
         "decode",
         "--json",
@@ -578,7 +542,6 @@ fn decode_y4m_missing_output_parent_emits_output_error_json() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stderr.is_empty(), "stderr was not empty");
     assert!(
@@ -610,7 +573,6 @@ fn decode_y4m_directory_output_path_emits_output_error_text_and_cleans_temp_file
     let output = parent.join("already-dir.y4m");
     std::fs::create_dir(&output).expect("create directory at output path");
     let before_entries = read_dir_names(&parent);
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -619,7 +581,6 @@ fn decode_y4m_directory_output_path_emits_output_error_text_and_cleans_temp_file
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     let stderr = String::from_utf8_lossy(&out.stderr);

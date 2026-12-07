@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The `content_interpretation_obu()` writer (AV2 v1.0.0 § 5.15,
-//! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-15`) — the inverse of
-//! [`crate::headers::content_interpretation::parse_content_interpretation`].
+//! The `content_interpretation_obu()` writer (AV2 v1.0.0 § 5.15, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-15`) — the inverse of [`crate::headers::content_interpretation::parse_content_interpretation`].
 
 use crate::headers::content_interpretation::{
     AspectRatioInfo, ChromaSamplePosition, ColorDescription, ContentInterpretation,
 };
 use crate::headers::sequence::TimingInfo;
 use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteError, WriteResult};
+use crate::write::error::{WriteResult, err_ci as non_canonical};
 
 const F2: u32 = 2;
 const COLOR_DESCRIPTION_RG: u32 = 2;
@@ -18,47 +16,39 @@ const F8: u32 = 8;
 const TIMING_F32: u32 = 32;
 const ASPECT_RATIO_EXTENDED_SAR: u8 = 255;
 
-/// Writes a `content_interpretation_obu()` body (AV2 v1.0.0 § 5.15), the inverse of
-/// [`crate::headers::content_interpretation::parse_content_interpretation`]. The OBU
-/// header and the extensible OBU tail are the dispatch's job
-/// ([`crate::write::write_complete_obu`]); this writes the typed body only.
+/// Writes a `content_interpretation_obu()` body (AV2 v1.0.0 § 5.15), the inverse of [`crate::headers::content_interpretation::parse_content_interpretation`]. The OBU header and the extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
-/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+/// Returns [`crate::write::WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_content_interpretation(
     writer: &mut BitWriter,
     ci: &ContentInterpretation,
 ) -> WriteResult<()> {
-    if !writer.is_byte_aligned() {
-        return Err(WriteError::WriterNotByteAligned);
-    }
-
-    let mut scratch = BitWriter::new();
-    scratch.write_bits_u8(ci.scan_type_idc.get(), F2)?;
-    scratch.write_flag(ci.color_description.is_some())?;
-    scratch.write_flag(ci.chroma_sample_position.is_some())?;
-    scratch.write_flag(ci.aspect_ratio.is_some())?;
-    scratch.write_flag(ci.timing_info.is_some())?;
-    scratch.write_bits_u8(ci.reserved_2bit, F2)?;
-
-    if let Some(color) = &ci.color_description {
-        write_color_description(&mut scratch, color)?;
-    }
-    if let Some(chroma) = &ci.chroma_sample_position {
-        write_chroma_sample_position(
-            &mut scratch,
-            ci.scan_type_idc.is_progressive_frame(),
-            *chroma,
-        )?;
-    }
-    if let Some(aspect) = &ci.aspect_ratio {
-        write_aspect_ratio_info(&mut scratch, aspect)?;
-    }
-    if let Some(timing) = &ci.timing_info {
-        write_timing_info(&mut scratch, timing)?;
-    }
-
-    writer.append(&scratch)
+    writer.draft_aligned(|scratch| {
+        scratch.write_bits_u8(ci.scan_type_idc.get(), F2)?;
+        scratch.write_flag(ci.color_description.is_some())?;
+        scratch.write_flag(ci.chroma_sample_position.is_some())?;
+        scratch.write_flag(ci.aspect_ratio.is_some())?;
+        scratch.write_flag(ci.timing_info.is_some())?;
+        scratch.write_bits_u8(ci.reserved_2bit, F2)?;
+        if let Some(color) = &ci.color_description {
+            write_color_description(scratch, color)?;
+        }
+        if let Some(chroma) = &ci.chroma_sample_position {
+            write_chroma_sample_position(
+                scratch,
+                ci.scan_type_idc.is_progressive_frame(),
+                *chroma,
+            )?;
+        }
+        if let Some(aspect) = &ci.aspect_ratio {
+            write_aspect_ratio_info(scratch, aspect)?;
+        }
+        if let Some(timing) = &ci.timing_info {
+            write_timing_info(scratch, timing)?;
+        }
+        Ok(())
+    })
 }
 
 fn write_color_description(scratch: &mut BitWriter, color: &ColorDescription) -> WriteResult<()> {
@@ -125,10 +115,6 @@ fn write_timing_info(scratch: &mut BitWriter, timing: &TimingInfo) -> WriteResul
         return Err(non_canonical("timing_num_ticks_gate"));
     }
     Ok(())
-}
-
-fn non_canonical(what: &'static str) -> WriteError {
-    WriteError::NonCanonicalContentInterpretation { what }
 }
 
 #[cfg(test)]

@@ -8,7 +8,6 @@ use crate::headers::{
     EncoderStreamParams, EncoderToolFlags, FrameTiles, KeyFrameTxParams,
     build_encoder_sequence_header, build_key_frame_header,
 };
-use splot_core::headers::frame::CoreSeqView;
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect,
@@ -262,7 +261,7 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
         ..FrameFilterParams::default()
     };
     let core = build_key_frame_header(
-        &CoreSeqView::from_sequence(&seq).unwrap(),
+        &seq.clone(),
         120,
         0,
         &filters,
@@ -458,7 +457,7 @@ fn candidates_restore_like_the_full_chain() {
         },
     })
     .unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let luma_bank = {
         let mut coeffs = [0i16; 16];
         coeffs[0] = 6;

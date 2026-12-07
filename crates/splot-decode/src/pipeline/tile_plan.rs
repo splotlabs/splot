@@ -124,8 +124,6 @@ fn planned_envelope<'a>(
     })
 }
 
-/// Checks the first tile group's frame header and, only when continuation
-/// groups will compare against it, keeps a copy of its bits.
 fn record_frame_header(
     envelope: ObuEnvelope<'_>,
     core: &FrameHeaderCore,

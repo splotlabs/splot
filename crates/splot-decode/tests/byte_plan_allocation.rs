@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! A malformed payload must not allocate a full plan for its valid OBU prefix.
-//! Run this check in its own test binary because the allocator is process-wide.
 
 #![expect(clippy::unwrap_used)]
 
@@ -34,8 +33,6 @@ fn allocated_for_prefix(obus: usize, ivf: bool) -> usize {
 
 #[test]
 fn malformed_payload_keeps_the_envelope_memory_bound() {
-    // The original parser retained envelopes and could grow an IVF payload buffer
-    // to the next power of two. The error message has a fixed allocation cost.
     let prefix = 4096;
     let per_obu = size_of::<ObuEnvelope<'_>>() + 2 * MARKER.len();
     for ivf in [false, true] {

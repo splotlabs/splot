@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 frame-header activation-prefix and state-aware core parsers.
-//!
-//! AV2 v1.0.0 § 5.18 (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18`).
 
 use crate::bitio::BitReader;
 use crate::error::Result;
@@ -20,6 +18,7 @@ pub mod info;
 pub mod inter;
 pub mod inter_shared_tail;
 mod quant;
+pub mod ref_state;
 pub mod restoration;
 mod segmentation;
 pub mod size;
@@ -31,10 +30,9 @@ pub use config::IntrabcParams;
 pub(crate) use config::{parse_intrabc_params_full, parse_screen_content_params_full};
 pub use filtering::gdf_per_block_is_coded;
 pub use filtering::{
-    CdefParams, CdefStrengthSet, CdefStrengthSets, CoreSeqFilterView, DeblockingFilterParams,
-    GdfGeometry, GdfParams, InterpolationFilter, MAX_CDEF_STRENGTH_SETS, MfhDeblockingView,
-    gdf_block_size, parse_cdef_params, parse_deblocking_filter_params, parse_gdf_params,
-    read_interpolation_filter,
+    CdefParams, CdefStrengthSet, CdefStrengthSets, DeblockingFilterParams, GdfGeometry, GdfParams,
+    InterpolationFilter, MAX_CDEF_STRENGTH_SETS, gdf_block_size, parse_cdef_params,
+    parse_deblocking_filter_params, parse_gdf_params, read_interpolation_filter,
 };
 pub use get_ref_frames::{
     RESTRICTED_OH, RESTRICTED_ORDER_HINT, RefIdxBuf, ReferenceOrder, ReferenceOrderEntry,
@@ -47,9 +45,8 @@ pub use global_motion::{
     inverse_recenter, parse_global_motion_params, read_global_param, scale_warp_model,
 };
 pub use info::{
-    CoreSeqInterView, CoreSeqView, FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus,
-    FrameReferenceStateView, FrameType, MfhFrameView, SefTrailingBits, parse_frame_header_core,
-    parse_frame_header_core_observed,
+    FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType, SefTrailingBits,
+    parse_frame_header_core, parse_frame_header_core_observed,
 };
 pub use info::{init_core_from_prefix, parse_core_body, parse_core_body_in_layers};
 pub use inter::{
@@ -59,27 +56,26 @@ pub use inter::{
 pub use inter_shared_tail::chosen_primary_is_none;
 pub use quant::get_qindex_ignore_delta_q;
 pub use quant::{
-    CoreSeqQuantView, DeltaQParams, LosslessInfo, MAX_PIC_QM_NUM, QmSetLevels, QuantizationParams,
-    SetupQmParams, get_qindex, parse_delta_q_params, parse_lossless_info,
-    parse_quantization_params, parse_setup_qm_params, read_delta_q,
+    DeltaQParams, LosslessInfo, MAX_PIC_QM_NUM, QmSetLevels, QuantizationParams, SetupQmParams,
+    get_qindex, parse_delta_q_params, parse_lossless_info, parse_quantization_params,
+    parse_setup_qm_params, read_delta_q,
+};
+pub use ref_state::{
+    IDENTITY_GLOBAL_MOTION, RefSlotFacts, RefSlotState, ReferenceHeaderState, is_key_or_switch,
 };
 #[cfg(any(test, feature = "bitstream-writer"))]
 pub use restoration::write_frame_wiener_ns_filter;
 pub use restoration::{
-    CCSO_BAND_NUM, CcsoOffsets, CcsoParams, CcsoPlaneParams, CoreSeqCcsoView,
-    CoreSeqRestorationView, DECODE_NUM_FILTER_CLASSES, FrameRestorationType, LrGeometry, LrParams,
-    LrPlaneParams, LrTemporalReferenceView, MAX_CCSO_OFFSETS, MAX_WIENER_NS_CLASSES,
-    SlotFrameFilterTaps, WienerNsCoeffs, WienerNsFrameFilterBank, WienerNsFrameFilterClass,
-    ccso_quant_step, parse_ccso_params, parse_lr_params, parse_lr_params_for_inter,
-    wiener_ns_coeff_range, wiener_ns_tap_present,
+    CCSO_BAND_NUM, CcsoOffsets, CcsoParams, CcsoPlaneParams, DECODE_NUM_FILTER_CLASSES,
+    FrameRestorationType, LrGeometry, LrParams, LrPlaneParams, MAX_CCSO_OFFSETS,
+    MAX_WIENER_NS_CLASSES, SlotFrameFilterTaps, WienerNsCoeffs, WienerNsFrameFilterBank,
+    WienerNsFrameFilterClass, ccso_quant_step, parse_ccso_params, parse_lr_params,
+    parse_lr_params_for_inter, wiener_ns_coeff_range, wiener_ns_tap_present,
 };
-/// The § 5.18.7.11 / § 5.18.7.12 helpers and constants the
-/// `crate::write::frame_restoration` writer shares with the parser so the two never drift:
-/// the size-signaling base/default and the `indexToTool` table.
 pub use restoration::{
     CCSO_INPUT_INTERVAL, RESTORATION_TILESIZE_MAX, default_restoration_size, lr_plane_tool_table,
 };
-pub use segmentation::{CoreSeqSegView, MfhSegView, SegmentationParams, parse_segmentation_params};
+pub use segmentation::{SegmentationParams, parse_segmentation_params};
 #[cfg(test)]
 pub(crate) use size::parse_frame_size;
 pub use size::{FrameSize, ceil_log2, floor_log2};
@@ -88,20 +84,15 @@ pub use tail::{
     parse_intra_tail, read_tx_mode,
 };
 pub use tiling::uniform_eligible;
-pub use tiling::{CoreSeqTileView, TileInfo, parse_tile_info};
+pub use tiling::{TileInfo, parse_tile_info};
 
 /// A prefix-only parse of the AV2 frame header (AV2 v1.0.0 § 5.18.1 / § 5.18.2).
-///
-/// Only the activation/reference fields are modeled. The `is_*` flags are derived
-/// from `obu_type` (AV2 § 5.18.2), and `seq_header_id_in_frame_header` keeps the raw
-/// `uvlc` value so an out-of-range id can be reported distinctly from an absent one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FrameHeaderPrefix {
     /// The OBU type whose payload carried this frame header.
     pub obu_type: ObuType,
-    /// `isFirst`: this prefix is only produced for the first-header path
-    /// (`frame_header_info()`), so it is always `true`.
+    /// `isFirst`: this prefix is only produced for the first-header path (`frame_header_info()`), so it is always `true`.
     pub is_first: bool,
     /// `keyFrame`: `obu_type` is `OBU_CLOSED_LOOP_KEY` or `OBU_OPEN_LOOP_KEY`.
     pub is_key_frame: bool,
@@ -109,23 +100,13 @@ pub struct FrameHeaderPrefix {
     pub is_bridge: bool,
     /// `IsRegular`: derived from `obu_type` per AV2 § 5.18.2.
     pub is_regular: bool,
-    /// `startCVS`: `obu_type == OBU_CLOSED_LOOP_KEY && FirstPictureInTU`
-    /// (AV2 § 5.18.2). `FirstPictureInTU` is decoder state the caller supplies.
-    /// `None` only when the carried type is `OBU_CLOSED_LOOP_KEY` *and* the caller
-    /// withheld `FirstPictureInTU` (the stateless dispatch front door): startCVS is
-    /// then unknown rather than fabricated `false`. For every non-CLK type
-    /// the derivation does not consult `FirstPictureInTU`, so it is always
-    /// `Some(false)` regardless of the input.
+    /// `startCVS`: `obu_type == OBU_CLOSED_LOOP_KEY && FirstPictureInTU` (AV2 § 5.18.2). `FirstPictureInTU` is decoder state the caller supplies. `None` only when the carried type is `OBU_CLOSED_LOOP_KEY` *and* the caller withheld `FirstPictureInTU` (the stateless dispatch front door): startCVS is then unknown rather than fabricated `false`. For every non-CLK type the derivation does not consult `FirstPictureInTU`, so it is always `Some(false)` regardless of the input.
     pub starts_cvs: Option<bool>,
-    /// `cur_mfh_id` (inferred `0` for bridge frames). The raw value may be out of
-    /// range; gate on [`MfhId::in_range`].
+    /// `cur_mfh_id` (inferred `0` for bridge frames). The raw value may be out of range; gate on [`MfhId::in_range`].
     pub cur_mfh_id: MfhId,
-    /// `seq_header_id_in_frame_header` raw `uvlc` value, present only when
-    /// `cur_mfh_id == 0`. May be out of range (`>= MAX_SEQ_NUM`).
+    /// `seq_header_id_in_frame_header` raw `uvlc` value, present only when `cur_mfh_id == 0`.
     pub seq_header_id_in_frame_header: Option<u32>,
-    /// The directly referenced sequence header when `cur_mfh_id == 0` and
-    /// `seq_header_id_in_frame_header` is in range. `None` when out of range or when
-    /// `cur_mfh_id > 0` (the validator resolves that path through the MFH record).
+    /// The directly referenced sequence header when `cur_mfh_id == 0` and `seq_header_id_in_frame_header` is in range. `None` when out of range or when `cur_mfh_id > 0` (the validator resolves that path through the MFH record).
     pub referenced_sequence_header_id: Option<SequenceHeaderId>,
     /// Bits consumed by this prefix parse (not the whole frame header).
     pub consumed_bits: u64,
@@ -145,21 +126,8 @@ pub(crate) const fn derive_is_regular(obu_type: ObuType) -> bool {
 
 /// Parses the `frame_header_info()` activation prefix (AV2 v1.0.0 § 5.18.2).
 ///
-/// `obu_type` is the OBU whose payload this frame header belongs to, and
-/// `first_picture_in_tu` is the decoder-state `FirstPictureInTU` used only to derive
-/// `startCVS`. Pass `Some(known)` on a stateful path that tracks `FirstPictureInTU`;
-/// pass `None` on the stateless dispatch front door that does not. Per AV2 § 5.18.2,
-/// `startCVS = obu_type == OBU_CLOSED_LOOP_KEY && FirstPictureInTU`, so the derivation
-/// consults the input *only* for `OBU_CLOSED_LOOP_KEY`: a non-CLK type is always
-/// `Some(false)`, and a CLK with a withheld input is `None` (unknown, not a
-/// fabricated `false`). The parser reads `cur_mfh_id` (unless this is a bridge frame,
-/// where it is inferred `0`) and, when `cur_mfh_id == 0`, `seq_header_id_in_frame_header`.
-/// It stops immediately afterward.
-///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or
-/// [`Error::InvalidUvlc`](crate::error::Error::InvalidUvlc) if the payload ends or is
-/// malformed before the activation fields can be read.
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or [`Error::InvalidUvlc`](crate::error::Error::InvalidUvlc) if the payload ends or is malformed before the activation fields can be read.
 pub fn parse_frame_header_prefix(
     reader: &mut BitReader<'_>,
     obu_type: ObuType,
@@ -170,30 +138,12 @@ pub fn parse_frame_header_prefix(
     parse_frame_header_prefix_with_reader(&mut sr, obu_type, first_picture_in_tu)
 }
 
-/// Parses the AV2 frame-header activation prefix (AV2 v1.0.0 § 5.18.1 / § 5.18.2)
-/// while reporting syntax fields and bit spans to `observer`.
-///
-/// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) or
-/// [`Error::InvalidUvlc`](crate::error::Error::InvalidUvlc).
-pub fn parse_frame_header_prefix_observed(
-    reader: &mut BitReader<'_>,
-    obu_type: ObuType,
-    first_picture_in_tu: Option<bool>,
-    observer: &mut dyn SyntaxObserver,
-) -> Result<FrameHeaderPrefix> {
-    let mut observer = observer;
-    let mut sr = SyntaxReader::new(reader, &mut observer);
-    parse_frame_header_prefix_with_reader(&mut sr, obu_type, first_picture_in_tu)
-}
-
 pub(crate) fn parse_frame_header_prefix_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     obu_type: ObuType,
     first_picture_in_tu: Option<bool>,
 ) -> Result<FrameHeaderPrefix> {
     let start_bits = sr.consumed_bits();
-
     let is_key_frame = derive_key_frame(obu_type);
     let is_bridge = obu_type == ObuType::BridgeFrame;
     let is_regular = derive_is_regular(obu_type);
@@ -202,14 +152,12 @@ pub(crate) fn parse_frame_header_prefix_with_reader<O: SyntaxObserver>(
     } else {
         Some(false)
     };
-
     let cur_mfh_id = if is_bridge {
         sr.inferred_u64("cur_mfh_id", "IsBridge", 0);
         MfhId::zero()
     } else {
         MfhId::from_raw(sr.read_uvlc("cur_mfh_id")?)
     };
-
     let (seq_header_id_in_frame_header, referenced_sequence_header_id) = if cur_mfh_id.is_zero() {
         let raw = sr.read_uvlc("seq_header_id_in_frame_header")?;
         (Some(raw), SequenceHeaderId::try_new(raw))
@@ -217,7 +165,6 @@ pub(crate) fn parse_frame_header_prefix_with_reader<O: SyntaxObserver>(
         sr.absent("seq_header_id_in_frame_header", "cur_mfh_id != 0");
         (None, None)
     };
-
     Ok(FrameHeaderPrefix {
         obu_type,
         is_first: true,
@@ -237,14 +184,11 @@ mod tests {
     use super::*;
     use crate::error::Error;
     use crate::span::ByteOffset;
-
     use crate::test_bits::Bits;
-
     #[test]
     fn frame_header_prefix_reads_cur_mfh_id_zero_and_seq_header_id() {
         let mut bits = Bits::default();
-        bits.uvlc(0); // cur_mfh_id == 0 -> direct sequence-header reference
-        bits.uvlc(1); // seq_header_id_in_frame_header
+        crate::test_bits::tbits! { bits; uvlc(0), uvlc(1) }
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let prefix =
@@ -260,45 +204,38 @@ mod tests {
             SequenceHeaderId::try_new(1)
         );
     }
-
     #[test]
     fn frame_header_prefix_clk_not_first_picture_does_not_start_cvs() {
         let mut bits = Bits::default();
-        bits.uvlc(0);
-        bits.uvlc(0);
+        crate::test_bits::tbits! { bits; uvlc(0), uvlc(0) }
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let prefix =
             parse_frame_header_prefix(&mut reader, ObuType::ClosedLoopKey, Some(false)).unwrap();
         assert_eq!(prefix.starts_cvs, Some(false));
     }
-
     #[test]
     fn frame_header_prefix_clk_unknown_first_picture_leaves_start_cvs_none() {
         let mut bits = Bits::default();
-        bits.uvlc(0);
-        bits.uvlc(0);
+        crate::test_bits::tbits! { bits; uvlc(0), uvlc(0) }
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let prefix = parse_frame_header_prefix(&mut reader, ObuType::ClosedLoopKey, None).unwrap();
         assert_eq!(prefix.starts_cvs, None);
     }
-
     #[test]
     fn frame_header_prefix_non_clk_unknown_first_picture_is_some_false() {
         let mut bits = Bits::default();
-        bits.uvlc(0);
-        bits.uvlc(0);
+        crate::test_bits::tbits! { bits; uvlc(0), uvlc(0) }
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let prefix = parse_frame_header_prefix(&mut reader, ObuType::OpenLoopKey, None).unwrap();
         assert_eq!(prefix.starts_cvs, Some(false));
     }
-
     #[test]
     fn frame_header_prefix_reads_nonzero_cur_mfh_id() {
         let mut bits = Bits::default();
-        bits.uvlc(2); // cur_mfh_id == 2 -> sequence header resolved via MFH record
+        bits.uvlc(2);
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let prefix =
@@ -311,11 +248,10 @@ mod tests {
         assert_eq!(prefix.seq_header_id_in_frame_header, None);
         assert_eq!(prefix.referenced_sequence_header_id, None);
     }
-
     #[test]
     fn frame_header_prefix_bridge_infers_cur_mfh_id_zero() {
         let mut bits = Bits::default();
-        bits.uvlc(3); // seq_header_id_in_frame_header (cur_mfh_id inferred 0)
+        bits.uvlc(3);
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let prefix =
@@ -327,12 +263,10 @@ mod tests {
         assert!(prefix.cur_mfh_id.is_zero());
         assert_eq!(prefix.seq_header_id_in_frame_header, Some(3));
     }
-
     #[test]
     fn frame_header_prefix_out_of_range_seq_header_id_is_surfaced_raw() {
         let mut bits = Bits::default();
-        bits.uvlc(0); // cur_mfh_id == 0
-        bits.uvlc(16); // seq_header_id_in_frame_header == MAX_SEQ_NUM -> out of range
+        crate::test_bits::tbits! { bits; uvlc(0), uvlc(16) }
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let prefix =
@@ -340,7 +274,6 @@ mod tests {
         assert_eq!(prefix.seq_header_id_in_frame_header, Some(16));
         assert_eq!(prefix.referenced_sequence_header_id, None);
     }
-
     #[test]
     fn frame_header_prefix_eof_is_structured_error() {
         let mut reader = BitReader::new(&[], ByteOffset::new(0));
@@ -348,9 +281,8 @@ mod tests {
             parse_frame_header_prefix(&mut reader, ObuType::ClosedLoopKey, Some(true)),
             Err(Error::UnexpectedEof { .. })
         ));
-
         let mut bits = Bits::default();
-        bits.uvlc(0); // cur_mfh_id == 0
+        bits.uvlc(0);
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         assert!(matches!(
@@ -365,9 +297,7 @@ mod proptests {
     use super::*;
     use crate::span::ByteOffset;
     use proptest::prelude::*;
-
     proptest! {
-        /// The frame-header prefix parser must never panic on arbitrary input.
         #[test]
         fn parse_frame_header_prefix_never_panics(
             data in proptest::collection::vec(any::<u8>(), 0..64),

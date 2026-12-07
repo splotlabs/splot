@@ -37,17 +37,13 @@ pub(crate) struct ComposeArgs {
     /// Select a global atlas by ID when several layouts apply to the same picture.
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=7))]
     atlas_id: Option<u8>,
-    /// Select the presentation resampling filter (any pic-scale ResamplingFunction name such as
-    /// nearest, bilinear, lanczos3 [alias: lanczos], spline36, mitchell-netravalli, or
-    /// catmull-rom).
+    /// Select the presentation resampling filter (any pic-scale ResamplingFunction name such as nearest, bilinear, lanczos3 [alias: lanczos], spline36, mitchell-netravalli, or catmull-rom).
     #[arg(long, default_value_t = AtlasResamplingFilter::NEAREST)]
     filter: AtlasResamplingFilter,
     /// Set the number of decoder threads.
     #[arg(long, default_value_t = ThreadCount::Auto)]
     threads: ThreadCount,
-    /// Set separate byte limits for one decoded frame, all pending pictures, and the compositor
-    /// workspace (canvas, temporaries, scratch, and filter plans). The compositor accepts pictures
-    /// within a window of 32 input temporal units.
+    /// Set separate byte limits for one decoded frame, all pending pictures, and the compositor workspace (canvas, temporaries, scratch, and filter plans). The compositor accepts pictures within a window of 32 input temporal units.
     #[arg(long, default_value = "268435456")]
     max_bytes: NonZeroU64,
 }
@@ -246,7 +242,6 @@ impl CompositeOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn an_extra_picture_after_a_completed_atlas_is_rejected() -> Result<()> {
         let stream = include_bytes!(

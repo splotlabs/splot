@@ -32,7 +32,6 @@ fn raw_cli_writes_both_changed_sequence_formats() {
     let input = temp_path("raw-input", "obu");
     let output = temp_path("raw-output", "raw");
     std::fs::write(&input, CROPPED_TRANSITION).unwrap();
-
     let result = splot(&[
         "decode",
         "--output-format",
@@ -41,7 +40,6 @@ fn raw_cli_writes_both_changed_sequence_formats() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(result.status.code(), Some(0));
     assert!(result.stdout.is_empty());
     assert!(result.stderr.is_empty());
@@ -53,14 +51,12 @@ fn y4m_cli_writes_compatible_changed_sequence() {
     let input = temp_path("compatible-input", "ivf");
     let output = temp_path("compatible-output", "y4m");
     std::fs::write(&input, repeated_sequence_ivf(COMPATIBLE_SECOND)).unwrap();
-
     let result = splot(&[
         "decode",
         input.to_str().unwrap(),
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(result.status.code(), Some(0));
     assert!(result.stdout.is_empty());
     assert!(result.stderr.is_empty());
@@ -81,7 +77,6 @@ fn y4m_cli_rejects_format_change_without_touching_output() {
     let sentinel = b"existing output remains intact";
     std::fs::write(&input, repeated_sequence_ivf(CROPPED_SECOND)).unwrap();
     std::fs::write(&output, sentinel).unwrap();
-
     let result = splot(&[
         "decode",
         "--json",
@@ -89,7 +84,6 @@ fn y4m_cli_rejects_format_change_without_touching_output() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(result.status.code(), Some(1));
     assert!(result.stderr.is_empty());
     let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();

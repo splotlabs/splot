@@ -3,11 +3,7 @@
 
 //! Release size budgets (`cargo xtask check-binary-size`).
 //!
-//! Builds the production `splot` CLI binary and `libsplot_capi` shared library and
-//! fails when either artifact exceeds the host target budget in
-//! `tests/perf/binary-size.toml`.
-//! When `readelf` is available, also prints `.text` and `.rodata` section sizes
-//! for quick size-growth attribution.
+//! Builds the production `splot` CLI binary and `libsplot_capi` shared library and fails when either artifact exceeds the host target budget in `tests/perf/binary-size.toml`. When `readelf` is available, also prints `.text` and `.rodata` section sizes for quick size-growth attribution.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -48,14 +44,12 @@ pub(crate) fn check_binary_size(root: &Path) -> Result<()> {
     let budgets: Budgets =
         toml::from_str(&text).with_context(|| format!("failed to parse {BUDGET_REL}"))?;
     let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
-
     let capi_filename = format!(
         "{}splot_capi{}",
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     );
     let capi_path = release_dir.join(capi_filename);
-
     check_artifact(
         "splot",
         &cli_path,
@@ -153,14 +147,12 @@ fn parse_elf_sections(readelf_output: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{parse_elf_sections, verdict};
-
     #[test]
     fn size_over_budget_or_without_budget_fails() {
         assert!(verdict("splot", 101, Some(100), "x86_64-linux").is_err());
         assert!(verdict("libsplot_capi", 101, Some(100), "x86_64-linux").is_err());
         assert!(verdict("splot", 100, None, "riscv64-linux").is_err());
     }
-
     #[test]
     fn size_within_budget_passes_and_reports_slack() {
         let exact = verdict("splot", 100, Some(100), "x86_64-linux").unwrap_or_default();
@@ -172,7 +164,6 @@ mod tests {
                 && capi_slack.contains("lower the budget")
         );
     }
-
     #[test]
     fn parses_text_and_rodata_from_readelf_output() {
         let sample = "\

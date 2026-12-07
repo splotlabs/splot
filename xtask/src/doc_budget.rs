@@ -47,7 +47,6 @@ pub(crate) fn check_doc_budget(root: &Path) -> Result<()> {
     let budget: Budget = crate::util::load_toml(&budget_path)?;
     let entries = markdown_entries(root)?;
     let report = evaluate_doc_budget(&budget, &entries);
-
     if report.problems.is_empty() {
         eprintln!(
             "check-doc-budget: ok ({} manual markdown file(s), {} line(s))",
@@ -55,7 +54,6 @@ pub(crate) fn check_doc_budget(root: &Path) -> Result<()> {
         );
         return Ok(());
     }
-
     for problem in &report.problems {
         eprintln!("error: {problem}");
     }
@@ -101,7 +99,6 @@ fn markdown_entries(root: &Path) -> Result<Vec<MarkdownEntry>> {
 fn evaluate_doc_budget(budget: &Budget, entries: &[MarkdownEntry]) -> BudgetReport {
     let mut manual = Vec::new();
     let mut problems = Vec::new();
-
     for entry in entries {
         if matches_any(&budget.generated_status_docs, &entry.path) {
             problems.push(format!(
@@ -128,7 +125,6 @@ fn evaluate_doc_budget(budget: &Budget, entries: &[MarkdownEntry]) -> BudgetRepo
             ));
         }
     }
-
     let manual_files = manual.len();
     let manual_lines = manual.iter().map(|entry| entry.lines).sum::<usize>();
     if manual_files > budget.max_manual_markdown_files {
@@ -143,7 +139,6 @@ fn evaluate_doc_budget(budget: &Budget, entries: &[MarkdownEntry]) -> BudgetRepo
             budget.max_manual_markdown_lines
         ));
     }
-
     manual.sort_by(|a, b| b.lines.cmp(&a.lines).then_with(|| a.path.cmp(&b.path)));
     manual.truncate(10);
     BudgetReport {
@@ -190,7 +185,6 @@ fn matches_pattern(pattern: &str, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn budget() -> Budget {
         Budget {
             max_manual_markdown_files: 2,
@@ -207,14 +201,12 @@ mod tests {
             generated_status_docs: vec!["docs/feature-status.md".to_owned()],
         }
     }
-
     fn entry(path: &str, lines: usize) -> MarkdownEntry {
         MarkdownEntry {
             path: path.to_owned(),
             lines,
         }
     }
-
     #[test]
     fn excludes_spec_legal_and_openspec_paths() {
         let budget = budget();
@@ -230,7 +222,6 @@ mod tests {
             "openspec/specs/process/spec.md"
         ));
     }
-
     #[test]
     fn rejects_unallowed_and_over_budget_manual_docs() {
         let report = evaluate_doc_budget(
@@ -260,7 +251,6 @@ mod tests {
                 .any(|problem| problem.contains("manual markdown lines exceed"))
         );
     }
-
     #[test]
     fn rejects_generated_status_and_banned_paths_even_when_excluded() {
         let report = evaluate_doc_budget(
@@ -289,7 +279,6 @@ mod tests {
                 >= 4
         );
     }
-
     #[test]
     fn pattern_matching_handles_targeted_globs() {
         assert!(matches_pattern(

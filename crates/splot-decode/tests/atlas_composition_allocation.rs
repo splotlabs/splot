@@ -74,7 +74,6 @@ fn warmed_atlas_composition_performs_zero_allocations_across_all_filters() {
     let budget_bytes: u64 = 256 * 1024;
     let limits = DecodeLimits::default()
         .with_max_decoded_frame_bytes(DecodeLimitThreshold::Max(budget_bytes));
-
     for (label, pics) in [("8bit", &pics8), ("10bit", &pics10)] {
         let groups = group_by_pts(pics);
         assert!(
@@ -91,7 +90,6 @@ fn warmed_atlas_composition_performs_zero_allocations_across_all_filters() {
             let mut compositor = AtlasCompositor::new(limits).with_resampling_filter(filter);
             for (group_idx, &(pts, ref group)) in groups.iter().enumerate() {
                 let layout = first_layout(group[0]);
-
                 let cold_region = Region::new(ALLOCATOR);
                 let _ = compositor.compose(layout, pts, group).unwrap();
                 let cold = cold_region.change();
@@ -109,7 +107,6 @@ fn warmed_atlas_composition_performs_zero_allocations_across_all_filters() {
                     cumulative <= budget_bytes,
                     "{label} group {group_idx} {filter:?} cumulative live {cumulative} B > budget {budget_bytes} B"
                 );
-
                 for _ in 0..4 {
                     let warm_region = Region::new(ALLOCATOR);
                     let _ = compositor.compose(layout, pts, group).unwrap();

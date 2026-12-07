@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Watermark and published-prefix tests for [`super::FrameProgress`].
-
 use splot_recon::{BitDepth, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect, PlaneSize};
 
 use super::{FROZEN, FrameProgress, PublishedFrame};
@@ -28,7 +26,6 @@ fn new_progress(width: usize, height: usize, format: PixelFormat) -> FrameProgre
     FrameProgress::new(info(width, height, format)).expect("frame progress")
 }
 
-/// A pending slot, its writer, and the progress both share.
 fn pending<T: splot_recon::ReconSample>(
     width: usize,
     height: usize,
@@ -43,7 +40,6 @@ fn pending<T: splot_recon::ReconSample>(
 fn direct_stripes_write_the_canonical_allocation_and_publish_out_of_order() {
     let (slot, writer, progress) = pending::<u16>(8, 8, PixelFormat::Monochrome);
     progress.begin(&[(0, 4), (4, 8)]).expect("stripe geometry");
-
     let mut bottom = progress.direct_stripe(1).expect("bottom stripe lend");
     assert!(progress.direct_stripe(1).is_none(), "a live lend is unique");
     let mut bottom_target = bottom.take_target().expect("bottom target");
@@ -54,7 +50,6 @@ fn direct_stripes_write_the_canonical_allocation_and_publish_out_of_order() {
         .fill(22);
     assert!(bottom.submit());
     assert_eq!(progress.published_luma_rows(), 0);
-
     let mut top = progress.direct_stripe(0).expect("top stripe lend");
     let mut top_target = top.take_target().expect("top target");
     top_target
@@ -64,7 +59,6 @@ fn direct_stripes_write_the_canonical_allocation_and_publish_out_of_order() {
         .fill(11);
     assert!(top.submit());
     assert_eq!(progress.published_luma_rows(), 8);
-
     let published = PublishedFrame::of_slot(&slot).expect("published frame");
     let plane = published
         .plane(splot_recon::PlaneId::Y)
@@ -72,7 +66,6 @@ fn direct_stripes_write_the_canonical_allocation_and_publish_out_of_order() {
     let (samples, half) = (plane.samples, 4 * plane.stride);
     assert!(samples[..half].iter().all(|&sample| sample == 11));
     assert!(samples[half..].iter().all(|&sample| sample == 22));
-
     progress.freeze_workspace(writer).expect("frozen frame");
     let frame = slot.try_frozen().expect("settled slot");
     assert_eq!(&frame.y().samples()[..half], vec![11; half]);
@@ -107,7 +100,6 @@ fn a_direct_target_views_its_rows_then_writes_them() {
 fn detached_direct_target_keeps_its_stripe_leased() {
     let (slot, writer, progress) = pending::<u16>(8, 4, PixelFormat::Monochrome);
     progress.begin(&[(0, 4)]).expect("stripe geometry");
-
     let mut lease = progress.direct_stripe(0).expect("stripe lend");
     let mut target = lease.take_target().expect("stripe target");
     let plane = target.take(splot_recon::PlaneId::Y).expect("luma target");
@@ -121,7 +113,6 @@ fn detached_direct_target_keeps_its_stripe_leased() {
         slot.ready().is_err(),
         "a refused freeze settles the slot failed"
     );
-
     drop(plane);
     assert!(progress.direct_stripe(0).is_some());
 }
@@ -131,7 +122,6 @@ fn detached_direct_target_keeps_its_stripe_leased() {
 fn detached_target_drop_hands_writes_back_before_submit() {
     let (slot, _writer, progress) = pending::<u16>(8, 4, PixelFormat::Monochrome);
     progress.begin(&[(0, 4)]).expect("stripe geometry");
-
     let mut lease = progress.direct_stripe(0).expect("stripe lend");
     let mut target = lease.take_target().expect("stripe target");
     let mut plane = target.take(splot_recon::PlaneId::Y).expect("luma target");
@@ -139,7 +129,6 @@ fn detached_target_drop_hands_writes_back_before_submit() {
         .join()
         .expect("target worker");
     assert!(lease.submit());
-
     let published = PublishedFrame::of_slot(&slot).expect("published frame");
     assert!(
         published
@@ -155,7 +144,6 @@ fn detached_target_drop_hands_writes_back_before_submit() {
 fn u8_direct_stripe_writes_the_canonical_allocation() {
     let (slot, writer, progress) = pending::<u8>(8, 4, PixelFormat::Monochrome);
     progress.begin(&[(0, 4)]).expect("stripe geometry");
-
     let mut lease = progress.direct_stripe(0).expect("stripe lend");
     let mut target = lease.take_target().expect("stripe target");
     target
@@ -164,7 +152,6 @@ fn u8_direct_stripe_writes_the_canonical_allocation() {
         .samples_mut()
         .fill(77);
     assert!(lease.submit());
-
     progress.freeze_workspace(writer).expect("frozen frame");
     let frame = slot.try_frozen().expect("settled slot");
     assert_eq!(
@@ -178,7 +165,6 @@ fn direct_mode_rejects_misaligned_subsampled_stripes() {
     let progress = Arc::new(
         FrameProgress::<u16>::new(info(8, 128, PixelFormat::Yuv420)).expect("frame progress"),
     );
-
     progress
         .begin(&[(0, 65), (65, 128)])
         .expect("stripe geometry");
@@ -193,21 +179,18 @@ fn out_of_order_stripes_advance_only_the_contiguous_prefix() {
         .begin(&[(0, 64), (64, 128), (128, 192)])
         .expect("stripe geometry");
     assert_eq!(progress.published_luma_rows(), 0);
-
     progress.publish(2);
     assert_eq!(
         progress.published_luma_rows(),
         0,
         "a late stripe alone publishes no prefix"
     );
-
     progress.publish(1);
     assert_eq!(
         progress.published_luma_rows(),
         0,
         "the prefix still misses the frame top"
     );
-
     progress.publish(0);
     assert_eq!(
         progress.published_luma_rows(),
@@ -222,7 +205,6 @@ fn the_watermark_advances_one_stripe_at_a_time_in_order() {
     progress
         .begin(&[(0, 64), (64, 128), (128, 160)])
         .expect("stripe geometry");
-
     for (stripe, expected) in [(0usize, 64usize), (1, 128), (2, 160)] {
         progress.publish(stripe);
         assert_eq!(progress.published_luma_rows(), expected);
@@ -235,7 +217,6 @@ fn a_repeated_or_out_of_range_publish_never_moves_the_watermark_backwards() {
     progress
         .begin(&[(0, 64), (64, 128)])
         .expect("stripe geometry");
-
     progress.publish(0);
     assert_eq!(progress.published_luma_rows(), 64);
     progress.publish(0);
@@ -264,12 +245,10 @@ fn a_non_contiguous_geometry_is_refused_and_publishes_nothing() {
     );
     progress.publish(0);
     assert_eq!(progress.published_luma_rows(), 0);
-
     let descending = new_progress(64, 128, PixelFormat::Monochrome);
     assert!(is_filter_state_error(
         &descending.begin(&[(64, 128), (0, 64)])
     ));
-
     let empty_stripe = new_progress(64, 128, PixelFormat::Monochrome);
     assert!(is_filter_state_error(
         &empty_stripe.begin(&[(0, 0), (0, 128)])
@@ -296,7 +275,6 @@ fn chroma_rows_truncate_to_the_fully_published_luma_pairs() {
     progress
         .begin(&[(0, 65), (65, 192)])
         .expect("stripe geometry");
-
     progress.publish(0);
     assert_eq!(progress.published_luma_rows(), 65);
     assert_eq!(
@@ -306,13 +284,11 @@ fn chroma_rows_truncate_to_the_fully_published_luma_pairs() {
         32,
         "luma row 64 alone does not complete chroma row 32"
     );
-
     let (slot, _full_writer, full) = pending::<u8>(64, 128, PixelFormat::Yuv420);
     full.begin(&[(0, 64), (64, 128)]).expect("stripe geometry");
     full.publish(0);
     let published = PublishedFrame::of_slot(&slot).expect("a published prefix");
     assert_eq!(published.chroma_rows(), 32);
-
     let (slot, _writer, unsubsampled) = pending::<u8>(64, 128, PixelFormat::Yuv444);
     unsubsampled
         .begin(&[(0, 64), (64, 128)])
@@ -328,7 +304,6 @@ fn a_complete_odd_height_frame_publishes_its_terminal_chroma_row() {
     progress
         .begin(&[(0, 64), (64, 129)])
         .expect("stripe geometry");
-
     progress.publish(0);
     assert_eq!(
         PublishedFrame::of_slot(&slot)
@@ -337,7 +312,6 @@ fn a_complete_odd_height_frame_publishes_its_terminal_chroma_row() {
         32,
         "an interior prefix still requires complete luma pairs"
     );
-
     progress.publish(1);
     assert_eq!(
         PublishedFrame::of_slot(&slot)
@@ -358,12 +332,10 @@ fn reads_are_refused_before_the_first_stripe_and_after_the_freeze() {
         PublishedFrame::of_slot(&slot).is_none(),
         "an unpublished frame exposes no rows"
     );
-
     progress.publish(0);
     let published = PublishedFrame::of_slot(&slot).expect("a published prefix");
     assert_eq!(published.luma_rows(), 64);
     let rows = published.plane(PlaneId::Y).expect("published luma").samples;
-
     progress.freeze_workspace(writer).expect("the frozen frame");
     assert!(
         PublishedFrame::of_slot(&slot).is_none(),
@@ -379,7 +351,6 @@ fn reads_are_refused_before_the_first_stripe_and_after_the_freeze() {
         slot.hold_samples(),
         Some(HeldFrameSamples::Settled(_))
     ));
-
     let mut owned = new_progress(64, 128, PixelFormat::Monochrome);
     assert!(owned.freeze().is_ok());
     assert!(owned.freeze().is_err(), "the workspace is frozen once");
@@ -394,7 +365,6 @@ fn a_failed_phase_publishes_no_readable_row() {
     progress.publish(0);
     assert_eq!(progress.published_luma_rows(), 64);
     assert!(!progress.terminal_published.is_set());
-
     progress.publish_terminal(false);
     assert!(progress.terminal_published.is_set());
     assert_eq!(
@@ -415,7 +385,6 @@ fn a_finished_phase_publishes_the_whole_frame() {
         .begin(&[(0, 64), (64, 128)])
         .expect("stripe geometry");
     assert!(!progress.terminal_published.is_set());
-
     progress.publish_terminal(true);
     assert!(progress.terminal_published.is_set());
     assert_eq!(
@@ -436,7 +405,6 @@ fn the_freeze_settles_the_slot_before_it_publishes_frozen() {
         .begin(&[(0, 64), (64, 128)])
         .expect("stripe geometry");
     progress.publish(0);
-
     progress.freeze_workspace(writer).expect("the frozen frame");
     assert_eq!(progress.published_luma_rows.current(), FROZEN);
     assert_eq!(progress.published_luma_rows(), 128);
@@ -467,7 +435,6 @@ fn a_failed_freeze_keeps_the_rows_a_reader_holds() {
     let published = PublishedFrame::of_slot(&slot).expect("the published frame");
     let rows = published.plane(PlaneId::Y).expect("held luma").samples;
     let taken = progress.workspace.lock().take();
-
     assert!(
         progress.freeze_workspace(writer).is_err(),
         "a taken workspace cannot freeze"
@@ -487,10 +454,6 @@ fn a_failed_freeze_keeps_the_rows_a_reader_holds() {
     drop(taken);
 }
 
-/// Two writers lease and publish stripes while two readers spin on the
-/// published prefix, then a freeze through the slot's own writer; the readers
-/// keep reading the rows they hold across the freeze and check them against
-/// the frozen frame.
 #[test]
 fn readers_check_published_rows_across_concurrent_stripes_and_the_freeze() {
     const STRIPES: usize = 6;
@@ -630,7 +593,6 @@ fn frontier_rows_lend_only_rows_no_stripe_or_reader_holds() {
     .expect("unfinalized rows");
     assert!(rows.publish_final_rows(32));
     assert!(progress.direct_stripe(0).is_none(), "an unreleased stripe");
-
     let mut first = crate::filters::source::DeblockedWindow::default();
     let mut carry = crate::filters::source::DeblockedWindow::default();
     first
@@ -659,7 +621,6 @@ fn frontier_rows_lend_only_rows_no_stripe_or_reader_holds() {
             .is_none(),
         "a final row is not written again"
     );
-
     let mut second = crate::filters::source::DeblockedWindow::default();
     second
         .fill(&mut rows, &mut carry, (16, 32), 4)

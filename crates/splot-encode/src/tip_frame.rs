@@ -70,7 +70,7 @@ pub(crate) fn tip_hole_fill_sse(
         tip.hole_fill = true;
     }
     let probe_fill = plan.header(
-        &coder.view,
+        &coder.sequence,
         &coder.references,
         qindex,
         &FrameFilterParams::default(),

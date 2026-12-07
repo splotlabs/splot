@@ -143,7 +143,6 @@ fn decode_reports_scoped_atlas_associations_at_each_picture() {
 fn decode_reads_non_seekable_input_from_a_pipe() {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
-
     let input = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
     let bytes = std::fs::read(&input).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_splot"))
@@ -156,7 +155,6 @@ fn decode_reads_non_seekable_input_from_a_pipe() {
     child.stdin.take().unwrap().write_all(&bytes).unwrap();
     let piped = child.wait_with_output().unwrap();
     let from_file = splot(&["decode", "--output-format", "hash", input.to_str().unwrap()]);
-
     assert_eq!(
         piped.status.code(),
         Some(0),
@@ -173,14 +171,12 @@ fn decode_missing_input_is_operational_error_and_does_not_touch_files() {
     let output = temp_output("y4m");
     assert!(!input.exists(), "temporary input unexpectedly exists");
     assert!(!output.exists(), "temporary output unexpectedly exists");
-
     let out = splot(&[
         "decode",
         input.to_str().unwrap(),
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -199,9 +195,7 @@ fn decode_missing_input_is_operational_error_and_does_not_touch_files() {
 #[test]
 fn decode_hash_output_format_emits_unsupported_text_without_output_path() {
     let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-
     let out = splot(&["decode", "--output-format", "hash", input.to_str().unwrap()]);
-
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -223,7 +217,6 @@ fn decode_hash_output_format_emits_unsupported_text_without_output_path() {
 #[test]
 fn decode_hash_empty_ivf_emits_success_report_without_frames() {
     let input = temp_input("ivf", &empty_avmenc_ivf());
-
     let out = splot(&[
         "decode",
         "--json",
@@ -231,7 +224,6 @@ fn decode_hash_empty_ivf_emits_success_report_without_frames() {
         "hash",
         input.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stderr.is_empty(), "stderr was not empty");
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -246,9 +238,7 @@ fn decode_hash_empty_ivf_emits_success_report_without_frames() {
 #[test]
 fn decode_null_output_format_discards_supported_frame() {
     let input = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
-
     let out = splot(&["decode", "--output-format", "null", input.to_str().unwrap()]);
-
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     assert!(out.stderr.is_empty(), "stderr was not empty");
@@ -260,7 +250,6 @@ fn decode_null_output_format_with_output_path_does_not_touch_file() {
     let output = temp_output("null");
     let original_output = b"null output sentinel";
     std::fs::write(&output, original_output).expect("write temporary output sentinel");
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -269,7 +258,6 @@ fn decode_null_output_format_with_output_path_does_not_touch_file() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     assert!(out.stderr.is_empty(), "stderr was not empty");
@@ -282,9 +270,7 @@ fn decode_null_output_format_with_output_path_does_not_touch_file() {
 #[test]
 fn decode_null_output_format_reports_its_diagnostic_mode() {
     let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-
     let out = splot(&["decode", "--output-format", "null", input.to_str().unwrap()]);
-
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -303,12 +289,10 @@ fn decode_hash_output_format_missing_input_is_operational_error() {
         read_dir_names(&cwd).is_empty(),
         "temporary cwd unexpectedly contains files"
     );
-
     let out = splot_in(
         &["decode", "--output-format", "hash", input.to_str().unwrap()],
         &cwd,
     );
-
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -331,7 +315,6 @@ fn decode_hash_output_format_missing_input_is_operational_error() {
 #[test]
 fn decode_hash_output_format_json_emits_same_diagnostic() {
     let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-
     let out = splot(&[
         "decode",
         "--json",
@@ -339,7 +322,6 @@ fn decode_hash_output_format_json_emits_same_diagnostic() {
         "hash",
         input.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stderr.is_empty(), "stderr was not empty");
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -354,7 +336,6 @@ fn decode_hash_output_format_json_emits_same_diagnostic() {
 #[test]
 fn decode_hash_json_success_for_minimal_fixture() {
     let input = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
-
     let out = splot(&[
         "decode",
         "--json",
@@ -362,7 +343,6 @@ fn decode_hash_json_success_for_minimal_fixture() {
         "hash",
         input.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stderr.is_empty(), "stderr was not empty");
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -405,7 +385,6 @@ fn general_intra_fixtures_decode_to_distinct_pinned_hashes() {
             "ce9c46b1078b9dd593254837ead7dcd6cee8b3ec6cc3c7d34f54fb08df703979",
         ),
     ];
-
     for (name, expected) in cases {
         let input = conformance_vector(name);
         let out = splot(&[
@@ -415,7 +394,6 @@ fn general_intra_fixtures_decode_to_distinct_pinned_hashes() {
             "hash",
             input.to_str().unwrap(),
         ]);
-
         assert_eq!(out.status.code(), Some(0), "{name} should decode");
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(
@@ -429,7 +407,6 @@ fn general_intra_fixtures_decode_to_distinct_pinned_hashes() {
 fn decode_two_frame_inter_fixture_decodes_both_frames_bit_exact() {
     let input = conformance_vector("syn-2frame-inter-64x64.ivf");
     let output = temp_output("yuv");
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -438,7 +415,6 @@ fn decode_two_frame_inter_fixture_decodes_both_frames_bit_exact() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -459,7 +435,6 @@ fn decode_two_frame_inter_fixture_decodes_both_frames_bit_exact() {
 fn decode_two_frame_inter_residual_fixture_decodes_bit_exact() {
     let input = conformance_vector("syn-2frame-inter-residual-64x64.ivf");
     let output = temp_output("yuv");
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -468,7 +443,6 @@ fn decode_two_frame_inter_residual_fixture_decodes_bit_exact() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -504,7 +478,6 @@ fn decode_two_frame_inter_residual_fixture_decodes_bit_exact() {
 fn decode_two_frame_inter_mvstack_fixture_decodes_bit_exact() {
     let input = conformance_vector("syn-2frame-inter-mvstack-64x64.ivf");
     let output = temp_output("yuv");
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -513,7 +486,6 @@ fn decode_two_frame_inter_mvstack_fixture_decodes_bit_exact() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -540,7 +512,6 @@ fn decode_two_frame_inter_mvstack_fixture_decodes_bit_exact() {
 fn decode_multi_sb_inter_fixture_decodes_bit_exact() {
     let input = conformance_vector("syn-2sb-inter-128x64-q80.ivf");
     let output = temp_output("yuv");
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -549,7 +520,6 @@ fn decode_multi_sb_inter_fixture_decodes_bit_exact() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -577,7 +547,6 @@ fn decode_multi_sb_inter_fixture_decodes_bit_exact() {
 fn decode_grid_inter_fixture_decodes_both_frames() {
     let input = conformance_vector("syn-grid-inter-128x128-q80.ivf");
     let output = temp_output("yuv");
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -586,7 +555,6 @@ fn decode_grid_inter_fixture_decodes_both_frames() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -601,7 +569,6 @@ fn decode_grid_inter_fixture_decodes_both_frames() {
 fn decode_distinct_mv_inter_fixture_decodes_bit_exact() {
     let input = conformance_vector("syn-2frame-inter-mvorder-64x64.ivf");
     let output = temp_output("yuv");
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -610,7 +577,6 @@ fn decode_distinct_mv_inter_fixture_decodes_bit_exact() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -637,7 +603,6 @@ fn decode_distinct_mv_inter_fixture_decodes_bit_exact() {
 fn decode_multiref_three_frame_fixture_is_bit_exact() {
     let input = conformance_vector("syn-3frame-multiref-64x64.ivf");
     let output = temp_output("yuv");
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -646,7 +611,6 @@ fn decode_multiref_three_frame_fixture_is_bit_exact() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -685,7 +649,6 @@ fn decode_multiref_three_frame_fixture_is_bit_exact() {
 fn decode_compound_average_three_frame_fixture_is_bit_exact() {
     let input = conformance_vector("syn-3frame-compound-average-64x64.ivf");
     let output = temp_output("yuv");
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -694,7 +657,6 @@ fn decode_compound_average_three_frame_fixture_is_bit_exact() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -733,7 +695,6 @@ fn assert_rounded_average(ref0: &[u8], ref1: &[u8], compound: &[u8]) {
 fn decode_hash_json_success_creates_no_implicit_output_file() {
     let input = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
     let cwd = temp_dir("minimal-hash-cwd");
-
     let out = splot_in(
         &[
             "decode",
@@ -744,7 +705,6 @@ fn decode_hash_json_success_creates_no_implicit_output_file() {
         ],
         &cwd,
     );
-
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(read_dir_names(&cwd), Vec::<String>::new());
 }
@@ -757,7 +717,6 @@ fn decode_hash_json_success_leaves_existing_output_path_untouched() {
     let original_output = b"existing hash output sentinel";
     std::fs::write(&output, original_output).expect("write temporary output sentinel");
     let before_entries = read_dir_names(&dir);
-
     let out = splot(&[
         "decode",
         "--json",
@@ -767,7 +726,6 @@ fn decode_hash_json_success_leaves_existing_output_path_untouched() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(
         std::fs::read(&output).expect("read temporary output sentinel"),
@@ -782,7 +740,6 @@ fn decode_hash_json_success_hashes_are_thread_deterministic() {
     let one = decode_hash_json(&input, "1", "auto");
     let auto = decode_hash_json(&input, "auto", "auto");
     let fixed = decode_hash_json(&input, "2", "auto");
-
     assert_eq!(one["frames"], auto["frames"]);
     assert_eq!(one["frames"], fixed["frames"]);
     assert_eq!(
@@ -810,7 +767,6 @@ fn decode_hash_json_success_hashes_are_thread_deterministic() {
 fn decode_hash_json_success_hashes_are_frame_delay_deterministic() {
     let input = conformance_vector("syn-3frame-multiref-64x64.ivf");
     let serial = decode_hash_json(&input, "4", "1");
-
     for frame_delay in ["2", "auto"] {
         let actual = decode_hash_json(&input, "4", frame_delay);
         assert_eq!(actual["frames"], serial["frames"], "{frame_delay}");
@@ -827,14 +783,12 @@ fn decode_malformed_source_text_mode_emits_structured_diagnostic() {
     let output = temp_output("y4m");
     let original_output = b"malformed output sentinel";
     std::fs::write(&output, original_output).expect("write temporary output sentinel");
-
     let out = splot(&[
         "decode",
         input.to_str().unwrap(),
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -867,7 +821,6 @@ fn decode_malformed_source_text_mode_emits_structured_diagnostic() {
 #[test]
 fn decode_malformed_source_json_mode_emits_detail_fields() {
     let input = temp_input("av2", MALFORMED_ANNEX_B);
-
     let out = splot(&[
         "decode",
         "--json",
@@ -875,7 +828,6 @@ fn decode_malformed_source_json_mode_emits_detail_fields() {
         "hash",
         input.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stderr.is_empty(), "stderr was not empty");
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -901,7 +853,6 @@ fn decode_unsupported_structure_json_mode_uses_planner_metadata() {
     let output = temp_output("y4m");
     let original_output = b"unsupported output sentinel";
     std::fs::write(&output, original_output).expect("write temporary output sentinel");
-
     let out = splot(&[
         "decode",
         "--json",
@@ -909,7 +860,6 @@ fn decode_unsupported_structure_json_mode_uses_planner_metadata() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stderr.is_empty(), "stderr was not empty");
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -928,14 +878,12 @@ fn decode_unsupported_structure_json_mode_uses_planner_metadata() {
 #[test]
 fn decode_invalid_output_format_is_usage_error() {
     let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-
     let out = splot(&[
         "decode",
         "--output-format",
         "frames",
         input.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -951,7 +899,6 @@ fn decode_hash_output_format_with_output_path_does_not_touch_file() {
     let output = temp_output("hashes");
     let original_output = b"hash output sentinel";
     std::fs::write(&output, original_output).expect("write temporary output sentinel");
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -960,7 +907,6 @@ fn decode_hash_output_format_with_output_path_does_not_touch_file() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -976,9 +922,7 @@ fn decode_hash_output_format_with_output_path_does_not_touch_file() {
 #[test]
 fn decode_without_output_selection_is_usage_error() {
     let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-
     let out = splot(&["decode", input.to_str().unwrap()]);
-
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -991,7 +935,6 @@ fn decode_without_output_selection_is_usage_error() {
 #[test]
 fn decode_threads_fixed_is_accepted_emits_unsupported() {
     let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-
     let out = splot(&[
         "decode",
         "--threads",
@@ -1000,7 +943,6 @@ fn decode_threads_fixed_is_accepted_emits_unsupported() {
         "hash",
         input.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -1012,7 +954,6 @@ fn decode_threads_fixed_is_accepted_emits_unsupported() {
 #[test]
 fn decode_threads_auto_is_accepted() {
     let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-
     let out = splot(&[
         "decode",
         "--threads",
@@ -1021,7 +962,6 @@ fn decode_threads_auto_is_accepted() {
         "hash",
         input.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -1034,7 +974,6 @@ fn decode_threads_auto_is_accepted() {
 fn decode_thread_policies_emit_same_json_diagnostic() {
     let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
     let mut outputs = Vec::new();
-
     for threads in ["auto", "1", "4"] {
         let out = splot(&[
             "decode",
@@ -1045,12 +984,10 @@ fn decode_thread_policies_emit_same_json_diagnostic() {
             "hash",
             input.to_str().unwrap(),
         ]);
-
         assert_eq!(out.status.code(), Some(1), "threads={threads}");
         assert!(out.stderr.is_empty(), "stderr was not empty for {threads}");
         outputs.push(out.stdout);
     }
-
     assert_eq!(outputs[0], outputs[1]);
     assert_eq!(outputs[1], outputs[2]);
 }
@@ -1058,7 +995,6 @@ fn decode_thread_policies_emit_same_json_diagnostic() {
 #[test]
 fn decode_threads_invalid_is_usage_error() {
     let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-
     let out = splot(&[
         "decode",
         "--threads",
@@ -1067,7 +1003,6 @@ fn decode_threads_invalid_is_usage_error() {
         "hash",
         input.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -1079,7 +1014,6 @@ fn decode_threads_invalid_is_usage_error() {
 #[test]
 fn decode_frame_delay_fixed_is_accepted_emits_unsupported() {
     let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-
     let out = splot(&[
         "decode",
         "--frame-delay",
@@ -1088,7 +1022,6 @@ fn decode_frame_delay_fixed_is_accepted_emits_unsupported() {
         "hash",
         input.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -1100,7 +1033,6 @@ fn decode_frame_delay_fixed_is_accepted_emits_unsupported() {
 #[test]
 fn decode_frame_delay_auto_is_accepted() {
     let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-
     let out = splot(&[
         "decode",
         "--frame-delay",
@@ -1109,7 +1041,6 @@ fn decode_frame_delay_auto_is_accepted() {
         "hash",
         input.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -1121,7 +1052,6 @@ fn decode_frame_delay_auto_is_accepted() {
 #[test]
 fn decode_frame_delay_invalid_is_usage_error() {
     let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-
     let out = splot(&[
         "decode",
         "--frame-delay",
@@ -1130,7 +1060,6 @@ fn decode_frame_delay_invalid_is_usage_error() {
         "hash",
         input.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -1139,9 +1068,6 @@ fn decode_frame_delay_invalid_is_usage_error() {
     );
 }
 
-/// Raw-frame geometry for the AVM compare harness, derived from the IVF header.
-/// Ceiling: assumes 4:2:0 with two-byte samples (upgrade: read the sequence
-/// header bit depth once an 8-bit mission stream needs this harness).
 struct RawFrameGeometry {
     width: usize,
     height: usize,
@@ -1156,11 +1082,9 @@ impl RawFrameGeometry {
         let height = usize::from(u16::from_le_bytes([header[14], header[15]]));
         (width > 0 && height > 0).then_some(Self { width, height })
     }
-
     fn frame_bytes(&self) -> usize {
         self.width * self.height * 3
     }
-
     fn locate(&self, offset_in_frame: usize) -> (char, usize, usize) {
         let y_bytes = self.width * self.height * 2;
         let u_bytes = y_bytes / 4;
@@ -1180,9 +1104,6 @@ fn per_frame_digest_line(index: usize, frame: &[u8]) -> String {
     format!("{index:06} {}\n", common::sha256_hex(frame))
 }
 
-/// The §10.1 mission harness: byte-compares splot raw decode output against the
-/// pinned AVM oracle (`avmdec --i420 --rawvideo`) and reports the first
-/// mismatching frame/plane/sample plus per-frame digest lists.
 #[test]
 #[ignore = "local mission harness; needs SPLOT_LOCAL_DECODER_MISSION_IVF (or the default fixture path) and an avmdec build (SPLOT_AVM_DECODER)"]
 fn local_decoder_mission_full_stream_avm_compare() {
@@ -1212,7 +1133,6 @@ fn local_decoder_mission_full_stream_avm_compare() {
     std::fs::create_dir_all(&work).expect("create harness work dir");
     let limit = std::env::var("SPLOT_LOCAL_DECODER_MISSION_LIMIT").ok();
     let tag = limit.as_deref().unwrap_or("full");
-
     let avm_out = work.join(format!("avm-{tag}.yuv"));
     if !avm_out.is_file() {
         let mut command = std::process::Command::new(&avmdec);
@@ -1231,7 +1151,6 @@ fn local_decoder_mission_full_stream_avm_compare() {
             "avmdec failed; delete {avm_out:?} to retry"
         );
     }
-
     let splot_out = work.join(format!("splot-{tag}.yuv"));
     let mut args = vec!["decode", "--output-format", "raw", "-o"];
     let splot_out_text = splot_out.to_str().expect("utf-8 work path").to_owned();
@@ -1249,7 +1168,6 @@ fn local_decoder_mission_full_stream_avm_compare() {
         "splot decode failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-
     let frame_bytes = geometry.frame_bytes();
     let mut avm = std::fs::File::open(&avm_out).expect("open AVM output");
     let mut splot_file = std::fs::File::open(&splot_out).expect("open splot output");
@@ -1299,7 +1217,6 @@ fn local_decoder_mission_full_stream_avm_compare() {
         &splot_digests,
     )
     .expect("write splot digest list");
-
     if let Some((frame, offset)) = first_mismatch {
         let (plane, x, y) = geometry.locate(offset);
         panic!(
@@ -1313,7 +1230,6 @@ fn local_decoder_mission_full_stream_avm_compare() {
 
 fn read_full_frame(file: &mut std::fs::File, buf: &mut [u8]) -> usize {
     use std::io::Read as _;
-
     let mut filled = 0usize;
     while filled < buf.len() {
         let read = file.read(&mut buf[filled..]).expect("read raw stream");

@@ -134,13 +134,14 @@ impl GdfReferenceContext {
     pub fn from_reference_list(
         current_order_hint: u32,
         ref_frame_idx: &[u32],
-        ref_order_hint: &[u32],
+        ref_state: &splot_core::headers::frame::ReferenceHeaderState,
     ) -> Self {
         let mut ref_order_hints = [None; 2];
         for (list_ref, &slot) in ref_frame_idx.iter().take(2).enumerate() {
             ref_order_hints[list_ref] = usize::try_from(slot)
                 .ok()
-                .and_then(|slot| ref_order_hint.get(slot).copied());
+                .and_then(|slot| ref_state.slot_facts_or_default(slot))
+                .map(|f| f.order_hint);
         }
         Self {
             current_order_hint,
@@ -1817,16 +1818,27 @@ mod tests {
 
     #[test]
     fn inter_ref_dst_idx_uses_first_two_reference_list_entries() {
-        let context = GdfReferenceContext::from_reference_list(10, &[2, 4, 1], &[0, 6, 7, 8, 3]);
+        let mut state = splot_core::headers::frame::ReferenceHeaderState::empty(5);
+        for (i, oh) in [0, 6, 7, 8, 3].into_iter().enumerate() {
+            state.slots[i] = splot_core::headers::frame::RefSlotState::Valid(
+                splot_core::headers::frame::RefSlotFacts::minimal(64, 64, oh),
+            );
+        }
+        let context = GdfReferenceContext::from_reference_list(10, &[2, 4, 1], &state);
 
         assert_eq!(gdf_inter_ref_dst_idx(context), 4);
     }
 
     #[test]
     fn inter_ref_dst_idx_maps_zero_or_restricted_distance_to_far_bucket() {
-        let same = GdfReferenceContext::from_reference_list(10, &[0], &[10, RESTRICTED_ORDER_HINT]);
-        let restricted =
-            GdfReferenceContext::from_reference_list(10, &[1], &[10, RESTRICTED_ORDER_HINT]);
+        let mut state = splot_core::headers::frame::ReferenceHeaderState::empty(2);
+        for (i, oh) in [10, RESTRICTED_ORDER_HINT].into_iter().enumerate() {
+            state.slots[i] = splot_core::headers::frame::RefSlotState::Valid(
+                splot_core::headers::frame::RefSlotFacts::minimal(64, 64, oh),
+            );
+        }
+        let same = GdfReferenceContext::from_reference_list(10, &[0], &state);
+        let restricted = GdfReferenceContext::from_reference_list(10, &[1], &state);
 
         assert_eq!(gdf_inter_ref_dst_idx(same), 5);
         assert_eq!(gdf_inter_ref_dst_idx(restricted), 5);

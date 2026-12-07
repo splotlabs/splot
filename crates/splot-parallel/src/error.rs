@@ -31,8 +31,7 @@ pub(crate) enum AutoOrCountError {
     Invalid(String),
 }
 
-/// Parses the `auto` / `0` / positive-integer grammar shared by the policy
-/// types, mapping `auto` onto the `0` alias their constructors already accept.
+/// Parses the `auto` / `0` / positive-integer grammar shared by the policy types, mapping `auto` onto the `0` alias their constructors already accept.
 pub(crate) fn parse_auto_or_count(s: &str) -> Result<usize, AutoOrCountError> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -62,7 +61,6 @@ macro_rules! define_auto_or_count_parse_error {
                 input: String,
             },
         }
-
         impl From<AutoOrCountError> for $name {
             fn from(error: AutoOrCountError) -> Self {
                 match error {
@@ -84,7 +82,6 @@ macro_rules! impl_auto_or_count_policy {
                 }
             }
         }
-
         impl core::str::FromStr for $name {
             type Err = $err;
 
@@ -94,13 +91,11 @@ macro_rules! impl_auto_or_count_policy {
                 )?))
             }
         }
-
         impl From<core::num::NonZeroUsize> for $name {
             fn from(value: core::num::NonZeroUsize) -> Self {
                 Self::Fixed(value)
             }
         }
-
         impl From<usize> for $name {
             fn from(value: usize) -> Self {
                 Self::from_count_or_auto(value)

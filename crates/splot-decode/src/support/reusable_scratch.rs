@@ -21,11 +21,7 @@ pub(crate) type ErasedVecSlot = Option<Box<dyn PooledVec>>;
 
 /// Retained per-thread frame- and tile-sized cell buffers, keyed by cell type.
 ///
-/// Decoding rebuilds the same handful of area-sized grids for every tile and
-/// every frame -- the frontier cursor's MI grids, the coalesced MI-size store,
-/// the frame segment-id map, the temporal motion field. Each is one allocation
-/// of tens to hundreds of kilobytes whose contents are overwritten anyway, so
-/// they are taken from here and returned on drop.
+/// Decoding rebuilds the same handful of area-sized grids for every tile and every frame -- the frontier cursor's MI grids, the coalesced MI-size store, the frame segment-id map, the temporal motion field. Each is one allocation of tens to hundreds of kilobytes whose contents are overwritten anyway, so they are taken from here and returned on drop.
 const POOLED_VEC_SLOTS: usize = 32;
 
 /// Buffers larger than this are let go rather than held for the process's life.
@@ -36,12 +32,9 @@ thread_local! {
         const { RefCell::new([const { None }; POOLED_VEC_SLOTS]) };
 }
 
-/// Takes a spare buffer of `T` holding at least `cells` but not twice that, or
-/// else the largest smaller spare, or else the smallest larger one.
+/// Takes a spare buffer of `T` holding at least `cells` but not twice that, or else the largest smaller spare, or else the smallest larger one.
 ///
-/// A spare more than twice the request is taken last: grids of one cell type
-/// come in several sizes, and a small grid that keeps a large buffer pins the
-/// large one's pages for good.
+/// A spare more than twice the request is taken last: grids of one cell type come in several sizes, and a small grid that keeps a large buffer pins the large one's pages for good.
 pub(crate) fn take_pooled_vec<T: Send + 'static>(cells: usize) -> Vec<T> {
     POOLED_VECS
         .try_with(|slots| {
@@ -122,14 +115,12 @@ pub(crate) fn with_reusable_scratch<T: Default, R>(
 #[cfg(test)]
 mod tests {
     use super::{recycle_pooled_vec, take_pooled_vec};
-
     fn spare_capacity(spares: &[usize], cells: usize) -> usize {
         for &capacity in spares {
             recycle_pooled_vec(Vec::<u16>::with_capacity(capacity));
         }
         take_pooled_vec::<u16>(cells).capacity()
     }
-
     #[test]
     fn a_spare_more_than_twice_the_request_is_taken_last() {
         let pick = |spares: &'static [usize], cells| {
@@ -142,7 +133,6 @@ mod tests {
         assert_eq!(pick(&[1000], 100), 1000);
         assert_eq!(pick(&[1000, 100], 600), 1000);
     }
-
     #[test]
     fn drained_tombstone_slots_are_reclaimed_by_other_types() {
         let reused_capacity = std::thread::spawn(|| {

@@ -893,8 +893,9 @@ fn superblock_search_is_deterministic_and_rolls_back() {
         let tx =
             tx_choice::key_frame_tx_params(&frame.preset, crate::preset::PresetContext::default());
         let header = FrameFilterParams::default();
-        let core = build_key_frame_header(&frame.view, 90, 0, &header, tx, &FrameTiles::default())
-            .unwrap();
+        let core =
+            build_key_frame_header(&frame.sequence, 90, 0, &header, tx, &FrameTiles::default())
+                .unwrap();
         let mut writer =
             KeyFrameTileWriter::new(&frame.sequence, &core, &refs_for(&frame.sequence), 0).unwrap();
         let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
@@ -1704,7 +1705,7 @@ fn inter_stream_of(
     tools.2.7 = gm::random_models(seed);
     let filters = FrameFilterParams::default();
     let core = plan
-        .header(&coder.view, &coder.references, qindex, &filters, tools)
+        .header(&coder.sequence, &coder.references, qindex, &filters, tools)
         .unwrap();
     let mut writer = KeyFrameTileWriter::new(&coder.sequence, &core, &coder.references, 0).unwrap();
     let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
@@ -1735,7 +1736,7 @@ fn inter_stream_of(
     let (tile, recon) = writer.finish().unwrap();
     let unit = plan
         .temporal_unit(
-            (&coder.sequence, &coder.view),
+            &coder.sequence,
             &coder.references,
             (qindex, &filters, tools),
             &core,
@@ -1909,7 +1910,7 @@ fn search_frame_at(
 ) -> (Vec<PartitionTree>, [usize; 2]) {
     let core = plan
         .header(
-            &coder.view,
+            &coder.sequence,
             &coder.references,
             u32::from(qindex),
             &FrameFilterParams::default(),

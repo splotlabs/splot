@@ -9,7 +9,6 @@ mod tests {
     use crate::headers::sequence::ProfileIdc;
     use crate::hls::parse_msdo;
     use crate::span::ByteOffset;
-
     fn sub(
         sub_xlayer_id: u8,
         sub_stream_max_profile: u8,
@@ -23,9 +22,6 @@ mod tests {
             sub_stream_max_tier,
         }
     }
-
-    /// Builds a canonical MSDO model with `subs` used entries (the rest of the fixed array zero), the
-    /// derived `sub_stream_count`, and the chosen allocation form.
     fn msdo(even: bool, large_picture_idc: Option<u8>, subs: &[SubStreamConfig]) -> MultistreamDecoderOperation {
         let mut sub_streams = [sub(0, 0, 0, 0); 9];
         sub_streams[..subs.len()].copy_from_slice(subs);
@@ -41,7 +37,6 @@ mod tests {
             multistream_doh_constraint_flag: true,
         }
     }
-
     fn round_trip(model: &MultistreamDecoderOperation) {
         let mut writer = BitWriter::new();
         write_msdo(&mut writer, model).unwrap();
@@ -50,18 +45,15 @@ mod tests {
         let reparsed = parse_msdo(&mut reader).unwrap();
         assert_eq!(&reparsed, model);
     }
-
     #[test]
     fn even_allocation_round_trips() {
         round_trip(&msdo(true, None, &[sub(1, 4, 3, 0), sub(2, 3, 4, 1)]));
     }
-
     #[test]
     fn uneven_allocation_round_trips() {
         let subs: Vec<SubStreamConfig> = (0..9).map(|i| sub(i, 31, 30, i & 1)).collect();
         round_trip(&msdo(false, Some(5), &subs));
     }
-
     #[test]
     fn large_picture_idc_flag_mismatch_rejects() {
         let model = msdo(true, Some(3), &[sub(1, 4, 3, 0), sub(2, 3, 4, 1)]);
@@ -73,7 +65,6 @@ mod tests {
         );
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn sub_stream_count_mismatch_rejects() {
         let mut model = msdo(true, None, &[sub(1, 4, 3, 0), sub(2, 3, 4, 1)]);
@@ -86,7 +77,6 @@ mod tests {
         );
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn count_overflowing_the_array_rejects_without_panicking() {
         let mut model = msdo(true, None, &[sub(1, 4, 3, 0), sub(2, 3, 4, 1)]);
@@ -100,7 +90,6 @@ mod tests {
         );
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn non_zero_unused_sub_stream_rejects() {
         let mut model = msdo(true, None, &[sub(1, 4, 3, 0), sub(2, 3, 4, 1)]);
@@ -113,7 +102,6 @@ mod tests {
         );
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn out_of_field_sub_stream_value_rejects() {
         let model = msdo(true, None, &[sub(1, 32, 3, 0), sub(2, 3, 4, 1)]);
@@ -125,7 +113,6 @@ mod tests {
         );
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn unaligned_writer_rejects() {
         let mut writer = BitWriter::new();

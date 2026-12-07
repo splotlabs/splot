@@ -164,7 +164,6 @@ fn all_atlas_modes_reach_decoded_pictures() {
 fn external_atlas_supports_random_access_and_flush() {
     use splot_core::span::ByteOffset;
     use splot_decode::ExternalAtlases;
-
     let side8 = include_bytes!(
         "../../../../tests/conformance/vectors/needs-external-hls/syn-atlas-local-8bit.annexb"
     );
@@ -333,7 +332,6 @@ const LOCAL_ATLAS_8: &[u8] = include_bytes!(
 )]
 fn local_atlas_lcr_without_global_parent() -> (LcrId, Vec<u8>) {
     use splot_core::headers::layer_config_record::LayerConfigurationRecord;
-
     let obu = parse_annex_b_obus(COLLISION_8)
         .unwrap()
         .into_iter()
@@ -422,7 +420,6 @@ fn local_atlas_precedes_the_first_decodable_frame_of_its_stream() {
             Decoder::new_with_external_atlases(DecoderSettings::default(), external.clone())
                 .unwrap();
         let pictures = stream_pictures(&mut decoder, &bytes).unwrap();
-        // AVM emits donor pictures 5, 7, 8, 9, 10 and 11 after access, plus 0–3 before transition.
         let native = if retire_at_unaligned_rap {
             "0b301c2b9c4a946cd3d2516c703433b07d33da0d51345d4f0fa1306935fc990d"
         } else {
@@ -614,7 +611,6 @@ fn sequence_header_binds_its_lcr_before_a_later_local_record() {
 #[test]
 fn local_record_with_id_zero_fails_at_its_obu() {
     use splot_core::headers::layer_config_record::LayerConfigurationRecord;
-
     let mut bytes = Vec::new();
     let mut invalid_offset = None;
     for obu in parse_annex_b_obus(COLLISION_8).unwrap() {
@@ -662,7 +658,6 @@ fn local_record_with_id_zero_fails_at_its_obu() {
 #[test]
 fn derived_sef_selects_the_atlas_segment_of_the_reference_layer() {
     use splot_core::headers::layer_config_record::LayerConfigurationRecord;
-
     let fixture = include_bytes!(
         "../../../../tests/conformance/vectors/valid/syn-mlayer2-derived-sef-8bit.obu"
     );
@@ -693,7 +688,6 @@ fn derived_sef_selects_the_atlas_segment_of_the_reference_layer() {
     global.payloads.truncate(1);
     let payload = &mut global.payloads[0];
     payload.xlayer_id = 0;
-    // The second embedded-layer entry occupies six bytes (§ 5.8.8).
     payload.data_size += 6;
     let embedded = payload.xlayer_info.embedded_layer_info.as_mut().unwrap();
     embedded.mlayer_map = 3;
@@ -703,7 +697,6 @@ fn derived_sef_selects_the_atlas_segment_of_the_reference_layer() {
     enhancement.atlas_segment_id = Some(77);
     enhancement.dependent_layer_map = Some(1);
     embedded.layers.push(enhancement);
-
     let mut prefix = Vec::new();
     write_parsed(
         &mut prefix,

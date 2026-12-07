@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Stateless conformance checks over individual OBUs and single-pass OBU payload
-//! parsing shared with [`crate::context`].
+//! Stateless conformance checks over individual OBUs and single-pass OBU payload parsing shared with [`crate::context`].
 
 mod hls;
 mod metadata;
@@ -39,17 +38,14 @@ use splot_core::obu::{finish_obu_payload, parse_trailing_bits};
 use splot_core::tile::TileParams;
 use splot_core::types::ObuType;
 
-use crate::diagnostic::{Diagnostic, Severity, ValidationReport};
+use crate::diagnostic::ValidationReport;
 
-/// Parsed `sequence_header_obu()` payload, its copied tile params, and its § 5.2.1 tail.
 pub(crate) struct ParsedSequenceHeader {
     pub(crate) header: Option<Box<SequenceHeader>>,
     pub(crate) tile_params: Option<TileParams>,
     pub(crate) tail: Option<Result<(), Error>>,
 }
 
-/// Parsed non-frame OBU payload plus its § 5.2.1 payload-tail result, computed once
-/// per OBU and shared between stateful context observation and stateless syntax checks.
 pub(crate) enum ParsedObuPayload {
     SequenceHeader(Result<ParsedSequenceHeader, Error>),
     Msdo(Result<(MultistreamDecoderOperation, Result<(), Error>), Error>),
@@ -68,97 +64,63 @@ pub(crate) enum ParsedObuPayload {
 }
 
 impl ParsedObuPayload {
-    /// Parses the payload and § 5.2.1 tail for non-frame OBUs once.
     pub(crate) fn parse(obu: &ObuEnvelope<'_>) -> Self {
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
+        let mut r = BitReader::new(obu.payload, obu.payload_offset());
         let xlayer = obu.header.extended_layer_id;
         let extensible = obu.header.obu_type.is_extensible_obu();
+        let finish = |r: &mut BitReader<'_>| finish_obu_payload(r, obu.payload, extensible);
         match obu.header.obu_type {
             ObuType::SequenceHeader => {
-                Self::SequenceHeader(parse_sequence_header(&mut reader).map(|header| {
-                    let tile_params = header.tile.as_ref().and_then(|tile| tile.params);
-                    let tail = header
-                        .is_fully_parsed()
-                        .then(|| finish_obu_payload(&mut reader, obu.payload, extensible));
+                Self::SequenceHeader(parse_sequence_header(&mut r).map(|h| {
+                    let tile_params = h.tile.as_ref().and_then(|t| t.params);
+                    let tail = h.is_fully_parsed().then(|| finish(&mut r));
                     ParsedSequenceHeader {
-                        header: Some(Box::new(header)),
+                        header: Some(Box::new(h)),
                         tile_params,
                         tail,
                     }
                 }))
             }
-            ObuType::Msdo => Self::Msdo(parse_msdo(&mut reader).map(|msdo| {
-                let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
-                (msdo, tail)
-            })),
-            ObuType::MultiFrameHeader => {
-                Self::MultiFrameHeader(parse_multi_frame_header(&mut reader).map(|mfh| {
-                    let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
-                    (Box::new(mfh), tail)
-                }))
-            }
+            ObuType::Msdo => Self::Msdo(parse_msdo(&mut r).map(|v| (v, finish(&mut r)))),
+            ObuType::MultiFrameHeader => Self::MultiFrameHeader(
+                parse_multi_frame_header(&mut r).map(|v| (Box::new(v), finish(&mut r))),
+            ),
             ObuType::LayerConfigurationRecord => Self::LayerConfigurationRecord(
-                parse_layer_config_record(&mut reader, xlayer).map(|record| {
-                    let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
-                    (Box::new(record), tail)
-                }),
+                parse_layer_config_record(&mut r, xlayer).map(|v| (Box::new(v), finish(&mut r))),
             ),
             ObuType::AtlasSegment => Self::AtlasSegment(
-                parse_scoped_atlas_segment(&mut reader, xlayer).map(|atlas| {
-                    let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
-                    (Box::new(atlas), tail)
-                }),
+                parse_scoped_atlas_segment(&mut r, xlayer).map(|v| (Box::new(v), finish(&mut r))),
             ),
-            ObuType::OperatingPointSet => {
-                Self::OperatingPointSet(parse_operating_point_set(&mut reader, xlayer).map(|ops| {
-                    let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
-                    (Box::new(ops), tail)
-                }))
+            ObuType::OperatingPointSet => Self::OperatingPointSet(
+                parse_operating_point_set(&mut r, xlayer).map(|v| (Box::new(v), finish(&mut r))),
+            ),
+            ObuType::BufferRemovalTiming => Self::BufferRemovalTiming(
+                parse_buffer_removal_timing(&mut r).map(|v| (v, finish(&mut r))),
+            ),
+            ObuType::QuantizationMatrix => Self::QuantizationMatrix(
+                parse_quantizer_matrix(&mut r).map(|v| (Box::new(v), finish(&mut r))),
+            ),
+            ObuType::FilmGrain => {
+                Self::FilmGrain(parse_film_grain(&mut r).map(|v| (Box::new(v), finish(&mut r))))
             }
-            ObuType::BufferRemovalTiming => {
-                Self::BufferRemovalTiming(parse_buffer_removal_timing(&mut reader).map(|brt| {
-                    let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
-                    (brt, tail)
-                }))
-            }
-            ObuType::QuantizationMatrix => {
-                Self::QuantizationMatrix(parse_quantizer_matrix(&mut reader).map(|qm| {
-                    let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
-                    (Box::new(qm), tail)
-                }))
-            }
-            ObuType::FilmGrain => Self::FilmGrain(parse_film_grain(&mut reader).map(|fg| {
-                let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
-                (Box::new(fg), tail)
-            })),
-            ObuType::ContentInterpretation => {
-                Self::ContentInterpretation(parse_content_interpretation(&mut reader).map(|ci| {
-                    let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
-                    (ci, tail)
-                }))
-            }
+            ObuType::ContentInterpretation => Self::ContentInterpretation(
+                parse_content_interpretation(&mut r).map(|v| (v, finish(&mut r))),
+            ),
             ObuType::Padding => {
                 Self::Padding(parse_padding_obu(obu.payload, obu.payload_offset()).map(|_| ()))
             }
             ObuType::MetadataShort => Self::MetadataShort(
-                parse_metadata_short(&mut reader, obu.payload.len()).map(|metadata| {
-                    let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
-                    (Box::new(metadata), tail)
-                }),
+                parse_metadata_short(&mut r, obu.payload.len())
+                    .map(|v| (Box::new(v), finish(&mut r))),
             ),
-            ObuType::MetadataGroup => {
-                Self::MetadataGroup(parse_metadata_group(&mut reader, xlayer).map(|group| {
-                    let tail = finish_obu_payload(&mut reader, obu.payload, extensible);
-                    (Box::new(group), tail)
-                }))
-            }
+            ObuType::MetadataGroup => Self::MetadataGroup(
+                parse_metadata_group(&mut r, xlayer).map(|v| (Box::new(v), finish(&mut r))),
+            ),
             _ => Self::Other,
         }
     }
 }
 
-/// Runs all stateless per-OBU conformance checks in canonical order using the
-/// already-parsed payload.
 pub(crate) fn run_obu_checks(
     obu: &ObuEnvelope<'_>,
     parsed: &ParsedObuPayload,
@@ -166,31 +128,24 @@ pub(crate) fn run_obu_checks(
 ) {
     let header = &obu.header;
     if header.obu_type.is_reserved() {
-        report.push(
-            Diagnostic::new(
-                Severity::Info,
-                "obu-header/reserved-obu-type",
-                format!(
-                    "reserved obu_type {} is ignored by conformant decoders",
-                    header.obu_type.raw()
-                ),
-            )
-            .with_spec_section("6.2.2")
-            .with_byte_offset(obu.offset),
+        report.info(
+            "obu-header/reserved-obu-type",
+            "6.2.2",
+            obu.offset,
+            format!(
+                "reserved obu_type {} is ignored by conformant decoders",
+                header.obu_type.raw()
+            ),
         );
         if !obu.payload.is_empty() && obu.payload.iter().all(|&byte| byte == 0) {
-            report.push(
-                Diagnostic::error(
-                    "obu-reserved/all-zero-payload",
-                    "reserved OBU payload is entirely zero; AV2 § 5.3 requires at least one \
-                     non-zero payload byte (including the trailing bit)",
-                )
-                .with_spec_section("5.3")
-                .with_byte_offset(obu.offset),
+            report.err(
+                "obu-reserved/all-zero-payload",
+                "5.3",
+                obu.offset,
+                "reserved OBU payload is entirely zero; AV2 § 5.3 requires at least one non-zero payload byte (including the trailing bit)",
             );
         }
     }
-
     if header.obu_type == ObuType::TemporalDelimiter && !obu.payload.is_empty() {
         let mut reader = BitReader::new(obu.payload, obu.payload_offset());
         let nb_bits = (obu.payload.len() as u64).saturating_mul(8);
@@ -200,7 +155,6 @@ pub(crate) fn run_obu_checks(
             report.push(diagnostic);
         }
     }
-
     match parsed {
         ParsedObuPayload::SequenceHeader(result) => {
             sequence::check_sequence_header(obu, result, report);
@@ -244,11 +198,9 @@ pub(crate) fn run_obu_checks(
             metadata::check_metadata_group(obu, result, report);
         }
     }
-
     check_obu_header_layers(obu, report);
 }
 
-/// Emits a § 5.2.1 payload-tail diagnostic when `tail` is an error.
 pub(super) fn emit_tail_error(tail: &Result<(), Error>, report: &mut ValidationReport) {
     if let Err(error) = tail
         && let Some(diagnostic) = syntax_error_diagnostic(error)
@@ -257,8 +209,6 @@ pub(super) fn emit_tail_error(tail: &Result<(), Error>, report: &mut ValidationR
     }
 }
 
-/// Emits either the payload-tail error or a parse error for OBUs with no extra stateless
-/// payload checks.
 fn emit_parsed_tail_or_error(
     result: Result<&Result<(), Error>, &Error>,
     spec_section: &'static str,
@@ -273,81 +223,50 @@ fn emit_parsed_tail_or_error(
     }
 }
 
-/// Runs the five § 6.2.2 OBU-header layer-id checks in canonical order.
 fn check_obu_header_layers(obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
-    let header = &obu.header;
-    let is_global = header.extended_layer_id.is_global();
-    let mlayer = header.embedded_layer_id.get();
-    let tlayer = header.temporal_layer_id.get();
-
-    if header.obu_type.requires_global_xlayer() && !is_global {
-        report.push(
-            Diagnostic::error(
-                "obu-header/global-xlayer-required",
-                format!(
-                    "{} requires obu_xlayer_id == GLOBAL_XLAYER_ID (31), found {}",
-                    header.obu_type.spec_name(),
-                    header.extended_layer_id.get()
-                ),
-            )
-            .with_spec_section("6.2.2")
-            .with_byte_offset(obu.offset),
+    let h = &obu.header;
+    let is_global = h.extended_layer_id.is_global();
+    let (m, t, name) = (
+        h.embedded_layer_id.get(),
+        h.temporal_layer_id.get(),
+        h.obu_type.spec_name(),
+    );
+    let mut err = |id, msg: String| report.err(id, "6.2.2", obu.offset, msg);
+    if h.obu_type.requires_global_xlayer() && !is_global {
+        err(
+            "obu-header/global-xlayer-required",
+            format!(
+                "{name} requires obu_xlayer_id == GLOBAL_XLAYER_ID (31), found {}",
+                h.extended_layer_id.get()
+            ),
         );
     }
-
-    if is_global && (mlayer != 0 || tlayer != 0) {
-        report.push(
-            Diagnostic::error(
-                "obu-header/global-xlayer-requires-base-layers",
-                format!(
-                    "obu_xlayer_id == GLOBAL_XLAYER_ID requires obu_mlayer_id and obu_tlayer_id == 0 \
-                     (found mlayer={mlayer}, tlayer={tlayer})"
-                ),
-            )
-            .with_spec_section("6.2.2")
-            .with_byte_offset(obu.offset),
+    if is_global && (m != 0 || t != 0) {
+        err(
+            "obu-header/global-xlayer-requires-base-layers",
+            format!(
+                "obu_xlayer_id == GLOBAL_XLAYER_ID requires obu_mlayer_id and obu_tlayer_id == 0 (found mlayer={m}, tlayer={t})"
+            ),
         );
     }
-
-    if is_global && !header.obu_type.permits_global_xlayer() {
-        report.push(
-            Diagnostic::error(
-                "obu-header/global-xlayer-allowed-types",
-                format!(
-                    "{} is not permitted to use obu_xlayer_id == GLOBAL_XLAYER_ID",
-                    header.obu_type.spec_name()
-                ),
-            )
-            .with_spec_section("6.2.2")
-            .with_byte_offset(obu.offset),
+    if is_global && !h.obu_type.permits_global_xlayer() {
+        err(
+            "obu-header/global-xlayer-allowed-types",
+            format!("{name} is not permitted to use obu_xlayer_id == GLOBAL_XLAYER_ID"),
         );
     }
-
-    if header.obu_type.requires_base_temporal_and_embedded_layer() && (tlayer != 0 || mlayer != 0) {
-        report.push(
-            Diagnostic::error(
-                "obu-header/base-layer-only-types",
-                format!(
-                    "{} requires obu_tlayer_id and obu_mlayer_id == 0 (found tlayer={tlayer}, mlayer={mlayer})",
-                    header.obu_type.spec_name(),
-                ),
-            )
-            .with_spec_section("6.2.2")
-            .with_byte_offset(obu.offset),
+    if h.obu_type.requires_base_temporal_and_embedded_layer() && (t != 0 || m != 0) {
+        err(
+            "obu-header/base-layer-only-types",
+            format!(
+                "{name} requires obu_tlayer_id and obu_mlayer_id == 0 (found tlayer={t}, mlayer={m})"
+            ),
         );
     }
-
-    if header.obu_type.requires_base_temporal_layer() && tlayer != 0 {
-        report.push(
-            Diagnostic::error(
-                "obu-header/temporal-layer-zero-only-types",
-                format!(
-                    "{} requires obu_tlayer_id == 0 (found {tlayer})",
-                    header.obu_type.spec_name(),
-                ),
-            )
-            .with_spec_section("6.2.2")
-            .with_byte_offset(obu.offset),
+    if h.obu_type.requires_base_temporal_layer() && t != 0 {
+        err(
+            "obu-header/temporal-layer-zero-only-types",
+            format!("{name} requires obu_tlayer_id == 0 (found {t})"),
         );
     }
 }

@@ -10,8 +10,8 @@ use splot_core::bitio::BitReader;
 
 use splot_core::headers::film_grain::{FilmGrainModel, MAX_FILM_GRAIN, parse_film_grain};
 use splot_core::headers::frame::{
-    CoreSeqQuantView, FilmGrainConfig, FrameHeaderCore, FrameHeaderParseInput,
-    FrameHeaderParseStatus, FrameReferenceStateView, FrameType, parse_frame_header_core,
+    FilmGrainConfig, FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType,
+    ReferenceHeaderState, parse_frame_header_core,
 };
 use splot_core::headers::sequence::{
     ChromaFormatIdc, CroppingWindow, ProfileIdc, SequenceHeader, parse_sequence_header,
@@ -60,14 +60,13 @@ pub fn deblock_quant_deltas(
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,
 ) -> deblock::DeblockQuantDeltas {
-    let (Some(tq), Some(quant)) = (
-        sequence.transform_quant_entropy.as_ref(),
-        core.quantization_params,
-    ) else {
+    let Some(quant) = core.quantization_params else {
         return deblock::DeblockQuantDeltas::ZERO;
     };
-    let seq_quant = CoreSeqQuantView::from_sequence_configs(&sequence.general, tq);
-    deblock::DeblockQuantDeltas::from_frame_quant(quant, seq_quant.base_uv_ac_delta_q)
+    if sequence.transform_quant_entropy.is_none() {
+        return deblock::DeblockQuantDeltas::ZERO;
+    }
+    deblock::DeblockQuantDeltas::from_frame_quant(quant, sequence.base_uv_ac_delta_q())
 }
 
 #[doc(hidden)]
@@ -77,8 +76,7 @@ pub struct PipelineFrame {
     pub(crate) output_effects: super::output_effects::FrameOutputEffects,
     pub(crate) frame_cdfs: inter::FrameCdfHandle,
     pub(crate) motion_field: inter::MotionFieldHandle,
-    /// The frame's header: CCSO reads it, and a picture takes its frame type
-    /// from it. Every decoded frame has one.
+    /// The frame's header: CCSO reads it, and a picture takes its frame type from it.
     pub(crate) ccso_header: Option<std::sync::Arc<FrameHeaderCore>>,
     pub(crate) ccso_grid: inter::CcsoGridHandle,
     pub(crate) segment_ids: inter::SegmentIdMapHandle,
@@ -105,7 +103,6 @@ impl PipelineFrameRate {
         numerator: 1,
         denominator: 1,
     };
-
     pub(crate) const fn from_ivf_header(header: IvfHeader) -> Self {
         Self {
             numerator: header.timebase_denominator,
@@ -135,7 +132,6 @@ impl PipelineFrame {
             .as_ref()
             .filter(|_| !options.skip_film_grain())
     }
-
     pub(crate) fn validate_output_effects(&self) -> Result<()> {
         self.output_effects.validate_for_output()
     }
@@ -213,7 +209,6 @@ impl FilmGrainSlots {
         }
         Ok(())
     }
-
     pub(super) fn update_from_obu(
         &mut self,
         envelope: ObuEnvelope<'_>,
@@ -274,7 +269,6 @@ impl FilmGrainSlots {
         }
         Ok(())
     }
-
     pub(super) fn active_for_core(
         &self,
         envelope: ObuEnvelope<'_>,
@@ -432,14 +426,12 @@ fn derive_visible_luma_rect_from_offsets(
     let frame_height = u64::from(frame_height);
     let max_frame_width = u64::from(max_frame_width);
     let max_frame_height = u64::from(max_frame_height);
-
     let left = u64::from(crop.left) * frame_width / max_frame_width;
     let right = frame_width - u64::from(crop.right) * frame_width / max_frame_width;
     let top = u64::from(crop.top) * frame_height / max_frame_height;
     let bottom = frame_height - u64::from(crop.bottom) * frame_height / max_frame_height;
     let width = positive_crop_extent(right, left, "visible width")?;
     let height = positive_crop_extent(bottom, top, "visible height")?;
-
     PlaneRect::new(crop_usize(left)?, crop_usize(top)?, width, height)
 }
 
@@ -526,13 +518,7 @@ pub(crate) fn parse_frame_core_with_mfh(
     sequence: &SequenceHeader,
     mfh_record: Option<&MultiFrameHeaderRecord>,
 ) -> Result<FrameHeaderCore> {
-    parse_frame_core_with_reference(
-        envelope,
-        sequence,
-        mfh_record,
-        true,
-        &FrameReferenceStateView::unknown(),
-    )
+    parse_frame_core_with_reference(envelope, sequence, mfh_record, true, None)
 }
 
 pub(crate) fn parse_frame_core_with_reference(
@@ -540,7 +526,7 @@ pub(crate) fn parse_frame_core_with_reference(
     sequence: &SequenceHeader,
     mfh_record: Option<&MultiFrameHeaderRecord>,
     first_picture_in_tu: bool,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
 ) -> Result<FrameHeaderCore> {
     if envelope.header.embedded_layer_id > sequence.general.max_mlayer_id {
         return Err(DecodeError::MalformedSource {
@@ -592,7 +578,7 @@ pub(crate) fn parse_frame_core_with_reference(
         first_picture_in_tu,
         active_sequence: Some(sequence),
         mfh_record,
-        reference_state: *reference_state,
+        reference_state,
     };
     parse_frame_header_core(&mut reader, &input).map_err(|_| {
         unsupported_at(
@@ -603,8 +589,7 @@ pub(crate) fn parse_frame_core_with_reference(
     })
 }
 
-/// AV2 § 5.18.2 `keyFrame` (from the OBU type, not `FrameType`) or `FrameType == SWITCH_FRAME`;
-/// consumed by the § 7.23 `RefValid` update (mirror `07-decoding-process.md` line 14100).
+/// AV2 § 5.18.2 `keyFrame` (from the OBU type, not `FrameType`) or `FrameType == SWITCH_FRAME`; consumed by the § 7.23 `RefValid` update (mirror `07-decoding-process.md` line 14100).
 #[doc(hidden)]
 pub fn is_key_or_switch(core: &FrameHeaderCore) -> bool {
     core.is_key_frame || core.frame_type == Some(FrameType::Switch)
@@ -638,7 +623,7 @@ pub fn frame_ref_update_from_core(
             "multi-frame decode requires a parsed base_q_idx for the §7.23 update",
         )
     })?;
-    let is_inter = core.frame_type == Some(FrameType::Inter);
+    let frame_type = core.frame_type.unwrap_or(FrameType::Key);
     let order_hint = core.display_order_hint().ok_or_else(|| {
         unsupported_at(
             "missing_order_hint_for_ref_update",
@@ -670,24 +655,24 @@ pub fn frame_ref_update_from_core(
     }
     Ok(reference_buffer::FrameRefUpdate {
         refresh_frame_flags,
-        order_hint,
-        order_hint_lsb,
-        implicit_output_frame: core.implicit_output_frame == Some(true),
-        immediate_output_frame: core.immediate_output_frame == Some(true),
-        width: frame_size.width,
-        height: frame_size.height,
-        base_q_idx: quantization.base_q_idx,
-        delta_q_u_ac: quantization.delta_q_u_ac,
-        delta_q_v_ac: quantization.delta_q_v_ac,
-        is_inter,
-        is_intra_frame: matches!(core.frame_type, Some(FrameType::Key | FrameType::IntraOnly)),
-        num_total_refs,
-        saved_order_hints,
-        saved_gm_params,
-        long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
-        embedded_layer_id,
-        temporal_layer_id,
-        lr_frame_filter_class_counts,
+        facts: splot_core::headers::frame::RefSlotFacts {
+            order_hint,
+            order_hint_lsb,
+            width: frame_size.width,
+            height: frame_size.height,
+            base_q_idx: quantization.base_q_idx,
+            delta_q_u_ac: quantization.delta_q_u_ac,
+            delta_q_v_ac: quantization.delta_q_v_ac,
+            implicit_output_frame: core.implicit_output_frame == Some(true),
+            immediate_output_frame: core.immediate_output_frame == Some(true),
+            frame_type,
+            long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
+            lr_frame_filter_class_counts,
+            mlayer_id: embedded_layer_id.get(),
+            tlayer_id: temporal_layer_id.get(),
+            num_total_refs,
+        },
+        saved_gm: (saved_order_hints, saved_gm_params),
         lr_banks,
     })
 }
@@ -712,24 +697,20 @@ mod sequence_profile_tests {
     use super::*;
     use crate::DecodeSourceIssueKind;
     use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
-
     const INTRA_FIXTURE: &[u8] =
         include_bytes!("../../../../tests/conformance/vectors/valid/syn-intra-64x64-10bit.ivf");
     const PROFILE31_FIXTURE: &[u8] = include_bytes!(
         "../../../../tests/conformance/vectors/valid/syn-profile31-mono-intra-16x16.ivf"
     );
-
     const ALL_CHROMA: [ChromaFormatIdc; 4] = [
         ChromaFormatIdc::Monochrome,
         ChromaFormatIdc::Yuv420,
         ChromaFormatIdc::Yuv422,
         ChromaFormatIdc::Yuv444,
     ];
-
     fn sequence() -> SequenceHeader {
         crate::prediction::inter::test_support::fixture_sequence_and_key_core(INTRA_FIXTURE).0
     }
-
     #[test]
     fn oracle_fixture_carries_configurable_monochrome_profile() {
         let sequence = crate::prediction::inter::test_support::fixture_sequence_and_key_core(
@@ -743,7 +724,6 @@ mod sequence_profile_tests {
         );
         validate_sequence(&sequence, ByteOffset::new(47)).unwrap();
     }
-
     #[test]
     fn configurable_profile_accepts_every_table_a1_chroma_format() {
         for chroma in ALL_CHROMA {
@@ -753,7 +733,6 @@ mod sequence_profile_tests {
             validate_sequence(&sequence, ByteOffset::new(47)).unwrap();
         }
     }
-
     #[test]
     fn fixed_profiles_match_table_a1_chroma_sets() {
         for profile_idc in 0_u8..=4 {
@@ -786,7 +765,6 @@ mod sequence_profile_tests {
             }
         }
     }
-
     #[test]
     fn reserved_profiles_are_malformed_for_every_chroma_format() {
         for profile_idc in 5_u8..=30 {
@@ -796,7 +774,6 @@ mod sequence_profile_tests {
                 assert_eq!(error, SequenceProfileError::Reserved { profile_idc });
             }
         }
-
         let mut sequence = sequence();
         sequence.general.seq_profile_idc = ProfileIdc::from_bits(5);
         let error = validate_sequence(&sequence, ByteOffset::new(47)).unwrap_err();
@@ -809,13 +786,11 @@ mod sequence_profile_tests {
                     && issue.message().contains("seq_profile_idc 5 is reserved")
         ));
     }
-
     #[test]
     fn fixed_profile_chroma_mismatch_is_malformed() {
         let mut sequence = sequence();
         sequence.general.seq_profile_idc = ProfileIdc::Main420Ip0;
         sequence.general.chroma_format_idc = ChromaFormatIdc::Yuv444;
-
         let error = validate_sequence(&sequence, ByteOffset::new(47)).unwrap_err();
         assert!(matches!(
             error,
@@ -826,7 +801,6 @@ mod sequence_profile_tests {
                     && issue.message().contains("chroma_format_idc 2")
         ));
     }
-
     #[test]
     fn truncated_sequence_header_is_a_typed_parse_error() {
         let ParsedBitstream::Ivf(parsed) = parse_bitstream_partial(INTRA_FIXTURE) else {
@@ -843,7 +817,6 @@ mod sequence_profile_tests {
             payload: &envelope.payload[..1],
             ..envelope
         };
-
         let error = parse_sequence(truncated).unwrap_err();
         assert!(matches!(
             error,
@@ -858,7 +831,6 @@ mod sequence_profile_tests {
 #[cfg(test)]
 mod crop_tests {
     use super::*;
-
     #[test]
     fn crop_window_derives_visible_rect_at_sequence_maximum() -> splot_recon::Result<()> {
         let rect = derive_visible_luma_rect_from_offsets(
@@ -873,11 +845,9 @@ mod crop_tests {
             64,
             64,
         )?;
-
         assert_eq!(rect, PlaneRect::new(2, 6, 58, 50)?);
         Ok(())
     }
-
     #[test]
     fn crop_window_scales_offsets_for_smaller_frames() -> splot_recon::Result<()> {
         let rect = derive_visible_luma_rect_from_offsets(
@@ -892,11 +862,9 @@ mod crop_tests {
             64,
             64,
         )?;
-
         assert_eq!(rect, PlaneRect::new(1, 3, 61, 57)?);
         Ok(())
     }
-
     #[test]
     fn crop_window_rejects_nonpositive_visible_extent() {
         let error = derive_visible_luma_rect_from_offsets(
@@ -911,7 +879,6 @@ mod crop_tests {
             4,
             4,
         );
-
         assert!(matches!(
             error,
             Err(ReconError::ZeroDimension {
@@ -924,10 +891,8 @@ mod crop_tests {
 #[cfg(test)]
 mod completeness_tests {
     use super::*;
-
     const INTRA_FIXTURE: &[u8] =
         include_bytes!("../../../../tests/conformance/vectors/valid/syn-intra-64x64-10bit.ivf");
-
     #[test]
     fn incomplete_header_keeps_generic_runtime_frontier() {
         let (_, mut core) =
@@ -935,7 +900,6 @@ mod completeness_tests {
         core.status = FrameHeaderParseStatus::UnsupportedUntilFeature {
             feature_id: "AV2-5.18-FRAME-HEADER",
         };
-
         let result = ensure_intra_header_complete(&core, ByteOffset::new(74));
         assert!(matches!(
             &result,
@@ -958,7 +922,6 @@ mod film_grain_layer_tests {
     use splot_core::bitio::BitReader;
     use splot_core::headers::sequence::parse_sequence_header;
     use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
-
     #[test]
     fn active_film_grain_slot_rejects_disallowed_temporal_layer_dependency() {
         const FGM_FIXTURE: &[u8] = include_bytes!(
@@ -967,7 +930,6 @@ mod film_grain_layer_tests {
         const SPARSE_OBU: &[u8] = include_bytes!(
             "../../../../tests/conformance/vectors/valid/syn-tlayer4-sparse-dependencies.obu"
         );
-
         let (mut sequence, core) = fixture_sequence_and_key_core(FGM_FIXTURE);
         let sparse_obus = parse_annex_b_obus(SPARSE_OBU).unwrap();
         let sparse_seq_obu = sparse_obus
@@ -981,7 +943,6 @@ mod film_grain_layer_tests {
         .unwrap();
         sequence.general.max_tlayer_id = sparse_seq.general.max_tlayer_id;
         sequence.general.tlayer_dependency_map = sparse_seq.general.tlayer_dependency_map;
-
         let ParsedBitstream::Ivf(parsed) = parse_bitstream_partial(FGM_FIXTURE) else {
             panic!("fixture is IVF");
         };
@@ -999,11 +960,9 @@ mod film_grain_layer_tests {
             .find(|obu| obu.header.obu_type == ObuType::ClosedLoopKey)
             .copied()
             .expect("fixture carries key frame OBU");
-
         fgm_envelope.header.temporal_layer_id = TemporalLayerId::from_bits(1);
         let mut slots = FilmGrainSlots::new();
         slots.update_from_obus(&[fgm_envelope], &sequence).unwrap();
-
         frame_envelope.header.temporal_layer_id = TemporalLayerId::from_bits(1);
         assert!(
             slots
@@ -1011,7 +970,6 @@ mod film_grain_layer_tests {
                 .unwrap()
                 .is_some()
         );
-
         frame_envelope.header.temporal_layer_id = TemporalLayerId::from_bits(2);
         let result = slots.active_for_core(frame_envelope, &core, &sequence, frame_envelope.offset);
         assert!(matches!(
@@ -1022,7 +980,6 @@ mod film_grain_layer_tests {
                     && issue.message().contains("violates active layer dependency maps")
         ));
     }
-
     #[test]
     fn film_grain_slots_enforce_max_mlayer_id_and_mlayer_dependency_map() {
         const FGM_FIXTURE: &[u8] = include_bytes!(
@@ -1039,7 +996,6 @@ mod film_grain_layer_tests {
                 sequence.general.max_tlayer_id,
                 EmbeddedLayerId::from_bits(1),
             );
-
         let ParsedBitstream::Ivf(parsed) = parse_bitstream_partial(FGM_FIXTURE) else {
             panic!("fixture is IVF");
         };
@@ -1057,7 +1013,6 @@ mod film_grain_layer_tests {
             .find(|obu| obu.header.obu_type == ObuType::ClosedLoopKey)
             .copied()
             .expect("fixture carries key frame OBU");
-
         fgm_envelope.header.embedded_layer_id = EmbeddedLayerId::from_bits(2);
         let mut bad_slots = FilmGrainSlots::new();
         assert!(matches!(
@@ -1067,11 +1022,9 @@ mod film_grain_layer_tests {
                     && issue.spec_section() == Some("6.2.2")
                     && issue.message().contains("exceeds max_mlayer_id")
         ));
-
         fgm_envelope.header.embedded_layer_id = EmbeddedLayerId::from_bits(1);
         let mut slots = FilmGrainSlots::new();
         slots.update_from_obus(&[fgm_envelope], &sequence).unwrap();
-
         frame_envelope.header.embedded_layer_id = EmbeddedLayerId::from_bits(1);
         assert!(
             slots
@@ -1079,7 +1032,6 @@ mod film_grain_layer_tests {
                 .unwrap()
                 .is_some()
         );
-
         frame_envelope.header.embedded_layer_id = EmbeddedLayerId::BASE;
         let result = slots.active_for_core(frame_envelope, &core, &sequence, frame_envelope.offset);
         assert!(matches!(

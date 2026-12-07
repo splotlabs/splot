@@ -54,7 +54,6 @@ fn main() {
     if expected_backend == "sse2" {
         assert!(!std::arch::is_x86_feature_detected!("sse3"));
     }
-
     if let Ok(narrow) = resolve_backend(SimdPolicy::Avx2) {
         let backend = narrow.backend();
         assert_eq!(backend.kind(), SelectedBackend::Avx2);
@@ -68,7 +67,6 @@ fn main() {
     if expected_backend == "sse2" {
         assert_unsupported(settings, SimdPolicy::Avx2);
     }
-
     let input = std::fs::read(filename).unwrap();
     let mut reader = TemporalUnitReader::new(input.as_slice());
     let mut output = std::io::BufWriter::new(std::io::stdout().lock());

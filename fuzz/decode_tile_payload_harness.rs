@@ -3,9 +3,7 @@
 
 //! Fuzzing-only harnesses for crate-private decoder frontiers.
 //!
-//! This module is compiled only with the `fuzzing` feature. It exposes compact
-//! primitive outcome data for the external `fuzz/` crate without making
-//! crate-private tile-payload implementation types part of the production API.
+//! This module is compiled only with the `fuzzing` feature. It exposes compact primitive outcome data for the external `fuzz/` crate without making crate-private tile-payload implementation types part of the production API.
 //!
 //! Feature tracking: `CONF-TILE-PAYLOAD-DECODE-FUZZ`.
 
@@ -57,7 +55,6 @@ pub fn run_tile_payload_decode_fuzz_case(data: &[u8]) -> TilePayloadFuzzOutcome 
     else {
         return typed_error();
     };
-
     let payload_storage;
     let payload = if flags & GOOD_PAYLOAD_FLAG == 0 {
         let len = usize::from(payload_len_seed)
@@ -68,7 +65,6 @@ pub fn run_tile_payload_decode_fuzz_case(data: &[u8]) -> TilePayloadFuzzOutcome 
         payload_storage = mutated_good_tile_payload(detail_seed, rest);
         payload_storage.as_slice()
     };
-
     let limits = fuzz_limits(limit_seed);
     let tile_size_bytes = 1 + u32::from((flags >> 5) & 0b0000_0011);
     let mode = (flags >> 3) & 0b0000_0011;
@@ -89,7 +85,6 @@ pub fn run_tile_payload_decode_fuzz_case(data: &[u8]) -> TilePayloadFuzzOutcome 
     let grid = TileGridFacts::new(1, 1, &MI_COL_STARTS, &MI_ROW_STARTS);
     let input =
         TilePayloadBoundaryInput::new(payload, ByteOffset::new(128), &framing, grid, frame, limits);
-
     let plan = match plan_tile_payload_boundary(&input) {
         Ok(plan) => plan,
         Err(error) => {
@@ -126,7 +121,6 @@ fn fuzz_limits(seed: u8) -> DecodeLimits {
     let tile_payload_bytes = 1 + u64::from(seed & 0b0111_1111);
     let tile_count = 1 + u64::from((seed >> 6) & 0b0000_0011);
     let partition_steps = 1 + u64::from(seed & 0b0011_1111);
-
     DecodeLimits::DEFAULT
         .with_max_tile_payload_bytes(max(tile_payload_bytes))
         .with_max_tile_count(max(tile_count))

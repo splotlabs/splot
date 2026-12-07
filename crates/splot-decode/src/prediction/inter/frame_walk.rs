@@ -261,7 +261,7 @@ pub(super) fn derive_inter_walk_prologue<'payload>(
             crate::filters::gdf::GdfReferenceContext::from_reference_list(
                 core.display_order_hint().unwrap_or(0),
                 ref_frame_idx.as_slice(),
-                &reference.ref_order_hint,
+                &reference.header_state,
             )
         }),
         cfl_ds_filter_index: sequence

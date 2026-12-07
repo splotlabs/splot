@@ -32,8 +32,7 @@ pub(crate) fn run_git(root: &Path, args: &[&str]) -> Result<String> {
     String::from_utf8(output.stdout).with_context(|| format!("`{display}` emitted non-UTF-8"))
 }
 
-/// Lowercase hex SHA-256 of `bytes` (via the `sha2` crate), as used in the
-/// spec-mirror `CHECKSUMS` manifest.
+/// Lowercase hex SHA-256 of `bytes` (via the `sha2` crate), as used in the spec-mirror `CHECKSUMS` manifest.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(digest.len() * 2);
@@ -119,8 +118,7 @@ pub(crate) fn is_valid_feature_id(s: &str) -> bool {
     count >= 1
 }
 
-/// Splits `value` into whitespace- and delimiter-separated tokens, trimming
-/// trailing punctuation and dropping empties.
+/// Splits `value` into whitespace- and delimiter-separated tokens, trimming trailing punctuation and dropping empties.
 pub(crate) fn tokenized(value: &str) -> Vec<String> {
     value
         .split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | '<' | '>'))
@@ -130,8 +128,7 @@ pub(crate) fn tokenized(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// Returns `true` if `token` looks like a Windows drive-letter absolute path
-/// (for example `C:\` or `C:/`).
+/// Returns `true` if `token` looks like a Windows drive-letter absolute path (for example `C:\` or `C:/`).
 pub(crate) fn is_windows_absolute_path(token: &str) -> bool {
     let bytes = token.as_bytes();
     bytes.len() >= 3
@@ -140,8 +137,7 @@ pub(crate) fn is_windows_absolute_path(token: &str) -> bool {
         && matches!(bytes[2], b'\\' | b'/')
 }
 
-/// Creates a fresh, uniquely named scratch directory under the system temp
-/// directory for tests, removing any stale directory with the same name first.
+/// Creates a fresh, uniquely named scratch directory under the system temp directory for tests, removing any stale directory with the same name first.
 #[cfg(test)]
 pub(crate) fn temp_root(name: &str) -> anyhow::Result<std::path::PathBuf> {
     let nanos = std::time::SystemTime::now()

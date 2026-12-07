@@ -57,16 +57,28 @@ impl TestSlots {
         self.counters[slot] = counter;
     }
 
-    fn view(&self) -> FrameReferenceStateView<'_> {
-        FrameReferenceStateView::from_slots_with_base_q_idx(
-            &self.valid,
-            &self.hints,
-            &self.widths,
-            &self.heights,
-            &self.base_q,
-        )
-        .with_single_layer_order_hint_state(&self.hints, &self.hidden, &self.shown)
-        .with_primary_reference_state(&self.counters, &self.hidden)
+    fn view(&self) -> ReferenceHeaderState {
+        let mut state = ReferenceHeaderState::empty(8);
+        for i in 0..8 {
+            state.counters[i] = self.counters[i];
+            if self.valid[i] {
+                let mut facts = splot_core::headers::frame::RefSlotFacts::minimal(
+                    self.widths[i],
+                    self.heights[i],
+                    self.hints[i],
+                );
+                facts.base_q_idx = self.base_q[i];
+                facts.implicit_output_frame = self.hidden[i];
+                facts.immediate_output_frame = self.shown[i];
+                facts.frame_type = if self.hidden[i] {
+                    FrameType::Inter
+                } else {
+                    FrameType::Key
+                };
+                state.slots[i] = splot_core::headers::frame::RefSlotState::Valid(facts);
+            }
+        }
+        state
     }
 }
 
@@ -81,7 +93,7 @@ fn key_and_intra_only_headers_round_trip_frame_size_override() {
         },
     ))
     .unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let small = FrameSize::new(160, 120);
     let tx = KeyFrameTxParams {
         frame_size: Some(small),
@@ -174,7 +186,7 @@ fn key_and_intra_only_headers_round_trip_frame_size_override() {
 fn invalid_frame_size_overrides_are_rejected() {
     let seq =
         build_encoder_sequence_header(&seq_params(128, 96, EncoderToolFlags::default())).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     for bad in [
         FrameSize::new(0, 96),
         FrameSize::new(128, 0),
@@ -208,7 +220,7 @@ fn invalid_frame_size_overrides_are_rejected() {
         },
     ))
     .unwrap();
-    let still_view = CoreSeqView::from_sequence(&still).unwrap();
+    let still_view = still.clone();
     assert!(
         build_key_frame_header(
             &still_view,
@@ -236,7 +248,7 @@ fn inter_frame_size_with_refs_hits_ref0_ref1_and_falls_back_to_explicit() {
         },
     ))
     .unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let mut slots = TestSlots::new();
     slots.set(0, 0, 120, 120, 0);
     slots.set(1, 1, 112, 112, 1);
@@ -282,7 +294,8 @@ fn inter_frame_size_with_refs_hits_ref0_ref1_and_falls_back_to_explicit() {
         assert_eq!(hdr.core.consumed_bits, hdr.bits.num_frame_header_bits());
     }
     let nrefs = ranked.len() as u64;
-    let size_bits = u64::from(view.frame_width_bits + view.frame_height_bits);
+    let size_bits =
+        u64::from(view.general.frame_width_bits.get() + view.general.frame_height_bits.get());
     assert_eq!(
         hit1.bits.num_frame_header_bits() - hit0.bits.num_frame_header_bits(),
         1
@@ -310,7 +323,7 @@ fn inter_frame_size_with_refs_hits_ref0_ref1_and_falls_back_to_explicit() {
             parse_frame_header_prefix(&mut reader, ObuType::RegularTileGroup, Some(true))
         {
             let mut core = init_core_from_prefix(&prefix, ObuType::RegularTileGroup, true);
-            let res = parse_core_body(&mut reader, &mut core, &view, None, &refs);
+            let res = parse_core_body(&mut reader, &mut core, &view, None, Some(&refs));
             assert!(
                 res.is_err() || core.status != FrameHeaderParseStatus::InterHeaderComplete,
                 "truncated header of {cut} bytes must not parse complete"
@@ -323,7 +336,7 @@ fn inter_frame_size_with_refs_hits_ref0_ref1_and_falls_back_to_explicit() {
 fn inter_frame_drops_references_outside_scale_bounds() {
     let seq =
         build_encoder_sequence_header(&seq_params(256, 192, EncoderToolFlags::default())).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let mut slots = TestSlots::new();
     slots.set(0, 0, 256, 192, 0);
     slots.set(1, 1, 160, 120, 1);
@@ -381,7 +394,7 @@ fn inter_frame_size_with_refs_skips_restricted_order_hint_reference() {
         },
     ))
     .unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let mut slots = TestSlots::new();
     slots.set(
         0,
@@ -432,7 +445,8 @@ fn inter_frame_size_with_refs_skips_restricted_order_hint_reference() {
         },
     )
     .unwrap();
-    let size_bits = u64::from(view.frame_width_bits + view.frame_height_bits);
+    let size_bits =
+        u64::from(view.general.frame_width_bits.get() + view.general.frame_height_bits.get());
     assert_eq!(
         restricted_hdr.bits.num_frame_header_bits() - normal_hdr.bits.num_frame_header_bits(),
         size_bits
@@ -450,7 +464,7 @@ fn inter_frame_size_override_precedes_bru_syntax() {
         },
     ))
     .unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let mut slots = TestSlots::new();
     slots.set(0, 0, 160, 160, 0);
     let refs = slots.view();

@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 sequence-header **general-field** writers — the inverse of the § 5.4.1
-//! general parser ([`crate::headers::sequence::parse_sequence_header_general`];
-//! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`) and `seq_decoder_model_info()`
-//! (§ 5.4.13; `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-13`) (`ENC-BITSTREAM-WRITER`).
+//! AV2 sequence-header **general-field** writers — the inverse of the § 5.4.1 general parser ([`crate::headers::sequence::parse_sequence_header_general`]; `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`) and `seq_decoder_model_info()` (§ 5.4.13; `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-13`) (`ENC-BITSTREAM-WRITER`).
 
-use super::seq_config::check_field_width;
 use crate::headers::frame::ceil_log2;
 use crate::headers::sequence::{
     CroppingWindow, MLayerDependencyMap, SequenceDecoderModelInfo, SequenceHeaderGeneral,
@@ -14,21 +10,12 @@ use crate::headers::sequence::{
 };
 use crate::types::{EmbeddedLayerId, TemporalLayerId};
 use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteError, WriteResult};
+use crate::write::error::{WriteError, WriteResult, ensure_seq};
 
 const MAX_NUM_TLAYERS: u8 = 4;
 const MAX_NUM_MLAYERS: u8 = 8;
 
-const fn seq_tier_bit(tier: Tier) -> u8 {
-    match tier {
-        Tier::Main => 0,
-        Tier::High => 1,
-    }
-}
-
-/// Writes the general sequence-header fields through the dependency maps (AV2 v1.0.0
-/// § 5.4.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`), the exact inverse of
-/// [`crate::headers::sequence::parse_sequence_header_general`].
+/// Writes the general sequence-header fields through the dependency maps (AV2 v1.0.0 § 5.4.1), the exact inverse of [`crate::headers::sequence::parse_sequence_header_general`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -36,184 +23,99 @@ pub fn write_sequence_header_general(
     writer: &mut BitWriter,
     general: &SequenceHeaderGeneral,
 ) -> WriteResult<()> {
-    if !writer.is_byte_aligned() {
-        return Err(WriteError::WriterNotByteAligned);
-    }
-    check_general_encodable(general)?;
-
-    writer.write_uvlc(u32::from(general.seq_header_id.get()))?;
-    writer.write_bits_u8(general.seq_profile_idc.get(), 5)?;
-    writer.write_flag(general.single_picture_header_flag)?;
-    writer.write_bits_u8(general.seq_level_idx.get(), 5)?;
-    if seq_tier_is_signaled(general) {
-        writer.write_bit(seq_tier_bit(general.seq_tier))?;
-    }
-    writer.write_uvlc(u32::from(general.chroma_format_idc.get()))?;
-    writer.write_uvlc(u32::from(general.bit_depth_idc.get()))?;
-
-    if !general.single_picture_header_flag {
-        writer.write_bits_u8(general.seq_lcr_id.get(), 3)?; // seq_lcr_id: f(3)
-        writer.write_flag(general.still_picture)?; // still_picture: f(1)
-        writer.write_bits_u8(general.max_tlayer_id.get(), 2)?; // max_tlayer_id: f(2)
-        writer.write_bits_u8(general.max_mlayer_id.get(), 3)?; // max_mlayer_id: f(3)
-        if general.max_mlayer_id.get() > 0 {
-            let n = ceil_log2(u32::from(general.max_mlayer_id.get()) + 1);
-            let minus_1 = u32::from(general.seq_max_mlayer_count.get()) - 1;
-            writer.write_bits(minus_1, n)?;
-        }
-        writer.write_flag(general.monotonic_output_order_flag)?; // monotonic_output_order_flag: f(1)
-    }
-
-    writer.write_bits_u8(general.frame_width_bits.get() - 1, 4)?;
-    writer.write_bits_u8(general.frame_height_bits.get() - 1, 4)?;
-    writer.write_bits(
-        general.max_frame_width.minus_1(),
-        u32::from(general.frame_width_bits.get()),
-    )?;
-    writer.write_bits(
-        general.max_frame_height.minus_1(),
-        u32::from(general.frame_height_bits.get()),
-    )?;
-
-    write_cropping_window(writer, general)?;
-
-    if !general.single_picture_header_flag {
-        let initial_delay_present = general.seq_initial_display_delay_minus_1.is_some();
-        writer.write_flag(initial_delay_present)?;
-        if let Some(minus_1) = general.seq_initial_display_delay_minus_1 {
-            writer.write_bits_u8(minus_1, 4)?; // seq_initial_display_delay_minus_1: f(4)
-        }
-        writer.write_flag(general.decoder_model_info_present_flag)?;
-        if general.decoder_model_info_present_flag {
-            let num_units = general.num_units_in_decoding_tick.ok_or(
-                WriteError::NonCanonicalSequenceValue {
-                    what: "num_units_in_decoding_tick",
-                },
-            )?;
-            writer.write_bits(num_units, 32)?;
-            writer.write_flag(general.seq_decoder_model_info_present_flag)?;
-            if general.seq_decoder_model_info_present_flag {
-                let model =
-                    general
-                        .decoder_model_info
-                        .ok_or(WriteError::NonCanonicalSequenceValue {
-                            what: "decoder_model_info",
-                        })?;
-                write_sequence_decoder_model_info(writer, &model)?;
-            }
-        }
-    }
-
-    write_dependency_maps(writer, general)
-}
-
-const fn seq_tier_is_signaled(general: &SequenceHeaderGeneral) -> bool {
-    general.seq_level_idx.get() > 3 && !general.single_picture_header_flag
-}
-
-fn ensure_seq(cond: bool, what: &'static str) -> WriteResult<()> {
-    if cond {
-        Ok(())
-    } else {
-        Err(WriteError::NonCanonicalSequenceValue { what })
-    }
-}
-
-pub(crate) fn check_general_encodable(general: &SequenceHeaderGeneral) -> WriteResult<()> {
-    check_field_width(u64::from(general.seq_profile_idc.get()), 5)?;
-    check_field_width(u64::from(general.seq_level_idx.get()), 5)?;
-    ensure_seq(
-        seq_tier_is_signaled(general) || !matches!(general.seq_tier, Tier::High),
-        "seq_tier",
-    )?;
-
-    if general.single_picture_header_flag {
-        ensure_seq(
-            general.seq_lcr_id.get() == 0
-                && general.still_picture
-                && general.max_tlayer_id.get() == 0
-                && general.max_mlayer_id.get() == 0
-                && general.seq_max_mlayer_count.get() == 1
-                && general.monotonic_output_order_flag,
-            "single_picture_layer_block",
-        )?;
-        ensure_seq(
-            general.seq_initial_display_delay_minus_1.is_none()
-                && !general.decoder_model_info_present_flag
-                && general.num_units_in_decoding_tick.is_none()
-                && !general.seq_decoder_model_info_present_flag
-                && general.decoder_model_info.is_none(),
-            "single_picture_decoder_model",
-        )?;
-    } else {
-        check_field_width(u64::from(general.seq_lcr_id.get()), 3)?;
-        check_field_width(u64::from(general.max_tlayer_id.get()), 2)?;
-        check_field_width(u64::from(general.max_mlayer_id.get()), 3)?;
-        if general.max_mlayer_id.get() > 0 {
-            let count = general.seq_max_mlayer_count.get();
-            ensure_seq(count != 0, "seq_max_mlayer_count")?;
-            let minus_1 = u32::from(count - 1);
-            ensure_seq(
-                minus_1 <= u32::from(general.max_mlayer_id.get()),
-                "seq_max_mlayer_count",
-            )?;
-            check_field_width(
-                u64::from(minus_1),
-                ceil_log2(u32::from(general.max_mlayer_id.get()) + 1),
-            )?;
+    writer.draft_aligned(|w| {
+        w.write_uvlc(u32::from(general.seq_header_id.get()))?;
+        w.write_bits_u8(general.seq_profile_idc.get(), 5)?;
+        w.write_flag(general.single_picture_header_flag)?;
+        w.write_bits_u8(general.seq_level_idx.get(), 5)?;
+        if general.seq_level_idx.get() > 3 && !general.single_picture_header_flag {
+            w.write_bit(u8::from(matches!(general.seq_tier, Tier::High)))?;
         } else {
-            ensure_seq(
-                general.seq_max_mlayer_count.get() == 1,
-                "seq_max_mlayer_count",
-            )?;
+            ensure_seq(!matches!(general.seq_tier, Tier::High), "seq_tier")?;
         }
-        if let Some(delay) = general.seq_initial_display_delay_minus_1 {
-            check_field_width(u64::from(delay), 4)?;
-        }
-        if general.decoder_model_info_present_flag {
+        w.write_uvlc(u32::from(general.chroma_format_idc.get()))?;
+        w.write_uvlc(u32::from(general.bit_depth_idc.get()))?;
+        if general.single_picture_header_flag {
             ensure_seq(
-                general.num_units_in_decoding_tick.is_some_and(|v| v != 0),
-                "num_units_in_decoding_tick",
+                general.seq_lcr_id.get() == 0
+                    && general.still_picture
+                    && general.max_tlayer_id.get() == 0
+                    && general.max_mlayer_id.get() == 0
+                    && general.seq_max_mlayer_count.get() == 1
+                    && general.monotonic_output_order_flag,
+                "single_picture_layer_block",
             )?;
             ensure_seq(
-                general.seq_decoder_model_info_present_flag == general.decoder_model_info.is_some(),
-                "decoder_model_info",
-            )?;
-            if let Some(info) = &general.decoder_model_info {
-                check_decoder_model_info_encodable(info)?;
-            }
-        } else {
-            ensure_seq(
-                general.num_units_in_decoding_tick.is_none()
+                general.seq_initial_display_delay_minus_1.is_none()
+                    && !general.decoder_model_info_present_flag
+                    && general.num_units_in_decoding_tick.is_none()
                     && !general.seq_decoder_model_info_present_flag
                     && general.decoder_model_info.is_none(),
-                "decoder_model_info",
+                "single_picture_decoder_model",
             )?;
+        } else {
+            w.write_bits_u8(general.seq_lcr_id.get(), 3)?;
+            w.write_flag(general.still_picture)?;
+            w.write_bits_u8(general.max_tlayer_id.get(), 2)?;
+            w.write_bits_u8(general.max_mlayer_id.get(), 3)?;
+            let max_m = general.max_mlayer_id.get();
+            let count = general.seq_max_mlayer_count.get();
+            if max_m > 0 {
+                ensure_seq(count != 0 && count - 1 <= max_m, "seq_max_mlayer_count")?;
+                w.write_bits(u32::from(count - 1), ceil_log2(u32::from(max_m) + 1))?;
+            } else {
+                ensure_seq(count == 1, "seq_max_mlayer_count")?;
+            }
+            w.write_flag(general.monotonic_output_order_flag)?;
         }
-    }
-
-    let frame_width_bits = general.frame_width_bits.get();
-    let frame_height_bits = general.frame_height_bits.get();
-    check_field_width(u64::from(frame_width_bits - 1), 4)?;
-    check_field_width(u64::from(frame_height_bits - 1), 4)?;
-    check_field_width(
-        u64::from(general.max_frame_width.minus_1()),
-        u32::from(frame_width_bits),
-    )?;
-    check_field_width(
-        u64::from(general.max_frame_height.minus_1()),
-        u32::from(frame_height_bits),
-    )?;
-
-    check_cropping_window_encodable(general)?;
-    check_dependency_maps_encodable(general)?;
-    Ok(())
+        w.write_bits_u8(general.frame_width_bits.get() - 1, 4)?;
+        w.write_bits_u8(general.frame_height_bits.get() - 1, 4)?;
+        w.write_bits(
+            general.max_frame_width.minus_1(),
+            u32::from(general.frame_width_bits.get()),
+        )?;
+        w.write_bits(
+            general.max_frame_height.minus_1(),
+            u32::from(general.frame_height_bits.get()),
+        )?;
+        write_cropping_window(w, general)?;
+        if !general.single_picture_header_flag {
+            w.write_flag(general.seq_initial_display_delay_minus_1.is_some())?;
+            if let Some(minus_1) = general.seq_initial_display_delay_minus_1 {
+                w.write_bits_u8(minus_1, 4)?;
+            }
+            w.write_flag(general.decoder_model_info_present_flag)?;
+            if general.decoder_model_info_present_flag {
+                let num_units = general
+                    .num_units_in_decoding_tick
+                    .filter(|&v| v != 0)
+                    .ok_or(WriteError::NonCanonicalSequenceValue {
+                        what: "num_units_in_decoding_tick",
+                    })?;
+                w.write_bits(num_units, 32)?;
+                ensure_seq(
+                    general.seq_decoder_model_info_present_flag
+                        == general.decoder_model_info.is_some(),
+                    "decoder_model_info",
+                )?;
+                w.write_flag(general.seq_decoder_model_info_present_flag)?;
+                if let Some(model) = general.decoder_model_info {
+                    write_sequence_decoder_model_info(w, &model)?;
+                }
+            } else {
+                ensure_seq(
+                    general.num_units_in_decoding_tick.is_none()
+                        && !general.seq_decoder_model_info_present_flag
+                        && general.decoder_model_info.is_none(),
+                    "decoder_model_info",
+                )?;
+            }
+        }
+        write_dependency_maps(w, general)
+    })
 }
 
-/// Writes `seq_cropping_window_present_flag` and (when set) the four `uvlc` cropping
-/// offsets (AV2 v1.0.0 § 5.4.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`),
-/// the inverse of the parser's `parse_cropping_window`. When the flag is clear the four
-/// offsets are inferred to `0` and no bits follow.
+/// Writes `seq_cropping_window_present_flag` and (when set) the four `uvlc` cropping offsets (AV2 v1.0.0 § 5.4.1).
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -221,42 +123,31 @@ pub fn write_cropping_window(
     writer: &mut BitWriter,
     general: &SequenceHeaderGeneral,
 ) -> WriteResult<()> {
-    check_cropping_window_encodable(general)?;
-    writer.write_flag(general.seq_cropping_window_present_flag)?;
-    if general.seq_cropping_window_present_flag {
-        let w = &general.cropping_window;
-        writer.write_uvlc(w.left)?;
-        writer.write_uvlc(w.right)?;
-        writer.write_uvlc(w.top)?;
-        writer.write_uvlc(w.bottom)?;
-    }
-    Ok(())
-}
-
-fn check_cropping_window_encodable(general: &SequenceHeaderGeneral) -> WriteResult<()> {
-    if !general.seq_cropping_window_present_flag {
-        return ensure_seq(
-            general.cropping_window == CroppingWindow::default(),
-            "cropping_window",
+    writer.draft(|w| {
+        w.write_flag(general.seq_cropping_window_present_flag)?;
+        if !general.seq_cropping_window_present_flag {
+            return ensure_seq(
+                general.cropping_window == CroppingWindow::default(),
+                "cropping_window",
+            );
+        }
+        let (cw, max_w, max_h) = (
+            &general.cropping_window,
+            general.max_frame_width.minus_1(),
+            general.max_frame_height.minus_1(),
         );
-    }
-    let (w, max_w, max_h) = (
-        &general.cropping_window,
-        general.max_frame_width.minus_1(),
-        general.max_frame_height.minus_1(),
-    );
-    ensure_seq(
-        w.left <= max_w && w.right <= max_w && w.top <= max_h && w.bottom <= max_h,
-        "cropping_window",
-    )
+        ensure_seq(
+            cw.left <= max_w && cw.right <= max_w && cw.top <= max_h && cw.bottom <= max_h,
+            "cropping_window",
+        )?;
+        w.write_uvlc(cw.left)?;
+        w.write_uvlc(cw.right)?;
+        w.write_uvlc(cw.top)?;
+        w.write_uvlc(cw.bottom)
+    })
 }
 
-/// Writes `seq_decoder_model_info()` (AV2 v1.0.0 § 5.4.13,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-13`), the inverse of
-/// [`crate::headers::sequence::parse_sequence_decoder_model_info`]: `decoder_buffer_delay`
-/// (`uvlc`), `encoder_buffer_delay` (`uvlc`), `low_delay_mode_flag` (`f(1)`). The struct
-/// has no internal gating (the §5.4.1 caller's `seq_decoder_model_info_present_flag` gates
-/// it), so there are no canonicality hazards here.
+/// Writes `seq_decoder_model_info()` (AV2 v1.0.0 § 5.4.13), the inverse of [`crate::headers::sequence::parse_sequence_decoder_model_info`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -264,31 +155,14 @@ pub fn write_sequence_decoder_model_info(
     writer: &mut BitWriter,
     info: &SequenceDecoderModelInfo,
 ) -> WriteResult<()> {
-    check_decoder_model_info_encodable(info)?;
-    writer.write_uvlc(info.decoder_buffer_delay)?;
-    writer.write_uvlc(info.encoder_buffer_delay)?;
-    writer.write_flag(info.low_delay_mode_flag)
+    writer.draft(|w| {
+        w.write_uvlc(info.decoder_buffer_delay)?;
+        w.write_uvlc(info.encoder_buffer_delay)?;
+        w.write_flag(info.low_delay_mode_flag)
+    })
 }
 
-fn check_decoder_model_info_encodable(info: &SequenceDecoderModelInfo) -> WriteResult<()> {
-    if info.decoder_buffer_delay == u32::MAX {
-        return Err(WriteError::ValueOutOfRange {
-            descriptor: "uvlc",
-            value: i64::from(info.decoder_buffer_delay),
-        });
-    }
-    if info.encoder_buffer_delay == u32::MAX {
-        return Err(WriteError::ValueOutOfRange {
-            descriptor: "uvlc",
-            value: i64::from(info.encoder_buffer_delay),
-        });
-    }
-    Ok(())
-}
-
-/// Writes the §5.4.1 dependency-map region (AV2 v1.0.0 § 5.4.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`), the inverse of the parser's
-/// `parse_dependency_maps`.
+/// Writes the §5.4.1 dependency-map region (AV2 v1.0.0 § 5.4.1).
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -296,155 +170,117 @@ pub fn write_dependency_maps(
     writer: &mut BitWriter,
     general: &SequenceHeaderGeneral,
 ) -> WriteResult<()> {
-    check_dependency_maps_encodable(general)?;
-
-    let max_mlayer = general.max_mlayer_id.get();
-    let max_tlayer = general.max_tlayer_id.get();
-
-    if max_mlayer > 0 {
-        writer.write_flag(general.mlayer_dependency_present_flag)?;
-        if general.mlayer_dependency_present_flag {
-            for curr in 1..=max_mlayer {
-                for reference in (0..=curr).rev() {
-                    let bit = general.mlayer_dependency_map.depends_on(
-                        EmbeddedLayerId::from_bits(curr),
-                        EmbeddedLayerId::from_bits(reference),
-                    );
-                    writer.write_flag(bit)?;
+    writer.draft(|w| {
+        let (max_m, max_t) = (general.max_mlayer_id.get(), general.max_tlayer_id.get());
+        let m_def = MLayerDependencyMap::default_for(general.max_mlayer_id);
+        if max_m == 0 {
+            ensure_seq(
+                !general.mlayer_dependency_present_flag,
+                "mlayer_dependency_present_flag",
+            )?;
+            ensure_seq(
+                general.mlayer_dependency_map == m_def,
+                "mlayer_dependency_map",
+            )?;
+        } else {
+            w.write_flag(general.mlayer_dependency_present_flag)?;
+            if !general.mlayer_dependency_present_flag {
+                ensure_seq(
+                    general.mlayer_dependency_map == m_def,
+                    "mlayer_dependency_map",
+                )?;
+            } else {
+                for curr in 0..MAX_NUM_MLAYERS {
+                    for r in 0..MAX_NUM_MLAYERS {
+                        if (1..=max_m).contains(&curr) && r <= curr {
+                            continue;
+                        }
+                        let (c, rf) = (
+                            EmbeddedLayerId::from_bits(curr),
+                            EmbeddedLayerId::from_bits(r),
+                        );
+                        ensure_seq(
+                            general.mlayer_dependency_map.depends_on(c, rf)
+                                == m_def.depends_on(c, rf),
+                            "mlayer_dependency_map",
+                        )?;
+                    }
+                }
+                for curr in 1..=max_m {
+                    for r in (0..=curr).rev() {
+                        w.write_flag(general.mlayer_dependency_map.depends_on(
+                            EmbeddedLayerId::from_bits(curr),
+                            EmbeddedLayerId::from_bits(r),
+                        ))?;
+                    }
                 }
             }
         }
-    }
-
-    if max_tlayer > 0 {
-        writer.write_flag(general.tlayer_dependency_present_flag)?;
-        if general.tlayer_dependency_present_flag {
-            if max_mlayer > 0 {
-                writer.write_flag(general.multi_tlayer_dependency_map_present_flag)?;
-            }
-            let multi = general.multi_tlayer_dependency_map_present_flag;
-            for m in 0..=max_mlayer {
-                for curr in 1..=max_tlayer {
-                    for reference in (0..=curr).rev() {
-                        if multi || m == 0 {
-                            let bit = general.tlayer_dependency_map.depends_on(
-                                EmbeddedLayerId::from_bits(m),
-                                TemporalLayerId::from_bits(curr),
-                                TemporalLayerId::from_bits(reference),
-                            );
-                            writer.write_flag(bit)?;
+        let t_def = TLayerDependencyMap::default_for(general.max_tlayer_id, general.max_mlayer_id);
+        if max_t == 0 {
+            ensure_seq(
+                !general.tlayer_dependency_present_flag
+                    && !general.multi_tlayer_dependency_map_present_flag,
+                "tlayer_dependency_present_flag",
+            )?;
+            ensure_seq(
+                general.tlayer_dependency_map == t_def,
+                "tlayer_dependency_map",
+            )?;
+        } else {
+            w.write_flag(general.tlayer_dependency_present_flag)?;
+            if !general.tlayer_dependency_present_flag {
+                ensure_seq(
+                    !general.multi_tlayer_dependency_map_present_flag,
+                    "multi_tlayer_dependency_map_present_flag",
+                )?;
+                ensure_seq(
+                    general.tlayer_dependency_map == t_def,
+                    "tlayer_dependency_map",
+                )?;
+            } else {
+                let multi = general.multi_tlayer_dependency_map_present_flag;
+                if max_m > 0 {
+                    w.write_flag(multi)?;
+                } else {
+                    ensure_seq(!multi, "multi_tlayer_dependency_map_present_flag")?;
+                }
+                let dep = |t: &TLayerDependencyMap, m, c, r| {
+                    t.depends_on(
+                        EmbeddedLayerId::from_bits(m),
+                        TemporalLayerId::from_bits(c),
+                        TemporalLayerId::from_bits(r),
+                    )
+                };
+                for m in 0..MAX_NUM_MLAYERS {
+                    for c in 0..MAX_NUM_TLAYERS {
+                        for r in 0..MAX_NUM_TLAYERS {
+                            let in_reg = m <= max_m && (1..=max_t).contains(&c) && r <= c;
+                            let ok = if !in_reg {
+                                dep(&general.tlayer_dependency_map, m, c, r) == dep(&t_def, m, c, r)
+                            } else {
+                                multi
+                                    || m == 0
+                                    || dep(&general.tlayer_dependency_map, m, c, r)
+                                        == dep(&general.tlayer_dependency_map, 0, c, r)
+                            };
+                            ensure_seq(ok, "tlayer_dependency_map")?;
+                        }
+                    }
+                }
+                for m in 0..=max_m {
+                    for c in 1..=max_t {
+                        for r in (0..=c).rev() {
+                            if multi || m == 0 {
+                                w.write_flag(dep(&general.tlayer_dependency_map, m, c, r))?;
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    Ok(())
-}
-
-fn check_dependency_maps_encodable(general: &SequenceHeaderGeneral) -> WriteResult<()> {
-    let (max_mlayer, max_tlayer) = (general.max_mlayer_id.get(), general.max_tlayer_id.get());
-    let m_default = MLayerDependencyMap::default_for(general.max_mlayer_id);
-    if max_mlayer == 0 {
-        ensure_seq(
-            !general.mlayer_dependency_present_flag,
-            "mlayer_dependency_present_flag",
-        )?;
-        ensure_seq(
-            general.mlayer_dependency_map == m_default,
-            "mlayer_dependency_map",
-        )?;
-    } else if !general.mlayer_dependency_present_flag {
-        ensure_seq(
-            general.mlayer_dependency_map == m_default,
-            "mlayer_dependency_map",
-        )?;
-    } else {
-        check_mlayer_unsignaled_matches_default(general, m_default)?;
-    }
-
-    let t_default = TLayerDependencyMap::default_for(general.max_tlayer_id, general.max_mlayer_id);
-    if max_tlayer == 0 {
-        ensure_seq(
-            !general.tlayer_dependency_present_flag
-                && !general.multi_tlayer_dependency_map_present_flag,
-            "tlayer_dependency_present_flag",
-        )?;
-        ensure_seq(
-            general.tlayer_dependency_map == t_default,
-            "tlayer_dependency_map",
-        )?;
-    } else if !general.tlayer_dependency_present_flag {
-        ensure_seq(
-            !general.multi_tlayer_dependency_map_present_flag,
-            "multi_tlayer_dependency_map_present_flag",
-        )?;
-        ensure_seq(
-            general.tlayer_dependency_map == t_default,
-            "tlayer_dependency_map",
-        )?;
-    } else {
-        ensure_seq(
-            max_mlayer != 0 || !general.multi_tlayer_dependency_map_present_flag,
-            "multi_tlayer_dependency_map_present_flag",
-        )?;
-        check_tlayer_canonical_when_present(general, &t_default)?;
-    }
-    Ok(())
-}
-
-fn check_mlayer_unsignaled_matches_default(
-    general: &SequenceHeaderGeneral,
-    default: MLayerDependencyMap,
-) -> WriteResult<()> {
-    let max_mlayer = general.max_mlayer_id.get();
-    for curr in 0..MAX_NUM_MLAYERS {
-        for reference in 0..MAX_NUM_MLAYERS {
-            if curr >= 1 && curr <= max_mlayer && reference <= curr {
-                continue;
-            }
-            let (c, r) = (
-                EmbeddedLayerId::from_bits(curr),
-                EmbeddedLayerId::from_bits(reference),
-            );
-            ensure_seq(
-                general.mlayer_dependency_map.depends_on(c, r) == default.depends_on(c, r),
-                "mlayer_dependency_map",
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn check_tlayer_canonical_when_present(
-    general: &SequenceHeaderGeneral,
-    default: &TLayerDependencyMap,
-) -> WriteResult<()> {
-    let (max_mlayer, max_tlayer) = (general.max_mlayer_id.get(), general.max_tlayer_id.get());
-    let multi = general.multi_tlayer_dependency_map_present_flag;
-    let map = &general.tlayer_dependency_map;
-    let dep = |t: &TLayerDependencyMap, m, c, r| {
-        t.depends_on(
-            EmbeddedLayerId::from_bits(m),
-            TemporalLayerId::from_bits(c),
-            TemporalLayerId::from_bits(r),
-        )
-    };
-    for m in 0..MAX_NUM_MLAYERS {
-        for curr in 0..MAX_NUM_TLAYERS {
-            for reference in 0..MAX_NUM_TLAYERS {
-                let in_region =
-                    m <= max_mlayer && (1..=max_tlayer).contains(&curr) && reference <= curr;
-                let ok = if !in_region {
-                    dep(map, m, curr, reference) == dep(default, m, curr, reference)
-                } else {
-                    multi || m == 0 || dep(map, m, curr, reference) == dep(map, 0, curr, reference)
-                };
-                ensure_seq(ok, "tlayer_dependency_map")?;
-            }
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -454,80 +290,39 @@ mod tests {
     use crate::headers::sequence::{ChromaFormatIdc, Tier, parse_sequence_header_general};
     use crate::span::ByteOffset;
     use crate::test_bits::Bits;
-
     fn parse(bytes: &[u8]) -> SequenceHeaderGeneral {
         let mut reader = BitReader::new(bytes, ByteOffset::new(0));
         parse_sequence_header_general(&mut reader).unwrap()
     }
-
     fn write(general: &SequenceHeaderGeneral) -> Vec<u8> {
         let mut writer = BitWriter::new();
         write_sequence_header_general(&mut writer, general).unwrap();
         writer.into_bytes()
     }
-
-    /// Asserts the semantic round-trip `parse(write(g)) == g` and byte-stability.
     fn assert_semantic_roundtrip(general: &SequenceHeaderGeneral) {
         let bytes = write(general);
         let reparsed = parse(&bytes);
         assert_eq!(&reparsed, general, "parse(write(g)) != g");
         assert_eq!(write(&reparsed), bytes, "write not idempotent");
     }
-
-    /// A single-picture general header is byte-exact: the fixture ends on a byte
-    /// boundary (the parser test `valid_single_picture_prefix` is byte-aligned),
-    /// so the writer reproduces it exactly.
     #[test]
     fn single_picture_prefix_byte_exact() {
         let mut bits = Bits::default();
-        bits.uvlc(0); // seq_header_id
-        bits.f(0, 5); // seq_profile_idc
-        bits.bit(1); // single_picture_header_flag
-        bits.f(0, 5); // seq_level_idx
-        bits.uvlc(0); // chroma_format_idc
-        bits.uvlc(0); // bit_depth_idc
-        bits.f(3, 4); // frame_width_bits_minus_1
-        bits.f(3, 4); // frame_height_bits_minus_1
-        bits.f(15, 4); // max_frame_width_minus_1
-        bits.f(7, 4); // max_frame_height_minus_1
-        bits.bit(0); // seq_cropping_window_present_flag
+        crate::test_bits::tbits! { bits; uvlc(0), f(0, 5), bit(1), f(0, 5), uvlc(0), uvlc(0) }
+        crate::test_bits::tbits! { bits; f(3, 4), f(3, 4), f(15, 4), f(7, 4), bit(0) }
         let data = bits.into_bytes();
         let general = parse(&data);
         let written = write(&general);
         assert_eq!(written, data, "single-picture prefix not byte-exact");
         assert_semantic_roundtrip(&general);
     }
-
-    /// A non-single-picture header with a decoder-model cascade and a cropping
-    /// window. The fixture is padded to a byte boundary with a final mlayer/tlayer
-    /// absence; the comparison is semantic (mid-byte tail), and byte-exact over the
-    /// whole-byte prefix.
     #[test]
     fn non_single_picture_with_cropping_and_delay_round_trips() {
         let mut bits = Bits::default();
-        bits.uvlc(3); // seq_header_id
-        bits.f(31, 5); // seq_profile_idc (Configurable)
-        bits.bit(0); // single_picture_header_flag
-        bits.f(2, 5); // seq_level_idx (<= 3 -> no seq_tier bit)
-        bits.uvlc(2); // chroma_format_idc = 444
-        bits.uvlc(1); // bit_depth_idc = 8-bit
-        bits.f(5, 3); // seq_lcr_id
-        bits.bit(1); // still_picture
-        bits.f(0, 2); // max_tlayer_id
-        bits.f(0, 3); // max_mlayer_id
-        bits.bit(0); // monotonic_output_order_flag
-        bits.f(3, 4); // frame_width_bits_minus_1
-        bits.f(3, 4); // frame_height_bits_minus_1
-        bits.f(15, 4); // max_frame_width_minus_1 = 16
-        bits.f(7, 4); // max_frame_height_minus_1 = 8
-        bits.bit(1); // seq_cropping_window_present_flag
-        bits.uvlc(1); // left
-        bits.uvlc(2); // right
-        bits.uvlc(3); // top
-        bits.uvlc(4); // bottom
-        bits.bit(1); // seq_initial_display_delay_present_flag
-        bits.f(2, 4); // seq_initial_display_delay_minus_1
-        bits.bit(0); // decoder_model_info_present_flag
+        crate::test_bits::tbits! { bits; uvlc(3), f(31, 5), bit(0), f(2, 5), uvlc(2), uvlc(1) }
+        crate::test_bits::tbits! { bits; f(5, 3), bit(1), f(0, 2), f(0, 3), bit(0), f(3, 4) }
+        crate::test_bits::tbits! { bits; f(3, 4), f(15, 4), f(7, 4), bit(1), uvlc(1), uvlc(2) }
+        crate::test_bits::tbits! { bits; uvlc(3), uvlc(4), bit(1), f(2, 4), bit(0) }
         let data = bits.into_bytes();
         let general = parse(&data);
         assert_eq!(general.seq_header_id.get(), 3);
@@ -537,36 +332,13 @@ mod tests {
         assert_eq!(general.seq_initial_display_delay_minus_1, Some(2));
         assert_semantic_roundtrip(&general);
     }
-
-    /// A header with `seq_decoder_model_info()` present exercises the §5.4.13
-    /// inner writer and the full cascade.
     #[test]
     fn decoder_model_info_present_round_trips() {
         let mut bits = Bits::default();
-        bits.uvlc(1); // seq_header_id
-        bits.f(0, 5); // seq_profile_idc
-        bits.bit(0); // single_picture_header_flag
-        bits.f(5, 5); // seq_level_idx (> 3 -> seq_tier bit follows)
-        bits.bit(1); // seq_tier = High
-        bits.uvlc(0); // chroma_format_idc = 420
-        bits.uvlc(0); // bit_depth_idc = 10-bit
-        bits.f(0, 3); // seq_lcr_id
-        bits.bit(0); // still_picture
-        bits.f(0, 2); // max_tlayer_id
-        bits.f(0, 3); // max_mlayer_id
-        bits.bit(1); // monotonic_output_order_flag
-        bits.f(3, 4); // frame_width_bits_minus_1
-        bits.f(3, 4); // frame_height_bits_minus_1
-        bits.f(15, 4); // max_frame_width_minus_1
-        bits.f(7, 4); // max_frame_height_minus_1
-        bits.bit(0); // seq_cropping_window_present_flag
-        bits.bit(0); // seq_initial_display_delay_present_flag
-        bits.bit(1); // decoder_model_info_present_flag
-        bits.f(48000, 32); // num_units_in_decoding_tick
-        bits.bit(1); // seq_decoder_model_info_present_flag
-        bits.uvlc(7); // decoder_buffer_delay
-        bits.uvlc(9); // encoder_buffer_delay
-        bits.bit(1); // low_delay_mode_flag
+        crate::test_bits::tbits! { bits; uvlc(1), f(0, 5), bit(0), f(5, 5), bit(1), uvlc(0) }
+        crate::test_bits::tbits! { bits; uvlc(0), f(0, 3), bit(0), f(0, 2), f(0, 3), bit(1) }
+        crate::test_bits::tbits! { bits; f(3, 4), f(3, 4), f(15, 4), f(7, 4), raw("001") }
+        crate::test_bits::tbits! { bits; f(48000, 32), bit(1), uvlc(7), uvlc(9), bit(1) }
         let data = bits.into_bytes();
         let general = parse(&data);
         assert_eq!(general.seq_tier, Tier::High);
@@ -577,75 +349,48 @@ mod tests {
         assert!(model.low_delay_mode_flag);
         assert_semantic_roundtrip(&general);
     }
-
-    /// mlayer dependency map with signaled (descending) override bits round-trips —
-    /// the writer must reproduce the diagonal-first order exactly.
     #[test]
     fn mlayer_dependency_override_round_trips() {
         let mut bits = Bits::default();
         push_general_until_deps(&mut bits, 0, 2);
-        bits.bit(1); // mlayer_dependency_present_flag
-        bits.bit(0); // currLayer 1: [1][1]
-        bits.bit(1); // currLayer 1: [1][0]
-        bits.bit(1); // currLayer 2: [2][2]
-        bits.bit(1); // currLayer 2: [2][1]
-        bits.bit(0); // currLayer 2: [2][0]
+        bits.raw("101110");
         let data = bits.into_bytes();
         let general = parse(&data);
         assert!(general.mlayer_dependency_present_flag);
         assert_semantic_roundtrip(&general);
     }
-
-    /// tlayer dependency with row-0 replication (`!multi`) round-trips: the writer
-    /// emits only embedded-layer-0's bits and the copy is verified, not re-emitted.
     #[test]
     fn tlayer_dependency_row0_replication_round_trips() {
         let mut bits = Bits::default();
         push_general_until_deps(&mut bits, 1, 1);
-        bits.bit(0); // mlayer_dependency_present_flag
-        bits.bit(1); // tlayer_dependency_present_flag
-        bits.bit(0); // multi_tlayer_dependency_map_present_flag
-        bits.bit(1); // mLayer 0, currTLayer 1: [0][1][1]
-        bits.bit(0); // mLayer 0, currTLayer 1: [0][1][0]
+        bits.raw("01010");
         let data = bits.into_bytes();
         let general = parse(&data);
         assert!(general.tlayer_dependency_present_flag);
         assert!(!general.multi_tlayer_dependency_map_present_flag);
         assert_semantic_roundtrip(&general);
     }
-
-    /// tlayer dependency with `multi` set: distinct per-mLayer rows round-trip.
     #[test]
     fn tlayer_dependency_multi_round_trips() {
         let mut bits = Bits::default();
         push_general_until_deps(&mut bits, 1, 1);
-        bits.bit(0); // mlayer_dependency_present_flag
-        bits.bit(1); // tlayer_dependency_present_flag
-        bits.bit(1); // multi_tlayer_dependency_map_present_flag
-        bits.bit(1); // mLayer 0: [0][1][1]
-        bits.bit(0); // mLayer 0: [0][1][0]
-        bits.bit(0); // mLayer 1: [1][1][1]
-        bits.bit(1); // mLayer 1: [1][1][0]
+        bits.raw("0111001");
         let data = bits.into_bytes();
         let general = parse(&data);
         assert!(general.multi_tlayer_dependency_map_present_flag);
         assert_semantic_roundtrip(&general);
     }
-
-    /// The maximal-id dependency region (max_mlayer_id 7, max_tlayer_id 3, multi)
-    /// exercises the largest signaled-bit loops.
     #[test]
     fn max_id_dependency_region_round_trips() {
         let mut bits = Bits::default();
         push_general_until_deps(&mut bits, 3, 7);
-        bits.bit(1); // mlayer_dependency_present_flag
+        bits.bit(1);
         for curr in 1u32..=7 {
             for reference in (0..=curr).rev() {
                 bits.bit(((curr + reference) % 2) as u8);
             }
         }
-        bits.bit(1); // tlayer_dependency_present_flag
-        bits.bit(1); // multi
+        bits.raw("11");
         for m in 0u32..=7 {
             for curr in 1u32..=3 {
                 for reference in (0..=curr).rev() {
@@ -659,35 +404,17 @@ mod tests {
         assert!(general.multi_tlayer_dependency_map_present_flag);
         assert_semantic_roundtrip(&general);
     }
-
-    /// Appends the general non-single-picture fields up to the dependency-map
-    /// region, mirroring `headers::sequence`'s test helper.
     fn push_general_until_deps(bits: &mut Bits, max_tlayer_id: u32, max_mlayer_id: u32) {
-        bits.uvlc(0); // seq_header_id
-        bits.f(0, 5); // seq_profile_idc
-        bits.bit(0); // single_picture_header_flag
-        bits.f(0, 5); // seq_level_idx (<= 3 -> seq_tier inferred Main)
-        bits.uvlc(0); // chroma_format_idc
-        bits.uvlc(0); // bit_depth_idc
-        bits.f(0, 3); // seq_lcr_id
-        bits.bit(0); // still_picture
-        bits.f(max_tlayer_id, 2); // max_tlayer_id
-        bits.f(max_mlayer_id, 3); // max_mlayer_id
+        crate::test_bits::tbits! { bits; uvlc(0), f(0, 5), bit(0), f(0, 5), uvlc(0), uvlc(0) }
+        crate::test_bits::tbits! { bits; f(0, 3), bit(0), f(max_tlayer_id, 2) }
+        bits.f(max_mlayer_id, 3);
         if max_mlayer_id > 0 {
             let n = u32::BITS - max_mlayer_id.leading_zeros();
-            bits.f(max_mlayer_id, n); // seq_max_mlayer_cnt_minus_1 = max_mlayer_id
+            bits.f(max_mlayer_id, n);
         }
-        bits.bit(0); // monotonic_output_order_flag
-        bits.f(3, 4); // frame_width_bits_minus_1
-        bits.f(3, 4); // frame_height_bits_minus_1
-        bits.f(15, 4); // max_frame_width_minus_1
-        bits.f(7, 4); // max_frame_height_minus_1
-        bits.bit(0); // seq_cropping_window_present_flag
-        bits.bit(0); // seq_initial_display_delay_present_flag
-        bits.bit(0); // decoder_model_info_present_flag
+        crate::test_bits::tbits! { bits; bit(0), f(3, 4), f(3, 4), f(15, 4), f(7, 4) }
+        bits.raw("000");
     }
-
-    /// An unaligned writer is rejected before any bit (WriterNotByteAligned).
     #[test]
     fn rejects_unaligned_writer() {
         let general = parse(&single_picture_fixture());
@@ -699,9 +426,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 1);
     }
-
-    /// `seq_tier == High` with the gate false (single-picture or low level) is
-    /// non-canonical and rejected with no bit written.
     #[test]
     fn rejects_seq_tier_high_when_gate_false() {
         let mut general = parse(&single_picture_fixture());
@@ -713,12 +437,9 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
-    /// A field whose model value exceeds its bit width is rejected with ValueTooWide.
     #[test]
     fn rejects_field_width_overflow() {
         let mut general = parse(&single_picture_fixture());
-        // seq_level_idx is f(5); force a value of 32 via from_bits (parser-unreachable).
         general.seq_level_idx = crate::headers::sequence::LevelIdx::from_bits(32);
         let mut writer = BitWriter::new();
         assert!(matches!(
@@ -727,13 +448,9 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
-    /// A `max_frame_width_minus_1` exceeding `frame_width_bits` is rejected
-    /// (width loss) with ValueTooWide and no bit written.
     #[test]
     fn rejects_frame_width_exceeding_bits() {
         let mut general = parse(&single_picture_fixture());
-        // frame_width_bits is 4 (minus_1 == 3); a width of 16 needs 5 bits.
         general.max_frame_width = crate::headers::sequence::FrameWidth::from_minus_1(16);
         let mut writer = BitWriter::new();
         assert!(matches!(
@@ -742,8 +459,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
-    /// A non-default cropping window with the present-flag clear is non-canonical.
     #[test]
     fn rejects_non_default_window_when_flag_clear() {
         let mut general = parse(&single_picture_fixture());
@@ -766,18 +481,11 @@ mod tests {
         ));
         assert_eq!(w2.bit_len(), 0);
     }
-
-    /// A cropping offset exceeding `max_frame_*_minus_1` is non-canonical.
     #[test]
     fn rejects_cropping_offset_out_of_range() {
         let mut bits = Bits::default();
         push_general_until_crop_present(&mut bits);
-        bits.uvlc(0); // left
-        bits.uvlc(0); // right
-        bits.uvlc(0); // top
-        bits.uvlc(0); // bottom
-        bits.bit(0); // seq_initial_display_delay_present_flag
-        bits.bit(0); // decoder_model_info_present_flag
+        crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), uvlc(0), uvlc(0), raw("00") }
         let data = bits.into_bytes();
         let mut general = parse(&data);
         assert!(general.seq_cropping_window_present_flag);
@@ -791,14 +499,11 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
-    /// An mlayer map that is non-default while the present-flag is clear is
-    /// non-canonical (the parser would have left the default fill).
     #[test]
     fn rejects_non_canonical_mlayer_map() {
         let mut bits = Bits::default();
         push_general_until_deps(&mut bits, 0, 2);
-        bits.bit(0); // mlayer_dependency_present_flag = clear -> default fill
+        bits.bit(0);
         let data = bits.into_bytes();
         let mut general = parse(&data);
         assert!(!general.mlayer_dependency_present_flag);
@@ -813,9 +518,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
-    /// A present-flag set on a header where the gate infers it clear
-    /// (`max_mlayer_id == 0`) is non-canonical.
     #[test]
     fn rejects_inconsistent_present_flag() {
         let mut general = parse(&single_picture_fixture());
@@ -829,14 +531,11 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
-    /// `decoder_model_info_present_flag` set but `num_units_in_decoding_tick` is
-    /// `None` is non-canonical (Option/flag mismatch).
     #[test]
     fn rejects_decoder_model_option_mismatch() {
         let mut bits = Bits::default();
         push_general_until_deps(&mut bits, 0, 0);
-        bits.bit(0); // (deps: max ids 0 -> no bits)
+        bits.bit(0);
         let data = bits.into_bytes();
         let mut general = parse(&data);
         general.decoder_model_info_present_flag = true; // flag set but no num_units
@@ -850,8 +549,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
-    /// `num_units_in_decoding_tick == Some(0)` is rejected (the parser rejects 0).
     #[test]
     fn rejects_zero_num_units() {
         let mut bits = Bits::default();
@@ -869,9 +566,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
-    /// A single-picture header carrying a non-inferred layer-block constant is
-    /// non-canonical.
     #[test]
     fn rejects_single_picture_non_inferred_constant() {
         let mut general = parse(&single_picture_fixture());
@@ -885,56 +579,28 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
     fn single_picture_fixture() -> Vec<u8> {
         let mut bits = Bits::default();
-        bits.uvlc(0); // seq_header_id
-        bits.f(0, 5); // seq_profile_idc
-        bits.bit(1); // single_picture_header_flag
-        bits.f(0, 5); // seq_level_idx
-        bits.uvlc(0); // chroma_format_idc
-        bits.uvlc(0); // bit_depth_idc
-        bits.f(3, 4); // frame_width_bits_minus_1
-        bits.f(3, 4); // frame_height_bits_minus_1
-        bits.f(15, 4); // max_frame_width_minus_1
-        bits.f(7, 4); // max_frame_height_minus_1
-        bits.bit(0); // seq_cropping_window_present_flag
+        crate::test_bits::tbits! { bits; uvlc(0), f(0, 5), bit(1), f(0, 5), uvlc(0), uvlc(0) }
+        crate::test_bits::tbits! { bits; f(3, 4), f(3, 4), f(15, 4), f(7, 4), bit(0) }
         bits.into_bytes()
     }
-
-    /// Non-single-picture general fields up to a PRESENT cropping window flag.
     fn push_general_until_crop_present(bits: &mut Bits) {
-        bits.uvlc(0); // seq_header_id
-        bits.f(0, 5); // seq_profile_idc
-        bits.bit(0); // single_picture_header_flag
-        bits.f(0, 5); // seq_level_idx
-        bits.uvlc(0); // chroma_format_idc
-        bits.uvlc(0); // bit_depth_idc
-        bits.f(0, 3); // seq_lcr_id
-        bits.bit(0); // still_picture
-        bits.f(0, 2); // max_tlayer_id
-        bits.f(0, 3); // max_mlayer_id
-        bits.bit(0); // monotonic_output_order_flag
-        bits.f(3, 4); // frame_width_bits_minus_1
-        bits.f(3, 4); // frame_height_bits_minus_1
-        bits.f(15, 4); // max_frame_width_minus_1
-        bits.f(7, 4); // max_frame_height_minus_1
-        bits.bit(1); // seq_cropping_window_present_flag
+        crate::test_bits::tbits! { bits; uvlc(0), f(0, 5), bit(0), f(0, 5), uvlc(0), uvlc(0) }
+        crate::test_bits::tbits! { bits; f(0, 3), bit(0), f(0, 2), f(0, 3), bit(0), f(3, 4) }
+        crate::test_bits::tbits! { bits; f(3, 4), f(15, 4), f(7, 4), bit(1) }
     }
-
-    /// Chroma sanity: a 420/8-bit single picture round-trips (covers the chroma uvlc).
     #[test]
     fn chroma_and_bit_depth_round_trip() {
         let general = parse(&single_picture_fixture());
         assert_eq!(general.chroma_format_idc, ChromaFormatIdc::Yuv420);
         assert_semantic_roundtrip(&general);
     }
-
     #[test]
     fn rejects_display_delay_field_width() {
         let mut bits = Bits::default();
         push_general_until_deps(&mut bits, 0, 0);
-        bits.bit(0); // deps: max ids 0 -> no bits
+        bits.bit(0);
         let mut general = parse(&bits.into_bytes());
         general.seq_initial_display_delay_minus_1 = Some(16);
         let mut writer = BitWriter::new();
@@ -947,39 +613,17 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn rejects_decoder_model_delay_uvlc_max() {
         let mut bits = Bits::default();
-        bits.uvlc(1); // seq_header_id
-        bits.f(0, 5); // seq_profile_idc
-        bits.bit(0); // single_picture_header_flag
-        bits.f(5, 5); // seq_level_idx (> 3 -> seq_tier bit follows)
-        bits.bit(1); // seq_tier = High
-        bits.uvlc(0); // chroma_format_idc
-        bits.uvlc(0); // bit_depth_idc
-        bits.f(0, 3); // seq_lcr_id
-        bits.bit(0); // still_picture
-        bits.f(0, 2); // max_tlayer_id
-        bits.f(0, 3); // max_mlayer_id
-        bits.bit(1); // monotonic_output_order_flag
-        bits.f(3, 4); // frame_width_bits_minus_1
-        bits.f(3, 4); // frame_height_bits_minus_1
-        bits.f(15, 4); // max_frame_width_minus_1
-        bits.f(7, 4); // max_frame_height_minus_1
-        bits.bit(0); // seq_cropping_window_present_flag
-        bits.bit(0); // seq_initial_display_delay_present_flag
-        bits.bit(1); // decoder_model_info_present_flag
-        bits.f(48000, 32); // num_units_in_decoding_tick
-        bits.bit(1); // seq_decoder_model_info_present_flag
-        bits.uvlc(7); // decoder_buffer_delay
-        bits.uvlc(9); // encoder_buffer_delay
-        bits.bit(1); // low_delay_mode_flag
+        crate::test_bits::tbits! { bits; uvlc(1), f(0, 5), bit(0), f(5, 5), bit(1), uvlc(0) }
+        crate::test_bits::tbits! { bits; uvlc(0), f(0, 3), bit(0), f(0, 2), f(0, 3), bit(1) }
+        crate::test_bits::tbits! { bits; f(3, 4), f(3, 4), f(15, 4), f(7, 4), raw("001") }
+        crate::test_bits::tbits! { bits; f(48000, 32), bit(1), uvlc(7), uvlc(9), bit(1) }
         let mut general = parse(&bits.into_bytes());
         let mut model = general.decoder_model_info.unwrap();
         model.encoder_buffer_delay = u32::MAX;
         general.decoder_model_info = Some(model);
-
         let mut writer = BitWriter::new();
         assert!(matches!(
             write_sequence_header_general(&mut writer, &general),
@@ -989,7 +633,6 @@ mod tests {
             })
         ));
         assert_eq!(writer.bit_len(), 0);
-
         let mut w2 = BitWriter::new();
         assert!(matches!(
             write_sequence_decoder_model_info(&mut w2, &model),
@@ -1010,10 +653,6 @@ mod proptests {
     use crate::span::ByteOffset;
     use crate::test_bits::Bits;
     use proptest::prelude::*;
-
-    /// Builds a parser-reachable general-header byte fixture from primitive choices,
-    /// honoring every §5.4.1 gate so the parser accepts it (and so the writer never
-    /// rejects the parsed model).
     #[expect(clippy::too_many_arguments)]
     fn build_general_fixture(
         single_picture: bool,
@@ -1038,23 +677,17 @@ mod proptests {
         dep_bits: &[u8],
     ) -> Vec<u8> {
         let mut bits = Bits::default();
-        bits.uvlc(seq_header_id);
-        bits.f(profile, 5);
-        bits.bit(u8::from(single_picture));
-        bits.f(level, 5);
+        crate::test_bits::tbits! { bits; uvlc(seq_header_id), f(profile, 5) }
+        crate::test_bits::tbits! { bits; bit(u8::from(single_picture)), f(level, 5) }
         if level > 3 && !single_picture {
             bits.bit(tier_bit);
         }
-        bits.uvlc(chroma);
-        bits.uvlc(bit_depth);
-
+        crate::test_bits::tbits! { bits; uvlc(chroma), uvlc(bit_depth) }
         let (mt, mm) = if single_picture {
             (0u32, 0u32)
         } else {
-            bits.f(lcr, 3);
-            bits.bit(still);
-            bits.f(max_tlayer, 2);
-            bits.f(max_mlayer, 3);
+            crate::test_bits::tbits! { bits; f(lcr, 3), bit(still), f(max_tlayer, 2) }
+            crate::test_bits::tbits! { bits; f(max_mlayer, 3) }
             if max_mlayer > 0 {
                 let n = u32::BITS - (max_mlayer + 1 - 1).leading_zeros();
                 bits.f(max_mlayer, n);
@@ -1062,20 +695,11 @@ mod proptests {
             bits.bit(monotonic);
             (max_tlayer, max_mlayer)
         };
-
-        bits.f(3, 4); // frame_width_bits_minus_1 = 3 -> 4 bits
-        bits.f(3, 4); // frame_height_bits_minus_1 = 3 -> 4 bits
-        bits.f(15, 4); // max_frame_width_minus_1 = 15
-        bits.f(7, 4); // max_frame_height_minus_1 = 7
-
+        crate::test_bits::tbits! { bits; f(3, 4), f(3, 4), f(15, 4), f(7, 4) }
         bits.bit(u8::from(crop_present));
         if crop_present {
-            bits.uvlc(0); // left (<= 15)
-            bits.uvlc(1); // right
-            bits.uvlc(2); // top (<= 7)
-            bits.uvlc(3); // bottom
+            crate::test_bits::tbits! { bits; uvlc(0), uvlc(1), uvlc(2), uvlc(3) }
         }
-
         if !single_picture {
             bits.bit(u8::from(delay_present));
             if delay_present {
@@ -1083,11 +707,9 @@ mod proptests {
             }
             bits.bit(u8::from(decoder_model));
             if decoder_model {
-                bits.f(48000, 32); // num_units_in_decoding_tick (> 0)
-                bits.bit(0); // seq_decoder_model_info_present_flag (keep it simple)
+                crate::test_bits::tbits! { bits; f(48000, 32), bit(0) }
             }
         }
-
         let mut idx = 0usize;
         let mut next = || {
             let b = dep_bits.get(idx).copied().unwrap_or(0) & 1;
@@ -1126,15 +748,11 @@ mod proptests {
         }
         bits.into_bytes()
     }
-
     fn parse_ok(bytes: &[u8]) -> Option<SequenceHeaderGeneral> {
         let mut reader = BitReader::new(bytes, ByteOffset::new(0));
         parse_sequence_header_general(&mut reader).ok()
     }
-
     proptest! {
-        /// Every parser-reachable general header round-trips: parse(write(g)) == g, and
-        /// re-emission is byte-stable.
         #[test]
         fn roundtrip_general_header(
             single_picture in any::<bool>(),
@@ -1164,7 +782,6 @@ mod proptests {
                 delay_minus_1, decoder_model, mlayer_present, tlayer_present, multi, &dep_bits,
             );
             let Some(general) = parse_ok(&fixture) else { return Ok(()); };
-
             let mut writer = BitWriter::new();
             write_sequence_header_general(&mut writer, &general).unwrap();
             let bytes = writer.into_bytes();
@@ -1174,9 +791,6 @@ mod proptests {
             write_sequence_header_general(&mut w2, &reparsed).unwrap();
             prop_assert_eq!(w2.into_bytes(), bytes);
         }
-
-        /// The writer never panics on a parsed model regardless of field values (it
-        /// returns `Result`); covers the reject paths too.
         #[test]
         fn writer_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..48)) {
             if let Some(general) = parse_ok(&bytes) {

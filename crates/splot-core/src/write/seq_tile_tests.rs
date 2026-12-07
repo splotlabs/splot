@@ -11,7 +11,6 @@ mod tests {
     use crate::span::ByteOffset;
     use crate::test_bits::Bits;
     use crate::tile::TileParamsInput;
-
     fn tile_input(frame_width: u32, frame_height: u32) -> TileParamsInput {
         TileParamsInput {
             frame_width,
@@ -23,7 +22,6 @@ mod tests {
             seq_level_idx: LevelIdx::from_bits(0),
         }
     }
-
     fn push_still_header_until_tile(
         bits: &mut Bits,
         w_m1: u32,
@@ -32,41 +30,30 @@ mod tests {
         hb: u32,
         level: u32,
     ) {
-        bits.uvlc(0);
-        bits.f(0, 5);
-        bits.bit(1);
-        bits.f(level, 5);
-        bits.uvlc(0);
-        bits.uvlc(0);
-        bits.f(wb - 1, 4);
-        bits.f(hb - 1, 4);
-        bits.f(w_m1, wb);
-        bits.f(h_m1, hb);
+        crate::test_bits::tbits! { bits; uvlc(0), f(0, 5), bit(1), f(level, 5), uvlc(0) }
+        crate::test_bits::tbits! { bits; uvlc(0), f(wb - 1, 4), f(hb - 1, 4), f(w_m1, wb) }
+        crate::test_bits::tbits! { bits; f(h_m1, hb) }
         for _ in 0..17 {
             bits.bit(0);
         }
-        bits.bit(1); // disable_drl_reorder
+        bits.bit(1);
         for _ in 0..13 {
             bits.bit(0);
         }
-        bits.bit(1); // equal_ac_dc_q
-        bits.f(0, 5);
+        crate::test_bits::tbits! { bits; bit(1), f(0, 5) }
         for _ in 0..6 {
             bits.bit(0);
         }
-        bits.f(0, 2); // df_par_bits_minus_2
+        bits.f(0, 2);
     }
-
     fn parse_header(bytes: &[u8]) -> SequenceHeader {
         parse_sequence_header(&mut BitReader::new(bytes, ByteOffset::new(0))).unwrap()
     }
-
     fn write_header(header: &SequenceHeader) -> Vec<u8> {
         let mut w = BitWriter::new();
         write_sequence_header(&mut w, header).unwrap();
         w.into_bytes()
     }
-
     #[test]
     fn sequence_header_and_tile_configs_round_trip_byte_exact() {
         for (w_m1, h_m1, wb, hb, tail) in [
@@ -84,8 +71,6 @@ mod tests {
             assert_eq!(written, data);
             assert_eq!(parse_header(&written), header);
         }
-
-        // Filter config round-trip & rejection
         let mut b = Bits::default();
         b.raw("111110011101100");
         let fdata = b.into_bytes();
@@ -107,10 +92,8 @@ mod tests {
             fcfg
         );
     }
-
     #[test]
     fn sequence_header_and_tile_rejections_leave_writer_untouched() {
-        // Reserved-level residual is unwritable
         let mut b = Bits::default();
         push_still_header_until_tile(&mut b, 15, 7, 4, 4, 22);
         b.raw("10");
@@ -123,8 +106,6 @@ mod tests {
             }
         );
         assert_eq!(w.bit_len(), 0);
-
-        // Unaligned writer rejected
         let mut b = Bits::default();
         push_still_header_until_tile(&mut b, 15, 7, 4, 4, 0);
         b.raw("00");
@@ -136,8 +117,6 @@ mod tests {
             WriteError::WriterNotByteAligned
         );
         assert_eq!(w.bit_len(), 1);
-
-        // Missing child / film_grain_params_present rejected
         for mutate in [
             (|h: &mut SequenceHeader| h.filter = None) as fn(&mut SequenceHeader),
             |h| h.film_grain_params_present = None,
@@ -148,8 +127,6 @@ mod tests {
             assert!(write_sequence_header(&mut w, &bad).is_err());
             assert_eq!(w.bit_len(), 0);
         }
-
-        // Tile config rejections: bridge, reserved-level None params, grid mismatch, bad starts
         let mut b = Bits::default();
         b.raw("1100");
         let input = tile_input(128, 8);
@@ -161,13 +138,11 @@ mod tests {
         let mut w = BitWriter::new();
         assert!(write_sequence_tile_config(&mut w, &tcfg, bridge_in).is_err());
         assert_eq!(w.bit_len(), 0);
-
         let mut bad_starts = tcfg.clone();
         bad_starts.seq_sb_col_starts = std::sync::Arc::from(vec![0, 0]);
         let mut w = BitWriter::new();
         assert!(write_sequence_tile_config(&mut w, &bad_starts, input).is_err());
         assert_eq!(w.bit_len(), 0);
-
         let mut w = BitWriter::new();
         assert!(write_sequence_tile_config(&mut w, &tcfg, tile_input(16, 8)).is_err());
         assert_eq!(w.bit_len(), 0);

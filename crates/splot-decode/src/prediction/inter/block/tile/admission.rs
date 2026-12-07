@@ -1937,7 +1937,7 @@ mod tests {
     #[test]
     fn scheduled_reference_identity_retires_handles_before_reuse() -> crate::Result<()> {
         let mut workspace = super::ScheduledTileWorkspace::<u8>::default();
-        let mut reference = super::InterReferenceState::empty()?;
+        let mut reference = super::InterReferenceState::with_slot_count(1)?;
         let info = splot_recon::DecodedFrameInfo::new(
             splot_recon::OutputIndex::new(0),
             splot_recon::BitDepth::Eight,
@@ -1949,10 +1949,9 @@ mod tests {
         drop(writer);
         reference.put(splot_recon::ReferenceSlot::new(0)?, slot.share())?;
         assert!(!slot.is_sole_handle());
-        reference
-            .ref_valid
-            .push(true)
-            .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
+        reference.header_state.slots[0] = splot_core::headers::frame::RefSlotState::Valid(
+            splot_core::headers::frame::RefSlotFacts::minimal(8, 8, 0),
+        );
         let layout = super::MotionFieldLayout::new(2, 2, 16)
             .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
         let handle = super::MotionFieldHandle::pending_with_layout(layout);
@@ -1972,7 +1971,7 @@ mod tests {
                 .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?,
         );
         assert!(!workspace.retire_reference_handles());
-        assert_eq!(held.ref_valid.len(), 1);
+        assert_eq!(held.header_state.active_len(), 1);
         drop(held);
 
         assert!(workspace.retire_reference_handles());
@@ -2037,6 +2036,13 @@ mod tests {
         let metadata = vec![Some(source.metadata()), Some(other.metadata())];
         let layouts = vec![Some(source.layout()), Some(other.layout())];
         let mut temporal = super::TemporalMvContext::empty();
+        let mut ref_state = splot_core::headers::frame::ReferenceHeaderState::empty(2);
+        ref_state.slots[0] = splot_core::headers::frame::RefSlotState::Valid(
+            splot_core::headers::frame::RefSlotFacts::minimal(64, 64, 1),
+        );
+        ref_state.slots[1] = splot_core::headers::frame::RefSlotState::Valid(
+            splot_core::headers::frame::RefSlotFacts::minimal(64, 64, 3),
+        );
         let plan = temporal
             .begin_banded_refresh(
                 target_layout,
@@ -2051,8 +2057,7 @@ mod tests {
                     bru_ref: None,
                 },
                 &[0, 1],
-                &[true, true],
-                &[1, 3],
+                &ref_state,
                 &metadata,
                 &layouts,
                 None,

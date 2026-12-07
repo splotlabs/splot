@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 use crate::reference::buffer::RefSlots;
 use splot_core::bitio::BitReader;
@@ -1004,10 +1006,7 @@ fn sef_reference_slot_out_of_range_is_a_malformed_source_diagnostic() {
         })
         .expect("SEF OBU");
     let mut reference = super::super::InterReferenceState::<u8>::empty().expect("reference state");
-    reference.ref_valid =
-        RefSlots::from_iter_checked(core::iter::repeat_n(false, 3)).expect("reference slots fit");
-    reference.ref_order_hint =
-        RefSlots::from_iter_checked(core::iter::repeat_n(0, 3)).expect("reference slots fit");
+    reference.header_state = splot_core::headers::frame::ReferenceHeaderState::empty(3);
     for derive_sef_order_hint in [false, true] {
         let mut envelope = sef_envelope;
         let mut payload = BitWriter::new();
@@ -1068,10 +1067,8 @@ fn empty_sef_trailing_bits_use_payload_conformance_section() {
             .num_ref_frames,
     );
     let mut reference = super::super::InterReferenceState::<u8>::empty().expect("reference state");
-    reference.ref_valid = RefSlots::from_iter_checked(core::iter::repeat_n(false, num_ref_frames))
-        .expect("reference slots fit");
-    reference.ref_order_hint = RefSlots::from_iter_checked(core::iter::repeat_n(0, num_ref_frames))
-        .expect("reference slots fit");
+    reference.header_state =
+        splot_core::headers::frame::ReferenceHeaderState::empty(num_ref_frames);
     let mut core =
         super::super::parse_inter_frame_activation(envelope, &sequence, &reference, true, Some(2))
             .expect("complete SEF state");
@@ -1133,10 +1130,12 @@ fn tip_output_without_reference_pair_is_a_malformed_source_diagnostic() {
     core.quantization_params = None;
     core.inter.as_mut().expect("inter control").ref_frame_idx = [0, 1].into_iter().collect();
     let mut reference = super::super::InterReferenceState::<u8>::empty().expect("reference state");
-    reference.ref_valid =
-        RefSlots::from_iter_checked(core::iter::repeat_n(true, 2)).expect("reference slots fit");
-    reference.ref_order_hint =
-        RefSlots::from_iter_checked(core::iter::repeat_n(10, 2)).expect("reference slots fit");
+    reference.header_state = splot_core::headers::frame::ReferenceHeaderState::empty(2);
+    for slot in 0..2 {
+        reference.header_state.slots[slot] = splot_core::headers::frame::RefSlotState::Valid(
+            splot_core::headers::frame::RefSlotFacts::minimal(64, 64, 10),
+        );
+    }
 
     let error = super::super::infer_tip_output_quantization(
         &mut core,
@@ -1168,9 +1167,12 @@ fn explicit_qp_tip_output_without_reference_pair_is_malformed_during_admission()
     assert!(core.quantization_params.is_some());
     core.inter.as_mut().expect("inter control").ref_frame_idx = [0, 1].into_iter().collect();
     let mut reference = super::super::InterReferenceState::<u8>::empty().expect("reference state");
-    reference.ref_valid =
-        RefSlots::from_iter_checked(core::iter::repeat_n(true, 2)).expect("reference slots fit");
-    reference.ref_order_hint = RefSlots::from_iter_checked([12, 13]).expect("reference slots fit");
+    reference.header_state = splot_core::headers::frame::ReferenceHeaderState::empty(2);
+    for (slot, oh) in [12, 13].into_iter().enumerate() {
+        reference.header_state.slots[slot] = splot_core::headers::frame::RefSlotState::Valid(
+            splot_core::headers::frame::RefSlotFacts::minimal(64, 64, oh),
+        );
+    }
 
     let error = super::super::infer_tip_output_quantization(
         &mut core,
@@ -1198,9 +1200,12 @@ fn tip_as_ref_without_reference_pair_is_malformed_during_admission() {
     inter.ref_frame_idx = [0, 1].into_iter().collect();
     inter.num_total_refs = Some(2);
     let mut reference = super::super::InterReferenceState::<u8>::empty().expect("reference state");
-    reference.ref_valid =
-        RefSlots::from_iter_checked(core::iter::repeat_n(true, 2)).expect("reference slots fit");
-    reference.ref_order_hint = RefSlots::from_iter_checked([12, 13]).expect("reference slots fit");
+    reference.header_state = splot_core::headers::frame::ReferenceHeaderState::empty(2);
+    for (slot, oh) in [12, 13].into_iter().enumerate() {
+        reference.header_state.slots[slot] = splot_core::headers::frame::RefSlotState::Valid(
+            splot_core::headers::frame::RefSlotFacts::minimal(64, 64, oh),
+        );
+    }
 
     let error = super::super::validate_and_resolve_inter_frame_core(
         &mut core,
@@ -1215,35 +1220,6 @@ fn tip_as_ref_without_reference_pair_is_malformed_during_admission() {
     };
     assert_eq!(issue.spec_section(), Some("7.10.1"));
     assert_eq!(issue.frame_index(), Some(8));
-}
-
-#[test]
-fn tip_output_missing_reference_quantizer_is_a_typed_reference_state_error() {
-    let (mut sequence, _) = fixture_sequence_and_key_core(TWO_FRAME_INTER_FIXTURE);
-    let (mut core, offset) = tip_output_core_for_validation();
-    sequence
-        .inter
-        .as_mut()
-        .expect("fixture has inter sequence config")
-        .enable_tip_explicit_qp = false;
-    core.order_hint_lsb = Some(10);
-    core.order_hint = Some(10);
-    core.quantization_params = None;
-    core.inter.as_mut().expect("inter control").ref_frame_idx = [0, 1].into_iter().collect();
-    let mut reference = super::super::InterReferenceState::<u8>::empty().expect("reference state");
-    reference.ref_valid =
-        RefSlots::from_iter_checked(core::iter::repeat_n(true, 2)).expect("reference slots fit");
-    reference.ref_order_hint = RefSlots::from_iter_checked([9, 12]).expect("reference slots fit");
-
-    let error =
-        super::super::infer_tip_output_quantization(&mut core, &sequence, &reference, offset, None)
-            .expect_err("TIP reference quantizer metadata");
-    assert!(matches!(
-        error,
-        DecodeError::ReferenceState {
-            source: crate::error::DecodeReferenceStateError::MissingQuantizerMetadata { slot: 0 },
-        }
-    ));
 }
 
 #[test]
@@ -1476,10 +1452,8 @@ fn impossible_sef_state_is_a_typed_header_state_error() {
             .num_ref_frames,
     );
     let mut reference = super::super::InterReferenceState::<u8>::empty().expect("reference state");
-    reference.ref_valid = RefSlots::from_iter_checked(core::iter::repeat_n(false, num_ref_frames))
-        .expect("reference slots fit");
-    reference.ref_order_hint = RefSlots::from_iter_checked(core::iter::repeat_n(0, num_ref_frames))
-        .expect("reference slots fit");
+    reference.header_state =
+        splot_core::headers::frame::ReferenceHeaderState::empty(num_ref_frames);
     let mut core =
         super::super::parse_inter_frame_activation(envelope, &sequence, &reference, true, Some(2))
             .expect("complete SEF state");
@@ -1505,8 +1479,10 @@ fn ras_unlisted_long_term_reference_is_a_malformed_source_diagnostic() {
     inter.num_total_refs = Some(1);
     inter.ref_frame_idx = [0].into_iter().collect();
     let mut reference = super::super::InterReferenceState::<u8>::empty().expect("reference state");
-    reference.ref_long_term_id =
-        RefSlots::from_iter_checked([Some(5)]).expect("reference slots fit");
+    reference.header_state = splot_core::headers::frame::ReferenceHeaderState::empty(1);
+    let mut facts = splot_core::headers::frame::RefSlotFacts::minimal(64, 64, 0);
+    facts.long_term_id = Some(5);
+    reference.header_state.slots[0] = splot_core::headers::frame::RefSlotState::Valid(facts);
 
     let error = super::super::validate_ras_reference_ids(&core, &reference, offset, Some(1))
         .expect_err("unlisted RAS reference");
@@ -1972,20 +1948,22 @@ fn bru_inactive_zero_remaining_trailing_bits_and_incompatible_refs_fail_closed()
             .clone();
     let (mut sequence, _) = fixture_sequence_and_key_core(BRU_INACTIVE_REFRESH_8BIT_FIXTURE);
     let mut reference = super::super::InterReferenceState::<u8>::with_slot_count(8).unwrap();
-    reference.ref_valid =
-        RefSlots::from_iter_checked([true, true, true, true, false, false, false, false]).unwrap();
-    reference.ref_order_hint = RefSlots::from_iter_checked([0, 2, 3, 4, 0, 0, 0, 0]).unwrap();
-    reference.ref_order_hint_lsbs = RefSlots::from_iter_checked([0, 2, 3, 4, 0, 0, 0, 0]).unwrap();
-    reference.ref_implicit_output_frame = RefSlots::from_iter_checked([false; 8]).unwrap();
-    reference.ref_immediate_output_frame = RefSlots::from_iter_checked([true; 8]).unwrap();
-    reference.ref_frame_width = RefSlots::from_iter_checked([128; 8]).unwrap();
-    reference.ref_frame_height = RefSlots::from_iter_checked([64; 8]).unwrap();
-    reference.ref_base_q_idx = RefSlots::from_iter_checked([220; 8]).unwrap();
-    reference.ref_chroma_ac_deltas = RefSlots::from_iter_checked([[0, 0]; 8]).unwrap();
-    reference.ref_num_total_refs = RefSlots::from_iter_checked([4; 8]).unwrap();
-    reference.ref_counter = RefSlots::from_iter_checked([0, 2, 3, 4, 0, 0, 0, 0]).unwrap();
-    reference.ref_is_inter =
-        RefSlots::from_iter_checked([false, true, true, true, false, false, false, false]).unwrap();
+    reference.header_state = splot_core::headers::frame::ReferenceHeaderState::empty(8);
+    for (slot, (oh, is_inter)) in [(0, false), (2, true), (3, true), (4, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut facts = splot_core::headers::frame::RefSlotFacts::minimal(128, 64, oh);
+        facts.base_q_idx = 220;
+        facts.num_total_refs = 4;
+        facts.frame_type = if is_inter {
+            splot_core::headers::frame::FrameType::Inter
+        } else {
+            splot_core::headers::frame::FrameType::Key
+        };
+        reference.header_state.slots[slot] = splot_core::headers::frame::RefSlotState::Valid(facts);
+        reference.header_state.counters[slot] = oh;
+    }
 
     let intact_core = super::super::parse_inter_frame_core(
         frame5_obu,
@@ -2018,7 +1996,7 @@ fn bru_inactive_zero_remaining_trailing_bits_and_incompatible_refs_fail_closed()
         first_picture_in_tu: true,
         active_sequence: Some(&sequence),
         mfh_record: None,
-        reference_state: reference.header_view(),
+        reference_state: Some(&reference.header_state),
     };
     splot_core::headers::frame::parse_frame_header_core_observed(
         &mut obs_reader,
@@ -2081,7 +2059,10 @@ fn bru_inactive_zero_remaining_trailing_bits_and_incompatible_refs_fail_closed()
     )
     .expect("intact bru_inactive core validates");
 
-    reference.ref_frame_width[bru_slot] = 64;
+    reference.header_state.slots[bru_slot]
+        .facts_mut()
+        .unwrap()
+        .width = 64;
     let err = super::super::validate_and_resolve_inter_frame_core(
         &mut intact_core.clone(),
         &sequence,
@@ -2090,7 +2071,10 @@ fn bru_inactive_zero_remaining_trailing_bits_and_incompatible_refs_fail_closed()
         Some(5),
     )
     .unwrap_err();
-    reference.ref_frame_width[bru_slot] = 128;
+    reference.header_state.slots[bru_slot]
+        .facts_mut()
+        .unwrap()
+        .width = 128;
     let DecodeError::MalformedSource { issue } = &err else {
         panic!("expected malformed source on mismatched bru_ref size, got {err}");
     };

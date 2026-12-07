@@ -55,7 +55,6 @@ pub(crate) fn run(root: &Path, check: bool) -> Result<()> {
 fn render(root: &Path) -> Result<String> {
     let mut manifest = String::new();
     let mut record = |name: &str, bytes: &[u8]| writeln!(manifest, "{}  {name}", sha256_hex(bytes));
-
     let mut config = read_toml(root, ".cargo/config.toml")?;
     config.remove("alias");
     if let Some(env) = config.get_mut("env").and_then(toml::Value::as_table_mut) {
@@ -68,7 +67,6 @@ fn render(root: &Path) -> Result<String> {
         ".cargo/config.toml (build settings)",
         toml::to_string(&config)?.as_bytes(),
     )?;
-
     let workspace = read_toml(root, "Cargo.toml")?;
     let workspace_config = workspace
         .get("workspace")
@@ -94,7 +92,6 @@ fn render(root: &Path) -> Result<String> {
         "Cargo.toml (release profile)",
         toml::to_string(profile)?.as_bytes(),
     )?;
-
     let toolchain = read_toml(root, "rust-toolchain.toml")?;
     let channel = toolchain
         .get("toolchain")
@@ -102,7 +99,6 @@ fn render(root: &Path) -> Result<String> {
         .and_then(toml::Value::as_str)
         .context("Read the Rust toolchain channel.")?;
     record("rust-toolchain.toml (channel)", channel.as_bytes())?;
-
     let lockfile: Lockfile = toml::from_str(&fs::read_to_string(root.join("Cargo.lock"))?)?;
     for target in TARGETS {
         record(
@@ -110,7 +106,6 @@ fn render(root: &Path) -> Result<String> {
             &product_dependencies(root, &lockfile, target)?,
         )?;
     }
-
     for path in [
         "LICENSE.md",
         "docs/references/THIRD-PARTY-NOTICES.md",
@@ -245,7 +240,6 @@ impl Lockfile {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn product_dependencies_use_exact_external_sources() {
         let lockfile = toml::from_str::<Lockfile>(
@@ -290,7 +284,6 @@ mod tests {
             .is_err()
         );
     }
-
     #[test]
     fn product_dependencies_ignore_local_paths_and_versions() {
         let empty_lockfile = Lockfile {

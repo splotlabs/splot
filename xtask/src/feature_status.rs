@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The AV2 feature-tracking matrix: load, render, and validate
-//! `docs/IMPLEMENTATION-MATRIX.toml`, the canonical source of truth.
+//! The AV2 feature-tracking matrix: load, render, and validate `docs/IMPLEMENTATION-MATRIX.toml`, the canonical source of truth.
 //!
 //! - `cargo xtask feature-status`       renders the matrix (table/json/markdown).
 //! - `cargo xtask check-feature-status` validates the matrix and any committed renders.
@@ -133,11 +132,7 @@ const IMPL_STAGES: &[&str] = &[
 
 /// Columns rendered by the table and markdown formats: `(header, stage)`.
 ///
-/// This is a curated projection of [`STAGE_NAMES`]: `perf` is omitted to keep the
-/// table readable (it is uniformly low-signal today). `decode_check` is included
-/// because, for a validator-first project, "the validator/inspector can check this"
-/// is a primary proof stage. `cargo xtask feature-status --format json` always
-/// emits all ten stages.
+/// This is a curated projection of [`STAGE_NAMES`]: `perf` is omitted to keep the table readable (it is uniformly low-signal today). `decode_check` is included because, for a validator-first project, "the validator/inspector can check this" is a primary proof stage. `cargo xtask feature-status --format json` always emits all ten stages.
 const TABLE_COLUMNS: &[(&str, &str)] = &[
     ("Mapped", "mapped"),
     ("Types", "types"),
@@ -153,12 +148,10 @@ const TABLE_COLUMNS: &[(&str, &str)] = &[
 /// Feature-ID prefixes recognized by the source/docs token scanner.
 const FEATURE_ID_PREFIXES: &[&str] = &["AV2", "ENC", "CONF", "CLI", "XTASK", "DOC"];
 
-/// Documented allowlist of feature-ID-shaped tokens that are intentional
-/// placeholders/examples in documentation and templates, not real features.
+/// Documented allowlist of feature-ID-shaped tokens that are intentional placeholders/examples in documentation and templates, not real features.
 const ALLOWLISTED_TOKENS: &[&str] = &["AV2-SECTION-SLUG"];
 
-/// Documented validator diagnostic rule-id prefixes. Diagnostic rule ids use a
-/// kebab/slash namespace that is separate from Feature IDs.
+/// Documented validator diagnostic rule-id prefixes. Diagnostic rule ids use a kebab/slash namespace that is separate from Feature IDs.
 const DIAGNOSTIC_PREFIXES: &[&str] = &[
     "obu-header/",
     "obu-reserved/",
@@ -214,9 +207,7 @@ pub(crate) enum CoverageFormat {
 
 /// Columns of the per-spec-section coverage table: `(header, stage)`.
 ///
-/// A narrower projection than [`TABLE_COLUMNS`]: the coverage table answers
-/// "is this spec item parsed/validated/tested?" at a glance; the full ledger
-/// is available from `cargo xtask feature-status`.
+/// A narrower projection than [`TABLE_COLUMNS`]: the coverage table answers "is this spec item parsed/validated/tested?" at a glance; the full ledger is available from `cargo xtask feature-status`.
 const COVERAGE_COLUMNS: &[(&str, &str)] = &[
     ("Mapped", "mapped"),
     ("Parse", "parse"),
@@ -388,7 +379,6 @@ fn render_table(features: &[&Feature]) -> String {
         header.push((*label).to_owned());
     }
     header.push("Module".to_owned());
-
     let mut rows: Vec<Vec<String>> = vec![header];
     for f in features {
         let mut row = vec![
@@ -403,7 +393,6 @@ fn render_table(features: &[&Feature]) -> String {
         row.push(f.module.clone());
         rows.push(row);
     }
-
     let columns = rows.first().map_or(0, Vec::len);
     let mut widths = vec![0usize; columns];
     for row in &rows {
@@ -413,7 +402,6 @@ fn render_table(features: &[&Feature]) -> String {
             }
         }
     }
-
     let mut out = String::new();
     for (r, row) in rows.iter().enumerate() {
         let mut line = String::new();
@@ -494,21 +482,18 @@ fn render_markdown(matrix: &Matrix, features: &[&Feature]) -> String {
          experimental, `n/a` not-applicable."
     );
     let _ = writeln!(out);
-
     let mut header = String::from("| ID | Name | Category | Kind |");
     for (label, _) in TABLE_COLUMNS {
         let _ = write!(header, " {label} |");
     }
     header.push_str(" Module |");
     let _ = writeln!(out, "{header}");
-
     let mut sep = String::from("|---|---|---|---|");
     for _ in TABLE_COLUMNS {
         sep.push_str("---|");
     }
     sep.push_str("---|");
     let _ = writeln!(out, "{sep}");
-
     for f in features {
         let mut row = format!(
             "| `{}` | {} | {} | {} |",
@@ -574,9 +559,7 @@ pub(crate) fn run_writer_coverage(
     Ok(())
 }
 
-/// The writable features: every `bitstream-syntax` feature whose `write` stage is in scope, plus every
-/// feature with a landed writer (`write` `done` / `partial`). Sorted by spec section then id so the
-/// rendered document is deterministic.
+/// The writable features: every `bitstream-syntax` feature whose `write` stage is in scope, plus every feature with a landed writer (`write` `done` / `partial`). Sorted by spec section then id so the rendered document is deterministic.
 fn writer_rows(matrix: &Matrix) -> Vec<&Feature> {
     let mut rows: Vec<&Feature> = matrix
         .feature
@@ -595,8 +578,7 @@ fn writer_rows(matrix: &Matrix) -> Vec<&Feature> {
     rows
 }
 
-/// A numeric-aware sort key for a feature's first spec section (`"5.13"` -> `[5, 13]`); a
-/// non-numeric component (a lettered annex such as `"B"`) and a missing section both sort last.
+/// A numeric-aware sort key for a feature's first spec section (`"5.13"` -> `[5, 13]`); a non-numeric component (a lettered annex such as `"B"`) and a missing section both sort last.
 fn writer_section_sort_key(f: &Feature) -> (Vec<u32>, String) {
     match f.spec_sections.first() {
         Some(s) if !s.is_empty() => (
@@ -664,7 +646,6 @@ fn writer_coverage_markdown(matrix: &Matrix) -> String {
          written yet, `pending` waiting on external proof, `blocked` blocked, `exp` experimental."
     );
     let _ = writeln!(out);
-
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for f in &rows {
         *counts.entry(f.status.write.as_str()).or_insert(0) += 1;
@@ -675,7 +656,6 @@ fn writer_coverage_markdown(matrix: &Matrix) -> String {
         let _ = writeln!(out, "| `{}` | {} |", abbrev(status), n);
     }
     let _ = writeln!(out);
-
     let _ = writeln!(out, "| Section | Feature | Name | Write | Module |");
     let _ = writeln!(out, "|---|---|---|:-:|---|");
     for f in &rows {
@@ -782,38 +762,32 @@ fn coverage_text(matrix: &Matrix) -> String {
     );
     let _ = writeln!(out, "{} feature(s) total.", matrix.feature.len());
     let _ = writeln!(out);
-
     let _ = writeln!(out, "By category:");
     for (key, n) in count_by(matrix, |f| f.category.as_str()) {
         let _ = writeln!(out, "  {key:<14} {n}");
     }
     let _ = writeln!(out);
-
     let _ = writeln!(out, "By kind:");
     for (key, n) in count_by(matrix, |f| f.kind.as_str()) {
         let _ = writeln!(out, "  {key:<20} {n}");
     }
     let _ = writeln!(out);
-
     let _ = writeln!(out, "Stage completion (rows with stage = done):");
     for (stage, n) in done_counts(matrix) {
         let _ = writeln!(out, "  {stage:<14} {n}");
     }
     let _ = writeln!(out);
-
     let _ = writeln!(out, "Normative features by spec section:");
     for (section, ids) in normative_by_section(matrix) {
         let _ = writeln!(out, "  {section:<10} {}", ids.join(", "));
     }
     let _ = writeln!(out);
-
     let bp = blocked_pending(matrix);
     let _ = writeln!(out, "Blocked / pending ({}):", bp.len());
     for (id, stage, status) in bp {
         let _ = writeln!(out, "  - {id}: {stage} {status}");
     }
     let _ = writeln!(out);
-
     let mp = missing_proof(matrix);
     let _ = writeln!(
         out,
@@ -833,9 +807,7 @@ struct MirrorIndex {
 
 /// Parses the mirror's `index.md` table into a [`MirrorIndex`].
 ///
-/// Tolerant by design: unparsable lines are skipped, so a regenerated mirror
-/// can never break coverage rendering — unresolved sections fall back to plain
-/// text.
+/// Tolerant by design: unparsable lines are skipped, so a regenerated mirror can never break coverage rendering — unresolved sections fall back to plain text.
 fn parse_mirror_index(text: &str) -> MirrorIndex {
     let mut entries = BTreeMap::new();
     for line in text.lines() {
@@ -878,8 +850,7 @@ fn load_mirror_index(root: &Path) -> MirrorIndex {
     )
 }
 
-/// Sort key ordering spec sections numerically (`5.2` before `5.10`), with
-/// annexes after every numbered chapter.
+/// Sort key ordering spec sections numerically (`5.2` before `5.10`), with annexes after every numbered chapter.
 fn section_sort_key(section: &str) -> (u8, String, Vec<u64>) {
     if let Some(rest) = section.strip_prefix("Annex ") {
         let mut parts = rest.splitn(2, '.');
@@ -960,7 +931,6 @@ fn coverage_markdown(matrix: &Matrix, index: &MirrorIndex) -> String {
             .then_with(|| a.1.id.cmp(&b.1.id))
     });
     without_section.sort_by(|a, b| a.id.cmp(&b.id));
-
     let mut out = String::new();
     let _ = writeln!(out, "# Spec coverage");
     let _ = writeln!(out);
@@ -999,7 +969,6 @@ fn coverage_markdown(matrix: &Matrix, index: &MirrorIndex) -> String {
          validator and decoder IDs are registered in \
          [DIAGNOSTICS.md](./DIAGNOSTICS.md)."
     );
-
     let mut current_chapter = String::new();
     for (section, f) in rows {
         let chapter = chapter_heading(section);
@@ -1043,7 +1012,6 @@ fn coverage_markdown(matrix: &Matrix, index: &MirrorIndex) -> String {
         }
         let _ = writeln!(out, "{row}");
     }
-
     let _ = writeln!(out);
     let _ = writeln!(out, "## Features without a spec section");
     let _ = writeln!(out);
@@ -1070,7 +1038,6 @@ pub(crate) fn run_check_feature_status(root: &Path) -> Result<()> {
     checker.scan_todos()?;
     checker.scan_tokens()?;
     checker.scan_diagnostics()?;
-
     if checker.problems.is_empty() {
         eprintln!(
             "check-feature-status: ok ({} feature(s))",
@@ -1114,8 +1081,7 @@ impl Checker {
         }
     }
 
-    /// Returns `true` if `token` resolves to a known id, a `<known-id>.suffix`
-    /// diagnostic sub-rule, a replaced id, or an allowlisted placeholder.
+    /// Returns `true` if `token` resolves to a known id, a `<known-id>.suffix` diagnostic sub-rule, a replaced id, or an allowlisted placeholder.
     fn token_ok(&self, token: &str) -> bool {
         if self.known.contains(token)
             || self.replaced.contains(token)
@@ -1134,7 +1100,6 @@ impl Checker {
                 matrix.version
             ));
         }
-
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         for f in &matrix.feature {
             if !seen.insert(f.id.as_str()) {
@@ -1350,12 +1315,9 @@ pub(crate) fn display_path(root: &Path, path: &Path) -> String {
         .to_string()
 }
 
-/// Returns `true` if `s` looks like a validator diagnostic rule id: lowercase
-/// kebab segments, optionally `/`-separated — e.g. `obu-header/foo` or `parse-error`.
+/// Returns `true` if `s` looks like a validator diagnostic rule id: lowercase kebab segments, optionally `/`-separated — e.g. `obu-header/foo` or `parse-error`.
 ///
-/// Slash-less ids are recognized too, so an un-namespaced rule id is still checked
-/// against the documented prefixes (and therefore rejected) rather than silently
-/// skipped.
+/// Slash-less ids are recognized too, so an un-namespaced rule id is still checked against the documented prefixes (and therefore rejected) rather than silently skipped.
 pub(crate) fn is_diagnostic_id(s: &str) -> bool {
     if !s.bytes().next().is_some_and(|b| b.is_ascii_lowercase()) {
         return false;
@@ -1375,11 +1337,9 @@ pub(crate) fn is_diagnostic_id(s: &str) -> bool {
     !s.split(['/', '-']).any(str::is_empty)
 }
 
-/// Extracts double-quoted substrings from `text`, honoring `\"` / `\\` escapes so
-/// an escaped quote cannot desync the literal/code parity.
+/// Extracts double-quoted substrings from `text`, honoring `\"` / `\\` escapes so an escaped quote cannot desync the literal/code parity.
 ///
-/// NOTE: raw strings (`r#"…"#`) are not specially handled; diagnostic rule ids
-/// should use plain string literals so they are visible to this scanner.
+/// NOTE: raw strings (`r#"…"#`) are not specially handled; diagnostic rule ids should use plain string literals so they are visible to this scanner.
 fn string_literals(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut chars = text.chars();
@@ -1404,8 +1364,7 @@ fn string_literals(text: &str) -> Vec<String> {
     out
 }
 
-/// Recursively collects files under `dir` with one of `extensions`, skipping
-/// `target`, `.git`, and `corpus` directories.
+/// Recursively collects files under `dir` with one of `extensions`, skipping `target`, `.git`, and `corpus` directories.
 pub(crate) fn collect_files(dir: &Path, extensions: &[&str]) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -1445,8 +1404,6 @@ fn is_skipped_dir(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A minimal but complete one-feature matrix for tests.
     const SAMPLE: &str = r#"
 matrix_version = 1
 last_reviewed = "2026-06-06"
@@ -1490,19 +1447,16 @@ diagnostics = []
         checker.intrinsic(&matrix);
         checker.problems
     }
-
     #[test]
     fn sample_matrix_is_clean() {
         assert!(intrinsic_problems(SAMPLE).is_empty());
     }
-
     #[test]
     fn duplicate_ids_are_rejected() {
         let dup = format!("{SAMPLE}{}", SAMPLE.trim_start_matches(|c| c != '['));
         let problems = intrinsic_problems(&dup);
         assert!(problems.iter().any(|p| p.contains("duplicate feature id")));
     }
-
     #[test]
     fn invalid_status_is_rejected() {
         let bad = SAMPLE.replace(r#"parse = "done""#, r#"parse = "almost""#);
@@ -1513,35 +1467,30 @@ diagnostics = []
                 .any(|p| p.contains("invalid status `almost`"))
         );
     }
-
     #[test]
     fn invalid_category_is_rejected() {
         let bad = SAMPLE.replace(r#"category = "normative""#, r#"category = "made-up""#);
         let problems = intrinsic_problems(&bad);
         assert!(problems.iter().any(|p| p.contains("unknown category")));
     }
-
     #[test]
     fn invalid_crate_is_rejected() {
         let bad = SAMPLE.replace(r#"crate = "splot-core""#, r#"crate = "splot-bogus""#);
         let problems = intrinsic_problems(&bad);
         assert!(problems.iter().any(|p| p.contains("unknown crate")));
     }
-
     #[test]
     fn invalid_owner_is_rejected() {
         let bad = SAMPLE.replace(r#"owner = "core""#, r#"owner = "codec""#);
         let problems = intrinsic_problems(&bad);
         assert!(problems.iter().any(|p| p.contains("unknown owner")));
     }
-
     #[test]
     fn invalid_id_is_rejected() {
         let bad = SAMPLE.replace("AV2-5.2.2-OBU-HEADER", "av2-bad");
         let problems = intrinsic_problems(&bad);
         assert!(problems.iter().any(|p| p.contains("id regex")));
     }
-
     #[test]
     fn done_without_proof_is_rejected() {
         let bad = SAMPLE
@@ -1560,7 +1509,6 @@ diagnostics = []
                 .any(|p| p.contains("[feature.proof] is empty"))
         );
     }
-
     #[test]
     fn id_regex_accepts_and_rejects() {
         assert!(is_valid_feature_id("AV2-5.2.2-OBU-HEADER"));
@@ -1572,7 +1520,6 @@ diagnostics = []
         assert!(!is_valid_feature_id("av2-lower"));
         assert!(!is_valid_feature_id("4.11.6"));
     }
-
     #[test]
     fn token_extraction_ignores_prose_and_keeps_ids() {
         let text = "See AV2-5.2.2-OBU-HEADER. This is AV2-specific and AV2-permitted. \
@@ -1583,7 +1530,6 @@ diagnostics = []
         assert!(!tokens.iter().any(|t| t.contains("specific")));
         assert!(!tokens.iter().any(|t| t.contains("permitted")));
     }
-
     #[test]
     fn suffix_rule_accepts_diagnostic_sub_rules() {
         assert!(is_suffixed(
@@ -1594,12 +1540,10 @@ diagnostics = []
         assert!(!is_suffixed(&extended, "AV2-5.2.2-OBU-HEADER"));
         assert!(!is_suffixed("AV2-5.2.2-OBU-HEADER", "AV2-5.2.2-OBU-HEADER"));
     }
-
     #[test]
     fn diagnostic_id_grammar() {
         assert!(is_diagnostic_id("obu-header/global-xlayer-required"));
         assert!(is_diagnostic_id("bitstream/parse-error"));
-        // Slash-less kebab ids are recognized so they get prefix-checked.
         assert!(is_diagnostic_id("parse-error"));
         assert!(!is_diagnostic_id("6.2.2"));
         assert!(!is_diagnostic_id("a message with spaces"));
@@ -1607,7 +1551,6 @@ diagnostics = []
         assert!(!is_diagnostic_id("plain"));
         assert!(!is_diagnostic_id("-leading"));
     }
-
     #[test]
     fn string_literals_handle_escapes() {
         let src = r#"let a = "obu-header/ok"; let b = "say \"hi\" then frame/sneaky";"#;
@@ -1616,7 +1559,6 @@ diagnostics = []
         assert_eq!(literals.iter().filter(|s| s.contains("say")).count(), 1);
         assert!(!literals.iter().any(|s| s == "frame/sneaky"));
     }
-
     #[test]
     fn markdown_render_has_expected_shape() {
         let matrix = parse_matrix(SAMPLE).unwrap();
@@ -1640,8 +1582,6 @@ diagnostics = []
             "render not deterministic"
         );
     }
-
-    /// A two-row mirror index covering one numeric section and one annex.
     const SAMPLE_INDEX: &str = "\
 | Section | Title | File | Page |
 |---|---|---|---|
@@ -1674,7 +1614,6 @@ diagnostics = []
             ]
         );
     }
-
     #[test]
     fn coverage_glyphs_cover_every_allowed_status() {
         for status in STATUSES {
@@ -1686,7 +1625,6 @@ diagnostics = []
         }
         assert_eq!(coverage_glyph("nonsense"), "?");
     }
-
     #[test]
     fn mirror_index_parses_numeric_and_annex_rows() {
         let index = parse_mirror_index(SAMPLE_INDEX);
@@ -1706,7 +1644,6 @@ diagnostics = []
         );
         assert_eq!(index.entries.len(), 2);
     }
-
     #[test]
     fn mirror_index_skips_malformed_link_cells_without_panicking() {
         let malformed = "\
@@ -1722,7 +1659,6 @@ diagnostics = []
         );
         assert_eq!(index.entries.len(), 1);
     }
-
     #[test]
     fn coverage_markdown_renders_linked_rows_and_sectionless_tail() {
         let text = format!(
@@ -1761,7 +1697,6 @@ diagnostics = []
             "render not deterministic"
         );
     }
-
     #[test]
     fn coverage_markdown_falls_back_to_plain_text_without_mirror() {
         let matrix = parse_matrix(SAMPLE).unwrap();
@@ -1774,7 +1709,6 @@ diagnostics = []
             "unresolved section should render as plain text with the feature name:\n{rendered}"
         );
     }
-
     #[test]
     fn writer_coverage_markdown_renders_writable_rows_deterministically() {
         let matrix = parse_matrix(SAMPLE).unwrap();

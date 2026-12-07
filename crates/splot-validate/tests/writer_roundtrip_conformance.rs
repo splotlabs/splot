@@ -2,24 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Cross-tool agreement (`ENC-BITSTREAM-WRITER`): when the `splot-core` WRITER re-emits an
-//! already-conformant bitstream, the re-emission must still pass the `splot-validate` VALIDATOR with
-//! zero error diagnostics. (This is *not* a claim that every writer output is conformant — the writer
-//! serializes any encodable model, including a non-conformant one; it reproduces its input rather than
-//! validating it.) This is the complement of the `parse → write → reparse` round-trip harness
-//! (`splot-core` `write::roundtrip_obu`): there the writer is checked against the parser, here the
-//! re-emission of a conformant stream is checked against the validator.
-//!
-//! `splot-validate` already depends on `splot-core`, so this integration test can drive both the
-//! writer (`splot_core::write::*`) and the validator (`splot_validate::Validator`) in one process,
-//! obeying the one-way crate dependency rule (nothing — including this test crate — makes the writer
-//! depend on the validator).
-//!
-//! It reuses the three committed fixtures whose OBUs are all *writable* types (temporal
-//! delimiter + padding / metadata HDR_CLL — `tests/fixtures/{padding,metadata-short,metadata-group}.av2`).
-//! They hold no coded extended layer unit, so § 7.3.1 makes each fire
-//! `obu-order/temporal-unit-without-coded-layer` and nothing else; that one finding is set aside. It
-//! re-emits each through the complete-OBU writer and asserts the re-emission is byte-exact and still
-//! otherwise validator-clean.
 
 #![expect(clippy::expect_used, clippy::panic)]
 
@@ -32,14 +14,9 @@ use splot_core::write::{
 };
 use splot_validate::Validator;
 
-/// The committed conformant fixtures whose OBUs are all writable types, so the whole stream can be
-/// re-emitted through the writer. (Frame-carrying fixtures are excluded: tile-group / SEF / TIP OBUs
-/// have no body writer yet.)
 const CONFORMANT_WRITABLE_FIXTURES: &[&str] =
     &["padding.av2", "metadata-short.av2", "metadata-group.av2"];
 
-/// The repository `tests/fixtures/` directory, resolved from this crate's manifest dir so the test is
-/// location-independent (mirrors `crates/splot-cli/tests/fixture_manifest.rs`).
 fn fixtures_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures")
@@ -47,10 +24,6 @@ fn fixtures_root() -> PathBuf {
         .expect("tests/fixtures/ exists")
 }
 
-/// Re-emits an Annex B stream by parsing every OBU and writing it back through the complete-OBU
-/// writer (`write_complete_obu` + the `leb128(num_bytes_in_obu)` size prefix), asserting each OBU
-/// also round-trips via `roundtrip_obu`. Panics (the test signal) if the stream holds a non-writable
-/// OBU type.
 fn rewrite_annexb(bytes: &[u8]) -> Vec<u8> {
     let obus = parse_annex_b_obus(bytes).expect("fixture parses as Annex B");
     let mut out = BitWriter::new();
@@ -87,16 +60,13 @@ fn only_lacks_coded_layer(report: &splot_validate::ValidationReport) -> bool {
 fn writer_reemission_of_conformant_fixtures_stays_conformant() {
     let root = fixtures_root();
     let validator = Validator::new(false);
-
     for name in CONFORMANT_WRITABLE_FIXTURES {
         let original =
             std::fs::read(root.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"));
-
         assert!(
             only_lacks_coded_layer(&validator.validate_bytes(&original)),
             "fixture {name} is not validator-clean to begin with"
         );
-
         let rewritten = rewrite_annexb(&original);
         assert_eq!(
             rewritten, original,

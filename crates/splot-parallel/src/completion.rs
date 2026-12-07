@@ -7,8 +7,7 @@ use parking_lot::{Condvar, Mutex};
 use std::sync::OnceLock;
 use std::sync::atomic::{Ordering, fence};
 
-/// A write-once slot a driver can wait on. Publishing wakes the row
-/// scheduler the publishing thread works for and every parked waiter.
+/// A write-once slot a driver can wait on. Publishing wakes the row scheduler the publishing thread works for and every parked waiter.
 #[derive(Debug)]
 pub struct CompletionCell<V> {
     value: OnceLock<V>,
@@ -114,10 +113,8 @@ impl<V> Default for CompletionCell<V> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
-
+    use std::sync::Arc;
     #[test]
     fn set_then_get_and_double_set_is_rejected() {
         let cell = CompletionCell::new();
@@ -127,7 +124,6 @@ mod tests {
         assert_eq!(cell.set(8), Err(8));
         assert_eq!(*cell.wait(), 7);
     }
-
     #[test]
     fn wait_parks_until_another_thread_publishes() {
         let cell = Arc::new(CompletionCell::new());
@@ -139,7 +135,6 @@ mod tests {
         assert_eq!(*cell.wait(), 3);
         thread.join().unwrap();
     }
-
     #[test]
     fn reset_clears_a_retired_value() {
         let mut cell = CompletionCell::completed(1);

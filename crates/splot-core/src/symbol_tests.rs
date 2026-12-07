@@ -8,12 +8,6 @@ fn default_binary_cdf() -> [i32; 3] {
     [16_384, 0, 0]
 }
 
-/// Adapts a real generated AV2 § 9.3 default CDF row through the § 8.2.6
-/// update step (always decoding symbol 0, so every cumulative entry is
-/// incremented toward `1 << 15`) until two adjacent cumulative entries become
-/// equal, re-deriving the CDF shape each step exactly as `read_symbol` does.
-/// Returns the adapted row and its arity; the caller asserts that the
-/// equal-adjacent state was actually reached.
 fn adapt_default_row_to_equal_adjacent() -> ([i32; 8], usize) {
     let mut cdf = crate::tables::cdf::DEFAULT_CCTX_TYPE_CDF.map(i32::from);
     let n = cdf.len() - 1;
@@ -34,11 +28,9 @@ fn init_symbol_tracks_boundary_sizes() {
     let empty = SymbolDecoder::new(&[]).unwrap();
     assert_eq!(empty.consumed_bits().get(), 0);
     assert_eq!(empty.symbol_max_bits(), -15);
-
     let one = SymbolDecoder::new(&[0x80]).unwrap();
     assert_eq!(one.consumed_bits().get(), 8);
     assert_eq!(one.symbol_max_bits(), -7);
-
     let two = SymbolDecoder::new(&[0x80, 0x00]).unwrap();
     assert_eq!(two.consumed_bits().get(), 15);
     assert_eq!(two.symbol_max_bits(), 1);
@@ -64,7 +56,6 @@ fn finish_validates_trailing_one_and_padding() {
     assert_eq!(summary.consumed_bits.get(), 8);
     assert_eq!(summary.trailing_bit_position.get(), 0);
     assert_eq!(summary.padding_end_position.get(), 8);
-
     let two = SymbolDecoder::new(&[0x80, 0x00]).unwrap();
     let summary = two.finish().unwrap();
     assert_eq!(summary.consumed_bits.get(), 16);
@@ -84,7 +75,6 @@ fn finish_rejects_empty_payload_and_bad_padding() {
             ..
         })
     ));
-
     let missing_one = SymbolDecoder::new(&[0x00]).unwrap();
     assert!(matches!(
         missing_one.finish(),
@@ -93,7 +83,6 @@ fn finish_rejects_empty_payload_and_bad_padding() {
             ..
         })
     ));
-
     let nonzero_padding = SymbolDecoder::new(&[0xA0]).unwrap();
     assert!(matches!(
         nonzero_padding.finish(),
@@ -119,7 +108,6 @@ fn finish_accepts_symbol_max_bits_minus_fourteen() {
 fn read_bool_and_literal_return_pseudo_raw_bits() {
     let mut bool_decoder = SymbolDecoder::new(&[0b1000_0000, 0]).unwrap();
     assert!(bool_decoder.read_bool().unwrap());
-
     let mut literal_decoder = SymbolDecoder::new(&[0b1011_0000, 0]).unwrap();
     assert_eq!(literal_decoder.read_literal(4).unwrap(), 0b1011);
     assert_eq!(literal_decoder.symbol_count(), 4);
@@ -134,11 +122,9 @@ fn checkpoint_preserves_arithmetic_state() {
     assert_eq!(initial.symbol_max_bits, decoder.symbol_max_bits());
     assert_eq!(initial.symbol_value, decoder.symbol_value());
     assert_eq!(initial.symbol_range, SYMBOL_RANGE_INIT);
-
     let mut cdf = default_binary_cdf();
     decoder.read_symbol(&mut cdf).unwrap();
     let checkpoint = decoder.checkpoint();
-
     assert_eq!(checkpoint.consumed_bits, decoder.consumed_bits());
     assert_eq!(checkpoint.symbol_count, 1);
     assert_eq!(checkpoint.symbol_max_bits, decoder.symbol_max_bits());
@@ -171,17 +157,14 @@ fn read_unary_matches_literal_bit_loop_state() {
         [0xFF, 0x00, 0x81, 0x7E, 0x42, 0x24, 0x18, 0x80],
     ];
     let widths = [1, 5, 6, 21, 32];
-
     for payload in payloads {
         for max_bits in widths {
             let mut unary = SymbolDecoder::new(&payload).unwrap();
             let mut literal = SymbolDecoder::new(&payload).unwrap();
             prime_unary_comparison_decoder(&mut unary);
             prime_unary_comparison_decoder(&mut literal);
-
             let unary_value = unary.read_unary(max_bits).unwrap();
             let literal_value = read_unary_as_literal_bits(&mut literal, max_bits);
-
             assert_eq!(unary_value, literal_value, "max_bits={max_bits}");
             assert_eq!(
                 unary.checkpoint(),
@@ -217,17 +200,14 @@ fn read_literal_chunks_match_one_bit_loop_state() {
         [0xFF, 0x00, 0x81, 0x7E, 0x42, 0x24, 0x18, 0x80],
     ];
     let widths = [2, 3, 6, 7, 8, 9, 16, 21, 32];
-
     for payload in payloads {
         for width in widths {
             let mut chunked = SymbolDecoder::new(&payload).unwrap();
             let mut bit_loop = SymbolDecoder::new(&payload).unwrap();
             prime_unary_comparison_decoder(&mut chunked);
             prime_unary_comparison_decoder(&mut bit_loop);
-
             let chunked_value = chunked.read_literal(width).unwrap();
             let loop_value = read_literal_as_one_bit_chunks(&mut bit_loop, width);
-
             assert_eq!(chunked_value, loop_value, "width={width}");
             assert_eq!(chunked.checkpoint(), bit_loop.checkpoint(), "width={width}");
         }
@@ -276,7 +256,6 @@ fn read_symbol_decodes_multiarity_threshold_vectors() {
         ([0xB1, 0xDE], 2),
         ([0xFF, 0xFF], 3),
     ];
-
     for (data, expected) in cases {
         let mut decoder = SymbolDecoder::with_config(&data, config).unwrap();
         let mut row = cdf;
@@ -331,7 +310,6 @@ fn cdf_update_count_intervals_and_nonzero_rate_rows_are_exact() {
         (16, [7936, 16_896, 24_832, 6 + (17 << 7), 0]),
         (32, [8064, 16_640, 24_704, 6 + (32 << 7), 0]),
     ];
-
     for (count, expected) in cases {
         let mut cdf = [8192, 16_384, 24_576, 6 + (count << 7), 0];
         update_cdf(
@@ -380,7 +358,6 @@ fn invalid_cdf_rows_are_rejected_before_mutation() {
             },
         ),
     ];
-
     for (row, expected_kind) in cases {
         let mut decoder = SymbolDecoder::new(&[0x00, 0x80]).unwrap();
         let mut cdf = row.to_vec();
@@ -410,7 +387,6 @@ fn read_symbol_extreme_values_select_first_and_last_symbol_for_all_arities() {
         for (i, entry) in row.iter_mut().take(n - 1).enumerate() {
             *entry = step * (i as i32 + 1);
         }
-
         let mut first = SymbolDecoder::with_config(&[0x00, 0x00], config).unwrap();
         let mut first_row = row.clone();
         assert_eq!(
@@ -422,7 +398,6 @@ fn read_symbol_extreme_values_select_first_and_last_symbol_for_all_arities() {
             first_row, row,
             "disabled update must not mutate the row (N={n})"
         );
-
         let mut last = SymbolDecoder::with_config(&[0xFF, 0xFF], config).unwrap();
         let mut last_row = row.clone();
         assert_eq!(
@@ -458,7 +433,6 @@ fn read_symbol_accepts_and_decodes_equal_adjacent_cumulative_entries() {
         ([0x7F, 0x80], 2),
         ([0xBF, 0xC0], 3),
     ];
-
     for (data, expected) in cases {
         let mut decoder = SymbolDecoder::with_config(&data, config).unwrap();
         let mut cdf = row;
@@ -502,7 +476,6 @@ fn update_cdf_rate_extremes_are_exact() {
         1,
     );
     assert_eq!(min_rate, [12_288, 50 + (1 << 7), 0]);
-
     let mut low = [8192, 16_384, 24_576, 50, 0];
     update_cdf(
         &mut low,
@@ -514,7 +487,6 @@ fn update_cdf_rate_extremes_are_exact() {
         1,
     );
     assert_eq!(low, [7168, 18_432, 25_600, 50 + (1 << 7), 0]);
-
     let mut high = [8192, 16_384, 24_576, 3 + (32 << 7), 0];
     update_cdf(
         &mut high,
@@ -558,7 +530,6 @@ fn adapted_row_with_equal_adjacent_entries_is_accepted_and_decodes() {
         (1..n - 1).any(|i| cdf[i] == cdf[i - 1]),
         "expected an equalized adapted row: {cdf:?}"
     );
-
     let config = SymbolDecoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Disabled);
     let mut decoder = SymbolDecoder::with_config(&[0xFF, 0xFF], config).unwrap();
     let symbol = decoder.read_symbol(&mut cdf).unwrap();
@@ -591,7 +562,6 @@ fn lane_bits_count_like_count_ones() {
 #[test]
 fn symbol_decoder_suspend_and_resume_matches_continuous_decode() {
     use crate::symbol_encoder::SymbolEncoder;
-
     let mut enc_cdf = default_binary_cdf();
     let mut encoder = SymbolEncoder::new();
     for step in 0..16u32 {
@@ -603,13 +573,11 @@ fn symbol_decoder_suspend_and_resume_matches_continuous_decode() {
         }
     }
     let payload = encoder.finish().unwrap().into_bytes();
-
     let mut continuous = SymbolDecoder::new(&payload).unwrap();
     let mut paused = SymbolDecoder::new(&payload).unwrap();
     let cloned_payload = payload.clone();
     let mut cdf_a = default_binary_cdf();
     let mut cdf_b = default_binary_cdf();
-
     for step in 0..16 {
         let sym_a = continuous.read_symbol(&mut cdf_a).unwrap();
         let sym_b = paused.read_symbol(&mut cdf_b).unwrap();
@@ -634,7 +602,6 @@ fn symbol_decoder_suspend_and_resume_matches_continuous_decode() {
     let summary_a = continuous.exit_symbol().unwrap();
     let summary_b = paused.exit_symbol().unwrap();
     assert_eq!(summary_a, summary_b);
-
     let mut bad_padding = payload.clone();
     let last = bad_padding.len() - 1;
     bad_padding[last] ^= 0x01;
@@ -686,7 +653,6 @@ fn compacted_trusted_rate_matches_spec_for_all_u16_states() {
 fn kernel_timing_cdf() {
     use crate::kernel_timing::measure;
     use std::hint::black_box;
-
     fn row<const N: usize>(token: LaneToken) {
         let cdf: [u16; 9] = core::array::from_fn(|i| {
             if i < N - 1 {
@@ -730,7 +696,6 @@ fn kernel_timing_cdf() {
 fn kernel_timing_trusted_cdf() {
     use crate::kernel_timing::measure;
     use std::hint::black_box;
-
     fn row<const L: usize>(data: &[u8]) {
         let n = L - 1;
         let initial: [u16; L] = core::array::from_fn(|i| {

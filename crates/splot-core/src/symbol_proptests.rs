@@ -5,7 +5,6 @@ use super::*;
 use proptest::prelude::*;
 
 proptest! {
-    /// Symbol decoder operations must never panic on bounded arbitrary payloads.
     #[test]
     fn symbol_decoder_never_panics(
         data in proptest::collection::vec(any::<u8>(), 0..64),
@@ -19,13 +18,6 @@ proptest! {
         let _ = decoder.read_symbol(&mut cdf);
         let _ = decoder.finish();
     }
-
-    /// Symbol decoding over random valid CDF rows of every arity must keep the
-    /// decoded symbol in range, preserve the valid probability range and capped
-    /// count on update, be deterministic across fresh decoders, and leave the
-    /// row unchanged when CDF update is disabled. It deliberately does not assert
-    /// strict monotonicity after update, because §8.2.6 adaptation can drive two
-    /// adjacent cumulative entries to equality.
     #[test]
     fn read_symbol_random_valid_cdf_preserves_invariants(
         n in MIN_SYMBOLS..=MAX_SYMBOLS,
@@ -42,25 +34,21 @@ proptest! {
             *entry = acc; // bounded by (MAX_SYMBOLS - 1) * 4000 < CDF_PROB_MAX
         }
         row[n - 1] = rate_index as i32 | count << CDF_COUNT_SHIFT;
-
         let config = SymbolDecoderConfig::new().with_cdf_update_mode(if update_enabled {
             CdfUpdateMode::Enabled
         } else {
             CdfUpdateMode::Disabled
         });
         let before = row.clone();
-
         let mut first = SymbolDecoder::with_config(&data, config).unwrap();
         let mut first_row = row.clone();
         let first_symbol = first.read_symbol(&mut first_row).unwrap();
         prop_assert!((first_symbol.get() as usize) < n);
-
         let mut second = SymbolDecoder::with_config(&data, config).unwrap();
         let mut second_row = row.clone();
         let second_symbol = second.read_symbol(&mut second_row).unwrap();
         prop_assert_eq!(first_symbol, second_symbol);
         prop_assert_eq!(&first_row, &second_row);
-
         if update_enabled {
             for value in first_row.iter().take(n - 1) {
                 prop_assert!(*value >= 1 && *value <= CDF_PROB_MAX);
@@ -70,10 +58,6 @@ proptest! {
             prop_assert_eq!(&first_row, &before);
         }
     }
-
-    /// The vector adaptation of compact `u16` rows must match the scalar
-    /// `i32` adaptation for every arity and every entry up to
-    /// `CDF_PROB_SCALE`, including the 0 and `CDF_PROB_SCALE` extremes.
     #[test]
     fn compact_rows_decode_and_adapt_like_i32_rows(
         n in MIN_SYMBOLS..=MAX_SYMBOLS,
@@ -88,12 +72,10 @@ proptest! {
         row[n - 1] = rate_index as i32 | count << CDF_COUNT_SHIFT;
         let mut compact: Vec<u16> = row.iter().map(|&value| value as u16).collect();
         let trusted = SymbolDecoderConfig::new().with_cdf_validation_mode(CdfValidationMode::Trusted);
-
         let mut wide = SymbolDecoder::with_config(&data, trusted).unwrap();
         let wide_symbol = wide.read_symbol(&mut row);
         let mut narrow = SymbolDecoder::with_config(&data, trusted).unwrap();
         let narrow_symbol = narrow.read_symbol_u16(&mut compact);
-
         prop_assert_eq!(wide_symbol.is_ok(), narrow_symbol.is_ok());
         if let (Ok(wide_symbol), Ok(narrow_symbol)) = (wide_symbol, narrow_symbol) {
             prop_assert_eq!(wide_symbol, narrow_symbol);
@@ -101,10 +83,6 @@ proptest! {
             prop_assert_eq!(widened, row);
         }
     }
-
-    /// On well-formed rows, trusted CDF validation must decode the same
-    /// symbol and produce the same adapted row as full validation, for every
-    /// arity.
     #[test]
     fn trusted_cdf_rows_match_validated_decoding(
         n in MIN_SYMBOLS..=MAX_SYMBOLS,
@@ -120,25 +98,18 @@ proptest! {
             *entry = acc;
         }
         row[n - 1] = rate_index as i32 | count << CDF_COUNT_SHIFT;
-
         let trusted_config =
             SymbolDecoderConfig::new().with_cdf_validation_mode(CdfValidationMode::Trusted);
         let mut validated = SymbolDecoder::new(&data).unwrap();
         let mut validated_row = row.clone();
         let validated_symbol = validated.read_symbol(&mut validated_row).unwrap();
-
         let mut trusted = SymbolDecoder::with_config(&data, trusted_config).unwrap();
         let mut trusted_row = row.clone();
         let trusted_symbol = trusted.read_symbol(&mut trusted_row).unwrap();
-
         prop_assert_eq!(validated_symbol, trusted_symbol);
         prop_assert_eq!(&validated_row, &trusted_row);
         prop_assert_eq!(validated.checkpoint(), trusted.checkpoint());
     }
-
-    /// The trusted APIs must decode, adapt and advance like the checked read
-    /// for every arity in both update modes, and in both validation modes
-    /// when the caller supplies a typed row.
     #[test]
     fn read_trusted_matches_checked_reads(
         n in MIN_SYMBOLS..=MAX_SYMBOLS,
@@ -184,8 +155,6 @@ proptest! {
             prop_assert_eq!(row_reader.checkpoint(), trusted.checkpoint());
         }
     }
-
-    /// `read_bool_trusted` must match the checked one-bit literal read.
     #[test]
     fn read_bool_trusted_matches_read_literal(
         data in proptest::collection::vec(any::<u8>(), 2..24),
@@ -203,9 +172,6 @@ proptest! {
             prop_assert_eq!(checked.checkpoint(), trusted.checkpoint());
         }
     }
-
-    /// A bypass run must read the bits and leave the state of one-bit literal
-    /// reads, across chunk boundaries and runs split by symbol reads.
     #[test]
     fn bypass_run_matches_read_literal(
         data in proptest::collection::vec(any::<u8>(), 2..40),
@@ -225,8 +191,6 @@ proptest! {
             prop_assert_eq!(checked.checkpoint(), bulk.checkpoint());
         }
     }
-
-    /// `read_trusted` must stay panic-free on arbitrary row contents.
     #[test]
     fn read_trusted_never_panics_on_hostile_rows(
         mut row in proptest::array::uniform6(any::<u16>()),
@@ -237,11 +201,6 @@ proptest! {
             prop_assert!(decoder.read_trusted(&mut row) < 5);
         }
     }
-
-    /// Trusted-mode decoding must never panic and only ever return a typed
-    /// error when the shape gates pass but the probability entries and count
-    /// are hostile — the case that actually reaches the arithmetic loop and
-    /// the CDF update.
     #[test]
     fn trusted_mode_survives_hostile_probability_entries(
         n in MIN_SYMBOLS..=MAX_SYMBOLS,
@@ -253,7 +212,6 @@ proptest! {
         let mut row = vec![0i32; n + 1];
         row[..n - 1].copy_from_slice(&probs[..n - 1]);
         row[n - 1] = rate_index as i32 | count << CDF_COUNT_SHIFT;
-
         let trusted_config =
             SymbolDecoderConfig::new().with_cdf_validation_mode(CdfValidationMode::Trusted);
         let mut decoder = SymbolDecoder::with_config(&data, trusted_config).unwrap();
@@ -267,12 +225,6 @@ proptest! {
             Err(other) => prop_assert!(false, "unexpected error kind: {other:?}"),
         }
     }
-
-    /// The buffered bypass window must match the per-bit
-    /// reference — `SymbolValue` scaled up by `bits` with the
-    /// next payload bits read MSB-first, clamped by `SymbolMaxBits`,
-    /// zero-padded past the payload end, and inverted — at every reachable
-    /// width, start alignment, and end-of-payload overlap.
     #[test]
     fn scaled_bypass_value_matches_per_bit_reference(
         data in proptest::collection::vec(any::<u8>(), 2..16),
@@ -296,13 +248,6 @@ proptest! {
         prop_assert_eq!(decoder.scaled_bypass_value(bits), reference);
         prop_assert_eq!(decoder.checkpoint(), checkpoint);
     }
-
-    /// `read_symbol` must never panic on an arbitrary caller CDF row. The
-    /// relaxed `validate_cdf` admits equal-adjacent (and thus possibly
-    /// zero-width) buckets, so the "parsers never panic" property must
-    /// exercise arbitrary rows — equal, strictly decreasing, out-of-range
-    /// entries, and unsupported lengths — and only ever return `Ok` or a
-    /// typed `Err`.
     #[test]
     fn read_symbol_never_panics_on_arbitrary_cdf_rows(
         data in proptest::collection::vec(any::<u8>(), 0..64),
@@ -322,8 +267,6 @@ proptest! {
     }
 }
 
-/// The truncated unary read one bit per step, the oracle for
-/// [`SymbolDecoder::read_unary`]. Returns the value and the consumed bits.
 fn read_unary_bit_loop(decoder: &mut SymbolDecoder<'_>, max_bits: u32) -> (u32, u32) {
     let mut split = u64::from(decoder.range()) << max_bits;
     let mut scaled_value = decoder.scaled_bypass_value(max_bits);
@@ -344,8 +287,6 @@ fn read_unary_bit_loop(decoder: &mut SymbolDecoder<'_>, max_bits: u32) -> (u32, 
     (value, consumed)
 }
 
-/// Every field a read changes, including the buffered bits below
-/// `SymbolValue` that a checkpoint leaves out.
 fn arithmetic_state(decoder: &SymbolDecoder<'_>) -> (u64, i32, u64, u32, u64) {
     (
         decoder.dif,
@@ -356,8 +297,6 @@ fn arithmetic_state(decoder: &SymbolDecoder<'_>) -> (u64, i32, u64, u32, u64) {
     )
 }
 
-/// Reads the symbols and literal bits that move a fresh decoder to an
-/// arbitrary range, value and buffer fill.
 fn prime_unary_decoder(decoder: &mut SymbolDecoder<'_>, lead: &[(u8, u32)]) {
     let mut row = [8192u16, 16_384, 24_576, 0, 0];
     for &(_, bits) in lead {
@@ -367,9 +306,6 @@ fn prime_unary_decoder(decoder: &mut SymbolDecoder<'_>, lead: &[(u8, u32)]) {
 }
 
 proptest! {
-    /// `read_unary` must return the value, consume the bits and leave the
-    /// state of the per-bit loop for every `max_bits`, with the terminator at
-    /// each position and with a capped prefix, which has no terminator.
     #[test]
     fn read_unary_matches_bit_loop_at_every_terminator(
         lead in proptest::collection::vec((0u8..4, 0u32..=32), 0..4),
@@ -386,12 +322,10 @@ proptest! {
                 encoder.write_unary(value, max_bits).unwrap();
                 encoder.write_literal(tail, 32).unwrap();
                 let output = encoder.finish().unwrap();
-
                 let mut fast = SymbolDecoder::new(output.bytes()).unwrap();
                 let mut oracle = SymbolDecoder::new(output.bytes()).unwrap();
                 prime_unary_decoder(&mut fast, &lead);
                 prime_unary_decoder(&mut oracle, &lead);
-
                 let (oracle_value, consumed) = read_unary_bit_loop(&mut oracle, max_bits);
                 prop_assert_eq!(oracle_value, value);
                 prop_assert_eq!(consumed, (value + 1).min(max_bits));
@@ -401,9 +335,6 @@ proptest! {
             }
         }
     }
-
-    /// `read_unary` must match the per-bit loop on arbitrary payloads too,
-    /// including reads that run past the payload end.
     #[test]
     fn read_unary_matches_bit_loop_on_arbitrary_payloads(
         data in proptest::collection::vec(any::<u8>(), 0..24),
@@ -422,7 +353,6 @@ proptest! {
     }
 }
 
-/// The first `L` entries of `row` as a fixed-length row for `read_trusted`.
 fn trusted_read<const L: usize>(
     decoder: &mut SymbolDecoder<'_>,
     row: &mut [u16; MAX_SYMBOLS + 1],
@@ -433,8 +363,6 @@ fn trusted_read<const L: usize>(
     }
 }
 
-/// One read of an `N`-ary row through the word path and one through the lane
-/// path, each on its own decoder and row copy.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn word_and_lane_read<const N: usize>(
     token: LaneToken,
@@ -469,9 +397,6 @@ fn word_and_lane_read_n(
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 proptest! {
-    /// The word path (aarch64) and the lane path (x86-64) of trusted reads
-    /// of 3 to 6 symbols decode, adapt and advance identically on
-    /// well-formed rows, whichever path this target selects.
     #[test]
     fn trusted_word_and_lane_paths_match(
         n in 3usize..=6,
@@ -507,9 +432,6 @@ proptest! {
             prop_assert_eq!(word.checkpoint(), lane.checkpoint());
         }
     }
-
-    /// Both paths stay panic-free and in the alphabet on arbitrary row
-    /// contents, where the symbol and adaptation are unspecified.
     #[test]
     fn trusted_word_and_lane_paths_survive_hostile_rows(
         n in 3usize..=6,

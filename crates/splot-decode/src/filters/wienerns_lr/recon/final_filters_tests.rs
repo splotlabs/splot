@@ -1235,8 +1235,7 @@ fn switchable_luma_dispatches_mixed_units_from_one_snapshot() {
 }
 
 /// A 200x16 10-bit luma plane, uneven except for columns `56..140` (flat
-/// 500) and `186..` (flat 300): of the 64-column strips of a whole-width LR
-/// block, the second and the last, partial one are flat.
+/// 500) and `186..` (flat 300): of the 64-column strips of a whole-width LR block, the second and the last, partial one are flat.
 fn wide_luma_sink() -> WienerNsLrReconSink<u16> {
     let (width, height) = (200, 16);
     let mut workspace =
@@ -2298,8 +2297,12 @@ fn run_bru_gdf_frame<T: splot_recon::ReconSample + TryFrom<u16>>(
         .unwrap(),
     );
     sink.gdf_grid = gdf_grid;
+    let mut gdf_refs = splot_core::headers::frame::ReferenceHeaderState::empty(1);
+    gdf_refs.slots[0] = splot_core::headers::frame::RefSlotState::Valid(
+        splot_core::headers::frame::RefSlotFacts::minimal(128, 128, 8),
+    );
     sink.gdf_reference =
-        Some(crate::filters::gdf::GdfReferenceContext::from_reference_list(10, &[0], &[8]));
+        Some(crate::filters::gdf::GdfReferenceContext::from_reference_list(10, &[0], &gdf_refs));
     sink.filter_records.bru_modes = Some(bru_modes);
     if with_lr {
         let (blocks, filters) =

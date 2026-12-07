@@ -65,7 +65,6 @@ pub enum ReferenceMappingOrigin {
 }
 
 /// The frame-level list of candidate prediction references.
-/// Block prediction and TIP can select a subset of these entries.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ReferenceMapping {
@@ -112,7 +111,6 @@ pub struct ReferenceFrameEvent {
     /// The admitted frame's luma size used by reference scaling.
     pub frame_size: FrameSize,
     /// The input slots after per-frame preparation.
-    /// For a closed-loop key reset, these are the slots before the buffer is replaced.
     pub before: ReferenceSnapshot,
     /// The slots after the decoder refresh and open-loop key update.
     pub after: ReferenceSnapshot,
@@ -169,8 +167,8 @@ impl DecodeObserver for CaptureReferences {
                 && reference_is_scaled(
                     picture.frame_size.width as i32,
                     picture.frame_size.height as i32,
-                    update.width as i32,
-                    update.height as i32,
+                    update.facts.width as i32,
+                    update.facts.height as i32,
                 )
             {
                 scaled_slots |= 1 << slot;
@@ -182,7 +180,7 @@ impl DecodeObserver for CaptureReferences {
             extended_layer_id: frame.extended_layer_id,
             embedded_layer_id: frame.embedded_layer_id,
             temporal_layer_id: frame.temporal_layer_id,
-            frame_size: FrameSize::new(update.width, update.height),
+            frame_size: FrameSize::new(update.facts.width, update.facts.height),
             before,
             after: reference.snapshot(frames),
             refresh_frame_flags: update.refresh_frame_flags,

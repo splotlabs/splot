@@ -47,39 +47,20 @@ const SPDX_LINE: &str = "// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.
 /// Prefix the second header line (the copyright line) must start with.
 const SPDX_COPYRIGHT_PREFIX: &str = "// SPDX-FileCopyrightText: ";
 
-/// `--ignore-filename-regex` excluding every workspace member except
-/// `crates/splot-validate/` from the coverage threshold. The regex is matched
-/// against the full (absolute) path, so xtask/fuzz use a `(^|/)` boundary rather
-/// than a string anchor. Kept in sync with the `coverage` job in
-/// `.github/workflows/ci.yml`. Exclusion is by name: extend this regex when
-/// adding a workspace crate that should not gate here, or it joins the
-/// threshold scope.
+/// `--ignore-filename-regex` excluding every workspace member except `crates/splot-validate/` from the coverage threshold. The regex is matched against the full (absolute) path, so xtask/fuzz use a `(^|/)` boundary rather than a string anchor. Kept in sync with the `coverage` job in `.github/workflows/ci.yml`. Exclusion is by name: extend this regex when adding a workspace crate that should not gate here, or it joins the threshold scope.
 const SPLOT_VALIDATE_COVERAGE_IGNORE_REGEX: &str =
     r"crates/splot-(core|parallel|recon|decode|encode|cli|capi)/|(^|/)xtask/|(^|/)fuzz/";
 
 /// Committed AV2 spec mirrors, each pinned to `(dir, pdf_sha256, checksums_sha256)`.
 ///
-/// `pdf_sha256` is the source PDF the mirror was generated from; `checksums_sha256`
-/// is the sha256 of the mirror's own `CHECKSUMS` manifest. Pinning the manifest
-/// hash here — in source, outside the mirror — is what makes the gate reject
-/// content drift: editing any mirror file requires editing its `CHECKSUMS` line,
-/// which changes the manifest hash and fails this pin, so the only legitimate way
-/// to change the mirror is to regenerate it AND update this constant in a reviewed
-/// commit. Update both hashes when (re)generating a mirror (see
-/// `scripts/spec/regenerate-av2-spec.sh`).
+/// `pdf_sha256` is the source PDF the mirror was generated from; `checksums_sha256` is the sha256 of the mirror's own `CHECKSUMS` manifest. Pinning the manifest hash here — in source, outside the mirror — is what makes the gate reject content drift: editing any mirror file requires editing its `CHECKSUMS` line, which changes the manifest hash and fails this pin, so the only legitimate way to change the mirror is to regenerate it AND update this constant in a reviewed commit. Update both hashes when (re)generating a mirror (see `scripts/spec/regenerate-av2-spec.sh`).
 const SPEC_MIRRORS: &[(&str, &str, &str)] = &[(
     "docs/spec/av2/1.0.0",
     "e9916f091e4e83446aad6b4601641c5b292e569c144c4163b26a4497573b533f",
     "d56cf5c10d24c03c3de675ccc78c42e1d56482726631e7ade71e768638a57273",
 )];
 
-/// Verbatim spec attachments committed under a mirror's `attachments/`, pinned to
-/// `(mirror_dir, attachment_relpath, sha256)`. These are non-PDF-derived files
-/// (e.g. the § 9 `all_tables.h` additional-tables header consumed by
-/// `cargo xtask gen-tables`) fetched verbatim from the spec site. The mirror's own
-/// `CHECKSUMS` already covers their bytes; this extra pin asserts the attachment's
-/// sha256 is *also* recorded in `provenance.toml [attachments]`, so the recorded
-/// provenance cannot silently drift from the committed bytes.
+/// Verbatim spec attachments committed under a mirror's `attachments/`, pinned to `(mirror_dir, attachment_relpath, sha256)`. These are non-PDF-derived files (e.g. the § 9 `all_tables.h` additional-tables header consumed by `cargo xtask gen-tables`) fetched verbatim from the spec site. The mirror's own `CHECKSUMS` already covers their bytes; this extra pin asserts the attachment's sha256 is *also* recorded in `provenance.toml [attachments]`, so the recorded provenance cannot silently drift from the committed bytes.
 const SPEC_MIRROR_ATTACHMENTS: &[(&str, &str, &str)] = &[(
     "docs/spec/av2/1.0.0",
     "attachments/all_tables.h",
@@ -219,9 +200,7 @@ enum Task {
     Conformance,
     /// Generate a local HTML coverage report (requires `cargo-llvm-cov`).
     Coverage,
-    /// Decode instruction-count (DynamoRIO) gate: head against `--base` on
-    /// EwoutH sample streams (requires Linux, `DYNAMORIO_HOME` and CMake). Heavy;
-    /// not part of `ci`.
+    /// Decode instruction-count (DynamoRIO) gate: head against `--base` on EwoutH sample streams (requires Linux, `DYNAMORIO_HOME` and CMake). Heavy; not part of `ci`.
     Perf {
         /// Base revision, for example `HEAD^1` or `origin/main`.
         #[arg(long)]
@@ -236,8 +215,7 @@ enum Task {
         #[arg(long)]
         report_only: bool,
     },
-    /// Encoder speed harness over synthetic clips at presets 0/6/10: fps,
-    /// IVF sha256 and instruction counts (DynamoRIO gate on Linux).
+    /// Encoder speed harness over synthetic clips at presets 0/6/10: fps, IVF sha256 and instruction counts (DynamoRIO gate on Linux).
     EncodePerf {
         /// Rewrite `tests/perf/encode-baseline.toml` from DynamoRIO counts.
         #[arg(long)]
@@ -249,8 +227,7 @@ enum Task {
         #[arg(long, default_value_t = 3)]
         runs: usize,
     },
-    /// Local luma BD-rate of the release `splot` encoder against `avmenc`
-    /// (path in `AVMENC`) or a `--baseline` `splot` binary. Not part of `ci`.
+    /// Local luma BD-rate of the release `splot` encoder against `avmenc` (path in `AVMENC`) or a `--baseline` `splot` binary. Not part of `ci`.
     BdRate {
         /// 8-bit 4:2:0 Y4M source; default is the synthetic 352x288 clip.
         #[arg(long)]
@@ -273,15 +250,13 @@ enum Task {
         /// Anchor `splot` binary instead of `avmenc`.
         #[arg(long)]
         baseline: Option<PathBuf>,
-        /// Extra `splot encode` argument of both `splot` curves; repeat for
-        /// more (needs `--baseline`).
+        /// Extra `splot encode` argument of both `splot` curves; repeat for more (needs `--baseline`).
         #[arg(long = "encoder-arg", allow_hyphen_values = true)]
         encoder_args: Vec<String>,
     },
     /// Run a short local fuzz smoke session against every fuzz target.
     ///
-    /// Requires a nightly toolchain and `cargo-fuzz`. Each target runs for the
-    /// given time (default 30 seconds).
+    /// Requires a nightly toolchain and `cargo-fuzz`. Each target runs for the given time (default 30 seconds).
     Fuzz {
         /// Maximum fuzzing time in seconds, per target (default 30).
         #[arg(long, value_name = "SECS")]
@@ -296,8 +271,7 @@ enum Task {
 /// Subcommands of `cargo xtask decoder-fixtures`.
 #[derive(Subcommand, Debug)]
 enum DecoderFixturesCmd {
-    /// Metadata-integrity gate: manifest/taxonomy shape, hashes, feature ids,
-    /// orphan `.ivf` (no decode, no AVM). Wired into `cargo xtask ci`.
+    /// Metadata-integrity gate: manifest/taxonomy shape, hashes, feature ids, orphan `.ivf` (no decode, no AVM). Wired into `cargo xtask ci`.
     Verify,
     /// Generate optional docs/decoder/DECODER-ORACLE-COVERAGE.md.
     Coverage,
@@ -470,12 +444,10 @@ fn run_ci(fast: bool, exclude_tests: &[String]) -> Result<()> {
             &[("RUSTDOCFLAGS", "-D warnings")],
             &["doc", "--workspace", "--no-deps", "--locked"],
         )?;
-
         run_typos()?;
         run_cargo_machete()?;
         run_cargo_deny_offline()?;
     }
-
     let root = workspace_root()?;
     release_inputs::run(&root, true)?;
     check_license_headers(&root)?;
@@ -502,15 +474,11 @@ fn run_ci(fast: bool, exclude_tests: &[String]) -> Result<()> {
         return Ok(());
     }
     check_capi_example(&root, &exclude)?;
-
     eprintln!("ci: all checks passed");
     Ok(())
 }
 
-/// Builds the C ABI example against the shared library and checks that it
-/// decodes a conformance vector to the committed AVM raw output. The build
-/// selects the packages and test targets of the test run, so Cargo resolves
-/// the same features and reuses its artifacts instead of a second compile.
+/// Builds the C ABI example against the shared library and checks that it decodes a conformance vector to the committed AVM raw output. The build selects the packages and test targets of the test run, so Cargo resolves the same features and reuses its artifacts instead of a second compile.
 fn check_capi_example(root: &Path, exclude: &[&str]) -> Result<()> {
     run_cargo(
         &[
@@ -585,9 +553,7 @@ fn run_cargo(args: &[&str]) -> Result<()> {
     run_program(&cargo(), args)
 }
 
-/// Runs `cargo` with `args` and `envs` set for the child process only, echoing the
-/// command and failing on a non-zero exit. Used to scope `RUSTDOCFLAGS` to the docs
-/// gate without mutating the parent environment.
+/// Runs `cargo` with `args` and `envs` set for the child process only, echoing the command and failing on a non-zero exit. Used to scope `RUSTDOCFLAGS` to the docs gate without mutating the parent environment.
 fn run_cargo_with_env(envs: &[(&str, &str)], args: &[&str]) -> Result<()> {
     let cargo = cargo();
     let env_prefix: String = envs.iter().fold(String::new(), |mut out, (key, value)| {
@@ -607,17 +573,12 @@ fn run_cargo_with_env(envs: &[(&str, &str)], args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Returns `true` if `bin --version` runs successfully. Used to gate optional
-/// external checks so a fresh checkout without the tool can still run `xtask ci`.
+/// Returns `true` if `bin --version` runs successfully. Used to gate optional external checks so a fresh checkout without the tool can still run `xtask ci`.
 pub(crate) fn tool_available(bin: &str) -> bool {
     tool_available_with_args(bin, &["--version"])
 }
 
-/// Returns `true` if `bin args...` runs successfully. Probes a tool's presence with
-/// caller-supplied args because some tools reject a bare `--version`: `cargo-llvm-cov`,
-/// for example, demands the `llvm-cov` subcommand first (`cargo-llvm-cov --version`
-/// errors, `cargo-llvm-cov llvm-cov --version` succeeds), so `tool_available` would
-/// wrongly report it absent.
+/// Returns `true` if `bin args...` runs successfully. Probes a tool's presence with caller-supplied args because some tools reject a bare `--version`: `cargo-llvm-cov`, for example, demands the `llvm-cov` subcommand first (`cargo-llvm-cov --version` errors, `cargo-llvm-cov llvm-cov --version` succeeds), so `tool_available` would wrongly report it absent.
 fn tool_available_with_args(bin: &str, args: &[&str]) -> bool {
     Command::new(bin)
         .args(args)
@@ -627,9 +588,7 @@ fn tool_available_with_args(bin: &str, args: &[&str]) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// Runs an optional external check. If `probe` is not installed, prints an
-/// actionable hint and returns `Ok` so a local `xtask ci` still completes; CI
-/// installs every tool, so CI always enforces these.
+/// Runs an optional external check. If `probe` is not installed, prints an actionable hint and returns `Ok` so a local `xtask ci` still completes; CI installs every tool, so CI always enforces these.
 fn run_if_present(probe: &str, program: &str, args: &[&str], install_hint: &str) -> Result<()> {
     if tool_available(probe) {
         run_program(program, args)
@@ -652,9 +611,7 @@ fn run_typos() -> Result<()> {
     )
 }
 
-/// cargo-machete unused-dependency check (`--with-metadata` resolves feature usage).
-/// Invoked as the `cargo-machete` binary directly so the call does not depend on
-/// cargo's external-subcommand argument handling.
+/// cargo-machete unused-dependency check (`--with-metadata` resolves feature usage). Invoked as the `cargo-machete` binary directly so the call does not depend on cargo's external-subcommand argument handling.
 fn run_cargo_machete() -> Result<()> {
     run_if_present(
         "cargo-machete",
@@ -664,10 +621,7 @@ fn run_cargo_machete() -> Result<()> {
     )
 }
 
-/// cargo-deny deterministic policy (bans, licenses, sources). Advisories need the
-/// network, so they are left to CI and `cargo xtask audit`, not the offline gate.
-/// `--all-features` is a global option (before `check`) and matches the CI
-/// supply-chain job so the local gate cannot pass where CI fails.
+/// cargo-deny deterministic policy (bans, licenses, sources). Advisories need the network, so they are left to CI and `cargo xtask audit`, not the offline gate. `--all-features` is a global option (before `check`) and matches the CI supply-chain job so the local gate cannot pass where CI fails.
 fn run_cargo_deny_offline() -> Result<()> {
     run_if_present(
         "cargo-deny",
@@ -677,10 +631,7 @@ fn run_cargo_deny_offline() -> Result<()> {
     )
 }
 
-/// Generates a local HTML coverage report and enforces the `splot-validate`
-/// line-coverage threshold (>= 90%) the CI `coverage` job gates on. The `--html` run
-/// instruments the workspace; the follow-up `report` re-renders the same profile data
-/// scoped to `crates/splot-validate/` via `--ignore-filename-regex`.
+/// Generates a local HTML coverage report and enforces the `splot-validate` line-coverage threshold (>= 90%) the CI `coverage` job gates on. The `--html` run instruments the workspace; the follow-up `report` re-renders the same profile data scoped to `crates/splot-validate/` via `--ignore-filename-regex`.
 fn run_coverage() -> Result<()> {
     if !tool_available_with_args("cargo-llvm-cov", &["llvm-cov", "--version"]) {
         eprintln!(
@@ -709,9 +660,7 @@ fn run_coverage() -> Result<()> {
     ])
 }
 
-/// Runs a short local fuzz smoke session against every fuzz target (nightly +
-/// cargo-fuzz). Targets are enumerated from `fuzz/fuzz_targets/`, so listing needs
-/// no nightly toolchain; each target then runs for `--time` seconds.
+/// Runs a short local fuzz smoke session against every fuzz target (nightly + cargo-fuzz). Targets are enumerated from `fuzz/fuzz_targets/`, so listing needs no nightly toolchain; each target then runs for `--time` seconds.
 fn run_fuzz(time: Option<u64>) -> Result<()> {
     if !tool_available("cargo-fuzz")
         || !tool_available_with_args("rustup", &["run", "nightly", "rustc", "--version"])
@@ -747,12 +696,7 @@ fn run_fuzz(time: Option<u64>) -> Result<()> {
     Ok(())
 }
 
-/// Returns the fuzz target names (file stems of `fuzz/fuzz_targets/*.rs`), sorted for
-/// a deterministic run order. Reading the directory avoids depending on a nightly
-/// `cargo fuzz list`. Fails when the directory and the `[[bin]]` entries in
-/// `fuzz/Cargo.toml` disagree: `cargo fuzz list` (used by the CI smoke job) only sees
-/// registered `[[bin]]` targets, so an unregistered `.rs` file would be fuzzed by
-/// neither — drift must be loud, not silently skipped.
+/// Returns the fuzz target names (file stems of `fuzz/fuzz_targets/*.rs`), sorted for a deterministic run order. Reading the directory avoids depending on a nightly `cargo fuzz list`. Fails when the directory and the `[[bin]]` entries in `fuzz/Cargo.toml` disagree: `cargo fuzz list` (used by the CI smoke job) only sees registered `[[bin]]` targets, so an unregistered `.rs` file would be fuzzed by neither — drift must be loud, not silently skipped.
 pub(crate) fn fuzz_targets(root: &Path) -> Result<Vec<String>> {
     let dir = root.join("fuzz").join("fuzz_targets");
     let mut targets = Vec::new();
@@ -769,7 +713,6 @@ pub(crate) fn fuzz_targets(root: &Path) -> Result<Vec<String>> {
         }
     }
     targets.sort();
-
     let manifest_path = root.join("fuzz").join("Cargo.toml");
     let manifest: toml::Value = crate::util::load_toml(&manifest_path)?;
     let mut registered: Vec<String> = manifest
@@ -795,19 +738,14 @@ pub(crate) fn fuzz_targets(root: &Path) -> Result<Vec<String>> {
     Ok(targets)
 }
 
-/// Checks fuzz-target registration drift, on stable: the CI fuzz-smoke matrix
-/// enumerates registered `[[bin]]` targets only (the `fuzz-list` job derives the
-/// matrix from `Cargo.toml`; each leg's seed step uses `cargo fuzz list`), so an
-/// unregistered `fuzz_targets/*.rs` file would be silently skipped there. Run as
-/// `cargo xtask check-fuzz-targets` in the CI `ci` job and inside `cargo xtask ci`.
+/// Checks fuzz-target registration drift, on stable: the CI fuzz-smoke matrix enumerates registered `[[bin]]` targets only (the `fuzz-list` job derives the matrix from `Cargo.toml`; each leg's seed step uses `cargo fuzz list`), so an unregistered `fuzz_targets/*.rs` file would be silently skipped there. Run as `cargo xtask check-fuzz-targets` in the CI `ci` job and inside `cargo xtask ci`.
 fn check_fuzz_targets(root: &Path) -> Result<()> {
     let targets = fuzz_targets(root)?;
     eprintln!("check-fuzz-targets: ok ({} target(s))", targets.len());
     Ok(())
 }
 
-/// Runs the networked cargo-deny advisory check (separate from the offline gate).
-/// `--all-features` matches the CI advisory job, like the offline gate.
+/// Runs the networked cargo-deny advisory check (separate from the offline gate). `--all-features` matches the CI advisory job, like the offline gate.
 fn run_audit() -> Result<()> {
     run_if_present(
         "cargo-deny",
@@ -828,12 +766,10 @@ fn check_conventional_commits(root: &Path, rev_range: Option<&str>) -> Result<()
         eprintln!("check-conventional-commits: ok (only merge commit(s) in range)");
         return Ok(());
     }
-
     let offenders: Vec<&CommitSubject> = commits
         .iter()
         .filter(|commit| !is_conventional_commit_subject(&commit.subject))
         .collect();
-
     if offenders.is_empty() {
         eprintln!(
             "check-conventional-commits: ok ({} commit(s))",
@@ -841,7 +777,6 @@ fn check_conventional_commits(root: &Path, rev_range: Option<&str>) -> Result<()
         );
         return Ok(());
     }
-
     for offender in &offenders {
         eprintln!(
             "non-conventional commit {}: {}",
@@ -864,7 +799,6 @@ fn check_conventional_title(title: &str) -> Result<()> {
         eprintln!("check-conventional-title: ok");
         return Ok(());
     }
-
     eprintln!("non-conventional PR title: {title}");
     eprintln!(
         "expected: <type>[optional scope][!]: <description>; allowed types: {}",
@@ -883,10 +817,7 @@ const CONVENTIONAL_COMMIT_TYPES: &[&str] = &[
     "build", "chore", "ci", "docs", "feat", "fix", "perf", "refactor", "revert", "style", "test",
 ];
 
-/// The result of listing commit subjects for the Conventional Commits check:
-/// `commits` holds the non-merge commits to validate, while `raw_count` counts
-/// every commit git listed (so an empty revision range can be distinguished
-/// from a range containing only exempt merge commits).
+/// The result of listing commit subjects for the Conventional Commits check: `commits` holds the non-merge commits to validate, while `raw_count` counts every commit git listed (so an empty revision range can be distinguished from a range containing only exempt merge commits).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ListedCommits {
     commits: Vec<CommitSubject>,
@@ -902,7 +833,6 @@ fn git_commit_subjects(root: &Path, rev_range: Option<&str>) -> Result<ListedCom
             bail!("revision range must not start with `-`");
         }
     }
-
     let output = if let Some(range) = rev_range {
         run_git(root, &["log", "--format=%H%x09%P%x09%s", range])?
     } else {
@@ -940,12 +870,10 @@ fn is_conventional_commit_subject(subject: &str) -> bool {
     if description.trim().is_empty() {
         return false;
     }
-
     let type_and_scope = prefix.strip_suffix('!').unwrap_or(prefix);
     let Some((commit_type, scope)) = split_commit_type_and_scope(type_and_scope) else {
         return false;
     };
-
     CONVENTIONAL_COMMIT_TYPES.contains(&commit_type) && scope.is_none_or(is_valid_commit_scope)
 }
 
@@ -958,7 +886,6 @@ fn split_commit_type_and_scope(type_and_scope: &str) -> Option<(&str, Option<&st
         }
         return Some((commit_type, Some(scope)));
     }
-
     if type_and_scope.is_empty() || type_and_scope.contains(')') {
         return None;
     }
@@ -993,7 +920,6 @@ fn check_license_headers(root: &Path) -> Result<()> {
             offenders.push(path);
         }
     }
-
     if offenders.is_empty() {
         eprintln!("check-license-headers: ok");
         Ok(())
@@ -1018,12 +944,9 @@ fn has_spdx_header(path: &Path) -> Result<bool> {
         && copyright.is_some_and(|line| line.starts_with(SPDX_COPYRIGHT_PREFIX)))
 }
 
-/// Verifies every committed AV2 spec mirror is byte-for-byte consistent with its
-/// `CHECKSUMS` manifest and that `provenance.toml` pins the expected PDF sha256.
+/// Verifies every committed AV2 spec mirror is byte-for-byte consistent with its `CHECKSUMS` manifest and that `provenance.toml` pins the expected PDF sha256.
 ///
-/// Deterministic and offline: it recomputes sha256 over the committed files and
-/// never re-runs `pdftotext`, so it is stable across poppler versions. Drift
-/// (hand-edits, missing or extra files, a re-pointed PDF) fails the gate.
+/// Deterministic and offline: it recomputes sha256 over the committed files and never re-runs `pdftotext`, so it is stable across poppler versions. Drift (hand-edits, missing or extra files, a re-pointed PDF) fails the gate.
 fn check_spec_mirror(root: &Path) -> Result<()> {
     for (rel_dir, pinned_pdf_sha, pinned_checksums_sha) in SPEC_MIRRORS {
         verify_spec_mirror_dir(
@@ -1040,11 +963,7 @@ fn check_spec_mirror(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Verifies a committed verbatim attachment matches its pinned sha256 on disk and
-/// that the same sha256 is recorded in the mirror's `provenance.toml [attachments]`
-/// table. The mirror `CHECKSUMS` pin (step 3 of [`verify_spec_mirror_dir`]) already
-/// guards the bytes; this additionally couples the recorded provenance to those
-/// bytes so a re-pointed or stale provenance entry fails the gate.
+/// Verifies a committed verbatim attachment matches its pinned sha256 on disk and that the same sha256 is recorded in the mirror's `provenance.toml [attachments]` table. The mirror `CHECKSUMS` pin (step 3 of [`verify_spec_mirror_dir`]) already guards the bytes; this additionally couples the recorded provenance to those bytes so a re-pointed or stale provenance entry fails the gate.
 fn verify_spec_mirror_attachment(
     dir: &Path,
     rel_dir: &str,
@@ -1052,7 +971,6 @@ fn verify_spec_mirror_attachment(
     pinned_sha: &str,
 ) -> Result<()> {
     let mut problems: Vec<String> = Vec::new();
-
     let attachment_path = dir.join(rel_attachment);
     let bytes = std::fs::read(&attachment_path)
         .with_context(|| format!("failed to read {}", attachment_path.display()))?;
@@ -1062,7 +980,6 @@ fn verify_spec_mirror_attachment(
             "attachment {rel_attachment} sha256 {got:?} does not match the pinned {pinned_sha:?}"
         ));
     }
-
     let provenance_path = dir.join("provenance.toml");
     let table: toml::Table = crate::util::load_toml(&provenance_path)?;
     let recorded = table
@@ -1086,7 +1003,6 @@ fn verify_spec_mirror_attachment(
         )),
         Some(_) => {}
     }
-
     if problems.is_empty() {
         Ok(())
     } else {
@@ -1112,7 +1028,6 @@ fn verify_spec_mirror_dir(
             dir.display()
         );
     }
-
     let checksums_path = dir.join("CHECKSUMS");
     let manifest = std::fs::read_to_string(&checksums_path)
         .with_context(|| format!("failed to read {}", checksums_path.display()))?;
@@ -1133,7 +1048,6 @@ fn verify_spec_mirror_dir(
         }
         expected.insert(rel.to_string(), hash.to_string());
     }
-
     let mut problems: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -1171,14 +1085,12 @@ fn verify_spec_mirror_dir(
             problems.push(format!("listed in CHECKSUMS but missing on disk: {rel}"));
         }
     }
-
     let manifest_sha = sha256_hex(manifest.as_bytes());
     if manifest_sha != pinned_checksums_sha {
         problems.push(format!(
             "CHECKSUMS sha256 {manifest_sha:?} does not match the pinned {pinned_checksums_sha:?} (regenerate the mirror and update SPEC_MIRRORS)"
         ));
     }
-
     let provenance_path = dir.join("provenance.toml");
     let table: toml::Table = crate::util::load_toml(&provenance_path)?;
     let pdf_sha = table
@@ -1190,7 +1102,6 @@ fn verify_spec_mirror_dir(
             "provenance.toml pdf_sha256 {pdf_sha:?} does not match the pinned {pinned_pdf_sha:?}"
         ));
     }
-
     if problems.is_empty() {
         Ok(())
     } else {
@@ -1208,7 +1119,6 @@ fn check_dependency_direction(root: &Path) -> Result<()> {
     let root_manifest = read_manifest(&root.join("Cargo.toml"))?;
     let workspace_deps = workspace_dep_names(&root_manifest);
     let mut violations = Vec::new();
-
     for member in workspace_members(root)? {
         let manifest_path = root.join(&member).join("Cargo.toml");
         let manifest = read_manifest(&manifest_path)?;
@@ -1223,7 +1133,6 @@ fn check_dependency_direction(root: &Path) -> Result<()> {
             }
         }
     }
-
     if violations.is_empty() {
         eprintln!("check-dependency-direction: ok");
         Ok(())
@@ -1235,9 +1144,7 @@ fn check_dependency_direction(root: &Path) -> Result<()> {
     }
 }
 
-/// The one-way dependency rule: each internal crate and the internal crates it may
-/// depend on. Single source of truth for both the allow-list and the set of names
-/// recognized as internal.
+/// The one-way dependency rule: each internal crate and the internal crates it may depend on. Single source of truth for both the allow-list and the set of names recognized as internal.
 const INTERNAL_DEP_RULES: &[(&str, &[&str])] = &[
     ("splot-core", &["splot-tables"]),
     ("splot-parallel", &[]),
@@ -1271,8 +1178,7 @@ const INTERNAL_DEP_RULES: &[(&str, &[&str])] = &[
     ("xtask", &[]),
 ];
 
-/// Internal crates `name` is permitted to depend on, or `None` if `name` is not a
-/// known workspace member.
+/// Internal crates `name` is permitted to depend on, or `None` if `name` is not a known workspace member.
 fn allowed_internal_deps(name: &str) -> Option<&'static [&'static str]> {
     INTERNAL_DEP_RULES
         .iter()
@@ -1316,8 +1222,7 @@ fn manifest_package_name(manifest: &toml::Table) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Maps each `[workspace.dependencies]` alias to the real crate name it resolves
-/// to (honoring a `package = "..."` rename), for resolving `x.workspace = true`.
+/// Maps each `[workspace.dependencies]` alias to the real crate name it resolves to (honoring a `package = "..."` rename), for resolving `x.workspace = true`.
 pub(crate) fn workspace_dep_names(root_manifest: &toml::Table) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let deps = root_manifest
@@ -1348,9 +1253,7 @@ fn internal_deps(manifest: &toml::Table, workspace_deps: &HashMap<String, String
     .collect()
 }
 
-/// Resolves a dependency's real crate name: a local `package = "..."` rename, then
-/// a workspace-inherited alias (`x.workspace = true`, resolved via the root
-/// `[workspace.dependencies]`), else the dependency key itself.
+/// Resolves a dependency's real crate name: a local `package = "..."` rename, then a workspace-inherited alias (`x.workspace = true`, resolved via the root `[workspace.dependencies]`), else the dependency key itself.
 pub(crate) fn resolved_dep_name(
     key: &str,
     value: &toml::Value,
@@ -1373,7 +1276,6 @@ pub(crate) fn resolved_dep_name(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn conventional_subjects_accept_expected_forms() {
         for subject in [
@@ -1389,7 +1291,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn conventional_subjects_reject_non_matching_forms() {
         for subject in [
@@ -1409,13 +1310,11 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn conventional_title_check_reuses_subject_rules() {
         assert!(check_conventional_title("ci: enforce conventional commits").is_ok());
         assert!(check_conventional_title("Enforce Conventional Commits in CI").is_err());
     }
-
     #[test]
     fn parse_commit_subjects_skips_git_generated_merge_commits() -> Result<()> {
         let output = "aaa\tp1\tfeat: real change\nbbb\tp1 p2\tMerge branch 'main' into feature\nccc\tp1\tchore: follow-up\n";
@@ -1429,7 +1328,6 @@ mod tests {
         assert_eq!(subjects, ["feat: real change", "chore: follow-up"]);
         Ok(())
     }
-
     #[test]
     fn parse_commit_subjects_keeps_custom_subject_merge_commits() -> Result<()> {
         let output = "ddd\tp1 p2\tsync with main\n";
@@ -1439,7 +1337,6 @@ mod tests {
         assert_eq!(listed.commits[0].subject, "sync with main");
         Ok(())
     }
-
     #[test]
     fn parse_commit_subjects_merge_only_output_keeps_raw_count() -> Result<()> {
         let output = "bbb\tp1 p2\tMerge remote-tracking branch 'origin/main' into feature\n";
@@ -1448,7 +1345,6 @@ mod tests {
         assert!(listed.commits.is_empty());
         Ok(())
     }
-
     #[test]
     fn git_commit_subjects_rejects_option_like_revision_range() -> Result<()> {
         let Err(err) = git_commit_subjects(Path::new("."), Some("--format=%s")) else {
@@ -1460,7 +1356,6 @@ mod tests {
         );
         Ok(())
     }
-
     #[test]
     fn dependency_direction_allows_encoder_core_parallel_recon_and_decode_edges() -> Result<()> {
         let Some(encoder_deps) = allowed_internal_deps("splot-encode") else {
@@ -1477,7 +1372,6 @@ mod tests {
         );
         Ok(())
     }
-
     #[test]
     fn dependency_direction_allows_recon_core_and_tables_only() -> Result<()> {
         let Some(recon_deps) = allowed_internal_deps("splot-recon") else {
@@ -1486,14 +1380,12 @@ mod tests {
         assert_eq!(recon_deps, ["splot-core", "splot-tables"]);
         Ok(())
     }
-
     #[test]
     fn spec_mirror_gate_detects_drift() -> Result<()> {
         let base = std::env::temp_dir().join(format!("xtask-spec-mirror-{}", std::process::id()));
         let dir = base.join("docs/spec/av2/1.0.0");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(dir.join("sub"))?;
-
         let body = "hello\n";
         let provenance = "pdf_sha256 = \"PIN\"\n";
         let write_mirror = |file_body: &str| -> Result<String> {
@@ -1507,7 +1399,6 @@ mod tests {
             std::fs::write(dir.join("CHECKSUMS"), &manifest)?;
             Ok(sha256_hex(manifest.as_bytes()))
         };
-
         let rel = "docs/spec/av2/1.0.0";
         let manifest_sha = write_mirror(body)?;
         verify_spec_mirror_dir(&dir, rel, "PIN", &manifest_sha)?;
@@ -1520,24 +1411,20 @@ mod tests {
         assert!(verify_spec_mirror_dir(&dir, rel, "DIFFERENT", &manifest_sha).is_err());
         std::fs::write(dir.join("sub/extra.md"), "x")?;
         assert!(verify_spec_mirror_dir(&dir, rel, "PIN", &manifest_sha).is_err());
-
         let _ = std::fs::remove_dir_all(&base);
         Ok(())
     }
-
     #[test]
     fn spec_mirror_attachment_gate_couples_bytes_and_provenance() -> Result<()> {
         let base = std::env::temp_dir().join(format!("xtask-spec-att-{}", std::process::id()));
         let dir = base.join("docs/spec/av2/1.0.0");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(dir.join("attachments"))?;
-
         let body = b"Foo[1] = { 0 }\n";
         let sha = sha256_hex(body);
         std::fs::write(dir.join("attachments/all_tables.h"), body)?;
         let rel = "docs/spec/av2/1.0.0";
         let att_rel = "attachments/all_tables.h";
-
         let write_provenance = |recorded_sha: &str| -> Result<()> {
             let provenance = format!(
                 "pdf_sha256 = \"PIN\"\n\n[attachments.all_tables_h]\npath = \"{att_rel}\"\nsha256 = \"{recorded_sha}\"\n"
@@ -1545,20 +1432,15 @@ mod tests {
             std::fs::write(dir.join("provenance.toml"), provenance)?;
             Ok(())
         };
-
         write_provenance(&sha)?;
         verify_spec_mirror_attachment(&dir, rel, att_rel, &sha)?;
-
         write_provenance("0000")?;
         assert!(verify_spec_mirror_attachment(&dir, rel, att_rel, &sha).is_err());
-
         std::fs::write(dir.join("provenance.toml"), "pdf_sha256 = \"PIN\"\n")?;
         assert!(verify_spec_mirror_attachment(&dir, rel, att_rel, &sha).is_err());
-
         write_provenance(&sha)?;
         std::fs::write(dir.join("attachments/all_tables.h"), b"tampered\n")?;
         assert!(verify_spec_mirror_attachment(&dir, rel, att_rel, &sha).is_err());
-
         let _ = std::fs::remove_dir_all(&base);
         Ok(())
     }

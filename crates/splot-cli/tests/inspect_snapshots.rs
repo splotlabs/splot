@@ -8,7 +8,6 @@
 use std::path::Path;
 use std::process::Command;
 
-/// Runs `splot inspect --json <fixture>` against a committed fixture and returns its stdout.
 fn inspect_json(fixture: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures")
@@ -30,7 +29,6 @@ fn inspect_json(fixture: &str) -> String {
     String::from_utf8(out.stdout).expect("inspect stdout is valid UTF-8")
 }
 
-/// Defines one named golden snapshot test over a committed fixture.
 macro_rules! inspect_snapshot {
     ($test:ident, $fixture:literal) => {
         #[test]

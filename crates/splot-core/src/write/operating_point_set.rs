@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The `operating_point_set_obu()` writer (AV2 v1.0.0 § 5.10, § 5.11,
-//! § 5.11.1-§ 5.11.5, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-10`) — the
-//! inverse of [`crate::headers::operating_point_set::parse_operating_point_set`].
+//! The `operating_point_set_obu()` writer (AV2 v1.0.0 § 5.10, § 5.11, § 5.11.1-§ 5.11.5, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-10`) — the inverse of [`crate::headers::operating_point_set::parse_operating_point_set`].
 
 use crate::headers::operating_point_set::{
     OperatingPointPayload, OperatingPointSet, OpsColorInfo, OpsDecoderModelInfo, OpsMlayerInfo,
@@ -11,7 +9,7 @@ use crate::headers::operating_point_set::{
 };
 use crate::types::ExtendedLayerId;
 use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteError, WriteResult};
+use crate::write::error::{WriteResult, ensure_ops, err_ops as non_canonical};
 
 const OPS_ID_BITS: u32 = 4;
 const OPS_COUNT_BITS: u32 = 3;
@@ -29,15 +27,10 @@ const OPS_COLOR_F8: u32 = 8;
 const OPS_XLAYER_MAP_LAYERS: u8 = 31;
 const OPS_MLAYER_MAP_LAYERS: u8 = 8;
 
-/// Writes an `operating_point_set_obu()` body (AV2 v1.0.0 § 5.10, § 5.11), the
-/// inverse of [`crate::headers::operating_point_set::parse_operating_point_set`].
-/// `obu_xlayer_id` is the OBU's `obu_xlayer_id` (it selects the global vs local
-/// branches and must equal `ops.xlayer_id`). The OBU header and the extensible OBU
-/// tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes
-/// the typed body only.
+/// Writes an `operating_point_set_obu()` body (AV2 v1.0.0 § 5.10, § 5.11), the inverse of [`crate::headers::operating_point_set::parse_operating_point_set`]. `obu_xlayer_id` is the OBU's `obu_xlayer_id` (it selects the global vs local branches and must equal `ops.xlayer_id`). The OBU header and the extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
-/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+/// Returns [`crate::write::WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_operating_point_set(
     writer: &mut BitWriter,
     ops: &OperatingPointSet,
@@ -48,7 +41,6 @@ pub fn write_operating_point_set(
         scratch.write_flag(ops.reset_flag)?;
         scratch.write_bits_u8(ops.ops_id, OPS_ID_BITS)?;
         scratch.write_bits_u8(ops.ops_cnt, OPS_COUNT_BITS)?;
-
         if ops.ops_cnt == 0 {
             return reject_reset_invariants(ops);
         }
@@ -73,7 +65,6 @@ pub fn write_operating_point_set(
                 .ok_or_else(|| non_canonical("local_reserved_scope"))?
         };
         scratch.write_bits_u8(scope_2bits, OPS_RESERVED_2BITS)?;
-
         ensure_ops(
             ops.payloads.len() == usize::from(ops.ops_cnt),
             "payload_count",
@@ -111,7 +102,6 @@ fn write_operating_point_payload(
     payload: &OperatingPointPayload,
 ) -> WriteResult<()> {
     let mut body = BitWriter::new();
-
     if ops.intent_present {
         let op_intent = payload
             .op_intent
@@ -120,9 +110,7 @@ fn write_operating_point_payload(
     } else if payload.op_intent.is_some() {
         return Err(non_canonical("op_intent_gate"));
     }
-
     write_top_level_ptl(&mut body, ops, obu_xlayer_id, payload)?;
-
     if ops.color_info_present {
         let color = payload
             .color_info
@@ -132,26 +120,21 @@ fn write_operating_point_payload(
     } else if payload.color_info.is_some() {
         return Err(non_canonical("color_info_gate"));
     }
-
     body.write_flag(payload.decoder_model_info.is_some())?;
     if let Some(dm) = &payload.decoder_model_info {
         write_ops_decoder_model_info(&mut body, dm)?;
     }
-
     body.write_flag(payload.initial_display_delay_minus_1.is_some())?;
     if let Some(delay) = payload.initial_display_delay_minus_1 {
         body.write_bits_u8(delay, OPS_INITIAL_DISPLAY_DELAY_BITS)?;
     }
-
     write_xlayer_section(&mut body, ops, obu_xlayer_id, payload)?;
-
     body.align_to_byte();
     let ops_bytes =
         u32::try_from(body.bit_len() / 8).map_err(|_| non_canonical("ops_data_size"))?;
     if payload.computed_size_bytes != ops_bytes {
         return Err(non_canonical("ops_computed_size"));
     }
-
     scratch.write_leb128(payload.declared_size_bytes)?;
     scratch.append(&body)
 }
@@ -341,18 +324,6 @@ fn write_ops_mlayer_info(body: &mut BitWriter, mlayer: &OpsMlayerInfo) -> WriteR
         body.write_bits_u8(tlayer_map, OPS_TLAYER_MAP_BITS)?;
     }
     Ok(())
-}
-
-fn ensure_ops(cond: bool, what: &'static str) -> WriteResult<()> {
-    if cond {
-        Ok(())
-    } else {
-        Err(non_canonical(what))
-    }
-}
-
-fn non_canonical(what: &'static str) -> WriteError {
-    WriteError::NonCanonicalOperatingPointSet { what }
 }
 
 #[cfg(test)]

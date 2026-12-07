@@ -3,21 +3,11 @@
 
 //! The committed conformance-corpus runner (`cargo xtask conformance`).
 //!
-//! Loads `tests/conformance/manifest.toml`, reads each committed vector's bytes,
-//! validates them, and prints a per-vector pass/fail summary. This is the
-//! ergonomic manual entry point; the CI gate is the `splot-cli` integration test
-//! (`crates/splot-cli/tests/conformance.rs`), which shares this manifest format
-//! and runs under `cargo test`.
+//! Loads `tests/conformance/manifest.toml`, reads each committed vector's bytes, validates them, and prints a per-vector pass/fail summary. This is the ergonomic manual entry point; the CI gate is the `splot-cli` integration test (`crates/splot-cli/tests/conformance.rs`), which shares this manifest format and runs under `cargo test`.
 //!
-//! There is no AVM dependency: the runner only validates already-committed vector
-//! bytes against the manifest, and never invokes AVM or touches the network. AVM
-//! is the LOCAL generator of the committed vectors only (see docs/CONFORMANCE.md).
+//! There is no AVM dependency: the runner only validates already-committed vector bytes against the manifest, and never invokes AVM or touches the network. AVM is the LOCAL generator of the committed vectors only (see docs/CONFORMANCE.md).
 //!
-//! `xtask` is standalone (it depends on no `splot-*` crate), so it cannot call
-//! the validator library directly. It shells out to the built `splot` binary's
-//! `validate --json` command — a project binary, not AVM — to obtain the emitted
-//! diagnostics, and compares them against the manifest just as the integration
-//! test does in-process.
+//! `xtask` is standalone (it depends on no `splot-*` crate), so it cannot call the validator library directly. It shells out to the built `splot` binary's `validate --json` command — a project binary, not AVM — to obtain the emitted diagnostics, and compares them against the manifest just as the integration test does in-process.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -44,15 +34,13 @@ struct VectorEntry {
     expect: Expect,
 }
 
-/// The expected validation outcome for a vector. `expect = "clean"` deserializes
-/// from the bare string; `expect = { diagnostics = [...] }` from the table.
+/// The expected validation outcome for a vector. `expect = "clean"` deserializes from the bare string; `expect = { diagnostics = [...] }` from the table.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum Expect {
     /// `expect = "clean"`: the validator must report zero errors.
     Clean(CleanTag),
-    /// `expect = { diagnostics = [rule_id, ...] }`: the validator must emit
-    /// exactly this set of error rule ids.
+    /// `expect = { diagnostics = [rule_id, ...] }`: the validator must emit exactly this set of error rule ids.
     Diagnostics { diagnostics: Vec<String> },
 }
 
@@ -63,8 +51,7 @@ enum CleanTag {
     Clean,
 }
 
-/// The minimal shape of `splot validate --json` output: a report with a list of
-/// diagnostics, each carrying a `rule_id` and a `severity`.
+/// The minimal shape of `splot validate --json` output: a report with a list of diagnostics, each carrying a `rule_id` and a `severity`.
 #[derive(Debug, Deserialize)]
 struct ValidationReportJson {
     #[serde(default)]
@@ -77,10 +64,7 @@ struct DiagnosticJson {
     severity: JsonSeverity,
 }
 
-/// The `splot validate --json` severity values. Deserializing into a typed enum
-/// (rather than comparing a raw string) makes the cross-process coupling
-/// explicit: if `splot` renames or adds a severity, the JSON parse fails loudly
-/// here instead of silently miscounting which diagnostics are errors.
+/// The `splot validate --json` severity values. Deserializing into a typed enum (rather than comparing a raw string) makes the cross-process coupling explicit: if `splot` renames or adds a severity, the JSON parse fails loudly here instead of silently miscounting which diagnostics are errors.
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 enum JsonSeverity {
     Error,
@@ -88,23 +72,18 @@ enum JsonSeverity {
     Info,
 }
 
-/// Runs the committed conformance corpus against its manifest and prints a
-/// per-vector pass/fail summary. Builds the `splot` binary once, then validates
-/// every committed vector with `splot validate --json`. No AVM is invoked.
+/// Runs the committed conformance corpus against its manifest and prints a per-vector pass/fail summary. Builds the `splot` binary once, then validates every committed vector with `splot validate --json`. No AVM is invoked.
 pub(crate) fn run_conformance(root: &Path) -> Result<()> {
     let conformance_root = root.join("tests").join("conformance");
     let manifest_path = conformance_root.join("manifest.toml");
     let manifest: Manifest = crate::util::load_toml(&manifest_path)?;
-
     if manifest.vector.is_empty() {
         bail!(
             "manifest {} has no [[vector]] entries",
             manifest_path.display()
         );
     }
-
     let splot_bin = build_splot_binary(root, false)?;
-
     let mut failures: Vec<String> = Vec::new();
     eprintln!(
         "conformance: validating {} committed vector(s) (no AVM)",
@@ -127,7 +106,6 @@ pub(crate) fn run_conformance(root: &Path) -> Result<()> {
             }
         }
     }
-
     if failures.is_empty() {
         eprintln!("conformance: ok ({} vector(s))", manifest.vector.len());
         Ok(())
@@ -136,8 +114,7 @@ pub(crate) fn run_conformance(root: &Path) -> Result<()> {
     }
 }
 
-/// Compares the validator's emitted error rule ids for one vector against the
-/// manifest's expectation. Returns `Err(reason)` describing the mismatch.
+/// Compares the validator's emitted error rule ids for one vector against the manifest's expectation. Returns `Err(reason)` describing the mismatch.
 fn check_entry(entry: &VectorEntry, got: &BTreeSet<String>) -> Result<(), String> {
     match &entry.expect {
         Expect::Clean(CleanTag::Clean) => {
@@ -169,8 +146,7 @@ fn summarize_expect(expect: &Expect) -> String {
     }
 }
 
-/// One `cargo build --message-format=json` line we care about: the
-/// `compiler-artifact` message that carries the built binary's path.
+/// One `cargo build --message-format=json` line we care about: the `compiler-artifact` message that carries the built binary's path.
 #[derive(Debug, Deserialize)]
 struct CargoArtifact {
     reason: String,
@@ -184,14 +160,9 @@ struct CargoArtifactTarget {
     name: String,
 }
 
-/// Builds the `splot` binary (release when `release`, else debug) and returns its
-/// path. Building it here means `cargo xtask conformance` works from a clean
-/// checkout without a separate build step; it is a project binary, not AVM.
+/// Builds the `splot` binary (release when `release`, else debug) and returns its path. Building it here means `cargo xtask conformance` works from a clean checkout without a separate build step; it is a project binary, not AVM.
 ///
-/// The path is taken from Cargo's own `--message-format=json` artifact output
-/// rather than reconstructed from a guessed `target/debug/` location, so it is
-/// correct regardless of `CARGO_TARGET_DIR` / `CARGO_BUILD_TARGET_DIR` /
-/// `[build] target-dir` configuration and the platform executable suffix.
+/// The path is taken from Cargo's own `--message-format=json` artifact output rather than reconstructed from a guessed `target/debug/` location, so it is correct regardless of `CARGO_TARGET_DIR` / `CARGO_BUILD_TARGET_DIR` / `[build] target-dir` configuration and the platform executable suffix.
 pub(crate) fn build_splot_binary(root: &Path, release: bool) -> Result<PathBuf> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let mut args = vec![
@@ -236,10 +207,7 @@ pub(crate) fn build_splot_binary(root: &Path, release: bool) -> Result<PathBuf> 
     ))
 }
 
-/// Runs `splot validate --json <vector>` and returns the set of emitted error
-/// rule ids. A validation finding sets a non-zero exit; that is expected for
-/// negative vectors, so the exit status is not treated as a runner error — only a
-/// spawn failure or unparsable output is.
+/// Runs `splot validate --json <vector>` and returns the set of emitted error rule ids. A validation finding sets a non-zero exit; that is expected for negative vectors, so the exit status is not treated as a runner error — only a spawn failure or unparsable output is.
 fn validate_vector(splot_bin: &Path, vector: &Path) -> Result<BTreeSet<String>> {
     let output = Command::new(splot_bin)
         .arg("validate")
@@ -262,7 +230,6 @@ fn validate_vector(splot_bin: &Path, vector: &Path) -> Result<BTreeSet<String>> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn clean_entry() -> VectorEntry {
         VectorEntry {
             path: "vectors/valid/x.ivf".to_owned(),
@@ -270,7 +237,6 @@ mod tests {
             expect: Expect::Clean(CleanTag::Clean),
         }
     }
-
     fn diag_entry(ids: &[&str]) -> VectorEntry {
         VectorEntry {
             path: "vectors/invalid/x.ivf".to_owned(),
@@ -280,17 +246,14 @@ mod tests {
             },
         }
     }
-
     fn ids(items: &[&str]) -> BTreeSet<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
     }
-
     #[test]
     fn clean_passes_with_no_errors_and_fails_with_errors() {
         assert!(check_entry(&clean_entry(), &ids(&[])).is_ok());
         assert!(check_entry(&clean_entry(), &ids(&["ivf/truncated-frame-payload"])).is_err());
     }
-
     #[test]
     fn diagnostics_set_equality() {
         let entry = diag_entry(&["ivf/truncated-frame-payload"]);
@@ -304,12 +267,10 @@ mod tests {
             .is_err()
         );
     }
-
     #[test]
     fn empty_diagnostics_set_is_rejected() {
         assert!(check_entry(&diag_entry(&[]), &ids(&[])).is_err());
     }
-
     #[test]
     fn manifest_parses_both_expect_arms() -> Result<()> {
         let text = r#"
@@ -337,9 +298,6 @@ expect = { diagnostics = ["ivf/truncated-frame-payload"] }
         }
         Ok(())
     }
-
-    /// The bootstrap negative produces exactly `ivf/truncated-frame-payload`,
-    /// so the committed manifest's diagnostics arm matches.
     #[test]
     fn committed_negative_id_matches_manifest() {
         let entry = diag_entry(&["ivf/truncated-frame-payload"]);

@@ -2,16 +2,15 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Byte- and bit-offset newtypes shared by the parser and the validator.
-//!
-//! These keep bare integers off public boundaries so that offsets, lengths, and
-//! bit positions cannot be confused with one another.
 
 use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
 /// A zero-based offset into the bitstream, measured in bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct ByteOffset(u64);
 
 impl ByteOffset {
@@ -46,14 +45,12 @@ impl From<u64> for ByteOffset {
     }
 }
 
-/// A bit position within a byte, `0..=7`, counted MSB-first to match the AV2
-/// `f(n)` descriptor.
+/// A bit position within a byte, `0..=7`, counted MSB-first to match the AV2 `f(n)` descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BitOffset(u8);
 
 impl BitOffset {
-    /// Creates a [`BitOffset`] from a value already known to be `0..=7` (for
-    /// example, a bit position tracked by the bit reader).
+    /// Creates a [`BitOffset`] from a value already known to be `0..=7` (for example, a bit position tracked by the bit reader).
     #[must_use]
     pub const fn from_bits(value: u8) -> Self {
         Self(value)
@@ -101,8 +98,7 @@ impl ByteSpan {
     }
 }
 
-/// A contiguous span of bits, measured relative to the start of an observed
-/// bitstream unit (such as an OBU payload or OBU header).
+/// A contiguous span of bits, measured relative to the start of an observed bitstream unit (such as an OBU payload or OBU header).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BitSpan {
     /// Zero-based starting bit index from the start of the observed unit.
@@ -160,7 +156,6 @@ impl BitSpan {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn byte_offset_round_trips() {
         let offset = ByteOffset::new(42);
@@ -169,12 +164,10 @@ mod tests {
         assert_eq!(offset.saturating_add(8).get(), 50);
         assert_eq!(ByteOffset::new(u64::MAX).saturating_add(1).get(), u64::MAX);
     }
-
     #[test]
     fn byte_offsets_order() {
         assert!(ByteOffset::new(1) < ByteOffset::new(2));
     }
-
     #[test]
     fn byte_span_end_saturates() {
         assert_eq!(
@@ -186,19 +179,16 @@ mod tests {
             ByteOffset::new(u64::MAX)
         );
     }
-
     #[test]
     fn offsets_display() {
         assert_eq!(ByteOffset::new(7).to_string(), "7");
         assert_eq!(BitOffset::from_bits(3).to_string(), "3");
     }
-
     #[test]
     fn bit_offset_try_new_enforces_range() {
         assert_eq!(BitOffset::try_new(7).map(BitOffset::get), Some(7));
         assert!(BitOffset::try_new(8).is_none());
     }
-
     #[test]
     fn bit_span_offsets_and_enclosing_bytes() {
         let span = BitSpan::new(5, 6);
@@ -210,7 +200,6 @@ mod tests {
             span.enclosing_byte_span(),
             ByteSpan::new(ByteOffset::new(0), 2)
         );
-
         let empty = BitSpan::new(16, 0);
         assert!(empty.is_empty());
         assert_eq!(

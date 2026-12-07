@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! `cargo xtask decoder-fixtures {verify,coverage}` — the decoder-output oracle
-//! harness (CONF-AVM-DECODE-ORACLE), CI-safe, no AVM. `verify` checks the
-//! manifest/taxonomy shape, fixture hashes, feature ids, and that every committed
-//! valid `.ivf` has an entry. `coverage` (re)generates the optional
-//! `docs/decoder/DECODER-ORACLE-COVERAGE.md` report. The bit-exact assertions live in
-//! `crates/splot-cli/tests/decoder_oracle.rs`.
+//! `cargo xtask decoder-fixtures {verify,coverage}` — the decoder-output oracle harness (CONF-AVM-DECODE-ORACLE), CI-safe, no AVM. `verify` checks the manifest/taxonomy shape, fixture hashes, feature ids, and that every committed valid `.ivf` has an entry. `coverage` (re)generates the optional `docs/decoder/DECODER-ORACLE-COVERAGE.md` report. The bit-exact assertions live in `crates/splot-cli/tests/decoder_oracle.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -74,7 +69,6 @@ pub(crate) fn run_verify(root: &Path) -> Result<()> {
     if caps.len() != taxonomy.capability.len() {
         bail!("{TAXONOMY} has duplicate capability ids");
     }
-
     let vectors = root.join(&manifest.vectors_dir);
     let mut ids: BTreeSet<&str> = BTreeSet::new();
     let mut by_bytes: BTreeMap<&str, (&str, BTreeSet<&str>)> = BTreeMap::new();
@@ -112,7 +106,6 @@ pub(crate) fn run_verify(root: &Path) -> Result<()> {
             bail!("fixture {}: committed bytes do not match ivf_sha256", fx.id);
         }
     }
-
     let mut committed: Vec<String> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&vectors) {
         for entry in entries.flatten() {
@@ -128,7 +121,6 @@ pub(crate) fn run_verify(root: &Path) -> Result<()> {
     if !committed.is_empty() {
         bail!("valid .ivf missing from {MANIFEST}: {committed:?}");
     }
-
     eprintln!(
         "decoder-fixtures verify: ok ({} strict fixtures; {} capabilities)",
         manifest.fixture.len(),
@@ -164,7 +156,6 @@ fn render_coverage(manifest: &Manifest, taxonomy: &Taxonomy) -> String {
             by_feature.entry(feature).or_default().push(&fx.id);
         }
     }
-
     let mut out = String::new();
     out.push_str("<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->\n");
     out.push_str(
@@ -181,7 +172,6 @@ fn render_coverage(manifest: &Manifest, taxonomy: &Taxonomy) -> String {
         manifest.fixture.len(),
         taxonomy.capability.len()
     );
-
     let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
     out.push_str("## Capability coverage\n\n| Category | Capability | Status | Spec | Fixtures |\n|---|---|---|---|---|\n");
     for cap in &taxonomy.capability {
@@ -214,19 +204,16 @@ fn render_coverage(manifest: &Manifest, taxonomy: &Taxonomy) -> String {
             cap.category, cap.name
         );
     }
-
     out.push_str("\n## Coverage counts\n\n| Status | Capabilities |\n|---|---:|\n");
     for (label, count) in &counts {
         let _ = writeln!(out, "| {label} | {count} |");
     }
-
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn fixture_rejects_obsolete_fields() {
         let field = concat!("sta", "tus");

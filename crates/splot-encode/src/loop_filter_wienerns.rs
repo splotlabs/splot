@@ -621,8 +621,11 @@ impl Search<'_> {
             return None;
         }
         let slot = *inter.ref_frame_idx.get(usize::from(position))? as usize;
-        let counts = self.refs.header_view().lr_frame_filter_class_counts?;
-        let counts = counts.get(slot)?;
+        let counts = self
+            .refs
+            .header_view()
+            .valid_facts(slot)?
+            .lr_frame_filter_class_counts;
         let held = if plane == 0 {
             counts[0] > 0
         } else {

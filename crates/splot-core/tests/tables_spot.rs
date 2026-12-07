@@ -2,12 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Spot checks for the generated AV2 § 9 tables (feature `AV2-9-ADDITIONAL-TABLES`).
-//!
-//! These assert a handful of values from the `cargo xtask gen-tables` output
-//! against the *other* rendering of the same spec — the committed mirror's § 9
-//! Markdown text — so the cross-check is independent of the generator's own
-//! parsing of `all_tables.h`. Every assertion cites the mirror file and line
-//! range it was read from.
 
 use splot_core::tables;
 
@@ -38,7 +32,6 @@ fn conversion_partition_size_tables_match_mirror() {
     assert_eq!(subsize[2][13], 29); // BLOCK_64X128 -> BLOCK_INVALID.
     assert_eq!(subsize[9][15], 12); // BLOCK_128X128 -> BLOCK_64X64.
     assert_eq!(subsize[9][18], 15); // BLOCK_256X256 -> BLOCK_128X128.
-
     let midsize = &tables::conversion::H_PARTITION_MIDSIZE;
     assert_eq!(midsize.len(), 29);
     assert_eq!(midsize[0], 29); // BLOCK_4X4 -> BLOCK_INVALID.
@@ -53,17 +46,14 @@ fn conversion_tx_size_symbolic_tables_match_mirror() {
     assert_eq!(tables::conversion::TX_SIZE_SQR.len(), 25);
     assert_eq!(tables::conversion::TX_SIZE_SQR_UP.len(), 25);
     assert_eq!(tables::conversion::ADJUSTED_TX_SIZE.len(), 25);
-
     assert_eq!(&tables::conversion::TX_SIZE_SQR[..5], &[0, 1, 2, 3, 4]);
     assert_eq!(tables::conversion::TX_SIZE_SQR[5], 0); // TX_4X8 -> TX_4X4.
     assert_eq!(tables::conversion::TX_SIZE_SQR[12], 3); // TX_64X32 -> TX_32X32.
     assert_eq!(tables::conversion::TX_SIZE_SQR[24], 0); // TX_64X4 -> TX_4X4.
-
     assert_eq!(&tables::conversion::TX_SIZE_SQR_UP[..5], &[0, 1, 2, 3, 4]);
     assert_eq!(tables::conversion::TX_SIZE_SQR_UP[5], 1); // TX_4X8 -> TX_8X8.
     assert_eq!(tables::conversion::TX_SIZE_SQR_UP[12], 4); // TX_64X32 -> TX_64X64.
     assert_eq!(tables::conversion::TX_SIZE_SQR_UP[24], 4); // TX_64X4 -> TX_64X64.
-
     assert_eq!(&tables::conversion::ADJUSTED_TX_SIZE[..5], &[0, 1, 2, 3, 3]);
     assert_eq!(tables::conversion::ADJUSTED_TX_SIZE[11], 3); // TX_32X64 -> TX_32X32.
     assert_eq!(tables::conversion::ADJUSTED_TX_SIZE[17], 9); // TX_16X64 -> TX_16X32.

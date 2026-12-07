@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! End-to-end CLI tests: run the built `splot` binary against the committed
-//! fixtures in `tests/fixtures/` and assert on exit codes and output.
 
 #![expect(clippy::expect_used)]
 
@@ -80,12 +79,9 @@ fn validate_ivf_lone_temporal_delimiter_exits_one() {
 fn validate_reads_from_stdin_dash_and_matches_file() {
     use std::io::Write;
     use std::process::{Command, Stdio};
-
     let data = ivf_stream(&[&[0x02, 0x88, 0x05]]);
     let path = temp_input("ivf", &data);
-
     let file_out = splot(&["validate", path.to_str().unwrap()]);
-
     let mut child = Command::new(env!("CARGO_BIN_EXE_splot"))
         .args(["validate", "-"])
         .stdin(Stdio::piped())
@@ -100,7 +96,6 @@ fn validate_reads_from_stdin_dash_and_matches_file() {
         .write_all(&data)
         .expect("write to child stdin");
     let stdin_out = child.wait_with_output().expect("wait for splot");
-
     assert_eq!(file_out.status.code(), stdin_out.status.code());
     assert_eq!(file_out.stdout, stdin_out.stdout);
 }
@@ -239,7 +234,6 @@ fn inspect_json_includes_payload_status_without_dropping_header_fields() {
     let json = inspect_json(&path);
     let records = json.as_array().expect("inspect output is an array");
     assert!(records.len() >= 2, "records were: {json}");
-
     let temporal_delimiter = &records[0];
     assert_eq!(temporal_delimiter["payload_status"]["status"], "parsed");
     assert_eq!(
@@ -248,7 +242,6 @@ fn inspect_json_includes_payload_status_without_dropping_header_fields() {
     );
     assert!(temporal_delimiter.get("header").is_some());
     assert!(temporal_delimiter.get("payload_len").is_some());
-
     let sequence_header = &records[1];
     assert_eq!(sequence_header["payload_status"]["status"], "parsed");
     assert_eq!(
@@ -256,8 +249,6 @@ fn inspect_json_includes_payload_status_without_dropping_header_fields() {
         "AV2-5.4-SEQUENCE-HEADER"
     );
     assert!(sequence_header.get("header").is_some());
-
-    // The parsed sequence header exposes its §5.4 child sections.
     let view = &sequence_header["sequence_header"];
     assert_eq!(view["fully_parsed"], true);
     assert_eq!(view["single_picture_header_flag"], true);
@@ -302,7 +293,6 @@ fn inspect_json_exposes_frame_header_prefix() {
     let json = inspect_json(&path);
     let records = json.as_array().expect("inspect output is an array");
     assert!(records.len() >= 3, "records were: {json}");
-
     let frame = &records[2];
     let prefix = &frame["frame_header_prefix"];
     assert_eq!(prefix["payload_kind"], "frame_header_prefix");
@@ -324,7 +314,6 @@ fn inspect_json_exposes_frame_header_core() {
     let json = inspect_json(&path);
     let records = json.as_array().expect("inspect output is an array");
     assert!(records.len() >= 3, "records were: {json}");
-
     let core = &records[2]["frame_header_core"];
     assert_eq!(core["payload_kind"], "frame_header_core");
     assert_eq!(core["status"], "intra_header_complete");
@@ -333,7 +322,6 @@ fn inspect_json_exposes_frame_header_core() {
     assert_eq!(core["show_existing_frame"], false);
     assert_eq!(core["frame_size"]["width"], 16);
     assert_eq!(core["frame_size"]["height"], 16);
-
     let tile = &core["tile_layout"];
     assert_eq!(tile["reuse_tile_info"], false);
     assert_eq!(tile["tile_cols"], 1);
@@ -380,7 +368,6 @@ fn inspect_json_exposes_frame_header_core() {
     assert_eq!(tail["allow_bawp"], false);
     assert_eq!(tail["use_global_motion"], false);
     assert_eq!(tail["film_grain"]["apply_grain"], false);
-
     let structure = &records[2]["tile_group_structure"];
     assert_eq!(structure["payload_kind"], "tile_group_structure");
     assert_eq!(structure["num_tiles"], 1);
@@ -390,7 +377,6 @@ fn inspect_json_exposes_frame_header_core() {
     assert_eq!(structure["status"], "complete");
     assert!(structure["header_bytes"].is_u64());
     assert!(structure["payload_size"].is_u64());
-
     let framing = structure["tile_framing"]
         .as_array()
         .expect("tile_framing is an array");
@@ -411,8 +397,6 @@ fn validate_frame_header_core_fixture_exits_zero() {
     assert_eq!(out.status.code(), Some(0));
 }
 
-/// Frames one OBU as Annex B `leb128(num_bytes_in_obu)` + header byte + payload. The
-/// single-byte size is a valid leb128 for sizes < 128 (matches the validator's framing).
 fn annex_b_obu(header: u8, payload: &[u8]) -> Vec<u8> {
     let size = payload.len() + 1;
     assert!(u8::try_from(size).is_ok());
@@ -444,7 +428,6 @@ fn inspect_json_exposes_mfh_backed_frame_header_core() {
     let json = inspect_json(&path);
     let records = json.as_array().expect("inspect output is an array");
     assert!(records.len() >= 4, "records were: {json}");
-
     assert_eq!(records[2]["header"]["obu_type"], "MultiFrameHeader");
     let core = &records[3]["frame_header_core"];
     assert_eq!(core["payload_kind"], "frame_header_core");
@@ -476,13 +459,11 @@ fn inspect_json_exposes_mfh_backed_frame_header_core() {
 #[test]
 fn inspect_keeps_header_state_when_trailing_bits_are_invalid() {
     let mut bytes = std::fs::read(fixture("frame-header-core-mfh.av2")).unwrap();
-    // Set the final trailing_zero_bit in the sequence header and the multi-frame header.
     bytes[21] |= 1;
     bytes[24] |= 1;
     let path = temp_input("av2", &bytes);
     let records = inspect_json(&path);
     std::fs::remove_file(path).unwrap();
-
     assert_eq!(records[1]["payload_status"]["status"], "invalid");
     assert_eq!(records[1]["sequence_header"]["fully_parsed"], true);
     assert_eq!(records[2]["payload_status"]["status"], "invalid");
@@ -749,7 +730,6 @@ fn validate_summary_only_preserves_exit_codes() {
         bad_stdout.contains("2 error(s)"),
         "stdout was: {bad_stdout}"
     );
-
     let good = validate("frame-header-core.av2", &["--summary-only"]);
     assert_eq!(good.status.code(), Some(0));
     assert!(

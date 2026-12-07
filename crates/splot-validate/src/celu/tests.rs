@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Unit tests for the [`super`] CELU (§ 7.3.6) and DOH (§ 7.3.7) state machine.
-
 use super::*;
 use splot_core::obu::ObuHeader;
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
@@ -181,7 +179,6 @@ fn in_unit_order_and_output_slot_grammar() {
     let tip_amb = ambig(ObuType::RegularTip, None, None, Leadingness::Regular);
     let tip_non = non_out(ObuType::RegularTip);
     let tg_non = non_out(ObuType::RegularTileGroup);
-
     let cases: &[(&str, &[Step], bool)] = &[
         ("hls out of order", &[(0, 0, ops), (0, 0, lcr)], true),
         (
@@ -281,7 +278,6 @@ fn in_unit_order_and_output_slot_grammar() {
             false,
         ),
     ];
-
     for &(label, steps, expect_error) in cases {
         let r = run(steps, false);
         assert_eq!(
@@ -321,7 +317,6 @@ fn output_presence_and_non_output_without_output_rules() {
         None,
         Leadingness::Regular,
     );
-
     let cases: &[(&str, &[Step], &str, bool)] = &[
         (
             "no output unit",
@@ -396,18 +391,15 @@ fn output_presence_and_non_output_without_output_rules() {
             true,
         ),
     ];
-
     for &(label, steps, rule, expect_error) in cases {
         let r = run(steps, true);
         assert_eq!(has(&r, rule), expect_error, "{label}; report: {r}");
     }
-
     let r_amb = run(&[(0, 1, tip_non), (0, 1, tip_amb_non)], true);
     assert!(
         has(&r_amb, "celu/missing-output-frame-unit") && !has(&r_amb, "celu/in-unit-order"),
         "report: {r_amb}"
     );
-
     let r_unk = run_doh(true, &[(None, Some((0, 0, tg_unk)))]);
     assert!(r_unk.diagnostics.is_empty(), "report: {r_unk}");
 }
@@ -438,7 +430,6 @@ fn intra_celu_order_hint_key_leading_and_ci_rules() {
         Some(0),
         Leadingness::Indeterminate,
     );
-
     let cases: &[(&str, &[Step], bool, &str, bool)] = &[
         (
             "different order_hint",
@@ -629,7 +620,6 @@ fn intra_celu_order_hint_key_leading_and_ci_rules() {
             false,
         ),
     ];
-
     for &(label, steps, flush, rule, expect_error) in cases {
         let r = run(steps, flush);
         assert_eq!(has(&r, rule), expect_error, "{label}; report: {r}");
@@ -645,7 +635,6 @@ fn doh_cross_celu_order_hint_and_bits_rules() {
         Leadingness::Regular,
     );
     let tg_non = non_out(ObuType::RegularTileGroup);
-
     let cases: &[(&str, bool, &[DohStep], bool, bool)] = &[
         (
             "mismatch under flag",
@@ -798,7 +787,6 @@ fn doh_cross_celu_order_hint_and_bits_rules() {
             false,
         ),
     ];
-
     for &(label, active, steps, expect_hint, expect_bits) in cases {
         let r = run_doh(active, steps);
         assert_eq!(

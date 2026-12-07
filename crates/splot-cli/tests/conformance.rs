@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Validates the committed conformance corpus (CONF-AVM-VALID-STREAMS).
-//! Checks expected diagnostics and rejects unlisted vectors. AVM is only the
-//! local vector generator; this test needs no external decoder or network.
 
 #![expect(clippy::expect_used)]
 
@@ -13,49 +11,33 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use splot_validate::Validator;
 
-/// The manifest root: an array of `[[vector]]` entries.
 #[derive(Debug, Deserialize)]
 struct Manifest {
     #[serde(default)]
     vector: Vec<VectorEntry>,
 }
 
-/// One conformance-corpus vector entry.
 #[derive(Debug, Deserialize)]
 struct VectorEntry {
-    /// Path to the committed vector, relative to `tests/conformance/`.
     path: String,
-    /// Human-readable note (unused by the runner, present for documentation).
     #[expect(dead_code)]
     description: String,
-    /// Expected validation outcome.
     expect: Expect,
 }
 
-/// The expected validation outcome for a vector.
-///
-/// `expect = "clean"` deserializes from the bare string; `expect = { diagnostics
-/// = [...] }` deserializes from the table. `#[serde(untagged)]` tries each arm in
-/// order.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum Expect {
-    /// `expect = "clean"`: the validator must report zero errors.
     Clean(CleanTag),
-    /// `expect = { diagnostics = [rule_id, ...] }`: the validator must emit
-    /// exactly this set of error rule ids.
     Diagnostics { diagnostics: Vec<String> },
 }
 
-/// The literal `"clean"` string tag for [`Expect::Clean`].
 #[derive(Debug, Deserialize)]
 enum CleanTag {
     #[serde(rename = "clean")]
     Clean,
 }
 
-/// Locates `tests/conformance/` from the crate manifest dir (`crates/splot-cli`),
-/// robustly relative to the workspace root.
 fn conformance_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance")
@@ -69,20 +51,15 @@ fn conformance_corpus_matches_manifest() {
     let manifest_path = root.join("manifest.toml");
     let manifest_text = std::fs::read_to_string(&manifest_path).expect("read manifest.toml");
     let manifest: Manifest = toml::from_str(&manifest_text).expect("parse manifest.toml");
-
     assert!(
         !manifest.vector.is_empty(),
         "manifest {} has no [[vector]] entries",
         manifest_path.display()
     );
-
     let mut saw_clean = false;
     let mut saw_diagnostics = false;
-
     let validator = Validator::new(false);
-
     let mut manifest_paths: BTreeSet<PathBuf> = BTreeSet::new();
-
     for entry in &manifest.vector {
         let vector_path = root.join(&entry.path);
         manifest_paths.insert(vector_path.clone());
@@ -90,7 +67,6 @@ fn conformance_corpus_matches_manifest() {
         let bytes = std::fs::read(&vector_path).expect(&read_msg);
         let report = validator.validate_bytes(&bytes);
         let got: BTreeSet<&str> = report.errors().map(|d| d.rule_id.as_str()).collect();
-
         match &entry.expect {
             Expect::Clean(CleanTag::Clean) => {
                 saw_clean = true;
@@ -116,7 +92,6 @@ fn conformance_corpus_matches_manifest() {
             }
         }
     }
-
     assert!(
         saw_clean,
         "manifest exercises no `clean` vector; the corpus must include at least one"
@@ -125,7 +100,6 @@ fn conformance_corpus_matches_manifest() {
         saw_diagnostics,
         "manifest exercises no `diagnostics` vector; the diagnostics arm would be vacuous"
     );
-
     let mut committed = Vec::new();
     collect_vector_files(&root.join("vectors"), &mut committed);
     let orphans: Vec<String> = committed
@@ -139,8 +113,6 @@ fn conformance_corpus_matches_manifest() {
     );
 }
 
-/// Recursively collects committed vector files (`.ivf` / `.av2` / `.obu`) under
-/// `dir` into `out`. A missing directory yields nothing.
 fn collect_vector_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;

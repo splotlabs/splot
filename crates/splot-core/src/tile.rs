@@ -1,20 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 tile-partitioning helpers and the `tile_params()` syntax (AV2 v1.0.0
-//! § 5.18.7.3, with the § 5.18.7.5 `uniform_spacing` and § 5.18.7.7 `tile_log2`
-//! helpers and the § 9.3 / level-tier conversion tables).
-//!
-//! This is the reusable tile-partitioning foundation. It is wired into the sequence
-//! tile config (§ 5.4.2) and the frame-level `tile_info()` (§ 5.18.7.2,
-//! [`crate::headers::frame`]), which also uses the § 5.18.7.4 `reuse_tile_params`
-//! helper here. The parser reads syntax only and performs no tile decoding.
-//! Feature tracking: `AV2-5.18.7.3-TILE-PARAMS`.
+//! AV2 tile-partitioning helpers and the `tile_params()` syntax (AV2 v1.0.0 § 5.18.7.3, with the § 5.18.7.5 `uniform_spacing` and § 5.18.7.7 `tile_log2` helpers and the § 9.3 / level-tier conversion tables).
 
 use crate::bitio::BitReader;
 use crate::error::{Error, Result, TileParamsErrorKind};
 use crate::headers::sequence::{LevelIdx, SuperblockSize, Tier};
-use crate::syntax::{NoopObserver, SyntaxObserver, SyntaxReader};
+use crate::syntax::{SyntaxObserver, SyntaxReader};
 
 /// `MAX_TILE_COLS`: maximum number of tile columns (AV2 v1.0.0 § 3).
 pub const MAX_TILE_COLS: u32 = 64;
@@ -25,12 +17,9 @@ pub const MAX_TILE_WIDTH: u32 = 4096;
 /// `MAX_TILE_AREA`: maximum area of a tile in luma samples (AV2 v1.0.0 § 3).
 pub const MAX_TILE_AREA: u32 = 4096 * 2304;
 
-/// `seq_level_idx` value reserved for the unconstrained (no-level) tile case
-/// (AV2 v1.0.0 § 5.18.7.3: `if (seq_level_idx != 31)`).
 const NO_LEVEL_IDX: u8 = 31;
 
-/// `Num_4x4_Blocks_Wide[sbSize]` for the three sequence superblock sizes (AV2 v1.0.0
-/// § 9.3 conversion tables; confirmed against AVM `mi_size_wide`).
+/// `Num_4x4_Blocks_Wide[sbSize]` for the three sequence superblock sizes (AV2 v1.0.0 § 9.3 conversion tables; confirmed against AVM `mi_size_wide`).
 #[must_use]
 pub const fn num_4x4_blocks_wide(sb_size: SuperblockSize) -> u32 {
     match sb_size {
@@ -40,8 +29,7 @@ pub const fn num_4x4_blocks_wide(sb_size: SuperblockSize) -> u32 {
     }
 }
 
-/// `Mi_Width_Log2[sbSize]` for the three sequence superblock sizes (AV2 v1.0.0 § 9.3
-/// conversion tables; confirmed against AVM `mi_size_wide_log2`).
+/// `Mi_Width_Log2[sbSize]` for the three sequence superblock sizes (AV2 v1.0.0 § 9.3 conversion tables; confirmed against AVM `mi_size_wide_log2`).
 #[must_use]
 pub const fn mi_width_log2(sb_size: SuperblockSize) -> u32 {
     match sb_size {
@@ -51,9 +39,6 @@ pub const fn mi_width_log2(sb_size: SuperblockSize) -> u32 {
     }
 }
 
-/// `Tile_Width_Scaling_Factor[2][31]` (AV2 v1.0.0 § A): indexed by `seq_tier`
-/// (Main = 0, High = 1) and `seq_level_idx` (0..=30). Reserved level indices (22..=30)
-/// are `0` and are treated as "no defined scaling".
 const TILE_WIDTH_SCALING_FACTOR: [[u32; 31]; 2] = [
     [
         4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -64,8 +49,6 @@ const TILE_WIDTH_SCALING_FACTOR: [[u32; 31]; 2] = [
     ],
 ];
 
-/// `Tile_Area_Scaling_Factor[2][31]` (AV2 v1.0.0 § A): indexed by `seq_tier` and
-/// `seq_level_idx` (0..=30). Reserved level indices (22..=30) are `0`.
 const TILE_AREA_SCALING_FACTOR: [[u32; 31]; 2] = [
     [
         4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 16, 16, 16, 16, 0, 0, 0, 0, 0, 0, 0,
@@ -77,7 +60,6 @@ const TILE_AREA_SCALING_FACTOR: [[u32; 31]; 2] = [
     ],
 ];
 
-/// Returns the tier table index (Main = 0, High = 1).
 const fn tier_index(tier: Tier) -> usize {
     match tier {
         Tier::Main => 0,
@@ -85,7 +67,6 @@ const fn tier_index(tier: Tier) -> usize {
     }
 }
 
-/// Returns the paired width/area scaling factors, or `None` for a reserved level.
 pub(crate) fn tile_scaling_factors(tier: Tier, level_idx: u8) -> Option<(u32, u32)> {
     let tier = tier_index(tier);
     let width = *TILE_WIDTH_SCALING_FACTOR[tier].get(level_idx as usize)?;
@@ -93,12 +74,7 @@ pub(crate) fn tile_scaling_factors(tier: Tier, level_idx: u8) -> Option<(u32, u3
     (width != 0 && area != 0).then_some((width, area))
 }
 
-/// `tile_log2(blkSize, target)` (AV2 v1.0.0 § 5.18.7.7): the smallest `k` such that
-/// `blkSize << k >= target`.
-///
-/// `k` is capped at 32 so a degenerate `blkSize == 0` (which the spec loop would
-/// never terminate on) returns a bounded value instead of looping forever; real
-/// call sites always pass `blkSize >= 1`.
+/// `tile_log2(blkSize, target)` (AV2 v1.0.0 § 5.18.7.7): the smallest `k` such that `blkSize << k >= target`.
 #[must_use]
 pub fn tile_log2(blk_size: u32, target: u32) -> u8 {
     let mut k = 0u32;
@@ -110,8 +86,7 @@ pub fn tile_log2(blk_size: u32, target: u32) -> u8 {
     k as u8
 }
 
-/// The superblock column/row starts produced by `uniform_spacing()` (AV2 v1.0.0
-/// § 5.18.7.5).
+/// The superblock column/row starts produced by `uniform_spacing()` (AV2 v1.0.0 § 5.18.7.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TileSpacing {
     /// Superblock start positions, one per tile.
@@ -120,13 +95,7 @@ pub struct TileSpacing {
     pub count: u32,
 }
 
-/// `uniform_spacing(tileLog2, mis, sbSize)` (AV2 v1.0.0 § 5.18.7.5): distributes `mis`
-/// mode-info units across `1 << tileLog2` roughly-equal tiles and returns their
-/// superblock start positions and count.
-///
-/// AV2 syntax always passes a `mis` bounded by the sequence-header frame-dimension
-/// limit (≤ ~131072 for the widest legal frame), but the rounding-up arithmetic uses
-/// `saturating_add` so the function stays panic-free for an arbitrary `u32`.
+/// `uniform_spacing(tileLog2, mis, sbSize)` (AV2 v1.0.0 § 5.18.7.5): distributes `mis` mode-info units across `1 << tileLog2` roughly-equal tiles and returns their superblock start positions and count.
 #[must_use]
 pub fn uniform_spacing(tile_log2: u8, mis: u32, sb_size: SuperblockSize) -> TileSpacing {
     let sb4x4 = num_4x4_blocks_wide(sb_size);
@@ -140,7 +109,6 @@ pub fn uniform_spacing(tile_log2: u8, mis: u32, sb_size: SuperblockSize) -> Tile
     } else {
         full_sbs - (tile_sb << tile_log2)
     };
-
     let num_tiles = 1u32 << tile_log2;
     let mut starts = TileStarts::default();
     let mut start_sb = 0u32;
@@ -155,7 +123,6 @@ pub fn uniform_spacing(tile_log2: u8, mis: u32, sb_size: SuperblockSize) -> Tile
         }
         i += 1;
     }
-
     TileSpacing { starts, count: i }
 }
 
@@ -179,12 +146,6 @@ pub struct TileParamsInput {
 }
 
 /// Parsed `tile_params()` result (AV2 v1.0.0 § 5.18.7.3).
-///
-/// Holds the derived tile counts and log2 sizes, the superblock grid dimensions, the
-/// uniform-spacing flag, and whether the column/row tile starts covered the frame
-/// exactly (`covers_cols` / `covers_rows`). For any decodable stream the `ns()`-bounded
-/// non-uniform loops make coverage exact, so the coverage flags are a defensive,
-/// never-false-positive cross-check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TileParams {
     /// `TileCols`.
@@ -201,20 +162,13 @@ pub struct TileParams {
     pub sb_rows: u32,
     /// `uniform_tile_spacing_flag`.
     pub uniform_spacing: bool,
-    /// Whether the tile column starts summed to exactly `sbCols` (always `true` for a
-    /// uniform layout; the non-uniform `ns()` bound also guarantees it for decodable
-    /// streams).
+    /// Whether the tile column starts summed to exactly `sbCols` (always `true` for a uniform layout; the non-uniform `ns()` bound also guarantees it for decodable streams).
     pub covers_cols: bool,
     /// Whether the tile row starts summed to exactly `sbRows`.
     pub covers_rows: bool,
 }
 
 /// A list with a fixed ceiling, held inline instead of on the heap.
-///
-/// AV2 bounds several per-frame lists -- tile starts, loop-restoration planes,
-/// a Wiener filter bank's classes -- so they fit in the header they belong to
-/// rather than in a vector allocated for every frame. Dereferences to `[T]`,
-/// which leaves readers using it exactly as the slice it replaces.
 #[derive(Clone, Copy, Debug, Eq)]
 pub struct InlineVec<T, const N: usize> {
     values: [T; N],
@@ -227,6 +181,15 @@ impl<T: Default, const N: usize> Default for InlineVec<T, N> {
             values: core::array::from_fn(|_| T::default()),
             len: 0,
         }
+    }
+}
+
+impl<T: serde::Serialize, const N: usize> serde::Serialize for InlineVec<T, N> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> core::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(&self.values[..self.len])
     }
 }
 
@@ -262,9 +225,6 @@ impl<T, const N: usize> InlineVec<T, N> {
     }
 
     /// Appends every item that fits, dropping any beyond the capacity.
-    ///
-    /// For lists a bound already covers, where a caller that has checked the
-    /// bound would only restate it at every element.
     pub fn extend_within(&mut self, items: impl IntoIterator<Item = T>) {
         for item in items {
             if self.push(item).is_none() {
@@ -278,8 +238,7 @@ impl<T, const N: usize> InlineVec<T, N> {
         self.len = self.len.min(len);
     }
 
-    /// The backing array and the live length, for `const` readers that cannot
-    /// go through [`core::ops::Deref`].
+    /// The backing array and the live length, for `const` readers that cannot go through [`core::ops::Deref`].
     pub const fn as_array(&self) -> (&[T; N], usize) {
         (&self.values, self.len)
     }
@@ -342,10 +301,7 @@ pub type TileStarts = InlineVec<u32, MAX_TILE_STARTS>;
 /// Entries a [`TileStarts`] holds.
 pub const MAX_TILE_STARTS: usize = MAX_TILE_COLS as usize + 1;
 
-/// Full `tile_params()` result (AV2 v1.0.0 § 5.18.7.3): the [`TileParams`] summary
-/// plus the superblock start arrays and the returned `sbShift`, which the
-/// frame-level `tile_info()` (§ 5.18.7.2) needs to derive `MiColStarts` /
-/// `MiRowStarts` (`MiColStarts[i] = sbColStarts[i] << sbShift2`).
+/// Full `tile_params()` result (AV2 v1.0.0 § 5.18.7.3): the [`TileParams`] summary plus the superblock start arrays and the returned `sbShift`, which the frame-level `tile_info()` (§ 5.18.7.2) needs to derive `MiColStarts` / `MiRowStarts` (`MiColStarts[i] = sbColStarts[i] << sbShift2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TileLayout {
     /// The derived tile counts, log2 sizes, grid dimensions, and coverage flags.
@@ -354,27 +310,16 @@ pub struct TileLayout {
     pub sb_col_starts: TileStarts,
     /// `sbRowStarts[0..TileRows]`.
     pub sb_row_starts: TileStarts,
-    /// The returned `sbShift` (`Mi_Width_Log2[uniformSbSize]` for a uniform layout —
-    /// reassigned inside the uniform branch — else `Mi_Width_Log2[sbSize]`), the
-    /// `sbShift2` of the § 5.18.7.2 caller.
+    /// The returned `sbShift` (`Mi_Width_Log2[uniformSbSize]` for a uniform layout — reassigned inside the uniform branch — else `Mi_Width_Log2[sbSize]`), the `sbShift2` of the § 5.18.7.2 caller.
     pub sb_shift2: u32,
 }
 
-/// Parses `tile_params(frameWidth, frameHeight, uniformSbSize, sbSize, isBridge)`
-/// (AV2 v1.0.0 § 5.18.7.3), keeping the superblock start arrays and the returned
-/// `sbShift` for the § 5.18.7.2 `MiColStarts` / `MiRowStarts` derivation.
+/// Parses `tile_params(frameWidth, frameHeight, uniformSbSize, sbSize, isBridge)` (AV2 v1.0.0 § 5.18.7.3), keeping the superblock start arrays and the returned `sbShift` for the § 5.18.7.2 `MiColStarts` / `MiRowStarts` derivation.
 ///
 /// # Errors
-/// Returns [`Error::Unimplemented`] when `seq_level_idx` is a reserved level index
-/// (no defined scaling factor, so the bit layout is undefined — a non-conformant
-/// stream), or [`Error::InvalidTileParams`] when a non-uniform layout exceeds the
-/// § 6.17.7.2 tile-count limits. Returns descriptor errors or
-/// [`Error::UnexpectedEof`] if the payload ends
-/// mid-field.
+/// Returns [`Error::Unimplemented`] when `seq_level_idx` is a reserved level index (no defined scaling factor, so the bit layout is undefined — a non-conformant stream), or [`Error::InvalidTileParams`] when a non-uniform layout exceeds the § 6.17.7.2 tile-count limits. Returns descriptor errors or [`Error::UnexpectedEof`] if the payload ends mid-field.
 pub fn parse_tile_layout(reader: &mut BitReader<'_>, input: TileParamsInput) -> Result<TileLayout> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_tile_layout_with_reader(&mut sr, input)
+    SyntaxReader::with_noop(reader, |sr| parse_tile_layout_with_reader(sr, input))
 }
 
 pub(crate) fn parse_tile_layout_with_reader<O: SyntaxObserver>(
@@ -388,7 +333,6 @@ pub(crate) fn parse_tile_layout_with_reader<O: SyntaxObserver>(
         let mi_rows = 2 * (input.frame_height.saturating_add(7) >> 3);
         let sb_cols = mi_cols.saturating_add(sb4x4 - 1) >> sb_shift;
         let sb_rows = mi_rows.saturating_add(sb4x4 - 1) >> sb_shift;
-
         let level_idx = input.seq_level_idx.get();
         let (max_tile_width_sb, mut max_tile_area_sb) = if level_idx != NO_LEVEL_IDX {
             let (width_sf, area_sf) =
@@ -401,20 +345,17 @@ pub(crate) fn parse_tile_layout_with_reader<O: SyntaxObserver>(
         } else {
             (sb_cols, sb_cols.saturating_mul(sb_rows))
         };
-
         let min_log2_tile_cols = tile_log2(max_tile_width_sb, sb_cols);
         let max_log2_tile_cols = tile_log2(1, sb_cols.min(MAX_TILE_COLS));
         let max_log2_tile_rows = tile_log2(1, sb_rows.min(MAX_TILE_ROWS));
         let min_log2_tiles =
             min_log2_tile_cols.max(tile_log2(max_tile_area_sb, sb_rows.saturating_mul(sb_cols)));
-
-        let uniform = if input.is_bridge {
-            sr.inferred_bool("uniform_tile_spacing_flag", "IsBridge", true);
-            true
-        } else {
-            sr.read_flag("uniform_tile_spacing_flag")?
-        };
-
+        let uniform = sr.read_flag_or(
+            !input.is_bridge,
+            "uniform_tile_spacing_flag",
+            "IsBridge",
+            true,
+        )?;
         let (
             tile_cols,
             tile_cols_log2,
@@ -442,7 +383,6 @@ pub(crate) fn parse_tile_layout_with_reader<O: SyntaxObserver>(
             let cols = uniform_spacing(tile_cols_log2, mi_cols, input.uniform_sb_size);
             let tile_cols = cols.count;
             let tile_cols_log2 = tile_log2(1, tile_cols);
-
             let min_log2_tile_rows = min_log2_tiles.saturating_sub(tile_cols_log2);
             let mut tile_rows_log2 = min_log2_tile_rows;
             if !input.is_bridge {
@@ -495,7 +435,6 @@ pub(crate) fn parse_tile_layout_with_reader<O: SyntaxObserver>(
             }
             let covers_cols = start_sb == sb_cols;
             let tile_cols_log2 = tile_log2(1, tile_cols);
-
             if min_log2_tiles > 0 {
                 max_tile_area_sb =
                     sb_rows.saturating_mul(sb_cols) >> (u32::from(min_log2_tiles) + 1);
@@ -503,7 +442,6 @@ pub(crate) fn parse_tile_layout_with_reader<O: SyntaxObserver>(
                 max_tile_area_sb = sb_rows.saturating_mul(sb_cols);
             }
             let max_tile_height_sb = (max_tile_area_sb / widest_tile_sb).max(1);
-
             let mut start_sb = 0u32;
             let mut tile_rows = 0u32;
             let mut sb_row_starts = TileStarts::default();
@@ -536,15 +474,12 @@ pub(crate) fn parse_tile_layout_with_reader<O: SyntaxObserver>(
                 covers_rows,
             )
         };
-
         let tile_rows_log2 = tile_log2(1, tile_rows);
-
         let sb_shift2 = if uniform {
             mi_width_log2(input.uniform_sb_size)
         } else {
             mi_width_log2(input.sb_size)
         };
-
         Ok(TileLayout {
             params: TileParams {
                 tile_cols,
@@ -564,10 +499,7 @@ pub(crate) fn parse_tile_layout_with_reader<O: SyntaxObserver>(
     })
 }
 
-/// Inputs to [`reuse_tile_params`] (AV2 v1.0.0 § 5.18.7.4): the stored sequence tile
-/// layout (`SeqSbRowStarts`, `SeqTileRows`, `SeqTileRowsLog2`, `SeqSbColStarts`,
-/// `SeqTileCols`, `SeqTileColsLog2` from § 5.18.7.2's call site), the superblock
-/// sizes, and the frame `MiCols` / `MiRows` the spec function reads as globals.
+/// Inputs to [`reuse_tile_params`] (AV2 v1.0.0 § 5.18.7.4): the stored sequence tile layout (`SeqSbRowStarts`, `SeqTileRows`, `SeqTileRowsLog2`, `SeqSbColStarts`, `SeqTileCols`, `SeqTileColsLog2` from § 5.18.7.2's call site), the superblock sizes, and the frame `MiCols` / `MiRows` the spec function reads as globals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReuseTileParamsInput<'a> {
     /// `uniformSpacing` (`SeqUniformTileSpacingFlag` at the § 5.18.7.2 call site).
@@ -594,9 +526,7 @@ pub struct ReuseTileParamsInput<'a> {
     pub mi_rows: u32,
 }
 
-/// Result of [`reuse_tile_params`] (AV2 v1.0.0 § 5.18.7.4), mirroring the spec's
-/// `(sbRowStarts, tileRows, tileRowsLog2, sbColStarts, tileCols, tileColsLog2,
-/// sbShift)` return tuple.
+/// Result of [`reuse_tile_params`] (AV2 v1.0.0 § 5.18.7.4), mirroring the spec's `(sbRowStarts, tileRows, tileRowsLog2, sbColStarts, tileCols, tileColsLog2, sbShift)` return tuple.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReuseTileParams {
     /// `sbRowStarts[0..tileRows]`.
@@ -611,18 +541,11 @@ pub struct ReuseTileParams {
     pub tile_cols: u32,
     /// `tileColsLog2`.
     pub tile_cols_log2: u8,
-    /// The returned `sbShift` (`Mi_Width_Log2[seqSbSize]` for a uniform layout, else
-    /// `Mi_Width_Log2[sbSize]`), the `sbShift2` of the § 5.18.7.2 caller.
+    /// The returned `sbShift` (`Mi_Width_Log2[seqSbSize]` for a uniform layout, else `Mi_Width_Log2[sbSize]`), the `sbShift2` of the § 5.18.7.2 caller.
     pub sb_shift2: u32,
 }
 
-/// `reuse_tile_params(uniformSpacing, sbRowStarts, tileRows, tileRowsLog2,
-/// sbColStarts, tileCols, tileColsLog2, seqSbSize, sbSize)` (AV2 v1.0.0
-/// § 5.18.7.4): re-derives the frame tile layout from the stored sequence layout.
-///
-/// The uniform branch recomputes the start arrays via `uniform_spacing()`
-/// (§ 5.18.7.5) at the frame `MiCols` / `MiRows`; the non-uniform branch passes the
-/// stored start arrays and tile counts through. No bits are read.
+/// `reuse_tile_params(uniformSpacing, sbRowStarts, tileRows, tileRowsLog2, sbColStarts, tileCols, tileColsLog2, seqSbSize, sbSize)` (AV2 v1.0.0 § 5.18.7.4): re-derives the frame tile layout from the stored sequence layout.
 #[must_use]
 pub fn reuse_tile_params(input: ReuseTileParamsInput<'_>) -> ReuseTileParams {
     if input.uniform_spacing {
@@ -657,9 +580,7 @@ pub fn reuse_tile_params(input: ReuseTileParamsInput<'_>) -> ReuseTileParams {
 mod tests {
     use super::*;
     use crate::span::ByteOffset;
-
     use crate::test_bits::Bits;
-
     fn input(frame_width: u32, frame_height: u32) -> TileParamsInput {
         TileParamsInput {
             frame_width,
@@ -671,21 +592,18 @@ mod tests {
             seq_level_idx: LevelIdx::from_bits(0),
         }
     }
-
     fn unconstrained_input(frame_width: u32, frame_height: u32) -> TileParamsInput {
         TileParamsInput {
             seq_level_idx: LevelIdx::from_bits(NO_LEVEL_IDX),
             ..input(frame_width, frame_height)
         }
     }
-
     fn unit_tile_run(bits: &mut Bits, mut remaining: u32, count: u32) {
         for _ in 0..count {
             bits.ns(0, remaining);
             remaining -= 1;
         }
     }
-
     #[test]
     fn inline_lists_compare_live_entries_after_truncation() {
         let mut truncated = InlineVec::<u8, 3>::from_iter_checked([1, 2]).unwrap();
@@ -694,7 +612,6 @@ mod tests {
         assert_eq!(truncated, direct);
         assert_ne!(truncated, InlineVec::default());
     }
-
     #[test]
     fn inline_list_supports_its_declared_capacity() {
         let mut list = InlineVec::<(), 65536>::from_iter_checked([(); 65536]).unwrap();
@@ -705,7 +622,6 @@ mod tests {
         list.truncate(0);
         assert!(list.is_empty());
     }
-
     #[test]
     fn tile_log2_returns_smallest_k() {
         assert_eq!(tile_log2(64, 1), 0);
@@ -716,25 +632,22 @@ mod tests {
         assert_eq!(tile_log2(2, 8), 2);
         assert_eq!(tile_log2(0, 5), 32);
     }
-
     #[test]
     fn uniform_spacing_single_tile() {
         let spacing = uniform_spacing(0, 4, SuperblockSize::Block64x64);
         assert_eq!(spacing.count, 1);
         assert_eq!(spacing.starts.as_ref(), [0].as_slice());
     }
-
     #[test]
     fn uniform_spacing_two_tiles() {
         let spacing = uniform_spacing(1, 32, SuperblockSize::Block64x64);
         assert_eq!(spacing.count, 2);
         assert_eq!(spacing.starts.as_ref(), [0, 1].as_slice());
     }
-
     #[test]
     fn parse_uniform_single_tile_reads_only_uniform_flag() {
         let mut bits = Bits::default();
-        bits.bit(1); // uniform_tile_spacing_flag
+        bits.bit(1);
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let params = parse_tile_layout(&mut reader, input(16, 8)).unwrap().params;
@@ -747,11 +660,10 @@ mod tests {
         assert!(params.covers_rows);
         assert_eq!(reader.consumed_bits(), 1);
     }
-
     #[test]
     fn parse_non_uniform_single_tile() {
         let mut bits = Bits::default();
-        bits.bit(0); // uniform_tile_spacing_flag = 0
+        bits.bit(0);
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let params = parse_tile_layout(&mut reader, input(16, 8)).unwrap().params;
@@ -761,12 +673,10 @@ mod tests {
         assert!(params.covers_cols);
         assert!(params.covers_rows);
     }
-
     #[test]
     fn parse_non_uniform_two_columns() {
         let mut bits = Bits::default();
-        bits.bit(0); // uniform_tile_spacing_flag = 0
-        bits.bit(0); // ns(2) width_in_sbs_minus_1 = 0 -> first column 1 sb wide
+        bits.raw("00");
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let params = parse_tile_layout(&mut reader, input(128, 8))
@@ -780,11 +690,10 @@ mod tests {
         assert!(params.covers_rows);
         assert_eq!(reader.consumed_bits(), 2);
     }
-
     #[test]
     fn parse_non_uniform_accepts_exact_tile_count_limits() {
         let mut bits = Bits::default();
-        bits.bit(0); // uniform_tile_spacing_flag = 0
+        bits.bit(0);
         unit_tile_run(&mut bits, MAX_TILE_COLS, MAX_TILE_COLS);
         unit_tile_run(&mut bits, MAX_TILE_ROWS, MAX_TILE_ROWS);
         let data = bits.into_bytes();
@@ -799,11 +708,10 @@ mod tests {
         assert_eq!(params.tile_cols, MAX_TILE_COLS);
         assert_eq!(params.tile_rows, MAX_TILE_ROWS);
     }
-
     #[test]
     fn parse_non_uniform_rejects_column_above_limit() {
         let mut bits = Bits::default();
-        bits.bit(0); // uniform_tile_spacing_flag = 0
+        bits.bit(0);
         unit_tile_run(&mut bits, MAX_TILE_COLS + 1, MAX_TILE_COLS);
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
@@ -818,11 +726,10 @@ mod tests {
             })
         ));
     }
-
     #[test]
     fn parse_non_uniform_rejects_row_above_limit() {
         let mut bits = Bits::default();
-        bits.bit(0); // uniform_tile_spacing_flag = 0
+        bits.bit(0);
         unit_tile_run(&mut bits, 1, 1);
         unit_tile_run(&mut bits, MAX_TILE_ROWS + 1, MAX_TILE_ROWS);
         let data = bits.into_bytes();
@@ -838,13 +745,12 @@ mod tests {
             })
         ));
     }
-
     #[test]
     fn parse_uniform_layout_remains_bounded_at_max_columns() {
         let mut bits = Bits::default();
-        bits.bit(1); // uniform_tile_spacing_flag = 1
+        bits.bit(1);
         for _ in 0..tile_log2(1, MAX_TILE_COLS) {
-            bits.bit(1); // increment TileColsLog2 to its existing capped maximum
+            bits.bit(1);
         }
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
@@ -858,11 +764,10 @@ mod tests {
         assert_eq!(params.tile_cols, MAX_TILE_COLS);
         assert_eq!(params.tile_rows, 1);
     }
-
     #[test]
     fn parse_non_uniform_tile_run_reports_eof() {
         let mut bits = Bits::default();
-        bits.bit(0); // uniform_tile_spacing_flag = 0; remaining run is truncated
+        bits.bit(0);
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         assert!(matches!(
@@ -870,14 +775,10 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn tile_layout_exposes_starts_and_sb_shift() {
         let mut bits = Bits::default();
-        bits.bit(1); // uniform_tile_spacing_flag
-        bits.bit(1); // increment_tile_cols_log2 = 1
-        bits.bit(0); // increment_tile_cols_log2 = 0
-        bits.bit(0); // increment_tile_rows_log2 = 0
+        bits.raw("1100");
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let layout = parse_tile_layout(&mut reader, input(256, 8)).unwrap();
@@ -887,12 +788,10 @@ mod tests {
         assert_eq!(layout.sb_row_starts.as_ref(), [0].as_slice());
         assert_eq!(layout.sb_shift2, 4);
     }
-
     #[test]
     fn tile_layout_non_uniform_exposes_starts() {
         let mut bits = Bits::default();
-        bits.bit(0); // uniform_tile_spacing_flag = 0
-        bits.bit(0); // ns(2) width_in_sbs_minus_1 = 0
+        bits.raw("00");
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let layout = parse_tile_layout(&mut reader, input(128, 8)).unwrap();
@@ -901,7 +800,6 @@ mod tests {
         assert_eq!(layout.sb_row_starts.as_ref(), [0].as_slice());
         assert_eq!(layout.sb_shift2, 4);
     }
-
     #[test]
     fn reuse_tile_params_uniform_recomputes_at_frame_size() {
         let result = reuse_tile_params(ReuseTileParamsInput {
@@ -925,7 +823,6 @@ mod tests {
         assert_eq!(result.sb_row_starts.as_ref(), [0, 2].as_slice());
         assert_eq!(result.sb_shift2, 4);
     }
-
     #[test]
     fn reuse_tile_params_non_uniform_passes_starts_through() {
         let result = reuse_tile_params(ReuseTileParamsInput {
@@ -949,7 +846,6 @@ mod tests {
         assert_eq!(result.sb_row_starts.as_ref(), [0, 3].as_slice());
         assert_eq!(result.sb_shift2, 5);
     }
-
     #[test]
     fn reserved_level_is_unimplemented_without_reading_bits() {
         let mut reader = BitReader::new(&[0xFF], ByteOffset::new(0));
@@ -963,11 +859,10 @@ mod tests {
         ));
         assert_eq!(reader.consumed_bits(), 0);
     }
-
     #[test]
     fn no_level_idx_uses_unconstrained_fallback() {
         let mut bits = Bits::default();
-        bits.bit(1); // uniform_tile_spacing_flag
+        bits.bit(1);
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let mut tp = input(16, 8);
@@ -976,7 +871,6 @@ mod tests {
         assert_eq!(params.tile_cols, 1);
         assert_eq!(params.tile_rows, 1);
     }
-
     #[test]
     fn reports_eof_without_panicking() {
         let mut reader = BitReader::new(&[], ByteOffset::new(0));
@@ -985,7 +879,6 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn extreme_frame_dimensions_do_not_panic() {
         let mut tp = input(16, 8);
@@ -996,7 +889,6 @@ mod tests {
             parse_tile_layout(&mut reader, tp),
             Err(Error::UnexpectedEof { .. })
         ));
-
         tp.seq_level_idx = LevelIdx::from_bits(31);
         let mut reader = BitReader::new(&[], ByteOffset::new(0));
         assert!(matches!(
@@ -1011,7 +903,6 @@ mod proptests {
     use super::*;
     use crate::span::ByteOffset;
     use proptest::prelude::*;
-
     fn sb_size(idx: u8) -> SuperblockSize {
         match idx % 3 {
             0 => SuperblockSize::Block64x64,
@@ -1019,11 +910,7 @@ mod proptests {
             _ => SuperblockSize::Block256x256,
         }
     }
-
     proptest! {
-        /// `tile_params()` must never panic on arbitrary input or parameters across
-        /// the AV2-legal frame-size domain. The grid arithmetic at the `u32` extreme
-        /// is covered deterministically by `extreme_frame_dimensions_do_not_panic`.
         #[test]
         fn parse_tile_params_never_panics(
             data in proptest::collection::vec(any::<u8>(), 0..64),
@@ -1045,12 +932,6 @@ mod proptests {
                 seq_level_idx: LevelIdx::from_bits(level),
             });
         }
-
-        /// `tile_log2()` must never panic for any input (it caps its shift amount).
-        /// `uniform_spacing()` must not panic for `mis` across the full `u32` range
-        /// (its rounding-up arithmetic saturates). `tile_log2` for `uniform_spacing` is
-        /// bounded here only to keep the produced start vector small — a large
-        /// `tile_log2` is a misuse outside the AV2 domain.
         #[test]
         fn tile_helpers_never_panic(
             blk in any::<u32>(),

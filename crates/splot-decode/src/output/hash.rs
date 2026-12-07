@@ -22,7 +22,6 @@ pub(crate) fn decode_hash_report_from_plan(
     session: &crate::pipeline::DecodeSession,
 ) -> Result<DecodeHashReport> {
     let report_frames = decode_hash_frames(source, options, session)?;
-
     Ok(DecodeHashReport::raw_intermediate_output(
         resolved_threads.to_string(),
         report_frames,
@@ -52,10 +51,6 @@ fn decode_hash_frames(
 }
 
 /// Hashes one emitted frame, recording `emitted` as its report row index.
-///
-/// `emitted` is the frame's 0-based emission ordinal, counted where the driver
-/// hands the frame to the report; frame pipelining may finish frames out of
-/// order, but it never reorders emission.
 fn hash_pipeline_frame(
     output: &crate::pipeline::PipelineFrame,
     emitted: u64,

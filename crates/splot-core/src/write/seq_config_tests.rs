@@ -12,11 +12,9 @@ mod tests {
     };
     use crate::span::ByteOffset;
     use crate::test_bits::Bits;
-
     fn reader(bytes: &[u8]) -> BitReader<'_> {
         BitReader::new(bytes, ByteOffset::new(0))
     }
-
     #[test]
     fn partition_config_round_trip_and_rejects() {
         type Mutate = fn(&mut SequencePartitionConfig);
@@ -38,7 +36,6 @@ mod tests {
                 cfg
             );
         }
-
         let base = SequencePartitionConfig {
             use_256x256_superblock: false,
             use_128x128_superblock: false,
@@ -78,7 +75,6 @@ mod tests {
             assert_eq!(w.bit_len(), 0);
         }
     }
-
     #[test]
     fn segment_and_intra_configs_round_trip_and_rejects() {
         let mut b = Bits::default();
@@ -95,7 +91,6 @@ mod tests {
         let mut w = BitWriter::new();
         assert!(write_sequence_segment_config(&mut w, &bad_seg).is_err());
         assert_eq!(w.bit_len(), 0);
-
         for (raw, mono) in [("000000", true), ("111111111111", false)] {
             let mut b = Bits::default();
             b.raw(raw);
@@ -114,7 +109,6 @@ mod tests {
         assert!(write_sequence_intra_config(&mut w, &bad_intra, true).is_err());
         assert_eq!(w.bit_len(), 0);
     }
-
     #[test]
     fn inter_scc_and_tq_configs_round_trip_and_rejects() {
         for single in [true, false] {
@@ -131,7 +125,6 @@ mod tests {
         let mut w = BitWriter::new();
         assert!(write_sequence_inter_config(&mut w, &bad_inter, false).is_err());
         assert_eq!(w.bit_len(), 0);
-
         for single in [true, false] {
             let cfg = parse_sequence_scc_config(&mut reader(&[0u8; 4]), single).unwrap();
             let mut w = BitWriter::new();
@@ -146,7 +139,6 @@ mod tests {
         let mut w = BitWriter::new();
         assert!(write_sequence_scc_config(&mut w, &bad_scc, false).is_err());
         assert_eq!(w.bit_len(), 0);
-
         for (mono, single) in [(true, true), (false, false)] {
             let cfg = parse_sequence_transform_quant_entropy_config(
                 &mut reader(&[0u8; 12]),
@@ -187,11 +179,9 @@ mod proptests {
     };
     use crate::span::ByteOffset;
     use proptest::prelude::*;
-
     fn reader(bytes: &[u8]) -> BitReader<'_> {
         BitReader::new(bytes, ByteOffset::new(0))
     }
-
     proptest! {
         #[test]
         fn roundtrip_partition(
@@ -211,7 +201,6 @@ mod proptests {
                 prop_assert_eq!(w2.into_bytes(), out);
             }
         }
-
         #[test]
         fn roundtrip_segment(bytes in proptest::collection::vec(any::<u8>(), 0..16)) {
             if let Ok(config) = parse_sequence_segment_config(&mut reader(&bytes)) {
@@ -225,7 +214,6 @@ mod proptests {
                 prop_assert_eq!(w2.into_bytes(), out);
             }
         }
-
         #[test]
         fn roundtrip_intra(
             bytes in proptest::collection::vec(any::<u8>(), 0..4),
@@ -242,7 +230,6 @@ mod proptests {
                 prop_assert_eq!(w2.into_bytes(), out);
             }
         }
-
         #[test]
         fn roundtrip_inter(
             bytes in proptest::collection::vec(any::<u8>(), 0..16),
@@ -259,7 +246,6 @@ mod proptests {
                 prop_assert_eq!(w2.into_bytes(), out);
             }
         }
-
         #[test]
         fn roundtrip_scc(
             bytes in proptest::collection::vec(any::<u8>(), 0..4),
@@ -276,7 +262,6 @@ mod proptests {
                 prop_assert_eq!(w2.into_bytes(), out);
             }
         }
-
         #[test]
         fn roundtrip_tq(
             bytes in proptest::collection::vec(any::<u8>(), 0..12),

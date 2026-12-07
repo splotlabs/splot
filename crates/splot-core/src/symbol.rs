@@ -3,11 +3,7 @@
 
 //! AV2 § 8.2 symbol decoder foundation.
 //!
-//! This module implements the generic symbol-decoder primitives from AV2 v1.0.0
-//! § 8.2 over a caller-provided tile payload byte slice
-//! (`docs/spec/av2/1.0.0/08-parsing-process.md#s-8-2`). It deliberately stops
-//! before § 8.3 syntax-element CDF selection, tile CDF bank ownership,
-//! `decode_tile()`, reconstruction, and encoder range writing.
+//! This module implements the generic symbol-decoder primitives from AV2 v1.0.0 § 8.2 over a caller-provided tile payload byte slice (`docs/spec/av2/1.0.0/08-parsing-process.md#s-8-2`). It deliberately stops before § 8.3 syntax-element CDF selection, tile CDF bank ownership, `decode_tile()`, reconstruction, and encoder range writing.
 
 #[cfg(feature = "entropy-observation")]
 #[path = "symbol_observation.rs"]
@@ -24,10 +20,7 @@ use fearless_simd::{Bytes, Select, SimdBase, SimdInt, i16x8, mask16x8, u16x8, u6
 #[cfg(feature = "entropy-observation")]
 pub use observation::*;
 
-/// The token of the lane reads, from the build floor: AVX2 where the floor
-/// has every feature of `fearless_simd`'s AVX2 level, SSE2 on any other
-/// x86-64 floor, NEON on AArch64. The lanes are 128 bits wide, so every
-/// x86-64 floor runs them without a runtime selection.
+/// The token of the lane reads, from the build floor: AVX2 where the floor has every feature of `fearless_simd`'s AVX2 level, SSE2 on any other x86-64 floor, NEON on AArch64.
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx2",
@@ -44,7 +37,6 @@ pub use observation::*;
 ))]
 mod lanes {
     use fearless_simd::{Avx2, Level, SimdBase, SimdInto, i16x8};
-
     pub(super) type Token = Avx2;
 
     #[allow(clippy::inline_always, reason = "measured symbol-decode hot path")]
@@ -52,10 +44,8 @@ mod lanes {
     pub(super) fn token() -> Option<Token> {
         Level::baseline().as_avx2()
     }
-
     fearless_simd::kernel!(
-        /// `(range7 * b) >> 16` in each lane, the signed high half of the
-        /// product (`pmulhw`).
+        /// `(range7 * b) >> 16` in each lane, the signed high half of the product (`pmulhw`).
         #[inline]
         pub(super) fn mul_high(token: Avx2, range7: u16, b: i16x8<Avx2>) -> i16x8<Avx2> {
             let a = i16x8::splat(token, range7 as i16);
@@ -81,7 +71,6 @@ mod lanes {
 ))]
 mod lanes {
     use fearless_simd::{Level, SimdBase, SimdInto, Sse2, i16x8};
-
     pub(super) type Token = Sse2;
 
     #[allow(clippy::inline_always, reason = "measured symbol-decode hot path")]
@@ -89,10 +78,8 @@ mod lanes {
     pub(super) fn token() -> Option<Token> {
         Level::baseline().as_sse2()
     }
-
     fearless_simd::kernel!(
-        /// `(range7 * b) >> 16` in each lane, the signed high half of the
-        /// product (`pmulhw`).
+        /// `(range7 * b) >> 16` in each lane, the signed high half of the product (`pmulhw`).
         #[inline]
         pub(super) fn mul_high(token: Sse2, range7: u16, b: i16x8<Sse2>) -> i16x8<Sse2> {
             let a = i16x8::splat(token, range7 as i16);
@@ -103,7 +90,6 @@ mod lanes {
 #[cfg(target_arch = "aarch64")]
 mod lanes {
     use fearless_simd::{Level, Neon, SimdInto, i16x8};
-
     pub(super) type Token = Neon;
 
     #[allow(clippy::inline_always, reason = "measured symbol-decode hot path")]
@@ -111,11 +97,8 @@ mod lanes {
     pub(super) fn token() -> Option<Token> {
         Level::baseline().as_neon()
     }
-
     fearless_simd::kernel!(
-        /// `(range7 * b) >> 16` in each lane, as `sqdmulh` of `range7 / 2`:
-        /// `range7` is even and below `2^15`, so the doubled product is exact
-        /// and never saturates.
+        /// `(range7 * b) >> 16` in each lane, as `sqdmulh` of `range7 / 2`: `range7` is even and below `2^15`, so the doubled product is exact and never saturates.
         #[inline]
         pub(super) fn mul_high(token: Neon, range7: u16, b: i16x8<Neon>) -> i16x8<Neon> {
             use core::arch::aarch64::{vdupq_n_s16, vqdmulhq_s16};
@@ -140,8 +123,7 @@ pub(crate) const MIN_SYMBOLS: usize = 2;
 pub(crate) const MAX_SYMBOLS: usize = 8;
 pub(crate) const MAX_LITERAL_BITS: u32 = 32;
 pub(crate) const MAX_CDF_COUNT: i32 = 32;
-/// A const copy of the static table, so per-arity reads fold to immediates
-/// in the crates that instantiate the generic decode.
+/// A const copy of the static table, so per-arity reads fold to immediates in the crates that instantiate the generic decode.
 const PROB_INC_U32: [[u32; 8]; 7] = [
     [8, 0, 0, 0, 0, 0, 0, 0],
     [10, 5, 0, 0, 0, 0, 0, 0],
@@ -191,8 +173,7 @@ impl CdfStorage for u16 {
         value as u16
     }
 
-    /// Adapts whole rows in vector lanes; `n` is a constant at every inlined
-    /// read, so the arity match folds away.
+    /// Adapts whole rows in vector lanes; `n` is a constant at every inlined read, so the arity match folds away.
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     fn adapt_probabilities(cdf: &mut [u16], n: usize, rate: u32, symbol: usize) {
@@ -217,9 +198,7 @@ impl CdfStorage for u16 {
     }
 }
 
-/// The two-sided § 8.2.6 step on `range`. The grow branch uses wrapping
-/// arithmetic: identical for in-range entries, and panic-free under overflow
-/// checks for trusted rows with hostile entries.
+/// The two-sided § 8.2.6 step on `range`.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
 fn adapt_probabilities_scalar<T: CdfStorage>(
@@ -243,9 +222,7 @@ fn adapt_probabilities_scalar<T: CdfStorage>(
     }
 }
 
-/// The § 8.2.6 step on the `L` entries from `first`, of which those below
-/// `probabilities` are probabilities. Equal to the scalar step for entries up
-/// to `CDF_PROB_SCALE`.
+/// The § 8.2.6 step on the `L` entries from `first`, of which those below `probabilities` are probabilities.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
 fn adapt_probability_lanes<const L: usize>(
@@ -314,19 +291,13 @@ fn adapt_row_lanes(
     }
 }
 
-/// The shift of the § 8.2.6 use count in the adaptation state `cdf[N - 1]`,
-/// whose low bits hold the `Para_Adjustment_List` row: `index | count << 7`.
+/// The shift of the § 8.2.6 use count in the adaptation state `cdf[N - 1]`, whose low bits hold the `Para_Adjustment_List` row: `index | count << 7`.
 pub const CDF_COUNT_SHIFT: u32 = 7;
 const RATE_INDEX_MASK: i32 = (1 << CDF_COUNT_SHIFT) - 1;
 /// The adaptation states a rate table covers: every index and count below 64.
 const RATE_STATES: usize = 1 << (CDF_COUNT_SHIFT + 6);
 
-/// The § 8.2.6 adaptation rate `3 + timeInterval + n_term +
-/// Para_Adjustment_List[ index ][ timeInterval ]`, `n_term` being
-/// `Min(FloorLog2(N), 2)`, for every adaptation state, so a read takes its
-/// whole rate with one load, plus the use-count step `count < 32` already
-/// at the count's position (see [`RATE_BITS`]). Indices past the list take
-/// row 0, so a masked state is always in bounds.
+/// The § 8.2.6 adaptation rate `3 + timeInterval + n_term + Para_Adjustment_List[ index ][ timeInterval ]`, `n_term` being `Min(FloorLog2(N), 2)`, for every adaptation state, so a read takes its whole rate with one load, plus the use-count step `count < 32` already at the count's position (see [`RATE_BITS`]).
 const fn adaptation_rates(n_term: i32) -> [u8; RATE_STATES] {
     let mut rates = [0; RATE_STATES];
     let mut state = 0;
@@ -352,8 +323,7 @@ const fn adaptation_rates(n_term: i32) -> [u8; RATE_STATES] {
     rates
 }
 
-/// The rate bits of an [`adaptation_rates`] entry; a 64-bit shift by the
-/// whole entry shifts by its rate.
+/// The rate bits of an [`adaptation_rates`] entry; a 64-bit shift by the whole entry shifts by its rate.
 pub(crate) const RATE_BITS: u32 = 63;
 
 /// The state after a § 8.2.6 use of a row with rate entry `rate`.
@@ -363,9 +333,7 @@ pub(crate) const fn counted(state: u16, rate: u32) -> u16 {
     state.wrapping_add((rate & !RATE_BITS) as u16)
 }
 
-/// The [`adaptation_rates`] of an `N`-ary row, one constant per `n_term` so
-/// each crate inlining a read addresses its own copy directly instead of
-/// through the global offset table.
+/// The [`adaptation_rates`] of an `N`-ary row, one constant per `n_term` so each crate inlining a read addresses its own copy directly instead of through the global offset table.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
 fn arity_rates<const N: usize>() -> &'static [u8; RATE_STATES] {
@@ -400,10 +368,7 @@ const fn prob_inc_lanes<const N: usize>() -> [u16; 8] {
     lanes
 }
 
-/// The § 8.2.6 boundary search of an `N`-ary row, stopping at the first
-/// boundary at or below `SymbolValue`: a predicted branch per boundary
-/// keeps the symbol off the range's dependency chain. Takes and returns
-/// the range and boundaries shifted left by 16, see [`SymbolDecoder`].
+/// The § 8.2.6 boundary search of an `N`-ary row, stopping at the first boundary at or below `SymbolValue`: a predicted branch per boundary keeps the symbol off the range's dependency chain.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
 fn early_exit_search<T: CdfStorage, const N: usize>(
@@ -425,14 +390,7 @@ fn early_exit_search<T: CdfStorage, const N: usize>(
     (N - 1, 0, prev)
 }
 
-/// The lane search of [`early_exit_search`] in one register: the signed
-/// high-half multiply and the compare. The boundaries do not increase from
-/// lane to lane, so the symbol's two are the ones beside the last lane above
-/// the value, read back from memory. For rows of at most four symbols the
-/// lanes fit one word each, so the count of lanes above (a prefix) and the
-/// two boundaries are word shifts instead of an across-lane add and a
-/// memory round trip. Returns the number of lanes above and
-/// the lanes above, which for such rows are the lanes below the symbol.
+/// The lane search of [`early_exit_search`] in one register: the signed high-half multiply and the compare.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
@@ -478,8 +436,7 @@ fn search_lanes<const N: usize>(
     (above, lanes[symbol + 1], lanes[symbol], below)
 }
 
-/// `count_ones` of a lane bitmask of at most eight lanes on an x86-64 floor
-/// without `popcnt`: each nibble's count from one constant.
+/// `count_ones` of a lane bitmask of at most eight lanes on an x86-64 floor without `popcnt`: each nibble's count from one constant.
 #[cfg(all(target_arch = "x86_64", not(target_feature = "popcnt")))]
 #[inline(always)]
 fn bits_set(bits: u64) -> u32 {
@@ -500,11 +457,7 @@ const fn row_lanes<const N: usize>() -> usize {
     }
 }
 
-/// The search of an `N`-ary row (`N > 2`) in vector lanes: the symbol, its
-/// boundaries, the loaded row and the lanes above the value. On rows within
-/// the § 8.2.6 invariants those lanes are the entries below the symbol, so
-/// they select [`adapt_lanes`] directly; lanes past the row's `N - 1`
-/// boundaries never count, so the symbol is at most `N - 1` without a clamp.
+/// The search of an `N`-ary row (`N > 2`) in vector lanes: the symbol, its boundaries, the loaded row and the lanes above the value.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
@@ -526,8 +479,7 @@ fn row_search_lanes<const N: usize>(
     (above & 7, u32::from(cur), u32::from(prev), value, below)
 }
 
-/// The § 8.2.6 step on the `N - 1` probabilities of the row `value` was
-/// loaded from, shrinking the lanes `below` the symbol.
+/// The § 8.2.6 step on the `N - 1` probabilities of the row `value` was loaded from, shrinking the lanes `below` the symbol.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
@@ -555,8 +507,7 @@ fn adapt_lanes<const N: usize>(
     }
 }
 
-/// The [`adaptation_rates`] entry of a trusted `N`-ary row's state
-/// (§ 8.2.6), masked into the table.
+/// The [`adaptation_rates`] entry of a trusted `N`-ary row's state (§ 8.2.6), masked into the table.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
 pub(crate) fn trusted_rate<const N: usize>(state: u16) -> u32 {
@@ -566,9 +517,7 @@ pub(crate) fn trusted_rate<const N: usize>(state: u16) -> u32 {
 /// One in each 16-bit lane of a row word.
 const LANES: u64 = 0x0001_0001_0001_0001;
 
-/// `0xffff >> rate` in each probability lane of an `N`-ary row word, by any
-/// `u8` rate entry: the bits of a lane shifted right by the rate that came
-/// from the lane itself.
+/// `0xffff >> rate` in each probability lane of an `N`-ary row word, by any `u8` rate entry: the bits of a lane shifted right by the rate that came from the lane itself.
 const fn keep_lanes<const N: usize>() -> [u64; 256] {
     let mut keep = [0; 256];
     let mut entry = 0;
@@ -591,8 +540,7 @@ const LOWER_LANES: [u64; 8] = {
     lanes
 };
 
-/// The entries of an `N`-ary row that its word holds, entry `i` in lane `i`:
-/// the whole row up to four entries.
+/// The entries of an `N`-ary row that its word holds, entry `i` in lane `i`: the whole row up to four entries.
 const fn word_entries<const N: usize>() -> usize {
     if N < 4 { N + 1 } else { 4 }
 }
@@ -673,17 +621,9 @@ pub enum CdfUpdateMode {
 /// Controls how much of a caller-supplied CDF row `read_symbol` validates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CdfValidationMode {
-    /// Validate the full row shape on every read: length, per-entry
-    /// probability range and monotonicity, adaptation-rate index, and count.
+    /// Validate the full row shape on every read: length, per-entry probability range and monotonicity, adaptation-rate index, and count.
     Validated,
-    /// Validate only what indexing safety requires (length and
-    /// adaptation-rate index). For callers whose rows come exclusively from
-    /// decoder-owned banks — spec-default tables adapted by `update_cdf`,
-    /// which preserves the full-row invariants — the two modes are
-    /// observably identical. A malformed row still decodes panic-free (the
-    /// arithmetic loop saturates the probability gap, bounding every
-    /// downstream product) but may yield an arithmetic-state error or an
-    /// arbitrary in-range symbol instead of a CDF shape error.
+    /// Validate only what indexing safety requires (length and adaptation-rate index).
     Trusted,
 }
 
@@ -710,8 +650,7 @@ impl SymbolDecoderConfig {
         self.cdf_update
     }
 
-    /// Returns a copy of this configuration with a different CDF validation
-    /// mode.
+    /// Returns a copy of this configuration with a different CDF validation mode.
     #[must_use]
     pub const fn with_cdf_validation_mode(mut self, mode: CdfValidationMode) -> Self {
         self.cdf_validation = mode;
@@ -737,8 +676,7 @@ impl Default for SymbolDecoderConfig {
 pub struct SymbolDecoderSummary {
     /// Number of bits consumed after advancing to `paddingEndPosition`.
     pub consumed_bits: SymbolBitPosition,
-    /// Number of frame symbols counted by `read_literal`, `read_unary`, and
-    /// `read_symbol`; see [`SymbolDecoder::symbol_count`].
+    /// Number of frame symbols counted by `read_literal`, `read_unary`, and `read_symbol`; see [`SymbolDecoder::symbol_count`].
     pub symbol_count: u64,
     /// Relative `trailingBitPosition` inside the tile payload.
     pub trailing_bit_position: SymbolBitPosition,
@@ -746,14 +684,7 @@ pub struct SymbolDecoderSummary {
     pub padding_end_position: SymbolBitPosition,
 }
 
-/// A run of bypass reads ([`SymbolDecoder::bypass_run`]) decoded 32 bits
-/// at a time.
-///
-/// A bypass bit (§ 8.2.3) is one step of the binary long division of
-/// `SymbolValue` and the bits below it by `SymbolRange`, which a bypass read
-/// leaves unchanged: the bit is 1 when the step does not subtract. A chunk of
-/// `n` bits is therefore one quotient of the `16 + n` leading `dif` bits, and
-/// any prefix of `m` bits is that quotient shifted right by `n - m`.
+/// A run of bypass reads ([`SymbolDecoder::bypass_run`]) decoded 32 bits at a time.
 #[derive(Debug, Clone, Copy)]
 pub struct BypassRun {
     quotient: u64,
@@ -761,8 +692,7 @@ pub struct BypassRun {
     len: u32,
 }
 
-/// The bits a [`BypassRun`] decodes per division; at most the 32 bits a
-/// refill guarantees below the value window.
+/// The bits a [`BypassRun`] decodes per division; at most the 32 bits a refill guarantees below the value window.
 const BYPASS_RUN_CHUNK_BITS: u32 = 32;
 
 /// Snapshot of the AV2 § 8.2 arithmetic decoder state at a syntax boundary.
@@ -770,8 +700,7 @@ const BYPASS_RUN_CHUNK_BITS: u32 = 32;
 pub struct SymbolDecoderCheckpoint {
     /// Number of bits consumed from the tile payload.
     pub consumed_bits: SymbolBitPosition,
-    /// Number of frame symbols counted by `read_literal`, `read_unary`, and
-    /// `read_symbol`; see [`SymbolDecoder::symbol_count`].
+    /// Number of frame symbols counted by `read_literal`, `read_unary`, and `read_symbol`; see [`SymbolDecoder::symbol_count`].
     pub symbol_count: u64,
     /// Current signed `SymbolMaxBits` value.
     pub symbol_max_bits: i64,
@@ -786,8 +715,7 @@ const SV_SHIFT: u32 = 48;
 /// Buffered future bits kept below the `SymbolValue` window after a refill.
 const DIF_BUFFER_BITS: i32 = 48;
 
-/// Owned arithmetic state of a paused [`SymbolDecoder`], detached from its
-/// tile payload slice so it can be stored across scheduler yields.
+/// Owned arithmetic state of a paused [`SymbolDecoder`], detached from its tile payload slice so it can be stored across scheduler yields.
 #[derive(Clone, Debug)]
 pub struct SymbolDecoderState {
     base: ByteOffset,
@@ -806,8 +734,7 @@ impl SymbolDecoderState {
     /// Reattaches this paused state to the tile payload slice it started with.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidSymbolDecoderState`] if `tile_payload` does not
-    /// match the payload slice recorded when the decoder was detached.
+    /// Returns [`Error::InvalidSymbolDecoderState`] if `tile_payload` does not match the payload slice recorded when the decoder was detached.
     pub fn into_decoder(self, tile_payload: &[u8]) -> Result<SymbolDecoder<'_>> {
         let payload_bits = symbol_max_bits_for_len(tile_payload.len(), self.base)? + 15;
         if payload_bits != self.payload_bits || tile_payload.as_ptr().addr() != self.payload_addr {
@@ -837,16 +764,6 @@ impl SymbolDecoderState {
 }
 
 /// Bounded AV2 § 8.2 symbol decoder over one tile payload byte slice.
-///
-/// The arithmetic state lives in `dif`: bits `[63:48]` hold the AV2
-/// `SymbolValue` register and the `buffered` bits directly below hold
-/// upcoming payload bits, pre-inverted the way every § 8.2 read consumes
-/// them (bits past the payload end buffer as ones, the inverted zero
-/// padding). Renormalization therefore only shifts `dif`; the payload is
-/// touched once per refill instead of once per symbol.
-///
-/// `range_hi` holds `SymbolRange << 16`, so renormalization shifts by its
-/// leading zeros directly and boundaries compare against `dif` unshifted.
 #[derive(Clone, Debug)]
 pub struct SymbolDecoder<'a> {
     data: &'a [u8],
@@ -855,8 +772,7 @@ pub struct SymbolDecoder<'a> {
     buffered: i32,
     fed_bits: u64,
     range_hi: u32,
-    /// `8 * sz`; `SymbolMaxBits` is derived from it (see
-    /// [`Self::symbol_max_bits`]) instead of being updated on every read.
+    /// `8 * sz`; `SymbolMaxBits` is derived from it (see [`Self::symbol_max_bits`]) instead of being updated on every read.
     payload_bits: i64,
     #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
     frame_symbol_count: u64,
@@ -870,11 +786,8 @@ pub struct SymbolDecoder<'a> {
 impl<'a> SymbolDecoder<'a> {
     /// Initializes the decoder over `tile_payload`, with offsets relative to byte 0.
     ///
-    /// This implements AV2 § 8.2.2 `init_symbol(sz)` using `sz = tile_payload.len()`.
-    ///
     /// # Errors
-    /// Returns [`Error::InvalidSymbolDecoderState`] if the payload is too large for
-    /// the signed `SymbolMaxBits` state.
+    /// Returns [`Error::InvalidSymbolDecoderState`] if the payload is too large for the signed `SymbolMaxBits` state.
     pub fn new(tile_payload: &'a [u8]) -> Result<Self> {
         Self::with_config(tile_payload, SymbolDecoderConfig::new())
     }
@@ -882,21 +795,15 @@ impl<'a> SymbolDecoder<'a> {
     /// Initializes the decoder over `tile_payload` using `config`.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidSymbolDecoderState`] if the payload is too large for
-    /// the signed `SymbolMaxBits` state.
+    /// Returns [`Error::InvalidSymbolDecoderState`] if the payload is too large for the signed `SymbolMaxBits` state.
     pub fn with_config(tile_payload: &'a [u8], config: SymbolDecoderConfig) -> Result<Self> {
         Self::with_base_and_config(tile_payload, ByteOffset::new(0), config)
     }
 
     /// Initializes the decoder over `tile_payload`, reporting errors relative to `base`.
     ///
-    /// The shift into the window seeds the 15-bit `SymbolValue` register
-    /// (behind its leading zero bit) and leaves the next 48 payload bits
-    /// buffered below it.
-    ///
     /// # Errors
-    /// Returns [`Error::InvalidSymbolDecoderState`] if the payload is too large for
-    /// the signed `SymbolMaxBits` state.
+    /// Returns [`Error::InvalidSymbolDecoderState`] if the payload is too large for the signed `SymbolMaxBits` state.
     pub fn with_base_and_config(
         tile_payload: &'a [u8],
         base: ByteOffset,
@@ -923,8 +830,6 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// Records reads from a scoped copy of the current decoder.
-    /// Read from that copy without replacing its payload or configuration.
-    /// This method advances the original decoder to the final arithmetic state.
     #[cfg(feature = "entropy-observation")]
     pub fn with_entropy_observer<'scope, T>(
         &mut self,
@@ -1025,8 +930,7 @@ impl<'a> SymbolDecoder<'a> {
         }
     }
 
-    /// Tops the buffered window back up to [`DIF_BUFFER_BITS`] future bits,
-    /// reading payload bits past the end as ones (inverted zero padding).
+    /// Tops the buffered window back up to [`DIF_BUFFER_BITS`] future bits, reading payload bits past the end as ones (inverted zero padding).
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     fn refill(&mut self) {
@@ -1056,21 +960,13 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// Returns the current signed `SymbolMaxBits` value.
-    ///
-    /// Every read shifts `dif` by exactly the bits it subtracts from
-    /// `SymbolMaxBits` (`8 * sz - 15` at init), and a refill moves bits from
-    /// `fed_bits` into `buffered` one for one, so `SymbolMaxBits` is
-    /// `8 * sz - fed_bits + buffered`.
     #[must_use]
     #[inline]
     pub const fn symbol_max_bits(&self) -> i64 {
         self.payload_bits - self.fed_bits as i64 + self.buffered as i64
     }
 
-    /// Returns the number of counted frame symbols so far. Only builds with
-    /// debug assertions or the `symbol-count` feature count, and this crate's
-    /// own tests; the hot decode loops skip the counter, so other builds
-    /// return 0.
+    /// Returns the number of counted frame symbols so far.
     #[must_use]
     pub const fn symbol_count(&self) -> u64 {
         #[cfg(any(debug_assertions, test, feature = "symbol-count"))]
@@ -1095,11 +991,6 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// Returns the current relative bit position in the tile payload.
-    ///
-    /// `SymbolMaxBits` starts at `8 * sz - 15` and every read consumes
-    /// exactly the bits it subtracts until the payload is exhausted, after
-    /// which reads consume nothing, so the historical bounded-reader
-    /// position is exactly `8 * sz - max(SymbolMaxBits, 0)`.
     #[must_use]
     #[inline]
     pub fn consumed_bits(&self) -> SymbolBitPosition {
@@ -1118,8 +1009,7 @@ impl<'a> SymbolDecoder<'a> {
         self.range_hi >> 16
     }
 
-    /// Detaches this decoder from its payload slice so it can be parked and
-    /// later resumed with [`SymbolDecoderState::into_decoder`].
+    /// Detaches this decoder from its payload slice so it can be parked and later resumed with [`SymbolDecoderState::into_decoder`].
     #[must_use]
     pub fn into_state(self) -> SymbolDecoderState {
         SymbolDecoderState {
@@ -1151,8 +1041,7 @@ impl<'a> SymbolDecoder<'a> {
     /// Decodes a pseudo-raw bit with equal probability, per AV2 § 8.2.3.
     ///
     /// # Errors
-    /// Returns [`Error::UnexpectedEof`] if the bounded tile payload unexpectedly
-    /// cannot supply a required coded bit.
+    /// Returns [`Error::UnexpectedEof`] if the bounded tile payload unexpectedly cannot supply a required coded bit.
     pub fn read_bool(&mut self) -> Result<bool> {
         Ok(self.read_bypass_bits(1) != 0)
     }
@@ -1160,37 +1049,20 @@ impl<'a> SymbolDecoder<'a> {
     /// Decodes an AV2 § 8.2.5 `read_literal(n)` value, returned MSB-first.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidSymbolDecoderState`] if `n > 32`, or propagates
-    /// [`Error::UnexpectedEof`] from the bounded bit reader.
+    /// Returns [`Error::InvalidSymbolDecoderState`] if `n > 32`, or propagates [`Error::UnexpectedEof`] from the bounded bit reader.
     #[inline]
     pub fn read_literal(&mut self, n: u32) -> Result<u32> {
         if n > MAX_LITERAL_BITS {
             return Err(self.literal_width_error(n));
         }
-
         self.count_symbols(u64::from(n));
         Ok(self.read_bypass_bits(n))
     }
 
     /// Decodes an AVM-style truncated unary bypass value.
     ///
-    /// The result is the number of zero bits before the terminating one bit,
-    /// capped at `max_bits`. When the cap is reached, exactly `max_bits` zero
-    /// bits are consumed and no terminator is read. The bypass run is normalized
-    /// once, matching AVM's `avm_read_unary`.
-    ///
-    /// A zero bit is a division step that subtracts (see [`BypassRun`]), so
-    /// with `top` the range aligned to `dif`, the prefix has at least `k` zero
-    /// bits exactly when `dif` lies less than `top >> k` below `top`. The
-    /// range keeps its top bit set, so the largest such `k` is the
-    /// leading-zero count of that gap, or one less: one compare decides. A
-    /// zero gap counts 64, where the wrapped shift compares it with `top`.
-    /// Subtracting the steps of the zero bits and shifting the consumed bits
-    /// out leaves the state of the per-bit division.
-    ///
     /// # Errors
-    /// Returns [`Error::InvalidSymbolDecoderState`] if `max_bits > 32` or if
-    /// `SymbolValue` is not below `SymbolRange`.
+    /// Returns [`Error::InvalidSymbolDecoderState`] if `max_bits > 32` or if `SymbolValue` is not below `SymbolRange`.
     pub fn read_unary(&mut self, max_bits: u32) -> Result<u32> {
         if max_bits > MAX_LITERAL_BITS {
             return Err(self.literal_width_error(max_bits));
@@ -1200,7 +1072,6 @@ impl<'a> SymbolDecoder<'a> {
         if self.dif >= top {
             return Err(self.state_error(SymbolDecoderErrorKind::InvalidArithmeticRange));
         }
-
         let gap = top - 1 - self.dif;
         let length = gap.leading_zeros();
         let zeros = length - u32::from(gap >= top.wrapping_shr(length));
@@ -1213,29 +1084,18 @@ impl<'a> SymbolDecoder<'a> {
         if self.observe_entropy {
             self.observe_bypass(value, consumed, EntropyCoding::Unary);
         }
-
         Ok(value)
     }
 
     /// Decodes one AV2 § 8.2.6 symbol from a caller-supplied mutable CDF row.
     ///
-    /// The row layout is `N + 1` entries: `N - 1` cumulative probability entries,
-    /// `cdf[N - 1]` the adaptation-rate index and capped use count packed as in
-    /// [`CDF_COUNT_SHIFT`], and an unused `cdf[N]`, zero in the spec tables. This
-    /// primitive validates that shape before indexing generated § 9 tables.
-    ///
     /// # Errors
-    /// Returns [`Error::InvalidSymbolCdf`] for malformed CDF rows,
-    /// [`Error::InvalidSymbolDecoderState`] for impossible arithmetic state, or
-    /// [`Error::UnexpectedEof`] if the bounded tile payload unexpectedly cannot
-    /// supply a required coded bit.
+    /// Returns [`Error::InvalidSymbolCdf`] for malformed CDF rows, [`Error::InvalidSymbolDecoderState`] for impossible arithmetic state, or [`Error::UnexpectedEof`] if the bounded tile payload unexpectedly cannot supply a required coded bit.
     pub fn read_symbol(&mut self, cdf: &mut [i32]) -> Result<Symbol> {
         self.read_symbol_row(cdf)
     }
 
     /// Decodes one AV2 § 8.2.6 symbol from a compact `u16` CDF row.
-    ///
-    /// The row layout and errors are identical to [`Self::read_symbol`].
     ///
     /// # Errors
     /// Returns the same errors as [`Self::read_symbol`].
@@ -1243,8 +1103,7 @@ impl<'a> SymbolDecoder<'a> {
         self.read_symbol_row(cdf)
     }
 
-    /// Dispatches on the row length so each arity's search loop and
-    /// adaptation are unrolled with constant bounds.
+    /// Dispatches on the row length so each arity's search loop and adaptation are unrolled with constant bounds.
     fn read_symbol_row<T: CdfStorage>(&mut self, cdf: &mut [T]) -> Result<Symbol> {
         match cdf.len() {
             3 => self.read_symbol_arity::<T, 2>(cdf),
@@ -1258,10 +1117,7 @@ impl<'a> SymbolDecoder<'a> {
         }
     }
 
-    /// Decodes one symbol of a row with `N + 1` entries. The last symbol's
-    /// `next_cur` is 0 (`f = 0` and `Prob_Inc` 0), so a search that passes
-    /// every other boundary ends there. Both validation modes return
-    /// `n = N`; restating it keeps `n` constant in the adaptation step.
+    /// Decodes one symbol of a row with `N + 1` entries.
     fn read_symbol_arity<T: CdfStorage, const N: usize>(
         &mut self,
         cdf: &mut [T],
@@ -1275,7 +1131,6 @@ impl<'a> SymbolDecoder<'a> {
         let rate = trusted_rate::<N>(state);
         self.ensure_buffered(15);
         let (symbol, cur, prev) = early_exit_search::<T, N>(cdf, self.dif, self.range_hi);
-
         if prev.saturating_sub(cur) == 0 {
             return Err(self.state_error(SymbolDecoderErrorKind::InvalidArithmeticRange));
         }
@@ -1290,20 +1145,14 @@ impl<'a> SymbolDecoder<'a> {
             );
         }
         self.consume(cur, prev);
-
         if self.config.cdf_update == CdfUpdateMode::Enabled {
             T::adapt_probabilities(cdf, N, rate & RATE_BITS, symbol);
             cdf[N - 1] = T::from_i32(i32::from(counted(state, rate)));
         }
-
         Ok(Symbol::new(symbol as u8))
     }
 
-    /// Decodes one symbol of an `L`-entry row the caller owns and keeps
-    /// within the § 8.2.6 invariants (spec defaults adapted only by reads),
-    /// in the configured update mode. It skips every per-read check in
-    /// either validation mode; a row outside the invariants decodes
-    /// panic-free to an arbitrary symbol.
+    /// Decodes one symbol of an `L`-entry row the caller owns and keeps within the § 8.2.6 invariants (spec defaults adapted only by reads), in the configured update mode.
     #[allow(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     pub fn read_trusted<const L: usize>(&mut self, cdf: &mut [u16; L]) -> u32 {
@@ -1311,11 +1160,7 @@ impl<'a> SymbolDecoder<'a> {
             .unwrap_or(0)
     }
 
-    /// [`Self::read_trusted`] of a row of three to five symbols, from its
-    /// first entries as `carried`, the word the previous read of the same
-    /// row returned, or from memory when `None`. Returns the symbol and the
-    /// row's word after the read: a loop that reads one row repeatedly takes
-    /// it from a register instead of waiting for its own store.
+    /// [`Self::read_trusted`] of a row of three to five symbols, from its first entries as `carried`, the word the previous read of the same row returned, or from memory when `None`.
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     pub fn read_trusted_carried<const L: usize>(
@@ -1352,8 +1197,6 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// [`Self::read_trusted`] of a slice row in the configured update mode.
-    /// `None`, for the checked read, under [`CdfValidationMode::Validated`]
-    /// or for a length no arity has.
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     pub fn read_trusted_row(&mut self, cdf: &mut [u16]) -> Option<u32> {
@@ -1395,8 +1238,7 @@ impl<'a> SymbolDecoder<'a> {
         one
     }
 
-    /// Starts a run of [`Self::read_bool_in`] reads; [`Self::end_bypass_run`]
-    /// applies the bits it read before any other read.
+    /// Starts a run of [`Self::read_bool_in`] reads; [`Self::end_bypass_run`] applies the bits it read before any other read.
     #[must_use]
     pub const fn bypass_run(&self) -> BypassRun {
         BypassRun {
@@ -1406,8 +1248,7 @@ impl<'a> SymbolDecoder<'a> {
         }
     }
 
-    /// Consumes the bits a [`Self::bypass_run`] has read: the remainder of
-    /// their quotient becomes `SymbolValue`.
+    /// Consumes the bits a [`Self::bypass_run`] has read: the remainder of their quotient becomes `SymbolValue`.
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     pub const fn end_bypass_run(&mut self, run: BypassRun) {
@@ -1460,8 +1301,7 @@ impl<'a> SymbolDecoder<'a> {
         }
     }
 
-    /// The word, lane and early-exit searches agree only on rows that are
-    /// non-decreasing and at most 32768, which the decoder's `rows_valid` asserts.
+    /// The word, lane and early-exit searches agree only on rows that are non-decreasing and at most 32768, which the decoder's `rows_valid` asserts.
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     fn read_trusted_arity<const N: usize>(&mut self, cdf: &mut [u16], update: bool) -> u32 {
@@ -1496,17 +1336,7 @@ impl<'a> SymbolDecoder<'a> {
         symbol as u32
     }
 
-    /// [`Self::read_trusted_arity`] for rows of three to six symbols, all in
-    /// general registers (the fifth probability of a six-symbol row on its
-    /// own): the boundaries are independent products of
-    /// the range, so the symbol and its interval are selects instead of a
-    /// vector round trip, and the § 8.2.6 step adapts the row as one word.
-    /// Each lane holds `p` and `gap = CDF_PROB_SCALE - p`, neither borrowing
-    /// from the next lane for entries up to `CDF_PROB_SCALE`; a boundary
-    /// `((r8 * pp) >> 7) << 19` is one product and a mask. Both steps,
-    /// `p >> rate` and `gap >> rate`, are ready before the symbol, which only
-    /// selects them through [`LOWER_LANES`]: the lanes below the symbol
-    /// shrink, the others grow; lanes without a probability stay.
+    /// [`Self::read_trusted_arity`] for rows of three to six symbols, all in general registers (the fifth probability of a six-symbol row on its own): the boundaries are independent products of the range, so the symbol and its interval are selects instead of a vector round trip, and the § 8.2.6 step adapts the row as one word.
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     fn read_trusted_word<const N: usize>(
@@ -1579,9 +1409,7 @@ impl<'a> SymbolDecoder<'a> {
         (symbol, word)
     }
 
-    /// [`Self::read_trusted_arity`] for `N > 6`, or `N > 2` on x86-64, in vector lanes, see
-    /// [`row_search_lanes`]. Branch-free on purpose: coefficient symbols
-    /// mispredict too often for [`early_exit_search`] on some streams.
+    /// [`Self::read_trusted_arity`] for `N > 6`, or `N > 2` on x86-64, in vector lanes, see [`row_search_lanes`].
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
@@ -1608,9 +1436,7 @@ impl<'a> SymbolDecoder<'a> {
         symbol
     }
 
-    /// Narrows the interval to `cur..prev` (§ 8.2.6, both shifted left by
-    /// 16) and renormalizes. The interval is never empty for rows within the
-    /// § 8.2.6 invariants; an empty one leaves an arbitrary state.
+    /// Narrows the interval to `cur..prev` (§ 8.2.6, both shifted left by 16) and renormalizes.
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     fn consume(&mut self, cur: u32, prev: u32) {
@@ -1625,9 +1451,7 @@ impl<'a> SymbolDecoder<'a> {
     /// Validates AV2 § 8.2.4 `exit_symbol()` and returns the final decoder summary.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidSymbolDecoderState`] when `SymbolMaxBits < -14`, the
-    /// computed trailing bit is missing or not `1`, or any padding bit before
-    /// `paddingEndPosition` is nonzero.
+    /// Returns [`Error::InvalidSymbolDecoderState`] when `SymbolMaxBits < -14`, the computed trailing bit is missing or not `1`, or any padding bit before `paddingEndPosition` is nonzero.
     pub fn exit_symbol(self) -> Result<SymbolDecoderSummary> {
         let symbol_max_bits = self.symbol_max_bits();
         if symbol_max_bits < -14 {
@@ -1635,7 +1459,6 @@ impl<'a> SymbolDecoder<'a> {
                 self.state_error(SymbolDecoderErrorKind::SymbolMaxBitsTooSmall { symbol_max_bits })
             );
         }
-
         let current = self.consumed_bits().get();
         let rewind = u64::try_from((symbol_max_bits + 15).min(15)).map_err(|_| {
             self.state_error(SymbolDecoderErrorKind::SymbolMaxBitsTooSmall { symbol_max_bits })
@@ -1654,7 +1477,6 @@ impl<'a> SymbolDecoder<'a> {
             })
         })?;
         let total_bits = total_bits(self.data.len());
-
         if trailing_bit_position >= total_bits {
             return Err(self.state_error_at_bit(
                 trailing_bit_position,
@@ -1685,14 +1507,12 @@ impl<'a> SymbolDecoder<'a> {
                 SymbolDecoderErrorKind::MissingTrailingOneBit,
             ));
         }
-
         for bit_position in trailing_bit_position + 1..padding_end_position {
             if self.bit_at(bit_position) != Some(0) {
                 return Err(self
                     .state_error_at_bit(bit_position, SymbolDecoderErrorKind::NonZeroPaddingBit));
             }
         }
-
         Ok(SymbolDecoderSummary {
             consumed_bits: SymbolBitPosition::new(padding_end_position),
             symbol_count: self.symbol_count(),
@@ -1709,8 +1529,7 @@ impl<'a> SymbolDecoder<'a> {
         self.exit_symbol()
     }
 
-    /// Reads `bits` (at most [`MAX_LITERAL_BITS`]) bypass bits in one
-    /// division, see [`BypassRun`].
+    /// Reads `bits` (at most [`MAX_LITERAL_BITS`]) bypass bits in one division, see [`BypassRun`].
     #[inline]
     fn read_bypass_bits(&mut self, bits: u32) -> u32 {
         let dividend = self.scaled_bypass_value(bits);
@@ -1768,8 +1587,7 @@ impl<'a> SymbolDecoder<'a> {
     }
 }
 
-/// Error constructors are cold and take the position by value, so an inlined
-/// read keeps only a call on its failure path.
+/// Error constructors are cold and take the position by value, so an inlined read keeps only a call on its failure path.
 #[cold]
 fn cdf_error_at(base: ByteOffset, bit_position: u64, kind: SymbolCdfErrorKind) -> Error {
     let (offset, bit_offset) = offset_for_bit(base, bit_position);
@@ -1805,10 +1623,7 @@ pub(crate) struct CdfShape {
     pub(crate) count: i32,
 }
 
-/// Extracts the row shape with only the checks indexing safety requires
-/// (see [`CdfValidationMode::Trusted`]): the length bound that keeps every
-/// row and `PROB_INC` access in range, and the adaptation-rate bound that
-/// keeps the `PARA_ADJUSTMENT_LIST` lookup in range.
+/// Extracts the row shape with only the checks indexing safety requires (see [`CdfValidationMode::Trusted`]): the length bound that keeps every row and `PROB_INC` access in range, and the adaptation-rate bound that keeps the `PARA_ADJUSTMENT_LIST` lookup in range.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
 pub(crate) fn trusted_cdf_shape<T: CdfStorage>(
@@ -1846,7 +1661,6 @@ pub(crate) fn validate_cdf_shape<T: CdfStorage>(
     if !(MIN_SYMBOLS..=MAX_SYMBOLS).contains(&n) {
         return Err(SymbolCdfErrorKind::UnsupportedLength { len });
     }
-
     for index in 0..n - 1 {
         let value = cdf[index].to_i32();
         if !(1..=CDF_PROB_MAX).contains(&value) {
@@ -1862,7 +1676,6 @@ pub(crate) fn validate_cdf_shape<T: CdfStorage>(
             });
         }
     }
-
     let state = cdf[n - 1].to_i32();
     let rate_index = if state < 0 {
         state

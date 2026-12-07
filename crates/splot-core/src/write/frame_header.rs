@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 frame-header **prefix** writer (`ENC-BITSTREAM-WRITER`) — the inverse of the
-//! § 5.18.2 activation prefix parser
-//! [`parse_frame_header_prefix`](crate::headers::frame::parse_frame_header_prefix).
+//! AV2 frame-header **prefix** writer (`ENC-BITSTREAM-WRITER`) — the inverse of the § 5.18.2 activation prefix parser [`parse_frame_header_prefix`](crate::headers::frame::parse_frame_header_prefix).
 
 use crate::headers::frame::{FrameHeaderPrefix, derive_is_regular, derive_key_frame};
 use crate::headers::sequence::SequenceHeaderId;
@@ -13,7 +11,6 @@ use crate::write::error::{WriteError, WriteResult};
 
 pub(crate) fn check_frame_header_prefix_encodable(prefix: &FrameHeaderPrefix) -> WriteResult<()> {
     let reject = |what: &'static str| Err(WriteError::NonCanonicalFrameHeader { what });
-
     if !prefix.is_first {
         return reject("is_first");
     }
@@ -33,11 +30,9 @@ pub(crate) fn check_frame_header_prefix_encodable(prefix: &FrameHeaderPrefix) ->
     if prefix.obu_type != ObuType::ClosedLoopKey && prefix.starts_cvs != Some(false) {
         return reject("starts_cvs");
     }
-
     if prefix.is_bridge && !prefix.cur_mfh_id.is_zero() {
         return reject("cur_mfh_id");
     }
-
     let mut expected_bits: u64 = 0;
     if !prefix.is_bridge {
         let cur = prefix.cur_mfh_id.get();
@@ -71,11 +66,9 @@ pub(crate) fn check_frame_header_prefix_encodable(prefix: &FrameHeaderPrefix) ->
             return reject("referenced_sequence_header_id");
         }
     }
-
     if prefix.consumed_bits != expected_bits {
         return reject("consumed_bits");
     }
-
     Ok(())
 }
 
@@ -85,9 +78,7 @@ fn uvlc_bit_len(value: u32) -> u64 {
     2 * leading_zeros + 1
 }
 
-/// Writes the § 5.18.2 (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`)
-/// frame-header activation prefix, the exact inverse of
-/// [`parse_frame_header_prefix`](crate::headers::frame::parse_frame_header_prefix).
+/// Writes the § 5.18.2 (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`) frame-header activation prefix, the exact inverse of [`parse_frame_header_prefix`](crate::headers::frame::parse_frame_header_prefix).
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -96,7 +87,6 @@ pub fn write_frame_header_prefix(
     prefix: &FrameHeaderPrefix,
 ) -> WriteResult<()> {
     check_frame_header_prefix_encodable(prefix)?;
-
     if !prefix.is_bridge {
         writer.write_uvlc(prefix.cur_mfh_id.get())?;
     }
@@ -118,21 +108,16 @@ mod tests {
     use crate::bitio::BitReader;
     use crate::headers::frame::parse_frame_header_prefix;
     use crate::span::ByteOffset;
-
     use crate::test_bits::Bits;
-
     fn parse_prefix(bytes: &[u8], obu_type: ObuType, first_pic: Option<bool>) -> FrameHeaderPrefix {
         let mut reader = BitReader::new(bytes, ByteOffset::new(0));
         parse_frame_header_prefix(&mut reader, obu_type, first_pic).unwrap()
     }
-
     fn write_prefix(prefix: &FrameHeaderPrefix) -> Vec<u8> {
         let mut writer = BitWriter::new();
         write_frame_header_prefix(&mut writer, prefix).unwrap();
         writer.into_bytes()
     }
-
-    /// Builds the canonical prefix bytes for `(cur_mfh_id, seq_header_id?)`.
     fn prefix_bytes(is_bridge: bool, cur_mfh_id: u32, seq_header_id: Option<u32>) -> Vec<u8> {
         let mut bits = Bits::default();
         if !is_bridge {
@@ -143,7 +128,6 @@ mod tests {
         }
         bits.into_bytes()
     }
-
     fn assert_roundtrip(obu_type: ObuType, first_pic: Option<bool>, bytes: &[u8]) {
         let prefix = parse_prefix(bytes, obu_type, first_pic);
         let written = write_prefix(&prefix);
@@ -159,7 +143,6 @@ mod tests {
             "{obu_type:?}: parse(write(prefix)) != prefix"
         );
     }
-
     #[test]
     fn mfh_zero_round_trips_across_obu_types() {
         for obu_type in [
@@ -177,19 +160,16 @@ mod tests {
             assert_roundtrip(obu_type, Some(false), &bytes);
         }
     }
-
     #[test]
     fn mfh_zero_clk_withheld_first_picture_round_trips() {
         let bytes = prefix_bytes(false, 0, Some(0));
         assert_roundtrip(ObuType::ClosedLoopKey, None, &bytes);
     }
-
     #[test]
     fn mfh_nonzero_round_trips() {
         let bytes = prefix_bytes(false, 5, None);
         assert_roundtrip(ObuType::RegularSef, Some(false), &bytes);
     }
-
     #[test]
     fn bridge_infers_mfh_zero_and_writes_no_cur_mfh_id() {
         let bytes = prefix_bytes(true, 0, Some(2));
@@ -203,7 +183,6 @@ mod tests {
             prefix
         );
     }
-
     #[test]
     fn seq_header_id_out_of_range_round_trips() {
         let bytes = prefix_bytes(false, 0, Some(16));
@@ -212,7 +191,6 @@ mod tests {
         assert_eq!(prefix.referenced_sequence_header_id, None);
         assert_roundtrip(ObuType::ClosedLoopKey, Some(true), &bytes);
     }
-
     fn base_prefix() -> FrameHeaderPrefix {
         parse_prefix(
             &prefix_bytes(false, 0, Some(1)),
@@ -220,7 +198,6 @@ mod tests {
             Some(true),
         )
     }
-
     fn assert_rejected(prefix: &FrameHeaderPrefix, what: &'static str) {
         let mut writer = BitWriter::new();
         let err = write_frame_header_prefix(&mut writer, prefix).unwrap_err();
@@ -231,28 +208,24 @@ mod tests {
         );
         assert_eq!(writer.bit_len(), 0, "{what}: bits written on reject");
     }
-
     #[test]
     fn reject_inconsistent_is_key_frame() {
         let mut prefix = base_prefix();
         prefix.is_key_frame = false; // CLK derives true
         assert_rejected(&prefix, "is_key_frame");
     }
-
     #[test]
     fn reject_inconsistent_is_bridge() {
         let mut prefix = base_prefix();
         prefix.is_bridge = true; // CLK is not a bridge
         assert_rejected(&prefix, "is_bridge");
     }
-
     #[test]
     fn reject_inconsistent_is_regular() {
         let mut prefix = base_prefix();
         prefix.is_regular = true; // CLK is not regular
         assert_rejected(&prefix, "is_regular");
     }
-
     #[test]
     fn reject_non_clk_starts_cvs_true() {
         let mut prefix = parse_prefix(
@@ -263,7 +236,6 @@ mod tests {
         prefix.starts_cvs = Some(true); // non-CLK must be Some(false)
         assert_rejected(&prefix, "starts_cvs");
     }
-
     #[test]
     fn reject_bridge_nonzero_cur_mfh_id() {
         let mut prefix = parse_prefix(
@@ -274,14 +246,12 @@ mod tests {
         prefix.cur_mfh_id = crate::hls::MfhId::from_raw(2);
         assert_rejected(&prefix, "cur_mfh_id");
     }
-
     #[test]
     fn reject_mfh_zero_without_seq_header_id() {
         let mut prefix = base_prefix();
         prefix.seq_header_id_in_frame_header = None;
         assert_rejected(&prefix, "seq_header_id_in_frame_header");
     }
-
     #[test]
     fn reject_mfh_nonzero_with_seq_header_id() {
         let mut prefix = parse_prefix(
@@ -292,21 +262,18 @@ mod tests {
         prefix.seq_header_id_in_frame_header = Some(1);
         assert_rejected(&prefix, "seq_header_id_in_frame_header");
     }
-
     #[test]
     fn reject_referenced_id_mismatch() {
         let mut prefix = base_prefix();
         prefix.referenced_sequence_header_id = SequenceHeaderId::try_new(2);
         assert_rejected(&prefix, "referenced_sequence_header_id");
     }
-
     #[test]
     fn reject_consumed_bits_mismatch() {
         let mut prefix = base_prefix();
         prefix.consumed_bits += 1;
         assert_rejected(&prefix, "consumed_bits");
     }
-
     #[test]
     fn reject_cur_mfh_id_u32_max_before_any_bit() {
         let mut prefix = parse_prefix(
@@ -326,7 +293,6 @@ mod tests {
         );
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn reject_seq_header_id_u32_max_before_any_bit() {
         let mut prefix = base_prefix();
@@ -352,7 +318,6 @@ mod proptests {
     use crate::headers::frame::parse_frame_header_prefix;
     use crate::span::ByteOffset;
     use proptest::prelude::*;
-
     fn obu_type(idx: u8) -> ObuType {
         match idx % 8 {
             0 => ObuType::ClosedLoopKey,
@@ -365,14 +330,11 @@ mod proptests {
             _ => ObuType::RasFrame,
         }
     }
-
-    /// Appends `value` as MSB-first `uvlc()` bits to `bits`.
     fn push_uvlc(bits: &mut Vec<u8>, value: u32) {
         let mut encoded = crate::test_bits::Bits::default();
         encoded.uvlc(value);
         bits.extend(encoded.bits);
     }
-
     fn pack(bits: &[u8]) -> Vec<u8> {
         let mut out = crate::test_bits::Bits::default();
         for &bit in bits {
@@ -380,10 +342,7 @@ mod proptests {
         }
         out.into_bytes()
     }
-
     proptest! {
-        /// Every parser-reachable prefix round-trips (uvlc values up to the descriptor bound,
-        /// both reference forms, every frame-bearing type).
         #[test]
         fn prefix_round_trips(
             type_idx in any::<u8>(),

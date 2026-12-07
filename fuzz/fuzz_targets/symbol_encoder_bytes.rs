@@ -26,7 +26,6 @@ fuzz_target!(|data: &[u8]| {
     let Some((op_count_seed, rest)) = rest.split_first() else {
         return;
     };
-
     let mode = if flags & UPDATE_MODE_FLAG == 0 {
         CdfUpdateMode::Disabled
     } else {
@@ -40,7 +39,6 @@ fuzz_target!(|data: &[u8]| {
     let mut expected = Vec::new();
     let mut cursor = rest.iter().copied();
     let op_count = 1 + usize::from(*op_count_seed % MAX_OPS as u8);
-
     for _ in 0..op_count {
         match cursor.next().unwrap_or(0) % 5 {
             OP_BOOL => {
@@ -97,12 +95,10 @@ fuzz_target!(|data: &[u8]| {
             _ => {}
         }
     }
-
     let output = encoder
         .finish()
         .unwrap_or_else(|err| panic!("bounded symbol encoder stream should finish: {err:?}"));
     assert!(output.bytes().len() <= MAX_OUTPUT_BYTES);
-
     let decoder_config = SymbolDecoderConfig::new().with_cdf_update_mode(mode);
     let mut decoder = SymbolDecoder::with_config(output.bytes(), decoder_config)
         .unwrap_or_else(|err| panic!("encoder output should initialize decoder: {err:?}"));

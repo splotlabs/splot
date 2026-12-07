@@ -11,9 +11,7 @@ use crate::{
 #[test]
 fn malformed_source_report_has_stable_fields() {
     let error = plan_byte_stream(&[0x05, 0x10], &DecodeOptions::default()).unwrap_err();
-
     let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
-
     assert_eq!(report.diagnostic.rule_id, MALFORMED_SOURCE_RULE_ID);
     assert_eq!(report.diagnostic.severity, DecodeSeverity::Error);
     assert_eq!(report.diagnostic.spec_section, None);
@@ -33,9 +31,7 @@ fn resource_limit_report_has_measured_values() {
     let options =
         DecodeOptions::new(DecodeLimits::unlimited().with_max_obus(DecodeLimitThreshold::Max(0)));
     let error = plan_byte_stream(&[0x01, 0x08], &options).unwrap_err();
-
     let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
-
     assert_eq!(report.diagnostic.rule_id, RESOURCE_LIMIT_RULE_ID);
     assert_eq!(report.diagnostic.severity, DecodeSeverity::Error);
     assert_eq!(report.diagnostic.spec_section, Some("5.2.1"));
@@ -56,9 +52,7 @@ fn lr_source_read_resource_limit_cites_source_read_process() {
         .ensure(DecodeLimitName::MaxLoopRestorationSourceReads, 1)
         .unwrap_err();
     let error = DecodeError::Limit { source };
-
     let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
-
     assert_eq!(report.diagnostic.rule_id, RESOURCE_LIMIT_RULE_ID);
     assert_eq!(report.diagnostic.spec_section, Some("7.20.2"));
     let DecodeDiagnosticDetails::ResourceLimit(details) = report.details else {
@@ -73,9 +67,7 @@ fn lr_source_read_resource_limit_cites_source_read_process() {
 #[test]
 fn unsupported_structure_report_uses_planner_metadata() {
     let error = plan_byte_stream(&[0x02, 0xD0, 0x03], &DecodeOptions::default()).unwrap_err();
-
     let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
-
     assert_eq!(report.diagnostic.rule_id, UNSUPPORTED_FEATURE_RULE_ID);
     assert_eq!(report.diagnostic.severity, DecodeSeverity::Error);
     assert_eq!(report.diagnostic.spec_section, Some("6.2.2"));
@@ -98,9 +90,7 @@ fn output_error_report_has_stable_operation_details() {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed writer"),
         ),
     };
-
     let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
-
     assert_eq!(report.diagnostic.rule_id, OUTPUT_ERROR_RULE_ID);
     assert_eq!(report.diagnostic.severity, DecodeSeverity::Error);
     assert_eq!(report.diagnostic.spec_section, None);
@@ -120,9 +110,7 @@ fn raw_output_error_report_uses_raw_support_row() {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed writer"),
         ),
     };
-
     let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
-
     assert_eq!(report.diagnostic.rule_id, OUTPUT_ERROR_RULE_ID);
     assert_eq!(report.diagnostic.severity, DecodeSeverity::Error);
     assert_eq!(report.diagnostic.spec_section, None);
@@ -142,9 +130,7 @@ fn frame_set_output_error_report_uses_stable_source_kind() {
             "runtime Y4M output requires at least one decoded frame",
         ),
     };
-
     let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
-
     assert_eq!(report.diagnostic.rule_id, OUTPUT_ERROR_RULE_ID);
     let DecodeDiagnosticDetails::OutputError(details) = report.details else {
         panic!("expected output-error details");

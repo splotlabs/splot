@@ -111,7 +111,6 @@ fn passthrough_compose_filters_run_and_unknown_filter_fails_validation() {
     }
     assert_eq!(hashes[0], hashes[1]);
     assert_ne!(hashes[0], hashes[2]);
-
     let output = temp_output("yuv");
     std::fs::write(&output, b"existing").unwrap();
     let result = splot(&[
@@ -175,7 +174,6 @@ fn repeated_ivf_timestamps_keep_each_temporal_unit_distinct() -> anyhow::Result<
 #[test]
 fn late_atlas_pictures_obey_the_reorder_window_boundary() -> anyhow::Result<()> {
     let units = atlas_units("syn-atlas-alpha-paired-10bit.obu")?;
-    // TU 1 reaches the compositor after TU 3. Empty IVF records increase that distance.
     for (padding, accepted) in [(29, true), (30, false)] {
         let mut records = units.clone();
         records.splice(2..2, std::iter::repeat_n(Vec::new(), padding));
@@ -228,7 +226,6 @@ fn a_failed_composition_preserves_existing_output() {
 #[test]
 fn two_global_layouts_require_an_explicit_atlas_id() {
     use splot_core::types::ObuType;
-
     let mut stream = std::fs::read(conformance_vector("syn-msdo-two-streams-8bit.obu")).unwrap();
     let source = std::fs::read(conformance_vector(
         "syn-atlas-multistream-side-by-side-8bit.obu",
@@ -292,7 +289,6 @@ fn pending_atlas_pictures_respect_the_byte_limit() {
 #[test]
 fn external_atlas_restores_composition_at_random_access() {
     use splot_core::types::ObuType;
-
     let stream = std::fs::read(conformance_vector("syn-atlas-alpha-paired-8bit.obu")).unwrap();
     let mut units = TemporalUnitReader::new(stream.as_slice());
     let mut suffix = Vec::new();

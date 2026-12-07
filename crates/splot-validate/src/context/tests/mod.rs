@@ -15,16 +15,10 @@ use super::{
     mlayer_closure_violation, tlayer_closure_violation,
 };
 
-/// Builds the synthetic `multistream_decoder_operation_obu()` payload bytes with the
-/// given § 7.3.2 condition-2 key fields. `num_streams_minus_2` drives the
-/// per-substream loop; the substream entries are filled with zeros (they are not
-/// § 7.3.2 key fields). The bytes are parsed by [`observe_test_msdo`].
 fn msdo_bytes(profile_idc: u8, level_idx: u8, tier: u8, num_streams_minus_2: u8) -> Vec<u8> {
     msdo_bytes_uneven(profile_idc, level_idx, tier, num_streams_minus_2, None)
 }
 
-/// Like [`msdo_bytes`] but lets the caller set `multistream_even_allocation_flag`
-/// and the `multistream_large_picture_idc` carried when allocation is not even.
 fn msdo_bytes_uneven(
     profile_idc: u8,
     level_idx: u8,
@@ -54,7 +48,6 @@ fn msdo_bytes_uneven(
     bits.into_bytes()
 }
 
-/// Parses synthetic MSDO bytes and observes them, asserting fixture validity.
 fn observe_test_msdo(observer: &mut MsdoObserver, bytes: &[u8]) -> MsdoObservation {
     let mut reader = BitReader::new(bytes, ByteOffset::new(0));
     let parsed = parse_msdo(&mut reader).ok();
@@ -124,9 +117,6 @@ fn msdo_observer_ignores_non_key_field_changes() {
     );
 }
 
-/// Drives a [`CmvsTracker`] through one temporal unit with the given facts and
-/// returns the resulting state. `clk` toggles the CLK-present fact; `msdo` records
-/// an MSDO observation; `global_lcr` toggles a global-LCR-present fact.
 fn cmvs_after_tu(
     tracker: &mut CmvsTracker,
     clk: bool,
@@ -143,7 +133,7 @@ fn cmvs_after_tu(
         tracker.note_global_lcr_present();
     }
     let mut report = ValidationReport::default();
-    tracker.complete_temporal_unit(0, &mut report);
+    tracker.complete_temporal_unit(0, |d| report.push(d));
     tracker.state()
 }
 
@@ -241,8 +231,6 @@ fn cmvs_unknown_is_conservative_and_persists() {
     );
 }
 
-/// § 5.4.1 default fill for `max_mlayer_id == 1`: `MLayerDependencyMap[1][0]`
-/// is 1, so a mask including layer 1 without layer 0 violates the closure.
 #[test]
 fn mlayer_closure_violation_reports_missing_required_dependency() {
     let m_map = MLayerDependencyMap::default_for(EmbeddedLayerId::from_bits(1));
@@ -257,8 +245,6 @@ fn mlayer_closure_violation_accepts_closed_and_independent_masks() {
     assert_eq!(mlayer_closure_violation(0b1000_0000, m_map), None);
 }
 
-/// § 5.4.1 default fill for `max_tlayer_id == 1`: within embedded layer 0,
-/// `TLayerDependencyMap[0][1][0]` is 1.
 #[test]
 fn tlayer_closure_violation_reports_missing_required_dependency() {
     let t_map = TLayerDependencyMap::default_for(
@@ -286,7 +272,6 @@ fn repeated_headers_replace_the_same_id_only_in_their_layer()
     use splot_core::annexb::parse_annex_b_obus;
     use splot_core::headers::sequence::SequenceHeaderId;
     use splot_core::types::{ExtendedLayerId, ObuType};
-
     let bytes = include_bytes!(
         "../../../../../tests/conformance/vectors/valid/syn-xlayer-independent-reset-8bit.obu"
     );

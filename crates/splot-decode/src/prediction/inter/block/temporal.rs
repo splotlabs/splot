@@ -7,7 +7,8 @@ use super::super::find_mv_stack::{TemporalMotionBlock, TemporalMotionField};
 use super::super::{MotionFieldHandle, MotionVector, ReferenceMetadata};
 use parking_lot::Mutex;
 
-fn temporal_ref_order_hint(
+#[inline]
+pub(super) fn temporal_ref_order_hint(
     reference: &ReferenceMetadata,
     ref_frame_idx: &[u32],
     ref_frame: i8,
@@ -15,8 +16,8 @@ fn temporal_ref_order_hint(
     usize::try_from(ref_frame)
         .ok()
         .and_then(|list_ref| ref_frame_idx.get(list_ref))
-        .and_then(|&slot| reference.ref_order_hint.get(slot as usize))
-        .copied()
+        .and_then(|&slot| reference.header_state.slot_facts_or_default(slot as usize))
+        .map(|f| f.order_hint)
 }
 
 #[expect(clippy::too_many_arguments)]

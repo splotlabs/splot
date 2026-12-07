@@ -17,19 +17,11 @@
 //! runs after the row's § 7.12 resolve pass, so warp models, final motion
 //! vectors and the § 7.10 TIP motion field are all settled by then:
 //!
-//! - single-reference translational prediction is exact: the row's blocks read
-//!   through the same § 7.13.3.18 scaling the prediction derives, so the bound
-//!   is [`subpel_last_row`] over the resolved motion vector;
-//! - compound prediction uses [`compound_last_row`], which adds the vertical
-//!   excursion § 7.13.3.6 refine-MV and § 7.13.3.9 optical-flow refinement can
-//!   reach past the resolved motion vector;
-//! - a warped list adds [`warp_last_row`], the largest row the § 7.13.3.23
-//!   model projects the block's plane rectangle onto;
-//! - a § 7.13.3.25 BAWP list adds [`bawp_reference_luma_rows`], the template
-//!   window below the block's full-pel reference position;
-//! - a § 7.13.3.2 TIP block reads the frame's TIP reference pair through the
-//!   projected motion field, so it is bounded band by band over the 8x8 field
-//!   cells its prediction units sample.
+//! - single-reference translational prediction is exact: the row's blocks read through the same § 7.13.3.18 scaling the prediction derives, so the bound is [`subpel_last_row`] over the resolved motion vector;
+//! - compound prediction uses [`compound_last_row`], which adds the vertical excursion § 7.13.3.6 refine-MV and § 7.13.3.9 optical-flow refinement can reach past the resolved motion vector;
+//! - a warped list adds [`warp_last_row`], the largest row the § 7.13.3.23 model projects the block's plane rectangle onto;
+//! - a § 7.13.3.25 BAWP list adds [`bawp_reference_luma_rows`], the template window below the block's full-pel reference position;
+//! - a § 7.13.3.2 TIP block reads the frame's TIP reference pair through the projected motion field, so it is bounded band by band over the 8x8 field cells its prediction units sample.
 //!
 //! What is left is unboundable here: a list that resolves to no slot,
 //! a scaled reference read through the § 7.13.3.20 extended warp, and a TIP

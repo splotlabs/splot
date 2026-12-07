@@ -3,35 +3,16 @@
 
 //! `splot-decode` - the AV2 decode driver.
 //!
-//! This crate coordinates parsed AV2 bitstream facts from `splot-core` with
-//! reconstruction and output state from `splot-recon`. It owns the structured
-//! `decode/unsupported-feature` diagnostic API, local resource-limit policy
-//! types, and a bounded raw byte stream planner. It also exposes a
-//! [`DecodeContext`]/[`DecodeRuntimeConfig`] pair that owns the decode
-//! threads. The stream planners consume either bounded
-//! raw bytes or already parsed `splot-core` stream facts; the runtime decodes
-//! planned streams to hash, raw, or Y4M byte output, or discards decoded output.
-//! [`encoder_syntax`] exposes shared coding-block value types for block evidence
-//! and encoder decision traces.
-//! Enable the `block-evidence` Cargo feature to capture bounded block records.
+//! This crate coordinates parsed AV2 bitstream facts from `splot-core` with reconstruction and output state from `splot-recon`. It owns the structured `decode/unsupported-feature` diagnostic API, local resource-limit policy types, and a bounded raw byte stream planner. It also exposes a [`DecodeContext`]/[`DecodeRuntimeConfig`] pair that owns the decode threads. The stream planners consume either bounded raw bytes or already parsed `splot-core` stream facts; the runtime decodes planned streams to hash, raw, or Y4M byte output, or discards decoded output. [`encoder_syntax`] exposes shared coding-block value types for block evidence and encoder decision traces. Enable the `block-evidence` Cargo feature to capture bounded block records.
 //!
-//! Feature tracking: `INFRA-DECODER-CRATE-SCAFFOLDING`,
-//! `DECODE-UNSUPPORTED-DIAGNOSTIC-API`, `DECODE-LIMITS-RUNTIME-API`,
-//! `DECODE-STREAM-STATE-PLANNER`, `DECODE-BYTE-STREAM-PLANNER`,
-//! `DECODE-MINIMAL-TIER-RUNTIME-SUCCESS`,
-//! `DECODE-GENERAL-INTRA-FRAME-FRONTIER`,
-//! `DECODE-MINIMAL-RAW-RUNTIME-OUTPUT`,
-//! `DECODE-Y4M-RUNTIME-OUTPUT`.
+//! Feature tracking: `INFRA-DECODER-CRATE-SCAFFOLDING`, `DECODE-UNSUPPORTED-DIAGNOSTIC-API`, `DECODE-LIMITS-RUNTIME-API`, `DECODE-STREAM-STATE-PLANNER`, `DECODE-BYTE-STREAM-PLANNER`, `DECODE-MINIMAL-TIER-RUNTIME-SUCCESS`, `DECODE-GENERAL-INTRA-FRAME-FRONTIER`, `DECODE-MINIMAL-RAW-RUNTIME-OUTPUT`, `DECODE-Y4M-RUNTIME-OUTPUT`.
 //!
-//! Licensed under PolyForm Noncommercial 1.0.0; commercial use requires a
-//! separate written license from Bartosz Tomczyk.
+//! Licensed under PolyForm Noncommercial 1.0.0; commercial use requires a separate written license from Bartosz Tomczyk.
 
 /// Stable rule id for the current unsupported decode diagnostic.
 pub const UNSUPPORTED_FEATURE_RULE_ID: &str = "decode/unsupported-feature";
 
-/// Runs `$body` with `$simd` bound to the baseline SIMD token: the AVX2
-/// token directly where the baseline has it, since the closure `dispatch!`
-/// wraps its body in is not inlined, else through `dispatch!`.
+/// Runs `$body` with `$simd` bound to the baseline SIMD token: the AVX2 token directly where the baseline has it, since the closure `dispatch!` wraps its body in is not inlined, else through `dispatch!`.
 #[cfg(all(test, target_arch = "x86_64"))]
 macro_rules! baseline_simd {
     ($simd:ident => $body:expr) => {
@@ -134,8 +115,8 @@ pub use splot_recon::{
 };
 pub use stream_plan::{
     DecodeIvfFrameContext, DecodeLayerSelection, DecodeObuSourceKind, DecodePlannedObu,
-    DecodePlannedObuRole, DecodeSourceIssue, DecodeSourceIssueKind, DecodeStreamInput,
-    DecodeStreamPlan, DecodeUnsupportedReason, DecodeUnsupportedStructure, EmbeddedLayerSelection,
+    DecodePlannedObuRole, DecodeSourceIssue, DecodeSourceIssueKind, DecodeStreamPlan,
+    DecodeUnsupportedReason, DecodeUnsupportedStructure, EmbeddedLayerSelection,
     ExtendedLayerSelection, OperatingPointSelection, OperatingPointTracker, TemporalLayerSelection,
 };
 
@@ -170,8 +151,7 @@ impl fmt::Display for DecodeSeverity {
     }
 }
 
-/// Structured diagnostic emitted by the decoder-facing API and rendered by the
-/// CLI.
+/// Structured diagnostic emitted by the decoder-facing API and rendered by the CLI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct DecodeDiagnostic {

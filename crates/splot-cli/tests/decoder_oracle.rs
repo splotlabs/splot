@@ -2,11 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Committed decoder-output oracle runner (CONF-AVM-DECODE-ORACLE).
-//!
-//! Decodes each committed fixture in-process through `splot_decode` and asserts
-//! `tests/conformance/decoder-oracle.toml`: output SHA-256 equals the recorded
-//! AVM oracle hash at every pool width in [`THREAD_LEGS`], ensuring output is
-//! independent of worker count. CI gate, no AVM, no network.
 
 #![expect(clippy::expect_used, clippy::panic)]
 
@@ -27,7 +22,6 @@ use splot_decode::{
 };
 use splot_parallel::ThreadCount;
 
-/// Representative one-worker and multiworker pool widths.
 const THREAD_LEGS: [usize; 2] = [1, 8];
 
 const SB256_INTRA_FIXTURE: &[u8] =
@@ -37,9 +31,6 @@ const SB256_INTRA_IVF_SHA256: &str =
 const SB256_INTRA_RAW_SHA256: &str =
     "6304c67c4e126342e56bc55b26ef1750444fc3e55cde4416f7d385aba4226cc6";
 
-/// Film grain fixtures with the SHA-256 of their
-/// `avmdec --i420 --rawvideo --skip-film-grain` output: an 8-bit key frame,
-/// and a 10-bit key frame with two inter frames.
 const FILM_GRAIN_SKIPPED: [(&[u8], &str); 3] = [
     (
         include_bytes!("../../../tests/conformance/vectors/valid/syn-filmgrain-intra-64x64.ivf"),
@@ -97,8 +88,6 @@ fn decode_raw_with(
     Ok(out)
 }
 
-/// Decodes `bytes` through the streaming [`Decoder`], one IVF record per
-/// temporal unit, and lays the pictures out as the raw output does.
 fn decode_streaming(bytes: &[u8], threads: usize) -> splot_decode::Result<Vec<u8>> {
     let mut decoder =
         Decoder::new(DecoderSettings::default().with_threads(ThreadCount::from(threads)))?;
@@ -172,12 +161,10 @@ fn decoder_oracle_corpus_matches_manifest() {
     assert_eq!(manifest.schema_version, 2, "decoder oracle schema");
     let vectors = root.join(&manifest.vectors_dir);
     assert!(!manifest.fixture.is_empty(), "manifest has no fixtures");
-
     let mut ids: BTreeSet<&str> = BTreeSet::new();
     for fx in &manifest.fixture {
         assert!(ids.insert(&fx.id), "duplicate fixture id {}", fx.id);
     }
-
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     for threads in THREAD_LEGS {
         let next = AtomicUsize::new(0);
@@ -192,7 +179,6 @@ fn decoder_oracle_corpus_matches_manifest() {
             }
         });
     }
-
     let orphans: Vec<String> = std::fs::read_dir(&vectors)
         .into_iter()
         .flatten()
@@ -216,7 +202,6 @@ fn sequence_sb256_intra_uses_effective_sb128_at_serial_and_parallel_widths() {
             .unwrap_or_else(|error| panic!("SB256 intra failed at {threads} threads: {error}"));
         assert_eq!(sha256_hex(&raw), SB256_INTRA_RAW_SHA256);
     }
-
     let truncated = &SB256_INTRA_FIXTURE[..SB256_INTRA_FIXTURE.len() - 1];
     assert!(matches!(
         decode_raw(truncated, 8),
@@ -236,11 +221,6 @@ fn skipped_film_grain_output_matches_avmdec_skip_film_grain() {
     }
 }
 
-/// A pass that fails mid-tile must settle, not spin the § 7.12 resolve chain.
-///
-/// The failure drives the parse watermark past every threshold, so a resolve
-/// step stalled on a unit the pass will never publish has to recognise the
-/// failure instead of waiting on an already-satisfied condition.
 #[test]
 fn truncated_tile_payload_settles_at_every_width() {
     let root = repo_root();
@@ -250,7 +230,6 @@ fn truncated_tile_payload_settles_at_every_width() {
     .expect("read fixture");
     let full = decode_raw(&bytes, 1).expect("intact stream decodes");
     assert!(!full.is_empty(), "fixture produced no samples");
-
     for cut in [bytes.len() / 3, bytes.len() / 2, bytes.len() * 3 / 4] {
         for threads in THREAD_LEGS {
             let outcome = decode_raw(&bytes[..cut], threads);

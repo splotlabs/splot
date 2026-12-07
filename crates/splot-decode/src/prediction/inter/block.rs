@@ -12,8 +12,8 @@ pub(crate) use tile::{
 
 use splot_core::headers::frame::InterpolationFilter as FrameInterpolationFilter;
 use splot_core::headers::frame::{
-    CoreSeqQuantView, FrameHeaderCore, FrameType, GlobalMotionRef, GmType, RESTRICTED_ORDER_HINT,
-    TipFrameMode, TxMode, get_qindex,
+    FrameHeaderCore, FrameType, GlobalMotionRef, GmType, RESTRICTED_ORDER_HINT, TipFrameMode,
+    TxMode, get_qindex,
 };
 use splot_core::headers::sequence::{ChromaFormatIdc, DrlReorder, SequenceHeader};
 use splot_core::span::ByteOffset;
@@ -378,11 +378,8 @@ pub(crate) fn derive_inter_block_setup(
     let current_order_hint = core.display_order_hint().unwrap_or(0);
     let sb_h4 = geometry.sb_h4();
     let temporal_config = temporal_projection_config(sequence, core, geometry);
-    let derived_order_hints = super::find_mv_stack::reference_order_hints(
-        ref_frame_idx,
-        &reference.ref_valid,
-        &reference.ref_order_hint,
-    );
+    let derived_order_hints =
+        super::find_mv_stack::reference_order_hints(ref_frame_idx, &reference.header_state);
     let expected_tip_pair = derived_tip_reference_pair(core, &derived_order_hints);
     let motion_field = if deferred_motion {
         geometry.motion_field_header(&derived_order_hints)
@@ -469,7 +466,7 @@ pub(crate) fn derive_inter_block_setup(
         skip_segment_ref: skip_segment_reference(
             current_order_hint,
             ref_frame_idx,
-            &reference.ref_order_hint,
+            &reference.header_state,
         ),
         seg_pre_skip: core
             .segmentation_params
@@ -838,8 +835,7 @@ impl TemporalPrelude {
                 self.current_order_hint,
                 self.config,
                 ref_frame_idx,
-                &reference.ref_valid,
-                &reference.ref_order_hint,
+                &reference.header_state,
                 &metadata,
                 &layouts,
                 self.expected_tip_pair,
@@ -905,8 +901,7 @@ fn frame_temporal_context<'a>(
         current_order_hint,
         temporal_config,
         ref_frame_idx,
-        &reference.ref_valid,
-        &reference.ref_order_hint,
+        &reference.header_state,
         &ref_motion_fields,
     )?;
     tip::prepare_motion_field(backend, temporal_context, core, sb_h4, expected_tip_pair)?;
@@ -1141,13 +1136,14 @@ const fn segment_has(mask: u16, segment_id: u8) -> bool {
 pub fn skip_segment_reference(
     current_order_hint: u32,
     ref_frame_idx: &[u32],
-    ref_order_hint: &[u32],
+    ref_state: &splot_core::headers::frame::ReferenceHeaderState,
 ) -> i8 {
     let mut closest_past = None;
     for (logical, &slot) in ref_frame_idx.iter().enumerate() {
-        let Some(&hint) = ref_order_hint.get(slot as usize) else {
+        let Some(facts) = ref_state.slot_facts_or_default(slot as usize) else {
             continue;
         };
+        let hint = facts.order_hint;
         if hint == RESTRICTED_ORDER_HINT {
             continue;
         }
@@ -1214,11 +1210,10 @@ fn segment_block_qindex(
     else {
         return current_qindex;
     };
-    let Some(tq) = sequence.transform_quant_entropy.as_ref() else {
+    if sequence.transform_quant_entropy.is_none() {
         return current_qindex;
-    };
-    let quant = CoreSeqQuantView::from_sequence_configs(&sequence.general, tq);
-    get_qindex(&quant, current_qindex, seg, segment_id)
+    }
+    get_qindex(sequence, current_qindex, seg, segment_id)
 }
 
 /// AV2 § 6.4 `drl_reorder` mode this sequence signals.
@@ -1250,8 +1245,8 @@ pub fn frame_temporal_first(
     let hints = (0..num_total_refs).filter_map(|list_ref| {
         ref_frame_idx
             .get(list_ref)
-            .and_then(|&slot| reference.ref_order_hint.get(slot as usize))
-            .copied()
+            .and_then(|&slot| reference.header_state.slot_facts_or_default(slot as usize))
+            .map(|f| f.order_hint)
     });
     sequence_drl_reorder(sequence) != DrlReorder::Always
         && frame_uses_temporal_mvs(core)

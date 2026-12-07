@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Chroma prediction evidence from independently encoded fixtures.
-//! AVM a1ec4594 reports a 64x64 D67 leaf with zero angle delta in each separate tree.
 
 #![expect(clippy::unwrap_used)]
 
@@ -35,7 +34,6 @@ fn capture_blocks(input: &[u8]) -> Vec<BlockEvidenceRecord> {
     );
     decoder.drain();
     assert!(decoder.get_picture().unwrap().is_some());
-
     let report = capture.take().unwrap();
     assert_eq!(report.status, BlockEvidenceStatus::Complete);
     report.records

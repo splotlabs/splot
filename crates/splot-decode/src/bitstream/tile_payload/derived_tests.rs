@@ -8,9 +8,7 @@ use super::*;
 use crate::{DecodeContext, DecodeLimitThreshold, DecodeOptions, DecodeRuntimeConfig};
 use splot_core::annexb::{ObuEnvelope, parse_annex_b_obus};
 use splot_core::bitio::BitReader;
-use splot_core::headers::frame::{
-    FrameHeaderCore, FrameHeaderParseInput, FrameReferenceStateView, parse_frame_header_core,
-};
+use splot_core::headers::frame::{FrameHeaderCore, FrameHeaderParseInput, parse_frame_header_core};
 use splot_core::headers::sequence::{SequenceHeader, parse_sequence_header};
 use splot_core::ivf::{IvfHeader, write_ivf_frame, write_ivf_header};
 use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
@@ -192,7 +190,7 @@ fn parsed_frame_header_fixture() -> ParsedFrameHeaderFixture {
         first_picture_in_tu: false,
         active_sequence: Some(&sequence),
         mfh_record: None,
-        reference_state: FrameReferenceStateView::unknown(),
+        reference_state: None,
     };
     let core = parse_frame_header_core(&mut frame_reader, &input).unwrap();
 
@@ -214,7 +212,7 @@ fn activation_only_frame_header_core() -> FrameHeaderCore {
         first_picture_in_tu: true,
         active_sequence: None,
         mfh_record: None,
-        reference_state: FrameReferenceStateView::unknown(),
+        reference_state: None,
     };
     parse_frame_header_core(&mut reader, &input).unwrap()
 }

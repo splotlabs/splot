@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! End-to-end forced-backend parity, lifecycle, and fail-closed
-//! CPU-safety integration tests for startup SIMD backend selection.
 
 #![expect(clippy::unwrap_used)]
 
@@ -102,7 +101,6 @@ fn forced_policies() -> [(SimdPolicy, SelectedBackend, bool); 4] {
     let neon = fearless_simd::Level::new().as_neon().is_some();
     #[cfg(not(target_arch = "aarch64"))]
     let neon = false;
-
     [
         (SimdPolicy::Sse2, SelectedBackend::Sse2, sse2),
         (SimdPolicy::Avx2, SelectedBackend::Avx2, avx2),
@@ -240,7 +238,6 @@ fn frozen_ewouth_streaming_parity() {
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::time::Instant;
-
     let case_list = PathBuf::from(std::env::var_os("SPLOT_EWOUTH_CASES").unwrap());
     let corpus = case_list.parent().unwrap();
     let cases = std::fs::read_to_string(&case_list).unwrap();
@@ -266,7 +263,6 @@ fn frozen_ewouth_streaming_parity() {
     if std::env::var_os("SPLOT_REQUIRE_AVX512").is_some() {
         policies.push((SimdPolicy::Avx512, SelectedBackend::Avx512));
     }
-
     assert!(!cases.trim().is_empty());
     for line in cases.lines() {
         let mut fields = line.split('\t');
@@ -277,7 +273,6 @@ fn frozen_ewouth_streaming_parity() {
         assert!(fields.next().is_none());
         let units = extract_units(&std::fs::read(corpus.join(filename)).unwrap());
         assert!(!units.is_empty(), "{filename}");
-
         for threads in [1usize, 7, 12] {
             if let Some(pairs) = timing_pairs {
                 report_frozen_stream_timings(filename, &units, expected_frames, threads, pairs);
@@ -338,7 +333,6 @@ fn forced_and_auto_policies_match_across_sync_streaming_and_worker_counts() {
     assert_eq!(auto_ctx.selected_backend(), SelectedBackend::Neon);
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     assert_eq!(auto_ctx.selected_backend(), SelectedBackend::Fallback);
-
     let mut policies = vec![(SimdPolicy::Auto, auto_ctx.selected_backend())];
     policies.extend(supported_forced_policies());
     if auto_ctx.selected_backend() == SelectedBackend::Avx512 {
@@ -350,11 +344,9 @@ fn forced_and_auto_policies_match_across_sync_streaming_and_worker_counts() {
             "qualification requires the full fearless_simd AVX-512 token on this host"
         );
     }
-
     for &(name, bytes) in FIXTURES {
         let units = extract_units(bytes);
         let expected = collect_context_outputs(&auto_ctx, bytes);
-
         for &threads in &[1usize, 3, 8] {
             let delay = threads.min(4);
             let mut thread_expected: Option<ContextOutputs> = None;
@@ -377,12 +369,10 @@ fn forced_and_auto_policies_match_across_sync_streaming_and_worker_counts() {
                     y4m: actual.y4m.clone(),
                 });
                 assert_eq!(actual.hash, baseline.hash, "thread hash {label}");
-
                 let repeated = collect_context_outputs(&ctx, bytes);
                 assert_eq!(repeated.hash, baseline.hash, "repeated hash {label}");
                 assert_eq!(repeated.raw, baseline.raw, "repeated raw {label}");
                 assert_eq!(repeated.y4m, baseline.y4m, "repeated y4m {label}");
-
                 let mut decoder = Decoder::new(
                     DecoderSettings::default()
                         .with_threads(ThreadCount::from(threads))
@@ -394,7 +384,6 @@ fn forced_and_auto_policies_match_across_sync_streaming_and_worker_counts() {
                 let pass1 = decode_streaming(&mut decoder, &units);
                 assert_eq!(raw_from_pictures(&pass1), expected.raw, "stream1 {label}");
                 assert_eq!(decoder.selected_backend(), expected_backend, "{label}");
-
                 decoder.flush();
                 assert_eq!(decoder.selected_backend(), expected_backend, "{label}");
                 let pass2 = decode_streaming(&mut decoder, &units);
@@ -405,7 +394,6 @@ fn forced_and_auto_policies_match_across_sync_streaming_and_worker_counts() {
                     "pictures retained across reuse {label}"
                 );
                 assert_eq!(decoder.selected_backend(), expected_backend, "{label}");
-
                 if matches!(name, "film_grain_8bit" | "film_grain_10bit") {
                     assert!(pass1.iter().any(Picture::has_film_grain), "{label}");
                     let mut no_grain_decoder = Decoder::new(
@@ -496,7 +484,6 @@ fn concurrent_multi_context_and_decoder_sessions_preserve_parity() {
     let auto_ctx = DecodeContext::new(DecodeRuntimeConfig::default()).unwrap();
     let mut policies = vec![(SimdPolicy::Auto, auto_ctx.selected_backend())];
     policies.extend(supported_forced_policies());
-
     let cases: Vec<ConcurrentCase<'_>> = ["multiref", "opfl_refine", "lr_wienerns_8bit"]
         .into_iter()
         .map(|target| {
@@ -509,7 +496,6 @@ fn concurrent_multi_context_and_decoder_sessions_preserve_parity() {
             }
         })
         .collect();
-
     std::thread::scope(|scope| {
         for case in &cases {
             let (name, bytes, units, expected) =
@@ -530,7 +516,6 @@ fn concurrent_multi_context_and_decoder_sessions_preserve_parity() {
                         assert_eq!(actual.hash.frames, expected.hash.frames, "hash {label}");
                         assert_eq!(actual.raw, expected.raw, "raw {label}");
                         assert_eq!(actual.y4m, expected.y4m, "y4m {label}");
-
                         let mut decoder = Decoder::new(
                             DecoderSettings::default()
                                 .with_threads(ThreadCount::from(threads))
@@ -554,18 +539,14 @@ fn malformed_input_and_early_drop_preserve_backend_and_recover() {
     let auto_ctx = DecodeContext::new(DecodeRuntimeConfig::default()).unwrap();
     let mut policies = vec![(SimdPolicy::Auto, auto_ctx.selected_backend())];
     policies.extend(supported_forced_policies());
-
     let &(_, multiref_bytes) = FIXTURES.iter().find(|&&(n, _)| n == "multiref").unwrap();
     let multiref_expected = collect_context_outputs(&auto_ctx, multiref_bytes);
     let multiref_units = extract_units(multiref_bytes);
     let truncated_unit = &multiref_units[0][..multiref_units[0].len() / 2];
-
     let &(_, opfl_bytes) = FIXTURES.iter().find(|&&(n, _)| n == "opfl_refine").unwrap();
     let opfl_expected = collect_context_outputs(&auto_ctx, opfl_bytes);
     let opfl_units = extract_units(opfl_bytes);
-
     let garbage: [u8; 4] = [0x01, 0x08, 0x05, 0x10];
-
     for &(policy, expected_backend) in &policies {
         for (case_name, bad_bytes) in [("garbage", &garbage[..]), ("truncated", truncated_unit)] {
             let label = format!("{case_name} policy={policy}");
@@ -589,7 +570,6 @@ fn malformed_input_and_early_drop_preserve_backend_and_recover() {
             );
             assert_eq!(decoder.selected_backend(), expected_backend, "{label}");
         }
-
         {
             let mut partial = Decoder::new(
                 DecoderSettings::default()
@@ -608,7 +588,6 @@ fn malformed_input_and_early_drop_preserve_backend_and_recover() {
             );
             drop(partial);
         }
-
         let mut fresh = Decoder::new(
             DecoderSettings::default()
                 .with_threads(ThreadCount::from(4))

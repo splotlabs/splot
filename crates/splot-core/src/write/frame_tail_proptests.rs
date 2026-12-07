@@ -8,15 +8,12 @@ mod proptests {
     use crate::headers::frame::{parse_film_grain_config, parse_intra_tail, read_tx_mode};
     use crate::span::ByteOffset;
     use proptest::prelude::*;
-
     fn pack(bits: &[bool]) -> Vec<u8> {
         crate::test_bits::Bits::pack_padded(bits, 8)
     }
-
     fn reader(bytes: &[u8]) -> BitReader<'_> {
         BitReader::new(bytes, ByteOffset::new(0))
     }
-
     prop_compose! {
         fn arbitrary_input()(
             coded_lossless in any::<bool>(),
@@ -34,7 +31,6 @@ mod proptests {
             }
         }
     }
-
     fn arbitrary_film_grain() -> impl Strategy<Value = FilmGrainConfig> {
         (any::<bool>(), 0u8..16, any::<u16>()).prop_map(|(apply_grain, fgm_id, grain_seed)| {
             FilmGrainConfig {
@@ -44,9 +40,7 @@ mod proptests {
             }
         })
     }
-
     proptest! {
-        /// Every parser-reachable read_tx_mode round-trips.
         #[test]
         fn tx_mode_round_trips(coded_lossless in any::<bool>(), bit in any::<bool>()) {
             let packed = pack(&[bit]);
@@ -58,8 +52,6 @@ mod proptests {
                 prop_assert_eq!(reparsed, mode);
             }
         }
-
-        /// Every parser-reachable film_grain_config round-trips.
         #[test]
         fn film_grain_round_trips(
             input in arbitrary_input(),
@@ -74,8 +66,6 @@ mod proptests {
                 prop_assert_eq!(reparsed, fg);
             }
         }
-
-        /// Every parser-reachable intra tail round-trips.
         #[test]
         fn intra_tail_round_trips(
             input in arbitrary_input(),
@@ -90,9 +80,6 @@ mod proptests {
                 prop_assert_eq!(reparsed, tail);
             }
         }
-
-        /// The film-grain writer never panics on an arbitrary (possibly invalid) model + gating,
-        /// and on Err leaves the writer empty.
         #[test]
         fn film_grain_writer_never_panics_on_constructed_models(
             input in arbitrary_input(),

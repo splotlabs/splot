@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 #[derive(Default)]
@@ -8,17 +10,32 @@ pub(in crate::validator::tests) struct Bits {
     pub(in crate::validator::tests) bits: Vec<u8>,
 }
 
+macro_rules! tbits {
+    ($b:ident; $($m:ident($($arg:expr),*)),+ $(,)?) => {{ $( $b.$m($($arg),*); )+ }};
+}
+pub(in crate::validator::tests) use tbits;
+
 impl Bits {
     pub(in crate::validator::tests) fn bit(&mut self, bit: u8) {
         self.bits.push(bit & 1);
     }
-
+    pub(in crate::validator::tests) fn zeros(&mut self, n: usize) {
+        self.bits.extend(std::iter::repeat_n(0, n));
+    }
+    pub(in crate::validator::tests) fn raw(&mut self, s: &str) {
+        for c in s.chars() {
+            match c {
+                '0' => self.bit(0),
+                '1' => self.bit(1),
+                _ => {}
+            }
+        }
+    }
     pub(in crate::validator::tests) fn f(&mut self, value: u32, width: u32) {
         for shift in (0..width).rev() {
             self.bit(((value >> shift) & 1) as u8);
         }
     }
-
     pub(in crate::validator::tests) fn uvlc(&mut self, value: u32) {
         let code_num = value + 1;
         let leading_zeros = u32::BITS - 1 - code_num.leading_zeros();
@@ -30,8 +47,6 @@ impl Bits {
             self.f(code_num - (1 << leading_zeros), leading_zeros);
         }
     }
-
-    /// Appends an `rg(n)` code for `value` (matching `BitReader::read_rg`).
     pub(in crate::validator::tests) fn rg(&mut self, value: u32, n: u32) {
         let q = value >> n;
         let remainder = value & ((1 << n) - 1);
@@ -41,24 +56,17 @@ impl Bits {
         self.bit(0);
         self.f(remainder, n);
     }
-
     pub(in crate::validator::tests) fn align(&mut self) {
         while !self.bits.len().is_multiple_of(8) {
             self.bit(0);
         }
     }
-
-    /// Number of bits accumulated so far (for byte-exact test truncation).
     pub(in crate::validator::tests) fn bit_len(&self) -> usize {
         self.bits.len()
     }
-
-    /// The raw per-bit values accumulated so far (one `u8` per bit), consuming the
-    /// builder. Used to replay a bit sequence verbatim (e.g. a `frame_header_copy()`).
     pub(in crate::validator::tests) fn drain_bits(self) -> Vec<u8> {
         self.bits
     }
-
     pub(in crate::validator::tests) fn into_bytes(self) -> Vec<u8> {
         let mut bytes = Vec::new();
         for chunk in self.bits.chunks(8) {
@@ -172,91 +180,144 @@ pub(in crate::validator::tests) fn sequence_header_payload_with_lcr(
     bits.into_bytes()
 }
 
-/// Appends the §5.4 child configs for a non-single-picture, 4:2:0 (non-monochrome)
-/// sequence header with every tool flag cleared, plus the §5.2.1 payload tail
-/// (`obu_extension_flag = 0` + `trailing_bits`). This makes the validator's
-/// state-test payloads complete sequence headers that pass the full syntax check.
 pub(in crate::validator::tests) fn append_non_single_child_configs(bits: &mut Bits) {
-    bits.bit(0); // use_256x256_superblock
-    bits.bit(0); // use_128x128_superblock
-    bits.bit(0); // enable_sdp
-    bits.bit(0); // enable_ext_partitions
-    bits.bit(0); // reduce_pb_aspect_ratio
-    bits.bit(0); // enable_ext_seg
-    bits.bit(0); // seq_seg_info_present_flag
-    bits.bit(0); // enable_dip
-    bits.bit(0); // enable_intra_edge_filter
-    bits.bit(0); // enable_mrls
-    bits.bit(0); // enable_cfl_intra
-    bits.f(0, 2); // cfl_ds_filter_index
-    bits.bit(0); // enable_mhccp
-    bits.bit(0); // enable_ibp
-    bits.f(0, 4); // seq_enabled_motion_modes[INTERINTRA..MOTION_MODES]
-    bits.bit(0); // enable_masked_compound
-    bits.bit(0); // enable_ref_frame_mvs
-    bits.f(0, 4); // order_hint_bits_minus_1
-    bits.bit(0); // enable_refmvbank
-    bits.bit(1); // disable_drl_reorder -> DRL_REORDER_DISABLED
-    bits.bit(0); // explicit_ref_frame_map
-    bits.bit(0); // explicit_num_ref_frames
-    bits.f(0, 3); // long_term_frame_id_bits
-    bits.f(0, 2); // seq_max_drl_bits_minus_1 = ns(5) -> 0
-    bits.bit(0); // allow_frame_max_drl_bits
-    bits.bit(0); // seq_max_bvp_drl_bits_minus_1 = ns(3) -> 0
-    bits.bit(0); // allow_frame_max_bvp_drl_bits
-    bits.f(0, 2); // num_same_ref_compound
-    bits.bit(0); // enable_tip
-    bits.bit(0); // enable_mv_traj
-    bits.bit(0); // enable_bawp
-    bits.bit(0); // enable_cwp
-    bits.bit(0); // enable_imp_msk_bld
-    bits.bit(0); // enable_df_sub_pu
-    bits.f(0, 2); // enable_opfl_refine
-    bits.bit(0); // enable_refinemv
-    bits.bit(0); // enable_bru
-    bits.bit(0); // enable_adaptive_mvd
-    bits.bit(0); // enable_mvd_sign_derive
-    bits.bit(0); // enable_flex_mvres
-    bits.bit(0); // enable_global_motion
-    bits.bit(0); // enable_short_refresh_frame_flags
-    bits.bit(1); // seq_choose_screen_content_tools -> SELECT
-    bits.bit(1); // seq_choose_integer_mv -> SELECT
-    bits.bit(0); // enable_fsc
-    bits.bit(0); // enable_idtx_intra
-    bits.bit(0); // enable_intra_ist
-    bits.bit(0); // enable_inter_ist
-    bits.bit(0); // enable_chroma_dctonly
-    bits.bit(0); // enable_inter_ddt
-    bits.bit(0); // reduced_tx_part_set
-    bits.bit(0); // enable_cctx
-    bits.bit(0); // enable_tcq
-    bits.bit(0); // enable_parity_hiding
-    bits.bit(0); // enable_avg_cdf
-    bits.bit(0); // separate_uv_delta_q
+    bits.zeros(26);
+    bits.bit(1); // disable_drl_reorder
+    bits.zeros(27);
+    bits.f(0b11, 2); // seq_choose_screen_content_tools, seq_choose_integer_mv
+    bits.zeros(12);
     bits.bit(1); // equal_ac_dc_q
-    bits.f(0, 5); // base_uv_ac_delta_q
-    bits.bit(0); // uv_ac_delta_q_enabled
-    bits.bit(0); // disable_loopfilters_across_tiles
-    bits.bit(0); // enable_cdef
-    bits.bit(0); // enable_gdf
-    bits.bit(0); // enable_restoration
-    bits.bit(0); // enable_ccso
-    bits.bit(0); // cdef_on_skip_txfm_always_on
-    bits.bit(0); // cdef_on_skip_txfm_disabled -> Adaptive
-    bits.f(0, 2); // df_par_bits_minus_2
-    bits.bit(0); // seq_tile_info_present_flag
-    bits.bit(0);
-    bits.bit(0); // obu_extension_flag = 0
+    bits.zeros(18);
     bits.bit(1); // trailing_one_bit
+}
+
+pub(in crate::validator::tests) fn validate(bytes: &[u8]) -> ValidationReport {
+    Validator::new(false).validate_bytes(bytes)
+}
+
+pub(in crate::validator::tests) fn validate_opts(
+    bytes: &[u8],
+    options: &ValidationOptions,
+) -> ValidationReport {
+    Validator::new(false).validate_bytes_with_options(bytes, options)
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_err(report: &ValidationReport, rule_id: &str) {
+    assert!(
+        report.errors().any(|d| d.rule_id == rule_id),
+        "expected error {rule_id}; got {report}"
+    );
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_no_err(report: &ValidationReport, rule_id: &str) {
+    assert!(
+        !report.errors().any(|d| d.rule_id == rule_id),
+        "unexpected error {rule_id}; got {report}"
+    );
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_err_count(
+    report: &ValidationReport,
+    rule_id: &str,
+    expected: usize,
+) {
+    assert_eq!(
+        report.errors().filter(|d| d.rule_id == rule_id).count(),
+        expected,
+        "expected {expected} x error {rule_id}; got {report}"
+    );
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_warn(report: &ValidationReport, rule_id: &str) {
+    assert!(
+        report.warnings().any(|d| d.rule_id == rule_id),
+        "expected warning {rule_id}; got {report}"
+    );
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_no_warn(report: &ValidationReport, rule_id: &str) {
+    assert!(
+        !report.warnings().any(|d| d.rule_id == rule_id),
+        "unexpected warning {rule_id}; got {report}"
+    );
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_has(report: &ValidationReport, rule_id: &str) {
+    assert!(
+        report.diagnostics.iter().any(|d| d.rule_id == rule_id),
+        "expected {rule_id}; got {report}"
+    );
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_lacks(report: &ValidationReport, rule_id: &str) {
+    assert!(
+        !report.diagnostics.iter().any(|d| d.rule_id == rule_id),
+        "unexpected {rule_id}; got {report}"
+    );
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_no_errs(report: &ValidationReport, rule_ids: &[&str]) {
+    for &rule_id in rule_ids {
+        assert_no_err(report, rule_id);
+    }
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_err_sec(
+    report: &ValidationReport,
+    rule_id: &str,
+    sec: &str,
+) {
+    assert!(
+        report
+            .errors()
+            .any(|d| d.rule_id == rule_id && d.spec_section.as_deref() == Some(sec)),
+        "expected {rule_id} (§{sec}); got {report}"
+    );
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_err_msg(
+    report: &ValidationReport,
+    rule_id: &str,
+    needle: &str,
+) {
+    assert!(
+        report
+            .errors()
+            .any(|d| d.rule_id == rule_id && d.message.contains(needle)),
+        "expected {rule_id} containing {needle:?}; got {report}"
+    );
+}
+
+pub(in crate::validator::tests) fn ext_hls_empty() -> ValidationOptions {
+    ValidationOptions {
+        external_hls: crate::options::ExternalHlsMode::Provided(
+            crate::options::ExternalHlsSet::new(),
+        ),
+    }
+}
+
+pub(in crate::validator::tests) fn ext_hls_seq(id: u32) -> ValidationOptions {
+    ValidationOptions {
+        external_hls: crate::options::ExternalHlsMode::Provided(
+            crate::options::ExternalHlsSet::new().with_sequence_header_id(id),
+        ),
+    }
 }
 
 pub(in crate::validator::tests) fn sequence_header_payload_with_decoder_model_info() -> Vec<u8> {
     sequence_header_payload_with_decoder_model_sum(0, 0, 0)
 }
 
-/// A complete, activatable sequence header (`seq_header_id`, `max_tlayer_id == 1`,
-/// `max_mlayer_id == 1`) carrying explicit `seq_decoder_model_info()` (§ 5.4.13)
-/// with the given `decoder_buffer_delay` / `encoder_buffer_delay`.
 pub(in crate::validator::tests) fn sequence_header_payload_with_decoder_model_sum(
     seq_header_id: u32,
     decoder_delay: u32,
@@ -317,13 +378,6 @@ pub(in crate::validator::tests) fn temporal_delimiter_obu() -> Vec<u8> {
     annex_b_obu(0x08, &[])
 }
 
-/// Whether `report` is conformant once the expected `celu/missing-output-frame-unit`
-/// finding is set aside. A minimal HLS-only fixture (a sequence header / CI at a concrete
-/// `obu_xlayer_id` with no frame-bearing OBU) is a *header-only* coded extended layer unit:
-/// § 7.3.6 line 536 ("at least one coded output frame unit shall be present") applies to
-/// every CELU, so such a fixture legitimately fires `celu/missing-output-frame-unit`. These
-/// fixtures exercise an orthogonal concern (HLS parsing / timing / levels), so the helper
-/// confirms the stream is otherwise conformant without weakening that concern's assertion.
 pub(in crate::validator::tests) fn conformant_apart_from_header_only_celu(
     report: &ValidationReport,
 ) -> bool {
@@ -332,9 +386,6 @@ pub(in crate::validator::tests) fn conformant_apart_from_header_only_celu(
         .all(|d| d.rule_id == "celu/missing-output-frame-unit")
 }
 
-/// Like [`conformant_apart_from_header_only_celu`], for a fixture with no coded
-/// extended layer unit at all (a lone delimiter, or global OBUs only): § 7.3.1
-/// makes it fire `obu-order/temporal-unit-without-coded-layer` and nothing else.
 pub(in crate::validator::tests) fn only_lacks_coded_layer(report: &ValidationReport) -> bool {
     report
         .errors()

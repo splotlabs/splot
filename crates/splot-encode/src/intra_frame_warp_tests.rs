@@ -374,7 +374,7 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
     let plan = crate::gop::plan(1, config.keyint);
     let core = plan
         .header(
-            &coder.view,
+            &coder.sequence,
             &coder.references,
             90,
             &FrameFilterParams::default(),

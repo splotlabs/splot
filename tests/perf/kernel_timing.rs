@@ -3,8 +3,6 @@
 
 use std::time::{Duration, Instant};
 
-/// Measures a warmed, single-threaded kernel. One call must perform one
-/// reported unit of work and make its result observable to the optimizer.
 #[cfg(test)]
 pub fn measure(label: &str, mut run: impl FnMut()) {
     let filter = std::env::var("SPLOT_KERNEL").unwrap_or_default();

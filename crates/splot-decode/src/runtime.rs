@@ -7,17 +7,12 @@ use splot_core::simd::SimdPolicy;
 use splot_parallel::{FrameDelay, ThreadCount};
 
 /// Runtime (non-bitstream) decode knobs.
-///
-/// Carries the worker-thread policy, the frame-pipelining depth, and the
-/// startup SIMD backend policy; it does not read or decode any bitstream bytes.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct DecodeRuntimeConfig {
     /// Worker-thread policy. Defaults to [`ThreadCount::Auto`].
     pub thread_count: ThreadCount,
-    /// Frame-pipelining depth policy. Defaults to [`FrameDelay::Auto`], which
-    /// resolves to the thread count. Every resolved depth uses the same row
-    /// scheduler; the pipeline caps effective capacity at the thread count.
+    /// Frame-pipelining depth policy.
     pub frame_delay: FrameDelay,
     /// Startup SIMD backend policy. Defaults to [`SimdPolicy::Auto`].
     pub simd_policy: SimdPolicy,

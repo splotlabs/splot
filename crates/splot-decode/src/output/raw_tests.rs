@@ -77,7 +77,6 @@ fn minimal_fixture_with_advisory_metadata_and_empty_record() -> Vec<u8> {
 fn minimal_fixture_decodes_to_exact_raw_bytes() {
     let context = context(ThreadCount::from(1usize));
     let bytes = collect_raw(&context, MINIMAL_FIXTURE).unwrap();
-
     assert_eq!(bytes, expected_minimal_raw());
 }
 
@@ -87,11 +86,9 @@ fn shared_show_existing_outputs_do_not_consume_reference_store_bytes() {
         DecodeLimits::default().with_max_reference_store_bytes(DecodeLimitThreshold::Max(36_864)),
     );
     let mut bytes = Vec::new();
-
     context(ThreadCount::from(1usize))
         .decode_raw_bytes(SEF_FAMILIES_FIXTURE, options, &mut bytes)
         .unwrap();
-
     assert_eq!(bytes.len(), 24_576);
 }
 
@@ -99,34 +96,28 @@ fn shared_show_existing_outputs_do_not_consume_reference_store_bytes() {
 fn long_raw_decode_keeps_output_frames_out_of_reference_storage() {
     #[derive(Default)]
     struct CountingWriter(usize);
-
     impl io::Write for CountingWriter {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             self.0 += bytes.len();
             Ok(bytes.len())
         }
-
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
-
     let options = DecodeOptions::new(
         DecodeLimits::default().with_max_reference_store_bytes(DecodeLimitThreshold::Max(110_592)),
     );
     let mut output = CountingWriter::default();
-
     context(ThreadCount::from(1usize))
         .decode_raw_bytes(ORDER_HINT_WRAP_FIXTURE, options, &mut output)
         .unwrap();
-
     assert_eq!(output.0, 121 * 64 * 64 * 3);
 }
 
 #[test]
 fn advisory_ivf_metadata_and_empty_record_preserve_raw_output() {
     let mut bytes = Vec::new();
-
     context(ThreadCount::from(1usize))
         .decode_raw_bytes(
             &minimal_fixture_with_advisory_metadata_and_empty_record(),
@@ -134,7 +125,6 @@ fn advisory_ivf_metadata_and_empty_record_preserve_raw_output() {
             &mut bytes,
         )
         .unwrap();
-
     assert_eq!(bytes, expected_minimal_raw());
 }
 
@@ -144,7 +134,6 @@ fn empty_ivf_record_is_charged_to_the_record_limit() {
         DecodeLimits::default().with_max_ivf_frame_records(DecodeLimitThreshold::Max(1)),
     );
     let mut bytes = Vec::new();
-
     let error = context(ThreadCount::from(1usize))
         .decode_raw_bytes(
             &minimal_fixture_with_advisory_metadata_and_empty_record(),
@@ -152,7 +141,6 @@ fn empty_ivf_record_is_charged_to_the_record_limit() {
             &mut bytes,
         )
         .unwrap_err();
-
     assert!(bytes.is_empty());
     assert!(matches!(
         error,
@@ -165,11 +153,9 @@ fn non_av2_ivf_codec_is_a_typed_source_rejection() {
     let mut input = MINIMAL_FIXTURE.to_vec();
     input[8..12].copy_from_slice(b"VP90");
     let mut bytes = Vec::new();
-
     let error = context(ThreadCount::from(1usize))
         .decode_raw_bytes(&input, DecodeOptions::default(), &mut bytes)
         .unwrap_err();
-
     assert!(bytes.is_empty());
     let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
     assert!(matches!(
@@ -198,11 +184,9 @@ fn trailing_partial_ivf_header_preserves_complete_frame_output() {
     let mut input = MINIMAL_FIXTURE.to_vec();
     input.push(0xAA);
     let mut bytes = Vec::new();
-
     context(ThreadCount::from(1usize))
         .decode_raw_bytes(&input, DecodeOptions::default(), &mut bytes)
         .unwrap();
-
     assert_eq!(bytes, expected_minimal_raw());
 }
 
@@ -212,11 +196,9 @@ fn truncated_ivf_payload_fails_before_raw_output() {
     let declared_size = u32::from_le_bytes(input[32..36].try_into().unwrap());
     input[32..36].copy_from_slice(&(declared_size + 1).to_le_bytes());
     let mut bytes = Vec::new();
-
     let error = context(ThreadCount::from(1usize))
         .decode_raw_bytes(&input, DecodeOptions::default(), &mut bytes)
         .unwrap_err();
-
     assert!(bytes.is_empty());
     assert!(matches!(
         error,
@@ -238,17 +220,14 @@ fn truncated_palette_tile_terminal_fails_closed_before_raw_output() {
         let tile_obu = parsed.last().unwrap();
         let truncated_payload = &tile_obu.payload[..tile_obu.payload.len() - 1];
         write_annexb_obu(&mut annex_b, &tile_obu.header, truncated_payload).unwrap();
-
         let mut input = Vec::new();
         write_ivf_header(&mut input, &IvfHeader::new(*b"AV02", 16, 16, 30, 1, 1)).unwrap();
         write_ivf_frame(&mut input, 0, &annex_b.into_bytes()).unwrap();
-
         for threads in [1usize, 8] {
             let mut raw = Vec::new();
             let error = context(ThreadCount::from(threads))
                 .decode_raw_bytes(&input, DecodeOptions::default(), &mut raw)
                 .unwrap_err();
-
             assert!(raw.is_empty());
             assert!(matches!(
                 error,
@@ -269,7 +248,6 @@ fn empty_ivf_decodes_to_zero_raw_bytes_with_zero_output_limits() {
         .with_max_ivf_frame_records(DecodeLimitThreshold::Max(0))
         .with_max_frames_to_decode(DecodeLimitThreshold::Max(0))
         .with_max_output_frames(DecodeLimitThreshold::Max(0));
-
     for threads in [
         ThreadCount::from(1usize),
         ThreadCount::Auto,
@@ -286,11 +264,9 @@ fn empty_ivf_decodes_to_zero_raw_bytes_with_zero_output_limits() {
 #[test]
 fn raw_annex_b_payload_decodes_to_exact_raw_bytes() {
     let mut bytes = Vec::new();
-
     context(ThreadCount::from(1usize))
         .decode_raw_bytes(&MINIMAL_FIXTURE[44..], DecodeOptions::default(), &mut bytes)
         .unwrap();
-
     assert_eq!(bytes, expected_minimal_raw());
 }
 
@@ -308,7 +284,6 @@ fn higher_declared_temporal_layer_decodes_selected_base_layer_to_reference_outpu
             && candidate.header().embedded_layer_id.get() == 0
             && candidate.header().extended_layer_id.get() == 0
     }));
-
     let parsed = parse_bitstream_partial(TEMPORAL_LAYER_DECLARATION_FIXTURE);
     assert!(matches!(parsed, ParsedBitstream::Ivf(_)));
     let ParsedBitstream::Ivf(parsed) = parsed else {
@@ -324,7 +299,6 @@ fn higher_declared_temporal_layer_decodes_selected_base_layer_to_reference_outpu
     let sequence = parse_sequence_header(&mut reader).unwrap();
     assert_eq!(sequence.general.max_tlayer_id.get(), 1);
     assert_eq!(sequence.general.max_mlayer_id.get(), 0);
-
     let report = context
         .decode_hash_report_bytes(TEMPORAL_LAYER_DECLARATION_FIXTURE, DecodeOptions::default())
         .unwrap();
@@ -333,7 +307,6 @@ fn higher_declared_temporal_layer_decodes_selected_base_layer_to_reference_outpu
         report.frames[0].hashes[0].digest_hex,
         TEMPORAL_LAYER_DECLARATION_AVM_DIGEST
     );
-
     let mut raw = Vec::new();
     context
         .decode_raw_bytes(
@@ -355,7 +328,6 @@ fn non_base_temporal_layer_is_selected_by_default_and_filtered_under_base_only()
         .obus()
         .filter(|obu| obu.role() == DecodePlannedObuRole::UnselectedLayer)
         .collect();
-
     assert_eq!(
         base_plan.selected_layer(),
         DecodeLayerSelection::default().with_temporal_selection(TemporalLayerSelection::BASE_ONLY)
@@ -364,7 +336,6 @@ fn non_base_temporal_layer_is_selected_by_default_and_filtered_under_base_only()
     assert_eq!(base_plan.frame_candidate_count(), 1);
     assert_eq!(unselected.len(), 1);
     assert_eq!(unselected[0].header().temporal_layer_id.get(), 1);
-
     let base_report = context
         .decode_hash_report_bytes(TEMPORAL_LAYER_STREAM_FIXTURE, base_options)
         .unwrap();
@@ -373,18 +344,15 @@ fn non_base_temporal_layer_is_selected_by_default_and_filtered_under_base_only()
         base_report.frames[0].hashes[0].digest_hex,
         TEMPORAL_LAYER_STREAM_BASE_AVM_DIGEST
     );
-
     let mut base_raw = Vec::new();
     context
         .decode_raw_bytes(TEMPORAL_LAYER_STREAM_FIXTURE, base_options, &mut base_raw)
         .unwrap();
     assert_eq!(base_raw.len(), 64 * 64 + 2 * 32 * 32);
-
     let all_plan =
         DecodeContext::plan_bytes(TEMPORAL_LAYER_STREAM_FIXTURE, DecodeOptions::default()).unwrap();
     assert_eq!(all_plan.obu_count(), 5);
     assert_eq!(all_plan.frame_candidate_count(), 2);
-
     let all_report = context
         .decode_hash_report_bytes(TEMPORAL_LAYER_STREAM_FIXTURE, DecodeOptions::default())
         .unwrap();
@@ -393,7 +361,6 @@ fn non_base_temporal_layer_is_selected_by_default_and_filtered_under_base_only()
         all_report.frames[0].hashes[0].digest_hex,
         TEMPORAL_LAYER_STREAM_BASE_AVM_DIGEST
     );
-
     let mut all_raw = Vec::new();
     context
         .decode_raw_bytes(
@@ -409,9 +376,7 @@ fn non_base_temporal_layer_is_selected_by_default_and_filtered_under_base_only()
 fn higher_declared_temporal_layer_fixture_eof_fails_closed() {
     let truncated =
         &TEMPORAL_LAYER_DECLARATION_FIXTURE[..TEMPORAL_LAYER_DECLARATION_FIXTURE.len() - 1];
-
     let error = DecodeContext::plan_bytes(truncated, DecodeOptions::default()).unwrap_err();
-
     assert!(matches!(error, DecodeError::MalformedSource { .. }));
 }
 
@@ -422,11 +387,9 @@ fn zero_ivf_timebase_does_not_block_raw_output() {
         minimal_fixture_with_timebase(1, 0),
     ] {
         let mut bytes = Vec::new();
-
         context(ThreadCount::from(1usize))
             .decode_raw_bytes(&input, DecodeOptions::default(), &mut bytes)
             .unwrap();
-
         assert_eq!(bytes, expected_minimal_raw());
     }
 }
@@ -434,11 +397,9 @@ fn zero_ivf_timebase_does_not_block_raw_output() {
 #[test]
 fn monochrome_fixture_decodes_to_luma_only_raw_bytes() {
     let mut bytes = Vec::new();
-
     context(ThreadCount::from(1usize))
         .decode_raw_bytes(MONO_FIXTURE, DecodeOptions::default(), &mut bytes)
         .unwrap();
-
     assert_eq!(bytes.len(), MONO_LUMA_BYTES);
     assert_eq!(&bytes[..12], &[0x4c; 12]);
     assert_eq!(&bytes[12..22], &[0x92; 10]);
@@ -467,7 +428,6 @@ fn raw_output_is_deterministic_across_thread_policies() {
         bytes
     };
     let expected = expected_minimal_raw();
-
     assert_eq!(decode(ThreadCount::from(1usize)), expected);
     assert_eq!(decode(ThreadCount::Auto), expected);
     assert_eq!(decode(ThreadCount::from(2usize)), expected);
@@ -476,21 +436,17 @@ fn raw_output_is_deterministic_across_thread_policies() {
 #[test]
 fn caller_writer_io_error_maps_to_raw_output_diagnostic() {
     struct FailingWriter;
-
     impl io::Write for FailingWriter {
         fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
             Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed writer"))
         }
-
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
-
     let error = context(ThreadCount::from(1usize))
         .decode_raw_bytes(MINIMAL_FIXTURE, DecodeOptions::default(), FailingWriter)
         .unwrap_err();
-
     assert!(matches!(
         error,
         DecodeError::Output {
@@ -498,7 +454,6 @@ fn caller_writer_io_error_maps_to_raw_output_diagnostic() {
         } if source.operation() == DecodeOutputOperation::WriteRawStream
             && source.source_kind() == "io"
     ));
-
     let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
     assert_eq!(report.diagnostic.rule_id, OUTPUT_ERROR_RULE_ID);
     assert_eq!(report.diagnostic.spec_section, None);

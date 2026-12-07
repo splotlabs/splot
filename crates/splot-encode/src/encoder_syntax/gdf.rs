@@ -155,11 +155,10 @@ impl GdfFlags<'_> {
             None => None,
         };
         let reference = gdf.zip(core.inter.as_ref()).map(|(gdf, inter)| {
-            let view = gdf.refs.header_view();
             GdfReferenceContext::from_reference_list(
                 core.display_order_hint().unwrap_or(0),
                 inter.ref_frame_idx.as_slice(),
-                view.ref_order_hint.unwrap_or(&[]),
+                gdf.refs.header_view(),
             )
         });
         Ok((grid, reference))

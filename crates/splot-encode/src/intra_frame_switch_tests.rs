@@ -216,8 +216,13 @@ fn planned_stream(
                     let core = coded.reference.as_ref().unwrap().0.clone();
                     coder.commit(&mut coded).unwrap();
                     let view = coder.references.header_view();
-                    let valid = view.ref_valid.unwrap().to_vec();
-                    frames.push((plan, core, valid, view.ref_order_hint.unwrap().to_vec()));
+                    let valid: Vec<bool> = (0..view.active_len())
+                        .map(|i| view.valid_facts(i).is_some())
+                        .collect();
+                    let hints: Vec<u32> = (0..view.active_len())
+                        .map(|i| view.slot_facts_or_default(i).map_or(0, |f| f.order_hint))
+                        .collect();
+                    frames.push((plan, core, valid, hints));
                     recons.insert(plan.display_index, recon_bytes(&coded, config.bit_depth));
                     units.push(coded.temporal_unit);
                 }

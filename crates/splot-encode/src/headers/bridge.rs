@@ -12,10 +12,8 @@ use crate::headers::inter_stream::{
 use crate::headers::stream::{FrameFilmGrain, write_film_grain_config};
 use splot_core::headers::frame::inter::ref_dims;
 use splot_core::headers::frame::size::ceil_log2;
-use splot_core::headers::frame::{
-    CoreSeqView, FrameHeaderParseStatus, FrameReferenceStateView, FrameSize,
-};
-use splot_core::headers::sequence::MAX_REF_FRAMES;
+use splot_core::headers::frame::{FrameHeaderParseStatus, FrameSize, ReferenceHeaderState};
+use splot_core::headers::sequence::{MAX_REF_FRAMES, SequenceHeader};
 use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
 use splot_core::write::{BitWriter, WriteError};
 
@@ -80,57 +78,61 @@ impl BridgeFrameParams {
 #[cold]
 #[inline(never)]
 pub fn build_bridge_frame_header(
-    seq: &CoreSeqView,
-    refs: &FrameReferenceStateView<'_>,
+    seq: &SequenceHeader,
+    refs: &ReferenceHeaderState,
     params: &BridgeFrameParams,
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
-    if seq.single_picture_header_flag {
+    if !seq.is_core_ready() {
+        return Err(EncoderHeaderError::Incomplete);
+    }
+    let inter = seq.inter.as_ref().ok_or(EncoderHeaderError::Incomplete)?;
+    let num_ref_frames = u32::from(inter.num_ref_frames);
+    if seq.general.single_picture_header_flag {
         return Err(EncoderHeaderError::SinglePictureView);
     }
     if params.layers.xlayer.get() > 30 {
         return Err(unsupported("extended layer id outside 0..=30"));
     }
-    if params.layers.mlayer.get() > seq.max_mlayer_id {
+    if params.layers.mlayer.get() > seq.general.max_mlayer_id.get() {
         return Err(unsupported("embedded layer id exceeds max_mlayer_id"));
     }
-    if params.layers.tlayer.get() > seq.max_tlayer_id {
+    if params.layers.tlayer.get() > seq.general.max_tlayer_id.get() {
         return Err(unsupported("temporal layer id exceeds max_tlayer_id"));
     }
-    if seq.num_ref_frames == 0 || seq.num_ref_frames > MAX_REF_FRAMES as u32 {
+    if num_ref_frames == 0 || num_ref_frames > MAX_REF_FRAMES as u32 {
         return Err(unsupported("num_ref_frames outside 1..=MAX_REF_FRAMES"));
     }
-    if params.ref_idx >= seq.num_ref_frames {
+    if params.ref_idx >= num_ref_frames {
         return Err(unsupported("bridge_frame_ref_idx out of range"));
     }
-    let Some((ref_w, ref_h)) = ref_dims(refs, params.ref_idx) else {
+    let Some((ref_w, ref_h)) = ref_dims(Some(refs), params.ref_idx) else {
         return Err(unsupported("invalid bridge reference slot"));
     };
     let ref_slot = params.ref_idx as usize;
-    if let Some(&ref_mlayer) = refs.ref_mlayer_id.and_then(|layers| layers.get(ref_slot))
-        && !seq
-            .mlayer_dependency_map
-            .depends_on(params.layers.mlayer, EmbeddedLayerId::from_bits(ref_mlayer))
-    {
-        return Err(unsupported(
-            "bridge reference slot violates mlayer_dependency_map",
-        ));
-    }
-    if let Some(&ref_tlayer) = refs.ref_tlayer_id.and_then(|layers| layers.get(ref_slot))
-        && !seq.tlayer_dependency_map.depends_on(
+    if let Some(facts) = refs.valid_facts(ref_slot) {
+        if !seq.general.mlayer_dependency_map.depends_on(
+            params.layers.mlayer,
+            EmbeddedLayerId::from_bits(facts.mlayer_id),
+        ) {
+            return Err(unsupported(
+                "bridge reference slot violates mlayer_dependency_map",
+            ));
+        }
+        if !seq.general.tlayer_dependency_map.depends_on(
             params.layers.mlayer,
             params.layers.tlayer,
-            TemporalLayerId::from_bits(ref_tlayer),
-        )
-    {
-        return Err(unsupported(
-            "bridge reference slot violates tlayer_dependency_map",
-        ));
+            TemporalLayerId::from_bits(facts.tlayer_id),
+        ) {
+            return Err(unsupported(
+                "bridge reference slot violates tlayer_dependency_map",
+            ));
+        }
     }
     let size = params.frame_size;
     if size.width == 0
         || size.height == 0
-        || size.width > seq.max_frame_width
-        || size.height > seq.max_frame_height
+        || size.width > seq.general.max_frame_width.get()
+        || size.height > seq.general.max_frame_height.get()
     {
         return Err(unsupported("bridge frame size outside sequence maximum"));
     }
@@ -146,7 +148,7 @@ pub fn build_bridge_frame_header(
     }
     let expected_refresh = match params.overwrite_refresh_flags {
         Some(flags) => {
-            if flags == 0 || u64::from(flags) >> seq.num_ref_frames != 0 {
+            if flags == 0 || u64::from(flags) >> num_ref_frames != 0 {
                 return Err(unsupported("bridge refresh_frame_flags"));
             }
             flags
@@ -155,14 +157,20 @@ pub fn build_bridge_frame_header(
     };
 
     let mut w = BitWriter::new();
-    w.write_uvlc(u32::from(seq.seq_header_id.get()))?; // seq_header_id_in_frame_header
-    w.write_bits(params.ref_idx, ceil_log2(seq.num_ref_frames))?; // bridge_frame_ref_idx
-    w.write_flag(params.overwrite_refresh_flags.is_some())?; // bridge_frame_overwrite_flag
+    w.write_uvlc(u32::from(seq.general.seq_header_id.get()))?;
+    w.write_bits(params.ref_idx, ceil_log2(num_ref_frames))?;
+    w.write_flag(params.overwrite_refresh_flags.is_some())?;
     if let Some(flags) = params.overwrite_refresh_flags {
         write_refresh_frame_flags(&mut w, seq, flags)?;
     }
-    w.write_bits(size.width - 1, seq.frame_width_bits)?; // bridge_frame_width_minus_1
-    w.write_bits(size.height - 1, seq.frame_height_bits)?; // bridge_frame_height_minus_1
+    w.write_bits(
+        size.width - 1,
+        u32::from(seq.general.frame_width_bits.get()),
+    )?;
+    w.write_bits(
+        size.height - 1,
+        u32::from(seq.general.frame_height_bits.get()),
+    )?;
     write_film_grain_config(&mut w, seq, false, params.film_grain)?;
 
     let bit_len = w.bit_len();

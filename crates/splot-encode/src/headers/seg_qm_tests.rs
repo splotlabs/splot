@@ -7,10 +7,12 @@
 
 use super::*;
 use crate::headers::{InterFrameParams, SwitchFrameParams, build_inter_frame_header};
-use splot_core::headers::frame::{FrameHeaderParseInput, parse_frame_header_core};
+use splot_core::headers::frame::{
+    FrameHeaderParseInput, FrameType, ReferenceHeaderState, parse_frame_header_core,
+};
 use splot_core::headers::sequence::ChromaFormatIdc;
 
-fn base_stream(ext_seg: bool, chroma: ChromaFormatIdc) -> (SequenceHeader, CoreSeqView) {
+fn base_stream(ext_seg: bool, chroma: ChromaFormatIdc) -> (SequenceHeader, SequenceHeader) {
     let params = EncoderStreamParams {
         width: 136,
         height: 72,
@@ -23,7 +25,7 @@ fn base_stream(ext_seg: bool, chroma: ChromaFormatIdc) -> (SequenceHeader, CoreS
         },
     };
     let seq = build_encoder_sequence_header(&params).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     (seq, view)
 }
 
@@ -58,17 +60,29 @@ impl RefSlots {
         }
     }
 
-    fn view(&self) -> FrameReferenceStateView<'_> {
-        FrameReferenceStateView::from_slots_with_base_q_idx(
-            &self.valid,
-            &self.hints,
-            &self.widths,
-            &self.heights,
-            &self.base_q,
-        )
-        .with_single_layer_order_hint_state(&self.hints, &self.hidden, &self.shown)
-        .with_primary_reference_state(&self.counters, &self.is_inter)
-        .with_long_term_id_state(&self.long_term)
+    fn view(&self) -> ReferenceHeaderState {
+        let mut state = ReferenceHeaderState::empty(8);
+        for i in 0..8 {
+            state.counters[i] = self.counters[i];
+            if self.valid[i] {
+                let mut facts = splot_core::headers::frame::RefSlotFacts::minimal(
+                    self.widths[i],
+                    self.heights[i],
+                    self.hints[i],
+                );
+                facts.base_q_idx = self.base_q[i];
+                facts.implicit_output_frame = self.hidden[i];
+                facts.immediate_output_frame = self.shown[i];
+                facts.frame_type = if self.is_inter[i] {
+                    FrameType::Inter
+                } else {
+                    FrameType::Key
+                };
+                facts.long_term_id = self.long_term[i];
+                state.slots[i] = splot_core::headers::frame::RefSlotState::Valid(facts);
+            }
+        }
+        state
     }
 }
 
@@ -83,7 +97,7 @@ fn header_bytes(bits: &splot_core::headers::tile_group::RecordedFrameHeaderBits)
 fn reparse_inter(
     encoded: &crate::headers::EncodedFrameHeader,
     seq: &SequenceHeader,
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
 ) -> FrameHeaderCore {
     let bytes = header_bytes(&encoded.bits);
     let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
@@ -96,7 +110,7 @@ fn reparse_inter(
             first_picture_in_tu: true,
             active_sequence: Some(seq),
             mfh_record: None,
-            reference_state: *refs,
+            reference_state: Some(refs),
         },
     )
     .unwrap()
@@ -220,7 +234,7 @@ fn ext_seg_16_segments_and_per_segment_qm_round_trip_key_and_inter() {
                     first_picture_in_tu: true,
                     active_sequence: Some(&seq),
                     mfh_record: None,
-                    reference_state: ref_state,
+                    reference_state: Some(&ref_state),
                 },
             );
             assert!(
@@ -308,7 +322,7 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
         },
     })
     .unwrap();
-    let ras_view = CoreSeqView::from_sequence(&ras_seq).unwrap();
+    let ras_view = ras_seq.clone();
     let mut ras_slots = RefSlots::after_key();
     ras_slots.widths = [128; 8];
     ras_slots.heights = [128; 8];
@@ -318,7 +332,7 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
         base_q_idx: 100,
         order_hint: 1,
         primary_slot: None,
-        refresh_frame_flags: ((1 << ras_view.num_ref_frames) - 1) & !1,
+        refresh_frame_flags: ((1 << ras_view.inter.unwrap().num_ref_frames) - 1) & !1,
         show_frame: true,
         switch: Some(SwitchFrameParams::Ras { long_term_id: 3 }),
         tx: KeyFrameTxParams {
@@ -601,11 +615,11 @@ fn encode_quantizer_matrix_obu_round_trips_compact_3plane_and_monochrome() {
     use crate::headers::{ObuLayerScope, encode_quantizer_matrix_obu};
     use splot_core::annexb::parse_annex_b_obus_partial;
     use splot_core::bitio::BitReader;
-    use splot_core::headers::quantizer_matrix::{
-        parse_quantizer_matrix, parse_quantizer_matrix_observed,
-    };
+    use splot_core::headers::quantizer_matrix::parse_quantizer_matrix;
     use splot_core::headers::sequence::ChromaFormatIdc;
-    use splot_core::obu::finish_obu_payload;
+    use splot_core::obu::{
+        ParsedObu, PayloadStatus, dispatch_obu_payload_observed, finish_obu_payload,
+    };
     use splot_core::span::ByteOffset;
     use splot_core::syntax::{SyntaxLimits, SyntaxRecorder, SyntaxValue};
     use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
@@ -625,10 +639,13 @@ fn encode_quantizer_matrix_obu_round_trips_compact_3plane_and_monochrome() {
     assert_eq!(env.header.temporal_layer_id, TemporalLayerId::BASE);
 
     let mut recorder = SyntaxRecorder::new(SyntaxLimits::new(1024, 16));
-    let mut reader = BitReader::new(env.payload, ByteOffset::new(0));
-    let decoded = parse_quantizer_matrix_observed(&mut reader, &mut recorder).unwrap();
-    finish_obu_payload(&mut reader, env.payload, false).unwrap();
-    assert_eq!(decoded, model);
+    let PayloadStatus::Parsed(ParsedObu::QuantizationMatrix(decoded)) =
+        dispatch_obu_payload_observed(env.header, env.payload, ByteOffset::new(0), &mut recorder)
+            .unwrap()
+    else {
+        panic!("expected parsed QM");
+    };
+    assert_eq!(*decoded, model);
     let trace = recorder.finish();
     let count_true = |name: &str| {
         trace

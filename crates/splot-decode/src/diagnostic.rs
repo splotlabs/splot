@@ -2,10 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Library-owned diagnostic adaptation for decode planner results.
-//!
-//! Feature tracking: `CLI-DECODE`, `DECODE-BYTE-STREAM-PLANNER`,
-//! `DECODE-STREAM-STATE-PLANNER`, `DECODE-GENERAL-INTRA-BLOCK-MODES`,
-//! `DOC-DECODE-LIMITS-CONTRACT`.
 
 use crate::{
     DecodeDiagnostic, DecodeError, DecodeLimitError, DecodeLimitName, DecodeOutputError,
@@ -33,9 +29,7 @@ pub struct DecodeDiagnosticReport {
 }
 
 impl DecodeDiagnosticReport {
-    /// Converts a decode error into a user-facing diagnostic report when the
-    /// error represents input/planner state rather than an operational runtime
-    /// failure.
+    /// Converts a decode error into a user-facing diagnostic report when the error represents input/planner state rather than an operational runtime failure.
     #[must_use]
     pub fn from_decode_error(error: &DecodeError) -> Option<Self> {
         match error {
@@ -150,8 +144,6 @@ impl DecodeDiagnosticReport {
     }
 }
 
-/// Builds an error-severity [`DecodeDiagnostic`] from its rule id, optional AV2
-/// spec section, and message — the shape shared by every diagnostic constructor.
 fn error_diagnostic(
     rule_id: &'static str,
     spec_section: Option<&'static str>,

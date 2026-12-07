@@ -201,9 +201,9 @@ impl EncoderReferences {
             .map_err(|_| EncoderSyntaxError::Unsupported("bru_ref slot"))?;
         let reference_order_hint = self
             .state
-            .ref_order_hint
-            .get(ref_slot_index)
-            .copied()
+            .header_state
+            .slot_facts_or_default(ref_slot_index)
+            .map(|f| f.order_hint)
             .ok_or(EncoderSyntaxError::Unsupported("bru_ref order hint"))?;
         let current_order_hint = core
             .display_order_hint()
@@ -234,11 +234,7 @@ impl EncoderReferences {
                 partition.seq_sb_size(),
                 frame_is_intra,
             );
-            let ref_hints = reference_order_hints(
-                &inter.ref_frame_idx,
-                &self.state.ref_valid,
-                &self.state.ref_order_hint,
-            );
+            let ref_hints = reference_order_hints(&inter.ref_frame_idx, &self.state.header_state);
             let field = splot_decode::codec_shared::prediction::inter::bridge::motion_field(
                 frame_size,
                 sb_h4,

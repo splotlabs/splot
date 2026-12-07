@@ -22,9 +22,7 @@ pub const ENTROPY_SCHEMA_VERSION: u16 = 1;
 pub enum BlockEntropyScope {
     /// Arithmetic reads during one coding block's parse. Excludes its parent partition.
     Block(BlockEvidenceId),
-    /// Arithmetic reads during one transform's coefficient parse, from `all_zero`
-    /// through the last coefficient read. Excludes transform partition syntax.
-    /// Shared cross-chroma reads in this interval have no single transform owner.
+    /// Arithmetic reads during one transform's coefficient parse, from `all_zero` through the last coefficient read. Excludes transform partition syntax. Shared cross-chroma reads in this interval have no single transform owner.
     Transform(BlockTransformId),
 }
 
@@ -45,19 +43,15 @@ pub struct BlockEntropyEvidence {
     pub scope: BlockEntropyScope,
     /// The exact byte count of the enclosing tile payload.
     pub tile_payload_bytes: u64,
-    /// Captured reads in decode order, from the requested start ordinal.
-    /// Pair the ordinal with the scope and frame.
+    /// Captured reads in decode order, from the requested start ordinal. Pair the ordinal with the scope and frame.
     pub symbols: Vec<EntropySymbol>,
-    /// The exclusive end ordinal of the observed parse. It does not depend on
-    /// the start ordinal or the recording limit.
-    /// A decode error can stop the parse before it reaches the end of the scope.
+    /// The exclusive end ordinal of the observed parse. It does not depend on the start ordinal or the recording limit. A decode error can stop the parse before it reaches the end of the scope.
     pub end_ordinal: u64,
     stopped: Option<EntropyCaptureStop>,
 }
 
 impl BlockEntropyEvidence {
-    /// Returns the transform that owns the read at the zero-based index in `symbols`.
-    /// Shared or block-only reads have no transform owner.
+    /// Returns the transform that owns the read at the zero-based index in `symbols`. Shared or block-only reads have no transform owner.
     #[must_use]
     pub fn transform_for(&self, symbol_index: usize) -> Option<BlockTransformId> {
         let [plane, x, y, size] = self.symbols.get(symbol_index)?.scope_tag()?;
@@ -72,7 +66,6 @@ impl BlockEntropyEvidence {
         let coded = PlaneRect::new(x as usize, y as usize, width, height).ok()?;
         Some(BlockTransformId::new(self.scope.block(), plane, coded))
     }
-
     pub(super) fn status(&self) -> Option<BlockEvidenceStatus> {
         match self.stopped? {
             EntropyCaptureStop::Limit => Some(BlockEvidenceStatus::Truncated),
@@ -103,7 +96,6 @@ impl BlockEvidenceTile<'_> {
         .with_start(state.request.entropy_start);
         Some((scope, observer))
     }
-
     pub(crate) fn finish_entropy(
         self,
         scope: BlockEntropyScope,

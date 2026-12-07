@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Source-backed resource-limit API for decode planning and runtime.
-//!
-//! Feature tracking: `DECODE-LIMITS-RUNTIME-API`.
 
 use core::{fmt, num::NonZeroU64};
 
@@ -15,23 +13,65 @@ use crate::{
 
 const MAX_HOST_ALLOCATION_LEN: u64 = isize::MAX as u64;
 
-macro_rules! decode_limit_accessors {
-    ($(
-        $get:ident, $with:ident, $name:ident, $get_doc:literal, $with_doc:literal;
-    )*) => {
+macro_rules! decode_option_accessors {
+    ($($field:ident, $with:ident, $ty:ty, $get_doc:literal, $with_doc:literal;)*) => {
         $(
             #[doc = $get_doc]
             #[must_use]
-            pub const fn $get(self) -> DecodeLimitThreshold {
-                self.threshold(DecodeLimitName::$name)
-            }
+            pub const fn $field(self) -> $ty { self.$field }
 
             #[doc = $with_doc]
             #[must_use]
-            pub const fn $with(self, threshold: DecodeLimitThreshold) -> Self {
-                self.with_limit(DecodeLimitName::$name, threshold)
+            pub const fn $with(mut self, value: $ty) -> Self {
+                self.$field = value;
+                self
             }
         )*
+    };
+}
+
+macro_rules! decode_limit_table {
+    ($(
+        $variant:ident => $get:ident, $with:ident, $str:literal, $unit:ident, $vdoc:literal, $gdoc:literal, $wdoc:literal;
+    )*) => {
+        /// Stable typed name for a configured decode resource limit.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        #[non_exhaustive]
+        #[repr(u8)]
+        pub enum DecodeLimitName {
+            $(#[doc = $vdoc] $variant,)*
+        }
+        impl DecodeLimitName {
+            /// Stable list of every decode resource limit name.
+            pub const ALL: [Self; 15] = [$(Self::$variant),*];
+
+            /// Returns the stable snake_case name used in policy surfaces.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $str),* }
+            }
+
+            /// Returns the unit for measured values compared against this limit.
+            #[must_use]
+            pub const fn unit(self) -> DecodeLimitUnit {
+                match self { $(Self::$variant => DecodeLimitUnit::$unit),* }
+            }
+        }
+        impl DecodeLimits {
+            $(
+                #[doc = $gdoc]
+                #[must_use]
+                pub const fn $get(self) -> DecodeLimitThreshold {
+                    self.threshold(DecodeLimitName::$variant)
+                }
+
+                #[doc = $wdoc]
+                #[must_use]
+                pub const fn $with(self, threshold: DecodeLimitThreshold) -> Self {
+                    self.with_limit(DecodeLimitName::$variant, threshold)
+                }
+            )*
+        }
     };
 }
 
@@ -50,16 +90,7 @@ pub struct DecodeOptions {
 
 impl DecodeOptions {
     /// Default decoder options with unbounded resource limits.
-    pub const DEFAULT: Self = Self {
-        limits: DecodeLimits::DEFAULT,
-        output_frame_limit: None,
-        y4m_frame_rate_override: None,
-        skip_film_grain: false,
-        temporal_layer_selection: TemporalLayerSelection::All,
-        embedded_layer_selection: EmbeddedLayerSelection::All,
-        extended_layer_selection: ExtendedLayerSelection::All,
-        operating_point_selection: OperatingPointSelection::None,
-    };
+    pub const DEFAULT: Self = Self::new(DecodeLimits::DEFAULT);
 
     /// Creates decoder options from caller-provided resource limits.
     #[must_use]
@@ -81,113 +112,15 @@ impl DecodeOptions {
     pub const fn limits(self) -> DecodeLimits {
         self.limits
     }
-
-    /// Returns the optional caller-requested output-frame limit.
-    #[must_use]
-    pub const fn output_frame_limit(self) -> Option<NonZeroU64> {
-        self.output_frame_limit
+    decode_option_accessors! {
+        output_frame_limit, with_output_frame_limit, Option<NonZeroU64>, "Returns the optional caller-requested output-frame limit.", "Returns a copy with an optional caller-requested output-frame limit.";
+        y4m_frame_rate_override, with_y4m_frame_rate_override, Option<Y4mFrameRate>, "Returns the optional caller-provided Y4M frame-rate override.", "Returns a copy with an optional caller-provided Y4M frame-rate override.";
+        skip_film_grain, with_skip_film_grain, bool, "Returns whether output leaves out film grain synthesis.", "Returns a copy that outputs frames with (`false`, the default) or without (`true`) the film grain of AV2 § 7.21.7.";
+        temporal_layer_selection, with_temporal_layer_selection, TemporalLayerSelection, "Returns the caller-requested temporal-layer selection policy.", "Returns a copy with the requested temporal-layer selection policy.";
+        embedded_layer_selection, with_embedded_layer_selection, EmbeddedLayerSelection, "Returns the caller-requested embedded-layer selection policy.", "Returns a copy with the requested embedded-layer selection policy.";
+        extended_layer_selection, with_extended_layer_selection, ExtendedLayerSelection, "Returns the caller-requested extended-layer selection policy.", "Returns a copy with the requested extended-layer selection policy.";
+        operating_point_selection, with_operating_point_selection, OperatingPointSelection, "Returns the caller-requested operating-point selection policy.", "Returns a copy with the requested operating-point selection policy.";
     }
-
-    /// Returns a copy with an optional caller-requested output-frame limit.
-    #[must_use]
-    pub const fn with_output_frame_limit(mut self, limit: Option<NonZeroU64>) -> Self {
-        self.output_frame_limit = limit;
-        self
-    }
-
-    /// Returns the optional caller-provided Y4M frame-rate override.
-    #[must_use]
-    pub const fn y4m_frame_rate_override(self) -> Option<Y4mFrameRate> {
-        self.y4m_frame_rate_override
-    }
-
-    /// Returns a copy with an optional caller-provided Y4M frame-rate override.
-    #[must_use]
-    pub const fn with_y4m_frame_rate_override(mut self, frame_rate: Option<Y4mFrameRate>) -> Self {
-        self.y4m_frame_rate_override = frame_rate;
-        self
-    }
-
-    /// Returns whether output leaves out film grain synthesis.
-    #[must_use]
-    pub const fn skip_film_grain(self) -> bool {
-        self.skip_film_grain
-    }
-
-    /// Returns a copy that outputs frames with (`false`, the default) or
-    /// without (`true`) the film grain of AV2 § 7.21.7. Without it, the
-    /// output is the intermediate frame of § 7.21.2, which hash reports
-    /// always use.
-    #[must_use]
-    pub const fn with_skip_film_grain(mut self, skip: bool) -> Self {
-        self.skip_film_grain = skip;
-        self
-    }
-
-    /// Returns the caller-requested temporal-layer selection policy.
-    #[must_use]
-    pub const fn temporal_layer_selection(self) -> TemporalLayerSelection {
-        self.temporal_layer_selection
-    }
-
-    /// Returns a copy with the requested temporal-layer selection policy.
-    #[must_use]
-    pub const fn with_temporal_layer_selection(
-        mut self,
-        selection: TemporalLayerSelection,
-    ) -> Self {
-        self.temporal_layer_selection = selection;
-        self
-    }
-
-    /// Returns the caller-requested embedded-layer selection policy.
-    #[must_use]
-    pub const fn embedded_layer_selection(self) -> EmbeddedLayerSelection {
-        self.embedded_layer_selection
-    }
-
-    /// Returns a copy with the requested embedded-layer selection policy.
-    #[must_use]
-    pub const fn with_embedded_layer_selection(
-        mut self,
-        selection: EmbeddedLayerSelection,
-    ) -> Self {
-        self.embedded_layer_selection = selection;
-        self
-    }
-
-    /// Returns the caller-requested extended-layer selection policy.
-    #[must_use]
-    pub const fn extended_layer_selection(self) -> ExtendedLayerSelection {
-        self.extended_layer_selection
-    }
-
-    /// Returns a copy with the requested extended-layer selection policy.
-    #[must_use]
-    pub const fn with_extended_layer_selection(
-        mut self,
-        selection: ExtendedLayerSelection,
-    ) -> Self {
-        self.extended_layer_selection = selection;
-        self
-    }
-
-    /// Returns the caller-requested operating-point selection policy.
-    #[must_use]
-    pub const fn operating_point_selection(self) -> OperatingPointSelection {
-        self.operating_point_selection
-    }
-
-    /// Returns a copy with the requested operating-point selection policy.
-    #[must_use]
-    pub const fn with_operating_point_selection(
-        mut self,
-        selection: OperatingPointSelection,
-    ) -> Self {
-        self.operating_point_selection = selection;
-        self
-    }
-
     pub(crate) fn validate_selections(self) -> crate::Result<()> {
         self.temporal_layer_selection.validate()?;
         self.embedded_layer_selection.validate()?;
@@ -207,24 +140,9 @@ impl Default for DecodeOptions {
 }
 
 /// Caller-provided resource limits for decode planning and runtime.
-#[expect(clippy::struct_field_names)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DecodeLimits {
-    max_input_bytes: DecodeLimitThreshold,
-    max_obus: DecodeLimitThreshold,
-    max_ivf_frame_records: DecodeLimitThreshold,
-    max_frames_to_decode: DecodeLimitThreshold,
-    max_output_frames: DecodeLimitThreshold,
-    max_frame_width: DecodeLimitThreshold,
-    max_frame_height: DecodeLimitThreshold,
-    max_luma_samples_per_frame: DecodeLimitThreshold,
-    max_decoded_frame_bytes: DecodeLimitThreshold,
-    max_reference_slots: DecodeLimitThreshold,
-    max_reference_store_bytes: DecodeLimitThreshold,
-    max_tile_count: DecodeLimitThreshold,
-    max_tile_partition_steps: DecodeLimitThreshold,
-    max_tile_payload_bytes: DecodeLimitThreshold,
-    max_loop_restoration_source_reads: DecodeLimitThreshold,
+    thresholds: [DecodeLimitThreshold; 15],
 }
 
 impl DecodeLimits {
@@ -245,46 +163,14 @@ impl DecodeLimits {
 
     const fn all(threshold: DecodeLimitThreshold) -> Self {
         Self {
-            max_input_bytes: threshold,
-            max_obus: threshold,
-            max_ivf_frame_records: threshold,
-            max_frames_to_decode: threshold,
-            max_output_frames: threshold,
-            max_frame_width: threshold,
-            max_frame_height: threshold,
-            max_luma_samples_per_frame: threshold,
-            max_decoded_frame_bytes: threshold,
-            max_reference_slots: threshold,
-            max_reference_store_bytes: threshold,
-            max_tile_count: threshold,
-            max_tile_partition_steps: threshold,
-            max_tile_payload_bytes: threshold,
-            max_loop_restoration_source_reads: threshold,
+            thresholds: [threshold; 15],
         }
     }
 
     /// Returns the configured threshold for a typed limit name.
     #[must_use]
     pub const fn threshold(self, name: DecodeLimitName) -> DecodeLimitThreshold {
-        match name {
-            DecodeLimitName::MaxInputBytes => self.max_input_bytes,
-            DecodeLimitName::MaxObus => self.max_obus,
-            DecodeLimitName::MaxIvfFrameRecords => self.max_ivf_frame_records,
-            DecodeLimitName::MaxFramesToDecode => self.max_frames_to_decode,
-            DecodeLimitName::MaxOutputFrames => self.max_output_frames,
-            DecodeLimitName::MaxFrameWidth => self.max_frame_width,
-            DecodeLimitName::MaxFrameHeight => self.max_frame_height,
-            DecodeLimitName::MaxLumaSamplesPerFrame => self.max_luma_samples_per_frame,
-            DecodeLimitName::MaxDecodedFrameBytes => self.max_decoded_frame_bytes,
-            DecodeLimitName::MaxReferenceSlots => self.max_reference_slots,
-            DecodeLimitName::MaxReferenceStoreBytes => self.max_reference_store_bytes,
-            DecodeLimitName::MaxTileCount => self.max_tile_count,
-            DecodeLimitName::MaxTilePartitionSteps => self.max_tile_partition_steps,
-            DecodeLimitName::MaxTilePayloadBytes => self.max_tile_payload_bytes,
-            DecodeLimitName::MaxLoopRestorationSourceReads => {
-                self.max_loop_restoration_source_reads
-            }
-        }
+        self.thresholds[name as usize]
     }
 
     /// Returns a copy with one typed limit threshold replaced.
@@ -294,31 +180,7 @@ impl DecodeLimits {
         name: DecodeLimitName,
         threshold: DecodeLimitThreshold,
     ) -> Self {
-        match name {
-            DecodeLimitName::MaxInputBytes => self.max_input_bytes = threshold,
-            DecodeLimitName::MaxObus => self.max_obus = threshold,
-            DecodeLimitName::MaxIvfFrameRecords => self.max_ivf_frame_records = threshold,
-            DecodeLimitName::MaxFramesToDecode => self.max_frames_to_decode = threshold,
-            DecodeLimitName::MaxOutputFrames => self.max_output_frames = threshold,
-            DecodeLimitName::MaxFrameWidth => self.max_frame_width = threshold,
-            DecodeLimitName::MaxFrameHeight => self.max_frame_height = threshold,
-            DecodeLimitName::MaxLumaSamplesPerFrame => {
-                self.max_luma_samples_per_frame = threshold;
-            }
-            DecodeLimitName::MaxDecodedFrameBytes => self.max_decoded_frame_bytes = threshold,
-            DecodeLimitName::MaxReferenceSlots => self.max_reference_slots = threshold,
-            DecodeLimitName::MaxReferenceStoreBytes => {
-                self.max_reference_store_bytes = threshold;
-            }
-            DecodeLimitName::MaxTileCount => self.max_tile_count = threshold,
-            DecodeLimitName::MaxTilePartitionSteps => {
-                self.max_tile_partition_steps = threshold;
-            }
-            DecodeLimitName::MaxTilePayloadBytes => self.max_tile_payload_bytes = threshold,
-            DecodeLimitName::MaxLoopRestorationSourceReads => {
-                self.max_loop_restoration_source_reads = threshold;
-            }
-        }
+        self.thresholds[name as usize] = threshold;
         self
     }
 
@@ -331,9 +193,7 @@ impl DecodeLimits {
     /// Checks an actual value and returns a local error when the limit fails.
     ///
     /// # Errors
-    ///
-    /// Returns [`DecodeLimitError::LimitExceeded`] when `actual` exceeds the
-    /// configured threshold for `name`.
+    /// Returns [`DecodeLimitError::LimitExceeded`] when `actual` exceeds the configured threshold for `name`.
     pub fn ensure(self, name: DecodeLimitName, actual: u64) -> DecodeLimitResult<DecodeLimitCheck> {
         let check = self.check(name, actual);
         if check.is_allowed() {
@@ -346,10 +206,7 @@ impl DecodeLimits {
     /// Computes checked multiplication, then compares the product against a typed limit.
     ///
     /// # Errors
-    ///
-    /// Returns [`DecodeLimitError::ArithmeticOverflow`] when `left * right`
-    /// overflows `u64`, or [`DecodeLimitError::LimitExceeded`] when the product
-    /// exceeds the configured threshold for `name`.
+    /// Returns [`DecodeLimitError::ArithmeticOverflow`] when `left * right` overflows `u64`, or [`DecodeLimitError::LimitExceeded`] when the product exceeds the configured threshold for `name`.
     pub fn ensure_mul(
         self,
         name: DecodeLimitName,
@@ -370,11 +227,7 @@ impl DecodeLimits {
     /// Checks a limit and converts the accepted value to a host allocation length.
     ///
     /// # Errors
-    ///
-    /// Returns [`DecodeLimitError::LimitExceeded`] when `actual` exceeds the
-    /// configured threshold for `name`, or
-    /// [`DecodeLimitError::HostAllocationTooLarge`] when the accepted value
-    /// exceeds `MAX_HOST_ALLOCATION_LEN` or does not fit in `usize`.
+    /// Returns [`DecodeLimitError::LimitExceeded`] when `actual` exceeds the configured threshold for `name`, or [`DecodeLimitError::HostAllocationTooLarge`] when the accepted value exceeds `MAX_HOST_ALLOCATION_LEN` or does not fit in `usize`.
     pub fn ensure_allocation_len(
         self,
         name: DecodeLimitName,
@@ -387,24 +240,6 @@ impl DecodeLimits {
         usize::try_from(actual)
             .map_err(|_| DecodeLimitError::HostAllocationTooLarge { name, actual })
     }
-
-    decode_limit_accessors! {
-        max_input_bytes, with_max_input_bytes, MaxInputBytes, "Returns the maximum input byte threshold.", "Returns a copy with the maximum input byte threshold replaced.";
-        max_obus, with_max_obus, MaxObus, "Returns the maximum OBU count threshold.", "Returns a copy with the maximum OBU count threshold replaced.";
-        max_ivf_frame_records, with_max_ivf_frame_records, MaxIvfFrameRecords, "Returns the maximum IVF frame-record traversal threshold.", "Returns a copy with the maximum IVF frame-record threshold replaced.";
-        max_frames_to_decode, with_max_frames_to_decode, MaxFramesToDecode, "Returns the maximum decoded frame count threshold.", "Returns a copy with the maximum decoded frame count threshold replaced.";
-        max_output_frames, with_max_output_frames, MaxOutputFrames, "Returns the maximum output frame count threshold.", "Returns a copy with the maximum output frame count threshold replaced.";
-        max_frame_width, with_max_frame_width, MaxFrameWidth, "Returns the maximum frame width threshold.", "Returns a copy with the maximum frame width threshold replaced.";
-        max_frame_height, with_max_frame_height, MaxFrameHeight, "Returns the maximum frame height threshold.", "Returns a copy with the maximum frame height threshold replaced.";
-        max_luma_samples_per_frame, with_max_luma_samples_per_frame, MaxLumaSamplesPerFrame, "Returns the maximum luma samples per frame threshold.", "Returns a copy with the maximum luma samples per frame threshold replaced.";
-        max_decoded_frame_bytes, with_max_decoded_frame_bytes, MaxDecodedFrameBytes, "Returns the maximum decoded frame byte threshold.", "Returns a copy with the maximum decoded frame byte threshold replaced.";
-        max_reference_slots, with_max_reference_slots, MaxReferenceSlots, "Returns the maximum reference slot threshold.", "Returns a copy with the maximum reference slot threshold replaced.";
-        max_reference_store_bytes, with_max_reference_store_bytes, MaxReferenceStoreBytes, "Returns the maximum peak live decoded-frame byte threshold.", "Returns a copy with the maximum peak live decoded-frame byte threshold replaced.";
-        max_tile_count, with_max_tile_count, MaxTileCount, "Returns the maximum tile count threshold.", "Returns a copy with the maximum tile count threshold replaced.";
-        max_tile_partition_steps, with_max_tile_partition_steps, MaxTilePartitionSteps, "Returns the maximum tile partition traversal step threshold.", "Returns a copy with the maximum tile partition traversal step threshold replaced.";
-        max_tile_payload_bytes, with_max_tile_payload_bytes, MaxTilePayloadBytes, "Returns the maximum tile payload byte threshold.", "Returns a copy with the maximum tile payload byte threshold replaced.";
-        max_loop_restoration_source_reads, with_max_loop_restoration_source_reads, MaxLoopRestorationSourceReads, "Returns the maximum loop-restoration source-read operation threshold.", "Returns a copy with the maximum loop-restoration source-read operation threshold replaced.";
-    }
 }
 
 impl Default for DecodeLimits {
@@ -413,105 +248,22 @@ impl Default for DecodeLimits {
     }
 }
 
-/// Stable typed name for a configured decode resource limit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum DecodeLimitName {
-    /// Maximum accepted input bytes.
-    MaxInputBytes,
-    /// Maximum number of traversed OBUs.
-    MaxObus,
-    /// Maximum number of traversed IVF frame records.
-    MaxIvfFrameRecords,
-    /// Maximum number of frames selected for decode.
-    MaxFramesToDecode,
-    /// Maximum number of emitted output frames.
-    MaxOutputFrames,
-    /// Maximum coded frame width in luma samples.
-    MaxFrameWidth,
-    /// Maximum coded frame height in luma samples.
-    MaxFrameHeight,
-    /// Maximum coded luma samples per frame.
-    MaxLumaSamplesPerFrame,
-    /// Maximum decoded frame bytes.
-    MaxDecodedFrameBytes,
-    /// Maximum reference slots.
-    MaxReferenceSlots,
-    /// Maximum peak live decoded-frame bytes.
-    MaxReferenceStoreBytes,
-    /// Maximum tile count.
-    MaxTileCount,
-    /// Maximum tile partition traversal steps.
-    MaxTilePartitionSteps,
-    /// Maximum tile payload bytes.
-    MaxTilePayloadBytes,
-    /// Maximum loop-restoration source-read operations.
-    MaxLoopRestorationSourceReads,
-}
-
-impl DecodeLimitName {
-    /// Stable list of every decode resource limit name.
-    pub const ALL: [Self; 15] = [
-        Self::MaxInputBytes,
-        Self::MaxObus,
-        Self::MaxIvfFrameRecords,
-        Self::MaxFramesToDecode,
-        Self::MaxOutputFrames,
-        Self::MaxFrameWidth,
-        Self::MaxFrameHeight,
-        Self::MaxLumaSamplesPerFrame,
-        Self::MaxDecodedFrameBytes,
-        Self::MaxReferenceSlots,
-        Self::MaxReferenceStoreBytes,
-        Self::MaxTileCount,
-        Self::MaxTilePartitionSteps,
-        Self::MaxTilePayloadBytes,
-        Self::MaxLoopRestorationSourceReads,
-    ];
-
-    /// Returns the stable snake_case name used in policy surfaces.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::MaxInputBytes => "max_input_bytes",
-            Self::MaxObus => "max_obus",
-            Self::MaxIvfFrameRecords => "max_ivf_frame_records",
-            Self::MaxFramesToDecode => "max_frames_to_decode",
-            Self::MaxOutputFrames => "max_output_frames",
-            Self::MaxFrameWidth => "max_frame_width",
-            Self::MaxFrameHeight => "max_frame_height",
-            Self::MaxLumaSamplesPerFrame => "max_luma_samples_per_frame",
-            Self::MaxDecodedFrameBytes => "max_decoded_frame_bytes",
-            Self::MaxReferenceSlots => "max_reference_slots",
-            Self::MaxReferenceStoreBytes => "max_reference_store_bytes",
-            Self::MaxTileCount => "max_tile_count",
-            Self::MaxTilePartitionSteps => "max_tile_partition_steps",
-            Self::MaxTilePayloadBytes => "max_tile_payload_bytes",
-            Self::MaxLoopRestorationSourceReads => "max_loop_restoration_source_reads",
-        }
-    }
-
-    /// Returns the unit for measured values compared against this limit.
-    #[must_use]
-    pub const fn unit(self) -> DecodeLimitUnit {
-        match self {
-            Self::MaxInputBytes
-            | Self::MaxDecodedFrameBytes
-            | Self::MaxReferenceStoreBytes
-            | Self::MaxTilePayloadBytes => DecodeLimitUnit::Bytes,
-            Self::MaxFrameWidth | Self::MaxFrameHeight | Self::MaxLumaSamplesPerFrame => {
-                DecodeLimitUnit::LumaSamples
-            }
-            Self::MaxObus
-            | Self::MaxIvfFrameRecords
-            | Self::MaxFramesToDecode
-            | Self::MaxOutputFrames
-            | Self::MaxReferenceSlots
-            | Self::MaxTileCount
-            | Self::MaxTilePartitionSteps
-            | Self::MaxLoopRestorationSourceReads => DecodeLimitUnit::Count,
-        }
-    }
+decode_limit_table! {
+    MaxInputBytes => max_input_bytes, with_max_input_bytes, "max_input_bytes", Bytes, "Maximum accepted input bytes.", "Returns the maximum input byte threshold.", "Returns a copy with the maximum input byte threshold replaced.";
+    MaxObus => max_obus, with_max_obus, "max_obus", Count, "Maximum number of traversed OBUs.", "Returns the maximum OBU count threshold.", "Returns a copy with the maximum OBU count threshold replaced.";
+    MaxIvfFrameRecords => max_ivf_frame_records, with_max_ivf_frame_records, "max_ivf_frame_records", Count, "Maximum number of traversed IVF frame records.", "Returns the maximum IVF frame-record traversal threshold.", "Returns a copy with the maximum IVF frame-record threshold replaced.";
+    MaxFramesToDecode => max_frames_to_decode, with_max_frames_to_decode, "max_frames_to_decode", Count, "Maximum number of frames selected for decode.", "Returns the maximum decoded frame count threshold.", "Returns a copy with the maximum decoded frame count threshold replaced.";
+    MaxOutputFrames => max_output_frames, with_max_output_frames, "max_output_frames", Count, "Maximum number of emitted output frames.", "Returns the maximum output frame count threshold.", "Returns a copy with the maximum output frame count threshold replaced.";
+    MaxFrameWidth => max_frame_width, with_max_frame_width, "max_frame_width", LumaSamples, "Maximum coded frame width in luma samples.", "Returns the maximum frame width threshold.", "Returns a copy with the maximum frame width threshold replaced.";
+    MaxFrameHeight => max_frame_height, with_max_frame_height, "max_frame_height", LumaSamples, "Maximum coded frame height in luma samples.", "Returns the maximum frame height threshold.", "Returns a copy with the maximum frame height threshold replaced.";
+    MaxLumaSamplesPerFrame => max_luma_samples_per_frame, with_max_luma_samples_per_frame, "max_luma_samples_per_frame", LumaSamples, "Maximum coded luma samples per frame.", "Returns the maximum luma samples per frame threshold.", "Returns a copy with the maximum luma samples per frame threshold replaced.";
+    MaxDecodedFrameBytes => max_decoded_frame_bytes, with_max_decoded_frame_bytes, "max_decoded_frame_bytes", Bytes, "Maximum decoded frame bytes.", "Returns the maximum decoded frame byte threshold.", "Returns a copy with the maximum decoded frame byte threshold replaced.";
+    MaxReferenceSlots => max_reference_slots, with_max_reference_slots, "max_reference_slots", Count, "Maximum reference slots.", "Returns the maximum reference slot threshold.", "Returns a copy with the maximum reference slot threshold replaced.";
+    MaxReferenceStoreBytes => max_reference_store_bytes, with_max_reference_store_bytes, "max_reference_store_bytes", Bytes, "Maximum peak live decoded-frame bytes.", "Returns the maximum peak live decoded-frame byte threshold.", "Returns a copy with the maximum peak live decoded-frame byte threshold replaced.";
+    MaxTileCount => max_tile_count, with_max_tile_count, "max_tile_count", Count, "Maximum tile count.", "Returns the maximum tile count threshold.", "Returns a copy with the maximum tile count threshold replaced.";
+    MaxTilePartitionSteps => max_tile_partition_steps, with_max_tile_partition_steps, "max_tile_partition_steps", Count, "Maximum tile partition traversal steps.", "Returns the maximum tile partition traversal step threshold.", "Returns a copy with the maximum tile partition traversal step threshold replaced.";
+    MaxTilePayloadBytes => max_tile_payload_bytes, with_max_tile_payload_bytes, "max_tile_payload_bytes", Bytes, "Maximum tile payload bytes.", "Returns the maximum tile payload byte threshold.", "Returns a copy with the maximum tile payload byte threshold replaced.";
+    MaxLoopRestorationSourceReads => max_loop_restoration_source_reads, with_max_loop_restoration_source_reads, "max_loop_restoration_source_reads", Count, "Maximum loop-restoration source-read operations.", "Returns the maximum loop-restoration source-read operation threshold.", "Returns a copy with the maximum loop-restoration source-read operation threshold replaced.";
 }
 
 impl fmt::Display for DecodeLimitName {
@@ -532,17 +284,11 @@ pub enum DecodeLimitUnit {
     LumaSamples,
 }
 
-impl DecodeLimitUnit {
-    /// Returns the stable snake_case unit spelling.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Bytes => "bytes",
-            Self::Count => "count",
-            Self::LumaSamples => "luma_samples",
-        }
-    }
-}
+crate::impl_reason_labels!(pub DecodeLimitUnit {
+    Bytes => "bytes",
+    Count => "count",
+    LumaSamples => "luma_samples",
+});
 
 impl fmt::Display for DecodeLimitUnit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -611,16 +357,7 @@ pub enum DecodeLimitOp {
     Mul,
 }
 
-impl DecodeLimitOp {
-    /// Returns the stable operation spelling.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Add => "add",
-            Self::Mul => "mul",
-        }
-    }
-}
+crate::impl_reason_labels!(pub DecodeLimitOp { Add => "add", Mul => "mul" });
 
 impl fmt::Display for DecodeLimitOp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -638,7 +375,6 @@ pub struct DecodeLimitCheck {
 }
 
 impl DecodeLimitCheck {
-    /// Creates a resource limit check result.
     #[must_use]
     const fn new(name: DecodeLimitName, threshold: DecodeLimitThreshold, actual: u64) -> Self {
         Self {
@@ -685,13 +421,7 @@ impl DecodeLimitCheck {
 #[non_exhaustive]
 pub enum DecodeLimitError {
     /// A measured value exceeded its configured threshold.
-    #[error(
-        "decode limit {} exceeded: actual {} {} is greater than {}",
-        .check.name(),
-        .check.actual(),
-        .check.unit(),
-        .check.threshold()
-    )]
+    #[error("decode limit {} exceeded: actual {} {} is greater than {}", .check.name(), .check.actual(), .check.unit(), .check.threshold())]
     LimitExceeded {
         /// Failed check metadata.
         check: DecodeLimitCheck,
@@ -735,7 +465,7 @@ impl DecodeLimitError {
     pub const fn check(self) -> Option<DecodeLimitCheck> {
         match self {
             Self::LimitExceeded { check } => Some(check),
-            Self::ArithmeticOverflow { .. } | Self::HostAllocationTooLarge { .. } => None,
+            _ => None,
         }
     }
 
@@ -744,7 +474,7 @@ impl DecodeLimitError {
     pub const fn op(self) -> Option<DecodeLimitOp> {
         match self {
             Self::ArithmeticOverflow { op, .. } => Some(op),
-            Self::LimitExceeded { .. } | Self::HostAllocationTooLarge { .. } => None,
+            _ => None,
         }
     }
 
@@ -753,7 +483,7 @@ impl DecodeLimitError {
     pub const fn left(self) -> Option<u64> {
         match self {
             Self::ArithmeticOverflow { left, .. } => Some(left),
-            Self::LimitExceeded { .. } | Self::HostAllocationTooLarge { .. } => None,
+            _ => None,
         }
     }
 
@@ -762,7 +492,7 @@ impl DecodeLimitError {
     pub const fn right(self) -> Option<u64> {
         match self {
             Self::ArithmeticOverflow { right, .. } => Some(right),
-            Self::LimitExceeded { .. } | Self::HostAllocationTooLarge { .. } => None,
+            _ => None,
         }
     }
 

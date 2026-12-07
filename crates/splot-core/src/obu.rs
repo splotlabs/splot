@@ -3,9 +3,7 @@
 
 //! AV2 OBU header parsing (AV2 v1.0.0 § 5.2.2).
 //!
-//! This is the **AV2** OBU header, not the AV1 OBU header: there is no
-//! `obu_forbidden_bit`, no `obu_has_size_field`, and no AV1-style extension byte.
-//! The layout is:
+//! This is the **AV2** OBU header, not the AV1 OBU header: there is no `obu_forbidden_bit`, no `obu_has_size_field`, and no AV1-style extension byte. The layout is:
 //!
 //! ```text
 //! obu_header() {
@@ -54,28 +52,15 @@ use crate::span::ByteOffset;
 use crate::syntax::{NoopObserver, SyntaxObserver, SyntaxReader};
 use crate::types::{EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType, TemporalLayerId};
 
-/// The reason the state-dependent remainder of a frame-carrying OBU payload was not
-/// parsed by the stateless dispatcher: the rest of § 5.18 / § 5.19 needs the activated
-/// sequence header (and, on the `cur_mfh_id > 0` path, the referenced multi-frame
-/// header) plus per-extended-layer decoder state, none of which the stateless front
-/// door holds.
 const BLOCKED_ON_ACTIVE_SEQUENCE_HEADER_STATE: &str = "active sequence header state";
 
-/// The state-free prefix of a frame-carrying OBU payload parsed by the stateless
-/// dispatcher (AV2 v1.0.0 § 5.18.2 / § 5.19).
-///
-/// The dispatcher parses exactly the portion of `tile_group_obu()` / `frame_header()`
-/// that needs no cross-OBU state — the activation/reference fields — and returns this
-/// inside [`PayloadStatus::PrefixParsed`]. The richer, state-aware surface lives in the
-/// inspector's stateful frame-header views and the validator's direct-call path.
+/// The state-free prefix of a frame-carrying OBU payload parsed by the stateless dispatcher (AV2 v1.0.0 § 5.18.2 / § 5.19).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FramePayloadPrefix {
-    /// The `tile_group_obu()` prefix (AV2 v1.0.0 § 5.19): `is_first_tile_group`,
-    /// `frame_header_present_flag`, and the first tile group's frame-header prefix.
+    /// The `tile_group_obu()` prefix (AV2 v1.0.0 § 5.19): `is_first_tile_group`, `frame_header_present_flag`, and the first tile group's frame-header prefix.
     TileGroup(TileGroupHeaderPrefix),
-    /// The `frame_header()` activation prefix (AV2 v1.0.0 § 5.18.2) carried directly by
-    /// an `OBU_*_SEF` / `OBU_*_TIP` / `OBU_BRIDGE_FRAME` payload.
+    /// The `frame_header()` activation prefix (AV2 v1.0.0 § 5.18.2) carried directly by an `OBU_*_SEF` / `OBU_*_TIP` / `OBU_BRIDGE_FRAME` payload.
     FrameHeader(FrameHeaderPrefix),
 }
 
@@ -97,14 +82,7 @@ pub enum PayloadStatus<'a, T> {
     Parsed(T),
     /// Payload bytes are intentionally retained without syntax interpretation.
     Opaque(&'a [u8]),
-    /// A frame-carrying OBU whose state-free prefix parsed, but whose remainder needs
-    /// cross-OBU state the stateless dispatcher does not hold.
-    ///
-    /// This is the result for the 11 frame-carrying OBU types (the tile-group
-    /// family and the SEF / TIP / bridge family): their § 5.18.2 / § 5.19 activation
-    /// prefix is parsed into `prefix`, and `blocked_on` names what the rest needs (the
-    /// activated sequence header state). The richer state-aware surface is the
-    /// inspector's stateful frame-header views and the validator's direct-call path.
+    /// A frame-carrying OBU whose state-free prefix parsed, but whose remainder needs cross-OBU state the stateless dispatcher does not hold.
     PrefixParsed {
         /// The parsed state-free prefix.
         prefix: FramePayloadPrefix,
@@ -123,9 +101,6 @@ pub enum PayloadStatus<'a, T> {
 }
 
 /// Parsed OBU payload syntax for OBU types currently modeled by `splot-core`.
-///
-/// `SequenceHeader` and `MultiFrameHeader` are boxed because they embed the large
-/// `seg_info()` feature matrix and are much bigger than the other variants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ParsedObu {
@@ -221,22 +196,8 @@ pub struct ObuHeader {
 
 /// Dispatches an OBU payload according to `obu_type` (AV2 v1.0.0 § 5.2.1).
 ///
-/// This dispatcher is **stateless**: it never threads cross-OBU state (the activated
-/// sequence header, the multi-frame-header store, per-extended-layer decoder state).
-/// Fully-decidable payloads are parsed into a typed [`PayloadStatus::Parsed`]; the 11
-/// frame-carrying OBU types (the tile-group family and the SEF / TIP / bridge family)
-/// have their state-free § 5.18.2 / § 5.19 activation prefix parsed and returned as
-/// [`PayloadStatus::PrefixParsed`], whose `blocked_on` names the state the remainder
-/// needs. The richer, state-aware surface for those types is the inspector's stateful
-/// frame-header views and the validator's direct-call path. Reserved payloads stay
-/// [`PayloadStatus::Opaque`]; payload syntax errors are returned as typed [`Error`]
-/// values.
-///
 /// # Errors
-/// Returns [`Error::InvalidTrailingBits`] or [`Error::UnexpectedEof`] if a currently
-/// implemented payload has malformed trailing bits, or [`Error::UnexpectedEof`] /
-/// [`Error::InvalidUvlc`] if a frame-carrying OBU's payload ends or is malformed inside
-/// the state-free activation prefix.
+/// Returns [`Error::InvalidTrailingBits`] or [`Error::UnexpectedEof`] if a currently implemented payload has malformed trailing bits, or [`Error::UnexpectedEof`] / [`Error::InvalidUvlc`] if a frame-carrying OBU's payload ends or is malformed inside the state-free activation prefix.
 pub fn dispatch_obu_payload(
     header: ObuHeader,
     payload: &[u8],
@@ -246,12 +207,10 @@ pub fn dispatch_obu_payload(
     dispatch_obu_payload_impl(header, payload, payload_offset, &mut noop)
 }
 
-/// Dispatches an OBU payload to its typed parser while reporting syntax fields
-/// and OBU-payload-relative bit spans to `observer` (AV2 v1.0.0 § 5.2.1).
+/// Dispatches an OBU payload to its typed parser while reporting syntax fields and OBU-payload-relative bit spans to `observer` (AV2 v1.0.0 § 5.2.1).
 ///
 /// # Errors
-/// Returns any typed parser, extension-flag, or trailing-bits error produced
-/// by the dispatched parser.
+/// Returns any typed parser, extension-flag, or trailing-bits error produced by the dispatched parser.
 pub fn dispatch_obu_payload_observed<'a>(
     header: ObuHeader,
     payload: &'a [u8],
@@ -392,20 +351,18 @@ fn dispatch_obu_payload_impl<'a, O: SyntaxObserver>(
     }
 }
 
-/// Validates the bits between the end of an OBU's parsed syntax and the OBU
-/// boundary (AV2 v1.0.0 § 5.2.1 `open_bitstream_unit`).
+/// Validates the bits between the end of an OBU's parsed syntax and the OBU boundary (AV2 v1.0.0 § 5.2.1 `open_bitstream_unit`).
 ///
 /// # Errors
-/// Returns [`Error::InvalidObuExtension`], [`Error::InvalidTrailingBits`], or
-/// [`Error::UnexpectedEof`].
+/// Returns [`Error::InvalidObuExtension`], [`Error::InvalidTrailingBits`], or [`Error::UnexpectedEof`].
 pub fn finish_obu_payload(
     reader: &mut BitReader<'_>,
     payload: &[u8],
     is_extensible: bool,
 ) -> Result<()> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    finish_obu_payload_with_reader(&mut sr, payload, is_extensible)
+    SyntaxReader::with_noop(reader, |sr| {
+        finish_obu_payload_with_reader(sr, payload, is_extensible)
+    })
 }
 
 pub(crate) fn finish_obu_payload_with_reader<O: SyntaxObserver>(
@@ -416,7 +373,6 @@ pub(crate) fn finish_obu_payload_with_reader<O: SyntaxObserver>(
     if payload.is_empty() {
         return Ok(());
     }
-
     if is_extensible {
         let start = sr.rel_bit();
         let flag_offset = sr.byte_offset();
@@ -433,7 +389,6 @@ pub(crate) fn finish_obu_payload_with_reader<O: SyntaxObserver>(
             );
         }
     }
-
     let remaining = sr.remaining_bits();
     parse_trailing_bits_with_reader(sr, remaining)
 }
@@ -445,7 +400,6 @@ fn parse_empty_payload_syntax<O: SyntaxObserver>(
     if payload.is_empty() {
         return Ok(());
     }
-
     let nb_bits = (payload.len() as u64).saturating_mul(8);
     parse_trailing_bits_with_reader(sr, nb_bits)
 }
@@ -455,9 +409,7 @@ fn parse_empty_payload_syntax<O: SyntaxObserver>(
 /// # Errors
 /// Returns [`Error::InvalidTrailingBits`] or [`Error::UnexpectedEof`].
 pub fn parse_trailing_bits(reader: &mut BitReader<'_>, nb_bits: u64) -> Result<()> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_trailing_bits_with_reader(&mut sr, nb_bits)
+    SyntaxReader::with_noop(reader, |sr| parse_trailing_bits_with_reader(sr, nb_bits))
 }
 
 pub(crate) fn parse_trailing_bits_with_reader<O: SyntaxObserver>(
@@ -476,7 +428,6 @@ pub(crate) fn parse_trailing_bits_with_reader<O: SyntaxObserver>(
             };
             return sr.fail(sr.rel_bit(), Some("trailing_one_bit"), err);
         }
-
         let start = sr.rel_bit();
         let offset = sr.byte_offset();
         let bit_offset = sr.bit_offset();
@@ -491,7 +442,6 @@ pub(crate) fn parse_trailing_bits_with_reader<O: SyntaxObserver>(
                 },
             );
         }
-
         for _ in 1..nb_bits {
             let zero_start = sr.rel_bit();
             let offset = sr.byte_offset();
@@ -508,17 +458,14 @@ pub(crate) fn parse_trailing_bits_with_reader<O: SyntaxObserver>(
                 );
             }
         }
-
         Ok(())
     })
 }
 
-/// Parses an AV2 OBU header from `obu_bytes`, whose first byte is at absolute
-/// offset `start` (AV2 v1.0.0 § 5.2.2).
+/// Parses an AV2 OBU header from `obu_bytes`, whose first byte is at absolute offset `start` (AV2 v1.0.0 § 5.2.2).
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`] if the header (including the extension byte,
-/// when signalled) does not fit in `obu_bytes`.
+/// Returns [`Error::UnexpectedEof`] if the header (including the extension byte, when signalled) does not fit in `obu_bytes`.
 pub fn read_obu_header_from_slice(obu_bytes: &[u8], start: ByteOffset) -> Result<ObuHeader> {
     let Some(&b0) = obu_bytes.first() else {
         return Err(Error::UnexpectedEof {
@@ -559,8 +506,7 @@ pub fn read_obu_header_from_slice(obu_bytes: &[u8], start: ByteOffset) -> Result
     })
 }
 
-/// Parses an AV2 OBU header from `obu_bytes` (AV2 v1.0.0 § 5.2.2) while
-/// reporting syntax fields and header-relative bit spans to `observer`.
+/// Parses an AV2 OBU header from `obu_bytes` (AV2 v1.0.0 § 5.2.2) while reporting syntax fields and header-relative bit spans to `observer`.
 ///
 /// # Errors
 /// Returns [`Error::UnexpectedEof`] if the header does not fit in `obu_bytes`.
@@ -583,7 +529,6 @@ fn read_obu_header_from_slice_impl<O: SyntaxObserver>(
         let has_header_extension = sr.read_flag("obu_header_extension_flag")?;
         let obu_type = ObuType::from_raw(sr.read_bits_u8("obu_type", 5)?);
         let temporal_layer_id = TemporalLayerId::from_bits(sr.read_bits_u8("obu_tlayer_id", 2)?);
-
         let (embedded_layer_id, extended_layer_id, header_size_bytes) = if has_header_extension {
             let embedded = EmbeddedLayerId::from_bits(sr.read_bits_u8("obu_mlayer_id", 3)?);
             let extended = ExtendedLayerId::from_bits(sr.read_bits_u8("obu_xlayer_id", 5)?);
@@ -602,7 +547,6 @@ fn read_obu_header_from_slice_impl<O: SyntaxObserver>(
             );
             (EmbeddedLayerId::from_bits(0), extended, 1)
         };
-
         Ok(ObuHeader {
             has_header_extension,
             obu_type,
@@ -614,15 +558,10 @@ fn read_obu_header_from_slice_impl<O: SyntaxObserver>(
     })
 }
 
-/// Parses an AV2 OBU header from `input` starting at absolute offset `start`,
-/// reading from `input[start..]` (AV2 v1.0.0 § 5.2.2).
-///
-/// For Annex B parsing, prefer [`read_obu_header_from_slice`] with the OBU's
-/// declared bytes so the header parser cannot read past the OBU boundary.
+/// Parses an AV2 OBU header from `input` starting at absolute offset `start`, reading from `input[start..]` (AV2 v1.0.0 § 5.2.2).
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`] if the header is truncated, or
-/// [`Error::InvalidObuHeader`] if `start` is out of range.
+/// Returns [`Error::UnexpectedEof`] if the header is truncated, or [`Error::InvalidObuHeader`] if `start` is out of range.
 pub fn read_obu_header(input: &[u8], start: ByteOffset) -> Result<ObuHeader> {
     let start_idx =
         usize::try_from(start.get()).map_err(|_| Error::InvalidObuHeader { offset: start })?;
@@ -636,7 +575,6 @@ pub fn read_obu_header(input: &[u8], start: ByteOffset) -> Result<ObuHeader> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn header_without_extension() {
         let header = read_obu_header(&[0x04], ByteOffset::new(0)).unwrap();
@@ -647,7 +585,6 @@ mod tests {
         assert_eq!(header.extended_layer_id.get(), 0);
         assert_eq!(header.header_size_bytes, 1);
     }
-
     #[test]
     fn header_with_extension() {
         let header = read_obu_header(&[0x99, 0x65], ByteOffset::new(0)).unwrap();
@@ -658,21 +595,18 @@ mod tests {
         assert_eq!(header.extended_layer_id.get(), 5);
         assert_eq!(header.header_size_bytes, 2);
     }
-
     #[test]
     fn temporal_delimiter_infers_global_xlayer() {
         let header = read_obu_header(&[0x08], ByteOffset::new(0)).unwrap();
         assert_eq!(header.obu_type, ObuType::TemporalDelimiter);
         assert_eq!(header.extended_layer_id, GLOBAL_XLAYER_ID);
     }
-
     #[test]
     fn msdo_infers_global_xlayer() {
         let header = read_obu_header(&[0x50], ByteOffset::new(0)).unwrap();
         assert_eq!(header.obu_type, ObuType::Msdo);
         assert_eq!(header.extended_layer_id, GLOBAL_XLAYER_ID);
     }
-
     #[test]
     fn missing_extension_byte_is_eof() {
         assert!(matches!(
@@ -680,7 +614,6 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn empty_input_is_eof() {
         assert!(matches!(
@@ -688,14 +621,12 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn trailing_bits_accepts_one_bit_followed_by_zeroes() {
         let mut reader = BitReader::new(&[0b1000_0000], ByteOffset::new(0));
         parse_trailing_bits(&mut reader, 8).unwrap();
         assert_eq!(reader.remaining_bits(), 0);
     }
-
     #[test]
     fn trailing_bits_rejects_empty_payload_bits() {
         let mut reader = BitReader::new(&[], ByteOffset::new(0));
@@ -707,7 +638,6 @@ mod tests {
             })
         ));
     }
-
     #[test]
     fn trailing_bits_requires_first_bit_to_be_one() {
         let mut reader = BitReader::new(&[0b0000_0000], ByteOffset::new(0));
@@ -719,7 +649,6 @@ mod tests {
             })
         ));
     }
-
     #[test]
     fn trailing_bits_requires_zero_padding() {
         let mut reader = BitReader::new(&[0b1100_0000], ByteOffset::new(0));
@@ -731,7 +660,6 @@ mod tests {
             })
         ));
     }
-
     #[test]
     fn trailing_bits_reports_eof() {
         let mut reader = BitReader::new(&[], ByteOffset::new(0));
@@ -740,7 +668,6 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn dispatch_parses_temporal_delimiter_payload() {
         let header = read_obu_header(&[0x08], ByteOffset::new(0)).unwrap();
@@ -750,7 +677,6 @@ mod tests {
             PayloadStatus::Parsed(ParsedObu::TemporalDelimiter)
         ));
     }
-
     #[test]
     fn dispatch_keeps_reserved_payload_opaque() {
         let header = read_obu_header(&[0x00], ByteOffset::new(0)).unwrap();
@@ -758,7 +684,6 @@ mod tests {
         let status = dispatch_obu_payload(header, &payload, ByteOffset::new(1)).unwrap();
         assert_eq!(status, PayloadStatus::Opaque(&payload));
     }
-
     #[test]
     fn dispatch_rejects_bad_empty_syntax_payload_trailing_bits() {
         let header = read_obu_header(&[0x08], ByteOffset::new(0)).unwrap();
@@ -770,7 +695,6 @@ mod tests {
             })
         ));
     }
-
     #[test]
     fn dispatch_keeps_all_zero_reserved_payload_opaque() {
         let header = read_obu_header(&[0x00], ByteOffset::new(0)).unwrap();
@@ -778,7 +702,6 @@ mod tests {
         let status = dispatch_obu_payload(header, &payload, ByteOffset::new(1)).unwrap();
         assert_eq!(status, PayloadStatus::Opaque(&payload));
     }
-
     #[test]
     fn dispatch_attempts_sequence_header_payload() {
         let header = read_obu_header(&[0x04], ByteOffset::new(0)).unwrap();
@@ -788,7 +711,6 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn dispatch_parses_stateless_obu_payloads() {
         type Case<'a> = (&'a [u8], Option<ObuType>, &'a [u8], &'a str, &'a str);
@@ -872,7 +794,6 @@ mod tests {
             assert_eq!(parsed.feature_id(), feature_id);
         }
     }
-
     #[test]
     fn dispatch_parses_tile_group_prefix_and_blocks_on_state() {
         let header = read_obu_header(&[0x10], ByteOffset::new(0)).unwrap();
@@ -900,13 +821,10 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn dispatch_parses_bridge_frame_prefix_and_blocks_on_state() {
-        // 0x4C = 0b0_10011_00 -> ext=0, type=19 (BridgeFrame, a frame-header type).
         let header = read_obu_header(&[0x4C], ByteOffset::new(0)).unwrap();
         assert_eq!(header.obu_type, ObuType::BridgeFrame);
-        // IsBridge infers cur_mfh_id=0 (no bits), then seq_header_id=uvlc(0) (a `1` bit) -> 0x80.
         let payload = [0x80];
         let status = dispatch_obu_payload(header, &payload, ByteOffset::new(1)).unwrap();
         assert!(matches!(
@@ -926,7 +844,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn dispatch_parses_sef_prefix_and_blocks_on_state() {
         let header = read_obu_header(&[0x30], ByteOffset::new(0)).unwrap();
@@ -951,7 +868,6 @@ mod tests {
             assert!(fh.cur_mfh_id.is_zero());
         }
     }
-
     #[test]
     fn dispatch_tile_group_eof_in_prefix_is_structured_error() {
         let header = read_obu_header(&[0x10], ByteOffset::new(0)).unwrap();
@@ -960,7 +876,6 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn dispatch_frame_header_eof_in_prefix_is_structured_error() {
         let header = read_obu_header(&[0x30], ByteOffset::new(0)).unwrap();
@@ -969,7 +884,6 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn dispatch_clk_tile_group_prefix_leaves_starts_cvs_unknown() {
         let header = read_obu_header(&[0x10], ByteOffset::new(0)).unwrap();
@@ -996,7 +910,6 @@ mod tests {
             assert_eq!(fh.starts_cvs, None, "stateless CLK startCVS is unknown");
         }
     }
-
     #[test]
     fn dispatch_non_clk_frame_header_prefix_has_some_false_starts_cvs() {
         let header = read_obu_header(&[0x30], ByteOffset::new(0)).unwrap();
@@ -1020,7 +933,6 @@ mod tests {
             assert_eq!(fh.starts_cvs, Some(false));
         }
     }
-
     #[test]
     fn dispatch_covers_every_frame_carrying_type_without_unimplemented() {
         for obu_type in [
@@ -1057,9 +969,7 @@ mod tests {
 mod proptests {
     use super::*;
     use proptest::prelude::*;
-
     proptest! {
-        /// `trailing_bits(nbBits)` must never panic on arbitrary payload-shaped input.
         #[test]
         fn trailing_bits_never_panic(
             data in proptest::collection::vec(any::<u8>(), 0..64),

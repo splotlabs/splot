@@ -2,18 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Stable-toolchain counterpart to the `validate_bytes` fuzz target: the validator
-//! must always return a `ValidationReport` (never panic) on arbitrary bytes and
-//! arbitrary options. Mirrors the `parsers_never_panic` proptests in `splot-core`.
 
 use proptest::prelude::*;
 use splot_validate::Validator;
 use splot_validate::options::{ExternalHlsMode, ExternalHlsSet, ValidationOptions};
 
-/// Derives validation options from two config bytes the same way the
-/// `validate_bytes` fuzz target does, so both surfaces exercise the same
-/// option-gated branches. `flags` bit 0 = strict, bit 1 = external-HLS Provided,
-/// bit 2 = xlayer-id MSB, bits 3-7 = sequence-header id; `keys` bits 0-3 = ops_id
-/// (full f(4) range), bits 4-7 plus the MSB = obu_xlayer_id (full f(5) range).
 fn options_from_bytes(flags: u8, keys: u8) -> (bool, ValidationOptions) {
     let strict = flags & 0b0000_0001 != 0;
     let options = if flags & 0b0000_0010 != 0 {
@@ -31,8 +24,6 @@ fn options_from_bytes(flags: u8, keys: u8) -> (bool, ValidationOptions) {
 }
 
 proptest! {
-    /// Validation never panics on arbitrary input bytes and arbitrary options; it
-    /// always returns a `ValidationReport`.
     #[test]
     fn validator_never_panics(
         data in proptest::collection::vec(any::<u8>(), 0..2048),

@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The `layer_config_record_obu()` writer (AV2 v1.0.0 § 5.8,
-//! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-8`) — the inverse of
-//! [`crate::headers::layer_config_record::parse_layer_config_record`].
+//! The `layer_config_record_obu()` writer (AV2 v1.0.0 § 5.8, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-8`) — the inverse of [`crate::headers::layer_config_record::parse_layer_config_record`].
 
 use crate::headers::layer_config_record::{
     LayerConfigurationRecord, LcrEmbeddedLayerInfo, LcrGlobalInfo, LcrGlobalPayload, LcrLocalInfo,
@@ -11,7 +9,7 @@ use crate::headers::layer_config_record::{
 };
 use crate::types::ExtendedLayerId;
 use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteError, WriteResult};
+use crate::write::error::{WriteResult, ensure_lcr, err_lcr as non_canonical};
 
 const MAX_NUM_TLAYERS: u32 = 4;
 const AUX_LAYER: u8 = 1;
@@ -38,13 +36,10 @@ impl XlayerCtx {
     }
 }
 
-/// Writes a `layer_config_record_obu()` body (AV2 v1.0.0 § 5.8), the inverse of
-/// [`crate::headers::layer_config_record::parse_layer_config_record`]. The OBU header and
-/// the extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]);
-/// this writes the typed body only.
+/// Writes a `layer_config_record_obu()` body (AV2 v1.0.0 § 5.8), the inverse of [`crate::headers::layer_config_record::parse_layer_config_record`]. The OBU header and the extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
-/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+/// Returns [`crate::write::WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_layer_config_record(
     writer: &mut BitWriter,
     record: &LayerConfigurationRecord,
@@ -64,7 +59,6 @@ pub fn write_layer_config_record(
 
 fn write_lcr_global_info(scratch: &mut BitWriter, info: &LcrGlobalInfo) -> WriteResult<()> {
     let xlayer_ids = derive_xlayer_ids(info.xlayer_map);
-
     scratch.write_bits_u8(info.global_config_record_id, 3)?;
     scratch.write_bits(info.xlayer_map, XLAYER_MAP_BITS)?;
     scratch.write_flag(info.aggregate_info_present)?;
@@ -75,7 +69,6 @@ fn write_lcr_global_info(scratch: &mut BitWriter, info: &LcrGlobalInfo) -> Write
     scratch.write_bits_u8(info.global_purpose_id, 7)?;
     scratch.write_flag(info.doh_constraint_flag)?;
     scratch.write_flag(info.enforce_tile_alignment_flag)?;
-
     write_atlas_or_reserved_3bits(
         scratch,
         info.global_atlas_id_present,
@@ -83,7 +76,6 @@ fn write_lcr_global_info(scratch: &mut BitWriter, info: &LcrGlobalInfo) -> Write
         info.reserved_zero_3bits,
     )?;
     scratch.write_bits_u8(info.reserved_zero_5bits, 5)?;
-
     match (info.aggregate_info_present, &info.aggregate_info) {
         (true, Some(agg)) => crate::write::write_aggregate_info_fields(
             scratch,
@@ -95,7 +87,6 @@ fn write_lcr_global_info(scratch: &mut BitWriter, info: &LcrGlobalInfo) -> Write
         (false, None) => {}
         _ => return Err(non_canonical("aggregate_info_gate")),
     }
-
     if info.seq_ptl_info_present {
         ensure_lcr(
             info.seq_ptl_infos.len() == xlayer_ids.clone().count(),
@@ -115,7 +106,6 @@ fn write_lcr_global_info(scratch: &mut BitWriter, info: &LcrGlobalInfo) -> Write
     } else {
         ensure_lcr(info.seq_ptl_infos.is_empty(), "seq_ptl_info_count")?;
     }
-
     if info.global_payload_present {
         ensure_lcr(
             info.payloads.len() == xlayer_ids.clone().count(),
@@ -133,7 +123,6 @@ fn write_lcr_global_info(scratch: &mut BitWriter, info: &LcrGlobalInfo) -> Write
     } else {
         ensure_lcr(info.payloads.is_empty(), "payload_count")?;
     }
-
     Ok(())
 }
 
@@ -143,12 +132,10 @@ fn write_lcr_local_info(
     obu_xlayer_id: ExtendedLayerId,
 ) -> WriteResult<()> {
     ensure_lcr(info.xlayer_id == obu_xlayer_id.get(), "local_xlayer_id")?;
-
     scratch.write_bits_u8(info.global_id, 3)?;
     scratch.write_bits_u8(info.local_id, 3)?;
     scratch.write_flag(info.profile_tier_level_info_present)?;
     scratch.write_flag(info.local_atlas_id_present)?;
-
     match (info.profile_tier_level_info_present, &info.seq_ptl_info) {
         (true, Some(ptl)) => {
             ensure_lcr(ptl.xlayer_id == info.xlayer_id, "local_ptl_xlayer_id")?;
@@ -164,7 +151,6 @@ fn write_lcr_local_info(
         (false, None) => {}
         _ => return Err(non_canonical("local_ptl_gate")),
     }
-
     write_atlas_or_reserved_3bits(
         scratch,
         info.local_atlas_id_present,
@@ -172,7 +158,6 @@ fn write_lcr_local_info(
         info.reserved_zero_3bits,
     )?;
     scratch.write_bits_u8(info.reserved_zero_5bits, 5)?;
-
     let ctx = XlayerCtx {
         is_global: false,
         global_atlas_id_present: false,
@@ -204,23 +189,19 @@ fn write_lcr_global_payload(
     global_atlas_id_present: bool,
 ) -> WriteResult<()> {
     scratch.write_leb128(payload.data_size)?;
-
     let content_start = scratch.bit_len();
-
     let map_present = dependent_xlayers_flag && payload.xlayer_id > 0;
     match (map_present, payload.num_dependent_xlayer_map) {
         (true, Some(map)) => scratch.write_bits(map, u32::from(payload.xlayer_id))?,
         (false, None) => {}
         _ => return Err(non_canonical("num_dependent_gate")),
     }
-
     let ctx = XlayerCtx {
         is_global: true,
         global_atlas_id_present,
         local_atlas_id_present: false,
     };
     write_lcr_xlayer_info(scratch, &payload.xlayer_info, &ctx)?;
-
     let content_bits = scratch.bit_len() - content_start;
     let total_bits = u64::from(payload.data_size) * 8;
     let expected_remaining = total_bits
@@ -243,7 +224,6 @@ fn write_lcr_xlayer_info(
     scratch.write_flag(info.purpose_id.is_some())?;
     scratch.write_flag(info.color_info.is_some())?;
     scratch.write_flag(info.embedded_layer_info.is_some())?;
-
     if let Some(rep) = &info.rep_info {
         write_lcr_rep_info(scratch, rep)?;
     }
@@ -253,9 +233,7 @@ fn write_lcr_xlayer_info(
     if let Some(color) = &info.color_info {
         write_lcr_xlayer_color_info(scratch, color)?;
     }
-
     scratch.align_to_byte();
-
     if let Some(embedded) = &info.embedded_layer_info {
         ensure_lcr(info.xlayer_atlas.is_none(), "embedded_atlas_exclusive")?;
         write_lcr_embedded_layer_info(scratch, embedded, ctx.atlas_segment_present())
@@ -277,7 +255,6 @@ fn write_lcr_rep_info(scratch: &mut BitWriter, rep: &LcrRepInfo) -> WriteResult<
     scratch.write_uvlc(rep.max_pic_height)?;
     scratch.write_flag(rep.format_info.is_some())?;
     scratch.write_flag(rep.cropping_window.is_some())?;
-
     if let Some(format) = rep.format_info {
         scratch.write_uvlc(format.bit_depth_idc)?;
         scratch.write_uvlc(format.chroma_format_idc)?;
@@ -314,18 +291,14 @@ fn write_lcr_embedded_layer_info(
     atlas_segment_present: bool,
 ) -> WriteResult<()> {
     scratch.write_bits_u8(embedded.mlayer_map, 8)?;
-
     let set_bits = (0u8..8).filter(|&j| embedded.mlayer_map & (1u8 << j) != 0);
     ensure_lcr(
         embedded.layers.len() == set_bits.clone().count(),
         "mlayer_layer_count",
     )?;
-
     for (layer, j) in embedded.layers.iter().zip(set_bits) {
         ensure_lcr(layer.mlayer_index == j, "mlayer_index")?;
-
         scratch.write_bits_u8(layer.tlayer_map, MAX_NUM_TLAYERS)?;
-
         match (
             atlas_segment_present,
             layer.atlas_segment_id,
@@ -340,27 +313,23 @@ fn write_lcr_embedded_layer_info(
             (false, None, None, None) => {}
             _ => return Err(non_canonical("embedded_atlas_gate")),
         }
-
         scratch.write_bits_u8(layer.layer_type, 8)?;
         match (layer.layer_type == AUX_LAYER, layer.auxiliary_type) {
             (true, Some(aux)) => scratch.write_bits_u8(aux, 8)?,
             (false, None) => {}
             _ => return Err(non_canonical("aux_type_gate")),
         }
-
         scratch.write_bits_u8(layer.view_type, 8)?;
         match (layer.view_type == VIEW_EXPLICIT, layer.view_id) {
             (true, Some(view)) => scratch.write_bits_u8(view, 8)?,
             (false, None) => {}
             _ => return Err(non_canonical("view_id_gate")),
         }
-
         match (j > 0, layer.dependent_layer_map) {
             (true, Some(map)) => scratch.write_bits(map, u32::from(j))?,
             (false, None) => {}
             _ => return Err(non_canonical("dependent_layer_map_gate")),
         }
-
         scratch.write_flag(layer.same_sh_max_resolution_flag)?;
         match (
             layer.same_sh_max_resolution_flag,
@@ -374,27 +343,13 @@ fn write_lcr_embedded_layer_info(
             (true, None, None) => {}
             _ => return Err(non_canonical("max_expected_gate")),
         }
-
         scratch.align_to_byte();
     }
-
     Ok(())
 }
 
 fn derive_xlayer_ids(xlayer_map: u32) -> impl Iterator<Item = u8> + Clone {
     (0u8..31).filter(move |&i| xlayer_map & (1u32 << u32::from(i)) != 0)
-}
-
-fn ensure_lcr(cond: bool, what: &'static str) -> WriteResult<()> {
-    if cond {
-        Ok(())
-    } else {
-        Err(non_canonical(what))
-    }
-}
-
-fn non_canonical(what: &'static str) -> WriteError {
-    WriteError::NonCanonicalLayerConfigRecord { what }
 }
 
 #[cfg(test)]

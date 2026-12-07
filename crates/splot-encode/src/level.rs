@@ -161,14 +161,14 @@ fn check(
     let mut probe = *params;
     probe.tools.level = Some(level);
     probe.tools.tier = tier;
-    let (sequence, view) = sequence_view(&probe)?;
+    let sequence = sequence_view(&probe)?;
     let profile = sequence.general.seq_profile_idc;
     let bitrate_factor = profile.bitrate_factor_milli().ok_or(refused(
         "profile 31 defines no Annex A.2 Table A.2 factors for a level",
     ))?;
-    let tiles = frame_tiles(config, preset, (&probe, &view))?;
+    let tiles = frame_tiles(config, preset, (&probe, &sequence))?;
     let key = build_key_frame_header(
-        &view,
+        &sequence,
         1,
         0,
         &FrameFilterParams::default(),

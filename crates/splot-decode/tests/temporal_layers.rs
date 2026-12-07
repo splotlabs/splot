@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Temporal enhancement layer (`D-2`) decode, dependency selection, streaming,
-//! and fail-closed conformance tests.
 
 #![expect(clippy::unwrap_used)]
 
@@ -215,7 +214,6 @@ fn verify_selection_digests(
             frame.output_index
         );
     }
-
     let expected_raw = raw_via_context(bytes, selection);
     let pics = stream_decode_with_settings(
         bytes,
@@ -261,10 +259,8 @@ fn retag_frame_obus_with_extension_xlayer3(ivf: &[u8]) -> Vec<u8> {
 fn single_and_extended_tlayer1_obu_headers_plan_and_decode_identically() {
     let base_annex_b = ivf_to_annex_b(TLAYER2_DEP_8BIT);
     let ext_annex_b = retag_frame_obus_with_extension_xlayer3(TLAYER2_DEP_8BIT);
-
     let base_plan = DecodeContext::plan_bytes(&base_annex_b, DecodeOptions::default()).unwrap();
     let ext_plan = DecodeContext::plan_bytes(&ext_annex_b, DecodeOptions::default()).unwrap();
-
     let base_tg1 = base_plan
         .obus()
         .find(|o| o.header().temporal_layer_id == TemporalLayerId::from_bits(1))
@@ -297,7 +293,6 @@ fn single_and_extended_tlayer1_obu_headers_plan_and_decode_identically() {
     assert_eq!(ext_tg1.header().extended_layer_id.get(), 3);
     assert_eq!(base_tg1.role(), DecodePlannedObuRole::InterFrameCandidate);
     assert_eq!(ext_tg1.role(), DecodePlannedObuRole::InterFrameCandidate);
-
     assert_eq!(
         raw_via_context(&ext_annex_b, TemporalLayerSelection::All),
         raw_via_context(&base_annex_b, TemporalLayerSelection::All)
@@ -367,7 +362,6 @@ fn sparse_dependency_map_selection_modes_and_layer_skipping() {
             mask,
         );
     }
-
     for fixture in [TLAYER4_SPARSE, TLAYER4_REPRO_SPARSE] {
         let mask8_plan = DecodeContext::plan_bytes(
             fixture,
@@ -431,7 +425,6 @@ fn chunked_annex_b_streaming_and_thread_widths_match_batch() {
                     .decode_raw_bytes(fixture, options, &mut threaded)
                     .unwrap();
                 assert_eq!(threaded, expected, "threads={threads} mismatch");
-
                 let pics = stream_decode_with_settings(
                     fixture,
                     &DecoderSettings::default()
@@ -455,18 +448,15 @@ fn output_frame_limits_do_not_charge_suppressed_prerequisite_frames() {
         DecodeLimits::default().with_max_output_frames(DecodeLimitThreshold::max(1)),
     )
     .with_temporal_layer_selection(TemporalLayerSelection::OutputMask(0b1000));
-
     let report = context(1, 2)
         .decode_hash_report_bytes(TLAYER4_SPARSE, options)
         .unwrap();
     assert_eq!(report.frames.len(), 1);
     assert_eq!(report.frames[0].hashes[0].digest_hex, SPARSE_DIGESTS[3].0);
-
     let limited_report = context(1, 2)
         .decode_hash_report_bytes(TLAYER4_SPARSE, limited_options)
         .unwrap();
     assert_eq!(limited_report, report);
-
     let err_options = DecodeOptions::new(
         DecodeLimits::default().with_max_output_frames(DecodeLimitThreshold::max(2)),
     )
@@ -475,7 +465,6 @@ fn output_frame_limits_do_not_charge_suppressed_prerequisite_frames() {
         context(1, 2).decode_hash_report_bytes(TLAYER4_SPARSE, err_options),
         Err(DecodeError::Limit { .. })
     ));
-
     let pics = stream_decode_with_settings(
         TLAYER4_SPARSE,
         &DecoderSettings::default()
@@ -510,7 +499,6 @@ fn reject_invalid_temporal_selection_and_excess_obu_tlayer_id() {
             Err(DecodeError::InvalidTemporalSelection { .. })
         ));
     }
-
     let mut excess_writer = BitWriter::new();
     let mut bumped = false;
     for unit in temporal_units(TLAYER2_DEP_8BIT) {
@@ -553,7 +541,6 @@ fn reject_inter_and_sef_references_violating_tlayer_dependency_map() {
         context(1, 2).decode_hash_report_bytes(&bad_inter, DecodeOptions::default()),
         Err(DecodeError::MalformedSource { .. })
     ));
-
     let obus = parse_annex_b_obus(TLAYER4_SPARSE).unwrap();
     let seq_payload = obus
         .iter()
@@ -563,13 +550,11 @@ fn reject_inter_and_sef_references_violating_tlayer_dependency_map() {
     let seq = parse_sequence_header(&mut BitReader::new(seq_payload, ByteOffset::new(0))).unwrap();
     let num_ref_frames = seq.inter.as_ref().map_or(8, |i| i.num_ref_frames);
     let ref_bits = splot_core::headers::frame::ceil_log2(u32::from(num_ref_frames));
-
     let mut prefix_writer = BitWriter::new();
     for obu in &obus[..=4] {
         write_obu(&mut prefix_writer, obu.header, obu.payload);
     }
     let prefix_through_tl1 = prefix_writer.into_bytes();
-
     let mut rejected_slots = Vec::new();
     let mut accepted_slots = Vec::new();
     for slot in 0..8u32 {
@@ -635,12 +620,10 @@ fn truncated_tl1_continuation_tile_group_fails_closed_recovers_on_flush_and_pass
     let short_cont_payload = &frame1_obus[2].payload[..8];
     write_obu(&mut unit1_writer, frame1_obus[2].header, short_cont_payload);
     let truncated_unit1 = unit1_writer.into_bytes();
-
     let mut truncated_annex_b = Vec::new();
     for (idx, unit) in units.iter().enumerate() {
         truncated_annex_b.extend_from_slice(if idx == 1 { &truncated_unit1 } else { unit });
     }
-
     assert_eq!(
         raw_via_context(&truncated_annex_b, TemporalLayerSelection::BASE_ONLY),
         raw_via_context(TLAYER2_DEP_8BIT, TemporalLayerSelection::BASE_ONLY)
@@ -659,7 +642,6 @@ fn truncated_tl1_continuation_tile_group_fails_closed_recovers_on_flush_and_pass
             )
             .is_err()
     );
-
     let mut decoder = Decoder::new(
         DecoderSettings::default()
             .with_threads(ThreadCount::from(1usize))
@@ -690,7 +672,6 @@ fn truncated_tl1_continuation_tile_group_fails_closed_recovers_on_flush_and_pass
         }
     }
     assert!(saw_err, "truncated TL1 continuation must fail closed");
-
     decoder.flush();
     let mut recovered = Vec::new();
     for unit in &units {

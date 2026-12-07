@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Embedded enhancement layer (`D-3`) decode, 2D dependency selection, streaming,
-//! and fail-closed conformance tests.
 
 #![expect(clippy::unwrap_used)]
 
@@ -284,7 +283,6 @@ fn verify_layer_subset(
         assert_eq!(usize::try_from(frame.visible_luma_width).unwrap(), width);
         assert_eq!(usize::try_from(frame.visible_luma_height).unwrap(), height);
     }
-
     let expected_raw = raw_via_context(bytes, tlayer_selection, mlayer_selection);
     let pics = stream_decode_with_settings(
         bytes,
@@ -425,7 +423,6 @@ fn chunked_annex_b_streaming_and_thread_widths_match_batch() {
                     .decode_raw_bytes(fixture, options, &mut threaded)
                     .unwrap();
                 assert_eq!(threaded, expected, "threads={threads} mismatch");
-
                 let pics = stream_decode_with_settings(
                     fixture,
                     &DecoderSettings::default()
@@ -438,7 +435,6 @@ fn chunked_annex_b_streaming_and_thread_widths_match_batch() {
             }
         }
     }
-
     let hdr = read_obu_header_from_slice(&[0x9D, 0x23], ByteOffset::new(0)).unwrap();
     assert!(hdr.has_header_extension);
     assert_eq!(hdr.obu_type, ObuType::RegularTileGroup);
@@ -457,7 +453,6 @@ fn output_frame_limits_do_not_charge_suppressed_ml0_prerequisites() {
         DecodeLimits::default().with_max_output_frames(DecodeLimitThreshold::max(3)),
     )
     .with_embedded_layer_selection(EmbeddedLayerSelection::OutputMask(0b10));
-
     let report = context(1, 2)
         .decode_hash_report_bytes(MLAYER2_CROSSREF_8BIT, options)
         .unwrap();
@@ -474,12 +469,10 @@ fn output_frame_limits_do_not_charge_suppressed_ml0_prerequisites() {
         report.frames[2].hashes[0].digest_hex,
         CROSSREF_8BIT_FRAMES[5].0
     );
-
     let limited_report = context(1, 2)
         .decode_hash_report_bytes(MLAYER2_CROSSREF_8BIT, limited_options)
         .unwrap();
     assert_eq!(limited_report, report);
-
     let err_options = DecodeOptions::new(
         DecodeLimits::default().with_max_output_frames(DecodeLimitThreshold::max(2)),
     )
@@ -488,7 +481,6 @@ fn output_frame_limits_do_not_charge_suppressed_ml0_prerequisites() {
         context(1, 2).decode_hash_report_bytes(MLAYER2_CROSSREF_8BIT, err_options),
         Err(DecodeError::Limit { .. })
     ));
-
     let pics = stream_decode_with_settings(
         MLAYER2_CROSSREF_8BIT,
         &DecoderSettings::default()
@@ -524,7 +516,6 @@ fn reject_invalid_embedded_selection_and_excess_obu_mlayer_id() {
             Err(DecodeError::InvalidEmbeddedSelection { .. })
         ));
     }
-
     let mut excess_writer = BitWriter::new();
     let mut bumped = false;
     for unit in temporal_units(MLAYER2_CROSSREF_8BIT) {
@@ -560,13 +551,11 @@ fn reject_mlayer_dependency_violation_annex_a_profile_and_missing_lcr() {
     let seq = parse_sequence_header(&mut BitReader::new(seq_payload, ByteOffset::new(0))).unwrap();
     let num_ref_frames = seq.inter.as_ref().map_or(8, |i| i.num_ref_frames);
     let ref_bits = splot_core::headers::frame::ceil_log2(u32::from(num_ref_frames));
-
     let mut prefix_writer = BitWriter::new();
     for obu in &obus[..=4] {
         write_obu(&mut prefix_writer, obu.header, obu.payload);
     }
     let prefix_tu0 = prefix_writer.into_bytes();
-
     let mut rejected_slots = Vec::new();
     let mut accepted_slots = Vec::new();
     for slot in 0..8u32 {
@@ -609,13 +598,11 @@ fn reject_mlayer_dependency_violation_annex_a_profile_and_missing_lcr() {
         !accepted_slots.is_empty(),
         "expected ML0 slot to pass MLayerDependencyMap check (accepted={accepted_slots:?}, rejected={rejected_slots:?})"
     );
-
     let mut bad_profile_seq = seq;
     bad_profile_seq.general.seq_profile_idc = ProfileIdc::from_bits(0);
     let mut seq_bit_writer = BitWriter::new();
     write_sequence_header(&mut seq_bit_writer, &bad_profile_seq).unwrap();
     let bad_seq_payload = seq_bit_writer.into_bytes();
-
     let mut bad_profile_writer = BitWriter::new();
     for obu in &obus {
         if obu.header.obu_type == ObuType::SequenceHeader {
@@ -629,7 +616,6 @@ fn reject_mlayer_dependency_violation_annex_a_profile_and_missing_lcr() {
         context(1, 2).decode_hash_report_bytes(&bad_profile_stream, DecodeOptions::default()),
         Err(DecodeError::MalformedSource { issue }) if issue.spec_section() == Some("A.2")
     ));
-
     for fixture in [MLAYER2_CROSSREF_8BIT, MLAYER2_CROSSREF_10BIT] {
         let mut no_lcr_writer = BitWriter::new();
         for obu in parse_annex_b_obus(fixture).unwrap() {
@@ -655,7 +641,6 @@ fn derived_sef_uses_the_reference_layer_for_output() {
         panic!("Missing AVM frame expectations.");
     };
     let all = [*base, *enhancement, *base, *hidden];
-    // Base-only extraction omits the SEF OBU on the enhancement layer.
     let base_only = [*base, *base];
     for (selection, expected, mask) in [
         (EmbeddedLayerSelection::All, all.as_slice(), 0b11),
@@ -773,7 +758,6 @@ fn reproducible_embedded_fixtures_match_avm() {
                 mask,
             );
         }
-
         if has_temporal_layers {
             verify_layer_subset(
                 fixture,

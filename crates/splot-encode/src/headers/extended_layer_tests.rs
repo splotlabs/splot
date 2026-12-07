@@ -15,7 +15,7 @@ use splot_core::headers::sequence::BitDepthIdc;
 #[test]
 fn extended_layer_tags_all_inter_and_auxiliary_obus() {
     let seq = sequence(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let slots = Slots::after_key(64, 64, 0);
     let refs = slots.view();
     let xlayer = ExtendedLayerId::from_bits(7);

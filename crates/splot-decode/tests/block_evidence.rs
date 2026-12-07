@@ -2,22 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Public decoder checks with expectations from [AVM].
-//! Build AVM with `CONFIG_INSPECTION=1` and feed the IVF packets to `examples/inspect.c`.
-//! Register an `inspect_sb_cb` with `AV2_SET_INSPECTION_CALLBACK`.
-//! In that callback, read the settled nodes in `xd.sbi->ptree_root`.
-//! Use `mi_col` and `mi_row` times `MI_SIZE` for their origins.
-//! In `av2/decoder/inspection.c`, read the block modes, `current_qindex`,
-//! `segment_id`, `mrl_index`, `pb_mv_precision` and `mv` from `MB_MODE_INFO`.
-//! Use `get_ref_frame_map_idx` for the reference slots.
-//! Read stage planes in `av2_decode_tg_tiles_and_wrapup` before deblock and
-//! after each filter. Read `predicted_pixels` with inspection enabled.
-//! For clipped residuals, record the signed input to `highbd_clip_pixel_add`
-//! in the C inverse transform. Compare the resulting output with ordinary AVM.
-//!
-//! For entropy checks, record the value and descending Q15 cutoffs from
-//! `avm_read_symbol` before adaptation in `av2_read_coeffs_txb`. Omit the terminal zero.
-//!
-//! [AVM]: https://github.com/AOMediaCodec/avm/tree/a1ec4594d97028ebc34083ec8346616d697c2fc9
 
 #![expect(clippy::unwrap_used)]
 
@@ -344,7 +328,6 @@ fn frame_range_preserves_coded_order_and_shares_budgets() {
         let first = capture.take().unwrap();
         let second = capture.take().unwrap();
         assert!(capture.take().is_none());
-
         assert_eq!(pictures.len(), 2);
         assert_eq!(first.status, BlockEvidenceStatus::Complete);
         assert_eq!(second.status, final_status);
@@ -448,7 +431,6 @@ fn intrabc_motion_reports_the_source_for_a_padded_block() {
 fn cancellation_between_frames_preserves_the_first_report_and_the_output() {
     let mut ordinary = Decoder::new(settings(1)).unwrap();
     let expected = picture_hashes(&decode(&mut ordinary, SUBPEL).unwrap());
-
     let stop = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::clone(&stop);
     let request = BlockEvidenceRequest::new(|_| true, None, 3, usize::MAX)
@@ -465,7 +447,6 @@ fn cancellation_between_frames_preserves_the_first_report_and_the_output() {
     );
     let first = decoder.wait_picture().unwrap().unwrap();
     assert!(decoder.wait_picture().unwrap().is_none());
-
     assert!(!capture.is_finished());
     stop.store(true, Ordering::Relaxed);
     let inter = reader.next_temporal_unit().unwrap().unwrap();
@@ -478,7 +459,6 @@ fn cancellation_between_frames_preserves_the_first_report_and_the_output() {
     let second = decoder.get_picture().unwrap().unwrap();
     assert!(decoder.get_picture().unwrap().is_none());
     assert_eq!(picture_hashes(&[first, second]), expected);
-
     assert!(capture.is_finished());
     let first = capture.take().unwrap();
     assert_eq!(first.status, BlockEvidenceStatus::Complete);
@@ -511,7 +491,6 @@ fn a_flush_ends_capture_before_the_next_session() {
     assert_eq!(report.status, BlockEvidenceStatus::FrameNotFound);
     assert!(report.frame.is_none());
     assert!(report.records.is_empty());
-
     assert_eq!(decode(&mut decoder, SUBPEL).unwrap().len(), 2);
     assert!(capture.take().is_none());
 }
@@ -560,7 +539,6 @@ fn capture_uses_coded_locations_for_hidden_and_show_existing_frames() {
     assert_eq!((coded.user_data, coded.offset.get()), (17, 27));
     assert_eq!(pictures.len(), 1);
     assert_ne!(pictures[0].provenance().coded, coded);
-
     let repeated =
         include_bytes!("../../../tests/conformance/vectors/valid/syn-frame-sef-families-64x64.ivf");
     let (report, _) = capture(
@@ -633,7 +611,6 @@ fn tile_decode_failure_preserves_the_selected_identity() {
 fn stage_samples_match_avm_and_preserve_output() {
     use splot_decode::block_evidence::{DecodeStage, StageEvidenceStatus};
     use splot_recon::PlaneId;
-
     const EIGHT: &[u8] = include_bytes!(
         "../../../tests/conformance/vectors/valid/syn-2sb-deblock-intra-128x64-q100.ivf"
     );
@@ -663,7 +640,6 @@ fn stage_samples_match_avm_and_preserve_output() {
         (Restoration, 901),
         (Reference, 901),
     ];
-
     let eight_clip: &[(DecodeStage, i32)] =
         &[(Prediction, 225), (Residual, 33), (Reconstruction, 255)];
     let ten_clip: &[(DecodeStage, i32)] =
@@ -676,7 +652,6 @@ fn stage_samples_match_avm_and_preserve_output() {
         (Gdf, 249),
         (Reference, 249),
     ];
-
     let gdf_skipped: &[DecodeStage] = &[Ccso, Restoration];
     for (fixture, index, region, golden, skipped) in [
         (EIGHT, 0, rect(4, 31, 1, 1), eight, &[][..]),
@@ -720,7 +695,6 @@ fn stage_samples_match_avm_and_preserve_output() {
 fn stage_budget_and_cancellation_preserve_normal_output() {
     use splot_decode::block_evidence::StageEvidenceStatus;
     use splot_recon::PlaneId;
-
     let mut normal = Decoder::new(settings(4)).unwrap();
     let base = picture_hashes(&decode(&mut normal, TILES).unwrap());
     for status in [
@@ -746,7 +720,6 @@ fn film_grain_presentation_keeps_the_reference_values() {
     use splot_decode::PictureSamples;
     use splot_decode::block_evidence::DecodeStage;
     use splot_recon::PlaneId;
-
     const GRAIN: &[u8] = include_bytes!(
         "../../../tests/conformance/vectors/valid/syn-3frame-filmgrain-inter-64x64-10bit.ivf"
     );
@@ -765,7 +738,6 @@ fn film_grain_presentation_keeps_the_reference_values() {
         .find(|stage| stage.stage == DecodeStage::Reference)
         .unwrap();
     assert_eq!(actual.samples, [961]);
-
     let sample = |picture: &Picture| match picture.plane(PlaneId::U).unwrap() {
         PictureSamples::Ten(plane) => plane.visible_rows().next().unwrap()[17],
         PictureSamples::Eight(_) => panic!("expected 10-bit film-grain fixture"),
@@ -779,7 +751,6 @@ fn film_grain_presentation_keeps_the_reference_values() {
 #[test]
 fn monochrome_frame_cannot_supply_chroma_stages() {
     use splot_recon::PlaneId;
-
     const MONO: &[u8] = include_bytes!(
         "../../../tests/conformance/vectors/valid/syn-4frame-mono-inter-256x128.ivf"
     );
@@ -824,7 +795,6 @@ fn selected_transform(
 #[test]
 fn entropy_transform_prefix_matches_avm_cdf_rows_and_bypass_values() {
     use splot_decode::block_evidence::{BlockEntropyScope, EntropyCoding};
-
     struct Case {
         fixture: &'static [u8],
         tile: usize,
@@ -934,7 +904,6 @@ fn entropy_transform_prefix_matches_avm_cdf_rows_and_bypass_values() {
 #[test]
 fn block_entropy_attributes_only_transform_reads_to_the_native_plane() {
     use splot_decode::block_evidence::{BlockEntropyScope, BlockEvidenceId};
-
     let block = BlockEvidenceId::new(1, BlockEvidenceTree::Shared, rect(64, 0, 64, 32));
     let (report, _) = capture(
         TILES,
@@ -967,12 +936,10 @@ fn block_entropy_attributes_only_transform_reads_to_the_native_plane() {
 #[test]
 fn entropy_capture_respects_record_byte_and_cancellation_limits() {
     use splot_decode::block_evidence::{BlockEntropyScope, BlockEvidenceId, EntropySymbol};
-
     let block = BlockEvidenceId::new(0, BlockEvidenceTree::Shared, rect(0, 0, 64, 64));
     let scope = BlockEntropyScope::Block(block);
     let mut ordinary = Decoder::new(settings(1)).unwrap();
     let expected = picture_hashes(&decode(&mut ordinary, TILES).unwrap());
-
     for (max_events, max_bytes) in [
         (2, usize::MAX),
         (usize::MAX, 3 * size_of::<EntropySymbol>() - 1),
@@ -989,7 +956,6 @@ fn entropy_capture_respects_record_byte_and_cancellation_limits() {
         assert!(evidence.end_ordinal > evidence.symbols[1].ordinal);
         assert_eq!(picture_hashes(&pictures), expected);
     }
-
     let polls = AtomicUsize::new(0);
     let (report, pictures) = capture(
         TILES,
@@ -1008,7 +974,6 @@ fn entropy_capture_respects_record_byte_and_cancellation_limits() {
 #[test]
 fn entropy_start_ordinal_pages_a_scope_without_changing_records_or_output() {
     use splot_decode::block_evidence::{BlockEntropyEvidence, BlockEntropyScope};
-
     let owners = |evidence: &BlockEntropyEvidence| -> Vec<_> {
         (0..evidence.symbols.len())
             .map(|index| evidence.transform_for(index))
@@ -1039,7 +1004,6 @@ fn entropy_start_ordinal_pages_a_scope_without_changing_records_or_output() {
             let page_len = full.symbols.len().div_ceil(3);
             assert!(page_len > 1, "{scope:?}");
             let full_owners = owners(&full);
-
             let middle = full.symbols.len() / 2;
             let split = full.symbols.iter().position(|read| read.bypass_bits > 1);
             split_reads += usize::from(split.is_some());
@@ -1053,7 +1017,6 @@ fn entropy_start_ordinal_pages_a_scope_without_changing_records_or_output() {
                 assert_eq!(owners(&tail), full_owners[first..]);
                 assert_eq!(tail.end_ordinal, full.end_ordinal);
             }
-
             let (mut start, mut index, mut truncated_middle) = (0, 0, false);
             loop {
                 let (status, page) = part(start, page_len);
@@ -1072,7 +1035,6 @@ fn entropy_start_ordinal_pages_a_scope_without_changing_records_or_output() {
             }
             assert_eq!(index, full.symbols.len());
             assert!(truncated_middle, "{scope:?}");
-
             for start in [full.end_ordinal, u64::MAX] {
                 let (status, empty) = part(start, page_len);
                 assert_eq!(status, BlockEvidenceStatus::Complete);
@@ -1087,7 +1049,6 @@ fn entropy_start_ordinal_pages_a_scope_without_changing_records_or_output() {
 #[test]
 fn entropy_range_keeps_reports_bound_to_their_coded_frames() {
     use splot_decode::block_evidence::{BlockEntropyScope, BlockEvidenceId};
-
     let scope = BlockEntropyScope::Block(BlockEvidenceId::new(
         0,
         BlockEvidenceTree::Shared,
@@ -1098,7 +1059,6 @@ fn entropy_range_keeps_reports_bound_to_their_coded_frames() {
         .with_frame_limit(NonZeroUsize::new(2).unwrap());
     let (mut decoder, capture) = Decoder::new_with_block_evidence(settings(4), request).unwrap();
     let pictures = decode(&mut decoder, SUBPEL).unwrap();
-
     let first = capture.take().unwrap();
     assert_eq!(first.frame.unwrap().provenance, pictures[0].provenance());
     assert_eq!(first.status, BlockEvidenceStatus::Complete);
@@ -1118,7 +1078,6 @@ fn entropy_range_keeps_reports_bound_to_their_coded_frames() {
 #[test]
 fn entropy_keeps_the_chroma_pair_type_unassigned_to_either_transform() {
     use splot_decode::block_evidence::BlockEntropyScope;
-
     const CCTX: &[u8] =
         include_bytes!("../../../tests/conformance/vectors/valid/syn-cctx-444-intra-128x128.ivf");
     let transform = selected_transform(CCTX, 0, PlaneId::U, rect(12, 4, 4, 4));

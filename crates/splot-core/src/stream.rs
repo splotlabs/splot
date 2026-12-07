@@ -2,9 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Container-aware AV2 bitstream input parsing.
-//!
-//! Raw inputs are parsed as Annex B. Inputs beginning with `DKIF` are parsed as
-//! IVF containers (`AV2-IVF-CONTAINER`) whose frame payloads contain Annex B OBUs.
 
 use serde::{Deserialize, Serialize};
 
@@ -89,7 +86,6 @@ fn parse_ivf_bitstream_partial(input: &[u8]) -> ParsedIvfBitstream<'_> {
             error: payload.error,
         });
     }
-
     ParsedIvfBitstream {
         header: parsed.header,
         frames,
@@ -104,7 +100,6 @@ mod tests {
     use crate::span::ByteOffset;
     use crate::test_support::ivf_with_frame;
     use crate::types::ObuType;
-
     #[test]
     fn detects_raw_annex_b() {
         let parsed = parse_bitstream_partial(&[0x01, 0x08]);
@@ -115,7 +110,6 @@ mod tests {
         assert_eq!(raw.obus.len(), 1);
         assert_eq!(raw.obus[0].offset, ByteOffset::new(1));
     }
-
     #[test]
     fn detects_ivf_and_preserves_obu_offsets() {
         let data = ivf_with_frame(&[0x01, 0x08]);
@@ -134,7 +128,6 @@ mod tests {
             ObuType::TemporalDelimiter
         );
     }
-
     #[test]
     fn records_annex_b_error_inside_ivf_frame() {
         let data = ivf_with_frame(&[0x05, 0x08]);
@@ -154,7 +147,6 @@ mod tests {
             }) if offset == ByteOffset::new(45)
         ));
     }
-
     #[test]
     fn parsers_never_panic_on_arbitrary_input() {
         for len in 0..128 {
@@ -168,15 +160,11 @@ mod tests {
 mod proptests {
     use super::*;
     use proptest::prelude::*;
-
     proptest! {
-        /// Container auto-detection and raw Annex B parsing must never panic on arbitrary input.
         #[test]
         fn bitstream_parser_never_panics(data in proptest::collection::vec(any::<u8>(), 0..2048)) {
             let _ = parse_bitstream_partial(&data);
         }
-
-        /// The IVF branch of the container parser must never panic on arbitrary DKIF-prefixed input.
         #[test]
         fn ivf_detected_bitstream_parser_never_panics(
             tail in proptest::collection::vec(any::<u8>(), 0..2048)

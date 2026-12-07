@@ -3,13 +3,12 @@
 
 //! Planner-level `OBU_OPERATING_POINT_SET` selection and dependency closure.
 
-use std::collections::BTreeMap;
-
 use splot_core::annexb::ObuEnvelope;
 use splot_core::bitio::BitReader;
-use splot_core::headers::operating_point_set::{
-    OperatingPointPayload, OperatingPointSet, OpsMlayerInfo, OpsMlayerSource,
-    parse_operating_point_set,
+use splot_core::headers::operating_point_set::{OperatingPointSet, parse_operating_point_set};
+use splot_core::hls_state::ops::{
+    MAX_OP_INDEX, MAX_OPS_ID, OpsStore, OpsViolation, resolve_entry_masks,
+    validate_ops_semantics as validate_ops_core,
 };
 use splot_core::obu::finish_obu_payload;
 use splot_core::span::ByteOffset;
@@ -21,10 +20,6 @@ use super::stream_plan::{
     DecodeSourceIssue, EmbeddedLayerSelection, ExtendedLayerSelection, TemporalLayerSelection,
 };
 use crate::error::{DecodeError, Result};
-
-const MAX_OPS_ID: u8 = 15;
-const MAX_OP_INDEX: u8 = 6;
-const MAX_INHERITANCE_DEPTH: usize = 16;
 
 /// Caller-selected operating point within an `OBU_OPERATING_POINT_SET` (§ 6.10).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -91,7 +86,6 @@ impl OperatingPointSelection {
             }
         }
     }
-
     pub(crate) fn validate_with(
         self,
         temporal: TemporalLayerSelection,
@@ -110,20 +104,19 @@ impl OperatingPointSelection {
         }
         Ok(())
     }
-
     pub(crate) const fn is_none(self) -> bool {
         matches!(self, Self::None)
     }
 
-    const fn target(self) -> Option<(u8, u8, u8)> {
+    const fn target(self) -> Option<(ExtendedLayerId, u8, u8)> {
         match self {
             Self::None => None,
-            Self::Global { ops_id, op_index } => Some((GLOBAL_XLAYER_ID.get(), ops_id, op_index)),
+            Self::Global { ops_id, op_index } => Some((GLOBAL_XLAYER_ID, ops_id, op_index)),
             Self::Local {
                 xlayer_id,
                 ops_id,
                 op_index,
-            } => Some((xlayer_id.get(), ops_id, op_index)),
+            } => Some((xlayer_id, ops_id, op_index)),
         }
     }
 }
@@ -134,12 +127,11 @@ pub(crate) struct ResolvedOpsTarget {
     pub(crate) per_xlayer: Vec<(ExtendedLayerId, [u8; 8])>,
 }
 
-/// Resolves operating point membership as OPS OBUs activate, change, or reset
-/// (AV2 § 6.10.2 and § 6.10.7). Use one tracker per input stream.
+/// Resolves operating point membership as OPS OBUs activate, change, or reset (AV2 § 6.10.2 and § 6.10.7).
 #[derive(Clone, Debug)]
 pub struct OperatingPointTracker {
     selection: OperatingPointSelection,
-    sets: BTreeMap<(u8, u8), OperatingPointSet>,
+    sets: OpsStore<OperatingPointSet>,
     resolved: Option<ResolvedOpsTarget>,
     ever_resolved: bool,
     unavailable_reason: Option<&'static str>,
@@ -149,21 +141,16 @@ impl OperatingPointTracker {
     /// Creates a tracker for a requested operating point.
     ///
     /// # Errors
-    ///
-    /// Returns an error if the OPS ID, local extended layer ID, or operating
-    /// point index is invalid.
+    /// Returns an error if the OPS ID, local extended layer ID, or operating point index is invalid.
     pub fn new(selection: OperatingPointSelection) -> Result<Self> {
         selection.validate()?;
         Ok(Self::from_valid_selection(selection))
     }
 
-    /// Observes an OBU in stream order. Only a base-layer OPS OBU can update
-    /// the tracker.
+    /// Observes an OBU in stream order.
     ///
     /// # Errors
-    ///
-    /// Returns an error if the OPS cannot activate in the decoder. After an
-    /// error, previous membership is unavailable until a reset or update.
+    /// Returns an error if the OPS cannot activate in the decoder.
     pub fn observe(&mut self, obu: &ObuEnvelope<'_>) -> Result<()> {
         if self.selection.is_none() || !Self::accepts(obu) {
             return Ok(());
@@ -178,7 +165,6 @@ impl OperatingPointTracker {
     }
 
     /// Returns the reason why the requested operating point is unavailable.
-    /// A selection of [`OperatingPointSelection::None`] has no reason.
     #[must_use]
     pub const fn unavailable_reason(&self) -> Option<&'static str> {
         if self.selection.is_none() {
@@ -188,12 +174,6 @@ impl OperatingPointTracker {
     }
 
     /// Returns a concrete layer triple's membership at the last observed OBU.
-    /// Returns `None` if there is no resolved operating point.
-    ///
-    /// Membership describes the decoder's OPS filter. A local selection
-    /// filters embedded and temporal layers only within its own extended
-    /// layer. Frame-level decode, dependency
-    /// availability, and conformance checks can still reject the stream.
     #[must_use]
     pub fn contains(
         &self,
@@ -213,31 +193,26 @@ impl OperatingPointTracker {
         };
         Some(masks[usize::from(mlayer.get())] & (1 << tlayer.get()) != 0)
     }
-
     pub(crate) fn accepts(obu: &ObuEnvelope<'_>) -> bool {
         obu.header.obu_type == ObuType::OperatingPointSet
             && obu.header.temporal_layer_id == TemporalLayerId::BASE
             && obu.header.embedded_layer_id == EmbeddedLayerId::BASE
     }
-
     pub(crate) fn from_valid_selection(selection: OperatingPointSelection) -> Self {
         Self {
             selection,
-            sets: BTreeMap::new(),
+            sets: OpsStore::default(),
             resolved: None,
             ever_resolved: false,
             unavailable_reason: Some("requested operating point is not present before frames"),
         }
     }
-
     pub(crate) const fn is_resolved(&self) -> bool {
         self.resolved.is_some()
     }
-
     pub(crate) const fn ever_resolved(&self) -> bool {
         self.ever_resolved
     }
-
     pub(crate) fn is_xlayer_selected(&self, xlayer: ExtendedLayerId) -> bool {
         let id = xlayer.get();
         if id > 30 {
@@ -251,7 +226,6 @@ impl OperatingPointTracker {
             OperatingPointSelection::Global { .. } | OperatingPointSelection::None => false,
         }
     }
-
     pub(crate) fn should_fail_unavailable_frame(&self, xlayer: ExtendedLayerId) -> bool {
         if self.resolved.is_some() {
             return false;
@@ -262,7 +236,6 @@ impl OperatingPointTracker {
             OperatingPointSelection::Local { xlayer_id, .. } => xlayer_id == xlayer,
         }
     }
-
     pub(crate) fn unavailable_error(&self, offset: ByteOffset) -> DecodeError {
         let message = self
             .unavailable_reason
@@ -272,13 +245,11 @@ impl OperatingPointTracker {
             issue: DecodeSourceIssue::frame_unit_conformance(offset, None, "6.10.1", message),
         }
     }
-
     pub(crate) fn resolved_entries(&self) -> &[(ExtendedLayerId, [u8; 8])] {
         self.resolved
             .as_ref()
             .map_or(&[][..], |resolved| &resolved.per_xlayer)
     }
-
     pub(crate) fn apply_obu(&mut self, envelope: ObuEnvelope<'_>) -> Result<()> {
         let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
         let ops = parse_operating_point_set(&mut reader, envelope.header.extended_layer_id)
@@ -302,20 +273,11 @@ impl OperatingPointTracker {
             ),
         })?;
         validate_ops_semantics(&ops, envelope.offset)?;
-
-        let key_xlayer = ops.xlayer_id.get();
-        if ops.reset_flag {
-            if ops.xlayer_id.is_global() {
-                self.sets.clear();
-            } else {
-                self.sets.retain(|&(x, _), _| x != key_xlayer);
-            }
-        }
-        if ops.ops_cnt == 0 {
-            self.sets.remove(&(key_xlayer, ops.ops_id));
-        } else {
-            self.sets.insert((key_xlayer, ops.ops_id), ops);
-        }
+        let reset = ops.reset_flag;
+        let xlayer = ops.xlayer_id;
+        let ops_id = ops.ops_id;
+        let record = (ops.ops_cnt > 0).then_some(ops);
+        self.sets.apply(xlayer, ops_id, reset, record);
         self.recompute_resolved();
         Ok(())
     }
@@ -326,7 +288,7 @@ impl OperatingPointTracker {
             self.unavailable_reason = None;
             return;
         };
-        let Some(ops) = self.sets.get(&(key_xlayer, ops_id)) else {
+        let Some(ops) = self.sets.get(key_xlayer, ops_id) else {
             self.resolved = None;
             self.unavailable_reason =
                 Some("requested operating point set is missing or has been reset");
@@ -340,7 +302,7 @@ impl OperatingPointTracker {
         };
         let mut per_xlayer = Vec::with_capacity(payload.xlayer_entries.len());
         for entry in &payload.xlayer_entries {
-            let Ok(masks) =
+            let Some(masks) =
                 resolve_entry_masks(&self.sets, key_xlayer, ops_id, op_index, entry.xlayer_id)
             else {
                 self.resolved = None;
@@ -361,143 +323,71 @@ impl OperatingPointTracker {
 }
 
 pub(crate) fn validate_ops_semantics(ops: &OperatingPointSet, offset: ByteOffset) -> Result<()> {
-    if ops.has_nonzero_local_reserved_bits() {
-        return Err(DecodeError::MalformedSource {
-            issue: DecodeSourceIssue::sequence_header_conformance(
-                offset,
-                "6.10.2",
-                format!(
-                    "local OPS {} has non-zero ops_reserved_2bits",
-                    ops.xlayer_id.get()
-                ),
-            ),
-        });
-    }
-    if ops.has_reserved_mlayer_info_idc() {
-        return Err(DecodeError::MalformedSource {
-            issue: DecodeSourceIssue::sequence_header_conformance(
-                offset,
-                "6.10.2",
-                format!(
-                    "global OPS {} uses reserved ops_mlayer_info_idc 3",
-                    ops.ops_id
-                ),
-            ),
-        });
-    }
-    for payload in &ops.payloads {
-        validate_ops_payload(ops, payload, offset)?;
-    }
-    Ok(())
-}
-
-fn validate_ops_payload(
-    ops: &OperatingPointSet,
-    payload: &OperatingPointPayload,
-    offset: ByteOffset,
-) -> Result<()> {
-    if payload.has_size_mismatch() {
-        return Err(DecodeError::MalformedSource {
-            issue: DecodeSourceIssue::sequence_header_conformance(
-                offset,
-                "6.10.2",
-                format!(
-                    "OPS {} payload {} declared {} bytes but parsed {} bytes",
-                    ops.ops_id,
-                    payload.index,
-                    payload.declared_size_bytes,
-                    payload.computed_size_bytes
-                ),
-            ),
-        });
-    }
-    for entry in &payload.xlayer_entries {
-        if let Some(ptl) = &entry.ptl_info
-            && ptl.reserved_2bits != 0
-        {
-            return Err(DecodeError::MalformedSource {
-                issue: DecodeSourceIssue::sequence_header_conformance(
-                    offset,
-                    "6.10.4",
-                    format!(
-                        "OPS {} payload {} xlayer {} has non-zero ops_ptl_reserved_2bits",
-                        ops.ops_id,
-                        payload.index,
-                        entry.xlayer_id.get()
-                    ),
-                ),
-            });
-        }
-        if let OpsMlayerSource::Inherited {
-            embedded_ops_id,
-            embedded_op_index,
-        } = entry.mlayer
-            && embedded_ops_id == ops.ops_id
-            && (embedded_op_index >= ops.ops_cnt || embedded_op_index >= payload.index)
-        {
-            return Err(DecodeError::MalformedSource {
-                issue: DecodeSourceIssue::sequence_header_conformance(
-                    offset,
-                    "6.10.2",
-                    format!(
-                        "OPS {} payload {} self-inheritance index {} is invalid",
-                        ops.ops_id, payload.index, embedded_op_index
-                    ),
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn resolve_entry_masks(
-    sets: &BTreeMap<(u8, u8), OperatingPointSet>,
-    key_xlayer: u8,
-    mut cur_ops_id: u8,
-    mut cur_op_index: u8,
-    target_xlayer: ExtendedLayerId,
-) -> core::result::Result<[u8; 8], ()> {
-    for _ in 0..MAX_INHERITANCE_DEPTH {
-        let ops = sets.get(&(key_xlayer, cur_ops_id)).ok_or(())?;
-        let payload = ops.payloads.get(usize::from(cur_op_index)).ok_or(())?;
-        let entry = payload
-            .xlayer_entries
-            .iter()
-            .find(|entry| entry.xlayer_id == target_xlayer)
-            .ok_or(())?;
-        match &entry.mlayer {
-            OpsMlayerSource::Absent => return Ok([0x0F; 8]),
-            OpsMlayerSource::Explicit(info) => return Ok(masks_from_ops_mlayer(info)),
-            OpsMlayerSource::Inherited {
-                embedded_ops_id,
-                embedded_op_index,
-            } => {
-                if *embedded_ops_id == cur_ops_id && *embedded_op_index >= cur_op_index {
-                    return Err(());
-                }
-                cur_ops_id = *embedded_ops_id;
-                cur_op_index = *embedded_op_index;
+    let mut first = None;
+    validate_ops_core(
+        ops,
+        false,
+        |_| None,
+        |violation| {
+            if first.is_none() {
+                first = Some(violation);
             }
-            _ => return Err(()),
-        }
-    }
-    Err(())
-}
-
-fn masks_from_ops_mlayer(info: &OpsMlayerInfo) -> [u8; 8] {
-    let mut masks = [0u8; 8];
-    for &(mlayer, tlayer_mask) in &info.tlayer_maps {
-        if mlayer < 8 && (info.mlayer_map & (1u8 << mlayer)) != 0 {
-            masks[usize::from(mlayer)] = tlayer_mask & 0x0F;
-        }
-    }
-    masks
+        },
+    );
+    let Some(violation) = first else {
+        return Ok(());
+    };
+    let (spec, msg) = match violation {
+        OpsViolation::LocalReservedBits { xlayer_id, .. } => (
+            "6.10.2",
+            format!("local OPS {xlayer_id} has non-zero ops_reserved_2bits"),
+        ),
+        OpsViolation::ReservedMlayerInfoIdc { ops_id } => (
+            "6.10.2",
+            format!("global OPS {ops_id} uses reserved ops_mlayer_info_idc 3"),
+        ),
+        OpsViolation::PayloadSizeMismatch {
+            ops_id,
+            payload_index,
+            declared,
+            computed,
+        } => (
+            "6.10.2",
+            format!(
+                "OPS {ops_id} payload {payload_index} declared {declared} bytes but parsed {computed} bytes"
+            ),
+        ),
+        OpsViolation::PtlReservedBits {
+            ops_id,
+            payload_index,
+            xlayer_id,
+            ..
+        } => (
+            "6.10.4",
+            format!(
+                "OPS {ops_id} payload {payload_index} xlayer {xlayer_id} has non-zero ops_ptl_reserved_2bits"
+            ),
+        ),
+        OpsViolation::InheritedOpIndexOutOfRange {
+            ops_id,
+            payload_index,
+            ref_op_index,
+            ..
+        } => (
+            "6.10.2",
+            format!(
+                "OPS {ops_id} payload {payload_index} self-inheritance index {ref_op_index} is invalid"
+            ),
+        ),
+    };
+    Err(DecodeError::MalformedSource {
+        issue: DecodeSourceIssue::sequence_header_conformance(offset, spec, msg),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn tracker_clears_a_cancelled_local_selection() {
         let stream = include_bytes!(
@@ -524,7 +414,6 @@ mod tests {
         tracker.observe(&cancel).unwrap();
         assert_eq!(membership(&tracker), None);
     }
-
     #[test]
     fn tracker_resolves_inherited_global_membership_from_stream() {
         let stream = include_bytes!(

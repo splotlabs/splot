@@ -9,7 +9,8 @@
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{
-    FrameHeaderParseInput, FrameReferenceStateView, FrameSize, parse_frame_header_core,
+    FrameHeaderParseInput, FrameSize, FrameType, RefSlotFacts, RefSlotState, ReferenceHeaderState,
+    parse_frame_header_core,
 };
 use splot_core::headers::sequence::parse_sequence_header;
 use splot_core::span::ByteOffset;
@@ -137,17 +138,7 @@ fn parse_stream_headers(annexb: &[u8]) -> (Vec<FrameSize>, Vec<FrameSize>) {
     let parsed = parse_annex_b_obus_partial(annexb);
     assert!(parsed.error.is_none(), "parse error: {:?}", parsed.error);
     let mut seq = None;
-    let mut valid = [false; 8];
-    let mut hints = [0u32; 8];
-    let mut lsbs = [0u32; 8];
-    let mut widths = [0u32; 8];
-    let mut heights = [0u32; 8];
-    let mut base_q = [0u32; 8];
-    let mut deltas = [[0i32; 2]; 8];
-    let mut shown = [true; 8];
-    let mut hidden = [false; 8];
-    let mut counters = [0u32; 8];
-    let mut is_inter = [false; 8];
+    let mut refs = ReferenceHeaderState::empty(8);
     let mut next_counter = 0u32;
     let mut bridges = Vec::new();
     let mut coded = Vec::new();
@@ -160,12 +151,6 @@ fn parse_stream_headers(annexb: &[u8]) -> (Vec<FrameSize>, Vec<FrameSize>) {
             }
             ObuType::ClosedLoopKey | ObuType::RegularTileGroup | ObuType::BridgeFrame => {
                 let active_sequence = seq.as_ref().expect("sequence header before frame");
-                let refs = FrameReferenceStateView::from_slots_with_base_q_idx(
-                    &valid, &hints, &widths, &heights, &base_q,
-                )
-                .with_quantizer_delta_state(&deltas)
-                .with_single_layer_order_hint_state(&lsbs, &hidden, &shown)
-                .with_primary_reference_state(&counters, &is_inter);
                 let mut reader = BitReader::new(obu.payload, ByteOffset::new(0));
                 if obu.header.obu_type != ObuType::BridgeFrame {
                     assert!(
@@ -182,7 +167,7 @@ fn parse_stream_headers(annexb: &[u8]) -> (Vec<FrameSize>, Vec<FrameSize>) {
                         first_picture_in_tu: true,
                         active_sequence: Some(active_sequence),
                         mfh_record: None,
-                        reference_state: refs,
+                        reference_state: Some(&refs),
                     },
                 )
                 .unwrap();
@@ -201,7 +186,7 @@ fn parse_stream_headers(annexb: &[u8]) -> (Vec<FrameSize>, Vec<FrameSize>) {
                     coded.push(size);
                 }
                 if obu.header.obu_type == ObuType::ClosedLoopKey {
-                    valid = [false; 8];
+                    refs.clk_reset(8);
                 }
                 let refresh = core.refresh_frame_flags.unwrap_or(1);
                 let oh = core.display_order_hint().unwrap_or(0);
@@ -210,18 +195,26 @@ fn parse_stream_headers(annexb: &[u8]) -> (Vec<FrameSize>, Vec<FrameSize>) {
                 let mut first = true;
                 for slot in 0..8 {
                     if (refresh >> slot) & 1 != 0 {
-                        valid[slot] = !is_clk || first;
+                        if !is_clk || first {
+                            let mut facts = RefSlotFacts::minimal(size.width, size.height, oh);
+                            facts.order_hint_lsb = oh & 0xFF;
+                            facts.base_q_idx = qp.base_q_idx;
+                            facts.delta_q_u_ac = qp.delta_q_u_ac;
+                            facts.delta_q_v_ac = qp.delta_q_v_ac;
+                            facts.immediate_output_frame =
+                                core.immediate_output_frame == Some(true);
+                            facts.implicit_output_frame = core.implicit_output_frame == Some(true);
+                            facts.frame_type = if is_clk {
+                                FrameType::Key
+                            } else {
+                                FrameType::Inter
+                            };
+                            refs.slots[slot] = RefSlotState::Valid(facts);
+                        } else {
+                            refs.slots[slot] = RefSlotState::Invalid;
+                        }
                         first = false;
-                        hints[slot] = oh;
-                        lsbs[slot] = oh & 0xFF;
-                        widths[slot] = size.width;
-                        heights[slot] = size.height;
-                        base_q[slot] = qp.base_q_idx;
-                        deltas[slot] = [qp.delta_q_u_ac, qp.delta_q_v_ac];
-                        shown[slot] = core.immediate_output_frame == Some(true);
-                        hidden[slot] = core.implicit_output_frame == Some(true);
-                        counters[slot] = next_counter;
-                        is_inter[slot] = !is_clk;
+                        refs.counters[slot] = next_counter;
                     }
                 }
                 next_counter += 1;

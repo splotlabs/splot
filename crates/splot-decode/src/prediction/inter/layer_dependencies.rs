@@ -4,7 +4,7 @@
 //! Temporal and embedded layer validation for coded inter, SEF, and TIP frames (§ 6.2.2 / § 6.17.2).
 
 use splot_core::annexb::ObuEnvelope;
-use splot_core::headers::frame::{FrameHeaderCore, FrameReferenceStateView};
+use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::obu::ObuHeader;
 use splot_core::span::ByteOffset;
@@ -15,53 +15,15 @@ use crate::Result;
 
 impl ReferenceMetadata {
     pub fn slot_tlayer_id(&self, slot: usize) -> Option<TemporalLayerId> {
-        self.ref_tlayer_id
-            .get(slot)
-            .copied()
-            .map(TemporalLayerId::from_bits)
+        self.header_state
+            .slot_facts_or_default(slot)
+            .map(|f| TemporalLayerId::from_bits(f.tlayer_id))
     }
 
     pub fn slot_mlayer_id(&self, slot: usize) -> Option<EmbeddedLayerId> {
-        self.ref_mlayer_id
-            .get(slot)
-            .copied()
-            .map(EmbeddedLayerId::from_bits)
-    }
-
-    pub fn header_view(&self) -> FrameReferenceStateView<'_> {
-        let view = FrameReferenceStateView::from_slots_with_base_q_idx(
-            &self.ref_valid,
-            &self.ref_order_hint,
-            &self.ref_frame_width,
-            &self.ref_frame_height,
-            &self.ref_base_q_idx,
-        )
-        .with_quantizer_delta_state(&self.ref_chroma_ac_deltas)
-        .with_primary_reference_state(&self.ref_counter, &self.ref_is_inter)
-        .with_long_term_id_state(&self.ref_long_term_id)
-        .with_global_motion_state(
-            &self.ref_num_total_refs,
-            &self.saved_global_motion_order_hints,
-            &self.saved_global_motion_params,
-        )
-        .with_single_layer_order_hint_state(
-            &self.ref_order_hint_lsbs,
-            &self.ref_implicit_output_frame,
-            &self.ref_immediate_output_frame,
-        )
-        .with_lr_frame_filter_class_counts(&self.lr_frame_filter_class_counts)
-        .with_lr_frame_filter_taps(self.lr_frame_filter_taps.as_deref().unwrap_or_default())
-        .with_allowed_frames(self.allowed_frames);
-        let view = if self.ref_tlayer_id.is_empty() {
-            view
-        } else {
-            view.with_tlayer_id_state(&self.ref_tlayer_id)
-        };
-        if self.ref_mlayer_id.is_empty() {
-            view
-        } else {
-            view.with_mlayer_id_state(&self.ref_mlayer_id)
-        }
+        self.header_state
+            .slot_facts_or_default(slot)
+            .map(|f| EmbeddedLayerId::from_bits(f.mlayer_id))
     }
 }
 
@@ -156,7 +118,7 @@ pub(super) fn validate_sef_layer_dependency(
         return Ok(());
     };
     let slot_idx = usize::try_from(slot).unwrap_or(usize::MAX);
-    if reference.ref_valid.get(slot_idx) != Some(&true) {
+    if !reference.header_state.is_valid(slot_idx) {
         return Err(malformed_frame_header(
             offset,
             frame_index,
@@ -192,7 +154,7 @@ pub(super) fn validate_inter_layer_dependencies(
     let count = usize::try_from(inter.num_total_refs.unwrap_or(0)).unwrap_or(usize::MAX);
     for &slot in inter.ref_frame_idx.iter().take(count) {
         let slot_idx = slot as usize;
-        if reference.ref_valid.get(slot_idx) != Some(&true) {
+        if !reference.header_state.is_valid(slot_idx) {
             continue;
         }
         validate_slot_layer_dependencies(

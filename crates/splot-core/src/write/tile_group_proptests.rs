@@ -8,7 +8,6 @@ mod proptests {
     use crate::headers::tile_group::parse_tile_group_structure;
     use crate::span::ByteOffset;
     use proptest::prelude::*;
-
     prop_compose! {
         fn arbitrary_valid()(
             cols_log2 in 0u8..=6,
@@ -25,7 +24,6 @@ mod proptests {
             frac_end in Just(frac_end),
         ) -> (TileGroupLayout, TileGroupStructure) {
             let layout = TileGroupLayout::new(num_tiles, 1, cols_log2, rows_log2);
-
             let range_written = num_tiles > 1 && flag;
             let structure = if range_written {
                 let a = (u64::from(frac_start) % u64::from(num_tiles)) as u32;
@@ -52,10 +50,7 @@ mod proptests {
             (layout, structure)
         }
     }
-
     proptest! {
-        /// Every valid (layout, structure) the writer accepts round-trips: the emitted bytes
-        /// reparse to the same syntax fields with a Complete outcome.
         #[test]
         fn valid_structure_round_trips((layout, s) in arbitrary_valid()) {
             let mut writer = BitWriter::new();
@@ -72,10 +67,6 @@ mod proptests {
             prop_assert_eq!(parsed.tg_end, s.tg_end);
             prop_assert_eq!(parsed.outcome, TileGroupStructureOutcome::Complete);
         }
-
-        /// The writer never panics on an arbitrary constructed model — incl. huge num_tiles,
-        /// out-of-range tg_start/tg_end, out-of-domain log2 sizes, and a Truncated outcome — and a
-        /// rejected write leaves `bit_len() == 0` (reject-before-write).
         #[test]
         fn writer_never_panics(
             tile_cols in any::<u32>(),
@@ -129,13 +120,8 @@ mod payload_proptests {
     use super::*;
     use crate::headers::tile_group::{TileFraming, parse_tile_group_framing};
     use proptest::prelude::*;
-
     use super::payload_tests::build_region;
-
     proptest! {
-        /// Every conformant framing round-trips: build a region from arbitrary in-range tile sizes,
-        /// parse it, write the framing back, and assert the bytes are byte-exact and a reparse is
-        /// value-equal to the original framing.
         #[test]
         fn payload_round_trips(
             tile_size_bytes in 1u32..=4,
@@ -147,7 +133,6 @@ mod payload_proptests {
             let framing = parse_tile_group_framing(&region, 0, tg_end, tile_size_bytes, false);
             prop_assert_eq!(framing.defect, None);
             prop_assert_eq!(framing.tiles.len(), tile_sizes.len());
-
             let tile_data: Vec<&[u8]> = framing
                 .tiles
                 .iter()
@@ -157,21 +142,14 @@ mod payload_proptests {
                     &region[start..end]
                 })
                 .collect();
-
             let mut writer = BitWriter::new();
             write_tile_group_payload(&mut writer, &framing, &tile_data, tile_size_bytes, false)
                 .unwrap();
             let bytes = writer.into_bytes();
             prop_assert_eq!(&bytes, &region);
-
             let reparsed = parse_tile_group_framing(&bytes, 0, tg_end, tile_size_bytes, false);
             prop_assert_eq!(reparsed, framing);
         }
-
-        /// The writer never panics on an arbitrary constructed framing — incl. out-of-domain
-        /// TileSizeBytes, zero-size tiles, count/length mismatches, is_bridge, and a defect — and a
-        /// rejected write leaves `bit_len() == 0` (reject-before-write). On success the emitted bytes
-        /// reparse to the same framing (the writer only accepts reproducible models).
         #[test]
         fn writer_never_panics(
             sizes in proptest::collection::vec(0u64..=400, 0..=6),
@@ -208,13 +186,11 @@ mod payload_proptests {
                 None
             };
             let framing = TileGroupFraming { tiles, defect };
-
             let mut owned: Vec<Vec<u8>> = sizes.iter().map(|&s| vec![0u8; s as usize]).collect();
             if extra_data {
                 owned.push(vec![0u8]);
             }
             let tile_data: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
-
             let mut writer = BitWriter::new();
             match write_tile_group_payload(
                 &mut writer,
