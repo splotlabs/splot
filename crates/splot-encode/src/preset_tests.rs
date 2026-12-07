@@ -522,6 +522,44 @@ fn restoration_unit_sizes_with_disabled_luma_tools() {
     }
 }
 
+/// `segmentation = 2` with `primary_ref_choose` (default at p0) keeps the
+/// explicit header when `PRIMARY_REF_CHOOSE` would derive `PRIMARY_REF_NONE`,
+/// and encodes and decodes across both key-referenced and inter-referenced
+/// frames.
+#[test]
+fn ext_segmentation_with_primary_ref_choose_encodes_and_decodes() {
+    let mut config = Config::new(24, 16);
+    config.preset = Preset::new(0).unwrap();
+    config.threads = splot_parallel::ThreadCount::from_count_or_auto(1);
+    config.preset_overrides = vec![("segmentation".into(), "2".into())];
+    let mut encoder = Encoder::new(config.clone()).unwrap();
+    for pts in 0..4 {
+        let luma = (0..24 * 16).map(|i| ((i * 37 + i / 24 * 91 + pts * 13) % 97) as u16 + 60);
+        let planes = [luma.collect(), vec![128; 12 * 8], vec![120; 12 * 8]];
+        encoder
+            .send_frame(SourceFrame::new(&config, pts as u64, planes).unwrap())
+            .unwrap();
+    }
+    encoder.flush().unwrap();
+    let mut stream = Vec::new();
+    while let Some(packet) = encoder.receive_packet().unwrap() {
+        stream.extend_from_slice(&packet.data);
+    }
+    assert!(!stream.is_empty());
+    let ctx = splot_decode::DecodeContext::new(splot_decode::DecodeRuntimeConfig::new(
+        splot_parallel::ThreadCount::from(1),
+    ))
+    .unwrap();
+    let mut decoded = Vec::new();
+    ctx.decode_raw_bytes(
+        &stream,
+        splot_decode::DecodeOptions::default(),
+        &mut decoded,
+    )
+    .unwrap();
+    assert_eq!(decoded.len(), 4 * (24 * 16 + 2 * 12 * 8));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
