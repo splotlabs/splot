@@ -615,6 +615,43 @@ impl EncoderInterTile {
         }
     }
 
+    /// Resets neighbour grids, banks, and records for a reused wavefront row facade.
+    pub(crate) fn reset_for_row(
+        &mut self,
+        rows: core::ops::Range<usize>,
+        cols: core::ops::Range<usize>,
+        qindex: u32,
+    ) -> core::result::Result<(), &'static str> {
+        self.grid
+            .reset_for_tile(
+                rows.clone(),
+                cols.clone(),
+                SbRowWindow::WHOLE_TILE_SB_H4,
+                NeighbourGridMode::Motion,
+            )
+            .map_err(|_| "neighbour grid size")?;
+        if let Some(intrabc) = &mut self.intrabc {
+            intrabc
+                .reset_for_tile(
+                    (self.mi_rows, self.mi_cols),
+                    rows,
+                    cols,
+                    &self.sequence,
+                    true,
+                    true,
+                )
+                .map_err(|_| "intra block copy state")?;
+        }
+        self.warp_bank = WarpParamBank::new();
+        if let Some(bank) = &mut self.ref_mv_bank {
+            *bank = RefMvBank::new();
+        }
+        self.tip_records.clear();
+        self.tip_trial_records.clear();
+        self.qindex = qindex;
+        Ok(())
+    }
+
     /// Saves the state a leaf inside `footprint` can change; with `since`, an
     /// older live checkpoint, it stays valid after a rollback to `since`.
     pub(crate) fn checkpoint(

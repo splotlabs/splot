@@ -123,6 +123,24 @@ impl Segments {
             .and_then(|features| features.get(feature))
             .is_some_and(|f| f.enabled)
     }
+
+    /// Resets per-tile segment ids and counters for a reused wavefront row facade.
+    pub(super) fn reset(
+        &mut self,
+        tile: (Range<usize>, Range<usize>),
+        base_q_idx: u32,
+    ) -> Result<()> {
+        self.ids =
+            TileSegmentIdState::new_for_tile(tile.0, tile.1).map_err(rule("segment id state"))?;
+        self.planned = 0;
+        self.leaf = 0;
+        self.current_qindex = base_q_idx;
+        self.coded = 0;
+        self.predicted_coded = 0;
+        self.predicted_hits = 0;
+        self.ext_coded = 0;
+        Ok(())
+    }
 }
 
 impl IntraTileSyntax {

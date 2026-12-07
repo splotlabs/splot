@@ -187,6 +187,18 @@ impl KeyFrameTileWriter {
         self.written = row * self.sb_cols;
     }
 
+    /// Resets per-row syntax state and moves to superblock row `row`, reusing
+    /// this writer's tile workspace and scratch allocations.
+    pub(crate) fn reset_for_row(
+        &mut self,
+        row: usize,
+        initial_cdfs: Option<&crate::encoder_syntax::SavedTileCdfs>,
+    ) -> Result<()> {
+        self.syntax.reset_for_row(initial_cdfs)?;
+        self.written = row * self.sb_cols;
+        Ok(())
+    }
+
     /// Sets the § 5.19 `BruTileActive` flag of this tile for a `use_bru == 1` frame.
     #[cold]
     #[inline(never)]
