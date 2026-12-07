@@ -822,6 +822,13 @@ fn inspect_frame_obu(
         return Ok(());
     }
 
+    if core.frame_type == Some(FrameType::Switch) && core.restricted_prediction_switch == Some(true)
+    {
+        ref_order.restrict_for_switch(
+            obu.header.embedded_layer_id,
+            seq.general.mlayer_dependency_map.presence_map(),
+        );
+    }
     let resolved_full_hint = if oh_bits == 0 {
         Some(0)
     } else {

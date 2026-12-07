@@ -56,6 +56,7 @@ mod ancillary;
 mod frames;
 pub(crate) mod layer_metadata;
 mod layers;
+mod reference_state;
 mod sequence;
 mod temporal_unit;
 #[cfg(test)]
@@ -64,6 +65,7 @@ mod tests;
 use self::ancillary::*;
 use self::frames::*;
 use self::layers::*;
+use self::reference_state::*;
 pub(crate) use self::sequence::parse_external_hls;
 use self::sequence::*;
 use self::temporal_unit::*;

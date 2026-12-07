@@ -546,6 +546,20 @@ pub(super) fn parse_core_body_with_reader<O: SyntaxObserver>(
     }
     core.reached_qm_reset = obu_type == ObuType::RasFrame
         || (obu_type == ObuType::Switch && core.restricted_prediction_switch == Some(true));
+    let mut restricted_ref_state = None;
+    let reference_state = if frame_type == FrameType::Switch
+        && core.restricted_prediction_switch == Some(true)
+        && let Some(state) = reference_state
+    {
+        let mut copy = state.clone();
+        copy.restrict_for_switch(
+            layer_ids.mlayer,
+            seq.general.mlayer_dependency_map.presence_map(),
+        );
+        Some(&*restricted_ref_state.insert(copy))
+    } else {
+        reference_state
+    };
     let immediate_output_frame = sr.read_flag_or(
         obu_type != ObuType::OpenLoopKey,
         "immediate_output_frame",
