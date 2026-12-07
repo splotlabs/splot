@@ -8,18 +8,43 @@ use splot_recon::{
     Plane, PlaneSize, wedge_mask_into_with,
 };
 
-fn compound_recycler_box<T: 'static>() -> Option<*const ()> {
-    MC_SAMPLES_RECYCLER.with(|cell| {
-        cell.borrow()
-            .iter()
-            .flatten()
-            .find(|any| (any.as_ref() as &dyn std::any::Any).is::<Vec<T>>())
-            .map(|any| std::ptr::from_ref::<dyn std::any::Any>(any.as_ref()).cast::<()>())
+fn reset_mc_tls() {
+    COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
+    MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
+}
+
+fn dispatch<T: ReconSample + Send>(
+    workspace: &mut CurrentFrameWorkspace<T>,
+    params: InterBlockParams<'_, T>,
+) {
+    crate::test_support::with_auto_backend!(backend => {
+        motion_compensate_inter_block_into(
+            backend,
+            &mut CurrentFrameSurface::Frame(workspace),
+            params,
+            ByteOffset::new(0),
+        )
     })
+    .expect("inter block dispatch");
+}
+
+fn shifted_references(width: usize, height: usize) -> [DecodedFrame<u8>; 2] {
+    let pat = |x: usize, y: usize| ((x * 19 + y * 37 + x * y * 3) % 251) as u8;
+    let y0: Vec<u8> = (0..height)
+        .flat_map(|y| (0..width).map(move |x| pat(x, y)))
+        .collect();
+    let y1: Vec<u8> = (0..height)
+        .flat_map(|y| (0..width).map(move |x| pat((x + 2).min(width - 1), y)))
+        .collect();
+    let chroma = vec![128; width.div_ceil(2) * height.div_ceil(2)];
+    [
+        frame(width, height, y0, chroma.clone(), chroma.clone()),
+        frame(width, height, y1, chroma.clone(), chroma),
+    ]
 }
 
 #[test]
-fn motion_compensation_planes_follow_output_chroma_format() {
+fn motion_compensation_planes_and_chroma_geometry() {
     assert_eq!(
         mc_planes(PixelFormat::Yuv420),
         [(PlaneId::Y, 0, 0), (PlaneId::U, 1, 1), (PlaneId::V, 1, 1)]
@@ -31,6 +56,14 @@ fn motion_compensation_planes_follow_output_chroma_format() {
     assert_eq!(
         mc_planes(PixelFormat::Yuv444),
         [(PlaneId::Y, 0, 0), (PlaneId::U, 0, 0), (PlaneId::V, 0, 0)]
+    );
+    assert_eq!(
+        McBlockRect::from_luma_rect(0, 0, 17, 19).plane_rect(PlaneId::U, 1, 1),
+        (0, 0, 9, 10)
+    );
+    assert_eq!(
+        McBlockRect::from_luma_rect(1, 1, 8, 8).plane_rect(PlaneId::V, 1, 1),
+        (0, 0, 5, 5)
     );
 }
 
@@ -49,373 +82,165 @@ fn intrabc_integer_copy_clips_bottom_edge_to_coded_storage() {
             4,
         )
         .expect("source samples");
-
     intrabc_copy_plane_into(&mut workspace, PlaneId::Y, source, target)
         .expect("edge-clipped IntraBC copy");
-
     let stride = workspace.plane(PlaneId::Y).expect("luma").stride_samples();
     let y = workspace.samples(PlaneId::Y).expect("luma samples");
     assert_eq!(&y[4 * stride..4 * stride + 4], [1, 2, 3, 4]);
     assert_eq!(&y[5 * stride..5 * stride + 4], [5, 6, 7, 8]);
 }
 
-/// A bilinear IntraBC prediction reads the row below only at a non-zero
-/// vertical phase, and its reads stay clipped to the plane.
 #[test]
-fn intrabc_bilinear_rows_cover_only_weighted_rows() {
-    let params = |start_y, h| splot_recon::SubpelPredictParams {
-        interp: splot_recon::InterpolationFilter::Bilinear,
-        w: 8,
-        h,
-        start_x: 0,
-        start_y,
-        step_x: 1 << 10,
-        step_y: 1 << 10,
-        first_x: 0,
-        first_y: 0,
-        last_x: 63,
-        last_y: 63,
-        bit_depth: splot_recon::BitDepth::Ten,
-    };
-    assert_eq!(intrabc_bilinear_rows(&params(16 << 10, 8)), (16, 23));
-    assert_eq!(
-        intrabc_bilinear_rows(&params((16 << 10) + 512, 8)),
-        (16, 24)
-    );
-    assert_eq!(
-        intrabc_bilinear_rows(&params((60 << 10) + 512, 8)),
-        (60, 63)
-    );
-}
-
-#[test]
-fn compound_sample_recycler_keeps_its_box_and_sample_storage() {
-    MC_SAMPLES_RECYCLER.with(|cell| *cell.borrow_mut() = [None, None]);
-
-    let mut samples = take_mc_samples::<u16>();
-    samples.resize(64, 0);
-    let storage = samples.as_ptr();
-    recycle_mc_samples(&mut samples);
-    assert!(samples.is_empty());
-    let recycler_box = compound_recycler_box::<u16>().expect("u16 recycler box");
-
-    let mut reused = take_mc_samples::<u16>();
-    assert_eq!(reused.as_ptr(), storage);
-    assert_eq!(compound_recycler_box::<u16>(), Some(recycler_box));
-    recycle_mc_samples(&mut reused);
-
-    let mut u8_samples = take_mc_samples::<u8>();
-    u8_samples.resize(32, 0);
-    let u8_storage = u8_samples.as_ptr();
-    recycle_mc_samples(&mut u8_samples);
-    let mut u16_samples = take_mc_samples::<u16>();
-    let mut u8_samples = take_mc_samples::<u8>();
-    assert_eq!(u16_samples.as_ptr(), storage);
-    assert_eq!(u8_samples.as_ptr(), u8_storage);
-    recycle_mc_samples(&mut u16_samples);
-    recycle_mc_samples(&mut u8_samples);
-
-    MC_SAMPLES_RECYCLER.with(|cell| *cell.borrow_mut() = [None, None]);
-}
-
-#[test]
-fn compound_sample_recycler_keeps_two_same_type_buffers() {
-    MC_SAMPLES_RECYCLER.with(|cell| *cell.borrow_mut() = [None, None]);
-    let mut first = take_mc_samples::<u16>();
-    let mut second = take_mc_samples::<u16>();
-    first.resize(64, 0);
-    second.resize(32, 0);
-    let pointers = [first.as_ptr(), second.as_ptr()];
-    recycle_mc_samples(&mut first);
-    recycle_mc_samples(&mut second);
-
-    let mut reused_first = take_mc_samples::<u16>();
-    let mut reused_second = take_mc_samples::<u16>();
-    assert_eq!([reused_first.as_ptr(), reused_second.as_ptr()], pointers);
-    recycle_mc_samples(&mut reused_first);
-    recycle_mc_samples(&mut reused_second);
-    MC_SAMPLES_RECYCLER.with(|cell| *cell.borrow_mut() = [None, None]);
-}
-
-#[test]
-fn mc_worker_scratch_reuses_all_installed_buffers() {
-    COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
+fn mc_worker_scratch_reuses_nests_and_restores_on_panic() {
+    reset_mc_tls();
     let mut scratch = McScratch::default();
     let use_buffers = || {
         let compound = COMPOUND_PREDICTION_BUFFERS.with(|slot| {
             let mut buffers = slot.take().unwrap_or_default();
             buffers[0].resize(64, 0);
-            let pointer = buffers[0].as_ptr() as usize;
+            let ptr = buffers[0].as_ptr() as usize;
             slot.set(Some(buffers));
-            pointer
+            ptr
         });
-        let mut output = take_mc_samples::<u16>();
-        output.resize(64, 0);
-        let output_pointer = output.as_ptr() as usize;
-        recycle_mc_samples(&mut output);
-        [compound, output_pointer]
+        let output_ptr = {
+            let mut output = RecycledMcSamples::<u16>::take();
+            output.resize(64, 0);
+            output.as_ptr() as usize
+        };
+        [compound, output_ptr]
     };
-
-    let first = scratch.with_installed(use_buffers);
-    let second = scratch.with_installed(use_buffers);
-
-    assert_eq!(second, first);
-    COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
-}
-
-#[test]
-fn primary_only_prediction_reuses_one_buffer_and_leaves_the_other_empty() {
-    let mut scratch = McScratch::default();
+    assert_eq!(
+        scratch.with_installed(use_buffers),
+        scratch.with_installed(use_buffers)
+    );
     let predict = |len| {
-        with_compound_primary_prediction(len, |buffer| {
-            assert_eq!(buffer.len(), len);
-            Ok(buffer.as_ptr())
+        with_compound_primary_prediction(len, |buf| {
+            assert_eq!(buf.len(), len);
+            Ok(buf.as_ptr())
         })
         .unwrap()
     };
-    let first = scratch.with_installed(|| predict(64));
-    let second = scratch.with_installed(|| predict(16));
-    assert_eq!(first, second);
-    assert_eq!(scratch.compound_predictions[0].as_ptr(), first);
-    assert_eq!(scratch.compound_predictions[1].capacity(), 0);
-}
+    let mut primary = McScratch::default();
+    let first = primary.with_installed(|| predict(64));
+    assert_eq!(first, primary.with_installed(|| predict(16)));
+    assert_eq!(primary.compound_predictions[0].as_ptr(), first);
+    assert_eq!(primary.compound_predictions[1].capacity(), 0);
 
-#[test]
-fn nested_mc_install_keeps_the_outer_worker_buffers_active() {
-    COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
+    reset_mc_tls();
     let mut outer = McScratch::default();
     outer.compound_predictions[0].push(7);
     let mut nested = McScratch::default();
-
-    let pointers = outer.with_installed(|| {
-        let outer_pointer = COMPOUND_PREDICTION_BUFFERS.with(|slot| {
-            slot.take()
-                .map(|buffers| {
-                    let pointer = buffers[0].as_ptr();
-                    slot.set(Some(buffers));
-                    pointer
-                })
-                .expect("outer compound buffers")
-        });
-        let nested_pointer = nested.with_installed(|| {
-            COMPOUND_PREDICTION_BUFFERS.with(|slot| {
-                slot.take()
-                    .map(|buffers| {
-                        let pointer = buffers[0].as_ptr();
-                        slot.set(Some(buffers));
-                        pointer
-                    })
-                    .expect("nested compound buffers")
-            })
-        });
-        (outer_pointer, nested_pointer)
-    });
-
-    assert_eq!(pointers.0, pointers.1);
-    assert_eq!(outer.compound_predictions[0], [7]);
-    MC_INSTALL_DEPTH.with(|depth| assert_eq!(depth.get(), 0));
-    COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
-}
-
-#[test]
-fn panicking_mc_install_restores_worker_buffers_and_depth() {
-    COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
-    let mut scratch = McScratch::default();
-
-    scratch.compound_predictions[0].push(37);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        scratch.with_installed(|| panic!("installed MC panic"));
-    }));
-
-    assert!(result.is_err());
-    MC_INSTALL_DEPTH.with(|depth| assert_eq!(depth.get(), 0));
-    let buffers_restored = scratch.with_installed(|| {
+    let ptr_of = || {
         COMPOUND_PREDICTION_BUFFERS.with(|slot| {
-            let buffers = slot.take().expect("restored compound buffers");
-            let restored = buffers[0].as_slice() == [37];
-            slot.set(Some(buffers));
-            restored
+            let b = slot.take().expect("compound buffers");
+            let p = b[0].as_ptr();
+            slot.set(Some(b));
+            p
         })
-    });
-    assert!(buffers_restored);
-    MC_INSTALL_DEPTH.with(|depth| assert_eq!(depth.get(), 0));
-    COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(None));
-    MC_SAMPLES_RECYCLER.with(|slot| *slot.borrow_mut() = [None, None]);
+    };
+    let (p0, p1) = outer.with_installed(|| (ptr_of(), nested.with_installed(ptr_of)));
+    assert_eq!(p0, p1);
+    assert_eq!(outer.compound_predictions[0], [7]);
+    MC_INSTALL_DEPTH.with(|d| assert_eq!(d.get(), 0));
+
+    outer.compound_predictions[0] = vec![37];
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        outer.with_installed(|| panic!("installed MC panic"));
+    }));
+    assert!(res.is_err());
+    MC_INSTALL_DEPTH.with(|d| assert_eq!(d.get(), 0));
+    assert!(outer.with_installed(|| {
+        COMPOUND_PREDICTION_BUFFERS.with(|slot| {
+            let b = slot.take().expect("restored");
+            let ok = b[0].as_slice() == [37];
+            slot.set(Some(b));
+            ok
+        })
+    }));
+    MC_INSTALL_DEPTH.with(|d| assert_eq!(d.get(), 0));
+    reset_mc_tls();
 }
 
 #[test]
-fn dispatcher_copies_non420_reference_planes() {
+fn dispatcher_copies_reference_planes_across_formats_extents_and_modes() {
     for format in [PixelFormat::Yuv422, PixelFormat::Yuv444] {
         let reference = flat_frame_with_format(format, 8, 8, 40, 90, 120);
-        let mut workspace = workspace_with_format(format, 8, 8);
-
-        crate::test_support::with_auto_backend!(backend => {
-            motion_compensate_inter_block_into(
-                backend,
-                &mut CurrentFrameSurface::Frame(&mut workspace),
-                InterBlockParams::single(
-                    ReferenceSamples::settled(&reference),
-                    McBlockRect::from_luma_rect(0, 0, 8, 8),
-                    MotionVector::ZERO,
-                    InterpolationFilter::EightTap,
-                ),
-                ByteOffset::new(0),
-            )
-        })
-        .expect("non-4:2:0 single-reference dispatcher");
-
-        let decoded = workspace.freeze().expect("freeze non-4:2:0 workspace");
-        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-            assert_eq!(
-                visible_samples(&decoded, plane),
-                visible_samples(&reference, plane),
-                "format={format:?} plane={plane:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn compound_and_warp_copy_non420_chroma_at_native_resolution() {
-    for format in [PixelFormat::Yuv422, PixelFormat::Yuv444] {
-        let reference = flat_frame_with_format(format, 8, 8, 40, 90, 120);
+        let settled = ReferenceSamples::settled(&reference);
+        let rect = McBlockRect::from_luma_rect(0, 0, 8, 8);
         for params in [
+            InterBlockParams::single(
+                settled,
+                rect,
+                MotionVector::ZERO,
+                InterpolationFilter::EightTap,
+            ),
             InterBlockParams::compound_average(
-                ReferenceSamples::settled(&reference),
-                ReferenceSamples::settled(&reference),
-                McBlockRect::from_luma_rect(0, 0, 8, 8),
+                settled,
+                settled,
+                rect,
                 MotionVector::ZERO,
                 MotionVector::ZERO,
                 InterpolationFilter::EightTap,
                 CompoundBlend::default(),
             ),
             InterBlockParams::single_warp(
-                ReferenceSamples::settled(&reference),
-                McBlockRect::from_luma_rect(0, 0, 8, 8),
+                settled,
+                rect,
                 MotionVector::ZERO,
                 InterpolationFilter::EightTap,
                 IDENTITY_WARP_PARAMS,
             ),
         ] {
-            let mut workspace = workspace_with_format(format, 8, 8);
-            crate::test_support::with_auto_backend!(backend => {
-                motion_compensate_inter_block_into(
-                    backend,
-                    &mut CurrentFrameSurface::Frame(&mut workspace),
-                    params,
-                    ByteOffset::new(0),
-                )
-            })
-            .expect("non-4:2:0 compound or warp dispatcher");
-
-            let decoded = workspace.freeze().expect("freeze non-4:2:0 workspace");
+            let mut ws = workspace_with_format(format, 8, 8);
+            dispatch(&mut ws, params);
+            let decoded = ws.freeze().expect("freeze");
             for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
                 assert_eq!(
                     visible_samples(&decoded, plane),
                     visible_samples(&reference, plane),
-                    "format={format:?} plane={plane:?}"
+                    "{format:?} {plane:?}"
                 );
             }
         }
     }
-}
-
-#[test]
-fn dispatcher_zero_mv_copies_single_reference_planes() {
-    let reference = patterned_frame(8, 8);
-    let mut workspace = workspace(8, 8);
-
-    crate::test_support::with_auto_backend!(backend => {
-        motion_compensate_inter_block_into(
-            backend,
-            &mut CurrentFrameSurface::Frame(&mut workspace),
+    for (w, h) in [(8, 8), (9, 11)] {
+        let reference = patterned_frame(w, h);
+        let mut ws = workspace(w, h);
+        dispatch(
+            &mut ws,
             InterBlockParams::single(
                 ReferenceSamples::settled(&reference),
-                McBlockRect::from_luma_rect(0, 0, 8, 8),
-                MotionVector { row: 0, col: 0 },
-                InterpolationFilter::EightTap,
-            ),
-            ByteOffset::new(0),
-        )
-    })
-    .expect("single-reference dispatcher");
-
-    let decoded = workspace.freeze().expect("freeze dispatched workspace");
-    assert_eq!(
-        visible_samples(&decoded, PlaneId::Y),
-        visible_samples(&reference, PlaneId::Y)
-    );
-    assert_eq!(
-        visible_samples(&decoded, PlaneId::U),
-        visible_samples(&reference, PlaneId::U)
-    );
-    assert_eq!(
-        visible_samples(&decoded, PlaneId::V),
-        visible_samples(&reference, PlaneId::V)
-    );
-}
-
-#[test]
-fn dispatcher_zero_mv_copies_odd_reference_chroma_extents() {
-    let reference = patterned_frame(9, 11);
-    let mut workspace = workspace(9, 11);
-
-    crate::test_support::with_auto_backend!(backend => {
-        motion_compensate_inter_block_into(
-            backend,
-            &mut CurrentFrameSurface::Frame(&mut workspace),
-            InterBlockParams::single(
-                ReferenceSamples::settled(&reference),
-                McBlockRect::from_luma_rect(0, 0, 9, 11),
+                McBlockRect::from_luma_rect(0, 0, w, h),
                 MotionVector::ZERO,
                 InterpolationFilter::EightTap,
             ),
-            ByteOffset::new(0),
-        )
-    })
-    .expect("odd single-reference dispatcher");
-
-    let decoded = workspace.freeze().expect("freeze odd workspace");
-    for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-        assert_eq!(
-            visible_samples(&decoded, plane),
-            visible_samples(&reference, plane)
         );
+        let decoded = ws.freeze().expect("freeze");
+        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+            assert_eq!(
+                visible_samples(&decoded, plane),
+                visible_samples(&reference, plane)
+            );
+        }
     }
-}
-
-#[test]
-fn dispatcher_clips_single_prediction_at_frame_edge() {
     let reference = patterned_frame(8, 8);
-    let mut workspace = workspace(8, 8);
-
-    crate::test_support::with_auto_backend!(backend => {
-        motion_compensate_inter_block_into(
-            backend,
-            &mut CurrentFrameSurface::Frame(&mut workspace),
-            InterBlockParams::single(
-                ReferenceSamples::settled(&reference),
-                McBlockRect::from_luma_rect(4, 4, 8, 8),
-                MotionVector::ZERO,
-                InterpolationFilter::EightTap,
-            ),
-            ByteOffset::new(0),
-        )
-    })
-    .expect("edge-clipped single-reference dispatcher");
-
-    let decoded = workspace.freeze().expect("freeze edge-clipped workspace");
+    let mut ws = workspace(8, 8);
+    dispatch(
+        &mut ws,
+        InterBlockParams::single(
+            ReferenceSamples::settled(&reference),
+            McBlockRect::from_luma_rect(4, 4, 8, 8),
+            MotionVector::ZERO,
+            InterpolationFilter::EightTap,
+        ),
+    );
+    let decoded = ws.freeze().expect("freeze");
     for (plane, width, start) in [(PlaneId::Y, 8, 4), (PlaneId::U, 4, 2), (PlaneId::V, 4, 2)] {
-        let reference_samples = visible_samples(&reference, plane);
-        let mut expected = vec![0; reference_samples.len()];
+        let ref_s = visible_samples(&reference, plane);
+        let mut expected = vec![0; ref_s.len()];
         for y in start..width {
             for x in start..width {
-                expected[y * width + x] = reference_samples[y * width + x];
+                expected[y * width + x] = ref_s[y * width + x];
             }
         }
         assert_eq!(visible_samples(&decoded, plane), expected);
@@ -424,55 +249,42 @@ fn dispatcher_clips_single_prediction_at_frame_edge() {
 
 #[test]
 fn converted_prediction_write_is_fail_atomic() {
-    let mut workspace = workspace(8, 8);
-    let mut samples = vec![7; 64];
-    samples[63] = 256;
-
-    let err = CurrentFrameSurface::Frame(&mut workspace)
+    let rect = PlaneRect::new(0, 0, 8, 8).expect("full plane");
+    let mut ws8 = workspace(8, 8);
+    let mut s8 = vec![7; 64];
+    s8[63] = 256;
+    let err = CurrentFrameSurface::Frame(&mut ws8)
         .write_u16_rect_with(
             crate::test_support::test_backend(),
             PlaneId::Y,
-            PlaneRect::new(0, 0, 8, 8).expect("full plane"),
-            &samples,
+            rect,
+            &s8,
             8,
         )
-        .expect_err("unrepresentable late sample must reject the whole write");
+        .expect_err("reject u8 overflow");
     assert!(matches!(
         err,
         ReconError::SampleValueUnsupportedStorage { value: 256, .. }
     ));
     assert!(
-        workspace
-            .rect_rows(PlaneId::Y, PlaneRect::new(0, 0, 8, 8).expect("full plane"))
-            .expect("untouched luma rows")
+        ws8.rect_rows(PlaneId::Y, rect)
+            .unwrap()
             .flatten()
-            .all(|&sample| sample == 0)
+            .all(|&s| s == 0)
     );
 
-    let luma_size = PlaneSize::new(8, 8).expect("luma size");
-    let visible = PlaneRect::new(0, 0, 8, 8).expect("visible rect");
-    let info = DecodedFrameInfo::new(
-        OutputIndex::new(0),
-        BitDepth::Ten,
-        PixelFormat::Yuv420,
-        luma_size,
-        visible,
-    )
-    .expect("ten-bit frame info");
-    let mut workspace = CurrentFrameWorkspace::<u16>::new(info, 0).expect("ten-bit workspace");
-    let plane_rect = PlaneRect::new(0, 0, 8, 8).expect("full plane");
-    let mut samples = vec![900; 64];
-    samples[63] = 1024;
-
-    let err = CurrentFrameSurface::Frame(&mut workspace)
+    let mut ws10 = workspace_for::<u16>(BitDepth::Ten, PixelFormat::Yuv420, 8, 8);
+    let mut s10 = vec![900; 64];
+    s10[63] = 1024;
+    let err = CurrentFrameSurface::Frame(&mut ws10)
         .write_u16_rect_with(
             crate::test_support::test_backend(),
             PlaneId::Y,
-            plane_rect,
-            &samples,
+            rect,
+            &s10,
             8,
         )
-        .expect_err("out-of-range late sample must reject the whole write");
+        .expect_err("reject 10-bit overflow");
     assert!(matches!(
         err,
         ReconError::SampleOutOfRange {
@@ -483,56 +295,168 @@ fn converted_prediction_write_is_fail_atomic() {
         }
     ));
     assert!(
-        workspace
-            .rect_rows(PlaneId::Y, plane_rect)
-            .expect("untouched ten-bit luma rows")
+        ws10.rect_rows(PlaneId::Y, rect)
+            .unwrap()
             .flatten()
-            .all(|&sample| sample == 0)
+            .all(|&s| s == 0)
     );
 }
 
 #[test]
-fn dispatcher_blends_compound_average_planes() {
-    let reference0 = flat_frame(8, 8, 40, 90, 120);
-    let reference1 = flat_frame(8, 8, 80, 110, 140);
-    let samples = dispatch_compound_samples(
-        ReferenceSamples::settled(&reference0),
-        ReferenceSamples::settled(&reference1),
+fn dispatcher_blends_compound_modes_and_sub8x8_chroma() {
+    let r0 = flat_frame(8, 8, 40, 90, 120);
+    let r1 = flat_frame(8, 8, 80, 110, 140);
+    let s = dispatch_compound_samples(
+        ReferenceSamples::settled(&r0),
+        ReferenceSamples::settled(&r1),
         CompoundBlend::default(),
     );
-    assert_eq!(samples.0, vec![60; 64]);
-    assert_eq!(samples.1, vec![100; 16]);
-    assert_eq!(samples.2, vec![130; 16]);
-}
+    assert_eq!(
+        (s.0, s.1, s.2),
+        (vec![60; 64], vec![100; 16], vec![130; 16])
+    );
+    let cwp = dispatch_compound_samples(
+        ReferenceSamples::settled(&r0),
+        ReferenceSamples::settled(&r1),
+        CompoundBlend::default().average_with_cwp_weight(12),
+    );
+    assert_eq!(
+        (cwp.0, cwp.1, cwp.2),
+        (vec![50; 64], vec![95; 16], vec![125; 16])
+    );
 
-#[test]
-fn dispatcher_blends_compound_average_with_odd_chroma_extents() {
-    let reference0 = flat_frame(9, 11, 40, 90, 120);
-    let reference1 = flat_frame(9, 11, 80, 110, 140);
-    let mut workspace = workspace(9, 11);
+    let o0 = flat_frame(9, 11, 40, 90, 120);
+    let o1 = flat_frame(9, 11, 80, 110, 140);
+    let mut odd = workspace(9, 11);
+    dispatch(
+        &mut odd,
+        InterBlockParams::compound_average(
+            ReferenceSamples::settled(&o0),
+            ReferenceSamples::settled(&o1),
+            McBlockRect::from_luma_rect(0, 0, 9, 11),
+            MotionVector::ZERO,
+            MotionVector::ZERO,
+            InterpolationFilter::EightTap,
+            CompoundBlend::default(),
+        ),
+    );
+    let dec = odd.freeze().expect("freeze");
+    assert_eq!(visible_samples(&dec, PlaneId::Y), vec![60; 9 * 11]);
+    assert_eq!(visible_samples(&dec, PlaneId::U), vec![100; 5 * 6]);
+    assert_eq!(visible_samples(&dec, PlaneId::V), vec![130; 5 * 6]);
 
-    crate::test_support::with_auto_backend!(backend => {
-        motion_compensate_inter_block_into(
-            backend,
-            &mut CurrentFrameSurface::Frame(&mut workspace),
-            InterBlockParams::compound_average(
-                ReferenceSamples::settled(&reference0),
-                ReferenceSamples::settled(&reference1),
-                McBlockRect::from_luma_rect(0, 0, 9, 11),
-                MotionVector::ZERO,
-                MotionVector::ZERO,
-                InterpolationFilter::EightTap,
-                CompoundBlend::default(),
-            ),
-            ByteOffset::new(0),
+    let mut sub = workspace(8, 8);
+    dispatch(
+        &mut sub,
+        InterBlockParams::compound_average(
+            ReferenceSamples::settled(&r0),
+            ReferenceSamples::settled(&r1),
+            McBlockRect::from_luma_rect(0, 0, 8, 8),
+            MotionVector::ZERO,
+            MotionVector::ZERO,
+            InterpolationFilter::EightTap,
+            CompoundBlend::default(),
         )
-    })
-    .expect("odd compound dispatcher");
+        .with_sub8x8_chroma(true),
+    );
+    let sub = sub.freeze().expect("freeze");
+    assert_eq!(visible_samples(&sub, PlaneId::Y), vec![60; 64]);
+    assert_eq!(visible_samples(&sub, PlaneId::U), vec![90; 16]);
+    assert_eq!(visible_samples(&sub, PlaneId::V), vec![120; 16]);
 
-    let decoded = workspace.freeze().expect("freeze odd compound workspace");
-    assert_eq!(visible_samples(&decoded, PlaneId::Y), vec![60; 9 * 11]);
-    assert_eq!(visible_samples(&decoded, PlaneId::U), vec![100; 5 * 6]);
-    assert_eq!(visible_samples(&decoded, PlaneId::V), vec![130; 5 * 6]);
+    let pat = patterned_frame(16, 16);
+    let (mut warped, mut trans) = (workspace(16, 16), workspace(16, 16));
+    let rect = McBlockRect::from_luma_rect(0, 0, 8, 8);
+    dispatch(
+        &mut warped,
+        InterBlockParams::single_warp(
+            ReferenceSamples::settled(&pat),
+            rect,
+            MotionVector::ZERO,
+            InterpolationFilter::EightTap,
+            [1 << 16, 0, 1 << 16, 0, 0, 1 << 16],
+        )
+        .with_sub8x8_chroma(true),
+    );
+    dispatch(
+        &mut trans,
+        InterBlockParams::single(
+            ReferenceSamples::settled(&pat),
+            rect,
+            MotionVector::ZERO,
+            InterpolationFilter::EightTap,
+        ),
+    );
+    let (warped, trans) = (warped.freeze().unwrap(), trans.freeze().unwrap());
+    assert_ne!(
+        visible_samples(&warped, PlaneId::Y),
+        visible_samples(&trans, PlaneId::Y)
+    );
+    for plane in [PlaneId::U, PlaneId::V] {
+        assert_eq!(
+            visible_samples(&warped, plane),
+            visible_samples(&trans, plane)
+        );
+    }
+
+    let d0 = flat_frame(8, 8, 100, 0, 0);
+    let d1 = flat_frame(8, 8, 100, 200, 200);
+    let diff = dispatch_compound_samples(
+        ReferenceSamples::settled(&d0),
+        ReferenceSamples::settled(&d1),
+        CompoundBlend::DiffWeighted { inverse: false },
+    );
+    assert_eq!(
+        (diff.0, diff.1, diff.2),
+        (vec![100; 64], vec![81; 16], vec![81; 16])
+    );
+
+    let w0 = flat_frame(8, 8, 64, 64, 64);
+    let w1 = flat_frame(8, 8, 0, 0, 0);
+    let mask = |sign, sub| {
+        let mut mask = [0; 16];
+        crate::test_support::with_auto_backend!(backend => {
+            wedge_mask_into_with(backend, &mut mask, (4, 4), (8, 8), (0, sign), sub)
+        })
+        .expect("wedge mask");
+        mask[0]
+    };
+    let wedge = dispatch_compound_samples(
+        ReferenceSamples::settled(&w0),
+        ReferenceSamples::settled(&w1),
+        CompoundBlend::Wedge {
+            index: 0,
+            sign: false,
+        },
+    );
+    assert_eq!(wedge.0[0], mask(false, (0, 0)));
+    assert_eq!(wedge.1[0], mask(false, (1, 1)));
+    let inv = dispatch_compound_samples(
+        ReferenceSamples::settled(&w0),
+        ReferenceSamples::settled(&w1),
+        CompoundBlend::Wedge {
+            index: 0,
+            sign: true,
+        },
+    );
+    assert_eq!(inv.0[0], mask(true, (0, 0)));
+
+    let r_imp = patterned_frame(32, 8);
+    let mut imp = workspace(32, 8);
+    dispatch(
+        &mut imp,
+        InterBlockParams::compound_average(
+            ReferenceSamples::settled(&r_imp),
+            ReferenceSamples::settled(&r_imp),
+            McBlockRect::from_luma_rect(0, 0, 32, 4),
+            MotionVector { row: 0, col: 32 },
+            MotionVector { row: 0, col: -128 },
+            InterpolationFilter::EightTap,
+            CompoundBlend::average_with_implicit_mask(true),
+        ),
+    );
+    let y = visible_samples(&imp.freeze().unwrap(), PlaneId::Y);
+    assert_eq!((y[0], y[20], y[28]), (4, 14, 12));
 }
 
 #[test]
@@ -542,8 +466,7 @@ fn single_reference_u8_frame_and_band_surfaces_match_across_chroma_formats_and_e
         PixelFormat::Yuv422,
         PixelFormat::Yuv444,
     ] {
-        let width = 17;
-        let height = 15;
+        let (width, height) = (17, 15);
         let reference = patterned_frame_with_format(format, width, height, 23);
         for (block_rect, mv, interp) in [
             (
@@ -571,7 +494,7 @@ fn single_reference_u8_frame_and_band_surfaces_match_across_chroma_formats_and_e
                 block_rect.luma_w,
                 block_rect.luma_h,
             )
-            .expect("surface rectangle");
+            .unwrap();
             {
                 let mut surface = band_surface(&mut staged, luma_rect);
                 for mut sink in [
@@ -579,24 +502,17 @@ fn single_reference_u8_frame_and_band_surfaces_match_across_chroma_formats_and_e
                     CurrentFrameSurface::Rect(&mut surface),
                 ] {
                     crate::test_support::with_auto_backend!(backend => {
-                        motion_compensate_inter_block_into(
-                            backend,
-                            &mut sink,
-                            block,
-                            ByteOffset::new(0),
-                        )
+                        motion_compensate_inter_block_into(backend, &mut sink, block, ByteOffset::new(0))
                     })
                     .expect("u8 single-reference prediction");
                 }
             }
-
-            let direct = direct.freeze().expect("freeze direct workspace");
-            let staged = staged.freeze().expect("freeze staged workspace");
+            let (direct, staged) = (direct.freeze().unwrap(), staged.freeze().unwrap());
             for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
                 assert_eq!(
                     visible_samples(&direct, plane),
                     visible_samples(&staged, plane),
-                    "{format:?} {plane:?} {block_rect:?} {mv:?}"
+                    "{format:?} {plane:?}"
                 );
             }
         }
@@ -604,192 +520,46 @@ fn single_reference_u8_frame_and_band_surfaces_match_across_chroma_formats_and_e
 }
 
 #[test]
-fn dispatcher_sub8x8_chroma_uses_only_the_first_reference() {
-    let reference0 = flat_frame(8, 8, 40, 90, 120);
-    let reference1 = flat_frame(8, 8, 80, 110, 140);
-    let mut workspace = workspace(8, 8);
-
-    crate::test_support::with_auto_backend!(backend => {
-        motion_compensate_inter_block_into(
-            backend,
-            &mut CurrentFrameSurface::Frame(&mut workspace),
-            InterBlockParams::compound_average(
-                ReferenceSamples::settled(&reference0),
-                ReferenceSamples::settled(&reference1),
-                McBlockRect::from_luma_rect(0, 0, 8, 8),
-                MotionVector::ZERO,
-                MotionVector::ZERO,
-                InterpolationFilter::EightTap,
-                CompoundBlend::default(),
-        )
-        .with_sub8x8_chroma(true),
-        ByteOffset::new(0),
-    )})
-    .expect("sub8x8 chroma dispatcher");
-
-    let decoded = workspace.freeze().expect("freeze sub8x8 workspace");
-    assert_eq!(visible_samples(&decoded, PlaneId::Y), vec![60; 64]);
-    assert_eq!(visible_samples(&decoded, PlaneId::U), vec![90; 16]);
-    assert_eq!(visible_samples(&decoded, PlaneId::V), vec![120; 16]);
-}
-
-#[test]
-fn dispatcher_sub8x8_chroma_drops_warp() {
-    let reference = patterned_frame(16, 16);
-    let mut warped = workspace(16, 16);
-    let mut translational = workspace(16, 16);
-    let rect = McBlockRect::from_luma_rect(0, 0, 8, 8);
-    let mv = MotionVector::ZERO;
-
-    crate::test_support::with_auto_backend!(backend => {
-        motion_compensate_inter_block_into(
-            backend,
-            &mut CurrentFrameSurface::Frame(&mut warped),
-            InterBlockParams::single_warp(
-                ReferenceSamples::settled(&reference),
-                rect,
-                mv,
-                InterpolationFilter::EightTap,
-                [1 << 16, 0, 1 << 16, 0, 0, 1 << 16],
-            )
-            .with_sub8x8_chroma(true),
-            ByteOffset::new(0),
-        )
-    })
-    .expect("sub8x8 chroma warp dispatcher");
-    crate::test_support::with_auto_backend!(backend => {
-        motion_compensate_inter_block_into(
-            backend,
-            &mut CurrentFrameSurface::Frame(&mut translational),
-            InterBlockParams::single(
-                ReferenceSamples::settled(&reference),
-                rect,
-                mv,
-                InterpolationFilter::EightTap,
-            ),
-            ByteOffset::new(0),
-        )
-    })
-    .expect("translational dispatcher");
-
-    let warped = warped.freeze().expect("freeze warped workspace");
-    let translational = translational
-        .freeze()
-        .expect("freeze translational workspace");
-    assert_ne!(
-        visible_samples(&warped, PlaneId::Y),
-        visible_samples(&translational, PlaneId::Y)
-    );
-    for plane in [PlaneId::U, PlaneId::V] {
-        assert_eq!(
-            visible_samples(&warped, plane),
-            visible_samples(&translational, plane)
-        );
-    }
-}
-
-#[test]
-fn dispatcher_blends_compound_average_with_cwp_weight() {
-    let reference0 = flat_frame(8, 8, 40, 90, 120);
-    let reference1 = flat_frame(8, 8, 80, 110, 140);
-    let samples = dispatch_compound_samples(
-        ReferenceSamples::settled(&reference0),
-        ReferenceSamples::settled(&reference1),
-        CompoundBlend::default().average_with_cwp_weight(12),
-    );
-    assert_eq!(samples.0, vec![50; 64]);
-    assert_eq!(samples.1, vec![95; 16]);
-    assert_eq!(samples.2, vec![125; 16]);
-}
-
-#[test]
-fn dispatcher_rebuilds_optflow_compound_planes_from_refined_grid() {
-    let reference0 = flat_frame(8, 8, 40, 90, 120);
-    let reference1 = flat_frame(8, 8, 80, 110, 140);
-    let mut workspace = workspace(8, 8);
-    crate::test_support::with_auto_backend!(backend => {
-        motion_compensate_inter_block_into(
-            backend,
-            &mut CurrentFrameSurface::Frame(&mut workspace),
-            InterBlockParams::compound_average(
-                ReferenceSamples::settled(&reference0),
-                ReferenceSamples::settled(&reference1),
-                McBlockRect::from_luma_rect(0, 0, 8, 8),
-                MotionVector::ZERO,
-                MotionVector::ZERO,
-                InterpolationFilter::EightTap,
-                CompoundBlend::default(),
-        )
-        .with_optflow_distances(Some([1, -1])),
-        ByteOffset::new(0),
-        )
-    })
-    .expect("optical-flow compound dispatcher");
-
-    let decoded = workspace.freeze().expect("freeze optical-flow workspace");
-    assert_eq!(visible_samples(&decoded, PlaneId::Y), vec![60; 64]);
-    assert_eq!(visible_samples(&decoded, PlaneId::U), vec![100; 16]);
-    assert_eq!(visible_samples(&decoded, PlaneId::V), vec![130; 16]);
-}
-
-#[test]
-fn optflow_reuses_the_luma_motion_grid_for_every_chroma_format() {
+fn dispatcher_optflow_and_refinemv_grids() {
     for format in [
         PixelFormat::Yuv420,
         PixelFormat::Yuv422,
         PixelFormat::Yuv444,
     ] {
-        let reference0 = flat_frame_with_format(format, 8, 8, 40, 90, 120);
-        let reference1 = flat_frame_with_format(format, 8, 8, 80, 110, 140);
-        let mut workspace = workspace_with_format(format, 8, 8);
-        crate::test_support::with_auto_backend!(backend => {
-            motion_compensate_inter_block_into(
-                backend,
-                &mut CurrentFrameSurface::Frame(&mut workspace),
-                InterBlockParams::compound_average(
-                    ReferenceSamples::settled(&reference0),
-                    ReferenceSamples::settled(&reference1),
-                    McBlockRect::from_luma_rect(0, 0, 8, 8),
-                    MotionVector::ZERO,
-                    MotionVector::ZERO,
-                InterpolationFilter::EightTapSharp,
-                CompoundBlend::default(),
-            )
-            .with_optflow_distances(Some([1, -1])),
-            ByteOffset::new(0),
-            )
-        })
-        .expect("optical-flow chroma dispatcher");
-
-        let decoded = workspace.freeze().expect("freeze optical-flow workspace");
+        let r0 = flat_frame_with_format(format, 8, 8, 40, 90, 120);
+        let r1 = flat_frame_with_format(format, 8, 8, 80, 110, 140);
+        let mut ws = workspace_with_format(format, 8, 8);
+        let params = InterBlockParams::compound_average(
+            ReferenceSamples::settled(&r0),
+            ReferenceSamples::settled(&r1),
+            McBlockRect::from_luma_rect(0, 0, 8, 8),
+            MotionVector::ZERO,
+            MotionVector::ZERO,
+            InterpolationFilter::EightTapSharp,
+            CompoundBlend::default(),
+        )
+        .with_optflow_distances(Some([1, -1]));
+        let grid = refined_units(&CurrentFrameSurface::Frame(&mut ws), params);
+        assert_eq!(
+            grid.temporal_mvs_at_luma_offset(0, 0).unwrap(),
+            [MotionVector::ZERO; 2]
+        );
+        dispatch(&mut ws, params);
+        let decoded = ws.freeze().unwrap();
         assert_eq!(visible_samples(&decoded, PlaneId::Y), vec![60; 64]);
         let chroma_len = 64 >> (format.subsampling_x() + format.subsampling_y());
         assert_eq!(visible_samples(&decoded, PlaneId::U), vec![100; chroma_len]);
         assert_eq!(visible_samples(&decoded, PlaneId::V), vec![130; chroma_len]);
     }
-}
 
-#[test]
-fn optflow_derivation_is_independent_of_the_final_interpolation_filter() {
-    let width = 32;
-    let height = 32;
-    let pattern = |x: usize, y: usize| ((x * 19 + y * 37 + x * y * 3) % 251) as u8;
-    let reference0_y: Vec<u8> = (0..height)
-        .flat_map(|y| (0..width).map(move |x| pattern(x, y)))
-        .collect();
-    let reference1_y: Vec<u8> = (0..height)
-        .flat_map(|y| (0..width).map(move |x| pattern((x + 2).min(width - 1), y)))
-        .collect();
-    let chroma = vec![128; width.div_ceil(2) * height.div_ceil(2)];
-    let reference0 = frame(width, height, reference0_y, chroma.clone(), chroma.clone());
-    let reference1 = frame(width, height, reference1_y, chroma.clone(), chroma);
+    let [r0, r1] = shifted_references(32, 32);
     let derive = |interp| {
-        let mut workspace = workspace(width, height);
+        let mut ws = workspace(32, 32);
         refined_units(
-            &CurrentFrameSurface::Frame(&mut workspace),
+            &CurrentFrameSurface::Frame(&mut ws),
             InterBlockParams::compound_average(
-                ReferenceSamples::settled(&reference0),
-                ReferenceSamples::settled(&reference1),
+                ReferenceSamples::settled(&r0),
+                ReferenceSamples::settled(&r1),
                 McBlockRect::from_luma_rect(8, 8, 8, 8),
                 MotionVector { row: 3, col: 5 },
                 MotionVector { row: -5, col: -3 },
@@ -801,40 +571,61 @@ fn optflow_derivation_is_independent_of_the_final_interpolation_filter() {
         .cell_mvs(0)
         .expect("optical-flow motion cell")
     };
-
     assert_eq!(
         derive(InterpolationFilter::EightTapSharp),
         derive(InterpolationFilter::Bilinear)
     );
-}
 
-#[test]
-fn dispatcher_returns_tip_output_optflow_mvs_for_storage() {
-    let reference0 = flat_frame(8, 8, 40, 90, 120);
-    let reference1 = flat_frame(8, 8, 80, 110, 140);
-    let mut workspace = workspace(8, 8);
-    let grid = refined_units(
-        &CurrentFrameSurface::Frame(&mut workspace),
+    fn make_refinemv<'a>(
+        r0: &'a DecodedFrame<u8>,
+        r1: &'a DecodedFrame<u8>,
+    ) -> InterBlockParams<'a, u8> {
         InterBlockParams::compound_average(
-            ReferenceSamples::settled(&reference0),
-            ReferenceSamples::settled(&reference1),
-            McBlockRect::from_luma_rect(0, 0, 8, 8),
+            ReferenceSamples::settled(r0),
+            ReferenceSamples::settled(r1),
+            McBlockRect::from_luma_rect(8, 8, 16, 16),
             MotionVector::ZERO,
             MotionVector::ZERO,
-            InterpolationFilter::EightTap,
+            InterpolationFilter::EightTapSharp,
             CompoundBlend::default(),
         )
-        .with_optflow_distances(Some([1, -1])),
+        .with_refinemv(true)
+    }
+    let mut ws = workspace(32, 32);
+    let grid = refined_units(
+        &CurrentFrameSurface::Frame(&mut ws),
+        make_refinemv(&r0, &r1),
+    );
+    assert_eq!(
+        grid.temporal_mvs_at_luma_offset(0, 0).unwrap(),
+        [
+            MotionVector { row: 0, col: 8 },
+            MotionVector { row: 0, col: -8 }
+        ]
+    );
+    let no_search = refined_units(
+        &CurrentFrameSurface::Frame(&mut ws),
+        make_refinemv(&r0, &r1).with_refinemv_search(false),
+    );
+    assert_eq!(
+        no_search.temporal_mvs_at_luma_offset(0, 0).unwrap(),
+        [MotionVector::ZERO; 2]
     );
 
+    let flat = flat_frame(32, 32, 80, 128, 128);
+    let sw = refined_units(
+        &CurrentFrameSurface::Frame(&mut ws),
+        make_refinemv(&flat, &flat).with_switchable_refinemv(true),
+    );
     assert_eq!(
-        grid.temporal_mvs_at_luma_offset(0, 0)
-            .expect("stored motion vectors"),
-        [MotionVector::ZERO; 2]
+        sw.temporal_mvs_at_luma_offset(0, 0).unwrap(),
+        [
+            MotionVector { row: -16, col: -16 },
+            MotionVector { row: 16, col: 16 }
+        ]
     );
 }
 
-/// The refined units [`refine_block_units`] derives for the compound `block`.
 fn refined_units<T: ReconSample>(
     sink: &CurrentFrameSurface<'_, '_, T>,
     block: InterBlockParams<'_, T>,
@@ -849,215 +640,13 @@ fn refined_units<T: ReconSample>(
 }
 
 #[test]
-fn dispatcher_returns_default_refinemv_motion_grid() {
-    let width = 32;
-    let height = 32;
-    let pattern = |x: usize, y: usize| ((x * 19 + y * 37 + x * y * 3) % 251) as u8;
-    let reference0_y: Vec<u8> = (0..height)
-        .flat_map(|y| (0..width).map(move |x| pattern(x, y)))
-        .collect();
-    let reference1_y: Vec<u8> = (0..height)
-        .flat_map(|y| (0..width).map(move |x| pattern((x + 2).min(width - 1), y)))
-        .collect();
-    let chroma = vec![128; width.div_ceil(2) * height.div_ceil(2)];
-    let reference0 = frame(width, height, reference0_y, chroma.clone(), chroma.clone());
-    let reference1 = frame(width, height, reference1_y, chroma.clone(), chroma);
-    let mut workspace = workspace(width, height);
-
-    let grid = refined_units(
-        &CurrentFrameSurface::Frame(&mut workspace),
-        InterBlockParams::compound_average(
-            ReferenceSamples::settled(&reference0),
-            ReferenceSamples::settled(&reference1),
-            McBlockRect::from_luma_rect(8, 8, 16, 16),
-            MotionVector::ZERO,
-            MotionVector::ZERO,
-            InterpolationFilter::EightTapSharp,
-            CompoundBlend::default(),
-        )
-        .with_refinemv(true),
-    );
-
-    assert_eq!(
-        grid.temporal_mvs_at_luma_offset(0, 0)
-            .expect("stored refine-MVs"),
-        [
-            MotionVector { row: 0, col: 8 },
-            MotionVector { row: 0, col: -8 }
-        ]
-    );
-}
-
-#[test]
-fn dispatcher_switchable_refinemv_excludes_low_sad_center() {
-    let width = 32;
-    let height = 32;
-    let reference0 = flat_frame(width, height, 80, 128, 128);
-    let reference1 = flat_frame(width, height, 80, 128, 128);
-    let mut workspace = workspace(width, height);
-
-    let grid = refined_units(
-        &CurrentFrameSurface::Frame(&mut workspace),
-        InterBlockParams::compound_average(
-            ReferenceSamples::settled(&reference0),
-            ReferenceSamples::settled(&reference1),
-            McBlockRect::from_luma_rect(8, 8, 16, 16),
-            MotionVector::ZERO,
-            MotionVector::ZERO,
-            InterpolationFilter::EightTapSharp,
-            CompoundBlend::default(),
-        )
-        .with_refinemv(true)
-        .with_switchable_refinemv(true),
-    );
-
-    assert_eq!(
-        grid.temporal_mvs_at_luma_offset(0, 0)
-            .expect("stored switchable refine-MVs"),
-        [
-            MotionVector { row: -16, col: -16 },
-            MotionVector { row: 16, col: 16 }
-        ]
-    );
-}
-
-#[test]
-fn dispatcher_skips_refinemv_search_without_disabling_refinemv() {
-    let width = 32;
-    let height = 32;
-    let pattern = |x: usize, y: usize| ((x * 19 + y * 37 + x * y * 3) % 251) as u8;
-    let reference0_y: Vec<u8> = (0..height)
-        .flat_map(|y| (0..width).map(move |x| pattern(x, y)))
-        .collect();
-    let reference1_y: Vec<u8> = (0..height)
-        .flat_map(|y| (0..width).map(move |x| pattern((x + 2).min(width - 1), y)))
-        .collect();
-    let chroma = vec![128; width.div_ceil(2) * height.div_ceil(2)];
-    let reference0 = frame(width, height, reference0_y, chroma.clone(), chroma.clone());
-    let reference1 = frame(width, height, reference1_y, chroma.clone(), chroma);
-    let mut workspace = workspace(width, height);
-
-    let grid = refined_units(
-        &CurrentFrameSurface::Frame(&mut workspace),
-        InterBlockParams::compound_average(
-            ReferenceSamples::settled(&reference0),
-            ReferenceSamples::settled(&reference1),
-            McBlockRect::from_luma_rect(8, 8, 16, 16),
-            MotionVector::ZERO,
-            MotionVector::ZERO,
-            InterpolationFilter::EightTapSharp,
-            CompoundBlend::default(),
-        )
-        .with_refinemv(true)
-        .with_refinemv_search(false),
-    );
-
-    assert_eq!(
-        grid.temporal_mvs_at_luma_offset(0, 0)
-            .expect("stored refine-MVs"),
-        [MotionVector::ZERO, MotionVector::ZERO]
-    );
-}
-
-#[test]
-fn chroma_geometry_rounds_odd_luma_extents_up() {
-    assert_eq!(
-        McBlockRect::from_luma_rect(0, 0, 17, 19).plane_rect(PlaneId::U, 1, 1),
-        (0, 0, 9, 10)
-    );
-    assert_eq!(
-        McBlockRect::from_luma_rect(1, 1, 8, 8).plane_rect(PlaneId::V, 1, 1),
-        (0, 0, 5, 5)
-    );
-}
-
-#[test]
-fn dispatcher_subsamples_luma_diff_weighted_mask_for_chroma() {
-    let reference0 = flat_frame(8, 8, 100, 0, 0);
-    let reference1 = flat_frame(8, 8, 100, 200, 200);
-    let samples = dispatch_compound_samples(
-        ReferenceSamples::settled(&reference0),
-        ReferenceSamples::settled(&reference1),
-        CompoundBlend::DiffWeighted { inverse: false },
-    );
-    assert_eq!(samples.0, vec![100; 64]);
-    assert_eq!(samples.1, vec![81; 16]);
-    assert_eq!(samples.2, vec![81; 16]);
-}
-
-#[test]
-fn dispatcher_blends_compound_wedge_planes() {
-    let reference0 = flat_frame(8, 8, 64, 64, 64);
-    let reference1 = flat_frame(8, 8, 0, 0, 0);
-
-    let samples = dispatch_compound_samples(
-        ReferenceSamples::settled(&reference0),
-        ReferenceSamples::settled(&reference1),
-        CompoundBlend::Wedge {
-            index: 0,
-            sign: false,
-        },
-    );
-    let mask = |sign, sub| {
-        let mut mask = [0; 16];
-        crate::test_support::with_auto_backend!(backend => {
-            wedge_mask_into_with(backend, &mut mask, (4, 4), (8, 8), (0, sign), sub)
-        })
-        .expect("wedge mask");
-        mask[0]
-    };
-    assert_eq!(samples.0[0], mask(false, (0, 0)));
-    assert_eq!(samples.1[0], mask(false, (1, 1)));
-
-    let inverse = dispatch_compound_samples(
-        ReferenceSamples::settled(&reference0),
-        ReferenceSamples::settled(&reference1),
-        CompoundBlend::Wedge {
-            index: 0,
-            sign: true,
-        },
-    );
-    assert_eq!(inverse.0[0], mask(true, (0, 0)));
-}
-
-#[test]
-fn dispatcher_uses_implicit_mask_for_offscreen_compound_refs() {
-    let reference = patterned_frame(32, 8);
-    let mut workspace = workspace(32, 8);
-
-    crate::test_support::with_auto_backend!(backend => {
-        motion_compensate_inter_block_into(
-            backend,
-            &mut CurrentFrameSurface::Frame(&mut workspace),
-            InterBlockParams::compound_average(
-                ReferenceSamples::settled(&reference),
-                ReferenceSamples::settled(&reference),
-                McBlockRect::from_luma_rect(0, 0, 32, 4),
-                MotionVector { row: 0, col: 32 },
-                MotionVector { row: 0, col: -128 },
-                InterpolationFilter::EightTap,
-                CompoundBlend::average_with_implicit_mask(true),
-            ),
-            ByteOffset::new(0),
-        )
-    })
-    .expect("implicit-mask compound dispatcher");
-
-    let decoded = workspace.freeze().expect("freeze implicit mask workspace");
-    let y = visible_samples(&decoded, PlaneId::Y);
-    assert_eq!(y[0], 4);
-    assert_eq!(y[20], 14);
-    assert_eq!(y[28], 12);
-}
-
-#[test]
 fn u8_translational_compound_direct_fallback_matches_the_general_path() {
     let (width, height) = (17, 15);
-    let reference0 = patterned_frame_with_format(PixelFormat::Yuv420, width, height, 11);
-    let reference1 = patterned_frame_with_format(PixelFormat::Yuv420, width, height, 71);
+    let r0 = patterned_frame_with_format(PixelFormat::Yuv420, width, height, 11);
+    let r1 = patterned_frame_with_format(PixelFormat::Yuv420, width, height, 71);
     let mut block = InterBlockParams::compound_average(
-        ReferenceSamples::settled(&reference0),
-        ReferenceSamples::settled(&reference1),
+        ReferenceSamples::settled(&r0),
+        ReferenceSamples::settled(&r1),
         McBlockRect::from_luma_rect(0, 0, 8, 8),
         MotionVector::ZERO,
         MotionVector::ZERO,
@@ -1065,191 +654,112 @@ fn u8_translational_compound_direct_fallback_matches_the_general_path() {
         CompoundBlend::default(),
     )
     .into_compound()
-    .expect("compound block");
+    .unwrap();
     block.rect.chroma_luma_x = 16;
 
     let mut direct = workspace_for::<u8>(BitDepth::Eight, PixelFormat::Yuv420, width, height);
-    assert!(
-        !crate::test_support::with_auto_backend!(backend => {
-            compound_average::predict_translational_direct(
-                backend,
-                &mut CurrentFrameSurface::Frame(&mut direct),
-                &block,
-                ByteOffset::new(0),
-            )
-        })
-        .expect("geometry fallback")
-    );
-    crate::test_support::with_auto_backend!(backend => {
-        predict_compound_into(
-            backend,
-            &mut CurrentFrameSurface::Frame(&mut direct),
-            &block,
-            ByteOffset::new(0),
-        )
+    let fell_back = !crate::test_support::with_auto_backend!(backend => {
+        compound_average::predict_translational_direct(backend, &mut CurrentFrameSurface::Frame(&mut direct), &block, ByteOffset::new(0))
     })
-    .expect("general path after the fallback");
+    .unwrap();
+    assert!(fell_back);
     let mut general = workspace_for::<u8>(BitDepth::Eight, PixelFormat::Yuv420, width, height);
-    crate::test_support::with_auto_backend!(backend => {
-        predict_compound_into(
-            backend,
-            &mut CurrentFrameSurface::Frame(&mut general),
-            &block,
-            ByteOffset::new(0),
-        )
-    })
-    .expect("general path");
+    for ws in [&mut direct, &mut general] {
+        crate::test_support::with_auto_backend!(backend => {
+            predict_compound_into(backend, &mut CurrentFrameSurface::Frame(ws), &block, ByteOffset::new(0))
+        })
+        .unwrap();
+    }
     for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
         assert_eq!(
-            direct.samples(plane).expect("direct plane"),
-            general.samples(plane).expect("general plane"),
-            "{plane:?} differs after the geometry fallback"
+            direct.samples(plane).unwrap(),
+            general.samples(plane).unwrap(),
+            "{plane:?}"
         );
     }
 }
 
 #[test]
-fn direct_compound_blend_preserves_sample_storage_width() {
-    let pred0 = [20 * 16, 60 * 16, 255 * 16];
-    let pred1 = [44 * 16, 120 * 16, 255 * 16];
-    let mut eight = vec![0; pred0.len()];
-    crate::test_support::with_auto_backend!(backend => {
-        blend::weighted_row::<u8>(backend, &pred0, &pred1, BitDepth::Eight, CWP_EQUAL, &mut eight)
-    })
-    .expect("eight-bit compound blend");
-    let mut wide = vec![0; pred0.len()];
-    crate::test_support::with_auto_backend!(backend => {
-        blend::weighted_row::<u16>(backend, &pred0, &pred1, BitDepth::Eight, CWP_EQUAL, &mut wide)
-    })
-    .expect("wide eight-bit compound blend");
-    assert_eq!(
-        eight.iter().copied().map(u16::from).collect::<Vec<_>>(),
-        wide
-    );
-
-    let mut ten_bit = vec![0; 1];
-    crate::test_support::with_auto_backend!(backend => {
-        blend::weighted_row::<u16>(
-            backend,
-            &[900 * 16],
-            &[1000 * 16],
-            BitDepth::Ten,
-            CWP_EQUAL,
-            &mut ten_bit,
-        )
-    })
-    .expect("ten-bit compound blend");
-    assert_eq!(ten_bit, [950]);
-}
-
-fn weighted_rows_match_the_per_sample_blend<T: ReconSample>(bit_depth: BitDepth) {
-    for w in [3usize, 4, 6, 8, 17, 24] {
-        let pred0: Vec<i32> = (0..w as i32)
-            .map(|i| (i * 7919 % 4500) * 16 - 3000)
-            .collect();
-        let pred1: Vec<i32> = (0..w as i32)
-            .map(|i| (i * 104_729 % 5000) * 16 - 9000)
-            .collect();
-        for cwp_weight in [2, 8, 12, 14] {
-            let mut output = vec![T::default(); w];
-            crate::test_support::with_auto_backend!(backend => {
-                blend::weighted_row(backend, &pred0, &pred1, bit_depth, cwp_weight, &mut output)
-            })
-            .expect("weighted row");
-            for (col, sample) in output.iter().enumerate() {
-                let want = splot_recon::blend_compound_average_weighted_sample(
-                    pred0[col], pred1[col], bit_depth, cwp_weight,
-                );
-                assert_eq!(
-                    sample.to_u16(),
-                    want,
-                    "{bit_depth:?} w={w} cwp={cwp_weight} {col}"
-                );
+fn compound_blend_weighted_rows_and_scaled_implicit_mask() {
+    fn check<T: ReconSample>(bit_depth: BitDepth) {
+        for w in [1usize, 3, 4, 6, 8, 17, 24] {
+            let pred0: Vec<i32> = (0..w as i32)
+                .map(|i| (i * 7919 % 4500) * 16 - 3000)
+                .collect();
+            let pred1: Vec<i32> = (0..w as i32)
+                .map(|i| (i * 104_729 % 5000) * 16 - 9000)
+                .collect();
+            for cwp_weight in [2, 8, 12, 14] {
+                let mut output = vec![T::default(); w];
+                crate::test_support::with_auto_backend!(backend => {
+                    blend::weighted_row(backend, &pred0, &pred1, bit_depth, cwp_weight, &mut output)
+                })
+                .unwrap();
+                for (col, sample) in output.iter().enumerate() {
+                    let f = i32::from(cwp_weight);
+                    let want = round2_i32(f * pred0[col] + (16 - f) * pred1[col], 8)
+                        .clamp(0, i32::from(bit_depth.max_sample()))
+                        as u16;
+                    assert_eq!(
+                        sample.to_u16(),
+                        want,
+                        "{bit_depth:?} w={w} cwp={cwp_weight} {col}"
+                    );
+                }
             }
         }
     }
-}
+    check::<u8>(BitDepth::Eight);
+    check::<u16>(BitDepth::Eight);
+    check::<u16>(BitDepth::Ten);
 
-#[test]
-fn weighted_rows_match_the_per_sample_blend_for_every_width() {
-    weighted_rows_match_the_per_sample_blend::<u8>(BitDepth::Eight);
-    weighted_rows_match_the_per_sample_blend::<u16>(BitDepth::Ten);
-}
-
-#[test]
-fn scaled_compound_references_disable_implicit_mask_blending() {
     let pred0 = [20 * 16, 60 * 16, 100 * 16, 140 * 16];
     let pred1 = [44 * 16, 120 * 16, 80 * 16, 180 * 16];
     let scaling = derive_plane_scaling(4, 4, 0, 0, 0, 0, 64, 64, 32, 32);
-
-    let mut got = vec![0; pred0.len()];
+    let (mut got, mut expected) = (vec![0u16; 4], vec![0u16; 4]);
     crate::test_support::with_auto_backend!(backend => {
         blend_compound_average::<u16>(
-            backend,
-            &pred0,
-            &pred1,
-            BitDepth::Eight,
-            2,
-            2,
-            CompoundBlend::average_with_implicit_mask(true),
-            scaling,
-            scaling,
-            32,
-            32,
-            &mut got,
-            2,
+            backend, &pred0, &pred1, BitDepth::Eight, 2, 2,
+            CompoundBlend::average_with_implicit_mask(true), scaling, scaling, 32, 32, &mut got, 2,
         )
     })
-    .expect("scaled compound blend");
-    let mut expected = vec![0; pred0.len()];
+    .unwrap();
     crate::test_support::with_auto_backend!(backend => {
-        blend::weighted_row::<u16>(
-            backend,
-            &pred0,
-            &pred1,
-            BitDepth::Eight,
-            CWP_EQUAL,
-            &mut expected,
-        )
+        blend::weighted_row::<u16>(backend, &pred0, &pred1, BitDepth::Eight, CWP_EQUAL, &mut expected)
     })
-    .expect("weighted compound blend");
-
+    .unwrap();
     assert_eq!(got, expected);
 }
 
 #[test]
-fn warp_skips_prediction_units_beyond_the_current_frame() {
+fn warp_and_extended_warp_clip_units_beyond_frame() {
     let reference = patterned_frame(16, 8);
-    let mut workspace = workspace(16, 8);
-
-    crate::test_support::with_auto_backend!(backend => {
-        motion_compensate_inter_block_into(
-            backend,
-            &mut CurrentFrameSurface::Frame(&mut workspace),
+    let reference_y = visible_samples(&reference, PlaneId::Y);
+    for (rect, rows, split) in [
+        (McBlockRect::from_luma_rect(8, 0, 16, 8), 8usize, 8usize),
+        (McBlockRect::from_luma_rect(12, 0, 8, 4), 4, 12),
+    ] {
+        let mut ws = workspace(16, 8);
+        dispatch(
+            &mut ws,
             InterBlockParams::single_warp(
                 ReferenceSamples::settled(&reference),
-                McBlockRect::from_luma_rect(8, 0, 16, 8),
+                rect,
                 MotionVector::ZERO,
                 InterpolationFilter::EightTap,
                 IDENTITY_WARP_PARAMS,
             )
             .with_chroma(false),
-            ByteOffset::new(0),
-        )
-    })
-    .expect("edge-clipped warp dispatcher");
-
-    let decoded = workspace
-        .freeze()
-        .expect("freeze edge-clipped warp workspace");
-    let y = visible_samples(&decoded, PlaneId::Y);
-    let reference_y = visible_samples(&reference, PlaneId::Y);
-    for row in 0..8 {
-        assert_eq!(&y[row * 16..row * 16 + 8], &[0; 8]);
-        assert_eq!(
-            &y[row * 16 + 8..row * 16 + 16],
-            &reference_y[row * 16 + 8..row * 16 + 16]
         );
+        let y = visible_samples(&ws.freeze().unwrap(), PlaneId::Y);
+        for row in 0..rows {
+            assert_eq!(&y[row * 16..row * 16 + split], vec![0; split].as_slice());
+            assert_eq!(
+                &y[row * 16 + split..row * 16 + 16],
+                &reference_y[row * 16 + split..row * 16 + 16]
+            );
+        }
+        assert!(y[rows * 16..].iter().all(|&s| s == 0));
     }
 }
 
@@ -1257,7 +767,7 @@ fn warp_skips_prediction_units_beyond_the_current_frame() {
 fn edge_clipped_sheared_warp_writes_its_visible_sections() {
     let (width, height) = (40usize, 24usize);
     let reference = patterned_frame_with_format(PixelFormat::Yuv420, width, height, 7);
-    let mut workspace = workspace(width, height);
+    let mut ws = workspace(width, height);
     let warp_params = [
         3 << 15,
         -(1 << 15),
@@ -1266,27 +776,20 @@ fn edge_clipped_sheared_warp_writes_its_visible_sections() {
         256,
         (1 << 16) - 192,
     ];
-    crate::test_support::with_auto_backend!(backend => {
-        motion_compensate_inter_block_into(
-            backend,
-            &mut CurrentFrameSurface::Frame(&mut workspace),
-            InterBlockParams::single_warp(
-                ReferenceSamples::settled(&reference),
-                McBlockRect::from_luma_rect(24, 8, 32, 32),
-                MotionVector::ZERO,
-                InterpolationFilter::EightTap,
-                warp_params,
-            )
-            .with_chroma(false),
-            ByteOffset::new(0),
+    dispatch(
+        &mut ws,
+        InterBlockParams::single_warp(
+            ReferenceSamples::settled(&reference),
+            McBlockRect::from_luma_rect(24, 8, 32, 32),
+            MotionVector::ZERO,
+            InterpolationFilter::EightTap,
+            warp_params,
         )
-    })
-    .expect("edge-clipped sheared warp dispatcher");
-
-    let decoded = workspace.freeze().expect("freeze sheared warp workspace");
-    let y = visible_samples(&decoded, PlaneId::Y);
+        .with_chroma(false),
+    );
+    let y = visible_samples(&ws.freeze().unwrap(), PlaneId::Y);
     let reference_y = visible_samples(&reference, PlaneId::Y);
-    let view = PlaneSlice::from_contiguous(&reference_y, width, height).expect("reference view");
+    let view = PlaneSlice::from_contiguous(&reference_y, width, height).unwrap();
     for (x, y0) in [(24, 8), (32, 8), (24, 16), (32, 16)] {
         let params = WarpPredictBlockParams {
             warp_params,
@@ -1302,61 +805,28 @@ fn edge_clipped_sheared_warp_writes_its_visible_sections() {
             last_y: height as i32 - 1,
             bit_depth: BitDepth::Eight,
         };
-        let section = splot_recon::warp_predict_block_with(
+        let mut section = [0i32; 64];
+        splot_recon::warp_predict_block_into_with(
             crate::test_support::test_backend(),
             &view,
             &params,
             false,
+            &mut section,
         )
-        .expect("section");
+        .unwrap();
         for (row, values) in section.chunks_exact(8).enumerate() {
-            let start = (y0 + row) * width + x;
-            let want = values.iter().map(|&value| value.clamp(0, 255) as u8);
-            assert!(y[start..start + 8].iter().copied().eq(want), "({x}, {y0})");
+            let want = values.iter().map(|&v| v.clamp(0, 255) as u8);
+            assert!(
+                y[(y0 + row) * width + x..][..8].iter().copied().eq(want),
+                "({x}, {y0})"
+            );
         }
     }
 }
 
 #[test]
-fn extended_warp_skips_prediction_units_beyond_the_current_frame() {
-    let reference = patterned_frame(16, 8);
-    let mut workspace = workspace(16, 8);
-
-    crate::test_support::with_auto_backend!(backend => {
-        motion_compensate_inter_block_into(
-            backend,
-            &mut CurrentFrameSurface::Frame(&mut workspace),
-            InterBlockParams::single_warp(
-                ReferenceSamples::settled(&reference),
-                McBlockRect::from_luma_rect(12, 0, 8, 4),
-                MotionVector::ZERO,
-                InterpolationFilter::EightTap,
-                IDENTITY_WARP_PARAMS,
-            )
-            .with_chroma(false),
-            ByteOffset::new(0),
-        )
-    })
-    .expect("edge-clipped extended-warp dispatcher");
-
-    let decoded = workspace
-        .freeze()
-        .expect("freeze edge-clipped extended-warp workspace");
-    let y = visible_samples(&decoded, PlaneId::Y);
-    let reference_y = visible_samples(&reference, PlaneId::Y);
-    for row in 0..4 {
-        assert_eq!(&y[row * 16..row * 16 + 12], &[0; 12]);
-        assert_eq!(
-            &y[row * 16 + 12..row * 16 + 16],
-            &reference_y[row * 16 + 12..row * 16 + 16]
-        );
-    }
-    assert!(y[4 * 16..].iter().all(|&sample| sample == 0));
-}
-
-#[test]
 fn extended_warp_units_share_only_their_own_reference_box() {
-    let frame = PlaneSize::new(48, 32).expect("frame size");
+    let frame = PlaneSize::new(48, 32).unwrap();
     let rect = McBlockRect::from_luma_rect(8, 8, 24, 16);
     for (plane, sub_x, sub_y) in mc_planes(PixelFormat::Yuv420) {
         let (x, y, w, h) = rect.plane_rect(plane, sub_x, sub_y);
@@ -1410,8 +880,66 @@ fn extended_warp_units_share_only_their_own_reference_box() {
                 Ok::<_, core::convert::Infallible>(())
             },
         )
-        .expect("visit every extended warp unit");
-        assert!(seen.iter().all(|&unit| unit));
+        .unwrap();
+        assert!(seen.iter().all(|&u| u));
+    }
+}
+
+#[test]
+fn prediction_reads_padded_reference_samples_and_masks_at_storage_edges() {
+    let info = DecodedFrameInfo::new(
+        OutputIndex::new(0),
+        BitDepth::Eight,
+        PixelFormat::Monochrome,
+        PlaneSize::new(10, 10).unwrap(),
+        PlaneRect::new(0, 0, 10, 10).unwrap(),
+    )
+    .unwrap()
+    .with_storage_luma_size(PlaneSize::new(16, 16).unwrap())
+    .unwrap();
+    let mut reference = CurrentFrameWorkspace::new(info, 20u8).unwrap();
+    reference
+        .write_rect_with(
+            crate::test_support::test_backend(),
+            PlaneId::Y,
+            PlaneRect::new(12, 12, 4, 4).unwrap(),
+            &[100; 16],
+            4,
+        )
+        .unwrap();
+    let reference = reference.freeze().unwrap();
+    let samples = ReferenceSamples::settled(&reference);
+    let rect = McBlockRect::from_luma_rect(0, 0, 4, 4);
+    for compound in [false, true] {
+        let mut output = CurrentFrameWorkspace::new(info, 0u8).unwrap();
+        let block = if compound {
+            InterBlockParams::compound_average(
+                samples,
+                samples,
+                rect,
+                MotionVector { row: 96, col: 96 },
+                MotionVector::ZERO,
+                InterpolationFilter::EightTap,
+                CompoundBlend::average_with_implicit_mask(true),
+            )
+        } else {
+            InterBlockParams::single(
+                samples,
+                rect,
+                MotionVector { row: 96, col: 96 },
+                InterpolationFilter::EightTap,
+            )
+        }
+        .with_chroma(false);
+        dispatch(&mut output, block);
+        let expected = if compound { 60 } else { 100 };
+        let stride = output.plane(PlaneId::Y).unwrap().stride_samples();
+        for row in 0..4 {
+            assert_eq!(
+                &output.samples(PlaneId::Y).unwrap()[row * stride..row * stride + 4],
+                &[expected; 4]
+            );
+        }
     }
 }
 
@@ -1433,64 +961,52 @@ pub(super) fn workspace_for<T: ReconSample>(
     width: usize,
     height: usize,
 ) -> CurrentFrameWorkspace<T> {
-    let luma_size = PlaneSize::new(width, height).expect("luma size");
-    let visible = PlaneRect::new(0, 0, width, height).expect("visible rect");
     let info = DecodedFrameInfo::new(
         OutputIndex::new(0),
         bit_depth,
         pixel_format,
-        luma_size,
-        visible,
+        PlaneSize::new(width, height).unwrap(),
+        PlaneRect::new(0, 0, width, height).unwrap(),
     )
-    .expect("frame info");
-    CurrentFrameWorkspace::new(info, T::default()).expect("workspace")
+    .unwrap();
+    CurrentFrameWorkspace::new(info, T::default()).unwrap()
 }
 
 fn dispatch_compound_samples(
-    reference0: ReferenceSamples<'_, u8>,
-    reference1: ReferenceSamples<'_, u8>,
+    r0: ReferenceSamples<'_, u8>,
+    r1: ReferenceSamples<'_, u8>,
     blend: CompoundBlend,
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    let mut workspace = workspace(8, 8);
-    crate::test_support::with_auto_backend!(backend => {
-        motion_compensate_inter_block_into(
-            backend,
-            &mut CurrentFrameSurface::Frame(&mut workspace),
-            InterBlockParams::compound_average(
-                reference0,
-                reference1,
-                McBlockRect::from_luma_rect(0, 0, 8, 8),
-                MotionVector { row: 0, col: 0 },
-                MotionVector { row: 0, col: 0 },
-                InterpolationFilter::EightTap,
-                blend,
-            ),
-            ByteOffset::new(0),
-        )
-    })
-    .expect("compound dispatcher");
-
-    let decoded = workspace.freeze().expect("freeze compound workspace");
+    let mut ws = workspace(8, 8);
+    dispatch(
+        &mut ws,
+        InterBlockParams::compound_average(
+            r0,
+            r1,
+            McBlockRect::from_luma_rect(0, 0, 8, 8),
+            MotionVector::ZERO,
+            MotionVector::ZERO,
+            InterpolationFilter::EightTap,
+            blend,
+        ),
+    );
+    let dec = ws.freeze().unwrap();
     (
-        visible_samples(&decoded, PlaneId::Y),
-        visible_samples(&decoded, PlaneId::U),
-        visible_samples(&decoded, PlaneId::V),
+        visible_samples(&dec, PlaneId::Y),
+        visible_samples(&dec, PlaneId::U),
+        visible_samples(&dec, PlaneId::V),
     )
 }
 
 fn patterned_frame(width: usize, height: usize) -> DecodedFrame<u8> {
-    let y: Vec<u8> = (0..width * height)
-        .map(|sample| u8::try_from(sample).expect("luma sample"))
-        .collect();
-    let chroma_width = width.div_ceil(2);
-    let chroma_height = height.div_ceil(2);
-    let u: Vec<u8> = (0..chroma_width * chroma_height)
-        .map(|sample| 100 + u8::try_from(sample).expect("u sample"))
-        .collect();
-    let v: Vec<u8> = (0..chroma_width * chroma_height)
-        .map(|sample| 150 + u8::try_from(sample).expect("v sample"))
-        .collect();
-    frame(width, height, y, u, v)
+    let cw = width.div_ceil(2) * height.div_ceil(2);
+    frame(
+        width,
+        height,
+        (0..width * height).map(|s| s as u8).collect(),
+        (0..cw).map(|s| 100 + s as u8).collect(),
+        (0..cw).map(|s| 150 + s as u8).collect(),
+    )
 }
 
 fn patterned_frame_with_format(
@@ -1499,21 +1015,21 @@ fn patterned_frame_with_format(
     height: usize,
     seed: usize,
 ) -> DecodedFrame<u8> {
-    let samples = |len: usize, offset: usize| {
+    let samples = |len, offset| {
         (0..len)
-            .map(|index| ((index * 29 + seed + offset) % 251) as u8)
+            .map(|i| ((i * 29 + seed + offset) % 251) as u8)
             .collect()
     };
-    let chroma_width = width.div_ceil(1 << pixel_format.subsampling_x());
-    let chroma_height = height.div_ceil(1 << pixel_format.subsampling_y());
+    let clen = width.div_ceil(1 << pixel_format.subsampling_x())
+        * height.div_ceil(1 << pixel_format.subsampling_y());
     frame_for(
         BitDepth::Eight,
         pixel_format,
         width,
         height,
         samples(width * height, 0),
-        samples(chroma_width * chroma_height, 37),
-        samples(chroma_width * chroma_height, 83),
+        samples(clen, 37),
+        samples(clen, 83),
     )
 }
 
@@ -1529,31 +1045,21 @@ fn flat_frame_with_format(
     u: u8,
     v: u8,
 ) -> DecodedFrame<u8> {
-    let chroma_width = width.div_ceil(1 << pixel_format.subsampling_x());
-    let chroma_height = height.div_ceil(1 << pixel_format.subsampling_y());
-    frame_with_format(
+    let clen = width.div_ceil(1 << pixel_format.subsampling_x())
+        * height.div_ceil(1 << pixel_format.subsampling_y());
+    frame_for(
+        BitDepth::Eight,
         pixel_format,
         width,
         height,
         vec![y; width * height],
-        vec![u; chroma_width * chroma_height],
-        vec![v; chroma_width * chroma_height],
+        vec![u; clen],
+        vec![v; clen],
     )
 }
 
 fn frame(width: usize, height: usize, y: Vec<u8>, u: Vec<u8>, v: Vec<u8>) -> DecodedFrame<u8> {
-    frame_with_format(PixelFormat::Yuv420, width, height, y, u, v)
-}
-
-fn frame_with_format(
-    pixel_format: PixelFormat,
-    width: usize,
-    height: usize,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
-) -> DecodedFrame<u8> {
-    frame_for(BitDepth::Eight, pixel_format, width, height, y, u, v)
+    frame_for(BitDepth::Eight, PixelFormat::Yuv420, width, height, y, u, v)
 }
 
 pub(super) fn frame_for<T: ReconSample>(
@@ -1565,12 +1071,16 @@ pub(super) fn frame_for<T: ReconSample>(
     u: Vec<T>,
     v: Vec<T>,
 ) -> DecodedFrame<T> {
-    let luma_size = PlaneSize::new(width, height).expect("luma size");
-    let luma_rect = PlaneRect::new(0, 0, width, height).expect("luma rect");
-    let chroma_width = width.div_ceil(1 << pixel_format.subsampling_x());
-    let chroma_height = height.div_ceil(1 << pixel_format.subsampling_y());
-    let chroma_size = PlaneSize::new(chroma_width, chroma_height).expect("chroma size");
-    let chroma_rect = PlaneRect::new(0, 0, chroma_width, chroma_height).expect("chroma rect");
+    let luma_size = PlaneSize::new(width, height).unwrap();
+    let luma_rect = PlaneRect::new(0, 0, width, height).unwrap();
+    let (cw, ch) = (
+        width.div_ceil(1 << pixel_format.subsampling_x()),
+        height.div_ceil(1 << pixel_format.subsampling_y()),
+    );
+    let (chroma_size, chroma_rect) = (
+        PlaneSize::new(cw, ch).unwrap(),
+        PlaneRect::new(0, 0, cw, ch).unwrap(),
+    );
     let info = DecodedFrameInfo::new(
         OutputIndex::new(0),
         bit_depth,
@@ -1578,50 +1088,38 @@ pub(super) fn frame_for<T: ReconSample>(
         luma_size,
         luma_rect,
     )
-    .expect("frame info");
-
+    .unwrap();
+    let mk = |sz, st, vr, s| Plane::from_vec(sz, st, vr, s).unwrap();
     let planes = if pixel_format == PixelFormat::Monochrome {
-        FramePlanes::new(plane(luma_size, width, luma_rect, y), None, None)
+        FramePlanes::new(mk(luma_size, width, luma_rect, y), None, None)
     } else {
         FramePlanes::new(
-            plane(luma_size, width, luma_rect, y),
-            Some(plane(chroma_size, chroma_width, chroma_rect, u)),
-            Some(plane(chroma_size, chroma_width, chroma_rect, v)),
+            mk(luma_size, width, luma_rect, y),
+            Some(mk(chroma_size, cw, chroma_rect, u)),
+            Some(mk(chroma_size, cw, chroma_rect, v)),
         )
     };
-
-    DecodedFrame::try_new(info, planes).expect("decoded frame")
+    DecodedFrame::try_new(info, planes).unwrap()
 }
 
-fn plane<T: ReconSample>(
-    size: PlaneSize,
-    stride: usize,
-    visible: PlaneRect,
-    samples: Vec<T>,
-) -> Plane<T> {
-    Plane::from_vec(size, stride, visible, samples).expect("plane")
-}
-
-/// The surface over the full-width bands of `workspace` that `luma` covers.
 fn band_surface(
     workspace: &mut CurrentFrameWorkspace<u8>,
     luma: PlaneRect,
 ) -> splot_recon::CurrentFrameRect<'_, u8> {
-    fn band(
-        plane: splot_recon::PlaneMut<'_, u8>,
+    fn band<'a>(
+        plane: splot_recon::PlaneMut<'a, u8>,
         (top, bottom): (usize, usize),
         shift: u8,
-    ) -> (&mut [u8], usize) {
+    ) -> (&'a mut [u8], usize) {
         let stride = plane.stride_samples();
         let rows = (top >> shift) * stride..bottom.div_ceil(1 << shift) * stride;
         (&mut plane.into_samples()[rows], stride)
     }
     let (info, rows) = (workspace.info(), (luma.y(), luma.y() + luma.height()));
     let shift = info.pixel_format().subsampling_y();
-    let [y, u, v] = workspace.planes_mut().expect("frame");
-    let y = y.expect("luma plane");
+    let [y, u, v] = workspace.planes_mut().unwrap();
     let planes = [
-        Some(band(y, rows, 0)),
+        Some(band(y.unwrap(), rows, 0)),
         u.map(|u| band(u, rows, shift)),
         v.map(|v| band(v, rows, shift)),
     ];
@@ -1631,80 +1129,14 @@ fn band_surface(
         luma,
         planes,
     )
-    .expect("band surface")
+    .unwrap()
 }
 
 fn visible_samples<T: ReconSample>(frame: &DecodedFrame<T>, plane: PlaneId) -> Vec<T> {
     frame
         .plane(plane)
-        .expect("frame plane")
+        .unwrap()
         .visible_rows()
         .flat_map(|row| row.iter().copied())
         .collect()
-}
-
-#[test]
-fn prediction_reads_padded_reference_samples_and_masks_at_storage_edges() {
-    let info = DecodedFrameInfo::new(
-        OutputIndex::new(0),
-        BitDepth::Eight,
-        PixelFormat::Monochrome,
-        PlaneSize::new(10, 10).expect("coded size"),
-        PlaneRect::new(0, 0, 10, 10).expect("visible rect"),
-    )
-    .expect("frame info")
-    .with_storage_luma_size(PlaneSize::new(16, 16).expect("storage size"))
-    .expect("storage bounds");
-    let mut reference = CurrentFrameWorkspace::new(info, 20u8).expect("reference workspace");
-    reference
-        .write_rect_with(
-            crate::test_support::test_backend(),
-            PlaneId::Y,
-            PlaneRect::new(12, 12, 4, 4).expect("padding rect"),
-            &[100; 16],
-            4,
-        )
-        .expect("padding samples");
-    let reference = reference.freeze().expect("reference frame");
-    let samples = ReferenceSamples::settled(&reference);
-    let rect = McBlockRect::from_luma_rect(0, 0, 4, 4);
-    for compound in [false, true] {
-        let mut output = CurrentFrameWorkspace::new(info, 0u8).expect("output workspace");
-        let block = if compound {
-            InterBlockParams::compound_average(
-                samples,
-                samples,
-                rect,
-                MotionVector { row: 96, col: 96 },
-                MotionVector::ZERO,
-                InterpolationFilter::EightTap,
-                CompoundBlend::average_with_implicit_mask(true),
-            )
-        } else {
-            InterBlockParams::single(
-                samples,
-                rect,
-                MotionVector { row: 96, col: 96 },
-                InterpolationFilter::EightTap,
-            )
-        }
-        .with_chroma(false);
-        crate::test_support::with_auto_backend!(backend => {
-            motion_compensate_inter_block_into(
-                backend,
-                &mut CurrentFrameSurface::Frame(&mut output),
-                block,
-                ByteOffset::new(0),
-            )
-        })
-        .expect("prediction");
-        let expected = if compound { 60 } else { 100 };
-        let stride = output.plane(PlaneId::Y).expect("luma").stride_samples();
-        for row in 0..4 {
-            assert_eq!(
-                &output.samples(PlaneId::Y).expect("luma")[row * stride..row * stride + 4],
-                &[expected; 4]
-            );
-        }
-    }
 }

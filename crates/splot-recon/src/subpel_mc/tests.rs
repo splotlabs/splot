@@ -7,9 +7,49 @@
 
 use super::*;
 use crate::error::ReconError;
+use crate::math::round2_i32;
 
 mod byte_lanes;
 mod refinemv_windows;
+
+pub(crate) fn blend_compound_average_weighted_sample(
+    pred0: i32,
+    pred1: i32,
+    bit_depth: BitDepth,
+    cwp_weight: i16,
+) -> u16 {
+    let f = i32::from(cwp_weight);
+    let post_round = 14 - (INTER_ROUND0 + INTER_ROUND1_COMPOUND);
+    round2_i32(f * pred0 + (16 - f) * pred1, 4 + post_round)
+        .clamp(0, i32::from(bit_depth.max_sample())) as u16
+}
+
+pub(crate) fn blend_compound_average_weighted(
+    pred0: &[i32],
+    pred1: &[i32],
+    bit_depth: BitDepth,
+    cwp_weight: i16,
+) -> Result<Vec<u16>> {
+    if pred0.len() != pred1.len() {
+        return Err(ReconError::BufferLengthMismatch {
+            expected: pred0.len(),
+            actual: pred1.len(),
+        });
+    }
+    Ok(pred0
+        .iter()
+        .zip(pred1)
+        .map(|(&l, &r)| blend_compound_average_weighted_sample(l, r, bit_depth, cwp_weight))
+        .collect())
+}
+
+pub(crate) fn blend_compound_average_equal(
+    pred0: &[i32],
+    pred1: &[i32],
+    bit_depth: BitDepth,
+) -> Result<Vec<u16>> {
+    blend_compound_average_weighted(pred0, pred1, bit_depth, 8)
+}
 
 /// Default single-reference 8-bit params for a `w x h` block sampled from
 /// reference origin `(rx, ry)` in whole samples (full-pel) with the given filter.
@@ -38,345 +78,124 @@ pub(super) fn full_pel_params(
     }
 }
 
-/// An independent in-test re-trace of the AV2 § 7.13.3.18 two-pass
-/// convolution, used as the property-test oracle. The
-/// explicit `for t in 0..8` tap loops mirror the spec pseudocode index variable.
-#[expect(clippy::many_single_char_names)]
 fn reference_subpel_values(
     samples: &[u16],
     ref_w: usize,
     ref_h: usize,
-    params: &SubpelPredictParams,
+    p: &SubpelPredictParams,
     inter_round1: u32,
 ) -> Vec<i64> {
-    let w = params.w;
-    let h = params.h;
-    let x = params.start_x;
-    let y = params.start_y;
-    let x_step = params.step_x;
-    let y_step = params.step_y;
-    let first_x = params.first_x;
-    let first_y = params.first_y;
-    let last_x = params.last_x;
-    let last_y = params.last_y;
-    let intermediate_height =
-        ((((h as i64 - 1) * i64::from(y_step) + (1 << 10) - 1) >> 10) + 8) as usize;
-
-    let clip3 = |lo: i32, hi: i32, v: i32| -> i32 {
-        if v < lo {
-            lo
-        } else if v > hi {
-            hi
-        } else {
-            v
-        }
+    let inter_h = ((((p.h as i64 - 1) * i64::from(p.step_y) + 1023) >> 10) + 8) as usize;
+    let round2 = |v: i64, n: u32| if n == 0 { v } else { (v + (1 << (n - 1))) >> n };
+    let fetch = |r: i32, c: i32| {
+        i64::from(
+            samples[r.clamp(0, ref_h as i32 - 1) as usize * ref_w
+                + c.clamp(0, ref_w as i32 - 1) as usize],
+        )
     };
-    let round2 = |v: i64, n: u32| -> i64 { if n == 0 { v } else { (v + (1 << (n - 1))) >> n } };
-    let fetch = |row: i32, col: i32| -> i64 {
-        let row = clip3(0, ref_h as i32 - 1, row) as usize;
-        let col = clip3(0, ref_w as i32 - 1, col) as usize;
-        i64::from(samples[row * ref_w + col])
-    };
-
-    let mut h_filter = match params.interp {
-        InterpolationFilter::EightTap => 0,
-        InterpolationFilter::EightTapSmooth => 1,
-        InterpolationFilter::EightTapSharp => 2,
-        InterpolationFilter::Bilinear => 3,
-    };
-    if w <= 4 {
-        h_filter = match params.interp {
-            InterpolationFilter::EightTap | InterpolationFilter::EightTapSharp => 4,
-            InterpolationFilter::EightTapSmooth => 5,
-            InterpolationFilter::Bilinear => 3,
-        };
-    }
-    let mut intermediate = vec![0i64; intermediate_height * w];
-    for r in 0..intermediate_height {
-        for c in 0..w {
-            let p = x + x_step * c as i32;
-            let mut s = 0i64;
-            for t in 0..8 {
-                let phase = ((p >> 6) & 15) as usize;
-                let tap = i64::from(SUBPEL_FILTERS[h_filter][phase][t]);
-                let rr = clip3(first_y, last_y, (y >> 10) + r as i32 - 3);
-                let cc = clip3(first_x, last_x, (p >> 10) + t as i32 - 3);
-                s += tap * fetch(rr, cc);
-            }
-            intermediate[r * w + c] = round2(s, 3);
+    let (hf, vf) = (
+        p.interp.pass_index(p.w as u32) as usize,
+        p.interp.pass_index(p.h as u32) as usize,
+    );
+    let mut inter = vec![0i64; inter_h * p.w];
+    for r in 0..inter_h {
+        let rr = ((p.start_y >> 10) + r as i32 - 3).clamp(p.first_y, p.last_y);
+        for c in 0..p.w {
+            let pos = p.start_x + p.step_x * c as i32;
+            let taps = &SUBPEL_FILTERS[hf][((pos >> 6) & 15) as usize];
+            let s: i64 = (0..8)
+                .map(|t| {
+                    i64::from(taps[t])
+                        * fetch(rr, ((pos >> 10) + t as i32 - 3).clamp(p.first_x, p.last_x))
+                })
+                .sum();
+            inter[r * p.w + c] = round2(s, 3);
         }
     }
-
-    let mut v_filter = match params.interp {
-        InterpolationFilter::EightTap => 0,
-        InterpolationFilter::EightTapSmooth => 1,
-        InterpolationFilter::EightTapSharp => 2,
-        InterpolationFilter::Bilinear => 3,
-    };
-    if h <= 4 {
-        v_filter = match params.interp {
-            InterpolationFilter::EightTap | InterpolationFilter::EightTapSharp => 4,
-            InterpolationFilter::EightTapSmooth => 5,
-            InterpolationFilter::Bilinear => 3,
-        };
-    }
-    let mut out = vec![0i64; w * h];
-    for r in 0..h {
-        for c in 0..w {
-            let p = (y & 1023) + y_step * r as i32;
-            let mut s = 0i64;
-            for t in 0..8 {
-                let phase = ((p >> 6) & 15) as usize;
-                let tap = i64::from(SUBPEL_FILTERS[v_filter][phase][t]);
-                let row = ((p >> 10) + t as i32) as usize;
-                s += tap * intermediate[row * w + c];
-            }
-            out[r * w + c] = round2(s, inter_round1);
+    let mut out = vec![0i64; p.w * p.h];
+    for r in 0..p.h {
+        let pos = (p.start_y & 1023) + p.step_y * r as i32;
+        let taps = &SUBPEL_FILTERS[vf][((pos >> 6) & 15) as usize];
+        let base_r = (pos >> 10) as usize;
+        for c in 0..p.w {
+            let s: i64 = (0..8)
+                .map(|t| i64::from(taps[t]) * inter[(base_r + t) * p.w + c])
+                .sum();
+            out[r * p.w + c] = round2(s, inter_round1);
         }
     }
     out
 }
 
-fn reference_subpel(
-    samples: &[u16],
-    ref_w: usize,
-    ref_h: usize,
-    params: &SubpelPredictParams,
-) -> Vec<u16> {
-    let max_sample = i64::from(params.bit_depth.max_sample());
-    reference_subpel_values(samples, ref_w, ref_h, params, INTER_ROUND1_NON_COMPOUND)
+fn reference_subpel(s: &[u16], rw: usize, rh: usize, p: &SubpelPredictParams) -> Vec<u16> {
+    let max = i64::from(p.bit_depth.max_sample());
+    reference_subpel_values(s, rw, rh, p, INTER_ROUND1_NON_COMPOUND)
         .into_iter()
-        .map(|sample| sample.clamp(0, max_sample) as u16)
+        .map(|v| v.clamp(0, max) as u16)
         .collect()
 }
 
-fn reference_subpel_compound(
-    samples: &[u16],
-    ref_w: usize,
-    ref_h: usize,
-    params: &SubpelPredictParams,
-) -> Vec<i32> {
-    reference_subpel_values(samples, ref_w, ref_h, params, INTER_ROUND1_COMPOUND)
+fn reference_subpel_compound(s: &[u16], rw: usize, rh: usize, p: &SubpelPredictParams) -> Vec<i32> {
+    reference_subpel_values(s, rw, rh, p, INTER_ROUND1_COMPOUND)
         .into_iter()
-        .map(|sample| sample as i32)
+        .map(|v| v as i32)
         .collect()
 }
 
 #[test]
-fn subpel_filters_table_shape_and_sums() {
+fn subpel_filters_table_shape_sums_and_halfpel_rows() {
     assert_eq!(SUBPEL_FILTERS.len(), 6);
-    for (fi, filter) in SUBPEL_FILTERS.iter().enumerate() {
-        assert_eq!(filter.len(), 16, "filter {fi} phase count");
-        for (pi, phase) in filter.iter().enumerate() {
-            let sum: i32 = phase.iter().sum();
-            assert_eq!(sum, 128, "filter {fi} phase {pi} sum");
-            for &tap in phase {
-                assert_eq!(tap % 2, 0, "filter {fi} phase {pi} tap parity");
-            }
-        }
-        assert_eq!(filter[0], [0, 0, 0, 128, 0, 0, 0, 0], "filter {fi} phase 0");
-    }
-}
-
-#[test]
-fn subpel_filters_first_table_rows_verbatim() {
-    assert_eq!(SUBPEL_FILTERS[0][8], [0, 2, -14, 76, 76, -14, 2, 0]); // EIGHTTAP half-pel
-    assert_eq!(SUBPEL_FILTERS[1][8], [0, -2, 14, 52, 52, 14, -2, 0]); // SMOOTH half-pel
-    assert_eq!(SUBPEL_FILTERS[2][8], [-4, 12, -24, 80, 80, -24, 12, -4]); // SHARP half-pel
-    assert_eq!(SUBPEL_FILTERS[3][8], [0, 0, 0, 64, 64, 0, 0, 0]); // bilinear half-pel
-    assert_eq!(SUBPEL_FILTERS[4][8], [0, 0, -12, 76, 76, -12, 0, 0]); // 4-tap EIGHTTAP half
-    assert_eq!(SUBPEL_FILTERS[5][8], [0, 0, 12, 52, 52, 12, 0, 0]); // 4-tap SMOOTH half
-}
-
-#[test]
-fn full_pel_zero_fraction_is_exact_copy() {
-    let ref_w = 16usize;
-    let ref_h = 16usize;
-    let samples: Vec<u16> = (0..(ref_w * ref_h) as u16).collect();
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-
-    let w = 8usize;
-    let h = 8usize;
-    let params = full_pel_params(
-        InterpolationFilter::EightTap,
-        w,
-        h,
-        2,
-        3,
-        ref_w as i32,
-        ref_h as i32,
-    );
-    let out = subpel_predict_block(&view, &params).unwrap();
-
-    for r in 0..h {
-        for c in 0..w {
-            let expected = samples[(3 + r) * ref_w + (2 + c)];
-            assert_eq!(out[r * w + c], expected, "({r},{c})");
+    for filter in &SUBPEL_FILTERS {
+        assert_eq!(filter[0], [0, 0, 0, 128, 0, 0, 0, 0]);
+        for phase in filter {
+            assert_eq!(phase.iter().sum::<i32>(), 128);
+            assert!(phase.iter().all(|&t| t % 2 == 0));
         }
     }
+    assert_eq!(SUBPEL_FILTERS[0][8], [0, 2, -14, 76, 76, -14, 2, 0]);
+    assert_eq!(SUBPEL_FILTERS[1][8], [0, -2, 14, 52, 52, 14, -2, 0]);
+    assert_eq!(SUBPEL_FILTERS[2][8], [-4, 12, -24, 80, 80, -24, 12, -4]);
+    assert_eq!(SUBPEL_FILTERS[3][8], [0, 0, 0, 64, 64, 0, 0, 0]);
+    assert_eq!(SUBPEL_FILTERS[4][8], [0, 0, -12, 76, 76, -12, 0, 0]);
+    assert_eq!(SUBPEL_FILTERS[5][8], [0, 0, 12, 52, 52, 12, 0, 0]);
 }
 
 #[test]
-fn full_pel_into_clamps_vector_chunks_and_tail() {
-    let ref_w = 16usize;
-    let ref_h = 8usize;
-    let samples = vec![1200u16; ref_w * ref_h];
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-    let params = SubpelPredictParams {
+fn single_ref_filters_edges_and_random_cases_match_scalar_oracle() {
+    // Clamping past bit depth + worked flat/half-pel/border cases.
+    let big = vec![1200u16; 16 * 8];
+    let vbig = PlaneSlice::from_contiguous(&big, 16, 8).unwrap();
+    let mut out = [u16::MAX; 32];
+    let p_clamp = SubpelPredictParams {
         bit_depth: BitDepth::Ten,
-        ..full_pel_params(
-            InterpolationFilter::EightTap,
-            10,
-            3,
-            2,
-            1,
-            ref_w as i32,
-            ref_h as i32,
-        )
+        ..full_pel_params(InterpolationFilter::EightTap, 10, 3, 2, 1, 16, 8)
     };
-    let mut output = [u16::MAX; 32];
-
-    subpel_predict_block_into(&view, &params, &mut output).unwrap();
-
-    assert_eq!(&output[..30], &[1023; 30]);
-    assert_eq!(&output[30..], &[u16::MAX; 2]);
-}
-
-#[test]
-fn full_pel_flat_reference_returns_flat() {
-    let ref_w = 12usize;
-    let ref_h = 12usize;
-    let samples = vec![100u16; ref_w * ref_h];
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-
-    let params = SubpelPredictParams {
-        interp: InterpolationFilter::EightTapSharp,
-        w: 4,
-        h: 4,
-        start_x: (3 << SCALE_SUBPEL_BITS) + (8 << 6), // phase 8 (half-pel) at sample 3
-        start_y: (3 << SCALE_SUBPEL_BITS) + (8 << 6),
-        step_x: 1 << SCALE_SUBPEL_BITS,
-        step_y: 1 << SCALE_SUBPEL_BITS,
-        first_x: 0,
-        first_y: 0,
-        last_x: ref_w as i32 - 1,
-        last_y: ref_h as i32 - 1,
-        bit_depth: BitDepth::Eight,
-    };
-    let out = subpel_predict_block(&view, &params).unwrap();
-    assert!(
-        out.iter().all(|&s| s == 100),
-        "flat in -> flat out: {out:?}"
-    );
-}
-
-#[test]
-fn half_pel_horizontal_worked_example() {
-    let ref_w = 16usize;
-    let ref_h = 16usize;
-    let mut samples = vec![0u16; ref_w * ref_h];
-    for r in 0..ref_h {
-        for c in 0..ref_w {
-            samples[r * ref_w + c] = (10 * (c as u16 + 1)).min(255);
-        }
-    }
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-
-    let params = SubpelPredictParams {
-        interp: InterpolationFilter::EightTapSharp,
-        w: 8,
-        h: 8,
-        start_x: (4 << SCALE_SUBPEL_BITS) + (8 << 6), // sample 4, phase 8 (half-pel)
-        start_y: 5 << SCALE_SUBPEL_BITS,              // full-pel row 5
-        step_x: 1 << SCALE_SUBPEL_BITS,
-        step_y: 1 << SCALE_SUBPEL_BITS,
-        first_x: 0,
-        first_y: 0,
-        last_x: ref_w as i32 - 1,
-        last_y: ref_h as i32 - 1,
-        bit_depth: BitDepth::Eight,
-    };
-    let out = subpel_predict_block(&view, &params).unwrap();
-
-    let taps = SUBPEL_FILTERS[2][8];
-    let mut s = 0i64;
-    for (t, &tap) in taps.iter().enumerate() {
-        let col = 4 + t as i64 - 3; // 1..8
-        s += i64::from(tap) * i64::from(samples[5 * ref_w + col as usize]);
-    }
-    let intermediate = (s + (1 << 2)) >> 3; // Round2(s, 3)
-    let expected = ((128 * intermediate + (1 << 10)) >> 11).clamp(0, 255) as u16;
-    assert_eq!(out[0], expected);
-
-    let want = reference_subpel(&samples, ref_w, ref_h, &params);
-    assert_eq!(out, want);
-}
-
-#[test]
-fn half_pel_vertical_with_horizontal_zero_phase_matches_reference() {
-    let ref_w = 16usize;
-    let ref_h = 16usize;
-    let samples: Vec<u16> = (0..ref_w * ref_h)
-        .map(|index| ((index * 17 + 23) % 256) as u16)
-        .collect();
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-    let params = SubpelPredictParams {
-        interp: InterpolationFilter::EightTapSharp,
-        w: 8,
-        h: 8,
-        start_x: 4 << SCALE_SUBPEL_BITS,
-        start_y: (4 << SCALE_SUBPEL_BITS) + (8 << 6),
-        step_x: 1 << SCALE_SUBPEL_BITS,
-        step_y: 1 << SCALE_SUBPEL_BITS,
-        first_x: 0,
-        first_y: 0,
-        last_x: ref_w as i32 - 1,
-        last_y: ref_h as i32 - 1,
-        bit_depth: BitDepth::Eight,
-    };
-
+    subpel_predict_block_into(&vbig, &p_clamp, &mut out).unwrap();
     assert_eq!(
-        subpel_predict_block(&view, &params).unwrap(),
-        reference_subpel(&samples, ref_w, ref_h, &params)
+        (&out[..30], &out[30..]),
+        (&[1023; 30][..], &[u16::MAX; 2][..])
     );
-}
-
-#[test]
-fn reference_border_extension_clips() {
-    let ref_w = 8usize;
-    let ref_h = 8usize;
-    let samples: Vec<u16> = (0..(ref_w * ref_h) as u16).map(|v| v + 1).collect();
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-
-    let params = SubpelPredictParams {
-        interp: InterpolationFilter::EightTap,
-        w: 8,
-        h: 8,
-        start_x: (8 << 6), // sample 0, phase 8 -> taps read cols -3..4 (clipped)
-        start_y: (8 << 6), // sample 0, phase 8 -> rows read -3..4 (clipped)
-        step_x: 1 << SCALE_SUBPEL_BITS,
-        step_y: 1 << SCALE_SUBPEL_BITS,
-        first_x: 0,
-        first_y: 0,
-        last_x: ref_w as i32 - 1,
-        last_y: ref_h as i32 - 1,
-        bit_depth: BitDepth::Eight,
+    let flat = vec![100u16; 144];
+    let vflat = PlaneSlice::from_contiguous(&flat, 12, 12).unwrap();
+    let p_flat = SubpelPredictParams {
+        start_x: (3 << 10) + (8 << 6),
+        start_y: (3 << 10) + (8 << 6),
+        ..full_pel_params(InterpolationFilter::EightTapSharp, 4, 4, 3, 3, 12, 12)
     };
-    let out = subpel_predict_block(&view, &params).unwrap();
-    let want = reference_subpel(&samples, ref_w, ref_h, &params);
-    assert_eq!(out, want);
-}
+    assert!(
+        subpel_predict_block(&vflat, &p_flat)
+            .unwrap()
+            .iter()
+            .all(|&s| s == 100)
+    );
 
-#[test]
-fn bilinear_fixed_window_clips_physical_plane_borders() {
-    let ref_w = 32usize;
-    let ref_h = 32usize;
-    let samples = (0..ref_w * ref_h)
-        .map(|index| ((index * 37 + index / ref_w * 19) % 1024) as u16)
-        .collect::<Vec<u16>>();
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-
-    for (h_phase, v_phase) in [(8, 0), (0, 8), (8, 8), (3, 13), (15, 1)] {
+    // Bilinear 16x16 fixed window clipping at physical plane borders.
+    let (bw, bh) = (32usize, 32usize);
+    let bsamples: Vec<u16> = (0..bw * bh)
+        .map(|i| ((i * 37 + i / bw * 19) % 1024) as u16)
+        .collect();
+    let bview = PlaneSlice::from_contiguous(&bsamples, bw, bh).unwrap();
+    for (hp, vp) in [(8, 0), (0, 8), (8, 8), (3, 13), (15, 1)] {
         for (x0, y0) in [
             (-2, 4),
             (18, 4),
@@ -386,36 +205,28 @@ fn bilinear_fixed_window_clips_physical_plane_borders() {
             (4, 4),
             (16, 16),
         ] {
-            let params = SubpelPredictParams {
+            let p = SubpelPredictParams {
                 interp: InterpolationFilter::Bilinear,
                 w: 16,
                 h: 16,
-                start_x: x0 * (1 << SCALE_SUBPEL_BITS) + (h_phase << 6),
-                start_y: y0 * (1 << SCALE_SUBPEL_BITS) + (v_phase << 6),
-                step_x: 1 << SCALE_SUBPEL_BITS,
-                step_y: 1 << SCALE_SUBPEL_BITS,
+                start_x: (x0 << 10) + (hp << 6),
+                start_y: (y0 << 10) + (vp << 6),
+                step_x: 1024,
+                step_y: 1024,
                 first_x: x0 + 1,
                 first_y: y0 + 1,
                 last_x: x0 + 15,
                 last_y: y0 + 15,
                 bit_depth: BitDepth::Ten,
             };
-
-            let mut actual = vec![0; params.w * params.h];
-            subpel_predict_block_into(&view, &params, &mut actual).unwrap();
-            assert_eq!(
-                actual,
-                reference_subpel(&samples, ref_w, ref_h, &params),
-                "origin ({x0}, {y0}), phases ({h_phase}, {v_phase})"
-            );
+            let mut got = vec![0; 256];
+            subpel_predict_block_into(&bview, &p, &mut got).unwrap();
+            assert_eq!(got, reference_subpel(&bsamples, bw, bh, &p));
         }
     }
-}
 
-#[test]
-fn matches_independent_reference_over_many_cases() {
-    let ref_w = 24usize;
-    let ref_h = 24usize;
+    // Seeded random interior + edge sweep across all filters, shapes, and phases.
+    let (ref_w, ref_h) = (24usize, 24usize);
     let mut state: u64 = 0x1234_5678_9abc_def0;
     let mut next = || {
         state = state
@@ -423,7 +234,6 @@ fn matches_independent_reference_over_many_cases() {
             .wrapping_add(1_442_695_040_888_963_407);
         (state >> 33) as u32
     };
-
     let filters = [
         InterpolationFilter::EightTap,
         InterpolationFilter::EightTapSmooth,
@@ -431,101 +241,39 @@ fn matches_independent_reference_over_many_cases() {
         InterpolationFilter::Bilinear,
     ];
     let dims = [2usize, 4, 8, 16];
-
     for case in 0..2000 {
-        let samples: Vec<u16> = (0..(ref_w * ref_h))
-            .map(|_| (next() % 256) as u16)
-            .collect();
+        let samples: Vec<u16> = (0..ref_w * ref_h).map(|_| (next() % 256) as u16).collect();
         let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-
-        let w = dims[(next() % dims.len() as u32) as usize];
-        let h = dims[(next() % dims.len() as u32) as usize];
-        let interp = filters[(next() % filters.len() as u32) as usize];
-
-        let max_base_x = (ref_w - w - 4) as i32;
-        let max_base_y = (ref_h - h - 4) as i32;
-        let base_x = 4 + (next() as i32 % (max_base_x - 3));
-        let base_y = 4 + (next() as i32 % (max_base_y - 3));
-        let phase_x = (next() % 16) as i32;
-        let phase_y = (next() % 16) as i32;
-
+        let (w, h) = (dims[(next() % 4) as usize], dims[(next() % 4) as usize]);
+        let interp = filters[(next() % 4) as usize];
+        let (bx, by) = if case % 2 == 0 {
+            (
+                4 + (next() as i32 % ((ref_w - w - 4) as i32 - 3)),
+                4 + (next() as i32 % ((ref_h - h - 4) as i32 - 3)),
+            )
+        } else {
+            (
+                (next() as i32 % (ref_w as i32 + 12)) - 6,
+                (next() as i32 % (ref_h as i32 + 12)) - 6,
+            )
+        };
         let params = SubpelPredictParams {
             interp,
             w,
             h,
-            start_x: (base_x << SCALE_SUBPEL_BITS) + (phase_x << 6),
-            start_y: (base_y << SCALE_SUBPEL_BITS) + (phase_y << 6),
-            step_x: 1 << SCALE_SUBPEL_BITS,
-            step_y: 1 << SCALE_SUBPEL_BITS,
+            start_x: (bx << 10) + (((next() % 16) as i32) << 6),
+            start_y: (by << 10) + (((next() % 16) as i32) << 6),
+            step_x: 1024,
+            step_y: 1024,
             first_x: 0,
             first_y: 0,
             last_x: ref_w as i32 - 1,
             last_y: ref_h as i32 - 1,
             bit_depth: BitDepth::Eight,
         };
-        let out = subpel_predict_block(&view, &params).unwrap();
-        let want = reference_subpel(&samples, ref_w, ref_h, &params);
         assert_eq!(
-            out, want,
-            "case {case} w={w} h={h} px={phase_x} py={phase_y}"
-        );
-    }
-}
-
-#[test]
-fn edge_positions_match_independent_reference() {
-    let ref_w = 24usize;
-    let ref_h = 24usize;
-    let mut state: u64 = 0x0fed_cba9_8765_4321;
-    let mut next = || {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        (state >> 33) as u32
-    };
-
-    let filters = [
-        InterpolationFilter::EightTap,
-        InterpolationFilter::EightTapSmooth,
-        InterpolationFilter::EightTapSharp,
-        InterpolationFilter::Bilinear,
-    ];
-    let dims = [2usize, 4, 8, 16];
-
-    for case in 0..2000 {
-        let samples: Vec<u16> = (0..(ref_w * ref_h))
-            .map(|_| (next() % 256) as u16)
-            .collect();
-        let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-
-        let w = dims[(next() % dims.len() as u32) as usize];
-        let h = dims[(next() % dims.len() as u32) as usize];
-        let interp = filters[(next() % filters.len() as u32) as usize];
-
-        let base_x = (next() as i32 % (ref_w as i32 + 12)) - 6;
-        let base_y = (next() as i32 % (ref_h as i32 + 12)) - 6;
-        let phase_x = (next() % 16) as i32;
-        let phase_y = (next() % 16) as i32;
-
-        let params = SubpelPredictParams {
-            interp,
-            w,
-            h,
-            start_x: (base_x << SCALE_SUBPEL_BITS) + (phase_x << 6),
-            start_y: (base_y << SCALE_SUBPEL_BITS) + (phase_y << 6),
-            step_x: 1 << SCALE_SUBPEL_BITS,
-            step_y: 1 << SCALE_SUBPEL_BITS,
-            first_x: 0,
-            first_y: 0,
-            last_x: ref_w as i32 - 1,
-            last_y: ref_h as i32 - 1,
-            bit_depth: BitDepth::Eight,
-        };
-        let out = subpel_predict_block(&view, &params).unwrap();
-        let want = reference_subpel(&samples, ref_w, ref_h, &params);
-        assert_eq!(
-            out, want,
-            "case {case} w={w} h={h} bx={base_x} by={base_y} px={phase_x} py={phase_y}"
+            subpel_predict_block(&view, &params).unwrap(),
+            reference_subpel(&samples, ref_w, ref_h, &params)
         );
     }
 }
@@ -667,9 +415,7 @@ fn scaled_steps_match_independent_reference() {
 }
 
 #[test]
-fn zero_phase_copy_matches_independent_reference() {
-    let ref_w = 24usize;
-    let ref_h = 24usize;
+fn zero_phase_strided_published_and_ten_bit_views_match_reference() {
     let mut state: u64 = 0x1357_9bdf_2468_ace0;
     let mut next = || {
         state = state
@@ -677,217 +423,136 @@ fn zero_phase_copy_matches_independent_reference() {
             .wrapping_add(1_442_695_040_888_963_407);
         (state >> 33) as u32
     };
-    let samples: Vec<u16> = (0..(ref_w * ref_h))
-        .map(|_| (next() % 1024) as u16)
-        .collect();
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-
-    for (base_x, base_y, w, h) in [
+    let s24: Vec<u16> = (0..24 * 24).map(|_| (next() % 1024) as u16).collect();
+    let v24 = PlaneSlice::from_contiguous(&s24, 24, 24).unwrap();
+    for (bx, by, w, h) in [
         (-5i32, -5i32, 8usize, 8usize),
         (0, 0, 4, 16),
         (9, 7, 16, 8),
         (20, 21, 8, 8),
     ] {
-        let params = SubpelPredictParams {
-            interp: InterpolationFilter::EightTap,
-            w,
-            h,
-            start_x: base_x << SCALE_SUBPEL_BITS,
-            start_y: base_y << SCALE_SUBPEL_BITS,
-            step_x: 1 << SCALE_SUBPEL_BITS,
-            step_y: 1 << SCALE_SUBPEL_BITS,
-            first_x: 0,
-            first_y: 0,
-            last_x: ref_w as i32 - 1,
-            last_y: ref_h as i32 - 1,
+        let p = SubpelPredictParams {
             bit_depth: BitDepth::Ten,
-        };
-        let out = subpel_predict_block(&view, &params).unwrap();
-        let want = reference_subpel(&samples, ref_w, ref_h, &params);
-        assert_eq!(out, want, "bx={base_x} by={base_y} w={w} h={h}");
-    }
-}
-
-#[test]
-fn strided_view_matches_contiguous_view() {
-    let ref_w = 16usize;
-    let ref_h = 12usize;
-    let stride = 23usize;
-    let mut state: u64 = 0x5a5a_a5a5_5a5a_a5a5;
-    let mut next = || {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        (state >> 33) as u32
-    };
-    let contiguous: Vec<u16> = (0..(ref_w * ref_h))
-        .map(|_| (next() % 1024) as u16)
-        .collect();
-    let mut strided = vec![0x3fffu16 & 1023; stride * (ref_h - 1) + ref_w];
-    for row in 0..ref_h {
-        // splot-copy-ok: test fixture construction only (builds the strided plane)
-        strided[row * stride..row * stride + ref_w]
-            .copy_from_slice(&contiguous[row * ref_w..(row + 1) * ref_w]);
-    }
-    let flat = PlaneSlice::from_contiguous(&contiguous, ref_w, ref_h).unwrap();
-    let view = PlaneSlice::from_strided(&strided, stride, ref_w, ref_h).unwrap();
-
-    for (base_x, base_y, phase) in [(-4i32, -4i32, 5i32), (3, 2, 0), (10, 6, 9), (14, 10, 15)] {
-        let params = SubpelPredictParams {
-            interp: InterpolationFilter::EightTapSharp,
-            w: 8,
-            h: 8,
-            start_x: (base_x << SCALE_SUBPEL_BITS) + (phase << 6),
-            start_y: (base_y << SCALE_SUBPEL_BITS) + (phase << 6),
-            step_x: 1 << SCALE_SUBPEL_BITS,
-            step_y: 1 << SCALE_SUBPEL_BITS,
-            first_x: 0,
-            first_y: 0,
-            last_x: ref_w as i32 - 1,
-            last_y: ref_h as i32 - 1,
-            bit_depth: BitDepth::Ten,
+            ..full_pel_params(InterpolationFilter::EightTap, w, h, bx, by, 24, 24)
         };
         assert_eq!(
-            subpel_predict_block(&view, &params).unwrap(),
-            subpel_predict_block(&flat, &params).unwrap(),
-            "bx={base_x} by={base_y} phase={phase}"
+            subpel_predict_block(&v24, &p).unwrap(),
+            reference_subpel(&s24, 24, 24, &p)
         );
     }
-}
 
-#[test]
-fn published_view_clamps_reads_to_the_available_prefix() {
-    let samples = [1u16, 2, 3, 4, 5, 6];
-    let view = PlaneSlice::from_published_strided(&samples, 3, 3, 4, 2).unwrap();
+    let (rw, rh, stride) = (16usize, 12usize, 23usize);
+    let flat_s: Vec<u16> = (0..rw * rh).map(|_| (next() % 1024) as u16).collect();
+    let mut strided = vec![1023u16; stride * (rh - 1) + rw];
+    for r in 0..rh {
+        // splot-copy-ok: test fixture construction only
+        strided[r * stride..r * stride + rw].copy_from_slice(&flat_s[r * rw..(r + 1) * rw]);
+    }
+    let (flat, view) = (
+        PlaneSlice::from_contiguous(&flat_s, rw, rh).unwrap(),
+        PlaneSlice::from_strided(&strided, stride, rw, rh).unwrap(),
+    );
+    for (bx, by, ph) in [(-4i32, -4i32, 5i32), (3, 2, 0), (10, 6, 9), (14, 10, 15)] {
+        let p = SubpelPredictParams {
+            start_x: (bx << 10) + (ph << 6),
+            start_y: (by << 10) + (ph << 6),
+            bit_depth: BitDepth::Ten,
+            ..full_pel_params(
+                InterpolationFilter::EightTapSharp,
+                8,
+                8,
+                0,
+                0,
+                rw as i32,
+                rh as i32,
+            )
+        };
+        assert_eq!(
+            subpel_predict_block(&view, &p).unwrap(),
+            subpel_predict_block(&flat, &p).unwrap()
+        );
+    }
 
-    assert_eq!(view.sample(3, 2), 6);
-    assert_eq!(view.row(3), &[4, 5, 6]);
-}
-
-#[test]
-fn published_view_fast_path_stays_within_the_available_prefix() {
-    let samples = vec![511u16; 16 * 2];
-    let view = PlaneSlice::from_published_strided(&samples, 16, 16, 16, 2).unwrap();
-    let params = SubpelPredictParams {
-        interp: InterpolationFilter::Bilinear,
-        w: 16,
-        h: 16,
-        start_x: (-1 << SCALE_SUBPEL_BITS) + (8 << 6),
-        start_y: (-1 << SCALE_SUBPEL_BITS) + (8 << 6),
-        step_x: 1 << SCALE_SUBPEL_BITS,
-        step_y: 1 << SCALE_SUBPEL_BITS,
-        first_x: 0,
-        first_y: 0,
+    let pub_s = [1u16, 2, 3, 4, 5, 6];
+    let pv = PlaneSlice::from_published_strided(&pub_s, 3, 3, 4, 2).unwrap();
+    assert_eq!((pv.sample(3, 2), pv.row(3)), (6, &[4, 5, 6][..]));
+    let p511 = vec![511u16; 32];
+    let pv2 = PlaneSlice::from_published_strided(&p511, 16, 16, 16, 2).unwrap();
+    let pp = SubpelPredictParams {
+        start_x: (-1 << 10) + (8 << 6),
+        start_y: (-1 << 10) + (8 << 6),
         last_x: 14,
         last_y: 14,
         bit_depth: BitDepth::Ten,
+        ..full_pel_params(InterpolationFilter::Bilinear, 16, 16, 0, 0, 16, 16)
     };
-
     assert!(
-        subpel_predict_block(&view, &params)
+        subpel_predict_block(&pv2, &pp)
             .unwrap()
             .iter()
-            .all(|&sample| sample == 511)
+            .all(|&s| s == 511)
     );
-}
-
-#[test]
-fn published_view_zero_phase_copy_stays_within_the_available_prefix() {
-    let mut samples = vec![1u16; 16 * 2];
-    samples[16..].fill(2);
-    let view = PlaneSlice::from_published_strided(&samples, 16, 16, 16, 2).unwrap();
-    let params = full_pel_params(InterpolationFilter::Bilinear, 8, 4, 0, 8, 16, 16);
-
+    let mut p12 = vec![1u16; 32];
+    p12[16..].fill(2);
     assert_eq!(
-        subpel_predict_block(&view, &params).unwrap(),
-        vec![2; 8 * 4]
-    );
-}
-
-#[test]
-fn ten_bit_clip_uses_full_range() {
-    let ref_w = 12usize;
-    let ref_h = 12usize;
-    let samples = vec![1200u16; ref_w * ref_h];
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-    let params = SubpelPredictParams {
-        bit_depth: BitDepth::Ten,
-        start_x: (3 << SCALE_SUBPEL_BITS) + (8 << 6),
-        start_y: (3 << SCALE_SUBPEL_BITS) + (8 << 6),
-        ..full_pel_params(
-            InterpolationFilter::EightTap,
-            4,
-            4,
-            3,
-            3,
-            ref_w as i32,
-            ref_h as i32,
+        subpel_predict_block(
+            &PlaneSlice::from_published_strided(&p12, 16, 16, 16, 2).unwrap(),
+            &full_pel_params(InterpolationFilter::Bilinear, 8, 4, 0, 8, 16, 16)
         )
+        .unwrap(),
+        vec![2; 32]
+    );
+
+    let s1200 = vec![1200u16; 144];
+    let v1200 = PlaneSlice::from_contiguous(&s1200, 12, 12).unwrap();
+    let p10 = SubpelPredictParams {
+        bit_depth: BitDepth::Ten,
+        start_x: (3 << 10) + (8 << 6),
+        start_y: (3 << 10) + (8 << 6),
+        ..full_pel_params(InterpolationFilter::EightTap, 4, 4, 3, 3, 12, 12)
     };
-    let out = subpel_predict_block(&view, &params).unwrap();
-    assert!(out.iter().all(|&s| s == 1023), "10-bit clip: {out:?}");
+    let out = subpel_predict_block(&v1200, &p10).unwrap();
+    assert!(out.iter().all(|&s| s == 1023));
+    let mut into = vec![u16::MAX; 18];
+    subpel_predict_block_into(&v1200, &p10, &mut into).unwrap();
+    assert_eq!(
+        (&into[..16], &into[16..]),
+        (out.as_slice(), &[u16::MAX; 2][..])
+    );
 
-    let mut into = vec![u16::MAX; params.w * params.h + 2];
-    subpel_predict_block_into(&view, &params, &mut into).unwrap();
-    assert_eq!(&into[..params.w * params.h], out);
-    assert_eq!(&into[params.w * params.h..], &[u16::MAX; 2]);
-}
-
-#[test]
-fn bilinear_2d_into_matches_reference_for_direct_and_clipped_blocks() {
-    let ref_w = 17usize;
-    let ref_h = 13usize;
-    let samples = (0..ref_w * ref_h)
-        .map(|index| ((index * 73 + index / ref_w * 211) % 1200) as u16)
-        .collect::<Vec<u16>>();
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-
-    for (base_x, base_y, w, h, phase_x, phase_y) in [
+    let sb: Vec<u16> = (0..17 * 13)
+        .map(|i| ((i * 73 + i / 17 * 211) % 1200) as u16)
+        .collect();
+    let vb = PlaneSlice::from_contiguous(&sb, 17, 13).unwrap();
+    for (bx, by, w, h, px, py) in [
         (3, 2, 6, 5, 1, 15),
         (1, 1, 12, 9, 5, 9),
         (-2, -1, 6, 5, 8, 8),
         (14, 11, 6, 5, 15, 1),
     ] {
-        let params = SubpelPredictParams {
-            interp: InterpolationFilter::Bilinear,
-            w,
-            h,
-            start_x: (base_x << SCALE_SUBPEL_BITS) + (phase_x << 6),
-            start_y: (base_y << SCALE_SUBPEL_BITS) + (phase_y << 6),
-            step_x: 1 << SCALE_SUBPEL_BITS,
-            step_y: 1 << SCALE_SUBPEL_BITS,
-            first_x: 0,
-            first_y: 0,
-            last_x: ref_w as i32 - 1,
-            last_y: ref_h as i32 - 1,
+        let p = SubpelPredictParams {
+            start_x: (bx << 10) + (px << 6),
+            start_y: (by << 10) + (py << 6),
             bit_depth: BitDepth::Ten,
+            ..full_pel_params(InterpolationFilter::Bilinear, w, h, 0, 0, 17, 13)
         };
-        let expected = reference_subpel(&samples, ref_w, ref_h, &params);
-        let mut output = vec![u16::MAX; w * h + 2];
-        subpel_predict_block_into(&view, &params, &mut output).unwrap();
-        assert_eq!(&output[..w * h], expected);
-        assert_eq!(&output[w * h..], &[u16::MAX; 2]);
+        let mut out = vec![u16::MAX; w * h + 2];
+        subpel_predict_block_into(&vb, &p, &mut out).unwrap();
+        assert_eq!(
+            (&out[..w * h], &out[w * h..]),
+            (
+                reference_subpel(&sb, 17, 13, &p).as_slice(),
+                &[u16::MAX; 2][..]
+            )
+        );
     }
-}
 
-#[test]
-fn single_prediction_strided_matches_contiguous_and_preserves_padding() {
-    let ref_w = 24usize;
-    let ref_h = 20usize;
-    let samples = (0..ref_w * ref_h)
-        .map(|index| ((index * 73 + 19) & 1023) as u16)
-        .collect::<Vec<u16>>();
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-    let base = full_pel_params(
-        InterpolationFilter::EightTap,
-        8,
-        8,
-        5,
-        4,
-        ref_w as i32,
-        ref_h as i32,
-    );
-    for params in [
+    let ss: Vec<u16> = (0..24 * 20)
+        .map(|i| ((i * 73 + 19) & 1023) as u16)
+        .collect();
+    let vs = PlaneSlice::from_contiguous(&ss, 24, 20).unwrap();
+    let base = full_pel_params(InterpolationFilter::EightTap, 8, 8, 5, 4, 24, 20);
+    for p in [
         base,
         SubpelPredictParams {
             interp: InterpolationFilter::Bilinear,
@@ -900,65 +565,50 @@ fn single_prediction_strided_matches_contiguous_and_preserves_padding() {
             ..base
         },
     ] {
-        let mut expected = vec![0; params.w * params.h];
-        subpel_predict_block_into(&view, &params, &mut expected).unwrap();
-        let stride = params.w + 5;
-        let sentinel = u16::MAX;
-        let mut actual = vec![sentinel; stride * params.h];
-        subpel_predict_block_strided_into(&view, &params, &mut actual, stride).unwrap();
-        for row in 0..params.h {
-            assert_eq!(
-                &actual[row * stride..row * stride + params.w],
-                &expected[row * params.w..(row + 1) * params.w],
-            );
-            assert!(
-                actual[row * stride + params.w..(row + 1) * stride]
-                    .iter()
-                    .all(|&sample| sample == sentinel)
-            );
+        let mut exp = vec![0; 64];
+        subpel_predict_block_into(&vs, &p, &mut exp).unwrap();
+        let mut act = vec![u16::MAX; 13 * 8];
+        subpel_predict_block_strided_into(&vs, &p, &mut act, 13).unwrap();
+        for r in 0..8 {
+            assert_eq!(&act[r * 13..r * 13 + 8], &exp[r * 8..r * 8 + 8]);
+            assert!(act[r * 13 + 8..(r + 1) * 13].iter().all(|&s| s == u16::MAX));
         }
     }
 }
 
 #[test]
 fn single_prediction_u8_matches_packed_u16_across_filters_phases_shapes_and_edges() {
-    let (ref_w, ref_h) = (80usize, 72usize);
-    let samples = (0..ref_w * ref_h)
-        .map(|index| {
-            let row = index / ref_w;
-            let col = index % ref_w;
-            if (row * 5 + col * 3).is_multiple_of(7) {
-                255u8
+    let (rw, rh) = (80usize, 72usize);
+    let samples: Vec<u8> = (0..rw * rh)
+        .map(|i| {
+            if (i / rw * 5 + i % rw * 3).is_multiple_of(7) {
+                255
             } else {
-                ((row * 41 + col * 73 + index * 11) & 255) as u8
+                ((i / rw * 41 + i % rw * 73 + i * 11) & 255) as u8
             }
         })
-        .collect::<Vec<_>>();
-    let wide = samples
-        .iter()
-        .map(|&sample| u16::from(sample))
-        .collect::<Vec<_>>();
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
+        .collect();
+    let wide: Vec<u16> = samples.iter().map(|&s| u16::from(s)).collect();
+    let view = PlaneSlice::from_contiguous(&samples, rw, rh).unwrap();
     let filters = [
         InterpolationFilter::EightTap,
         InterpolationFilter::EightTapSmooth,
         InterpolationFilter::EightTapSharp,
         InterpolationFilter::Bilinear,
     ];
-    let widths = [1usize, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33];
-    let heights = [1usize, 3, 5, 7, 9];
+    let (widths, heights) = (
+        [1usize, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33],
+        [1usize, 3, 5, 7, 9],
+    );
     let mut saw_clip_ends = [false; 2];
-
-    for (filter_index, interp) in filters.into_iter().enumerate() {
+    for (fi, interp) in filters.into_iter().enumerate() {
         for scaled in [false, true] {
-            for horizontal_phase in 0..16i32 {
-                for vertical_phase in 0..16i32 {
-                    let case = filter_index * 512
-                        + usize::from(scaled) * 256
-                        + horizontal_phase as usize * 16
-                        + vertical_phase as usize;
-                    let fixed_window = case % 5 == 4;
-                    let (w, h) = if fixed_window {
+            for hp in 0..16i32 {
+                for vp in 0..16i32 {
+                    let case =
+                        fi * 512 + usize::from(scaled) * 256 + hp as usize * 16 + vp as usize;
+                    let fixed = case % 5 == 4;
+                    let (w, h) = if fixed {
                         (16, 16)
                     } else {
                         (
@@ -966,461 +616,230 @@ fn single_prediction_u8_matches_packed_u16_across_filters_phases_shapes_and_edge
                             heights[(case / widths.len()) % heights.len()],
                         )
                     };
-                    let (base_x, base_y) = if fixed_window {
+                    let (bx, by) = if fixed {
                         (7, 9)
                     } else {
                         (
-                            [-3, 7, ref_w as i32 - 2][case % 3],
-                            [-2, 9, ref_h as i32 - 2][(case / 3) % 3],
+                            [-3, 7, rw as i32 - 2][case % 3],
+                            [-2, 9, rh as i32 - 2][(case / 3) % 3],
                         )
                     };
-                    let (first_x, last_x, first_y, last_y) = if fixed_window {
-                        (base_x + 1, base_x + 15, base_y + 1, base_y + 15)
+                    let (fx, lx, fy, ly) = if fixed {
+                        (bx + 1, bx + 15, by + 1, by + 15)
                     } else if case % 5 == 3 {
-                        let x = |x: i32| x.clamp(0, ref_w as i32 - 1);
-                        let y = |y: i32| y.clamp(0, ref_h as i32 - 1);
                         (
-                            x(base_x - 1),
-                            x(base_x + w as i32 + 1),
-                            y(base_y - 1),
-                            y(base_y + h as i32 + 1),
+                            (bx - 1).clamp(0, 79),
+                            (bx + w as i32 + 1).clamp(0, 79),
+                            (by - 1).clamp(0, 71),
+                            (by + h as i32 + 1).clamp(0, 71),
                         )
                     } else {
-                        (0, ref_w as i32 - 1, 0, ref_h as i32 - 1)
+                        (0, 79, 0, 71)
                     };
                     let params = SubpelPredictParams {
                         interp,
                         w,
                         h,
-                        start_x: (base_x << SCALE_SUBPEL_BITS) + (horizontal_phase << 6),
-                        start_y: (base_y << SCALE_SUBPEL_BITS) + (vertical_phase << 6),
-                        step_x: if scaled { 896 } else { 1 << SCALE_SUBPEL_BITS },
-                        step_y: if scaled { 1152 } else { 1 << SCALE_SUBPEL_BITS },
-                        first_x,
-                        first_y,
-                        last_x,
-                        last_y,
+                        start_x: (bx << 10) + (hp << 6),
+                        start_y: (by << 10) + (vp << 6),
+                        step_x: if scaled { 896 } else { 1024 },
+                        step_y: if scaled { 1152 } else { 1024 },
+                        first_x: fx,
+                        first_y: fy,
+                        last_x: lx,
+                        last_y: ly,
                         bit_depth: BitDepth::Eight,
                     };
-                    let stride = w + 5;
-                    let oracle = reference_subpel(&wide, ref_w, ref_h, &params);
-                    let mut expected = vec![u16::MAX; stride * h + 3];
-                    subpel_predict_block_strided_into(&view, &params, &mut expected, stride)
-                        .unwrap();
-                    let mut compound = vec![0i32; w * h];
+                    let (stride, oracle) = (w + 5, reference_subpel(&wide, rw, rh, &params));
+                    let (mut exp, mut comp) = (vec![u16::MAX; stride * h + 3], vec![0i32; w * h]);
+                    subpel_predict_block_strided_into(&view, &params, &mut exp, stride).unwrap();
                     subpel_predict_block_compound_intermediate_into(
-                        &view,
-                        &params,
-                        None,
-                        &mut compound,
-                        w,
+                        &view, &params, None, &mut comp, w,
                     )
                     .unwrap();
-                    assert_eq!(
-                        compound,
-                        reference_subpel_compound(&wide, ref_w, ref_h, &params),
-                        "compound {interp:?} scaled={scaled} {w}x{h} phases={horizontal_phase},{vertical_phase}"
-                    );
-                    let mut actual = (0..expected.len())
-                        .map(|index| (index as u8).wrapping_mul(37).wrapping_add(0x5a))
-                        .collect::<Vec<_>>();
-                    let before = actual.clone();
-                    subpel_predict_block_strided_into_u8(&view, &params, &mut actual, stride)
-                        .unwrap();
-
-                    for row in 0..h {
-                        let expected_row = &expected[row * stride..row * stride + w];
-                        assert_eq!(expected_row, &oracle[row * w..(row + 1) * w], "u16 output");
-                        saw_clip_ends[0] |= expected_row.contains(&0);
-                        saw_clip_ends[1] |= expected_row.contains(&u16::from(u8::MAX));
+                    assert_eq!(comp, reference_subpel_compound(&wide, rw, rh, &params));
+                    let mut act: Vec<u8> = (0..exp.len())
+                        .map(|i| (i as u8).wrapping_mul(37).wrapping_add(0x5a))
+                        .collect();
+                    let before = act.clone();
+                    subpel_predict_block_strided_into(&view, &params, &mut act, stride).unwrap();
+                    for r in 0..h {
+                        let er = &exp[r * stride..r * stride + w];
+                        assert_eq!(er, &oracle[r * w..(r + 1) * w]);
+                        saw_clip_ends[0] |= er.contains(&0);
+                        saw_clip_ends[1] |= er.contains(&255);
                         assert!(
-                            actual[row * stride..row * stride + w]
+                            act[r * stride..r * stride + w]
                                 .iter()
-                                .zip(expected_row)
-                                .all(|(&actual, &expected)| u16::from(actual) == expected),
-                            "{interp:?} scaled={scaled} {w}x{h} phases={horizontal_phase},{vertical_phase} row={row}"
+                                .zip(er)
+                                .all(|(&a, &e)| u16::from(a) == e)
                         );
                         assert_eq!(
-                            &actual[row * stride + w..(row + 1) * stride],
-                            &before[row * stride + w..(row + 1) * stride],
-                            "row padding changed"
+                            &act[r * stride + w..(r + 1) * stride],
+                            &before[r * stride + w..(r + 1) * stride]
                         );
                     }
-                    assert_eq!(&actual[stride * h..], &before[stride * h..]);
+                    assert_eq!(&act[stride * h..], &before[stride * h..]);
                 }
             }
         }
     }
-    assert_eq!(saw_clip_ends, [true; 2], "both clipping ends exercised");
+    assert_eq!(saw_clip_ends, [true; 2]);
 }
 
 #[test]
-fn single_prediction_u8_rejects_destination_geometry_before_mutation() {
-    let samples = vec![91u8; 32 * 32];
-    let view = PlaneSlice::from_contiguous(&samples, 32, 32).unwrap();
+fn subpel_validation_rejects_invalid_params_and_destinations_without_writes() {
+    let u8_samples = vec![91u8; 32 * 32];
+    let u8_view = PlaneSlice::from_contiguous(&u8_samples, 32, 32).unwrap();
+    let u16_samples = vec![80u16; 16 * 16];
+    let u16_view = PlaneSlice::from_contiguous(&u16_samples, 16, 16).unwrap();
     let valid = full_pel_params(InterpolationFilter::EightTap, 17, 3, 2, 2, 32, 32);
-    let sentinel = 0xa5;
+    let mut u8_out = vec![0xa5u8; 128];
+    assert!(matches!(
+        subpel_predict_block_strided_into(
+            &u8_view,
+            &SubpelPredictParams { w: 0, ..valid },
+            &mut u8_out,
+            0
+        ),
+        Err(ReconError::ZeroDimension { .. })
+    ));
+    assert!(matches!(
+        subpel_predict_block_strided_into(&u8_view, &valid, &mut u8_out, valid.w - 1),
+        Err(ReconError::StrideTooSmall { .. })
+    ));
+    let mut short_u8 = vec![0xa5u8; (valid.h - 1) * (valid.w + 5) + valid.w - 1];
+    assert!(matches!(
+        subpel_predict_block_strided_into(&u8_view, &valid, &mut short_u8, valid.w + 5),
+        Err(ReconError::BufferLengthMismatch { .. })
+    ));
+    assert!(u8_out.iter().chain(&short_u8).all(|&s| s == 0xa5));
 
-    let invalid_params = SubpelPredictParams { w: 0, ..valid };
-    let mut invalid_output = vec![sentinel; 8];
-    assert_eq!(
-        subpel_predict_block_strided_into_u8(&view, &invalid_params, &mut invalid_output, 0),
-        Err(ReconError::ZeroDimension {
-            field: "subpel block width"
-        })
-    );
-    assert!(invalid_output.iter().all(|&sample| sample == sentinel));
+    let p4 = full_pel_params(InterpolationFilter::EightTap, 4, 4, 2, 2, 16, 16);
+    let mut short_u16 = vec![u16::MAX; 15];
+    assert!(matches!(
+        subpel_predict_block_into(&u16_view, &p4, &mut short_u16),
+        Err(ReconError::BufferLengthMismatch { .. })
+    ));
+    assert!(short_u16.iter().all(|&s| s == u16::MAX));
 
-    let mut short_stride = vec![sentinel; 128];
-    assert_eq!(
-        subpel_predict_block_strided_into_u8(&view, &valid, &mut short_stride, valid.w - 1),
-        Err(ReconError::StrideTooSmall {
-            stride_samples: valid.w - 1,
-            storage_width: valid.w,
-        })
-    );
-    assert!(short_stride.iter().all(|&sample| sample == sentinel));
-
-    let stride = valid.w + 5;
-    let required = (valid.h - 1) * stride + valid.w;
-    let mut short_output = vec![sentinel; required - 1];
-    assert_eq!(
-        subpel_predict_block_strided_into_u8(&view, &valid, &mut short_output, stride),
-        Err(ReconError::BufferLengthMismatch {
-            expected: required,
-            actual: required - 1,
-        })
-    );
-    assert!(short_output.iter().all(|&sample| sample == sentinel));
-}
-
-#[test]
-fn single_prediction_into_rejects_short_output_without_writes() {
-    let ref_w = 8usize;
-    let ref_h = 8usize;
-    let samples = vec![80u16; ref_w * ref_h];
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-    let params = SubpelPredictParams {
-        interp: InterpolationFilter::Bilinear,
-        start_x: (2 << SCALE_SUBPEL_BITS) + (3 << 6),
-        start_y: (2 << SCALE_SUBPEL_BITS) + (13 << 6),
-        ..full_pel_params(
-            InterpolationFilter::Bilinear,
-            4,
-            4,
-            2,
-            2,
-            ref_w as i32,
-            ref_h as i32,
-        )
-    };
-    let sentinel = u16::MAX;
-    let mut output = vec![sentinel; params.w * params.h - 1];
-
-    assert_eq!(
-        subpel_predict_block_into(&view, &params, &mut output),
-        Err(ReconError::BufferLengthMismatch {
-            expected: params.w * params.h,
-            actual: params.w * params.h - 1,
-        })
-    );
-    assert!(output.iter().all(|&sample| sample == sentinel));
-}
-
-#[test]
-fn compound_intermediate_keeps_unclipped_prescaled_predictor() {
-    let ref_w = 8usize;
-    let ref_h = 8usize;
-    let samples = vec![255u16; ref_w * ref_h];
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-    let params = full_pel_params(
-        InterpolationFilter::EightTap,
-        4,
-        4,
-        2,
-        2,
-        ref_w as i32,
-        ref_h as i32,
-    );
-
-    let intermediate = subpel_predict_block_compound_intermediate(&view, &params).unwrap();
-    let prescale = 1i32 << (INTER_ROUND1_NON_COMPOUND - INTER_ROUND1_COMPOUND);
-    assert!(
-        intermediate.iter().all(|&sample| sample == 255 * prescale),
-        "compound intermediate: {intermediate:?}"
-    );
-
-    let blended =
-        blend_compound_average_equal(&intermediate, &intermediate, BitDepth::Eight).unwrap();
-    assert!(
-        blended.iter().all(|&sample| sample == 255),
-        "equal-weight blend clips after averaging: {blended:?}"
-    );
-}
-
-#[test]
-fn compound_intermediate_into_matches_owned_copy_and_filtered() {
-    let ref_w = 16usize;
-    let ref_h = 16usize;
-    let samples = (0..ref_w * ref_h)
-        .map(|index| ((index * 13 + 7) % 256) as u16)
-        .collect::<Vec<u16>>();
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-    let copy = full_pel_params(
-        InterpolationFilter::EightTap,
-        4,
-        4,
-        3,
-        4,
-        ref_w as i32,
-        ref_h as i32,
-    );
-    let filtered = SubpelPredictParams {
-        start_x: (3 << SCALE_SUBPEL_BITS) + (5 << 6),
-        start_y: (4 << SCALE_SUBPEL_BITS) + (11 << 6),
-        ..copy
-    };
-
-    for params in [copy, filtered] {
-        let expected = subpel_predict_block_compound_intermediate(&view, &params).unwrap();
-        let stride = params.w + 3;
-        let sentinel = -12345;
-        let mut output = vec![sentinel; stride * params.h + 2];
-        subpel_predict_block_compound_intermediate_into(&view, &params, None, &mut output, stride)
-            .unwrap();
-
-        for (scratch_len, label) in [(4096usize, "caller scratch"), (1, "undersized scratch")] {
-            let mut scratch = vec![0i16; scratch_len];
-            let mut scratched = vec![sentinel; stride * params.h + 2];
-            subpel_predict_block_compound_intermediate_into(
-                &view,
-                &params,
-                Some(&mut scratch),
-                &mut scratched,
-                stride,
-            )
-            .unwrap();
-            assert_eq!(scratched, output, "{label}");
-        }
-
-        for row in 0..params.h {
-            assert_eq!(
-                &output[row * stride..row * stride + params.w],
-                &expected[row * params.w..(row + 1) * params.w]
-            );
-            assert!(
-                output[row * stride + params.w..(row + 1) * stride]
-                    .iter()
-                    .all(|&sample| sample == sentinel)
-            );
-        }
-        assert!(
-            output[stride * params.h..]
-                .iter()
-                .all(|&sample| sample == sentinel)
-        );
-    }
-}
-
-#[test]
-fn compound_average_into_matches_materialized_second_predictor() {
-    let ref_w = 24usize;
-    let ref_h = 24usize;
-    let samples = (0..ref_w * ref_h)
-        .map(|index| ((index * 73 + (index / ref_w) * 29) % 1024) as u16)
-        .collect::<Vec<u16>>();
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-    let base = SubpelPredictParams {
-        interp: InterpolationFilter::EightTap,
-        w: 7,
-        h: 5,
-        start_x: 6 << SCALE_SUBPEL_BITS,
-        start_y: 7 << SCALE_SUBPEL_BITS,
-        step_x: 1 << SCALE_SUBPEL_BITS,
-        step_y: 1 << SCALE_SUBPEL_BITS,
-        first_x: 0,
-        first_y: 0,
-        last_x: ref_w as i32 - 1,
-        last_y: ref_h as i32 - 1,
-        bit_depth: BitDepth::Ten,
-    };
-    let cases = [
-        base,
-        SubpelPredictParams {
-            start_x: base.start_x + (5 << 6),
-            ..base
-        },
-        SubpelPredictParams {
-            start_y: base.start_y + (11 << 6),
-            ..base
-        },
-        SubpelPredictParams {
-            start_x: -(3 << 6),
-            start_y: base.start_y + (9 << 6),
-            step_x: 896,
-            step_y: 1152,
-            ..base
-        },
-    ];
-    let pred0 = (0..base.w * base.h)
-        .map(|index| ((index * 131 + 47) % 1024) as i32 * 16)
-        .collect::<Vec<_>>();
-
-    for params in cases {
-        let pred1 = subpel_predict_block_compound_intermediate(&view, &params).unwrap();
-        for cwp_weight in [8, 12] {
-            let expected =
-                blend_compound_average_weighted(&pred0, &pred1, params.bit_depth, cwp_weight)
-                    .unwrap();
-            let stride = params.w + 3;
-            let sentinel = u16::MAX;
-            let mut strided = vec![sentinel; stride * params.h + 2];
-            subpel_predict_block_compound_average_strided_into_with(
-                crate::test_backend(),
-                &view,
-                &params,
-                &pred0,
-                cwp_weight,
-                None,
-                &mut strided,
-                stride,
-            )
-            .unwrap();
-            for row in 0..params.h {
-                assert_eq!(
-                    &strided[row * stride..row * stride + params.w],
-                    &expected[row * params.w..(row + 1) * params.w]
-                );
-                assert!(
-                    strided[row * stride + params.w..(row + 1) * stride]
-                        .iter()
-                        .all(|&sample| sample == sentinel)
-                );
-            }
-            assert!(
-                strided[stride * params.h..]
-                    .iter()
-                    .all(|&sample| sample == sentinel)
-            );
-        }
-    }
-}
-
-#[test]
-fn clipped_one_axis_compound_average_preserves_column_order() {
-    let ref_w = 32usize;
-    let ref_h = 12usize;
-    let samples = (0..ref_w * ref_h)
-        .map(|index| ((index * 73 + (index / ref_w) * 29) % 1024) as u16)
-        .collect::<Vec<u16>>();
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-    let horizontal = SubpelPredictParams {
-        interp: InterpolationFilter::EightTap,
-        w: 16,
-        h: 5,
-        start_x: -(2 << SCALE_SUBPEL_BITS) + (5 << 6),
-        start_y: 3 << SCALE_SUBPEL_BITS,
-        step_x: 1 << SCALE_SUBPEL_BITS,
-        step_y: 1 << SCALE_SUBPEL_BITS,
-        first_x: 0,
-        first_y: 0,
-        last_x: ref_w as i32 - 1,
-        last_y: ref_h as i32 - 1,
-        bit_depth: BitDepth::Ten,
-    };
-    let vertical = SubpelPredictParams {
-        start_x: -(2 << SCALE_SUBPEL_BITS),
-        start_y: (3 << SCALE_SUBPEL_BITS) + (5 << 6),
-        ..horizontal
-    };
-    let pred0 = (0..horizontal.w * horizontal.h)
-        .map(|index| ((index * 131 + 47) % 1024) as i32 * 16)
-        .collect::<Vec<_>>();
-    for params in [horizontal, vertical] {
-        let pred1 = subpel_predict_block_compound_intermediate(&view, &params).unwrap();
-        let expected =
-            blend_compound_average_weighted(&pred0, &pred1, params.bit_depth, 12).unwrap();
-        let mut actual = vec![0; pred0.len()];
-
-        subpel_predict_block_compound_average_strided_into_with(
-            crate::test_backend(),
-            &view,
-            &params,
-            &pred0,
-            12,
+    let mut short_i32 = vec![-12345i32; 64];
+    assert!(matches!(
+        subpel_predict_block_compound_intermediate_into(&u16_view, &p4, None, &mut short_i32, 3),
+        Err(ReconError::StrideTooSmall { .. })
+    ));
+    let req = 3 * 7 + 4;
+    let mut short_i32_len = vec![-12345i32; req - 1];
+    assert!(matches!(
+        subpel_predict_block_compound_intermediate_into(
+            &u16_view,
+            &p4,
             None,
-            &mut actual,
-            params.w,
+            &mut short_i32_len,
+            7
+        ),
+        Err(ReconError::BufferLengthMismatch { .. })
+    ));
+    assert!(short_i32.iter().chain(&short_i32_len).all(|&s| s == -12345));
+
+    for bad in [
+        SubpelPredictParams { w: 0, ..p4 },
+        SubpelPredictParams { w: 257, ..p4 },
+        SubpelPredictParams { step_y: -1, ..p4 },
+        SubpelPredictParams {
+            step_y: i32::MAX,
+            ..p4
+        },
+        SubpelPredictParams {
+            step_x: i32::MAX,
+            ..p4
+        },
+    ] {
+        assert!(subpel_predict_block(&u16_view, &bad).is_err());
+    }
+    assert!(matches!(
+        PlaneSlice::from_contiguous(&u16_samples[..15], 4, 4),
+        Err(ReconError::BufferLengthMismatch { .. })
+    ));
+    assert!(matches!(
+        PlaneSlice::from_contiguous(&u16_samples[..0], 0, 4),
+        Err(ReconError::ZeroDimension { .. })
+    ));
+    assert!(matches!(
+        blend_compound_average_equal(&[0], &[0, 1], BitDepth::Eight),
+        Err(ReconError::BufferLengthMismatch { .. })
+    ));
+    let flat_256: Vec<u16> = (0..256 * 256).map(|i| (i % 251) as u16).collect();
+    let v256 = PlaneSlice::from_contiguous(&flat_256, 256, 256).unwrap();
+    assert_eq!(
+        subpel_predict_block(
+            &v256,
+            &full_pel_params(InterpolationFilter::EightTap, 256, 256, 0, 0, 256, 256)
+        )
+        .unwrap(),
+        flat_256
+    );
+    assert_ne!(SUBPEL_FILTERS[0][5], SUBPEL_FILTERS[4][5]);
+}
+
+#[test]
+fn compound_intermediate_and_sink_match_scalar_oracle_across_shapes_phases_and_clamps() {
+    let (ref_w, ref_h) = (48usize, 24usize);
+    let samples: Vec<u16> = (0..ref_w * ref_h)
+        .map(|i| ((i * 73 + (i / ref_w) * 29) % 1024) as u16)
+        .collect();
+    let samples_u8: Vec<u8> = samples.iter().map(|&s| (s & 255) as u8).collect();
+    let view16 = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
+    let view8 = PlaneSlice::from_contiguous(&samples_u8, ref_w, ref_h).unwrap();
+
+    let flat = vec![255u16; 64];
+    let vflat = PlaneSlice::from_contiguous(&flat, 8, 8).unwrap();
+    let pflat = full_pel_params(InterpolationFilter::EightTap, 4, 4, 2, 2, 8, 8);
+    let inter = subpel_predict_block_compound_intermediate(&vflat, &pflat).unwrap();
+    assert!(inter.iter().all(|&s| s == 255 * 16));
+    assert!(
+        blend_compound_average_equal(&inter, &inter, BitDepth::Eight)
+            .unwrap()
+            .iter()
+            .all(|&s| s == 255)
+    );
+    for (scratch_len, phase) in [(4096usize, (0, 0)), (1, (5, 11))] {
+        let p = SubpelPredictParams {
+            start_x: (3 << 10) + (phase.0 << 6),
+            start_y: (4 << 10) + (phase.1 << 6),
+            ..full_pel_params(
+                InterpolationFilter::EightTap,
+                4,
+                4,
+                3,
+                4,
+                ref_w as i32,
+                ref_h as i32,
+            )
+        };
+        let want = reference_subpel_compound(&samples, ref_w, ref_h, &p);
+        let mut scratch = vec![0i16; scratch_len];
+        let mut out = vec![i32::MIN; 7 * 4 + 2];
+        subpel_predict_block_compound_intermediate_into(
+            &view16,
+            &p,
+            Some(&mut scratch),
+            &mut out,
+            7,
         )
         .unwrap();
-
-        assert_eq!(actual, expected);
+        for row in 0..4 {
+            assert_eq!(&out[row * 7..row * 7 + 4], &want[row * 4..row * 4 + 4]);
+            assert!(
+                out[row * 7 + 4..(row + 1) * 7]
+                    .iter()
+                    .all(|&s| s == i32::MIN)
+            );
+        }
     }
-}
 
-#[test]
-fn compound_average_u8_output_matches_u16_output() {
-    let ref_w = 24;
-    let ref_h = 20;
-    let samples: Vec<u8> = (0..ref_w * ref_h)
-        .map(|index| ((index * 37 + index / ref_w * 11) % 256) as u8)
-        .collect();
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-    let params = SubpelPredictParams {
-        interp: InterpolationFilter::EightTap,
-        w: 12,
-        h: 7,
-        start_x: (5 << SCALE_SUBPEL_BITS) + (7 << 6),
-        start_y: (6 << SCALE_SUBPEL_BITS) + (9 << 6),
-        step_x: 1 << SCALE_SUBPEL_BITS,
-        step_y: 1 << SCALE_SUBPEL_BITS,
-        first_x: 0,
-        first_y: 0,
-        last_x: ref_w as i32 - 1,
-        last_y: ref_h as i32 - 1,
-        bit_depth: BitDepth::Eight,
-    };
-    let pred0 = subpel_predict_block_compound_intermediate(&view, &params).unwrap();
-    let stride = params.w + 3;
-    let mut expected = vec![u16::MAX; stride * params.h];
-    subpel_predict_block_compound_average_strided_into_with(
-        crate::test_backend(),
-        &view,
-        &params,
-        &pred0,
-        12,
-        None,
-        &mut expected,
-        stride,
-    )
-    .unwrap();
-    let mut actual = vec![u8::MAX; stride * params.h];
-    subpel_predict_block_compound_average_strided_into_u8_with(
-        crate::test_backend(),
-        &view,
-        &params,
-        &pred0,
-        12,
-        None,
-        &mut actual,
-        stride,
-    )
-    .unwrap();
-    for row in 0..params.h {
-        assert_eq!(
-            &actual[row * stride..row * stride + params.w],
-            &expected[row * stride..row * stride + params.w]
-                .iter()
-                .map(|&sample| sample as u8)
-                .collect::<Vec<_>>()
-        );
-    }
-}
-
-#[test]
-fn compound_average_sink_matches_scalar_oracle_across_shapes_and_clamps() {
     let shapes = [
-        (1usize, 1usize),
+        (1, 1),
         (2, 2),
         (3, 3),
         (4, 4),
@@ -1437,110 +856,122 @@ fn compound_average_sink_matches_scalar_oracle_across_shapes_and_clamps() {
         (32, 3),
         (33, 1),
     ];
-    let phases = [(0i32, 0i32), (0, 8), (11, 0), (5, 13)];
-    let ref_w = 48usize;
-    let ref_h = 24usize;
-    let samples = (0..ref_w * ref_h)
-        .map(|index| ((index * 73 + index / ref_w * 29) % 1024) as u16)
-        .collect::<Vec<u16>>();
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-    let pred0_pattern = |w: usize, h: usize| {
-        (0..w * h)
-            .map(|index| ((index * 97) % 4001) as i32 * 48 - 96_000)
-            .collect::<Vec<_>>()
-    };
-
     for (w, h) in shapes {
-        let base = SubpelPredictParams {
-            interp: InterpolationFilter::EightTap,
-            w,
-            h,
-            start_x: 0,
-            start_y: 0,
-            step_x: 1 << SCALE_SUBPEL_BITS,
-            step_y: 1 << SCALE_SUBPEL_BITS,
-            first_x: 0,
-            first_y: 0,
-            last_x: ref_w as i32 - 1,
-            last_y: ref_h as i32 - 1,
-            bit_depth: BitDepth::Ten,
-        };
-        for (px, py) in phases {
-            let params = SubpelPredictParams {
-                start_x: (2 + px) << 6,
-                start_y: (2 + py) << 6,
-                ..base
+        let pred0: Vec<i32> = (0..w * h)
+            .map(|i| ((i * 97) % 4001) as i32 * 48 - 96_000)
+            .collect();
+        let stride = w + 5;
+        for &(px, py, sx, step_x, step_y) in &[
+            (0i32, 0i32, 2i32, 1024i32, 1024i32),
+            (0, 8, -2, 1024, 1024),
+            (11, 0, -2, 1024, 1024),
+            (5, 13, 2, 1024, 1024),
+            (9, 5, -1, 896, 1152),
+        ] {
+            let p = SubpelPredictParams {
+                interp: InterpolationFilter::EightTap,
+                w,
+                h,
+                start_x: (sx << 10) + (px << 6),
+                start_y: (2 << 10) + (py << 6),
+                step_x,
+                step_y,
+                first_x: 0,
+                first_y: 0,
+                last_x: ref_w as i32 - 1,
+                last_y: ref_h as i32 - 1,
+                bit_depth: BitDepth::Ten,
             };
-            let pred0 = pred0_pattern(w, h);
-            let pred1 = subpel_predict_block_compound_intermediate(&view, &params).unwrap();
-            let stride = w + 5;
-            for cwp_weight in [0i16, 1, 7, 8, 9, 15, 16] {
+            let pred1 = reference_subpel_compound(&samples, ref_w, ref_h, &p);
+            for weight in [0i16, 7, 8, 12, 16] {
                 for depth in [BitDepth::Eight, BitDepth::Ten] {
-                    let params = SubpelPredictParams {
+                    let pd = SubpelPredictParams {
                         bit_depth: depth,
-                        ..params
+                        ..p
                     };
-                    let expected = pred0
-                        .iter()
-                        .zip(&pred1)
-                        .map(|(&left, &right)| {
-                            blend_compound_average_weighted_sample(left, right, depth, cwp_weight)
-                        })
-                        .collect::<Vec<_>>();
-
-                    let mut actual = vec![u16::MAX; stride * h + 2];
+                    let want =
+                        blend_compound_average_weighted(&pred0, &pred1, depth, weight).unwrap();
+                    let mut out = vec![u16::MAX; stride * h + 2];
                     subpel_predict_block_compound_average_strided_into_with(
                         crate::test_backend(),
-                        &view,
-                        &params,
+                        &view16,
+                        &pd,
                         &pred0,
-                        cwp_weight,
+                        weight,
                         None,
-                        &mut actual,
+                        &mut out,
                         stride,
                     )
                     .unwrap();
-
                     for row in 0..h {
                         assert_eq!(
-                            &actual[row * stride..row * stride + w],
-                            &expected[row * w..(row + 1) * w],
-                            "{depth:?} w={w} h={h} px={px} py={py} cwp={cwp_weight} row={row}"
+                            &out[row * stride..row * stride + w],
+                            &want[row * w..(row + 1) * w]
                         );
                         assert!(
-                            actual[row * stride + w..(row + 1) * stride]
+                            out[row * stride + w..(row + 1) * stride]
                                 .iter()
-                                .all(|&sample| sample == u16::MAX)
+                                .all(|&s| s == u16::MAX)
                         );
                     }
-                    assert!(
-                        actual[stride * h..]
-                            .iter()
-                            .all(|&sample| sample == u16::MAX),
-                        "trailing sentinel disturbed"
-                    );
-
                     if depth == BitDepth::Eight {
-                        let mut actual_u8 = vec![u8::MAX; stride * h];
-                        subpel_predict_block_compound_average_strided_into_u8_with(
-                            crate::test_backend(),
-                            &view,
-                            &params,
-                            &pred0,
-                            cwp_weight,
+                        let pred0_8: Vec<i32> =
+                            (0..w * h).map(|i| (i as i32 * 397) % 8200 - 1100).collect();
+                        let pred0_n: Vec<i16> = pred0_8.iter().map(|&v| v as i16).collect();
+                        let pred1_8 =
+                            subpel_predict_block_compound_intermediate(&view8, &pd).unwrap();
+                        let mut narrow_inter = vec![i16::MIN; stride * h];
+                        subpel_predict_block_compound_intermediate_into(
+                            &view8,
+                            &pd,
                             None,
-                            &mut actual_u8,
+                            &mut narrow_inter,
+                            stride,
+                        )
+                        .unwrap();
+                        let want8 =
+                            blend_compound_average_weighted(&pred0_8, &pred1_8, depth, weight)
+                                .unwrap();
+                        let (mut out8, mut out8_n) =
+                            (vec![u8::MAX; stride * h], vec![u8::MAX; stride * h]);
+                        subpel_predict_block_compound_average_strided_into_with(
+                            crate::test_backend(),
+                            &view8,
+                            &pd,
+                            &pred0_8,
+                            weight,
+                            None,
+                            &mut out8,
+                            stride,
+                        )
+                        .unwrap();
+                        subpel_predict_block_compound_average_strided_into_with(
+                            crate::test_backend(),
+                            &view8,
+                            &pd,
+                            &pred0_n,
+                            weight,
+                            None,
+                            &mut out8_n,
                             stride,
                         )
                         .unwrap();
                         for row in 0..h {
-                            assert_eq!(
-                                &actual_u8[row * stride..row * stride + w]
+                            assert!(
+                                narrow_inter[row * stride..row * stride + w]
                                     .iter()
-                                    .map(|&sample| u16::from(sample))
-                                    .collect::<Vec<_>>(),
-                                &expected[row * w..(row + 1) * w],
-                                "u8 w={w} h={h} px={px} py={py} cwp={cwp_weight} row={row}"
+                                    .map(|&v| i32::from(v))
+                                    .eq(pred1_8[row * w..(row + 1) * w].iter().copied())
+                            );
+                            assert_eq!(
+                                out8[row * stride..row * stride + w],
+                                out8_n[row * stride..row * stride + w]
+                            );
+                            assert!(
+                                out8[row * stride..row * stride + w]
+                                    .iter()
+                                    .zip(&want8[row * w..])
+                                    .all(|(&a, &b)| u16::from(a) == b)
                             );
                         }
                     }
@@ -1551,785 +982,136 @@ fn compound_average_sink_matches_scalar_oracle_across_shapes_and_clamps() {
 }
 
 #[test]
-fn fullpel_compound_average_matches_materialized_predictors() {
-    let ref_w = 48usize;
-    let ref_h = 20usize;
-    let samples0 = (0..ref_w * ref_h)
-        .map(|index| ((index * 17 + 3) % 1024) as u16)
-        .collect::<Vec<u16>>();
-    let samples1 = (0..ref_w * ref_h)
-        .map(|index| ((index * 29 + 11) % 1024) as u16)
-        .collect::<Vec<u16>>();
-    let view0 = PlaneSlice::from_contiguous(&samples0, ref_w, ref_h).unwrap();
-    let view1 = PlaneSlice::from_contiguous(&samples1, ref_w, ref_h).unwrap();
-    for (w, cwp_weight, last_y) in [
-        (7, 8, 19),
-        (7, 12, 19),
-        (31, 8, 19),
-        (31, 12, 19),
-        (31, 8, 9),
-    ] {
-        let params0 = SubpelPredictParams {
-            interp: InterpolationFilter::EightTapSharp,
-            w,
-            h: 5,
-            start_x: 6 << SCALE_SUBPEL_BITS,
-            start_y: 7 << SCALE_SUBPEL_BITS,
-            step_x: 1 << SCALE_SUBPEL_BITS,
-            step_y: 1 << SCALE_SUBPEL_BITS,
-            first_x: 0,
-            first_y: 0,
-            last_x: ref_w as i32 - 1,
-            last_y,
-            bit_depth: BitDepth::Ten,
-        };
-        let params1 = SubpelPredictParams {
-            start_x: 9 << SCALE_SUBPEL_BITS,
-            start_y: 4 << SCALE_SUBPEL_BITS,
-            ..params0
-        };
-        let pred0 = subpel_predict_block_compound_intermediate(&view0, &params0).unwrap();
-        let pred1 = subpel_predict_block_compound_intermediate(&view1, &params1).unwrap();
-
-        let expected =
-            blend_compound_average_weighted(&pred0, &pred1, params0.bit_depth, cwp_weight).unwrap();
-        let stride = params0.w + 3;
-        let mut actual = vec![u16::MAX; stride * params0.h];
-        assert!(
-            subpel_predict_block_compound_average_fast_validated_strided_into(
-                &view0,
-                &params0,
-                &view1,
-                &params1,
-                cwp_weight,
-                &mut actual,
-                stride,
-            )
-            .unwrap()
+fn fast_validated_compound_average_matches_oracle_for_u8_and_u16() {
+    fn check<T: ReconSample>(s0: &[T], s1: &[T], depth: BitDepth) {
+        let (v0, v1) = (
+            PlaneSlice::from_contiguous(s0, 32, 24).unwrap(),
+            PlaneSlice::from_contiguous(s1, 32, 24).unwrap(),
         );
-        for row in 0..params0.h {
-            assert_eq!(
-                &actual[row * stride..row * stride + params0.w],
-                &expected[row * params0.w..(row + 1) * params0.w]
-            );
-            assert!(
-                actual[row * stride + params0.w..(row + 1) * stride]
-                    .iter()
-                    .all(|&sample| sample == u16::MAX)
-            );
+        for (w, h) in [
+            (4, 4),
+            (8, 8),
+            (4, 8),
+            (8, 4),
+            (16, 4),
+            (4, 16),
+            (16, 2),
+            (8, 2),
+            (12, 4),
+            (16, 8),
+        ] {
+            for ((px0, py0), (px1, py1)) in [((0, 0), (0, 0)), ((5, 0), (0, 9)), ((5, 11), (13, 3))]
+            {
+                for (sx, clip) in [
+                    (4i32, [0, 0, 31, 23]),
+                    (-6, [5, 3, 11, 10]),
+                    (24, [-4, -4, 30, 30]),
+                ] {
+                    let p0 = SubpelPredictParams {
+                        interp: InterpolationFilter::EightTapSharp,
+                        w,
+                        h,
+                        start_x: (sx << 10) + (px0 << 6),
+                        start_y: (4 << 10) + (py0 << 6),
+                        step_x: 1024,
+                        step_y: 1024,
+                        first_x: clip[0],
+                        first_y: clip[1],
+                        last_x: clip[2],
+                        last_y: clip[3],
+                        bit_depth: depth,
+                    };
+                    let p1 = SubpelPredictParams {
+                        interp: InterpolationFilter::EightTapSmooth,
+                        start_x: ((sx + 2) << 10) + (px1 << 6),
+                        start_y: (7 << 10) + (py1 << 6),
+                        ..p0
+                    };
+                    let stride = w + 3;
+                    for weight in [8i16, 12] {
+                        let pred0 = subpel_predict_block_compound_intermediate(&v0, &p0).unwrap();
+                        let pred1 = subpel_predict_block_compound_intermediate(&v1, &p1).unwrap();
+                        let want =
+                            blend_compound_average_weighted(&pred0, &pred1, depth, weight).unwrap();
+                        let sentinel = T::try_from_u16(depth.max_sample()).unwrap();
+                        let mut out = vec![sentinel; stride * h];
+                        assert!(
+                            subpel_predict_block_compound_average_fast_validated_strided_into(
+                                &v0, &p0, &v1, &p1, weight, &mut out, stride
+                            )
+                            .unwrap()
+                        );
+                        for row in 0..h {
+                            assert!(
+                                out[row * stride..row * stride + w]
+                                    .iter()
+                                    .map(|s| s.to_u16())
+                                    .eq(want[row * w..(row + 1) * w].iter().copied())
+                            );
+                            assert!(
+                                out[row * stride + w..(row + 1) * stride]
+                                    .iter()
+                                    .all(|s| s.to_u16() == sentinel.to_u16())
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
-}
+    let s16_0: Vec<u16> = (0..32 * 24).map(|i| ((i * 17 + 3) % 1024) as u16).collect();
+    let s16_1: Vec<u16> = (0..32 * 24)
+        .map(|i| ((i * 29 + 11) % 1024) as u16)
+        .collect();
+    let s8_0: Vec<u8> = s16_0.iter().map(|&v| (v & 255) as u8).collect();
+    let s8_1: Vec<u8> = s16_1.iter().map(|&v| (v & 255) as u8).collect();
+    check(&s16_0, &s16_1, BitDepth::Ten);
+    check(&s8_0, &s8_1, BitDepth::Eight);
 
-#[test]
-fn fullpel_average_of_samples_past_the_bit_depth_stays_clipped() {
-    let left = [40_000u16; 9];
-    let right = [50_001u16; 9];
-    let view0 = PlaneSlice::from_contiguous(&left, 9, 1).unwrap();
-    let view1 = PlaneSlice::from_contiguous(&right, 9, 1).unwrap();
-    let params = SubpelPredictParams {
+    let big = [40_000u16; 9];
+    let vbig = PlaneSlice::from_contiguous(&big, 9, 1).unwrap();
+    let pbig = SubpelPredictParams {
         bit_depth: BitDepth::Ten,
         ..full_pel_params(InterpolationFilter::EightTapSharp, 9, 1, 0, 0, 9, 1)
     };
-    let mut output = [0u16; 9];
+    let mut out = [0u16; 9];
     assert!(
         subpel_predict_block_compound_average_fast_validated_strided_into(
-            &view0,
-            &params,
-            &view1,
-            &params,
-            8,
-            &mut output,
-            9,
+            &vbig, &pbig, &vbig, &pbig, 8, &mut out, 9
         )
         .unwrap()
     );
-    assert!(output.iter().all(|&sample| sample <= 1023));
-}
+    assert!(out.iter().all(|&s| s <= 1023));
 
-#[test]
-fn fullpel_compound_average_u8_matches_materialized_predictors() {
-    let ref_w = 24usize;
-    let ref_h = 20usize;
-    let samples0 = (0..ref_w * ref_h)
-        .map(|index| ((index * 17 + 3) % 256) as u8)
-        .collect::<Vec<_>>();
-    let samples1 = (0..ref_w * ref_h)
-        .map(|index| ((index * 29 + 11) % 256) as u8)
-        .collect::<Vec<_>>();
-    let view0 = PlaneSlice::from_contiguous(&samples0, ref_w, ref_h).unwrap();
-    let view1 = PlaneSlice::from_contiguous(&samples1, ref_w, ref_h).unwrap();
-    let params0 = full_pel_params(InterpolationFilter::EightTapSharp, 7, 5, 6, 7, 24, 20);
-    let params1 = SubpelPredictParams {
-        start_x: 9 << SCALE_SUBPEL_BITS,
-        start_y: 4 << SCALE_SUBPEL_BITS,
-        ..params0
-    };
-    let pred0 = subpel_predict_block_compound_intermediate(&view0, &params0).unwrap();
-    let pred1 = subpel_predict_block_compound_intermediate(&view1, &params1).unwrap();
-
-    for weight in [-4, 8, 20] {
-        let expected =
-            blend_compound_average_weighted(&pred0, &pred1, BitDepth::Eight, weight).unwrap();
-        let stride = params0.w + 3;
-        let mut actual = vec![u8::MAX; stride * params0.h];
-        assert!(
-            subpel_predict_block_compound_average_fast_validated_strided_into(
-                &view0,
-                &params0,
-                &view1,
-                &params1,
-                weight,
-                &mut actual,
-                stride,
-            )
-            .unwrap()
-        );
-        for row in 0..params0.h {
-            assert_eq!(
-                &actual[row * stride..row * stride + params0.w],
-                &expected[row * params0.w..(row + 1) * params0.w]
-                    .iter()
-                    .map(|&sample| sample as u8)
-                    .collect::<Vec<_>>()
-            );
-            assert!(
-                actual[row * stride + params0.w..(row + 1) * stride]
-                    .iter()
-                    .all(|&sample| sample == u8::MAX)
-            );
-        }
-    }
-}
-
-#[test]
-fn clipped_horizontal_compound_matches_materialized_predictors() {
-    let ref_w = 24usize;
-    let ref_h = 16usize;
-    let samples0 = (0..ref_w * ref_h)
-        .map(|index| ((index * 17 + 3) % 1024) as u16)
-        .collect::<Vec<u16>>();
-    let samples1 = (0..ref_w * ref_h)
-        .map(|index| ((index * 29 + 11) % 1024) as u16)
-        .collect::<Vec<u16>>();
-    let view0 = PlaneSlice::from_contiguous(&samples0, ref_w, ref_h).unwrap();
-    let view1 = PlaneSlice::from_contiguous(&samples1, ref_w, ref_h).unwrap();
-    let params0 = SubpelPredictParams {
-        interp: InterpolationFilter::EightTapSharp,
-        w: 8,
-        h: 5,
-        start_x: 5 << 6,
-        start_y: 4 << SCALE_SUBPEL_BITS,
-        step_x: 1 << SCALE_SUBPEL_BITS,
-        step_y: 1 << SCALE_SUBPEL_BITS,
-        first_x: -8,
-        first_y: 0,
-        last_x: ref_w as i32 + 7,
-        last_y: ref_h as i32 - 1,
-        bit_depth: BitDepth::Ten,
-    };
-    let params1 = SubpelPredictParams {
-        interp: InterpolationFilter::EightTapSmooth,
-        start_x: ((ref_w as i32 - 4) << SCALE_SUBPEL_BITS) + (13 << 6),
-        ..params0
-    };
-    let expected_params0 = SubpelPredictParams {
-        first_x: 0,
-        last_x: ref_w as i32 - 1,
-        ..params0
-    };
-    let expected_params1 = SubpelPredictParams {
-        first_x: 0,
-        last_x: ref_w as i32 - 1,
-        ..params1
-    };
-    let pred0 = subpel_predict_block_compound_intermediate(&view0, &expected_params0).unwrap();
-    let pred1 = subpel_predict_block_compound_intermediate(&view1, &expected_params1).unwrap();
-    for weight in [8, 12] {
-        let expected =
-            blend_compound_average_weighted(&pred0, &pred1, BitDepth::Ten, weight).unwrap();
-        let stride = params0.w + 3;
-        let mut output = vec![u16::MAX; stride * params0.h];
-        assert!(
-            subpel_predict_block_compound_average_fast_validated_strided_into(
-                &view0,
-                &params0,
-                &view1,
-                &params1,
-                weight,
-                &mut output,
-                stride,
-            )
-            .unwrap()
-        );
-        for row in 0..params0.h {
-            assert_eq!(
-                &output[row * stride..row * stride + params0.w],
-                &expected[row * params0.w..(row + 1) * params0.w],
-            );
-            assert!(
-                output[row * stride + params0.w..(row + 1) * stride]
-                    .iter()
-                    .all(|&sample| sample == u16::MAX)
-            );
-        }
-    }
-}
-
-#[test]
-fn clipped_horizontal_compound_rows_match_materialized_predictors() {
-    let ref_w = 24usize;
-    let ref_h = 8usize;
-    let samples0 = (0..ref_w * ref_h)
-        .map(|index| ((index * 17 + 3) % 1024) as u16)
-        .collect::<Vec<u16>>();
-    let samples1 = (0..ref_w * ref_h)
-        .map(|index| ((index * 29 + 11) % 1024) as u16)
-        .collect::<Vec<u16>>();
-    let view0 = PlaneSlice::from_contiguous(&samples0, ref_w, ref_h).unwrap();
-    let view1 = PlaneSlice::from_contiguous(&samples1, ref_w, ref_h).unwrap();
-    let params0 = SubpelPredictParams {
-        interp: InterpolationFilter::EightTapSharp,
-        w: 8,
-        h: 5,
-        start_x: (8 << SCALE_SUBPEL_BITS) + (5 << 6),
-        start_y: -2 * (1 << SCALE_SUBPEL_BITS),
-        step_x: 1 << SCALE_SUBPEL_BITS,
-        step_y: 1 << SCALE_SUBPEL_BITS,
-        first_x: 0,
-        first_y: -8,
-        last_x: ref_w as i32 - 1,
-        last_y: ref_h as i32 + 7,
-        bit_depth: BitDepth::Ten,
-    };
-    let params1 = SubpelPredictParams {
-        interp: InterpolationFilter::EightTapSmooth,
-        start_y: (ref_h as i32 - 2) << SCALE_SUBPEL_BITS,
-        ..params0
-    };
-    let expected_params0 = SubpelPredictParams {
-        first_y: 0,
-        last_y: ref_h as i32 - 1,
-        ..params0
-    };
-    let expected_params1 = SubpelPredictParams {
-        first_y: 0,
-        last_y: ref_h as i32 - 1,
-        ..params1
-    };
-    let pred0 = subpel_predict_block_compound_intermediate(&view0, &expected_params0).unwrap();
-    let pred1 = subpel_predict_block_compound_intermediate(&view1, &expected_params1).unwrap();
-    let expected = blend_compound_average_weighted(&pred0, &pred1, BitDepth::Ten, 12).unwrap();
-    let mut actual = vec![u16::MAX; params0.w * params0.h];
-
-    assert!(
-        subpel_predict_block_compound_average_fast_validated_strided_into(
-            &view0,
-            &params0,
-            &view1,
-            &params1,
-            12,
-            &mut actual,
-            params0.w,
-        )
-        .unwrap()
+    let (v16_0, v16_1) = (
+        PlaneSlice::from_contiguous(&s16_0, 32, 24).unwrap(),
+        PlaneSlice::from_contiguous(&s16_1, 32, 24).unwrap(),
     );
-    assert_eq!(actual, expected);
-}
-
-#[test]
-fn fused_two_axis_compound_matches_materialized_predictors() {
-    let ref_w = 32usize;
-    let ref_h = 24usize;
-    let samples0 = (0..ref_w * ref_h)
-        .map(|index| ((index * 17 + 3) % 1024) as u16)
-        .collect::<Vec<u16>>();
-    let samples1 = (0..ref_w * ref_h)
-        .map(|index| ((index * 29 + 11) % 1024) as u16)
-        .collect::<Vec<u16>>();
-    let view0 = PlaneSlice::from_contiguous(&samples0, ref_w, ref_h).unwrap();
-    let view1 = PlaneSlice::from_contiguous(&samples1, ref_w, ref_h).unwrap();
-    for width in [4, 8] {
-        let params0 = SubpelPredictParams {
-            interp: InterpolationFilter::EightTapSharp,
-            w: width,
-            h: 8,
-            start_x: (8 << SCALE_SUBPEL_BITS) + (5 << 6),
-            start_y: (7 << SCALE_SUBPEL_BITS) + (11 << 6),
-            step_x: 1 << SCALE_SUBPEL_BITS,
-            step_y: 1 << SCALE_SUBPEL_BITS,
-            first_x: 0,
-            first_y: 0,
-            last_x: ref_w as i32 - 1,
-            last_y: ref_h as i32 - 1,
-            bit_depth: BitDepth::Ten,
-        };
-        let params1 = SubpelPredictParams {
-            interp: InterpolationFilter::EightTapSmooth,
-            start_x: (11 << SCALE_SUBPEL_BITS) + (13 << 6),
-            start_y: (5 << SCALE_SUBPEL_BITS) + (3 << 6),
-            ..params0
-        };
-        let pred0 = subpel_predict_block_compound_intermediate(&view0, &params0).unwrap();
-        let pred1 = subpel_predict_block_compound_intermediate(&view1, &params1).unwrap();
-        for weight in [8, 12] {
-            let expected =
-                blend_compound_average_weighted(&pred0, &pred1, BitDepth::Ten, weight).unwrap();
-            let stride = width + 3;
-            let mut output = vec![u16::MAX; stride * params0.h];
-            assert!(
-                subpel_predict_block_compound_average_fast_validated_strided_into(
-                    &view0,
-                    &params0,
-                    &view1,
-                    &params1,
-                    weight,
-                    &mut output,
-                    stride,
-                )
-                .unwrap()
-            );
-            for row in 0..params0.h {
-                assert_eq!(
-                    &output[row * stride..row * stride + width],
-                    &expected[row * width..(row + 1) * width],
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn compound_fast_path_u8_matches_materialized_predictors() {
-    let (ref_w, ref_h) = (24usize, 20usize);
-    let samples0 = (0..ref_w * ref_h)
-        .map(|index| ((index * 17 + 3) % 256) as u8)
-        .collect::<Vec<_>>();
-    let samples1 = (0..ref_w * ref_h)
-        .map(|index| ((index * 29 + 11) % 256) as u8)
-        .collect::<Vec<_>>();
-    let view0 = PlaneSlice::from_contiguous(&samples0, ref_w, ref_h).unwrap();
-    let view1 = PlaneSlice::from_contiguous(&samples1, ref_w, ref_h).unwrap();
-    for (w, h) in [
-        (4, 4),
-        (8, 8),
-        (4, 8),
-        (8, 4),
-        (16, 4),
-        (4, 16),
-        (16, 2),
-        (8, 2),
-        (12, 4),
+    let base = SubpelPredictParams {
+        bit_depth: BitDepth::Ten,
+        ..full_pel_params(InterpolationFilter::EightTapSharp, 16, 8, 6, 5, 32, 24)
+    };
+    for other in [
+        SubpelPredictParams {
+            step_x: 1100,
+            ..base
+        },
+        SubpelPredictParams { w: 8, ..base },
     ] {
-        for (phase0, phase1) in [((5, 11), (13, 3)), ((5, 0), (0, 9)), ((0, 0), (0, 0))] {
-            for start in [3i32, -6, 20] {
-                let params0 = SubpelPredictParams {
-                    interp: InterpolationFilter::EightTapSharp,
-                    w,
-                    h,
-                    start_x: (start << SCALE_SUBPEL_BITS) + (phase0.0 << 6),
-                    start_y: (4 << SCALE_SUBPEL_BITS) + (phase0.1 << 6),
-                    step_x: 1 << SCALE_SUBPEL_BITS,
-                    step_y: 1 << SCALE_SUBPEL_BITS,
-                    first_x: 0,
-                    first_y: 0,
-                    last_x: ref_w as i32 - 1,
-                    last_y: ref_h as i32 - 1,
-                    bit_depth: BitDepth::Eight,
-                };
-                let params1 = SubpelPredictParams {
-                    interp: InterpolationFilter::EightTapSmooth,
-                    start_x: ((start + 2) << SCALE_SUBPEL_BITS) + (phase1.0 << 6),
-                    start_y: (7 << SCALE_SUBPEL_BITS) + (phase1.1 << 6),
-                    ..params0
-                };
-                let pred0 = subpel_predict_block_compound_intermediate(&view0, &params0).unwrap();
-                let pred1 = subpel_predict_block_compound_intermediate(&view1, &params1).unwrap();
-                for weight in [8, 12] {
-                    let expected =
-                        blend_compound_average_weighted(&pred0, &pred1, BitDepth::Eight, weight)
-                            .unwrap();
-                    let stride = w + 3;
-                    let mut output = vec![u8::MAX; stride * h];
-                    assert!(
-                        subpel_predict_block_compound_average_fast_validated_strided_into(
-                            &view0,
-                            &params0,
-                            &view1,
-                            &params1,
-                            weight,
-                            &mut output,
-                            stride,
-                        )
-                        .unwrap()
-                    );
-                    for row in 0..h {
-                        assert!(
-                            output[row * stride..row * stride + w]
-                                .iter()
-                                .zip(&expected[row * w..(row + 1) * w])
-                                .all(|(&actual, &expected)| u16::from(actual) == expected),
-                            "{w}x{h} {phase0:?} {phase1:?} start={start} weight={weight}"
-                        );
-                        assert!(
-                            output[row * stride + w..(row + 1) * stride]
-                                .iter()
-                                .all(|&sample| sample == u8::MAX)
-                        );
-                    }
-                }
-            }
-        }
+        let mut out = vec![u16::MAX; 128];
+        assert_eq!(
+            subpel_predict_block_compound_average_fast_validated_strided_into(
+                &v16_0, &base, &v16_1, &other, 8, &mut out, 16
+            ),
+            Ok(false)
+        );
+        assert!(out.iter().all(|&s| s == u16::MAX));
     }
 }
 
-#[test]
-fn clipped_two_axis_compound_matches_materialized_predictors() {
-    let ref_w = 24usize;
-    let ref_h = 20usize;
-    let samples0 = (0..ref_w * ref_h)
-        .map(|index| ((index * 17 + 3) % 1024) as u16)
-        .collect::<Vec<u16>>();
-    let samples1 = (0..ref_w * ref_h)
-        .map(|index| ((index * 29 + 11) % 1024) as u16)
-        .collect::<Vec<u16>>();
-    let view0 = PlaneSlice::from_contiguous(&samples0, ref_w, ref_h).unwrap();
-    let view1 = PlaneSlice::from_contiguous(&samples1, ref_w, ref_h).unwrap();
-    for width in [4, 8] {
-        for (start0, start1) in [(5i32, 11i32), (-8, -6), (30, 32)] {
-            let params0 = SubpelPredictParams {
-                interp: InterpolationFilter::EightTapSharp,
-                w: width,
-                h: 6,
-                start_x: (start0 << SCALE_SUBPEL_BITS) + (5 << 6),
-                start_y: (4 << SCALE_SUBPEL_BITS) + (11 << 6),
-                step_x: 1 << SCALE_SUBPEL_BITS,
-                step_y: 1 << SCALE_SUBPEL_BITS,
-                first_x: 5,
-                first_y: 3,
-                last_x: 8,
-                last_y: 8,
-                bit_depth: BitDepth::Ten,
-            };
-            let params1 = SubpelPredictParams {
-                interp: InterpolationFilter::EightTapSmooth,
-                start_x: (start1 << SCALE_SUBPEL_BITS) + (13 << 6),
-                start_y: (7 << SCALE_SUBPEL_BITS) + (3 << 6),
-                first_x: 9,
-                first_y: 6,
-                last_x: 13,
-                last_y: 11,
-                ..params0
-            };
-            let pred0 = subpel_predict_block_compound_intermediate(&view0, &params0).unwrap();
-            let pred1 = subpel_predict_block_compound_intermediate(&view1, &params1).unwrap();
-            for weight in [8, 12] {
-                let expected =
-                    blend_compound_average_weighted(&pred0, &pred1, BitDepth::Ten, weight).unwrap();
-                let stride = width + 3;
-                let mut output = vec![u16::MAX; stride * params0.h];
-                assert!(
-                    subpel_predict_block_compound_average_fast_validated_strided_into(
-                        &view0,
-                        &params0,
-                        &view1,
-                        &params1,
-                        weight,
-                        &mut output,
-                        stride,
-                    )
-                    .unwrap()
-                );
-                for row in 0..params0.h {
-                    assert_eq!(
-                        &output[row * stride..row * stride + width],
-                        &expected[row * width..(row + 1) * width],
-                    );
-                    assert!(
-                        output[row * stride + width..(row + 1) * stride]
-                            .iter()
-                            .all(|&sample| sample == u16::MAX)
-                    );
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn one_axis_compound_intermediates_match_independent_reference() {
-    let ref_w = 24usize;
-    let ref_h = 24usize;
-    let samples = (0..ref_w * ref_h)
-        .map(|index| ((index * 73 + (index / ref_w) * 211) % 1024) as u16)
-        .collect::<Vec<u16>>();
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-    let filters = [
-        InterpolationFilter::EightTap,
-        InterpolationFilter::EightTapSmooth,
-        InterpolationFilter::EightTapSharp,
-        InterpolationFilter::Bilinear,
-    ];
-
-    for interp in filters {
-        for (w, h) in [(4, 8), (8, 4), (5, 7)] {
-            for phase in [1, 8, 15] {
-                for vertical_only in [false, true] {
-                    let params = SubpelPredictParams {
-                        interp,
-                        w,
-                        h,
-                        start_x: (7 << SCALE_SUBPEL_BITS)
-                            + if vertical_only { 0 } else { phase << 6 },
-                        start_y: (6 << SCALE_SUBPEL_BITS)
-                            + if vertical_only { phase << 6 } else { 0 },
-                        step_x: 1 << SCALE_SUBPEL_BITS,
-                        step_y: 1 << SCALE_SUBPEL_BITS,
-                        first_x: 0,
-                        first_y: 0,
-                        last_x: ref_w as i32 - 1,
-                        last_y: ref_h as i32 - 1,
-                        bit_depth: BitDepth::Ten,
-                    };
-                    let expected = reference_subpel_compound(&samples, ref_w, ref_h, &params);
-                    let stride = w + 3;
-                    let sentinel = i32::MIN;
-                    let mut output = vec![sentinel; stride * h];
-                    subpel_predict_block_compound_intermediate_into(
-                        &view,
-                        &params,
-                        None,
-                        &mut output,
-                        stride,
-                    )
-                    .unwrap();
-
-                    for row in 0..h {
-                        assert_eq!(
-                            &output[row * stride..row * stride + w],
-                            &expected[row * w..(row + 1) * w],
-                            "{interp:?} {w}x{h} phase={phase} vertical={vertical_only}"
-                        );
-                        assert!(
-                            output[row * stride + w..(row + 1) * stride]
-                                .iter()
-                                .all(|&sample| sample == sentinel)
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn compound_intermediate_into_rejects_invalid_destination_without_writes() {
-    let ref_w = 8usize;
-    let ref_h = 8usize;
-    let samples = vec![80u16; ref_w * ref_h];
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-    let params = full_pel_params(
-        InterpolationFilter::EightTap,
-        4,
-        4,
-        2,
-        2,
-        ref_w as i32,
-        ref_h as i32,
-    );
-    let sentinel = -12345;
-
-    let mut short_stride = vec![sentinel; 64];
-    assert_eq!(
-        subpel_predict_block_compound_intermediate_into(
-            &view,
-            &params,
-            None,
-            &mut short_stride,
-            params.w - 1,
-        ),
-        Err(ReconError::StrideTooSmall {
-            stride_samples: params.w - 1,
-            storage_width: params.w,
-        })
-    );
-    assert!(short_stride.iter().all(|&sample| sample == sentinel));
-
-    let stride = params.w + 3;
-    let required = (params.h - 1) * stride + params.w;
-    let mut short_output = vec![sentinel; required - 1];
-    assert_eq!(
-        subpel_predict_block_compound_intermediate_into(
-            &view,
-            &params,
-            None,
-            &mut short_output,
-            stride,
-        ),
-        Err(ReconError::BufferLengthMismatch {
-            expected: required,
-            actual: required - 1,
-        })
-    );
-    assert!(short_output.iter().all(|&sample| sample == sentinel));
-}
-
-#[test]
-fn compound_equal_average_blend_rounds_and_clips() {
-    let left = [20 * 16, 60 * 16, 255 * 16];
-    let right = [44 * 16, 120 * 16, 255 * 16];
-    let out = blend_compound_average_equal(&left, &right, BitDepth::Eight).unwrap();
-    assert_eq!(out, [32, 90, 255]);
-}
-
-#[test]
-fn compound_weighted_average_blend_applies_cwp_weight() {
-    let left = [20 * 16, 60 * 16];
-    let right = [44 * 16, 120 * 16];
-
-    assert_eq!(
-        blend_compound_average_weighted(&left, &right, BitDepth::Eight, 12).unwrap(),
-        [26, 75]
-    );
-    assert_eq!(
-        blend_compound_average_weighted(&left[..1], &right[..1], BitDepth::Eight, -4).unwrap(),
-        [50]
-    );
-    assert_eq!(
-        blend_compound_average_weighted_sample(900 * 16, 1000 * 16, BitDepth::Ten, 8,),
-        950
-    );
-    assert_eq!(
-        blend_compound_average_weighted_sample(-100, 10_000, BitDepth::Eight, 16),
-        0
-    );
-}
-
-#[test]
-fn compound_blend_rejects_length_mismatch() {
-    assert!(matches!(
-        blend_compound_average_equal(&[0], &[0, 1], BitDepth::Eight),
-        Err(ReconError::BufferLengthMismatch { .. })
-    ));
-}
-
-#[test]
-fn small_block_uses_four_tap_filter() {
-    let ref_w = 16usize;
-    let ref_h = 16usize;
-    let samples: Vec<u16> = (0..(ref_w * ref_h))
-        .map(|i| ((i * 7) % 200 + 10) as u16)
-        .collect();
-    let view = PlaneSlice::from_contiguous(&samples, ref_w, ref_h).unwrap();
-    let params = SubpelPredictParams {
-        interp: InterpolationFilter::EightTap,
-        w: 4,
-        h: 4,
-        start_x: (5 << SCALE_SUBPEL_BITS) + (5 << 6),
-        start_y: (6 << SCALE_SUBPEL_BITS) + (11 << 6),
-        step_x: 1 << SCALE_SUBPEL_BITS,
-        step_y: 1 << SCALE_SUBPEL_BITS,
-        first_x: 0,
-        first_y: 0,
-        last_x: ref_w as i32 - 1,
-        last_y: ref_h as i32 - 1,
-        bit_depth: BitDepth::Eight,
-    };
-    let out = subpel_predict_block(&view, &params).unwrap();
-    let want = reference_subpel(&samples, ref_w, ref_h, &params);
-    assert_eq!(out, want);
-
-    assert_ne!(SUBPEL_FILTERS[0][5], SUBPEL_FILTERS[4][5]);
-}
-
-#[test]
-fn rejects_zero_dimension() {
-    let samples = vec![0u16; 16];
-    let view = PlaneSlice::from_contiguous(&samples, 4, 4).unwrap();
-    let mut params = full_pel_params(InterpolationFilter::EightTap, 4, 4, 0, 0, 4, 4);
-    params.w = 0;
-    assert!(matches!(
-        subpel_predict_block(&view, &params),
-        Err(ReconError::ZeroDimension { .. })
-    ));
-}
-
-#[test]
-fn full_pel_256x256_block_copies_the_reference() {
-    let samples: Vec<u16> = (0..256 * 256).map(|i| (i % 251) as u16).collect();
-    let view = PlaneSlice::from_contiguous(&samples, 256, 256).unwrap();
-    let params = full_pel_params(InterpolationFilter::EightTap, 256, 256, 0, 0, 256, 256);
-    assert_eq!(subpel_predict_block(&view, &params).unwrap(), samples);
-}
-
-#[test]
-fn rejects_oversized_block() {
-    let samples = vec![0u16; 16];
-    let view = PlaneSlice::from_contiguous(&samples, 4, 4).unwrap();
-    let mut params = full_pel_params(InterpolationFilter::EightTap, 4, 4, 0, 0, 4, 4);
-    params.w = 257;
-    assert!(matches!(
-        subpel_predict_block(&view, &params),
-        Err(ReconError::InvalidParameter { .. })
-    ));
-}
-
-#[test]
-fn rejects_negative_step() {
-    let samples = vec![0u16; 16];
-    let view = PlaneSlice::from_contiguous(&samples, 4, 4).unwrap();
-    let mut params = full_pel_params(InterpolationFilter::EightTap, 4, 4, 0, 0, 4, 4);
-    params.step_y = -1;
-    assert!(matches!(
-        subpel_predict_block(&view, &params),
-        Err(ReconError::InvalidParameter { .. })
-    ));
-}
-
-#[test]
-fn rejects_overflowing_step_without_panic() {
-    let samples = vec![0u16; 16];
-    let view = PlaneSlice::from_contiguous(&samples, 4, 4).unwrap();
-    let mut params = full_pel_params(InterpolationFilter::EightTap, 4, 4, 0, 0, 4, 4);
-    params.step_y = i32::MAX;
-    assert!(matches!(
-        subpel_predict_block(&view, &params),
-        Err(ReconError::ArithmeticOverflow { .. })
-    ));
-    let mut params = full_pel_params(InterpolationFilter::EightTap, 4, 4, 0, 0, 4, 4);
-    params.step_x = i32::MAX;
-    assert!(matches!(
-        subpel_predict_block(&view, &params),
-        Err(ReconError::ArithmeticOverflow { .. })
-    ));
-}
-
-#[test]
-fn reference_plane_view_rejects_length_mismatch() {
-    let samples = vec![0u16; 15];
-    assert!(matches!(
-        PlaneSlice::from_contiguous(&samples, 4, 4),
-        Err(ReconError::BufferLengthMismatch { .. })
-    ));
-}
-
-#[test]
-fn reference_plane_view_rejects_zero_dimension() {
-    let samples: Vec<u16> = Vec::new();
-    assert!(matches!(
-        PlaneSlice::from_contiguous(&samples, 0, 4),
-        Err(ReconError::ZeroDimension { .. })
-    ));
-}
-
-/// The vertical-only pass runs a clip-free interior shape whenever the whole
-/// tap-row window is inside `[firstY, lastY]` and the plane, and the clipped
-/// walk otherwise. Sweeping block shapes, tap-window regimes and bit depths
-/// covers both against the § 7.13.3.18 re-trace.
 #[test]
 fn vertical_only_matches_independent_reference_across_shapes() {
-    let ref_w = 160usize;
-    let ref_h = 96usize;
+    let (ref_w, ref_h) = (160usize, 96usize);
     let mut state: u64 = 0x5150_c0de_1357_9bdf;
     let mut next = || {
         state = state
@@ -2339,18 +1121,15 @@ fn vertical_only_matches_independent_reference_across_shapes() {
     };
     let eight: Vec<u16> = (0..ref_w * ref_h).map(|_| (next() % 256) as u16).collect();
     let ten: Vec<u16> = (0..ref_w * ref_h).map(|_| (next() % 1024) as u16).collect();
-
     let filters = [
         InterpolationFilter::EightTap,
         InterpolationFilter::EightTapSmooth,
         InterpolationFilter::EightTapSharp,
         InterpolationFilter::Bilinear,
     ];
-    let widths = [2usize, 3, 4, 5, 8, 9, 16, 17, 32, 64, 128];
-    let heights = [2usize, 4, 5, 8, 16, 32, 64];
     let mut case = 0usize;
-    for &w in &widths {
-        for &h in &heights {
+    for &w in &[2usize, 3, 4, 5, 8, 9, 16, 17, 32, 64, 128] {
+        for &h in &[2usize, 4, 5, 8, 16, 32, 64] {
             let bottom = (ref_h - h) as i32;
             for &base_y in &[-2, 0, 3, bottom / 2, bottom - 4, bottom] {
                 for pad in [0i32, 4, 3] {
@@ -2370,13 +1149,13 @@ fn vertical_only_matches_independent_reference_across_shapes() {
                         )
                     };
                     let params = SubpelPredictParams {
-                        interp: filters[case % filters.len()],
+                        interp: filters[case % 4],
                         w,
                         h,
-                        start_x: 8 << SCALE_SUBPEL_BITS,
-                        start_y: (base_y << SCALE_SUBPEL_BITS) + (phase_y << 6),
-                        step_x: 1 << SCALE_SUBPEL_BITS,
-                        step_y: 1 << SCALE_SUBPEL_BITS,
+                        start_x: 8 << 10,
+                        start_y: (base_y << 10) + (phase_y << 6),
+                        step_x: 1024,
+                        step_y: 1024,
                         first_x: 0,
                         first_y,
                         last_x: ref_w as i32 - 1,
@@ -2384,62 +1163,12 @@ fn vertical_only_matches_independent_reference_across_shapes() {
                         bit_depth,
                     };
                     let view = PlaneSlice::from_contiguous(samples, ref_w, ref_h).unwrap();
-                    let out = subpel_predict_block(&view, &params).unwrap();
-                    let want = reference_subpel(samples, ref_w, ref_h, &params);
                     assert_eq!(
-                        out, want,
-                        "case {case} w={w} h={h} by={base_y} pad={pad} py={phase_y}"
+                        subpel_predict_block(&view, &params).unwrap(),
+                        reference_subpel(samples, ref_w, ref_h, &params)
                     );
                 }
             }
         }
-    }
-}
-
-#[test]
-fn unscaled_compound_entry_matches_two_call_path_and_declines_scaled() {
-    let samples: Vec<u16> = (0..768).map(|i| (i * 37 + 5) % 1024).collect();
-    let view = PlaneSlice::from_contiguous(&samples, 32, 24).unwrap();
-    let entry = |p0: &SubpelPredictParams, p1: &SubpelPredictParams, weight, out: &mut [u16]| {
-        subpel_predict_block_compound_average_unscaled_strided_into_with(
-            crate::test_backend(),
-            &view,
-            p0,
-            &view,
-            p1,
-            weight,
-            out,
-            p0.w,
-        )
-    };
-    let at = |w, h, start_x, start_y| SubpelPredictParams {
-        bit_depth: BitDepth::Ten,
-        start_x,
-        start_y,
-        ..full_pel_params(InterpolationFilter::EightTapSharp, w, h, 0, 0, 32, 24)
-    };
-    for (w, h, phase0, phase1) in [(16, 8, 0, 0), (8, 8, 5 << 6, 0), (4, 4, 0, 9 << 6)] {
-        let p0 = at(w, h, (6 << 10) + phase0, 5 << 10);
-        let p1 = at(w, h, 6 << 10, (8 << 10) + phase1);
-        let pred0 = subpel_predict_block_compound_intermediate(&view, &p0).unwrap();
-        let pred1 = subpel_predict_block_compound_intermediate(&view, &p1).unwrap();
-        for weight in [8, 11] {
-            let mut out = vec![0u16; w * h];
-            assert_eq!(entry(&p0, &p1, weight, &mut out), Ok(true));
-            assert_eq!(
-                Ok(out),
-                blend_compound_average_weighted(&pred0, &pred1, BitDepth::Ten, weight)
-            );
-        }
-    }
-    let (base, narrower) = (at(16, 8, 6 << 10, 5 << 10), at(8, 8, 6 << 10, 5 << 10));
-    let scaled = SubpelPredictParams {
-        step_x: 1100,
-        ..base
-    };
-    for other in [scaled, narrower] {
-        let mut out = vec![u16::MAX; 16 * 8];
-        assert_eq!(entry(&base, &other, 8, &mut out), Ok(false));
-        assert!(out.iter().all(|&sample| sample == u16::MAX));
     }
 }

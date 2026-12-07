@@ -314,10 +314,12 @@ fn scaled_with<S: Simd, T: Lanes>(
             first_y,
             last_x,
             last_y,
-            bit_depth: _,
+            ..
         } = *params;
-        let taps_of = |size: usize| &SCALED_TAPS[interp.pass_index(size as u32) as usize];
-        let (h_taps, v_taps) = (taps_of(w), taps_of(h));
+        let (h_taps, v_taps) = (
+            &SCALED_TAPS[interp.pass_index(w as u32) as usize],
+            &SCALED_TAPS[interp.pass_index(h as u32) as usize],
+        );
         let Some((stage, line)) = stage.split_at_mut_checked(rows * w + 8) else {
             return;
         };
@@ -339,11 +341,12 @@ fn scaled_with<S: Simd, T: Lanes>(
         if span > SCALED_LINE || line.len() < span + 8 {
             return;
         }
-        let load =
-            |lanes: &[i16], at: usize| match lanes.get(at..).and_then(<[i16]>::first_chunk::<8>) {
-                Some(lanes) => i16x8::load_array_ref(simd, lanes),
-                None => i16x8::splat(simd, 0),
-            };
+        let load = |lanes: &[i16], at: usize| {
+            lanes
+                .get(at..)
+                .and_then(<[i16]>::first_chunk::<8>)
+                .map_or(i16x8::splat(simd, 0), |v| i16x8::load_array_ref(simd, v))
+        };
         let fold =
             |a: i32x4<S>, b: i32x4<S>| simd.unzip_low_i32x4(a, b) + simd.unzip_high_i32x4(a, b);
         for (r, row_out) in stage.chunks_exact_mut(w).enumerate().take(rows) {
@@ -351,16 +354,16 @@ fn scaled_with<S: Simd, T: Lanes>(
             let source = usize::try_from(ref_row)
                 .ok()
                 .and_then(|row| reference.samples().get(row * reference.stride_samples()..));
-            let edge = |column: i32| {
-                let sample = usize::try_from(column)
+            let edge = |col: i32| {
+                usize::try_from(col)
                     .ok()
-                    .and_then(|column| source?.get(column));
-                sample.map_or(0, |sample| sample.to_u16() as i16)
+                    .and_then(|col| source?.get(col))
+                    .map_or(0, |s| s.to_u16() as i16)
             };
-            let inner = usize::try_from(first_column + left as i32)
+            let Some(inner) = usize::try_from(first_column + left as i32)
                 .ok()
-                .and_then(|column| source?.get(column..column + (right - left)));
-            let Some(inner) = inner else {
+                .and_then(|col| source?.get(col..col + (right - left)))
+            else {
                 return;
             };
             line[..left].fill(edge(first_x));
@@ -376,8 +379,9 @@ fn scaled_with<S: Simd, T: Lanes>(
                         i16x8::load_array_ref(simd, taps),
                     )
                 };
-                let sums = fold(fold(dot(0), dot(1)), fold(dot(2), dot(3)));
-                let sums = (sums + (1 << (INTER_ROUND0 - 1))) >> INTER_ROUND0;
+                let sums = (fold(fold(dot(0), dot(1)), fold(dot(2), dot(3)))
+                    + (1 << (INTER_ROUND0 - 1)))
+                    >> INTER_ROUND0;
                 let values = sums.narrow(sums).to_array();
                 for (slot, value) in row_out[c..].iter_mut().zip(&values[..4]) {
                     *slot = *value;
@@ -801,28 +805,6 @@ fn emit4<S: Simd>(simd: S, sink: &mut Sink<'_>, w: usize, row: usize, low: i32x4
 
 #[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
 #[inline(always)]
-fn store4<T: Copy>(output: &mut [T], at: usize, count: usize, lanes: [T; 4]) {
-    let slot = output.get_mut(at..).unwrap_or(&mut []);
-    if count == 4 {
-        if let Some(slot) = slot.first_chunk_mut::<4>() {
-            *slot = lanes;
-        }
-        return;
-    }
-    if count >= 2
-        && let (Some(slot), Some(pair)) = (slot.first_chunk_mut::<2>(), lanes.first_chunk::<2>())
-    {
-        *slot = *pair;
-    }
-    if count & 1 != 0
-        && let Some(last) = slot.get_mut(count - 1)
-    {
-        *last = lanes[count - 1];
-    }
-}
-
-#[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
-#[inline(always)]
 fn blend_pair<S: Simd, P: Copy + Into<i32>>(
     simd: S,
     pred0: &[P],
@@ -830,11 +812,11 @@ fn blend_pair<S: Simd, P: Copy + Into<i32>>(
     (low, high): (i32x4<S>, i32x4<S>),
     forward: i32,
 ) -> (i32x4<S>, i32x4<S>) {
-    let blend = |first: i32x4<S>, second: i32x4<S>| {
+    let blend = |a: i32x4<S>, b: i32x4<S>| {
         if forward == 8 {
-            (first + second + 16) >> 5
+            (a + b + 16) >> 5
         } else {
-            (first * forward + second * (16 - forward) + 128) >> 8
+            (a * forward + b * (16 - forward) + 128) >> 8
         }
     };
     (
@@ -843,8 +825,6 @@ fn blend_pair<S: Simd, P: Copy + Into<i32>>(
     )
 }
 
-/// Stores the eight values of output row `row`, columns `col..`, of a
-/// `w`-wide block; columns past `w` are dropped.
 #[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
 #[inline(always)]
 fn emit<S: Simd>(
@@ -942,7 +922,6 @@ fn emit<S: Simd>(
     });
 }
 
-/// Stores the first `count` of `lanes` at `at`.
 #[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
 #[inline(always)]
 fn store_wide<S: Simd>(output: &mut [u16], at: usize, count: usize, lanes: u16x8<S>) {
@@ -952,8 +931,28 @@ fn store_wide<S: Simd>(output: &mut [u16], at: usize, count: usize, lanes: u16x8
     }
 }
 
-/// Stores the first `count` of `lanes` at `at`: a whole vector or half of
-/// one in one store, else decomposed into 4/2/1 stores.
+#[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+#[inline(always)]
+fn store4<T: Copy>(output: &mut [T], at: usize, count: usize, lanes: [T; 4]) {
+    let slot = output.get_mut(at..).unwrap_or(&mut []);
+    if count == 4 {
+        if let Some(slot) = slot.first_chunk_mut::<4>() {
+            *slot = lanes;
+        }
+        return;
+    }
+    if count >= 2
+        && let (Some(slot), Some(pair)) = (slot.first_chunk_mut::<2>(), lanes.first_chunk::<2>())
+    {
+        *slot = *pair;
+    }
+    if count & 1 != 0
+        && let Some(last) = slot.get_mut(count - 1)
+    {
+        *last = lanes[count - 1];
+    }
+}
+
 #[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
 #[inline(always)]
 fn store<T: Copy>(output: &mut [T], at: usize, count: usize, lanes: [T; 8]) {

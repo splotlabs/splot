@@ -461,74 +461,34 @@ impl<'a, T: ReconSample> TipFullpelViews<'a, T> {
         if (rect.luma_w, rect.luma_h) != (8, 8) || !fullpel_candidates(mvs) {
             return Ok(None);
         }
-        if batch.search_refinemv && search_range_allowed(mvs) {
-            return self.searched_cell(backend, sink, batch, rect, mvs, distances);
-        }
-        self.unsearched_cell(backend, sink, batch, rect, mvs, distances)
-    }
-
-    /// [`tip_refinemv_optflow_motion_cell`] when the centre SAD keeps the
-    /// candidates. Only units whose SAD columns no bound clamps take this
-    /// path. The SAD rows `Y - 2..=Y + 8` lie inside the refine window, so the
-    /// copy clamps them to the plane alone, as in [`Self::unsearched_cell`].
-    fn searched_cell(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        sink: &CurrentFrameSurface<'_, '_, T>,
-        batch: &CompoundMcBlock<'_, T>,
-        rect: McBlockRect,
-        mvs: [MotionVector; 2],
-        distances: [i32; 2],
-    ) -> Result<Option<MotionCell>> {
+        let searched = batch.search_refinemv && search_range_allowed(mvs);
+        let (min_x, max_pad) = if searched { (2, 9) } else { (0, 7) };
+        let orig = origins(rect, mvs);
         let mut xs = [0usize; 2];
-        let mut center_rows = [[0usize; 6]; 2];
         let mut rows = [[0usize; 8]; 2];
-        for (reference, (x, y)) in origins(rect, mvs).into_iter().enumerate() {
+        for (reference, (x, y)) in orig.into_iter().enumerate() {
             let (last_x, last_y) = self.last[reference];
-            if x < 2 || x + 9 > last_x {
+            if x < min_x || x + max_pad > last_x {
                 return Ok(None);
             }
             xs[reference] = x as usize;
-            let row = |offset: i32| (y + offset).clamp(0, last_y) as usize;
-            center_rows[reference] = core::array::from_fn(|k| row(2 * k as i32 - 2));
-            rows[reference] = core::array::from_fn(|k| row(k as i32));
+            rows[reference] = core::array::from_fn(|k| (y + k as i32).clamp(0, last_y) as usize);
         }
-        let Some(center) = self
-            .spans(xs.map(|x| x - 2), center_rows, 12)
-            .and_then(|spans| self.center_sad(backend, &spans))
-        else {
-            return Ok(None);
-        };
-        let center = center >> self.shift;
-        if center - (center >> 3) >= 12 * 12 * 2 {
-            return Ok(None);
-        }
-        self.optflow_cell(backend, sink, batch, xs, rows, mvs, distances)
-    }
-
-    /// [`super::optflow::tip_unit_motion_cell`] for an unsearched unit. Its
-    /// rows `Y..Y + 8` lie inside the refine window `Y - 3..=Y + 11`, so the
-    /// copy clamps them to the plane alone, with or without that window.
-    /// Units whose columns would clamp take the full path.
-    fn unsearched_cell(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        sink: &CurrentFrameSurface<'_, '_, T>,
-        batch: &CompoundMcBlock<'_, T>,
-        rect: McBlockRect,
-        mvs: [MotionVector; 2],
-        distances: [i32; 2],
-    ) -> Result<Option<MotionCell>> {
-        let mut xs = [0usize; 2];
-        let mut rows = [[0usize; 8]; 2];
-        for (reference, (x, y)) in origins(rect, mvs).into_iter().enumerate() {
-            let (last_x, last_y) = self.last[reference];
-            if x < 0 || x + 7 > last_x {
+        if searched {
+            let center_rows = core::array::from_fn(|r| {
+                let (y, last_y) = (orig[r].1, self.last[r].1);
+                core::array::from_fn(|k| (y + 2 * k as i32 - 2).clamp(0, last_y) as usize)
+            });
+            let Some(center) = self
+                .spans(xs.map(|x| x - 2), center_rows, 12)
+                .and_then(|spans| self.center_sad(backend, &spans))
+            else {
+                return Ok(None);
+            };
+            let center = center >> self.shift;
+            if center - (center >> 3) >= 12 * 12 * 2 {
                 return Ok(None);
             }
-            xs[reference] = x as usize;
-            rows[reference] =
-                core::array::from_fn(|row| (y + row as i32).clamp(0, last_y) as usize);
         }
         self.optflow_cell(backend, sink, batch, xs, rows, mvs, distances)
     }

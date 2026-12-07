@@ -1,65 +1,48 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! § 7.13.3.18 blocks as unclipped source windows, the sinks their final
-//! pass writes, and the dispatch to the vector kernels.
-//!
-//! An unscaled block reads one rectangular window of the reference. When
-//! every read of that window is inside the clip bounds and the storage, the
-//! kernels read the plane in place; otherwise the window is first copied
-//! with each coordinate clamped, which is the `Clip3` read of the spec, so
-//! one unclipped kernel serves every block, single-reference or compound,
-//! of either sample depth. Scaled blocks take the general per-sample
-//! convolution.
+//! § 7.13.3.18 unclipped source windows, sinks, and kernel dispatch.
 
 use super::{
     INTER_ROUND1_COMPOUND, INTER_ROUND1_NON_COMPOUND, InterpolationFilter, NUM_FILTER_TYPES,
     NUM_PHASES, NUM_TAPS, SCALE_SUBPEL_BITS, SUBPEL_FILTERS, SUBPEL_MASK, SubpelPredictParams,
-    plane_bounded, with_compound_pred0, with_subpel_intermediate,
+    plane_bounded, with_compound_pred0, with_compound_pred0_narrow, with_subpel_intermediate,
 };
 use crate::PlaneSlice;
 use crate::format::ReconSample;
 use fearless_simd::{Simd, SimdBase, i8x16, prelude::*, u8x16, u16x8};
 
-/// Where the final pass of a block lands. Every value it stores is the
-/// `Round2(.., InterRound1)` output of the convolution.
+/// A `w x h` block fits `sink`.
 pub(super) enum Sink<'a> {
-    /// `Clip1` of a single-reference prediction into `u8` storage.
-    Put { output: &'a mut [u8], stride: usize },
-    /// `Clip1` to `max` of a single-reference prediction into `u16` storage.
+    Put {
+        output: &'a mut [u8],
+        stride: usize,
+    },
     PutWide {
         output: &'a mut [u16],
         stride: usize,
         max: u16,
     },
-    /// The `InterRound1 == 7` compound predictor.
     Prep {
         output: &'a mut [i32],
         stride: usize,
     },
-    /// [`Self::Prep`] of an eight-bit block, whose compound predictors
-    /// fit `i16` (see [`super::eight_bit`]).
     PrepNarrow {
         output: &'a mut [i16],
         stride: usize,
     },
-    /// The § 7.13.3.15 COMPOUND_AVERAGE of the contiguous `w * h` first
-    /// predictor `pred0` and this block's compound predictor, into `u8`.
     Average {
         pred0: &'a [i32],
         forward: i32,
         output: &'a mut [u8],
         stride: usize,
     },
-    /// [`Self::Average`] of an eight-bit block and its `i16` first
-    /// predictor.
     AverageNarrow {
         pred0: &'a [i16],
         forward: i32,
         output: &'a mut [u8],
         stride: usize,
     },
-    /// [`Self::Average`] clipped to `max` into `u16` storage.
     AverageWide {
         pred0: &'a [i32],
         forward: i32,
@@ -72,7 +55,7 @@ pub(super) enum Sink<'a> {
 /// The COMPOUND_AVERAGE `Round2(f * p0 + (16 - f) * p1, 4 + InterPostRound)`.
 #[cfg(test)]
 pub(super) fn blend(pred0: i32, pred1: i32, forward: i32, max: i32) -> i32 {
-    let post_round = 2 * super::FILTER_BITS - (super::INTER_ROUND0 + INTER_ROUND1_COMPOUND);
+    let post_round = 14 - (super::INTER_ROUND0 + INTER_ROUND1_COMPOUND);
     crate::math::round2_i32(forward * pred0 + (16 - forward) * pred1, 4 + post_round).clamp(0, max)
 }
 
@@ -91,33 +74,32 @@ impl Sink<'_> {
         }
     }
 
-    /// Whether a `w x h` block fits the sink's storage.
     fn fits(&self, w: usize, h: usize) -> bool {
-        let need = |len: usize, stride: usize| len >= (h - 1) * stride + w;
-        match self {
-            Self::Put { output, stride } => need(output.len(), *stride),
-            Self::PutWide { output, stride, .. } => need(output.len(), *stride),
-            Self::Prep { output, stride } => need(output.len(), *stride),
-            Self::PrepNarrow { output, stride } => need(output.len(), *stride),
+        let (out_len, stride, pred_ok) = match self {
+            Self::Put { output, stride } => (output.len(), *stride, true),
+            Self::PutWide { output, stride, .. } => (output.len(), *stride, true),
+            Self::Prep { output, stride } => (output.len(), *stride, true),
+            Self::PrepNarrow { output, stride } => (output.len(), *stride, true),
             Self::AverageNarrow {
                 pred0,
                 output,
                 stride,
                 ..
-            } => need(output.len(), *stride) && pred0.len() >= w * h,
+            } => (output.len(), *stride, pred0.len() >= w * h),
             Self::Average {
                 pred0,
                 output,
                 stride,
                 ..
-            } => need(output.len(), *stride) && pred0.len() >= w * h,
+            } => (output.len(), *stride, pred0.len() >= w * h),
             Self::AverageWide {
                 pred0,
                 output,
                 stride,
                 ..
-            } => need(output.len(), *stride) && pred0.len() >= w * h,
-        }
+            } => (output.len(), *stride, pred0.len() >= w * h),
+        };
+        pred_ok && out_len >= (h - 1) * stride + w
     }
 }
 
@@ -871,42 +853,26 @@ fn compound_blocks<T: Sample, O: ReconSample>(
     let still = blocks
         .iter()
         .all(|block| block.horizontal.is_none() && block.vertical.is_none());
-    if still && w == h && (w == 4 || w == 8) {
-        let origins = blocks.map(|block| block.origin);
-        if let (Some(first), Some(second), Some(output)) = (
-            T::u8_slice(blocks[0].source),
-            T::u8_slice(blocks[1].source),
-            O::u8_slice_mut(&mut *output),
-        ) {
-            let sources = [(first, blocks[0].stride), (second, blocks[1].stride)];
-            if super::cell::fullpel_u8(backend, sources, origins, w, forward, output, stride) {
-                return true;
-            }
-        }
-        if let (Some(first), Some(second), Some(output)) = (
-            T::u16_slice(blocks[0].source),
-            T::u16_slice(blocks[1].source),
-            O::u16_slice_mut(&mut *output),
-        ) {
-            let sources = [(first, blocks[0].stride), (second, blocks[1].stride)];
-            if super::cell::fullpel_u16(
-                backend,
-                sources,
-                origins,
-                w,
-                (forward, max),
-                output,
-                stride,
-            ) {
-                return true;
-            }
-        }
-    }
+    let is_small_still = still && w == h && (w == 4 || w == 8);
+    let origins = blocks.map(|b| b.origin);
     if let (Some(first), Some(second), Some(output)) = (
         T::u8_slice(blocks[0].source),
         T::u8_slice(blocks[1].source),
         O::u8_slice_mut(&mut *output),
     ) {
+        if is_small_still
+            && super::cell::fullpel_u8(
+                backend,
+                [(first, blocks[0].stride), (second, blocks[1].stride)],
+                origins,
+                w,
+                forward,
+                output,
+                stride,
+            )
+        {
+            return true;
+        }
         let blocks = [blocks[0].with_source(first), blocks[1].with_source(second)];
         super::eight_bit::compound(backend, [&blocks[0], &blocks[1]], forward, output, stride);
         return true;
@@ -915,23 +881,44 @@ fn compound_blocks<T: Sample, O: ReconSample>(
         T::u16_slice(blocks[0].source),
         T::u16_slice(blocks[1].source),
         O::u16_slice_mut(&mut *output),
-    ) && (still || w * h <= 64)
-    {
-        let blocks = [blocks[0].with_source(first), blocks[1].with_source(second)];
-        let blocks = [&blocks[0], &blocks[1]];
-        if still {
-            super::portable::compound_u16(backend, blocks, forward, max, &mut [], output, stride);
+    ) {
+        if is_small_still
+            && super::cell::fullpel_u16(
+                backend,
+                [(first, blocks[0].stride), (second, blocks[1].stride)],
+                origins,
+                w,
+                (forward, max),
+                output,
+                stride,
+            )
+        {
             return true;
         }
-        if super::sixteen_bit::compound(backend, blocks, (forward, max), output, stride) {
-            return true;
+        if still || w * h <= 64 {
+            let blocks = [blocks[0].with_source(first), blocks[1].with_source(second)];
+            let blocks = [&blocks[0], &blocks[1]];
+            if still {
+                super::portable::compound_u16(
+                    backend,
+                    blocks,
+                    forward,
+                    max,
+                    &mut [],
+                    output,
+                    stride,
+                );
+                return true;
+            }
+            if super::sixteen_bit::compound(backend, blocks, (forward, max), output, stride) {
+                return true;
+            }
         }
     }
     two_pass(backend, blocks, (forward, max), output, stride)
 }
 
-/// [`compound_blocks`] through the first predictor staged for the second:
-/// `false` without writing for output samples neither 8- nor 16-bit.
+#[inline(never)]
 pub(super) fn two_pass<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     blocks: [&Block<'_, T>; 2],
@@ -943,7 +930,7 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
     if T::u8_slice(blocks[0].source).is_some()
         && let Some(output) = O::u8_slice_mut(&mut *output)
     {
-        return with_subpel_intermediate(w * h, |pred0| {
+        return with_compound_pred0_narrow(w * h, |pred0| {
             kernels(
                 backend,
                 blocks[0],

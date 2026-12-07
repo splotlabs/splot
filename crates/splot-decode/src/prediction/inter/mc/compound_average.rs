@@ -4,13 +4,12 @@
 use splot_core::span::ByteOffset;
 use splot_recon::{
     CurrentFrameSurface, PlaneId, PlaneRect, ReconSample, UnscaledPut, subpel_compound_block_with,
-    subpel_predict_block_compound_average_unscaled_strided_into_with,
 };
 
 use super::{
-    CWP_EQUAL, CompoundBlend, CompoundMcBlock, TranslationalCompoundPlane, ceil_shift,
-    compound_average_weights_are_uniform, luma_view, mc_planes, predict_compound_average_into,
-    translational_compound_plane, unscaled_put,
+    CWP_EQUAL, CompoundBlend, CompoundMcBlock, ceil_shift, compound_average_weights_are_uniform,
+    luma_view, mc_planes, predict_compound_average_into, translational_compound_plane,
+    unscaled_put,
 };
 use crate::Result;
 
@@ -180,33 +179,17 @@ fn predict_planes<T: ReconSample>(
     }
     for (plane, target, translation) in translations.into_iter().flatten() {
         sink.with_contiguous_rect_mut(plane, target, |output, stride| {
-            predict_unscaled_or_two_call(backend, &translation, cwp_weight, output, stride)
+            predict_compound_average_into(
+                backend,
+                &translation.plane,
+                &translation.params,
+                cwp_weight,
+                None,
+                None,
+                output,
+                stride,
+            )
         })?;
     }
     Ok(true)
-}
-
-pub(super) fn predict_unscaled_or_two_call<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    translation: &TranslationalCompoundPlane<'_, T>,
-    cwp_weight: i16,
-    output: &mut [T],
-    stride: usize,
-) -> splot_recon::Result<()> {
-    let ([view0, view1], [params0, params1]) = (&translation.plane.views, &translation.params);
-    if subpel_predict_block_compound_average_unscaled_strided_into_with(
-        backend, view0, params0, view1, params1, cwp_weight, output, stride,
-    )? {
-        return Ok(());
-    }
-    predict_compound_average_into(
-        backend,
-        &translation.plane,
-        &translation.params,
-        cwp_weight,
-        None,
-        None,
-        output,
-        stride,
-    )
 }

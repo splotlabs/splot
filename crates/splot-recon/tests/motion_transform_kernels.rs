@@ -68,25 +68,14 @@ fn subpel<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
                 ..p
             };
             measure(&format!("{prefix}/{case}"), || {
-                if let Some(bytes) = T::u8_slice_mut(&mut out) {
-                    subpel_predict_block_strided_into_u8_with(
-                        backend,
-                        black_box(&view),
-                        black_box(&params),
-                        black_box(bytes),
-                        size,
-                    )
-                    .unwrap();
-                } else {
-                    subpel_predict_block_strided_into_with(
-                        backend,
-                        black_box(&view),
-                        black_box(&params),
-                        black_box(&mut wide),
-                        size,
-                    )
-                    .unwrap();
-                }
+                subpel_predict_block_strided_into_with(
+                    backend,
+                    black_box(&view),
+                    black_box(&params),
+                    black_box(&mut out),
+                    size,
+                )
+                .unwrap();
             });
         }
         let params1 = SubpelPredictParams {
@@ -112,7 +101,7 @@ fn subpel<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
             }
             measure(&format!("{prefix}/{case}"), || {
                 assert!(
-                    subpel_predict_block_compound_average_unscaled_strided_into_with(
+                    subpel_predict_block_compound_average_fast_validated_strided_into_with(
                         backend,
                         black_box(&view),
                         black_box(first),
@@ -158,7 +147,7 @@ fn subpel<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
             )
             .unwrap();
             measure(&format!("{prefix}/compound-average-i16"), || {
-                subpel_predict_block_compound_average_strided_into_u8_with(
+                subpel_predict_block_compound_average_strided_into_with(
                     backend,
                     black_box(&view),
                     black_box(&p),
@@ -178,31 +167,17 @@ fn subpel<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
         )
         .unwrap();
         measure(&format!("{prefix}/compound-average"), || {
-            if let Some(bytes) = T::u8_slice_mut(&mut out) {
-                subpel_predict_block_compound_average_strided_into_u8_with(
-                    backend,
-                    black_box(&view),
-                    black_box(&p),
-                    black_box(&*pred0),
-                    8,
-                    None,
-                    black_box(bytes),
-                    size,
-                )
-                .unwrap();
-            } else {
-                subpel_predict_block_compound_average_strided_into_with(
-                    backend,
-                    black_box(&view),
-                    black_box(&p),
-                    black_box(&*pred0),
-                    8,
-                    None,
-                    black_box(&mut wide),
-                    size,
-                )
-                .unwrap();
-            }
+            subpel_predict_block_compound_average_strided_into_with(
+                backend,
+                black_box(&view),
+                black_box(&p),
+                black_box(&*pred0),
+                8,
+                None,
+                black_box(&mut out),
+                size,
+            )
+            .unwrap();
         });
     }
     let p = SubpelPredictParams {

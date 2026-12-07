@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The § 7.13.3.19 warp of one interior 8x8 section of an eight-bit plane in
-//! byte lanes.
-//!
-//! Every `Warped_Filters` tap is an `i8`, so one `pmaddubsw` weighs two source
-//! bytes. Pairing taps `(0, 2)`, `(4, 6)`, `(1, 3)` and `(5, 7)` keeps each
-//! pair, and each of the even and odd tap halves, within `±128` (checked
-//! below), so a pair sum and a half sum of `u8` samples are exact in `i16`;
-//! the two halves then add in `i32`. The vertical pass multiplies `i16`
-//! intermediates by taps widened in the high byte of each word, which scales
-//! every sum by 256 exactly.
-//!
-//! NEON has no `pmaddubsw`: it takes `sample - 128` as `i8`, multiplies with
-//! `smull` and adds the same tap pairs and halves with `addp`, then adds back
-//! `128 * 128`, since every `Warped_Filters` row sums to 128.
+//! § 7.13.3.19 8-bit warp of an interior 8x8 section in byte lanes.
 
 use super::{
     ProjectedCenter, Shear, WARP_FILTER_CENTER, WARP_FILTER_TAPS, WARPED_FILTERS, WARPED_TAPS,
@@ -48,46 +35,41 @@ static EVEN_ODD: [[u8; WARP_FILTER_TAPS]; 512] = rows(true);
 #[cfg(target_arch = "x86_64")]
 static NATURAL: [[u8; WARP_FILTER_TAPS]; 512] = rows(false);
 
-/// Every two-tap pair and every four-tap half of the byte-lane pass stays
-/// within `±128`, so `255 * sum` fits `i16`, and so does `±128 * sum`. Every
-/// filter row sums to 128.
+/// Verify every two-tap pair and four-tap half stays in `±128` and every row sums to 128.
 const _: () = {
     let mut row = 0;
     while row < WARPED_TAPS.len() {
         let taps = &WARPED_TAPS[row];
         if row < WARPED_FILTERS.len() {
-            let (mut sum, mut tap) = (0, 0);
-            while tap < WARP_FILTER_TAPS {
-                sum += taps[tap];
-                tap += 1;
-            }
-            assert!(sum == 128);
+            assert!(
+                taps[0] + taps[1] + taps[2] + taps[3] + taps[4] + taps[5] + taps[6] + taps[7]
+                    == 128
+            );
         }
-        let mut group = 0;
-        while group < 6 {
-            let members: [usize; 4] = match group {
-                0 => [0, 2, 8, 8],
-                1 => [4, 6, 8, 8],
-                2 => [1, 3, 8, 8],
-                3 => [5, 7, 8, 8],
-                4 => [0, 2, 4, 6],
-                _ => [1, 3, 5, 7],
-            };
-            let (mut positive, mut negative) = (0, 0);
-            let mut member = 0;
-            while member < 4 {
-                if members[member] < 8 {
-                    let tap = taps[members[member]];
-                    if tap > 0 {
-                        positive += tap;
+        let groups = [
+            [0, 2, 8, 8],
+            [4, 6, 8, 8],
+            [1, 3, 8, 8],
+            [5, 7, 8, 8],
+            [0, 2, 4, 6],
+            [1, 3, 5, 7],
+        ];
+        let mut g = 0;
+        while g < 6 {
+            let (mut pos, mut neg, mut m) = (0, 0, 0);
+            while m < 4 {
+                if groups[g][m] < 8 {
+                    let t = taps[groups[g][m]];
+                    if t > 0 {
+                        pos += t;
                     } else {
-                        negative += tap;
+                        neg += t;
                     }
                 }
-                member += 1;
+                m += 1;
             }
-            assert!(positive <= 128 && negative >= -128);
-            group += 1;
+            assert!(pos <= 128 && neg >= -128);
+            g += 1;
         }
         row += 1;
     }
@@ -106,6 +88,28 @@ impl<'a> Window<'a> {
         (first_col + 14 * stride + 16 <= rows.len()).then_some(Self {
             rows,
             column: first_col,
+            stride,
+        })
+    }
+
+    fn resolve(
+        reference: &PlaneSlice<'a, u8>,
+        origin: Option<(usize, usize)>,
+        projected: &ProjectedCenter,
+        params: &WarpPredictBlockParams,
+    ) -> Option<Self> {
+        if let Some(origin) = origin {
+            return Self::new(reference, origin);
+        }
+        let (col, row) = projected
+            .x4_int
+            .checked_sub(7)
+            .zip(projected.y4_int.checked_sub(7))?;
+        let (backing, stride, origin) =
+            reference.direct_padded_border_window(col, row, 15, 15, 16, params.bounds())?;
+        Some(Self {
+            rows: backing.get(origin..)?,
+            column: 0,
             stride,
         })
     }
@@ -128,22 +132,7 @@ pub(super) fn section<T: ReconSample>(
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = backend.avx2_token() {
         let reference = reference.as_u8()?;
-        if let Some(origin) = origin {
-            let window = Window::new(&reference, origin)?;
-            return Some(avx2::section(token, &window, shear, phases, round1));
-        }
-        if let Some((col, row)) = projected
-            .x4_int
-            .checked_sub(7)
-            .zip(projected.y4_int.checked_sub(7))
-            && let Some((backing, stride, origin)) =
-                reference.direct_padded_border_window(col, row, 15, 15, 16, params.bounds())
-        {
-            let window = Window {
-                rows: backing.get(origin..)?,
-                column: 0,
-                stride,
-            };
+        if let Some(window) = Window::resolve(&reference, origin, projected, params) {
             return Some(avx2::section(token, &window, shear, phases, round1));
         }
         return avx2::clipped(token, &reference, params, projected, shear, phases, round1);
@@ -151,22 +140,7 @@ pub(super) fn section<T: ReconSample>(
     #[cfg(target_arch = "aarch64")]
     if let Some(token) = backend.neon_token() {
         let reference = reference.as_u8()?;
-        let window = match origin {
-            Some(origin) => Window::new(&reference, origin)?,
-            None => {
-                let (col, row) = projected
-                    .x4_int
-                    .checked_sub(7)
-                    .zip(projected.y4_int.checked_sub(7))?;
-                let (backing, stride, origin) =
-                    reference.direct_padded_border_window(col, row, 15, 15, 16, params.bounds())?;
-                Window {
-                    rows: backing.get(origin..)?,
-                    column: 0,
-                    stride,
-                }
-            }
-        };
+        let window = Window::resolve(&reference, origin, projected, params)?;
         return Some(neon::section(token, &window, shear, phases, round1));
     }
     let _ = (backend, reference, shear, phases, origin, params, round1);

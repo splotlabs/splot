@@ -1,32 +1,16 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Eight-bit unscaled § 7.13.3.18 interpolation in byte lanes: the shapes
-//! each kernel takes, in one order for every target.
+//! Eight-bit unscaled § 7.13.3.18 interpolation in byte lanes.
 //!
-//! Every `Subpel_Filters` tap is even, so halved taps fit `i8` and one
-//! multiply weighs a pair of source bytes. Exactness of the halving:
-//! `Round2(2s, 3) == Round2(s, 2)`, `Round2(2s, 11) == Round2(s, 10)` and
-//! `Round2(2s, 7) == Round2(s, 6)`; a zero phase skips its pass, where
-//! `Round2(Round2(x, 3) << 7, 11) == Round2(Round2(x, 3), 4)` and
-//! `Round2(16x, 11) == Round2(x, 7)` keep the two-pass value. Halved sums of
-//! one row lie in `-7140..=23460`, so `i16` lanes are exact.
-//!
-//! Eight-bit compound predictors fit `i16` ([`Sink::PrepNarrow`]): with
-//! the § 7.13.3.16 `InterRound0 = 3` and compound `InterRound1 = 7` and
-//! the § 7.13.3.18 filter rows (taps sum to 128, positive taps at most 184,
-//! negative at least -56), the horizontal pass spans `-1785..=5865` and
-//! the vertical pass `Round2(-656880, 7)..=Round2(1179120, 7)`, that is
-//! `-5132..=9212`; a zero phase stores `sample << 4 <= 4080`. The sum of two
-//! predictors, the equal-weight average, stays in `i16` too.
-//!
-//! The kernels are the [`neon`] ones on AArch64, the [`avx2`] ones on
-//! x86_64 and the portable ones elsewhere; blocks no kernel takes decline
-//! to the portable kernels.
+//! Every `Subpel_Filters` tap is even, so halved taps fit `i8` and one multiply
+//! weighs a pair of source bytes. Eight-bit compound predictors fit `i16`
+//! (`-5132..=9212`, `Sink::PrepNarrow`). Kernels dispatch to `avx2`/`neon` and
+//! fall back to portable staged kernels for uncovered shapes.
 
-use crate::PlaneSlice;
 use super::block::{self, Block, Sink, Taps, Window, is_cell};
 use super::cell::{Cell, Plane, Written};
+use crate::PlaneSlice;
 use crate::format::ReconSample;
 use splot_core::simd::SimdBackend;
 
@@ -35,42 +19,26 @@ pub(super) mod avx2;
 #[cfg(target_arch = "aarch64")]
 pub(super) mod neon;
 
-#[cfg(target_arch = "x86_64")]
 macro_rules! kernel_or {
-    ($backend:expr, $f:ident($($arg:expr),* $(,)?), $fallback:expr) => {
+    ($backend:expr, $f:ident($($arg:expr),* $(,)?), $fallback:expr) => {{
+        #[cfg(target_arch = "x86_64")]
         if let Some(t) = $backend.avx2_token() {
-            if !avx2::$f(t, $($arg),*) {
-                $fallback
+            if avx2::$f(t, $($arg),*) {
+                return;
             }
-        } else {
-            $fallback
         }
-    };
-}
-
-#[cfg(target_arch = "aarch64")]
-macro_rules! kernel_or {
-    ($backend:expr, $f:ident($($arg:expr),* $(,)?), $fallback:expr) => {
+        #[cfg(target_arch = "aarch64")]
         if let Some(t) = $backend.neon_token() {
-            if !neon::$f(t, $($arg),*) {
-                $fallback
+            if neon::$f(t, $($arg),*) {
+                return;
             }
-        } else {
-            $fallback
         }
-    };
-}
-
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-macro_rules! kernel_or {
-    ($backend:expr, $f:ident($($arg:expr),* $(,)?), $fallback:expr) => {
         $fallback
-    };
+    }};
 }
 
-/// Whether the byte-lane kernels cover `block`: strips of 8 columns, the
-/// last overlapping the one before it, or 4 columns in pairs of rows with at
-/// most two horizontal tap pairs.
+/// Whether the byte-lane kernels cover `block`: strips of 8 columns or 4
+/// columns in pairs of rows with at most two horizontal tap pairs.
 #[expect(clippy::inline_always, reason = "measured put hot path")]
 #[inline(always)]
 pub(super) fn fits<T>(block: &Block<'_, T>) -> bool {
@@ -84,9 +52,8 @@ pub(super) fn pairs(taps: Option<&Taps>) -> usize {
     taps.map_or(0, |taps| taps.count)
 }
 
-/// Predicts an eight-bit block in byte lanes and returns `true`, or returns
-/// `false` without writing for a block the kernels do not cover or a sink
-/// wider than eight bits.
+/// Predicts an eight-bit block in byte lanes, returning `false` without writing
+/// for an uncovered shape or wider-than-8-bit sink.
 pub(super) fn predict<T: ReconSample>(
     backend: SimdBackend,
     block: &Block<'_, T>,
@@ -97,22 +64,24 @@ pub(super) fn predict<T: ReconSample>(
         Sink::AverageWide { .. } => false,
         _ => true,
     };
-    match T::u8_slice(block.source) {
-        Some(source) if admitted && fits(block) => {
-            let block = block.with_source(source);
-            kernel_or!(
-                backend,
-                predict(&block, sink),
-                generic::predict(backend, &block, sink)
-            );
-            true
-        }
-        _ => false,
-    }
+    let Some(source) = T::u8_slice(block.source).filter(|_| admitted && fits(block)) else {
+        return false;
+    };
+    let block = block.with_source(source);
+    predict_u8(backend, &block, sink);
+    true
 }
 
-/// Stores the `Clip1` single-reference prediction of `block` into `output`
-/// rows `stride` apart.
+#[inline]
+fn predict_u8(backend: SimdBackend, block: &Block<'_, u8>, sink: &mut Sink<'_>) {
+    kernel_or!(
+        backend,
+        predict(block, sink),
+        super::portable::predict_staged(backend, block, sink)
+    );
+}
+
+/// Stores the `Clip1` single-reference prediction of `block` into `output`.
 #[expect(clippy::inline_always, reason = "measured put hot path")]
 #[inline(always)]
 pub(super) fn put(backend: SimdBackend, block: &Block<'_, u8>, output: &mut [u8], stride: usize) {
@@ -123,16 +92,14 @@ pub(super) fn put(backend: SimdBackend, block: &Block<'_, u8>, output: &mut [u8]
         kernel_or!(
             backend,
             put(block, output, stride),
-            generic::put(backend, block, output, stride)
+            super::portable::predict_staged(backend, block, &mut Sink::Put { output, stride })
         );
         return;
     }
     block::kernels(backend, block, &mut Sink::Put { output, stride }, None);
 }
 
-/// [`put`] of two blocks of one window, the U and V planes of a block, each
-/// into its `(output, stride)`: a filtered pair in one call of the pair
-/// kernel.
+/// [`put`] of two blocks of one window (U and V planes).
 #[inline]
 pub(super) fn put_pair(
     backend: SimdBackend,
@@ -144,7 +111,9 @@ pub(super) fn put_pair(
         kernel_or!(
             backend,
             put_pair(blocks, outputs.each_mut().map(|(o, s)| (&mut **o, *s))),
-            generic::put_pair(backend, blocks, outputs)
+            for (block, (output, stride)) in blocks.into_iter().zip(outputs) {
+                super::portable::predict_staged(backend, block, &mut Sink::Put { output, stride });
+            }
         );
         return;
     }
@@ -153,32 +122,33 @@ pub(super) fn put_pair(
     put(backend, blocks[1], second, second_stride);
 }
 
-/// Stores a zero-phase block (no filter pass): its prediction is its
-/// samples. `false` without writing when its rows leave the storage of
-/// `block` or `output`.
+/// Stores a zero-phase block directly; returns `false` if storage is too short.
 #[inline(never)]
 fn copy(block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
     let (w, h) = (block.w, block.h);
-    let fits = |len: usize, stride: usize| {
+    let fits_len = |len: usize, s: usize| {
         (h - 1)
-            .checked_mul(stride)
+            .checked_mul(s)
             .and_then(|end| end.checked_add(w))
             .is_some_and(|end| end <= len)
     };
     let Some(source) = block.source.get(block.origin..).filter(|source| {
-        stride >= w && fits(source.len(), block.stride) && fits(output.len(), stride)
+        stride >= w && fits_len(source.len(), block.stride) && fits_len(output.len(), stride)
     }) else {
         return false;
     };
     macro_rules! copy_lines {
         ($n:literal) => {
             for row in 0..h {
-                let (from, to) = (row * block.stride, row * stride);
-                if let (Some(source), Some(target)) = (
-                    source.get(from..).and_then(<[u8]>::first_chunk::<$n>),
-                    output.get_mut(to..).and_then(<[u8]>::first_chunk_mut::<$n>),
+                if let (Some(src), Some(dst)) = (
+                    source
+                        .get(row * block.stride..)
+                        .and_then(<[u8]>::first_chunk::<$n>),
+                    output
+                        .get_mut(row * stride..)
+                        .and_then(<[u8]>::first_chunk_mut::<$n>),
                 ) {
-                    *target = *source;
+                    *dst = *src;
                 }
             }
         };
@@ -191,14 +161,14 @@ fn copy(block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
         64 => copy_lines!(64),
         128 => copy_lines!(128),
         _ => {
-            let lines = source
+            for (src, dst) in source
                 .chunks(block.stride)
                 .zip(output.chunks_mut(stride))
-                .take(h);
-            for (source, target) in lines {
-                if let (Some(source), Some(target)) = (source.get(..w), target.get_mut(..w)) {
+                .take(h)
+            {
+                if let (Some(src), Some(dst)) = (src.get(..w), dst.get_mut(..w)) {
                     // splot-copy-ok: a zero-phase prediction is its reference samples
-                    target.copy_from_slice(source);
+                    dst.copy_from_slice(src);
                 }
             }
         }
@@ -206,65 +176,20 @@ fn copy(block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
     true
 }
 
-/// Predicts both blocks of a compound pair of one shape and stores their
-/// COMPOUND_AVERAGE into `output`: a 4x4 or 8x8 register cell, two
-/// full-sample blocks averaged directly, else the first predictor staged
-/// for the second.
-pub(super) fn compound(
-    backend: SimdBackend,
-    blocks: [&Block<'_, u8>; 2],
-    forward: i32,
-    output: &mut [u8],
-    stride: usize,
-) {
-    let mut outputs = [(output, stride)];
-    match path(blocks) {
-        Path::Cell => kernel_or!(
-            backend,
-            compound_cell(
-                [blocks],
-                forward,
-                outputs.each_mut().map(|(o, s)| (&mut **o, *s))
-            ),
-            generic::compound_cell(backend, [blocks], forward, outputs)
-        ),
-        Path::Staged => staged(backend, blocks, forward, outputs[0].0, outputs[0].1),
-        Path::Fullpel => kernel_or!(
-            backend,
-            compound_fullpel(blocks, forward, outputs[0].0, outputs[0].1),
-            generic::compound_fullpel(backend, blocks, forward, outputs[0].0, outputs[0].1)
-        ),
-        Path::Strips => kernel_or!(
-            backend,
-            compound_strips(
-                [blocks],
-                forward,
-                outputs.each_mut().map(|(o, s)| (&mut **o, *s))
-            ),
-            generic::compound_strips(backend, [blocks], forward, outputs)
-        ),
-    }
-}
-
-/// The kernel of a compound pair of one shape.
+#[derive(Clone, Copy)]
 enum Path {
-    /// A 4x4 or 8x8 register cell.
     Cell,
-    /// A block the byte-lane kernels do not cover.
     Staged,
-    /// Two full-sample blocks.
     Fullpel,
-    /// The strip kernels, the first predictor staged for the second.
     Strips,
 }
 
-/// The [`Path`] of the compound pair `blocks`.
 #[expect(clippy::inline_always, reason = "measured compound hot path")]
 #[inline(always)]
 fn path(blocks: [&Block<'_, u8>; 2]) -> Path {
     let (w, h) = (blocks[0].w, blocks[0].h);
-    let cell = |block: &Block<'_, u8>| is_cell(w, h, block.horizontal, block.vertical);
-    let still = |block: &Block<'_, u8>| block.horizontal.is_none() && block.vertical.is_none();
+    let cell = |b: &Block<'_, u8>| is_cell(w, h, b.horizontal, b.vertical);
+    let still = |b: &Block<'_, u8>| b.horizontal.is_none() && b.vertical.is_none();
     if cell(blocks[0]) && cell(blocks[1]) {
         Path::Cell
     } else if !fits(blocks[0]) || !fits(blocks[1]) {
@@ -276,16 +201,19 @@ fn path(blocks: [&Block<'_, u8>; 2]) -> Path {
     }
 }
 
-/// [`compound`] of the U and V pairs of one block, which share their
-/// windows, each into its `(output, stride)`: filtered pairs in one call of
-/// the pair kernel.
-#[inline]
-pub(super) fn compound_pair(
+#[expect(clippy::inline_always, reason = "measured compound hot path")]
+#[inline(always)]
+fn compound_many<const P: usize>(
     backend: SimdBackend,
-    pairs: [[&Block<'_, u8>; 2]; 2],
+    pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
-    mut outputs: [(&mut [u8], usize); 2],
+    mut outputs: [(&mut [u8], usize); P],
 ) {
+    let run_staged = |pairs: [[&Block<'_, u8>; 2]; P], outputs: [(&mut [u8], usize); P]| {
+        for (blocks, (output, stride)) in pairs.into_iter().zip(outputs) {
+            let _ = block::two_pass(backend, blocks, (forward, 255), output, stride);
+        }
+    };
     match path(pairs[0]) {
         Path::Cell => kernel_or!(
             backend,
@@ -294,7 +222,7 @@ pub(super) fn compound_pair(
                 forward,
                 outputs.each_mut().map(|(o, s)| (&mut **o, *s))
             ),
-            generic::compound_cell(backend, pairs, forward, outputs)
+            run_staged(pairs, outputs)
         ),
         Path::Strips => kernel_or!(
             backend,
@@ -303,46 +231,50 @@ pub(super) fn compound_pair(
                 forward,
                 outputs.each_mut().map(|(o, s)| (&mut **o, *s))
             ),
-            generic::compound_strips(backend, pairs, forward, outputs)
+            run_staged(pairs, outputs)
         ),
-        Path::Staged | Path::Fullpel => {
+        Path::Fullpel if P == 1 => {
+            let (output, stride) = (&mut *outputs[0].0, outputs[0].1);
+            kernel_or!(
+                backend,
+                compound_fullpel(pairs[0], forward, output, stride),
+                {
+                    let _ = block::two_pass(backend, pairs[0], (forward, 255), output, stride);
+                }
+            );
+        }
+        Path::Fullpel => {
             for (blocks, (output, stride)) in pairs.into_iter().zip(outputs) {
                 compound(backend, blocks, forward, output, stride);
             }
         }
+        Path::Staged => run_staged(pairs, outputs),
     }
 }
 
-/// [`compound`] through the `i16` first predictor staged for the second.
-#[inline(never)]
-fn staged(
+/// Predicts both blocks of a compound pair and stores their COMPOUND_AVERAGE.
+pub(super) fn compound(
     backend: SimdBackend,
     blocks: [&Block<'_, u8>; 2],
     forward: i32,
     output: &mut [u8],
     stride: usize,
 ) {
-    let w = blocks[0].w;
-    super::with_compound_pred0_narrow(w * blocks[0].h, |pred0| {
-        let sink = &mut Sink::PrepNarrow {
-            output: pred0,
-            stride: w,
-        };
-        block::kernels(backend, blocks[0], sink, None);
-        let sink = &mut Sink::AverageNarrow {
-            pred0,
-            forward,
-            output,
-            stride,
-        };
-        block::kernels(backend, blocks[1], sink, None);
-    });
+    compound_many(backend, [blocks], forward, [(output, stride)]);
 }
 
-/// Stores the COMPOUND_AVERAGE of the 4x4 or 8x8 [`is_cell`] cell of
-/// `windows` within `bounds`, read in place or by clamped rows and columns
-/// of `views`, or returns `false` without writing when the cell kernel
-/// does not cover it.
+/// [`compound`] of the U and V pairs of one block sharing their windows.
+#[inline]
+pub(super) fn compound_pair(
+    backend: SimdBackend,
+    pairs: [[&Block<'_, u8>; 2]; 2],
+    forward: i32,
+    outputs: [(&mut [u8], usize); 2],
+) {
+    compound_many(backend, pairs, forward, outputs);
+}
+
+/// Stores the COMPOUND_AVERAGE of a 4x4 or 8x8 register cell from `views`.
 pub(super) fn compound_windows(
     backend: SimdBackend,
     views: [&PlaneSlice<'_, u8>; 2],
@@ -360,118 +292,26 @@ pub(super) fn compound_windows(
     if let Some(t) = backend.neon_token() {
         return neon::compound_windows(t, views, windows, bounds, forward, output, stride);
     }
-    generic::compound_windows(backend, views, windows, bounds, forward, output, stride)
+    let clip = (forward, u16::from(u8::MAX));
+    block::copied(backend, views, windows, bounds, clip, output, stride)
 }
 
-/// Runs the cells of a program of `size`-square cells that the program
-/// kernel covers into `planes`, and returns their bits.
+/// Runs the cells of a program covered by arch-specific kernels and returns their bits.
 pub(super) fn program(
     backend: SimdBackend,
     planes: &mut [Option<Plane<'_, '_, u8>>; 2],
-    (filter, size): (usize, usize),
+    shape: (usize, usize),
     cells: &[Cell],
     clip: (i32, u16),
 ) -> Written {
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
-        return avx2::program(t, planes, (filter, size), cells, clip);
+        return avx2::program(t, planes, shape, cells, clip);
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(t) = backend.neon_token() {
-        return neon::program(t, planes, (filter, size), cells, clip);
+        return neon::program(t, planes, shape, cells, clip);
     }
-    generic::program(backend, planes, (filter, size), cells, clip)
-}
-
-/// The kernels of this module on targets without [`neon`], and those
-/// [`avx2`] declines to: the portable kernels on a stage, each compound
-/// pair through its staged first predictor.
-#[cfg_attr(
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    allow(
-        dead_code,
-        reason = "the AVX2 and NEON kernels decline to part of these"
-    )
-)]
-mod generic {
-    use crate::PlaneSlice;
-    use super::super::block::{self, Block, Sink, Window};
-    use super::super::cell::{self, Cell, Plane, Written};
-    use splot_core::simd::SimdBackend;
-
-    pub(super) fn predict(backend: SimdBackend, block: &Block<'_, u8>, sink: &mut Sink<'_>) {
-        super::super::portable::predict_staged(backend, block, sink);
-    }
-
-    pub(super) fn put(
-        backend: SimdBackend,
-        block: &Block<'_, u8>,
-        output: &mut [u8],
-        stride: usize,
-    ) {
-        predict(backend, block, &mut Sink::Put { output, stride });
-    }
-
-    pub(super) fn put_pair(
-        backend: SimdBackend,
-        blocks: [&Block<'_, u8>; 2],
-        outputs: [(&mut [u8], usize); 2],
-    ) {
-        for (block, (output, stride)) in blocks.into_iter().zip(outputs) {
-            put(backend, block, output, stride);
-        }
-    }
-
-    pub(super) fn compound_cell<const P: usize>(
-        backend: SimdBackend,
-        pairs: [[&Block<'_, u8>; 2]; P],
-        forward: i32,
-        outputs: [(&mut [u8], usize); P],
-    ) {
-        compound_strips(backend, pairs, forward, outputs);
-    }
-
-    pub(super) fn compound_fullpel(
-        backend: SimdBackend,
-        blocks: [&Block<'_, u8>; 2],
-        forward: i32,
-        output: &mut [u8],
-        stride: usize,
-    ) {
-        super::staged(backend, blocks, forward, output, stride);
-    }
-
-    pub(super) fn compound_strips<const P: usize>(
-        backend: SimdBackend,
-        pairs: [[&Block<'_, u8>; 2]; P],
-        forward: i32,
-        outputs: [(&mut [u8], usize); P],
-    ) {
-        for (blocks, (output, stride)) in pairs.into_iter().zip(outputs) {
-            super::staged(backend, blocks, forward, output, stride);
-        }
-    }
-
-    pub(super) fn compound_windows(
-        backend: SimdBackend,
-        views: [&PlaneSlice<'_, u8>; 2],
-        windows: &[Window; 2],
-        bounds: [[i32; 4]; 2],
-        forward: i32,
-        output: &mut [u8],
-        stride: usize,
-    ) -> bool {
-        let clip = (forward, u16::from(u8::MAX));
-        block::copied(backend, views, windows, bounds, clip, output, stride)
-    }
-
-    pub(super) fn program(
-        backend: SimdBackend,
-        planes: &mut [Option<Plane<'_, '_, u8>>; 2],
-        shape: (usize, usize),
-        cells: &[Cell],
-        clip: (i32, u16),
-    ) -> Written {
-        cell::cell_by_cell(backend, planes, shape, cells, clip, [[0; 4]; 2])
-    }
+    let _ = (backend, planes, shape, cells, clip);
+    [[0; 4]; 2]
 }

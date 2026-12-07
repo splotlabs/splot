@@ -105,7 +105,7 @@ fn compound<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
         let label = format!("subpel/{}/{size}x{size}/{case}", depth.bits());
         let mut run = || {
             assert!(
-                subpel_predict_block_compound_average_unscaled_strided_into_with(
+                subpel_predict_block_compound_average_fast_validated_strided_into_with(
                     backend,
                     black_box(&view),
                     black_box(&first),

@@ -2,16 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 § 7.13.3.18 block inter prediction (sub-pel motion compensation) kernel.
-//!
-//! Implements source-backed separable interpolation with § 7.13.3.16 rounding
-//! and § 4.8 clipping. Callers provide § 7.13.3.17 scaling and clipping bounds.
-//! The § 9 `Subpel_Filters` table is transcribed from the AV2 specification and
-//! must never be regenerated from AVM.
-//! Feature tracking: `RECON-SUBPEL-MC`.
 
 use crate::error::{ReconError, Result};
 use crate::format::{BitDepth, ReconSample};
-use crate::math::round2_i32;
 use crate::views::PlaneSlice;
 use splot_core::simd::SimdBackend;
 
@@ -31,7 +24,6 @@ macro_rules! unroll {
 
 mod block;
 mod cell;
-mod copy;
 mod eight_bit;
 mod fullpel_u8;
 mod portable;
@@ -51,15 +43,7 @@ use block::Sink;
 #[cfg(test)]
 pub(crate) use cell::subpel_compound_cells;
 pub use cell::{CompoundCells, subpel_compound_cells_with};
-pub use copy::blend_compound_average_weighted_sample;
-#[cfg(test)]
-pub(crate) use copy::{blend_compound_average_equal, blend_compound_average_weighted};
-#[cfg(test)]
-pub(crate) use fullpel_u8::subpel_predict_block_strided_into_u8;
-pub use fullpel_u8::{
-    UnscaledPut, subpel_compound_block_with, subpel_predict_block_strided_into_u8_with,
-    subpel_put_block_with,
-};
+pub use fullpel_u8::{UnscaledPut, subpel_compound_block_with, subpel_put_block_with};
 #[cfg(test)]
 pub(crate) use refinemv_window::refinemv_search_windows;
 pub use refinemv_window::{REFINEMV_SEARCH_AREA, refinemv_search_windows_with};
@@ -70,76 +54,26 @@ pub use tip_overlap::{
     BilinearOverlapCarry, bilinear_blend_rows, subpel_predict_12x12_bilinear_overlap_into_with,
 };
 
-/// AV2 § 3 `SCALE_SUBPEL_BITS`: number of fractional bits in the 1/1024-sample
-/// reference coordinates (`startX` / `startY` / `stepX` / `stepY` units).
 const SCALE_SUBPEL_BITS: u32 = 10;
 const MIN_SCALE_STEP: i32 = 1 << (SCALE_SUBPEL_BITS - 4);
 const MAX_SCALE_STEP: i32 = 1 << (SCALE_SUBPEL_BITS + 1);
-
-/// AV2 § 3 `SUBPEL_BITS`: number of fractional bits when choosing a filter tap.
 const SUBPEL_BITS: u32 = 4;
-
-/// AV2 § 3 `SUBPEL_MASK = (1 << SUBPEL_BITS) - 1`: the 16-phase sub-pel mask used
-/// to index the inner `Subpel_Filters[...][phase]` dimension.
 const SUBPEL_MASK: i32 = (1 << SUBPEL_BITS) - 1;
-
-/// AV2 § 7.13.3.16 `InterRound0`: the down-shift after the horizontal filter
-/// pass. Fixed at 3.
 const INTER_ROUND0: u32 = 3;
-
-/// AV2 § 7.13.3.18 `FILTER_BITS`: every `Subpel_Filters` row sums to
-/// `1 << FILTER_BITS`.
-const FILTER_BITS: u32 = 7;
-
-/// AV2 § 7.13.3.16 `InterRound1`: the down-shift after the vertical filter pass
-/// for the non-compound (`isCompound == 0`) prediction this kernel produces.
 const INTER_ROUND1_NON_COMPOUND: u32 = 11;
-
-/// AV2 § 7.13.3.16 `InterRound1`: the down-shift after the vertical filter pass
-/// for compound (`isCompound == 1`) predictors, before § 7.13.3.16 blending.
 const INTER_ROUND1_COMPOUND: u32 = 7;
-
-/// AV2 § 6 `EIGHTTAP` interpolation filter index.
 const EIGHTTAP: u8 = 0;
-/// AV2 § 6 `EIGHTTAP_SMOOTH` interpolation filter index.
 const EIGHTTAP_SMOOTH: u8 = 1;
-/// AV2 § 6 `EIGHTTAP_SHARP` interpolation filter index.
 const EIGHTTAP_SHARP: u8 = 2;
-/// AV2 § 6 `BILINEAR` interpolation filter index. The 2-tap bilinear filter has no
-/// 4-tap small-block substitution (it is already short), so it keeps index 3 for
-/// every block size.
 const BILINEAR: u8 = 3;
-
-/// `Subpel_Filters` index for the 4-tap version of the `EIGHTTAP` filter
-/// (selected for small blocks, AV2 § 7.13.3.18).
 const SMALL_BLOCK_EIGHTTAP: u8 = 4;
-/// `Subpel_Filters` index for the 4-tap version of the `EIGHTTAP_SMOOTH` filter
-/// (selected for small blocks, AV2 § 7.13.3.18).
 const SMALL_BLOCK_EIGHTTAP_SMOOTH: u8 = 5;
-
-/// The number of filter taps in each `Subpel_Filters` row.
 const NUM_TAPS: usize = 8;
-
-/// The number of sub-pel phases (the 16 rows of each filter type).
 const NUM_PHASES: usize = 16;
-
-/// The number of `Subpel_Filters` filter types.
 const NUM_FILTER_TYPES: usize = 6;
-
-/// The block-size threshold (in samples) at or below which the 4-tap small-block
-/// filter substitution applies (AV2 § 7.13.3.18: `w <= 4` / `h <= 4`).
 const SMALL_BLOCK_DIM: u32 = 4;
 
-/// AV2 § 7.13.3.18 `Subpel_Filters[6][16][8]` interpolation-filter coefficients,
-/// transcribed verbatim from
-/// `docs/spec/av2/1.0.0/07-decoding-process.md#s-7-13-3-18`.
-///
-/// Index `[filter][phase][tap]`: `filter` is the § 6 `interp_filter`
-/// (`EIGHTTAP` / `EIGHTTAP_SMOOTH` / `EIGHTTAP_SHARP`, with indices 4 and 5 the
-/// 4-tap small-block versions of `EIGHTTAP` and `EIGHTTAP_SMOOTH`), `phase` is
-/// the 16-way sub-pel position `(p >> 6) & SUBPEL_MASK`, and `tap` is the 8-tap
-/// FIR coefficient. All coefficients are even and each row sums to 128
-/// (`1 << FILTER_BITS`).
+/// AV2 § 7.13.3.18 `Subpel_Filters[6][16][8]` interpolation-filter coefficients.
 pub const SUBPEL_FILTERS: [[[i32; NUM_TAPS]; NUM_PHASES]; NUM_FILTER_TYPES] = [
     [
         [0, 0, 0, 128, 0, 0, 0, 0],
@@ -251,11 +185,7 @@ pub const SUBPEL_FILTERS: [[[i32; NUM_TAPS]; NUM_PHASES]; NUM_FILTER_TYPES] = [
     ],
 ];
 
-/// AV2 § 6 interpolation filter for the inter prediction (`interp_filter`).
-///
-/// Only the three frame-level filter types are exposed; the 4-tap small-block
-/// substitutions (indices 4 and 5) are an internal § 7.13.3.18 step, never a
-/// caller-selectable filter.
+/// AV2 § 6 interpolation filter for inter prediction (`interp_filter`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum InterpolationFilter {
     /// `EIGHTTAP` (`interp_filter == 0`).
@@ -264,14 +194,11 @@ pub enum InterpolationFilter {
     EightTapSmooth,
     /// `EIGHTTAP_SHARP` (`interp_filter == 2`).
     EightTapSharp,
-    /// `BILINEAR` (`interp_filter == 3`). The 2-tap bilinear filter has no 4-tap
-    /// small-block substitution — it keeps index 3 for every block size.
+    /// `BILINEAR` (`interp_filter == 3`).
     Bilinear,
 }
 
 impl InterpolationFilter {
-    /// The base `Subpel_Filters` index for this filter (`EIGHTTAP == 0`,
-    /// `EIGHTTAP_SMOOTH == 1`, `EIGHTTAP_SHARP == 2`, `BILINEAR == 3`).
     const fn base_index(self) -> u8 {
         match self {
             Self::EightTap => EIGHTTAP,
@@ -281,10 +208,6 @@ impl InterpolationFilter {
         }
     }
 
-    /// Applies the AV2 § 7.13.3.18 small-block (`dim <= 4`) substitution: an
-    /// `EIGHTTAP` / `EIGHTTAP_SHARP` filter maps to the 4-tap index 4,
-    /// `EIGHTTAP_SMOOTH` maps to the 4-tap index 5, and `BILINEAR` (already a
-    /// 2-tap filter) keeps index 3.
     const fn pass_index(self, dim: u32) -> u8 {
         if dim <= SMALL_BLOCK_DIM {
             match self {
@@ -298,39 +221,32 @@ impl InterpolationFilter {
     }
 }
 
-/// AV2 § 7.13.3.18 block inter prediction parameters for the single-reference
-/// (non-compound) sub-pel convolution.
+/// AV2 § 7.13.3.18 block inter prediction parameters.
 #[derive(Clone, Copy, Debug)]
 pub struct SubpelPredictParams {
-    /// The § 6 interpolation filter (`interp`).
+    /// Interpolation filter.
     pub interp: InterpolationFilter,
-    /// The block width in samples (`w`), `1..=256`.
+    /// Block width (`1..=256`).
     pub w: usize,
-    /// The block height in samples (`h`), `1..=256`.
+    /// Block height (`1..=256`).
     pub h: usize,
-    /// The § 7.13.3.17 `startX`: the reference block left edge in 1/1024-sample
-    /// units (the `x` input to § 7.13.3.18).
+    /// Horizontal start in 1/1024-sample units.
     pub start_x: i32,
-    /// The § 7.13.3.17 `startY`: the reference block top edge in 1/1024-sample
-    /// units (the `y` input to § 7.13.3.18).
+    /// Vertical start in 1/1024-sample units.
     pub start_y: i32,
-    /// The § 7.13.3.17 `stepX`: the horizontal step in 1/1024-sample units
-    /// (the `xStep` input to § 7.13.3.18).
+    /// Horizontal step in 1/1024-sample units.
     pub step_x: i32,
-    /// The § 7.13.3.17 `stepY`: the vertical step in 1/1024-sample units
-    /// (the `yStep` input to § 7.13.3.18).
+    /// Vertical step in 1/1024-sample units.
     pub step_y: i32,
-    /// The § 7.13.3.18 reference-clipping region left bound (`firstX`).
+    /// Left reference clip bound.
     pub first_x: i32,
-    /// The § 7.13.3.18 reference-clipping region top bound (`firstY`).
+    /// Top reference clip bound.
     pub first_y: i32,
-    /// The § 7.13.3.18 reference-clipping region right bound (`lastX`).
+    /// Right reference clip bound.
     pub last_x: i32,
-    /// The § 7.13.3.18 reference-clipping region bottom bound (`lastY`).
+    /// Bottom reference clip bound.
     pub last_y: i32,
-    /// The active bit depth, used by the final § 4.8 `Clip1`. Reference
-    /// samples above its maximum give unspecified predictions, which can
-    /// also be above the maximum.
+    /// Active bit depth for final `Clip1`.
     pub bit_depth: BitDepth,
 }
 
@@ -348,22 +264,6 @@ pub type CellPlacement = ([i32; 2], [i32; 4]);
 /// The maximum supported block dimension (the AV2 256x256 super-block side).
 const MAX_BLOCK_DIM: usize = 256;
 
-/// Runs the AV2 § 7.13.3.18 separable interpolation-filter convolution for a
-/// single-reference (non-compound) inter block and returns the row-major
-/// `w * h` predicted samples after the final § 4.8 `Clip1` (the value the
-/// § 7.13.3 write stores into `CurrFrame`).
-///
-/// The horizontal pass builds an `intermediateHeight * w` array with
-/// `Round2(s, InterRound0)`; the vertical pass produces the `h * w` output with
-/// `Clip1(Round2(s, InterRound1))`. Filter taps are selected from
-/// [`SUBPEL_FILTERS`] by the § 6 `interp` (with the § 7.13.3.18 small-block
-/// 4-tap substitution applied per pass) and the sub-pel phase
-/// `(p >> 6) & SUBPEL_MASK`. Reference reads are clipped to
-/// `[firstX, lastX] x [firstY, lastY]` (the reference-border extension).
-///
-/// # Errors
-///
-/// Returns the parameter errors of [`subpel_predict_block_into`].
 #[cfg(test)]
 pub(crate) fn subpel_predict_block<T: ReconSample>(
     reference: &PlaneSlice<'_, T>,
@@ -375,21 +275,6 @@ pub(crate) fn subpel_predict_block<T: ReconSample>(
     Ok(output)
 }
 
-/// Writes one AV2 § 7.13.3.18 single-reference prediction into caller-owned
-/// contiguous `u16` storage after the final § 4.8 `Clip1`.
-///
-/// The function writes the first `params.w * params.h` samples and leaves any
-/// trailing storage unchanged.
-///
-/// # Errors
-///
-/// Returns [`ReconError::ZeroDimension`] for a zero dimension,
-/// [`ReconError::InvalidParameter { context: "SubpelBlockDimensionUnsupported" }`] for `w`/`h` above the
-/// 256-sample super-block side, [`ReconError::InvalidParameter { context: "SubpelNegativeStep" }`] for a negative
-/// step, [`ReconError::InvalidBounds { context: "SubpelReferenceBoundsInvalid" }`] for an inverted clipping
-/// range, [`ReconError::ArithmeticOverflow`] if the intermediate height
-/// cannot be derived, and [`ReconError::BufferLengthMismatch`] when `output` is
-/// too short.
 #[cfg(test)]
 pub(crate) fn subpel_predict_block_into<T: ReconSample>(
     reference: &PlaneSlice<'_, T>,
@@ -399,13 +284,10 @@ pub(crate) fn subpel_predict_block_into<T: ReconSample>(
     subpel_predict_block_strided_into(reference, params, output, params.w)
 }
 
-/// Writes one AV2 § 7.13.3.18 single-reference prediction into caller-owned
-/// contiguous `u16` storage after the final § 4.8 `Clip1` using `backend`.
+/// Writes one single-reference prediction into contiguous `u16` storage using `backend`.
 ///
 /// # Errors
-/// Returns [`ReconError::ZeroDimension`], [`ReconError::InvalidParameter { context: "SubpelBlockDimensionUnsupported" }`],
-/// [`ReconError::InvalidParameter { context: "SubpelNegativeStep" }`], [`ReconError::InvalidBounds { context: "SubpelReferenceBoundsInvalid" }`],
-/// [`ReconError::ArithmeticOverflow`], or [`ReconError::BufferLengthMismatch`].
+/// Returns parameter, stride, or buffer-length errors before writing.
 pub fn subpel_predict_block_into_with<T: ReconSample>(
     backend: SimdBackend,
     reference: &PlaneSlice<'_, T>,
@@ -416,10 +298,10 @@ pub fn subpel_predict_block_into_with<T: ReconSample>(
 }
 
 #[cfg(test)]
-pub(crate) fn subpel_predict_block_strided_into<T: ReconSample>(
+pub(crate) fn subpel_predict_block_strided_into<T: ReconSample, O: ReconSample>(
     reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
-    output: &mut [u16],
+    output: &mut [O],
     output_stride: usize,
 ) -> Result<()> {
     subpel_predict_block_strided_into_with(
@@ -431,24 +313,64 @@ pub(crate) fn subpel_predict_block_strided_into<T: ReconSample>(
     )
 }
 
-/// Writes one single-reference prediction into row-strided `u16` storage using `backend`.
+/// Writes one single-reference prediction into row-strided `O` storage using `backend`.
 ///
 /// # Errors
-/// Returns the same errors as [`subpel_predict_block_into_with`] and
-/// [`ReconError::StrideTooSmall`] when `output_stride < params.w`.
-pub fn subpel_predict_block_strided_into_with<T: ReconSample>(
+/// Returns parameter, sample-type, stride, or buffer-length errors before writing.
+#[inline]
+pub fn subpel_predict_block_strided_into_with<T: ReconSample, O: ReconSample>(
     backend: SimdBackend,
     reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
-    output: &mut [u16],
+    output: &mut [O],
     output_stride: usize,
 ) -> Result<()> {
+    let (w, h) = (params.w, params.h);
+    if let (Some(view), Some(out)) = (reference.as_u8(), O::u8_slice_mut(&mut *output))
+        && params.bit_depth == BitDepth::Eight
+        && (params.step_x, params.step_y) == (1 << SCALE_SUBPEL_BITS, 1 << SCALE_SUBPEL_BITS)
+        && (1..=MAX_BLOCK_DIM).contains(&w)
+        && (1..=MAX_BLOCK_DIM).contains(&h)
+        && params.first_x <= params.last_x
+        && params.first_y <= params.last_y
+        && params
+            .start_x
+            .checked_add((w as i32 - 1) << SCALE_SUBPEL_BITS)
+            .is_some()
+        && output_stride >= w
+        && (h - 1)
+            .checked_mul(output_stride)
+            .and_then(|end| end.checked_add(w))
+            .is_some_and(|end| end <= out.len())
+    {
+        let window = block::Window::new(params.interp, w, h, [params.start_x, params.start_y]);
+        if block::with_block(backend, &window, &view, params.bounds(), 0, |block| {
+            eight_bit::put(backend, block, out, output_stride);
+        })
+        .is_some()
+        {
+            return Ok(());
+        }
+    }
+    crate::intra_dc_math::validate_sample_type::<O>(params.bit_depth)?;
     validate_subpel_params(params)?;
     validate_output_len(params, output.len(), output_stride)?;
-    let sink = Sink::PutWide {
-        output,
-        stride: output_stride,
-        max: params.bit_depth.max_sample(),
+    let sink = if let Some(out) = O::u8_slice_mut(&mut *output) {
+        Sink::Put {
+            output: out,
+            stride: output_stride,
+        }
+    } else if let Some(out) = O::u16_slice_mut(output) {
+        Sink::PutWide {
+            output: out,
+            stride: output_stride,
+            max: params.bit_depth.max_sample(),
+        }
+    } else {
+        return Err(ReconError::SampleTypeUnsupportedBitDepth {
+            sample_type: O::TYPE_NAME,
+            bit_depth: params.bit_depth,
+        });
     };
     block::predict(backend, reference, params, sink, None);
     Ok(())
@@ -460,7 +382,18 @@ fn validate_output_len(
     len: usize,
     output_stride: usize,
 ) -> Result<()> {
-    let output_len = subpel_output_len(params, output_stride)?;
+    if output_stride < params.w {
+        return Err(ReconError::StrideTooSmall {
+            stride_samples: output_stride,
+            storage_width: params.w,
+        });
+    }
+    let output_len = (params.h - 1)
+        .checked_mul(output_stride)
+        .and_then(|n| n.checked_add(params.w))
+        .ok_or(ReconError::ArithmeticOverflow {
+            context: "strided subpel output sample count",
+        })?;
     if len < output_len {
         return Err(ReconError::BufferLengthMismatch {
             expected: output_len,
@@ -470,37 +403,6 @@ fn validate_output_len(
     Ok(())
 }
 
-fn subpel_output_len(params: &SubpelPredictParams, output_stride: usize) -> Result<usize> {
-    if output_stride < params.w {
-        return Err(ReconError::StrideTooSmall {
-            stride_samples: output_stride,
-            storage_width: params.w,
-        });
-    }
-    (params.h - 1)
-        .checked_mul(output_stride)
-        .and_then(|len| len.checked_add(params.w))
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "strided subpel output sample count",
-        })
-}
-
-/// Runs the AV2 § 7.13.3.18 separable interpolation-filter convolution for one
-/// reference list of a compound inter block and returns the row-major `w * h`
-/// intermediate `Preds[refList]` values after `Round2(s, InterRound1)` but
-/// before any § 7.13.3.16 compound averaging, masking, or final `Clip1`.
-///
-/// The supported source-backed subset currently consumes this for
-/// COMPOUND_AVERAGE / CWP_EQUAL blocks. Keeping it unclipped is intentional:
-/// § 7.13.3.18 only clips the single-reference write path; compound predictors
-/// are clipped after the § 7.13.3.16 blend.
-///
-/// # Errors
-///
-/// Returns the same errors as [`subpel_predict_block`]:
-/// [`ReconError::ZeroDimension`], [`ReconError::InvalidParameter { context: "SubpelBlockDimensionUnsupported" }`],
-/// [`ReconError::InvalidParameter { context: "SubpelNegativeStep" }`], [`ReconError::InvalidBounds { context: "SubpelReferenceBoundsInvalid" }`],
-/// and [`ReconError::ArithmeticOverflow`].
 #[cfg(test)]
 pub(crate) fn subpel_predict_block_compound_intermediate<T: ReconSample>(
     reference: &PlaneSlice<'_, T>,
@@ -518,21 +420,6 @@ pub(crate) fn subpel_predict_block_compound_intermediate<T: ReconSample>(
     Ok(output)
 }
 
-/// Writes one AV2 § 7.13.3.18 compound intermediate predictor into caller-owned
-/// strided storage.
-///
-/// `output` starts at the prediction's top-left sample. The function writes
-/// `params.w` samples in each of `params.h` rows and leaves row padding and any
-/// trailing storage unchanged. `scratch` optionally provides the horizontal-pass
-/// intermediate storage; when absent or too small the convolution falls back to
-/// its internal storage.
-///
-/// # Errors
-///
-/// Returns the parameter errors of [`subpel_predict_block_into`],
-/// [`ReconError::StrideTooSmall`] when `output_stride < params.w`, and
-/// [`ReconError::BufferLengthMismatch`] when `output` cannot hold the strided
-/// prediction rectangle.
 #[cfg(test)]
 pub(crate) fn subpel_predict_block_compound_intermediate_into<
     T: ReconSample,
@@ -554,14 +441,10 @@ pub(crate) fn subpel_predict_block_compound_intermediate_into<
     )
 }
 
-/// Writes one AV2 § 7.13.3.18 compound intermediate predictor into caller-owned
-/// strided storage using caller-selected `backend`.
+/// Writes one compound intermediate predictor into strided storage using `backend`.
 ///
 /// # Errors
-/// Returns the parameter errors of [`subpel_predict_block_into_with`],
-/// [`ReconError::StrideTooSmall`] when `output_stride < params.w`, and
-/// [`ReconError::BufferLengthMismatch`] when `output` cannot hold the strided
-/// prediction rectangle.
+/// Returns parameter, stride, or buffer-length errors before writing.
 pub fn subpel_predict_block_compound_intermediate_into_with<
     T: ReconSample,
     P: CompoundPredictor,
@@ -666,44 +549,16 @@ fn validate_compound_average<P>(
 }
 
 /// Produces and blends the second compound predictor into caller-owned strided
-/// output using caller-selected `backend`.
+/// `O` output using caller-selected `backend`.
 ///
 /// # Errors
-/// Returns the parameter errors of [`subpel_predict_block_into_with`],
-/// [`ReconError::BufferLengthMismatch`] when `pred0` or `output` cannot hold the
-/// block, and [`ReconError::StrideTooSmall`] when `output_stride < params.w`.
+/// Returns parameter, sample-type, stride, or buffer-length errors before writing.
+#[inline]
 #[expect(clippy::too_many_arguments)]
-pub fn subpel_predict_block_compound_average_strided_into_with<T: ReconSample>(
-    backend: SimdBackend,
-    reference: &PlaneSlice<'_, T>,
-    params: &SubpelPredictParams,
-    pred0: &[i32],
-    cwp_weight: i16,
-    scratch: Option<&mut [i16]>,
-    output: &mut [u16],
-    output_stride: usize,
-) -> Result<()> {
-    validate_compound_average(params, pred0, output.len(), output_stride)?;
-    let sink = Sink::AverageWide {
-        pred0,
-        forward: i32::from(cwp_weight),
-        output,
-        stride: output_stride,
-        max: params.bit_depth.max_sample(),
-    };
-    block::predict(backend, reference, params, sink, scratch);
-    Ok(())
-}
-
-/// Eight-bit-output variant of [`subpel_predict_block_compound_average_strided_into_with`]
-/// using caller-selected `backend`.
-///
-/// # Errors
-/// Returns the same validation and output-layout errors as the `u16` variant.
-#[expect(clippy::too_many_arguments)]
-pub fn subpel_predict_block_compound_average_strided_into_u8_with<
+pub fn subpel_predict_block_compound_average_strided_into_with<
     T: ReconSample,
     P: CompoundPredictor,
+    O: ReconSample,
 >(
     backend: SimdBackend,
     reference: &PlaneSlice<'_, T>,
@@ -711,66 +566,52 @@ pub fn subpel_predict_block_compound_average_strided_into_u8_with<
     pred0: &[P],
     cwp_weight: i16,
     scratch: Option<&mut [i16]>,
-    output: &mut [u8],
+    output: &mut [O],
     output_stride: usize,
 ) -> Result<()> {
-    crate::intra_dc_math::validate_sample_type::<u8>(params.bit_depth)?;
+    crate::intra_dc_math::validate_sample_type::<O>(params.bit_depth)?;
     validate_compound_average(params, pred0, output.len(), output_stride)?;
     let forward = i32::from(cwp_weight);
-    let sink = match P::slice(pred0) {
-        Ok(pred0) => Sink::Average {
-            pred0,
-            forward,
-            output,
-            stride: output_stride,
-        },
-        Err(pred0) => {
-            narrow_admitted(reference, params)?;
-            Sink::AverageNarrow {
+    let sink = if let Some(output) = O::u8_slice_mut(&mut *output) {
+        match P::slice(pred0) {
+            Ok(pred0) => Sink::Average {
                 pred0,
                 forward,
                 output,
                 stride: output_stride,
+            },
+            Err(pred0) => {
+                narrow_admitted(reference, params)?;
+                Sink::AverageNarrow {
+                    pred0,
+                    forward,
+                    output,
+                    stride: output_stride,
+                }
             }
         }
+    } else if let Some(output) = O::u16_slice_mut(output) {
+        let Ok(pred0) = P::slice(pred0) else {
+            return Err(ReconError::SampleTypeUnsupportedBitDepth {
+                sample_type: "i16",
+                bit_depth: params.bit_depth,
+            });
+        };
+        Sink::AverageWide {
+            pred0,
+            forward,
+            output,
+            stride: output_stride,
+            max: params.bit_depth.max_sample(),
+        }
+    } else {
+        return Err(ReconError::SampleTypeUnsupportedBitDepth {
+            sample_type: O::TYPE_NAME,
+            bit_depth: params.bit_depth,
+        });
     };
     block::predict(backend, reference, params, sink, scratch);
     Ok(())
-}
-
-/// Validating entry to the compound-average fast dispatch for unscaled blocks
-/// using caller-selected `backend`.
-///
-/// # Errors
-/// Returns the parameter errors of [`subpel_predict_block_into_with`], a sample-type
-/// error when `O` cannot hold the bit depth, and the output-layout errors of
-/// [`subpel_predict_block_compound_average_strided_into_with`].
-#[expect(clippy::too_many_arguments)]
-pub fn subpel_predict_block_compound_average_unscaled_strided_into_with<
-    T: ReconSample,
-    O: ReconSample,
->(
-    backend: SimdBackend,
-    reference0: &PlaneSlice<'_, T>,
-    params0: &SubpelPredictParams,
-    reference1: &PlaneSlice<'_, T>,
-    params1: &SubpelPredictParams,
-    cwp_weight: i16,
-    output: &mut [O],
-    output_stride: usize,
-) -> Result<bool> {
-    validate_subpel_params(params0)?;
-    validate_subpel_params(params1)?;
-    subpel_predict_block_compound_average_fast_validated_strided_into_with(
-        backend,
-        reference0,
-        params0,
-        reference1,
-        params1,
-        cwp_weight,
-        output,
-        output_stride,
-    )
 }
 
 #[cfg(test)]
@@ -800,13 +641,10 @@ pub(crate) fn subpel_predict_block_compound_average_fast_validated_strided_into<
     )
 }
 
-/// Fast compound dispatch for unscaled blocks of one shape using caller-selected `backend`.
+/// Fast compound dispatch for unscaled blocks using `backend`.
 ///
 /// # Errors
-/// Returns [`ReconError::SampleTypeUnsupportedBitDepth`] when `O` cannot hold
-/// the bit depth, and [`ReconError::StrideTooSmall`] or
-/// [`ReconError::BufferLengthMismatch`] when the output rectangle does not fit
-/// the supplied storage.
+/// Returns sample-type, stride, or buffer-length errors before writing.
 #[doc(hidden)]
 #[inline]
 #[expect(clippy::too_many_arguments)]
@@ -828,44 +666,21 @@ pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
         return Ok(false);
     }
     validate_output_len(params0, output.len(), output_stride)?;
-    Ok(compound_average(
+    let windows =
+        [params0, params1].map(|p| block::Window::new(p.interp, p.w, p.h, [p.start_x, p.start_y]));
+    let bounds = [params0.bounds(), params1.bounds()];
+    let clip = (i32::from(cwp_weight), params0.bit_depth.max_sample());
+    Ok(compound_windows(
         backend,
         [reference0, reference1],
-        [params0, params1],
-        cwp_weight,
-        output,
-        output_stride,
-    ))
-}
-
-/// The COMPOUND_AVERAGE of an admitted pair into `output`; `false`, having
-/// written nothing, when the references are neither 8- nor 16-bit storage of
-/// one depth or `O` is neither 8- nor 16-bit storage.
-#[expect(clippy::inline_always, reason = "measured compound hot path")]
-#[inline(always)]
-fn compound_average<T: ReconSample, O: ReconSample>(
-    backend: SimdBackend,
-    references: [&PlaneSlice<'_, T>; 2],
-    params: [&SubpelPredictParams; 2],
-    cwp_weight: i16,
-    output: &mut [O],
-    output_stride: usize,
-) -> bool {
-    let windows = params.map(|p| block::Window::new(p.interp, p.w, p.h, [p.start_x, p.start_y]));
-    let bounds = params.map(SubpelPredictParams::bounds);
-    let clip = (i32::from(cwp_weight), params[0].bit_depth.max_sample());
-    compound_windows(
-        backend,
-        references,
         windows,
         bounds,
         clip,
         output,
         output_stride,
-    )
+    ))
 }
 
-/// [`compound_average`] of two windows of one shape within `bounds`.
 #[expect(clippy::inline_always, reason = "measured compound hot path")]
 #[inline(always)]
 fn compound_windows<T: ReconSample, O: ReconSample>(
@@ -878,7 +693,7 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
     output_stride: usize,
 ) -> bool {
     if let [Some(first), Some(second)] = references.map(PlaneSlice::as_u8) {
-        return block::compound(
+        block::compound(
             backend,
             [&first, &second],
             windows,
@@ -886,10 +701,9 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
             clip,
             output,
             output_stride,
-        );
-    }
-    if let [Some(first), Some(second)] = references.map(PlaneSlice::as_u16) {
-        return block::compound(
+        )
+    } else if let [Some(first), Some(second)] = references.map(PlaneSlice::as_u16) {
+        block::compound(
             backend,
             [&first, &second],
             windows,
@@ -897,9 +711,10 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
             clip,
             output,
             output_stride,
-        );
+        )
+    } else {
+        false
     }
-    false
 }
 
 std::thread_local! {
@@ -1017,13 +832,7 @@ fn fast_admitted(params0: &SubpelPredictParams, params1: &SubpelPredictParams) -
         && unscaled(params1)
 }
 
-/// Clamps the § 7.13.3.18 clipping bounds into the plane's readable area.
-///
-/// `Clip3(firstX, lastX, x)` followed by the plane clamp equals one clamp to
-/// the bounded range, so the prediction does not change, and the kernels can
-/// convert the clipped coordinates to indices directly. A view has at least
-/// one column and one readable row, so `max` then `min` is that clamp
-/// without the panic path of `i32::clamp`.
+/// Clamps § 7.13.3.18 clipping bounds into the plane's readable area.
 #[expect(clippy::inline_always, reason = "measured subpel hot path")]
 #[inline(always)]
 fn plane_bounded<T: ReconSample>(
@@ -1068,14 +877,13 @@ fn validate_subpel_params(params: &SubpelPredictParams) -> Result<usize> {
         ..
     } = *params;
 
-    if w == 0 {
+    if w == 0 || h == 0 {
         return Err(ReconError::ZeroDimension {
-            field: "subpel block width",
-        });
-    }
-    if h == 0 {
-        return Err(ReconError::ZeroDimension {
-            field: "subpel block height",
+            field: if w == 0 {
+                "subpel block width"
+            } else {
+                "subpel block height"
+            },
         });
     }
     if w > MAX_BLOCK_DIM || h > MAX_BLOCK_DIM {
@@ -1100,16 +908,15 @@ fn validate_subpel_params(params: &SubpelPredictParams) -> Result<usize> {
             context: "subpel reference clip bounds",
         });
     }
-
-    let intermediate_height =
-        (((h as i32 - 1) * step_y + (1 << SCALE_SUBPEL_BITS) - 1) >> SCALE_SUBPEL_BITS) + 8;
     start_x
         .checked_add((w as i32 - 1) * step_x)
         .ok_or(ReconError::ArithmeticOverflow {
             context: "subpel horizontal coordinate",
         })?;
-
-    Ok(intermediate_height as usize)
+    Ok(
+        ((((h as i32 - 1) * step_y + (1 << SCALE_SUBPEL_BITS) - 1) >> SCALE_SUBPEL_BITS) + 8)
+            as usize,
+    )
 }
 
 fn scaled_position(start: i32, step: i32, index: usize) -> i32 {

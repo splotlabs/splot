@@ -104,47 +104,23 @@ pub(super) trait Out {
     -> Option<(Self::Rows<'_>, Self::Row<'_>)>;
 }
 
-/// The `Clip1` single-reference prediction into `T` storage.
-pub(super) struct Put<'a, T> {
+/// Strided output storage for `Put` (`PUT = true`) or `Prep` (`PUT = false`).
+pub(super) struct Strided<'a, T, const PUT: bool> {
     pub(super) output: &'a mut [T],
     pub(super) stride: usize,
 }
 
-impl<T> Out for Put<'_, T> {
-    const PUT: bool = true;
+pub(super) type Put<'a, T> = Strided<'a, T, true>;
+pub(super) type Prep<'a, P> = Strided<'a, P, false>;
+
+impl<T, const PUT: bool> Out for Strided<'_, T, PUT> {
+    const PUT: bool = PUT;
     type Row<'r>
         = &'r mut [T]
     where
         Self: 'r;
     type Rows<'r>
         = ChunksExactMut<'r, T>
-    where
-        Self: 'r;
-    #[inline(always)]
-    fn rows(
-        &mut self,
-        col: usize,
-        len: usize,
-        n: usize,
-    ) -> Option<(Self::Rows<'_>, Self::Row<'_>)> {
-        rows_mut(self.output, col, self.stride, len, n)
-    }
-}
-
-/// The compound predictor into `P` storage.
-pub(super) struct Prep<'a, P> {
-    pub(super) output: &'a mut [P],
-    pub(super) stride: usize,
-}
-
-impl<P> Out for Prep<'_, P> {
-    const PUT: bool = false;
-    type Row<'r>
-        = &'r mut [P]
-    where
-        Self: 'r;
-    type Rows<'r>
-        = ChunksExactMut<'r, P>
     where
         Self: 'r;
     #[inline(always)]

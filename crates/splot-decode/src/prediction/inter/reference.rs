@@ -5,22 +5,8 @@
 //!
 //! Feature tracking: `INFRA-DECODE-FRAME-PIPELINING`.
 //!
-//! Prediction reads a reference frame through [`ReferenceSamples`], which
-//! resolves to one of two storages holding the same bytes: the settled
-//! [`DecodedFrame`] a reference slot publishes, or the filtered workspace a
-//! still-pipelined frame is publishing stripe by stripe.
-//! [`splot_recon::CurrentFrameWorkspace::freeze`] moves that workspace's plane
-//! storage into the frozen planes unchanged, so a row a stripe has already
-//! published reads identically through either storage.
-//!
-//! A partially published frame keeps its true geometry: every clamp and step in
-//! § 7.13.3.18 uses the whole frame's dimensions, so a banded read produces the
-//! same samples as the settled read. What the band adds is a fail-closed
-//! admission check. Reads clamp their row to the plane's last row
-//! (`splot-recon` `subpel_mc`), so a view shortened to the published prefix
-//! would silently substitute the wrong row instead of failing; the published
-//! row count is therefore carried beside the true geometry and checked once per
-//! block plane, against the last row that block's prediction can reach.
+//! [`ReferenceSamples`] reads either a settled [`DecodedFrame`] or a still-filtering
+//! frame's published prefix, fail-closed against the last reachable row.
 
 use splot_core::span::ByteOffset;
 use splot_recon::{
@@ -33,25 +19,11 @@ use super::{SPEC_MC, unsupported_at};
 use crate::Result;
 use crate::pipeline::frame_progress::{PublishedFrame, PublishedStorage};
 
-/// Row bound for a reader that cannot bound its reference rows before the
-/// prediction geometry exists: the whole plane must be final.
 pub(crate) const ALL_ROWS: i32 = i32::MAX;
-
-/// Fractional bits carried by a § 7.13.3.18 scaled reference position.
 const SCALE_SUBPEL_BITS: u32 = 10;
-
-/// Fractional bits carried by a § 7.13.3.23 affine warp model.
 const WARPEDMODEL_PREC_BITS: u32 = 16;
-
-/// Rows the § 7.13.3.18 vertical filter reaches past the last predicted row.
 const SUBPEL_TAP_REACH: i64 = 4;
-
-/// Rows a warp kernel reaches past the row its projected sampling point lands
-/// on; see [`warp_last_row`] for the derivation.
 const WARP_ROW_REACH: i64 = 7;
-
-/// Current-frame rows a compound prediction reaches past its parsed motion
-/// vector; see [`compound_last_row`] for the derivation.
 const COMPOUND_REFINE_REACH: i32 = 8;
 
 /// How far down each plane of a partially published frame its samples are final.
@@ -249,20 +221,12 @@ fn ensure_published(
     Err(unpublished_rows(offset))
 }
 
-/// The last reference row § 7.13.3.18 subpel prediction reads for `params`.
-///
-/// The vertical filter reaches [`SUBPEL_TAP_REACH`] rows past the row the last
-/// predicted row starts at, and every read is clamped to `params.last_y`, which
-/// already carries the § 7.13.3.22 refine-MV window when one applies.
+/// Last reference row § 7.13.3.18 subpel prediction reads for `params`.
 pub(crate) fn subpel_last_reference_row(params: &SubpelPredictParams) -> i32 {
     subpel_last_row(params.start_y, params.step_y, params.h, params.last_y)
 }
 
-/// The last reference row a § 7.13.3.18 subpel read reaches, from the vertical
-/// scaling alone.
-///
-/// A caller that bounds a read before the prediction parameters exist derives
-/// the same row from the same § 7.13.3.18 scaling the read will use.
+/// Last reference row a § 7.13.3.18 subpel read reaches from vertical scaling alone.
 pub(crate) fn subpel_last_row(start_y: i32, step_y: i32, height: usize, last_y: i32) -> i32 {
     let span = i64::from(step_y) * (height.saturating_sub(1) as i64);
     let last = (i64::from(start_y).saturating_add(span) >> SCALE_SUBPEL_BITS)
@@ -270,50 +234,14 @@ pub(crate) fn subpel_last_row(start_y: i32, step_y: i32, height: usize, last_y: 
     last.min(i64::from(last_y)).max(0) as i32
 }
 
-/// The last reference row a § 7.13.3.16 compound plane prediction reads, over
-/// every subblock the § 7.13.3.6 refine-MV and § 7.13.3.9 optical-flow passes
-/// may split the block into.
-///
-/// Refine-MV clamps every refined read to the reference area of its unrefined
-/// candidate, so refinement alone reaches no further than the parsed vector
-/// does. Unrefined optical flow is not clamped that way and reaches further in
-/// two ways: its initial bilinear prediction rounds the block height up to the
-/// optical-flow unit size (at most four extra rows, since both are multiples of
-/// four), and each unit's refined vector moves by at most `MV_DELTA_LIMIT` —
-/// one luma sample — in `splot-recon`'s `optflow.rs`.
-/// [`COMPOUND_REFINE_REACH`] covers both, scaled into reference rows because a
-/// § 7.13.3.18 scaled reference walks `step_y` per predicted row.
-///
-/// § 7.13.3.2 TIP callers predict a whole unit batch through one rect whose
-/// motion vectors vary per unit, so this bound does not cover them; a row
-/// holding a TIP block waits for its references to settle instead, which
-/// switches the admission check off.
+/// Last reference row a § 7.13.3.16 compound plane prediction reads (including refine-MV/optflow reach).
 pub(crate) fn compound_last_row(start_y: i32, step_y: i32, height: usize, last_y: i32) -> i32 {
     let reach = ((i64::from(COMPOUND_REFINE_REACH) * i64::from(step_y)) >> SCALE_SUBPEL_BITS) + 1;
     (i64::from(subpel_last_row(start_y, step_y, height, last_y)).saturating_add(reach))
         .clamp(0, i64::from(last_y).max(0)) as i32
 }
 
-/// The last reference row a § 7.13.3.19 block-warp or § 7.13.3.20 extended-warp
-/// plane prediction reads, over every section and unit the block splits into.
-///
-/// Both kernels project a sampling point through the § 7.13.3.23 model and read
-/// a fixed window around the projected row: the block warp reads
-/// `y4Int - 7 ..= y4Int + 7` (`splot-recon` `warp_prediction.rs`
-/// `build_intermediate`), and the extended warp reads `iy4 - 4 ..= iy4 + 4`
-/// (`ext_warp_predict_unit`), both clamped into the caller's reference
-/// rectangle. Every sampling point either kernel projects — a section centre at
-/// `blockX + 4` or a unit centre at `blockX + 4 j4 + 2` — lies inside the
-/// block's plane rectangle, and the model is affine, so projecting the four
-/// corners of that rectangle and taking the largest row dominates all of them.
-/// [`WARP_ROW_REACH`] then covers the wider of the two read windows.
-///
-/// `warp_params[1]`, `[4]` and `[5]` are the vertical row of the model, applied
-/// to luma-resolution source coordinates; the projection is shifted back into
-/// plane rows exactly as both kernels shift it.
-///
-/// A scaled reference is out of scope: § 7.13.3.20 then resamples through the
-/// § 7.13.3.18 scaling instead, and the caller bounds it another way.
+/// Last reference row an unscaled § 7.13.3.19/20 warped plane prediction reads.
 pub(crate) fn warp_last_row(
     warp_params: [i32; 6],
     (plane_x, plane_y, block_w, block_h): (usize, usize, usize, usize),
@@ -387,30 +315,31 @@ impl<'a, T: ReconSample> HeldFrameSamples<'a, T> {
     }
 }
 
+fn ref_err(code: &'static str, offset: ByteOffset, msg: &'static str) -> crate::error::DecodeError {
+    unsupported_at(code, offset, msg, SPEC_MC)
+}
+
 fn missing_plane(offset: ByteOffset) -> crate::error::DecodeError {
-    unsupported_at(
+    ref_err(
         "inter_reference_missing_plane",
         offset,
         "minimal inter motion compensation requires the reference frame to carry every plane",
-        SPEC_MC,
     )
 }
 
 fn plane_geometry(offset: ByteOffset) -> crate::error::DecodeError {
-    unsupported_at(
+    ref_err(
         "inter_reference_plane_geometry",
         offset,
         "minimal inter motion compensation requires a reference plane whose storage covers its visible rectangle",
-        SPEC_MC,
     )
 }
 
 fn unpublished_rows(offset: ByteOffset) -> crate::error::DecodeError {
-    unsupported_at(
+    ref_err(
         "inter_reference_rows_unpublished",
         offset,
         "inter motion compensation requires every reference row it reads to have been published by the reference frame's filter phase",
-        SPEC_MC,
     )
 }
 

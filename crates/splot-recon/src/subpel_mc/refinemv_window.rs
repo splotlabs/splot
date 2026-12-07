@@ -11,34 +11,6 @@ use super::*;
 /// The samples of the largest search window, `(16 + 8) x (16 + 8)`.
 pub const REFINEMV_SEARCH_AREA: usize = 24 * 24;
 
-
-/// Builds the bilinear § 7.13.3.6 search windows of one refine-MV unit of
-/// both references and runs the SAD search on them.
-///
-/// `params[i]` is the `(unit_w + 8) x (unit_h + 8)` window of reference `i`
-/// (`unit_w` and `unit_h` each 8 or 16) at its § 7.13.3.17 start with the
-/// § 7.13.3.5 clip bounds of the unit; `windows[i]` receives it at stride
-/// `unit_w + 8` (the § 7.13.3.18 prediction with the `isCompound = 0`
-/// rounding of § 7.13.3.16, every tap clipped to the bounds on its axis).
-/// Returns the search offset `(dx, dy)`: the centre when `allow_center` and
-/// its biased SAD is below the threshold, else the strictly best of the 24
-/// `Refinemv_Neighbors`, each SAD over every other row of the area two
-/// samples in, shifted down by `BitDepth - 8`. Both windows are written but
-/// for their last row, which neither the SAD (rows up to `h - 2`) nor the
-/// optical flow of the unit at `(4 + dx, 4 + dy)` (rows up to `h - 3`)
-/// reads; when the centre of `u16` windows ends the search only their
-/// `(w - 4) x (h - 4)` centre at `(2, 2)` is written: all that the SAD and
-/// the optical flow of a `(0, 0)` result read. An unclamped byte window
-/// takes the tuned fixed-pattern kernel and every other window the planned
-/// kernel, a specialisation chosen by the window's bounds, both tested
-/// against the same § 7.13.3.18 oracle; the centre of `u16` windows takes
-/// the general § 7.13.3.18 prediction, which no bound clamps there.
-///
-/// Returns `None`, with the windows unspecified, when the caller's contract
-/// does not hold: a scaled or non-bilinear window, another window size,
-/// inverted or negative bounds, byte bounds wider than the window's inner
-/// columns, `P = u8` with a `u16` view or a bit depth above 8, or a read
-/// outside the view's published rows, width or storage.
 #[cfg(test)]
 #[must_use]
 pub(crate) fn refinemv_search_windows<T: ReconSample, P: ReconSample>(
@@ -89,7 +61,7 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: ReconSample>(
         {
             predict_centre(backend, view, params, size, window)?;
         }
-        let words = [&first[..], &second[..]].map(|window| P::u16_slice(window).unwrap_or_default());
+        let words = [&first[..], &second[..]].map(|w| P::u16_slice(w).unwrap_or_default());
         if centre_ends_search(backend, words, geometry, shift)? {
             return Some((0, 0));
         }
@@ -108,18 +80,12 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: ReconSample>(
         }
         predict_window(backend, view, &plan(view, params, lanes)?, size, window);
     }
-    if let (Some(first), Some(second)) = (P::u8_slice(&first[..]), P::u8_slice(&second[..])) {
-        return Some(search_bytes(
-            backend,
-            [first, second],
-            geometry,
-            allow_center,
-        ));
+    if let (Some(a), Some(b)) = (P::u8_slice(&first[..]), P::u8_slice(&second[..])) {
+        return Some(search_bytes(backend, [a, b], geometry, allow_center));
     }
-    let (first, second) = (P::u16_slice(&first[..])?, P::u16_slice(&second[..])?);
     Some(search_words(
         backend,
-        [first, second],
+        [P::u16_slice(&first[..])?, P::u16_slice(&second[..])?],
         geometry,
         allow_center,
         shift,
@@ -156,31 +122,16 @@ fn centre_ends_search(
     geometry: [usize; 2],
     shift: u32,
 ) -> Option<bool> {
-    let sad = splot_core::with_simd!(backend, simd => centre_sad_generic(simd, windows, geometry))?
-        >> shift;
-    Some(sad - (sad >> 3) < (2 * (geometry[0] - 4) * geometry[1]) as u32)
-}
-
-#[expect(
-    clippy::inline_always,
-    reason = "keep the centre SAD in the caller's SIMD scope"
-)]
-#[inline(always)]
-pub(super) fn centre_sad_generic<S: fearless_simd::Simd>(
-    simd: S,
-    windows: [&[u16]; 2],
-    geometry: [usize; 2],
-) -> Option<u32> {
-    match geometry {
+    let sad = splot_core::with_simd!(backend, simd => match geometry {
         [16, 12] => generic::centre_sad::<_, 16, 12, 256>(simd, windows),
         [16, _] => generic::centre_sad::<_, 16, 20, 384>(simd, windows),
         [_, 12] => generic::centre_sad::<_, 24, 12, 384>(simd, windows),
         _ => generic::centre_sad::<_, 24, 20, 576>(simd, windows),
-    }
+    })? >> shift;
+    Some(sad - (sad >> 3) < (2 * (geometry[0] - 4) * geometry[1]) as u32)
 }
 
-/// The SAD search of two word windows of `[stride, sad_h]`, each SAD
-/// shifted down by `shift`.
+/// The SAD search of two word windows of `[stride, sad_h]`, shifted down by `shift`.
 pub(super) fn search_words(
     backend: SimdBackend,
     windows: [&[u16]; 2],
@@ -188,53 +139,12 @@ pub(super) fn search_words(
     allow_center: bool,
     shift: u32,
 ) -> (i32, i32) {
-    splot_core::with_simd!(
-        backend,
-        simd => search_words_generic(simd, windows, geometry, allow_center, shift)
-    )
-}
-
-pub(super) fn search_words_generic<S: fearless_simd::Simd>(
-    simd: S,
-    windows: [&[u16]; 2],
-    geometry: [usize; 2],
-    allow_center: bool,
-    shift: u32,
-) -> (i32, i32) {
-    match geometry {
-        [16, 12] => {
-            search_window::generic::search_u16::<_, 16, 12, 256>(simd, windows, allow_center, shift)
-        }
-        [16, _] => {
-            search_window::generic::search_u16::<_, 16, 20, 384>(simd, windows, allow_center, shift)
-        }
-        [_, 12] => {
-            search_window::generic::search_u16::<_, 24, 12, 384>(simd, windows, allow_center, shift)
-        }
-        _ => {
-            search_window::generic::search_u16::<_, 24, 20, 576>(simd, windows, allow_center, shift)
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn search_bytes_avx2(
-    t: fearless_simd::Avx2,
-    windows: [&[u8]; 2],
-    geometry: [usize; 2],
-    allow_center: bool,
-) -> (i32, i32) {
-    search_window::avx2::search(t, windows, geometry, allow_center)
-}
-
-#[cfg(target_arch = "aarch64")]
-fn search_bytes_neon(
-    t: fearless_simd::Neon,
-    windows: [&[u8]; 2],
-    geometry: [usize; 2],
-    allow_center: bool,
-) -> (i32, i32) {
-    search_window::neon::search(t, windows, geometry, allow_center)
+    splot_core::with_simd!(backend, simd => match geometry {
+        [16, 12] => search_window::generic::search_u16::<_, 16, 12, 256>(simd, windows, allow_center, shift),
+        [16, _] => search_window::generic::search_u16::<_, 16, 20, 384>(simd, windows, allow_center, shift),
+        [_, 12] => search_window::generic::search_u16::<_, 24, 12, 384>(simd, windows, allow_center, shift),
+        _ => search_window::generic::search_u16::<_, 24, 20, 576>(simd, windows, allow_center, shift),
+    })
 }
 
 /// The SAD search of two byte windows of `[stride, sad_h]`.
@@ -246,11 +156,11 @@ pub(super) fn search_bytes(
 ) -> (i32, i32) {
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
-        return search_bytes_avx2(t, windows, geometry, allow_center);
+        return search_window::avx2::search(t, windows, geometry, allow_center);
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(t) = backend.neon_token() {
-        return search_bytes_neon(t, windows, geometry, allow_center);
+        return search_window::neon::search(t, windows, geometry, allow_center);
     }
     splot_core::with_simd!(
         backend,
@@ -317,10 +227,7 @@ pub(super) fn lanes_at<T, const N: usize>(source: &[T], at: u32) -> Option<&[T; 
 /// bilinear and unscaled, bounds in order, and every read inside the
 /// view's width, published rows and `u32`-indexed storage.
 #[inline]
-fn checked<T: ReconSample>(
-    view: &PlaneSlice<'_, T>,
-    params: &SubpelPredictParams,
-) -> Option<()> {
+fn checked<T: ReconSample>(view: &PlaneSlice<'_, T>, params: &SubpelPredictParams) -> Option<()> {
     let unscaled = 1 << SCALE_SUBPEL_BITS;
     let [x0, y0] = [params.start_x, params.start_y].map(|start| start >> SCALE_SUBPEL_BITS);
     let [first_x, first_y, last_x, last_y] = params.bounds();
@@ -401,11 +308,14 @@ pub(super) fn predict_window<T: ReconSample, P: ReconSample>(
 ) {
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
-        if let (Some(source), Some(output)) = (T::u8_slice(view.samples()), P::u8_slice_mut(window)) {
+        if let (Some(source), Some(output)) = (T::u8_slice(view.samples()), P::u8_slice_mut(window))
+        {
             avx2::window_u8(t, source, plan, size, output);
             return;
         }
-        if let (Some(source), Some(output)) = (T::u16_slice(view.samples()), P::u16_slice_mut(window)) {
+        if let (Some(source), Some(output)) =
+            (T::u16_slice(view.samples()), P::u16_slice_mut(window))
+        {
             avx2::window_u16(t, source, plan, size, output);
             return;
         }

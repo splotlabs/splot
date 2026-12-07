@@ -2,17 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 § 7.13.3.19 block-warp and § 7.13.3.20 extended-warp prediction kernels.
-//!
-//! This module implements the narrow source-backed single-reference block-warp
-//! predictor used after the caller has already decoded `IsWarp` / `WarpMv` and
-//! derived the six affine warp parameters. It owns the § 7.13.3.19 8x8
-//! convolution, the scaled and unscaled § 7.13.3.20 extended-warp paths, and
-//! the § 7.13.3.21 setup-shear check; model derivation, motion mode selection,
-//! `SubMvs` storage, compound blending, and decode entropy remain caller
-//! responsibilities.
-//!
-//! Feature tracking: `DECODE-FIRST-INTER-FRAME-FRONTIER`,
-//! `DECODE-INTER-COMPOUND-LOCALWARP`.
 
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::Avx2;
@@ -66,18 +55,15 @@ pub const IDENTITY_WARP_PARAMS: [i32; 6] = [
 /// AV2 § 7.13.3.19 block-warp prediction parameters for one 8x8 section.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WarpPredictBlockParams {
-    /// `warpParams[0..6]`, a six-parameter affine model at
-    /// `WARPEDMODEL_PREC_BITS` precision.
+    /// Affine model `warpParams[0..6]` at `WARPEDMODEL_PREC_BITS` precision.
     pub warp_params: [i32; 6],
-    /// Top-left x coordinate of this 8x8 prediction section in the current plane.
+    /// Top-left x coordinate in the current plane.
     pub block_x: i32,
-    /// Top-left y coordinate of this 8x8 prediction section in the current plane.
+    /// Top-left y coordinate in the current plane.
     pub block_y: i32,
-    /// Plane horizontal chroma subsampling (`subX`): `0` for luma, otherwise the
-    /// sequence `SubsamplingX` value.
+    /// Horizontal chroma subsampling (`0` for luma).
     pub subsampling_x: u8,
-    /// Plane vertical chroma subsampling (`subY`): `0` for luma, otherwise the
-    /// sequence `SubsamplingY` value.
+    /// Vertical chroma subsampling (`0` for luma).
     pub subsampling_y: u8,
     /// Horizontal reference-to-current scale in `REF_SCALE_SHIFT` precision.
     pub reference_scale_x: i32,
@@ -91,7 +77,7 @@ pub struct WarpPredictBlockParams {
     pub last_x: i32,
     /// Inclusive bottom reference-sampling bound (`lastY`).
     pub last_y: i32,
-    /// Active bit depth used by the final § 4.8 `Clip1` clamp.
+    /// Active bit depth for final `Clip1`.
     pub bit_depth: BitDepth,
 }
 
@@ -110,10 +96,7 @@ pub struct PreparedWarpPrediction {
 }
 
 impl PreparedWarpPrediction {
-    /// Validates the invariant warp parameters and derives the § 7.13.3.21 shear.
-    ///
-    /// `block_x` and `block_y` in `params` are the initial section coordinates;
-    /// [`Self::predict_block_into_with`] accepts each reused section's coordinates.
+    /// Validates warp parameters and derives the § 7.13.3.21 shear.
     ///
     /// # Errors
     /// Returns [`ReconError`] for invalid bounds, scaling, subsampling, or shear.
@@ -125,13 +108,10 @@ impl PreparedWarpPrediction {
         })
     }
 
-    /// Returns `None` when the § 7.13.3.21 setup-shear process rejects the
-    /// model (the [`warp_shear_is_valid`] test, which selects § 7.13.3.15
-    /// `skipPred`), else the setup of [`Self::new`], deriving the shear once.
+    /// Returns `Ok(None)` when § 7.13.3.21 setup-shear rejects the model, else `Ok(Some(setup))`.
     ///
     /// # Errors
-    /// Returns [`ReconError`] for invalid bounds, scaling, or subsampling of a
-    /// model whose shear is valid.
+    /// Returns [`ReconError`] for invalid bounds, scaling, or subsampling.
     pub fn with_valid_shear(params: &WarpPredictBlockParams) -> Result<Option<Self>> {
         let Ok(shear) = setup_shear(params.warp_params) else {
             return Ok(None);
@@ -146,8 +126,7 @@ impl PreparedWarpPrediction {
     /// Writes one 8x8 section using the prepared affine-warp setup and `backend`.
     ///
     /// # Errors
-    /// Returns [`ReconError`] when projection arithmetic or a derived filter
-    /// phase is outside the checked AV2 envelope.
+    /// Returns [`ReconError`] on projection overflow or out-of-range phase.
     pub fn predict_block_into_with<T: ReconSample>(
         &self,
         backend: SimdBackend,
@@ -201,16 +180,10 @@ impl PreparedWarpPrediction {
         )
     }
 
-    /// Predicts every 8x8 section of a non-compound `width` x `height` block at
-    /// `(x, y)` straight into `output` rows `stride` apart using `backend`.
+    /// Predicts a non-compound `width` x `height` block into strided `output` using `backend`.
     ///
     /// # Errors
-    /// Returns the errors of [`Self::predict_block_into_with`],
-    /// [`ReconError::SampleTypeUnsupportedBitDepth`] when `T` cannot hold the
-    /// bit depth, [`ReconError::ArithmeticOverflow`] when the block's end
-    /// does not fit `i32`, [`ReconError::StrideTooSmall`] when `stride` is below
-    /// `width`, or [`ReconError::BufferLengthMismatch`] when `output` cannot
-    /// hold the block.
+    /// Returns sample-type, position overflow, stride, buffer-length, or section errors.
     pub fn predict_clipped_into_with<T: ReconSample>(
         &self,
         backend: SimdBackend,
@@ -338,14 +311,6 @@ impl PreparedWarpPrediction {
         })
     }
 
-    /// Predicts a whole translation-only block whose two phases both select a
-    /// two-tap filter, returning `false` without writing for any other block
-    /// or one that reads a clipped sample.
-    ///
-    /// A translation gives every 8x8 section the same phases and starts each
-    /// section's source window eight samples after its neighbour's, so the
-    /// sections tile one block-wide two-tap filter: each source row is
-    /// filtered once for the block instead of once per section.
     #[inline]
     fn translation_two_tap_into<S: Simd, T: ReconSample>(
         &self,
@@ -465,15 +430,6 @@ fn two_tap_strip<S, T, V, const N: usize>(
     }
 }
 
-/// Stores the leading `target.len()` lanes of one non-compound warp output row
-/// clipped to `0..=max_sample`, a bound within the storage type.
-///
-/// An `i16` intermediate times filter taps of absolute sum at most 222, after
-/// `Round2(_, InterRound1)` with the non-compound 11, stays within 3552, so
-/// narrowing the row to `i16` before the clamp is exact. A target shorter
-/// than the row (a block clipped at the frame edge) takes a partial copy of
-/// the leading lanes: a full-width store would write past the block, into
-/// the next row when the stride equals the width.
 #[expect(clippy::inline_always, reason = "measured warp hot path")]
 #[inline(always)]
 fn store_clipped_row<S, T, V, const N: usize>(
@@ -569,86 +525,69 @@ pub fn ext_warp_predict_unit_with<T: ReconSample>(
         INTER_ROUND1_NON_COMPOUND
     };
     validate_params(params)?;
-    let sub_x = u32::from(params.subsampling_x);
-    let sub_y = u32::from(params.subsampling_y);
+    let (sub_x, sub_y) = (
+        u32::from(params.subsampling_x),
+        u32::from(params.subsampling_y),
+    );
     let src_x = checked_ext_warp_source(params.block_x, j4, sub_x, "extended-warp source x")?;
     let src_y = checked_ext_warp_source(params.block_y, i4, sub_y, "extended-warp source y")?;
-    let dst_x = project_coordinate(
-        params.warp_params[2],
-        params.warp_params[3],
-        params.warp_params[0],
-        src_x,
-        src_y,
-        "extended-warp projected x",
-    )?;
-    let dst_y = project_coordinate(
-        params.warp_params[4],
-        params.warp_params[5],
-        params.warp_params[1],
-        src_x,
-        src_y,
-        "extended-warp projected y",
-    )?;
-    let mut x4 = dst_x >> sub_x;
-    let mut y4 = dst_y >> sub_y;
+    let (dst_x, dst_y) =
+        project_pair(&params.warp_params, src_x, src_y, "extended-warp projected")?;
+    let (mut x4, mut y4) = (dst_x >> sub_x, dst_y >> sub_y);
     if params.reference_scale_x != 1 << REF_SCALE_SHIFT
         || params.reference_scale_y != 1 << REF_SCALE_SHIFT
     {
-        let scaled_coordinate =
-            |coordinate: i64, scale: i32, context: &'static str| -> Result<i64> {
-                let coordinate = coordinate
-                    .checked_sub(2 << WARPEDMODEL_PREC_BITS)
-                    .and_then(|value| value.checked_mul(i64::from(scale)))
-                    .ok_or(ReconError::ArithmeticOverflow { context })?;
-                Ok(round2_signed(coordinate, REF_SCALE_SHIFT))
-            };
-        x4 = scaled_coordinate(
+        let scale_coord = |coord: i64, scale: i32, context: &'static str| -> Result<i64> {
+            let scaled = coord
+                .checked_sub(2 << WARPEDMODEL_PREC_BITS)
+                .and_then(|v| v.checked_mul(i64::from(scale)))
+                .ok_or(ReconError::ArithmeticOverflow { context })?;
+            Ok(round2_signed(scaled, REF_SCALE_SHIFT))
+        };
+        let scale_step = |scale: i32| {
+            i64::from(round2_signed_i32(
+                scale,
+                REF_SCALE_SHIFT - SCALE_SUBPEL_BITS,
+            )) << (WARPEDMODEL_PREC_BITS - SCALE_SUBPEL_BITS)
+        };
+        x4 = scale_coord(
             x4,
             params.reference_scale_x,
             "scaled extended-warp projected x",
         )?;
-        y4 = scaled_coordinate(
+        y4 = scale_coord(
             y4,
             params.reference_scale_y,
             "scaled extended-warp projected y",
         )?;
-        let step_x = i64::from(round2_signed_i32(
-            params.reference_scale_x,
-            REF_SCALE_SHIFT - SCALE_SUBPEL_BITS,
-        )) << (WARPEDMODEL_PREC_BITS - SCALE_SUBPEL_BITS);
-        let step_y = i64::from(round2_signed_i32(
-            params.reference_scale_y,
-            REF_SCALE_SHIFT - SCALE_SUBPEL_BITS,
-        )) << (WARPEDMODEL_PREC_BITS - SCALE_SUBPEL_BITS);
+        let steps = [
+            scale_step(params.reference_scale_x),
+            scale_step(params.reference_scale_y),
+        ];
         return splot_core::with_simd!(backend, simd => {
-            ext_warp_predict_scaled(simd, reference, params, [x4, y4], [step_x, step_y], round1)
+            ext_warp_predict_scaled(simd, reference, params, [x4, y4], steps, round1)
         });
     }
-    let ix4 =
-        i32::try_from(x4 >> WARPEDMODEL_PREC_BITS).map_err(|_| ReconError::ArithmeticOverflow {
-            context: "extended-warp projected x",
-        })?;
-    let sx4 = (x4 & ((1 << WARPEDMODEL_PREC_BITS) - 1)) as i32;
-    let iy4 =
-        i32::try_from(y4 >> WARPEDMODEL_PREC_BITS).map_err(|_| ReconError::ArithmeticOverflow {
-            context: "extended-warp projected y",
-        })?;
-    let sy4 = (y4 & ((1 << WARPEDMODEL_PREC_BITS) - 1)) as i32;
-    let phase = |s: i32| -> Result<usize> {
-        let offs = round2_i32(s, EXT_WARP_ROUND_BITS);
-        usize::try_from(offs)
-            .ok()
-            .filter(|&offs| offs < EXT_WARPED_FILTERS.len())
-            .ok_or(ReconError::InvalidParameter {
-                context: "WarpFilterOffsetOutOfRange",
-            })
+    let to_i32 = |v: i64, context: &'static str| {
+        i32::try_from(v).map_err(|_| ReconError::ArithmeticOverflow { context })
     };
-    let phase_x = phase(sx4)?;
-    let phase_y = phase(sy4)?;
+    let ix4 = to_i32(x4 >> WARPEDMODEL_PREC_BITS, "extended-warp projected x")?;
+    let iy4 = to_i32(y4 >> WARPEDMODEL_PREC_BITS, "extended-warp projected y")?;
+    let phase_x = ext_warp_phase(round2_i32((x4 & 0xffff) as i32, EXT_WARP_ROUND_BITS))?;
+    let phase_y = ext_warp_phase(round2_i32((y4 & 0xffff) as i32, EXT_WARP_ROUND_BITS))?;
     Ok(splot_core::with_simd!(backend, simd => {
         let intermediate = ext_warp_intermediate(simd, reference, params, [ix4, iy4], phase_x);
         ext_unit::vertical(simd, &intermediate, phase_y, round1)
     }))
+}
+
+fn ext_warp_phase(offs: i32) -> Result<usize> {
+    usize::try_from(offs)
+        .ok()
+        .filter(|&offs| offs < EXT_WARPED_FILTERS.len())
+        .ok_or(ReconError::InvalidParameter {
+            context: "WarpFilterOffsetOutOfRange",
+        })
 }
 
 #[inline]
@@ -717,53 +656,42 @@ fn ext_warp_predict_scaled<S: Simd, T: ReconSample>(
     round1: u32,
 ) -> Result<[i32; 16]> {
     let phase = |s: i64| -> Result<&'static [i32; EXT_WARP_TAPS]> {
-        let offs = round2(s, EXT_WARP_ROUND_BITS);
-        let offset = i32::try_from(offs).map_err(|_| ReconError::ArithmeticOverflow {
-            context: "scaled extended-warp filter offset",
+        let offset = i32::try_from(round2(s, EXT_WARP_ROUND_BITS)).map_err(|_| {
+            ReconError::ArithmeticOverflow {
+                context: "scaled extended-warp filter offset",
+            }
         })?;
-        usize::try_from(offset)
-            .ok()
-            .and_then(|offs| EXT_WARPED_FILTERS.get(offs))
-            .ok_or(ReconError::InvalidParameter {
-                context: "WarpFilterOffsetOutOfRange",
-            })
+        Ok(&EXT_WARPED_FILTERS[ext_warp_phase(offset)?])
     };
-    let fraction = (1 << WARPEDMODEL_PREC_BITS) - 1;
+    let ovf = |context: &'static str| ReconError::ArithmeticOverflow { context };
     let (ix4, iy4) = (x4 >> WARPEDMODEL_PREC_BITS, y4 >> WARPEDMODEL_PREC_BITS);
     let intermediate_height =
-        ((y4 + step_y * 3) >> WARPEDMODEL_PREC_BITS) - iy4 + EXT_WARP_TAPS as i64;
-    let intermediate_height = usize::try_from(intermediate_height)
-        .ok()
-        .filter(|&rows| rows <= MAX_EXT_WARP_INTERMEDIATE_ROWS)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "scaled extended-warp intermediate height",
-        })?;
-    let first_col = i32::try_from(ix4 - 2).map_err(|_| ReconError::ArithmeticOverflow {
-        context: "scaled extended-warp source column",
-    })?;
-    let mut offsets = [0usize; 4];
-    let mut horiz_taps = [[0i16; 8]; 4];
-    let mut rows = [0usize; 4];
-    let mut vert_taps = [&EXT_WARPED_FILTERS[0]; 4];
-    for l in 0..4 {
-        let sample_x = x4 + step_x * l as i64;
-        offsets[l] = usize::try_from((sample_x >> WARPEDMODEL_PREC_BITS) - ix4)
+        usize::try_from(((y4 + step_y * 3) >> WARPEDMODEL_PREC_BITS) - iy4 + EXT_WARP_TAPS as i64)
             .ok()
-            .filter(|offset| offset + EXT_WARP_TAPS <= 16)
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: "scaled extended-warp source span",
-            })?;
-        for (slot, &tap) in horiz_taps[l].iter_mut().zip(phase(sample_x & fraction)?) {
+            .filter(|&r| r <= MAX_EXT_WARP_INTERMEDIATE_ROWS)
+            .ok_or_else(|| ovf("scaled extended-warp intermediate height"))?;
+    let first_col =
+        i32::try_from(ix4 - 2).map_err(|_| ovf("scaled extended-warp source column"))?;
+    let (mut offsets, mut horiz_taps, mut rows, mut vert_taps) = (
+        [0usize; 4],
+        [[0i16; 8]; 4],
+        [0usize; 4],
+        [&EXT_WARPED_FILTERS[0]; 4],
+    );
+    for l in 0..4 {
+        let (sx, sy) = (x4 + step_x * l as i64, y4 + step_y * l as i64);
+        offsets[l] = usize::try_from((sx >> WARPEDMODEL_PREC_BITS) - ix4)
+            .ok()
+            .filter(|o| o + EXT_WARP_TAPS <= 16)
+            .ok_or_else(|| ovf("scaled extended-warp source span"))?;
+        for (slot, &tap) in horiz_taps[l].iter_mut().zip(phase(sx & 0xffff)?) {
             *slot = tap as i16;
         }
-        let sample_y = y4 + step_y * l as i64;
-        rows[l] = usize::try_from((sample_y >> WARPEDMODEL_PREC_BITS) - iy4)
+        rows[l] = usize::try_from((sy >> WARPEDMODEL_PREC_BITS) - iy4)
             .ok()
-            .filter(|row| row + EXT_WARP_TAPS <= intermediate_height)
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: "scaled extended-warp intermediate row",
-            })?;
-        vert_taps[l] = phase(sample_y & fraction)?;
+            .filter(|r| r + EXT_WARP_TAPS <= intermediate_height)
+            .ok_or_else(|| ovf("scaled extended-warp intermediate row"))?;
+        vert_taps[l] = phase(sy & 0xffff)?;
     }
     Ok(splot_core::in_scope!(simd, {
         let columns = clamped_columns(
@@ -814,27 +742,6 @@ fn ext_warp_predict_scaled<S: Simd, T: ReconSample>(
     }))
 }
 
-/// Runs AV2 § 7.13.3.19 block-warp convolution for one 8x8 section, returning
-/// row-major unclipped predictors.
-///
-/// The caller supplies an already-derived affine warp model and the current-plane
-/// top-left coordinate of the 8x8 section. This function computes the section
-/// center projection, validates the § 7.13.3.21 shear, applies the generated § 9.5
-/// `Warped_Filters` table in the horizontal and vertical passes, and clips
-/// reference reads to `[firstX, lastX] x [firstY, lastY]`. `is_compound`
-/// selects the § 7.13.3.16 `InterRound1` shift; the 64 returned values are the
-/// unclipped `Round2(s, InterRound1)` predictors — single-reference writers
-/// finish with the § 4.8 `Clip1` clamp,
-/// compound callers blend the `Preds[refList]` intermediates first.
-///
-/// # Errors
-///
-/// Returns [`ReconError::InvalidParameter { context: "WarpSubsamplingUnsupported" }`] for non-AV2 subsampling
-/// factors, [`ReconError::InvalidBounds { context: "WarpReferenceBoundsInvalid" }`] for a negative or empty
-/// reference rectangle, [`ReconError::InvalidParameter { context: "WarpInvalidShear" }`] when setup-shear rejects
-/// the model, [`ReconError::InvalidParameter { context: "WarpFilterOffsetOutOfRange" }`] for a derived filter row
-/// outside the generated table, and [`ReconError::ArithmeticOverflow`] if public
-/// caller inputs exceed the checked arithmetic envelope.
 #[cfg(test)]
 pub(crate) fn warp_predict_block<T: ReconSample>(
     reference: &PlaneSlice<'_, T>,
@@ -852,23 +759,7 @@ pub(crate) fn warp_predict_block<T: ReconSample>(
     Ok(output.into())
 }
 
-/// Computes one AV2 § 7.13.3.19 block-warp prediction using caller-selected
-/// `backend`.
-///
-/// # Errors
-/// Returns the same errors as [`PreparedWarpPrediction::predict_block_into_with`].
-pub fn warp_predict_block_with<T: ReconSample>(
-    backend: SimdBackend,
-    reference: &PlaneSlice<'_, T>,
-    params: &WarpPredictBlockParams,
-    is_compound: bool,
-) -> Result<Vec<i32>> {
-    let mut output = [0i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE];
-    warp_predict_block_into_with(backend, reference, params, is_compound, &mut output)?;
-    Ok(output.into())
-}
-
-/// [`warp_predict_block_into_with`] using caller-selected `backend`.
+/// Writes one AV2 § 7.13.3.19 block-warp prediction into `output` using `backend`.
 ///
 /// # Errors
 /// Returns the same errors as [`PreparedWarpPrediction::predict_block_into_with`].
@@ -914,63 +805,60 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
         }
         return Ok(());
     }
-    let vertical_two_tap = if shear.gamma == 0 && shear.delta == 0 {
-        two_tap_phase(projected.sy4)
-    } else {
-        None
-    };
+    let vertical_two_tap = (shear.gamma == 0 && shear.delta == 0)
+        .then(|| two_tap_phase(projected.sy4))
+        .flatten();
     let row_range = if vertical_two_tap.is_some() {
         TWO_TAP_FIRST..TWO_TAP_FIRST + WARPED_BLOCK_SIZE + 1
     } else {
         0..WARP_INTERMEDIATE_ROWS
     };
     let mut intermediate = [[0i16; WARPED_BLOCK_SIZE]; WARP_INTERMEDIATE_ROWS];
-    if let Some(source_origin) = origin {
-        if shear.alpha == 0
-            && shear.beta == 0
-            && let Some(high) = two_tap_phase(projected.sx4)
-        {
-            two_tap_intermediate(
-                simd,
-                reference,
-                source_origin,
-                high,
-                row_range,
-                &mut intermediate,
-            );
-        } else if shear.alpha != 0 && shear.beta == 0 {
-            row_invariant_intermediate(
-                simd,
-                reference,
-                shear,
-                &projected,
-                source_origin,
-                row_range,
-                &mut intermediate,
-            );
-        } else {
-            build_interior_intermediate(
-                simd,
-                reference,
-                shear,
-                &projected,
-                source_origin,
-                row_range,
-                &mut intermediate,
-            );
-        }
+    let direct = if let Some((first_col, first_row)) = origin {
+        let stride = reference.stride_samples();
+        Some((reference.samples(), stride, first_row * stride + first_col))
     } else if let Some((col, row)) = projected
         .x4_int
         .checked_sub(7)
         .zip(projected.y4_int.checked_sub(7))
-        && let Some((backing, stride, base)) =
-            reference.direct_padded_border_window(col, row, 15, 15, 16, params.bounds())
     {
+        reference.direct_padded_border_window(col, row, 15, 15, 16, params.bounds())
+    } else {
+        None
+    };
+    if let Some((samples, stride, base)) = direct {
         splot_core::in_scope!(simd, {
-            for row in row_range {
-                let sx = projected.sx4 + shear.beta * (row as i32 - 7);
-                let span = warp_span(simd, &backing[base + row * stride..], 0);
-                intermediate[row] = horizontal_row(simd, span, sx, shear.alpha).into();
+            if shear.alpha == 0
+                && shear.beta == 0
+                && let Some(high) = two_tap_phase(projected.sx4)
+            {
+                for row in row_range {
+                    let line = &samples[base + row * stride..];
+                    let load = {
+                        #[inline(always)]
+                        |col| warp_source_lanes(simd, line, col)
+                    };
+                    intermediate[row] = two_tap_horizontal(load, TWO_TAP_FIRST, high).into();
+                }
+            } else if shear.alpha != 0 && shear.beta == 0 {
+                let weights = column_weights(
+                    simd,
+                    splot_core::simd::lanes_from_fn(
+                        #[inline(always)]
+                        |col| warp_taps(simd, projected.sx4 + shear.alpha * (col as i32 - 4)),
+                    ),
+                );
+                for row in row_range {
+                    let [lo, hi] = warp_span(simd, &samples[base + row * stride..], 0);
+                    let sum = tap_sum(sliding_windows(lo, hi), &weights);
+                    intermediate[row] = round_intermediate(sum).to_array();
+                }
+            } else {
+                for row in row_range {
+                    let sx = projected.sx4 + shear.beta * (row as i32 - 7);
+                    let span = warp_span(simd, &samples[base + row * stride..], 0);
+                    intermediate[row] = horizontal_row(simd, span, sx, shear.alpha).into();
+                }
             }
         });
     } else {
@@ -987,72 +875,11 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
     if let Some(high) = vertical_two_tap {
         return two_tap_output(simd, high, &intermediate, round1, store);
     }
-    if shear.gamma != 0 && shear.delta == 0 {
-        return row_invariant_output(simd, shear, &projected, &intermediate, round1, store);
-    }
     build_output(simd, shear, &projected, &intermediate, round1, store)
 }
 
-/// Runs the § 7.13.3.19 horizontal pass of a section with `beta == 0`, whose
-/// rows all use the same eight column filters: they are transposed once for
-/// the section instead of once per row.
-#[inline]
-fn row_invariant_intermediate<S: Simd, T: ReconSample>(
-    simd: S,
-    reference: &PlaneSlice<'_, T>,
-    shear: &Shear,
-    projected: &ProjectedCenter,
-    (first_col, first_row): (usize, usize),
-    row_range: core::ops::Range<usize>,
-    intermediate: &mut Intermediate,
-) {
-    splot_core::in_scope!(simd, {
-        let weights = column_weights(
-            simd,
-            splot_core::simd::lanes_from_fn(
-                #[inline(always)]
-                |col| warp_taps(simd, projected.sx4 + shear.alpha * (col as i32 - 4)),
-            ),
-        );
-        for row in row_range {
-            let [lo, hi] = warp_span(simd, reference.row(first_row + row), first_col);
-            let sum = tap_sum(sliding_windows(lo, hi), &weights);
-            intermediate[row] = round_intermediate(sum).to_array();
-        }
-    });
-}
-
-/// Runs the § 7.13.3.19 vertical pass of a section with `delta == 0`, whose
-/// output rows all use the same eight column filters.
-#[inline]
-fn row_invariant_output<S: Simd>(
-    simd: S,
-    shear: &Shear,
-    projected: &ProjectedCenter,
-    intermediate: &Intermediate,
-    round1: u32,
-    mut store: impl FnMut(usize, i32x8<S>) -> Result<()>,
-) -> Result<()> {
-    let weights = column_weights(
-        simd,
-        core::array::from_fn(|col| warp_taps(simd, projected.sy4 + shear.gamma * (col as i32 - 4))),
-    );
-    for row in 0..WARPED_BLOCK_SIZE {
-        let sum = rows_sum(simd, intermediate, row, &weights);
-        store(row, (sum + (1 << (round1 - 1))) >> round1)?;
-    }
-    Ok(())
-}
-
-/// First of the two adjacent nonzero taps of a two-tap `Warped_Filters` row.
 const TWO_TAP_FIRST: usize = 3;
 
-/// Reports whether a zero-shear `phase` selects `Warped_Filters` row 192 or
-/// 256, whose only nonzero taps are 127 and 1 at [`TWO_TAP_FIRST`] and the
-/// next tap, and returns `1` when the 127 is the second of them.
-///
-/// Zero shear keeps the projected phase in `0..1 << WARPEDMODEL_PREC_BITS`,
-/// where those are the rows with `Round2(phase, WARPEDDIFF_PREC_BITS)` 0 or 64.
 #[expect(clippy::inline_always, reason = "measured warp hot path")]
 #[inline(always)]
 fn two_tap_phase(phase: i32) -> Option<usize> {
@@ -1061,12 +888,6 @@ fn two_tap_phase(phase: i32) -> Option<usize> {
         .then_some((rounded >> WARPEDMODEL_PREC_BITS) as usize)
 }
 
-/// Runs the § 7.13.3.19 horizontal pass of a two-tap phase over the `LANES`
-/// samples whose first tap reads `source[start]`.
-///
-/// With taps `127` and `1`, `Round2(127 * a + b, InterRound0)` equals
-/// `16 * a + Round2(b - a, InterRound0)`, which keeps every 10-bit lane in
-/// `i16`; `high` selects which of the two samples carries the 127.
 #[expect(clippy::inline_always, reason = "measured warp hot path")]
 #[inline(always)]
 fn two_tap_horizontal<S: Simd, V: SimdInt<S, Element = i16>>(
@@ -1078,32 +899,6 @@ fn two_tap_horizontal<S: Simd, V: SimdInt<S, Element = i16>>(
     (main << (7 - INTER_ROUND0)) + ((side - main + (1 << (INTER_ROUND0 - 1))) >> INTER_ROUND0)
 }
 
-/// Runs the § 7.13.3.19 horizontal pass of a two-tap phase over the interior
-/// window at `(first_col, first_row)`.
-#[inline]
-fn two_tap_intermediate<S: Simd, T: ReconSample>(
-    simd: S,
-    reference: &PlaneSlice<'_, T>,
-    (first_col, first_row): (usize, usize),
-    high: usize,
-    row_range: core::ops::Range<usize>,
-    intermediate: &mut Intermediate,
-) {
-    splot_core::in_scope!(simd, {
-        for row in row_range {
-            let source = reference.row(first_row + row);
-            let start = first_col + TWO_TAP_FIRST;
-            let load = {
-                #[inline(always)]
-                |col| warp_source_lanes(simd, source, col)
-            };
-            intermediate[row] = two_tap_horizontal(load, start, high).into();
-        }
-    });
-}
-
-/// Runs the § 7.13.3.19 vertical pass of a two-tap phase, which reads only
-/// intermediate rows [`TWO_TAP_FIRST`] through `TWO_TAP_FIRST + 8`.
 #[inline]
 fn two_tap_output<S: Simd>(
     simd: S,
@@ -1121,13 +916,6 @@ fn two_tap_output<S: Simd>(
     Ok(())
 }
 
-/// Runs the § 7.13.3.19 vertical pass of a two-tap phase on `i16` lanes:
-/// `Round2(127 * main + side, round1)`, where `high` selects `bottom` as the
-/// sample under the 127.
-///
-/// `127 * main + side` is `128 * main + (side - main)`, and for `round1 >= 7`
-/// that rounds to `(main + ((side - main + 2^(round1 - 1)) >> 7)) >> (round1 - 7)`.
-/// Intermediates lie in `-6010..=22378`, so every step stays within `i16`.
 #[expect(clippy::inline_always, reason = "measured warp hot path")]
 #[inline(always)]
 fn two_tap_vertical<S: Simd, V: SimdInt<S, Element = i16>>(
@@ -1145,12 +933,6 @@ fn two_tap_vertical<S: Simd, V: SimdInt<S, Element = i16>>(
     (main + side) >> (round1 - 7)
 }
 
-/// Admits the unclamped interior source origin for one 8x8 warp section.
-///
-/// The taps reach `last_col`, but [`warp_span`] reads one whole vector past
-/// `first_col + WARPED_BLOCK_SIZE`, so admission reserves the column after
-/// `last_col` as well. Sections at the final column fall to the clamped
-/// [`build_intermediate`], which yields the same samples.
 fn interior_warp_source_origin<T: ReconSample>(
     reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
@@ -1309,77 +1091,27 @@ struct ProjectedCenter {
 #[expect(clippy::inline_always, reason = "measured warp hot path")]
 #[inline(always)]
 fn project_section_center(params: &WarpPredictBlockParams) -> Result<ProjectedCenter> {
-    let src_x = checked_shift_left(
-        params
-            .block_x
+    let shift_src = |coord: i32, sub: u8, context: &'static str| {
+        coord
             .checked_add(4)
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: "block-warp source x",
-            })?,
-        params.subsampling_x,
-        "block-warp source x",
-    )?;
-    let src_y = checked_shift_left(
-        params
-            .block_y
-            .checked_add(4)
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: "block-warp source y",
-            })?,
-        params.subsampling_y,
-        "block-warp source y",
-    )?;
-    let dst_x = project_coordinate(
-        params.warp_params[2],
-        params.warp_params[3],
-        params.warp_params[0],
-        src_x,
-        src_y,
-        "block-warp projected x",
-    )?;
-    let dst_y = project_coordinate(
-        params.warp_params[4],
-        params.warp_params[5],
-        params.warp_params[1],
-        src_x,
-        src_y,
-        "block-warp projected y",
-    )?;
-    let x4 = dst_x >> params.subsampling_x;
-    let y4 = dst_y >> params.subsampling_y;
-    let mask = (1 << WARPEDMODEL_PREC_BITS) - 1;
+            .and_then(|v| v.checked_mul(1i32 << sub))
+            .ok_or(ReconError::ArithmeticOverflow { context })
+    };
+    let src_x = shift_src(params.block_x, params.subsampling_x, "block-warp source x")?;
+    let src_y = shift_src(params.block_y, params.subsampling_y, "block-warp source y")?;
+    let (dst_x, dst_y) = project_pair(&params.warp_params, src_x, src_y, "block-warp projected")?;
+    let (x4, y4) = (dst_x >> params.subsampling_x, dst_y >> params.subsampling_y);
+    let to_i32 = |v: i64, context: &'static str| {
+        i32::try_from(v).map_err(|_| ReconError::ArithmeticOverflow { context })
+    };
     Ok(ProjectedCenter {
-        x4_int: i32::try_from(x4 >> WARPEDMODEL_PREC_BITS).map_err(|_| {
-            ReconError::ArithmeticOverflow {
-                context: "block-warp projected x",
-            }
-        })?,
-        y4_int: i32::try_from(y4 >> WARPEDMODEL_PREC_BITS).map_err(|_| {
-            ReconError::ArithmeticOverflow {
-                context: "block-warp projected y",
-            }
-        })?,
-        sx4: i32::try_from(x4 & mask).map_err(|_| ReconError::ArithmeticOverflow {
-            context: "block-warp horizontal phase",
-        })?,
-        sy4: i32::try_from(y4 & mask).map_err(|_| ReconError::ArithmeticOverflow {
-            context: "block-warp vertical phase",
-        })?,
+        x4_int: to_i32(x4 >> WARPEDMODEL_PREC_BITS, "block-warp projected x")?,
+        y4_int: to_i32(y4 >> WARPEDMODEL_PREC_BITS, "block-warp projected y")?,
+        sx4: (x4 & 0xffff) as i32,
+        sy4: (y4 & 0xffff) as i32,
     })
 }
 
-fn checked_shift_left(value: i32, shift: u8, context: &'static str) -> Result<i32> {
-    value
-        .checked_mul(1i32 << shift)
-        .ok_or(ReconError::ArithmeticOverflow { context })
-}
-
-/// The clipped tap columns `clamp(first_col + k, firstX, lastX)` of a row,
-/// also clipped to the plane width, as the start of one 16-sample span load
-/// and the byte swizzle of the span that gathers columns `k` in `0..16`.
-///
-/// Every clipped column lies in `start..start + 16`, so the index clamps
-/// may be bounded to one span before narrowing to i16.
 #[expect(clippy::inline_always, reason = "measured warp hot path")]
 #[inline(always)]
 fn clamped_columns<S: Simd>(
@@ -1421,9 +1153,6 @@ fn clamped_span<S: Simd, T: ReconSample>(
     lo.combine(hi).swizzle_dyn(bytes).split()
 }
 
-/// Runs the § 7.13.3.19 horizontal pass of a section whose taps clip at the
-/// reference bounds: one span load and one byte swizzle per row build the
-/// clipped window.
 #[inline(never)]
 fn build_intermediate<S: Simd, T: ReconSample>(
     simd: S,
@@ -1447,25 +1176,6 @@ fn build_intermediate<S: Simd, T: ReconSample>(
     });
 }
 
-#[inline]
-fn build_interior_intermediate<S: Simd, T: ReconSample>(
-    simd: S,
-    reference: &PlaneSlice<'_, T>,
-    shear: &Shear,
-    projected: &ProjectedCenter,
-    (first_col, first_row): (usize, usize),
-    row_range: core::ops::Range<usize>,
-    intermediate: &mut Intermediate,
-) {
-    splot_core::in_scope!(simd, {
-        for row in row_range {
-            let sx = projected.sx4 + shear.beta * (row as i32 - 7);
-            let span = warp_span(simd, reference.row(first_row + row), first_col);
-            intermediate[row] = horizontal_row(simd, span, sx, shear.alpha).into();
-        }
-    });
-}
-
 /// Runs the § 7.13.3.19 horizontal pass for one intermediate row from its tap
 /// windows, whose column `col` uses the filter of phase `sx + alpha * (col - 4)`.
 #[expect(clippy::inline_always, reason = "measured warp hot path")]
@@ -1479,9 +1189,6 @@ fn horizontal_row<S: Simd>(simd: S, [lo, hi]: [i16x8<S>; 2], sx: i32, alpha: i32
     round_intermediate(sum)
 }
 
-/// The column sums of a sheared row, column `col` weighed by the filter of
-/// phase `sx + alpha * (col - 4)`: on x86 pair products of two columns per
-/// 256-bit multiply-add, elsewhere widened products per column.
 #[expect(clippy::inline_always, reason = "measured warp hot path")]
 #[inline(always)]
 fn sheared_sum<S: Simd>(simd: S, [lo, hi]: [i16x8<S>; 2], sx: i32, alpha: i32) -> i32x8<S> {
@@ -1528,12 +1235,6 @@ fn round_intermediate<S: Simd>(sum: i32x8<S>) -> i16x8<S> {
     low.narrow(high)
 }
 
-/// Sums the pair sums of each column's tap products, `quads[k]` holding columns
-/// `k` and `k + 4` in its two 128-bit blocks, into lane `col`.
-///
-/// Column `col` of a sheared row is the dot product of its own filter with
-/// its own window, so the products reduce with two more levels of pairwise
-/// adds instead of transposing the filters first.
 #[cfg(target_arch = "x86_64")]
 #[expect(clippy::inline_always, reason = "measured warp hot path")]
 #[inline(always)]
@@ -1571,13 +1272,6 @@ fearless_simd::kernel!(
     }
 );
 
-/// Transposes the eight per-column § 7.13.3.20 warp filters into per-tap lanes.
-///
-/// Reading `columns[col][tap]` one element at a time costs 64 scalar byte loads
-/// and 64 vector lane inserts per output row, several times the multiply-
-/// accumulate work they feed. Each column's taps are contiguous, so they load
-/// as one vector; the three interleave stages below are the standard 8x8
-/// transpose of 16-, 32- and 64-bit lanes.
 #[cfg(not(target_arch = "x86_64"))]
 #[allow(clippy::inline_always, reason = "measured warp hot path")]
 #[inline(always)]
@@ -1616,20 +1310,32 @@ fn build_output<S: Simd>(
     round1: u32,
     mut store: impl FnMut(usize, i32x8<S>) -> Result<()>,
 ) -> Result<()> {
+    let invariant = (shear.gamma != 0 && shear.delta == 0).then(|| {
+        column_weights(
+            simd,
+            core::array::from_fn(|col| {
+                warp_taps(simd, projected.sy4 + shear.gamma * (col as i32 - 4))
+            }),
+        )
+    });
     for row in 0..WARPED_BLOCK_SIZE {
         let i1 = row as i32 - 4;
-        let weights = if shear.gamma == 0 {
-            uniform_weights(simd, projected.sy4 + shear.delta * i1)
+        let sum = if let Some(ref weights) = invariant {
+            rows_sum(simd, intermediate, row, weights)
         } else {
-            column_weights(
-                simd,
-                core::array::from_fn(|col| {
-                    let i2 = col as i32 - 4;
-                    warp_taps(simd, projected.sy4 + shear.gamma * i2 + shear.delta * i1)
-                }),
-            )
+            let weights = if shear.gamma == 0 {
+                uniform_weights(simd, projected.sy4 + shear.delta * i1)
+            } else {
+                column_weights(
+                    simd,
+                    core::array::from_fn(|col| {
+                        let i2 = col as i32 - 4;
+                        warp_taps(simd, projected.sy4 + shear.gamma * i2 + shear.delta * i1)
+                    }),
+                )
+            };
+            rows_sum(simd, intermediate, row, &weights)
         };
-        let sum = rows_sum(simd, intermediate, row, &weights);
         store(row, (sum + (1i32 << (round1 - 1))) >> round1)?;
     }
     Ok(())
@@ -1763,11 +1469,6 @@ fn tap_pairs<S: Simd>(simd: S, taps: i16x8<S>) -> [i16x16<S>; WARP_FILTER_TAPS /
     pairs.map(|pair| i32x8::splat(simd, pair).bitcast())
 }
 
-/// Regroups the eight per-column § 7.13.3.20 filters into the weights of tap
-/// pairs `2j, 2j + 1`: lanes `2c, 2c + 1` of pair `j` hold column `c`'s two
-/// taps, so one multiply-add of two interleaved intermediate rows sums both
-/// taps of every column. The regrouping is a 4x4 transpose of 32-bit tap
-/// pairs within each 128-bit half.
 #[cfg(target_arch = "x86_64")]
 #[expect(clippy::inline_always, reason = "measured warp hot path")]
 #[inline(always)]
@@ -1829,12 +1530,6 @@ fearless_simd::kernel!(
     }
 );
 
-/// Reads eight consecutive reference samples as `i16` lanes.
-///
-/// § 6 Table 6.3 admits only `BitDepth` 8 and 10, so every reference sample is
-/// at most 1023 and the reinterpretation preserves the value. Keeping the lanes
-/// 16-bit is what lets the multiply-adds take them without widening, the same
-/// narrowing the § 7.13.3.18 sub-pel taps already use.
 #[expect(clippy::inline_always, reason = "measured warp hot path")]
 #[inline(always)]
 fn warp_source_lanes<S: Simd, T: ReconSample>(simd: S, source: &[T], start: usize) -> i16x8<S> {
@@ -1851,12 +1546,6 @@ fn warp_source_lanes<S: Simd, T: ReconSample>(simd: S, source: &[T], start: usiz
     i16x8::splat(simd, 0)
 }
 
-/// Reads the 16-sample span `source[first_col..][..16]` whose sliding windows
-/// are the eight tap windows of a row, with one load instead of eight.
-///
-/// Window `t` is `source[first_col + t ..][..8]`. Reading the whole 16-sample
-/// span once and sliding it by lane leaves each window's values untouched, so
-/// the § 7.13.3.19 sum is unchanged; only the load shape differs.
 #[expect(clippy::inline_always, reason = "measured warp hot path")]
 #[inline(always)]
 fn warp_span<S: Simd, T: ReconSample>(simd: S, source: &[T], first_col: usize) -> [i16x8<S>; 2] {
@@ -1937,6 +1626,32 @@ fn filter_index(phase: i32) -> usize {
 /// `coefficient_x * src_x + coefficient_y * src_y + translation`, or an
 /// overflow error when it leaves `i64`. Each `i32` product fits `i64`, and
 /// so does a product plus the translation, so only the last add can overflow.
+fn project_pair(
+    warp_params: &[i32; 6],
+    src_x: i32,
+    src_y: i32,
+    context: &'static str,
+) -> Result<(i64, i64)> {
+    Ok((
+        project_coordinate(
+            warp_params[2],
+            warp_params[3],
+            warp_params[0],
+            src_x,
+            src_y,
+            context,
+        )?,
+        project_coordinate(
+            warp_params[4],
+            warp_params[5],
+            warp_params[1],
+            src_x,
+            src_y,
+            context,
+        )?,
+    ))
+}
+
 fn project_coordinate(
     coefficient_x: i32,
     coefficient_y: i32,

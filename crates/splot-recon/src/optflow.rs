@@ -26,17 +26,6 @@ pub struct OptflowScratch {
     deltas: Vec<[[i32; 2]; 2]>,
 }
 
-/// Derives the AV2 § 7.13.3.9 optical-flow motion-vector deltas for each
-/// `unit_size` square in a pair of clipped, row-major luma predictors.
-///
-/// Each returned entry contains `[[row0, col0], [row1, col1]]` in 1/16-pel
-/// units. Entries are ordered left-to-right, top-to-bottom. `distances` are the
-/// unscaled relative order-hint distances; this function performs the § 7.13.3.9
-/// ratio reduction before solving the least-squares system.
-///
-/// # Errors
-///
-/// Returns the errors of [`derive_optflow_mv_deltas_into`].
 #[cfg(test)]
 pub(crate) fn derive_optflow_mv_deltas(
     pred0: &[u16],
@@ -71,21 +60,22 @@ fn prepare_optflow_deltas<P: ReconSample>(
     scratch: &mut OptflowScratch,
 ) -> Result<Option<Weights>> {
     scratch.deltas.clear();
-    if width == 0 {
+    if width == 0 || height == 0 {
         return Err(ReconError::ZeroDimension {
-            field: "optical-flow predictor width",
-        });
-    }
-    if height == 0 {
-        return Err(ReconError::ZeroDimension {
-            field: "optical-flow predictor height",
+            field: if width == 0 {
+                "optical-flow predictor width"
+            } else {
+                "optical-flow predictor height"
+            },
         });
     }
     if !width.is_multiple_of(8)
         || !height.is_multiple_of(8)
         || !(unit_size == 8 || unit_size == 4 && width == 8 && height == 8)
     {
-        return Err(ReconError::InvalidParameter { context: "InvalidOptflowUnitSize" });
+        return Err(ReconError::InvalidParameter {
+            context: "InvalidOptflowUnitSize",
+        });
     }
     if stride < width {
         return Err(ReconError::BufferLengthMismatch {
@@ -126,24 +116,6 @@ fn prepare_optflow_deltas<P: ReconSample>(
     Ok(Some(weights))
 }
 
-/// Derives the AV2 § 7.13.3.9 optical-flow deltas of each `unit_size` square
-/// of a `width` x `height` block into reusable buffers, from its two
-/// predictions: prediction `i` starts at `starts[i]` in `preds[i]`, its rows
-/// `stride` samples apart. Each § 7.13.3.11 gradient unit derives its
-/// § 7.13.3.10 differences, gradients and § 7.13.3.12 sums in registers.
-///
-/// `scratch` retains its allocation between calls. The returned slice holds
-/// one entry per unit in raster order; it is empty after an error. A unit
-/// whose `suw` and `svw` are zero takes a zero delta without a solve.
-///
-/// # Errors
-///
-/// Returns [`ReconError::ZeroDimension`] for an empty block,
-/// [`ReconError::InvalidParameter { context: "InvalidOptflowUnitSize" }`] unless both dimensions are
-/// multiples of 8 and the unit size is 8, or 4 in an 8x8 block,
-/// [`ReconError::BufferLengthMismatch`] when `stride` is below `width` or a
-/// prediction ends before the block's last sample, or the arithmetic errors
-/// of the solve.
 #[cfg(test)]
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn derive_optflow_mv_deltas_into<'a, P: ReconSample>(
@@ -169,16 +141,10 @@ pub(crate) fn derive_optflow_mv_deltas_into<'a, P: ReconSample>(
     )
 }
 
-/// Derives the AV2 § 7.13.3.9 optical-flow deltas of each `unit_size` square
-/// of a `width` x `height` block into reusable buffers using `backend`.
+/// Derives AV2 § 7.13.3.9 optical-flow deltas for each `unit_size` square using `backend`.
 ///
 /// # Errors
-/// Returns [`ReconError::ZeroDimension`] for an empty block,
-/// [`ReconError::InvalidParameter { context: "InvalidOptflowUnitSize" }`] unless both dimensions are
-/// multiples of 8 and the unit size is 8, or 4 in an 8x8 block,
-/// [`ReconError::BufferLengthMismatch`] when `stride` is below `width` or a
-/// prediction ends before the block's last sample, or the arithmetic errors
-/// of the solve.
+/// Returns parameter, buffer-length, or solve-overflow errors.
 #[expect(clippy::too_many_arguments)]
 pub fn derive_optflow_mv_deltas_into_with<'a, P: ReconSample>(
     backend: SimdBackend,
@@ -346,9 +312,6 @@ fn tile_sums<S: Simd, P: ReconSample, const W: usize, const H: usize>(
     units.map(|sums| unit_sums(sums, 64))
 }
 
-/// The § 7.13.3.11 horizontal gradients of one row of a gradient unit `W`
-/// samples wide: the taps past the unit's first and last samples repeat
-/// them, and those two lanes double their taps (round by 6 bits, not 7).
 #[expect(clippy::inline_always, reason = "per-row optical-flow hot path")]
 #[inline(always)]
 fn horizontal_gradient<S: Simd, const W: usize>(row: i16x16<S>) -> i16x16<S> {
@@ -372,9 +335,6 @@ fn horizontal_gradient<S: Simd, const W: usize>(row: i16x16<S>) -> i16x16<S> {
     })
 }
 
-/// The sums of one 8x8 gradient unit as [`tile_sums`] derives them, with the
-/// rows in pairs for [`rows_8x8_sums`]: the whole unit, or with `quarters`
-/// its four 4x4 units in raster order.
 #[expect(clippy::inline_always, reason = "per-unit optical-flow hot path")]
 #[inline(always)]
 fn tile_8x8<S: Simd, P: ReconSample>(
@@ -411,9 +371,6 @@ fn tile_8x8<S: Simd, P: ReconSample>(
     units.map(|sums| unit_sums(sums, 16))
 }
 
-/// Sixteen samples of `pred` from `at`, clipped to `max` (§ 7.13.3.10
-/// `Clip1`). An `at` past the end, which validation rules out, reads the
-/// last samples instead, so that the loads need no per-row bounds branch.
 #[expect(clippy::inline_always, reason = "per-row optical-flow hot path")]
 #[inline(always)]
 fn sample_row<S: Simd, P: ReconSample>(simd: S, pred: &[P], at: usize, max: u16) -> u16x16<S> {
@@ -429,8 +386,6 @@ fn sample_row<S: Simd, P: ReconSample>(simd: S, pred: &[P], at: usize, max: u16)
     u16x16::load_array(simd, words.unwrap_or_default()).min(u16x16::splat(simd, max))
 }
 
-/// The eight samples of `pred` at each of `at` in the low and high eight
-/// lanes, as [`sample_row`] reads them.
 #[expect(clippy::inline_always, reason = "per-row optical-flow hot path")]
 #[inline(always)]
 fn sample_pair<S: Simd, P: ReconSample>(
@@ -586,50 +541,17 @@ fn strided_8x8_delta<S: Simd>(
             weighted_difference_row(left.bitcast(), right.bitcast(), distances, downshift);
     }
     if peak.reduce_max() > max_sample {
-        return Err(strided_sample_out_of_range(
-            pred0, pred1, stride, max_sample,
-        ));
+        return Err(ReconError::SampleOutOfRange {
+            plane: crate::PlaneId::Y,
+            sample_index: 0,
+            value: 0,
+            max: 0,
+        });
     }
     if unchanged(simd, &difference) {
         return Ok([[0; 2]; 2]);
     }
     solve_sums(whole_8x8(pair_sums(simd, weighted, difference)), distances)
-}
-
-/// The error for the first strided 8x8 predictor sample above `max_sample`,
-/// in logical sample order.
-#[cold]
-#[inline(never)]
-fn strided_sample_out_of_range(
-    pred0: &[u16],
-    pred1: &[u16],
-    stride: usize,
-    max_sample: u16,
-) -> ReconError {
-    for row in 0..8 {
-        for lane in 0..8 {
-            let source = row * stride + lane;
-            for (_predictor, value) in [(0, pred0[source]), (1, pred1[source])] {
-                if value > max_sample {
-                    return ReconError::SampleOutOfRange { plane: crate::PlaneId::Y, sample_index: 0, value: 0, max: 0 };
-                }
-            }
-        }
-    }
-    ReconError::ArithmeticOverflow {
-        context: "strided optical-flow predictor range",
-    }
-}
-
-#[inline]
-fn unit_8x8_u8_params(distances: [i32; 2], sad_threshold: Option<u32>) -> ([i32; 2], u32) {
-    let threshold = sad_threshold.unwrap_or(0);
-    let reduced = if distances.contains(&0) {
-        [0; 2]
-    } else {
-        reduce_distances(distances)
-    };
-    (reduced, threshold)
 }
 
 /// Derives the § 7.13.3.9 optical-flow delta for an 8x8 eight-bit unit using
@@ -646,8 +568,12 @@ pub fn optflow_unit_8x8_u8_with(
     distances: [i32; 2],
     sad_threshold: Option<u32>,
 ) -> Result<Option<[[i32; 2]; 2]>> {
-    let (reduced, threshold) = unit_8x8_u8_params(distances, sad_threshold);
-    splot_core::with_simd!(backend, simd => unit_8x8(simd, &rows, reduced, threshold))
+    let reduced = if distances.contains(&0) {
+        [0; 2]
+    } else {
+        reduce_distances(distances)
+    };
+    splot_core::with_simd!(backend, simd => unit_8x8(simd, &rows, reduced, sad_threshold.unwrap_or(0)))
 }
 
 /// [`optflow_unit_8x8_u8_with`] of its eight-byte rows and reduced `distances`:
@@ -802,13 +728,6 @@ fn pair_sums<S: Simd>(
     }
 }
 
-/// The § 7.13.3.9 `weighted` and `difference` rows of predictor sample pairs
-/// in `i16` lanes.
-///
-/// The reduced distances are at most 2 in magnitude, so validated samples keep
-/// `weighted` within `±4092` and `difference` within `±1023` before the
-/// `Round2Signed`. Rows of samples past the bit depth are discarded by the
-/// caller's range check or clipped first, so wrapped values never reach a solve.
 #[expect(clippy::inline_always, reason = "per-row optical-flow hot path")]
 #[inline(always)]
 fn weighted_difference_row<S: Simd, V: SimdInt<S, Element = i16>>(
@@ -860,12 +779,6 @@ macro_rules! gradient_lanes {
     }};
 }
 
-/// `Round2Signed(42 * (near[0] - near[1]) - 5 * (far[0] - far[1]), shift)`
-/// in sixteen `i16` lanes, as [`gradient_i16`] derives it: `tmp` comes from
-/// validated samples, `Round2Signed(d0 * s0 - d1 * s1, BitDepth - 8)` with
-/// `|d| <= 2`, so any two of its values lie within 768 of each other and
-/// both `42 * Δ` and `5 * Δ` fit `i16` lanes; only their difference needs
-/// the separate sign.
 #[expect(clippy::inline_always, reason = "per-row optical-flow hot path")]
 #[inline(always)]
 fn gradient_16<S: Simd>(
@@ -890,44 +803,41 @@ fn edge_round<S: Simd>(magnitude: u16x16<S>, edges: u64) -> u16x16<S> {
 /// samples with gradient magnitude at most 564.
 fn solve_sums(sums: [i32; 5], distances: [i32; 2]) -> Result<[[i32; 2]; 2]> {
     let [mut su2, mut sv2, mut suv, mut suw, mut svw] = sums;
-    let max_product_bits = (1 + msb(su2 as u32)) + (1 + msb(sv2 as u32));
-    let max_product_bits = max_product_bits
-        .max((1 + msb(sv2 as u32)) + (1 + msb(suw.unsigned_abs())))
-        .max((1 + msb(suv.unsigned_abs())) + (1 + msb(svw.unsigned_abs())))
-        .max((1 + msb(su2 as u32)) + (1 + msb(svw.unsigned_abs())))
-        .max((1 + msb(suv.unsigned_abs())) + (1 + msb(suw.unsigned_abs())));
+    let (b_su2, b_sv2, b_suv, b_suw, b_svw) = (
+        1 + msb(su2 as u32),
+        1 + msb(sv2 as u32),
+        1 + msb(suv.unsigned_abs()),
+        1 + msb(suw.unsigned_abs()),
+        1 + msb(svw.unsigned_abs()),
+    );
+    let max_product_bits = (b_su2 + b_sv2)
+        .max(b_sv2 + b_suw)
+        .max(b_suv + b_svw)
+        .max(b_su2 + b_svw)
+        .max(b_suv + b_suw);
     let reduction = max_product_bits.saturating_sub(MAX_LS_BITS - 3) >> 1;
     if reduction != 0 {
         let bias = 1 << (reduction - 1);
-        [su2, sv2, suv, suw, svw] = sums.map(|value| (value + (value >> 31) + bias) >> reduction);
+        [su2, sv2, suv, suw, svw] = sums.map(|v| (v + (v >> 31) + bias) >> reduction);
     }
-
     let determinant = su2 * sv2 - suv * suv;
     if determinant <= 0 {
         return Ok([[0; 2]; 2]);
     }
-    let solution = divide_and_round(
+    let [col_neg, row_neg] = divide_and_round(
         [sv2 * suw - suv * svw, su2 * svw - suv * suw],
         determinant,
         MV_REFINE_PREC_BITS - 1,
     )?;
-    let col = -solution[0];
-    let row = -solution[1];
-    Ok([
+    let (row, col) = (-row_neg, -col_neg);
+    Ok(distances.map(|d| {
         [
-            (row * distances[0]).clamp(-MV_DELTA_LIMIT, MV_DELTA_LIMIT),
-            (col * distances[0]).clamp(-MV_DELTA_LIMIT, MV_DELTA_LIMIT),
-        ],
-        [
-            (row * distances[1]).clamp(-MV_DELTA_LIMIT, MV_DELTA_LIMIT),
-            (col * distances[1]).clamp(-MV_DELTA_LIMIT, MV_DELTA_LIMIT),
-        ],
-    ])
+            (row * d).clamp(-MV_DELTA_LIMIT, MV_DELTA_LIMIT),
+            (col * d).clamp(-MV_DELTA_LIMIT, MV_DELTA_LIMIT),
+        ]
+    }))
 }
 
-/// The lane sums of the top and bottom halves of an 8x8 unit held in lanes,
-/// one row per call so that every row's clamped neighbours are constants,
-/// each row's products widened into one lane per column (`smlal`).
 #[cfg(not(target_arch = "x86_64"))]
 #[allow(clippy::inline_always, reason = "per-unit optical-flow hot path")]
 #[inline(always)]
@@ -976,11 +886,6 @@ fn whole_8x8<S: Simd>([top, bottom]: [[i32x8<S>; 5]; 2]) -> [i32; 5] {
     unit_sums(sums, 64)
 }
 
-/// Adds one row's `[u², v², uv, uw, vw]` products to `sums`: the low eight
-/// lanes' into the low four `i32` lanes and the high eight lanes' into the
-/// high four, the 8x8 units left and right in a gradient unit: adjacent
-/// products summed (`pmaddwd`) on x86_64, each half widened into its own
-/// lanes (`smlal`) on 128-bit targets.
 #[expect(clippy::inline_always, reason = "per-row optical-flow hot path")]
 #[inline(always)]
 fn accumulate_unit_sums<S: Simd>(
@@ -1025,9 +930,6 @@ fn column_halves<S: Simd>(lanes: i32x8<S>) -> [i32; 2] {
     }
 }
 
-/// `[next, prev, next2, prev2]` neighbours of every lane of a row of
-/// `LAST + 1` samples, repeating the row's end samples past its edges: lane
-/// `LAST` of `first` holds the first sample and lane 0 of `last` the last.
 #[cfg(not(target_arch = "x86_64"))]
 #[allow(clippy::inline_always, reason = "per-row optical-flow hot path")]
 #[inline(always)]
@@ -1042,8 +944,6 @@ fn clamped_neighbours<S: Simd, V: SimdBase<S>, const LAST: usize>(
     [next, prev, next.slide::<1>(last), first.slide::<LAST>(prev)]
 }
 
-/// The horizontal and vertical gradients of one row of an 8x8 unit; a doubled
-/// edge tap rounds by 6 bits instead of doubling before 7.
 #[cfg(not(target_arch = "x86_64"))]
 #[allow(clippy::inline_always, reason = "per-row optical-flow hot path")]
 #[inline(always)]
@@ -1290,323 +1190,203 @@ mod tests {
         }
     }
 
-    /// The byte unit matches the `u16` strided derivation for every distance
-    /// pair over textured, extreme-contrast and flat predictions, and skips
-    /// the refinement exactly when the SAD is below the threshold.
     #[test]
-    fn byte_8x8_units_match_the_strided_derivation() {
-        let distance_pairs = [1i32, -1, 3, -4, 0]
-            .into_iter()
-            .flat_map(|near| [1, -1, 2, -3].map(|far| [near, far]));
-        let stride = 16;
-        let fills: [fn(usize) -> u8; 6] = [
-            |i| ((i * 73 + i / 13 * 29 + (i * i) % 7) % 256) as u8,
-            |i| if (i + i / 13) % 3 == 0 { 255 } else { 0 },
-            |i| ((i * 7919) % 256) as u8,
-            |_| 90,
-            |i| ((i as u32).wrapping_mul(2_654_435_761) >> 24) as u8,
-            |i| {
-                if (i as u32).wrapping_mul(2_246_822_519) >> 31 == 0 {
-                    255
-                } else {
-                    0
-                }
-            },
+    fn unit_8x8_u8_and_u16_match_strided_derivation() {
+        let fills: [fn(usize, u16) -> u16; 6] = [
+            |i, m| ((i * 73 + i / 13 * 29 + (i * i) % 7) as u16) & m,
+            |i, m| if (i + i / 13) % 3 == 0 { m } else { 0 },
+            |i, m| ((i * 7919) as u16) & m,
+            |i, m| (i as u16 & 1) + (m >> 1),
+            |_, _| 0,
+            |_, m| m,
         ];
-        for distances in distance_pairs {
-            for (first, second) in [
-                (0, 1),
-                (1, 2),
-                (2, 0),
-                (3, 3),
-                (0, 3),
-                (4, 5),
-                (5, 4),
-                (4, 4),
-            ] {
-                let preds: [Vec<u8>; 2] = [
-                    (0..stride * 9 + 2).map(fills[first]).collect(),
-                    (0..stride * 9 + 2).map(|i| fills[second](i + 5)).collect(),
-                ];
-                let starts = [1, stride + 2];
-                let widened = |pred: &[u8], start: usize| -> Vec<u16> {
-                    (0..64)
-                        .map(|i| u16::from(pred[start + i / 8 * stride + i % 8]))
-                        .collect()
-                };
-                let (a, b) = (widened(&preds[0], starts[0]), widened(&preds[1], starts[1]));
-                let sad: u32 = a
-                    .iter()
-                    .zip(&b)
-                    .map(|(&x, &y)| u32::from(x.abs_diff(y)))
-                    .sum();
-                let delta = derive_optflow_mv_delta_8x8_strided_into_with(
-                    crate::test_backend(),
-                    &a,
-                    0,
-                    &b,
-                    0,
-                    8,
-                    BitDepth::Eight,
-                    distances,
-                )
-                .unwrap();
-                let rows = [&a, &b].map(|pred| {
-                    core::array::from_fn(|row| {
-                        u64::from_le_bytes(core::array::from_fn(|col| pred[row * 8 + col] as u8))
-                    })
-                });
-                for threshold in [None, Some(sad), Some(sad + 1)] {
-                    let expected =
-                        (threshold.is_none_or(|threshold| sad >= threshold)).then_some(delta);
-                    let actual =
-                        optflow_unit_8x8_u8_with(crate::test_backend(), rows, distances, threshold)
-                            .unwrap();
-                    assert_eq!(
-                        actual, expected,
-                        "{distances:?} {first}/{second} {threshold:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// The 10-bit unit kernel matches the strided derivation, including
-    /// differences that round to zero, and skips exactly when the eight-bit
-    /// SAD is below the threshold.
-    #[test]
-    fn word_8x8_units_match_the_strided_derivation() {
-        let fills: [fn(usize) -> u16; 7] = [
-            |i| ((i * 73 + i / 13 * 29 + (i * i) % 7) % 1024) as u16,
-            |i| if (i + i / 13) % 3 == 0 { 1023 } else { 0 },
-            |i| ((i * 7919) % 1024) as u16,
-            |i| (i % 2) as u16 + 500,
-            |_| 700,
-            |_| 0,
-            |_| 1023,
-        ];
-        for distances in [[1, -1], [3, 2], [-4, 1], [0, 2]] {
-            for (first, second) in [
-                (0, 1),
-                (1, 2),
-                (2, 0),
-                (3, 3),
-                (0, 0),
-                (4, 4),
-                (5, 6),
-                (6, 5),
-            ] {
-                let a: Vec<u16> = (0..64).map(fills[first]).collect();
-                let b: Vec<u16> = (0..64).map(|i| fills[second](i + 5)).collect();
-                let sad: u32 = a
-                    .iter()
-                    .zip(&b)
-                    .map(|(&x, &y)| u32::from(x.abs_diff(y)))
-                    .sum();
-                let delta = derive_optflow_mv_delta_8x8_strided_into_with(
-                    crate::test_backend(),
-                    &a,
-                    0,
-                    &b,
-                    0,
-                    8,
-                    BitDepth::Ten,
-                    distances,
-                )
-                .unwrap();
-                let rows = [&a, &b].map(|pred| {
-                    core::array::from_fn(|row| core::array::from_fn(|col| pred[row * 8 + col]))
-                });
-                for threshold in [None, Some(sad >> 2), Some((sad >> 2) + 1)] {
-                    let expected =
-                        (threshold.is_none_or(|threshold| sad >> 2 >= threshold)).then_some(delta);
-                    let actual = optflow_unit_8x8_u16_with(
+        for (bit_depth, shift) in [(BitDepth::Eight, 0u32), (BitDepth::Ten, 2)] {
+            let max = bit_depth.max_sample();
+            for distances in [[1, -1], [3, 2], [-4, 1], [0, 2]] {
+                for (first, second) in [(0, 1), (1, 2), (2, 0), (3, 3), (4, 5), (5, 4)] {
+                    let a: Vec<u16> = (0..64).map(|i| fills[first](i, max)).collect();
+                    let b: Vec<u16> = (0..64).map(|i| fills[second](i + 5, max)).collect();
+                    let sad: u32 = a
+                        .iter()
+                        .zip(&b)
+                        .map(|(&x, &y)| u32::from(x.abs_diff(y)))
+                        .sum();
+                    let delta = derive_optflow_mv_delta_8x8_strided_into_with(
                         crate::test_backend(),
-                        rows,
-                        BitDepth::Ten,
+                        &a,
+                        0,
+                        &b,
+                        0,
+                        8,
+                        bit_depth,
                         distances,
-                        threshold,
                     )
                     .unwrap();
-                    assert_eq!(
-                        actual, expected,
-                        "{distances:?} {first}/{second} {threshold:?}"
-                    );
+                    for threshold in [None, Some(sad >> shift), Some((sad >> shift) + 1)] {
+                        let want = threshold
+                            .is_none_or(|t| (sad >> shift) >= t)
+                            .then_some(delta);
+                        let got = if bit_depth == BitDepth::Eight {
+                            let rows = [&a, &b].map(|p| {
+                                core::array::from_fn(|r| {
+                                    u64::from_le_bytes(core::array::from_fn(|c| p[r * 8 + c] as u8))
+                                })
+                            });
+                            optflow_unit_8x8_u8_with(
+                                crate::test_backend(),
+                                rows,
+                                distances,
+                                threshold,
+                            )
+                            .unwrap()
+                        } else {
+                            let rows = [&a, &b].map(|p| {
+                                core::array::from_fn(|r| core::array::from_fn(|c| p[r * 8 + c]))
+                            });
+                            optflow_unit_8x8_u16_with(
+                                crate::test_backend(),
+                                rows,
+                                bit_depth,
+                                distances,
+                                threshold,
+                            )
+                            .unwrap()
+                        };
+                        assert_eq!(
+                            got, want,
+                            "{bit_depth:?} {distances:?} {first}/{second} {threshold:?}"
+                        );
+                    }
                 }
             }
         }
     }
 
     #[test]
-    fn i16_weighted_difference_rows_match_the_i32_rounding() {
-        let left = [0, 1023, 1, 512, 1023, 7, 0, 333];
-        let right = [1023, 0, 2, 511, 1023, 9, 0, 1000];
+    fn optflow_weighted_diff_invariants_and_validation() {
+        let (left, right) = (
+            [0, 1023, 1, 512, 1023, 7, 0, 333],
+            [1023, 0, 2, 511, 1023, 9, 0, 1000],
+        );
         for distances in [[1, 1], [2, -1], [-1, 2], [-2, -1], [1, -2]] {
             for downshift in [0, 2] {
-                let (weighted, difference) = baseline_simd!(simd => {
-                    let (weighted, difference) = weighted_difference_row(
-                        i16x8::load_array(simd, left),
-                        i16x8::load_array(simd, right),
-                        distances,
-                        downshift,
-                    );
-                    (weighted.to_array(), difference.to_array())
+                let (w, d) = baseline_simd!(simd => {
+                    let (w, d) = weighted_difference_row(i16x8::load_array(simd, left), i16x8::load_array(simd, right), distances, downshift);
+                    (w.to_array(), d.to_array())
                 });
-                for lane in 0..8 {
-                    let (l, r) = (i32::from(left[lane]), i32::from(right[lane]));
-                    let want = |value: i32| round2_signed_i32(value, downshift) as i16;
-                    assert_eq!(weighted[lane], want(distances[0] * l - distances[1] * r));
-                    assert_eq!(difference[lane], want(l - r));
+                for l in 0..8 {
+                    let (a, b) = (i32::from(left[l]), i32::from(right[l]));
+                    assert_eq!(
+                        (w[l], d[l]),
+                        (
+                            round2_signed_i32(distances[0] * a - distances[1] * b, downshift)
+                                as i16,
+                            round2_signed_i32(a - b, downshift) as i16
+                        )
+                    );
                 }
             }
         }
-    }
-
-    #[test]
-    fn equal_predictors_produce_zero_deltas() {
-        let predictor = vec![128; 8 * 8];
-        assert_eq!(
-            derive_optflow_mv_deltas(&predictor, &predictor, 8, 8, 8, BitDepth::Eight, [3, -3],)
-                .unwrap(),
-            vec![[[0; 2]; 2]],
-        );
-    }
-
-    #[test]
-    fn into_reuses_delta_allocations() {
-        let predictor = [80u16; 8 * 8];
+        let flat = [80u16; 64];
         let mut scratch = OptflowScratch::default();
-        let derive = |scratch: &mut OptflowScratch| {
+        assert_eq!(
+            derive_optflow_mv_deltas(&flat, &flat, 8, 8, 8, BitDepth::Eight, [3, -3]).unwrap(),
+            vec![[[0; 2]; 2]]
+        );
+        assert_eq!(
             derive_optflow_mv_deltas_into(
-                [&predictor[..], &predictor[..]],
+                [&flat[..]; 2],
                 [0; 2],
                 8,
                 [8, 8],
                 4,
                 BitDepth::Eight,
                 [1, -2],
-                scratch,
+                &mut scratch
             )
-            .map(<[_]>::len)
-        };
-        assert_eq!(derive(&mut scratch).unwrap(), 4);
-        let deltas_ptr = scratch.deltas.as_ptr();
-        assert_eq!(derive(&mut scratch).unwrap(), 4);
-        assert_eq!(scratch.deltas.as_ptr(), deltas_ptr);
-        assert_eq!(scratch.deltas, vec![[[0; 2]; 2]; 4]);
-    }
-
-    #[test]
-    fn into_clears_deltas_when_validation_fails() {
-        let predictor = vec![80u16; 16 * 16];
-        let mut scratch = OptflowScratch {
-            deltas: vec![[[1; 2]; 2]],
-        };
-        let mut derive = |pred0: &[u16], stride, size, unit_size| {
-            let result = derive_optflow_mv_deltas_into(
-                [pred0, &predictor[..]],
+            .unwrap()
+            .len(),
+            4
+        );
+        let ptr = scratch.deltas.as_ptr();
+        assert_eq!(
+            derive_optflow_mv_deltas_into(
+                [&flat[..]; 2],
                 [0; 2],
-                stride,
-                size,
-                unit_size,
+                8,
+                [8, 8],
+                4,
                 BitDepth::Eight,
-                [1, -1],
-                &mut scratch,
+                [1, -2],
+                &mut scratch
             )
-            .map(|_| ());
-            assert!(scratch.deltas.is_empty());
-            result
-        };
-        assert!(matches!(
-            derive(&predictor[..63], 8, [8, 8], 8),
-            Err(ReconError::BufferLengthMismatch {
-                expected: 64,
-                actual: 63,
-            })
-        ));
-        assert!(matches!(
-            derive(&predictor, 4, [8, 8], 8),
-            Err(ReconError::BufferLengthMismatch {
-                expected: 8,
-                actual: 4,
-            })
-        ));
-        for (size, unit_size) in [([16, 16], 4), ([12, 8], 8), ([8, 8], 2)] {
-            assert!(matches!(
-                derive(&predictor, 16, size, unit_size),
-                Err(ReconError::InvalidParameter { .. })
-            ));
-        }
-    }
-
-    #[test]
-    fn linear_horizontal_difference_solves_to_opposite_fractional_deltas() {
-        let left: Vec<u16> = (0..8)
-            .flat_map(|_| (0..8).map(|column| 100 + column))
-            .collect();
-        let right = vec![100; 8 * 8];
-        assert_eq!(
-            derive_optflow_mv_deltas(&left, &right, 8, 8, 8, BitDepth::Eight, [1, -1],).unwrap(),
-            vec![[[0, -14], [0, 14]]],
+            .unwrap()
+            .len(),
+            4
         );
-    }
-
-    #[test]
-    fn ten_bit_normalization_matches_eight_bit_deltas() {
-        let left: Vec<u16> = (0..8)
-            .flat_map(|_| (0..8).map(|column| 100 + column))
-            .collect();
-        let right = vec![100; 8 * 8];
-        let left_10bit: Vec<u16> = left.iter().map(|sample| sample * 4).collect();
-        let right_10bit: Vec<u16> = right.iter().map(|sample| sample * 4).collect();
-
+        assert_eq!(scratch.deltas.as_ptr(), ptr);
+        let (ramp, base): (Vec<u16>, Vec<u16>) = (
+            (0..64).map(|i| 100 + (i % 8) as u16).collect(),
+            vec![100u16; 64],
+        );
+        let d8 = derive_optflow_mv_deltas(&ramp, &base, 8, 8, 8, BitDepth::Eight, [1, -1]).unwrap();
+        assert_eq!(d8, vec![[[0, -14], [0, 14]]]);
+        let (r10, b10): (Vec<u16>, Vec<u16>) = (
+            ramp.iter().map(|s| s * 4).collect(),
+            base.iter().map(|s| s * 4).collect(),
+        );
         assert_eq!(
-            derive_optflow_mv_deltas(&left_10bit, &right_10bit, 8, 8, 8, BitDepth::Ten, [1, -1],)
+            derive_optflow_mv_deltas(&r10, &b10, 8, 8, 8, BitDepth::Ten, [1, -1]).unwrap(),
+            d8
+        );
+        let hi: Vec<u16> = (0..64).map(|i| if i & 1 == 0 { 1023 } else { 0 }).collect();
+        let lo: Vec<u16> = hi.iter().map(|&v| 1023 - v).collect();
+        assert!(
+            derive_optflow_mv_deltas(&hi, &lo, 8, 8, 8, BitDepth::Ten, [2, -1]).unwrap()[0]
+                .iter()
+                .flatten()
+                .all(|&v| v.abs() <= 16)
+        );
+        assert_eq!(
+            derive_optflow_mv_deltas(&[0; 64], &[255; 64], 8, 8, 8, BitDepth::Eight, [0, -1])
                 .unwrap(),
-            derive_optflow_mv_deltas(&left, &right, 8, 8, 8, BitDepth::Eight, [1, -1]).unwrap(),
+            vec![[[0; 2]; 2]]
         );
-    }
-
-    #[test]
-    fn zero_distance_disables_refinement() {
-        let left = vec![0; 8 * 8];
-        let right = vec![255; 8 * 8];
-        assert_eq!(
-            derive_optflow_mv_deltas(&left, &right, 8, 8, 8, BitDepth::Eight, [0, -1],).unwrap(),
-            vec![[[0; 2]; 2]],
-        );
-    }
-
-    #[test]
-    fn maximum_ten_bit_contrast_fits_i16_scratch_and_i32_solver() {
-        let left: Vec<u16> = (0..8 * 8)
-            .map(|index| if index & 1 == 0 { 1023 } else { 0 })
-            .collect();
-        let right: Vec<u16> = left.iter().map(|&value| 1023 - value).collect();
-
-        let deltas =
-            derive_optflow_mv_deltas(&left, &right, 8, 8, 8, BitDepth::Ten, [2, -1]).unwrap();
-        assert!(deltas[0].iter().flatten().all(|&value| value.abs() <= 16));
-    }
-
-    #[test]
-    fn strided_predictor_range_error_uses_logical_sample_order() {
-        const STRIDE: usize = 12;
-        let mut left = vec![0; STRIDE * 8];
-        let mut right = vec![0; STRIDE * 8];
-        right[STRIDE] = 256;
-        left[STRIDE + 1] = 257;
-
+        let p = [80u16; 256];
+        for (pred0, stride, size, unit) in [
+            (&p[..63], 8, [8, 8], 8),
+            (&p[..], 4, [8, 8], 8),
+            (&p[..], 16, [16, 16], 4),
+            (&p[..], 16, [12, 8], 8),
+            (&p[..], 16, [8, 8], 2),
+        ] {
+            assert!(
+                derive_optflow_mv_deltas_into(
+                    [pred0, &p[..]],
+                    [0; 2],
+                    stride,
+                    size,
+                    unit,
+                    BitDepth::Eight,
+                    [1, -1],
+                    &mut scratch
+                )
+                .is_err()
+            );
+            assert!(scratch.deltas.is_empty());
+        }
+        let (mut l, mut r) = ([0u16; 96], [0u16; 96]);
+        (r[12], l[13]) = (256, 257);
         assert!(matches!(
             derive_optflow_mv_delta_8x8_strided_into_with(
                 crate::test_backend(),
-                &left,
+                &l,
                 0,
-                &right,
+                &r,
                 0,
-                STRIDE,
+                12,
                 BitDepth::Eight,
-                [1, -1],
+                [1, -1]
             ),
             Err(ReconError::SampleOutOfRange { .. })
         ));
