@@ -162,41 +162,36 @@ pub(super) fn tile_group_structure_checks(
         );
         return;
     }
-    if is_first && structure.tile_start_and_end_present_flag && structure.tg_start != 0 {
+    let (s, e) = (structure.tg_start, structure.tg_end);
+    if is_first && structure.tile_start_and_end_present_flag && s != 0 {
         err(
             "tile-group/first-tg-start-not-zero",
             "6.18",
             format!(
-                "the first tile group codes tg_start={}, but §6.18 requires tg_start to equal TileNum at tile_group_payload, which is 0 for the first tile group of the coded frame (§5.19 mirror :3956)",
-                structure.tg_start
+                "the first tile group codes tg_start={s}, but §6.18 requires tg_start to equal TileNum at tile_group_payload, which is 0 for the first tile group of the coded frame (§5.19 mirror :3956)"
             ),
         );
     }
-    if structure.tg_end < structure.tg_start {
+    if e < s {
         err(
             "tile-group/tg-end-before-tg-start",
             "6.18",
             format!(
-                "the tile group codes tg_end={} < tg_start={}, but §6.18 requires tg_end to be greater than or equal to tg_start",
-                structure.tg_end, structure.tg_start
+                "the tile group codes tg_end={e} < tg_start={s}, but §6.18 requires tg_end to be greater than or equal to tg_start"
             ),
         );
     }
-    if structure.tile_start_and_end_present_flag
-        && num_tiles > 0
-        && structure.tg_end > num_tiles - 1
-    {
+    if structure.tile_start_and_end_present_flag && num_tiles > 0 && e >= num_tiles {
         err(
             "tile-group/tg-end-out-of-range",
             "6.18",
             format!(
-                "the tile group codes tg_end={}, which exceeds NumTiles-1={} (§6.18: tg_end is a zero-based tile index and the last tile group's tg_end is NumTiles-1)",
-                structure.tg_end,
+                "the tile group codes tg_end={e}, which exceeds NumTiles-1={} (§6.18: tg_end is a zero-based tile index and the last tile group's tg_end is NumTiles-1)",
                 num_tiles - 1
             ),
         );
     }
-    if structure.tg_end >= structure.tg_start && (num_tiles == 0 || structure.tg_end < num_tiles) {
+    if e >= s && (num_tiles == 0 || e < num_tiles) {
         tile_group_framing_checks(obu, &structure, tile_size_bytes_field, report);
     }
 }
@@ -277,41 +272,44 @@ pub(super) fn tile_group_framing_checks(
 }
 
 pub(super) fn frame_tile_info_checks(
-    tile_info: &TileInfo,
+    t: &TileInfo,
     obu: &ObuEnvelope<'_>,
     report: &mut ValidationReport,
 ) {
-    let checks = [
+    let mut err = |rule, msg| report.err(rule, "6.17.7.2", obu.offset, msg);
+    for (val, max, name, max_name, rule) in [
         (
-            tile_info.tile_cols > MAX_TILE_COLS,
+            t.tile_cols,
+            MAX_TILE_COLS,
+            "TileCols",
+            "MAX_TILE_COLS",
             "frame-header/tile-cols-out-of-range",
-            format!(
-                "tile_info() derives TileCols {}, which must be less than or equal to MAX_TILE_COLS ({MAX_TILE_COLS})",
-                tile_info.tile_cols
-            ),
         ),
         (
-            tile_info.tile_rows > MAX_TILE_ROWS,
+            t.tile_rows,
+            MAX_TILE_ROWS,
+            "TileRows",
+            "MAX_TILE_ROWS",
             "frame-header/tile-rows-out-of-range",
-            format!(
-                "tile_info() derives TileRows {}, which must be less than or equal to MAX_TILE_ROWS ({MAX_TILE_ROWS})",
-                tile_info.tile_rows
-            ),
         ),
-        (
-            u64::from(tile_info.context_update_tile_id)
-                >= u64::from(tile_info.tile_cols) * u64::from(tile_info.tile_rows),
+    ] {
+        if val > max {
+            err(
+                rule,
+                format!(
+                    "tile_info() derives {name} {val}, which must be less than or equal to {max_name} ({max})"
+                ),
+            );
+        }
+    }
+    if u64::from(t.context_update_tile_id) >= u64::from(t.tile_cols) * u64::from(t.tile_rows) {
+        err(
             "frame-header/context-update-tile-id-out-of-range",
             format!(
                 "context_update_tile_id {} must be less than TileCols * TileRows ({} * {})",
-                tile_info.context_update_tile_id, tile_info.tile_cols, tile_info.tile_rows
+                t.context_update_tile_id, t.tile_cols, t.tile_rows
             ),
-        ),
-    ];
-    for (failed, rule, msg) in checks {
-        if failed {
-            report.err(rule, "6.17.7.2", obu.offset, msg);
-        }
+        );
     }
 }
 
@@ -357,8 +355,14 @@ pub(super) enum FrameRefUpdate {
 }
 
 impl ReferenceStateTracker {
-    pub(super) fn apply(&mut self, xlayer: ExtendedLayerId, update: &FrameRefUpdate) {
-        let layer = self.layers[usize::from(xlayer.get())].get_or_insert_default();
+    pub(super) fn apply(
+        &mut self,
+        header: ObuHeader,
+        first_picture_in_tu: bool,
+        update: &FrameRefUpdate,
+    ) {
+        let layer =
+            self.layers[usize::from(header.extended_layer_id.get())].get_or_insert_default();
         match update {
             FrameRefUpdate::Refresh {
                 clk_reset,
@@ -381,6 +385,14 @@ impl ReferenceStateTracker {
                     saved_gm.0,
                     saved_gm.1,
                 );
+                if clk_reset.is_none() {
+                    layer.note_open_loop_frame(
+                        header.embedded_layer_id,
+                        header.obu_type,
+                        first_picture_in_tu,
+                        *refresh_frame_flags,
+                    );
+                }
             }
             FrameRefUpdate::SefNoUpdate => {}
             FrameRefUpdate::PoisonAll => layer.poison_all(),
@@ -391,20 +403,13 @@ impl ReferenceStateTracker {
         self.layers[usize::from(xlayer.get())].as_deref()
     }
 
-    pub(super) fn layer_mut(
-        &mut self,
-        xlayer: ExtendedLayerId,
-    ) -> Option<&mut ReferenceHeaderState> {
-        self.layers[usize::from(xlayer.get())].as_deref_mut()
-    }
-
     pub(super) fn prepare_for_frame(
         &mut self,
         xlayer: ExtendedLayerId,
         obu_type: ObuType,
         first_picture_in_tu: bool,
     ) {
-        if let Some(layer) = self.layer_mut(xlayer) {
+        if let Some(layer) = self.layers[usize::from(xlayer.get())].as_deref_mut() {
             layer.prepare_for_frame(obu_type, first_picture_in_tu);
         }
     }
@@ -450,24 +455,9 @@ impl ValidatorContext {
     }
 
     pub(super) fn commit_pending_ref_update(&mut self) {
-        let Some((header, first_picture_in_tu, update)) = self.pending_ref_update.take() else {
-            return;
-        };
-        self.reference_state
-            .apply(header.extended_layer_id, &update);
-        if let FrameRefUpdate::Refresh {
-            clk_reset: None,
-            refresh_frame_flags,
-            ..
-        } = update
-            && let Some(layer) = self.reference_state.layer_mut(header.extended_layer_id)
-        {
-            layer.note_open_loop_frame(
-                header.embedded_layer_id,
-                header.obu_type,
-                first_picture_in_tu,
-                refresh_frame_flags,
-            );
+        if let Some((header, first_picture_in_tu, update)) = self.pending_ref_update.take() {
+            self.reference_state
+                .apply(header, first_picture_in_tu, &update);
         }
     }
 
@@ -603,25 +593,28 @@ impl ValidatorContext {
             );
         }
         if let Some(size) = core.frame_size
-            && let Some((idx, facts)) = inter.ref_frame_idx.iter().find_map(|&idx| {
+            && let Some(detail) = inter.ref_frame_idx.iter().find_map(|&idx| {
                 let RefSlotState::Valid(f) = self.reference_state.slot(xlayer, idx as usize) else {
                     return None;
                 };
-                (size.width.saturating_mul(2) < f.width
-                    || size.height.saturating_mul(2) < f.height
-                    || size.width > f.width.saturating_mul(16)
-                    || size.height > f.height.saturating_mul(16))
-                .then_some((idx, f))
+                let axes = [
+                    ("Width", "width", size.width, f.width),
+                    ("Height", "height", size.height, f.height),
+                ];
+                axes.iter()
+                    .find_map(|&(u, l, c, r)| {
+                        let two = c.saturating_mul(2);
+                        (two < r).then(|| format!("2*Frame{u} ({two}) < RefFrame{u}[{idx}] ({r}) — an inter frame may upscale a reference by at most 2x in {l}"))
+                    })
+                    .or_else(|| {
+                        axes.iter().find_map(|&(u, l, c, r)| {
+                            let max = r.saturating_mul(16);
+                            (c > max).then(|| format!("Frame{u} ({c}) > 16*RefFrame{u}[{idx}] ({max}) — an inter frame may downscale a reference by at most 16x in {l}"))
+                        })
+                    })
             })
         {
-            err(
-                "frame-header/ref-frame-scale-ratio",
-                "6.17.2",
-                format!(
-                    "inter frame {}x{} reference slot {idx} ({}x{}) violates 1/16..=2x scaling ratio",
-                    size.width, size.height, facts.width, facts.height
-                ),
-            );
+            err("frame-header/ref-frame-scale-ratio", "6.17.2", format!("inter frame reference scaling is out of range: {detail} (§6.17.2 requires every ref_frame_idx[i] reference to satisfy FrameWidth/16 <= RefFrameWidth <= 2*FrameWidth and likewise for height, once the frame size is determined)"));
         }
         if inter.use_bru == Some(true)
             && let Some(bru_ref) = inter.bru_ref
@@ -660,11 +653,15 @@ impl ValidatorContext {
                 (!lt.is_some_and(|id| core.ref_long_term_ids.contains(&id))).then_some((idx, lt))
             })
         {
+            let desc = slot_lt.map_or_else(
+                || "RefLongTermId -1 (not a long-term reference frame)".to_owned(),
+                |id| format!("RefLongTermId {id}"),
+            );
             err(
                 "frame-header/ras-ref-long-term-id-not-in-use",
                 "6.17.2",
                 format!(
-                    "OBU_RAS_FRAME slot {idx} RefLongTermId {slot_lt:?} is not in ref_long_term_ids {:?}",
+                    "OBU_RAS_FRAME ref_frame_idx selects reference slot {idx} whose modeled {desc} is not in the frame's ref_long_term_id list {:?} (§6.17.2: long_term_id_in_use(RefLongTermId[ref_frame_idx[i]]) must equal 1 — a RAS frame may reference only long-term frames it lists)",
                     core.ref_long_term_ids
                 ),
             );
@@ -683,7 +680,7 @@ impl ValidatorContext {
                 "frame-header/tip-ref-pair-ineligible-frame-type",
                 "7.9",
                 format!(
-                    "TIP frame ClosestPast (slot {past_slot}, {}) / ClosestFuture (slot {future_slot}, {}) pair has no inter-eligible reference",
+                    "TIP frame has no inter-eligible reference in its ClosestPast (slot {past_slot}, {}) / ClosestFuture (slot {future_slot}, {}) pair (§7.9 / §7.10.1 requires is_ref_motion_field_eligible_by_frame_type for at least one of the two — neither KEY_FRAME nor INTRA_ONLY_FRAME)",
                     past.frame_type.label(),
                     future.frame_type.label(),
                 ),
