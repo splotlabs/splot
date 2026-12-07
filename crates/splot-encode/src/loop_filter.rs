@@ -67,19 +67,29 @@ pub(crate) const CDEF_LADDER: [(u8, u8); 16] = [
 const CDEF_SET_HEADER_BITS: u32 = 12;
 
 #[cfg(test)]
-static PARALLEL_DEBLOCK_TRIALS: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-static PARALLEL_CDEF_TRIALS: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
+#[derive(Default)]
+struct TrialCounts {
+    deblock: core::sync::atomic::AtomicUsize,
+    cdef: core::sync::atomic::AtomicUsize,
+}
 
 #[cfg(test)]
-fn record_worker_trial(counter: &core::sync::atomic::AtomicUsize) {
-    if std::thread::current()
-        .name()
-        .is_some_and(|name| name.starts_with("splot-worker-"))
+thread_local! {
+    static ACTIVE_TRIAL_COUNTS: core::cell::RefCell<Option<std::sync::Arc<TrialCounts>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record_worker_trial(
+    counts: Option<&std::sync::Arc<TrialCounts>>,
+    field: fn(&TrialCounts) -> &core::sync::atomic::AtomicUsize,
+) {
+    if let Some(counts) = counts
+        && std::thread::current()
+            .name()
+            .is_some_and(|name| name.starts_with("splot-worker-"))
     {
-        counter.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        field(counts).fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -466,6 +476,8 @@ pub(crate) fn finish_frame(
         refs,
         pool,
         cancel,
+        #[cfg(test)]
+        trial_counts: ACTIVE_TRIAL_COUNTS.with(|slot| slot.borrow().clone()),
     };
     let (params, syntax) = search.run(preset)?;
     cancel.check()?;
@@ -550,6 +562,8 @@ struct Search<'a> {
     refs: &'a EncoderReferences,
     pool: Option<&'a WorkerPool>,
     cancel: &'a crate::cancel::CancelToken,
+    #[cfg(test)]
+    trial_counts: Option<std::sync::Arc<TrialCounts>>,
 }
 
 impl Search<'_> {
@@ -688,7 +702,7 @@ impl Search<'_> {
     fn trial_sse(&self, trials: Vec<FrameFilterParams>, luma_only: bool) -> Result<Vec<[u64; 3]>> {
         map_tiles(self.pool, trials, |params| {
             #[cfg(test)]
-            record_worker_trial(&PARALLEL_DEBLOCK_TRIALS);
+            record_worker_trial(self.trial_counts.as_ref(), |c| &c.deblock);
             let frame = self.filtered(&params, self.recon, &[])?;
             Ok(if luma_only {
                 [self.sse(&frame, 0, (0, 0, usize::MAX, usize::MAX)), 0, 0]
@@ -814,7 +828,7 @@ impl Search<'_> {
         // sse[candidate][unit] as (luma, chroma).
         let sse = map_tiles(self.pool, candidates.clone(), |(pri, sec)| {
             #[cfg(test)]
-            record_worker_trial(&PARALLEL_CDEF_TRIALS);
+            record_worker_trial(self.trial_counts.as_ref(), |c| &c.cdef);
             let (uv_pri, uv_sec) = uv_strengths((pri, sec));
             let set = CdefStrengthSet {
                 y_pri_strength: pri,

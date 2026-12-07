@@ -439,6 +439,13 @@ fn large_chroma_lr_units_decode_to_the_encoder_recon() {
 /// reconstructions across 1, 2, and 8 worker threads.
 #[test]
 fn parallel_cdef_and_deblocking_match_across_thread_counts() {
+    struct TrialCountGuard;
+    impl Drop for TrialCountGuard {
+        fn drop(&mut self) {
+            super::ACTIVE_TRIAL_COUNTS.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
     let encode_with_threads =
         |case: (u32, u32, BitDepth, u8, u16), overrides: &[(&str, &str)], threads: usize| {
             let (width, height, bit_depth, preset, qp) = case;
@@ -451,14 +458,28 @@ fn parallel_cdef_and_deblocking_match_across_thread_counts() {
                 .iter()
                 .map(|&(field, value)| (field.into(), value.into()))
                 .collect();
-            IntraFrameCoder::new(&config)
+            let counts = std::sync::Arc::new(super::TrialCounts::default());
+            super::ACTIVE_TRIAL_COUNTS
+                .with(|slot| *slot.borrow_mut() = Some(std::sync::Arc::clone(&counts)));
+            let _guard = TrialCountGuard;
+            let coded = IntraFrameCoder::new(&config)
                 .unwrap()
                 .encode_frame(&source(&config, 7), &crate::gop::plan(0, config.keyint), qp)
-                .unwrap()
+                .unwrap();
+            (
+                coded,
+                counts.deblock.load(core::sync::atomic::Ordering::Relaxed),
+                counts.cdef.load(core::sync::atomic::Ordering::Relaxed),
+            )
         };
 
     let check = |index: usize, case: (u32, u32, BitDepth, u8, u16), overrides: &[(&str, &str)]| {
-        let baseline = encode_with_threads(case, overrides, 1);
+        let (baseline, deblock_1t, cdef_1t) = encode_with_threads(case, overrides, 1);
+        assert_eq!(
+            (deblock_1t, cdef_1t),
+            (0, 0),
+            "case {index}: 1T should run trials on the calling thread"
+        );
         let (_, core) = headers(&baseline.temporal_unit);
         assert!(
             core.deblocking_filter_params
@@ -472,16 +493,7 @@ fn parallel_cdef_and_deblocking_match_across_thread_counts() {
             "case {index}: expected CDEF enabled"
         );
         for threads in [2, 8] {
-            let deblock_before =
-                super::PARALLEL_DEBLOCK_TRIALS.load(core::sync::atomic::Ordering::Relaxed);
-            let cdef_before =
-                super::PARALLEL_CDEF_TRIALS.load(core::sync::atomic::Ordering::Relaxed);
-            let parallel = encode_with_threads(case, overrides, threads);
-            let deblock_ran = super::PARALLEL_DEBLOCK_TRIALS
-                .load(core::sync::atomic::Ordering::Relaxed)
-                - deblock_before;
-            let cdef_ran = super::PARALLEL_CDEF_TRIALS.load(core::sync::atomic::Ordering::Relaxed)
-                - cdef_before;
+            let (parallel, deblock_ran, cdef_ran) = encode_with_threads(case, overrides, threads);
             assert!(
                 deblock_ran >= 3,
                 "case {index} threads {threads}: expected worker-pool deblock trials, got {deblock_ran}"
