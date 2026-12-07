@@ -412,7 +412,7 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
         luma_stats(input, &units).unwrap() == expected[0],
         "{context}: luma"
     );
-    let [u, v] = chroma_stats(input, &units).unwrap();
+    let [u, v] = chroma_stats(input, &units, [true, true]).unwrap();
     assert!(u == expected[1], "{context}: U");
     assert!(v == expected[2], "{context}: V");
     let (singles, totals) =

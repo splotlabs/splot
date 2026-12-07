@@ -366,6 +366,8 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
             pool: None,
             reuse: None,
             reuse_blocks: false,
+            fast: false,
+            trial_counts: None,
         };
         let max = config.bit_depth.max_sample();
         for plane in 0..3 {
@@ -437,13 +439,6 @@ fn large_chroma_lr_units_decode_to_the_encoder_recon() {
 /// reconstructions across 1, 2, and 8 worker threads.
 #[test]
 fn parallel_cdef_and_deblocking_match_across_thread_counts() {
-    struct TrialCountGuard;
-    impl Drop for TrialCountGuard {
-        fn drop(&mut self) {
-            super::ACTIVE_TRIAL_COUNTS.with(|slot| *slot.borrow_mut() = None);
-        }
-    }
-
     let encode_with_threads =
         |case: (u32, u32, BitDepth, u8, u16), overrides: &[(&str, &str)], threads: usize| {
             let (width, height, bit_depth, preset, qp) = case;
@@ -523,4 +518,411 @@ fn parallel_cdef_and_deblocking_match_across_thread_counts() {
             ("cdef_pairs", "12"),
         ],
     );
+}
+
+/// Snapshot of filter-search evaluation counts collected under `#[cfg(test)]`.
+#[derive(Debug, Default, Clone, Copy)]
+struct FilterCounts {
+    deblock: usize,
+    cdef: usize,
+    ccso_variants: usize,
+    wiener_fits: usize,
+    gdf_candidates: usize,
+    tile_replays: usize,
+}
+
+impl FilterCounts {
+    fn load(counts: &super::TrialCounts) -> Self {
+        let get =
+            |a: &core::sync::atomic::AtomicUsize| a.load(core::sync::atomic::Ordering::Relaxed);
+        Self {
+            deblock: get(&counts.deblock_total),
+            cdef: get(&counts.cdef_total),
+            ccso_variants: get(&counts.ccso_variants),
+            wiener_fits: get(&counts.wiener_fits),
+            gdf_candidates: get(&counts.gdf_candidates),
+            tile_replays: get(&counts.tile_replays),
+        }
+    }
+}
+
+struct TrialCountGuard;
+
+impl Drop for TrialCountGuard {
+    fn drop(&mut self) {
+        super::ACTIVE_TRIAL_COUNTS.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// Encodes `frames` with `Encoder` and returns the Annex B stream packets and
+/// filter-search evaluation counts.
+fn encode_stream_with_counts(
+    (width, height, bit_depth, chroma, preset, qp): (
+        u32,
+        u32,
+        BitDepth,
+        splot_recon::PixelFormat,
+        u8,
+        u16,
+    ),
+    frames: u32,
+    threads: usize,
+    overrides: &[(&str, &str)],
+) -> (Vec<Vec<u8>>, FilterCounts) {
+    let mut config = Config::new(width, height);
+    config.bit_depth = bit_depth;
+    config.chroma = chroma;
+    config.preset = Preset::new(preset).unwrap();
+    config.rate_control = RateControlMode::ConstantQp { qp };
+    config.threads = ThreadCount::from(threads);
+    config.preset_overrides = overrides
+        .iter()
+        .map(|&(field, value)| (field.into(), value.into()))
+        .collect();
+    let counts = std::sync::Arc::new(super::TrialCounts::default());
+    super::ACTIVE_TRIAL_COUNTS
+        .with(|slot| *slot.borrow_mut() = Some(std::sync::Arc::clone(&counts)));
+    let _guard = TrialCountGuard;
+    let mut encoder = crate::Encoder::new(config.clone()).unwrap();
+    for index in 0..frames {
+        encoder.send_frame(source(&config, index + 1)).unwrap();
+    }
+    encoder.flush().unwrap();
+    let mut units = Vec::new();
+    while let Some(packet) = encoder.receive_packet().unwrap() {
+        units.push(packet.data);
+    }
+    (units, FilterCounts::load(&counts))
+}
+
+/// Unit tests for `fast_filter_search` helpers: qindex-derived CDEF strength,
+/// 2% temporal Wiener-NS SSE threshold, `needs_tile_replay`, and
+/// `frame_preset_context` parity with `IntraFrameCoder::preset_context`.
+#[test]
+fn fast_filter_search_helpers_and_frame_context_match_coder() {
+    assert_eq!(super::cdef_strength_for_qindex(40, BitDepth::Eight), (1, 0));
+    assert_eq!(
+        super::cdef_strength_for_qindex(100, BitDepth::Eight),
+        (2, 0)
+    );
+    assert_eq!(
+        super::cdef_strength_for_qindex(150, BitDepth::Eight),
+        (4, 1)
+    );
+    assert_eq!(
+        super::cdef_strength_for_qindex(220, BitDepth::Eight),
+        (8, 2)
+    );
+    assert_eq!(super::cdef_strength_for_qindex(148, BitDepth::Ten), (2, 0));
+
+    assert!(!super::wienerns::temporal_sse_enough(100, 0));
+    assert!(!super::wienerns::temporal_sse_enough(1, 100));
+    assert!(super::wienerns::temporal_sse_enough(2, 100));
+    assert!(super::wienerns::temporal_sse_enough(50, 1000));
+
+    let mut params = FrameFilterParams::default();
+    assert!(!super::needs_tile_replay(&params));
+    params.deblocking = [true, true, true, true];
+    assert!(!super::needs_tile_replay(&params));
+    params.gdf = Some(crate::headers::FrameGdf {
+        qc_idx: 3,
+        scale_idx: 2,
+    });
+    assert!(super::needs_tile_replay(&params));
+
+    for explicit_refs in ["0", "2"] {
+        let mut config = Config::new(136, 72);
+        config.preset = Preset::new(9).unwrap();
+        config.rate_control = RateControlMode::ConstantQp { qp: 160 };
+        config.threads = ThreadCount::from(1);
+        config.preset_overrides = vec![
+            ("mini_gop_size".into(), "4".into()),
+            ("explicit_refs".into(), explicit_refs.into()),
+        ];
+        let counts = std::sync::Arc::new(super::TrialCounts::default());
+        super::ACTIVE_TRIAL_COUNTS
+            .with(|slot| *slot.borrow_mut() = Some(std::sync::Arc::clone(&counts)));
+        let _guard = TrialCountGuard;
+        let mut coder = IntraFrameCoder::new(&config).unwrap();
+        let mut planner = crate::gop::GopPlanner::new(config.keyint, 4);
+        let mut queued = 5usize;
+        let mut expected_contexts = Vec::new();
+        while let Some(len) = planner.next_len(queued, true) {
+            queued -= len;
+            for step in planner.plan(len).unwrap() {
+                if let crate::gop::GopStep::Code(plan) = step {
+                    let frame = source(&config, plan.display_index as u32 + 1);
+                    expected_contexts.push(coder.preset_context(&plan, 160));
+                    let mut coded = coder
+                        .encode_wave(&[(&frame, plan, 160)])
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+                    coder.commit(&mut coded).unwrap();
+                }
+            }
+        }
+        let derived_contexts = counts.frame_contexts.lock().unwrap().clone();
+        assert_eq!(
+            derived_contexts, expected_contexts,
+            "explicit_refs={explicit_refs}"
+        );
+        let mut seen_kinds = [false; 4];
+        for ctx in derived_contexts {
+            seen_kinds[ctx.frame as usize] = true;
+        }
+        assert_eq!(
+            seen_kinds, [true; 4],
+            "expected Key, Base, Mid, and Leaf frames (explicit_refs={explicit_refs})"
+        );
+    }
+}
+
+/// `fast_filter_search` level `0` matches the default bitstream identically;
+/// levels `1..=3` strictly reduce filter evaluations, decode bit-identically
+/// to encoder recon across 4:2:0 (8/10-bit) and 4:4:4 with all filters
+/// enabled, and produce byte-identical streams on 1, 2, and 8 threads.
+#[test]
+fn fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic() {
+    let base_case = (
+        136,
+        72,
+        BitDepth::Eight,
+        splot_recon::PixelFormat::Yuv420,
+        8,
+        170,
+    );
+    let (default_units, _) = encode_stream_with_counts(
+        base_case,
+        5,
+        1,
+        &[("mini_gop_size", "4"), ("loop_filter_search", "1")],
+    );
+    let (level0_units, counts0) = encode_stream_with_counts(
+        base_case,
+        5,
+        1,
+        &[
+            ("mini_gop_size", "4"),
+            ("loop_filter_search", "1"),
+            ("fast_filter_search", "0"),
+        ],
+    );
+    assert_eq!(
+        level0_units, default_units,
+        "fast_filter_search=0 must match default identically"
+    );
+
+    let mut counts = [counts0; 4];
+    for level in 1u8..=3 {
+        let level_str = level.to_string();
+        let overrides = [
+            ("mini_gop_size", "4"),
+            ("loop_filter_search", "1"),
+            ("fast_filter_search", level_str.as_str()),
+        ];
+        let (units_1t, c) = encode_stream_with_counts(base_case, 5, 1, &overrides);
+        counts[usize::from(level)] = c;
+        let decoded = decode(&units_1t.concat());
+        assert!(!decoded.is_empty());
+        for threads in [2, 8] {
+            let (units_nt, _) = encode_stream_with_counts(base_case, 5, threads, &overrides);
+            assert_eq!(
+                units_nt, units_1t,
+                "fast_filter_search={level} {threads}T differs from 1T"
+            );
+        }
+    }
+    assert!(
+        counts[0].cdef > counts[1].cdef
+            && counts[1].cdef > counts[2].cdef
+            && counts[2].cdef > counts[3].cdef,
+        "CDEF trials should strictly drop across levels 0..=3: {counts:?}"
+    );
+    assert!(
+        counts[0].gdf_candidates > counts[1].gdf_candidates
+            && counts[1].gdf_candidates > counts[2].gdf_candidates
+            && counts[2].gdf_candidates > counts[3].gdf_candidates,
+        "GDF candidates should strictly drop across levels 0..=3: {counts:?}"
+    );
+    assert!(
+        counts[0].ccso_variants > counts[2].ccso_variants
+            && counts[2].ccso_variants > counts[3].ccso_variants,
+        "CCSO variants should drop at levels 2 and 3: {counts:?}"
+    );
+    assert!(
+        counts[0].wiener_fits > 0 && counts[2].wiener_fits == 0 && counts[3].wiener_fits == 0,
+        "Wiener-NS fits should skip at levels 2 and 3: {counts:?}"
+    );
+    assert!(
+        counts[0].deblock > 0 && counts[3].deblock == 0,
+        "deblocking ladder trials should skip at level 3: {counts:?}"
+    );
+    assert!(
+        counts[3].tile_replays <= counts[0].tile_replays,
+        "level 3 should not increase tile replays: {counts:?}"
+    );
+    let (sub_pu_units, _) = encode_stream_with_counts(
+        base_case,
+        3,
+        1,
+        &[
+            ("mini_gop_size", "4"),
+            ("df_sub_pu", "true"),
+            ("fast_filter_search", "3"),
+        ],
+    );
+    assert!(!decode(&sub_pu_units.concat()).is_empty());
+
+    let (asym_1t, asym_counts) = encode_stream_with_counts(
+        base_case,
+        5,
+        1,
+        &[
+            ("mini_gop_size", "4"),
+            ("loop_filter_search", "1"),
+            ("fast_filter_search", "1,1,2,3"),
+        ],
+    );
+    assert!(
+        asym_counts.cdef < counts[0].cdef && asym_counts.gdf_candidates < counts[0].gdf_candidates,
+        "asymmetric 1,1,2,3 should reduce filter trials: {asym_counts:?}"
+    );
+    for threads in [2, 8] {
+        let (asym_nt, _) = encode_stream_with_counts(
+            base_case,
+            5,
+            threads,
+            &[
+                ("mini_gop_size", "4"),
+                ("loop_filter_search", "1"),
+                ("fast_filter_search", "1,1,2,3"),
+            ],
+        );
+        assert_eq!(asym_nt, asym_1t, "1,1,2,3 {threads}T differs from 1T");
+    }
+
+    for (chroma, bit_depth, qp, label) in [
+        (
+            splot_recon::PixelFormat::Yuv420,
+            BitDepth::Eight,
+            170,
+            "420_8b",
+        ),
+        (
+            splot_recon::PixelFormat::Yuv420,
+            BitDepth::Ten,
+            240,
+            "420_10b",
+        ),
+        (
+            splot_recon::PixelFormat::Yuv444,
+            BitDepth::Eight,
+            170,
+            "444_8b",
+        ),
+    ] {
+        for level in ["1", "2", "3", "1,1,2,3"] {
+            let mut config = Config::new(136, 72);
+            config.bit_depth = bit_depth;
+            config.chroma = chroma;
+            config.preset = Preset::new(8).unwrap();
+            config.rate_control = RateControlMode::ConstantQp { qp };
+            config.preset_overrides = vec![
+                ("mini_gop_size".into(), "4".into()),
+                ("fast_filter_search".into(), level.into()),
+            ];
+            let mut coder = IntraFrameCoder::new(&config).unwrap();
+            let mut units = Vec::new();
+            let mut recon = Vec::new();
+            for index in 0..3 {
+                let coded = coder
+                    .encode_frame(
+                        &source(&config, index + 1),
+                        &crate::gop::plan(u64::from(index), config.keyint),
+                        qp,
+                    )
+                    .unwrap();
+                if index == 0 {
+                    let core = headers(&coded.temporal_unit).1;
+                    let sets = core.cdef_params.and_then(|c| c.cdef_strengths).unwrap_or(0);
+                    let max_allowed = match level {
+                        "1" | "1,1,2,3" => 4,
+                        "2" => 2,
+                        "3" => 1,
+                        _ => 8,
+                    };
+                    assert!(
+                        sets <= max_allowed,
+                        "{label} level={level}: CDEF sets {sets} > {max_allowed}"
+                    );
+                }
+                recon.extend(raw_bytes(coded.recon.iter().map(Vec::as_slice), bit_depth));
+                units.push(coded.temporal_unit);
+            }
+            assert_same_samples(
+                &decode(&units.concat()),
+                &recon,
+                &format!("fast_filter_search={level} {label}"),
+            );
+            let (mt_1t, _) = encode_stream_with_counts(
+                (136, 72, bit_depth, chroma, 8, qp),
+                5,
+                1,
+                &[("mini_gop_size", "4"), ("fast_filter_search", level)],
+            );
+            let (mt_8t, _) = encode_stream_with_counts(
+                (136, 72, bit_depth, chroma, 8, qp),
+                5,
+                8,
+                &[("mini_gop_size", "4"), ("fast_filter_search", level)],
+            );
+            assert_eq!(mt_8t, mt_1t, "{label} level={level} 8T differs from 1T");
+        }
+    }
+}
+
+/// AVM decodes `fast_filter_search` levels 1, 2, 3 and asymmetric `1,1,2,3`
+/// multi-frame streams identically to splot across 4:2:0 (8/10-bit) and 4:4:4.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_fast_filter_search_frames_like_splot() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    for (chroma, bit_depth, qp, label) in [
+        (
+            splot_recon::PixelFormat::Yuv420,
+            BitDepth::Eight,
+            170,
+            "420_8b",
+        ),
+        (
+            splot_recon::PixelFormat::Yuv420,
+            BitDepth::Ten,
+            240,
+            "420_10b",
+        ),
+        (
+            splot_recon::PixelFormat::Yuv444,
+            BitDepth::Eight,
+            170,
+            "444_8b",
+        ),
+    ] {
+        for level in ["1", "2", "3", "1,1,2,3"] {
+            let (units, _) = encode_stream_with_counts(
+                (136, 72, bit_depth, chroma, 8, qp),
+                5,
+                1,
+                &[("mini_gop_size", "4"), ("fast_filter_search", level)],
+            );
+            let name = format!("fast_filter_{level}_{label}").replace(',', "_");
+            let avm = avm_decode(&avmdec, &units, (136, 72), bit_depth, &name);
+            assert!(
+                avm == decode(&units.concat()),
+                "{name}: AVM output differs from splot decode"
+            );
+        }
+    }
 }
