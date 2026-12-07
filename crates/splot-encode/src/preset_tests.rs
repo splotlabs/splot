@@ -62,6 +62,10 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(slow.me_seeds == 0 || fast.me_seeds >= slow.me_seeds);
         assert!(at_most(&fast.newmv_ref_margin, &slow.newmv_ref_margin));
         assert!(at_most(&fast.light_leaf, &slow.light_leaf));
+        assert!(at_most(
+            &slow.skip_early_breakout,
+            &fast.skip_early_breakout
+        ));
         assert!(slow.compound_skip_sad == 0 || fast.compound_skip_sad >= slow.compound_skip_sad);
         assert!(
             slow.hme_ref_prune == 0
@@ -206,7 +210,7 @@ fn p0_tool_placement_and_screen_sdp_reset() {
             p0.sdp_chroma_search,
             p0.extended_sdp,
         ),
-        (0, 0, 0, 1, 0)
+        (2, 8, 4, 1, 1)
     );
     assert_eq!(
         (p0.cfl_zero_alpha, p0.mhccp, p0.dip, p0.dip_trials),
@@ -220,7 +224,7 @@ fn p0_tool_placement_and_screen_sdp_reset() {
             p0.inter_ist_rd,
             p0.inter_ddt,
         ),
-        (0, false, true, true, true)
+        (4, true, true, true, true)
     );
     assert_eq!(
         (
@@ -259,6 +263,7 @@ fn p0_tool_placement_and_screen_sdp_reset() {
     );
     assert!(!SCREEN_PRESETS[0].sdp);
     assert_eq!(SCREEN_PRESETS[0].sdp_chroma_search, 0);
+    assert_eq!(SCREEN_PRESETS[0].extended_sdp, 0);
 }
 
 #[test]
@@ -273,6 +278,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
     params.set("mds0_budgets", "4,2,2/4,2,2/2,1,1/2,1,1")?;
     params.set("pd_window", "3")?;
     params.set("hme_ref_prune", "4")?;
+    params.set("skip_early_breakout", "0,2,4,8")?;
     let expected = PresetParams {
         gdf_candidates: 4,
         rdoq: false,
@@ -283,6 +289,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
         mds0_budgets: Levels::by_frame([[4, 2, 2], [4, 2, 2], [2, 1, 1], [2, 1, 1]]),
         pd_window: Levels::all(3),
         hme_ref_prune: 4,
+        skip_early_breakout: Levels::by_frame([0, 2, 4, 8]),
         ..PRESETS[6]
     };
     assert_eq!(params, expected);
@@ -305,6 +312,9 @@ fn set_rejects_unknown_fields_and_bad_values() {
         ("gdf_candidates", "-1"),
         ("hme_ref_prune", "256"),
         ("hme_ref_prune", "-1"),
+        ("skip_early_breakout", "256"),
+        ("skip_early_breakout", "-1"),
+        ("skip_early_breakout", "1,2"),
         ("motion_range", "65536"),
         ("rdoq", "2"),
         ("full_trials", "true"),
@@ -492,6 +502,11 @@ fn validate_rejects_unsupported_ranges() {
         (&[("intrabc_morph", "1"), ("bawp", "0")], "intrabc_morph"),
         (&[("intrabc_inter", "1")], "intrabc_inter"),
         (&[("layer_records", "3")], "layer_records"),
+        (&[("skip_early_breakout", "33")], "skip_early_breakout"),
+        (
+            &[("skip_early_breakout", "0,0,0,33")],
+            "skip_early_breakout",
+        ),
     ] {
         let mut params = PRESETS[6];
         for (name, value) in overrides {
@@ -512,9 +527,14 @@ const PROBE_VALUES: [&str; 16] = [
 
 fn encode_tiny_frames(config: &Config) -> crate::Result<usize> {
     let mut encoder = Encoder::new(config.clone())?;
+    let chroma = if config.chroma.is_monochrome() {
+        0
+    } else {
+        12 * 8
+    };
     for pts in 0..2 {
         let luma = (0..24 * 16).map(|i| ((i * 37 + i / 24 * 91 + pts * 13) % 97) as u16 + 60);
-        let planes = [luma.collect(), vec![128; 12 * 8], vec![120; 12 * 8]];
+        let planes = [luma.collect(), vec![128; chroma], vec![120; chroma]];
         encoder.send_frame(SourceFrame::new(config, pts as u64, planes)?)?;
     }
     encoder.flush()?;
@@ -536,6 +556,15 @@ fn restoration_unit_sizes_with_disabled_luma_tools() {
         ];
         assert!(encode_tiny_frames(&config).unwrap() > 0, "{mask}");
     }
+}
+
+/// Monochrome streams at p0 omit chroma-only SDP and extended SDP flags.
+#[test]
+fn monochrome_p0_encodes_with_extended_sdp_enabled() {
+    let mut config = Config::new(24, 16);
+    config.preset = Preset::new(0).unwrap();
+    config.chroma = crate::PixelFormat::Monochrome;
+    assert!(encode_tiny_frames(&config).unwrap() > 0);
 }
 
 /// `segmentation = 2` with `primary_ref_choose` (default at p0) keeps the

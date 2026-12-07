@@ -941,14 +941,14 @@ fn sequence_header_bits(params: &EncoderStreamParams) -> Result<Vec<u8>, Encoder
     }
     if !monochrome {
         w.write_flag(tools.sdp)?;
-    }
-    if tools.sdp && !monochrome && !single {
-        w.write_flag(tools.extended_sdp)?;
-    } else if tools.extended_sdp {
-        return Err(WriteError::NonCanonicalSequenceValue {
-            what: "enable_extended_sdp",
+        if tools.sdp && !single {
+            w.write_flag(tools.extended_sdp)?;
+        } else if tools.extended_sdp {
+            return Err(WriteError::NonCanonicalSequenceValue {
+                what: "enable_extended_sdp",
+            }
+            .into());
         }
-        .into());
     }
     w.write_flag(tools.ext_partitions)?;
     if tools.ext_partitions {

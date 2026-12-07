@@ -450,13 +450,15 @@ pub struct PresetParams {
     /// coarser block precisions, and coarse differences derive one sign.
     pub mvd_tools: [bool; 3],
     /// Extended partitions: `0` off, `1` adds `HORZ_3` and `VERT_3`, `2` also
-    /// the uneven 4-way shapes.
+    /// the uneven 4-way shapes. `2` at p0; `0` in p1..p10.
     pub ext_partitions: u8,
     /// A three-way shape is tried only when the `NONE` cost is within this
-    /// margin, in 1/256, of the best cost so far; `255` always tries it.
+    /// margin, in 1/256, of the best cost so far; `255` always tries it. `8`
+    /// at p0; `0` in p1..p10.
     pub ext_three_way_margin: u8,
     /// An uneven four-way shape is tried only when the three-way shape of its
-    /// axis costs within this margin, in 1/256, of the best; `255` always.
+    /// axis costs within this margin, in 1/256, of the best; `255` always. `4`
+    /// at p0; `0` in p1..p10.
     pub ext_four_way_margin: u8,
     /// Two-pass partition decision: an inter-frame superblock with
     /// lookahead motion takes first-pass levels from the open-loop motion
@@ -496,7 +498,8 @@ pub struct PresetParams {
     /// Extended SDP (`enable_extended_sdp`, § 5.20.3.1) with `sdp`, `0..=2`:
     /// an inter-frame node may code an `INTRA_REGION`, an intra luma tree and
     /// one chroma block. `1` tries the region where the shared tree of the
-    /// same partition chose intra leaves only, `2` at every eligible node.
+    /// same partition chose intra leaves only, `2` at every eligible node. `1`
+    /// at p0; `0` in p1..p10 and `SCREEN_PRESETS`.
     pub extended_sdp: u8,
     /// CCSO `(ccso_ext_filter, ccso_scale_idx, ccso_quant_idx)` triples the
     /// filter search tries per plane, `0..=112`: the first 8 of a fixed
@@ -560,12 +563,12 @@ pub struct PresetParams {
     pub mrl_trials: u8,
     /// `most_probable_stx_set` values whose three kernels a luma block ranks
     /// by kept energy in a leaf's final trial when its plain levels code
-    /// `eob > 1`; the best gets one RD trial. `0` disables intra IST. Off in
-    /// every row: on top of MRL its BD-rate per CPU loses at every measured
-    /// preset.
+    /// `eob > 1`; the best gets one RD trial. `0` disables intra IST. `4` at
+    /// p0 with `intra_ist_rd`; `0` in p1..p10.
     pub ist_sets: u8,
     /// An intra luma block gives an RD trial to every kernel of the
-    /// `ist_sets` sets in place of the one that keeps the most energy.
+    /// `ist_sets` sets in place of the one that keeps the most energy. On at
+    /// p0; off in p1..p10.
     pub intra_ist_rd: bool,
     /// A chroma pair in a leaf's final trial tries the CCTX rotation that
     /// leaves V the least energy; off disables `enable_cctx`. On at p0-p8
@@ -866,6 +869,15 @@ pub struct PresetParams {
     /// leaf left with one candidate codes it with its final trial alone.
     /// `255` is off.
     pub light_leaf: Levels<u8>,
+    /// Early inter-skip breakout threshold, per frame kind (`0..=32`; `0` is
+    /// off): before running `NEWMV`, compound, and intra searches on an inter
+    /// leaf, scores the cheapest predicted zero-MVD candidates (`SkipMode` DRL
+    /// 0, plus `GLOBALMV` and `NEARMV` DRL 0 on the first active reference)
+    /// and accepts the best one immediately when its luma SATD passes the
+    /// QP-scaled pre-check, its trial codes zero coefficients across all
+    /// planes, and its distortion per luma sample is at most
+    /// `(level / 64) * lambda`.
+    pub skip_early_breakout: Levels<u8>,
     /// Psychovisual RD in percent: the trial distortion of a luma block adds
     /// its AC-energy loss (`PaddedSource::ac_loss`). `0` in every row;
     /// `Tune::Vq` sets 50 (alone it costs SSIM: paris p6 SSIM-BD +0.11% at
@@ -1237,6 +1249,14 @@ impl PresetParams {
         }
         for &budget in self.mds0_budgets.values().as_flattened() {
             check("mds0_budgets", budget, ranges::mds0_budgets, " per class")?;
+        }
+        for &level in self.skip_early_breakout.values() {
+            check(
+                "skip_early_breakout",
+                level,
+                ranges::skip_early_breakout,
+                "",
+            )?;
         }
         check!(subpel_depth)?;
         check!(loop_filter_search)?;
@@ -1715,11 +1735,11 @@ preset_table! {
                                [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     2],
                                [    1,     1,     1,     1,     1,     1,     2,     2,     2,     2,     2]]),
         "Depth of the search for extended partition shapes. Zero disables this search." [0, 2]
-        ext_partitions:        [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        ext_partitions:        [    2,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Cost margin in units of 1/256 for testing three-way partitions. Use 255 to always test these partitions."
-        ext_three_way_margin:  [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        ext_three_way_margin:  [    8,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Cost margin in units of 1/256 for testing four-way partitions. Use 255 to always test these partitions."
-        ext_four_way_margin:   [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        ext_four_way_margin:   [    4,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Maximum difference in binary partition levels from the first-pass decision. Use 255 to search every partition."
         pd_window:             frames_sd([
                                [  255,   255,   255,   255,   255,   255,     3,     2,     2,     2,     1],
@@ -1741,7 +1761,7 @@ preset_table! {
         "Search more chroma partitions when separate partition trees are active." [0, 1]
         sdp_chroma_search:     [    1,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Search for isolated chroma regions in separate partition trees." [0, 2]
-        extended_sdp:          [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        extended_sdp:          [    1,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
     }
     Intra {
         "Number of luma and chroma intra modes to test per block." [1, u8::MAX as i32]
@@ -1805,9 +1825,9 @@ preset_table! {
         "Residual threshold for testing inter transform splits. Zero disables this test."
         inter_tx_split:        [   24,    24,    24,    24,    24,    24,    24,     0,     0,     0,     0],
         "Number of intra secondary transform sets to test."
-        ist_sets:              [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        ist_sets:              [    4,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Use rate-distortion trials to select intra secondary transforms."
-        intra_ist_rd:          [false, false, false, false, false, false, false, false, false, false, false],
+        intra_ist_rd:          [ true, false, false, false, false, false, false, false, false, false, false],
         "Test cross-chroma transform rotation in the final leaf trial."
         cctx:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
         "Number of cross-chroma transform candidates to test."
@@ -2100,6 +2120,12 @@ preset_table! {
                                [  255,   255,   255,   255,   255,   255,   255,   255,   255,   255,     2],
                                [  255,   255,   255,   255,   255,   255,   255,   255,   255,   255,     2],
                                [  255,   255,   255,   255,   255,   255,   255,   255,   255,   255,     2]]),
+        "Threshold for breaking out early on a zero-coefficient inter skip candidate. Zero disables this check." [0, 32]
+        skip_early_breakout:   frames([
+                               [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+                               [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+                               [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+                               [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0]]),
     }
     Threading {
         "Allow parallel searches across rows and frames in a mini-GOP."
@@ -2133,8 +2159,10 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             lossless_intrabc: true,
             sdp: false,
             sdp_chroma_search: 0,
+            extended_sdp: 0,
             none_breakout: Levels::all(0),
             leaf_reuse: Levels::all(0),
+            skip_early_breakout: Levels::all(0),
             ..rows[i]
         };
         i += 1;
