@@ -101,8 +101,14 @@ impl Lookahead {
             motion: BTreeMap::new(),
             fields: (preset.me_seeds > 0
                 || preset.compound_skip_sad > 0
-                || preset.hme_ref_prune > 0)
-                .then(OpenLoopMotion::new),
+                || preset.hme_ref_prune > 0
+                || preset
+                    .hme_depth_floor
+                    .values()
+                    .iter()
+                    .zip(preset.pd_window.values())
+                    .any(|(&floor, &window)| floor > 0 && window != u8::MAX))
+            .then(OpenLoopMotion::new),
             last_ratio: 0,
             cancel: crate::cancel::CancelToken::default(),
         }
@@ -535,16 +541,29 @@ pub(crate) mod tests {
             me_seeds: 0,
             compound_skip_sad: 0,
             hme_ref_prune: 0,
+            hme_depth_floor: crate::preset::Levels::all(0),
             ..*config.preset.params()
         };
         let prune_only = PresetParams {
             hme_ref_prune: 4,
             ..off
         };
+        let floor_only = PresetParams {
+            hme_depth_floor: crate::preset::Levels::all(2),
+            pd_window: crate::preset::Levels::all(2),
+            ..off
+        };
+        let floor_without_pd = PresetParams {
+            hme_depth_floor: crate::preset::Levels::all(2),
+            pd_window: crate::preset::Levels::all(u8::MAX),
+            ..off
+        };
         for (preset, kept) in [
             (off, false),
             (*config.preset.params(), true),
             (prune_only, true),
+            (floor_only, true),
+            (floor_without_pd, false),
         ] {
             let mut lookahead = Lookahead::new(&config, &preset, None);
             lookahead.push(&frame(&config, 0, 0, 0), 0);

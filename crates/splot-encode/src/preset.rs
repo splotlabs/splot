@@ -469,6 +469,12 @@ pub struct PresetParams {
     /// The first pass charges each square this many bits besides its
     /// open-loop SAD.
     pub pd0_leaf_bits: u8,
+    /// Open-loop adaptive partition depth floor, per frame kind (`0..=32`,
+    /// `0` off): during the first partition pass (`pd_window != 255`), a
+    /// square of side at least 16 whose open-loop SAD per sample and quadrant
+    /// spread stay below this QP-scaled threshold clamps its cell floor so the
+    /// guided search does not split below that square.
+    pub hme_depth_floor: Levels<u8>,
     /// Reference statistics: a leaf of an inter frame skips the intra search
     /// when no intra leaf of its primary reference covers its collocated
     /// area grown by this many 8x8 cells; `255` is off.
@@ -1300,6 +1306,9 @@ impl PresetParams {
         for &frames in self.tf_frames.values() {
             check("tf_frames", frames, ranges::tf_frames, "")?;
         }
+        for &floor in self.hme_depth_floor.values() {
+            check("hme_depth_floor", floor, ranges::hme_depth_floor, "")?;
+        }
         check!(delta_q_res)?;
         check!(interp_filter_search)?;
         check!(ext_partitions)?;
@@ -1739,6 +1748,8 @@ preset_table! {
                                [  255,   255,   255,   255,   255,   255,     2,     2,     2,     2,     1]]),
         "Extra bits to charge each square block in the first partition pass."
         pd0_leaf_bits:         [    8,     8,     8,     8,     8,     8,     8,     8,     8,     8,     8],
+        "Open-loop adaptive partition depth floor for uniform low-SAD squares during the first pass. Zero disables this check." [0, 32]
+        hme_depth_floor:       frames([[0; 11]; 4]),
         "Margin in 8x8 cells for skipping intra search based on the primary reference. Use 255 to disable this check."
         ref_intra_margin:      [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Maximum distance from an intra refresh for the reference-based intra search check."

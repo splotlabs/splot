@@ -10,7 +10,7 @@ use crate::mode_decision::{
     PD0_PASSES, SKIP_EARLY_BREAKOUTS,
 };
 use crate::preset::{FrameKind, Levels, PresetContext, PresetParams};
-use crate::rd::partition::BREAKOUTS;
+use crate::rd::partition::{BREAKOUTS, DEPTH_FLOORS};
 
 /// Preset 6 searched in one pass, with MDS0 `budgets` and an inter-frame
 /// intra shortlist of `intra`.
@@ -786,5 +786,109 @@ fn avm_decodes_skip_early_breakout_like_splot() {
         BitDepth::Ten,
         "skip_early_breakout",
     );
+    assert!(avm == expected, "AVM output differs");
+}
+
+/// A frame with a static background on the right half and a moving textured
+/// square on the left half so open-loop depth floor fires on static regions
+/// while keeping moving regions unfloored.
+fn half_static_frame(cfg: &Config, pts: usize) -> SourceFrame {
+    let shift = cfg.bit_depth.bits() - 8;
+    let sizes = cfg.plane_sizes().unwrap();
+    let planes = core::array::from_fn(|plane| {
+        let Some(&size) = sizes.get(plane) else {
+            return Vec::new();
+        };
+        let (w, h) = (size.width(), size.height());
+        let sx = if plane == 0 {
+            1
+        } else {
+            1usize << usize::from(cfg.chroma.subsampling_x())
+        };
+        (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let luma_x = x * sx;
+                let base = if luma_x < 64 {
+                    let dx = (x + pts * 3) % w;
+                    let dy = (y + pts * 2) % h;
+                    ((dx * 37 + dy * 71) % 160 + 40) as u16
+                } else {
+                    ((x * 3 + y * 5) % 32 + 112) as u16
+                };
+                base << shift
+            })
+            .collect()
+    });
+    SourceFrame::new(cfg, pts as u64, planes).unwrap()
+}
+
+/// Open-loop adaptive partition depth floor clamps static squares during
+/// first-pass partition guidance, decodes to the encoder reconstruction, and
+/// codes identical bytes on 1, 2 and 8 threads across 10-bit 4:2:0 and 8-bit
+/// 4:4:4 with non-multiple-of-64 dimensions, while `hme_depth_floor = 0`
+/// matches the baseline byte for byte.
+#[test]
+fn hme_depth_floor_streams_decode_on_any_thread_count() {
+    let run = |bit_depth: BitDepth, chroma: PixelFormat, threads: usize, floor: &str| {
+        let mut cfg = config(136, 72, bit_depth, 6, 160);
+        cfg.chroma = chroma;
+        cfg.tiles = TileLayout::Uniform {
+            cols_log2: 1,
+            rows_log2: 0,
+        };
+        cfg.threads = splot_parallel::ThreadCount::from(threads);
+        cfg.preset_overrides = vec![("hme_depth_floor".to_owned(), floor.to_owned())];
+        let frames = (0..9).map(|pts| half_static_frame(&cfg, pts));
+        encode_frames(&cfg, frames)
+    };
+    DEPTH_FLOORS.set(0);
+    let (units_10, recon_10) = run(BitDepth::Ten, PixelFormat::Yuv420, 1, "8");
+    assert!(DEPTH_FLOORS.get() > 0, "no square clamped by depth floor");
+    assert_same_samples(&decode(&units_10.concat()), &recon_10, "depth floor 10-bit");
+    for threads in [2, 8] {
+        assert!(
+            run(BitDepth::Ten, PixelFormat::Yuv420, threads, "8").0 == units_10,
+            "10-bit {threads}T"
+        );
+    }
+    DEPTH_FLOORS.set(0);
+    let (off_10, _) = run(BitDepth::Ten, PixelFormat::Yuv420, 1, "0");
+    assert_eq!(DEPTH_FLOORS.get(), 0);
+    assert_ne!(off_10, units_10, "depth floor changed no byte");
+
+    DEPTH_FLOORS.set(0);
+    let (units_444, recon_444) = run(BitDepth::Eight, PixelFormat::Yuv444, 1, "8");
+    assert!(DEPTH_FLOORS.get() > 0, "4:4:4 stream clamped no square");
+    assert_same_samples(
+        &decode(&units_444.concat()),
+        &recon_444,
+        "depth floor 4:4:4",
+    );
+    for threads in [2, 8] {
+        assert!(
+            run(BitDepth::Eight, PixelFormat::Yuv444, threads, "8").0 == units_444,
+            "4:4:4 {threads}T"
+        );
+    }
+}
+
+/// AVM decodes the `hme_depth_floor` stream to the encoder reconstruction.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_hme_depth_floor_like_splot() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    let mut cfg = config(136, 72, BitDepth::Ten, 6, 160);
+    cfg.tiles = TileLayout::Uniform {
+        cols_log2: 1,
+        rows_log2: 0,
+    };
+    cfg.threads = splot_parallel::ThreadCount::from(2);
+    cfg.preset_overrides = vec![("hme_depth_floor".to_owned(), "8".to_owned())];
+    let frames = (0..9).map(|pts| half_static_frame(&cfg, pts));
+    let (units, expected) = encode_frames(&cfg, frames);
+    let avm = avm_decode(&avmdec, &units, (136, 72), BitDepth::Ten, "hme_depth_floor");
     assert!(avm == expected, "AVM output differs");
 }
