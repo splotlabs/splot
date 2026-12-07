@@ -851,6 +851,15 @@ pub struct PresetParams {
     /// leaf left with one candidate codes it with its final trial alone.
     /// `255` is off.
     pub light_leaf: Levels<u8>,
+    /// Early inter-skip breakout threshold, per frame kind (`0..=32`; `0` is
+    /// off): before running `NEWMV`, compound, and intra searches on an inter
+    /// leaf, scores the cheapest predicted zero-MVD candidates (`SkipMode` DRL
+    /// 0, plus `GLOBALMV` and `NEARMV` DRL 0 on the first active reference)
+    /// and accepts the best one immediately when its luma SATD passes the
+    /// QP-scaled pre-check, its trial codes zero coefficients across all
+    /// planes, and its distortion per luma sample is at most
+    /// `(level / 64) * lambda`.
+    pub skip_early_breakout: Levels<u8>,
     /// Psychovisual RD in percent: the trial distortion of a luma block adds
     /// its AC-energy loss (`PaddedSource::ac_loss`). `0` in every row;
     /// `Tune::Vq` sets 50 (alone it costs SSIM: paris p6 SSIM-BD +0.11% at
@@ -1222,6 +1231,14 @@ impl PresetParams {
         }
         for &budget in self.mds0_budgets.values().as_flattened() {
             check("mds0_budgets", budget, ranges::mds0_budgets, " per class")?;
+        }
+        for &level in self.skip_early_breakout.values() {
+            check(
+                "skip_early_breakout",
+                level,
+                ranges::skip_early_breakout,
+                "",
+            )?;
         }
         check!(subpel_depth)?;
         check!(loop_filter_search)?;
@@ -2077,6 +2094,12 @@ preset_table! {
                                [  255,   255,   255,   255,   255,   255,   255,   255,   255,   255,     2],
                                [  255,   255,   255,   255,   255,   255,   255,   255,   255,   255,     2],
                                [  255,   255,   255,   255,   255,   255,   255,   255,   255,   255,     2]]),
+        "Threshold for breaking out early on a zero-coefficient inter skip candidate. Zero disables this check." [0, 32]
+        skip_early_breakout:   frames([
+                               [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+                               [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+                               [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+                               [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0]]),
     }
     Threading {
         "Allow parallel searches across rows and frames in a mini-GOP."
@@ -2112,6 +2135,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             sdp_chroma_search: 0,
             none_breakout: Levels::all(0),
             leaf_reuse: Levels::all(0),
+            skip_early_breakout: Levels::all(0),
             ..rows[i]
         };
         i += 1;

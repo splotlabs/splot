@@ -61,6 +61,10 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(slow.me_seeds == 0 || fast.me_seeds >= slow.me_seeds);
         assert!(at_most(&fast.newmv_ref_margin, &slow.newmv_ref_margin));
         assert!(at_most(&fast.light_leaf, &slow.light_leaf));
+        assert!(at_most(
+            &slow.skip_early_breakout,
+            &fast.skip_early_breakout
+        ));
         assert!(slow.compound_skip_sad == 0 || fast.compound_skip_sad >= slow.compound_skip_sad);
         assert!(
             slow.hme_ref_prune == 0
@@ -271,6 +275,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
     params.set("mds0_budgets", "4,2,2/4,2,2/2,1,1/2,1,1")?;
     params.set("pd_window", "3")?;
     params.set("hme_ref_prune", "4")?;
+    params.set("skip_early_breakout", "0,2,4,8")?;
     let expected = PresetParams {
         gdf_candidates: 4,
         rdoq: false,
@@ -281,6 +286,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
         mds0_budgets: Levels::by_frame([[4, 2, 2], [4, 2, 2], [2, 1, 1], [2, 1, 1]]),
         pd_window: Levels::all(3),
         hme_ref_prune: 4,
+        skip_early_breakout: Levels::by_frame([0, 2, 4, 8]),
         ..PRESETS[6]
     };
     assert_eq!(params, expected);
@@ -303,6 +309,9 @@ fn set_rejects_unknown_fields_and_bad_values() {
         ("gdf_candidates", "-1"),
         ("hme_ref_prune", "256"),
         ("hme_ref_prune", "-1"),
+        ("skip_early_breakout", "256"),
+        ("skip_early_breakout", "-1"),
+        ("skip_early_breakout", "1,2"),
         ("motion_range", "65536"),
         ("rdoq", "2"),
         ("full_trials", "true"),
@@ -487,6 +496,11 @@ fn validate_rejects_unsupported_ranges() {
         (&[("intrabc_morph", "1"), ("bawp", "0")], "intrabc_morph"),
         (&[("intrabc_inter", "1")], "intrabc_inter"),
         (&[("layer_records", "3")], "layer_records"),
+        (&[("skip_early_breakout", "33")], "skip_early_breakout"),
+        (
+            &[("skip_early_breakout", "0,0,0,33")],
+            "skip_early_breakout",
+        ),
     ] {
         let mut params = PRESETS[6];
         for (name, value) in overrides {

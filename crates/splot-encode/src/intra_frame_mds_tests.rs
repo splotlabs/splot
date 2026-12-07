@@ -7,7 +7,7 @@
 use super::*;
 use crate::mode_decision::{
     CHAINED_REFERENCES, HME_REF_PRUNED, INTRA_SKIPPED, MDS0_PRUNED, MDS1_PRUNED, NEWMV_PRUNED,
-    PD0_PASSES,
+    PD0_PASSES, SKIP_EARLY_BREAKOUTS,
 };
 use crate::preset::{FrameKind, Levels, PresetContext, PresetParams};
 use crate::rd::partition::BREAKOUTS;
@@ -610,5 +610,181 @@ fn avm_decodes_hme_ref_prune_like_splot() {
     let frames = (0..9).map(|pts| super::compound::noisy_panning_frame(&cfg, pts));
     let (units, expected) = encode_frames(&cfg, frames);
     let avm = avm_decode(&avmdec, &units, (136, 72), BitDepth::Ten, "hme_ref_prune");
+    assert!(avm == expected, "AVM output differs");
+}
+
+/// Early inter-skip breakout triggers on static inter frames (skipping MDS0),
+/// does not falsely fire on high-residual frames, and keeps decoder recon
+/// parity while `level = 0` matches baseline byte for byte.
+#[test]
+fn skip_early_breakout_triggers_on_static_and_skips_high_residual() {
+    let run = |static_frames: bool, qp: u16, level: &str| {
+        let mut cfg = config(96, 64, BitDepth::Eight, 6, qp);
+        cfg.threads = splot_parallel::ThreadCount::from(1);
+        cfg.preset_overrides = vec![("skip_early_breakout".to_owned(), level.to_owned())];
+        let frames = (0..4usize).map(|pts| {
+            let phase = if static_frames { 0 } else { pts };
+            let y: Vec<u16> = (0..96 * 64)
+                .map(|i| {
+                    let (x, y) = (i % 96, i / 96);
+                    if static_frames {
+                        (64 + (x / 2 + y / 2)) as u16
+                    } else {
+                        let mix = (x * (17 + phase * 19) + y * (31 + phase * 23) + phase * 67)
+                            ^ (x * 7 + y * 5 + phase * 41);
+                        (mix % 200 + 28) as u16
+                    }
+                })
+                .collect();
+            let u = vec![(96 + phase * 25) as u16; 48 * 32];
+            let v = vec![(176 - phase * 25) as u16; 48 * 32];
+            SourceFrame::new(&cfg, pts as u64, [y, u, v]).unwrap()
+        });
+        SKIP_EARLY_BREAKOUTS.set(0);
+        MDS0_PRUNED.set(0);
+        let (units, recon) = encode_frames(&cfg, frames);
+        (
+            units.concat(),
+            recon,
+            SKIP_EARLY_BREAKOUTS.get(),
+            MDS0_PRUNED.get(),
+        )
+    };
+
+    let (base_static, _, base_hits, base_mds0) = run(true, 128, "0");
+    assert_eq!(base_hits, 0);
+    let (fast_static, recon_static, fast_hits, fast_mds0) = run(true, 128, "4");
+    assert!(
+        fast_hits > 0,
+        "early skip breakout did not trigger on static frames"
+    );
+    assert!(
+        fast_mds0 < base_mds0,
+        "early skip breakout did not save MDS0 work: {fast_mds0} vs {base_mds0}"
+    );
+    assert_same_samples(&decode(&fast_static), &recon_static, "static early skip");
+    assert_eq!(run(true, 128, "0").0, base_static);
+
+    let (base_moving, _, _, _) = run(false, 40, "0");
+    let (fast_moving, recon_moving, moving_hits, _) = run(false, 40, "4");
+    assert_eq!(
+        moving_hits, 0,
+        "early skip breakout fired on high-residual frames"
+    );
+    assert_eq!(fast_moving, base_moving);
+    assert_same_samples(&decode(&fast_moving), &recon_moving, "moving no breakout");
+}
+
+/// A mixed frame whose top-left 32x32 patch is a static smooth gradient and
+/// whose remainder is [`super::compound::noisy_panning_frame`], exercising
+/// both early skip breakout and full motion/loop-filter coding in one stream.
+fn mixed_static_and_panning_frame(config: &Config, index: u32) -> SourceFrame {
+    let base = super::compound::noisy_panning_frame(config, index);
+    let [mut y, mut u, mut v] = base.planes().clone();
+    let shift = u32::from(config.bit_depth.bits()) - 8;
+    let w = config.width as usize;
+    for row in 0..32 {
+        for col in 0..32 {
+            y[row * w + col] = ((64 + (col + row) / 2) as u16) << shift;
+        }
+    }
+    let sx = usize::from(config.chroma.subsampling_x());
+    let sy = usize::from(config.chroma.subsampling_y());
+    let cw = w >> sx;
+    for row in 0..(32 >> sy) {
+        for col in 0..(32 >> sx) {
+            u[row * cw + col] = 112u16 << shift;
+            v[row * cw + col] = 144u16 << shift;
+        }
+    }
+    SourceFrame::new(config, u64::from(index), [y, u, v]).unwrap()
+}
+
+/// Early inter-skip breakout decodes identically to encoder reconstruction on
+/// 10-bit 4:2:0 (with every loop filter enabled) and 8-bit 4:4:4 multi-tile
+/// mini-GOP streams across 1, 2 and 8 threads, while `level = 0` matches the
+/// golden baseline byte for byte.
+#[test]
+fn skip_early_breakout_streams_decode_on_any_thread_count() {
+    let make_preset = |level: u8| -> &'static PresetParams {
+        Box::leak(Box::new(PresetParams {
+            skip_early_breakout: Levels::all(level),
+            light_leaf: Levels::all(u8::MAX),
+            short_refresh: false,
+            ..*Preset::new(10).unwrap().params()
+        }))
+    };
+    let encode_mixed = |preset: &'static PresetParams, threads: usize| {
+        let mut cfg = config(136, 72, BitDepth::Ten, 6, 160);
+        cfg.tiles = TileLayout::Uniform {
+            cols_log2: 1,
+            rows_log2: 0,
+        };
+        cfg.threads = splot_parallel::ThreadCount::from(threads);
+        let coder = IntraFrameCoder::with_preset(&cfg, preset).unwrap();
+        super::carry::planned_stream_frames(&cfg, coder, mixed_static_and_panning_frame, 160, 9)
+    };
+    let preset = make_preset(8);
+    SKIP_EARLY_BREAKOUTS.set(0);
+    let (one, expected, cores, _) = encode_mixed(preset, 1);
+    assert!(
+        SKIP_EARLY_BREAKOUTS.get() > 0,
+        "early skip breakout did not trigger on 10-bit stream"
+    );
+    assert_every_loop_filter(&cores);
+    assert_same_samples(&decode(&one), &expected, "early skip 10-bit");
+    for threads in [2, 8] {
+        assert!(encode_mixed(preset, threads).0 == one, "{threads}T");
+    }
+    let off = staged_stream(make_preset(0), 160, 1).0;
+    assert_eq!((off.len(), fnv(&off)), P10_LEAF_GOLDEN);
+
+    let encode_444 = |threads: usize| {
+        let mut cfg = config(136, 72, BitDepth::Eight, 6, 160);
+        cfg.chroma = PixelFormat::Yuv444;
+        cfg.tiles = TileLayout::Uniform {
+            cols_log2: 1,
+            rows_log2: 0,
+        };
+        cfg.threads = splot_parallel::ThreadCount::from(threads);
+        cfg.preset_overrides = vec![("skip_early_breakout".to_owned(), "8".to_owned())];
+        let frames = (0..9).map(|pts| mixed_static_and_panning_frame(&cfg, pts));
+        encode_frames(&cfg, frames)
+    };
+    SKIP_EARLY_BREAKOUTS.set(0);
+    let (units_444, recon_444) = encode_444(1);
+    assert!(
+        SKIP_EARLY_BREAKOUTS.get() > 0,
+        "early skip breakout did not trigger on 8-bit 4:4:4 stream"
+    );
+    assert_same_samples(&decode(&units_444.concat()), &recon_444, "early skip 4:4:4");
+    for threads in [2, 8] {
+        assert!(encode_444(threads).0 == units_444, "4:4:4 {threads}T");
+    }
+}
+
+/// AVM decodes the `skip_early_breakout` stream to the encoder reconstruction.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_skip_early_breakout_like_splot() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    let mut cfg = config(136, 72, BitDepth::Ten, 6, 160);
+    cfg.tiles = TileLayout::Uniform {
+        cols_log2: 1,
+        rows_log2: 0,
+    };
+    cfg.threads = splot_parallel::ThreadCount::from(2);
+    cfg.preset_overrides = vec![("skip_early_breakout".to_owned(), "8".to_owned())];
+    let frames = (0..9).map(|pts| mixed_static_and_panning_frame(&cfg, pts));
+    let (units, expected) = encode_frames(&cfg, frames);
+    let avm = avm_decode(
+        &avmdec,
+        &units,
+        (136, 72),
+        BitDepth::Ten,
+        "skip_early_breakout",
+    );
     assert!(avm == expected, "AVM output differs");
 }
