@@ -66,11 +66,19 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         samples: &mut [T; CURRENT_FRAME_INTRA_EDGE_CAPACITY],
         out_len: &mut usize,
     ) -> Result<()> {
-        let available = if is_above { nominal.y() > 0 } else { nominal.x() > 0 };
+        let available = if is_above {
+            nominal.y() > 0
+        } else {
+            nominal.x() > 0
+        };
         if !available {
             return Ok(());
         }
-        let nominal_len = if is_above { nominal.width() } else { nominal.height() };
+        let nominal_len = if is_above {
+            nominal.width()
+        } else {
+            nominal.height()
+        };
         if nominal_len > CURRENT_FRAME_INTRA_EDGE_CAPACITY {
             return Err(ReconError::ArithmeticOverflow {
                 context: "workspace intra edge inline capacity",

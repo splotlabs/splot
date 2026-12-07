@@ -16,36 +16,9 @@ pub(super) const LUMA_BYTE_STARTS: CdefTapStarts = cdef_tap_starts(
     2 * LUMA_BYTE_STRIDE + TAP_REACH,
 );
 
-pub(super) struct LumaBytesGather<'a> {
-    pub(super) samples: &'a [u8],
-    pub(super) width: usize,
-    pub(super) stride: usize,
-    pub(super) bytes: &'a mut [u8; LUMA_BYTES_AREA],
-    pub(super) origin: (usize, usize),
-}
-
-impl SegmentGather<[[u16; 2]; CDEF_SEGMENT_BLOCKS]> for LumaBytesGather<'_> {
-    #[inline]
-    fn run<S: SimdToken, R: LaneBounds<S>>(
-        self,
-        simd: S,
-        reduce: R,
-    ) -> Option<[[u16; 2]; CDEF_SEGMENT_BLOCKS]> {
-        gather_luma_bytes_with(
-            simd,
-            reduce,
-            self.samples,
-            self.width,
-            self.stride,
-            self.bytes,
-            self.origin,
-        )
-    }
-}
-
 #[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
 #[inline(always)]
-fn gather_luma_bytes_with<S: SimdToken, R: LaneBounds<S>>(
+pub(super) fn gather_luma_bytes_with<S: SimdToken, R: LaneBounds<S>>(
     simd: S,
     reduce: R,
     samples: &[u8],

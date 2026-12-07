@@ -58,7 +58,11 @@ pub fn predict_intra_cardinal_directional_rect_into<T: ReconSample>(
     .ok_or(ReconError::InvalidParameter {
         context: "missing cardinal directional intra edge",
     })?;
-    let edge_len = if vertical { size.width() } else { size.height() };
+    let edge_len = if vertical {
+        size.width()
+    } else {
+        size.height()
+    };
     validate_intra_edge_samples(edge, edge_len, bit_depth)?;
 
     let height = size.height();

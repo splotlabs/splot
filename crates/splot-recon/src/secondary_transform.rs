@@ -131,7 +131,9 @@ pub fn secondary_transform_layout(
     let (scan, bound) = validated(params, w.wrapping_mul(h), 0)?;
     let large = w >= 8 && h >= 8;
     let width = if large { IST_8X8_WIDTH } else { IST_4X4_WIDTH };
-    let invalid = || ReconError::InvalidParameter { context: "SecondaryTransformInvalidParams" };
+    let invalid = || ReconError::InvalidParameter {
+        context: "SecondaryTransformInvalidParams",
+    };
     let stx = sec_tx_type - 1;
     let mut inputs = [0u16; IST_8X8_HEIGHT];
     for (slot, &pos) in inputs[..n].iter_mut().zip(scan.iter()) {
@@ -274,7 +276,9 @@ pub(crate) fn secondary_inverse_transform_quant_with(
         SecondaryOutput::Full(dst) => (dst.len(), *params, dst),
         SecondaryOutput::Rows8(rows) => {
             if params.w < 16 {
-                return Err(ReconError::InvalidParameter { context: "SecondaryTransformInvalidShape" });
+                return Err(ReconError::InvalidParameter {
+                    context: "SecondaryTransformInvalidShape",
+                });
             }
             (
                 params.w.wrapping_mul(params.h),
@@ -442,7 +446,10 @@ fn dequantized_inputs_with(
         }
         SecondaryQuant::Scan(values) => {
             let dst = coefs[..params.n].get_mut(..values.len()).ok_or(
-                ReconError::BufferLengthMismatch { expected: 0, actual: 0 },
+                ReconError::BufferLengthMismatch {
+                    expected: 0,
+                    actual: 0,
+                },
             )?;
             dst.copy_from_slice(values); // splot-copy-ok: scan-ordered inputs go directly into the dequantization lanes.
         }
@@ -479,7 +486,9 @@ fn validated(
         ..
     } = *params;
     if !is_valid_side(w) || !is_valid_side(h) {
-        return Err(ReconError::InvalidParameter { context: "SecondaryTransformInvalidShape" });
+        return Err(ReconError::InvalidParameter {
+            context: "SecondaryTransformInvalidShape",
+        });
     }
     let (set_size, kernel_height) = if w >= 8 && h >= 8 {
         (IST_SET_SIZE_8X8, IST_8X8_HEIGHT)
@@ -487,11 +496,16 @@ fn validated(
         (IST_SET_SIZE_4X4, IST_4X4_HEIGHT)
     };
     if n == 0 || n > kernel_height || kernel >= set_size || !(1..STX_TYPES).contains(&sec_tx_type) {
-        return Err(ReconError::InvalidParameter { context: "SecondaryTransformInvalidParams" });
+        return Err(ReconError::InvalidParameter {
+            context: "SecondaryTransformInvalidParams",
+        });
     }
     let scan = crate::coefficient_scan_slice(w, h, primary_scan_class)?;
     if len != w * h || coded > len {
-        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
+        });
     }
     Ok((scan, 1i32 << (u32::from(bit_depth.bits()) + 7)))
 }

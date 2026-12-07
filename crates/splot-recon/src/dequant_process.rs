@@ -208,15 +208,22 @@ fn dequant_block_prefix(
 ) -> Result<usize> {
     let (tx_width, tx_height) = (params.tx_width, params.tx_height);
     if !matches!(tx_width, 4 | 8 | 16 | 32) || !matches!(tx_height, 4 | 8 | 16 | 32) {
-        return Err(ReconError::InvalidParameter { context: "InvalidDequantBlockShape" });
+        return Err(ReconError::InvalidParameter {
+            context: "InvalidDequantBlockShape",
+        });
     }
     debug_assert!(tx_width <= MAX_DEQUANT_DIM && tx_height <= MAX_DEQUANT_DIM);
     let expected = tx_width * tx_height;
     if quant_len > expected || out_len != expected {
-        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
+        });
     }
     if !params.dq_denom.max(1).is_power_of_two() {
-        return Err(ReconError::InvalidParameter { context: "InvalidDequantDenominator" });
+        return Err(ReconError::InvalidParameter {
+            context: "InvalidDequantDenominator",
+        });
     }
     Ok(quant_len.next_multiple_of(tx_width))
 }
@@ -428,13 +435,21 @@ fn user_quantization_matrix_weight(
     let position = user_row
         .checked_mul(user.width)
         .and_then(|base| base.checked_add(user_col))
-        .ok_or(ReconError::InvalidParameter { context: "InvalidQuantizerMatrixIndex" })?;
+        .ok_or(ReconError::InvalidParameter {
+            context: "InvalidQuantizerMatrixIndex",
+        })?;
     if user_row >= user.height || user_col >= user.width {
-        return Err(ReconError::InvalidParameter { context: "InvalidQuantizerMatrixIndex" });
+        return Err(ReconError::InvalidParameter {
+            context: "InvalidQuantizerMatrixIndex",
+        });
     }
-    user.values.get(position).copied().map(i32::from).ok_or(
-        ReconError::InvalidParameter { context: "InvalidQuantizerMatrixIndex" },
-    )
+    user.values
+        .get(position)
+        .copied()
+        .map(i32::from)
+        .ok_or(ReconError::InvalidParameter {
+            context: "InvalidQuantizerMatrixIndex",
+        })
 }
 
 /// Caller-resolved indices for the § 7.14.4 built-in quantization-matrix weight
@@ -484,20 +499,26 @@ pub struct QmWeightIndex {
 /// position is out of range for the generated `Quantizer_Matrix`.
 pub fn quantization_matrix_weight(index: &QmWeightIndex) -> Result<i32> {
     if index.row >= index.tx_height || index.col >= index.tx_width {
-        return Err(ReconError::InvalidParameter { context: "InvalidQuantizerMatrixIndex" });
+        return Err(ReconError::InvalidParameter {
+            context: "InvalidQuantizerMatrixIndex",
+        });
     }
-    let level =
-        QUANTIZER_MATRIX
-            .get(index.seg_level)
-            .ok_or(ReconError::InvalidParameter { context: "InvalidQuantizerMatrixIndex" })?;
+    let level = QUANTIZER_MATRIX
+        .get(index.seg_level)
+        .ok_or(ReconError::InvalidParameter {
+            context: "InvalidQuantizerMatrixIndex",
+        })?;
     let plane = &level[usize::from(index.plane_is_chroma)];
     let position = index
         .qm_offset
         .saturating_add(index.row.saturating_mul(index.tx_width))
         .saturating_add(index.col);
-    plane.get(position).map(|&weight| i32::from(weight)).ok_or(
-        ReconError::InvalidParameter { context: "InvalidQuantizerMatrixIndex" },
-    )
+    plane
+        .get(position)
+        .map(|&weight| i32::from(weight))
+        .ok_or(ReconError::InvalidParameter {
+            context: "InvalidQuantizerMatrixIndex",
+        })
 }
 
 /// AV2 § 7.14.4 step 2 quantization-matrix-weighted quantizer

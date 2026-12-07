@@ -827,6 +827,9 @@ impl<T: ReconSample> FrontierRows<T> {
         let storage = self.progress.planes[plane.index()]?;
         Some((storage.size.width(), storage.height))
     }
+    pub(crate) fn plane_stride(&self, plane: PlaneId) -> Option<usize> {
+        Some(self.progress.planes[plane.index()]?.stride)
+    }
     pub(crate) const fn final_luma_rows(&self) -> usize {
         self.final_luma_rows
     }
@@ -925,12 +928,14 @@ impl<T: ReconSample> FrontierRows<T> {
         true
     }
 
-    /// Appends final plane rows `start..end` that no stripe has been handed.
-    pub(crate) fn append_rows(
+    /// Appends final plane rows `start..end` that no stripe has been handed,
+    /// keeping the backing row stride when `keep_stride` is set.
+    pub(crate) fn append_rows_with_stride(
         &self,
         plane: PlaneId,
         start: usize,
         end: usize,
+        keep_stride: bool,
         out: &mut splot_recon::PlaneBuf<T>,
     ) -> Option<()> {
         let scale = 1 << self.shift(plane);
@@ -941,12 +946,27 @@ impl<T: ReconSample> FrontierRows<T> {
         }
         let (samples, len) = self.span(plane, start, end)?; // SAFETY: final rows at or past `released_luma_rows` are, as in `with_plane_rows_mut`, viewed by no stripe or reader, and no deblock pass writes below `final_luma_rows`.
         let rows = unsafe { slice::from_raw_parts(samples, len) };
-        let (width, stride) = (
-            self.plane_size(plane)?.0,
-            self.progress.planes[plane.index()]?.stride,
-        );
-        out.append_strided_rows(rows, stride, width);
+        if keep_stride {
+            out.append_samples(rows);
+        } else {
+            let (width, stride) = (
+                self.plane_size(plane)?.0,
+                self.progress.planes[plane.index()]?.stride,
+            );
+            out.append_strided_rows(rows, stride, width);
+        }
         Some(())
+    }
+
+    /// Appends packed final plane rows `start..end` that no stripe has been handed.
+    pub(crate) fn append_rows(
+        &self,
+        plane: PlaneId,
+        start: usize,
+        end: usize,
+        out: &mut splot_recon::PlaneBuf<T>,
+    ) -> Option<()> {
+        self.append_rows_with_stride(plane, start, end, false, out)
     }
 
     /// Hands the rows below `luma_end` to stripe jobs for good.

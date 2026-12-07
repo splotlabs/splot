@@ -386,7 +386,8 @@ fn carry_overlap<T>(
     start: usize,
     limit: usize,
 ) -> Option<(usize, core::ops::Range<usize>)> {
-    let (c_start, c_end) = carry.rows[index].filter(|_| carry.sizes[index] == size)?;
+    let (c_start, c_end) = carry.rows[index]
+        .filter(|_| carry.sizes[index] == size && carry.strides[index] == size.0)?;
     let kept = c_end.min(limit);
     (c_start <= start && start < kept).then(|| {
         let width = size.0;
@@ -511,6 +512,7 @@ impl<T: ReconSample> DeblockedFringes<T> {
                 }
                 carry.rows[index] = Some((next_carry_start, p_end));
                 carry.sizes[index] = (width, height);
+                carry.strides[index] = width;
             } else {
                 carry.rows[index] = None;
             }
@@ -602,6 +604,7 @@ pub(crate) struct DeblockedWindow<T> {
     planes: [splot_recon::PlaneBuf<T>; 3],
     rows: [Option<(usize, usize)>; 3],
     sizes: [(usize, usize); 3],
+    strides: [usize; 3],
     /// The rows a plane of edge rows leaves out: `(top_end, bottom_start)`.
     gaps: [Option<(usize, usize)>; 3],
 }
@@ -656,6 +659,7 @@ impl<T: ReconSample> DeblockedWindow<T> {
             let samples = &mut self.planes[index];
             samples.clear();
             self.sizes[index] = (width, height);
+            self.strides[index] = width;
             if !read[index] || skip[index] {
                 self.rows[index] = Some((win_start, win_start));
                 continue;
@@ -730,12 +734,15 @@ impl<T: ReconSample> DeblockedWindow<T> {
             let Some((width, height)) = frame.plane_size(plane) else {
                 continue;
             };
+            let stride = frame.plane_stride(plane).ok_or_else(state)?;
             let shift = usize::from(plane != PlaneId::Y) * sub_y;
             let (p_start, p_end, win_start, win_end) =
                 plane_stripe_bounds(luma, plane, sub_y, margin, height)?;
-            let held = held.filter(|_| self.sizes[index] == (width, height));
+            let held = held
+                .filter(|_| self.sizes[index] == (width, height) && self.strides[index] == stride);
             let samples = &mut self.planes[index];
             self.sizes[index] = (width, height);
+            self.strides[index] = stride;
             let alloc = |_| stripe_alloc_error(plane, "filter stripe window");
             if !read[index] || (skip[index] && luma.1 >= storage_height) {
                 samples.clear();
@@ -762,8 +769,8 @@ impl<T: ReconSample> DeblockedWindow<T> {
                 let skipped_prev = held_gap.map_or(0, |(te, bs)| bs - te);
                 let kept = h_end.min(top_end);
                 if start < kept {
-                    let rows = (start - h_start - skipped_prev) * width
-                        ..(kept - h_start - skipped_prev) * width;
+                    let rows = (start - h_start - skipped_prev) * stride
+                        ..(kept - h_start - skipped_prev) * stride;
                     let count = samples.get(rows.clone()).ok_or_else(state)?.len();
                     samples.copy_within(rows, 0);
                     samples.truncate(count);
@@ -775,16 +782,16 @@ impl<T: ReconSample> DeblockedWindow<T> {
                 samples.clear();
             }
             samples
-                .try_reserve_exact((total_rows * width).saturating_sub(samples.len()))
+                .try_reserve_exact((total_rows * stride).saturating_sub(samples.len()))
                 .map_err(alloc)?;
             if next < top_end {
                 frame
-                    .append_rows(plane, next, top_end, samples)
+                    .append_rows_with_stride(plane, next, top_end, true, samples)
                     .ok_or_else(state)?;
             }
             if bottom_start < end {
                 frame
-                    .append_rows(plane, bottom_start, end, samples)
+                    .append_rows_with_stride(plane, bottom_start, end, true, samples)
                     .ok_or_else(state)?;
             }
             self.rows[index] = Some((start, end));
@@ -843,6 +850,7 @@ impl<T: ReconSample> DeblockedWindow<T> {
             samples.append_samples(buf.get(top_len..top_len + bottom_len).ok_or_else(state)?);
             self.rows[index] = Some((win_start, win_end));
             self.sizes[index] = (width, height);
+            self.strides[index] = width;
         }
         Ok(())
     }
@@ -851,8 +859,15 @@ impl<T: ReconSample> DeblockedWindow<T> {
         let plane = |index: usize| {
             let (start, end) = self.rows[index]?;
             let (width, height) = self.sizes[index];
+            let stride = self.strides[index].max(width);
             let end = self.gaps[index].map_or(end, |(top_end, _)| top_end);
-            FramePlane::window(&self.planes[index], width, height, start, end - start)
+            FramePlane::strided(
+                &self.planes[index],
+                (width, height),
+                stride,
+                start,
+                end - start,
+            )
         };
         Some(DeblockedPlanes {
             y: plane(PlaneId::Y.index())?,
@@ -866,8 +881,15 @@ impl<T: ReconSample> DeblockedWindow<T> {
         let index = plane.index();
         let ((start, end), (top_end, bottom_start)) = self.rows[index].zip(self.gaps[index])?;
         let (width, height) = self.sizes[index];
-        let samples = self.planes[index].get((top_end - start) * width..)?;
-        FramePlane::window(samples, width, height, bottom_start, end - bottom_start)
+        let stride = self.strides[index].max(width);
+        let samples = self.planes[index].get((top_end - start) * stride..)?;
+        FramePlane::strided(
+            samples,
+            (width, height),
+            stride,
+            bottom_start,
+            end - bottom_start,
+        )
     }
 }
 
@@ -1043,17 +1065,17 @@ impl<T: ReconSample> StripePlane<T> {
         let mut output = if let Some(target) = target {
             Self::from_target(target)
         } else {
-            let sample_count = source
-                .width()
+            let stride = source.stride();
+            let sample_count = stride
                 .checked_mul(end_y - origin_y)
                 .ok_or(StripeCopyError::Geometry)?;
-            Self::from_samples(
-                source.width(),
-                source.frame_height(),
+            Self {
+                width: source.width(),
+                stride,
+                frame_height: source.frame_height(),
                 origin_y,
-                take_stripe_sample_buffer(sample_count)?,
-            )
-            .ok_or(StripeCopyError::Geometry)?
+                samples: StripeSamples::owned(take_stripe_sample_buffer(sample_count)?),
+            }
         };
         if initialization == StripeInitialization::CopyAll {
             let stride = output.stride;

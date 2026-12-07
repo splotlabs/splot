@@ -74,7 +74,9 @@ fn prepare_dip_inputs<T: ReconSample>(
 ) -> Result<PreparedDipInputs> {
     validate_sample_type::<T>(bit_depth)?;
     let Some(rows) = DIP_ROW_WEIGHTS[usize::from(dip_transpose)].get(dip_mode) else {
-        return Err(ReconError::InvalidParameter { context: "UnsupportedIntraDipMode" });
+        return Err(ReconError::InvalidParameter {
+            context: "UnsupportedIntraDipMode",
+        });
     };
     validate_dip_edges(bit_depth, size, edges)?;
     validate_output_shape(
@@ -662,7 +664,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err,
-            ReconError::InvalidParameter { context: "UnsupportedIntraDipMode" }
+            ReconError::InvalidParameter {
+                context: "UnsupportedIntraDipMode"
+            }
         );
     }
 

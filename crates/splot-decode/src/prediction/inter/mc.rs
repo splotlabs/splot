@@ -1614,12 +1614,22 @@ pub(crate) fn intrabc_predict_subpel_plane_into<T: ReconSample>(
                 context: "IntraBC prediction sample count",
             })?;
     let mut staged = RecycledMcSamples::<T>::take();
-    staged.resize(prediction_len, T::default());
+    let buf = grown(&mut staged, prediction_len);
     let samples = source.rows(first_row, first_row + rows)?;
     let view = PlaneSlice::from_strided(samples, stride, storage.width(), rows)?;
-    subpel_predict_block_strided_into_with(backend, &view, &params, &mut staged, target.width())?;
+    subpel_predict_block_strided_into_with(backend, &view, &params, buf, target.width())?;
     let mut surface = CurrentFrameSurface::Frame(workspace);
-    Ok(surface.write_rect_with(backend, plane, target, &staged, target.width())?)
+    let (dst, dst_stride) = surface
+        .rect_mut(plane, target)
+        .ok_or(ReconError::InvalidBounds {
+            context: "IntraBC prediction target rectangle",
+        })?;
+    let w = target.width();
+    for (row, src_row) in buf.chunks_exact(w).enumerate() {
+        let off = row * dst_stride;
+        dst[off..off + w].copy_from_slice(src_row);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -29,7 +29,8 @@ fn workspace_allocates_planes_writes_reads_and_freezes() {
     assert_eq!(ws.plane(PlaneId::V).unwrap().storage_size(), sz(8, 8));
 
     let patch: Vec<u16> = (0..16).map(|i| 100 + i).collect();
-    ws.write_rect(PlaneId::Y, rc(4, 4, 4, 4), &patch, 4).unwrap();
+    ws.write_rect(PlaneId::Y, rc(4, 4, 4, 4), &patch, 4)
+        .unwrap();
     for r in 0..4 {
         for c in 0..4 {
             assert_eq!(
@@ -102,8 +103,14 @@ fn surfaces_frame_rect_and_owned_rect_support_writes_and_residuals() {
     let mut ws = CurrentFrameWorkspace::<u8>::new(fi, 10).unwrap();
     {
         let mut s = CurrentFrameSurface::Frame(&mut ws);
-        s.write_u16_rect_with(crate::test_backend(), PlaneId::Y, rc(0, 0, 4, 4), &[20; 16], 4)
-            .unwrap();
+        s.write_u16_rect_with(
+            crate::test_backend(),
+            PlaneId::Y,
+            rc(0, 0, 4, 4),
+            &[20; 16],
+            4,
+        )
+        .unwrap();
         s.add_residual_rect_block(PlaneId::Y, 0, 0, block(2, 2), &[5; 16])
             .unwrap();
         s.add_constant_residual_rect_block_with(
@@ -118,13 +125,19 @@ fn surfaces_frame_rect_and_owned_rect_support_writes_and_residuals() {
     }
     assert_eq!(ws.reconstructed_sample(PlaneId::Y, 0, 0).unwrap(), 22);
 
-    let mut owned = OwnedFrameRect::<u8>::new(fi, crate::KernelSelection::default(), rc(0, 0, 8, 8), 7).unwrap();
+    let mut owned =
+        OwnedFrameRect::<u8>::new(fi, crate::KernelSelection::default(), rc(0, 0, 8, 8), 7)
+            .unwrap();
     {
         let mut s = CurrentFrameSurface::OwnedRect(&mut owned);
-        s.write_rect(PlaneId::Y, rc(0, 0, 4, 4), &[50; 16], 4).unwrap();
+        s.write_rect(PlaneId::Y, rc(0, 0, 4, 4), &[50; 16], 4)
+            .unwrap();
         s.add_residual_rect_block(PlaneId::Y, 0, 0, block(2, 2), &[10; 16])
             .unwrap();
-        assert_eq!(s.rect_rows(PlaneId::Y, rc(0, 0, 4, 1)).unwrap().next(), Some(&[60u8; 4][..]));
+        assert_eq!(
+            s.rect_rows(PlaneId::Y, rc(0, 0, 4, 1)).unwrap().next(),
+            Some(&[60u8; 4][..])
+        );
     }
     owned.publish_into(&mut ws).unwrap();
     assert_eq!(ws.reconstructed_sample(PlaneId::Y, 0, 0).unwrap(), 60);
@@ -140,12 +153,17 @@ fn surfaces_frame_rect_and_owned_rect_support_writes_and_residuals() {
         fi,
         crate::KernelSelection::default(),
         rc(0, 8, 16, 8),
-        [Some((&mut y_band, 16)), Some((&mut u_band, 8)), Some((&mut v_band, 8))],
+        [
+            Some((&mut y_band, 16)),
+            Some((&mut u_band, 8)),
+            Some((&mut v_band, 8)),
+        ],
     )
     .unwrap();
     {
         let mut s = CurrentFrameSurface::Rect(&mut rect_target);
-        s.write_rect(PlaneId::Y, rc(0, 8, 4, 4), &[33; 16], 4).unwrap();
+        s.write_rect(PlaneId::Y, rc(0, 8, 4, 4), &[33; 16], 4)
+            .unwrap();
         assert!(matches!(
             s.write_rect(PlaneId::Y, rc(0, 0, 4, 4), &[1; 16], 4),
             Err(ReconError::InvalidBounds { .. })
@@ -157,14 +175,20 @@ fn surfaces_frame_rect_and_owned_rect_support_writes_and_residuals() {
 #[test]
 fn band_workspace_and_intra_edges_behave_as_expected() {
     let fi = info(BitDepth::Eight, PixelFormat::Yuv420, 16, 16);
-    let band = CurrentFrameWorkspace::<u8>::new_band(fi, crate::KernelSelection::default(), 8, None).unwrap();
+    let band =
+        CurrentFrameWorkspace::<u8>::new_band(fi, crate::KernelSelection::default(), 8, None)
+            .unwrap();
     assert!(band.as_frame_ref().is_err());
 
     let mut ws = CurrentFrameWorkspace::<u8>::new(fi, 42).unwrap();
-    let edges = ws.intra_dc_edges_for_rect(PlaneId::Y, 4, 4, block(2, 2)).unwrap();
+    let edges = ws
+        .intra_dc_edges_for_rect(PlaneId::Y, 4, 4, block(2, 2))
+        .unwrap();
     assert_eq!(edges.left_samples(), Some(&[42u8; 4][..]));
     assert_eq!(edges.above_samples(), Some(&[42u8; 4][..]));
-    let corner = ws.intra_dc_edges_for_rect(PlaneId::Y, 0, 0, block(2, 2)).unwrap();
+    let corner = ws
+        .intra_dc_edges_for_rect(PlaneId::Y, 0, 0, block(2, 2))
+        .unwrap();
     assert_eq!(corner.left_samples(), None);
     assert_eq!(corner.above_samples(), None);
 

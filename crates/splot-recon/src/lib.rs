@@ -107,25 +107,25 @@ pub use cdef_filter::{
     CDEF_DIRECTIONS, CDEF_PADDED_AREA, CDEF_PADDED_SIDE, CDEF_PAIR_OUTPUT,
     CDEF_PAIR_SEGMENT_STRIDE, CDEF_PAIR_STRIDE, CDEF_SEGMENT_BLOCKS, CDEF_SEGMENT_STRIDE,
     CDEF_UNAVAILABLE, CDEF_UV_DIR, CdefBlockFilter, CdefLumaSegment, CdefPairSegment,
-    CdefSampleTaps, CdefSegmentBlock, CdefSegmentOutput, CdefStrengths, CdefTap, CdefUnitFilters,
+    CdefSegmentBlock, CdefSegmentOutput, CdefStrengths, CdefUnitFilters,
     cdef_direction_padded_with, cdef_filter_block_boundary_to_valid_stride_with,
     cdef_filter_block_chroma_pair_with, cdef_filter_block_interior_to_valid_stride_with,
     cdef_filter_segment_with, cdef_publish_chroma_pair_with,
 };
 #[cfg(any(test, feature = "test-oracle"))]
-pub use cdef_filter::{cdef_direction, cdef_filter_sample};
+pub use cdef_filter::{CdefSampleTaps, CdefTap, cdef_direction, cdef_filter_sample};
 pub use coefficient_scan::{
     TransformClass, coefficient_scan_position, coefficient_scan_slice, tx_class,
 };
 pub use deblock_filter::{
-    DeblockEdge, DeblockFilterChoice, DeblockSampleFilter, deblock_adaptive_filter_strength,
-    deblock_filter_max_width, deblock_horizontal_edges_with, deblock_side_threshold_index,
-    deblock_vertical_edge_band_with, deblock_vertical_edges_with,
+    DeblockEdge, deblock_adaptive_filter_strength, deblock_filter_max_width,
+    deblock_horizontal_edges_with, deblock_side_threshold_index, deblock_vertical_edge_band_with,
+    deblock_vertical_edges_with,
 };
 #[cfg(any(test, feature = "test-oracle"))]
 pub use deblock_filter::{
-    deblock_filter_choice, deblock_filter_choice_strided, deblock_sample_filter,
-    deblock_sample_filter_strided, deblock_sample_filter_strided_4,
+    DeblockFilterChoice, DeblockSampleFilter, deblock_filter_choice, deblock_filter_choice_strided,
+    deblock_sample_filter, deblock_sample_filter_strided, deblock_sample_filter_strided_4,
 };
 pub use dequant::{
     QuantizerDeltas, ac_quantizer, dc_quantizer, max_quantizer_index, quantizer_value,
@@ -195,10 +195,10 @@ pub use optflow::{
 };
 pub use pc_wiener::{
     PC_WIENER_CLASSIFY_READ_RADIUS, PC_WIENER_FILTER_TAP_RADIUS, PC_WIENER_FULL_CLASSES,
-    PC_WIENER_LUT_CLASSES, PcWienerClassification, PcWienerClassifyParams, PcWienerClassifyScratch,
-    PcWienerFilter, PcWienerTxSkipLookup, PcWienerTxSkipRun, pc_wiener_classify_grid,
-    pc_wiener_classify_grid_padded_classes_into_with, pc_wiener_filter_block_padded_with,
-    pc_wiener_filter_set_index, pc_wiener_subclass_table, transpose4,
+    PC_WIENER_LUT_CLASSES, PcWienerClassifyParams, PcWienerClassifyScratch, PcWienerFilter,
+    PcWienerTxSkipRun, pc_wiener_classify_grid_padded_classes_into_with,
+    pc_wiener_filter_block_padded_with, pc_wiener_filter_set_index, pc_wiener_subclass_table,
+    transpose4,
 };
 pub use plane::{PLANE_BORDER, Plane, extend_plane_borders_slice};
 pub use reconstruct::reconstruct_add_residual_with;

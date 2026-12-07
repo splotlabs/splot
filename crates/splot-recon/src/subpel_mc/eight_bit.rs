@@ -154,19 +154,19 @@ fn copy(block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
         };
     }
     match w {
+        2 => copy_lines!(2),
         4 => copy_lines!(4),
         8 => copy_lines!(8),
         16 => copy_lines!(16),
         32 => copy_lines!(32),
         64 => copy_lines!(64),
         128 => copy_lines!(128),
+        256 => copy_lines!(256),
         _ => {
-            for (src, dst) in source
-                .chunks(block.stride)
-                .zip(output.chunks_mut(stride))
-                .take(h)
-            {
-                if let (Some(src), Some(dst)) = (src.get(..w), dst.get_mut(..w)) {
+            for row in 0..h {
+                let s = row * block.stride;
+                let d = row * stride;
+                if let (Some(src), Some(dst)) = (source.get(s..s + w), output.get_mut(d..d + w)) {
                     // splot-copy-ok: a zero-phase prediction is its reference samples
                     dst.copy_from_slice(src);
                 }

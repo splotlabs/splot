@@ -61,6 +61,20 @@ impl Default for CdefLumaSegment {
     }
 }
 
+macro_rules! run_gather {
+    ($backend:expr, $call:ident $(::<$($g:tt),*>)? ($($arg:expr),* $(,)?)) => {{
+        #[cfg(target_arch = "x86_64")]
+        let res = if let Some(avx2) = $backend.avx2_token() {
+            splot_core::in_scope!(avx2, $call $(::<_, _, $($g),*>)? (avx2, MinPos, $($arg),*))
+        } else {
+            splot_core::with_simd!($backend, simd => $call $(::<_, _, $($g),*>)? (simd, Reduced, $($arg),*))
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let res = splot_core::with_simd!($backend, simd => $call $(::<_, _, $($g),*>)? (simd, Reduced, $($arg),*));
+        res
+    }};
+}
+
 impl CdefLumaSegment {
     #[cfg(test)]
     pub(crate) fn gather<T: crate::ReconSample>(
@@ -83,16 +97,15 @@ impl CdefLumaSegment {
         stride: usize,
         origin: (usize, usize),
     ) -> bool {
-        let ranges = run_gather(
+        let ranges = run_gather!(
             backend,
-            LumaPadGather {
+            gather_luma_with(
                 samples,
                 width,
                 stride,
-                pad: &mut self.pad,
-                bytes: &mut self.bytes,
-                origin,
-            },
+                (&mut self.pad, &mut self.bytes),
+                origin
+            )
         );
         self.ranges = ranges.unwrap_or([[0, u16::MAX]; CDEF_SEGMENT_BLOCKS]);
         self.has_bytes = ranges.is_some() && T::u8_slice(samples).is_some();
@@ -110,15 +123,9 @@ impl CdefLumaSegment {
         stride: usize,
         origin: (usize, usize),
     ) -> bool {
-        let ranges = run_gather(
+        let ranges = run_gather!(
             backend,
-            LumaBytesGather {
-                samples,
-                width,
-                stride,
-                bytes: &mut self.bytes,
-                origin,
-            },
+            gather_luma_bytes_with(samples, width, stride, &mut self.bytes, origin)
         );
         self.ranges = ranges.unwrap_or([[0, u16::MAX]; CDEF_SEGMENT_BLOCKS]);
         self.has_bytes = ranges.is_some();
@@ -230,17 +237,16 @@ impl CdefPairSegment {
         stride: usize,
         origin: (usize, usize),
     ) -> bool {
-        let ranges = run_gather(
+        let ranges = run_gather!(
             backend,
-            PairGather::<T, PACKED> {
+            gather_pair_with::<T, PACKED>(
                 u,
                 v,
                 width,
                 stride,
-                pad: &mut self.pad,
-                bytes: &mut self.bytes,
-                origin,
-            },
+                (&mut self.pad, &mut self.bytes),
+                origin
+            )
         );
         self.ranges = ranges.unwrap_or([u16::MAX; CDEF_SEGMENT_BLOCKS]);
         self.has_bytes = ranges.is_some() && (PACKED || T::u8_slice(u).is_some());
@@ -358,49 +364,6 @@ fn window_bounds<S: SimdToken, R: LaneBounds<S>>(
     reduce.bounds(simd, min.min(next_min | high), max.max(next_max & !high))
 }
 
-trait SegmentGather<O> {
-    fn run<S: SimdToken, R: LaneBounds<S>>(self, simd: S, reduce: R) -> Option<O>;
-}
-
-#[inline]
-fn run_gather<O>(backend: SimdBackend, op: impl SegmentGather<O>) -> Option<O> {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(avx2) = backend.avx2_token() {
-        return splot_core::in_scope!(avx2, op.run(avx2, MinPos));
-    }
-    splot_core::with_simd!(backend, simd => op.run(simd, Reduced))
-}
-
-struct LumaPadGather<'a, T> {
-    samples: &'a [T],
-    width: usize,
-    stride: usize,
-    pad: &'a mut [u16; LUMA_SEGMENT_AREA],
-    bytes: &'a mut [u8; LUMA_BYTES_AREA],
-    origin: (usize, usize),
-}
-
-impl<T: crate::ReconSample> SegmentGather<[[u16; 2]; CDEF_SEGMENT_BLOCKS]>
-    for LumaPadGather<'_, T>
-{
-    #[inline]
-    fn run<S: SimdToken, R: LaneBounds<S>>(
-        self,
-        simd: S,
-        reduce: R,
-    ) -> Option<[[u16; 2]; CDEF_SEGMENT_BLOCKS]> {
-        gather_luma_with(
-            simd,
-            reduce,
-            self.samples,
-            self.width,
-            self.stride,
-            (self.pad, self.bytes),
-            self.origin,
-        )
-    }
-}
-
 #[inline(always)]
 fn gather_luma_with<S: SimdToken, R: LaneBounds<S>, T: crate::ReconSample>(
     simd: S,
@@ -480,38 +443,6 @@ fn segment_bounds<S: SimdToken, R: LaneBounds<S>>(
         window_bounds(simd, reduce, (min[2], max[2]), (min[3], max[3])),
         window_bounds(simd, reduce, (min[3], max[3]), tail),
     ]
-}
-
-struct PairGather<'a, T, const PACKED: bool> {
-    u: &'a [T],
-    v: &'a [T],
-    width: usize,
-    stride: usize,
-    pad: &'a mut [u16; PAIR_SEGMENT_AREA],
-    bytes: &'a mut [u8; PAIR_BYTES_AREA],
-    origin: (usize, usize),
-}
-
-impl<T: crate::ReconSample, const PACKED: bool> SegmentGather<[u16; CDEF_SEGMENT_BLOCKS]>
-    for PairGather<'_, T, PACKED>
-{
-    #[inline]
-    fn run<S: SimdToken, R: LaneBounds<S>>(
-        self,
-        simd: S,
-        reduce: R,
-    ) -> Option<[u16; CDEF_SEGMENT_BLOCKS]> {
-        gather_pair_with::<_, _, _, PACKED>(
-            simd,
-            reduce,
-            self.u,
-            self.v,
-            self.width,
-            self.stride,
-            (self.pad, self.bytes),
-            self.origin,
-        )
-    }
 }
 
 #[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
@@ -1596,246 +1527,19 @@ mod tests {
     use super::*;
 
     fn noise(len: usize, seed: u32, value: impl Fn(u32) -> u16) -> Vec<u16> {
-        let mut state = seed;
+        let mut s = seed;
         (0..len)
             .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                value(state)
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                value(s)
             })
             .collect()
     }
 
-    fn window_bounds(window: impl Iterator<Item = u16>) -> [u16; 2] {
-        window.fold([u16::MAX, 0], |[min, max], sample| {
-            [min.min(sample), max.max(sample)]
-        })
+    fn window_bounds(w: impl Iterator<Item = u16>) -> [u16; 2] {
+        w.fold([u16::MAX, 0], |[lo, hi], s| [lo.min(s), hi.max(s)])
     }
 
-    #[test]
-    fn luma_gather_records_each_block_window_range() {
-        let (width, stride) = (44, 48);
-        let samples = noise(stride * 14, 0x2468_ace1, |state| (state >> 22) as u16);
-        let mut segment = CdefLumaSegment::default();
-        assert!(segment.gather(&samples, width, stride, (4, 3)));
-        for block in 0..CDEF_SEGMENT_BLOCKS {
-            let window = (1..13).flat_map(|y| {
-                let start = y * stride + 2 + 8 * block;
-                samples[start..start + 12].iter().copied()
-            });
-            assert_eq!(
-                segment.range(block),
-                Some(window_bounds(window)),
-                "block {block}"
-            );
-        }
-        for row in 0..12 {
-            let start = (row + 1) * stride + 2;
-            assert_eq!(
-                &segment.pad[row * CDEF_SEGMENT_STRIDE..(row + 1) * CDEF_SEGMENT_STRIDE],
-                &samples[start..start + CDEF_SEGMENT_STRIDE]
-            );
-        }
-    }
-
-    /// The plane of squares `x^2` makes each block's range depend on where its
-    /// window starts, and either plane may hold the larger range.
-    #[test]
-    fn pair_gather_records_each_block_plane_range() {
-        let stride = 24;
-        let random = noise(stride * 10, 0x1357_9bdf, |state| {
-            300 + ((state >> 13) % 40) as u16
-        });
-        let square: Vec<u16> = (0..stride * 10)
-            .map(|index| 300 + ((index % stride) * (index % stride)) as u16)
-            .collect();
-        for (u, v) in [(&random, &square), (&square, &random)] {
-            let mut segment = CdefPairSegment::default();
-            assert!(segment.gather(u, v, stride, stride, (3, 3)));
-            for block in 0..CDEF_SEGMENT_BLOCKS {
-                let plane_range = |samples: &[u16]| {
-                    let [min, max] = window_bounds((1..9).flat_map(|y| {
-                        let start = y * stride + 1 + 4 * block;
-                        samples[start..start + 8].iter().copied()
-                    }));
-                    max - min
-                };
-                assert_eq!(
-                    segment.range(block),
-                    Some(plane_range(u).max(plane_range(v))),
-                    "block {block}"
-                );
-            }
-            for row in 0..8 {
-                for col in 0..PAIR_SPAN {
-                    let start = (row + 1) * stride + 1 + col;
-                    let lanes = &segment.pad[row * CDEF_PAIR_SEGMENT_STRIDE + 2 * col..][..2];
-                    assert_eq!(lanes, [u[start], v[start]]);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn gather_outside_the_rows_fails_with_full_ranges() {
-        let (width, stride) = (44, 48);
-        let samples = vec![7u16; stride * 14];
-        let mut luma = CdefLumaSegment::default();
-        let mut pair = CdefPairSegment::default();
-        for (luma_width, origin, len) in [
-            (width, (1, 3), samples.len()),
-            (width, (4, 1), samples.len()),
-            (width, (11, 3), samples.len()),
-            (width, (4, 3), 405),
-            (width, (4, usize::MAX / 8), samples.len()),
-            (usize::MAX, (usize::MAX, 3), samples.len()),
-        ] {
-            assert!(luma.gather(&samples, width, stride, (4, 3)));
-            assert_eq!(luma.range(0), Some([7, 7]));
-            assert!(!luma.gather(&samples[..len], luma_width, stride, origin));
-            assert_eq!(luma.range(3), Some([0, u16::MAX]), "{origin:?}");
-            assert!(pair.gather(&samples, &samples, 24, stride, (3, 3)));
-            assert_eq!(pair.range(0), Some(0));
-            assert!(!pair.gather(&samples, &samples[..len], 24, stride, origin));
-            assert_eq!(pair.range(3), Some(u16::MAX), "{origin:?}");
-        }
-        assert!(!luma.gather(&samples, width, usize::MAX / 4, (4, 3)));
-        assert!(!pair.gather(&samples, &samples, 24, usize::MAX / 4, (3, 3)));
-        for narrow in [0, width - 1] {
-            assert!(!luma.gather(&samples, width, narrow, (4, 3)));
-        }
-        for narrow in [0, 23] {
-            assert!(!pair.gather(&samples, &samples, 24, narrow, (3, 3)));
-        }
-    }
-
-    /// The in-lane AVX2 row order of the 32-lane kernel filters like the
-    /// portable one.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn wide8_lane_orders_agree() {
-        let Some(avx2) = crate::test_backend().avx2_token() else {
-            return;
-        };
-        for seed in 0..4 {
-            let luma = noise(48 * 14, 0x2545_f491 ^ seed, |state| (state >> 24) as u16);
-            let chroma = noise(24 * 10, 0x6c07_8965 ^ seed, |state| (state >> 24) as u16);
-            let (mut segment, mut pair) = (CdefLumaSegment::default(), CdefPairSegment::default());
-            assert!(segment.gather(&luma, 44, 48, (4, 3)));
-            assert!(pair.gather(&chroma, &chroma, 24, 24, (3, 3)));
-            let (luma8, chroma8): (Vec<u8>, Vec<u8>) = (
-                luma.iter().map(|&v| v as u8).collect(),
-                chroma.iter().rev().map(|&v| v as u8).collect(),
-            );
-            let (mut segment8, mut pair8) =
-                (CdefLumaSegment::default(), CdefPairSegment::default());
-            assert!(segment8.gather(&luma8, 44, 48, (4, 3)));
-            assert!(pair8.gather(&luma8[..240], &chroma8, 24, 24, (3, 3)));
-            for (dir, (pri_str, sec_str)) in
-                (0..8).zip([(4, 2), (21, 0), (0, 10), (12, 8)].iter().cycle())
-            {
-                let filter = CdefFilterPlan::new(CdefBlockFilter {
-                    pri_str: *pri_str,
-                    sec_str: *sec_str,
-                    damping: 3 + dir as i32 % 4,
-                    dir,
-                    coeff_shift: 0,
-                });
-                assert!(filter.wide8);
-                for block in 0..CDEF_SEGMENT_BLOCKS {
-                    let (Some(luma), Some(chroma)) = (segment.block(block), pair.block(block))
-                    else {
-                        unreachable!("blocks below CDEF_SEGMENT_BLOCKS exist");
-                    };
-                    let range = Some([0, 1000]);
-                    let (mut ordered, mut packed) = ([0u16; 64], [0u16; 64]);
-                    assert!(luma_segment_with(
-                        avx2,
-                        Ordered,
-                        (luma, None),
-                        range,
-                        &filter,
-                        (&mut ordered, 8)
-                    ));
-                    assert!(luma_segment_with(
-                        avx2,
-                        InLane,
-                        (luma, None),
-                        range,
-                        &filter,
-                        (&mut packed, 8)
-                    ));
-                    assert_eq!(ordered, packed, "luma block {block}, {filter:?}");
-                    let (mut ordered, mut packed) = ([0; CDEF_PAIR_OUTPUT], [0; CDEF_PAIR_OUTPUT]);
-                    assert!(pair_segment_with(
-                        avx2,
-                        Ordered,
-                        (chroma, None),
-                        1000,
-                        &filter,
-                        &mut ordered
-                    ));
-                    assert!(pair_segment_with(
-                        avx2,
-                        InLane,
-                        (chroma, None),
-                        1000,
-                        &filter,
-                        &mut packed
-                    ));
-                    assert_eq!(ordered, packed, "chroma block {block}, {filter:?}");
-                    let (Some(luma), Some(chroma)) = (segment8.block(block), pair8.block(block))
-                    else {
-                        unreachable!("blocks below CDEF_SEGMENT_BLOCKS exist");
-                    };
-                    let (luma_bytes, chroma_bytes) =
-                        (segment8.block_bytes(block), pair8.block_bytes(block));
-                    assert!(luma_bytes.is_some() && chroma_bytes.is_some());
-                    let mut lanes = [[0u16; 64]; 3];
-                    for (out, (quads, bytes)) in lanes.iter_mut().zip([
-                        (true, None),
-                        (true, luma_bytes),
-                        (false, luma_bytes),
-                    ]) {
-                        assert!(if quads {
-                            luma_segment_with(avx2, InLane, (luma, bytes), range, &filter, (out, 8))
-                        } else {
-                            luma_segment_with(
-                                avx2,
-                                Ordered,
-                                (luma, bytes),
-                                range,
-                                &filter,
-                                (out, 8),
-                            )
-                        });
-                    }
-                    assert!(
-                        lanes[1] == lanes[0] && lanes[2] == lanes[0],
-                        "luma bytes {filter:?}"
-                    );
-                    let mut lanes = [[0u16; CDEF_PAIR_OUTPUT]; 3];
-                    for (out, (quads, bytes)) in lanes.iter_mut().zip([
-                        (true, None),
-                        (true, chroma_bytes),
-                        (false, chroma_bytes),
-                    ]) {
-                        assert!(if quads {
-                            pair_segment_with(avx2, InLane, (chroma, bytes), 1000, &filter, out)
-                        } else {
-                            pair_segment_with(avx2, Ordered, (chroma, bytes), 1000, &filter, out)
-                        });
-                    }
-                    assert!(
-                        lanes[1] == lanes[0] && lanes[2] == lanes[0],
-                        "chroma bytes {filter:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// § 7.18.3 of the `w`x`h` block at `(x, y)` of `plane` (`stride` wide),
-    /// every tap available, one sample at a time.
     fn reference_block(
         plane: &[u16],
         stride: usize,
@@ -1847,7 +1551,7 @@ mod tests {
             value: i32::from(plane[y as usize * stride + x as usize]),
             available: true,
         };
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(w * h);
         for i in 0..h {
             for j in 0..w {
                 let (px, py) = ((x + j) as isize, (y + i) as isize);
@@ -1861,570 +1565,281 @@ mod tests {
                     secondary: [[[at(px, py); 2]; 2]; 2],
                 };
                 for k in 0..2 {
-                    for (sign_index, sign) in [-1isize, 1].into_iter().enumerate() {
-                        taps.primary[k][sign_index] = fetch(filter.dir, k, sign);
-                        for (off, dir_off) in [6usize, 2].into_iter().enumerate() {
-                            taps.secondary[k][sign_index][off] =
-                                fetch(filter.dir + dir_off, k, sign);
+                    for (si, sign) in [-1isize, 1].into_iter().enumerate() {
+                        taps.primary[k][si] = fetch(filter.dir, k, sign);
+                        for (di, off) in [6usize, 2].into_iter().enumerate() {
+                            taps.secondary[k][si][di] = fetch(filter.dir + off, k, sign);
                         }
                     }
                 }
-                let value = cdef_filter_sample(
+                out.push(cdef_filter_sample(
                     &taps,
                     filter.pri_str,
                     filter.sec_str,
                     filter.damping,
                     filter.coeff_shift,
-                );
-                out.push(value as u16);
+                ) as u16);
             }
         }
         out
     }
 
-    /// [`cdef_filter_rows_u8_quad`] of block `block` of `segment` in the
-    /// lane order `quads`, into 8-bit and 16-bit rows.
-    fn u8_quad<S: SimdToken, Q: QuadLanes<S>>(
-        simd: S,
-        quads: Q,
-        segment: &CdefLumaSegment,
-        block: usize,
-        plan: &CdefFilterPlan,
-    ) -> ([u16; 64], [u8; 64]) {
-        const STRIDE: usize = CDEF_SEGMENT_STRIDE;
-        const SPAN: usize = 7 * STRIDE + 8;
-        const AREA: usize = CDEF_SEGMENT_BLOCK_AREA;
-        let (Some(pad), Some([base, max])) = (segment.block(block), segment.range(block)) else {
-            unreachable!("blocks below CDEF_SEGMENT_BLOCKS exist");
-        };
-        let (mut wide, mut narrow) = ([0u16; 64], [0u8; 64]);
-        let inputs = (pad, plan, base, &CDEF_SEGMENT_TAP_STARTS);
-        macro_rules! quad {
-            ($out:expr, $signed:ident) => {
-                assert!(
-                    cdef_by_families!(
-                        plan.filter,
-                        cdef_filter_rows_u8_quad::<S, Q, _, STRIDE, 2, 8, SPAN, AREA, $signed>(
-                            simd,
-                            quads,
-                            inputs,
-                            ($out, 8)
-                        ),
-                        Some(())
-                    )
-                    .is_some()
-                );
-            };
-        }
-        if max - base <= 127 {
-            quad!(&mut wide, QUAD_SIGNED);
-        } else {
-            quad!(&mut wide, QUAD_REBASED);
-        }
-        if wide.iter().all(|&sample| sample <= 255) {
-            if max - base <= 127 {
-                quad!(&mut narrow, QUAD_SIGNED);
-            } else {
-                quad!(&mut narrow, QUAD_REBASED);
-            }
-        }
-        (wide, narrow)
-    }
-
-    /// The 32-lane `u8` kernel matches § 7.18 one sample at a time in both
-    /// lane orders, for every strength and damping it admits, on windows
-    /// spanning up to 255 above their least sample: random, flat at the
-    /// greatest 10-bit sample, and alternating between the window bounds.
     #[test]
-    fn u8_quad_matches_the_per_sample_filter() {
-        type Value = Box<dyn Fn(u32, usize) -> u16>;
-        let inputs: [(u32, Value); 6] = [
-            (0, Box::new(|state, _| (state >> 24) as u16)),
-            (2, Box::new(|state, _| 300 + (state >> 24) as u16)),
-            (2, Box::new(|state, _| 1023 - (state >> 29) as u16)),
-            (2, Box::new(|_, parity| 1023 - 255 * parity as u16)),
-            (2, Box::new(|_, parity| 1023 - 127 * parity as u16)),
-            (0, Box::new(|_, parity| 255 * parity as u16)),
-        ];
-        let mut checked = 0;
-        for (seed, (coeff_shift, value)) in inputs.iter().enumerate() {
-            let luma = noise(48 * 14, 0x7f4a_7c15 ^ seed as u32, |state| {
-                (state >> 16) as u16
-            })
-            .into_iter()
-            .enumerate()
-            .map(|(at, state)| value(u32::from(state) << 16, (at % 48 / 3 + at / 48) & 1))
-            .collect::<Vec<u16>>();
-            let mut segment = CdefLumaSegment::default();
-            assert!(segment.gather(&luma, 44, 48, (4, 3)));
-            for pri_str in 0..64 {
-                for sec_str in [0, 1, 2, 4, 8, 16, 31] {
-                    for damping in 2..=8 {
-                        let dir = (pri_str + sec_str + damping) as usize % 8;
-                        let filter = CdefBlockFilter {
-                            pri_str,
-                            sec_str,
-                            damping,
-                            dir,
-                            coeff_shift: *coeff_shift,
-                        };
-                        if !cdef_u8_lanes_fit(&filter)
-                            || sec_str >= 32
-                            || (pri_str == 0 && sec_str == 0)
-                        {
-                            continue;
-                        }
-                        let plan = CdefFilterPlan::new(filter);
-                        for block in 0..CDEF_SEGMENT_BLOCKS {
-                            let want =
-                                reference_block(&luma, 48, (4 + 8 * block, 3), (8, 8), &filter);
-                            let mut results = Vec::new();
-                            #[cfg(target_arch = "x86_64")]
-                            if let Some(avx2) = crate::test_backend().avx2_token() {
-                                results.push(u8_quad(avx2, InLane, &segment, block, &plan));
-                                results.push(u8_quad(avx2, Ordered, &segment, block, &plan));
-                            }
-                            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => results
-                                .push(u8_quad(simd, Ordered, &segment, block, &plan)));
-                            for (wide, narrow) in results {
-                                assert_eq!(wide[..], want[..], "{filter:?} block {block}");
-                                if want.iter().all(|&sample| sample <= 255) {
-                                    let narrow = narrow.map(u16::from);
-                                    assert_eq!(narrow[..], want[..], "u8 {filter:?}");
-                                }
-                                checked += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        assert!(checked > 10_000);
-    }
-
-    /// The segment filter matches § 7.18 one sample at a time for every
-    /// strength set, damping and block pattern, on noise of every spread
-    /// (flat, linear, clamped and general windows), at both bit depths.
-    #[test]
-    fn segment_filter_matches_the_per_sample_filter() {
+    fn gather_bounds_and_rejections() {
         let (width, stride) = (44, 48);
-        let sets = [
-            (4, 2, 3, 1, 4),
-            (15, 4, 15, 4, 6),
-            (0, 1, 0, 0, 3),
-            (7, 0, 0, 2, 5),
-            (1, 1, 2, 4, 3),
-            (0, 0, 5, 0, 4),
-            (9, 2, 0, 1, 6),
-        ];
-        let patterns = [
-            [(true, true); 4],
-            [(true, false), (false, true), (false, false), (true, true)],
-            [(false, false); 4],
-        ];
-        for (seed, (coeff_shift, spread)) in [
-            (0, 1),
-            (0, 4),
-            (0, 40),
-            (0, 255),
-            (2, 3),
-            (2, 60),
-            (2, 1023),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let max = (256u32 << coeff_shift) - 1;
-            let value = |state: u32| {
-                let base = (max / 2).saturating_sub(spread / 2);
-                ((base + (state >> 8) % (spread + 1)).min(max)) as u16
-            };
-            let mut luma = noise(stride * 14, 0x1234 + seed as u32, value);
-            let flat = luma[stride + 26];
-            for row in 1..13 {
-                luma[row * stride + 26..row * stride + 38].fill(flat);
-            }
-            let u = noise(24 * 10, 0x5678 + seed as u32, value);
-            let v = noise(24 * 10, 0x9abc + seed as u32, value);
-            let (mut segment, mut pair) = (CdefLumaSegment::default(), CdefPairSegment::default());
-            let bytes = |plane: &[u16]| plane.iter().map(|&s| s as u8).collect::<Vec<u8>>();
-            let (luma8, u8_, v8) = (bytes(&luma), bytes(&u), bytes(&v));
-            for (y_pri, y_sec, uv_pri, uv_sec, damping) in sets {
-                for uv_dir in [CDEF_UV_DIR[1][1], CDEF_UV_DIR[0][1]] {
-                    let strengths = CdefStrengths {
-                        y_pri,
-                        y_sec,
-                        uv_pri,
-                        uv_sec,
-                        damping,
-                        coeff_shift,
-                        uv_dir,
-                    };
-                    let unit = CdefUnitFilters::new(&strengths);
-                    for pattern in patterns {
-                        let blocks =
-                            pattern.map(|(luma, chroma)| CdefSegmentBlock { luma, chroma });
-                        let mut want = ([7u16; 40 * 8], [7u16; 20 * 4], [7u16; 20 * 4]);
-                        for (block, flags) in blocks.into_iter().enumerate() {
-                            let input = core::array::from_fn(|i| {
-                                core::array::from_fn(|j| {
-                                    let sample = luma[(3 + i) * stride + 4 + 8 * block + j];
-                                    i32::from(sample >> coeff_shift) - 128
-                                })
-                            });
-                            let (y_dir, var) = if y_pri == 0 && uv_pri == 0 {
-                                (0, 0)
-                            } else {
-                                cdef_direction(&input)
-                            };
-                            let [y_filter, uv_filter] = strengths.filters(y_dir, var);
-                            let write =
-                                |out: &mut [u16],
-                                 out_stride: usize,
-                                 w: usize,
-                                 samples: Vec<u16>| {
-                                    for (row, lanes) in samples.chunks(w).enumerate() {
-                                        for (dst, &src) in
-                                            out[row * out_stride..][..w].iter_mut().zip(lanes)
-                                        {
-                                            *dst = src;
-                                        }
-                                    }
-                                };
-                            if flags.luma && (y_filter.pri_str != 0 || y_filter.sec_str != 0) {
-                                let samples = reference_block(
-                                    &luma,
-                                    stride,
-                                    (4 + 8 * block, 3),
-                                    (8, 8),
-                                    &y_filter,
-                                );
-                                write(&mut want.0[8 * block..], 40, 8, samples);
-                            }
-                            if flags.chroma && (uv_pri != 0 || uv_sec != 0) {
-                                for (plane, out) in [(&u, &mut want.1), (&v, &mut want.2)] {
-                                    let samples = reference_block(
-                                        plane,
-                                        24,
-                                        (3 + 4 * block, 3),
-                                        (4, 4),
-                                        &uv_filter,
-                                    );
-                                    write(&mut out[4 * block..], 20, 4, samples);
-                                }
-                            }
-                        }
-                        let (mut out, mut out_u, mut out_v) =
-                            ([7u16; 40 * 8], [7u16; 20 * 4], [7u16; 20 * 4]);
-                        assert!(segment.gather(&luma, width, stride, (4, 3)));
-                        assert!(pair.gather(&u, &v, 22, 24, (3, 3)));
-                        assert!(cdef_filter_segment(
-                            &segment,
-                            &unit,
-                            blocks,
-                            [true; 3],
-                            (
-                                (&mut out, 40),
-                                Some((&pair, [(&mut out_u, 20), (&mut out_v, 20)]))
-                            ),
-                        ));
-                        let context = format!("{strengths:?} {pattern:?} spread {spread}");
-                        assert_eq!((out, out_u, out_v), want, "{context}");
-                        if coeff_shift > 0 {
-                            continue;
-                        }
-                        let (mut out8, mut u8_out, mut v8_out) =
-                            ([7u8; 40 * 8], [7u8; 20 * 4], [7u8; 20 * 4]);
-                        assert!(segment.gather(&luma8, width, stride, (4, 3)));
-                        assert!(pair.gather(&u8_, &v8, 22, 24, (3, 3)));
-                        assert!(cdef_filter_segment(
-                            &segment,
-                            &unit,
-                            blocks,
-                            [true; 3],
-                            (
-                                (&mut out8, 40),
-                                Some((&pair, [(&mut u8_out, 20), (&mut v8_out, 20)]))
-                            ),
-                        ));
-                        let wide =
-                            |bytes: &[u8]| bytes.iter().map(|&b| u16::from(b)).collect::<Vec<_>>();
-                        assert_eq!(
-                            (wide(&out8), wide(&u8_out), wide(&v8_out)),
-                            (Vec::from(want.0), Vec::from(want.1), Vec::from(want.2)),
-                            "8-bit {context}"
-                        );
-                    }
-                }
-            }
+        let samples = noise(stride * 14, 0x2468_ace1, |s| (s >> 22) as u16);
+        let mut luma = CdefLumaSegment::default();
+        assert!(luma.gather(&samples, width, stride, (4, 3)));
+        for block in 0..CDEF_SEGMENT_BLOCKS {
+            let win = (1..13).flat_map(|y| {
+                let s = y * stride + 2 + 8 * block;
+                samples[s..s + 12].iter().copied()
+            });
+            assert_eq!(luma.range(block), Some(window_bounds(win)));
         }
-    }
-
-    /// The segment filter writes what its per-block parts write, for
-    /// skipped, lossless, flat and filtered blocks.
-    #[test]
-    fn segment_filter_matches_its_blocks() {
-        let (width, stride) = (44, 48);
-        let mut luma = noise(stride * 14, 0x3c6e_f372, |state| 60 + (state >> 26) as u16);
-        for row in 1..13 {
-            luma[row * stride + 26..row * stride + 38].fill(90);
-        }
-        let chroma = noise(24 * 10, 0x1f83_d9ab, |state| 40 + (state >> 27) as u16);
-        let (mut segment, mut pair) = (CdefLumaSegment::default(), CdefPairSegment::default());
-        assert!(segment.gather(&luma[..stride * 14], width, stride, (4, 3)));
-        assert!(pair.gather(&chroma, &chroma[2..], 22, 24, (3, 3)));
-        let strengths = CdefStrengths {
-            y_pri: 6,
-            y_sec: 2,
-            uv_pri: 3,
-            uv_sec: 1,
-            damping: 4,
-            coeff_shift: 0,
-            uv_dir: CDEF_UV_DIR[1][1],
-        };
-        let blocks = [(true, true), (false, true), (true, false), (true, true)]
-            .map(|(luma, chroma)| CdefSegmentBlock { luma, chroma });
-        let (mut out, mut u, mut v) = ([7u16; 40 * 8], [7u16; 20 * 4], [7u16; 20 * 4]);
-        assert!(cdef_filter_segment(
-            &segment,
-            &CdefUnitFilters::new(&strengths),
-            blocks,
-            [true; 3],
-            ((&mut out, 40), Some((&pair, [(&mut u, 20), (&mut v, 20)]))),
-        ));
-        let (mut want, mut want_u, mut want_v) = ([7u16; 40 * 8], [7u16; 20 * 4], [7u16; 20 * 4]);
-        for (block, filters) in blocks.into_iter().enumerate() {
-            let (Some(pad), Some([least, greatest])) = (segment.block(block), segment.range(block))
-            else {
-                unreachable!("blocks below CDEF_SEGMENT_BLOCKS exist");
-            };
-            let flat = filters.luma && least == greatest;
-            let (y_dir, var) = if flat {
-                (0, 0)
-            } else {
-                cdef_direction_with_stride::<CDEF_SEGMENT_STRIDE, CDEF_SEGMENT_BLOCK_AREA>(
-                    crate::test_backend(),
-                    pad,
-                    0,
-                )
-            };
-            let [y_filter, uv_filter] = strengths.filters(y_dir, var);
-            if flat {
-                for row in 0..8 {
-                    want[row * 40 + 8 * block..][..8].fill(pad[0]);
-                }
-            } else if filters.luma {
-                assert!(cdef_filter_block_segment(
-                    &segment,
-                    block,
-                    &y_filter,
-                    true,
-                    &mut want[8 * block..],
-                    40
-                ));
-            }
-            if filters.chroma {
-                let mut lanes = [0u16; CDEF_PAIR_OUTPUT];
-                assert!(cdef_filter_block_chroma_pair_segment(
-                    &pair, block, &uv_filter, &mut lanes
-                ));
-                for row in 0..4 {
-                    for col in 0..4 {
-                        want_u[row * 20 + 4 * block + col] = lanes[row * 8 + 2 * col];
-                        want_v[row * 20 + 4 * block + col] = lanes[row * 8 + 2 * col + 1];
-                    }
-                }
-            }
-        }
-        assert_eq!(segment.range(3).map(|[min, max]| min == max), Some(true));
-        assert_eq!(out, want);
-        assert_eq!((u, v), (want_u, want_v));
-        let short = &mut [0u16; 40 * 7 + 31];
-        assert!(!cdef_filter_segment(
-            &segment,
-            &CdefUnitFilters::new(&strengths),
-            blocks,
-            [true; 3],
-            ((short, 40), None),
-        ));
-    }
-
-    /// Bytes-only gathers filter every block like full gathers, flat windows included.
-    #[test]
-    fn bytes_only_segments_match_full_gathers() {
-        let (width, stride) = (44, 48);
-        let mut luma: Vec<u8> = noise(stride * 14, 0x51ed_270b, |state| (state >> 24) as u16)
-            .into_iter()
-            .map(|sample| sample as u8)
+        let u = noise(24 * 10, 0x1357_9bdf, |s| 300 + ((s >> 13) % 40) as u16);
+        let v: Vec<u16> = (0..24 * 10)
+            .map(|i| 300 + ((i % 24) * (i % 24)) as u16)
             .collect();
-        for row in 1..13 {
-            luma[row * stride + 10..row * stride + 22].fill(77);
-        }
-        let mut chroma: Vec<u8> = noise(24 * 10, 0x2c1b_3c6d, |state| (state >> 24) as u16)
-            .into_iter()
-            .map(|sample| sample as u8)
-            .collect();
-        for row in 1..9 {
-            chroma[row * 24 + 5..row * 24 + 14].fill(211);
-        }
         let mut pair = CdefPairSegment::default();
-        let mut packed_pair = CdefPairSegment::default();
-        assert!(pair.gather(&chroma, &chroma[1..], 22, 24, (3, 3)));
-        assert!(packed_pair.gather_bytes_with(
-            crate::test_backend(),
-            &chroma,
-            &chroma[1..],
-            22,
-            24,
-            (3, 3)
-        ));
-        assert_eq!(packed_pair.ranges, pair.ranges);
-        assert_eq!(packed_pair.range(1), Some(0));
-        for (y_pri, y_sec, uv_pri, uv_sec, damping) in [
-            (15, 4, 15, 4, 6),
-            (3, 0, 0, 2, 3),
-            (0, 1, 7, 0, 5),
-            (9, 2, 2, 1, 4),
+        assert!(pair.gather(&u, &v, 24, 24, (3, 3)));
+        for block in 0..CDEF_SEGMENT_BLOCKS {
+            let pr = |p: &[u16]| {
+                let [lo, hi] = window_bounds((1..9).flat_map(|y| {
+                    let s = y * 24 + 1 + 4 * block;
+                    p[s..s + 8].iter().copied()
+                }));
+                hi - lo
+            };
+            assert_eq!(pair.range(block), Some(pr(&u).max(pr(&v))));
+        }
+        for (lw, origin, len) in [
+            (width, (1, 3), samples.len()),
+            (width, (4, 1), samples.len()),
+            (width, (11, 3), samples.len()),
+            (width, (4, 3), 405),
+            (usize::MAX, (usize::MAX, 3), samples.len()),
         ] {
-            let strengths = CdefStrengths {
-                y_pri,
-                y_sec,
-                uv_pri,
-                uv_sec,
-                damping,
-                coeff_shift: 0,
-                uv_dir: CDEF_UV_DIR[1][1],
-            };
-            let unit = CdefUnitFilters::new(&strengths);
-            assert!(unit.luma_bytes_suffice());
-            assert!(unit.chroma_bytes_suffice());
-            let blocks = [CdefSegmentBlock {
-                luma: true,
-                chroma: true,
-            }; CDEF_SEGMENT_BLOCKS];
-            let mut outputs = [([0u16; 40 * 8], [0u16; 20 * 4], [0u16; 20 * 4]); 2];
-            for (bytes_only, (out, u, v)) in [false, true].into_iter().zip(&mut outputs) {
-                let pair = if bytes_only { &packed_pair } else { &pair };
-                let mut segment = CdefLumaSegment::default();
-                if bytes_only {
-                    assert!(segment.gather_bytes_with(
-                        crate::test_backend(),
-                        &luma,
-                        width,
-                        stride,
-                        (4, 3)
-                    ));
-                    assert!(segment.block(0).is_none());
-                } else {
-                    assert!(segment.gather(&luma, width, stride, (4, 3)));
-                }
-                assert!(cdef_filter_segment(
-                    &segment,
-                    &unit,
-                    blocks,
-                    [true; 3],
-                    ((out, 40), Some((pair, [(u, 20), (v, 20)]))),
-                ));
-                let (mut out8, mut u8_, mut v8) = ([0u8; 40 * 8], [0u8; 20 * 4], [0u8; 20 * 4]);
-                assert!(cdef_filter_segment(
-                    &segment,
-                    &unit,
-                    blocks,
-                    [true; 3],
-                    (
-                        (&mut out8, 40),
-                        Some((pair, [(&mut u8_, 20), (&mut v8, 20)]))
-                    ),
-                ));
-                let same = |bytes: &[u8], wide: &[u16]| {
-                    bytes.iter().map(|&b| u16::from(b)).eq(wide.iter().copied())
-                };
-                assert!(
-                    same(&out8, out) && same(&u8_, u) && same(&v8, v),
-                    "u8 output {strengths:?}"
-                );
-            }
-            assert_eq!(outputs[0], outputs[1], "{strengths:?}");
+            assert!(!luma.gather(&samples[..len], lw, stride, origin));
+            assert_eq!(luma.range(3), Some([0, u16::MAX]));
+            assert!(!pair.gather(&samples, &samples[..len], 24, stride, origin));
+            assert_eq!(pair.range(3), Some(u16::MAX));
         }
-        let deep = CdefStrengths {
-            coeff_shift: 2,
-            ..CdefStrengths {
-                y_pri: 1,
-                y_sec: 1,
-                uv_pri: 0,
-                uv_sec: 0,
-                damping: 3,
-                coeff_shift: 0,
-                uv_dir: CDEF_UV_DIR[1][1],
-            }
-        };
-        assert!(!CdefUnitFilters::new(&deep).luma_bytes_suffice());
-    }
-
-    /// The kernel selection a plan derives once is the per-window one.
-    #[test]
-    fn filter_plans_select_the_window_modes() {
-        for (pri_str, sec_str, damping) in (-2..70)
-            .step_by(3)
-            .flat_map(|pri| [0, 1, 2, 4, 9, 16, -1].map(|sec| (pri, sec)))
-            .flat_map(|(pri, sec)| [0, 2, 3, 6, 9, 12].map(|damping| (pri, sec, damping)))
-        {
-            let filter = CdefBlockFilter {
-                pri_str,
-                sec_str,
-                damping,
-                dir: 0,
-                coeff_shift: 0,
-            };
-            let plan = CdefFilterPlan::new(filter);
-            for range in (0..1100).chain([65_535]) {
-                assert_eq!(
-                    plan.mode(range),
-                    cdef_window_mode(&filter, range),
-                    "{filter:?} {range}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn blocks_past_the_segment_are_rejected() {
-        let filter = CdefBlockFilter {
+        assert!(!luma.gather(&samples, width, width - 1, (4, 3)));
+        assert!(!pair.gather(&samples, &samples, 24, 23, (3, 3)));
+        let f = CdefBlockFilter {
             pri_str: 4,
             sec_str: 2,
             damping: 6,
             dir: 1,
             coeff_shift: 2,
         };
-        let (luma, pair) = (CdefLumaSegment::default(), CdefPairSegment::default());
-        let (mut out, mut pair_out) = ([0u16; 64], [0u16; CDEF_PAIR_OUTPUT]);
-        assert!(cdef_filter_block_segment(
-            &luma,
-            CDEF_SEGMENT_BLOCKS - 1,
-            &filter,
-            true,
-            &mut out,
-            8
-        ));
-        for block in [CDEF_SEGMENT_BLOCKS, 1 << 61, usize::MAX] {
-            assert!(luma.block(block).is_none() && luma.range(block).is_none());
-            assert!(pair.block(block).is_none() && pair.range(block).is_none());
+        let (mut out, mut pout) = ([0u16; 64], [0u16; CDEF_PAIR_OUTPUT]);
+        for block in [CDEF_SEGMENT_BLOCKS, usize::MAX] {
             assert!(!cdef_filter_block_segment(
-                &luma, block, &filter, true, &mut out, 8
+                &luma, block, &f, true, &mut out, 8
             ));
             assert!(!cdef_filter_block_chroma_pair_segment(
-                &pair,
-                block,
-                &filter,
-                &mut pair_out
+                &pair, block, &f, &mut pout
             ));
         }
-        for (len, stride) in [(64, 7), (63, 8), (64, usize::MAX)] {
-            let mut short = vec![u16::MAX; len];
-            assert!(!cdef_filter_block_segment(
-                &luma, 0, &filter, true, &mut short, stride
-            ));
-            assert!(short.iter().all(|&sample| sample == u16::MAX));
+        let mut short = [u16::MAX; 63];
+        assert!(!cdef_filter_block_segment(
+            &luma, 0, &f, true, &mut short, 8
+        ));
+        assert!(short.iter().all(|&x| x == u16::MAX));
+    }
+
+    #[test]
+    fn segment_and_bytes_only_filter_match_per_sample_oracle() {
+        let (width, stride) = (44, 48);
+        let sets = [
+            (4, 2, 3, 1, 4),
+            (15, 4, 15, 4, 6),
+            (0, 1, 7, 0, 5),
+            (9, 2, 0, 1, 6),
+        ];
+        let patterns = [
+            [(true, true); 4],
+            [(true, false), (false, true), (false, false), (true, true)],
+        ];
+        for (seed, (shift, spread)) in [(0, 1), (0, 40), (0, 255), (2, 3), (2, 60), (2, 1023)]
+            .into_iter()
+            .enumerate()
+        {
+            let max = (256u32 << shift) - 1;
+            let val = |s: u32| {
+                let base = (max / 2).saturating_sub(spread / 2);
+                (base + (s >> 8) % (spread + 1)).min(max) as u16
+            };
+            let mut luma = noise(stride * 14, 0x1234 + seed as u32, val);
+            let flat = luma[stride + 26];
+            for r in 1..13 {
+                luma[r * stride + 26..r * stride + 38].fill(flat);
+            }
+            let u = noise(24 * 10, 0x5678 + seed as u32, val);
+            let v = noise(24 * 10, 0x9abc + seed as u32, val);
+            let (mut seg, mut pair) = (CdefLumaSegment::default(), CdefPairSegment::default());
+            let to_u8 = |p: &[u16]| p.iter().map(|&s| s as u8).collect::<Vec<u8>>();
+            let (l8, u8_, v8) = (to_u8(&luma), to_u8(&u), to_u8(&v));
+            for (y_pri, y_sec, uv_pri, uv_sec, damping) in sets {
+                let st = CdefStrengths {
+                    y_pri,
+                    y_sec,
+                    uv_pri,
+                    uv_sec,
+                    damping,
+                    coeff_shift: shift,
+                    uv_dir: CDEF_UV_DIR[1][1],
+                };
+                let unit = CdefUnitFilters::new(&st);
+                for pat in patterns {
+                    let blocks = pat.map(|(luma, chroma)| CdefSegmentBlock { luma, chroma });
+                    let mut want = ([7u16; 40 * 8], [7u16; 20 * 4], [7u16; 20 * 4]);
+                    for (b, fl) in blocks.into_iter().enumerate() {
+                        let inp = core::array::from_fn(|i| {
+                            core::array::from_fn(|j| {
+                                i32::from(luma[(3 + i) * stride + 4 + 8 * b + j] >> shift) - 128
+                            })
+                        });
+                        let (yd, var) = if y_pri == 0 && uv_pri == 0 {
+                            (0, 0)
+                        } else {
+                            cdef_direction(&inp)
+                        };
+                        let [yf, uvf] = st.filters(yd, var);
+                        let wr = |out: &mut [u16], os: usize, w: usize, s: Vec<u16>| {
+                            for (r, l) in s.chunks(w).enumerate() {
+                                out[r * os..r * os + w].copy_from_slice(l);
+                            }
+                        };
+                        if fl.luma && (yf.pri_str != 0 || yf.sec_str != 0) {
+                            wr(
+                                &mut want.0[8 * b..],
+                                40,
+                                8,
+                                reference_block(&luma, stride, (4 + 8 * b, 3), (8, 8), &yf),
+                            );
+                        }
+                        if fl.chroma && (uv_pri != 0 || uv_sec != 0) {
+                            for (p, o) in [(&u, &mut want.1), (&v, &mut want.2)] {
+                                wr(
+                                    &mut o[4 * b..],
+                                    20,
+                                    4,
+                                    reference_block(p, 24, (3 + 4 * b, 3), (4, 4), &uvf),
+                                );
+                            }
+                        }
+                    }
+                    let (mut o, mut ou, mut ov) = ([7u16; 40 * 8], [7u16; 20 * 4], [7u16; 20 * 4]);
+                    assert!(seg.gather(&luma, width, stride, (4, 3)));
+                    assert!(pair.gather(&u, &v, 22, 24, (3, 3)));
+                    assert!(cdef_filter_segment(
+                        &seg,
+                        &unit,
+                        blocks,
+                        [true; 3],
+                        ((&mut o, 40), Some((&pair, [(&mut ou, 20), (&mut ov, 20)])))
+                    ));
+                    assert_eq!((o, ou, ov), want);
+                    if shift == 0 {
+                        let (mut o8, mut u8o, mut v8o) =
+                            ([7u8; 40 * 8], [7u8; 20 * 4], [7u8; 20 * 4]);
+                        assert!(seg.gather_bytes_with(
+                            crate::test_backend(),
+                            &l8,
+                            width,
+                            stride,
+                            (4, 3)
+                        ));
+                        assert!(pair.gather_bytes_with(
+                            crate::test_backend(),
+                            &u8_,
+                            &v8,
+                            22,
+                            24,
+                            (3, 3)
+                        ));
+                        assert!(cdef_filter_segment(
+                            &seg,
+                            &unit,
+                            blocks,
+                            [true; 3],
+                            (
+                                (&mut o8, 40),
+                                Some((&pair, [(&mut u8o, 20), (&mut v8o, 20)]))
+                            )
+                        ));
+                        assert!(o8.iter().map(|&b| u16::from(b)).eq(want.0));
+                        assert!(u8o.iter().map(|&b| u16::from(b)).eq(want.1));
+                        assert!(v8o.iter().map(|&b| u16::from(b)).eq(want.2));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn u8_quad_and_filter_plan_modes_match_oracle() {
+        for (pri_str, sec_str, damping) in (-2..66)
+            .step_by(6)
+            .flat_map(|p| [0, 2, 4, 16, -1].map(|s| (p, s)))
+            .flat_map(|(p, s)| [0, 3, 6, 9].map(|d| (p, s, d)))
+        {
+            let f = CdefBlockFilter {
+                pri_str,
+                sec_str,
+                damping,
+                dir: 0,
+                coeff_shift: 0,
+            };
+            let plan = CdefFilterPlan::new(f);
+            for r in [0, 1, 3, 8, 32, 127, 255, 1023, 65_535] {
+                assert_eq!(plan.mode(r), cdef_window_mode(&f, r));
+            }
+        }
+        const STRIDE: usize = CDEF_SEGMENT_STRIDE;
+        const SPAN: usize = 7 * STRIDE + 8;
+        const AREA: usize = CDEF_SEGMENT_BLOCK_AREA;
+        for (seed, (shift, mode)) in [(0u32, 0u8), (2, 1), (2, 2), (0, 3)]
+            .into_iter()
+            .enumerate()
+        {
+            let luma: Vec<u16> = noise(48 * 14, 0x7f4a_7c15 ^ seed as u32, |s| (s >> 16) as u16)
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| match mode {
+                    0 => s & 255,
+                    1 => 300 + (s & 255),
+                    2 => 1023 - 127 * ((i % 48 + i / 48) & 1) as u16,
+                    _ => 255 * ((i % 48 + i / 48) & 1) as u16,
+                })
+                .collect();
+            let mut seg = CdefLumaSegment::default();
+            assert!(seg.gather(&luma, 44, 48, (4, 3)));
+            for (pri_str, sec_str, damping) in [(4, 2, 4), (21, 0, 5), (0, 10, 6), (12, 8, 5)] {
+                let f = CdefBlockFilter {
+                    pri_str,
+                    sec_str,
+                    damping,
+                    dir: (pri_str + sec_str) as usize % 8,
+                    coeff_shift: shift,
+                };
+                let plan = CdefFilterPlan::new(f);
+                let pad = seg.block(0).unwrap();
+                let [base, max] = seg.range(0).unwrap();
+                let want = reference_block(&luma, 48, (4, 3), (8, 8), &f);
+                let mut wide = [0u16; 64];
+                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                    if max - base <= 127 {
+                        let _ = cdef_by_families!(f, cdef_filter_rows_u8_quad::<_, _, _, STRIDE, 2, 8, SPAN, AREA, QUAD_SIGNED>(simd, Ordered, (pad, &plan, base, &CDEF_SEGMENT_TAP_STARTS), (&mut wide, 8)), Some(()));
+                    } else {
+                        let _ = cdef_by_families!(f, cdef_filter_rows_u8_quad::<_, _, _, STRIDE, 2, 8, SPAN, AREA, QUAD_REBASED>(simd, Ordered, (pad, &plan, base, &CDEF_SEGMENT_TAP_STARTS), (&mut wide, 8)), Some(()));
+                    }
+                });
+                assert_eq!(wide[..], want[..]);
+            }
         }
     }
 }

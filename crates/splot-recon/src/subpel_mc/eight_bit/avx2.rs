@@ -13,11 +13,11 @@
 //! it; a shape these kernels do not cover, or a CPU without AVX2, declines
 //! to the portable kernels of [`super::generic`].
 
-use crate::PlaneSlice;
 use super::super::block::{Block, Sink, Taps, Window};
 use super::super::cell::{Cell, Plane, Written};
 use super::super::rows::{self, Average, Out, Prep, Put};
 use super::pairs;
+use crate::PlaneSlice;
 use core::arch::x86_64::*;
 use fearless_simd::{Avx2, SimdBase, SimdFrom, i16x8, i16x16, i32x4, i32x8, u8x16, u8x32, u16x16};
 

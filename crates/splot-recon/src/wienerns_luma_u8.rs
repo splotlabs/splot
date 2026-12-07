@@ -30,7 +30,7 @@
 #[cfg(target_arch = "aarch64")]
 use super::WIENER_NS_CONFIG_Y_PAIRS;
 use super::{FlatChunks, LumaSubclassLayout, WIENER_NS_LUMA_COEFFS, WIENER_NS_LUMA_TAP_RADIUS};
-use crate::lr_madd::{LrBackend, LrSimdOp};
+use splot_core::simd::SimdBackend;
 
 /// Distinct weight pairs: ten adjacent-tap pairs, then four interleaved ones.
 #[cfg(target_arch = "x86_64")]
@@ -162,9 +162,9 @@ pub(super) struct EightBitLuma {
 impl EightBitLuma {
     /// Narrows the padded rows `rows(i)` of a `width` x `height` block;
     /// returns whether every row is present and every sample at most 255.
-    pub(super) fn stage<'r, L: LrBackend, T: crate::ReconSample>(
+    pub(super) fn stage<'r, T: crate::ReconSample>(
         &mut self,
-        backend: L,
+        backend: SimdBackend,
         rows: impl Fn(usize) -> Option<&'r [T]>,
         width: usize,
         height: usize,
@@ -199,18 +199,22 @@ impl EightBitLuma {
                         })
                 });
         }
-        backend.run(StageRowsOp {
-            staged: &mut self.staged[..padded_rows],
-            rows,
-            padded_width,
+        splot_core::with_simd!(backend, simd => {
+            self.staged[..padded_rows]
+                .iter_mut()
+                .enumerate()
+                .all(|(index, staged)| {
+                    rows(index)
+                        .and_then(|row| row.get(..padded_width))
+                        .and_then(T::u16_slice)
+                        .is_some_and(|row| narrow_row_lanes(simd, &mut staged[..padded_width], row))
+                })
         })
     }
 
-    /// Prepares the class weights of the staged block; returns whether the
-    /// byte-lane kernel takes it.
-    pub(super) fn prepare<L: LrBackend>(
+    pub(super) fn prepare(
         &mut self,
-        backend: L,
+        backend: SimdBackend,
         width: usize,
         coeffs_by_class: &[[i16; WIENER_NS_LUMA_COEFFS]],
         layout: LumaSubclassLayout<'_>,
@@ -254,9 +258,9 @@ impl EightBitLuma {
     /// columns done. A missing class or output stops early and leaves the
     /// rest to the general kernel.
     #[expect(clippy::too_many_arguments)]
-    pub(super) fn filter_cell_rows<L: LrBackend, O: ByteLaneOutput>(
+    pub(super) fn filter_cell_rows<O: ByteLaneOutput>(
         &self,
-        backend: L,
+        backend: SimdBackend,
         output: &mut [O],
         output_stride: usize,
         (first, end, origin): (usize, usize, usize),
@@ -311,7 +315,7 @@ const MIN_WIDTH: usize = LANES;
 #[cfg(not(target_arch = "x86_64"))]
 const MIN_WIDTH: usize = 16;
 
-fn kernel_available<L: LrBackend>(backend: L) -> bool {
+fn kernel_available(backend: SimdBackend) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         backend.avx2_token().is_some()
@@ -324,26 +328,6 @@ fn kernel_available<L: LrBackend>(backend: L) -> bool {
     {
         let _ = backend;
         false
-    }
-}
-
-struct StageRowsOp<'a, F> {
-    staged: &'a mut [[u8; STAGE_STRIDE]],
-    rows: F,
-    padded_width: usize,
-}
-
-impl<'r, T: crate::ReconSample, F: Fn(usize) -> Option<&'r [T]>> LrSimdOp<bool>
-    for StageRowsOp<'_, F>
-{
-    #[inline]
-    fn run<S: fearless_simd::Simd>(self, simd: S) -> bool {
-        self.staged.iter_mut().enumerate().all(|(index, staged)| {
-            (self.rows)(index)
-                .and_then(|row| row.get(..self.padded_width))
-                .and_then(T::u16_slice)
-                .is_some_and(|row| narrow_row_lanes(simd, &mut staged[..self.padded_width], row))
-        })
     }
 }
 

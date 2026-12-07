@@ -49,7 +49,9 @@ pub fn dequantize_cctx_pair_with(
 ) -> Result<usize> {
     let [u, v] = params;
     if (v.tx_width, v.tx_height) != (u.tx_width, u.tx_height) {
-        return Err(ReconError::InvalidParameter { context: "InvalidDequantBlockShape" });
+        return Err(ReconError::InvalidParameter {
+            context: "InvalidDequantBlockShape",
+        });
     }
     let u_coded = dequant_block_prefix(u, quant[0].len(), u_out.len())?;
     let v_coded = dequant_block_prefix(v, quant[1].len(), v_out.len())?;

@@ -642,14 +642,21 @@ fn raster_quant<'a>(
         params.tx_height,
         tx_class(block.plane_tx_type()),
     )?;
-    let scan = scan.get(..block.quant.len()).ok_or(
-        splot_recon::ReconError::BufferLengthMismatch { expected: 0, actual: 0 },
-    )?;
+    let scan =
+        scan.get(..block.quant.len())
+            .ok_or(splot_recon::ReconError::BufferLengthMismatch {
+                expected: 0,
+                actual: 0,
+            })?;
     let extent = scan.iter().max().map_or(0, |&pos| usize::from(pos) + 1);
     let _actual = scratch.len();
-    let raster = scratch.get_mut(..extent).ok_or(
-        splot_recon::ReconError::BufferLengthMismatch { expected: 0, actual: 0 },
-    )?;
+    let raster =
+        scratch
+            .get_mut(..extent)
+            .ok_or(splot_recon::ReconError::BufferLengthMismatch {
+                expected: 0,
+                actual: 0,
+            })?;
     raster.fill(0);
     for (&pos, &value) in scan.iter().zip(block.quant) {
         raster[usize::from(pos)] = value;

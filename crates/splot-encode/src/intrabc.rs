@@ -15,8 +15,7 @@ use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda, RdCost};
 use crate::tile_writer::{LeafChoice, Result};
 use splot_recon::{
-    BitDepth, InterpolationFilter, PlaneSlice, SubpelPredictParams,
-    subpel_predict_block_into_with,
+    BitDepth, InterpolationFilter, PlaneSlice, SubpelPredictParams, subpel_predict_block_into_with,
 };
 
 /// The side of the hashed blocks.

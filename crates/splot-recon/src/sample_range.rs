@@ -231,9 +231,10 @@ mod tests {
                 let reconstructed =
                     reconstruct_add_residual_with(backend, &input, &residual, depth, &mut output);
                 if let Some(_index) = invalid {
-                    assert!(
-                        matches!(reconstructed, Err(ReconError::SampleOutOfRange { .. }))
-                    );
+                    assert!(matches!(
+                        reconstructed,
+                        Err(ReconError::SampleOutOfRange { .. })
+                    ));
                 } else {
                     reconstructed.unwrap();
                     assert_eq!(output, input);

@@ -19,9 +19,7 @@
 use std::cell::RefCell;
 
 use crate::encoder_syntax::{IntraTileSyntax, MotionVector};
-use splot_recon::{
-    InterpolationFilter, PlaneSlice, subpel_predict_block_strided_into_with,
-};
+use splot_recon::{InterpolationFilter, PlaneSlice, subpel_predict_block_strided_into_with};
 
 use std::sync::Arc;
 

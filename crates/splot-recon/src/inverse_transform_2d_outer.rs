@@ -271,7 +271,10 @@ pub fn inverse_transform_2d_outer_with_scratch_and_backend(
     let adj_pels = adj_w * adj_h;
     let orig_pels = orig_w * orig_h;
     if !is_row_prefix(dequant.len(), adj_w, adj_pels) || residual.len() != orig_pels {
-        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
+        });
     }
 
     if orig_pels == adj_pels {
@@ -328,7 +331,10 @@ pub fn inverse_transform_2d_outer_adjusted_with(
     let (adj_w, adj_h, _, _) = transform_dimensions(params)?;
     let adj_pels = adj_w * adj_h;
     if !is_row_prefix(dequant.len(), adj_w, adj_pels) || residual.len() != adj_pels {
-        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
+        });
     }
     inverse_transform_2d_outer_adjusted_inner(
         backend,
@@ -401,7 +407,9 @@ fn transform_dimensions(params: &InverseTransform2dOuter) -> Result<(usize, usiz
             && !params.plane_tx_type_is_idtx
             && (log2_w != MIN_LOG2_DIM || log2_h != MIN_LOG2_DIM))
     {
-        return Err(ReconError::InvalidParameter { context: "InvalidInverseTransform2dShape" });
+        return Err(ReconError::InvalidParameter {
+            context: "InvalidInverseTransform2dShape",
+        });
     }
     Ok((
         1usize << log2_w.min(MAX_ADJ_LOG2_DIM),

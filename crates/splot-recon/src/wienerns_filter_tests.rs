@@ -13,7 +13,13 @@ fn pattern_plane<T: ReconSample>(w: usize, h: usize, depth: BitDepth, kind: u8) 
             let v = match kind {
                 0 => 0,
                 1 => max,
-                2 => if (i + (i / w)) % 2 == 0 { 0 } else { max },
+                2 => {
+                    if (i + (i / w)) % 2 == 0 {
+                        0
+                    } else {
+                        max
+                    }
+                }
                 _ => {
                     state ^= state << 13;
                     state ^= state >> 7;
@@ -43,7 +49,9 @@ fn check_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
         let cells: Vec<u8> = (0..cell_cols * cell_rows).map(|i| (i % 3) as u8).collect();
         let cells_ref = &cells;
         let per_sample: Vec<usize> = (0..h)
-            .flat_map(|r| (0..w).map(move |c| usize::from(cells_ref[(r / 4) * cell_cols + (c / 4)])))
+            .flat_map(|r| {
+                (0..w).map(move |c| usize::from(cells_ref[(r / 4) * cell_cols + (c / 4)]))
+            })
             .collect();
         for kind in 0..4u8 {
             let buf = pattern_plane::<T>(pw, ph, depth, kind);
@@ -62,8 +70,13 @@ fn check_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                 rows[(y + R as isize) as usize][(x + R as isize) as usize]
             })
             .unwrap();
-            wiener_ns_filter_luma_block_padded_into(&mut got_out, &params_uniform, (&rows, 0), &mut scratch)
-                .unwrap();
+            wiener_ns_filter_luma_block_padded_into(
+                &mut got_out,
+                &params_uniform,
+                (&rows, 0),
+                &mut scratch,
+            )
+            .unwrap();
             assert_eq!(got_out, ref_out, "uniform {w}x{h} {depth:?} kind={kind}");
 
             let params_cls = WienerNsLumaFilter {
@@ -77,12 +90,20 @@ fn check_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                 rows[(y + R as isize) as usize][(x + R as isize) as usize]
             })
             .unwrap();
-            wiener_ns_filter_luma_block_padded_into(&mut got_out, &params_cls, (&rows, 0), &mut scratch)
-                .unwrap();
+            wiener_ns_filter_luma_block_padded_into(
+                &mut got_out,
+                &params_cls,
+                (&rows, 0),
+                &mut scratch,
+            )
+            .unwrap();
             assert_eq!(got_out, ref_out, "per-sample {w}x{h} {depth:?} kind={kind}");
 
             let mut cell_out = vec![T::default(); h * stride];
-            let params_cells = WienerNsLumaFilter { subclasses: None, ..params_cls };
+            let params_cells = WienerNsLumaFilter {
+                subclasses: None,
+                ..params_cls
+            };
             wiener_ns_filter_luma_block_padded_cells_into(
                 &mut cell_out,
                 &params_cells,
@@ -145,7 +166,10 @@ fn wiener_ns_luma_rejects_invalid_inputs() {
         wiener_ns_filter_luma_block_padded_into(&mut out, &params, (&rows, 0), &mut scratch),
         Err(ReconError::SampleOutOfRange { .. })
     ));
-    let empty = WienerNsLumaFilter { coeffs_by_class: &[], ..params };
+    let empty = WienerNsLumaFilter {
+        coeffs_by_class: &[],
+        ..params
+    };
     assert!(matches!(
         wiener_ns_filter_luma_block_padded_into(&mut out, &empty, (&rows, 0), &mut scratch),
         Err(ReconError::InvalidParameter { .. })

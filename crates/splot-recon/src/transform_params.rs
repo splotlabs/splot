@@ -128,7 +128,9 @@ pub const fn tx_size_index(log2_width: u32, log2_height: u32) -> Result<usize> {
     if w < 5 && h < 5 {
         return Ok(TX_SIZE_BY_LOG2[w][h] as usize);
     }
-    Err(ReconError::InvalidParameter { context: "tx_size_index" })
+    Err(ReconError::InvalidParameter {
+        context: "tx_size_index",
+    })
 }
 
 /// [`TX_SIZE_LOG2_DIMS`] inverted: `[log2W - 2][log2H - 2]` is the ordinal,
@@ -225,7 +227,9 @@ pub const fn get_transform_1d_type(
     use_ddt: bool,
 ) -> Result<InverseTransform2dDim> {
     if plane_tx_type >= TRANSFORM_1D_TYPE.len() {
-        return Err(ReconError::InvalidParameter { context: "InvalidPlaneTxType" });
+        return Err(ReconError::InvalidParameter {
+            context: "InvalidPlaneTxType",
+        });
     }
     let base = TRANSFORM_1D_TYPE[plane_tx_type][pass.dir_index()];
     if use_ddt && size != 4 {
@@ -333,15 +337,21 @@ mod tests {
     fn transform_shift_rejects_non_av2_shapes() {
         assert!(matches!(
             transform_shift(1, 1),
-            Err(ReconError::InvalidParameter { context: "tx_size_index" })
+            Err(ReconError::InvalidParameter {
+                context: "tx_size_index"
+            })
         ));
         assert!(matches!(
             transform_shift(7, 7),
-            Err(ReconError::InvalidParameter { context: "tx_size_index" })
+            Err(ReconError::InvalidParameter {
+                context: "tx_size_index"
+            })
         ));
         assert!(matches!(
             transform_shift(3, 7),
-            Err(ReconError::InvalidParameter { context: "tx_size_index" })
+            Err(ReconError::InvalidParameter {
+                context: "tx_size_index"
+            })
         ));
     }
 

@@ -164,7 +164,9 @@ pub const fn coefficient_scan_position(
 /// Returns [`ReconError::InvalidParameter { context: "InvalidScanShape" }`] if `w` / `h` are not each 4/8/16/32.
 #[inline]
 pub fn coefficient_scan_slice(w: usize, h: usize, class: TransformClass) -> Result<&'static [u16]> {
-    let invalid = || ReconError::InvalidParameter { context: "InvalidScanShape" };
+    let invalid = || ReconError::InvalidParameter {
+        context: "InvalidScanShape",
+    };
     if !matches!(w, 4 | 8 | 16 | 32) || !matches!(h, 4 | 8 | 16 | 32) {
         return Err(invalid());
     }
@@ -201,7 +203,10 @@ pub(crate) fn coefficient_scan_order(
 ) -> Result<()> {
     let scan = coefficient_scan_slice(w, h, class)?;
     if out.len() != scan.len() {
-        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
+        });
     }
     out.copy_from_slice(scan); // splot-copy-ok: fill caller-owned scan storage
     Ok(())

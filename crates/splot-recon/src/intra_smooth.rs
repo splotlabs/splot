@@ -926,7 +926,9 @@ pub(crate) fn predict_smooth_sample_values<T: ReconSample>(
 
     let max = i32::from(bit_depth.max_sample());
     if predicted < 0 || predicted > max {
-        return Err(ReconError::InvalidBounds { context: "IntraSmoothPredictionOutOfRange" });
+        return Err(ReconError::InvalidBounds {
+            context: "IntraSmoothPredictionOutOfRange",
+        });
     }
 
     T::try_from_u16(predicted as u16)

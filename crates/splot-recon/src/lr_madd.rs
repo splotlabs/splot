@@ -16,127 +16,25 @@
 #[cfg(not(target_arch = "x86_64"))]
 use fearless_simd::i32x4;
 use fearless_simd::{Simd, SimdIntWiden, i16x16, i32x8, prelude::*, u16x16};
-use splot_core::simd::{SimdBackend, TargetScope};
+use splot_core::simd::SimdBackend;
 
 use crate::wienerns_filter::{LumaSimdOutput, LumaSimdSource};
 
-/// Operation parameterized over a static `fearless_simd` token.
-pub(crate) trait LrSimdOp<R> {
-    /// Executes the operation with SIMD capability token `simd`.
-    fn run<S: Simd>(self, simd: S) -> R;
-}
-
-/// Loop-restoration backend abstraction unifying baseline and startup-selected `SimdBackend` execution.
-pub(crate) trait LrBackend: TargetScope {
-    /// Carried x86 AVX2 token, when guaranteed by this backend.
+/// Whether [`MaddWeights`] take the in-lane arrangement of the x86 kernel.
+#[expect(
+    clippy::inline_always,
+    reason = "preserves constant propagation and avoids per-chunk LR dispatch calls"
+)]
+#[inline(always)]
+pub(crate) fn in_lane(backend: SimdBackend) -> bool {
     #[cfg(target_arch = "x86_64")]
-    fn avx2_token(self) -> Option<fearless_simd::Avx2>;
-
-    /// Carried AArch64 NEON token, when guaranteed by this backend.
-    #[cfg(target_arch = "aarch64")]
-    fn neon_token(self) -> Option<fearless_simd::Neon>;
-
-    /// Executes `op` under this backend's SIMD scope.
-    fn run<R>(self, op: impl LrSimdOp<R>) -> R;
-
-    /// Reports whether any `u16` sample exceeds `max_sample` using this backend.
-    fn u16_samples_exceed(self, samples: &[u16], max_sample: u16) -> bool;
-
-    /// Whether [`MaddWeights`] take the in-lane arrangement of the x86 kernel.
-    #[expect(
-        clippy::inline_always,
-        reason = "preserves constant propagation and avoids per-chunk LR dispatch calls"
-    )]
-    #[inline(always)]
-    fn in_lane(self) -> bool {
-        #[cfg(target_arch = "x86_64")]
-        {
-            self.avx2_token().is_some()
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            false
-        }
+    {
+        backend.avx2_token().is_some()
     }
-}
-
-impl LrBackend for SimdBackend {
-    #[cfg(target_arch = "x86_64")]
-    #[expect(
-        clippy::inline_always,
-        reason = "preserves constant propagation and avoids per-chunk LR dispatch calls"
-    )]
-    #[inline(always)]
-    fn avx2_token(self) -> Option<fearless_simd::Avx2> {
-        SimdBackend::avx2_token(self)
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[expect(
-        clippy::inline_always,
-        reason = "preserves constant propagation and avoids per-chunk LR dispatch calls"
-    )]
-    #[inline(always)]
-    fn neon_token(self) -> Option<fearless_simd::Neon> {
-        SimdBackend::neon_token(self)
-    }
-
-    #[expect(
-        clippy::inline_always,
-        reason = "preserves constant propagation and avoids per-chunk LR dispatch calls"
-    )]
-    #[inline(always)]
-    fn run<R>(self, op: impl LrSimdOp<R>) -> R {
-        splot_core::with_simd!(self, simd => op.run(simd))
-    }
-
-    #[inline]
-    fn u16_samples_exceed(self, samples: &[u16], max_sample: u16) -> bool {
-        crate::sample_range::u16_samples_exceed_with(self, samples, max_sample)
-    }
-}
-
-/// Scalar `Fallback` LR backend for testing non-AVX2/non-NEON layouts and
-/// cross-backend scratch reuse on every architecture.
-#[cfg(test)]
-#[derive(Clone, Copy)]
-pub(crate) struct ScalarLr;
-
-#[cfg(test)]
-impl TargetScope for ScalarLr {
-    fn scope<R>(self, body: impl FnOnce() -> R) -> R {
-        body()
-    }
-}
-
-#[cfg(test)]
-impl LrBackend for ScalarLr {
-    #[cfg(target_arch = "x86_64")]
-    fn avx2_token(self) -> Option<fearless_simd::Avx2> {
-        None
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    fn neon_token(self) -> Option<fearless_simd::Neon> {
-        None
-    }
-
-    fn run<R>(self, op: impl LrSimdOp<R>) -> R {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let sse2 = fearless_simd::Level::new()
-                .as_sse2()
-                .expect("x86_64 always supports sse2");
-            sse2.vectorize(|| op.run(sse2))
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            baseline_simd!(simd => op.run(simd))
-        }
-    }
-
-    fn u16_samples_exceed(self, samples: &[u16], max_sample: u16) -> bool {
-        samples.iter().any(|&v| v > max_sample)
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = backend;
+        false
     }
 }
 
@@ -146,15 +44,10 @@ pub(crate) type MaddPattern = [i16; 8];
 /// Both `pmaddwd` weight vectors of one pair over four cells.
 pub(crate) type MaddWeights = [[i16; 16]; 2];
 
-/// Writes the weights of one pair for cells `0..4` in the kernel's
-/// arrangement.
+/// Writes the weights of one pair for cells `0..4` in the kernel's arrangement.
 #[inline]
-pub(crate) fn arrange_into<L: LrBackend>(
-    backend: L,
-    weights: &mut MaddWeights,
-    cells: [&MaddPattern; 4],
-) {
-    let [a, b, c, d] = if backend.in_lane() {
+pub(crate) fn arrange_into(in_lane: bool, weights: &mut MaddWeights, cells: [&MaddPattern; 4]) {
+    let [a, b, c, d] = if in_lane {
         [cells[0], cells[2], cells[1], cells[3]]
     } else {
         cells
@@ -228,29 +121,25 @@ pub(crate) fn pattern(class: &LaneClass, pairs: usize, pair: usize) -> MaddPatte
 
 /// The [`filter16_store`] weights of `F` for cells `0..4` of `classes`.
 #[inline]
-pub(crate) fn run_weights<L: LrBackend, F: TapPairs>(
-    backend: L,
+pub(crate) fn run_weights<F: TapPairs>(
+    backend: SimdBackend,
     classes: [&LaneClass; 4],
 ) -> [MaddWeights; 9] {
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
         return in_lane_weights(t, classes, F::TAPS.len() / 2);
     }
-    pattern_weights::<L, F>(backend, classes)
+    pattern_weights::<F>(in_lane(backend), classes)
 }
 
-/// [`run_weights`] from each cell's [`pattern`] of every pair.
 #[inline]
-fn pattern_weights<L: LrBackend, F: TapPairs>(
-    backend: L,
-    classes: [&LaneClass; 4],
-) -> [MaddWeights; 9] {
+fn pattern_weights<F: TapPairs>(in_lane: bool, classes: [&LaneClass; 4]) -> [MaddWeights; 9] {
     let pairs = F::TAPS.len() / 2;
     let mut weights = [[[0; 16]; 2]; 9];
     for (pair, weights) in weights.iter_mut().enumerate().take(pairs + 1) {
         let cells: [MaddPattern; 4] =
             core::array::from_fn(|cell| pattern(classes[cell], pairs, pair));
-        arrange_into(backend, weights, cells.each_ref());
+        arrange_into(in_lane, weights, cells.each_ref());
     }
     weights
 }
@@ -316,14 +205,13 @@ fn in_lane_weights(
 /// or the output is short.
 #[inline]
 pub(crate) fn filter_run<
-    L: LrBackend,
     F: TapPairs,
     T: LumaSimdSource,
     O: LumaSimdOutput,
     const ROWS: usize,
     const REACH: usize,
 >(
-    backend: L,
+    backend: SimdBackend,
     window: &[&[T]],
     rows: usize,
     span: (usize, usize),
@@ -336,7 +224,7 @@ pub(crate) fn filter_run<
         let (window, out) = (T::lane_rows(window), O::lanes_mut(output));
         return F::by_lane(t, window, rows, span, classes, (out, stride), max_sample);
     }
-    filter_run_groups::<L, F, T, O, ROWS, REACH>(
+    filter_run_groups::<F, T, O, ROWS, REACH>(
         backend,
         window,
         rows,
@@ -347,19 +235,15 @@ pub(crate) fn filter_run<
     )
 }
 
-/// [`filter_run`] on the [`filter16_store`] group kernel, groups outer and rows
-/// inner: the window and output rows are cut to the run once, so a group
-/// checks one length per plane, and cell weights are built once per group.
 #[inline]
 fn filter_run_groups<
-    L: LrBackend,
     F: TapPairs,
     T: LumaSimdSource,
     O: LumaSimdOutput,
     const ROWS: usize,
     const REACH: usize,
 >(
-    backend: L,
+    backend: SimdBackend,
     window: &[&[T]],
     rows: usize,
     (x, end): (usize, usize),
@@ -406,7 +290,7 @@ fn filter_run_groups<
             (*slot, rest) = after.split_at_mut(span);
         }
         let uniform = match classes {
-            Classes::Uniform(class) => Some(run_weights::<L, F>(backend, [class; 4])),
+            Classes::Uniform(class) => Some(run_weights::<F>(backend, [class; 4])),
             Classes::Cells { .. } => None,
         };
         for (index, col) in (0..span).step_by(16).enumerate() {
@@ -415,7 +299,7 @@ fn filter_run_groups<
                 Some(weights) => weights,
                 None => match classes.group(index) {
                     Some(cells) => {
-                        cell_weights = run_weights::<L, F>(backend, cells);
+                        cell_weights = run_weights::<F>(backend, cells);
                         &cell_weights
                     }
                     None => return false,
@@ -438,7 +322,7 @@ fn filter_run_groups<
                 ) else {
                     return false;
                 };
-                filter16_store::<L, F, T, O, ROWS, REACH>(
+                filter16_store::<F, T, O, ROWS, REACH>(
                     backend,
                     rows_of,
                     &weights[..=pairs],
@@ -536,45 +420,19 @@ macro_rules! by_lane_kernel {
 #[cfg(target_arch = "aarch64")]
 pub(crate) use by_lane_kernel;
 
-struct PortableStoreOp<'a, 'w, F, T, O, const ROWS: usize, const REACH: usize> {
-    window: &'a [&'a [T; REACH]; ROWS],
-    weights: &'w [MaddWeights],
-    max_sample: u16,
-    output: &'a mut [O; 16],
-    _marker: core::marker::PhantomData<F>,
-}
-
-impl<F: TapPairs, T: LumaSimdSource, O: LumaSimdOutput, const ROWS: usize, const REACH: usize>
-    LrSimdOp<()> for PortableStoreOp<'_, '_, F, T, O, ROWS, REACH>
-{
-    #[expect(
-        clippy::inline_always,
-        reason = "forwards the inline row kernel into backend dispatch"
-    )]
-    #[inline(always)]
-    fn run<S: Simd>(self, simd: S) {
-        let values =
-            portable::<S, F, T, ROWS, REACH>(simd, self.window, self.weights, self.max_sample);
-        <O as LumaSimdOutput>::store16(simd, values, self.output);
-    }
-}
-
-/// Filters 16 samples of one row from padded `window` rows and stores them into
-/// `output` inside a single SIMD dispatch.
 #[expect(
     clippy::inline_always,
     reason = "measured: the row kernel must inline into its group loop"
 )]
 #[inline(always)]
 pub(crate) fn filter16_store<
-    L: LrBackend,
     F: TapPairs,
     T: LumaSimdSource,
     O: LumaSimdOutput,
     const ROWS: usize,
     const REACH: usize,
 >(
-    backend: L,
+    backend: SimdBackend,
     window: &[&[T; REACH]; ROWS],
     weights: &[MaddWeights],
     max_sample: u16,
@@ -587,12 +445,9 @@ pub(crate) fn filter16_store<
         <O as LumaSimdOutput>::store16(token, values, output);
         return;
     }
-    backend.run(PortableStoreOp::<F, T, O, ROWS, REACH> {
-        window,
-        weights,
-        max_sample,
-        output,
-        _marker: core::marker::PhantomData,
+    splot_core::with_simd!(backend, simd => {
+        let values = portable::<_, F, T, ROWS, REACH>(simd, window, weights, max_sample);
+        <O as LumaSimdOutput>::store16(simd, values, output);
     });
 }
 
@@ -1144,7 +999,7 @@ pub(crate) mod by_lane {
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
-    use super::{LaneClass, ScalarLr, TapPairs, in_lane_weights, pattern_weights};
+    use super::{LaneClass, TapPairs, in_lane_weights, pattern_weights};
 
     struct Twelve;
     impl TapPairs for Twelve {
@@ -1170,18 +1025,13 @@ mod tests {
                 core::array::from_fn(|_| (core::array::from_fn(|_| next()), next()));
             let cells = classes.each_ref();
             let in_lane = in_lane_weights(t, cells, pairs);
-            assert_eq!(
-                in_lane,
-                pattern_weights::<_, F>(crate::test_backend(), cells)
-            );
+            assert_eq!(in_lane, pattern_weights::<F>(true, cells));
             if cells[1] != cells[2] {
-                assert_ne!(pattern_weights::<_, F>(ScalarLr, cells), in_lane);
+                assert_ne!(pattern_weights::<F>(false, cells), in_lane);
             }
         }
     }
 
-    /// The in-lane weights match the per-pair patterns for random and
-    /// extreme classes.
     #[test]
     fn in_lane_weights_match_the_patterns() {
         let mut state = 0x2545_f491_4f6c_dd1du64;
@@ -1202,7 +1052,10 @@ mod tests {
 
 #[cfg(test)]
 mod backend_tests {
-    use super::{Classes, LaneClass, ScalarLr, TapPairs, filter_run, filter16_store, run_weights};
+    use super::{
+        Classes, LaneClass, TapPairs, filter_run, filter_run_groups, filter16_store,
+        pattern_weights, portable, run_weights,
+    };
     use crate::math::round2_i32;
 
     struct SmallTaps;
@@ -1216,7 +1069,9 @@ mod backend_tests {
         const TAPS: &'static [(isize, isize)] = &[(0, 1), (1, 0), (1, 1), (-1, 1)];
     }
 
-    fn verify_run<L: super::LrBackend>(backend: L) {
+    #[test]
+    fn cell_order_and_lane_layout_match_scalar_across_backends() {
+        let backend = crate::test_backend();
         let classes: [LaneClass; 4] = [
             ([3, -2, 5, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 118),
             ([-4, 7, -3, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 124),
@@ -1231,9 +1086,7 @@ mod backend_tests {
             (state % limit) as u16
         };
         for &(max_sample, use_u8) in &[(255u16, true), (255u16, false), (1023u16, false)] {
-            let width = 32usize;
-            let rows = 3usize;
-            let stride = width + 2;
+            let (width, rows, stride) = (32usize, 3usize, 34usize);
             let padded: Vec<Vec<u16>> = (0..rows + 2)
                 .map(|_| {
                     (0..width + 2)
@@ -1243,21 +1096,32 @@ mod backend_tests {
                 .collect();
             let win16: Vec<&[u16]> = padded.iter().map(Vec::as_slice).collect();
             let cell_map: [u8; 8] = [0, 1, 2, 3, 3, 0, 2, 1];
+            let cls = Classes::Cells {
+                cells: &cell_map,
+                table: &classes,
+            };
             let mut out16 = vec![0u16; rows * stride];
-            let ok = filter_run::<L, SmallTaps, u16, u16, 3, 18>(
+            assert!(filter_run::<SmallTaps, u16, u16, 3, 18>(
                 backend,
                 &win16,
                 rows,
                 (0, width),
-                Classes::Cells {
-                    cells: &cell_map,
-                    table: &classes,
-                },
+                cls,
                 (&mut out16, stride),
                 max_sample,
-            );
-            assert!(ok);
-            let group_w = run_weights::<L, SmallTaps>(
+            ));
+            let mut grp_out16 = vec![0u16; rows * stride];
+            assert!(filter_run_groups::<SmallTaps, u16, u16, 3, 18>(
+                backend,
+                &win16,
+                rows,
+                (0, width),
+                cls,
+                (&mut grp_out16, stride),
+                max_sample,
+            ));
+            assert_eq!(out16, grp_out16);
+            let group_w = run_weights::<SmallTaps>(
                 backend,
                 [&classes[3], &classes[0], &classes[2], &classes[1]],
             );
@@ -1267,7 +1131,7 @@ mod backend_tests {
                 padded[2][16..34].first_chunk::<18>().unwrap(),
             ];
             let mut direct16 = [0u16; 16];
-            filter16_store::<L, SmallTaps, u16, u16, 3, 18>(
+            filter16_store::<SmallTaps, u16, u16, 3, 18>(
                 backend,
                 &group_rows,
                 &group_w[..=SmallTaps::TAPS.len() / 2],
@@ -1275,6 +1139,19 @@ mod backend_tests {
                 &mut direct16,
             );
             assert_eq!(&out16[16..32], &direct16);
+            let portable_w = pattern_weights::<SmallTaps>(
+                false,
+                [&classes[3], &classes[0], &classes[2], &classes[1]],
+            );
+            let port_vals = fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                portable::<_, SmallTaps, u16, 3, 18>(
+                    simd,
+                    &group_rows,
+                    &portable_w[..=SmallTaps::TAPS.len() / 2],
+                    max_sample,
+                )
+            });
+            assert_eq!(&port_vals, &direct16);
             if use_u8 {
                 let bytes: Vec<Vec<u8>> = padded
                     .iter()
@@ -1282,15 +1159,12 @@ mod backend_tests {
                     .collect();
                 let bwin: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
                 let mut bout = vec![0u8; rows * stride];
-                assert!(filter_run::<L, SmallTaps, u8, u8, 3, 18>(
+                assert!(filter_run::<SmallTaps, u8, u8, 3, 18>(
                     backend,
                     &bwin,
                     rows,
                     (0, width),
-                    Classes::Cells {
-                        cells: &cell_map,
-                        table: &classes,
-                    },
+                    cls,
                     (&mut bout, stride),
                     max_sample,
                 ));
@@ -1302,27 +1176,21 @@ mod backend_tests {
             }
             for r in 0..rows {
                 for c in 0..width {
-                    let cls = &classes[usize::from(cell_map[c / 4])];
+                    let cl = &classes[usize::from(cell_map[c / 4])];
                     let at = |dy: isize, dx: isize| {
                         i32::from(
                             padded[(r + 1).wrapping_add_signed(dy)]
                                 [(c + 1).wrapping_add_signed(dx)],
                         )
                     };
-                    let mut sum = at(0, 0) * i32::from(cls.1);
+                    let mut sum = at(0, 0) * i32::from(cl.1);
                     for (j, &(dy, dx)) in SmallTaps::TAPS.iter().enumerate() {
-                        sum += (at(dy, dx) + at(-dy, -dx)) * i32::from(cls.0[j]);
+                        sum += (at(dy, dx) + at(-dy, -dx)) * i32::from(cl.0[j]);
                     }
                     let want = round2_i32(sum, 7).clamp(0, i32::from(max_sample)) as u16;
                     assert_eq!(out16[r * stride + c], want, "({c}, {r})");
                 }
             }
         }
-    }
-
-    #[test]
-    fn cell_order_and_lane_layout_match_scalar_across_backends() {
-        verify_run(ScalarLr);
-        verify_run(crate::test_backend());
     }
 }

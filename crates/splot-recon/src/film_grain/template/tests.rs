@@ -315,7 +315,9 @@ fn syntax_the_model_cannot_code_is_an_error() {
         let result = baseline_simd!(simd => generate_grain(simd, &grain, 1, 1, 8, (-128, 127)));
         assert_eq!(
             result.err(),
-            Some(ReconError::InvalidParameter { context: "FilmGrainModelOutOfRange" })
+            Some(ReconError::InvalidParameter {
+                context: "FilmGrainModelOutOfRange"
+            })
         );
     };
 

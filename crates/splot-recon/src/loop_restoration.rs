@@ -2,50 +2,37 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 § 7.20 loop-restoration source-sample coordinate and frame-selection helpers.
-//!
-//! Feature tracking: `RECON-LOOP-RESTORATION-SOURCE-SAMPLE`,
-//! `RECON-LOOP-RESTORATION-SOURCE-READ`.
 
 use crate::{PlaneId, ReconError, Result};
 
 /// Source frame selected by AV2 § 7.20.2 for a loop-restoration sample.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(missing_docs)]
 pub enum LoopRestorationSource {
-    /// Read from `CurrFrame`, before CDEF and CCSO are applied.
     CurrFrame,
-    /// Read from `CdefFrame`, after CDEF and CCSO are applied.
     CdefFrame,
 }
 
 /// Caller-resolved luma-coordinate bounds for AV2 § 7.20.2 source samples.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(missing_docs)]
 pub struct LoopRestorationSourceBounds {
-    /// Inclusive minimum luma x coordinate available to loop restoration.
     pub luma_start_x: usize,
-    /// Inclusive maximum luma x coordinate available to loop restoration.
     pub luma_end_x: usize,
-    /// Inclusive minimum luma y coordinate available to loop restoration.
     pub luma_start_y: usize,
-    /// Inclusive maximum luma y coordinate available to loop restoration.
     pub luma_end_y: usize,
-    /// Inclusive luma y coordinate at the start of the current restoration stripe.
     pub luma_stripe_start_y: usize,
-    /// Inclusive luma y coordinate at the end of the current restoration stripe.
     pub luma_stripe_end_y: usize,
-    /// AV2 sequence `SubsamplingX` for chroma source-coordinate derivation.
     pub subsampling_x: u8,
-    /// AV2 sequence `SubsamplingY` for chroma source-coordinate derivation.
     pub subsampling_y: u8,
 }
 
 /// Resolved AV2 § 7.20.2 source sample location.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(missing_docs)]
 pub struct LoopRestorationSourceSample {
-    /// Clipped x coordinate in the selected plane.
     pub x: usize,
-    /// Clipped y coordinate in the selected plane.
     pub y: usize,
-    /// Frame array the caller must sample.
     pub source: LoopRestorationSource,
 }
 
@@ -79,24 +66,42 @@ impl LoopRestorationPlaneBounds {
     /// # Errors
     /// Returns [`ReconError`] when bounds or subsampling are invalid or overflow `isize`.
     pub fn new(plane: PlaneId, bounds: &LoopRestorationSourceBounds) -> Result<Self> {
-        validate_source_bounds(bounds)?;
-        let (sub_x, sub_y) = match plane {
+        if bounds.subsampling_x > 1 || bounds.subsampling_y > 1 {
+            return Err(ReconError::InvalidParameter {
+                context: "loop restoration source subsampling",
+            });
+        }
+        if bounds.luma_start_x > bounds.luma_end_x
+            || bounds.luma_start_y > bounds.luma_end_y
+            || bounds.luma_stripe_start_y > bounds.luma_stripe_end_y
+            || bounds.luma_stripe_start_y < bounds.luma_start_y
+            || bounds.luma_stripe_end_y > bounds.luma_end_y
+        {
+            return Err(ReconError::InvalidBounds {
+                context: "loop restoration source luma bounds",
+            });
+        }
+        let (sx, sy) = match plane {
             PlaneId::Y => (0, 0),
             PlaneId::U | PlaneId::V => (bounds.subsampling_x, bounds.subsampling_y),
         };
+        let shift = |v: usize, s: u8, context: &'static str| {
+            isize::try_from(v >> usize::from(s))
+                .map_err(|_| ReconError::ArithmeticOverflow { context })
+        };
         Ok(Self {
-            min_x: shifted_bound(bounds.luma_start_x, sub_x, "loop restoration min x")?,
-            max_x: shifted_bound(bounds.luma_end_x, sub_x, "loop restoration max x")?,
-            min_y: shifted_bound(bounds.luma_start_y, sub_y, "loop restoration min y")?,
-            max_y: shifted_bound(bounds.luma_end_y, sub_y, "loop restoration max y")?,
-            stripe_start: shifted_bound(
+            min_x: shift(bounds.luma_start_x, sx, "loop restoration min x")?,
+            max_x: shift(bounds.luma_end_x, sx, "loop restoration max x")?,
+            min_y: shift(bounds.luma_start_y, sy, "loop restoration min y")?,
+            max_y: shift(bounds.luma_end_y, sy, "loop restoration max y")?,
+            stripe_start: shift(
                 bounds.luma_stripe_start_y,
-                sub_y,
+                sy,
                 "loop restoration stripe start y",
             )?,
-            stripe_end: shifted_bound(
+            stripe_end: shift(
                 bounds.luma_stripe_end_y,
-                sub_y,
+                sy,
                 "loop restoration stripe end y",
             )?,
         })
@@ -124,7 +129,7 @@ impl LoopRestorationPlaneBounds {
         }
     }
 
-    /// The inclusive range of plane rows `y` that map to `CdefFrame`.
+    /// Inclusive range of plane rows `y` that map to `CdefFrame`.
     #[must_use]
     pub fn cdef_rows(&self) -> (isize, isize) {
         (
@@ -134,7 +139,6 @@ impl LoopRestorationPlaneBounds {
     }
 }
 
-/// Returns `width` samples starting at column `col` of `rows[index]`.
 #[expect(clippy::inline_always, reason = "loop restoration inner row fetch")]
 #[inline(always)]
 pub(crate) fn row_slice<'a, T>(
@@ -146,7 +150,6 @@ pub(crate) fn row_slice<'a, T>(
     rows.get(index)?.get(col..col.checked_add(width)?)
 }
 
-/// Returns whether the first `height` rows each hold at least `width` samples past `col`.
 #[inline]
 pub(crate) fn rows_cover<T>(rows: &[&[T]], col: usize, height: usize, width: usize) -> bool {
     height == 0
@@ -154,29 +157,6 @@ pub(crate) fn rows_cover<T>(rows: &[&[T]], col: usize, height: usize, width: usi
             && rows[..height]
                 .iter()
                 .all(|row| row.len().saturating_sub(col) >= width))
-}
-
-fn validate_source_bounds(bounds: &LoopRestorationSourceBounds) -> Result<()> {
-    if bounds.subsampling_x > 1 || bounds.subsampling_y > 1 {
-        return Err(ReconError::InvalidParameter {
-            context: "loop restoration source subsampling",
-        });
-    }
-    if bounds.luma_start_x > bounds.luma_end_x
-        || bounds.luma_start_y > bounds.luma_end_y
-        || bounds.luma_stripe_start_y > bounds.luma_stripe_end_y
-        || bounds.luma_stripe_start_y < bounds.luma_start_y
-        || bounds.luma_stripe_end_y > bounds.luma_end_y
-    {
-        return Err(ReconError::InvalidBounds {
-            context: "loop restoration source luma bounds",
-        });
-    }
-    Ok(())
-}
-
-fn shifted_bound(value: usize, shift: u8, context: &'static str) -> Result<isize> {
-    isize::try_from(value >> usize::from(shift)).map_err(|_| ReconError::ArithmeticOverflow { context })
 }
 
 #[cfg(test)]
@@ -207,27 +187,46 @@ mod tests {
         ];
         for (plane, x, y, ex, ey, src) in cases {
             let got = loop_restoration_source_sample(plane, x, y, &BOUNDS_420).unwrap();
-            assert_eq!(got, LoopRestorationSourceSample { x: ex, y: ey, source: src });
+            assert_eq!(
+                got,
+                LoopRestorationSourceSample {
+                    x: ex,
+                    y: ey,
+                    source: src
+                }
+            );
         }
         assert_eq!(
-            LoopRestorationPlaneBounds::new(PlaneId::Y, &BOUNDS_420).unwrap().cdef_rows(),
+            LoopRestorationPlaneBounds::new(PlaneId::Y, &BOUNDS_420)
+                .unwrap()
+                .cdef_rows(),
             (8, 55)
         );
     }
 
     #[test]
     fn rejects_invalid_bounds_and_subsampling() {
-        let bad_sub = LoopRestorationSourceBounds { subsampling_x: 2, ..BOUNDS_420 };
+        let bad_sub = LoopRestorationSourceBounds {
+            subsampling_x: 2,
+            ..BOUNDS_420
+        };
         assert!(matches!(
             loop_restoration_source_sample(PlaneId::U, 0, 0, &bad_sub),
             Err(ReconError::InvalidParameter { .. })
         ));
-        let bad_x = LoopRestorationSourceBounds { luma_start_x: 10, luma_end_x: 5, ..BOUNDS_420 };
+        let bad_x = LoopRestorationSourceBounds {
+            luma_start_x: 10,
+            luma_end_x: 5,
+            ..BOUNDS_420
+        };
         assert!(matches!(
             loop_restoration_source_sample(PlaneId::Y, 0, 0, &bad_x),
             Err(ReconError::InvalidBounds { .. })
         ));
-        let bad_stripe = LoopRestorationSourceBounds { luma_stripe_end_y: 70, ..BOUNDS_420 };
+        let bad_stripe = LoopRestorationSourceBounds {
+            luma_stripe_end_y: 70,
+            ..BOUNDS_420
+        };
         assert!(matches!(
             loop_restoration_source_sample(PlaneId::Y, 0, 0, &bad_stripe),
             Err(ReconError::InvalidBounds { .. })

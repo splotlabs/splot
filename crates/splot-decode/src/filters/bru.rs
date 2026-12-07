@@ -325,17 +325,16 @@ mod tests {
     }
 
     #[test]
-    fn validate_regions_checks_the_expansion_across_overlapping_rectangles() {
+    fn validate_regions_expansion_merge_separation_and_edges() {
         let map = BruModeMap::new(7 * 16, 10 * 16, 16).unwrap();
-        for row in 0..7 {
-            for col in 0..10 {
-                map.set(row * 16, col * 16, BRU_SUPPORT);
+        for r in 0..7 {
+            for c in 0..10 {
+                map.set(r * 16, c * 16, BRU_SUPPORT);
             }
         }
-        for (row, col) in [(1, 1), (1, 3), (1, 5), (3, 1), (5, 1), (5, 7)] {
-            map.set(row * 16, col * 16, BRU_ACTIVE);
+        for (r, c) in [(1, 1), (1, 3), (1, 5), (3, 1), (5, 1), (5, 7)] {
+            map.set(r * 16, c * 16, BRU_ACTIVE);
         }
-
         map.set(0, 9 * 16, BRU_INACTIVE);
         validate_at_col(&map).unwrap();
         map.set(0, 8 * 16, BRU_INACTIVE);
@@ -343,30 +342,29 @@ mod tests {
         else {
             panic!("Expected a malformed BRU region.");
         };
-        assert_eq!(issue.spec_section(), Some("7.2"));
-        assert_eq!(issue.offset(), Some(ByteOffset::new(8 * 16)));
-    }
+        assert_eq!(
+            (issue.spec_section(), issue.offset()),
+            (Some("7.2"), Some(ByteOffset::new(8 * 16)))
+        );
 
-    #[test]
-    fn validate_regions_merges_previously_disjoint_regions() {
-        let map = BruModeMap::new(4 * 16, 8 * 16, 16).unwrap();
-        for row in 0..4 {
-            for col in 0..8 {
-                map.set(row * 16, col * 16, BRU_SUPPORT);
+        let m2 = BruModeMap::new(4 * 16, 8 * 16, 16).unwrap();
+        for r in 0..4 {
+            for c in 0..8 {
+                m2.set(r * 16, c * 16, BRU_SUPPORT);
             }
         }
-        for (row, col) in [(0, 1), (0, 6), (2, 2), (2, 4)] {
-            map.set(row * 16, col * 16, BRU_ACTIVE);
+        for (r, c) in [(0, 1), (0, 6), (2, 2), (2, 4)] {
+            m2.set(r * 16, c * 16, BRU_ACTIVE);
         }
-        validate_at_col(&map).unwrap();
-        map.set(3 * 16, 7 * 16, BRU_INACTIVE);
-        assert!(validate_at_col(&map).is_err());
-    }
+        validate_at_col(&m2).unwrap();
+        m2.set(3 * 16, 7 * 16, BRU_INACTIVE);
+        assert!(validate_at_col(&m2).is_err());
 
-    #[test]
-    fn validate_regions_accepts_inactive_superblocks_between_separate_regions() {
-        let map = BruModeMap::new(16, 5 * 16, 16).unwrap();
-        for (col, mode) in [
+        let (m3, m4) = (
+            BruModeMap::new(16, 5 * 16, 16).unwrap(),
+            BruModeMap::new(16, 32, 16).unwrap(),
+        );
+        for (c, mode) in [
             BRU_ACTIVE,
             BRU_SUPPORT,
             BRU_INACTIVE,
@@ -376,73 +374,60 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            map.set(0, col * 16, mode);
+            m3.set(0, c * 16, mode);
         }
-        validate_at_col(&map).unwrap();
+        validate_at_col(&m3).unwrap();
+        m4.set(0, 0, BRU_ACTIVE);
+        m4.set(0, 16, BRU_ACTIVE);
+        validate_at_col(&m4).unwrap();
+        for bad in [BRU_INACTIVE, BRU_UNSET] {
+            m4.set(0, 16, bad);
+            assert!(validate_at_col(&m4).is_err());
+        }
     }
 
     #[test]
-    fn validate_regions_accepts_active_superblocks_at_frame_edges() {
-        let map = BruModeMap::new(16, 32, 16).unwrap();
-        map.set(0, 0, BRU_ACTIVE);
-        map.set(0, 16, BRU_ACTIVE);
-        validate_at_col(&map).unwrap();
-        map.set(0, 16, BRU_INACTIVE);
-        assert!(validate_at_col(&map).is_err());
-        map.set(0, 16, BRU_UNSET);
-        assert!(validate_at_col(&map).is_err());
-    }
-
-    #[test]
-    fn superblocks_default_active_and_record_their_parsed_mode() {
+    fn superblock_modes_and_lr_stripe_active_invariants() {
         let map = BruModeMap::new(40, 70, 16).unwrap();
-        assert!(map.active(39, 69));
-        assert_eq!(map.mode(39, 69), None);
-        assert_eq!(map.lr_stripe_active(39, 69, 40), None);
+        assert!(
+            map.active(39, 69)
+                && map.mode(39, 69).is_none()
+                && map.lr_stripe_active(39, 69, 40).is_none()
+        );
         map.set(16, 48, 1);
-        assert_eq!(map.mode(16, 48), Some(1));
-        assert!(!map.active(31, 63));
-        assert!(map.active(32, 63));
-        assert!(map.active(31, 64));
-        assert_eq!(map.sb_samples(), 64);
+        assert_eq!(
+            (
+                map.mode(16, 48),
+                map.active(31, 63),
+                map.active(32, 63),
+                map.active(31, 64),
+                map.sb_samples()
+            ),
+            (Some(1), false, true, true, 64)
+        );
         assert!(BruModeMap::new(8, 8, 0).is_none());
-    }
 
-    #[test]
-    fn lr_stripe_active_uses_shifted_stripe_row_and_fails_closed_when_unset() {
-        let map = BruModeMap::new(48, 32, 16).unwrap();
-        assert_eq!(map.lr_stripe_active(13, 0, 32), None);
-
-        for (first_sb_active, non_active_mode) in [
-            (true, 1u8),
-            (false, crate::bitstream::tile_payload::BRU_INACTIVE),
-        ] {
-            let row0_mode = if first_sb_active {
-                BRU_ACTIVE
-            } else {
-                non_active_mode
-            };
-            let row1_mode = if first_sb_active {
-                non_active_mode
-            } else {
-                BRU_ACTIVE
-            };
-            map.set(0, 0, row0_mode);
-            map.set(16, 0, row1_mode);
-
-            assert_eq!(map.lr_stripe_active(13, 0, 32), Some(first_sb_active));
-            assert_eq!(map.lr_stripe_active(14, 0, 32), Some(!first_sb_active));
-            assert_eq!(map.lr_stripe_active(15, 0, 32), Some(!first_sb_active));
-            assert_eq!(map.lr_stripe_active(16, 0, 32), Some(!first_sb_active));
-            assert_eq!(map.lr_stripe_active(30, 0, 32), Some(!first_sb_active));
+        let s = BruModeMap::new(48, 32, 16).unwrap();
+        assert_eq!(s.lr_stripe_active(13, 0, 32), None);
+        for (first_active, other) in [(true, 1u8), (false, BRU_INACTIVE)] {
+            s.set(0, 0, if first_active { BRU_ACTIVE } else { other });
+            s.set(16, 0, if first_active { other } else { BRU_ACTIVE });
+            assert_eq!(s.lr_stripe_active(13, 0, 32), Some(first_active));
+            for row in [14, 15, 16, 30] {
+                assert_eq!(s.lr_stripe_active(row, 0, 32), Some(!first_active));
+            }
         }
-
-        let tile_map = BruModeMap::new(48, 32, 16).unwrap();
-        tile_map.set(16, 16, BRU_ACTIVE);
-        tile_map.set(32, 16, 1);
-        assert_eq!(tile_map.lr_stripe_active(29, 16, 48), Some(true));
-        assert_eq!(tile_map.lr_stripe_active(30, 16, 48), Some(false));
-        assert_eq!(tile_map.lr_stripe_active(46, 16, 48), Some(false));
-        assert_eq!(tile_map.lr_stripe_active(29, 0, 48), None);
+        let t = BruModeMap::new(48, 32, 16).unwrap();
+        t.set(16, 16, BRU_ACTIVE);
+        t.set(32, 16, 1);
+        assert_eq!(
+            (
+                t.lr_stripe_active(29, 16, 48),
+                t.lr_stripe_active(30, 16, 48),
+                t.lr_stripe_active(46, 16, 48),
+                t.lr_stripe_active(29, 0, 48)
+            ),
+            (Some(true), Some(false), Some(false), None)
+        );
     }
 }

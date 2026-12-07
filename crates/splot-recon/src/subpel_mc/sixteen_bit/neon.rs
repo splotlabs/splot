@@ -15,11 +15,11 @@
     reason = "measured register-cell placement helpers"
 )]
 
+use super::super::CellPlacement;
 use super::super::block::{Block, Geometry, Sink, Taps, Window};
 use super::super::cell::{Cell, Plane, Written, fullpel_u16_simd};
 use super::super::eight_bit::neon::{Reads, Sums, neon_tap_sums, reads, slide, sums32};
 use super::super::rows::{self, Average, Out, Prep, Put, rows_mut};
-use super::super::CellPlacement;
 use crate::PlaneSlice;
 use core::arch::aarch64::*;
 use fearless_simd::{Neon, SimdBase, SimdFrom, i16x8, i32x4, u16x8};
@@ -82,7 +82,11 @@ pub(super) fn program(
     let geometry = views.each_ref().map(PlaneSlice::geometry);
     let mut planes = planes.each_mut().map(|plane| {
         let (views, output, stride) = plane.as_mut()?;
-        Some(([views[0].samples(), views[1].samples()], &mut **output, *stride))
+        Some((
+            [views[0].samples(), views[1].samples()],
+            &mut **output,
+            *stride,
+        ))
     });
     run_cells(t, &mut planes, geometry, shape, cells, clip)
 }

@@ -17,12 +17,12 @@
     reason = "measured strip-kernel row and store helpers"
 )]
 
+use super::super::CellPlacement;
 use super::super::block::{Block, Geometry, Sink, Taps, Window, is_cell};
 use super::super::cell::{Cell, Plane, Written};
 use super::super::rows::{Average, Out, Prep, Put, rows, rows_mut, span, store_pair};
-use super::super::CellPlacement;
-use crate::PlaneSlice;
 use super::pairs;
+use crate::PlaneSlice;
 use core::arch::aarch64::*;
 use fearless_simd::{Bytes, Neon, Simd, SimdBase, SimdFrom, i8x16, i16x8, i32x4, u8x16, u64x2};
 
@@ -467,7 +467,11 @@ pub(in crate::subpel_mc) fn program(
     let geometry = views.each_ref().map(PlaneSlice::geometry);
     let planes = planes.each_mut().map(|plane| {
         let (views, output, stride) = plane.as_mut()?;
-        Some(([views[0].samples(), views[1].samples()], &mut **output, *stride))
+        Some((
+            [views[0].samples(), views[1].samples()],
+            &mut **output,
+            *stride,
+        ))
     });
     let program = Program {
         planes,

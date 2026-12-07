@@ -7,13 +7,20 @@ use super::*;
 
 fn pattern_plane<T: ReconSample>(w: usize, h: usize, depth: BitDepth, kind: u8) -> Vec<T> {
     let max = depth.max_sample();
-    let mut state = 0x517c_c1b7_2722_0a95u64 ^ ((w as u64) << 16) ^ ((h as u64) << 8) ^ u64::from(kind);
+    let mut state =
+        0x517c_c1b7_2722_0a95u64 ^ ((w as u64) << 16) ^ ((h as u64) << 8) ^ u64::from(kind);
     (0..w * h)
         .map(|i| {
             let v = match kind {
                 0 => 0,
                 1 => max,
-                2 => if (i + (i / w)) % 2 == 0 { 0 } else { max },
+                2 => {
+                    if (i + (i / w)) % 2 == 0 {
+                        0
+                    } else {
+                        max
+                    }
+                }
                 _ => {
                     state ^= state << 13;
                     state ^= state >> 7;
@@ -26,11 +33,92 @@ fn pattern_plane<T: ReconSample>(w: usize, h: usize, depth: BitDepth, kind: u8) 
         .collect()
 }
 
+fn scalar_classify_cell<T: ReconSample>(
+    rows: &[&[T]],
+    origin: isize,
+    params: &PcWienerClassifyParams,
+    cx: isize,
+    cy: isize,
+    skip_grid: &[u8],
+    skip_w: usize,
+    subclasses: &[u8; PC_WIENER_LUT_CLASSES],
+) -> u8 {
+    let at = |x: isize, y: isize| -> i32 {
+        i32::from(rows[(y - origin) as usize][(x - origin) as usize].to_u16())
+    };
+    let mut f = [0i32; PC_WIENER_NUM_FEATURES];
+    let mut skip_sum = 0i32;
+    let blk_x0 = ((cx as usize) >> 6) << 6;
+    let blk_x1 = (blk_x0 + 63).min(params.block_end_x);
+    for dy in -1..5isize {
+        for dx in -1..5isize {
+            let fx = (cx + dx).min(params.block_end_x as isize + 2);
+            let fy = cy + dy;
+            let c = at(fx, fy);
+            f[1] += (at(fx, fy - 1) + at(fx, fy + 1) - 2 * c).abs();
+            f[2] += (at(fx + 1, fy - 1) + at(fx - 1, fy + 1) - 2 * c).abs();
+            f[3] += (at(fx - 1, fy - 1) + at(fx + 1, fy + 1) - 2 * c).abs();
+            let sx = ((cx + dx).clamp(blk_x0 as isize, blk_x1 as isize) as usize) >> 2;
+            let sy = ((cy + dy).clamp(
+                params.luma_stripe_start_y as isize,
+                params.luma_stripe_end_y as isize,
+            ) as usize)
+                .clamp(params.tile_start_y, params.tile_end_y)
+                >> 2;
+            skip_sum += i32::from(skip_grid[sy * skip_w + sx]);
+        }
+    }
+    let scale_shift = u32::from(params.bit_depth.bits() - 8);
+    let offsets = qval_tx_skip_offsets(
+        params.base_q_idx,
+        skip_sum * PC_WIENER_NORMALIZER[PC_WIENER_NUM_FEATURES],
+        params.bit_depth,
+    )
+    .unwrap();
+    let mut lut_input = 0usize;
+    for i in 0..PC_WIENER_NUM_FEATURES {
+        let nf = round2_i32(f[i] * PC_WIENER_NORMALIZER[i], scale_shift);
+        let q = (round2_signed_i32(nf + offsets[i], PC_WIENER_PREC_FEATURE).clamp(0, 255) >> 5)
+            as usize;
+        lut_input += q << (9 - 3 * i);
+    }
+    subclasses[usize::from(PC_WIENER_LUT_TO_CLASS[lut_input])]
+}
+
+fn scalar_filter_block<T: ReconSample>(
+    out: &mut [T],
+    params: &PcWienerFilter<'_>,
+    rows: &[&[T]],
+    col_off: usize,
+) {
+    const R: isize = PC_WIENER_FILTER_TAP_RADIUS as isize;
+    let filters = &PC_WIENER_FILTERS[params.filter_set_index];
+    let sub_cols = params.width.div_ceil(PC_WIENER_BLOCK_SIZE);
+    let max = i32::from(params.bit_depth.max_sample());
+    let at = |x: isize, y: isize| -> i32 {
+        i32::from(rows[(y + R) as usize][col_off + (x + R) as usize].to_u16())
+    };
+    for r in 0..params.height {
+        for c in 0..params.width {
+            let cls = usize::from(params.subclasses[(r / 4) * sub_cols + c / 4]);
+            let coeffs = &filters[cls];
+            let center = at(c as isize, r as isize);
+            let mut sum = (center << PC_WIENER_PREC_BITS) + center * coeffs[12];
+            for (&(dy, dx), &coeff) in PC_WIENER_CONFIG.iter().zip(coeffs) {
+                sum += (at(c as isize + dx, r as isize + dy)
+                    + at(c as isize - dx, r as isize - dy))
+                    * coeff;
+            }
+            let sample = round2_i32(sum, PC_WIENER_PREC_BITS).clamp(0, max) as u16;
+            out[r * params.output_stride + c] = T::try_from_u16(sample).unwrap();
+        }
+    }
+}
+
 fn check_classify_and_filter<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
     const R_CLS: usize = PC_WIENER_CLASSIFY_READ_RADIUS;
     const R_FLT: usize = PC_WIENER_FILTER_TAP_RADIUS;
     let mut cls_scratch = PcWienerClassifyScratch::default();
-    let mut cls_out = Vec::new();
     let mut cls_sub = Vec::new();
     let base_q_idx = 128;
     let filter_set = pc_wiener_filter_set_index(base_q_idx);
@@ -56,51 +144,19 @@ fn check_classify_and_filter<T: ReconSample + Eq + core::fmt::Debug>(depth: BitD
                 tile_start_y: 0,
                 tile_end_y: h + 8,
             };
-            let skip_grid: Vec<u8> = (0..(cell_rows + 4) * (cell_cols + 4))
+            let skip_w = cell_cols + 4;
+            let skip_grid: Vec<u8> = (0..(cell_rows + 4) * skip_w)
                 .map(|i| ((i + usize::from(kind)) & 1) as u8)
                 .collect();
-            let skip_w = cell_cols + 4;
             let origin = -(R_CLS as isize);
-            let expected = pc_wiener_classify_grid(
-                &params,
-                cell_cols,
-                cell_rows,
-                |x, y| {
-                    let rx = (x - origin).clamp(0, pad_cls_w as isize - 1) as usize;
-                    let ry = (y - origin).clamp(0, pad_cls_h as isize - 1) as usize;
-                    Ok(rows[ry][rx])
-                },
-                |lk| {
-                    let idx = (lk.row as usize).min(cell_rows + 3) * skip_w
-                        + (lk.col as usize).min(cell_cols + 3);
-                    Ok(i32::from(skip_grid[idx]))
-                },
-            )
-            .unwrap();
-            let got = pc_wiener_classify_grid_padded_into(
-                &params,
-                cell_cols,
-                cell_rows,
-                (&rows, 0, origin, origin),
-                |lk| {
-                    let idx = (lk.row as usize).min(cell_rows + 3) * skip_w
-                        + (lk.col as usize).min(cell_cols + 3);
-                    Ok(i32::from(skip_grid[idx]))
-                },
-                &mut cls_scratch,
-                &mut cls_out,
-            )
-            .unwrap();
-            assert_eq!(got, expected.as_slice(), "classify {w}x{h} {depth:?} kind={kind}");
-
             let sub = pc_wiener_classify_grid_padded_classes_into(
                 &params,
                 cell_cols,
                 cell_rows,
                 (&rows, 0, origin, origin),
                 |run| {
-                    let r = (run.row as usize).min(cell_rows + 3);
-                    let c = (run.col as usize).min(cell_cols + 3);
+                    let r = run.row.min(cell_rows + 3);
+                    let c = run.col.min(cell_cols + 3);
                     Ok(&skip_grid[r * skip_w + c..r * skip_w + c + run.len])
                 },
                 table,
@@ -108,8 +164,28 @@ fn check_classify_and_filter<T: ReconSample + Eq + core::fmt::Debug>(depth: BitD
                 &mut cls_sub,
             )
             .unwrap();
-            let exp_sub: Vec<u8> = expected.iter().map(|c| table[usize::from(c.class)]).collect();
-            assert_eq!(sub, exp_sub.as_slice());
+            let (rows_ref, skip_ref) = (rows.as_slice(), skip_grid.as_slice());
+            let exp_sub: Vec<u8> = (0..cell_rows)
+                .flat_map(|cr| {
+                    (0..cell_cols).map(move |cc| {
+                        scalar_classify_cell(
+                            rows_ref,
+                            origin,
+                            &params,
+                            (cc * 4) as isize,
+                            (cr * 4) as isize,
+                            skip_ref,
+                            skip_w,
+                            table,
+                        )
+                    })
+                })
+                .collect();
+            assert_eq!(
+                sub,
+                exp_sub.as_slice(),
+                "classify {w}x{h} {depth:?} kind={kind}"
+            );
 
             let flt_stride = w + 5;
             let fparams = PcWienerFilter {
@@ -124,10 +200,7 @@ fn check_classify_and_filter<T: ReconSample + Eq + core::fmt::Debug>(depth: BitD
             let mut got_out = vec![T::default(); h * flt_stride];
             let flt_rows = &rows[R_CLS - R_FLT..R_CLS - R_FLT + h + 2 * R_FLT];
             let col_off = R_CLS - R_FLT;
-            pc_wiener_filter_block(&mut ref_out, &fparams, |x, y| {
-                Ok(flt_rows[(y + R_FLT as isize) as usize][col_off + (x + R_FLT as isize) as usize])
-            })
-            .unwrap();
+            scalar_filter_block(&mut ref_out, &fparams, flt_rows, col_off);
             pc_wiener_filter_block_padded(&mut got_out, &fparams, (flt_rows, col_off)).unwrap();
             assert_eq!(got_out, ref_out, "filter {w}x{h} {depth:?} kind={kind}");
         }
@@ -163,7 +236,10 @@ fn pc_wiener_rejects_invalid_bounds_and_out_of_range_samples() {
         pc_wiener_filter_block_padded(&mut out, &fparams, (&short_rows, 0)),
         Err(ReconError::InvalidBounds { .. })
     ));
-    let bad_set = PcWienerFilter { filter_set_index: 99, ..fparams };
+    let bad_set = PcWienerFilter {
+        filter_set_index: 99,
+        ..fparams
+    };
     assert!(matches!(
         pc_wiener_filter_block_padded(&mut out, &bad_set, (&rows, 0)),
         Err(ReconError::InvalidBounds { .. })

@@ -342,7 +342,7 @@ fn ccso_plane<T: ReconSample>(
                 plane_id,
                 PlaneRect::new(0, 0, width, height).map_err(|_| CcsoError::Geometry)?,
                 filtered.samples(),
-                width,
+                filtered.stride(),
             )
             .map_err(|_| CcsoError::Workspace)
     })

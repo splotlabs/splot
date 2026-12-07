@@ -76,10 +76,15 @@ pub fn inverse_transform_1d(
 ) -> Result<()> {
     let sz = src.len();
     let Some(kernel) = select_kernel(sz, tx_type) else {
-        return Err(ReconError::InvalidParameter { context: "InvalidInverseTransformSize" });
+        return Err(ReconError::InvalidParameter {
+            context: "InvalidInverseTransformSize",
+        });
     };
     if out.len() != sz {
-        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
+        });
     }
 
     match kernel {
@@ -190,7 +195,10 @@ pub(crate) fn inverse_identity_transform(
     out: &mut [i32],
 ) -> Result<()> {
     if out.len() != src.len() {
-        return Err(ReconError::BufferLengthMismatch { expected: 0, actual: 0 });
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
+        });
     }
     let (lo, hi) = transform_clip_bounds(col_tx, bit_depth);
     let input_bound = transform_input_bound(bit_depth);

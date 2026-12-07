@@ -217,42 +217,26 @@ fn pair_gather_matches_the_scalar_copy() {
 }
 
 #[test]
-fn tap_reach_covers_direction_table() {
+fn tap_reach_and_flat_frame_invariants() {
     let max_offset = CDEF_DIRECTIONS
         .iter()
         .flatten()
         .flatten()
-        .map(|&offset| offset.unsigned_abs() as usize)
+        .map(|&o| o.unsigned_abs() as usize)
         .max()
         .unwrap();
     assert_eq!(CDEF_TAP_REACH, max_offset);
-}
-
-#[test]
-fn flat_frame_is_unchanged() {
     let mut ws = workspace_8bit(64, 64, 100);
-    cdef_general_intra_frame(
-        &mut ws,
-        CdefFrameParams {
-            y_pri: 4,
-            y_sec: 4,
-            uv_pri: 0,
-            uv_sec: 0,
-            damping: 4,
-        },
-        16,
-        16,
-        BitDepth::Eight,
-    )
-    .unwrap();
-    assert!(
-        ws.samples(PlaneId::Y).unwrap().iter().all(|&s| s == 100),
-        "flat luma unchanged"
-    );
-    assert!(
-        ws.samples(PlaneId::U).unwrap().iter().all(|&s| s == 100),
-        "flat chroma unchanged"
-    );
+    let params = CdefFrameParams {
+        y_pri: 4,
+        y_sec: 4,
+        uv_pri: 0,
+        uv_sec: 0,
+        damping: 4,
+    };
+    cdef_general_intra_frame(&mut ws, params, 16, 16, BitDepth::Eight).unwrap();
+    assert!(ws.samples(PlaneId::Y).unwrap().iter().all(|&s| s == 100));
+    assert!(ws.samples(PlaneId::U).unwrap().iter().all(|&s| s == 100));
 }
 
 #[test]

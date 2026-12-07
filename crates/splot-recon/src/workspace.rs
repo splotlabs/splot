@@ -1102,13 +1102,47 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         let width = source.width();
         let height = source.height();
         let samples = &mut plane_mut.samples;
+        if src_local_y + height <= dst_local_y {
+            let (src_half, dst_half) = samples.split_at_mut(dst_local_y * stride);
+            copy_disjoint_rect(
+                src_half,
+                src_local_y * stride + source.x(),
+                dst_half,
+                target.x(),
+                stride,
+                width,
+                height,
+            );
+            return Ok(());
+        }
+        if dst_local_y + height <= src_local_y {
+            let (dst_half, src_half) = samples.split_at_mut(src_local_y * stride);
+            copy_disjoint_rect(
+                src_half,
+                source.x(),
+                dst_half,
+                dst_local_y * stride + target.x(),
+                stride,
+                width,
+                height,
+            );
+            return Ok(());
+        }
         let reverse = target.y() >= source.y();
         for index in 0..height {
             let row = if reverse { height - 1 - index } else { index };
             let src_start = (src_local_y + row) * stride + source.x();
             let dst_start = (dst_local_y + row) * stride + target.x();
-            // splot-copy-ok: in-place overlap-safe IntrABC block copy
-            samples.copy_within(src_start..src_start + width, dst_start);
+            if src_start + width <= dst_start {
+                let (head, tail) = samples.split_at_mut(dst_start);
+                copy_row_samples(&mut tail[..width], &head[src_start..src_start + width]);
+            } else if dst_start + width <= src_start {
+                let (head, tail) = samples.split_at_mut(src_start);
+                copy_row_samples(&mut head[dst_start..dst_start + width], &tail[..width]);
+            } else {
+                // splot-copy-ok: in-place overlap-safe IntrABC block copy
+                samples.copy_within(src_start..src_start + width, dst_start);
+            }
         }
         Ok(())
     }
@@ -1870,8 +1904,47 @@ fn copy_into_rect<T, S>(
 /// power-of-two pieces that fold into inline vector loads and stores; any copy
 /// loop here would be recognized by LLVM and re-lowered to a library call.
 /// Rows at or above 512 bytes keep the tuned library memcpy, where it wins.
-#[expect(clippy::inline_always, reason = "measured row-copy hot path")]
 #[inline(always)]
+fn copy_disjoint_rect<T: ReconSample>(
+    src: &[T],
+    src_base: usize,
+    dst: &mut [T],
+    dst_base: usize,
+    stride: usize,
+    width: usize,
+    height: usize,
+) {
+    macro_rules! fixed {
+        ($n:literal) => {
+            for row in 0..height {
+                if let (Some(s), Some(d)) = (
+                    src.get(src_base + row * stride..)
+                        .and_then(<[T]>::first_chunk::<$n>),
+                    dst.get_mut(dst_base + row * stride..)
+                        .and_then(<[T]>::first_chunk_mut::<$n>),
+                ) {
+                    *d = *s;
+                }
+            }
+        };
+    }
+    match width {
+        2 => fixed!(2),
+        4 => fixed!(4),
+        8 => fixed!(8),
+        16 => fixed!(16),
+        32 => fixed!(32),
+        64 => fixed!(64),
+        _ => {
+            for row in 0..height {
+                let s = src_base + row * stride;
+                let d = dst_base + row * stride;
+                copy_row_samples(&mut dst[d..d + width], &src[s..s + width]);
+            }
+        }
+    }
+}
+
 fn copy_row_samples<T: ReconSample>(dst: &mut [T], src: &[T]) {
     debug_assert_eq!(dst.len(), src.len(), "rect row copy length mismatch");
     let len = dst.len();

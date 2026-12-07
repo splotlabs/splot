@@ -1,28 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 § 7.12.2 IntrABC (IBC) reference-block-vector stack derivation for the
-//! decoder.
-//!
-//! For an IntrABC block (`use_intrabc == 1`, single prediction, reference frame
-//! `INTRA_FRAME`), AV2 § 7.12.2 Find MV stack process builds `RefStackMv` in this
-//! order (the steps that can contribute for IBC, grounded in the committed mirror
-//! `docs/spec/av2/1.0.0/07-decoding-process.md` and AVM
-//! `av2/common/mvref_common.c`):
-//!
-//! 1. The spatial SMVP scan (§ 7.12.2.6 Scan point / § 7.12.2.5 Scan col, `scan_blk_mbmi` -> `add_ref_mv_candidate`, `mvref_common.c:1491` / `:820`). For `is_intrabc == 1` only neighbours that are themselves IntrABC blocks contribute, with dedup-by-value while the block's § 7.12.2 `PruneCount` stays below `MAX_PR_NUM`; every comparison spends the budget and once it is exhausted candidates append without the duplicate scan.
-//! 2. The ref-MV-bank fill (§ 7.12.2.21, `add_ref_mv_bank_candidates` -> `check_rmb_cand`, `mvref_common.c:1943` / `:1806`): the bank is iterated in reverse (LIFO), each candidate deduped under the same `PruneCount` budget and rejected — after the budget-gated scan — if its displaced reference leaves the frame boundary (`mvref_common.c:1828`-`1832`).
-//! 3. The default-BVP extra search (§ 7.12.2.20, the `use_intrabc` `add_to_ref_bv` tail, `mvref_common.c:2711`-`2732`): the four default block vectors fill the remaining slots with no dedup, up to `max_bvp_drl_bits_minus_1 + 2`.
-//!
-//! The bank itself is maintained by AV2 § 7.12.2 `av2_update_ref_mv_bank`:
-//! intra-only frames zero it at each superblock row, while inter frames seed up
-//! to four eligible blocks from the preceding row at every superblock entry
-//! (`av2_common_int.h:4283`), then accumulate decoded IntrABC block vectors under
-//! the `decide_rmb_unit_update_count` per-unit budget (`mvref_common.c:4589`).
-//!
-//! This module models the spatial scan, bank fill, and default-BVP fill. The
-//! parser carries a bounded selection, and the four default BVPs make every
-//! reachable selection total.
+//! AV2 § 7.12.2 IntrABC (IBC) reference-block-vector stack derivation.
 
 use splot_core::headers::sequence::DrlReorder;
 
@@ -244,349 +223,142 @@ pub(crate) fn spatial_intrabc_scan_with_base_col(
     is_coded: impl Fn(usize, usize) -> bool,
     block_base_col: impl Fn(usize, usize) -> Option<usize>,
 ) -> SpatialIntrabcScan {
-    let row = geometry.mi_row;
-    let col = geometry.mi_col;
-    let bh4 = geometry.n4h;
-
+    let (row, col, bw4, bh4) = (geometry.mi_row, geometry.mi_col, geometry.n4w, geometry.n4h);
     let mut candidates = SpatialBvStack::new();
     let mut comparisons = 0u32;
-    let above = AboveRowScan::resolve(&geometry, &is_coded);
-
-    if let Some(left_col) = col.checked_sub(1)
-        && let Some(r) = row.checked_add(bh4.saturating_sub(1))
-    {
-        push_deduped(
-            &geometry,
-            &lookup,
+    let push = |candidates: &mut SpatialBvStack,
+                comparisons: &mut u32,
+                r: usize,
+                c: usize,
+                weight: u16| {
+        if r < geometry.mi_rows
+            && c < geometry.mi_cols
+            && let Some(mv) = lookup(r, c)
+        {
+            merge_or_push_weighted(candidates, mv, weight, comparisons);
+        }
+    };
+    let sb_col = |raw: i32| -> Option<usize> {
+        let aligned = i32::try_from((col >> 1) << 1).ok()?.checked_add(raw)?;
+        usize::try_from(aligned)
+            .ok()
+            .filter(|&c| row > 0 && c < geometry.mi_cols)
+    };
+    let tile_col = |c: Option<usize>| c.filter(|&c| row > 0 && c < geometry.mi_cols);
+    let [step8, step10, step12, step14] = if let Some(above_row) = row.checked_sub(1) {
+        if geometry.sb_size4 != 0 && row.is_multiple_of(geometry.sb_size4) {
+            [
+                sb_col(i32::try_from(bw4.saturating_sub(2)).unwrap_or(i32::MAX)),
+                (!matches!(bw4, 1 | 2)).then(|| sb_col(0)).flatten(),
+                (bw4 <= MAX_SMVP_AXIS_MI)
+                    .then(|| sb_col(i32::try_from(bw4.max(2)).unwrap_or(i32::MAX)))
+                    .flatten(),
+                sb_col(-2),
+            ]
+        } else {
+            let has_tr = geometry.sb_size4 != 0
+                && (col % geometry.sb_size4) + bw4 < geometry.sb_size4
+                && col.checked_add(bw4).is_some_and(|tr| {
+                    above_row < geometry.mi_rows && tr < geometry.mi_cols && is_coded(above_row, tr)
+                });
+            [
+                tile_col(col.checked_add(bw4.saturating_sub(1))),
+                (bw4 != 1).then(|| tile_col(Some(col))).flatten(),
+                (bw4 <= MAX_SMVP_AXIS_MI && has_tr)
+                    .then(|| tile_col(col.checked_add(bw4)))
+                    .flatten(),
+                tile_col(col.checked_sub(1)),
+            ]
+        }
+    } else {
+        [None; 4]
+    };
+    let push_above = |candidates: &mut SpatialBvStack, comparisons: &mut u32, c: Option<usize>| {
+        if let (Some(above), Some(c)) = (row.checked_sub(1), c) {
+            push(
+                candidates,
+                comparisons,
+                above,
+                c,
+                if c < col {
+                    OTHER_SMVP_WEIGHT
+                } else {
+                    ADJACENT_SMVP_WEIGHT
+                },
+            );
+        }
+    };
+    if let (Some(lc), Some(r)) = (col.checked_sub(1), row.checked_add(bh4.saturating_sub(1))) {
+        push(
             &mut candidates,
-            r,
-            left_col,
-            ADJACENT_SMVP_WEIGHT,
             &mut comparisons,
+            r,
+            lc,
+            ADJACENT_SMVP_WEIGHT,
         );
     }
-    push_above_probe(
-        &geometry,
-        &lookup,
-        &mut candidates,
-        above.step8,
-        &mut comparisons,
-    );
+    push_above(&mut candidates, &mut comparisons, step8);
     if bh4 >= 2
-        && let Some(left_col) = col.checked_sub(1)
+        && let Some(lc) = col.checked_sub(1)
     {
-        push_deduped(
-            &geometry,
-            &lookup,
+        push(
             &mut candidates,
+            &mut comparisons,
             row,
-            left_col,
+            lc,
             ADJACENT_SMVP_WEIGHT,
-            &mut comparisons,
         );
     }
-    push_above_probe(
-        &geometry,
-        &lookup,
-        &mut candidates,
-        above.step10,
-        &mut comparisons,
-    );
+    push_above(&mut candidates, &mut comparisons, step10);
     if bh4 <= MAX_SMVP_AXIS_MI
-        && let Some(left_col) = col.checked_sub(1)
-        && let Some(r) = row.checked_add(bh4)
+        && let (Some(lc), Some(r)) = (col.checked_sub(1), row.checked_add(bh4))
     {
-        push_deduped(
-            &geometry,
-            &lookup,
+        push(
             &mut candidates,
-            r,
-            left_col,
-            ADJACENT_SMVP_WEIGHT,
             &mut comparisons,
+            r,
+            lc,
+            ADJACENT_SMVP_WEIGHT,
         );
     }
-    push_above_probe(
-        &geometry,
-        &lookup,
-        &mut candidates,
-        above.step12,
-        &mut comparisons,
-    );
-    push_above_probe(
-        &geometry,
-        &lookup,
-        &mut candidates,
-        above.step14,
-        &mut comparisons,
-    );
+    push_above(&mut candidates, &mut comparisons, step12);
+    push_above(&mut candidates, &mut comparisons, step14);
     let nearest_len = candidates.len();
-    push_scan_col(
-        &geometry,
-        &lookup,
-        &block_base_col,
-        &mut candidates,
-        &mut comparisons,
-    );
-
+    let delta_col = -3 + if bw4 == 1 { (col & 1) as i32 } else { 0 };
+    for mv_row in [
+        row.checked_add(bh4.saturating_sub(1)),
+        (bh4 > 1).then_some(row),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(other_col) = col.checked_sub(1)
+            && let Some(mv_col) = i32::try_from(col)
+                .ok()
+                .and_then(|c| c.checked_add(delta_col))
+                .and_then(|c| usize::try_from(c).ok())
+            && mv_row < geometry.mi_rows
+            && mv_col < geometry.mi_cols
+            && let (Some(cand_base), Some(other_base)) = (
+                block_base_col(mv_row, mv_col),
+                block_base_col(mv_row, other_col),
+            )
+            && cand_base != other_base
+        {
+            push(
+                &mut candidates,
+                &mut comparisons,
+                mv_row,
+                mv_col,
+                OTHER_SMVP_WEIGHT,
+            );
+        }
+    }
     SpatialIntrabcScan {
         candidates,
         nearest_len,
         comparisons,
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct AboveRowScan {
-    above_row: Option<usize>,
-    step8: Option<usize>,
-    step10: Option<usize>,
-    step12: Option<usize>,
-    step14: Option<usize>,
-}
-
-impl AboveRowScan {
-    pub(crate) fn resolve(
-        geometry: &SpatialScanGeometry,
-        is_coded: &impl Fn(usize, usize) -> bool,
-    ) -> Self {
-        let row = geometry.mi_row;
-        let above_row = row.checked_sub(1);
-        let is_sb_border = geometry.sb_size4 != 0 && row.is_multiple_of(geometry.sb_size4);
-        let mut scan = Self {
-            above_row,
-            step8: None,
-            step10: None,
-            step12: None,
-            step14: None,
-        };
-        if above_row.is_none() {
-            return scan;
-        }
-        if is_sb_border {
-            scan.resolve_sb_border(geometry);
-        } else {
-            scan.resolve_within_sb(geometry, is_coded);
-        }
-        scan
-    }
-
-    fn resolve_sb_border(&mut self, geometry: &SpatialScanGeometry) {
-        let bw4 = geometry.n4w;
-        self.step8 = step8_above_row_column(geometry);
-        if !matches!(bw4, 1 | 2) {
-            self.step10 = sb_border_above_col(geometry, 0);
-        }
-        if bw4 <= MAX_SMVP_AXIS_MI {
-            let raw = i32::try_from(bw4.max(2)).unwrap_or(i32::MAX);
-            self.step12 = sb_border_above_col(geometry, raw);
-        }
-        self.step14 = sb_border_above_col(geometry, -2);
-    }
-
-    fn resolve_within_sb(
-        &mut self,
-        geometry: &SpatialScanGeometry,
-        is_coded: &impl Fn(usize, usize) -> bool,
-    ) {
-        let col = geometry.mi_col;
-        let bw4 = geometry.n4w;
-        self.step8 = tile_above_col(geometry, col.checked_add(bw4.saturating_sub(1)));
-        if bw4 != 1 {
-            self.step10 = tile_above_col(geometry, Some(col));
-        }
-        if bw4 <= MAX_SMVP_AXIS_MI
-            && self.has_top_right(geometry, is_coded)
-            && let Some(c) = tile_above_col(geometry, col.checked_add(bw4))
-        {
-            self.step12 = Some(c);
-        }
-        self.step14 = col
-            .checked_sub(1)
-            .and_then(|c| tile_above_col(geometry, Some(c)));
-    }
-
-    fn has_top_right(
-        &self,
-        geometry: &SpatialScanGeometry,
-        is_coded: &impl Fn(usize, usize) -> bool,
-    ) -> bool {
-        let Some(above_row) = self.above_row else {
-            return false;
-        };
-        let sb_size4 = geometry.sb_size4;
-        if sb_size4 == 0 {
-            return false;
-        }
-        let mask_col = geometry.mi_col % sb_size4;
-        let tr_mask_col = mask_col + geometry.n4w;
-        if tr_mask_col >= sb_size4 {
-            return false;
-        }
-        let Some(tr_col) = geometry.mi_col.checked_add(geometry.n4w) else {
-            return false;
-        };
-        if above_row >= geometry.mi_rows || tr_col >= geometry.mi_cols {
-            return false;
-        }
-        is_coded(above_row, tr_col)
-    }
-}
-
-fn tile_above_col(geometry: &SpatialScanGeometry, col: Option<usize>) -> Option<usize> {
-    let col = col?;
-    if geometry.mi_row == 0 || col >= geometry.mi_cols {
-        return None;
-    }
-    Some(col)
-}
-
-fn sb_border_above_col(geometry: &SpatialScanGeometry, raw: i32) -> Option<usize> {
-    if geometry.mi_row == 0 {
-        return None;
-    }
-    let aligned_base = i32::try_from((geometry.mi_col >> 1) << 1).ok()?;
-    let aligned = aligned_base.checked_add(raw)?;
-    let col = usize::try_from(aligned).ok()?;
-    if col >= geometry.mi_cols {
-        return None;
-    }
-    Some(col)
-}
-
-fn push_above_probe(
-    geometry: &SpatialScanGeometry,
-    lookup: &impl Fn(usize, usize) -> Option<MotionVector>,
-    candidates: &mut SpatialBvStack,
-    col: Option<usize>,
-    comparisons: &mut u32,
-) {
-    if let (Some(above), Some(c)) = (geometry.mi_row.checked_sub(1), col) {
-        // AV2 § 7.12.2.6 assigns weight from the post-alignment deltaCol.
-        let weight = if c < geometry.mi_col {
-            OTHER_SMVP_WEIGHT
-        } else {
-            ADJACENT_SMVP_WEIGHT
-        };
-        push_deduped(geometry, lookup, candidates, above, c, weight, comparisons);
-    }
-}
-
-fn step8_above_row_column(geometry: &SpatialScanGeometry) -> Option<usize> {
-    let row = geometry.mi_row;
-    if row == 0 {
-        return None;
-    }
-    if geometry.sb_size4 == 0 || !row.is_multiple_of(geometry.sb_size4) {
-        return None;
-    }
-    let delta_col = geometry.n4w.saturating_sub(2);
-    sb_border_above_col(geometry, i32::try_from(delta_col).ok()?)
-}
-
-fn push_deduped(
-    geometry: &SpatialScanGeometry,
-    lookup: &impl Fn(usize, usize) -> Option<MotionVector>,
-    candidates: &mut SpatialBvStack,
-    row_offset: usize,
-    left_col: usize,
-    weight: u16,
-    comparisons: &mut u32,
-) {
-    if let Some(mv) = lookup_in_grid(geometry, lookup, row_offset, left_col) {
-        merge_or_push_weighted(candidates, mv, weight, comparisons);
-    }
-}
-
-fn push_scan_col(
-    geometry: &SpatialScanGeometry,
-    lookup: &impl Fn(usize, usize) -> Option<MotionVector>,
-    block_base_col: &impl Fn(usize, usize) -> Option<usize>,
-    candidates: &mut SpatialBvStack,
-    comparisons: &mut u32,
-) {
-    let mut delta_col = -3i32;
-    if geometry.n4w == 1 {
-        delta_col += i32::try_from(geometry.mi_col & 1).unwrap_or(0);
-    }
-    if let Some(bottom_row) = geometry.mi_row.checked_add(geometry.n4h.saturating_sub(1)) {
-        push_scan_col_point(
-            geometry,
-            lookup,
-            block_base_col,
-            candidates,
-            bottom_row,
-            delta_col,
-            comparisons,
-        );
-    }
-    if geometry.n4h > 1 {
-        push_scan_col_point(
-            geometry,
-            lookup,
-            block_base_col,
-            candidates,
-            geometry.mi_row,
-            delta_col,
-            comparisons,
-        );
-    }
-}
-
-fn push_scan_col_point(
-    geometry: &SpatialScanGeometry,
-    lookup: &impl Fn(usize, usize) -> Option<MotionVector>,
-    block_base_col: &impl Fn(usize, usize) -> Option<usize>,
-    candidates: &mut SpatialBvStack,
-    mv_row: usize,
-    delta_col: i32,
-    comparisons: &mut u32,
-) {
-    let Some(mv_other_col) = geometry.mi_col.checked_sub(1) else {
-        return;
-    };
-    let Some(mv_col_i32) = i32::try_from(geometry.mi_col)
-        .ok()
-        .and_then(|col| col.checked_add(delta_col))
-    else {
-        return;
-    };
-    let Ok(mv_col) = usize::try_from(mv_col_i32) else {
-        return;
-    };
-    if mv_row >= geometry.mi_rows || mv_col >= geometry.mi_cols {
-        return;
-    }
-    let Some(candidate_base) = block_base_col(mv_row, mv_col) else {
-        return;
-    };
-    let Some(other_base) = block_base_col(mv_row, mv_other_col) else {
-        return;
-    };
-    if candidate_base == other_base {
-        return;
-    }
-    push_deduped(
-        geometry,
-        lookup,
-        candidates,
-        mv_row,
-        mv_col,
-        OTHER_SMVP_WEIGHT,
-        comparisons,
-    );
-}
-
-fn lookup_in_grid(
-    geometry: &SpatialScanGeometry,
-    lookup: &impl Fn(usize, usize) -> Option<MotionVector>,
-    row: usize,
-    col: usize,
-) -> Option<MotionVector> {
-    if row >= geometry.mi_rows || col >= geometry.mi_cols {
-        return None;
-    }
-    lookup(row, col)
 }
 
 #[cfg(test)]

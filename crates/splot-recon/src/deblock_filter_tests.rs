@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use core::num::NonZeroUsize;
+
+use super::oracle::{DBL_REG_DECIS_LEN, DF_SHIFT};
 use super::*;
+use crate::ReconError;
 use crate::math::round2;
 use splot_core::tables::conversion::Q_FIRST;
 

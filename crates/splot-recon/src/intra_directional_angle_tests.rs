@@ -1113,12 +1113,8 @@ fn one_sided_idif_u16_lines_match_the_per_sample_reference() {
                         })
                         .collect();
                     let edges = match angle.uses_above_edge() {
-                        true => {
-                            IntraDirectionalAngleIdifEdges::above(&edge)
-                        }
-                        false => {
-                            IntraDirectionalAngleIdifEdges::left(&edge)
-                        }
+                        true => IntraDirectionalAngleIdifEdges::above(&edge),
+                        false => IntraDirectionalAngleIdifEdges::left(&edge),
                     };
                     let stride = size.width() + 3;
                     let mut output = vec![0u16; stride * size.height()];

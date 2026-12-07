@@ -419,7 +419,9 @@ pub fn deblock_horizontal_edges_with<T: ReconSample>(
 
 #[cold]
 fn too_short(_boundary: usize, _len: usize) -> ReconError {
-    ReconError::InvalidBounds { context: "DeblockFilterLineTooShort" }
+    ReconError::InvalidBounds {
+        context: "DeblockFilterLineTooShort",
+    }
 }
 
 /// Sample storage the chunk kernels filter in place.
