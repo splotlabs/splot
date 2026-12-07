@@ -234,7 +234,10 @@ fn drain_raster<S>(
             if index >= count || !ready[index].load(Ordering::Acquire) {
                 break;
             }
-            write_one(&mut guard, index)?;
+            if let Err(error) = write_one(&mut guard, index) {
+                next_write.store(count, Ordering::Release);
+                return Err(error);
+            }
             next_write.store(index + 1, Ordering::Release);
         }
         drop(guard);
@@ -405,23 +408,20 @@ mod tests {
 
     #[test]
     fn graph_stops_at_an_error() {
-        let preds = predecessors(3, 4);
-        let pool = WorkerPool::new(2usize.into()).unwrap();
+        let preds = [InlineVec::default(), InlineVec::default()];
+        let pool = WorkerPool::new(1usize.into()).unwrap();
         let ran = AtomicUsize::new(0);
         let result = run_graph(
             Some(&pool),
             &preds,
-            |node| {
+            |_| {
                 ran.fetch_add(1, Ordering::AcqRel);
-                if node == 1 {
-                    return Err(poisoned());
-                }
-                Ok(())
+                Err(poisoned())
             },
             || Ok(()),
         );
         assert!(result.is_err());
-        assert!(ran.load(Ordering::Acquire) < preds.len());
+        assert_eq!(ran.load(Ordering::Acquire), 1);
     }
 
     #[test]
@@ -450,12 +450,31 @@ mod tests {
                 drain,
             )
             .unwrap();
-            let mut out = drained.into_inner().unwrap();
-            for idx in next_write.load(Ordering::Acquire)..count {
-                out.push(idx);
-            }
-            assert_eq!(out, (0..count).collect::<Vec<_>>());
+            drain().unwrap();
+            assert_eq!(next_write.load(Ordering::Acquire), count);
+            assert_eq!(
+                drained.into_inner().unwrap(),
+                (0..count).collect::<Vec<_>>()
+            );
         }
+    }
+
+    #[test]
+    fn drainer_error_is_terminal_and_does_not_revisit_failed_slot() {
+        let ready = [AtomicBool::new(true), AtomicBool::new(true)];
+        let next_write = AtomicUsize::new(0);
+        let visits = Mutex::new(Vec::new());
+        let first = drain_raster(&ready, &next_write, &visits, |seen, idx| {
+            seen.push(idx);
+            Err(poisoned())
+        });
+        assert!(first.is_err());
+        let second = drain_raster(&ready, &next_write, &visits, |seen, idx| {
+            seen.push(idx);
+            Ok(())
+        });
+        assert!(second.is_ok());
+        assert_eq!(visits.into_inner().unwrap(), vec![0]);
     }
 
     #[test]
