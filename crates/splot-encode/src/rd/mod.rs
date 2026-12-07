@@ -217,8 +217,8 @@ impl Lambda {
         }
         let shift = sub_x.saturating_add(sub_y);
         let w = 1u32 << if shift > 2 { 2 } else { shift };
-        let eff = (100 * (4 - w) + chroma_lambda_pct as u32 * w) / 4;
-        let scaled = self.scale_q16 as u64 * eff as u64 / 100;
+        let eff_q2 = 100 * (4 - w) + chroma_lambda_pct as u32 * w;
+        let scaled = self.scale_q16 as u64 * eff_q2 as u64 / 400;
         let scale_q16 = if scaled == 0 {
             1
         } else if scaled > u32::MAX as u64 {

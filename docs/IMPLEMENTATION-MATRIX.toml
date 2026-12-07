@@ -22627,7 +22627,7 @@ diagnostics = []
 
 [[feature]]
 id = "ENC-CHROMA-RD-LAMBDA"
-name = "Subsampling-aware chroma RD and RDOQ/TCQ lambda"
+name = "Subsampling-aware chroma RD and RDOQ lambda"
 category = "encoder"
 kind = "encoder-tool"
 spec_sections = []
@@ -22637,7 +22637,7 @@ module = "crates/splot-encode/src/rd/mod.rs"
 change_id = "feat/encode-chroma-rd-lambda"
 owner = "encoder"
 risk = "low"
-notes = "PresetParams::chroma_lambda_pct (25..=200, default 100 in every PRESETS row for Pass-1 byte-identity). Lambda::for_chroma attenuates deviations from 100% by chroma sample density w = 1 << (sub_x + sub_y) via integer eff = (100 * (4 - w) + pct * w) / 4 (full at 4:2:0, half at 4:2:2, quarter at 4:4:4; exact identity at 100). Applied via Lambda::plane_coefficient_q8 to chroma RDOQ, TCQ trellis, and parity hiding, and via Lambda::for_chroma to CCTX pair_cost and chroma mode trials."
+notes = "PresetParams::chroma_lambda_pct (25..=200, default 100 in every PRESETS row for Pass-1 byte-identity). Lambda::for_chroma attenuates deviations from 100% by chroma sample density w = 1 << (sub_x + sub_y) via integer scale_q16 * (100 * (4 - w) + pct * w) / 400 (full at 4:2:0, half at 4:2:2, quarter at 4:4:4; exact identity at 100). Applied via Lambda::plane_coefficient_q8 to chroma RDOQ (TCQ and parity hiding are luma-only and untouched), and via Lambda::for_chroma to CCTX pair_cost and chroma mode trials."
 
 [feature.status]
 mapped = "done"

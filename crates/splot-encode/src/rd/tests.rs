@@ -188,6 +188,15 @@ fn chroma_lambda_attenuates_by_subsampling_and_is_identity_at_100() {
         base.scale_q16 * 115 / 100
     );
     assert_eq!(
+        base.for_chroma(101, 0, 0).scale_q16,
+        base.scale_q16 * 401 / 400
+    );
+    assert_ne!(base.for_chroma(101, 0, 0).scale_q16, base.scale_q16);
+    assert_eq!(
+        base.for_chroma(101, 1, 0).scale_q16,
+        base.scale_q16 * 402 / 400
+    );
+    assert_eq!(
         base.plane_coefficient_q8(0, 8, 60, (1, 1)),
         base.coefficient_q8(8)
     );
