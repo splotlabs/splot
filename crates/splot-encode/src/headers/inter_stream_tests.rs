@@ -43,16 +43,41 @@ impl Slots {
         }
     }
 
-    pub(super) fn view(&self) -> FrameReferenceStateView<'_> {
-        FrameReferenceStateView::from_slots_with_base_q_idx(
-            &self.valid,
-            &self.hints,
-            &self.widths,
-            &self.heights,
-            &self.base_q,
-        )
-        .with_single_layer_order_hint_state(&self.hints, &self.hidden, &self.shown)
-        .with_primary_reference_state(&self.counters, &self.hidden)
+    pub(super) fn view(&self) -> ReferenceHeaderState {
+        use splot_core::headers::frame::{RefSlotFacts, RefSlotState};
+        let mut state = ReferenceHeaderState::empty(8);
+        for i in 0..8 {
+            state.counters[i] = self.counters[i];
+            if self.valid[i] {
+                let mut f = RefSlotFacts::minimal(self.widths[i], self.heights[i], self.hints[i]);
+                f.base_q_idx = self.base_q[i];
+                f.implicit_output_frame = self.hidden[i];
+                f.immediate_output_frame = self.shown[i];
+                f.frame_type = if self.hidden[i] {
+                    FrameType::Inter
+                } else {
+                    FrameType::Key
+                };
+                state.slots[i] = RefSlotState::Valid(f);
+            }
+        }
+        state
+    }
+}
+
+fn parse_input<'a>(
+    obu_type: ObuType,
+    seq: &'a SequenceHeader,
+    refs: &'a ReferenceHeaderState,
+) -> FrameHeaderParseInput<'a> {
+    FrameHeaderParseInput {
+        obu_type,
+        obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
+        obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
+        first_picture_in_tu: true,
+        active_sequence: Some(seq),
+        mfh_record: None,
+        reference_state: Some(refs),
     }
 }
 
@@ -394,15 +419,8 @@ fn inter_obu_carries_the_recorded_header_and_tile() {
     assert!(frame.payload.ends_with(&tile));
     let mut reader = BitReader::new(frame.payload, ByteOffset::new(0));
     assert_eq!(reader.read_bit().unwrap(), 1, "is_first_tile_group");
-    let input = FrameHeaderParseInput {
-        obu_type: ObuType::RegularTileGroup,
-        obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
-        obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
-        first_picture_in_tu: true,
-        active_sequence: Some(&seq),
-        mfh_record: None,
-        reference_state: slots.view(),
-    };
+    let refs = slots.view();
+    let input = parse_input(ObuType::RegularTileGroup, &seq, &refs);
     assert_eq!(
         parse_frame_header_core(&mut reader, &input).unwrap(),
         header.core
@@ -432,16 +450,10 @@ fn show_existing_frame_obu_parses_complete() {
     assert_eq!(parsed.obus.len(), 1);
     let sef = &parsed.obus[0];
     assert_eq!(sef.header.obu_type, ObuType::RegularSef);
-    let slots = Slots::after_key(17, 9, 7);
-    let input = FrameHeaderParseInput {
-        obu_type: ObuType::RegularSef,
-        obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
-        obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
-        first_picture_in_tu: true,
-        active_sequence: Some(&seq),
-        mfh_record: None,
-        reference_state: slots.view(),
-    };
+    let mut slots = Slots::after_key(17, 9, 7);
+    slots.valid[5] = true;
+    let refs = slots.view();
+    let input = parse_input(ObuType::RegularSef, &seq, &refs);
     let core =
         parse_frame_header_core(&mut BitReader::new(sef.payload, ByteOffset::new(0)), &input)
             .unwrap();
@@ -523,16 +535,10 @@ fn multi_frame_header_obu_and_references_parse_back() {
 fn show_existing_frame_obu_codes_an_explicit_order_hint() {
     let seq = sequence(17, 9, BitDepthIdc::Eight, SuperblockSize::Block64x64);
     let view = seq.clone();
-    let slots = Slots::after_key(17, 9, 7);
-    let input = FrameHeaderParseInput {
-        obu_type: ObuType::RegularSef,
-        obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
-        obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
-        first_picture_in_tu: true,
-        active_sequence: Some(&seq),
-        mfh_record: None,
-        reference_state: slots.view(),
-    };
+    let mut slots = Slots::after_key(17, 9, 7);
+    slots.valid[5] = true;
+    let refs = slots.view();
+    let input = parse_input(ObuType::RegularSef, &seq, &refs);
     let obu = encode_show_existing_frame_obu(
         &view,
         5,
@@ -1105,7 +1111,8 @@ fn tip_output_options_round_trip() {
                     parse_frame_header_prefix(&mut reader, ObuType::RegularTip, Some(true));
                 let complete = prefix.is_ok_and(|prefix| {
                     let mut core = init_core_from_prefix(&prefix, ObuType::RegularTip, true);
-                    parse_core_body(&mut reader, &mut core, &view, None, &slots.view()).is_ok()
+                    parse_core_body(&mut reader, &mut core, &view, None, Some(&slots.view()))
+                        .is_ok()
                         && core.status == FrameHeaderParseStatus::InterHeaderComplete
                         && reader.consumed_bits() == header.core.consumed_bits
                 });
@@ -1357,10 +1364,7 @@ fn global_motion_models_round_trip_through_the_parser() {
             global_motion: models,
             ..InterFrameParams::default()
         };
-        let (counts, hints, saved) = ([0; 8], [[0; 7]; 8], [[DEFAULT_WARP_PARAMS; 7]; 8]);
-        let refs = slots
-            .view()
-            .with_global_motion_state(&counts, &hints, &saved);
+        let refs = slots.view();
         let header = build_inter_frame_header(&view, &refs, &params).unwrap();
         let (num_total_refs, saved_hints, saved_params) = header.core.saved_global_motion_state();
         let inter = header.core.inter.as_ref().unwrap();
@@ -1396,10 +1400,7 @@ fn global_motion_models_round_trip_through_the_parser() {
         ],
         ..InterFrameParams::default()
     };
-    let (counts, hints, saved) = ([0; 8], [[0; 7]; 8], [[DEFAULT_WARP_PARAMS; 7]; 8]);
-    let refs = slots
-        .view()
-        .with_global_motion_state(&counts, &hints, &saved);
+    let refs = slots.view();
     assert!(build_inter_frame_header(&view, &refs, &off_lattice).is_err());
     let mut unread = [None; 7];
     unread[5] = Some([0, 0, (1 << 16) + (1 << 6), 0, 0, (1 << 16) + (1 << 6)]);
@@ -1588,7 +1589,7 @@ fn inter_frames_code_allow_intrabc_with_the_implied_local_area() {
 fn assert_cut_header_fails(
     seq: &SequenceHeader,
     header: &EncodedFrameHeader,
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
 ) {
     let info = header.core.tile_info.as_ref();
     let tiles =
@@ -1596,15 +1597,7 @@ fn assert_cut_header_fails(
     let obu = encode_inter_frame_obu(header, &tiles, 1).unwrap();
     let payload = parse_annex_b_obus_partial(&obu).obus[0].payload;
     let cut = header.bits.num_frame_header_bits().div_ceil(8) as usize - 1;
-    let input = FrameHeaderParseInput {
-        obu_type: ObuType::RegularTileGroup,
-        obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
-        obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
-        first_picture_in_tu: true,
-        active_sequence: Some(seq),
-        mfh_record: None,
-        reference_state: *refs,
-    };
+    let input = parse_input(ObuType::RegularTileGroup, seq, refs);
     let mut reader = BitReader::new(&payload[..cut], ByteOffset::new(0));
     assert_eq!(reader.read_bit().unwrap(), 1, "is_first_tile_group");
     let cut_core = parse_frame_header_core(&mut reader, &input);
@@ -1667,15 +1660,8 @@ fn ccso_reuse_planes_parse_back_and_cut_headers_fail() {
     let obu = encode_inter_frame_obu(&reused, &[&[0xab]], 1).unwrap();
     let payload = parse_annex_b_obus_partial(&obu).obus[0].payload;
     let cut = reused.bits.num_frame_header_bits().div_ceil(8) as usize - 1;
-    let input = FrameHeaderParseInput {
-        obu_type: ObuType::RegularTileGroup,
-        obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
-        obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
-        first_picture_in_tu: true,
-        active_sequence: Some(&seq),
-        mfh_record: None,
-        reference_state: slots.view(),
-    };
+    let refs = slots.view();
+    let input = parse_input(ObuType::RegularTileGroup, &seq, &refs);
     let mut reader = BitReader::new(&payload[..cut], ByteOffset::new(0));
     assert_eq!(reader.read_bit().unwrap(), 1, "is_first_tile_group");
     let cut_core = parse_frame_header_core(&mut reader, &input);
@@ -1731,28 +1717,24 @@ fn global_motion_predict_codes_their_ref_and_the_same_models() {
         global_motion_predict: true,
         ..params
     };
-    let counts = [1; 8];
-    let saved = [[model; 7]; 8];
-    let mut hints = [[0; 7]; 8];
-    for (saved_hint, &hint) in hints.iter_mut().zip(&slots.hints) {
-        saved_hint[0] = 2 * hint - 6;
+    let mut refs = slots.view();
+    for i in 0..2 {
+        refs.slots[i].facts_mut().unwrap().num_total_refs = 1;
+        let mut hints = splot_core::headers::frame::IDENTITY_GLOBAL_MOTION.1;
+        hints[0] = 2 * slots.hints[i] - 6;
+        refs.set_saved_gm(1 << i, false, hints, [model; 7]);
     }
-    let refs = slots
-        .view()
-        .with_global_motion_state(&counts, &hints, &saved);
     let off = build_inter_frame_header(&view, &refs, &params).unwrap();
     let on = build_inter_frame_header(&view, &refs, &predict).unwrap();
-    let gm = |header: &EncodedFrameHeader| header.core.inter_tail.clone().unwrap().global_motion;
+    let gm = |h: &EncodedFrameHeader| h.core.inter_tail.clone().unwrap().global_motion;
     let num_total_refs = on.core.inter.as_ref().unwrap().num_total_refs;
     assert!(on.bits.num_frame_header_bits() < off.bits.num_frame_header_bits());
     assert_eq!(gm(&off).our_ref, num_total_refs);
     assert_ne!(gm(&on).our_ref, num_total_refs);
     assert_eq!(gm(&on).references, gm(&off).references);
     assert_eq!(gm(&on).references[0].gm_params, model);
-    let restricted = [[u32::MAX; 7]; 8];
-    let refs_restricted = slots
-        .view()
-        .with_global_motion_state(&counts, &restricted, &saved);
+    let mut refs_restricted = refs.clone();
+    refs_restricted.set_saved_gm(0b11, false, [u32::MAX; 7], [model; 7]);
     let kept = build_inter_frame_header(&view, &refs_restricted, &predict).unwrap();
     assert_eq!(gm(&kept).our_ref, num_total_refs);
     assert_eq!(
@@ -2025,7 +2007,13 @@ fn intra_only_headers_keep_the_other_slots() {
                         .and_then(|prefix| {
                             let mut cut_core =
                                 init_core_from_prefix(&prefix, ObuType::RegularTileGroup, true);
-                            parse_core_body(&mut cut, &mut cut_core, &view, None, &slots.view())?;
+                            parse_core_body(
+                                &mut cut,
+                                &mut cut_core,
+                                &view,
+                                None,
+                                Some(&slots.view()),
+                            )?;
                             Ok(cut_core.status)
                         });
                 let complete = FrameHeaderParseStatus::IntraHeaderComplete;
@@ -2100,15 +2088,8 @@ fn open_loop_key_headers_keep_the_other_slots() {
     );
     let mut reader = BitReader::new(parsed.obus[2].payload, ByteOffset::new(0));
     assert_eq!(reader.read_bit().unwrap(), 1, "is_first_tile_group");
-    let input = FrameHeaderParseInput {
-        obu_type: ObuType::OpenLoopKey,
-        obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
-        obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
-        first_picture_in_tu: true,
-        active_sequence: Some(&seq),
-        mfh_record: None,
-        reference_state: slots.view(),
-    };
+    let refs = slots.view();
+    let input = parse_input(ObuType::OpenLoopKey, &seq, &refs);
     assert_eq!(parse_frame_header_core(&mut reader, &input).unwrap(), *core);
     let mut w = BitWriter::new();
     for index in 0..header.bits.num_frame_header_bits() {
@@ -2120,7 +2101,7 @@ fn open_loop_key_headers_keep_the_other_slots() {
         let parsed = parse_frame_header_prefix(&mut cut, ObuType::OpenLoopKey, Some(true))
             .and_then(|prefix| {
                 let mut cut_core = init_core_from_prefix(&prefix, ObuType::OpenLoopKey, true);
-                parse_core_body(&mut cut, &mut cut_core, &view, None, &slots.view())?;
+                parse_core_body(&mut cut, &mut cut_core, &view, None, Some(&refs))?;
                 Ok(cut_core.status)
             });
         let complete = FrameHeaderParseStatus::IntraHeaderComplete;
@@ -2244,8 +2225,10 @@ fn temporal_layer_headers_read_only_the_slots_of_their_layer() {
     slots.valid[1] = true;
     slots.hints[1] = 255;
     slots.counters[1] = 1;
-    let tlayers = [0, 1, 0, 0, 0, 0, 0, 0];
-    let refs = slots.view().with_tlayer_id_state(&tlayers);
+    let mut refs = slots.view();
+    if let Some(f) = refs.slots[1].facts_mut() {
+        f.tlayer_id = 1;
+    }
     for (tlayer, refs_expected, derived) in [(1, 2, 256), (0, 1, 0)] {
         let params = InterFrameParams {
             base_q_idx: 90,
@@ -2303,20 +2286,10 @@ fn switch_and_ras_headers_parse_back() {
         slots.hints[slot] = 2 * slot as u32;
         slots.counters[slot] = slot as u32;
     }
-    let ids = [
-        Some(2),
-        None,
-        None,
-        Some(2),
-        Some(2),
-        Some(2),
-        Some(2),
-        Some(2),
-    ];
-    let refs = FrameReferenceStateView {
-        ref_long_term_id: Some(&ids),
-        ..slots.view()
-    };
+    let mut refs = slots.view();
+    if let Some(f) = refs.slots[0].facts_mut() {
+        f.long_term_id = Some(2);
+    }
     let switch = InterFrameParams {
         base_q_idx: 90,
         order_hint: 6,
@@ -2341,20 +2314,25 @@ fn switch_and_ras_headers_parse_back() {
     let default_map = default.core.inter.unwrap().ref_frame_idx;
     let mut restricted_slots = Slots::after_key(200, 136, RESTRICTED_ORDER_HINT);
     restricted_slots.valid = slots.valid;
-    let restricted_refs = FrameReferenceStateView {
-        ref_long_term_id: Some(&ids),
-        ..restricted_slots.view()
-    };
+    let mut restricted_refs = restricted_slots.view();
+    if let Some(f) = restricted_refs.slots[0].facts_mut() {
+        f.long_term_id = Some(2);
+    }
     let restricted = InterFrameParams {
         switch: Some(SwitchFrameParams::Restricted),
         ..switch
     };
     for (params, obu_type, map, refs) in [
-        (switch, ObuType::Switch, &default_map[..], refs),
-        (ras, ObuType::RasFrame, &[0][..], refs),
-        (restricted, ObuType::Switch, &[0, 1, 2][..], restricted_refs),
+        (switch, ObuType::Switch, &default_map[..], &refs),
+        (ras, ObuType::RasFrame, &[0][..], &refs),
+        (
+            restricted,
+            ObuType::Switch,
+            &[0, 1, 2][..],
+            &restricted_refs,
+        ),
     ] {
-        let header = build_inter_frame_header(&view, &refs, &params).unwrap();
+        let header = build_inter_frame_header(&view, refs, &params).unwrap();
         let core = &header.core;
         let refresh = params.refresh_frame_flags;
         let restricts = matches!(params.switch, Some(SwitchFrameParams::Restricted));
@@ -2381,15 +2359,7 @@ fn switch_and_ras_headers_parse_back() {
         assert_eq!(parsed.obus[0].header.obu_type, obu_type);
         let mut reader = BitReader::new(parsed.obus[0].payload, ByteOffset::new(0));
         assert_eq!(reader.read_bit().unwrap(), 1, "is_first_tile_group");
-        let input = FrameHeaderParseInput {
-            obu_type,
-            obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
-            obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
-            first_picture_in_tu: true,
-            active_sequence: Some(&seq),
-            mfh_record: None,
-            reference_state: refs,
-        };
+        let input = parse_input(obu_type, &seq, refs);
         assert_eq!(parse_frame_header_core(&mut reader, &input).unwrap(), *core);
         let mut w = BitWriter::new();
         for index in 0..header.bits.num_frame_header_bits() {
@@ -2398,14 +2368,15 @@ fn switch_and_ras_headers_parse_back() {
         let full = w.into_bytes();
         for len in 0..core.consumed_bits.div_ceil(8) as usize {
             let mut cut = BitReader::new(&full[..len], ByteOffset::new(0));
-            let parsed =
-                parse_frame_header_prefix(&mut cut, obu_type, Some(true)).and_then(|prefix| {
-                    let mut cut_core = init_core_from_prefix(&prefix, obu_type, true);
-                    parse_core_body(&mut cut, &mut cut_core, &view, None, &refs)?;
-                    Ok(cut_core.status)
-                });
-            let complete = FrameHeaderParseStatus::InterHeaderComplete;
-            assert!(parsed != Ok(complete), "{obu_type:?} cut at {len}");
+            let parsed = parse_frame_header_prefix(&mut cut, obu_type, Some(true)).and_then(|p| {
+                let mut cut_core = init_core_from_prefix(&p, obu_type, true);
+                parse_core_body(&mut cut, &mut cut_core, &view, None, Some(refs))?;
+                Ok(cut_core.status)
+            });
+            assert!(
+                parsed != Ok(FrameHeaderParseStatus::InterHeaderComplete),
+                "{obu_type:?} cut at {len}"
+            );
         }
     }
     let bad = |params: InterFrameParams| build_inter_frame_header(&view, &refs, &params).is_err();
@@ -2449,8 +2420,10 @@ fn inter_frame_mlayer_extension_and_dependency_gating() {
     slots.heights[4] = 64;
     slots.base_q[4] = 40;
     slots.counters[4] = 2;
-    let mlayers = [0u8, 0, 0, 0, 1, 0, 0, 0];
-    let refs = slots.view().with_mlayer_id_state(&mlayers);
+    let mut refs = slots.view();
+    if let Some(f) = refs.slots[4].facts_mut() {
+        f.mlayer_id = 1;
+    }
     let ml0 = build_inter_frame_header(
         &view,
         &refs,

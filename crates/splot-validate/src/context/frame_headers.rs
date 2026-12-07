@@ -156,17 +156,14 @@ impl ValidatorContext {
         let mut reader = BitReader::new(obu.payload, obu.payload_offset());
         let parsed_core = if let Some(active_sequence) = self.hls.sequence_header(xlayer, seq_id) {
             let mfh_record = self.hls.frame_mfh_record(xlayer, prefix.cur_mfh_id, seq_id);
-            let reference_buffer = self
-                .reference_state
-                .view_into(xlayer, &mut self.reference_scratch)
-                .unwrap_or_else(FrameReferenceStateView::unknown);
+            let reference_buffer = self.reference_state.known_for(xlayer);
             Some(parse_frame_core(
                 &mut reader,
                 obu.header,
                 first_picture_in_tu,
                 active_sequence,
                 mfh_record,
-                &reference_buffer,
+                reference_buffer,
             ))
         } else {
             None

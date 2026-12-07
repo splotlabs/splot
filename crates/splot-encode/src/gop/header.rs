@@ -290,7 +290,7 @@ impl GopFrame {
                     ExtendedLayerId::BASE,
                     None,
                 )?;
-                build_open_loop_key_frame_header(view, &refs.header_view(), &params)
+                build_open_loop_key_frame_header(view, refs.header_view(), &params)
                     .map_err(header_error)?
                     .core
             }
@@ -550,7 +550,7 @@ impl GopFrame {
             ..InterFrameParams::default()
         };
         let header =
-            build_tip_output_frame_header(view, &refs.header_view(), &params, ref_frame_idx)
+            build_tip_output_frame_header(view, refs.header_view(), &params, ref_frame_idx)
                 .map_err(header_error)?;
         if header.core.display_order_hint() != Some(self.order_hint) {
             return Err(Error::OrderHintMismatch {
@@ -649,7 +649,7 @@ fn inter_header(
     intra_only: bool,
 ) -> Result<EncodedFrameHeader> {
     if intra_only {
-        return build_intra_only_frame_header(view, &refs.header_view(), params)
+        return build_intra_only_frame_header(view, refs.header_view(), params)
             .map_err(header_error);
     }
     let mut header = choose_inter_header(view, refs, params).map_err(header_error)?;
@@ -674,11 +674,11 @@ fn choose_inter_header(
         },
         ..*params
     };
-    let header = build_inter_frame_header(view, &refs.header_view(), &explicit)?;
+    let header = build_inter_frame_header(view, refs.header_view(), &explicit)?;
     if !params.tx.choose_primary_ref_frame {
         return Ok(header);
     }
-    let chosen = build_inter_frame_header(view, &refs.header_view(), params)?;
+    let chosen = build_inter_frame_header(view, refs.header_view(), params)?;
     let coded = header
         .core
         .inter
@@ -699,8 +699,8 @@ fn ras_params(refs: &EncoderReferences, ref_slots: u32) -> Result<SwitchFramePar
     let slot = ref_slots.trailing_zeros() as usize;
     let id = refs
         .header_view()
-        .ref_long_term_id
-        .and_then(|ids| ids.get(slot).copied().flatten())
+        .valid_facts(slot)
+        .and_then(|f| f.long_term_id)
         .ok_or(Error::Unsupported {
             what: "a RAS frame whose key frame has no long-term id",
         })?;

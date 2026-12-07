@@ -69,7 +69,7 @@ pub(super) fn parse_frame_core(
     first_picture_in_tu: bool,
     active_sequence: &SequenceHeader,
     mfh_record: Option<&MultiFrameHeaderRecord>,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
 ) -> splot_core::Result<Option<FrameHeaderCore>> {
     let obu_type = header.obu_type;
     if obu_type.is_tile_group() {
@@ -86,7 +86,7 @@ pub(super) fn parse_frame_core(
         first_picture_in_tu,
         active_sequence: Some(active_sequence),
         mfh_record,
-        reference_state: *reference_state,
+        reference_state,
     };
     parse_frame_header_core(reader, &input).map(Some)
 }

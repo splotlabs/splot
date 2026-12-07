@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use crate::reference::buffer::RefSlots;
 use splot_core::symbol::{CdfUpdateMode, Symbol, SymbolDecoderConfig};
 use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 
 use super::*;
 use crate::bitstream::tile_payload::FrameCdfSubset;
+use crate::prediction::inter::block::temporal::temporal_motion_block;
 use crate::prediction::inter::compound::CompoundBlockSyntax;
 use crate::prediction::inter::find_mv_stack::find_mode_ctx;
 
@@ -159,8 +159,7 @@ fn compound_motion_contexts() -> (
 
 #[test]
 fn compound_ref_distance_signs_cover_every_valid_reference_count() {
-    let mut reference = InterReferenceState::<u8>::empty().unwrap();
-    reference.ref_order_hint = RefSlots::from_iter_checked([9, 11, 10, 10, 10, 10, 10]).unwrap();
+    let reference = order_hints(&[9, 11, 10, 10, 10, 10, 10]);
     let ref_frame_idx = [0, 1, 2, 3, 4, 5, 6];
     let expected = [true, false, true, true, true, true, true];
 
@@ -174,8 +173,17 @@ fn compound_ref_distance_signs_cover_every_valid_reference_count() {
 }
 
 fn order_hints(hints: &[u32]) -> InterReferenceState<u8> {
+    sized_order_hints(hints, 64, 64)
+}
+
+fn sized_order_hints(hints: &[u32], width: u32, height: u32) -> InterReferenceState<u8> {
     let mut reference = InterReferenceState::<u8>::empty().unwrap();
-    reference.ref_order_hint = RefSlots::from_iter_checked(hints.iter().copied()).unwrap();
+    reference.header_state = splot_core::headers::frame::ReferenceHeaderState::empty(hints.len());
+    for (i, &oh) in hints.iter().enumerate() {
+        reference.header_state.slots[i] = splot_core::headers::frame::RefSlotState::Valid(
+            splot_core::headers::frame::RefSlotFacts::minimal(width, height, oh),
+        );
+    }
     reference
 }
 
@@ -228,9 +236,7 @@ fn joint_context_keeps_reference_bounds_fail_closed() {
 
 #[test]
 fn backward_references_preserve_wide_order_hints() {
-    let mut reference = InterReferenceState::<u8>::empty().unwrap();
-    reference.ref_order_hint =
-        RefSlots::from_iter_checked([0x7fff_fffe, 0x8000_0002, u32::MAX]).unwrap();
+    let reference = order_hints(&[0x7fff_fffe, 0x8000_0002, u32::MAX]);
 
     let backward = facts(&reference, &[0, 1, 2], 0x8000_0000, 3).backward()[..4].to_vec();
     assert_eq!(backward, [false, true, false, false]);
@@ -238,9 +244,7 @@ fn backward_references_preserve_wide_order_hints() {
 
 #[test]
 fn compound_ref_distance_signs_preserve_wide_order_hints() {
-    let mut reference = InterReferenceState::<u8>::empty().unwrap();
-    reference.ref_order_hint =
-        RefSlots::from_iter_checked([0x7fff_fffe, 0x8000_0002, u32::MAX]).unwrap();
+    let reference = order_hints(&[0x7fff_fffe, 0x8000_0002, u32::MAX]);
 
     assert_eq!(
         facts(&reference, &[0, 1, 2], 0x8000_0000, 3)
@@ -316,11 +320,11 @@ fn compound_reference_tools_keep_missing_frame_size_typed() {
 
 #[test]
 fn compound_reference_order_hint_covers_every_valid_reference_index() {
-    let mut reference = InterReferenceState::<u8>::empty().unwrap();
-    reference.ref_order_hint = RefSlots::from_iter_checked([9, 11, 13, 15, 17, 19, 21]).unwrap();
+    let hints = [9, 11, 13, 15, 17, 19, 21];
+    let reference = order_hints(&hints);
     let ref_frame_idx = [0, 1, 2, 3, 4, 5, 6];
 
-    for (ref_frame, expected) in reference.ref_order_hint.iter().copied().enumerate() {
+    for (ref_frame, expected) in hints.into_iter().enumerate() {
         assert_eq!(
             facts(&reference, &ref_frame_idx, 0, 0)
                 .hint(ref_frame as i8)
@@ -332,8 +336,7 @@ fn compound_reference_order_hint_covers_every_valid_reference_index() {
 
 #[test]
 fn compound_reference_order_hint_keeps_reference_list_bounds_fail_closed() {
-    let mut reference = InterReferenceState::<u8>::empty().unwrap();
-    reference.ref_order_hint = RefSlots::from_iter_checked([9]).unwrap();
+    let reference = order_hints(&[9]);
     let error = facts(&reference, &[0], 0, 0).hint(1).unwrap_err();
 
     assert!(matches!(
@@ -378,8 +381,7 @@ fn skip_mode_reference_pair_rejects_out_of_range_state_as_malformed_syntax() {
 
 #[test]
 fn compound_reference_order_hint_keeps_negative_reference_index_fail_closed() {
-    let mut reference = InterReferenceState::<u8>::empty().unwrap();
-    reference.ref_order_hint = RefSlots::from_iter_checked([9]).unwrap();
+    let reference = order_hints(&[9]);
     let error = facts(&reference, &[0], 0, 0).hint(-1).unwrap_err();
 
     assert!(matches!(
@@ -395,8 +397,7 @@ fn compound_reference_order_hint_keeps_negative_reference_index_fail_closed() {
 
 #[test]
 fn compound_reference_order_hint_keeps_slot_conversion_and_bounds_fail_closed() {
-    let mut reference = InterReferenceState::<u8>::empty().unwrap();
-    reference.ref_order_hint = RefSlots::from_iter_checked([9]).unwrap();
+    let reference = order_hints(&[9]);
     let error = facts(&reference, &[u32::MAX], 0, 0).hint(0).unwrap_err();
     let expected_slot = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
 
@@ -445,8 +446,7 @@ fn compound_reference_facts_keep_negative_reference_index_fail_closed() {
 
 #[test]
 fn compound_reference_facts_keep_slot_conversion_and_bounds_fail_closed() {
-    let mut reference = InterReferenceState::<u8>::empty().unwrap();
-    reference.ref_order_hint.push(9);
+    let reference = order_hints(&[9]);
     let error = reference_size(&reference, &[u32::MAX], 0).unwrap_err();
     let expected_slot = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
 
@@ -462,7 +462,7 @@ fn compound_reference_facts_keep_slot_conversion_and_bounds_fail_closed() {
 }
 
 #[test]
-fn compound_reference_facts_keep_missing_order_hint_fail_closed() {
+fn compound_reference_facts_keep_missing_slot_fail_closed() {
     let reference = InterReferenceState::<u8>::empty().unwrap();
     let error = reference_size(&reference, &[0], 0).unwrap_err();
 
@@ -478,47 +478,8 @@ fn compound_reference_facts_keep_missing_order_hint_fail_closed() {
 }
 
 #[test]
-fn compound_reference_facts_keep_missing_width_fail_closed() {
-    let mut reference = InterReferenceState::<u8>::empty().unwrap();
-    reference.ref_order_hint.push(9);
-    let error = reference_size(&reference, &[0], 0).unwrap_err();
-
-    assert!(matches!(
-        error,
-        crate::error::DecodeError::ReferenceState {
-            source: crate::DecodeReferenceStateError::SlotOutOfRange {
-                slot: 0,
-                slot_count: 0,
-            }
-        }
-    ));
-}
-
-#[test]
-fn compound_reference_facts_keep_missing_height_fail_closed() {
-    let mut reference = InterReferenceState::<u8>::empty().unwrap();
-    reference.ref_order_hint.push(9);
-    reference.ref_frame_width.push(64);
-    let error = reference_size(&reference, &[0], 0).unwrap_err();
-
-    assert!(matches!(
-        error,
-        crate::error::DecodeError::ReferenceState {
-            source: crate::DecodeReferenceStateError::SlotOutOfRange {
-                slot: 0,
-                slot_count: 0,
-            }
-        }
-    ));
-}
-
-#[test]
 fn compound_reference_facts_map_the_full_order_hint_domain() {
-    let mut reference = InterReferenceState::<u8>::empty().unwrap();
-    reference.ref_order_hint =
-        RefSlots::from_iter_checked([u32::MAX, i32::MAX as u32 + 1]).unwrap();
-    reference.ref_frame_width = RefSlots::from_iter_checked([64, 64]).unwrap();
-    reference.ref_frame_height = RefSlots::from_iter_checked([64, 64]).unwrap();
+    let reference = sized_order_hints(&[u32::MAX, i32::MAX as u32 + 1], 64, 64);
 
     assert_eq!(
         reference_size(&reference, &[0, 1], 0).unwrap().0,
@@ -538,10 +499,7 @@ fn compound_sized_reference_facts_reject_restricted_references() {
     let (_, core, _) =
         crate::prediction::inter::tests::parse_inter_core_for_validation(fixture).unwrap();
     let frame_size = core.frame_size.unwrap();
-    let mut reference = InterReferenceState::<u8>::empty().unwrap();
-    reference.ref_order_hint = RefSlots::from_iter_checked([0, 0]).unwrap();
-    reference.ref_frame_width = RefSlots::from_iter_checked([frame_size.width; 2]).unwrap();
-    reference.ref_frame_height = RefSlots::from_iter_checked([frame_size.height; 2]).unwrap();
+    let mut reference = sized_order_hints(&[0, 0], frame_size.width, frame_size.height);
     let compound = crate::prediction::inter::compound::CompoundBlockSyntax {
         y_mode: CompoundMode::NearNear,
         use_optflow: false,
@@ -557,7 +515,10 @@ fn compound_sized_reference_facts_reject_restricted_references() {
             .unwrap()
             .is_some()
     );
-    reference.ref_order_hint[0] = u32::MAX;
+    reference.header_state.slots[0]
+        .facts_mut()
+        .unwrap()
+        .order_hint = u32::MAX;
     assert_eq!(
         FrameRefFacts::new(&core, &reference, &[0, 1], 2)
             .sized_pair(compound.ref_frame0, compound.ref_frame1)
@@ -568,9 +529,7 @@ fn compound_sized_reference_facts_reject_restricted_references() {
 
 #[test]
 fn compound_reference_order_hint_maps_the_full_relative_distance_domain() {
-    let mut reference = InterReferenceState::<u8>::empty().unwrap();
-    reference.ref_order_hint =
-        RefSlots::from_iter_checked([u32::MAX, i32::MAX as u32 + 1]).unwrap();
+    let reference = order_hints(&[u32::MAX, i32::MAX as u32 + 1]);
 
     assert_eq!(
         facts(&reference, &[0, 1], 0, 0).hint(0).unwrap(),
@@ -604,8 +563,7 @@ fn compound_current_order_hint_preserves_the_full_domain() {
 
 #[test]
 fn compound_furthest_future_ref_excludes_restricted_references() {
-    let mut reference = InterReferenceState::<u8>::empty().unwrap();
-    reference.ref_order_hint = RefSlots::from_iter_checked([u32::MAX, 15]).unwrap();
+    let reference = order_hints(&[u32::MAX, 15]);
 
     assert_eq!(
         facts(&reference, &[0, 1], 10, 2)
@@ -617,9 +575,7 @@ fn compound_furthest_future_ref_excludes_restricted_references() {
 
 #[test]
 fn compound_furthest_future_ref_ranks_by_raw_order_hint() {
-    let mut reference = InterReferenceState::<u8>::empty().unwrap();
-    reference.ref_order_hint =
-        RefSlots::from_iter_checked([i32::MAX as u32 + 128, i32::MAX as u32 + 129]).unwrap();
+    let reference = order_hints(&[i32::MAX as u32 + 128, i32::MAX as u32 + 129]);
 
     assert_eq!(
         facts(&reference, &[0, 1], i32::MAX as u32, 2)
@@ -1398,8 +1354,7 @@ fn wedge_dominant_lists_match_the_sample_count() {
 
 #[test]
 fn furthest_future_ref_ignores_entries_past_num_total_refs() {
-    let mut reference = InterReferenceState::<u8>::empty().unwrap();
-    reference.ref_order_hint = RefSlots::from_iter_checked([8, 15, 99]).unwrap();
+    let reference = order_hints(&[8, 15, 99]);
     assert_eq!(
         facts(&reference, &[0, 1, 2], 10, 2)
             .furthest_future_ref()

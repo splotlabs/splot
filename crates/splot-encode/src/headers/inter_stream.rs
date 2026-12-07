@@ -30,17 +30,15 @@ use splot_core::headers::frame::get_ref_frames::get_relative_dist;
 use splot_core::headers::frame::global_motion::{
     DEFAULT_WARP_PARAMS, REFS_PER_FRAME, base_prediction,
 };
-use splot_core::headers::frame::inter::{
-    derive_pre_size_implicit_refs, ref_dims, tip_weight_coded,
-};
+use splot_core::headers::frame::inter::{derive_pre_size_implicit_refs, tip_weight_coded};
 use splot_core::headers::frame::inter_shared_tail::lr_reference_filters;
 #[cfg(test)]
 use splot_core::headers::frame::parse_core_body;
 use splot_core::headers::frame::size::ceil_log2;
 use splot_core::headers::frame::{
-    CcsoPlaneParams, FrameHeaderCore, FrameHeaderParseStatus, FrameReferenceStateView, FrameSize,
-    FrameType, IntrabcParams, TipFrameMode, TxMode, init_core_from_prefix,
-    parse_core_body_in_layers, parse_frame_header_prefix,
+    CcsoPlaneParams, FrameHeaderCore, FrameHeaderParseStatus, FrameSize, FrameType, IntrabcParams,
+    ReferenceHeaderState, TipFrameMode, TxMode, init_core_from_prefix, parse_core_body_in_layers,
+    parse_frame_header_prefix,
 };
 use splot_core::headers::frame::{DELTAWARP, INTERINTRA};
 use splot_core::headers::frame::{InterpolationFilter, QuantizationParams, TipGlobalMv};
@@ -272,7 +270,7 @@ pub struct EncodedFrameHeader {
 /// its long-term reference).
 pub fn build_inter_frame_header(
     seq: &SequenceHeader,
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
     params: &InterFrameParams,
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
     if let Some(switch) = params.switch {
@@ -376,7 +374,7 @@ pub fn build_inter_frame_header(
 #[inline(never)]
 fn build_switch_frame_header(
     seq: &SequenceHeader,
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
     params: &InterFrameParams,
     switch: SwitchFrameParams,
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
@@ -394,12 +392,11 @@ fn build_switch_frame_header(
         if bits == 0 || id >= (1 << bits) - 1 {
             return Err(unsupported("ref_long_term_id"));
         }
-        let (valid, ids) = (refs.ref_valid.unwrap_or(&[]), refs.ref_long_term_id);
         ras_map = (0..u32::from(seq_inter(seq)?.num_ref_frames))
             .filter(|&slot| {
-                valid.get(slot as usize) == Some(&true)
-                    && ids.and_then(|ids| ids.get(slot as usize)) == Some(&Some(id))
-                    && ref_dims(refs, slot).is_some_and(|(w, h)| ref_scale_valid(frame_size, w, h))
+                refs.valid_facts(slot as usize).is_some_and(|f| {
+                    f.long_term_id == Some(id) && ref_scale_valid(frame_size, f.width, f.height)
+                })
             })
             .collect();
         ras_map.as_slice()
@@ -441,13 +438,13 @@ fn build_switch_frame_header(
 /// `num_total_refs` references.
 fn parse_inter_frame_header(
     seq: &SequenceHeader,
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
     params: &InterFrameParams,
     map: (Option<u32>, u32),
     ref_frame_idx: &[u32],
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
     let lr_count = if params.switch.is_some() { 0 } else { map.1 };
-    let (counts, entries) = lr_reference_filters(refs, ref_frame_idx, lr_count);
+    let (counts, entries) = lr_reference_filters(Some(refs), ref_frame_idx, lr_count);
     let lr_refs = LrReferenceFilters {
         num_ref_frames: lr_count,
         counts,
@@ -455,7 +452,7 @@ fn parse_inter_frame_header(
     };
     let weight_coded = tip_weight_coded(
         seq,
-        refs,
+        Some(refs),
         (ref_frame_idx, params.order_hint),
         false,
         u32::from(params.opfl_refine_type),
@@ -467,7 +464,7 @@ fn parse_inter_frame_header(
     let coded_map = if params.switch.is_some() {
         None
     } else if params.tx.choose_primary_ref_frame {
-        match splot_core::headers::frame::chosen_primary_is_none(refs, ref_frame_idx) {
+        match splot_core::headers::frame::chosen_primary_is_none(Some(refs), ref_frame_idx) {
             Some(false) => Some(false),
             None if params.tx.segmentation.is_some() => return Err(EncoderHeaderError::Incomplete),
             Some(true) | None => None,
@@ -495,7 +492,7 @@ fn parse_inter_frame_header(
 
 pub(super) fn parse_encoded_header_in_layers(
     seq: &SequenceHeader,
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
     layers: ObuLayerScope,
     multi_frame_header: bool,
     obu_type: ObuType,
@@ -514,7 +511,7 @@ pub(super) fn parse_encoded_header_in_layers(
         &mut core,
         seq,
         mfh.as_ref(),
-        refs,
+        Some(refs),
         layers.mlayer,
         layers.tlayer,
     )?;
@@ -534,7 +531,7 @@ pub(super) fn parse_encoded_header_in_layers(
 
 fn parse_encoded_header(
     seq: &SequenceHeader,
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
     params: &InterFrameParams,
     obu_type: ObuType,
     bytes: Vec<u8>,
@@ -572,19 +569,16 @@ pub(super) const fn ref_scale_valid(frame: FrameSize, ref_w: u32, ref_h: u32) ->
 fn write_frame_size_with_refs(
     w: &mut BitWriter,
     seq: &SequenceHeader,
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
     size_refs: &[u32],
     frame_size: FrameSize,
 ) -> Result<(), EncoderHeaderError> {
     let mut found = false;
     for &slot in size_refs {
-        let restricted = refs
-            .ref_order_hint
-            .and_then(|hints| hints.get(slot as usize))
-            .copied()
-            == Some(RESTRICTED_ORDER_HINT);
-        let matches =
-            !restricted && ref_dims(refs, slot) == Some((frame_size.width, frame_size.height));
+        let matches = refs.valid_facts(slot as usize).is_some_and(|f| {
+            f.order_hint != RESTRICTED_ORDER_HINT
+                && (f.width, f.height) == (frame_size.width, frame_size.height)
+        });
         w.write_flag(matches)?;
         if matches {
             found = true;
@@ -606,7 +600,7 @@ fn write_frame_size_with_refs(
 
 fn inter_frame_header_bits(
     seq: &SequenceHeader,
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
     params: &InterFrameParams,
     (primary_ref_frame, num_total_refs): (Option<u32>, u32),
     (lr_refs, gm): (LrReferenceFilters<'_>, &GmBase),
@@ -669,7 +663,7 @@ fn inter_frame_header_bits(
         } else {
             let pre_size = derive_pre_size_implicit_refs(
                 seq,
-                refs,
+                Some(refs),
                 params.order_hint,
                 params.mlayer,
                 params.tlayer,
@@ -835,13 +829,13 @@ fn inter_frame_header_bits(
 /// `their_ref` that § 6.17.9.1 allows. Ties keep the earlier base.
 fn cheapest_gm_base(
     seq: &SequenceHeader,
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
     params: &InterFrameParams,
     num_total_refs: u32,
     ref_frame_idx: &[u32],
 ) -> Result<GmBase, EncoderHeaderError> {
     let slots = &ref_frame_idx[..ref_frame_idx.len().min(num_total_refs as usize)];
-    let hint = |slot: u32| refs.ref_order_hint?.get(slot as usize).copied();
+    let hint = |slot: u32| Some(refs.slot_facts_or_default(slot as usize)?.order_hint);
     let predict =
         |base: ([i32; 6], i32)| -> splot_core::tile::InlineVec<Option<[i32; 6]>, REFS_PER_FRAME> {
             let mut out = splot_core::tile::InlineVec::empty(None);
@@ -862,14 +856,16 @@ fn cheapest_gm_base(
     }
     let mut bases = vec![default];
     for (our_ref, &slot) in (0u32..).zip(slots) {
-        let Some(our_hint) = hint(slot).and_then(|h| i32::try_from(h).ok()) else {
+        let Some(facts) = refs.slot_facts_or_default(slot as usize) else {
             continue;
         };
-        let index = slot as usize;
-        let saved = refs.ref_num_total_refs.and_then(|counts| counts.get(index));
-        let Some(&count @ 0..=7) = saved else {
+        let Ok(our_hint) = i32::try_from(facts.order_hint) else {
             continue;
         };
+        let count = facts.num_total_refs;
+        if count > 7 {
+            continue;
+        }
         if count == 0 {
             bases.push(GmBase {
                 our_ref,
@@ -878,23 +874,17 @@ fn cheapest_gm_base(
             });
             continue;
         }
-        let saved_hints = refs
-            .saved_global_motion_order_hints
-            .and_then(|h| h.get(index));
-        let saved_params = refs.saved_global_motion_params.and_then(|p| p.get(index));
-        let (Some(saved_hints), Some(saved_params)) = (saved_hints, saved_params) else {
-            continue;
-        };
+        let (saved_order_hints, saved_gm_params) = refs.saved_gm_for(slot as usize);
         for their_ref in 0..count {
             let their = their_ref as usize;
-            let Ok(saved_hint) = i32::try_from(saved_hints[their]) else {
+            let Ok(saved_hint) = i32::try_from(saved_order_hints[their]) else {
                 continue;
             };
             bases.push(GmBase {
                 our_ref,
                 their_ref: Some((their_ref, count)),
                 predictions: predict((
-                    saved_params[their],
+                    saved_gm_params[their],
                     get_relative_dist(our_hint, saved_hint),
                 )),
             });
@@ -978,7 +968,7 @@ fn write_global_motion(
 /// that do not parse to a complete intra header with `refs`.
 pub fn build_intra_only_frame_header(
     seq: &SequenceHeader,
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
     params: &InterFrameParams,
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
     if seq.general.single_picture_header_flag {
@@ -1023,7 +1013,7 @@ pub fn build_intra_only_frame_header(
 /// header with `refs`.
 pub fn build_open_loop_key_frame_header(
     seq: &SequenceHeader,
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
     params: &InterFrameParams,
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
     if seq.general.single_picture_header_flag {
@@ -1076,7 +1066,7 @@ pub fn build_open_loop_key_frame_header(
 /// frame of `obu_type` that must be `frame_type`.
 fn intra_header_from_head(
     seq: &SequenceHeader,
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
     params: &InterFrameParams,
     mut w: BitWriter,
     (obu_type, frame_type): (ObuType, FrameType),
@@ -1293,7 +1283,7 @@ fn write_group_tiles(
 /// do not parse to a complete TIP output header with `refs`.
 pub fn build_tip_output_frame_header(
     seq: &SequenceHeader,
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
     params: &InterFrameParams,
     ref_frame_idx: &[u32],
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
@@ -1347,7 +1337,7 @@ pub fn build_tip_output_frame_header(
     if override_size {
         let pre_size = derive_pre_size_implicit_refs(
             seq,
-            refs,
+            Some(refs),
             params.order_hint,
             params.mlayer,
             params.tlayer,
@@ -1362,7 +1352,8 @@ pub fn build_tip_output_frame_header(
     if inter.enable_tip_hole_fill {
         w.write_flag(params.tip_hole_fill)?; // allow_tip_hole_fill
     }
-    let weight_coded = tip_weight_coded(seq, refs, (ref_frame_idx, params.order_hint), true, 0);
+    let weight_coded =
+        tip_weight_coded(seq, Some(refs), (ref_frame_idx, params.order_hint), true, 0);
     write_tip_weight(&mut w, weight, weight_coded.unwrap_or(true))?;
     w.write_flag(mv == TipGlobalMv::default())?; // tip_mv_zero
     if mv != TipGlobalMv::default() {

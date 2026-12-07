@@ -33,8 +33,8 @@ pub use film_grain::{
     parse_film_grain_observed,
 };
 pub use frame::{
-    FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameHeaderPrefix,
-    FrameReferenceStateView, FrameSize, FrameType, parse_frame_header_core,
+    FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameHeaderPrefix, FrameSize,
+    FrameType, RefSlotFacts, RefSlotState, ReferenceHeaderState, parse_frame_header_core,
     parse_frame_header_core_observed, parse_frame_header_prefix,
     parse_frame_header_prefix_observed,
 };

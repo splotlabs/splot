@@ -1156,7 +1156,7 @@ fn mux_timing_and_truncated_frame_checks() {
             first_picture_in_tu: true,
             active_sequence: Some(&seq_fg),
             mfh_record: None,
-            reference_state: FrameReferenceStateView::unknown(),
+            reference_state: None,
         },
     )
     .unwrap();
@@ -1192,7 +1192,7 @@ fn mux_timing_and_truncated_frame_checks() {
             first_picture_in_tu: true,
             active_sequence: Some(&seq_no_fg),
             mfh_record: None,
-            reference_state: FrameReferenceStateView::unknown(),
+            reference_state: None,
         },
     )
     .unwrap();

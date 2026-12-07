@@ -650,18 +650,12 @@ fn parse_core_body_for_test(
     mfh: Option<&MultiFrameHeaderRecord>,
 ) -> crate::error::Result<FrameHeaderCore> {
     use crate::headers::frame::{
-        FrameReferenceStateView, init_core_from_prefix, parse_core_body, parse_frame_header_prefix,
+        init_core_from_prefix, parse_core_body, parse_frame_header_prefix,
     };
     let mut reader = crate::bitio::BitReader::new(data, crate::span::ByteOffset::new(0));
     let prefix = parse_frame_header_prefix(&mut reader, obu_type, Some(first_pic))?;
     let mut core = init_core_from_prefix(&prefix, obu_type, first_pic);
-    parse_core_body(
-        &mut reader,
-        &mut core,
-        seq,
-        mfh,
-        &FrameReferenceStateView::unknown(),
-    )?;
+    parse_core_body(&mut reader, &mut core, seq, mfh, None)?;
     core.consumed_bits = reader.consumed_bits();
     Ok(core)
 }

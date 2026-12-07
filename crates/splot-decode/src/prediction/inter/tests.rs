@@ -1847,50 +1847,36 @@ fn assert_rounded_average(ref0: &[u8], ref1: &[u8], compound: &[u8]) {
     }
 }
 
+fn cdf_ref_state(slots: &[(bool, u32, u32)]) -> splot_core::headers::frame::ReferenceHeaderState {
+    let mut state = splot_core::headers::frame::ReferenceHeaderState::empty(slots.len());
+    for (i, &(is_inter, base_q, oh)) in slots.iter().enumerate() {
+        let mut facts = splot_core::headers::frame::RefSlotFacts::minimal(64, 64, oh);
+        facts.base_q_idx = base_q;
+        facts.frame_type = if is_inter {
+            splot_core::headers::frame::FrameType::Inter
+        } else {
+            splot_core::headers::frame::FrameType::Key
+        };
+        state.slots[i] = splot_core::headers::frame::RefSlotState::Valid(facts);
+        state.counters[i] = i as u32;
+    }
+    state
+}
+
 #[test]
 fn choose_primary_ref_frame_skips_non_inter_slots() {
     use super::cross_frame::choose_primary_secondary_ref_frame as choose;
     const PRIMARY_REF_NONE: u8 = 7;
     let ref_frame_idx = [0u32];
-    let is_inter = [false, false];
-    let base_q = [70u32, 0];
-    let oh = [0u32, 0];
-    let w = [64u32, 0];
-    let h = [64u32, 0];
+    let key_state = cdf_ref_state(&[(false, 70, 0), (false, 0, 0)]);
     assert_eq!(
-        choose(
-            Some(false),
-            Some(8),
-            &ref_frame_idx,
-            &is_inter,
-            &[0, 1],
-            &base_q,
-            &oh,
-            &w,
-            &h,
-            70,
-            1
-        )
-        .0,
+        choose(Some(false), Some(8), &ref_frame_idx, &key_state, 70, 1).0,
         PRIMARY_REF_NONE,
         "a KEY-only reference history resolves CHOOSE to PRIMARY_REF_NONE"
     );
-    let is_inter = [true, false];
+    let inter_state = cdf_ref_state(&[(true, 70, 0), (false, 0, 0)]);
     assert_eq!(
-        choose(
-            Some(false),
-            Some(8),
-            &ref_frame_idx,
-            &is_inter,
-            &[0, 1],
-            &base_q,
-            &oh,
-            &w,
-            &h,
-            70,
-            1
-        )
-        .0,
+        choose(Some(false), Some(8), &ref_frame_idx, &inter_state, 70, 1).0,
         0,
         "an INTER reference resolves CHOOSE to its ref_frame_idx index"
     );
@@ -1899,25 +1885,8 @@ fn choose_primary_ref_frame_skips_non_inter_slots() {
 #[test]
 fn choose_primary_ref_frame_ranks_two_inter_slots_by_qp_diff() {
     use super::cross_frame::choose_primary_secondary_ref_frame as choose;
-    let ref_frame_idx = [0u32, 1];
-    let is_inter = [true, true];
-    let base_q = [70u32, 109];
-    let oh = [1u32, 2];
-    let w = [64u32, 64];
-    let h = [64u32, 64];
-    let (primary, secondary) = choose(
-        Some(false),
-        Some(8),
-        &ref_frame_idx,
-        &is_inter,
-        &[0, 1],
-        &base_q,
-        &oh,
-        &w,
-        &h,
-        100,
-        3,
-    );
+    let state = cdf_ref_state(&[(true, 70, 1), (true, 109, 2)]);
+    let (primary, secondary) = choose(Some(false), Some(8), &[0u32, 1], &state, 100, 3);
     assert_eq!(
         primary, 1,
         "the smaller |RefBaseQIdx - base_q_idx| (slot 1) is the derived primary"
@@ -1932,27 +1901,18 @@ fn choose_primary_ref_frame_ranks_two_inter_slots_by_qp_diff() {
 fn resolve_cdf_load_models_choose_resolution_and_load_decision() {
     use super::cross_frame::{ResolvedCdfLoad, resolve_cdf_load as resolve};
     let ref_frame_idx = [0u32, 1];
-    let is_inter = [false, true]; // slot 0 key, slot 1 inter
-    let base_q = [70u32, 109];
-    let oh = [0u32, 1];
-    let w = [64u32, 64];
-    let h = [64u32, 64];
+    let state = cdf_ref_state(&[(false, 70, 0), (true, 109, 1)]);
 
     let load = resolve(
         Some(false),
-        Some(8),     // PRIMARY_REF_CHOOSE
-        Some(false), // cross-frame init enabled
+        Some(8),
+        Some(false),
         &ref_frame_idx,
-        &is_inter,
-        &[0, 1],
-        &base_q,
-        &oh,
-        &w,
-        &h,
-        130,   // current base_q_idx
-        2,     // current order hint
-        false, // enable_avg_cdf
-        1,     // avg_cdf_type
+        &state,
+        130,
+        2,
+        false,
+        1,
     );
     assert!(
         matches!(
@@ -1965,22 +1925,17 @@ fn resolve_cdf_load_models_choose_resolution_and_load_decision() {
         "CHOOSE resolves to the inter slot 1 -> load_cdfs(ref_frame_idx[1] == slot 1), no blend"
     );
 
-    let key_only_is_inter = [false, false];
+    let key_only = cdf_ref_state(&[(false, 70, 0), (false, 109, 1)]);
     let load = resolve(
         Some(false),
         Some(8),
         Some(false),
         &[0u32],
-        &key_only_is_inter,
-        &[0, 1],
-        &base_q,
-        &oh,
-        &w,
-        &h,
+        &key_only,
         130,
         2,
-        false, // enable_avg_cdf
-        1,     // avg_cdf_type
+        false,
+        1,
     );
     assert!(
         matches!(load, ResolvedCdfLoad::Default),
@@ -1990,18 +1945,13 @@ fn resolve_cdf_load_models_choose_resolution_and_load_decision() {
     let load = resolve(
         Some(false),
         Some(8),
-        Some(true), // disable_cross_frame_cdf_init == 1
+        Some(true),
         &ref_frame_idx,
-        &is_inter,
-        &[0, 1],
-        &base_q,
-        &oh,
-        &w,
-        &h,
+        &state,
         130,
         2,
-        false, // enable_avg_cdf
-        1,     // avg_cdf_type
+        false,
+        1,
     );
     assert!(
         matches!(load, ResolvedCdfLoad::Default),
@@ -2010,19 +1960,14 @@ fn resolve_cdf_load_models_choose_resolution_and_load_decision() {
 
     let load = resolve(
         Some(true),
-        Some(1), // primary_ref_frame == 1 (ref_frame_idx[1] == slot 1)
+        Some(1),
         Some(false),
         &ref_frame_idx,
-        &is_inter,
-        &[0, 1],
-        &base_q,
-        &oh,
-        &w,
-        &h,
+        &state,
         130,
         2,
-        false, // enable_avg_cdf
-        1,     // avg_cdf_type
+        false,
+        1,
     );
     assert!(
         matches!(load, ResolvedCdfLoad::LoadSlot { primary: 1, .. }),
@@ -2034,16 +1979,11 @@ fn resolve_cdf_load_models_choose_resolution_and_load_decision() {
         Some(7),
         Some(false),
         &ref_frame_idx,
-        &is_inter,
-        &[0, 1],
-        &base_q,
-        &oh,
-        &w,
-        &h,
+        &state,
         130,
         2,
-        false, // enable_avg_cdf
-        1,     // avg_cdf_type
+        false,
+        1,
     );
     assert!(
         matches!(load, ResolvedCdfLoad::Default),
@@ -2054,27 +1994,17 @@ fn resolve_cdf_load_models_choose_resolution_and_load_decision() {
 #[test]
 fn resolve_cdf_load_signal_primary_overrides_ranking_even_with_no_inter_candidate() {
     use super::cross_frame::{ResolvedCdfLoad, resolve_cdf_load as resolve};
-    let ref_frame_idx = [0u32];
-    let is_inter = [false]; // KEY-only history: no inter ranking candidate
-    let base_q = [70u32];
-    let oh = [0u32];
-    let w = [64u32];
-    let h = [64u32];
+    let state = cdf_ref_state(&[(false, 70, 0)]);
     let load = resolve(
-        Some(true), // signal_primary_ref_frame == 1
-        Some(0),    // signalled primary_ref_frame 0 (the KEY slot)
+        Some(true),
+        Some(0),
         Some(false),
-        &ref_frame_idx,
-        &is_inter,
-        &[0],
-        &base_q,
-        &oh,
-        &w,
-        &h,
+        &[0u32],
+        &state,
         130,
         2,
-        false, // enable_avg_cdf
-        1,     // avg_cdf_type
+        false,
+        1,
     );
     assert!(
         matches!(load, ResolvedCdfLoad::LoadSlot { primary: 0, .. }),
@@ -2085,25 +2015,17 @@ fn resolve_cdf_load_signal_primary_overrides_ranking_even_with_no_inter_candidat
 #[test]
 fn resolve_cdf_load_reports_blend_slot_only_when_a_secondary_exists() {
     use super::cross_frame::{ResolvedCdfLoad, resolve_cdf_load as resolve};
-    let base_q = [70u32, 109];
-    let oh = [0u32, 1];
-    let w = [64u32, 64];
-    let h = [64u32, 64];
+    let two_inter = cdf_ref_state(&[(true, 70, 0), (true, 109, 1)]);
     let load = resolve(
         Some(false),
         Some(8),
         Some(false),
         &[0u32, 1],
-        &[true, true],
-        &[0, 1],
-        &base_q,
-        &oh,
-        &w,
-        &h,
+        &two_inter,
         70,
         2,
-        true, // enable_avg_cdf
-        0,    // avg_cdf_type
+        true,
+        0,
     );
     assert!(
         matches!(
@@ -2115,17 +2037,13 @@ fn resolve_cdf_load_reports_blend_slot_only_when_a_secondary_exists() {
         ),
         "two inter candidates -> primary slot 0, blend slot 1 (the derivedSecondary)"
     );
+    let one_inter = cdf_ref_state(&[(false, 70, 0), (true, 109, 1)]);
     let load = resolve(
         Some(false),
         Some(8),
         Some(false),
         &[0u32, 1],
-        &[false, true],
-        &[0, 1],
-        &base_q,
-        &oh,
-        &w,
-        &h,
+        &one_inter,
         70,
         2,
         true,
@@ -2141,17 +2059,13 @@ fn resolve_cdf_load_reports_blend_slot_only_when_a_secondary_exists() {
         ),
         "one inter candidate -> blendFrame NONE -> no blend"
     );
+    let single_inter = cdf_ref_state(&[(true, 70, 0)]);
     let load = resolve(
         Some(true),
         Some(0),
         Some(false),
         &[0u32],
-        &[true],
-        &[0],
-        &[70u32],
-        &[0u32],
-        &[64u32],
-        &[64u32],
+        &single_inter,
         70,
         2,
         true,
@@ -2177,17 +2091,13 @@ fn resolve_cdf_load_rejects_out_of_range_signalled_primary() {
         (Some(true), true),
         (Some(false), false),
     ] {
+        let state = cdf_ref_state(&[(reference_is_inter, 70, 0)]);
         let load = resolve(
             Some(true),
             Some(6),
             disable_cross_frame_cdf_init,
-            &[0u32], // one reference: index 6 is out of bounds
-            &[reference_is_inter],
-            &[0],
-            &[70u32],
             &[0u32],
-            &[64u32],
-            &[64u32],
+            &state,
             70,
             2,
             false,
@@ -2354,14 +2264,24 @@ fn tip_output_quantization_uses_nearest_valid_reference_slots() {
             .ref_frame_idx = [0, 1, 2, 3].into_iter().collect();
 
         let mut reference = super::InterReferenceState::<u8>::empty().unwrap();
-        reference.ref_valid = RefSlots::from_iter_checked([true; 4]).expect("reference slots fit");
-        reference.ref_order_hint =
-            RefSlots::from_iter_checked([6, 9, 12, 15]).expect("reference slots fit");
-        reference.ref_base_q_idx =
-            RefSlots::from_iter_checked([50, 101, 104, 200]).expect("reference slots fit");
-        reference.ref_chroma_ac_deltas =
-            RefSlots::from_iter_checked([[20, 20], [-3, -5], [4, -2], [40, 40]])
-                .expect("reference slots fit");
+        reference.header_state = splot_core::headers::frame::ReferenceHeaderState::empty(4);
+        for (i, (oh, q, deltas)) in [
+            (6, 50, [20, 20]),
+            (9, 101, [-3, -5]),
+            (12, 104, [4, -2]),
+            (15, 200, [40, 40]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut facts = splot_core::headers::frame::RefSlotFacts::minimal(64, 64, oh);
+            facts.frame_type = splot_core::headers::frame::FrameType::Inter;
+            facts.base_q_idx = q;
+            facts.delta_q_u_ac = deltas[0];
+            facts.delta_q_v_ac = deltas[1];
+            reference.header_state.slots[i] =
+                splot_core::headers::frame::RefSlotState::Valid(facts);
+        }
 
         super::infer_tip_output_quantization(&mut core, &sequence, &reference, offset, None)
             .unwrap();

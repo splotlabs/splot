@@ -3,7 +3,148 @@
 
 //! Reference-frame state integration and deferred frame updates.
 
+use splot_core::headers::frame::{SavedGlobalMotionOrderHints, SavedGlobalMotionParams};
+use splot_core::headers::sequence::MAX_REF_FRAMES;
+
 use super::*;
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct ReferenceStateTracker {
+    layers: [Option<Box<ReferenceHeaderState>>; 32],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FrameRefUpdate {
+    ClkReset {
+        num_ref_frames: usize,
+        refresh_frame_flags: u32,
+        facts: RefSlotFacts,
+        saved_gm: (SavedGlobalMotionOrderHints, SavedGlobalMotionParams),
+    },
+    Refresh {
+        refresh_frame_flags: u32,
+        is_key_or_switch: bool,
+        facts: RefSlotFacts,
+        saved_gm: (SavedGlobalMotionOrderHints, SavedGlobalMotionParams),
+    },
+    SefNoUpdate,
+    PoisonAll,
+}
+
+impl ReferenceStateTracker {
+    pub(super) fn apply(&mut self, xlayer: ExtendedLayerId, update: &FrameRefUpdate) {
+        let layer = self.layers[usize::from(xlayer.get())].get_or_insert_default();
+        match *update {
+            FrameRefUpdate::ClkReset {
+                num_ref_frames,
+                refresh_frame_flags,
+                facts,
+                saved_gm,
+            } => {
+                layer.clk_reset(num_ref_frames);
+                layer.apply_refresh(refresh_frame_flags, true, facts);
+                layer.set_saved_gm(refresh_frame_flags, true, saved_gm.0, saved_gm.1);
+            }
+            FrameRefUpdate::Refresh {
+                refresh_frame_flags,
+                is_key_or_switch,
+                facts,
+                saved_gm,
+            } => {
+                layer.apply_refresh(refresh_frame_flags, is_key_or_switch, facts);
+                layer.set_saved_gm(
+                    refresh_frame_flags,
+                    is_key_or_switch,
+                    saved_gm.0,
+                    saved_gm.1,
+                );
+            }
+            FrameRefUpdate::SefNoUpdate => {}
+            FrameRefUpdate::PoisonAll => layer.poison_all(),
+        }
+    }
+
+    pub(super) fn prepare_for_frame(
+        &mut self,
+        xlayer: ExtendedLayerId,
+        obu_type: ObuType,
+        first_picture_in_tu: bool,
+    ) {
+        if let Some(layer) = self.layers[usize::from(xlayer.get())].as_deref_mut() {
+            layer.prepare_for_frame(obu_type, first_picture_in_tu);
+        }
+    }
+
+    pub(super) fn note_frame(
+        &mut self,
+        xlayer: ExtendedLayerId,
+        mlayer: EmbeddedLayerId,
+        obu_type: ObuType,
+        first_picture_in_tu: bool,
+        refresh_frame_flags: u32,
+    ) {
+        if let Some(layer) = self.layers[usize::from(xlayer.get())].as_deref_mut() {
+            layer.note_open_loop_frame(mlayer, obu_type, first_picture_in_tu, refresh_frame_flags);
+        }
+    }
+
+    pub(super) fn slot(&self, xlayer: ExtendedLayerId, idx: usize) -> RefSlotState {
+        self.layers[usize::from(xlayer.get())]
+            .as_deref()
+            .map_or(RefSlotState::Unknown, |layer| layer.slot(idx))
+    }
+
+    pub(super) fn layer_slots(&self, xlayer: ExtendedLayerId) -> &[RefSlotState] {
+        self.layers[usize::from(xlayer.get())]
+            .as_deref()
+            .map_or(&[], |layer| layer.slots.as_slice())
+    }
+
+    #[expect(clippy::option_option)]
+    pub(super) fn slot_long_term_id(
+        &self,
+        xlayer: ExtendedLayerId,
+        idx: usize,
+    ) -> Option<Option<u32>> {
+        self.layers[usize::from(xlayer.get())]
+            .as_deref()
+            .and_then(|layer| layer.slot_long_term_id(idx))
+    }
+
+    pub(super) fn known_for(&self, xlayer: ExtendedLayerId) -> Option<&ReferenceHeaderState> {
+        self.layers[usize::from(xlayer.get())]
+            .as_deref()
+            .filter(|layer| !layer.has_unknown_active_slots())
+    }
+}
+
+fn slot_facts(
+    order_hints: (Option<u32>, Option<u32>),
+    dimensions: (Option<u32>, Option<u32>),
+    base_q_idx: Option<u32>,
+    quantizer_deltas: (Option<i32>, Option<i32>),
+    output_flags: (Option<bool>, Option<bool>),
+    frame_type: Option<FrameType>,
+    long_term_id: Option<i32>,
+) -> Option<RefSlotFacts> {
+    Some(RefSlotFacts {
+        order_hint: order_hints.0?,
+        order_hint_lsb: order_hints.1?,
+        width: dimensions.0?,
+        height: dimensions.1?,
+        base_q_idx: base_q_idx?,
+        delta_q_u_ac: quantizer_deltas.0?,
+        delta_q_v_ac: quantizer_deltas.1?,
+        implicit_output_frame: output_flags.0?,
+        immediate_output_frame: output_flags.1?,
+        frame_type: frame_type?,
+        long_term_id: long_term_id.and_then(|id| u32::try_from(id).ok()),
+        lr_frame_filter_class_counts: [0; 3],
+        mlayer_id: 0,
+        tlayer_id: 0,
+        num_total_refs: IDENTITY_GLOBAL_MOTION.0,
+    })
+}
 
 impl ValidatorContext {
     /// Maintains the § 7.23 reference-frame buffer state for a frame-bearing `obu`.
@@ -166,7 +307,9 @@ impl ValidatorContext {
         ) else {
             return FrameRefUpdate::PoisonAll;
         };
-        facts.global_motion = core.saved_global_motion_state();
+        let (num_total_refs, saved_order_hints, saved_gm_params) = core.saved_global_motion_state();
+        facts.num_total_refs = num_total_refs;
+        let saved_gm = (saved_order_hints, saved_gm_params);
         facts.mlayer_id = obu.header.embedded_layer_id.get();
         facts.tlayer_id = obu.header.temporal_layer_id.get();
 
@@ -187,11 +330,12 @@ impl ValidatorContext {
                     .sequence_header(obu.header.extended_layer_id, seq_id)
             })
             .and_then(|seq| seq.inter.as_ref())
-            .map_or(NUM_REF_FRAMES, |inter| usize::from(inter.num_ref_frames));
+            .map_or(MAX_REF_FRAMES, |inter| usize::from(inter.num_ref_frames));
             return FrameRefUpdate::ClkReset {
                 num_ref_frames,
                 refresh_frame_flags,
                 facts,
+                saved_gm,
             };
         }
 
@@ -199,6 +343,7 @@ impl ValidatorContext {
             refresh_frame_flags,
             is_key_or_switch: is_key_or_switch(frame_type),
             facts,
+            saved_gm,
         }
     }
 
@@ -228,7 +373,7 @@ impl ValidatorContext {
             && self
                 .reference_state
                 .slot(obu.header.extended_layer_id, idx as usize)
-                == SlotState::ProvenInvalid
+                == RefSlotState::Invalid
         {
             report.push(frame_header_error(
                 "frame-header/show-existing-frame-invalid-slot",
@@ -247,7 +392,7 @@ impl ValidatorContext {
                 if self
                     .reference_state
                     .slot(obu.header.extended_layer_id, idx as usize)
-                    == SlotState::ProvenInvalid
+                    == RefSlotState::Invalid
                 {
                     report.push(frame_header_error(
                         "frame-header/ref-frame-idx-invalid-slot",
@@ -268,7 +413,7 @@ impl ValidatorContext {
             && let Some(size) = core.frame_size
         {
             for &idx in &inter.ref_frame_idx {
-                let SlotState::Valid(facts) = self
+                let RefSlotState::Valid(facts) = self
                     .reference_state
                     .slot(obu.header.extended_layer_id, idx as usize)
                 else {
@@ -327,7 +472,7 @@ impl ValidatorContext {
             && let Some(size) = core.frame_size
             && let Some(bru_ref) = inter.bru_ref
             && let Some(&idx) = inter.ref_frame_idx.get(bru_ref as usize)
-            && let SlotState::Valid(facts) = self
+            && let RefSlotState::Valid(facts) = self
                 .reference_state
                 .slot(obu.header.extended_layer_id, idx as usize)
             && (facts.width != size.width || facts.height != size.height)
@@ -444,16 +589,13 @@ fn tip_reference_pair<'a>(
     inter: &InterControl,
     xlayer: ExtendedLayerId,
     reference_state: &'a ReferenceStateTracker,
-) -> Option<[(u32, &'a SlotFacts); 2]> {
+) -> Option<[(u32, &'a RefSlotFacts); 2]> {
     use splot_core::headers::frame::{REFS_PER_FRAME, ReferenceOrder, ReferenceOrderEntry};
     use splot_core::tile::InlineVec;
 
     let current = i32::try_from(core.order_hint?).ok()?;
     let slots = reference_state.layer_slots(xlayer);
-    let facts = |index: usize| match slots.get(index)? {
-        SlotState::Valid(facts) => Some(facts),
-        SlotState::Unknown | SlotState::ProvenInvalid => None,
-    };
+    let facts = |index: usize| slots.get(index).and_then(RefSlotState::facts);
     let mut refs = InlineVec::<ReferenceOrderEntry, REFS_PER_FRAME>::default();
     for &slot in &inter.ref_frame_idx {
         let index = slot as usize;

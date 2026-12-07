@@ -112,9 +112,9 @@ impl EncoderReferences {
             .map_err(|_| EncoderSyntaxError::Unsupported("bridge_frame_ref_idx"))?;
         let reference_order_hint = self
             .state
-            .ref_order_hint
-            .get(ref_slot_index)
-            .copied()
+            .header_state
+            .slot_facts_or_default(ref_slot_index)
+            .map(|f| f.order_hint)
             .ok_or(EncoderSyntaxError::Unsupported("bridge ref order hint"))?;
         let current_order_hint = core
             .display_order_hint()
@@ -306,7 +306,7 @@ mod tests {
 
             let b1 = build_bridge_frame_header(
                 &view,
-                &refs.header_view(),
+                refs.header_view(),
                 &BridgeFrameParams::in_place(0, FrameSize::new(160, 100)),
             )
             .unwrap();
@@ -315,12 +315,12 @@ mod tests {
                 .update_bridge(&b1.core, (EmbeddedLayerId::BASE, TemporalLayerId::BASE))
                 .unwrap();
             assert_eq!(committed1.get(), &preview1);
-            assert_eq!(refs.header_view().ref_frame_width.unwrap()[0], 160);
-            assert_eq!(refs.header_view().ref_frame_height.unwrap()[0], 100);
+            assert_eq!(refs.header_view().valid_facts(0).unwrap().width, 160);
+            assert_eq!(refs.header_view().valid_facts(0).unwrap().height, 100);
 
             let mut b2_params = BridgeFrameParams::in_place(0, FrameSize::new(120, 80));
             b2_params.overwrite_refresh_flags = Some(1 << 2);
-            let b2 = build_bridge_frame_header(&view, &refs.header_view(), &b2_params).unwrap();
+            let b2 = build_bridge_frame_header(&view, refs.header_view(), &b2_params).unwrap();
             let committed2 = refs
                 .update_bridge(&b2.core, (EmbeddedLayerId::BASE, TemporalLayerId::BASE))
                 .unwrap();
@@ -328,10 +328,10 @@ mod tests {
                 committed2.get().coded_luma_size(),
                 PlaneSize::new(120, 80).unwrap()
             );
-            assert_eq!(refs.header_view().ref_frame_width.unwrap()[0], 160);
-            assert_eq!(refs.header_view().ref_frame_width.unwrap()[2], 120);
-            assert_eq!(refs.header_view().ref_frame_height.unwrap()[2], 80);
-            assert_eq!(refs.header_view().ref_base_q_idx.unwrap()[2], 96);
+            assert_eq!(refs.header_view().valid_facts(0).unwrap().width, 160);
+            assert_eq!(refs.header_view().valid_facts(2).unwrap().width, 120);
+            assert_eq!(refs.header_view().valid_facts(2).unwrap().height, 80);
+            assert_eq!(refs.header_view().valid_facts(2).unwrap().base_q_idx, 96);
 
             assert!(refs.bridge_frame(&key_core).is_err());
         }

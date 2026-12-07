@@ -8,7 +8,7 @@
 
 use splot_core::annexb::parse_annex_b_obus;
 use splot_core::bitio::BitReader;
-use splot_core::headers::frame::{FrameHeaderParseInput, FrameReferenceStateView};
+use splot_core::headers::frame::FrameHeaderParseInput;
 use splot_core::headers::tile_group::{TileGroupLayout, parse_tile_group_structure_observed};
 use splot_core::headers::{
     parse_atlas_segment_observed, parse_buffer_removal_timing_observed,
@@ -268,7 +268,7 @@ fn sequence_and_frame_headers_observe_full_syntax_and_inferred_fields() {
         first_picture_in_tu: true,
         active_sequence: Some(&parsed_seq),
         mfh_record: None,
-        reference_state: FrameReferenceStateView::unknown(),
+        reference_state: None,
     };
     let core = parse_frame_header_core_observed(&mut fh_reader, &input, &mut fh_rec)
         .expect("parse frame header core");

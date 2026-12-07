@@ -132,15 +132,25 @@ fn frame_segment_id_map_maps_construction_failures_by_kind()
 
 #[test]
 fn skip_segment_reference_prefers_the_first_same_order_reference() {
-    let order_hints = [8, 10, 9];
-    assert_eq!(skip_segment_reference(10, &[2, 1, 0], &order_hints), 1);
+    let mut refs = splot_core::headers::frame::ReferenceHeaderState::empty(3);
+    for (i, oh) in [8, 10, 9].into_iter().enumerate() {
+        refs.slots[i] = splot_core::headers::frame::RefSlotState::Valid(
+            splot_core::headers::frame::RefSlotFacts::minimal(0, 0, oh),
+        );
+    }
+    assert_eq!(skip_segment_reference(10, &[2, 1, 0], &refs), 1);
 }
 
 #[test]
 fn skip_segment_reference_uses_the_closest_past_reference() {
-    let order_hints = [4, 8, 12];
-    assert_eq!(skip_segment_reference(10, &[0, 2, 1], &order_hints), 2);
-    assert_eq!(skip_segment_reference(3, &[1, 2], &order_hints), 0);
+    let mut refs = splot_core::headers::frame::ReferenceHeaderState::empty(3);
+    for (i, oh) in [4, 8, 12].into_iter().enumerate() {
+        refs.slots[i] = splot_core::headers::frame::RefSlotState::Valid(
+            splot_core::headers::frame::RefSlotFacts::minimal(0, 0, oh),
+        );
+    }
+    assert_eq!(skip_segment_reference(10, &[0, 2, 1], &refs), 2);
+    assert_eq!(skip_segment_reference(3, &[1, 2], &refs), 0);
 }
 
 #[test]
@@ -239,17 +249,17 @@ fn block_reference_dimension_metadata_bounds_are_typed() -> TestResult {
         }
     ));
 
-    reference.ref_frame_width.push(64);
+    reference.header_state.num_ref_frames = 1;
     let Err(error) = super::compound_path::FrameRefFacts::new(&core, &reference, &[0], 1).scaled(0)
     else {
-        return Err("missing reference-height metadata must fail closed".into());
+        return Err("invalid reference slot metadata must fail closed".into());
     };
     assert!(matches!(
         error,
         DecodeError::ReferenceState {
             source: crate::DecodeReferenceStateError::SlotOutOfRange {
                 slot: 0,
-                slot_count: 0,
+                slot_count: 1,
             }
         }
     ));

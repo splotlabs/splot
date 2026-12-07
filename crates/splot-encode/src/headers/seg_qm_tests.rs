@@ -7,7 +7,9 @@
 
 use super::*;
 use crate::headers::{InterFrameParams, SwitchFrameParams, build_inter_frame_header};
-use splot_core::headers::frame::{FrameHeaderParseInput, parse_frame_header_core};
+use splot_core::headers::frame::{
+    FrameHeaderParseInput, FrameType, ReferenceHeaderState, parse_frame_header_core,
+};
 use splot_core::headers::sequence::ChromaFormatIdc;
 
 fn base_stream(ext_seg: bool, chroma: ChromaFormatIdc) -> (SequenceHeader, SequenceHeader) {
@@ -58,17 +60,29 @@ impl RefSlots {
         }
     }
 
-    fn view(&self) -> FrameReferenceStateView<'_> {
-        FrameReferenceStateView::from_slots_with_base_q_idx(
-            &self.valid,
-            &self.hints,
-            &self.widths,
-            &self.heights,
-            &self.base_q,
-        )
-        .with_single_layer_order_hint_state(&self.hints, &self.hidden, &self.shown)
-        .with_primary_reference_state(&self.counters, &self.is_inter)
-        .with_long_term_id_state(&self.long_term)
+    fn view(&self) -> ReferenceHeaderState {
+        let mut state = ReferenceHeaderState::empty(8);
+        for i in 0..8 {
+            state.counters[i] = self.counters[i];
+            if self.valid[i] {
+                let mut facts = splot_core::headers::frame::RefSlotFacts::minimal(
+                    self.widths[i],
+                    self.heights[i],
+                    self.hints[i],
+                );
+                facts.base_q_idx = self.base_q[i];
+                facts.implicit_output_frame = self.hidden[i];
+                facts.immediate_output_frame = self.shown[i];
+                facts.frame_type = if self.is_inter[i] {
+                    FrameType::Inter
+                } else {
+                    FrameType::Key
+                };
+                facts.long_term_id = self.long_term[i];
+                state.slots[i] = splot_core::headers::frame::RefSlotState::Valid(facts);
+            }
+        }
+        state
     }
 }
 
@@ -83,7 +97,7 @@ fn header_bytes(bits: &splot_core::headers::tile_group::RecordedFrameHeaderBits)
 fn reparse_inter(
     encoded: &crate::headers::EncodedFrameHeader,
     seq: &SequenceHeader,
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
 ) -> FrameHeaderCore {
     let bytes = header_bytes(&encoded.bits);
     let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
@@ -96,7 +110,7 @@ fn reparse_inter(
             first_picture_in_tu: true,
             active_sequence: Some(seq),
             mfh_record: None,
-            reference_state: *refs,
+            reference_state: Some(refs),
         },
     )
     .unwrap()
@@ -220,7 +234,7 @@ fn ext_seg_16_segments_and_per_segment_qm_round_trip_key_and_inter() {
                     first_picture_in_tu: true,
                     active_sequence: Some(&seq),
                     mfh_record: None,
-                    reference_state: ref_state,
+                    reference_state: Some(&ref_state),
                 },
             );
             assert!(

@@ -16,11 +16,11 @@ use splot_core::headers::frame::restoration::default_restoration_size;
 use splot_core::headers::frame::size::ceil_log2;
 use splot_core::headers::frame::{
     CcsoPlaneParams, CdefParams, CdefStrengthSet, CdefStrengthSets, DeblockingFilterParams,
-    FrameHeaderCore, FrameHeaderParseStatus, FrameReferenceStateView, FrameRestorationType,
-    FrameSize, GdfGeometry, GdfParams, LrGeometry, LrParams, LrPlaneParams, MAX_PIC_QM_NUM,
-    QmSetLevels, QuantizationParams, SegmentationParams, SetupQmParams, TxMode,
-    WienerNsFrameFilterBank, gdf_per_block_is_coded, get_qindex_ignore_delta_q,
-    init_core_from_prefix, parse_core_body, parse_frame_header_prefix,
+    FrameHeaderCore, FrameHeaderParseStatus, FrameRestorationType, FrameSize, GdfGeometry,
+    GdfParams, LrGeometry, LrParams, LrPlaneParams, MAX_PIC_QM_NUM, QmSetLevels,
+    QuantizationParams, SegmentationParams, SetupQmParams, TxMode, WienerNsFrameFilterBank,
+    gdf_per_block_is_coded, get_qindex_ignore_delta_q, init_core_from_prefix, parse_core_body,
+    parse_frame_header_prefix,
 };
 use splot_core::headers::sequence::{
     BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, CroppingWindow, LcrId, LevelIdx, MAX_SEQ_NUM,
@@ -1293,7 +1293,7 @@ fn build_key_frame_header_with_output(
         &mut core,
         seq,
         encoder_mfh_view(seq, tx.multi_frame_header).as_ref(),
-        &FrameReferenceStateView::unknown(),
+        None,
     )?;
     core.consumed_bits = reader.consumed_bits();
     if core.status != FrameHeaderParseStatus::IntraHeaderComplete {

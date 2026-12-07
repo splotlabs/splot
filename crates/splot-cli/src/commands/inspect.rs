@@ -36,10 +36,9 @@ use splot_core::headers::film_grain::{FilmGrainObu, parse_film_grain};
 use splot_core::headers::frame::{
     CcsoParams, CcsoPlaneParams, CdefParams, DeblockingFilterParams, DeltaQParams, FilmGrainConfig,
     FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameHeaderPrefix,
-    FrameHeaderTail, FrameReferenceStateView, FrameSize, FrameType, GdfParams, InterControl,
-    InterStop, InterpolationFilter, LosslessInfo, MvPrecision, QmSetLevels, QuantizationParams,
-    SefTrailingBits, SegmentationParams, SetupQmParams, TileInfo, TipFrameMode,
-    parse_frame_header_core,
+    FrameHeaderTail, FrameSize, FrameType, GdfParams, InterControl, InterStop, InterpolationFilter,
+    LosslessInfo, MvPrecision, QmSetLevels, QuantizationParams, SefTrailingBits,
+    SegmentationParams, SetupQmParams, TileInfo, TipFrameMode, parse_frame_header_core,
 };
 use splot_core::headers::metadata::{
     MetadataGroupObu, MetadataUnit, parse_metadata_group, parse_metadata_short,
@@ -591,7 +590,7 @@ fn inspect_frame_views(
         first_picture_in_tu: false,
         active_sequence,
         mfh_record,
-        reference_state: FrameReferenceStateView::unknown(),
+        reference_state: None,
     };
     let Ok(core) = parse_frame_header_core(&mut reader, &input) else {
         return (None, None);

@@ -234,8 +234,7 @@ mod tests {
     use crate::annexb::parse_annex_b_obus;
     use crate::bitio::BitReader;
     use crate::headers::frame::{
-        DeblockingFilterParams, FrameHeaderParseInput, FrameReferenceStateView, IntrabcParams,
-        parse_frame_header_core,
+        DeblockingFilterParams, FrameHeaderParseInput, IntrabcParams, parse_frame_header_core,
     };
     use crate::obu::{ParsedObu, PayloadStatus};
     use crate::types::EmbeddedLayerId;
@@ -268,7 +267,7 @@ mod tests {
                 first_picture_in_tu: true,
                 active_sequence: Some(&seq),
                 mfh_record: None,
-                reference_state: FrameReferenceStateView::unknown(),
+                reference_state: None,
             },
         )
         .unwrap();

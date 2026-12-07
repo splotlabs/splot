@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use splot_core::headers::frame::{FrameReferenceStateView, FrameSize, InterControl};
+use splot_core::headers::frame::{FrameSize, InterControl, ReferenceHeaderState};
 use splot_recon::{
     BitDepth, InterpolationFilter, PlaneSize, ReferencePlaneView, SubpelPredictParams,
     subpel_predict_block_strided_into_with,
@@ -88,20 +88,19 @@ pub(crate) fn frame_size_override(
 
 /// Whether reference `slot` in `refs` has stored dimensions equal to `(width, height)`.
 pub(crate) fn ref_slot_matches_size(
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
     slot: u32,
     (width, height): (u32, u32),
 ) -> bool {
-    let idx = slot as usize;
-    refs.ref_frame_width.and_then(|w| w.get(idx)).copied() == Some(width)
-        && refs.ref_frame_height.and_then(|h| h.get(idx)).copied() == Some(height)
+    refs.slot_facts_or_default(slot as usize)
+        .is_some_and(|f| f.width == width && f.height == height)
 }
 
 /// Whether any reference of `core` has stored dimensions different from
 /// `core.frame_size`.
 pub(crate) fn any_ref_scaled(
     core: &splot_core::headers::frame::FrameHeaderCore,
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
 ) -> bool {
     let (Some(size), Some(inter)) = (core.frame_size, core.inter.as_ref()) else {
         return false;
@@ -118,7 +117,7 @@ pub(crate) fn fill_unscaled_global_models(
     dst: &mut [Option<[i32; 6]>],
     plan: &GopFrame,
     inter: Option<&InterControl>,
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
     models: &GlobalModels,
     max_size: (u32, u32),
 ) {
@@ -142,7 +141,7 @@ pub(crate) fn fill_unscaled_global_models(
 pub(crate) fn collect_unscaled_open_loop(
     plan: &GopFrame,
     inter: &InterControl,
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
     open_loop: &OpenLoopMotion,
     max_size: (u32, u32),
 ) -> Vec<Option<Arc<FrameMotion>>> {

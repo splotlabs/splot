@@ -501,13 +501,29 @@ fn spatial_derivation_projects_references_on_the_same_side() {
 /// § 7.12.2.16 with § 5.18.2 `FrameDistance`: a restricted candidate
 /// reference lies at distance 127 on the past side, so a past target projects
 /// it with the denominator clamped to `MAX_FRAME_DISTANCE`.
+fn ref_state(valid: &[bool], hints: &[u32]) -> splot_core::headers::frame::ReferenceHeaderState {
+    let mut state =
+        splot_core::headers::frame::ReferenceHeaderState::empty(valid.len().max(hints.len()));
+    for i in 0..state.active_len() {
+        if valid.get(i).copied().unwrap_or(false) {
+            state.slots[i] = splot_core::headers::frame::RefSlotState::Valid(
+                splot_core::headers::frame::RefSlotFacts::minimal(
+                    0,
+                    0,
+                    hints.get(i).copied().unwrap_or(0),
+                ),
+            );
+        }
+    }
+    state
+}
+
 #[test]
 fn spatial_derivation_projects_a_restricted_candidate_as_past() {
     let ref_frame_idx = [0, 1, 2];
-    let ref_valid = [true; 3];
-    let ref_order_hint = [3, u32::MAX, u32::MAX];
-    let hints = reference_order_hints(&ref_frame_idx, &ref_valid, &ref_order_hint);
-    let restricted = restricted_reference_mask(&ref_frame_idx, &ref_valid, &ref_order_hint);
+    let state = ref_state(&[true; 3], &[3, u32::MAX, u32::MAX]);
+    let hints = reference_order_hints(&ref_frame_idx, &state);
+    let restricted = restricted_reference_mask(&ref_frame_idx, &state);
     assert_eq!(restricted, 0b110);
     let context = OrderHintMvContext::new(4, &hints, restricted);
 
@@ -665,12 +681,9 @@ fn backward_projection_negates_zero_offset_motion_vectors() {
 
 #[test]
 fn reference_order_hints_exclude_invalid_and_restricted_slots() {
+    let state = ref_state(&[true, false, true, true], &[8, 9, 12, u32::MAX]);
     assert_eq!(
-        *reference_order_hints(
-            &[0, 1, 2, 3],
-            &[true, false, true, true],
-            &[8, 9, 12, u32::MAX]
-        ),
+        *reference_order_hints(&[0, 1, 2, 3], &state),
         [Some(8), None, Some(12), None]
     );
 }
@@ -1089,7 +1102,8 @@ fn projection_records_zero_offset_reference() {
 /// `refOffset = 0` (07-decoding-process.md:2304).
 #[test]
 fn projection_records_restricted_reference_with_zero_offset() {
-    let hints = reference_order_hints(&[0, 1], &[true, true], &[2, u32::MAX]);
+    let state = ref_state(&[true, true], &[2, u32::MAX]);
+    let hints = reference_order_hints(&[0, 1], &state);
     let mut source = TemporalMotionField::new_with_metadata(4, 4, true, (16, 16), &hints).unwrap();
     let mv = MotionVector { row: 8, col: -16 };
     source.record_block(TemporalMotionBlock::new(
@@ -1793,6 +1807,7 @@ fn refresh_reuses_projected_and_trajectory_storage() {
         enable_trajectory: false,
         ..config
     };
+    let state = ref_state(&ref_valid, &ref_order_hint);
     for config in [parked, parked, config] {
         crate::test_support::with_auto_backend!(backend => {
             context.refresh_from_references(
@@ -1801,8 +1816,7 @@ fn refresh_reuses_projected_and_trajectory_storage() {
                 1,
                 config,
                 &ref_frame_idx,
-                &ref_valid,
-                &ref_order_hint,
+                &state,
                 &ref_motion_fields,
             )
         })
@@ -1875,6 +1889,7 @@ fn refresh_rejects_a_malformed_selected_projection_source() {
     future.set_reference_metadata(true, (0, 0), &[Some(8)]);
     let mut context = TemporalMvContext::empty();
 
+    let state = ref_state(&[true, true], &[8, 12]);
     let result = crate::test_support::with_auto_backend!(backend => {
         context.refresh_from_references(
             backend,
@@ -1890,8 +1905,7 @@ fn refresh_rejects_a_malformed_selected_projection_source() {
                 bru_ref: None,
             },
             &[0, 1],
-            &[true, true],
-            &[8, 12],
+            &state,
             &[Some(Arc::new(past)), Some(Arc::new(future))],
         )
     });
@@ -1926,8 +1940,7 @@ fn frame_temporal_storage_reuses_bands_and_clears_previous_products() {
                     bru_ref: None,
                 },
                 &[0],
-                &[true],
-                &[0],
+                &ref_state(&[true], &[0]),
                 &[None],
                 &[None],
                 None,
@@ -1987,8 +2000,7 @@ fn a_band_projects_once_the_same_band_of_every_reference_field_is_published() {
                 bru_ref: None,
             },
             &[0, 1],
-            &[true, true],
-            &[3, 1],
+            &ref_state(&[true, true], &[3, 1]),
             &metadata,
             &[Some(layout), Some(layout)],
             None,
@@ -2074,8 +2086,7 @@ fn banded_trajectory_scratch_and_fields_return_to_decode_buffers() {
                 bru_ref: None,
             },
             &[0],
-            &[true],
-            &[0],
+            &ref_state(&[true], &[0]),
             &[None],
             &[None],
             None,
@@ -2160,8 +2171,7 @@ fn banded_projection_returns_scratch_and_fields_on_error() {
                 bru_ref: None,
             },
             &[0, 1],
-            &[true, true],
-            &[3, 1],
+            &ref_state(&[true, true], &[3, 1]),
             &metadata,
             &[Some(layout), Some(layout)],
             None,
@@ -2195,8 +2205,7 @@ fn temporal_mv_view_uses_none_trajectory_mode_when_trajectories_disabled() {
                 bru_ref: None,
             },
             &[0],
-            &[true],
-            &[0],
+            &ref_state(&[true], &[0]),
             &[None],
             &[None],
             None,

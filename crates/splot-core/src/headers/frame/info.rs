@@ -26,8 +26,7 @@ use crate::headers::frame::quant::{
     parse_quantization_params_with_reader, parse_setup_qm_params_with_reader,
 };
 use crate::headers::frame::restoration::{
-    CcsoParams, LrGeometry, LrParams, SlotFrameFilterTaps, parse_ccso_params_with_reader,
-    parse_lr_params_with_reader,
+    CcsoParams, LrGeometry, LrParams, parse_ccso_params_with_reader, parse_lr_params_with_reader,
 };
 use crate::headers::frame::segmentation::{
     SegmentationParams, parse_segmentation_params_with_reader,
@@ -48,6 +47,7 @@ use super::global_motion::{
 };
 #[cfg(test)]
 use super::parse_frame_header_prefix;
+use super::ref_state::ReferenceHeaderState;
 use super::{FrameHeaderPrefix, RESTRICTED_ORDER_HINT, parse_frame_header_prefix_with_reader};
 
 mod show_existing;
@@ -65,213 +65,6 @@ fn all_frames_mask(num_ref_frames: u32) -> u32 {
     }
 }
 
-/// A read-only view of reference-frame buffer state for frame-header decisions
-/// (AV2 v1.0.0 § 7.23).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct FrameReferenceStateView<'a> {
-    /// `RefValid[ i ]` per reference slot, when modeled.
-    pub ref_valid: Option<&'a [bool]>,
-    /// `RefOrderHint[ i ]` per reference slot, when modeled.
-    pub ref_order_hint: Option<&'a [u32]>,
-    /// `RefOrderHintLsbs[ i ]` per reference slot, when modeled.
-    pub ref_order_hint_lsbs: Option<&'a [u32]>,
-    /// `RefImplicitOutputFrame[ i ]` per reference slot, when modeled.
-    pub ref_implicit_output_frame: Option<&'a [bool]>,
-    /// `RefImmediateOutputFrame[ i ]` per reference slot, when modeled.
-    pub ref_immediate_output_frame: Option<&'a [bool]>,
-    /// `RefFrameWidth[ i ]` per reference slot, when modeled.
-    pub ref_frame_width: Option<&'a [u32]>,
-    /// `RefFrameHeight[ i ]` per reference slot, when modeled.
-    pub ref_frame_height: Option<&'a [u32]>,
-    /// `RefBaseQIdx[ i ]` per reference slot (AV2 § 7.23), when modeled. This is a § 7.7 `get_ref_frames()` scoring input: with **two or more** valid reference slots the implicit reference-map ranking depends on it, so the inter parser can only lift its at-most-one-valid-slot gate once the caller supplies it. `None` (the [`Self::from_slots`] constructor) limits the § 7.7 derivation to at most one valid slot; more valid slots stop with `UnmodeledDerivation`.
-    pub ref_base_q_idx: Option<&'a [u32]>,
-    /// `[RefDeltaQUAc[i], RefDeltaQVAc[i]]` per reference slot (AV2 § 7.23), used by
-    /// bridge and implicit-QP TIP output frames.
-    pub ref_chroma_ac_deltas: Option<&'a [[i32; 2]]>,
-    /// `RefCounter[ i ]` per reference slot (AV2 § 7.23), used to identify the first slot
-    /// holding each distinct frame when deriving primary-reference eligibility.
-    pub ref_counter: Option<&'a [u32]>,
-    /// Whether each reference slot stores an inter frame (`RefFrameType == INTER_FRAME`).
-    pub ref_frame_is_inter: Option<&'a [bool]>,
-    /// `RefLongTermId[i]` per reference slot, with `None` representing the spec's `-1`
-    /// sentinel (not a long-term reference frame).
-    pub ref_long_term_id: Option<&'a [Option<u32>]>,
-    /// `RefNumTotalRefs[i]` retained by § 7.23 for global-motion base selection.
-    pub ref_num_total_refs: Option<&'a [u32]>,
-    /// `SavedOrderHints[i]` retained by § 7.23 for global-motion base distances.
-    pub saved_global_motion_order_hints: Option<&'a [SavedGlobalMotionOrderHints]>,
-    /// `SavedGmParams[i]` retained by § 7.23 for global-motion predictors and bases.
-    pub saved_global_motion_params: Option<&'a [SavedGlobalMotionParams]>,
-    /// Per-slot retained frame-level Wiener-NS filter class counts for Y/U/V.
-    pub lr_frame_filter_class_counts: Option<&'a [[u8; 3]]>,
-    /// Per-slot retained frame-level Wiener-NS filter TAPS (plane, then class, then coefficients), parallel to the class counts.
-    pub lr_frame_filter_taps: Option<&'a [SlotFrameFilterTaps]>,
-    /// Per-slot retained embedded layer ids (`RefMLayerId[i]`, AV2 § 7.23).
-    pub ref_mlayer_id: Option<&'a [u8]>,
-    /// Per-slot retained temporal layer ids (`RefTLayerId[i]`, AV2 § 7.23).
-    pub ref_tlayer_id: Option<&'a [u8]>,
-    /// § 5.18.1 `AllowedFrames` for the § 7.7 implicit reference map: the slots refreshed by the open-loop key temporal unit, for a regular frame after the OLK in that temporal unit. `None` is the spec's `-1` (every slot allowed).
-    pub allowed_frames: Option<u32>,
-}
-
-impl<'a> FrameReferenceStateView<'a> {
-    const UNKNOWN: Self = Self {
-        ref_valid: None,
-        ref_order_hint: None,
-        ref_order_hint_lsbs: None,
-        ref_implicit_output_frame: None,
-        ref_immediate_output_frame: None,
-        ref_frame_width: None,
-        ref_frame_height: None,
-        ref_base_q_idx: None,
-        ref_chroma_ac_deltas: None,
-        ref_counter: None,
-        ref_frame_is_inter: None,
-        ref_long_term_id: None,
-        ref_num_total_refs: None,
-        saved_global_motion_order_hints: None,
-        saved_global_motion_params: None,
-        lr_frame_filter_class_counts: None,
-        lr_frame_filter_taps: None,
-        ref_mlayer_id: None,
-        ref_tlayer_id: None,
-        allowed_frames: None,
-    };
-
-    /// A fully-unknown reference state (passed when the caller models no reference
-    /// buffer for this layer).
-    #[must_use]
-    pub const fn unknown() -> Self {
-        Self::UNKNOWN
-    }
-
-    /// Builds a reference state from the caller's modeled `RefValid[]` / `RefOrderHint[]` / `RefFrameWidth[]` / `RefFrameHeight[]` slices (AV2 § 7.23), with `RefBaseQIdx` unmodeled.
-    #[must_use]
-    pub const fn from_slots(
-        ref_valid: &'a [bool],
-        ref_order_hint: &'a [u32],
-        ref_frame_width: &'a [u32],
-        ref_frame_height: &'a [u32],
-    ) -> Self {
-        let mut view = Self::unknown();
-        view.ref_valid = Some(ref_valid);
-        view.ref_order_hint = Some(ref_order_hint);
-        view.ref_frame_width = Some(ref_frame_width);
-        view.ref_frame_height = Some(ref_frame_height);
-        view
-    }
-
-    /// Builds a reference state that additionally models `RefBaseQIdx[]` (AV2 § 7.23),
-    /// the per-slot quantizer the § 7.7 `get_ref_frames()` ranking scores.
-    #[must_use]
-    pub const fn from_slots_with_base_q_idx(
-        ref_valid: &'a [bool],
-        ref_order_hint: &'a [u32],
-        ref_frame_width: &'a [u32],
-        ref_frame_height: &'a [u32],
-        ref_base_q_idx: &'a [u32],
-    ) -> Self {
-        let mut view =
-            Self::from_slots(ref_valid, ref_order_hint, ref_frame_width, ref_frame_height);
-        view.ref_base_q_idx = Some(ref_base_q_idx);
-        view
-    }
-
-    /// Attaches the remaining § 7.23 state needed to determine whether a primary-reference
-    /// candidate exists.
-    #[must_use]
-    pub const fn with_primary_reference_state(
-        mut self,
-        ref_counter: &'a [u32],
-        ref_frame_is_inter: &'a [bool],
-    ) -> Self {
-        self.ref_counter = Some(ref_counter);
-        self.ref_frame_is_inter = Some(ref_frame_is_inter);
-        self
-    }
-
-    /// Attaches the § 5.18.1 `AllowedFrames` mask; `None` allows every slot.
-    #[must_use]
-    pub const fn with_allowed_frames(mut self, allowed_frames: Option<u32>) -> Self {
-        self.allowed_frames = allowed_frames;
-        self
-    }
-
-    /// Attaches the § 7.23 long-term reference identifiers used by OLK and RAS frames.
-    #[must_use]
-    pub const fn with_long_term_id_state(mut self, ref_long_term_id: &'a [Option<u32>]) -> Self {
-        self.ref_long_term_id = Some(ref_long_term_id);
-        self
-    }
-
-    /// Attaches the § 7.23 state consumed by `global_motion_params()`.
-    #[must_use]
-    pub const fn with_global_motion_state(
-        mut self,
-        ref_num_total_refs: &'a [u32],
-        saved_order_hints: &'a [SavedGlobalMotionOrderHints],
-        saved_gm_params: &'a [SavedGlobalMotionParams],
-    ) -> Self {
-        self.ref_num_total_refs = Some(ref_num_total_refs);
-        self.saved_global_motion_order_hints = Some(saved_order_hints);
-        self.saved_global_motion_params = Some(saved_gm_params);
-        self
-    }
-
-    /// Attaches the remaining per-slot quantizer state inferred by bridge and TIP-output
-    /// frame headers (AV2 § 5.18.2).
-    #[must_use]
-    pub const fn with_quantizer_delta_state(
-        mut self,
-        ref_chroma_ac_deltas: &'a [[i32; 2]],
-    ) -> Self {
-        self.ref_chroma_ac_deltas = Some(ref_chroma_ac_deltas);
-        self
-    }
-
-    /// This compact view is exact only for the single-layer decode path: it does not carry the temporal/modeling-layer dependency maps that the general `get_max_disp_order_hint` filter also reads.
-    #[must_use]
-    pub const fn with_single_layer_order_hint_state(
-        mut self,
-        ref_order_hint_lsbs: &'a [u32],
-        ref_implicit_output_frame: &'a [bool],
-        ref_immediate_output_frame: &'a [bool],
-    ) -> Self {
-        self.ref_order_hint_lsbs = Some(ref_order_hint_lsbs);
-        self.ref_implicit_output_frame = Some(ref_implicit_output_frame);
-        self.ref_immediate_output_frame = Some(ref_immediate_output_frame);
-        self
-    }
-
-    /// Attaches the per-slot retained frame-level Wiener-NS filter TAPS.
-    #[must_use]
-    pub const fn with_lr_frame_filter_taps(mut self, taps: &'a [SlotFrameFilterTaps]) -> Self {
-        self.lr_frame_filter_taps = Some(taps);
-        self
-    }
-
-    /// Adds retained per-slot LR frame-filter class counts to an existing reference-state view.
-    #[must_use]
-    pub const fn with_lr_frame_filter_class_counts(mut self, counts: &'a [[u8; 3]]) -> Self {
-        self.lr_frame_filter_class_counts = Some(counts);
-        self
-    }
-
-    /// Attaches per-slot retained embedded layer ids (`RefMLayerId[i]`, AV2 § 7.23).
-    #[must_use]
-    pub const fn with_mlayer_id_state(mut self, ref_mlayer_id: &'a [u8]) -> Self {
-        self.ref_mlayer_id = Some(ref_mlayer_id);
-        self
-    }
-
-    /// Attaches per-slot retained temporal layer ids (`RefTLayerId[i]`, AV2 § 7.23).
-    #[must_use]
-    pub const fn with_tlayer_id_state(mut self, ref_tlayer_id: &'a [u8]) -> Self {
-        self.ref_tlayer_id = Some(ref_tlayer_id);
-        self
-    }
-}
-
 /// Explicit inputs for [`parse_frame_header_core`] (AV2 v1.0.0 § 5.18.2).
 #[derive(Debug, Clone, Copy)]
 pub struct FrameHeaderParseInput<'a> {
@@ -283,12 +76,12 @@ pub struct FrameHeaderParseInput<'a> {
     pub obu_tlayer_id: TemporalLayerId,
     /// `FirstPictureInTU` decoder state, used to derive `startCVS`.
     pub first_picture_in_tu: bool,
-    /// The active sequence header this frame resolves to (`load_sequence_header()`), or `None` when it is unavailable. The core parse needs a fully parsed sequence header (with its inter and screen-content configs) to read beyond the activation fields; otherwise the result is [`FrameHeaderParseStatus::ActivationFieldsOnly`].
+    /// Active sequence header (`load_sequence_header()`), or `None` when unavailable.
     pub active_sequence: Option<&'a SequenceHeader>,
-    /// The multi-frame header resolving a `cur_mfh_id > 0` reference, when available. Its parsed § 5.7 state supplies the § 5.18.4.1 default frame dimensions (with the § 5.18.2 omitted-size inference) and the § 5.18.7.1 MFH-gated `segmentation_params()` arm. `None` for a `cur_mfh_id == 0` direct reference, or when the in-band MFH is unresolvable — the latter keeps the unsupported/Unknown routing rather than guessing field positions.
+    /// Multi-frame header resolving `cur_mfh_id > 0`, when available.
     pub mfh_record: Option<&'a MultiFrameHeaderRecord>,
-    /// Reference-frame buffer state (see [`FrameReferenceStateView`]).
-    pub reference_state: FrameReferenceStateView<'a>,
+    /// Modeled § 7.23 reference-frame buffer state, or `None` when unmodeled.
+    pub reference_state: Option<&'a ReferenceHeaderState>,
 }
 
 /// A state-aware core parse of `frame_header_info()` (AV2 v1.0.0 § 5.18.2).
@@ -456,7 +249,7 @@ fn get_disp_order_hint(
     restricted_prediction_switch: Option<bool>,
     order_hint_lsbs: u32,
     seq: &SequenceHeader,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
     layer_ids: FrameLayerIds,
 ) -> Option<u32> {
     let order_hint_bits = u32::from(seq.inter.as_ref()?.order_hint_bits);
@@ -466,41 +259,26 @@ fn get_disp_order_hint(
         return Some(order_hint_lsbs);
     }
 
-    let valid = reference_state.ref_valid?;
-    let hints = reference_state.ref_order_hint?;
-    let implicit = reference_state.ref_implicit_output_frame?;
-    let immediate = reference_state.ref_immediate_output_frame?;
+    let state = reference_state.filter(|s| !s.has_unknown_active_slots())?;
     let mut max_disp = 0u32;
-    for (index, is_valid) in valid.iter().copied().enumerate() {
-        if !is_valid {
+    for slot in &state.slots[..state.active_len()] {
+        let Some(facts) = slot.facts() else {
+            continue;
+        };
+        if !seq.general.mlayer_dependency_map.depends_on(
+            layer_ids.mlayer,
+            EmbeddedLayerId::from_bits(facts.mlayer_id),
+        ) || !seq.general.tlayer_dependency_map.depends_on(
+            layer_ids.mlayer,
+            layer_ids.tlayer,
+            TemporalLayerId::from_bits(facts.tlayer_id),
+        ) {
             continue;
         }
-        if let Some(ref_mlayers) = reference_state.ref_mlayer_id {
-            let ref_mlayer = ref_mlayers.get(index).copied()?;
-            if !seq
-                .general
-                .mlayer_dependency_map
-                .depends_on(layer_ids.mlayer, EmbeddedLayerId::from_bits(ref_mlayer))
-            {
-                continue;
-            }
-        }
-        if let Some(ref_tlayers) = reference_state.ref_tlayer_id {
-            let ref_tlayer = ref_tlayers.get(index).copied()?;
-            if !seq.general.tlayer_dependency_map.depends_on(
-                layer_ids.mlayer,
-                layer_ids.tlayer,
-                TemporalLayerId::from_bits(ref_tlayer),
-            ) {
-                continue;
-            }
-        }
-        let showable = implicit.get(index).copied()? || immediate.get(index).copied()?;
-        if showable {
-            let hint = hints.get(index).copied()?;
-            if hint != RESTRICTED_ORDER_HINT {
-                max_disp = max_disp.max(hint);
-            }
+        if (facts.implicit_output_frame || facts.immediate_output_frame)
+            && facts.order_hint != RESTRICTED_ORDER_HINT
+        {
+            max_disp = max_disp.max(facts.order_hint);
         }
     }
 
@@ -570,7 +348,7 @@ pub(crate) fn parse_frame_header_core_with_reader<O: SyntaxObserver>(
                 &mut core,
                 seq,
                 mfh,
-                &input.reference_state,
+                input.reference_state,
                 FrameLayerIds {
                     mlayer: input.obu_mlayer_id,
                     tlayer: input.obu_tlayer_id,
@@ -651,7 +429,7 @@ pub fn parse_core_body(
     core: &mut FrameHeaderCore,
     seq: &SequenceHeader,
     mfh: Option<&MultiFrameHeaderRecord>,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
 ) -> Result<()> {
     let mut noop = NoopObserver;
     let mut sr = SyntaxReader::new(reader, &mut noop);
@@ -672,7 +450,7 @@ pub fn parse_core_body_in_layers(
     core: &mut FrameHeaderCore,
     seq: &SequenceHeader,
     mfh: Option<&MultiFrameHeaderRecord>,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
     mlayer: EmbeddedLayerId,
     tlayer: TemporalLayerId,
 ) -> Result<()> {
@@ -693,7 +471,7 @@ pub(super) fn parse_core_body_with_reader<O: SyntaxObserver>(
     core: &mut FrameHeaderCore,
     seq: &SequenceHeader,
     mfh: Option<&MultiFrameHeaderRecord>,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
     layer_ids: FrameLayerIds,
 ) -> Result<()> {
     let Some(inter) = seq.inter.as_ref() else {
@@ -706,15 +484,12 @@ pub(super) fn parse_core_body_with_reader<O: SyntaxObserver>(
     let bridge_frame_ref_idx = if core.is_bridge {
         let idx = sr.read_bits("bridge_frame_ref_idx", ceil_log2(num_ref_frames))?;
         core.bridge_frame_ref_idx = Some(idx);
-        if let Ok(index) = usize::try_from(idx) {
-            core.order_hint_lsb = reference_state
-                .ref_order_hint_lsbs
-                .and_then(|hints| hints.get(index))
-                .copied();
-            core.order_hint = reference_state
-                .ref_order_hint
-                .and_then(|hints| hints.get(index))
-                .copied();
+        if let Some(facts) = usize::try_from(idx)
+            .ok()
+            .and_then(|index| reference_state.and_then(|s| s.slot_facts_or_default(index)))
+        {
+            core.order_hint_lsb = Some(facts.order_hint_lsb);
+            core.order_hint = Some(facts.order_hint);
         }
         Some(idx)
     } else {
@@ -843,7 +618,7 @@ fn parse_inter_path<O: SyntaxObserver>(
     seq: &SequenceHeader,
     mfh: Option<&MultiFrameHeaderRecord>,
     frame_type: FrameType,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
     layer_ids: FrameLayerIds,
 ) -> Result<()> {
     use crate::headers::frame::inter::{
@@ -941,7 +716,7 @@ fn parse_inter_path<O: SyntaxObserver>(
 fn ras_long_term_ref_mask(
     core: &FrameHeaderCore,
     seq: &SequenceHeader,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
 ) -> Option<u32> {
     if core.obu_type != ObuType::RasFrame {
         return None;
@@ -949,17 +724,14 @@ fn ras_long_term_ref_mask(
     if core.ref_long_term_ids.is_empty() {
         return Some(0);
     }
-    let valid = reference_state.ref_valid?;
-    let long_term_ids = reference_state.ref_long_term_id?;
+    let state = reference_state.filter(|s| !s.has_unknown_active_slots())?;
     let mut mask = 0u32;
     let num_ref_frames = usize::from(seq.inter.as_ref()?.num_ref_frames);
     for index in 0..num_ref_frames {
-        let retained = valid.get(index).copied().unwrap_or(false)
-            && long_term_ids
-                .get(index)
-                .copied()
-                .flatten()
-                .is_some_and(|id| core.ref_long_term_ids.contains(&id));
+        let retained = state
+            .valid_facts(index)
+            .and_then(|f| f.long_term_id)
+            .is_some_and(|id| core.ref_long_term_ids.contains(&id));
         if retained {
             mask |= 1u32.checked_shl(index as u32).unwrap_or(0);
         }
@@ -1078,7 +850,7 @@ fn parse_bridge_inter_path<O: SyntaxObserver>(
     core: &mut FrameHeaderCore,
     seq: &SequenceHeader,
     bridge_frame_ref_idx: u32,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
     layer_ids: FrameLayerIds,
 ) -> Result<()> {
     use crate::headers::frame::inter::{
@@ -1125,7 +897,7 @@ fn parse_bridge_return_tail<O: SyntaxObserver>(
     seq: &SequenceHeader,
     control: &crate::headers::frame::inter::InterControl,
     bridge_frame_ref_idx: u32,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
 ) -> Result<()> {
     let Some(frame_size) = control.frame_size else {
         core.status = FrameHeaderParseStatus::UnsupportedUntilFeature {
@@ -1133,23 +905,10 @@ fn parse_bridge_return_tail<O: SyntaxObserver>(
         };
         return Ok(());
     };
-    let Some(index) = usize::try_from(bridge_frame_ref_idx).ok() else {
-        core.status = FrameHeaderParseStatus::UnsupportedUntilFeature {
-            feature_id: FRAME_HEADER_INFO_FEATURE,
-        };
-        return Ok(());
-    };
-    let quantizer = reference_state
-        .ref_base_q_idx
-        .and_then(|values| values.get(index))
-        .copied()
-        .zip(
-            reference_state
-                .ref_chroma_ac_deltas
-                .and_then(|values| values.get(index))
-                .copied(),
-        );
-    let Some((base_q_idx, [delta_q_u_ac, delta_q_v_ac])) = quantizer else {
+    let Some(facts) = usize::try_from(bridge_frame_ref_idx)
+        .ok()
+        .and_then(|index| reference_state.and_then(|s| s.slot_facts_or_default(index)))
+    else {
         core.status = FrameHeaderParseStatus::UnsupportedUntilFeature {
             feature_id: FRAME_HEADER_INFO_FEATURE,
         };
@@ -1160,9 +919,9 @@ fn parse_bridge_return_tail<O: SyntaxObserver>(
         sr, seq, frame_size, false, true, false,
     )?);
     core.quantization_params = Some(QuantizationParams::inferred_tip(
-        base_q_idx,
-        delta_q_u_ac,
-        delta_q_v_ac,
+        facts.base_q_idx,
+        facts.delta_q_u_ac,
+        facts.delta_q_v_ac,
     ));
 
     let Some(film_grain_params_present) = seq.film_grain_params_present else {
@@ -1190,27 +949,15 @@ fn parse_bru_inactive_tail<O: SyntaxObserver>(
     core: &mut FrameHeaderCore,
     seq: &SequenceHeader,
     control: &crate::headers::frame::inter::InterControl,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
 ) -> Result<()> {
-    let slot = control
+    let facts = control
         .bru_ref
         .and_then(|bru_ref| usize::try_from(bru_ref).ok())
         .and_then(|bru_ref| control.ref_frame_idx.get(bru_ref).copied())
-        .and_then(|slot| usize::try_from(slot).ok());
-    let quantizer = slot.and_then(|index| {
-        reference_state
-            .ref_base_q_idx
-            .and_then(|values| values.get(index))
-            .copied()
-            .zip(
-                reference_state
-                    .ref_chroma_ac_deltas
-                    .and_then(|values| values.get(index))
-                    .copied(),
-            )
-    });
-    let (Some((base_q_idx, [delta_q_u_ac, delta_q_v_ac])), Some(film_grain_params_present)) =
-        (quantizer, seq.film_grain_params_present)
+        .and_then(|slot| usize::try_from(slot).ok())
+        .and_then(|index| reference_state.and_then(|s| s.slot_facts_or_default(index)));
+    let (Some(facts), Some(film_grain_params_present)) = (facts, seq.film_grain_params_present)
     else {
         core.status = FrameHeaderParseStatus::UnsupportedUntilFeature {
             feature_id: FRAME_HEADER_INFO_FEATURE,
@@ -1218,9 +965,9 @@ fn parse_bru_inactive_tail<O: SyntaxObserver>(
         return Ok(());
     };
     core.quantization_params = Some(QuantizationParams::inferred_tip(
-        base_q_idx,
-        delta_q_u_ac,
-        delta_q_v_ac,
+        facts.base_q_idx,
+        facts.delta_q_u_ac,
+        facts.delta_q_v_ac,
     ));
     core.bridge_film_grain = Some(parse_film_grain_config_with_reader(
         sr,
@@ -1241,7 +988,7 @@ fn parse_single_picture_bridge_tail<O: SyntaxObserver>(
     core: &mut FrameHeaderCore,
     seq: &SequenceHeader,
     bridge_frame_ref_idx: u32,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
 ) -> Result<()> {
     use crate::headers::frame::inter::{InterControl, InterStop, TipFrameMode};
 
@@ -1293,22 +1040,13 @@ fn parse_single_picture_bridge_tail<O: SyntaxObserver>(
                 u32::from(seq.general.frame_height_bits.get()),
             )?
             .saturating_add(1);
-        let index = usize::try_from(bridge_frame_ref_idx).ok();
-        let reference_valid = index
-            .and_then(|index| reference_state.ref_valid?.get(index))
-            .copied()
-            == Some(true);
-        let reference_size = index.and_then(|index| {
-            reference_state
-                .ref_frame_width?
-                .get(index)
-                .copied()
-                .zip(reference_state.ref_frame_height?.get(index).copied())
-        });
-        if reference_valid && let Some((reference_width, reference_height)) = reference_size {
+        let valid_facts = usize::try_from(bridge_frame_ref_idx)
+            .ok()
+            .and_then(|index| reference_state.and_then(|s| s.valid_facts(index)));
+        if let Some(facts) = valid_facts {
             control.frame_size = Some(FrameSize::new(
-                bridge_max_width.min(reference_width),
-                bridge_max_height.min(reference_height),
+                bridge_max_width.min(facts.width),
+                bridge_max_height.min(facts.height),
             ));
         }
 
@@ -1332,23 +1070,14 @@ fn parse_single_picture_bridge_tail<O: SyntaxObserver>(
         control.primary_ref_frame = Some(PRIMARY_REF_NONE);
         control.disable_cdf_update = Some(true);
 
-        let quantizer = index.and_then(|index| {
-            reference_state
-                .ref_base_q_idx?
-                .get(index)
-                .copied()
-                .zip(reference_state.ref_chroma_ac_deltas?.get(index).copied())
-        });
-        if let (Some(frame_size), Some((base_q_idx, [delta_q_u_ac, delta_q_v_ac]))) =
-            (control.frame_size, quantizer)
-        {
+        if let (Some(frame_size), Some(facts)) = (control.frame_size, valid_facts) {
             core.tile_info = Some(parse_tile_info_with_reader(
                 sr, seq, frame_size, true, true, false,
             )?);
             core.quantization_params = Some(QuantizationParams::inferred_tip(
-                base_q_idx,
-                delta_q_u_ac,
-                delta_q_v_ac,
+                facts.base_q_idx,
+                facts.delta_q_u_ac,
+                facts.delta_q_v_ac,
             ));
             if let Some(film_grain_params_present) = seq.film_grain_params_present {
                 let input = FrameTailInput {
@@ -1386,7 +1115,7 @@ fn parse_intra_tail<O: SyntaxObserver>(
     seq: &SequenceHeader,
     mfh: Option<&MultiFrameHeaderRecord>,
     single_picture: bool,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
     layer_ids: FrameLayerIds,
 ) -> Result<()> {
     let (Some(inter), Some(scc)) = (seq.inter.as_ref(), seq.screen_content.as_ref()) else {

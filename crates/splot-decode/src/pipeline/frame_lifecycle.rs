@@ -10,8 +10,8 @@ use splot_core::bitio::BitReader;
 
 use splot_core::headers::film_grain::{FilmGrainModel, MAX_FILM_GRAIN, parse_film_grain};
 use splot_core::headers::frame::{
-    FilmGrainConfig, FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus,
-    FrameReferenceStateView, FrameType, parse_frame_header_core,
+    FilmGrainConfig, FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType,
+    ReferenceHeaderState, parse_frame_header_core,
 };
 use splot_core::headers::sequence::{
     ChromaFormatIdc, CroppingWindow, ProfileIdc, SequenceHeader, parse_sequence_header,
@@ -525,13 +525,7 @@ pub(crate) fn parse_frame_core_with_mfh(
     sequence: &SequenceHeader,
     mfh_record: Option<&MultiFrameHeaderRecord>,
 ) -> Result<FrameHeaderCore> {
-    parse_frame_core_with_reference(
-        envelope,
-        sequence,
-        mfh_record,
-        true,
-        &FrameReferenceStateView::unknown(),
-    )
+    parse_frame_core_with_reference(envelope, sequence, mfh_record, true, None)
 }
 
 pub(crate) fn parse_frame_core_with_reference(
@@ -539,7 +533,7 @@ pub(crate) fn parse_frame_core_with_reference(
     sequence: &SequenceHeader,
     mfh_record: Option<&MultiFrameHeaderRecord>,
     first_picture_in_tu: bool,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
 ) -> Result<FrameHeaderCore> {
     if envelope.header.embedded_layer_id > sequence.general.max_mlayer_id {
         return Err(DecodeError::MalformedSource {
@@ -591,7 +585,7 @@ pub(crate) fn parse_frame_core_with_reference(
         first_picture_in_tu,
         active_sequence: Some(sequence),
         mfh_record,
-        reference_state: *reference_state,
+        reference_state,
     };
     parse_frame_header_core(&mut reader, &input).map_err(|_| {
         unsupported_at(
@@ -637,7 +631,7 @@ pub fn frame_ref_update_from_core(
             "multi-frame decode requires a parsed base_q_idx for the §7.23 update",
         )
     })?;
-    let is_inter = core.frame_type == Some(FrameType::Inter);
+    let frame_type = core.frame_type.unwrap_or(FrameType::Key);
     let order_hint = core.display_order_hint().ok_or_else(|| {
         unsupported_at(
             "missing_order_hint_for_ref_update",
@@ -669,24 +663,24 @@ pub fn frame_ref_update_from_core(
     }
     Ok(reference_buffer::FrameRefUpdate {
         refresh_frame_flags,
-        order_hint,
-        order_hint_lsb,
-        implicit_output_frame: core.implicit_output_frame == Some(true),
-        immediate_output_frame: core.immediate_output_frame == Some(true),
-        width: frame_size.width,
-        height: frame_size.height,
-        base_q_idx: quantization.base_q_idx,
-        delta_q_u_ac: quantization.delta_q_u_ac,
-        delta_q_v_ac: quantization.delta_q_v_ac,
-        is_inter,
-        is_intra_frame: matches!(core.frame_type, Some(FrameType::Key | FrameType::IntraOnly)),
-        num_total_refs,
-        saved_order_hints,
-        saved_gm_params,
-        long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
-        embedded_layer_id,
-        temporal_layer_id,
-        lr_frame_filter_class_counts,
+        facts: splot_core::headers::frame::RefSlotFacts {
+            order_hint,
+            order_hint_lsb,
+            width: frame_size.width,
+            height: frame_size.height,
+            base_q_idx: quantization.base_q_idx,
+            delta_q_u_ac: quantization.delta_q_u_ac,
+            delta_q_v_ac: quantization.delta_q_v_ac,
+            implicit_output_frame: core.implicit_output_frame == Some(true),
+            immediate_output_frame: core.immediate_output_frame == Some(true),
+            frame_type,
+            long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
+            lr_frame_filter_class_counts,
+            mlayer_id: embedded_layer_id.get(),
+            tlayer_id: temporal_layer_id.get(),
+            num_total_refs,
+        },
+        saved_gm: (saved_order_hints, saved_gm_params),
         lr_banks,
     })
 }

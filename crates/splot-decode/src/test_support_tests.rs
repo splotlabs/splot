@@ -159,9 +159,7 @@ pub(crate) fn minimal_intra_sequence_and_core() -> (
 ) {
     use splot_core::annexb::parse_annex_b_obus;
     use splot_core::bitio::BitReader;
-    use splot_core::headers::frame::{
-        FrameHeaderParseInput, FrameReferenceStateView, parse_frame_header_core,
-    };
+    use splot_core::headers::frame::{FrameHeaderParseInput, parse_frame_header_core};
     use splot_core::headers::sequence::parse_sequence_header;
     use splot_core::ivf::parse_ivf_partial;
     use splot_core::span::ByteOffset;
@@ -199,7 +197,7 @@ pub(crate) fn minimal_intra_sequence_and_core() -> (
             first_picture_in_tu: true,
             active_sequence: Some(&seq),
             mfh_record: None,
-            reference_state: FrameReferenceStateView::unknown(),
+            reference_state: None,
         },
     )
     .unwrap();

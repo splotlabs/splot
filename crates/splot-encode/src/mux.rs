@@ -22,8 +22,8 @@ use splot_core::annexb::{ObuEnvelope, parse_annex_b_obus};
 use splot_core::bitio::BitReader;
 use splot_core::headers::content_interpretation::{ColorPrimariesTriple, DerivedColorInfo};
 use splot_core::headers::frame::{
-    FrameHeaderParseInput, FrameHeaderParseStatus, FrameReferenceStateView, SefTrailingBits,
-    parse_frame_header_core, parse_frame_header_prefix,
+    FrameHeaderParseInput, FrameHeaderParseStatus, RefSlotFacts, RefSlotState,
+    ReferenceHeaderState, SefTrailingBits, parse_frame_header_core, parse_frame_header_prefix,
 };
 use splot_core::headers::layer_config_record::LayerConfigurationRecord;
 use splot_core::headers::sequence::{
@@ -76,30 +76,6 @@ pub struct MuxOptions {
 struct TuDoh {
     order_hint_bits: Option<u8>,
     output_hints: Vec<(u8, Option<u32>)>,
-}
-
-struct RefOrderState {
-    lsbs: [u32; REF_SLOTS],
-    full: [u32; REF_SLOTS],
-    width: [u32; REF_SLOTS],
-    height: [u32; REF_SLOTS],
-    implicit_output: [bool; REF_SLOTS],
-    immediate_output: [bool; REF_SLOTS],
-    valid: [bool; REF_SLOTS],
-}
-
-impl Default for RefOrderState {
-    fn default() -> Self {
-        Self {
-            lsbs: [0; REF_SLOTS],
-            full: [0; REF_SLOTS],
-            width: [0; REF_SLOTS],
-            height: [0; REF_SLOTS],
-            implicit_output: [false; REF_SLOTS],
-            immediate_output: [false; REF_SLOTS],
-            valid: [false; REF_SLOTS],
-        }
-    }
 }
 
 struct ParsedSubStream<'a> {
@@ -421,7 +397,7 @@ fn parse_sub_stream<'a>(
     let mut observed_max_tile_cols = 1u32;
     let mut monotonic: Option<bool> = None;
     let mut atlas_format: Option<(BitDepthIdc, ChromaFormatIdc)> = None;
-    let mut ref_order = RefOrderState::default();
+    let mut ref_order = ReferenceHeaderState::empty(REF_SLOTS);
 
     for (tu_idx, &(start, end)) in tu_ranges.iter().enumerate() {
         let mut has_seq = false;
@@ -719,7 +695,7 @@ fn inspect_frame_obu(
     sequences: &[Option<SequenceHeader>; SEQ_SLOTS],
     mfhs: &[Option<MultiFrameHeaderRecord>; MFH_SLOTS],
     active_seq_id: &mut Option<usize>,
-    ref_order: &mut RefOrderState,
+    ref_order: &mut ReferenceHeaderState,
     observed_max_tiles: &mut u32,
     observed_max_tile_cols: &mut u32,
     tu_frame_dims: &mut Option<(u32, u32)>,
@@ -775,23 +751,14 @@ fn inspect_frame_obu(
             what: format!("truncated tile group OBU: {err}"),
         })?;
     }
-    if obu_type == ObuType::ClosedLoopKey && first_picture_in_tu {
-        *ref_order = RefOrderState::default();
-    }
     let num_refs = seq.inter.as_ref().map_or(8usize, |inter| {
         usize::from(inter.num_ref_frames).min(REF_SLOTS)
     });
-    let ref_state = FrameReferenceStateView::from_slots(
-        &ref_order.valid[..num_refs],
-        &ref_order.full[..num_refs],
-        &ref_order.width[..num_refs],
-        &ref_order.height[..num_refs],
-    )
-    .with_single_layer_order_hint_state(
-        &ref_order.lsbs[..num_refs],
-        &ref_order.implicit_output[..num_refs],
-        &ref_order.immediate_output[..num_refs],
-    );
+    if obu_type == ObuType::ClosedLoopKey && first_picture_in_tu {
+        ref_order.clk_reset(num_refs);
+    } else {
+        ref_order.num_ref_frames = num_refs as u8;
+    }
     let input = FrameHeaderParseInput {
         obu_type,
         obu_mlayer_id: obu.header.embedded_layer_id,
@@ -799,7 +766,7 @@ fn inspect_frame_obu(
         first_picture_in_tu,
         active_sequence: Some(seq),
         mfh_record,
-        reference_state: ref_state,
+        reference_state: Some(ref_order),
     };
     let core =
         parse_frame_header_core(&mut reader, &input).map_err(|err| Error::MuxInputInvalid {
@@ -837,17 +804,18 @@ fn inspect_frame_obu(
     tu_doh.order_hint_bits.get_or_insert(oh_bits);
 
     if matches!(obu_type, ObuType::LeadingSef | ObuType::RegularSef) {
-        let valid_slot = core
+        let valid_facts = core
             .frame_to_show_map_idx
             .and_then(|idx| usize::try_from(idx).ok())
-            .filter(|&idx| idx < num_refs && ref_order.valid[idx]);
-        if let Some(idx) = valid_slot {
-            *tu_frame_dims = Some((ref_order.width[idx], ref_order.height[idx]));
+            .filter(|&idx| idx < num_refs)
+            .and_then(|idx| ref_order.valid_facts(idx));
+        if let Some(facts) = valid_facts {
+            *tu_frame_dims = Some((facts.width, facts.height));
         }
         let hint = if oh_bits == 0 {
             Some(0)
         } else {
-            valid_slot.and(core.order_hint)
+            valid_facts.and(core.order_hint)
         };
         tu_doh.output_hints.push((oh_bits, hint));
         return Ok(());
@@ -862,15 +830,13 @@ fn inspect_frame_obu(
     let implicit = core.implicit_output_frame.unwrap_or(false);
     if let (Some(lsb), Some(full)) = (core.order_hint_lsb, resolved_full_hint) {
         let refresh = core.refresh_frame_flags.unwrap_or(0);
+        let mut facts = RefSlotFacts::minimal(frame_w, frame_h, full);
+        facts.order_hint_lsb = lsb;
+        facts.immediate_output_frame = immediate;
+        facts.implicit_output_frame = implicit;
         for slot in 0..num_refs {
             if refresh & (1u32 << slot) != 0 {
-                ref_order.lsbs[slot] = lsb;
-                ref_order.full[slot] = full;
-                ref_order.width[slot] = frame_w;
-                ref_order.height[slot] = frame_h;
-                ref_order.immediate_output[slot] = immediate;
-                ref_order.implicit_output[slot] = implicit;
-                ref_order.valid[slot] = true;
+                ref_order.slots[slot] = RefSlotState::Valid(facts);
             }
         }
     }

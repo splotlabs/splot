@@ -94,7 +94,7 @@ fn frame_header_core_without_sequence_is_activation_fields_only() {
         first_picture_in_tu: true,
         active_sequence: None,
         mfh_record: None,
-        reference_state: FrameReferenceStateView::unknown(),
+        reference_state: None,
     };
     let core = parse_frame_header_core(&mut reader, &input).unwrap();
     assert_eq!(core.status, FrameHeaderParseStatus::ActivationFieldsOnly);
@@ -115,7 +115,7 @@ fn frame_header_core_eof_at_cur_mfh_id() {
         first_picture_in_tu: true,
         active_sequence: None,
         mfh_record: None,
-        reference_state: FrameReferenceStateView::unknown(),
+        reference_state: None,
     };
     assert!(matches!(
         parse_frame_header_core(&mut reader, &input),
@@ -166,15 +166,14 @@ fn frame_header_core_inter_mfh_default_frame_size_uses_mfh_dims() {
     bits.bit(0); // film_grain_config(): apply_grain = 0
     let data = bits.into_bytes();
 
-    let (rv, roh, rw, rh) = one_valid_ref_64();
-    let rs = FrameReferenceStateView::from_slots(&rv, &roh, &rw, &rh);
+    let rs = one_valid_ref_64();
     let (core, _) = parse_body_with_ref(
         &data,
         ObuType::RegularTileGroup,
         false,
         &seq,
         Some(&view),
-        &rs,
+        Some(&rs),
     )
     .unwrap();
 
@@ -186,15 +185,8 @@ fn frame_header_core_inter_mfh_default_frame_size_uses_mfh_dims() {
 fn closed_loop_key_display_order_hint_is_not_extended_past_the_lsb_window() {
     let mut seq = base_seq();
     seq.inter.as_mut().unwrap().order_hint_bits = 7;
-    let valid = [true];
-    let hints = [68];
-    let lsbs = [68];
-    let implicit = [false];
-    let immediate = [true];
-    let widths = [64];
-    let heights = [64];
-    let reference_state = FrameReferenceStateView::from_slots(&valid, &hints, &widths, &heights)
-        .with_single_layer_order_hint_state(&lsbs, &implicit, &immediate);
+    let mut reference_state = ReferenceHeaderState::empty(1);
+    reference_state.slots[0] = RefSlotState::Valid(RefSlotFacts::minimal(64, 64, 68));
     assert_eq!(
         get_disp_order_hint(
             ObuType::ClosedLoopKey,
@@ -202,7 +194,7 @@ fn closed_loop_key_display_order_hint_is_not_extended_past_the_lsb_window() {
             None,
             0,
             &seq,
-            &reference_state,
+            Some(&reference_state),
             FrameLayerIds::BASE,
         ),
         Some(0)
@@ -214,7 +206,7 @@ fn closed_loop_key_display_order_hint_is_not_extended_past_the_lsb_window() {
             None,
             0,
             &seq,
-            &reference_state,
+            Some(&reference_state),
             FrameLayerIds::BASE,
         ),
         Some(128)
@@ -233,17 +225,12 @@ fn display_order_hint_filters_reference_slots_by_tlayer_dependency_map() {
         EmbeddedLayerId::from_bits(0),
     );
 
-    let valid = [true, true];
-    let hints = [10, 118];
-    let lsbs = [10, 118];
-    let implicit = [false, false];
-    let immediate = [true, true];
-    let widths = [64, 64];
-    let heights = [64, 64];
-    let tlayers = [0u8, 2u8];
-    let reference_state = FrameReferenceStateView::from_slots(&valid, &hints, &widths, &heights)
-        .with_single_layer_order_hint_state(&lsbs, &implicit, &immediate)
-        .with_tlayer_id_state(&tlayers);
+    let mut reference_state = ReferenceHeaderState::empty(2);
+    for (slot, (hint, tlayer)) in [(10, 0), (118, 2)].into_iter().enumerate() {
+        let mut f = RefSlotFacts::minimal(64, 64, hint);
+        f.tlayer_id = tlayer;
+        reference_state.slots[slot] = RefSlotState::Valid(f);
+    }
 
     assert_eq!(
         get_disp_order_hint(
@@ -252,7 +239,7 @@ fn display_order_hint_filters_reference_slots_by_tlayer_dependency_map() {
             None,
             8,
             &seq,
-            &reference_state,
+            Some(&reference_state),
             FrameLayerIds::BASE,
         ),
         Some(8)
@@ -264,7 +251,7 @@ fn display_order_hint_filters_reference_slots_by_tlayer_dependency_map() {
             None,
             8,
             &seq,
-            &reference_state,
+            Some(&reference_state),
             FrameLayerIds {
                 mlayer: EmbeddedLayerId::BASE,
                 tlayer: TemporalLayerId::from_bits(2),
@@ -288,19 +275,12 @@ fn display_order_hint_filters_reference_slots_by_mlayer_dependency_map() {
         EmbeddedLayerId::from_bits(2),
     );
 
-    let valid = [true, true];
-    let hints = [10, 118];
-    let lsbs = [10, 118];
-    let implicit = [false, false];
-    let immediate = [true, true];
-    let widths = [64, 64];
-    let heights = [64, 64];
-    let mlayers = [0u8, 2u8];
-    let tlayers = [0u8, 0u8];
-    let reference_state = FrameReferenceStateView::from_slots(&valid, &hints, &widths, &heights)
-        .with_single_layer_order_hint_state(&lsbs, &implicit, &immediate)
-        .with_mlayer_id_state(&mlayers)
-        .with_tlayer_id_state(&tlayers);
+    let mut reference_state = ReferenceHeaderState::empty(2);
+    for (slot, (hint, mlayer)) in [(10, 0), (118, 2)].into_iter().enumerate() {
+        let mut f = RefSlotFacts::minimal(64, 64, hint);
+        f.mlayer_id = mlayer;
+        reference_state.slots[slot] = RefSlotState::Valid(f);
+    }
 
     assert_eq!(
         get_disp_order_hint(
@@ -309,7 +289,7 @@ fn display_order_hint_filters_reference_slots_by_mlayer_dependency_map() {
             None,
             8,
             &seq,
-            &reference_state,
+            Some(&reference_state),
             FrameLayerIds {
                 mlayer: EmbeddedLayerId::from_bits(1),
                 tlayer: TemporalLayerId::BASE,
@@ -324,7 +304,7 @@ fn display_order_hint_filters_reference_slots_by_mlayer_dependency_map() {
             None,
             8,
             &seq,
-            &reference_state,
+            Some(&reference_state),
             FrameLayerIds {
                 mlayer: EmbeddedLayerId::from_bits(2),
                 tlayer: TemporalLayerId::BASE,

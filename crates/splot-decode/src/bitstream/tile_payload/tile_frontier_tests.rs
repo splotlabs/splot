@@ -25,7 +25,8 @@ fn temporal_frame_wiener_ns_without_local_bank_keeps_lr_unit_syntax_enabled() {
         1,
         [0; 3],
         &[&[], &[], &[]],
-        splot_core::headers::frame::LrTemporalReferenceView::unknown(&[0]),
+        &[0],
+        None,
     )
     .unwrap();
 
@@ -60,7 +61,8 @@ fn switchable_luma_without_frame_filter_keeps_lr_unit_syntax_enabled() {
         1,
         [0; 3],
         &[&[], &[], &[]],
-        splot_core::headers::frame::LrTemporalReferenceView::unknown(&[0]),
+        &[0],
+        None,
     )
     .unwrap();
 

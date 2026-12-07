@@ -20,6 +20,7 @@ pub mod info;
 pub mod inter;
 pub mod inter_shared_tail;
 mod quant;
+pub mod ref_state;
 pub mod restoration;
 mod segmentation;
 pub mod size;
@@ -46,8 +47,8 @@ pub use global_motion::{
     inverse_recenter, parse_global_motion_params, read_global_param, scale_warp_model,
 };
 pub use info::{
-    FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameReferenceStateView,
-    FrameType, SefTrailingBits, parse_frame_header_core, parse_frame_header_core_observed,
+    FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType, SefTrailingBits,
+    parse_frame_header_core, parse_frame_header_core_observed,
 };
 pub use info::{init_core_from_prefix, parse_core_body, parse_core_body_in_layers};
 pub use inter::{
@@ -61,14 +62,17 @@ pub use quant::{
     get_qindex, parse_delta_q_params, parse_lossless_info, parse_quantization_params,
     parse_setup_qm_params, read_delta_q,
 };
+pub use ref_state::{
+    IDENTITY_GLOBAL_MOTION, RefSlotFacts, RefSlotState, ReferenceHeaderState, is_key_or_switch,
+};
 #[cfg(any(test, feature = "bitstream-writer"))]
 pub use restoration::write_frame_wiener_ns_filter;
 pub use restoration::{
     CCSO_BAND_NUM, CcsoOffsets, CcsoParams, CcsoPlaneParams, DECODE_NUM_FILTER_CLASSES,
-    FrameRestorationType, LrGeometry, LrParams, LrPlaneParams, LrTemporalReferenceView,
-    MAX_CCSO_OFFSETS, MAX_WIENER_NS_CLASSES, SlotFrameFilterTaps, WienerNsCoeffs,
-    WienerNsFrameFilterBank, WienerNsFrameFilterClass, ccso_quant_step, parse_ccso_params,
-    parse_lr_params, parse_lr_params_for_inter, wiener_ns_coeff_range, wiener_ns_tap_present,
+    FrameRestorationType, LrGeometry, LrParams, LrPlaneParams, MAX_CCSO_OFFSETS,
+    MAX_WIENER_NS_CLASSES, SlotFrameFilterTaps, WienerNsCoeffs, WienerNsFrameFilterBank,
+    WienerNsFrameFilterClass, ccso_quant_step, parse_ccso_params, parse_lr_params,
+    parse_lr_params_for_inter, wiener_ns_coeff_range, wiener_ns_tap_present,
 };
 pub use restoration::{
     CCSO_INPUT_INTERVAL, RESTORATION_TILESIZE_MAX, default_restoration_size, lr_plane_tool_table,

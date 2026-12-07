@@ -52,14 +52,7 @@ fn reparse_core(core: &FrameHeaderCore, view: &SequenceHeader) -> FrameHeaderCor
     let prefix =
         parse_frame_header_prefix(&mut reader, ObuType::ClosedLoopKey, Some(true)).unwrap();
     let mut reparsed = init_core_from_prefix(&prefix, ObuType::ClosedLoopKey, true);
-    parse_core_body(
-        &mut reader,
-        &mut reparsed,
-        view,
-        None,
-        &FrameReferenceStateView::unknown(),
-    )
-    .unwrap();
+    parse_core_body(&mut reader, &mut reparsed, view, None, None).unwrap();
     reparsed.consumed_bits = reader.consumed_bits();
     reparsed
 }
@@ -947,14 +940,7 @@ fn uniform_tiles_round_trip_through_header_and_tile_group() {
         let prefix =
             parse_frame_header_prefix(&mut reader, ObuType::ClosedLoopKey, Some(true)).unwrap();
         let mut header = init_core_from_prefix(&prefix, ObuType::ClosedLoopKey, true);
-        parse_core_body(
-            &mut reader,
-            &mut header,
-            &view,
-            None,
-            &FrameReferenceStateView::unknown(),
-        )
-        .unwrap();
+        parse_core_body(&mut reader, &mut header, &view, None, None).unwrap();
         assert_eq!(header.tile_info, core.tile_info);
         let layout = splot_core::headers::tile_group::TileGroupLayout::new(
             cols,
@@ -1058,8 +1044,7 @@ fn explicit_tiles_round_trip_and_bad_starts_are_refused() {
         let prefix =
             parse_frame_header_prefix(&mut reader, ObuType::ClosedLoopKey, Some(true)).unwrap();
         let mut header = init_core_from_prefix(&prefix, ObuType::ClosedLoopKey, true);
-        let unknown = FrameReferenceStateView::unknown();
-        assert!(parse_core_body(&mut reader, &mut header, &view, None, &unknown).is_err());
+        assert!(parse_core_body(&mut reader, &mut header, &view, None, None).is_err());
 
         let bad_cols = |values: &[u32]| FrameTiles {
             explicit: Some([starts(values), rows]),
@@ -1256,8 +1241,7 @@ fn plane_delta_q_reaches_the_parsed_headers() {
                         .and_then(|prefix| {
                             let mut core =
                                 init_core_from_prefix(&prefix, ObuType::ClosedLoopKey, true);
-                            let refs = FrameReferenceStateView::unknown();
-                            parse_core_body(&mut cut, &mut core, &view, None, &refs)?;
+                            parse_core_body(&mut cut, &mut core, &view, None, None)?;
                             Ok(core.status)
                         });
                 let complete = FrameHeaderParseStatus::IntraHeaderComplete;
@@ -2165,13 +2149,7 @@ fn order_hint_bits_and_hidden_key_header_round_trip_and_reject_invalid() {
         let parsed = parse_frame_header_prefix(&mut r, ObuType::ClosedLoopKey, Some(true))
             .and_then(|prefix| {
                 let mut core = init_core_from_prefix(&prefix, ObuType::ClosedLoopKey, true);
-                parse_core_body(
-                    &mut r,
-                    &mut core,
-                    &view,
-                    None,
-                    &FrameReferenceStateView::unknown(),
-                )?;
+                parse_core_body(&mut r, &mut core, &view, None, None)?;
                 Ok(core)
             });
         assert!(
@@ -2311,7 +2289,7 @@ fn film_grain_slots_and_fgm_ids_round_trip() {
                 first_picture_in_tu: true,
                 active_sequence: Some(&seq),
                 mfh_record: None,
-                reference_state: FrameReferenceStateView::unknown(),
+                reference_state: None,
             },
         )
         .unwrap();
@@ -2352,21 +2330,10 @@ fn film_grain_slots_and_fgm_ids_round_trip() {
         .is_err()
     );
 
-    let (valid, hints, widths, heights, base_q, shown, hidden, counters) = (
-        [true, false, false, false, false, false, false, false],
-        [0u32; 8],
-        [64u32; 8],
-        [64u32; 8],
-        [60u32; 8],
-        [true; 8],
-        [false; 8],
-        [0u32; 8],
-    );
-    let refs = FrameReferenceStateView::from_slots_with_base_q_idx(
-        &valid, &hints, &widths, &heights, &base_q,
-    )
-    .with_single_layer_order_hint_state(&hints, &hidden, &shown)
-    .with_primary_reference_state(&counters, &hidden);
+    let mut refs = splot_core::headers::frame::ReferenceHeaderState::empty(8);
+    let mut facts = splot_core::headers::frame::RefSlotFacts::minimal(64, 64, 0);
+    facts.base_q_idx = 60;
+    refs.slots[0] = splot_core::headers::frame::RefSlotState::Valid(facts);
     let inter_params = InterFrameParams {
         base_q_idx: 90,
         order_hint: 1,

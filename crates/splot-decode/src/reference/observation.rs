@@ -169,8 +169,8 @@ impl DecodeObserver for CaptureReferences {
                 && reference_is_scaled(
                     picture.frame_size.width as i32,
                     picture.frame_size.height as i32,
-                    update.width as i32,
-                    update.height as i32,
+                    update.facts.width as i32,
+                    update.facts.height as i32,
                 )
             {
                 scaled_slots |= 1 << slot;
@@ -182,7 +182,7 @@ impl DecodeObserver for CaptureReferences {
             extended_layer_id: frame.extended_layer_id,
             embedded_layer_id: frame.embedded_layer_id,
             temporal_layer_id: frame.temporal_layer_id,
-            frame_size: FrameSize::new(update.width, update.height),
+            frame_size: FrameSize::new(update.facts.width, update.facts.height),
             before,
             after: reference.snapshot(frames),
             refresh_frame_flags: update.refresh_frame_flags,

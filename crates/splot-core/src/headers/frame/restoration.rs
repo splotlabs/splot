@@ -138,40 +138,6 @@ pub struct LrGeometry {
 /// Retained frame-level Wiener-NS filter taps for one reference slot, per plane, from the decoder's § 7.23 reference buffer.
 pub type SlotFrameFilterTaps = [crate::tile::InlineVec<WienerNsCoeffs, MAX_WIENER_NS_CLASSES>; 3];
 
-/// Reference-frame Wiener-NS state used by the inter `lr_params()` temporal-copy arm.
-#[derive(Debug, Clone, Copy)]
-pub struct LrTemporalReferenceView<'a> {
-    ref_frame_idx: &'a [u32],
-    class_counts_by_slot: Option<&'a [[u8; 3]]>,
-    filter_taps_by_slot: Option<&'a [SlotFrameFilterTaps]>,
-}
-
-impl<'a> LrTemporalReferenceView<'a> {
-    /// Builds a view with no retained filter state.
-    #[must_use]
-    pub const fn unknown(ref_frame_idx: &'a [u32]) -> Self {
-        Self {
-            ref_frame_idx,
-            class_counts_by_slot: None,
-            filter_taps_by_slot: None,
-        }
-    }
-
-    /// Builds a view over retained per-slot filter counts and coefficients.
-    #[must_use]
-    pub const fn new(
-        ref_frame_idx: &'a [u32],
-        class_counts_by_slot: Option<&'a [[u8; 3]]>,
-        filter_taps_by_slot: Option<&'a [SlotFrameFilterTaps]>,
-    ) -> Self {
-        Self {
-            ref_frame_idx,
-            class_counts_by_slot,
-            filter_taps_by_slot,
-        }
-    }
-}
-
 impl LrGeometry {
     /// Derives the geometry from the frame `SbSize` and the sequence `chroma_format_idc`
     /// (AV2 § 6.4.1, mirror :340-346).
@@ -249,7 +215,8 @@ pub(crate) fn parse_lr_params_with_reader<O: SyntaxObserver>(
         0,
         [0; 3],
         &[&[], &[], &[]],
-        LrTemporalReferenceView::unknown(&[]),
+        &[],
+        None,
     )
 }
 
@@ -267,7 +234,8 @@ pub fn parse_lr_params_for_inter(
     num_ref_frames: u32,
     reference_filter_counts: [usize; 3],
     reference_filter_taps: &[&[Option<&[i16]>]; 3],
-    temporal_references: LrTemporalReferenceView<'_>,
+    ref_frame_idx: &[u32],
+    reference_state: Option<&super::ReferenceHeaderState>,
 ) -> Result<LrParams> {
     SyntaxReader::with_noop(reader, |sr| {
         parse_lr_params_for_inter_with_reader(
@@ -279,7 +247,8 @@ pub fn parse_lr_params_for_inter(
             num_ref_frames,
             reference_filter_counts,
             reference_filter_taps,
-            temporal_references,
+            ref_frame_idx,
+            reference_state,
         )
     })
 }
@@ -294,7 +263,8 @@ pub(crate) fn parse_lr_params_for_inter_with_reader<O: SyntaxObserver>(
     num_ref_frames: u32,
     reference_filter_counts: [usize; 3],
     reference_filter_taps: &[&[Option<&[i16]>]; 3],
-    temporal_references: LrTemporalReferenceView<'_>,
+    ref_frame_idx: &[u32],
+    reference_state: Option<&super::ReferenceHeaderState>,
 ) -> Result<LrParams> {
     sr.in_struct("lr_params", Some("5.18.7.11"), |sr| {
         if coded_lossless || !filter.enable_restoration {
@@ -421,7 +391,8 @@ pub(crate) fn parse_lr_params_for_inter_with_reader<O: SyntaxObserver>(
                     plane_params,
                     plane,
                     temporal_ref_indices.get(plane).copied().unwrap_or(0),
-                    temporal_references,
+                    ref_frame_idx,
+                    reference_state,
                 );
             } else {
                 let classes = plane_params.num_filter_classes.unwrap_or(1);
@@ -452,21 +423,22 @@ fn copy_temporal_frame_filter(
     plane_params: &mut LrPlaneParams,
     plane: usize,
     reference_index: usize,
-    references: LrTemporalReferenceView<'_>,
+    ref_frame_idx: &[u32],
+    reference_state: Option<&super::ReferenceHeaderState>,
 ) {
-    let Some(slot) = references
-        .ref_frame_idx
+    let Some(state) = reference_state else {
+        return;
+    };
+    let Some(slot) = ref_frame_idx
         .get(reference_index)
         .and_then(|slot| usize::try_from(*slot).ok())
     else {
         return;
     };
-    let Some(counts) = references
-        .class_counts_by_slot
-        .and_then(|counts| counts.get(slot))
-    else {
+    let Some(facts) = state.valid_facts(slot) else {
         return;
     };
+    let counts = facts.lr_frame_filter_class_counts;
     let ref_plane = if counts.get(plane).copied().unwrap_or(0) > 0 {
         plane
     } else if plane == 1 {
@@ -484,9 +456,8 @@ fn copy_temporal_frame_filter(
         plane_params.num_filter_classes = Some(class_count);
     }
     let class_count = usize::from(class_count);
-    let Some(classes) = references
-        .filter_taps_by_slot
-        .and_then(|slots| slots.get(slot))
+    let Some(classes) = state
+        .lr_filter_taps(slot)
         .and_then(|planes| planes.get(ref_plane))
         .filter(|classes| classes.len() >= class_count)
     else {
@@ -966,7 +937,8 @@ mod tests {
             1,
             [0; 3],
             &[&[], &[], &[]],
-            LrTemporalReferenceView::unknown(&[0]),
+            &[0],
+            None,
         )
         .unwrap();
         assert!(params.planes[0].frame_filters_on);
@@ -996,7 +968,8 @@ mod tests {
             1,
             [1, 0, 0],
             &[&[None], &[], &[]],
-            LrTemporalReferenceView::unknown(&[0]),
+            &[0],
+            None,
         )
         .unwrap_err();
         assert!(matches!(
@@ -1019,11 +992,16 @@ mod tests {
         bits.bit(1); // lr_luma_use_half_size
         let data = bits.into_bytes();
         let mut r = reader(&data);
-        let counts = [[1, 0, 0], [2, 0, 0]];
-        let taps = [
+        let mut state = super::super::ReferenceHeaderState::empty(2);
+        for (slot, counts) in [(0, [1, 0, 0]), (1, [2, 0, 0])] {
+            let mut f = super::super::RefSlotFacts::minimal(64, 64, slot as u32);
+            f.lr_frame_filter_class_counts = counts;
+            state.slots[slot] = super::super::RefSlotState::Valid(f);
+        }
+        state.lr_frame_filter_taps = Some(std::sync::Arc::from([
             slot_taps([&[&[1; 16]], &[], &[]]),
             slot_taps([&[&[3; 16], &[7; 16]], &[], &[]]),
-        ];
+        ]));
         let params = parse_lr_params_for_inter(
             &mut r,
             false,
@@ -1033,7 +1011,8 @@ mod tests {
             2,
             [0; 3],
             &[&[], &[], &[]],
-            LrTemporalReferenceView::new(&[0, 1], Some(&counts), Some(&taps)),
+            &[0, 1],
+            Some(&state),
         )
         .unwrap();
         assert!(params.planes[0].frame_filters_on);
@@ -1060,9 +1039,12 @@ mod tests {
 
     #[test]
     fn temporal_filter_copy_uses_alternate_chroma_and_rejects_short_bank() {
-        let counts = [[2, 0, 1]];
-        let taps = [slot_taps([&[], &[], &[&[9; 8]]])];
-        let references = LrTemporalReferenceView::new(&[0], Some(&counts), Some(&taps));
+        let mut state = super::super::ReferenceHeaderState::empty(1);
+        let mut f = super::super::RefSlotFacts::minimal(64, 64, 0);
+        f.lr_frame_filter_class_counts = [2, 0, 1];
+        state.slots[0] = super::super::RefSlotState::Valid(f);
+        state.lr_frame_filter_taps =
+            Some(std::sync::Arc::from([slot_taps([&[], &[], &[&[9; 8]]])]));
         let mut chroma = LrPlaneParams {
             restoration_type: FrameRestorationType::WienerNonsep,
             frame_filters_on: true,
@@ -1070,7 +1052,7 @@ mod tests {
             frame_filter_bank: None,
             rst_ref_pic_idx: None,
         };
-        copy_temporal_frame_filter(&mut chroma, 1, 0, references);
+        copy_temporal_frame_filter(&mut chroma, 1, 0, &[0], Some(&state));
         let bank = chroma
             .frame_filter_bank
             .as_ref()
@@ -1084,7 +1066,7 @@ mod tests {
             frame_filter_bank: None,
             rst_ref_pic_idx: None,
         };
-        copy_temporal_frame_filter(&mut luma, 0, 0, references);
+        copy_temporal_frame_filter(&mut luma, 0, 0, &[0], Some(&state));
         assert_eq!(luma.num_filter_classes, Some(2));
         assert!(luma.frame_filter_bank.is_none());
     }

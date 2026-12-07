@@ -13,7 +13,8 @@ use common::{splot, temp_input, temp_output};
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{
-    FrameHeaderParseInput, FrameReferenceStateView, parse_frame_header_core,
+    FrameHeaderParseInput, FrameType, RefSlotFacts, RefSlotState, ReferenceHeaderState,
+    parse_frame_header_core,
 };
 use splot_core::headers::sequence::{SequenceHeader, parse_sequence_header};
 use splot_core::headers::tile_group::{TileGroupLayout, parse_tile_group_structure_with_bru};
@@ -32,16 +33,7 @@ fn inspect_ivf_bru_frames(ivf_bytes: &[u8]) -> (bool, Vec<ParsedBruFrame>) {
     assert!(ivf.error.is_none(), "{:?}", ivf.error);
     let mut enable_bru = false;
     let mut seq_hdr: Option<SequenceHeader> = None;
-    let mut ref_valid = [false; 16];
-    let mut ref_oh = [0u32; 16];
-    let mut ref_hidden = [false; 16];
-    let mut ref_shown = [false; 16];
-    let mut ref_counter = [0u32; 16];
-    let mut ref_base_q = [0u32; 16];
-    let mut ref_width = [0u32; 16];
-    let mut ref_height = [0u32; 16];
-    let mut ref_is_inter = [false; 16];
-    let mut counter = 1u32;
+    let mut ref_state = ReferenceHeaderState::empty(16);
     let mut frames = Vec::new();
 
     for frame in &ivf.frames {
@@ -53,26 +45,13 @@ fn inspect_ivf_bru_frames(ivf_bytes: &[u8]) -> (bool, Vec<ParsedBruFrame>) {
                     let mut r = BitReader::new(obu.payload, ByteOffset::new(0));
                     let seq = parse_sequence_header(&mut r).expect("sequence header");
                     enable_bru = seq.inter.as_ref().is_some_and(|i| i.enable_bru);
-                    let w = seq.general.max_frame_width.get();
-                    let h = seq.general.max_frame_height.get();
-                    ref_valid = [false; 16];
-                    ref_width = [w; 16];
-                    ref_height = [h; 16];
+                    ref_state = ReferenceHeaderState::empty(16);
                     seq_hdr = Some(seq);
                 }
                 ObuType::ClosedLoopKey | ObuType::RegularTileGroup => {
                     let seq = seq_hdr.as_ref().expect("sequence header before frame");
                     let mut r = BitReader::new(obu.payload, ByteOffset::new(0));
                     assert_eq!(r.read_bit().expect("is_first_tile_group"), 1);
-                    let ref_view = FrameReferenceStateView::from_slots_with_base_q_idx(
-                        &ref_valid,
-                        &ref_oh,
-                        &ref_width,
-                        &ref_height,
-                        &ref_base_q,
-                    )
-                    .with_single_layer_order_hint_state(&ref_oh, &ref_hidden, &ref_shown)
-                    .with_primary_reference_state(&ref_counter, &ref_is_inter);
                     let input = FrameHeaderParseInput {
                         obu_type: obu.header.obu_type,
                         obu_mlayer_id: EmbeddedLayerId::BASE,
@@ -80,7 +59,7 @@ fn inspect_ivf_bru_frames(ivf_bytes: &[u8]) -> (bool, Vec<ParsedBruFrame>) {
                         first_picture_in_tu: true,
                         active_sequence: Some(seq),
                         mfh_record: None,
-                        reference_state: ref_view,
+                        reference_state: Some(&ref_state),
                     };
                     let core = parse_frame_header_core(&mut r, &input).expect("frame header");
                     let mut tile_actives = Vec::new();
@@ -107,29 +86,24 @@ fn inspect_ivf_bru_frames(ivf_bytes: &[u8]) -> (bool, Vec<ParsedBruFrame>) {
                     let is_inter = obu.header.obu_type == ObuType::RegularTileGroup;
                     let oh = core.display_order_hint().unwrap_or(0);
                     let q = core.quantization_params.map_or(0, |qp| qp.base_q_idx);
-                    if !is_inter {
-                        ref_valid = [false; 16];
-                        ref_valid[0] = true;
-                        ref_oh[0] = oh;
-                        ref_shown[0] = true;
-                        ref_hidden[0] = false;
-                        ref_counter[0] = counter;
-                        ref_base_q[0] = q;
-                        ref_is_inter[0] = false;
+                    let mut facts = RefSlotFacts::minimal(
+                        seq.general.max_frame_width.get(),
+                        seq.general.max_frame_height.get(),
+                        oh,
+                    );
+                    facts.base_q_idx = q;
+                    facts.frame_type = if is_inter {
+                        FrameType::Inter
                     } else {
-                        for slot in 0..16 {
-                            if (refreshed >> slot) & 1 == 1 {
-                                ref_valid[slot] = true;
-                                ref_oh[slot] = oh;
-                                ref_shown[slot] = true;
-                                ref_hidden[slot] = false;
-                                ref_counter[slot] = counter;
-                                ref_base_q[slot] = q;
-                                ref_is_inter[slot] = true;
-                            }
-                        }
+                        FrameType::Key
+                    };
+                    if !is_inter {
+                        ref_state.clk_reset(16);
+                        ref_state.slots[0] = RefSlotState::Valid(facts);
+                        ref_state.counters[0] = ref_state.advance_counter();
+                    } else {
+                        ref_state.apply_refresh(refreshed, false, facts);
                     }
-                    counter += 1;
                 }
                 _ => {}
             }

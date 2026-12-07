@@ -1,11 +1,23 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use super::super::ref_state::{RefSlotFacts, RefSlotState, ReferenceHeaderState};
 use super::*;
 use crate::headers::sequence::MLayerDependencyMap;
 use crate::span::ByteOffset;
 
 use crate::test_bits::Bits;
+
+fn test_ref_state(slots: &[(usize, u32, u32, u32, u32)]) -> ReferenceHeaderState {
+    let mut state = ReferenceHeaderState::empty(NUM_REF_FRAMES);
+    for &(idx, w, h, oh, q) in slots {
+        let mut f = RefSlotFacts::minimal(w, h, oh);
+        f.base_q_idx = q;
+        state.slots[idx] = RefSlotState::Valid(f);
+        state.counters[idx] = idx as u32;
+    }
+    state
+}
 
 fn inter_seq() -> SequenceHeader {
     let mut seq = SequenceHeader::minimal_intra(4096, 2304).unwrap();
@@ -60,15 +72,8 @@ fn frame_max_drl_bits_round_trips_the_reference_quniform_code_for_all_defaults()
             seq.inter.as_mut().unwrap().allow_frame_max_drl_bits = true;
             seq.inter.as_mut().unwrap().seq_max_drl_bits_minus_1 = seq_minus_1;
             let mut control = InterControl::default();
-            parse_inter_control_into(
-                &mut reader,
-                &seq,
-                &inter_ctx(),
-                &FrameReferenceStateView::unknown(),
-                false,
-                &mut control,
-            )
-            .unwrap();
+            parse_inter_control_into(&mut reader, &seq, &inter_ctx(), None, false, &mut control)
+                .unwrap();
             assert_eq!(control.max_drl_bits_minus_1, Some(frame_minus_1));
             assert_eq!(reader.consumed_bits(), expected_consumed);
             assert_eq!(control.stop, Some(InterStop::ReachedSharedTail));
@@ -124,15 +129,8 @@ fn inter_mv_precision_paths_preserve_following_bit_alignment() {
             seq.screen_content.as_mut().unwrap().seq_force_integer_mv = 1;
         }
         let mut control = InterControl::default();
-        parse_inter_control_into(
-            &mut reader,
-            &seq,
-            &inter_ctx(),
-            &FrameReferenceStateView::unknown(),
-            false,
-            &mut control,
-        )
-        .unwrap();
+        parse_inter_control_into(&mut reader, &seq, &inter_ctx(), None, false, &mut control)
+            .unwrap();
 
         assert_eq!(control.mv_precision, Some(expected));
         assert_eq!(expected.av2_code(), code);
@@ -169,9 +167,8 @@ fn inter_explicit_map_parses_through_to_shared_tail() {
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let seq = inter_seq();
     let ctx = inter_ctx();
-    let rs = FrameReferenceStateView::unknown();
     let mut control = InterControl::default();
-    parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control).unwrap();
+    parse_inter_control_into(&mut reader, &seq, &ctx, None, false, &mut control).unwrap();
 
     assert_eq!(control.signal_primary_ref_frame, Some(true));
     assert_eq!(control.primary_ref_frame, Some(2));
@@ -222,18 +219,9 @@ fn bridge_overwrite_uses_short_refresh_flag_syntax() {
         order_hint: Some(0),
         ras_long_term_ref_mask: None,
     };
-    let mut valid = [false; NUM_REF_FRAMES];
-    valid[2] = true;
-    let order_hints = [0; NUM_REF_FRAMES];
-    let mut widths = [0; NUM_REF_FRAMES];
-    let mut heights = [0; NUM_REF_FRAMES];
-    widths[2] = 1280;
-    heights[2] = 720;
-    let state = FrameReferenceStateView::from_slots(&valid, &order_hints, &widths, &heights);
-
+    let state = test_ref_state(&[(2, 1280, 720, 0, 0)]);
     let mut control = InterControl::default();
-
-    parse_inter_control_into(&mut reader, &seq, &ctx, &state, false, &mut control).unwrap();
+    parse_inter_control_into(&mut reader, &seq, &ctx, Some(&state), false, &mut control).unwrap();
 
     assert_eq!(control.refresh_frame_flags, Some(1 << 5));
     assert_eq!(control.frame_size, Some(FrameSize::new(1280, 720)));
@@ -272,9 +260,8 @@ fn reached_shared_tail_consumes_disable_cdf_update(disable_cdf_update_bit: u8) {
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let seq = inter_seq();
     let ctx = inter_ctx();
-    let rs = FrameReferenceStateView::unknown();
     let mut control = InterControl::default();
-    parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control).unwrap();
+    parse_inter_control_into(&mut reader, &seq, &ctx, None, false, &mut control).unwrap();
 
     assert_eq!(control.stop, Some(InterStop::ReachedSharedTail));
     assert_eq!(
@@ -332,9 +319,8 @@ fn opfl_refine_auto_preserves_following_bit_alignment() {
         let mut seq = inter_seq();
         seq.inter.as_mut().unwrap().enable_opfl_refine = REFINE_AUTO;
         let ctx = inter_ctx();
-        let rs = FrameReferenceStateView::unknown();
         let mut control = InterControl::default();
-        parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control).unwrap();
+        parse_inter_control_into(&mut reader, &seq, &ctx, None, false, &mut control).unwrap();
         assert_eq!(control.tip_frame_mode, Some(TipFrameMode::Disabled));
         assert_eq!(control.opfl_refine_type, Some(expected));
         assert_eq!(control.allow_intrabc, Some(false));
@@ -358,9 +344,8 @@ fn inter_implicit_map_stops_unmodeled() {
     let mut seq = inter_seq();
     seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
     let ctx = inter_ctx();
-    let rs = FrameReferenceStateView::unknown();
     let mut control = InterControl::default();
-    parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control).unwrap();
+    parse_inter_control_into(&mut reader, &seq, &ctx, None, false, &mut control).unwrap();
     assert_eq!(control.explicit_ref_frame_map, Some(false));
     assert_eq!(control.num_total_refs, None);
     assert_eq!(control.stop, Some(InterStop::UnmodeledDerivation));
@@ -389,16 +374,9 @@ fn inter_implicit_map_one_valid_slot_reaches_shared_tail() {
     seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
     let mut ctx = inter_ctx();
     ctx.default_frame_size = Some(FrameSize::new(64, 64));
-    let mut ref_valid = [false; NUM_REF_FRAMES];
-    ref_valid[0] = true;
-    let ref_oh = [0u32; NUM_REF_FRAMES];
-    let mut ref_w = [0u32; NUM_REF_FRAMES];
-    let mut ref_h = [0u32; NUM_REF_FRAMES];
-    ref_w[0] = 64;
-    ref_h[0] = 64;
-    let rs = FrameReferenceStateView::from_slots(&ref_valid, &ref_oh, &ref_w, &ref_h);
+    let rs = test_ref_state(&[(0, 64, 64, 0, 0)]);
     let mut control = InterControl::default();
-    parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control).unwrap();
+    parse_inter_control_into(&mut reader, &seq, &ctx, Some(&rs), false, &mut control).unwrap();
     assert_eq!(control.explicit_ref_frame_map, Some(false));
     assert_eq!(control.num_total_refs, Some(1));
     assert_eq!(control.ref_frame_idx, vec![0]);
@@ -408,8 +386,6 @@ fn inter_implicit_map_one_valid_slot_reaches_shared_tail() {
     assert_eq!(control.stop, Some(InterStop::ReachedSharedTail));
 }
 
-/// AV2 § 7.7 — the implicit map with no valid slot derives `NumTotalRefs == 0` and reaches
-/// the shared tail (`ref_frame_idx` empty); the gate admits the zero-reference case too.
 #[test]
 fn inter_implicit_map_no_valid_slot_reaches_shared_tail_with_zero_refs() {
     let mut bits = Bits::default();
@@ -427,54 +403,14 @@ fn inter_implicit_map_no_valid_slot_reaches_shared_tail_with_zero_refs() {
     let mut seq = inter_seq();
     seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
     let ctx = inter_ctx();
-    let ref_valid = [false; NUM_REF_FRAMES];
-    let ref_oh = [0u32; NUM_REF_FRAMES];
-    let ref_w = [0u32; NUM_REF_FRAMES];
-    let ref_h = [0u32; NUM_REF_FRAMES];
-    let rs = FrameReferenceStateView::from_slots(&ref_valid, &ref_oh, &ref_w, &ref_h);
+    let rs = ReferenceHeaderState::empty(NUM_REF_FRAMES);
     let mut control = InterControl::default();
-    parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control).unwrap();
+    parse_inter_control_into(&mut reader, &seq, &ctx, Some(&rs), false, &mut control).unwrap();
     assert_eq!(control.num_total_refs, Some(0));
     assert!(control.ref_frame_idx.is_empty());
     assert_eq!(control.stop, Some(InterStop::ReachedSharedTail));
 }
 
-/// AV2 § 7.7 — the implicit map with two valid slots stays an UnmodeledDerivation
-/// stop (the § 7.7 ranking needs the unmodeled RefBaseQIdx / RefCounter / layer scoring).
-#[test]
-fn inter_implicit_map_two_valid_slots_stops_unmodeled() {
-    for (second_slot, order_hint) in [(2, 0), (1, 10)] {
-        let mut bits = Bits::default();
-        bits.bit(0); // signal_primary_ref_frame
-        bits.bit(0); // disable_cross_frame_cdf_init
-        bits.f(0, 8); // refresh_frame_flags f(8)
-        let data = bits.into_bytes();
-        let mut reader = BitReader::new(&data, ByteOffset::new(0));
-        let mut seq = inter_seq();
-        seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
-        let mut ctx = inter_ctx();
-        ctx.order_hint = Some(order_hint);
-        let mut ref_valid = [false; NUM_REF_FRAMES];
-        ref_valid[0] = true;
-        ref_valid[second_slot] = true;
-        let ref_oh = [0u32; NUM_REF_FRAMES];
-        let ref_w = [64u32; NUM_REF_FRAMES];
-        let ref_h = [64u32; NUM_REF_FRAMES];
-        let rs = FrameReferenceStateView::from_slots(&ref_valid, &ref_oh, &ref_w, &ref_h);
-        let mut control = InterControl::default();
-        parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control).unwrap();
-        assert_eq!(control.num_total_refs, None);
-        assert_eq!(control.stop, Some(InterStop::UnmodeledDerivation));
-    }
-}
-
-/// AV2 § 7.7 — with `RefBaseQIdx` modeled, the implicit map over two valid slots is
-/// derived exactly (the multi-reference brick `DECODE-INTER-MULTIREF-RUNTIME`). This
-/// is the parser-side proof that `from_slots_with_base_q_idx` lifts the at-most-one
-/// gate: with order_hint 10, slot 0 (oh 8, q 40) and slot 1 (oh 5, q 40), both past
-/// references at equal dims, § 7.7 ranks slot 0 (score -248) before slot 1 (-220), so
-/// `NumTotalRefs == 2` and `ref_frame_idx == [0, 1]`, mirroring the
-/// `get_ref_frames::two_distinct_refs_rank_by_score` table-level worked example.
 #[test]
 fn inter_implicit_map_two_valid_slots_with_base_q_idx_ranks_exact() {
     let mut bits = Bits::default();
@@ -494,35 +430,16 @@ fn inter_implicit_map_two_valid_slots_with_base_q_idx_ranks_exact() {
     seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
     let mut ctx = inter_ctx();
     ctx.order_hint = Some(10);
-    let mut ref_valid = [false; NUM_REF_FRAMES];
-    ref_valid[0] = true;
-    ref_valid[1] = true;
-    let mut ref_oh = [0u32; NUM_REF_FRAMES];
-    ref_oh[0] = 8;
-    ref_oh[1] = 5;
-    let ref_w = [4096u32; NUM_REF_FRAMES];
-    let ref_h = [2304u32; NUM_REF_FRAMES];
-    let mut ref_q = [0u32; NUM_REF_FRAMES];
-    ref_q[0] = 40;
-    ref_q[1] = 40;
-    let rs = FrameReferenceStateView::from_slots_with_base_q_idx(
-        &ref_valid, &ref_oh, &ref_w, &ref_h, &ref_q,
-    );
+    let rs = test_ref_state(&[(0, 4096, 2304, 8, 40), (1, 4096, 2304, 5, 40)]);
     let mut control = InterControl::default();
-    parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control).unwrap();
+    parse_inter_control_into(&mut reader, &seq, &ctx, Some(&rs), false, &mut control).unwrap();
     assert_eq!(control.num_total_refs, Some(2));
     assert_eq!(control.ref_frame_idx, vec![0, 1]);
     assert_eq!(control.stop, Some(InterStop::ReachedSharedTail));
 }
 
-/// AV2 § 7.7 — incomplete ranking inputs over two valid slots stay an
-/// `UnmodeledDerivation` stop even though `RefBaseQIdx` is present: a `RefOrderHint`
-/// slice shorter than the active reference-slot count cannot cover both valid slots, so
-/// `derive_implicit_ref_map` must not silently default the missing slot's order hint to
-/// zero and derive `ref_frame_idx` from fabricated state. This is the parser-side proof
-/// of the `DECODE-INTER-MULTIREF-RUNTIME` completeness gate.
 #[test]
-fn inter_implicit_map_two_valid_slots_incomplete_ranking_inputs_stop_unmodeled() {
+fn inter_implicit_map_two_valid_slots_without_order_hint_stops_unmodeled() {
     let mut bits = Bits::default();
     bits.bit(0); // signal_primary_ref_frame
     bits.bit(0); // disable_cross_frame_cdf_init
@@ -532,25 +449,10 @@ fn inter_implicit_map_two_valid_slots_incomplete_ranking_inputs_stop_unmodeled()
     let mut seq = inter_seq();
     seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
     let mut ctx = inter_ctx();
-    ctx.order_hint = Some(10);
-    let mut ref_valid = [false; NUM_REF_FRAMES];
-    ref_valid[0] = true;
-    ref_valid[1] = true;
-    let ref_oh_short = [8u32];
-    let ref_w = [4096u32; NUM_REF_FRAMES];
-    let ref_h = [2304u32; NUM_REF_FRAMES];
-    let mut ref_q = [0u32; NUM_REF_FRAMES];
-    ref_q[0] = 40;
-    ref_q[1] = 40;
-    let rs = FrameReferenceStateView::from_slots_with_base_q_idx(
-        &ref_valid,
-        &ref_oh_short,
-        &ref_w,
-        &ref_h,
-        &ref_q,
-    );
+    ctx.order_hint = None;
+    let rs = test_ref_state(&[(0, 4096, 2304, 8, 40), (1, 4096, 2304, 5, 40)]);
     let mut control = InterControl::default();
-    parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control).unwrap();
+    parse_inter_control_into(&mut reader, &seq, &ctx, Some(&rs), false, &mut control).unwrap();
     assert_eq!(control.num_total_refs, None);
     assert_eq!(control.stop, Some(InterStop::UnmodeledDerivation));
 }
@@ -560,42 +462,26 @@ fn inter_implicit_map_allowed_frames_filters_disallowed_valid_slot() {
     let mut seq = inter_seq();
     seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
     let ctx = inter_ctx();
-    let mut ref_valid = [false; NUM_REF_FRAMES];
-    ref_valid[0] = true;
-    ref_valid[3] = true;
-    let ref_oh = [8u32; NUM_REF_FRAMES];
-    let ref_w = [4096u32; NUM_REF_FRAMES];
-    let ref_h = [2304u32; NUM_REF_FRAMES];
-    let rs = FrameReferenceStateView::from_slots(&ref_valid, &ref_oh, &ref_w, &ref_h)
-        .with_allowed_frames(Some(1 << 3));
-    let map = derive_implicit_ref_map(&seq, &ctx, &rs, false, None).unwrap();
+    let mut rs = test_ref_state(&[(0, 4096, 2304, 8, 0), (3, 4096, 2304, 8, 0)]);
+    rs.allowed_frames = Some(1 << 3);
+    let map = derive_implicit_ref_map(&seq, &ctx, Some(&rs), false, None).unwrap();
     assert_eq!(map.num_total_refs, 1);
     assert_eq!(map.ref_frame_idx.as_slice(), &[3]);
 }
 
-/// § 7.7: every restricted slot (`RESTRICTED_ORDER_HINT` in the model, `RESTRICTED_OH` in the spec)
-/// is left out of the ranking and appended after the ranked references, so two
-/// restricted slots with equal saved state both reach the list.
 #[test]
 fn inter_implicit_map_appends_each_restricted_slot() {
     let mut seq = inter_seq();
     seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
     let mut ctx = inter_ctx();
     ctx.order_hint = Some(4);
-    let mut ref_valid = [false; NUM_REF_FRAMES];
-    ref_valid[..3].fill(true);
-    let mut ref_oh = [0u32; NUM_REF_FRAMES];
-    ref_oh[0] = 3;
-    ref_oh[1] = u32::MAX;
-    ref_oh[2] = u32::MAX;
-    let ref_w = [192u32; NUM_REF_FRAMES];
-    let ref_h = [192u32; NUM_REF_FRAMES];
-    let ref_q = [140u32; NUM_REF_FRAMES];
-    let rs = FrameReferenceStateView::from_slots_with_base_q_idx(
-        &ref_valid, &ref_oh, &ref_w, &ref_h, &ref_q,
-    );
-    let map =
-        derive_implicit_ref_map(&seq, &ctx, &rs, true, Some(FrameSize::new(192, 192))).unwrap();
+    let rs = test_ref_state(&[
+        (0, 192, 192, 3, 140),
+        (1, 192, 192, u32::MAX, 140),
+        (2, 192, 192, u32::MAX, 140),
+    ]);
+    let map = derive_implicit_ref_map(&seq, &ctx, Some(&rs), true, Some(FrameSize::new(192, 192)))
+        .unwrap();
     assert_eq!(map.num_total_refs, 3);
     assert_eq!(map.ref_frame_idx.as_slice(), &[0, 1, 2]);
 }
@@ -606,16 +492,13 @@ fn inter_implicit_map_intersects_ras_and_allowed_frames_masks() {
     seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
     let mut ctx = inter_ctx();
     ctx.ras_long_term_ref_mask = Some((1 << 1) | (1 << 2));
-    let mut ref_valid = [false; NUM_REF_FRAMES];
-    ref_valid[1] = true;
-    ref_valid[2] = true;
-    ref_valid[4] = true;
-    let ref_oh = [8u32; NUM_REF_FRAMES];
-    let ref_w = [4096u32; NUM_REF_FRAMES];
-    let ref_h = [2304u32; NUM_REF_FRAMES];
-    let rs = FrameReferenceStateView::from_slots(&ref_valid, &ref_oh, &ref_w, &ref_h)
-        .with_allowed_frames(Some((1 << 2) | (1 << 4)));
-    let map = derive_implicit_ref_map(&seq, &ctx, &rs, false, None).unwrap();
+    let mut rs = test_ref_state(&[
+        (1, 4096, 2304, 8, 0),
+        (2, 4096, 2304, 8, 0),
+        (4, 4096, 2304, 8, 0),
+    ]);
+    rs.allowed_frames = Some((1 << 2) | (1 << 4));
+    let map = derive_implicit_ref_map(&seq, &ctx, Some(&rs), false, None).unwrap();
     assert_eq!(map.num_total_refs, 1);
     assert_eq!(map.ref_frame_idx.as_slice(), &[2]);
 }
@@ -639,9 +522,8 @@ fn inter_ref_idx_out_of_buffer_range_is_flagged() {
     let mut seq = inter_seq();
     seq.inter.as_mut().unwrap().num_ref_frames = 20;
     let ctx = inter_ctx();
-    let rs = FrameReferenceStateView::unknown();
     let mut control = InterControl::default();
-    parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control).unwrap();
+    parse_inter_control_into(&mut reader, &seq, &ctx, None, false, &mut control).unwrap();
     assert!(control.has_invalid_ref_frame_idx);
     assert_eq!(control.ref_frame_idx, vec![17]);
     assert_eq!(control.stop, Some(InterStop::ReachedSharedTail));
@@ -671,9 +553,8 @@ fn parse_ref_idx_with_num_ref_frames_6(idx: u32) -> InterControl {
     let mut seq = inter_seq();
     seq.inter.as_mut().unwrap().num_ref_frames = 6;
     let ctx = inter_ctx();
-    let rs = FrameReferenceStateView::unknown();
     let mut control = InterControl::default();
-    parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control).unwrap();
+    parse_inter_control_into(&mut reader, &seq, &ctx, None, false, &mut control).unwrap();
     control
 }
 
@@ -719,9 +600,8 @@ fn switch_frame_infers_primary_ref_none_and_reads_explicit_map() {
     let mut ctx = inter_ctx();
     ctx.frame_type = FrameType::Switch;
     ctx.obu_type = ObuType::Switch;
-    let rs = FrameReferenceStateView::unknown();
     let mut control = InterControl::default();
-    parse_inter_control_into(&mut reader, &seq, &ctx, &rs, true, &mut control).unwrap();
+    parse_inter_control_into(&mut reader, &seq, &ctx, None, true, &mut control).unwrap();
     assert_eq!(control.primary_ref_frame, Some(PRIMARY_REF_NONE));
     assert_eq!(control.explicit_ref_frame_map, Some(true));
     assert_eq!(control.num_total_refs, Some(1));
@@ -749,16 +629,9 @@ fn frame_size_with_refs_copies_valid_ref_dims() {
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let seq = inter_seq();
     let ctx = inter_ctx();
-    let mut ref_valid = [false; NUM_REF_FRAMES];
-    ref_valid[2] = true;
-    let ref_oh = [0u32; NUM_REF_FRAMES];
-    let mut ref_w = [0u32; NUM_REF_FRAMES];
-    let mut ref_h = [0u32; NUM_REF_FRAMES];
-    ref_w[2] = 1280;
-    ref_h[2] = 720;
-    let rs = FrameReferenceStateView::from_slots(&ref_valid, &ref_oh, &ref_w, &ref_h);
+    let rs = test_ref_state(&[(2, 1280, 720, 0, 0)]);
     let mut control = InterControl::default();
-    parse_inter_control_into(&mut reader, &seq, &ctx, &rs, true, &mut control).unwrap();
+    parse_inter_control_into(&mut reader, &seq, &ctx, Some(&rs), true, &mut control).unwrap();
     assert_eq!(control.frame_size, Some(FrameSize::new(1280, 720)));
 }
 
@@ -782,9 +655,8 @@ fn frame_size_with_refs_continues_when_hit_slot_unknown() {
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let seq = inter_seq();
     let ctx = inter_ctx();
-    let rs = FrameReferenceStateView::unknown();
     let mut control = InterControl::default();
-    parse_inter_control_into(&mut reader, &seq, &ctx, &rs, true, &mut control).unwrap();
+    parse_inter_control_into(&mut reader, &seq, &ctx, None, true, &mut control).unwrap();
     assert_eq!(
         control.frame_size, None,
         "the hit slot's dims are unmodeled, so the size is genuinely unknown"
@@ -822,9 +694,8 @@ fn bru_triple_reads_and_inactive_returns() {
     let mut seq = inter_seq();
     seq.inter.as_mut().unwrap().enable_bru = true;
     let ctx = inter_ctx();
-    let rs = FrameReferenceStateView::unknown();
     let mut control = InterControl::default();
-    parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control).unwrap();
+    parse_inter_control_into(&mut reader, &seq, &ctx, None, false, &mut control).unwrap();
     assert_eq!(control.use_bru, Some(true));
     assert_eq!(control.bru_ref, Some(1));
     assert_eq!(control.bru_inactive, Some(true));
@@ -864,9 +735,8 @@ fn tip_gate_stops_poisoned_on_tip_frame_mode() {
         if tip_output_obu {
             ctx.obu_type = ObuType::RegularTip;
         }
-        let rs = FrameReferenceStateView::unknown();
         let mut control = InterControl::default();
-        parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control).unwrap();
+        parse_inter_control_into(&mut reader, &seq, &ctx, None, false, &mut control).unwrap();
         assert_eq!(
             (
                 control.use_ref_frame_mvs,
@@ -912,11 +782,9 @@ fn tip_output_derives_opfl_refine_without_reads() {
     seq.inter.as_mut().unwrap().enable_opfl_refine = REFINE_AUTO;
     let mut ctx = inter_ctx();
     ctx.obu_type = ObuType::RegularTip;
-    let rs = FrameReferenceStateView::unknown();
-
     let mut control = InterControl::default();
 
-    parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control).unwrap();
+    parse_inter_control_into(&mut reader, &seq, &ctx, None, false, &mut control).unwrap();
 
     assert_eq!(control.tip_frame_mode, Some(TipFrameMode::AsOutput));
     assert_eq!(control.allow_tip_hole_fill, Some(false));
@@ -947,15 +815,9 @@ fn tip_output_retains_signed_global_mv_and_regular_filter() {
     seq.inter.as_mut().unwrap().enable_tip_output = true;
     let mut ctx = inter_ctx();
     ctx.obu_type = ObuType::RegularTip;
-    let ref_valid = [true, true, false, false, false, false, false, false];
-    let ref_oh = [1, 2, 0, 0, 0, 0, 0, 0];
-    let ref_w = [4096; 8];
-    let ref_h = [2304; 8];
-    let rs = FrameReferenceStateView::from_slots(&ref_valid, &ref_oh, &ref_w, &ref_h);
-
+    let rs = test_ref_state(&[(0, 4096, 2304, 1, 0), (1, 4096, 2304, 2, 0)]);
     let mut control = InterControl::default();
-
-    parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control).unwrap();
+    parse_inter_control_into(&mut reader, &seq, &ctx, Some(&rs), false, &mut control).unwrap();
 
     assert_eq!(control.tip_frame_mode, Some(TipFrameMode::AsOutput));
     assert_eq!(control.tip_global_wtd_index, Some(5));
@@ -980,15 +842,11 @@ fn tip_output_eof_before_prediction_controls_is_error() {
     seq.inter.as_mut().unwrap().enable_tip_output = true;
     let mut ctx = inter_ctx();
     ctx.obu_type = ObuType::RegularTip;
-    let ref_valid = [true, true, false, false, false, false, false, false];
-    let ref_oh = [1, 2, 0, 0, 0, 0, 0, 0];
-    let ref_w = [4096; 8];
-    let ref_h = [2304; 8];
-    let rs = FrameReferenceStateView::from_slots(&ref_valid, &ref_oh, &ref_w, &ref_h);
+    let rs = test_ref_state(&[(0, 4096, 2304, 1, 0), (1, 4096, 2304, 2, 0)]);
     let mut control = InterControl::default();
 
     assert!(matches!(
-        parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control),
+        parse_inter_control_into(&mut reader, &seq, &ctx, Some(&rs), false, &mut control),
         Err(crate::error::Error::UnexpectedEof { .. })
     ));
 }
@@ -1013,11 +871,9 @@ fn non_output_tip_obu_consumes_coded_tip_mode() {
     seq.inter.as_mut().unwrap().enable_tip_output = false;
     let mut ctx = inter_ctx();
     ctx.obu_type = ObuType::RegularTip;
-    let rs = FrameReferenceStateView::unknown();
-
     let mut control = InterControl::default();
 
-    parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control).unwrap();
+    parse_inter_control_into(&mut reader, &seq, &ctx, None, false, &mut control).unwrap();
 
     assert_eq!(control.tip_frame_mode, Some(TipFrameMode::AsRef));
     assert_eq!(control.allow_tip_hole_fill, Some(false));
@@ -1055,19 +911,12 @@ fn tip_as_ref_retains_coded_and_inferred_weights() {
             if equal_weight { REFINE_ALL as u8 } else { 0 };
         let mut ctx = inter_ctx();
         ctx.order_hint = Some(if equal_weight { 5 } else { 0 });
-        let ref_valid = [true, true, false, false, false, false, false, false];
-        let ref_oh = if equal_weight {
-            [1, 9, 0, 0, 0, 0, 0, 0]
-        } else {
-            [1, 2, 0, 0, 0, 0, 0, 0]
-        };
-        let ref_w = [4096; 8];
-        let ref_h = [2304; 8];
-        let rs = FrameReferenceStateView::from_slots(&ref_valid, &ref_oh, &ref_w, &ref_h);
-
+        let rs = test_ref_state(&[
+            (0, 4096, 2304, 1, 0),
+            (1, 4096, 2304, if equal_weight { 9 } else { 2 }, 0),
+        ]);
         let mut control = InterControl::default();
-
-        parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control).unwrap();
+        parse_inter_control_into(&mut reader, &seq, &ctx, Some(&rs), false, &mut control).unwrap();
 
         assert_eq!(control.tip_frame_mode, Some(TipFrameMode::AsRef));
         assert_eq!(control.allow_tip_hole_fill, Some(true));
@@ -1088,13 +937,12 @@ fn tip_as_ref_retains_coded_and_inferred_weights() {
 
 #[test]
 fn tip_ref_counts_skip_restricted_order_hints() {
-    let ref_valid = [true, true, true, false, false, false, false, false];
-    let ref_oh = [u32::MAX, 1, 9, 0, 0, 0, 0, 0];
-    let ref_w = [4096; 8];
-    let ref_h = [2304; 8];
-    let rs = FrameReferenceStateView::from_slots(&ref_valid, &ref_oh, &ref_w, &ref_h);
-
-    assert_eq!(tip_ref_counts(&rs, &[0, 1, 2], 5), Some((1, 1)));
+    let rs = test_ref_state(&[
+        (0, 4096, 2304, u32::MAX, 0),
+        (1, 4096, 2304, 1, 0),
+        (2, 4096, 2304, 9, 0),
+    ]);
+    assert_eq!(tip_ref_counts(Some(&rs), &[0, 1, 2], 5), Some((1, 1)));
 }
 
 #[test]
@@ -1103,9 +951,8 @@ fn inter_eof_before_primary_ref_is_error() {
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let seq = inter_seq();
     let ctx = inter_ctx();
-    let rs = FrameReferenceStateView::unknown();
     let mut control = InterControl::default();
-    assert!(parse_inter_control_into(&mut reader, &seq, &ctx, &rs, false, &mut control).is_err());
+    assert!(parse_inter_control_into(&mut reader, &seq, &ctx, None, false, &mut control).is_err());
 }
 
 fn fixture_sequence_and_inter_obu(
@@ -1170,15 +1017,7 @@ fn frame_header_core_inter_implicit_map_reaches_shared_tail_on_fixture() {
         include_bytes!("../../../../../tests/conformance/vectors/valid/syn-key-inter-64x64.ivf");
     let (seq_header, inter_obu) = fixture_sequence_and_inter_obu(data);
 
-    let mut ref_valid = [false; NUM_REF_FRAMES];
-    let mut ref_oh = [0u32; NUM_REF_FRAMES];
-    let mut ref_w = [0u32; NUM_REF_FRAMES];
-    let mut ref_h = [0u32; NUM_REF_FRAMES];
-    ref_valid[0] = true;
-    ref_oh[0] = 0;
-    ref_w[0] = 64;
-    ref_h[0] = 64;
-    let reference_state = FrameReferenceStateView::from_slots(&ref_valid, &ref_oh, &ref_w, &ref_h);
+    let reference_state = test_ref_state(&[(0, 64, 64, 0, 0)]);
 
     let mut reader = BitReader::new(inter_obu.payload, inter_obu.payload_offset());
     let input = FrameHeaderParseInput {
@@ -1188,7 +1027,7 @@ fn frame_header_core_inter_implicit_map_reaches_shared_tail_on_fixture() {
         first_picture_in_tu: false,
         active_sequence: Some(&seq_header),
         mfh_record: None,
-        reference_state,
+        reference_state: Some(&reference_state),
     };
     let core = parse_frame_header_core(&mut reader, &input).unwrap();
 
@@ -1212,68 +1051,6 @@ fn frame_header_core_inter_implicit_map_reaches_shared_tail_on_fixture() {
     assert!(!core.status.is_truncated_in_modeled_region());
 }
 
-/// AV2 § 7.7 — the implicit map STAYS an `UnmodeledDerivation` stop when the
-/// modeled reference state proves two valid slots (the § 7.7 ranking then needs the
-/// unmodeled `RefBaseQIdx` / `RefCounter` / layer scoring inputs). Same fixture inter
-/// bytes, but a reference state with two valid slots: the gate refuses to guess.
-#[test]
-fn frame_header_core_inter_implicit_map_two_valid_slots_stops_unmodeled() {
-    use crate::headers::frame::info::{FrameHeaderParseInput, parse_frame_header_core};
-
-    let data =
-        include_bytes!("../../../../../tests/conformance/vectors/valid/syn-key-inter-64x64.ivf");
-    let (seq_header, inter_obu) = fixture_sequence_and_inter_obu(data);
-
-    // Two valid slots: the § 7.7 ranking depends on the unmodeled scoring inputs.
-    let mut ref_valid = [false; NUM_REF_FRAMES];
-    let ref_oh = [0u32; NUM_REF_FRAMES];
-    let mut ref_w = [0u32; NUM_REF_FRAMES];
-    let mut ref_h = [0u32; NUM_REF_FRAMES];
-    ref_valid[0] = true;
-    ref_valid[1] = true;
-    ref_w[0] = 64;
-    ref_h[0] = 64;
-    ref_w[1] = 64;
-    ref_h[1] = 64;
-    let reference_state = FrameReferenceStateView::from_slots(&ref_valid, &ref_oh, &ref_w, &ref_h);
-
-    let mut reader = BitReader::new(inter_obu.payload, inter_obu.payload_offset());
-    let input = FrameHeaderParseInput {
-        obu_type: inter_obu.header.obu_type,
-        obu_mlayer_id: inter_obu.header.embedded_layer_id,
-        obu_tlayer_id: inter_obu.header.temporal_layer_id,
-        first_picture_in_tu: false,
-        active_sequence: Some(&seq_header),
-        mfh_record: None,
-        reference_state,
-    };
-    let core = parse_frame_header_core(&mut reader, &input).unwrap();
-    let inter = core.inter.as_ref().unwrap();
-    assert_eq!(inter.explicit_ref_frame_map, Some(false));
-    assert_eq!(
-        inter.stop,
-        Some(InterStop::UnmodeledDerivation),
-        "two valid slots need the unmodeled § 7.7 scoring inputs — no guessing"
-    );
-}
-
-/// AV2 § 5.18.2 — drive the real `syn-2frame-inter-64x64` fixture's inter frame through
-/// `parse_frame_header_core` with the post-key reference state, and prove the inter
-/// frame header parses end to end through its § 5.18.2 shared tail and inter-specific
-/// arms, reaching the terminal `FrameHeaderParseStatus::InterHeaderComplete`.
-///
-/// The fixture (`--enable-global-motion=1 --qp=80 --sb-size=64`) is a `OBU_CLOSED_LOOP_KEY`
-/// key + an `OBU_REGULAR_TILE_GROUP` inter frame: a single 64x64 zero-MV skip block,
-/// `explicitRefFrameMap == 0`, `NumTotalRefs == 1`, `TipFrameMode == TIP_FRAME_DISABLED`,
-/// `!IsBridge`, `!bru_inactive`, broad tools off, exactly the minimal subset the shared
-/// tail models. The asserted values are derived from the § 5.18.2 spec + the fixture
-/// sequence config (the hand-decoded 56-bit inter payload: 27-bit control region + 21-bit
-/// shared tail + 8-bit § 5.19 tile-group tail) and confirmed against the bit-exact
-/// avmdec/dav2d decode the fixture records. The bit-level proof is that the parse consumes
-/// exactly the shared-tail field sequence and reaches `InterHeaderComplete` — possible only
-/// if every field width / presence (tile_info / quant / segmentation / deblocking's inter
-/// allow_df_sub_pu arm / the inter coding-mode arms / global_motion / film_grain) was read
-/// at the right bit.
 #[test]
 fn frame_header_core_inter_fixture_reaches_inter_header_complete() {
     use crate::headers::frame::info::{
@@ -1285,15 +1062,7 @@ fn frame_header_core_inter_fixture_reaches_inter_header_complete() {
         include_bytes!("../../../../../tests/conformance/vectors/valid/syn-2frame-inter-64x64.ivf");
     let (seq_header, inter_obu) = fixture_sequence_and_inter_obu(data);
 
-    let mut ref_valid = [false; NUM_REF_FRAMES];
-    let mut ref_oh = [0u32; NUM_REF_FRAMES];
-    let mut ref_w = [0u32; NUM_REF_FRAMES];
-    let mut ref_h = [0u32; NUM_REF_FRAMES];
-    ref_valid[0] = true;
-    ref_oh[0] = 0;
-    ref_w[0] = 64;
-    ref_h[0] = 64;
-    let reference_state = FrameReferenceStateView::from_slots(&ref_valid, &ref_oh, &ref_w, &ref_h);
+    let reference_state = test_ref_state(&[(0, 64, 64, 0, 0)]);
 
     let mut reader = BitReader::new(inter_obu.payload, inter_obu.payload_offset());
     let input = FrameHeaderParseInput {
@@ -1303,7 +1072,7 @@ fn frame_header_core_inter_fixture_reaches_inter_header_complete() {
         first_picture_in_tu: false,
         active_sequence: Some(&seq_header),
         mfh_record: None,
-        reference_state,
+        reference_state: Some(&reference_state),
     };
     let core = parse_frame_header_core(&mut reader, &input).unwrap();
 
@@ -1380,39 +1149,30 @@ fn implicit_ref_map_filters_slots_by_mlayer_dependency_map() {
         EmbeddedLayerId::from_bits(2),
     );
 
-    let mut ref_valid = [false; NUM_REF_FRAMES];
-    let mut ref_oh = [0u32; NUM_REF_FRAMES];
-    let mut ref_w = [0u32; NUM_REF_FRAMES];
-    let mut ref_h = [0u32; NUM_REF_FRAMES];
-    let ref_q = [100u32; NUM_REF_FRAMES];
-    let mut ref_mlayers = [0u8; NUM_REF_FRAMES];
-    let ref_tlayers = [0u8; NUM_REF_FRAMES];
-    ref_valid[0] = true;
-    ref_valid[1] = true;
-    ref_oh[0] = 0;
-    ref_oh[1] = 10;
-    ref_w[0] = 64;
-    ref_h[0] = 64;
-    ref_w[1] = 64;
-    ref_h[1] = 64;
-    ref_mlayers[0] = 0;
-    ref_mlayers[1] = 2;
-
-    let state = FrameReferenceStateView::from_slots_with_base_q_idx(
-        &ref_valid, &ref_oh, &ref_w, &ref_h, &ref_q,
-    )
-    .with_mlayer_id_state(&ref_mlayers)
-    .with_tlayer_id_state(&ref_tlayers);
+    let mut state = test_ref_state(&[(0, 64, 64, 0, 100), (1, 64, 64, 10, 100)]);
+    state.slots[1].facts_mut().unwrap().mlayer_id = 2;
 
     let mut ctx = inter_ctx();
     ctx.order_hint = Some(12);
     ctx.obu_mlayer_id = EmbeddedLayerId::from_bits(1);
-    let refs_ml1 =
-        derive_implicit_ref_map(&seq, &ctx, &state, false, Some(FrameSize::new(64, 64))).unwrap();
+    let refs_ml1 = derive_implicit_ref_map(
+        &seq,
+        &ctx,
+        Some(&state),
+        false,
+        Some(FrameSize::new(64, 64)),
+    )
+    .unwrap();
     assert_eq!(refs_ml1.ref_frame_idx[..1], [0]);
 
     ctx.obu_mlayer_id = EmbeddedLayerId::from_bits(2);
-    let refs_ml2 =
-        derive_implicit_ref_map(&seq, &ctx, &state, false, Some(FrameSize::new(64, 64))).unwrap();
+    let refs_ml2 = derive_implicit_ref_map(
+        &seq,
+        &ctx,
+        Some(&state),
+        false,
+        Some(FrameSize::new(64, 64)),
+    )
+    .unwrap();
     assert_eq!(refs_ml2.ref_frame_idx[..2], [1, 0]);
 }

@@ -13,8 +13,9 @@ use splot_core::headers::content_interpretation::ContentInterpretation;
 use splot_core::headers::film_grain::{FilmGrainObu, FilmGrainScalingPoint, MAX_FILM_GRAIN};
 use splot_core::headers::frame::{
     CCSO_BAND_NUM, CcsoParams, FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus,
-    FrameHeaderPrefix, FrameReferenceStateView, FrameType, InterControl, RESTRICTED_ORDER_HINT,
-    SetupQmParams, TileInfo, TipFrameMode, parse_frame_header_core, parse_frame_header_prefix,
+    FrameHeaderPrefix, FrameType, IDENTITY_GLOBAL_MOTION, InterControl, RESTRICTED_ORDER_HINT,
+    RefSlotFacts, RefSlotState, ReferenceHeaderState, SetupQmParams, TileInfo, TipFrameMode,
+    is_key_or_switch, parse_frame_header_core, parse_frame_header_prefix,
 };
 use splot_core::headers::layer_config_record::{
     LayerConfigurationRecord, LcrAggregateInfo, LcrFormatInfo, LcrRepInfo,
@@ -50,10 +51,6 @@ use crate::checks::ParsedObuPayload;
 use crate::diagnostic::{Diagnostic, ValidationReport};
 use crate::frame_unit::{FrameBoundary, FrameUnitSegmenter, SegRole, type_decided_output};
 use crate::options::{ExternalHlsMode, ValidationOptions};
-use crate::reference_state::{
-    FrameRefUpdate, NUM_REF_FRAMES, ReferenceStateScratch, ReferenceStateTracker, SlotFacts,
-    SlotState, is_key_or_switch, slot_facts,
-};
 use crate::{MLayerSet, XLayerSet};
 
 mod annex_a_frame_limits;
@@ -109,6 +106,7 @@ use self::ops::*;
 use self::ops_buffer_delay::*;
 use self::quantizer_matrix::*;
 use self::rap_replay::*;
+use self::reference_frames::{FrameRefUpdate, ReferenceStateTracker};
 use self::scan_type::*;
 use self::sequence::*;
 use self::temporal_unit::*;
@@ -454,25 +452,7 @@ pub(crate) struct ValidatorContext {
     /// CI-observation time. See [`Self::resolve_ci_first_celu_for_tu`].
     ci_observed_in_tu: [[Option<ByteOffset>; 8]; 32],
     ci_observed_xlayers: XLayerSet,
-    /// The § 7.23 reference-frame buffer state model, per extended layer (see
-    /// [`ReferenceStateTracker`]). Updated at each completed frame's coded-frame
-    /// boundary from the parsed `refresh_frame_flags` / `OrderHint` / dimensions
-    /// (`ReferenceStateView::pending_ref_update` derives the grounded update kind), with
-    /// all-slot poisoning whenever the refresh mask is unparsed and a grounded
-    /// CLK reset at a new coded video sequence. The state is threaded into the
-    /// frame-header parse input ([`FrameReferenceStateView`]) and gates the
-    /// show-existing-frame slot-validity diagnostic (§ 6.17.2). Validator-derived: the
-    /// buffers are written only in-band by the § 7.23 process, so the tracker never
-    /// consults external HLS.
     reference_state: ReferenceStateTracker,
-    reference_scratch: Box<ReferenceStateScratch>,
-    /// The just-completed frame's pending § 7.23 update, deferred until the frame's
-    /// coded-frame unit closes. § 7.23 runs at `decode_frame_wrapup` after the frame is
-    /// decoded, so the update must land before any *later* frame's reference checks read
-    /// the buffer but after the current frame's own reference checks. The pending update
-    /// (and its OBU header) is committed when the segmenter reports the next frame
-    /// `OpensNewUnit` for that layer, or at the end-of-bitstream flush (no trailing
-    /// delimiter). `None` between a commit and the next frame's parse.
     pending_ref_update: Option<(ObuHeader, bool, FrameRefUpdate)>,
 }
 

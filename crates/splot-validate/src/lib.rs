@@ -23,7 +23,6 @@ mod annex_a;
 mod celu;
 mod context;
 mod frame_unit;
-mod reference_state;
 
 pub use context::layer_metadata::{EffectiveContentInterpretation, LayerMetadataTracker};
 pub use diagnostic::{Diagnostic, Severity, ValidationReport};

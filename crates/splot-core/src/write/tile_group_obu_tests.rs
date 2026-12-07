@@ -6,7 +6,7 @@ mod obu_tests {
     use super::*;
     use crate::bitio::BitReader;
     use crate::headers::frame::{
-        FrameHeaderParseStatus, FrameReferenceStateView, FrameType, init_core_from_prefix,
+        FrameHeaderParseStatus, FrameType, init_core_from_prefix,
         parse_core_body, parse_frame_header_prefix,
     };
     use crate::headers::tile_group::{
@@ -42,7 +42,7 @@ mod obu_tests {
             &mut core,
             seq,
             None,
-            &FrameReferenceStateView::unknown(),
+            None,
         )
         .unwrap();
         core

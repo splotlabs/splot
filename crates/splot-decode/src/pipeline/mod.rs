@@ -384,7 +384,7 @@ fn parse_olk_core_with_effects(
         sequence,
         None,
         first_picture_in_tu,
-        &reference.header_view(),
+        Some(&reference.header_state),
     )?;
     if activation.cur_mfh_id.is_zero() {
         return Ok(activation);
@@ -395,7 +395,7 @@ fn parse_olk_core_with_effects(
         sequence,
         Some(record),
         first_picture_in_tu,
-        &reference.header_view(),
+        Some(&reference.header_state),
     )
 }
 
@@ -1788,7 +1788,7 @@ fn decode_frames_in_order(
                     tip_quantizer_derived,
                 );
                 retained_frame_bytes = next_retained_frame_bytes;
-                let inter_hint = inter_update.order_hint;
+                let inter_hint = inter_update.facts.order_hint;
                 let inter_implicit = inter_core.implicit_output_frame == Some(true);
                 let inter_immediate = inter_core.immediate_output_frame == Some(true);
                 let inter_key_or_switch = is_key_or_switch(&inter_core);
@@ -2297,7 +2297,7 @@ fn decode_frames_in_order(
                     false,
                 );
                 retained_frame_bytes = next_retained_frame_bytes;
-                let key_hint = key_update.order_hint;
+                let key_hint = key_update.facts.order_hint;
                 let key_implicit = key_core.implicit_output_frame == Some(true);
                 let key_immediate = key_core.immediate_output_frame == Some(true);
                 let key_emit_allowed = stream.layer_filter().is_layer_output_for(

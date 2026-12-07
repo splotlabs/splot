@@ -1879,9 +1879,7 @@ mod tests {
     use super::*;
     use crate::test_support::decoded_frame;
     use splot_core::bitio::BitReader;
-    use splot_core::headers::frame::{
-        FrameHeaderParseInput, FrameReferenceStateView, parse_frame_header_core,
-    };
+    use splot_core::headers::frame::{FrameHeaderParseInput, parse_frame_header_core};
     use splot_core::types::ObuType;
     use splot_recon::{ReferenceSlot, SharedFrame};
 
@@ -1924,7 +1922,7 @@ mod tests {
             first_picture_in_tu: true,
             active_sequence: None,
             mfh_record: None,
-            reference_state: FrameReferenceStateView::unknown(),
+            reference_state: None,
         };
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let core = parse_frame_header_core(&mut reader, &input).expect("key core");

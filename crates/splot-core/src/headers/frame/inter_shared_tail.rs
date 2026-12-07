@@ -18,17 +18,16 @@ use crate::headers::frame::global_motion::{
     GlobalMotionInput, GlobalMotionParams, GlobalMotionReferenceState,
     parse_global_motion_params_with_reader,
 };
-use crate::headers::frame::info::{
-    FrameHeaderCore, FrameHeaderParseStatus, FrameReferenceStateView,
-};
+use crate::headers::frame::info::{FrameHeaderCore, FrameHeaderParseStatus};
 use crate::headers::frame::inter::{InterControl, PRIMARY_REF_NONE};
 use crate::headers::frame::quant::{
     parse_delta_q_params_with_reader, parse_lossless_info_with_reader,
     parse_quantization_params_with_reader, parse_setup_qm_params_with_reader,
 };
+use crate::headers::frame::ref_state::ReferenceHeaderState;
 use crate::headers::frame::restoration::{
-    LrGeometry, LrTemporalReferenceView, parse_ccso_params_for_inter_with_reader,
-    parse_ccso_params_with_reader, parse_lr_params_for_inter_with_reader,
+    LrGeometry, parse_ccso_params_for_inter_with_reader, parse_ccso_params_with_reader,
+    parse_lr_params_for_inter_with_reader,
 };
 use crate::headers::frame::tail::{
     FilmGrainConfig, TxMode, parse_film_grain_config_with_reader, read_tx_mode_with_reader,
@@ -78,7 +77,7 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
     control: &InterControl,
     frame_type: FrameType,
     mfh: Option<&MultiFrameHeaderRecord>,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
 ) -> Result<()> {
     let (Some(seg), Some(filter), Some(inter)) = (
         seq.segment.as_ref(),
@@ -199,11 +198,8 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
             &lr_reference_filter_taps[1],
             &lr_reference_filter_taps[2],
         ],
-        LrTemporalReferenceView::new(
-            &control.ref_frame_idx,
-            reference_state.lr_frame_filter_class_counts,
-            reference_state.lr_frame_filter_taps,
-        ),
+        &control.ref_frame_idx,
+        reference_state,
     ) {
         Ok(params) => params,
         Err(Error::Unimplemented { feature }) => {
@@ -238,26 +234,19 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
 
 #[doc(hidden)]
 pub fn chosen_primary_is_none(
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
     ref_frame_idx: &[u32],
 ) -> Option<bool> {
-    let valid = reference_state.ref_valid?;
-    let order_hint = reference_state.ref_order_hint?;
-    let counter = reference_state.ref_counter?;
-    let is_inter = reference_state.ref_frame_is_inter?;
+    let state = reference_state.filter(|s| !s.has_unknown_active_slots())?;
     for &slot in ref_frame_idx {
         let index = usize::try_from(slot).ok()?;
-        let slot_valid = *valid.get(index)?;
-        let slot_counter = *counter.get(index)?;
-        let first_slot = valid
-            .iter()
-            .zip(counter)
-            .take(index)
-            .all(|(&prior_valid, &prior_counter)| !prior_valid || prior_counter != slot_counter);
-        if slot_valid
-            && first_slot
-            && is_inter.get(index).copied()?
-            && order_hint.get(index).copied()? != RESTRICTED_ORDER_HINT
+        if index >= state.active_len() {
+            return None;
+        }
+        if let Some(facts) = state.valid_facts(index)
+            && state.is_first_counter_slot(index)
+            && facts.is_inter()
+            && facts.order_hint != RESTRICTED_ORDER_HINT
         {
             return Some(false);
         }
@@ -267,7 +256,7 @@ pub fn chosen_primary_is_none(
 
 fn derived_primary_is_none(
     control: &InterControl,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
     frame_type: FrameType,
 ) -> Option<bool> {
     if frame_type == FrameType::Switch {
@@ -289,37 +278,27 @@ type FilterTaps<'a> = [crate::tile::InlineVec<
 /// Ordered § 5.20.10.6 reference counts and retained taps, including missing
 /// classes so that a signaled match keeps its position.
 pub fn lr_reference_filters<'a>(
-    reference_state: &FrameReferenceStateView<'a>,
+    reference_state: Option<&'a ReferenceHeaderState>,
     ref_frame_idx: &[u32],
     num_total_refs: u32,
 ) -> ([usize; 3], FilterTaps<'a>) {
     let mut counts = [0usize; 3];
     let mut entries: FilterTaps<'_> = [crate::tile::InlineVec::empty(None); 3];
-    let Some(slot_counts) = reference_state.lr_frame_filter_class_counts else {
+    let Some(state) = reference_state else {
         return (counts, entries);
     };
     for &slot in ref_frame_idx.iter().take(num_total_refs as usize) {
         let slot = slot as usize;
-        if reference_state
-            .ref_valid
-            .and_then(|valid| valid.get(slot).copied())
-            == Some(false)
-            || reference_state
-                .ref_order_hint
-                .and_then(|hints| hints.get(slot).copied())
-                == Some(RESTRICTED_ORDER_HINT)
-        {
-            continue;
-        }
-        let Some(classes) = slot_counts.get(slot) else {
+        let Some(facts) = state.valid_facts(slot) else {
             continue;
         };
+        if facts.order_hint == RESTRICTED_ORDER_HINT {
+            continue;
+        }
+        let classes = facts.lr_frame_filter_class_counts;
         counts[0] = counts[0].saturating_add(usize::from(classes[0]));
         counts[1] = counts[1].saturating_add(usize::from(classes[1]) + usize::from(classes[2]));
-        let Some(planes) = reference_state
-            .lr_frame_filter_taps
-            .and_then(|taps| taps.get(slot))
-        else {
+        let Some(planes) = state.lr_filter_taps(slot) else {
             continue;
         };
         entries[0].extend_within(
@@ -344,7 +323,7 @@ fn parse_inter_tail_arms<O: SyntaxObserver>(
     control: &InterControl,
     frame_type: FrameType,
     coded_lossless: bool,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
 ) -> Result<()> {
     let Some(inter) = seq.inter.as_ref() else {
         core.status = FrameHeaderParseStatus::UnsupportedUntilFeature {
@@ -396,28 +375,10 @@ fn parse_inter_tail_arms<O: SyntaxObserver>(
             enable_global_motion: inter.enable_global_motion,
             num_total_refs,
             ref_frame_idx: &control.ref_frame_idx,
-            reference_state: match (
-                core.order_hint,
-                reference_state.ref_order_hint,
-                reference_state.ref_num_total_refs,
-                reference_state.saved_global_motion_order_hints,
-                reference_state.saved_global_motion_params,
-            ) {
-                (
-                    Some(order_hint),
-                    Some(ref_order_hint),
-                    Some(ref_num_total_refs),
-                    Some(saved_order_hints),
-                    Some(saved_gm_params),
-                ) => Some(GlobalMotionReferenceState {
-                    order_hint,
-                    ref_order_hint,
-                    ref_num_total_refs,
-                    saved_order_hints,
-                    saved_gm_params,
-                }),
-                _ => None,
-            },
+            reference_state: core
+                .order_hint
+                .zip(reference_state.filter(|s| !s.has_unknown_active_slots()))
+                .map(|(order_hint, state)| GlobalMotionReferenceState { order_hint, state }),
         },
     )?;
     if gm.stop.is_some() {
@@ -476,7 +437,9 @@ fn store_shared_facts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::headers::frame::ref_state::{RefSlotFacts, RefSlotState};
     use crate::headers::frame::restoration::SlotFrameFilterTaps;
+    use std::sync::Arc;
 
     fn derive(
         counters: &[u32],
@@ -486,24 +449,25 @@ mod tests {
         signal: Option<bool>,
         primary: Option<u8>,
     ) -> Option<bool> {
-        let valid = vec![true; counters.len()];
-        let sizes = vec![64; counters.len()];
-        let base_q = vec![100; counters.len()];
-        let state = FrameReferenceStateView::from_slots_with_base_q_idx(
-            &valid,
-            order_hints,
-            &sizes,
-            &sizes,
-            &base_q,
-        )
-        .with_primary_reference_state(counters, is_inter);
+        let mut state = ReferenceHeaderState::empty(counters.len());
+        for i in 0..counters.len() {
+            let mut f = RefSlotFacts::minimal(64, 64, order_hints[i]);
+            f.base_q_idx = 100;
+            f.frame_type = if is_inter[i] {
+                FrameType::Inter
+            } else {
+                FrameType::Key
+            };
+            state.slots[i] = RefSlotState::Valid(f);
+            state.counters[i] = counters[i];
+        }
         let control = InterControl {
             signal_primary_ref_frame: signal,
             primary_ref_frame: primary,
             ref_frame_idx: refs.iter().copied().collect(),
             ..InterControl::default()
         };
-        derived_primary_is_none(&control, &state, FrameType::Inter)
+        derived_primary_is_none(&control, Some(&state), FrameType::Inter)
     }
 
     #[test]
@@ -534,25 +498,36 @@ mod tests {
         );
     }
 
+    fn lr_state(
+        valid: &[bool],
+        hints: &[u32],
+        counts: &[[u8; 3]],
+        taps: Vec<SlotFrameFilterTaps>,
+    ) -> ReferenceHeaderState {
+        let mut state = ReferenceHeaderState::empty(valid.len());
+        for i in 0..valid.len() {
+            if valid[i] {
+                let mut f = RefSlotFacts::minimal(64, 64, hints[i]);
+                f.base_q_idx = 100;
+                f.lr_frame_filter_class_counts = counts[i];
+                state.slots[i] = RefSlotState::Valid(f);
+            }
+        }
+        state.lr_frame_filter_taps = Some(Arc::from(taps));
+        state
+    }
+
     #[test]
     fn reference_filter_entries_follow_reference_and_chroma_plane_order() {
         let counts = [[2, 1, 1], [4, 1, 1], [1, 0, 1]];
-        let mut taps: [SlotFrameFilterTaps; 3] = Default::default();
+        let mut taps: Vec<SlotFrameFilterTaps> = vec![Default::default(); 3];
         for (slot, plane, sample) in [(0, 0, 1), (0, 1, 2), (0, 2, 3), (2, 2, 4)] {
             let mut class = super::super::restoration::WienerNsCoeffs::default();
             assert!(class.push(sample).is_some());
             assert!(taps[slot][plane].push(class).is_some());
         }
-        let state = FrameReferenceStateView::from_slots_with_base_q_idx(
-            &[true, false, true],
-            &[0; 3],
-            &[64; 3],
-            &[64; 3],
-            &[100; 3],
-        )
-        .with_lr_frame_filter_class_counts(&counts)
-        .with_lr_frame_filter_taps(&taps);
-        let (counts, entries) = lr_reference_filters(&state, &[2, 1, 0, 0], 3);
+        let state = lr_state(&[true, false, true], &[0; 3], &counts, taps);
+        let (counts, entries) = lr_reference_filters(Some(&state), &[2, 1, 0, 0], 3);
         assert_eq!(counts, [3, 3, 3]);
         let samples = entries.map(|plane| {
             plane
@@ -567,21 +542,8 @@ mod tests {
 
     #[test]
     fn reference_filter_entries_keep_placeholder_for_none_taps() {
-        let valid = [true];
-        let hints = [0u32];
-        let sizes = [64u32];
-        let base_q = [100u32];
-        let class_counts = [[1u8, 0, 0]];
-        let taps: [SlotFrameFilterTaps; 1] = Default::default();
-        let state = FrameReferenceStateView::from_slots_with_base_q_idx(
-            &valid, &hints, &sizes, &sizes, &base_q,
-        )
-        .with_lr_frame_filter_class_counts(&class_counts)
-        .with_lr_frame_filter_taps(&taps);
-        let refs = [0u32];
-
-        let (counts, entries) = lr_reference_filters(&state, &refs, 1);
-
+        let state = lr_state(&[true], &[0], &[[1, 0, 0]], vec![Default::default()]);
+        let (counts, entries) = lr_reference_filters(Some(&state), &[0], 1);
         assert_eq!(counts[0], 1);
         assert_eq!(entries[0].len(), 1);
         assert_eq!(entries[0][0], None);
@@ -589,20 +551,13 @@ mod tests {
 
     #[test]
     fn reference_filter_search_skips_restricted_references() {
-        let class_counts = [[1u8, 1, 0], [2, 0, 1]];
-        let taps: [SlotFrameFilterTaps; 2] = Default::default();
-        let state = FrameReferenceStateView::from_slots_with_base_q_idx(
-            &[true; 2],
+        let state = lr_state(
+            &[true, true],
             &[0, RESTRICTED_ORDER_HINT],
-            &[64; 2],
-            &[64; 2],
-            &[100; 2],
-        )
-        .with_lr_frame_filter_class_counts(&class_counts)
-        .with_lr_frame_filter_taps(&taps);
-
-        let (counts, entries) = lr_reference_filters(&state, &[1, 0], 2);
-
+            &[[1, 1, 0], [2, 0, 1]],
+            vec![Default::default(); 2],
+        );
+        let (counts, entries) = lr_reference_filters(Some(&state), &[1, 0], 2);
         assert_eq!(counts, [1, 1, 1]);
         assert_eq!(entries[0].len(), 1);
     }

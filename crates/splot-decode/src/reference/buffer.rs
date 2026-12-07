@@ -3,16 +3,14 @@
 
 //! Minimal-tier AV2 § 7.23 reference-frame buffer state.
 //!
-//! The buffer tracks decoded-frame indices plus the per-slot metadata consumed by
-//! the next inter frame's `InterReferenceState`.
-//!
 //! Feature tracking: `DECODE-INTER-MULTIREF-RUNTIME`.
 
 use splot_core::headers::frame::{
-    FrameSize, GlobalMotionRef, RESTRICTED_ORDER_HINT, SavedGlobalMotionOrderHints,
-    SavedGlobalMotionParams, SlotFrameFilterTaps, WienerNsFrameFilterBank,
+    FrameSize, RESTRICTED_ORDER_HINT, RefSlotFacts, ReferenceHeaderState,
+    SavedGlobalMotionOrderHints, SavedGlobalMotionParams, SlotFrameFilterTaps,
+    WienerNsFrameFilterBank,
 };
-use splot_core::headers::sequence::MAX_REF_FRAMES;
+use splot_core::headers::sequence::{MAX_REF_FRAMES, MLayerPresenceMap};
 use splot_core::tile::InlineVec;
 use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
 use splot_recon::{DecodedFrameInfo, ReconSample, ReferenceFrameStore, ReferenceSlot};
@@ -29,198 +27,65 @@ use crate::{ReferencePicture, ReferenceSlotState, ReferenceSnapshot};
 const NO_LR_FRAME_FILTER_TAPS: SlotFrameFilterTaps = [InlineVec::empty(InlineVec::empty(0)); 3];
 
 #[derive(Clone, Debug)]
-struct Slot {
-    valid: bool,
-    order_hint: u32,
-    order_hint_lsb: u32,
-    implicit_output_frame: bool,
-    immediate_output_frame: bool,
-    width: u32,
-    height: u32,
-    base_q_idx: u32,
-    counter: u32,
-    delta_q_u_ac: i32,
-    delta_q_v_ac: i32,
-    is_inter: bool,
-    is_intra_frame: bool,
-    num_total_refs: u32,
-    saved_order_hints: SavedGlobalMotionOrderHints,
-    saved_gm_params: SavedGlobalMotionParams,
-    lr_frame_filter_class_counts: [u8; 3],
-    frame_index: Option<usize>,
-    long_term_id: Option<u32>,
-    embedded_layer_id: EmbeddedLayerId,
-    temporal_layer_id: TemporalLayerId,
-    output_done: bool,
-}
-
-impl Slot {
-    const EMPTY: Self = Self {
-        valid: false,
-        order_hint: 0,
-        order_hint_lsb: 0,
-        implicit_output_frame: false,
-        immediate_output_frame: false,
-        width: 0,
-        height: 0,
-        base_q_idx: 0,
-        counter: 0,
-        delta_q_u_ac: 0,
-        delta_q_v_ac: 0,
-        is_inter: false,
-        is_intra_frame: false,
-        num_total_refs: 0,
-        saved_order_hints: [0; 7],
-        saved_gm_params: [GlobalMotionRef::identity().gm_params; 7],
-        lr_frame_filter_class_counts: [0; 3],
-        frame_index: None,
-        long_term_id: None,
-        embedded_layer_id: EmbeddedLayerId::from_bits(0),
-        temporal_layer_id: TemporalLayerId::BASE,
-        output_done: false,
-    };
-
-    pub(crate) const fn temporal_layer_id(&self) -> TemporalLayerId {
-        self.temporal_layer_id
-    }
-
-    fn refresh(
-        &mut self,
-        frame_index: usize,
-        update: &FrameRefUpdate<'_>,
-        valid: bool,
-        counter: u32,
-    ) {
-        *self = Self {
-            valid,
-            order_hint: update.order_hint,
-            order_hint_lsb: update.order_hint_lsb,
-            implicit_output_frame: update.implicit_output_frame,
-            immediate_output_frame: update.immediate_output_frame,
-            width: update.width,
-            height: update.height,
-            base_q_idx: update.base_q_idx,
-            counter,
-            delta_q_u_ac: update.delta_q_u_ac,
-            delta_q_v_ac: update.delta_q_v_ac,
-            is_inter: update.is_inter,
-            is_intra_frame: update.is_intra_frame,
-            num_total_refs: update.num_total_refs,
-            saved_order_hints: update.saved_order_hints,
-            saved_gm_params: update.saved_gm_params,
-            lr_frame_filter_class_counts: update.lr_frame_filter_class_counts,
-            frame_index: Some(frame_index),
-            long_term_id: update.long_term_id,
-            embedded_layer_id: update.embedded_layer_id,
-            temporal_layer_id: update.temporal_layer_id,
-            output_done: false,
-        };
-    }
-}
-
-#[derive(Clone, Debug)]
 pub struct FrameRefUpdate<'a> {
     pub(crate) refresh_frame_flags: u32,
-    pub(crate) order_hint: u32,
-    pub(crate) order_hint_lsb: u32,
-    pub(crate) implicit_output_frame: bool,
-    pub(crate) immediate_output_frame: bool,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) base_q_idx: u32,
-    pub(crate) delta_q_u_ac: i32,
-    pub(crate) delta_q_v_ac: i32,
-    pub(crate) is_inter: bool,
-    /// `RefFrameType` is `KEY_FRAME` or `INTRA_ONLY_FRAME` (§ 7.9).
-    pub(crate) is_intra_frame: bool,
-    pub(crate) num_total_refs: u32,
-    pub(crate) saved_order_hints: SavedGlobalMotionOrderHints,
-    pub(crate) saved_gm_params: SavedGlobalMotionParams,
-    pub(crate) lr_frame_filter_class_counts: [u8; 3],
+    pub(crate) facts: RefSlotFacts,
+    pub(crate) saved_gm: (SavedGlobalMotionOrderHints, SavedGlobalMotionParams),
     pub(crate) lr_banks: [Option<&'a WienerNsFrameFilterBank>; 3],
-    pub(crate) long_term_id: Option<u32>,
-    pub(crate) embedded_layer_id: EmbeddedLayerId,
-    pub(crate) temporal_layer_id: TemporalLayerId,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct OpenLoopState {
-    refresh_frame_flags: u32,
-    co_vcl_refresh_frame_flags: u32,
 }
 
 pub struct RuntimeReferenceBuffer {
-    slots: Vec<Slot>,
-    /// Shared with every frame's metadata snapshot, and copied only when a
-    /// refresh changes a slot while a snapshot is held: the table is tens of
-    /// kilobytes, and a snapshot is moved through many stack frames. `None`
-    /// until a frame saves a frame-level filter.
-    lr_frame_filter_taps: Option<Arc<[SlotFrameFilterTaps]>>,
-    /// Earlier tables, reused once no snapshot holds them.
+    header: ReferenceHeaderState,
+    frame_index: [Option<usize>; MAX_REF_FRAMES],
+    output_done: [bool; MAX_REF_FRAMES],
+    /// Earlier tap tables, reused once no snapshot holds them.
     lr_frame_filter_spares: Vec<Arc<[SlotFrameFilterTaps]>>,
-    frame_counter: u32,
-    started: bool,
-    open_loop: Option<OpenLoopState>,
-    /// § 5.18.1 `AllowedFrames` of the frame being prepared; `None` is `-1`.
-    allowed_frames: Option<u32>,
 }
 
 impl RuntimeReferenceBuffer {
     pub fn new(num_ref_frames: usize) -> Result<Self> {
         ReferenceFrameStore::<()>::with_capacity(num_ref_frames)?;
         Ok(Self {
-            slots: vec![Slot::EMPTY; num_ref_frames],
-            lr_frame_filter_taps: None,
+            header: ReferenceHeaderState::empty(num_ref_frames),
+            frame_index: [None; MAX_REF_FRAMES],
+            output_done: [false; MAX_REF_FRAMES],
             lr_frame_filter_spares: Vec::new(),
-            frame_counter: 0,
-            started: false,
-            open_loop: None,
-            allowed_frames: None,
         })
     }
 
     pub(crate) fn snapshot(&self, frames: &FrameStore) -> ReferenceSnapshot {
-        let slots = self
-            .slots
-            .iter()
-            .map(|slot| match (slot.valid, slot.frame_index) {
-                (false, None) => ReferenceSlotState::Empty,
-                (false, Some(_)) => ReferenceSlotState::Invalid,
-                (true, index) => match index.and_then(|index| frames.get(index)) {
-                    Some(frame) => ReferenceSlotState::Retained(ReferencePicture {
-                        provenance: frame.provenance,
-                        embedded_layer_id: slot.embedded_layer_id,
-                        temporal_layer_id: slot.temporal_layer_id,
-                        frame_size: FrameSize::new(slot.width, slot.height),
-                        long_term_id: slot.long_term_id,
-                        restricted_order_hint: slot.order_hint == RESTRICTED_ORDER_HINT,
-                    }),
-                    None => ReferenceSlotState::Unavailable,
+        let slots = (0..self.len())
+            .map(
+                |i| match (self.header.valid_facts(i), self.frame_index[i]) {
+                    (None, None) => ReferenceSlotState::Empty,
+                    (None, Some(_)) => ReferenceSlotState::Invalid,
+                    (Some(facts), index) => match index.and_then(|index| frames.get(index)) {
+                        Some(frame) => ReferenceSlotState::Retained(ReferencePicture {
+                            provenance: frame.provenance,
+                            embedded_layer_id: EmbeddedLayerId::from_bits(facts.mlayer_id),
+                            temporal_layer_id: TemporalLayerId::from_bits(facts.tlayer_id),
+                            frame_size: FrameSize::new(facts.width, facts.height),
+                            long_term_id: facts.long_term_id,
+                            restricted_order_hint: facts.order_hint == RESTRICTED_ORDER_HINT,
+                        }),
+                        None => ReferenceSlotState::Unavailable,
+                    },
                 },
-            })
+            )
             .collect();
         ReferenceSnapshot { slots }
     }
 
     pub(crate) fn allowed_input_slots(&self) -> Option<u32> {
-        self.allowed_frames
+        self.header.allowed_frames
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.slots.len()
+        self.header.active_len()
     }
 
     pub fn prepare_for_frame(&mut self, obu_type: ObuType, first_picture_in_tu: bool) {
-        if obu_type == ObuType::ClosedLoopKey {
-            self.open_loop = None;
-        } else if first_picture_in_tu && obu_type.is_regular_frame() {
-            self.finish_open_loop();
-        }
-        self.allowed_frames = self
-            .open_loop
-            .as_ref()
-            .filter(|_| !first_picture_in_tu && is_regular_non_olk(obu_type))
-            .map(|open_loop| open_loop.refresh_frame_flags | open_loop.co_vcl_refresh_frame_flags);
+        self.header.prepare_for_frame(obu_type, first_picture_in_tu);
     }
 
     pub fn note_frame(
@@ -229,30 +94,12 @@ impl RuntimeReferenceBuffer {
         first_picture_in_tu: bool,
         update: &FrameRefUpdate<'_>,
     ) {
-        if obu_type == ObuType::OpenLoopKey {
-            self.open_loop = Some(OpenLoopState {
-                refresh_frame_flags: update.refresh_frame_flags,
-                co_vcl_refresh_frame_flags: 0,
-            });
-        } else if !first_picture_in_tu
-            && is_regular_non_olk(obu_type)
-            && let Some(open_loop) = self.open_loop.as_mut()
-        {
-            open_loop.co_vcl_refresh_frame_flags |= update.refresh_frame_flags;
-        }
-    }
-
-    fn finish_open_loop(&mut self) {
-        let Some(open_loop) = self.open_loop.take() else {
-            return;
-        };
-        let refreshed = open_loop.refresh_frame_flags | open_loop.co_vcl_refresh_frame_flags;
-        for (index, slot) in self.slots.iter_mut().enumerate() {
-            let retained_by_refresh = (refreshed >> index) & 1 != 0;
-            if !retained_by_refresh && slot.long_term_id.is_none() {
-                slot.valid = false;
-            }
-        }
+        self.header.note_open_loop_frame(
+            EmbeddedLayerId::from_bits(update.facts.mlayer_id),
+            obu_type,
+            first_picture_in_tu,
+            update.refresh_frame_flags,
+        );
     }
 
     pub fn update(
@@ -261,20 +108,22 @@ impl RuntimeReferenceBuffer {
         update: &FrameRefUpdate<'_>,
         is_key_or_switch: bool,
     ) {
-        self.advance_frame_counter();
-        let mut first = true;
-        let slot_count = self.slots.len();
-        for (i, slot) in self.slots.iter_mut().enumerate() {
+        let slot_count = self.len();
+        self.header
+            .apply_refresh(update.refresh_frame_flags, is_key_or_switch, update.facts);
+        self.header.set_saved_gm(
+            update.refresh_frame_flags,
+            is_key_or_switch,
+            update.saved_gm.0,
+            update.saved_gm.1,
+        );
+        for i in 0..slot_count {
             if (update.refresh_frame_flags >> i) & 1 == 0 {
                 continue;
             }
-            let valid = !is_key_or_switch || first;
-            first = false;
-            slot.refresh(frame_index, update, valid, self.frame_counter);
-            let saved = self
-                .lr_frame_filter_taps
-                .as_deref()
-                .and_then(|taps| taps.get(i));
+            self.frame_index[i] = Some(frame_index);
+            self.output_done[i] = false;
+            let saved = self.header.lr_filter_taps(i);
             let changed = saved
                 .unwrap_or(&NO_LR_FRAME_FILTER_TAPS)
                 .iter()
@@ -287,7 +136,7 @@ impl RuntimeReferenceBuffer {
                 });
             if changed {
                 set_lr_frame_filter_taps(
-                    &mut self.lr_frame_filter_taps,
+                    &mut self.header.lr_frame_filter_taps,
                     &mut self.lr_frame_filter_spares,
                     slot_count,
                     i,
@@ -298,38 +147,20 @@ impl RuntimeReferenceBuffer {
     }
 
     pub fn note_show_existing(&mut self) {
-        self.advance_frame_counter();
+        self.header.advance_counter();
     }
 
     pub fn invalidate_all(&mut self) {
-        for slot in &mut self.slots {
-            slot.valid = false;
-            slot.long_term_id = None;
-        }
-        self.open_loop = None;
-        self.allowed_frames = None;
-    }
-
-    fn advance_frame_counter(&mut self) {
-        if self.started {
-            self.frame_counter = self.frame_counter.wrapping_add(1);
-        }
-        self.started = true;
+        self.header.invalidate_all();
     }
 
     pub fn restrict_references_for_switch(
         &mut self,
         current_layer: EmbeddedLayerId,
-        presence: splot_core::headers::sequence::MLayerPresenceMap,
+        presence: MLayerPresenceMap,
     ) -> Vec<usize> {
-        let mut restricted = Vec::new();
-        for (index, slot) in self.slots.iter_mut().enumerate() {
-            if presence.is_present(current_layer, slot.embedded_layer_id) {
-                slot.order_hint = RESTRICTED_ORDER_HINT;
-                restricted.push(index);
-            }
-        }
-        restricted
+        let mask = self.header.restrict_for_switch(current_layer, presence);
+        (0..self.len()).filter(|&i| (mask >> i) & 1 != 0).collect()
     }
 
     pub(crate) fn retains_hidden_long_term_reference(
@@ -337,12 +168,13 @@ impl RuntimeReferenceBuffer {
         long_term_id: u32,
         frame_index: usize,
     ) -> bool {
-        self.slots.iter().any(|slot| {
-            slot.valid
-                && slot.long_term_id == Some(long_term_id)
-                && slot.frame_index == Some(frame_index)
-                && !slot.immediate_output_frame
-                && !slot.implicit_output_frame
+        (0..self.len()).any(|i| {
+            self.frame_index[i] == Some(frame_index)
+                && self.header.valid_facts(i).is_some_and(|facts| {
+                    facts.long_term_id == Some(long_term_id)
+                        && !facts.immediate_output_frame
+                        && !facts.implicit_output_frame
+                })
         })
     }
 
@@ -379,81 +211,73 @@ impl RuntimeReferenceBuffer {
         self.state_from(lookup)
     }
 
-    /// [`Self::state`] over frames that `lookup(slot, frame_index)` returns.
     fn state_from<'a, T: ReconSample>(
         &self,
         mut lookup: impl FnMut(usize, usize) -> Result<(RefFrameSlot<T>, Option<&'a PipelineFrame>)>,
     ) -> Result<InterReferenceState<T>> {
-        let num = self.slots.len();
+        let num = self.len();
         let mut state = InterReferenceState::with_slot_count(num)?;
-        state
-            .lr_frame_filter_taps
-            .clone_from(&self.lr_frame_filter_taps);
-        state.allowed_frames = self.allowed_frames;
-        for (i, slot) in self.slots.iter().enumerate() {
-            if !slot.valid {
-                state.push_slot(slot, None);
+        state.header_state = self.header.clone();
+        for i in 0..num {
+            let Some(facts) = self.header.valid_facts(i) else {
+                state.push_runtime_handles(None);
                 continue;
-            }
-            let frame_index = slot
-                .frame_index
-                .ok_or(DecodeReferenceStateError::MissingFrame { slot: i })?;
+            };
+            let frame_index =
+                self.frame_index[i].ok_or(DecodeReferenceStateError::MissingFrame { slot: i })?;
             let (reference_frame, frame) = lookup(i, frame_index)?;
             let reference_slot = ReferenceSlot::new(i)?;
-            ensure_slot_matches_frame(i, slot, frame_index, reference_frame.info())?;
-            state.push_slot(slot, frame);
+            ensure_slot_matches_frame(i, facts, frame_index, reference_frame.info())?;
+            state.push_runtime_handles(frame);
             state.put(reference_slot, reference_frame)?;
         }
         Ok(state)
     }
 
     pub fn retains(&self, frame_index: usize) -> bool {
-        self.slots
-            .iter()
-            .any(|slot| slot.valid && slot.frame_index == Some(frame_index))
+        (0..self.len()).any(|i| self.header.is_valid(i) && self.frame_index[i] == Some(frame_index))
     }
 
     pub fn frame_index_for_slot(&self, slot: u32) -> Result<usize> {
         let slot_index = usize::try_from(slot).unwrap_or(usize::MAX);
-        if slot_index >= self.slots.len() {
+        if slot_index >= self.len() {
             return Err(DecodeReferenceStateError::SlotOutOfRange {
                 slot: slot_index,
-                slot_count: self.slots.len(),
+                slot_count: self.len(),
             }
             .into());
         }
-        let slot = &self.slots[slot_index];
-        if !slot.valid {
+        if !self.header.is_valid(slot_index) {
             return Err(DecodeReferenceStateError::MissingFrame { slot: slot_index }.into());
         }
-        slot.frame_index
+        self.frame_index[slot_index]
             .ok_or_else(|| DecodeReferenceStateError::MissingFrame { slot: slot_index }.into())
     }
 
     pub fn mark_sef_derive_output(&mut self, slot: u32, source_already_output: bool) -> Result<()> {
         let slot_index = usize::try_from(slot).unwrap_or(usize::MAX);
-        let slot_count = self.slots.len();
-        let stored =
-            self.slots
-                .get_mut(slot_index)
-                .ok_or(DecodeReferenceStateError::SlotOutOfRange {
-                    slot: slot_index,
-                    slot_count,
-                })?;
-        if !stored.valid {
-            return Err(DecodeReferenceStateError::MissingFrame { slot: slot_index }.into());
+        let slot_count = self.len();
+        if slot_index >= slot_count {
+            return Err(DecodeReferenceStateError::SlotOutOfRange {
+                slot: slot_index,
+                slot_count,
+            }
+            .into());
         }
+        let Some(facts) = self.header.valid_facts(slot_index) else {
+            return Err(DecodeReferenceStateError::MissingFrame { slot: slot_index }.into());
+        };
         if source_already_output
-            || stored.output_done
-            || stored.implicit_output_frame
-            || stored.immediate_output_frame
+            || self.output_done[slot_index]
+            || facts.implicit_output_frame
+            || facts.immediate_output_frame
         {
             return Err(DecodeReferenceStateError::ShowExistingFrameIneligible {
                 slot: slot_index,
             }
             .into());
         }
-        stored.output_done = true;
+        self.output_done[slot_index] = true;
         Ok(())
     }
 }
@@ -494,19 +318,15 @@ fn set_lr_frame_filter_taps(
     }
 }
 
-fn is_regular_non_olk(obu_type: ObuType) -> bool {
-    obu_type.is_regular_frame() && obu_type != ObuType::OpenLoopKey
-}
-
 fn ensure_slot_matches_frame(
     slot_index: usize,
-    slot: &Slot,
+    facts: &RefSlotFacts,
     frame_index: usize,
     info: DecodedFrameInfo,
 ) -> core::result::Result<(), DecodeReferenceStateError> {
     let size = info.coded_luma_size();
-    let expected_width = slot.width;
-    let expected_height = slot.height;
+    let expected_width = facts.width;
+    let expected_height = facts.height;
     let actual_width = size.width();
     let actual_height = size.height();
     if u32::try_from(actual_width) != Ok(expected_width)
@@ -524,39 +344,11 @@ fn ensure_slot_matches_frame(
     Ok(())
 }
 
-/// One entry per reference slot.
-///
-/// A sequence header signals at most [`MAX_REF_FRAMES`] slots, so every one of
-/// these lists is fixed and the reference metadata a frame reads costs no
-/// allocation of its own.
+/// One entry per reference slot (`<= MAX_REF_FRAMES`).
 pub type RefSlots<T> = splot_core::tile::InlineVec<T, MAX_REF_FRAMES>;
 
 impl ReferenceMetadata {
-    fn push_slot(&mut self, slot: &Slot, frame: Option<&PipelineFrame>) {
-        self.ref_valid.push(slot.valid);
-        self.ref_order_hint.push(slot.order_hint);
-        self.ref_order_hint_lsbs.push(slot.order_hint_lsb);
-        self.ref_implicit_output_frame
-            .push(slot.implicit_output_frame);
-        self.ref_immediate_output_frame
-            .push(slot.immediate_output_frame);
-        self.ref_frame_width.push(slot.width);
-        self.ref_frame_height.push(slot.height);
-        self.ref_base_q_idx.push(slot.base_q_idx);
-        self.ref_counter.push(slot.counter);
-        self.ref_chroma_ac_deltas
-            .push([slot.delta_q_u_ac, slot.delta_q_v_ac]);
-        self.ref_is_inter.push(slot.is_inter);
-        self.ref_is_intra_frame.push(slot.is_intra_frame);
-        self.ref_long_term_id.push(slot.long_term_id);
-        self.ref_tlayer_id.push(slot.temporal_layer_id().get());
-        self.ref_mlayer_id.push(slot.embedded_layer_id.get());
-        self.ref_num_total_refs.push(slot.num_total_refs);
-        self.saved_global_motion_order_hints
-            .push(slot.saved_order_hints);
-        self.saved_global_motion_params.push(slot.saved_gm_params);
-        self.lr_frame_filter_class_counts
-            .push(slot.lr_frame_filter_class_counts);
+    fn push_runtime_handles(&mut self, frame: Option<&PipelineFrame>) {
         self.ref_frame_cdfs
             .push(frame.map(|frame| frame.frame_cdfs.clone()));
         self.ref_ccso_headers

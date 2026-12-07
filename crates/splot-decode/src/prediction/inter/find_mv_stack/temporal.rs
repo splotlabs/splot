@@ -1227,6 +1227,17 @@ impl TemporalMvContext {
         ref_order_hint: &[u32],
         ref_motion_fields: &[Option<Arc<TemporalMotionField>>],
     ) -> Option<Self> {
+        let mut ref_state = splot_core::headers::frame::ReferenceHeaderState::empty(
+            ref_valid.len().max(ref_order_hint.len()),
+        );
+        for i in 0..ref_state.active_len() {
+            if ref_valid.get(i).copied().unwrap_or(false) {
+                let oh = ref_order_hint.get(i).copied().unwrap_or(0);
+                ref_state.slots[i] = splot_core::headers::frame::RefSlotState::Valid(
+                    splot_core::headers::frame::RefSlotFacts::minimal(0, 0, oh),
+                );
+            }
+        }
         let mut context = Self::empty();
         crate::test_support::with_auto_backend!(backend => {
             context.refresh_from_references(
@@ -1235,8 +1246,7 @@ impl TemporalMvContext {
                 current_order_hint,
                 config,
                 ref_frame_idx,
-                ref_valid,
-                ref_order_hint,
+                &ref_state,
                 ref_motion_fields,
             )
         })
@@ -1252,8 +1262,7 @@ impl TemporalMvContext {
         current_order_hint: u32,
         config: TemporalProjectionConfig,
         ref_frame_idx: &[u32],
-        ref_valid: &[bool],
-        ref_order_hint: &[u32],
+        ref_state: &splot_core::headers::frame::ReferenceHeaderState,
         ref_motion_fields: &[Option<Arc<TemporalMotionField>>],
     ) -> crate::Result<()> {
         let (mi_rows, mi_cols) = mi_dimensions;
@@ -1262,9 +1271,9 @@ impl TemporalMvContext {
         self.ref_order_hints.extend(
             ref_frame_idx
                 .iter()
-                .map(|&slot| reference_order_hint(slot, ref_valid, ref_order_hint)),
+                .map(|&slot| reference_order_hint(slot, ref_state)),
         );
-        self.restricted_refs = restricted_reference_mask(ref_frame_idx, ref_valid, ref_order_hint);
+        self.restricted_refs = restricted_reference_mask(ref_frame_idx, ref_state);
         let mut ref_motion_metadata =
             crate::reference::buffer::RefSlots::<Option<TemporalMotionFieldMetadata>>::default();
         ref_motion_metadata.extend_within(
@@ -1379,8 +1388,7 @@ impl TemporalMvContext {
         current_order_hint: u32,
         config: TemporalProjectionConfig,
         ref_frame_idx: &[u32],
-        ref_valid: &[bool],
-        ref_order_hint: &[u32],
+        ref_state: &splot_core::headers::frame::ReferenceHeaderState,
         ref_motion_metadata: &[Option<TemporalMotionFieldMetadata>],
         ref_motion_layouts: &[Option<MotionFieldLayout>],
         tip: Option<TipReferencePair>,
@@ -1398,9 +1406,9 @@ impl TemporalMvContext {
         self.ref_order_hints.extend(
             ref_frame_idx
                 .iter()
-                .map(|&slot| reference_order_hint(slot, ref_valid, ref_order_hint)),
+                .map(|&slot| reference_order_hint(slot, ref_state)),
         );
-        self.restricted_refs = restricted_reference_mask(ref_frame_idx, ref_valid, ref_order_hint);
+        self.restricted_refs = restricted_reference_mask(ref_frame_idx, ref_state);
         let projections = projection_queue(
             mi_dimensions,
             current_order_hint,
@@ -1674,12 +1682,13 @@ impl TemporalMvContext {
     }
 }
 
-fn reference_order_hint(slot: u32, ref_valid: &[bool], ref_order_hint: &[u32]) -> Option<u32> {
-    ref_valid
-        .get(slot as usize)
-        .copied()
-        .filter(|valid| *valid)
-        .and_then(|_| ref_order_hint.get(slot as usize).copied())
+fn reference_order_hint(
+    slot: u32,
+    ref_state: &splot_core::headers::frame::ReferenceHeaderState,
+) -> Option<u32> {
+    ref_state
+        .valid_facts(slot as usize)
+        .map(|f| f.order_hint)
         .filter(|&hint| hint != RESTRICTED_ORDER_HINT)
 }
 
@@ -1687,30 +1696,29 @@ fn reference_order_hint(slot: u32, ref_valid: &[bool], ref_order_hint: &[u32]) -
 /// [`reference_order_hints`] reports as `None`.
 pub fn restricted_reference_mask(
     ref_frame_idx: &[u32],
-    ref_valid: &[bool],
-    ref_order_hint: &[u32],
+    ref_state: &splot_core::headers::frame::ReferenceHeaderState,
 ) -> u8 {
     ref_frame_idx
         .iter()
         .enumerate()
         .take(8)
         .filter(|&(_, &slot)| {
-            ref_valid.get(slot as usize) == Some(&true)
-                && ref_order_hint.get(slot as usize) == Some(&RESTRICTED_ORDER_HINT)
+            ref_state
+                .valid_facts(slot as usize)
+                .is_some_and(|f| f.order_hint == RESTRICTED_ORDER_HINT)
         })
         .fold(0, |mask, (index, _)| mask | (1 << index))
 }
 
 pub fn reference_order_hints(
     ref_frame_idx: &[u32],
-    ref_valid: &[bool],
-    ref_order_hint: &[u32],
+    ref_state: &splot_core::headers::frame::ReferenceHeaderState,
 ) -> RefOrderHints {
     let mut hints = RefOrderHints::default();
     hints.extend_within(
         ref_frame_idx
             .iter()
-            .map(|&slot| reference_order_hint(slot, ref_valid, ref_order_hint)),
+            .map(|&slot| reference_order_hint(slot, ref_state)),
     );
     hints
 }

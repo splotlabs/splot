@@ -14,6 +14,7 @@ use crate::syntax::{NoopObserver, SyntaxDescriptor, SyntaxObserver, SyntaxReader
 
 use super::get_ref_frames::{RESTRICTED_OH, RESTRICTED_ORDER_HINT, get_relative_dist};
 use super::info::FrameType;
+use super::ref_state::ReferenceHeaderState;
 
 pub(crate) const WARPEDMODEL_PREC_BITS: u32 = 16;
 
@@ -66,14 +67,8 @@ pub type SavedGlobalMotionOrderHints = [u32; REFS_PER_FRAME];
 pub struct GlobalMotionReferenceState<'a> {
     /// Current decoded `OrderHint`.
     pub order_hint: u32,
-    /// `RefOrderHint[slot]`; [`RESTRICTED_ORDER_HINT`] represents `RESTRICTED_OH`.
-    pub ref_order_hint: &'a [u32],
-    /// `RefNumTotalRefs[slot]`.
-    pub ref_num_total_refs: &'a [u32],
-    /// `SavedOrderHints[slot]`.
-    pub saved_order_hints: &'a [SavedGlobalMotionOrderHints],
-    /// `SavedGmParams[slot]`.
-    pub saved_gm_params: &'a [SavedGlobalMotionParams],
+    /// Active § 7.23 reference-slot state.
+    pub state: &'a ReferenceHeaderState,
 }
 
 /// `Default_Warp_Params[6]` (AV2 v1.0.0 § 7, mirror :4702): the identity warp model. Index `i % 3 == 2` (the diagonal scale terms 2 and 5) is `1 << WARPEDMODEL_PREC_BITS`; every other term is `0` (mirror :7784-7786 derives the same identity initialiser).
@@ -302,7 +297,14 @@ pub(crate) fn parse_global_motion_params_with_reader<O: SyntaxObserver>(
                 let _ = sr.fail::<()>(sr.rel_bit(), None, err);
                 invalid_global_motion(sr.reader(), GlobalMotionErrorKind::ReferenceSlotOutOfRange)
             })?;
-            let our_hint = reference_order_hint(sr.reader(), ref_idx, state)?;
+            let Some(facts) = state.state.slot_facts_or_default(ref_idx) else {
+                let err = invalid_global_motion(
+                    sr.reader(),
+                    GlobalMotionErrorKind::ReferenceSlotOutOfRange,
+                );
+                return sr.fail(sr.rel_bit(), None, err);
+            };
+            let our_hint = order_hint_to_spec(sr.reader(), facts.order_hint)?;
             if our_hint == RESTRICTED_OH {
                 let err = invalid_global_motion(
                     sr.reader(),
@@ -310,13 +312,7 @@ pub(crate) fn parse_global_motion_params_with_reader<O: SyntaxObserver>(
                 );
                 return sr.fail(sr.rel_bit(), None, err);
             }
-            let Some(&saved_count) = state.ref_num_total_refs.get(ref_idx) else {
-                let err = invalid_global_motion(
-                    sr.reader(),
-                    GlobalMotionErrorKind::ReferenceSlotOutOfRange,
-                );
-                return sr.fail(sr.rel_bit(), None, err);
-            };
+            let saved_count = facts.num_total_refs;
             if usize::try_from(saved_count).unwrap_or(usize::MAX) > REFS_PER_FRAME {
                 let err = invalid_global_motion(
                     sr.reader(),
@@ -326,21 +322,8 @@ pub(crate) fn parse_global_motion_params_with_reader<O: SyntaxObserver>(
             }
             if saved_count > 0 {
                 let their_ref = sr.read_ns("their_ref", saved_count)? as usize;
-                let Some(saved_params) = state.saved_gm_params.get(ref_idx) else {
-                    let err = invalid_global_motion(
-                        sr.reader(),
-                        GlobalMotionErrorKind::ReferenceSlotOutOfRange,
-                    );
-                    return sr.fail(sr.rel_bit(), None, err);
-                };
-                let Some(saved_hints) = state.saved_order_hints.get(ref_idx) else {
-                    let err = invalid_global_motion(
-                        sr.reader(),
-                        GlobalMotionErrorKind::ReferenceSlotOutOfRange,
-                    );
-                    return sr.fail(sr.rel_bit(), None, err);
-                };
-                let Some(&bp) = saved_params.get(their_ref) else {
+                let (saved_order_hints, saved_gm_params) = state.state.saved_gm_for(ref_idx);
+                let Some(&bp) = saved_gm_params.get(their_ref) else {
                     let err = invalid_global_motion(
                         sr.reader(),
                         GlobalMotionErrorKind::ReferenceCountOutOfRange,
@@ -348,7 +331,7 @@ pub(crate) fn parse_global_motion_params_with_reader<O: SyntaxObserver>(
                     return sr.fail(sr.rel_bit(), None, err);
                 };
                 base_params = bp;
-                let Some(&raw_saved_hint) = saved_hints.get(their_ref) else {
+                let Some(&raw_saved_hint) = saved_order_hints.get(their_ref) else {
                     let err = invalid_global_motion(
                         sr.reader(),
                         GlobalMotionErrorKind::ReferenceCountOutOfRange,
@@ -463,7 +446,7 @@ fn mapped_reference_slot(
     let slot = usize::try_from(slot).map_err(|_| {
         invalid_global_motion(reader, GlobalMotionErrorKind::ReferenceSlotOutOfRange)
     })?;
-    if slot >= state.ref_order_hint.len() {
+    if slot >= state.state.active_len() {
         return Err(invalid_global_motion(
             reader,
             GlobalMotionErrorKind::ReferenceSlotOutOfRange,
@@ -477,9 +460,13 @@ fn reference_order_hint(
     slot: usize,
     state: GlobalMotionReferenceState<'_>,
 ) -> Result<i32> {
-    let raw = *state.ref_order_hint.get(slot).ok_or_else(|| {
-        invalid_global_motion(reader, GlobalMotionErrorKind::ReferenceSlotOutOfRange)
-    })?;
+    let raw = state
+        .state
+        .slot_facts_or_default(slot)
+        .ok_or_else(|| {
+            invalid_global_motion(reader, GlobalMotionErrorKind::ReferenceSlotOutOfRange)
+        })?
+        .order_hint;
     order_hint_to_spec(reader, raw)
 }
 
@@ -867,10 +854,10 @@ mod tests {
     }
 
     fn parse_with_single_reference(bits: &str) -> Result<GlobalMotionParams> {
-        let ref_order_hint = [1];
-        let ref_num_total_refs = [0];
-        let saved_order_hints = [[0; REFS_PER_FRAME]];
-        let saved_gm_params = [[GlobalMotionRef::identity().gm_params; REFS_PER_FRAME]];
+        let mut ref_state = ReferenceHeaderState::empty(1);
+        ref_state.slots[0] = super::super::ref_state::RefSlotState::Valid(
+            super::super::ref_state::RefSlotFacts::minimal(64, 64, 1),
+        );
         let mut coded = Bits::default();
         coded.raw(bits);
         let data = coded.into_bytes();
@@ -885,10 +872,7 @@ mod tests {
                 ref_frame_idx: &[0],
                 reference_state: Some(GlobalMotionReferenceState {
                     order_hint: 2,
-                    ref_order_hint: &ref_order_hint,
-                    ref_num_total_refs: &ref_num_total_refs,
-                    saved_order_hints: &saved_order_hints,
-                    saved_gm_params: &saved_gm_params,
+                    state: &ref_state,
                 }),
             },
         )
@@ -919,10 +903,10 @@ mod tests {
 
     #[test]
     fn complete_state_rejects_restricted_base_reference() {
-        let ref_order_hint = [u32::MAX];
-        let ref_num_total_refs = [0];
-        let saved_order_hints = [[0; REFS_PER_FRAME]];
-        let saved_gm_params = [[GlobalMotionRef::identity().gm_params; REFS_PER_FRAME]];
+        let mut ref_state = ReferenceHeaderState::empty(1);
+        ref_state.slots[0] = super::super::ref_state::RefSlotState::Valid(
+            super::super::ref_state::RefSlotFacts::minimal(64, 64, u32::MAX),
+        );
         let mut r = reader(&[0b1000_0000]);
         let error = parse_global_motion_params(
             &mut r,
@@ -934,10 +918,7 @@ mod tests {
                 ref_frame_idx: &[0],
                 reference_state: Some(GlobalMotionReferenceState {
                     order_hint: 2,
-                    ref_order_hint: &ref_order_hint,
-                    ref_num_total_refs: &ref_num_total_refs,
-                    saved_order_hints: &saved_order_hints,
-                    saved_gm_params: &saved_gm_params,
+                    state: &ref_state,
                 }),
             },
         )
@@ -954,11 +935,18 @@ mod tests {
     #[test]
     fn complete_state_uses_saved_model_as_cross_frame_predictor() {
         let saved = [131_072, 65_536, 65_600, 256, -256, 65_600];
-        let ref_order_hint = [1];
-        let ref_num_total_refs = [1];
-        let saved_order_hints = [[0; REFS_PER_FRAME]];
-        let mut saved_gm_params = [[GlobalMotionRef::identity().gm_params; REFS_PER_FRAME]];
-        saved_gm_params[0][0] = saved;
+        let mut ref_state = ReferenceHeaderState::empty(1);
+        let mut facts = super::super::ref_state::RefSlotFacts::minimal(64, 64, 1);
+        facts.num_total_refs = 1;
+        let mut saved_gm = super::super::ref_state::IDENTITY_GLOBAL_MOTION.2;
+        saved_gm[0] = saved;
+        ref_state.slots[0] = super::super::ref_state::RefSlotState::Valid(facts);
+        ref_state.set_saved_gm(
+            1,
+            false,
+            super::super::ref_state::IDENTITY_GLOBAL_MOTION.1,
+            saved_gm,
+        );
         let mut coded = Bits::default();
         coded.raw("10110000000000000000");
         let data = coded.into_bytes();
@@ -973,10 +961,7 @@ mod tests {
                 ref_frame_idx: &[0],
                 reference_state: Some(GlobalMotionReferenceState {
                     order_hint: 2,
-                    ref_order_hint: &ref_order_hint,
-                    ref_num_total_refs: &ref_num_total_refs,
-                    saved_order_hints: &saved_order_hints,
-                    saved_gm_params: &saved_gm_params,
+                    state: &ref_state,
                 }),
             },
         )
@@ -988,10 +973,10 @@ mod tests {
 
     #[test]
     fn complete_state_reports_eof_inside_model_after_saved_base() {
-        let ref_order_hint = [1];
-        let ref_num_total_refs = [3];
-        let saved_order_hints = [[0; REFS_PER_FRAME]];
-        let saved_gm_params = [[GlobalMotionRef::identity().gm_params; REFS_PER_FRAME]];
+        let mut ref_state = ReferenceHeaderState::empty(1);
+        let mut facts = super::super::ref_state::RefSlotFacts::minimal(64, 64, 1);
+        facts.num_total_refs = 3;
+        ref_state.slots[0] = super::super::ref_state::RefSlotState::Valid(facts);
         let mut r = reader(&[0b1001_1100]);
         let error = parse_global_motion_params(
             &mut r,
@@ -1003,10 +988,7 @@ mod tests {
                 ref_frame_idx: &[0],
                 reference_state: Some(GlobalMotionReferenceState {
                     order_hint: 2,
-                    ref_order_hint: &ref_order_hint,
-                    ref_num_total_refs: &ref_num_total_refs,
-                    saved_order_hints: &saved_order_hints,
-                    saved_gm_params: &saved_gm_params,
+                    state: &ref_state,
                 }),
             },
         )
@@ -1016,11 +998,18 @@ mod tests {
 
     #[test]
     fn complete_state_rejects_restricted_saved_reference() {
-        let ref_order_hint = [1];
-        let ref_num_total_refs = [1];
-        let mut saved_order_hints = [[0; REFS_PER_FRAME]];
-        saved_order_hints[0][0] = u32::MAX;
-        let saved_gm_params = [[GlobalMotionRef::identity().gm_params; REFS_PER_FRAME]];
+        let mut ref_state = ReferenceHeaderState::empty(1);
+        let mut facts = super::super::ref_state::RefSlotFacts::minimal(64, 64, 1);
+        facts.num_total_refs = 1;
+        let mut saved_hints = super::super::ref_state::IDENTITY_GLOBAL_MOTION.1;
+        saved_hints[0] = u32::MAX;
+        ref_state.slots[0] = super::super::ref_state::RefSlotState::Valid(facts);
+        ref_state.set_saved_gm(
+            1,
+            false,
+            saved_hints,
+            super::super::ref_state::IDENTITY_GLOBAL_MOTION.2,
+        );
         let mut r = reader(&[0b1000_0000]);
         let error = parse_global_motion_params(
             &mut r,
@@ -1032,10 +1021,7 @@ mod tests {
                 ref_frame_idx: &[0],
                 reference_state: Some(GlobalMotionReferenceState {
                     order_hint: 2,
-                    ref_order_hint: &ref_order_hint,
-                    ref_num_total_refs: &ref_num_total_refs,
-                    saved_order_hints: &saved_order_hints,
-                    saved_gm_params: &saved_gm_params,
+                    state: &ref_state,
                 }),
             },
         )

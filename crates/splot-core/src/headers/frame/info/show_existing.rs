@@ -10,9 +10,10 @@ use crate::headers::sequence::SequenceHeader;
 use crate::obu::parse_trailing_bits_with_reader;
 use crate::syntax::{SyntaxObserver, SyntaxReader};
 
+use super::super::ref_state::ReferenceHeaderState;
 use super::{
     FRAME_HEADER_INFO_FEATURE, FrameHeaderCore, FrameHeaderParseStatus, FrameLayerIds,
-    FrameReferenceStateView, SefTrailingBits, get_disp_order_hint,
+    SefTrailingBits, get_disp_order_hint,
 };
 
 fn classify_sef_trailing_bits<O: SyntaxObserver>(
@@ -34,7 +35,7 @@ pub(super) fn parse_show_existing_frame<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     core: &mut FrameHeaderCore,
     seq: &SequenceHeader,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
     layer_ids: FrameLayerIds,
 ) -> Result<()> {
     let Some(inter) = seq.inter.as_ref() else {
@@ -65,9 +66,8 @@ pub(super) fn parse_show_existing_frame<O: SyntaxObserver>(
     } else if let Ok(index) = usize::try_from(frame_to_show_map_idx) {
         sr.absent("order_hint_lsb", "derive_sef_order_hint");
         core.order_hint = reference_state
-            .ref_order_hint
-            .and_then(|hints| hints.get(index))
-            .copied();
+            .and_then(|s| s.slot_facts_or_default(index))
+            .map(|f| f.order_hint);
     }
     core.refresh_frame_flags = Some(0);
     core.immediate_output_frame = Some(true);

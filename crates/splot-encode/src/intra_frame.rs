@@ -950,7 +950,7 @@ impl IntraFrameCoder {
                 &mut tools.2.7,
                 plan,
                 probe.inter.as_ref(),
-                &self.references.header_view(),
+                self.references.header_view(),
                 &self.global_models,
                 max_size,
             );
@@ -1010,7 +1010,7 @@ impl IntraFrameCoder {
                 if !self.preset.opfl_refine_choose {
                     tools.2.5 = gop::REFINE_NONE;
                 }
-            } else if crate::resize::any_ref_scaled(&probe, &self.references.header_view()) {
+            } else if crate::resize::any_ref_scaled(&probe, self.references.header_view()) {
                 tools.2.3 = None;
             } else if let Some(mut tip) = tools.2.3 {
                 if self.preset.tip >= 2 && !self.params.tools.tip_refinemv {
@@ -1092,7 +1092,7 @@ impl IntraFrameCoder {
                 crate::resize::collect_unscaled_open_loop(
                     plan,
                     inter,
-                    &self.references.header_view(),
+                    self.references.header_view(),
                     &self.open_loop,
                     max_size,
                 )

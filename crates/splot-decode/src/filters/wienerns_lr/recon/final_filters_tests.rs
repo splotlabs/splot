@@ -2298,8 +2298,12 @@ fn run_bru_gdf_frame<T: splot_recon::ReconSample + TryFrom<u16>>(
         .unwrap(),
     );
     sink.gdf_grid = gdf_grid;
+    let mut gdf_refs = splot_core::headers::frame::ReferenceHeaderState::empty(1);
+    gdf_refs.slots[0] = splot_core::headers::frame::RefSlotState::Valid(
+        splot_core::headers::frame::RefSlotFacts::minimal(8, 0, 0),
+    );
     sink.gdf_reference =
-        Some(crate::filters::gdf::GdfReferenceContext::from_reference_list(10, &[0], &[8]));
+        Some(crate::filters::gdf::GdfReferenceContext::from_reference_list(10, &[0], &gdf_refs));
     sink.filter_records.bru_modes = Some(bru_modes);
     if with_lr {
         let (blocks, filters) =

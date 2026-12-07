@@ -28,8 +28,8 @@ use crate::headers::sequence::{SequenceHeader, SuperblockSize};
 use crate::syntax::{SyntaxObserver, SyntaxReader};
 use crate::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
 
-use super::FrameReferenceStateView;
 use super::info::FrameType;
+use super::ref_state::ReferenceHeaderState;
 
 /// `NUM_REF_FRAMES` (AV2 v1.0.0 § 3): the number of reference-frame buffer slots.
 pub(crate) const NUM_REF_FRAMES: usize = 16;
@@ -298,24 +298,12 @@ pub(crate) struct InterFrameContext {
     pub ras_long_term_ref_mask: Option<u32>,
 }
 
-fn ref_valid(reference_state: &FrameReferenceStateView<'_>, idx: u32) -> bool {
-    reference_state
-        .ref_valid
-        .and_then(|slots| usize::try_from(idx).ok().and_then(|i| slots.get(i)))
-        .copied()
-        .unwrap_or(false)
-}
-
 /// `RefFrameWidth[idx]` / `RefFrameHeight[idx]` from the modeled reference state, `Some`
-/// only when the slot is proven `RefValid` and its dims are modeled.
-pub fn ref_dims(reference_state: &FrameReferenceStateView<'_>, idx: u32) -> Option<(u32, u32)> {
-    if !ref_valid(reference_state, idx) {
-        return None;
-    }
+/// only when the slot is proven `RefValid`.
+pub fn ref_dims(reference_state: Option<&ReferenceHeaderState>, idx: u32) -> Option<(u32, u32)> {
     let i = usize::try_from(idx).ok()?;
-    let w = reference_state.ref_frame_width?.get(i).copied()?;
-    let h = reference_state.ref_frame_height?.get(i).copied()?;
-    Some((w, h))
+    let facts = reference_state?.valid_facts(i)?;
+    Some((facts.width, facts.height))
 }
 
 fn ref_order_hint_to_spec(raw: u32) -> Option<i32> {
@@ -327,19 +315,17 @@ fn ref_order_hint_to_spec(raw: u32) -> Option<i32> {
 }
 
 fn tip_ref_counts(
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
     ref_frame_idx: &[u32],
     current_order_hint: u32,
 ) -> Option<(usize, usize)> {
-    let hints = reference_state.ref_order_hint?;
+    let state = reference_state?;
     let current = ref_order_hint_to_spec(current_order_hint)?;
     let mut num_past_refs = 0usize;
     let mut num_future_refs = 0usize;
     for &idx in ref_frame_idx {
-        if !ref_valid(reference_state, idx) {
-            return None;
-        }
-        let hint = ref_order_hint_to_spec(*hints.get(usize::try_from(idx).ok()?)?)?;
+        let facts = state.valid_facts(usize::try_from(idx).ok()?)?;
+        let hint = ref_order_hint_to_spec(facts.order_hint)?;
         if hint == RESTRICTED_OH {
             continue;
         }
@@ -357,7 +343,7 @@ fn tip_ref_counts(
 /// `tip_global_wtd_index` (§ 5.18.2).
 pub fn tip_weight_coded(
     seq: &SequenceHeader,
-    refs: &FrameReferenceStateView<'_>,
+    refs: Option<&ReferenceHeaderState>,
     (ref_frame_idx, order_hint): (&[u32], u32),
     as_output: bool,
     frame_opfl: u32,
@@ -396,7 +382,7 @@ pub(crate) fn parse_inter_control_into(
     reader: &mut BitReader<'_>,
     seq: &SequenceHeader,
     ctx: &InterFrameContext,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
     frame_size_override_flag: bool,
     control: &mut InterControl,
 ) -> Result<()> {
@@ -416,7 +402,7 @@ pub(crate) fn parse_inter_control_into_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     seq: &SequenceHeader,
     ctx: &InterFrameContext,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
     frame_size_override_flag: bool,
     control: &mut InterControl,
 ) -> Result<()> {
@@ -550,7 +536,7 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     seq: &SequenceHeader,
     ctx: &InterFrameContext,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
     frame_size_override_flag: bool,
     control: &mut InterControl,
 ) -> Result<()> {
@@ -671,9 +657,8 @@ fn parse_inter_reference_region<O: SyntaxObserver>(
         .take(num_total_refs as usize)
         .map(|&slot| {
             reference_state
-                .ref_order_hint
-                .and_then(|hints| hints.get(slot as usize).copied())
-                .unwrap_or(RESTRICTED_ORDER_HINT)
+                .and_then(|s| s.slot_facts_or_default(slot as usize))
+                .map_or(RESTRICTED_ORDER_HINT, |f| f.order_hint)
         })
         .collect();
 
@@ -926,7 +911,7 @@ fn tip_output_opfl_refine_type(inter: &crate::headers::sequence::SequenceInterCo
 fn parse_frame_size_with_refs<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     seq: &SequenceHeader,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
     ref_frame_idx: &[u32],
 ) -> Result<Option<FrameSize>> {
     sr.in_struct("frame_size_with_refs", Some("5.18.4.3"), |sr| {
@@ -955,66 +940,39 @@ fn parse_frame_size_with_refs<O: SyntaxObserver>(
 fn derive_implicit_ref_map(
     seq: &SequenceHeader,
     ctx: &InterFrameContext,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
     check_res: bool,
     frame_size: Option<FrameSize>,
 ) -> Option<GetRefFrames> {
     let inter = seq.inter.as_ref()?;
-    let ref_valid = reference_state.ref_valid?;
+    let state = reference_state.filter(|s| !s.has_unknown_active_slots())?;
     let num_ref_frames = usize::from(inter.num_ref_frames).min(NUM_REF_FRAMES);
+    let allowed_frames =
+        ctx.ras_long_term_ref_mask.unwrap_or(u32::MAX) & state.allowed_frames.unwrap_or(u32::MAX);
 
-    let allowed_frames = ctx.ras_long_term_ref_mask.unwrap_or(u32::MAX)
-        & reference_state.allowed_frames.unwrap_or(u32::MAX);
-
-    let ref_mlayers = reference_state.ref_mlayer_id;
-    let ref_tlayers = reference_state.ref_tlayer_id;
-    let valid_count = ref_valid
-        .iter()
-        .enumerate()
-        .take(num_ref_frames)
-        .filter(|&(i, v)| {
-            *v && ((allowed_frames >> i) & 1) != 0
-                && ref_mlayers.is_none_or(|layers| {
-                    layers.get(i).copied().is_some_and(|ref_mlayer| {
-                        seq.general
-                            .mlayer_dependency_map
-                            .depends_on(ctx.obu_mlayer_id, EmbeddedLayerId::from_bits(ref_mlayer))
-                    })
-                })
-                && ref_tlayers.is_none_or(|layers| {
-                    layers.get(i).copied().is_some_and(|ref_tlayer| {
-                        seq.general.tlayer_dependency_map.depends_on(
+    let valid_count = (0..num_ref_frames)
+        .filter(|&i| {
+            ((allowed_frames >> i) & 1) != 0
+                && state.valid_facts(i).is_some_and(|f| {
+                    seq.general
+                        .mlayer_dependency_map
+                        .depends_on(ctx.obu_mlayer_id, EmbeddedLayerId::from_bits(f.mlayer_id))
+                        && seq.general.tlayer_dependency_map.depends_on(
                             ctx.obu_mlayer_id,
                             ctx.obu_tlayer_id,
-                            TemporalLayerId::from_bits(ref_tlayer),
+                            TemporalLayerId::from_bits(f.tlayer_id),
                         )
-                    })
                 })
         })
         .count();
     let current_order_hint = if valid_count <= 1 {
         ctx.order_hint.unwrap_or(0)
     } else {
-        ctx.order_hint?
-    };
-    if valid_count > 1 {
-        let covers_active =
-            |slice: Option<&[u32]>| slice.is_some_and(|s| s.len() >= num_ref_frames);
-        let ranking_inputs_complete = ref_valid.len() >= num_ref_frames
-            && covers_active(reference_state.ref_base_q_idx)
-            && covers_active(reference_state.ref_order_hint)
-            && covers_active(reference_state.ref_frame_width)
-            && covers_active(reference_state.ref_frame_height)
-            && (!check_res || frame_size.is_some());
-        if !ranking_inputs_complete {
+        if check_res && frame_size.is_none() {
             return None;
         }
-    }
-
-    let ref_order_hint = reference_state.ref_order_hint;
-    let ref_w = reference_state.ref_frame_width;
-    let ref_h = reference_state.ref_frame_height;
-    let ref_base_q_idx = reference_state.ref_base_q_idx;
+        ctx.order_hint?
+    };
 
     let default_slot = RefSlot {
         valid: false,
@@ -1028,21 +986,16 @@ fn derive_implicit_ref_map(
     };
     let mut slots = [default_slot; NUM_REF_FRAMES];
     for (i, slot) in slots.iter_mut().enumerate().take(num_ref_frames) {
-        let valid = ref_valid.get(i).copied().unwrap_or(false);
-        let order_hint = ref_order_hint
-            .and_then(|s| s.get(i).copied())
-            .map_or(0, |oh| ref_order_hint_to_spec(oh).unwrap_or(i32::MAX));
-        slot.valid = valid;
-        slot.order_hint = order_hint;
-        slot.counter = reference_state
-            .ref_counter
-            .and_then(|counters| counters.get(i).copied())
-            .unwrap_or(i as u32);
-        slot.mlayer_id = ref_mlayers.and_then(|s| s.get(i).copied()).unwrap_or(0);
-        slot.tlayer_id = ref_tlayers.and_then(|s| s.get(i).copied()).unwrap_or(0);
-        slot.width = ref_w.and_then(|s| s.get(i).copied()).unwrap_or(0);
-        slot.height = ref_h.and_then(|s| s.get(i).copied()).unwrap_or(0);
-        slot.base_q_idx = ref_base_q_idx.and_then(|s| s.get(i).copied()).unwrap_or(0);
+        if let Some(f) = state.valid_facts(i) {
+            slot.valid = true;
+            slot.order_hint = ref_order_hint_to_spec(f.order_hint).unwrap_or(i32::MAX);
+            slot.counter = state.counters[i];
+            slot.mlayer_id = f.mlayer_id;
+            slot.tlayer_id = f.tlayer_id;
+            slot.width = f.width;
+            slot.height = f.height;
+            slot.base_q_idx = f.base_q_idx;
+        }
     }
 
     let (frame_width, frame_height) = frame_size.map_or((0, 0), |fs| (fs.width, fs.height));
@@ -1068,7 +1021,7 @@ fn derive_implicit_ref_map(
 /// used by `frame_size_with_refs()` (§ 5.18.4.3).
 pub fn derive_pre_size_implicit_refs(
     seq: &SequenceHeader,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
     order_hint: u32,
     obu_mlayer_id: EmbeddedLayerId,
     obu_tlayer_id: TemporalLayerId,

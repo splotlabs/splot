@@ -7,6 +7,7 @@ use super::*;
 use crate::error::Error;
 use crate::headers::frame::filtering::InterpolationFilter;
 use crate::headers::frame::inter::{InterStop, MvPrecision, NUM_REF_FRAMES};
+use crate::headers::frame::ref_state::{RefSlotFacts, RefSlotState, ReferenceHeaderState};
 use crate::headers::frame::restoration::FrameRestorationType;
 use crate::headers::frame::tail::TxMode;
 use crate::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature, SegmentInfo};
@@ -39,14 +40,7 @@ fn parse_body_with_mfh(
     seq: &SequenceHeader,
     mfh_view: Option<&MultiFrameHeaderRecord>,
 ) -> Result<(FrameHeaderCore, u64)> {
-    parse_body_with_ref(
-        data,
-        obu_type,
-        first_picture_in_tu,
-        seq,
-        mfh_view,
-        &FrameReferenceStateView::unknown(),
-    )
+    parse_body_with_ref(data, obu_type, first_picture_in_tu, seq, mfh_view, None)
 }
 
 /// Like [`parse_body_with_mfh`] but threads a modeled reference state into the core
@@ -56,7 +50,7 @@ fn parse_body_with_ref(
     first_picture_in_tu: bool,
     seq: &SequenceHeader,
     mfh_view: Option<&MultiFrameHeaderRecord>,
-    reference_state: &FrameReferenceStateView<'_>,
+    reference_state: Option<&ReferenceHeaderState>,
 ) -> Result<(FrameHeaderCore, u64)> {
     let mut reader = BitReader::new(data, ByteOffset::new(0));
     let prefix = parse_frame_header_prefix(&mut reader, obu_type, Some(first_picture_in_tu))?;
@@ -1229,28 +1223,17 @@ fn frame_header_core_single_picture_bridge_reads_prefix_then_bridge_return() {
     bits.f(48 - 1, 12); // bridge_frame_height_minus_1 (§ 5.18.4.2)
     bits.bit(0); // allow_intrabc = 0 f(1) (intrabc_params(), mirror :4571)
     let data = bits.into_bytes();
-    let mut valid = [false; NUM_REF_FRAMES];
-    valid[5] = true;
-    let mut hints = [0; NUM_REF_FRAMES];
-    hints[5] = 9;
-    let mut widths = [0; NUM_REF_FRAMES];
-    widths[5] = 64;
-    let mut heights = [0; NUM_REF_FRAMES];
-    heights[5] = 64;
-    let mut base_q = [0; NUM_REF_FRAMES];
-    base_q[5] = 21;
-    let chroma_deltas = [[0; 2]; NUM_REF_FRAMES];
-    let reference_state = FrameReferenceStateView::from_slots_with_base_q_idx(
-        &valid, &hints, &widths, &heights, &base_q,
-    )
-    .with_quantizer_delta_state(&chroma_deltas);
+    let mut reference_state = ReferenceHeaderState::empty(NUM_REF_FRAMES);
+    let mut facts = RefSlotFacts::minimal(64, 64, 9);
+    facts.base_q_idx = 21;
+    reference_state.slots[5] = RefSlotState::Valid(facts);
     let (core, _) = parse_body_with_ref(
         &data,
         ObuType::BridgeFrame,
         true,
         &seq,
         None,
-        &reference_state,
+        Some(&reference_state),
     )
     .unwrap();
 
@@ -1412,24 +1395,17 @@ fn frame_header_core_single_picture_bridge_reads_film_grain_tail() {
     bits.f(5, 3); // fgm_id = 5
     bits.f(0xBEEF, 16); // grain_seed
     let data = bits.into_bytes();
-    let mut valid = [false; NUM_REF_FRAMES];
-    valid[5] = true;
-    let hints = [0; NUM_REF_FRAMES];
-    let widths = [64; NUM_REF_FRAMES];
-    let heights = [64; NUM_REF_FRAMES];
-    let base_q = [21; NUM_REF_FRAMES];
-    let chroma_deltas = [[0; 2]; NUM_REF_FRAMES];
-    let reference_state = FrameReferenceStateView::from_slots_with_base_q_idx(
-        &valid, &hints, &widths, &heights, &base_q,
-    )
-    .with_quantizer_delta_state(&chroma_deltas);
+    let mut reference_state = ReferenceHeaderState::empty(NUM_REF_FRAMES);
+    let mut facts = RefSlotFacts::minimal(64, 64, 0);
+    facts.base_q_idx = 21;
+    reference_state.slots[5] = RefSlotState::Valid(facts);
     let (core, consumed) = parse_body_with_ref(
         &data,
         ObuType::BridgeFrame,
         true,
         &seq,
         None,
-        &reference_state,
+        Some(&reference_state),
     )
     .unwrap();
 
@@ -1502,18 +1478,22 @@ fn frame_header_core_bridge_parses_overwrite_refresh_and_size_arms() {
     bits.bit(0); // bridge_frame_overwrite_flag = 0 -> refresh = 1 << 5 (no bits)
     bits.f(1920 - 1, 12); // bridge_frame_width_minus_1
     bits.f(1080 - 1, 12); // bridge_frame_height_minus_1
+    bits.bit(1); // tile_info: uniform_tile_spacing_flag
+    bits.bit(0); // increment_tile_cols_log2
+    bits.bit(0); // increment_tile_rows_log2
     let data = bits.into_bytes();
 
-    let mut ref_valid = [false; NUM_REF_FRAMES];
-    ref_valid[5] = true;
-    let ref_oh = [0u32; NUM_REF_FRAMES];
-    let mut ref_w = [0u32; NUM_REF_FRAMES];
-    let mut ref_h = [0u32; NUM_REF_FRAMES];
-    ref_w[5] = 1280;
-    ref_h[5] = 720;
-    let rs = FrameReferenceStateView::from_slots(&ref_valid, &ref_oh, &ref_w, &ref_h);
-    let (core, _) =
-        parse_body_with_ref(&data, ObuType::BridgeFrame, true, &base_seq(), None, &rs).unwrap();
+    let mut rs = ReferenceHeaderState::empty(NUM_REF_FRAMES);
+    rs.slots[5] = RefSlotState::Valid(RefSlotFacts::minimal(1280, 720, 0));
+    let (core, _) = parse_body_with_ref(
+        &data,
+        ObuType::BridgeFrame,
+        true,
+        &base_seq(),
+        None,
+        Some(&rs),
+    )
+    .unwrap();
 
     assert!(core.is_bridge);
     assert_eq!(core.bridge_frame_ref_idx, Some(5));
@@ -1530,10 +1510,7 @@ fn frame_header_core_bridge_parses_overwrite_refresh_and_size_arms() {
     assert_eq!(inter.ref_frame_idx, vec![5]);
     assert_eq!(core.frame_size, Some(FrameSize::new(1280, 720)));
     assert_eq!(inter.stop, Some(InterStop::BruInactiveOrBridgeReturn));
-    assert!(matches!(
-        core.status,
-        FrameHeaderParseStatus::UnsupportedUntilFeature { .. }
-    ));
+    assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
 }
 
 #[test]
@@ -1545,18 +1522,22 @@ fn frame_header_core_bridge_overwrite_reads_refresh_frame_flags() {
     bits.f(0b1010_0101, 8); // refresh_frame_flags f(8)
     bits.f(1920 - 1, 12); // bridge_frame_width_minus_1
     bits.f(1080 - 1, 12); // bridge_frame_height_minus_1
+    bits.bit(1); // tile_info: uniform_tile_spacing_flag
+    bits.bit(0); // increment_tile_cols_log2
+    bits.bit(0); // increment_tile_rows_log2
     let data = bits.into_bytes();
 
-    let mut ref_valid = [false; NUM_REF_FRAMES];
-    ref_valid[5] = true;
-    let ref_oh = [0u32; NUM_REF_FRAMES];
-    let mut ref_w = [0u32; NUM_REF_FRAMES];
-    let mut ref_h = [0u32; NUM_REF_FRAMES];
-    ref_w[5] = 1280;
-    ref_h[5] = 720;
-    let rs = FrameReferenceStateView::from_slots(&ref_valid, &ref_oh, &ref_w, &ref_h);
-    let (core, _) =
-        parse_body_with_ref(&data, ObuType::BridgeFrame, true, &base_seq(), None, &rs).unwrap();
+    let mut rs = ReferenceHeaderState::empty(NUM_REF_FRAMES);
+    rs.slots[5] = RefSlotState::Valid(RefSlotFacts::minimal(1280, 720, 0));
+    let (core, _) = parse_body_with_ref(
+        &data,
+        ObuType::BridgeFrame,
+        true,
+        &base_seq(),
+        None,
+        Some(&rs),
+    )
+    .unwrap();
 
     let inter = core.inter.as_ref().expect("bridge inter control parsed");
     assert_eq!(inter.bridge_frame_overwrite_flag, Some(true));
@@ -1575,23 +1556,21 @@ fn frame_header_core_bridge_completes_with_reference_quantizer_state() {
     bits.f(1080 - 1, 12); // bridge_frame_height_minus_1
     let data = bits.into_bytes();
 
-    let mut ref_valid = [false; NUM_REF_FRAMES];
-    ref_valid[5] = true;
-    let ref_oh = [0u32; NUM_REF_FRAMES];
-    let mut ref_w = [0u32; NUM_REF_FRAMES];
-    let mut ref_h = [0u32; NUM_REF_FRAMES];
-    let mut ref_q = [0u32; NUM_REF_FRAMES];
-    let mut ref_chroma_ac_deltas = [[0i32; 2]; NUM_REF_FRAMES];
-    ref_w[5] = 1280;
-    ref_h[5] = 720;
-    ref_q[5] = 91;
-    ref_chroma_ac_deltas[5] = [-3, 4];
-    let rs = FrameReferenceStateView::from_slots_with_base_q_idx(
-        &ref_valid, &ref_oh, &ref_w, &ref_h, &ref_q,
+    let mut rs = ReferenceHeaderState::empty(NUM_REF_FRAMES);
+    let mut facts = RefSlotFacts::minimal(1280, 720, 0);
+    facts.base_q_idx = 91;
+    facts.delta_q_u_ac = -3;
+    facts.delta_q_v_ac = 4;
+    rs.slots[5] = RefSlotState::Valid(facts);
+    let (core, _) = parse_body_with_ref(
+        &data,
+        ObuType::BridgeFrame,
+        true,
+        &base_seq(),
+        None,
+        Some(&rs),
     )
-    .with_quantizer_delta_state(&ref_chroma_ac_deltas);
-    let (core, _) =
-        parse_body_with_ref(&data, ObuType::BridgeFrame, true, &base_seq(), None, &rs).unwrap();
+    .unwrap();
 
     assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
     assert_eq!(core.frame_size, Some(FrameSize::new(1280, 720)));
@@ -1799,20 +1778,10 @@ fn minimal_inter_shared_tail_before_lr(bits: &mut Bits) {
 }
 
 /// The post-key reference state the fixture parse uses: only slot 0 valid (OrderHint 0,
-fn one_valid_ref_64() -> (
-    [bool; NUM_REF_FRAMES],
-    [u32; NUM_REF_FRAMES],
-    [u32; NUM_REF_FRAMES],
-    [u32; NUM_REF_FRAMES],
-) {
-    let mut ref_valid = [false; NUM_REF_FRAMES];
-    let ref_oh = [0u32; NUM_REF_FRAMES];
-    let mut ref_w = [0u32; NUM_REF_FRAMES];
-    let mut ref_h = [0u32; NUM_REF_FRAMES];
-    ref_valid[0] = true;
-    ref_w[0] = 64;
-    ref_h[0] = 64;
-    (ref_valid, ref_oh, ref_w, ref_h)
+fn one_valid_ref_64() -> ReferenceHeaderState {
+    let mut state = ReferenceHeaderState::empty(NUM_REF_FRAMES);
+    state.slots[0] = RefSlotState::Valid(RefSlotFacts::minimal(64, 64, 0));
+    state
 }
 
 #[test]
@@ -1822,26 +1791,13 @@ fn wrapped_display_order_hint_drives_implicit_reference_ranking() {
     let data = bits.into_bytes();
     let seq = minimal_inter_seq_64();
 
-    let mut ref_valid = [false; NUM_REF_FRAMES];
-    ref_valid[0] = true;
-    ref_valid[1] = true;
-    let mut ref_order_hint = [0u32; NUM_REF_FRAMES];
-    ref_order_hint[0] = 127;
-    ref_order_hint[1] = 126;
-    let ref_order_hint_lsbs = ref_order_hint;
-    let ref_w = [64u32; NUM_REF_FRAMES];
-    let ref_h = [64u32; NUM_REF_FRAMES];
-    let ref_q = [40u32; NUM_REF_FRAMES];
-    let ref_implicit = [false; NUM_REF_FRAMES];
-    let ref_immediate = [true; NUM_REF_FRAMES];
-    let reference_state = FrameReferenceStateView::from_slots_with_base_q_idx(
-        &ref_valid,
-        &ref_order_hint,
-        &ref_w,
-        &ref_h,
-        &ref_q,
-    )
-    .with_single_layer_order_hint_state(&ref_order_hint_lsbs, &ref_implicit, &ref_immediate);
+    let mut reference_state = ReferenceHeaderState::empty(NUM_REF_FRAMES);
+    for (slot, hint) in [(0, 127), (1, 126)] {
+        let mut f = RefSlotFacts::minimal(64, 64, hint);
+        f.base_q_idx = 40;
+        reference_state.slots[slot] = RefSlotState::Valid(f);
+        reference_state.counters[slot] = slot as u32;
+    }
 
     let (core, _) = parse_body_with_ref(
         &data,
@@ -1849,7 +1805,7 @@ fn wrapped_display_order_hint_drives_implicit_reference_ranking() {
         false,
         &seq,
         None,
-        &reference_state,
+        Some(&reference_state),
     )
     .unwrap();
     assert_eq!(core.order_hint_lsb, Some(1));
@@ -1892,25 +1848,11 @@ fn tip_output_control_prefix(bits: &mut Bits) {
     bits.bit(1); // tip_sharp
 }
 
-fn two_tip_refs_64() -> (
-    [bool; NUM_REF_FRAMES],
-    [u32; NUM_REF_FRAMES],
-    [u32; NUM_REF_FRAMES],
-    [u32; NUM_REF_FRAMES],
-) {
-    let mut ref_valid = [false; NUM_REF_FRAMES];
-    let mut ref_oh = [0u32; NUM_REF_FRAMES];
-    let mut ref_w = [0u32; NUM_REF_FRAMES];
-    let mut ref_h = [0u32; NUM_REF_FRAMES];
-    ref_valid[0] = true;
-    ref_valid[1] = true;
-    ref_oh[0] = 2;
-    ref_oh[1] = 6;
-    ref_w[0] = 64;
-    ref_w[1] = 64;
-    ref_h[0] = 64;
-    ref_h[1] = 64;
-    (ref_valid, ref_oh, ref_w, ref_h)
+fn two_tip_refs_64() -> ReferenceHeaderState {
+    let mut state = ReferenceHeaderState::empty(NUM_REF_FRAMES);
+    state.slots[0] = RefSlotState::Valid(RefSlotFacts::minimal(64, 64, 2));
+    state.slots[1] = RefSlotState::Valid(RefSlotFacts::minimal(64, 64, 6));
+    state
 }
 
 #[test]
@@ -1924,14 +1866,10 @@ fn frame_header_core_tip_output_parses_terminal_tail() {
     bits.bit(1); // tile_info(): uniform_tile_spacing_flag
     bits.bit(0); // film_grain_config(): apply_grain
     let data = bits.into_bytes();
-    let (rv, roh, rw, rh) = two_tip_refs_64();
-    let implicit = [false; NUM_REF_FRAMES];
-    let immediate = [true; NUM_REF_FRAMES];
-    let rs = FrameReferenceStateView::from_slots(&rv, &roh, &rw, &rh)
-        .with_single_layer_order_hint_state(&roh, &implicit, &immediate);
+    let rs = two_tip_refs_64();
 
     let (core, consumed) =
-        parse_body_with_ref(&data, ObuType::RegularTip, false, &seq, None, &rs).unwrap();
+        parse_body_with_ref(&data, ObuType::RegularTip, false, &seq, None, Some(&rs)).unwrap();
 
     assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
     assert_eq!(core.quantization_params.as_ref().unwrap().base_q_idx, 77);
@@ -1954,14 +1892,10 @@ fn frame_header_core_tip_output_infers_disabled_tail_gates() {
     let mut bits = Bits::default();
     tip_output_control_prefix(&mut bits);
     let data = bits.into_bytes();
-    let (rv, roh, rw, rh) = two_tip_refs_64();
-    let implicit = [false; NUM_REF_FRAMES];
-    let immediate = [true; NUM_REF_FRAMES];
-    let rs = FrameReferenceStateView::from_slots(&rv, &roh, &rw, &rh)
-        .with_single_layer_order_hint_state(&roh, &implicit, &immediate);
+    let rs = two_tip_refs_64();
 
     let (core, consumed) =
-        parse_body_with_ref(&data, ObuType::RegularTip, false, &seq, None, &rs).unwrap();
+        parse_body_with_ref(&data, ObuType::RegularTip, false, &seq, None, Some(&rs)).unwrap();
 
     assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
     assert!(core.quantization_params.is_none());
@@ -1979,14 +1913,10 @@ fn frame_header_core_tip_output_eof_in_tail_is_truncation() {
     let mut bits = Bits::default();
     tip_output_control_prefix(&mut bits);
     let data = bits.into_bytes();
-    let (rv, roh, rw, rh) = two_tip_refs_64();
-    let implicit = [false; NUM_REF_FRAMES];
-    let immediate = [true; NUM_REF_FRAMES];
-    let rs = FrameReferenceStateView::from_slots(&rv, &roh, &rw, &rh)
-        .with_single_layer_order_hint_state(&roh, &implicit, &immediate);
+    let rs = two_tip_refs_64();
 
     let (core, consumed) =
-        parse_body_with_ref(&data, ObuType::RegularTip, false, &seq, None, &rs).unwrap();
+        parse_body_with_ref(&data, ObuType::RegularTip, false, &seq, None, Some(&rs)).unwrap();
 
     assert_eq!(
         core.status,
@@ -2015,10 +1945,16 @@ fn frame_header_core_inter_shared_tail_reads_inter_arms_with_asymmetric_values()
     bits.f(5, 3); // fgm_id
     bits.f(0x1234, 16); // grain_seed
     let data = bits.into_bytes();
-    let (rv, roh, rw, rh) = one_valid_ref_64();
-    let rs = FrameReferenceStateView::from_slots(&rv, &roh, &rw, &rh);
-    let (core, _) =
-        parse_body_with_ref(&data, ObuType::RegularTileGroup, false, &seq, None, &rs).unwrap();
+    let rs = one_valid_ref_64();
+    let (core, _) = parse_body_with_ref(
+        &data,
+        ObuType::RegularTileGroup,
+        false,
+        &seq,
+        None,
+        Some(&rs),
+    )
+    .unwrap();
     assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
     let quant = core.quantization_params.as_ref().unwrap();
     assert_eq!(quant.base_q_idx, 90);
@@ -2059,15 +1995,24 @@ fn frame_header_core_inter_missing_lr_reference_taps_is_a_coverage_stop() {
     bits.bit(1); // lr_luma_use_half_size
     bits.bit(1); // local class selects the retained reference filter
     let data = bits.into_bytes();
-    let (rv, roh, rw, rh) = one_valid_ref_64();
-    let filter_counts = [[1, 0, 0]; NUM_REF_FRAMES];
-    let filter_taps: [crate::headers::frame::restoration::SlotFrameFilterTaps; NUM_REF_FRAMES] =
-        Default::default();
-    let rs = FrameReferenceStateView::from_slots(&rv, &roh, &rw, &rh)
-        .with_lr_frame_filter_class_counts(&filter_counts)
-        .with_lr_frame_filter_taps(&filter_taps);
-    let (core, _) =
-        parse_body_with_ref(&data, ObuType::RegularTileGroup, false, &seq, None, &rs).unwrap();
+    let mut rs = one_valid_ref_64();
+    rs.slots[0]
+        .facts_mut()
+        .unwrap()
+        .lr_frame_filter_class_counts = [1, 0, 0];
+    rs.lr_frame_filter_taps = Some(std::sync::Arc::from(vec![
+        crate::headers::frame::restoration::SlotFrameFilterTaps::default();
+        NUM_REF_FRAMES
+    ]));
+    let (core, _) = parse_body_with_ref(
+        &data,
+        ObuType::RegularTileGroup,
+        false,
+        &seq,
+        None,
+        Some(&rs),
+    )
+    .unwrap();
     assert_eq!(
         core.status,
         FrameHeaderParseStatus::UnsupportedUntilFeature {
@@ -2134,19 +2079,15 @@ fn frame_header_core_inter_mfh_segmentation_reuses_mfh_feature_data() {
     bits.bit(0); // film_grain_config(): apply_grain = 0
     let data = bits.into_bytes();
 
-    let (rv, roh, rw, rh) = one_valid_ref_64();
-    let ref_q = [90u32; NUM_REF_FRAMES];
-    let ref_counter = [0u32; NUM_REF_FRAMES];
-    let ref_is_inter = [false; NUM_REF_FRAMES];
-    let rs = FrameReferenceStateView::from_slots_with_base_q_idx(&rv, &roh, &rw, &rh, &ref_q)
-        .with_primary_reference_state(&ref_counter, &ref_is_inter);
+    let mut rs = one_valid_ref_64();
+    rs.slots[0].facts_mut().unwrap().base_q_idx = 90;
     let (core, _) = parse_body_with_ref(
         &data,
         ObuType::RegularTileGroup,
         false,
         &seq,
         Some(&view),
-        &rs,
+        Some(&rs),
     )
     .unwrap();
 
@@ -2190,10 +2131,16 @@ fn frame_header_core_inter_missing_mfh_stops_before_mfh_gated_tail() {
     bits.bit(1); // padding that must not be read as segmentation_enabled
     let data = bits.into_bytes();
 
-    let (rv, roh, rw, rh) = one_valid_ref_64();
-    let rs = FrameReferenceStateView::from_slots(&rv, &roh, &rw, &rh);
-    let (core, _) =
-        parse_body_with_ref(&data, ObuType::RegularTileGroup, false, &seq, None, &rs).unwrap();
+    let rs = one_valid_ref_64();
+    let (core, _) = parse_body_with_ref(
+        &data,
+        ObuType::RegularTileGroup,
+        false,
+        &seq,
+        None,
+        Some(&rs),
+    )
+    .unwrap();
 
     assert!(matches!(
         core.status,
@@ -2210,17 +2157,33 @@ fn frame_header_core_inter_missing_mfh_stops_before_mfh_gated_tail() {
 
 #[test]
 fn frame_header_core_inter_shared_tail_segmentation_on_stops_unmodeled() {
-    let seq = minimal_inter_seq_64();
+    let mut seq = minimal_inter_seq_64();
+    seq.inter.as_mut().unwrap().explicit_ref_frame_map = true;
     let mut bits = Bits::default();
-    minimal_inter_control_prefix(&mut bits);
+    bits.uvlc(0); // cur_mfh_id == 0
+    bits.uvlc(0); // seq_header_id_in_frame_header
+    bits.bit(1); // frame_is_inter == 1
+    bits.bit(1); // immediate_output_frame == 1
+    bits.bit(0); // frame_size_override_flag
+    bits.f(1, 4); // order_hint
+    bits.bit(0); // signal_primary_ref_frame = 0 -> PRIMARY_REF_CHOOSE
+    bits.bit(0); // disable_cross_frame_cdf_init
+    bits.f(0, 8); // refresh_frame_flags
+    bits.bit(1); // frame_explicit_ref_frame_map
+    bits.f(1, 3); // num_total_refs = 1
+    bits.f(0, 3); // ref_frame_idx[0] = 0
+    bits.bit(0); // use_ref_frame_mvs = 0
+    bits.bit(0); // allow_intrabc = 0
+    bits.bit(0); // use_qtr_precision_mv = 0
+    bits.bit(0); // allow_high_precision_mv = 0
+    bits.bit(1); // is_filter_switchable = 1
+    bits.bit(0); // disable_cdf_update
     bits.f(90, 8); // base_q_idx
     bits.bit(1); // segmentation_enabled = 1 -> stop right after this bit
     bits.f(0, 8); // padding (never read)
     let data = bits.into_bytes();
-    let (rv, roh, rw, rh) = one_valid_ref_64();
-    let rs = FrameReferenceStateView::from_slots(&rv, &roh, &rw, &rh);
     let (core, _) =
-        parse_body_with_ref(&data, ObuType::RegularTileGroup, false, &seq, None, &rs).unwrap();
+        parse_body_with_ref(&data, ObuType::RegularTileGroup, false, &seq, None, None).unwrap();
     assert!(matches!(
         core.status,
         FrameHeaderParseStatus::UnsupportedUntilFeature { .. }
@@ -2241,10 +2204,16 @@ fn frame_header_core_inter_shared_tail_ccso_on_reaches_complete_tail() {
     minimal_inter_control_prefix(&mut bits);
     bits.f(0, 16);
     let data = bits.into_bytes();
-    let (rv, roh, rw, rh) = one_valid_ref_64();
-    let rs = FrameReferenceStateView::from_slots(&rv, &roh, &rw, &rh);
-    let (core, _) =
-        parse_body_with_ref(&data, ObuType::RegularTileGroup, false, &seq, None, &rs).unwrap();
+    let rs = one_valid_ref_64();
+    let (core, _) = parse_body_with_ref(
+        &data,
+        ObuType::RegularTileGroup,
+        false,
+        &seq,
+        None,
+        Some(&rs),
+    )
+    .unwrap();
     assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
     assert!(core.quantization_params.is_some());
     assert!(core.setup_qm_params.is_some());
@@ -2440,17 +2409,15 @@ fn frame_header_core_olk_reads_long_term_ids_then_intra_tail() {
 fn display_order_hint_extends_past_the_coded_lsb_window() {
     let mut seq = base_seq();
     seq.inter.as_mut().unwrap().order_hint_bits = 7;
-    let (valid, hints, lsbs, implicit, immediate, widths, heights) =
-        ([true], [118], [118], [false], [true], [64], [64]);
-    let rs = FrameReferenceStateView::from_slots(&valid, &hints, &widths, &heights)
-        .with_single_layer_order_hint_state(&lsbs, &implicit, &immediate);
+    let mut rs = ReferenceHeaderState::empty(1);
+    rs.slots[0] = RefSlotState::Valid(RefSlotFacts::minimal(64, 64, 118));
     let oh = get_disp_order_hint(
         ObuType::RegularTileGroup,
         Some(FrameType::Inter),
         None,
         8,
         &seq,
-        &rs,
+        Some(&rs),
         FrameLayerIds::BASE,
     );
     assert_eq!(oh, Some(136));
@@ -2460,16 +2427,17 @@ fn display_order_hint_extends_past_the_coded_lsb_window() {
 fn display_order_hint_ignores_non_showable_references() {
     let mut seq = base_seq();
     seq.inter.as_mut().unwrap().order_hint_bits = 7;
-    let (valid, hints, lsbs, output, widths, heights) = ([true], [118], [118], [false], [64], [64]);
-    let rs = FrameReferenceStateView::from_slots(&valid, &hints, &widths, &heights)
-        .with_single_layer_order_hint_state(&lsbs, &output, &output);
+    let mut rs = ReferenceHeaderState::empty(1);
+    let mut f = RefSlotFacts::minimal(64, 64, 118);
+    f.immediate_output_frame = false;
+    rs.slots[0] = RefSlotState::Valid(f);
     let oh = get_disp_order_hint(
         ObuType::RegularTileGroup,
         Some(FrameType::Inter),
         None,
         8,
         &seq,
-        &rs,
+        Some(&rs),
         FrameLayerIds::BASE,
     );
     assert_eq!(oh, Some(8));

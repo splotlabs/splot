@@ -186,7 +186,7 @@ proptest! {
             first_picture_in_tu: first_picture,
             active_sequence: None,
             mfh_record: None,
-            reference_state: FrameReferenceStateView::unknown(),
+            reference_state: None,
         };
         let _ = parse_frame_header_core(&mut reader, &input);
     }
@@ -205,7 +205,7 @@ proptest! {
             let mfh = (!core.cur_mfh_id.is_zero())
                 .then(|| SequenceHeaderId::try_new(0).map(|id| arbitrary_mfh_record(&seq, id)))
                 .flatten();
-            let _ = parse_core_body(&mut reader, &mut core, &seq, mfh.as_ref(), &FrameReferenceStateView::unknown());
+            let _ = parse_core_body(&mut reader, &mut core, &seq, mfh.as_ref(), None);
             prop_assert!(reader.consumed_bits() <= (data.len() as u64) * 8);
         }
     }

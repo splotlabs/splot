@@ -28,7 +28,6 @@ use super::resolve::{
     InterBlockSyntax, InterMotionSyntax, MvResolutionState, SingleMotionSyntax,
     predict_by_translation_under_integer_mv, resolve_inter_block,
 };
-use super::temporal::temporal_motion_block;
 use super::tip::{self, TipReconstructScratch};
 use crate::Result;
 use crate::bitstream::tile_payload::{FrameQmSegmentScope, TileBlockDecodedState};
@@ -486,9 +485,7 @@ impl InterReconCommand {
         shared: &ReconShared<'_, T>,
     ) -> TemporalMotionBlock {
         let block = &self.placed.block;
-        temporal_motion_block(
-            shared.reference,
-            shared.ref_frame_idx,
+        TemporalMotionBlock::new(
             self.placed.luma_y() / 4,
             self.placed.luma_x() / 4,
             self.placed.luma_w() / 4,
@@ -496,10 +493,13 @@ impl InterReconCommand {
             shared.mi_rows,
             shared.mi_cols,
             shared.current_order_hint,
-            block.ref_frame0,
-            block.ref_frame1,
-            block.mv,
-            block.mv1,
+            [
+                shared.ref_facts.raw_order_hint(block.ref_frame0),
+                block
+                    .ref_frame1
+                    .and_then(|r| shared.ref_facts.raw_order_hint(r)),
+            ],
+            [block.mv, block.mv1],
             block.warp_params,
         )
     }
