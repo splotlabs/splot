@@ -6,10 +6,8 @@
 use std::io::Read;
 
 use splot_core::Error;
-use splot_core::annexb::{AnnexBObuCursor, ObuEnvelope};
-use splot_core::ivf::{
-    IvfError, IvfFrameCursor, IvfFrameRead, IvfWarning, is_ivf, parse_ivf_header,
-};
+use splot_core::annexb::ObuEnvelope;
+use splot_core::ivf::{IvfError, IvfWarning};
 use splot_core::span::ByteOffset;
 
 use crate::checks::{
@@ -270,76 +268,5 @@ pub(super) fn process_obu(
 }
 
 fn validate_bytes_with_options(data: &[u8], options: &ValidationOptions) -> ValidationReport {
-    let mut report = ValidationReport::new();
-    let mut context = ValidatorContext::with_options(options);
-
-    if !is_ivf(data) {
-        let mut cursor = AnnexBObuCursor::new(data, ByteOffset::new(0));
-        let mut annexb_error = None;
-        while cursor.has_remaining() {
-            match cursor.next_obu() {
-                Ok(Some(obu)) => process_obu(&mut context, &obu, options, &mut report),
-                Ok(None) => break,
-                Err(error) => {
-                    annexb_error = Some(error);
-                    break;
-                }
-            }
-        }
-        context.finish(options, &mut report);
-        if let Some(error) = annexb_error {
-            report.push(parse_error_diagnostic(&error));
-        }
-        return report;
-    }
-
-    match parse_ivf_header(data) {
-        Err(error) => {
-            context.finish(options, &mut report);
-            report.push(ivf_error_diagnostic(&error));
-        }
-        Ok(header) => {
-            let mut ivf_cursor = IvfFrameCursor::new(data, header);
-            let mut ivf_warning = None;
-            let mut ivf_error = None;
-            loop {
-                match ivf_cursor.next_frame_record() {
-                    Ok(IvfFrameRead::Frame(frame)) => {
-                        let mut obu_cursor =
-                            AnnexBObuCursor::new(frame.payload, frame.payload_offset);
-                        while obu_cursor.has_remaining() {
-                            match obu_cursor.next_obu() {
-                                Ok(Some(obu)) => {
-                                    process_obu(&mut context, &obu, options, &mut report);
-                                }
-                                Ok(None) => break,
-                                Err(error) => {
-                                    report.push(parse_error_diagnostic(&error));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Ok(IvfFrameRead::Warning(warning)) => {
-                        ivf_warning = Some(warning);
-                        break;
-                    }
-                    Ok(IvfFrameRead::End) => break,
-                    Err(error) => {
-                        ivf_error = Some(error);
-                        break;
-                    }
-                }
-            }
-            context.finish(options, &mut report);
-            if let Some(warning) = ivf_warning {
-                report.push(ivf_warning_diagnostic(&warning));
-            }
-            if let Some(error) = ivf_error {
-                report.push(ivf_error_diagnostic(&error));
-            }
-        }
-    }
-
-    report
+    streaming::validate_slice_with_options(data, options)
 }

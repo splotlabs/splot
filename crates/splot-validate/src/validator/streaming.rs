@@ -62,13 +62,19 @@ impl fmt::Display for StreamValidateError {
 
 impl std::error::Error for StreamValidateError {}
 
-/// Validates a forward-only `Read` stream, bounding peak input memory to one
-/// temporal unit. Produces a [`ValidationReport`] byte-identical to
-/// [`super::runner::validate_bytes_with_options`] for the same bitstream.
-///
-/// # Errors
-/// Returns [`StreamValidateError`] for a genuine reader I/O failure or an over-cap
-/// unit. Truncated/malformed bitstreams are reported as diagnostics, not errors.
+pub(super) fn validate_slice_with_options(
+    data: &[u8],
+    options: &ValidationOptions,
+) -> ValidationReport {
+    run_stream(
+        TemporalUnitReader::with_max_unit_bytes(std::io::Cursor::new(data), usize::MAX),
+        options,
+        None,
+        || false,
+    )
+    .report
+}
+
 pub(super) fn validate_reader_with_options<R: Read>(
     reader: R,
     options: &ValidationOptions,

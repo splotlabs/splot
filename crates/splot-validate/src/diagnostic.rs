@@ -136,6 +136,48 @@ impl ValidationReport {
         self.diagnostics.push(diagnostic);
     }
 
+    pub(crate) fn err(
+        &mut self,
+        rule_id: &'static str,
+        section: &'static str,
+        offset: ByteOffset,
+        message: impl Into<String>,
+    ) {
+        self.push(
+            Diagnostic::error(rule_id, message)
+                .with_spec_section(section)
+                .with_byte_offset(offset),
+        );
+    }
+
+    pub(crate) fn warn(
+        &mut self,
+        rule_id: &'static str,
+        section: &'static str,
+        offset: ByteOffset,
+        message: impl Into<String>,
+    ) {
+        self.push(
+            Diagnostic::warning(rule_id, message)
+                .with_spec_section(section)
+                .with_byte_offset(offset),
+        );
+    }
+
+    pub(crate) fn info(
+        &mut self,
+        rule_id: &'static str,
+        section: &'static str,
+        offset: ByteOffset,
+        message: impl Into<String>,
+    ) {
+        self.push(
+            Diagnostic::info(rule_id, message)
+                .with_spec_section(section)
+                .with_byte_offset(offset),
+        );
+    }
+
     /// Returns `true` if there are no [`Severity::Error`] diagnostics.
     #[must_use]
     pub fn is_conformant(&self) -> bool {

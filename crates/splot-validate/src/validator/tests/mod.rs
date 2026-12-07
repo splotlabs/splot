@@ -6,6 +6,14 @@ pub(in crate::validator::tests) use crate::context::ValidatorContext;
 pub(in crate::validator::tests) use crate::diagnostic::{Diagnostic, ValidationReport};
 pub(in crate::validator::tests) use crate::options::ValidationOptions;
 
+macro_rules! obus {
+    ($($part:expr),* $(,)?) => {{
+        let mut out = Vec::new();
+        $(out.extend_from_slice(AsRef::<[u8]>::as_ref(&($part)));)*
+        out
+    }};
+}
+
 mod annex_a_iop;
 mod annex_a_levels;
 mod annex_a_profiles;

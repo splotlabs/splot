@@ -13,6 +13,10 @@ impl Bits {
         self.bits.push(bit & 1);
     }
 
+    pub(in crate::validator::tests) fn zeros(&mut self, n: usize) {
+        self.bits.extend(std::iter::repeat_n(0, n));
+    }
+
     pub(in crate::validator::tests) fn f(&mut self, value: u32, width: u32) {
         for shift in (0..width).rev() {
             self.bit(((value >> shift) & 1) as u8);
@@ -172,82 +176,138 @@ pub(in crate::validator::tests) fn sequence_header_payload_with_lcr(
     bits.into_bytes()
 }
 
-/// Appends the §5.4 child configs for a non-single-picture, 4:2:0 (non-monochrome)
-/// sequence header with every tool flag cleared, plus the §5.2.1 payload tail
-/// (`obu_extension_flag = 0` + `trailing_bits`). This makes the validator's
-/// state-test payloads complete sequence headers that pass the full syntax check.
 pub(in crate::validator::tests) fn append_non_single_child_configs(bits: &mut Bits) {
-    bits.bit(0); // use_256x256_superblock
-    bits.bit(0); // use_128x128_superblock
-    bits.bit(0); // enable_sdp
-    bits.bit(0); // enable_ext_partitions
-    bits.bit(0); // reduce_pb_aspect_ratio
-    bits.bit(0); // enable_ext_seg
-    bits.bit(0); // seq_seg_info_present_flag
-    bits.bit(0); // enable_dip
-    bits.bit(0); // enable_intra_edge_filter
-    bits.bit(0); // enable_mrls
-    bits.bit(0); // enable_cfl_intra
-    bits.f(0, 2); // cfl_ds_filter_index
-    bits.bit(0); // enable_mhccp
-    bits.bit(0); // enable_ibp
-    bits.f(0, 4); // seq_enabled_motion_modes[INTERINTRA..MOTION_MODES]
-    bits.bit(0); // enable_masked_compound
-    bits.bit(0); // enable_ref_frame_mvs
-    bits.f(0, 4); // order_hint_bits_minus_1
-    bits.bit(0); // enable_refmvbank
-    bits.bit(1); // disable_drl_reorder -> DRL_REORDER_DISABLED
-    bits.bit(0); // explicit_ref_frame_map
-    bits.bit(0); // explicit_num_ref_frames
-    bits.f(0, 3); // long_term_frame_id_bits
-    bits.f(0, 2); // seq_max_drl_bits_minus_1 = ns(5) -> 0
-    bits.bit(0); // allow_frame_max_drl_bits
-    bits.bit(0); // seq_max_bvp_drl_bits_minus_1 = ns(3) -> 0
-    bits.bit(0); // allow_frame_max_bvp_drl_bits
-    bits.f(0, 2); // num_same_ref_compound
-    bits.bit(0); // enable_tip
-    bits.bit(0); // enable_mv_traj
-    bits.bit(0); // enable_bawp
-    bits.bit(0); // enable_cwp
-    bits.bit(0); // enable_imp_msk_bld
-    bits.bit(0); // enable_df_sub_pu
-    bits.f(0, 2); // enable_opfl_refine
-    bits.bit(0); // enable_refinemv
-    bits.bit(0); // enable_bru
-    bits.bit(0); // enable_adaptive_mvd
-    bits.bit(0); // enable_mvd_sign_derive
-    bits.bit(0); // enable_flex_mvres
-    bits.bit(0); // enable_global_motion
-    bits.bit(0); // enable_short_refresh_frame_flags
-    bits.bit(1); // seq_choose_screen_content_tools -> SELECT
-    bits.bit(1); // seq_choose_integer_mv -> SELECT
-    bits.bit(0); // enable_fsc
-    bits.bit(0); // enable_idtx_intra
-    bits.bit(0); // enable_intra_ist
-    bits.bit(0); // enable_inter_ist
-    bits.bit(0); // enable_chroma_dctonly
-    bits.bit(0); // enable_inter_ddt
-    bits.bit(0); // reduced_tx_part_set
-    bits.bit(0); // enable_cctx
-    bits.bit(0); // enable_tcq
-    bits.bit(0); // enable_parity_hiding
-    bits.bit(0); // enable_avg_cdf
-    bits.bit(0); // separate_uv_delta_q
+    bits.zeros(26);
+    bits.bit(1); // disable_drl_reorder
+    bits.zeros(27);
+    bits.f(0b11, 2); // seq_choose_screen_content_tools, seq_choose_integer_mv
+    bits.zeros(12);
     bits.bit(1); // equal_ac_dc_q
-    bits.f(0, 5); // base_uv_ac_delta_q
-    bits.bit(0); // uv_ac_delta_q_enabled
-    bits.bit(0); // disable_loopfilters_across_tiles
-    bits.bit(0); // enable_cdef
-    bits.bit(0); // enable_gdf
-    bits.bit(0); // enable_restoration
-    bits.bit(0); // enable_ccso
-    bits.bit(0); // cdef_on_skip_txfm_always_on
-    bits.bit(0); // cdef_on_skip_txfm_disabled -> Adaptive
-    bits.f(0, 2); // df_par_bits_minus_2
-    bits.bit(0); // seq_tile_info_present_flag
-    bits.bit(0);
-    bits.bit(0); // obu_extension_flag = 0
+    bits.zeros(18);
     bits.bit(1); // trailing_one_bit
+}
+
+pub(in crate::validator::tests) fn validate(bytes: &[u8]) -> ValidationReport {
+    Validator::new(false).validate_bytes(bytes)
+}
+
+pub(in crate::validator::tests) fn validate_opts(
+    bytes: &[u8],
+    options: &ValidationOptions,
+) -> ValidationReport {
+    Validator::new(false).validate_bytes_with_options(bytes, options)
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_err(report: &ValidationReport, rule_id: &str) {
+    assert!(
+        report.errors().any(|d| d.rule_id == rule_id),
+        "expected error {rule_id}; got {report}"
+    );
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_no_err(report: &ValidationReport, rule_id: &str) {
+    assert!(
+        !report.errors().any(|d| d.rule_id == rule_id),
+        "unexpected error {rule_id}; got {report}"
+    );
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_err_count(
+    report: &ValidationReport,
+    rule_id: &str,
+    expected: usize,
+) {
+    assert_eq!(
+        report.errors().filter(|d| d.rule_id == rule_id).count(),
+        expected,
+        "expected {expected} x error {rule_id}; got {report}"
+    );
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_warn(report: &ValidationReport, rule_id: &str) {
+    assert!(
+        report.warnings().any(|d| d.rule_id == rule_id),
+        "expected warning {rule_id}; got {report}"
+    );
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_no_warn(report: &ValidationReport, rule_id: &str) {
+    assert!(
+        !report.warnings().any(|d| d.rule_id == rule_id),
+        "unexpected warning {rule_id}; got {report}"
+    );
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_has(report: &ValidationReport, rule_id: &str) {
+    assert!(
+        report.diagnostics.iter().any(|d| d.rule_id == rule_id),
+        "expected {rule_id}; got {report}"
+    );
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_lacks(report: &ValidationReport, rule_id: &str) {
+    assert!(
+        !report.diagnostics.iter().any(|d| d.rule_id == rule_id),
+        "unexpected {rule_id}; got {report}"
+    );
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_no_errs(report: &ValidationReport, rule_ids: &[&str]) {
+    for &rule_id in rule_ids {
+        assert_no_err(report, rule_id);
+    }
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_err_sec(
+    report: &ValidationReport,
+    rule_id: &str,
+    sec: &str,
+) {
+    assert!(
+        report
+            .errors()
+            .any(|d| d.rule_id == rule_id && d.spec_section.as_deref() == Some(sec)),
+        "expected {rule_id} (§{sec}); got {report}"
+    );
+}
+
+#[track_caller]
+pub(in crate::validator::tests) fn assert_err_msg(
+    report: &ValidationReport,
+    rule_id: &str,
+    needle: &str,
+) {
+    assert!(
+        report
+            .errors()
+            .any(|d| d.rule_id == rule_id && d.message.contains(needle)),
+        "expected {rule_id} containing {needle:?}; got {report}"
+    );
+}
+
+pub(in crate::validator::tests) fn ext_hls_empty() -> ValidationOptions {
+    ValidationOptions {
+        external_hls: crate::options::ExternalHlsMode::Provided(
+            crate::options::ExternalHlsSet::new(),
+        ),
+    }
+}
+
+pub(in crate::validator::tests) fn ext_hls_seq(id: u32) -> ValidationOptions {
+    ValidationOptions {
+        external_hls: crate::options::ExternalHlsMode::Provided(
+            crate::options::ExternalHlsSet::new().with_sequence_header_id(id),
+        ),
+    }
 }
 
 pub(in crate::validator::tests) fn sequence_header_payload_with_decoder_model_info() -> Vec<u8> {

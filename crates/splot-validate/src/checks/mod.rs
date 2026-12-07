@@ -39,17 +39,14 @@ use splot_core::obu::{finish_obu_payload, parse_trailing_bits};
 use splot_core::tile::TileParams;
 use splot_core::types::ObuType;
 
-use crate::diagnostic::{Diagnostic, Severity, ValidationReport};
+use crate::diagnostic::ValidationReport;
 
-/// Parsed `sequence_header_obu()` payload, its copied tile params, and its § 5.2.1 tail.
 pub(crate) struct ParsedSequenceHeader {
     pub(crate) header: Option<Box<SequenceHeader>>,
     pub(crate) tile_params: Option<TileParams>,
     pub(crate) tail: Option<Result<(), Error>>,
 }
 
-/// Parsed non-frame OBU payload plus its § 5.2.1 payload-tail result, computed once
-/// per OBU and shared between stateful context observation and stateless syntax checks.
 pub(crate) enum ParsedObuPayload {
     SequenceHeader(Result<ParsedSequenceHeader, Error>),
     Msdo(Result<(MultistreamDecoderOperation, Result<(), Error>), Error>),
@@ -68,7 +65,6 @@ pub(crate) enum ParsedObuPayload {
 }
 
 impl ParsedObuPayload {
-    /// Parses the payload and § 5.2.1 tail for non-frame OBUs once.
     pub(crate) fn parse(obu: &ObuEnvelope<'_>) -> Self {
         let mut reader = BitReader::new(obu.payload, obu.payload_offset());
         let xlayer = obu.header.extended_layer_id;
@@ -157,8 +153,6 @@ impl ParsedObuPayload {
     }
 }
 
-/// Runs all stateless per-OBU conformance checks in canonical order using the
-/// already-parsed payload.
 pub(crate) fn run_obu_checks(
     obu: &ObuEnvelope<'_>,
     parsed: &ParsedObuPayload,
@@ -166,27 +160,22 @@ pub(crate) fn run_obu_checks(
 ) {
     let header = &obu.header;
     if header.obu_type.is_reserved() {
-        report.push(
-            Diagnostic::new(
-                Severity::Info,
-                "obu-header/reserved-obu-type",
-                format!(
-                    "reserved obu_type {} is ignored by conformant decoders",
-                    header.obu_type.raw()
-                ),
-            )
-            .with_spec_section("6.2.2")
-            .with_byte_offset(obu.offset),
+        report.info(
+            "obu-header/reserved-obu-type",
+            "6.2.2",
+            obu.offset,
+            format!(
+                "reserved obu_type {} is ignored by conformant decoders",
+                header.obu_type.raw()
+            ),
         );
         if !obu.payload.is_empty() && obu.payload.iter().all(|&byte| byte == 0) {
-            report.push(
-                Diagnostic::error(
-                    "obu-reserved/all-zero-payload",
-                    "reserved OBU payload is entirely zero; AV2 § 5.3 requires at least one \
+            report.err(
+                "obu-reserved/all-zero-payload",
+                "5.3",
+                obu.offset,
+                "reserved OBU payload is entirely zero; AV2 § 5.3 requires at least one \
                      non-zero payload byte (including the trailing bit)",
-                )
-                .with_spec_section("5.3")
-                .with_byte_offset(obu.offset),
             );
         }
     }
@@ -248,7 +237,6 @@ pub(crate) fn run_obu_checks(
     check_obu_header_layers(obu, report);
 }
 
-/// Emits a § 5.2.1 payload-tail diagnostic when `tail` is an error.
 pub(super) fn emit_tail_error(tail: &Result<(), Error>, report: &mut ValidationReport) {
     if let Err(error) = tail
         && let Some(diagnostic) = syntax_error_diagnostic(error)
@@ -257,8 +245,6 @@ pub(super) fn emit_tail_error(tail: &Result<(), Error>, report: &mut ValidationR
     }
 }
 
-/// Emits either the payload-tail error or a parse error for OBUs with no extra stateless
-/// payload checks.
 fn emit_parsed_tail_or_error(
     result: Result<&Result<(), Error>, &Error>,
     spec_section: &'static str,
@@ -273,7 +259,6 @@ fn emit_parsed_tail_or_error(
     }
 }
 
-/// Runs the five § 6.2.2 OBU-header layer-id checks in canonical order.
 fn check_obu_header_layers(obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
     let header = &obu.header;
     let is_global = header.extended_layer_id.is_global();
@@ -281,73 +266,58 @@ fn check_obu_header_layers(obu: &ObuEnvelope<'_>, report: &mut ValidationReport)
     let tlayer = header.temporal_layer_id.get();
 
     if header.obu_type.requires_global_xlayer() && !is_global {
-        report.push(
-            Diagnostic::error(
-                "obu-header/global-xlayer-required",
-                format!(
-                    "{} requires obu_xlayer_id == GLOBAL_XLAYER_ID (31), found {}",
-                    header.obu_type.spec_name(),
-                    header.extended_layer_id.get()
-                ),
-            )
-            .with_spec_section("6.2.2")
-            .with_byte_offset(obu.offset),
+        report.err(
+            "obu-header/global-xlayer-required",
+            "6.2.2",
+            obu.offset,
+            format!(
+                "{} requires obu_xlayer_id == GLOBAL_XLAYER_ID (31), found {}",
+                header.obu_type.spec_name(),
+                header.extended_layer_id.get()
+            ),
         );
     }
 
     if is_global && (mlayer != 0 || tlayer != 0) {
-        report.push(
-            Diagnostic::error(
-                "obu-header/global-xlayer-requires-base-layers",
-                format!(
-                    "obu_xlayer_id == GLOBAL_XLAYER_ID requires obu_mlayer_id and obu_tlayer_id == 0 \
+        report.err(
+            "obu-header/global-xlayer-requires-base-layers",
+            "6.2.2",
+            obu.offset,
+            format!(
+                "obu_xlayer_id == GLOBAL_XLAYER_ID requires obu_mlayer_id and obu_tlayer_id == 0 \
                      (found mlayer={mlayer}, tlayer={tlayer})"
-                ),
-            )
-            .with_spec_section("6.2.2")
-            .with_byte_offset(obu.offset),
+            ),
         );
     }
 
     if is_global && !header.obu_type.permits_global_xlayer() {
-        report.push(
-            Diagnostic::error(
-                "obu-header/global-xlayer-allowed-types",
-                format!(
-                    "{} is not permitted to use obu_xlayer_id == GLOBAL_XLAYER_ID",
-                    header.obu_type.spec_name()
-                ),
-            )
-            .with_spec_section("6.2.2")
-            .with_byte_offset(obu.offset),
+        report.err(
+            "obu-header/global-xlayer-allowed-types",
+            "6.2.2",
+            obu.offset,
+            format!(
+                "{} is not permitted to use obu_xlayer_id == GLOBAL_XLAYER_ID",
+                header.obu_type.spec_name()
+            ),
         );
     }
 
     if header.obu_type.requires_base_temporal_and_embedded_layer() && (tlayer != 0 || mlayer != 0) {
-        report.push(
-            Diagnostic::error(
-                "obu-header/base-layer-only-types",
-                format!(
+        report.err("obu-header/base-layer-only-types", "6.2.2", obu.offset, format!(
                     "{} requires obu_tlayer_id and obu_mlayer_id == 0 (found tlayer={tlayer}, mlayer={mlayer})",
                     header.obu_type.spec_name(),
-                ),
-            )
-            .with_spec_section("6.2.2")
-            .with_byte_offset(obu.offset),
-        );
+                ));
     }
 
     if header.obu_type.requires_base_temporal_layer() && tlayer != 0 {
-        report.push(
-            Diagnostic::error(
-                "obu-header/temporal-layer-zero-only-types",
-                format!(
-                    "{} requires obu_tlayer_id == 0 (found {tlayer})",
-                    header.obu_type.spec_name(),
-                ),
-            )
-            .with_spec_section("6.2.2")
-            .with_byte_offset(obu.offset),
+        report.err(
+            "obu-header/temporal-layer-zero-only-types",
+            "6.2.2",
+            obu.offset,
+            format!(
+                "{} requires obu_tlayer_id == 0 (found {tlayer})",
+                header.obu_type.spec_name(),
+            ),
         );
     }
 }

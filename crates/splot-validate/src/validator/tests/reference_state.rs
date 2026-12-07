@@ -13,8 +13,8 @@ fn ref_sef(slot: u32) -> Vec<u8> {
     fb.uvlc(0);
     fb.uvlc(0);
     fb.f(slot, 3);
-    fb.bit(1); // derive_sef_order_hint
-    fb.bit(1); // trailing_one_bit
+    fb.bit(1);
+    fb.bit(1);
     annex_b_obu(REGULAR_SEF_HEADER, &fb.into_bytes())
 }
 
@@ -24,8 +24,7 @@ fn ref_inter_tile_group() -> Vec<u8> {
     fb.uvlc(0);
     fb.uvlc(0);
     fb.bit(1);
-    fb.bit(0);
-    fb.f(0, 1);
+    fb.zeros(2);
     annex_b_obu(REGULAR_TILE_GROUP_HEADER, &fb.into_bytes())
 }
 
@@ -65,20 +64,20 @@ impl Default for InterSpec {
 
 fn build_inter(spec: InterSpec) -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(1); // is_first_tile_group
-    fb.uvlc(0); // cur_mfh_id
-    fb.uvlc(0); // seq_header_id
-    fb.bit(1); // frame_is_inter
+    fb.bit(1);
+    fb.uvlc(0);
+    fb.uvlc(0);
+    fb.bit(1);
     fb.bit(u8::from(spec.immediate_output));
     fb.bit(u8::from(!matches!(spec.size_override, SizeOverride::Off)));
-    fb.f(0, 1); // order_hint
+    fb.f(0, 1);
     fb.bit(u8::from(spec.primary_ref.is_some()));
-    fb.bit(0); // disable_cross_frame_cdf_init
+    fb.bit(0);
     if let Some(primary) = spec.primary_ref {
         fb.f(primary, 3);
     }
     fb.f(spec.refresh, spec.num_ref_frames);
-    fb.bit(1); // frame_explicit_ref_frame_map
+    fb.bit(1);
     fb.f(spec.num_total_refs, 3);
     let slot_bits = ceil_log2_u32(spec.num_ref_frames);
     for _ in 0..spec.num_total_refs {
@@ -94,16 +93,13 @@ fn build_inter(spec: InterSpec) -> Vec<u8> {
         }
     }
     if let Some(bru_ref) = spec.bru_ref {
-        fb.bit(1); // use_bru
+        fb.bit(1);
         fb.f(bru_ref, ceil_log2_u32(spec.num_total_refs));
-        fb.bit(0); // bru_inactive
+        fb.bit(0);
     }
-    fb.bit(0); // allow_screen_content_tools
-    fb.bit(0); // allow_intrabc
-    fb.bit(0); // use_qtr_precision_mv
-    fb.bit(0); // allow_high_precision_mv
-    fb.bit(1); // is_filter_switchable
-    fb.bit(0); // disable_cdf_update
+    fb.zeros(4);
+    fb.bit(1);
+    fb.bit(0);
     annex_b_obu(REGULAR_TILE_GROUP_HEADER, &fb.into_bytes())
 }
 
@@ -121,9 +117,7 @@ fn clk_frame_long_term(long_term_id_plus_1: u32, max_mlayer_id: u32) -> Vec<u8> 
     }
     fb.f(15, 8);
     fb.f(15, 8);
-    fb.bit(0);
-    fb.bit(0);
-    fb.bit(0);
+    fb.zeros(3);
     intra_structure_tail(&mut fb, 0);
     annex_b_obu(CLK_HEADER, &fb.into_bytes())
 }
@@ -170,12 +164,9 @@ fn clk_override_size(width: u32, height: u32, col_inc: u32) -> Vec<u8> {
     fb.f(0, 1);
     fb.f(width - 1, 8);
     fb.f(height - 1, 8);
-    fb.bit(0);
-    fb.bit(0);
-    fb.bit(0);
+    fb.zeros(3);
     intra_structure_tail(&mut fb, col_inc);
-    fb.bit(0);
-    fb.f(0, 2);
+    fb.zeros(3);
     annex_b_obu(CLK_HEADER, &fb.into_bytes())
 }
 
@@ -193,7 +184,7 @@ fn inter_control_num_total_refs_primary_ref_and_truncation_checks() {
             num_total_refs,
             ..InterSpec::default()
         }));
-        let report = Validator::new(false).validate_bytes(&data);
+        let report = validate(&data);
         assert_eq!(
             has_err(&report, "frame-header/num-total-refs-out-of-range"),
             want_err,
@@ -208,11 +199,7 @@ fn inter_control_num_total_refs_primary_ref_and_truncation_checks() {
     fb.uvlc(0);
     fb.bit(1);
     fb.bit(1);
-    fb.bit(0);
-    fb.f(0, 1);
-    fb.bit(0);
-    fb.bit(0);
-    fb.f(0, 2);
+    fb.zeros(6);
     fb.bit(1);
     fb.f(3, 3);
     let keep = fb.bit_len().div_ceil(8);
@@ -220,7 +207,7 @@ fn inter_control_num_total_refs_primary_ref_and_truncation_checks() {
     let mut payload = fb.into_bytes();
     payload.truncate(keep);
     data.extend(annex_b_obu(REGULAR_TILE_GROUP_HEADER, &payload));
-    let report = Validator::new(false).validate_bytes(&data);
+    let report = validate(&data);
     assert!(has_err(&report, "frame-header/truncated-frame-header"));
     assert!(has_err(&report, "frame-header/num-total-refs-out-of-range"));
 
@@ -235,7 +222,7 @@ fn inter_control_num_total_refs_primary_ref_and_truncation_checks() {
             num_total_refs: nrefs,
             ..InterSpec::default()
         }));
-        let report = Validator::new(false).validate_bytes(&data);
+        let report = validate(&data);
         assert_eq!(
             has_err(&report, "frame-header/primary-ref-frame-out-of-range"),
             want_err,
@@ -253,11 +240,13 @@ fn ras_ref_long_term_checks_cover_grounded_and_unknown_slots() {
             max_mlayer_id,
             ..FrameCoreSeq::base()
         };
-        let mut data = td_and_frame_core_seq(seq);
-        data.extend(clk_frame_long_term(6, max_mlayer_id));
-        data.extend(temporal_delimiter_obu());
-        data.extend(ras_frame_explicit_map_at_layer(0, 3, max_mlayer_id, 8, 1));
-        let report = Validator::new(false).validate_bytes(&data);
+        let data = obus![
+            td_and_frame_core_seq(seq),
+            clk_frame_long_term(6, max_mlayer_id),
+            temporal_delimiter_obu(),
+            ras_frame_explicit_map_at_layer(0, 3, max_mlayer_id, 8, 1)
+        ];
+        let report = validate(&data);
         assert!(
             has_err(&report, "frame-header/ras-ref-long-term-id-not-in-use"),
             "max_mlayer_id={max_mlayer_id}: {report}"
@@ -271,9 +260,11 @@ fn ras_ref_long_term_checks_cover_grounded_and_unknown_slots() {
         max_mlayer_id: 1,
         ..FrameCoreSeq::base()
     };
-    let mut data = td_and_frame_core_seq(seq);
-    data.extend(ras_frame_explicit_map_at_layer(0, 3, 1, 2, 3));
-    let report = Validator::new(false).validate_bytes(&data);
+    let data = obus![
+        td_and_frame_core_seq(seq),
+        ras_frame_explicit_map_at_layer(0, 3, 1, 2, 3)
+    ];
+    let report = validate(&data);
     assert!(has_err(&report, "frame-header/num-total-refs-out-of-range"));
     assert!(!has_err(
         &report,
@@ -320,7 +311,7 @@ fn bru_conformance_and_reference_size_checks() {
             bru_ref: Some(bru_ref),
             ..InterSpec::default()
         }));
-        let report = Validator::new(false).validate_bytes(&data);
+        let report = validate(&data);
         for rule in bru_rules {
             assert_eq!(
                 has_err(&report, rule),
@@ -345,7 +336,7 @@ fn bru_conformance_and_reference_size_checks() {
             bru_ref: Some(0),
             ..InterSpec::default()
         }));
-        let report = Validator::new(false).validate_bytes(&data);
+        let report = validate(&data);
         assert_eq!(
             has_err(&report, "frame-header/bru-ref-frame-size-mismatch"),
             want_err,
@@ -364,7 +355,7 @@ fn bru_conformance_and_reference_size_checks() {
         size_override: SizeOverride::Explicit(16, 16),
         ..InterSpec::default()
     }));
-    let report = Validator::new(false).validate_bytes(&data);
+    let report = validate(&data);
     assert!(!has_err(
         &report,
         "frame-header/bru-ref-frame-size-mismatch"
@@ -386,7 +377,7 @@ fn reference_slot_validity_poisoning_and_olk_preservation() {
             ref_slot: slot,
             ..InterSpec::default()
         }));
-        let report = Validator::new(false).validate_bytes(&data);
+        let report = validate(&data);
         assert_eq!(
             has_err(&report, "frame-header/ref-frame-idx-invalid-slot"),
             want_err,
@@ -440,7 +431,7 @@ fn reference_slot_validity_poisoning_and_olk_preservation() {
         for obu in obus {
             data.extend(obu);
         }
-        let report = Validator::new(false).validate_bytes(&data);
+        let report = validate(&data);
         assert_eq!(
             has_err(&report, "frame-header/show-existing-frame-invalid-slot"),
             *want_err,
@@ -452,7 +443,7 @@ fn reference_slot_validity_poisoning_and_olk_preservation() {
     data.extend(clk_frame_decidable(true, true));
     data.extend(build_inter(InterSpec::default()));
     data.extend(ref_sef(5));
-    let report = Validator::new(false).validate_bytes(&data);
+    let report = validate(&data);
     assert!(!has_err(
         &report,
         "frame-header/show-existing-frame-invalid-slot"
@@ -469,12 +460,9 @@ fn reference_slot_validity_poisoning_and_olk_preservation() {
         fb.bit(0);
         fb.f(order_hint, 1);
         fb.f(refresh, 8);
-        fb.bit(0);
-        fb.bit(0);
-        fb.bit(0);
+        fb.zeros(3);
         intra_structure_tail(&mut fb, 0);
-        fb.bit(0);
-        fb.f(0, 2);
+        fb.zeros(3);
         annex_b_obu_with_header(
             &layer_obu_header(obu_type.raw(), 0, mlayer, 0),
             &fb.into_bytes(),
@@ -506,7 +494,7 @@ fn reference_slot_validity_poisoning_and_olk_preservation() {
             &layer_obu_header(ObuType::RegularTileGroup.raw(), 0, mlayer, 0),
             &inter[2..],
         ));
-        let report = Validator::new(false).validate_bytes(&stream);
+        let report = validate(&stream);
         assert_eq!(
             has_err(&report, "frame-header/ref-frame-idx-invalid-slot"),
             invalid,
@@ -529,7 +517,7 @@ fn reference_size_propagation_and_scaling_ratio_checks() {
         size_override: SizeOverride::FromRef,
         ..InterSpec::default()
     }));
-    let report = Validator::new(false).validate_bytes(&data);
+    let report = validate(&data);
     assert!(report.errors().any(|d| {
         d.rule_id == "frame-header/frame-size-exceeds-sequence-max"
             && d.byte_offset.map(splot_core::span::ByteOffset::get) == Some(inter_offset)
@@ -554,7 +542,7 @@ fn reference_size_propagation_and_scaling_ratio_checks() {
             size_override: SizeOverride::Explicit(frame_dims.0, frame_dims.1),
             ..InterSpec::default()
         }));
-        let report = Validator::new(false).validate_bytes(&data);
+        let report = validate(&data);
         assert_eq!(
             has_err(&report, "frame-header/ref-frame-scale-ratio"),
             want_scale,
@@ -573,7 +561,7 @@ fn tip_ref_pair_validation_and_truncation_safety() {
     let invalid = include_bytes!(
         "../../../../../tests/conformance/vectors/invalid/syn-tip-intra-pair-72x40.ivf"
     );
-    let report = Validator::new(false).validate_bytes(invalid);
+    let report = validate(invalid);
     let diag = report
         .errors()
         .find(|d| d.rule_id == "frame-header/tip-ref-pair-ineligible-frame-type")
@@ -588,7 +576,7 @@ fn tip_ref_pair_validation_and_truncation_safety() {
             "../../../../../tests/conformance/vectors/valid/syn-tip-output-window-64x64-q210.ivf"
         )[..],
     ] {
-        let report = Validator::new(false).validate_bytes(valid);
+        let report = validate(valid);
         assert!(report.is_conformant(), "valid TIP stream: {report}");
     }
 
@@ -602,7 +590,7 @@ fn tip_ref_pair_validation_and_truncation_safety() {
         invalid.len() - 64,
         invalid.len() - 1,
     ] {
-        let report = Validator::new(false).validate_bytes(&invalid[..len]);
+        let report = validate(&invalid[..len]);
         saw_trunc |= report
             .errors()
             .any(|d| d.rule_id.contains("truncated") || d.rule_id == "bitstream/empty");
@@ -619,7 +607,7 @@ fn tip_ref_pair_validation_and_truncation_safety() {
         annex_b.extend_from_slice(&invalid[pos..pos + size]);
         pos += size;
     }
-    let report = Validator::new(false).validate_bytes(&annex_b[..last_start + 8]);
+    let report = validate(&annex_b[..last_start + 8]);
     assert!(!has_err(
         &report,
         "frame-header/tip-ref-pair-ineligible-frame-type"
