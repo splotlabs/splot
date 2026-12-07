@@ -83,6 +83,12 @@ pub struct PresetParams {
     /// RDOQ also quantizes the identity and 1D transform types outside mode
     /// trials; off, they take the deadzone quantizer.
     pub rdoq_every_type: bool,
+    /// Chroma rate-distortion multiplier percentage for 4:2:0 subsampling
+    /// (`25..=200`, `100` neutral). Attenuated smoothly by chroma sample
+    /// density (`4:2:0` full, `4:2:2` half, `4:4:4` quarter) so chroma
+    /// quantization, CCTX, and chroma mode selection avoid over-spending on
+    /// 4:4:4.
+    pub chroma_lambda_pct: u8,
     /// Parity hiding (`enable_parity_hiding`): a luma block with enough
     /// nonzero levels hides the parity of its first level in their sum. Off
     /// in every row: its gain per CPU does not beat the next slower row.
@@ -1263,6 +1269,7 @@ impl PresetParams {
         check!(ssim_aq)?;
         check!(segmentation)?;
         check!(psy_rd)?;
+        check!(chroma_lambda_pct)?;
         for &frames in self.tf_frames.values() {
             check("tf_frames", frames, ranges::tf_frames, "")?;
         }
@@ -1747,6 +1754,8 @@ preset_table! {
         rdoq:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Use rate-distortion optimized quantization for identity and one-dimensional transforms outside mode trials."
         rdoq_every_type:       [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
+        "Chroma rate-distortion multiplier percentage for 4:2:0 (100 neutral, attenuated for 4:2:2 and 4:4:4)." [25, 200]
+        chroma_lambda_pct:     [  100,   100,   100,   100,   100,   100,   100,   100,   100,   100,   100],
         "Allow luma blocks to hide the parity of the first nonzero coefficient."
         parity_hiding:         [false, false, false, false, false, false, false, false, false, false, false],
         "Use trellis-coded quantization. This mode excludes parity hiding."
