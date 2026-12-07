@@ -10,10 +10,7 @@ mod continuation_tests {
     };
     use crate::span::ByteOffset;
     use crate::types::ObuType;
-
     use crate::test_bits::Bits;
-
-    /// Builds a [`RecordedFrameHeaderBits`] of `num_bits` bits from `pattern` (left-aligned MSB-first).
     fn recorded_header(pattern: u32, num_bits: u32) -> RecordedFrameHeaderBits {
         let mut bits = Bits::default();
         bits.f(pattern, num_bits);
@@ -21,13 +18,9 @@ mod continuation_tests {
         let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
         RecordedFrameHeaderBits::record(&mut reader, u64::from(num_bits)).unwrap()
     }
-
-    /// A 2-tile layout: tileBits (`TileColsLog2 + TileRowsLog2`) == 1, so a continuation covering the
-    /// single last tile carries `tg_start = tg_end = 1`.
     fn two_tile_layout() -> TileGroupLayout {
         TileGroupLayout::new(2, 1, 1, 0)
     }
-
     fn last_tile_framing(tile_num: u32, tile_size: u64) -> TileGroupFraming {
         TileGroupFraming {
             tiles: vec![TileFraming {
@@ -39,9 +32,7 @@ mod continuation_tests {
             defect: None,
         }
     }
-
     use super::tests::structure;
-
     #[test]
     fn non_first_tile_group_round_trips() {
         let recorded = recorded_header(0b10_1100_1101, 10);
@@ -49,7 +40,6 @@ mod continuation_tests {
         let tile_bytes: &[u8] = &[0x11, 0x22, 0x33];
         let framing = last_tile_framing(1, tile_bytes.len() as u64);
         let structure = structure(true, 1, 1);
-
         let mut writer = BitWriter::new();
         write_tile_group_continuation_obu(
             &mut writer,
@@ -65,23 +55,19 @@ mod continuation_tests {
         .unwrap();
         let bytes = writer.into_bytes();
         let sz = bytes.len() as u64;
-
         let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
         let prefix = parse_tile_group_prefix(&mut reader, ObuType::ClosedLoopKey, None).unwrap();
         assert!(!prefix.is_first_tile_group);
         assert!(prefix.frame_header_present_flag);
         assert!(prefix.frame_header.is_none());
-
         let copy = RecordedFrameHeaderBits::record(&mut reader, recorded.num_frame_header_bits())
             .unwrap();
         assert_eq!(copy, recorded, "frame_header_copy() is bit-identical");
-
         let reparsed_structure = parse_tile_group_structure(&mut reader, layout, sz).unwrap();
         assert_eq!(reparsed_structure.outcome, TileGroupStructureOutcome::Complete);
         assert_eq!(reparsed_structure.tg_start, 1);
         assert_eq!(reparsed_structure.tg_end, 1);
         assert!(reparsed_structure.tile_start_and_end_present_flag);
-
         let hb = reparsed_structure.header_bytes.unwrap() as usize;
         let reparsed_framing = parse_tile_group_framing(
             &bytes[hb..],
@@ -95,14 +81,12 @@ mod continuation_tests {
         assert_eq!(reparsed_framing.tiles[0].tile_size, 3);
         assert_eq!(&bytes[hb..], tile_bytes, "tile data round-trips byte-exact");
     }
-
     #[test]
     fn non_first_tile_group_without_frame_header_round_trips() {
         let layout = two_tile_layout();
         let tile_bytes: &[u8] = &[0xAB, 0xCD];
         let framing = last_tile_framing(1, tile_bytes.len() as u64);
         let structure = structure(true, 1, 1);
-
         let mut writer = BitWriter::new();
         write_tile_group_continuation_obu(
             &mut writer,
@@ -117,7 +101,6 @@ mod continuation_tests {
         )
         .unwrap();
         let bytes = writer.into_bytes();
-
         let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
         let prefix = parse_tile_group_prefix(&mut reader, ObuType::ClosedLoopKey, None).unwrap();
         assert!(!prefix.is_first_tile_group);
@@ -128,7 +111,6 @@ mod continuation_tests {
         let hb = reparsed_structure.header_bytes.unwrap() as usize;
         assert_eq!(&bytes[hb..], tile_bytes);
     }
-
     #[test]
     fn rejects_non_byte_aligned_writer() {
         let mut writer = BitWriter::new();
@@ -148,7 +130,6 @@ mod continuation_tests {
         .unwrap_err();
         assert!(matches!(err, WriteError::WriterNotByteAligned));
     }
-
     #[test]
     fn rejects_frame_header_copy_gate_flag_without_bits() {
         let mut writer = BitWriter::new();
@@ -169,7 +150,6 @@ mod continuation_tests {
         );
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn rejects_frame_header_copy_gate_bits_without_flag() {
         let recorded = recorded_header(0b1, 1);
@@ -191,7 +171,6 @@ mod continuation_tests {
         );
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn rejects_empty_frame_header_copy() {
         let empty = recorded_header(0, 0);
@@ -214,7 +193,6 @@ mod continuation_tests {
         );
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn rejects_continuation_starting_at_tile_zero() {
         let recorded = recorded_header(0b1, 1);
@@ -236,7 +214,6 @@ mod continuation_tests {
         );
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn rejects_framing_tile_number_mismatch() {
         let recorded = recorded_header(0b1, 1);
@@ -258,10 +235,8 @@ mod continuation_tests {
         );
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn rejects_framing_range_mismatch() {
-        // The structure says one tile (tg_start == tg_end == 1) but the framing carries two records.
         let recorded = recorded_header(0b1, 1);
         let two_tiles = TileGroupFraming {
             tiles: vec![

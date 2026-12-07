@@ -11,7 +11,6 @@ mod proptests {
     use crate::span::ByteOffset;
     use crate::tile::TileParamsInput;
     use proptest::prelude::*;
-
     fn sb_size(idx: u8) -> SuperblockSize {
         match idx % 3 {
             0 => SuperblockSize::Block64x64,
@@ -19,9 +18,7 @@ mod proptests {
             _ => SuperblockSize::Block256x256,
         }
     }
-
     proptest! {
-        /// Every parser-reachable filter config round-trips and is byte-stable.
         #[test]
         fn filter_round_trips(
             bits in proptest::collection::vec(any::<bool>(), 0..16),
@@ -43,9 +40,6 @@ mod proptests {
                 prop_assert_eq!(reparsed, config);
             }
         }
-
-        /// Every parser-reachable tile config (across frame sizes, sb sizes, tiers, and
-        /// non-reserved levels) round-trips and is byte-stable.
         #[test]
         fn tile_round_trips(
             bits in proptest::collection::vec(any::<bool>(), 0..48),
@@ -81,9 +75,6 @@ mod proptests {
                 prop_assert_eq!(reparsed, config);
             }
         }
-
-        /// The writer never panics on an arbitrary tile config parsed from random bits,
-        /// including reserved levels (which it rejects rather than panicking).
         #[test]
         fn tile_writer_never_panics(
             bits in proptest::collection::vec(any::<bool>(), 0..48),
@@ -113,8 +104,6 @@ mod proptests {
             }
         }
     }
-
-    /// Packs a `0/1` byte slice MSB-first into bytes, appending `padding`.
     fn pack_bits(bits: &[u8], padding: &[u8]) -> Vec<u8> {
         let mut out = crate::test_bits::Bits::default();
         for &bit in bits {

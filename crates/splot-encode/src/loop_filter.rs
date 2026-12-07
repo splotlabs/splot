@@ -66,6 +66,33 @@ pub(crate) const CDEF_LADDER: [(u8, u8); 16] = [
 /// Approximate frame-header bits of one CDEF strength set.
 const CDEF_SET_HEADER_BITS: u32 = 12;
 
+#[cfg(test)]
+#[derive(Default)]
+struct TrialCounts {
+    deblock: core::sync::atomic::AtomicUsize,
+    cdef: core::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static ACTIVE_TRIAL_COUNTS: core::cell::RefCell<Option<std::sync::Arc<TrialCounts>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record_worker_trial(
+    counts: Option<&std::sync::Arc<TrialCounts>>,
+    field: fn(&TrialCounts) -> &core::sync::atomic::AtomicUsize,
+) {
+    if let Some(counts) = counts
+        && std::thread::current()
+            .name()
+            .is_some_and(|name| name.starts_with("splot-worker-"))
+    {
+        field(counts).fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The coding decisions of one tile, kept for the second pass.
 #[derive(Default)]
 pub(crate) struct FrameDecisions {
@@ -394,7 +421,8 @@ pub(crate) struct FilteredFrame {
 }
 
 /// Builds the frame header with the given loop filters.
-pub(crate) type HeaderBuilder<'a> = &'a dyn Fn(&FrameFilterParams) -> Result<FrameHeaderCore>;
+pub(crate) type HeaderBuilder<'a> =
+    &'a (dyn Fn(&FrameFilterParams) -> Result<FrameHeaderCore> + Sync);
 
 /// Picks the frame's loop filters and, when any is on, codes the second pass
 /// of every tile, on `pool` when there is one.
@@ -448,6 +476,8 @@ pub(crate) fn finish_frame(
         refs,
         pool,
         cancel,
+        #[cfg(test)]
+        trial_counts: ACTIVE_TRIAL_COUNTS.with(|slot| slot.borrow().clone()),
     };
     let (params, syntax) = search.run(preset)?;
     cancel.check()?;
@@ -532,6 +562,8 @@ struct Search<'a> {
     refs: &'a EncoderReferences,
     pool: Option<&'a WorkerPool>,
     cancel: &'a crate::cancel::CancelToken,
+    #[cfg(test)]
+    trial_counts: Option<std::sync::Arc<TrialCounts>>,
 }
 
 impl Search<'_> {
@@ -665,6 +697,21 @@ impl Search<'_> {
         cdef_unit_grid((luma.height().div_ceil(4), luma.width().div_ceil(4)))
     }
 
+    /// Evaluates each deblocking trial on `self.recon` in parallel when a
+    /// worker pool is present, preserving trial order.
+    fn trial_sse(&self, trials: Vec<FrameFilterParams>, luma_only: bool) -> Result<Vec<[u64; 3]>> {
+        map_tiles(self.pool, trials, |params| {
+            #[cfg(test)]
+            record_worker_trial(self.trial_counts.as_ref(), |c| &c.deblock);
+            let frame = self.filtered(&params, self.recon, &[])?;
+            Ok(if luma_only {
+                [self.sse(&frame, 0, (0, 0, usize::MAX, usize::MAX)), 0, 0]
+            } else {
+                self.plane_sse_all(&frame)
+            })
+        })
+    }
+
     /// Deblocking on every plane at the qindex-derived level, or with the
     /// per-plane `DfDeltaQ` of least SSE among the first 3 or 5 offsets of
     /// [`deblock_ladder`] at depth 1 or 2, or all that the sequence codes at
@@ -697,12 +744,14 @@ impl Search<'_> {
         let ladder: Vec<i32> = deblock_ladder(bits).take(levels).collect();
         let off = self.plane_sse_all(self.recon);
         let mut best: [(u64, Option<i32>); 3] = core::array::from_fn(|plane| (off[plane], None));
-        for &delta in &ladder {
-            let params = FrameFilterParams {
+        let trials: Vec<FrameFilterParams> = ladder
+            .iter()
+            .map(|&delta| FrameFilterParams {
                 deblocking_delta_q: on.deblocking.map(|on| if on { delta } else { 0 }),
                 ..on
-            };
-            let sse = self.plane_sse_all(&self.filtered(&params, self.recon, &[])?);
+            })
+            .collect();
+        for (&delta, sse) in ladder.iter().zip(self.trial_sse(trials, false)?) {
             for (best, sse) in best.iter_mut().zip(sse) {
                 if sse < best.0 {
                     *best = (sse, Some(delta));
@@ -720,16 +769,19 @@ impl Search<'_> {
         if preset.deblock_luma_split && luma.is_some() {
             let mut luma_sse = best[0].0;
             for direction in 0..2 {
-                for delta in core::iter::once(None).chain(ladder.iter().copied().map(Some)) {
-                    let mut trial = planes;
-                    trial[direction] = delta;
-                    if trial == planes || trial[..2] == [None, None] {
-                        continue;
-                    }
-                    let sse =
-                        self.plane_sse_all(&self.filtered(&params_of(trial), self.recon, &[])?)[0];
-                    if sse < luma_sse {
-                        (luma_sse, planes) = (sse, trial);
+                let candidates: Vec<[Option<i32>; 4]> = core::iter::once(None)
+                    .chain(ladder.iter().copied().map(Some))
+                    .filter_map(|delta| {
+                        let mut trial = planes;
+                        trial[direction] = delta;
+                        (trial != planes && trial[..2] != [None, None]).then_some(trial)
+                    })
+                    .collect();
+                let trials: Vec<FrameFilterParams> =
+                    candidates.iter().map(|&trial| params_of(trial)).collect();
+                for (trial, sse) in candidates.into_iter().zip(self.trial_sse(trials, true)?) {
+                    if sse[0] < luma_sse {
+                        (luma_sse, planes) = (sse[0], trial);
                     }
                 }
             }
@@ -764,7 +816,7 @@ impl Search<'_> {
             0 => [8, 12, 16][usize::from(preset.loop_filter_search).min(2)],
             pairs => usize::from(pairs),
         };
-        let candidates = &cdef_pairs(count);
+        let candidates = cdef_pairs(count);
         let (rows, cols) = self.cdef_grid();
         let units = rows * cols;
         let chroma = if deblocked.plane(PlaneId::U).is_some() {
@@ -774,8 +826,9 @@ impl Search<'_> {
         };
         let uv_strengths = |(pri, sec)| if chroma > 1 { (pri, sec) } else { (0, 0) };
         // sse[candidate][unit] as (luma, chroma).
-        let mut sse = Vec::with_capacity(candidates.len());
-        for &(pri, sec) in candidates {
+        let sse = map_tiles(self.pool, candidates.clone(), |(pri, sec)| {
+            #[cfg(test)]
+            record_worker_trial(self.trial_counts.as_ref(), |c| &c.cdef);
             let (uv_pri, uv_sec) = uv_strengths((pri, sec));
             let set = CdefStrengthSet {
                 y_pri_strength: pri,
@@ -790,12 +843,11 @@ impl Search<'_> {
                 ..FrameFilterParams::default()
             };
             let frame = self.filtered(&params, deblocked, &[])?;
-            sse.push(
-                (0..units)
-                    .map(|unit| self.cdef_unit_sse(&frame, unit / cols, unit % cols))
-                    .collect::<Vec<_>>(),
-            );
-        }
+            Ok((0..units)
+                .map(|unit| self.cdef_unit_sse(&frame, unit / cols, unit % cols))
+                .collect::<Vec<_>>())
+        })?;
+        self.cancel.check()?;
         let pairs: Vec<(usize, usize)> = (0..candidates.len())
             .flat_map(|y| (0..chroma).map(move |uv| (y, uv)))
             .collect();

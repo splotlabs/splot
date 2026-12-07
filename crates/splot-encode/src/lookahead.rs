@@ -99,7 +99,10 @@ impl Lookahead {
             pool,
             frames: VecDeque::new(),
             motion: BTreeMap::new(),
-            fields: (preset.me_seeds > 0 || preset.compound_skip_sad > 0).then(OpenLoopMotion::new),
+            fields: (preset.me_seeds > 0
+                || preset.compound_skip_sad > 0
+                || preset.hme_ref_prune > 0)
+                .then(OpenLoopMotion::new),
             last_ratio: 0,
             cancel: crate::cancel::CancelToken::default(),
         }
@@ -531,9 +534,18 @@ pub(crate) mod tests {
         let off = PresetParams {
             me_seeds: 0,
             compound_skip_sad: 0,
+            hme_ref_prune: 0,
             ..*config.preset.params()
         };
-        for (preset, kept) in [(off, false), (*config.preset.params(), true)] {
+        let prune_only = PresetParams {
+            hme_ref_prune: 4,
+            ..off
+        };
+        for (preset, kept) in [
+            (off, false),
+            (*config.preset.params(), true),
+            (prune_only, true),
+        ] {
             let mut lookahead = Lookahead::new(&config, &preset, None);
             lookahead.push(&frame(&config, 0, 0, 0), 0);
             lookahead.push(&frame(&config, 1, 4, 0), 1);

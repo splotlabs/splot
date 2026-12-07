@@ -16,7 +16,6 @@ impl BoundedCaptureWriter {
             max_bytes,
         }
     }
-
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes
     }

@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Transform observations from independently encoded AV2 fixtures.
-//! The expected geometry and transform types come from the AVM residual parser.
-//! AVM revision a1ec4594d97028ebc34083ec8346616d697c2fc9 supplies these values.
 
 #![expect(clippy::unwrap_used, clippy::panic)]
 
@@ -114,7 +112,6 @@ fn two_tiles_8bit_report_rectangular_native_units_and_exact_details() {
     let all: HashSet<_> = transforms(&report).map(|(_, unit)| unit.id).collect();
     assert_eq!(all.len(), report.records.len());
     assert!(all.iter().any(|id| id.block.tile == 0));
-
     let block = rect(64, 0, 64, 32);
     let mut top_right = transforms(&report)
         .filter(|(_, unit)| unit.id.block.tile == 1 && unit.id.block.coded == block);
@@ -130,7 +127,6 @@ fn two_tiles_8bit_report_rectangular_native_units_and_exact_details() {
     assert_eq!(u.id.coded, rect(32, 0, 32, 16));
     assert_eq!(u.id.coded, v.id.coded);
     assert_eq!([u.luma_coded, v.luma_coded], [block, block]);
-
     for (id, expected_type) in [(luma.id, Some(TxType::DctDct)), (u.id, None)] {
         let selected = request(0, None, 1).with_transform_details(id);
         let (_, report) = decode(TWO_TILES, 1, Some(selected));
@@ -164,19 +160,16 @@ fn inter_10bit_region_preserves_coded_edges_and_bounds_records() {
         assert_eq!(unit.luma_coded, coded);
         assert_eq!(record.visible, Some(visible));
     }
-
     let (_, report) = decode(INTER_EDGE_422, 2, Some(request(1, Some(roi), 2)));
     let report = report.unwrap();
     assert_eq!(report.status, BlockEvidenceStatus::Truncated);
     assert_eq!(report.records.len(), 2);
-
     let padding = rect(134, 0, 2, 1);
     let (_, report) = decode(INTER_EDGE_422, 2, Some(request(1, Some(padding), 3)));
     let report = report.unwrap();
     assert_eq!(report.status, BlockEvidenceStatus::Complete);
     assert_eq!(report.records.len(), 3);
     assert!(report.records.iter().all(|record| record.visible.is_some()));
-
     let outside = rect(1024, 0, 1, 1);
     let (_, report) = decode(INTER_EDGE_422, 2, Some(request(1, Some(outside), 0)));
     let report = report.unwrap();
@@ -284,13 +277,11 @@ fn selected_8bit_coefficients_match_avm_and_fit_the_exact_byte_budget() {
         [(0, -312), (1, -3432), (3, -312)]
     );
     assert_quantization(&coefficients, BitDepth::Eight, 192, 9984, 4);
-
     let (_, report) = decode(TWO_TILES, 2, Some(select(budget - 1)));
     let report = report.unwrap();
     assert_eq!(report.status, BlockEvidenceStatus::Truncated);
     assert!(report.records.is_empty());
     assert_eq!(report.coefficients, None);
-
     let (_, report) = decode(
         TWO_TILES,
         2,
@@ -359,7 +350,6 @@ fn all_zero_payload_differs_from_no_payload() {
     assert_eq!(coefficients.eob, 0);
     assert_eq!(coefficients.scan, None);
     assert_eq!(coefficients.quantization, None);
-
     let (_, report) = decode(
         TWO_TILES,
         1,
@@ -369,7 +359,6 @@ fn all_zero_payload_differs_from_no_payload() {
     assert_eq!(report.status, BlockEvidenceStatus::Complete);
     assert_eq!(report.records.len(), 1);
     assert_eq!(report.coefficients, None);
-
     let excluded = request(0, Some(rect(0, 0, 1, 1)), 1).with_transform_coefficients(id);
     let (_, report) = decode(TWO_TILES, 1, Some(excluded));
     let report = report.unwrap();
@@ -464,7 +453,6 @@ fn cross_component_pair_labels_both_slots_even_when_v_is_zero() {
         nonzero_grid(&u.dequantized),
         [(0, 55), (1, -55), (2, 28), (4, -28), (5, 28)]
     );
-
     let report = capture_fixture_transform(input, PlaneId::V, coded);
     let v = report.coefficients.unwrap();
     assert_eq!(v.id.block, u.id.block);
@@ -511,7 +499,6 @@ fn reports_derived_dc_parity_and_tcq_levels() {
     assert!(!parity.use_tcq);
     assert_eq!(parity.quantized[0], 3);
     assert_eq!(parity.dequantized[0], 198);
-
     let tcq = include_bytes!(
         "../../../tests/conformance/vectors/valid/syn-2sb-deblock-intra-128x64-q100.ivf"
     );
@@ -566,13 +553,6 @@ fn reports_effective_matrix_even_when_a_user_matrix_is_present() {
     }
 }
 
-/// AVM a1ec4594 encodes one synthetic 8x8 4:2:0 frame with one thread and no lag.
-/// Start with `AVM_USAGE_GOOD_QUALITY`. Select `AVM_Q` with both quantizer limits at 20.
-/// Set both QM limits to 2. Use `AV2E_SET_USER_DEFINED_QMATRIX` at level 2.
-/// The samples are `64 + (31*x + 17*y + 3*plane) % 139`.
-/// The matrix weights are `32 + (13*i + 3*shape + 5*plane) % 32`.
-/// Index shapes as 8x8, 8x4, 4x8 and planes as Y, U, V. Use an IVF time base of 1/1.
-/// IVF SHA-256 `795f2b3840aef32ba87eeaad22ebda257b91fd4cd0b3cefb86fb68dba8ea8b14`.
 #[test]
 fn selected_small_transform_uses_the_user_matrix() {
     let input = include_bytes!("data/block-evidence-user-qm.ivf");

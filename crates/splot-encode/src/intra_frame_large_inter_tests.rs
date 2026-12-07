@@ -59,7 +59,7 @@ fn in_first_inter_frame_at<R>(
     }
     let core = plan
         .header(
-            &coder.view,
+            &coder.sequence,
             &coder.references,
             q,
             &FrameFilterParams::default(),
@@ -326,7 +326,7 @@ fn large_leaves_are_128x128_128x64_or_64x128() {
     );
     let filters = FrameFilterParams::default();
     let core = plan
-        .header(&coder.view, &coder.references, 110, &filters, tools)
+        .header(&coder.sequence, &coder.references, 110, &filters, tools)
         .unwrap();
     let mut writer = KeyFrameTileWriter::new(&coder.sequence, &core, &coder.references, 0).unwrap();
     let (large, ext_seen) = writer

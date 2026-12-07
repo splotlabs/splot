@@ -47,7 +47,6 @@ fn empty_stream_finalizes_to_valid_symbol_payload() {
     assert_eq!(output.symbol_count(), 0);
     assert_eq!(output.operation_count(), 0);
     assert_eq!(output.bytes(), &[0x80]);
-
     let decoder = SymbolDecoder::new(output.bytes()).unwrap();
     let summary = decoder.finish().unwrap();
     assert_eq!(summary.consumed_bits.get(), 8);
@@ -61,7 +60,6 @@ fn bool_and_literal_decode_back() {
     encoder.write_bool(false).unwrap();
     encoder.write_literal(0b1011, 4).unwrap();
     let output = encoder.finish().unwrap();
-
     let mut decoder = SymbolDecoder::new(output.bytes()).unwrap();
     assert!(decoder.read_bool().unwrap());
     assert!(!decoder.read_bool().unwrap());
@@ -76,7 +74,6 @@ fn wide_literals_decode_back_across_public_domain() {
         let mut encoder = SymbolEncoder::new();
         encoder.write_literal(value, bits).unwrap();
         let output = encoder.finish().unwrap();
-
         let mut decoder = SymbolDecoder::new(output.bytes()).unwrap();
         assert_eq!(decoder.read_literal(bits).unwrap(), value);
         assert_eq!(output.symbol_count(), u64::from(bits));
@@ -104,7 +101,6 @@ fn wide_unary_values_decode_back_across_public_domain() {
         } else {
             max_bits
         };
-
         let mut decoder = SymbolDecoder::new(output.bytes()).unwrap();
         assert_eq!(decoder.read_unary(max_bits).unwrap(), value);
         assert_eq!(output.symbol_count(), u64::from(expected_bits));
@@ -117,7 +113,6 @@ fn wide_unary_values_decode_back_across_public_domain() {
 fn symbols_decode_back_across_all_supported_arities() {
     let config = SymbolEncoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Disabled);
     let decoder_config = SymbolDecoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Disabled);
-
     for n in 2..=8 {
         for template in [evenly_spaced_cdf(n), irregular_cdf(n)] {
             for symbol in 0..n {
@@ -129,7 +124,6 @@ fn symbols_decode_back_across_all_supported_arities() {
                     .unwrap();
                 assert_eq!(row, before);
                 let output = encoder.finish().unwrap();
-
                 let mut decoder =
                     SymbolDecoder::with_config(output.bytes(), decoder_config).unwrap();
                 let mut decode_row = before.clone();
@@ -153,7 +147,6 @@ fn symbol_cdf_updates_match_decoder_updates() {
     encoder.write_symbol(&mut row, Symbol::new(3)).unwrap();
     let encoder_row = row.clone();
     let output = encoder.finish().unwrap();
-
     let mut decoder = SymbolDecoder::new(output.bytes()).unwrap();
     let mut decode_row = vec![8192, 16_384, 24_576, 6, 0];
     assert_eq!(
@@ -180,7 +173,6 @@ fn deterministic_operation_stream_emits_identical_bytes() {
         encoder.write_symbol(&mut row, Symbol::new(2)).unwrap();
         encoder.finish().unwrap().into_bytes()
     }
-
     assert_eq!(encode(), encode());
 }
 
@@ -240,7 +232,6 @@ fn literal_domain_errors_fail_before_mutation() {
 #[test]
 fn unary_domain_errors_fail_before_mutation() {
     let baseline = SymbolEncoder::new();
-
     let mut width_encoder = baseline.clone();
     assert_eq!(
         width_encoder.write_unary(0, 33),
@@ -251,7 +242,6 @@ fn unary_domain_errors_fail_before_mutation() {
     );
     assert_eq!(width_encoder.operation_count(), baseline.operation_count());
     assert_eq!(width_encoder.symbol_count(), baseline.symbol_count());
-
     let mut value_encoder = baseline.clone();
     assert_eq!(
         value_encoder.write_unary(33, 32),
@@ -278,7 +268,6 @@ fn output_limit_is_checked_before_mutation() {
     ));
     assert_eq!(encoder.operation_count(), 1);
     assert_eq!(encoder.finish().unwrap().bytes().len(), 1);
-
     let encoder = SymbolEncoder::with_config(config.with_max_output_bytes(0));
     assert!(matches!(
         encoder.finish(),
@@ -298,7 +287,6 @@ fn operation_limit_bounds_high_skew_zero_bit_symbols() {
     let mut row = vec![32_767, 0, 0];
     encoder.write_symbol(&mut row, Symbol::new(0)).unwrap();
     assert_eq!(encoder.operation_count(), 1);
-
     let before = row.clone();
     assert!(matches!(
         encoder.write_symbol(&mut row, Symbol::new(0)),
@@ -311,14 +299,12 @@ fn operation_limit_bounds_high_skew_zero_bit_symbols() {
     assert_eq!(encoder.operation_count(), 1);
 }
 
-/// Deterministic xorshift64* source for long seeded operation streams.
 pub(super) struct Rng(u64);
 
 impl Rng {
     pub(super) fn new(seed: u64) -> Self {
         Self((seed << 1) | 1)
     }
-
     pub(super) fn below(&mut self, bound: u64) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
@@ -336,7 +322,6 @@ pub(super) enum MixedOp {
     SymbolU16 { row: usize, symbol: u8 },
 }
 
-/// A seeded operation stream plus the CDF banks it starts from.
 pub(super) struct MixedStream {
     pub(super) ops: Vec<MixedOp>,
     pub(super) rows: Vec<Vec<i32>>,
@@ -352,8 +337,6 @@ fn random_cdf(rng: &mut Rng, n: usize) -> Vec<i32> {
     row
 }
 
-/// Draws half the symbols from the row distribution so long runs of likely
-/// symbols (and their carries) appear next to uniform picks.
 fn pick_symbol(rng: &mut Rng, row: &[i32]) -> u8 {
     let n = row.len() - 1;
     if rng.below(2) == 0 {
@@ -432,7 +415,6 @@ pub(super) fn encode_mixed(stream: &MixedStream, mode: CdfUpdateMode) -> SymbolE
     encoder.finish().unwrap()
 }
 
-/// Decodes `output` op by op and runs the decoder's `exit_symbol()` checks.
 pub(super) fn assert_mixed_roundtrip(
     stream: &MixedStream,
     mode: CdfUpdateMode,
@@ -483,11 +465,6 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
-/// The brute-force encoder this one replaced always wrote 15 + K bits for K
-/// coded bits and picked the smallest valid final value. The streaming
-/// encoder picks the same value but stops after the trailing one bit, so its
-/// output is the old output without the old all-zero tail bytes. Goldens are
-/// (seed, update mode, old length, FNV-1a of the old bytes).
 #[test]
 fn output_is_old_brute_force_output_without_zero_tail() {
     let goldens = [

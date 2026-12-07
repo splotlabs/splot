@@ -2,24 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Row-granular publication of one pending frame's filtered samples.
-//!
-//! Feature tracking: `INFRA-DECODE-FRAME-PIPELINING`.
-//!
-//! A pipelined frame's § 7.2 filter phase writes its output stripe by stripe
-//! into one filtered workspace, then freezes that workspace into the decoded
-//! frame its slot publishes. Until the freeze, the workspace already holds the
-//! final samples of every stripe that has landed, and
-//! [`CurrentFramePlane::freeze`](splot_recon::CurrentFramePlane) moves that same
-//! storage into the frozen plane unchanged, so a consumer that reads only rows
-//! a published stripe covers reads exactly the bytes the frozen frame will
-//! report.
-//!
-//! [`FrameProgress`] owns that workspace for the pipelined path and tracks how
-//! many luma rows from the top are final. Stripes complete out of order, so the
-//! watermark advances over the contiguous published prefix only. Reads take no
-//! lock: a [`PublishedFrame`] borrows, through its slot, only rows below the
-//! watermark it loaded, which no writer touches again and whose allocation the
-//! slot keeps alive across the freeze.
 
 #![allow(
     unsafe_code,
@@ -40,7 +22,6 @@ use crate::error::{DecodeError, Result};
 use crate::pipeline::unsupported;
 use parking_lot::Mutex;
 
-/// One stripe's publication state.
 #[derive(Clone, Copy, Default)]
 struct StripeProgress {
     /// The stripe's exclusive luma row end.
@@ -48,8 +29,7 @@ struct StripeProgress {
     /// Whether the stripe has landed.
     landed: bool,
     leased: bool,
-    /// Live holders of the stripe's direct lease: the lease itself plus one per
-    /// plane target. The lease is released when this reaches zero.
+    /// Live holders of the stripe's direct lease: the lease itself plus one per plane target.
     holds: u32,
 }
 
@@ -71,14 +51,11 @@ struct PlaneStorage<T> {
     size: PlaneSize,
 }
 
-/// SAFETY: a plane table is dereferenced only through the row ownership rules
-/// of `FrameProgress`: published prefixes, leased stripes, the frontier's rows.
+/// SAFETY: a plane table is dereferenced only through the row ownership rules of `FrameProgress`: published prefixes, leased stripes, the frontier's rows.
 unsafe impl<T: ReconSample> Send for PlaneStorage<T> {}
 /// SAFETY: as for `Send`; a shared table copy creates no sample access itself.
 unsafe impl<T: ReconSample> Sync for PlaneStorage<T> {}
 
-/// The raw table of `workspace`'s planes, which stays valid while its sample
-/// buffers live: neither the freeze nor a plane take moves their allocation.
 fn plane_table<T: ReconSample>(
     workspace: &mut CurrentFrameWorkspace<T>,
 ) -> crate::Result<[Option<PlaneStorage<T>>; 3]> {
@@ -132,39 +109,29 @@ impl<T: ReconSample> DirectPlaneTarget<T> {
     pub(crate) const fn width(&self) -> usize {
         self.region.width
     }
-
     pub(crate) const fn stride(&self) -> usize {
         self.region.stride
     }
-
     pub(crate) const fn frame_height(&self) -> usize {
         self.region.frame_height
     }
-
     pub(crate) const fn origin_y(&self) -> usize {
         self.region.origin_y
     }
-
     pub(crate) fn end_y(&self) -> Option<usize> {
         self.region
             .origin_y
             .checked_add(self.region.len.checked_div(self.region.stride)?)
     }
-
-    /// The region still holds the deblocked rows the frontier released to
-    /// this stripe's window.
     pub(crate) const fn holds_deblocked(&self) -> bool {
         self.deblocked
     }
 
     #[inline]
-    /// The target uniquely owns this non-overlapping stripe region.
     pub(crate) fn samples_mut(&mut self) -> &mut [T] {
         // SAFETY: disjoint checked stripes are lent once each; the whole workspace only with none leased.
         unsafe { slice::from_raw_parts_mut(self.region.samples.as_ptr(), self.region.len) }
     }
-
-    /// The region's rows as they are, viewed while no `samples_mut` borrow lives.
     pub(crate) fn rows(&self) -> Option<crate::filters::source::FramePlane<'_, T>> {
         let (start, len) = (self.region.samples.as_ptr(), self.region.len);
         let span = unsafe { slice::from_raw_parts(start, len) }; // SAFETY: leased to this target alone; `&self` excludes `samples_mut`.
@@ -218,7 +185,6 @@ impl<T: ReconSample> DirectStripeTarget<T> {
     pub(crate) fn get(&self, plane: PlaneId) -> Option<&DirectPlaneTarget<T>> {
         self.planes[plane.index()].as_ref()
     }
-
     pub(crate) fn take(&mut self, plane: PlaneId) -> Option<DirectPlaneTarget<T>> {
         self.planes[plane.index()].take()
     }
@@ -229,7 +195,6 @@ impl<T: ReconSample> DirectStripeTarget<T> {
             target.region.len = target.region.len.saturating_sub(1);
         }
     }
-
     pub(crate) fn split(mut self, second: [bool; 3]) -> (Self, Self) {
         let mut first_planes = [None, None, None];
         let mut second_planes = [None, None, None];
@@ -271,7 +236,6 @@ impl<T: ReconSample> DirectStripeLease<T> {
     pub(crate) fn take_target(&mut self) -> Option<DirectStripeTarget<T>> {
         self.target.take()
     }
-
     pub(crate) fn submit(mut self) -> bool {
         drop(self.target.take());
         self.submitted = self.progress.publish_direct(self.stripe);
@@ -289,12 +253,9 @@ pub(crate) struct PublishedPlane<'a, T> {
 
 /// One pending frame's filtered workspace and its published-row watermark.
 pub(crate) struct FrameProgress<T: ReconSample> {
-    /// The decode's reusable storage, carried so every frame can hand it back
-    /// to the scratch it is scheduled with.
+    /// The decode's reusable storage, carried so every frame can hand it back to the scratch it is scheduled with.
     buffers: Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
-    /// The filtered workspace while it owns the frame's sample buffers. Only
-    /// `begin`, the freeze and an unpublished pass lock it; readers and
-    /// stripes reach the samples through `planes`.
+    /// The filtered workspace while it owns the frame's sample buffers.
     workspace: Mutex<Option<CurrentFrameWorkspace<T>>>,
     layout: OnceLock<Mutex<ProgressLayout>>,
     spare_stripes: Mutex<Vec<StripeProgress>>,
@@ -303,11 +264,9 @@ pub(crate) struct FrameProgress<T: ReconSample> {
     luma_height: usize,
     subsampling_y: usize,
     info: DecodedFrameInfo,
-    /// The workspace's plane table, fixed from `from_workspace` or `reset`
-    /// until the next `reset`.
+    /// The workspace's plane table, fixed from `from_workspace` or `reset` until the next `reset`.
     planes: [Option<PlaneStorage<T>>; 3],
-    /// [`UNCLAIMED`], [`RELEASED`], or the luma row end of the last stripe the
-    /// live [`FrontierRows`] handed to a filter job.
+    /// [`UNCLAIMED`], [`RELEASED`], or the luma row end of the last stripe the live [`FrontierRows`] handed to a filter job.
     frontier: AtomicUsize,
 }
 
@@ -315,13 +274,10 @@ const UNCLAIMED: usize = usize::MAX;
 const RELEASED: usize = usize::MAX - 1;
 
 /// The terminal watermark of a frame whose samples are in its settled slot.
-/// It satisfies every row threshold like the frame height, but tells a
-/// reader to read the slot instead of the plane table.
 const FROZEN: usize = WatermarkCell::FAILED - 1;
 
 impl<T: ReconSample> FrameProgress<T> {
-    /// The decode's reusable storage, which every frame reads back from its
-    /// progress rather than inheriting down a chain of defaultable scratches.
+    /// The decode's reusable storage, which every frame reads back from its progress rather than inheriting down a chain of defaultable scratches.
     pub(crate) fn buffers(
         &self,
     ) -> Option<&std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>> {
@@ -343,8 +299,7 @@ impl<T: ReconSample> FrameProgress<T> {
         self.planes.map(|plane| plane.map(|storage| storage.size))
     }
 
-    /// Opens the workspace one pending frame's filter phase filters in place
-    /// and publishes, before that phase is handed to a worker.
+    /// Opens the workspace one pending frame's filter phase filters in place and publishes, before that phase is handed to a worker.
     pub(crate) fn from_workspace(
         mut workspace: CurrentFrameWorkspace<T>,
         buffers: Option<&std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
@@ -366,7 +321,6 @@ impl<T: ReconSample> FrameProgress<T> {
             subsampling_y: usize::from(info.pixel_format().subsampling_y()),
         })
     }
-
     pub(crate) fn reset(&mut self, mut workspace: CurrentFrameWorkspace<T>) -> crate::Result<()> {
         let info = workspace.info();
         let planes = plane_table(&mut workspace)?;
@@ -398,12 +352,6 @@ impl<T: ReconSample> FrameProgress<T> {
     }
 
     /// Publishes the terminal watermark of a filter phase that ended.
-    ///
-    /// `filtered` publishes [`FROZEN`] after the slot settled with the frame,
-    /// which every row threshold satisfies with rows that are final;
-    /// a phase that failed publishes [`WatermarkCell::FAILED`] instead, so a
-    /// consumer waiting on a row it will never get is released and fails
-    /// closed on the settled slot.
     pub(crate) fn publish_terminal(&self, filtered: bool) {
         self.published_luma_rows.publish(if filtered {
             FROZEN
@@ -412,18 +360,11 @@ impl<T: ReconSample> FrameProgress<T> {
         });
         let _ = self.terminal_published.set(());
     }
-
     pub(crate) fn wait_terminal(&self) {
         let () = self.terminal_published.wait();
     }
 
     /// Installs the stripe geometry the filter phase will publish through.
-    ///
-    /// The ranges must ascend, be contiguous, and start at the frame top, since
-    /// the watermark is the end of the contiguous published prefix. A geometry
-    /// that does not satisfy that leaves the frame unpublished rather than
-    /// letting a consumer read an unwritten row. A frame whose planes were
-    /// taken has no workspace left to publish.
     pub(crate) fn begin(&self, ranges: &[(usize, usize)]) -> Result<()> {
         let invalid = crate::filters::wienerns_lr::recon::lr_pipeline_state_error;
         let mut next = 0usize;
@@ -459,7 +400,6 @@ impl<T: ReconSample> FrameProgress<T> {
         };
         self.layout.set(Mutex::new(layout)).map_err(|_| invalid())
     }
-
     pub(crate) fn direct_stripe(
         self: &std::sync::Arc<Self>,
         stripe: usize,
@@ -552,17 +492,7 @@ impl<T: ReconSample> FrameProgress<T> {
         }
     }
 
-    /// Borrows at most the first `rows` rows of one plane that are below the
-    /// watermark, for as long as the slot the caller reads through lives; see
-    /// [`PublishedFrame::of_slot`].
-    ///
-    /// Safety argument of the read: rows <= W from an Acquire load
-    /// synchronizes with every stripe write below W. No writer touches rows
-    /// below W. The allocation outlives 'a because 'a is bounded by a
-    /// &RefFrameSlot borrow whose cell (after the freeze) or progress (before
-    /// it) owns the allocation, and both can be released only through &mut or
-    /// Arc::get_mut. The freeze moves no allocation and writes no sample, and
-    /// on error or unwind it neither frees nor recycles.
+    /// Borrows at most the first `rows` rows of one plane below the watermark for the slot's lifetime; the acquire watermark load publishes prior writes, rows below it are never mutated again, and freeze transfers the same backing allocation into the borrowed slot (see [`PublishedFrame::of_slot`]).
     fn published_plane(&self, plane: PlaneId, rows: usize) -> Option<PublishedPlane<'_, T>> {
         let storage = self.planes[plane.index()]?;
         let readable = self.readable_rows(plane, self.published_luma_rows());
@@ -595,8 +525,7 @@ impl<T: ReconSample> FrameProgress<T> {
         }
     }
 
-    /// Records that one stripe's samples have landed in the workspace and
-    /// advances the watermark over the contiguous published prefix.
+    /// Records that one stripe's samples have landed in the workspace and advances the watermark over the contiguous published prefix.
     #[cfg(test)]
     pub(crate) fn publish(&self, stripe: usize) {
         let Some(layout) = self.layout.get() else {
@@ -628,13 +557,6 @@ impl<T: ReconSample> FrameProgress<T> {
     }
 
     /// The number of luma rows from the frame top whose samples are final.
-    ///
-    /// The watermark also carries the terminal values a finished or failed
-    /// filter phase publishes. A failed phase publishes
-    /// [`WatermarkCell::FAILED`], which admits every waiter but names no
-    /// readable row, so it reports zero rather than clamping to the frame
-    /// height: the rows a failed phase never wrote must fail closed, and the
-    /// waiters it released are admitted by the slot settling as failed.
     pub(crate) fn published_luma_rows(&self) -> usize {
         let published = self.published_luma_rows.current();
         if published == WatermarkCell::FAILED {
@@ -643,9 +565,7 @@ impl<T: ReconSample> FrameProgress<T> {
         published.min(self.luma_height)
     }
 
-    /// Lends the whole workspace to a pass of a frame that publishes no row
-    /// before its freeze. The layout lock it holds lets no stripe lease
-    /// start, and no lease, frontier or published row is live.
+    /// Lends the whole workspace to a pass of a frame that publishes no row before its freeze.
     pub(crate) fn with_unpublished_workspace<R>(
         &self,
         f: impl FnOnce(&mut CurrentFrameWorkspace<T>) -> R,
@@ -671,18 +591,9 @@ impl<T: ReconSample> FrameProgress<T> {
 
     /// Freezes the filtered workspace into the paired slot.
     ///
-    /// Each plane's sample buffer moves into the frozen frame with its
-    /// allocation unchanged, so a reader that loaded the watermark before the
-    /// freeze keeps reading the same immutable rows, now owned by the slot.
-    /// The slot settles before [`FROZEN`] is published, so a reader that sees
-    /// [`FROZEN`] finds the frame in the slot. A failed freeze leaves the
-    /// workspace and its buffers in place.
-    ///
     /// # Errors
     ///
-    /// Returns the freeze's own diagnostic, or an internal diagnostic when the
-    /// writer belongs to another frame, a stripe or the frontier is still live,
-    /// or the workspace has already been taken.
+    /// Returns the freeze's own diagnostic, or an internal diagnostic when the writer belongs to another frame, a stripe or the frontier is still live, or the workspace has already been taken.
     pub(crate) fn freeze_workspace(&self, writer: FrameSlotWriter<T>) -> Result<()> {
         if !core::ptr::eq(Arc::as_ptr(&writer.progress), self) {
             return Err(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into());
@@ -710,8 +621,7 @@ impl<T: ReconSample> FrameProgress<T> {
         Ok(())
     }
 
-    /// Freezes the workspace of a progress no slot shares, which no reader or
-    /// stripe can hold since the caller has it exclusively.
+    /// Freezes the workspace of a progress no slot shares, which no reader or stripe can hold since the caller has it exclusively.
     ///
     /// # Errors
     ///
@@ -726,9 +636,7 @@ impl<T: ReconSample> FrameProgress<T> {
     }
 }
 
-/// Aborts the process when the freeze window unwinds: readers may hold rows of
-/// the buffers it moves, so dropping them on the way out would free memory
-/// still in use.
+/// Aborts the process when the freeze window unwinds: readers may hold rows of the buffers it moves, so dropping them on the way out would free memory still in use.
 struct AbortOnUnwind;
 
 impl Drop for AbortOnUnwind {
@@ -740,8 +648,7 @@ impl Drop for AbortOnUnwind {
 }
 
 impl<T: ReconSample> FrameProgress<T> {
-    /// Claims the frame's one frontier handle, which seals, deblocks and copies
-    /// the rows no stripe has been handed yet.
+    /// Claims the frame's one frontier handle, which seals, deblocks and copies the rows no stripe has been handed yet.
     pub(crate) fn frontier_rows(self: &Arc<Self>) -> Option<FrontierRows<T>> {
         self.frontier
             .compare_exchange(UNCLAIMED, 0, Ordering::AcqRel, Ordering::Acquire)
@@ -760,20 +667,13 @@ impl<T: ReconSample> FrameProgress<T> {
     }
 }
 
-/// The § 7.17 frontier's exclusive handle on the frame rows at or past the
-/// last stripe it handed to a filter job.
-///
-/// Rows below `released_luma_rows` belong to stripe jobs and readers; rows at
-/// or past `final_luma_rows` are still sealed and deblocked in place; the rows
-/// between are final and are only copied into stripe windows. The plane rows
-/// from `commit_start` are lent to the commit spine, which reconstructs them.
+/// The § 7.17 frontier's exclusive handle on the frame rows at or past the last stripe it handed to a filter job.
 pub(crate) struct FrontierRows<T: ReconSample> {
     progress: Arc<FrameProgress<T>>,
     final_luma_rows: usize,
     released_luma_rows: usize,
     commit_start: [usize; 3],
-    /// The first luma sample address of the live commit band, which keeps
-    /// the frontier claimed when this handle drops, so the frame cannot freeze.
+    /// The first luma sample address of the live commit band, which keeps the frontier claimed when this handle drops, so the frame cannot freeze.
     commit_lease: Option<usize>,
 }
 
@@ -789,12 +689,10 @@ impl<T: ReconSample> FrontierRows<T> {
     pub(crate) fn info(&self) -> DecodedFrameInfo {
         self.progress.info
     }
-
     pub(crate) fn plane_size(&self, plane: PlaneId) -> Option<(usize, usize)> {
         let storage = self.progress.planes[plane.index()]?;
         Some((storage.size.width(), storage.height))
     }
-
     pub(crate) const fn final_luma_rows(&self) -> usize {
         self.final_luma_rows
     }
@@ -867,7 +765,6 @@ impl<T: ReconSample> FrontierRows<T> {
         }
         Ok(())
     }
-
     pub(crate) fn publish_final_rows(&mut self, rows: usize) -> bool {
         let rows = rows.min(self.progress.luma_height);
         if rows < self.final_luma_rows
@@ -923,13 +820,10 @@ impl<T: ReconSample> FrontierRows<T> {
         true
     }
 
-    /// Lends the commit spine the full-width rows of the superblock row from
-    /// luma row `top`, `rows` tall, and the plane row above it, as a band
-    /// that keeps `scratch`.
+    /// Lends the commit spine the full-width rows of the superblock row from luma row `top`, `rows` tall, and the plane row above it, as a band that keeps `scratch`.
     ///
     /// # Errors
-    /// Returns an internal diagnostic while another band lives, or when the
-    /// rows reach a final row.
+    /// Returns an internal diagnostic while another band lives, or when the rows reach a final row.
     pub(crate) fn lend_commit_rows(
         &mut self,
         top: usize,
@@ -981,8 +875,7 @@ impl<T: ReconSample> FrontierRows<T> {
         Ok(band)
     }
 
-    /// The most luma rows [`Self::publish_final_rows`] accepts while the
-    /// commit band holds the rows from `commit_start`.
+    /// The most luma rows [`Self::publish_final_rows`] accepts while the commit band holds the rows from `commit_start`.
     pub(crate) fn unlent_luma_rows(&self) -> usize {
         [PlaneId::Y, PlaneId::U, PlaneId::V]
             .into_iter()
@@ -991,8 +884,7 @@ impl<T: ReconSample> FrontierRows<T> {
             .unwrap_or(usize::MAX)
     }
 
-    /// Takes back the commit band, so every row is this frontier's again,
-    /// and hands back its scratch.
+    /// Takes back the commit band, so every row is this frontier's again, and hands back its scratch.
     ///
     /// # Errors
     /// Returns an internal diagnostic when `band` is not the live band.
@@ -1046,11 +938,6 @@ impl<T: ReconSample> core::fmt::Debug for PublishedFrame<'_, T> {
 
 impl<'a, T: ReconSample> PublishedFrame<'a, T> {
     /// Borrows the published prefix of a still-filtering slot's samples.
-    ///
-    /// Returns `None` before the first stripe lands, after a failed phase
-    /// (whose rows must fail closed) and after the freeze, whose frame the
-    /// caller then reads from the settled slot. A frame written whole
-    /// publishes no row before its freeze, so its plane table is never read.
     pub(crate) fn of_slot(slot: &'a RefFrameSlot<T>) -> Option<Self> {
         Self::of_progress(slot.progress()?)
     }
@@ -1094,10 +981,6 @@ impl<'a, T: ReconSample> PublishedFrame<'a, T> {
     }
 
     /// The number of final chroma rows.
-    ///
-    /// A chroma row is final once every in-frame luma row it subsamples is, so
-    /// interior prefixes truncate while a complete odd-height frame includes
-    /// its terminal chroma row.
     pub(crate) const fn chroma_rows(self) -> usize {
         self.chroma_rows
     }

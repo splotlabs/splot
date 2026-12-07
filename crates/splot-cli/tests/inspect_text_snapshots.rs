@@ -8,8 +8,6 @@
 use std::path::Path;
 use std::process::Command;
 
-/// Runs `splot inspect [mode] <fixture>` against a committed fixture and returns
-/// its stdout, asserting a clean exit.
 fn inspect_text(fixture: &str, mode: &[&str]) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures")
@@ -30,7 +28,6 @@ fn inspect_text(fixture: &str, mode: &[&str]) -> String {
     String::from_utf8(out.stdout).expect("inspect stdout is valid UTF-8")
 }
 
-/// Defines one named golden text snapshot over a committed fixture in a given mode.
 macro_rules! inspect_text_snapshot {
     ($test:ident, $name:literal, $fixture:literal, $mode:expr) => {
         #[test]

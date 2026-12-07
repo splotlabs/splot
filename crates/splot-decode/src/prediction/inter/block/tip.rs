@@ -254,9 +254,7 @@ fn tip_references_unscaled(
     frame_type: Option<FrameType>,
     frame_size: Option<splot_core::headers::frame::FrameSize>,
     ref_frame_idx: &[u32],
-    ref_order_hint: &[u32],
-    ref_frame_width: &[u32],
-    ref_frame_height: &[u32],
+    ref_state: &splot_core::headers::frame::ReferenceHeaderState,
     references: [i8; 2],
 ) -> bool {
     if frame_type == Some(FrameType::Switch) {
@@ -266,26 +264,23 @@ fn tip_references_unscaled(
         return false;
     };
     let no_scale = 1_u32 << 14;
+    let scale = |dimension: u32, current: u32| {
+        current != 0
+            && dimension
+                .checked_mul(no_scale)
+                .and_then(|scaled| scaled.checked_add(current / 2))
+                .is_some_and(|scaled| scaled / current == no_scale)
+    };
     references.into_iter().all(|ref_frame| {
         usize::try_from(ref_frame)
             .ok()
             .and_then(|index| ref_frame_idx.get(index))
             .and_then(|&slot| usize::try_from(slot).ok())
-            .is_some_and(|slot| {
-                let scale = |reference: &[u32], current: u32| {
-                    current != 0
-                        && reference.get(slot).is_some_and(|&dimension| {
-                            dimension
-                                .checked_mul(no_scale)
-                                .and_then(|scaled| scaled.checked_add(current / 2))
-                                .is_some_and(|scaled| scaled / current == no_scale)
-                        })
-                };
-                ref_order_hint
-                    .get(slot)
-                    .is_some_and(|&order_hint| order_hint != RESTRICTED_ORDER_HINT)
-                    && scale(ref_frame_width, frame_size.width)
-                    && scale(ref_frame_height, frame_size.height)
+            .and_then(|slot| ref_state.slot_facts_or_default(slot))
+            .is_some_and(|facts| {
+                facts.order_hint != RESTRICTED_ORDER_HINT
+                    && scale(facts.width, frame_size.width)
+                    && scale(facts.height, frame_size.height)
             })
     })
 }
@@ -529,9 +524,7 @@ impl TipFramePlan {
             core.frame_type,
             core.frame_size,
             ref_frame_idx,
-            &reference.ref_order_hint,
-            &reference.ref_frame_width,
-            &reference.ref_frame_height,
+            &reference.header_state,
             [references.past_ref, references.future_ref],
         );
         let use_refinemv = tools.is_some_and(|tools| {
@@ -562,7 +555,12 @@ impl TipFramePlan {
         let future = two_references
             .then(|| super::super::block_reference_slot(ref_frame_idx, references.future_ref))
             .transpose()?;
-        let order_hint = |slot: u32| reference.ref_order_hint.get(slot as usize).copied();
+        let order_hint = |slot: u32| {
+            reference
+                .header_state
+                .slot_facts_or_default(slot as usize)
+                .map(|f| f.order_hint)
+        };
         let scalings = |slot: u32| {
             let reference = reference.frame_info(slot).unwrap_or(info);
             PlaneScaling::of_reference_planes(reference, info.coded_luma_size())
@@ -1005,8 +1003,7 @@ impl<T: ReconSample> TipOutputStages<T> {
         };
         let hints = super::super::find_mv_stack::reference_order_hints(
             ref_frame_idx,
-            &reference.ref_valid,
-            &reference.ref_order_hint,
+            &reference.header_state,
         );
         let tip_pair =
             super::super::find_mv_stack::tip_reference_pair_from_hints(current_order_hint, &hints);
@@ -1024,8 +1021,7 @@ impl<T: ReconSample> TipOutputStages<T> {
                         current_order_hint,
                         config,
                         ref_frame_idx,
-                        &reference.ref_valid,
-                        &reference.ref_order_hint,
+                        &reference.header_state,
                         &metadata,
                         &layouts,
                         Some(pair),
@@ -1042,8 +1038,7 @@ impl<T: ReconSample> TipOutputStages<T> {
                 current_order_hint,
                 config,
                 ref_frame_idx,
-                &reference.ref_valid,
-                &reference.ref_order_hint,
+                &reference.header_state,
                 &ref_motion_fields,
             )?;
             prepare_motion_field(backend, &mut temporal, core, sb_h4, tip_pair)?;
@@ -1404,11 +1399,9 @@ pub(crate) fn deblock_output<T: ReconSample>(
         let quant = core
             .quantization_params
             .ok_or(DecodeHeaderStateError::IncompleteTipOutput)?;
-        let tq = sequence
-            .transform_quant_entropy
-            .as_ref()
-            .ok_or(DecodeHeaderStateError::MissingSequenceTransformQuantEntropy)?;
-        let seq_quant = CoreSeqQuantView::from_sequence_configs(&sequence.general, tq);
+        if sequence.transform_quant_entropy.is_none() {
+            return Err(DecodeHeaderStateError::MissingSequenceTransformQuantEntropy.into());
+        }
         let interpolation_filter = output_interpolation_filter(inter)?;
         let enable_tip_refinemv = sequence
             .inter
@@ -1419,7 +1412,7 @@ pub(crate) fn deblock_output<T: ReconSample>(
             workspace,
             output_prediction_unit_size(enable_tip_refinemv, interpolation_filter),
             quant,
-            seq_quant.base_uv_ac_delta_q,
+            sequence.base_uv_ac_delta_q(),
             core.tile_info
                 .as_ref()
                 .map(|tile| (tile.mi_col_starts.as_ref(), tile.mi_row_starts.as_ref())),
@@ -1699,16 +1692,23 @@ mod tests {
 
     #[test]
     fn tip_refinemv_reference_gate_maps_slots_and_rejects_ineligible_state() {
+        let make_state = |order_hints: &[u32], widths: &[u32], heights: &[u32]| {
+            let mut state =
+                splot_core::headers::frame::ReferenceHeaderState::empty(order_hints.len());
+            for i in 0..order_hints.len() {
+                let mut facts = splot_core::headers::frame::RefSlotFacts::minimal(
+                    widths[i],
+                    heights[i],
+                    order_hints[i],
+                );
+                facts.order_hint = order_hints[i];
+                state.slots[i] = splot_core::headers::frame::RefSlotState::Valid(facts);
+            }
+            state
+        };
         let allowed = |frame_type, frame_size, order_hints: &[u32], widths: &[u32]| {
-            tip_references_unscaled(
-                frame_type,
-                frame_size,
-                &[2, 0],
-                order_hints,
-                widths,
-                &[352, 1, 352],
-                [0, 1],
-            )
+            let state = make_state(order_hints, widths, &[352, 1, 352]);
+            tip_references_unscaled(frame_type, frame_size, &[2, 0], &state, [0, 1])
         };
         let size = Some(FrameSize::new(352, 352));
 
@@ -1743,26 +1743,30 @@ mod tests {
             &[0, 0, 0],
             &[351, 1, 352]
         ));
+        let state = make_state(&[0, 0, 0], &[352, 1, 352], &[352, 1, 352]);
         assert!(!tip_references_unscaled(
             Some(FrameType::Inter),
             size,
             &[2],
-            &[0, 0, 0],
-            &[352, 1, 352],
-            &[352, 1, 352],
+            &state,
             [0, 1],
         ));
     }
 
     #[test]
     fn tip_refinemv_scale_gate_uses_spec_rounding() {
+        let mut state = splot_core::headers::frame::ReferenceHeaderState::empty(2);
+        state.slots[0] = splot_core::headers::frame::RefSlotState::Valid(
+            splot_core::headers::frame::RefSlotFacts::minimal(65_535, 65_535, 0),
+        );
+        state.slots[1] = splot_core::headers::frame::RefSlotState::Valid(
+            splot_core::headers::frame::RefSlotFacts::minimal(65_536, 65_536, 0),
+        );
         assert!(tip_references_unscaled(
             Some(FrameType::Inter),
             Some(FrameSize::new(65_536, 65_536)),
             &[0, 1],
-            &[0, 0],
-            &[65_535, 65_536],
-            &[65_535, 65_536],
+            &state,
             [0, 1],
         ));
     }

@@ -10,10 +10,14 @@ use splot_core::annexb::ObuEnvelope;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::layer_config_record::{LayerConfigurationRecord, LcrGlobalInfo};
-use splot_core::headers::metadata::{MetadataType, MetadataUnit};
 use splot_core::headers::operating_point_set::OperatingPointSet;
 use splot_core::headers::sequence::{ProfileIdc, SequenceHeader, SequenceHeaderId, Tier};
 use splot_core::hls::{MfhId, MultistreamDecoderOperation, parse_msdo};
+use splot_core::hls_state::ancillary::{MetadataAction, MetadataPersistence, MetadataScopeStore};
+use splot_core::hls_state::msdo::{
+    ActiveMsdo, MsdoLcrViolation, MsdoViolation, check_msdo_global_lcr_agreement as check_msdo_lcr,
+    validate_msdo_fields,
+};
 use splot_core::obu::finish_obu_payload;
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType};
@@ -21,12 +25,11 @@ use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuT
 use super::atlas::{GlobalRecord, LayerAtlases, scope_mut};
 use super::frame_lifecycle::{FilmGrainSlots, parse_sequence};
 use super::output_effects::{
-    MetadataAction, MetadataPersistence, OutputEffectState, parse_metadata_obu, parse_ops_obu,
-    parse_validated_lcr,
+    OutputEffectState, parse_metadata_obu, parse_ops_obu, parse_validated_lcr,
 };
 use super::output_schedule::OutputScheduler;
 use super::stream_schedule::{key_frame_activation, mfh_sequence_association};
-use super::unsupported_feature_at;
+use super::{unsupported_at, unsupported_feature_at};
 use crate::bitstream::ops_plan::validate_ops_semantics;
 use crate::bitstream::stream_plan::DecodeSourceIssue;
 use crate::error::{DecodeError, Result};
@@ -50,7 +53,6 @@ impl InBandLongTermPrelude {
             self.frames.clear();
         }
     }
-
     pub(super) fn validate_required(
         &self,
         core: &FrameHeaderCore,
@@ -61,7 +63,6 @@ impl InBandLongTermPrelude {
             reference.retains_hidden_long_term_reference(id, frame_index)
         })
     }
-
     pub(super) fn validate_required_with(
         &self,
         required_ids: &[u32],
@@ -122,7 +123,6 @@ impl InBandLongTermPrelude {
         }
         Ok(())
     }
-
     pub(super) fn note_frame(&mut self, core: &FrameHeaderCore, frame_index: usize) {
         if !matches!(core.obu_type, ObuType::ClosedLoopKey | ObuType::OpenLoopKey) {
             return;
@@ -140,122 +140,6 @@ impl InBandLongTermPrelude {
     }
 }
 
-#[derive(Clone)]
-struct GlobalMetadataItem {
-    persistence: MetadataPersistence,
-    layer_idc: u8,
-    source_mlayer: EmbeddedLayerId,
-    xlayer_map: Option<u32>,
-    mlayer_maps: Vec<u8>,
-    unit: MetadataUnit,
-    tu_index: u64,
-}
-
-impl GlobalMetadataItem {
-    fn same_scope(&self, other: &Self) -> bool {
-        self.layer_idc == other.layer_idc
-            && self.source_mlayer == other.source_mlayer
-            && self.xlayer_map == other.xlayer_map
-            && self.mlayer_maps == other.mlayer_maps
-    }
-
-    fn to_action(&self, persistence_idc: u8) -> MetadataAction {
-        MetadataAction::Store {
-            layer_idc: self.layer_idc,
-            persistence_idc,
-            source_mlayer: self.source_mlayer,
-            xlayer_map: self.xlayer_map,
-            mlayer_maps: self.mlayer_maps.clone(),
-            unit: self.unit.clone(),
-        }
-    }
-}
-
-#[derive(Default)]
-struct GlobalMetadataEntry {
-    item: Option<(u8, GlobalMetadataItem)>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct SubStreamCeiling {
-    profile: u8,
-    level: u8,
-    tier: u8,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct MsdoKeyFields {
-    profile_idc: u8,
-    level_idx: u8,
-    tier: u8,
-    num_streams_minus_2: u8,
-    even_allocation_flag: bool,
-    large_picture_idc: Option<u8>,
-}
-
-impl MsdoKeyFields {
-    fn from_msdo(msdo: &MultistreamDecoderOperation) -> Self {
-        Self {
-            profile_idc: msdo.multistream_profile_idc.get(),
-            level_idx: msdo.multistream_level_idx,
-            tier: msdo.multistream_tier,
-            num_streams_minus_2: msdo.num_streams_minus_2,
-            even_allocation_flag: msdo.multistream_even_allocation_flag,
-            large_picture_idc: msdo.multistream_large_picture_idc,
-        }
-    }
-}
-
-#[derive(Clone)]
-struct ActiveMsdo {
-    msdo: MultistreamDecoderOperation,
-    payload: Vec<u8>,
-    key_fields: MsdoKeyFields,
-    ceilings: [Option<SubStreamCeiling>; 32],
-    ceiling_mask: u32,
-}
-
-impl ActiveMsdo {
-    fn from_validated(msdo: MultistreamDecoderOperation, payload: &[u8]) -> Self {
-        let mut ceilings: [Option<SubStreamCeiling>; 32] = [None; 32];
-        let mut ceiling_mask = 0u32;
-        for sub in msdo.sub_streams() {
-            let entry = SubStreamCeiling {
-                profile: sub.sub_stream_max_profile,
-                level: sub.sub_stream_max_level,
-                tier: sub.sub_stream_max_tier,
-            };
-            let idx = usize::from(sub.sub_xlayer_id);
-            if let Some(slot) = ceilings.get_mut(idx) {
-                ceiling_mask |= 1u32 << idx;
-                match slot {
-                    Some(existing) => {
-                        existing.profile = existing.profile.min(entry.profile);
-                        existing.level = existing.level.min(entry.level);
-                        existing.tier = existing.tier.min(entry.tier);
-                    }
-                    None => *slot = Some(entry),
-                }
-            }
-        }
-        Self {
-            msdo,
-            payload: payload.to_vec(),
-            key_fields: MsdoKeyFields::from_msdo(&msdo),
-            ceilings,
-            ceiling_mask,
-        }
-    }
-
-    fn ceiling(&self, xlayer_id: u8) -> Option<SubStreamCeiling> {
-        self.ceilings.get(usize::from(xlayer_id)).copied().flatten()
-    }
-
-    fn contains_xlayer(&self, xlayer_id: u8) -> bool {
-        self.ceiling(xlayer_id).is_some()
-    }
-}
-
 #[derive(Default)]
 pub(super) struct GlobalHlsState {
     tu_index: u64,
@@ -264,7 +148,7 @@ pub(super) struct GlobalHlsState {
     activated_global_lcrs: [Option<Arc<LcrGlobalInfo>>; 8],
     filtered_global_lcr_parent: Option<Arc<LcrGlobalInfo>>,
     global_ops_counts: [u8; 16],
-    global_metadata: Vec<GlobalMetadataEntry>,
+    global_metadata: MetadataScopeStore,
     active_msdo: Option<ActiveMsdo>,
     cmvs_start_tu_index: Option<u64>,
     tu_saw_msdo: bool,
@@ -284,12 +168,7 @@ impl GlobalHlsState {
         self.last_celu_xlayer = None;
         self.tu_order_hint_bits = None;
         self.tu_output_order_hint = None;
-        self.global_metadata.retain(|entry| {
-            entry
-                .item
-                .as_ref()
-                .is_some_and(|(_, item)| item.persistence != MetadataPersistence::No)
-        });
+        self.global_metadata.expire_no_persistence();
     }
 
     fn record_ops(&mut self, ops: &OperatingPointSet) {
@@ -301,60 +180,8 @@ impl GlobalHlsState {
         }
     }
 
-    fn cancel_metadata(&mut self, metadata_type: MetadataType) {
-        self.global_metadata.retain(|entry| {
-            entry.item.as_ref().is_some_and(|(_, item)| {
-                item.unit.metadata_type != metadata_type
-                    || item.persistence == MetadataPersistence::Global
-            })
-        });
-    }
-
     fn record_metadata_action(&mut self, action: &MetadataAction) {
-        match action {
-            MetadataAction::Cancel(metadata_type) => self.cancel_metadata(*metadata_type),
-            MetadataAction::Store {
-                layer_idc,
-                persistence_idc,
-                source_mlayer,
-                xlayer_map,
-                mlayer_maps,
-                unit,
-            } => {
-                let candidate = GlobalMetadataItem {
-                    persistence: MetadataPersistence::from_idc(*persistence_idc),
-                    layer_idc: *layer_idc,
-                    source_mlayer: *source_mlayer,
-                    xlayer_map: *xlayer_map,
-                    mlayer_maps: mlayer_maps.clone(),
-                    unit: unit.clone(),
-                    tu_index: self.tu_index,
-                };
-                match candidate.persistence {
-                    MetadataPersistence::Global => {
-                        self.global_metadata.retain(|entry| {
-                            entry.item.as_ref().is_some_and(|(_, item)| {
-                                item.unit.metadata_type != candidate.unit.metadata_type
-                                    || item.persistence != MetadataPersistence::Global
-                            })
-                        });
-                    }
-                    MetadataPersistence::Basic | MetadataPersistence::Enhanced => {
-                        self.global_metadata.retain(|entry| {
-                            entry.item.as_ref().is_some_and(|(_, item)| {
-                                item.unit.metadata_type != candidate.unit.metadata_type
-                                    || item.persistence == MetadataPersistence::Global
-                                    || !item.same_scope(&candidate)
-                            })
-                        });
-                    }
-                    MetadataPersistence::No | MetadataPersistence::Reserved => {}
-                }
-                self.global_metadata.push(GlobalMetadataEntry {
-                    item: Some((*persistence_idc, candidate)),
-                });
-            }
-        }
+        self.global_metadata.apply_global(action, self.tu_index);
     }
 
     fn sync_effects(&self, effects: &mut OutputEffectState) {
@@ -369,16 +196,15 @@ impl GlobalHlsState {
                 effects.apply_ops_entry(GLOBAL_XLAYER_ID, ops_id as u8, ops_cnt);
             }
         }
-        for entry in &self.global_metadata {
-            if let Some((persistence_idc, item)) = &entry.item
-                && (matches!(
-                    item.persistence,
-                    MetadataPersistence::Global
-                        | MetadataPersistence::Basic
-                        | MetadataPersistence::Enhanced
-                ) || item.tu_index == self.tu_index)
+        for item in self.global_metadata.items() {
+            if matches!(
+                item.persistence,
+                MetadataPersistence::Global
+                    | MetadataPersistence::Basic
+                    | MetadataPersistence::Enhanced
+            ) || item.tu_index == self.tu_index
             {
-                effects.apply_metadata_action(GLOBAL_XLAYER_ID, item.to_action(*persistence_idc));
+                effects.apply_metadata_action(GLOBAL_XLAYER_ID, item.to_action());
             }
         }
     }
@@ -443,24 +269,6 @@ fn malformed(offset: ByteOffset, spec_section: &'static str, message: String) ->
     }
 }
 
-fn iop_of_profile(profile_idc: u8) -> Option<u8> {
-    match profile_idc {
-        0 => Some(0),
-        1 | 3 | 4 => Some(1),
-        2 => Some(2),
-        _ => None,
-    }
-}
-
-fn config_idc_allows_profile(config_idc: u8, profile_idc: u8) -> bool {
-    match config_idc {
-        0 => matches!(profile_idc, 0..=2 | 31),
-        1 => matches!(profile_idc, 0..=3 | 31),
-        2 => matches!(profile_idc, 0..=2 | 4 | 31),
-        _ => true,
-    }
-}
-
 fn parse_validated_msdo(envelope: ObuEnvelope<'_>) -> Result<MultistreamDecoderOperation> {
     let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
     let msdo = parse_msdo(&mut reader)
@@ -477,72 +285,45 @@ fn parse_validated_msdo(envelope: ObuEnvelope<'_>) -> Result<MultistreamDecoderO
             format!("MSDO payload tail invalid: {error}"),
         )
     })?;
-    if msdo.num_streams_minus_2 > 2 {
-        return Err(malformed(
-            envelope.offset,
-            "6.6",
-            format!(
-                "OBU_MSDO num_streams_minus_2 {} exceeds maximum 2",
-                msdo.num_streams_minus_2
+    let mut first = None;
+    validate_msdo_fields(&msdo, |v| {
+        if first.is_none() {
+            first = Some(v);
+        }
+    });
+    if let Some(v) = first {
+        let (spec, msg) = match v {
+            MsdoViolation::NumStreamsOutOfRange(n) => (
+                "6.6",
+                format!("OBU_MSDO num_streams_minus_2 {n} exceeds maximum 2"),
             ),
-        ));
-    }
-    if msdo.multistream_profile_idc.is_reserved() {
-        return Err(malformed(
-            envelope.offset,
-            "A.2",
-            format!(
-                "OBU_MSDO uses reserved multistream_profile_idc {}",
-                msdo.multistream_profile_idc.get()
+            MsdoViolation::ReservedProfile(p) => (
+                "A.2",
+                format!("OBU_MSDO uses reserved multistream_profile_idc {p}"),
             ),
-        ));
-    }
-    if matches!(msdo.multistream_level_idx, 22..=30) {
-        return Err(malformed(
-            envelope.offset,
-            "A.4",
-            format!(
-                "OBU_MSDO uses reserved multistream_level_idx {}",
-                msdo.multistream_level_idx
+            MsdoViolation::ReservedLevel(l) => (
+                "A.4",
+                format!("OBU_MSDO uses reserved multistream_level_idx {l}"),
             ),
-        ));
-    }
-    if !msdo.multistream_even_allocation_flag
-        && msdo
-            .multistream_large_picture_idc
-            .is_none_or(|idx| u32::from(idx) >= msdo.num_streams())
-    {
-        return Err(malformed(
-            envelope.offset,
-            "6.6",
-            "OBU_MSDO multistream_large_picture_idc exceeds declared stream count".to_owned(),
-        ));
-    }
-    for sub in msdo.sub_streams() {
-        if sub.sub_xlayer_id >= GLOBAL_XLAYER_ID.get() {
-            return Err(malformed(
-                envelope.offset,
+            MsdoViolation::LargePictureOutOfRange => (
+                "6.6",
+                "OBU_MSDO multistream_large_picture_idc exceeds declared stream count".to_owned(),
+            ),
+            MsdoViolation::SubXLayerReserved(id) => (
+                "6.6",
+                format!("OBU_MSDO sub_xlayer_id {id} must be below GLOBAL_XLAYER_ID (31)"),
+            ),
+            MsdoViolation::SubProfileInvalid {
+                profile,
+                max_profile,
+            } => (
                 "6.6",
                 format!(
-                    "OBU_MSDO sub_xlayer_id {} must be below GLOBAL_XLAYER_ID (31)",
-                    sub.sub_xlayer_id
+                    "OBU_MSDO sub_stream_max_profile {profile} is invalid for multistream_profile_idc {max_profile}"
                 ),
-            ));
-        }
-        let sub_profile = ProfileIdc::from_bits(sub.sub_stream_max_profile);
-        if sub_profile.is_reserved()
-            || sub.sub_stream_max_profile > msdo.multistream_profile_idc.get()
-        {
-            return Err(malformed(
-                envelope.offset,
-                "6.6",
-                format!(
-                    "OBU_MSDO sub_stream_max_profile {} is invalid for multistream_profile_idc {}",
-                    sub.sub_stream_max_profile,
-                    msdo.multistream_profile_idc.get()
-                ),
-            ));
-        }
+            ),
+        };
+        return Err(malformed(envelope.offset, spec, msg));
     }
     Ok(msdo)
 }
@@ -552,103 +333,52 @@ fn check_msdo_global_lcr_agreement(
     lcr: &LcrGlobalInfo,
     offset: ByteOffset,
 ) -> Result<()> {
-    if msdo.num_streams() != lcr.xlayer_map.count_ones() {
-        return Err(malformed(
-            offset,
-            "6.8.2",
-            format!(
-                "OBU_MSDO stream count {} disagrees with global LCR {} xlayer count {}",
-                msdo.num_streams(),
-                lcr.global_config_record_id,
-                lcr.xlayer_map.count_ones()
-            ),
-        ));
-    }
-    for sub in msdo.sub_streams() {
-        if (lcr.xlayer_map & (1u32 << u32::from(sub.sub_xlayer_id))) == 0 {
-            return Err(malformed(
-                offset,
-                "6.8.2",
-                format!(
-                    "OBU_MSDO sub_xlayer_id {} is absent from global LCR {} lcr_xlayer_map",
-                    sub.sub_xlayer_id, lcr.global_config_record_id
-                ),
-            ));
+    let mut first = None;
+    check_msdo_lcr(msdo, lcr, |v| {
+        if first.is_none() {
+            first = Some(v);
         }
-    }
-    if msdo.multistream_doh_constraint_flag != lcr.doh_constraint_flag {
-        return Err(malformed(
-            offset,
-            "6.8.2",
-            "OBU_MSDO multistream_doh_constraint_flag disagrees with global LCR lcr_doh_constraint_flag".to_owned(),
-        ));
-    }
-    if let Some(agg) = lcr.aggregate_info {
-        if !config_idc_allows_profile(agg.config_idc, msdo.multistream_profile_idc.get()) {
-            return Err(malformed(
-                offset,
-                "6.8.2",
-                format!(
-                    "OBU_MSDO profile {} disagrees with global LCR lcr_config_idc {}",
-                    msdo.multistream_profile_idc.get(),
-                    agg.config_idc
-                ),
-            ));
+    });
+    let Some(v) = first else {
+        return Ok(());
+    };
+    let msg = match v {
+        MsdoLcrViolation::StreamCountMismatch {
+            msdo_count,
+            lcr_count,
+        } => format!(
+            "OBU_MSDO stream count {msdo_count} disagrees with global LCR {} xlayer count {lcr_count}",
+            lcr.global_config_record_id
+        ),
+        MsdoLcrViolation::SubXLayerNotInLcr { sub_xlayer_id } => format!(
+            "OBU_MSDO sub_xlayer_id {sub_xlayer_id} is absent from global LCR {} lcr_xlayer_map",
+            lcr.global_config_record_id
+        ),
+        MsdoLcrViolation::DohFlagMismatch { .. } => {
+            "OBU_MSDO multistream_doh_constraint_flag disagrees with global LCR lcr_doh_constraint_flag"
+                .to_owned()
         }
-        if let Some(iop) = iop_of_profile(msdo.multistream_profile_idc.get())
-            && iop != agg.max_interop
-        {
-            return Err(malformed(
-                offset,
-                "6.8.2",
-                format!(
-                    "OBU_MSDO profile IOP {iop} disagrees with global LCR lcr_max_interop {}",
-                    agg.max_interop
-                ),
-            ));
+        MsdoLcrViolation::AggregateConfigProfileMismatch {
+            profile_idc,
+            config_idc,
+        } => format!(
+            "OBU_MSDO profile {profile_idc} disagrees with global LCR lcr_config_idc {config_idc}"
+        ),
+        MsdoLcrViolation::AggregateInteropMismatch { iop, max_interop } => {
+            format!("OBU_MSDO profile IOP {iop} disagrees with global LCR lcr_max_interop {max_interop}")
         }
-        if msdo.multistream_level_idx != agg.aggregate_level_idx
-            || (msdo.multistream_tier != 0) != agg.max_tier_flag
-        {
-            return Err(malformed(
-                offset,
-                "6.8.2",
-                "OBU_MSDO aggregate level or tier disagrees with global LCR".to_owned(),
-            ));
+        MsdoLcrViolation::AggregateLevelMismatch { .. }
+        | MsdoLcrViolation::AggregateTierMismatch { .. } => {
+            "OBU_MSDO aggregate level or tier disagrees with global LCR".to_owned()
         }
-    }
-    if lcr.seq_ptl_info_present {
-        for sub in msdo.sub_streams() {
-            let Some(ptl) = lcr
-                .seq_ptl_infos
-                .iter()
-                .find(|entry| entry.xlayer_id == sub.sub_xlayer_id)
-            else {
-                return Err(malformed(
-                    offset,
-                    "6.8.2",
-                    format!(
-                        "global LCR missing PTL info for MSDO sub_xlayer_id {}",
-                        sub.sub_xlayer_id
-                    ),
-                ));
-            };
-            if sub.sub_stream_max_profile != ptl.seq_profile_idc.get()
-                || sub.sub_stream_max_level != ptl.max_level_idx
-                || (sub.sub_stream_max_tier != 0) != ptl.tier_flag
-            {
-                return Err(malformed(
-                    offset,
-                    "6.8.2",
-                    format!(
-                        "OBU_MSDO sub-stream PTL for xlayer {} disagrees with global LCR",
-                        sub.sub_xlayer_id
-                    ),
-                ));
-            }
+        MsdoLcrViolation::SubStreamPtlMissing { sub_xlayer_id } => {
+            format!("global LCR missing PTL info for MSDO sub_xlayer_id {sub_xlayer_id}")
         }
-    }
-    Ok(())
+        MsdoLcrViolation::SubStreamPtlMismatch { sub_xlayer_id, .. } => {
+            format!("OBU_MSDO sub-stream PTL for xlayer {sub_xlayer_id} disagrees with global LCR")
+        }
+    };
+    Err(malformed(offset, "6.8.2", msg))
 }
 
 pub(super) struct XLayerState {
@@ -704,7 +434,6 @@ impl XLayerState {
         self.in_band_long_term_prelude.begin_frame(true);
         self.output_effect_state.begin_temporal_unit();
     }
-
     pub(super) fn begin_coded_picture(&mut self) -> bool {
         let first_picture_in_tu = !self.seen_frame_in_tu;
         self.seen_frame_in_tu = true;
@@ -716,7 +445,6 @@ impl XLayerState {
             .begin_frame(first_picture_in_tu);
         first_picture_in_tu
     }
-
     pub(super) fn begin_discarded_leading_frame(&mut self) {
         self.seen_frame_in_tu = true;
     }
@@ -783,7 +511,6 @@ impl XLayerTable {
             retired: Vec::new(),
         }
     }
-
     pub(super) fn take_pending_cmvs_flushed(&mut self) -> Vec<usize> {
         core::mem::take(&mut self.pending_cmvs_flushed)
     }
@@ -795,15 +522,12 @@ impl XLayerTable {
     fn iter_mut(&mut self) -> impl Iterator<Item = &mut XLayerState> {
         self.first.iter_mut().chain(self.rest.iter_mut())
     }
-
     pub(super) fn len(&self) -> usize {
         usize::from(self.first.is_some()) + self.rest.len()
     }
-
     pub(super) fn contains(&self, xlayer: ExtendedLayerId) -> bool {
         self.get(xlayer).is_some()
     }
-
     pub(super) fn get(&self, xlayer: ExtendedLayerId) -> Option<&XLayerState> {
         if let Some(first) = &self.first
             && first.xlayer_id == xlayer
@@ -812,7 +536,6 @@ impl XLayerTable {
         }
         self.rest.iter().find(|layer| layer.xlayer_id == xlayer)
     }
-
     pub(super) fn get_mut(&mut self, xlayer: ExtendedLayerId) -> Option<&mut XLayerState> {
         if let Some(first) = &mut self.first
             && first.xlayer_id == xlayer
@@ -821,7 +544,70 @@ impl XLayerTable {
         }
         self.rest.iter_mut().find(|layer| layer.xlayer_id == xlayer)
     }
+    pub(super) fn active(
+        &self,
+        xlayer: ExtendedLayerId,
+        offset: ByteOffset,
+    ) -> Result<&XLayerState> {
+        self.get(xlayer).ok_or_else(|| {
+            unsupported_at(
+                "missing_random_access_frame",
+                offset,
+                "decode runtime requires an active extended layer",
+            )
+        })
+    }
+    pub(super) fn active_mut(
+        &mut self,
+        xlayer: ExtendedLayerId,
+        offset: ByteOffset,
+    ) -> Result<&mut XLayerState> {
+        self.get_mut(xlayer).ok_or_else(|| {
+            unsupported_at(
+                "missing_random_access_frame",
+                offset,
+                "decode runtime requires an active extended layer",
+            )
+        })
+    }
 
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn init_layer(
+        &mut self,
+        xlayer: ExtendedLayerId,
+        prefix_obus: &[ObuEnvelope<'_>],
+        sequence: SequenceHeader,
+        sequence_offset: ByteOffset,
+        sequence_location: crate::ObuLocation,
+        num_ref_frames: usize,
+        discard_leading_frames: bool,
+    ) -> Result<()> {
+        let (mut output_effect_state, mut film_grain_slots) = self.take_layer_hls(xlayer);
+        Self::apply_non_global_prefix(
+            prefix_obus,
+            xlayer,
+            &sequence,
+            &mut output_effect_state,
+            &mut film_grain_slots,
+        )?;
+        self.validate_xlayer_lcr(xlayer, &sequence, sequence_offset, true)?;
+        let reference = RuntimeReferenceBuffer::new(num_ref_frames)?;
+        let scheduler = OutputScheduler::new(num_ref_frames);
+        let mut prelude = InBandLongTermPrelude::default();
+        prelude.begin_frame(true);
+        self.insert(XLayerState::new(
+            xlayer,
+            sequence,
+            sequence_location,
+            reference,
+            scheduler,
+            output_effect_state,
+            film_grain_slots,
+            prelude,
+            discard_leading_frames,
+        ));
+        Ok(())
+    }
     pub(super) fn insert(&mut self, mut state: XLayerState) {
         let Some(first) = &mut self.first else {
             self.first = Some(state);
@@ -842,7 +628,6 @@ impl XLayerTable {
             Err(idx) => self.rest.insert(idx, state),
         }
     }
-
     pub(super) fn newly_and_total(&self, xlayer: ExtendedLayerId) -> (&[usize], usize) {
         let total = self.total_emitted_count();
         let newly = self
@@ -850,7 +635,6 @@ impl XLayerTable {
             .map_or(&[][..], |layer| layer.scheduler.newly());
         (newly, total)
     }
-
     pub(super) fn available_sequence(
         &self,
         xlayer: ExtendedLayerId,
@@ -858,7 +642,6 @@ impl XLayerTable {
         self.available_hls(xlayer)
             .map(|(sequence, location, _)| (sequence, location))
     }
-
     pub(super) fn available_mfh_sequence(
         &self,
         xlayer: ExtendedLayerId,
@@ -907,7 +690,6 @@ impl XLayerTable {
                     .map(|layer| &mut layer.output_effect_state),
             )
     }
-
     pub(super) fn take_layer_hls(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -924,16 +706,13 @@ impl XLayerTable {
         self.global.sync_effects(&mut effects);
         (effects, FilmGrainSlots::new())
     }
-
     pub(super) fn is_discarding_leading_frames(&self, xlayer: ExtendedLayerId) -> bool {
         self.get(xlayer)
             .is_some_and(|layer| layer.discard_leading_frames)
     }
-
     pub(super) fn has_active_cmvs(&self) -> bool {
         self.global.has_multistream_mode()
     }
-
     pub(super) fn global_lcr_activation_in_tu(
         &self,
         obus: &[ObuEnvelope<'_>],
@@ -998,7 +777,6 @@ impl XLayerTable {
                         continue;
                     }
                     let prefix = key_frame_activation(*env)?;
-
                     let sequence_id = prefix
                         .referenced_sequence_header_id
                         .or_else(|| staged_mfhs.get(&(xlayer, prefix.cur_mfh_id)).copied())
@@ -1030,7 +808,6 @@ impl XLayerTable {
         }
         Ok(None)
     }
-
     pub(super) fn check_global_lcr_group(&mut self) -> Result<()> {
         let Some(change_offset) = self.global_lcr_group_change.take() else {
             return Ok(());
@@ -1115,7 +892,6 @@ impl XLayerTable {
         }
         Ok(())
     }
-
     pub(super) fn observe_global_obus(
         &mut self,
         obus: &[ObuEnvelope<'_>],
@@ -1293,7 +1069,6 @@ impl XLayerTable {
         }
         flushed
     }
-
     pub(super) fn should_skip_pre_rap_frame(
         &self,
         xlayer: ExtendedLayerId,
@@ -1304,7 +1079,6 @@ impl XLayerTable {
             && !self.contains(xlayer)
             && (self.first.is_some() || tu_has_rap)
     }
-
     pub(super) fn note_celu_order(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -1326,7 +1100,6 @@ impl XLayerTable {
         self.global.last_celu_xlayer = Some(xlayer.get());
         Ok(())
     }
-
     pub(super) fn check_msdo_frame_limits(
         &self,
         xlayer: ExtendedLayerId,
@@ -1391,7 +1164,6 @@ impl XLayerTable {
         }
         Ok(())
     }
-
     pub(super) fn check_tu_doh(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -1433,7 +1205,6 @@ impl XLayerTable {
         }
         Ok(())
     }
-
     pub(super) fn layer_atlases(&self, id: ExtendedLayerId) -> Option<&LayerAtlases> {
         self.layer_atlases.get(usize::from(id.get()))?.as_ref()
     }
@@ -1469,7 +1240,6 @@ impl XLayerTable {
         }
         Ok(())
     }
-
     pub(super) fn note_pre_rap_local_lcr(
         &mut self,
         obus: &[ObuEnvelope<'_>],
@@ -1487,7 +1257,6 @@ impl XLayerTable {
             retired.output_effect_state.note_local_lcr();
         }
     }
-
     pub(super) fn observe_other_non_global_prefix(
         &mut self,
         obus: &[ObuEnvelope<'_>],
@@ -1531,7 +1300,6 @@ impl XLayerTable {
         }
         Ok(())
     }
-
     pub(super) fn apply_non_global_prefix(
         obus: &[ObuEnvelope<'_>],
         target_xlayer: ExtendedLayerId,
@@ -1550,7 +1318,6 @@ impl XLayerTable {
         }
         Ok(())
     }
-
     pub(super) fn observe_skipped(
         &mut self,
         obus: &[ObuEnvelope<'_>],
@@ -1561,7 +1328,6 @@ impl XLayerTable {
         self.observe_global_obus(obus, true, tu_has_rap, tu_has_clk, global_lcr_activation)?;
         self.observe_other_non_global_prefix(obus, GLOBAL_XLAYER_ID)
     }
-
     pub(super) fn finish_frame(
         &mut self,
         envelope: ObuEnvelope<'_>,
@@ -1615,7 +1381,6 @@ impl XLayerTable {
         }
         Ok(output)
     }
-
     pub(super) fn observe_suffix_for_xlayer(
         &mut self,
         obus: &[ObuEnvelope<'_>],
@@ -1650,7 +1415,6 @@ impl XLayerTable {
         }
         Ok(())
     }
-
     pub(super) fn validate_xlayer_lcr(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -1682,7 +1446,6 @@ impl XLayerTable {
                 ));
             }
         }
-
         if let Some(active) = &self.global.active_msdo {
             let Some(ceiling) = active.ceiling(xlayer.get()) else {
                 return Err(malformed(
@@ -1695,9 +1458,9 @@ impl XLayerTable {
                 ));
             };
             let seq_tier = u8::from(sequence.general.seq_tier == Tier::High);
-            if sequence.general.seq_profile_idc.get() > ceiling.profile
-                || sequence.general.seq_level_idx.get() > ceiling.level
-                || seq_tier > ceiling.tier
+            if sequence.general.seq_profile_idc.get() > ceiling.max_profile
+                || sequence.general.seq_level_idx.get() > ceiling.max_level
+                || seq_tier > ceiling.max_tier
             {
                 return Err(malformed(
                     offset,
@@ -1736,7 +1499,6 @@ impl XLayerTable {
                 ));
             }
         }
-
         let binding = self
             .layer_atlases(xlayer)
             .and_then(|atlas| atlas.binding(sequence.general.seq_header_id));
@@ -1807,22 +1569,18 @@ impl XLayerTable {
                 ),
             ));
         }
-
         Ok(())
     }
-
     pub(super) fn retains(&self, frame_index: usize) -> bool {
         self.iter().any(|layer| {
             layer.reference.retains(frame_index) || layer.scheduler.retains(frame_index)
         })
     }
-
     pub(super) fn forget(&mut self, frame_index: usize) {
         for layer in self.iter_mut() {
             layer.scheduler.forget(frame_index);
         }
     }
-
     pub(super) fn total_emitted_count(&self) -> usize {
         self.prior_emitted_count
             + self
@@ -1830,7 +1588,6 @@ impl XLayerTable {
                 .map(|layer| layer.scheduler.emitted_count)
                 .sum::<usize>()
     }
-
     pub(super) fn flush_layer(&mut self, layer_pos: usize) -> Vec<usize> {
         if layer_pos == 0 {
             self.first
@@ -1847,7 +1604,6 @@ mod tests {
     use super::XLayerTable;
     use splot_core::annexb::parse_annex_b_obus;
     use splot_core::types::ObuType;
-
     #[test]
     fn only_an_msdo_at_a_random_access_point_selects_mode_one() {
         let stream = include_bytes!(

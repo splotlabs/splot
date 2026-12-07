@@ -2,16 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Spot checks for the shared generated AV2 § 9 tables in `splot-tables` (the
-//! § 9.6/§ 9.7 transform kernels, the § 9.4 quantizer matrix, and shared § 9.8
-//! loop-restoration tables; feature
-//! `AV2-9-ADDITIONAL-TABLES`).
-//!
-//! These assert values from the `cargo xtask gen-tables` output against the
-//! *other* rendering of the same spec — the committed mirror's § 9 Markdown text
-//! — so the cross-check is independent of the generator's own parsing of
-//! `all_tables.h`. Each assertion cites the mirror file and line range it was
-//! read from. The matching cross-check for the in-`splot-core` § 9 tables lives
-//! in `crates/splot-core/tests/tables_spot.rs`.
 
 use splot_tables::tables;
 
@@ -60,7 +50,6 @@ fn loop_restoration_pc_wiener_tables_match_mirror() {
             83, 154, 254, 125, 125, 125, 253, 253, 77, 200, 207, 30, 30, 239, 239, 239,
         ]
     );
-
     assert_eq!(
         tables::loop_restoration::PC_WIENER_FILTERS[0][0],
         [73, 127, -20, -30, -38, -29, 10, 7, -1, -3, 1, 7, -208]

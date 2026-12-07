@@ -19,11 +19,9 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(ReferenceSlot::MAX_SLOTS, 16);
     assert_slot_construction();
     assert_capacity_construction(input.byte());
-
     let initial_capacity = capacity_from_seed(input.byte());
     let operation_count = 1 + usize::from(input.byte()) % MAX_OPERATIONS;
     let mut case = StoreCase::new(initial_capacity);
-
     for _ in 0..operation_count {
         match input.byte() % 9 {
             0 => {
@@ -177,7 +175,6 @@ impl StoreCase {
         let Some(store) = self.store.as_ref() else {
             return;
         };
-
         match store.get(slot) {
             Ok(frame) => {
                 assert!(raw_slot < self.oracle.len());
@@ -202,7 +199,6 @@ impl StoreCase {
         let Some(store) = self.store.as_mut() else {
             return;
         };
-
         let meta = payload.meta;
         match store.put(slot, payload) {
             Ok(previous) => {
@@ -233,7 +229,6 @@ impl StoreCase {
         let Some(store) = self.store.as_mut() else {
             return;
         };
-
         match store.take(slot) {
             Ok(previous) => {
                 assert!(raw_slot < self.oracle.len());
@@ -259,7 +254,6 @@ impl StoreCase {
         let Some(store) = self.store.as_ref() else {
             return;
         };
-
         let entries: Vec<(usize, PayloadMeta)> = store
             .entries()
             .map(|entry| (entry.slot().index(), *entry.frame().meta()))
@@ -270,7 +264,6 @@ impl StoreCase {
             .enumerate()
             .filter_map(|(slot, payload)| payload.map(|payload| (slot, payload)))
             .collect();
-
         assert_eq!(entries, expected);
         assert!(entries.windows(2).all(|pair| pair[0].0 < pair[1].0));
     }
@@ -279,14 +272,12 @@ impl StoreCase {
         let Some(store) = self.store.as_ref() else {
             return;
         };
-
         let expected_occupied = self.oracle.iter().filter(|slot| slot.is_some()).count();
         assert_eq!(store.capacity(), self.oracle.len());
         assert_eq!(store.occupied(), expected_occupied);
         assert_eq!(store.is_empty(), expected_occupied == 0);
         assert!(store.occupied() <= store.capacity());
         self.assert_entries();
-
         for raw_slot in 0..=ReferenceSlot::MAX_SLOTS {
             self.assert_contains(raw_slot);
             self.assert_get(raw_slot);

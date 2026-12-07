@@ -34,7 +34,6 @@ fuzz_target!(|data: &[u8]| {
         2 => PixelFormat::Yuv422,
         _ => PixelFormat::Yuv444,
     };
-
     match (bit_depth, header.flags & 0b0000_1000 != 0) {
         (BitDepth::Eight, true) => run_case::<u16>(header, bit_depth, pixel_format),
         (BitDepth::Eight, false) => run_case::<u8>(header, bit_depth, pixel_format),
@@ -49,30 +48,24 @@ fn run_case<T: ReconSample>(header: Header<'_>, bit_depth: BitDepth, pixel_forma
     let Some(frame) = model.build_frame::<T>(0) else {
         return;
     };
-
     let hash_input = DecodedFrameHashInput::new(&frame);
     assert_eq!(
         hash_input.frame().output_index(),
         OutputIndex::new(model.output_index)
     );
-
     let expected_byte_len = model.manual_visible_byte_len();
     assert_eq!(hash_input.byte_len().ok(), Some(expected_byte_len));
-
     let mut bytes = Vec::new();
     assert!(hash_input.write_to(&mut bytes).is_ok());
     assert_eq!(bytes.len(), expected_byte_len);
     assert_eq!(bytes, model.manual_visible_bytes());
-
     let mut repeated_bytes = Vec::new();
     assert!(hash_input.write_to(&mut repeated_bytes).is_ok());
     assert_eq!(repeated_bytes, bytes);
-
     let first_hash = hash_input.compute_hash();
     let second_hash = hash_input.compute_hash();
     assert_eq!(first_hash, second_hash);
     assert_hash_contract(first_hash);
-
     let Some(padded_frame) = model.build_frame::<T>(1) else {
         return;
     };
@@ -81,12 +74,10 @@ fn run_case<T: ReconSample>(header: Header<'_>, bit_depth: BitDepth, pixel_forma
         padded_hash_input.frame().output_index(),
         OutputIndex::new(model.output_index.wrapping_add(1))
     );
-
     let mut padded_bytes = Vec::new();
     assert!(padded_hash_input.write_to(&mut padded_bytes).is_ok());
     assert_eq!(padded_bytes, bytes);
     assert_eq!(padded_hash_input.compute_hash(), first_hash);
-
     if model.failing_writer {
         let mut writer = FailAfterBytes::new(model.failing_writer_budget);
         let result = hash_input.write_to(&mut writer);
@@ -116,14 +107,12 @@ fn assert_hash_contract(hash: DecodedFrameHash) {
     );
     assert_eq!(hash.as_bytes().len(), DecodedFrameHash::BYTE_LEN);
     assert_eq!(hash.as_ref(), hash.as_bytes());
-
     let hex = hash.to_hex();
     assert_eq!(hex.len(), 64);
     assert!(
         hex.bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
     );
-
     let mut display = String::new();
     assert!(write!(&mut display, "{hash}").is_ok());
     assert_eq!(display, hex);
@@ -149,14 +138,12 @@ impl FrameModel {
         let storage_pad_x = usize::from(header.storage_padding >> 4) % (MAX_STORAGE_PADDING + 1);
         let storage_pad_y = usize::from(header.storage_padding) % (MAX_STORAGE_PADDING + 1);
         let stride_padding = usize::from(header.stride_padding) % (MAX_STRIDE_PADDING + 1);
-
         let luma_storage = PlaneSize::new(
             crop_x + visible_width + storage_pad_x,
             crop_y + visible_height + storage_pad_y,
         )
         .ok()?;
         let luma_visible = PlaneRect::new(crop_x, crop_y, visible_width, visible_height).ok()?;
-
         let mut samples = SampleReader::new(header.samples, bit_depth);
         let y = PlaneModel::new(
             luma_storage,
@@ -165,7 +152,6 @@ impl FrameModel {
             &mut samples,
             header.crop_x_seed,
         )?;
-
         let (u, v) = match pixel_format.chroma_size(luma_visible.size()).ok()? {
             None => (None, None),
             Some(chroma_visible_size) => {
@@ -202,11 +188,9 @@ impl FrameModel {
                 (Some(u), Some(v))
             }
         };
-
         let failing_writer_budget = usize::from(
             header.output_index ^ header.crop_x_seed ^ header.crop_y_seed ^ header.storage_padding,
         ) % (MAX_FAILING_WRITER_BYTES + 1);
-
         Some(Self {
             bit_depth,
             pixel_format,
@@ -306,7 +290,6 @@ impl PlaneModel {
         let sample_count = self.stride.checked_mul(self.storage.height())?;
         let mut samples = Vec::new();
         samples.try_reserve_exact(sample_count).ok()?;
-
         let mut visible_index = 0usize;
         for y in 0..self.storage.height() {
             for x in 0..self.stride {
@@ -324,7 +307,6 @@ impl PlaneModel {
                 samples.push(T::try_from_u16(value).ok()?);
             }
         }
-
         Plane::from_vec(self.storage, self.stride, self.visible, samples).ok()
     }
 
@@ -437,7 +419,6 @@ fn crop_origin(pixel_format: PixelFormat, enabled: bool, seed: u8, horizontal: b
     if !enabled {
         return 0;
     }
-
     let subsampling = if pixel_format.is_monochrome() {
         0
     } else if horizontal {
@@ -445,7 +426,6 @@ fn crop_origin(pixel_format: PixelFormat, enabled: bool, seed: u8, horizontal: b
     } else {
         pixel_format.subsampling_y()
     };
-
     if subsampling == 0 {
         1 + usize::from(seed) % MAX_CROP_ORIGIN
     } else {

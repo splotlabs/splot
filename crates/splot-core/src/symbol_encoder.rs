@@ -3,10 +3,7 @@
 
 //! AV2 § 8.2 symbol encoder foundation (`ENC-BITSTREAM-WRITER`).
 //!
-//! This module provides an I/O-free writer for the generic AV2 v1.0.0 § 8.2
-//! symbol-decoder primitive (`docs/spec/av2/1.0.0/08-parsing-process.md#s-8-2`).
-//! It deliberately stops before § 8.3 syntax-element CDF selection, tile CDF
-//! lifecycle, coefficient syntax, and coded tile traversal.
+//! This module provides an I/O-free writer for the generic AV2 v1.0.0 § 8.2 symbol-decoder primitive (`docs/spec/av2/1.0.0/08-parsing-process.md#s-8-2`). It deliberately stops before § 8.3 syntax-element CDF selection, tile CDF lifecycle, coefficient syntax, and coded tile traversal.
 
 use crate::error::SymbolCdfErrorKind;
 use crate::symbol::{
@@ -20,21 +17,13 @@ use crate::write::{WriteError, WriteResult};
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 1 << 20;
 const DEFAULT_MAX_OPERATIONS: usize = 1 << 20;
 const SYMBOL_VALUE_BITS: u32 = 15;
-/// Low 15 bits of the final interval base whose inversion is the § 8.2.4
-/// trailing one bit followed by fourteen zero padding bits.
+/// Low 15 bits of the final interval base whose inversion is the § 8.2.4 trailing one bit followed by fourteen zero padding bits.
 const EXIT_Y_WINDOW: u64 = (1 << (SYMBOL_VALUE_BITS - 1)) - 1;
 const BYPASS_LITERAL_CHUNK_BITS: u32 = 8;
-/// `low` settles whole bytes once it holds this many bits and keeps at least
-/// 24, so a 16-bit range and its carry always stay inside the register.
+/// `low` settles whole bytes once it holds this many bits and keeps at least 24, so a 16-bit range and its carry always stay inside the register.
 const SETTLE_BITS: u32 = 32;
 
-/// `pp(symbol)`, the § 8.2.6 split point of `symbol` in the CDF row `cdf`
-/// (layout of [`SymbolEncoder::write_symbol_u16`]) on a 4096 scale: before
-/// range rounding, `symbol` takes `pp(symbol - 1) - pp(symbol)` of the scale,
-/// with `pp(-1) = 4096`. Rate models price symbols with it.
-///
-/// Returns `None` for a row of fewer than two symbols or more than
-/// [`PROB_INC`] covers, and for a symbol past the end of the row.
+/// `pp(symbol)`, the § 8.2.6 split point of `symbol` in the CDF row `cdf` (layout of [`SymbolEncoder::write_symbol_u16`]) on a 4096 scale: before range rounding, `symbol` takes `pp(symbol - 1) - pp(symbol)` of the scale, with `pp(-1) = 4096`.
 #[must_use]
 #[inline]
 pub fn symbol_split_q12(cdf: &[u16], symbol: usize) -> Option<u32> {
@@ -88,17 +77,10 @@ fn adapt_cdf_u16_arity<const N: usize>(cdf: &mut [u16], symbol: Symbol) -> Write
     Ok(())
 }
 
-/// Adapts `cdf` after `symbol` exactly as [`SymbolEncoder::write_symbol_u16`]
-/// does with CDF updates enabled, without coding it; rate models price a
-/// symbol with the row, then adapt it. Like
-/// [`CdfValidationMode::Trusted`],
-/// it checks only the length and adaptation-rate index, so it is for rows the
-/// caller owns.
+/// Adapts `cdf` after `symbol` exactly as [`SymbolEncoder::write_symbol_u16`] does with CDF updates enabled, without coding it; rate models price a symbol with the row, then adapt it.
 ///
 /// # Errors
-/// Returns [`WriteError::InvalidSymbolCdf`] for a row of unsupported length
-/// or adaptation-rate index and [`WriteError::SymbolOutOfRange`] for a symbol
-/// outside it.
+/// Returns [`WriteError::InvalidSymbolCdf`] for a row of unsupported length or adaptation-rate index and [`WriteError::SymbolOutOfRange`] for a symbol outside it.
 #[inline]
 pub fn adapt_cdf_u16(cdf: &mut [u16], symbol: Symbol) -> WriteResult<()> {
     match cdf.len() {
@@ -224,12 +206,6 @@ impl SymbolEncoderOutput {
 }
 
 /// I/O-free AV2 § 8.2 symbol encoder.
-///
-/// The decoder keeps `SymbolValue = X - low`, where `X` is the inverted
-/// payload read so far and `low` is the base of the coded interval. Each
-/// write runs the matching decoder step backwards on `low` and `SymbolRange`,
-/// and the high bytes of `low` settle into the output as soon as no carry
-/// can reach past them, so each write costs O(1) amortized time.
 #[derive(Debug, Clone)]
 pub struct SymbolEncoder {
     config: SymbolEncoderConfig,
@@ -289,10 +265,7 @@ impl SymbolEncoder {
     /// Writes a pseudo-raw bit with equal probability, inverse to AV2 § 8.2.3.
     ///
     /// # Errors
-    /// Returns [`WriteError::SymbolOutputTooLarge`] if accepting the operation
-    /// would exceed the configured output byte limit, or
-    /// [`WriteError::SymbolOperationLimit`] if it would exceed the configured
-    /// primitive operation count.
+    /// Returns [`WriteError::SymbolOutputTooLarge`] if accepting the operation would exceed the configured output byte limit, or [`WriteError::SymbolOperationLimit`] if it would exceed the configured primitive operation count.
     pub fn write_bool(&mut self, value: bool) -> WriteResult<()> {
         self.reserve(1, 1)?;
         self.write_bypass(u32::from(value), 1);
@@ -302,10 +275,7 @@ impl SymbolEncoder {
     /// Writes AV2 § 8.2.5 `read_literal(n)` bits, MSB-first.
     ///
     /// # Errors
-    /// Returns [`WriteError::BitWidthTooLarge`] when `n > 32`,
-    /// [`WriteError::ValueTooWide`] when `value` does not fit in `n` bits,
-    /// [`WriteError::SymbolOutputTooLarge`] if the output limit would be exceeded,
-    /// or [`WriteError::SymbolOperationLimit`] if the operation limit would be exceeded.
+    /// Returns [`WriteError::BitWidthTooLarge`] when `n > 32`, [`WriteError::ValueTooWide`] when `value` does not fit in `n` bits, [`WriteError::SymbolOutputTooLarge`] if the output limit would be exceeded, or [`WriteError::SymbolOperationLimit`] if the operation limit would be exceeded.
     pub fn write_literal(&mut self, value: u32, n: u32) -> WriteResult<()> {
         if n > MAX_LITERAL_BITS {
             return Err(WriteError::BitWidthTooLarge {
@@ -319,7 +289,6 @@ impl SymbolEncoder {
                 width_bits: n,
             });
         }
-
         let chunk_count = n.div_ceil(BYPASS_LITERAL_CHUNK_BITS) as usize;
         self.reserve(u64::from(n), chunk_count)?;
         let mut remaining = n;
@@ -336,15 +305,8 @@ impl SymbolEncoder {
 
     /// Writes a truncated unary bypass value for [`crate::symbol::SymbolDecoder::read_unary`].
     ///
-    /// Values smaller than `max_bits` are written as `value` zero bits followed
-    /// by one terminating bit. A value equal to `max_bits` writes exactly
-    /// `max_bits` zero bits and no terminator.
-    ///
     /// # Errors
-    /// Returns [`WriteError::BitWidthTooLarge`] when `max_bits > 32`,
-    /// [`WriteError::ValueTooWide`] when `value > max_bits`,
-    /// [`WriteError::SymbolOutputTooLarge`] if the output limit would be exceeded,
-    /// or [`WriteError::SymbolOperationLimit`] if the operation limit would be exceeded.
+    /// Returns [`WriteError::BitWidthTooLarge`] when `max_bits > 32`, [`WriteError::ValueTooWide`] when `value > max_bits`, [`WriteError::SymbolOutputTooLarge`] if the output limit would be exceeded, or [`WriteError::SymbolOperationLimit`] if the operation limit would be exceeded.
     pub fn write_unary(&mut self, value: u32, max_bits: u32) -> WriteResult<()> {
         if max_bits > MAX_LITERAL_BITS {
             return Err(WriteError::BitWidthTooLarge {
@@ -358,13 +320,11 @@ impl SymbolEncoder {
                 width_bits: max_bits,
             });
         }
-
         let bits = if value < max_bits {
             value.saturating_add(1)
         } else {
             max_bits
         };
-
         let chunk_count = bits.div_ceil(BYPASS_LITERAL_CHUNK_BITS) as usize;
         self.reserve(u64::from(bits), chunk_count)?;
         let has_terminator = value < max_bits;
@@ -382,28 +342,15 @@ impl SymbolEncoder {
     /// Writes one AV2 § 8.2.6 symbol from a caller-supplied CDF row.
     ///
     /// # Errors
-    /// Returns [`WriteError::InvalidSymbolCdf`] for malformed CDF rows,
-    /// [`WriteError::SymbolOutOfRange`] for symbols outside the row arity,
-    /// [`WriteError::SymbolArithmeticRange`] for an impossible arithmetic state,
-    /// [`WriteError::SymbolOutputTooLarge`] if the output limit would be exceeded,
-    /// or [`WriteError::SymbolOperationLimit`] if the operation limit would be exceeded.
+    /// Returns [`WriteError::InvalidSymbolCdf`] for malformed CDF rows, [`WriteError::SymbolOutOfRange`] for symbols outside the row arity, [`WriteError::SymbolArithmeticRange`] for an impossible arithmetic state, [`WriteError::SymbolOutputTooLarge`] if the output limit would be exceeded, or [`WriteError::SymbolOperationLimit`] if the operation limit would be exceeded.
     pub fn write_symbol(&mut self, cdf: &mut [i32], symbol: Symbol) -> WriteResult<()> {
         self.write_symbol_validated(cdf, symbol)
     }
 
     /// Writes one AV2 § 8.2.6 symbol from a compact `u16` CDF row.
     ///
-    /// In [`CdfValidationMode::Validated`] (the default), validates the full
-    /// row shape just like [`Self::write_symbol`]. In
-    /// [`CdfValidationMode::Trusted`], delegates to [`Self::write_trusted_u16`]
-    /// and skips per-entry probability, monotonicity, and count checks.
-    ///
     /// # Errors
-    /// In [`CdfValidationMode::Validated`], returns the same errors as
-    /// [`Self::write_symbol`]. In [`CdfValidationMode::Trusted`], returns the
-    /// errors documented on [`Self::write_trusted_u16`] (row length, symbol
-    /// range, adaptation-rate index when updates are enabled, zero interval
-    /// width, and output/operation limits).
+    /// In [`CdfValidationMode::Validated`], returns the same errors as [`Self::write_symbol`]. In [`CdfValidationMode::Trusted`], returns the errors documented on [`Self::write_trusted_u16`] (row length, symbol range, adaptation-rate index when updates are enabled, zero interval width, and output/operation limits).
     pub fn write_symbol_u16(&mut self, cdf: &mut [u16], symbol: Symbol) -> WriteResult<()> {
         if self.config.cdf_validation == CdfValidationMode::Trusted {
             return self.write_trusted_u16(cdf, symbol);
@@ -411,16 +358,10 @@ impl SymbolEncoder {
         self.write_symbol_validated(cdf, symbol)
     }
 
-    /// Writes one AV2 § 8.2.6 symbol from a caller-owned `u16` CDF row without
-    /// full-row probability, monotonicity, or count validation, regardless of
-    /// [`SymbolEncoderConfig::cdf_validation_mode`].
+    /// Writes one AV2 § 8.2.6 symbol from a caller-owned `u16` CDF row without full-row probability, monotonicity, or count validation, regardless of [`SymbolEncoderConfig::cdf_validation_mode`].
     ///
     /// # Errors
-    /// Returns [`WriteError::InvalidSymbolCdf`] for an unsupported row length or
-    /// adaptation-rate index (when updates are enabled),
-    /// [`WriteError::SymbolOutOfRange`] for a symbol outside the row arity,
-    /// [`WriteError::SymbolArithmeticRange`] for a zero interval width, or
-    /// limit errors when configured bounds are exceeded.
+    /// Returns [`WriteError::InvalidSymbolCdf`] for an unsupported row length or adaptation-rate index (when updates are enabled), [`WriteError::SymbolOutOfRange`] for a symbol outside the row arity, [`WriteError::SymbolArithmeticRange`] for a zero interval width, or limit errors when configured bounds are exceeded.
     #[inline]
     pub fn write_trusted_u16(&mut self, cdf: &mut [u16], symbol: Symbol) -> WriteResult<()> {
         let len = cdf.len();
@@ -496,15 +437,10 @@ impl SymbolEncoder {
 
     /// Finalizes the symbol payload and returns owned tile-payload bytes.
     ///
-    /// The payload is the shortest one § 8.2.4 `exit_symbol()` accepts: the
-    /// coded bits, the trailing one bit, and zero bits up to the byte boundary.
-    /// The final base is the smallest one in `[low, low + range)` that ends in
-    /// the exit window; `range >= 2^15` makes it exist. One bits pad the base
-    /// to whole bytes, and they invert to zero padding.
+    /// The payload is the shortest one § 8.2.4 `exit_symbol()` accepts: the coded bits, the trailing one bit, and zero bits up to the byte boundary. The final base is the smallest one in `[low, low + range)` that ends in the exit window; `range >= 2^15` makes it exist. One bits pad the base to whole bytes, and they invert to zero padding.
     ///
     /// # Errors
-    /// Returns [`WriteError::SymbolOutputTooLarge`] if the finalized payload
-    /// cannot fit in the configured output limit.
+    /// Returns [`WriteError::SymbolOutputTooLarge`] if the finalized payload cannot fit in the configured output limit.
     pub fn finish(mut self) -> WriteResult<SymbolEncoderOutput> {
         let len = self.payload_len(self.coded_bits)?;
         if len > self.config.max_output_bytes {
@@ -513,7 +449,6 @@ impl SymbolEncoder {
                 limit: self.config.max_output_bytes,
             });
         }
-
         self.low += EXIT_Y_WINDOW.wrapping_sub(self.low) & ((1 << SYMBOL_VALUE_BITS) - 1);
         let pad = (8 - self.low_bits % 8) % 8;
         self.low = (self.low << pad) | ((1 << pad) - 1);
@@ -527,7 +462,6 @@ impl SymbolEncoder {
         while self.low_bits > 0 {
             self.settle_byte();
         }
-
         let mut bytes = self.settled;
         bytes.truncate(len);
         for byte in &mut bytes {
@@ -540,9 +474,7 @@ impl SymbolEncoder {
         })
     }
 
-    /// Writes `bits <= 8` bypass bits, MSB-first. The decoder takes the upper
-    /// half of the range for a zero bit (§ 8.2.3), so every zero bit adds the
-    /// range at its scale to the base.
+    /// Writes `bits <= 8` bypass bits, MSB-first.
     fn write_bypass(&mut self, value: u32, bits: u32) {
         debug_assert!(bits <= BYPASS_LITERAL_CHUNK_BITS);
         let zeros = !value & ((1 << bits) - 1);
@@ -558,9 +490,7 @@ impl SymbolEncoder {
         }
     }
 
-    /// Moves the top byte of `low` into `settled`, carrying into the bytes
-    /// already settled. The interval never leaves `[0, 2^(15 + K))`, so the
-    /// carry always stops inside `settled`.
+    /// Moves the top byte of `low` into `settled`, carrying into the bytes already settled. The interval never leaves `[0, 2^(15 + K))`, so the carry always stops inside `settled`.
     fn settle_byte(&mut self) {
         let shift = self.low_bits - 8;
         let byte = self.low >> shift;
@@ -578,8 +508,7 @@ impl SymbolEncoder {
         self.low_bits = shift;
     }
 
-    /// Returns the base offset `cur` and width of `target`'s interval, as the
-    /// decoder search in § 8.2.6 derives them from the current range.
+    /// Returns the base offset `cur` and width of `target`'s interval, as the decoder search in § 8.2.6 derives them from the current range.
     fn symbol_interval<T: CdfStorage>(
         &self,
         cdf: &[T],
@@ -604,9 +533,7 @@ impl SymbolEncoder {
         Ok((cur, width))
     }
 
-    /// Checks the limits for one more write and reserves its settled bytes,
-    /// so the write itself cannot fail. Settled bytes stay at least 24 bits
-    /// behind the payload end, so the payload length bounds them.
+    /// Checks the limits for one more write and reserves its settled bytes, so the write itself cannot fail.
     fn reserve(&mut self, additional_bits: u64, additional_operations: usize) -> WriteResult<()> {
         let limit = self.config.max_operations;
         let operations = self
@@ -622,7 +549,6 @@ impl SymbolEncoder {
                 limit,
             });
         }
-
         let limit = self.config.max_output_bytes;
         let coded_bits = self.coded_bits.checked_add(additional_bits).ok_or(
             WriteError::SymbolOutputTooLarge {
@@ -655,8 +581,7 @@ impl SymbolEncoder {
     }
 }
 
-/// Receives § 8.2 symbol syntax. [`SymbolEncoder`] codes it; a rate model can
-/// price it instead, so a search and the final stream share one syntax walk.
+/// Receives § 8.2 symbol syntax. [`SymbolEncoder`] codes it; a rate model can price it instead, so a search and the final stream share one syntax walk.
 pub trait SymbolSink {
     /// An `S()` symbol coded with `cdf`, which adapts when coding adapts.
     ///

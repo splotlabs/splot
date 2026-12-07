@@ -8,7 +8,6 @@ use crate::headers::{
 };
 use crate::test_support::refs_for;
 use proptest::prelude::*;
-use splot_core::headers::frame::CoreSeqView;
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use splot_recon::{BitDepth, PlaneId, dequant_coefficient, max_quantizer_index, quantizer_value};
 
@@ -222,7 +221,7 @@ fn facade_rows_back_the_rate_model() {
     })
     .unwrap();
     let core = build_key_frame_header(
-        &CoreSeqView::from_sequence(&seq).unwrap(),
+        &seq.clone(),
         90,
         0,
         &FrameFilterParams::default(),

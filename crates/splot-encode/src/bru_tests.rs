@@ -6,7 +6,8 @@ use core::num::NonZeroU32;
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{
-    FrameHeaderParseInput, FrameReferenceStateView, parse_frame_header_core,
+    FrameHeaderParseInput, FrameType, RefSlotFacts, RefSlotState, ReferenceHeaderState,
+    parse_frame_header_core,
 };
 use splot_core::headers::sequence::{SequenceHeader, parse_sequence_header};
 use splot_core::headers::tile_group::{TileGroupLayout, parse_tile_group_structure_with_bru};
@@ -277,15 +278,7 @@ fn inspect_bru_stream(units: &[Vec<u8>]) -> (bool, Vec<ParsedBruFrame>) {
     let parsed_obus = parse_annex_b_obus_partial(&annexb);
     let mut enable_bru = false;
     let mut seq_hdr: Option<SequenceHeader> = None;
-    let mut ref_valid = [false; 16];
-    let mut ref_oh = [0u32; 16];
-    let mut ref_hidden = [false; 16];
-    let mut ref_shown = [false; 16];
-    let mut ref_counter = [0u32; 16];
-    let mut ref_base_q = [0u32; 16];
-    let mut ref_width = [0u32; 16];
-    let mut ref_height = [0u32; 16];
-    let mut ref_is_inter = [false; 16];
+    let mut refs = ReferenceHeaderState::empty(16);
     let mut counter = 1u32;
     let mut frames = Vec::new();
 
@@ -295,32 +288,13 @@ fn inspect_bru_stream(units: &[Vec<u8>]) -> (bool, Vec<ParsedBruFrame>) {
                 let mut r = BitReader::new(obu.payload, ByteOffset::new(0));
                 let seq = parse_sequence_header(&mut r).unwrap();
                 enable_bru = seq.inter.as_ref().is_some_and(|i| i.enable_bru);
-                let w = seq.general.max_frame_width.get();
-                let h = seq.general.max_frame_height.get();
-                ref_valid = [false; 16];
-                ref_oh = [0; 16];
-                ref_hidden = [false; 16];
-                ref_shown = [false; 16];
-                ref_counter = [0; 16];
-                ref_base_q = [0; 16];
-                ref_width = [w; 16];
-                ref_height = [h; 16];
-                ref_is_inter = [false; 16];
+                refs = ReferenceHeaderState::empty(16);
                 seq_hdr = Some(seq);
             }
             ObuType::ClosedLoopKey | ObuType::RegularTileGroup => {
                 let seq = seq_hdr.as_ref().unwrap();
                 let mut r = BitReader::new(obu.payload, ByteOffset::new(0));
                 assert_eq!(r.read_bit().unwrap(), 1, "is_first_tile_group");
-                let ref_view = FrameReferenceStateView::from_slots_with_base_q_idx(
-                    &ref_valid,
-                    &ref_oh,
-                    &ref_width,
-                    &ref_height,
-                    &ref_base_q,
-                )
-                .with_single_layer_order_hint_state(&ref_oh, &ref_hidden, &ref_shown)
-                .with_primary_reference_state(&ref_counter, &ref_is_inter);
                 let input = FrameHeaderParseInput {
                     obu_type: obu.header.obu_type,
                     obu_mlayer_id: EmbeddedLayerId::BASE,
@@ -328,7 +302,7 @@ fn inspect_bru_stream(units: &[Vec<u8>]) -> (bool, Vec<ParsedBruFrame>) {
                     first_picture_in_tu: true,
                     active_sequence: Some(seq),
                     mfh_record: None,
-                    reference_state: ref_view,
+                    reference_state: Some(&refs),
                 };
                 let core = parse_frame_header_core(&mut r, &input).unwrap();
                 let mut tile_actives = Vec::new();
@@ -356,23 +330,31 @@ fn inspect_bru_stream(units: &[Vec<u8>]) -> (bool, Vec<ParsedBruFrame>) {
                     tile_actives,
                 });
                 let refreshed = if obu.header.obu_type == ObuType::ClosedLoopKey {
-                    ref_valid.fill(false);
+                    refs.clk_reset(16);
                     1u32
                 } else {
                     core.refresh_frame_flags.unwrap_or(0)
                 };
                 let oh = core.display_order_hint().unwrap_or(0);
                 let q = core.quantization_params.map_or(0, |qp| qp.base_q_idx);
-                for slot in 0..ref_valid.len() {
+                let w = seq.general.max_frame_width.get();
+                let h = seq.general.max_frame_height.get();
+                for slot in 0..16 {
                     if (refreshed >> slot) & 1 == 1 {
-                        ref_valid[slot] = true;
-                        ref_oh[slot] = oh;
-                        ref_shown[slot] = true;
-                        ref_counter[slot] = counter;
-                        if bru_inactive != Some(true) {
-                            ref_base_q[slot] = q;
-                        }
-                        ref_is_inter[slot] = obu.header.obu_type != ObuType::ClosedLoopKey;
+                        let prev_q = refs.valid_facts(slot).map_or(0, |f| f.base_q_idx);
+                        let mut facts = RefSlotFacts::minimal(w, h, oh);
+                        facts.base_q_idx = if bru_inactive == Some(true) {
+                            prev_q
+                        } else {
+                            q
+                        };
+                        facts.frame_type = if obu.header.obu_type == ObuType::ClosedLoopKey {
+                            FrameType::Key
+                        } else {
+                            FrameType::Inter
+                        };
+                        refs.slots[slot] = RefSlotState::Valid(facts);
+                        refs.counters[slot] = counter;
                     }
                 }
                 counter += 1;

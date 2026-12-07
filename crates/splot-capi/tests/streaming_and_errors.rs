@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Deterministic streaming progress, blocking, settle, drain, and recovery
-//! tests for the C API.
 
 #![allow(unsafe_code)]
 #![expect(clippy::unwrap_used)]
@@ -86,7 +85,6 @@ fn zero_length_send_data_is_a_noop_and_respects_state_and_backpressure() {
     let mut decoder = open_single_thread(1);
     let mut raw = Vec::new();
     let mut backpressure_zero_len_hits = 0usize;
-
     unsafe {
         assert_eq!(
             splot_send_data(decoder, ptr::null(), 0, ptr::null()),
@@ -98,7 +96,6 @@ fn zero_length_send_data_is_a_noop_and_respects_state_and_backpressure() {
         );
         let mut idle = core::mem::zeroed::<SplotPicture>();
         assert_eq!(splot_wait_picture(decoder, &raw mut idle), SPLOT_EAGAIN);
-
         for unit in &stream_units {
             loop {
                 match splot_send_data(decoder, unit.as_ptr(), unit.len(), ptr::null()) {
@@ -125,7 +122,6 @@ fn zero_length_send_data_is_a_noop_and_respects_state_and_backpressure() {
                 }
             }
         }
-
         splot_drain(decoder);
         loop {
             let mut pic = core::mem::zeroed::<SplotPicture>();
@@ -140,7 +136,6 @@ fn zero_length_send_data_is_a_noop_and_respects_state_and_backpressure() {
         }
         splot_close(&raw mut decoder);
     }
-
     assert!(backpressure_zero_len_hits > 0);
     assert!(raw == expected);
 }
@@ -159,12 +154,10 @@ fn wait_picture_settles_non_displayed_reference_without_eof() {
             &mut expected,
         )
         .unwrap();
-
     let mut settings = core::mem::MaybeUninit::<SplotSettings>::uninit();
     let mut decoder = ptr::null_mut();
     let mut raw = Vec::new();
     let mut per_unit_counts = Vec::new();
-
     unsafe {
         splot_default_settings(settings.as_mut_ptr());
         let mut settings = settings.assume_init();
@@ -172,7 +165,6 @@ fn wait_picture_settles_non_displayed_reference_without_eof() {
         settings.max_frames_in_flight = 1;
         settings.temporal_output_mask = 2;
         assert_eq!(splot_open(&raw mut decoder, &raw const settings), SPLOT_OK);
-
         for unit in &stream_units {
             assert_eq!(
                 splot_send_data(decoder, unit.as_ptr(), unit.len(), ptr::null()),
@@ -198,7 +190,6 @@ fn wait_picture_settles_non_displayed_reference_without_eof() {
         assert_eq!(splot_wait_picture(decoder, &raw mut pic), SPLOT_EOF);
         splot_close(&raw mut decoder);
     }
-
     assert_eq!(per_unit_counts, [0, 1, 0, 1]);
     assert!(raw == expected);
 }
@@ -208,7 +199,6 @@ fn drain_is_idempotent_rejects_further_input_and_emits_eof() {
     let stream_units = units(EIGHT_FRAME);
     let mut decoder = open_single_thread(1);
     let mut count = 0usize;
-
     unsafe {
         assert_eq!(
             splot_send_data(
@@ -234,7 +224,6 @@ fn drain_is_idempotent_rejects_further_input_and_emits_eof() {
             splot_send_data(decoder, ptr::null(), 0, ptr::null()),
             SPLOT_ESTATE
         );
-
         loop {
             let mut pic = core::mem::zeroed::<SplotPicture>();
             match splot_get_picture(decoder, &raw mut pic) {
@@ -256,7 +245,6 @@ fn drain_is_idempotent_rejects_further_input_and_emits_eof() {
         );
         splot_close(&raw mut decoder);
     }
-
     assert_eq!(count, 1);
 }
 
@@ -266,7 +254,6 @@ fn decode_error_transitions_to_estate_and_flush_recovers_with_external_atlases()
     let local_end = local_start + SIDECAR.len();
     assert_eq!(&ATLAS[local_start..local_end], SIDECAR);
     let suffix = [&ATLAS[1862..local_start], &ATLAS[local_end..]].concat();
-
     let mut settings = core::mem::MaybeUninit::<SplotSettings>::uninit();
     let mut decoder = ptr::null_mut();
     let entry = SplotAtlasInput {
@@ -274,7 +261,6 @@ fn decode_error_transitions_to_estate_and_flush_recovers_with_external_atlases()
         size: SIDECAR.len(),
         source_offset: 700,
     };
-
     unsafe {
         splot_default_settings(settings.as_mut_ptr());
         let mut settings = settings.assume_init();
@@ -283,7 +269,6 @@ fn decode_error_transitions_to_estate_and_flush_recovers_with_external_atlases()
             splot_open_with_atlases(&raw mut decoder, &raw const settings, &raw const entry, 1),
             SPLOT_OK
         );
-
         let garbage = [0x01u8, 0x08, 0x05, 0x10];
         assert_eq!(
             splot_send_data(decoder, garbage.as_ptr(), garbage.len(), ptr::null()),
@@ -303,7 +288,6 @@ fn decode_error_transitions_to_estate_and_flush_recovers_with_external_atlases()
         );
         splot_drain(decoder);
         assert_eq!(splot_get_picture(decoder, &raw mut pic), SPLOT_ESTATE);
-
         splot_flush(decoder);
         let mut recovered = Vec::new();
         for unit in units(&suffix) {
@@ -330,7 +314,6 @@ fn decode_error_transitions_to_estate_and_flush_recovers_with_external_atlases()
             }
         }
         splot_close(&raw mut decoder);
-
         assert_eq!(recovered.len(), 4);
         let mut saw_external_local = false;
         for mut picture in recovered {
@@ -366,7 +349,6 @@ fn strerror_covers_all_statuses_and_unknown_values() {
         let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap();
         assert_eq!(text, expected, "unexpected description for {status}");
     }
-
     for status in [1, 42, -6, -999, i32::MIN, i32::MAX] {
         let ptr = splot_strerror(status);
         assert!(!ptr.is_null());
@@ -403,16 +385,13 @@ fn decoder_error_retains_cause_across_estate_clears_on_flush_and_isolates_instan
     let missing_atlas_slices: Vec<&[u8]> = missing_atlas_units.iter().map(Vec::as_slice).collect();
     let expected_err_b = rust_decoder_error_for_units(&missing_atlas_slices).unwrap();
     assert_ne!(expected_err_a, expected_err_b);
-
     let mut dec_a = open_single_thread(1);
     let mut dec_b = open_single_thread(1);
-
     unsafe {
         assert!(splot_decoder_error(ptr::null()).is_null());
         assert!(splot_decoder_error(dec_a.wrapping_byte_add(1)).is_null());
         assert!(splot_decoder_error(dec_a).is_null());
         assert!(splot_decoder_error(dec_b).is_null());
-
         assert_eq!(
             splot_send_data(
                 dec_a,
@@ -433,10 +412,8 @@ fn decoder_error_retains_cause_across_estate_clears_on_flush_and_isolates_instan
             SPLOT_ESTATE
         );
         assert!(splot_decoder_error(dec_a).is_null());
-
         splot_flush(dec_a);
         assert!(splot_decoder_error(dec_a).is_null());
-
         assert_eq!(
             splot_send_data(dec_a, garbage.as_ptr(), garbage.len(), ptr::null()),
             SPLOT_OK
@@ -446,7 +423,6 @@ fn decoder_error_retains_cause_across_estate_clears_on_flush_and_isolates_instan
         assert!(!err_a_ptr.is_null());
         let err_a = CStr::from_ptr(err_a_ptr).to_str().unwrap().to_owned();
         assert!(!err_a.is_empty());
-
         let mut saw_b_decode_error = false;
         for unit in &missing_atlas_units {
             match splot_send_data(dec_b, unit.as_ptr(), unit.len(), ptr::null()) {
@@ -480,7 +456,6 @@ fn decoder_error_retains_cause_across_estate_clears_on_flush_and_isolates_instan
         assert_eq!(err_a, expected_err_a);
         assert_eq!(err_b, expected_err_b);
         assert_ne!(err_a, err_b);
-
         assert_eq!(splot_get_picture(dec_a, &raw mut pic), SPLOT_ESTATE);
         assert_eq!(splot_wait_picture(dec_a, &raw mut pic), SPLOT_ESTATE);
         assert_eq!(
@@ -496,14 +471,12 @@ fn decoder_error_retains_cause_across_estate_clears_on_flush_and_isolates_instan
             CStr::from_ptr(splot_decoder_error(dec_b)).to_str().unwrap(),
             err_b
         );
-
         splot_flush(dec_a);
         assert!(splot_decoder_error(dec_a).is_null());
         assert_eq!(
             CStr::from_ptr(splot_decoder_error(dec_b)).to_str().unwrap(),
             err_b
         );
-
         splot_close(&raw mut dec_a);
         assert_eq!(
             CStr::from_ptr(splot_decoder_error(dec_b)).to_str().unwrap(),
@@ -516,13 +489,11 @@ fn decoder_error_retains_cause_across_estate_clears_on_flush_and_isolates_instan
 #[test]
 fn decode_example_preserves_failures_and_cleans_up_resources() {
     use std::process::Command;
-
     let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let scratch =
         std::env::temp_dir().join(format!("splot-capi-decode-example-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     std::fs::create_dir_all(&scratch).unwrap();
-
     let harness = r#"
 #include <assert.h>
 #include <stdio.h>
@@ -730,23 +701,18 @@ int main(int argc, char **argv) {
         "failed to compile decode.c harness:\n{}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-
     let mut ivf_one_frame = vec![0u8; 32];
     ivf_one_frame[..4].copy_from_slice(b"DKIF");
     ivf_one_frame[6] = 32;
     ivf_one_frame.extend_from_slice(&4u32.to_le_bytes());
     ivf_one_frame.extend_from_slice(&0u64.to_le_bytes());
     ivf_one_frame.extend_from_slice(&[1, 2, 3, 4]);
-
     let mut partial_header = ivf_one_frame.clone();
     partial_header.extend_from_slice(&[0u8; 5]);
-
     let truncated_payload = ivf_one_frame[..ivf_one_frame.len() - 2].to_vec();
-
     let mut truncated_ext_header = vec![0u8; 32];
     truncated_ext_header[..4].copy_from_slice(b"DKIF");
     truncated_ext_header[6] = 64;
-
     let input = scratch.join("input.ivf");
     let output = scratch.join("output.raw");
     let cases = [
@@ -816,7 +782,6 @@ int main(int argc, char **argv) {
             None,
         ),
     ];
-
     for (label, mode, bytes, expected_code, must_contain, must_not_contain) in cases {
         std::fs::write(&input, bytes).unwrap();
         let out = Command::new(&bin)
@@ -834,6 +799,5 @@ int main(int argc, char **argv) {
             assert!(!stderr.contains(forbidden), "{label}: {stderr}");
         }
     }
-
     let _ = std::fs::remove_dir_all(&scratch);
 }

@@ -6,7 +6,8 @@
 
 use super::*;
 use crate::mode_decision::{
-    CHAINED_REFERENCES, INTRA_SKIPPED, MDS0_PRUNED, MDS1_PRUNED, NEWMV_PRUNED, PD0_PASSES,
+    CHAINED_REFERENCES, HME_REF_PRUNED, INTRA_SKIPPED, MDS0_PRUNED, MDS1_PRUNED, NEWMV_PRUNED,
+    PD0_PASSES,
 };
 use crate::preset::{FrameKind, Levels, PresetContext, PresetParams};
 use crate::rd::partition::BREAKOUTS;
@@ -395,8 +396,8 @@ fn leaf_coded_follows_the_last_coded_leaf() {
     let frame = IntraFrameCoder::new(&config).unwrap();
     let tx = tx_choice::key_frame_tx_params(&frame.preset, crate::preset::PresetContext::default());
     let header = FrameFilterParams::default();
-    let core =
-        build_key_frame_header(&frame.view, 90, 0, &header, tx, &FrameTiles::default()).unwrap();
+    let core = build_key_frame_header(&frame.sequence, 90, 0, &header, tx, &FrameTiles::default())
+        .unwrap();
     let mut writer =
         KeyFrameTileWriter::new(&frame.sequence, &core, &refs_for(&frame.sequence), 0).unwrap();
     let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
@@ -531,4 +532,83 @@ fn light_leaf_streams_decode_on_any_thread_count() {
     }
     assert_ne!(off, one, "the light leaf decision changes no byte");
     assert_eq!((off.len(), fnv(&off)), P10_LEAF_GOLDEN);
+}
+
+/// Preset 10 with coarse open-loop/pyramid reference pruning at `margin`
+/// and `NEWMV` / light-leaf pruning disabled so every active reference enters.
+fn hme_ref_pruned(margin: u8) -> &'static PresetParams {
+    Box::leak(Box::new(PresetParams {
+        hme_ref_prune: margin,
+        newmv_ref_margin: Levels::all(u8::MAX),
+        light_leaf: Levels::all(u8::MAX),
+        short_refresh: false,
+        ..*Preset::new(10).unwrap().params()
+    }))
+}
+
+/// Coarse open-loop/pyramid reference pruning skips weak references in frames
+/// that later frames reference, under deblocking, CDEF, LR, CCSO and GDF; the
+/// stream decodes to the encoder recon and codes the same bytes on 1, 2 and 8
+/// threads, while `hme_ref_prune = 0` matches the unpruned baseline byte for
+/// byte. Also verifies 8-bit 4:4:4 through the full lookahead encoder.
+#[test]
+fn hme_ref_prune_streams_decode_on_any_thread_count() {
+    let preset = hme_ref_pruned(4);
+    HME_REF_PRUNED.set(0);
+    let (one, expected, cores, _) = staged_stream(preset, 160, 1);
+    assert!(HME_REF_PRUNED.get() > 0, "no reference pruned by HME mask");
+    assert_every_loop_filter(&cores);
+    assert_same_samples(&decode(&one), &expected, "HME reference pruning");
+    for threads in [2, 8] {
+        assert!(
+            staged_stream(preset, 160, threads).0 == one,
+            "{threads} threads"
+        );
+    }
+    let off = staged_stream(hme_ref_pruned(0), 160, 1).0;
+    assert_ne!(off, one, "HME reference pruning changes no byte");
+    assert_eq!((off.len(), fnv(&off)), P10_GOLDEN);
+
+    let encode_444 = |threads: usize, prune: &str| {
+        let mut cfg = config(136, 72, BitDepth::Eight, 10, 160);
+        cfg.chroma = PixelFormat::Yuv444;
+        cfg.tiles = TileLayout::Uniform {
+            cols_log2: 1,
+            rows_log2: 0,
+        };
+        cfg.threads = splot_parallel::ThreadCount::from(threads);
+        cfg.preset_overrides = vec![("hme_ref_prune".to_owned(), prune.to_owned())];
+        let frames = (0..9).map(|pts| super::compound::noisy_panning_frame(&cfg, pts));
+        encode_frames(&cfg, frames)
+    };
+    HME_REF_PRUNED.set(0);
+    let (units_1, recon_444) = encode_444(1, "4");
+    assert!(
+        HME_REF_PRUNED.get() > 0,
+        "lookahead 4:4:4 stream pruned no reference"
+    );
+    assert_same_samples(&decode(&units_1.concat()), &recon_444, "HME prune 4:4:4");
+    for threads in [2, 8] {
+        assert!(encode_444(threads, "4").0 == units_1, "4:4:4 {threads}T");
+    }
+}
+
+/// AVM decodes the `hme_ref_prune` stream to the encoder reconstruction.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_hme_ref_prune_like_splot() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    let mut cfg = config(136, 72, BitDepth::Ten, 10, 160);
+    cfg.tiles = TileLayout::Uniform {
+        cols_log2: 1,
+        rows_log2: 0,
+    };
+    cfg.threads = splot_parallel::ThreadCount::from(2);
+    cfg.preset_overrides = vec![("hme_ref_prune".to_owned(), "4".to_owned())];
+    let frames = (0..9).map(|pts| super::compound::noisy_panning_frame(&cfg, pts));
+    let (units, expected) = encode_frames(&cfg, frames);
+    let avm = avm_decode(&avmdec, &units, (136, 72), BitDepth::Ten, "hme_ref_prune");
+    assert!(avm == expected, "AVM output differs");
 }

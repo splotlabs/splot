@@ -48,8 +48,7 @@ pub enum DecodeError {
         /// Unsupported structure metadata.
         unsupported: DecodeUnsupportedStructure,
     },
-    /// The supplied source is valid enough to plan, but outside the current
-    /// runtime hash tier.
+    /// The supplied source is valid enough to plan, but outside the current runtime hash tier.
     #[error("unsupported decode runtime feature: {unsupported}")]
     UnsupportedFeature {
         /// Unsupported runtime feature metadata.
@@ -109,21 +108,18 @@ pub enum DecodeError {
         /// Why the requested temporal selection is invalid.
         reason: &'static str,
     },
-
     /// Caller supplied an invalid embedded-layer selection.
     #[error("invalid embedded-layer selection: {reason}")]
     InvalidEmbeddedSelection {
         /// Why the requested embedded selection is invalid.
         reason: &'static str,
     },
-
     /// Caller supplied an invalid extended-layer selection.
     #[error("invalid extended-layer selection: {reason}")]
     InvalidExtendedSelection {
         /// Why the requested extended selection is invalid.
         reason: &'static str,
     },
-
     /// Caller supplied an invalid operating-point selection.
     #[error("invalid operating-point selection: {reason}")]
     InvalidOperatingPointSelection {
@@ -137,10 +133,6 @@ pub enum DecodeError {
 #[non_exhaustive]
 pub enum DecoderStateError {
     /// The session failed earlier and its error was already returned.
-    ///
-    /// Call `Decoder::flush` to start a new session after a decode failure, or
-    /// drop and reopen the decoder (which is also required if a caller-supplied
-    /// observer panicked and stopped the driver permanently).
     #[error("the decoder failed earlier; flush or close the decoder")]
     Failed,
     /// The session is draining and takes no more data.
@@ -152,7 +144,6 @@ impl DecodeError {
     pub(crate) const fn input(source: io::Error) -> Self {
         Self::Input { source }
     }
-
     pub(crate) fn reader(error: splot_core::stream_reader::ReaderError) -> Self {
         match error {
             splot_core::stream_reader::ReaderError::Io(source) => Self::Input { source },
@@ -525,16 +516,8 @@ pub enum DecodeOutputOperation {
     /// Renaming the temporary file into the requested raw output path failed.
     RenameRawOutput,
     /// Reserved identifier for parent-directory durability sync reporting.
-    ///
-    /// The current CLI attempts that post-rename sync as best-effort, so this
-    /// operation is retained for diagnostic identifier stability but is not
-    /// emitted by current publication code.
     SyncY4mOutputDirectory,
     /// Reserved identifier for parent-directory durability sync reporting for raw output.
-    ///
-    /// The current CLI attempts that post-rename sync as best-effort, so this
-    /// operation is retained for diagnostic identifier stability but is not
-    /// emitted by current publication code.
     SyncRawOutputDirectory,
     /// Removing a failed temporary Y4M output file failed.
     CleanupY4mTempFile,

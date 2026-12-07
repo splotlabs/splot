@@ -7,13 +7,12 @@ use crate::encoder_syntax::{
 use crate::headers::{FrameFilterParams, FrameTiles, KeyFrameTxParams, build_key_frame_header};
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
-use splot_core::headers::frame::{CcsoOffsets, CcsoPlaneParams, CoreSeqView};
-use splot_core::headers::frame::{
-    FrameHeaderCore, FrameHeaderParseInput, FrameReferenceStateView, parse_frame_header_core,
-};
+use splot_core::headers::frame::{CcsoOffsets, CcsoPlaneParams};
+use splot_core::headers::frame::{FrameHeaderCore, FrameHeaderParseInput, parse_frame_header_core};
 use splot_core::headers::sequence::{SequenceHeader, parse_sequence_header};
 use splot_core::span::ByteOffset;
 use splot_core::types::ObuType;
+use splot_parallel::ThreadCount;
 use splot_recon::BitDepth;
 
 use super::ccso::{CcsoInput, class_sums};
@@ -121,7 +120,7 @@ fn headers(unit: &[u8]) -> (SequenceHeader, FrameHeaderCore) {
             first_picture_in_tu: true,
             active_sequence: Some(&seq),
             mfh_record: None,
-            reference_state: FrameReferenceStateView::unknown(),
+            reference_state: None,
         },
     )
     .unwrap();
@@ -326,7 +325,7 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
     let coded = coded.pop().unwrap();
     let (seq, _) = headers(&coded.temporal_unit);
     assert_eq!(seq.filter.unwrap().disable_loopfilters_across_tiles, tiled);
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let (_, recon, start, ..) = coded.reference.unwrap();
     let cases = [
         ccso_plane((false, 2, false), (1, 0, 3), |k| ((k * 5 + 3) % 8) as u8),
@@ -431,4 +430,97 @@ fn large_chroma_lr_units_decode_to_the_encoder_recon() {
         let avm = avm_decode(&avmdec, &units, (case.0, case.1), case.2, "chroma-lr");
         assert!(avm == recon, "AVM output differs");
     }
+}
+
+/// Parallel CDEF (strength pairs, damping, and on-skip trials) and deblocking
+/// (delta-q ladder and split-luma trials) produce byte-identical frames and
+/// reconstructions across 1, 2, and 8 worker threads.
+#[test]
+fn parallel_cdef_and_deblocking_match_across_thread_counts() {
+    struct TrialCountGuard;
+    impl Drop for TrialCountGuard {
+        fn drop(&mut self) {
+            super::ACTIVE_TRIAL_COUNTS.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    let encode_with_threads =
+        |case: (u32, u32, BitDepth, u8, u16), overrides: &[(&str, &str)], threads: usize| {
+            let (width, height, bit_depth, preset, qp) = case;
+            let mut config = Config::new(width, height);
+            config.bit_depth = bit_depth;
+            config.preset = Preset::new(preset).unwrap();
+            config.rate_control = RateControlMode::ConstantQp { qp };
+            config.threads = ThreadCount::from(threads);
+            config.preset_overrides = overrides
+                .iter()
+                .map(|&(field, value)| (field.into(), value.into()))
+                .collect();
+            let counts = std::sync::Arc::new(super::TrialCounts::default());
+            super::ACTIVE_TRIAL_COUNTS
+                .with(|slot| *slot.borrow_mut() = Some(std::sync::Arc::clone(&counts)));
+            let _guard = TrialCountGuard;
+            let coded = IntraFrameCoder::new(&config)
+                .unwrap()
+                .encode_frame(&source(&config, 7), &crate::gop::plan(0, config.keyint), qp)
+                .unwrap();
+            (
+                coded,
+                counts.deblock.load(core::sync::atomic::Ordering::Relaxed),
+                counts.cdef.load(core::sync::atomic::Ordering::Relaxed),
+            )
+        };
+
+    let check = |index: usize, case: (u32, u32, BitDepth, u8, u16), overrides: &[(&str, &str)]| {
+        let (baseline, deblock_1t, cdef_1t) = encode_with_threads(case, overrides, 1);
+        assert_eq!(
+            (deblock_1t, cdef_1t),
+            (0, 0),
+            "case {index}: 1T should run trials on the calling thread"
+        );
+        let (_, core) = headers(&baseline.temporal_unit);
+        assert!(
+            core.deblocking_filter_params
+                .unwrap()
+                .apply_deblocking_filter
+                .contains(&true),
+            "case {index}: expected deblocking enabled"
+        );
+        assert!(
+            core.cdef_params.unwrap().cdef_frame_enable,
+            "case {index}: expected CDEF enabled"
+        );
+        for threads in [2, 8] {
+            let (parallel, deblock_ran, cdef_ran) = encode_with_threads(case, overrides, threads);
+            assert!(
+                deblock_ran >= 3,
+                "case {index} threads {threads}: expected worker-pool deblock trials, got {deblock_ran}"
+            );
+            assert!(
+                cdef_ran >= 12,
+                "case {index} threads {threads}: expected worker-pool CDEF trials, got {cdef_ran}"
+            );
+            assert_eq!(
+                parallel.temporal_unit, baseline.temporal_unit,
+                "case {index} threads {threads}: temporal unit differs from 1T"
+            );
+            assert_eq!(
+                parallel.recon, baseline.recon,
+                "case {index} threads {threads}: recon differs from 1T"
+            );
+        }
+    };
+
+    check(0, (130, 130, BitDepth::Eight, 6, 180), &[]);
+    check(
+        1,
+        (130, 130, BitDepth::Ten, 6, 210),
+        &[
+            ("loop_filter_search", "3"),
+            ("deblock_luma_split", "true"),
+            ("cdef_damping_search", "true"),
+            ("cdef_on_skip", "true"),
+            ("cdef_pairs", "12"),
+        ],
+    );
 }

@@ -92,7 +92,6 @@ proptest! {
             .with_cdf_update_mode(mode)
             .with_max_output_bytes(512);
         let decoder_config = SymbolDecoderConfig::new().with_cdf_update_mode(mode);
-
         let mut encoder = SymbolEncoder::with_config(encoder_config);
         let mut expected_ops = Vec::with_capacity(ops.len());
         for op in ops {
@@ -116,10 +115,8 @@ proptest! {
                 }
             }
         }
-
         let output = encoder.finish().unwrap();
         prop_assert!(output.bytes().len() <= encoder_config.max_output_bytes());
-
         let mut decoder = SymbolDecoder::with_config(output.bytes(), decoder_config).unwrap();
         for op in expected_ops {
             match op {
@@ -149,7 +146,6 @@ proptest! {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
-
     #[test]
     fn symbol_encoder_roundtrips_long_mixed_streams(
         seed in any::<u64>(),

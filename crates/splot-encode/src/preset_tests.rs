@@ -62,6 +62,10 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(at_most(&fast.newmv_ref_margin, &slow.newmv_ref_margin));
         assert!(at_most(&fast.light_leaf, &slow.light_leaf));
         assert!(slow.compound_skip_sad == 0 || fast.compound_skip_sad >= slow.compound_skip_sad);
+        assert!(
+            slow.hme_ref_prune == 0
+                || (fast.hme_ref_prune > 0 && fast.hme_ref_prune <= slow.hme_ref_prune)
+        );
         assert!(fast.subpel_depth <= slow.subpel_depth);
         assert!(fast.eighth_pel_max_qindex <= slow.eighth_pel_max_qindex);
         assert!(fast.loop_filter_search <= slow.loop_filter_search);
@@ -168,21 +172,91 @@ fn interp_filter_search_placement() {
     assert_eq!(PRESETS.map(|params| params.interp_filter_search), [0; 11]);
 }
 
-/// The measured placement of inter IST and DDT: off in every row (see
+/// The measured placement of inter IST and DDT: on at p0, off in p1..p10 (see
 /// `ENC-INTER-IST-DDT`).
 #[test]
 fn inter_ist_and_ddt_placement() {
-    assert_eq!(
-        PRESETS.map(|params| (params.inter_ist, params.inter_ddt)),
-        [(false, false); 11]
-    );
+    assert_eq!((PRESETS[0].inter_ist, PRESETS[0].inter_ddt), (true, true));
+    for params in &PRESETS[1..] {
+        assert_eq!((params.inter_ist, params.inter_ddt), (false, false));
+    }
 }
 
-/// The measured placement of the MVD tools: off in every row (see
-/// `ENC-MV-CODING`).
+/// The measured placement of the MVD tools: `[false, true, true]` at p0, off
+/// in p1..p10 (see `ENC-MV-CODING`).
 #[test]
 fn mvd_tools_placement() {
-    assert_eq!(PRESETS.map(|params| params.mvd_tools), [[false; 3]; 11]);
+    assert_eq!(PRESETS[0].mvd_tools, [false, true, true]);
+    for params in &PRESETS[1..] {
+        assert_eq!(params.mvd_tools, [false; 3]);
+    }
+}
+
+/// Current p0 tool placement and the screen preset SDP reset.
+#[test]
+fn p0_tool_placement_and_screen_sdp_reset() {
+    let p0 = &PRESETS[0];
+    assert_eq!(
+        (
+            p0.ext_partitions,
+            p0.ext_three_way_margin,
+            p0.ext_four_way_margin,
+            p0.sdp_chroma_search,
+            p0.extended_sdp,
+        ),
+        (0, 0, 0, 1, 0)
+    );
+    assert_eq!(
+        (p0.cfl_zero_alpha, p0.mhccp, p0.dip, p0.dip_trials),
+        (true, true, true, 4)
+    );
+    assert_eq!(
+        (
+            p0.ist_sets,
+            p0.intra_ist_rd,
+            p0.inter_ist,
+            p0.inter_ist_rd,
+            p0.inter_ddt,
+        ),
+        (0, false, true, true, true)
+    );
+    assert_eq!(
+        (
+            p0.jmvd_scales,
+            p0.warp_interintra,
+            p0.compound_local_warp,
+            p0.drl_bits,
+            p0.drl_reorder_always,
+            p0.mv_traj,
+            p0.primary_ref_choose,
+        ),
+        (5, 2, true, 5, true, true, true)
+    );
+    assert_eq!(
+        (
+            p0.tip_output_search,
+            p0.opfl_refine_all,
+            p0.global_motion,
+            p0.global_motion_predict,
+            p0.interintra,
+            p0.interintra_search,
+            p0.tip_newmv,
+        ),
+        (2, true, 2, true, true, 1, true)
+    );
+    assert_eq!(
+        (
+            p0.ccso_reuse,
+            p0.lr_unit_sizes,
+            p0.lr_chroma_unit_sizes,
+            p0.cdef_pairs,
+            p0.cdef_damping_search,
+            p0.df_sub_pu,
+        ),
+        (2, 4, 4, 64, true, true)
+    );
+    assert!(!SCREEN_PRESETS[0].sdp);
+    assert_eq!(SCREEN_PRESETS[0].sdp_chroma_search, 0);
 }
 
 #[test]
@@ -196,6 +270,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
     params.set("motion_range", "48,48,32,24")?;
     params.set("mds0_budgets", "4,2,2/4,2,2/2,1,1/2,1,1")?;
     params.set("pd_window", "3")?;
+    params.set("hme_ref_prune", "4")?;
     let expected = PresetParams {
         gdf_candidates: 4,
         rdoq: false,
@@ -205,6 +280,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
         motion_range: Levels::by_frame([48, 48, 32, 24]),
         mds0_budgets: Levels::by_frame([[4, 2, 2], [4, 2, 2], [2, 1, 1], [2, 1, 1]]),
         pd_window: Levels::all(3),
+        hme_ref_prune: 4,
         ..PRESETS[6]
     };
     assert_eq!(params, expected);
@@ -225,6 +301,8 @@ fn set_rejects_unknown_fields_and_bad_values() {
     for (field, value) in [
         ("gdf_candidates", "256"),
         ("gdf_candidates", "-1"),
+        ("hme_ref_prune", "256"),
+        ("hme_ref_prune", "-1"),
         ("motion_range", "65536"),
         ("rdoq", "2"),
         ("full_trials", "true"),
@@ -453,6 +531,44 @@ fn restoration_unit_sizes_with_disabled_luma_tools() {
         ];
         assert!(encode_tiny_frames(&config).unwrap() > 0, "{mask}");
     }
+}
+
+/// `segmentation = 2` with `primary_ref_choose` (default at p0) keeps the
+/// explicit header when `PRIMARY_REF_CHOOSE` would derive `PRIMARY_REF_NONE`,
+/// and encodes and decodes across both key-referenced and inter-referenced
+/// frames.
+#[test]
+fn ext_segmentation_with_primary_ref_choose_encodes_and_decodes() {
+    let mut config = Config::new(24, 16);
+    config.preset = Preset::new(0).unwrap();
+    config.threads = splot_parallel::ThreadCount::from_count_or_auto(1);
+    config.preset_overrides = vec![("segmentation".into(), "2".into())];
+    let mut encoder = Encoder::new(config.clone()).unwrap();
+    for pts in 0..4 {
+        let luma = (0..24 * 16).map(|i| ((i * 37 + i / 24 * 91 + pts * 13) % 97) as u16 + 60);
+        let planes = [luma.collect(), vec![128; 12 * 8], vec![120; 12 * 8]];
+        encoder
+            .send_frame(SourceFrame::new(&config, pts as u64, planes).unwrap())
+            .unwrap();
+    }
+    encoder.flush().unwrap();
+    let mut stream = Vec::new();
+    while let Some(packet) = encoder.receive_packet().unwrap() {
+        stream.extend_from_slice(&packet.data);
+    }
+    assert!(!stream.is_empty());
+    let ctx = splot_decode::DecodeContext::new(splot_decode::DecodeRuntimeConfig::new(
+        splot_parallel::ThreadCount::from(1),
+    ))
+    .unwrap();
+    let mut decoded = Vec::new();
+    ctx.decode_raw_bytes(
+        &stream,
+        splot_decode::DecodeOptions::default(),
+        &mut decoded,
+    )
+    .unwrap();
+    assert_eq!(decoded.len(), 4 * (24 * 16 + 2 * 12 * 8));
 }
 
 proptest! {

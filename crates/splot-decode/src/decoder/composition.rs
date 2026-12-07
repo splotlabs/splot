@@ -39,22 +39,14 @@ pub struct ParseAtlasResamplingFilterError(String);
 
 /// Resampling policy for optional multistream atlas presentation.
 ///
-/// Wraps [`ResamplingFunction`] so [`Self::default`] selects Splot's native [`Self::NEAREST`]
-/// floor mapping while accepting every resampling algorithm supported by `pic-scale` through
-/// [`From<ResamplingFunction>`] (for example, [`ResamplingFunction::Bilinear`],
-/// [`ResamplingFunction::Lanczos3`], or [`ResamplingFunction::Spline36`]).
+/// Wraps [`ResamplingFunction`] so [`Self::default`] selects Splot's native [`Self::NEAREST`] floor mapping while accepting every resampling algorithm supported by `pic-scale` through [`From<ResamplingFunction>`] (for example, [`ResamplingFunction::Bilinear`], [`ResamplingFunction::Lanczos3`], or [`ResamplingFunction::Spline36`]).
 ///
-/// AV2 Annex D is informative and leaves resampling filter choice to the application.
-/// [`ResamplingFunction::Nearest`] always runs through Splot's native SIMD
-/// `floor(output * source_extent / segment_extent)` kernel without constructing a `pic-scale`
-/// plan. Every other [`ResamplingFunction`] runs through `pic-scale`'s single-threaded Q15
-/// planar resampler and implements Splot presentation policy rather than normative AV2 pixels.
+/// AV2 Annex D is informative and leaves resampling filter choice to the application. [`ResamplingFunction::Nearest`] always runs through Splot's native SIMD `floor(output * source_extent / segment_extent)` kernel without constructing a `pic-scale` plan. Every other [`ResamplingFunction`] runs through `pic-scale`'s single-threaded Q15 planar resampler and implements Splot presentation policy rather than normative AV2 pixels.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct AtlasResamplingFilter(ResamplingFunction);
 
 impl AtlasResamplingFilter {
-    /// Selects the visible source sample at `floor(output * source_extent / segment_extent)`.
-    /// Same-size planes copy directly without constructing a filter plan.
+    /// Selects the visible source sample at `floor(output * source_extent / segment_extent)`. Same-size planes copy directly without constructing a filter plan.
     pub const NEAREST: Self = Self(ResamplingFunction::Nearest);
     /// Separable triangle filter with half-sample center alignment and downscale antialiasing.
     pub const BILINEAR: Self = Self(ResamplingFunction::Bilinear);
@@ -81,8 +73,7 @@ impl AtlasResamplingFilter {
         self.0 == ResamplingFunction::Nearest
     }
 
-    /// Returns all resampling filters exposed by the underlying `pic-scale` backend,
-    /// starting with [`Self::NEAREST`].
+    /// Returns all resampling filters exposed by the underlying `pic-scale` backend, starting with [`Self::NEAREST`].
     #[must_use]
     pub fn supported() -> Vec<Self> {
         let mut filters = vec![Self::NEAREST];
@@ -283,11 +274,7 @@ struct Storage {
 impl AtlasCompositor {
     /// Creates an empty compositor using [`AtlasResamplingFilter::NEAREST`].
     ///
-    /// The byte limit covers the canvas, blend row scratch, temporary full-segment and alpha
-    /// planes, resampling working scratch, and estimated coefficient-plan storage. An unlimited
-    /// decode byte threshold selects a 256 MiB presentation budget. Splot-owned buffers use
-    /// fallible allocation; upstream plan creation still relies on the standard allocator after
-    /// Splot's preflight limit check.
+    /// The byte limit covers the canvas, blend row scratch, temporary full-segment and alpha planes, resampling working scratch, and estimated coefficient-plan storage. An unlimited decode byte threshold selects a 256 MiB presentation budget. Splot-owned buffers use fallible allocation; upstream plan creation still relies on the standard allocator after Splot's preflight limit check.
     #[must_use]
     pub fn new(limits: DecodeLimits) -> Self {
         let limits = match limits.max_decoded_frame_bytes() {
@@ -310,8 +297,7 @@ impl AtlasCompositor {
 
     /// Returns this compositor with its presentation resampling filter updated.
     ///
-    /// Accepts either [`AtlasResamplingFilter`] or any [`ResamplingFunction`] directly.
-    /// Changing the filter drops incompatible cached plans and filtered temporaries.
+    /// Accepts either [`AtlasResamplingFilter`] or any [`ResamplingFunction`] directly. Changing the filter drops incompatible cached plans and filtered temporaries.
     #[must_use]
     pub fn with_resampling_filter(mut self, filter: impl Into<AtlasResamplingFilter>) -> Self {
         self.set_resampling_filter(filter);
@@ -336,29 +322,15 @@ impl AtlasCompositor {
         self.filter
     }
 
-    /// Composes one group of pictures that share a global layout and a presentation timestamp.
-    /// Separate decoders must use a common time base and matching atlas contents, origin and source offset.
+    /// Composes one group of pictures that share a global layout and a presentation timestamp. Separate decoders must use a common time base and matching atlas contents, origin and source offset.
     ///
-    /// This operation selects limited-range BT.709 YCbCr. It interprets unspecified color as BT.709.
-    /// All textures must use the same bit depth and chroma format. Alpha can use either bit depth.
+    /// This operation selects limited-range BT.709 YCbCr. It interprets unspecified color as BT.709. All textures must use the same bit depth and chroma format. Alpha can use either bit depth.
     ///
     /// Resampling policy:
-    /// - [`AtlasResamplingFilter::NEAREST`] (and [`ResamplingFunction::Nearest`]) maps
-    ///   `(output * source_extent) / segment_extent` (floor) via Splot's SIMD row kernel.
-    /// - Every other [`ResamplingFunction`] maps half-sample centers
-    ///   `(output + 0.5) * source_extent / segment_extent - 0.5` over the full declared segment
-    ///   plane before canvas clipping, truncating taps outside the visible source rectangle and
-    ///   renormalizing retained weights (widening support on downscales). It applies separable Q15
-    ///   fixed-point coefficients (`(acc + 16384) >> 15`) in vertical-then-horizontal pass order
-    ///   when both axes scale, saturating to `[0, (1 << bit_depth) - 1]` without limited-range
-    ///   clamping. Same-size planes copy directly without building filter plans.
-    /// - Chroma planes preserve Annex D floor-shifted dimensions and offsets. Alpha streams resample
-    ///   independently to the alpha segment's luma dimensions at alpha's own bit depth, then reuse that
-    ///   mask across luma and subsampled chroma with Annex D.5 blending and full-opacity (`alphaMax`)
-    ///   outside the alpha rectangle.
-    /// - Filtered resampling runs single-threaded with its backend's own CPU feature dispatch
-    ///   (separate from Splot's `SimdBackend`), producing identical Q15 results across scalar, SSE4.1,
-    ///   AVX2, and NEON paths.
+    /// - [`AtlasResamplingFilter::NEAREST`] (and [`ResamplingFunction::Nearest`]) maps `(output * source_extent) / segment_extent` (floor) via Splot's SIMD row kernel.
+    /// - Every other [`ResamplingFunction`] maps half-sample centers `(output + 0.5) * source_extent / segment_extent - 0.5` over the full declared segment plane before canvas clipping, truncating taps outside the visible source rectangle and renormalizing retained weights (widening support on downscales). It applies separable Q15 fixed-point coefficients (`(acc + 16384) >> 15`) in vertical-then-horizontal pass order when both axes scale, saturating to `[0, (1 << bit_depth) - 1]` without limited-range clamping. Same-size planes copy directly without building filter plans.
+    /// - Chroma planes preserve Annex D floor-shifted dimensions and offsets. Alpha streams resample independently to the alpha segment's luma dimensions at alpha's own bit depth, then reuse that mask across luma and subsampled chroma with Annex D.5 blending and full-opacity (`alphaMax`) outside the alpha rectangle.
+    /// - Filtered resampling runs single-threaded with its backend's own CPU feature dispatch (separate from Splot's `SimdBackend`), producing identical Q15 results across scalar, SSE4.1, AVX2, and NEON paths.
     ///
     /// # Errors
     /// Returns immediately if an input is missing, stale, incompatible, or exceeds a limit.

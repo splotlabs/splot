@@ -121,16 +121,13 @@ pub struct BlockTransformCoefficients {
     pub width: usize,
     /// The transform height in coefficients, limited to 32.
     pub height: usize,
-    /// The decoded AV2 `Quant` integers, including implicit zeros.
-    /// Index as `y * width + x`, with DC at index zero.
+    /// The decoded AV2 `Quant` integers, including implicit zeros. Index as `y * width + x`, with DC at index zero.
     pub quantized: Vec<i32>,
-    /// The AV2 § 7.14.4 `Dequant` integers before CCTX or secondary transforms.
-    /// Index as `y * width + x`. The values have unit scale.
+    /// The AV2 § 7.14.4 `Dequant` integers before CCTX or secondary transforms. Index as `y * width + x`. The values have unit scale.
     pub dequantized: Vec<i32>,
     /// AV2 scan indices mapped to raster indices. An all-zero unit has no scan.
     pub scan: Option<&'static [u16]>,
-    /// The decoded extent. Ordinary coding uses a prefix of the scan.
-    /// Forward skip coding uses a suffix of this length.
+    /// The decoded extent. Ordinary coding uses a prefix of the scan. Forward skip coding uses a suffix of this length.
     pub eob: usize,
     /// The component domain of both grids.
     pub domain: BlockCoefficientDomain,
@@ -184,7 +181,6 @@ impl DecodedTransformUnit<'_> {
             details: None,
         })
     }
-
     pub(crate) fn details(&self) -> BlockTransformDetails {
         let has_coefficients = self.coeffs.eob() != 0;
         let plane_tx_type = has_coefficients
@@ -196,7 +192,6 @@ impl DecodedTransformUnit<'_> {
             lossless: self.coeffs.lossless,
         }
     }
-
     pub(super) fn capture_coefficients(
         &self,
         id: BlockTransformId,

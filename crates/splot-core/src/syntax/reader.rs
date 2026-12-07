@@ -11,9 +11,6 @@ use crate::syntax::{
     SyntaxObserver, SyntaxValue,
 };
 
-/// Pairs a [`BitReader`] with a [`SyntaxObserver`] and tracks the root payload
-/// bit origin so sub-readers created via `take_bytes` preserve exact
-/// OBU-payload-relative [`BitSpan`]s.
 pub(crate) struct SyntaxReader<'r, 'a, O: SyntaxObserver + ?Sized> {
     reader: &'r mut BitReader<'a>,
     origin_abs_bit: u64,
@@ -33,8 +30,6 @@ impl<'a> SyntaxReader<'_, 'a, crate::syntax::NoopObserver> {
 }
 
 impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
-    /// Creates a root [`SyntaxReader`] whose [`BitSpan`]s start at `0` for the
-    /// current position of `reader`.
     #[inline]
     pub(crate) fn new(reader: &'r mut BitReader<'a>, observer: &'r mut O) -> Self {
         let origin_abs_bit = reader.abs_bit_offset();
@@ -45,8 +40,6 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         }
     }
 
-    /// Creates a [`SyntaxReader`] sharing an existing `origin_abs_bit` (for
-    /// length-bounded sub-readers produced by [`Self::take_bytes_sub`]).
     #[inline]
     pub(crate) fn with_origin(
         reader: &'r mut BitReader<'a>,
@@ -60,13 +53,11 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         }
     }
 
-    /// Returns the absolute bit origin of the observed payload.
     #[inline]
     pub(crate) const fn origin_abs_bit(&self) -> u64 {
         self.origin_abs_bit
     }
 
-    /// Returns the current bit offset relative to the observed payload start.
     #[inline]
     pub(crate) const fn rel_bit(&self) -> u64 {
         self.reader
@@ -74,19 +65,16 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
             .saturating_sub(self.origin_abs_bit)
     }
 
-    /// Borrows the underlying [`BitReader`] read-only.
     #[inline]
     pub(crate) fn reader(&self) -> &BitReader<'a> {
         self.reader
     }
 
-    /// Borrows the underlying [`BitReader`] mutably.
     #[inline]
     pub(crate) fn reader_mut(&mut self) -> &mut BitReader<'a> {
         self.reader
     }
 
-    /// Borrows the observer mutably.
     #[inline]
     pub(crate) fn observer_mut(&mut self) -> &mut O {
         self.observer
@@ -132,8 +120,6 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         result
     }
 
-    /// Runs `f` inside a named AV2 syntax structure scope, always emitting
-    /// `exit_scope` even on error.
     #[inline]
     pub(crate) fn in_struct<T>(
         &mut self,
@@ -144,8 +130,6 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         self.in_scope(ScopeKind::Structure { name, spec_section }, f)
     }
 
-    /// Runs `f` inside an indexed loop-iteration scope, always emitting
-    /// `exit_scope` even on error.
     #[inline]
     pub(crate) fn in_loop_item<T>(
         &mut self,
@@ -156,7 +140,6 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         self.in_scope(ScopeKind::LoopItem { name, index }, f)
     }
 
-    /// Reports a semantic validation error at `bit_offset` and returns `Err(error)`.
     #[inline]
     pub(crate) fn fail<T>(
         &mut self,
@@ -172,7 +155,6 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         Err(error)
     }
 
-    /// Records an absent field with a boolean inferred default.
     #[inline]
     pub(crate) fn inferred_bool(
         &mut self,
@@ -187,7 +169,6 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         });
     }
 
-    /// Records an absent field with an unsigned integer inferred default.
     #[inline]
     pub(crate) fn inferred_u64(&mut self, name: &'static str, condition: &'static str, value: u64) {
         self.observer.on_field_absent(SyntaxFieldAbsent {
@@ -197,7 +178,6 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         });
     }
 
-    /// Records an absent field with a signed integer inferred default.
     #[inline]
     pub(crate) fn inferred_i64(&mut self, name: &'static str, condition: &'static str, value: i64) {
         self.observer.on_field_absent(SyntaxFieldAbsent {
@@ -207,7 +187,6 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         });
     }
 
-    /// Records a conditionally absent field that has no spec-inferred value.
     #[inline]
     pub(crate) fn absent(&mut self, name: &'static str, condition: &'static str) {
         self.observer.on_field_absent(SyntaxFieldAbsent {
@@ -217,7 +196,74 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         });
     }
 
-    /// Emits a custom-decoded field read (such as `tu(mx)` or `subexp`).
+    #[inline]
+    pub(crate) fn inferred_bools(
+        &mut self,
+        condition: &'static str,
+        fields: &[(&'static str, bool)],
+    ) {
+        if !self.observer.is_noop() {
+            for &(name, value) in fields {
+                self.inferred_bool(name, condition, value);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn inferred_u64s(
+        &mut self,
+        condition: &'static str,
+        fields: &[(&'static str, u64)],
+    ) {
+        if !self.observer.is_noop() {
+            for &(name, value) in fields {
+                self.inferred_u64(name, condition, value);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn absents(&mut self, condition: &'static str, fields: &[&'static str]) {
+        if !self.observer.is_noop() {
+            for &name in fields {
+                self.absent(name, condition);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_flag_or(
+        &mut self,
+        present: bool,
+        name: &'static str,
+        reason: &'static str,
+        default: bool,
+    ) -> Result<bool> {
+        if present {
+            self.read_flag(name)
+        } else {
+            self.inferred_bool(name, reason, default);
+            Ok(default)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_bits_u8_or(
+        &mut self,
+        present: bool,
+        name: &'static str,
+        n: u32,
+        reason: &'static str,
+        default: u8,
+    ) -> Result<u8> {
+        if present {
+            self.read_bits_u8(name, n)
+        } else {
+            self.inferred_u64(name, reason, u64::from(default));
+            Ok(default)
+        }
+    }
+
     #[inline]
     pub(crate) fn emit_read(
         &mut self,
@@ -301,12 +347,41 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
     }
 
     #[inline]
+    pub(crate) fn read_checked_uvlc<T>(
+        &mut self,
+        name: &'static str,
+        map: impl FnOnce(u32) -> Option<T>,
+        err: impl FnOnce(ByteOffset, BitOffset) -> Error,
+    ) -> Result<T> {
+        let (start, offset, bit_offset) = (self.rel_bit(), self.byte_offset(), self.bit_offset());
+        let raw = self.read_uvlc(name)?;
+        match map(raw) {
+            Some(v) => Ok(v),
+            None => self.fail(start, Some(name), err(offset, bit_offset)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_opt_bits_u8(
+        &mut self,
+        present: bool,
+        name: &'static str,
+        n: u32,
+        reason: &'static str,
+    ) -> Result<Option<u8>> {
+        if present {
+            Ok(Some(self.read_bits_u8(name, n)?))
+        } else {
+            self.absent(name, reason);
+            Ok(None)
+        }
+    }
+
+    #[inline]
     pub(crate) fn read_rg(&mut self, name: &'static str, n: u32) -> Result<u32> {
         self.read_elem(name, SyntaxDescriptor::Rg(n), |r| r.read_rg(n))
     }
 
-    /// Splits a length-bounded sub-reader for a child syntax structure without
-    /// emitting a leaf field.
     #[inline]
     pub(crate) fn take_bytes_sub(
         &mut self,
@@ -319,9 +394,6 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
             Err(error) => self.fail(start, Some(field), error),
         }
     }
-
-    /// Reads `n` opaque bytes in order and emits one
-    /// [`SyntaxDescriptor::Bytes`] field covering the full span.
     pub(crate) fn read_raw_bytes(
         &mut self,
         name: &'static str,
@@ -340,8 +412,6 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
         });
         Ok(())
     }
-
-    /// Parses AV2 `byte_alignment()` (§ 5.2.4) and observes each `zero_bit`.
     pub(crate) fn byte_align_zero(&mut self) -> Result<()> {
         if self.observer.is_noop() {
             return self.reader.byte_align_zero();

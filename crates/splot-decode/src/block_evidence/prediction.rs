@@ -66,18 +66,15 @@ pub enum BlockLumaPrediction {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct BlockLumaDirection {
-    /// The angle delta from the decoded joint luma mode, in steps of three degrees.
-    /// DPCM uses a zero delta.
+    /// The angle delta from the decoded joint luma mode, in steps of three degrees. DPCM uses a zero delta.
     pub angle_delta: i8,
-    /// The mapped angle in degrees for the block prediction plan.
-    /// Prediction units can use a different angle because of their own dimensions.
+    /// The mapped angle in degrees for the block prediction plan. Prediction units can use a different angle because of their own dimensions.
     pub angle_degrees: u16,
     /// The selected reference line index. Zero denotes the adjacent line.
     pub reference_line: u8,
     /// The above reference line index after superblock boundary adjustment.
     pub above_reference_line: u8,
-    /// Whether the block prediction plan uses secondary reference-line blending.
-    /// The decoder can disable this blend for individual prediction units.
+    /// Whether the block prediction plan uses secondary reference-line blending. The decoder can disable this blend for individual prediction units.
     pub secondary_reference_line: bool,
 }
 
@@ -135,14 +132,11 @@ pub enum BlockChromaFromLuma {
 pub struct BlockInterPrediction {
     /// The decoded inter mode.
     pub mode: BlockInterMode,
-    /// The available reference identities in predictor order.
-    /// The second entry is absent for single-reference prediction.
+    /// The available reference identities in predictor order. The second entry is absent for single-reference prediction.
     pub references: [Option<BlockReference>; 2],
     /// The block's motion-vector precision before any later refinement.
     pub precision: Option<BlockMotionPrecision>,
-    /// Motion-vector differences decoded from syntax, in predictor order.
-    /// Each component uses eighths of a luma sample.
-    /// A projected joint difference on the other reference is absent.
+    /// Motion-vector differences decoded from syntax, in predictor order. Each component uses eighths of a luma sample. A projected joint difference on the other reference is absent.
     pub motion_differences: [Option<MotionVector>; 2],
     /// The interpolation filter selected for translational prediction.
     pub interpolation: InterpolationFilter,
@@ -211,7 +205,6 @@ impl BlockMotionPrecision {
             MV_PRECISION_HALF_PEL, MV_PRECISION_ONE_PEL, MV_PRECISION_QUARTER_PEL,
             MV_PRECISION_TWO_PEL,
         };
-
         Some(match value {
             MV_PRECISION_EIGHT_PEL => Self::EightPel,
             MV_PRECISION_FOUR_PEL => Self::FourPel,
@@ -320,8 +313,7 @@ pub struct BlockCopyMotion {
     pub difference: Option<MotionVector>,
     /// Whether morph prediction uses the copied samples.
     pub morph: bool,
-    /// The exact source rectangle of an integer luma copy.
-    /// A fractional block vector has no direct-copy rectangle.
+    /// The exact source rectangle of an integer luma copy. A fractional block vector has no direct-copy rectangle.
     pub source: Option<PlaneRect>,
 }
 

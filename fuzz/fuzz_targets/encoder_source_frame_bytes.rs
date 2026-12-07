@@ -18,7 +18,6 @@ fuzz_target!(|data: &[u8]| {
     let strides = [s0, s1, s2].map(|&s| usize::from(s % 20));
     let (a, rest) = rest.split_at(rest.len() / 3);
     let (b, c) = rest.split_at(rest.len() / 2);
-
     let frame = if flags & 2 == 0 {
         SourceFrame::from_u8(&config, 0, [(a, strides[0]), (b, strides[1]), (c, strides[2])])
     } else {

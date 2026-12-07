@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use splot_core::headers::frame::{FrameHeaderCore, FrameReferenceStateView, FrameType};
+use splot_core::headers::frame::{FrameHeaderCore, FrameType, ReferenceHeaderState};
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::span::ByteOffset;
 use splot_core::symbol_encoder::SymbolSink;
@@ -294,8 +294,8 @@ impl EncoderReferences {
 
     /// The reference state the next frame header parses with.
     #[must_use]
-    pub fn header_view(&self) -> FrameReferenceStateView<'_> {
-        self.state.header_view()
+    pub fn header_view(&self) -> &ReferenceHeaderState {
+        &self.state.header_state
     }
 
     /// Whether the frame `core` has the past/future reference pair TIP needs
@@ -364,8 +364,11 @@ impl EncoderReferences {
         let size = core.frame_size?;
         let (list_idx, slot) = encoder_skip_segment_ref(core, &self.state)?;
         let slot_usize = usize::try_from(slot).ok()?;
-        let same_size = self.state.ref_frame_width.get(slot_usize) == Some(&size.width)
-            && self.state.ref_frame_height.get(slot_usize) == Some(&size.height);
+        let same_size = self
+            .state
+            .header_state
+            .slot_facts_or_default(slot_usize)
+            .is_some_and(|f| f.width == size.width && f.height == size.height);
         same_size.then_some((list_idx, slot))
     }
 
@@ -403,18 +406,21 @@ impl EncoderReferences {
         if inter.signal_primary_ref_frame != Some(false) {
             return inter.primary_ref_frame;
         }
+        self.chosen_primary_ref_frame(core)
+    }
+
+    /// The `primary_ref_frame` that § 5.18.2 `choose_primary_secondary_ref_frame`
+    /// derives for `core` under `PRIMARY_REF_CHOOSE` (`PRIMARY_REF_NONE` when
+    /// none qualifies). `None` for a frame without an inter header.
+    pub fn chosen_primary_ref_frame(&self, core: &FrameHeaderCore) -> Option<u8> {
+        let inter = core.inter.as_ref()?;
         let state = &self.state;
         let (derived, _) =
             splot_decode::codec_shared::prediction::inter::cross_frame::choose_primary_secondary_ref_frame(
                 Some(false),
                 None,
                 &inter.ref_frame_idx,
-                &state.ref_is_inter,
-                &state.ref_counter,
-                &state.ref_base_q_idx,
-                &state.ref_order_hint,
-                &state.ref_frame_width,
-                &state.ref_frame_height,
+                &state.header_state,
                 core.quantization_params.map_or(0, |q| q.base_q_idx),
                 i32::try_from(core.display_order_hint().unwrap_or(0)).unwrap_or(i32::MAX),
             );
@@ -458,8 +464,11 @@ impl EncoderReferences {
         let fits = grid.luma_size_log2 == 8
             && saved.shift() + 2 == grid.luma_size_log2
             && (saved.grid_rows(), saved.grid_cols()) == (grid.rows, grid.cols)
-            && self.state.ref_frame_width.get(slot) == Some(&size.width)
-            && self.state.ref_frame_height.get(slot) == Some(&size.height);
+            && self
+                .state
+                .header_state
+                .slot_facts_or_default(slot)
+                .is_some_and(|f| f.width == size.width && f.height == size.height);
         fits.then(|| saved.plane_blocks(plane)).flatten()
     }
 
@@ -843,6 +852,14 @@ impl IntraTileSyntax {
         self.inter
             .as_ref()
             .map_or(0, |inter| inter.tile.num_total_refs())
+    }
+
+    /// Bitmask of active references that lie after the current frame; `0` in an intra frame.
+    #[must_use]
+    pub fn ref_backward_mask(&self) -> u16 {
+        self.inter
+            .as_ref()
+            .map_or(0, |inter| inter.tile.ref_backward_mask())
     }
 
     /// The number of `RefMvIdx` values `NEARMV` and `NEWMV` can code.

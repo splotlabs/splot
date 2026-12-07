@@ -52,7 +52,6 @@ fn default_options_and_limits_are_unlimited() {
             limits.max_loop_restoration_source_reads(),
         ),
     ];
-
     assert_eq!(DecodeOptions::default(), DecodeOptions::DEFAULT);
     assert_eq!(DecodeOptions::default().limits(), DecodeLimits::DEFAULT);
     assert_eq!(limits, DecodeLimits::unlimited());
@@ -206,7 +205,6 @@ fn threshold_lookup_and_field_helpers_route_to_typed_names() {
             15,
         ),
     ];
-
     for (name, getter, expected) in cases {
         assert_eq!(limits.threshold(name), getter);
         assert_eq!(getter, MAX(expected));
@@ -218,7 +216,6 @@ fn limit_checks_are_inclusive() {
     let width_limited =
         DecodeLimits::unlimited().with_max_frame_width(DecodeLimitThreshold::Max(10));
     let zero_limited = DecodeLimits::unlimited().with_max_obus(DecodeLimitThreshold::Max(0));
-
     assert!(
         width_limited
             .check(DecodeLimitName::MaxFrameWidth, 9)
@@ -255,7 +252,6 @@ fn limit_checks_are_inclusive() {
 #[test]
 fn checked_arithmetic_helpers_preserve_metadata() {
     let limits = DecodeLimits::unlimited().with_max_input_bytes(MAX(100));
-
     assert_eq!(
         limits.ensure_mul(DecodeLimitName::MaxInputBytes, 6, 7),
         Ok(DecodeLimitCheck::new(
@@ -284,7 +280,6 @@ fn checked_arithmetic_helpers_preserve_metadata() {
 #[test]
 fn allocation_handoff_checks_limit_then_host_size() {
     let limits = DecodeLimits::unlimited().with_max_input_bytes(MAX(42));
-
     assert_eq!(
         limits.ensure_allocation_len(DecodeLimitName::MaxInputBytes, 42),
         Ok(42usize)
@@ -302,7 +297,6 @@ fn allocation_handoff_reports_platform_size_error() {
     let too_large = isize::MAX as u64 + 1;
     let err =
         DecodeLimits::unlimited().ensure_allocation_len(DecodeLimitName::MaxInputBytes, too_large);
-
     assert_eq!(
         err,
         Err(DecodeLimitError::HostAllocationTooLarge {
@@ -333,7 +327,6 @@ fn limit_errors_are_local_and_not_decoder_diagnostics() {
             actual: isize::MAX as u64 + 1,
         },
     ];
-
     assert_eq!(error, Err(expected));
     assert_eq!(expected.name(), DecodeLimitName::MaxInputBytes);
     assert_eq!(expected.check().map(DecodeLimitCheck::actual), Some(4));

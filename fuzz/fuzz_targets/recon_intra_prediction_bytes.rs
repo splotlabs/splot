@@ -39,7 +39,6 @@ fuzz_target!(|data: &[u8]| {
     } else {
         BitDepth::Ten
     };
-
     match (bit_depth, selector & 0b0000_0010 != 0) {
         (BitDepth::Eight, true) => run_case::<u16>(backend, &mut input, bit_depth),
         (BitDepth::Eight, false) => run_case::<u8>(backend, &mut input, bit_depth),
@@ -71,7 +70,6 @@ fn run_direct_dc_case<T: ReconSample>(input: &mut FuzzInput<'_>, bit_depth: BitD
     let Some(square_size) = square_size_from_input(input) else {
         return;
     };
-
     let edge_selector = input.byte();
     let Some(left) = samples_from_input::<T>(input, rect_size.height(), bit_depth) else {
         return;
@@ -83,13 +81,11 @@ fn run_direct_dc_case<T: ReconSample>(input: &mut FuzzInput<'_>, bit_depth: BitD
     let above_len = maybe_short_len(rect_size.width(), edge_selector & 0b0010_0000 != 0);
     let edges = dc_edges(edge_selector, &left[..left_len], &above[..above_len]);
     let _ = predict_intra_dc_rect_value(bit_depth, rect_size, edges);
-
     let Some(mut rect_output) = output_buffer::<T>(input, rect_size, bit_depth) else {
         return;
     };
     let rect_stride = output_stride(input, rect_size.width());
     let _ = predict_intra_dc_rect_into(bit_depth, rect_size, edges, &mut rect_output, rect_stride);
-
     let _ = predict_intra_dc_subsampled_rect_value(bit_depth, rect_size, edges);
     let Some(mut subsampled_output) = output_buffer::<T>(input, rect_size, bit_depth) else {
         return;
@@ -102,7 +98,6 @@ fn run_direct_dc_case<T: ReconSample>(input: &mut FuzzInput<'_>, bit_depth: BitD
         &mut subsampled_output,
         subsampled_stride,
     );
-
     let Some(square_left) = samples_from_input::<T>(input, square_size.side_len(), bit_depth)
     else {
         return;
@@ -113,7 +108,6 @@ fn run_direct_dc_case<T: ReconSample>(input: &mut FuzzInput<'_>, bit_depth: BitD
     };
     let square_edges = dc_edges(edge_selector, &square_left, &square_above);
     let _ = predict_intra_dc_square_value(bit_depth, square_size, square_edges);
-
     let Some(mut square_output) = output_buffer::<T>(input, square_size.into(), bit_depth) else {
         return;
     };
@@ -148,7 +142,6 @@ fn run_direct_paeth_case<T: ReconSample>(
     let Some(mut output) = output_buffer::<T>(input, size, bit_depth) else {
         return;
     };
-
     let left_len = maybe_short_len(size.height(), selector & 0b0000_0001 != 0);
     let above_len = maybe_short_len(size.width(), selector & 0b0000_0010 != 0);
     let stride = output_stride(input, size.width());
@@ -182,7 +175,6 @@ fn run_direct_smooth_case<T: ReconSample>(
     let Some(mut output) = output_buffer::<T>(input, size, bit_depth) else {
         return;
     };
-
     let left_len = maybe_short_len(size.height() + 1, selector & 0b0000_0001 != 0);
     let above_len = maybe_short_len(size.width() + 1, selector & 0b0000_0010 != 0);
     let stride = output_stride(input, size.width());
@@ -213,7 +205,6 @@ fn run_direct_cardinal_case<T: ReconSample>(input: &mut FuzzInput<'_>, bit_depth
     let Some(mut output) = output_buffer::<T>(input, size, bit_depth) else {
         return;
     };
-
     let left_len = maybe_short_len(size.height(), selector & 0b0000_0001 != 0);
     let above_len = maybe_short_len(size.width(), selector & 0b0000_0010 != 0);
     let direction = cardinal_direction(selector);
@@ -247,7 +238,6 @@ fn run_direct_ibp_dc_case<T: ReconSample>(
     let Some(mut output) = output_buffer::<T>(input, size, bit_depth) else {
         return;
     };
-
     let left_len = maybe_short_len(size.height(), selector & 0b0000_0001 != 0);
     let above_len = maybe_short_len(size.width(), selector & 0b0000_0010 != 0);
     let edges = dc_edges(selector, &left[..left_len], &above[..above_len]);
@@ -275,7 +265,6 @@ fn run_direct_directional_angle_case<T: ReconSample>(
     let Some(mut output) = output_buffer::<T>(input, size, bit_depth) else {
         return;
     };
-
     if selector & 0b0100_0000 != 0 {
         if let Some(invalid) = invalid_sample::<T>(bit_depth) {
             if selector & 0b0000_0001 == 0 {
@@ -285,7 +274,6 @@ fn run_direct_directional_angle_case<T: ReconSample>(
             }
         }
     }
-
     let left_len = maybe_short_len(edge_len, selector & 0b0000_0010 != 0);
     let above_len = maybe_short_len(edge_len, selector & 0b0000_0100 != 0);
     let edges = directional_edges(selector, 3, &left[..left_len], &above[..above_len]);
@@ -323,7 +311,6 @@ fn run_direct_middle_directional_angle_case<T: ReconSample>(
     let Some(mut output) = output_buffer::<T>(input, size, bit_depth) else {
         return;
     };
-
     if selector & 0b0100_0000 != 0 {
         if let Some(invalid) = invalid_sample::<T>(bit_depth) {
             if selector & 0b0000_0001 == 0 {
@@ -333,7 +320,6 @@ fn run_direct_middle_directional_angle_case<T: ReconSample>(
             }
         }
     }
-
     let left_len = maybe_short_len(left_edge_len, selector & 0b0000_0010 != 0);
     let above_len = maybe_short_len(above_edge_len, selector & 0b0000_0100 != 0);
     let edges = middle_directional_angle_edges(selector, &left[..left_len], &above[..above_len]);
@@ -373,7 +359,6 @@ fn run_interior_workspace_case<T: ReconSample>(
         return;
     };
     let _ = workspace.write_rect_with(backend, PlaneId::Y, rect, &samples, width);
-
     if let Ok(edges) = workspace.intra_dc_edges_for_rect(PlaneId::Y, 1, 1, size) {
         let _ = predict_intra_dc_rect_value(bit_depth, size, edges.as_dc_edges());
     }
@@ -408,14 +393,12 @@ fn run_random_workspace_case<T: ReconSample>(
         return;
     };
     let _ = workspace.fill_rect(plane, rect, fill);
-
     let source_stride = output_stride(input, size.width());
     let source_len = row_strided_len(size, source_stride);
     let Some(source) = samples_from_input::<T>(input, source_len, bit_depth) else {
         return;
     };
     let _ = workspace.write_rect_with(backend, plane, rect, &source, source_stride);
-
     predict_workspace_dc(backend, &mut workspace, plane, (x, y), size, bit_depth);
     let _ = workspace.rect_rows(plane, rect).map(|rows| {
         let _: usize = rows.map(<[T]>::len).sum();
@@ -424,8 +407,7 @@ fn run_random_workspace_case<T: ReconSample>(
     let _ = workspace.freeze();
 }
 
-/// The decoder's DC-family path: the workspace edges of the block, each DC
-/// kernel into scratch, then the block write.
+/// The decoder's DC-family path: the workspace edges of the block, each DC kernel into scratch, then the block write.
 fn predict_workspace_dc<T: ReconSample>(
     backend: SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,

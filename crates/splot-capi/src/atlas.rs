@@ -26,28 +26,14 @@ pub struct SplotAtlasInput {
     pub source_offset: u64,
 }
 
-/// Open a decoder with external atlas metadata for random access. The
-/// decoder owns the parsed layouts. It retains no caller pointers.
-/// The final input for each scope and atlas ID takes precedence.
-/// A flush restores these layouts.
+/// Open a decoder with external atlas metadata for random access. The decoder owns the parsed layouts. It retains no caller pointers. The final input for each scope and atlas ID takes precedence. A flush restores these layouts.
 ///
-/// `*out` is an owning output slot and must be initialized to `NULL`. If `out`
-/// is null, unaligned, overlaps `settings` or `inputs`, or already holds a
-/// non-null handle, this returns `SPLOT_EINVAL` and leaves `*out` unchanged.
+/// `*out` is an owning output slot and must be initialized to `NULL`. If `out` is null, unaligned, overlaps `settings` or `inputs`, or already holds a non-null handle, this returns `SPLOT_EINVAL` and leaves `*out` unchanged.
 ///
-/// Returns `SPLOT_EINVAL` for invalid pointers, an occupied `*out`, array
-/// lengths or settings. Returns `SPLOT_EDECODE` for invalid atlas data or a
-/// decoder initialization failure. On error with a valid null-initialized
-/// `*out`, `*out` remains `NULL`, so no `SplotDecoder` is produced and only
-/// `splot_strerror` status text is available.
+/// Returns `SPLOT_EINVAL` for invalid pointers, an occupied `*out`, array lengths or settings. Returns `SPLOT_EDECODE` for invalid atlas data or a decoder initialization failure. On error with a valid null-initialized `*out`, `*out` remains `NULL`, so no `SplotDecoder` is produced and only `splot_strerror` status text is available.
 ///
 /// # Safety
-/// Supply writable, aligned storage initialized to `NULL` (or an existing
-/// handle, which is rejected unchanged) in `out`. Supply initialized, readable
-/// settings. Each nonempty input array must occupy one live allocation.
-/// Supply `count` aligned, initialized descriptors and `size` readable bytes
-/// for each descriptor. Keep all input storage immutable during the call.
-/// Output storage must not overlap any input. A zero count accepts null `inputs`.
+/// Supply writable, aligned storage initialized to `NULL` (or an existing handle, which is rejected unchanged) in `out`. Supply initialized, readable settings. Each nonempty input array must occupy one live allocation. Supply `count` aligned, initialized descriptors and `size` readable bytes for each descriptor. Keep all input storage immutable during the call. Output storage must not overlap any input. A zero count accepts null `inputs`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splot_open_with_atlases(
     out: *mut *mut SplotDecoder,
@@ -123,8 +109,7 @@ impl From<AtlasSegmentMode> for SplotAtlasMode {
 
 /// An optional eight-bit atlas field. Read `value` only when `present` is true.
 ///
-/// Every value `0..=255` is valid when `present` is true (`255` is a valid
-/// segment ID or index in a 256-segment layout, not an absence sentinel).
+/// Every value `0..=255` is valid when `present` is true (`255` is a valid segment ID or index in a 256-segment layout, not an absence sentinel).
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 pub struct SplotAtlasByte {
@@ -145,9 +130,7 @@ impl From<Option<u8>> for SplotAtlasByte {
 
 /// Enhanced-mode (`SPLOT_ATLAS_MODE_ENHANCED`) region grid metadata.
 ///
-/// Meaningful only when `SplotAtlasInfo.has_layout` is true and
-/// `SplotAtlasLayoutInfo.mode == SPLOT_ATLAS_MODE_ENHANCED`; zeroed otherwise.
-/// Array pointers borrow the picture until `splot_picture_unref`.
+/// Meaningful only when `SplotAtlasInfo.has_layout` is true and `SplotAtlasLayoutInfo.mode == SPLOT_ATLAS_MODE_ENHANCED`; zeroed otherwise. Array pointers borrow the picture until `splot_picture_unref`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SplotAtlasEnhancedInfo {
@@ -159,19 +142,15 @@ pub struct SplotAtlasEnhancedInfo {
     pub uniform_spacing: bool,
     /// True when each segment maps implicitly to one region in raster order.
     pub single_region_per_segment: bool,
-    /// Region widths minus one. Uniform spacing has one entry; otherwise
-    /// `region_columns` entries. Null when not in enhanced mode.
+    /// Region widths minus one. Uniform spacing has one entry; otherwise `region_columns` entries. Null when not in enhanced mode.
     pub column_widths_minus_1: *const u32,
-    /// Region heights minus one. Uniform spacing has one entry; otherwise
-    /// `region_rows` entries. Null when not in enhanced mode.
+    /// Region heights minus one. Uniform spacing has one entry; otherwise `region_rows` entries. Null when not in enhanced mode.
     pub row_heights_minus_1: *const u32,
 }
 
 /// Layout metadata for an atlas association.
 ///
-/// Meaningful only when `SplotAtlasInfo.has_layout` is true; zeroed otherwise.
-/// Array pointers borrow the picture's immutable metadata until
-/// `splot_picture_unref`.
+/// Meaningful only when `SplotAtlasInfo.has_layout` is true; zeroed otherwise. Array pointers borrow the picture's immutable metadata until `splot_picture_unref`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SplotAtlasLayoutInfo {
@@ -181,18 +160,15 @@ pub struct SplotAtlasLayoutInfo {
     pub atlas_offset: u64,
     /// Atlas segment mode from AV2 Table 6.11.
     pub mode: SplotAtlasMode,
-    /// True when the atlas signals explicit segment IDs; false when IDs are
-    /// inferred as `0..segment_count`.
+    /// True when the atlas signals explicit segment IDs; false when IDs are inferred as `0..segment_count`.
     pub explicit_segment_ids: bool,
     /// Segment IDs in atlas index order (`segment_count` entries, up to 256).
     pub segment_ids: *const u8,
     /// Number of segments in the layout (`1..=256` when `has_layout` is true).
     pub segment_count: usize,
-    /// Canvas width for `Basic`, `Multistream`, and `MultistreamAlpha`;
-    /// nominal width for `Single`; zero for `Enhanced`.
+    /// Canvas width for `Basic`, `Multistream`, and `MultistreamAlpha`; nominal width for `Single`; zero for `Enhanced`.
     pub width: u64,
-    /// Canvas height for `Basic`, `Multistream`, and `MultistreamAlpha`;
-    /// nominal height for `Single`; zero for `Enhanced`.
+    /// Canvas height for `Basic`, `Multistream`, and `MultistreamAlpha`; nominal height for `Single`; zero for `Enhanced`.
     pub height: u64,
     /// True when the layout specifies a background color.
     pub has_background: bool,
@@ -200,18 +176,13 @@ pub struct SplotAtlasLayoutInfo {
     pub background_rgb: [u8; 3],
     /// True when `SPLOT_ATLAS_MODE_MULTISTREAM_ALPHA` signals alpha segments.
     pub alpha_segments_present: bool,
-    /// Region grid metadata when `mode == SPLOT_ATLAS_MODE_ENHANCED`;
-    /// zeroed for all other modes.
+    /// Region grid metadata when `mode == SPLOT_ATLAS_MODE_ENHANCED`; zeroed for all other modes.
     pub enhanced: SplotAtlasEnhancedInfo,
 }
 
 /// One atlas association for a decoded picture.
 ///
-/// Returned by `splot_picture_atlas_info`. Top-level association fields are
-/// populated on `SPLOT_OK`. Read `layout` only when `has_layout` is true (an
-/// association referencing an omitted optional global layout is valid and sets
-/// `has_layout = false` with `layout` zeroed). Borrowed array pointers inside
-/// `layout` remain valid until `splot_picture_unref`.
+/// Returned by `splot_picture_atlas_info`. Top-level association fields are populated on `SPLOT_OK`. Read `layout` only when `has_layout` is true (an association referencing an omitted optional global layout is valid and sets `has_layout = false` with `layout` zeroed). Borrowed array pointers inside `layout` remain valid until `splot_picture_unref`.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 pub struct SplotAtlasInfo {
@@ -225,15 +196,13 @@ pub struct SplotAtlasInfo {
     pub lcr_offset: u64,
     /// The segment ID associated with this picture.
     pub segment_id: SplotAtlasByte,
-    /// The resolved segment index (`0..=255`) when a layout is available and
-    /// matches `segment_id`.
+    /// The resolved segment index (`0..=255`) when a layout is available and matches `segment_id`.
     pub segment_index: SplotAtlasByte,
     /// The LCR priority order for this association.
     pub priority_order: SplotAtlasByte,
     /// The LCR rendering method for this association.
     pub rendering_method: SplotAtlasByte,
-    /// True when `layout` is populated; false when the bitstream omits an
-    /// optional global layout.
+    /// True when `layout` is populated; false when the bitstream omits an optional global layout.
     pub has_layout: bool,
     /// Layout metadata when `has_layout` is true; zeroed otherwise.
     pub layout: SplotAtlasLayoutInfo,
@@ -241,18 +210,10 @@ pub struct SplotAtlasInfo {
 
 /// Mode-dependent geometry and source of one indexed segment.
 ///
-/// Returned by `splot_picture_atlas_segment`. Populated fields depend on
-/// `SplotAtlasLayoutInfo.mode`:
-/// - `SPLOT_ATLAS_MODE_BASIC`, `SPLOT_ATLAS_MODE_MULTISTREAM`, and
-///   `SPLOT_ATLAS_MODE_MULTISTREAM_ALPHA`: pixel rectangle (`x`, `y`, `width`,
-///   `height`), `input_stream_id`, and `alpha` (for `MultistreamAlpha`).
-/// - `SPLOT_ATLAS_MODE_ENHANCED` with `!enhanced.single_region_per_segment`:
-///   explicit region coordinates (`top_left_region_column`,
-///   `top_left_region_row`, `bottom_right_region_column_off`,
-///   `bottom_right_region_row_off`).
-/// - `SPLOT_ATLAS_MODE_SINGLE` and implicit `SPLOT_ATLAS_MODE_ENHANCED`
-///   (`enhanced.single_region_per_segment == true`): validly return `SPLOT_OK`
-///   with all geometry fields zeroed.
+/// Returned by `splot_picture_atlas_segment`. Populated fields depend on `SplotAtlasLayoutInfo.mode`:
+/// - `SPLOT_ATLAS_MODE_BASIC`, `SPLOT_ATLAS_MODE_MULTISTREAM`, and `SPLOT_ATLAS_MODE_MULTISTREAM_ALPHA`: pixel rectangle (`x`, `y`, `width`, `height`), `input_stream_id`, and `alpha` (for `MultistreamAlpha`).
+/// - `SPLOT_ATLAS_MODE_ENHANCED` with `!enhanced.single_region_per_segment`: explicit region coordinates (`top_left_region_column`, `top_left_region_row`, `bottom_right_region_column_off`, `bottom_right_region_row_off`).
+/// - `SPLOT_ATLAS_MODE_SINGLE` and implicit `SPLOT_ATLAS_MODE_ENHANCED` (`enhanced.single_region_per_segment == true`): validly return `SPLOT_OK` with all geometry fields zeroed.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 pub struct SplotAtlasSegment {
@@ -280,23 +241,12 @@ pub struct SplotAtlasSegment {
 
 /// Read association `index` from a live picture's immutable atlas snapshot.
 ///
-/// `*out` is a plain borrowed view output (no ownership transfer and no release
-/// required); writable, aligned, uninitialized storage is permitted. Success
-/// writes the full view. Array pointers in `out->layout` borrow `picture`'s
-/// immutable metadata and remain valid until the caller releases that picture
-/// reference with `splot_picture_unref` (including after in-band layout
-/// replacement, `splot_flush`, and `splot_close`).
+/// `*out` is a plain borrowed view output (no ownership transfer and no release required); writable, aligned, uninitialized storage is permitted. Success writes the full view. Array pointers in `out->layout` borrow `picture`'s immutable metadata and remain valid until the caller releases that picture reference with `splot_picture_unref` (including after in-band layout replacement, `splot_flush`, and `splot_close`).
 ///
-/// Returns `SPLOT_EINVAL` for a null, unaligned, or overlapping `out` (leaving
-/// overlapping storage untouched), or for a null, unaligned, or empty `picture`
-/// or an `index` outside the picture's associations (zeroing a valid
-/// non-overlapping `*out`).
+/// Returns `SPLOT_EINVAL` for a null, unaligned, or overlapping `out` (leaving overlapping storage untouched), or for a null, unaligned, or empty `picture` or an `index` outside the picture's associations (zeroing a valid non-overlapping `*out`).
 ///
 /// # Safety
-/// `picture` is null or points to a live or empty `SplotPicture` that stays
-/// alive and is not concurrently released during this call. `out` is null or
-/// points to writable, aligned storage for one `SplotAtlasInfo` that does not
-/// overlap `picture`.
+/// `picture` is null or points to a live or empty `SplotPicture` that stays alive and is not concurrently released during this call. `out` is null or points to writable, aligned storage for one `SplotAtlasInfo` that does not overlap `picture`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splot_picture_atlas_info(
     picture: *const SplotPicture,
@@ -389,25 +339,14 @@ impl From<&AtlasAssociation> for SplotAtlasInfo {
     }
 }
 
-/// Read one segment of association `index` from a live picture's immutable
-/// atlas snapshot.
+/// Read one segment of association `index` from a live picture's immutable atlas snapshot.
 ///
-/// `*out` is a plain borrowed view output (no ownership transfer and no release
-/// required); writable, aligned, uninitialized storage is permitted. Success
-/// writes the full view. For `SPLOT_ATLAS_MODE_SINGLE` and implicit
-/// `SPLOT_ATLAS_MODE_ENHANCED` (`enhanced.single_region_per_segment == true`),
-/// this succeeds with `SPLOT_OK` and zeroed geometry fields.
+/// `*out` is a plain borrowed view output (no ownership transfer and no release required); writable, aligned, uninitialized storage is permitted. Success writes the full view. For `SPLOT_ATLAS_MODE_SINGLE` and implicit `SPLOT_ATLAS_MODE_ENHANCED` (`enhanced.single_region_per_segment == true`), this succeeds with `SPLOT_OK` and zeroed geometry fields.
 ///
-/// Returns `SPLOT_EINVAL` for a null, unaligned, or overlapping `out` (leaving
-/// overlapping storage untouched), or for a null, unaligned, or empty `picture`,
-/// an unavailable layout, or an index outside either array (zeroing a valid
-/// non-overlapping `*out`).
+/// Returns `SPLOT_EINVAL` for a null, unaligned, or overlapping `out` (leaving overlapping storage untouched), or for a null, unaligned, or empty `picture`, an unavailable layout, or an index outside either array (zeroing a valid non-overlapping `*out`).
 ///
 /// # Safety
-/// `picture` is null or points to a live or empty `SplotPicture` that stays
-/// alive and is not concurrently released during this call. `out` is null or
-/// points to writable, aligned storage for one `SplotAtlasSegment` that does
-/// not overlap `picture`.
+/// `picture` is null or points to a live or empty `SplotPicture` that stays alive and is not concurrently released during this call. `out` is null or points to writable, aligned storage for one `SplotAtlasSegment` that does not overlap `picture`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splot_picture_atlas_segment(
     picture: *const SplotPicture,

@@ -32,20 +32,17 @@ fuzz_target!(|data: &[u8]| {
     let Some((payload_len_seed, rest)) = rest.split_first() else {
         return;
     };
-
     let payload_len = usize::from(*payload_len_seed).min(MAX_PAYLOAD_BYTES);
     let payload_len = payload_len.min(rest.len());
     let (payload, rest) = rest.split_at(payload_len);
     let Some((op_count_seed, ops)) = rest.split_first() else {
         return;
     };
-
     let config = if flags & UPDATE_MODE_FLAG == 0 {
         SymbolDecoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Disabled)
     } else {
         SymbolDecoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Enabled)
     };
-
     let Ok(mut decoder) = SymbolDecoder::with_config(payload, config) else {
         return;
     };
@@ -53,11 +50,9 @@ fuzz_target!(|data: &[u8]| {
     let Ok(mut trusted) = SymbolDecoder::with_config(payload, trusted_config) else {
         return;
     };
-
     let mut cursor = ops.iter().copied();
     let op_count = 1 + usize::from(*op_count_seed % MAX_OPS as u8);
     let mut previous_checkpoint = decoder.checkpoint();
-
     for _ in 0..op_count {
         let op = cursor.next().unwrap_or(0) % 7;
         match op {
@@ -141,7 +136,6 @@ fn assert_valid_cdf_after_read(mode: CdfUpdateMode, before: &[i32], after: &[i32
     if mode == CdfUpdateMode::Disabled {
         assert_eq!(after, before);
     }
-
     let n = after.len() - 1;
     for index in 0..n - 1 {
         let value = after[index];

@@ -2,14 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Text and JSON output-control snapshots (CLI-VALIDATE-OUTPUT-CONTROLS).
-//! Capped and summary-only reports retain the full report exit code.
 
 #![expect(clippy::expect_used)]
 
 use std::path::Path;
 use std::process::Command;
 
-/// Runs `splot validate <extra...> <fixture>` and returns `(exit_code, stdout)`.
 fn validate(fixture: &str, extra: &[&str]) -> (Option<i32>, String) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures")

@@ -24,7 +24,6 @@ use crate::{DecodeLimits, DecodeOptions, DecodePlannedObu};
 
 type OnSkippedTuFn<'a> = dyn FnMut(&UnitBytes, &[ObuEnvelope<'_>], bool, bool) -> Result<()> + 'a;
 
-/// The temporal units the frame loop reads frame units from, one at a time.
 pub(super) struct RuntimeStream<'a> {
     source: &'a mut dyn UnitSource,
     buffers: &'a mut Vec<std::sync::Arc<Vec<u8>>>,
@@ -52,31 +51,24 @@ impl<'a> RuntimeStream<'a> {
             scan: CandidateScan::new(options),
         }
     }
-
     pub(super) const fn layer_filter(&self) -> &ActiveLayerFilter {
         self.scan.layer_filter()
     }
-
     pub(super) fn ivf_header(&self) -> Option<IvfHeader> {
         self.source.ivf_header()
     }
-
     pub(super) fn frame_rate(&self) -> PipelineFrameRate {
         self.ivf_header().map_or(
             PipelineFrameRate::ANNEX_B_DEFAULT,
             PipelineFrameRate::from_ivf_header,
         )
     }
-
-    /// The caller data of the current unit.
     pub(super) fn props(&self) -> crate::DataProps {
         self.current
             .as_ref()
             .map_or_else(crate::DataProps::default, |unit| unit.props)
     }
 
-    /// Makes the next unit current; `false` at end of input. While the input
-    /// is idle, `settle` hands over the frames still decoding on request.
     fn advance(&mut self, settle: &mut dyn FnMut() -> Result<()>) -> Result<bool> {
         while self.source.await_input() {
             settle()?;
@@ -90,8 +82,6 @@ impl<'a> RuntimeStream<'a> {
         }
         Ok(true)
     }
-
-    /// The first unit, or `None` when the input holds none.
     pub(super) fn first_unit(&mut self) -> Result<Option<UnitBytes>> {
         Ok(self
             .advance(&mut || Ok(()))?
@@ -99,7 +89,6 @@ impl<'a> RuntimeStream<'a> {
             .flatten())
     }
 
-    /// The next frame candidate in the current unit, planned again.
     fn next_in_unit(&mut self) -> Result<Option<(DecodePlannedObu, UnitBytes)>> {
         let Some(unit) = &self.current else {
             return Ok(None);
@@ -109,9 +98,6 @@ impl<'a> RuntimeStream<'a> {
             .next(unit.bytes.view(), unit.ivf_frame, self.limits)?
             .map(|found| (found, unit.bytes.clone())))
     }
-
-    /// The leading unit's first frame candidate. A scan error comes back at
-    /// once; a missing candidate waits for the frame-unit checks.
     pub(super) fn first_candidate(&mut self) -> Result<Result<DecodePlannedObu>> {
         Ok(self
             .next_in_unit()?
@@ -124,7 +110,6 @@ impl<'a> RuntimeStream<'a> {
                 )
             }))
     }
-
     pub(super) fn unit_only_filtered_unselected_xlayer<'b>(
         &self,
         unit: &'b UnitBytes,
@@ -154,11 +139,9 @@ impl<'a> RuntimeStream<'a> {
         }
         saw_unselected_xlayer_frame
     }
-
     pub(super) const fn checked_rap_flags(&self) -> Option<(bool, bool)> {
         self.checked_rap_flags
     }
-
     pub(super) fn has_unfiltered_multistream_rap(&self, unit: &UnitBytes) -> Result<bool> {
         if self.scan.layer_filter().extended_filtering_disabled() {
             return Ok(false);
@@ -168,11 +151,6 @@ impl<'a> RuntimeStream<'a> {
         validate_tu_multistream_order(&obus)?;
         Ok(find_multistream_leading_rap_unit(&obus).is_some())
     }
-
-    /// The next frame candidate and the unit holding it; `None` at end of
-    /// input. Each unit read on the way is checked as a key frame unit when
-    /// the candidate is a closed-loop key, else in inter order. Units after
-    /// the last candidate are not checked. `settle` is for [`Self::advance`].
     pub(super) fn candidate(
         &mut self,
         storage: &mut Vec<ObuEnvelope<'static>>,
@@ -206,8 +184,6 @@ impl<'a> RuntimeStream<'a> {
             fresh = true;
         }
     }
-
-    /// The selected OBUs of `unit`, parsed into `buffer`.
     pub(super) fn obus<'s, 'u>(
         &self,
         unit: &'u UnitBytes,
@@ -217,7 +193,6 @@ impl<'a> RuntimeStream<'a> {
         self.retain_selected_obus(buffer);
         Ok(buffer)
     }
-
     pub(super) fn leading_obus<'s, 'u>(
         &self,
         unit: &'u UnitBytes,
@@ -233,7 +208,6 @@ impl<'a> RuntimeStream<'a> {
         let filter = self.scan.layer_filter();
         buffer.retain(|envelope| filter.is_obu_selected(envelope.header));
     }
-
     pub(super) fn inter_envelope<'o>(
         &self,
         obus: &'o [ObuEnvelope<'o>],
@@ -413,7 +387,6 @@ fn missing_key_ivf_obu(offset: Option<ByteOffset>) -> crate::DecodeError {
     )
 }
 
-/// The prefix and frame OBU of an inter `candidate` inside IVF record `record`.
 pub(crate) fn ivf_inter_envelope<'a>(
     obus: &'a [ObuEnvelope<'a>],
     record: usize,

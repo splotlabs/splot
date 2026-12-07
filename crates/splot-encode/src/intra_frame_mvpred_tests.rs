@@ -101,7 +101,7 @@ fn temporal_candidates_reach_the_first_leaf_of_a_frame() {
         );
         let core = plan
             .header(
-                &coder.view,
+                &coder.sequence,
                 &coder.references,
                 110,
                 &FrameFilterParams::default(),
@@ -149,7 +149,7 @@ fn rollback_restores_the_reference_mv_bank() {
     );
     let filters = FrameFilterParams::default();
     let core = plan
-        .header(&coder.view, &coder.references, 110, &filters, tools)
+        .header(&coder.sequence, &coder.references, 110, &filters, tools)
         .unwrap();
     let mut writer = KeyFrameTileWriter::new(&coder.sequence, &core, &coder.references, 0).unwrap();
     let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();

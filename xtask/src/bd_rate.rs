@@ -3,13 +3,7 @@
 
 //! Local luma BD-rate (`cargo xtask bd-rate`).
 //!
-//! Encodes one 8-bit or 10-bit 4:2:0 Y4M clip (default: the synthetic
-//! `encode-perf` clip) at four or more QPs with the release `splot`, and the
-//! same QPs with the anchor: `avmenc` (path in `AVMENC`) or, with
-//! `--baseline`, another `splot` binary that takes the same `--encoder-arg`s.
-//! Every stream is decoded by `splot decode`, its luma PSNR is measured
-//! against the source, and the BD-rate of `splot` against the anchor is
-//! printed (negative = fewer bits at equal PSNR). Local only; never in CI.
+//! Encodes one 8-bit or 10-bit 4:2:0 Y4M clip (default: the synthetic `encode-perf` clip) at four or more QPs with the release `splot`, and the same QPs with the anchor: `avmenc` (path in `AVMENC`) or, with `--baseline`, another `splot` binary that takes the same `--encoder-arg`s. Every stream is decoded by `splot decode`, its luma PSNR is measured against the source, and the BD-rate of `splot` against the anchor is printed (negative = fewer bits at equal PSNR). Local only; never in CI.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -46,9 +40,7 @@ enum Encoder<'a> {
 /// Runs the BD-rate comparison.
 ///
 /// # Errors
-/// Returns an error for fewer than four QPs, a clip that is not 8-bit or
-/// 10-bit 4:2:0, a missing anchor, encoder arguments with the `avmenc` anchor,
-/// or a failed encode or decode.
+/// Returns an error for fewer than four QPs, a clip that is not 8-bit or 10-bit 4:2:0, a missing anchor, encoder arguments with the `avmenc` anchor, or a failed encode or decode.
 pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
     if options.qps.len() < 4 {
         bail!("bd-rate needs at least four --qp values");
@@ -115,8 +107,7 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
     Ok(())
 }
 
-/// A new directory `run-<pid>` (or `run-<pid>-<n>` for the first free `n`)
-/// under `parent`, created exclusively so no other run shares it.
+/// A new directory `run-<pid>` (or `run-<pid>-<n>` for the first free `n`) under `parent`, created exclusively so no other run shares it.
 fn run_directory(parent: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     let pid = std::process::id();
@@ -298,9 +289,7 @@ fn luma_psnr(source: &Luma, decoded: &Luma) -> Result<f64> {
     Ok(sum / source.planes.len() as f64)
 }
 
-/// The Bjontegaard rate difference of `test` against `anchor` in percent:
-/// a least-squares cubic of log rate over PSNR per curve, averaged over the
-/// shared PSNR range. Points are `(rate, psnr)`; `None` without overlap.
+/// The Bjontegaard rate difference of `test` against `anchor` in percent: a least-squares cubic of log rate over PSNR per curve, averaged over the shared PSNR range. Points are `(rate, psnr)`; `None` without overlap.
 fn bd_rate(anchor: &[(f64, f64)], test: &[(f64, f64)]) -> Option<f64> {
     let range = |points: &[(f64, f64)]| {
         points
@@ -361,7 +350,6 @@ fn cubic_fit(points: &[(f64, f64)]) -> Option<[f64; 4]> {
 #[cfg(test)]
 mod tests {
     use super::{Luma, bd_rate, luma_psnr, run_directory, y4m_luma};
-
     #[test]
     fn each_run_gets_a_new_directory() {
         let parent = std::env::temp_dir().join(format!("splot-bd-rate-{}", std::process::id()));
@@ -371,10 +359,6 @@ mod tests {
         assert!(first.is_dir() && second.is_dir());
         std::fs::remove_dir_all(&parent).unwrap();
     }
-
-    /// A Y4M clip of `colour`, `width x height`, with `frames` of
-    /// `bytes_per_sample`-byte samples: luma `k` of frame `f` is `f * 100 + k`
-    /// and chroma is `7`.
     fn y4m(colour: &str, (width, height): (usize, usize), frames: usize, bytes: usize) -> Vec<u8> {
         let mut data = format!("YUV4MPEG2 W{width} H{height} F25:1 C{colour}\n").into_bytes();
         let chroma = 2 * width.div_ceil(2) * height.div_ceil(2);
@@ -389,7 +373,6 @@ mod tests {
         }
         data
     }
-
     #[test]
     fn ten_bit_clips_read_and_measure_at_their_peak() {
         let clip = y4m("420p10", (3, 3), 2, 2);
@@ -431,7 +414,6 @@ mod tests {
         assert_eq!((paldv.max, paldv.planes.len()), (255, 2));
         assert_eq!(paldv.planes[1], (100..109).collect::<Vec<u16>>());
     }
-
     #[test]
     fn bd_rate_of_a_scaled_curve_is_the_scale() {
         let anchor = [(100.0, 30.0), (200.0, 33.0), (400.0, 36.0), (800.0, 39.0)];

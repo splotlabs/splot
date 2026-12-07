@@ -34,11 +34,9 @@ fn expected_mono_y4m_header() -> &'static [u8] {
 #[test]
 fn minimal_fixture_decodes_to_exact_y4m_bytes() {
     let mut bytes = Vec::new();
-
     context(ThreadCount::from(1usize))
         .decode_y4m_bytes(MINIMAL_FIXTURE, DecodeOptions::default(), &mut bytes)
         .unwrap();
-
     assert_eq!(bytes, expected_minimal_y4m());
 }
 
@@ -49,11 +47,9 @@ fn empty_ivf_y4m_fails_with_typed_empty_frame_set_error() {
         DecodeLimits::default().with_max_output_frames(DecodeLimitThreshold::Max(0)),
     );
     let mut bytes = Vec::new();
-
     let error = context(ThreadCount::from(1usize))
         .decode_y4m_bytes(&input, options, &mut bytes)
         .unwrap_err();
-
     assert!(bytes.is_empty());
     assert!(matches!(
         error,
@@ -67,11 +63,9 @@ fn empty_ivf_y4m_fails_with_typed_empty_frame_set_error() {
 #[test]
 fn raw_annex_b_payload_y4m_requires_frame_rate() {
     let mut bytes = Vec::new();
-
     let error = context(ThreadCount::from(1usize))
         .decode_y4m_bytes(&MINIMAL_FIXTURE[44..], DecodeOptions::default(), &mut bytes)
         .unwrap_err();
-
     assert!(bytes.is_empty());
     assert!(matches!(
         error,
@@ -91,14 +85,12 @@ fn raw_annex_b_payload_decodes_to_exact_y4m_with_frame_rate() {
     let options = DecodeOptions::default().with_y4m_frame_rate_override(Some(frame_rate));
     let mut raw = Vec::new();
     let mut bytes = Vec::new();
-
     context(ThreadCount::from(1usize))
         .decode_raw_bytes(FIXTURE, DecodeOptions::default(), &mut raw)
         .unwrap();
     context(ThreadCount::from(1usize))
         .decode_y4m_bytes(FIXTURE, options, &mut bytes)
         .unwrap();
-
     assert_eq!(raw.len(), 2 * 6_144);
     let mut expected = b"YUV4MPEG2 W64 H64 F24000:1001 Ip A0:0 C420\n".to_vec();
     for frame in raw.chunks_exact(6_144) {
@@ -113,11 +105,9 @@ fn caller_frame_rate_overrides_ivf_timebase() {
     let frame_rate = Y4mFrameRate::new(24_000, 1_001).unwrap();
     let options = DecodeOptions::default().with_y4m_frame_rate_override(Some(frame_rate));
     let mut bytes = Vec::new();
-
     context(ThreadCount::from(1usize))
         .decode_y4m_bytes(MINIMAL_FIXTURE, options, &mut bytes)
         .unwrap();
-
     let mut expected = b"YUV4MPEG2 W64 H64 F24000:1001 Ip A0:0 C420\nFRAME\n".to_vec();
     expected.extend_from_slice(include_bytes!(
         "../../../../tests/conformance/vectors/valid/syn-flat-intra-64x64-minimal.raw"
@@ -129,14 +119,12 @@ fn caller_frame_rate_overrides_ivf_timebase() {
 fn monochrome_fixture_decodes_to_luma_only_y4m_bytes() {
     let mut raw = Vec::new();
     let mut bytes = Vec::new();
-
     context(ThreadCount::from(1usize))
         .decode_raw_bytes(MONO_FIXTURE, DecodeOptions::default(), &mut raw)
         .unwrap();
     context(ThreadCount::from(1usize))
         .decode_y4m_bytes(MONO_FIXTURE, DecodeOptions::default(), &mut bytes)
         .unwrap();
-
     let header = expected_mono_y4m_header();
     assert_eq!(&bytes[..header.len()], header);
     assert_eq!(&bytes[header.len()..], raw.as_slice());
@@ -149,11 +137,9 @@ fn zero_ivf_timebase_fails_as_y4m_output_diagnostic_before_writer_success() {
         minimal_fixture_with_timebase(1, 0),
     ] {
         let mut bytes = Vec::new();
-
         let error = context(ThreadCount::from(1usize))
             .decode_y4m_bytes(&input, DecodeOptions::default(), &mut bytes)
             .unwrap_err();
-
         assert!(bytes.is_empty());
         assert!(matches!(
             error,
@@ -162,7 +148,6 @@ fn zero_ivf_timebase_fails_as_y4m_output_diagnostic_before_writer_success() {
             } if source.operation().as_str() == "serialize_y4m"
                 && source.source_kind() == "y4m"
         ));
-
         let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
         assert_eq!(report.diagnostic.rule_id, OUTPUT_ERROR_RULE_ID);
         assert_eq!(report.diagnostic.spec_section, None);
@@ -183,7 +168,6 @@ fn zero_ivf_timebase_fails_as_y4m_output_diagnostic_before_writer_success() {
 fn caller_frame_rate_rescues_zero_ivf_timebase() {
     let frame_rate = Y4mFrameRate::new(30, 1).unwrap();
     let options = DecodeOptions::default().with_y4m_frame_rate_override(Some(frame_rate));
-
     for input in [
         minimal_fixture_with_timebase(0, 30),
         minimal_fixture_with_timebase(1, 0),
@@ -206,7 +190,6 @@ fn y4m_output_is_deterministic_across_thread_policies() {
         bytes
     };
     let expected = expected_minimal_y4m();
-
     assert_eq!(decode(ThreadCount::from(1usize)), expected);
     assert_eq!(decode(ThreadCount::Auto), expected);
     assert_eq!(decode(ThreadCount::from(2usize)), expected);
@@ -215,21 +198,17 @@ fn y4m_output_is_deterministic_across_thread_policies() {
 #[test]
 fn caller_writer_io_error_maps_to_output_diagnostic() {
     struct FailingWriter;
-
     impl io::Write for FailingWriter {
         fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
             Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed writer"))
         }
-
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
-
     let error = context(ThreadCount::from(1usize))
         .decode_y4m_bytes(MINIMAL_FIXTURE, DecodeOptions::default(), FailingWriter)
         .unwrap_err();
-
     assert!(matches!(
         error,
         DecodeError::Output {
@@ -237,7 +216,6 @@ fn caller_writer_io_error_maps_to_output_diagnostic() {
         } if source.operation().as_str() == "write_y4m_stream"
             && source.source_kind() == "io"
     ));
-
     let report = DecodeDiagnosticReport::from_decode_error(&error).unwrap();
     assert_eq!(report.diagnostic.rule_id, OUTPUT_ERROR_RULE_ID);
     assert_eq!(report.diagnostic.spec_section, None);

@@ -475,18 +475,15 @@ fn lanczos3_fractional_impulse_qualification_matches_independent_oracle() {
         "ideal={}",
         ideal_15[5]
     );
-
     let actual_h =
         run_single_plane_filter(AtlasResamplingFilter::LANCZOS3, view(&src_15, 15, 1), 10, 1);
     let oracle_h = oracle_resample_q15(&src_15, 15, 1, 10, 1, AtlasResamplingFilter::LANCZOS3, 10);
     assert_eq!(actual_h, oracle_h);
     assert_eq!(actual_h[5], 2);
-
     let actual_v =
         run_single_plane_filter(AtlasResamplingFilter::LANCZOS3, view(&src_15, 1, 15), 1, 10);
     assert_eq!(actual_v, oracle_h);
     assert_eq!(actual_v[5], 2);
-
     let mut src_2d = vec![0u16; 15 * 15];
     for y in 0..15 {
         src_2d[y * 15 + 12] = 1023;
@@ -501,7 +498,6 @@ fn lanczos3_fractional_impulse_qualification_matches_independent_oracle() {
         oracle_resample_q15(&src_2d, 15, 15, 10, 10, AtlasResamplingFilter::LANCZOS3, 10);
     assert_eq!(actual_2d, oracle_2d);
     assert_eq!(actual_2d[5 * 10 + 5], 2);
-
     let mut src_14 = vec![0u16; 14];
     src_14[8] = 1023;
     let actual_14 =
@@ -511,7 +507,6 @@ fn lanczos3_fractional_impulse_qualification_matches_independent_oracle() {
         oracle_resample_q15(&src_14, 14, 1, 10, 1, AtlasResamplingFilter::LANCZOS3, 10)
     );
     assert_eq!(actual_14[3], 14);
-
     let mut src_16 = vec![0u16; 16];
     src_16[13] = 1023;
     let actual_16 =
@@ -520,7 +515,6 @@ fn lanczos3_fractional_impulse_qualification_matches_independent_oracle() {
         actual_16,
         oracle_resample_q15(&src_16, 16, 1, 10, 1, AtlasResamplingFilter::LANCZOS3, 10)
     );
-
     let mut src_10 = vec![0u16; 10];
     src_10[6] = 1023;
     let actual_up =
@@ -554,14 +548,12 @@ fn bilinear_and_lanczos3_planes_match_oracle_across_depths_ratios_and_patterns()
                 out8.iter().all(|&v| v == 173),
                 "{filter:?} {sw}x{sh}->{dw}x{dh}"
             );
-
             let flat10 = vec![777u16; sw * sh];
             let out10 = run_single_plane_filter(filter, view(&flat10, sw, sh), dw, dh);
             assert!(
                 out10.iter().all(|&v| v == 777),
                 "{filter:?} {sw}x{sh}->{dw}x{dh}"
             );
-
             let pat8: Vec<u8> = (0..sw * sh)
                 .map(|i| match i % 5 {
                     1 | 3 => 255,
@@ -573,7 +565,6 @@ fn bilinear_and_lanczos3_planes_match_oracle_across_depths_ratios_and_patterns()
             let got8 = run_single_plane_filter(filter, view(&pat8, sw, sh), dw, dh);
             let exp8 = oracle_resample_q15(&pat8_u16, sw, sh, dw as usize, dh as usize, filter, 8);
             assert_eq!(got8, exp8, "{filter:?} 8b {sw}x{sh}->{dw}x{dh}");
-
             let pat10: Vec<u16> = (0..sw * sh)
                 .map(|i| match i % 5 {
                     1 | 3 => 1023,
@@ -586,7 +577,6 @@ fn bilinear_and_lanczos3_planes_match_oracle_across_depths_ratios_and_patterns()
             assert_eq!(got10, exp10, "{filter:?} 10b {sw}x{sh}->{dw}x{dh}");
         }
     }
-
     let step8 = [16u8, 16, 16, 16, 235, 235, 235, 235];
     let up8 = run_single_plane_filter(AtlasResamplingFilter::LANCZOS3, view(&step8, 8, 1), 16, 1);
     assert!(
@@ -598,7 +588,6 @@ fn bilinear_and_lanczos3_planes_match_oracle_across_depths_ratios_and_patterns()
         "expected overshoot above 235: {up8:?}"
     );
     assert!(up8.iter().all(|&v| v <= 255));
-
     let step10 = [64u16, 64, 64, 64, 940, 940, 940, 940];
     let up10 = run_single_plane_filter(AtlasResamplingFilter::LANCZOS3, view(&step10, 8, 1), 16, 1);
     assert!(
@@ -656,7 +645,6 @@ fn cropped_strided_padding_never_enters_filter_support() {
             );
             assert_eq!(lo8, base8);
             assert_eq!(hi8, base8);
-
             let base10 = run_single_plane_filter(filter, view(&tight10, vis_w, vis_h), dw, dh);
             let lo10 = run_single_plane_filter(
                 filter,
@@ -699,7 +687,6 @@ fn filtered_clipping_chroma_shifts_and_cross_depth_alpha_match_full_segment_poli
         let mut temp = Storage::default();
         let mut alpha_row = Storage::default();
         let mut scale_scratch = Storage::default();
-
         let big_g = Geometry {
             size: [24, 18],
             chroma: [24, 18],
@@ -724,7 +711,6 @@ fn filtered_clipping_chroma_shifts_and_cross_depth_alpha_match_full_segment_poli
             &mut scale_scratch,
         )
         .unwrap();
-
         let clip_g = Geometry {
             size: [14, 10],
             chroma: [14, 10],
@@ -756,7 +742,6 @@ fn filtered_clipping_chroma_shifts_and_cross_depth_alpha_match_full_segment_poli
                 "{filter:?} clipped row {y} drifted"
             );
         }
-
         let mut untouched = vec![99u16; 14 * 10];
         let off_canvas = segment(0, 14, 0, 15, 11);
         render::paint_filtered(
@@ -776,7 +761,6 @@ fn filtered_clipping_chroma_shifts_and_cross_depth_alpha_match_full_segment_poli
         )
         .unwrap();
         assert!(untouched.iter().all(|&v| v == 99));
-
         let g420 = Geometry {
             size: [14, 10],
             chroma: [7, 5],
@@ -804,7 +788,6 @@ fn filtered_clipping_chroma_shifts_and_cross_depth_alpha_match_full_segment_poli
         .unwrap();
         assert!(chroma_untouched.iter().all(|&v| v == 512));
     }
-
     for filter in [
         AtlasResamplingFilter::BILINEAR,
         AtlasResamplingFilter::LANCZOS3,
@@ -874,14 +857,12 @@ fn filtered_clipping_chroma_shifts_and_cross_depth_alpha_match_full_segment_poli
 fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
     use splot_core::stream_reader::TemporalUnitReader;
     use splot_parallel::ThreadCount;
-
     let stream8 = include_bytes!(
         "../../../../../tests/conformance/vectors/valid/syn-atlas-alpha-paired-8bit.obu"
     );
     let stream10 = include_bytes!(
         "../../../../../tests/conformance/vectors/valid/syn-atlas-multistream-side-by-side-10bit.obu"
     );
-
     let decode = |bytes: &[u8]| -> Vec<Picture> {
         let mut decoder = crate::Decoder::new(
             crate::DecoderSettings::default().with_threads(ThreadCount::from(1usize)),
@@ -904,7 +885,6 @@ fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
         }
         pics
     };
-
     let pics8 = decode(stream8);
     let pics10 = decode(stream10);
     let layout8 = pics8[0]
@@ -919,12 +899,10 @@ fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
         .find(|a| a.scope.is_global())
         .and_then(|a| a.layout.as_ref())
         .unwrap();
-
     let before_y = match pics8[1].plane(PlaneId::Y).unwrap() {
         PictureSamples::Eight(p) => p.samples().to_vec(),
         PictureSamples::Ten(_) => unreachable!(),
     };
-
     let mut comp = AtlasCompositor::new(DecodeLimits::default());
     assert_eq!(comp.resampling_filter(), AtlasResamplingFilter::NEAREST);
     let mut nearest_raw = Vec::new();
@@ -933,7 +911,6 @@ fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
         .write_raw(&mut nearest_raw)
         .unwrap();
     assert_eq!(comp.plans.len(), 0);
-
     comp.set_resampling_filter(AtlasResamplingFilter::LANCZOS3);
     assert_eq!(comp.resampling_filter(), AtlasResamplingFilter::LANCZOS3);
     comp.compose(
@@ -943,7 +920,6 @@ fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
     )
     .unwrap();
     assert_eq!(comp.plans.len(), 0);
-
     let mut lanczos_raw = Vec::new();
     comp.compose(layout8, pics8[0].props().pts, &[&pics8[0], &pics8[1]])
         .unwrap()
@@ -951,7 +927,6 @@ fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
         .unwrap();
     assert!(comp.plans.len() > 0);
     assert_ne!(lanczos_raw, nearest_raw);
-
     comp.compose(
         layout10_identity,
         pics10[0].props().pts,
@@ -959,11 +934,9 @@ fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
     )
     .unwrap();
     assert_eq!(comp.plans.len(), 0);
-
     comp.compose(layout8, pics8[0].props().pts, &[&pics8[0], &pics8[1]])
         .unwrap();
     assert!(comp.plans.len() > 0);
-
     comp.set_resampling_filter(AtlasResamplingFilter::BILINEAR);
     assert_eq!(comp.plans.len(), 0);
     let mut bilinear_raw = Vec::new();
@@ -973,7 +946,6 @@ fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
         .unwrap();
     assert!(comp.plans.len() > 0);
     assert_ne!(bilinear_raw, lanczos_raw);
-
     comp.set_resampling_filter(AtlasResamplingFilter::NEAREST);
     assert_eq!(comp.plans.len(), 0);
     let mut nearest_again = Vec::new();
@@ -983,7 +955,6 @@ fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
         .unwrap();
     assert_eq!(nearest_again, nearest_raw);
     assert_eq!(comp.plans.len(), 0);
-
     let tight =
         DecodeLimits::default().with_max_decoded_frame_bytes(DecodeLimitThreshold::Max(16 * 1024));
     let mut comp_tight = AtlasCompositor::new(tight);
@@ -997,7 +968,6 @@ fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
         comp_tight.compose(layout8, pics8[0].props().pts, &[&pics8[0], &pics8[1]]),
         Err(AtlasCompositionError::Limit(_))
     ));
-
     let transition_limit: u64 = 40 * 1024;
     let mut comp_transition = AtlasCompositor::new(
         DecodeLimits::default()
@@ -1026,7 +996,6 @@ fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
         "retained buffers {retained_buffers} exceeded transition limit {transition_limit}"
     );
     assert!(comp_transition.canvas.capacity_bytes() < ten_bit_canvas_bytes);
-
     let after_y = match pics8[1].plane(PlaneId::Y).unwrap() {
         PictureSamples::Eight(p) => p.samples().to_vec(),
         PictureSamples::Ten(_) => unreachable!(),
@@ -1067,12 +1036,10 @@ fn passthrough_filters_roundtrip_and_preserve_dc_across_depths() {
     );
     assert!("not-a-filter".parse::<AtlasResamplingFilter>().is_err());
     assert!("".parse::<AtlasResamplingFilter>().is_err());
-
     let flat8 = vec![128u8; 16 * 12];
     let flat10 = vec![512u16; 16 * 12];
     let flat8_small = vec![128u8; 10 * 8];
     let flat10_small = vec![512u16; 10 * 8];
-
     for &filter in &supported {
         let name = filter.to_string();
         assert_eq!(
@@ -1106,7 +1073,6 @@ fn passthrough_filters_roundtrip_and_preserve_dc_across_depths() {
 #[test]
 fn spline36_downscale_antialiasing_and_fractional_oracle_match_reference() {
     let filter = AtlasResamplingFilter::from(ResamplingFunction::Spline36);
-
     let nyquist: Vec<u16> = (0..20).map(|i| if i % 2 == 0 { 0 } else { 1000 }).collect();
     let down = run_single_plane_filter(filter, view(&nyquist, 20, 1), 10, 1);
     let expected_down = oracle_resample_q15(&nyquist, 20, 1, 10, 1, filter, 10);
@@ -1118,13 +1084,11 @@ fn spline36_downscale_antialiasing_and_fractional_oracle_match_reference() {
             i + 2
         );
     }
-
     let mut impulse_15 = vec![0u16; 15];
     impulse_15[12] = 1023;
     let frac = run_single_plane_filter(filter, view(&impulse_15, 15, 1), 10, 1);
     let expected_frac = oracle_resample_q15(&impulse_15, 15, 1, 10, 1, filter, 10);
     assert_eq!(frac, expected_frac);
-
     let pattern8: Vec<u8> = (0..15 * 11).map(|i| ((i * 53 + 17) % 256) as u8).collect();
     let pattern8_u16: Vec<u16> = pattern8.iter().map(|&v| u16::from(v)).collect();
     let got8 = run_single_plane_filter(filter, view(&pattern8, 15, 11), 10, 17);
@@ -1136,7 +1100,6 @@ fn spline36_downscale_antialiasing_and_fractional_oracle_match_reference() {
 fn prepare_filtered_releases_oversized_canvas_when_transient_plan_memory_exceeds_limit() {
     use splot_core::stream_reader::TemporalUnitReader;
     use splot_parallel::ThreadCount;
-
     let stream8 = include_bytes!(
         "../../../../../tests/conformance/vectors/valid/syn-atlas-alpha-paired-8bit.obu"
     );
@@ -1160,7 +1123,6 @@ fn prepare_filtered_releases_oversized_canvas_when_transient_plan_memory_exceeds
     while let Some(p) = decoder.get_picture().unwrap() {
         pics.push(p);
     }
-
     let layout = pics[0]
         .atlas_associations()
         .iter()
@@ -1225,7 +1187,6 @@ fn prepare_filtered_releases_oversized_canvas_when_transient_plan_memory_exceeds
     let planned_extra = retained_plans + (100 * 64) + (64 * 48) + scratch_eight;
     let canvas_cap = (base_bytes + max_transient) as usize;
     let limit = (canvas_cap as u64) + (mask_bytes as u64) + planned_extra + max_transient / 2;
-
     let mut cache = resample::PlanCache::default();
     let mut canvas = Storage::default();
     let _ = canvas.eight(canvas_cap).unwrap();

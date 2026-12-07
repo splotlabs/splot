@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! A minimal, panic-free, MSB-first bit reader for AV2 fixed-width `f(n)` syntax
-//! elements and direct bitstream descriptors.
-//!
-//! The AV2 § 8.2 entropy primitives live in [`crate::symbol`] and
-//! `crate::symbol_encoder` (feature `bitstream-writer`).
+//! A minimal, panic-free, MSB-first bit reader for AV2 fixed-width `f(n)` syntax elements and direct bitstream descriptors.
 
 use crate::error::{
     ByteAlignmentErrorKind, Error, Leb128ErrorKind, NsErrorKind, Result, RgErrorKind,
@@ -22,8 +18,6 @@ pub(crate) fn try_be_u64(data: &[u8], byte_index: usize) -> Option<u64> {
     Some(u64::from_be_bytes(bytes))
 }
 
-/// Returns the eight bytes at `byte_index` as a big-endian window, reading
-/// bytes past the end of `data` as zero padding.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
 pub(crate) fn be_window(data: &[u8], byte_index: usize) -> u64 {
@@ -39,9 +33,6 @@ pub(crate) fn be_window(data: &[u8], byte_index: usize) -> u64 {
 }
 
 /// Reads fixed-width bit fields MSB-first, matching the AV2 `f(n)` descriptor.
-///
-/// The reader borrows a byte slice and tracks an absolute [`ByteOffset`] base so
-/// that errors and diagnostics report positions relative to the whole bitstream.
 #[derive(Debug)]
 pub struct BitReader<'a> {
     data: &'a [u8],
@@ -102,7 +93,6 @@ impl<'a> BitReader<'a> {
         self.consumed_bit_count() as u64
     }
 
-    /// Bits consumed since construction, in `usize` for offset arithmetic.
     const fn consumed_bit_count(&self) -> usize {
         self.byte_pos
             .saturating_mul(8)
@@ -132,9 +122,6 @@ impl<'a> BitReader<'a> {
 
     /// Reads a single bit as a boolean flag, matching the AV2 `f(1)` flag idiom.
     ///
-    /// Returns `true` when the bit is `1` and `false` when it is `0`; this is the
-    /// boolean spelling of [`Self::read_bit`] used for every `*_flag` syntax element.
-    ///
     /// # Errors
     /// Returns [`Error::UnexpectedEof`] at end of input.
     #[inline]
@@ -145,9 +132,7 @@ impl<'a> BitReader<'a> {
     /// Reads `n` bits (MSB-first) into a `u32`.
     ///
     /// # Errors
-    /// Returns [`Error::BitWidthTooLarge`] if `n > 32`, or [`Error::UnexpectedEof`]
-    /// if fewer than `n` bits remain (the reader is then positioned at end of
-    /// input, matching the per-bit consumption it replaces).
+    /// Returns [`Error::BitWidthTooLarge`] if `n > 32`, or [`Error::UnexpectedEof`] if fewer than `n` bits remain (the reader is then positioned at end of input, matching the per-bit consumption it replaces).
     #[inline]
     pub fn read_bits(&mut self, n: u32) -> Result<u32> {
         if n > 32 {
@@ -171,8 +156,6 @@ impl<'a> BitReader<'a> {
         Ok((window >> (64 - bit_pos - n)) as u32 & (u32::MAX >> (32 - n)))
     }
 
-    /// Consumes `n` bits after bounding them against the payload end; on
-    /// shortfall the reader is left positioned at end of input.
     fn advance_checked(&mut self, n: u32) -> Result<()> {
         let start = self.consumed_bit_count();
         let within_payload = start
@@ -195,8 +178,7 @@ impl<'a> BitReader<'a> {
     /// Reads `n` bits (MSB-first) into a `u8`.
     ///
     /// # Errors
-    /// Returns [`Error::BitWidthTooLarge`] if `n > 8`, or [`Error::UnexpectedEof`]
-    /// if fewer than `n` bits remain.
+    /// Returns [`Error::BitWidthTooLarge`] if `n > 8`, or [`Error::UnexpectedEof`] if fewer than `n` bits remain.
     #[inline]
     pub fn read_bits_u8(&mut self, n: u32) -> Result<u8> {
         if n > 8 {
@@ -210,13 +192,8 @@ impl<'a> BitReader<'a> {
 
     /// Reads an AV2 `su(n)` signed integer descriptor (AV2 v1.0.0 § 4.11.7).
     ///
-    /// The value is the `n`-bit unsigned field read MSB-first, sign-extended:
-    /// `signMask = 1 << (n - 1)`; if the sign bit is set, `value -= 2 * signMask`.
-    /// The bottom `n` bits of the result equal the coded unsigned value.
-    ///
     /// # Errors
-    /// Returns [`Error::BitWidthTooLarge`] if `n == 0` or `n > 32`, or
-    /// [`Error::UnexpectedEof`] if fewer than `n` bits remain.
+    /// Returns [`Error::BitWidthTooLarge`] if `n == 0` or `n > 32`, or [`Error::UnexpectedEof`] if fewer than `n` bits remain.
     #[inline]
     pub fn read_su(&mut self, n: u32) -> Result<i32> {
         if n == 0 || n > 32 {
@@ -225,7 +202,6 @@ impl<'a> BitReader<'a> {
                 max: 32,
             });
         }
-
         let value = self.read_bits(n)?;
         let shift = 32 - n;
         Ok(((value << shift) as i32) >> shift)
@@ -233,12 +209,8 @@ impl<'a> BitReader<'a> {
 
     /// Reads an AV2 `uvlc()` descriptor (AV2 v1.0.0 § 4.11.3).
     ///
-    /// AV2 differs from AV1 here: `leadingZeros >= 32` is a conformance
-    /// violation, and no `(1 << 32) - 1` sentinel value is returned.
-    ///
     /// # Errors
-    /// Returns [`Error::UnexpectedEof`] if the code is truncated, or
-    /// [`Error::InvalidUvlc`] if the code has 32 or more leading zero bits.
+    /// Returns [`Error::UnexpectedEof`] if the code is truncated, or [`Error::InvalidUvlc`] if the code has 32 or more leading zero bits.
     pub fn read_uvlc(&mut self) -> Result<u32> {
         if let Some(window) = try_be_u64(self.data, self.byte_pos) {
             let bit_pos = u32::from(self.bit_pos);
@@ -257,9 +229,7 @@ impl<'a> BitReader<'a> {
                 return Ok(suffix + (1u32 << lz) - 1);
             }
         }
-
         let mut leading_zeros = 0u32;
-
         loop {
             let offset = self.byte_offset();
             let bit_offset = self.bit_offset();
@@ -267,26 +237,19 @@ impl<'a> BitReader<'a> {
             if done == 1 {
                 break;
             }
-
             leading_zeros += 1;
             if leading_zeros >= 32 {
                 return Err(Error::InvalidUvlc { offset, bit_offset });
             }
         }
-
         let suffix = self.read_bits(leading_zeros)?;
         Ok(suffix + (1u32 << leading_zeros) - 1)
     }
 
     /// Reads an AV2 `svlc()` signed variable-length descriptor (AV2 v1.0.0 § 4.11.4).
     ///
-    /// The unsigned [`Self::read_uvlc`] value `v` maps to a signed integer via
-    /// `half = (v + 1) >> 1`; the result is `half` when `v` is odd and `-half` when
-    /// `v` is even, so `0 -> 0`, `1 -> 1`, `2 -> -1`, `3 -> 2`, `4 -> -2`.
-    ///
     /// # Errors
-    /// Propagates [`Error::UnexpectedEof`] or [`Error::InvalidUvlc`] from
-    /// [`Self::read_uvlc`] (the only failure paths; `svlc()` reads no further bits).
+    /// Propagates [`Error::UnexpectedEof`] or [`Error::InvalidUvlc`] from [`Self::read_uvlc`] (the only failure paths; `svlc()` reads no further bits).
     pub fn read_svlc(&mut self) -> Result<i32> {
         let value = self.read_uvlc()?;
         let half = ((value + 1) >> 1) as i32;
@@ -295,20 +258,8 @@ impl<'a> BitReader<'a> {
 
     /// Reads an AV2 `leb128()` descriptor (AV2 v1.0.0 § 4.11.6).
     ///
-    /// The value is encoded in up to eight little-endian groups of seven bits, each
-    /// group preceded by a continuation bit (the most-significant bit of the byte):
-    /// a set continuation bit means another group follows. AV2 requires the decoded
-    /// value to fit in `u32` and to use at most eight bytes.
-    ///
-    /// `leb128()` only appears at byte-aligned positions in the AV2 syntax; this
-    /// reader consumes whole 8-bit groups via [`Self::read_bits_u8`] regardless of the
-    /// current bit position, so it never panics, but its value is only meaningful when
-    /// the reader is byte-aligned (the spec guarantees this at every `leb128()` site).
-    ///
     /// # Errors
-    /// Returns [`Error::UnexpectedEof`] if the code is truncated, or
-    /// [`Error::InvalidLeb128`] if it uses more than eight bytes or the decoded value
-    /// exceeds `(1 << 32) - 1`.
+    /// Returns [`Error::UnexpectedEof`] if the code is truncated, or [`Error::InvalidLeb128`] if it uses more than eight bytes or the decoded value exceeds `(1 << 32) - 1`.
     pub fn read_leb128(&mut self) -> Result<u32> {
         let start_offset = self.byte_offset();
         let mut value: u64 = 0;
@@ -322,7 +273,6 @@ impl<'a> BitReader<'a> {
                 });
             }
         }
-
         Err(Error::InvalidLeb128 {
             offset: start_offset,
             kind: Leb128ErrorKind::TooManyBytes,
@@ -332,8 +282,7 @@ impl<'a> BitReader<'a> {
     /// Reads an AV2 `ns(n)` non-symmetric integer descriptor (AV2 v1.0.0 § 4.11.8).
     ///
     /// # Errors
-    /// Returns [`Error::InvalidNs`] if `n == 0`, or [`Error::UnexpectedEof`] if
-    /// the encoded value is truncated.
+    /// Returns [`Error::InvalidNs`] if `n == 0`, or [`Error::UnexpectedEof`] if the encoded value is truncated.
     pub fn read_ns(&mut self, n: u32) -> Result<u32> {
         if n == 0 {
             return Err(Error::InvalidNs {
@@ -342,7 +291,6 @@ impl<'a> BitReader<'a> {
                 kind: NsErrorKind::ZeroDomain,
             });
         }
-
         let w = u32::BITS - n.leading_zeros();
         let m = if w == u32::BITS {
             u32::MAX - n + 1
@@ -361,16 +309,8 @@ impl<'a> BitReader<'a> {
 
     /// Reads an AV2 `rg(n)` Rice-Golomb descriptor (AV2 v1.0.0 § 4.11.10).
     ///
-    /// The value is `(q << n) + remainder`, where `q` is the number of leading one
-    /// bits before the first zero bit and `remainder` is the following `n`-bit
-    /// suffix. AV2 § 4.11.10 requires the descriptor never return a value less than
-    /// 0, i.e. the unary prefix must terminate (a zero bit must appear) within 32
-    /// iterations.
-    ///
     /// # Errors
-    /// Returns [`Error::BitWidthTooLarge`] if `n > 32`, [`Error::InvalidRg`] if the
-    /// unary prefix does not terminate within 32 bits or the value does not fit in a
-    /// `u32`, or [`Error::UnexpectedEof`] if the code is truncated.
+    /// Returns [`Error::BitWidthTooLarge`] if `n > 32`, [`Error::InvalidRg`] if the unary prefix does not terminate within 32 bits or the value does not fit in a `u32`, or [`Error::UnexpectedEof`] if the code is truncated.
     pub fn read_rg(&mut self, n: u32) -> Result<u32> {
         if n > 32 {
             return Err(Error::BitWidthTooLarge {
@@ -378,7 +318,6 @@ impl<'a> BitReader<'a> {
                 max: 32,
             });
         }
-
         if let Some(window) = try_be_u64(self.data, self.byte_pos) {
             let bit_pos = u32::from(self.bit_pos);
             let shifted = window << bit_pos;
@@ -405,7 +344,6 @@ impl<'a> BitReader<'a> {
                 }
             }
         }
-
         let start_offset = self.byte_offset();
         let start_bit_offset = self.bit_offset();
         for q in 0u32..32 {
@@ -426,7 +364,6 @@ impl<'a> BitReader<'a> {
                 return base.checked_add(remainder).ok_or_else(overflow);
             }
         }
-
         Err(Error::InvalidRg {
             offset: start_offset,
             bit_offset: start_bit_offset,
@@ -434,20 +371,7 @@ impl<'a> BitReader<'a> {
         })
     }
 
-    /// Splits off a sub-reader over the next `n` bytes and advances this reader past
-    /// them.
-    ///
-    /// The returned reader is bounded to exactly `n` bytes, so any descriptor that
-    /// reads past `n` bytes returns [`Error::UnexpectedEof`]. This is how a length-
-    /// bounded payload — `metadata_unit(metadataPayloadSize)` (AV2 v1.0.0 § 5.17.1) —
-    /// prevents child syntax from overreading its declared size: the parent advances by
-    /// exactly `n` bytes regardless of how much of the sub-reader the child consumes
-    /// (the trailing `metadata_unit_remaining_bit` bits, § 6.16.1, are skipped).
-    ///
-    /// The reader must be byte-aligned. Every AV2 site that bounds a payload by a byte
-    /// count (`metadata_unit`, `lcr_global_payload`, ...) is byte-aligned because its
-    /// preceding syntax is whole bytes, so this precondition holds for all inputs; it is
-    /// asserted in debug builds.
+    /// Splits off a sub-reader over the next `n` bytes and advances this reader past them.
     ///
     /// # Errors
     /// Returns [`Error::UnexpectedEof`] if fewer than `n` bytes remain.
@@ -471,9 +395,6 @@ impl<'a> BitReader<'a> {
         self.byte_pos = self.byte_pos.saturating_add(n);
         Ok(BitReader::new(slice, base))
     }
-
-    /// Visits opaque bytes without changing the bit-read semantics of a short
-    /// or unaligned field.
     pub(crate) fn read_raw_bytes(
         &mut self,
         n: usize,
@@ -493,12 +414,10 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
-    /// Parses AV2 `byte_alignment()` and validates all alignment bits are zero
-    /// (AV2 v1.0.0 § 5.2.4 / § 6.2.4).
+    /// Parses AV2 `byte_alignment()` and validates all alignment bits are zero (AV2 v1.0.0 § 5.2.4 / § 6.2.4).
     ///
     /// # Errors
-    /// Returns [`Error::InvalidByteAlignment`] if an alignment bit is non-zero,
-    /// or [`Error::UnexpectedEof`] if the reader cannot reach a byte boundary.
+    /// Returns [`Error::InvalidByteAlignment`] if an alignment bit is non-zero, or [`Error::UnexpectedEof`] if the reader cannot reach a byte boundary.
     pub fn byte_align_zero(&mut self) -> Result<()> {
         if self.bit_pos == 0 {
             return Ok(());
@@ -523,10 +442,6 @@ impl<'a> BitReader<'a> {
         }
         Ok(())
     }
-
-    /// Consumes a valid `trailing_bits(nb_bits)` tail to end-of-slice in O(bytes),
-    /// returning `true` on success. Returns `false` without mutating the reader on
-    /// any malformed or partial-slice input so callers can run exact bit-offset errors.
     pub(crate) fn try_consume_valid_trailing_bits(&mut self, nb_bits: u64) -> bool {
         if nb_bits == 0 || nb_bits != self.remaining_bits() {
             return false;
@@ -551,7 +466,6 @@ impl<'a> BitReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn reads_msb_first() {
         let mut reader = BitReader::new(&[0b1011_0010], ByteOffset::new(0));
@@ -563,7 +477,6 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn read_flag_maps_bit_to_bool() {
         let mut reader = BitReader::new(&[0b1000_0000], ByteOffset::new(0));
@@ -577,7 +490,6 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn tracks_offsets() {
         let mut reader = BitReader::new(&[0xFF, 0x00], ByteOffset::new(10));
@@ -590,7 +502,6 @@ mod tests {
         assert_eq!(reader.bit_offset().get(), 1);
         assert!(!reader.is_byte_aligned());
     }
-
     #[test]
     fn read_bits_crosses_bytes_from_unaligned_positions() {
         let data = [0b1011_0010, 0b0111_0101, 0b1100_1110, 0b0001_1011];
@@ -603,7 +514,6 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn raw_bytes_from_an_unaligned_field_preserve_the_next_bit() {
         let mut reader = BitReader::new(&[0xF1, 0x23, 0x45], ByteOffset::new(0));
@@ -615,7 +525,6 @@ mod tests {
         assert_eq!(field, [0x12, 0x34]);
         assert_eq!(reader.read_bits_u8(4).unwrap(), 5);
     }
-
     #[test]
     fn read_bits_past_end_consumes_remaining_and_reports_end_offset() {
         let data = [0xAB];
@@ -628,7 +537,6 @@ mod tests {
         assert_eq!(reader.remaining_bits(), 0);
         assert!(reader.is_byte_aligned());
     }
-
     #[test]
     fn read_bits_rejects_widths_over_32() {
         let mut reader = BitReader::new(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF], ByteOffset::new(0));
@@ -641,7 +549,6 @@ mod tests {
         ));
         assert_eq!(reader.byte_offset(), ByteOffset::new(0));
     }
-
     #[test]
     fn read_bits_u8_rejects_wide_reads() {
         let mut reader = BitReader::new(&[0xFF, 0xFF], ByteOffset::new(0));
@@ -653,7 +560,6 @@ mod tests {
             })
         ));
     }
-
     #[test]
     fn reports_remaining_bits() {
         let mut reader = BitReader::new(&[0xAA, 0x55], ByteOffset::new(0));
@@ -663,37 +569,30 @@ mod tests {
         let _ = reader.read_bits(11).unwrap();
         assert_eq!(reader.remaining_bits(), 0);
     }
-
     #[test]
     fn read_uvlc_decodes_values() {
         let mut zero = BitReader::new(&[0b1000_0000], ByteOffset::new(0));
         assert_eq!(zero.read_uvlc().unwrap(), 0);
-
         let mut one = BitReader::new(&[0b0100_0000], ByteOffset::new(0));
         assert_eq!(one.read_uvlc().unwrap(), 1);
-
         let mut two = BitReader::new(&[0b0110_0000], ByteOffset::new(0));
         assert_eq!(two.read_uvlc().unwrap(), 2);
     }
-
     #[test]
     fn read_uvlc_reports_eof_and_leading_zero_bound() {
         let mut eof = BitReader::new(&[], ByteOffset::new(0));
         assert!(matches!(eof.read_uvlc(), Err(Error::UnexpectedEof { .. })));
-
         let mut no_done_bit = BitReader::new(&[0x00], ByteOffset::new(0));
         assert!(matches!(
             no_done_bit.read_uvlc(),
             Err(Error::UnexpectedEof { .. })
         ));
-
         let mut too_many_zeros = BitReader::new(&[0x00, 0x00, 0x00, 0x00], ByteOffset::new(0));
         assert!(matches!(
             too_many_zeros.read_uvlc(),
             Err(Error::InvalidUvlc { .. })
         ));
     }
-
     #[test]
     fn read_svlc_maps_uvlc_to_signed_values() {
         let cases: [(&[u8], i32); 5] = [
@@ -708,36 +607,29 @@ mod tests {
             assert_eq!(reader.read_svlc().unwrap(), expected);
         }
     }
-
     #[test]
     fn read_svlc_reports_eof_and_leading_zero_bound() {
         let mut eof = BitReader::new(&[], ByteOffset::new(0));
         assert!(matches!(eof.read_svlc(), Err(Error::UnexpectedEof { .. })));
-
         let mut too_many_zeros = BitReader::new(&[0x00, 0x00, 0x00, 0x00], ByteOffset::new(0));
         assert!(matches!(
             too_many_zeros.read_svlc(),
             Err(Error::InvalidUvlc { .. })
         ));
     }
-
     #[test]
     fn read_leb128_decodes_single_and_multi_byte() {
         let mut zero = BitReader::new(&[0x00], ByteOffset::new(0));
         assert_eq!(zero.read_leb128().unwrap(), 0);
         assert_eq!(zero.byte_offset(), ByteOffset::new(1));
-
         let mut max1 = BitReader::new(&[0x7F], ByteOffset::new(0));
         assert_eq!(max1.read_leb128().unwrap(), 127);
-
         let mut two = BitReader::new(&[0x80, 0x01], ByteOffset::new(0));
         assert_eq!(two.read_leb128().unwrap(), 128);
         assert_eq!(two.byte_offset(), ByteOffset::new(2));
-
         let mut example = BitReader::new(&[0xE5, 0x8E, 0x26], ByteOffset::new(0));
         assert_eq!(example.read_leb128().unwrap(), 624_485);
     }
-
     #[test]
     fn read_leb128_reports_eof_and_overflow() {
         let mut eof = BitReader::new(&[0x80], ByteOffset::new(0));
@@ -745,27 +637,23 @@ mod tests {
             eof.read_leb128(),
             Err(Error::UnexpectedEof { .. })
         ));
-
         let mut too_long = BitReader::new(&[0x80; 9], ByteOffset::new(0));
         assert!(matches!(
             too_long.read_leb128(),
             Err(Error::InvalidLeb128 { .. })
         ));
-
         let mut overflow = BitReader::new(&[0xFF, 0xFF, 0xFF, 0xFF, 0x7F], ByteOffset::new(0));
         assert!(matches!(
             overflow.read_leb128(),
             Err(Error::InvalidLeb128 { .. })
         ));
     }
-
     #[test]
     fn read_ns_decodes_power_of_two_range() {
         let mut reader = BitReader::new(&[0b1010_0000], ByteOffset::new(0));
         assert_eq!(reader.read_ns(8).unwrap(), 5);
         assert_eq!(reader.bit_offset().get(), 3);
     }
-
     #[test]
     fn read_ns_decodes_non_power_of_two_range() {
         let cases = [
@@ -781,36 +669,29 @@ mod tests {
             assert_eq!(reader.read_ns(5).unwrap(), expected);
         }
     }
-
     #[test]
     fn read_ns_handles_single_value_and_invalid_zero_range() {
         let mut single = BitReader::new(&[0xFF], ByteOffset::new(0));
         assert_eq!(single.read_ns(1).unwrap(), 0);
         assert_eq!(single.bit_offset().get(), 0);
-
         let mut invalid = BitReader::new(&[0xFF], ByteOffset::new(0));
         assert!(matches!(invalid.read_ns(0), Err(Error::InvalidNs { .. })));
         assert_eq!(invalid.bit_offset().get(), 0);
     }
-
     #[test]
     fn read_rg_decodes_unary_prefix_and_remainder() {
         let mut zero_prefix = BitReader::new(&[0b0100_0000], ByteOffset::new(0));
         assert_eq!(zero_prefix.read_rg(2).unwrap(), 2);
-
         let mut one_prefix = BitReader::new(&[0b1011_0000], ByteOffset::new(0));
         assert_eq!(one_prefix.read_rg(2).unwrap(), 7);
-
         let mut value_zero = BitReader::new(&[0b0000_0000], ByteOffset::new(0));
         assert_eq!(value_zero.read_rg(2).unwrap(), 0);
     }
-
     #[test]
     fn read_rg_two_caps_at_127() {
         let mut reader = BitReader::new(&[0xFF, 0xFF, 0xFF, 0xFE, 0xC0], ByteOffset::new(0));
         assert_eq!(reader.read_rg(2).unwrap(), 127);
     }
-
     #[test]
     fn read_rg_rejects_non_terminating_prefix_and_reports_eof() {
         let mut non_terminating = BitReader::new(&[0xFF, 0xFF, 0xFF, 0xFF], ByteOffset::new(0));
@@ -818,11 +699,9 @@ mod tests {
             non_terminating.read_rg(2),
             Err(Error::InvalidRg { .. })
         ));
-
         let mut eof = BitReader::new(&[], ByteOffset::new(0));
         assert!(matches!(eof.read_rg(2), Err(Error::UnexpectedEof { .. })));
     }
-
     #[test]
     fn read_rg_rejects_widths_over_32() {
         let mut reader = BitReader::new(&[0x00], ByteOffset::new(0));
@@ -835,55 +714,43 @@ mod tests {
         ));
         assert_eq!(reader.byte_offset(), ByteOffset::new(0));
     }
-
     #[test]
     fn read_su_decodes_single_bit_sign() {
         let mut zero = BitReader::new(&[0b0000_0000], ByteOffset::new(0));
         assert_eq!(zero.read_su(1).unwrap(), 0);
-
         let mut neg_one = BitReader::new(&[0b1000_0000], ByteOffset::new(0));
         assert_eq!(neg_one.read_su(1).unwrap(), -1);
     }
-
     #[test]
     fn read_su_decodes_positive_and_negative_multi_bit() {
         let mut positive = BitReader::new(&[0b0101_0000], ByteOffset::new(0));
         assert_eq!(positive.read_su(4).unwrap(), 5);
-
         let mut negative = BitReader::new(&[0b1011_0000], ByteOffset::new(0));
         assert_eq!(negative.read_su(4).unwrap(), -5);
-
         let mut min10 = BitReader::new(&[0b1000_0000, 0b0000_0000], ByteOffset::new(0));
         assert_eq!(min10.read_su(10).unwrap(), -512);
-
         let mut max10 = BitReader::new(&[0b0111_1111, 0b1100_0000], ByteOffset::new(0));
         assert_eq!(max10.read_su(10).unwrap(), 511);
     }
-
     #[test]
     fn read_su_handles_full_width_boundary() {
         let mut min32 = BitReader::new(&[0x80, 0x00, 0x00, 0x00], ByteOffset::new(0));
         assert_eq!(min32.read_su(32).unwrap(), i32::MIN);
-
         let mut max32 = BitReader::new(&[0x7F, 0xFF, 0xFF, 0xFF], ByteOffset::new(0));
         assert_eq!(max32.read_su(32).unwrap(), i32::MAX);
-
         let mut neg_one = BitReader::new(&[0xFF, 0xFF, 0xFF, 0xFF], ByteOffset::new(0));
         assert_eq!(neg_one.read_su(32).unwrap(), -1);
     }
-
     #[test]
     fn read_su_reports_eof_and_rejects_invalid_widths() {
         let mut eof = BitReader::new(&[], ByteOffset::new(0));
         assert!(matches!(eof.read_su(4), Err(Error::UnexpectedEof { .. })));
-
         let mut zero_width = BitReader::new(&[0xFF], ByteOffset::new(0));
         assert!(matches!(
             zero_width.read_su(0),
             Err(Error::BitWidthTooLarge { .. })
         ));
         assert_eq!(zero_width.byte_offset(), ByteOffset::new(0));
-
         let mut wide = BitReader::new(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF], ByteOffset::new(0));
         assert!(matches!(
             wide.read_su(33),
@@ -891,7 +758,6 @@ mod tests {
         ));
         assert_eq!(wide.byte_offset(), ByteOffset::new(0));
     }
-
     #[test]
     fn take_bytes_bounds_a_sub_reader_and_advances_the_parent() {
         let data = [0x11, 0x22, 0x33, 0x44];
@@ -907,7 +773,6 @@ mod tests {
         ));
         assert_eq!(reader.read_bits_u8(8).unwrap(), 0x33);
     }
-
     #[test]
     fn take_bytes_zero_yields_empty_sub_reader() {
         let data = [0xAB];
@@ -917,7 +782,6 @@ mod tests {
         assert!(matches!(sub.read_bit(), Err(Error::UnexpectedEof { .. })));
         assert_eq!(reader.read_bits_u8(8).unwrap(), 0xAB);
     }
-
     #[test]
     fn take_bytes_reports_eof_when_too_few_bytes_remain() {
         let data = [0x01, 0x02];
@@ -928,7 +792,6 @@ mod tests {
         ));
         assert_eq!(reader.byte_offset(), ByteOffset::new(0));
     }
-
     #[test]
     fn windowed_uvlc_and_rg_match_per_bit_across_alignments() {
         fn pack_bits(bits: &[u8]) -> Vec<u8> {
@@ -940,7 +803,6 @@ mod tests {
             }
             out
         }
-
         fn ref_uvlc(reader: &mut BitReader<'_>) -> Result<u32> {
             let mut lz = 0u32;
             loop {
@@ -957,7 +819,6 @@ mod tests {
             let suffix = reader.read_bits(lz)?;
             Ok(suffix + (1u32 << lz) - 1)
         }
-
         fn ref_rg(reader: &mut BitReader<'_>, n: u32) -> Result<u32> {
             let start_offset = reader.byte_offset();
             let start_bit_offset = reader.bit_offset();
@@ -985,7 +846,6 @@ mod tests {
                 kind: RgErrorKind::PrefixTooLong,
             })
         }
-
         let uvlc_cases: &[(u32, u32)] = &[
             (0, 0),
             (1, 0),
@@ -1017,7 +877,6 @@ mod tests {
                 assert_eq!(actual.consumed_bits(), expected.consumed_bits());
             }
         }
-
         let rg_cases: &[(u32, u32, u32)] = &[
             (0, 0, 0),
             (0, 31, 0),
@@ -1051,14 +910,12 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn byte_align_zero_accepts_zero_bits_and_rejects_one_bits() {
         let mut aligned = BitReader::new(&[0b1000_0000], ByteOffset::new(0));
         let _ = aligned.read_bit().unwrap();
         aligned.byte_align_zero().unwrap();
         assert!(aligned.is_byte_aligned());
-
         let mut invalid = BitReader::new(&[0b1100_0000], ByteOffset::new(0));
         let _ = invalid.read_bit().unwrap();
         assert!(matches!(
@@ -1072,10 +929,7 @@ mod tests {
 mod proptests {
     use super::*;
     use proptest::prelude::*;
-
     proptest! {
-        /// Windowed multi-bit reads must match the bit-by-bit reference exactly,
-        /// including consumed position and end-of-input behavior.
         #[test]
         fn read_bits_matches_per_bit_reference(
             data in proptest::collection::vec(any::<u8>(), 0..12),
@@ -1104,8 +958,6 @@ mod proptests {
                 prop_assert_eq!(reference.consumed_bits(), chunked.consumed_bits());
             }
         }
-
-        /// Descriptor readers must never panic on arbitrary input.
         #[test]
         fn descriptor_readers_never_panic(
             data in proptest::collection::vec(any::<u8>(), 0..64),
@@ -1113,22 +965,16 @@ mod proptests {
         ) {
             let mut uvlc_reader = BitReader::new(&data, ByteOffset::new(0));
             let _ = uvlc_reader.read_uvlc();
-
             let mut svlc_reader = BitReader::new(&data, ByteOffset::new(0));
             let _ = svlc_reader.read_svlc();
-
             let mut leb128_reader = BitReader::new(&data, ByteOffset::new(0));
             let _ = leb128_reader.read_leb128();
-
             let mut ns_reader = BitReader::new(&data, ByteOffset::new(0));
             let _ = ns_reader.read_ns(n);
-
             let mut rg_reader = BitReader::new(&data, ByteOffset::new(0));
             let _ = rg_reader.read_rg(n.min(32));
-
             let mut su_reader = BitReader::new(&data, ByteOffset::new(0));
             let _ = su_reader.read_su(n.min(32));
-
             let mut alignment_reader = BitReader::new(&data, ByteOffset::new(0));
             let _ = alignment_reader.read_bits(n.min(7));
             let _ = alignment_reader.byte_align_zero();

@@ -29,8 +29,7 @@ pub(crate) struct EncodeArgs {
     /// Output file, in the container of `--output-format`.
     #[arg(short = 'o', long)]
     output: PathBuf,
-    /// Output container: `ivf`, or `annexb`, the raw length-delimited
-    /// OBUs of AV2 Annex B without a container header.
+    /// Output container: `ivf`, or `annexb`, the raw length-delimited OBUs of AV2 Annex B without a container header.
     #[arg(long, value_enum, default_value_t = OutputFormat::Ivf)]
     output_format: OutputFormat,
     /// Constant quantizer (`base_q_idx`) for every frame: 1..=255 at 8 bits, 1..=303 at 10 bits; `--lossless` codes 0.
@@ -63,79 +62,52 @@ pub(crate) struct EncodeArgs {
     /// Speed preset: 0 is the slowest and best, 10 the fastest.
     #[arg(long, default_value_t = Preset::default().get())]
     preset: u8,
-    /// Overrides one field of the preset, as FIELD=VALUE; repeat for more
-    /// fields. It wins over the screen-content switch. Flags take 0, 1,
-    /// false or true; a per-frame-kind field (`intra_modes`, `tcq`,
-    /// `tf_frames`, `tf_strength`) takes one value or four comma-separated
-    /// values for key, base, mid and leaf frames; `mvd_tools` takes three
-    /// comma-separated flags. An unknown FIELD lists the valid names.
+    /// Overrides one field of the preset, as FIELD=VALUE; repeat for more fields. It wins over the screen-content switch. Flags take 0, 1, false or true; a per-frame-kind field (`intra_modes`, `tcq`, `tf_frames`, `tf_strength`) takes one value or four comma-separated values for key, base, mid and leaf frames; `mvd_tools` takes three comma-separated flags. An unknown FIELD lists the valid names.
     #[arg(long, value_name = "FIELD=VALUE", value_parser = parse_preset_set)]
     preset_set: Vec<(String, String)>,
-    /// Low delay: one packet per input frame, in display order. Sets
-    /// `mini_gop_size=1` and `bitrate_mini_gop_size=1` (IPPP, every frame
-    /// shown) and `lookahead_frames=1` before `--preset-set`; off by default.
+    /// Low delay: one packet per input frame, in display order. Sets `mini_gop_size=1` and `bitrate_mini_gop_size=1` (IPPP, every frame shown) and `lookahead_frames=1` before `--preset-set`; off by default.
     #[arg(long)]
     low_delay: bool,
-    /// Backward Reference Update (BRU): enable `enable_bru = 1` and update the
-    /// backward reference in place with whole-frame inactive copies and
-    /// active/support/inactive superblock coding; requires `--low-delay`
-    /// (IPPP); off by default.
+    /// Backward Reference Update (BRU): enable `enable_bru = 1` and update the backward reference in place with whole-frame inactive copies and active/support/inactive superblock coding; requires `--low-delay` (IPPP); off by default.
     #[arg(long)]
     bru: bool,
-    /// The metric the encoder tunes for: `psnr` (default), `ssim`
-    /// (superblock lambda and qindex follow the luma variance) or `vq`
-    /// (trials keep the AC energy of the source); before `--preset-set`.
+    /// The metric the encoder tunes for: `psnr` (default), `ssim` (superblock lambda and qindex follow the luma variance) or `vq` (trials keep the AC energy of the source); before `--preset-set`.
     #[arg(long, value_enum, default_value_t = TuneArg::Psnr)]
     tune: TuneArg,
-    /// Fast decode: 64x64 superblocks, no Wiener-NS or GDF, and at most two
-    /// CDEF strength sets, before `--preset-set`; off by default.
+    /// Fast decode: 64x64 superblocks, no Wiener-NS or GDF, and at most two CDEF strength sets, before `--preset-set`; off by default.
     #[arg(long)]
     fast_decode: bool,
-    /// Multi-frame header: each key frame codes a multi-frame header OBU, and
-    /// every frame header refers to it instead of the sequence header; off by
-    /// default.
+    /// Multi-frame header: each key frame codes a multi-frame header OBU, and every frame header refers to it instead of the sequence header; off by default.
     #[arg(long)]
     multi_frame_header: bool,
-    /// Single picture: codes the first input frame as a still picture
-    /// (`single_picture_header_flag = 1`) and reads no other frame.
+    /// Single picture: codes the first input frame as a still picture (`single_picture_header_flag = 1`) and reads no other frame.
     #[arg(long)]
     still: bool,
-    /// Decoder model: signals the Annex E decoder model with a removal time
-    /// per decoded frame. Needs `--level` other than `max`, `--timing-info`,
-    /// and `--rc cbr` or `--max-bitrate` with an initial buffer of 1 to 1000 ms.
+    /// Decoder model: signals the Annex E decoder model with a removal time per decoded frame. Needs `--level` other than `max`, `--timing-info`, and `--rc cbr` or `--max-bitrate` with an initial buffer of 1 to 1000 ms.
     #[arg(long)]
     decoder_model: bool,
-    /// Embedded quality layers per temporal unit: `1` (default, single layer)
-    /// or `2` (ML0 base plus ML1 refinement layer, with local LCR and IOP 1+).
+    /// Embedded quality layers per temporal unit: `1` (default, single layer) or `2` (ML0 base plus ML1 refinement layer, with local LCR and IOP 1+).
     #[arg(long, value_name = "N", default_value_t = 1)]
     embedded_layers: u8,
-    /// Extended layer id (`obu_xlayer_id`, `0..=30`): `0` (default) omits the
-    /// OBU header extension on base-layer OBUs; `1..=30` tags every coded
-    /// extended-layer OBU with the 2-byte extension header.
+    /// Extended layer id (`obu_xlayer_id`, `0..=30`): `0` (default) omits the OBU header extension on base-layer OBUs; `1..=30` tags every coded extended-layer OBU with the 2-byte extension header.
     #[arg(long, value_name = "N", default_value_t = 0)]
     extended_layer: u8,
-    /// Single-stream atlas segment OBU: emit a global (`obu_xlayer_id = 31`)
-    /// `SINGLE_ATLAS` `OBU_ATLAS_SEGMENT` in each key-frame temporal unit;
-    /// off by default.
+    /// Single-stream atlas segment OBU: emit a global (`obu_xlayer_id = 31`) `SINGLE_ATLAS` `OBU_ATLAS_SEGMENT` in each key-frame temporal unit; off by default.
     #[arg(long)]
     atlas: bool,
     /// Worker-thread policy: `auto` (default), a positive integer, or `0` (alias for auto).
     #[arg(long, default_value_t = ThreadCount::Auto)]
     threads: ThreadCount,
-    /// Tile columns x rows, each a power of two up to 64. More tiles code faster
-    /// on more threads and cost some compression.
+    /// Tile columns x rows, each a power of two up to 64. More tiles code faster on more threads and cost some compression.
     #[arg(long, value_parser = parse_tiles, default_value = "1x1")]
     tiles: TileLayout,
-    /// Tile column widths in superblocks of the sequence: the first columns of
-    /// a non-uniform layout; one more column takes the rest of the frame.
-    /// Needs `--tiles 1x1`.
+    /// Tile column widths in superblocks of the sequence: the first columns of a non-uniform layout; one more column takes the rest of the frame. Needs `--tiles 1x1`.
     #[arg(long, value_name = "W1,W2,..", value_delimiter = ',')]
     tile_widths: Vec<u32>,
     /// Tile row heights in superblocks of the sequence, as `--tile-widths`.
     #[arg(long, value_name = "H1,H2,..", value_delimiter = ',')]
     tile_heights: Vec<u32>,
-    /// Tile groups per frame: the tiles split in raster order into N tile
-    /// group OBUs; N above the tile count codes one tile per group.
+    /// Tile groups per frame: the tiles split in raster order into N tile group OBUs; N above the tile count codes one tile per group.
     #[arg(long, value_name = "N", default_value = "1")]
     tile_groups: NonZeroU32,
     /// The in-loop filters stop at tile edges (`disable_loopfilters_across_tiles`).
@@ -144,78 +116,46 @@ pub(crate) struct EncodeArgs {
     /// Stop after this many input frames.
     #[arg(long)]
     limit: Option<NonZeroU64>,
-    /// Fixed-ratio resize: codes every frame at 8/D of the input size per
-    /// axis, D in 9..=16; off by default. The IVF, its decode and the
-    /// `--stats` PSNR (against the resized source) are at the coded size.
+    /// Fixed-ratio resize: codes every frame at 8/D of the input size per axis, D in 9..=16; off by default. The IVF, its decode and the `--stats` PSNR (against the resized source) are at the coded size.
     #[arg(long, value_name = "D")]
     resize_denominator: Option<u8>,
-    /// Per-frame resize schedule: comma-separated denominators in 8..=16 (or
-    /// 8..=32 with `--bridge-frames`), cycling by display frame index (`8` =
-    /// full sequence maximum size, `9..=D` = 8/D per axis with scaled
-    /// references); off by default.
+    /// Per-frame resize schedule: comma-separated denominators in 8..=16 (or 8..=32 with `--bridge-frames`), cycling by display frame index (`8` = full sequence maximum size, `9..=D` = 8/D per axis with scaled references); off by default.
     #[arg(long, value_name = "D1,D2,..", value_delimiter = ',')]
     resize_schedule: Vec<u8>,
-    /// Bridge frames: emit `OBU_BRIDGE_FRAME`s before down-scaled inter frames
-    /// under `--resize-schedule`, chaining <= 2x steps and unlocking
-    /// denominators 8..=32; off by default.
+    /// Bridge frames: emit `OBU_BRIDGE_FRAME`s before down-scaled inter frames under `--resize-schedule`, chaining <= 2x steps and unlocking denominators 8..=32; off by default.
     #[arg(long)]
     bridge_frames: bool,
-    /// Cropping window: cut L, R, T and B luma samples off the left, right,
-    /// top and bottom of the coded frame (after --resize-denominator); the
-    /// stream decodes to the rest. L and T fall on a chroma sample (even for
-    /// 4:2:0, L even for 4:2:2). Off by default. The `--stats` PSNR covers the
-    /// full coded frame.
+    /// Cropping window: cut L, R, T and B luma samples off the left, right, top and bottom of the coded frame (after --resize-denominator); the stream decodes to the rest. L and T fall on a chroma sample (even for 4:2:0, L even for 4:2:2). Off by default. The `--stats` PSNR covers the full coded frame.
     #[arg(long, value_name = "L,R,T,B", value_parser = parse_crop)]
     crop: Option<CroppingWindow>,
-    /// `seq_profile_idc`: 0, 1 or 2 (4:0:0 and 4:2:0), 3 (adds 4:2:2), 4
-    /// (adds 4:4:4) or 31 (Configurable, every format). The default is the
-    /// lowest profile that allows the input chroma format.
+    /// `seq_profile_idc`: 0, 1 or 2 (4:0:0 and 4:2:0), 3 (adds 4:2:2), 4 (adds 4:4:4) or 31 (Configurable, every format). The default is the lowest profile that allows the input chroma format.
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=31))]
     profile: Option<u8>,
-    /// Level: `max` (default, `seq_level_idx` 31, no level limits), a level
-    /// from 2.0 to 8.3, or `auto` (the lowest level that holds). The encoder
-    /// refuses a stream over the picture size, tile, display-rate,
-    /// header-rate, reference-frame or target-bitrate limit of the level;
-    /// the other Annex A.4 limits (compressed frame size, symbol count,
-    /// decode rate, buffer model, CRF bitrate) are not checked.
+    /// Level: `max` (default, `seq_level_idx` 31, no level limits), a level from 2.0 to 8.3, or `auto` (the lowest level that holds). The encoder refuses a stream over the picture size, tile, display-rate, header-rate, reference-frame or target-bitrate limit of the level; the other Annex A.4 limits (compressed frame size, symbol count, decode rate, buffer model, CRF bitrate) are not checked.
     #[arg(long, value_parser = parse_level, default_value = "max")]
     level: LevelArg,
-    /// Tier: `main` (default), `high` (level 4.0 and above) or `auto` (main
-    /// first).
+    /// Tier: `main` (default), `high` (level 4.0 and above) or `auto` (main first).
     #[arg(long, value_enum, default_value_t = TierArg::Main)]
     tier: TierArg,
-    /// Film grain: each key frame codes a grain model fitted to the noise of
-    /// its source, and every output frame applies it at decode; off by
-    /// default. Without `--denoise-noise-level`, the encoder does not denoise,
-    /// so the stats PSNR does not include the grain.
+    /// Film grain: each key frame codes a grain model fitted to the noise of its source, and every output frame applies it at decode; off by default. Without `--denoise-noise-level`, the encoder does not denoise, so the stats PSNR does not include the grain.
     #[arg(long)]
     film_grain: bool,
-    /// Frequency-domain Wiener pre-denoiser strength (`0..=50`, `0` = off):
-    /// denoises each input frame before coding, enables film grain synthesis,
-    /// and fits the film grain model to the removed noise residual.
+    /// Frequency-domain Wiener pre-denoiser strength (`0..=50`, `0` = off): denoises each input frame before coding, enables film grain synthesis, and fits the film grain model to the removed noise residual.
     #[arg(long, value_name = "N")]
     denoise_noise_level: Option<u8>,
-    /// Luma block size of film grain synthesis: `16` (default) or `32`;
-    /// requires `--film-grain` or `--denoise-noise-level`.
+    /// Luma block size of film grain synthesis: `16` (default) or `32`; requires `--film-grain` or `--denoise-noise-level`.
     #[arg(long, value_enum, requires = "film_grain_mode")]
     film_grain_block_size: Option<FilmGrainBlockSizeArg>,
-    /// Blend the edges of adjacent film grain blocks (`overlap_flag = 1`);
-    /// requires `--film-grain` or `--denoise-noise-level`, off by default.
+    /// Blend the edges of adjacent film grain blocks (`overlap_flag = 1`); requires `--film-grain` or `--denoise-noise-level`, off by default.
     #[arg(long, requires = "film_grain_mode")]
     film_grain_overlap: bool,
-    /// Update film grain model slots (`fgm_id` 0..7) per output frame across a
-    /// GOP, reusing matching slots; requires `--film-grain` or
-    /// `--denoise-noise-level`, off by default.
+    /// Update film grain model slots (`fgm_id` 0..7) per output frame across a GOP, reusing matching slots; requires `--film-grain` or `--denoise-noise-level`, off by default.
     #[arg(long, requires = "film_grain_mode", conflicts_with = "still")]
     film_grain_update: bool,
-    /// CBR filler: a temporal unit that would overflow the decoder buffer
-    /// ends with a padding OBU of the overflow, so the stream keeps the
-    /// target bitrate. Only with `--rc cbr`; off by default.
+    /// CBR filler: a temporal unit that would overflow the decoder buffer ends with a padding OBU of the overflow, so the stream keeps the target bitrate. Only with `--rc cbr`; off by default.
     #[arg(long)]
     cbr_padding: bool,
-    /// H.273 colour primaries code point (1 BT.709, 9 BT.2020), written to
-    /// the stream as declared; the samples are not converted. Without the
-    /// colour flags the stream declares no colour.
+    /// H.273 colour primaries code point (1 BT.709, 9 BT.2020), written to the stream as declared; the samples are not converted. Without the colour flags the stream declares no colour.
     #[arg(long, value_name = "N")]
     color_primaries: Option<u8>,
     /// H.273 transfer characteristics code point (1 BT.709, 16 PQ, 18 HLG).
@@ -227,8 +167,7 @@ pub(crate) struct EncodeArgs {
     /// Sample range; the default is the Y4M `XCOLORRANGE`, else limited.
     #[arg(long, value_enum)]
     color_range: Option<ColorRangeArg>,
-    /// Chroma sample position of 4:2:0 or 4:2:2 input; the default is the
-    /// one of a `C420mpeg2` (left) or `C420paldv` (top-left) Y4M header.
+    /// Chroma sample position of 4:2:0 or 4:2:2 input; the default is the one of a `C420mpeg2` (left) or `C420paldv` (top-left) Y4M header.
     #[arg(long, value_enum)]
     chroma_sample_position: Option<ChromaPositionArg>,
     /// Sample aspect ratio; the default is the Y4M `A` tag.
@@ -237,58 +176,40 @@ pub(crate) struct EncodeArgs {
     /// Write the frame rate to the stream as timing info; off by default.
     #[arg(long)]
     timing_info: bool,
-    /// HDR mastering display as `G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)`:
-    /// chromaticities in units of 0.00002, luminance in units of 0.0001
-    /// cd/m2 (the SMPTE ST 2086 integers).
+    /// HDR mastering display as `G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)`: chromaticities in units of 0.00002, luminance in units of 0.0001 cd/m2 (the SMPTE ST 2086 integers).
     #[arg(long, value_name = "G(x,y)B(x,y)R(x,y)WP(x,y)L(max,min)", value_parser = parse_mastering_display)]
     mastering_display: Option<MasteringDisplay>,
     /// HDR content light level, MaxCLL and MaxFALL in cd/m2.
     #[arg(long, value_name = "CLL,FALL", value_parser = parse_content_light)]
     content_light: Option<ContentLightLevel>,
-    /// ICC profile file (ISO 15076-1, at least its 128-byte header): every
-    /// key frame carries its bytes unchanged in an ICC profile metadata OBU.
+    /// ICC profile file (ISO 15076-1, at least its 128-byte header): every key frame carries its bytes unchanged in an ICC profile metadata OBU.
     #[arg(long, value_name = "FILE")]
     icc: Option<PathBuf>,
-    /// ITU-T T.35 file: byte 0 is the country code, byte 1 the extension
-    /// byte when the code is 0xFF, then the payload (at least one byte, the
-    /// terminal provider code first). Every key frame carries it unchanged
-    /// in a T.35 metadata OBU.
+    /// ITU-T T.35 file: byte 0 is the country code, byte 1 the extension byte when the code is 0xFF, then the payload (at least one byte, the terminal provider code first). Every key frame carries it unchanged in a T.35 metadata OBU.
     #[arg(long, value_name = "FILE")]
     itut_t35: Option<PathBuf>,
-    /// Unregistered user data file: a 16-byte UUID, then the payload. Every
-    /// key frame carries it unchanged in a user data metadata OBU.
+    /// Unregistered user data file: a 16-byte UUID, then the payload. Every key frame carries it unchanged in a user data metadata OBU.
     #[arg(long, value_name = "FILE")]
     user_data_unregistered: Option<PathBuf>,
-    /// Every output frame carries a full timecode metadata OBU, counted from
-    /// 00:00:00 frame 0 at the input frame rate, without dropped counts.
+    /// Every output frame carries a full timecode metadata OBU, counted from 00:00:00 frame 0 at the input frame rate, without dropped counts.
     #[arg(long)]
     timecode: bool,
-    /// Every output frame carries a temporal point info metadata OBU: its
-    /// presentation time in frames since the last key frame; a key frame or
-    /// a leading frame counts from the key frame before. Needs
-    /// `--timing-info`.
+    /// Every output frame carries a temporal point info metadata OBU: its presentation time in frames since the last key frame; a key frame or a leading frame counts from the key frame before. Needs `--timing-info`.
     #[arg(long)]
     temporal_point_info: bool,
-    /// Every output frame carries a scan type metadata OBU: a progressive
-    /// frame, not a duplicate. Every key frame then writes a content
-    /// interpretation OBU.
+    /// Every output frame carries a scan type metadata OBU: a progressive frame, not a duplicate. Every key frame then writes a content interpretation OBU.
     #[arg(long)]
     scan_type_info: bool,
-    /// Banding hints file: the bytes of one metadata_banding_hints() (AV2
-    /// § 5.17.8), padded to a byte. Every output frame carries it in a
-    /// banding hints metadata OBU. The encoder does not detect banding.
+    /// Banding hints file: the bytes of one metadata_banding_hints() (AV2 § 5.17.8), padded to a byte. Every output frame carries it in a banding hints metadata OBU. The encoder does not detect banding.
     #[arg(long, value_name = "FILE")]
     banding_hints: Option<PathBuf>,
-    /// Every output frame carries an MD5 decoded frame hash metadata OBU
-    /// (AV2 § 6.16.13) of its samples before film grain, after its frame.
+    /// Every output frame carries an MD5 decoded frame hash metadata OBU (AV2 § 6.16.13) of its samples before film grain, after its frame.
     #[arg(long, value_enum)]
     frame_hash: Option<FrameHashArg>,
     /// Distance between key frames, in frames.
     #[arg(long, default_value_t = Config::DEFAULT_KEYINT)]
     keyint: NonZeroU32,
-    /// Start a new coded video sequence at input frame FRAME with dimensions WxH;
-    /// repeat with strictly increasing frame indices > 0. Dimension changes require
-    /// `--output-format annexb`.
+    /// Start a new coded video sequence at input frame FRAME with dimensions WxH; repeat with strictly increasing frame indices > 0. Dimension changes require `--output-format annexb`.
     #[arg(long, value_name = "FRAME:WxH", value_parser = parse_sequence_change)]
     sequence_change: Vec<(u64, u32, u32)>,
     /// Print `frame,pts,qp,bits,psnr_y,psnr_u,psnr_v` CSV lines to stdout.
@@ -317,8 +238,7 @@ fn parse_sequence_change(value: &str) -> Result<(u64, u32, u32), String> {
     Ok((frame, width, height))
 }
 
-/// Validates `--sequence-change` schedule, container compatibility, and
-/// every scheduled replacement configuration before opening output.
+/// Validates `--sequence-change` schedule, container compatibility, and every scheduled replacement configuration before opening output.
 #[cold]
 #[inline(never)]
 fn validate_sequence_changes(
@@ -364,8 +284,7 @@ fn validate_sequence_changes(
     Ok(())
 }
 
-/// Applies a scheduled `--sequence-change` at `(width, height)`, flushing the
-/// previous coded video sequence.
+/// Applies a scheduled `--sequence-change` at `(width, height)`, flushing the previous coded video sequence.
 #[cold]
 #[inline(never)]
 fn apply_sequence_change(
@@ -537,8 +456,7 @@ enum OutputFormat {
     Annexb,
 }
 
-/// The open output file of an encode: an IVF container, or the temporal
-/// units back to back as raw Annex B.
+/// The open output file of an encode: an IVF container, or the temporal units back to back as raw Annex B.
 enum Output {
     Ivf(IvfWriter<BufWriter<File>>),
     AnnexB(BufWriter<File>),
@@ -631,8 +549,7 @@ impl EncodeArgs {
 /// Runs `splot encode`.
 ///
 /// # Errors
-/// Returns an error for unreadable or malformed input, an unsupported input
-/// format or setting, an encoder failure, or an output write failure.
+/// Returns an error for unreadable or malformed input, an unsupported input format or setting, an encoder failure, or an output write failure.
 pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     if let Some(level) = args.denoise_noise_level
         && level > Config::MAX_DENOISE_NOISE_LEVEL
@@ -671,7 +588,6 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     };
     let mut reader = Y4mReader::new(BufReader::new(input)).context("failed to read Y4M input")?;
     let header = *reader.header();
-
     let mut config = Config::new(header.width, header.height);
     config.bit_depth = match header.bit_depth {
         8 => BitDepth::Eight,
@@ -796,7 +712,6 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
         config.first_pass = first_pass(args, &config)?;
     }
     let mut encoder = Encoder::new(config.clone()).context("failed to create the encoder")?;
-
     // The output file is created at the first packet, so bad input never truncates it.
     let mut writer = None;
     let mut stdout = io::stdout().lock();
@@ -831,7 +746,6 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
         }
         Ok(())
     };
-
     let limit = if args.still {
         1
     } else {
@@ -890,8 +804,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// The first-pass bits of each input frame of `args` for `config`, reading
-/// the input file once more.
+/// The first-pass bits of each input frame of `args` for `config`, reading the input file once more.
 fn first_pass(args: &EncodeArgs, config: &Config) -> Result<Vec<u64>> {
     if args.rc == Some(RcMode::Cbr) {
         bail!("--two-pass needs VBR, not --rc cbr");

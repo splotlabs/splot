@@ -3,15 +3,9 @@
 
 //! The fuzz-corpus seeding task (`cargo xtask seed-fuzz-corpus`).
 //!
-//! Materializes the curated `fuzz/corpus/<target>/` seed inputs that the CI
-//! fuzz-smoke matrix relies on, from the committed `tests/fixtures/*.av2`
-//! corpus and the `tests/conformance/vectors/**/*.ivf` AVM streams.
+//! Materializes the curated `fuzz/corpus/<target>/` seed inputs that the CI fuzz-smoke matrix relies on, from the committed `tests/fixtures/*.av2` corpus and the `tests/conformance/vectors/**/*.ivf` AVM streams.
 //!
-//! Each fuzz target consumes a small leading config prefix before the bitstream,
-//! so the seeds prepend the matching prefix to a fixture or conformance vector,
-//! embed a few hand-tuned minimal payloads, synthesize IVF wrappers, and de-wrap
-//! IVF frames into raw OBU streams. Every helper documents the exact layout it
-//! reproduces.
+//! Each fuzz target consumes a small leading config prefix before the bitstream, so the seeds prepend the matching prefix to a fixture or conformance vector, embed a few hand-tuned minimal payloads, synthesize IVF wrappers, and de-wrap IVF frames into raw OBU streams. Every helper documents the exact layout it reproduces.
 
 use std::path::{Path, PathBuf};
 
@@ -19,15 +13,13 @@ use anyhow::{Context as _, Result};
 
 use crate::fuzz_targets;
 
-/// `validate_bytes` strict-mode config prefix (a leading config byte before the
-/// auto-detected bitstream).
+/// `validate_bytes` strict-mode config prefix (a leading config byte before the auto-detected bitstream).
 const VALIDATE_STRICT_PREFIX: &[u8] = &[0x01];
 /// `validate_bytes` strict + external-HLS prefix (config byte plus a key byte).
 const VALIDATE_HLS_PREFIX: &[u8] = &[0x03, 0xFF];
 /// `decode_plan_bytes` leading limit-policy byte; the fixture bytes follow intact.
 const DECODE_PLAN_PREFIX: &[u8] = &[0xFF];
-/// `decode_runtime_{hash,raw,y4m}_bytes` leading raw-mode byte; the fixture bytes
-/// follow intact.
+/// `decode_runtime_{hash,raw,y4m}_bytes` leading raw-mode byte; the fixture bytes follow intact.
 const RUNTIME_RAW_PREFIX: &[u8] = &[0x00];
 
 /// The three minimal decode-runtime targets that take a leading mode/limit byte.
@@ -37,12 +29,10 @@ const RUNTIME_TARGETS: [&str; 3] = [
     "decode_runtime_y4m_bytes",
 ];
 
-/// Seeds the entire `fuzz/corpus/` tree under `root`, returning a one-line
-/// summary. Mirrors `.github/workflows/ci.yml`'s former seeding step exactly.
+/// Seeds the entire `fuzz/corpus/` tree under `root`, returning a one-line summary. Mirrors `.github/workflows/ci.yml`'s former seeding step exactly.
 ///
 /// # Errors
-/// Returns an error if the fuzz target set cannot be enumerated or any seed file
-/// cannot be written.
+/// Returns an error if the fuzz target set cannot be enumerated or any seed file cannot be written.
 pub(crate) fn run_seed_fuzz_corpus(root: &Path) -> Result<()> {
     let targets = fuzz_targets(root)?;
     let summary = seed_corpus(root, &targets)?;
@@ -63,20 +53,15 @@ struct SeedSummary {
 
 /// A committed input file plus the corpus-seed name derived from it.
 struct Seed {
-    /// The seed name: a fixture basename (`foo.av2`) or a conformance vector's
-    /// repo-relative path with `/` replaced by `-`.
+    /// The seed name: a fixture basename (`foo.av2`) or a conformance vector's repo-relative path with `/` replaced by `-`.
     name: String,
     bytes: Vec<u8>,
 }
 
-/// Seeds every `fuzz/corpus/<target>/` directory from the committed fixtures and
-/// conformance vectors. `targets` is the full fuzz target set (every target's
-/// directory receives a raw copy of each fixture, matching the former
-/// `for target in $(cargo fuzz list)` loop).
+/// Seeds every `fuzz/corpus/<target>/` directory from the committed fixtures and conformance vectors. `targets` is the full fuzz target set (every target's directory receives a raw copy of each fixture, matching the former `for target in $(cargo fuzz list)` loop).
 fn seed_corpus(root: &Path, targets: &[String]) -> Result<SeedSummary> {
     let fixtures = load_fixtures(root)?;
     let conformance = load_conformance(root)?;
-
     for target in targets {
         let dir = corpus_dir(root, target);
         std::fs::create_dir_all(&dir)
@@ -85,20 +70,16 @@ fn seed_corpus(root: &Path, targets: &[String]) -> Result<SeedSummary> {
             write_seed(root, target, &fixture.name, &fixture.bytes)?;
         }
     }
-
     seed_static(root)?;
     seed_fixtures(root, &fixtures)?;
     seed_conformance(root, &conformance)?;
-
     Ok(SeedSummary {
         fixtures: fixtures.len(),
         conformance: conformance.len(),
     })
 }
 
-/// Writes the hand-tuned, input-independent seeds: minimal valid payloads for the
-/// symbol-decoder, tile-payload, decode-runtime, and recon targets. The byte
-/// layouts are transcribed verbatim from the former workflow `printf` seeds.
+/// Writes the hand-tuned, input-independent seeds: minimal valid payloads for the symbol-decoder, tile-payload, decode-runtime, and recon targets. The byte layouts are transcribed verbatim from the former workflow `printf` seeds.
 fn seed_static(root: &Path) -> Result<()> {
     write_seed(
         root,
@@ -143,9 +124,7 @@ fn seed_static(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Seeds the per-fixture derivatives: config-prefixed copies for the validator,
-/// planner, and decode-runtime targets, plus a synthesized IVF wrapper for
-/// `parse_ivf`.
+/// Seeds the per-fixture derivatives: config-prefixed copies for the validator, planner, and decode-runtime targets, plus a synthesized IVF wrapper for `parse_ivf`.
 fn seed_fixtures(root: &Path, fixtures: &[Seed]) -> Result<()> {
     for fixture in fixtures {
         let name = &fixture.name;
@@ -181,9 +160,7 @@ fn seed_fixtures(root: &Path, fixtures: &[Seed]) -> Result<()> {
     Ok(())
 }
 
-/// Seeds the conformance-vector derivatives: config-prefixed copies for the
-/// validator, planner, and decode-runtime targets, plus de-wrapped raw OBU
-/// streams for `parse_obu` and `parse_bitstream`.
+/// Seeds the conformance-vector derivatives: config-prefixed copies for the validator, planner, and decode-runtime targets, plus de-wrapped raw OBU streams for `parse_obu` and `parse_bitstream`.
 fn seed_conformance(root: &Path, conformance: &[Seed]) -> Result<()> {
     for vector in conformance {
         let name = &vector.name;
@@ -224,16 +201,12 @@ fn seed_conformance(root: &Path, conformance: &[Seed]) -> Result<()> {
     Ok(())
 }
 
-/// Returns `prefix` concatenated with `body` (the seed = leading config bytes
-/// then the bitstream).
+/// Returns `prefix` concatenated with `body` (the seed = leading config bytes then the bitstream).
 fn prefixed(prefix: &[u8], body: &[u8]) -> Vec<u8> {
     [prefix, body].concat()
 }
 
-/// Wraps `data` in a minimal 32-byte IVF header plus one 12-byte frame header so
-/// a raw Annex-B fixture exercises `parse_ivf`'s valid path. Reproduces the
-/// former Python `struct.pack("<4sHH4sHHIIII", b"DKIF", 0, 32, b"AV02", 64, 64,
-/// 30, 1, 1, 0)` header and `struct.pack("<IQ", len(data), 0)` frame header.
+/// Wraps `data` in a minimal 32-byte IVF header plus one 12-byte frame header so a raw Annex-B fixture exercises `parse_ivf`'s valid path. Reproduces the former Python `struct.pack("<4sHH4sHHIIII", b"DKIF", 0, 32, b"AV02", 64, 64, 30, 1, 1, 0)` header and `struct.pack("<IQ", len(data), 0)` frame header.
 fn ivf_wrap(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(32 + 12 + data.len());
     out.extend_from_slice(b"DKIF"); // signature
@@ -252,12 +225,7 @@ fn ivf_wrap(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// De-wraps an IVF stream into the concatenation of its frame payloads (the raw
-/// §5 low-overhead OBU bytes). Reproduces the former Python de-wrap loop: read
-/// the header length from bytes `[6:8]`, then for each 12-byte frame header at
-/// `off` take `size` (u32 LE at `[off..off+4]`) payload bytes after it. Returns
-/// `None` for inputs shorter than the 32-byte IVF header (the Python
-/// `if len(d) < 32: continue`).
+/// De-wraps an IVF stream into the concatenation of its frame payloads (the raw §5 low-overhead OBU bytes). Reproduces the former Python de-wrap loop: read the header length from bytes `[6:8]`, then for each 12-byte frame header at `off` take `size` (u32 LE at `[off..off+4]`) payload bytes after it. Returns `None` for inputs shorter than the 32-byte IVF header (the Python `if len(d) < 32: continue`).
 fn ivf_dewrap(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < 32 {
         return None;
@@ -276,8 +244,7 @@ fn ivf_dewrap(data: &[u8]) -> Option<Vec<u8>> {
     Some(obu)
 }
 
-/// Loads `tests/fixtures/*.av2`, sorted by path, naming each seed by its
-/// basename (matching the former `basename "$f"`).
+/// Loads `tests/fixtures/*.av2`, sorted by path, naming each seed by its basename (matching the former `basename "$f"`).
 fn load_fixtures(root: &Path) -> Result<Vec<Seed>> {
     let dir = root.join("tests").join("fixtures");
     let mut paths = list_files(&dir, "av2")?;
@@ -296,9 +263,7 @@ fn load_fixtures(root: &Path) -> Result<Vec<Seed>> {
         .collect()
 }
 
-/// Loads `tests/conformance/vectors/**/*.ivf`, sorted by path, naming each seed
-/// by its repo-relative path with `/` replaced by `-` (matching the former
-/// shell `tr '/' '-'` and Python `path.replace("/", "-")`).
+/// Loads `tests/conformance/vectors/**/*.ivf`, sorted by path, naming each seed by its repo-relative path with `/` replaced by `-` (matching the former shell `tr '/' '-'` and Python `path.replace("/", "-")`).
 fn load_conformance(root: &Path) -> Result<Vec<Seed>> {
     let dir = root.join("tests").join("conformance").join("vectors");
     let mut paths = Vec::new();
@@ -325,8 +290,7 @@ fn corpus_dir(root: &Path, target: &str) -> PathBuf {
     root.join("fuzz").join("corpus").join(target)
 }
 
-/// Writes `bytes` to `root/fuzz/corpus/<target>/<name>`, creating the target's
-/// corpus directory if needed.
+/// Writes `bytes` to `root/fuzz/corpus/<target>/<name>`, creating the target's corpus directory if needed.
 fn write_seed(root: &Path, target: &str, name: &str, bytes: &[u8]) -> Result<()> {
     let dir = corpus_dir(root, target);
     std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
@@ -334,8 +298,7 @@ fn write_seed(root: &Path, target: &str, name: &str, bytes: &[u8]) -> Result<()>
     std::fs::write(&path, bytes).with_context(|| format!("failed to write {}", path.display()))
 }
 
-/// Returns the immediate `*.ext` files under `dir`, or an empty vec if `dir` does
-/// not exist.
+/// Returns the immediate `*.ext` files under `dir`, or an empty vec if `dir` does not exist.
 fn list_files(dir: &Path, ext: &str) -> Result<Vec<PathBuf>> {
     if !dir.exists() {
         return Ok(Vec::new());
@@ -353,8 +316,7 @@ fn list_files(dir: &Path, ext: &str) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// Recursively collects `*.ext` files under `dir` into `out`; a missing `dir` is
-/// a no-op.
+/// Recursively collects `*.ext` files under `dir` into `out`; a missing `dir` is a no-op.
 fn list_files_recursive(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> Result<()> {
     if !dir.exists() {
         return Ok(());
@@ -377,7 +339,6 @@ fn list_files_recursive(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> Result
 mod tests {
     use super::*;
     use crate::util::temp_root;
-
     #[test]
     fn prefixed_prepends_config_bytes() {
         assert_eq!(
@@ -386,7 +347,6 @@ mod tests {
         );
         assert_eq!(prefixed(&[], &[0x01]), vec![0x01]);
     }
-
     #[test]
     fn ivf_wrap_emits_32_byte_header_plus_12_byte_frame() {
         let data = [0xDE, 0xAD, 0xBE, 0xEF];
@@ -404,14 +364,12 @@ mod tests {
         );
         assert_eq!(&wrapped[44..], &data);
     }
-
     #[test]
     fn ivf_dewrap_round_trips_a_single_frame() {
         let payload = [0x12, 0x34, 0x56];
         let wrapped = ivf_wrap(&payload);
         assert_eq!(ivf_dewrap(&wrapped).as_deref(), Some(&payload[..]));
     }
-
     #[test]
     fn ivf_dewrap_concatenates_multiple_frames_and_honors_header_len() {
         let mut ivf = Vec::new();
@@ -427,12 +385,10 @@ mod tests {
         }
         assert_eq!(ivf_dewrap(&ivf), Some(vec![0xA1, 0xA2, 0xB1, 0xB2, 0xB3]));
     }
-
     #[test]
     fn ivf_dewrap_rejects_short_input() {
         assert_eq!(ivf_dewrap(&[0u8; 31]), None);
     }
-
     #[test]
     fn seed_corpus_writes_byte_exact_seeds() {
         let root = temp_root("xtask-seed-fuzz-corpus").unwrap();
@@ -454,9 +410,7 @@ mod tests {
         let summary = seed_corpus(&root, &targets).unwrap();
         assert_eq!(summary.fixtures, 1);
         assert_eq!(summary.conformance, 1);
-
         let read = |rel: &str| std::fs::read(root.join("fuzz/corpus").join(rel)).unwrap();
-
         assert_eq!(read("parse_ivf/sample.av2"), fixture);
         assert_eq!(read("validate_bytes/sample.av2"), fixture);
         assert_eq!(
@@ -498,7 +452,6 @@ mod tests {
             read(&format!("parse_bitstream/conf-{conf}.obu")),
             [0x77, 0x88, 0x99]
         );
-
         let _ = std::fs::remove_dir_all(&root);
     }
 }

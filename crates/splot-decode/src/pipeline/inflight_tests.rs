@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Unit tests for completion-backed frame handles and the in-flight ring.
-
 use super::*;
 
 use splot_recon::ReferenceSlot;
@@ -11,7 +9,6 @@ use crate::pipeline::frame_tasks::SplitSample;
 use crate::prediction::inter::InterReferenceState;
 use crate::test_support::decoded_frame;
 
-/// The luma buffer the next workspace of `info` takes from the ring's pool.
 fn next_luma(ring: &InflightRing, info: DecodedFrameInfo) -> *const u8 {
     let mut planes =
         splot_recon::FramePlaneSamples::default().with_pool(Some(ring.buffers.planes()));
@@ -36,11 +33,9 @@ fn a_retired_frame_leaves_its_sample_buffers_in_the_pool() {
         .expect("luma plane")
         .samples()
         .as_ptr();
-
     ring.keep_frame_planes(PipelineFrameSlot::completed(PipelineDecodedFrame::Eight(
         SharedFrame::new(frame),
     )));
-
     assert_eq!(
         next_luma(&ring, info),
         samples,
@@ -54,7 +49,6 @@ fn a_slot_another_owner_still_holds_is_not_the_driver_s_to_retire() {
     let (slot, writer) = RefFrameSlot::pending(frame.info()).expect("pending slot");
     let reference = slot.share();
     writer.complete(frame);
-
     assert!(
         !slot.is_sole_handle(),
         "a frame an in-flight frame still references cannot give up its buffers"
@@ -70,11 +64,9 @@ fn a_frame_a_reader_still_holds_keeps_its_own_sample_buffers() {
     let info = frame.get().info();
     let reader = frame.share();
     let samples = reader.get().y().samples().as_ptr();
-
     ring.keep_frame_planes(PipelineFrameSlot::completed(PipelineDecodedFrame::Eight(
         frame,
     )));
-
     assert_ne!(next_luma(&ring, info), samples);
     drop(reader);
 }
@@ -113,14 +105,11 @@ fn pending_slot_publishes_samples_to_try_frozen_and_wait_ready() {
     let frame = decoded_frame(8, 4);
     let info = frame.info();
     let (slot, writer) = RefFrameSlot::pending(info).expect("pending slot");
-
     assert!(!slot.is_settled());
     assert!(slot.try_frozen().is_none());
     assert!(slot.ready().is_err());
     assert_eq!(slot.info(), info);
-
     writer.complete(frame);
-
     assert!(slot.is_settled());
     assert_eq!(slot.try_frozen().map(DecodedFrame::info), Some(info));
     assert_eq!(slot.wait_ready().unwrap().get().info(), info);
@@ -132,14 +121,12 @@ fn settled_samples_do_not_finish_the_wait_before_terminal_publication() {
     let frame = decoded_frame(8, 4);
     let (slot, writer) = RefFrameSlot::pending(frame.info()).expect("pending slot");
     let progress = slot.progress().expect("pending progress");
-
     assert!(
         slot.cell
             .set(SlotValue::Ready(SharedFrame::new(frame)))
             .is_ok()
     );
     assert!(slot.is_settled());
-
     let publisher = Arc::clone(&writer.progress);
     let thread =
         splot_parallel::spawn_thread("publisher", move || publisher.publish_terminal(true))
@@ -147,7 +134,6 @@ fn settled_samples_do_not_finish_the_wait_before_terminal_publication() {
     assert!(slot.wait_settled().is_ok());
     assert_eq!(progress.published_luma_rows(), 4);
     thread.join().expect("publisher joins");
-
     drop(writer);
 }
 
@@ -156,14 +142,11 @@ fn settled_failure_does_not_finish_the_wait_before_terminal_publication() {
     let (slot, writer) =
         RefFrameSlot::<u8>::pending(decoded_frame(8, 4).info()).expect("pending slot");
     let progress = slot.progress().expect("pending progress");
-
     progress.begin(&[(0, 2), (2, 4)]).expect("stripe geometry");
     progress.publish(0);
     assert_eq!(progress.published_luma_rows(), 2);
-
     assert!(slot.cell.set(SlotValue::Failed).is_ok());
     assert!(slot.is_settled());
-
     let publisher = Arc::clone(&writer.progress);
     let thread =
         splot_parallel::spawn_thread("publisher", move || publisher.publish_terminal(false))
@@ -171,7 +154,6 @@ fn settled_failure_does_not_finish_the_wait_before_terminal_publication() {
     assert!(slot.wait_settled().is_err());
     assert_eq!(progress.published_luma_rows(), 0);
     thread.join().expect("publisher joins");
-
     drop(writer);
 }
 
@@ -195,7 +177,6 @@ fn pixel_reference_wait_drains_later_slots_after_the_first_failure() {
         .put(ReferenceSlot::new(1).expect("second slot"), late.share())
         .expect("store late slot");
     let gate = references.pixel_reference_gate([u32::MAX, 0, 0, 7, 1, 1]);
-
     let late_progress = late.progress().expect("late progress");
     let publisher = Arc::clone(&late_writer.progress);
     let thread =
@@ -204,7 +185,6 @@ fn pixel_reference_wait_drains_later_slots_after_the_first_failure() {
     assert!(gate.wait().is_err());
     assert_eq!(late_progress.published_luma_rows(), 4);
     thread.join().expect("publisher joins");
-
     drop(late_writer);
 }
 
@@ -212,9 +192,7 @@ fn pixel_reference_wait_drains_later_slots_after_the_first_failure() {
 fn failed_slot_reports_a_typed_error_to_every_reader() {
     let (slot, writer) =
         RefFrameSlot::<u8>::pending(decoded_frame(4, 4).info()).expect("pending slot");
-
     drop(writer);
-
     assert!(slot.is_settled());
     assert!(slot.try_frozen().is_none());
     assert!(slot.ready().is_err());
@@ -234,9 +212,7 @@ fn a_failed_writer_closes_the_published_prefix_instead_of_lending_it() {
         slot.hold_samples().is_some(),
         "a live filter phase lends the prefix it published"
     );
-
     drop(writer);
-
     assert!(slot.is_settled());
     assert_eq!(
         progress.published_luma_rows(),
@@ -255,9 +231,7 @@ fn a_completed_writer_leaves_the_published_samples_in_place() {
     let frame = decoded_frame(4, 4);
     let info = frame.info();
     let (slot, writer) = RefFrameSlot::pending(info).expect("pending slot");
-
     writer.complete(frame);
-
     assert_eq!(slot.try_frozen().map(DecodedFrame::info), Some(info));
     assert_eq!(
         slot.share().try_frozen().map(DecodedFrame::info),
@@ -270,9 +244,7 @@ fn pending_slot_geometry_matches_the_published_frame() {
     let frame = decoded_frame(12, 8);
     let info = frame.info();
     let (slot, writer) = RefFrameSlot::pending(info).expect("pending slot");
-
     writer.complete(frame);
-
     assert_eq!(slot.info(), slot.try_frozen().unwrap().info());
 }
 
@@ -280,7 +252,6 @@ fn pending_slot_geometry_matches_the_published_frame() {
 fn ring_admission_harvests_the_oldest_entry_first() {
     let mut pools = RowPools::new(1, 1, &test_plane_pool());
     let mut ring = InflightRing::new(nz(3), test_plane_pool(), 1);
-
     let (first, first_report) = pending_entry(&mut ring, 0);
     let (second, second_report) = pending_entry(&mut ring, 1);
     let (third, third_report) = pending_entry(&mut ring, 2);
@@ -289,14 +260,10 @@ fn ring_admission_harvests_the_oldest_entry_first() {
     third.complete(decoded_frame(4, 4));
     drop((first_report, second_report, third_report));
     assert_eq!(ring.entries.len(), 3);
-
     ring.reserve(&mut pools);
-
     assert_eq!(ring.entries.len(), 2);
     assert_eq!(ring.entries.front().map(|entry| entry.frame_index), Some(1));
-
     ring.harvest_all(&mut pools);
-
     assert!(ring.entries.is_empty());
 }
 
@@ -304,30 +271,23 @@ fn ring_admission_harvests_the_oldest_entry_first() {
 fn a_depth_of_two_walks_one_frame_beside_one_uncollected_finish() {
     let mut pools = RowPools::new(1, 1, &test_plane_pool());
     let mut ring = InflightRing::new(nz(2), test_plane_pool(), 1);
-
     let (first, first_report) = pending_entry(&mut ring, 0);
     first.complete(decoded_frame(4, 4));
     drop(first_report);
     ring.reserve(&mut pools);
-
     assert!(
         ring.holds(0),
         "admitting frame 1 must not harvest frame 0 at depth two"
     );
-
     let (second, second_report) = pending_entry(&mut ring, 1);
     second.complete(decoded_frame(4, 4));
     drop(second_report);
     assert_eq!(ring.entries.len(), 2);
-
     ring.reserve(&mut pools);
-
     assert!(!ring.holds(0), "frame 0 must be harvested to admit frame 2");
     assert!(ring.holds(1));
     assert_eq!(ring.entries.len(), 1);
-
     ring.harvest_all(&mut pools);
-
     assert!(!ring.holds(1));
 }
 
@@ -335,9 +295,7 @@ fn a_depth_of_two_walks_one_frame_beside_one_uncollected_finish() {
 fn a_depth_of_one_never_keeps_a_frame_in_flight() {
     let mut pools = RowPools::new(1, 1, &test_plane_pool());
     let mut ring = InflightRing::new(NonZeroUsize::MIN, test_plane_pool(), 1);
-
     ring.reserve(&mut pools);
-
     assert!(ring.entries.is_empty());
     assert!(ring.take_failure().is_none());
 }
@@ -346,16 +304,13 @@ fn a_depth_of_one_never_keeps_a_frame_in_flight() {
 fn the_lowest_indexed_filter_failure_outranks_later_ones() {
     let mut pools = RowPools::new(1, 1, &test_plane_pool());
     let mut ring = InflightRing::new(nz(4), test_plane_pool(), 1);
-
     for (frame_index, reason) in [(2usize, "later_failure"), (1usize, "earlier_failure")] {
         let (writer, mut report) = pending_entry(&mut ring, frame_index);
         report.outcome.error = Some(unsupported(reason, None, "test filter phase failure"));
         drop(writer);
         drop(report);
     }
-
     ring.harvest_all(&mut pools);
-
     let failure = ring.take_failure().expect("a collected failure");
     assert!(
         format!("{failure:?}").contains("earlier_failure"),
@@ -369,7 +324,6 @@ fn harvesting_recycles_filter_records_into_the_matching_scratch() {
     let mut pools = RowPools::new(1, 1, &test_plane_pool());
     let _ = u8::pools(&mut pools);
     let mut ring = InflightRing::new(nz(2), test_plane_pool(), 1);
-
     let (writer, mut report) = pending_entry(&mut ring, 0);
     let mut records = FrameFilterRecords::default();
     records.deblock_blocks.reserve(64);
@@ -394,9 +348,7 @@ fn harvesting_recycles_filter_records_into_the_matching_scratch() {
             .front()
             .is_some_and(|entry| entry.report.is_set())
     );
-
     ring.harvest_all(&mut pools);
-
     let eight = &u8::pools(&mut pools).scratch;
     assert!(eight.frame_filter_records_capacity() >= 64);
     let (cdef_grid, cdef_strengths, tx_skip) = eight.derived_filter_record_capacities();
@@ -424,7 +376,6 @@ fn failed_finish_reports_its_error_before_harvest() {
         0,
     )
     .expect("pending finish");
-
     finish.fail(unsupported(
         "reported_finish_failure",
         None,
@@ -435,9 +386,7 @@ fn failed_finish_reports_its_error_before_harvest() {
             .front()
             .is_some_and(|entry| entry.report.is_set())
     );
-
     ring.harvest_all(&mut pools);
-
     let failure = ring.take_failure().expect("reported failure");
     assert!(format!("{failure:?}").contains("reported_finish_failure"));
 }

@@ -7,10 +7,10 @@
 
 use crate::encoder_syntax::{pc_wiener_filter_set_index, pc_wiener_subclass_table};
 use splot_core::headers::frame::{
-    CoreSeqRestorationView, CoreSeqView, WienerNsCoeffs, WienerNsFrameFilterBank,
-    WienerNsFrameFilterClass, wiener_ns_coeff_range, wiener_ns_tap_present,
-    write_frame_wiener_ns_filter,
+    WienerNsCoeffs, WienerNsFrameFilterBank, WienerNsFrameFilterClass, wiener_ns_coeff_range,
+    wiener_ns_tap_present, write_frame_wiener_ns_filter,
 };
+use splot_core::headers::sequence::SequenceFilterConfig;
 use splot_core::write::BitWriter;
 
 use super::super::ccso::rd;
@@ -92,12 +92,10 @@ impl Search<'_> {
         Ok(best)
     }
 
-    fn restoration_view(&self) -> Result<CoreSeqRestorationView> {
-        Ok(CoreSeqView::from_sequence(self.seq)
-            .ok_or(Error::Unsupported {
-                what: "a sequence without a complete view",
-            })?
-            .restoration())
+    fn restoration_view(&self) -> Result<&SequenceFilterConfig> {
+        self.seq.filter.as_ref().ok_or(Error::Unsupported {
+            what: "a sequence without a filter config",
+        })
     }
 
     /// The class of `plane` over every coefficient shape that minimizes the
@@ -107,7 +105,7 @@ impl Search<'_> {
         &self,
         stats: &WienerStats,
         plane: usize,
-        view: CoreSeqRestorationView,
+        view: &SequenceFilterConfig,
     ) -> Result<Option<(i128, WienerNsFrameFilterClass)>> {
         let chroma = plane > 0;
         let shapes: &[(usize, bool)] = if chroma {
@@ -296,7 +294,7 @@ pub(super) fn one_class_bank(
 /// are equal, wherever that takes fewer bits than the zero filter.
 fn matched_to_previous(
     mut classes: Vec<WienerNsFrameFilterClass>,
-    view: CoreSeqRestorationView,
+    view: &SequenceFilterConfig,
 ) -> Result<WienerNsFrameFilterBank> {
     for c in 1..classes.len() {
         let mut best = (bank_bits(&bank_of(&classes)?, 0, view)?, classes[c]);
@@ -351,7 +349,7 @@ fn bad_bank() -> Error {
 fn bank_bits(
     bank: &WienerNsFrameFilterBank,
     plane: usize,
-    view: CoreSeqRestorationView,
+    view: &SequenceFilterConfig,
 ) -> Result<u32> {
     let mut writer = BitWriter::new();
     write_frame_wiener_ns_filter(&mut writer, plane, (0, &[]), view, bank)

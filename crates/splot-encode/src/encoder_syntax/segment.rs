@@ -9,9 +9,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use splot_core::headers::frame::{
-    CoreSeqQuantView, FrameHeaderCore, SegmentationParams, get_qindex,
-};
+use splot_core::headers::frame::{FrameHeaderCore, SegmentationParams, get_qindex};
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::symbol::Symbol;
 use splot_core::symbol_encoder::SymbolSink;
@@ -33,7 +31,7 @@ pub(super) type SegmentSnapshot = (u64, u64, u64, u64, u8);
 /// The segment state of one tile of a frame with `segmentation_enabled`.
 pub(super) struct Segments {
     params: SegmentationParams,
-    quant: CoreSeqQuantView,
+    seq: SequenceHeader,
     enable_ext_seg: bool,
     prev_ids: Option<Arc<FrameSegmentIdMap>>,
     pub(super) ids: TileSegmentIdState,
@@ -89,13 +87,12 @@ impl Segments {
             ));
         }
         let enable_ext_seg = seq.segment.as_ref().is_some_and(|s| s.enable_ext_seg);
-        let tq = seq
-            .transform_quant_entropy
-            .as_ref()
-            .ok_or(EncoderSyntaxError::Unsupported("missing quantizer config"))?;
+        if seq.transform_quant_entropy.is_none() {
+            return Err(EncoderSyntaxError::Unsupported("missing quantizer config"));
+        }
         Ok(Some(Self {
             params,
-            quant: CoreSeqQuantView::from_sequence_configs(&seq.general, tq),
+            seq: seq.clone(),
             enable_ext_seg,
             prev_ids,
             ids: TileSegmentIdState::new_for_tile(tile.0, tile.1)
@@ -112,7 +109,7 @@ impl Segments {
 
     fn qindex(&self) -> u32 {
         get_qindex(
-            &self.quant,
+            &self.seq,
             self.current_qindex,
             &self.params,
             usize::from(self.leaf),

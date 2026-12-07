@@ -26,8 +26,7 @@ pub(crate) fn step_range(
 
 /// Fills one short per-block run of a mode-info grid without a `memset` call.
 ///
-/// Runs are block widths in 4x4 units, at most 32. Two overlapping fixed-size
-/// stores cover every length from the store width to twice it.
+/// Runs are block widths in 4x4 units, at most 32. Two overlapping fixed-size stores cover every length from the store width to twice it.
 #[inline(always)]
 pub(crate) fn fill_mi_run<T: Copy>(run: &mut [T], value: T) {
     #[expect(clippy::inline_always, reason = "measured: per-row grid write")]
@@ -51,8 +50,7 @@ pub(crate) fn fill_mi_run<T: Copy>(run: &mut [T], value: T) {
     }
 }
 
-/// The OR of one short per-block run of a mode-info grid, as overlapping
-/// word loads (the OR does not mind bytes read twice).
+/// The OR of one short per-block run of a mode-info grid, as overlapping word loads (the OR does not mind bytes read twice).
 #[inline(always)]
 pub(crate) fn or_mi_run(run: &[u8]) -> u8 {
     fn word<const N: usize>(bytes: Option<&[u8; N]>) -> u64 {
@@ -105,7 +103,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn mi_run_fill_writes_exactly_the_run() {
         for len in 0..=40 {

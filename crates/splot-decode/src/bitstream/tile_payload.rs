@@ -317,7 +317,6 @@ impl<'a> DecodeTilePayloadPlan<'a> {
     pub(crate) fn work_units_mut(&mut self) -> &mut [DecodeTileWorkUnit] {
         &mut self.work_units
     }
-
     pub(crate) fn payloads_and_work_units_mut(
         &mut self,
     ) -> (&'a [u8], &[&'a [u8]], &mut [DecodeTileWorkUnit]) {
@@ -334,15 +333,12 @@ impl<'a> DecodeTilePayloadPlan<'a> {
     pub(crate) fn resolved_tile_bytes(&self, tile: &DecodeTileWorkUnit) -> Option<&'a [u8]> {
         tile.bytes(self.payload, &self.extra_payloads)
     }
-
     pub(crate) fn retire_into(mut self, scratch: &mut TilePayloadScratch) {
         retire_work_units(&mut self.work_units, scratch);
     }
-
     pub(crate) fn take_work_units(&mut self) -> Vec<DecodeTileWorkUnit> {
         core::mem::take(&mut self.work_units)
     }
-
     pub(crate) fn rebase_payload(
         &mut self,
         payload: &'a [u8],
@@ -376,7 +372,6 @@ impl<'a> DecodeTilePayloadPlan<'a> {
     pub(crate) const fn reaches_last_tile_group(&self) -> bool {
         self.reaches_last_tile_group
     }
-
     pub(crate) fn append_continuation(
         &mut self,
         mut continuation: DecodeTilePayloadPlan<'a>,
@@ -454,8 +449,7 @@ pub(crate) struct DecodeTileWorkUnit {
     tile_size: u64,
     coeff_frame_facts: TileCoeffFrameFacts,
     cdf: TileCdfWorkUnitBoundary,
-    /// § 5.19 `BruTileActives[ tileRow ][ tileCol ]` of a `use_bru == 1` frame; `None`
-    /// when `use_bru == 0`.
+    /// § 5.19 `BruTileActives[ tileRow ][ tileCol ]` of a `use_bru == 1` frame; `None` when `use_bru == 0`.
     bru_tile_active: Option<bool>,
     #[cfg(feature = "block-evidence")]
     pub(crate) entropy_transform: Option<crate::block_evidence::BlockTransformId>,
@@ -471,11 +465,9 @@ impl DecodeTileWorkUnit {
         self.bru_tile_active = Some(active);
         self
     }
-
     pub(crate) const fn payload_index(&self) -> usize {
         self.payload_index
     }
-
     pub(crate) fn payload_range(&self) -> core::ops::Range<usize> {
         self.payload_range.clone()
     }
@@ -521,11 +513,9 @@ impl DecodeTileWorkUnit {
     pub const fn cdf(&self) -> &TileCdfWorkUnitBoundary {
         &self.cdf
     }
-
     pub(crate) fn cdf_mut(&mut self) -> &mut TileCdfWorkUnitBoundary {
         &mut self.cdf
     }
-
     pub(crate) fn frame_cdfs(&self) -> Arc<FrameCdfSubset> {
         self.cdf.frame_cdfs_shared()
     }
@@ -676,7 +666,6 @@ pub(crate) fn plan_tile_payload_boundary_with_storage<'a>(
             .limits
             .ensure(DecodeLimitName::MaxTilePayloadBytes, tile.tile_size)?;
     }
-
     if let Some(defect) = input.framing.defect {
         return Err(TilePayloadBoundaryError::Malformed(
             TilePayloadMalformed::FramingDefect(defect),
@@ -720,7 +709,6 @@ pub(crate) fn plan_tile_payload_boundary_with_storage<'a>(
             "tile groups without tile framing records are outside the current tile payload boundary tier.",
         ));
     }
-
     let cdf_update_mode = if input.frame.disable_cdf_update {
         CdfUpdateMode::Disabled
     } else {

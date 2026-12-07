@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Checks fixture manifest outcomes against the validator (XTASK-CHECK-FIXTURES).
-//! Hashes and manifest shape are checked by xtask; this test checks diagnostics
-//! and rejects unlisted fixtures.
 
 #![expect(clippy::expect_used)]
 
@@ -13,14 +11,12 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use splot_validate::Validator;
 
-/// The manifest root: an array of `[[fixture]]` entries.
 #[derive(Debug, Deserialize)]
 struct Manifest {
     #[serde(default)]
     fixture: Vec<FixtureEntry>,
 }
 
-/// One fixture entry (only the fields this outcome check needs).
 #[derive(Debug, Deserialize)]
 struct FixtureEntry {
     name: String,
@@ -28,8 +24,6 @@ struct FixtureEntry {
     expect: Expect,
 }
 
-/// The expected validation outcome. `expect = "clean"` deserializes from the bare
-/// string; `expect = { diagnostics = [...] }` from the table.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum Expect {
@@ -56,19 +50,14 @@ fn fixture_manifest_outcomes_match_validator() {
     let manifest_path = root.join("MANIFEST.toml");
     let manifest_text = std::fs::read_to_string(&manifest_path).expect("read MANIFEST.toml");
     let manifest: Manifest = toml::from_str(&manifest_text).expect("parse MANIFEST.toml");
-
     assert!(
         !manifest.fixture.is_empty(),
         "MANIFEST.toml has no [[fixture]] entries"
     );
-
     let mut saw_clean = false;
     let mut saw_diagnostics = false;
-
     let validator = Validator::new(false);
-
     let mut manifest_paths: BTreeSet<String> = BTreeSet::new();
-
     for entry in &manifest.fixture {
         manifest_paths.insert(entry.path.clone());
         let file_path = root.join(&entry.path);
@@ -76,7 +65,6 @@ fn fixture_manifest_outcomes_match_validator() {
         let bytes = std::fs::read(&file_path).expect(&read_msg);
         let report = validator.validate_bytes(&bytes);
         let got: BTreeSet<&str> = report.errors().map(|d| d.rule_id.as_str()).collect();
-
         match &entry.expect {
             Expect::Clean(CleanTag::Clean) => {
                 saw_clean = true;
@@ -102,13 +90,11 @@ fn fixture_manifest_outcomes_match_validator() {
             }
         }
     }
-
     assert!(saw_clean, "manifest exercises no `clean` fixture");
     assert!(
         saw_diagnostics,
         "manifest exercises no `diagnostics` fixture; the diagnostics arm would be vacuous"
     );
-
     let mut orphans = Vec::new();
     for entry in std::fs::read_dir(&root)
         .expect("read tests/fixtures/")

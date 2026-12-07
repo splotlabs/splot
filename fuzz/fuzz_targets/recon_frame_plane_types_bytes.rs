@@ -25,7 +25,6 @@ fuzz_target!(|data: &[u8]| {
     let mut input = FuzzInput::new(data);
     exercise_idc_mapping(&mut input);
     exercise_fixed_invalid_cases();
-
     let selector = input.byte();
     let bit_depth = if selector & 0b0000_0001 == 0 {
         BitDepth::Eight
@@ -38,7 +37,6 @@ fuzz_target!(|data: &[u8]| {
         2 => PixelFormat::Yuv422,
         _ => PixelFormat::Yuv444,
     };
-
     match (bit_depth, selector & 0b0000_1000 != 0) {
         (BitDepth::Eight, true) => run_case::<u16>(&mut input, bit_depth, pixel_format),
         (BitDepth::Eight, false) => run_case::<u8>(&mut input, bit_depth, pixel_format),
@@ -53,10 +51,8 @@ fn run_case<T: ReconSample>(input: &mut FuzzInput<'_>, bit_depth: BitDepth, form
     let Some(frame) = model.build_frame::<T>() else {
         return;
     };
-
     assert_frame_matches(&frame, &model);
     assert_frame_ref_matches(frame.as_frame_ref(), &model);
-
     let direct_ref = FrameRef::new(
         model.info,
         frame.y().as_plane_ref(),
@@ -64,10 +60,8 @@ fn run_case<T: ReconSample>(input: &mut FuzzInput<'_>, bit_depth: BitDepth, form
         frame.v().map(Plane::as_plane_ref),
     );
     assert!(direct_ref.is_ok());
-
     exercise_mutable_views::<T>();
     exercise_model_invalid_cases::<T>(&model);
-
     let shared = SharedFrame::new(frame);
     assert_eq!(shared.handle_count(), 1);
     assert_frame_ref_matches(shared.as_frame_ref(), &model);
@@ -90,7 +84,6 @@ fn exercise_idc_mapping(input: &mut FuzzInput<'_>) {
         }
         Err(err) => panic!("unexpected bit-depth idc error: {err:?}"),
     }
-
     let chroma_idc = input.byte() % 6;
     match PixelFormat::from_av2_chroma_format_idc(chroma_idc) {
         Ok(format) => {
@@ -108,7 +101,6 @@ fn exercise_idc_mapping(input: &mut FuzzInput<'_>) {
 fn exercise_fixed_invalid_cases() {
     let storage = size(4, 4);
     let visible = rect(0, 0, 4, 4);
-
     assert_recon_error(
         Plane::from_vec(storage, 3, visible, vec![0_u8; 12]),
         |err| matches!(err, ReconError::StrideTooSmall { .. }),
@@ -127,7 +119,6 @@ fn exercise_fixed_invalid_cases() {
         ),
         |err| matches!(err, ReconError::CropOriginNotAligned { .. }),
     );
-
     let mono_info = frame_info(BitDepth::Eight, PixelFormat::Monochrome, storage, visible)
         .unwrap_or_else(|err| panic!("fixed monochrome info should be valid: {err:?}"));
     let y = plane_from_u16::<u8>(storage, 4, visible, &[0; 16])
@@ -138,7 +129,6 @@ fn exercise_fixed_invalid_cases() {
         DecodedFrame::try_new(mono_info, FramePlanes::new(y, Some(u), None)),
         |err| matches!(err, ReconError::UnexpectedChromaPlane { plane: PlaneId::U }),
     );
-
     let yuv_info = frame_info(BitDepth::Eight, PixelFormat::Yuv420, storage, visible)
         .unwrap_or_else(|err| panic!("fixed yuv info should be valid: {err:?}"));
     let y = plane_from_u16::<u8>(storage, 4, visible, &[0; 16])
@@ -147,7 +137,6 @@ fn exercise_fixed_invalid_cases() {
         DecodedFrame::try_new(yuv_info, FramePlanes::new(y, None, None)),
         |err| matches!(err, ReconError::MissingChromaPlane { plane: PlaneId::U }),
     );
-
     let y = plane_from_u16::<u8>(storage, 4, visible, &[0; 16])
         .unwrap_or_else(|| panic!("fixed luma plane should be valid"));
     let u = plane_from_u16::<u8>(size(1, 2), 1, rect(0, 0, 1, 2), &[0; 2])
@@ -166,7 +155,6 @@ fn exercise_fixed_invalid_cases() {
             )
         },
     );
-
     let ten_bit_y = plane_from_u16::<u8>(storage, 4, visible, &[0; 16])
         .unwrap_or_else(|| panic!("fixed luma plane should be valid"));
     let ten_bit_info = frame_info(BitDepth::Ten, PixelFormat::Monochrome, storage, visible)
@@ -175,7 +163,6 @@ fn exercise_fixed_invalid_cases() {
         DecodedFrame::try_new(ten_bit_info, FramePlanes::new(ten_bit_y, None, None)),
         |err| matches!(err, ReconError::SampleTypeUnsupportedBitDepth { .. }),
     );
-
     let out_of_range_y = plane_from_u16::<u16>(storage, 4, visible, &[256; 16])
         .unwrap_or_else(|| panic!("fixed out-of-range luma plane should construct"));
     assert_recon_error(
@@ -190,12 +177,10 @@ fn exercise_fixed_invalid_cases() {
             )
         },
     );
-
     let samples = [0_u8; 4];
     assert_recon_error(PlaneRef::new(&samples, 1, rect(0, 0, 2, 2)), |err| {
         matches!(err, ReconError::StrideTooSmall { .. })
     });
-
     let mut samples = [0_u8; 4];
     assert_recon_error(PlaneMut::new(&mut samples, 2, rect(0, 0, 2, 3)), |err| {
         matches!(err, ReconError::BufferLengthMismatch { .. })
@@ -226,14 +211,12 @@ fn exercise_mutable_views<T: ReconSample>() {
         Some(size(4, 4))
     );
     assert!(frame.plane_mut(PlaneId::U).is_none());
-
     let mut rows_seen = 0;
     for row in frame.y_mut().visible_rows_mut() {
         assert_eq!(row.len(), 4);
         rows_seen += 1;
     }
     assert_eq!(rows_seen, 4);
-
     let frame_ref = frame.as_frame_ref();
     assert_eq!(frame_ref.info(), info);
     assert_eq!(frame_ref.y().visible_size(), size(4, 4));
@@ -256,7 +239,6 @@ fn exercise_model_invalid_cases<T: ReconSample>(model: &FrameModel) {
         ),
         |err| matches!(err, ReconError::StrideTooSmall { .. }),
     );
-
     let bad_len = model.y.required_samples().saturating_sub(1);
     let Some(bad_len_samples) = samples_from_u16::<T>(&vec![0; bad_len]) else {
         return;
@@ -284,7 +266,6 @@ fn assert_frame_matches<T: ReconSample>(frame: &DecodedFrame<T>, model: &FrameMo
         frame.plane(PlaneId::Y).map(Plane::visible_size),
         Some(model.y.visible.size())
     );
-
     match (&model.u, frame.u()) {
         (Some(expected), Some(actual)) => assert_plane_matches(actual, expected),
         (None, None) => {}
@@ -304,7 +285,6 @@ fn assert_frame_ref_matches<T: ReconSample>(frame: FrameRef<'_, T>, model: &Fram
         frame.plane(PlaneId::Y).map(|plane| plane.visible_size()),
         Some(model.y.visible.size())
     );
-
     match (&model.u, frame.u()) {
         (Some(expected), Some(actual)) => assert_plane_ref_matches(actual, expected),
         (None, None) => {}
@@ -385,7 +365,6 @@ impl FrameModel {
         let storage_pad_x = usize::from(input.byte()) % (MAX_STORAGE_PADDING + 1);
         let storage_pad_y = usize::from(input.byte()) % (MAX_STORAGE_PADDING + 1);
         let stride_padding = usize::from(input.byte()) % (MAX_STRIDE_PADDING + 1);
-
         let luma_storage = PlaneSize::new(
             crop_x + visible_width + storage_pad_x,
             crop_y + visible_height + storage_pad_y,
@@ -394,7 +373,6 @@ impl FrameModel {
         let luma_visible = PlaneRect::new(crop_x, crop_y, visible_width, visible_height).ok()?;
         let info = frame_info(bit_depth, pixel_format, luma_storage, luma_visible).ok()?;
         let y = PlaneModel::new(input, bit_depth, luma_storage, luma_visible, stride_padding)?;
-
         let (u, v) = match pixel_format.chroma_size(luma_visible.size()).ok()? {
             None => (None, None),
             Some(chroma_visible_size) => {
@@ -431,7 +409,6 @@ impl FrameModel {
                 (Some(u), Some(v))
             }
         };
-
         Some(Self {
             bit_depth,
             pixel_format,
@@ -478,7 +455,6 @@ impl PlaneModel {
         for _ in 0..required {
             samples.push(input.sample(bit_depth));
         }
-
         Some(Self {
             storage,
             visible,

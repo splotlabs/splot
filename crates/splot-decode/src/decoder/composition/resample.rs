@@ -58,7 +58,6 @@ impl PlanCache {
         self.entries = Vec::new();
         self.needed = Vec::new();
     }
-
     pub(super) fn retain_only(&mut self, needed: &[PlanKey]) {
         if needed.is_empty() {
             self.entries = Vec::new();
@@ -81,7 +80,6 @@ impl PlanCache {
         let _ = self.ensure(key)?;
         Ok(())
     }
-
     pub(super) fn get(&self, key: &PlanKey) -> Option<&CachedPlan> {
         self.entries
             .iter()
@@ -349,7 +347,6 @@ pub(super) fn prepare_filtered(
     let mut alpha_plane_eight = 0u64;
     let mut alpha_plane_ten = 0u64;
     let mut pending_alpha: Option<(&AtlasMultistreamSegment, PictureSamples<'_>)> = None;
-
     let push_unique = |list: &mut Vec<PlanKey>, key: PlanKey| -> Result<()> {
         if !list.contains(&key) {
             if list.len() == list.capacity() {
@@ -360,7 +357,6 @@ pub(super) fn prepare_filtered(
         }
         Ok(())
     };
-
     for segment in &info.segments {
         let picture = frames
             .get(usize::from(segment.input_stream_id))
@@ -439,16 +435,13 @@ pub(super) fn prepare_filtered(
         }
         pending_alpha = None;
     }
-
     // Release stale plans before budgeting and building replacements so old/new plans never overlap.
     cache.retain_only(&needed);
-
     let mut retained_plan_bytes = 0u64;
     let mut max_missing_transient = 0u64;
     let mut scratch_eight = 0usize;
     let mut scratch_ten = 0usize;
     let mut has_missing = false;
-
     for &key in &needed {
         if let Some(cached) = cache.get(&key) {
             retained_plan_bytes = retained_plan_bytes
@@ -471,7 +464,6 @@ pub(super) fn prepare_filtered(
             has_missing = true;
         }
     }
-
     let sample_bytes = if geometry.depth == BitDepth::Eight {
         1u64
     } else {
@@ -499,7 +491,6 @@ pub(super) fn prepare_filtered(
         limits.ensure_allocation_len(DecodeLimitName::MaxDecodedFrameBytes, total)?;
         Ok(())
     };
-
     let alpha_eight_cap =
         usize::try_from(alpha_plane_eight).map_err(|_| AtlasCompositionError::InvalidLayout)?;
     let alpha_ten_cap =
@@ -510,7 +501,6 @@ pub(super) fn prepare_filtered(
         BitDepth::Eight => (temp_texture_cap, 0),
         BitDepth::Ten => (0, temp_texture_cap),
     };
-
     let shrink_workspace =
         |s8: usize, s10: usize, transient: u64, ws: &mut FilteredWorkspace<'_>| {
             ws.plane_temp.shrink_to(temp_eight_cap, temp_ten_cap);
@@ -530,14 +520,12 @@ pub(super) fn prepare_filtered(
                 ws.canvas.clear();
             }
         };
-
     let result = (|| -> Result<()> {
         check_total(scratch_eight, scratch_ten, max_missing_transient)?;
         shrink_workspace(scratch_eight, scratch_ten, max_missing_transient, workspace);
         if !has_missing {
             return Ok(());
         }
-
         let prior_len = cache.entries.len();
         for &key in &needed {
             if cache.get(&key).is_some() {
@@ -561,7 +549,6 @@ pub(super) fn prepare_filtered(
         shrink_workspace(scratch_eight, scratch_ten, 0, workspace);
         Ok(())
     })();
-
     cache.needed = needed;
     result
 }

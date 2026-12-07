@@ -7,9 +7,9 @@ use splot_core::bitio::BitReader;
 use std::sync::Arc;
 
 use splot_core::headers::frame::{
-    CoreSeqQuantView, FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType,
-    QuantizationParams, RESTRICTED_ORDER_HINT, RefIdxBuf, SefTrailingBits, SlotFrameFilterTaps,
-    TipFrameMode, get_relative_dist, parse_frame_header_core,
+    FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType, QuantizationParams,
+    RESTRICTED_ORDER_HINT, RefIdxBuf, ReferenceHeaderState, SefTrailingBits, TipFrameMode,
+    get_relative_dist, parse_frame_header_core,
 };
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::hls::{MfhId, MultiFrameHeaderRecord};
@@ -303,11 +303,11 @@ fn decode_bridge_frame<T: ReconSample>(
         .ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
     let source = hold_reference_slot(reference, ref_slot)?;
     let ref_slot_index = usize::try_from(ref_slot).unwrap_or(usize::MAX);
-    let ref_order_hint_count = reference.ref_order_hint.len();
+    let ref_order_hint_count = reference.header_state.active_len();
     let reference_order_hint = reference
-        .ref_order_hint
-        .get(ref_slot_index)
-        .copied()
+        .header_state
+        .slot_facts_or_default(ref_slot_index)
+        .map(|f| f.order_hint)
         .ok_or(DecodeReferenceStateError::SlotOutOfRange {
             slot: ref_slot_index,
             slot_count: ref_order_hint_count,
@@ -318,11 +318,7 @@ fn decode_bridge_frame<T: ReconSample>(
     let bru_ref_hints = bru_inactive_frame(&core)
         .then(|| {
             core.inter.as_ref().map(|inter| {
-                find_mv_stack::reference_order_hints(
-                    &inter.ref_frame_idx,
-                    &reference.ref_valid,
-                    &reference.ref_order_hint,
-                )
+                find_mv_stack::reference_order_hints(&inter.ref_frame_idx, &reference.header_state)
             })
         })
         .flatten();
@@ -406,12 +402,7 @@ fn frame_cdf_load(
         inter_ctrl.primary_ref_frame,
         inter_ctrl.disable_cross_frame_cdf_init,
         &inter_ctrl.ref_frame_idx,
-        &reference.ref_is_inter,
-        &reference.ref_counter,
-        &reference.ref_base_q_idx,
-        &reference.ref_order_hint,
-        &reference.ref_frame_width,
-        &reference.ref_frame_height,
+        &reference.header_state,
         current_base_q_idx,
         current_order_hint,
         cdf_blending_enabled(
@@ -668,12 +659,7 @@ fn previous_segment_slot(core: &FrameHeaderCore, reference: &ReferenceMetadata) 
         inter.signal_primary_ref_frame,
         inter.primary_ref_frame,
         &inter.ref_frame_idx,
-        &reference.ref_is_inter,
-        &reference.ref_counter,
-        &reference.ref_base_q_idx,
-        &reference.ref_order_hint,
-        &reference.ref_frame_width,
-        &reference.ref_frame_height,
+        &reference.header_state,
         current_base_q_idx,
         current_order_hint,
     );
@@ -1352,30 +1338,7 @@ impl<T: ReconSample> core::ops::DerefMut for InterReferenceState<T> {
 /// bit depth.
 #[derive(Default)]
 pub struct ReferenceMetadata {
-    pub ref_valid: RefSlots<bool>,
-    pub ref_order_hint: RefSlots<u32>,
-    pub(crate) ref_order_hint_lsbs: RefSlots<u32>,
-    pub(crate) ref_implicit_output_frame: RefSlots<bool>,
-    pub(crate) ref_immediate_output_frame: RefSlots<bool>,
-    pub ref_frame_width: RefSlots<u32>,
-    pub ref_frame_height: RefSlots<u32>,
-    pub ref_base_q_idx: RefSlots<u32>,
-    pub ref_counter: RefSlots<u32>,
-    pub(crate) ref_chroma_ac_deltas: RefSlots<[i32; 2]>,
-    pub ref_is_inter: RefSlots<bool>,
-    /// The § 7.9 `RefFrameType` is `KEY_FRAME` or `INTRA_ONLY_FRAME`.
-    pub(crate) ref_is_intra_frame: RefSlots<bool>,
-    pub(crate) ref_long_term_id: RefSlots<Option<u32>>,
-    pub(crate) ref_tlayer_id: RefSlots<u8>,
-    pub(crate) ref_mlayer_id: RefSlots<u8>,
-    pub(crate) ref_num_total_refs: RefSlots<u32>,
-    pub(crate) saved_global_motion_order_hints:
-        RefSlots<splot_core::headers::frame::SavedGlobalMotionOrderHints>,
-    pub(crate) saved_global_motion_params:
-        RefSlots<splot_core::headers::frame::SavedGlobalMotionParams>,
-    pub(crate) lr_frame_filter_class_counts: RefSlots<[u8; 3]>,
-    pub(crate) lr_frame_filter_taps: Option<Arc<[SlotFrameFilterTaps]>>,
-    pub(crate) allowed_frames: Option<u32>,
+    pub header_state: ReferenceHeaderState,
     pub ref_frame_cdfs: RefSlots<Option<FrameCdfHandle>>,
     pub ref_ccso_headers: RefSlots<Option<Arc<FrameHeaderCore>>>,
     pub ref_ccso_unit_grids: RefSlots<Option<CcsoGridHandle>>,
@@ -1398,13 +1361,22 @@ impl<T: ReconSample> InterReferenceState<T> {
     /// Returns [`splot_recon::ReconError`] when the minimal store capacity is
     /// rejected.
     pub(crate) fn empty() -> splot_recon::Result<Self> {
-        Self::with_slot_count(1)
+        Ok(Self {
+            store: ReferenceFrameStore::with_capacity(1)?,
+            metadata: ReferenceMetadata {
+                header_state: ReferenceHeaderState::empty(0),
+                ..ReferenceMetadata::default()
+            },
+        })
     }
 
     pub(crate) fn with_slot_count(num: usize) -> splot_recon::Result<Self> {
         Ok(Self {
             store: ReferenceFrameStore::with_capacity(num)?,
-            metadata: ReferenceMetadata::default(),
+            metadata: ReferenceMetadata {
+                header_state: ReferenceHeaderState::empty(num),
+                ..ReferenceMetadata::default()
+            },
         })
     }
 
@@ -1439,7 +1411,7 @@ impl ReferenceMetadata {
 
     fn retire_handles(&mut self) {
         self.ref_frame_info = Default::default();
-        self.lr_frame_filter_taps = None;
+        self.header_state.lr_frame_filter_taps = None;
         self.ref_frame_cdfs = RefSlots::default();
         self.ref_ccso_headers = RefSlots::default();
         self.ref_ccso_unit_grids = RefSlots::default();
@@ -1778,7 +1750,7 @@ fn parse_sef_or_tip_frame_core(
         first_picture_in_tu,
         active_sequence: Some(sequence),
         mfh_record,
-        reference_state: reference.header_view(),
+        reference_state: Some(&reference.header_state),
     };
     let core = parse_frame_header_core(&mut reader, &input).map_err(|error| {
         malformed_frame_header(envelope.offset, frame_index, SPEC_HEADER, error.to_string())
@@ -1834,7 +1806,9 @@ fn validate_sef_frame_core(
         ));
     }
     if let Some(slot) = core.frame_to_show_map_idx
-        && usize::try_from(slot).map_or(true, |slot| slot >= reference.ref_valid.len())
+        && usize::try_from(slot)
+            .ok()
+            .is_none_or(|s| s >= reference.header_state.active_len())
     {
         return Err(malformed_frame_header(
             offset,
@@ -1842,7 +1816,7 @@ fn validate_sef_frame_core(
             "6.17.2",
             format!(
                 "show-existing-frame reference slot {slot} is outside the active {}-slot buffer",
-                reference.ref_valid.len()
+                reference.header_state.active_len()
             ),
         ));
     }
@@ -1878,11 +1852,7 @@ fn required_tip_reference_pair(
         .inter
         .as_ref()
         .ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
-    let hints = find_mv_stack::reference_order_hints(
-        &inter.ref_frame_idx,
-        &reference.ref_valid,
-        &reference.ref_order_hint,
-    );
+    let hints = find_mv_stack::reference_order_hints(&inter.ref_frame_idx, &reference.header_state);
     let current_order_hint = core
         .display_order_hint()
         .ok_or(DecodeHeaderStateError::MissingDisplayOrderHint)?;
@@ -1896,8 +1866,12 @@ fn required_tip_reference_pair(
             ),
         })?;
     let intra = |ref_frame| {
-        block_reference_slot(&inter.ref_frame_idx, ref_frame)
-            .map(|slot| reference.ref_is_intra_frame.get(slot as usize) == Some(&true))
+        block_reference_slot(&inter.ref_frame_idx, ref_frame).map(|slot| {
+            reference
+                .header_state
+                .valid_facts(slot as usize)
+                .is_some_and(splot_core::headers::frame::RefSlotFacts::is_intra_frame)
+        })
     };
     if intra(pair.past_ref)? && intra(pair.future_ref)? {
         return Err(DecodeError::MalformedSource {
@@ -1948,15 +1922,10 @@ fn infer_tip_output_quantization(
     let past = block_reference_slot(&inter.ref_frame_idx, pair.past_ref)? as usize;
     let future = block_reference_slot(&inter.ref_frame_idx, pair.future_ref)? as usize;
     let quantizer = |slot| -> Result<(u32, i32, i32)> {
-        let Some((&base_q_idx, chroma_ac_deltas)) = reference
-            .ref_base_q_idx
-            .get(slot)
-            .zip(reference.ref_chroma_ac_deltas.get(slot))
-        else {
+        let Some(facts) = reference.header_state.slot_facts_or_default(slot) else {
             return Err(DecodeReferenceStateError::MissingQuantizerMetadata { slot }.into());
         };
-        let [delta_q_u_ac, delta_q_v_ac] = *chroma_ac_deltas;
-        Ok((base_q_idx, delta_q_u_ac, delta_q_v_ac))
+        Ok((facts.base_q_idx, facts.delta_q_u_ac, facts.delta_q_v_ac))
     };
     let (past_q, past_u, past_v) = quantizer(past)?;
     let (future_q, future_u, future_v) = quantizer(future)?;
@@ -2126,7 +2095,7 @@ fn parse_inter_frame_core(
         first_picture_in_tu,
         active_sequence: Some(sequence),
         mfh_record,
-        reference_state: reference.header_view(),
+        reference_state: Some(&reference.header_state),
     };
     let core = parse_frame_header_core(&mut reader, &input).map_err(|error| {
         malformed_frame_header(envelope.offset, frame_index, SPEC_HEADER, error.to_string())
@@ -2283,21 +2252,17 @@ fn validate_bru_inactive_reference(
             format!("use_bru == 1 frame must refresh its bru_ref reference slot {slot}"),
         ));
     }
-    if reference.ref_valid.get(slot_index) == Some(&true)
-        && let (Some(frame_size), Some(&ref_w), Some(&ref_h)) = (
-            core.frame_size,
-            reference.ref_frame_width.get(slot_index),
-            reference.ref_frame_height.get(slot_index),
-        )
-        && (ref_w != frame_size.width || ref_h != frame_size.height)
+    if let Some(facts) = reference.header_state.valid_facts(slot_index)
+        && let Some(frame_size) = core.frame_size
+        && (facts.width != frame_size.width || facts.height != frame_size.height)
     {
         return Err(malformed_frame_header(
             offset,
             frame_index,
             SPEC_FRAME_HEADER_INFO_SEMANTICS,
             format!(
-                "bru_inactive reference slot {slot} size {ref_w}x{ref_h} does not match frame size {}x{}",
-                frame_size.width, frame_size.height
+                "bru_inactive reference slot {slot} size {}x{} does not match frame size {}x{}",
+                facts.width, facts.height, frame_size.width, frame_size.height
             ),
         ));
     }
@@ -2320,7 +2285,7 @@ fn validate_ras_reference_ids(
     let count = usize::try_from(inter.num_total_refs.unwrap_or(0)).unwrap_or(usize::MAX);
     for &slot in inter.ref_frame_idx.iter().take(count) {
         let slot = slot as usize;
-        let Some(id) = reference.ref_long_term_id.get(slot).copied() else {
+        let Some(facts) = reference.header_state.slot_facts_or_default(slot) else {
             return Err(DecodeError::MalformedSource {
                 issue: DecodeSourceIssue::frame_header_conformance(
                     offset,
@@ -2328,11 +2293,12 @@ fn validate_ras_reference_ids(
                     SPEC_FRAME_HEADER_INFO_SEMANTICS,
                     format!(
                         "RAS reference slot {slot} is outside the active reference map of {} slots",
-                        reference.ref_long_term_id.len()
+                        reference.header_state.active_len()
                     ),
                 ),
             });
         };
+        let id = facts.long_term_id;
         if id.is_none_or(|id| !core.ref_long_term_ids.contains(&id)) {
             let description = id.map_or_else(
                 || "no long-term ID".to_owned(),
@@ -2400,28 +2366,29 @@ pub fn effective_quantizer_deltas(
     sequence: &SequenceHeader,
     quantization: &QuantizationParams,
 ) -> Option<QuantizerDeltas> {
-    let tq = sequence.transform_quant_entropy.as_ref()?;
-    let seq_quant = CoreSeqQuantView::from_sequence_configs(&sequence.general, tq);
-    let chroma = seq_quant.num_planes != 1;
+    sequence.transform_quant_entropy.as_ref()?;
+    let chroma = sequence.num_planes() != 1;
+    let base_uv_dc = sequence.base_uv_dc_delta_q();
+    let base_uv_ac = sequence.base_uv_ac_delta_q();
     Some(QuantizerDeltas {
-        y_dc: quantization.delta_q_y_dc + seq_quant.base_y_dc_delta_q,
+        y_dc: quantization.delta_q_y_dc + sequence.base_y_dc_delta_q(),
         u_dc: if chroma {
-            quantization.delta_q_u_dc + seq_quant.base_uv_dc_delta_q
+            quantization.delta_q_u_dc + base_uv_dc
         } else {
             0
         },
         v_dc: if chroma {
-            quantization.delta_q_v_dc + seq_quant.base_uv_dc_delta_q
+            quantization.delta_q_v_dc + base_uv_dc
         } else {
             0
         },
         u_ac: if chroma {
-            quantization.delta_q_u_ac + seq_quant.base_uv_ac_delta_q
+            quantization.delta_q_u_ac + base_uv_ac
         } else {
             0
         },
         v_ac: if chroma {
-            quantization.delta_q_v_ac + seq_quant.base_uv_ac_delta_q
+            quantization.delta_q_v_ac + base_uv_ac
         } else {
             0
         },

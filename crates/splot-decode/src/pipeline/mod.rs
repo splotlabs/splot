@@ -2,11 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Decode pipeline orchestration for the supported decode runtime.
-//!
-//! The driver updates output and reference state in decode order. Entropy,
-//! reconstruction and filters run on the row scheduler; frame delay bounds
-//! their overlap, and retired publications stay with bounded physical frame
-//! entries.
 
 use core::num::NonZeroUsize;
 use std::sync::Arc;
@@ -17,7 +12,7 @@ use splot_core::headers::sequence::{BitDepthIdc, SequenceHeader};
 use splot_core::ivf::IvfHeader;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::SymbolDecoder;
-use splot_core::types::{EmbeddedLayerId, ObuType};
+use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType};
 #[cfg(test)]
 use splot_recon::DecodedFrame;
 
@@ -69,9 +64,9 @@ pub(crate) use stream_schedule::ivf_inter_envelope;
 #[cfg(test)]
 pub(crate) use stream_schedule::require_minimal_obu_order;
 use stream_schedule::*;
+use xlayer_state::XLayerTable;
 #[cfg(test)]
 use xlayer_state::{InBandLongTermFrame, InBandLongTermPrelude};
-use xlayer_state::{XLayerState, XLayerTable};
 
 pub(crate) const GENERAL_INTRA_MODE_SPEC_SECTION: &str = "5.20.5.3";
 pub(crate) const GENERAL_INTRA_RESIDUAL_SPEC_SECTION: &str = "5.20.7.27";
@@ -99,8 +94,7 @@ pub(crate) fn decode_frames_from_plan(
     decode_frames_from_plan_on_threads(bytes, options, 1)
 }
 
-/// [`decode_frames_from_plan`] on a row scheduler of `threads` workers, with
-/// one frame in flight.
+/// [`decode_frames_from_plan`] on a row scheduler of `threads` workers, with one frame in flight.
 #[cfg(test)]
 pub(crate) fn decode_frames_from_plan_on_threads(
     bytes: &[u8],
@@ -110,8 +104,7 @@ pub(crate) fn decode_frames_from_plan_on_threads(
     collect_frames_from_plan(bytes, options, threads, PipelineFrame::ready_frame)
 }
 
-/// Decodes `bytes` through [`emit_frames`] and keeps `collect` of each emitted
-/// frame. The session detaches held frames, as the streaming decoder does.
+/// Decodes `bytes` through [`emit_frames`] and keeps `collect` of each emitted frame. The session detaches held frames, as the streaming decoder does.
 #[cfg(test)]
 pub(crate) fn collect_frames_from_plan<R: Send>(
     bytes: &[u8],
@@ -188,8 +181,7 @@ pub(crate) fn collect_bru_lr_audit(
     Ok((frames?, audits))
 }
 
-/// Decodes every temporal unit of `source` and passes each displayed frame
-/// to `emit` in display order.
+/// Decodes every temporal unit of `source` and passes each displayed frame to `emit` in display order.
 pub(crate) fn emit_frames(
     source: &mut dyn UnitSource,
     options: &DecodeOptions,
@@ -220,9 +212,6 @@ pub(crate) fn emit_frames(
 }
 
 /// Retires unowned frames into their physical entries and returns their planes.
-/// Shared samples retire only when another tracked frame accounts for their
-/// bytes; otherwise subtracting them would undercount `MaxReferenceStoreBytes`.
-/// Every call rescans readers skipped by earlier reclamation passes.
 pub(in crate::pipeline) trait FrameRetention {
     fn retains(&self, frame_index: usize) -> bool;
     fn forget(&mut self, frame_index: usize);
@@ -302,9 +291,6 @@ pub(in crate::pipeline) fn reclaim_unowned_frames_with(
 }
 
 /// Runs the `max_reference_store_bytes` admission `check` of the next frame.
-/// While it fails, collects the oldest in-flight frame and reclaims what that
-/// releases, so a deep pipeline shrinks to the limit instead of failing. The
-/// error stands once nothing is in flight and every pool work has finished.
 #[expect(clippy::too_many_arguments)]
 fn admit_within_reference_store(
     mut check: impl FnMut(&XLayerTable, u64) -> Result<()>,
@@ -384,7 +370,7 @@ fn parse_olk_core_with_effects(
         sequence,
         None,
         first_picture_in_tu,
-        &reference.header_view(),
+        Some(&reference.header_state),
     )?;
     if activation.cur_mfh_id.is_zero() {
         return Ok(activation);
@@ -395,7 +381,7 @@ fn parse_olk_core_with_effects(
         sequence,
         Some(record),
         first_picture_in_tu,
-        &reference.header_view(),
+        Some(&reference.header_state),
     )
 }
 
@@ -416,8 +402,7 @@ fn parse_inter_core_with_effects(
         frame_index,
     )
 }
-/// Runs `$body` with `$t` bound to the sample type of `$sequence`: the one
-/// place the driver picks a bit depth.
+/// Runs `$body` with `$t` bound to the sample type of `$sequence`: the one place the driver picks a bit depth.
 macro_rules! with_sample_bit_depth {
     ($bit_depth:expr, $t:ident, $body:expr) => {
         match $bit_depth {
@@ -659,12 +644,7 @@ pub(crate) fn row_scheduler(
     )?)))
 }
 
-/// Runs one decode over its retained storage, and resolves the run's outcome
-/// against the filter phases the ring collected.
-///
-/// A filter-phase failure outranks the frame loop's own error: serial decode
-/// would have run that frame's filters before reaching the later error, so the
-/// lowest-indexed collected failure is the one the caller sees.
+/// Runs one decode over its retained storage, and resolves the run's outcome against the filter phases the ring collected.
 fn drive_frames(
     source: &mut dyn UnitSource,
     options: &DecodeOptions,
@@ -702,13 +682,7 @@ fn drive_frames(
     }
 }
 
-/// Hands one single-tile inter frame to the row scheduler and returns the
-/// handles the driver records for it before its samples exist.
-/// Shares the driver's active sequence header with the frames it defers.
-///
-/// A deferred frame's reconstruction outlives the driver's borrow of the
-/// header, and the header only ever changes at a frame the driver flushes
-/// before, so the shared copy is made once per activation.
+/// Hands one single-tile inter frame to the row scheduler and returns the handles the driver records for it before its samples exist.
 fn share_sequence(
     cached: &mut Option<Arc<SequenceHeader>>,
     sequence: &SequenceHeader,
@@ -836,6 +810,169 @@ fn global_lcr_activation(
 }
 
 #[expect(clippy::too_many_arguments)]
+fn admit_core_within_reference_store(
+    xlayer: ExtendedLayerId,
+    core: &FrameHeaderCore,
+    offset: ByteOffset,
+    options: &DecodeOptions,
+    rows: Option<&DecoderRowScheduler>,
+    pools: &mut frame_tasks::RowPools,
+    ring: &mut inflight::InflightRing,
+    frames: &mut FrameStore,
+    xlayers: &mut XLayerTable,
+    emission_queue: &mut output_schedule::EmissionQueue,
+    emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
+    retained_frame_bytes: &mut u64,
+) -> Result<()> {
+    admit_within_reference_store(
+        |xlayers, retained| {
+            let layer = xlayers.active(xlayer, offset)?;
+            ensure_retained_frame_byte_limits_for_core(
+                options.limits(),
+                retained,
+                core,
+                &layer.sequence,
+                offset,
+            )
+        },
+        options,
+        rows,
+        pools,
+        ring,
+        frames,
+        xlayers,
+        emission_queue,
+        emit,
+        retained_frame_bytes,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn commit_coded_frame(
+    frame: PipelineFrame,
+    frame_index: usize,
+    core: &FrameHeaderCore,
+    envelope: ObuEnvelope<'_>,
+    candidate: &DecodePlannedObu,
+    unit: &crate::bitstream::byte_stream::UnitBytes,
+    xlayer: ExtendedLayerId,
+    first_picture_in_tu: bool,
+    emit_allowed: bool,
+    refresh_key_or_init: bool,
+    tip_quantizer_derived: bool,
+    capture_input_before_update: bool,
+    options: &DecodeOptions,
+    rows: Option<&DecoderRowScheduler>,
+    pools: &mut frame_tasks::RowPools,
+    ring: &mut inflight::InflightRing,
+    frames: &mut FrameStore,
+    xlayers: &mut XLayerTable,
+    emission_queue: &mut output_schedule::EmissionQueue,
+    emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
+    session: &DecodeSession,
+    retained_frame_bytes: &mut u64,
+) -> Result<()> {
+    let next_retained =
+        ensure_retained_frame_byte_limits(options.limits(), *retained_frame_bytes, &frame)?;
+    let update = frame_ref_update_from_core(
+        core,
+        envelope.offset,
+        envelope.header.embedded_layer_id,
+        envelope.header.temporal_layer_id,
+    )?;
+    let provenance = frame.provenance;
+    frames.push(frame)?;
+    session.observe_coded_frame(
+        provenance,
+        candidate,
+        unit.view(),
+        core,
+        tip_quantizer_derived,
+    );
+    *retained_frame_bytes = next_retained;
+    let hint = update.facts.order_hint;
+    let implicit = core.implicit_output_frame == Some(true);
+    let immediate = core.immediate_output_frame == Some(true);
+    let key_or_switch = is_key_or_switch(core);
+    let (ordering, tu_limit) = {
+        let layer = xlayers.active_mut(xlayer, envelope.offset)?;
+        let max_mlayer = layer.sequence.general.max_mlayer_id;
+        let ordering = output_ordering(hint, envelope.header.embedded_layer_id, max_mlayer);
+        let tu_limit = output_ordering(hint, EmbeddedLayerId::BASE, max_mlayer);
+        if !emit_allowed {
+            layer.scheduler.suppress(frame_index);
+        }
+        layer.scheduler.refresh(
+            update.refresh_frame_flags,
+            frame_index,
+            ordering,
+            implicit,
+            refresh_key_or_init,
+        );
+        (ordering, tu_limit)
+    };
+    let (newly_refresh, total_emitted) = xlayers.newly_and_total(xlayer);
+    charge_emitted_outputs(
+        options,
+        frames,
+        total_emitted,
+        emission_queue,
+        newly_refresh,
+        emit,
+    )?;
+    let trigger_immediate = {
+        let layer = xlayers.active_mut(xlayer, envelope.offset)?;
+        if capture_input_before_update && let Some(observe) = &session.observer {
+            observe.capture_input(&layer.reference, frames);
+        }
+        layer.reference.update(frame_index, &update, key_or_switch);
+        layer
+            .reference
+            .note_frame(candidate.obu_type(), first_picture_in_tu, &update);
+        if let Some(observe) = &session.observer {
+            observe.publish_update(frames, frame_index, &layer.reference, core, &update);
+        }
+        layer
+            .in_band_long_term_prelude
+            .note_frame(core, frame_index);
+        layer.scheduler.note_frame(
+            candidate.obu_type(),
+            first_picture_in_tu,
+            tu_limit,
+            immediate,
+            implicit,
+        );
+        if immediate && !layer.scheduler.already_emitted(frame_index) {
+            layer.scheduler.on_immediate(frame_index, ordering);
+            true
+        } else {
+            false
+        }
+    };
+    if trigger_immediate {
+        let (newly_immediate, total_emitted) = xlayers.newly_and_total(xlayer);
+        charge_emitted_outputs(
+            options,
+            frames,
+            total_emitted,
+            emission_queue,
+            newly_immediate,
+            emit,
+        )?;
+    }
+    #[cfg(feature = "block-evidence")]
+    if let Some(evidence) = &session.block_evidence
+        && let Some(frame) = frames.get(frame_index)
+    {
+        evidence.finish_frame(frame);
+    }
+    if rows.is_none() {
+        ring.harvest_all(pools);
+    }
+    reclaim_unowned_frames(frames, xlayers, emission_queue, ring, retained_frame_bytes)
+}
+
+#[expect(clippy::too_many_arguments)]
 fn observe_global_and_cmvs(
     xlayers: &mut XLayerTable,
     prefix_obus: &[ObuEnvelope<'_>],
@@ -942,7 +1079,6 @@ fn decode_frames_in_order(
     let mut pending_first = Some((key_candidate, leading_unit));
     let mut emission_queue = output_schedule::EmissionQueue::default();
     let mut retained_frame_bytes = 0;
-
     loop {
         if !frames.has_space() {
             ring.harvest_all(pools);
@@ -1159,13 +1295,7 @@ fn decode_frames_in_order(
                     break;
                 }
                 let display_grain = {
-                    let layer = xlayers.get_mut(candidate_xlayer).ok_or_else(|| {
-                        unsupported_at(
-                            "missing_random_access_frame",
-                            sef_envelope.offset,
-                            "decode runtime requires an active extended layer",
-                        )
-                    })?;
+                    let layer = xlayers.active_mut(candidate_xlayer, sef_envelope.offset)?;
                     let _ = layer.output_effect_state.prepare_frame(
                         sef_envelope,
                         &sef_core,
@@ -1185,13 +1315,7 @@ fn decode_frames_in_order(
                     candidate_xlayer,
                 )?;
                 let (sef_frame, ordering) = {
-                    let layer = xlayers.get_mut(candidate_xlayer).ok_or_else(|| {
-                        unsupported_at(
-                            "missing_random_access_frame",
-                            sef_envelope.offset,
-                            "decode runtime requires an active extended layer",
-                        )
-                    })?;
+                    let layer = xlayers.active_mut(candidate_xlayer, sef_envelope.offset)?;
                     if derive_order_hint {
                         layer.reference.mark_sef_derive_output(
                             slot,
@@ -1242,13 +1366,7 @@ fn decode_frames_in_order(
                 frames.push(sef_frame)?;
                 retained_frame_bytes = next_retained_frame_bytes;
                 {
-                    let layer = xlayers.get_mut(candidate_xlayer).ok_or_else(|| {
-                        unsupported_at(
-                            "missing_random_access_frame",
-                            sef_envelope.offset,
-                            "decode runtime requires an active extended layer",
-                        )
-                    })?;
+                    let layer = xlayers.active_mut(candidate_xlayer, sef_envelope.offset)?;
                     let sef_ordering = output_ordering(
                         ordering,
                         output_mlayer,
@@ -1370,45 +1488,18 @@ fn decode_frames_in_order(
                             })?
                             .num_ref_frames,
                     );
-                    let (mut output_effect_state, mut film_grain_slots) =
-                        xlayers.take_layer_hls(candidate_xlayer);
-                    XLayerTable::apply_non_global_prefix(
+                    xlayers.init_layer(
+                        candidate_xlayer,
                         inter_prefix_obus,
-                        candidate_xlayer,
-                        &sequence,
-                        &mut output_effect_state,
-                        &mut film_grain_slots,
-                    )?;
-                    xlayers.validate_xlayer_lcr(
-                        candidate_xlayer,
-                        &sequence,
-                        sequence_envelope.offset,
-                        true,
-                    )?;
-                    let reference = reference_buffer::RuntimeReferenceBuffer::new(num_ref_frames)?;
-                    let scheduler = OutputScheduler::new(num_ref_frames);
-                    let mut prelude = xlayer_state::InBandLongTermPrelude::default();
-                    prelude.begin_frame(true);
-                    xlayers.insert(XLayerState::new(
-                        candidate_xlayer,
                         sequence,
+                        sequence_envelope.offset,
                         location(sequence_envelope.offset),
-                        reference,
-                        scheduler,
-                        output_effect_state,
-                        film_grain_slots,
-                        prelude,
+                        num_ref_frames,
                         false,
-                    ));
+                    )?;
                     frames.ensure_capacity_for_layers(xlayers.len(), ring.capacity());
                 }
-                let layer = xlayers.get_mut(candidate_xlayer).ok_or_else(|| {
-                    unsupported_at(
-                        "missing_random_access_frame",
-                        inter_envelope.offset,
-                        "decode runtime requires an active extended layer",
-                    )
-                })?;
+                let layer = xlayers.active_mut(candidate_xlayer, inter_envelope.offset)?;
                 if !initializing_layer {
                     XLayerTable::apply_non_global_prefix(
                         inter_prefix_obus,
@@ -1440,13 +1531,7 @@ fn decode_frames_in_order(
                     *obu_storage = recycle(obu_buffer);
                     break;
                 }
-                let layer = xlayers.get_mut(candidate_xlayer).ok_or_else(|| {
-                    unsupported_at(
-                        "missing_random_access_frame",
-                        inter_envelope.offset,
-                        "decode runtime requires an active extended layer",
-                    )
-                })?;
+                let layer = xlayers.active_mut(candidate_xlayer, inter_envelope.offset)?;
                 layer
                     .reference
                     .prepare_for_frame(next_candidate.obu_type(), first_picture_in_tu);
@@ -1496,13 +1581,7 @@ fn decode_frames_in_order(
                 }
                 let frame_index = frames.len();
                 let decoded = with_sample_bit_depth!(bit_depth, T, {
-                    let layer = xlayers.get_mut(candidate_xlayer).ok_or_else(|| {
-                        unsupported_at(
-                            "missing_random_access_frame",
-                            inter_envelope.offset,
-                            "decode runtime requires an active extended layer",
-                        )
-                    })?;
+                    let layer = xlayers.active_mut(candidate_xlayer, inter_envelope.offset)?;
                     let order_hint_bits = layer
                         .sequence
                         .inter
@@ -1553,23 +1632,10 @@ fn decode_frames_in_order(
                         )?;
                         ensure_output_frame_count_limit(options.limits(), next_output_frame_count)?;
                     }
-                    admit_within_reference_store(
-                        |xlayers, retained| {
-                            let layer = xlayers.get(candidate_xlayer).ok_or_else(|| {
-                                unsupported_at(
-                                    "missing_random_access_frame",
-                                    inter_envelope.offset,
-                                    "decode runtime requires an active extended layer",
-                                )
-                            })?;
-                            ensure_retained_frame_byte_limits_for_core(
-                                options.limits(),
-                                retained,
-                                &inter_core,
-                                &layer.sequence,
-                                inter_envelope.offset,
-                            )
-                        },
+                    admit_core_within_reference_store(
+                        candidate_xlayer,
+                        &inter_core,
+                        inter_envelope.offset,
                         options,
                         rows,
                         pools,
@@ -1580,13 +1646,7 @@ fn decode_frames_in_order(
                         emit,
                         &mut retained_frame_bytes,
                     )?;
-                    let layer = xlayers.get_mut(candidate_xlayer).ok_or_else(|| {
-                        unsupported_at(
-                            "missing_random_access_frame",
-                            inter_envelope.offset,
-                            "decode runtime requires an active extended layer",
-                        )
-                    })?;
+                    let layer = xlayers.active_mut(candidate_xlayer, inter_envelope.offset)?;
                     let split = rows.filter(|_| {
                         inter::splittable_inter_frame(next_candidate.obu_type(), &inter_core)
                     });
@@ -1720,13 +1780,7 @@ fn decode_frames_in_order(
                 });
                 let (inter_slot, inter_core, products, motion_field) = decoded;
                 let (inter_display_grain, sequence_location, tip_quantizer_derived) = {
-                    let layer = xlayers.get(candidate_xlayer).ok_or_else(|| {
-                        unsupported_at(
-                            "missing_random_access_frame",
-                            inter_envelope.offset,
-                            "decode runtime requires an active extended layer",
-                        )
-                    })?;
+                    let layer = xlayers.active(candidate_xlayer, inter_envelope.offset)?;
                     let grain = layer.film_grain_slots.active_for_core(
                         inter_envelope,
                         &inter_core,
@@ -1751,12 +1805,6 @@ fn decode_frames_in_order(
                     inter_envelope.header.embedded_layer_id,
                 )?;
                 let inter_frame_rate = inter_output_effects.frame_rate(frame_rate);
-                let inter_update = frame_ref_update_from_core(
-                    &inter_core,
-                    inter_envelope.offset,
-                    inter_envelope.header.embedded_layer_id,
-                    inter_envelope.header.temporal_layer_id,
-                )?;
                 let inter_frame = PipelineFrame {
                     frame: inter_slot,
                     display_grain: inter_display_grain,
@@ -1773,132 +1821,28 @@ fn decode_frames_in_order(
                     props,
                     provenance: PictureProvenance::direct(display, sequence_location),
                 };
-                let next_retained_frame_bytes = ensure_retained_frame_byte_limits(
-                    options.limits(),
-                    retained_frame_bytes,
-                    &inter_frame,
-                )?;
-                let provenance = inter_frame.provenance;
-                frames.push(inter_frame)?;
-                session.observe_coded_frame(
-                    provenance,
-                    next_candidate,
-                    unit.view(),
+                commit_coded_frame(
+                    inter_frame,
+                    frame_index,
                     &inter_core,
+                    inter_envelope,
+                    next_candidate,
+                    &unit,
+                    candidate_xlayer,
+                    first_picture_in_tu,
+                    inter_emit_allowed,
+                    is_key_or_switch(&inter_core) || initializing_layer,
                     tip_quantizer_derived,
-                );
-                retained_frame_bytes = next_retained_frame_bytes;
-                let inter_hint = inter_update.order_hint;
-                let inter_implicit = inter_core.implicit_output_frame == Some(true);
-                let inter_immediate = inter_core.immediate_output_frame == Some(true);
-                let inter_key_or_switch = is_key_or_switch(&inter_core);
-                let (inter_ordering, inter_tu_limit) = {
-                    let layer = xlayers.get_mut(candidate_xlayer).ok_or_else(|| {
-                        unsupported_at(
-                            "missing_random_access_frame",
-                            inter_envelope.offset,
-                            "decode runtime requires an active extended layer",
-                        )
-                    })?;
-                    let inter_ordering = output_ordering(
-                        inter_hint,
-                        inter_envelope.header.embedded_layer_id,
-                        layer.sequence.general.max_mlayer_id,
-                    );
-                    let inter_tu_limit = output_ordering(
-                        inter_hint,
-                        EmbeddedLayerId::BASE,
-                        layer.sequence.general.max_mlayer_id,
-                    );
-                    if !inter_emit_allowed {
-                        layer.scheduler.suppress(frame_index);
-                    }
-                    layer.scheduler.refresh(
-                        inter_update.refresh_frame_flags,
-                        frame_index,
-                        inter_ordering,
-                        inter_implicit,
-                        inter_key_or_switch || initializing_layer,
-                    );
-                    (inter_ordering, inter_tu_limit)
-                };
-                let (newly_refresh, total_emitted) = xlayers.newly_and_total(candidate_xlayer);
-                charge_emitted_outputs(
+                    true,
                     options,
-                    frames,
-                    total_emitted,
-                    &mut emission_queue,
-                    newly_refresh,
-                    emit,
-                )?;
-                let trigger_immediate = {
-                    let layer = xlayers.get_mut(candidate_xlayer).ok_or_else(|| {
-                        unsupported_at(
-                            "missing_random_access_frame",
-                            inter_envelope.offset,
-                            "decode runtime requires an active extended layer",
-                        )
-                    })?;
-                    if let Some(observe) = &session.observer {
-                        observe.capture_input(&layer.reference, frames);
-                    }
-                    layer
-                        .reference
-                        .update(frame_index, &inter_update, inter_key_or_switch);
-                    layer.reference.note_frame(
-                        next_candidate.obu_type(),
-                        first_picture_in_tu,
-                        &inter_update,
-                    );
-                    if let Some(observe) = &session.observer {
-                        observe.publish_update(
-                            frames,
-                            frame_index,
-                            &layer.reference,
-                            &inter_core,
-                            &inter_update,
-                        );
-                    }
-                    layer.scheduler.note_frame(
-                        next_candidate.obu_type(),
-                        first_picture_in_tu,
-                        inter_tu_limit,
-                        inter_immediate,
-                        inter_implicit,
-                    );
-                    if inter_immediate && !layer.scheduler.already_emitted(frame_index) {
-                        layer.scheduler.on_immediate(frame_index, inter_ordering);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if trigger_immediate {
-                    let (newly_immediate, total_emitted) =
-                        xlayers.newly_and_total(candidate_xlayer);
-                    charge_emitted_outputs(
-                        options,
-                        frames,
-                        total_emitted,
-                        &mut emission_queue,
-                        newly_immediate,
-                        emit,
-                    )?;
-                }
-                #[cfg(feature = "block-evidence")]
-                if let Some(evidence) = &session.block_evidence
-                    && let Some(frame) = frames.get(frame_index)
-                {
-                    evidence.finish_frame(frame);
-                }
-                if rows.is_none() {
-                    ring.harvest_all(pools);
-                }
-                reclaim_unowned_frames(
+                    rows,
+                    pools,
+                    ring,
                     frames,
                     &mut xlayers,
-                    &emission_queue,
-                    ring,
+                    &mut emission_queue,
+                    emit,
+                    session,
                     &mut retained_frame_bytes,
                 )?;
                 *obu_storage = recycle(obu_buffer);
@@ -1982,47 +1926,19 @@ fn decode_frames_in_order(
                 xlayers.observe_other_non_global_prefix(key_prefix_obus, candidate_xlayer)?;
                 let initializing_layer = !xlayers.contains(candidate_xlayer);
                 if initializing_layer {
-                    let (mut output_effect_state, mut film_grain_slots) =
-                        xlayers.take_layer_hls(candidate_xlayer);
-                    XLayerTable::apply_non_global_prefix(
+                    xlayers.init_layer(
+                        candidate_xlayer,
                         key_prefix_obus,
-                        candidate_xlayer,
-                        &key_sequence,
-                        &mut output_effect_state,
-                        &mut film_grain_slots,
-                    )?;
-                    xlayers.validate_xlayer_lcr(
-                        candidate_xlayer,
-                        &key_sequence,
-                        key_sequence_offset,
-                        true,
-                    )?;
-                    let reference =
-                        reference_buffer::RuntimeReferenceBuffer::new(key_num_ref_frames)?;
-                    let scheduler = OutputScheduler::new(key_num_ref_frames);
-                    let mut prelude = xlayer_state::InBandLongTermPrelude::default();
-                    prelude.begin_frame(true);
-                    xlayers.insert(XLayerState::new(
-                        candidate_xlayer,
                         key_sequence.clone(),
+                        key_sequence_offset,
                         sequence_location,
-                        reference,
-                        scheduler,
-                        output_effect_state,
-                        film_grain_slots,
-                        prelude,
+                        key_num_ref_frames,
                         next_candidate.obu_type() == ObuType::OpenLoopKey,
-                    ));
+                    )?;
                     frames.ensure_capacity_for_layers(xlayers.len(), ring.capacity());
                 } else {
                     {
-                        let layer = xlayers.get_mut(candidate_xlayer).ok_or_else(|| {
-                            unsupported_at(
-                                "missing_random_access_frame",
-                                key_envelope.offset,
-                                "decode runtime requires an active extended layer",
-                            )
-                        })?;
+                        let layer = xlayers.active_mut(candidate_xlayer, key_envelope.offset)?;
                         XLayerTable::apply_non_global_prefix(
                             key_prefix_obus,
                             candidate_xlayer,
@@ -2043,13 +1959,7 @@ fn decode_frames_in_order(
                 let first_picture_in_tu = if initializing_layer {
                     true
                 } else {
-                    let layer = xlayers.get_mut(candidate_xlayer).ok_or_else(|| {
-                        unsupported_at(
-                            "missing_random_access_frame",
-                            key_envelope.offset,
-                            "decode runtime requires an active extended layer",
-                        )
-                    })?;
+                    let layer = xlayers.active_mut(candidate_xlayer, key_envelope.offset)?;
                     let first = layer.begin_coded_picture();
                     if !first
                         && layer.decoding_initial_tu
@@ -2061,13 +1971,7 @@ fn decode_frames_in_order(
                 };
                 if !starts_new_sequence && !initializing_layer {
                     let flushed = {
-                        let layer = xlayers.get_mut(candidate_xlayer).ok_or_else(|| {
-                            unsupported_at(
-                                "missing_random_access_frame",
-                                key_envelope.offset,
-                                "decode runtime requires an active extended layer",
-                            )
-                        })?;
+                        let layer = xlayers.active_mut(candidate_xlayer, key_envelope.offset)?;
                         let flushed = layer
                             .scheduler
                             .prepare_for_frame(next_candidate.obu_type(), first_picture_in_tu);
@@ -2091,13 +1995,7 @@ fn decode_frames_in_order(
                     }
                 }
                 let (key_core, key_user_qm, key_display_grain) = {
-                    let layer = xlayers.get_mut(candidate_xlayer).ok_or_else(|| {
-                        unsupported_at(
-                            "missing_random_access_frame",
-                            key_envelope.offset,
-                            "decode runtime requires an active extended layer",
-                        )
-                    })?;
+                    let layer = xlayers.active_mut(candidate_xlayer, key_envelope.offset)?;
                     let key_core = if starts_new_sequence {
                         parse_key_core_with_effects(
                             key_envelope,
@@ -2164,13 +2062,7 @@ fn decode_frames_in_order(
                     let (key_reference, flushed) = {
                         let key_reference =
                             reference_buffer::RuntimeReferenceBuffer::new(key_num_ref_frames)?;
-                        let layer = xlayers.get_mut(candidate_xlayer).ok_or_else(|| {
-                            unsupported_at(
-                                "missing_random_access_frame",
-                                key_envelope.offset,
-                                "decode runtime requires an active extended layer",
-                            )
-                        })?;
+                        let layer = xlayers.active_mut(candidate_xlayer, key_envelope.offset)?;
                         let flushed = layer.scheduler.start_new_sequence(key_num_ref_frames);
                         (key_reference, flushed)
                     };
@@ -2211,23 +2103,10 @@ fn decode_frames_in_order(
                     true,
                     key_envelope.header.embedded_layer_id,
                 )?;
-                admit_within_reference_store(
-                    |xlayers, retained| {
-                        let layer = xlayers.get(candidate_xlayer).ok_or_else(|| {
-                            unsupported_at(
-                                "missing_random_access_frame",
-                                key_envelope.offset,
-                                "decode runtime requires an active extended layer",
-                            )
-                        })?;
-                        ensure_retained_frame_byte_limits_for_core(
-                            options.limits(),
-                            retained,
-                            &key_core,
-                            &layer.sequence,
-                            key_envelope.offset,
-                        )
-                    },
+                admit_core_within_reference_store(
+                    candidate_xlayer,
+                    &key_core,
+                    key_envelope.offset,
                     options,
                     rows,
                     pools,
@@ -2240,13 +2119,7 @@ fn decode_frames_in_order(
                 )?;
                 let frame_index = frames.len();
                 let key_frame = {
-                    let layer = xlayers.get_mut(candidate_xlayer).ok_or_else(|| {
-                        unsupported_at(
-                            "missing_random_access_frame",
-                            key_envelope.offset,
-                            "decode runtime requires an active extended layer",
-                        )
-                    })?;
+                    let layer = xlayers.active_mut(candidate_xlayer, key_envelope.offset)?;
                     decode_key_frame_with_effects(
                         rows,
                         backend,
@@ -2276,142 +2149,33 @@ fn decode_frames_in_order(
                         }),
                     )?
                 };
-                let next_retained_frame_bytes = ensure_retained_frame_byte_limits(
-                    options.limits(),
-                    retained_frame_bytes,
-                    &key_frame,
-                )?;
-                let key_update = frame_ref_update_from_core(
-                    &key_core,
-                    key_envelope.offset,
-                    key_envelope.header.embedded_layer_id,
-                    key_envelope.header.temporal_layer_id,
-                )?;
-                let provenance = key_frame.provenance;
-                frames.push(key_frame)?;
-                session.observe_coded_frame(
-                    provenance,
-                    next_candidate,
-                    unit.view(),
-                    &key_core,
-                    false,
-                );
-                retained_frame_bytes = next_retained_frame_bytes;
-                let key_hint = key_update.order_hint;
-                let key_implicit = key_core.implicit_output_frame == Some(true);
-                let key_immediate = key_core.immediate_output_frame == Some(true);
                 let key_emit_allowed = stream.layer_filter().is_layer_output_for(
                     key_envelope.header.extended_layer_id,
                     key_envelope.header.embedded_layer_id,
                     key_envelope.header.temporal_layer_id,
                 );
-                let (key_ordering, key_tu_limit) = {
-                    let layer = xlayers.get_mut(candidate_xlayer).ok_or_else(|| {
-                        unsupported_at(
-                            "missing_random_access_frame",
-                            key_envelope.offset,
-                            "decode runtime requires an active extended layer",
-                        )
-                    })?;
-                    let key_ordering = output_ordering(
-                        key_hint,
-                        key_envelope.header.embedded_layer_id,
-                        layer.sequence.general.max_mlayer_id,
-                    );
-                    let key_tu_limit = output_ordering(
-                        key_hint,
-                        EmbeddedLayerId::BASE,
-                        layer.sequence.general.max_mlayer_id,
-                    );
-                    if !key_emit_allowed {
-                        layer.scheduler.suppress(frame_index);
-                    }
-                    layer.scheduler.refresh(
-                        key_update.refresh_frame_flags,
-                        frame_index,
-                        key_ordering,
-                        key_implicit,
-                        true,
-                    );
-                    (key_ordering, key_tu_limit)
-                };
-                let (newly_refresh, total_emitted) = xlayers.newly_and_total(candidate_xlayer);
-                charge_emitted_outputs(
+                commit_coded_frame(
+                    key_frame,
+                    frame_index,
+                    &key_core,
+                    key_envelope,
+                    next_candidate,
+                    &unit,
+                    candidate_xlayer,
+                    first_picture_in_tu,
+                    key_emit_allowed,
+                    true,
+                    false,
+                    false,
                     options,
-                    frames,
-                    total_emitted,
-                    &mut emission_queue,
-                    newly_refresh,
-                    emit,
-                )?;
-                let trigger_immediate = {
-                    let layer = xlayers.get_mut(candidate_xlayer).ok_or_else(|| {
-                        unsupported_at(
-                            "missing_random_access_frame",
-                            key_envelope.offset,
-                            "decode runtime requires an active extended layer",
-                        )
-                    })?;
-                    layer
-                        .reference
-                        .update(frame_index, &key_update, is_key_or_switch(&key_core));
-                    layer.reference.note_frame(
-                        next_candidate.obu_type(),
-                        first_picture_in_tu,
-                        &key_update,
-                    );
-                    if let Some(observe) = &session.observer {
-                        observe.publish_update(
-                            frames,
-                            frame_index,
-                            &layer.reference,
-                            &key_core,
-                            &key_update,
-                        );
-                    }
-                    layer
-                        .in_band_long_term_prelude
-                        .note_frame(&key_core, frame_index);
-                    layer.scheduler.note_frame(
-                        next_candidate.obu_type(),
-                        first_picture_in_tu,
-                        key_tu_limit,
-                        key_immediate,
-                        key_implicit,
-                    );
-                    if key_immediate && !layer.scheduler.already_emitted(frame_index) {
-                        layer.scheduler.on_immediate(frame_index, key_ordering);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if trigger_immediate {
-                    let (newly_immediate, total_emitted) =
-                        xlayers.newly_and_total(candidate_xlayer);
-                    charge_emitted_outputs(
-                        options,
-                        frames,
-                        total_emitted,
-                        &mut emission_queue,
-                        newly_immediate,
-                        emit,
-                    )?;
-                }
-                #[cfg(feature = "block-evidence")]
-                if let Some(evidence) = &session.block_evidence
-                    && let Some(frame) = frames.get(frame_index)
-                {
-                    evidence.finish_frame(frame);
-                }
-                if rows.is_none() {
-                    ring.harvest_all(pools);
-                }
-                reclaim_unowned_frames(
+                    rows,
+                    pools,
+                    ring,
                     frames,
                     &mut xlayers,
-                    &emission_queue,
-                    ring,
+                    &mut emission_queue,
+                    emit,
+                    session,
                     &mut retained_frame_bytes,
                 )?;
                 *obu_storage = recycle(obu_buffer);
@@ -2428,7 +2192,6 @@ fn decode_frames_in_order(
             }
         }
     }
-
     if !output_frame_limit_reached(options, xlayers.total_emitted_count()) {
         xlayers.check_global_lcr_group()?;
         for layer_pos in 0..xlayers.len() {

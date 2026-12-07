@@ -6,8 +6,7 @@
 //! - `cargo xtask decoder-support` renders decoder support status on demand.
 //! - `cargo xtask check-decoder-support` validates the matrix and any committed render.
 //!
-//! The matrix records local reference evidence as portable metadata only. This
-//! module never probes for, locates, or invokes AVM, dav2d, or any other decoder.
+//! The matrix records local reference evidence as portable metadata only. This module never probes for, locates, or invokes AVM, dav2d, or any other decoder.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -70,7 +69,6 @@ pub(crate) fn run_decoder_support(
     let rendered = match format {
         DecoderSupportFormat::Markdown => render_markdown(&checked),
     };
-
     if let Some(path) = output {
         std::fs::write(&path, &rendered)
             .with_context(|| format!("failed to write {}", path.display()))?;
@@ -159,7 +157,6 @@ fn parse_matrix(text: &str) -> Result<Matrix> {
 
 fn validate_matrix(matrix: Matrix) -> Result<CheckedMatrix> {
     let mut problems = Vec::new();
-
     match matrix.version {
         Some(SUPPORTED_MATRIX_VERSION) => {}
         Some(other) => {
@@ -171,7 +168,6 @@ fn validate_matrix(matrix: Matrix) -> Result<CheckedMatrix> {
             problems.push("missing required field `matrix_version`".to_owned());
         }
     }
-
     if matrix.row.is_empty() {
         problems.push("matrix has no [[row]] entries".to_owned());
     }
@@ -182,7 +178,6 @@ fn validate_matrix(matrix: Matrix) -> Result<CheckedMatrix> {
             "matrix last_reviewed contains local absolute path `{path}`"
         ));
     }
-
     let mut seen = BTreeSet::new();
     let mut checked = Vec::new();
     for (index, row) in matrix.row.into_iter().enumerate() {
@@ -191,7 +186,6 @@ fn validate_matrix(matrix: Matrix) -> Result<CheckedMatrix> {
             .as_deref()
             .filter(|id| !id.trim().is_empty())
             .map_or_else(|| format!("row {}", index + 1), |id| format!("row `{id}`"));
-
         let id = required_string(&mut problems, &label, "id", row.id);
         if let Some(id) = id.as_deref() {
             if !seen.insert(id.to_owned()) {
@@ -203,7 +197,6 @@ fn validate_matrix(matrix: Matrix) -> Result<CheckedMatrix> {
                 ));
             }
         }
-
         let name = required_string(&mut problems, &label, "name", row.name);
         let feature_id =
             required_string_allow_empty(&mut problems, &label, "feature_id", row.feature_id);
@@ -215,7 +208,6 @@ fn validate_matrix(matrix: Matrix) -> Result<CheckedMatrix> {
                 "{label}: feature_id `{feature_id}` does not match ^[A-Z0-9]+(-[A-Z0-9.]+)+$"
             ));
         }
-
         let spec_sections =
             required_string_list(&mut problems, &label, "spec_sections", row.spec_sections);
         let parser_source =
@@ -232,7 +224,6 @@ fn validate_matrix(matrix: Matrix) -> Result<CheckedMatrix> {
                 STATUSES.join(", ")
             ));
         }
-
         let tests = required_string_list(
             &mut problems,
             &label,
@@ -249,7 +240,6 @@ fn validate_matrix(matrix: Matrix) -> Result<CheckedMatrix> {
             row.local_reference_evidence,
         );
         let notes = required_string(&mut problems, &label, "notes", row.notes);
-
         if status.as_deref() == Some("supported")
             && tests.as_ref().is_none_or(Vec::is_empty)
             && fixtures.is_empty()
@@ -258,7 +248,6 @@ fn validate_matrix(matrix: Matrix) -> Result<CheckedMatrix> {
                 "{label}: status `supported` requires at least one self-contained test or fixture"
             ));
         }
-
         for (field, values) in [
             ("tests", tests.as_deref().unwrap_or(&[])),
             ("fixtures", fixtures.as_slice()),
@@ -277,7 +266,6 @@ fn validate_matrix(matrix: Matrix) -> Result<CheckedMatrix> {
                 }
             }
         }
-
         for (field, values) in [
             ("tests", tests.as_deref().unwrap_or(&[])),
             ("fixtures", fixtures.as_slice()),
@@ -290,7 +278,6 @@ fn validate_matrix(matrix: Matrix) -> Result<CheckedMatrix> {
                 }
             }
         }
-
         for (field, value) in [
             ("name", name.as_deref()),
             ("parser_source", parser_source.as_deref()),
@@ -313,7 +300,6 @@ fn validate_matrix(matrix: Matrix) -> Result<CheckedMatrix> {
                 ));
             }
         }
-
         if let (
             Some(id),
             Some(name),
@@ -356,7 +342,6 @@ fn validate_matrix(matrix: Matrix) -> Result<CheckedMatrix> {
             });
         }
     }
-
     if problems.is_empty() {
         Ok(CheckedMatrix {
             last_reviewed: matrix.last_reviewed,
@@ -467,7 +452,6 @@ fn render_markdown(matrix: &CheckedMatrix) -> String {
         matrix.rows.len()
     );
     let _ = writeln!(out);
-
     let _ = writeln!(out, "## Status Counts");
     let _ = writeln!(out);
     let _ = writeln!(out, "| Status | Rows |");
@@ -477,7 +461,6 @@ fn render_markdown(matrix: &CheckedMatrix) -> String {
         let _ = writeln!(out, "| `{status}` | {} |", counts.get(status).unwrap_or(&0));
     }
     let _ = writeln!(out);
-
     let _ = writeln!(out, "## Tier Counts");
     let _ = writeln!(out);
     let _ = writeln!(out, "| Tier | Rows |");
@@ -486,7 +469,6 @@ fn render_markdown(matrix: &CheckedMatrix) -> String {
         let _ = writeln!(out, "| `{}` | {count} |", md_escape(tier));
     }
     let _ = writeln!(out);
-
     let _ = writeln!(out, "## Rows");
     let _ = writeln!(out);
     let _ = writeln!(
@@ -623,7 +605,6 @@ notes = "done"
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn valid_matrix_renders_rows_deterministically() -> Result<()> {
         let matrix = validate_matrix(parse_matrix(SAMPLE)?)?;
@@ -640,7 +621,6 @@ mod tests {
         assert!(b < a, "rows preserve matrix order for deterministic output");
         Ok(())
     }
-
     #[test]
     fn invalid_status_and_missing_required_field_are_rejected() -> Result<()> {
         let bad = SAMPLE
@@ -651,7 +631,6 @@ mod tests {
         assert!(message.contains("decoder support matrix problem"));
         Ok(())
     }
-
     #[test]
     fn supported_row_requires_test_or_fixture() -> Result<()> {
         let bad = SAMPLE
@@ -667,7 +646,6 @@ mod tests {
         assert!(err.to_string().contains("decoder support matrix problem"));
         Ok(())
     }
-
     #[test]
     fn supported_proof_rejects_external_decoders() -> Result<()> {
         let bad = SAMPLE.replace(
@@ -678,7 +656,6 @@ mod tests {
         assert!(err.to_string().contains("decoder support matrix problem"));
         Ok(())
     }
-
     #[test]
     fn reference_evidence_rejects_local_absolute_paths() -> Result<()> {
         let bad = SAMPLE.replace(
@@ -689,7 +666,6 @@ mod tests {
         assert!(err.to_string().contains("decoder support matrix problem"));
         Ok(())
     }
-
     #[test]
     fn reference_evidence_rejects_prefixed_local_absolute_paths() -> Result<()> {
         for evidence in [
@@ -705,7 +681,6 @@ mod tests {
         }
         Ok(())
     }
-
     #[test]
     fn rendered_fields_reject_local_absolute_paths() -> Result<()> {
         let bad = SAMPLE.replace(
@@ -716,7 +691,6 @@ mod tests {
         assert!(err.to_string().contains("decoder support matrix problem"));
         Ok(())
     }
-
     #[test]
     fn metadata_rejects_local_absolute_paths() -> Result<()> {
         let bad = SAMPLE.replace(
@@ -727,7 +701,6 @@ mod tests {
         assert!(err.to_string().contains("decoder support matrix problem"));
         Ok(())
     }
-
     #[test]
     fn check_decoder_support_accepts_a_valid_matrix() -> Result<()> {
         let root = temp_root("decoder-support-valid")?;

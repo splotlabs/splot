@@ -52,22 +52,37 @@ impl RefSlots {
         s
     }
 
-    fn view(&self) -> FrameReferenceStateView<'_> {
-        let mut view = FrameReferenceStateView::from_slots_with_base_q_idx(
-            &self.valid,
-            &self.order_hint,
-            &self.width,
-            &self.height,
-            &self.base_q_idx,
-        )
-        .with_single_layer_order_hint_state(&self.order_hint, &self.hidden, &self.shown)
-        .with_primary_reference_state(&self.counter, &self.is_inter);
-        view.ref_chroma_ac_deltas = Some(&self.chroma_ac_deltas);
-        view
+    fn view(&self) -> ReferenceHeaderState {
+        let mut state = ReferenceHeaderState::empty(8);
+        for i in 0..8 {
+            state.counters[i] = self.counter[i];
+            if self.valid[i] {
+                let mut facts = splot_core::headers::frame::RefSlotFacts::minimal(
+                    self.width[i],
+                    self.height[i],
+                    self.order_hint[i],
+                );
+                facts.base_q_idx = self.base_q_idx[i];
+                facts.delta_q_u_ac = self.chroma_ac_deltas[i][0];
+                facts.delta_q_v_ac = self.chroma_ac_deltas[i][1];
+                facts.implicit_output_frame = self.hidden[i];
+                facts.immediate_output_frame = self.shown[i];
+                facts.frame_type = if self.is_inter[i] {
+                    FrameType::Inter
+                } else {
+                    FrameType::Key
+                };
+                state.slots[i] = splot_core::headers::frame::RefSlotState::Valid(facts);
+            }
+        }
+        state
     }
 }
 
-fn parse_input<'a>(seq: &'a SequenceHeader, slots: &'a RefSlots) -> FrameHeaderParseInput<'a> {
+fn parse_input<'a>(
+    seq: &'a SequenceHeader,
+    refs: &'a ReferenceHeaderState,
+) -> FrameHeaderParseInput<'a> {
     FrameHeaderParseInput {
         obu_type: ObuType::RegularTileGroup,
         obu_mlayer_id: EmbeddedLayerId::BASE,
@@ -75,7 +90,7 @@ fn parse_input<'a>(seq: &'a SequenceHeader, slots: &'a RefSlots) -> FrameHeaderP
         first_picture_in_tu: true,
         active_sequence: Some(seq),
         mfh_record: None,
-        reference_state: slots.view(),
+        reference_state: Some(refs),
     }
 }
 
@@ -107,7 +122,7 @@ fn sequence_header_enable_bru_round_trips() {
 #[test]
 fn inter_header_bru_active_and_off_round_trip_across_ref_counts() {
     let seq = bru_sequence(256, 128, true, false);
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
 
     for (ref_count, bru_ref) in [(1usize, 0u32), (2, 0), (2, 1), (3, 2)] {
         let slots = RefSlots::with_count(256, 128, ref_count);
@@ -163,7 +178,8 @@ fn inter_header_bru_active_and_off_round_trip_across_ref_counts() {
         let parsed_obu = &parse_annex_b_obus_partial(&obu).obus[0];
         let mut r = BitReader::new(parsed_obu.payload, ByteOffset::new(0));
         assert_eq!(r.read_bit().unwrap(), 1, "is_first_tile_group");
-        let input = parse_input(&seq, &slots);
+        let refs = slots.view();
+        let input = parse_input(&seq, &refs);
         let re_core = parse_frame_header_core(&mut r, &input).unwrap();
         assert_eq!(re_core.inter.as_ref().unwrap().use_bru, Some(true));
         assert_eq!(re_core.inter.as_ref().unwrap().bru_ref, Some(bru_ref));
@@ -197,7 +213,7 @@ fn inter_header_bru_active_and_off_round_trip_across_ref_counts() {
 fn inter_header_bru_inactive_emits_early_return_and_trailing_bits_obu() {
     for film_grain in [false, true] {
         let seq = bru_sequence(128, 128, true, film_grain);
-        let view = CoreSeqView::from_sequence(&seq).unwrap();
+        let view = seq.clone();
         let slots = RefSlots::with_count(128, 128, 2);
         let params = InterFrameParams {
             base_q_idx: 90,
@@ -229,7 +245,8 @@ fn inter_header_bru_inactive_emits_early_return_and_trailing_bits_obu() {
         let parsed_obu = &parse_annex_b_obus_partial(&obu).obus[0];
         let mut r = BitReader::new(parsed_obu.payload, ByteOffset::new(0));
         assert_eq!(r.read_bit().unwrap(), 1, "is_first_tile_group");
-        let input = parse_input(&seq, &slots);
+        let refs = slots.view();
+        let input = parse_input(&seq, &refs);
         let re_core = parse_frame_header_core(&mut r, &input).unwrap();
         assert_eq!(re_core.status, FrameHeaderParseStatus::InterHeaderComplete);
         assert_eq!(re_core.inter.as_ref().unwrap().bru_inactive, Some(true));
@@ -243,9 +260,9 @@ fn inter_header_bru_inactive_emits_early_return_and_trailing_bits_obu() {
 #[test]
 fn inter_header_bru_rejects_invalid_combinations() {
     let seq_no_bru = bru_sequence(128, 128, false, false);
-    let view_no_bru = CoreSeqView::from_sequence(&seq_no_bru).unwrap();
+    let view_no_bru = seq_no_bru.clone();
     let seq_bru = bru_sequence(128, 128, true, false);
-    let view_bru = CoreSeqView::from_sequence(&seq_bru).unwrap();
+    let view_bru = seq_bru.clone();
     let slots = RefSlots::with_count(128, 128, 2);
 
     let base = InterFrameParams {

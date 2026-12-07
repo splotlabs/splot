@@ -3,20 +3,9 @@
 
 //! Row-ordered frame scheduling on dedicated worker threads.
 //!
-//! A [`FrameWork`] is one in-flight frame. Its stages (parse, resolve,
-//! reconstruct, filter) each advance one superblock row at a time, in order.
-//! Workers scan a snapshot of the frames oldest first, without a shared
-//! lock, and ask each frame to [`claim`](FrameWork::claim) a row whose
-//! inputs are published; a claim is an atomic exchange on the stage, so two
-//! scanners never run the same row. Readiness is read from published atomics
-//! such as a [`WatermarkCell`](crate::WatermarkCell), so nothing registers a
-//! waiter and a worker never blocks inside a row. A frame depends only on
-//! older frames, and older frames are claimed first, so the oldest frame
-//! always has a row that can run or is running: the pipeline cannot stall.
+//! A [`FrameWork`] is one in-flight frame. Its stages (parse, resolve, reconstruct, filter) each advance one superblock row at a time, in order. Workers scan a snapshot of the frames oldest first, without a shared lock, and ask each frame to [`claim`](FrameWork::claim) a row whose inputs are published; a claim is an atomic exchange on the stage, so two scanners never run the same row. Readiness is read from published atomics such as a [`WatermarkCell`](crate::WatermarkCell), so nothing registers a waiter and a worker never blocks inside a row. A frame depends only on older frames, and older frames are claimed first, so the oldest frame always has a row that can run or is running: the pipeline cannot stall.
 //!
-//! A wake is sent only for a row that exists: a worker that publishes
-//! progress claims the row first and queues it, and whichever worker is free
-//! first runs it. A driver's push or publication only wakes one worker.
+//! A wake is sent only for a row that exists: a worker that publishes progress claims the row first and queues it, and whichever worker is free first runs it. A driver's push or publication only wakes one worker.
 
 use core::num::NonZeroUsize;
 use std::cell::RefCell;
@@ -32,8 +21,7 @@ use crate::pool::WORKER_STACK_SIZE_BYTES;
 
 const IDLE: u64 = 0xffff_ffff;
 
-/// One row of one stage, chosen by [`FrameWork::claim`] and run by
-/// [`FrameWork::run`].
+/// One row of one stage, chosen by [`FrameWork::claim`] and run by [`FrameWork::run`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Claim {
     /// The frame's own stage index.
@@ -44,22 +32,13 @@ pub struct Claim {
 
 /// One in-flight frame whose stages advance row by row.
 pub trait FrameWork: Send + Sync {
-    /// Picks a row whose inputs are published, or `None` when nothing in this
-    /// frame can run now. Several workers call it concurrently, so it must
-    /// only read atomics and claim through [`Stage`] or [`ParallelStage`].
+    /// Picks a row whose inputs are published, or `None` when nothing in this frame can run now. Several workers call it concurrently, so it must only read atomics and claim through [`Stage`] or [`ParallelStage`].
     fn claim(&self) -> Option<Claim>;
-    /// Picks a row on the decode's serial critical path, which workers try in
-    /// every frame before any [`FrameWork::claim`]: a frame's entropy pass
-    /// gates the next frame's, so it must not queue behind older frames'
-    /// parallel rows.
+    /// Picks a row on the decode's serial critical path, which workers try in every frame before any [`FrameWork::claim`]: a frame's entropy pass gates the next frame's, so it must not queue behind older frames' parallel rows.
     fn claim_critical(&self) -> Option<Claim> {
         None
     }
-    /// Runs the claimed row off the lock, publishes its progress, and calls
-    /// [`Stage::finish`] for it. Its worker hands out what the row released
-    /// after it takes its own next row. `worker` is the index of the running
-    /// worker, below [`RowScheduler::threads`], so a frame can keep state that
-    /// only that worker uses.
+    /// Runs the claimed row off the lock, publishes its progress, and calls [`Stage::finish`] for it. Its worker hands out what the row released after it takes its own next row. `worker` is the index of the running worker, below [`RowScheduler::threads`], so a frame can keep state that only that worker uses.
     fn run(&self, claim: Claim, worker: usize);
     /// Whether every stage has finished, including after a failure.
     fn done(&self) -> bool;
@@ -85,9 +64,7 @@ impl<W: FrameWork + ?Sized> FrameWork for Arc<W> {
 
 /// The ordered row cursor of one stage: at most one row runs at a time.
 ///
-/// The next row and its running bit share one atomic, so the bit is set only
-/// by the claim that wins the row: a scan that sees it set knows a worker
-/// runs that row and scans again after it.
+/// The next row and its running bit share one atomic, so the bit is set only by the claim that wins the row: a scan that sees it set knows a worker runs that row and scans again after it.
 #[derive(Debug)]
 pub struct Stage {
     /// The next row, shifted left by one, plus [`Self::RUNNING`].
@@ -113,8 +90,7 @@ impl Stage {
         *self.rows.get_mut() = rows;
     }
 
-    /// Sets the row count once the frame's geometry is known, before any
-    /// row of this stage is claimed.
+    /// Sets the row count once the frame's geometry is known, before any row of this stage is claimed.
     pub fn set_rows(&self, rows: usize) {
         self.rows.store(rows, Ordering::Release);
     }
@@ -143,8 +119,7 @@ impl Stage {
             .store(row.saturating_add(1) << 1, Ordering::Release);
     }
 
-    /// Releases the claimed `row` unrun, so it can be claimed again once its
-    /// inputs are published.
+    /// Releases the claimed `row` unrun, so it can be claimed again once its inputs are published.
     pub fn retry(&self, row: usize) {
         self.state.store(row << 1, Ordering::Release);
     }
@@ -173,13 +148,9 @@ const PENDING: u8 = 0;
 const RUNNING: u8 = 1;
 const DONE: u8 = 2;
 
-/// A stage whose rows are independent: any ready row runs, several at a
-/// time.
+/// A stage whose rows are independent: any ready row runs, several at a time.
 ///
-/// The row list is published once per frame and only read after that, a
-/// row changes state by an atomic exchange, and the counts of pending and
-/// unfinished rows let a scan of a stage with nothing to hand out return
-/// early.
+/// The row list is published once per frame and only read after that, a row changes state by an atomic exchange, and the counts of pending and unfinished rows let a scan of a stage with nothing to hand out return early.
 #[derive(Debug, Default)]
 pub struct ParallelStage {
     rows: OnceLock<Vec<AtomicU8>>,
@@ -201,8 +172,7 @@ impl ParallelStage {
         }
     }
 
-    /// Sets the row count once the frame's geometry is known. Every row
-    /// starts pending. Only the first call after [`Self::reset`] counts.
+    /// Sets the row count once the frame's geometry is known. Every row starts pending. Only the first call after [`Self::reset`] counts.
     pub fn set_rows(&self, rows: usize) {
         if self.rows.get().is_some() {
             return;
@@ -228,9 +198,7 @@ impl ParallelStage {
         self.rows.get().map_or(&[], Vec::as_slice)
     }
 
-    /// Claims the first pending row when `ready(row)` holds. Rows are
-    /// admitted in order: a later row never runs ahead of an earlier pending
-    /// one, so a scan evaluates one predicate per stage.
+    /// Claims the first pending row when `ready(row)` holds. Rows are admitted in order: a later row never runs ahead of an earlier pending one, so a scan evaluates one predicate per stage.
     pub fn claim(&self, ready: impl Fn(usize) -> bool) -> Option<usize> {
         if self.pending.load(Ordering::Acquire) == 0 {
             return None;
@@ -295,8 +263,7 @@ fn exchange(state: &AtomicU8, from: u8, to: u8) -> bool {
         .is_ok()
 }
 
-/// A value on its own 128-byte line, so a write to a neighbour does not
-/// evict it from every other core's cache.
+/// A value on its own 128-byte line, so a write to a neighbour does not evict it from every other core's cache.
 #[derive(Default)]
 #[repr(align(128))]
 struct Line<T>(T);
@@ -333,8 +300,7 @@ impl<W> Default for Snapshot<W> {
     }
 }
 
-/// A worker's snapshot, and the flag a list change raises when a scan
-/// held the snapshot, so the scanner checks it once the scan ends.
+/// A worker's snapshot, and the flag a list change raises when a scan held the snapshot, so the scanner checks it once the scan ends.
 struct Shot<W> {
     snapshot: Mutex<Snapshot<W>>,
     stale: AtomicBool,
@@ -374,14 +340,12 @@ struct Driver {
     changed: Condvar,
 }
 
-/// Non-generic atomic, idle-bit, and driver-wait state shared across scheduler
-/// specializations.
+/// Non-generic atomic, idle-bit, and driver-wait state shared across scheduler specializations.
 struct WaitState {
     epoch: Line<AtomicU64>,
     shutdown: Line<AtomicBool>,
     queued: Line<AtomicUsize>,
-    /// Bit `i % 32` of word `i / 32` is set while worker `i` is idle, and
-    /// bit `32 + i % 32` from when a waker clears that bit until it runs.
+    /// Bit `i % 32` of word `i / 32` is set while worker `i` is idle, and bit `32 + i % 32` from when a waker clears that bit until it runs.
     idle: Box<[Line<AtomicU64>]>,
     driver: Line<Driver>,
 }
@@ -403,8 +367,7 @@ impl WaitState {
         }
     }
 
-    /// Clears `worker`'s idle bit and sets its waking bit; whether it was
-    /// idle.
+    /// Clears `worker`'s idle bit and sets its waking bit; whether it was idle.
     fn take_idle(&self, worker: usize) -> bool {
         let bit = 1u64 << (worker % 32);
         self.idle.get(worker / 32).is_some_and(|word| {
@@ -438,8 +401,7 @@ impl WaitState {
             .is_some_and(|word| word.0.load(Ordering::SeqCst) & (1 << (worker % 32)) != 0)
     }
 
-    /// The first idle worker, or `None` when none is idle or one woken
-    /// worker has not run yet.
+    /// The first idle worker, or `None` when none is idle or one woken worker has not run yet.
     fn first_idle(&self) -> Option<usize> {
         let mut first = None;
         for (at, word) in self.idle.iter().enumerate() {
@@ -488,28 +450,9 @@ impl WaitState {
 
 /// The scheduler's shared state.
 ///
-/// A scan reads the scanning thread's own snapshot of the frame list, so it
-/// takes no shared lock. Push and pop replace the list and raise `epoch`
-/// under `frames`, then drop every snapshot of an older epoch without
-/// waiting: a snapshot held by a scan is flagged stale, and the scanner
-/// drops it right after the scan; an idle owner is woken to scan. A removed
-/// frame is thus held by no snapshot once every scan running at the change
-/// has ended, and a scan that drops the last handle on a list wakes the
-/// driver.
+/// A scan reads the scanning thread's own snapshot of the frame list, so it takes no shared lock. Push and pop replace the list and raise `epoch` under `frames`, then drop every snapshot of an older epoch without waiting: a snapshot held by a scan is flagged stale, and the scanner drops it right after the scan; an idle owner is woken to scan. A removed frame is thus held by no snapshot once every scan running at the change has ended, and a scan that drops the last handle on a list wakes the driver.
 ///
-/// A worker with nothing to run sets its `idle` bit, fences, looks once more,
-/// and parks until a dispatcher clears the bit. A thread that publishes
-/// progress or pushes a frame calls [`Self::dispatch`]: after a fence it
-/// reads the idle bits, and when one is set a worker claims a row into
-/// `ready` (a driver claims none), then clears one bit and unparks that
-/// worker. Both sides write first, fence, then read, so either the
-/// dispatcher sees the bit or the worker's last look sees the publication:
-/// no wake is lost, and a wake is sent only for a row that exists. The same
-/// atomic step that clears a worker's idle bit sets its waking bit, which
-/// the worker clears once it runs; dispatchers skip while a bit is set, as
-/// the worker looks after it clears its bit and dispatches the next. Every
-/// worker takes `ready` rows before it scans, so a row a busy worker can
-/// start sooner does not wait for the woken one to get a core.
+/// A worker with nothing to run sets its `idle` bit, fences, looks once more, and parks until a dispatcher clears the bit. A thread that publishes progress or pushes a frame calls [`Self::dispatch`]: after a fence it reads the idle bits, and when one is set a worker claims a row into `ready` (a driver claims none), then clears one bit and unparks that worker. Both sides write first, fence, then read, so either the dispatcher sees the bit or the worker's last look sees the publication: no wake is lost, and a wake is sent only for a row that exists. The same atomic step that clears a worker's idle bit sets its waking bit, which the worker clears once it runs; dispatchers skip while a bit is set, as the worker looks after it clears its bit and dispatches the next. Every worker takes `ready` rows before it scans, so a row a busy worker can start sooner does not wait for the woken one to get a core.
 struct Core<W> {
     frames: Line<Mutex<Frames<W>>>,
     slots: Box<[Slot<W>]>,
@@ -549,13 +492,11 @@ static LIVE_CORES: AtomicUsize = AtomicUsize::new(0);
 type BoundWake = Option<(Arc<dyn WakeCore>, Option<usize>)>;
 
 thread_local! {
-    /// The scheduler this thread works for and its worker index there: a
-    /// row worker's own, or the one its driver last pushed to or waited on.
+    /// The scheduler this thread works for and its worker index there: a row worker's own, or the one its driver last pushed to or waited on.
     static BOUND: RefCell<BoundWake> = const { RefCell::new(None) };
 }
 
-/// Hands a row to an idle worker of the scheduler the calling thread works
-/// for, after a publication through a primitive that holds no [`RowWake`].
+/// Hands a row to an idle worker of the scheduler the calling thread works for, after a publication through a primitive that holds no [`RowWake`].
 pub(crate) fn wake_bound() {
     if LIVE_CORES.load(Ordering::Relaxed) == 0 {
         return;
@@ -597,8 +538,7 @@ impl RowWake {
         Self(None)
     }
 
-    /// Hands a row to an idle worker after a frame advanced a counter of
-    /// its own.
+    /// Hands a row to an idle worker after a frame advanced a counter of its own.
     pub fn notify(&self) {
         if let Some(core) = &self.0 {
             core.dispatch_here();
@@ -634,8 +574,7 @@ impl<W: FrameWork + Clone> Core<W> {
         }
     }
 
-    /// Replaces the frame list with `edit` applied to it, unless `edit`
-    /// leaves its length unchanged, and drops every stale snapshot.
+    /// Replaces the frame list with `edit` applied to it, unless `edit` leaves its length unchanged, and drops every stale snapshot.
     fn change(&self, edit: impl FnOnce(&mut Vec<W>)) {
         let mut frames = self.frames.0.lock();
         let mut next = frames.spare.take().unwrap_or_default();
@@ -674,16 +613,13 @@ impl<W: FrameWork + Clone> Core<W> {
         }
     }
 
-    /// Drops `snapshot` when the list changed since it was taken; whether
-    /// that dropped the last handle on the old list, which may release a
-    /// finished frame the driver waits for.
+    /// Drops `snapshot` when the list changed since it was taken; whether that dropped the last handle on the old list, which may release a finished frame the driver waits for.
     fn drop_stale(&self, snapshot: &mut Snapshot<W>) -> bool {
         snapshot.epoch != self.wait.epoch.0.load(Ordering::SeqCst)
             && snapshot.frames.take().and_then(Arc::into_inner).is_some()
     }
 
-    /// Claims a row from `slot`'s snapshot, critical rows of every frame
-    /// first, refreshing the snapshot when the list changed.
+    /// Claims a row from `slot`'s snapshot, critical rows of every frame first, refreshing the snapshot when the list changed.
     fn scan(&self, slot: &Slot<W>) -> Option<Job<W>> {
         let shot = &slot.shot.0;
         let mut snapshot = shot.snapshot.lock();
@@ -715,11 +651,7 @@ impl<W: FrameWork + Clone> Core<W> {
         claimed
     }
 
-    /// Wakes the driver, and an idle worker when there is one: worker `from`
-    /// first claims a row for it into `ready`, and finds none to claim or
-    /// wakes nobody; a thread that is no worker claims nothing, so the
-    /// driver never claims. A dispatcher wakes one worker: the woken worker
-    /// dispatches the next before it runs its row.
+    /// Wakes the driver, and an idle worker when there is one: worker `from` first claims a row for it into `ready`, and finds none to claim or wakes nobody; a thread that is no worker claims nothing, so the driver never claims. A dispatcher wakes one worker: the woken worker dispatches the next before it runs its row.
     fn dispatch(&self, from: Option<usize>) {
         fence(Ordering::SeqCst);
         self.wait.wake_driver();
@@ -752,11 +684,7 @@ impl<W: FrameWork + Clone> Core<W> {
         Some(job)
     }
 
-    /// The next row for worker `index`: a claimed row from `ready`, a
-    /// scanned one, or either once a dispatcher woke it from idle; `None`
-    /// once the scheduler shuts down. A worker that got a row this way
-    /// dispatches once more, so it keeps its own continuation and hands out
-    /// the rest.
+    /// The next row for worker `index`: a claimed row from `ready`, a scanned one, or either once a dispatcher woke it from idle; `None` once the scheduler shuts down. A worker that got a row this way dispatches once more, so it keeps its own continuation and hands out the rest.
     fn next_job(&self, index: usize, slot: &Slot<W>) -> Option<Job<W>> {
         loop {
             if let Some(job) = self.take_ready().or_else(|| self.scan(slot)) {
@@ -829,8 +757,7 @@ impl<W: FrameWork + Clone + 'static> Core<W> {
     }
 }
 
-/// Worker-thread handle passed to [`RowScheduler::new_with`] so each worker can
-/// enter its own compile-time execution context before draining jobs.
+/// Worker-thread handle passed to [`RowScheduler::new_with`] so each worker can enter its own compile-time execution context before draining jobs.
 pub struct WorkerLoop<W: FrameWork + Clone + 'static> {
     core: Arc<Core<W>>,
     index: usize,
@@ -877,9 +804,7 @@ pub fn spawn_thread(
         })
 }
 
-/// Runs `body` to completion on a thread with the worker stack size and
-/// returns its result, for a decode driver whose recursion needs more stack
-/// than the caller's thread has.
+/// Runs `body` to completion on a thread with the worker stack size and returns its result, for a decode driver whose recursion needs more stack than the caller's thread has.
 ///
 /// # Errors
 /// Returns [`ParallelError::ThreadSpawn`] when the thread cannot start.
@@ -994,8 +919,7 @@ impl<W: FrameWork + Clone + 'static> RowScheduler<W> {
         self.core.frames.0.lock().live.len()
     }
 
-    /// Blocks the driver until `ready()` holds. `ready` is re-checked after
-    /// every publication and every worker's drop of a frame handle.
+    /// Blocks the driver until `ready()` holds. `ready` is re-checked after every publication and every worker's drop of a frame handle.
     pub fn wait(&self, mut ready: impl FnMut() -> bool) {
         bind(&self.core, None);
         self.core.wait.wait(&mut ready);
@@ -1028,13 +952,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
-
     fn threads(n: usize) -> NonZeroUsize {
         NonZeroUsize::new(n).unwrap()
     }
-
-    /// One stage of `rows` rows whose row `r` is ready when `gate` reaches
-    /// `need(r)`; running a row records it and publishes `done_rows`.
     struct Chain {
         id: usize,
         stage: Stage,
@@ -1043,11 +963,8 @@ mod tests {
         done_rows: Arc<WatermarkCell>,
         log: Arc<Mutex<Vec<(usize, usize)>>>,
         fail_at: Option<usize>,
-        /// Holds an unfinished `done` answer, which widens the gap between a
-        /// worker's `done` read and its handle drop.
         slow_done: bool,
     }
-
     impl FrameWork for Chain {
         fn claim(&self) -> Option<Claim> {
             self.stage
@@ -1058,7 +975,6 @@ mod tests {
                 })
                 .map(|row| Claim { stage: 0, row })
         }
-
         fn run(&self, claim: Claim, _worker: usize) {
             self.log.lock().push((self.id, claim.row));
             if self.fail_at == Some(claim.row) {
@@ -1068,7 +984,6 @@ mod tests {
             }
             self.stage.finish(claim.row);
         }
-
         fn done(&self) -> bool {
             let finished = self.stage.is_finished();
             if self.slow_done && !finished {
@@ -1077,7 +992,6 @@ mod tests {
             finished
         }
     }
-
     fn chain(
         id: usize,
         rows: usize,
@@ -1096,7 +1010,6 @@ mod tests {
             slow_done: false,
         })
     }
-
     fn wait_done<W: FrameWork + Clone + 'static>(
         scheduler: &RowScheduler<W>,
         frames: &[Arc<Chain>],
@@ -1105,7 +1018,6 @@ mod tests {
         scheduler.wait(|| frames.iter().all(FrameWork::done) || Instant::now() > deadline);
         assert!(frames.iter().all(FrameWork::done), "frames did not finish");
     }
-
     #[test]
     fn stage_claims_one_row_at_a_time_in_order() {
         let stage = Stage::new(2);
@@ -1118,7 +1030,6 @@ mod tests {
         assert!(stage.is_finished());
         assert_eq!(stage.claim(|_| true), None);
     }
-
     #[test]
     fn a_claim_that_loses_its_row_never_shows_it_running() {
         let stage = Stage::new(usize::MAX >> 1);
@@ -1159,7 +1070,6 @@ mod tests {
             "a scan saw a row running that no claim held"
         );
     }
-
     #[test]
     fn a_retried_row_stays_claimable_and_set_rows_resizes_a_stage() {
         let stage = Stage::new(0);
@@ -1173,7 +1083,6 @@ mod tests {
         stage.finish(1);
         assert!(stage.is_finished());
     }
-
     #[test]
     fn parallel_stage_retry_returns_running_row_to_pending() {
         let stage = ParallelStage::new();
@@ -1189,7 +1098,6 @@ mod tests {
         stage.finish(1);
         assert!(stage.is_finished());
     }
-
     #[test]
     fn a_parallel_stage_admits_ready_rows_in_order_and_finishes_when_all_ran() {
         let stage = ParallelStage::new();
@@ -1212,10 +1120,7 @@ mod tests {
         assert!(stage.is_finished());
         assert_eq!(stage.claim(|_| true), None);
     }
-
-    /// A frame whose every scan is slow and finds nothing.
     struct SlowScan;
-
     impl FrameWork for SlowScan {
         fn claim(&self) -> Option<Claim> {
             let until = Instant::now() + Duration::from_millis(1);
@@ -1224,26 +1129,20 @@ mod tests {
             }
             None
         }
-
         fn run(&self, _: Claim, _: usize) {}
-
         fn done(&self) -> bool {
             false
         }
     }
-
     #[test]
     fn interrupted_startup_releases_a_worker_waiting_for_its_caller() {
         use std::cell::Cell;
-
         struct StartOnce(Cell<Option<Arc<Mutex<()>>>>);
-
         impl Clone for StartOnce {
             fn clone(&self) -> Self {
                 Self(Cell::new(Some(self.0.take().expect("second worker start"))))
             }
         }
-
         impl StartOnce {
             fn run(self, worker: WorkerLoop<Arc<dyn FrameWork>>, finished: &AtomicBool) {
                 let gate = self.0.into_inner().unwrap();
@@ -1253,7 +1152,6 @@ mod tests {
                 }
             }
         }
-
         let gate = Arc::new(Mutex::new(()));
         let hold = gate.lock();
         let first = StartOnce(Cell::new(Some(Arc::clone(&gate))));
@@ -1270,22 +1168,16 @@ mod tests {
         }
         assert!(finished.load(Ordering::Acquire));
     }
-
-    /// A frame with nothing to run.
     struct Finished;
-
     impl FrameWork for Finished {
         fn claim(&self) -> Option<Claim> {
             None
         }
-
         fn run(&self, _: Claim, _: usize) {}
-
         fn done(&self) -> bool {
             true
         }
     }
-
     #[test]
     fn a_push_completes_while_every_worker_scans_without_pause() {
         let scheduler = Arc::new(RowScheduler::<Arc<dyn FrameWork>>::new(threads(8)).unwrap());
@@ -1328,16 +1220,12 @@ mod tests {
             "a push waited {slowest:?}"
         );
     }
-
-    /// A one-row frame whose row starts after `after` started and runs while
-    /// `held` is set, for at most five seconds.
     struct Hold {
         stage: Stage,
         started: AtomicBool,
         held: AtomicBool,
         after: Option<Arc<Hold>>,
     }
-
     impl Hold {
         fn new(held: bool, after: Option<Arc<Hold>>) -> Arc<Self> {
             Arc::new(Self {
@@ -1348,14 +1236,12 @@ mod tests {
             })
         }
     }
-
     impl FrameWork for Hold {
         fn claim(&self) -> Option<Claim> {
             self.stage
                 .claim(|_| true)
                 .map(|row| Claim { stage: 0, row })
         }
-
         fn run(&self, claim: Claim, _worker: usize) {
             self.started.store(true, Ordering::SeqCst);
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -1370,12 +1256,10 @@ mod tests {
             }
             self.stage.finish(claim.row);
         }
-
         fn done(&self) -> bool {
             self.stage.is_finished()
         }
     }
-
     #[test]
     fn no_snapshot_keeps_a_finished_frame_alive_while_workers_run_or_park() {
         let scheduler = RowScheduler::<Arc<dyn FrameWork>>::new(threads(2)).unwrap();
@@ -1412,7 +1296,6 @@ mod tests {
             "a parked worker's snapshot kept the finished frame"
         );
     }
-
     #[test]
     fn a_missed_revocation_wakes_the_idle_owner_and_its_scan_wakes_the_driver() {
         let scheduler: RowScheduler<Arc<dyn FrameWork>> = RowScheduler {
@@ -1456,8 +1339,6 @@ mod tests {
             "the scan dropped the last handle without waking the driver"
         );
     }
-
-    /// Rows marked ready from outside; running an even row marks the next.
     struct Burst {
         stage: ParallelStage,
         ready: Vec<AtomicBool>,
@@ -1465,7 +1346,6 @@ mod tests {
         runs: Vec<AtomicUsize>,
         wake: RowWake,
     }
-
     impl Burst {
         fn new(rows: usize, wake: RowWake) -> Arc<Self> {
             let burst = Arc::new(Self {
@@ -1478,7 +1358,6 @@ mod tests {
             burst.stage.set_rows(rows);
             burst
         }
-
         fn mark_ready(&self, row: usize) {
             if let Some(flag) = self.ready.get(row) {
                 flag.store(true, Ordering::Release);
@@ -1486,7 +1365,6 @@ mod tests {
             self.wake.notify();
         }
     }
-
     impl FrameWork for Burst {
         fn claim(&self) -> Option<Claim> {
             self.stage
@@ -1497,7 +1375,6 @@ mod tests {
                 })
                 .map(|row| Claim { stage: 0, row })
         }
-
         fn run(&self, claim: Claim, _worker: usize) {
             if !self
                 .ready
@@ -1514,12 +1391,10 @@ mod tests {
             }
             self.stage.finish(claim.row);
         }
-
         fn done(&self) -> bool {
             self.stage.is_finished()
         }
     }
-
     #[test]
     fn every_dispatched_row_runs_exactly_once_under_many_dispatchers() {
         const ROWS: usize = 4000;
@@ -1577,7 +1452,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn concurrent_claims_of_a_parallel_stage_hand_out_each_row_once() {
         const ROWS: usize = 64;
@@ -1608,7 +1482,6 @@ mod tests {
         assert_eq!(sorted, (0..ROWS).collect::<Vec<_>>());
         assert!(stage.is_finished());
     }
-
     #[test]
     fn a_publication_between_scan_and_park_is_not_lost() {
         let scheduler = RowScheduler::new(threads(1)).unwrap();
@@ -1626,7 +1499,6 @@ mod tests {
         }
         assert_eq!(scheduler.parked_workers(), 1, "the idle worker parks again");
     }
-
     #[test]
     fn the_last_handle_drop_wakes_a_driver_waiting_for_the_sole_owner() {
         let scheduler = RowScheduler::new(threads(2)).unwrap();
@@ -1653,7 +1525,6 @@ mod tests {
             drop(watchdog);
         }
     }
-
     #[test]
     fn dependent_frame_rows_run_after_the_rows_they_need() {
         let scheduler = RowScheduler::new(threads(2)).unwrap();
@@ -1689,7 +1560,6 @@ mod tests {
         }
         assert_eq!(scheduler.in_flight(), 0, "finished frames leave the queue");
     }
-
     #[test]
     fn external_publication_wakes_a_parked_worker() {
         let scheduler = RowScheduler::new(threads(1)).unwrap();
@@ -1702,31 +1572,23 @@ mod tests {
         gate.publish(1);
         wait_done(&scheduler, &[frame]);
     }
-
-    /// A one-row frame gated on a watermark that holds no [`RowWake`].
     struct OnCell {
         cell: Arc<WatermarkCell>,
         stage: Stage,
     }
-
     impl FrameWork for OnCell {
         fn claim(&self) -> Option<Claim> {
             self.stage
                 .claim(|_| self.cell.current() != 0)
                 .map(|row| Claim { stage: 0, row })
         }
-
         fn run(&self, claim: Claim, _worker: usize) {
             self.stage.finish(claim.row);
         }
-
         fn done(&self) -> bool {
             self.stage.is_finished()
         }
     }
-
-    /// Waits for `frame`, failing when only a watchdog's wake after three
-    /// seconds would end the wait.
     fn wait_without_rescue<W: FrameWork + Clone + 'static>(
         scheduler: &RowScheduler<W>,
         frame: &OnCell,
@@ -1745,16 +1607,11 @@ mod tests {
             "a {what} publication was lost"
         );
     }
-
-    /// Publishes `gate` once the other worker parked, then holds its worker
-    /// until `waiter` ran, so only the publication can wake it.
     struct Publish(Arc<OnCell>, Arc<WatermarkCell>, Stage, RowWake);
-
     impl FrameWork for Publish {
         fn claim(&self) -> Option<Claim> {
             self.2.claim(|_| true).map(|row| Claim { stage: 0, row })
         }
-
         fn run(&self, claim: Claim, _worker: usize) {
             let deadline = Instant::now() + Duration::from_secs(5);
             for _ in 0..2 {
@@ -1769,12 +1626,10 @@ mod tests {
             }
             self.2.finish(claim.row);
         }
-
         fn done(&self) -> bool {
             self.2.is_finished()
         }
     }
-
     #[test]
     fn a_cell_published_on_the_driver_or_a_worker_wakes_its_scheduler() {
         let scheduler = RowScheduler::new(threads(2)).unwrap();
@@ -1801,7 +1656,6 @@ mod tests {
         )));
         wait_without_rescue(&scheduler, &waiter, "worker");
     }
-
     #[test]
     fn failure_releases_every_dependent_row() {
         let scheduler = RowScheduler::new(threads(2)).unwrap();
@@ -1835,7 +1689,6 @@ mod tests {
             "dependent rows ran after the failure"
         );
     }
-
     #[test]
     fn drop_stops_workers_that_wait_on_rows_nobody_publishes() {
         let scheduler = RowScheduler::new(threads(3)).unwrap();
@@ -1849,7 +1702,6 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(!frame.done());
     }
-
     #[test]
     fn wavefront_of_many_frames_completes_without_deadlock() {
         const FRAMES: usize = 12;
@@ -1870,13 +1722,11 @@ mod tests {
         let stop = AtomicBool::new(true);
         assert!(stop.load(Ordering::Relaxed));
     }
-
     #[derive(Clone)]
     enum TypedWork {
         Chain(Arc<Chain>),
         Ready(Arc<Burst>),
     }
-
     impl FrameWork for TypedWork {
         fn claim(&self) -> Option<Claim> {
             match self {
@@ -1884,14 +1734,12 @@ mod tests {
                 Self::Ready(frame) => frame.claim(),
             }
         }
-
         fn run(&self, claim: Claim, worker: usize) {
             match self {
                 Self::Chain(frame) => frame.run(claim, worker),
                 Self::Ready(frame) => frame.run(claim, worker),
             }
         }
-
         fn done(&self) -> bool {
             match self {
                 Self::Chain(frame) => frame.done(),
@@ -1899,14 +1747,12 @@ mod tests {
             }
         }
     }
-
     impl TypedWork {
         fn run_typed(&self, claim: Claim, worker: usize, tag: usize, visited: &AtomicUsize) {
             visited.fetch_add(tag, Ordering::Relaxed);
             self.run(claim, worker);
         }
     }
-
     #[test]
     fn new_with_preserves_concrete_work_and_per_worker_state_across_worker_counts() {
         for workers in [1usize, 3, 8] {
@@ -1956,7 +1802,6 @@ mod tests {
             drop(scheduler);
         }
     }
-
     #[test]
     fn multiple_schedulers_keep_wake_bound_isolated() {
         let sched_a = RowScheduler::<Arc<Chain>>::new(threads(3)).unwrap();

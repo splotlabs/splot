@@ -36,7 +36,6 @@ fuzz_target!(|data: &[u8]| {
         2 => PixelFormat::Yuv422,
         _ => PixelFormat::Yuv444,
     };
-
     match (bit_depth, selector & 0b0000_1000 != 0) {
         (BitDepth::Eight, true) => run_y4m_case::<u16>(&mut input, bit_depth, pixel_format),
         (BitDepth::Eight, false) => run_y4m_case::<u8>(&mut input, bit_depth, pixel_format),
@@ -58,7 +57,6 @@ fn run_y4m_case<T: ReconSample>(
     let Some(frame_rate) = frame_rate_from_input(input) else {
         return;
     };
-
     let mode = input.byte();
     if mode & 0b0000_0001 == 0 {
         run_vec_writer(
@@ -92,7 +90,6 @@ fn run_vec_writer<T: ReconSample>(
             return;
         };
         let _ = writer.write_frame(&first);
-
         let extra_frames = usize::from(input.byte()) % (MAX_EXTRA_FRAMES + 1);
         for index in 1..=extra_frames {
             let Some(frame) =
@@ -102,7 +99,6 @@ fn run_vec_writer<T: ReconSample>(
             };
             let _ = writer.write_frame(&frame);
         }
-
         if mode & 0b0000_0010 != 0 {
             let mismatch_format = alternate_pixel_format(pixel_format);
             let Some(mismatch) = frame_from_input::<T>(
@@ -117,10 +113,8 @@ fn run_vec_writer<T: ReconSample>(
             };
             let _ = writer.write_frame(&mismatch);
         }
-
         let _ = writer.flush();
     }
-
     assert!(bytes.starts_with(b"YUV4MPEG2 "));
 }
 
@@ -150,7 +144,6 @@ fn frame_from_input<T: ReconSample>(
     let luma_visible = PlaneRect::new(0, 0, visible_width, visible_height).ok()?;
     let luma_stride = stride_from_input(input, luma_storage);
     let y = plane_from_input::<T>(input, bit_depth, luma_storage, luma_stride, luma_visible)?;
-
     let visible_luma_size = luma_visible.size();
     let planes = match pixel_format.chroma_size(visible_luma_size).ok()? {
         None => FramePlanes::new(y, None, None),
@@ -176,7 +169,6 @@ fn frame_from_input<T: ReconSample>(
             FramePlanes::new(y, Some(u), Some(v))
         }
     };
-
     let info = DecodedFrameInfo::new(
         OutputIndex::new(output_index),
         bit_depth,

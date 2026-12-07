@@ -283,40 +283,37 @@ fn assert_workspace_samples_eq(
 
 fn two_by_two_tile_info() -> TileInfo {
     use splot_core::bitio::BitReader;
-    use splot_core::headers::frame::{CoreSeqTileView, FrameSize, parse_tile_info};
-    use splot_core::headers::sequence::{LevelIdx, SuperblockSize, Tier};
+    use splot_core::headers::frame::{FrameSize, parse_tile_info};
+    use splot_core::headers::sequence::{LevelIdx, SequenceHeader, Tier};
     use splot_core::span::ByteOffset;
     use splot_core::tile::TileParams;
 
-    let view = CoreSeqTileView {
-        seq_tile_info_present_flag: true,
-        allow_tile_info_change: false,
-        seq_tile_params: Some(TileParams {
-            tile_cols: 2,
-            tile_rows: 2,
-            tile_cols_log2: 1,
-            tile_rows_log2: 1,
-            sb_cols: 2,
-            sb_rows: 2,
-            uniform_spacing: true,
-            covers_cols: true,
-            covers_rows: true,
-        }),
-        seq_sb_col_starts: std::sync::Arc::from(Vec::new()),
-        seq_sb_row_starts: std::sync::Arc::from(Vec::new()),
-        seq_sb_size: SuperblockSize::Block64x64,
-        use_256x256_superblock: false,
-        use_128x128_superblock: false,
-        enable_avg_cdf: true,
-        avg_cdf_type: 1,
-        seq_tier: Tier::Main,
-        seq_level_idx: LevelIdx::from_bits(0),
-    };
+    let mut seq = SequenceHeader::minimal_intra(128, 128).unwrap();
+    seq.general.seq_tier = Tier::Main;
+    seq.general.seq_level_idx = LevelIdx::from_bits(0);
+    seq.partition.as_mut().unwrap().use_128x128_superblock = false;
+    let tq = seq.transform_quant_entropy.as_mut().unwrap();
+    tq.enable_avg_cdf = true;
+    tq.avg_cdf_type = 1;
+    let tile = seq.tile.as_mut().unwrap();
+    tile.seq_tile_info_present_flag = true;
+    tile.allow_tile_info_change = Some(false);
+    tile.params = Some(TileParams {
+        tile_cols: 2,
+        tile_rows: 2,
+        tile_cols_log2: 1,
+        tile_rows_log2: 1,
+        sb_cols: 2,
+        sb_rows: 2,
+        uniform_spacing: true,
+        covers_cols: true,
+        covers_rows: true,
+    });
     let data = [0_u8];
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     parse_tile_info(
         &mut reader,
-        &view,
+        &seq,
         FrameSize::new(128, 128),
         true,
         false,

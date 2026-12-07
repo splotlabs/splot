@@ -127,7 +127,7 @@ fn a_frame_without_a_tip_pair_codes_tip_disabled() {
     );
     let core = past_less
         .header(
-            &coder.view,
+            &coder.sequence,
             &coder.references,
             110,
             &FrameFilterParams::default(),
@@ -190,7 +190,7 @@ fn frames_between_intra_references_code_no_tip() {
     );
     let core = middle
         .header(
-            &coder.view,
+            &coder.sequence,
             &coder.references,
             110,
             &FrameFilterParams::default(),
@@ -251,7 +251,7 @@ fn the_tip_weight_search_follows_the_nearer_content() {
     );
     let core = middle
         .header(
-            &coder.view,
+            &coder.sequence,
             &coder.references,
             110,
             &FrameFilterParams::default(),
@@ -1174,7 +1174,7 @@ fn tip_hole_fill_choose_matches_lower_sse_and_keeps_off_on_ties() {
             );
             let probe = plan
                 .header(
-                    &coder.view,
+                    &coder.sequence,
                     &coder.references,
                     180,
                     &FrameFilterParams::default(),
@@ -1228,7 +1228,7 @@ fn tip_hole_fill_choose_matches_lower_sse_and_keeps_off_on_ties() {
     );
     let probe = middle
         .header(
-            &tie_coder.view,
+            &tie_coder.sequence,
             &tie_coder.references,
             180,
             &FrameFilterParams::default(),

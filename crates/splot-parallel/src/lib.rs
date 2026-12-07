@@ -3,23 +3,13 @@
 
 //! `splot-parallel` — the approved concurrency primitives for splot codec runtime code.
 //!
-//! `splot` uses exactly one data-parallel engine (Rayon, via a *local* owned
-//! [`WorkerPool`]). This crate depends on no other `splot-*` crate. It does not
-//! use the global Rayon pool, `build_global`, unbounded channels, or any async
-//! runtime.
+//! `splot` uses exactly one data-parallel engine (Rayon, via a *local* owned [`WorkerPool`]). This crate depends on no other `splot-*` crate. It does not use the global Rayon pool, `build_global`, unbounded channels, or any async runtime.
 //!
-//! Downstream codec crates write data-parallel loops with the [`prelude`] (the
-//! curated Rayon parallel-iterator traits) **inside** [`WorkerPool::install`], so
-//! work runs on the configured pool rather than Rayon's global pool. See the
-//! [`prelude`] docs and `docs/ARCHITECTURE.md` for the required pattern.
+//! Downstream codec crates write data-parallel loops with the [`prelude`] (the curated Rayon parallel-iterator traits) **inside** [`WorkerPool::install`], so work runs on the configured pool rather than Rayon's global pool. See the [`prelude`] docs and `docs/ARCHITECTURE.md` for the required pattern.
 //!
-//! The decoder runs its frames on the [`RowScheduler`]: dedicated worker
-//! threads that claim rows of in-flight frames oldest first, reading readiness
-//! from the frames' own counters and the [`WatermarkCell`] /
-//! [`CompletionCell`] values their references publish.
+//! The decoder runs its frames on the [`RowScheduler`]: dedicated worker threads that claim rows of in-flight frames oldest first, reading readiness from the frames' own counters and the [`WatermarkCell`] / [`CompletionCell`] values their references publish.
 //!
-//! Licensed under PolyForm Noncommercial 1.0.0; commercial use requires a
-//! separate written license from Bartosz Tomczyk.
+//! Licensed under PolyForm Noncommercial 1.0.0; commercial use requires a separate written license from Bartosz Tomczyk.
 pub mod completion;
 pub mod error;
 pub mod frame_delay;

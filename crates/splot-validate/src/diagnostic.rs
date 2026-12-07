@@ -135,6 +135,45 @@ impl ValidationReport {
     pub fn push(&mut self, diagnostic: Diagnostic) {
         self.diagnostics.push(diagnostic);
     }
+    pub(crate) fn err(
+        &mut self,
+        rule_id: &'static str,
+        section: &'static str,
+        offset: ByteOffset,
+        message: impl Into<String>,
+    ) {
+        self.push(
+            Diagnostic::error(rule_id, message)
+                .with_spec_section(section)
+                .with_byte_offset(offset),
+        );
+    }
+    pub(crate) fn warn(
+        &mut self,
+        rule_id: &'static str,
+        section: &'static str,
+        offset: ByteOffset,
+        message: impl Into<String>,
+    ) {
+        self.push(
+            Diagnostic::warning(rule_id, message)
+                .with_spec_section(section)
+                .with_byte_offset(offset),
+        );
+    }
+    pub(crate) fn info(
+        &mut self,
+        rule_id: &'static str,
+        section: &'static str,
+        offset: ByteOffset,
+        message: impl Into<String>,
+    ) {
+        self.push(
+            Diagnostic::info(rule_id, message)
+                .with_spec_section(section)
+                .with_byte_offset(offset),
+        );
+    }
 
     /// Returns `true` if there are no [`Severity::Error`] diagnostics.
     #[must_use]
@@ -163,14 +202,12 @@ impl ValidationReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn empty_report_is_conformant() {
         let report = ValidationReport::new();
         assert!(report.is_conformant());
         assert_eq!(report.errors().count(), 0);
     }
-
     #[test]
     fn errors_make_report_non_conformant() {
         let mut report = ValidationReport::new();
@@ -185,7 +222,6 @@ mod tests {
         assert_eq!(report.errors().count(), 1);
         assert_eq!(report.warnings().count(), 1);
     }
-
     #[test]
     fn diagnostic_display_includes_location() {
         let diagnostic = Diagnostic::error("obu-header/x", "bad")

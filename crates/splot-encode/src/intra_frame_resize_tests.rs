@@ -8,7 +8,8 @@
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{
-    FrameHeaderParseInput, FrameReferenceStateView, FrameSize, parse_frame_header_core,
+    FrameHeaderParseInput, FrameSize, RefSlotFacts, RefSlotState, ReferenceHeaderState,
+    parse_frame_header_core,
 };
 use splot_core::headers::sequence::parse_sequence_header;
 use splot_core::span::ByteOffset;
@@ -131,14 +132,7 @@ fn parsed_frame_sizes(annexb: &[u8]) -> Vec<(bool, FrameSize)> {
     let parsed = parse_annex_b_obus_partial(annexb);
     assert!(parsed.error.is_none(), "parse error: {:?}", parsed.error);
     let mut seq = None;
-    let mut valid = [false; 8];
-    let mut hints = [0u32; 8];
-    let mut widths = [0u32; 8];
-    let mut heights = [0u32; 8];
-    let mut base_q = [0u32; 8];
-    let mut shown = [true; 8];
-    let mut hidden = [false; 8];
-    let mut counters = [0u32; 8];
+    let mut refs = ReferenceHeaderState::empty(8);
     let mut next_counter = 0u32;
     let mut out = Vec::new();
     for obu in parsed.obus {
@@ -149,11 +143,6 @@ fn parsed_frame_sizes(annexb: &[u8]) -> Vec<(bool, FrameSize)> {
             }
             ObuType::ClosedLoopKey | ObuType::RegularTileGroup => {
                 let active_sequence = seq.as_ref().expect("sequence header before frame");
-                let refs = FrameReferenceStateView::from_slots_with_base_q_idx(
-                    &valid, &hints, &widths, &heights, &base_q,
-                )
-                .with_single_layer_order_hint_state(&hints, &hidden, &shown)
-                .with_primary_reference_state(&counters, &hidden);
                 let mut reader = BitReader::new(obu.payload, ByteOffset::new(0));
                 assert!(
                     reader.read_flag().unwrap(),
@@ -166,28 +155,24 @@ fn parsed_frame_sizes(annexb: &[u8]) -> Vec<(bool, FrameSize)> {
                     first_picture_in_tu: true,
                     active_sequence: Some(active_sequence),
                     mfh_record: None,
-                    reference_state: refs,
+                    reference_state: Some(&refs),
                 };
                 let core = parse_frame_header_core(&mut reader, &input).unwrap();
                 let size = core.frame_size.expect("parsed frame_size");
                 let flag = core.frame_size_override_flag.expect("override flag");
                 out.push((flag, size));
                 if obu.header.obu_type == ObuType::ClosedLoopKey {
-                    valid = [false; 8];
+                    refs.clk_reset(8);
                 }
                 let refresh = core.refresh_frame_flags.unwrap_or(1);
                 let oh = core.display_order_hint().unwrap_or(0);
                 let q = core.quantization_params.map_or(0, |qp| qp.base_q_idx);
                 for slot in 0..8 {
                     if (refresh >> slot) & 1 != 0 {
-                        valid[slot] = true;
-                        hints[slot] = oh;
-                        widths[slot] = size.width;
-                        heights[slot] = size.height;
-                        base_q[slot] = q;
-                        shown[slot] = true;
-                        hidden[slot] = false;
-                        counters[slot] = next_counter;
+                        let mut facts = RefSlotFacts::minimal(size.width, size.height, oh);
+                        facts.base_q_idx = q;
+                        refs.slots[slot] = RefSlotState::Valid(facts);
+                        refs.counters[slot] = next_counter;
                     }
                 }
                 next_counter += 1;

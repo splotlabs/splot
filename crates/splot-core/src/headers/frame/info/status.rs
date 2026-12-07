@@ -4,11 +4,6 @@
 //! Parse-result vocabulary for the AV2 § 5.18.2 frame-header core parser.
 
 /// How much of `frame_header_info()` was consumed (AV2 § 5.18.2).
-///
-/// The four `StoppedInside*` variants record EOF in modeled syntax; earlier parsed
-/// facts remain available. Coverage stops indicate missing state or unsupported syntax,
-/// not a truncated payload. Header completion does not validate subsequent tile data
-/// or its trailing bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FrameHeaderParseStatus {
@@ -53,7 +48,6 @@ impl FrameHeaderParseStatus {
     }
 
     /// Whether the status records EOF in modeled syntax rather than a coverage stop.
-    /// The validator uses this distinction for its truncated-frame-header diagnostic.
     #[must_use]
     pub const fn is_truncated_in_modeled_region(self) -> bool {
         matches!(
@@ -67,10 +61,6 @@ impl FrameHeaderParseStatus {
 }
 
 /// `FrameType` for the paths the core parser derives (AV2 v1.0.0 § 5.18.2).
-///
-/// A bridge frame's `INTER_FRAME` and a switch/RAS frame's `SWITCH_FRAME` are derived
-/// before the parser stops; show-existing-frame leaves `FrameType` unknown because it
-/// comes from reference-frame state this phase does not model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FrameType {
@@ -97,31 +87,15 @@ impl FrameType {
     }
 }
 
-/// How a show-existing-frame OBU's `trailing_bits()` boundary resolved (AV2 v1.0.0
-/// § 5.2.1 / § 5.2.3).
-///
-/// A show-existing-frame OBU's payload is **exactly** the SEF `frame_header()` followed
-/// by `trailing_bits( remainingPayloadBits )`: the SEF arm of § 5.18.2 (mirror :4145)
-/// `return`s immediately after `film_grain_config()` (mirror :4186), and a SEF OBU
-/// (`OBU_LEADING_SEF` / `OBU_REGULAR_SEF`) is not an `is_tile_group()` type, so
-/// `usedArith == 0` and § 5.2.1 (:132-152) reads `trailing_bits( remainingPayloadBits )`
-/// over the rest of the payload (the type is not extensible, so the `else` arm applies).
-/// There is no tile data after a SEF frame header, so the boundary is decidable from the
-/// payload alone. Recorded only on the [`FrameHeaderParseStatus::ShowExistingFrameComplete`]
-/// path; the validator surfaces a non-`Valid` outcome as a § 6.2.1 / § 5.2.3 diagnostic.
+/// How a show-existing-frame OBU's `trailing_bits()` boundary resolved (AV2 v1.0.0 § 5.2.1 / § 5.2.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SefTrailingBits {
-    /// `trailing_bits( remainingPayloadBits )` was exactly one `trailing_one_bit == 1`
-    /// followed by zero bits to the OBU boundary (AV2 § 5.2.3 / § 6.2.3).
+    /// `trailing_bits( remainingPayloadBits )` was exactly one `trailing_one_bit == 1` followed by zero bits to the OBU boundary (AV2 § 5.2.3 / § 6.2.3).
     Valid,
-    /// The payload ended with no bits left for `trailing_bits()` — there was no
-    /// `trailing_one_bit`. This catches the `grain_seed`-eats-the-marker case: a
-    /// `grain_seed` short by its final bit consumes what should have been the
-    /// `trailing_one_bit`, leaving nothing for the trailing-bits boundary (AV2 § 6.2.1).
+    /// The payload ended with no bits left for `trailing_bits()` — there was no `trailing_one_bit`. This catches the `grain_seed`-eats-the-marker case: a `grain_seed` short by its final bit consumes what should have been the `trailing_one_bit`, leaving nothing for the trailing-bits boundary (AV2 § 6.2.1).
     Empty,
-    /// The first remaining bit was not the required `trailing_one_bit == 1`
-    /// (AV2 § 6.2.3).
+    /// The first remaining bit was not the required `trailing_one_bit == 1` (AV2 § 6.2.3).
     MissingOneBit,
     /// A bit after the `trailing_one_bit` was not `0` (AV2 § 6.2.3).
     ZeroBitNotZero,
@@ -139,8 +113,7 @@ impl SefTrailingBits {
         }
     }
 
-    /// A human-readable description of the specific § 5.2.3 / § 6.2.3 violation, or
-    /// `None` for [`Self::Valid`].
+    /// A human-readable description of the specific § 5.2.3 / § 6.2.3 violation, or `None` for [`Self::Valid`].
     #[must_use]
     pub const fn violation_message(self) -> Option<&'static str> {
         match self {

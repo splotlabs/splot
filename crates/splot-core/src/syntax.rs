@@ -3,36 +3,31 @@
 
 //! AV2 bitstream syntax observation and bounded bit-span recording.
 //!
-//! Every header parser in [`crate::headers`], [`crate::hls`], and [`crate::obu`]
-//! runs on a single internal implementation generic over [`SyntaxObserver`].
-//! Calling a standard `parse_*` entrypoint installs the zero-sized
-//! [`NoopObserver`], which monomorphizes away every observation call on the
-//! decode path. Calling a `*_observed` entrypoint passes `&mut dyn SyntaxObserver`
-//! (such as [`SyntaxRecorder`]) to receive canonical AV2 v1.0.0 syntax names,
-//! nesting scopes, descriptors, raw values, exact OBU-payload-relative
-//! [`BitSpan`]s, conditional absence / inferred defaults, and located errors.
+//! Every header parser in [`crate::headers`], [`crate::hls`], and [`crate::obu`] runs on a single internal implementation generic over [`SyntaxObserver`]. Calling a standard `parse_*` entrypoint installs the zero-sized [`NoopObserver`], which monomorphizes away every observation call on the decode path. Calling a `*_observed` entrypoint passes `&mut dyn SyntaxObserver` (such as [`SyntaxRecorder`]) to receive canonical AV2 v1.0.0 syntax names, nesting scopes, descriptors, raw values, exact OBU-payload-relative [`BitSpan`]s, conditional absence / inferred defaults, and located errors.
 //!
 //! # Example
 //!
 //! ```
-//! use splot_core::bitio::BitReader;
-//! use splot_core::headers::parse_buffer_removal_timing_observed;
+//! use splot_core::obu::{ObuHeader, dispatch_obu_payload_observed};
 //! use splot_core::span::{BitSpan, ByteOffset};
 //! use splot_core::syntax::{SyntaxRecorder, SyntaxValue};
+//! use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, TemporalLayerId};
 //!
-//! let payload = [0x01, 0x23];
-//! let mut reader = BitReader::new(&payload, ByteOffset::new(0));
+//! let hdr = ObuHeader {
+//!     has_header_extension: false,
+//!     obu_type: ObuType::BufferRemovalTiming,
+//!     temporal_layer_id: TemporalLayerId::from_bits(0),
+//!     embedded_layer_id: EmbeddedLayerId::from_bits(0),
+//!     extended_layer_id: ExtendedLayerId::from_bits(0),
+//!     header_size_bytes: 1,
+//! };
 //! let mut recorder = SyntaxRecorder::with_default_limits();
-//! let _ = parse_buffer_removal_timing_observed(&mut reader, &mut recorder)?;
+//! let _ = dispatch_obu_payload_observed(hdr, &[0x02], ByteOffset::new(0), &mut recorder)?;
 //! let trace = recorder.finish();
 //! let first = trace.fields_read().next();
 //! assert_eq!(
 //!     first.map(|f| (f.name.as_ref(), f.span, f.value)),
-//!     Some((
-//!         "br_ops_dependent_flag",
-//!         BitSpan::new(0, 1),
-//!         SyntaxValue::Bool(false),
-//!     ))
+//!     Some(("br_ops_dependent_flag", BitSpan::new(0, 1), SyntaxValue::Bool(false)))
 //! );
 //! # Ok::<(), splot_core::error::Error>(())
 //! ```
@@ -309,9 +304,6 @@ pub struct RecordedSyntaxError {
 }
 
 /// Observer receiving AV2 syntax structure, field, and error events during parsing.
-///
-/// Events arrive in exact bitstream parse order. Every [`Self::enter_scope`] is
-/// matched by a corresponding [`Self::exit_scope`], even when parsing fails.
 pub trait SyntaxObserver {
     /// Called when entering a syntax structure, loop iteration, or condition.
     fn enter_scope(&mut self, scope: ScopeKind);
@@ -325,8 +317,7 @@ pub trait SyntaxObserver {
     /// Called when a conditional syntax element is absent from the bitstream.
     fn on_field_absent(&mut self, field: SyntaxFieldAbsent);
 
-    /// Called when parsing fails, after all fields read before the error have
-    /// been reported.
+    /// Called when parsing fails, after all fields read before the error have been reported.
     fn on_error(&mut self, event: SyntaxErrorRef<'_>);
 
     #[doc(hidden)]
@@ -373,9 +364,6 @@ impl<T: SyntaxObserver + ?Sized> SyntaxObserver for &mut T {
 }
 
 /// Zero-sized observer that discards all events at zero runtime cost.
-///
-/// Standard `parse_*` entrypoints monomorphize internal parsers with this type
-/// so no observer work survives optimization on the decode path.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopObserver;
 
@@ -408,8 +396,7 @@ impl SyntaxObserver for NoopObserver {
 /// Caller-configured bounds on recorded syntax output for hostile input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyntaxLimits {
-    /// Maximum number of recorded elements (read fields, absent fields, and
-    /// scope entries).
+    /// Maximum number of recorded elements (read fields, absent fields, and scope entries).
     pub max_elements: usize,
     /// Maximum nesting depth of scopes recorded.
     pub max_depth: usize,
@@ -461,11 +448,9 @@ pub struct SyntaxTrace {
     pub events: Vec<SyntaxEvent>,
     /// First parse error observed, if parsing failed before completion.
     pub error: Option<RecordedSyntaxError>,
-    /// `true` when recording stopped early because [`SyntaxLimits::max_elements`]
-    /// was reached.
+    /// `true` when recording stopped early because [`SyntaxLimits::max_elements`] was reached.
     pub elements_truncated: bool,
-    /// `true` when any scope or field deeper than [`SyntaxLimits::max_depth`]
-    /// was omitted.
+    /// `true` when any scope or field deeper than [`SyntaxLimits::max_depth`] was omitted.
     pub depth_truncated: bool,
     /// Total number of elements observed (including those dropped by limits).
     pub total_observed: usize,
@@ -498,12 +483,6 @@ impl SyntaxTrace {
 }
 
 /// Bounded [`SyntaxObserver`] that records events into a [`SyntaxTrace`].
-///
-/// Enforces [`SyntaxLimits::max_elements`] and [`SyntaxLimits::max_depth`] so
-/// hostile or deeply nested inputs cannot cause unbounded allocation. Scope
-/// entries and exits in the resulting [`SyntaxTrace`] are always balanced, and
-/// any terminal parse error is still captured even if element recording hit its
-/// limit.
 #[derive(Debug, Clone)]
 pub struct SyntaxRecorder {
     limits: SyntaxLimits,
@@ -654,7 +633,6 @@ impl SyntaxObserver for SyntaxRecorder {
 mod tests {
     use super::*;
     use crate::span::ByteOffset;
-
     #[test]
     fn recorder_enforces_max_elements_and_keeps_scopes_balanced() {
         let mut recorder = SyntaxRecorder::new(SyntaxLimits::new(2, 8));
@@ -683,7 +661,6 @@ mod tests {
             },
         });
         recorder.exit_scope();
-
         let trace = recorder.finish();
         assert!(trace.elements_truncated);
         assert!(!trace.depth_truncated);
@@ -697,7 +674,6 @@ mod tests {
         assert_eq!(err.bit_offset, 4);
         assert_eq!(err.field.as_deref(), Some("c"));
     }
-
     #[test]
     fn recorder_enforces_max_depth_and_resumes_at_outer_scope() {
         let mut recorder = SyntaxRecorder::new(SyntaxLimits::new(16, 1));
@@ -723,7 +699,6 @@ mod tests {
             span: BitSpan::new(1, 2),
         });
         recorder.exit_scope();
-
         let trace = recorder.finish();
         assert!(trace.depth_truncated);
         assert!(!trace.elements_truncated);

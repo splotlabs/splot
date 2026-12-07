@@ -486,12 +486,7 @@ impl EncoderInterTile {
         )
         .map_err(|_| "neighbour grid size")?;
         let current_order_hint = core.display_order_hint().unwrap_or(0);
-        let order_hints = reference_order_hints(
-            &ref_frame_idx,
-            &reference.ref_valid,
-            &reference.ref_order_hint,
-        )
-        .to_vec();
+        let order_hints = reference_order_hints(&ref_frame_idx, &reference.header_state).to_vec();
         let tip_ref_pair = (inter.tip_frame_mode == Some(TipFrameMode::AsRef))
             .then(|| derived_tip_reference_pair(core, &order_hints))
             .flatten()
@@ -578,6 +573,23 @@ impl EncoderInterTile {
     /// `NumTotalRefs`.
     pub(crate) fn num_total_refs(&self) -> usize {
         self.ref_frame_idx.len()
+    }
+
+    /// Bitmask of active references that lie after the current frame.
+    pub(crate) fn ref_backward_mask(&self) -> u16 {
+        let mut mask = 0u16;
+        for (index, &backward) in self
+            .ref_facts
+            .backward()
+            .iter()
+            .take(self.num_total_refs().min(16))
+            .enumerate()
+        {
+            if backward {
+                mask |= 1u16 << index;
+            }
+        }
+        mask
     }
 
     /// `MaxDrlBits - 1`.
@@ -1048,11 +1060,7 @@ impl EncoderInterTile {
             OrderHintMvContext::new(
                 self.current_order_hint,
                 &self.order_hints,
-                restricted_reference_mask(
-                    &self.ref_frame_idx,
-                    &self.reference.ref_valid,
-                    &self.reference.ref_order_hint,
-                ),
+                restricted_reference_mask(&self.ref_frame_idx, &self.reference.header_state),
             ),
             self.drl_reorder,
             self.max_drl_bits_minus_1,
@@ -1462,11 +1470,7 @@ pub(crate) fn encoder_temporal_context(
         .inter
         .as_ref()
         .map_or(&[][..], |inter| &inter.ref_frame_idx[..]);
-    let hints = reference_order_hints(
-        ref_frame_idx,
-        &reference.ref_valid,
-        &reference.ref_order_hint,
-    );
+    let hints = reference_order_hints(ref_frame_idx, &reference.header_state);
     let (mi_rows, mi_cols) = geometry.mi_dimensions();
     let prelude = TemporalPrelude {
         geometry,
@@ -1496,11 +1500,7 @@ pub(crate) fn encoder_motion_field<'a>(
         .inter
         .as_ref()
         .map_or(&[][..], |inter| &inter.ref_frame_idx[..]);
-    let hints = reference_order_hints(
-        ref_frame_idx,
-        &reference.ref_valid,
-        &reference.ref_order_hint,
-    );
+    let hints = reference_order_hints(ref_frame_idx, &reference.header_state);
     let mut field = geometry.new_motion_field(&hints, None).ok_or_else(|| {
         DecodeError::from(splot_recon::ReconError::WorkspaceAllocationFailed {
             plane: splot_recon::PlaneId::Y,
@@ -1653,7 +1653,7 @@ impl EncoderInterTile {
         usize::try_from(skip_segment_reference(
             self.current_order_hint,
             &self.ref_frame_idx,
-            &self.reference.ref_order_hint,
+            &self.reference.header_state,
         ))
         .unwrap_or(0)
     }
@@ -1694,7 +1694,7 @@ pub(crate) fn encoder_skip_segment_ref(
     let list_idx = usize::try_from(skip_segment_reference(
         current,
         &inter.ref_frame_idx,
-        &state.ref_order_hint,
+        &state.header_state,
     ))
     .ok()?;
     let &slot = inter.ref_frame_idx.get(list_idx)?;

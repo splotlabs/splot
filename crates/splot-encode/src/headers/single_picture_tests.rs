@@ -63,7 +63,7 @@ fn single_picture_header_parses_with_its_inferred_values() {
     assert!(tq.enable_tcq && !tq.choose_tcq_per_frame);
     assert!(tq.enable_avg_cdf && tq.avg_cdf_type == 1);
 
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let core = build_key_frame_header(
         &view,
         120,
@@ -119,9 +119,7 @@ fn single_picture_refuses_forms_the_reduced_header_cannot_carry() {
         gdf: true,
         ..EncoderToolFlags::default()
     };
-    let view =
-        CoreSeqView::from_sequence(&build_encoder_sequence_header(&still(128, 128, gdf)).unwrap())
-            .unwrap();
+    let view = build_encoder_sequence_header(&still(128, 128, gdf)).unwrap();
     let key = |gdf| {
         let filters = FrameFilterParams {
             gdf,
@@ -142,10 +140,7 @@ fn single_picture_refuses_forms_the_reduced_header_cannot_carry() {
         allow_tcq: true,
         ..KeyFrameTxParams::default()
     };
-    let tcq_view = CoreSeqView::from_sequence(
-        &build_encoder_sequence_header(&still(64, 64, inter_tools())).unwrap(),
-    )
-    .unwrap();
+    let tcq_view = build_encoder_sequence_header(&still(64, 64, inter_tools())).unwrap();
     assert!(
         build_key_frame_header(
             &tcq_view,

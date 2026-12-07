@@ -1156,7 +1156,7 @@ fn mux_timing_and_truncated_frame_checks() {
             first_picture_in_tu: true,
             active_sequence: Some(&seq_fg),
             mfh_record: None,
-            reference_state: FrameReferenceStateView::unknown(),
+            reference_state: None,
         },
     )
     .unwrap();
@@ -1192,7 +1192,7 @@ fn mux_timing_and_truncated_frame_checks() {
             first_picture_in_tu: true,
             active_sequence: Some(&seq_no_fg),
             mfh_record: None,
-            reference_state: FrameReferenceStateView::unknown(),
+            reference_state: None,
         },
     )
     .unwrap();
@@ -1403,6 +1403,204 @@ fn avm_decodes_multistream_mux_all_layers_and_select_ops() {
             &splot_op,
             &avm_op,
             &format!("splot vs avm 3-stream 10-bit {arg}"),
+        );
+    }
+}
+
+#[test]
+fn inspect_frame_obu_preserves_inter_type_ref_count_and_distinct_counters() {
+    let mut cfg = Config::new(64, 64);
+    cfg.preset = Preset::new(10).unwrap();
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 100 };
+    let (data, _) = encode_stream(&cfg, 3, 7);
+    let mut seqs: [Option<SequenceHeader>; SEQ_SLOTS] = core::array::from_fn(|_| None);
+    let mfhs: [Option<MultiFrameHeaderRecord>; MFH_SLOTS] = core::array::from_fn(|_| None);
+    let mut active = None;
+    let mut ref_order = ReferenceHeaderState::unknown();
+    let (mut max_tiles, mut max_cols) = (0, 0);
+    let mut first = true;
+    for obu in parse_annex_b_obus(&data).unwrap() {
+        match obu.header.obu_type {
+            ObuType::TemporalDelimiter => first = true,
+            ObuType::SequenceHeader => {
+                if let PayloadStatus::Parsed(ParsedObu::SequenceHeader(s)) =
+                    obu.payload_status().unwrap()
+                {
+                    let id = usize::from(s.general.seq_header_id.get());
+                    seqs[id] = Some(*s);
+                }
+            }
+            t if is_frame_bearing(t) => {
+                let (mut dims, mut doh) = (None, TuDoh::default());
+                inspect_frame_obu(
+                    &obu,
+                    0,
+                    first,
+                    &seqs,
+                    &mfhs,
+                    &mut active,
+                    &mut ref_order,
+                    &mut max_tiles,
+                    &mut max_cols,
+                    &mut dims,
+                    &mut doh,
+                )
+                .unwrap();
+                first = false;
+            }
+            _ => {}
+        }
+    }
+    let inter_slots: Vec<_> = (0..ref_order.active_len())
+        .filter_map(|i| {
+            ref_order
+                .valid_facts(i)
+                .filter(|f| f.is_inter())
+                .map(|f| (i, f.num_total_refs, ref_order.counters[i]))
+        })
+        .collect();
+    assert!(!inter_slots.is_empty(), "expected refreshed inter slot");
+    assert!(inter_slots.iter().all(|&(_, n, _)| n >= 1));
+    assert!(ref_order.next_counter >= 3);
+}
+
+#[test]
+fn inspect_frame_obu_applies_restricted_switch_before_tip_quantizer_inference() {
+    use crate::headers::{
+        EncoderStreamParams, EncoderToolFlags, InterFrameParams, SwitchFrameParams,
+        build_encoder_sequence_header, build_inter_frame_header, build_tip_output_frame_header,
+        encode_inter_frame_obu_with_bru, encode_tip_output_frame_obu,
+    };
+    use splot_core::headers::frame::{FrameType, RefSlotFacts, RefSlotState};
+    use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+
+    let seq = build_encoder_sequence_header(&EncoderStreamParams {
+        width: 64,
+        height: 64,
+        bit_depth: BitDepthIdc::Eight,
+        chroma: ChromaFormatIdc::Yuv420,
+        sb_size: SuperblockSize::Block64x64,
+        tools: EncoderToolFlags {
+            ref_frame_mvs: true,
+            tip: true,
+            tip_output: true,
+            ..EncoderToolFlags::default()
+        },
+    })
+    .unwrap();
+
+    for (restricted, expected_q) in [(true, 100u32), (false, 140u32)] {
+        let mut seqs: [Option<SequenceHeader>; SEQ_SLOTS] = core::array::from_fn(|_| None);
+        seqs[usize::from(seq.general.seq_header_id.get())] = Some(seq.clone());
+        let mfhs: [Option<MultiFrameHeaderRecord>; MFH_SLOTS] = core::array::from_fn(|_| None);
+        let mut active = None;
+        let (mut max_tiles, mut max_cols) = (0, 0);
+
+        let mut ref_order = ReferenceHeaderState::empty(8);
+        let mut slot0 = RefSlotFacts::minimal(64, 64, 11);
+        slot0.base_q_idx = 200;
+        slot0.frame_type = FrameType::Inter;
+        ref_order.slots[0] = RefSlotState::Valid(slot0);
+        ref_order.next_counter = 1;
+
+        let switch_params = InterFrameParams {
+            base_q_idx: 80,
+            order_hint: 8,
+            refresh_frame_flags: 0b0010,
+            show_frame: true,
+            switch: Some(if restricted {
+                SwitchFrameParams::Restricted
+            } else {
+                SwitchFrameParams::default()
+            }),
+            ..InterFrameParams::default()
+        };
+        let mut build_refs = ref_order.clone();
+        if restricted {
+            build_refs.restrict_for_switch(
+                EmbeddedLayerId::BASE,
+                seq.general.mlayer_dependency_map.presence_map(),
+            );
+        }
+        let switch_hdr = build_inter_frame_header(&seq, &build_refs, &switch_params).unwrap();
+        let switch_bytes =
+            encode_inter_frame_obu_with_bru(&switch_hdr, &[&[0x80]], 1, None).unwrap();
+        let switch_obu = &parse_annex_b_obus(&switch_bytes).unwrap()[0];
+        let (mut dims, mut doh) = (None, TuDoh::default());
+        inspect_frame_obu(
+            switch_obu,
+            0,
+            true,
+            &seqs,
+            &mfhs,
+            &mut active,
+            &mut ref_order,
+            &mut max_tiles,
+            &mut max_cols,
+            &mut dims,
+            &mut doh,
+        )
+        .unwrap();
+
+        let inter_params = InterFrameParams {
+            base_q_idx: 120,
+            order_hint: 12,
+            refresh_frame_flags: 0b0100,
+            show_frame: true,
+            ..InterFrameParams::default()
+        };
+        let inter_hdr = build_inter_frame_header(&seq, &ref_order, &inter_params).unwrap();
+        let inter_bytes = encode_inter_frame_obu_with_bru(&inter_hdr, &[&[0x80]], 1, None).unwrap();
+        let inter_obu = &parse_annex_b_obus(&inter_bytes).unwrap()[0];
+        inspect_frame_obu(
+            inter_obu,
+            0,
+            true,
+            &seqs,
+            &mfhs,
+            &mut active,
+            &mut ref_order,
+            &mut max_tiles,
+            &mut max_cols,
+            &mut dims,
+            &mut doh,
+        )
+        .unwrap();
+
+        let tip_params = InterFrameParams {
+            order_hint: 10,
+            refresh_frame_flags: 0b1000,
+            show_frame: true,
+            tip_weight: Some(3),
+            tip_hole_fill: false,
+            ..InterFrameParams::default()
+        };
+        let tip_refs: &[u32] = if restricted { &[1, 2] } else { &[1, 0, 2] };
+        let tip_hdr =
+            build_tip_output_frame_header(&seq, &ref_order, &tip_params, tip_refs).unwrap();
+        let tip_bytes = encode_tip_output_frame_obu(&tip_hdr).unwrap();
+        let tip_obu = &parse_annex_b_obus(&tip_bytes).unwrap()[0];
+        inspect_frame_obu(
+            tip_obu,
+            0,
+            true,
+            &seqs,
+            &mfhs,
+            &mut active,
+            &mut ref_order,
+            &mut max_tiles,
+            &mut max_cols,
+            &mut dims,
+            &mut doh,
+        )
+        .unwrap();
+
+        let tip_facts = ref_order
+            .valid_facts(3)
+            .expect("TIP frame should refresh slot 3");
+        assert_eq!(
+            tip_facts.base_q_idx, expected_q,
+            "restricted={restricted}: expected inferred TIP base_q_idx {expected_q}"
         );
     }
 }

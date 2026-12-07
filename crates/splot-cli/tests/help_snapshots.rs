@@ -2,13 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Snapshots of validate, inspect, encode, compose, mux and explain help (CONF-CLI-SNAPSHOT-COVERAGE).
-//! Top-level help is excluded because decoder wording changes independently.
 
 #![expect(clippy::expect_used)]
 
 use std::process::Command;
 
-/// Runs `splot <subcommand> --help` and returns its stdout, asserting a clean exit.
 fn help(subcommand: &str) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_splot"))
         .args([subcommand, "--help"])

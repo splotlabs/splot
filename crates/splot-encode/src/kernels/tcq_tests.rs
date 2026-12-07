@@ -10,7 +10,6 @@ use crate::headers::{
     build_encoder_sequence_header, build_key_frame_header,
 };
 use proptest::prelude::*;
-use splot_core::headers::frame::CoreSeqView;
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use splot_recon::{BitDepth, PlaneId, QuantizerDeltas, dequant_coefficient};
 
@@ -104,7 +103,7 @@ fn tcq_syntax(bit_depth: BitDepthIdc) -> IntraTileSyntax {
     })
     .unwrap();
     let core = build_key_frame_header(
-        &CoreSeqView::from_sequence(&seq).unwrap(),
+        &seq.clone(),
         90,
         0,
         &FrameFilterParams::default(),

@@ -18,8 +18,7 @@ impl TemporalLayerId {
     /// Temporal layer id 0 (the base temporal layer).
     pub const BASE: Self = Self(0);
 
-    /// Creates a temporal layer id from a value already known to fit the 2-bit
-    /// `obu_tlayer_id` field (for example, just read from the bitstream).
+    /// Creates a temporal layer id from a value already known to fit the 2-bit `obu_tlayer_id` field (for example, just read from the bitstream).
     #[must_use]
     pub const fn from_bits(value: u8) -> Self {
         Self(value)
@@ -48,8 +47,7 @@ impl EmbeddedLayerId {
     /// Embedded layer id 0 (the base embedded layer).
     pub const BASE: Self = Self(0);
 
-    /// Creates an embedded layer id from a value already known to fit the 3-bit
-    /// `obu_mlayer_id` field.
+    /// Creates an embedded layer id from a value already known to fit the 3-bit `obu_mlayer_id` field.
     #[must_use]
     pub const fn from_bits(value: u8) -> Self {
         Self(value)
@@ -69,8 +67,6 @@ impl EmbeddedLayerId {
 }
 
 /// `obu_xlayer_id`: extended layer id of an OBU (5 bits; AV2 § 6.2.2).
-///
-/// The value [`GLOBAL_XLAYER_ID`] (31) denotes global scope.
 #[derive(
     Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -80,8 +76,7 @@ impl ExtendedLayerId {
     /// Extended layer id 0 (the base extended layer).
     pub const BASE: Self = Self(0);
 
-    /// Creates an extended layer id from a value already known to fit the 5-bit
-    /// `obu_xlayer_id` field.
+    /// Creates an extended layer id from a value already known to fit the 5-bit `obu_xlayer_id` field.
     #[must_use]
     pub const fn from_bits(value: u8) -> Self {
         Self(value)
@@ -106,10 +101,152 @@ impl ExtendedLayerId {
     }
 }
 
+fn pop_lowest_bit(mask: &mut u32) -> Option<u8> {
+    if *mask == 0 {
+        return None;
+    }
+    let bit = mask.trailing_zeros() as u8;
+    *mask &= *mask - 1;
+    Some(bit)
+}
+
+/// Compact 32-bit bitset of [`ExtendedLayerId`] (`0..32`), iterating in ascending id order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XLayerSet(u32);
+
+impl XLayerSet {
+    /// Builds a set from a raw 32-bit mask.
+    #[must_use]
+    pub const fn from_mask(mask: u32) -> Self {
+        Self(mask)
+    }
+
+    /// Returns the raw 32-bit mask.
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Returns `true` when no layer bit is set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Number of extended layers in the set.
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    /// Returns `true` if `id` is present.
+    #[must_use]
+    pub const fn contains(self, id: ExtendedLayerId) -> bool {
+        (self.0 & layer_bit(id.get(), 32)) != 0
+    }
+
+    /// Inserts `id`, returning `true` if it was not previously set.
+    pub const fn insert(&mut self, id: ExtendedLayerId) -> bool {
+        let prev = self.0;
+        self.0 |= layer_bit(id.get(), 32);
+        self.0 != prev
+    }
+
+    /// Clears all bits.
+    pub const fn clear(&mut self) {
+        self.0 = 0;
+    }
+
+    /// Unions `other` into `self`.
+    pub const fn union_with(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// Iterates present extended layers in ascending id order.
+    #[must_use]
+    pub const fn iter(self) -> XLayerIter {
+        XLayerIter(self.0)
+    }
+}
+
+/// Ascending iterator over [`XLayerSet`].
+#[derive(Debug, Clone)]
+pub struct XLayerIter(u32);
+
+impl Iterator for XLayerIter {
+    type Item = ExtendedLayerId;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        pop_lowest_bit(&mut self.0).map(ExtendedLayerId::from_bits)
+    }
+}
+
+/// Compact 8-bit bitset of [`EmbeddedLayerId`] (`0..8`), iterating in ascending id order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MLayerSet(u8);
+
+impl MLayerSet {
+    /// Builds a set from a raw 8-bit mask.
+    #[must_use]
+    pub const fn from_mask(mask: u8) -> Self {
+        Self(mask)
+    }
+
+    /// Returns the raw 8-bit mask.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Returns `true` when no layer bit is set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Number of embedded layers in the set.
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.0.count_ones() as usize
+    }
+
+    /// Returns `true` if `id` is present.
+    #[must_use]
+    pub const fn contains(self, id: EmbeddedLayerId) -> bool {
+        (self.0 & layer_bit(id.get(), 8) as u8) != 0
+    }
+
+    /// Inserts `id`, returning `true` if it was not previously set.
+    pub const fn insert(&mut self, id: EmbeddedLayerId) -> bool {
+        let prev = self.0;
+        self.0 |= layer_bit(id.get(), 8) as u8;
+        self.0 != prev
+    }
+
+    /// Iterates present embedded layers in ascending id order.
+    #[must_use]
+    pub const fn iter(self) -> MLayerIter {
+        MLayerIter(self.0 as u32)
+    }
+}
+
+const fn layer_bit(id: u8, limit: u8) -> u32 {
+    if id < limit { 1u32 << id } else { 0 }
+}
+
+/// Ascending iterator over [`MLayerSet`].
+#[derive(Debug, Clone)]
+pub struct MLayerIter(u32);
+
+impl Iterator for MLayerIter {
+    type Item = EmbeddedLayerId;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        pop_lowest_bit(&mut self.0).map(EmbeddedLayerId::from_bits)
+    }
+}
+
 /// AV2 OBU type (`obu_type`; AV2 v1.0.0 Table 6.1).
-///
-/// Raw values `26..=31` (and any other out-of-range value) are preserved as
-/// [`ObuType::Reserved`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ObuType {
     /// `0` — reserved.
@@ -237,8 +374,7 @@ impl_obu_type_table!(
 );
 
 impl ObuType {
-    /// `true` for reserved OBU types (`0` or `26..=31`); conformant decoders ignore
-    /// them (AV2 Table 6.1).
+    /// `true` for reserved OBU types (`0` or `26..=31`); conformant decoders ignore them (AV2 Table 6.1).
     #[must_use]
     pub const fn is_reserved(self) -> bool {
         matches!(self, Self::Reserved0 | Self::Reserved(_))
@@ -300,8 +436,7 @@ impl ObuType {
         )
     }
 
-    /// `true` for leading frame OBU types (`OBU_LEADING_TILE_GROUP`,
-    /// `OBU_LEADING_SEF`, `OBU_LEADING_TIP`; AV2 v1.0.0 § 2, § 7.4.4).
+    /// `true` for leading frame OBU types (`OBU_LEADING_TILE_GROUP`, `OBU_LEADING_SEF`, `OBU_LEADING_TIP`; AV2 v1.0.0 § 2, § 7.4.4).
     #[must_use]
     pub const fn is_leading_frame(self) -> bool {
         matches!(
@@ -310,15 +445,13 @@ impl ObuType {
         )
     }
 
-    /// `true` if `obu_xlayer_id` must equal [`GLOBAL_XLAYER_ID`] for this type
-    /// (AV2 v1.0.0 § 5.2.2 / § 6.2.2: `OBU_MSDO`, `OBU_TEMPORAL_DELIMITER`).
+    /// `true` if `obu_xlayer_id` must equal [`GLOBAL_XLAYER_ID`] for this type (AV2 v1.0.0 § 5.2.2 / § 6.2.2: `OBU_MSDO`, `OBU_TEMPORAL_DELIMITER`).
     #[must_use]
     pub const fn requires_global_xlayer(self) -> bool {
         matches!(self, Self::Msdo | Self::TemporalDelimiter)
     }
 
-    /// `true` if this type is permitted to carry `obu_xlayer_id == GLOBAL_XLAYER_ID`
-    /// (AV2 v1.0.0 § 6.2.2).
+    /// `true` if this type is permitted to carry `obu_xlayer_id == GLOBAL_XLAYER_ID` (AV2 v1.0.0 § 6.2.2).
     #[must_use]
     pub const fn permits_global_xlayer(self) -> bool {
         matches!(
@@ -335,8 +468,7 @@ impl ObuType {
         )
     }
 
-    /// `true` if both `obu_tlayer_id` and `obu_mlayer_id` must be `0` for this type
-    /// (AV2 v1.0.0 § 6.2.2).
+    /// `true` if both `obu_tlayer_id` and `obu_mlayer_id` must be `0` for this type (AV2 v1.0.0 § 6.2.2).
     #[must_use]
     pub const fn requires_base_temporal_and_embedded_layer(self) -> bool {
         matches!(
@@ -349,8 +481,7 @@ impl ObuType {
         )
     }
 
-    /// `true` if `obu_tlayer_id` must be `0` for this type (AV2 v1.0.0 § 6.2.2:
-    /// `OBU_CLOSED_LOOP_KEY`, `OBU_OPEN_LOOP_KEY`, `OBU_SWITCH`, `OBU_RAS_FRAME`).
+    /// `true` if `obu_tlayer_id` must be `0` for this type (AV2 v1.0.0 § 6.2.2: `OBU_CLOSED_LOOP_KEY`, `OBU_OPEN_LOOP_KEY`, `OBU_SWITCH`, `OBU_RAS_FRAME`).
     #[must_use]
     pub const fn requires_base_temporal_layer(self) -> bool {
         matches!(
@@ -363,14 +494,12 @@ impl ObuType {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn raw_round_trips_for_all_values() {
         for raw in 0u8..=31 {
             assert_eq!(ObuType::from_raw(raw).raw(), raw);
         }
     }
-
     #[test]
     fn reserved_values() {
         assert_eq!(ObuType::from_raw(0), ObuType::Reserved0);
@@ -378,14 +507,12 @@ mod tests {
         assert!(ObuType::from_raw(31).is_reserved());
         assert!(!ObuType::SequenceHeader.is_reserved());
     }
-
     #[test]
     fn global_xlayer_constant() {
         assert_eq!(GLOBAL_XLAYER_ID.get(), 31);
         assert!(GLOBAL_XLAYER_ID.is_global());
         assert!(!ExtendedLayerId::from_bits(0).is_global());
     }
-
     #[test]
     fn checked_constructors_enforce_field_widths() {
         assert_eq!(
@@ -404,21 +531,17 @@ mod tests {
         );
         assert!(ExtendedLayerId::try_new(32).is_none());
     }
-
     #[test]
     fn helper_predicates_match_spec() {
         assert!(ObuType::Msdo.requires_global_xlayer());
         assert!(ObuType::TemporalDelimiter.requires_global_xlayer());
         assert!(!ObuType::SequenceHeader.requires_global_xlayer());
-
         assert!(ObuType::RegularTileGroup.is_tile_group());
         assert!(ObuType::Switch.is_tile_group());
         assert!(!ObuType::SequenceHeader.is_tile_group());
-
         assert!(ObuType::SequenceHeader.is_extensible_obu());
         assert!(ObuType::AtlasSegment.is_extensible_obu());
         assert!(!ObuType::TemporalDelimiter.is_extensible_obu());
-
         assert!(ObuType::AtlasSegment.requires_base_temporal_and_embedded_layer());
         assert!(ObuType::ClosedLoopKey.requires_base_temporal_layer());
         assert!(ObuType::Padding.permits_global_xlayer());

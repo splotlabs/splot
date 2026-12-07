@@ -16,8 +16,7 @@ pub enum EffectiveContentInterpretation<'a> {
     Unspecified {
         /// Header offset of the CLK or OLK that initialized this state.
         reset: ByteOffset,
-        /// The source layers in order from the nearest source to the layer
-        /// whose defaults were initialized. Empty for local initialization.
+        /// The source layers in order from the nearest source to the layer whose defaults were initialized.
         inherited_from: &'a [EmbeddedLayerId],
     },
     /// A CI OBU established the layer's parameters directly or by inheritance.
@@ -27,10 +26,8 @@ pub enum EffectiveContentInterpretation<'a> {
         /// Header offset of the CI OBU that supplied the parameters.
         origin: ByteOffset,
         /// The source layers in order from the nearest source to the origin.
-        /// Empty for a direct declaration.
         inherited_from: &'a [EmbeddedLayerId],
-        /// Header offset of the activated sequence header. External sequence
-        /// headers have no in-stream offset.
+        /// Header offset of the activated sequence header.
         sequence_header: Option<ByteOffset>,
         /// The parsed syntax of the source CI OBU.
         content: &'a ContentInterpretation,
@@ -59,14 +56,6 @@ enum CiLayer {
 }
 
 /// Tracks effective CI from ordered AV2 OBU envelopes for one stream.
-///
-/// The tracker uses in-band CI and frame-confirmed sequence headers. It
-/// outputs evidence at completed temporal units because a later CLK or OLK
-/// in the same unit can initialize CI that appears earlier in that unit.
-/// HDR persistence and frame-level metadata are outside this API's scope.
-/// The tracker retains one CI record per embedded layer in the current TU
-/// and one HLS definition per ID. It does not accumulate validator diagnostics.
-/// Decode output can expose a different set of metadata as picture fields.
 pub struct LayerMetadataTracker {
     context: ValidatorContext,
     options: ValidationOptions,
@@ -102,8 +91,7 @@ impl LayerMetadataTracker {
         }
     }
 
-    /// Observes an OBU. Returns the completed TU index when a global
-    /// temporal delimiter closes a nonempty TU.
+    /// Observes an OBU, returning the completed TU index when a global temporal delimiter closes a pending TU (`None` otherwise).
     pub fn observe(&mut self, obu: &ObuEnvelope<'_>) -> Option<u64> {
         let xlayer = obu.header.extended_layer_id;
         let obu_type = obu.header.obu_type;
@@ -304,10 +292,8 @@ impl LayerMetadataTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use splot_core::annexb::parse_annex_b_obus;
     use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
-
     #[test]
     fn content_interpretation_at_completed_tu_uses_rap_and_ci_offsets() {
         let bytes = include_bytes!(
@@ -337,7 +323,6 @@ mod tests {
             EffectiveContentInterpretation::Unavailable
         );
     }
-
     #[test]
     fn content_interpretation_preserves_the_first_group_of_a_split_clk() {
         let bytes = include_bytes!(
@@ -359,7 +344,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn content_interpretation_resets_at_olk_during_sequential_inspection() {
         let bytes = include_bytes!(
@@ -397,7 +381,6 @@ mod tests {
             EffectiveContentInterpretation::Unspecified { reset, .. } if reset.get() == 141
         ));
     }
-
     #[test]
     fn content_interpretation_inherits_defaults_from_the_nearest_source() {
         let bytes = include_bytes!(
@@ -431,7 +414,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn content_interpretation_inherits_and_resets_in_a_new_cvs() {
         let multilayer = include_bytes!(

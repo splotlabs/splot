@@ -1,42 +1,18 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! `cargo xtask gen-tables`: generate the AV2 § 9 additional tables
-//! (feature `AV2-9-ADDITIONAL-TABLES`) from the committed spec attachment
-//! `all_tables.h`. Most modules are written into `crates/splot-core/src/tables/`;
-//! shared reconstruction-facing modules live in the dependency-free
-//! `crates/splot-tables/src/tables/` crate so `splot-recon` can use them without
-//! depending on `splot-core`, and `splot-core` re-exports the ones it reads (see
-//! [`output_dirs_for`] and [`CORE_REEXPORTS`]).
+//! `cargo xtask gen-tables`: generate the AV2 § 9 additional tables (feature `AV2-9-ADDITIONAL-TABLES`) from the committed spec attachment `all_tables.h`. Most modules are written into `crates/splot-core/src/tables/`; shared reconstruction-facing modules live in the dependency-free `crates/splot-tables/src/tables/` crate so `splot-recon` can use them without depending on `splot-core`, and `splot-core` re-exports the ones it reads (see [`output_dirs_for`] and [`CORE_REEXPORTS`]).
 //!
-//! The attachment (`docs/spec/av2/1.0.0/attachments/all_tables.h`) is a verbatim,
-//! sha256-pinned copy of the spec's § 9 "additional tables" C header (see
-//! `provenance.toml [attachments]` and the `check-spec-mirror` gate). This module
-//! parses that header and emits one Rust module per § 9 subsection, with every
-//! table value taken **directly** from the attachment — nothing is hand-transcribed.
+//! The attachment (`docs/spec/av2/1.0.0/attachments/all_tables.h`) is a verbatim, sha256-pinned copy of the spec's § 9 "additional tables" C header (see `provenance.toml [attachments]` and the `check-spec-mirror` gate). This module parses that header and emits one Rust module per § 9 subsection, with every table value taken **directly** from the attachment — nothing is hand-transcribed.
 //!
 //! Coverage is explicit and loud:
 //!
-//! - Tables whose element values are all integer literals are **generated** as
-//!   nested fixed-size arrays (compact `u16` for CDFs and GDF alpha, `u8` for the
-//!   PC-Wiener class LUT and the quantizer matrix, `i16` for GDF weights, `i8`
-//!   for the bounded warped filter and the IST kernels, and `i32` otherwise; the array shape is inferred from the brace nesting and named
-//!   dimension expressions are recorded as a doc comment only).
-//! - The four § 9.2 block-size tables with `BLOCK_*` element values, the
-//!   four § 9.2 transform-size tables with `TX_*` element values, and the
-//!   § 9.2 `Mode_To_Txfm` table with `TxType` element values are also generated
-//!   after resolving those spec-defined enum symbols.
-//! - Tables whose element values use other unresolved symbolic tokens (AV2 enum
-//!   names like `TX_4X4`, or the `reserved` placeholder) cannot be emitted as
-//!   integer arrays without an enum-value map, so they are listed in an
-//!   **explicit skip-allowlist** ([`SKIP_ALLOWLIST`]) and enumerated in the run
-//!   report.
-//! - Any other unmodeled construct (a declaration the parser cannot classify, or a
-//!   symbolic table that is *not* in the allowlist) **fails loudly** rather than
-//!   being silently dropped.
+//! - Tables whose element values are all integer literals are **generated** as nested fixed-size arrays (compact `u16` for CDFs and GDF alpha, `u8` for the PC-Wiener class LUT and the quantizer matrix, `i16` for GDF weights, `i8` for the bounded warped filter and the IST kernels, and `i32` otherwise; the array shape is inferred from the brace nesting and named dimension expressions are recorded as a doc comment only).
+//! - The four § 9.2 block-size tables with `BLOCK_*` element values, the four § 9.2 transform-size tables with `TX_*` element values, and the § 9.2 `Mode_To_Txfm` table with `TxType` element values are also generated after resolving those spec-defined enum symbols.
+//! - Tables whose element values use other unresolved symbolic tokens (AV2 enum names like `TX_4X4`, or the `reserved` placeholder) cannot be emitted as integer arrays without an enum-value map, so they are listed in an **explicit skip-allowlist** ([`SKIP_ALLOWLIST`]) and enumerated in the run report.
+//! - Any other unmodeled construct (a declaration the parser cannot classify, or a symbolic table that is *not* in the allowlist) **fails loudly** rather than being silently dropped.
 //!
-//! `--check` regenerates into memory and diffs against the committed files,
-//! failing on any drift; it is wired into `cargo xtask ci`.
+//! `--check` regenerates into memory and diffs against the committed files, failing on any drift; it is wired into `cargo xtask ci`.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -50,21 +26,16 @@ mod block_symbols;
 /// Relative path (from the workspace root) of the committed § 9 attachment.
 const ATTACHMENT_REL: &str = "docs/spec/av2/1.0.0/attachments/all_tables.h";
 
-/// Directory (from the workspace root) the § 9 mirror subsection files live in,
-/// used to derive each table's owning module from the spec's own grouping.
+/// Directory (from the workspace root) the § 9 mirror subsection files live in, used to derive each table's owning module from the spec's own grouping.
 const MIRROR_SECTION_DIR: &str = "docs/spec/av2/1.0.0/09-additional-tables";
 
-/// Output directory (from the workspace root) for the in-`splot-core` generated
-/// table modules.
+/// Output directory (from the workspace root) for the in-`splot-core` generated table modules.
 const CORE_TABLES_DIR: &str = "crates/splot-core/src/tables";
 
-/// Output directory for the shared reconstruction-facing table modules, in the
-/// dependency-free `splot-tables` crate.
+/// Output directory for the shared reconstruction-facing table modules, in the dependency-free `splot-tables` crate.
 const SHARED_TABLES_DIR: &str = "crates/splot-tables/src/tables";
 
-/// Returns the output directories for a § 9 module. The § 9.6 1D transform,
-/// § 9.7 secondary transform kernel, § 9.4 quantizer-matrix and § 9.8
-/// loop-restoration tables live only in the shared `splot-tables` crate.
+/// Returns the output directories for a § 9 module. The § 9.6 1D transform, § 9.7 secondary transform kernel, § 9.4 quantizer-matrix and § 9.8 loop-restoration tables live only in the shared `splot-tables` crate.
 fn output_dirs_for(module: &str) -> &'static [&'static str] {
     match module {
         "transform_1d" | "secondary_transform" | "quantizer" | "loop_restoration" => {
@@ -74,22 +45,18 @@ fn output_dirs_for(module: &str) -> &'static [&'static str] {
     }
 }
 
-/// Shared `splot-tables` modules that the generated `splot-core` `tables/mod.rs`
-/// re-exports, so `splot_core::tables::<module>` paths keep working.
+/// Shared `splot-tables` modules that the generated `splot-core` `tables/mod.rs` re-exports, so `splot_core::tables::<module>` paths keep working.
 const CORE_REEXPORTS: &[&str] = &["loop_restoration"];
 
 /// Every distinct generated-table output directory, in a deterministic order.
 const OUTPUT_DIRS: &[&str] = &[CORE_TABLES_DIR, SHARED_TABLES_DIR];
 
-/// Counts emitted module files (i.e. every generated file except the per-directory
-/// `mod.rs`).
+/// Counts emitted module files (i.e. every generated file except the per-directory `mod.rs`).
 fn module_file_count(files: &BTreeMap<String, String>) -> usize {
     files.keys().filter(|rel| !rel.ends_with("/mod.rs")).count()
 }
 
-/// The § 9 subsection modules, in spec order: `(module_file_stem, mirror_md, § N.M,
-/// human title)`. The `mirror_md` file is parsed to learn which tables belong to
-/// each module (the spec's grouping is the authority, not a hand-kept list).
+/// The § 9 subsection modules, in spec order: `(module_file_stem, mirror_md, § N.M, human title)`. The `mirror_md` file is parsed to learn which tables belong to each module (the spec's grouping is the authority, not a hand-kept list).
 const SECTIONS: &[Section] = &[
     Section {
         module: "conversion",
@@ -142,11 +109,7 @@ struct Section {
     title: &'static str,
 }
 
-/// Tables in the attachment whose element values are not integer literals and so
-/// cannot be emitted as typed integer arrays without an AV2 enum-value resolution
-/// map. Each is listed with the reason it is skipped; the run report enumerates
-/// them. A symbolic table not in this list is a hard error (loud failure),
-/// preventing silent truncation.
+/// Tables in the attachment whose element values are not integer literals and so cannot be emitted as typed integer arrays without an AV2 enum-value resolution map. Each is listed with the reason it is skipped; the run report enumerates them. A symbolic table not in this list is a hard error (loud failure), preventing silent truncation.
 const SKIP_ALLOWLIST: &[(&str, &str)] = &[
     (
         "Tile_Area_Scaling_Factor",
@@ -162,12 +125,9 @@ const SKIP_ALLOWLIST: &[(&str, &str)] = &[
 struct Decl {
     /// The table name exactly as written, e.g. `Default_Skip_Cdf`.
     name: String,
-    /// The dimension expressions as written between the name and `=`, e.g.
-    /// `[ COEFF_CDF_Q_CTXS ][ 3 ]`. Recorded verbatim for the generated doc
-    /// comment; not used to size the Rust array (the brace nesting does that).
+    /// The dimension expressions as written between the name and `=`, e.g. `[ COEFF_CDF_Q_CTXS ][ 3 ]`. Recorded verbatim for the generated doc comment; not used to size the Rust array (the brace nesting does that).
     dims: String,
-    /// `true` if every element value is an integer literal; `false` if any symbolic
-    /// token appears (needs the skip-allowlist).
+    /// `true` if every element value is an integer literal; `false` if any symbolic token appears (needs the skip-allowlist).
     numeric: bool,
     /// The raw brace body `{ ... }` with comments already stripped.
     body: String,
@@ -176,7 +136,6 @@ struct Decl {
 /// Entry point for `cargo xtask gen-tables [--check]`.
 pub(crate) fn run_gen_tables(root: &Path, check: bool) -> Result<()> {
     let outputs = generate(root)?;
-
     if check {
         let mut drift = Vec::new();
         for (rel, content) in &outputs.files {
@@ -224,7 +183,6 @@ pub(crate) fn run_gen_tables(root: &Path, check: bool) -> Result<()> {
         );
         return Ok(());
     }
-
     for dir_rel in OUTPUT_DIRS {
         std::fs::create_dir_all(root.join(dir_rel))
             .with_context(|| format!("failed to create {dir_rel}"))?;
@@ -267,8 +225,7 @@ pub(crate) fn run_gen_tables(root: &Path, check: bool) -> Result<()> {
     Ok(())
 }
 
-/// The result of a full generation pass: the file contents keyed by repo-relative
-/// path, plus a report of what was generated vs skipped.
+/// The result of a full generation pass: the file contents keyed by repo-relative path, plus a report of what was generated vs skipped.
 struct Outputs {
     /// repo-relative path -> file content (deterministically ordered).
     files: BTreeMap<String, String>,
@@ -284,23 +241,17 @@ struct GeneratedTable<'a> {
     body: Cow<'a, str>,
 }
 
-/// Parse the attachment, assign each table to a § 9 module, and render every
-/// generated module plus `mod.rs`. Pure over the committed inputs (no timestamps,
-/// stable ordering), so two runs are byte-identical.
+/// Parse the attachment, assign each table to a § 9 module, and render every generated module plus `mod.rs`. Pure over the committed inputs (no timestamps, stable ordering), so two runs are byte-identical.
 fn generate(root: &Path) -> Result<Outputs> {
     let attachment_path = root.join(ATTACHMENT_REL);
     let raw = std::fs::read_to_string(&attachment_path)
         .with_context(|| format!("failed to read {}", attachment_path.display()))?;
     let decls = parse_decls(&raw)?;
-
     let section_of = build_section_map(root, &decls)?;
-
     let skip_reason: BTreeMap<&str, &str> = SKIP_ALLOWLIST.iter().copied().collect();
-
     let mut by_module: BTreeMap<&'static str, Vec<GeneratedTable<'_>>> = BTreeMap::new();
     let mut skipped: Vec<(String, String)> = Vec::new();
     let mut generated = 0usize;
-
     for decl in &decls {
         let body = if decl.numeric {
             Cow::Borrowed(decl.body.as_str())
@@ -331,7 +282,6 @@ fn generate(root: &Path) -> Result<Outputs> {
             .push(GeneratedTable { decl, body });
         generated += 1;
     }
-
     let mut files: BTreeMap<String, String> = BTreeMap::new();
     let mut emitted_by_dir: BTreeMap<&'static str, Vec<&Section>> = BTreeMap::new();
     for section in SECTIONS {
@@ -344,7 +294,6 @@ fn generate(root: &Path) -> Result<Outputs> {
             emitted_by_dir.entry(dir).or_default().push(section);
         }
     }
-
     for (dir, sections) in &emitted_by_dir {
         let reexports: Vec<&Section> = SECTIONS
             .iter()
@@ -352,7 +301,6 @@ fn generate(root: &Path) -> Result<Outputs> {
             .collect();
         files.insert(format!("{dir}/mod.rs"), render_mod_rs(sections, &reexports));
     }
-
     Ok(Outputs {
         files,
         generated,
@@ -360,11 +308,7 @@ fn generate(root: &Path) -> Result<Outputs> {
     })
 }
 
-/// Build a `table_name -> module` map. The owning module is read from the spec
-/// mirror's own § 9 subsection files (the authoritative grouping). Two-line
-/// declarations whose name is not matched by the per-line mirror scan fall back to
-/// the rule "an unmatched `*_Cdf` table belongs to § 9.3 (the CDF module)"; any
-/// table matched by neither is a hard error.
+/// Build a `table_name -> module` map. The owning module is read from the spec mirror's own § 9 subsection files (the authoritative grouping). Two-line declarations whose name is not matched by the per-line mirror scan fall back to the rule "an unmatched `*_Cdf` table belongs to § 9.3 (the CDF module)"; any table matched by neither is a hard error.
 fn build_section_map(root: &Path, decls: &[Decl]) -> Result<BTreeMap<String, &'static str>> {
     let mut map: BTreeMap<String, &'static str> = BTreeMap::new();
     for section in SECTIONS {
@@ -378,7 +322,6 @@ fn build_section_map(root: &Path, decls: &[Decl]) -> Result<BTreeMap<String, &'s
             }
         }
     }
-
     for decl in decls {
         if !map.contains_key(&decl.name) {
             if decl.name.ends_with("_Cdf") {
@@ -392,12 +335,10 @@ fn build_section_map(root: &Path, decls: &[Decl]) -> Result<BTreeMap<String, &'s
             }
         }
     }
-
     Ok(map)
 }
 
-/// If `s` begins with `Ident[` (a capitalized identifier directly followed by an
-/// opening bracket, ignoring spaces), return the identifier.
+/// If `s` begins with `Ident[` (a capitalized identifier directly followed by an opening bracket, ignoring spaces), return the identifier.
 fn table_name_before_bracket(s: &str) -> Option<&str> {
     let mut chars = s.char_indices();
     let (_, first) = chars.next()?;
@@ -419,17 +360,13 @@ fn table_name_before_bracket(s: &str) -> Option<&str> {
     None
 }
 
-/// Parse every `Name[dims...] = { ... }` declaration from the attachment after
-/// stripping `/* */` and `//` comments. The parser is deliberately strict: it
-/// recognizes exactly this declaration shape and classifies each as numeric (all
-/// integer literals) or symbolic.
+/// Parse every `Name[dims...] = { ... }` declaration from the attachment after stripping `/* */` and `//` comments. The parser is deliberately strict: it recognizes exactly this declaration shape and classifies each as numeric (all integer literals) or symbolic.
 fn parse_decls(raw: &str) -> Result<Vec<Decl>> {
     let text = strip_comments(raw);
     let bytes = text.as_bytes();
     let mut decls = Vec::new();
     let mut i = 0usize;
     let n = bytes.len();
-
     while i < n {
         let c = bytes[i];
         let prev_ident = i > 0 && is_ident_byte(bytes[i - 1]);
@@ -501,7 +438,6 @@ fn parse_decls(raw: &str) -> Result<Vec<Decl>> {
         }
         i += 1;
     }
-
     if decls.is_empty() {
         bail!(
             "gen-tables: parsed zero declarations from {ATTACHMENT_REL} (parser or attachment broken)"
@@ -520,8 +456,7 @@ fn skip_ws(bytes: &[u8], i: &mut usize, n: usize) {
     }
 }
 
-/// Replace `/* ... */` and `// ...` comments with spaces (preserving newlines so
-/// line-based reasoning stays valid).
+/// Replace `/* ... */` and `// ...` comments with spaces (preserving newlines so line-based reasoning stays valid).
 fn strip_comments(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let n = bytes.len();
@@ -551,18 +486,11 @@ fn strip_comments(raw: &str) -> String {
     out
 }
 
-/// A body is numeric iff it contains no identifier characters outside numbers —
-/// i.e. every element is an integer literal (optionally signed). Anything else
-/// (an enum token, `reserved`, ...) makes it symbolic.
+/// A body is numeric iff it contains no identifier characters outside numbers — i.e. every element is an integer literal (optionally signed). Anything else (an enum token, `reserved`, ...) makes it symbolic.
 ///
-/// A `-` is only allowed as a unary sign for the following number; the attachment
-/// sometimes prints a space between the sign and the digits (`- 1`), so whitespace
-/// between the sign and the digit is tolerated.
+/// A `-` is only allowed as a unary sign for the following number; the attachment sometimes prints a space between the sign and the digits (`- 1`), so whitespace between the sign and the digit is tolerated.
 ///
-/// ASSUMPTION: a binary subtraction like `1-2` would be
-/// misread as the two values `1` and `-2` — the attachment contains no arithmetic
-/// expressions (only literals), and the determinism test's exact table count would
-/// flag a future spec version that introduced one.
+/// ASSUMPTION: a binary subtraction like `1-2` would be misread as the two values `1` and `-2` — the attachment contains no arithmetic expressions (only literals), and the determinism test's exact table count would flag a future spec version that introduced one.
 fn is_numeric_body(body: &str) -> bool {
     let bytes = body.as_bytes();
     for (k, &b) in bytes.iter().enumerate() {
@@ -582,8 +510,7 @@ fn is_numeric_body(body: &str) -> bool {
     true
 }
 
-/// Render one § 9 module file: SPDX + provenance header, then one `pub static` per
-/// table.
+/// Render one § 9 module file: SPDX + provenance header, then one `pub static` per table.
 fn render_module(section: &Section, decls: &[GeneratedTable<'_>]) -> Result<String> {
     let mut out = String::new();
     out.push_str(GENERATED_HEADER);
@@ -598,7 +525,6 @@ fn render_module(section: &Section, decls: &[GeneratedTable<'_>]) -> Result<Stri
     out.push_str(
         "#![allow(clippy::all, clippy::pedantic)]\n#![allow(clippy::unreadable_literal)]\n\n",
     );
-
     for table in decls {
         let decl = table.decl;
         let rust_name = decl.name.to_ascii_uppercase();
@@ -625,7 +551,6 @@ fn render_module(section: &Section, decls: &[GeneratedTable<'_>]) -> Result<Stri
         let _ = writeln!(out, "pub static {rust_name}: {ty} = {value};");
         out.push('\n');
     }
-
     Ok(trim_trailing_blank_lines(&out))
 }
 
@@ -676,15 +601,12 @@ const GENERATED_HEADER: &str = "\
 
 ";
 
-/// Collapse every run of ASCII whitespace to a single space and trim the ends, so
-/// a value can be safely embedded in a single-line `///` doc comment.
+/// Collapse every run of ASCII whitespace to a single space and trim the ends, so a value can be safely embedded in a single-line `///` doc comment.
 fn normalize_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Render the array literal for a numeric body, normalizing whitespace to a single
-/// canonical form so output is deterministic regardless of the attachment's
-/// formatting. Nesting becomes nested `[ ... ]`.
+/// Render the array literal for a numeric body, normalizing whitespace to a single canonical form so output is deterministic regardless of the attachment's formatting. Nesting becomes nested `[ ... ]`.
 fn render_value(body: &str, element_type: &str) -> Result<String> {
     let toks = tokenize_body(body)?;
     let mut idx = 0usize;
@@ -742,8 +664,7 @@ fn tokenize_body(body: &str) -> Result<Vec<Tok>> {
     Ok(toks)
 }
 
-/// Recursively render one node (a `{...}` group or a leaf integer) from the token
-/// stream as a Rust array literal / integer.
+/// Recursively render one node (a `{...}` group or a leaf integer) from the token stream as a Rust array literal / integer.
 fn render_node(toks: &[Tok], idx: &mut usize, element_type: &str) -> Result<String> {
     match toks.get(*idx) {
         Some(Tok::Int(v)) => {
@@ -780,9 +701,7 @@ fn render_node(toks: &[Tok], idx: &mut usize, element_type: &str) -> Result<Stri
     }
 }
 
-/// Compute the Rust fixed-size array type from the brace nesting
-/// and group lengths of a numeric body. Requires every sibling group at a level to
-/// have equal length (a rectangular array); a ragged array is a hard error.
+/// Compute the Rust fixed-size array type from the brace nesting and group lengths of a numeric body. Requires every sibling group at a level to have equal length (a rectangular array); a ragged array is a hard error.
 fn array_type(body: &str, element_type: &str) -> Result<String> {
     let toks = tokenize_body(body)?;
     let mut idx = 0usize;
@@ -797,8 +716,7 @@ fn array_type(body: &str, element_type: &str) -> Result<String> {
     Ok(ty)
 }
 
-/// Returns the dimension list of a rectangular nested array, validating that
-/// sibling groups have matching lengths and depth.
+/// Returns the dimension list of a rectangular nested array, validating that sibling groups have matching lengths and depth.
 fn shape(toks: &[Tok], idx: &mut usize) -> Result<Vec<usize>> {
     match toks.get(*idx) {
         Some(Tok::Int(_)) => {
@@ -843,7 +761,6 @@ fn shape(toks: &[Tok], idx: &mut usize) -> Result<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn strips_block_and_line_comments() {
         let src = "A[2] = { 1, /* mid */ 2 } // tail\nB[1] = { 3 }\n";
@@ -852,7 +769,6 @@ mod tests {
         assert!(!stripped.contains("tail"));
         assert!(stripped.contains('3'));
     }
-
     #[test]
     fn parses_numeric_and_symbolic_tables() -> Result<()> {
         let src = "Foo[3] = { 1, 2, 3 }\nBar[2] = { TX_4X4, TX_8X8 }\n";
@@ -864,7 +780,6 @@ mod tests {
         assert!(!decls[1].numeric);
         Ok(())
     }
-
     #[test]
     fn renders_nested_array_value_and_type() -> Result<()> {
         let body = "{ { 1, 2 }, { -3, 4 } }";
@@ -872,7 +787,6 @@ mod tests {
         assert_eq!(array_type(body, "i32")?, "[[i32; 2]; 2]");
         Ok(())
     }
-
     #[test]
     fn flat_array_type_is_one_dimensional() -> Result<()> {
         let body = "{ 5, 6, 7 }";
@@ -880,20 +794,17 @@ mod tests {
         assert_eq!(render_value(body, "u16")?, "[5, 6, 7]");
         Ok(())
     }
-
     #[test]
     fn ragged_array_is_rejected() {
         let body = "{ { 1, 2 }, { 3 } }";
         assert!(array_type(body, "i32").is_err());
     }
-
     #[test]
     fn negative_literals_are_numeric() {
         assert!(is_numeric_body("{ -1, 2, -3 }"));
         assert!(!is_numeric_body("{ reserved, 2 }"));
         assert!(!is_numeric_body("{ TX_4X4 }"));
     }
-
     #[test]
     fn table_name_before_bracket_matches_decl_lines() {
         assert_eq!(table_name_before_bracket("Foo_Bar[ 3 ] ="), Some("Foo_Bar"));
@@ -901,15 +812,12 @@ mod tests {
         assert_eq!(table_name_before_bracket("lowercase[2]"), None);
         assert_eq!(table_name_before_bracket("Foo = 3"), None);
     }
-
-    /// Workspace root for tests (the parent of this xtask crate).
     fn workspace_root() -> Result<std::path::PathBuf> {
         Ok(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .context("xtask manifest has no parent directory")?
             .to_path_buf())
     }
-
     #[test]
     fn regeneration_is_byte_identical_and_deterministic() -> Result<()> {
         let root = workspace_root()?;
@@ -938,7 +846,6 @@ mod tests {
         assert_eq!(a.skipped.len(), SKIP_ALLOWLIST.len());
         Ok(())
     }
-
     #[test]
     fn every_allowlisted_skip_is_actually_symbolic() -> Result<()> {
         let root = workspace_root()?;

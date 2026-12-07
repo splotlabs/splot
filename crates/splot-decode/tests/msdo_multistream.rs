@@ -265,7 +265,6 @@ fn msdo_frame_width_uses_the_allocated_layer_and_aggregate_level() {
 #[test]
 fn msdo_reference_buffer_capacity_uses_the_sequence_maximum_before_frame_parse() {
     use splot_core::headers::sequence::{FrameDimensionBits, FrameHeight, FrameWidth, LevelIdx};
-
     let first_tu = edit_msdo(&temporal_units(MSDO_8BIT)[0], |msdo| {
         msdo.multistream_level_idx = 4;
         msdo.multistream_even_allocation_flag = false;
@@ -334,7 +333,6 @@ fn reserved_aggregate_level_fails_at_the_descriptor() {
 #[test]
 fn activated_sequence_must_respect_its_msdo_level_ceiling() {
     use splot_core::headers::sequence::LevelIdx;
-
     let first_tu = &temporal_units(MSDO_8BIT)[0];
     let mut data = Vec::new();
     let mut ceiling = None;
@@ -406,7 +404,6 @@ fn msdo_routing_header_and_layer_scope() {
             "valid MSDO header {prefix:02x?} unexpectedly hit InvalidLayerScope: {err:?}"
         );
     }
-
     for bad_msdo in [
         &[0x02u8, 0xD0, 0x03][..],
         &[0x02u8, 0xD0, 0x9F][..],
@@ -464,7 +461,6 @@ fn avm_digest_parity_and_timelines_across_all_four_msdo_vectors() {
         assert_eq!(sha256_hex(&all1), SHA_MSDO_8BIT_ALL);
         assert_eq!(sha256_hex(&by_x1[&3]), SHA_MSDO_8BIT_X3);
         assert_eq!(sha256_hex(&by_x1[&7]), SHA_MSDO_8BIT_X7);
-
         let pics2 = stream_decode(
             MSDO_10BIT,
             &DecoderSettings::default().with_threads(ThreadCount::from(threads)),
@@ -474,7 +470,6 @@ fn avm_digest_parity_and_timelines_across_all_four_msdo_vectors() {
         assert!(pics2.iter().all(|p| p.bit_depth() == BitDepth::Ten));
         let (all2, _) = raw_all_and_by_xlayer(&pics2);
         assert_eq!(sha256_hex(&all2), SHA_MSDO_10BIT_ALL);
-
         let pics3 = stream_decode(
             MSDO_4STREAM,
             &DecoderSettings::default().with_threads(ThreadCount::from(threads)),
@@ -503,7 +498,6 @@ fn avm_digest_parity_and_timelines_across_all_four_msdo_vectors() {
         );
         let (all3, _) = raw_all_and_by_xlayer(&pics3);
         assert_eq!(sha256_hex(&all3), SHA_MSDO_4STREAM_ALL);
-
         for (op, expected_count, expected_sha) in [
             (OperatingPointSelection::None, 12usize, SHA_OPS_ALL),
             (
@@ -552,7 +546,6 @@ fn avm_digest_parity_and_timelines_across_all_four_msdo_vectors() {
             assert_eq!(sha256_hex(&raw4), expected_sha, "op={op:?}");
         }
     }
-
     let mut raw = Vec::new();
     context(1, 2)
         .decode_raw_bytes(
@@ -567,7 +560,6 @@ fn avm_digest_parity_and_timelines_across_all_four_msdo_vectors() {
         )
         .unwrap();
     assert_eq!(sha256_hex(&raw), SHA_OPS_0_1);
-
     for multi_op in [
         OperatingPointSelection::Global {
             ops_id: 1,
@@ -639,7 +631,6 @@ fn streaming_chunks_1b_7b_and_flush_recovery() {
             }
         }
     }
-
     let mut decoder = Decoder::new(DecoderSettings::default()).unwrap();
     let mut bad = temporal_units(MSDO_8BIT)[0].clone();
     bad.truncate(4);
@@ -652,7 +643,6 @@ fn streaming_chunks_1b_7b_and_flush_recovery() {
         matches!(err, DecodeError::MalformedSource { .. }),
         "got {err:?}"
     );
-
     decoder.flush();
     let mut recovered = Vec::new();
     for (idx, unit) in temporal_units(MSDO_8BIT).iter().enumerate() {
@@ -688,7 +678,6 @@ fn unaligned_rap_pre_skip_and_cmvs_transition() {
         .filter(|p| p.extended_layer_id().get() == 7)
         .count();
     assert_eq!((x3_cnt, x7_cnt), (2, 4));
-
     let pics_inherited = stream_decode(
         &sliced,
         &DecoderSettings::default().with_operating_point_selection(
@@ -708,7 +697,6 @@ fn unaligned_rap_pre_skip_and_cmvs_transition() {
         .filter(|p| p.extended_layer_id().get() == 7)
         .count();
     assert_eq!((x3_inherited, x7_inherited), (2, 2));
-
     let tus_8b = temporal_units(MSDO_8BIT);
     let mut cmvs = Vec::new();
     for (ti, tu) in tus_8b.iter().enumerate() {
@@ -996,7 +984,6 @@ fn first_unit_order_uses_frames_outside_the_temporal_layer_selection() {
         };
         write_obu(&mut bytes, header, obu.payload);
     }
-
     let all = stream_decode(&bytes, &DecoderSettings::default()).unwrap();
     assert_eq!(all.len(), 1);
     let selected = stream_decode(
@@ -1023,7 +1010,6 @@ fn first_unit_order_rejects_misplaced_metadata_at_an_unaligned_rap() {
         ..obus.last().unwrap().header
     };
     write_obu(&mut bytes, header, &[0x22, 9, 0, 0x80]);
-
     let result = context(1, 1).decode_hash_report_bytes(&bytes, DecodeOptions::default());
     assert!(matches!(
         result,
@@ -1076,7 +1062,6 @@ fn negative_msdo_ops_lifecycle_ordering_doh_and_aggregate_limits() {
         ),
         Err(DecodeError::InvalidOperatingPointSelection { .. })
     ));
-
     assert!(matches!(
         stream_decode(
             MSDO_OPS_RA,
@@ -1114,9 +1099,7 @@ fn negative_msdo_ops_lifecycle_ordering_doh_and_aggregate_limits() {
             "{unavailable:?} -> {err:?}"
         );
     }
-
     let tus_8b = temporal_units(MSDO_8BIT);
-
     {
         let diff_msdo = make_msdo_obu(false, 1, true, &[(3, 0, 0, 0), (7, 0, 0, 0)]);
         let parsed = parse_annex_b_obus(&diff_msdo).unwrap();
@@ -1138,7 +1121,6 @@ fn negative_msdo_ops_lifecycle_ordering_doh_and_aggregate_limits() {
             ),
             "got {err:?}"
         );
-
         let mut bad_non_clk = Vec::new();
         for (ti, tu) in tus_8b.iter().enumerate() {
             for env in parse_annex_b_obus(tu).unwrap() {
@@ -1163,7 +1145,6 @@ fn negative_msdo_ops_lifecycle_ordering_doh_and_aggregate_limits() {
             "got {err:?}"
         );
     }
-
     for after_frame in [false, true] {
         let dup_msdo = make_msdo_obu(false, 0, true, &[(3, 0, 0, 0), (7, 0, 0, 0)]);
         let parsed = parse_annex_b_obus(&dup_msdo).unwrap();
@@ -1187,7 +1168,6 @@ fn negative_msdo_ops_lifecycle_ordering_doh_and_aggregate_limits() {
             "after_frame={after_frame} -> {err:?}"
         );
     }
-
     {
         let mut bad = Vec::new();
         let envs = parse_annex_b_obus(&tus_8b[0]).unwrap();
@@ -1215,7 +1195,6 @@ fn negative_msdo_ops_lifecycle_ordering_doh_and_aggregate_limits() {
             "got {err:?}"
         );
     }
-
     {
         let mut bad = Vec::new();
         for env in parse_annex_b_obus(MSDO_10BIT).unwrap() {
@@ -1247,7 +1226,6 @@ fn negative_msdo_ops_lifecycle_ordering_doh_and_aggregate_limits() {
             "got {err:?}"
         );
     }
-
     for keep_msdo in [false, true] {
         let mut bad = Vec::new();
         bad.extend_from_slice(&tus_8b[0]);
@@ -1301,7 +1279,6 @@ fn negative_msdo_ops_lifecycle_ordering_doh_and_aggregate_limits() {
             );
         }
     }
-
     {
         let mut bad = Vec::new();
         for env in parse_annex_b_obus(&temporal_units(MSDO_OPS_RA)[0]).unwrap() {
@@ -1343,7 +1320,6 @@ fn negative_msdo_ops_lifecycle_ordering_doh_and_aggregate_limits() {
         decoder.drain();
         while decoder.get_picture().unwrap().is_some() {}
     }
-
     let limited_outputs = context(1, 2)
         .decode_hash_report_bytes(
             MSDO_4STREAM,
@@ -1353,7 +1329,6 @@ fn negative_msdo_ops_lifecycle_ordering_doh_and_aggregate_limits() {
         )
         .unwrap_err();
     assert!(matches!(limited_outputs, DecodeError::Limit { .. }));
-
     let limited_bytes = context(1, 2)
         .decode_hash_report_bytes(
             MSDO_4STREAM,
@@ -1389,7 +1364,6 @@ fn msdo_only_switch_clears_the_previous_global_lcr() {
             }
         }
     }
-
     let pictures = stream_decode(&data, &DecoderSettings::default()).unwrap();
     assert_eq!(pictures.len(), 6);
     assert_eq!(
@@ -1401,7 +1375,6 @@ fn msdo_only_switch_clears_the_previous_global_lcr() {
 #[test]
 fn filtered_msdo_does_not_activate_the_parent_of_a_local_lcr() {
     use splot_core::headers::layer_config_record::LayerConfigurationRecord;
-
     let mut data = Vec::new();
     let mut msdo = Vec::new();
     for envelope in parse_annex_b_obus(MSDO_10BIT).unwrap() {
@@ -1441,7 +1414,6 @@ fn filtered_msdo_does_not_activate_the_parent_of_a_local_lcr() {
         }
         write_obu(&mut data, header, envelope.payload);
     }
-
     for selection in [
         ExtendedLayerSelection::All,
         ExtendedLayerSelection::OutputMask((1 << 2) | (1 << 9)),

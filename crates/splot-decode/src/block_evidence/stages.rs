@@ -49,8 +49,7 @@ const STAGES: [DecodeStage; 9] = [
 
 /// Whether the decoder executed and captured this stage.
 ///
-/// Filter status describes the plane and the filter stripes that intersect
-/// the region. An applied stripe can contain edges or blocks that skip filtering.
+/// Filter status describes the plane and the filter stripes that intersect the region. An applied stripe can contain edges or blocks that skip filtering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum StageEvidenceStatus {
@@ -110,7 +109,6 @@ impl StageSamples {
             buffers: Default::default(),
         }
     }
-
     pub(super) fn bytes(&self) -> usize {
         self.buffers
             .iter()
@@ -159,7 +157,6 @@ impl StageSamples {
         }
         Ok(())
     }
-
     pub(super) fn finish(
         self,
         bit_depth: BitDepth,
@@ -343,7 +340,6 @@ pub(crate) fn surface_prediction<T: ReconSample>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn residual_requires_full_region_coverage() {
         let area = PlaneRect::new(0, 0, 2, 1).unwrap();

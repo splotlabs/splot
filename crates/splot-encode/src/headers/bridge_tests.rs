@@ -13,8 +13,8 @@ use crate::headers::stream::{
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{
-    CoreSeqView, FrameHeaderParseInput, FrameHeaderParseStatus, FrameReferenceStateView, FrameSize,
-    FrameType, QuantizationParams, parse_frame_header_core,
+    FrameHeaderParseInput, FrameHeaderParseStatus, FrameSize, FrameType, QuantizationParams,
+    RefSlotFacts, RefSlotState, ReferenceHeaderState, parse_frame_header_core,
 };
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use splot_core::span::ByteOffset;
@@ -70,17 +70,28 @@ impl RefSlots {
         self.counters[slot] = slot as u32;
     }
 
-    fn view(&self) -> FrameReferenceStateView<'_> {
-        FrameReferenceStateView::from_slots_with_base_q_idx(
-            &self.valid,
-            &self.hints,
-            &self.widths,
-            &self.heights,
-            &self.base_q,
-        )
-        .with_quantizer_delta_state(&self.deltas)
-        .with_single_layer_order_hint_state(&self.lsbs, &self.hidden, &self.shown)
-        .with_primary_reference_state(&self.counters, &self.is_inter)
+    fn view(&self) -> ReferenceHeaderState {
+        let mut state = ReferenceHeaderState::empty(self.valid.len());
+        for i in 0..self.valid.len() {
+            state.counters[i] = self.counters[i];
+            if self.valid[i] {
+                let mut facts =
+                    RefSlotFacts::minimal(self.widths[i], self.heights[i], self.hints[i]);
+                facts.order_hint_lsb = self.lsbs[i];
+                facts.base_q_idx = self.base_q[i];
+                facts.delta_q_u_ac = self.deltas[i][0];
+                facts.delta_q_v_ac = self.deltas[i][1];
+                facts.implicit_output_frame = self.hidden[i];
+                facts.immediate_output_frame = self.shown[i];
+                facts.frame_type = if self.is_inter[i] {
+                    FrameType::Inter
+                } else {
+                    FrameType::Key
+                };
+                state.slots[i] = RefSlotState::Valid(facts);
+            }
+        }
+        state
     }
 }
 
@@ -90,7 +101,10 @@ fn test_seq(
     num_ref_frames: u8,
     short_refresh: bool,
     seq_header_id: u8,
-) -> (splot_core::headers::sequence::SequenceHeader, CoreSeqView) {
+) -> (
+    splot_core::headers::sequence::SequenceHeader,
+    splot_core::headers::sequence::SequenceHeader,
+) {
     test_seq_with_tlayer(
         width,
         height,
@@ -108,7 +122,10 @@ fn test_seq_with_tlayer(
     short_refresh: bool,
     seq_header_id: u8,
     max_tlayer_id: u8,
-) -> (splot_core::headers::sequence::SequenceHeader, CoreSeqView) {
+) -> (
+    splot_core::headers::sequence::SequenceHeader,
+    splot_core::headers::sequence::SequenceHeader,
+) {
     let params = EncoderStreamParams {
         width,
         height,
@@ -124,7 +141,7 @@ fn test_seq_with_tlayer(
         },
     };
     let seq = build_encoder_sequence_header(&params).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     (seq, view)
 }
 
@@ -187,7 +204,7 @@ fn bridge_frame_in_place_and_overwrite_round_trip_with_exact_bits() {
             first_picture_in_tu: true,
             active_sequence: Some(&seq),
             mfh_record: None,
-            reference_state: refs,
+            reference_state: Some(&refs),
         },
     )
     .unwrap();
@@ -342,8 +359,11 @@ fn bridge_frame_rejects_invalid_oversized_out_of_scale_and_truncated_inputs() {
 
     let (_, tl_view) = test_seq_with_tlayer(320, 200, 8, false, 0, 1);
     let mut tl_refs = slots.view();
-    let tl1_slots = [1u8; 8];
-    tl_refs.ref_tlayer_id = Some(&tl1_slots);
+    for slot in &mut tl_refs.slots[..8] {
+        if let Some(f) = slot.facts_mut() {
+            f.tlayer_id = 1;
+        }
+    }
     let tl0_on_tl1 = BridgeFrameParams::in_place(0, FrameSize::new(120, 80));
     assert!(build_bridge_frame_header(&tl_view, &tl_refs, &tl0_on_tl1).is_err());
     let mut tl1_on_tl1 = tl0_on_tl1;
@@ -362,7 +382,7 @@ fn bridge_frame_rejects_invalid_oversized_out_of_scale_and_truncated_inputs() {
         },
     };
     let sp_seq = build_encoder_sequence_header(&sp_params).unwrap();
-    let sp_view = CoreSeqView::from_sequence(&sp_seq).unwrap();
+    let sp_view = sp_seq.clone();
     assert!(matches!(
         build_bridge_frame_header(
             &sp_view,
@@ -408,7 +428,7 @@ fn bridge_frame_rejects_invalid_oversized_out_of_scale_and_truncated_inputs() {
                 first_picture_in_tu: true,
                 active_sequence: Some(&seq),
                 mfh_record: None,
-                reference_state: refs,
+                reference_state: Some(&refs),
             },
         );
         let incomplete = match res {

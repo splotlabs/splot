@@ -11,7 +11,7 @@ use super::super::compound::{
 use super::super::find_mv_stack::TemporalMotionBlock;
 use super::super::mv_scaling::PlaneScaling;
 use super::super::read_mv::apply_inter_mvd_sign_pair;
-use super::temporal::temporal_motion_block;
+use super::temporal::temporal_ref_order_hint;
 use super::warp::mvd_sign_derivation_block_scope_allowed;
 use super::*;
 use crate::bitstream::tile_payload::{TileCdfSelector, TileCdfSubset, read_row, row_at};
@@ -69,6 +69,7 @@ pub struct FrameRefFacts {
     frame_size: Option<(u32, u32)>,
     switch: bool,
     list_len: usize,
+    raw_order_hints: [Option<u32>; FACT_REFS],
     refs: [RefFact; FACT_REFS],
     /// The facts of an index past the table.
     absent: RefFact,
@@ -106,30 +107,24 @@ impl FrameRefFacts {
         num_total_refs: usize,
     ) -> Self {
         let current = CompoundOrderHint::current(current_order_hint);
-        let slot_value = |values: &[u32], slot: usize| {
-            values.get(slot).copied().ok_or(RefFactError::Slot {
-                slot,
-                slot_count: values.len(),
-            })
+        let slot_count = reference.header_state.active_len();
+        let slot_facts = |slot: usize| {
+            reference
+                .header_state
+                .slot_facts_or_default(slot)
+                .ok_or(RefFactError::Slot { slot, slot_count })
         };
         let frame = frame_size.and_then(|(w, h)| PlaneSize::new(w as usize, h as usize).ok());
         let fact = |index: usize| {
             let slot = ref_frame_idx.get(index).map(|&slot| slot as usize);
-            let hint = slot
-                .ok_or(RefFactError::List)
-                .and_then(|slot| slot_value(&reference.ref_order_hint, slot))
-                .map(CompoundOrderHint::reference);
-            let dims = slot.ok_or(RefFactError::List).and_then(|slot| {
-                Ok((
-                    slot_value(&reference.ref_frame_width, slot)?,
-                    slot_value(&reference.ref_frame_height, slot)?,
-                ))
-            });
+            let facts = slot.ok_or(RefFactError::List).and_then(slot_facts);
+            let hint = facts.map(|f| CompoundOrderHint::reference(f.order_hint));
+            let dims = facts.map(|f| (f.width, f.height));
             let raw_hint = |slot: usize| {
                 reference
-                    .ref_order_hint
-                    .get(slot)
-                    .map(|&hint| i32::try_from(hint).unwrap_or(i32::MAX))
+                    .header_state
+                    .slot_facts_or_default(slot)
+                    .map(|f| i32::try_from(f.order_hint).unwrap_or(i32::MAX))
             };
             RefFact {
                 hint,
@@ -157,9 +152,9 @@ impl FrameRefFacts {
         let backward = core::array::from_fn(|index: usize| {
             ref_frame_idx
                 .get(index)
-                .and_then(|&slot| reference.ref_order_hint.get(slot as usize))
-                .is_some_and(|&hint| {
-                    CompoundOrderHint::reference(hint).frame_distance_from(current) < 0
+                .and_then(|&slot| reference.header_state.slot_facts_or_default(slot as usize))
+                .is_some_and(|f| {
+                    CompoundOrderHint::reference(f.order_hint).frame_distance_from(current) < 0
                 })
         });
         let mut distance_signs = Ok([true; 7]);
@@ -167,8 +162,10 @@ impl FrameRefFacts {
             let sign = ref_frame_idx
                 .get(index)
                 .ok_or(RefFactError::List)
-                .and_then(|&slot| slot_value(&reference.ref_order_hint, slot as usize))
-                .map(|hint| CompoundOrderHint::reference(hint).frame_distance_from(current) >= 0);
+                .and_then(|&slot| slot_facts(slot as usize))
+                .map(|f| {
+                    CompoundOrderHint::reference(f.order_hint).frame_distance_from(current) >= 0
+                });
             match (sign, &mut distance_signs) {
                 (Ok(sign), Ok(signs)) => signs[index] = sign,
                 (Err(error), Ok(_)) => distance_signs = Err(error),
@@ -191,18 +188,32 @@ impl FrameRefFacts {
                 furthest_future = Ok(Some((order_hint, index as i8)));
             }
         }
+        let raw_order_hints = core::array::from_fn(|index| {
+            ref_frame_idx
+                .get(index)
+                .and_then(|&slot| reference.header_state.slot_facts_or_default(slot as usize))
+                .map(|f| f.order_hint)
+        });
         Self {
             current_order_hint,
             current,
             frame_size,
             switch,
             list_len: ref_frame_idx.len(),
+            raw_order_hints,
             refs,
             absent: fact(usize::MAX),
             backward,
             distance_signs,
             furthest_future: furthest_future.map(|best| best.map(|(_, index)| index)),
         }
+    }
+
+    #[inline]
+    pub(super) fn raw_order_hint(&self, ref_frame: i8) -> Option<u32> {
+        usize::try_from(ref_frame)
+            .ok()
+            .and_then(|idx| self.raw_order_hints.get(idx).copied().flatten())
     }
 
     fn error(&self, index: i8, error: RefFactError) -> crate::error::DecodeError {
@@ -886,6 +897,8 @@ pub fn append_compound_temporal_motion(
     } else {
         (8, 8)
     };
+    let hint0 = temporal_ref_order_hint(reference, ref_frame_idx, block.ref_frame0);
+    let hint1 = temporal_ref_order_hint(reference, ref_frame_idx, ref_frame1);
     let first = records.len();
     for y in (0..placed.luma_h()).step_by(step_h) {
         for x in (0..placed.luma_w()).step_by(step_w) {
@@ -916,14 +929,12 @@ pub fn append_compound_temporal_motion(
                 x,
                 y,
             )?;
-            let (ref_frame0, ref_frame1, mvs) = match allowed {
-                [true, false] => (block.ref_frame0, None, [mvs[0], MotionVector::ZERO]),
-                [false, true] => (ref_frame1, None, [mvs[1], MotionVector::ZERO]),
-                _ => (block.ref_frame0, Some(ref_frame1), mvs),
+            let (order_hints, mvs) = match allowed {
+                [true, false] => ([hint0, None], [mvs[0], MotionVector::ZERO]),
+                [false, true] => ([hint1, None], [mvs[1], MotionVector::ZERO]),
+                _ => ([hint0, hint1], mvs),
             };
-            let record = temporal_motion_block(
-                reference,
-                ref_frame_idx,
+            let record = TemporalMotionBlock::new(
                 mi_row + y / 4,
                 mi_col + x / 4,
                 (placed.luma_w() - x).min(step_w).div_ceil(4),
@@ -931,10 +942,8 @@ pub fn append_compound_temporal_motion(
                 mi_rows,
                 mi_cols,
                 current_order_hint,
-                ref_frame0,
-                ref_frame1,
-                mvs[0],
-                mvs[1],
+                order_hints,
+                mvs,
                 [None, None],
             );
             TemporalMotionBlock::push_merged(records, first, record);

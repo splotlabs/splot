@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use splot_core::headers::frame::{floor_log2, get_relative_dist};
+use splot_core::headers::frame::{
+    RESTRICTED_ORDER_HINT, RefSlotFacts, ReferenceHeaderState, floor_log2, get_relative_dist,
+};
 
 const PRIMARY_REF_NONE: u8 = 7;
 const PRIMARY_REF_CHOOSE: u8 = 8;
@@ -20,12 +22,7 @@ pub(crate) fn resolve_cdf_load(
     primary_ref_frame: Option<u8>,
     disable_cross_frame_cdf_init: Option<bool>,
     ref_frame_idx: &[u32],
-    ref_is_inter: &[bool],
-    ref_counter: &[u32],
-    ref_base_q_idx: &[u32],
-    ref_order_hint: &[u32],
-    ref_frame_width: &[u32],
-    ref_frame_height: &[u32],
+    ref_state: &ReferenceHeaderState,
     current_base_q_idx: u32,
     current_order_hint: i32,
     enable_avg_cdf: bool,
@@ -44,12 +41,7 @@ pub(crate) fn resolve_cdf_load(
         signal_primary_ref_frame,
         primary_ref_frame,
         ref_frame_idx,
-        ref_is_inter,
-        ref_counter,
-        ref_base_q_idx,
-        ref_order_hint,
-        ref_frame_width,
-        ref_frame_height,
+        ref_state,
         current_base_q_idx,
         current_order_hint,
     );
@@ -92,17 +84,11 @@ pub(crate) fn resolve_cdf_load(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 pub fn choose_primary_secondary_ref_frame(
     signal_primary_ref_frame: Option<bool>,
     primary_ref_frame: Option<u8>,
     ref_frame_idx: &[u32],
-    ref_is_inter: &[bool],
-    ref_counter: &[u32],
-    ref_base_q_idx: &[u32],
-    ref_order_hint: &[u32],
-    ref_frame_width: &[u32],
-    ref_frame_height: &[u32],
+    ref_state: &ReferenceHeaderState,
     current_base_q_idx: u32,
     current_order_hint: i32,
 ) -> (u8, u8) {
@@ -110,30 +96,23 @@ pub fn choose_primary_secondary_ref_frame(
     let mut secondary = RankedRef::NONE;
     for (i, &slot) in ref_frame_idx.iter().enumerate() {
         let slot = slot as usize;
-        let Some(&counter) = ref_counter.get(slot) else {
-            continue;
-        };
-        if ref_is_inter.get(slot).copied() != Some(true)
-            || ref_order_hint.get(slot).copied()
-                == Some(splot_core::headers::frame::RESTRICTED_ORDER_HINT)
-            || ref_counter[..slot]
-                .iter()
-                .enumerate()
-                .any(|(prior_slot, &prior_counter)| {
-                    ref_is_inter.get(prior_slot).copied() == Some(true) && prior_counter == counter
-                })
-        {
+        if slot >= ref_state.active_len() {
             continue;
         }
-        let candidate = RankedRef::from_reference(
-            i,
-            slot,
-            ref_base_q_idx,
-            ref_order_hint,
-            ref_frame_width,
-            ref_frame_height,
-            current_base_q_idx,
-        );
+        let Some(facts) = ref_state.valid_facts(slot) else {
+            continue;
+        };
+        let counter = ref_state.counters[slot];
+        let duplicate_inter = (0..slot).any(|prior_slot| {
+            ref_state
+                .valid_facts(prior_slot)
+                .is_some_and(RefSlotFacts::is_inter)
+                && ref_state.counters[prior_slot] == counter
+        });
+        if !facts.is_inter() || facts.order_hint == RESTRICTED_ORDER_HINT || duplicate_inter {
+            continue;
+        }
+        let candidate = RankedRef::from_facts(i, facts, current_base_q_idx);
         if candidate.beats(primary, current_order_hint) {
             secondary = primary;
             primary = candidate;
@@ -172,25 +151,12 @@ impl RankedRef {
         ratio: 0,
     };
 
-    fn from_reference(
-        index: usize,
-        slot: usize,
-        ref_base_q_idx: &[u32],
-        ref_order_hint: &[u32],
-        ref_frame_width: &[u32],
-        ref_frame_height: &[u32],
-        current_base_q_idx: u32,
-    ) -> Self {
-        let base_q_idx = ref_base_q_idx.get(slot).copied().unwrap_or(0);
-        let order_hint =
-            i32::try_from(ref_order_hint.get(slot).copied().unwrap_or(0)).unwrap_or(i32::MAX);
-        let width = ref_frame_width.get(slot).copied().unwrap_or(0);
-        let height = ref_frame_height.get(slot).copied().unwrap_or(0);
+    fn from_facts(index: usize, facts: &RefSlotFacts, current_base_q_idx: u32) -> Self {
         Self {
             index: u8::try_from(index).unwrap_or(PRIMARY_REF_NONE),
-            qp_diff: base_q_idx.abs_diff(current_base_q_idx),
-            order_hint,
-            ratio: floor_log2(u64::from(width) * u64::from(height)) as i32,
+            qp_diff: facts.base_q_idx.abs_diff(current_base_q_idx),
+            order_hint: i32::try_from(facts.order_hint).unwrap_or(i32::MAX),
+            ratio: floor_log2(u64::from(facts.width) * u64::from(facts.height)) as i32,
         }
     }
 
@@ -224,40 +190,38 @@ fn is_ref_better(
 
 #[cfg(test)]
 mod tests {
+    use splot_core::headers::frame::{FrameType, RefSlotFacts, RefSlotState, ReferenceHeaderState};
+
     use super::choose_primary_secondary_ref_frame;
+
+    fn state(entries: &[(bool, u32, u32, u32)]) -> ReferenceHeaderState {
+        let mut s = ReferenceHeaderState::empty(entries.len());
+        for (i, &(is_inter, counter, base_q_idx, oh)) in entries.iter().enumerate() {
+            let mut f = RefSlotFacts::minimal(64, 64, oh);
+            f.base_q_idx = base_q_idx;
+            f.frame_type = if is_inter {
+                FrameType::Inter
+            } else {
+                FrameType::Key
+            };
+            s.slots[i] = RefSlotState::Valid(f);
+            s.counters[i] = counter;
+        }
+        s
+    }
 
     #[test]
     fn primary_reference_choice_excludes_restricted_and_duplicate_slots() {
-        let (primary, secondary) = choose_primary_secondary_ref_frame(
-            Some(false),
-            Some(8),
-            &[0, 1],
-            &[true, true],
-            &[0, 1],
-            &[100, 110],
-            &[u32::MAX, 1],
-            &[64, 64],
-            &[64, 64],
-            100,
-            2,
+        let s1 = state(&[(true, 0, 100, u32::MAX), (true, 1, 110, 1)]);
+        assert_eq!(
+            choose_primary_secondary_ref_frame(Some(false), Some(8), &[0, 1], &s1, 100, 2),
+            (1, 7)
         );
-        assert_eq!(primary, 1);
-        assert_eq!(secondary, 7);
 
-        let (primary, secondary) = choose_primary_secondary_ref_frame(
-            Some(false),
-            Some(8),
-            &[1, 2],
-            &[false, true, true],
-            &[0, 7, 7],
-            &[0, 110, 100],
-            &[0, 1, 2],
-            &[0, 64, 64],
-            &[0, 64, 64],
-            100,
-            3,
+        let s2 = state(&[(false, 0, 0, 0), (true, 7, 110, 1), (true, 7, 100, 2)]);
+        assert_eq!(
+            choose_primary_secondary_ref_frame(Some(false), Some(8), &[1, 2], &s2, 100, 3),
+            (0, 7)
         );
-        assert_eq!(primary, 0);
-        assert_eq!(secondary, 7);
     }
 }

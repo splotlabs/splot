@@ -40,7 +40,6 @@ fuzz_target!(|data: &[u8]| {
         Some((flags, payload)) => (*flags, payload),
         None => (0, &[][..]),
     };
-
     let Some(context) = CONTEXT
         .get_or_init(|| {
             DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).ok()
@@ -49,7 +48,6 @@ fuzz_target!(|data: &[u8]| {
     else {
         return;
     };
-
     let fixture_bytes;
     let bitstream = if flags & FIXTURE_MODE_FLAG == 0 {
         let len = payload.len().min(MAX_RAW_INPUT_BYTES);
@@ -58,7 +56,6 @@ fuzz_target!(|data: &[u8]| {
         fixture_bytes = decode_runtime::mutated_minimal_fixture(payload);
         fixture_bytes.as_slice()
     };
-
     let options = DecodeOptions::new(decode_runtime::limits(flags, bitstream.len()));
     if flags & FAILING_WRITER_FLAG == 0 {
         let mut writer = BoundedCaptureWriter::new(MAX_CAPTURE_BYTES);
@@ -96,7 +93,6 @@ fn assert_minimal_y4m_shape(bytes: &[u8]) {
     let header = &bytes[..frame_marker_offset];
     let payload_start = frame_marker_offset + FRAME_MARKER.len();
     let payload = &bytes[payload_start..];
-
     assert_header_token(header, b"W64");
     assert_header_token(header, b"H64");
     assert_header_token(header, b"Ip");

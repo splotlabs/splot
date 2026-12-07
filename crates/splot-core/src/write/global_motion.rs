@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Writer of `read_global_param()` (AV2 § 5.18.9.2 to § 5.18.9.6), the
-//! inverse of [`crate::headers::frame::read_global_param`]: a warp coefficient
-//! coded as a sub-exponential difference from its predicted value.
+//! Writer of `read_global_param()` (AV2 § 5.18.9.2 to § 5.18.9.6), the inverse of [`crate::headers::frame::read_global_param`]: a warp coefficient coded as a sub-exponential difference from its predicted value.
 
 use crate::headers::frame::global_motion::{
     GLOBAL_PARAM_K, GM_ALPHA_MAX, GM_ALPHA_PREC_BITS, GM_TRANS_MAX, GM_TRANS_PREC_BITS,
@@ -11,8 +9,7 @@ use crate::headers::frame::global_motion::{
 };
 use crate::write::{BitWriter, WriteError, WriteResult};
 
-/// Writes `gm_params[ ref ][ idx ] = value` predicted from `prev_gm_param`
-/// (`PrevGmParams[ ref ][ idx ]`), the inverse of `read_global_param`.
+/// Writes `gm_params[ ref ][ idx ] = value` predicted from `prev_gm_param` (`PrevGmParams[ ref ][ idx ]`), the inverse of `read_global_param`.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -89,9 +86,6 @@ mod tests {
     use crate::bitio::BitReader;
     use crate::headers::frame::read_global_param;
     use crate::span::ByteOffset;
-
-    /// Every lattice value of every coefficient kind, predicted from values
-    /// across, below, above and at the ends of the range, reads back.
     #[test]
     fn global_params_round_trip_through_the_reader() {
         for idx in 0..6 {
@@ -118,8 +112,6 @@ mod tests {
             }
         }
     }
-
-    /// Values off the coefficient lattice or past its range are refused.
     #[test]
     fn rejects_values_the_reader_cannot_produce() {
         let mut writer = BitWriter::new();

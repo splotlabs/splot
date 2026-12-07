@@ -3,13 +3,7 @@
 
 //! The SIMD backend value and startup capability selection.
 //!
-//! Host capabilities are probed once per process via `fearless_simd` and
-//! cached in an immutable `OnceLock`. Callers resolve a requested
-//! [`SimdPolicy`] at session initialization into a [`ResolvedBackend`], whose
-//! [`SimdBackend`] holds genuine SIMD capability tokens, keeping hot loops
-//! free of feature queries. On a build whose floor is the level it runs, the
-//! backend is zero-sized; an x86-64 build below the v3 floor matches on SSE2
-//! or AVX2 at each kernel entry.
+//! Host capabilities are probed once per process via `fearless_simd` and cached in an immutable `OnceLock`. Callers resolve a requested [`SimdPolicy`] at session initialization into a [`ResolvedBackend`], whose [`SimdBackend`] holds genuine SIMD capability tokens, keeping hot loops free of feature queries. On a build whose floor is the level it runs, the backend is zero-sized; an x86-64 build below the v3 floor matches on SSE2 or AVX2 at each kernel entry.
 
 use core::fmt;
 use std::sync::OnceLock;
@@ -25,24 +19,19 @@ const STATIC_AVX2: bool = false;
 #[cfg(target_arch = "x86_64")]
 mod sse2_floor {
     use core::convert::Infallible;
-
     pub(super) struct X86Floor<const HAS_AVX2: bool>;
-
     pub(super) trait Sse2Support {
         type Proof: Copy;
         const AVAILABLE: Option<Self::Proof>;
     }
-
     impl Sse2Support for X86Floor<false> {
         type Proof = ();
         const AVAILABLE: Option<Self::Proof> = Some(());
     }
-
     impl Sse2Support for X86Floor<true> {
         type Proof = Infallible;
         const AVAILABLE: Option<Self::Proof> = None;
     }
-
     pub(super) type BuildFloor = X86Floor<{ super::STATIC_AVX2 }>;
 }
 
@@ -213,8 +202,7 @@ pub enum X86Simd {
     Sse2(Sse2Floor),
 }
 
-/// SSE2 token of a build below the full v3 floor. A v3 build cannot make one,
-/// which removes the SSE2 kernels from it.
+/// SSE2 token of a build below the full v3 floor.
 #[cfg(target_arch = "x86_64")]
 #[doc(hidden)]
 #[derive(Clone, Copy)]
@@ -242,14 +230,7 @@ type Tokens = fearless_simd::Neon;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 type Tokens = fearless_simd::Fallback;
 
-/// The SIMD level a decoder's kernels run at, selected once at startup and
-/// carried by value: genuine `fearless_simd` capability tokens.
-///
-/// The decode pipeline is compiled once and hands this to its kernels. It is
-/// zero-sized where the build floor leaves one level to run: x86-64-v3,
-/// AArch64 and the fallback targets. An x86-64 build below the v3 floor holds
-/// SSE2 or AVX2 here. AVX-512 is not a level of this type: the kernels that
-/// have a wider form reach it through [`ResolvedBackend::avx512_token`].
+/// The SIMD level a decoder's kernels run at, selected once at startup and carried by value: genuine `fearless_simd` capability tokens.
 #[derive(Clone, Copy)]
 pub struct SimdBackend(Tokens);
 
@@ -336,8 +317,7 @@ impl PartialEq for SimdBackend {
 
 impl Eq for SimdBackend {}
 
-/// A token or backend whose target-feature scope [`in_scope!`](crate::in_scope!) and
-/// [`with_simd!`](crate::with_simd!) enter below the v3 floor.
+/// A token or backend whose target-feature scope [`in_scope!`](crate::in_scope!) and [`with_simd!`](crate::with_simd!) enter below the v3 floor.
 pub trait TargetScope: Copy {
     /// Runs `body` with this scope's target features enabled.
     fn scope<R>(self, body: impl FnOnce() -> R) -> R;
@@ -359,11 +339,7 @@ impl TargetScope for SimdBackend {
     }
 }
 
-/// [`core::array::from_fn`], built in its caller below the v3 floor: there
-/// the core version can run out of line, without its caller's target
-/// features, and call each vector operation of `element`, so pass `element`
-/// as an `#[inline(always)]` closure. Builds at the floor call the core
-/// version.
+/// [`core::array::from_fn`], built in its caller below the v3 floor: there the core version can run out of line, without its caller's target features, and call each vector operation of `element`, so pass `element` as an `#[inline(always)]` closure.
 #[expect(clippy::inline_always, reason = "the array must build in its caller")]
 #[inline(always)]
 pub fn lanes_from_fn<T: Copy, const N: usize>(mut element: impl FnMut(usize) -> T) -> [T; N] {
@@ -389,10 +365,7 @@ pub fn lanes_from_fn<T: Copy, const N: usize>(mut element: impl FnMut(usize) -> 
     array
 }
 
-/// Runs `$body` with the concrete `fearless_simd` token `$simd` of
-/// `$backend`. Where static target features already guarantee the token's
-/// instruction set, the body runs in place; otherwise it runs in the token's
-/// target-feature scope.
+/// Runs `$body` with the concrete `fearless_simd` token `$simd` of `$backend`.
 #[macro_export]
 macro_rules! with_simd {
     ($backend:expr, $simd:ident => $body:expr) => {{
@@ -419,16 +392,7 @@ macro_rules! with_simd {
     }};
 }
 
-/// Runs `$body` in the target-feature scope of `$simd`, a [`TargetScope`]:
-/// through [`TargetScope::scope`] below the v3 floor, so kernels that a token
-/// reaches out of line or outside [`with_simd!`](crate::with_simd!) keep their vector operations
-/// inlined, and as the body itself where the build floor enables the features
-/// (x86-64-v3, AArch64).
-///
-/// `$body` must be the entire body of a function or closure. Below the floor
-/// it runs as a closure and at the floor in place, so a `return`, `?`,
-/// `break` or `continue` in it leaves different code in the two builds unless
-/// nothing follows the macro.
+/// Runs `$body` in the target-feature scope of `$simd`, a [`TargetScope`]: through [`TargetScope::scope`] below the v3 floor, so kernels that a token reaches out of line or outside [`with_simd!`](crate::with_simd!) keep their vector operations inlined, and as the body itself where the build floor enables the features (x86-64-v3, AArch64).
 #[macro_export]
 macro_rules! in_scope {
     ($simd:expr, $body:expr) => {{
@@ -475,8 +439,7 @@ type WideToken = Option<fearless_simd::Avx512>;
 #[cfg(not(target_arch = "x86_64"))]
 type WideToken = Option<core::convert::Infallible>;
 
-/// Validated backend produced at session startup: the level the kernels run
-/// at, and the AVX-512 token when the policy selected AVX-512.
+/// Validated backend produced at session startup: the level the kernels run at, and the AVX-512 token when the policy selected AVX-512.
 #[derive(Clone, Copy, Debug)]
 pub struct ResolvedBackend {
     backend: SimdBackend,
@@ -508,16 +471,13 @@ impl ResolvedBackend {
         self.kind().as_str()
     }
 
-    /// The level the decode pipeline's kernels run at. An AVX-512 selection
-    /// runs AVX2 here and reaches its wider kernels through
-    /// [`Self::avx512_token`].
+    /// The level the decode pipeline's kernels run at.
     #[must_use]
     pub const fn backend(self) -> SimdBackend {
         self.backend
     }
 
-    /// The `Avx512` token of an AVX-512 selection, for the kernels that have
-    /// a wider form than [`Self::backend`] runs.
+    /// The `Avx512` token of an AVX-512 selection, for the kernels that have a wider form than [`Self::backend`] runs.
     #[cfg(target_arch = "x86_64")]
     #[must_use]
     pub const fn avx512_token(self) -> Option<fearless_simd::Avx512> {
@@ -626,8 +586,7 @@ fn select_policy_kind(
 /// Validates and resolves `policy` against the cached host SIMD capabilities.
 ///
 /// # Errors
-/// Returns [`UnsupportedBackendError`] when the host CPU or this target build
-/// cannot satisfy `policy` cleanly.
+/// Returns [`UnsupportedBackendError`] when the host CPU or this target build cannot satisfy `policy` cleanly.
 pub fn resolve_backend(policy: SimdPolicy) -> Result<ResolvedBackend, UnsupportedBackendError> {
     let level = cached_level();
     let capabilities = capabilities_from_level(level);
@@ -697,7 +656,6 @@ pub fn resolve_backend(policy: SimdPolicy) -> Result<ResolvedBackend, Unsupporte
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn capability_detection_is_cached_and_consistent() {
         let first = detect_capabilities();
@@ -708,7 +666,6 @@ mod tests {
             first.has_avx512() && first.has_avx2()
         );
     }
-
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn policy_matrix_selects_the_best_available_x86_backend() {
@@ -735,7 +692,6 @@ mod tests {
                 capabilities: avx2_only,
             })
         );
-
         let dual = CpuCapabilities::from_flags(true, true, true, false);
         assert_eq!(
             select_policy_kind(SimdPolicy::Auto, dual),
@@ -745,7 +701,6 @@ mod tests {
             select_policy_kind(SimdPolicy::Avx512, dual),
             Ok(SelectedBackend::Avx512)
         );
-
         let sse2_only = CpuCapabilities::from_flags(true, false, false, false);
         for policy in [SimdPolicy::Auto, SimdPolicy::Sse2] {
             assert_eq!(
@@ -756,7 +711,6 @@ mod tests {
         for policy in [SimdPolicy::Avx2, SimdPolicy::Avx512, SimdPolicy::Neon] {
             assert!(select_policy_kind(policy, sse2_only).is_err());
         }
-
         let none = CpuCapabilities::from_flags(false, false, false, false);
         for policy in [
             SimdPolicy::Auto,
@@ -767,7 +721,6 @@ mod tests {
             assert!(select_policy_kind(policy, none).is_err());
         }
     }
-
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn policy_matrix_selects_neon_and_rejects_x86_on_aarch64() {
@@ -783,12 +736,10 @@ mod tests {
         assert!(select_policy_kind(SimdPolicy::Sse2, neon).is_err());
         assert!(select_policy_kind(SimdPolicy::Avx2, neon).is_err());
         assert!(select_policy_kind(SimdPolicy::Avx512, neon).is_err());
-
         let none = CpuCapabilities::from_flags(false, false, false, false);
         assert!(select_policy_kind(SimdPolicy::Auto, none).is_err());
         assert!(select_policy_kind(SimdPolicy::Neon, none).is_err());
     }
-
     #[test]
     fn resolve_backend_matches_detected_host_capabilities() {
         let caps = detect_capabilities();
@@ -848,7 +799,6 @@ mod tests {
             assert!(resolve_backend(SimdPolicy::Sse2).is_err());
         }
     }
-
     #[test]
     fn the_backend_runs_the_level_below_a_wide_selection() {
         let resolved = resolve_backend(SimdPolicy::Auto).expect("supported host baseline");

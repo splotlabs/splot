@@ -2,34 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Committed negative-mutator harness (CONF-AVM-INVALID-STREAMS).
-//!
-//! For each row in [`MUTATIONS`], the harness reads a committed *valid* seed
-//! vector from `tests/conformance/vectors/valid/`, applies a documented,
-//! deterministic byte/field mutation **in memory** (the committed file is never
-//! written), validates the mutated bytes with the same entry point the CLI
-//! `validate` command uses (`splot_validate::Validator::validate_bytes`), and
-//! asserts the row's expected error `rule_id` is present in the report.
-//!
-//! Unlike the cargo-fuzz targets (random bytes, no-panic only), these are
-//! *targeted* malformations with a *named expected diagnostic*: a regression that
-//! stops emitting the expected diagnostic fails CI. The mutations target stable,
-//! decidable diagnostics at the container / OBU-header / LEB128-framing layers,
-//! which are robust under byte surgery.
-//!
-//! Each row asserts that its expected `rule_id` is **present** among the report's
-//! errors (not set-equality): a single low-level mutation can legitimately
-//! cascade into downstream higher-level errors (e.g. dropping a coded frame also
-//! trips a temporal-unit check), and pinning the primary diagnostic by presence
-//! keeps the row robust to those benign secondary errors.
-//!
-//! Anti-vacuity / causation: every seed is first asserted to validate **clean**
-//! (zero errors), so the diagnostic is provably caused by the mutation and not by
-//! a pre-broken seed. The expected ids are existing **registered** diagnostics
-//! (see `docs/DIAGNOSTICS.md`); this harness adds no new diagnostics.
-//!
-//! No AVM, no network: the harness only reads already-committed seed bytes and
-//! runs the in-process validator, so it gates under `cargo test` (hence under
-//! `cargo xtask ci`).
 
 #![expect(clippy::expect_used)]
 
@@ -38,7 +10,6 @@ use std::path::{Path, PathBuf};
 
 use splot_validate::Validator;
 
-/// A documented, deterministic in-memory mutation of a committed seed's bytes.
 struct Mutation {
     offset: usize,
     from: u8,
@@ -46,7 +17,6 @@ struct Mutation {
 }
 
 impl Mutation {
-    /// Applies the mutation to a clone of `seed`, returning the mutated bytes.
     fn apply(&self, seed: &[u8], what: &str) -> Vec<u8> {
         let mut bytes = seed.to_vec();
         let Self { offset, from, to } = *self;
@@ -65,35 +35,13 @@ impl Mutation {
     }
 }
 
-/// One `(seed, mutation, expected diagnostic)` row.
 struct MutationCase {
-    /// Seed vector path relative to `tests/conformance/`.
     seed: &'static str,
-    /// Human-readable description of the byte/field being mutated.
     what: &'static str,
-    /// The deterministic mutation to apply in memory.
     mutation: Mutation,
-    /// The primary registered error `rule_id` the mutated stream must emit. This
-    /// is matched by presence, not set-equality: a single low-level mutation can
-    /// legitimately cascade into downstream errors (each row's comment notes any
-    /// such known secondary diagnostics), so the row pins the anchor diagnostic
-    /// and tolerates benign cascades.
     expect_rule_id: &'static str,
 }
 
-/// The negative-mutation table. Each row exercises one stable, decidable
-/// diagnostic; the layers (IVF container / OBU header / LEB128 framing) span at
-/// least three distinct registered diagnostics so the suite is non-vacuous.
-///
-/// Seed layout (`syn-key-intra-64x64.ivf`, verified with `splot inspect`):
-///   - bytes 0..32   IVF file header (`DKIF`, fourcc `AV02`, 64x64, 1 frame)
-///   - bytes 32..44  IVF frame header (size = 96, pts = 0)
-///   - byte  44      LEB128 obu_size = 1   for OBU #0
-///   - byte  45      OBU header 0x08       OBU_TEMPORAL_DELIMITER (type 2)
-///   - byte  46      LEB128 obu_size = 12  for OBU #1
-///   - byte  47      OBU header 0x04       OBU_SEQUENCE_HEADER (type 1)
-///   - byte  59      LEB128 obu_size = 80  for OBU #2
-///   - byte  60      OBU header 0x10       OBU_CLOSED_LOOP_KEY (type 4)
 const MUTATIONS: &[MutationCase] = &[
     MutationCase {
         seed: "vectors/valid/syn-key-intra-64x64.ivf",
@@ -115,12 +63,6 @@ const MUTATIONS: &[MutationCase] = &[
         },
         expect_rule_id: "bitstream/parse-error",
     },
-    // --- OBU-header layer (AV2 v1.0.0 § 6.2.2,
-    //     docs/spec/av2/1.0.0/06-syntax-structures-semantics.md#s-6-2-2) ---
-    // OBU_CLOSED_LOOP_KEY (a key-frame type) requires obu_tlayer_id == 0. Byte 60
-    // is its 1-byte obu_header() 0x10 = 0b0_00100_00 (ext=0, type=4, tlayer=0);
-    // setting the low two bits to 1 (0x11 = 0b0_00100_01) makes obu_tlayer_id = 1,
-    // which the validator rejects. Rule: `obu-header/temporal-layer-zero-only-types`.
     MutationCase {
         seed: "vectors/valid/syn-key-intra-64x64.ivf",
         what: "byte 60: set OBU_CLOSED_LOOP_KEY obu_tlayer_id to 1 (0x10 -> 0x11)",
@@ -143,8 +85,6 @@ const MUTATIONS: &[MutationCase] = &[
     },
 ];
 
-/// Locates `tests/conformance/` from the crate manifest dir (`crates/splot-cli`),
-/// robustly relative to the workspace root (matches `conformance.rs`).
 fn conformance_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance")
@@ -152,7 +92,6 @@ fn conformance_root() -> PathBuf {
         .expect("tests/conformance/ exists")
 }
 
-/// Reads a committed seed's bytes given its `tests/conformance/`-relative path.
 fn read_seed(rel_path: &str) -> Vec<u8> {
     let path = conformance_root().join(rel_path);
     let msg = format!("read committed seed {}", path.display());
@@ -165,11 +104,8 @@ fn negative_mutations_emit_expected_diagnostics() {
         !MUTATIONS.is_empty(),
         "the mutation table must not be empty"
     );
-
     let validator = Validator::new(false);
-
     let mut exercised: BTreeSet<&'static str> = BTreeSet::new();
-
     for case in MUTATIONS {
         let seed = read_seed(case.seed);
         let clean = validator.validate_bytes(&seed);
@@ -179,14 +115,12 @@ fn negative_mutations_emit_expected_diagnostics() {
             "seed {} must validate clean before mutation, but emitted error(s): {clean_errors:?}",
             case.seed
         );
-
         let mutated = case.mutation.apply(&seed, case.what);
         assert_ne!(
             mutated, seed,
             "mutation for {} ({}) did not change the bytes",
             case.seed, case.what
         );
-
         let report = validator.validate_bytes(&mutated);
         let got: BTreeSet<&str> = report.errors().map(|d| d.rule_id.as_str()).collect();
         assert!(
@@ -196,10 +130,8 @@ fn negative_mutations_emit_expected_diagnostics() {
             case.what,
             case.expect_rule_id
         );
-
         exercised.insert(case.expect_rule_id);
     }
-
     assert!(
         exercised.len() >= 3,
         "the negative mutator must exercise >= 3 distinct diagnostics, got {exercised:?}"

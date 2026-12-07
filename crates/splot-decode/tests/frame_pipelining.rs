@@ -2,10 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Frame-pipeline equivalence tests.
-//!
-//! Every worker width and frame-delay capacity uses the same admission-scheduled
-//! parse, reconstruction, and filter path, so all configurations must produce
-//! identical bytes and diagnostics.
 
 #![expect(clippy::unwrap_used)]
 
@@ -116,7 +112,6 @@ fn raw_output_matches_depth_one_at_every_capacity() {
         let expected = collect_raw(&depth_one, fixture, &DecodeOptions::default())
             .unwrap_or_else(|error| panic!("depth-one decode of {name} failed: {error}"));
         assert!(!expected.is_empty(), "{name} decoded to no bytes");
-
         for depth in [1usize, 2, 4, 64] {
             let context = context(4, FrameDelay::from(depth));
             let actual = collect_raw(&context, fixture, &DecodeOptions::default())
@@ -137,7 +132,6 @@ fn hash_report_matches_depth_one_at_every_capacity() {
             .into_iter()
             .map(|frame| frame.hashes[0].digest_hex.clone())
             .collect();
-
         for depth in [1usize, 2, 4, 64] {
             let actual: Vec<String> = context(4, FrameDelay::from(depth))
                 .decode_hash_report_bytes(fixture, DecodeOptions::default())
@@ -166,12 +160,10 @@ fn y4m_output_matches_depth_one() {
     depth_one()
         .decode_y4m_bytes(MULTIREF, DecodeOptions::default(), &mut expected)
         .unwrap();
-
     let mut actual = Vec::new();
     context(4, FrameDelay::Auto)
         .decode_y4m_bytes(MULTIREF, DecodeOptions::default(), &mut actual)
         .unwrap();
-
     assert_eq!(actual, expected);
 }
 
@@ -194,7 +186,6 @@ fn an_early_output_limit_break_matches_depth_one() {
     let options =
         DecodeOptions::default().with_output_frame_limit(Some(NonZeroU64::new(2).unwrap()));
     let expected = collect_raw(&depth_one(), EIGHT_FRAME, &options).unwrap();
-
     for depth in [2usize, 4] {
         let actual =
             collect_raw(&context(4, FrameDelay::from(depth)), EIGHT_FRAME, &options).unwrap();
@@ -261,7 +252,6 @@ fn a_planner_valid_corrupt_stream_fails_identically_at_every_width_and_capacity(
             continue;
         };
         checked += 1;
-
         for depth in [2usize, 4] {
             let actual = collect_raw(
                 &context(4, FrameDelay::from(depth)),
@@ -339,7 +329,6 @@ fn a_failed_frame_releases_its_slot_to_the_next_reservation() {
 #[test]
 fn orderhint_output_matches_depth_one_at_every_capacity() {
     let expected = collect_raw(&depth_one(), ORDER_HINT_WRAP, &DecodeOptions::default()).unwrap();
-
     for depth in [1usize, 2, 4, 8, 64] {
         let actual = collect_raw(
             &context(8, FrameDelay::from(depth)),
@@ -351,13 +340,9 @@ fn orderhint_output_matches_depth_one_at_every_capacity() {
     }
 }
 
-/// Between two split inter frames run several TIP output frames, so the
-/// reference handles finished split slots keep span more frames than the
-/// frame store holds; the full store must not wait for those slots' reuse.
 #[test]
 fn tip_output_run_does_not_exhaust_the_frame_store() {
     let expected = collect_raw(&depth_one(), TIP_OUTPUT_WINDOW, &DecodeOptions::default()).unwrap();
-
     for depth in [8usize, 12, 16] {
         let actual =
             collect_raw_with_timeout(depth, FrameDelay::Auto, TIP_OUTPUT_WINDOW.to_vec()).unwrap();
@@ -373,65 +358,29 @@ fn reference_store_capped(bytes: u64) -> DecodeOptions {
     )
 }
 
-/// The driver charges one decoded frame per live entry of its frame vector and
-/// checks `max_reference_store_bytes` before it reserves the next frame's
-/// storage, so the peak is the live set plus the frame being admitted, and
-/// `reclaim_unowned_frames` retires an entry only when the reference slots, the
-/// output scheduler, the emission queue and the in-flight ring have all released
-/// it, it has settled, and its storage has a single handle.
-///
-/// The scheduled path adds exactly two bounded terms to the depth-one live set.
-///
-/// * The in-flight ring. `InflightRing::reserve` harvests only while the ring is
-///   at capacity, and its capacity is the smaller of the resolved requested
-///   frame delay and the worker count, so the ring holds that many of the most
-///   recent frames at every reclaim. The scheduled walk records a frame's reference update
-///   from its parse products, so a frame the reference slots have dropped can
-///   still be a selected reference of a reconstruction the driver has not run.
-///   The two other depth knobs add nothing on top: the entropy-context limit
-///   and the reconstruction lane depth are both bounded by that effective
-///   capacity, and every frame they hold reserved its slot through
-///   `reserve_pending_slot`, which pushed it on the ring. Unsettled frames are
-///   ring frames too, since a harvest waits for the slot to settle.
-///
-/// * The output handoff. A pipelined hash report shares an emitted frame's
-///   storage into a pool task, which keeps the driver's own entry alive through
-///   the single-handle rule. That term is capped at
-///   `MAX_OUTSTANDING_HASH_FRAMES` in `output/hash.rs`; without the cap, the
-///   term would grow with how far the pool trails the driver.
-///
-/// Peak live storage therefore stays inside the depth-one peak plus one decoded
-/// frame per effective pipeline-capacity slot plus the capped handoff.
 #[test]
 fn pipelined_hash_decode_bounds_reference_storage_by_effective_capacity() {
     const DECODED_FRAME: u64 = 12_288;
     const OUTSTANDING_HASH_FRAMES: u64 = 4;
-
     let depth_one = depth_one()
         .decode_hash_report_bytes(ORDER_HINT_WRAP, reference_store_capped(SERIAL_PEAK))
         .unwrap_or_else(|error| panic!("depth-one decode exceeded {SERIAL_PEAK}: {error}"));
     assert_eq!(depth_one.frames.len(), 121);
-
     for (threads, requested) in [(2usize, 2usize), (2, 3), (3, 2), (3, 3), (8, 2), (8, 3)] {
         let decoder = context(threads, FrameDelay::from(requested));
         assert_eq!(decoder.frame_delay().get(), requested);
         let effective_capacity = decoder.frame_delay().get().min(threads) as u64;
         let retained_slots = effective_capacity + OUTSTANDING_HASH_FRAMES;
         let ceiling = SERIAL_PEAK + DECODED_FRAME * retained_slots;
-
         let report = decoder
             .decode_hash_report_bytes(ORDER_HINT_WRAP, reference_store_capped(ceiling))
             .unwrap_or_else(|error| {
                 panic!("{threads} workers at frame delay {requested} exceeded {ceiling}: {error}")
             });
-
         assert_eq!(report.frames.len(), 121);
     }
 }
 
-/// A frame delay deeper than `max_reference_store_bytes` allows waits for its
-/// in-flight frames instead of failing, so it decodes inside the depth-one
-/// peak to depth-one bytes, and a limit below that peak still fails typed.
 #[test]
 fn deep_pipeline_shrinks_to_the_reference_store_limit() {
     let expected = collect_raw(
@@ -440,7 +389,6 @@ fn deep_pipeline_shrinks_to_the_reference_store_limit() {
         &reference_store_capped(SERIAL_PEAK),
     )
     .unwrap();
-
     for threads in [1usize, 2, 8] {
         let decoder = context(threads, FrameDelay::Auto);
         let actual = collect_raw(
@@ -450,7 +398,6 @@ fn deep_pipeline_shrinks_to_the_reference_store_limit() {
         )
         .unwrap_or_else(|error| panic!("{threads} workers exceeded {SERIAL_PEAK}: {error}"));
         assert_eq!(actual, expected, "output diverged at {threads} workers");
-
         let error = collect_raw(
             &decoder,
             ORDER_HINT_WRAP,
@@ -464,10 +411,6 @@ fn deep_pipeline_shrinks_to_the_reference_store_limit() {
     }
 }
 
-/// A TIP frame whose ClosestPast and ClosestFuture are the key frame and an
-/// intra-only frame breaks § 7.10.1 (no inter frame on either side, § 7.9
-/// `is_ref_motion_field_eligible_by_frame_type`): it is rejected at every
-/// worker count and frame delay, while valid TIP streams still decode alike.
 #[test]
 fn tip_without_an_inter_closest_reference_is_rejected_at_every_width() {
     let bad =
@@ -494,10 +437,6 @@ fn tip_without_an_inter_closest_reference_is_rejected_at_every_width() {
     }
 }
 
-/// An IntraBC leaf with `morph_pred` 1 whose block vector moved by (-1, -1)
-/// leaves the tile breaks § 6.19.5.4 (`is_offset_mv_valid(-1, -1)` through
-/// § 6.19.7.12 `is_mv_valid`): it is rejected at every worker count and
-/// frame delay, while valid morph streams still decode alike.
 #[test]
 fn intrabc_morph_offset_vector_outside_the_tile_is_rejected_at_every_width() {
     let bad = include_bytes!(
@@ -536,10 +475,6 @@ fn intrabc_morph_offset_vector_outside_the_tile_is_rejected_at_every_width() {
     }
 }
 
-/// IntraBC block vectors outside the § 6.19.7.12 local area (a coded
-/// colocated cell) and outside the global area (the delay, the wavefront and
-/// the `AllowExtraIBCRange` delay) are rejected at every worker count and
-/// frame delay, while the spec-legal vectors next to them decode alike.
 #[test]
 fn intrabc_vectors_outside_the_local_and_global_areas_are_rejected_at_every_width() {
     let bad: [(&str, &[u8]); 5] = [

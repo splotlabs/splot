@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Logical frame identities over reusable streaming metadata slots, and the
-//! decoder state a context keeps between its decode calls.
-//!
-//! References and pending displays each hold at most `MAX_REF_FRAMES`. A full
-//! table stops admission until outstanding work and queued emission drain.
-//!
-//! Feature tracking: `INFRA-DECODE-FRAME-PIPELINING`.
+//! Logical frame identities over reusable streaming metadata slots, and the decoder state a context keeps between its decode calls.
 
 use super::PipelineFrame;
 use crate::bitstream::byte_stream::SourceBytes;
@@ -32,7 +26,6 @@ use super::inflight::InflightRing;
 use crate::reference::buffer::{FrameRefUpdate, RuntimeReferenceBuffer};
 use crate::support::decode_buffers::DecodeBuffers;
 
-/// Dispatches to the installed observer so release linking can discard unused event code.
 pub(crate) trait DecodeObserver: Send + Sync {
     fn observe_coded_frame(
         &self,
@@ -105,8 +98,6 @@ impl<F: Fn(CodedFrameEvent) + Send + Sync> DecodeObserver for CodedFrameObserver
     }
 }
 
-/// The frame-pipelining depth of one context and the decoder state it keeps
-/// between decode calls, as dav2d keeps its frame contexts.
 pub(crate) struct DecodeSession {
     pub(crate) observer: Option<Box<dyn DecodeObserver>>,
     #[cfg(feature = "block-evidence")]
@@ -117,8 +108,7 @@ pub(crate) struct DecodeSession {
     backend: splot_core::simd::ResolvedBackend,
     /// The kernels that backend selected beyond its level.
     kernels: splot_recon::KernelSelection,
-    /// The row scheduler of a multi-threaded context, which the split inter
-    /// frames run on.
+    /// The row scheduler of a multi-threaded context, which the split inter frames run on.
     rows: Option<Arc<DecoderRowScheduler>>,
     retained: Mutex<Option<RetainedDecode>>,
     /// Whether frames that an outside owner still holds leave the store.
@@ -157,9 +147,6 @@ impl DecodeSession {
             planes: Mutex::new(None),
         }
     }
-
-    /// A session whose frames leave the store while an outside owner, such
-    /// as a caller's picture, still holds their samples.
     pub(crate) fn detaching_held(
         frame_delay: NonZeroUsize,
         rows: Option<Arc<DecoderRowScheduler>>,
@@ -170,7 +157,6 @@ impl DecodeSession {
             ..Self::new(frame_delay, rows, backend)
         }
     }
-
     pub(super) fn observe_coded_frame(
         &self,
         provenance: PictureProvenance,
@@ -183,39 +169,24 @@ impl DecodeSession {
             observer.observe_coded_frame(provenance, candidate, bytes, core, tip_quantizer_derived);
         }
     }
-
-    /// The concrete SIMD backend locked for this session.
     pub(crate) const fn backend(&self) -> splot_core::simd::ResolvedBackend {
         self.backend
     }
-
-    /// The kernels the session's backend selected beyond its level.
     pub(crate) const fn kernels(&self) -> splot_recon::KernelSelection {
         self.kernels
     }
-
-    /// The row scheduler, or `None` when the decode runs on one thread.
     pub(crate) fn rows(&self) -> Option<&DecoderRowScheduler> {
         self.rows.as_deref()
     }
-
-    /// The threads this session decodes on: the row workers, or one.
     pub(crate) fn threads(&self) -> usize {
         self.rows.as_ref().map_or(1, |rows| rows.threads())
     }
-
-    /// The plane pool of the last decode that started on this session.
     pub(crate) fn planes(&self) -> Option<Arc<splot_recon::PlanePool>> {
         self.planes.lock().clone()
     }
-
     pub(crate) const fn frame_delay(&self) -> NonZeroUsize {
         self.frame_delay
     }
-
-    /// Takes the last decode's state when it was built for `depth` and the
-    /// session's thread count, which size its cell pools. A concurrent decode on
-    /// the same context gets new state instead.
     pub(super) fn take(&self, depth: NonZeroUsize) -> RetainedDecode {
         let width = self.threads();
         let mut retained = match self.retained.lock().take() {
@@ -230,8 +201,6 @@ impl DecodeSession {
         *self.planes.lock() = Some(Arc::clone(retained.ring.planes()));
         retained
     }
-
-    /// Keeps the state of a decode that finished, for the next call.
     pub(super) fn keep(&self, retained: RetainedDecode) {
         *self.retained.lock() = Some(retained);
     }
@@ -266,8 +235,7 @@ impl RetainedDecode {
         }
     }
 
-    /// Opens the state for a new decode: the last decode's frames retire into
-    /// their slots.
+    /// Opens the state for a new decode: the last decode's frames retire into their slots.
     pub(super) fn begin(&mut self) {
         for entry in &mut self.frames.entries {
             if let Some(frame) = entry.frame.take() {
@@ -313,7 +281,6 @@ impl FrameStore {
             detach_held: false,
         }
     }
-
     pub(super) fn ensure_capacity_for_layers(&mut self, layer_count: usize, depth: usize) {
         if layer_count <= 1 {
             return;
@@ -330,15 +297,12 @@ impl FrameStore {
             });
         }
     }
-
     pub(crate) fn len(&self) -> usize {
         self.count
     }
-
     pub(super) fn has_space(&mut self) -> bool {
         self.reserved.is_some() || self.entries.iter_mut().any(FrameEntry::available)
     }
-
     pub(super) fn reserve(&mut self) -> Result<usize> {
         if let Some(index) = self.reserved {
             return Ok(index);
@@ -351,12 +315,10 @@ impl FrameStore {
         self.reserved = Some(index);
         Ok(index)
     }
-
     pub(super) fn take_retired(&mut self) -> Result<Option<super::inflight::PipelineFrameSlot>> {
         let index = self.reserve()?;
         Ok(self.entries[index].retired.take())
     }
-
     pub(super) fn reserve_motion(
         &mut self,
         layout: MotionFieldLayout,
@@ -369,8 +331,7 @@ impl FrameStore {
         Ok(motion.clone())
     }
 
-    /// Publishes an already derived field through this frame's reusable
-    /// handle, so a fused walk builds no handle, band list or field cell.
+    /// Publishes an already derived field through this frame's reusable handle, so a fused walk builds no handle, band list or field cell.
     pub(super) fn settle_motion(
         &mut self,
         field: crate::prediction::inter::TemporalMotionField,
@@ -379,7 +340,6 @@ impl FrameStore {
         motion.publish(field);
         Ok(motion)
     }
-
     pub(super) fn reserve_products(&mut self) -> Result<FrameProductWriters> {
         let index = self.reserve()?;
         self.entries[index]
@@ -389,8 +349,7 @@ impl FrameStore {
             .ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
     }
 
-    /// Shares `core` through this frame's header cell, rewriting it in place
-    /// once the previous frame's readers have dropped it.
+    /// Shares `core` through this frame's header cell, rewriting it in place once the previous frame's readers have dropped it.
     pub(super) fn share_core(&mut self, core: FrameHeaderCore) -> Result<Arc<FrameHeaderCore>> {
         let index = self.reserve()?;
         let cell = &mut self.entries[index].core;
@@ -401,14 +360,12 @@ impl FrameStore {
         cell.clone()
             .ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
     }
-
     pub(crate) fn get(&self, index: usize) -> Option<&PipelineFrame> {
         self.entries
             .iter()
             .find(|entry| entry.index == index && entry.frame.is_some())
             .and_then(|entry| entry.frame.as_ref())
     }
-
     pub(super) fn push(&mut self, frame: PipelineFrame) -> Result<()> {
         let index = self.reserve()?;
         let entry = &mut self.entries[index];
@@ -462,8 +419,6 @@ impl FrameEntry {
 mod tests {
     use super::*;
     use splot_core::simd::{SimdPolicy, resolve_backend};
-
-    /// A decode's buffers carry the kernels its session's policy selected.
     #[test]
     fn retained_decode_carries_the_session_kernel_selection() {
         for policy in [SimdPolicy::Auto, SimdPolicy::Avx2, SimdPolicy::Avx512] {

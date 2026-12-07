@@ -7,7 +7,7 @@ use crate::headers::{
     build_key_frame_header,
 };
 use splot_core::headers::frame::{
-    CcsoOffsets, CcsoPlaneParams, CdefStrengthSet, CdefStrengthSets, CoreSeqView, WienerNsCoeffs,
+    CcsoOffsets, CcsoPlaneParams, CdefStrengthSet, CdefStrengthSets, WienerNsCoeffs,
     WienerNsFrameFilterBank, WienerNsFrameFilterClass,
 };
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
@@ -116,7 +116,7 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
             ..CcsoPlaneParams::default()
         };
     }
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let core = build_key_frame_header(
         &view,
         QINDEX,
@@ -310,7 +310,7 @@ fn apply_loop_restoration_rejects_mismatched_frame_geometry() {
         },
     })
     .unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let core = build_key_frame_header(
         &view,
         QINDEX,

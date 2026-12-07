@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! `splot explain` end-to-end tests (CLI-VALIDATE-EXPLAIN): golden snapshots of a
-//! describe (text + JSON) plus behavioral assertions for `--list`, unknown ids, and
-//! the missing-argument path.
 
 #![expect(clippy::expect_used)]
 

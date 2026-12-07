@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Shared coding-block value types used by decoder block evidence, the encoder
-//! decision trace, and downstream inspection consumers.
+//! Shared coding-block value types used by decoder block evidence, the encoder decision trace, and downstream inspection consumers.
 
 use splot_recon::{InterpolationFilter, PlaneRect};
 
@@ -53,8 +52,7 @@ impl From<PartitionTreeType> for BlockEvidenceTree {
     }
 }
 
-/// Identifies a node within one captured coded frame.
-/// Keep its report's frame and input source identity to compare it across captures.
+/// Identifies a node within one captured coded frame. Keep its report's frame and input source identity to compare it across captures.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub struct BlockEvidenceId {
@@ -88,8 +86,7 @@ impl BlockEvidenceId {
 pub enum ChromaMode {
     /// A `UVMode` other than `UV_CFL_PRED`; `AngleDeltaUV` follows the luma mode.
     Intra(IntraMode),
-    /// `UV_CFL_PRED` with explicit alphas, each in `-MAX_CFL_ALPHA..=MAX_CFL_ALPHA`
-    /// and not both zero.
+    /// `UV_CFL_PRED` with explicit alphas, each in `-MAX_CFL_ALPHA..=MAX_CFL_ALPHA` and not both zero.
     Cfl {
         /// `CflAlphaU`.
         alpha_u: i8,
@@ -193,12 +190,10 @@ impl TxType {
     }
 }
 
-/// The block adaptive weighted prediction of a single-reference block
-/// (§ 5.20.7.6, § 7.13.3.25).
+/// The block adaptive weighted prediction of a single-reference block (§ 5.20.7.6, § 7.13.3.25).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Bawp {
-    /// `explicit_bawp_scale` of a block that codes `explicit_bawp = 1`;
-    /// `None` codes `explicit_bawp = 0`.
+    /// `explicit_bawp_scale` of a block that codes `explicit_bawp = 1`; `None` codes `explicit_bawp = 0`.
     pub explicit_scale: Option<bool>,
     /// `use_bawp_chroma`, where the block has chroma.
     pub chroma: bool,
@@ -207,8 +202,7 @@ pub struct Bawp {
 /// The inter-intra prediction of a single-reference block (§ 5.20.7.15).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct InterIntra {
-    /// `interintra_mode`, below [`INTERINTRA_MODES`]: `II_DC_PRED`,
-    /// `II_V_PRED`, `II_H_PRED` or `II_SMOOTH_PRED`.
+    /// `interintra_mode`, below [`INTERINTRA_MODES`]: `II_DC_PRED`, `II_V_PRED`, `II_H_PRED` or `II_SMOOTH_PRED`.
     pub mode: u8,
     /// `WedgeIndex` of a block that codes `wedge_interintra = 1`.
     pub wedge: Option<u8>,
@@ -248,12 +242,10 @@ pub struct InterModes {
     pub bawp: Option<Bawp>,
 }
 
-/// The compound type of a compound leaf (§ 5.20.7.16) with its weight
-/// (§ 5.20.7.6).
+/// The compound type of a compound leaf (§ 5.20.7.16) with its weight (§ 5.20.7.6).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CompoundType {
-    /// `COMPOUND_AVERAGE` with `cwp_idx` coding index `cwp`, below
-    /// [`MAX_CWP_NUM`]; `0` is `CWP_EQUAL`.
+    /// `COMPOUND_AVERAGE` with `cwp_idx` coding index `cwp`, below [`MAX_CWP_NUM`]; `0` is `CWP_EQUAL`.
     Average {
         /// The `Cwp_Weighting_Factor` column.
         cwp: u8,
@@ -314,8 +306,7 @@ pub enum WarpModel {
     Local,
     /// `WARP_NEWMV` with `EXTENDWARP`: the neighbour model extended.
     Extend,
-    /// `WARP_NEWMV` with `DELTAWARP`: the `RefWarpIdx` candidate plus the
-    /// coded `warp_delta_param` values of model indices 2 to 5.
+    /// `WARP_NEWMV` with `DELTAWARP`: the `RefWarpIdx` candidate plus the coded `warp_delta_param` values of model indices 2 to 5.
     Delta {
         /// `warp_delta_precision`.
         high_precision: bool,
@@ -352,8 +343,7 @@ pub enum InterPrediction {
     Compound(CompoundModes),
     /// A `WARPMV` or `WARP_NEWMV` block.
     Warp(WarpModes),
-    /// A skip-mode block: `NEAR_NEARMV` over the `skip_mode_frames` pair with
-    /// skip-DRL index `drl`.
+    /// A skip-mode block: `NEAR_NEARMV` over the `skip_mode_frames` pair with skip-DRL index `drl`.
     SkipMode {
         /// The skip-DRL index.
         drl: usize,

@@ -9,7 +9,7 @@ use crate::headers::{
     BridgeFrameParams, ObuLayerScope, build_bridge_frame_header, encode_bridge_frame_obu,
     encode_temporal_delimiter_obu,
 };
-use splot_core::headers::frame::{FrameReferenceStateView, FrameSize, RESTRICTED_ORDER_HINT};
+use splot_core::headers::frame::{FrameSize, RESTRICTED_ORDER_HINT, ReferenceHeaderState};
 use splot_core::types::{EmbeddedLayerId, TemporalLayerId};
 
 use crate::error::Result;
@@ -135,7 +135,7 @@ pub(crate) fn emit_bridges_for_frame(
         height: mut cur_h,
         mut overwrite_dst,
     } = match select_bridge_source(
-        &coder.references.header_view(),
+        coder.references.header_view(),
         (plan.mlayer, plan.tlayer),
         target,
         protected_sef,
@@ -169,7 +169,7 @@ pub(crate) fn emit_bridges_for_frame(
             },
         };
         let header =
-            build_bridge_frame_header(&coder.view, &coder.references.header_view(), &params)
+            build_bridge_frame_header(&coder.sequence, coder.references.header_view(), &params)
                 .map_err(coding("bridge frame header"))?;
         if out.is_empty() && plan.opens_temporal_unit {
             let td =
@@ -214,21 +214,15 @@ pub(crate) fn emit_bridges_for_frame(
 #[cold]
 #[inline(never)]
 fn select_bridge_source(
-    refs: &FrameReferenceStateView<'_>,
+    refs: &ReferenceHeaderState,
     (mlayer, max_tlayer): (EmbeddedLayerId, TemporalLayerId),
     target: FrameSize,
     protected_sef: u32,
 ) -> BridgeAction {
-    let (Some(valid), Some(widths), Some(heights), Some(hints), Some(counters)) = (
-        refs.ref_valid,
-        refs.ref_frame_width,
-        refs.ref_frame_height,
-        refs.ref_order_hint,
-        refs.ref_counter,
-    ) else {
+    if refs.has_unknown_active_slots() {
         return BridgeAction::None;
-    };
-    let count = valid.len();
+    }
+    let count = refs.active_len();
 
     let mut newest_any: Option<(u32, u32, u32, u32)> = None;
     let mut newest_unprotected_larger: Option<(u32, u32, u32, u32)> = None;
@@ -238,33 +232,20 @@ fn select_bridge_source(
 
     for slot in 0..count {
         let slot_u32 = slot as u32;
-        if !valid[slot] {
+        let Some(facts) = refs.valid_facts(slot) else {
             if first_free_slot.is_none() && (protected_sef >> slot) & 1 == 0 {
                 first_free_slot = Some(slot_u32);
             }
             continue;
-        }
-        if hints.get(slot).copied() == Some(RESTRICTED_ORDER_HINT) {
+        };
+        if facts.order_hint == RESTRICTED_ORDER_HINT || facts.mlayer_id != mlayer.get() {
             continue;
         }
-        if refs
-            .ref_mlayer_id
-            .and_then(|layers| layers.get(slot))
-            .is_some_and(|&m| m != mlayer.get())
-        {
-            continue;
-        }
-        let slot_tlayer = refs
-            .ref_tlayer_id
-            .and_then(|layers| layers.get(slot))
-            .copied()
-            .unwrap_or(0);
+        let slot_tlayer = facts.tlayer_id;
         if slot_tlayer > max_tlayer.get() {
             continue;
         }
-        let (Some(&w), Some(&h)) = (widths.get(slot), heights.get(slot)) else {
-            continue;
-        };
+        let (w, h) = (facts.width, facts.height);
         if w == 0 || h == 0 {
             continue;
         }
@@ -275,7 +256,7 @@ fn select_bridge_source(
         {
             has_scale_valid_ref = true;
         }
-        let counter = *counters.get(slot).unwrap_or(&0);
+        let counter = refs.counters[slot];
         if newest_any.is_none_or(|(best, ..)| counter >= best) {
             newest_any = Some((counter, slot_u32, w, h));
         }
@@ -284,15 +265,8 @@ fn select_bridge_source(
         }
         let is_protected = slot_tlayer < max_tlayer.get()
             || (protected_sef >> slot) & 1 != 0
-            || refs
-                .ref_implicit_output_frame
-                .and_then(|flags| flags.get(slot))
-                .copied()
-                .unwrap_or(false)
-            || refs
-                .ref_long_term_id
-                .and_then(|ids| ids.get(slot))
-                .is_some_and(Option::is_some);
+            || facts.implicit_output_frame
+            || facts.long_term_id.is_some();
         if !is_protected {
             if newest_unprotected_larger.is_none_or(|(best, ..)| counter >= best) {
                 newest_unprotected_larger = Some((counter, slot_u32, w, h));

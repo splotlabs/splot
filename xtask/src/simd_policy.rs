@@ -3,14 +3,7 @@
 
 //! Startup-only SIMD policy check.
 //!
-//! Decoder runtime crates must resolve CPU SIMD capabilities once at session or
-//! decoder startup and hand the chosen `SimdBackend` to their kernels by value.
-//! Runtime ISA probing (`Level::new`, `is_x86_feature_detected!`,
-//! `is_aarch64_feature_detected!`) is restricted to `crates/splot-core/src/simd.rs`
-//! in decoder crates. Shared reconstruction kernels cannot select a new `Level`.
-//! Ambient or per-call dispatch in decoder crates
-//! (`Level::baseline`, `baseline_simd!`, `fearless_simd::dispatch!`) is banned
-//! outside tests. The build-floor constant and symbol helper can use the compile-time baseline.
+//! Decoder runtime crates must resolve CPU SIMD capabilities once at session or decoder startup and hand the chosen `SimdBackend` to their kernels by value. Runtime ISA probing (`Level::new`, `is_x86_feature_detected!`, `is_aarch64_feature_detected!`) is restricted to `crates/splot-core/src/simd.rs` in decoder crates. Shared reconstruction kernels cannot select a new `Level`. Ambient or per-call dispatch in decoder crates (`Level::baseline`, `baseline_simd!`, `fearless_simd::dispatch!`) is banned outside tests. The build-floor constant and symbol helper can use the compile-time baseline.
 
 use std::fmt;
 use std::path::Path;
@@ -133,7 +126,6 @@ pub(crate) fn check_simd_policy(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn src(path: &str, line_no: usize, text: &str, in_test: bool) -> SourceLine {
         SourceLine {
             path: path.to_owned(),
@@ -142,7 +134,6 @@ mod tests {
             in_test,
         }
     }
-
     #[test]
     fn allows_clean_decoder_code_allowlisted_files_and_tests() {
         let lines = vec![
@@ -179,7 +170,6 @@ mod tests {
         ];
         assert!(evaluate_simd_policy(&lines).is_empty());
     }
-
     #[test]
     fn allows_the_build_floor_but_rejects_per_call_baseline_in_startup_module() {
         let lines = [
@@ -200,7 +190,6 @@ mod tests {
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0].line_no, 2);
     }
-
     #[test]
     fn flags_imported_dispatch_and_shared_kernel_probes() {
         let lines = [
@@ -241,7 +230,6 @@ mod tests {
         assert_eq!(violations[1].needle, "use fearless_simd::dispatch");
         assert_eq!(violations[2].needle, "Level::new");
     }
-
     #[test]
     fn flags_runtime_probing_and_ambient_dispatch_in_decode_and_capi() {
         let lines = vec![

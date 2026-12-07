@@ -32,7 +32,6 @@ pub(crate) struct CommentCounts {
 pub(crate) fn check_comment_density(root: &Path) -> Result<()> {
     let budget_path = root.join(BUDGET_PATH);
     let budget: Budget = crate::util::load_toml(&budget_path)?;
-
     let files = rust_source_files(root, GATED_SOURCE_PATHSPECS)?;
     let mut counts = CommentCounts::default();
     for path in files {
@@ -41,7 +40,6 @@ pub(crate) fn check_comment_density(root: &Path) -> Result<()> {
             .with_context(|| format!("failed to read {displayed}"))?;
         counts.add_file(&text);
     }
-
     let message = enforce_budget(
         counts.implementation_comment_lines,
         budget.max_implementation_comment_lines,
@@ -109,7 +107,6 @@ impl CommentCounts {
             self.generated_files += 1;
             return;
         }
-
         let file_counts = count_comment_lines(text);
         self.implementation_comment_lines += file_counts.implementation_comment_lines;
         self.doc_comment_lines += file_counts.doc_comment_lines;
@@ -143,23 +140,19 @@ pub(crate) enum CommentKind {
     Doc,
     /// A non-doc implementation comment line (`//`, `/*`).
     Implementation,
-    /// A `//` comment trailing code on the same line. Excluded from the
-    /// comment-density budget; still scanned for banned slop phrases.
+    /// A `//` comment trailing code on the same line. Excluded from the comment-density budget; still scanned for banned slop phrases.
     TrailingImplementation,
 }
 
-/// Visits every comment line in `text`, calling `on_comment` with the comment
-/// kind, the 1-based source line number, and the trimmed line text.
+/// Visits every comment line in `text`, calling `on_comment` with the comment kind, the 1-based source line number, and the trimmed line text.
 ///
-/// String and raw-string contents are skipped, so a comment marker inside a
-/// literal is not mistaken for a comment.
+/// String and raw-string contents are skipped, so a comment marker inside a literal is not mistaken for a comment.
 pub(crate) fn scan_comment_lines<'a>(
     text: &'a str,
     mut on_comment: impl FnMut(CommentKind, usize, &'a str),
 ) {
     let mut string = StringState::None;
     let mut block: Option<BlockState> = None;
-
     for (idx, line) in text.lines().enumerate() {
         let line_no = idx + 1;
         let stripped = line.trim();
@@ -170,10 +163,7 @@ pub(crate) fn scan_comment_lines<'a>(
     }
 }
 
-/// Emits every comment span on one trimmed `line`, carrying string- and
-/// block-comment state across lines. Only comment text reaches `on_comment`;
-/// code and string literals between or after comments are skipped, so a banned
-/// phrase outside a comment cannot reach the slop gate.
+/// Emits every comment span on one trimmed `line`, carrying string- and block-comment state across lines. Only comment text reaches `on_comment`; code and string literals between or after comments are skipped, so a banned phrase outside a comment cannot reach the slop gate.
 fn scan_line<'a>(
     line: &'a str,
     line_no: usize,
@@ -183,7 +173,6 @@ fn scan_line<'a>(
 ) {
     let mut cursor = 0;
     let mut leading = true;
-
     if let Some(open) = *block {
         let (end, depth) = consume_block(line, open.depth);
         on_comment(open.kind, line_no, &line[..end]);
@@ -194,7 +183,6 @@ fn scan_line<'a>(
         cursor = end;
         leading = false;
     }
-
     while let Some((at, is_block)) = first_comment(line, cursor, string) {
         let kind = span_kind(line, at, leading);
         leading = false;
@@ -213,8 +201,7 @@ fn scan_line<'a>(
     }
 }
 
-/// Classifies a comment span by its opening marker, or `TrailingImplementation`
-/// when it is not the line's leading token (preceded by code or an earlier span).
+/// Classifies a comment span by its opening marker, or `TrailingImplementation` when it is not the line's leading token (preceded by code or an earlier span).
 fn span_kind(line: &str, at: usize, leading: bool) -> CommentKind {
     if !(leading && at == 0) {
         return CommentKind::TrailingImplementation;
@@ -233,10 +220,7 @@ fn span_kind(line: &str, at: usize, leading: bool) -> CommentKind {
     }
 }
 
-/// Scans a block-comment body for nested `/*` / `*/`, returning the byte length
-/// consumed within `tail` (up to and including the closing `*/`, or all of
-/// `tail` when the block stays open) and the nesting depth afterwards (`0` once
-/// the outermost block closes). `depth` is the depth on entry (at least `1`).
+/// Scans a block-comment body for nested `/*` / `*/`, returning the byte length consumed within `tail` (up to and including the closing `*/`, or all of `tail` when the block stays open) and the nesting depth afterwards (`0` once the outermost block closes). `depth` is the depth on entry (at least `1`).
 fn consume_block(tail: &str, mut depth: usize) -> (usize, usize) {
     let bytes = tail.as_bytes();
     let mut i = 0;
@@ -322,7 +306,6 @@ fn raw_string_start(line: &str, start: usize) -> Option<(usize, usize)> {
             return None;
         }
     }
-
     let mut idx = start;
     match bytes.get(idx).copied()? {
         b'r' => idx += 1,
@@ -335,7 +318,6 @@ fn raw_string_start(line: &str, start: usize) -> Option<(usize, usize)> {
         }
         _ => return None,
     }
-
     let mut hashes = 0usize;
     while bytes.get(idx).is_some_and(|byte| *byte == b'#') {
         hashes += 1;
@@ -358,7 +340,6 @@ fn char_literal_end(line: &str, start: usize) -> Option<usize> {
     if first == '\'' {
         return None;
     }
-
     let content_end = if first == '\\' {
         let (escape_idx, escaped) = chars.next()?;
         match escaped {
@@ -387,7 +368,6 @@ fn char_literal_end(line: &str, start: usize) -> Option<usize> {
     } else {
         start + 1 + first.len_utf8()
     };
-
     line.get(content_end..)?
         .starts_with('\'')
         .then_some(content_end)
@@ -410,13 +390,11 @@ enum StringState {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn enforce_ok(actual: usize, ceiling: usize) -> String {
         let result = enforce_budget(actual, ceiling);
         assert!(result.is_ok(), "expected budget check to pass: {result:?}");
         result.unwrap_or_default()
     }
-
     #[test]
     fn counts_implementation_comments_separately() {
         let counts = count_comment_lines(concat!(
@@ -432,22 +410,18 @@ mod tests {
             "\";\n",
             "fn main() {} // inline implementation comments are not part of the line budget\n",
         ));
-
         assert_eq!(counts.spdx_lines, 1);
         assert_eq!(counts.doc_comment_lines, 2);
         assert_eq!(counts.implementation_comment_lines, 4);
     }
-
     #[test]
     fn double_quote_char_literal_does_not_hide_following_comments() {
         let counts = count_comment_lines(concat!(
             "fn main() { let quote = '\"'; }\n",
             "// counted after the char literal\n",
         ));
-
         assert_eq!(counts.implementation_comment_lines, 1);
     }
-
     #[test]
     fn raw_string_quotes_do_not_hide_following_comments() {
         let counts = count_comment_lines(concat!(
@@ -457,10 +431,8 @@ mod tests {
             "\"##;\n",
             "// counted after raw strings\n",
         ));
-
         assert_eq!(counts.implementation_comment_lines, 1);
     }
-
     #[test]
     fn nested_block_comment_tracks_depth_until_outer_close() {
         let counts = count_comment_lines(concat!(
@@ -469,10 +441,8 @@ mod tests {
             "*/\n",
             "fn f() {}\n",
         ));
-
         assert_eq!(counts.implementation_comment_lines, 3);
     }
-
     #[test]
     fn trailing_block_comment_is_not_counted() {
         let counts = count_comment_lines(concat!(
@@ -480,16 +450,13 @@ mod tests {
             "let y = 0; /* trailing\n",
             "spanning two lines */\n",
         ));
-
         assert_eq!(counts.implementation_comment_lines, 0);
     }
-
     #[test]
     fn inline_block_close_then_trailing_comment_not_counted() {
         let counts = count_comment_lines("let _ = /* a */ x; // b\n");
         assert_eq!(counts.implementation_comment_lines, 0);
     }
-
     #[test]
     fn generated_sources_are_excluded() {
         let mut counts = CommentCounts::default();
@@ -499,13 +466,11 @@ mod tests {
             "// @generated by `cargo xtask gen-tables` - DO NOT EDIT.\n",
             "// generated implementation marker\n",
         ));
-
         assert_eq!(counts.files, 1);
         assert_eq!(counts.generated_files, 1);
         assert_eq!(counts.implementation_comment_lines, 0);
         assert_eq!(counts.spdx_lines, 0);
     }
-
     #[test]
     fn over_budget_is_rejected() {
         let result = enforce_budget(11, 10);
@@ -514,13 +479,11 @@ mod tests {
         assert!(msg.contains("exceed the budget of 10"), "{msg}");
         assert!(msg.contains("+1 over"), "{msg}");
     }
-
     #[test]
     fn at_budget_passes() {
         let msg = enforce_ok(10, 10);
         assert!(msg.contains("at budget"), "{msg}");
     }
-
     #[test]
     fn under_budget_passes_and_nudges_ratchet() {
         let msg = enforce_ok(7, 10);

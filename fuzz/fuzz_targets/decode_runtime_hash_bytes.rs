@@ -26,7 +26,6 @@ fuzz_target!(|data: &[u8]| {
         Some((flags, payload)) => (*flags, payload),
         None => (0, &[][..]),
     };
-
     let Some(context) = CONTEXT
         .get_or_init(|| {
             DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).ok()
@@ -35,7 +34,6 @@ fuzz_target!(|data: &[u8]| {
     else {
         return;
     };
-
     let fixture_bytes;
     let bitstream = if flags & FIXTURE_MODE_FLAG == 0 {
         let len = payload.len().min(MAX_RAW_INPUT_BYTES);
@@ -44,7 +42,6 @@ fuzz_target!(|data: &[u8]| {
         fixture_bytes = decode_runtime::mutated_minimal_fixture(payload);
         fixture_bytes.as_slice()
     };
-
     let options = DecodeOptions::new(decode_runtime::limits(flags, bitstream.len()));
     if let Ok(report) = context.decode_hash_report_bytes(bitstream, options) {
         if bitstream == decode_runtime::MINIMAL_FIXTURE {
@@ -61,7 +58,6 @@ fn assert_minimal_hash_report_shape(report: &splot_decode::DecodeHashReport) {
         vec![DecodeOutputVariant::RawIntermediateOutput]
     );
     assert_eq!(report.frames.len(), 1);
-
     let frame = &report.frames[0];
     assert_eq!(frame.output_index, 0);
     assert_eq!(frame.visible_luma_left, 0);
@@ -75,7 +71,6 @@ fn assert_minimal_hash_report_shape(report: &splot_decode::DecodeHashReport) {
     assert_eq!(frame.bit_depth, 8);
     assert_eq!(frame.pixel_format, PixelFormat::Yuv420);
     assert_eq!(frame.hashes.len(), 1);
-
     let hash = &frame.hashes[0];
     assert_eq!(hash.variant, DecodeOutputVariant::RawIntermediateOutput);
     assert_eq!(hash.algorithm_id, DECODE_HASH_REPORT_HASH_ALGORITHM_ID);

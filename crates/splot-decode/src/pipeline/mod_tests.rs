@@ -87,7 +87,6 @@ fn every_output_adapter_rejects_invalid_frame_effects_in_the_shared_pipeline()
     let payload_offset = payload_offset.ok_or("fixture lacks content interpretation")?;
     bytes[payload_offset] |= 0b01;
     let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize)))?;
-
     let results = [
         (
             "hash",
@@ -104,7 +103,6 @@ fn every_output_adapter_rejects_invalid_frame_effects_in_the_shared_pipeline()
             context.decode_y4m_bytes(&bytes, DecodeOptions::default(), Vec::new()),
         ),
     ];
-
     for (adapter, result) in results {
         let Err(DecodeError::UnsupportedFeature { unsupported }) = result else {
             return Err(format!("{adapter} output bypassed the shared effect validation").into());
@@ -126,11 +124,9 @@ fn in_band_long_term_prelude_accepts_hidden_clk_then_olk_in_sequential_slots() {
             long_term_frame(ObuType::OpenLoopKey, 7, true, 6),
         ],
     };
-
     let result = prelude.validate_required_with(&[3, 7], ByteOffset::new(20), |id, index| {
         (id, index) == (3, 4) || (id, index) == (7, 6)
     });
-
     assert!(result.is_ok());
 }
 
@@ -145,7 +141,6 @@ fn in_band_long_term_prelude_rejects_missing_or_visible_reference() {
         unsupported_reason(missing),
         Some("random_access_long_term_reference_missing")
     );
-
     let visible = InBandLongTermPrelude {
         frames: vec![long_term_frame(ObuType::ClosedLoopKey, 3, false, 4)],
     }
@@ -166,7 +161,6 @@ fn in_band_long_term_prelude_rejects_overwritten_slot_and_clk_after_olk() {
         unsupported_reason(overwritten),
         Some("random_access_long_term_reference_slot_unavailable")
     );
-
     let wrong_order = InBandLongTermPrelude {
         frames: vec![
             long_term_frame(ObuType::OpenLoopKey, 7, true, 6),
@@ -185,9 +179,7 @@ fn in_band_long_term_prelude_does_not_cross_temporal_unit_boundary() {
     let mut prelude = InBandLongTermPrelude {
         frames: vec![long_term_frame(ObuType::ClosedLoopKey, 3, true, 4)],
     };
-
     prelude.begin_frame(true);
-
     let result = prelude.validate_required_with(&[3], ByteOffset::new(20), |_, _| true);
     assert_eq!(
         unsupported_reason(result),
@@ -205,7 +197,6 @@ fn continuation_prefix_locates_structure_with_and_without_header_copy()
         continuation_structure_start_bits(no_copy_envelope, &recorded),
         Ok(2)
     ));
-
     let matching_copy = [0x02, OBU_CLOSED_LOOP_KEY, 0x68];
     let matching_copy_envelope = annexb_obus(&matching_copy)[0];
     assert!(matches!(
@@ -222,7 +213,6 @@ fn continuation_prefix_rejects_mismatch_and_eof_in_header_copy()
     let mismatch = [0x02, OBU_CLOSED_LOOP_KEY, 0x40];
     let mismatch_envelope = annexb_obus(&mismatch)[0];
     assert!(continuation_structure_start_bits(mismatch_envelope, &one_bit_header).is_err());
-
     let byte_header = recorded_header(0x80, 8)?;
     let truncated = [0x02, OBU_CLOSED_LOOP_KEY, 0x60];
     let truncated_envelope = annexb_obus(&truncated)[0];
@@ -257,7 +247,6 @@ fn absent_user_qm_data_uses_built_in_matrix() -> std::result::Result<(), Box<dyn
 {
     let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize)))?;
     let report = context.decode_hash_report_bytes(DEFAULT_QM_FIXTURE, DecodeOptions::default())?;
-
     assert_eq!(report.frames.len(), 1);
     assert_eq!(report.frames[0].hashes[0].digest_hex, DEFAULT_QM_AVM_DIGEST);
     Ok(())
@@ -268,7 +257,6 @@ fn empty_ivf_decodes_to_empty_frame_set() -> std::result::Result<(), Box<dyn std
     let bytes = empty_avmenc_ivf();
     let options = DecodeOptions::default();
     let plan = DecodeContext::plan_bytes(&bytes, options)?;
-
     assert_eq!(plan.obu_count(), 0);
     assert_eq!(plan.frame_candidate_count(), 0);
     let frames = decode_frames_from_plan(&bytes, &options)?;
@@ -289,14 +277,12 @@ fn prepared_byte_stream_discards_reserved_obus_from_annex_b_and_ivf()
         obu(OBU_CLOSED_LOOP_KEY).as_slice(),
     ]
     .concat();
-
     let options = DecodeOptions::default();
     assert_eq!(plan_byte_stream(&payload, &options)?.obu_count(), 5);
     let mut obus = Vec::new();
     runtime_obus(SourceBytes::from(payload.as_slice()), &mut obus)?;
     assert_eq!(obus.len(), 3);
     assert!(obus.iter().all(|obu| !obu.header.obu_type.is_reserved()));
-
     let mut ivf_bytes = Vec::new();
     let header = IvfHeader::new(*b"AV02", 16, 16, 24, 1, 1);
     write_ivf_header(&mut ivf_bytes, &header)?;
@@ -328,9 +314,7 @@ fn leading_frame_unit_allows_ops_before_sequence()
     ]
     .concat();
     let obus = annexb_obus(&bytes);
-
     let ([td, sequence, key], frame_unit_len) = require_leading_frame_unit(&obus)?;
-
     assert_eq!(td.header.obu_type, ObuType::TemporalDelimiter);
     assert_eq!(sequence.header.obu_type, ObuType::SequenceHeader);
     assert_eq!(key.header.obu_type, ObuType::ClosedLoopKey);
@@ -356,7 +340,6 @@ fn inter_frame_unit_order_accepts_regular_tip_with_optional_film_grain() {
         obu(OBU_REGULAR_TIP).as_slice(),
     ]
     .concat();
-
     assert!(require_inter_obu_order(&annexb_obus(&without_film_grain)).is_ok());
     assert!(require_inter_obu_order(&annexb_obus(&with_film_grain)).is_ok());
 }
@@ -375,9 +358,7 @@ fn leading_frame_unit_allows_film_grain_before_key_and_inter()
     ]
     .concat();
     let obus = annexb_obus(&bytes);
-
     let ([td, sequence, key], frame_unit_len) = require_leading_frame_unit(&obus)?;
-
     assert_eq!(td.header.obu_type, ObuType::TemporalDelimiter);
     assert_eq!(sequence.header.obu_type, ObuType::SequenceHeader);
     let leading_prefix = leading_prefix_obus(&obus)?;
@@ -409,7 +390,6 @@ fn leading_annexb_regular_after_key_stops_at_next_temporal_delimiter()
     .concat();
     let obus = annexb_obus(&bytes);
     let (_, frame_unit_len) = require_leading_frame_unit(&obus)?;
-
     assert_eq!(frame_unit_len, 3);
     assert_eq!(leading_record_inter_frame_unit_start(0, 4, &obus), Some(3));
     assert_eq!(leading_record_inter_frame_unit_start(0, 6, &obus), None);

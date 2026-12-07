@@ -3,75 +3,31 @@
 
 //! `splot-capi` provides the C API of the Splot streaming AV2 decoder.
 //!
-//! Before Splot 1.0, C declarations and struct layouts may change in a minor
-//! release. The generated header is `include/splot.h`.
+//! Before Splot 1.0, C declarations and struct layouts may change in a minor release. The generated header is `include/splot.h`.
 //!
-//! Streaming model: open a decoder, send one complete temporal unit per
-//! `splot_send_data` call, take display-order pictures with `splot_get_picture`
-//! or settle submitted work with `splot_wait_picture`, end input with
-//! `splot_drain`, discard/reset for seeking or error recovery with
-//! `splot_flush`, and shut down with `splot_close`. A picture's plane pointers
-//! borrow the decoder's immutable sample storage without copying pixels.
+//! Streaming model: open a decoder, send one complete temporal unit per `splot_send_data` call, take display-order pictures with `splot_get_picture` or settle submitted work with `splot_wait_picture`, end input with `splot_drain`, discard/reset for seeking or error recovery with `splot_flush`, and shut down with `splot_close`. A picture's plane pointers borrow the decoder's immutable sample storage without copying pixels.
 //!
 //! Progress and blocking:
-//! - `splot_send_data` copies one whole temporal unit (`SPLOT_OK` accepts all
-//!   of it; `SPLOT_EAGAIN` accepts none when the input queue is full). A
-//!   zero-length input (`size == 0`) is a no-op, not end of stream, and still
-//!   checks session state and backpressure.
-//! - `splot_get_picture` is not an unconditional nonblocking poll: it returns
-//!   `SPLOT_EAGAIN` while no picture is ready and the decoder can still accept
-//!   more input (even while workers are still decoding submitted units), and
-//!   may block when the input queue is full or after `splot_drain` until a
-//!   picture is ready, draining finishes (`SPLOT_EOF`), or an error occurs.
-//! - `splot_wait_picture` returns an already-queued picture immediately, or
-//!   waits until submitted units yield a picture (`SPLOT_OK`), settle with no
-//!   further picture ready yet (`SPLOT_EAGAIN`, not end of stream), finish
-//!   draining (`SPLOT_EOF`), or report an error.
-//! - An asynchronous decode failure is reported once as `SPLOT_EDECODE`; after
-//!   that, `splot_send_data` returns `SPLOT_ESTATE`, and `splot_get_picture` /
-//!   `splot_wait_picture` return any pictures already queued before the failure
-//!   and then `SPLOT_ESTATE` until `splot_flush` or `splot_close`. `splot_flush`
-//!   waits for in-flight frame tasks, discards queued input/output, restores
-//!   initial external atlases, clears any retained decoder diagnostic, and
-//!   resumes at a random-access point.
-//! - Diagnostics: `splot_strerror` maps any integer status to a static
-//!   NUL-terminated string, and `splot_decoder_error` returns the decoder-owned
-//!   diagnostic string for the last reported runtime `SPLOT_EDECODE` (retained
-//!   across `SPLOT_ESTATE` until `splot_flush`). Failed `splot_open` /
-//!   `splot_open_with_atlases` (no decoder handle) and context-free
-//!   `splot_apply_grain` provide status text via `splot_strerror` only.
+//! - `splot_send_data` copies one whole temporal unit (`SPLOT_OK` accepts all of it; `SPLOT_EAGAIN` accepts none when the input queue is full). A zero-length input (`size == 0`) is a no-op, not end of stream, and still checks session state and backpressure.
+//! - `splot_get_picture` is not an unconditional nonblocking poll: it returns `SPLOT_EAGAIN` while no picture is ready and the decoder can still accept more input (even while workers are still decoding submitted units), and may block when the input queue is full or after `splot_drain` until a picture is ready, draining finishes (`SPLOT_EOF`), or an error occurs.
+//! - `splot_wait_picture` returns an already-queued picture immediately, or waits until submitted units yield a picture (`SPLOT_OK`), settle with no further picture ready yet (`SPLOT_EAGAIN`, not end of stream), finish draining (`SPLOT_EOF`), or report an error.
+//! - An asynchronous decode failure is reported once as `SPLOT_EDECODE`; after that, `splot_send_data` returns `SPLOT_ESTATE`, and `splot_get_picture` / `splot_wait_picture` return any pictures already queued before the failure and then `SPLOT_ESTATE` until `splot_flush` or `splot_close`. `splot_flush` waits for in-flight frame tasks, discards queued input/output, restores initial external atlases, clears any retained decoder diagnostic, and resumes at a random-access point.
+//! - Diagnostics: `splot_strerror` maps any integer status to a static NUL-terminated string, and `splot_decoder_error` returns the decoder-owned diagnostic string for the last reported runtime `SPLOT_EDECODE` (retained across `SPLOT_ESTATE` until `splot_flush`). Failed `splot_open` / `splot_open_with_atlases` (no decoder handle) and context-free `splot_apply_grain` provide status text via `splot_strerror` only.
 //!
 //! Output ownership rules:
-//! - Owning outputs (`splot_open`, `splot_open_with_atlases`,
-//!   `splot_get_picture`, `splot_wait_picture`, `splot_apply_grain`,
-//!   `splot_picture_ref`) require an initialized, empty destination (`*out == NULL`
-//!   for decoder handles; `out->internal == NULL` for pictures). Occupied
-//!   destinations are rejected with `SPLOT_EINVAL` and left unchanged. Struct
-//!   assignment or `memcpy` does not retain a picture; call `splot_picture_ref`
-//!   for an independent owner and release every owned reference with
-//!   `splot_picture_unref` exactly once.
-//! - Plain value/view outputs (`splot_default_settings`,
-//!   `splot_picture_plane_storage`, `splot_picture_atlas_info`,
-//!   `splot_picture_atlas_segment`) do not transfer ownership and require no
-//!   release.
+//! - Owning outputs (`splot_open`, `splot_open_with_atlases`, `splot_get_picture`, `splot_wait_picture`, `splot_apply_grain`, `splot_picture_ref`) require an initialized, empty destination (`*out == NULL` for decoder handles; `out->internal == NULL` for pictures). Occupied destinations are rejected with `SPLOT_EINVAL` and left unchanged. Struct assignment or `memcpy` does not retain a picture; call `splot_picture_ref` for an independent owner and release every owned reference with `splot_picture_unref` exactly once.
+//! - Plain value/view outputs (`splot_default_settings`, `splot_picture_plane_storage`, `splot_picture_atlas_info`, `splot_picture_atlas_segment`) do not transfer ownership and require no release.
 //!
 //! Threading and lifetimes:
 //! - Serialize all calls on a single `SplotDecoder` handle.
-//! - Returned pictures and references from `splot_picture_ref` are immutable,
-//!   remain valid after `splot_flush` and `splot_close`, and may be handed off
-//!   and released on any thread.
-//! - `splot_picture_ref` and `splot_apply_grain` need no decoder and may run
-//!   on any thread as long as the source picture stays alive and is not
-//!   concurrently released during the call.
+//! - Returned pictures and references from `splot_picture_ref` are immutable, remain valid after `splot_flush` and `splot_close`, and may be handed off and released on any thread.
+//! - `splot_picture_ref` and `splot_apply_grain` need no decoder and may run on any thread as long as the source picture stays alive and is not concurrently released during the call.
 //!
-//! Every `unsafe` block here relies only on the `# Safety` contract of the
-//! function it is in: the caller passes null or valid pointers, and each
-//! owned handle goes back to Rust once per acquired reference.
+//! Every `unsafe` block here relies only on the `# Safety` contract of the function it is in: the caller passes null or valid pointers, and each owned handle goes back to Rust once per acquired reference.
 //!
 //! Feature tracking: `CAPI-DECODER-ABI`.
 //!
-//! Licensed under PolyForm Noncommercial 1.0.0; commercial use requires a
-//! separate written license from Bartosz Tomczyk.
+//! Licensed under PolyForm Noncommercial 1.0.0; commercial use requires a separate written license from Bartosz Tomczyk.
 
 #![allow(
     unsafe_code,
@@ -96,52 +52,20 @@ use splot_decode::{
 
 /// The call succeeded.
 pub const SPLOT_OK: c_int = 0;
-/// `splot_send_data`: the input queue is full and none of the unit was
-/// accepted; take pictures with `splot_get_picture` (which blocks while the
-/// input queue is full) or `splot_wait_picture`, then send the same unit again.
-/// `splot_get_picture`: no display-order picture is ready yet and the decoder
-/// is not draining and can accept more input (submitted work may still be
-/// decoding on workers); send the next unit, call `splot_wait_picture` to
-/// settle submitted work, or call `splot_drain` at end of stream.
-/// `splot_wait_picture`: all units submitted so far have finished decoding and
-/// yield no further picture yet (not end of stream).
+/// `splot_send_data`: the input queue is full and none of the unit was accepted; take pictures with `splot_get_picture` (which blocks while the input queue is full) or `splot_wait_picture`, then send the same unit again. `splot_get_picture`: no display-order picture is ready yet and the decoder is not draining and can accept more input (submitted work may still be decoding on workers); send the next unit, call `splot_wait_picture` to settle submitted work, or call `splot_drain` at end of stream. `splot_wait_picture`: all units submitted so far have finished decoding and yield no further picture yet (not end of stream).
 pub const SPLOT_EAGAIN: c_int = -1;
-/// `splot_get_picture` or `splot_wait_picture`: the decoder is drained and
-/// every picture has been returned; no further picture follows until
-/// `splot_flush`.
+/// `splot_get_picture` or `splot_wait_picture`: the decoder is drained and every picture has been returned; no further picture follows until `splot_flush`.
 pub const SPLOT_EOF: c_int = -2;
-/// An argument was null, unaligned, out of range, overlapping, or passed an
-/// occupied owning output slot. Decoder session state is unchanged.
+/// An argument was null, unaligned, out of range, overlapping, or passed an occupied owning output slot. Decoder session state is unchanged.
 pub const SPLOT_EINVAL: c_int = -3;
-/// The bitstream failed to decode, a resource limit was exceeded, external
-/// atlas metadata was invalid, or worker initialization failed.
-/// On an open decoder, an asynchronous decode or session failure is reported
-/// once by `splot_send_data`, `splot_get_picture`, or `splot_wait_picture`.
-/// After that, `splot_send_data` returns `SPLOT_ESTATE`, while
-/// `splot_get_picture` and `splot_wait_picture` yield any pictures already
-/// queued before the failure and then return `SPLOT_ESTATE`, until
-/// `splot_flush` or `splot_close`. Call `splot_decoder_error` on an open
-/// decoder to retrieve a human-readable diagnostic cause for the failure. A
-/// synchronous input-byte-limit rejection on `splot_send_data` rejects that
-/// unit without enqueuing it (`splot_flush` resets the input byte counter) and
-/// also updates `splot_decoder_error`. On `splot_open` /
-/// `splot_open_with_atlases` (no decoder handle) and context-free
-/// `splot_apply_grain`, only `splot_strerror` status text is available.
+/// The bitstream failed to decode, a resource limit was exceeded, external atlas metadata was invalid, or worker initialization failed. On an open decoder, an asynchronous decode or session failure is reported once by `splot_send_data`, `splot_get_picture`, or `splot_wait_picture`. After that, `splot_send_data` returns `SPLOT_ESTATE`, while `splot_get_picture` and `splot_wait_picture` yield any pictures already queued before the failure and then return `SPLOT_ESTATE`, until `splot_flush` or `splot_close`. Call `splot_decoder_error` on an open decoder to retrieve a human-readable diagnostic cause for the failure. A synchronous input-byte-limit rejection on `splot_send_data` rejects that unit without enqueuing it (`splot_flush` resets the input byte counter) and also updates `splot_decoder_error`. On `splot_open` / `splot_open_with_atlases` (no decoder handle) and context-free `splot_apply_grain`, only `splot_strerror` status text is available.
 pub const SPLOT_EDECODE: c_int = -4;
-/// The decoder refuses input or further output until `splot_flush`:
-/// `splot_send_data` was called after `splot_drain`, or `splot_send_data` /
-/// `splot_get_picture` / `splot_wait_picture` was called after an earlier
-/// `SPLOT_EDECODE` was already reported (and any previously queued output
-/// pictures have been taken).
+/// The decoder refuses input or further output until `splot_flush`: `splot_send_data` was called after `splot_drain`, or `splot_send_data` / `splot_get_picture` / `splot_wait_picture` was called after an earlier `SPLOT_EDECODE` was already reported (and any previously queued output pictures have been taken).
 pub const SPLOT_ESTATE: c_int = -5;
 
-/// An open streaming AV2 decoder. Before Splot 1.0, C declarations and struct
-/// layouts may change in a minor release.
+/// An open streaming AV2 decoder. Before Splot 1.0, C declarations and struct layouts may change in a minor release.
 ///
-/// Serialize all calls on a single `SplotDecoder` handle (one thread at a time).
-/// Pictures already returned from the decoder stay valid after `splot_flush`
-/// and `splot_close` and may be inspected, referenced with `splot_picture_ref`,
-/// and released with `splot_picture_unref` on any thread.
+/// Serialize all calls on a single `SplotDecoder` handle (one thread at a time). Pictures already returned from the decoder stay valid after `splot_flush` and `splot_close` and may be inspected, referenced with `splot_picture_ref`, and released with `splot_picture_unref` on any thread.
 ///
 /// Canonical C decode, backpressure, drain, and seek pattern:
 /// ```c
@@ -241,19 +165,9 @@ pub enum SplotOperatingPointScope {
 
 /// Operating-point selection (`OBU_OPERATING_POINT_SET`, AV2 § 6.10).
 ///
-/// Zero-initialization (`{0}` in C, `{}` in C++), `splot_default_settings`,
-/// and `splot_op_none` all produce the canonical `None` value (every byte `0`).
-/// `splot_op_global` zeroes `xlayer_id`, and `splot_op_local` sets all fields,
-/// so reassigning `settings.operating_point` across local, global, and none leaves
-/// canonical bytes without manual clearing.
+/// Zero-initialization (`{0}` in C, `{}` in C++), `splot_default_settings`, and `splot_op_none` all produce the canonical `None` value (every byte `0`). `splot_op_global` zeroes `xlayer_id`, and `splot_op_local` sets all fields, so reassigning `settings.operating_point` across local, global, and none leaves canonical bytes without manual clearing.
 ///
-/// Constructor validation is deferred: out-of-range arguments to `splot_op_global`
-/// or `splot_op_local` never wrap or become `None`; they return a canonical invalid
-/// selector (`scope = 0xff`) that `splot_open` and `splot_open_with_atlases`
-/// reject with `SPLOT_EINVAL`. Direct field edits are validated by the same rules.
-/// Range-valid construction does not establish that a set or index exists in the
-/// stream. Local selection filters embedded and temporal layers only within
-/// `xlayer_id`; other extended layers remain selected.
+/// Constructor validation is deferred: out-of-range arguments to `splot_op_global` or `splot_op_local` never wrap or become `None`; they return a canonical invalid selector (`scope = 0xff`) that `splot_open` and `splot_open_with_atlases` reject with `SPLOT_EINVAL`. Direct field edits are validated by the same rules. Range-valid construction does not establish that a set or index exists in the stream. Local selection filters embedded and temporal layers only within `xlayer_id`; other extended layers remain selected.
 ///
 /// C usage:
 /// ```c
@@ -285,37 +199,25 @@ pub struct SplotOperatingPoint {
     pub index: u8,
 }
 
-/// Settings for `splot_open` and `splot_open_with_atlases`. Fill them with
-/// `splot_default_settings` first.
+/// Settings for `splot_open` and `splot_open_with_atlases`. Fill them with `splot_default_settings` first.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct SplotSettings {
     /// Worker threads; 0 picks one per logical core.
     pub n_threads: u32,
-    /// Maximum number of frames admitted in flight for parallel decoding.
-    /// `0` picks an automatic count from `n_threads`; `1` selects minimum
-    /// frame pipelining. Effective concurrency may be capped by worker count.
-    /// This is a frame count, not a time interval in milliseconds, not a
-    /// promise of a one-entry input queue, and does not disable AV2 display
-    /// reordering.
+    /// Maximum number of frames admitted in flight for parallel decoding. `0` picks an automatic count from `n_threads`; `1` selects minimum frame pipelining. Effective concurrency may be capped by worker count. This is a frame count, not a time interval in milliseconds, not a promise of a one-entry input queue, and does not disable AV2 display reordering.
     pub max_frames_in_flight: u32,
-    /// 1 leaves film grain out of the pictures; `splot_apply_grain` adds it
-    /// to a picture later. 0 applies it.
+    /// 1 leaves film grain out of the pictures; `splot_apply_grain` adds it to a picture later. 0 applies it.
     pub skip_film_grain: u8,
-    /// Bitmask (`1..=15`) of temporal layers (`1 << temporal_layer_id`) to emit;
-    /// transitive dependencies still decode. `0` emits all layers (default).
+    /// Bitmask (`1..=15`) of temporal layers (`1 << temporal_layer_id`) to emit; transitive dependencies still decode. `0` emits all layers (default).
     pub temporal_output_mask: u8,
-    /// Bitmask (`1..=255`) of embedded layers (`1 << embedded_layer_id`) to emit;
-    /// transitive dependencies still decode. `0` emits all layers (default).
+    /// Bitmask (`1..=255`) of embedded layers (`1 << embedded_layer_id`) to emit; transitive dependencies still decode. `0` emits all layers (default).
     pub embedded_output_mask: u8,
     /// Reserved; keep zero.
     pub reserved0: u8,
-    /// Bitmask (`1..=0x7fffffff`) of extended layers (`1 << extended_layer_id`) to emit.
-    /// `0` emits all extended layers (default). Bit 31 (`0x80000000`) is invalid.
+    /// Bitmask (`1..=0x7fffffff`) of extended layers (`1 << extended_layer_id`) to emit. `0` emits all extended layers (default). Bit 31 (`0x80000000`) is invalid.
     pub extended_output_mask: u32,
-    /// Operating-point selection (`OBU_OPERATING_POINT_SET`, AV2 § 6.10).
-    /// Defaults to `splot_op_none`. Cannot select global or local OPS when any
-    /// output mask is non-zero.
+    /// Operating-point selection (`OBU_OPERATING_POINT_SET`, AV2 § 6.10). Defaults to `splot_op_none`. Cannot select global or local OPS when any output mask is non-zero.
     pub operating_point: SplotOperatingPoint,
     /// Reserved; keep zero.
     pub reserved: [u8; 20],
@@ -372,8 +274,7 @@ pub enum SplotFilmGrainState {
     /// The stream signals no film grain for this picture (or an empty picture).
     #[default]
     None = 0,
-    /// Film grain is signaled and has not been applied to these samples yet;
-    /// call `splot_apply_grain` to synthesize it.
+    /// Film grain is signaled and has not been applied to these samples yet; call `splot_apply_grain` to synthesize it.
     Pending = 1,
     /// Film grain is signaled and is already applied to these samples.
     Applied = 2,
@@ -436,13 +337,7 @@ impl From<PictureProvenance> for SplotPictureProvenance {
 
 /// Visible view of one decoded sample plane.
 ///
-/// `data` points to the first visible sample (`uint8_t` for 8-bit pictures,
-/// native `uint16_t` in the low 10 bits for 10-bit pictures) and guarantees
-/// only the alignment of its sample type (`1` byte for 8-bit, `2` bytes for
-/// 10-bit), not 64-byte alignment when cropped. Do not overread outside the
-/// visible rectangle `(width, height)` through this view. Call
-/// `splot_picture_plane_storage` when 64-byte-aligned plane origins and
-/// stored geometry are required.
+/// `data` points to the first visible sample (`uint8_t` for 8-bit pictures, native `uint16_t` in the low 10 bits for 10-bit pictures) and guarantees only the alignment of its sample type (`1` byte for 8-bit, `2` bytes for 10-bit), not 64-byte alignment when cropped. Do not overread outside the visible rectangle `(width, height)` through this view. Call `splot_picture_plane_storage` when 64-byte-aligned plane origins and stored geometry are required.
 ///
 /// Absent planes (U and V for `SPLOT_PIXEL_LAYOUT_I400`) have all fields zero.
 #[repr(C)]
@@ -460,15 +355,9 @@ pub struct SplotPlane {
 
 /// Aligned backing storage and per-plane visible rectangle of one plane.
 ///
-/// Returned by `splot_picture_plane_storage`. Borrows the same immutable
-/// sample allocation as `SplotPicture.planes` until `splot_picture_unref`.
+/// Returned by `splot_picture_plane_storage`. Borrows the same immutable sample allocation as `SplotPicture.planes` until `splot_picture_unref`.
 ///
-/// When `data` is non-null, `data` is 64-byte aligned, `stride` is a positive
-/// multiple of 64 bytes, and the readable backing span is
-/// `stride * storage_height` bytes. `storage_width` excludes stride-only row
-/// padding. Samples and padding outside `(visible_x, visible_y, visible_width,
-/// visible_height)` are not display pixels and make no guarantee of coded
-/// extent, edge replication, or padding values.
+/// When `data` is non-null, `data` is 64-byte aligned, `stride` is a positive multiple of 64 bytes, and the readable backing span is `stride * storage_height` bytes. `storage_width` excludes stride-only row padding. Samples and padding outside `(visible_x, visible_y, visible_width, visible_height)` are not display pixels and make no guarantee of coded extent, edge replication, or padding values.
 ///
 /// Absent planes (U and V for `SPLOT_PIXEL_LAYOUT_I400`) have all fields zero.
 #[repr(C)]
@@ -494,23 +383,11 @@ pub struct SplotPlaneStorage {
 
 /// A decoded picture.
 ///
-/// Returned into an empty owning slot by `splot_get_picture`,
-/// `splot_wait_picture`, `splot_picture_ref`, or `splot_apply_grain`, and
-/// valid until released with `splot_picture_unref`. Samples and metadata are
-/// immutable, survive `splot_flush` and `splot_close`, and may be handed
-/// off and released on any thread. Struct assignment or `memcpy` does not
-/// retain ownership; call `splot_picture_ref` for an independent owner and
-/// release each owned reference exactly once.
+/// Returned into an empty owning slot by `splot_get_picture`, `splot_wait_picture`, `splot_picture_ref`, or `splot_apply_grain`, and valid until released with `splot_picture_unref`. Samples and metadata are immutable, survive `splot_flush` and `splot_close`, and may be handed off and released on any thread. Struct assignment or `memcpy` does not retain ownership; call `splot_picture_ref` for an independent owner and release each owned reference exactly once.
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct SplotPicture {
-    /// Visible views of the Y, U, and V planes (`planes[0..3]`).
-    /// Each present plane starts at its first visible sample with its own
-    /// visible `width` and `height` and a 64-byte-aligned byte `stride`.
-    /// 8-bit pictures hold one byte per sample; 10-bit pictures hold one native
-    /// `uint16_t` per sample in the low bits. U and V are zeroed for
-    /// `SPLOT_PIXEL_LAYOUT_I400`. Use `splot_picture_plane_storage` for
-    /// 64-byte-aligned backing bases and per-plane crop rectangles.
+    /// Visible views of the Y, U, and V planes (`planes[0..3]`). Each present plane starts at its first visible sample with its own visible `width` and `height` and a 64-byte-aligned byte `stride`. 8-bit pictures hold one byte per sample; 10-bit pictures hold one native `uint16_t` per sample in the low bits. U and V are zeroed for `SPLOT_PIXEL_LAYOUT_I400`. Use `splot_picture_plane_storage` for 64-byte-aligned backing bases and per-plane crop rectangles.
     pub planes: [SplotPlane; 3],
     /// Visible width in luma samples.
     pub width: u32,
@@ -524,16 +401,13 @@ pub struct SplotPicture {
     pub color: SplotColor,
     /// The caller data of the unit that coded or showed this picture.
     pub props: SplotDataProps,
-    /// Film-grain state of this picture's current samples (`NONE`, `PENDING`,
-    /// or `APPLIED`).
+    /// Film-grain state of this picture's current samples (`NONE`, `PENDING`, or `APPLIED`).
     pub film_grain_state: SplotFilmGrainState,
     /// The type of the frame this picture shows.
     pub frame_type: SplotFrameType,
-    /// Temporal layer ID (`obu_tlayer_id`, `0..=3`) of the output picture.
-    /// A show-existing frame with a derived order hint uses the reference layer ID.
+    /// Temporal layer ID (`obu_tlayer_id`, `0..=3`) of the output picture. A show-existing frame with a derived order hint uses the reference layer ID.
     pub temporal_layer_id: u8,
-    /// Embedded layer ID (`obu_mlayer_id`, `0..=7`) of the output picture.
-    /// A show-existing frame with a derived order hint uses the reference layer ID.
+    /// Embedded layer ID (`obu_mlayer_id`, `0..=7`) of the output picture. A show-existing frame with a derived order hint uses the reference layer ID.
     pub embedded_layer_id: u8,
     /// Extended layer id (`obu_xlayer_id`, `0..=30`) of the picture.
     pub extended_layer_id: u8,
@@ -553,14 +427,9 @@ pub extern "C" fn splot_version() -> *const c_char {
 
 /// Returns a static NUL-terminated human-readable description for `status`.
 ///
-/// Safe for every `int` value: defined `SPLOT_*` codes return their description
-/// and any other value returns `"unknown status code"`. Requires no decoder
-/// handle and no caller allocation or release; the returned pointer stays valid
-/// for the lifetime of the process.
+/// Safe for every `int` value: defined `SPLOT_*` codes return their description and any other value returns `"unknown status code"`. Requires no decoder handle and no caller allocation or release; the returned pointer stays valid for the lifetime of the process.
 ///
-/// The text is intended for human diagnostics and logging, not as a stable
-/// machine-parsed taxonomy; branch on the integer `SPLOT_*` codes for control
-/// flow.
+/// The text is intended for human diagnostics and logging, not as a stable machine-parsed taxonomy; branch on the integer `SPLOT_*` codes for control flow.
 #[unsafe(no_mangle)]
 pub extern "C" fn splot_strerror(status: c_int) -> *const c_char {
     let text = match status {
@@ -575,31 +444,18 @@ pub extern "C" fn splot_strerror(status: c_int) -> *const c_char {
     text.as_ptr()
 }
 
-/// Returns the decoder-owned NUL-terminated diagnostic string for the last
-/// runtime `SPLOT_EDECODE` reported on `decoder`, or `NULL` if none exists.
+/// Returns the decoder-owned NUL-terminated diagnostic string for the last runtime `SPLOT_EDECODE` reported on `decoder`, or `NULL` if none exists.
 ///
-/// Returns `NULL` when `decoder` is null or unaligned, when no runtime
-/// `SPLOT_EDECODE` has been reported in the current session, or after
-/// `splot_flush` clears the session diagnostic. A retained fatal cause stays
-/// available across subsequent `SPLOT_ESTATE`, `SPLOT_EINVAL`, `SPLOT_OK`,
-/// `SPLOT_EAGAIN`, and `SPLOT_EOF` calls until `splot_flush` or another
-/// substantive `SPLOT_EDECODE` replaces it.
+/// Returns `NULL` when `decoder` is null or unaligned, when no runtime `SPLOT_EDECODE` has been reported in the current session, or after `splot_flush` clears the session diagnostic. A retained fatal cause stays available across subsequent `SPLOT_ESTATE`, `SPLOT_EINVAL`, `SPLOT_OK`, `SPLOT_EAGAIN`, and `SPLOT_EOF` calls until `splot_flush` or another substantive `SPLOT_EDECODE` replaces it.
 ///
-/// Pointer lifetime and threading: copy the returned string before the next
-/// mutating call on `decoder` (`splot_send_data`, `splot_get_picture`,
-/// `splot_wait_picture`, `splot_drain`, `splot_flush`) or `splot_close`.
-/// Calls on a single `SplotDecoder` handle must be serialized.
+/// Pointer lifetime and threading: copy the returned string before the next mutating call on `decoder` (`splot_send_data`, `splot_get_picture`, `splot_wait_picture`, `splot_drain`, `splot_flush`) or `splot_close`. Calls on a single `SplotDecoder` handle must be serialized.
 ///
-/// Diagnostic text is human-readable and not a stable machine-parsed taxonomy;
-/// use the integer `SPLOT_*` status codes for control flow.
+/// Diagnostic text is human-readable and not a stable machine-parsed taxonomy; use the integer `SPLOT_*` status codes for control flow.
 ///
-/// Scope limits: failed `splot_open` and `splot_open_with_atlases` calls
-/// produce no `SplotDecoder`, and `splot_apply_grain` is context-free; those
-/// paths expose status descriptions through `splot_strerror` only.
+/// Scope limits: failed `splot_open` and `splot_open_with_atlases` calls produce no `SplotDecoder`, and `splot_apply_grain` is context-free; those paths expose status descriptions through `splot_strerror` only.
 ///
 /// # Safety
-/// `decoder` is null or points to an open decoder (serialized with all other
-/// calls on the same handle).
+/// `decoder` is null or points to an open decoder (serialized with all other calls on the same handle).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splot_decoder_error(decoder: *const SplotDecoder) -> *const c_char {
     if decoder.is_null() || !decoder.is_aligned() {
@@ -625,9 +481,7 @@ pub extern "C" fn splot_op_none() -> SplotOperatingPoint {
 
 /// Selects operating point `index` (`0..=6`) from global OPS `ops_id` (`0..=15`).
 ///
-/// Zeroes `xlayer_id`. If `ops_id > 15` or `index > 6`, returns a canonical
-/// invalid selector that `splot_open` and `splot_open_with_atlases` reject
-/// with `SPLOT_EINVAL`.
+/// Zeroes `xlayer_id`. If `ops_id > 15` or `index > 6`, returns a canonical invalid selector that `splot_open` and `splot_open_with_atlases` reject with `SPLOT_EINVAL`.
 #[unsafe(no_mangle)]
 pub extern "C" fn splot_op_global(ops_id: u32, index: u32) -> SplotOperatingPoint {
     if ops_id > u32::from(MAX_OPS_ID) || index > u32::from(MAX_OP_INDEX) {
@@ -641,13 +495,9 @@ pub extern "C" fn splot_op_global(ops_id: u32, index: u32) -> SplotOperatingPoin
     }
 }
 
-/// Selects operating point `index` (`0..=6`) from local OPS `ops_id` (`0..=15`)
-/// on extended layer `xlayer_id` (`0..=30`).
+/// Selects operating point `index` (`0..=6`) from local OPS `ops_id` (`0..=15`) on extended layer `xlayer_id` (`0..=30`).
 ///
-/// Filters embedded and temporal layers only within `xlayer_id`; other extended
-/// layers remain selected. If `xlayer_id > 30`, `ops_id > 15`, or `index > 6`,
-/// returns a canonical invalid selector that `splot_open` and
-/// `splot_open_with_atlases` reject with `SPLOT_EINVAL`.
+/// Filters embedded and temporal layers only within `xlayer_id`; other extended layers remain selected. If `xlayer_id > 30`, `ops_id > 15`, or `index > 6`, returns a canonical invalid selector that `splot_open` and `splot_open_with_atlases` reject with `SPLOT_EINVAL`.
 #[unsafe(no_mangle)]
 pub extern "C" fn splot_op_local(xlayer_id: u32, ops_id: u32, index: u32) -> SplotOperatingPoint {
     if xlayer_id > u32::from(MAX_XLAYER_ID)
@@ -666,12 +516,10 @@ pub extern "C" fn splot_op_local(xlayer_id: u32, ops_id: u32, index: u32) -> Spl
 
 /// Fills `settings` with the defaults.
 ///
-/// `settings` is a plain value output; uninitialized aligned storage is
-/// permitted.
+/// `settings` is a plain value output; uninitialized aligned storage is permitted.
 ///
 /// # Safety
-/// `settings` is null or points to writable, aligned memory for one
-/// `SplotSettings`.
+/// `settings` is null or points to writable, aligned memory for one `SplotSettings`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splot_default_settings(settings: *mut SplotSettings) {
     if !settings.is_null() && settings.is_aligned() {
@@ -693,21 +541,12 @@ pub unsafe extern "C" fn splot_default_settings(settings: *mut SplotSettings) {
 
 /// Opens a decoder and stores it in `*out`.
 ///
-/// `*out` is an owning output slot and must be initialized to `NULL`. If `out`
-/// is null, unaligned, overlaps `settings`, or already holds a non-null handle,
-/// this returns `SPLOT_EINVAL` and leaves `*out` unchanged.
+/// `*out` is an owning output slot and must be initialized to `NULL`. If `out` is null, unaligned, overlaps `settings`, or already holds a non-null handle, this returns `SPLOT_EINVAL` and leaves `*out` unchanged.
 ///
-/// Returns `SPLOT_OK`, `SPLOT_EINVAL` for invalid pointers, an occupied
-/// `*out`, a `skip_film_grain` above 1, `temporal_output_mask` above `15`,
-/// invalid operating-point settings, or nonzero reserved bytes, or
-/// `SPLOT_EDECODE` if a worker cannot start or a frame queue cannot reserve storage.
-/// On failure with a valid null-initialized `*out`, `*out` remains `NULL`, so no `SplotDecoder` is
-/// produced and only `splot_strerror` status text is available.
+/// Returns `SPLOT_OK`, `SPLOT_EINVAL` for invalid pointers, an occupied `*out`, a `skip_film_grain` above 1, `temporal_output_mask` above `15`, invalid operating-point settings, or nonzero reserved bytes, or `SPLOT_EDECODE` if a worker cannot start or a frame queue cannot reserve storage. On failure with a valid null-initialized `*out`, `*out` remains `NULL`, so no `SplotDecoder` is produced and only `splot_strerror` status text is available.
 ///
 /// # Safety
-/// `out` is null or points to aligned, writable storage initialized to `NULL`
-/// (or an existing handle, which is rejected unchanged). `settings` is null or
-/// points to an initialized `SplotSettings` that does not overlap `out`.
+/// `out` is null or points to aligned, writable storage initialized to `NULL` (or an existing handle, which is rejected unchanged). `settings` is null or points to an initialized `SplotSettings` that does not overlap `out`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splot_open(
     out: *mut *mut SplotDecoder,
@@ -739,14 +578,10 @@ const _: fn() = || {
     assert_send_sync::<Picture>();
 };
 
-/// Writes the borrowed picture view to a valid destination. Writes the default
-/// view when the picture or the requested view is unavailable.
+/// Writes the borrowed picture view to a valid destination. Writes the default view when the picture or the requested view is unavailable.
 ///
 /// # Safety
-/// `picture` is null or points to an initialized live or empty [`SplotPicture`]
-/// that stays alive and is not concurrently released during this call. `out` is
-/// null or points to writable, aligned storage for one `T` that does not
-/// overlap `picture`.
+/// `picture` is null or points to an initialized live or empty [`SplotPicture`] that stays alive and is not concurrently released during this call. `out` is null or points to writable, aligned storage for one `T` that does not overlap `picture`.
 pub(crate) unsafe fn write_picture_view<T: Default>(
     picture: *const SplotPicture,
     out: *mut T,
@@ -867,33 +702,19 @@ fn open_decoder(
 
 /// Sends one complete temporal unit of `size` bytes. The decoder copies it.
 ///
-/// `SPLOT_OK` accepts the entire unit; the caller may release or reuse `data`
-/// immediately after return. `SPLOT_EAGAIN` accepts none of the unit because
-/// the input queue is full; take pictures with `splot_get_picture` (which
-/// blocks while the input queue is full) or `splot_wait_picture`, then send
-/// the same unit again.
+/// `SPLOT_OK` accepts the entire unit; the caller may release or reuse `data` immediately after return. `SPLOT_EAGAIN` accepts none of the unit because the input queue is full; take pictures with `splot_get_picture` (which blocks while the input queue is full) or `splot_wait_picture`, then send the same unit again.
 ///
-/// An accepted zero-length call (`size == 0`, with `data` null or non-null) is
-/// a no-op and does not end the stream; ordinary session-state and
-/// backpressure checks still apply.
+/// An accepted zero-length call (`size == 0`, with `data` null or non-null) is a no-op and does not end the stream; ordinary session-state and backpressure checks still apply.
 ///
 /// Returns:
 /// - `SPLOT_OK`: the whole unit was accepted and copied (or `size == 0`).
 /// - `SPLOT_EAGAIN`: the input queue is full; no bytes were accepted.
-/// - `SPLOT_EINVAL`: `decoder` is null/unaligned, or `size > 0` with null
-///   `data` or `size > PTRDIFF_MAX`.
-/// - `SPLOT_EDECODE`: an asynchronous decode failure ended the session (reported
-///   once; later calls return `SPLOT_ESTATE` until `splot_flush`), or the unit
-///   exceeds the input byte limit (rejected synchronously without enqueuing;
-///   `splot_flush` resets the byte counter).
-/// - `SPLOT_ESTATE`: the decoder is draining (after `splot_drain`) or an
-///   earlier `SPLOT_EDECODE` was already reported; call `splot_flush` to start
-///   a new session.
+/// - `SPLOT_EINVAL`: `decoder` is null/unaligned, or `size > 0` with null `data` or `size > PTRDIFF_MAX`.
+/// - `SPLOT_EDECODE`: an asynchronous decode failure ended the session (reported once; later calls return `SPLOT_ESTATE` until `splot_flush`), or the unit exceeds the input byte limit (rejected synchronously without enqueuing; `splot_flush` resets the byte counter).
+/// - `SPLOT_ESTATE`: the decoder is draining (after `splot_drain`) or an earlier `SPLOT_EDECODE` was already reported; call `splot_flush` to start a new session.
 ///
 /// # Safety
-/// `decoder` is null or points to an open decoder (serialized with all other
-/// calls on the same handle). `data` points to `size` readable bytes (it may
-/// be null when `size` is 0); `props` is null or points to a `SplotDataProps`.
+/// `decoder` is null or points to an open decoder (serialized with all other calls on the same handle). `data` points to `size` readable bytes (it may be null when `size` is 0); `props` is null or points to a `SplotDataProps`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splot_send_data(
     decoder: *mut SplotDecoder,
@@ -926,8 +747,7 @@ pub unsafe extern "C" fn splot_send_data(
 }
 
 /// # Safety
-/// For a nonempty slice, the caller supplies one live, readable array of
-/// `count` initialized elements. Its bytes must remain immutable during the borrow.
+/// For a nonempty slice, the caller supplies one live, readable array of `count` initialized elements. Its bytes must remain immutable during the borrow.
 unsafe fn borrowed_slice<'a, T>(data: *const T, count: usize) -> Option<&'a [T]> {
     if count == 0 {
         return Some(&[]);
@@ -942,16 +762,12 @@ unsafe fn borrowed_slice<'a, T>(data: *const T, count: usize) -> Option<&'a [T]>
     Some(unsafe { core::slice::from_raw_parts(data, count) })
 }
 
-/// Marks end of input so held units finish decoding and `splot_get_picture` /
-/// `splot_wait_picture` return all remaining pictures followed by `SPLOT_EOF`.
+/// Marks end of input so held units finish decoding and `splot_get_picture` / `splot_wait_picture` return all remaining pictures followed by `SPLOT_EOF`.
 ///
-/// Calling `splot_drain` repeatedly is idempotent and does not clear a failed
-/// session. After `splot_drain`, `splot_send_data` returns `SPLOT_ESTATE` (or
-/// an unreported `SPLOT_EDECODE` once) until `splot_flush`.
+/// Calling `splot_drain` repeatedly is idempotent and does not clear a failed session. After `splot_drain`, `splot_send_data` returns `SPLOT_ESTATE` (or an unreported `SPLOT_EDECODE` once) until `splot_flush`.
 ///
 /// # Safety
-/// `decoder` is null or points to an open decoder (serialized with all other
-/// calls on the same handle).
+/// `decoder` is null or points to an open decoder (serialized with all other calls on the same handle).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splot_drain(decoder: *mut SplotDecoder) {
     if let Some(SplotDecoder {
@@ -963,22 +779,12 @@ pub unsafe extern "C" fn splot_drain(decoder: *mut SplotDecoder) {
     }
 }
 
-/// Discards all queued input and unread output pictures and starts a new
-/// session on the same worker threads and sample storage, for seeking or to
-/// recover after `SPLOT_EDECODE`.
+/// Discards all queued input and unread output pictures and starts a new session on the same worker threads and sample storage, for seeking or to recover after `SPLOT_EDECODE`.
 ///
-/// May wait for frames currently in decode to finish (in-flight frame tasks
-/// are not interrupted mid-frame). Clears draining and failed states, clears
-/// any diagnostic retained for `splot_decoder_error`, resets input byte limits,
-/// and restores any initial external atlas layouts supplied to
-/// `splot_open_with_atlases`. Decoding resumes at a temporal unit starting a
-/// random-access point (a sequence header with a closed-loop key, open-loop
-/// key, or RAS frame). Pictures already returned stay valid until released
-/// with `splot_picture_unref`.
+/// May wait for frames currently in decode to finish (in-flight frame tasks are not interrupted mid-frame). Clears draining and failed states, clears any diagnostic retained for `splot_decoder_error`, resets input byte limits, and restores any initial external atlas layouts supplied to `splot_open_with_atlases`. Decoding resumes at a temporal unit starting a random-access point (a sequence header with a closed-loop key, open-loop key, or RAS frame). Pictures already returned stay valid until released with `splot_picture_unref`.
 ///
 /// # Safety
-/// `decoder` is null or points to an open decoder (serialized with all other
-/// calls on the same handle).
+/// `decoder` is null or points to an open decoder (serialized with all other calls on the same handle).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splot_flush(decoder: *mut SplotDecoder) {
     if let Some(SplotDecoder {
@@ -995,34 +801,17 @@ pub unsafe extern "C" fn splot_flush(decoder: *mut SplotDecoder) {
 
 /// Takes the next picture in display order into the empty owning slot `*out`.
 ///
-/// `*out` must be initialized and empty (`out->internal == NULL`). If `out` is
-/// null, unaligned, overlaps `decoder`, or already owns a picture, this returns
-/// `SPLOT_EINVAL` and leaves `*out` unchanged without consuming decoder output.
+/// `*out` must be initialized and empty (`out->internal == NULL`). If `out` is null, unaligned, overlaps `decoder`, or already owns a picture, this returns `SPLOT_EINVAL` and leaves `*out` unchanged without consuming decoder output.
 ///
 /// This is not an unconditional nonblocking poll:
 /// - If a picture is ready in the output queue, returns `SPLOT_OK`.
-/// - If no picture is ready and the decoder is not draining and can still
-///   accept more input, returns `SPLOT_EAGAIN` immediately (even while worker
-///   threads are still decoding already-submitted units). Advance by sending
-///   the next temporal unit, calling `splot_wait_picture` to settle submitted
-///   work, or calling `splot_drain` at end of stream.
-/// - If the input queue is full or the decoder is draining, this blocks until
-///   a picture is ready (`SPLOT_OK`), draining completes (`SPLOT_EOF`), or a
-///   decode failure occurs (`SPLOT_EDECODE` once, then `SPLOT_ESTATE`).
+/// - If no picture is ready and the decoder is not draining and can still accept more input, returns `SPLOT_EAGAIN` immediately (even while worker threads are still decoding already-submitted units). Advance by sending the next temporal unit, calling `splot_wait_picture` to settle submitted work, or calling `splot_drain` at end of stream.
+/// - If the input queue is full or the decoder is draining, this blocks until a picture is ready (`SPLOT_OK`), draining completes (`SPLOT_EOF`), or a decode failure occurs (`SPLOT_EDECODE` once, then `SPLOT_ESTATE`).
 ///
-/// Returns `SPLOT_OK`, `SPLOT_EAGAIN`, `SPLOT_EOF`, `SPLOT_EINVAL`,
-/// `SPLOT_EDECODE` (once for the substantive session failure), or
-/// `SPLOT_ESTATE` (once any previously queued pictures have been taken after
-/// `SPLOT_EDECODE` was already reported, until `splot_flush`). With a valid
-/// empty `*out`, any non-`SPLOT_OK` result leaves `*out` in the canonical empty
-/// state.
+/// Returns `SPLOT_OK`, `SPLOT_EAGAIN`, `SPLOT_EOF`, `SPLOT_EINVAL`, `SPLOT_EDECODE` (once for the substantive session failure), or `SPLOT_ESTATE` (once any previously queued pictures have been taken after `SPLOT_EDECODE` was already reported, until `splot_flush`). With a valid empty `*out`, any non-`SPLOT_OK` result leaves `*out` in the canonical empty state.
 ///
 /// # Safety
-/// `decoder` is null or points to an open decoder (serialized with all other
-/// calls on the same handle). `out` is null or points to an initialized
-/// `SplotPicture` (zero-initialized, previously released with
-/// `splot_picture_unref`, or currently live, which is rejected unchanged).
-/// Uninitialized storage or fabricated ownership tokens are undefined behavior.
+/// `decoder` is null or points to an open decoder (serialized with all other calls on the same handle). `out` is null or points to an initialized `SplotPicture` (zero-initialized, previously released with `splot_picture_unref`, or currently live, which is rejected unchanged). Uninitialized storage or fabricated ownership tokens are undefined behavior.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splot_get_picture(
     decoder: *mut SplotDecoder,
@@ -1031,25 +820,15 @@ pub unsafe extern "C" fn splot_get_picture(
     unsafe { take_picture(decoder, out, Decoder::get_picture) }
 }
 
-/// Takes the next picture in display order, returning an already-queued
-/// picture immediately or blocking until a picture is ready or all temporal
-/// units submitted so far have settled.
+/// Takes the next picture in display order, returning an already-queued picture immediately or blocking until a picture is ready or all temporal units submitted so far have settled.
 ///
-/// Unlike `splot_get_picture`, when no picture is ready yet this does not
-/// return `SPLOT_EAGAIN` while submitted units are still decoding:
-/// - `SPLOT_OK`: a display-order picture was stored in `*out` (returned
-///   immediately if already queued, without waiting for later units to settle).
-/// - `SPLOT_EAGAIN`: every temporal unit submitted so far has finished
-///   decoding and yields no further display-order picture yet (for example, a
-///   non-displayed reference frame). Does not declare end of stream.
+/// Unlike `splot_get_picture`, when no picture is ready yet this does not return `SPLOT_EAGAIN` while submitted units are still decoding:
+/// - `SPLOT_OK`: a display-order picture was stored in `*out` (returned immediately if already queued, without waiting for later units to settle).
+/// - `SPLOT_EAGAIN`: every temporal unit submitted so far has finished decoding and yields no further display-order picture yet (for example, a non-displayed reference frame). Does not declare end of stream.
 /// - `SPLOT_EOF`: after `splot_drain`, every picture has been returned.
-/// - `SPLOT_EINVAL`: invalid/overlapping/occupied `*out` (leaving `*out`
-///   unchanged) or null/unaligned `decoder` (leaving valid empty `*out`
-///   canonically empty).
-/// - `SPLOT_EDECODE`: substantive session failure (reported once, after any
-///   already-queued pictures are taken).
-/// - `SPLOT_ESTATE`: subsequent calls after `SPLOT_EDECODE` (and any
-///   already-queued pictures) until `splot_flush`.
+/// - `SPLOT_EINVAL`: invalid/overlapping/occupied `*out` (leaving `*out` unchanged) or null/unaligned `decoder` (leaving valid empty `*out` canonically empty).
+/// - `SPLOT_EDECODE`: substantive session failure (reported once, after any already-queued pictures are taken).
+/// - `SPLOT_ESTATE`: subsequent calls after `SPLOT_EDECODE` (and any already-queued pictures) until `splot_flush`.
 ///
 /// After `splot_drain`, behaves like `splot_get_picture`.
 ///
@@ -1063,10 +842,7 @@ pub unsafe extern "C" fn splot_wait_picture(
     unsafe { take_picture(decoder, out, Decoder::wait_picture) }
 }
 
-/// Validates an empty, non-overlapping owning picture destination `out`.
-/// Returns `false` leaving `*out` untouched when `out` is null, unaligned,
-/// occupied, or overlaps `other`. Otherwise, if `other` is null or unaligned,
-/// writes the canonical empty picture into `*out` and returns `false`.
+/// Validates an empty, non-overlapping owning picture destination `out`. Returns `false` leaving `*out` untouched when `out` is null, unaligned, occupied, or overlaps `other`. Otherwise, if `other` is null or unaligned, writes the canonical empty picture into `*out` and returns `false`.
 ///
 /// # Safety
 /// `out` is null or points to an initialized `SplotPicture`.
@@ -1116,13 +892,10 @@ unsafe fn take_picture(
     }
 }
 
-/// Validates an empty owning destination `out` and live non-overlapping
-/// `source`. Writes the canonical empty picture into `out` when `out` is valid
-/// and empty but `source` is null, unaligned, or empty.
+/// Validates an empty owning destination `out` and live non-overlapping `source`. Writes the canonical empty picture into `out` when `out` is valid and empty but `source` is null, unaligned, or empty.
 ///
 /// # Safety
-/// `out` and `source` satisfy the preconditions of [`splot_picture_ref`] and
-/// [`splot_apply_grain`].
+/// `out` and `source` satisfy the preconditions of [`splot_picture_ref`] and [`splot_apply_grain`].
 unsafe fn prepare_picture_source(
     out: *mut SplotPicture,
     source: *const SplotPicture,
@@ -1140,22 +913,12 @@ unsafe fn prepare_picture_source(
 
 /// Acquires an independent releasable reference to `source` in `*out`.
 ///
-/// Both `*out` and `*source` borrow the same immutable sample planes, metadata,
-/// and deferred film-grain state without copying pixels, decoding, or applying
-/// film grain. Struct assignment or `memcpy` does not acquire ownership; release
-/// each owned reference with `splot_picture_unref` exactly once, in any order
-/// and on any thread, even after `splot_flush` or `splot_close`.
+/// Both `*out` and `*source` borrow the same immutable sample planes, metadata, and deferred film-grain state without copying pixels, decoding, or applying film grain. Struct assignment or `memcpy` does not acquire ownership; release each owned reference with `splot_picture_unref` exactly once, in any order and on any thread, even after `splot_flush` or `splot_close`.
 ///
-/// `*out` must be initialized and empty (`out->internal == NULL`). Returns
-/// `SPLOT_EINVAL` and leaves `*out` unchanged when `out` is null, unaligned,
-/// occupied, or aliases/overlaps `source`. Returns `SPLOT_EINVAL` with a
-/// canonical empty `*out` when `source` is null, unaligned, or empty.
+/// `*out` must be initialized and empty (`out->internal == NULL`). Returns `SPLOT_EINVAL` and leaves `*out` unchanged when `out` is null, unaligned, occupied, or aliases/overlaps `source`. Returns `SPLOT_EINVAL` with a canonical empty `*out` when `source` is null, unaligned, or empty.
 ///
 /// # Safety
-/// `out` is null or points to an initialized `SplotPicture` (zeroed, released,
-/// or live, which is rejected unchanged). `source` is null or points to a live
-/// or empty `SplotPicture` that stays alive and is not concurrently released
-/// during this call.
+/// `out` is null or points to an initialized `SplotPicture` (zeroed, released, or live, which is rejected unchanged). `source` is null or points to a live or empty `SplotPicture` that stays alive and is not concurrently released during this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splot_picture_ref(
     out: *mut SplotPicture,
@@ -1171,32 +934,18 @@ pub unsafe extern "C" fn splot_picture_ref(
     SPLOT_OK
 }
 
-/// Stores in the empty owning slot `*out` the picture `picture` with the film
-/// grain of AV2 § 7.21.7 applied.
+/// Stores in the empty owning slot `*out` the picture `picture` with the film grain of AV2 § 7.21.7 applied.
 ///
-/// This operation is context-free (needs no decoder), source-preserving, and
-/// idempotent:
-/// - `SPLOT_FILM_GRAIN_STATE_PENDING`: synthesizes grain into new sample
-///   planes and returns `SPLOT_FILM_GRAIN_STATE_APPLIED` (`picture` stays
-///   unchanged with `SPLOT_FILM_GRAIN_STATE_PENDING`).
-/// - `SPLOT_FILM_GRAIN_STATE_APPLIED` or `SPLOT_FILM_GRAIN_STATE_NONE`: returns
-///   a separately owned picture sharing `picture`'s existing samples without
-///   re-applying grain, preserving `APPLIED` or `NONE`.
+/// This operation is context-free (needs no decoder), source-preserving, and idempotent:
+/// - `SPLOT_FILM_GRAIN_STATE_PENDING`: synthesizes grain into new sample planes and returns `SPLOT_FILM_GRAIN_STATE_APPLIED` (`picture` stays unchanged with `SPLOT_FILM_GRAIN_STATE_PENDING`).
+/// - `SPLOT_FILM_GRAIN_STATE_APPLIED` or `SPLOT_FILM_GRAIN_STATE_NONE`: returns a separately owned picture sharing `picture`'s existing samples without re-applying grain, preserving `APPLIED` or `NONE`.
 ///
 /// Release both references independently with `splot_picture_unref`.
 ///
-/// `*out` must be initialized and empty (`out->internal == NULL`). Returns
-/// `SPLOT_OK`, `SPLOT_EINVAL` (leaving `*out` unchanged if `out` is
-/// occupied or aliases/overlaps `picture`, or leaving `*out` canonically empty
-/// if `picture` is null or empty), or `SPLOT_EDECODE` when synthesis fails
-/// (leaving `*out` canonically empty; because this call is context-free, only
-/// `splot_strerror` status text is available and no decoder error is updated).
+/// `*out` must be initialized and empty (`out->internal == NULL`). Returns `SPLOT_OK`, `SPLOT_EINVAL` (leaving `*out` unchanged if `out` is occupied or aliases/overlaps `picture`, or leaving `*out` canonically empty if `picture` is null or empty), or `SPLOT_EDECODE` when synthesis fails (leaving `*out` canonically empty; because this call is context-free, only `splot_strerror` status text is available and no decoder error is updated).
 ///
 /// # Safety
-/// `picture` is null or points to a live or empty `SplotPicture` that stays
-/// alive and is not concurrently released during this call. `out` is null or
-/// points to an initialized `SplotPicture` (zeroed, released, or live, which is
-/// rejected unchanged).
+/// `picture` is null or points to a live or empty `SplotPicture` that stays alive and is not concurrently released during this call. `out` is null or points to an initialized `SplotPicture` (zeroed, released, or live, which is rejected unchanged).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splot_apply_grain(
     out: *mut SplotPicture,
@@ -1215,34 +964,16 @@ pub unsafe extern "C" fn splot_apply_grain(
     }
 }
 
-/// Reads the 64-byte-aligned backing storage geometry and visible rectangle of
-/// `plane` (`0` = Y, `1` = U, `2` = V) for a live `picture`.
+/// Reads the 64-byte-aligned backing storage geometry and visible rectangle of `plane` (`0` = Y, `1` = U, `2` = V) for a live `picture`.
 ///
-/// `*out` is a plain borrowed view output (no ownership transfer and no release
-/// required); writable, aligned, uninitialized storage is permitted. The view
-/// borrows `picture`'s existing sample buffer without copying or allocating,
-/// remains valid while that picture reference stays live (including after
-/// `splot_flush` and `splot_close`), and describes the actual returned
-/// picture (for example, when `splot_apply_grain` synthesizes pending grain,
-/// the output reports its materialized planes with visible origin `(0, 0)`,
-/// while grain-free or already-grained passthrough keeps the shared storage).
+/// `*out` is a plain borrowed view output (no ownership transfer and no release required); writable, aligned, uninitialized storage is permitted. The view borrows `picture`'s existing sample buffer without copying or allocating, remains valid while that picture reference stays live (including after `splot_flush` and `splot_close`), and describes the actual returned picture (for example, when `splot_apply_grain` synthesizes pending grain, the output reports its materialized planes with visible origin `(0, 0)`, while grain-free or already-grained passthrough keeps the shared storage).
 ///
-/// For every present plane, `picture->planes[plane].data` equals
-/// `(const uint8_t *)out->data + out->visible_y * out->stride +
-/// out->visible_x * bytes_per_sample`.
+/// For every present plane, `picture->planes[plane].data` equals `(const uint8_t *)out->data + out->visible_y * out->stride + out->visible_x * bytes_per_sample`.
 ///
-/// Returns `SPLOT_OK` with a populated descriptor for present planes, or
-/// `SPLOT_OK` with a zeroed descriptor for valid U/V indices (`1` or `2`) on
-/// a monochrome (`SPLOT_PIXEL_LAYOUT_I400`) picture. Returns `SPLOT_EINVAL`
-/// for a null, unaligned, or overlapping `out` (leaving overlapping storage
-/// untouched), or for a null, unaligned, or empty `picture` or `plane > 2`
-/// (zeroing a valid non-overlapping `*out`).
+/// Returns `SPLOT_OK` with a populated descriptor for present planes, or `SPLOT_OK` with a zeroed descriptor for valid U/V indices (`1` or `2`) on a monochrome (`SPLOT_PIXEL_LAYOUT_I400`) picture. Returns `SPLOT_EINVAL` for a null, unaligned, or overlapping `out` (leaving overlapping storage untouched), or for a null, unaligned, or empty `picture` or `plane > 2` (zeroing a valid non-overlapping `*out`).
 ///
 /// # Safety
-/// `picture` is null or points to a live or empty `SplotPicture` that stays
-/// alive and is not concurrently released during this call. `out` is null or
-/// points to writable, aligned storage for one `SplotPlaneStorage` that does
-/// not overlap `picture`.
+/// `picture` is null or points to a live or empty `SplotPicture` that stays alive and is not concurrently released during this call. `out` is null or points to writable, aligned storage for one `SplotPlaneStorage` that does not overlap `picture`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splot_picture_plane_storage(
     picture: *const SplotPicture,
@@ -1273,15 +1004,10 @@ pub unsafe extern "C" fn splot_picture_plane_storage(
     }
 }
 
-/// Releases one owned picture reference from `splot_get_picture`,
-/// `splot_wait_picture`, `splot_picture_ref`, or `splot_apply_grain` and
-/// resets `*picture` to the canonical empty state. Safe on null or empty
-/// pictures.
+/// Releases one owned picture reference from `splot_get_picture`, `splot_wait_picture`, `splot_picture_ref`, or `splot_apply_grain` and resets `*picture` to the canonical empty state. Safe on null or empty pictures.
 ///
 /// # Safety
-/// `picture` is null or points to an initialized live or empty `SplotPicture`.
-/// Do not call concurrently with another operation on the same `SplotPicture`
-/// slot.
+/// `picture` is null or points to an initialized live or empty `SplotPicture`. Do not call concurrently with another operation on the same `SplotPicture` slot.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splot_picture_unref(picture: *mut SplotPicture) {
     if picture.is_null() || !picture.is_aligned() {
@@ -1296,13 +1022,10 @@ pub unsafe extern "C" fn splot_picture_unref(picture: *mut SplotPicture) {
 
 /// Stops worker threads, frees the decoder, and sets `*decoder` to `NULL`.
 ///
-/// May wait for worker shutdown. Safe on null `decoder` or `*decoder == NULL`.
-/// Pictures already returned stay valid until released with
-/// `splot_picture_unref`.
+/// May wait for worker shutdown. Safe on null `decoder` or `*decoder == NULL`. Pictures already returned stay valid until released with `splot_picture_unref`.
 ///
 /// # Safety
-/// `decoder` is null or points to a null handle or an open decoder handle
-/// (not accessed concurrently by any other thread).
+/// `decoder` is null or points to a null handle or an open decoder handle (not accessed concurrently by any other thread).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn splot_close(decoder: *mut *mut SplotDecoder) {
     let Some(decoder) = (unsafe { decoder.as_mut() }) else {
@@ -1316,7 +1039,6 @@ pub unsafe extern "C" fn splot_close(decoder: *mut *mut SplotDecoder) {
 
 fn sanitize_c_message(message: &(impl core::fmt::Display + ?Sized)) -> Box<[u8]> {
     use core::fmt::Write as _;
-
     struct NulSafeBytes(Vec<u8>);
     impl core::fmt::Write for NulSafeBytes {
         fn write_str(&mut self, s: &str) -> core::fmt::Result {
@@ -1328,7 +1050,6 @@ fn sanitize_c_message(message: &(impl core::fmt::Display + ?Sized)) -> Box<[u8]>
             Ok(())
         }
     }
-
     let mut out = NulSafeBytes(Vec::with_capacity(64));
     let _ = write!(out, "{message}");
     out.0.push(0);
@@ -1349,12 +1070,10 @@ fn c_picture(picture: Picture) -> SplotPicture {
     unsafe { c_picture_from_owner(owner) }
 }
 
-/// Builds a `SplotPicture` descriptor referencing `owner` (an owned `Arc`
-/// pointer whose strong count has already been accounted for).
+/// Builds a `SplotPicture` descriptor referencing `owner` (an owned `Arc` pointer whose strong count has already been accounted for).
 ///
 /// # Safety
-/// `owner` must be a valid pointer returned by `Arc::into_raw` for a live
-/// `Picture`.
+/// `owner` must be a valid pointer returned by `Arc::into_raw` for a live `Picture`.
 unsafe fn c_picture_from_owner(owner: *const Picture) -> SplotPicture {
     let picture = unsafe { &*owner };
     let mut out = SplotPicture::default();
@@ -1446,10 +1165,8 @@ fn plane_storage<T: splot_decode::ReconSample>(
 
 #[cfg(test)]
 mod tests {
-    use core::ffi::CStr;
-
     use super::sanitize_c_message;
-
+    use core::ffi::CStr;
     #[test]
     fn sanitize_c_message_replaces_interior_nuls_without_panicking() {
         for (input, expected) in [

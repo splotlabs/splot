@@ -3,20 +3,9 @@
 
 //! The encoder speed harness (`cargo xtask encode-perf`).
 //!
-//! Generates fixed synthetic Y4M clips (moving gradients plus a hashed
-//! texture; no third-party content), encodes each at its presets (0, 6, 10)
-//! with `--threads 1`, and prints the wall frames per second, the IVF sha256 and an
-//! instruction count. With `DYNAMORIO_HOME` set (Linux CI), the count comes
-//! from the `xtask perf` DynamoRIO client and is compared against
-//! `tests/perf/encode-baseline.toml` with the same tolerance as the decode
-//! gate; unrecorded rows (`ir_stable = 0`) only print. On macOS the count is
-//! the `/usr/bin/time -l` "instructions retired" figure, which is
-//! informational and never gates.
+//! Generates fixed synthetic Y4M clips (moving gradients plus a hashed texture; no third-party content), encodes each at its presets (0, 6, 10) with `--threads 1`, and prints the wall frames per second, the IVF sha256 and an instruction count. With `DYNAMORIO_HOME` set (Linux CI), the count comes from the `xtask perf` DynamoRIO client and is compared against `tests/perf/encode-baseline.toml` with the same tolerance as the decode gate; unrecorded rows (`ir_stable = 0`) only print. On macOS the count is the `/usr/bin/time -l` "instructions retired" figure, which is informational and never gates.
 //!
-//! `--coverage` samples a longer release encode (`sample` on macOS, `perf` on
-//! Linux) and prints the share of kernel samples that land in `std::simd`
-//! kernels, over the allow-listed kernel symbols in [`KERNELS`]. It needs
-//! symbols: run it with `CARGO_PROFILE_RELEASE_STRIP=false`.
+//! `--coverage` samples a longer release encode (`sample` on macOS, `perf` on Linux) and prints the share of kernel samples that land in `std::simd` kernels, over the allow-listed kernel symbols in [`KERNELS`]. It needs symbols: run it with `CARGO_PROFILE_RELEASE_STRIP=false`.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -52,8 +41,7 @@ struct Clip {
     presets: &'static [u8],
 }
 
-/// The measured clips, sized so one DynamoRIO pass of all rows stays short:
-/// preset 0 costs about 10M instructions per sample.
+/// The measured clips, sized so one DynamoRIO pass of all rows stays short: preset 0 costs about 10M instructions per sample.
 const CLIPS: [Clip; 3] = [
     Clip {
         name: "inter-128x96",
@@ -94,16 +82,7 @@ enum Kind {
     Scalar,
 }
 
-/// Allow-listed kernel symbols and whether they run in vector lanes
-/// (`std::simd`, or an inner loop the compiler vectorizes, checked in the
-/// disassembly), first match wins. A key is a `::` path suffix (a trailing `::` names a module); it
-/// matches the demangled name or the length-prefixed identifiers that legacy
-/// and v0 mangling both write (`17forward_transform12forward_simd`). The set
-/// is the sample kernels a preset-6 encode spends time in: encoder distortion,
-/// transform and quantizer kernels, and the `splot-recon` / prediction kernels
-/// the encoder reconstructs with, and the `SimdKernels` methods that LTO
-/// inlines the encoder kernels into. RD logic (RDOQ walk, rate models) is not a
-/// kernel.
+/// Allow-listed kernel symbols and whether they run in vector lanes (`std::simd`, or an inner loop the compiler vectorizes, checked in the disassembly), first match wins. A key is a `::` path suffix (a trailing `::` names a module); it matches the demangled name or the length-prefixed identifiers that legacy and v0 mangling both write (`17forward_transform12forward_simd`). The set is the sample kernels a preset-6 encode spends time in: encoder distortion, transform and quantizer kernels, and the `splot-recon` / prediction kernels the encoder reconstructs with, and the `SimdKernels` methods that LTO inlines the encoder kernels into. RD logic (RDOQ walk, rate models) is not a kernel.
 const KERNELS: &[(&str, Kind)] = &[
     ("SimdKernels", Kind::Simd),
     ("distortion::sad_simd", Kind::Simd),
@@ -168,9 +147,7 @@ const KERNELS: &[(&str, Kind)] = &[
     ("reconstruct::add_residual_u16", Kind::Simd),
 ];
 
-/// Whether `symbol` (demangled or mangled) names the allow-listed `key`. A
-/// module key (a trailing `::`) matches a mangled name only when a nested
-/// name follows it, so a function of that name (`...8quantize`) does not.
+/// Whether `symbol` (demangled or mangled) names the allow-listed `key`. A module key (a trailing `::`) matches a mangled name only when a nested name follows it, so a function of that name (`...8quantize`) does not.
 fn kernel_matches(symbol: &str, key: &str) -> bool {
     let mut mangled = String::new();
     for segment in key.split("::").filter(|segment| !segment.is_empty()) {
@@ -186,8 +163,7 @@ fn kernel_matches(symbol: &str, key: &str) -> bool {
     })
 }
 
-/// Whether `rest` starts with the hash that legacy mangling appends to every
-/// name, `17h` and 16 hex digits then `E`: it ends the name.
+/// Whether `rest` starts with the hash that legacy mangling appends to every name, `17h` and 16 hex digits then `E`: it ends the name.
 fn is_legacy_hash(rest: &str) -> bool {
     rest.strip_prefix("17h").is_some_and(|hash| {
         hash.len() > 16
@@ -214,8 +190,7 @@ struct Row {
 
 /// Writes a deterministic 8-bit 4:2:0 Y4M clip.
 ///
-/// Luma is a triangle-wave gradient plus a 5-bit hashed texture that both move
-/// by (2, 1) samples per frame; chroma is a slower gradient.
+/// Luma is a triangle-wave gradient plus a 5-bit hashed texture that both move by (2, 1) samples per frame; chroma is a slower gradient.
 pub(crate) fn synthetic_y4m(width: usize, height: usize, frames: usize) -> Vec<u8> {
     let tri = |v: usize| {
         let v = v % 512;
@@ -246,8 +221,7 @@ pub(crate) fn synthetic_y4m(width: usize, height: usize, frames: usize) -> Vec<u
     out
 }
 
-/// The `splot encode` arguments at `preset` and the flat `--qp 80` the
-/// baseline rows hold.
+/// The `splot encode` arguments at `preset` and the flat `--qp 80` the baseline rows hold.
 fn encode_args(preset: u8, input: &Path, output: &Path) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "encode".into(),
@@ -262,8 +236,7 @@ fn encode_args(preset: u8, input: &Path, output: &Path) -> Vec<OsString> {
     args
 }
 
-/// Runs `splot args` once (under `/usr/bin/time -l` on macOS) and returns the
-/// wall time and the macOS instructions-retired count.
+/// Runs `splot args` once (under `/usr/bin/time -l` on macOS) and returns the wall time and the macOS instructions-retired count.
 fn timed_run(splot: &Path, args: &[OsString]) -> Result<(Duration, Option<u64>)> {
     let mut command = if cfg!(target_os = "macos") {
         let mut command = Command::new("/usr/bin/time");
@@ -301,8 +274,7 @@ pub(crate) struct EncodePerfOptions {
 /// Runs the encoder speed harness.
 ///
 /// # Errors
-/// Returns an error if the build, an encode, the baseline I/O, or (with
-/// DynamoRIO) the regression check fails.
+/// Returns an error if the build, an encode, the baseline I/O, or (with DynamoRIO) the regression check fails.
 pub(crate) fn run_encode_perf(root: &Path, options: &EncodePerfOptions) -> Result<()> {
     let work = root.join("target").join("encode-perf");
     std::fs::create_dir_all(&work).with_context(|| format!("create {}", work.display()))?;
@@ -320,7 +292,6 @@ pub(crate) fn run_encode_perf(root: &Path, options: &EncodePerfOptions) -> Resul
         Some((home, drrun)) => Some((drrun.clone(), perf::build_client(root, home)?)),
         None => None,
     };
-
     let mut regressions = Vec::new();
     println!(
         "{:<15} {:>6} {:>9} {:>15} {:>15} {:>8}  sha256",
@@ -447,8 +418,7 @@ fn run_coverage(splot: &Path, work: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Profiles `splot args` with macOS `sample` and returns self-time samples per
-/// symbol from its "Sort by top of stack" section.
+/// Profiles `splot args` with macOS `sample` and returns self-time samples per symbol from its "Sort by top of stack" section.
 fn sample_macos(splot: &Path, args: &[OsString], report: &Path) -> Result<Vec<(String, f64)>> {
     let mut child = Command::new(splot)
         .args(args)
@@ -480,8 +450,7 @@ fn sample_macos(splot: &Path, args: &[OsString], report: &Path) -> Result<Vec<(S
         .collect())
 }
 
-/// Profiles `splot args` with Linux `perf` and returns the self-time share per
-/// symbol.
+/// Profiles `splot args` with Linux `perf` and returns the self-time share per symbol.
 fn sample_perf(splot: &Path, args: &[OsString], data: &Path) -> Result<Vec<(String, f64)>> {
     let record = Command::new("perf")
         .arg("record")
@@ -523,7 +492,6 @@ fn sample_perf(splot: &Path, args: &[OsString], data: &Path) -> Result<Vec<(Stri
 #[cfg(test)]
 mod tests {
     use super::{kernel_matches, synthetic_y4m};
-
     #[test]
     fn kernel_keys_match_demangled_and_mangled_names() {
         let v0 = "_RNvNtNtCs1_12splot_encode7kernels17forward_transform12forward_simd";
@@ -549,7 +517,6 @@ mod tests {
             assert!(!kernel_matches(function, "quantize::"), "{function}");
         }
     }
-
     #[test]
     fn synthetic_clip_has_header_and_full_frames() {
         let clip = synthetic_y4m(16, 8, 2);

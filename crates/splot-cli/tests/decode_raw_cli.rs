@@ -20,9 +20,7 @@ fn expected_minimal_raw() -> Vec<u8> {
 #[test]
 fn decode_explicit_raw_output_format_requires_output_path() {
     let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-
     let out = splot(&["decode", "--output-format", "raw", input.to_str().unwrap()]);
-
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -36,7 +34,6 @@ fn decode_explicit_raw_output_format_requires_output_path() {
 fn decode_explicit_raw_success_for_minimal_fixture() {
     let input = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
     let output = temp_output("raw");
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -45,7 +42,6 @@ fn decode_explicit_raw_success_for_minimal_fixture() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     assert!(out.stderr.is_empty(), "stderr was not empty");
@@ -74,7 +70,6 @@ fn decode_raw_skip_film_grain_leaves_the_grain_out() {
             &mut expected,
         )
         .unwrap();
-
     let skipped = decode(&["--skip-film-grain"]);
     assert_eq!(skipped, expected);
     assert_ne!(skipped, decode(&[]));
@@ -84,7 +79,6 @@ fn decode_raw_skip_film_grain_leaves_the_grain_out() {
 #[test]
 fn decode_raw_writes_to_null_device() {
     let input = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -93,7 +87,6 @@ fn decode_raw_writes_to_null_device() {
         "-o",
         "/dev/null",
     ]);
-
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     assert!(out.stderr.is_empty(), "stderr was not empty");
@@ -103,7 +96,6 @@ fn decode_raw_writes_to_null_device() {
 fn decode_empty_ivf_creates_empty_raw_output() {
     let input = temp_input("ivf", &empty_avmenc_ivf());
     let output = temp_output("raw");
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -112,7 +104,6 @@ fn decode_empty_ivf_creates_empty_raw_output() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     assert!(out.stderr.is_empty(), "stderr was not empty");
@@ -126,7 +117,6 @@ fn decode_raw_success_replaces_existing_output_and_cleans_temp_file() {
     let output = dir.join("out.raw");
     std::fs::write(&output, b"old raw bytes").expect("write temporary output sentinel");
     let before_entries = read_dir_names(&dir);
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -135,7 +125,6 @@ fn decode_raw_success_replaces_existing_output_and_cleans_temp_file() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     assert!(out.stderr.is_empty(), "stderr was not empty");
@@ -149,7 +138,6 @@ fn decode_out_of_tier_raw_text_mode_emits_unsupported_feature_without_touching_o
     let output = temp_output("raw");
     let original_output = b"existing raw output sentinel";
     std::fs::write(&output, original_output).expect("write temporary output sentinel");
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -158,7 +146,6 @@ fn decode_out_of_tier_raw_text_mode_emits_unsupported_feature_without_touching_o
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -187,7 +174,6 @@ fn decode_raw_source_error_wins_before_missing_output_parent() {
     let root = temp_dir("source-error-before-output-root");
     let missing_parent = root.join("missing");
     let output = missing_parent.join("out.raw");
-
     let out = splot(&[
         "decode",
         "--json",
@@ -197,7 +183,6 @@ fn decode_raw_source_error_wins_before_missing_output_parent() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stderr.is_empty(), "stderr was not empty");
     assert!(
@@ -235,7 +220,6 @@ fn decode_raw_outputs_are_thread_deterministic() {
         std::fs::read(&output).unwrap()
     };
     let expected = expected_minimal_raw();
-
     assert_eq!(decode("1"), expected);
     assert_eq!(decode("auto"), expected);
     assert_eq!(decode("2"), expected);
@@ -270,7 +254,6 @@ fn decode_raw_outputs_are_frame_delay_deterministic() {
         std::fs::read(&output).unwrap()
     };
     let expected = expected_minimal_raw();
-
     assert_eq!(decode("1"), expected);
     assert_eq!(decode("2"), expected);
     assert_eq!(decode("auto"), expected);
@@ -282,7 +265,6 @@ fn decode_raw_missing_output_parent_emits_output_error_json() {
     let dir = temp_dir("missing-output-parent-root");
     let missing_parent = dir.join("missing");
     let output = missing_parent.join("out.raw");
-
     let out = splot(&[
         "decode",
         "--json",
@@ -292,7 +274,6 @@ fn decode_raw_missing_output_parent_emits_output_error_json() {
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stderr.is_empty(), "stderr was not empty");
     assert!(
@@ -324,7 +305,6 @@ fn decode_raw_directory_output_path_emits_output_error_text_and_cleans_temp_file
     let output = parent.join("already-dir.raw");
     std::fs::create_dir(&output).expect("create directory at output path");
     let before_entries = read_dir_names(&parent);
-
     let out = splot(&[
         "decode",
         "--output-format",
@@ -333,7 +313,6 @@ fn decode_raw_directory_output_path_emits_output_error_text_and_cleans_temp_file
         "-o",
         output.to_str().unwrap(),
     ]);
-
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -391,7 +370,6 @@ fn decode_temporal_layer_and_output_mask_flags_match_library() {
             .unwrap();
         assert_eq!(std::fs::read(&output).unwrap(), expected);
     }
-
     let sparse = conformance_vector("syn-tlayer4-sparse-dependencies.obu");
     let sparse_bytes = std::fs::read(&sparse).unwrap();
     for (mask_arg, mask) in [("4", 4u8), ("0x8", 8u8)] {
@@ -449,7 +427,6 @@ fn decode_embedded_layer_and_output_mask_flags_match_decode_options() {
     let bytes = std::fs::read(&input).unwrap();
     let context =
         splot_decode::DecodeContext::new(splot_decode::DecodeRuntimeConfig::default()).unwrap();
-
     for (args_extra, selection) in [
         (
             &["--embedded-layer", "all"][..],
@@ -526,7 +503,6 @@ fn decode_extended_layer_and_output_mask_flags_match_decode_options() {
     let iso_bytes = std::fs::read(&iso_input).unwrap();
     let context =
         splot_decode::DecodeContext::new(splot_decode::DecodeRuntimeConfig::default()).unwrap();
-
     for (args_extra, selection) in [
         (
             &["--extended-layer", "3"][..],
@@ -570,7 +546,6 @@ fn decode_extended_layer_and_output_mask_flags_match_decode_options() {
             .unwrap();
         assert_eq!(std::fs::read(&output).unwrap(), expected);
     }
-
     let mixed_input = conformance_vector("syn-xlayer3-7-layered-mixed.obu");
     let mixed_bytes = std::fs::read(&mixed_input).unwrap();
     let mixed_out = temp_output("raw");
@@ -603,7 +578,6 @@ fn decode_extended_layer_and_output_mask_flags_match_decode_options() {
         )
         .unwrap();
     assert_eq!(std::fs::read(&mixed_out).unwrap(), expected_3d);
-
     for (fmt, ext, flag, extra_args) in [
         ("raw", "raw", "--extended-layer", &[][..]),
         (
@@ -625,7 +599,6 @@ fn decode_extended_layer_and_output_mask_flags_match_decode_options() {
             "stderr was: {stderr}"
         );
     }
-
     let rej_mask = temp_output("raw");
     let out = splot(&[
         "decode",
@@ -672,7 +645,6 @@ fn decode_operating_point_selection_and_conflict_flags() {
         splot_decode::ThreadCount::from(1usize),
     ))
     .unwrap();
-
     let out_raw = temp_output("raw");
     let res = splot(&[
         "decode",
@@ -704,7 +676,6 @@ fn decode_operating_point_selection_and_conflict_flags() {
         )
         .unwrap();
     assert_eq!(std::fs::read(&out_raw).unwrap(), expected_raw);
-
     for (flag_val, op, expected_frames) in [
         (
             "global:0:0",
@@ -760,7 +731,6 @@ fn decode_operating_point_selection_and_conflict_flags() {
                 "missing frame digest for {flag_val} in stdout: {stdout}"
             );
         }
-
         let rej_raw = temp_output("raw");
         let raw_fail = splot(&[
             "decode",
@@ -778,7 +748,6 @@ fn decode_operating_point_selection_and_conflict_flags() {
                 .contains("multiple_extended_layers_flat_output")
         );
     }
-
     for bad_args in [
         &["--output-format", "hash", "--operating-point", "bad"][..],
         &[

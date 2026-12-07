@@ -56,16 +56,28 @@ impl TwoFrameRefs {
         }
     }
 
-    fn view(&self) -> FrameReferenceStateView<'_> {
-        FrameReferenceStateView::from_slots_with_base_q_idx(
-            &self.valid,
-            &self.hints,
-            &self.widths,
-            &self.heights,
-            &self.base_q,
-        )
-        .with_single_layer_order_hint_state(&self.hints, &self.hidden, &self.shown)
-        .with_primary_reference_state(&self.counters, &self.hidden)
+    fn view(&self) -> ReferenceHeaderState {
+        let mut state = ReferenceHeaderState::empty(8);
+        for i in 0..8 {
+            state.counters[i] = self.counters[i];
+            if self.valid[i] {
+                let mut facts = splot_core::headers::frame::RefSlotFacts::minimal(
+                    self.widths[i],
+                    self.heights[i],
+                    self.hints[i],
+                );
+                facts.base_q_idx = self.base_q[i];
+                facts.implicit_output_frame = self.hidden[i];
+                facts.immediate_output_frame = self.shown[i];
+                facts.frame_type = if self.hidden[i] {
+                    FrameType::Inter
+                } else {
+                    FrameType::Key
+                };
+                state.slots[i] = splot_core::headers::frame::RefSlotState::Valid(facts);
+            }
+        }
+        state
     }
 }
 
@@ -77,8 +89,8 @@ fn seq_header_id_round_trips_across_all_frame_and_mfh_builders() {
     for id in [0u8, 1, 7, (MAX_SEQ_NUM - 1) as u8] {
         let seq = build_encoder_sequence_header(&stream_params(id)).unwrap();
         assert_eq!(seq.general.seq_header_id.get(), id);
-        let view = CoreSeqView::from_sequence(&seq).unwrap();
-        assert_eq!(view.seq_header_id.get(), id);
+        let view = seq.clone();
+        assert_eq!(view.general.seq_header_id.get(), id);
 
         let clk = build_key_frame_header(
             &view,
@@ -301,7 +313,7 @@ fn seq_header_id_negative_and_eof_cases_fail() {
     }
 
     let seq = build_encoder_sequence_header(&stream_params(15)).unwrap();
-    let view = CoreSeqView::from_sequence(&seq).unwrap();
+    let view = seq.clone();
     let clk = build_key_frame_header(
         &view,
         80,

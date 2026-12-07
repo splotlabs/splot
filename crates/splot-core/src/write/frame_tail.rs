@@ -1,19 +1,16 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 frame-header **intra-tail** writers (`ENC-BITSTREAM-WRITER`) — the inverses of the
-//! § 5.18.8.1 / § 5.18.10.1 / § 5.18.2 intra-tail parsers in [`crate::headers::frame`]:
+//! AV2 frame-header intra-tail writers (§ 5.18.8.1 / § 5.18.10.1 / § 5.18.2, `ENC-BITSTREAM-WRITER`).
 
 use crate::headers::frame::{FilmGrainConfig, FrameHeaderTail, FrameTailInput, TxMode};
 use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteError, WriteResult};
+use crate::write::error::{WriteError, WriteResult, reject_fh};
 
 const FGM_ID_MAX_PLUS_1: u8 = 8;
 const REDUCED_TX_SET_MAX_PLUS_1: u8 = 4;
 
-/// Writes `read_tx_mode()` (AV2 v1.0.0 § 5.18.8.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-8-1`), the inverse of
-/// [`crate::headers::frame::read_tx_mode`].
+/// Writes `read_tx_mode()` (AV2 v1.0.0 § 5.18.8.1), the inverse of [`crate::headers::frame::read_tx_mode`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -23,24 +20,16 @@ pub fn write_tx_mode(
     coded_lossless: bool,
 ) -> WriteResult<()> {
     if coded_lossless {
-        if tx_mode != TxMode::Only4x4 {
-            return Err(WriteError::NonCanonicalFrameHeader { what: "tx_mode" });
-        }
-        return Ok(());
+        return reject_fh(tx_mode != TxMode::Only4x4, "tx_mode");
     }
-    let bit = match tx_mode {
-        TxMode::Largest => 0,
-        TxMode::Select => 1,
-        TxMode::Only4x4 => {
-            return Err(WriteError::NonCanonicalFrameHeader { what: "tx_mode" });
-        }
-    };
-    writer.write_bit(bit)
+    match tx_mode {
+        TxMode::Largest => writer.write_bit(0),
+        TxMode::Select => writer.write_bit(1),
+        TxMode::Only4x4 => Err(WriteError::NonCanonicalFrameHeader { what: "tx_mode" }),
+    }
 }
 
-/// Writes `film_grain_config()` (AV2 v1.0.0 § 5.18.10.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-10-1`), the inverse of
-/// [`crate::headers::frame::parse_film_grain_config`].
+/// Writes `film_grain_config()` (AV2 v1.0.0 § 5.18.10.1), the inverse of [`crate::headers::frame::parse_film_grain_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -49,68 +38,35 @@ pub fn write_film_grain_config(
     fg: &FilmGrainConfig,
     input: &FrameTailInput,
 ) -> WriteResult<()> {
-    check_film_grain_encodable(*fg, *input)?;
-
-    let grain_gated_off = !input.film_grain_params_present
-        || (!input.immediate_output_frame && !input.implicit_output_frame);
-    if !grain_gated_off && !input.single_picture_header_flag {
-        writer.write_flag(fg.apply_grain)?;
-    }
-
-    if fg.apply_grain {
-        if let Some(fgm_id) = fg.fgm_id {
-            writer.write_bits_u8(fgm_id, 3)?;
+    writer.draft(|w| {
+        let gated_off = !input.film_grain_params_present
+            || (!input.immediate_output_frame && !input.implicit_output_frame);
+        if gated_off {
+            reject_fh(fg.apply_grain, "film_grain_apply_grain")?;
+        } else if input.single_picture_header_flag {
+            reject_fh(!fg.apply_grain, "film_grain_apply_grain")?;
+        } else {
+            w.write_flag(fg.apply_grain)?;
         }
-        if let Some(grain_seed) = fg.grain_seed {
-            writer.write_bits(u32::from(grain_seed), 16)?;
-        }
-    }
-    Ok(())
-}
-
-fn check_film_grain_encodable(fg: FilmGrainConfig, input: FrameTailInput) -> WriteResult<()> {
-    let grain_gated_off = !input.film_grain_params_present
-        || (!input.immediate_output_frame && !input.implicit_output_frame);
-    if grain_gated_off {
         if fg.apply_grain {
-            return Err(WriteError::NonCanonicalFrameHeader {
-                what: "film_grain_apply_grain",
-            });
+            let (Some(fgm_id), Some(grain_seed)) = (fg.fgm_id, fg.grain_seed) else {
+                return Err(WriteError::NonCanonicalFrameHeader {
+                    what: "film_grain_fields",
+                });
+            };
+            reject_fh(fgm_id >= FGM_ID_MAX_PLUS_1, "film_grain_fgm_id")?;
+            w.write_bits_u8(fgm_id, 3)?;
+            w.write_bits(u32::from(grain_seed), 16)
+        } else {
+            reject_fh(
+                fg.fgm_id.is_some() || fg.grain_seed.is_some(),
+                "film_grain_fields",
+            )
         }
-    } else if input.single_picture_header_flag && !fg.apply_grain {
-        return Err(WriteError::NonCanonicalFrameHeader {
-            what: "film_grain_apply_grain",
-        });
-    }
-
-    if fg.apply_grain {
-        let Some(fgm_id) = fg.fgm_id else {
-            return Err(WriteError::NonCanonicalFrameHeader {
-                what: "film_grain_fields",
-            });
-        };
-        if fg.grain_seed.is_none() {
-            return Err(WriteError::NonCanonicalFrameHeader {
-                what: "film_grain_fields",
-            });
-        }
-        if fgm_id >= FGM_ID_MAX_PLUS_1 {
-            return Err(WriteError::NonCanonicalFrameHeader {
-                what: "film_grain_fgm_id",
-            });
-        }
-    } else if fg.fgm_id.is_some() || fg.grain_seed.is_some() {
-        return Err(WriteError::NonCanonicalFrameHeader {
-            what: "film_grain_fields",
-        });
-    }
-    Ok(())
+    })
 }
 
-/// Writes the § 5.18.2 intra tail (AV2 v1.0.0 § 5.18.2,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`), the inverse of
-/// [`crate::headers::frame::parse_intra_tail`]: `read_tx_mode()`, the no-bit intra inferences,
-/// `reduced_tx_set` `f(2)`, and `film_grain_config()`.
+/// Writes the § 5.18.2 intra tail, the inverse of [`crate::headers::frame::parse_intra_tail`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -119,38 +75,23 @@ pub fn write_intra_tail(
     tail: &FrameHeaderTail,
     input: &FrameTailInput,
 ) -> WriteResult<()> {
-    check_intra_tail_encodable(tail, *input)?;
-
-    write_tx_mode(writer, tail.tx_mode, input.coded_lossless)?;
-    writer.write_bits_u8(tail.reduced_tx_set, 2)?;
-    write_film_grain_config(writer, &tail.film_grain, input)?;
-    Ok(())
-}
-
-fn check_intra_tail_encodable(tail: &FrameHeaderTail, input: FrameTailInput) -> WriteResult<()> {
-    if tail.reference_select
-        || tail.skip_mode_present
-        || tail.allow_bawp
-        || tail.allow_warpmv_mode
-        || tail.use_global_motion
-    {
-        return Err(WriteError::NonCanonicalFrameHeader {
-            what: "intra_tail_inference",
-        });
-    }
-    if tail.reduced_tx_set >= REDUCED_TX_SET_MAX_PLUS_1 {
-        return Err(WriteError::NonCanonicalFrameHeader {
-            what: "reduced_tx_set",
-        });
-    }
-    if input.coded_lossless && tail.tx_mode != TxMode::Only4x4 {
-        return Err(WriteError::NonCanonicalFrameHeader { what: "tx_mode" });
-    }
-    if !input.coded_lossless && tail.tx_mode == TxMode::Only4x4 {
-        return Err(WriteError::NonCanonicalFrameHeader { what: "tx_mode" });
-    }
-    check_film_grain_encodable(tail.film_grain, input)?;
-    Ok(())
+    writer.draft(|w| {
+        reject_fh(
+            tail.reference_select
+                || tail.skip_mode_present
+                || tail.allow_bawp
+                || tail.allow_warpmv_mode
+                || tail.use_global_motion,
+            "intra_tail_inference",
+        )?;
+        reject_fh(
+            tail.reduced_tx_set >= REDUCED_TX_SET_MAX_PLUS_1,
+            "reduced_tx_set",
+        )?;
+        write_tx_mode(w, tail.tx_mode, input.coded_lossless)?;
+        w.write_bits_u8(tail.reduced_tx_set, 2)?;
+        write_film_grain_config(w, &tail.film_grain, input)
+    })
 }
 
 #[cfg(test)]

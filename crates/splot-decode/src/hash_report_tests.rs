@@ -6,7 +6,6 @@ use super::*;
 #[test]
 fn raw_intermediate_report_uses_stable_contract_fields() {
     let report = DecodeHashReport::raw_intermediate_output("threads=1", Vec::new());
-
     assert_eq!(report.contract_id, "splot.decode.hash_report");
     assert_eq!(report.contract_version, 1);
     assert_eq!(
@@ -36,7 +35,6 @@ fn stable_string_identifiers_match_output_contract() {
 fn raw_intermediate_hash_entry_uses_stable_identifiers() {
     let digest = "0".repeat(DECODE_HASH_REPORT_SHA256_DIGEST_HEX_LEN);
     let entry = DecodeHashEntry::raw_intermediate_output_sha256(digest.clone());
-
     assert_eq!(entry.variant, DecodeOutputVariant::RawIntermediateOutput);
     assert_eq!(entry.algorithm_id, DECODE_HASH_REPORT_HASH_ALGORITHM_ID);
     assert_eq!(entry.byte_stream_id, DECODE_HASH_REPORT_BYTE_STREAM_ID);
