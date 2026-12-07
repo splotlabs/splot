@@ -47,24 +47,15 @@ fn frame_max_drl_bits_round_trips_the_reference_quniform_code_for_all_defaults()
     for seq_minus_1 in 0u32..=4 {
         for frame_minus_1 in 0u32..=4 {
             let mut bits = Bits::default();
-            bits.bit(1); // signal_primary_ref_frame
-            bits.bit(0); // disable_cross_frame_cdf_init
-            bits.f(2, 3); // primary_ref_frame
-            bits.f(0, 8); // refresh_frame_flags
-            bits.bit(1); // frame_explicit_ref_frame_map
-            bits.f(1, 3); // num_total_refs
-            bits.f(0, 3); // ref_frame_idx[0]
-            bits.bit(0); // use_ref_frame_mvs
-            bits.bit(0); // allow_intrabc
+            crate::test_bits::tbits! { bits; raw("10"), f(2, 3), f(0, 8), bit(1), f(1, 3) }
+            crate::test_bits::tbits! { bits; f(0, 3), raw("00") }
             if frame_minus_1 == seq_minus_1 {
                 bits.bit(0);
             } else {
-                bits.bit(1);
-                bits.f(frame_minus_1 - u32::from(frame_minus_1 > seq_minus_1), 2);
+                crate::test_bits::tbits! { bits; bit(1) }
+                crate::test_bits::tbits! { bits; f(frame_minus_1 - u32::from(frame_minus_1 > seq_minus_1), 2) }
             }
-            bits.bit(1); // use_qtr_precision_mv
-            bits.bit(1); // is_filter_switchable sentinel
-            bits.bit(0); // disable_cdf_update
+            bits.raw("110");
             let expected_consumed = bits.bit_len() as u64;
             let data = bits.into_bytes();
             let mut reader = BitReader::new(&data, ByteOffset::new(0));
@@ -103,20 +94,12 @@ fn inter_mv_precision_paths_preserve_following_bit_alignment() {
     ];
     for (force_integer_mv, precision_bits, expected, code) in cases {
         let mut bits = Bits::default();
-        bits.bit(1); // signal_primary_ref_frame
-        bits.bit(0); // disable_cross_frame_cdf_init
-        bits.f(2, 3); // primary_ref_frame
-        bits.f(0, 8); // refresh_frame_flags
-        bits.bit(1); // frame_explicit_ref_frame_map
-        bits.f(1, 3); // num_total_refs
-        bits.f(0, 3); // ref_frame_idx[0]
-        bits.bit(0); // use_ref_frame_mvs
-        bits.bit(0); // allow_intrabc
+        crate::test_bits::tbits! { bits; raw("10"), f(2, 3), f(0, 8), bit(1), f(1, 3), f(0, 3) }
+        bits.raw("00");
         for &bit in precision_bits {
             bits.bit(bit);
         }
-        bits.bit(1); // is_filter_switchable sentinel immediately after precision
-        bits.bit(0); // disable_cdf_update
+        bits.raw("10");
         let expected_consumed = bits.bit_len() as u64;
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
@@ -131,7 +114,6 @@ fn inter_mv_precision_paths_preserve_following_bit_alignment() {
         let mut control = InterControl::default();
         parse_inter_control_into(&mut reader, &seq, &inter_ctx(), None, false, &mut control)
             .unwrap();
-
         assert_eq!(control.mv_precision, Some(expected));
         assert_eq!(expected.av2_code(), code);
         assert_eq!(control.force_integer_mv, Some(force_integer_mv));
@@ -148,28 +130,14 @@ fn inter_mv_precision_paths_preserve_following_bit_alignment() {
 #[test]
 fn inter_explicit_map_parses_through_to_shared_tail() {
     let mut bits = Bits::default();
-    bits.bit(1); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init (not TIP)
-    bits.f(2, 3); // primary_ref_frame
-    bits.f(0b1010_1010, 8); // refresh_frame_flags f(NumRefFrames)
-    bits.bit(1); // frame_explicit_ref_frame_map (seq explicit_ref_frame_map)
-    bits.f(2, 3); // num_total_refs
-    bits.f(3, 3); // ref_frame_idx[0]
-    bits.f(5, 3); // ref_frame_idx[1]
-    bits.bit(0); // use_ref_frame_mvs = 0
-    bits.bit(0); // intrabc_params(): allow_intrabc = 0 (one bit)
-    bits.bit(0); // use_qtr_precision_mv = 0
-    bits.bit(0); // allow_high_precision_mv = 0 -> HALF_PEL
-    bits.bit(0); // is_filter_switchable = 0
-    bits.f(2, 2); // interpolation_filter = 2 (EIGHTTAP_SHARP)
-    bits.bit(0); // disable_cdf_update f(1) (mirror :5041), just before the shared tail.
+    crate::test_bits::tbits! { bits; raw("10"), f(2, 3), f(0b1010_1010, 8), bit(1), f(2, 3) }
+    crate::test_bits::tbits! { bits; f(3, 3), f(5, 3), raw("00000"), f(2, 2), bit(0) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let seq = inter_seq();
     let ctx = inter_ctx();
     let mut control = InterControl::default();
     parse_inter_control_into(&mut reader, &seq, &ctx, None, false, &mut control).unwrap();
-
     assert_eq!(control.signal_primary_ref_frame, Some(true));
     assert_eq!(control.primary_ref_frame, Some(2));
     assert_eq!(control.refresh_frame_flags, Some(0b1010_1010));
@@ -199,11 +167,7 @@ fn inter_explicit_map_parses_through_to_shared_tail() {
 #[test]
 fn bridge_overwrite_uses_short_refresh_flag_syntax() {
     let mut bits = Bits::default();
-    bits.bit(1); // bridge_frame_overwrite_flag
-    bits.bit(1); // has_refresh_frame_flags
-    bits.f(5, 3); // frame_to_refresh
-    bits.f(1920 - 1, 12); // bridge_frame_width_minus_1
-    bits.f(1080 - 1, 12); // bridge_frame_height_minus_1
+    crate::test_bits::tbits! { bits; raw("11"), f(5, 3), f(1920 - 1, 12), f(1080 - 1, 12) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
@@ -222,47 +186,24 @@ fn bridge_overwrite_uses_short_refresh_flag_syntax() {
     let state = test_ref_state(&[(2, 1280, 720, 0, 0)]);
     let mut control = InterControl::default();
     parse_inter_control_into(&mut reader, &seq, &ctx, Some(&state), false, &mut control).unwrap();
-
     assert_eq!(control.refresh_frame_flags, Some(1 << 5));
     assert_eq!(control.frame_size, Some(FrameSize::new(1280, 720)));
     assert_eq!(control.stop, Some(InterStop::BruInactiveOrBridgeReturn));
     assert_eq!(reader.consumed_bits(), 29);
 }
 
-/// AV2 § 5.18.2 (mirror :5039-5043): on the ordinary inter / switch path (TipFrameMode
-/// disabled, `!bru_inactive`, `!IsBridge`), the control region reads `disable_cdf_update`
-/// f(1) — the `else` arm of `if ( TipFrameMode == TIP_FRAME_AS_OUTPUT || bru_inactive ||
-/// IsBridge )` — immediately before the shared-tail `tile_info()` (mirror :5183). On the
-/// `ReachedSharedTail` stop the parser must consume that bit and record it, so the shared
-/// tail starts at the exact bit position. Asserts the consumed-bit count and the recorded
-/// flag for both `disable_cdf_update` values. (Pre-fix the bit was not consumed: the
-/// consumed count was one short and `disable_cdf_update` stayed `None`, so the shared tail
-/// would have started one bit early.)
 fn reached_shared_tail_consumes_disable_cdf_update(disable_cdf_update_bit: u8) {
     const BITS_BEFORE_DISABLE_CDF_UPDATE: u64 = 30;
     let mut bits = Bits::default();
-    bits.bit(1); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init (not TIP)
-    bits.f(2, 3); // primary_ref_frame
-    bits.f(0b1010_1010, 8); // refresh_frame_flags f(NumRefFrames)
-    bits.bit(1); // frame_explicit_ref_frame_map (seq explicit_ref_frame_map)
-    bits.f(2, 3); // num_total_refs
-    bits.f(3, 3); // ref_frame_idx[0]
-    bits.f(5, 3); // ref_frame_idx[1]
-    bits.bit(0); // use_ref_frame_mvs = 0
-    bits.bit(0); // intrabc_params(): allow_intrabc = 0
-    bits.bit(0); // use_qtr_precision_mv = 0
-    bits.bit(0); // allow_high_precision_mv = 0 -> HALF_PEL
-    bits.bit(0); // is_filter_switchable = 0
-    bits.f(2, 2); // interpolation_filter = 2
-    bits.bit(disable_cdf_update_bit); // disable_cdf_update f(1) (mirror :5041)
+    crate::test_bits::tbits! { bits; raw("10"), f(2, 3), f(0b1010_1010, 8), bit(1), f(2, 3) }
+    crate::test_bits::tbits! { bits; f(3, 3), f(5, 3), raw("00000"), f(2, 2) }
+    bits.bit(disable_cdf_update_bit);
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let seq = inter_seq();
     let ctx = inter_ctx();
     let mut control = InterControl::default();
     parse_inter_control_into(&mut reader, &seq, &ctx, None, false, &mut control).unwrap();
-
     assert_eq!(control.stop, Some(InterStop::ReachedSharedTail));
     assert_eq!(
         control.disable_cdf_update,
@@ -281,27 +222,12 @@ fn reached_shared_tail_consumes_disable_cdf_update_one() {
     reached_shared_tail_consumes_disable_cdf_update(1);
 }
 
-/// Builds the explicit-map inter prefix up to (and not including) the
-/// `frame_opfl_refine_type()` reads, with `num_total_refs == 1` so the TIP gate / tmvp
-/// reads stay absent. The caller appends the `opfl_refine_type` / `opfl_refine_all` bits.
 fn opfl_refine_prefix(bits: &mut Bits) {
-    bits.bit(0); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init (not TIP)
-    bits.f(0, 8); // refresh_frame_flags f(NumRefFrames)
-    bits.bit(1); // frame_explicit_ref_frame_map
-    bits.f(1, 3); // num_total_refs = 1
-    bits.f(0, 3); // ref_frame_idx[0]
-    bits.bit(0); // use_ref_frame_mvs = 0 (num_total_refs == 1 -> no tmvp)
+    crate::test_bits::tbits! { bits; raw("00"), f(0, 8), bit(1), f(1, 3), f(0, 3), bit(0) }
 }
 
-/// Appends the inter tail after `frame_opfl_refine_type()`: screen_content / intrabc /
-/// MV-precision / interpolation-filter, converging into the shared tail.
 fn opfl_refine_tail(bits: &mut Bits) {
-    bits.bit(0); // intrabc_params(): allow_intrabc = 0
-    bits.bit(0); // use_qtr_precision_mv = 0
-    bits.bit(0); // allow_high_precision_mv = 0 -> HALF_PEL
-    bits.bit(1); // is_filter_switchable = 1 (no interpolation_filter f(2))
-    bits.bit(0); // disable_cdf_update f(1) (mirror :5041), just before the shared tail.
+    bits.raw("00010");
 }
 
 #[test]
@@ -311,7 +237,7 @@ fn opfl_refine_auto_preserves_following_bit_alignment() {
         opfl_refine_prefix(&mut bits);
         bits.bit(switchable);
         if switchable == 0 {
-            bits.bit(0); // opfl_refine_all
+            bits.bit(0);
         }
         opfl_refine_tail(&mut bits);
         let data = bits.into_bytes();
@@ -336,9 +262,7 @@ fn opfl_refine_auto_preserves_following_bit_alignment() {
 #[test]
 fn inter_implicit_map_stops_unmodeled() {
     let mut bits = Bits::default();
-    bits.bit(0); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init
-    bits.f(0, 8); // refresh_frame_flags f(8)
+    crate::test_bits::tbits! { bits; raw("00"), f(0, 8) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
@@ -351,23 +275,10 @@ fn inter_implicit_map_stops_unmodeled() {
     assert_eq!(control.stop, Some(InterStop::UnmodeledDerivation));
 }
 
-/// AV2 § 7.7 — the implicit reference map (`!explicitRefFrameMap`) is modeled when the
-/// reference state proves exactly one valid slot: `get_ref_frames()` derives
-/// `NumTotalRefs == 1`, `ref_frame_idx == [theSlot]` (no bits), and the control region
-/// parses through to the shared tail. (The fixture-bytes end-to-end proof lives in
-/// info.rs::frame_header_core_inter_implicit_map_reaches_shared_tail_on_fixture.)
 #[test]
 fn inter_implicit_map_one_valid_slot_reaches_shared_tail() {
     let mut bits = Bits::default();
-    bits.bit(0); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init
-    bits.f(0, 8); // refresh_frame_flags f(8)
-    bits.bit(0); // use_ref_frame_mvs = 0
-    bits.bit(0); // intrabc_params(): allow_intrabc = 0
-    bits.bit(0); // use_qtr_precision_mv = 0
-    bits.bit(0); // allow_high_precision_mv = 0 -> HALF_PEL
-    bits.bit(1); // is_filter_switchable = 1
-    bits.bit(0); // disable_cdf_update f(1), just before the shared tail
+    crate::test_bits::tbits! { bits; raw("00"), f(0, 8), raw("000010") }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
@@ -389,15 +300,7 @@ fn inter_implicit_map_one_valid_slot_reaches_shared_tail() {
 #[test]
 fn inter_implicit_map_no_valid_slot_reaches_shared_tail_with_zero_refs() {
     let mut bits = Bits::default();
-    bits.bit(0); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init
-    bits.f(0, 8); // refresh_frame_flags f(8)
-    bits.bit(0); // use_ref_frame_mvs = 0
-    bits.bit(0); // allow_intrabc = 0
-    bits.bit(0); // use_qtr_precision_mv = 0
-    bits.bit(0); // allow_high_precision_mv = 0 -> HALF_PEL
-    bits.bit(1); // is_filter_switchable = 1
-    bits.bit(0); // disable_cdf_update f(1)
+    crate::test_bits::tbits! { bits; raw("00"), f(0, 8), raw("000010") }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
@@ -414,16 +317,7 @@ fn inter_implicit_map_no_valid_slot_reaches_shared_tail_with_zero_refs() {
 #[test]
 fn inter_implicit_map_two_valid_slots_with_base_q_idx_ranks_exact() {
     let mut bits = Bits::default();
-    bits.bit(0); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init (not TIP)
-    bits.f(0, 8); // refresh_frame_flags f(NumRefFrames)
-    bits.bit(0); // use_ref_frame_mvs = 0 (NumTotalRefs > 1, but mvs off -> no tmvp bits)
-    bits.bit(0); // intrabc_params(): allow_intrabc = 0
-    bits.bit(0); // use_qtr_precision_mv = 0
-    bits.bit(0); // allow_high_precision_mv = 0 -> HALF_PEL
-    bits.bit(0); // is_filter_switchable = 0
-    bits.f(2, 2); // interpolation_filter = 2
-    bits.bit(0); // disable_cdf_update f(1)
+    crate::test_bits::tbits! { bits; raw("00"), f(0, 8), raw("00000"), f(2, 2), bit(0) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
@@ -441,9 +335,7 @@ fn inter_implicit_map_two_valid_slots_with_base_q_idx_ranks_exact() {
 #[test]
 fn inter_implicit_map_two_valid_slots_without_order_hint_stops_unmodeled() {
     let mut bits = Bits::default();
-    bits.bit(0); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init
-    bits.f(0, 8); // refresh_frame_flags f(8)
+    crate::test_bits::tbits! { bits; raw("00"), f(0, 8) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
@@ -506,17 +398,8 @@ fn inter_implicit_map_intersects_ras_and_allowed_frames_masks() {
 #[test]
 fn inter_ref_idx_out_of_buffer_range_is_flagged() {
     let mut bits = Bits::default();
-    bits.bit(0); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init
-    bits.f(0, 20); // refresh_frame_flags f(NumRefFrames == 20)
-    bits.bit(1); // frame_explicit_ref_frame_map
-    bits.f(1, 3); // num_total_refs = 1
-    bits.f(17, 5); // ref_frame_idx[0] = 17 (>= NUM_REF_FRAMES 16)
-    bits.bit(0); // use_ref_frame_mvs (num_total_refs == 1 -> no tmvp)
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // use_qtr_precision_mv
-    bits.bit(0); // allow_high_precision_mv
-    bits.bit(1); // is_filter_switchable
+    crate::test_bits::tbits! { bits; raw("00"), f(0, 20), bit(1), f(1, 3), f(17, 5) }
+    bits.raw("00001");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
@@ -529,25 +412,10 @@ fn inter_ref_idx_out_of_buffer_range_is_flagged() {
     assert_eq!(control.stop, Some(InterStop::ReachedSharedTail));
 }
 
-/// AV2 § 6.17.2 (mirror :4605-4606). With a non-power-of-two NumRefFrames the
-/// read width `CeilLog2(NumRefFrames)` over-covers the active slot range, so an encoded
-/// `ref_frame_idx[i]` can exceed `NumRefFrames - 1` while still fitting the buffer bound
-/// of 16. RefValid is defined only over `0..NumRefFrames-1`, so such an index is an
-/// unconditional violation. NumRefFrames == 6 -> 3-bit ref_frame_idx (values 0..7); an
-/// idx of 7 is >= 6 and must be flagged even though it is < NUM_REF_FRAMES (16).
 fn parse_ref_idx_with_num_ref_frames_6(idx: u32) -> InterControl {
     let mut bits = Bits::default();
-    bits.bit(0); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init
-    bits.f(0, 6); // refresh_frame_flags f(NumRefFrames == 6)
-    bits.bit(1); // frame_explicit_ref_frame_map
-    bits.f(1, 3); // num_total_refs = 1
-    bits.f(idx, 3); // ref_frame_idx[0] f(CeilLog2(6) == 3)
-    bits.bit(0); // use_ref_frame_mvs (num_total_refs == 1 -> no tmvp)
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // use_qtr_precision_mv
-    bits.bit(0); // allow_high_precision_mv
-    bits.bit(1); // is_filter_switchable
+    crate::test_bits::tbits! { bits; raw("00"), f(0, 6), bit(1), f(1, 3), f(idx, 3) }
+    bits.raw("00001");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
@@ -585,15 +453,9 @@ fn inter_ref_idx_within_active_num_ref_frames_is_silent() {
 #[test]
 fn switch_frame_infers_primary_ref_none_and_reads_explicit_map() {
     let mut bits = Bits::default();
-    bits.f(0xFF, 8);
-    bits.f(1, 3); // num_total_refs = 1
-    bits.f(4, 3); // ref_frame_idx[0]
-    bits.f(1920 - 1, 12);
-    bits.f(1080 - 1, 12);
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // use_qtr_precision_mv
-    bits.bit(0); // allow_high_precision_mv
-    bits.bit(1); // is_filter_switchable
+    crate::test_bits::tbits! { bits; f(0xFF, 8), f(1, 3), f(4, 3) }
+    crate::test_bits::tbits! { bits; f(1920 - 1, 12), f(1080 - 1, 12) }
+    bits.raw("0001");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let seq = inter_seq();
@@ -613,18 +475,8 @@ fn switch_frame_infers_primary_ref_none_and_reads_explicit_map() {
 #[test]
 fn frame_size_with_refs_copies_valid_ref_dims() {
     let mut bits = Bits::default();
-    bits.bit(0); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init
-    bits.f(0, 8); // refresh_frame_flags
-    bits.bit(1); // frame_explicit_ref_frame_map
-    bits.f(1, 3); // num_total_refs = 1
-    bits.f(2, 3); // ref_frame_idx[0] = 2
-    bits.bit(1); // found_ref = 1 (frame_size_with_refs)
-    bits.bit(0); // use_ref_frame_mvs (num_total_refs == 1 -> no tmvp)
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // use_qtr_precision_mv
-    bits.bit(0); // allow_high_precision_mv
-    bits.bit(1); // is_filter_switchable
+    crate::test_bits::tbits! { bits; raw("00"), f(0, 8), bit(1), f(1, 3), f(2, 3) }
+    bits.raw("100001");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let seq = inter_seq();
@@ -638,19 +490,8 @@ fn frame_size_with_refs_copies_valid_ref_dims() {
 #[test]
 fn frame_size_with_refs_continues_when_hit_slot_unknown() {
     let mut bits = Bits::default();
-    bits.bit(0); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init
-    bits.f(0, 8); // refresh_frame_flags
-    bits.bit(1); // frame_explicit_ref_frame_map
-    bits.f(1, 3); // num_total_refs = 1
-    bits.f(2, 3); // ref_frame_idx[0] = 2 (Unknown slot under the unknown() view)
-    bits.bit(1); // found_ref = 1 -> hits the unmodeled slot 2 (size unknown)
-    bits.bit(0); // use_ref_frame_mvs (num_total_refs == 1 -> no tmvp)
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // use_qtr_precision_mv
-    bits.bit(0); // allow_high_precision_mv
-    bits.bit(1); // is_filter_switchable
-    bits.bit(0); // disable_cdf_update f(1), just before the shared tail
+    crate::test_bits::tbits! { bits; raw("00"), f(0, 8), bit(1), f(1, 3), f(2, 3) }
+    bits.raw("1000010");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let seq = inter_seq();
@@ -679,16 +520,8 @@ fn frame_size_with_refs_continues_when_hit_slot_unknown() {
 #[test]
 fn bru_triple_reads_and_inactive_returns() {
     let mut bits = Bits::default();
-    bits.bit(0); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init
-    bits.f(0, 8); // refresh_frame_flags
-    bits.bit(1); // frame_explicit_ref_frame_map
-    bits.f(2, 3); // num_total_refs = 2
-    bits.f(0, 3); // ref_frame_idx[0]
-    bits.f(1, 3); // ref_frame_idx[1]
-    bits.bit(1); // use_bru
-    bits.f(1, 1); // bru_ref f(CeilLog2(2)=1)
-    bits.bit(1); // bru_inactive = 1
+    crate::test_bits::tbits! { bits; raw("00"), f(0, 8), bit(1), f(2, 3), f(0, 3), f(1, 3) }
+    crate::test_bits::tbits! { bits; bit(1), f(1, 1), bit(1) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
@@ -764,15 +597,8 @@ fn tip_gate_stops_poisoned_on_tip_frame_mode() {
 #[test]
 fn tip_output_derives_opfl_refine_without_reads() {
     let mut bits = Bits::default();
-    bits.bit(0); // signal_primary_ref_frame; TIP OBUs do not code disable_cross_frame_cdf_init
-    bits.f(0, 8); // refresh_frame_flags
-    bits.bit(1); // frame_explicit_ref_frame_map
-    bits.f(2, 3); // num_total_refs = 2
-    bits.f(0, 3); // ref_frame_idx[0]
-    bits.f(1, 3); // ref_frame_idx[1]
-    bits.bit(1); // use_ref_frame_mvs
-    bits.bit(0); // tmvp_sample_step_minus_1
-
+    crate::test_bits::tbits! { bits; bit(0), f(0, 8), bit(1), f(2, 3), f(0, 3), f(1, 3) }
+    bits.raw("10");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
@@ -783,9 +609,7 @@ fn tip_output_derives_opfl_refine_without_reads() {
     let mut ctx = inter_ctx();
     ctx.obu_type = ObuType::RegularTip;
     let mut control = InterControl::default();
-
     parse_inter_control_into(&mut reader, &seq, &ctx, None, false, &mut control).unwrap();
-
     assert_eq!(control.tip_frame_mode, Some(TipFrameMode::AsOutput));
     assert_eq!(control.allow_tip_hole_fill, Some(false));
     assert_eq!(control.tip_global_mv, None);
@@ -798,16 +622,8 @@ fn tip_output_derives_opfl_refine_without_reads() {
 #[test]
 fn tip_output_retains_signed_global_mv_and_regular_filter() {
     let mut bits = Bits::default();
-    bits.f(0, 9); // signal_primary_ref_frame and refresh_frame_flags
-    bits.f(0b101_0000_0011_0101, 15); // explicit refs, TMVP, and TIP weight
-    bits.bit(0); // tip_mv_zero
-    bits.f(3, 4); // tip_mv_row
-    bits.f(4, 4); // tip_mv_col
-    bits.bit(1); // tip_mv_row_sign
-    bits.bit(0); // tip_mv_col_sign
-    bits.bit(0); // tip_sharp
-    bits.bit(1); // tip_regular
-
+    crate::test_bits::tbits! { bits; f(0, 9), f(0b101_0000_0011_0101, 15), bit(0), f(3, 4) }
+    crate::test_bits::tbits! { bits; f(4, 4), raw("1001") }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
@@ -818,7 +634,6 @@ fn tip_output_retains_signed_global_mv_and_regular_filter() {
     let rs = test_ref_state(&[(0, 4096, 2304, 1, 0), (1, 4096, 2304, 2, 0)]);
     let mut control = InterControl::default();
     parse_inter_control_into(&mut reader, &seq, &ctx, Some(&rs), false, &mut control).unwrap();
-
     assert_eq!(control.tip_frame_mode, Some(TipFrameMode::AsOutput));
     assert_eq!(control.tip_global_wtd_index, Some(5));
     assert_eq!(control.tip_global_mv, Some(TipGlobalMv { row: -3, col: 4 }));
@@ -833,8 +648,7 @@ fn tip_output_retains_signed_global_mv_and_regular_filter() {
 #[test]
 fn tip_output_eof_before_prediction_controls_is_error() {
     let mut bits = Bits::default();
-    bits.f(0, 9); // signal_primary_ref_frame and refresh_frame_flags
-    bits.f(0b101_0000_0011_0101, 15); // explicit refs, TMVP, and TIP weight
+    crate::test_bits::tbits! { bits; f(0, 9), f(0b101_0000_0011_0101, 15) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
@@ -844,7 +658,6 @@ fn tip_output_eof_before_prediction_controls_is_error() {
     ctx.obu_type = ObuType::RegularTip;
     let rs = test_ref_state(&[(0, 4096, 2304, 1, 0), (1, 4096, 2304, 2, 0)]);
     let mut control = InterControl::default();
-
     assert!(matches!(
         parse_inter_control_into(&mut reader, &seq, &ctx, Some(&rs), false, &mut control),
         Err(crate::error::Error::UnexpectedEof { .. })
@@ -854,16 +667,8 @@ fn tip_output_eof_before_prediction_controls_is_error() {
 #[test]
 fn non_output_tip_obu_consumes_coded_tip_mode() {
     let mut bits = Bits::default();
-    bits.bit(0); // signal_primary_ref_frame; TIP OBUs do not code disable_cross_frame_cdf_init
-    bits.f(0, 8); // refresh_frame_flags
-    bits.bit(1); // frame_explicit_ref_frame_map
-    bits.f(2, 3); // num_total_refs = 2
-    bits.f(0, 3); // ref_frame_idx[0]
-    bits.f(1, 3); // ref_frame_idx[1]
-    bits.bit(1); // use_ref_frame_mvs
-    bits.bit(0); // tmvp_sample_step_minus_1
-    bits.bit(1); // tip_frame_mode = TIP_FRAME_AS_REF
-
+    crate::test_bits::tbits! { bits; bit(0), f(0, 8), bit(1), f(2, 3), f(0, 3), f(1, 3) }
+    bits.raw("101");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let mut seq = inter_seq();
@@ -872,9 +677,7 @@ fn non_output_tip_obu_consumes_coded_tip_mode() {
     let mut ctx = inter_ctx();
     ctx.obu_type = ObuType::RegularTip;
     let mut control = InterControl::default();
-
     parse_inter_control_into(&mut reader, &seq, &ctx, None, false, &mut control).unwrap();
-
     assert_eq!(control.tip_frame_mode, Some(TipFrameMode::AsRef));
     assert_eq!(control.allow_tip_hole_fill, Some(false));
     assert_eq!(control.stop, Some(InterStop::PoisonedReferenceState));
@@ -885,22 +688,12 @@ fn non_output_tip_obu_consumes_coded_tip_mode() {
 fn tip_as_ref_retains_coded_and_inferred_weights() {
     for equal_weight in [false, true] {
         let mut bits = Bits::default();
-        bits.bit(0); // signal_primary_ref_frame
-        bits.bit(0); // disable_cross_frame_cdf_init (not TIP)
-        bits.f(0, 8); // refresh_frame_flags
-        bits.bit(1); // frame_explicit_ref_frame_map
-        bits.f(2, 3); // num_total_refs = 2
-        bits.f(0, 3); // ref_frame_idx[0]
-        bits.f(1, 3); // ref_frame_idx[1]
-        bits.bit(1); // use_ref_frame_mvs
-        bits.bit(0); // tmvp_sample_step_minus_1
-        bits.bit(1); // tip_frame_mode = TIP_FRAME_AS_REF
-        bits.bit(1); // allow_tip_hole_fill
+        crate::test_bits::tbits! { bits; raw("00"), f(0, 8), bit(1), f(2, 3), f(0, 3), f(1, 3) }
+        bits.raw("1011");
         if !equal_weight {
-            bits.f(5, 3); // tip_global_wtd_index
+            bits.f(5, 3);
         }
         opfl_refine_tail(&mut bits);
-
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let mut seq = inter_seq();
@@ -917,7 +710,6 @@ fn tip_as_ref_retains_coded_and_inferred_weights() {
         ]);
         let mut control = InterControl::default();
         parse_inter_control_into(&mut reader, &seq, &ctx, Some(&rs), false, &mut control).unwrap();
-
         assert_eq!(control.tip_frame_mode, Some(TipFrameMode::AsRef));
         assert_eq!(control.allow_tip_hole_fill, Some(true));
         assert_eq!(
@@ -964,7 +756,6 @@ fn fixture_sequence_and_inter_obu(
     use crate::headers::sequence::SequenceHeader;
     use crate::obu::{ParsedObu, PayloadStatus};
     use crate::stream::{ParsedBitstream, parse_bitstream_partial};
-
     let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(data) else {
         panic!("fixture is an IVF container");
     };
@@ -993,32 +784,13 @@ fn fixture_sequence_and_inter_obu(
     )
 }
 
-/// AV2 § 7.7 + § 5.18.2 — drive the real `syn-key-inter-64x64` fixture's inter frame
-/// through `parse_frame_header_core` with the post-key reference state, and prove the
-/// implicit reference map (`get_ref_frames()`) advances the parser past
-/// `InterStop::UnmodeledDerivation` to the shared tail.
-///
-/// The fixture is a `OBU_CLOSED_LOOP_KEY` key (`refresh_frame_flags == 255`,
-/// `base_q_idx == 70`, 64x64) + an `OBU_REGULAR_TILE_GROUP` inter frame
-/// (`order_hint_lsb == 1`, `explicitRefFrameMap == 0`, `primary_ref_frame ==
-/// PRIMARY_REF_CHOOSE`). After the key frame, the § 7.23 `first` rule (mirror :14132,
-/// `(KEY) ? first : 1`) leaves only slot 0 `RefValid`, with `RefOrderHint[0] == 0` and
-/// `RefFrameWidth/Height[0] == 64` — exactly the at-most-one-valid-reference case the
-/// modeled `get_ref_frames()` resolves. The bit-level proof is that the parser consumes
-/// the same inter-header field sequence the explicit map would (frame size / BRU /
-/// MV-precision / interpolation filter / motion modes / disable_cdf_update) and reaches
-/// `InterStop::ReachedSharedTail` — possible only if the implicit map yielded
-/// `NumTotalRefs == 1`, `ref_frame_idx == [0]` and the parse continued from the right bit.
 #[test]
 fn frame_header_core_inter_implicit_map_reaches_shared_tail_on_fixture() {
     use crate::headers::frame::info::{FrameHeaderParseInput, parse_frame_header_core};
-
     let data =
         include_bytes!("../../../../../tests/conformance/vectors/valid/syn-key-inter-64x64.ivf");
     let (seq_header, inter_obu) = fixture_sequence_and_inter_obu(data);
-
     let reference_state = test_ref_state(&[(0, 64, 64, 0, 0)]);
-
     let mut reader = BitReader::new(inter_obu.payload, inter_obu.payload_offset());
     let input = FrameHeaderParseInput {
         obu_type: inter_obu.header.obu_type,
@@ -1030,7 +802,6 @@ fn frame_header_core_inter_implicit_map_reaches_shared_tail_on_fixture() {
         reference_state: Some(&reference_state),
     };
     let core = parse_frame_header_core(&mut reader, &input).unwrap();
-
     assert_eq!(core.frame_type, Some(FrameType::Inter));
     let inter = core
         .inter
@@ -1057,13 +828,10 @@ fn frame_header_core_inter_fixture_reaches_inter_header_complete() {
         FrameHeaderParseInput, FrameHeaderParseStatus, parse_frame_header_core,
     };
     use crate::headers::frame::tail::TxMode;
-
     let data =
         include_bytes!("../../../../../tests/conformance/vectors/valid/syn-2frame-inter-64x64.ivf");
     let (seq_header, inter_obu) = fixture_sequence_and_inter_obu(data);
-
     let reference_state = test_ref_state(&[(0, 64, 64, 0, 0)]);
-
     let mut reader = BitReader::new(inter_obu.payload, inter_obu.payload_offset());
     let input = FrameHeaderParseInput {
         obu_type: inter_obu.header.obu_type,
@@ -1075,7 +843,6 @@ fn frame_header_core_inter_fixture_reaches_inter_header_complete() {
         reference_state: Some(&reference_state),
     };
     let core = parse_frame_header_core(&mut reader, &input).unwrap();
-
     assert_eq!(
         core.status,
         FrameHeaderParseStatus::InterHeaderComplete,
@@ -1086,13 +853,11 @@ fn frame_header_core_inter_fixture_reaches_inter_header_complete() {
         "a complete header is not a truncation"
     );
     assert_eq!(core.frame_type, Some(FrameType::Inter));
-
     let inter = core.inter.as_ref().expect("inter control region parsed");
     assert_eq!(inter.stop, Some(InterStop::ReachedSharedTail));
     assert_eq!(inter.explicit_ref_frame_map, Some(false));
     assert_eq!(inter.num_total_refs, Some(1));
     assert_eq!(inter.ref_frame_idx, vec![0]);
-
     let tile_info = core.tile_info.as_ref().expect("tile_info parsed");
     assert_eq!(
         tile_info.tile_cols, 1,
@@ -1123,7 +888,6 @@ fn frame_header_core_inter_fixture_reaches_inter_header_complete() {
         deblocking.apply_deblocking_filter, [false; 4],
         "deblocking is off for the flat copy frame"
     );
-
     let tail = core.inter_tail.as_ref().expect("inter tail parsed");
     assert_eq!(tail.tx_mode, TxMode::Largest, "tx_mode_select == 0");
     assert!(!tail.reference_select, "single-reference frame");
@@ -1148,10 +912,8 @@ fn implicit_ref_map_filters_slots_by_mlayer_dependency_map() {
         TemporalLayerId::BASE,
         EmbeddedLayerId::from_bits(2),
     );
-
     let mut state = test_ref_state(&[(0, 64, 64, 0, 100), (1, 64, 64, 10, 100)]);
     state.slots[1].facts_mut().unwrap().mlayer_id = 2;
-
     let mut ctx = inter_ctx();
     ctx.order_hint = Some(12);
     ctx.obu_mlayer_id = EmbeddedLayerId::from_bits(1);
@@ -1164,7 +926,6 @@ fn implicit_ref_map_filters_slots_by_mlayer_dependency_map() {
     )
     .unwrap();
     assert_eq!(refs_ml1.ref_frame_idx[..1], [0]);
-
     ctx.obu_mlayer_id = EmbeddedLayerId::from_bits(2);
     let refs_ml2 = derive_implicit_ref_map(
         &seq,

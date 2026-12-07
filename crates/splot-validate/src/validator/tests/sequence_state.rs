@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 #[test]
@@ -10,7 +12,6 @@ fn sequence_state_batch_1() {
             stream_with_sequence_header(1, 1),
             annex_b_obu_with_header(&layer_obu_header(6, 1, 1, 0), &[])
         ];
-
         let report = validate(&data);
         assert!(
             !report
@@ -25,7 +26,6 @@ fn sequence_state_batch_1() {
             annex_b_obu(0x04, &sequence_header_payload_with_decoder_model_info(),),
             annex_b_obu_with_header(&layer_obu_header(6, 1, 1, 0), &[])
         ];
-
         let report = validate(&data);
         assert_no_err(&report, "bitstream/parse-error");
         assert!(
@@ -46,7 +46,6 @@ fn sequence_state_batch_1() {
             annex_b_obu(0x04, &sequence_header_payload_with_id(1, 0, 0)),
             annex_b_obu_with_header(&layer_obu_header(6, 1, 1, 0), &[])
         ];
-
         let report = validate(&data);
         assert!(
             !report
@@ -63,7 +62,6 @@ fn sequence_state_batch_1() {
                 sequence_header_obu_for_xlayer(0, 1, 1),
                 annex_b_obu_with_header(&layer_obu_header(6, 0, 0, 0), &[])
             ];
-
             assert_no_err(&validate(&data), "sequence-state/no-active-sequence-header");
         }
     }
@@ -72,7 +70,6 @@ fn sequence_state_batch_1() {
             annex_b_obu(0x05, &sequence_header_payload(1, 0)),
             annex_b_obu_with_header(&layer_obu_header(6, 0, 0, 0), &[])
         ];
-
         assert_err(&validate(&data), "sequence-state/no-active-sequence-header");
     }
     {
@@ -83,7 +80,6 @@ fn sequence_state_batch_1() {
             sequence_header_obu_for_xlayer(1, 1, 1),
             annex_b_obu_with_header(&layer_obu_header(6, 1, 1, 1), &[])
         ];
-
         let report = validate(&data);
         assert!(
             !report.errors().any(|d| d.rule_id.starts_with("obu-order/")),
@@ -98,7 +94,6 @@ fn sequence_state_batch_1() {
             sequence_header_obu_for_xlayer(0, 1, 1),
             annex_b_obu_with_header(&layer_obu_header(6, 0, 0, 0), &[])
         ];
-
         let report = validate(&data);
         assert!(
             !report.errors().any(|d| d.rule_id.starts_with("obu-order/")),
@@ -123,7 +118,6 @@ fn sequence_state_cases_1() {
             annex_b_obu_with_header(&layer_obu_header(6, 0, 0, 0), &[]),
             annex_b_obu_with_header(&layer_obu_header(16, 0, 0, 31), &[],)
         ];
-
         assert_err(&validate(&data), "obu-order/global-hls-after-coded-layer");
     }
     {
@@ -133,7 +127,6 @@ fn sequence_state_cases_1() {
             annex_b_obu_with_header(&layer_obu_header(6, 0, 0, 1), &[]),
             sequence_header_obu_for_xlayer(0, 1, 1)
         ];
-
         assert_err(&validate(&data), "obu-order/xlayer-order-not-ascending");
     }
     {
@@ -141,7 +134,6 @@ fn sequence_state_cases_1() {
             temporal_delimiter_obu(),
             annex_b_obu_with_header(&layer_obu_header(25, 0, 0, 0), &[])
         ];
-
         assert_err(
             &validate(&data),
             "obu-order/padding-non-global-outside-coded-layer",
@@ -152,7 +144,6 @@ fn sequence_state_cases_1() {
             stream_with_sequence_header(1, 1),
             annex_b_obu_with_header(&layer_obu_header(6, 2, 0, 0), &[])
         ];
-
         assert_err(&validate(&data), "sequence-state/tlayer-exceeds-max");
     }
     {
@@ -160,7 +151,6 @@ fn sequence_state_cases_1() {
             stream_with_sequence_header(1, 1),
             annex_b_obu_with_header(&layer_obu_header(6, 0, 2, 0), &[])
         ];
-
         assert_err(&validate(&data), "sequence-state/mlayer-exceeds-max");
     }
     {
@@ -173,7 +163,6 @@ fn sequence_state_cases_1() {
             annex_b_obu_with_header(&layer_obu_header(6, 2, 0, 0), &[]),
             frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0)
         ];
-
         assert_no_err(&validate(&data), "sequence-state/tlayer-exceeds-max");
     }
 }
@@ -190,7 +179,6 @@ fn sequence_state_batch_2() {
             annex_b_obu_with_header(&layer_obu_header(6, 3, 0, 0), &[]),
             frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0)
         ];
-
         assert_err_sec(
             &validate(&data),
             "sequence-state/tlayer-exceeds-max",
@@ -208,7 +196,6 @@ fn sequence_state_batch_2() {
             temporal_delimiter_obu(),
             annex_b_obu_with_header(&layer_obu_header(6, 2, 0, 0), &[])
         ];
-
         assert_err_sec(
             &validate(&data),
             "sequence-state/tlayer-exceeds-max",
@@ -225,7 +212,6 @@ fn sequence_state_batch_2() {
             annex_b_obu_with_header(&layer_obu_header(25, 2, 0, 0), &[]),
             frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0)
         ];
-
         let report = validate(&data);
         assert!(
             report.is_conformant(),
@@ -240,7 +226,6 @@ fn sequence_state_batch_2() {
             annex_b_obu_with_header(&layer_obu_header(6, 1, 0, 0), &[]),
             &[0x05, 0x08]
         ];
-
         let report = validate(&data);
         assert_err(&report, "sequence-state/tlayer-exceeds-max");
         assert_err(&report, "bitstream/parse-error");

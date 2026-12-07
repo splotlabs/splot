@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The `atlas_segment_info_obu()` writer (AV2 v1.0.0 § 5.9,
-//! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-9`) — the inverse of
-//! [`crate::headers::atlas_segment::parse_atlas_segment`].
+//! The `atlas_segment_info_obu()` writer (AV2 v1.0.0 § 5.9, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-9`) — the inverse of [`crate::headers::atlas_segment::parse_atlas_segment`].
 
 use crate::headers::atlas_segment::{
     AtlasBasicInfo, AtlasBasicSegment, AtlasEnhancedInfo, AtlasLabelSegmentInfo, AtlasModeInfo,
@@ -12,7 +10,7 @@ use crate::headers::atlas_segment::{
     insert_atlas_input_stream_id,
 };
 use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteError, WriteResult};
+use crate::write::error::{WriteError, WriteResult, err_atlas as non_canonical};
 
 const ATLAS_SEGMENT_ID_BITS: u32 = 3;
 const INPUT_STREAM_ID_BITS: u32 = 5;
@@ -30,20 +28,16 @@ pub fn write_atlas_segment(writer: &mut BitWriter, atlas: &AtlasSegment) -> Writ
     if !writer.is_byte_aligned() {
         return Err(WriteError::WriterNotByteAligned);
     }
-
     if !mode_matches_info(atlas.mode, &atlas.mode_info) {
         return Err(non_canonical("mode_info_variant"));
     }
-
     let derived_num_segments = derive_num_segments(&atlas.mode_info)?;
     if atlas.num_segments != derived_num_segments {
         return Err(non_canonical("num_segments"));
     }
-
     let mut scratch = BitWriter::new();
     scratch.write_bits_u8(atlas.atlas_segment_id, ATLAS_SEGMENT_ID_BITS)?;
     scratch.write_uvlc(atlas.mode.idc())?;
-
     match &atlas.mode_info {
         AtlasModeInfo::Enhanced(info) => write_enhanced_atlas_info(&mut scratch, info)?,
         AtlasModeInfo::Basic(info) => write_basic_info(&mut scratch, info)?,
@@ -51,9 +45,7 @@ pub fn write_atlas_segment(writer: &mut BitWriter, atlas: &AtlasSegment) -> Writ
         AtlasModeInfo::Multistream(info) => write_multistream_info(&mut scratch, info, false)?,
         AtlasModeInfo::MultistreamAlpha(info) => write_multistream_info(&mut scratch, info, true)?,
     }
-
     write_label_segment_info(&mut scratch, &atlas.label, derived_num_segments)?;
-
     writer.append(&scratch)
 }
 
@@ -104,11 +96,9 @@ fn write_region_info(scratch: &mut BitWriter, region: &AtlasRegionInfo) -> Write
     }
     let columns = region.num_region_columns_minus_1 + 1;
     let rows = region.num_region_rows_minus_1 + 1;
-
     if region.num_regions_in_atlas != columns.saturating_mul(rows) {
         return Err(non_canonical("num_regions_in_atlas"));
     }
-
     if region.uniform_spacing {
         if region.region_width_minus_1.is_none()
             || region.region_height_minus_1.is_none()
@@ -124,7 +114,6 @@ fn write_region_info(scratch: &mut BitWriter, region: &AtlasRegionInfo) -> Write
     {
         return Err(non_canonical("region_uniform_dims"));
     }
-
     scratch.write_uvlc(region.num_region_columns_minus_1)?;
     scratch.write_uvlc(region.num_region_rows_minus_1)?;
     scratch.write_flag(region.uniform_spacing)?;
@@ -192,7 +181,6 @@ fn write_basic_info(scratch: &mut BitWriter, info: &AtlasBasicInfo) -> WriteResu
     if info.segments.len() != count {
         return Err(non_canonical("segment_count"));
     }
-
     scratch.write_flag(info.stream_id_present)?;
     scratch.write_uvlc(info.width)?;
     scratch.write_uvlc(info.height)?;
@@ -244,7 +232,6 @@ fn write_multistream_info(
     if info.segments.len() != count {
         return Err(non_canonical("segment_count"));
     }
-
     scratch.write_uvlc(info.width)?;
     scratch.write_uvlc(info.height)?;
     scratch.write_uvlc(info.num_atlas_segments_minus_1)?;
@@ -257,7 +244,6 @@ fn write_multistream_info(
         scratch.write_bits_u8(green, BACKGROUND_F8)?;
         scratch.write_bits_u8(blue, BACKGROUND_F8)?;
     }
-
     let alpha_coded = info.alpha_segments_present == Some(true);
     let last_index = info.num_atlas_segments_minus_1;
     let mut seen_stream_ids = 0;
@@ -305,7 +291,6 @@ fn write_label_segment_info(
     if label.segment_ids.len() != num_segments as usize {
         return Err(non_canonical("label_segment_count"));
     }
-
     scratch.write_flag(label.signaled_atlas_segment_ids)?;
     if label.signaled_atlas_segment_ids {
         for &id in &label.segment_ids {
@@ -320,10 +305,6 @@ fn write_label_segment_info(
         }
     }
     Ok(())
-}
-
-fn non_canonical(what: &'static str) -> WriteError {
-    WriteError::NonCanonicalAtlasSegment { what }
 }
 
 #[cfg(test)]

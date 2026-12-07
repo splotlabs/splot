@@ -21,7 +21,6 @@ impl TemporalUnitState {
         if obu.header.obu_type.is_reserved() {
             return;
         }
-
         if obu.header.obu_type == ObuType::TemporalDelimiter {
             if obu.header.extended_layer_id.is_global() {
                 if !matches!(self.phase, TemporalUnitPhase::AwaitingDelimiter)
@@ -30,9 +29,7 @@ impl TemporalUnitState {
                     report.push(ordering_error(
                         "obu-order/duplicate-temporal-delimiter",
                         obu,
-                        "a temporal unit must start with exactly one global \
-                         OBU_TEMPORAL_DELIMITER; found a second delimiter with no \
-                         intervening OBU"
+                        "a temporal unit must start with exactly one global OBU_TEMPORAL_DELIMITER; found a second delimiter with no intervening OBU"
                             .to_owned(),
                     ));
                 } else {
@@ -45,12 +42,10 @@ impl TemporalUnitState {
             }
             return;
         }
-
         if matches!(self.phase, TemporalUnitPhase::AwaitingDelimiter) {
             self.report_missing_delimiter_once(obu, report);
         }
         self.saw_obu_since_delimiter = true;
-
         if is_padding_obu(obu) {
             self.observe_padding(obu, report);
         } else if is_metadata_obu(obu) {
@@ -61,7 +56,6 @@ impl TemporalUnitState {
             self.observe_coded_extended_layer_obu(obu, report);
         }
     }
-
     pub(super) fn finish(&self, report: &mut ValidationReport) {
         let (TemporalUnitPhase::GlobalPrefix, Some(offset)) = (self.phase, self.delimiter_offset)
         else {
@@ -71,11 +65,9 @@ impl TemporalUnitState {
             "obu-order/temporal-unit-without-coded-layer",
             "7.3.1",
             offset,
-            "a temporal unit must contain at least one coded output frame unit; this \
-                 one ends without a coded extended layer unit (the stream may be truncated)",
+            "a temporal unit must contain at least one coded output frame unit; this one ends without a coded extended layer unit (the stream may be truncated)",
         );
     }
-
     pub(super) fn observe_metadata(
         &mut self,
         obu: &ObuEnvelope<'_>,
@@ -91,7 +83,6 @@ impl TemporalUnitState {
             self.observe_coded_extended_layer_obu(obu, report);
         }
     }
-
     pub(super) fn start_temporal_unit(&mut self) {
         self.phase = TemporalUnitPhase::GlobalPrefix;
         self.current_coded_xlayer = None;
@@ -100,7 +91,6 @@ impl TemporalUnitState {
         self.saw_global_suffix_metadata = false;
         self.coded_frame_started_xlayer.clear();
     }
-
     pub(super) fn report_missing_delimiter_once(
         &mut self,
         obu: &ObuEnvelope<'_>,
@@ -119,12 +109,10 @@ impl TemporalUnitState {
             ),
         ));
     }
-
     pub(super) fn observe_padding(&self, obu: &ObuEnvelope<'_>, report: &mut ValidationReport) {
         if obu.header.extended_layer_id.is_global() {
             return;
         }
-
         let inside_current_coded_layer = matches!(self.phase, TemporalUnitPhase::CodedLayers)
             && self.current_coded_xlayer == Some(obu.header.extended_layer_id);
         if !inside_current_coded_layer {
@@ -132,14 +120,12 @@ impl TemporalUnitState {
                 "obu-order/padding-non-global-outside-coded-layer",
                 obu,
                 format!(
-                    "OBU_PADDING outside a coded extended layer unit must use \
-                     obu_xlayer_id == GLOBAL_XLAYER_ID, found {}",
+                    "OBU_PADDING outside a coded extended layer unit must use obu_xlayer_id == GLOBAL_XLAYER_ID, found {}",
                     obu.header.extended_layer_id.get()
                 ),
             ));
         }
     }
-
     pub(super) fn observe_global_hls_prefix(
         &self,
         obu: &ObuEnvelope<'_>,
@@ -150,9 +136,7 @@ impl TemporalUnitState {
                 "obu-order/global-hls-after-metadata-suffix",
                 obu,
                 format!(
-                    "{} with GLOBAL_XLAYER_ID appears after a global suffix metadata OBU \
-                     (metadata_is_suffix == 1); the global HLS prefix region must precede the \
-                     coded extended layer units and their suffix metadata",
+                    "{} with GLOBAL_XLAYER_ID appears after a global suffix metadata OBU (metadata_is_suffix == 1); the global HLS prefix region must precede the coded extended layer units and their suffix metadata",
                     obu.header.obu_type.spec_name()
                 ),
             ));
@@ -169,7 +153,6 @@ impl TemporalUnitState {
             ));
         }
     }
-
     pub(super) fn observe_coded_extended_layer_obu(
         &mut self,
         obu: &ObuEnvelope<'_>,
@@ -182,8 +165,7 @@ impl TemporalUnitState {
                     "obu-order/xlayer-order-not-ascending",
                     obu,
                     format!(
-                        "coded extended layer units must appear in ascending obu_xlayer_id order \
-                         within a temporal unit (found {} after {})",
+                        "coded extended layer units must appear in ascending obu_xlayer_id order within a temporal unit (found {} after {})",
                         xlayer.get(),
                         current.get()
                     ),
@@ -195,7 +177,6 @@ impl TemporalUnitState {
             }
         }
         self.phase = TemporalUnitPhase::CodedLayers;
-
         let is_hls_header = matches!(
             obu.header.obu_type,
             ObuType::LayerConfigurationRecord
@@ -210,9 +191,7 @@ impl TemporalUnitState {
                         "obu-order/non-global-hls-before-coded-layer",
                         obu,
                         format!(
-                            "{} for obu_xlayer_id {} appears after the coded frame region of its \
-                             coded extended layer unit has begun; the HLS header OBUs (LCR / OPS / \
-                             atlas / sequence header) must precede the coded frame units",
+                            "{} for obu_xlayer_id {} appears after the coded frame region of its coded extended layer unit has begun; the HLS header OBUs (LCR / OPS / atlas / sequence header) must precede the coded frame units",
                             obu.header.obu_type.spec_name(),
                             xlayer.get()
                         ),
@@ -363,11 +342,9 @@ impl CvsTracker {
             }
         }
     }
-
     pub(super) fn cvs_epoch(&self, xlayer: ExtendedLayerId) -> Option<u64> {
         self.cvs_started_in_tu[usize::from(xlayer.get())]
     }
-
     pub(super) fn cvs_generation_epoch(&self, xlayer: ExtendedLayerId) -> u64 {
         if xlayer.is_global() {
             self.cvs_generation
@@ -375,11 +352,9 @@ impl CvsTracker {
             self.cvs_generation_for[usize::from(xlayer.get())]
         }
     }
-
     pub(super) fn cvs_started(&self, xlayer: ExtendedLayerId) -> bool {
         self.cvs_generation_epoch(xlayer) > 0
     }
-
     pub(super) fn defer_or_emit(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -389,7 +364,6 @@ impl CvsTracker {
     ) {
         self.defer_or_emit_with_replacement(xlayer, record_tu, diagnostic, None, report);
     }
-
     pub(super) fn defer_or_emit_with_replacement(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -409,7 +383,6 @@ impl CvsTracker {
             });
         }
     }
-
     pub(super) fn defer_pre_cvs(&mut self, xlayer: ExtendedLayerId, diagnostic: Diagnostic) {
         debug_assert!(
             !xlayer.is_global(),
@@ -425,7 +398,6 @@ impl CvsTracker {
             on_drop: None,
         });
     }
-
     pub(super) fn flush_completed_tu(&mut self, report: &mut ValidationReport) {
         if self.pending_cross_tu.is_empty() {
             return;
@@ -452,12 +424,10 @@ impl CvsTracker {
             }
         }
     }
-
     pub(super) fn advance_temporal_unit(&mut self, report: &mut ValidationReport) {
         self.flush_completed_tu(report);
         self.tu_index += 1;
     }
-
     pub(super) fn drop_pending_for_rules(&mut self, xlayer: ExtendedLayerId, rule_ids: &[&str]) {
         self.pending_cross_tu.retain(|entry| {
             !((entry.xlayer == xlayer || entry.xlayer.is_global())
@@ -519,7 +489,6 @@ impl ValidatorContext {
                 .note_random_access_point(obu.header.extended_layer_id);
         }
     }
-
     pub(super) fn start_cvs_for_xlayer(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -587,7 +556,6 @@ impl RapHlsKey {
             Self::QmLevel { .. } => "quantizer matrix level",
         }
     }
-
     pub(super) fn family_section(self) -> &'static str {
         match self {
             Self::SequenceHeader(..) => "7.3.8.6",
@@ -599,7 +567,6 @@ impl RapHlsKey {
             Self::QmLevel { .. } => "7.3.8.9",
         }
     }
-
     pub(super) fn describe(self) -> String {
         match self {
             Self::SequenceHeader(xlayer, id) => {
@@ -659,15 +626,12 @@ impl RapReplayTracker {
     pub(super) fn note_resend(&mut self, key: RapHlsKey, xlayer: ExtendedLayerId) {
         self.resent_this_tu.entry(key).or_default().insert(xlayer);
     }
-
     pub(super) fn note_random_access_point(&mut self, xlayer: ExtendedLayerId) {
         self.current_tu_rap_xlayers.insert(xlayer);
     }
-
     pub(super) fn note_leading_frame(&mut self, xlayer: ExtendedLayerId) {
         self.current_tu_leading_xlayers.insert(xlayer);
     }
-
     pub(super) fn note_reference(
         &mut self,
         key: RapHlsKey,
@@ -684,7 +648,6 @@ impl RapReplayTracker {
             offset,
         });
     }
-
     pub(super) fn governing_rap_tus(
         &self,
         governing_xlayer: ExtendedLayerId,
@@ -699,7 +662,6 @@ impl RapReplayTracker {
             .into_iter()
             .flat_map(move |history| history.range(..=ref_tu).map(|(&tu, _)| tu))
     }
-
     pub(super) fn sender_decodable_at(
         &self,
         sending_xlayer: ExtendedLayerId,
@@ -719,7 +681,6 @@ impl RapReplayTracker {
                     })
             })
     }
-
     pub(super) fn event_visible_at(&self, event: RapResendEvent, rap_tu: u64) -> bool {
         if event.tu == rap_tu {
             return self.sender_decodable_at(event.sending_xlayer, event.tu, rap_tu);
@@ -728,11 +689,9 @@ impl RapReplayTracker {
             && !event.tu_has_any_leading
             && self.sender_decodable_at(event.sending_xlayer, event.tu, rap_tu)
     }
-
     pub(super) fn anchor_floor(&self) -> Option<u64> {
         self.rap_history_any.keys().next().copied()
     }
-
     pub(super) fn complete_temporal_unit(&mut self, tu_index: u64) -> Vec<(RapHlsKey, Diagnostic)> {
         let tu_has_any_leading = !self.current_tu_leading_xlayers.is_empty();
         for (key, xlayers) in std::mem::take(&mut self.resent_this_tu) {
@@ -753,7 +712,6 @@ impl RapReplayTracker {
                     .insert(tu_index, tu_has_any_leading);
             }
         }
-
         let mut diagnostics = Vec::new();
         let mut pending_list = std::mem::take(&mut self.pending_this_tu);
         for pending in pending_list.drain(..) {
@@ -816,11 +774,7 @@ pub(super) fn rap_replay_unavailable(
     Diagnostic::error(
         "hls/unavailable-at-random-access-point",
         format!(
-            "the referenced {} ({}, § {}) was last sent before the random access point at \
-             temporal unit {rap_tu} and not resent in or after it; § 7.3.8.1 requires an HLS \
-             OBU referenced at a random access point to be resent in the random access point's \
-             temporal unit (or provided through external means), since decoding may start there \
-             and drop temporal units carrying leading frames",
+            "the referenced {} ({}, § {}) was last sent before the random access point at temporal unit {rap_tu} and not resent in or after it; § 7.3.8.1 requires an HLS OBU referenced at a random access point to be resent in the random access point's temporal unit (or provided through external means), since decoding may start there and drop temporal units carrying leading frames",
             key.family(),
             key.describe(),
             key.family_section(),
@@ -867,7 +821,6 @@ impl ValidatorContext {
     ) {
         self.rap_replay.note_reference(key, xlayer, offset);
     }
-
     pub(super) fn note_frame_rap_references(
         &mut self,
         prefix: &FrameHeaderPrefix,
@@ -896,7 +849,6 @@ impl ValidatorContext {
             );
         }
     }
-
     pub(super) fn complete_rap_replay_tu(
         &mut self,
         completed_tu_index: u64,
@@ -911,7 +863,6 @@ impl ValidatorContext {
             report.push(diagnostic);
         }
     }
-
     pub(super) fn note_seq_lcr_rap_reference(&mut self, obu: &ObuEnvelope<'_>, seq_lcr_id: u8) {
         if seq_lcr_id == 0 {
             return;

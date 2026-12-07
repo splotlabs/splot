@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -34,22 +36,18 @@ impl AnnexASeq {
 
 pub(in crate::validator::tests) fn annex_a_seq_payload(o: AnnexASeq) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.uvlc(o.seq_id);
-    bits.f(o.profile_idc, 5);
-    bits.bit(0);
-    bits.f(o.level_idx, 5);
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(o.seq_id), f(o.profile_idc, 5) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(0), f(o.level_idx, 5) }
     if o.level_idx > 3 {
         bits.bit(u8::from(o.high_tier));
     }
-    bits.uvlc(o.chroma_format_idc);
-    bits.uvlc(o.bit_depth_idc);
-    bits.zeros(9);
-    bits.bit(1);
-    bits.f(o.frame_dim_bits_minus_1, 4);
-    bits.f(o.frame_dim_bits_minus_1, 4);
-    bits.f(o.max_frame_width_minus_1, o.frame_dim_bits_minus_1 + 1);
-    bits.f(o.max_frame_height_minus_1, o.frame_dim_bits_minus_1 + 1);
-    bits.zeros(3);
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(o.chroma_format_idc) }
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(o.bit_depth_idc), zeros(9), bit(1) }
+    crate::validator::tests::fixtures::tbits! { bits; f(o.frame_dim_bits_minus_1, 4) }
+    crate::validator::tests::fixtures::tbits! { bits; f(o.frame_dim_bits_minus_1, 4) }
+    crate::validator::tests::fixtures::tbits! { bits; f(o.max_frame_width_minus_1, o.frame_dim_bits_minus_1 + 1) }
+    crate::validator::tests::fixtures::tbits! { bits; f(o.max_frame_height_minus_1, o.frame_dim_bits_minus_1 + 1) }
+    crate::validator::tests::fixtures::tbits! { bits; zeros(3) }
     let monochrome = o.chroma_format_idc == 1;
     append_annex_a_child_configs(&mut bits, monochrome);
     bits.into_bytes()
@@ -80,12 +78,8 @@ pub(in crate::validator::tests) fn append_annex_a_child_configs(bits: &mut Bits,
     if !monochrome {
         bits.f(0, 2);
     }
-    bits.zeros(13);
-    bits.bit(1);
-    bits.zeros(27);
-    bits.bit(1);
-    bits.bit(1);
-    bits.zeros(4);
+    crate::validator::tests::fixtures::tbits! { bits; zeros(13), bit(1), zeros(27), raw("11") }
+    crate::validator::tests::fixtures::tbits! { bits; zeros(4) }
     if !monochrome {
         bits.bit(0);
     }
@@ -114,24 +108,17 @@ pub(in crate::validator::tests) fn annex_a_frame_obu(
     row_increment_bits: u32,
 ) -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(seq_id);
-    fb.bit(0);
-    fb.bit(1);
-    fb.f(0, 1);
-    fb.f(width - 1, frame_dim_bits);
-    fb.f(height - 1, frame_dim_bits);
-    fb.zeros(3);
-    fb.bit(1);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(seq_id), raw("01") }
+    crate::validator::tests::fixtures::tbits! { fb; f(0, 1), f(width - 1, frame_dim_bits) }
+    crate::validator::tests::fixtures::tbits! { fb; f(height - 1, frame_dim_bits), zeros(3) }
+    crate::validator::tests::fixtures::tbits! { fb; bit(1) }
     for _ in 0..col_increment_bits {
         fb.bit(0);
     }
     for _ in 0..row_increment_bits {
         fb.bit(0);
     }
-    fb.f(100, 9);
-    fb.zeros(3);
+    crate::validator::tests::fixtures::tbits! { fb; f(100, 9), zeros(3) }
     annex_b_obu(CLK_HEADER, &fb.into_bytes())
 }
 
@@ -275,7 +262,6 @@ fn annex_a_profiles_batch_1() {
             "two headers staged before any frame must not fire any Annex A value-space \
          diagnostic against the OBU-order fallback guess; report was: {staged_report}"
         );
-
         let confirmed = obus![
             staged.clone(),
             frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0)

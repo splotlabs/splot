@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Unit tests for the [`super`] AV2 § 5.4 sequence-header model.
-
 use super::*;
 
 #[test]
@@ -52,17 +50,8 @@ use crate::test_bits::Bits;
 
 fn valid_single_picture_prefix() -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.uvlc(0); // seq_header_id
-    bits.f(0, 5); // seq_profile_idc
-    bits.bit(1); // single_picture_header_flag
-    bits.f(0, 5); // seq_level_idx
-    bits.uvlc(0); // chroma_format_idc
-    bits.uvlc(0); // bit_depth_idc
-    bits.f(3, 4); // frame_width_bits_minus_1
-    bits.f(3, 4); // frame_height_bits_minus_1
-    bits.f(15, 4); // max_frame_width_minus_1
-    bits.f(7, 4); // max_frame_height_minus_1
-    bits.bit(0); // seq_cropping_window_present_flag
+    crate::test_bits::tbits! { bits; uvlc(0), f(0, 5), bit(1), f(0, 5), uvlc(0), uvlc(0) }
+    crate::test_bits::tbits! { bits; f(3, 4), f(3, 4), f(15, 4), f(7, 4), bit(0) }
     bits.into_bytes()
 }
 
@@ -93,27 +82,9 @@ fn parses_single_picture_general_sequence_header() {
 #[test]
 fn parses_non_single_picture_general_sequence_header() {
     let mut bits = Bits::default();
-    bits.uvlc(0); // seq_header_id
-    bits.f(1, 5); // seq_profile_idc
-    bits.bit(0); // single_picture_header_flag
-    bits.f(2, 5); // seq_level_idx; seq_tier inferred Main because level <= 3
-    bits.uvlc(2); // chroma_format_idc = CHROMA_FORMAT_444
-    bits.uvlc(1); // bit_depth_idc = 8-bit
-    bits.f(5, 3); // seq_lcr_id
-    bits.bit(0); // still_picture
-    bits.f(2, 2); // max_tlayer_id
-    bits.f(0, 3); // max_mlayer_id
-    bits.bit(0); // monotonic_output_order_flag
-    bits.f(3, 4); // frame_width_bits_minus_1
-    bits.f(3, 4); // frame_height_bits_minus_1
-    bits.f(15, 4); // max_frame_width_minus_1
-    bits.f(7, 4); // max_frame_height_minus_1
-    bits.bit(0); // seq_cropping_window_present_flag
-    bits.bit(1); // seq_initial_display_delay_present_flag
-    bits.f(2, 4); // seq_initial_display_delay_minus_1
-    bits.bit(0); // decoder_model_info_present_flag
-    bits.bit(0); // tlayer_dependency_present_flag
-
+    crate::test_bits::tbits! { bits; uvlc(0), f(1, 5), bit(0), f(2, 5), uvlc(2), uvlc(1) }
+    crate::test_bits::tbits! { bits; f(5, 3), bit(0), f(2, 2), f(0, 3), bit(0), f(3, 4) }
+    crate::test_bits::tbits! { bits; f(3, 4), f(15, 4), f(7, 4), raw("01"), f(2, 4), raw("00") }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let header = parse_sequence_header_general(&mut reader).unwrap();
@@ -140,37 +111,18 @@ fn parses_non_single_picture_general_sequence_header() {
     assert!(!header.multi_tlayer_dependency_map_present_flag);
 }
 
-/// Appends the general non-single-picture sequence-header fields up to (but
-/// not including) the § 5.4.1 dependency-map region. `max_tlayer_id` /
-/// `max_mlayer_id` select the layer bounds; every other optional feature is
-/// disabled and `seq_max_mlayer_cnt_minus_1` is coded as `max_mlayer_id`.
 fn push_general_header_until_dependency_maps(
     bits: &mut Bits,
     max_tlayer_id: u32,
     max_mlayer_id: u32,
 ) {
-    bits.uvlc(0); // seq_header_id
-    bits.f(0, 5); // seq_profile_idc
-    bits.bit(0); // single_picture_header_flag
-    bits.f(0, 5); // seq_level_idx (<= 3 -> seq_tier inferred Main)
-    bits.uvlc(0); // chroma_format_idc
-    bits.uvlc(0); // bit_depth_idc
-    bits.f(0, 3); // seq_lcr_id
-    bits.bit(0); // still_picture
-    bits.f(max_tlayer_id, 2); // max_tlayer_id
-    bits.f(max_mlayer_id, 3); // max_mlayer_id
+    crate::test_bits::tbits! { bits; uvlc(0), f(0, 5), bit(0), f(0, 5), uvlc(0), uvlc(0) }
+    crate::test_bits::tbits! { bits; f(0, 3), bit(0), f(max_tlayer_id, 2), f(max_mlayer_id, 3) }
     if max_mlayer_id > 0 {
         let n = u32::BITS - max_mlayer_id.leading_zeros();
-        bits.f(max_mlayer_id, n); // seq_max_mlayer_cnt_minus_1
+        bits.f(max_mlayer_id, n);
     }
-    bits.bit(0); // monotonic_output_order_flag
-    bits.f(3, 4); // frame_width_bits_minus_1
-    bits.f(3, 4); // frame_height_bits_minus_1
-    bits.f(15, 4); // max_frame_width_minus_1
-    bits.f(7, 4); // max_frame_height_minus_1
-    bits.bit(0); // seq_cropping_window_present_flag
-    bits.bit(0); // seq_initial_display_delay_present_flag
-    bits.bit(0); // decoder_model_info_present_flag
+    crate::test_bits::tbits! { bits; bit(0), f(3, 4), f(3, 4), f(15, 4), f(7, 4), raw("000") }
 }
 
 fn mlayer(value: u8) -> EmbeddedLayerId {
@@ -185,15 +137,13 @@ fn tlayer(value: u8) -> TemporalLayerId {
 fn dependency_maps_default_fill_when_flags_absent() {
     let mut bits = Bits::default();
     push_general_header_until_dependency_maps(&mut bits, 2, 1);
-    bits.bit(0); // mlayer_dependency_present_flag
-    bits.bit(0); // tlayer_dependency_present_flag
+    bits.raw("00");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let header = parse_sequence_header_general(&mut reader).unwrap();
     assert!(!header.mlayer_dependency_present_flag);
     assert!(!header.tlayer_dependency_present_flag);
     assert!(!header.multi_tlayer_dependency_map_present_flag);
-
     let m_map = header.mlayer_dependency_map;
     assert!(m_map.depends_on(mlayer(0), mlayer(0)));
     assert!(m_map.depends_on(mlayer(1), mlayer(0)));
@@ -201,7 +151,6 @@ fn dependency_maps_default_fill_when_flags_absent() {
     assert!(!m_map.depends_on(mlayer(0), mlayer(1))); // refLayer > currLayer
     assert!(!m_map.depends_on(mlayer(2), mlayer(0))); // currLayer 2 > max_mlayer_id 1
     assert!(!m_map.depends_on(mlayer(2), mlayer(2)));
-
     let t_map = header.tlayer_dependency_map;
     assert!(t_map.depends_on(mlayer(0), tlayer(2), tlayer(0)));
     assert!(t_map.depends_on(mlayer(1), tlayer(2), tlayer(0)));
@@ -217,18 +166,12 @@ fn dependency_maps_default_fill_when_flags_absent() {
 fn mlayer_dependency_override_bit_order() {
     let mut bits = Bits::default();
     push_general_header_until_dependency_maps(&mut bits, 0, 2);
-    bits.bit(1); // mlayer_dependency_present_flag
-    bits.bit(0); // currLayer 1: [1][1] (diagonal, signaled, zero here)
-    bits.bit(1); // currLayer 1: [1][0]
-    bits.bit(1); // currLayer 2: [2][2]
-    bits.bit(1); // currLayer 2: [2][1]
-    bits.bit(0); // currLayer 2: [2][0]
+    bits.raw("101110");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let header = parse_sequence_header_general(&mut reader).unwrap();
     assert!(header.mlayer_dependency_present_flag);
     assert!(!header.tlayer_dependency_present_flag);
-
     let m_map = header.mlayer_dependency_map;
     assert!(!m_map.depends_on(mlayer(1), mlayer(1))); // signaled diagonal zero
     assert!(m_map.depends_on(mlayer(1), mlayer(0)));
@@ -251,7 +194,6 @@ fn mlayer_presence_map_closes_transitive_dependency() {
     assert!(!dep.depends_on(mlayer(2), mlayer(0)));
     assert!(dep.depends_on(mlayer(2), mlayer(1)));
     assert!(dep.depends_on(mlayer(1), mlayer(0)));
-
     let presence = dep.presence_map();
     assert!(presence.is_present(mlayer(0), mlayer(0)));
     assert!(presence.is_present(mlayer(1), mlayer(1)));
@@ -287,17 +229,12 @@ fn content_interpretation_prefers_a_nearer_inherited_source() {
 fn tlayer_dependency_row0_replication() {
     let mut bits = Bits::default();
     push_general_header_until_dependency_maps(&mut bits, 1, 1);
-    bits.bit(0); // mlayer_dependency_present_flag
-    bits.bit(1); // tlayer_dependency_present_flag
-    bits.bit(0); // multi_tlayer_dependency_map_present_flag
-    bits.bit(1); // mLayer 0, currTLayer 1: [0][1][1]
-    bits.bit(0); // mLayer 0, currTLayer 1: [0][1][0] (default would be 1)
+    bits.raw("01010");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let header = parse_sequence_header_general(&mut reader).unwrap();
     assert!(header.tlayer_dependency_present_flag);
     assert!(!header.multi_tlayer_dependency_map_present_flag);
-
     let t_map = header.tlayer_dependency_map;
     assert!(t_map.depends_on(mlayer(0), tlayer(1), tlayer(1)));
     assert!(!t_map.depends_on(mlayer(0), tlayer(1), tlayer(0)));
@@ -310,19 +247,12 @@ fn tlayer_dependency_row0_replication() {
 fn tlayer_dependency_multi_rows_signaled() {
     let mut bits = Bits::default();
     push_general_header_until_dependency_maps(&mut bits, 1, 1);
-    bits.bit(0); // mlayer_dependency_present_flag
-    bits.bit(1); // tlayer_dependency_present_flag
-    bits.bit(1); // multi_tlayer_dependency_map_present_flag
-    bits.bit(1); // mLayer 0, currTLayer 1: [0][1][1]
-    bits.bit(0); // mLayer 0, currTLayer 1: [0][1][0]
-    bits.bit(0); // mLayer 1, currTLayer 1: [1][1][1]
-    bits.bit(1); // mLayer 1, currTLayer 1: [1][1][0]
+    bits.raw("0111001");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let header = parse_sequence_header_general(&mut reader).unwrap();
     assert!(header.tlayer_dependency_present_flag);
     assert!(header.multi_tlayer_dependency_map_present_flag);
-
     let t_map = header.tlayer_dependency_map;
     assert!(t_map.depends_on(mlayer(0), tlayer(1), tlayer(1)));
     assert!(!t_map.depends_on(mlayer(0), tlayer(1), tlayer(0)));
@@ -352,9 +282,7 @@ fn single_picture_header_collapses_maps() {
 fn dependency_map_truncation_reports_eof() {
     let mut bits = Bits::default();
     push_general_header_until_dependency_maps(&mut bits, 3, 7);
-    bits.bit(0); // mlayer_dependency_present_flag
-    bits.bit(1); // tlayer_dependency_present_flag
-    bits.bit(1); // multi_tlayer_dependency_map_present_flag
+    bits.raw("011");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     assert!(matches!(
@@ -385,11 +313,7 @@ fn rejects_seq_header_id_out_of_range() {
 #[test]
 fn rejects_chroma_format_out_of_range() {
     let mut bits = Bits::default();
-    bits.uvlc(0);
-    bits.f(0, 5);
-    bits.bit(1);
-    bits.f(0, 5);
-    bits.uvlc(4);
+    crate::test_bits::tbits! { bits; uvlc(0), f(0, 5), bit(1), f(0, 5), uvlc(4) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     assert!(matches!(
@@ -404,12 +328,7 @@ fn rejects_chroma_format_out_of_range() {
 #[test]
 fn rejects_bit_depth_out_of_range() {
     let mut bits = Bits::default();
-    bits.uvlc(0);
-    bits.f(0, 5);
-    bits.bit(1);
-    bits.f(0, 5);
-    bits.uvlc(0);
-    bits.uvlc(2);
+    crate::test_bits::tbits! { bits; uvlc(0), f(0, 5), bit(1), f(0, 5), uvlc(0), uvlc(2) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     assert!(matches!(
@@ -424,17 +343,8 @@ fn rejects_bit_depth_out_of_range() {
 #[test]
 fn rejects_seq_max_mlayer_count_out_of_range() {
     let mut bits = Bits::default();
-    bits.uvlc(0);
-    bits.f(0, 5);
-    bits.bit(0);
-    bits.f(0, 5);
-    bits.uvlc(0);
-    bits.uvlc(0);
-    bits.f(0, 3);
-    bits.bit(0);
-    bits.f(0, 2);
-    bits.f(2, 3);
-    bits.f(3, 2);
+    crate::test_bits::tbits! { bits; uvlc(0), f(0, 5), bit(0), f(0, 5), uvlc(0), uvlc(0) }
+    crate::test_bits::tbits! { bits; f(0, 3), bit(0), f(0, 2), f(2, 3), f(3, 2) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     assert!(matches!(
@@ -449,18 +359,8 @@ fn rejects_seq_max_mlayer_count_out_of_range() {
 #[test]
 fn rejects_crop_offset_out_of_range() {
     let mut bits = Bits::default();
-    bits.uvlc(0);
-    bits.f(0, 5);
-    bits.bit(1);
-    bits.f(0, 5);
-    bits.uvlc(0);
-    bits.uvlc(0);
-    bits.f(3, 4);
-    bits.f(3, 4);
-    bits.f(15, 4);
-    bits.f(7, 4);
-    bits.bit(1);
-    bits.uvlc(16);
+    crate::test_bits::tbits! { bits; uvlc(0), f(0, 5), bit(1), f(0, 5), uvlc(0), uvlc(0) }
+    crate::test_bits::tbits! { bits; f(3, 4), f(3, 4), f(15, 4), f(7, 4), bit(1), uvlc(16) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     assert!(matches!(
@@ -475,25 +375,9 @@ fn rejects_crop_offset_out_of_range() {
 #[test]
 fn rejects_zero_num_units_in_decoding_tick() {
     let mut bits = Bits::default();
-    bits.uvlc(0);
-    bits.f(0, 5);
-    bits.bit(0);
-    bits.f(0, 5);
-    bits.uvlc(0);
-    bits.uvlc(0);
-    bits.f(0, 3);
-    bits.bit(0);
-    bits.f(0, 2);
-    bits.f(0, 3);
-    bits.bit(1);
-    bits.f(3, 4);
-    bits.f(3, 4);
-    bits.f(15, 4);
-    bits.f(7, 4);
-    bits.bit(0);
-    bits.bit(0);
-    bits.bit(1);
-    bits.f(0, 32);
+    crate::test_bits::tbits! { bits; uvlc(0), f(0, 5), bit(0), f(0, 5), uvlc(0), uvlc(0) }
+    crate::test_bits::tbits! { bits; f(0, 3), bit(0), f(0, 2), f(0, 3), bit(1), f(3, 4) }
+    crate::test_bits::tbits! { bits; f(3, 4), f(15, 4), f(7, 4), raw("001"), f(0, 32) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     assert!(matches!(
@@ -514,13 +398,9 @@ fn reports_eof() {
     ));
 }
 
-/// Appends a complete, minimal still-picture `sequence_header_obu()` (general
-/// fields through `film_grain_params_present`) with chroma format 4:2:0 (not
-/// monochrome). All tool flags are `0` except where a fixed value is required.
 fn push_still_picture_header(bits: &mut Bits) {
     push_still_picture_header_until_tile(bits, 0, false);
-    bits.bit(0); // seq_tile_info_present_flag (fully parsed)
-    bits.bit(0);
+    bits.raw("00");
 }
 
 #[test]
@@ -549,13 +429,7 @@ fn parses_full_still_picture_sequence_header() {
 #[test]
 fn sequence_partition_config_reads_inferred_values() {
     let mut bits = Bits::default();
-    bits.bit(1); // use_256x256_superblock (use_128x128 not read)
-    bits.bit(1); // enable_sdp (not monochrome)
-    bits.bit(1); // enable_extended_sdp (sdp && !single picture)
-    bits.bit(1); // enable_ext_partitions
-    bits.bit(1); // enable_uneven_4way_partitions
-    bits.bit(1); // reduce_pb_aspect_ratio
-    bits.bit(0); // max_pb_aspect_ratio_log2_minus_1 -> MaxPbAspectRatio = 2
+    bits.raw("1111110");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let partition = parse_sequence_partition_config(&mut reader, false, false).unwrap();
@@ -570,11 +444,7 @@ fn sequence_partition_config_reads_inferred_values() {
 #[test]
 fn sequence_partition_config_infers_128x128_superblock() {
     let mut bits = Bits::default();
-    bits.bit(0); // use_256x256_superblock
-    bits.bit(1); // use_128x128_superblock
-    bits.bit(0); // enable_sdp
-    bits.bit(0); // enable_ext_partitions
-    bits.bit(0); // reduce_pb_aspect_ratio -> MaxPbAspectRatio = 8
+    bits.raw("01000");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let partition = parse_sequence_partition_config(&mut reader, false, false).unwrap();
@@ -588,8 +458,7 @@ fn sequence_intra_config_infers_cfl_filter_for_monochrome() {
     for _ in 0..4 {
         bits.bit(0);
     }
-    bits.bit(0); // enable_mhccp
-    bits.bit(0); // enable_ibp
+    bits.raw("00");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let intra = parse_sequence_intra_config(&mut reader, true).unwrap();
@@ -600,13 +469,7 @@ fn sequence_intra_config_infers_cfl_filter_for_monochrome() {
 #[test]
 fn sequence_intra_config_reads_cfl_filter_when_chroma_present() {
     let mut bits = Bits::default();
-    bits.bit(0); // enable_dip
-    bits.bit(0); // enable_intra_edge_filter
-    bits.bit(0); // enable_mrls
-    bits.bit(1); // enable_cfl_intra
-    bits.f(2, 2); // cfl_ds_filter_index
-    bits.bit(0); // enable_mhccp
-    bits.bit(0); // enable_ibp
+    crate::test_bits::tbits! { bits; raw("0001"), f(2, 2), raw("00") }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let intra = parse_sequence_intra_config(&mut reader, false).unwrap();
@@ -617,11 +480,7 @@ fn sequence_intra_config_reads_cfl_filter_when_chroma_present() {
 #[test]
 fn sequence_inter_config_still_picture_branch_has_no_order_hints() {
     let mut bits = Bits::default();
-    bits.bit(0); // enable_refmvbank
-    bits.bit(1); // disable_drl_reorder
-    bits.bit(0); // seq_max_bvp_drl_bits_minus_1 = ns(3) -> 0
-    bits.bit(0); // allow_frame_max_bvp_drl_bits
-    bits.bit(0); // enable_bawp
+    bits.raw("01000");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let inter = parse_sequence_inter_config(&mut reader, true).unwrap();
@@ -642,16 +501,7 @@ fn sequence_scc_config_single_picture_uses_select_values() {
 #[test]
 fn sequence_filter_config_reads_tool_flags_without_filtering() {
     let mut bits = Bits::default();
-    bits.bit(1); // disable_loopfilters_across_tiles
-    bits.bit(1); // enable_cdef
-    bits.bit(0); // enable_gdf (no gdf_unit_matches_sb_size since BLOCK_64X64 only matters with gdf)
-    bits.bit(1); // enable_restoration
-    bits.bit(1); // lr_tools_disable[0][RESTORE_PC_WIENER]
-    bits.bit(0); // lr_tools_disable[0][RESTORE_WIENER_NONSEP]
-    bits.bit(1); // lr_tools_uv_present
-    bits.bit(1); // lr_tools_disable[1][RESTORE_WIENER_NONSEP]
-    bits.bit(0); // enable_ccso
-    bits.f(2, 2); // df_par_bits_minus_2
+    crate::test_bits::tbits! { bits; raw("110110110"), f(2, 2) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let filter =
@@ -670,12 +520,7 @@ fn sequence_filter_config_reads_tool_flags_without_filtering() {
 #[test]
 fn sequence_filter_config_infers_no_uv_pc_wiener_without_restoration() {
     let mut bits = Bits::default();
-    bits.bit(0); // disable_loopfilters_across_tiles
-    bits.bit(0); // enable_cdef
-    bits.bit(0); // enable_gdf
-    bits.bit(0); // enable_restoration -> restoration block skipped
-    bits.bit(0); // enable_ccso
-    bits.f(0, 2); // df_par_bits_minus_2
+    crate::test_bits::tbits! { bits; raw("00000"), f(0, 2) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let filter =
@@ -687,19 +532,7 @@ fn sequence_filter_config_infers_no_uv_pc_wiener_without_restoration() {
 #[test]
 fn sequence_tq_config_mirrors_uv_dc_delta_when_equal() {
     let mut bits = Bits::default();
-    bits.bit(0); // enable_fsc
-    bits.bit(0); // enable_idtx_intra
-    bits.bit(0); // enable_intra_ist
-    bits.bit(0); // enable_inter_ist
-    bits.bit(0); // enable_chroma_dctonly (not monochrome)
-    bits.bit(0); // reduced_tx_part_set
-    bits.bit(0); // enable_cctx
-    bits.bit(0); // enable_tcq
-    bits.bit(0); // enable_parity_hiding
-    bits.bit(0); // separate_uv_delta_q
-    bits.bit(1); // equal_ac_dc_q
-    bits.f(19, 5); // base_uv_ac_delta_q
-    bits.bit(1); // uv_ac_delta_q_enabled
+    crate::test_bits::tbits! { bits; raw("00000000001"), f(19, 5), bit(1) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let tq = parse_sequence_transform_quant_entropy_config(&mut reader, false, true).unwrap();
@@ -712,15 +545,7 @@ fn sequence_tq_config_mirrors_uv_dc_delta_when_equal() {
 #[test]
 fn sequence_filter_config_reads_gdf_unit_flag_for_64x64() {
     let mut bits = Bits::default();
-    bits.bit(0); // disable_loopfilters_across_tiles
-    bits.bit(0); // enable_cdef
-    bits.bit(1); // enable_gdf
-    bits.bit(1); // gdf_unit_matches_sb_size (because seqSbSize == BLOCK_64X64)
-    bits.bit(0); // enable_restoration
-    bits.bit(0); // enable_ccso
-    bits.bit(0); // cdef_on_skip_txfm_always_on
-    bits.bit(0); // cdef_on_skip_txfm_disabled -> Adaptive
-    bits.f(0, 2); // df_par_bits_minus_2
+    crate::test_bits::tbits! { bits; raw("00110000"), f(0, 2) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let filter =
@@ -733,7 +558,7 @@ fn sequence_filter_config_reads_gdf_unit_flag_for_64x64() {
 #[test]
 fn sequence_timing_rejects_zero_display_tick() {
     let mut bits = Bits::default();
-    bits.f(0, 32); // num_units_in_display_tick = 0
+    bits.f(0, 32);
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     assert!(matches!(
@@ -748,8 +573,7 @@ fn sequence_timing_rejects_zero_display_tick() {
 #[test]
 fn sequence_timing_rejects_zero_time_scale() {
     let mut bits = Bits::default();
-    bits.f(1, 32); // num_units_in_display_tick
-    bits.f(0, 32); // time_scale = 0
+    crate::test_bits::tbits! { bits; f(1, 32), f(0, 32) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     assert!(matches!(
@@ -764,10 +588,7 @@ fn sequence_timing_rejects_zero_time_scale() {
 #[test]
 fn sequence_timing_parses_equal_picture_interval() {
     let mut bits = Bits::default();
-    bits.f(1000, 32); // num_units_in_display_tick
-    bits.f(60000, 32); // time_scale
-    bits.bit(1); // equal_picture_interval
-    bits.uvlc(5); // num_ticks_per_picture_minus_1
+    crate::test_bits::tbits! { bits; f(1000, 32), f(60000, 32), bit(1), uvlc(5) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let timing = parse_timing_info(&mut reader).unwrap();
@@ -780,9 +601,7 @@ fn sequence_timing_parses_equal_picture_interval() {
 #[test]
 fn sequence_decoder_model_info_parses_delays() {
     let mut bits = Bits::default();
-    bits.uvlc(7); // decoder_buffer_delay
-    bits.uvlc(9); // encoder_buffer_delay
-    bits.bit(1); // low_delay_mode_flag
+    crate::test_bits::tbits! { bits; uvlc(7), uvlc(9), bit(1) }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let info = parse_sequence_decoder_model_info(&mut reader).unwrap();
@@ -794,11 +613,9 @@ fn sequence_decoder_model_info_parses_delays() {
 #[test]
 fn sequence_segment_config_parses_seg_info() {
     let mut bits = Bits::default();
-    bits.bit(0); // enable_ext_seg -> MaxSegments = 8
-    bits.bit(1); // seq_seg_info_present_flag
-    bits.bit(0); // seq_allow_seg_info_change
+    bits.raw("010");
     for _ in 0..(8 * crate::segment::SEG_LVL_MAX) {
-        bits.bit(0); // seg_info(8): all features disabled
+        bits.bit(0);
     }
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
@@ -815,8 +632,7 @@ fn sequence_segment_config_parses_seg_info() {
 #[test]
 fn sequence_segment_config_absent_has_no_segment_info() {
     let mut bits = Bits::default();
-    bits.bit(1); // enable_ext_seg -> MaxSegments = 16
-    bits.bit(0); // seq_seg_info_present_flag
+    bits.raw("10");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let segment = parse_sequence_segment_config(&mut reader).unwrap();
@@ -829,8 +645,7 @@ fn sequence_segment_config_absent_has_no_segment_info() {
 fn sequence_header_composite_parses_segment_info() {
     let mut bits = Bits::default();
     push_still_picture_header_until_tile(&mut bits, 0, true);
-    bits.bit(0); // seq_tile_info_present_flag (tile absent)
-    bits.bit(0); // film_grain_params_present
+    bits.raw("00");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let header = parse_sequence_header(&mut reader).unwrap();
@@ -847,10 +662,7 @@ fn sequence_header_composite_parses_segment_info() {
 fn sequence_header_composite_parses_tile_params() {
     let mut bits = Bits::default();
     push_still_picture_header_until_tile(&mut bits, 0, false);
-    bits.bit(1); // seq_tile_info_present_flag
-    bits.bit(0); // allow_tile_info_change
-    bits.bit(1); // uniform_tile_spacing_flag (16x8 frame -> single tile, no increments)
-    bits.bit(0); // film_grain_params_present
+    bits.raw("1010");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let header = parse_sequence_header(&mut reader).unwrap();
@@ -880,10 +692,7 @@ fn sequence_tile_config_records_non_uniform_start_arrays() {
         seq_level_idx: LevelIdx::from_bits(0),
     };
     let mut bits = Bits::default();
-    bits.bit(1); // seq_tile_info_present_flag
-    bits.bit(1); // allow_tile_info_change
-    bits.bit(0); // uniform_tile_spacing_flag = 0
-    bits.bit(0); // ns(2) width_in_sbs_minus_1 = 0 -> first column 1 sb wide
+    bits.raw("1100");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let tile = parse_sequence_tile_config(&mut reader, input).unwrap();
@@ -911,8 +720,7 @@ fn sequence_tile_config_reserved_level_records_empty_start_arrays() {
         seq_level_idx: LevelIdx::from_bits(22),
     };
     let mut bits = Bits::default();
-    bits.bit(1); // seq_tile_info_present_flag
-    bits.bit(0); // allow_tile_info_change
+    bits.raw("10");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let tile = parse_sequence_tile_config(&mut reader, input).unwrap();
@@ -929,8 +737,7 @@ fn sequence_tile_config_reserved_level_records_empty_start_arrays() {
 fn sequence_header_composite_bounds_at_reserved_level_tile_params() {
     let mut bits = Bits::default();
     push_still_picture_header_until_tile(&mut bits, 22, false);
-    bits.bit(1); // seq_tile_info_present_flag
-    bits.bit(0); // allow_tile_info_change
+    bits.raw("10");
     let data = bits.into_bytes();
     let mut reader = BitReader::new(&data, ByteOffset::new(0));
     let header = parse_sequence_header(&mut reader).unwrap();
@@ -943,71 +750,22 @@ fn sequence_header_composite_bounds_at_reserved_level_tile_params() {
     assert_eq!(header.film_grain_params_present, None);
 }
 
-/// Appends a still-picture `sequence_header_obu()` up to (but not including)
-/// `sequence_tile_config()`. Mirrors the parser field-for-field. `seq_level_idx`
-/// selects the level (single-picture headers never code `seq_tier`, so the level is
-/// free to vary). When `segment_info_present`, an all-disabled `seg_info(8)` is
-/// appended after the segment-config flags.
 fn push_still_picture_header_until_tile(
     bits: &mut Bits,
     seq_level_idx: u32,
     segment_info_present: bool,
 ) {
-    bits.uvlc(0); // seq_header_id
-    bits.f(0, 5); // seq_profile_idc
-    bits.bit(1); // single_picture_header_flag
-    bits.f(seq_level_idx, 5); // seq_level_idx (single picture -> no seq_tier)
-    bits.uvlc(0); // chroma_format_idc = CHROMA_FORMAT_420
-    bits.uvlc(0); // bit_depth_idc
-    bits.f(3, 4); // frame_width_bits_minus_1
-    bits.f(3, 4); // frame_height_bits_minus_1
-    bits.f(15, 4); // max_frame_width_minus_1
-    bits.f(7, 4); // max_frame_height_minus_1
-    bits.bit(0); // seq_cropping_window_present_flag
-    bits.bit(0); // use_256x256_superblock
-    bits.bit(0); // use_128x128_superblock -> seqSbSize = BLOCK_64X64
-    bits.bit(0); // enable_sdp
-    bits.bit(0); // enable_ext_partitions
-    bits.bit(0); // reduce_pb_aspect_ratio
-    bits.bit(0); // enable_ext_seg -> MaxSegments = 8
-    bits.bit(u8::from(segment_info_present)); // seq_seg_info_present_flag
+    crate::test_bits::tbits! { bits; uvlc(0), f(0, 5), bit(1), f(seq_level_idx, 5), uvlc(0) }
+    crate::test_bits::tbits! { bits; uvlc(0), f(3, 4), f(3, 4), f(15, 4), f(7, 4) }
+    crate::test_bits::tbits! { bits; raw("0000000"), bit(u8::from(segment_info_present)) }
     if segment_info_present {
-        bits.bit(0); // seq_allow_seg_info_change
+        bits.bit(0);
         for _ in 0..(8 * crate::segment::SEG_LVL_MAX) {
-            bits.bit(0); // seg_info(8): 8 segments x SEG_LVL_MAX features, all disabled
+            bits.bit(0);
         }
     }
-    bits.bit(0); // enable_dip
-    bits.bit(0); // enable_intra_edge_filter
-    bits.bit(0); // enable_mrls
-    bits.bit(0); // enable_cfl_intra
-    bits.f(0, 2); // cfl_ds_filter_index
-    bits.bit(0); // enable_mhccp
-    bits.bit(0); // enable_ibp
-    bits.bit(0); // enable_refmvbank
-    bits.bit(1); // disable_drl_reorder -> DRL_REORDER_DISABLED
-    bits.bit(0); // seq_max_bvp_drl_bits_minus_1 = ns(3) -> 0
-    bits.bit(0); // allow_frame_max_bvp_drl_bits
-    bits.bit(0); // enable_bawp
-    bits.bit(0); // enable_fsc
-    bits.bit(0); // enable_idtx_intra
-    bits.bit(0); // enable_intra_ist
-    bits.bit(0); // enable_inter_ist
-    bits.bit(0); // enable_chroma_dctonly
-    bits.bit(0); // reduced_tx_part_set
-    bits.bit(0); // enable_cctx
-    bits.bit(0); // enable_tcq
-    bits.bit(0); // enable_parity_hiding
-    bits.bit(0); // separate_uv_delta_q
-    bits.bit(1); // equal_ac_dc_q -> skip y/uv dc delta reads
-    bits.f(0, 5); // base_uv_ac_delta_q
-    bits.bit(0); // uv_ac_delta_q_enabled
-    bits.bit(0); // disable_loopfilters_across_tiles
-    bits.bit(0); // enable_cdef
-    bits.bit(0); // enable_gdf
-    bits.bit(0); // enable_restoration
-    bits.bit(0); // enable_ccso
-    bits.f(0, 2); // df_par_bits_minus_2
+    crate::test_bits::tbits! { bits; raw("0000"), f(0, 2), raw("000100000000000001"), f(0, 5) }
+    crate::test_bits::tbits! { bits; raw("000000"), f(0, 2) }
 }
 
 #[test]
@@ -1026,8 +784,7 @@ fn dispatch_round_trips_full_sequence_header_with_trailing_bits() {
     use crate::obu::{ParsedObu, PayloadStatus, dispatch_obu_payload, read_obu_header_from_slice};
     let mut bits = Bits::default();
     push_still_picture_header(&mut bits);
-    bits.bit(0); // obu_extension_flag = 0
-    bits.bit(1); // trailing_one_bit
+    bits.raw("01");
     let payload = bits.into_bytes();
     let header = read_obu_header_from_slice(&[0x04], ByteOffset::new(0)).unwrap();
     let status = dispatch_obu_payload(header, &payload, ByteOffset::new(1)).unwrap();
@@ -1042,8 +799,7 @@ fn dispatch_rejects_sequence_header_nonzero_obu_extension_flag() {
     use crate::obu::{dispatch_obu_payload, read_obu_header_from_slice};
     let mut bits = Bits::default();
     push_still_picture_header(&mut bits);
-    bits.bit(1); // obu_extension_flag = 1 -> conformance violation (AV2 § 6.2.1)
-    bits.bit(1); // trailing_one_bit (would be valid, but the flag is already bad)
+    bits.raw("11");
     let payload = bits.into_bytes();
     let header = read_obu_header_from_slice(&[0x04], ByteOffset::new(0)).unwrap();
     assert!(matches!(
@@ -1058,8 +814,7 @@ fn dispatch_rejects_sequence_header_bad_trailing_bits() {
     use crate::obu::{dispatch_obu_payload, read_obu_header_from_slice};
     let mut bits = Bits::default();
     push_still_picture_header(&mut bits);
-    bits.bit(0); // obu_extension_flag = 0
-    bits.bit(0); // malformed trailing_one_bit (must be 1)
+    bits.raw("00");
     let payload = bits.into_bytes();
     let header = read_obu_header_from_slice(&[0x04], ByteOffset::new(0)).unwrap();
     assert!(matches!(
@@ -1076,8 +831,7 @@ fn dispatch_reports_bounded_sequence_header_as_unimplemented() {
     use crate::obu::{PayloadStatus, dispatch_obu_payload, read_obu_header_from_slice};
     let mut bits = Bits::default();
     push_still_picture_header_until_tile(&mut bits, 22, false);
-    bits.bit(1); // seq_tile_info_present_flag -> bounded at tile_params (reserved level)
-    bits.bit(0); // allow_tile_info_change
+    bits.raw("10");
     let payload = bits.into_bytes();
     let header = read_obu_header_from_slice(&[0x04], ByteOffset::new(0)).unwrap();
     assert!(matches!(

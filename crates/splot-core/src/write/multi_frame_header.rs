@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The `multi_frame_header_obu()` writer (AV2 v1.0.0 § 5.7,
-//! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-7`) — the inverse of
-//! [`crate::hls::parse_multi_frame_header`].
+//! The `multi_frame_header_obu()` writer (AV2 v1.0.0 § 5.7, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-7`) — the inverse of [`crate::hls::parse_multi_frame_header`].
 
 use crate::hls::{MfhFrameSize, MultiFrameHeader};
 use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteError, WriteResult};
+use crate::write::error::{WriteResult, err_mfh as non_canonical};
 use crate::write::segment::write_seg_info;
 
 const FRAME_SIZE_BITS_F4: u32 = 4;
@@ -17,35 +15,26 @@ const BASE_SEG_NUM_SEGMENTS: u8 = 8;
 /// Writes a `multi_frame_header_obu()` body (AV2 v1.0.0 § 5.7), the inverse of [`crate::hls::parse_multi_frame_header`]. The OBU header and the extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
-/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+/// Returns [`crate::write::WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_multi_frame_header(writer: &mut BitWriter, mfh: &MultiFrameHeader) -> WriteResult<()> {
-    if !writer.is_byte_aligned() {
-        return Err(WriteError::WriterNotByteAligned);
-    }
-
-    let mut scratch = BitWriter::new();
-
-    scratch.write_uvlc(mfh.mfh_seq_header_id)?;
-    scratch.write_uvlc(mfh.mfh_id_minus_1)?;
-
-    scratch.write_flag(mfh.mfh_frame_size.is_some())?;
-    if let Some(frame_size) = &mfh.mfh_frame_size {
-        write_frame_size(&mut scratch, frame_size)?;
-    }
-
-    scratch.write_flag(mfh.mfh_deblocking_filter_update)?;
-    if mfh.mfh_deblocking_filter_update {
-        for &apply in &mfh.mfh_apply_deblocking_filter {
-            scratch.write_flag(apply)?;
+    writer.draft_aligned(|scratch| {
+        scratch.write_uvlc(mfh.mfh_seq_header_id)?;
+        scratch.write_uvlc(mfh.mfh_id_minus_1)?;
+        scratch.write_flag(mfh.mfh_frame_size.is_some())?;
+        if let Some(frame_size) = &mfh.mfh_frame_size {
+            write_frame_size(scratch, frame_size)?;
         }
-    } else if mfh.mfh_apply_deblocking_filter.iter().any(|&apply| apply) {
-        return Err(non_canonical("deblocking_apply_forced_false"));
-    }
-
-    scratch.write_flag(mfh.mfh_seg_info_present_flag)?;
-    write_seg_info_section(&mut scratch, mfh)?;
-
-    writer.append(&scratch)
+        scratch.write_flag(mfh.mfh_deblocking_filter_update)?;
+        if mfh.mfh_deblocking_filter_update {
+            for &apply in &mfh.mfh_apply_deblocking_filter {
+                scratch.write_flag(apply)?;
+            }
+        } else if mfh.mfh_apply_deblocking_filter.iter().any(|&apply| apply) {
+            return Err(non_canonical("deblocking_apply_forced_false"));
+        }
+        scratch.write_flag(mfh.mfh_seg_info_present_flag)?;
+        write_seg_info_section(scratch, mfh)
+    })
 }
 
 fn write_frame_size(scratch: &mut BitWriter, frame_size: &MfhFrameSize) -> WriteResult<()> {
@@ -91,10 +80,6 @@ fn write_seg_info_section(scratch: &mut BitWriter, mfh: &MultiFrameHeader) -> Wr
         return Err(non_canonical("seg_info_present_flag"));
     }
     Ok(())
-}
-
-fn non_canonical(what: &'static str) -> WriteError {
-    WriteError::NonCanonicalMultiFrameHeader { what }
 }
 
 #[cfg(test)]

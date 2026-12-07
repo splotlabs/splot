@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::{assert_yuv420_8bit_frames, decode_fixture, frame_hashes};
 
 const SEGMENTATION_INHERIT_FIXTURE: &[u8] = include_bytes!(

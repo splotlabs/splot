@@ -9,7 +9,6 @@ mod tests {
         ColorPrimariesTriple, ExtendedSampleAspectRatio, ScanTypeIdc, parse_content_interpretation,
     };
     use crate::span::ByteOffset;
-
     fn round_trip(ci: &ContentInterpretation) {
         let mut w = BitWriter::new();
         write_content_interpretation(&mut w, ci).unwrap();
@@ -19,7 +18,6 @@ mod tests {
             ci
         );
     }
-
     fn minimal(scan_type: u8, reserved_2bit: u8) -> ContentInterpretation {
         ContentInterpretation {
             scan_type_idc: ScanTypeIdc::from_bits(scan_type),
@@ -30,12 +28,10 @@ mod tests {
             reserved_2bit,
         }
     }
-
     #[test]
     fn content_interpretation_round_trips_and_rejects() {
         round_trip(&minimal(0, 0));
         round_trip(&minimal(3, 2));
-
         let mut full = minimal(1, 0);
         full.color_description = Some(ColorDescription {
             color_description_idc: 0,
@@ -55,7 +51,6 @@ mod tests {
             }),
         });
         round_trip(&full);
-
         let mut bad_res = minimal(0, 4);
         bad_res.reserved_2bit = 4;
         let mut bad_color = minimal(0, 0);

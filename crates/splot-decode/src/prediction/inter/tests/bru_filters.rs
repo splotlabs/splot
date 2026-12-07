@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::header_state::repack_frame_obu;
 use super::*;
 use splot_core::write::{BitWriter, write_annexb_obu};

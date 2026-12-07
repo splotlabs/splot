@@ -86,7 +86,6 @@ impl OperatingPointSelection {
             }
         }
     }
-
     pub(crate) fn validate_with(
         self,
         temporal: TemporalLayerSelection,
@@ -105,7 +104,6 @@ impl OperatingPointSelection {
         }
         Ok(())
     }
-
     pub(crate) const fn is_none(self) -> bool {
         matches!(self, Self::None)
     }
@@ -129,8 +127,7 @@ pub(crate) struct ResolvedOpsTarget {
     pub(crate) per_xlayer: Vec<(ExtendedLayerId, [u8; 8])>,
 }
 
-/// Resolves operating point membership as OPS OBUs activate, change, or reset
-/// (AV2 § 6.10.2 and § 6.10.7). Use one tracker per input stream.
+/// Resolves operating point membership as OPS OBUs activate, change, or reset (AV2 § 6.10.2 and § 6.10.7).
 #[derive(Clone, Debug)]
 pub struct OperatingPointTracker {
     selection: OperatingPointSelection,
@@ -144,21 +141,16 @@ impl OperatingPointTracker {
     /// Creates a tracker for a requested operating point.
     ///
     /// # Errors
-    ///
-    /// Returns an error if the OPS ID, local extended layer ID, or operating
-    /// point index is invalid.
+    /// Returns an error if the OPS ID, local extended layer ID, or operating point index is invalid.
     pub fn new(selection: OperatingPointSelection) -> Result<Self> {
         selection.validate()?;
         Ok(Self::from_valid_selection(selection))
     }
 
-    /// Observes an OBU in stream order. Only a base-layer OPS OBU can update
-    /// the tracker.
+    /// Observes an OBU in stream order.
     ///
     /// # Errors
-    ///
-    /// Returns an error if the OPS cannot activate in the decoder. After an
-    /// error, previous membership is unavailable until a reset or update.
+    /// Returns an error if the OPS cannot activate in the decoder.
     pub fn observe(&mut self, obu: &ObuEnvelope<'_>) -> Result<()> {
         if self.selection.is_none() || !Self::accepts(obu) {
             return Ok(());
@@ -173,7 +165,6 @@ impl OperatingPointTracker {
     }
 
     /// Returns the reason why the requested operating point is unavailable.
-    /// A selection of [`OperatingPointSelection::None`] has no reason.
     #[must_use]
     pub const fn unavailable_reason(&self) -> Option<&'static str> {
         if self.selection.is_none() {
@@ -183,12 +174,6 @@ impl OperatingPointTracker {
     }
 
     /// Returns a concrete layer triple's membership at the last observed OBU.
-    /// Returns `None` if there is no resolved operating point.
-    ///
-    /// Membership describes the decoder's OPS filter. A local selection
-    /// filters embedded and temporal layers only within its own extended
-    /// layer. Frame-level decode, dependency
-    /// availability, and conformance checks can still reject the stream.
     #[must_use]
     pub fn contains(
         &self,
@@ -208,13 +193,11 @@ impl OperatingPointTracker {
         };
         Some(masks[usize::from(mlayer.get())] & (1 << tlayer.get()) != 0)
     }
-
     pub(crate) fn accepts(obu: &ObuEnvelope<'_>) -> bool {
         obu.header.obu_type == ObuType::OperatingPointSet
             && obu.header.temporal_layer_id == TemporalLayerId::BASE
             && obu.header.embedded_layer_id == EmbeddedLayerId::BASE
     }
-
     pub(crate) fn from_valid_selection(selection: OperatingPointSelection) -> Self {
         Self {
             selection,
@@ -224,15 +207,12 @@ impl OperatingPointTracker {
             unavailable_reason: Some("requested operating point is not present before frames"),
         }
     }
-
     pub(crate) const fn is_resolved(&self) -> bool {
         self.resolved.is_some()
     }
-
     pub(crate) const fn ever_resolved(&self) -> bool {
         self.ever_resolved
     }
-
     pub(crate) fn is_xlayer_selected(&self, xlayer: ExtendedLayerId) -> bool {
         let id = xlayer.get();
         if id > 30 {
@@ -246,7 +226,6 @@ impl OperatingPointTracker {
             OperatingPointSelection::Global { .. } | OperatingPointSelection::None => false,
         }
     }
-
     pub(crate) fn should_fail_unavailable_frame(&self, xlayer: ExtendedLayerId) -> bool {
         if self.resolved.is_some() {
             return false;
@@ -257,7 +236,6 @@ impl OperatingPointTracker {
             OperatingPointSelection::Local { xlayer_id, .. } => xlayer_id == xlayer,
         }
     }
-
     pub(crate) fn unavailable_error(&self, offset: ByteOffset) -> DecodeError {
         let message = self
             .unavailable_reason
@@ -267,13 +245,11 @@ impl OperatingPointTracker {
             issue: DecodeSourceIssue::frame_unit_conformance(offset, None, "6.10.1", message),
         }
     }
-
     pub(crate) fn resolved_entries(&self) -> &[(ExtendedLayerId, [u8; 8])] {
         self.resolved
             .as_ref()
             .map_or(&[][..], |resolved| &resolved.per_xlayer)
     }
-
     pub(crate) fn apply_obu(&mut self, envelope: ObuEnvelope<'_>) -> Result<()> {
         let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
         let ops = parse_operating_point_set(&mut reader, envelope.header.extended_layer_id)
@@ -412,7 +388,6 @@ pub(crate) fn validate_ops_semantics(ops: &OperatingPointSet, offset: ByteOffset
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn tracker_clears_a_cancelled_local_selection() {
         let stream = include_bytes!(
@@ -439,7 +414,6 @@ mod tests {
         tracker.observe(&cancel).unwrap();
         assert_eq!(membership(&tracker), None);
     }
-
     #[test]
     fn tracker_resolves_inherited_global_membership_from_stream() {
         let stream = include_bytes!(

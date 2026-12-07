@@ -10,7 +10,6 @@ mod proptests {
     use crate::hls::MfhId;
     use crate::span::ByteOffset;
     use proptest::prelude::*;
-
     fn configs() -> impl Strategy<Value = (SequenceSegmentConfig, Option<MultiFrameHeaderRecord>)> {
         let seq = (any::<bool>(), any::<bool>(), any::<bool>(), prop_oneof![Just(8u8), Just(16u8), any::<u8>()], any::<bool>(), 0..MAX_SEGMENTS, 0..SEG_LVL_MAX, any::<i32>());
         let mfh = (any::<bool>(), any::<bool>(), any::<bool>(), 0..MAX_SEGMENTS, 0..SEG_LVL_MAX, any::<i32>());
@@ -35,7 +34,6 @@ mod proptests {
             (seg, mfh)
         })
     }
-
     proptest! {
         #[test]
         fn roundtrip_segmentation_params(data in proptest::collection::vec(any::<u8>(), 0..96), (seg, mfh) in configs()) {
@@ -50,7 +48,6 @@ mod proptests {
             write_segmentation_params(&mut w2, &reparsed, &seg, mfh.as_ref()).unwrap();
             prop_assert_eq!(w2.into_bytes(), bytes);
         }
-
         #[test]
         fn writer_never_panics_on_constructed_models(
             enabled in any::<bool>(), reuse in any::<bool>(), update_map in any::<bool>(),

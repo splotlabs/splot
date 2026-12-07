@@ -14,13 +14,11 @@ use crate::tile::{
 
 use super::size::FrameSize;
 
-/// Parsed `tile_info()` (AV2 v1.0.0 § 5.18.7.2,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-2`).
+/// Parsed `tile_info()` (AV2 v1.0.0 § 5.18.7.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TileInfo {
-    /// `reuse_tile_info` (read when eligible and `allow_tile_info_change`, else
-    /// inferred per § 5.18.7.2).
+    /// `reuse_tile_info` (read when eligible and `allow_tile_info_change`, else inferred per § 5.18.7.2).
     pub reuse_tile_info: bool,
     /// `TileCols`.
     pub tile_cols: u32,
@@ -30,23 +28,18 @@ pub struct TileInfo {
     pub tile_cols_log2: u8,
     /// `TileRowsLog2`.
     pub tile_rows_log2: u8,
-    /// `MiColStarts[0..=TileCols]` (`sbColStarts[i] << sbShift2`, with
-    /// `MiColStarts[TileCols] = MiCols`).
+    /// `MiColStarts[0..=TileCols]` (`sbColStarts[i] << sbShift2`, with `MiColStarts[TileCols] = MiCols`).
     pub mi_col_starts: crate::tile::TileStarts,
-    /// `MiRowStarts[0..=TileRows]` (`sbRowStarts[i] << sbShift2`, with
-    /// `MiRowStarts[TileRows] = MiRows`).
+    /// `MiRowStarts[0..=TileRows]` (`sbRowStarts[i] << sbShift2`, with `MiRowStarts[TileRows] = MiRows`).
     pub mi_row_starts: crate::tile::TileStarts,
-    /// `context_update_tile_id` (read only for a multi-tile, non-bridge,
-    /// non-TIP-as-output layout when `!enable_avg_cdf || !avg_cdf_type`; else `0`).
+    /// `context_update_tile_id` (read only for a multi-tile, non-bridge, non-TIP-as-output layout when `!enable_avg_cdf || !avg_cdf_type`; else `0`).
     pub context_update_tile_id: u32,
-    /// `TileSizeBytes = tile_size_bytes_minus_1 + 1`, present only when the
-    /// multi-tile condition of § 5.18.7.2 read it.
+    /// `TileSizeBytes = tile_size_bytes_minus_1 + 1`, present only when the multi-tile condition of § 5.18.7.2 read it.
     pub tile_size_bytes: Option<u32>,
     /// The full [`TileParams`] the explicit `tile_params()` branch (§ 5.18.7.3, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-3`) derived, surfaced for the writer (the byte-exact inverse re-runs that derivation, which needs the `uniform_spacing` flag and the superblock grid that the other [`TileInfo`] fields discard). `Some` on the explicit branch; `None` on the reuse branch (which writes no `tile_params()` bits — the layout is recomputed from the stored sequence layout).
     pub tile_params: Option<TileParams>,
 }
 
-/// More tile starts than AV2 allows for one axis.
 fn tile_starts_overflow(reader: &BitReader<'_>) -> Error {
     Error::InvalidTileParams {
         offset: reader.byte_offset(),
@@ -104,10 +97,8 @@ pub(crate) fn parse_tile_info_with_reader<O: SyntaxObserver>(
         let mi_rows = 2 * (frame_size.height.saturating_add(7) >> 3);
         let sb_cols = mi_cols.saturating_add(sb4x4 - 1) >> sb_shift;
         let sb_rows = mi_rows.saturating_add(sb4x4 - 1) >> sb_shift;
-
         let have_tile_params = !is_bridge && tile.seq_tile_info_present_flag;
         let seq_params = tile.params.as_ref();
-
         let eligible = match (have_tile_params, seq_params) {
             (false, _) => false,
             (true, None) => {
@@ -124,21 +115,18 @@ pub(crate) fn parse_tile_info_with_reader<O: SyntaxObserver>(
                 }
             }
         };
-
         let reuse_tile_info = if eligible {
-            if tile.allow_tile_info_change.unwrap_or(false) {
-                sr.read_flag("reuse_tile_info")?
-            } else {
-                sr.inferred_bool("reuse_tile_info", "!allow_tile_info_change", true);
-                true
-            }
+            sr.read_flag_or(
+                tile.allow_tile_info_change.unwrap_or(false),
+                "reuse_tile_info",
+                "!allow_tile_info_change",
+                true,
+            )?
         } else {
             sr.inferred_bool("reuse_tile_info", "!eligible", false);
             false
         };
-
         let seq_sb_size = partition.seq_sb_size();
-
         let mut explicit_tile_params: Option<TileParams> = None;
         let (
             sb_col_starts,
@@ -203,7 +191,6 @@ pub(crate) fn parse_tile_info_with_reader<O: SyntaxObserver>(
                 layout.sb_shift2,
             )
         };
-
         let sb_shift2 = sb_shift2.min(31);
         let mut mi_col_starts = crate::tile::TileStarts::default();
         for &start in &sb_col_starts {
@@ -227,7 +214,6 @@ pub(crate) fn parse_tile_info_with_reader<O: SyntaxObserver>(
             let err = tile_starts_overflow(sr.reader());
             return sr.fail(sr.rel_bit(), None, err);
         }
-
         let (context_update_tile_id, tile_size_bytes) =
             if (tile_cols > 1 || tile_rows > 1) && !is_bridge && !tip_frame_as_output {
                 let context_update_tile_id = if !tq.enable_avg_cdf || tq.avg_cdf_type == 0 {
@@ -257,7 +243,6 @@ pub(crate) fn parse_tile_info_with_reader<O: SyntaxObserver>(
                 );
                 (0, None)
             };
-
         Ok(TileInfo {
             reuse_tile_info,
             tile_cols,
@@ -288,7 +273,6 @@ mod tests {
     use crate::span::ByteOffset;
     use crate::test_bits::Bits;
     use crate::test_support::base_seq;
-
     fn uniform_2x2_seq_params() -> TileParams {
         TileParams {
             tile_cols: 2,
@@ -302,12 +286,10 @@ mod tests {
             covers_rows: true,
         }
     }
-
     fn parse(seq: &SequenceHeader, data: &[u8], frame: FrameSize) -> Result<TileInfo> {
         let mut reader = BitReader::new(data, ByteOffset::new(0));
         parse_tile_info(&mut reader, seq, frame, true, false, false)
     }
-
     fn seq_with_tile(
         present: bool,
         allow_change: bool,
@@ -320,7 +302,6 @@ mod tests {
         tile.params = params;
         seq
     }
-
     #[test]
     fn tile_info_basic_and_reuse_cases() {
         let mut b = Bits::default();
@@ -349,14 +330,8 @@ mod tests {
             ),
             (0, None, 1)
         );
-
         let mut b = Bits::default();
-        b.bit(1);
-        b.bit(1);
-        b.bit(0);
-        b.bit(0);
-        b.f(1, 1);
-        b.f(3, 2);
+        crate::test_bits::tbits! { b; raw("1100"), f(1, 1), f(3, 2) }
         let d = b.into_bytes();
         let mut r = BitReader::new(&d, ByteOffset::new(0));
         let info = parse_tile_info(
@@ -397,12 +372,9 @@ mod tests {
             ),
             (2, 0, None, 4)
         );
-
         let seq_allow = seq_with_tile(true, true, Some(uniform_2x2_seq_params()));
         let mut b = Bits::default();
-        b.bit(1);
-        b.f(2, 2);
-        b.f(1, 2);
+        crate::test_bits::tbits! { b; bit(1), f(2, 2), f(1, 2) }
         let d = b.into_bytes();
         let mut r = BitReader::new(&d, ByteOffset::new(0));
         let info = parse_tile_info(
@@ -422,11 +394,9 @@ mod tests {
                 && info.tile_size_bytes == Some(2)
                 && r.consumed_bits() == 5
         );
-
         let seq_fixed = seq_with_tile(true, false, Some(uniform_2x2_seq_params()));
         let mut b = Bits::default();
-        b.f(0, 2);
-        b.f(0, 2);
+        crate::test_bits::tbits! { b; f(0, 2), f(0, 2) }
         let d = b.into_bytes();
         let mut r = BitReader::new(&d, ByteOffset::new(0));
         let info = parse_tile_info(
@@ -439,12 +409,10 @@ mod tests {
         )
         .unwrap();
         assert!(info.reuse_tile_info && info.tile_size_bytes == Some(1) && r.consumed_bits() == 4);
-
         let mut b = Bits::default();
         b.bit(1);
         let info = parse(&seq_allow, &b.into_bytes(), FrameSize::new(16, 8)).unwrap();
         assert!(!info.reuse_tile_info && info.tile_cols == 1 && info.tile_rows == 1);
-
         let mut r = BitReader::new(&[], ByteOffset::new(0));
         let br = parse_tile_info(
             &mut r,
@@ -461,17 +429,12 @@ mod tests {
                 && br.tile_size_bytes.is_none()
                 && r.consumed_bits() == 0
         );
-
         let mut seq_avg = base_seq();
         let tq = seq_avg.transform_quant_entropy.as_mut().unwrap();
         tq.enable_avg_cdf = true;
         tq.avg_cdf_type = 1;
         let mut b = Bits::default();
-        b.bit(1);
-        b.bit(1);
-        b.bit(0);
-        b.bit(0);
-        b.f(2, 2);
+        crate::test_bits::tbits! { b; raw("1100"), f(2, 2) }
         let d = b.into_bytes();
         let mut r = BitReader::new(&d, ByteOffset::new(0));
         let info = parse_tile_info(
@@ -493,7 +456,6 @@ mod tests {
             (2, 0, Some(3), 6)
         );
     }
-
     #[test]
     fn non_uniform_reuse_and_error_cases() {
         let mut params = uniform_2x2_seq_params();
@@ -502,8 +464,7 @@ mod tests {
         seq.tile.as_mut().unwrap().seq_sb_col_starts = std::sync::Arc::from(vec![0, 2]);
         seq.tile.as_mut().unwrap().seq_sb_row_starts = std::sync::Arc::from(vec![0, 2]);
         let mut b = Bits::default();
-        b.f(2, 2);
-        b.f(1, 2);
+        crate::test_bits::tbits! { b; f(2, 2), f(1, 2) }
         let d = b.into_bytes();
         let mut r = BitReader::new(&d, ByteOffset::new(0));
         let info =
@@ -518,13 +479,11 @@ mod tests {
             parse(&seq, &[], FrameSize::new(256, 256)),
             Err(Error::UnexpectedEof { .. })
         ));
-
         seq.tile.as_mut().unwrap().allow_tile_info_change = Some(true);
         let mut b = Bits::default();
         b.bit(1);
         let info = parse(&seq, &b.into_bytes(), FrameSize::new(16, 8)).unwrap();
         assert!(!info.reuse_tile_info && info.tile_cols == 1);
-
         let missing = seq_with_tile(true, false, None);
         assert!(matches!(
             parse(&missing, &[], FrameSize::new(16, 8)),
@@ -537,17 +496,12 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
         let mut b = Bits::default();
-        b.bit(1);
-        b.bit(1);
-        b.bit(0);
-        b.bit(1);
-        b.bit(0);
+        b.raw("11010");
         assert!(matches!(
             parse(&base_seq(), &b.into_bytes(), FrameSize::new(256, 256)),
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn uniform_eligible_matches_spec_formula() {
         assert!(uniform_eligible(0, 1) && uniform_eligible(1, 4));
@@ -567,7 +521,6 @@ mod proptests {
     use crate::span::ByteOffset;
     use crate::test_support::base_seq;
     use proptest::prelude::*;
-
     proptest! {
         #[test]
         fn parse_tile_info_never_panics(

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 pub(in crate::validator::tests) fn celu_output_clk_at(xlayer: u8, order_hint: u8) -> Vec<u8> {
@@ -72,13 +74,9 @@ pub(in crate::validator::tests) fn celu_clk_ref(
     immediate_output: bool,
 ) -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(seq_header_id);
-    fb.bit(u8::from(immediate_output));
-    fb.bit(0);
-    fb.f(order_hint, order_hint_bits);
-    fb.zeros(3);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(seq_header_id) }
+    crate::validator::tests::fixtures::tbits! { fb; bit(u8::from(immediate_output)), bit(0) }
+    crate::validator::tests::fixtures::tbits! { fb; f(order_hint, order_hint_bits), zeros(3) }
     intra_structure_tail(&mut fb, 0);
     annex_b_obu_with_header(&layer_obu_header(4, 0, 0, xlayer), &fb.into_bytes())
 }
@@ -225,9 +223,7 @@ fn celu_batch_2() {
 
 pub(in crate::validator::tests) fn celu_global_frame_obu() -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(7);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(7) }
     annex_b_obu_with_header(&layer_obu_header(4, 0, 0, 31), &fb.into_bytes())
 }
 
@@ -338,12 +334,9 @@ pub(in crate::validator::tests) fn celu_clk_mfh_ref(
     immediate_output: bool,
 ) -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(cur_mfh_id);
-    fb.bit(u8::from(immediate_output));
-    fb.bit(0);
-    fb.f(order_hint, order_hint_bits);
-    fb.zeros(3);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(cur_mfh_id) }
+    crate::validator::tests::fixtures::tbits! { fb; bit(u8::from(immediate_output)), bit(0) }
+    crate::validator::tests::fixtures::tbits! { fb; f(order_hint, order_hint_bits), zeros(3) }
     intra_structure_tail(&mut fb, 0);
     fb.f(0, 8);
     annex_b_obu_with_header(&layer_obu_header(4, 0, 0, xlayer), &fb.into_bytes())
@@ -390,9 +383,7 @@ pub(in crate::validator::tests) fn celu_clk_layer_prefix(
     seq_header_id: u32,
 ) -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(seq_header_id);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(seq_header_id) }
     annex_b_obu_with_header(&layer_obu_header(4, 0, mlayer, 0), &fb.into_bytes())
 }
 

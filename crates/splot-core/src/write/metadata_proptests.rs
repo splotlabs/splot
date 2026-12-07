@@ -10,8 +10,6 @@ mod proptests {
     };
     use crate::types::GLOBAL_XLAYER_ID;
     use proptest::prelude::*;
-
-    /// An arbitrary valid (payload, passthrough, payload_size) triple across all 11 variants.
     fn arbitrary_payload() -> impl Strategy<Value = (MetadataPayload, Vec<u8>, usize)> {
         prop_oneof![
             (any::<u16>(), any::<u16>()).prop_map(|(max_cll, max_fall)| {
@@ -163,8 +161,6 @@ mod proptests {
             }),
         ]
     }
-
-    /// Returns the `metadata_type` that selects `payload`'s variant.
     fn type_of(payload: &MetadataPayload) -> MetadataType {
         match payload {
             MetadataPayload::HdrCll(_) => MetadataType::HdrCll,
@@ -180,9 +176,7 @@ mod proptests {
             MetadataPayload::UnknownRaw(_) => MetadataType::Reserved(0),
         }
     }
-
     proptest! {
-        /// Every constructed (payload, passthrough) pair round-trips through the short OBU.
         #[test]
         fn short_obu_round_trips((payload, passthrough, payload_size) in arbitrary_payload()) {
             let metadata_type = type_of(&payload);
@@ -205,9 +199,6 @@ mod proptests {
             let reparsed = reparse_short(&bytes).unwrap();
             prop_assert_eq!(reparsed, obu);
         }
-
-        /// Every constructed payload round-trips through a non-cancel group unit, on both the
-        /// local and global layer-map branches (layer_idc 0, no maps).
         #[test]
         fn group_obu_round_trips(
             (payload, passthrough, payload_size) in arbitrary_payload(),
@@ -244,9 +235,6 @@ mod proptests {
             let reparsed = reparse_group(&bytes, xlayer).unwrap();
             prop_assert_eq!(reparsed, obu);
         }
-
-        /// The short OBU writer never panics on an arbitrary (possibly invalid) model + passthrough,
-        /// and leaves the writer empty on Err.
         #[test]
         fn short_writer_never_panics(
             is_suffix in any::<bool>(),
@@ -277,8 +265,6 @@ mod proptests {
                 prop_assert_eq!(writer.bit_len(), 0);
             }
         }
-
-        /// The payload writer never panics on arbitrary edge field values across constructed models.
         #[test]
         fn payload_writer_never_panics(
             counting_type in any::<u8>(),
@@ -306,7 +292,6 @@ mod proptests {
             if write_metadata_payload(&mut writer, &timecode, &[]).is_err() {
                 prop_assert_eq!(writer.bit_len(), 0);
             }
-
             let scan = MetadataPayload::ScanType(MetadataScanType {
                 mps_pic_struct_type: pic,
                 mps_source_scan_type_idc: idc,
@@ -316,7 +301,6 @@ mod proptests {
             if write_metadata_payload(&mut writer, &scan, &[]).is_err() {
                 prop_assert_eq!(writer.bit_len(), 0);
             }
-
             let hash = MetadataPayload::DecodedFrameHash(MetadataDecodedFrameHash {
                 hash_type,
                 per_plane: false,
@@ -331,8 +315,6 @@ mod proptests {
                 prop_assert_eq!(writer.bit_len(), 0);
             }
         }
-
-        /// The unit and group writers never panic on arbitrary constructed group units.
         #[test]
         fn group_writer_never_panics(
             header_size in any::<u8>(),
@@ -377,10 +359,6 @@ mod proptests {
                 prop_assert_eq!(writer.bit_len(), 0);
             }
         }
-
-        /// A global-scope LAYER_VALUES group unit round-trips for an arbitrary muh_xlayer_map with
-        /// one arbitrary mlayer byte per set bit in 0..31 — exercising the multi-bit map ordering
-        /// and count logic that `group_obu_round_trips` (layer_idc fixed to 0) never reaches.
         #[test]
         fn group_layer_values_round_trips(
             xlayer_map in any::<u32>(),
@@ -423,10 +401,6 @@ mod proptests {
             let reparsed = reparse_group(&bytes, GLOBAL_XLAYER_ID).unwrap();
             prop_assert_eq!(reparsed, obu);
         }
-
-        /// The banding-hints writer never panics on arbitrary detail / band-unit / varying-size
-        /// edge values, and leaves the writer empty on Err. This fuzzes the deepest recursion
-        /// (BandingHintsDetail -> BandUnits -> VaryingBandUnits) with edge field values.
         #[test]
         fn banding_hints_writer_never_panics(
             coding in any::<bool>(),

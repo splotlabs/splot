@@ -135,8 +135,7 @@ pub struct EntropyCapture {
     pub symbols: Vec<EntropySymbol>,
     /// Why capture stopped before the end of the scope, if applicable.
     pub stopped: Option<EntropyCaptureStop>,
-    /// The observed scope's end ordinal. Counts units before the start ordinal
-    /// and after a recording limit.
+    /// The observed scope's end ordinal.
     pub end_ordinal: u64,
     next_syntax: Option<EntropySyntax>,
     scope_tag: Option<[u32; 4]>,
@@ -173,7 +172,6 @@ impl EntropyObserver {
     }
 
     /// Records only reads that begin at or after this scope ordinal.
-    /// Earlier reads advance the ordinal and do not count against the limits.
     #[must_use]
     pub fn with_start(mut self, ordinal: u64) -> Self {
         self.start = ordinal;
@@ -193,15 +191,12 @@ impl EntropyObserver {
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-
     pub(super) fn annotate(&self, syntax: EntropySyntax) {
         self.lock().next_syntax = Some(syntax);
     }
-
     pub(super) fn replace_scope_tag(&self, tag: Option<[u32; 4]>) -> Option<[u32; 4]> {
         core::mem::replace(&mut self.lock().scope_tag, tag)
     }
-
     pub(super) fn push(&self, mut event: EntropySymbol) {
         let mut capture = self.lock();
         event.ordinal = capture.end_ordinal;
@@ -233,11 +228,9 @@ impl EntropyObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn cdf_observation_precedes_each_adaptation() {
         use crate::symbol::SymbolDecoder;
-
         let mut decoder = SymbolDecoder::new(&[0x00, 0x80]).unwrap();
         let observer = EntropyObserver::new(2, usize::MAX, || false);
         let mut row = [16384, 0, 0];
@@ -248,7 +241,6 @@ mod tests {
             assert_eq!(copied.read_trusted(&mut row), 0);
             *scoped = copied;
         });
-
         let mut ordinary = SymbolDecoder::new(&[0x00, 0x80]).unwrap();
         let mut ordinary_row = [16384, 0, 0];
         for _ in 0..2 {
@@ -261,7 +253,6 @@ mod tests {
             ordinary.read_trusted(&mut ordinary_row)
         );
         assert_eq!(decoder.checkpoint(), ordinary.checkpoint());
-
         let capture = observer.into_capture();
         assert_eq!(capture.stopped, None);
         assert_eq!(capture.end_ordinal, 2);
@@ -270,7 +261,6 @@ mod tests {
         assert_eq!((first.cutoffs[0], first.adaptation_count), (16384, 0));
         assert_eq!((second.cutoffs[0], second.adaptation_count), (17408, 1));
     }
-
     #[test]
     fn entropy_estimate_uses_the_effective_interval() {
         let mut symbol = EntropySymbol {

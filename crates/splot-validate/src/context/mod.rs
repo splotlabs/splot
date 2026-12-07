@@ -13,9 +13,9 @@ use splot_core::headers::content_interpretation::ContentInterpretation;
 use splot_core::headers::film_grain::{FilmGrainObu, FilmGrainScalingPoint, MAX_FILM_GRAIN};
 use splot_core::headers::frame::{
     CCSO_BAND_NUM, CcsoParams, FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus,
-    FrameHeaderPrefix, FrameType, IDENTITY_GLOBAL_MOTION, InterControl, RESTRICTED_ORDER_HINT,
-    RefSlotFacts, RefSlotState, ReferenceHeaderState, SetupQmParams, TileInfo, TipFrameMode,
-    is_key_or_switch, parse_frame_header_core, parse_frame_header_prefix,
+    FrameHeaderPrefix, FrameType, InterControl, RESTRICTED_ORDER_HINT, RefSlotFacts, RefSlotState,
+    ReferenceHeaderState, SetupQmParams, TileInfo, TipFrameMode, is_key_or_switch,
+    parse_frame_header_core, parse_frame_header_prefix,
 };
 use splot_core::headers::layer_config_record::{
     LayerConfigurationRecord, LcrFormatInfo, LcrGlobalInfo, LcrRepInfo,
@@ -131,19 +131,14 @@ impl ValidatorContext {
         report: &mut ValidationReport,
     ) {
         let first_picture_in_tu = self.first_picture_in_tu(obu.header.extended_layer_id);
-
         self.observe_cvs_boundary_events(obu, options, report);
-
         self.temporal_unit.observe_obu(obu, report);
-
         if obu.header.obu_type == ObuType::TemporalDelimiter {
             for state in self.hls.layers.iter_mut().flatten() {
                 state.qm.clear_protected();
             }
         }
-
         self.annex_a_iop.note_xlayer(obu.header.extended_layer_id);
-
         if matches!(
             obu.header.obu_type,
             ObuType::LeadingTileGroup | ObuType::LeadingSef | ObuType::LeadingTip
@@ -151,7 +146,6 @@ impl ValidatorContext {
             self.rap_replay
                 .note_leading_frame(obu.header.extended_layer_id);
         }
-
         let observed_frame = if obu.header.obu_type == ObuType::SequenceHeader {
             if let ParsedObuPayload::SequenceHeader(Ok(seq)) = parsed
                 && seq.tail.as_ref().is_none_or(Result::is_ok)
@@ -165,9 +159,7 @@ impl ValidatorContext {
             self.validate_active_sequence_limits(obu, options, report);
             observed
         };
-
         self.count_distinct_mlayer(obu, options, report);
-
         match parsed {
             ParsedObuPayload::ContentInterpretation(Ok((ci, _))) => {
                 self.observe_content_interpretation(obu, *ci, report);
@@ -208,16 +200,13 @@ impl ValidatorContext {
             }
             _ => {}
         }
-
         let frame_bearing = is_frame_bearing(obu.header.obu_type);
         if frame_bearing {
             self.reset_coded_frame_window(obu.header.extended_layer_id);
         }
         let role = self.seg_role_for(obu, &observed_frame);
         let boundary = self.frame_unit.observe(obu, role, report);
-
         self.observe_frame_header_copy(obu, observed_frame.core.as_ref(), boundary, report);
-
         let celu_role = if frame_bearing {
             let (facts, bits) = self.frame_celu_facts(obu, observed_frame.core.as_ref(), boundary);
             if !obu.header.extended_layer_id.is_global() {
@@ -232,7 +221,6 @@ impl ValidatorContext {
             Self::celu_role_for(obu)
         };
         self.celu.observe(obu, celu_role, report);
-
         if frame_bearing {
             self.observe_reference_state(
                 obu,
@@ -249,7 +237,6 @@ impl ValidatorContext {
             }
         }
     }
-
     pub(crate) fn finish(&mut self, options: &ValidationOptions, report: &mut ValidationReport) {
         self.temporal_unit.finish(report);
         self.cvs.flush_completed_tu(report);
@@ -278,7 +265,6 @@ impl ValidatorContext {
         self.resolve_ci_first_celu_for_tu(self.cvs.tu_index, options, report);
         self.commit_pending_ref_update();
     }
-
     pub(crate) fn first_picture_in_tu(&self, xlayer: ExtendedLayerId) -> bool {
         !self.frames_seen_in_tu.contains(xlayer)
     }

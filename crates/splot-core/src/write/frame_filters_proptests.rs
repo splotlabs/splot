@@ -14,23 +14,18 @@ mod proptests {
     use crate::span::ByteOffset;
     use crate::test_support::base_seq;
     use proptest::prelude::*;
-
     fn pack(bits: &[bool]) -> Vec<u8> {
         crate::test_bits::Bits::pack_padded(bits, 8)
     }
-
     fn reader(bytes: &[u8]) -> BitReader<'_> {
         BitReader::new(bytes, ByteOffset::new(0))
     }
-
     fn arbitrary_skip_txfm() -> impl Strategy<Value = CdefOnSkipTxfm> {
         prop_oneof![Just(CdefOnSkipTxfm::Adaptive), Just(CdefOnSkipTxfm::AlwaysOn), Just(CdefOnSkipTxfm::Disabled)]
     }
-
     fn arbitrary_sb_size() -> impl Strategy<Value = SuperblockSize> {
         prop_oneof![Just(SuperblockSize::Block64x64), Just(SuperblockSize::Block128x128), Just(SuperblockSize::Block256x256)]
     }
-
     fn mfh_from(mfh: Option<(bool, [bool; 4])>) -> Option<MultiFrameHeaderRecord> {
         mfh.map(|(update, apply)| {
             let mut m = MultiFrameHeaderRecord::minimal(MfhId::from_raw(1), SequenceHeaderId::ZERO);
@@ -39,7 +34,6 @@ mod proptests {
             m
         })
     }
-
     proptest! {
         #[test]
         fn deblocking_round_trips(
@@ -57,7 +51,6 @@ mod proptests {
                 prop_assert_eq!(parse_deblocking_filter_params(&mut reader(&w.into_bytes()), coded_lossless, num_planes, df_par_bits_minus_2, false, rec.as_ref()).unwrap(), params);
             }
         }
-
         #[test]
         fn deblocking_writer_never_panics_on_constructed_models(
             apply in any::<[bool; 4]>(), present in any::<[bool; 4]>(), df_delta_q in any::<[i32; 4]>(),
@@ -71,7 +64,6 @@ mod proptests {
                 prop_assert_eq!(w.bit_len(), 0);
             }
         }
-
         #[test]
         fn gdf_round_trips(
             coded_lossless in any::<bool>(), enable_gdf in any::<bool>(), gdf_unit_matches_sb_size in any::<bool>(),
@@ -94,7 +86,6 @@ mod proptests {
                 prop_assert_eq!(parse_gdf_params(&mut reader(&w.into_bytes()), coded_lossless, &seq, geometry).unwrap(), params);
             }
         }
-
         #[test]
         fn gdf_writer_never_panics_on_constructed_models(
             gdf_frame_enable in any::<bool>(), gdf_per_block in proptest::option::of(any::<bool>()),
@@ -115,7 +106,6 @@ mod proptests {
                 prop_assert_eq!(w.bit_len(), 0);
             }
         }
-
         #[test]
         fn cdef_round_trips(
             coded_lossless in any::<bool>(), enable_cdef in any::<bool>(), mono in any::<bool>(),
@@ -134,7 +124,6 @@ mod proptests {
                 prop_assert_eq!(parse_cdef_params(&mut reader(&w.into_bytes()), coded_lossless, &seq).unwrap(), params);
             }
         }
-
         #[test]
         fn cdef_writer_never_panics_on_constructed_models(
             cdef_frame_enable in any::<bool>(), cdef_damping in proptest::option::of(any::<u8>()),

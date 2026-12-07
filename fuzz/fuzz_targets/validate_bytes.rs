@@ -11,7 +11,6 @@ fuzz_target!(|data: &[u8]| {
         Some((flags, rest)) => (*flags, rest),
         None => (0, &[][..]),
     };
-
     let strict = flags & 0b0000_0001 != 0;
     let (options, bitstream) = if flags & 0b0000_0010 != 0 {
         let (keys, bitstream) = match rest.split_first() {
@@ -29,7 +28,6 @@ fuzz_target!(|data: &[u8]| {
     } else {
         (ValidationOptions::default(), rest)
     };
-
     let validator = Validator::new(strict);
     let _ = validator.validate_bytes_with_options(bitstream, &options);
 });

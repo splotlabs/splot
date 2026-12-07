@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 pub(in crate::validator::tests) fn msdo_syntax_bits(num_streams_minus_2: u32) -> Bits {
     let mut bits = Bits::default();
-    bits.f(num_streams_minus_2, 3);
-    bits.zeros(11);
-    bits.bit(1);
+    crate::validator::tests::fixtures::tbits! { bits; f(num_streams_minus_2, 3), zeros(11) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(1) }
     for _ in 0..(num_streams_minus_2 + 2) {
         bits.zeros(16);
     }
@@ -66,8 +67,7 @@ fn hls_syntax_cases_1() {
     }
     {
         let mut bits = msdo_syntax_bits(0);
-        bits.bit(1);
-        bits.bit(1);
+        bits.raw("11");
         let data = obus![
             temporal_delimiter_obu(),
             annex_b_obu(0x50, &bits.into_bytes())
@@ -95,7 +95,6 @@ fn hls_syntax_cases_1() {
             temporal_delimiter_obu(),
             annex_b_obu(0x04, &sequence_header_payload_with_id(0, 0, 0))
         ];
-
         assert_err(
             &validate(&data),
             "hls/repeated-sequence-header-not-identical",
@@ -110,7 +109,6 @@ fn hls_syntax_cases_1() {
             temporal_delimiter_obu(),
             annex_b_obu(0x04, &sequence_header_payload_with_id(0, 0, 0))
         ];
-
         assert_err_count(
             &validate(&data),
             "hls/repeated-sequence-header-not-identical",
@@ -132,12 +130,10 @@ fn hls_syntax_batch_1() {
                 annex_b_obu_with_header(&layer_obu_header(4, 0, 0, clk_xlayer), &[],)
             ]
         }
-
         assert_err(
             &validate(&stream(1)),
             "hls/repeated-sequence-header-not-identical",
         );
-
         assert_no_err(
             &validate(&stream(0)),
             "hls/repeated-sequence-header-not-identical",
@@ -145,17 +141,9 @@ fn hls_syntax_batch_1() {
     }
     {
         let mut bits = Bits::default();
-        bits.uvlc(0);
-        bits.f(0, 5);
-        bits.bit(1);
-        bits.f(0, 5);
-        bits.uvlc(0);
-        bits.uvlc(0);
-        bits.f(3, 4);
-        bits.f(3, 4);
-        bits.f(15, 4);
-        bits.f(7, 4);
-        bits.bit(0);
+        crate::validator::tests::fixtures::tbits! { bits; uvlc(0), f(0, 5), bit(1), f(0, 5) }
+        crate::validator::tests::fixtures::tbits! { bits; uvlc(0), uvlc(0), f(3, 4), f(3, 4) }
+        crate::validator::tests::fixtures::tbits! { bits; f(15, 4), f(7, 4), bit(0) }
         let data = annex_b_obu(0x04, &bits.into_bytes());
         assert_err(&validate(&data), "bitstream/parse-error");
     }
@@ -167,36 +155,22 @@ pub(in crate::validator::tests) fn single_picture_seq_header_payload(
     uniform: bool,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.uvlc(0);
-    bits.f(0, 5);
-    bits.bit(1);
-    bits.f(0, 5);
-    bits.uvlc(0);
-    bits.uvlc(0);
-    bits.f(3, 4);
-    bits.f(3, 4);
-    bits.f(15, 4);
-    bits.f(7, 4);
-    bits.zeros(7);
-    bits.bit(u8::from(seg_present));
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(0), f(0, 5), bit(1), f(0, 5) }
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(0), uvlc(0), f(3, 4), f(3, 4) }
+    crate::validator::tests::fixtures::tbits! { bits; f(15, 4), f(7, 4), zeros(7) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(seg_present)) }
     if seg_present {
         bits.bit(0);
         for _ in 0..(8 * 3) {
             bits.bit(0);
         }
     }
-    bits.zeros(9);
-    bits.bit(1);
-    bits.zeros(13);
-    bits.bit(1);
-    bits.zeros(13);
-    bits.bit(u8::from(tile_present));
+    crate::validator::tests::fixtures::tbits! { bits; zeros(9), bit(1), zeros(13), bit(1) }
+    crate::validator::tests::fixtures::tbits! { bits; zeros(13), bit(u8::from(tile_present)) }
     if tile_present {
-        bits.bit(0);
-        bits.bit(u8::from(uniform));
+        crate::validator::tests::fixtures::tbits! { bits; bit(0), bit(u8::from(uniform)) }
     }
-    bits.zeros(2);
-    bits.bit(1);
+    crate::validator::tests::fixtures::tbits! { bits; zeros(2), bit(1) }
     bits.into_bytes()
 }
 
@@ -269,9 +243,7 @@ fn hls_syntax_cases_2() {
     }
     {
         let mut bits = Bits::default();
-        bits.uvlc(16);
-        bits.uvlc(16);
-        bits.zeros(3);
+        crate::validator::tests::fixtures::tbits! { bits; uvlc(16), uvlc(16), zeros(3) }
         let data = obus![
             temporal_delimiter_obu(),
             annex_b_obu(0x0C, &bits.into_bytes())

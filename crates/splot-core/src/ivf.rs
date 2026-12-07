@@ -2,10 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! IVF (`DKIF`) container parsing and writing for Annex B payloads.
-//!
-//! IVF is a simple non-normative container used by AV tooling. `splot` treats it
-//! only as a byte envelope (`AV2-IVF-CONTAINER`): each frame payload remains
-//! opaque here and is parsed by the Annex B parser at the stream layer.
 
 use core::fmt;
 use std::io;
@@ -150,7 +146,6 @@ impl<'a> IvfFrameCursor<'a> {
             self.finished = true;
             return Ok(IvfFrameRead::End);
         }
-
         let rest = self.input.get(self.cursor..).unwrap_or_default();
         let Some(header) = rest.first_chunk::<IVF_FRAME_HEADER_SIZE>() else {
             let warning = short_frame_header(
@@ -162,7 +157,6 @@ impl<'a> IvfFrameCursor<'a> {
             return Ok(IvfFrameRead::Warning(warning));
         };
         let (size, pts) = decode_frame_header(header);
-
         let payload_start = self.cursor.saturating_add(IVF_FRAME_HEADER_SIZE);
         let remaining_payload = self.input.len().saturating_sub(payload_start);
         let size_usize = size as usize;
@@ -174,7 +168,6 @@ impl<'a> IvfFrameCursor<'a> {
                 remaining: remaining_payload,
             });
         }
-
         let payload_end = payload_start.saturating_add(size_usize);
         let payload =
             self.input
@@ -185,7 +178,6 @@ impl<'a> IvfFrameCursor<'a> {
                     size,
                     remaining: remaining_payload,
                 })?;
-
         let frame = IvfFrame {
             index: self.frame_index,
             header_offset: ByteOffset::new(self.cursor as u64),
@@ -350,7 +342,6 @@ pub fn parse_ivf_header(input: &[u8]) -> Result<IvfHeader, IvfError> {
     let u16_at = |at: usize| u16::from_le_bytes([wire[at], wire[at + 1]]);
     let u32_at =
         |at: usize| u32::from_le_bytes([wire[at], wire[at + 1], wire[at + 2], wire[at + 3]]);
-
     let magic = u32_at(0).to_le_bytes();
     if magic != IVF_SIGNATURE {
         return Err(IvfError::InvalidSignature {
@@ -358,7 +349,6 @@ pub fn parse_ivf_header(input: &[u8]) -> Result<IvfHeader, IvfError> {
             signature: magic,
         });
     }
-
     let header_len = declared_header_len(wire);
     if header_len < IVF_HEADER_SIZE {
         return Err(IvfError::InvalidHeaderLength {
@@ -372,7 +362,6 @@ pub fn parse_ivf_header(input: &[u8]) -> Result<IvfHeader, IvfError> {
             needed: usize::from(header_len).saturating_sub(input.len()),
         });
     }
-
     Ok(IvfHeader {
         version: u16_at(4),
         header_len,
@@ -386,8 +375,7 @@ pub fn parse_ivf_header(input: &[u8]) -> Result<IvfHeader, IvfError> {
     })
 }
 
-/// Parses an IVF stream, retaining frames parsed before the first structural
-/// container error.
+/// Parses an IVF stream, retaining frames parsed before the first structural container error.
 #[must_use]
 pub fn parse_ivf_partial(input: &[u8]) -> PartialIvfParse<'_> {
     let header = match parse_ivf_header(input) {
@@ -401,11 +389,9 @@ pub fn parse_ivf_partial(input: &[u8]) -> PartialIvfParse<'_> {
             };
         }
     };
-
     let mut frames = Vec::new();
     let mut warnings = Vec::new();
     let mut cursor = IvfFrameCursor::new(input, header);
-
     while cursor.has_remaining() {
         match cursor.next_frame_record() {
             Ok(IvfFrameRead::Frame(frame)) => frames.push(frame),
@@ -424,7 +410,6 @@ pub fn parse_ivf_partial(input: &[u8]) -> PartialIvfParse<'_> {
             }
         }
     }
-
     PartialIvfParse {
         header: Some(header),
         frames,
@@ -447,7 +432,6 @@ pub fn write_ivf_header<W: io::Write + ?Sized>(
             "IVF header length must be at least 32 bytes",
         ));
     }
-
     let mut wire = [0u8; IVF_HEADER_SIZE_BYTES];
     wire[0..4].copy_from_slice(&IVF_SIGNATURE);
     wire[4..6].copy_from_slice(&header.version.to_le_bytes());
@@ -460,7 +444,6 @@ pub fn write_ivf_header<W: io::Write + ?Sized>(
     wire[24..28].copy_from_slice(&header.frame_count.to_le_bytes());
     wire[28..32].copy_from_slice(&header.unused.to_le_bytes());
     writer.write_all(&wire)?;
-
     let mut extra = usize::from(header.header_len.saturating_sub(IVF_HEADER_SIZE));
     if extra > 0 {
         let zeros = [0u8; 64];
@@ -496,12 +479,10 @@ pub fn write_ivf_frame<W: io::Write + ?Sized>(
     Ok(())
 }
 
-/// The `header_len` field of a baseline IVF header.
 pub(crate) const fn declared_header_len(wire: &[u8; IVF_HEADER_SIZE_BYTES]) -> u16 {
     u16::from_le_bytes([wire[6], wire[7]])
 }
 
-/// The `(size, pts)` fields of an IVF frame header.
 pub(crate) fn decode_frame_header(header: &[u8; IVF_FRAME_HEADER_SIZE]) -> (u32, u64) {
     let [s0, s1, s2, s3, pts @ ..] = *header;
     (
@@ -510,8 +491,6 @@ pub(crate) fn decode_frame_header(header: &[u8; IVF_FRAME_HEADER_SIZE]) -> (u32,
     )
 }
 
-/// A frame header cut short by EOF: a warning that ends the stream after a complete
-/// frame, an error when no frame precedes it.
 pub(crate) fn short_frame_header(
     frame_index: usize,
     offset: ByteOffset,
@@ -535,13 +514,11 @@ pub(crate) fn short_frame_header(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn header_bytes() -> Vec<u8> {
         let mut bytes = Vec::new();
         write_ivf_header(&mut bytes, &IvfHeader::new(*b"AV02", 1920, 1080, 24, 1, 1)).unwrap();
         bytes
     }
-
     #[test]
     fn parses_valid_header() {
         let header = parse_ivf_header(&header_bytes()).unwrap();
@@ -554,7 +531,6 @@ mod tests {
         assert_eq!(header.timebase_numerator, 1);
         assert_eq!(header.frame_count, 1);
     }
-
     #[test]
     fn invalid_signature_is_error() {
         let mut bytes = header_bytes();
@@ -564,7 +540,6 @@ mod tests {
             Err(IvfError::InvalidSignature { signature, .. }) if signature == *b"FIKD"
         ));
     }
-
     #[test]
     fn truncated_header_is_error() {
         assert!(matches!(
@@ -575,7 +550,6 @@ mod tests {
             }) if offset == ByteOffset::new(20)
         ));
     }
-
     #[test]
     fn short_header_length_is_error() {
         let mut bytes = header_bytes();
@@ -588,7 +562,6 @@ mod tests {
             }) if offset == ByteOffset::new(6)
         ));
     }
-
     #[test]
     fn parses_frame_payload_and_offsets() {
         let mut bytes = header_bytes();
@@ -605,7 +578,6 @@ mod tests {
         assert_eq!(frame.pts, 7);
         assert_eq!(frame.payload, &[0x01, 0x08]);
     }
-
     #[test]
     fn trailing_partial_frame_header_after_prefix_is_warning() {
         let mut bytes = header_bytes();
@@ -623,7 +595,6 @@ mod tests {
             }]
         );
     }
-
     #[test]
     fn truncated_initial_frame_header_is_error() {
         let mut bytes = header_bytes();
@@ -640,17 +611,14 @@ mod tests {
             }) if offset == ByteOffset::new(bytes.len() as u64)
         ));
     }
-
     #[test]
     fn frame_cursor_retry_preserves_truncated_initial_frame_header_error() {
         let mut bytes = header_bytes();
         bytes.extend_from_slice(&[0x05, 0x00]);
         let header = parse_ivf_header(&bytes).unwrap();
         let mut cursor = IvfFrameCursor::new(&bytes, header);
-
         let first = cursor.next_frame_record();
         let second = cursor.next_frame_record();
-
         assert_eq!(first, second);
         assert!(matches!(
             first,
@@ -661,7 +629,6 @@ mod tests {
             }) if offset == ByteOffset::new(bytes.len() as u64)
         ));
     }
-
     #[test]
     fn truncated_frame_payload_keeps_prefix() {
         let mut bytes = header_bytes();
@@ -681,7 +648,6 @@ mod tests {
             }) if offset == ByteOffset::new(bytes.len() as u64)
         ));
     }
-
     #[test]
     fn writer_round_trips() {
         let mut bytes = Vec::new();
@@ -693,7 +659,6 @@ mod tests {
         assert_eq!(parsed.frames[0].pts, 9);
         assert_eq!(parsed.frames[0].payload, &[0x01, 0x08]);
     }
-
     #[test]
     fn parsers_never_panic_on_short_inputs() {
         for len in 0..IVF_HEADER_SIZE {
@@ -708,9 +673,7 @@ mod tests {
 mod proptests {
     use super::*;
     use proptest::prelude::*;
-
     proptest! {
-        /// The IVF parser must never panic on arbitrary input bytes.
         #[test]
         fn ivf_parsers_never_panic(data in proptest::collection::vec(any::<u8>(), 0..2048)) {
             let _ = parse_ivf_header(&data);

@@ -3,28 +3,11 @@
 
 //! The decode instruction-count gate (`cargo xtask perf --base <rev>`).
 //!
-//! Builds the `splot` binary of the working tree (head) and of the base
-//! revision (in a git worktree), decodes the pinned EwoutH sample [`STREAMS`]
-//! with both under DynamoRIO, and compares the executed-instruction counts.
-//! Both counts come from the same job, tool and CPU, so no baseline is
-//! checked in. DynamoRIO decodes every instruction the release build emits
-//! (AVX2 included), and the count is a stable proxy for decode CPU work,
-//! unlike wall-clock time. The counting client (`xtask/perf-client`, built
-//! with CMake against the release) counts only the `splot` binary, because
-//! glibc picks its string functions per CPU, and adds each block's count with
-//! one atomic 64-bit add, so threads cannot lose updates. The decode discards
-//! its output, because the frame hash dispatches on CPU features. It runs
-//! single-threaded with one frame in flight, pinned to one CPU (`taskset`), so
-//! the idle pool worker does not spin on a second CPU while the main thread
-//! works; spins only add to the count, and each binary keeps the smallest of
-//! [`RUNS`]. The spread of the base runs is the A/A noise of the job.
+//! Builds the `splot` binary of the working tree (head) and of the base revision (in a git worktree), decodes the pinned EwoutH sample [`STREAMS`] with both under DynamoRIO, and compares the executed-instruction counts. Both counts come from the same job, tool and CPU, so no baseline is checked in. DynamoRIO decodes every instruction the release build emits (AVX2 included), and the count is a stable proxy for decode CPU work, unlike wall-clock time. The counting client (`xtask/perf-client`, built with CMake against the release) counts only the `splot` binary, because glibc picks its string functions per CPU, and adds each block's count with one atomic 64-bit add, so threads cannot lose updates. The decode discards its output, because the frame hash dispatches on CPU features. It runs single-threaded with one frame in flight, pinned to one CPU (`taskset`), so the idle pool worker does not spin on a second CPU while the main thread works; spins only add to the count, and each binary keeps the smallest of [`RUNS`]. The spread of the base runs is the A/A noise of the job.
 //!
-//! A commit trailer `Perf-Accept: <stream|all> +X% <reason>` in `<base>..HEAD`
-//! raises the limit of that stream to X% (see [`parse_accept`]).
+//! A commit trailer `Perf-Accept: <stream|all> +X% <reason>` in `<base>..HEAD` raises the limit of that stream to X% (see [`parse_accept`]).
 //!
-//! The command needs Linux with DynamoRIO (`DYNAMORIO_HOME`) and CMake, and
-//! fails without them. It is not part of `cargo xtask ci`; the `perf` CI job
-//! installs a pinned DynamoRIO release.
+//! The command needs Linux with DynamoRIO (`DYNAMORIO_HOME`) and CMake, and fails without them. It is not part of `cargo xtask ci`; the `perf` CI job installs a pinned DynamoRIO release.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -81,16 +64,14 @@ pub(crate) struct PerfOptions {
     pub(crate) report_only: bool,
 }
 
-/// The DynamoRIO release that `DYNAMORIO_HOME` names and its `drrun`, when
-/// both exist.
+/// The DynamoRIO release that `DYNAMORIO_HOME` names and its `drrun`, when both exist.
 pub(crate) fn dynamorio() -> Option<(PathBuf, PathBuf)> {
     let home = PathBuf::from(std::env::var_os("DYNAMORIO_HOME")?);
     let drrun = home.join("bin64").join("drrun");
     (drrun.is_file() && home.join("cmake").is_dir()).then_some((home, drrun))
 }
 
-/// Builds the counting client in `xtask/perf-client` against the DynamoRIO
-/// release at `home` and returns the path of its shared library.
+/// Builds the counting client in `xtask/perf-client` against the DynamoRIO release at `home` and returns the path of its shared library.
 pub(crate) fn build_client(root: &Path, home: &Path) -> Result<PathBuf> {
     let build = root.join("target").join("perf-client");
     let mut configure = Command::new("cmake");
@@ -123,9 +104,7 @@ pub(crate) fn build_client(root: &Path, home: &Path) -> Result<PathBuf> {
 /// Runs the gate: head against `options.base`.
 ///
 /// # Errors
-/// Returns an error if DynamoRIO is missing, a trailer is malformed, a stream
-/// cannot be fetched or verified, a build or decode fails, or (without
-/// `report_only`) a stream or the total rises above its limit.
+/// Returns an error if DynamoRIO is missing, a trailer is malformed, a stream cannot be fetched or verified, a build or decode fails, or (without `report_only`) a stream or the total rises above its limit.
 pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
     let Some((home, drrun)) = dynamorio() else {
         bail!(
@@ -155,7 +134,6 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
         .filter(|line| !line.trim().is_empty())
         .map(parse_accept)
         .collect::<Result<Vec<_>>>()?;
-
     let streams = root.join(&options.streams);
     fetch_streams(root, &streams)?;
     let head = crate::conformance::build_splot_binary(root, true)?;
@@ -170,7 +148,6 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
         );
     }
     let client = build_client(root, &home)?;
-
     let mut rows = Vec::new();
     for (name, file, frames) in STREAMS {
         let mut args: Vec<OsString> = [
@@ -198,7 +175,6 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
         });
         eprintln!("perf: {name}: base {base_runs:?}, head {head_runs:?}");
     }
-
     let lines = judge(&rows, &accepts);
     let mut summary = format!(
         "### Decode instructions: head vs base `{}`\n\n| Stream | Frames | Base | Head | Change | A/A spread | Limit | Verdict |\n|---|---:|---:|---:|---:|---:|---:|---|\n",
@@ -248,8 +224,7 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
     Ok(())
 }
 
-/// Downloads missing [`STREAMS`] and verifies every input SHA-256 with
-/// `scripts/check-external-vectors.py`.
+/// Downloads missing [`STREAMS`] and verifies every input SHA-256 with `scripts/check-external-vectors.py`.
 fn fetch_streams(root: &Path, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
     let mut command = Command::new("python3");
@@ -271,9 +246,7 @@ fn fetch_streams(root: &Path, dir: &Path) -> Result<()> {
 
 /// Builds `splot` at `sha` in the git worktree `target/perf-base`.
 ///
-/// shortcut: the nested cargo keeps the head toolchain, so a toolchain bump
-/// shows only when the base binary comes from the cache; build with the base
-/// `rust-toolchain.toml` if such a PR must be measured on a cache miss.
+/// shortcut: the nested cargo keeps the head toolchain, so a toolchain bump shows only when the base binary comes from the cache; build with the base `rust-toolchain.toml` if such a PR must be measured on a cache miss.
 fn build_base(root: &Path, sha: &str) -> Result<PathBuf> {
     let tree = root.join("target").join("perf-base");
     if tree.exists() {
@@ -289,8 +262,7 @@ fn build_base(root: &Path, sha: &str) -> Result<PathBuf> {
     crate::conformance::build_splot_binary(&tree, true)
 }
 
-/// Runs `splot` with `args` under the counting client [`RUNS`] times and
-/// returns the smallest executed-instruction count.
+/// Runs `splot` with `args` under the counting client [`RUNS`] times and returns the smallest executed-instruction count.
 pub(crate) fn measure_instructions(
     drrun: &Path,
     client: &Path,
@@ -300,8 +272,7 @@ pub(crate) fn measure_instructions(
     min(&measure_runs(drrun, client, splot, args)?)
 }
 
-/// Runs `splot` with `args` under the counting client [`RUNS`] times and
-/// returns every executed-instruction count.
+/// Runs `splot` with `args` under the counting client [`RUNS`] times and returns every executed-instruction count.
 fn measure_runs(drrun: &Path, client: &Path, splot: &Path, args: &[OsString]) -> Result<Vec<u64>> {
     let mut counts = Vec::with_capacity(RUNS);
     for _ in 0..RUNS {
@@ -353,8 +324,7 @@ fn delta_pct(base: u64, head: u64) -> f64 {
     (head as f64 - base as f64) / base as f64 * 100.0
 }
 
-/// Extracts the count from the counting client's
-/// `Instrumentation results: N instructions executed` line.
+/// Extracts the count from the counting client's `Instrumentation results: N instructions executed` line.
 fn parse_inscount(text: &str) -> Result<u64> {
     for line in text.lines() {
         if let Some(rest) = line.trim().strip_prefix("Instrumentation results:") {
@@ -376,8 +346,7 @@ struct Accept {
     reason: String,
 }
 
-/// Parses the value of a `Perf-Accept` trailer. The stream is a name of
-/// [`STREAMS`] or `all`; X is a positive percent; the reason is not empty.
+/// Parses the value of a `Perf-Accept` trailer. The stream is a name of [`STREAMS`] or `all`; X is a positive percent; the reason is not empty.
 fn parse_accept(value: &str) -> Result<Accept> {
     let malformed = || {
         anyhow!(
@@ -438,8 +407,7 @@ struct Line {
     verdict: Verdict,
 }
 
-/// Fails above `effective`; a rise above `limit` that `effective` allows is
-/// accepted; a rise above [`WARN_PCT`] warns.
+/// Fails above `effective`; a rise above `limit` that `effective` allows is accepted; a rise above [`WARN_PCT`] warns.
 fn verdict(delta: f64, limit: f64, effective: f64) -> Verdict {
     if delta > effective {
         Verdict::Fail
@@ -452,8 +420,7 @@ fn verdict(delta: f64, limit: f64, effective: f64) -> Verdict {
     }
 }
 
-/// Judges each stream and the total. An accepted stream may rise by its X%;
-/// the total limit grows by the accepted share of the total base count.
+/// Judges each stream and the total. An accepted stream may rise by its X%; the total limit grows by the accepted share of the total base count.
 fn judge(rows: &[Row], accepts: &[Accept]) -> Vec<Line> {
     let accepted = |name: &str| {
         accepts
@@ -499,23 +466,19 @@ fn judge(rows: &[Row], accepts: &[Accept]) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::{Accept, Row, Verdict, judge, parse_accept, parse_inscount, spread_pct};
-
     #[test]
     fn parses_the_results_line_among_decode_output() {
         let text = "frame.hash: abc\nInstrumentation results: 21219322 instructions executed\n";
         assert_eq!(parse_inscount(text).unwrap(), 21_219_322);
     }
-
     #[test]
     fn missing_results_line_is_an_error() {
         assert!(parse_inscount("frame.hash: abc\n").is_err());
     }
-
     #[test]
     fn non_numeric_count_is_an_error() {
         assert!(parse_inscount("Instrumentation results: many instructions executed\n").is_err());
     }
-
     fn accept(stream: &str, pct: f64) -> Accept {
         Accept {
             stream: stream.to_owned(),
@@ -523,7 +486,6 @@ mod tests {
             reason: "r".to_owned(),
         }
     }
-
     #[test]
     fn parses_stream_and_all_trailers() {
         assert_eq!(
@@ -536,7 +498,6 @@ mod tests {
         );
         assert_eq!(parse_accept(" all +2% toolchain bump").unwrap().pct, 2.0);
     }
-
     #[test]
     fn rejects_malformed_trailers() {
         for value in [
@@ -555,7 +516,6 @@ mod tests {
             assert!(parse_accept(value).is_err(), "{value:?}");
         }
     }
-
     fn row(name: &'static str, base: u64, head: u64, aa_pct: f64) -> Row {
         Row {
             name,
@@ -565,14 +525,12 @@ mod tests {
             aa_pct,
         }
     }
-
     fn verdicts(rows: &[Row], accepts: &[Accept]) -> Vec<Verdict> {
         judge(rows, accepts)
             .iter()
             .map(|line| line.verdict)
             .collect()
     }
-
     #[test]
     fn stream_limit_is_the_larger_of_floor_and_noise() {
         use Verdict::{Fail, Ok, Warn};
@@ -597,7 +555,6 @@ mod tests {
         ];
         assert_eq!(verdicts(&rows, &[]), [Warn, Ok, Ok]);
     }
-
     #[test]
     fn total_fails_when_streams_rise_together() {
         let rows = [
@@ -609,7 +566,6 @@ mod tests {
             [Verdict::Warn, Verdict::Warn, Verdict::Fail]
         );
     }
-
     #[test]
     fn accept_raises_only_its_stream_and_its_share_of_the_total() {
         use Verdict::{Accepted, Fail, Ok};
@@ -631,7 +587,6 @@ mod tests {
             [Accepted, Ok, Accepted]
         );
     }
-
     #[test]
     fn spread_is_relative_to_the_minimum() {
         assert!((spread_pct(&[1000, 1001, 1000]).unwrap() - 0.1).abs() < 1e-9);

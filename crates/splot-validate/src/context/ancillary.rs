@@ -17,7 +17,7 @@ pub(super) fn frame_qm_reference_checks(
     obu: &ObuEnvelope<'_>,
     report: &mut ValidationReport,
 ) -> u16 {
-    let availability_decidable = !matches!(options.external_hls, ExternalHlsMode::Provided(_));
+    let availability_decidable = !options.has_external_hls();
     let frame_mlayer = obu.header.embedded_layer_id;
     let frame_tlayer = obu.header.temporal_layer_id;
     let available_mask = qm_state.check_frame_qm_refs(
@@ -33,10 +33,7 @@ pub(super) fn frame_qm_reference_checks(
                     "7.3.8.9",
                     obu.offset,
                     format!(
-                        "setup_qm_params() has using_qmatrix == 1 and references custom \
-                         quantizer matrix level {level}, but no quantizer matrix OBU has made \
-                         that level available (§7.3.8.9: the referenced QM levels must be \
-                         available, by inclusion of a QM OBU or external means)"
+                        "setup_qm_params() has using_qmatrix == 1 and references custom quantizer matrix level {level}, but no quantizer matrix OBU has made that level available (§7.3.8.9: the referenced QM levels must be available, by inclusion of a QM OBU or external means)"
                     ),
                 );
             }
@@ -50,9 +47,7 @@ pub(super) fn frame_qm_reference_checks(
                     "6.17.6.2",
                     obu.offset,
                     format!(
-                        "setup_qm_params() references custom quantizer matrix level {level}, whose \
-                         recorded QmNumPlanes {recorded} differs from the active sequence's \
-                         NumPlanes {expected}"
+                        "setup_qm_params() references custom quantizer matrix level {level}, whose recorded QmNumPlanes {recorded} differs from the active sequence's NumPlanes {expected}"
                     ),
                 );
             }
@@ -64,10 +59,7 @@ pub(super) fn frame_qm_reference_checks(
                     "6.17.6.2",
                     obu.offset,
                     format!(
-                        "setup_qm_params() at obu_mlayer_id {fm} references custom quantizer \
-                         matrix level {level} defined at embedded layer {qm_mlayer}, but the \
-                         active sequence header's MLayerDependencyMap[{fm}][{qm_mlayer}] is 0 \
-                         (§ 6.17.6.2)",
+                        "setup_qm_params() at obu_mlayer_id {fm} references custom quantizer matrix level {level} defined at embedded layer {qm_mlayer}, but the active sequence header's MLayerDependencyMap[{fm}][{qm_mlayer}] is 0 (§ 6.17.6.2)",
                         fm = frame_mlayer.get(),
                     ),
                 );
@@ -80,10 +72,7 @@ pub(super) fn frame_qm_reference_checks(
                     "6.17.6.2",
                     obu.offset,
                     format!(
-                        "setup_qm_params() at obu_tlayer_id {ft} references custom quantizer \
-                         matrix level {level} defined at temporal layer {qm_tlayer}, but the \
-                         active sequence header's \
-                         TLayerDependencyMap[{fm}][{ft}][{qm_tlayer}] is 0 (§ 6.17.6.2)",
+                        "setup_qm_params() at obu_tlayer_id {ft} references custom quantizer matrix level {level} defined at temporal layer {qm_tlayer}, but the active sequence header's TLayerDependencyMap[{fm}][{ft}][{qm_tlayer}] is 0 (§ 6.17.6.2)",
                         ft = frame_tlayer.get(),
                         fm = frame_mlayer.get(),
                     ),
@@ -139,7 +128,6 @@ impl ValidatorContext {
             _ => {}
         }
     }
-
     pub(super) fn observe_quantizer_matrix(
         &mut self,
         obu: &ObuEnvelope<'_>,
@@ -154,8 +142,7 @@ impl ValidatorContext {
                         "qm/duplicate-reset-between-frames",
                         "6.12",
                         obu.offset,
-                        "a quantizer matrix OBU with qm_bit_map == 0 is only permitted as the \
-                         first quantizer matrix OBU between coded frames",
+                        "a quantizer matrix OBU with qm_bit_map == 0 is only permitted as the first quantizer matrix OBU between coded frames",
                     );
                 }
                 Some(QmObserveViolation::DuplicateLevelBetweenFrames { overlap_mask }) => {
@@ -242,8 +229,7 @@ pub(super) fn emit_scaling_point_order_diagnostics(
                 "6.17.10.2",
                 obu.offset,
                 format!(
-                    "film grain slot {slot} {channel} scaling point {i} value {value} must be \
-                         strictly greater than the previous point and less than 256"
+                    "film grain slot {slot} {channel} scaling point {i} value {value} must be strictly greater than the previous point and less than 256"
                 ),
             );
         }
@@ -261,7 +247,7 @@ pub(super) fn frame_film_grain_reference_checks(
     if !film_grain.apply_grain {
         return None;
     }
-    if matches!(options.external_hls, ExternalHlsMode::Provided(_)) {
+    if options.has_external_hls() {
         return None;
     }
     let fgm_id = film_grain.fgm_id?;
@@ -273,18 +259,14 @@ pub(super) fn frame_film_grain_reference_checks(
             "6.17.10.1",
             obu.offset,
             format!(
-                "film_grain_config() has apply_grain == 1 and references fgm_id {fgm_id}, but no \
-                 film grain OBU has set FilmGrainPresent[{fgm_id}] == 1 (no received model for \
-                 that slot)"
+                "film_grain_config() has apply_grain == 1 and references fgm_id {fgm_id}, but no film grain OBU has set FilmGrainPresent[{fgm_id}] == 1 (no received model for that slot)"
             ),
         );
         return None;
     };
-
     let general = &active_sequence.general;
     let frame_mlayer = obu.header.embedded_layer_id;
     let frame_tlayer = obu.header.temporal_layer_id;
-
     if !general
         .mlayer_dependency_map
         .depends_on(frame_mlayer, record.mlayer_id)
@@ -294,9 +276,7 @@ pub(super) fn frame_film_grain_reference_checks(
             "6.17.10.1",
             obu.offset,
             format!(
-                "film_grain_config() at obu_mlayer_id {} references fgm_id {fgm_id} whose film \
-                 grain model was defined at embedded layer {}, but the active sequence header's \
-                 MLayerDependencyMap[{}][{}] is 0 (§ 6.17.10.1)",
+                "film_grain_config() at obu_mlayer_id {} references fgm_id {fgm_id} whose film grain model was defined at embedded layer {}, but the active sequence header's MLayerDependencyMap[{}][{}] is 0 (§ 6.17.10.1)",
                 frame_mlayer.get(),
                 record.mlayer_id.get(),
                 frame_mlayer.get(),
@@ -304,7 +284,6 @@ pub(super) fn frame_film_grain_reference_checks(
             ),
         );
     }
-
     if !general
         .tlayer_dependency_map
         .depends_on(frame_mlayer, frame_tlayer, record.tlayer_id)
@@ -314,9 +293,7 @@ pub(super) fn frame_film_grain_reference_checks(
             "6.17.10.1",
             obu.offset,
             format!(
-                "film_grain_config() at obu_tlayer_id {} references fgm_id {fgm_id} whose film \
-                 grain model was defined at temporal layer {}, but the active sequence header's \
-                 TLayerDependencyMap[{}][{}][{}] is 0 (§ 6.17.10.1)",
+                "film_grain_config() at obu_tlayer_id {} references fgm_id {fgm_id} whose film grain model was defined at temporal layer {}, but the active sequence header's TLayerDependencyMap[{}][{}][{}] is 0 (§ 6.17.10.1)",
                 frame_tlayer.get(),
                 record.tlayer_id.get(),
                 frame_mlayer.get(),
@@ -325,7 +302,6 @@ pub(super) fn frame_film_grain_reference_checks(
             ),
         );
     }
-
     let chroma_format_idc = u32::from(general.chroma_format_idc.get());
     if record.chroma_idc <= 3 && record.chroma_idc != chroma_format_idc {
         report.err(
@@ -333,14 +309,11 @@ pub(super) fn frame_film_grain_reference_checks(
             "6.17.10.1",
             obu.offset,
             format!(
-                "film_grain_config() references fgm_id {fgm_id} whose film grain model has \
-                 FgmChromaIdc {} but the active sequence header's chroma_format_idc is {} \
-                 (§ 6.17.10.1)",
+                "film_grain_config() references fgm_id {fgm_id} whose film grain model has FgmChromaIdc {} but the active sequence header's chroma_format_idc is {} (§ 6.17.10.1)",
                 record.chroma_idc, chroma_format_idc,
             ),
         );
     }
-
     Some(fgm_id)
 }
 
@@ -514,11 +487,9 @@ impl ValidatorContext {
             ],
         );
     }
-
     pub(super) fn ci_rap_epoch(&self, xlayer: ExtendedLayerId) -> u64 {
         self.ci_rap_started_in_tu[usize::from(xlayer.get())].unwrap_or(0)
     }
-
     pub(super) fn repair_post_rap_ci_pairings(
         &mut self,
         clk_xlayer: ExtendedLayerId,
@@ -570,7 +541,6 @@ impl ValidatorContext {
             }
         }
     }
-
     pub(super) fn observe_content_interpretation(
         &mut self,
         obu: &ObuEnvelope<'_>,
@@ -580,13 +550,11 @@ impl ValidatorContext {
         let xlayer = obu.header.extended_layer_id;
         let mlayer = obu.header.embedded_layer_id;
         let tu_index = self.cvs.tu_index;
-
         if !xlayer.is_global() {
             self.ci_observed_xlayers.insert(xlayer);
             self.ci_observed_in_tu[usize::from(xlayer.get())][usize::from(mlayer.get())]
                 .get_or_insert(obu.offset);
         }
-
         if let Some(new_timing) = content_interpretation.timing_info
             && let Some((existing_mlayer, existing_timing, existing_tu)) = self
                 .content_interpretations
@@ -608,7 +576,6 @@ impl ValidatorContext {
                     .defer_or_emit(xlayer, existing_tu, diagnostic, report);
             }
         }
-
         let decisive_content_unchanged = self
             .content_interpretations
             .get(&(xlayer, mlayer))
@@ -628,7 +595,6 @@ impl ValidatorContext {
             );
         }
         let scan_type_recheck_suppressed = decisive_content_unchanged;
-
         let timing_unchanged = self
             .content_interpretations
             .get(&(xlayer, mlayer))
@@ -647,7 +613,6 @@ impl ValidatorContext {
             );
         }
         let timecode_recheck_suppressed = timing_unchanged;
-
         if let Some(existing) = self.content_interpretations.insert(
             (xlayer, mlayer),
             ContentInterpretationRecord {
@@ -664,9 +629,7 @@ impl ValidatorContext {
             let diagnostic = Diagnostic::error(
                 "content-interpretation/repeated-ci-not-identical",
                 format!(
-                    "content interpretation OBU for obu_xlayer_id {} / obu_mlayer_id {} \
-                     is repeated within the coded video sequence with different \
-                     information (previous copy at byte {})",
+                    "content interpretation OBU for obu_xlayer_id {} / obu_mlayer_id {} is repeated within the coded video sequence with different information (previous copy at byte {})",
                     xlayer.get(),
                     mlayer.get(),
                     existing.offset
@@ -678,7 +641,6 @@ impl ValidatorContext {
                 .defer_or_emit(xlayer, existing.tu_index, diagnostic, report);
         }
     }
-
     pub(super) fn resolve_ci_first_celu_for_tu(
         &mut self,
         completed_tu_index: u64,
@@ -690,7 +652,7 @@ impl ValidatorContext {
         }
         let observed_xlayers = self.ci_observed_xlayers;
         self.ci_observed_xlayers.clear();
-        let external_provided = matches!(options.external_hls, ExternalHlsMode::Provided(_));
+        let external_provided = options.has_external_hls();
         for xlayer in observed_xlayers.iter() {
             let x = usize::from(xlayer.get());
             let row = std::mem::take(&mut self.ci_observed_in_tu[x]);
@@ -715,13 +677,7 @@ impl ValidatorContext {
                     && state.reported.insert(mlayer)
                 {
                     report.err("celu/content-interpretation-not-in-first-celu", "7.3.6", offset, format!(
-                                "OBU_CONTENT_INTERPRETATION is present for obu_xlayer_id {} / \
-                                 obu_mlayer_id {} in a coded extended layer unit that is not the \
-                                 first coded extended layer unit of the coded video sequence, but \
-                                 the first coded extended layer unit of the sequence carried no \
-                                 content interpretation for that embedded layer; § 7.3.6 requires a \
-                                 CI present in any coded extended layer unit to also be present in \
-                                 the first coded extended layer unit of the sequence",
+                                "OBU_CONTENT_INTERPRETATION is present for obu_xlayer_id {} / obu_mlayer_id {} in a coded extended layer unit that is not the first coded extended layer unit of the coded video sequence, but the first coded extended layer unit of the sequence carried no content interpretation for that embedded layer; § 7.3.6 requires a CI present in any coded extended layer unit to also be present in the first coded extended layer unit of the sequence",
                                 xlayer.get(),
                                 mlayer.get()
                             ));
@@ -763,7 +719,6 @@ impl HdrAssociation {
             (Self::Masks(a), Self::Masks(b)) => a.iter().zip(b).any(|(ma, mb)| (ma & mb) != 0),
         }
     }
-
     pub(super) fn touches_xlayer(&self, xlayer: ExtendedLayerId) -> bool {
         match self {
             Self::Universal => true,
@@ -771,7 +726,6 @@ impl HdrAssociation {
             Self::Masks(masks) => masks[usize::from(xlayer.get())] != 0,
         }
     }
-
     pub(super) fn concrete_xlayers(&self) -> XLayerSet {
         match self {
             Self::Universal => XLayerSet::default(),
@@ -793,14 +747,12 @@ impl HdrAssociation {
             }
         }
     }
-
     pub(super) fn explicit_masks(&self) -> Option<&[u8; 32]> {
         match self {
             Self::Universal | Self::XLayerWide(_) => None,
             Self::Masks(masks) => Some(masks),
         }
     }
-
     pub(super) fn includes_embedded_pair(
         &self,
         xlayer: ExtendedLayerId,
@@ -972,7 +924,6 @@ impl ValidatorContext {
             report,
         );
     }
-
     pub(super) fn observe_metadata_group(
         &mut self,
         obu: &ObuEnvelope<'_>,
@@ -995,7 +946,6 @@ impl ValidatorContext {
             );
         }
     }
-
     pub(super) fn observe_metadata_unit(
         &mut self,
         obu: &ObuEnvelope<'_>,
@@ -1012,7 +962,6 @@ impl ValidatorContext {
             self.check_timecode_consistency(obu, timecode, targeting, report);
         }
     }
-
     pub(super) fn check_hdr_repeat_content(
         &mut self,
         obu: &ObuEnvelope<'_>,
@@ -1053,8 +1002,7 @@ impl ValidatorContext {
             let diagnostic = Diagnostic::error(
                 rule_id,
                 format!(
-                    "{unit_name} metadata associated with {} is repeated within the coded \
-                     video sequence with different content (previous copy at byte {})",
+                    "{unit_name} metadata associated with {} is repeated within the coded video sequence with different content (previous copy at byte {})",
                     describe_hdr_intersection(&record.association, &association),
                     record.offset
                 ),
@@ -1086,7 +1034,6 @@ impl ValidatorContext {
             });
         }
     }
-
     pub(super) fn check_hdr_first_coded_picture(
         &mut self,
         obu: &ObuEnvelope<'_>,
@@ -1158,9 +1105,7 @@ impl ValidatorContext {
             Diagnostic::error(
                 rule_id,
                 format!(
-                    "{unit_name} metadata first establishes content for {} after that embedded \
-                     layer's first coded picture of the coded video sequence; it shall be \
-                     indicated at the first coded picture",
+                    "{unit_name} metadata first establishes content for {} after that embedded layer's first coded picture of the coded video sequence; it shall be indicated at the first coded picture",
                     describe_embedded_pairs(late)
                 ),
             )
@@ -1193,7 +1138,6 @@ impl PicStructGroup {
             _ => None,
         }
     }
-
     pub(super) fn required_ci_scan_type_idc(self) -> u8 {
         match self {
             Self::Frame => 1,
@@ -1201,7 +1145,6 @@ impl PicStructGroup {
             Self::FieldPair => 3,
         }
     }
-
     pub(super) fn describe(self) -> &'static str {
         match self {
             Self::Frame => "0, 7 or 8",
@@ -1266,9 +1209,7 @@ fn scan_type_ci_diagnostic(
     Diagnostic::error(
         rule_id,
         format!(
-            "mps_pic_struct_type {pic_struct} (scan-type metadata at byte {}) requires \
-             {requirement} per Table 6.18, but the {subject} for obu_xlayer_id {} / \
-             obu_mlayer_id {} (at byte {}) {observed}",
+            "mps_pic_struct_type {pic_struct} (scan-type metadata at byte {}) requires {requirement} per Table 6.18, but the {subject} for obu_xlayer_id {} / obu_mlayer_id {} (at byte {}) {observed}",
             pair.metadata_offset,
             pair.ci_xlayer.get(),
             pair.ci_mlayer.get(),
@@ -1322,7 +1263,6 @@ impl ValidatorContext {
         };
         let scope_key = obu.header.extended_layer_id;
         let tu_index = self.cvs.tu_index;
-
         for (idx, scope) in self.scan_type.scopes.iter().enumerate() {
             let Some(scope) = scope.as_ref() else {
                 continue;
@@ -1341,9 +1281,7 @@ impl ValidatorContext {
                 let diagnostic = Diagnostic::error(
                     "metadata/scan-type-pic-struct-group-inconsistent",
                     format!(
-                        "mps_pic_struct_type {value} falls into Table 6.18 group {{{}}} but \
-                         mps_pic_struct_type {} (at byte {}) established group {{{}}}; only one \
-                         group is allowed for all pictures in the coded video sequence",
+                        "mps_pic_struct_type {value} falls into Table 6.18 group {{{}}} but mps_pic_struct_type {} (at byte {}) established group {{{}}}; only one group is allowed for all pictures in the coded video sequence",
                         group.describe(),
                         baseline.mps_pic_struct_type,
                         baseline.offset,
@@ -1356,7 +1294,6 @@ impl ValidatorContext {
                     .defer_or_emit(key, baseline.tu_index, diagnostic, report);
             }
         }
-
         let required = group.required_ci_scan_type_idc();
         let mut eagerly_emitted = [0u8; 32];
         for ((ci_xlayer, ci_mlayer), record) in &self.content_interpretations {
@@ -1395,7 +1332,6 @@ impl ValidatorContext {
                 }
             }
         }
-
         self.scan_type.scopes[usize::from(scope_key.get())]
             .get_or_insert_default()
             .observations
@@ -1406,7 +1342,6 @@ impl ValidatorContext {
                 eagerly_emitted,
             });
     }
-
     pub(super) fn recheck_scan_type_after_ci(
         &mut self,
         ci_xlayer: ExtendedLayerId,
@@ -1469,7 +1404,6 @@ impl ValidatorContext {
             }
         }
     }
-
     pub(super) fn scan_type_ci_established(&self, scope_key: ExtendedLayerId) -> bool {
         self.content_interpretations
             .iter()
@@ -1478,7 +1412,6 @@ impl ValidatorContext {
                     && record.content.scan_type_idc.get() != 0
             })
     }
-
     pub(super) fn flush_scan_type_scope(
         &mut self,
         scope_key: ExtendedLayerId,
@@ -1501,12 +1434,7 @@ impl ValidatorContext {
                 "6.16.10",
                 first.offset,
                 format!(
-                    "scan-type metadata with mps_pic_struct_type {} (first at byte {}) was \
-                         signaled, but no content interpretation in scope established a non-zero \
-                         ci_scan_type_idc within the coded video sequence; the default is \
-                         ci_scan_type_idc = 0 (unspecified) per AV2 § 7.3.8.11, which satisfies \
-                         no Table 6.18 restriction — a diagnostic derived from a literal reading \
-                         of Table 6.18",
+                    "scan-type metadata with mps_pic_struct_type {} (first at byte {}) was signaled, but no content interpretation in scope established a non-zero ci_scan_type_idc within the coded video sequence; the default is ci_scan_type_idc = 0 (unspecified) per AV2 § 7.3.8.11, which satisfies no Table 6.18 restriction — a diagnostic derived from a literal reading of Table 6.18",
                     first.mps_pic_struct_type, first.offset,
                 ),
             );
@@ -1598,10 +1526,7 @@ pub(super) fn timecode_n_frames_error(
     Diagnostic::error(
         "metadata/timecode-n-frames-exceeds-rate",
         format!(
-            "n_frames {n_frames} (timecode metadata at byte {metadata_offset}) must be less than \
-             maxPicPerSecond {max_pic_per_second} = ceil(time_scale / TicksPerPicture), which the \
-             content interpretation timing_info() for obu_xlayer_id {} / obu_mlayer_id {} (at byte \
-             {ci_offset}) establishes with ci_timing_info_present_flag 1",
+            "n_frames {n_frames} (timecode metadata at byte {metadata_offset}) must be less than maxPicPerSecond {max_pic_per_second} = ceil(time_scale / TicksPerPicture), which the content interpretation timing_info() for obu_xlayer_id {} / obu_mlayer_id {} (at byte {ci_offset}) establishes with ci_timing_info_present_flag 1",
             ci_xlayer.get(),
             ci_mlayer.get(),
         ),
@@ -1621,7 +1546,6 @@ impl ValidatorContext {
                 || !targets_xlayer_cvs(e.targeting.as_ref(), e.scope_xlayer, clk_xlayer)
         });
     }
-
     pub(super) fn emit_pending_timecode_inference(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -1633,11 +1557,9 @@ impl ValidatorContext {
             report.push(entry.diagnostic);
         }
     }
-
     pub(super) fn drop_pending_timecode_inference(&mut self) {
         self.timecode.pending_inference.clear();
     }
-
     pub(super) fn check_timecode_consistency(
         &mut self,
         obu: &ObuEnvelope<'_>,
@@ -1649,7 +1571,6 @@ impl ValidatorContext {
         // TODO(spec: AV2-5.17.7-METADATA-TIMECODE): key inference per target set, not per carrier.
         let inference_key = (scope_xlayer, obu.header.embedded_layer_id);
         let tu_index = self.cvs.tu_index;
-
         let this = [
             timecode.seconds_value.is_some(),
             timecode.minutes_value.is_some(),
@@ -1671,9 +1592,7 @@ impl ValidatorContext {
             let diagnostic = Diagnostic::error(
                 "metadata/timecode-inferred-without-previous",
                 format!(
-                    "{field} is not present and is inferred from the previous set of clock \
-                     timestamp syntax elements in decoding order, but no previous timecode \
-                     in the coded video sequence carried a present {field}"
+                    "{field} is not present and is inferred from the previous set of clock timestamp syntax elements in decoding order, but no previous timecode in the coded video sequence carried a present {field}"
                 ),
             )
             .with_spec_section("6.16.7")
@@ -1692,7 +1611,6 @@ impl ValidatorContext {
                     }),
             }
         }
-
         let mut eagerly_emitted = [0u8; 32];
         for ((ci_xlayer, ci_mlayer), record) in &self.content_interpretations {
             if !timecode_ci_in_scope(targeting.as_ref(), *ci_xlayer, *ci_mlayer) {
@@ -1721,7 +1639,6 @@ impl ValidatorContext {
                     .defer_or_emit(*ci_xlayer, record.tu_index, diagnostic, report);
             }
         }
-
         self.timecode.observations.push(TimecodeObservation {
             n_frames: timecode.n_frames,
             offset: obu.offset,
@@ -1731,7 +1648,6 @@ impl ValidatorContext {
             eagerly_emitted,
         });
     }
-
     pub(super) fn recheck_timecode_n_frames_after_ci(
         &mut self,
         ci_xlayer: ExtendedLayerId,

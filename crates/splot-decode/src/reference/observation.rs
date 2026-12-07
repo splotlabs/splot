@@ -65,7 +65,6 @@ pub enum ReferenceMappingOrigin {
 }
 
 /// The frame-level list of candidate prediction references.
-/// Block prediction and TIP can select a subset of these entries.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ReferenceMapping {
@@ -112,7 +111,6 @@ pub struct ReferenceFrameEvent {
     /// The admitted frame's luma size used by reference scaling.
     pub frame_size: FrameSize,
     /// The input slots after per-frame preparation.
-    /// For a closed-loop key reset, these are the slots before the buffer is replaced.
     pub before: ReferenceSnapshot,
     /// The slots after the decoder refresh and open-loop key update.
     pub after: ReferenceSnapshot,

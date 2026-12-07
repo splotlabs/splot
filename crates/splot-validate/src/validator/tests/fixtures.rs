@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 #[derive(Default)]
@@ -8,21 +10,32 @@ pub(in crate::validator::tests) struct Bits {
     pub(in crate::validator::tests) bits: Vec<u8>,
 }
 
+macro_rules! tbits {
+    ($b:ident; $($m:ident($($arg:expr),*)),+ $(,)?) => {{ $( $b.$m($($arg),*); )+ }};
+}
+pub(in crate::validator::tests) use tbits;
+
 impl Bits {
     pub(in crate::validator::tests) fn bit(&mut self, bit: u8) {
         self.bits.push(bit & 1);
     }
-
     pub(in crate::validator::tests) fn zeros(&mut self, n: usize) {
         self.bits.extend(std::iter::repeat_n(0, n));
     }
-
+    pub(in crate::validator::tests) fn raw(&mut self, s: &str) {
+        for c in s.chars() {
+            match c {
+                '0' => self.bit(0),
+                '1' => self.bit(1),
+                _ => {}
+            }
+        }
+    }
     pub(in crate::validator::tests) fn f(&mut self, value: u32, width: u32) {
         for shift in (0..width).rev() {
             self.bit(((value >> shift) & 1) as u8);
         }
     }
-
     pub(in crate::validator::tests) fn uvlc(&mut self, value: u32) {
         let code_num = value + 1;
         let leading_zeros = u32::BITS - 1 - code_num.leading_zeros();
@@ -34,8 +47,6 @@ impl Bits {
             self.f(code_num - (1 << leading_zeros), leading_zeros);
         }
     }
-
-    /// Appends an `rg(n)` code for `value` (matching `BitReader::read_rg`).
     pub(in crate::validator::tests) fn rg(&mut self, value: u32, n: u32) {
         let q = value >> n;
         let remainder = value & ((1 << n) - 1);
@@ -45,24 +56,17 @@ impl Bits {
         self.bit(0);
         self.f(remainder, n);
     }
-
     pub(in crate::validator::tests) fn align(&mut self) {
         while !self.bits.len().is_multiple_of(8) {
             self.bit(0);
         }
     }
-
-    /// Number of bits accumulated so far (for byte-exact test truncation).
     pub(in crate::validator::tests) fn bit_len(&self) -> usize {
         self.bits.len()
     }
-
-    /// The raw per-bit values accumulated so far (one `u8` per bit), consuming the
-    /// builder. Used to replay a bit sequence verbatim (e.g. a `frame_header_copy()`).
     pub(in crate::validator::tests) fn drain_bits(self) -> Vec<u8> {
         self.bits
     }
-
     pub(in crate::validator::tests) fn into_bytes(self) -> Vec<u8> {
         let mut bytes = Vec::new();
         for chunk in self.bits.chunks(8) {
@@ -314,9 +318,6 @@ pub(in crate::validator::tests) fn sequence_header_payload_with_decoder_model_in
     sequence_header_payload_with_decoder_model_sum(0, 0, 0)
 }
 
-/// A complete, activatable sequence header (`seq_header_id`, `max_tlayer_id == 1`,
-/// `max_mlayer_id == 1`) carrying explicit `seq_decoder_model_info()` (§ 5.4.13)
-/// with the given `decoder_buffer_delay` / `encoder_buffer_delay`.
 pub(in crate::validator::tests) fn sequence_header_payload_with_decoder_model_sum(
     seq_header_id: u32,
     decoder_delay: u32,
@@ -377,13 +378,6 @@ pub(in crate::validator::tests) fn temporal_delimiter_obu() -> Vec<u8> {
     annex_b_obu(0x08, &[])
 }
 
-/// Whether `report` is conformant once the expected `celu/missing-output-frame-unit`
-/// finding is set aside. A minimal HLS-only fixture (a sequence header / CI at a concrete
-/// `obu_xlayer_id` with no frame-bearing OBU) is a *header-only* coded extended layer unit:
-/// § 7.3.6 line 536 ("at least one coded output frame unit shall be present") applies to
-/// every CELU, so such a fixture legitimately fires `celu/missing-output-frame-unit`. These
-/// fixtures exercise an orthogonal concern (HLS parsing / timing / levels), so the helper
-/// confirms the stream is otherwise conformant without weakening that concern's assertion.
 pub(in crate::validator::tests) fn conformant_apart_from_header_only_celu(
     report: &ValidationReport,
 ) -> bool {
@@ -392,9 +386,6 @@ pub(in crate::validator::tests) fn conformant_apart_from_header_only_celu(
         .all(|d| d.rule_id == "celu/missing-output-frame-unit")
 }
 
-/// Like [`conformant_apart_from_header_only_celu`], for a fixture with no coded
-/// extended layer unit at all (a lone delimiter, or global OBUs only): § 7.3.1
-/// makes it fire `obu-order/temporal-unit-without-coded-layer` and nothing else.
 pub(in crate::validator::tests) fn only_lacks_coded_layer(report: &ValidationReport) -> bool {
     report
         .errors()

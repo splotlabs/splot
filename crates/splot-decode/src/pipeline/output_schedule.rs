@@ -14,35 +14,19 @@ use crate::error::Result;
 use crate::support::pipeline_limits::{checked_add, decoded_frame_storage_budget};
 use crate::{DecodeLimitName, DecodeOptions};
 
-/// The frames the driver owes `emit`, in display order.
-///
-/// [`OutputScheduler`] alone decides which frames are emitted and in what order,
-/// and it decides that from frame headers, before any of those frames' samples
-/// exist. Queueing the handover therefore changes only *when* a frame reaches
-/// `emit`, never which frame does or in what order — in particular
-/// `scheduler.emitted_count`, which drives the `--limit` early exit, still
-/// advances at exactly the point it did before, so the same frames decode.
-///
-/// The driver drains the queue at every scheduling point, handing over the
-/// longest prefix whose filter phases have already settled without ever
-/// blocking, and [flushes](Self::flush) what is left once the frame loop ends.
 #[derive(Default)]
 pub(super) struct EmissionQueue {
     pending: std::collections::VecDeque<usize>,
 }
 
 impl EmissionQueue {
-    /// Whether a frame is still owed to `emit`, which keeps it unreclaimed.
     pub(super) fn holds(&self, frame_index: usize) -> bool {
         self.pending.contains(&frame_index)
     }
 
-    /// Queues one frame for emission.
     fn push(&mut self, frame_index: usize) {
         self.pending.push_back(frame_index);
     }
-
-    /// Emits the queued prefix whose frames have settled, leaving the rest.
     pub(super) fn drain_settled(
         &mut self,
         frames: &FrameStore,
@@ -50,8 +34,6 @@ impl EmissionQueue {
     ) -> Result<()> {
         self.drain(frames, emit, false)
     }
-
-    /// Emits every queued frame, waiting for the filter phases still running.
     pub(super) fn flush(
         &mut self,
         frames: &FrameStore,
@@ -87,17 +69,6 @@ fn missing_display_frame() -> crate::error::DecodeError {
     )
 }
 
-/// Queues the frames one scheduling action newly ordered for output, charges
-/// them against the output limits, and hands over what has settled.
-///
-/// Each frame is queued behind a drain of the ones already owed, so a frame
-/// whose output-effect metadata is refused cannot suppress the valid frames
-/// scheduled ahead of it — one action can order several frames at once, since
-/// [`OutputScheduler::on_immediate`] flushes the older pending ones first.
-///
-/// # Errors
-///
-/// Returns the output-limit, output-effect, or `emit` diagnostic.
 pub(super) fn charge_emitted_outputs(
     options: &DecodeOptions,
     frames: &FrameStore,
@@ -139,7 +110,6 @@ pub(super) fn frame_is_output(core: &FrameHeaderCore) -> bool {
     core.immediate_output_frame == Some(true) || core.implicit_output_frame == Some(true)
 }
 
-/// AV2 § 7.21.6 `output_ordering`: `OrderHint * (max_mlayer_id + 1) + obu_mlayer_id`.
 pub(super) fn output_ordering(
     order_hint: u32,
     embedded_layer_id: EmbeddedLayerId,
@@ -149,7 +119,6 @@ pub(super) fn output_ordering(
     u64::from(order_hint) * stride + u64::from(embedded_layer_id.get())
 }
 
-/// AV2 §§ 7.2 and 7.21.6 use the reference buffer's layer for a derived SEF.
 pub(super) fn show_existing_output_layer(
     derive_order_hint: bool,
     obu_mlayer: EmbeddedLayerId,
@@ -166,8 +135,7 @@ pub(super) struct OutputScheduler {
     pub(super) pending: Vec<Option<(usize, u64)>>,
     emitted: Vec<usize>,
     suppressed: Vec<usize>,
-    /// The frames the last `refresh` or `on_immediate` released, kept so the
-    /// per-frame calls reuse one list.
+    /// The frames the last `refresh` or `on_immediate` released, kept so the per-frame calls reuse one list.
     newly: Vec<usize>,
     pub(super) emitted_count: usize,
     open_loop_active: bool,
@@ -186,13 +154,11 @@ impl OutputScheduler {
             open_loop_order_hint: None,
         }
     }
-
     pub(super) fn suppress(&mut self, frame_index: usize) {
         if !self.suppressed.contains(&frame_index) {
             self.suppressed.push(frame_index);
         }
     }
-
     pub(super) fn emit(&mut self, frame_index: usize, newly: &mut Vec<usize>) {
         if !self.emitted.contains(&frame_index) {
             self.emitted.push(frame_index);
@@ -207,7 +173,6 @@ impl OutputScheduler {
             }
         }
     }
-
     pub(super) fn flush_lower_than(&mut self, ordering: u64, newly: &mut Vec<usize>) {
         loop {
             let next = self
@@ -223,7 +188,6 @@ impl OutputScheduler {
             self.emit(frame_index, newly);
         }
     }
-
     pub(super) fn output_successive(&mut self, ordering: u64, newly: &mut Vec<usize>) {
         let mut target = ordering.saturating_add(1);
         loop {
@@ -237,12 +201,9 @@ impl OutputScheduler {
             target = target.saturating_add(1);
         }
     }
-
-    /// The frames the last [`Self::refresh`] or [`Self::on_immediate`] released.
     pub(super) fn newly(&self) -> &[usize] {
         &self.newly
     }
-
     pub(super) fn on_immediate(&mut self, frame_index: usize, ordering: u64) {
         let mut newly = core::mem::take(&mut self.newly);
         newly.clear();
@@ -255,7 +216,6 @@ impl OutputScheduler {
         self.emit(frame_index, newly);
         self.output_successive(ordering, newly);
     }
-
     pub(super) fn refresh(
         &mut self,
         refresh_frame_flags: u32,
@@ -283,30 +243,25 @@ impl OutputScheduler {
         }
         self.newly = newly;
     }
-
     pub(super) fn forget(&mut self, frame_index: usize) {
         self.emitted.retain(|&emitted| emitted != frame_index);
         self.suppressed
             .retain(|&suppressed| suppressed != frame_index);
     }
-
     pub(super) fn already_emitted(&self, frame_index: usize) -> bool {
         self.emitted.contains(&frame_index)
     }
-
     pub(super) fn retains(&self, frame_index: usize) -> bool {
         self.pending
             .iter()
             .flatten()
             .any(|(pending, _)| *pending == frame_index)
     }
-
     pub(super) fn flush_all(&mut self) -> Vec<usize> {
         let mut newly = Vec::new();
         self.flush_lower_than(u64::MAX, &mut newly);
         newly
     }
-
     pub(super) fn prepare_for_frame(
         &mut self,
         obu_type: ObuType,
@@ -332,7 +287,6 @@ impl OutputScheduler {
             self.emit(frame_index, &mut newly);
         }
     }
-
     pub(super) fn note_frame(
         &mut self,
         obu_type: ObuType,
@@ -352,7 +306,6 @@ impl OutputScheduler {
             self.open_loop_order_hint = Some(order_hint);
         }
     }
-
     pub(super) fn restrict_slots(&mut self, slots: &[usize]) -> Vec<usize> {
         let mut newly = Vec::new();
         loop {
@@ -372,7 +325,6 @@ impl OutputScheduler {
         }
         newly
     }
-
     pub(super) fn start_new_sequence(&mut self, num_slots: usize) -> Vec<usize> {
         let newly = self.flush_all();
         self.pending = vec![None; num_slots];
@@ -456,45 +408,35 @@ pub(super) fn retained_decoded_frame_bytes(frame: &PipelineFrame) -> Result<u64>
 #[cfg(test)]
 mod open_loop_tests {
     use super::*;
-
     #[test]
     fn open_loop_boundary_flushes_only_hints_below_the_tu_limit() {
         let mut scheduler = OutputScheduler::new(2);
         scheduler.pending[0] = Some((10, 3));
         scheduler.pending[1] = Some((11, 6));
         scheduler.note_frame(ObuType::OpenLoopKey, true, 5, false, true);
-
         let emitted = scheduler.prepare_for_frame(ObuType::RegularTileGroup, true);
-
         assert_eq!(emitted, vec![10]);
         assert_eq!(scheduler.pending[1], Some((11, 6)));
     }
-
     #[test]
     fn open_loop_boundary_flushes_pending_frames_in_display_order() {
         let mut scheduler = OutputScheduler::new(2);
         scheduler.pending[0] = Some((10, 4));
         scheduler.pending[1] = Some((11, 2));
         scheduler.note_frame(ObuType::OpenLoopKey, true, 5, false, true);
-
         let emitted = scheduler.prepare_for_frame(ObuType::RegularTileGroup, true);
-
         assert_eq!(emitted, vec![11, 10]);
     }
-
     #[test]
     fn restricted_slots_output_eligible_frames_before_clearing_them() {
         let mut scheduler = OutputScheduler::new(3);
         scheduler.pending[0] = Some((10, 4));
         scheduler.pending[1] = Some((11, 2));
         scheduler.pending[2] = Some((12, 7));
-
         let emitted = scheduler.restrict_slots(&[0, 2]);
-
         assert_eq!(emitted, vec![11, 10, 12]);
         assert!(scheduler.pending.iter().all(Option::is_none));
     }
-
     #[test]
     fn open_loop_tu_limit_flushes_all_embedded_layers_below_tu_hint_only() {
         let max_mlayer = EmbeddedLayerId::from_bits(1);
@@ -511,9 +453,7 @@ mod open_loop_tests {
             false,
             true,
         );
-
         let emitted = scheduler.prepare_for_frame(ObuType::RegularTileGroup, true);
-
         assert_eq!(emitted, vec![10]);
         assert_eq!(
             scheduler.pending[1],
@@ -524,7 +464,6 @@ mod open_loop_tests {
             Some((12, output_ordering(6, ml0, max_mlayer)))
         );
     }
-
     #[test]
     fn derived_sef_uses_reference_layer_when_releasing_implicit_output() {
         let base = EmbeddedLayerId::BASE;
@@ -534,26 +473,20 @@ mod open_loop_tests {
             scheduler.refresh(1, 2, output_ordering(3, base, enhancement), true, false);
             let output_mlayer = show_existing_output_layer(derived, enhancement, base);
             let ordering = output_ordering(2, output_mlayer, enhancement);
-
             scheduler.on_immediate(1, ordering);
-
             assert_eq!(scheduler.newly(), expected);
         }
     }
-
     #[test]
     fn layered_output_ordering_holds_future_tu_across_embedded_layers() {
         let max_mlayer = EmbeddedLayerId::from_bits(1);
         let ml0 = EmbeddedLayerId::from_bits(0);
         let ml1 = EmbeddedLayerId::from_bits(1);
         let mut scheduler = OutputScheduler::new(8);
-
         scheduler.refresh(1 << 1, 2, output_ordering(3, ml0, max_mlayer), true, false);
         scheduler.refresh(1 << 3, 4, output_ordering(3, ml1, max_mlayer), true, false);
-
         scheduler.on_immediate(6, output_ordering(2, ml0, max_mlayer));
         assert_eq!(scheduler.newly(), &[6]);
-
         scheduler.on_immediate(7, output_ordering(2, ml1, max_mlayer));
         assert_eq!(scheduler.newly(), &[7, 2, 4]);
     }
@@ -575,14 +508,11 @@ mod tests {
     use crate::pipeline::inflight::PipelineFrameSlot;
     use crate::pipeline::output_effects::FrameOutputEffects;
     use crate::prediction::inter::{MotionFieldHandle, MotionFieldLayout};
-    use std::sync::Arc;
-
     use splot_core::headers::metadata::{
         MetadataHdrCll, MetadataPayload, MetadataType, MetadataUnit,
     };
     use splot_recon::SharedFrame;
-
-    /// One settled output frame, `width` wide so `emit` can tell frames apart.
+    use std::sync::Arc;
     fn settled_frame(
         width: usize,
         output_effects: FrameOutputEffects,
@@ -617,9 +547,6 @@ mod tests {
             provenance: crate::PictureProvenance::TEST,
         })
     }
-
-    /// Attached metadata AV2 § 6.16.1 refuses: the payload is not the one the
-    /// unit's `metadata_type` selects.
     fn refused_output_effects() -> FrameOutputEffects {
         let mut effects = FrameOutputEffects::empty();
         effects.metadata = vec![MetadataUnit {
@@ -632,7 +559,6 @@ mod tests {
         }];
         effects
     }
-
     #[test]
     fn a_refused_frame_does_not_suppress_the_frames_scheduled_ahead_of_it()
     -> core::result::Result<(), &'static str> {
@@ -646,7 +572,6 @@ mod tests {
         scheduler.emitted_count = 2;
         let mut queue = EmissionQueue::default();
         let mut widths = Vec::new();
-
         let result = charge_emitted_outputs(
             &options,
             &frames,
@@ -658,7 +583,6 @@ mod tests {
                 Ok(())
             },
         );
-
         assert!(result.is_err(), "the refused frame still fails the stream");
         assert_eq!(
             widths,
@@ -667,7 +591,6 @@ mod tests {
         );
         Ok(())
     }
-
     #[test]
     fn reference_reservation_inserts_into_the_claimed_physical_slot() {
         let mut frames = FrameStore::new(1);
@@ -691,7 +614,6 @@ mod tests {
         drop(first);
         assert!(frames.has_space());
     }
-
     #[test]
     fn streaming_slots_reuse_storage_without_reusing_frame_identity_or_output_count() {
         let mut frames = FrameStore::new(12);
@@ -732,7 +654,6 @@ mod tests {
             assert_eq!(scheduler.emitted_count, next + 1);
         }
     }
-
     struct SingleLayerRetention<'a> {
         reference: &'a crate::reference::buffer::RuntimeReferenceBuffer,
         scheduler: &'a mut OutputScheduler,
@@ -745,7 +666,6 @@ mod tests {
             self.scheduler.forget(frame_index);
         }
     }
-
     #[test]
     fn emitted_sample_aliases_retire_without_losing_live_byte_accounting() {
         let source = settled_frame(8, FrameOutputEffects::empty()).unwrap();
@@ -812,15 +732,12 @@ mod tests {
         assert!(frames.entries.iter().all(|entry| entry.frame.is_none()));
         assert_eq!(retained_bytes, 0);
     }
-
     #[test]
     fn new_sequence_flushes_pending_output_and_recreates_slots() {
         let mut scheduler = OutputScheduler::new(2);
         scheduler.refresh(0b11, 7, 5, true, false);
         assert!(scheduler.newly().is_empty());
-
         let flushed = scheduler.start_new_sequence(4);
-
         assert_eq!(flushed, vec![7]);
         assert_eq!(scheduler.emitted, vec![7]);
         assert_eq!(scheduler.pending, vec![None; 4]);

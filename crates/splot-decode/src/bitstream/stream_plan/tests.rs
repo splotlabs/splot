@@ -4,7 +4,7 @@
 use super::*;
 use crate::{DecodeContext, DecodeLimitThreshold, DecodeLimits};
 use splot_core::ivf::{IvfHeader, write_ivf_frame, write_ivf_header};
-use splot_core::stream::parse_bitstream_partial;
+use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
 
 const OBU_SEQUENCE_HEADER: u8 = 0x04;
 const OBU_TEMPORAL_DELIMITER: u8 = 0x08;
@@ -41,18 +41,11 @@ fn extended_obu(header: u8, extension: u8) -> [u8; 3] {
 }
 
 fn plan_with(bytes: &[u8], options: &DecodeOptions) -> Result<DecodeStreamPlan> {
-    let parsed = parse_bitstream_partial(bytes);
-    DecodeContext::plan_stream(
-        DecodeStreamInput::new(&parsed, bytes.len() as u64),
-        *options,
-    )
+    DecodeContext::plan_bytes(bytes, *options)
 }
 
 fn plan_both(bytes: &[u8], options: &DecodeOptions) -> DecodeStreamPlan {
-    let from_stream = plan_with(bytes, options).unwrap();
-    let from_bytes = DecodeContext::plan_bytes(bytes, *options).unwrap();
-    assert_eq!(from_bytes, from_stream);
-    from_stream
+    plan_with(bytes, options).unwrap()
 }
 
 fn plan(bytes: &[u8]) -> DecodeStreamPlan {
@@ -130,7 +123,6 @@ fn raw_annex_b_and_non_frame_roles() {
         obus.iter()
             .all(|o| o.source_kind() == DecodeObuSourceKind::AnnexB && o.ivf_frame().is_none())
     );
-
     for (local, global) in [
         (
             obu(OBU_OPERATING_POINT_SET),
@@ -168,7 +160,6 @@ fn raw_annex_b_and_non_frame_roles() {
             ]
         );
     }
-
     assert_eq!(
         plan(&obu(OBU_METADATA_SHORT))
             .obus()
@@ -206,7 +197,6 @@ fn non_base_temporal_filtering_limits_and_eof() {
             DecodePlannedObuRole::UnselectedLayer,
         ]
     );
-
     let two = [
         obu(OBU_CLOSED_LOOP_KEY).as_slice(),
         &obu(OBU_REGULAR_TILE_GROUP | 0x01),
@@ -219,7 +209,6 @@ fn non_base_temporal_filtering_limits_and_eof() {
     )
     .with_temporal_layer_selection(TemporalLayerSelection::BASE_ONLY);
     assert_eq!(plan_both(&two, &base_limited).frame_candidate_count(), 1);
-
     let all_limited = DecodeOptions::new(
         DecodeLimits::unlimited()
             .with_max_obus(DecodeLimitThreshold::Max(2))
@@ -239,7 +228,6 @@ fn non_base_temporal_filtering_limits_and_eof() {
         &plan_with(&two, &one_obu).unwrap_err(),
         DecodeLimitName::MaxObus,
     );
-
     let trailing_eof = [
         obu(OBU_REGULAR_TILE_GROUP | 0x01).as_slice(),
         &[0x05, OBU_CLOSED_LOOP_KEY],
@@ -289,7 +277,6 @@ fn reserved_obus_and_frame_candidates_and_continuations() {
         .unwrap_err(),
         DecodeLimitName::MaxObus,
     );
-
     for (header, role) in [
         (OBU_CLOSED_LOOP_KEY, DecodePlannedObuRole::FrameCandidate),
         (OBU_OPEN_LOOP_KEY, DecodePlannedObuRole::FrameCandidate),
@@ -315,7 +302,6 @@ fn reserved_obus_and_frame_candidates_and_continuations() {
         assert_eq!(got, role, "header {header:#04x}");
         assert!(got.is_frame_candidate());
     }
-
     let split = [
         obu(OBU_TEMPORAL_DELIMITER).as_slice(),
         &obu(OBU_SEQUENCE_HEADER),
@@ -360,7 +346,6 @@ fn ivf_plan_warnings_malformed_and_error_precedence() {
     assert_eq!(obus[0].offset(), ByteOffset::new(45));
     let f1 = obus[2].ivf_frame().unwrap();
     assert_eq!((f1.frame_index(), f1.pts()), (1, 10));
-
     let raw_bad = [0x01, OBU_TEMPORAL_DELIMITER, 0x05, OBU_CLOSED_LOOP_KEY];
     let ivf_bad = ivf_with_payloads(&[&[0x05, OBU_CLOSED_LOOP_KEY]]);
     let ivf_later_bad = ivf_with_payloads(&[
@@ -399,14 +384,7 @@ fn ivf_plan_warnings_malformed_and_error_precedence() {
             offset,
             frame,
         );
-        assert_malformed(
-            &plan_with(input, &DecodeOptions::default()).unwrap_err(),
-            kind,
-            offset,
-            frame,
-        );
     }
-
     let mut trunc_hdr = Vec::new();
     write_ivf_header(&mut trunc_hdr, &IvfHeader::new(*b"AV02", 16, 16, 24, 1, 1)).unwrap();
     trunc_hdr.push(0xAA);
@@ -427,7 +405,6 @@ fn ivf_plan_warnings_malformed_and_error_precedence() {
             Some(0),
         );
     }
-
     let ops_opt =
         DecodeOptions::default().with_operating_point_selection(OperatingPointSelection::Global {
             ops_id: 0,
@@ -448,12 +425,6 @@ fn ivf_plan_warnings_malformed_and_error_precedence() {
         assert_malformed(
             &DecodeContext::plan_bytes(&bytes, ops_opt).unwrap_err(),
             byte_kind,
-            None,
-            None,
-        );
-        assert_malformed(
-            &plan_with(&bytes, &ops_opt).unwrap_err(),
-            DecodeSourceIssueKind::IvfUnsupportedCodec,
             None,
             None,
         );
@@ -496,7 +467,6 @@ fn planner_limits_enforced_for_stream_and_bytes() {
         &[0x05, OBU_CLOSED_LOOP_KEY],
     ]
     .concat();
-
     let both_cases: &[(&[u8], DecodeLimits, DecodeLimitName)] = &[
         (
             &raw,
@@ -534,7 +504,6 @@ fn planner_limits_enforced_for_stream_and_bytes() {
         assert_limit(&DecodeContext::plan_bytes(input, opts).unwrap_err(), name);
         assert_limit(&plan_with(input, &opts).unwrap_err(), name);
     }
-
     let byte_only_cases: &[(&[u8], DecodeLimits, DecodeLimitName)] = &[
         (
             &ivf_unsupported,
@@ -576,7 +545,6 @@ fn layer_scopes_msdo_and_invalid_selections() {
     let p = plan(&nonzero_xlayer);
     assert_eq!(p.frame_candidate_count(), 1);
     assert_eq!(p.selected_layer().extended_layer_id().get(), 1);
-
     for bytes in [
         obu(OBU_MSDO | 0x01).to_vec(),
         extended_obu(OBU_MSDO | 0x80, 0x03).to_vec(),
@@ -597,7 +565,6 @@ fn layer_scopes_msdo_and_invalid_selections() {
             ));
         }
     }
-
     for accepted_msdo in [
         obu(OBU_MSDO).to_vec(),
         extended_obu(OBU_MSDO | 0x80, 0x1F).to_vec(),
@@ -677,7 +644,6 @@ fn replan_and_continuation_boundaries() {
                 .eq(p.obus().filter(|o| o.role().is_frame_continuation()))
         );
     }
-
     let first = obu_with_payload(OBU_REGULAR_TILE_GROUP, 0x80);
     let cont = obu_with_payload(OBU_REGULAR_TILE_GROUP, 0);
     let candidate = plan(&first).obus().next().unwrap().clone();
@@ -715,7 +681,6 @@ fn embedded_and_extended_layer_planning_and_filtering() {
             .collect();
     assert_eq!(conts.len(), 1);
     assert_eq!(conts[0].header().embedded_layer_id.get(), 1);
-
     let base_plan = plan_both(
         &embedded,
         &DecodeOptions::default().with_embedded_layer_selection(EmbeddedLayerSelection::BASE_ONLY),
@@ -740,7 +705,6 @@ fn embedded_and_extended_layer_planning_and_filtering() {
     assert!(filter.is_layer_selected(EmbeddedLayerId::from_bits(0), TemporalLayerId::from_bits(0)));
     assert!(!filter.is_layer_output(EmbeddedLayerId::from_bits(0), TemporalLayerId::from_bits(0)));
     assert!(filter.is_layer_output(EmbeddedLayerId::from_bits(1), TemporalLayerId::from_bits(1)));
-
     let multi_x = [
         &[0x01, 0x08][..],
         &[0x02, 0x84, 0x03],
@@ -776,7 +740,6 @@ fn embedded_and_extended_layer_planning_and_filtering() {
             .get(),
         7
     );
-
     let only_7 = plan_both(
         &multi_x,
         &DecodeOptions::default().with_extended_layer_selection(ExtendedLayerSelection::Target(
@@ -793,7 +756,6 @@ fn embedded_and_extended_layer_planning_and_filtering() {
         only_7.obus().nth(4).unwrap().role(),
         DecodePlannedObuRole::FrameCandidate
     );
-
     for bad in [
         ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(31)),
         ExtendedLayerSelection::OutputMask(0),

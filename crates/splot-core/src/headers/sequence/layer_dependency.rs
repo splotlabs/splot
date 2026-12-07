@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 § 5.4.1 sequence-header layer-dependency maps: the embedded-layer
-//! (`MLayerDependencyMap` + its derived `MLayerPresenceMap` closure) and temporal-layer
-//! (`TLayerDependencyMap`) dependency models, plus the `dependency_maps()` parser region.
+//! AV2 § 5.4.1 sequence-header layer-dependency maps: the embedded-layer (`MLayerDependencyMap` + its derived `MLayerPresenceMap` closure) and temporal-layer (`TLayerDependencyMap`) dependency models, plus the `dependency_maps()` parser region.
 
 use crate::error::Result;
 use crate::syntax::{SyntaxObserver, SyntaxReader};
@@ -41,14 +39,12 @@ impl MLayerDependencyMap {
         Self(map)
     }
 
-    /// Returns `MLayerDependencyMap[curr][reference]`. Ids outside the 3-bit
-    /// `obu_mlayer_id` range read as `false`.
+    /// Returns `MLayerDependencyMap[curr][reference]`.
     #[must_use]
     #[inline]
     pub fn depends_on(&self, curr: EmbeddedLayerId, reference: EmbeddedLayerId) -> bool {
         layer_map_bit(self.0, curr, reference)
     }
-
     pub(super) fn set(&mut self, curr_layer: u8, ref_layer: u8, value: bool) {
         if ref_layer < MAX_NUM_MLAYERS as u8
             && let Some(row) = self.0.get_mut(usize::from(curr_layer))
@@ -92,8 +88,7 @@ impl MLayerDependencyMap {
 pub struct MLayerPresenceMap([u8; MAX_NUM_MLAYERS]);
 
 impl MLayerPresenceMap {
-    /// Returns `MLayerPresenceMap[mlayer][reference]`. Ids outside the 3-bit `obu_mlayer_id`
-    /// range read as `false` (no panic).
+    /// Returns `MLayerPresenceMap[mlayer][reference]`.
     #[must_use]
     #[inline]
     pub fn is_present(&self, mlayer: EmbeddedLayerId, reference: EmbeddedLayerId) -> bool {
@@ -137,8 +132,7 @@ impl TLayerDependencyMap {
         Self(map)
     }
 
-    /// Returns `TLayerDependencyMap[mlayer][curr][reference]`. Ids outside the
-    /// 3-bit `obu_mlayer_id` / 2-bit `obu_tlayer_id` ranges read as `false`.
+    /// Returns `TLayerDependencyMap[mlayer][curr][reference]`.
     #[must_use]
     #[inline]
     pub fn depends_on(
@@ -172,7 +166,6 @@ impl TLayerDependencyMap {
     }
 }
 
-/// Parsed § 5.4.1 dependency-map flags plus the two derived maps.
 pub(super) struct DependencyMaps {
     /// `mlayer_dependency_present_flag`, inferred `0` when `max_mlayer_id == 0`.
     pub(super) mlayer_dependency_present_flag: bool,
@@ -193,7 +186,6 @@ pub(super) fn parse_dependency_maps<O: SyntaxObserver>(
 ) -> Result<DependencyMaps> {
     let mut mlayer_dependency_map = MLayerDependencyMap::default_for(max_mlayer_id);
     let mut tlayer_dependency_map = TLayerDependencyMap::default_for(max_tlayer_id, max_mlayer_id);
-
     let mut mlayer_dependency_present_flag = false;
     if max_mlayer_id.get() > 0 {
         mlayer_dependency_present_flag = sr.read_flag("mlayer_dependency_present_flag")?;
@@ -217,22 +209,17 @@ pub(super) fn parse_dependency_maps<O: SyntaxObserver>(
             false,
         );
     }
-
     let mut tlayer_dependency_present_flag = false;
     let mut multi_tlayer_dependency_map_present_flag = false;
     if max_tlayer_id.get() > 0 {
         tlayer_dependency_present_flag = sr.read_flag("tlayer_dependency_present_flag")?;
         if tlayer_dependency_present_flag {
-            multi_tlayer_dependency_map_present_flag = if max_mlayer_id.get() > 0 {
-                sr.read_flag("multi_tlayer_dependency_map_present_flag")?
-            } else {
-                sr.inferred_bool(
-                    "multi_tlayer_dependency_map_present_flag",
-                    "max_mlayer_id == 0",
-                    false,
-                );
-                false
-            };
+            multi_tlayer_dependency_map_present_flag = sr.read_flag_or(
+                max_mlayer_id.get() > 0,
+                "multi_tlayer_dependency_map_present_flag",
+                "max_mlayer_id == 0",
+                false,
+            )?;
             for m_layer in 0..=max_mlayer_id.get() {
                 sr.in_loop_item("m_layer", usize::from(m_layer), |sr| {
                     for curr_tlayer in 1..=max_tlayer_id.get() {
@@ -278,7 +265,6 @@ pub(super) fn parse_dependency_maps<O: SyntaxObserver>(
             false,
         );
     }
-
     Ok(DependencyMaps {
         mlayer_dependency_present_flag,
         tlayer_dependency_present_flag,

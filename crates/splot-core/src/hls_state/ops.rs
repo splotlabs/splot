@@ -98,10 +98,6 @@ pub fn ops_explicit_entries(ops: &OperatingPointSet) -> Vec<OpsExplicitEntry> {
 }
 
 /// Validates locally checkable § 6.10 OPS semantics, invoking `on_violation` for each violation.
-///
-/// `prior_ops_cnt` resolves `ops_cnt` for cross-OPS references (`ref_ops_id != ops.ops_id`).
-/// `self_limit_is_xlayer` selects whether self-inheritance checks against `entry.xlayer_id`
-/// (`true`, validator § 6.10.2 interpretation) or `payload.index` (`false`, decoder planner).
 pub fn validate_ops_semantics(
     ops: &OperatingPointSet,
     self_limit_is_xlayer: bool,
@@ -281,8 +277,7 @@ pub fn masks_from_ops_mlayer(info: &OpsMlayerInfo) -> [u8; 8] {
     masks
 }
 
-/// Resolves per-embedded-layer temporal masks for `(key_xlayer, ops_id, op_index, target_xlayer)`
-/// following OPS inheritance chains up to [`MAX_INHERITANCE_DEPTH`].
+/// Resolves per-embedded-layer temporal masks for `(key_xlayer, ops_id, op_index, target_xlayer)` following OPS inheritance chains up to [`MAX_INHERITANCE_DEPTH`].
 #[must_use]
 pub fn resolve_entry_masks(
     sets: &OpsStore<OperatingPointSet>,

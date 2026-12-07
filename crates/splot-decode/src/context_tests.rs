@@ -28,7 +28,6 @@ fn zero_threads_maps_to_auto() {
 #[test]
 fn discard_output_decodes_supported_fixture() {
     let ctx = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).unwrap();
-
     ctx.decode_discard_reader(MINIMAL_FIXTURE, DecodeOptions::default())
         .unwrap();
     ctx.decode_discard_reader(
@@ -71,7 +70,6 @@ fn a_context_reused_across_streams_decodes_like_a_new_one() {
 #[test]
 fn context_validates_simd_policy_at_startup() {
     use crate::SelectedBackend;
-
     let ctx = DecodeContext::new(DecodeRuntimeConfig::default()).unwrap();
     #[cfg(target_arch = "x86_64")]
     assert_eq!(
@@ -86,11 +84,9 @@ fn context_validates_simd_policy_at_startup() {
     );
     #[cfg(target_arch = "aarch64")]
     assert_eq!(ctx.selected_backend(), SelectedBackend::Neon);
-
     #[cfg(target_arch = "x86_64")]
     {
         use crate::{DecodeError, SimdPolicy};
-
         let err =
             DecodeContext::new(DecodeRuntimeConfig::default().with_simd_policy(SimdPolicy::Neon))
                 .unwrap_err();
@@ -98,7 +94,6 @@ fn context_validates_simd_policy_at_startup() {
             matches!(err, DecodeError::UnsupportedBackend { .. }),
             "{err}"
         );
-
         if !splot_core::simd::detect_capabilities().has_avx512() {
             let err = DecodeContext::new(
                 DecodeRuntimeConfig::default().with_simd_policy(SimdPolicy::Avx512),

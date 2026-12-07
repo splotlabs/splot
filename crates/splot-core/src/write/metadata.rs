@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 metadata-OBU **writers** (`ENC-BITSTREAM-WRITER`) — the exact inverses of the
-//! § 5.17 metadata parsers in [`crate::headers::metadata`]:
+//! AV2 metadata-OBU **writers** (`ENC-BITSTREAM-WRITER`) — the exact inverses of the § 5.17 metadata parsers in [`crate::headers::metadata`]:
 
+#[cfg(test)]
+use crate::headers::metadata::{BandUnits, BandingComponent, BandingHintsDetail, VaryingBandUnits};
 use crate::headers::metadata::{
-    BandUnits, BandingComponent, BandingHintsDetail, MetadataBandingHints,
-    MetadataDecodedFrameHash, MetadataGroupObu, MetadataGroupUnit, MetadataHdrMdcv,
-    MetadataItutT35, MetadataPayload, MetadataScanType, MetadataShortObu, MetadataTimecode,
-    MetadataType, MetadataUnit, VaryingBandUnits,
+    MetadataBandingHints, MetadataDecodedFrameHash, MetadataGroupObu, MetadataGroupUnit,
+    MetadataHdrMdcv, MetadataItutT35, MetadataPayload, MetadataScanType, MetadataShortObu,
+    MetadataTimecode, MetadataType, MetadataUnit,
 };
 use crate::types::ExtendedLayerId;
 use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteError, WriteResult};
+use crate::write::error::{WriteError, WriteResult, ensure_meta};
 
 const LAYER_VALUES: u8 = 3;
 const F3_MAX_PLUS_1: u8 = 8;
@@ -20,14 +20,6 @@ const F2_MAX_PLUS_1: u8 = 4;
 const F5_MAX_PLUS_1: u8 = 32;
 const MUH_HEADER_SIZE_MAX_PLUS_1: u8 = 128;
 const METADATA_UNIT_CNT_MAX: u32 = 16383;
-
-fn ensure_meta(cond: bool, what: &'static str) -> WriteResult<()> {
-    if cond {
-        Ok(())
-    } else {
-        Err(WriteError::NonCanonicalMetadata { what })
-    }
-}
 
 fn write_leb128_with_len(
     writer: &mut BitWriter,
@@ -85,7 +77,6 @@ pub fn write_metadata_short_obu(
     if obu.muh_cancel_flag {
         ensure_meta(passthrough.is_empty(), "passthrough_len")?;
     }
-
     let mut scratch = BitWriter::new();
     scratch.write_flag(obu.metadata_is_suffix)?;
     scratch.write_bits_u8(obu.muh_layer_idc, 3)?;
@@ -134,7 +125,6 @@ pub fn write_metadata_group_obu(
         obu.metadata_necessity_idc < F2_MAX_PLUS_1 && obu.metadata_application_id < F5_MAX_PLUS_1,
         "group_header_domain",
     )?;
-
     let mut scratch = BitWriter::new();
     scratch.write_flag(obu.metadata_is_suffix)?;
     scratch.write_bits_u8(obu.metadata_necessity_idc, 2)?;
@@ -201,11 +191,9 @@ fn write_metadata_group_unit(
         "muh_header_size_domain",
     )?;
     check_canonical_metadata_type(unit.metadata_type)?;
-
     writer.write_leb128(unit.metadata_type.value())?;
     writer.write_bits_u8(unit.muh_header_size, 7)?;
     writer.write_flag(unit.muh_cancel_flag)?;
-
     if unit.muh_cancel_flag {
         ensure_meta(passthrough.is_empty(), "passthrough_len")?;
         write_group_unit_cancel(writer, unit)?;
@@ -265,9 +253,7 @@ fn write_group_unit_body(
             && muh_reserved_zero_2bits < F2_MAX_PLUS_1,
         "muh_field_domain",
     )?;
-
     let layer_map_bytes = check_layer_maps(unit, muh_layer_idc, obu_xlayer_id)?;
-
     let fixed = 2usize
         .checked_add(layer_map_bytes)
         .and_then(|v| v.checked_add(unit.header_extension_len));
@@ -289,7 +275,6 @@ fn write_group_unit_body(
         metadata_unit.metadata_type == unit.metadata_type,
         "type_payload_mismatch",
     )?;
-
     write_leb128_with_len(
         scratch,
         muh_payload_size,
@@ -361,7 +346,6 @@ pub fn write_metadata_unit(
     passthrough: &[u8],
 ) -> WriteResult<()> {
     check_unit_type_and_size(unit)?;
-
     let mut scratch = BitWriter::new();
     write_metadata_payload(&mut scratch, &unit.payload, passthrough)?;
     let typed_bits = scratch.bit_len();
@@ -493,19 +477,35 @@ fn write_itut_t35(
 }
 
 fn write_timecode(writer: &mut BitWriter, p: &MetadataTimecode) -> WriteResult<()> {
-    check_timecode_encodable(p)?;
-
+    ensure_meta(
+        p.counting_type < 32
+            && p.n_frames < 512
+            && p.seconds_value.is_none_or(|v| v < 64)
+            && p.minutes_value.is_none_or(|v| v < 64)
+            && p.hours_value.is_none_or(|v| v < 32)
+            && p.time_offset_length < 32,
+        "timecode_domain",
+    )?;
     writer.write_bits_u8(p.counting_type, 5)?;
     writer.write_flag(p.full_timestamp_flag)?;
     writer.write_flag(p.discontinuity_flag)?;
     writer.write_flag(p.cnt_dropped_flag)?;
     writer.write_bits(u32::from(p.n_frames), 9)?;
-
     if p.full_timestamp_flag {
-        writer.write_bits_u8(p.seconds_value.unwrap_or(0), 6)?;
-        writer.write_bits_u8(p.minutes_value.unwrap_or(0), 6)?;
-        writer.write_bits_u8(p.hours_value.unwrap_or(0), 5)?;
+        let (Some(s), Some(m), Some(h)) = (p.seconds_value, p.minutes_value, p.hours_value) else {
+            return Err(WriteError::NonCanonicalMetadata {
+                what: "timecode_presence",
+            });
+        };
+        writer.write_bits_u8(s, 6)?;
+        writer.write_bits_u8(m, 6)?;
+        writer.write_bits_u8(h, 5)?;
     } else {
+        ensure_meta(
+            (p.minutes_value.is_none() || p.seconds_value.is_some())
+                && (p.hours_value.is_none() || p.minutes_value.is_some()),
+            "timecode_presence",
+        )?;
         writer.write_flag(p.seconds_value.is_some())?;
         if let Some(seconds) = p.seconds_value {
             writer.write_bits_u8(seconds, 6)?;
@@ -519,43 +519,15 @@ fn write_timecode(writer: &mut BitWriter, p: &MetadataTimecode) -> WriteResult<(
             }
         }
     }
-
-    writer.write_bits_u8(p.time_offset_length, 5)?;
-    if let Some(offset) = p.time_offset_value {
-        writer.write_bits(offset, u32::from(p.time_offset_length))?;
-    }
-    Ok(())
-}
-
-fn check_timecode_encodable(p: &MetadataTimecode) -> WriteResult<()> {
-    ensure_meta(
-        p.counting_type < 32
-            && p.n_frames < 512
-            && p.seconds_value.is_none_or(|v| v < 64)
-            && p.minutes_value.is_none_or(|v| v < 64)
-            && p.hours_value.is_none_or(|v| v < 32)
-            && p.time_offset_length < 32,
-        "timecode_domain",
-    )?;
-    if p.full_timestamp_flag {
-        ensure_meta(
-            p.seconds_value.is_some() && p.minutes_value.is_some() && p.hours_value.is_some(),
-            "timecode_presence",
-        )?;
-    } else {
-        ensure_meta(
-            (p.minutes_value.is_none() || p.seconds_value.is_some())
-                && (p.hours_value.is_none() || p.minutes_value.is_some()),
-            "timecode_presence",
-        )?;
-    }
     ensure_meta(
         (p.time_offset_length > 0) == p.time_offset_value.is_some(),
         "timecode_presence",
     )?;
+    writer.write_bits_u8(p.time_offset_length, 5)?;
     if let Some(offset) = p.time_offset_value {
-        let length = u32::from(p.time_offset_length);
-        ensure_meta(length >= 32 || offset < (1u32 << length), "timecode_domain")?;
+        let len = u32::from(p.time_offset_length);
+        ensure_meta(len >= 32 || offset < (1u32 << len), "timecode_domain")?;
+        writer.write_bits(offset, len)?;
     }
     Ok(())
 }
@@ -576,13 +548,14 @@ fn write_decoded_frame_hash(
 ) -> WriteResult<()> {
     ensure_meta(p.hash_type < 16 && p.reserved < 2, "frame_hash_domain")?;
     let expected = if p.is_monochrome { 1 } else { 3 };
-    let valid_presence = if p.per_plane {
-        p.plane_hashes.len() == expected && p.frame_hash.is_none()
-    } else {
-        p.plane_hashes.is_empty() && p.frame_hash.is_some()
-    };
-    ensure_meta(valid_presence, "frame_hash_presence")?;
-
+    ensure_meta(
+        if p.per_plane {
+            p.plane_hashes.len() == expected && p.frame_hash.is_none()
+        } else {
+            p.plane_hashes.is_empty() && p.frame_hash.is_some()
+        },
+        "frame_hash_presence",
+    )?;
     writer.write_bits_u8(p.hash_type, 4)?;
     writer.write_flag(p.per_plane)?;
     writer.write_flag(p.has_grain)?;
@@ -599,135 +572,88 @@ fn write_decoded_frame_hash(
 }
 
 fn write_banding_hints(writer: &mut BitWriter, p: &MetadataBandingHints) -> WriteResult<()> {
-    ensure_meta(
-        p.coding_banding_present_flag || p.hints.is_none(),
-        "banding_hints_presence",
-    )?;
-    if let Some(detail) = p.hints.as_ref() {
-        check_banding_detail_encodable(detail)?;
-    }
-
-    writer.write_flag(p.coding_banding_present_flag)?;
-    writer.write_flag(p.source_banding_present_flag)?;
-    if p.coding_banding_present_flag {
-        writer.write_flag(p.hints.is_some())?;
-        if let Some(detail) = p.hints.as_ref() {
-            write_banding_detail(writer, detail)?;
-        }
-    }
-    Ok(())
-}
-
-fn check_banding_detail_encodable(detail: &BandingHintsDetail) -> WriteResult<()> {
-    let expected = if detail.three_color_components_flag {
-        3
-    } else {
-        1
-    };
-    ensure_meta(
-        detail.components.len() == expected,
-        "banding_component_count",
-    )?;
-    for component in &detail.components {
-        if component.banding_in_component_present_flag {
-            let (Some(width), Some(step)) = (
-                component.max_band_width_minus_4,
-                component.max_band_step_minus_1,
-            ) else {
-                return Err(WriteError::NonCanonicalMetadata {
-                    what: "banding_component_fields",
-                });
-            };
-            ensure_meta(width < 64 && step < 16, "banding_component_domain")?;
-        } else {
-            ensure_meta(
-                component.max_band_width_minus_4.is_none()
-                    && component.max_band_step_minus_1.is_none(),
-                "banding_component_fields",
-            )?;
-        }
-    }
-    if let Some(band_units) = detail.band_units.as_ref() {
-        check_band_units_encodable(band_units)?;
-    }
-    Ok(())
-}
-
-fn check_band_units_encodable(band_units: &BandUnits) -> WriteResult<()> {
-    ensure_meta(
-        band_units.num_band_units_rows_minus_1 < 32 && band_units.num_band_units_cols_minus_1 < 32,
-        "band_units_domain",
-    )?;
-    let rows = usize::from(band_units.num_band_units_rows_minus_1) + 1;
-    let cols = usize::from(band_units.num_band_units_cols_minus_1) + 1;
-    if let Some(varying) = band_units.varying_size.as_ref() {
+    writer.draft(|writer| {
         ensure_meta(
-            varying.band_block_in_luma_samples < 8
-                && varying.vert_size_in_band_blocks_minus_1.len() == rows
-                && varying.horz_size_in_band_blocks_minus_1.len() == cols
-                && varying
-                    .vert_size_in_band_blocks_minus_1
-                    .iter()
-                    .all(|&v| v < 32)
-                && varying
-                    .horz_size_in_band_blocks_minus_1
-                    .iter()
-                    .all(|&v| v < 32),
-            "band_units_varying",
+            p.coding_banding_present_flag || p.hints.is_none(),
+            "banding_hints_presence",
         )?;
-    }
-    ensure_meta(
-        band_units.banding_in_band_unit_present.len() == rows.saturating_mul(cols),
-        "band_units_present_count",
-    )
-}
-
-fn write_banding_detail(writer: &mut BitWriter, detail: &BandingHintsDetail) -> WriteResult<()> {
-    writer.write_flag(detail.three_color_components_flag)?;
-    for component in &detail.components {
-        write_banding_component(writer, *component)?;
-    }
-    writer.write_flag(detail.band_units.is_some())?;
-    if let Some(band_units) = detail.band_units.as_ref() {
-        write_band_units(writer, band_units)?;
-    }
-    Ok(())
-}
-
-fn write_banding_component(writer: &mut BitWriter, component: BandingComponent) -> WriteResult<()> {
-    writer.write_flag(component.banding_in_component_present_flag)?;
-    if let (Some(width), Some(step)) = (
-        component.max_band_width_minus_4,
-        component.max_band_step_minus_1,
-    ) {
-        writer.write_bits_u8(width, 6)?;
-        writer.write_bits_u8(step, 4)?;
-    }
-    Ok(())
-}
-
-fn write_band_units(writer: &mut BitWriter, band_units: &BandUnits) -> WriteResult<()> {
-    writer.write_bits_u8(band_units.num_band_units_rows_minus_1, 5)?;
-    writer.write_bits_u8(band_units.num_band_units_cols_minus_1, 5)?;
-    writer.write_flag(band_units.varying_size.is_some())?;
-    if let Some(varying) = band_units.varying_size.as_ref() {
-        write_varying_band_units(writer, varying)?;
-    }
-    for &present in &band_units.banding_in_band_unit_present {
-        writer.write_flag(present)?;
-    }
-    Ok(())
-}
-
-fn write_varying_band_units(writer: &mut BitWriter, varying: &VaryingBandUnits) -> WriteResult<()> {
-    writer.write_bits_u8(varying.band_block_in_luma_samples, 3)?;
-    for &vert in &varying.vert_size_in_band_blocks_minus_1 {
-        writer.write_bits_u8(vert, 5)?;
-    }
-    for &horz in &varying.horz_size_in_band_blocks_minus_1 {
-        writer.write_bits_u8(horz, 5)?;
-    }
-    Ok(())
+        writer.write_flag(p.coding_banding_present_flag)?;
+        writer.write_flag(p.source_banding_present_flag)?;
+        if p.coding_banding_present_flag {
+            writer.write_flag(p.hints.is_some())?;
+            if let Some(detail) = p.hints.as_ref() {
+                let expected = if detail.three_color_components_flag {
+                    3
+                } else {
+                    1
+                };
+                ensure_meta(
+                    detail.components.len() == expected,
+                    "banding_component_count",
+                )?;
+                writer.write_flag(detail.three_color_components_flag)?;
+                for &c in &detail.components {
+                    writer.write_flag(c.banding_in_component_present_flag)?;
+                    if c.banding_in_component_present_flag {
+                        let (Some(w), Some(s)) =
+                            (c.max_band_width_minus_4, c.max_band_step_minus_1)
+                        else {
+                            return Err(WriteError::NonCanonicalMetadata {
+                                what: "banding_component_fields",
+                            });
+                        };
+                        ensure_meta(w < 64 && s < 16, "banding_component_domain")?;
+                        writer.write_bits_u8(w, 6)?;
+                        writer.write_bits_u8(s, 4)?;
+                    } else {
+                        ensure_meta(
+                            c.max_band_width_minus_4.is_none() && c.max_band_step_minus_1.is_none(),
+                            "banding_component_fields",
+                        )?;
+                    }
+                }
+                writer.write_flag(detail.band_units.is_some())?;
+                if let Some(bu) = detail.band_units.as_ref() {
+                    ensure_meta(
+                        bu.num_band_units_rows_minus_1 < 32 && bu.num_band_units_cols_minus_1 < 32,
+                        "band_units_domain",
+                    )?;
+                    let (rows, cols) = (
+                        usize::from(bu.num_band_units_rows_minus_1) + 1,
+                        usize::from(bu.num_band_units_cols_minus_1) + 1,
+                    );
+                    ensure_meta(
+                        bu.banding_in_band_unit_present.len() == rows.saturating_mul(cols),
+                        "band_units_present_count",
+                    )?;
+                    writer.write_bits_u8(bu.num_band_units_rows_minus_1, 5)?;
+                    writer.write_bits_u8(bu.num_band_units_cols_minus_1, 5)?;
+                    writer.write_flag(bu.varying_size.is_some())?;
+                    if let Some(v) = bu.varying_size.as_ref() {
+                        ensure_meta(
+                            v.band_block_in_luma_samples < 8
+                                && v.vert_size_in_band_blocks_minus_1.len() == rows
+                                && v.horz_size_in_band_blocks_minus_1.len() == cols
+                                && v.vert_size_in_band_blocks_minus_1.iter().all(|&x| x < 32)
+                                && v.horz_size_in_band_blocks_minus_1.iter().all(|&x| x < 32),
+                            "band_units_varying",
+                        )?;
+                        writer.write_bits_u8(v.band_block_in_luma_samples, 3)?;
+                        for &vert in &v.vert_size_in_band_blocks_minus_1 {
+                            writer.write_bits_u8(vert, 5)?;
+                        }
+                        for &horz in &v.horz_size_in_band_blocks_minus_1 {
+                            writer.write_bits_u8(horz, 5)?;
+                        }
+                    }
+                    for &present in &bu.banding_in_band_unit_present {
+                        writer.write_flag(present)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

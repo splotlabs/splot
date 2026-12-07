@@ -109,7 +109,6 @@ pub(super) fn resolve_body(table_name: &str, body: &str) -> Result<Option<String
     else {
         return Ok(None);
     };
-
     let bytes = body.as_bytes();
     let mut out = String::with_capacity(body.len());
     let mut i = 0usize;
@@ -133,14 +132,12 @@ pub(super) fn resolve_body(table_name: &str, body: &str) -> Result<Option<String
             i += 1;
         }
     }
-
     Ok(Some(out))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn resolves_supported_block_size_table_body() -> Result<()> {
         assert_eq!(
@@ -152,7 +149,6 @@ mod tests {
         );
         Ok(())
     }
-
     #[test]
     fn resolves_supported_tx_size_table_body() -> Result<()> {
         assert_eq!(
@@ -164,7 +160,6 @@ mod tests {
         );
         Ok(())
     }
-
     #[test]
     fn resolves_supported_tx_type_table_body() -> Result<()> {
         assert_eq!(
@@ -176,28 +171,23 @@ mod tests {
         );
         Ok(())
     }
-
     #[test]
     fn rejects_non_block_symbol_in_supported_table() {
         assert!(resolve_body("H_Partition_Midsize", "{ TX_4X4 }").is_err());
     }
-
     #[test]
     fn rejects_non_tx_size_symbol_in_supported_table() {
         assert!(resolve_body("Tx_Size_Sqr", "{ BLOCK_4X4 }").is_err());
     }
-
     #[test]
     fn rejects_non_tx_type_symbol_in_supported_table() {
         assert!(resolve_body("Mode_To_Txfm", "{ TX_4X4 }").is_err());
     }
-
     #[test]
     fn ignores_other_symbolic_tables() -> Result<()> {
         assert_eq!(resolve_body("Unsupported_Table", "{ TX_4X4 }")?, None);
         Ok(())
     }
-
     #[test]
     fn resolves_selectable_transform_symbol_tables() -> Result<()> {
         assert_eq!(

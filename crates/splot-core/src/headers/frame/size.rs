@@ -2,9 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Frame-size helpers for the frame-header core parser (AV2 v1.0.0 § 5.18.4).
-//!
-//! Parses `frame_size()` from explicit dimensions or known multi-frame defaults
-//! (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-4-1`).
 
 #[cfg(test)]
 use crate::bitio::BitReader;
@@ -31,8 +28,7 @@ impl FrameSize {
     }
 }
 
-/// `CeilLog2(x)`: the number of bits needed to code a value in `0..x`
-/// (AV2 v1.0.0 § 4.8, `docs/spec/av2/1.0.0/04-conventions.md#s-4-8`).
+/// `CeilLog2(x)`: the number of bits needed to code a value in `0..x` (AV2 v1.0.0 § 4.8, `docs/spec/av2/1.0.0/04-conventions.md#s-4-8`).
 #[inline]
 #[must_use]
 pub const fn ceil_log2(x: u32) -> u32 {
@@ -97,8 +93,10 @@ pub(crate) fn parse_frame_size_with_reader<O: SyntaxObserver>(
                     u64::from(h.saturating_sub(1)),
                 );
             } else {
-                sr.absent("frame_width_minus_1", "!frame_size_override_flag");
-                sr.absent("frame_height_minus_1", "!frame_size_override_flag");
+                sr.absents(
+                    "!frame_size_override_flag",
+                    &["frame_width_minus_1", "frame_height_minus_1"],
+                );
             }
             Ok(default_dims.map(|(width, height)| FrameSize::new(width, height)))
         }
@@ -110,9 +108,7 @@ mod tests {
     use super::*;
     use crate::error::Error;
     use crate::span::ByteOffset;
-
     use crate::test_bits::Bits;
-
     #[test]
     fn ceil_log2_matches_spec_definition() {
         assert_eq!(ceil_log2(0), 0);
@@ -123,7 +119,6 @@ mod tests {
         assert_eq!(ceil_log2(8), 3);
         assert_eq!(ceil_log2(16), 4);
     }
-
     #[test]
     fn floor_log2_matches_spec_definition() {
         assert_eq!(floor_log2(0), 0);
@@ -132,12 +127,10 @@ mod tests {
         assert_eq!(floor_log2(4096), 12);
         assert_eq!(floor_log2(4095), 11);
     }
-
     #[test]
     fn frame_size_override_reads_explicit_width_and_height() {
         let mut bits = Bits::default();
-        bits.f(1920 - 1, 12); // frame_width_minus_1
-        bits.f(1080 - 1, 12); // frame_height_minus_1
+        crate::test_bits::tbits! { bits; f(1920 - 1, 12), f(1080 - 1, 12) }
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let size = parse_frame_size(&mut reader, true, 12, 12, Some((4096, 4096)))
@@ -146,7 +139,6 @@ mod tests {
         assert_eq!(size, FrameSize::new(1920, 1080));
         assert_eq!(reader.consumed_bits(), 24);
     }
-
     #[test]
     fn frame_size_default_uses_known_dimensions_without_reading_bits() {
         let data = [0u8; 0];
@@ -157,7 +149,6 @@ mod tests {
         assert_eq!(size, FrameSize::new(640, 480));
         assert_eq!(reader.consumed_bits(), 0);
     }
-
     #[test]
     fn frame_size_default_unknown_returns_none_without_reading_bits() {
         let data = [0xffu8; 4];
@@ -166,7 +157,6 @@ mod tests {
         assert_eq!(size, None);
         assert_eq!(reader.consumed_bits(), 0);
     }
-
     #[test]
     fn frame_size_override_eof_is_structured_error() {
         let mut bits = Bits::default();

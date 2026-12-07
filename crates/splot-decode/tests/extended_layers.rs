@@ -143,23 +143,19 @@ fn append_obu_with_seq_id(
 #[test]
 fn routing_header_unit_vectors() {
     assert_eq!(sha256_hex(XLAYER3_7_ISOLATION), SHA_ISO_INPUT);
-
     let seq_x3 = read_obu_header_from_slice(&[0x84, 0x03], ByteOffset::new(0)).unwrap();
     assert_eq!(seq_x3.obu_type, ObuType::SequenceHeader);
     assert!(seq_x3.has_header_extension);
     assert_eq!(seq_x3.extended_layer_id, ExtendedLayerId::from_bits(3));
     assert_eq!(seq_x3.embedded_layer_id, EmbeddedLayerId::from_bits(0));
-
     let seq_x7 = read_obu_header_from_slice(&[0x84, 0x07], ByteOffset::new(0)).unwrap();
     assert_eq!(seq_x7.obu_type, ObuType::SequenceHeader);
     assert!(seq_x7.has_header_extension);
     assert_eq!(seq_x7.extended_layer_id, ExtendedLayerId::from_bits(7));
-
     let td = read_obu_header_from_slice(&[0x08], ByteOffset::new(0)).unwrap();
     assert_eq!(td.obu_type, ObuType::TemporalDelimiter);
     assert!(!td.has_header_extension);
     assert_eq!(td.extended_layer_id, GLOBAL_XLAYER_ID);
-
     let annexb = [0x01, 0x08, 0x02, 0x84, 0x03, 0x02, 0x84, 0x07];
     let plan = DecodeContext::plan_bytes(&annexb, DecodeOptions::DEFAULT).unwrap();
     let planned: Vec<_> = plan.obus().collect();
@@ -209,7 +205,6 @@ fn avm_digest_parity_across_full_target_mask_and_3d_selections() {
         assert_eq!(sha256_hex(&raw_for_xlayer(&pics, 3)), SHA_ISO_X3);
         assert_eq!(sha256_hex(&raw_for_xlayer(&pics, 7)), SHA_ISO_X7);
     }
-
     for (selection, xlayer, expected_sha, expected_dims) in [
         (
             ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(3)),
@@ -239,7 +234,6 @@ fn avm_digest_parity_across_full_target_mask_and_3d_selections() {
         let opts = DecodeOptions::default().with_extended_layer_selection(selection);
         let raw = raw_via_context(XLAYER3_7_ISOLATION, &opts);
         assert_eq!(sha256_hex(&raw), expected_sha);
-
         let pics = stream_decode_with_settings(
             XLAYER3_7_ISOLATION,
             &DecoderSettings::default().with_extended_layer_selection(selection),
@@ -252,7 +246,6 @@ fn avm_digest_parity_across_full_target_mask_and_3d_selections() {
         }
         assert_eq!(raw_for_xlayer(&pics, xlayer), raw);
     }
-
     let pics_10b = stream_decode_with_settings(
         XLAYER3_7_10BIT,
         &DecoderSettings::default().with_extended_layer_selection(ExtendedLayerSelection::All),
@@ -279,13 +272,11 @@ fn avm_digest_parity_across_full_target_mask_and_3d_selections() {
         )),
         SHA_10B_X7
     );
-
     let pics_mixed =
         stream_decode_with_settings(XLAYER3_7_LAYERED_MIXED, &DecoderSettings::default()).unwrap();
     assert_eq!(pics_mixed.len(), 12);
     assert_eq!(sha256_hex(&raw_for_xlayer(&pics_mixed, 3)), SHA_LAY_X3);
     assert_eq!(sha256_hex(&raw_for_xlayer(&pics_mixed, 7)), SHA_LAY_X7);
-
     let pics_3d_base = stream_decode_with_settings(
         XLAYER3_7_LAYERED_MIXED,
         &DecoderSettings::default()
@@ -308,7 +299,6 @@ fn avm_digest_parity_across_full_target_mask_and_3d_selections() {
         summary_3d,
         vec![(3, 0, 0), (7, 0, 0), (7, 0, 0), (7, 0, 0), (7, 0, 0)]
     );
-
     let x3_ml1_tl1 = stream_decode_with_settings(
         XLAYER3_7_LAYERED_MIXED,
         &DecoderSettings::default()
@@ -325,7 +315,6 @@ fn avm_digest_parity_across_full_target_mask_and_3d_selections() {
         assert_eq!(p.embedded_layer_id().get(), 1);
         assert_eq!(p.temporal_layer_id().get(), 1);
     }
-
     for sel in [
         ExtendedLayerSelection::All,
         ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(1)),
@@ -379,7 +368,6 @@ fn shared_numeric_hls_ids_isolate_sequence_mfh_and_film_grain() {
     assert_eq!(pics_a.len(), 8);
     assert_eq!(sha256_hex(&raw_for_xlayer(&pics_a, 3)), SHA_ISO_X3);
     assert_eq!(sha256_hex(&raw_for_xlayer(&pics_a, 7)), SHA_ISO_X7);
-
     let tus_8b = temporal_units(XLAYER3_7_LAYERED_MIXED);
     let tus_10b = temporal_units(XLAYER3_7_10BIT);
     let mut collided_b = Vec::new();
@@ -442,7 +430,6 @@ fn streaming_chunks_thread_counts_and_flush_recovery() {
             for (got, exp) in report.frames.iter().zip(&expected_report.frames) {
                 assert_eq!(got.hashes[0].digest_hex, exp.hashes[0].digest_hex);
             }
-
             for (xlayer, sha) in [(3u8, SHA_ISO_X3), (7u8, SHA_ISO_X7)] {
                 let mut raw = Vec::new();
                 context(threads, 2)
@@ -458,7 +445,6 @@ fn streaming_chunks_thread_counts_and_flush_recovery() {
             }
         }
     }
-
     let tus = temporal_units(XLAYER3_7_ISOLATION);
     let mut decoder = Decoder::new(DecoderSettings::default()).unwrap();
     for tu in &tus[..2] {
@@ -523,7 +509,6 @@ fn global_metadata_group_targets_single_xlayer_only() {
             .unwrap(),
         PayloadStatus::Parsed(ParsedObu::MetadataGroup(_))
     ));
-
     let tus = temporal_units(XLAYER3_7_ISOLATION);
     let mut with_mg = Vec::new();
     let tu0_obus = parse_annex_b_obus(&tus[0]).unwrap();
@@ -541,7 +526,6 @@ fn global_metadata_group_targets_single_xlayer_only() {
     for tu in &tus[1..] {
         with_mg.extend_from_slice(tu);
     }
-
     let pics = stream_decode_with_settings(&with_mg, &DecoderSettings::default()).unwrap();
     assert_eq!(pics.len(), 8);
     assert_eq!(pics[0].extended_layer_id().get(), 3);
@@ -568,7 +552,6 @@ fn flat_raw_and_y4m_reject_multiple_emitting_xlayers() {
             DecodeError::UnsupportedFeature { ref unsupported }
                 if unsupported.reason() == "multiple_extended_layers_flat_output"
         ));
-
         let err_y4m = context(1, 2)
             .decode_y4m_bytes(
                 XLAYER3_7_10BIT,
@@ -582,7 +565,6 @@ fn flat_raw_and_y4m_reject_multiple_emitting_xlayers() {
                 if unsupported.reason() == "multiple_extended_layers_flat_output"
         ));
     }
-
     let mut y4m_out = Vec::new();
     context(1, 2)
         .decode_y4m_bytes(
@@ -617,7 +599,6 @@ fn negative_lcr_scope_corruption_isolation_and_aggregate_bounds() {
             Err(DecodeError::InvalidExtendedSelection { .. })
         ));
     }
-
     let mut missing_lcr = BitWriter::new();
     for env in parse_annex_b_obus(XLAYER3_7_ISOLATION).unwrap() {
         if env.header.obu_type == ObuType::LayerConfigurationRecord {
@@ -629,7 +610,6 @@ fn negative_lcr_scope_corruption_isolation_and_aggregate_bounds() {
         context(1, 2).decode_hash_report_bytes(&missing_lcr.into_bytes(), DecodeOptions::DEFAULT),
         Err(DecodeError::MalformedSource { .. })
     ));
-
     let partial_lcr = write_global_lcr_annexb(1, 1 << 3, true);
     let mut mismatched_lcr = BitWriter::new();
     for env in parse_annex_b_obus(XLAYER3_7_ISOLATION).unwrap() {
@@ -644,7 +624,6 @@ fn negative_lcr_scope_corruption_isolation_and_aggregate_bounds() {
             .decode_hash_report_bytes(&mismatched_lcr.into_bytes(), DecodeOptions::DEFAULT),
         Err(DecodeError::MalformedSource { .. })
     ));
-
     let mut global_seq = BitWriter::new();
     let mut bad_td = BitWriter::new();
     for env in parse_annex_b_obus(XLAYER3_7_ISOLATION).unwrap() {
@@ -653,7 +632,6 @@ fn negative_lcr_scope_corruption_isolation_and_aggregate_bounds() {
             h_seq.extended_layer_id = GLOBAL_XLAYER_ID;
         }
         write_obu(&mut global_seq, h_seq, env.payload);
-
         let mut h_td = env.header;
         if h_td.obu_type == ObuType::TemporalDelimiter {
             h_td.has_header_extension = true;
@@ -670,7 +648,6 @@ fn negative_lcr_scope_corruption_isolation_and_aggregate_bounds() {
         DecodeContext::plan_bytes(&bad_td.into_bytes(), DecodeOptions::DEFAULT),
         Err(DecodeError::UnsupportedStructure { .. })
     ));
-
     let mut corrupted_x7 = BitWriter::new();
     for env in parse_annex_b_obus(XLAYER3_7_ISOLATION).unwrap() {
         if env.header.obu_type == ObuType::RegularTileGroup
@@ -701,7 +678,6 @@ fn negative_lcr_scope_corruption_isolation_and_aggregate_bounds() {
             .decode_hash_report_bytes(&corrupted_x7_bytes, DecodeOptions::DEFAULT)
             .is_err()
     );
-
     let budget_frames =
         DecodeLimits::default().with_max_output_frames(DecodeLimitThreshold::Max(4));
     assert!(
@@ -720,7 +696,6 @@ fn negative_lcr_scope_corruption_isolation_and_aggregate_bounds() {
             .decode_hash_report_bytes(XLAYER3_7_ISOLATION, DecodeOptions::new(budget_frames),),
         Err(DecodeError::Limit { .. })
     ));
-
     let tight_ref_budget =
         DecodeLimits::default().with_max_reference_store_bytes(DecodeLimitThreshold::Max(80_000));
     assert!(

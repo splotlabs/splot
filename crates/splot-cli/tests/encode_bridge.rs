@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! End-to-end CLI round-trip for `--bridge-frames`: verifies `splot encode`,
-//! `OBU_BRIDGE_FRAME` presence, `splot validate --strict`, `splot decode`, and
-//! usage-error refusals.
 
 #![cfg(not(coverage))]
 #![expect(clippy::expect_used)]
@@ -46,7 +44,6 @@ fn bridge_frames_cli_round_trip_validates_strict_and_decodes() {
         ivf.to_str().expect("ivf path"),
         raw.to_str().expect("raw path"),
     );
-
     let encode = splot(&[
         "encode",
         input_s,
@@ -60,7 +57,6 @@ fn bridge_frames_cli_round_trip_validates_strict_and_decodes() {
         "--bridge-frames",
     ]);
     assert!(encode.status.success(), "{encode:?}");
-
     let ivf_bytes = std::fs::read(&ivf).expect("read ivf");
     let parsed_ivf = parse_ivf_partial(&ivf_bytes);
     assert!(parsed_ivf.error.is_none(), "{:?}", parsed_ivf.error);
@@ -80,7 +76,6 @@ fn bridge_frames_cli_round_trip_validates_strict_and_decodes() {
         bridge_count >= 3,
         "expected chained bridge frames, got {bridge_count}"
     );
-
     let validate = splot(&["validate", "--strict", ivf_s]);
     assert!(validate.status.success(), "{validate:?}");
     let stdout = String::from_utf8_lossy(&validate.stdout);
@@ -90,7 +85,6 @@ fn bridge_frames_cli_round_trip_validates_strict_and_decodes() {
             || stderr.contains("0 error(s), 0 warning(s), 0 info"),
         "expected clean strict validation, got stdout={stdout:?} stderr={stderr:?}"
     );
-
     let decode = splot(&["decode", ivf_s, "--output", raw_s, "--output-format", "raw"]);
     assert!(decode.status.success(), "{decode:?}");
     let frame_bytes = |w: usize, h: usize| w * h + 2 * w.div_ceil(2) * h.div_ceil(2);
@@ -100,7 +94,6 @@ fn bridge_frames_cli_round_trip_validates_strict_and_decodes() {
         + frame_bytes(160, 100)
         + frame_bytes(320, 200);
     assert_eq!(std::fs::read(&raw).expect("read raw").len(), expected_len);
-
     for bad_args in [
         &["encode", input_s, "-o", ivf_s, "--bridge-frames"][..],
         &[
@@ -116,7 +109,6 @@ fn bridge_frames_cli_round_trip_validates_strict_and_decodes() {
         let bad = splot(bad_args);
         assert_eq!(bad.status.code(), Some(2), "{bad:?}");
     }
-
     for path in [input, ivf, raw] {
         let _ = std::fs::remove_file(path);
     }

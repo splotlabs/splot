@@ -8,23 +8,20 @@ use crate::error::Result;
 use crate::headers::sequence::SequenceSegmentConfig;
 use crate::hls::MultiFrameHeaderRecord;
 use crate::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature, parse_seg_info_with_reader};
-use crate::syntax::{NoopObserver, SyntaxObserver, SyntaxReader};
+use crate::syntax::{SyntaxObserver, SyntaxReader};
 
 const SEG_LVL_SKIP: usize = 1;
 
-/// Parsed `segmentation_params()` (AV2 v1.0.0 § 5.18.7.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-1`) on the intra path.
+/// Parsed `segmentation_params()` (AV2 v1.0.0 § 5.18.7.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-1`) on the intra path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentationParams {
     /// `segmentation_enabled`.
     pub segmentation_enabled: bool,
-    /// `reuse_seg_info` (read when `allowChange`, else inferred `haveSegParams`;
-    /// meaningful only when `segmentation_enabled`).
+    /// `reuse_seg_info` (read when `allowChange`, else inferred `haveSegParams`; meaningful only when `segmentation_enabled`).
     pub reuse_seg_info: bool,
     /// `FeatureEnabled` / `FeatureData` per segment and feature: all-zero when segmentation is disabled, the stored sequence data when `reuse_seg_info`, or freshly parsed `seg_info(MaxSegments)` (AV2 § 5.4.9) otherwise.
     pub features: [[SegmentFeature; SEG_LVL_MAX]; MAX_SEGMENTS],
-    /// `segmentation_update_map` (intra path: inferred `1` when
-    /// `segmentation_enabled`, since `DerivedPrimaryRefFrame == PRIMARY_REF_NONE`).
+    /// `segmentation_update_map` (intra path: inferred `1` when `segmentation_enabled`, since `DerivedPrimaryRefFrame == PRIMARY_REF_NONE`).
     pub segmentation_update_map: bool,
     /// `segmentation_temporal_update` (intra path: inferred `0`).
     pub segmentation_temporal_update: bool,
@@ -43,9 +40,9 @@ pub fn parse_segmentation_params(
     seg: &SequenceSegmentConfig,
     mfh: Option<&MultiFrameHeaderRecord>,
 ) -> Result<SegmentationParams> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_segmentation_params_with_reader(&mut sr, seg, mfh)
+    SyntaxReader::with_noop(reader, |sr| {
+        parse_segmentation_params_with_reader(sr, seg, mfh)
+    })
 }
 
 pub(crate) fn parse_segmentation_params_with_reader<O: SyntaxObserver>(
@@ -67,15 +64,15 @@ pub(crate) fn parse_inter_segmentation_params(
     derived_primary_is_none: Option<bool>,
     frame_is_switch: bool,
 ) -> Result<Option<SegmentationParams>> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_inter_segmentation_params_with_reader(
-        &mut sr,
-        seg,
-        mfh,
-        derived_primary_is_none,
-        frame_is_switch,
-    )
+    SyntaxReader::with_noop(reader, |sr| {
+        parse_inter_segmentation_params_with_reader(
+            sr,
+            seg,
+            mfh,
+            derived_primary_is_none,
+            frame_is_switch,
+        )
+    })
 }
 
 pub(crate) fn parse_inter_segmentation_params_with_reader<O: SyntaxObserver>(
@@ -116,7 +113,6 @@ fn parse_segmentation_params_body<O: SyntaxObserver>(
     let mut reuse_seg_info = false;
     let mut segmentation_update_map = false;
     let mut segmentation_temporal_update = false;
-
     if segmentation_enabled {
         let (have_seg_params, allow_change, reuse_source) =
             if let Some((mfh_ext, mfh_allow, mfh_info)) =
@@ -133,14 +129,12 @@ fn parse_segmentation_params_body<O: SyntaxObserver>(
             } else {
                 (false, false, None)
             };
-
         reuse_seg_info = if allow_change {
             sr.read_flag("reuse_seg_info")?
         } else {
             sr.inferred_bool("reuse_seg_info", "!allow_change", have_seg_params);
             have_seg_params
         };
-
         if reuse_seg_info {
             if let Some(info) = reuse_source {
                 features = info.features;
@@ -148,7 +142,6 @@ fn parse_segmentation_params_body<O: SyntaxObserver>(
         } else {
             features = parse_seg_info_with_reader(sr, seg.max_segments)?.features;
         }
-
         if derived_primary_is_none {
             sr.inferred_bool(
                 "segmentation_update_map",
@@ -169,7 +162,6 @@ fn parse_segmentation_params_body<O: SyntaxObserver>(
             }
         }
     }
-
     let max_segments = (seg.max_segments as usize).min(MAX_SEGMENTS);
     let mut seg_id_pre_skip = false;
     let mut last_active_seg_id = 0u8;
@@ -183,7 +175,6 @@ fn parse_segmentation_params_body<O: SyntaxObserver>(
             }
         }
     }
-
     Ok(SegmentationParams {
         segmentation_enabled,
         reuse_seg_info,
@@ -204,7 +195,6 @@ mod tests {
     use crate::segment::SegmentInfo;
     use crate::span::ByteOffset;
     use crate::test_bits::Bits;
-
     fn no_seq_info_view(max_segments: u8) -> SequenceSegmentConfig {
         SequenceSegmentConfig {
             enable_ext_seg: max_segments == 16,
@@ -214,7 +204,6 @@ mod tests {
             segment_info: None,
         }
     }
-
     fn seq_info_view(allow_change: bool) -> SequenceSegmentConfig {
         let mut features = [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
         features[7][2] = SegmentFeature {
@@ -232,11 +221,10 @@ mod tests {
             }),
         }
     }
-
     #[test]
     fn disabled_segmentation_zeroes_features_and_reads_one_bit() {
         let mut bits = Bits::default();
-        bits.bit(0); // segmentation_enabled
+        bits.bit(0);
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let params = parse_segmentation_params(&mut reader, &no_seq_info_view(8), None).unwrap();
@@ -255,20 +243,16 @@ mod tests {
         assert!(!params.seg_id_pre_skip);
         assert_eq!(params.last_active_seg_id, 0);
     }
-
     #[test]
     fn fresh_seg_info_quantizer_feature_sets_last_active_without_pre_skip() {
         let mut bits = Bits::default();
-        bits.bit(1); // segmentation_enabled
+        bits.bit(1);
         for _ in 0..2 {
-            bits.f(0, 3); // segments 0..2: all features disabled
+            bits.f(0, 3);
         }
-        bits.bit(1); // segment 2: feature_enabled[2][0]
-        bits.f(100, 10); // su(10) feature value = 100
-        bits.bit(0); // feature_enabled[2][1]
-        bits.bit(0); // feature_enabled[2][2]
+        crate::test_bits::tbits! { bits; bit(1), f(100, 10), raw("00") }
         for _ in 0..5 {
-            bits.f(0, 3); // segments 3..8: all features disabled
+            bits.f(0, 3);
         }
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
@@ -283,19 +267,16 @@ mod tests {
         assert_eq!(params.last_active_seg_id, 2);
         assert!(!params.seg_id_pre_skip);
     }
-
     #[test]
     fn fresh_seg_info_skip_feature_sets_pre_skip() {
         let mut bits = Bits::default();
-        bits.bit(1); // segmentation_enabled
+        bits.bit(1);
         for _ in 0..5 {
-            bits.f(0, 3); // segments 0..5 disabled
+            bits.f(0, 3);
         }
-        bits.bit(0); // feature_enabled[5][0]
-        bits.bit(1); // feature_enabled[5][1]
-        bits.bit(0); // feature_enabled[5][2]
+        bits.raw("010");
         for _ in 0..2 {
-            bits.f(0, 3); // segments 6..8 disabled
+            bits.f(0, 3);
         }
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
@@ -305,18 +286,14 @@ mod tests {
         assert_eq!(params.last_active_seg_id, 5);
         assert!(params.seg_id_pre_skip);
     }
-
     #[test]
     fn fresh_seg_info_with_ext_seg_reaches_segment_fifteen() {
         let mut bits = Bits::default();
-        bits.bit(1); // segmentation_enabled
+        bits.bit(1);
         for _ in 0..15 {
-            bits.f(0, 3); // segments 0..15 disabled
+            bits.f(0, 3);
         }
-        bits.bit(1); // feature_enabled[15][0]
-        bits.f(1, 10); // su(10) feature value = 1
-        bits.bit(0); // feature_enabled[15][1]
-        bits.bit(0); // feature_enabled[15][2]
+        crate::test_bits::tbits! { bits; bit(1), f(1, 10), raw("00") }
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let params = parse_segmentation_params(&mut reader, &no_seq_info_view(16), None).unwrap();
@@ -324,12 +301,11 @@ mod tests {
         assert_eq!(params.last_active_seg_id, 15);
         assert!(!params.seg_id_pre_skip);
     }
-
     #[test]
     fn sequence_reuse_is_inferred_without_a_bit_when_change_not_allowed() {
         let view = seq_info_view(false);
         let mut bits = Bits::default();
-        bits.bit(1); // segmentation_enabled
+        bits.bit(1);
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let params = parse_segmentation_params(&mut reader, &view, None).unwrap();
@@ -345,13 +321,11 @@ mod tests {
         assert_eq!(params.last_active_seg_id, 7);
         assert!(params.seg_id_pre_skip);
     }
-
     #[test]
     fn sequence_reuse_bit_is_read_when_change_allowed() {
         let view = seq_info_view(true);
         let mut bits = Bits::default();
-        bits.bit(1); // segmentation_enabled
-        bits.bit(1); // reuse_seg_info
+        bits.raw("11");
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let params = parse_segmentation_params(&mut reader, &view, None).unwrap();
@@ -360,15 +334,13 @@ mod tests {
         assert_eq!(params.features, view.segment_info.unwrap().features);
         assert_eq!(params.last_active_seg_id, 7);
     }
-
     #[test]
     fn declined_reuse_parses_fresh_seg_info_instead_of_stored_data() {
         let view = seq_info_view(true);
         let mut bits = Bits::default();
-        bits.bit(1); // segmentation_enabled
-        bits.bit(0); // reuse_seg_info
+        bits.raw("10");
         for _ in 0..8 {
-            bits.f(0, 3); // seg_info(8): all features disabled
+            bits.f(0, 3);
         }
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
@@ -385,7 +357,6 @@ mod tests {
         assert_eq!(params.last_active_seg_id, 0);
         assert!(!params.seg_id_pre_skip);
     }
-
     #[test]
     fn empty_input_reports_eof_without_panicking() {
         let mut reader = BitReader::new(&[], ByteOffset::new(0));
@@ -394,7 +365,6 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn truncation_inside_seg_info_reports_eof() {
         let data = [0b1000_0000u8];
@@ -404,7 +374,6 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     fn mfh_seg_view(ext_seg: bool, allow_change: bool) -> MultiFrameHeaderRecord {
         let mut features = [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
         features[3][0] = SegmentFeature {
@@ -421,13 +390,12 @@ mod tests {
         });
         mfh
     }
-
     #[test]
     fn mfh_arm_reuse_inferred_copies_mfh_feature_data_when_change_not_allowed() {
         let seg = no_seq_info_view(8); // enable_ext_seg == false
         let mfh = mfh_seg_view(false, false); // mfh_ext_seg_flag == enable_ext_seg
         let mut bits = Bits::default();
-        bits.bit(1); // segmentation_enabled
+        bits.bit(1);
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let params = parse_segmentation_params(&mut reader, &seg, Some(&mfh)).unwrap();
@@ -440,14 +408,12 @@ mod tests {
         assert_eq!(params.features[3][0].data, 9);
         assert_eq!(params.last_active_seg_id, 3);
     }
-
     #[test]
     fn mfh_arm_reads_reuse_bit_when_change_allowed() {
         let seg = no_seq_info_view(8);
         let mfh = mfh_seg_view(false, true);
         let mut bits = Bits::default();
-        bits.bit(1); // segmentation_enabled
-        bits.bit(1); // reuse_seg_info
+        bits.raw("11");
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let params = parse_segmentation_params(&mut reader, &seg, Some(&mfh)).unwrap();
@@ -456,15 +422,14 @@ mod tests {
         assert!(params.features[3][0].enabled);
         assert_eq!(params.last_active_seg_id, 3);
     }
-
     #[test]
     fn mfh_arm_ext_seg_mismatch_yields_no_seg_params_and_parses_fresh() {
         let seg = no_seq_info_view(8); // enable_ext_seg == false
         let mfh = mfh_seg_view(true, true); // mfh_ext_seg_flag == true != false
         let mut bits = Bits::default();
-        bits.bit(1); // segmentation_enabled
+        bits.bit(1);
         for _ in 0..8 {
-            bits.f(0, 3); // fresh seg_info(8): all features disabled
+            bits.f(0, 3);
         }
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
@@ -477,13 +442,12 @@ mod tests {
         );
         assert_eq!(params.last_active_seg_id, 0);
     }
-
     #[test]
     fn mfh_arm_takes_priority_over_sequence_branch() {
         let seg = seq_info_view(false); // seq segment 7, feature 2 enabled
         let mfh = mfh_seg_view(false, false); // MFH segment 3, feature 0 enabled
         let mut bits = Bits::default();
-        bits.bit(1); // segmentation_enabled
+        bits.bit(1);
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let params = parse_segmentation_params(&mut reader, &seg, Some(&mfh)).unwrap();
@@ -491,7 +455,6 @@ mod tests {
         assert!(!params.features[7][2].enabled, "sequence data is not used");
         assert_eq!(params.last_active_seg_id, 3);
     }
-
     #[test]
     fn mfh_arm_truncation_reports_eof() {
         let seg = no_seq_info_view(8);
@@ -502,7 +465,6 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn inter_without_primary_infers_segmentation_map_flags() {
         let mut bits = Bits::default();
@@ -522,13 +484,10 @@ mod tests {
         assert!(!params.segmentation_temporal_update);
         assert_eq!(reader.consumed_bits(), 1);
     }
-
     #[test]
     fn inter_with_primary_reads_segmentation_map_flags() {
         let mut bits = Bits::default();
-        bits.bit(1);
-        bits.bit(1);
-        bits.bit(1);
+        bits.raw("111");
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let params = parse_inter_segmentation_params(
@@ -544,7 +503,6 @@ mod tests {
         assert!(params.segmentation_temporal_update);
         assert_eq!(reader.consumed_bits(), 3);
     }
-
     #[test]
     fn written_coded_map_flags_round_trip_and_truncate_to_eof() {
         let mut features = [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
@@ -585,7 +543,6 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn inter_enabled_segmentation_stops_when_primary_state_is_unknown() {
         let mut bits = Bits::default();
@@ -606,10 +563,7 @@ mod proptests {
     use crate::segment::SegmentInfo;
     use crate::span::ByteOffset;
     use proptest::prelude::*;
-
     proptest! {
-        /// `segmentation_params()` must never panic, for arbitrary payloads and
-        /// arbitrary (even internally inconsistent) sequence and MFH views.
         #[test]
         fn parse_segmentation_params_never_panics(
             data in proptest::collection::vec(any::<u8>(), 0..96),

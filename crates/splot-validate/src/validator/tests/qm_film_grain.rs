@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 pub(in crate::validator::tests) const QM_HEADER: u8 = 0x58;
@@ -12,19 +14,13 @@ pub(in crate::validator::tests) fn active_sequence_header_obu() -> Vec<u8> {
 
 pub(in crate::validator::tests) fn qm_reset_obu() -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.zeros(16);
-    bits.bit(1);
-    bits.align();
+    crate::validator::tests::fixtures::tbits! { bits; zeros(16), bit(1), align() }
     annex_b_obu(QM_HEADER, &bits.into_bytes())
 }
 
 pub(in crate::validator::tests) fn qm_default_level_obu(level: u32) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.f(1 << level, 15);
-    bits.bit(0);
-    bits.bit(1);
-    bits.bit(1);
-    bits.align();
+    crate::validator::tests::fixtures::tbits! { bits; f(1 << level, 15), raw("011"), align() }
     annex_b_obu(QM_HEADER, &bits.into_bytes())
 }
 
@@ -37,13 +33,11 @@ pub(in crate::validator::tests) fn film_grain_obu_bytes(
     chroma_idc: u32,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.f(update_flags, 8);
-    bits.uvlc(chroma_idc);
+    crate::validator::tests::fixtures::tbits! { bits; f(update_flags, 8), uvlc(chroma_idc) }
     for _ in 0..update_flags.count_ones() {
         append_minimal_film_grain_model(&mut bits);
     }
-    bits.bit(1);
-    bits.align();
+    crate::validator::tests::fixtures::tbits! { bits; bit(1), align() }
     annex_b_obu(FG_HEADER, &bits.into_bytes())
 }
 
@@ -144,10 +138,8 @@ fn qm_film_grain_cases_1() {
     }
     {
         let mut bits = Bits::default();
-        bits.f(0b0000_0001, 8);
-        bits.uvlc(2);
-        bits.bit(0);
-        bits.f(5, 4);
+        crate::validator::tests::fixtures::tbits! { bits; f(0b0000_0001, 8), uvlc(2), bit(0) }
+        crate::validator::tests::fixtures::tbits! { bits; f(5, 4) }
         let data = obus![
             temporal_delimiter_obu(),
             annex_b_obu(FG_HEADER, &bits.into_bytes())
@@ -156,9 +148,7 @@ fn qm_film_grain_cases_1() {
     }
     {
         let mut bits = Bits::default();
-        bits.f(1, 15);
-        bits.zeros(3);
-        bits.uvlc(255);
+        crate::validator::tests::fixtures::tbits! { bits; f(1, 15), zeros(3), uvlc(255) }
         let data = obus![
             temporal_delimiter_obu(),
             active_sequence_header_obu(),
@@ -173,8 +163,7 @@ pub(in crate::validator::tests) fn append_scaling_points(bits: &mut Bits, num: u
     if num > 0 {
         bits.zeros(5);
         for _ in 0..num {
-            bits.f(1, 1);
-            bits.f(0, 5);
+            crate::validator::tests::fixtures::tbits! { bits; f(1, 1), f(0, 5) }
         }
     }
 }
@@ -223,11 +212,9 @@ pub(in crate::validator::tests) fn film_grain_model_obu(
     num_cr: u32,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.f(0b0000_0001, 8);
-    bits.uvlc(chroma_idc);
+    crate::validator::tests::fixtures::tbits! { bits; f(0b0000_0001, 8), uvlc(chroma_idc) }
     append_film_grain_model_with_points(&mut bits, num_y, num_cb, num_cr);
-    bits.bit(1);
-    bits.align();
+    crate::validator::tests::fixtures::tbits! { bits; bit(1), align() }
     annex_b_obu(FG_HEADER, &bits.into_bytes())
 }
 
@@ -264,15 +251,9 @@ fn qm_film_grain_batch_1() {
     }
     {
         let mut bits = Bits::default();
-        bits.f(0b0000_0001, 8);
-        bits.uvlc(2);
-        bits.bit(0);
-        bits.f(2, 4);
-        bits.zeros(5);
-        bits.f(1, 1);
-        bits.zeros(32);
-        bits.bit(1);
-        bits.align();
+        crate::validator::tests::fixtures::tbits! { bits; f(0b0000_0001, 8), uvlc(2), bit(0) }
+        crate::validator::tests::fixtures::tbits! { bits; f(2, 4), zeros(5), f(1, 1) }
+        crate::validator::tests::fixtures::tbits! { bits; zeros(32), bit(1), align() }
         let data = obus![
             temporal_delimiter_obu(),
             active_sequence_header_obu(),

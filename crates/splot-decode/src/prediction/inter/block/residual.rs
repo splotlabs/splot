@@ -768,9 +768,7 @@ pub(super) fn residual_geometry_error() -> crate::error::DecodeError {
 ///
 /// The spec takes `c`/`r`/`w4`/`h4` from `ChromaMiCol`, `ChromaMiRow` and
 /// `ChromaMiSize` for the chroma planes, and from the luma block only for plane
-/// 0. For a sub-8x8 luma block the two differ: the chroma reference is anchored
-/// at the group's base and spans the whole group, so clearing from the luma
-/// position leaves the group's leading chroma columns holding a stale level.
+/// 0. For a sub-8x8 luma block the two differ: the chroma reference is anchored at the group's base and spans the whole group, so clearing from the luma position leaves the group's leading chroma columns holding a stale level.
 pub fn reset_inter_skip_coeff_contexts(
     coeff_ctx: &mut TileCoeffContextState,
     frontier: &DecodeBlockFrontier,

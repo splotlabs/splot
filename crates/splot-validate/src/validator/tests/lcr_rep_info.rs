@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 #[test]
@@ -477,38 +479,20 @@ pub(in crate::validator::tests) fn seq_header_payload_seqmaxcnt_one_id(
     seq_header_id: u32,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.uvlc(seq_header_id);
-    bits.zeros(11);
-    bits.uvlc(0);
-    bits.uvlc(0);
-    bits.zeros(6);
-    bits.f(1, 3);
-    bits.f(0, 1);
-    bits.bit(1);
-    bits.f(3, 4);
-    bits.f(3, 4);
-    bits.f(15, 4);
-    bits.f(7, 4);
-    bits.zeros(4);
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(seq_header_id), zeros(11), uvlc(0) }
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(0), zeros(6), f(1, 3), f(0, 1) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(1), f(3, 4), f(3, 4), f(15, 4) }
+    crate::validator::tests::fixtures::tbits! { bits; f(7, 4), zeros(4) }
     append_non_single_child_configs(&mut bits);
     bits.into_bytes()
 }
 
 pub(in crate::validator::tests) fn seq_header_payload_seqmaxcnt_two() -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.uvlc(0);
-    bits.zeros(11);
-    bits.uvlc(0);
-    bits.uvlc(0);
-    bits.zeros(6);
-    bits.f(2, 3);
-    bits.f(1, ceil_log2_u32(3));
-    bits.bit(1);
-    bits.f(3, 4);
-    bits.f(3, 4);
-    bits.f(15, 4);
-    bits.f(7, 4);
-    bits.zeros(4);
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(0), zeros(11), uvlc(0), uvlc(0) }
+    crate::validator::tests::fixtures::tbits! { bits; zeros(6), f(2, 3) }
+    crate::validator::tests::fixtures::tbits! { bits; f(1, ceil_log2_u32(3)), bit(1), f(3, 4) }
+    crate::validator::tests::fixtures::tbits! { bits; f(3, 4), f(15, 4), f(7, 4), zeros(4) }
     append_non_single_child_configs(&mut bits);
     bits.into_bytes()
 }

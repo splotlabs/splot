@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 pub(in crate::validator::tests) fn multi_frame_header_obu(seq_header_id: u32) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.uvlc(seq_header_id);
-    bits.uvlc(0);
-    bits.zeros(4);
-    bits.bit(1);
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(seq_header_id), uvlc(0), zeros(4) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(1) }
     annex_b_obu(0x0C, &bits.into_bytes())
 }
 
@@ -52,9 +52,7 @@ fn mfh_external_hls_cases_1() {
     }
     {
         let data = obus![temporal_delimiter_obu(), multi_frame_header_obu(5)];
-
         assert_err(&validate(&data), "sequence-state/no-active-sequence-header");
-
         let options = ext_hls_seq(5);
         let report = validate_opts(&data, &options);
         assert_no_err(&report, "sequence-state/no-active-sequence-header");
@@ -74,9 +72,7 @@ fn mfh_external_hls_cases_1() {
             annex_b_obu(0x04, &sequence_header_payload_with_id(0, 0, 0)),
             annex_b_obu_with_header(&layer_obu_header(6, 0, 1, 0), &[])
         ];
-
         assert_err(&validate(&data), "sequence-state/mlayer-exceeds-max");
-
         let options = ext_hls_seq(0);
         assert_no_err(
             &validate_opts(&data, &options),
@@ -140,14 +136,9 @@ pub(in crate::validator::tests) fn content_interpretation_extended_sar_obu(
     sar_height: u32,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.zeros(4);
-    bits.bit(1);
-    bits.zeros(3);
-    bits.f(255, 8);
-    bits.uvlc(sar_width);
-    bits.uvlc(sar_height);
-    bits.bit(0);
-    bits.bit(1);
+    crate::validator::tests::fixtures::tbits! { bits; zeros(4), bit(1), zeros(3), f(255, 8) }
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(sar_width), uvlc(sar_height) }
+    crate::validator::tests::fixtures::tbits! { bits; raw("01") }
     annex_b_obu_with_header(&layer_obu_header(24, 0, 0, 0), &bits.into_bytes())
 }
 
@@ -211,23 +202,18 @@ pub(in crate::validator::tests) fn content_interpretation_color_custom_obu(
     full_range: bool,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.f(0, 2);
-    bits.bit(1);
-    bits.zeros(5);
+    crate::validator::tests::fixtures::tbits! { bits; f(0, 2), bit(1), zeros(5) }
     for _ in 0..(color_idc >> 2) {
         bits.bit(1);
     }
-    bits.bit(0);
-    bits.f(color_idc & 0b11, 2);
+    crate::validator::tests::fixtures::tbits! { bits; bit(0), f(color_idc & 0b11, 2) }
     if color_idc == 0 {
         let (cp, tc, mc) = triple.unwrap_or((1, 1, 1));
-        bits.f(u32::from(cp), 8);
-        bits.f(u32::from(tc), 8);
-        bits.f(u32::from(mc), 8);
+        crate::validator::tests::fixtures::tbits! { bits; f(u32::from(cp), 8) }
+        crate::validator::tests::fixtures::tbits! { bits; f(u32::from(tc), 8) }
+        crate::validator::tests::fixtures::tbits! { bits; f(u32::from(mc), 8) }
     }
-    bits.bit(u8::from(full_range));
-    bits.bit(0);
-    bits.bit(1);
+    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(full_range)), raw("01") }
     annex_b_obu_with_header(&layer_obu_header(24, 0, 0, 0), &bits.into_bytes())
 }
 

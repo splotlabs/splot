@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 pub(in crate::validator::tests) fn global_timecode_group_layer_values_obu(
@@ -379,10 +381,8 @@ fn timecode_targeting_batch_2() {
                 &layer_obu_header(8, 0, 0, 0),
                 &metadata_short_payload(LAYER_CURRENT_FIRST, 4, &{
                     let mut bits = Bits::default();
-                    bits.f(0, 5);
-                    bits.bit(1);
-                    bits.zeros(33);
-                    bits.align();
+                    crate::validator::tests::fixtures::tbits! { bits; f(0, 5), bit(1) }
+                    crate::validator::tests::fixtures::tbits! { bits; zeros(33), align() }
                     bits.into_bytes()
                 }),
             ),
@@ -410,12 +410,8 @@ fn timecode_targeting_batch_2() {
         data.extend(annex_b_obu(0x04, &sequence_header_payload(0, 1)));
         data.extend(content_interpretation_obu(0, 0, Some(low_rate)));
         let mut bits = Bits::default();
-        bits.f(0, 5);
-        bits.bit(1);
-        bits.zeros(2);
-        bits.f(5, 9);
-        bits.zeros(22);
-        bits.align();
+        crate::validator::tests::fixtures::tbits! { bits; f(0, 5), bit(1), zeros(2), f(5, 9) }
+        crate::validator::tests::fixtures::tbits! { bits; zeros(22), align() }
         data.extend(annex_b_obu_with_header(
             &layer_obu_header(8, 0, 0, 31),
             &metadata_short_payload(0x00, 4, &bits.into_bytes()),
@@ -424,10 +420,7 @@ fn timecode_targeting_batch_2() {
     }
     {
         let mut bits = Bits::default();
-        bits.f(7, 5);
-        bits.bit(1);
-        bits.zeros(33);
-        bits.align();
+        crate::validator::tests::fixtures::tbits! { bits; f(7, 5), bit(1), zeros(33), align() }
         let payload = metadata_short_payload(0x00, 4, &bits.into_bytes());
         let report = validate(&global_metadata_short_stream(&payload));
         assert!(
@@ -442,10 +435,7 @@ fn timecode_targeting_batch_2() {
     }
     {
         let mut bits = Bits::default();
-        bits.f(6, 5);
-        bits.bit(1);
-        bits.zeros(33);
-        bits.align();
+        crate::validator::tests::fixtures::tbits! { bits; f(6, 5), bit(1), zeros(33), align() }
         let payload = metadata_short_payload(0x00, 4, &bits.into_bytes());
         let report = validate(&global_metadata_short_stream(&payload));
         assert!(

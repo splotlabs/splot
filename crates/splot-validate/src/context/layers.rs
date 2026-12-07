@@ -139,8 +139,7 @@ impl ValidatorContext {
         report: &mut ValidationReport,
     ) {
         let xlayer = obu.header.extended_layer_id;
-        let lcr_availability_decidable =
-            !matches!(options.external_hls, ExternalHlsMode::Provided(_));
+        let lcr_availability_decidable = !options.has_external_hls();
         match record {
             LayerConfigurationRecord::Global(info) => {
                 self.cmvs.note_global_lcr_present();
@@ -206,10 +205,7 @@ impl ValidatorContext {
                             "7.3.8.3",
                             obu.offset,
                             format!(
-                                "local layer configuration record for obu_xlayer_id {} \
-                                     references lcr_global_id {}, but no global layer \
-                                     configuration record with that id is available in-band \
-                                     (external HLS is disabled)",
+                                "local layer configuration record for obu_xlayer_id {} references lcr_global_id {}, but no global layer configuration record with that id is available in-band (external HLS is disabled)",
                                 xlayer.get(),
                                 info.global_id
                             ),
@@ -232,10 +228,7 @@ impl ValidatorContext {
                             "7.3.8.4",
                             obu.offset,
                             format!(
-                                "local layer configuration record for obu_xlayer_id {} \
-                                     references lcr_local_atlas_id {}, but no local atlas segment \
-                                     OBU with that id is available in-band for that extended layer \
-                                     (external HLS is disabled)",
+                                "local layer configuration record for obu_xlayer_id {} references lcr_local_atlas_id {}, but no local atlas segment OBU with that id is available in-band for that extended layer (external HLS is disabled)",
                                 xlayer.get(),
                                 atlas_id
                             ),
@@ -276,7 +269,6 @@ impl ValidatorContext {
             _ => {}
         }
     }
-
     pub(super) fn check_seq_lcr_reference(
         &self,
         obu: &ObuEnvelope<'_>,
@@ -288,13 +280,12 @@ impl ValidatorContext {
             return;
         }
         let xlayer = obu.header.extended_layer_id;
-
         if self.hls.has_local_lcr(xlayer, seq_lcr_id) {
             return;
         }
         if let Some(xlayer_map) = self.hls.global_lcr_xlayer_map(seq_lcr_id) {
             let xlayer_bit = xlayer.get();
-            if !matches!(options.external_hls, ExternalHlsMode::Provided(_))
+            if !options.has_external_hls()
                 && xlayer_bit < 31
                 && xlayer_map & (1u32 << xlayer_bit) == 0
             {
@@ -303,21 +294,16 @@ impl ValidatorContext {
                     "6.4.1",
                     obu.offset,
                     format!(
-                        "sequence header for obu_xlayer_id {} references global layer \
-                             configuration record {seq_lcr_id} via seq_lcr_id, but that xlayer is \
-                             not set in its lcr_xlayer_map (0x{xlayer_map:08x})",
+                        "sequence header for obu_xlayer_id {} references global layer configuration record {seq_lcr_id} via seq_lcr_id, but that xlayer is not set in its lcr_xlayer_map (0x{xlayer_map:08x})",
                         xlayer.get()
                     ),
                 );
             }
             return;
         }
-
-        if !matches!(options.external_hls, ExternalHlsMode::Provided(_)) {
+        if !options.has_external_hls() {
             report.err("hls/unavailable-layer-configuration-record", "7.3.8.3", obu.offset, format!(
-                        "sequence header references seq_lcr_id {seq_lcr_id}, but no local layer \
-                         configuration record in obu_xlayer_id {} and no global layer configuration \
-                         record with that id is available in-band (external HLS is disabled)",
+                        "sequence header references seq_lcr_id {seq_lcr_id}, but no local layer configuration record in obu_xlayer_id {} and no global layer configuration record with that id is available in-band (external HLS is disabled)",
                         xlayer.get()
                     ));
         }
@@ -336,14 +322,12 @@ impl ValidatorContext {
         let cmvs_start = self.cmvs.current_cmvs_start_tu_index()?;
         self.activated_global_lcr_in_window(cmvs_start)
     }
-
     pub(super) fn activated_global_lcr_in_window(
         &self,
         cmvs_start: u64,
     ) -> Option<(u8, &GlobalLcrRecord)> {
         self.activated_global_lcr_where(|_xlayer, record| record.observed_tu_index >= cmvs_start)
     }
-
     pub(super) fn activated_global_lcr_in_tu(
         &self,
         boundary_tu_index: u64,
@@ -353,7 +337,6 @@ impl ValidatorContext {
                 .is_some_and(|tu| tu == boundary_tu_index)
         })
     }
-
     pub(super) fn activated_global_lcr_where(
         &self,
         accept: impl Fn(ExtendedLayerId, &GlobalLcrRecord) -> bool,
@@ -377,7 +360,6 @@ impl ValidatorContext {
         }
         None
     }
-
     pub(super) fn activate_global_lcr_reference(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -394,7 +376,6 @@ impl ValidatorContext {
                     .map(|record| record.offset),
             });
     }
-
     pub(super) fn resolve_global_lcr_group_agreement(
         &mut self,
         completed_tu: u64,
@@ -405,10 +386,9 @@ impl ValidatorContext {
         let Some(facts) = self.cmvs.last_completed else {
             return;
         };
-        if matches!(options.external_hls, ExternalHlsMode::Provided(_)) {
+        if options.has_external_hls() {
             return;
         }
-
         let activates_global = key_layers != 0
             && self
                 .active_global_lcr_references
@@ -436,7 +416,6 @@ impl ValidatorContext {
         let Some(start) = self.global_lcr_group_start else {
             return;
         };
-
         if key_layers == 0 && !facts.msdo_present {
             return;
         }
@@ -478,7 +457,6 @@ impl ValidatorContext {
         }
         self.global_lcr_group_mismatches = mismatches;
     }
-
     pub(super) fn check_lcr_msdo_agreement(
         &mut self,
         global_id: u8,
@@ -498,20 +476,14 @@ impl ValidatorContext {
                     "lcr/msdo-stream-count-mismatch",
                     0,
                     format!(
-                        "§ 6.8.2: the OBU_MSDO declares num_streams_minus_2 + 2 = {msdo_count} \
-                         but the activated global layer configuration record {global_id} has \
-                         LcrMaxNumXLayerCount = {lcr_count} (the set-bit count of \
-                         lcr_xlayer_map); they must be equal"
+                        "§ 6.8.2: the OBU_MSDO declares num_streams_minus_2 + 2 = {msdo_count} but the activated global layer configuration record {global_id} has LcrMaxNumXLayerCount = {lcr_count} (the set-bit count of lcr_xlayer_map); they must be equal"
                     ),
                 ),
                 MsdoLcrViolation::SubXLayerNotInLcr { sub_xlayer_id } => (
                     "lcr/msdo-sub-xlayer-not-in-lcr",
                     u32::from(sub_xlayer_id),
                     format!(
-                        "§ 6.8.2: the OBU_MSDO names sub_xlayer_id {sub_xlayer_id} but it is not \
-                         a set bit of the activated global layer configuration record \
-                         {global_id}'s lcr_xlayer_map (LcrXLayerID[]); every sub_xlayer_id must \
-                         be in LcrXLayerID[]"
+                        "§ 6.8.2: the OBU_MSDO names sub_xlayer_id {sub_xlayer_id} but it is not a set bit of the activated global layer configuration record {global_id}'s lcr_xlayer_map (LcrXLayerID[]); every sub_xlayer_id must be in LcrXLayerID[]"
                     ),
                 ),
                 MsdoLcrViolation::DohFlagMismatch {
@@ -521,9 +493,7 @@ impl ValidatorContext {
                     "lcr/msdo-doh-flag-mismatch",
                     0,
                     format!(
-                        "§ 6.8.2: multistream_doh_constraint_flag ({}) differs from the activated \
-                         global layer configuration record {global_id}'s lcr_doh_constraint_flag \
-                         ({}); they must be equal",
+                        "§ 6.8.2: multistream_doh_constraint_flag ({}) differs from the activated global layer configuration record {global_id}'s lcr_doh_constraint_flag ({}); they must be equal",
                         u8::from(msdo_doh),
                         u8::from(lcr_doh),
                     ),
@@ -535,18 +505,14 @@ impl ValidatorContext {
                     "lcr/msdo-aggregate-mismatch",
                     100,
                     format!(
-                        "§ 6.8.2: multistream_profile_idc ({profile_idc}) is not consistent with \
-                         the activated global layer configuration record {global_id}'s \
-                         lcr_config_idc ({config_idc}) per Annex A.3 Table A.6"
+                        "§ 6.8.2: multistream_profile_idc ({profile_idc}) is not consistent with the activated global layer configuration record {global_id}'s lcr_config_idc ({config_idc}) per Annex A.3 Table A.6"
                     ),
                 ),
                 MsdoLcrViolation::AggregateInteropMismatch { iop, max_interop } => (
                     "lcr/msdo-aggregate-mismatch",
                     101,
                     format!(
-                        "§ 6.8.2: the interoperability point ({iop}) of multistream_profile_idc \
-                         ({}) per Annex A.2 Table A.1 differs from the activated global layer \
-                         configuration record {global_id}'s lcr_max_interop ({max_interop})",
+                        "§ 6.8.2: the interoperability point ({iop}) of multistream_profile_idc ({}) per Annex A.2 Table A.1 differs from the activated global layer configuration record {global_id}'s lcr_max_interop ({max_interop})",
                         msdo.multistream_profile_idc.get(),
                     ),
                 ),
@@ -557,9 +523,7 @@ impl ValidatorContext {
                     "lcr/msdo-aggregate-mismatch",
                     102,
                     format!(
-                        "§ 6.8.2: multistream_level_idx ({msdo_level}) differs from the activated \
-                         global layer configuration record {global_id}'s lcr_aggregate_level_idx \
-                         ({lcr_level})"
+                        "§ 6.8.2: multistream_level_idx ({msdo_level}) differs from the activated global layer configuration record {global_id}'s lcr_aggregate_level_idx ({lcr_level})"
                     ),
                 ),
                 MsdoLcrViolation::AggregateTierMismatch {
@@ -569,8 +533,7 @@ impl ValidatorContext {
                     "lcr/msdo-aggregate-mismatch",
                     103,
                     format!(
-                        "§ 6.8.2: multistream_tier ({msdo_tier}) differs from the activated \
-                         global layer configuration record {global_id}'s lcr_max_tier_flag ({})",
+                        "§ 6.8.2: multistream_tier ({msdo_tier}) differs from the activated global layer configuration record {global_id}'s lcr_max_tier_flag ({})",
                         u8::from(lcr_tier),
                     ),
                 ),
@@ -595,11 +558,7 @@ impl ValidatorContext {
                         "lcr/msdo-substream-ptl-mismatch",
                         u32::from(sub_xlayer_id),
                         format!(
-                            "§ 6.8.2: for sub_xlayer_id {sub_xlayer_id}, the OBU_MSDO's \
-                             (sub_stream_max_profile, sub_stream_max_level, sub_stream_max_tier) \
-                             = ({}, {}, {}) must equal the activated global layer configuration \
-                             record {global_id}'s (lcr_seq_profile_idc, lcr_max_level_idx, \
-                             lcr_tier_flag) = ({}, {}, {})",
+                            "§ 6.8.2: for sub_xlayer_id {sub_xlayer_id}, the OBU_MSDO's (sub_stream_max_profile, sub_stream_max_level, sub_stream_max_tier) = ({}, {}, {}) must equal the activated global layer configuration record {global_id}'s (lcr_seq_profile_idc, lcr_max_level_idx, lcr_tier_flag) = ({}, {}, {})",
                             sub.sub_stream_max_profile,
                             sub.sub_stream_max_level,
                             sub.sub_stream_max_tier,
@@ -622,7 +581,6 @@ impl ValidatorContext {
             );
         }
     }
-
     pub(super) fn check_lcr_doh_constraint_required(
         &mut self,
         global_id: u8,
@@ -653,11 +611,7 @@ impl ValidatorContext {
                 anchor,
                 u32::from(xlayer.get()),
                 format!(
-                    "§ 6.8.2: the sequence header activated for extended layer {} has \
-                     monotonic_output_order_flag == 0 inside a coded multistream video sequence, \
-                     but the activated global layer configuration record {global_id}'s \
-                     lcr_doh_constraint_flag == 0; § 6.8.2 requires lcr_doh_constraint_flag == 1 \
-                     when any activated sequence header has monotonic_output_order_flag == 0",
+                    "§ 6.8.2: the sequence header activated for extended layer {} has monotonic_output_order_flag == 0 inside a coded multistream video sequence, but the activated global layer configuration record {global_id}'s lcr_doh_constraint_flag == 0; § 6.8.2 requires lcr_doh_constraint_flag == 1 when any activated sequence header has monotonic_output_order_flag == 0",
                     xlayer.get(),
                 ),
                 report,
@@ -688,7 +642,6 @@ impl ValidatorContext {
         }
         report.err(rule_id, "6.8.2", anchor, message);
     }
-
     pub(super) fn snapshot_lcr_association(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -750,348 +703,234 @@ impl ValidatorContext {
 }
 
 impl ValidatorContext {
-    pub(super) fn check_lcr_dependency_agreement(
+    pub(super) fn check_activated_lcr_against_sequence(
         &mut self,
         xlayer: ExtendedLayerId,
         options: &ValidationOptions,
         report: &mut ValidationReport,
     ) {
-        if matches!(options.external_hls, ExternalHlsMode::Provided(_)) {
+        if options.has_external_hls() {
             return;
         }
         let Some((seq_header_id, general)) = self.frame_confirmed_activation_for(xlayer) else {
             return;
         };
-        let Some(association) = self.lcr_associations.get(&(xlayer, seq_header_id)) else {
+        let Some(association) = self.lcr_associations.get(&(xlayer, seq_header_id)).cloned() else {
             return;
         };
-        let (lcr_is_global, seq_lcr_id) = (association.lcr_is_global, association.lcr_id);
-        let Some(maps) = association.details.maps.as_ref() else {
-            return;
-        };
+        let (lcr_is_global, lcr_id) = (association.lcr_is_global, association.lcr_id);
         let scope = if lcr_is_global { "global" } else { "local" };
-        let seq_tag = pack_seq_tag(xlayer, seq_header_id);
-        let base_key = pack_lcr_key(xlayer, seq_header_id, lcr_is_global, seq_lcr_id, 0);
-
-        if let Some((curr, reference)) =
-            mlayer_closure_violation(maps.mlayer_map, general.mlayer_dependency_map)
-            && self
-                .emitted_once
-                .insert(("dep_lcr_m", base_key, maps.offset.get(), 0, seq_tag))
-        {
-            report.err(
-                "lcr/mlayer-dependency-missing",
-                "6.8.9",
-                maps.offset,
-                format!(
-                    "activated {scope} layer configuration record {seq_lcr_id} includes \
-                     embedded layer {curr} but not embedded layer {reference} for \
-                     extended layer {}, which the activated sequence header {}'s \
-                     MLayerDependencyMap[{curr}][{reference}] requires",
-                    xlayer.get(),
-                    seq_header_id.get(),
-                ),
-            );
-        }
-
-        for &(mlayer, tlayer_mask) in &maps.tlayer_maps {
-            if let Some((curr, reference)) =
-                tlayer_closure_violation(mlayer, tlayer_mask, &general.tlayer_dependency_map)
-                && self.emitted_once.insert((
-                    "dep_lcr_t",
-                    base_key,
-                    maps.offset.get(),
-                    u64::from(mlayer),
-                    seq_tag,
-                ))
-            {
-                report.err(
-                    "lcr/tlayer-dependency-missing",
-                    "6.8.9",
-                    maps.offset,
-                    format!(
-                        "activated {scope} layer configuration record {seq_lcr_id} includes \
-                         temporal layer {curr} of embedded layer {mlayer} but not temporal \
-                         layer {reference} for extended layer {}, which the activated \
-                         sequence header {}'s \
-                         TLayerDependencyMap[{mlayer}][{curr}][{reference}] requires",
-                        xlayer.get(),
-                        seq_header_id.get(),
-                    ),
-                );
-            }
-        }
-    }
-
-    pub(super) fn check_lcr_ptl_ceilings(
-        &mut self,
-        xlayer: ExtendedLayerId,
-        options: &ValidationOptions,
-        report: &mut ValidationReport,
-    ) {
-        if matches!(options.external_hls, ExternalHlsMode::Provided(_)) {
-            return;
-        }
-        let Some((seq_header_id, general)) = self.frame_confirmed_activation_for(xlayer) else {
-            return;
-        };
-        let Some(association) = self.lcr_associations.get(&(xlayer, seq_header_id)) else {
-            return;
-        };
-        let Some(ptl) = association.details.ptl else {
-            return;
-        };
-        let (lcr_is_global, lcr_id, lcr_offset) =
-            (association.lcr_is_global, association.lcr_id, ptl.offset);
-        let scope = if lcr_is_global { "global" } else { "local" };
-
-        let checks = [
-            (
-                0u8,
-                "lcr/ptl-profile-exceeds-max",
-                u32::from(general.seq_profile_idc.get()),
-                u32::from(ptl.seq_profile_idc),
-                "seq_profile_idc",
-                "lcr_seq_profile_idc",
-            ),
-            (
-                1,
-                "lcr/ptl-level-exceeds-max",
-                u32::from(general.seq_level_idx.get()),
-                u32::from(ptl.max_level_idx),
-                "seq_level_idx",
-                "lcr_max_level_idx",
-            ),
-            (
-                2,
-                "lcr/ptl-tier-exceeds-max",
-                u32::from(u8::from(matches!(general.seq_tier, Tier::High))),
-                u32::from(ptl.tier_flag),
-                "seq_tier",
-                "lcr_tier_flag",
-            ),
-            (
-                3,
-                "lcr/ptl-mlayer-count-exceeds-max",
-                u32::from(general.seq_max_mlayer_count.get()),
-                u32::from(ptl.max_mlayer_count),
-                "seq_max_mlayer_cnt_minus_1 + 1",
-                "lcr_max_mlayer_count",
-            ),
-        ];
-
-        for (field, rule_id, header_value, lcr_max, header_name, lcr_name) in checks {
-            if header_value > lcr_max
-                && self.emitted_once.insert((
-                    rule_id,
-                    pack_lcr_key(xlayer, seq_header_id, lcr_is_global, lcr_id, field),
-                    lcr_offset.get(),
-                    u64::from(lcr_max),
-                    u64::from(header_value),
-                ))
-            {
-                report.err(
-                    rule_id,
-                    "6.8.5",
-                    lcr_offset,
-                    format!(
-                        "sequence header {} activated for extended layer {} has {header_name} \
-                         {header_value}, exceeding the activated {scope} layer configuration \
-                         record {lcr_id}'s {lcr_name}[{}] = {lcr_max} (§ 6.8.5)",
-                        seq_header_id.get(),
-                        xlayer.get(),
-                        xlayer.get(),
-                    ),
-                );
-            }
-        }
-    }
-
-    pub(super) fn check_lcr_rep_info_agreement(
-        &mut self,
-        xlayer: ExtendedLayerId,
-        options: &ValidationOptions,
-        report: &mut ValidationReport,
-    ) {
-        if matches!(options.external_hls, ExternalHlsMode::Provided(_)) {
-            return;
-        }
-        let Some((seq_header_id, general)) = self.frame_confirmed_activation_for(xlayer) else {
-            return;
-        };
-        let Some(association) = self.lcr_associations.get(&(xlayer, seq_header_id)) else {
-            return;
-        };
-        let Some(rep) = association.details.rep_info else {
-            return;
-        };
-        let (lcr_is_global, lcr_id, lcr_offset) =
-            (association.lcr_is_global, association.lcr_id, rep.offset);
-        let scope = if lcr_is_global { "global" } else { "local" };
-
-        let mut emit = |field: u8, lcr_val: u32, hdr_val: u32, fragment: String| {
-            if lcr_val != hdr_val
-                && self.emitted_once.insert((
-                    "lcr/rep-info-mismatch",
-                    pack_lcr_key(xlayer, seq_header_id, lcr_is_global, lcr_id, field),
-                    lcr_offset.get(),
-                    u64::from(lcr_val),
-                    u64::from(hdr_val),
-                ))
-            {
-                report.err(
-                    "lcr/rep-info-mismatch",
-                    "6.8.8",
-                    lcr_offset,
-                    format!(
-                        "activated {scope} layer configuration record {lcr_id}'s rep info for \
-                         extended layer {} disagrees with sequence header {} activated for that \
-                         layer: {fragment} (§ 6.8.8)",
-                        xlayer.get(),
-                        seq_header_id.get(),
-                    ),
-                );
-            }
-        };
-
+        let (x, sid) = (xlayer.get(), seq_header_id.get());
         let (hw, hh) = (
             general.max_frame_width.get(),
             general.max_frame_height.get(),
         );
-        emit(
-            0,
-            rep.max_pic_width,
-            hw,
-            format!(
-                "lcr_max_pic_width {} != max_frame_width_minus_1 + 1 = {hw}",
-                rep.max_pic_width
-            ),
-        );
-        emit(
-            1,
-            rep.max_pic_height,
-            hh,
-            format!(
-                "lcr_max_pic_height {} != max_frame_height_minus_1 + 1 = {hh}",
-                rep.max_pic_height
-            ),
-        );
-        if let Some(fmt) = rep.format {
-            let (bd, cf) = (
-                u32::from(general.bit_depth_idc.get()),
-                u32::from(general.chroma_format_idc.get()),
-            );
-            emit(
-                2,
-                fmt.bit_depth_idc,
-                bd,
-                format!(
-                    "lcr_bit_depth_idc {} != bit_depth_idc {bd}",
-                    fmt.bit_depth_idc
-                ),
-            );
-            emit(
-                3,
-                fmt.chroma_format_idc,
-                cf,
-                format!(
-                    "lcr_chroma_format_idc {} != chroma_format_idc {cf}",
-                    fmt.chroma_format_idc
-                ),
-            );
-        }
-        let (lcr_cp, hdr_cp) = (
-            u32::from(rep.cropping.is_some()),
-            u32::from(general.seq_cropping_window_present_flag),
-        );
-        emit(
-            4,
-            lcr_cp,
-            hdr_cp,
-            format!(
-                "lcr_cropping_window_present_flag {lcr_cp} != seq_cropping_window_present_flag {hdr_cp}"
-            ),
-        );
-        if let Some(lcr) = rep.cropping {
-            let crop = general.cropping_window;
-            for (field, lv, hv, name) in [
-                (5, lcr.left, crop.left, "left"),
-                (6, lcr.right, crop.right, "right"),
-                (7, lcr.top, crop.top, "top"),
-                (8, lcr.bottom, crop.bottom, "bottom"),
-            ] {
-                emit(
-                    field,
-                    lv,
-                    hv,
-                    format!(
-                        "lcr_cropping_win_{name}_offset {lv} != seq_cropping_win_{name}_offset {hv}"
-                    ),
+        if let Some(maps) = association.details.maps.as_ref() {
+            let seq_tag = pack_seq_tag(xlayer, seq_header_id);
+            let base_key = pack_lcr_key(xlayer, seq_header_id, lcr_is_global, lcr_id, 0);
+            if let Some((c, r)) =
+                mlayer_closure_violation(maps.mlayer_map, general.mlayer_dependency_map)
+                && self
+                    .emitted_once
+                    .insert(("dep_lcr_m", base_key, maps.offset.get(), 0, seq_tag))
+            {
+                report.err(
+                    "lcr/mlayer-dependency-missing",
+                    "6.8.9",
+                    maps.offset,
+                    format!("activated {scope} layer configuration record {lcr_id} includes embedded layer {c} but not embedded layer {r} for extended layer {x}, which the activated sequence header {sid}'s MLayerDependencyMap[{c}][{r}] requires"),
                 );
             }
-        }
-    }
-
-    pub(super) fn check_lcr_expected_dims_bounds(
-        &mut self,
-        xlayer: ExtendedLayerId,
-        options: &ValidationOptions,
-        report: &mut ValidationReport,
-    ) {
-        if matches!(options.external_hls, ExternalHlsMode::Provided(_)) {
-            return;
-        }
-        let Some((seq_header_id, general)) = self.frame_confirmed_activation_for(xlayer) else {
-            return;
-        };
-        let Some(association) = self.lcr_associations.get(&(xlayer, seq_header_id)) else {
-            return;
-        };
-        let Some(maps) = association.details.maps.as_ref() else {
-            return;
-        };
-        let (lcr_is_global, lcr_id, lcr_offset) =
-            (association.lcr_is_global, association.lcr_id, maps.offset);
-        let scope = if lcr_is_global { "global" } else { "local" };
-        let (hdr_w, hdr_h) = (
-            general.max_frame_width.get(),
-            general.max_frame_height.get(),
-        );
-        let expected = maps.max_expected.clone();
-
-        for (mlayer_index, width, height) in expected {
-            for (is_width, val, max, dim) in [
-                (true, width, hdr_w, "width"),
-                (false, height, hdr_h, "height"),
-            ] {
-                if let Some(v) = val
-                    && v > max
+            for &(m, tmask) in &maps.tlayer_maps {
+                if let Some((c, r)) =
+                    tlayer_closure_violation(m, tmask, &general.tlayer_dependency_map)
                     && self.emitted_once.insert((
-                        "lcr/max-expected-dims-exceed-sequence-max",
-                        pack_lcr_key(
-                            xlayer,
-                            seq_header_id,
-                            lcr_is_global,
-                            lcr_id,
-                            mlayer_index * 2 + u8::from(is_width),
-                        ),
-                        lcr_offset.get(),
-                        u64::from(v),
-                        u64::from(max),
+                        "dep_lcr_t",
+                        base_key,
+                        maps.offset.get(),
+                        u64::from(m),
+                        seq_tag,
                     ))
                 {
                     report.err(
-                        "lcr/max-expected-dims-exceed-sequence-max",
+                        "lcr/tlayer-dependency-missing",
                         "6.8.9",
-                        lcr_offset,
+                        maps.offset,
+                        format!("activated {scope} layer configuration record {lcr_id} includes temporal layer {c} of embedded layer {m} but not temporal layer {r} for extended layer {x}, which the activated sequence header {sid}'s TLayerDependencyMap[{m}][{c}][{r}] requires"),
+                    );
+                }
+            }
+            for &(m_idx, width, height) in &maps.max_expected {
+                for (is_w, val, max, dim) in
+                    [(true, width, hw, "width"), (false, height, hh, "height")]
+                {
+                    if let Some(v) = val
+                        && v > max
+                        && self.emitted_once.insert((
+                            "lcr/max-expected-dims-exceed-sequence-max",
+                            pack_lcr_key(
+                                xlayer,
+                                seq_header_id,
+                                lcr_is_global,
+                                lcr_id,
+                                m_idx * 2 + u8::from(is_w),
+                            ),
+                            maps.offset.get(),
+                            u64::from(v),
+                            u64::from(max),
+                        ))
+                    {
+                        report.err(
+                            "lcr/max-expected-dims-exceed-sequence-max",
+                            "6.8.9",
+                            maps.offset,
+                            format!("activated {scope} layer configuration record {lcr_id}'s expected dimension for extended layer {x} exceeds the maximum from sequence header {sid} activated for that layer: lcr_max_expected_{dim}[{m_idx}] {v} > max_frame_{dim}_minus_1 + 1 = {max} (§ 6.8.9)"),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(ptl) = association.details.ptl {
+            let checks = [
+                (
+                    0u8,
+                    "lcr/ptl-profile-exceeds-max",
+                    u32::from(general.seq_profile_idc.get()),
+                    u32::from(ptl.seq_profile_idc),
+                    "seq_profile_idc",
+                    "lcr_seq_profile_idc",
+                ),
+                (
+                    1,
+                    "lcr/ptl-level-exceeds-max",
+                    u32::from(general.seq_level_idx.get()),
+                    u32::from(ptl.max_level_idx),
+                    "seq_level_idx",
+                    "lcr_max_level_idx",
+                ),
+                (
+                    2,
+                    "lcr/ptl-tier-exceeds-max",
+                    u32::from(matches!(general.seq_tier, Tier::High)),
+                    u32::from(ptl.tier_flag),
+                    "seq_tier",
+                    "lcr_tier_flag",
+                ),
+                (
+                    3,
+                    "lcr/ptl-mlayer-count-exceeds-max",
+                    u32::from(general.seq_max_mlayer_count.get()),
+                    u32::from(ptl.max_mlayer_count),
+                    "seq_max_mlayer_cnt_minus_1 + 1",
+                    "lcr_max_mlayer_count",
+                ),
+            ];
+            for (field, rule_id, hv, lmax, hname, lname) in checks {
+                if hv > lmax
+                    && self.emitted_once.insert((
+                        rule_id,
+                        pack_lcr_key(xlayer, seq_header_id, lcr_is_global, lcr_id, field),
+                        ptl.offset.get(),
+                        u64::from(lmax),
+                        u64::from(hv),
+                    ))
+                {
+                    report.err(
+                        rule_id,
+                        "6.8.5",
+                        ptl.offset,
+                        format!("sequence header {sid} activated for extended layer {x} has {hname} {hv}, exceeding the activated {scope} layer configuration record {lcr_id}'s {lname}[{x}] = {lmax} (§ 6.8.5)"),
+                    );
+                }
+            }
+        }
+        if let Some(rep) = association.details.rep_info {
+            let mut emit = |field: u8, lv: u32, hv: u32, fragment: String| {
+                if lv != hv
+                    && self.emitted_once.insert((
+                        "lcr/rep-info-mismatch",
+                        pack_lcr_key(xlayer, seq_header_id, lcr_is_global, lcr_id, field),
+                        rep.offset.get(),
+                        u64::from(lv),
+                        u64::from(hv),
+                    ))
+                {
+                    report.err(
+                        "lcr/rep-info-mismatch",
+                        "6.8.8",
+                        rep.offset,
+                        format!("activated {scope} layer configuration record {lcr_id}'s rep info for extended layer {x} disagrees with sequence header {sid} activated for that layer: {fragment} (§ 6.8.8)"),
+                    );
+                }
+            };
+            emit(
+                0,
+                rep.max_pic_width,
+                hw,
+                format!(
+                    "lcr_max_pic_width {} != max_frame_width_minus_1 + 1 = {hw}",
+                    rep.max_pic_width
+                ),
+            );
+            emit(
+                1,
+                rep.max_pic_height,
+                hh,
+                format!(
+                    "lcr_max_pic_height {} != max_frame_height_minus_1 + 1 = {hh}",
+                    rep.max_pic_height
+                ),
+            );
+            if let Some(fmt) = rep.format {
+                let (bd, cf) = (
+                    u32::from(general.bit_depth_idc.get()),
+                    u32::from(general.chroma_format_idc.get()),
+                );
+                emit(
+                    2,
+                    fmt.bit_depth_idc,
+                    bd,
+                    format!(
+                        "lcr_bit_depth_idc {} != bit_depth_idc {bd}",
+                        fmt.bit_depth_idc
+                    ),
+                );
+                emit(
+                    3,
+                    fmt.chroma_format_idc,
+                    cf,
+                    format!(
+                        "lcr_chroma_format_idc {} != chroma_format_idc {cf}",
+                        fmt.chroma_format_idc
+                    ),
+                );
+            }
+            let (lcp, hcp) = (
+                u32::from(rep.cropping.is_some()),
+                u32::from(general.seq_cropping_window_present_flag),
+            );
+            emit(
+                4,
+                lcp,
+                hcp,
+                format!(
+                    "lcr_cropping_window_present_flag {lcp} != seq_cropping_window_present_flag {hcp}"
+                ),
+            );
+            if let Some(lcr) = rep.cropping {
+                let crop = general.cropping_window;
+                for (field, lv, hv, name) in [
+                    (5, lcr.left, crop.left, "left"),
+                    (6, lcr.right, crop.right, "right"),
+                    (7, lcr.top, crop.top, "top"),
+                    (8, lcr.bottom, crop.bottom, "bottom"),
+                ] {
+                    emit(
+                        field,
+                        lv,
+                        hv,
                         format!(
-                            "activated {scope} layer configuration record {lcr_id}'s expected \
-                             dimension for extended layer {} exceeds the maximum from sequence \
-                             header {} activated for that layer: \
-                             lcr_max_expected_{dim}[{mlayer_index}] {v} > \
-                             max_frame_{dim}_minus_1 + 1 = {max} (§ 6.8.9)",
-                            xlayer.get(),
-                            seq_header_id.get(),
+                            "lcr_cropping_win_{name}_offset {lv} != seq_cropping_win_{name}_offset {hv}"
                         ),
                     );
                 }
@@ -1123,11 +962,8 @@ impl ValidatorContext {
         report: &mut ValidationReport,
     ) {
         self.check_operating_point_set_semantics(obu, ops, report);
-
         check_ops_level_tier_value_space(obu, ops, report);
-
         self.check_ops_buffer_delay_sums(obu, ops, options, report);
-
         let explicit_entries = ops_explicit_entries(ops);
         self.check_ops_entries_against_active(
             obu.offset,
@@ -1136,7 +972,6 @@ impl ValidatorContext {
             options,
             report,
         );
-
         let defines = ops.ops_cnt > 0;
         self.ops.apply(
             ops.xlayer_id,
@@ -1175,16 +1010,14 @@ impl ValidatorContext {
                         "ops/local-reserved-bits-nonzero",
                         "6.10.2",
                         format!(
-                            "local operating point set for obu_xlayer_id {xlayer_id} has \
-                             ops_reserved_2bits {bits}, which must be 0"
+                            "local operating point set for obu_xlayer_id {xlayer_id} has ops_reserved_2bits {bits}, which must be 0"
                         ),
                     ),
                     OpsViolation::ReservedMlayerInfoIdc { ops_id } => (
                         "ops/mlayer-info-idc-reserved",
                         "6.10.2",
                         format!(
-                            "global operating point set {ops_id} has ops_mlayer_info_idc == 3, \
-                             which is reserved"
+                            "global operating point set {ops_id} has ops_mlayer_info_idc == 3, which is reserved"
                         ),
                     ),
                     OpsViolation::PayloadSizeMismatch {
@@ -1196,8 +1029,7 @@ impl ValidatorContext {
                         "ops/payload-size-mismatch",
                         "6.10.2",
                         format!(
-                            "ops_data_size declares {declared} byte(s) for OPS {ops_id} payload \
-                             index {payload_index}, but {computed} byte(s) were parsed"
+                            "ops_data_size declares {declared} byte(s) for OPS {ops_id} payload index {payload_index}, but {computed} byte(s) were parsed"
                         ),
                     ),
                     OpsViolation::PtlReservedBits {
@@ -1209,8 +1041,7 @@ impl ValidatorContext {
                         "ops/ptl-reserved-bits-nonzero",
                         "6.10.4",
                         format!(
-                            "ops_ptl_reserved_2bits is {bits} for OPS {ops_id} payload index \
-                             {payload_index} extended layer {xlayer_id}, which must be 0"
+                            "ops_ptl_reserved_2bits is {bits} for OPS {ops_id} payload index {payload_index} extended layer {xlayer_id}, which must be 0"
                         ),
                     ),
                     OpsViolation::InheritedOpIndexOutOfRange {
@@ -1223,10 +1054,7 @@ impl ValidatorContext {
                         "ops/inherited-op-index-out-of-range",
                         "6.10.2",
                         format!(
-                            "OPS {ops_id} payload extended layer {xlayer_id} inherits from \
-                             ops_embedded_ops_id {ref_ops_id} ops_embedded_op_index \
-                             {ref_op_index}, which is out of range for the referenced operating \
-                             point set"
+                            "OPS {ops_id} payload extended layer {xlayer_id} inherits from ops_embedded_ops_id {ref_ops_id} ops_embedded_op_index {ref_op_index}, which is out of range for the referenced operating point set"
                         ),
                     ),
                 };
@@ -1234,7 +1062,6 @@ impl ValidatorContext {
             },
         );
     }
-
     pub(super) fn check_ops_entries_against_active(
         &mut self,
         ops_offset: ByteOffset,
@@ -1251,7 +1078,6 @@ impl ValidatorContext {
             else {
                 continue;
             };
-
             let seq_tag = pack_seq_tag(entry.xlayer_id, seq_header_id);
             let ops_key = u64::from(entry.payload_index);
             if let Some((curr, reference)) =
@@ -1265,17 +1091,13 @@ impl ValidatorContext {
                     "6.10.7",
                     ops_offset,
                     format!(
-                        "OPS {ops_id} operating point {} for extended layer {} includes \
-                         embedded layer {curr} but not embedded layer {reference}, which \
-                         the activated sequence header {}'s \
-                         MLayerDependencyMap[{curr}][{reference}] requires",
+                        "OPS {ops_id} operating point {} for extended layer {} includes embedded layer {curr} but not embedded layer {reference}, which the activated sequence header {}'s MLayerDependencyMap[{curr}][{reference}] requires",
                         entry.payload_index,
                         entry.xlayer_id.get(),
                         seq_header_id.get(),
                     ),
                 );
             }
-
             for &(mlayer, tlayer_mask) in &entry.info.tlayer_maps {
                 if let Some((curr, reference)) =
                     tlayer_closure_violation(mlayer, tlayer_mask, &general.tlayer_dependency_map)
@@ -1292,10 +1114,7 @@ impl ValidatorContext {
                         "6.10.7",
                         ops_offset,
                         format!(
-                            "OPS {ops_id} operating point {} for extended layer {} includes \
-                             temporal layer {curr} of embedded layer {mlayer} but not \
-                             temporal layer {reference}, which the activated sequence header \
-                             {}'s TLayerDependencyMap[{mlayer}][{curr}][{reference}] requires",
+                            "OPS {ops_id} operating point {} for extended layer {} includes temporal layer {curr} of embedded layer {mlayer} but not temporal layer {reference}, which the activated sequence header {}'s TLayerDependencyMap[{mlayer}][{curr}][{reference}] requires",
                             entry.payload_index,
                             entry.xlayer_id.get(),
                             seq_header_id.get(),
@@ -1339,24 +1158,20 @@ fn ops_buffer_delay_diag(
         (
             crate::diagnostic::Severity::Error,
             "decoder-model/buffer-delay-sum-changed",
-            "within one coded video sequence with no intervening OPS reset; § 6.10.5 requires the \
-             sum be kept constant",
+            "within one coded video sequence with no intervening OPS reset; § 6.10.5 requires the sum be kept constant",
         )
     } else {
         (
             crate::diagnostic::Severity::Warning,
             "decoder-model/buffer-delay-sum-changed-across-cvs",
-            "across a coded-video-sequence or OPS-reset boundary; the § 6.4.13 / § 6.10.5 \
-             \"video sequence\" scope is unspecified, so this finding is advisory under the broad \
-             reading",
+            "across a coded-video-sequence or OPS-reset boundary; the § 6.4.13 / § 6.10.5 \"video sequence\" scope is unspecified, so this finding is advisory under the broad reading",
         )
     };
     Diagnostic::new(
         severity,
         rule_id,
         format!(
-            "operating point set {} operating point {} for obu_xlayer_id {} changes its \
-             ops_decoder_buffer_delay + ops_encoder_buffer_delay sum from {} to {} {detail}",
+            "operating point set {} operating point {} for obu_xlayer_id {} changes its ops_decoder_buffer_delay + ops_encoder_buffer_delay sum from {} to {} {detail}",
             key.ops_id,
             key.op_index,
             key.xlayer.get(),
@@ -1383,10 +1198,9 @@ impl ValidatorContext {
         options: &ValidationOptions,
         report: &mut ValidationReport,
     ) {
-        if matches!(options.external_hls, ExternalHlsMode::Provided(_)) {
+        if options.has_external_hls() {
             return;
         }
-
         let effective_reset_gen =
             self.ops.effective_reset_generation(ops.xlayer_id) + u64::from(ops.reset_flag);
         let scope = BufferDelayScope {
@@ -1398,7 +1212,6 @@ impl ValidatorContext {
         };
         let cvs_started = self.cvs.cvs_started(ops.xlayer_id);
         let tu_index = self.cvs.tu_index;
-
         if ops.ops_cnt > 0 && !self.ops_buffer_delay_sums.is_empty() {
             let mut explicit_mask = 0u32;
             for payload in &ops.payloads {
@@ -1412,7 +1225,6 @@ impl ValidatorContext {
                     || (key.op_index < 32 && (explicit_mask & (1u32 << key.op_index)) != 0)
             });
         }
-
         for payload in &ops.payloads {
             let Some(info) = &payload.decoder_model_info else {
                 continue;
@@ -1424,7 +1236,6 @@ impl ValidatorContext {
                 op_index: payload.index,
             };
             let previous = self.ops_buffer_delay_sums.get(&key).copied();
-
             if let Some(previous) = previous
                 && previous.sum != sum
             {
@@ -1454,7 +1265,6 @@ impl ValidatorContext {
                     ));
                 }
             }
-
             self.ops_buffer_delay_sums.insert(
                 key,
                 BufferDelayBaseline {
@@ -1465,7 +1275,6 @@ impl ValidatorContext {
             );
         }
     }
-
     pub(super) fn check_seq_buffer_delay_sum(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -1473,7 +1282,7 @@ impl ValidatorContext {
         options: &ValidationOptions,
         report: &mut ValidationReport,
     ) {
-        if matches!(options.external_hls, ExternalHlsMode::Provided(_)) {
+        if options.has_external_hls() {
             return;
         }
         let Some((seq_header_id, general)) = self.agreement_activation_for(xlayer) else {
@@ -1486,7 +1295,6 @@ impl ValidatorContext {
         };
         let sum = u64::from(info.decoder_buffer_delay) + u64::from(info.encoder_buffer_delay);
         let cvs_epoch = self.cvs.cvs_generation_epoch(xlayer);
-
         if let Some(previous) = self.seq_buffer_delay_sums[x_idx]
             && previous.cvs_epoch != cvs_epoch
             && previous.sum != sum
@@ -1496,11 +1304,7 @@ impl ValidatorContext {
                 "6.4.13",
                 activating_offset,
                 format!(
-                    "the activated sequence header for extended layer {} changes its \
-                         decoder_buffer_delay + encoder_buffer_delay sum from {} (sequence header \
-                         {}) to {} (sequence header {}) across a coded-video-sequence boundary; \
-                         the § 6.4.13 \"video sequence\" scope is unspecified, so this finding is \
-                         advisory under the broad reading",
+                    "the activated sequence header for extended layer {} changes its decoder_buffer_delay + encoder_buffer_delay sum from {} (sequence header {}) to {} (sequence header {}) across a coded-video-sequence boundary; the § 6.4.13 \"video sequence\" scope is unspecified, so this finding is advisory under the broad reading",
                     xlayer.get(),
                     previous.sum,
                     previous.seq_header_id.get(),
@@ -1509,14 +1313,12 @@ impl ValidatorContext {
                 ),
             );
         }
-
         self.seq_buffer_delay_sums[x_idx] = Some(SeqBufferDelayBaseline {
             sum,
             cvs_epoch,
             seq_header_id,
         });
     }
-
     pub(super) fn observe_buffer_removal_timing(
         &mut self,
         obu: &ObuEnvelope<'_>,
@@ -1528,7 +1330,6 @@ impl ValidatorContext {
             return;
         };
         let xlayer = obu.header.extended_layer_id;
-
         if let Some(record) = self.ops.get(xlayer, br_ops_id) {
             let record_ops_cnt = record.ops_cnt;
             let record_offset = record.offset;
@@ -1546,8 +1347,7 @@ impl ValidatorContext {
                     |offset| format!("defined at byte {offset}"),
                 );
                 report.err("brt/ops-count-mismatch", "6.11", obu.offset, format!(
-                            "OBU_BUFFER_REMOVAL_TIMING references ops_id {} for obu_xlayer_id \
-                             {} with br_ops_cnt {}, but the active operating point set ({definition}) has ops_cnt {}",
+                            "OBU_BUFFER_REMOVAL_TIMING references ops_id {} for obu_xlayer_id {} with br_ops_cnt {}, but the active operating point set ({definition}) has ops_cnt {}",
                             br_ops_id,
                             xlayer.get(),
                             br_ops_cnt,
@@ -1567,9 +1367,7 @@ impl ValidatorContext {
                     "7.3.8.5",
                     obu.offset,
                     format!(
-                        "OBU_BUFFER_REMOVAL_TIMING references ops_id {} for obu_xlayer_id \
-                             {}, but no operating point set with that id is available in-band \
-                             or declared as external HLS",
+                        "OBU_BUFFER_REMOVAL_TIMING references ops_id {} for obu_xlayer_id {}, but no operating point set with that id is available in-band or declared as external HLS",
                         br_ops_id,
                         xlayer.get()
                     ),
@@ -1610,11 +1408,9 @@ impl MsdoIdentityTracker {
     pub(super) fn note_msdo(&mut self, fingerprint: u64, offset: ByteOffset) {
         self.current_tu.push((fingerprint, offset));
     }
-
     pub(super) fn note_random_access_point(&mut self) {
         self.current_tu_is_rap = true;
     }
-
     pub(super) fn complete_temporal_unit(&mut self, report: &mut ValidationReport) {
         let is_rap = self.current_tu_is_rap;
         for (fingerprint, offset) in std::mem::take(&mut self.current_tu) {
@@ -1626,10 +1422,7 @@ impl MsdoIdentityTracker {
                     "msdo/non-rap-not-identical",
                     "7.3.8.2",
                     offset,
-                    "an OBU_MSDO in a temporal unit that is not a random access point \
-                         (it contains no CLK / OLK / RAS OBU, § 7.4.1) differs from the previous \
-                         OBU_MSDO; § 7.3.8.2 requires a non-random-access-point OBU_MSDO to be \
-                         identical to the previous OBU_MSDO"
+                    "an OBU_MSDO in a temporal unit that is not a random access point (it contains no CLK / OLK / RAS OBU, § 7.4.1) differs from the previous OBU_MSDO; § 7.3.8.2 requires a non-random-access-point OBU_MSDO to be identical to the previous OBU_MSDO"
                         .to_string(),
                 );
             }
@@ -1645,7 +1438,6 @@ impl ValidatorContext {
             .complete_temporal_unit(self.msdo_identity.current_tu_is_rap, report);
         self.msdo_identity.complete_temporal_unit(report);
     }
-
     pub(super) fn observe_msdo(
         &mut self,
         obu: &ObuEnvelope<'_>,
@@ -1665,10 +1457,8 @@ impl ValidatorContext {
             msdo.multistream_profile_idc.get(),
             obu.offset,
         );
-
         self.msdo_identity
             .note_msdo(payload_fingerprint(obu.payload), obu.offset);
-
         let (ceilings, _) = compute_substream_ceilings(&msdo);
         if !self
             .msdo_agreement_snapshots
@@ -1686,12 +1476,10 @@ impl ValidatorContext {
             doh_constraint_flag: msdo.multistream_doh_constraint_flag,
             offset: obu.offset,
         });
-
         for xlayer in self.frame_confirmed_xlayers.iter() {
             self.check_substream_max_ceilings(xlayer, options, report);
         }
     }
-
     pub(super) fn check_substream_max_ceilings(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -1740,7 +1528,6 @@ impl ValidatorContext {
         if !self.emitted_once.insert(key) {
             return;
         }
-
         for (rule_id, val, max, seq_field, msdo_field) in [
             (
                 "msdo/substream-profile-exceeds-max",
@@ -1770,16 +1557,13 @@ impl ValidatorContext {
                     "6.6",
                     anchor,
                     format!(
-                        "the sequence header activated for sub-stream obu_xlayer_id {} has \
-                         {seq_field} {val}, exceeding the MSDO's {msdo_field} {max} for that \
-                         sub-stream (§ 6.6)",
+                        "the sequence header activated for sub-stream obu_xlayer_id {} has {seq_field} {val}, exceeding the MSDO's {msdo_field} {max} for that sub-stream (§ 6.6)",
                         xlayer.get(),
                     ),
                 );
             }
         }
     }
-
     pub(super) fn check_doh_constraint_required(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -1820,11 +1604,7 @@ impl ValidatorContext {
             "6.6",
             msdo_offset,
             format!(
-                "the sequence header activated for extended layer {} has \
-                     monotonic_output_order_flag == 0 inside a coded multistream video sequence, \
-                     but the MSDO's multistream_doh_constraint_flag == 0; § 6.6 requires \
-                     multistream_doh_constraint_flag == 1 when any activated sequence header has \
-                     monotonic_output_order_flag == 0",
+                "the sequence header activated for extended layer {} has monotonic_output_order_flag == 0 inside a coded multistream video sequence, but the MSDO's multistream_doh_constraint_flag == 0; § 6.6 requires multistream_doh_constraint_flag == 1 when any activated sequence header has monotonic_output_order_flag == 0",
                 xlayer.get(),
             ),
         );
@@ -1846,7 +1626,6 @@ impl ValidatorContext {
             .or(cmvs_window_before_completion);
         self.doh_constraint_flag_active_in_window(governing_window)
     }
-
     pub(super) fn doh_constraint_flag_active_in_window(
         &self,
         cmvs_window_start: Option<u64>,
@@ -1861,7 +1640,6 @@ impl ValidatorContext {
         });
         msdo_flag || lcr_flag
     }
-
     pub(super) fn resolve_deferred_doh_constraint(
         &mut self,
         options: &ValidationOptions,
@@ -1875,7 +1653,6 @@ impl ValidatorContext {
             self.check_doh_constraint_required(xlayer, options, report);
         }
     }
-
     pub(super) fn resolve_deferred_lcr_msdo_agreement(
         &mut self,
         options: &ValidationOptions,
@@ -1893,7 +1670,6 @@ impl ValidatorContext {
             return;
         };
         let global = global.clone();
-
         let in_window_msdos: Vec<(MultistreamDecoderOperation, ByteOffset)> = self
             .msdo_agreement_snapshots
             .iter()
@@ -1902,10 +1678,8 @@ impl ValidatorContext {
         for (msdo, msdo_offset) in in_window_msdos {
             self.check_lcr_msdo_agreement(global_id, &global, &msdo, msdo_offset, report);
         }
-
         self.check_lcr_doh_constraint_required(global_id, &global, report);
     }
-
     pub(super) fn resolve_deferred_cmvs_boundary(
         &mut self,
         options: &ValidationOptions,
@@ -1935,15 +1709,9 @@ impl ValidatorContext {
             return;
         }
         report.err("cmvs/boundary-set-mismatch", "7.3.2", global_offset, format!(
-                    "§ 7.3.2: a temporal unit begins a new coded video sequence with no OBU_MSDO \
-                     but with the activated global layer configuration record {global_id}, so it \
-                     ends the coded multistream video sequence under the MSDO-alone boundary rules \
-                     yet continues it under the MSDO-plus-global-LCR rules; § 7.3.2 requires the \
-                     two boundary sets to be identical in a CMVS containing both an OBU_MSDO and an \
-                     activated global LCR",
+                    "§ 7.3.2: a temporal unit begins a new coded video sequence with no OBU_MSDO but with the activated global layer configuration record {global_id}, so it ends the coded multistream video sequence under the MSDO-alone boundary rules yet continues it under the MSDO-plus-global-LCR rules; § 7.3.2 requires the two boundary sets to be identical in a CMVS containing both an OBU_MSDO and an activated global LCR",
                 ));
     }
-
     pub(super) fn check_monotonic_output_order_agreement(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -1982,10 +1750,7 @@ impl ValidatorContext {
                     Diagnostic::error(
                         "sequence-state/monotonic-output-order-mismatch",
                         format!(
-                            "obu_xlayer_id {} activates a sequence header with \
-                             monotonic_output_order_flag {} but obu_xlayer_id {} is associated \
-                             with monotonic_output_order_flag {} in the same coded multistream \
-                             video sequence; all extended layers must agree",
+                            "obu_xlayer_id {} activates a sequence header with monotonic_output_order_flag {} but obu_xlayer_id {} is associated with monotonic_output_order_flag {} in the same coded multistream video sequence; all extended layers must agree",
                             xlayer.get(),
                             u8::from(flag),
                             other_xlayer.get(),

@@ -72,7 +72,6 @@ pub(super) fn parse_show_existing_frame<O: SyntaxObserver>(
     core.refresh_frame_flags = Some(0);
     core.immediate_output_frame = Some(true);
     core.implicit_output_frame = Some(false);
-
     let Some(film_grain_params_present) = seq.film_grain_params_present else {
         core.status = FrameHeaderParseStatus::UnsupportedUntilFeature {
             feature_id: FRAME_HEADER_INFO_FEATURE,

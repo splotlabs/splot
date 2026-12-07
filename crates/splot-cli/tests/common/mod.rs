@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Shared helpers for the `splot-cli` integration tests.
-//!
-//! Each integration-test binary that needs these declares `mod common;`.
-
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
@@ -13,7 +9,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-/// Returns the sorted file names directly under `path`.
 pub(crate) fn read_dir_names(path: &Path) -> Vec<String> {
     let mut entries = std::fs::read_dir(path)
         .expect("read temporary directory")
@@ -29,7 +24,6 @@ pub(crate) fn read_dir_names(path: &Path) -> Vec<String> {
     entries
 }
 
-/// Returns the header-only IVF emitted by AVM when no input frames are encoded.
 pub(crate) fn empty_avmenc_ivf() -> Vec<u8> {
     include_bytes!("../../../../tests/conformance/vectors/valid/syn-empty-avmenc-64x64.ivf")
         .to_vec()

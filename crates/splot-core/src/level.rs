@@ -91,22 +91,19 @@ pub struct FrameLevelLimits {
     pub max_height: u32,
     /// Maximum whole tiles per picture, `MaxTiles`.
     pub max_tiles: u32,
-    /// Header-rate basis, `MaxHeaderRate`. The frame-header count limit also
-    /// uses the sequence tier (Annex A.4).
+    /// Header-rate basis, `MaxHeaderRate`.
     pub max_header_rate: u32,
     /// Maximum tile columns per picture, `MaxTileCols`.
     pub max_tile_cols: u32,
 }
 
-/// Looks up the static frame limits for a sequence level. Reserved levels
-/// (22–30) and maximum parameters (31) have no row in Tables A.8 and A.9.
+/// Looks up the static frame limits for a sequence level.
 #[must_use]
 pub fn level_limits(level_idx: u8) -> Option<FrameLevelLimits> {
     Some(group_limits(level_group(level_idx)?))
 }
 
-/// Display-rate, decode-rate and bitrate maxima for a table-mapped level
-/// (Annex A.4).
+/// Display-rate, decode-rate and bitrate maxima for a table-mapped level (Annex A.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LevelRateLimits {
     /// `MaxDisplayRate` in luma samples per second (Table A.8).
@@ -115,17 +112,13 @@ pub struct LevelRateLimits {
     pub max_decode_rate: u64,
     /// `MainMbps` in kbit/s (Table A.9).
     pub main_kbps: u32,
-    /// `HighMbps` in kbit/s (Table A.9); `None` below level 4.0, where
-    /// `seq_tier` is always 0.
+    /// `HighMbps` in kbit/s (Table A.9); `None` below level 4.0, where `seq_tier` is always 0.
     pub high_kbps: Option<u32>,
 }
 
-/// Looks up the display-rate and bitrate maxima of a sequence level, or
-/// `None` for a reserved level and for maximum parameters (31).
+/// Looks up the display-rate and bitrate maxima of a sequence level, or `None` for a reserved level and for maximum parameters (31).
 #[must_use]
 pub fn level_rate_limits(level_idx: u8) -> Option<LevelRateLimits> {
-    /// `(MaxDisplayRate, MaxDecodeRate, MainMbps * 10, HighMbps * 10)` of
-    /// Tables A.8 and A.9.
     const RATES: [(u64, u64, u16, u16); 22] = [
         (4_423_680, 5_529_600, 15, 0),
         (8_363_520, 10_454_400, 30, 0),
@@ -231,7 +224,6 @@ impl MultistreamDecoderOperation {
         limits.max_tiles = limits
             .max_tiles
             .min(aggregate.max_tiles * denominator / numerator);
-
         let (height, width, cols) = SUBSTREAM[group.saturating_sub(4)][column];
         limits.max_header_rate = limits.max_header_rate.min(132);
         limits.max_width = limits.max_width.min(u32::from(width));
@@ -310,7 +302,6 @@ mod tests {
     };
     use crate::obu::{ParsedObu, PayloadStatus};
     use crate::types::EmbeddedLayerId;
-
     #[test]
     fn second_decode_reserves_a_reference_slot_only_for_filtered_global_intrabc() {
         let data = include_bytes!(
@@ -371,7 +362,6 @@ mod tests {
         seq.general.still_picture = true;
         assert_eq!(limits.excess_ref_frames(&seq, None), None);
     }
-
     #[test]
     fn rate_limits_follow_tables_a8_and_a9() {
         let row = |level| level_rate_limits(level).unwrap();
@@ -394,7 +384,6 @@ mod tests {
         );
         assert!(level_rate_limits(22).is_none() && level_rate_limits(31).is_none());
     }
-
     #[test]
     fn defined_max_interop_values_match_table_a3() {
         for (v, ok) in [
@@ -417,7 +406,6 @@ mod tests {
             assert_eq!(level_limits(idx), None);
         }
     }
-
     #[test]
     fn interoperability_points_match_table_a1() {
         for (p, exp) in [
@@ -440,7 +428,6 @@ mod tests {
             [0, 1, 2]
         );
     }
-
     #[test]
     fn config_idc_profile_sets_match_table_a6() {
         for (cfg, ok_profiles, bad_profiles) in [

@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 § 5.18.2 inter shared tail after `disable_cdf_update`
-//! (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`).
-//!
-//! Reuses the tile, quantization, segmentation, and filtering parsers, then reads the
-//! inter coding-mode and film-grain fields. Missing MFH or reference state stops at
-//! the corresponding typed coverage boundary. The caller preserves earlier facts
-//! when a modeled field reaches EOF.
+//! AV2 § 5.18.2 inter shared tail after `disable_cdf_update` (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`).
 
 use crate::error::{Error, Result};
 use crate::headers::frame::filtering::{
@@ -40,7 +34,6 @@ use crate::syntax::{SyntaxObserver, SyntaxReader};
 use super::RESTRICTED_ORDER_HINT;
 use super::info::FrameType;
 
-/// The Feature ID for an inter shared-tail coverage stop.
 const FRAME_HEADER_INFO_FEATURE: &str = "AV2-5.18.2-FRAME-HEADER-INFO";
 
 const DELTAWARP: usize = 3;
@@ -51,16 +44,13 @@ const DELTAWARP: usize = 3;
 pub struct InterTail {
     /// `TxMode` from `read_tx_mode()` (§ 5.18.8.1).
     pub tx_mode: TxMode,
-    /// `reference_select` from `frame_reference_mode()` (§ 5.18.8.3): read `f(1)` on the
-    /// inter path (mirror :7747).
+    /// `reference_select` from `frame_reference_mode()` (§ 5.18.8.3): read `f(1)` on the inter path (mirror :7747).
     pub reference_select: bool,
-    /// `skip_mode_present` from `skip_mode_params()` (§ 5.18.8.2): read `f(1)` when
-    /// `skipModeAllowed == 1` (a non-switch inter frame), else inferred `0`.
+    /// `skip_mode_present` from `skip_mode_params()` (§ 5.18.8.2): read `f(1)` when `skipModeAllowed == 1` (a non-switch inter frame), else inferred `0`.
     pub skip_mode_present: bool,
     /// `allow_bawp` (mirror :5313): read `f(1)` when `enable_bawp`, else `0`.
     pub allow_bawp: bool,
-    /// `allow_warpmv_mode` (mirror :5327): read `f(1)` when
-    /// `frame_enabled_motion_modes[DELTAWARP]`, else `0`.
+    /// `allow_warpmv_mode` (mirror :5327): read `f(1)` when `frame_enabled_motion_modes[DELTAWARP]`, else `0`.
     pub allow_warpmv_mode: bool,
     /// `reduced_tx_set` (`f(2)`, mirror :5337), always read.
     pub reduced_tx_set: u8,
@@ -91,7 +81,6 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
     };
     let tip_frame_as_output = false;
     let num_total_refs = control.num_total_refs.unwrap_or(0);
-
     let Some(frame_size) = core.frame_size else {
         core.status = FrameHeaderParseStatus::UnsupportedUntilFeature {
             feature_id: FRAME_HEADER_INFO_FEATURE,
@@ -109,14 +98,12 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
         Err(error) => return Err(error),
     };
     let quantization = parse_quantization_params_with_reader(sr, seq, tip_frame_as_output)?;
-
     if !core.cur_mfh_id.is_zero() && mfh.is_none() {
         core.status = FrameHeaderParseStatus::UnsupportedUntilFeature {
             feature_id: FRAME_HEADER_INFO_FEATURE,
         };
         return Ok(());
     }
-
     let derived_primary_is_none = derived_primary_is_none(control, reference_state, frame_type);
     let Some(segmentation) =
         crate::headers::frame::segmentation::parse_inter_segmentation_params_with_reader(
@@ -134,7 +121,6 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
     };
     let qm = parse_setup_qm_params_with_reader(sr, seq, segmentation.segmentation_enabled)?;
     let delta_q = parse_delta_q_params_with_reader(sr, quantization.base_q_idx)?;
-
     let lossless = parse_lossless_info_with_reader(
         sr,
         seq,
@@ -145,7 +131,6 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
         seg.max_segments,
     )?;
     let coded_lossless = lossless.coded_lossless;
-
     let read_allow_df_sub_pu = inter.enable_df_sub_pu && frame_type == FrameType::Inter;
     core.deblocking_filter_params = Some(parse_deblocking_filter_params_with_reader(
         sr,
@@ -174,9 +159,7 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
         parse_gdf_params_with_reader(sr, coded_lossless, seq, geometry)?
     };
     core.gdf_params = Some(gdf);
-
     core.cdef_params = Some(parse_cdef_params_with_reader(sr, coded_lossless, seq)?);
-
     let lr_geometry = LrGeometry::new(seq.frame_sb_size(false), seq.general.chroma_format_idc);
     let lr_num_total_refs = if frame_type == FrameType::Switch {
         0
@@ -212,15 +195,12 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
         Err(error) => return Err(error),
     };
     core.lr_params = Some(lr_params);
-
     core.ccso_params = Some(if frame_type == FrameType::Switch {
         parse_ccso_params_with_reader(sr, coded_lossless, seq)?
     } else {
         parse_ccso_params_for_inter_with_reader(sr, coded_lossless, seq, num_total_refs)?
     });
-
     store_shared_facts(core, &segmentation, qm, delta_q, lossless, quantization);
-
     parse_inter_tail_arms(
         sr,
         core,
@@ -275,8 +255,7 @@ type FilterTaps<'a> = [crate::tile::InlineVec<
     { super::restoration::MAX_WIENER_DICTIONARY_SLOTS },
 >; 3];
 
-/// Ordered § 5.20.10.6 reference counts and retained taps, including missing
-/// classes so that a signaled match keeps its position.
+/// Ordered § 5.20.10.6 reference counts and retained taps, including missing classes so that a signaled match keeps its position.
 pub fn lr_reference_filters<'a>(
     reference_state: Option<&'a ReferenceHeaderState>,
     ref_frame_idx: &[u32],
@@ -332,40 +311,25 @@ fn parse_inter_tail_arms<O: SyntaxObserver>(
         return Ok(());
     };
     let tx_mode = read_tx_mode_with_reader(sr, coded_lossless)?;
-
     let reference_select = sr.read_flag("reference_select")?;
-
     let skip_mode_allowed = frame_type != FrameType::Switch;
-    let skip_mode_present = if skip_mode_allowed {
-        sr.read_flag("skip_mode_present")?
-    } else {
-        sr.inferred_bool("skip_mode_present", "FrameType == SWITCH_FRAME", false);
-        false
-    };
-
-    let allow_bawp = if inter.enable_bawp {
-        sr.read_flag("allow_bawp")?
-    } else {
-        sr.inferred_bool("allow_bawp", "!enable_bawp", false);
-        false
-    };
-
+    let skip_mode_present = sr.read_flag_or(
+        skip_mode_allowed,
+        "skip_mode_present",
+        "FrameType == SWITCH_FRAME",
+        false,
+    )?;
+    let allow_bawp = sr.read_flag_or(inter.enable_bawp, "allow_bawp", "!enable_bawp", false)?;
     let delta_warp_enabled = control
         .frame_enabled_motion_modes
         .is_some_and(|modes| modes.get(DELTAWARP).copied().unwrap_or(false));
-    let allow_warpmv_mode = if delta_warp_enabled {
-        sr.read_flag("allow_warpmv_mode")?
-    } else {
-        sr.inferred_bool(
-            "allow_warpmv_mode",
-            "!frame_enabled_motion_modes[DELTAWARP]",
-            false,
-        );
-        false
-    };
-
+    let allow_warpmv_mode = sr.read_flag_or(
+        delta_warp_enabled,
+        "allow_warpmv_mode",
+        "!frame_enabled_motion_modes[DELTAWARP]",
+        false,
+    )?;
     let reduced_tx_set = sr.read_bits_u8("reduced_tx_set", 2)?;
-
     let num_total_refs = control.num_total_refs.unwrap_or(0);
     let gm = parse_global_motion_params_with_reader(
         sr,
@@ -387,7 +351,6 @@ fn parse_inter_tail_arms<O: SyntaxObserver>(
         };
         return Ok(());
     }
-
     let Some(film_grain_params_present) = seq.film_grain_params_present else {
         core.status = FrameHeaderParseStatus::UnsupportedUntilFeature {
             feature_id: FRAME_HEADER_INFO_FEATURE,
@@ -402,7 +365,6 @@ fn parse_inter_tail_arms<O: SyntaxObserver>(
         implicit_output_frame: core.implicit_output_frame.unwrap_or(false),
     };
     let film_grain = parse_film_grain_config_with_reader(sr, input)?;
-
     core.inter_tail = Some(InterTail {
         tx_mode,
         reference_select,
@@ -417,8 +379,6 @@ fn parse_inter_tail_arms<O: SyntaxObserver>(
     Ok(())
 }
 
-/// Stores the parsed shared-structure-cluster facts on `core`. Deferred until the borrows
-/// of `quantization` / `qm` / `delta_q` taken by `parse_lossless_info` are released.
 fn store_shared_facts(
     core: &mut FrameHeaderCore,
     segmentation: &crate::headers::frame::segmentation::SegmentationParams,
@@ -440,7 +400,6 @@ mod tests {
     use crate::headers::frame::ref_state::{RefSlotFacts, RefSlotState};
     use crate::headers::frame::restoration::SlotFrameFilterTaps;
     use std::sync::Arc;
-
     fn derive(
         counters: &[u32],
         is_inter: &[bool],
@@ -469,7 +428,6 @@ mod tests {
         };
         derived_primary_is_none(&control, Some(&state), FrameType::Inter)
     }
-
     #[test]
     fn primary_availability_uses_frame_type_restriction_and_distinct_slot() {
         assert_eq!(
@@ -497,7 +455,6 @@ mod tests {
             Some(false)
         );
     }
-
     fn lr_state(
         valid: &[bool],
         hints: &[u32],
@@ -516,7 +473,6 @@ mod tests {
         state.lr_frame_filter_taps = Some(Arc::from(taps));
         state
     }
-
     #[test]
     fn reference_filter_entries_follow_reference_and_chroma_plane_order() {
         let counts = [[2, 1, 1], [4, 1, 1], [1, 0, 1]];
@@ -539,7 +495,6 @@ mod tests {
         assert_eq!(samples[1], [Some(4), Some(2), Some(3)]);
         assert_eq!(samples[2], [Some(4), Some(3), Some(2)]);
     }
-
     #[test]
     fn reference_filter_entries_keep_placeholder_for_none_taps() {
         let state = lr_state(&[true], &[0], &[[1, 0, 0]], vec![Default::default()]);
@@ -548,7 +503,6 @@ mod tests {
         assert_eq!(entries[0].len(), 1);
         assert_eq!(entries[0][0], None);
     }
-
     #[test]
     fn reference_filter_search_skips_restricted_references() {
         let state = lr_state(

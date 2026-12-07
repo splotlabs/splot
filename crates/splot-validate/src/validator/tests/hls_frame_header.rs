@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 pub(in crate::validator::tests) fn frame_obu_direct_seq_ref(
@@ -8,16 +10,13 @@ pub(in crate::validator::tests) fn frame_obu_direct_seq_ref(
     seq_header_id: u32,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.bit(1);
-    bits.uvlc(0);
-    bits.uvlc(seq_header_id);
+    crate::validator::tests::fixtures::tbits! { bits; bit(1), uvlc(0), uvlc(seq_header_id) }
     annex_b_obu(header, &bits.into_bytes())
 }
 
 pub(in crate::validator::tests) fn frame_obu_mfh_ref(header: u8, cur_mfh_id: u32) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.bit(1);
-    bits.uvlc(cur_mfh_id);
+    crate::validator::tests::fixtures::tbits! { bits; bit(1), uvlc(cur_mfh_id) }
     annex_b_obu(header, &bits.into_bytes())
 }
 

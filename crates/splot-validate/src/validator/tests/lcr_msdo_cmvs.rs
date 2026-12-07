@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -27,26 +29,25 @@ pub(in crate::validator::tests) fn global_lcr_obu_agreement(
     doh_constraint_flag: bool,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.f(global_id, 3);
-    bits.f(xlayer_map, 31);
-    bits.bit(u8::from(agg.is_some()));
-    bits.bit(u8::from(ptls.is_some()));
-    bits.zeros(10);
-    bits.bit(u8::from(doh_constraint_flag));
-    bits.zeros(9);
+    crate::validator::tests::fixtures::tbits! { bits; f(global_id, 3), f(xlayer_map, 31) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(agg.is_some())) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(ptls.is_some())) }
+    crate::validator::tests::fixtures::tbits! { bits; zeros(10) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(doh_constraint_flag)) }
+    crate::validator::tests::fixtures::tbits! { bits; zeros(9) }
     if let Some(agg) = agg {
-        bits.f(agg.config_idc, 6);
-        bits.f(agg.aggregate_level_idx, 5);
-        bits.bit(agg.max_tier_flag);
-        bits.f(agg.max_interop, 4);
+        crate::validator::tests::fixtures::tbits! { bits; f(agg.config_idc, 6) }
+        crate::validator::tests::fixtures::tbits! { bits; f(agg.aggregate_level_idx, 5) }
+        crate::validator::tests::fixtures::tbits! { bits; bit(agg.max_tier_flag) }
+        crate::validator::tests::fixtures::tbits! { bits; f(agg.max_interop, 4) }
     }
     if let Some(ptls) = ptls {
         for ptl in ptls {
-            bits.f(ptl.seq_profile_idc, 5);
-            bits.f(ptl.max_level_idx, 5);
-            bits.bit(ptl.tier_flag);
-            bits.f(ptl.max_mlayer_count, 3);
-            bits.f(0, 2);
+            crate::validator::tests::fixtures::tbits! { bits; f(ptl.seq_profile_idc, 5) }
+            crate::validator::tests::fixtures::tbits! { bits; f(ptl.max_level_idx, 5) }
+            crate::validator::tests::fixtures::tbits! { bits; bit(ptl.tier_flag) }
+            crate::validator::tests::fixtures::tbits! { bits; f(ptl.max_mlayer_count, 3) }
+            crate::validator::tests::fixtures::tbits! { bits; f(0, 2) }
         }
     }
     extensible_obu_tail(&mut bits);
@@ -63,27 +64,18 @@ pub(in crate::validator::tests) fn seq_header_payload_lcr_ref(
     max_mlayer_id: u32,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.uvlc(seq_header_id);
-    bits.f(profile_idc, 5);
-    bits.bit(0);
-    bits.f(level_idx, 5);
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(seq_header_id), f(profile_idc, 5) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(0), f(level_idx, 5) }
     if level_idx > 3 {
         bits.bit(u8::from(tier_high));
     }
-    bits.uvlc(0);
-    bits.uvlc(0);
-    bits.f(seq_lcr_id, 3);
-    bits.zeros(3);
-    bits.f(max_mlayer_id, 3);
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(0), uvlc(0), f(seq_lcr_id, 3) }
+    crate::validator::tests::fixtures::tbits! { bits; zeros(3), f(max_mlayer_id, 3) }
     if max_mlayer_id > 0 {
         bits.f(max_mlayer_id, ceil_log2_u32(max_mlayer_id + 1));
     }
-    bits.bit(u8::from(monotonic));
-    bits.f(3, 4);
-    bits.f(3, 4);
-    bits.f(15, 4);
-    bits.f(7, 4);
-    bits.zeros(3);
+    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(monotonic)), f(3, 4) }
+    crate::validator::tests::fixtures::tbits! { bits; f(3, 4), f(15, 4), f(7, 4), zeros(3) }
     if max_mlayer_id > 0 {
         bits.bit(0);
     }
@@ -373,7 +365,6 @@ fn lcr_msdo_agreement_uses_association_time_global_lcr_snapshot() {
     ];
     let report = validate(&data);
     assert_no_err(&report, "lcr/msdo-doh-flag-mismatch");
-
     let global_a = global_lcr_obu_agreement(1, 0b11, None, None, true);
     let global_b = global_lcr_obu_agreement(1, 0b11, None, None, false);
     let data = obus![
@@ -601,7 +592,6 @@ fn lcr_global_group_keeps_the_key_binding_across_inter_frames() {
     use splot_core::annexb::parse_annex_b_obus;
     use splot_core::types::ObuType;
     use splot_core::write::{BitWriter, write_annexb_obu};
-
     let fixture = include_bytes!(
         "../../../../../tests/conformance/vectors/valid/syn-xlayer3-7-9-shared-global-parent.obu"
     );
@@ -632,7 +622,6 @@ fn lcr_global_group_keeps_the_key_binding_across_inter_frames() {
         data.extend(writer.into_bytes());
     }
     assert!(inserted);
-
     let report = Validator::new(true).validate_bytes(&data);
     assert_eq!(report.errors().count(), 0, "{report}");
 }
@@ -645,12 +634,10 @@ fn lcr_global_group_checks_a_peer_that_did_not_switch() {
         data.extend(seq_header_obu_lcr_ref(xlayer, 0, 2, true, 1));
         data.extend(frame_obu_direct_seq_ref_layer(4, 0, 0, xlayer, 0));
     }
-
     data.extend(temporal_delimiter_obu());
     data.extend(global_lcr_obu_agreement(2, 0b1001, None, None, false));
     data.extend(seq_header_obu_lcr_ref(0, 0, 2, true, 2));
     data.extend(frame_obu_direct_seq_ref_layer(4, 0, 0, 0, 0));
-
     assert_err_msg(
         &validate(&data),
         "lcr/global-reference-mismatch",

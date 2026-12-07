@@ -14,7 +14,6 @@ fuzz_target!(|data: &[u8]| {
         Some((flags, bitstream)) => (*flags, bitstream),
         None => (0, &[][..]),
     };
-
     let max_input_bytes = 1 + u64::from(flags & 0b0011_1111) * 512;
     let max_obus = 1 + u64::from((flags >> 6) & 0b0000_0011) * 16;
     let limits = DecodeLimits::DEFAULT
@@ -23,6 +22,5 @@ fuzz_target!(|data: &[u8]| {
         .with_max_ivf_frame_records(DecodeLimitThreshold::Max(32))
         .with_max_frames_to_decode(DecodeLimitThreshold::Max(8));
     let options = DecodeOptions::new(limits);
-
     let _ = DecodeContext::plan_bytes(bitstream, options);
 });

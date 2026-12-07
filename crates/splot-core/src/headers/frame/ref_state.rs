@@ -150,8 +150,7 @@ pub const fn is_key_or_switch(frame_type: FrameType) -> bool {
     matches!(frame_type, FrameType::Key | FrameType::Switch)
 }
 
-/// Canonical per-extended-layer § 7.23 reference-frame header state shared by
-/// `splot-core`, `splot-validate`, `splot-decode`, and `splot-encode`.
+/// Canonical per-extended-layer § 7.23 reference-frame header state shared by `splot-core`, `splot-validate`, `splot-decode`, and `splot-encode`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReferenceHeaderState {
     /// Per-slot § 7.23 validity and header facts (`0..MAX_REF_FRAMES`).
@@ -248,8 +247,7 @@ impl ReferenceHeaderState {
         self.slots.get(idx).and_then(RefSlotState::facts)
     }
 
-    /// Borrows stored facts for a valid slot, zero/identity defaults for an active invalid slot,
-    /// or `None` when `idx` is outside `active_len()` or `Unknown`.
+    /// Borrows stored facts for a valid slot, zero/identity defaults for an active invalid slot, or `None` when `idx` is outside `active_len()` or `Unknown`.
     #[inline]
     #[must_use]
     pub fn slot_facts_or_default(&self, idx: usize) -> Option<&RefSlotFacts> {

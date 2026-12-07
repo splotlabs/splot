@@ -8,8 +8,7 @@ use crate::error::{ThreadCountParseError, impl_auto_or_count_policy};
 
 /// How many worker threads a codec context should use.
 ///
-/// `Auto` resolves to the host parallelism once per pool creation (never inside
-/// hot loops). `Fixed(n)` requires `n > 0` (enforced by the `NonZeroUsize`).
+/// `Auto` resolves to the host parallelism once per pool creation (never inside hot loops). `Fixed(n)` requires `n > 0` (enforced by the `NonZeroUsize`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum ThreadCount {
     /// Resolve the worker count from the host at pool-creation time.
@@ -31,8 +30,7 @@ impl ThreadCount {
 
     /// Resolves to a concrete non-zero worker count.
     ///
-    /// `Auto` uses [`std::thread::available_parallelism`], falling back to a
-    /// single worker when the host count is unavailable.
+    /// `Auto` uses [`std::thread::available_parallelism`], falling back to a single worker when the host count is unavailable.
     #[must_use]
     pub fn resolve(self) -> NonZeroUsize {
         match self {
@@ -47,23 +45,19 @@ impl_auto_or_count_policy!(ThreadCount, ThreadCountParseError);
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn nz(n: usize) -> NonZeroUsize {
         NonZeroUsize::new(n).unwrap()
     }
-
     #[test]
     fn parses_auto_case_insensitively() {
         assert_eq!("auto".parse::<ThreadCount>().unwrap(), ThreadCount::Auto);
         assert_eq!("AUTO".parse::<ThreadCount>().unwrap(), ThreadCount::Auto);
         assert_eq!("Auto".parse::<ThreadCount>().unwrap(), ThreadCount::Auto);
     }
-
     #[test]
     fn parses_zero_as_auto() {
         assert_eq!("0".parse::<ThreadCount>().unwrap(), ThreadCount::Auto);
     }
-
     #[test]
     fn parses_positive_integer_as_fixed() {
         assert_eq!(
@@ -71,7 +65,6 @@ mod tests {
             ThreadCount::Fixed(nz(8))
         );
     }
-
     #[test]
     fn empty_and_whitespace_are_empty_error() {
         assert_eq!(
@@ -83,7 +76,6 @@ mod tests {
             ThreadCountParseError::Empty
         );
     }
-
     #[test]
     fn non_numeric_inputs_are_invalid_error() {
         for input in ["-1", "x", "3.5"] {
@@ -96,25 +88,21 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn display_renders_auto_and_fixed() {
         assert_eq!(ThreadCount::Auto.to_string(), "auto");
         assert_eq!(ThreadCount::Fixed(nz(4)).to_string(), "4");
     }
-
     #[test]
     fn resolve_returns_expected_counts() {
         assert_eq!(ThreadCount::Fixed(nz(3)).resolve(), nz(3));
         assert!(ThreadCount::Auto.resolve().get() >= 1);
     }
-
     #[test]
     fn from_usize_maps_zero_to_auto() {
         assert_eq!(ThreadCount::from(0usize), ThreadCount::Auto);
         assert_eq!(ThreadCount::from(4usize), ThreadCount::Fixed(nz(4)));
     }
-
     #[test]
     fn default_is_auto() {
         assert_eq!(ThreadCount::default(), ThreadCount::Auto);

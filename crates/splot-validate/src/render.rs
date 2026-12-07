@@ -2,17 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Render-time presentation options for a [`ValidationReport`].
-//!
-//! These options control only how a finished report is *displayed* — they never
-//! affect which diagnostics are computed (that is the validator's job) or the
-//! pass/fail decision (that is [`crate::Validator::is_acceptable`] over the full
-//! report). The summary counts and the truncation arithmetic are always derived
-//! from the full report, so a capped or summary-only view stays truthful.
-//!
-//! [`ValidationReport::render_text`] reproduces the default [`core::fmt::Display`] output
-//! when given [`RenderOptions::default`] (pinned by a parity test); the CLI uses it
-//! for text output and [`ValidationReport::rendered`] for JSON, so all
-//! presentation logic lives in this crate rather than the thin CLI.
 
 use core::fmt;
 
@@ -24,17 +13,10 @@ use crate::diagnostic::{Diagnostic, Severity, ValidationReport};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RenderOptions {
     /// Show at most this many diagnostics, with a truncation notice for the rest.
-    /// `None` (the default) shows every diagnostic.
     pub max_diagnostics: Option<usize>,
-    /// Show only the summary counts and the conformance line, no per-diagnostic
-    /// lines. Takes precedence over [`RenderOptions::max_diagnostics`].
+    /// Show only the summary counts and the conformance line, no per-diagnostic lines.
     pub summary_only: bool,
-    /// The authoritative pass/fail decision (e.g. `Validator::is_acceptable`,
-    /// which honors `--strict`) to report as "conformant". `None` (the default)
-    /// falls back to `ValidationReport::is_conformant` (no errors), which keeps the
-    /// default render byte-identical to the `Display` output. Set it so the printed
-    /// conformance line and the JSON `conformant` field match the exit code under
-    /// `--strict` (where a warning-only report is not acceptable).
+    /// The authoritative pass/fail decision (e.g.
     pub acceptable: Option<bool>,
 }
 
@@ -47,13 +29,11 @@ pub struct ReportSummary {
     pub warnings: usize,
     /// Number of [`crate::Severity::Info`] diagnostics.
     pub info: usize,
-    /// The pass/fail decision: [`RenderOptions::acceptable`] when set (so it tracks
-    /// the exit code under `--strict`), otherwise whether the report has no errors.
+    /// The pass/fail decision: [`RenderOptions::acceptable`] when set (so it tracks the exit code under `--strict`), otherwise whether the report has no errors.
     pub conformant: bool,
 }
 
-/// Truncation metadata, present only when `--max-diagnostics` actually capped the
-/// diagnostic list. Counts are computed from the full report.
+/// Truncation metadata, present only when `--max-diagnostics` actually capped the diagnostic list.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Truncation {
     /// How many diagnostics are shown.
@@ -65,14 +45,6 @@ pub struct Truncation {
 }
 
 /// A machine-readable, presentation-shaped view of a report for `--json`.
-///
-/// With [`RenderOptions::default`] this serializes to exactly `{"diagnostics": […]}`
-/// — byte-compatible with the historical `serde_json` output of
-/// [`ValidationReport`]. `summary` is present under [`RenderOptions::summary_only`]
-/// and whenever `--max-diagnostics` truncated the list (so a consumer counting the
-/// capped array still has the true counts); `truncation` only when capping omitted
-/// some diagnostics. The `diagnostics` key is always present (empty under
-/// summary-only) so naive consumers never break.
 #[derive(Debug, Serialize)]
 pub struct RenderedReport<'a> {
     /// Summary counts; present under summary-only or when capping truncated the list.
@@ -107,9 +79,7 @@ impl ValidationReport {
         }
     }
 
-    /// Renders the report as text under `options`. With
-    /// [`RenderOptions::default`] this equals the [`core::fmt::Display`] output. The
-    /// summary line counts are always computed from the full report.
+    /// Renders the report as text under `options`.
     #[must_use]
     pub fn render_text(&self, options: &RenderOptions) -> String {
         let mut out = String::with_capacity(64);
@@ -211,7 +181,6 @@ mod tests {
     use super::*;
     use crate::diagnostic::Diagnostic;
     use splot_core::span::ByteOffset;
-
     fn report() -> ValidationReport {
         let mut report = ValidationReport::new();
         report.push(Diagnostic::warning(
@@ -225,7 +194,6 @@ mod tests {
         report.push(Diagnostic::error("obu-header/test-error-2", "second error"));
         report
     }
-
     #[test]
     fn default_render_text_equals_display() {
         let report = report();
@@ -234,7 +202,6 @@ mod tests {
             format!("{report}")
         );
     }
-
     #[test]
     fn max_diagnostics_caps_and_notes_omitted() {
         let report = report();
@@ -253,7 +220,6 @@ mod tests {
         assert!(text.contains("2 error(s), 1 warning(s), 0 info"), "{text}");
         assert!(text.contains("NOT conformant"), "{text}");
     }
-
     #[test]
     fn summary_only_omits_diagnostic_lines() {
         let report = report();
@@ -268,7 +234,6 @@ mod tests {
         assert!(text.contains("2 error(s), 1 warning(s), 0 info"), "{text}");
         assert!(text.contains("NOT conformant"), "{text}");
     }
-
     #[test]
     fn rendered_default_has_all_diagnostics_no_extras() {
         let report = report();
@@ -277,7 +242,6 @@ mod tests {
         assert!(rendered.summary.is_none());
         assert!(rendered.truncation.is_none());
     }
-
     #[test]
     fn rendered_cap_sets_truncation_from_full_report() {
         let report = report();
@@ -293,7 +257,6 @@ mod tests {
         assert_eq!(truncation.total, 3);
         assert_eq!(truncation.omitted, 1);
     }
-
     #[test]
     fn rendered_summary_only_omits_diagnostics_keeps_key() {
         let report = report();
@@ -310,7 +273,6 @@ mod tests {
         assert_eq!(summary.warnings, 1);
         assert!(!summary.conformant);
     }
-
     #[test]
     fn max_zero_omits_all_without_panicking() {
         let report = report();
@@ -328,13 +290,11 @@ mod tests {
         assert!(rendered.diagnostics.is_empty());
         assert_eq!(rendered.truncation.map(|t| t.omitted), Some(3));
     }
-
     #[test]
     fn acceptable_override_drives_conformance() {
         let mut report = ValidationReport::new();
         report.push(Diagnostic::warning("obu-header/test-warning", "a warning"));
         assert!(report.is_conformant());
-
         let strict = RenderOptions {
             max_diagnostics: None,
             summary_only: true,
@@ -343,7 +303,6 @@ mod tests {
         let text = report.render_text(&strict);
         assert!(text.contains("NOT conformant"), "{text}");
         assert!(!report.rendered(&strict).summary.unwrap().conformant);
-
         let default = RenderOptions {
             summary_only: true,
             ..RenderOptions::default()
@@ -355,7 +314,6 @@ mod tests {
         );
         assert!(report.rendered(&default).summary.unwrap().conformant);
     }
-
     #[test]
     fn capped_json_includes_full_summary() {
         let report = report();

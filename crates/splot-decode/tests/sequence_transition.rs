@@ -75,11 +75,9 @@ fn repeated_sequence_with_inter() -> Vec<u8> {
 #[test]
 fn changed_sequence_activates_at_clk_and_matches_reference_output() {
     let input = CROPPED_TRANSITION;
-
     let report = context()
         .decode_hash_report_bytes(input, DecodeOptions::default())
         .unwrap();
-
     assert_eq!(report.frames.len(), 2);
     assert_eq!(report.frames[0].visible_luma_width, 64);
     assert_eq!(report.frames[0].visible_luma_height, 64);
@@ -94,11 +92,9 @@ fn changed_sequence_activates_at_clk_and_matches_reference_output() {
 #[test]
 fn following_inter_frame_uses_the_new_sequence_and_references() {
     let input = repeated_sequence_with_inter();
-
     let report = context()
         .decode_hash_report_bytes(&input, DecodeOptions::default())
         .unwrap();
-
     assert_eq!(report.frames.len(), 3);
     assert_eq!(
         report.frames[1].hashes[0].digest_hex,
@@ -108,7 +104,6 @@ fn following_inter_frame_uses_the_new_sequence_and_references() {
         report.frames[2].hashes[0].digest_hex,
         SECOND_SEQUENCE_INTER_AVM_DIGEST
     );
-
     let mut raw = Vec::new();
     context()
         .decode_raw_bytes(&input, DecodeOptions::default(), &mut raw)
@@ -120,11 +115,9 @@ fn following_inter_frame_uses_the_new_sequence_and_references() {
 fn raw_output_allows_format_change() {
     let input = CROPPED_TRANSITION;
     let mut raw = Vec::new();
-
     context()
         .decode_raw_bytes(input, DecodeOptions::default(), &mut raw)
         .unwrap();
-
     assert_eq!(raw.len(), 11_544);
 }
 
@@ -132,11 +125,9 @@ fn raw_output_allows_format_change() {
 fn compatible_sequence_change_writes_one_y4m_stream() {
     let input = repeated_sequence_ivf(COMPATIBLE_SECOND);
     let mut y4m = Vec::new();
-
     context()
         .decode_y4m_bytes(&input, DecodeOptions::default(), &mut y4m)
         .unwrap();
-
     assert!(y4m.starts_with(b"YUV4MPEG2 W64 H64 F30:1 Ip A0:0 C420\n"));
     assert_eq!(
         y4m.windows(b"FRAME\n".len())
@@ -144,7 +135,6 @@ fn compatible_sequence_change_writes_one_y4m_stream() {
             .count(),
         2
     );
-
     let report = context()
         .decode_hash_report_bytes(COMPATIBLE_TRANSITION, DecodeOptions::default())
         .unwrap();
@@ -155,11 +145,9 @@ fn compatible_sequence_change_writes_one_y4m_stream() {
 fn incompatible_sequence_change_leaves_one_streamed_y4m_frame() {
     let input = repeated_sequence_ivf(CROPPED_SECOND);
     let mut y4m = Vec::new();
-
     let error = context()
         .decode_y4m_bytes(&input, DecodeOptions::default(), &mut y4m)
         .unwrap_err();
-
     let first_frame_prefix = b"YUV4MPEG2 W64 H64 F30:1 Ip A0:0 C420\nFRAME\n";
     assert!(y4m.starts_with(first_frame_prefix));
     assert_eq!(y4m.len(), first_frame_prefix.len() + 64 * 64 * 3 / 2);
@@ -182,13 +170,11 @@ fn bit_depth_change_matches_reference_raw_and_is_rejected_by_y4m() {
     assert_eq!(report.frames[0].bit_depth, 8);
     assert_eq!(report.frames[1].bit_depth, 10);
     assert_eq!(report.frames[1].hashes[0].digest_hex, TEN_BIT_AVM_DIGEST);
-
     let mut raw = Vec::new();
     context()
         .decode_raw_bytes(&annex_b, DecodeOptions::default(), &mut raw)
         .unwrap();
     assert_eq!(raw.len(), 18_432);
-
     let mut y4m = Vec::new();
     let error = context()
         .decode_y4m_bytes(
@@ -242,11 +228,9 @@ fn output_limit_stops_before_the_next_sequence() {
     let input = CROPPED_TRANSITION;
     let options = DecodeOptions::default().with_output_frame_limit(NonZeroU64::new(1));
     let mut raw = Vec::new();
-
     context()
         .decode_raw_bytes(input, options, &mut raw)
         .unwrap();
-
     assert_eq!(raw, FIRST_RAW);
 }
 
@@ -258,7 +242,6 @@ fn truncated_repeated_sequence_fails_closed() {
         .decode_raw_bytes(input, DecodeOptions::default(), &mut whole)
         .unwrap();
     let mut raw = Vec::new();
-
     let error = context()
         .decode_raw_bytes(
             &input[..input.len() - 1],
@@ -266,7 +249,6 @@ fn truncated_repeated_sequence_fails_closed() {
             &mut raw,
         )
         .unwrap_err();
-
     assert!(raw.len() < whole.len() && whole.starts_with(&raw));
     assert!(matches!(error, DecodeError::MalformedSource { .. }));
 }

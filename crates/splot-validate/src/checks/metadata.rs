@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Metadata OBU syntax (`OBU_METADATA_SHORT` / `OBU_METADATA_GROUP`) and the
-//! locally decidable § 6.16 per-unit conformance diagnostics (AV2 § 5.17 / § 6.16).
-//! Stateful HDR, scan-type, and timecode consistency checks live in the validator
-//! context. Metadata persistence, cancellation, and applicability are decoder state.
+//! Metadata OBU syntax (`OBU_METADATA_SHORT` / `OBU_METADATA_GROUP`) and the locally decidable § 6.16 per-unit conformance diagnostics (AV2 § 5.17 / § 6.16).
 
 use splot_core::annexb::ObuEnvelope;
 use splot_core::error::Error;
@@ -40,8 +37,7 @@ pub(super) fn check_metadata_short(
                     "6.16.3",
                     obu.offset,
                     format!(
-                        "muh_persistence_idc {} is reserved for AOMedia use; not defined by \
-                             this version of the specification",
+                        "muh_persistence_idc {} is reserved for AOMedia use; not defined by this version of the specification",
                         metadata.muh_persistence_idc
                     ),
                 );
@@ -90,12 +86,10 @@ fn check_metadata_group_unit(
             "6.16.3",
             obu.offset,
             format!(
-                "muh_reserved_zero_2bits must be 0 (found {reserved}); the value is ignored \
-                     by a decoder"
+                "muh_reserved_zero_2bits must be 0 (found {reserved}); the value is ignored by a decoder"
             ),
         );
     }
-
     if let Some(layer_idc) = unit.muh_layer_idc
         && layer_idc >= 4
     {
@@ -104,12 +98,10 @@ fn check_metadata_group_unit(
             "6.16.3",
             obu.offset,
             format!(
-                "muh_layer_idc {layer_idc} is reserved for AOMedia use; not defined by this \
-                     version of the specification"
+                "muh_layer_idc {layer_idc} is reserved for AOMedia use; not defined by this version of the specification"
             ),
         );
     }
-
     if let Some(persistence_idc) = unit.muh_persistence_idc
         && persistence_idc >= 4
     {
@@ -118,12 +110,10 @@ fn check_metadata_group_unit(
             "6.16.3",
             obu.offset,
             format!(
-                "muh_persistence_idc {persistence_idc} is reserved for AOMedia use; not \
-                     defined by this version of the specification"
+                "muh_persistence_idc {persistence_idc} is reserved for AOMedia use; not defined by this version of the specification"
             ),
         );
     }
-
     if let Some(xlayer_map) = unit.muh_xlayer_map
         && (xlayer_map & (1 << 31)) != 0
     {
@@ -134,7 +124,6 @@ fn check_metadata_group_unit(
             "bit 31 of muh_xlayer_map must be 0",
         );
     }
-
     let obu_mlayer_id = obu.header.embedded_layer_id.get();
     if obu_mlayer_id > 0 {
         let below_obu_mlayer_mask = (1u16 << obu_mlayer_id) - 1;
@@ -151,7 +140,6 @@ fn check_metadata_group_unit(
             );
         }
     }
-
     if unit.metadata_type == MetadataType::TemporalPointInfo {
         report.err(
             "metadata/temporal-point-info-not-short",
@@ -160,7 +148,6 @@ fn check_metadata_group_unit(
             "METADATA_TYPE_TEMPORAL_POINT_INFO must only appear in an OBU_METADATA_SHORT",
         );
     }
-
     if let Some(metadata_unit) = &unit.unit {
         check_metadata_unit_payload(metadata_unit, obu, report);
     }
@@ -179,8 +166,7 @@ fn check_metadata_unit_payload(
                     "6.16.7",
                     obu.offset,
                     format!(
-                        "counting_type {} is reserved for AOMedia use; not defined by this \
-                             version of the specification",
+                        "counting_type {} is reserved for AOMedia use; not defined by this version of the specification",
                         timecode.counting_type
                     ),
                 );

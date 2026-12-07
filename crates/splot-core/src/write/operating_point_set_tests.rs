@@ -11,7 +11,6 @@ mod tests {
     use crate::headers::sequence::ProfileIdc;
     use crate::span::ByteOffset;
     use crate::types::{ExtendedLayerId, GLOBAL_XLAYER_ID};
-
     fn round_trip(ops: &OperatingPointSet) {
         let mut w = BitWriter::new();
         write_operating_point_set(&mut w, ops, ops.xlayer_id).unwrap();
@@ -23,7 +22,6 @@ mod tests {
         .unwrap();
         assert_eq!(&reparsed, ops);
     }
-
     fn reset_ops(xlayer_id: ExtendedLayerId, reset_flag: bool, ops_id: u8) -> OperatingPointSet {
         OperatingPointSet {
             xlayer_id,
@@ -40,7 +38,6 @@ mod tests {
             payloads: vec![],
         }
     }
-
     fn sync_sizes(ops: &mut OperatingPointSet) {
         let snap = ops.clone();
         for payload in &mut ops.payloads {
@@ -71,12 +68,10 @@ mod tests {
             payload.computed_size_bytes = sz;
         }
     }
-
     #[test]
     fn reset_local_and_global_ops_round_trip() {
         round_trip(&reset_ops(GLOBAL_XLAYER_ID, true, 3));
         round_trip(&reset_ops(ExtendedLayerId::from_bits(2), false, 1));
-
         let local_id = ExtendedLayerId::from_bits(1);
         let mut local_ops = OperatingPointSet {
             xlayer_id: local_id,
@@ -129,7 +124,6 @@ mod tests {
         };
         sync_sizes(&mut local_ops);
         round_trip(&local_ops);
-
         let x0 = ExtendedLayerId::from_bits(0);
         let x1 = ExtendedLayerId::from_bits(1);
         let mut global_ops = OperatingPointSet {
@@ -196,7 +190,6 @@ mod tests {
         sync_sizes(&mut global_ops);
         round_trip(&global_ops);
     }
-
     #[test]
     fn non_canonical_ops_rejected_before_write() {
         let mut wrong_scope = reset_ops(GLOBAL_XLAYER_ID, true, 0);
@@ -208,7 +201,6 @@ mod tests {
         bad_count.priority = Some(0);
         bad_count.intent = Some(0);
         bad_count.mlayer_info_idc = Some(0);
-
         for (ops, scope) in [
             (
                 reset_ops(GLOBAL_XLAYER_ID, true, 0),

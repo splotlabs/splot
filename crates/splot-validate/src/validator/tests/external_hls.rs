@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 use crate::{ExternalHlsError, ExternalHlsMode, ExternalHlsObjects};
 
@@ -18,7 +20,6 @@ fn external_sequence_header_contents_apply_when_a_frame_activates_the_key() {
         annex_b_obu_with_header(&layer_obu_header(6, 2, 0, 0), &[])
     ];
     let validator = Validator::new(false);
-
     for (limit, exceeds_maximum) in [(1, true), (2, false)] {
         let context = sequence_header_obu_for_xlayer(0, limit, 0);
         let options = external_options(&context);
@@ -73,7 +74,6 @@ fn external_hls_batch_1() {
             global_ops_obu(false, 3, 0),
             &reference
         ];
-
         let report = validate_opts(&stream, &options);
         let counts: Vec<_> = report
             .errors()
@@ -179,7 +179,6 @@ fn external_sequence_header_supplies_state_for_avm_fixture() {
     use splot_core::annexb::parse_annex_b_obus;
     use splot_core::ivf::parse_ivf_partial;
     use splot_core::types::ObuType;
-
     let fixture = include_bytes!(
         "../../../../../tests/conformance/vectors/valid/syn-3frame-padded-filters-422-134x69-10bit-q150.ivf"
     );
@@ -202,7 +201,6 @@ fn external_sequence_header_supplies_state_for_avm_fixture() {
         .unwrap();
     let options = external_options(&stream[sequence_range.clone()]);
     stream.drain(sequence_range);
-
     let validator = Validator::new(false);
     let without_context = validator.validate_bytes(&stream);
     assert_err(&without_context, "hls/unavailable-sequence-header");

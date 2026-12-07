@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 pub(in crate::validator::tests) fn scan_type_unit(pic_struct: u8) -> [u8; 1] {
@@ -21,20 +23,18 @@ pub(in crate::validator::tests) fn content_interpretation_scan_obu_at(
     timing: Option<CiTiming>,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.f(scan_type_idc, 2);
-    bits.zeros(3);
-    bits.bit(u8::from(timing.is_some()));
-    bits.f(0, 2);
+    crate::validator::tests::fixtures::tbits! { bits; f(scan_type_idc, 2), zeros(3) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(timing.is_some())) }
+    crate::validator::tests::fixtures::tbits! { bits; f(0, 2) }
     if let Some(t) = timing {
-        bits.f(t.display_tick, 32);
-        bits.f(t.time_scale, 32);
-        bits.bit(u8::from(t.equal_picture_interval));
+        crate::validator::tests::fixtures::tbits! { bits; f(t.display_tick, 32) }
+        crate::validator::tests::fixtures::tbits! { bits; f(t.time_scale, 32) }
+        crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(t.equal_picture_interval)) }
         if t.equal_picture_interval {
             bits.uvlc(t.num_ticks_minus_1);
         }
     }
-    bits.bit(0);
-    bits.bit(1);
+    bits.raw("01");
     annex_b_obu_with_header(&layer_obu_header(24, 0, mlayer, xlayer), &bits.into_bytes())
 }
 
@@ -130,7 +130,6 @@ fn scan_type_cases_1() {
             global_scan_type_obu(0x80, 3)
         ];
         assert_err(&validate(&data), "metadata/scan-type-ci-scan-type-mismatch");
-
         let data = obus![
             temporal_delimiter_obu(),
             annex_b_obu(0x04, &sequence_header_payload(0, 1)),
@@ -172,7 +171,6 @@ fn scan_type_frame_doubling_requires_equal_picture_interval() {
         &report,
         "metadata/scan-type-equal-picture-interval-required",
     );
-
     let data = obus![
         temporal_delimiter_obu(),
         annex_b_obu(0x04, &sequence_header_payload(0, 1)),
@@ -184,7 +182,6 @@ fn scan_type_frame_doubling_requires_equal_picture_interval() {
         &report,
         "metadata/scan-type-equal-picture-interval-required",
     );
-
     let data = obus![
         temporal_delimiter_obu(),
         annex_b_obu(0x04, &sequence_header_payload(0, 1)),
@@ -209,7 +206,6 @@ fn scan_type_without_ci_warns_unestablished_at_eos() {
         only_lacks_coded_layer(&report),
         "the unestablished case is a warning, not an error: {report}"
     );
-
     let data = obus![
         temporal_delimiter_obu(),
         annex_b_obu(0x04, &sequence_header_payload(0, 1)),

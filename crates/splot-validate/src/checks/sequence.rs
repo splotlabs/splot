@@ -92,7 +92,6 @@ mod tests {
     use splot_core::obu::ObuHeader;
     use splot_core::span::ByteOffset;
     use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, TemporalLayerId};
-
     #[test]
     fn check_tile_params_cases() {
         let obu = ObuEnvelope {

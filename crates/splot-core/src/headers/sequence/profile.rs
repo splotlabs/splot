@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 `seq_profile_idc` / `multistream_profile_idc` profile value model
-//! (AV2 v1.0.0 § 5.4.1 / § 5.6, Annex A.2 Table A.1).
+//! AV2 `seq_profile_idc` / `multistream_profile_idc` profile value model (AV2 v1.0.0 § 5.4.1 / § 5.6, Annex A.2 Table A.1).
 
 use super::ChromaFormatIdc;
 
@@ -20,7 +19,6 @@ pub enum ProfileIdc {
     /// `Main_444_10_IP1` (`seq_profile_idc == 4`, Table A.1 line 81).
     Main444Ip1,
     /// Reserved (`seq_profile_idc` in `5..=30`, Table A.1 line 85); conforms to no profile.
-    /// `from_bits` only ever places `5..=30` here.
     Reserved(u8),
     /// `Configurable` (`seq_profile_idc == 31`, Table A.1 line 87): constraints come from `chroma_format_idc` / `bit_depth_idc` / `SeqMaxMlayerCnt` and the multi-sequence configuration, not the profile id.
     Configurable,
@@ -61,8 +59,7 @@ impl ProfileIdc {
         matches!(self.get(), 5..=30)
     }
 
-    /// Returns `true` for the Configurable profile (`seq_profile_idc == 31`, Table A.1
-    /// line 87). Defined on the raw value.
+    /// Returns `true` for the Configurable profile (`seq_profile_idc == 31`, Table A.1 line 87).
     #[must_use]
     pub const fn is_configurable(self) -> bool {
         self.get() == 31
@@ -130,14 +127,12 @@ impl core::hash::Hash for ProfileIdc {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     const ALL_CHROMA: [ChromaFormatIdc; 4] = [
         ChromaFormatIdc::Monochrome,
         ChromaFormatIdc::Yuv420,
         ChromaFormatIdc::Yuv422,
         ChromaFormatIdc::Yuv444,
     ];
-
     #[test]
     fn bitrate_factors_match_table_a2() {
         let factor = |value| ProfileIdc::from_bits(value).bitrate_factor_milli();
@@ -147,7 +142,6 @@ mod tests {
         );
         assert_eq!([5, 30, 31].map(factor), [None; 3]);
     }
-
     #[test]
     fn allowed_chroma_sets_match_table_a1() {
         for value in 0..=31 {

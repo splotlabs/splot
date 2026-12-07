@@ -3,24 +3,13 @@
 
 //! Curated parallel-iteration prelude.
 //!
-//! Re-exports the Rayon parallel-iterator traits that downstream codec crates
-//! need to write data-parallel loops — **without** taking a direct `rayon`
-//! dependency (which the concurrency policy forbids outside `splot-parallel`).
-//! This is the *only* sanctioned way for `splot-encode`, `splot-decode`, and
-//! future codec crates to reach Rayon's parallel iterators.
+//! Re-exports the Rayon parallel-iterator traits that downstream codec crates need to write data-parallel loops — **without** taking a direct `rayon` dependency (which the concurrency policy forbids outside `splot-parallel`). This is the *only* sanctioned way for `splot-encode`, `splot-decode`, and future codec crates to reach Rayon's parallel iterators.
 //!
 //! # Required usage
 //!
-//! Parallel iterators must be driven inside [`crate::WorkerPool::install`] so the
-//! work runs on the context's configured pool (sized by `--threads`) instead of
-//! Rayon's implicit **global** pool. A parallel iterator written at the top level
-//! — outside `install` — silently runs on the global pool and will not scale with
-//! the configured worker count; `cargo xtask check-concurrency-policy` flags this.
+//! Parallel iterators must be driven inside [`crate::WorkerPool::install`] so the work runs on the context's configured pool (sized by `--threads`) instead of Rayon's implicit **global** pool. A parallel iterator written at the top level — outside `install` — silently runs on the global pool and will not scale with the configured worker count; `cargo xtask check-concurrency-policy` flags this.
 //!
-//! For deterministic output regardless of thread count, prefer the *indexed*
-//! iterators ([`IndexedParallelIterator`]) and collect into an ordered container
-//! (results land in stable index order), rather than reducing in completion order
-//! or mutating shared state.
+//! For deterministic output regardless of thread count, prefer the *indexed* iterators ([`IndexedParallelIterator`]) and collect into an ordered container (results land in stable index order), rather than reducing in completion order or mutating shared state.
 //!
 //! ```
 //! use splot_parallel::prelude::*;

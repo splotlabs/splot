@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Frame-header loop-filter parameters: `deblocking_filter_params()` (§ 5.18.5.2),
-//! `gdf_params()` (§ 5.18.7.9), and `cdef_params()` (§ 5.18.7.10).
+//! Frame-header loop-filter parameters: `deblocking_filter_params()` (§ 5.18.5.2), `gdf_params()` (§ 5.18.7.9), and `cdef_params()` (§ 5.18.7.10).
 
 use crate::bitio::BitReader;
 use crate::error::{Error, Result};
@@ -10,7 +9,7 @@ use crate::headers::sequence::{
     CdefOnSkipTxfm, SequenceFilterConfig, SequenceHeader, SuperblockSize,
 };
 use crate::hls::MultiFrameHeaderRecord;
-use crate::syntax::{NoopObserver, SyntaxObserver, SyntaxReader};
+use crate::syntax::{SyntaxObserver, SyntaxReader};
 
 const GDF_MIN_SIZE: u32 = 128;
 const MI_SIZE: u32 = 4;
@@ -30,11 +29,9 @@ const fn block_width(sb_size: SuperblockSize) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DeblockingFilterParams {
-    /// `allow_df_sub_pu`: enables prediction-subunit edges in the deblocking process
-    /// (§ 5.18.5.2 / § 7.17.2). Inferred `false` when the syntax gate is closed.
+    /// `allow_df_sub_pu`: enables prediction-subunit edges in the deblocking process (§ 5.18.5.2 / § 7.17.2).
     pub allow_df_sub_pu: bool,
-    /// `apply_deblocking_filter[0..4]`: luma vertical/horizontal and chroma
-    /// vertical/horizontal enable flags (§ 5.18.5.2).
+    /// `apply_deblocking_filter[0..4]`: luma vertical/horizontal and chroma vertical/horizontal enable flags (§ 5.18.5.2).
     pub apply_deblocking_filter: [bool; 4],
     /// `df_delta_q_present[0..4]`: whether each `df_delta_q[i]` was signalled.
     pub df_delta_q_present: [bool; 4],
@@ -61,8 +58,7 @@ impl DeblockingFilterParams {
 /// Parsed `gdf_params()` (AV2 v1.0.0 § 5.18.7.9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct GdfParams {
-    /// `gdf_frame_enable`: `0` when `CodedLossless || !enable_gdf`, inferred `1` for a
-    /// single picture, else read (§ 5.18.7.9).
+    /// `gdf_frame_enable`: `0` when `CodedLossless || !enable_gdf`, inferred `1` for a single picture, else read (§ 5.18.7.9).
     pub gdf_frame_enable: bool,
     /// `gdf_per_block`: read only when the frame exceeds `gdfBlkSize` or loop-filtering across tiles is disabled in a multi-tile frame, else inferred `0` (§ 5.18.7.9). `None` when GDF is not frame-enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -80,13 +76,11 @@ pub struct GdfParams {
 pub struct CdefStrengthSet {
     /// Primary luma strength derived from the packed AVM CDEF strength value.
     pub y_pri_strength: u8,
-    /// Secondary luma strength derived from the packed AVM CDEF strength value, with the
-    /// `3 -> 4` remap applied.
+    /// Secondary luma strength derived from the packed AVM CDEF strength value, with the `3 -> 4` remap applied.
     pub y_sec_strength: u8,
     /// Primary chroma strength derived from the packed AVM CDEF strength value.
     pub uv_pri_strength: u8,
-    /// Secondary chroma strength derived from the packed AVM CDEF strength value, with the
-    /// `3 -> 4` remap applied.
+    /// Secondary chroma strength derived from the packed AVM CDEF strength value, with the `3 -> 4` remap applied.
     pub uv_sec_strength: u8,
 }
 
@@ -176,22 +170,18 @@ impl serde::Serialize for CdefStrengthSets {
 /// Parsed `cdef_params()` (AV2 v1.0.0 § 5.18.7.10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct CdefParams {
-    /// `cdef_frame_enable`: `0` when `CodedLossless || !enable_cdef`, inferred `1` for
-    /// a single picture, else read (§ 5.18.7.10).
+    /// `cdef_frame_enable`: `0` when `CodedLossless || !enable_cdef`, inferred `1` for a single picture, else read (§ 5.18.7.10).
     pub cdef_frame_enable: bool,
-    /// `CdefDamping = cdef_damping_minus_3 + 3`, present only when CDEF is
-    /// frame-enabled.
+    /// `CdefDamping = cdef_damping_minus_3 + 3`, present only when CDEF is frame-enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cdef_damping: Option<u8>,
-    /// `CdefStrengths = cdef_strengths_minus_1 + 1`, present only when CDEF is
-    /// frame-enabled.
+    /// `CdefStrengths = cdef_strengths_minus_1 + 1`, present only when CDEF is frame-enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cdef_strengths: Option<u8>,
     /// `cdef_on_skip_txfm_frame_enable`, present only when CDEF is frame-enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cdef_on_skip_txfm_frame_enable: Option<bool>,
-    /// The `CdefStrengths` parsed strength sets, present only when CDEF is
-    /// frame-enabled.
+    /// The `CdefStrengths` parsed strength sets, present only when CDEF is frame-enabled.
     #[serde(skip_serializing_if = "CdefStrengthSets::is_empty")]
     pub strengths: CdefStrengthSets,
 }
@@ -238,27 +228,22 @@ pub(crate) fn parse_deblocking_filter_params_with_reader<O: SyntaxObserver>(
                 df_delta_q: [0; 4],
             });
         }
-
-        let allow_df_sub_pu = if read_allow_df_sub_pu {
-            sr.read_flag("allow_df_sub_pu")?
-        } else {
-            sr.inferred_bool("allow_df_sub_pu", "!read_allow_df_sub_pu", false);
-            false
-        };
-
+        let allow_df_sub_pu = sr.read_flag_or(
+            read_allow_df_sub_pu,
+            "allow_df_sub_pu",
+            "!read_allow_df_sub_pu",
+            false,
+        )?;
         let mut apply_deblocking_filter = [false; 4];
         if let Some(view) = mfh.filter(|view| view.mfh_deblocking_filter_update) {
             apply_deblocking_filter[0] = view.mfh_apply_deblocking_filter[0];
             apply_deblocking_filter[1] = view.mfh_apply_deblocking_filter[1];
-            sr.inferred_bool(
-                "apply_deblocking_filter[0]",
+            sr.inferred_bools(
                 "mfh_deblocking_filter_update",
-                apply_deblocking_filter[0],
-            );
-            sr.inferred_bool(
-                "apply_deblocking_filter[1]",
-                "mfh_deblocking_filter_update",
-                apply_deblocking_filter[1],
+                &[
+                    ("apply_deblocking_filter[0]", apply_deblocking_filter[0]),
+                    ("apply_deblocking_filter[1]", apply_deblocking_filter[1]),
+                ],
             );
             if num_planes > 1 && (apply_deblocking_filter[0] || apply_deblocking_filter[1]) {
                 apply_deblocking_filter[2] = view.mfh_apply_deblocking_filter[2];
@@ -272,7 +257,6 @@ pub(crate) fn parse_deblocking_filter_params_with_reader<O: SyntaxObserver>(
                 apply_deblocking_filter[3] = sr.read_flag("apply_deblocking_filter[3]")?;
             }
         }
-
         let df_par_bits = u32::from(df_par_bits_minus_2) + 2;
         if df_par_bits > 32 {
             let err = Error::BitWidthTooLarge {
@@ -282,7 +266,6 @@ pub(crate) fn parse_deblocking_filter_params_with_reader<O: SyntaxObserver>(
             return sr.fail(sr.rel_bit(), Some("df_delta_q"), err);
         }
         let half = 1u32 << (df_par_bits - 1);
-
         let mut df_delta_q_present = [false; 4];
         let mut df_delta_q = [0i32; 4];
         for i in 0..4 {
@@ -306,7 +289,6 @@ pub(crate) fn parse_deblocking_filter_params_with_reader<O: SyntaxObserver>(
                 df_delta_q[i] = 0;
             }
         }
-
         Ok(DeblockingFilterParams {
             allow_df_sub_pu,
             apply_deblocking_filter,
@@ -316,8 +298,7 @@ pub(crate) fn parse_deblocking_filter_params_with_reader<O: SyntaxObserver>(
     })
 }
 
-/// The frame-level interpolation filter selected by `read_interpolation_filter()`
-/// (AV2 v1.0.0 § 5.18.5.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-5-1`).
+/// The frame-level interpolation filter selected by `read_interpolation_filter()` (AV2 v1.0.0 § 5.18.5.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-5-1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InterpolationFilter {
@@ -346,8 +327,6 @@ impl InterpolationFilter {
         }
     }
 
-    /// Maps the explicit `interpolation_filter` `f(2)` value (`0..3`) to its fixed
-    /// filter (AV2 § 5.18.5.1).
     const fn from_fixed_code(code: u32) -> Self {
         match code & 0x3 {
             0 => Self::Eighttap,
@@ -358,8 +337,7 @@ impl InterpolationFilter {
     }
 }
 
-/// Parses `read_interpolation_filter()` (AV2 v1.0.0 § 5.18.5.1,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-5-1`).
+/// Parses `read_interpolation_filter()` (AV2 v1.0.0 § 5.18.5.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-5-1`).
 ///
 /// ```text
 /// read_interpolation_filter( ) {
@@ -372,16 +350,12 @@ impl InterpolationFilter {
 /// }
 /// ```
 ///
-/// No reference-frame state gates this read, so it parses on the inter path once
-/// reached.
+/// No reference-frame state gates this read, so it parses on the inter path once reached.
 ///
 /// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload
-/// ends before the `is_filter_switchable` bit or the `interpolation_filter` `f(2)` value.
+/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends before the `is_filter_switchable` bit or the `interpolation_filter` `f(2)` value.
 pub fn read_interpolation_filter(reader: &mut BitReader<'_>) -> Result<InterpolationFilter> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    read_interpolation_filter_with_reader(&mut sr)
+    SyntaxReader::with_noop(reader, |sr| read_interpolation_filter_with_reader(sr))
 }
 
 pub(crate) fn read_interpolation_filter_with_reader<O: SyntaxObserver>(
@@ -399,8 +373,7 @@ pub(crate) fn read_interpolation_filter_with_reader<O: SyntaxObserver>(
     })
 }
 
-/// Geometry inputs for the `gdf_per_block` gate of `gdf_params()` (AV2 v1.0.0
-/// § 5.18.7.9), derived from the parsed `tile_info()` and frame `SbSize`.
+/// Geometry inputs for the `gdf_per_block` gate of `gdf_params()` (AV2 v1.0.0 § 5.18.7.9), derived from the parsed `tile_info()` and frame `SbSize`.
 #[derive(Debug, Clone, Copy)]
 pub struct GdfGeometry<'a> {
     /// The frame `SbSize` (§ 5.18.2): selects `Block_Width[SbSize]` for `gdfBlkSize`.
@@ -419,8 +392,7 @@ pub struct GdfGeometry<'a> {
     pub mi_row_starts: &'a [u32],
 }
 
-/// Derives `GdfBlkSize` from `gdf_params()` (AV2 v1.0.0 § 5.18.7.9,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-9`).
+/// Derives `GdfBlkSize` from `gdf_params()` (AV2 v1.0.0 § 5.18.7.9, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-7-9`).
 #[must_use]
 pub fn gdf_block_size(gdf_unit_matches_sb_size: bool, geometry: GdfGeometry<'_>) -> u32 {
     let sb_block_width = block_width(geometry.sb_size);
@@ -454,7 +426,6 @@ pub fn gdf_block_size(gdf_unit_matches_sb_size: bool, geometry: GdfGeometry<'_>)
 #[inline]
 pub fn gdf_per_block_is_coded(filter: &SequenceFilterConfig, geometry: GdfGeometry<'_>) -> bool {
     let gdf_blk_size = gdf_block_size(filter.gdf_unit_matches_sb_size, geometry);
-
     let frame_exceeds_block = geometry.mi_cols.saturating_mul(MI_SIZE) > gdf_blk_size
         || geometry.mi_rows.saturating_mul(MI_SIZE) > gdf_blk_size;
     let multi_tile = geometry.tile_rows > 1 || geometry.tile_cols > 1;
@@ -471,9 +442,9 @@ pub fn parse_gdf_params(
     seq: &SequenceHeader,
     geometry: GdfGeometry<'_>,
 ) -> Result<GdfParams> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_gdf_params_with_reader(&mut sr, coded_lossless, seq, geometry)
+    SyntaxReader::with_noop(reader, |sr| {
+        parse_gdf_params_with_reader(sr, coded_lossless, seq, geometry)
+    })
 }
 
 pub(crate) fn parse_gdf_params_with_reader<O: SyntaxObserver>(
@@ -489,11 +460,13 @@ pub(crate) fn parse_gdf_params_with_reader<O: SyntaxObserver>(
         let gdf_frame_enable = if coded_lossless || !filter.enable_gdf {
             sr.inferred_bool("gdf_frame_enable", "CodedLossless || !enable_gdf", false);
             false
-        } else if seq.general.single_picture_header_flag {
-            sr.inferred_bool("gdf_frame_enable", "single_picture_header_flag", true);
-            true
         } else {
-            sr.read_flag("gdf_frame_enable")?
+            sr.read_flag_or(
+                !seq.general.single_picture_header_flag,
+                "gdf_frame_enable",
+                "single_picture_header_flag",
+                true,
+            )?
         };
         if !gdf_frame_enable {
             return Ok(GdfParams {
@@ -503,17 +476,14 @@ pub(crate) fn parse_gdf_params_with_reader<O: SyntaxObserver>(
                 gdf_pic_scale_idx: None,
             });
         }
-
-        let gdf_per_block = if gdf_per_block_is_coded(filter, geometry) {
-            sr.read_flag("gdf_per_block")?
-        } else {
-            sr.inferred_bool("gdf_per_block", "!gdf_per_block_is_coded", false);
-            false
-        };
-
+        let gdf_per_block = sr.read_flag_or(
+            gdf_per_block_is_coded(filter, geometry),
+            "gdf_per_block",
+            "!gdf_per_block_is_coded",
+            false,
+        )?;
         let gdf_pic_qc_idx = sr.read_bits_u8("gdf_pic_qc_idx", 2)?;
         let gdf_pic_scale_idx = sr.read_bits_u8("gdf_pic_scale_idx", 2)?;
-
         Ok(GdfParams {
             gdf_frame_enable: true,
             gdf_per_block: Some(gdf_per_block),
@@ -532,9 +502,9 @@ pub fn parse_cdef_params(
     coded_lossless: bool,
     seq: &SequenceHeader,
 ) -> Result<CdefParams> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_cdef_params_with_reader(&mut sr, coded_lossless, seq)
+    SyntaxReader::with_noop(reader, |sr| {
+        parse_cdef_params_with_reader(sr, coded_lossless, seq)
+    })
 }
 
 pub(crate) fn parse_cdef_params_with_reader<O: SyntaxObserver>(
@@ -550,11 +520,13 @@ pub(crate) fn parse_cdef_params_with_reader<O: SyntaxObserver>(
         let cdef_frame_enable = if coded_lossless || !filter.enable_cdef {
             sr.inferred_bool("cdef_frame_enable", "CodedLossless || !enable_cdef", false);
             false
-        } else if seq.general.single_picture_header_flag {
-            sr.inferred_bool("cdef_frame_enable", "single_picture_header_flag", true);
-            true
         } else {
-            sr.read_flag("cdef_frame_enable")?
+            sr.read_flag_or(
+                !seq.general.single_picture_header_flag,
+                "cdef_frame_enable",
+                "single_picture_header_flag",
+                true,
+            )?
         };
         if !cdef_frame_enable {
             return Ok(CdefParams {
@@ -565,10 +537,8 @@ pub(crate) fn parse_cdef_params_with_reader<O: SyntaxObserver>(
                 strengths: CdefStrengthSets::empty(),
             });
         }
-
         let cdef_damping = sr.read_bits_u8("cdef_damping_minus_3", 2)? + 3;
         let cdef_strengths = sr.read_bits_u8("cdef_strengths_minus_1", 3)? + 1;
-
         let cdef_on_skip_txfm_frame_enable = match filter.cdef_on_skip_txfm {
             CdefOnSkipTxfm::Adaptive => sr.read_flag("cdef_on_skip_txfm_frame_enable")?,
             CdefOnSkipTxfm::AlwaysOn => {
@@ -588,7 +558,6 @@ pub(crate) fn parse_cdef_params_with_reader<O: SyntaxObserver>(
                 false
             }
         };
-
         let mut strength_values = [CdefStrengthSet::default(); MAX_CDEF_STRENGTH_SETS];
         for (i, slot) in strength_values
             .iter_mut()
@@ -624,7 +593,6 @@ pub(crate) fn parse_cdef_params_with_reader<O: SyntaxObserver>(
             values: strength_values,
             len: cdef_strengths,
         };
-
         Ok(CdefParams {
             cdef_frame_enable: true,
             cdef_damping: Some(cdef_damping),
@@ -662,11 +630,9 @@ mod tests {
     use crate::span::ByteOffset;
     use crate::test_bits::Bits;
     use crate::test_support::{base_geometry, base_seq};
-
     fn reader(data: &[u8]) -> BitReader<'_> {
         BitReader::new(data, ByteOffset::new(0))
     }
-
     fn base_filter() -> SequenceHeader {
         let mut seq = base_seq();
         let f = seq.filter.as_mut().unwrap();
@@ -675,14 +641,12 @@ mod tests {
         f.cdef_on_skip_txfm = CdefOnSkipTxfm::Adaptive;
         seq
     }
-
     fn mfh_deblock(update: bool, apply: [bool; 4]) -> MultiFrameHeaderRecord {
         let mut rec = MultiFrameHeaderRecord::minimal(MfhId::from_raw(1), SequenceHeaderId::ZERO);
         rec.mfh_deblocking_filter_update = update;
         rec.mfh_apply_deblocking_filter = apply;
         rec
     }
-
     #[test]
     fn deblocking_coded_lossless_reads_no_bits() {
         let mut r = reader(&[]);
@@ -691,18 +655,10 @@ mod tests {
         assert_eq!(params.df_delta_q, [0; 4]);
         assert_eq!(r.consumed_bits(), 0);
     }
-
     #[test]
     fn deblocking_direct_reads_apply_and_delta_q() {
         let mut bits = Bits::default();
-        bits.bit(1); // apply_deblocking_filter[0]
-        bits.bit(0); // apply_deblocking_filter[1]
-        bits.bit(1); // apply_deblocking_filter[2]
-        bits.bit(0); // apply_deblocking_filter[3]
-        bits.bit(1); // df_delta_q_present[0]
-        bits.f(3, 2); // df_delta_q[0]
-        bits.bit(1); // df_delta_q_present[2]
-        bits.f(0, 2); // df_delta_q[2]
+        crate::test_bits::tbits! { bits; raw("10101"), f(3, 2), bit(1), f(0, 2) }
         let data = bits.into_bytes();
         let mut r = reader(&data);
         let params = parse_deblocking_filter_params(&mut r, false, 3, 0, false, None).unwrap();
@@ -710,16 +666,10 @@ mod tests {
         assert_eq!(params.df_delta_q_present, [true, false, true, false]);
         assert_eq!(params.df_delta_q, [1, 0, -2, 0]);
     }
-
     #[test]
     fn deblocking_inter_reads_allow_df_sub_pu_before_apply() {
         let mut bits = Bits::default();
-        bits.bit(1); // allow_df_sub_pu
-        bits.bit(1); // apply_deblocking_filter[0]
-        bits.bit(0); // apply_deblocking_filter[1]
-        bits.bit(0); // apply_deblocking_filter[2]
-        bits.bit(0); // apply_deblocking_filter[3]
-        bits.bit(0); // df_delta_q_present[0]
+        bits.raw("110000");
         let data = bits.into_bytes();
         let mut r = reader(&data);
         let params = parse_deblocking_filter_params(&mut r, false, 3, 0, true, None).unwrap();
@@ -727,15 +677,10 @@ mod tests {
         assert_eq!(params.apply_deblocking_filter, [true, false, false, false]);
         assert_eq!(r.consumed_bits(), 6);
     }
-
     #[test]
     fn deblocking_intra_skips_allow_df_sub_pu() {
         let mut bits = Bits::default();
-        bits.bit(1); // apply_deblocking_filter[0]
-        bits.bit(0); // apply_deblocking_filter[1]
-        bits.bit(0); // apply_deblocking_filter[2]
-        bits.bit(0); // apply_deblocking_filter[3]
-        bits.bit(0); // df_delta_q_present[0]
+        bits.raw("10000");
         let data = bits.into_bytes();
         let mut r = reader(&data);
         let params = parse_deblocking_filter_params(&mut r, false, 3, 0, false, None).unwrap();
@@ -743,15 +688,10 @@ mod tests {
         assert_eq!(params.apply_deblocking_filter, [true, false, false, false]);
         assert_eq!(r.consumed_bits(), 5);
     }
-
     #[test]
     fn deblocking_index_one_absent_delta_inherits_index_zero() {
         let mut bits = Bits::default();
-        bits.bit(1); // apply[0]
-        bits.bit(1); // apply[1]
-        bits.bit(1); // df_delta_q_present[0]
-        bits.f(3, 2); // df_delta_q[0] f(2) == 3 -> 3 - 2 == 1
-        bits.bit(0); // df_delta_q_present[1] == 0 -> DfDeltaQ[1] = DfDeltaQ[0] == 1
+        crate::test_bits::tbits! { bits; raw("111"), f(3, 2), bit(0) }
         let data = bits.into_bytes();
         let mut r = reader(&data);
         let params = parse_deblocking_filter_params(&mut r, false, 1, 0, false, None).unwrap();
@@ -759,28 +699,21 @@ mod tests {
         assert_eq!(params.df_delta_q_present, [true, false, false, false]);
         assert_eq!(params.df_delta_q, [1, 1, 0, 0]);
     }
-
     #[test]
     fn deblocking_monochrome_skips_chroma_pair() {
         let mut bits = Bits::default();
-        bits.bit(1); // apply[0]
-        bits.bit(1); // apply[1]
-        bits.bit(0); // df_delta_q_present[0]
-        bits.bit(0); // df_delta_q_present[1]
+        bits.raw("1100");
         let data = bits.into_bytes();
         let mut r = reader(&data);
         let params = parse_deblocking_filter_params(&mut r, false, 1, 0, false, None).unwrap();
         assert_eq!(params.apply_deblocking_filter, [true, true, false, false]);
         assert_eq!(params.df_delta_q, [0; 4]);
     }
-
     #[test]
     fn deblocking_mfh_update_copies_apply_no_bits() {
         let mfh = mfh_deblock(true, [true, false, true, true]);
         let mut bits = Bits::default();
-        bits.bit(0); // df_delta_q_present[0]
-        bits.bit(0); // df_delta_q_present[2]
-        bits.bit(0); // df_delta_q_present[3]
+        bits.raw("000");
         let data = bits.into_bytes();
         let mut r = reader(&data);
         let params =
@@ -789,13 +722,11 @@ mod tests {
         assert_eq!(params.df_delta_q, [0; 4]);
         assert_eq!(r.consumed_bits(), 3);
     }
-
     #[test]
     fn deblocking_mfh_update_zero_reads_apply_from_bitstream() {
         let mfh = mfh_deblock(false, [true, true, true, true]);
         let mut bits = Bits::default();
-        bits.bit(0); // apply[0]
-        bits.bit(0); // apply[1]
+        bits.raw("00");
         let data = bits.into_bytes();
         let mut r = reader(&data);
         let params =
@@ -803,7 +734,6 @@ mod tests {
         assert_eq!(params.apply_deblocking_filter, [false; 4]);
         assert_eq!(r.consumed_bits(), 2);
     }
-
     #[test]
     fn deblocking_eof_is_structured_error() {
         let mut r = reader(&[]);
@@ -812,7 +742,6 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn deblocking_eof_at_allow_df_sub_pu_is_structured_error() {
         let mut r = reader(&[]);
@@ -821,20 +750,15 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn deblocking_df_par_bits_widens_delta_q_read() {
         let mut bits = Bits::default();
-        bits.bit(1); // apply[0]
-        bits.bit(0); // apply[1]
-        bits.bit(1); // df_delta_q_present[0]
-        bits.f(20, 5); // df_delta_q[0] == 20 -> 20 - 16 == 4
+        crate::test_bits::tbits! { bits; raw("101"), f(20, 5) }
         let data = bits.into_bytes();
         let mut r = reader(&data);
         let params = parse_deblocking_filter_params(&mut r, false, 1, 3, false, None).unwrap();
         assert_eq!(params.df_delta_q[0], 4);
     }
-
     #[test]
     fn deblocking_oversized_df_par_bits_is_structured_error_not_panic() {
         let data = [0xFFu8; 16];
@@ -848,31 +772,25 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn deblocking_max_width_df_par_bits_reads_without_overflow_panic() {
         let mut bits = Bits::default();
-        bits.bit(1); // apply[0]
-        bits.bit(0); // apply[1]
-        bits.bit(1); // df_delta_q_present[0]
-        bits.f(1, 32); // df_delta_q[0] == 1 -> 1 - 2^31 == i32::MIN + 1
+        crate::test_bits::tbits! { bits; raw("101"), f(1, 32) }
         let data = bits.into_bytes();
         let mut r = reader(&data);
         let params = parse_deblocking_filter_params(&mut r, false, 1, 30, false, None).unwrap();
         assert_eq!(params.df_delta_q[0], (1i64 - (1i64 << 31)) as i32);
     }
-
     #[test]
     fn interpolation_filter_switchable_reads_one_bit() {
         let mut bits = Bits::default();
-        bits.bit(1); // is_filter_switchable
+        bits.bit(1);
         let data = bits.into_bytes();
         let mut r = reader(&data);
         let filter = read_interpolation_filter(&mut r).unwrap();
         assert_eq!(filter, InterpolationFilter::Switchable);
         assert_eq!(r.consumed_bits(), 1);
     }
-
     #[test]
     fn interpolation_filter_fixed_reads_two_bit_code() {
         for (code, expected) in [
@@ -882,8 +800,7 @@ mod tests {
             (3, InterpolationFilter::Bilinear),
         ] {
             let mut bits = Bits::default();
-            bits.bit(0); // is_filter_switchable
-            bits.f(code, 2); // interpolation_filter
+            crate::test_bits::tbits! { bits; bit(0), f(code, 2) }
             let data = bits.into_bytes();
             let mut r = reader(&data);
             let filter = read_interpolation_filter(&mut r).unwrap();
@@ -891,7 +808,6 @@ mod tests {
             assert_eq!(r.consumed_bits(), 3);
         }
     }
-
     #[test]
     fn interpolation_filter_eof_is_structured_error() {
         let data: [u8; 0] = [];
@@ -901,10 +817,8 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn gdf_and_cdef_cases() {
-        // GDF: lossless, disabled, single-picture, frame_enable=0, small tile, EOF
         assert!(
             !parse_gdf_params(&mut reader(&[]), true, &base_filter(), base_geometry())
                 .unwrap()
@@ -917,13 +831,10 @@ mod tests {
                 .unwrap()
                 .gdf_frame_enable
         );
-
         let mut seq_sp = base_filter();
         seq_sp.general.single_picture_header_flag = true;
         let mut bits = Bits::default();
-        bits.bit(1);
-        bits.f(2, 2);
-        bits.f(1, 2);
+        crate::test_bits::tbits! { bits; bit(1), f(2, 2), f(1, 2) }
         let gdf = parse_gdf_params(
             &mut reader(&bits.into_bytes()),
             false,
@@ -940,7 +851,6 @@ mod tests {
             ),
             (true, Some(true), Some(2), Some(1))
         );
-
         let mut bits = Bits::default();
         bits.bit(0);
         let gdf = parse_gdf_params(
@@ -951,7 +861,6 @@ mod tests {
         )
         .unwrap();
         assert!(!gdf.gdf_frame_enable && gdf.gdf_per_block.is_none());
-
         let small = GdfGeometry {
             sb_size: SuperblockSize::Block128x128,
             mi_cols: 32,
@@ -962,9 +871,7 @@ mod tests {
             mi_row_starts: &[0],
         };
         let mut bits = Bits::default();
-        bits.bit(1);
-        bits.f(0, 2);
-        bits.f(0, 2);
+        crate::test_bits::tbits! { bits; bit(1), f(0, 2), f(0, 2) }
         let data = bits.into_bytes();
         let mut rd = reader(&data);
         assert_eq!(
@@ -978,8 +885,6 @@ mod tests {
             parse_gdf_params(&mut reader(&[]), false, &base_filter(), base_geometry()),
             Err(Error::UnexpectedEof { .. })
         ));
-
-        // CDEF: lossless, disabled, strength sets, max strength, monochrome, skip_txfm modes, single-picture, EOF
         assert!(
             !parse_cdef_params(&mut reader(&[]), true, &base_filter())
                 .unwrap()
@@ -992,22 +897,10 @@ mod tests {
                 .unwrap()
                 .cdef_frame_enable
         );
-
         let mut bits = Bits::default();
-        bits.bit(1);
-        bits.f(1, 2);
-        bits.f(1, 3);
-        bits.bit(1);
-        bits.bit(0);
-        bits.f(9, 4);
-        bits.f(3, 2);
-        bits.bit(1);
-        bits.f(2, 2);
-        bits.bit(1);
-        bits.f(1, 2);
-        bits.bit(0);
-        bits.f(5, 4);
-        bits.f(3, 2);
+        crate::test_bits::tbits! { bits; bit(1), f(1, 2), f(1, 3), raw("10"), f(9, 4) }
+        crate::test_bits::tbits! { bits; f(3, 2), bit(1), f(2, 2), bit(1), f(1, 2), bit(0) }
+        crate::test_bits::tbits! { bits; f(5, 4), f(3, 2) }
         let cdef =
             parse_cdef_params(&mut reader(&bits.into_bytes()), false, &base_filter()).unwrap();
         assert_eq!(
@@ -1038,16 +931,10 @@ mod tests {
             ),
             (0, 1, 5, 4)
         );
-
         let mut bits = Bits::default();
-        bits.f(0, 2);
-        bits.f(7, 3);
-        bits.bit(1);
+        crate::test_bits::tbits! { bits; f(0, 2), f(7, 3), bit(1) }
         for _ in 0..MAX_CDEF_STRENGTH_SETS {
-            bits.bit(1);
-            bits.f(0, 2);
-            bits.bit(1);
-            bits.f(0, 2);
+            crate::test_bits::tbits! { bits; bit(1), f(0, 2), bit(1), f(0, 2) }
         }
         let cdef = parse_cdef_params(&mut reader(&bits.into_bytes()), false, &seq_sp).unwrap();
         assert_eq!(
@@ -1072,17 +959,11 @@ mod tests {
             ),
             "[CdefStrengthSet { y_pri_strength: 1, y_sec_strength: 2, uv_pri_strength: 3, uv_sec_strength: 4 }]"
         );
-
         let mut seq_mono = base_filter();
         seq_mono.general.chroma_format_idc = ChromaFormatIdc::Monochrome;
         let mut bits = Bits::default();
-        bits.bit(1);
-        bits.f(0, 2);
-        bits.f(0, 3);
-        bits.bit(1);
-        bits.bit(0);
-        bits.f(7, 4);
-        bits.f(1, 2);
+        crate::test_bits::tbits! { bits; bit(1), f(0, 2), f(0, 3), raw("10"), f(7, 4) }
+        crate::test_bits::tbits! { bits; f(1, 2) }
         let cdef = parse_cdef_params(&mut reader(&bits.into_bytes()), false, &seq_mono).unwrap();
         assert_eq!(
             (
@@ -1091,15 +972,9 @@ mod tests {
             ),
             (7, 0)
         );
-
         let mut bits = Bits::default();
-        bits.bit(1);
-        bits.f(0, 2);
-        bits.f(0, 3);
-        bits.bit(1);
-        bits.f(0, 2);
-        bits.bit(1);
-        bits.f(0, 2);
+        crate::test_bits::tbits! { bits; bit(1), f(0, 2), f(0, 3), bit(1), f(0, 2), bit(1) }
+        crate::test_bits::tbits! { bits; f(0, 2) }
         let data = bits.into_bytes();
         for (mode, expected) in [
             (CdefOnSkipTxfm::AlwaysOn, true),
@@ -1114,28 +989,17 @@ mod tests {
                 Some(expected)
             );
         }
-
         let mut bits = Bits::default();
-        bits.f(0, 2);
-        bits.f(0, 3);
-        bits.bit(1);
-        bits.bit(1);
-        bits.f(0, 2);
-        bits.bit(1);
-        bits.f(0, 2);
+        crate::test_bits::tbits! { bits; f(0, 2), f(0, 3), raw("11"), f(0, 2), bit(1) }
+        crate::test_bits::tbits! { bits; f(0, 2) }
         let cdef = parse_cdef_params(&mut reader(&bits.into_bytes()), false, &seq_sp).unwrap();
         assert!(cdef.cdef_frame_enable && cdef.cdef_strengths == Some(1));
         assert!(matches!(
             parse_cdef_params(&mut reader(&[]), false, &base_filter()),
             Err(Error::UnexpectedEof { .. })
         ));
-
         let mut bits = Bits::default();
-        bits.bit(1);
-        bits.f(0, 2);
-        bits.f(7, 3);
-        bits.bit(1);
-        bits.bit(1);
+        crate::test_bits::tbits! { bits; bit(1), f(0, 2), f(7, 3), raw("11") }
         assert!(matches!(
             parse_cdef_params(&mut reader(&bits.into_bytes()), false, &base_filter()),
             Err(Error::UnexpectedEof { .. })
@@ -1151,7 +1015,6 @@ mod proptests {
     use crate::span::ByteOffset;
     use crate::test_support::base_seq;
     use proptest::prelude::*;
-
     fn arbitrary_skip_txfm() -> impl Strategy<Value = CdefOnSkipTxfm> {
         prop_oneof![
             Just(CdefOnSkipTxfm::Adaptive),
@@ -1159,7 +1022,6 @@ mod proptests {
             Just(CdefOnSkipTxfm::Disabled)
         ]
     }
-
     fn arbitrary_sb_size() -> impl Strategy<Value = SuperblockSize> {
         prop_oneof![
             Just(SuperblockSize::Block64x64),
@@ -1167,7 +1029,6 @@ mod proptests {
             Just(SuperblockSize::Block256x256)
         ]
     }
-
     proptest! {
         #[test]
         fn parse_deblocking_never_panics(
@@ -1187,7 +1048,6 @@ mod proptests {
             let mut reader = BitReader::new(&data, ByteOffset::new(0));
             let _ = parse_deblocking_filter_params(&mut reader, coded_lossless, num_planes, df_par_bits_minus_2, read_allow_df_sub_pu, rec.as_ref());
         }
-
         #[test]
         fn parse_gdf_never_panics(
             data in proptest::collection::vec(any::<u8>(), 0..32),
@@ -1215,7 +1075,6 @@ mod proptests {
             let mut reader = BitReader::new(&data, ByteOffset::new(0));
             let _ = parse_gdf_params(&mut reader, coded_lossless, &seq, geometry);
         }
-
         #[test]
         fn parse_cdef_never_panics(
             data in proptest::collection::vec(any::<u8>(), 0..48),

@@ -3,9 +3,7 @@
 
 //! `splot` — a thin command-line interface over the `splot-*` library crates.
 //!
-//! This binary only parses arguments, reads/writes files,
-//! and calls into the libraries. All codec and validation logic lives in the
-//! library crates.
+//! This binary only parses arguments, reads/writes files, and calls into the libraries. All codec and validation logic lives in the library crates.
 
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -53,7 +51,6 @@ enum Command {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-
     // Decode and encode recurse through the partition walk; the main thread's
     // stack is platform-sized, so only those commands run on a worker-sized one.
     let result = match cli.command {
@@ -71,7 +68,6 @@ fn main() -> ExitCode {
         Command::Mux(args) => commands::mux::run(&args),
         Command::Explain(args) => commands::explain::run(&args),
     };
-
     match result {
         Ok(code) => code,
         Err(error) => {

@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 `seg_info(numSegments)` writer — the inverse of the § 5.4.9
-//! `seg_info()` parser ([`crate::segment::parse_seg_info`];
-//! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-9`) (`ENC-BITSTREAM-WRITER`).
+//! AV2 `seg_info(numSegments)` writer — the inverse of the § 5.4.9 `seg_info()` parser ([`crate::segment::parse_seg_info`]; `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-9`) (`ENC-BITSTREAM-WRITER`).
 
 use crate::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature, SegmentInfo};
 use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteError, WriteResult};
+use crate::write::error::{WriteResult, reject_seq};
 
 const SEGMENTATION_FEATURE_BITS: [u32; SEG_LVL_MAX] = [9, 0, 0];
 
@@ -20,85 +18,43 @@ const SEGMENTATION_FEATURE_MAX: [i32; SEG_LVL_MAX] = [MAXQ_BITS, 0, 0];
 /// Writes `seg_info(numSegments)` (AV2 v1.0.0 § 5.4.9, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-9`), the exact inverse of [`crate::segment::parse_seg_info`].
 ///
 /// # Errors
-/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+/// Returns [`crate::write::WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_seg_info(
     writer: &mut BitWriter,
     info: &SegmentInfo,
     num_segments: u8,
 ) -> WriteResult<()> {
-    check_seg_info_encodable(info, num_segments)?;
-
-    let count = (num_segments as usize).min(MAX_SEGMENTS);
-    for segment in info.features.iter().take(count) {
-        for (j, feature) in segment.iter().enumerate() {
-            writer.write_flag(feature.enabled)?;
-            if feature.enabled {
-                let bits_to_read = SEGMENTATION_FEATURE_BITS[j];
+    writer.draft(|w| {
+        let count = (num_segments as usize).min(MAX_SEGMENTS);
+        reject_seq(info.num_segments as usize != count, "seg_info_num_segments")?;
+        for (i, segment) in info.features.iter().enumerate() {
+            for (j, &f) in segment.iter().enumerate() {
+                if i >= count {
+                    reject_seq(f != SegmentFeature::DISABLED, "seg_info_unsignaled_segment")?;
+                    continue;
+                }
+                w.write_flag(f.enabled)?;
+                if !f.enabled {
+                    reject_seq(f.data != 0, "seg_info_disabled_data")?;
+                    continue;
+                }
+                let (bits, limit) = (SEGMENTATION_FEATURE_BITS[j], SEGMENTATION_FEATURE_MAX[j]);
                 if SEGMENTATION_FEATURE_SIGNED[j] {
-                    writer.write_su(feature.data, 1 + bits_to_read)?;
+                    reject_seq(f.data < -limit || f.data > limit, "seg_info_signed_data")?;
+                    w.write_su(f.data, 1 + bits)?;
                 } else {
-                    writer.write_bits(feature.data as u32, bits_to_read)?;
+                    reject_seq(
+                        f.data < 0
+                            || f.data > limit
+                            || (bits < 32 && (f.data as u32) >= (1u32 << bits)),
+                        "seg_info_unsigned_data",
+                    )?;
+                    w.write_bits(f.data as u32, bits)?;
                 }
             }
         }
-    }
-    Ok(())
-}
-
-pub(crate) fn check_seg_info_encodable(info: &SegmentInfo, num_segments: u8) -> WriteResult<()> {
-    let count = (num_segments as usize).min(MAX_SEGMENTS);
-    if info.num_segments as usize != count {
-        return Err(WriteError::NonCanonicalSequenceValue {
-            what: "seg_info_num_segments",
-        });
-    }
-
-    for (i, segment) in info.features.iter().enumerate() {
-        for (j, feature) in segment.iter().enumerate() {
-            if i >= count {
-                if *feature != SegmentFeature::DISABLED {
-                    return Err(WriteError::NonCanonicalSequenceValue {
-                        what: "seg_info_unsignaled_segment",
-                    });
-                }
-                continue;
-            }
-            check_feature_encodable(*feature, j)?;
-        }
-    }
-    Ok(())
-}
-
-fn check_feature_encodable(feature: SegmentFeature, j: usize) -> WriteResult<()> {
-    if !feature.enabled {
-        if feature.data != 0 {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "seg_info_disabled_data",
-            });
-        }
-        return Ok(());
-    }
-    let limit = SEGMENTATION_FEATURE_MAX[j];
-    if SEGMENTATION_FEATURE_SIGNED[j] {
-        if feature.data < -limit || feature.data > limit {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "seg_info_signed_data",
-            });
-        }
-    } else {
-        let bits = SEGMENTATION_FEATURE_BITS[j];
-        if feature.data < 0 || feature.data > limit {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "seg_info_unsigned_data",
-            });
-        }
-        if bits < 32 && (feature.data as u32) >= (1u32 << bits) {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "seg_info_unsigned_data",
-            });
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -107,21 +63,17 @@ mod tests {
     use crate::bitio::BitReader;
     use crate::segment::parse_seg_info;
     use crate::span::ByteOffset;
-
     use crate::test_bits::Bits;
-
+    use crate::write::WriteError;
     fn parse(bytes: &[u8], num_segments: u8) -> SegmentInfo {
         let mut reader = BitReader::new(bytes, ByteOffset::new(0));
         parse_seg_info(&mut reader, num_segments).unwrap()
     }
-
     fn write(info: &SegmentInfo, num_segments: u8) -> Vec<u8> {
         let mut writer = BitWriter::new();
         write_seg_info(&mut writer, info, num_segments).unwrap();
         writer.into_bytes()
     }
-
-    /// Asserts the semantic round-trip `parse(write(info)) == info` and byte-stability.
     fn assert_roundtrip(info: &SegmentInfo, num_segments: u8) {
         let bytes = write(info, num_segments);
         let reparsed = parse(&bytes, num_segments);
@@ -132,7 +84,6 @@ mod tests {
             "write not idempotent"
         );
     }
-
     #[test]
     fn all_disabled_eight_segments_byte_exact() {
         let mut bits = Bits::default();
@@ -145,7 +96,6 @@ mod tests {
         assert_eq!(written, data, "all-disabled seg_info not byte-exact");
         assert_roundtrip(&info, 8);
     }
-
     #[test]
     fn all_disabled_sixteen_segments_round_trips() {
         let mut bits = Bits::default();
@@ -156,47 +106,32 @@ mod tests {
         assert_eq!(info.num_segments, 16);
         assert_roundtrip(&info, 16);
     }
-
     #[test]
     fn signed_quantizer_feature_round_trips() {
         let mut bits = Bits::default();
-        bits.bit(1); // feature_enabled[0][0]
-        bits.f(100, 10); // su(10) value 100
-        bits.bit(0); // [0][1]
-        bits.bit(0); // [0][2]
+        crate::test_bits::tbits! { bits; bit(1), f(100, 10), raw("00") }
         let info = parse(&bits.into_bytes(), 1);
         assert!(info.features[0][0].enabled);
         assert_eq!(info.features[0][0].data, 100);
         assert_roundtrip(&info, 1);
     }
-
     #[test]
     fn clipped_negative_quantizer_round_trips_at_the_clip_limit() {
         let mut bits = Bits::default();
-        bits.bit(1); // feature_enabled[0][0]
-        bits.f(0b10_0000_0000, 10); // su(10) = -512 -> clipped -351
-        bits.bit(0);
-        bits.bit(0);
-        bits.bit(0);
-        bits.bit(0);
-        bits.bit(0);
+        crate::test_bits::tbits! { bits; bit(1), f(0b10_0000_0000, 10), raw("00000") }
         let info = parse(&bits.into_bytes(), 2);
         assert_eq!(info.features[0][0].data, -351);
         assert_roundtrip(&info, 2);
     }
-
     #[test]
     fn enabled_zero_width_feature_round_trips() {
         let mut bits = Bits::default();
-        bits.bit(0); // [0][0]
-        bits.bit(1); // [0][1] enabled, no value bits
-        bits.bit(0); // [0][2]
+        bits.raw("010");
         let info = parse(&bits.into_bytes(), 1);
         assert!(info.features[0][1].enabled);
         assert_eq!(info.features[0][1].data, 0);
         assert_roundtrip(&info, 1);
     }
-
     #[test]
     fn rejects_wrong_num_segments() {
         let info = parse(&[0u8; 6], 8);
@@ -209,7 +144,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn rejects_non_disabled_segment_beyond_count() {
         let mut info = parse(&[0u8; 3], 8);
@@ -226,7 +160,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn rejects_disabled_feature_with_non_zero_data() {
         let mut info = parse(&[0u8; 3], 8);
@@ -243,7 +176,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn rejects_signed_data_out_of_clip_window() {
         let mut info = parse(&[0u8; 3], 8);
@@ -260,7 +192,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn rejects_enabled_zero_width_feature_with_non_zero_data() {
         let mut info = parse(&[0u8; 3], 8);
@@ -286,15 +217,11 @@ mod proptests {
     use crate::segment::parse_seg_info;
     use crate::span::ByteOffset;
     use proptest::prelude::*;
-
     fn parse_ok(bytes: &[u8], num_segments: u8) -> Option<SegmentInfo> {
         let mut reader = BitReader::new(bytes, ByteOffset::new(0));
         parse_seg_info(&mut reader, num_segments).ok()
     }
-
     proptest! {
-        /// Every parser-reachable `seg_info` round-trips: parse(write(info)) == info,
-        /// and re-emission is byte-stable.
         #[test]
         fn roundtrip_seg_info(
             num_segments in prop_oneof![Just(8u8), Just(16u8)],
@@ -310,8 +237,6 @@ mod proptests {
             write_seg_info(&mut w2, &reparsed, num_segments).unwrap();
             prop_assert_eq!(w2.into_bytes(), bytes);
         }
-
-        /// The writer never panics on a parsed model regardless of `num_segments`.
         #[test]
         fn writer_never_panics(
             data in proptest::collection::vec(any::<u8>(), 0..64),

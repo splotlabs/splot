@@ -41,14 +41,12 @@ impl DistinctMlayerTracker {
             reported,
         });
     }
-
     pub(super) fn advance_temporal_unit(&mut self) {
         for xlayer in self.tu_xlayers.iter() {
             self.per_xlayer_tu[usize::from(xlayer.get())] = MLayerSet::default();
         }
         self.tu_xlayers.clear();
     }
-
     pub(super) fn observe(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -69,13 +67,11 @@ impl DistinctMlayerTracker {
             None
         }
     }
-
     pub(super) fn mark_reported(&mut self, xlayer: ExtendedLayerId) {
         self.per_xlayer[usize::from(xlayer.get())]
             .get_or_insert_default()
             .reported = true;
     }
-
     pub(super) fn current_count(&self, xlayer: ExtendedLayerId) -> Option<(usize, u64)> {
         let state = self.per_xlayer[usize::from(xlayer.get())].as_ref()?;
         if state.reported {
@@ -98,7 +94,6 @@ impl ValidatorContext {
         let header = self.hls.sequence_header(xlayer, id)?;
         Some((id, header.general))
     }
-
     pub(super) fn frame_confirmed_xlayers_in_current_cmvs(&self) -> XLayerSet {
         let Some(cmvs_start) = self.cmvs.current_cmvs_start_tu_index() else {
             return XLayerSet::default();
@@ -113,7 +108,6 @@ impl ValidatorContext {
         }
         result
     }
-
     pub(super) fn agreement_activation_for(
         &self,
         xlayer: ExtendedLayerId,
@@ -130,7 +124,6 @@ impl ValidatorContext {
             None
         }
     }
-
     pub(super) fn frame_confirmed_activation_for(
         &self,
         xlayer: ExtendedLayerId,
@@ -140,7 +133,6 @@ impl ValidatorContext {
         }
         self.active_general_for(xlayer)
     }
-
     pub(super) fn on_sequence_activation(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -149,10 +141,7 @@ impl ValidatorContext {
         report: &mut ValidationReport,
     ) {
         self.check_annex_a_value_space(xlayer, report);
-        self.check_lcr_dependency_agreement(xlayer, options, report);
-        self.check_lcr_ptl_ceilings(xlayer, options, report);
-        self.check_lcr_rep_info_agreement(xlayer, options, report);
-        self.check_lcr_expected_dims_bounds(xlayer, options, report);
+        self.check_activated_lcr_against_sequence(xlayer, options, report);
         if external_declares_sequence_header(options) {
             return;
         }
@@ -180,7 +169,6 @@ impl ValidatorContext {
         self.check_substream_max_ceilings(xlayer, options, report);
         self.note_annex_a_iop_activation(xlayer, activation_offset, options);
     }
-
     pub(super) fn observe_sequence_header(
         &mut self,
         obu: &ObuEnvelope<'_>,
@@ -189,11 +177,9 @@ impl ValidatorContext {
         report: &mut ValidationReport,
     ) {
         let general = sequence_header.general;
-
         if !sequence_header_can_activate(obu) {
             return;
         }
-
         self.rap_replay.note_resend(
             RapHlsKey::SequenceHeader(
                 obu.header.extended_layer_id,
@@ -201,14 +187,11 @@ impl ValidatorContext {
             ),
             obu.header.extended_layer_id,
         );
-
         self.check_seq_lcr_reference(obu, general.seq_lcr_id.get(), options, report);
         self.note_seq_lcr_rap_reference(obu, general.seq_lcr_id.get());
-
         let seq_header_id = general.seq_header_id;
         let xlayer = obu.header.extended_layer_id;
         let fingerprint = payload_fingerprint(obu.payload);
-
         let tu_index = self.cvs.tu_index;
         match self.sequence_fingerprints.entry((xlayer, seq_header_id)) {
             Entry::Vacant(slot) => {
@@ -220,8 +203,7 @@ impl ValidatorContext {
                     let diagnostic = Diagnostic::error(
                         "hls/repeated-sequence-header-not-identical",
                         format!(
-                            "activated sequence header seq_header_id {} for obu_xlayer_id {} \
-                             is repeated with different payload bytes",
+                            "activated sequence header seq_header_id {} for obu_xlayer_id {} is repeated with different payload bytes",
                             seq_header_id.get(),
                             xlayer.get()
                         ),
@@ -234,7 +216,6 @@ impl ValidatorContext {
                 slot.insert((fingerprint, tu_index));
             }
         }
-
         let new_general = sequence_header.general;
         let slot = &mut self.hls.layer_mut(xlayer).sequences[usize::from(seq_header_id.get())];
         let previous_general = if let Some(existing) = slot.as_deref_mut() {
@@ -252,9 +233,7 @@ impl ValidatorContext {
             None
         };
         self.active_sequence_by_xlayer[usize::from(xlayer.get())].get_or_insert(seq_header_id);
-
         self.snapshot_lcr_association(xlayer, seq_header_id, new_general.seq_lcr_id.get());
-
         let agreement_inputs_changed = previous_general.is_some_and(|old| {
             old.mlayer_dependency_map != new_general.mlayer_dependency_map
                 || old.tlayer_dependency_map != new_general.tlayer_dependency_map
@@ -275,7 +254,6 @@ impl ValidatorContext {
             }
         }
     }
-
     pub(super) fn validate_active_sequence_limits(
         &self,
         obu: &ObuEnvelope<'_>,
@@ -285,11 +263,9 @@ impl ValidatorContext {
         if !requires_active_sequence(obu) {
             return;
         }
-
         if external_declares_sequence_header(options) {
             return;
         }
-
         let Some(seq_header_id) =
             self.active_sequence_by_xlayer[usize::from(obu.header.extended_layer_id.get())]
         else {
@@ -306,7 +282,6 @@ impl ValidatorContext {
             ));
             return;
         };
-
         let Some(sequence_header) = self
             .hls
             .sequence_header(obu.header.extended_layer_id, seq_header_id)
@@ -324,14 +299,12 @@ impl ValidatorContext {
             ));
             return;
         };
-
         let (max_tlayer_id, max_mlayer_id) = self.frame_confirmed_activated_limits
             [usize::from(obu.header.extended_layer_id.get())]
         .unwrap_or((
             sequence_header.general.max_tlayer_id,
             sequence_header.general.max_mlayer_id,
         ));
-
         if obu.header.temporal_layer_id > max_tlayer_id {
             report.push(sequence_state_error(
                 "sequence-state/tlayer-exceeds-max",
@@ -345,7 +318,6 @@ impl ValidatorContext {
                 ),
             ));
         }
-
         if obu.header.embedded_layer_id > max_mlayer_id {
             let byte_offset = obu.offset.saturating_add(1);
             report.push(
@@ -363,7 +335,6 @@ impl ValidatorContext {
             );
         }
     }
-
     pub(super) fn count_distinct_mlayer(
         &mut self,
         obu: &ObuEnvelope<'_>,
@@ -373,11 +344,9 @@ impl ValidatorContext {
         if obu.header.extended_layer_id.is_global() {
             return;
         }
-
         if external_declares_sequence_header(options) {
             return;
         }
-
         let xlayer = obu.header.extended_layer_id;
         let tu_index = self.cvs.tu_index;
         let Some((new_count, first_tu)) =
@@ -386,7 +355,6 @@ impl ValidatorContext {
         else {
             return;
         };
-
         let Some((seq_header_id, general)) = self.active_general_for(xlayer) else {
             return;
         };
@@ -399,7 +367,6 @@ impl ValidatorContext {
             report,
         );
     }
-
     pub(super) fn retroactive_distinct_mlayer_check(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -420,7 +387,6 @@ impl ValidatorContext {
             report,
         );
     }
-
     pub(super) fn emit_distinct_mlayer_exceedance(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -438,9 +404,7 @@ impl ValidatorContext {
         let diagnostic = Diagnostic::error(
             "sequence-state/distinct-mlayer-count-exceeds-seq-max",
             format!(
-                "the coded video sequence for obu_xlayer_id {} carries {} distinct \
-                 obu_mlayer_id values, exceeding SeqMaxMlayerCnt {} of the active \
-                 sequence header {}",
+                "the coded video sequence for obu_xlayer_id {} carries {} distinct obu_mlayer_id values, exceeding SeqMaxMlayerCnt {} of the active sequence header {}",
                 xlayer.get(),
                 count,
                 max,
@@ -487,9 +451,7 @@ pub(super) fn check_ops_level_tier_value_space(
                     "A.2",
                     obu.offset,
                     format!(
-                        "ops_seq_profile_idc {} for extended layer {} in OPS {} operating \
-                             point {} is reserved (5..=30); it conforms to no AV2 profile defined \
-                             in this version of the specification",
+                        "ops_seq_profile_idc {} for extended layer {} in OPS {} operating point {} is reserved (5..=30); it conforms to no AV2 profile defined in this version of the specification",
                         ptl.seq_profile_idc.get(),
                         entry.xlayer_id.get(),
                         ops.ops_id,
@@ -503,9 +465,7 @@ pub(super) fn check_ops_level_tier_value_space(
                     "A.4",
                     obu.offset,
                     format!(
-                        "ops_level_idx {} for extended layer {} in OPS {} operating point {} \
-                             is reserved (22..=30); it maps to no AV2 level defined in this \
-                             version of the specification",
+                        "ops_level_idx {} for extended layer {} in OPS {} operating point {} is reserved (22..=30); it maps to no AV2 level defined in this version of the specification",
                         ptl.level_idx,
                         entry.xlayer_id.get(),
                         ops.ops_id,
@@ -519,10 +479,7 @@ pub(super) fn check_ops_level_tier_value_space(
                     "A.4",
                     obu.offset,
                     format!(
-                        "ops_tier_flag is High (1) with ops_level_idx {} below level 4.0 \
-                             (LevelIdx 4) for extended layer {} in OPS {} operating point {}; the \
-                             Table A.9 NOTE states High tier can only be signaled for level 4.0 \
-                             and above (advisory: the source is an informative NOTE)",
+                        "ops_tier_flag is High (1) with ops_level_idx {} below level 4.0 (LevelIdx 4) for extended layer {} in OPS {} operating point {}; the Table A.9 NOTE states High tier can only be signaled for level 4.0 and above (advisory: the source is an informative NOTE)",
                         ptl.level_idx,
                         entry.xlayer_id.get(),
                         ops.ops_id,
@@ -565,7 +522,6 @@ impl ValidatorContext {
         if !self.emitted_once.insert(key) {
             return;
         }
-
         check_sequence_value_space(&general, offset, report);
     }
 }
@@ -577,15 +533,13 @@ pub(super) fn check_sequence_value_space(
 ) {
     let profile_idc = general.seq_profile_idc.get();
     let level_idx = general.seq_level_idx.get();
-
     if general.seq_profile_idc.is_reserved() {
         report.err(
             "annex-a/profile-reserved",
             "A.2",
             offset,
             format!(
-                "seq_profile_idc {profile_idc} is reserved (5..=30); it conforms to no \
-                     AV2 profile defined in this version of the specification"
+                "seq_profile_idc {profile_idc} is reserved (5..=30); it conforms to no AV2 profile defined in this version of the specification"
             ),
         );
     } else if !general
@@ -603,15 +557,13 @@ pub(super) fn check_sequence_value_space(
             ),
         );
     }
-
     if is_reserved_level(level_idx) {
         report.err(
             "annex-a/level-reserved",
             "A.4",
             offset,
             format!(
-                "seq_level_idx {level_idx} is reserved (22..=30); it maps to no AV2 level \
-                     defined in this version of the specification"
+                "seq_level_idx {level_idx} is reserved (22..=30); it maps to no AV2 level defined in this version of the specification"
             ),
         );
     }
@@ -677,7 +629,6 @@ impl AnnexAIopTracker {
             self.pending.distinct_xlayers.insert(xlayer);
         }
     }
-
     pub(super) fn note_msdo(&mut self, num_streams: u32, profile_idc: u8, offset: ByteOffset) {
         let best = self
             .pending
@@ -686,19 +637,15 @@ impl AnnexAIopTracker {
         self.pending.msdo = Some((best, offset));
         self.pending.msdo_profile_idc = Some(profile_idc);
     }
-
     pub(super) fn note_global_lcr(&mut self, offset: ByteOffset) {
         self.pending.anchor_offset = Some(offset);
     }
-
     pub(super) fn note_local_lcr(&mut self) {
         self.pending.local_lcr_present = true;
     }
-
     pub(super) fn note_clk(&mut self) {
         self.pending.has_clk = true;
     }
-
     pub(super) fn note_activation(
         &mut self,
         profile_idc: u8,
@@ -722,7 +669,6 @@ impl AnnexAIopTracker {
             });
         }
     }
-
     pub(super) fn pending_starts_new_cvs(&self, tu_index: u64) -> bool {
         self.pending.has_clk
             && matches!(
@@ -730,7 +676,6 @@ impl AnnexAIopTracker {
                 Some(start) if start != tu_index
             )
     }
-
     pub(super) fn merge_pending_into(
         window: &mut AnnexAIopWindow,
         pending: &TuIopFacts,
@@ -768,23 +713,10 @@ impl AnnexAIopTracker {
 }
 
 pub(super) fn annex_a_extended_layers(window: &AnnexAIopWindow) -> u32 {
-    if let Some(num_streams) = window.msdo_num_streams {
-        return num_streams;
-    }
-    if let Some(count) = window.activated_global_count {
-        return count;
-    }
-    (window.distinct_xlayers.len() as u32).max(1)
-}
-
-pub(super) fn annex_a_iop_error(
-    rule_id: &'static str,
-    offset: ByteOffset,
-    message: String,
-) -> Diagnostic {
-    Diagnostic::error(rule_id, message)
-        .with_spec_section("A.2")
-        .with_byte_offset(offset)
+    window
+        .msdo_num_streams
+        .or(window.activated_global_count)
+        .unwrap_or_else(|| (window.distinct_xlayers.len() as u32).max(1))
 }
 
 impl ValidatorContext {
@@ -794,7 +726,7 @@ impl ValidatorContext {
         activation_offset: ByteOffset,
         options: &ValidationOptions,
     ) {
-        if matches!(options.external_hls, ExternalHlsMode::Provided(_)) {
+        if options.has_external_hls() {
             return;
         }
         if !self.frame_confirmed_xlayers.contains(xlayer) {
@@ -821,7 +753,6 @@ impl ValidatorContext {
             offset,
         );
     }
-
     pub(super) fn commit_annex_a_iop_pending(
         &mut self,
         completed_tu_index: u64,
@@ -838,7 +769,6 @@ impl ValidatorContext {
             .get_or_insert_with(AnnexAIopWindow::default);
         AnnexAIopTracker::merge_pending_into(window, &pending, completed_tu_index);
     }
-
     pub(super) fn flush_annex_a_iop_window(
         &mut self,
         options: &ValidationOptions,
@@ -847,12 +777,11 @@ impl ValidatorContext {
         let Some(window) = self.annex_a_iop.window.take() else {
             return;
         };
-        if matches!(options.external_hls, ExternalHlsMode::Provided(_)) {
+        if options.has_external_hls() {
             return;
         }
         Self::evaluate_annex_a_iop_window(&window, report);
     }
-
     pub(super) fn evaluate_annex_a_iop_window(
         window: &AnnexAIopWindow,
         report: &mut ValidationReport,
@@ -872,168 +801,62 @@ impl ValidatorContext {
         let m = window.max_embedded_layers.max(1) > 1;
         let offset = window.anchor_offset;
         let global_lcr = window.activated_global_count.is_some();
-        Self::emit_iop_layer_budget(
-            iop,
-            extended_layers,
-            window.max_embedded_layers.max(1),
-            e,
-            m,
-            offset,
-            report,
-        );
-        match iop {
-            InteroperabilityPoint::Iop0 => {
-                Self::emit_iop_msdo_presence(e, window, extended_layers, offset, report);
-            }
-            InteroperabilityPoint::Iop1 => {
-                if !m {
-                    Self::emit_iop_msdo_presence(e, window, extended_layers, offset, report);
-                } else if !e {
-                    Self::emit_iop1_local_lcr_required(window, offset, report);
-                }
-            }
-            InteroperabilityPoint::Iop2 => {
-                Self::evaluate_iop2(e, m, window, global_lcr, extended_layers, offset, report);
-            }
-        }
-    }
-
-    pub(super) fn emit_iop_layer_budget(
-        iop: InteroperabilityPoint,
-        extended_layers: u32,
-        embedded_layers: u32,
-        e: bool,
-        m: bool,
-        offset: ByteOffset,
-        report: &mut ValidationReport,
-    ) {
-        let (max_extended, max_embedded, combination_allowed) = match iop {
+        let mut iop_err = |rule: &'static str, msg: String| {
+            report.err(rule, "A.2", offset, msg);
+        };
+        let (max_ext, max_emb, combo_ok) = match iop {
             InteroperabilityPoint::Iop0 => (4, 1, false),
             InteroperabilityPoint::Iop1 => (4, 2, false),
             InteroperabilityPoint::Iop2 => (4, 3, true),
         };
+        let emb = window.max_embedded_layers.max(1);
         let mut violations = Vec::new();
-        if extended_layers > max_extended {
+        if extended_layers > max_ext {
             violations.push(format!(
-                "{extended_layers} extended layers exceed the maximum {max_extended}"
+                "{extended_layers} extended layers exceed the maximum {max_ext}"
             ));
         }
-        if embedded_layers > max_embedded {
+        if emb > max_emb {
             violations.push(format!(
-                "{embedded_layers} embedded layers exceed the maximum {max_embedded}"
+                "{emb} embedded layers exceed the maximum {max_emb}"
             ));
         }
-        if e && m && !combination_allowed {
-            violations.push(
-                "more than one extended layer and more than one embedded layer (the \
-                 Extended-and-Embedded combination is not permitted)"
-                    .to_owned(),
-            );
+        if e && m && !combo_ok {
+            violations.push("more than one extended layer and more than one embedded layer (the Extended-and-Embedded combination is not permitted)".to_owned());
         }
         if !violations.is_empty() {
-            report.push(annex_a_iop_error(
+            iop_err(
                 "annex-a/layer-budget-exceeds-iop",
-                offset,
                 format!(
                     "Annex A Table A.3: interoperability point {} layer budget exceeded: {}",
                     iop.value(),
                     violations.join("; ")
                 ),
-            ));
+            );
         }
-    }
-
-    pub(super) fn emit_iop_msdo_presence(
-        e: bool,
-        window: &AnnexAIopWindow,
-        extended_layers: u32,
-        offset: ByteOffset,
-        report: &mut ValidationReport,
-    ) {
-        if e && window.msdo_num_streams.is_none() {
-            report.push(annex_a_iop_error(
-                "annex-a/msdo-required-for-iop",
-                offset,
-                format!(
-                    "Annex A Table A.4: the coded video sequence has more than one extended \
-                         layer ({extended_layers}) but contains no OBU_MSDO, which the activated \
-                         profile's interoperability point requires"
+        match iop {
+            InteroperabilityPoint::Iop0 | InteroperabilityPoint::Iop1 if e && (!m || matches!(iop, InteroperabilityPoint::Iop0)) && window.msdo_num_streams.is_none() => {
+                iop_err("annex-a/msdo-required-for-iop", format!("Annex A Table A.4: the coded video sequence has more than one extended layer ({extended_layers}) but contains no OBU_MSDO, which the activated profile's interoperability point requires"));
+            }
+            InteroperabilityPoint::Iop1 if m && !e && !window.local_lcr_present => {
+                iop_err("annex-a/lcr-required-for-iop", "Annex A Table A.4: interoperability point 1 with more than one embedded layer requires a local OBU_LAYER_CONFIGURATION_RECORD, but none is present in the coded video sequence".to_owned());
+            }
+            InteroperabilityPoint::Iop2 => match (e, m) {
+                (true, false) if window.msdo_num_streams.is_none() && !global_lcr => iop_err(
+                    "annex-a/msdo-required-for-iop",
+                    format!("Annex A Table A.4: interoperability point 2 with more than one extended layer ({extended_layers}) requires an OBU_MSDO or an activated global OBU_LAYER_CONFIGURATION_RECORD, but neither is present in the coded video sequence"),
                 ),
-            ));
-        }
-    }
-
-    pub(super) fn evaluate_iop2(
-        e: bool,
-        m: bool,
-        window: &AnnexAIopWindow,
-        global_lcr: bool,
-        extended_layers: u32,
-        offset: ByteOffset,
-        report: &mut ValidationReport,
-    ) {
-        match (e, m) {
-            (false, false) => {}
-            (true, false) => {
-                if window.msdo_num_streams.is_none() && !global_lcr {
-                    report.push(annex_a_iop_error(
-                        "annex-a/msdo-required-for-iop",
-                        offset,
-                        format!(
-                            "Annex A Table A.4: interoperability point 2 with more than one \
-                             extended layer ({extended_layers}) requires an OBU_MSDO or an \
-                             activated global OBU_LAYER_CONFIGURATION_RECORD, but neither is \
-                             present in the coded video sequence"
-                        ),
-                    ));
-                }
-            }
-            (false, true) => {
-                if !global_lcr && !window.local_lcr_present {
-                    report.push(annex_a_iop_error(
-                        "annex-a/lcr-required-for-iop",
-                        offset,
-                        "Annex A Table A.4: interoperability point 2 with more than one embedded \
-                         layer requires a local or activated global \
-                         OBU_LAYER_CONFIGURATION_RECORD, but none is present in the coded video \
-                         sequence"
-                            .to_owned(),
-                    ));
-                }
-            }
-            (true, true) => {
-                let satisfied =
-                    (window.msdo_num_streams.is_some() && window.local_lcr_present) || global_lcr;
-                if !satisfied {
-                    report.push(annex_a_iop_error(
-                        "annex-a/lcr-required-for-iop",
-                        offset,
-                        "Annex A Table A.4: interoperability point 2 with more than one extended \
-                         layer and more than one embedded layer requires either an OBU_MSDO plus a \
-                         local OBU_LAYER_CONFIGURATION_RECORD, or an activated global \
-                         OBU_LAYER_CONFIGURATION_RECORD, but neither combination is present in the \
-                         coded video sequence"
-                            .to_owned(),
-                    ));
-                }
-            }
-        }
-    }
-
-    pub(super) fn emit_iop1_local_lcr_required(
-        window: &AnnexAIopWindow,
-        offset: ByteOffset,
-        report: &mut ValidationReport,
-    ) {
-        if !window.local_lcr_present {
-            report.push(annex_a_iop_error(
-                "annex-a/lcr-required-for-iop",
-                offset,
-                "Annex A Table A.4: interoperability point 1 with more than one embedded layer \
-                 requires a local OBU_LAYER_CONFIGURATION_RECORD, but none is present in the coded \
-                 video sequence"
-                    .to_owned(),
-            ));
+                (false, true) if !global_lcr && !window.local_lcr_present => iop_err(
+                    "annex-a/lcr-required-for-iop",
+                    "Annex A Table A.4: interoperability point 2 with more than one embedded layer requires a local or activated global OBU_LAYER_CONFIGURATION_RECORD, but none is present in the coded video sequence".to_owned(),
+                ),
+                (true, true) if !((window.msdo_num_streams.is_some() && window.local_lcr_present) || global_lcr) => iop_err(
+                    "annex-a/lcr-required-for-iop",
+                    "Annex A Table A.4: interoperability point 2 with more than one extended layer and more than one embedded layer requires either an OBU_MSDO plus a local OBU_LAYER_CONFIGURATION_RECORD, or an activated global OBU_LAYER_CONFIGURATION_RECORD, but neither combination is present in the coded video sequence".to_owned(),
+                ),
+                _ => {}
+            },
+            _ => {}
         }
     }
 }
@@ -1052,7 +875,6 @@ impl FrameAllocations {
         self.saw_msdo = true;
         self.latest = None;
     }
-
     pub(super) fn complete_temporal_unit(&mut self, is_rap: bool, report: &mut ValidationReport) {
         if is_rap {
             self.multistream = self.saw_msdo;
@@ -1067,7 +889,6 @@ impl FrameAllocations {
             self.limits_seen.fill(0);
         }
     }
-
     pub(super) fn check_frame(
         &mut self,
         frame: Option<&FrameHeaderCore>,
@@ -1092,7 +913,6 @@ impl FrameAllocations {
                 self.record_excess(kind, value, (max, scaled), level, obu, report);
             }
         };
-
         if let Some(size) = size {
             check(
                 Limit::Width,
@@ -1264,11 +1084,9 @@ impl HlsAvailabilityStore {
     pub(super) fn layer(&self, xlayer: ExtendedLayerId) -> Option<&LayerHls> {
         self.layers[usize::from(xlayer.get())].as_deref()
     }
-
     pub(super) fn layer_mut(&mut self, xlayer: ExtendedLayerId) -> &mut LayerHls {
         self.layers[usize::from(xlayer.get())].get_or_insert_default()
     }
-
     pub(super) fn sequence(
         &self,
         xlayer: ExtendedLayerId,
@@ -1276,7 +1094,6 @@ impl HlsAvailabilityStore {
     ) -> Option<&StoredSequenceHeader> {
         self.layer(xlayer)?.sequences[usize::from(id.get())].as_deref()
     }
-
     pub(super) fn sequence_header(
         &self,
         xlayer: ExtendedLayerId,
@@ -1284,7 +1101,6 @@ impl HlsAvailabilityStore {
     ) -> Option<&SequenceHeader> {
         self.sequence(xlayer, id).map(|stored| &stored.header)
     }
-
     pub(super) fn resolve_sequence_header(
         &self,
         xlayer: ExtendedLayerId,
@@ -1304,7 +1120,6 @@ impl HlsAvailabilityStore {
         }
         HlsResolution::Unavailable
     }
-
     pub(super) fn save_multi_frame_header(
         &mut self,
         obu: &ObuEnvelope<'_>,
@@ -1314,7 +1129,6 @@ impl HlsAvailabilityStore {
             .mfh
             .save_from_obu(obu, mfh)
     }
-
     pub(super) fn multi_frame_header(
         &self,
         xlayer: ExtendedLayerId,
@@ -1322,7 +1136,6 @@ impl HlsAvailabilityStore {
     ) -> Option<&MultiFrameHeaderRecord> {
         self.layer(xlayer)?.mfh.get(id)
     }
-
     pub(super) fn frame_mfh_record(
         &self,
         xlayer: ExtendedLayerId,
@@ -1332,20 +1145,17 @@ impl HlsAvailabilityStore {
         self.multi_frame_header(xlayer, mfh_id)
             .filter(|record| record.mfh_seq_header_id == sequence_id)
     }
-
     pub(super) fn record_global_lcr(&mut self, global_id: u8, xlayer_map: u32) {
         if let Some(slot) = self.global_lcr_xlayer_maps.get_mut(usize::from(global_id)) {
             *slot = Some(xlayer_map);
         }
     }
-
     pub(super) fn global_lcr_xlayer_map(&self, global_id: u8) -> Option<u32> {
         self.global_lcr_xlayer_maps
             .get(usize::from(global_id))
             .copied()
             .flatten()
     }
-
     pub(super) fn record_local_lcr(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -1354,26 +1164,21 @@ impl HlsAvailabilityStore {
     ) {
         self.local_lcr_parents.insert((xlayer, local_id), global_id);
     }
-
     pub(super) fn has_local_lcr(&self, xlayer: ExtendedLayerId, local_id: u8) -> bool {
         self.local_lcr_parents.contains_key(&(xlayer, local_id))
     }
-
     pub(super) fn clear_global_lcr_details(&mut self, global_id: u8) {
         self.global_lcr_details
             .retain(|(id, _), _| *id != global_id);
     }
-
     pub(super) fn clear_local_lcr_details(&mut self, xlayer: ExtendedLayerId, local_id: u8) {
         self.local_lcr_details.remove(&(xlayer, local_id));
     }
-
     pub(super) fn record_local_atlas(&mut self, xlayer: ExtendedLayerId, atlas_id: u8) {
         if atlas_id < 8 {
             self.local_atlases[usize::from(xlayer.get())] |= 1u8 << atlas_id;
         }
     }
-
     pub(super) fn has_local_atlas(&self, xlayer: ExtendedLayerId, atlas_id: u8) -> bool {
         atlas_id < 8 && (self.local_atlases[usize::from(xlayer.get())] & (1u8 << atlas_id)) != 0
     }
@@ -1394,8 +1199,7 @@ pub(super) fn external_hls_disabled_advisory(
     Diagnostic::warning(
         "hls/external-hls-disabled",
         format!(
-            "sequence header {seq_header_id} is not available in-band and external HLS is \
-             disabled; supply it via ValidationOptions if it is provided through external means"
+            "sequence header {seq_header_id} is not available in-band and external HLS is disabled; supply it via ValidationOptions if it is provided through external means"
         ),
     )
     .with_spec_section("7.3.8.1")
@@ -1414,7 +1218,6 @@ impl ValidatorContext {
         if !mfh.seq_header_id_in_range() {
             return;
         }
-
         let id = mfh.mfh_seq_header_id;
         match self
             .hls
@@ -1432,8 +1235,7 @@ impl ValidatorContext {
                     "7.3.8.6",
                     obu.offset,
                     format!(
-                        "multi-frame header references mfh_seq_header_id {id}, but no sequence \
-                             header with that id is available{external_note}"
+                        "multi-frame header references mfh_seq_header_id {id}, but no sequence header with that id is available{external_note}"
                     ),
                 );
                 if matches!(options.external_hls, ExternalHlsMode::Disabled) {
@@ -1441,11 +1243,9 @@ impl ValidatorContext {
                 }
             }
         }
-
         if !tail_ok {
             return;
         }
-
         if let Some(mfh_id) = self.hls.save_multi_frame_header(obu, mfh) {
             let mfh_id_value = mfh_id.get();
             self.rap_replay.note_resend(
@@ -1465,7 +1265,6 @@ impl ValidatorContext {
             }
         }
     }
-
     pub(super) fn observe_atlas_segment(&mut self, obu: &ObuEnvelope<'_>, atlas_segment_id: u8) {
         let xlayer = obu.header.extended_layer_id;
         if !xlayer.is_global() {
@@ -1593,7 +1392,6 @@ impl ValidatorContext {
         let ExternalHlsMode::Objects(objects) = &options.external_hls else {
             return context;
         };
-
         for (&(xlayer, id), header) in &objects.sequences {
             context.hls.layer_mut(xlayer).sequences[usize::from(id.get())] =
                 Some(Box::new(StoredSequenceHeader {

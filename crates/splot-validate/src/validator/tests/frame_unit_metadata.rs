@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 #[test]
@@ -75,8 +77,7 @@ pub(in crate::validator::tests) fn local_hdr_cll_group_layer_values_obu(
     max_fall: u32,
 ) -> Vec<u8> {
     let mut unit = Bits::default();
-    unit.f(max_cll, 16);
-    unit.f(max_fall, 16);
+    crate::validator::tests::fixtures::tbits! { unit; f(max_cll, 16), f(max_fall, 16) }
     let unit = unit.into_bytes();
     let payload_size = unit.len() as u8;
     let mut payload = vec![0x00, 0x00, 0x01, 0x08, payload_size, 0x60, 0x00, mlayer_map];
@@ -97,9 +98,7 @@ fn metadata_hdr_cll_layer_values_late_for_one_targeted_layer_is_flagged() {
 
 pub(in crate::validator::tests) fn clk_frame_at_mlayer(mlayer: u8) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.bit(1);
-    bits.uvlc(0);
-    bits.uvlc(0);
+    crate::validator::tests::fixtures::tbits! { bits; bit(1), uvlc(0), uvlc(0) }
     annex_b_obu_with_header(&layer_obu_header(4, 0, mlayer, 0), &bits.into_bytes())
 }
 
@@ -192,8 +191,7 @@ pub(in crate::validator::tests) fn hdr_cll_unit_layer_current(
     max_fall: u32,
 ) -> Vec<u8> {
     let mut unit = Bits::default();
-    unit.f(max_cll, 16);
-    unit.f(max_fall, 16);
+    crate::validator::tests::fixtures::tbits! { unit; f(max_cll, 16), f(max_fall, 16) }
     let payload = metadata_short_payload(0x20, 1, &unit.into_bytes());
     annex_b_obu_with_header(&layer_obu_header(8, 0, mlayer, 0), &payload)
 }
@@ -204,8 +202,7 @@ pub(in crate::validator::tests) fn hdr_cll_unit_layer_current_suffix(
     max_fall: u32,
 ) -> Vec<u8> {
     let mut unit = Bits::default();
-    unit.f(max_cll, 16);
-    unit.f(max_fall, 16);
+    crate::validator::tests::fixtures::tbits! { unit; f(max_cll, 16), f(max_fall, 16) }
     let payload = metadata_short_payload(0xA0, 1, &unit.into_bytes());
     annex_b_obu_with_header(&layer_obu_header(8, 0, mlayer, 0), &payload)
 }

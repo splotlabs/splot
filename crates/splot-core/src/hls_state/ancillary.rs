@@ -334,7 +334,6 @@ impl ContentInterpretationState {
     }
 
     /// Applies CVS-start reset or non-CVS § 6.14 constancy check for a frame in `mlayer`.
-    /// Returns `false` when `in_current_tu[mlayer]` conflicts with the active CVS CI.
     pub fn on_frame(
         &mut self,
         mlayer: EmbeddedLayerId,

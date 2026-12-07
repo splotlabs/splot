@@ -160,8 +160,7 @@ impl<D> CmvsTracker<D> {
         self.last_completed_tu_index
     }
 
-    /// Completes the current temporal unit and invokes `on_emit` for any flushed items
-    /// if the completed temporal unit is definitively inside a CMVS.
+    /// Completes the current temporal unit and invokes `on_emit` for any flushed items if the completed temporal unit is definitively inside a CMVS.
     pub fn complete_temporal_unit(&mut self, completed_tu_index: u64, mut on_emit: impl FnMut(D)) {
         let facts = core::mem::take(&mut self.current_tu);
         let was_inside_before = matches!(self.state, CmvsState::Inside);
@@ -220,7 +219,6 @@ impl<D> CmvsTracker<D> {
                 }
             }
         }
-
         if matches!(self.state, CmvsState::Inside) {
             if facts.has_clk && facts.msdo.is_none() {
                 return if facts.global_lcr_present {
@@ -231,7 +229,6 @@ impl<D> CmvsTracker<D> {
             }
             return (CmvsState::Inside, CmvsWindowAction::Keep);
         }
-
         if matches!(self.state, CmvsState::Unknown) && self.cmvs_start_tu_index.is_some() {
             return (self.state, CmvsWindowAction::Keep);
         }

@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The `quantizer_matrix_obu()` writer (AV2 v1.0.0 § 5.13 / § 5.4.11,
-//! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-13`,
-//! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-11`) — the inverse of
-//! [`crate::headers::quantizer_matrix::parse_quantizer_matrix`].
+//! The `quantizer_matrix_obu()` writer (AV2 v1.0.0 § 5.13 / § 5.4.11, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-13`, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-11`) — the inverse of [`crate::headers::quantizer_matrix::parse_quantizer_matrix`].
 
 use crate::headers::quantizer_matrix::{
     FundamentalQmTransform, QuantizerMatrixObu, UserDefinedQmTransform, diagonal_scan_2d,
 };
 use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteError, WriteResult};
+use crate::write::error::{WriteResult, err_qm as non_canonical};
 
 const QM_BIT_MAP_BITS: u32 = 15;
 const NUM_CUSTOM_QMS: u8 = 15;
@@ -21,7 +18,7 @@ const QUANT_DELTA_MAX: i32 = 127;
 /// Writes a `quantizer_matrix_obu()` body (AV2 v1.0.0 § 5.13), the inverse of [`crate::headers::quantizer_matrix::parse_quantizer_matrix`], canonicalizing to the long form (see the module docs). The OBU header and the non-extensible OBU tail are the dispatch's job ([`crate::write::write_complete_obu`]); this writes the typed body only.
 ///
 /// # Errors
-/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+/// Returns [`crate::write::WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_quantizer_matrix(writer: &mut BitWriter, qm: &QuantizerMatrixObu) -> WriteResult<()> {
     write_quantizer_matrix_with(writer, qm, false)
 }
@@ -29,7 +26,7 @@ pub fn write_quantizer_matrix(writer: &mut BitWriter, qm: &QuantizerMatrixObu) -
 /// Writes a `quantizer_matrix_obu()` body (AV2 v1.0.0 § 5.13 / § 5.4.11) using the § 5.4.11 `qm_copy_from_previous_plane`, `qm_8x8_is_symmetric`, and `qm_4x8_is_transpose_of_8x4` flags whenever the plane values allow them.
 ///
 /// # Errors
-/// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
+/// Returns [`crate::write::WriteError`] if the model is non-canonical or a field is out of range.
 #[cold]
 #[inline(never)]
 pub fn write_quantizer_matrix_compact(
@@ -44,39 +41,32 @@ fn write_quantizer_matrix_with(
     qm: &QuantizerMatrixObu,
     compact: bool,
 ) -> WriteResult<()> {
-    if !writer.is_byte_aligned() {
-        return Err(WriteError::WriterNotByteAligned);
-    }
-
-    let derived_num_planes: u8 = if qm.chroma_info_present { 3 } else { 1 };
-    if qm.num_planes != derived_num_planes {
-        return Err(non_canonical("num_planes"));
-    }
-
-    let set_bits = (0..NUM_CUSTOM_QMS).filter(|&level| qm.qm_bit_map & (1u16 << level) != 0);
-    if qm.levels.len() != set_bits.clone().count() {
-        return Err(non_canonical("level_count"));
-    }
-
-    let mut scratch = BitWriter::new();
-    scratch.write_bits(u32::from(qm.qm_bit_map), QM_BIT_MAP_BITS)?;
-    scratch.write_flag(qm.chroma_info_present)?;
-
-    for (level, bit) in qm.levels.iter().zip(set_bits) {
-        if level.level != bit {
-            return Err(non_canonical("level_index"));
+    writer.draft_aligned(|scratch| {
+        let derived_num_planes: u8 = if qm.chroma_info_present { 3 } else { 1 };
+        if qm.num_planes != derived_num_planes {
+            return Err(non_canonical("num_planes"));
         }
-        match (level.is_default, &level.matrices) {
-            (true, None) => scratch.write_bit(1)?,
-            (false, Some(matrices)) => {
-                scratch.write_bit(0)?;
-                write_user_defined_qm_level(&mut scratch, matrices, qm.num_planes, compact)?;
+        let set_bits = (0..NUM_CUSTOM_QMS).filter(|&level| qm.qm_bit_map & (1u16 << level) != 0);
+        if qm.levels.len() != set_bits.clone().count() {
+            return Err(non_canonical("level_count"));
+        }
+        scratch.write_bits(u32::from(qm.qm_bit_map), QM_BIT_MAP_BITS)?;
+        scratch.write_flag(qm.chroma_info_present)?;
+        for (level, bit) in qm.levels.iter().zip(set_bits) {
+            if level.level != bit {
+                return Err(non_canonical("level_index"));
             }
-            _ => return Err(non_canonical("is_default_gate")),
+            match (level.is_default, &level.matrices) {
+                (true, None) => scratch.write_bit(1)?,
+                (false, Some(matrices)) => {
+                    scratch.write_bit(0)?;
+                    write_user_defined_qm_level(scratch, matrices, qm.num_planes, compact)?;
+                }
+                _ => return Err(non_canonical("is_default_gate")),
+            }
         }
-    }
-
-    writer.append(&scratch)
+        Ok(())
+    })
 }
 
 fn write_user_defined_qm_level(
@@ -121,7 +111,6 @@ fn write_user_defined_qm_plane(
     if plane.values.contains(&0) {
         return Err(non_canonical("coefficient_zero"));
     }
-
     if plane_idx > 0 {
         let copy = compact && plane.values == matrices[t].planes[plane_idx - 1].values;
         scratch.write_flag(copy)?;
@@ -141,7 +130,6 @@ fn write_user_defined_qm_plane(
             return Ok(());
         }
     }
-
     let scan = diagonal_scan_2d(w, h);
     let mut quant = INITIAL_QM_QUANT;
     for &pos in scan {
@@ -173,10 +161,6 @@ fn quant_delta_for(quant: i32, target: i32) -> i32 {
     } else {
         raw
     }
-}
-
-fn non_canonical(what: &'static str) -> WriteError {
-    WriteError::NonCanonicalQuantizationMatrix { what }
 }
 
 #[cfg(test)]

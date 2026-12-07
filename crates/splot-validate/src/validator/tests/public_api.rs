@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 fn coded_layer_errors(report: &ValidationReport) -> Vec<Option<u64>> {
@@ -21,7 +23,6 @@ fn public_api_batch_1() {
             "report was: {report}"
         );
         assert_eq!(report.errors().count(), 1, "report was: {report}");
-
         let report = validate(&ivf_stream(&[&[0x01, 0x08]]));
         assert_eq!(
             coded_layer_errors(&report),
@@ -34,12 +35,10 @@ fn public_api_batch_1() {
             data.extend(temporal_delimiter_obu());
             data.extend(annex_b_obu(0x04, &sequence_header_payload(0, 1)));
         };
-
         let mut data = Vec::new();
         header_only(&mut data);
         let report = validate(&data);
         assert_eq!(coded_layer_errors(&report), [], "report was: {report}");
-
         let middle = data.len() as u64;
         data.extend(global_padding_stream(&[0x80]));
         header_only(&mut data);

@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 sequence-header **filter / tile** writers and the composing
-//! [`write_sequence_header`] (`ENC-BITSTREAM-WRITER`) — the inverses of the
-//! § 5.4.10 / § 5.4.2 parsers and `parse_sequence_header` in
-//! [`crate::headers::sequence`]:
+//! AV2 sequence-header filter/tile writers and [`write_sequence_header`] (`ENC-BITSTREAM-WRITER`).
 
-use super::seq_config::check_field_width;
 #[cfg(test)]
 use crate::headers::sequence::Tier;
 use crate::headers::sequence::{
@@ -18,18 +14,17 @@ use crate::tile::{
     tile_scaling_factors, uniform_spacing,
 };
 use crate::write::bit_writer::BitWriter;
-use crate::write::error::{WriteError, WriteResult};
+use crate::write::error::{WriteError, WriteResult, reject_seq};
 use crate::write::seq_config::{
-    check_inter_encodable, check_intra_encodable, check_partition_encodable, check_scc_encodable,
-    check_segment_encodable, check_tq_entropy_encodable, write_sequence_inter_config,
-    write_sequence_intra_config, write_sequence_partition_config, write_sequence_scc_config,
-    write_sequence_segment_config, write_sequence_transform_quant_entropy_config,
+    write_sequence_inter_config, write_sequence_intra_config, write_sequence_partition_config,
+    write_sequence_scc_config, write_sequence_segment_config,
+    write_sequence_transform_quant_entropy_config,
 };
-use crate::write::seq_header::{check_general_encodable, write_sequence_header_general};
+use crate::write::seq_header::write_sequence_header_general;
 
 const NO_LEVEL_IDX: u8 = 31;
 
-/// Writes `sequence_filter_config()` (AV2 v1.0.0 § 5.4.10, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-10`), the exact inverse of [`crate::headers::sequence::parse_sequence_filter_config`].
+/// Writes `sequence_filter_config()` (AV2 v1.0.0 § 5.4.10), the exact inverse of [`crate::headers::sequence::parse_sequence_filter_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -39,89 +34,70 @@ pub fn write_sequence_filter_config(
     single_picture: bool,
     seq_sb_size: SuperblockSize,
 ) -> WriteResult<()> {
-    check_filter_encodable(config, single_picture, seq_sb_size)?;
-
-    writer.write_flag(config.disable_loopfilters_across_tiles)?;
-    writer.write_flag(config.enable_cdef)?;
-    writer.write_flag(config.enable_gdf)?;
-    if config.enable_gdf && seq_sb_size == SuperblockSize::Block64x64 {
-        writer.write_flag(config.gdf_unit_matches_sb_size)?;
-    }
-    writer.write_flag(config.enable_restoration)?;
-    if config.enable_restoration {
-        writer.write_flag(config.lr_pc_wiener_disabled)?;
-        writer.write_flag(config.lr_wiener_nonsep_disabled)?;
-        writer.write_flag(config.lr_tools_uv_present)?;
-        if config.lr_tools_uv_present {
-            writer.write_flag(config.lr_uv_wiener_nonsep_disabled)?;
+    writer.draft(|w| {
+        w.write_flag(config.disable_loopfilters_across_tiles)?;
+        w.write_flag(config.enable_cdef)?;
+        w.write_flag(config.enable_gdf)?;
+        if config.enable_gdf && seq_sb_size == SuperblockSize::Block64x64 {
+            w.write_flag(config.gdf_unit_matches_sb_size)?;
+        } else {
+            reject_seq(config.gdf_unit_matches_sb_size, "gdf_unit_matches_sb_size")?;
         }
-    }
-    writer.write_flag(config.enable_ccso)?;
-    if config.enable_ccso {
-        writer.write_flag(config.ccso_unit_matches_sb_size)?;
-    }
-    if !single_picture {
-        match config.cdef_on_skip_txfm {
-            CdefOnSkipTxfm::AlwaysOn => writer.write_bit(1)?,
-            CdefOnSkipTxfm::Disabled => {
-                writer.write_bit(0)?;
-                writer.write_bit(1)?;
+        reject_seq(
+            config.lr_uv_pc_wiener_disabled != config.enable_restoration,
+            "lr_uv_pc_wiener_disabled",
+        )?;
+        w.write_flag(config.enable_restoration)?;
+        if config.enable_restoration {
+            w.write_flag(config.lr_pc_wiener_disabled)?;
+            w.write_flag(config.lr_wiener_nonsep_disabled)?;
+            w.write_flag(config.lr_tools_uv_present)?;
+            if config.lr_tools_uv_present {
+                w.write_flag(config.lr_uv_wiener_nonsep_disabled)?;
+            } else {
+                reject_seq(
+                    config.lr_uv_wiener_nonsep_disabled != config.lr_wiener_nonsep_disabled,
+                    "lr_uv_wiener_nonsep_disabled",
+                )?;
             }
-            CdefOnSkipTxfm::Adaptive => {
-                writer.write_bit(0)?;
-                writer.write_bit(0)?;
+        } else {
+            reject_seq(
+                config.lr_pc_wiener_disabled
+                    || config.lr_wiener_nonsep_disabled
+                    || config.lr_tools_uv_present
+                    || config.lr_uv_wiener_nonsep_disabled,
+                "restoration_subfields",
+            )?;
+        }
+        w.write_flag(config.enable_ccso)?;
+        if config.enable_ccso {
+            w.write_flag(config.ccso_unit_matches_sb_size)?;
+        } else {
+            reject_seq(
+                config.ccso_unit_matches_sb_size,
+                "ccso_unit_matches_sb_size",
+            )?;
+        }
+        if single_picture {
+            reject_seq(
+                config.cdef_on_skip_txfm != CdefOnSkipTxfm::Adaptive,
+                "cdef_on_skip_txfm",
+            )?;
+        } else {
+            match config.cdef_on_skip_txfm {
+                CdefOnSkipTxfm::AlwaysOn => w.write_bit(1)?,
+                CdefOnSkipTxfm::Disabled => {
+                    w.write_bit(0)?;
+                    w.write_bit(1)?;
+                }
+                CdefOnSkipTxfm::Adaptive => {
+                    w.write_bit(0)?;
+                    w.write_bit(0)?;
+                }
             }
         }
-    }
-    writer.write_bits_u8(config.df_par_bits_minus_2, 2)?;
-    Ok(())
-}
-
-fn check_filter_encodable(
-    config: &SequenceFilterConfig,
-    single_picture: bool,
-    seq_sb_size: SuperblockSize,
-) -> WriteResult<()> {
-    let gdf_unit_signaled = config.enable_gdf && seq_sb_size == SuperblockSize::Block64x64;
-    if !gdf_unit_signaled && config.gdf_unit_matches_sb_size {
-        return Err(WriteError::NonCanonicalSequenceValue {
-            what: "gdf_unit_matches_sb_size",
-        });
-    }
-    if config.lr_uv_pc_wiener_disabled != config.enable_restoration {
-        return Err(WriteError::NonCanonicalSequenceValue {
-            what: "lr_uv_pc_wiener_disabled",
-        });
-    }
-    if config.enable_restoration {
-        if !config.lr_tools_uv_present
-            && config.lr_uv_wiener_nonsep_disabled != config.lr_wiener_nonsep_disabled
-        {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "lr_uv_wiener_nonsep_disabled",
-            });
-        }
-    } else if config.lr_pc_wiener_disabled
-        || config.lr_wiener_nonsep_disabled
-        || config.lr_tools_uv_present
-        || config.lr_uv_wiener_nonsep_disabled
-    {
-        return Err(WriteError::NonCanonicalSequenceValue {
-            what: "restoration_subfields",
-        });
-    }
-    if !config.enable_ccso && config.ccso_unit_matches_sb_size {
-        return Err(WriteError::NonCanonicalSequenceValue {
-            what: "ccso_unit_matches_sb_size",
-        });
-    }
-    if single_picture && config.cdef_on_skip_txfm != CdefOnSkipTxfm::Adaptive {
-        return Err(WriteError::NonCanonicalSequenceValue {
-            what: "cdef_on_skip_txfm",
-        });
-    }
-    check_field_width(u64::from(config.df_par_bits_minus_2), 2)?;
-    Ok(())
+        w.write_bits_u8(config.df_par_bits_minus_2, 2)
+    })
 }
 
 pub(crate) struct TileGrid {
@@ -143,23 +119,17 @@ pub(crate) fn compute_tile_grid(input: &TileParamsInput) -> Option<TileGrid> {
     let mi_rows = 2 * (input.frame_height.saturating_add(7) >> 3);
     let sb_cols = mi_cols.saturating_add(sb4x4 - 1) >> sb_shift;
     let sb_rows = mi_rows.saturating_add(sb4x4 - 1) >> sb_shift;
-
     let level_idx = input.seq_level_idx.get();
     let (max_tile_width_sb, max_tile_area_sb) = if level_idx == NO_LEVEL_IDX {
         (sb_cols, sb_cols.saturating_mul(sb_rows))
     } else {
         let (width_sf, area_sf) = tile_scaling_factors(input.seq_tier, level_idx)?;
-        let max_tile_width_sb = (width_sf * MAX_TILE_WIDTH) >> (sb_shift + 4);
-        let max_tile_area_sb = (area_sf * MAX_TILE_AREA) >> (2 * (sb_shift + 2) + 2);
-        (max_tile_width_sb, max_tile_area_sb)
+        (
+            (width_sf * MAX_TILE_WIDTH) >> (sb_shift + 4),
+            (area_sf * MAX_TILE_AREA) >> (2 * (sb_shift + 2) + 2),
+        )
     };
-
     let min_log2_tile_cols = tile_log2(max_tile_width_sb, sb_cols);
-    let max_log2_tile_cols = tile_log2(1, sb_cols.min(MAX_TILE_COLS));
-    let max_log2_tile_rows = tile_log2(1, sb_rows.min(MAX_TILE_ROWS));
-    let min_log2_tiles =
-        min_log2_tile_cols.max(tile_log2(max_tile_area_sb, sb_rows.saturating_mul(sb_cols)));
-
     Some(TileGrid {
         mi_cols,
         mi_rows,
@@ -167,13 +137,14 @@ pub(crate) fn compute_tile_grid(input: &TileParamsInput) -> Option<TileGrid> {
         sb_rows,
         max_tile_width_sb,
         min_log2_tile_cols,
-        max_log2_tile_cols,
-        max_log2_tile_rows,
-        min_log2_tiles,
+        max_log2_tile_cols: tile_log2(1, sb_cols.min(MAX_TILE_COLS)),
+        max_log2_tile_rows: tile_log2(1, sb_rows.min(MAX_TILE_ROWS)),
+        min_log2_tiles: min_log2_tile_cols
+            .max(tile_log2(max_tile_area_sb, sb_rows.saturating_mul(sb_cols))),
     })
 }
 
-/// Writes `sequence_tile_config()` (AV2 v1.0.0 § 5.4.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-2`), the exact inverse of [`crate::headers::sequence::parse_sequence_tile_config`].
+/// Writes `sequence_tile_config()` (AV2 v1.0.0 § 5.4.2), the exact inverse of [`crate::headers::sequence::parse_sequence_tile_config`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -182,78 +153,40 @@ pub fn write_sequence_tile_config(
     config: &SequenceTileConfig,
     input: TileParamsInput,
 ) -> WriteResult<()> {
-    check_tile_encodable(config, &input)?;
-
-    writer.write_flag(config.seq_tile_info_present_flag)?;
-    if !config.seq_tile_info_present_flag {
-        return Ok(());
-    }
-    let allow = config
-        .allow_tile_info_change
-        .ok_or(WriteError::NonCanonicalSequenceValue {
-            what: "allow_tile_info_change",
-        })?;
-    let params = config
-        .params
-        .as_ref()
-        .ok_or(WriteError::NonCanonicalSequenceValue {
-            what: "tile_params",
-        })?;
-    writer.write_flag(allow)?;
-    write_tile_params(
-        writer,
-        params,
-        &config.seq_sb_col_starts,
-        &config.seq_sb_row_starts,
-        &input,
-    )
-}
-
-fn check_tile_encodable(config: &SequenceTileConfig, input: &TileParamsInput) -> WriteResult<()> {
-    if input.is_bridge {
-        return Err(WriteError::NonCanonicalSequenceValue { what: "is_bridge" });
-    }
-
-    if !config.seq_tile_info_present_flag {
-        if config.allow_tile_info_change.is_some()
-            || config.params.is_some()
-            || !config.seq_sb_col_starts.is_empty()
-            || !config.seq_sb_row_starts.is_empty()
-        {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "seq_tile_info_present_flag",
-            });
+    writer.draft(|w| {
+        reject_seq(input.is_bridge, "is_bridge")?;
+        w.write_flag(config.seq_tile_info_present_flag)?;
+        if !config.seq_tile_info_present_flag {
+            return reject_seq(
+                config.allow_tile_info_change.is_some()
+                    || config.params.is_some()
+                    || !config.seq_sb_col_starts.is_empty()
+                    || !config.seq_sb_row_starts.is_empty(),
+                "seq_tile_info_present_flag",
+            );
         }
-        return Ok(());
-    }
-
-    let Some(params) = config.params.as_ref() else {
-        return Err(WriteError::UnwritableSequenceHeader {
-            feature: "AV2-5.4.2-SEQUENCE-TILE-CONFIG",
-        });
-    };
-    if config.allow_tile_info_change.is_none() {
-        return Err(WriteError::NonCanonicalSequenceValue {
-            what: "allow_tile_info_change",
-        });
-    }
-
-    let Some(grid) = compute_tile_grid(input) else {
-        return Err(WriteError::NonCanonicalSequenceValue {
-            what: "tile_params_level",
-        });
-    };
-    check_tile_params_encodable(
-        params,
-        &config.seq_sb_col_starts,
-        &config.seq_sb_row_starts,
-        input,
-        &grid,
-    )
+        let Some(params) = config.params.as_ref() else {
+            return Err(WriteError::UnwritableSequenceHeader {
+                feature: "AV2-5.4.2-SEQUENCE-TILE-CONFIG",
+            });
+        };
+        let allow = config
+            .allow_tile_info_change
+            .ok_or(WriteError::NonCanonicalSequenceValue {
+                what: "allow_tile_info_change",
+            })?;
+        w.write_flag(allow)?;
+        write_tile_params(
+            w,
+            params,
+            &config.seq_sb_col_starts,
+            &config.seq_sb_row_starts,
+            &input,
+        )
+    })
 }
 
-/// Writes the `tile_params()` (§ 5.18.7.3) bits at the sequence call site, the inverse of
-/// the § 5.18.7.3 read loop in [`crate::tile::parse_tile_layout`].
+/// Writes the `tile_params()` (§ 5.18.7.3) bits at the sequence call site.
 #[doc(hidden)]
 pub fn write_tile_params(
     writer: &mut BitWriter,
@@ -262,52 +195,96 @@ pub fn write_tile_params(
     sb_row_starts: &[u32],
     input: &TileParamsInput,
 ) -> WriteResult<()> {
-    let grid = compute_tile_grid(input).ok_or(WriteError::NonCanonicalSequenceValue {
-        what: "tile_params_level",
-    })?;
-
-    writer.write_flag(params.uniform_spacing)?;
-
-    if params.uniform_spacing {
-        let cols_target = uniform_axis_log2_target(
-            grid.min_log2_tile_cols,
-            grid.max_log2_tile_cols,
-            grid.mi_cols,
-            input.uniform_sb_size,
-            sb_col_starts,
-            "seq_sb_col_starts",
+    writer.draft(|w| {
+        let grid = compute_tile_grid(input).ok_or(WriteError::NonCanonicalSequenceValue {
+            what: "tile_params_level",
+        })?;
+        reject_seq(
+            params.sb_cols != grid.sb_cols || params.sb_rows != grid.sb_rows,
+            "tile_params_grid",
         )?;
-        write_increment_run(
-            writer,
-            grid.min_log2_tile_cols,
-            cols_target,
-            grid.max_log2_tile_cols,
+        check_starts_monotonic(sb_col_starts, grid.sb_cols, "seq_sb_col_starts")?;
+        check_starts_monotonic(sb_row_starts, grid.sb_rows, "seq_sb_row_starts")?;
+        reject_seq(
+            sb_col_starts.len() != params.tile_cols as usize
+                || sb_row_starts.len() != params.tile_rows as usize,
+            "tile_params_counts",
         )?;
-        let cols = uniform_spacing(cols_target, grid.mi_cols, input.uniform_sb_size);
-        let tile_cols_log2 = tile_log2(1, cols.count);
-
-        let min_log2_tile_rows = grid.min_log2_tiles.saturating_sub(tile_cols_log2);
-        let rows_target = uniform_axis_log2_target(
-            min_log2_tile_rows,
-            grid.max_log2_tile_rows,
-            grid.mi_rows,
-            input.uniform_sb_size,
-            sb_row_starts,
-            "seq_sb_row_starts",
-        )?;
-        write_increment_run(
-            writer,
-            min_log2_tile_rows,
-            rows_target,
-            grid.max_log2_tile_rows,
-        )?;
-    } else {
-        write_non_uniform_tile_params(writer, sb_col_starts, sb_row_starts, &grid)?;
-    }
-    Ok(())
+        w.write_flag(params.uniform_spacing)?;
+        if params.uniform_spacing {
+            let cols_target = uniform_axis_log2_target(
+                grid.min_log2_tile_cols,
+                grid.max_log2_tile_cols,
+                grid.mi_cols,
+                input.uniform_sb_size,
+                sb_col_starts,
+                "seq_sb_col_starts",
+            )?;
+            write_increment_run(
+                w,
+                grid.min_log2_tile_cols,
+                cols_target,
+                grid.max_log2_tile_cols,
+            )?;
+            let cols = uniform_spacing(cols_target, grid.mi_cols, input.uniform_sb_size);
+            let tile_cols_log2 = tile_log2(1, cols.count);
+            let min_log2_tile_rows = grid.min_log2_tiles.saturating_sub(tile_cols_log2);
+            let rows_target = uniform_axis_log2_target(
+                min_log2_tile_rows,
+                grid.max_log2_tile_rows,
+                grid.mi_rows,
+                input.uniform_sb_size,
+                sb_row_starts,
+                "seq_sb_row_starts",
+            )?;
+            write_increment_run(w, min_log2_tile_rows, rows_target, grid.max_log2_tile_rows)?;
+            let rows = uniform_spacing(rows_target, grid.mi_rows, input.uniform_sb_size);
+            reject_seq(
+                cols.count != params.tile_cols
+                    || rows.count != params.tile_rows
+                    || tile_cols_log2 != params.tile_cols_log2
+                    || tile_log2(1, rows.count) != params.tile_rows_log2
+                    || !params.covers_cols
+                    || !params.covers_rows,
+                "tile_params_uniform",
+            )?;
+        } else {
+            let mut widest_tile_sb = 1u32;
+            for (i, &start_sb) in sb_col_starts.iter().enumerate() {
+                let size_sb = sb_col_starts.get(i + 1).copied().unwrap_or(grid.sb_cols) - start_sb;
+                widest_tile_sb = widest_tile_sb.max(size_sb);
+                w.write_ns(
+                    size_sb - 1,
+                    (grid.sb_cols - start_sb).min(grid.max_tile_width_sb),
+                )?;
+            }
+            let area = grid.sb_rows.saturating_mul(grid.sb_cols);
+            let max_area = if grid.min_log2_tiles > 0 {
+                area >> (u32::from(grid.min_log2_tiles) + 1)
+            } else {
+                area
+            };
+            let max_tile_height_sb = (max_area / widest_tile_sb).max(1);
+            for (i, &start_sb) in sb_row_starts.iter().enumerate() {
+                let size_sb = sb_row_starts.get(i + 1).copied().unwrap_or(grid.sb_rows) - start_sb;
+                w.write_ns(
+                    size_sb - 1,
+                    (grid.sb_rows - start_sb).min(max_tile_height_sb),
+                )?;
+            }
+            reject_seq(
+                tile_log2(1, sb_col_starts.len() as u32) != params.tile_cols_log2
+                    || tile_log2(1, sb_row_starts.len() as u32) != params.tile_rows_log2
+                    || !params.covers_cols
+                    || !params.covers_rows,
+                "tile_params_non_uniform",
+            )?;
+        }
+        Ok(())
+    })
 }
 
-/// The § 5.18.7.3 layout that a uniform `tile_params()` of `cols_log2` x `rows_log2` tiles over `input` decodes to: each log2 is clamped into its `[min, max]` loop range (`minLog2TileRows` follows the coded column count), as the increment runs of [`write_tile_params`] code it.
+/// The § 5.18.7.3 layout that a uniform `tile_params()` of `cols_log2` x `rows_log2` tiles over `input` decodes to.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -324,8 +301,11 @@ pub fn uniform_tile_layout(
     let cols_log2 = clamp(cols_log2, grid.min_log2_tile_cols, grid.max_log2_tile_cols);
     let cols = uniform_spacing(cols_log2, grid.mi_cols, input.uniform_sb_size);
     let tile_cols_log2 = tile_log2(1, cols.count);
-    let min_rows_log2 = grid.min_log2_tiles.saturating_sub(tile_cols_log2);
-    let rows_log2 = clamp(rows_log2, min_rows_log2, grid.max_log2_tile_rows);
+    let rows_log2 = clamp(
+        rows_log2,
+        grid.min_log2_tiles.saturating_sub(tile_cols_log2),
+        grid.max_log2_tile_rows,
+    );
     let rows = uniform_spacing(rows_log2, grid.mi_rows, input.uniform_sb_size);
     Ok(TileLayout {
         params: TileParams {
@@ -345,7 +325,7 @@ pub fn uniform_tile_layout(
     })
 }
 
-/// The § 5.18.7.3 non-uniform layout (`uniform_tile_spacing_flag = 0`) whose tiles start at `sb_col_starts` and `sb_row_starts`, superblocks of `input.sb_size`; the last column and row run to the frame edge.
+/// The § 5.18.7.3 non-uniform layout (`uniform_tile_spacing_flag = 0`) whose tiles start at `sb_col_starts` and `sb_row_starts`.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -358,28 +338,27 @@ pub fn explicit_tile_layout(
     let grid = compute_tile_grid(input).ok_or(WriteError::NonCanonicalSequenceValue {
         what: "tile_params_level",
     })?;
-    let starts = |starts: &[u32], max: u32, what| {
-        TileStarts::from_iter_checked(starts.iter().copied())
-            .filter(|starts| starts.len() <= max as usize)
+    let starts = |s: &[u32], max: u32, what| {
+        TileStarts::from_iter_checked(s.iter().copied())
+            .filter(|st| st.len() <= max as usize)
             .ok_or(WriteError::NonCanonicalSequenceValue { what })
     };
     let (cols, rows) = (
         starts(sb_col_starts, MAX_TILE_COLS, "tile_col_starts")?,
         starts(sb_row_starts, MAX_TILE_ROWS, "tile_row_starts")?,
     );
-    let count = |starts: &TileStarts| starts.len() as u32;
     let params = TileParams {
-        tile_cols: count(&cols),
-        tile_rows: count(&rows),
-        tile_cols_log2: tile_log2(1, count(&cols)),
-        tile_rows_log2: tile_log2(1, count(&rows)),
+        tile_cols: cols.len() as u32,
+        tile_rows: rows.len() as u32,
+        tile_cols_log2: tile_log2(1, cols.len() as u32),
+        tile_rows_log2: tile_log2(1, rows.len() as u32),
         sb_cols: grid.sb_cols,
         sb_rows: grid.sb_rows,
         uniform_spacing: false,
         covers_cols: true,
         covers_rows: true,
     };
-    check_tile_params_encodable(&params, &cols, &rows, input, &grid)?;
+    write_tile_params(&mut BitWriter::new(), &params, &cols, &rows, input)?;
     Ok(TileLayout {
         params,
         sb_col_starts: cols,
@@ -403,311 +382,88 @@ fn uniform_axis_log2_target(
     expected_starts: &[u32],
     what: &'static str,
 ) -> WriteResult<u8> {
-    for target in min_log2..=max_log2 {
-        let spacing = uniform_spacing(target, mi_size, uniform_sb_size);
-        if spacing.starts.as_ref() == expected_starts {
-            return Ok(target);
-        }
-    }
-    Err(WriteError::NonCanonicalSequenceValue { what })
-}
-
-fn write_non_uniform_tile_params(
-    writer: &mut BitWriter,
-    sb_col_starts: &[u32],
-    sb_row_starts: &[u32],
-    grid: &TileGrid,
-) -> WriteResult<()> {
-    let mut widest_tile_sb = 1u32;
-    for (i, &start_sb) in sb_col_starts.iter().enumerate() {
-        let next = sb_col_starts.get(i + 1).copied().unwrap_or(grid.sb_cols);
-        let size_sb = next - start_sb;
-        widest_tile_sb = widest_tile_sb.max(size_sb);
-        let n = (grid.sb_cols - start_sb).min(grid.max_tile_width_sb);
-        writer.write_ns(size_sb - 1, n)?;
-    }
-
-    let max_tile_area_sb = if grid.min_log2_tiles > 0 {
-        grid.sb_rows.saturating_mul(grid.sb_cols) >> (u32::from(grid.min_log2_tiles) + 1)
-    } else {
-        grid.sb_rows.saturating_mul(grid.sb_cols)
-    };
-    let max_tile_height_sb = (max_tile_area_sb / widest_tile_sb).max(1);
-
-    for (i, &start_sb) in sb_row_starts.iter().enumerate() {
-        let next = sb_row_starts.get(i + 1).copied().unwrap_or(grid.sb_rows);
-        let size_sb = next - start_sb;
-        let max_height = (grid.sb_rows - start_sb).min(max_tile_height_sb);
-        writer.write_ns(size_sb - 1, max_height)?;
-    }
-    Ok(())
-}
-
-fn check_tile_params_encodable(
-    params: &TileParams,
-    sb_col_starts: &[u32],
-    sb_row_starts: &[u32],
-    input: &TileParamsInput,
-    grid: &TileGrid,
-) -> WriteResult<()> {
-    if params.sb_cols != grid.sb_cols || params.sb_rows != grid.sb_rows {
-        return Err(WriteError::NonCanonicalSequenceValue {
-            what: "tile_params_grid",
-        });
-    }
-
-    check_starts_monotonic(sb_col_starts, grid.sb_cols, "seq_sb_col_starts")?;
-    check_starts_monotonic(sb_row_starts, grid.sb_rows, "seq_sb_row_starts")?;
-    if sb_col_starts.len() != params.tile_cols as usize
-        || sb_row_starts.len() != params.tile_rows as usize
-    {
-        return Err(WriteError::NonCanonicalSequenceValue {
-            what: "tile_params_counts",
-        });
-    }
-
-    if params.uniform_spacing {
-        let cols_target = uniform_axis_log2_target(
-            grid.min_log2_tile_cols,
-            grid.max_log2_tile_cols,
-            grid.mi_cols,
-            input.uniform_sb_size,
-            sb_col_starts,
-            "seq_sb_col_starts",
-        )?;
-        let cols = uniform_spacing(cols_target, grid.mi_cols, input.uniform_sb_size);
-        let tile_cols_log2 = tile_log2(1, cols.count);
-        let min_log2_tile_rows = grid.min_log2_tiles.saturating_sub(tile_cols_log2);
-        let rows_target = uniform_axis_log2_target(
-            min_log2_tile_rows,
-            grid.max_log2_tile_rows,
-            grid.mi_rows,
-            input.uniform_sb_size,
-            sb_row_starts,
-            "seq_sb_row_starts",
-        )?;
-        let rows = uniform_spacing(rows_target, grid.mi_rows, input.uniform_sb_size);
-        if cols.count != params.tile_cols
-            || rows.count != params.tile_rows
-            || tile_cols_log2 != params.tile_cols_log2
-            || tile_log2(1, rows.count) != params.tile_rows_log2
-            || !params.covers_cols
-            || !params.covers_rows
-        {
-            return Err(WriteError::NonCanonicalSequenceValue {
-                what: "tile_params_uniform",
-            });
-        }
-    } else {
-        check_non_uniform_layout(params, sb_col_starts, sb_row_starts, grid)?;
-    }
-    Ok(())
-}
-
-fn check_non_uniform_layout(
-    params: &TileParams,
-    sb_col_starts: &[u32],
-    sb_row_starts: &[u32],
-    grid: &TileGrid,
-) -> WriteResult<()> {
-    let mut widest_tile_sb = 1u32;
-    for (i, &start_sb) in sb_col_starts.iter().enumerate() {
-        let next = sb_col_starts.get(i + 1).copied().unwrap_or(grid.sb_cols);
-        let size_sb = next - start_sb;
-        widest_tile_sb = widest_tile_sb.max(size_sb);
-        let n = (grid.sb_cols - start_sb).min(grid.max_tile_width_sb);
-        if size_sb > n {
-            return Err(WriteError::ValueOutOfRange {
-                descriptor: "ns",
-                value: i64::from(size_sb - 1),
-            });
-        }
-    }
-    let tile_cols_log2 = tile_log2(1, sb_col_starts.len() as u32);
-
-    let max_tile_area_sb = if grid.min_log2_tiles > 0 {
-        grid.sb_rows.saturating_mul(grid.sb_cols) >> (u32::from(grid.min_log2_tiles) + 1)
-    } else {
-        grid.sb_rows.saturating_mul(grid.sb_cols)
-    };
-    let max_tile_height_sb = (max_tile_area_sb / widest_tile_sb).max(1);
-
-    for (i, &start_sb) in sb_row_starts.iter().enumerate() {
-        let next = sb_row_starts.get(i + 1).copied().unwrap_or(grid.sb_rows);
-        let size_sb = next - start_sb;
-        let max_height = (grid.sb_rows - start_sb).min(max_tile_height_sb);
-        if size_sb > max_height {
-            return Err(WriteError::ValueOutOfRange {
-                descriptor: "ns",
-                value: i64::from(size_sb - 1),
-            });
-        }
-    }
-    let tile_rows_log2 = tile_log2(1, sb_row_starts.len() as u32);
-
-    if tile_cols_log2 != params.tile_cols_log2
-        || tile_rows_log2 != params.tile_rows_log2
-        || !params.covers_cols
-        || !params.covers_rows
-    {
-        return Err(WriteError::NonCanonicalSequenceValue {
-            what: "tile_params_non_uniform",
-        });
-    }
-    Ok(())
+    (min_log2..=max_log2)
+        .find(|&t| uniform_spacing(t, mi_size, uniform_sb_size).starts.as_ref() == expected_starts)
+        .ok_or(WriteError::NonCanonicalSequenceValue { what })
 }
 
 fn check_starts_monotonic(starts: &[u32], bound: u32, what: &'static str) -> WriteResult<()> {
-    if starts.is_empty() || starts[0] != 0 {
-        return Err(WriteError::NonCanonicalSequenceValue { what });
-    }
+    reject_seq(
+        starts.is_empty() || starts[0] != 0 || starts[0] >= bound,
+        what,
+    )?;
     let mut prev = starts[0];
     for &start in &starts[1..] {
-        if start <= prev || start >= bound {
-            return Err(WriteError::NonCanonicalSequenceValue { what });
-        }
+        reject_seq(start <= prev || start >= bound, what)?;
         prev = start;
-    }
-    if prev >= bound {
-        return Err(WriteError::NonCanonicalSequenceValue { what });
     }
     Ok(())
 }
 
-/// Writes the `sequence_header_obu()` payload (AV2 v1.0.0 § 5.4.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-4-1`), the inverse of [`crate::headers::sequence::parse_sequence_header`].
+/// Writes the `sequence_header_obu()` payload (AV2 v1.0.0 § 5.4.1), the inverse of [`crate::headers::sequence::parse_sequence_header`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_sequence_header(writer: &mut BitWriter, header: &SequenceHeader) -> WriteResult<()> {
-    if !writer.is_byte_aligned() {
-        return Err(WriteError::WriterNotByteAligned);
-    }
-    check_sequence_header_encodable(header)?;
-
-    let general = &header.general;
-    let monochrome = general.chroma_format_idc.is_monochrome();
-    let single_picture = general.single_picture_header_flag;
-
-    write_sequence_header_general(writer, general)?;
-
-    let partition = unwrap_config(header.partition.as_ref(), "partition")?;
-    write_sequence_partition_config(writer, partition, monochrome, single_picture)?;
-    let seq_sb_size = partition.seq_sb_size();
-
-    write_sequence_segment_config(writer, unwrap_config(header.segment.as_ref(), "segment")?)?;
-    write_sequence_intra_config(
-        writer,
-        unwrap_config(header.intra.as_ref(), "intra")?,
-        monochrome,
-    )?;
-    write_sequence_inter_config(
-        writer,
-        unwrap_config(header.inter.as_ref(), "inter")?,
-        single_picture,
-    )?;
-    write_sequence_scc_config(
-        writer,
-        unwrap_config(header.screen_content.as_ref(), "screen_content")?,
-        single_picture,
-    )?;
-    write_sequence_transform_quant_entropy_config(
-        writer,
-        unwrap_config(
+    writer.draft_aligned(|w| {
+        if let Some(feature) = header.unimplemented_at {
+            return Err(WriteError::UnwritableSequenceHeader { feature });
+        }
+        if let Some(feature) = header
+            .tile
+            .as_ref()
+            .and_then(SequenceTileConfig::unimplemented_at)
+        {
+            return Err(WriteError::UnwritableSequenceHeader { feature });
+        }
+        let general = &header.general;
+        let monochrome = general.chroma_format_idc.is_monochrome();
+        let single_picture = general.single_picture_header_flag;
+        let partition = unwrap_config(header.partition.as_ref(), "partition")?;
+        let segment = unwrap_config(header.segment.as_ref(), "segment")?;
+        let intra = unwrap_config(header.intra.as_ref(), "intra")?;
+        let inter = unwrap_config(header.inter.as_ref(), "inter")?;
+        let scc = unwrap_config(header.screen_content.as_ref(), "screen_content")?;
+        let tqe = unwrap_config(
             header.transform_quant_entropy.as_ref(),
             "transform_quant_entropy",
-        )?,
-        monochrome,
-        single_picture,
-    )?;
-    write_sequence_filter_config(
-        writer,
-        unwrap_config(header.filter.as_ref(), "filter")?,
-        single_picture,
-        seq_sb_size,
-    )?;
-
-    // AV2 § 5.4.2: tile_params(maxFrameWidth, maxFrameHeight, seqSbSize, seqSbSize, 0).
-    let tile_params_input = TileParamsInput {
-        frame_width: general.max_frame_width.get(),
-        frame_height: general.max_frame_height.get(),
-        uniform_sb_size: seq_sb_size,
-        sb_size: seq_sb_size,
-        is_bridge: false,
-        seq_tier: general.seq_tier,
-        seq_level_idx: general.seq_level_idx,
-    };
-    write_sequence_tile_config(
-        writer,
-        unwrap_config(header.tile.as_ref(), "tile")?,
-        tile_params_input,
-    )?;
-
-    let film_grain =
-        header
-            .film_grain_params_present
-            .ok_or(WriteError::NonCanonicalSequenceValue {
-                what: "film_grain_params_present",
-            })?;
-    writer.write_flag(film_grain)?;
-    Ok(())
+        )?;
+        let filter = unwrap_config(header.filter.as_ref(), "filter")?;
+        let tile = unwrap_config(header.tile.as_ref(), "tile")?;
+        let film_grain =
+            header
+                .film_grain_params_present
+                .ok_or(WriteError::NonCanonicalSequenceValue {
+                    what: "film_grain_params_present",
+                })?;
+        write_sequence_header_general(w, general)?;
+        write_sequence_partition_config(w, partition, monochrome, single_picture)?;
+        let seq_sb_size = partition.seq_sb_size();
+        write_sequence_segment_config(w, segment)?;
+        write_sequence_intra_config(w, intra, monochrome)?;
+        write_sequence_inter_config(w, inter, single_picture)?;
+        write_sequence_scc_config(w, scc, single_picture)?;
+        write_sequence_transform_quant_entropy_config(w, tqe, monochrome, single_picture)?;
+        write_sequence_filter_config(w, filter, single_picture, seq_sb_size)?;
+        write_sequence_tile_config(
+            w,
+            tile,
+            TileParamsInput {
+                frame_width: general.max_frame_width.get(),
+                frame_height: general.max_frame_height.get(),
+                uniform_sb_size: seq_sb_size,
+                sb_size: seq_sb_size,
+                is_bridge: false,
+                seq_tier: general.seq_tier,
+                seq_level_idx: general.seq_level_idx,
+            },
+        )?;
+        w.write_flag(film_grain)
+    })
 }
 
 fn unwrap_config<'a, T>(config: Option<&'a T>, what: &'static str) -> WriteResult<&'a T> {
     config.ok_or(WriteError::NonCanonicalSequenceValue { what })
-}
-
-fn check_sequence_header_encodable(header: &SequenceHeader) -> WriteResult<()> {
-    if let Some(feature) = header.unimplemented_at {
-        return Err(WriteError::UnwritableSequenceHeader { feature });
-    }
-    if let Some(tile) = header.tile.as_ref()
-        && let Some(feature) = tile.unimplemented_at()
-    {
-        return Err(WriteError::UnwritableSequenceHeader { feature });
-    }
-
-    let general = &header.general;
-    let monochrome = general.chroma_format_idc.is_monochrome();
-    let single_picture = general.single_picture_header_flag;
-
-    let partition = unwrap_config(header.partition.as_ref(), "partition")?;
-    let segment = unwrap_config(header.segment.as_ref(), "segment")?;
-    let intra = unwrap_config(header.intra.as_ref(), "intra")?;
-    let inter = unwrap_config(header.inter.as_ref(), "inter")?;
-    let screen_content = unwrap_config(header.screen_content.as_ref(), "screen_content")?;
-    let tq_entropy = unwrap_config(
-        header.transform_quant_entropy.as_ref(),
-        "transform_quant_entropy",
-    )?;
-    let filter = unwrap_config(header.filter.as_ref(), "filter")?;
-    let tile = unwrap_config(header.tile.as_ref(), "tile")?;
-    if header.film_grain_params_present.is_none() {
-        return Err(WriteError::NonCanonicalSequenceValue {
-            what: "film_grain_params_present",
-        });
-    }
-
-    check_general_encodable(general)?;
-    check_partition_encodable(partition, monochrome, single_picture)?;
-    let seq_sb_size = partition.seq_sb_size();
-    check_segment_encodable(segment)?;
-    check_intra_encodable(*intra, monochrome)?;
-    check_inter_encodable(inter, single_picture)?;
-    check_scc_encodable(*screen_content, single_picture)?;
-    check_tq_entropy_encodable(tq_entropy, monochrome, single_picture)?;
-    check_filter_encodable(filter, single_picture, seq_sb_size)?;
-
-    let tile_params_input = TileParamsInput {
-        frame_width: general.max_frame_width.get(),
-        frame_height: general.max_frame_height.get(),
-        uniform_sb_size: seq_sb_size,
-        sb_size: seq_sb_size,
-        is_bridge: false,
-        seq_tier: general.seq_tier,
-        seq_level_idx: general.seq_level_idx,
-    };
-    check_tile_encodable(tile, &tile_params_input)?;
-    Ok(())
 }
 
 #[cfg(test)]

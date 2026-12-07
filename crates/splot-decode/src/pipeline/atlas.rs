@@ -58,19 +58,16 @@ impl AtlasAssociation {
 }
 
 /// Caller-supplied atlas OBUs for a new decode or a random access point.
-/// Each extended layer, including the global scope, has eight atlas IDs.
 #[derive(Clone, Debug, Default)]
 pub struct ExternalAtlases {
     pub(super) scopes: Vec<Option<ScopedAtlases>>,
 }
 
 impl ExternalAtlases {
-    /// Supplies one Annex B length-delimited atlas OBU. The offset locates its length prefix in the external source.
-    /// An OBU replaces the previous atlas with the same scope and ID.
+    /// Supplies one Annex B length-delimited atlas OBU.
     ///
     /// # Errors
     /// Returns a malformed-source error for an invalid scope, payload, offset range, or OBU count.
-    /// A failed insert preserves the previous atlas.
     pub fn insert(&mut self, obu: &[u8], base_offset: ByteOffset) -> Result<()> {
         if base_offset.get().checked_add(obu.len() as u64).is_none() {
             return Err(invalid(
@@ -126,7 +123,6 @@ impl ScopedAtlases {
     fn get(&self, id: u8) -> Option<&Arc<AtlasLayout>> {
         self.layouts.as_ref()?[usize::from(id)].as_ref()
     }
-
     pub(super) fn msdo_associations(
         &self,
         xlayer: ExtendedLayerId,
@@ -201,7 +197,6 @@ type LocalRecord = (ByteOffset, Arc<LcrLocalInfo>);
 
 pub(super) type GlobalRecord = (u64, ByteOffset, Arc<LcrGlobalInfo>);
 
-/// The § 6.4.1 association uses the records available before the sequence header.
 #[derive(Default, Clone)]
 pub(super) struct SequenceLcr {
     pub(super) local_parent: Option<u8>,
@@ -241,7 +236,6 @@ impl LayerAtlases {
     pub(super) fn has_local(&self, id: u8) -> bool {
         (1..=7).contains(&id) && self.local_ids & (1 << id) != 0
     }
-
     pub(super) fn observe_local_lcr(
         &mut self,
         offset: ByteOffset,
@@ -268,7 +262,6 @@ impl LayerAtlases {
         }
         Ok(())
     }
-
     pub(super) fn bind(
         &mut self,
         sequence: SequenceHeaderId,
@@ -302,15 +295,12 @@ impl LayerAtlases {
             global,
         };
     }
-
     pub(super) fn binding(&self, sequence: SequenceHeaderId) -> Option<&SequenceLcr> {
         self.sequences.get(usize::from(sequence.get()))
     }
-
     pub(super) fn activate(&mut self, sequence: SequenceHeaderId) {
         self.active = self.binding(sequence).cloned().unwrap_or_default();
     }
-
     pub(super) fn snapshot(
         &self,
         globals: &ScopedAtlases,

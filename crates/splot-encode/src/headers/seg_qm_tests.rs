@@ -615,11 +615,11 @@ fn encode_quantizer_matrix_obu_round_trips_compact_3plane_and_monochrome() {
     use crate::headers::{ObuLayerScope, encode_quantizer_matrix_obu};
     use splot_core::annexb::parse_annex_b_obus_partial;
     use splot_core::bitio::BitReader;
-    use splot_core::headers::quantizer_matrix::{
-        parse_quantizer_matrix, parse_quantizer_matrix_observed,
-    };
+    use splot_core::headers::quantizer_matrix::parse_quantizer_matrix;
     use splot_core::headers::sequence::ChromaFormatIdc;
-    use splot_core::obu::finish_obu_payload;
+    use splot_core::obu::{
+        ParsedObu, PayloadStatus, dispatch_obu_payload_observed, finish_obu_payload,
+    };
     use splot_core::span::ByteOffset;
     use splot_core::syntax::{SyntaxLimits, SyntaxRecorder, SyntaxValue};
     use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
@@ -639,10 +639,13 @@ fn encode_quantizer_matrix_obu_round_trips_compact_3plane_and_monochrome() {
     assert_eq!(env.header.temporal_layer_id, TemporalLayerId::BASE);
 
     let mut recorder = SyntaxRecorder::new(SyntaxLimits::new(1024, 16));
-    let mut reader = BitReader::new(env.payload, ByteOffset::new(0));
-    let decoded = parse_quantizer_matrix_observed(&mut reader, &mut recorder).unwrap();
-    finish_obu_payload(&mut reader, env.payload, false).unwrap();
-    assert_eq!(decoded, model);
+    let PayloadStatus::Parsed(ParsedObu::QuantizationMatrix(decoded)) =
+        dispatch_obu_payload_observed(env.header, env.payload, ByteOffset::new(0), &mut recorder)
+            .unwrap()
+    else {
+        panic!("expected parsed QM");
+    };
+    assert_eq!(*decoded, model);
     let trace = recorder.finish();
     let count_true = |name: &str| {
         trace

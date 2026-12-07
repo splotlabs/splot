@@ -5,7 +5,6 @@ use super::*;
 use crate::DecodeUnsupportedReason;
 use splot_core::ivf::{IvfHeader, write_ivf_frame, write_ivf_header};
 
-/// The base offset and OBU count of each unit `source` yields.
 fn units(bytes: &[u8], options: &DecodeOptions) -> Result<(Vec<(u64, usize)>, usize)> {
     let mut source = ReaderUnits::new(bytes, options.limits());
     let mut buffers = Vec::new();
@@ -41,10 +40,8 @@ fn ivf_payload_storage_moves_through_the_pool_without_touching_a_live_unit() {
     let spare = Vec::with_capacity(64);
     let spare_ptr = spare.as_ptr();
     let mut buffers = vec![Arc::new(spare)];
-
     let first = source.next_unit(&mut buffers).unwrap().unwrap();
     let second = source.next_unit(&mut buffers).unwrap().unwrap();
-
     assert_eq!(first.bytes.view().bytes(), &[0x01, 0x08]);
     assert_eq!(second.bytes.view().bytes(), &[0x01, 0x04]);
     assert_eq!(second.bytes.view().bytes().as_ptr(), spare_ptr);
@@ -101,19 +98,15 @@ fn raw_obu_limit_is_checked_before_parsing_next_obu() {
     let options = DecodeOptions::new(
         DecodeLimits::unlimited().with_max_obus(crate::DecodeLimitThreshold::Max(1)),
     );
-
     let error = plan_byte_stream(&bytes, &options).unwrap_err();
-
     assert!(matches!(
         error,
         crate::DecodeError::Limit {
             source
         } if source.name() == DecodeLimitName::MaxObus
     ));
-
     let bytes = [0x02, 0xD0, 0x03, 0x01, 0x08];
     let error = plan_byte_stream(&bytes, &options).unwrap_err();
-
     assert!(matches!(
         error,
         crate::DecodeError::UnsupportedStructure {
@@ -126,7 +119,6 @@ fn raw_obu_limit_is_checked_before_parsing_next_obu() {
 fn malformed_suffix_is_reported_after_unsupported_prefix() {
     for bytes in [[0x01, 0x14, 0x05, 0x10], [0x01, 0x1D, 0x05, 0x10]] {
         let error = plan_byte_stream(&bytes, &DecodeOptions::default()).unwrap_err();
-
         assert!(matches!(
             error,
             crate::DecodeError::MalformedSource {
@@ -142,9 +134,7 @@ fn raw_frame_candidate_limit_is_checked_before_later_malformed_bytes() {
     let options = DecodeOptions::new(
         DecodeLimits::unlimited().with_max_frames_to_decode(crate::DecodeLimitThreshold::Max(1)),
     );
-
     let error = plan_byte_stream(&bytes, &options).unwrap_err();
-
     assert!(matches!(
         error,
         crate::DecodeError::Limit {
@@ -159,9 +149,7 @@ fn raw_regular_tip_counts_toward_frame_candidate_limit() {
     let options = DecodeOptions::new(
         DecodeLimits::unlimited().with_max_frames_to_decode(crate::DecodeLimitThreshold::Max(1)),
     );
-
     let error = plan_byte_stream(&bytes, &options).unwrap_err();
-
     assert!(matches!(
         error,
         crate::DecodeError::Limit {
@@ -176,7 +164,6 @@ fn fill_buffer_reuses_keyframe_slot_without_inflating_inter_buffers() {
     let inter_small = vec![0x11; 8 * 1024];
     let inter_medium = vec![0x22; 12 * 1024];
     let mut buffers = Vec::new();
-
     let keyframe = fill_buffer(&mut buffers, &keyframe_bytes);
     let keyframe_ptr = keyframe.as_ptr();
     let inter_a = fill_buffer(&mut buffers, &inter_small);
@@ -184,20 +171,16 @@ fn fill_buffer_reuses_keyframe_slot_without_inflating_inter_buffers() {
     let inter_c = fill_buffer(&mut buffers, &inter_small);
     drop(keyframe);
     drop(inter_a);
-
     let reused_inter = fill_buffer(&mut buffers, &inter_medium);
     assert_ne!(reused_inter.as_ptr(), keyframe_ptr);
-
     let next_keyframe = fill_buffer(&mut buffers, &keyframe_bytes);
     assert_eq!(next_keyframe.as_ptr(), keyframe_ptr);
     drop((inter_b, inter_c, reused_inter, next_keyframe));
-
     let large_slots = buffers
         .iter()
         .filter(|buf| buf.capacity() >= keyframe_bytes.len())
         .count();
     assert_eq!(large_slots, 1);
-
     let overlap_a = fill_buffer(&mut buffers, &keyframe_bytes);
     let overlap_b = fill_buffer(&mut buffers, &keyframe_bytes);
     drop((overlap_a, overlap_b));
@@ -214,12 +197,10 @@ fn two_slot_oversized_pool_trims_excess_on_small_fill() {
     let keyframe = vec![0xAA; 512 * 1024];
     let inter = vec![0x11; 8 * 1024];
     let mut buffers = Vec::new();
-
     let first = fill_buffer(&mut buffers, &keyframe);
     let second = fill_buffer(&mut buffers, &keyframe);
     assert_eq!(buffers.len(), 2);
     drop((first, second));
-
     let live_small = fill_buffer(&mut buffers, &inter);
     assert_eq!(
         buffers
@@ -244,7 +225,6 @@ fn reader_units_bounds_oversized_keyframe_buffers_during_inter_frames() {
     write_ivf_frame(&mut input, 4, &keyframe).unwrap();
     write_ivf_frame(&mut input, 5, &inter).unwrap();
     write_ivf_frame(&mut input, 6, &inter).unwrap();
-
     let mut source = ReaderUnits::new(input.as_slice(), DecodeLimits::unlimited());
     let mut buffers = Vec::new();
     let mut previous = None;

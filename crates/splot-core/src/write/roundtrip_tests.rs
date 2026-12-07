@@ -13,8 +13,6 @@ mod tests {
     use crate::headers::padding::PaddingObu;
     use crate::obu::{ParsedObu, PayloadStatus, read_obu_header_from_slice};
     use crate::span::ByteOffset;
-
-    /// Parses one Annex B OBU and round-trips its parsed payload through the harness.
     fn roundtrip_first(bytes: &[u8]) -> RoundtripOutcome {
         let obus = parse_annex_b_obus(bytes).expect("fixture parses as Annex B");
         let env = obus.first().expect("one OBU");
@@ -23,13 +21,10 @@ mod tests {
             other => panic!("expected a parsed payload, got {other:?}"),
         }
     }
-
-
     #[test]
     fn temporal_delimiter_round_trips() {
         assert_eq!(roundtrip_first(&[0x01, 0x08]), RoundtripOutcome::RoundTripped);
     }
-
     #[test]
     fn padding_round_trips_with_recovered_run() {
         assert_eq!(
@@ -37,7 +32,6 @@ mod tests {
             RoundtripOutcome::RoundTripped
         );
     }
-
     #[test]
     fn cancelled_metadata_short_round_trips() {
         assert_eq!(
@@ -45,7 +39,6 @@ mod tests {
             RoundtripOutcome::RoundTripped
         );
     }
-
     #[test]
     fn local_multi_unit_metadata_group_round_trips() {
         assert_eq!(
@@ -53,7 +46,6 @@ mod tests {
             RoundtripOutcome::RoundTripped
         );
     }
-
     #[test]
     fn global_xlayer_metadata_group_round_trips() {
         assert_eq!(
@@ -61,7 +53,6 @@ mod tests {
             RoundtripOutcome::RoundTripped
         );
     }
-
     #[test]
     fn film_grain_round_trips() {
         assert_eq!(
@@ -69,7 +60,6 @@ mod tests {
             RoundtripOutcome::RoundTripped
         );
     }
-
     #[test]
     fn quantization_matrix_round_trips() {
         assert_eq!(
@@ -77,7 +67,6 @@ mod tests {
             RoundtripOutcome::RoundTripped
         );
     }
-
     #[test]
     fn header_payload_mismatch_is_a_failure_not_a_panic() {
         let header = read_obu_header_from_slice(&[0x04], ByteOffset::new(0)).unwrap();
@@ -90,8 +79,6 @@ mod tests {
             "expected Failed(write_rejected), got {outcome:?}"
         );
     }
-
-
     #[test]
     fn recover_padding_returns_the_real_run() {
         let parsed = ParsedObu::Padding(PaddingObu {
@@ -101,7 +88,6 @@ mod tests {
         let got = recover_roundtrip_passthrough(&[0xDE, 0xAD, 0x80], &parsed).unwrap();
         assert_eq!(got, vec![0xDE, 0xAD], "the obu_padding_byte run, byte-exact");
     }
-
     #[test]
     fn recover_padding_run_longer_than_payload_is_rejected() {
         let parsed = ParsedObu::Padding(PaddingObu {
@@ -113,7 +99,6 @@ mod tests {
             "a run longer than the payload cannot be recovered"
         );
     }
-
     #[test]
     fn recover_metadata_blob_is_a_zero_fill_of_the_modeled_length() {
         let parsed = ParsedObu::MetadataShort(Box::new(MetadataShortObu {
@@ -136,7 +121,6 @@ mod tests {
             "a blob longer than the payload cannot be recovered"
         );
     }
-
     #[test]
     fn recover_metadata_group_overflowing_unit_lengths_reject_without_panicking() {
         let unit = |raw_len: usize| MetadataGroupUnit {
@@ -168,7 +152,6 @@ mod tests {
             "an overflowing per-unit blob-length sum must reject, not panic"
         );
     }
-
     #[test]
     fn recover_temporal_delimiter_is_empty() {
         let got = recover_roundtrip_passthrough(&[], &ParsedObu::TemporalDelimiter).unwrap();

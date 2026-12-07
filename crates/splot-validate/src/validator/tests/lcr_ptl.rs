@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -15,28 +17,18 @@ pub(in crate::validator::tests) struct SeqPtl {
 
 pub(in crate::validator::tests) fn seq_header_ptl_payload(p: SeqPtl) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.uvlc(p.seq_header_id);
-    bits.f(p.profile, 5);
-    bits.bit(0);
-    bits.f(p.level, 5);
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(p.seq_header_id), f(p.profile, 5) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(0), f(p.level, 5) }
     if p.level > 3 {
         bits.bit(p.tier as u8);
     }
-    bits.uvlc(0);
-    bits.uvlc(0);
-    bits.f(p.seq_lcr_id, 3);
-    bits.bit(0);
-    bits.f(1, 2);
-    bits.f(p.max_mlayer_id, 3);
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(0), uvlc(0), f(p.seq_lcr_id, 3) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(0), f(1, 2), f(p.max_mlayer_id, 3) }
     if p.max_mlayer_id > 0 {
         bits.f(p.max_mlayer_id, ceil_log2_u32(p.max_mlayer_id + 1));
     }
-    bits.bit(1);
-    bits.f(3, 4);
-    bits.f(3, 4);
-    bits.f(15, 4);
-    bits.f(7, 4);
-    bits.zeros(3);
+    crate::validator::tests::fixtures::tbits! { bits; bit(1), f(3, 4), f(3, 4), f(15, 4) }
+    crate::validator::tests::fixtures::tbits! { bits; f(7, 4), zeros(3) }
     if p.max_mlayer_id > 0 {
         bits.bit(0);
     }
@@ -58,26 +50,17 @@ pub(in crate::validator::tests) struct SeqRep {
 
 pub(in crate::validator::tests) fn seq_header_rep_payload_bytes(p: SeqRep) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.uvlc(p.seq_header_id);
-    bits.zeros(11);
-    bits.uvlc(p.chroma_format_idc);
-    bits.uvlc(p.bit_depth_idc);
-    bits.f(p.seq_lcr_id, 3);
-    bits.bit(0);
-    bits.f(1, 2);
-    bits.f(0, 3);
-    bits.bit(1);
-    bits.f(3, 4);
-    bits.f(3, 4);
-    bits.f(p.width_minus_1, 4);
-    bits.f(p.height_minus_1, 4);
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(p.seq_header_id), zeros(11) }
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(p.chroma_format_idc) }
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(p.bit_depth_idc) }
+    crate::validator::tests::fixtures::tbits! { bits; f(p.seq_lcr_id, 3), bit(0), f(1, 2) }
+    crate::validator::tests::fixtures::tbits! { bits; f(0, 3), bit(1), f(3, 4), f(3, 4) }
+    crate::validator::tests::fixtures::tbits! { bits; f(p.width_minus_1, 4) }
+    crate::validator::tests::fixtures::tbits! { bits; f(p.height_minus_1, 4) }
     match p.cropping {
         Some((left, right, top, bottom)) => {
-            bits.bit(1);
-            bits.uvlc(left);
-            bits.uvlc(right);
-            bits.uvlc(top);
-            bits.uvlc(bottom);
+            crate::validator::tests::fixtures::tbits! { bits; bit(1), uvlc(left), uvlc(right) }
+            crate::validator::tests::fixtures::tbits! { bits; uvlc(top), uvlc(bottom) }
         }
         None => bits.bit(0),
     }
@@ -108,16 +91,11 @@ pub(in crate::validator::tests) fn local_lcr_obu_with_ptl(
     max_mlayer_count: u32,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.f(0, 3);
-    bits.f(local_id, 3);
-    bits.bit(1);
-    bits.bit(0);
-    bits.f(max_profile, 5);
-    bits.f(max_level, 5);
-    bits.bit(max_tier as u8);
-    bits.f(max_mlayer_count, 3);
-    bits.zeros(14);
-    bits.align();
+    crate::validator::tests::fixtures::tbits! { bits; f(0, 3), f(local_id, 3), raw("10") }
+    crate::validator::tests::fixtures::tbits! { bits; f(max_profile, 5), f(max_level, 5) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(max_tier as u8) }
+    crate::validator::tests::fixtures::tbits! { bits; f(max_mlayer_count, 3), zeros(14) }
+    crate::validator::tests::fixtures::tbits! { bits; align() }
     extensible_obu_tail(&mut bits);
     annex_b_obu_with_header(&layer_obu_header(16, 0, 0, xlayer), &bits.into_bytes())
 }
@@ -129,19 +107,15 @@ pub(in crate::validator::tests) fn append_lcr_rep_info(
     format: Option<(u32, u32)>,
     cropping: Option<(u32, u32, u32, u32)>,
 ) {
-    bits.uvlc(width);
-    bits.uvlc(height);
-    bits.bit(u8::from(format.is_some()));
-    bits.bit(u8::from(cropping.is_some()));
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(width), uvlc(height) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(format.is_some())) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(cropping.is_some())) }
     if let Some((bit_depth, chroma)) = format {
-        bits.uvlc(bit_depth);
-        bits.uvlc(chroma);
+        crate::validator::tests::fixtures::tbits! { bits; uvlc(bit_depth), uvlc(chroma) }
     }
     if let Some((left, right, top, bottom)) = cropping {
-        bits.uvlc(left);
-        bits.uvlc(right);
-        bits.uvlc(top);
-        bits.uvlc(bottom);
+        crate::validator::tests::fixtures::tbits! { bits; uvlc(left), uvlc(right), uvlc(top) }
+        crate::validator::tests::fixtures::tbits! { bits; uvlc(bottom) }
     }
 }
 
@@ -154,11 +128,8 @@ pub(in crate::validator::tests) fn local_lcr_obu_with_rep_info(
     cropping: Option<(u32, u32, u32, u32)>,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.f(0, 3);
-    bits.f(local_id, 3);
-    bits.zeros(10);
-    bits.bit(1);
-    bits.zeros(3);
+    crate::validator::tests::fixtures::tbits! { bits; f(0, 3), f(local_id, 3), zeros(10) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(1), zeros(3) }
     append_lcr_rep_info(&mut bits, width, height, format, cropping);
     bits.align();
     extensible_obu_tail(&mut bits);
@@ -174,14 +145,11 @@ pub(in crate::validator::tests) fn global_lcr_obu_with_rep_info(
     cropping: Option<(u32, u32, u32, u32)>,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.f(global_id, 3);
-    bits.f(1u32 << target_xlayer, 31);
-    bits.zeros(2);
-    bits.bit(1);
-    bits.zeros(19);
+    crate::validator::tests::fixtures::tbits! { bits; f(global_id, 3) }
+    crate::validator::tests::fixtures::tbits! { bits; f(1u32 << target_xlayer, 31), zeros(2) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(1), zeros(19) }
     let mut body = Bits::default();
-    body.bit(1);
-    body.zeros(3);
+    crate::validator::tests::fixtures::tbits! { body; bit(1), zeros(3) }
     append_lcr_rep_info(&mut body, width, height, format, cropping);
     body.align();
     let body_bytes = (body.bits.len() / 8) as u32;

@@ -52,7 +52,6 @@ pub(crate) fn run(args: &MuxArgs) -> Result<ExitCode> {
         }
         Cow::Owned((0..args.inputs.len() as u8).collect())
     };
-
     let mut buffers = Vec::with_capacity(args.inputs.len());
     for path in &args.inputs {
         buffers.push(super::read_input(path)?);

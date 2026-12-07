@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! End-to-end CLI round-trip for `--low-delay --bru`: verifies `splot encode`,
-//! `splot validate --strict`, and `splot decode` with both whole-frame inactive
-//! copies and partial active/support/inactive multi-tile frames.
 
 #![cfg(not(coverage))]
 #![expect(clippy::expect_used)]
@@ -35,7 +33,6 @@ fn inspect_ivf_bru_frames(ivf_bytes: &[u8]) -> (bool, Vec<ParsedBruFrame>) {
     let mut seq_hdr: Option<SequenceHeader> = None;
     let mut ref_state = ReferenceHeaderState::empty(16);
     let mut frames = Vec::new();
-
     for frame in &ivf.frames {
         let parsed = parse_annex_b_obus_partial(frame.payload);
         assert!(parsed.error.is_none(), "{:?}", parsed.error);
@@ -156,7 +153,6 @@ fn bru_low_delay_cli_round_trip_validates_strict_and_decodes() {
         y4m.extend_from_slice(u);
         y4m.extend_from_slice(v);
     }
-
     let input = temp_input("y4m", &y4m);
     let ivf = temp_output("ivf");
     let raw = temp_output("yuv");
@@ -165,13 +161,11 @@ fn bru_low_delay_cli_round_trip_validates_strict_and_decodes() {
         ivf.to_str().unwrap(),
         raw.to_str().unwrap(),
     );
-
     let bad = splot(&["encode", input_s, "-o", ivf_s, "--bru"]);
     assert!(
         !bad.status.success(),
         "expected --bru without --low-delay to fail"
     );
-
     let encode = splot(&[
         "encode",
         input_s,
@@ -189,10 +183,8 @@ fn bru_low_delay_cli_round_trip_validates_strict_and_decodes() {
         "max_block_log2=6",
     ]);
     assert!(encode.status.success(), "{encode:?}");
-
     let validate = splot(&["validate", "--strict", ivf_s]);
     assert!(validate.status.success(), "{validate:?}");
-
     let ivf_bytes = std::fs::read(&ivf).expect("read ivf");
     let (enable_bru, parsed) = inspect_ivf_bru_frames(&ivf_bytes);
     assert!(enable_bru, "sequence header must set enable_bru = 1");
@@ -205,7 +197,6 @@ fn bru_low_delay_cli_round_trip_validates_strict_and_decodes() {
     assert!(parsed[2].tile_actives.contains(&false));
     assert_eq!(parsed[3].use_bru, Some(true));
     assert_eq!(parsed[3].bru_inactive, Some(true));
-
     let decode = splot(&["decode", ivf_s, "--output", raw_s, "--output-format", "raw"]);
     assert!(decode.status.success(), "{decode:?}");
     let bytes = std::fs::read(&raw).unwrap();
@@ -228,7 +219,6 @@ fn bru_low_delay_cli_round_trip_validates_strict_and_decodes() {
         &bytes[3 * frame_bytes..4 * frame_bytes],
         &bytes[2 * frame_bytes..3 * frame_bytes]
     );
-
     for path in [input, ivf, raw] {
         let _ = std::fs::remove_file(path);
     }

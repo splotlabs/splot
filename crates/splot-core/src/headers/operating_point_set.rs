@@ -1,65 +1,31 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 operating point set OBU syntax model (AV2 v1.0.0 § 5.10, § 5.11,
-//! § 5.11.1-§ 5.11.5).
-//!
-//! [`parse_operating_point_set`] reads `operating_point_set_obu()` (§ 5.10) and its
-//! `operating_point_payload()` children (§ 5.11), dispatching to the child syntax
-//! structures `ops_aggregate_info()` (§ 5.11.1), `ops_seq_profile_tier_level_info()`
-//! (§ 5.11.2), `ops_decoder_model_info()` (§ 5.11.3), `ops_color_info()` (§ 5.11.4),
-//! and `ops_mlayer_info()` (§ 5.11.5).
-//!
-//! The parser preserves the source values that the validator needs for the
-//! locally-checkable § 6.10 conformance rules: the local reserved bits, the global
-//! `ops_mlayer_info_idc`, each PTL reserved field, the declared `ops_data_size`
-//! alongside the computed `opsBytes`, and the inherited-operating-point references.
-//! Reserved-nonzero values are retained rather than rejected so the validation layer
-//! can report them with byte offsets; only truncated or malformed input produces a
-//! typed [`Error`](crate::error::Error).
-//!
-//! This module models syntax only. Annex A level conformance, Annex E decoder
-//! schedule validation, and active-sequence dependency-map agreement (§ 6.10.7) are
-//! out of scope here.
+//! AV2 operating point set OBU syntax model (AV2 v1.0.0 § 5.10, § 5.11, § 5.11.1-§ 5.11.5).
 
 use crate::bitio::BitReader;
 use crate::error::Result;
 use crate::headers::sequence::ProfileIdc;
-use crate::syntax::{NoopObserver, SyntaxObserver, SyntaxReader};
+use crate::syntax::{SyntaxObserver, SyntaxReader};
 use crate::types::ExtendedLayerId;
 
-/// `ops_id` is a 4-bit field (`f(4)`); the OPS identifier within an extended layer.
 const OPS_ID_BITS: u32 = 4;
-/// `ops_cnt` is a 3-bit field (`f(3)`); 0 signals reset, 1..7 operating points.
 const OPS_COUNT_BITS: u32 = 3;
-/// `ops_priority` is a 4-bit field (`f(4)`).
 const OPS_PRIORITY_BITS: u32 = 4;
-/// `ops_intent` / `ops_op_intent` is a 7-bit field (`f(7)`).
 const OPS_INTENT_BITS: u32 = 7;
-/// Shared 2-bit field width (`f(2)`) for `ops_mlayer_info_idc`, `ops_reserved_2bits`,
-/// and `ops_ptl_reserved_2bits`.
 const OPS_RESERVED_2BITS: u32 = 2;
-/// `ops_mlayer_info_idc == 3` is reserved and must not appear (§ 6.10.2).
 const OPS_MLAYER_INFO_IDC_RESERVED: u8 = 3;
-/// `ops_xlayer_map` is a 31-bit field (`f(31)`, `MAX_NUM_XLAYERS - 1`); bit `j`
-/// selects extended layer `j` (0..30). `GLOBAL_XLAYER_ID` (31) is excluded.
 const OPS_XLAYER_MAP_BITS: u32 = 31;
-/// `ops_mlayer_map` is an 8-bit field (`f(8)`, `MAX_NUM_MLAYERS`).
 const OPS_MLAYER_MAP_BITS: u32 = 8;
-/// `ops_tlayer_map` is a 4-bit field (`f(4)`, `MAX_NUM_TLAYERS`).
 const OPS_TLAYER_MAP_BITS: u32 = 4;
-/// `ops_embedded_ops_id` is a 4-bit field (`f(4)`).
 const OPS_EMBEDDED_OPS_ID_BITS: u32 = 4;
-/// `ops_embedded_op_index` is a 3-bit field (`f(3)`).
 const OPS_EMBEDDED_OP_INDEX_BITS: u32 = 3;
-/// `ops_initial_display_delay_minus_1` is a 4-bit field (`f(4)`).
 const OPS_INITIAL_DISPLAY_DELAY_BITS: u32 = 4;
 
 /// Parsed `operating_point_set_obu()` syntax (AV2 v1.0.0 § 5.10).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperatingPointSet {
-    /// `obu_xlayer_id` of the OBU carrying this OPS. `GLOBAL_XLAYER_ID` marks a
-    /// global OPS that applies to the whole multistream.
+    /// `obu_xlayer_id` of the OBU carrying this OPS.
     pub xlayer_id: ExtendedLayerId,
     /// `ops_reset_flag` (`f(1)`): with `ops_cnt`, selects reset/update behavior.
     pub reset_flag: bool,
@@ -71,20 +37,15 @@ pub struct OperatingPointSet {
     pub priority: Option<u8>,
     /// `ops_intent` (`f(7)`): present only when `ops_cnt > 0`.
     pub intent: Option<u8>,
-    /// `ops_intent_present_flag` (`f(1)`): whether each payload carries
-    /// `ops_op_intent`. `false` when `ops_cnt == 0`.
+    /// `ops_intent_present_flag` (`f(1)`): whether each payload carries `ops_op_intent`.
     pub intent_present: bool,
     /// `ops_ptl_present_flag` (`f(1)`): whether profile/tier/level info is present.
-    /// `false` when `ops_cnt == 0`.
     pub ptl_present: bool,
-    /// `ops_color_info_present_flag` (`f(1)`): whether each payload carries
-    /// `ops_color_info()`. `false` when `ops_cnt == 0`.
+    /// `ops_color_info_present_flag` (`f(1)`): whether each payload carries `ops_color_info()`.
     pub color_info_present: bool,
-    /// `ops_mlayer_info_idc` (`f(2)`): present only for a global OPS with
-    /// `ops_cnt > 0`. A value of `OPS_MLAYER_INFO_IDC_RESERVED` is reserved.
+    /// `ops_mlayer_info_idc` (`f(2)`): present only for a global OPS with `ops_cnt > 0`.
     pub mlayer_info_idc: Option<u8>,
-    /// `ops_reserved_2bits` (`f(2)`): present only for a local OPS with
-    /// `ops_cnt > 0`. Conformance requires it to be zero (§ 6.10.2).
+    /// `ops_reserved_2bits` (`f(2)`): present only for a local OPS with `ops_cnt > 0`.
     pub local_reserved_2bits: Option<u8>,
     /// The `ops_cnt` parsed `operating_point_payload()` structures (§ 5.11).
     pub payloads: Vec<OperatingPointPayload>,
@@ -97,15 +58,13 @@ impl OperatingPointSet {
         self.xlayer_id.is_global()
     }
 
-    /// Returns `true` if a local OPS carries a nonzero `ops_reserved_2bits`
-    /// (a § 6.10.2 conformance violation).
+    /// Returns `true` if a local OPS carries a nonzero `ops_reserved_2bits` (a § 6.10.2 conformance violation).
     #[must_use]
     pub fn has_nonzero_local_reserved_bits(&self) -> bool {
         matches!(self.local_reserved_2bits, Some(bits) if bits != 0)
     }
 
-    /// Returns `true` if a global OPS carries the reserved `ops_mlayer_info_idc == 3`
-    /// (a § 6.10.2 conformance violation).
+    /// Returns `true` if a global OPS carries the reserved `ops_mlayer_info_idc == 3` (a § 6.10.2 conformance violation).
     #[must_use]
     pub fn has_reserved_mlayer_info_idc(&self) -> bool {
         self.mlayer_info_idc == Some(OPS_MLAYER_INFO_IDC_RESERVED)
@@ -123,28 +82,22 @@ pub struct OperatingPointPayload {
     pub computed_size_bytes: u32,
     /// `ops_op_intent` (`f(7)`): present when `ops_intent_present_flag` is set.
     pub op_intent: Option<u8>,
-    /// `ops_aggregate_info()` (§ 5.11.1): present for a global OPS payload when
-    /// `ops_ptl_present_flag` is set.
+    /// `ops_aggregate_info()` (§ 5.11.1): present for a global OPS payload when `ops_ptl_present_flag` is set.
     pub aggregate_info: Option<OpsAggregateInfo>,
-    /// `ops_color_info()` (§ 5.11.4): present when `ops_color_info_present_flag` is
-    /// set.
+    /// `ops_color_info()` (§ 5.11.4): present when `ops_color_info_present_flag` is set.
     pub color_info: Option<OpsColorInfo>,
-    /// `ops_decoder_model_info()` (§ 5.11.3): present when
-    /// `ops_decoder_model_info_for_this_op_present_flag` is set.
+    /// `ops_decoder_model_info()` (§ 5.11.3): present when `ops_decoder_model_info_for_this_op_present_flag` is set.
     pub decoder_model_info: Option<OpsDecoderModelInfo>,
-    /// `ops_initial_display_delay_minus_1` (`f(4)`): present when
-    /// `ops_initial_display_delay_present_flag` is set.
+    /// `ops_initial_display_delay_minus_1` (`f(4)`): present when `ops_initial_display_delay_present_flag` is set.
     pub initial_display_delay_minus_1: Option<u8>,
     /// `ops_xlayer_map` (`f(31)`): present only for a global OPS payload.
     pub xlayer_map: Option<u32>,
-    /// One entry per included extended layer (`OpsxLayerId`): the global xlayer-map
-    /// bits in ascending order, or the single local layer.
+    /// One entry per included extended layer (`OpsxLayerId`): the global xlayer-map bits in ascending order, or the single local layer.
     pub xlayer_entries: Vec<OpsXlayerEntry>,
 }
 
 impl OperatingPointPayload {
-    /// Returns `true` if the computed `opsBytes` differs from the declared
-    /// `ops_data_size` (a § 6.10.2 conformance violation).
+    /// Returns `true` if the computed `opsBytes` differs from the declared `ops_data_size` (a § 6.10.2 conformance violation).
     #[must_use]
     pub fn has_size_mismatch(&self) -> bool {
         self.declared_size_bytes != self.computed_size_bytes
@@ -154,11 +107,9 @@ impl OperatingPointPayload {
 /// One included extended layer within an `operating_point_payload()` (§ 5.11).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpsXlayerEntry {
-    /// `OpsxLayerId`: the included extended layer (a global xlayer-map bit `j`, or
-    /// the local OBU's own `obu_xlayer_id`).
+    /// `OpsxLayerId`: the included extended layer (a global xlayer-map bit `j`, or the local OBU's own `obu_xlayer_id`).
     pub xlayer_id: ExtendedLayerId,
-    /// `ops_seq_profile_tier_level_info()` (§ 5.11.2): present when
-    /// `ops_ptl_present_flag` is set.
+    /// `ops_seq_profile_tier_level_info()` (§ 5.11.2): present when `ops_ptl_present_flag` is set.
     pub ptl_info: Option<OpsSeqProfileTierLevelInfo>,
     /// The embedded/temporal layer information source for this extended layer.
     pub mlayer: OpsMlayerSource,
@@ -168,20 +119,15 @@ pub struct OpsXlayerEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OpsMlayerSource {
-    /// No mlayer info is coded for this layer (global `ops_mlayer_info_idc == 0`, or
-    /// the reserved value `3` whose syntax codes nothing).
+    /// No mlayer info is coded for this layer (global `ops_mlayer_info_idc == 0`, or the reserved value `3` whose syntax codes nothing).
     Absent,
-    /// `ops_mlayer_info()` is explicitly coded (every local OPS layer; a global
-    /// layer when `ops_mlayer_info_idc == 1`, or `== 2` with the explicit flag set).
+    /// `ops_mlayer_info()` is explicitly coded (every local OPS layer; a global layer when `ops_mlayer_info_idc == 1`, or `== 2` with the explicit flag set).
     Explicit(OpsMlayerInfo),
-    /// The embedded/temporal layer structure is inherited from another operating
-    /// point (`ops_mlayer_info_idc == 2` with the explicit flag clear).
+    /// The embedded/temporal layer structure is inherited from another operating point (`ops_mlayer_info_idc == 2` with the explicit flag clear).
     Inherited {
-        /// `ops_embedded_ops_id` (`f(4)`): the OPS the configuration is inherited
-        /// from.
+        /// `ops_embedded_ops_id` (`f(4)`): the OPS the configuration is inherited from.
         embedded_ops_id: u8,
-        /// `ops_embedded_op_index` (`f(3)`): the operating point index within the
-        /// referenced OPS.
+        /// `ops_embedded_op_index` (`f(3)`): the operating point index within the referenced OPS.
         embedded_op_index: u8,
     },
 }
@@ -202,8 +148,7 @@ pub struct OpsSeqProfileTierLevelInfo {
     pub tier_flag: bool,
     /// `ops_mlayer_count` (`f(3)`).
     pub mlayer_count: u8,
-    /// `ops_ptl_reserved_2bits` (`f(2)`): conformance requires it to be zero
-    /// (§ 6.10.4).
+    /// `ops_ptl_reserved_2bits` (`f(2)`): conformance requires it to be zero (§ 6.10.4).
     pub reserved_2bits: u8,
 }
 
@@ -223,13 +168,11 @@ pub struct OpsDecoderModelInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OpsColorInfo {
-    /// `ops_color_description_idc` (`rg(2)`). When `0`, the explicit color triple
-    /// follows.
+    /// `ops_color_description_idc` (`rg(2)`).
     pub color_description_idc: u32,
     /// `ops_color_primaries` (`f(8)`): present when `color_description_idc == 0`.
     pub color_primaries: Option<u8>,
-    /// `ops_transfer_characteristics` (`f(8)`): present when
-    /// `color_description_idc == 0`.
+    /// `ops_transfer_characteristics` (`f(8)`): present when `color_description_idc == 0`.
     pub transfer_characteristics: Option<u8>,
     /// `ops_matrix_coefficients` (`f(8)`): present when `color_description_idc == 0`.
     pub matrix_coefficients: Option<u8>,
@@ -242,8 +185,7 @@ pub struct OpsColorInfo {
 pub struct OpsMlayerInfo {
     /// `ops_mlayer_map` (`f(8)`): bit `j` selects embedded layer `j`.
     pub mlayer_map: u8,
-    /// `(embedded layer index, ops_tlayer_map)` pairs (`f(4)` each), one per set bit
-    /// of `mlayer_map` in ascending order.
+    /// `(embedded layer index, ops_tlayer_map)` pairs (`f(4)` each), one per set bit of `mlayer_map` in ascending order.
     pub tlayer_maps: Vec<(u8, u8)>,
 }
 
@@ -255,24 +197,9 @@ pub fn parse_operating_point_set(
     reader: &mut BitReader<'_>,
     xlayer_id: ExtendedLayerId,
 ) -> Result<OperatingPointSet> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_operating_point_set_with_reader(&mut sr, xlayer_id)
-}
-
-/// Parses `operating_point_set_obu()` (AV2 v1.0.0 § 5.10) while reporting syntax
-/// fields and bit spans to `observer`.
-///
-/// # Errors
-/// Returns descriptor errors or [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof).
-pub fn parse_operating_point_set_observed(
-    reader: &mut BitReader<'_>,
-    xlayer_id: ExtendedLayerId,
-    observer: &mut dyn SyntaxObserver,
-) -> Result<OperatingPointSet> {
-    let mut observer = observer;
-    let mut sr = SyntaxReader::new(reader, &mut observer);
-    parse_operating_point_set_with_reader(&mut sr, xlayer_id)
+    SyntaxReader::with_noop(reader, |sr| {
+        parse_operating_point_set_with_reader(sr, xlayer_id)
+    })
 }
 
 pub(crate) fn parse_operating_point_set_with_reader<O: SyntaxObserver>(
@@ -283,7 +210,6 @@ pub(crate) fn parse_operating_point_set_with_reader<O: SyntaxObserver>(
         let reset_flag = sr.read_flag("ops_reset_flag")?;
         let ops_id = sr.read_bits_u8("ops_id", OPS_ID_BITS)?;
         let ops_cnt = sr.read_bits_u8("ops_cnt", OPS_COUNT_BITS)?;
-
         let is_global = xlayer_id.is_global();
         let mut priority = None;
         let mut intent = None;
@@ -293,7 +219,6 @@ pub(crate) fn parse_operating_point_set_with_reader<O: SyntaxObserver>(
         let mut mlayer_info_idc = None;
         let mut local_reserved_2bits = None;
         let mut payloads = Vec::with_capacity(usize::from(ops_cnt));
-
         if ops_cnt > 0 {
             priority = Some(sr.read_bits_u8("ops_priority", OPS_PRIORITY_BITS)?);
             intent = Some(sr.read_bits_u8("ops_intent", OPS_INTENT_BITS)?);
@@ -306,7 +231,6 @@ pub(crate) fn parse_operating_point_set_with_reader<O: SyntaxObserver>(
                 local_reserved_2bits =
                     Some(sr.read_bits_u8("ops_reserved_2bits", OPS_RESERVED_2BITS)?);
             }
-
             let header = OpsPayloadFlags {
                 intent_present,
                 ptl_present,
@@ -320,13 +244,16 @@ pub(crate) fn parse_operating_point_set_with_reader<O: SyntaxObserver>(
                 payloads.push(payload);
             }
         } else {
-            sr.absent("ops_priority", "ops_cnt == 0");
-            sr.absent("ops_intent", "ops_cnt == 0");
-            sr.inferred_bool("ops_intent_present_flag", "ops_cnt == 0", false);
-            sr.inferred_bool("ops_ptl_present_flag", "ops_cnt == 0", false);
-            sr.inferred_bool("ops_color_info_present_flag", "ops_cnt == 0", false);
+            sr.absents("ops_cnt == 0", &["ops_priority", "ops_intent"]);
+            sr.inferred_bools(
+                "ops_cnt == 0",
+                &[
+                    ("ops_intent_present_flag", false),
+                    ("ops_ptl_present_flag", false),
+                    ("ops_color_info_present_flag", false),
+                ],
+            );
         }
-
         Ok(OperatingPointSet {
             xlayer_id,
             reset_flag,
@@ -344,7 +271,6 @@ pub(crate) fn parse_operating_point_set_with_reader<O: SyntaxObserver>(
     })
 }
 
-/// The OPS-header presence flags that drive `operating_point_payload()` parsing.
 struct OpsPayloadFlags {
     intent_present: bool,
     ptl_present: bool,
@@ -362,14 +288,12 @@ fn parse_operating_point_payload<O: SyntaxObserver>(
         let declared_size_bytes = sr.read_leb128("ops_data_size")?;
         let start_bits = sr.consumed_bits();
         let is_global = xlayer_id.is_global();
-
-        let op_intent = if flags.intent_present {
-            Some(sr.read_bits_u8("ops_op_intent", OPS_INTENT_BITS)?)
-        } else {
-            sr.absent("ops_op_intent", "!ops_intent_present_flag");
-            None
-        };
-
+        let op_intent = sr.read_opt_bits_u8(
+            flags.intent_present,
+            "ops_op_intent",
+            OPS_INTENT_BITS,
+            "!ops_intent_present_flag",
+        )?;
         let mut aggregate_info = None;
         let mut local_ptl_info = None;
         if flags.ptl_present {
@@ -379,13 +303,11 @@ fn parse_operating_point_payload<O: SyntaxObserver>(
                 local_ptl_info = Some(parse_ops_seq_profile_tier_level_info(sr, xlayer_id)?);
             }
         }
-
         let color_info = if flags.color_info_present {
             Some(parse_ops_color_info(sr)?)
         } else {
             None
         };
-
         let decoder_model_present =
             sr.read_flag("ops_decoder_model_info_for_this_op_present_flag")?;
         let decoder_model_info = if decoder_model_present {
@@ -393,22 +315,14 @@ fn parse_operating_point_payload<O: SyntaxObserver>(
         } else {
             None
         };
-
         let initial_display_delay_present =
             sr.read_flag("ops_initial_display_delay_present_flag")?;
-        let initial_display_delay_minus_1 = if initial_display_delay_present {
-            Some(sr.read_bits_u8(
-                "ops_initial_display_delay_minus_1",
-                OPS_INITIAL_DISPLAY_DELAY_BITS,
-            )?)
-        } else {
-            sr.absent(
-                "ops_initial_display_delay_minus_1",
-                "!ops_initial_display_delay_present_flag",
-            );
-            None
-        };
-
+        let initial_display_delay_minus_1 = sr.read_opt_bits_u8(
+            initial_display_delay_present,
+            "ops_initial_display_delay_minus_1",
+            OPS_INITIAL_DISPLAY_DELAY_BITS,
+            "!ops_initial_display_delay_present_flag",
+        )?;
         let mut xlayer_map = None;
         let mut xlayer_entries = Vec::new();
         if is_global {
@@ -443,11 +357,9 @@ fn parse_operating_point_payload<O: SyntaxObserver>(
                 mlayer,
             });
         }
-
         sr.byte_align_zero()?;
         let consumed = sr.consumed_bits().saturating_sub(start_bits);
         let computed_size_bytes = u32::try_from(consumed / 8).unwrap_or(0);
-
         Ok(OperatingPointPayload {
             index,
             declared_size_bytes,
@@ -560,12 +472,14 @@ fn parse_ops_color_info<O: SyntaxObserver>(
                     Some(sr.read_bits_u8("ops_matrix_coefficients", 8)?),
                 )
             } else {
-                sr.absent("ops_color_primaries", "ops_color_description_idc != 0");
-                sr.absent(
-                    "ops_transfer_characteristics",
+                sr.absents(
                     "ops_color_description_idc != 0",
+                    &[
+                        "ops_color_primaries",
+                        "ops_transfer_characteristics",
+                        "ops_matrix_coefficients",
+                    ],
                 );
-                sr.absent("ops_matrix_coefficients", "ops_color_description_idc != 0");
                 (None, None, None)
             };
         let full_range_flag = sr.read_flag("ops_full_range_flag")?;
@@ -605,31 +519,22 @@ fn parse_ops_mlayer_info<O: SyntaxObserver>(
 mod tests {
     use super::*;
     use crate::span::ByteOffset;
-    use crate::types::{ExtendedLayerId, GLOBAL_XLAYER_ID};
-
     use crate::test_bits::Bits;
-
+    use crate::types::{ExtendedLayerId, GLOBAL_XLAYER_ID};
     fn parse(bytes: &[u8], xlayer: ExtendedLayerId) -> Result<OperatingPointSet> {
         let mut reader = BitReader::new(bytes, ByteOffset::new(0));
         parse_operating_point_set(&mut reader, xlayer)
     }
-
     fn local_payload_body(mlayer_map: u8) -> (Bits, u32) {
         let mut body = Bits::default();
-        body.bit(0); // ops_decoder_model_info_for_this_op_present_flag
-        body.bit(0); // ops_initial_display_delay_present_flag
-        body.f(u32::from(mlayer_map), 8); // ops_mlayer_info(): ops_mlayer_map
-        body.align();
+        crate::test_bits::tbits! { body; raw("00"), f(u32::from(mlayer_map), 8), align() }
         let byte_len = (body.bit_len() / 8) as u32;
         (body, byte_len)
     }
-
     #[test]
     fn ops_reset_only_local() {
         let mut bits = Bits::default();
-        bits.bit(0); // ops_reset_flag
-        bits.f(3, 4); // ops_id
-        bits.f(0, 3); // ops_cnt
+        crate::test_bits::tbits! { bits; bit(0), f(3, 4), f(0, 3) }
         let data = bits.into_bytes();
         let ops = parse(&data, ExtendedLayerId::from_bits(2)).unwrap();
         assert!(!ops.reset_flag);
@@ -640,29 +545,15 @@ mod tests {
         assert!(ops.local_reserved_2bits.is_none());
         assert!(!ops.is_global());
     }
-
     #[test]
     fn ops_global_one_payload_no_optional_fields() {
         let mut payload = Bits::default();
-        payload.bit(0); // ops_decoder_model_info_for_this_op_present_flag
-        payload.bit(0); // ops_initial_display_delay_present_flag
-        payload.f(0b1, 31); // ops_xlayer_map -> only layer 0
-        payload.align();
+        crate::test_bits::tbits! { payload; raw("00"), f(0b1, 31), align() }
         let payload_bytes = (payload.bit_len() / 8) as u32;
-
         let mut bits = Bits::default();
-        bits.bit(0); // ops_reset_flag
-        bits.f(0, 4); // ops_id
-        bits.f(1, 3); // ops_cnt = 1
-        bits.f(0, 4); // ops_priority
-        bits.f(0, 7); // ops_intent
-        bits.bit(0); // ops_intent_present_flag
-        bits.bit(0); // ops_ptl_present_flag
-        bits.bit(0); // ops_color_info_present_flag
-        bits.f(0, 2); // ops_mlayer_info_idc (global) = 0
-        bits.f(payload_bytes, 8); // ops_data_size (single-byte leb128)
+        crate::test_bits::tbits! { bits; bit(0), f(0, 4), f(1, 3), f(0, 4), f(0, 7) }
+        crate::test_bits::tbits! { bits; raw("000"), f(0, 2), f(payload_bytes, 8) }
         bits.append(&payload);
-
         let data = bits.into_bytes();
         let ops = parse(&data, GLOBAL_XLAYER_ID).unwrap();
         assert!(ops.is_global());
@@ -682,52 +573,28 @@ mod tests {
         ));
         assert!(!payload.has_size_mismatch());
     }
-
     #[test]
     fn ops_local_reserved_bits_nonzero_is_preserved_for_validator() {
         let (body, body_len) = local_payload_body(0);
         let mut bits = Bits::default();
-        bits.bit(0); // ops_reset_flag
-        bits.f(1, 4); // ops_id
-        bits.f(1, 3); // ops_cnt = 1
-        bits.f(0, 4); // ops_priority
-        bits.f(0, 7); // ops_intent
-        bits.bit(0); // ops_intent_present_flag
-        bits.bit(0); // ops_ptl_present_flag
-        bits.bit(0); // ops_color_info_present_flag
-        bits.f(0b10, 2); // ops_reserved_2bits (local) = 2, nonzero
-        bits.f(body_len, 8); // ops_data_size
+        crate::test_bits::tbits! { bits; bit(0), f(1, 4), f(1, 3), f(0, 4), f(0, 7) }
+        crate::test_bits::tbits! { bits; raw("000"), f(0b10, 2), f(body_len, 8) }
         bits.append(&body);
-
         let data = bits.into_bytes();
         let ops = parse(&data, ExtendedLayerId::from_bits(4)).unwrap();
         assert_eq!(ops.local_reserved_2bits, Some(0b10));
         assert!(ops.has_nonzero_local_reserved_bits());
         assert!(!ops.has_reserved_mlayer_info_idc());
     }
-
     #[test]
     fn ops_mlayer_info_idc_reserved_is_preserved_for_validator() {
         let mut payload = Bits::default();
-        payload.bit(0); // decoder model present
-        payload.bit(0); // initial display delay present
-        payload.f(0b1, 31); // ops_xlayer_map -> layer 0
-        payload.align();
+        crate::test_bits::tbits! { payload; raw("00"), f(0b1, 31), align() }
         let payload_bytes = (payload.bit_len() / 8) as u32;
-
         let mut bits = Bits::default();
-        bits.bit(0); // ops_reset_flag
-        bits.f(0, 4); // ops_id
-        bits.f(1, 3); // ops_cnt
-        bits.f(0, 4); // ops_priority
-        bits.f(0, 7); // ops_intent
-        bits.bit(0); // intent present
-        bits.bit(0); // ptl present
-        bits.bit(0); // color present
-        bits.f(3, 2); // ops_mlayer_info_idc = 3 (reserved)
-        bits.f(payload_bytes, 8); // ops_data_size
+        crate::test_bits::tbits! { bits; bit(0), f(0, 4), f(1, 3), f(0, 4), f(0, 7) }
+        crate::test_bits::tbits! { bits; raw("000"), f(3, 2), f(payload_bytes, 8) }
         bits.append(&payload);
-
         let data = bits.into_bytes();
         let ops = parse(&data, GLOBAL_XLAYER_ID).unwrap();
         assert_eq!(ops.mlayer_info_idc, Some(3));
@@ -737,24 +604,14 @@ mod tests {
             OpsMlayerSource::Absent
         ));
     }
-
     #[test]
     fn ops_payload_size_mismatch_is_detected() {
         let (body, body_len) = local_payload_body(0);
         let declared = body_len + 1; // deliberately wrong ops_data_size
         let mut bits = Bits::default();
-        bits.bit(0); // reset
-        bits.f(0, 4); // ops_id
-        bits.f(1, 3); // ops_cnt
-        bits.f(0, 4); // priority
-        bits.f(0, 7); // intent
-        bits.bit(0); // intent present
-        bits.bit(0); // ptl present
-        bits.bit(0); // color present
-        bits.f(0, 2); // local reserved
-        bits.f(declared, 8); // ops_data_size (wrong)
+        crate::test_bits::tbits! { bits; bit(0), f(0, 4), f(1, 3), f(0, 4), f(0, 7) }
+        crate::test_bits::tbits! { bits; raw("000"), f(0, 2), f(declared, 8) }
         bits.append(&body);
-
         let data = bits.into_bytes();
         let ops = parse(&data, ExtendedLayerId::from_bits(1)).unwrap();
         let payload = &ops.payloads[0];
@@ -762,34 +619,16 @@ mod tests {
         assert_eq!(payload.computed_size_bytes, body_len);
         assert!(payload.has_size_mismatch());
     }
-
     #[test]
     fn ops_ptl_reserved_bits_nonzero_is_detected() {
         let mut body = Bits::default();
-        body.f(0, 5); // seq_profile_idc
-        body.f(0, 5); // level_idx
-        body.bit(0); // tier_flag
-        body.f(0, 3); // mlayer_count
-        body.f(0b01, 2); // ops_ptl_reserved_2bits = 1 (nonzero)
-        body.bit(0); // decoder model present
-        body.bit(0); // initial display delay present
-        body.f(0, 8); // ops_mlayer_info(): mlayer_map = 0
-        body.align();
+        crate::test_bits::tbits! { body; f(0, 5), f(0, 5), bit(0), f(0, 3), f(0b01, 2) }
+        crate::test_bits::tbits! { body; raw("00"), f(0, 8), align() }
         let body_len = (body.bit_len() / 8) as u32;
-
         let mut bits = Bits::default();
-        bits.bit(0); // reset
-        bits.f(0, 4); // ops_id
-        bits.f(1, 3); // ops_cnt
-        bits.f(0, 4); // priority
-        bits.f(0, 7); // intent
-        bits.bit(0); // intent present
-        bits.bit(1); // ptl present
-        bits.bit(0); // color present
-        bits.f(0, 2); // local reserved
-        bits.f(body_len, 8); // ops_data_size
+        crate::test_bits::tbits! { bits; bit(0), f(0, 4), f(1, 3), f(0, 4), f(0, 7) }
+        crate::test_bits::tbits! { bits; raw("010"), f(0, 2), f(body_len, 8) }
         bits.append(&body);
-
         let data = bits.into_bytes();
         let ops = parse(&data, ExtendedLayerId::from_bits(2)).unwrap();
         let entry = &ops.payloads[0].xlayer_entries[0];
@@ -797,34 +636,16 @@ mod tests {
         assert_eq!(ptl.reserved_2bits, 0b01);
         assert_eq!(ptl.target_xlayer_id, ExtendedLayerId::from_bits(2));
     }
-
     #[test]
     fn ops_inherited_op_index_out_of_range_is_detected() {
         let mut payload = Bits::default();
-        payload.bit(0); // decoder model present
-        payload.bit(0); // initial display delay present
-        payload.f(0b11, 31); // ops_xlayer_map -> layers 0 and 1
-        payload.bit(1);
-        payload.f(0, 8); // ops_mlayer_map = 0
-        payload.bit(0);
-        payload.f(0, 4); // ops_embedded_ops_id = 0 (self)
-        payload.f(5, 3); // ops_embedded_op_index = 5 (>= ops_cnt and >= j=1)
-        payload.align();
+        crate::test_bits::tbits! { payload; raw("00"), f(0b11, 31), bit(1), f(0, 8), bit(0) }
+        crate::test_bits::tbits! { payload; f(0, 4), f(5, 3), align() }
         let payload_bytes = (payload.bit_len() / 8) as u32;
-
         let mut bits = Bits::default();
-        bits.bit(0); // reset
-        bits.f(0, 4); // ops_id = 0
-        bits.f(1, 3); // ops_cnt = 1
-        bits.f(0, 4); // priority
-        bits.f(0, 7); // intent
-        bits.bit(0); // intent present
-        bits.bit(0); // ptl present
-        bits.bit(0); // color present
-        bits.f(2, 2); // ops_mlayer_info_idc = 2
-        bits.f(payload_bytes, 8); // ops_data_size
+        crate::test_bits::tbits! { bits; bit(0), f(0, 4), f(1, 3), f(0, 4), f(0, 7) }
+        crate::test_bits::tbits! { bits; raw("000"), f(2, 2), f(payload_bytes, 8) }
         bits.append(&payload);
-
         let data = bits.into_bytes();
         let ops = parse(&data, GLOBAL_XLAYER_ID).unwrap();
         let entries = &ops.payloads[0].xlayer_entries;
@@ -842,39 +663,17 @@ mod tests {
             _ => panic!("expected inherited mlayer source"),
         }
     }
-
     #[test]
     fn ops_local_color_and_decoder_model_info_parse() {
         let mut body = Bits::default();
-        body.rg(0, 2); // ops_color_description_idc = 0 -> explicit triple
-        body.f(1, 8); // ops_color_primaries
-        body.f(13, 8); // ops_transfer_characteristics
-        body.f(6, 8); // ops_matrix_coefficients
-        body.bit(1); // ops_full_range_flag
-        body.bit(1); // ops_decoder_model_info_for_this_op_present_flag
-        body.uvlc(10); // ops_decoder_buffer_delay
-        body.uvlc(20); // ops_encoder_buffer_delay
-        body.bit(1); // ops_low_delay_mode_flag
-        body.bit(1); // ops_initial_display_delay_present_flag
-        body.f(3, 4); // ops_initial_display_delay_minus_1
-        body.f(0b1, 8); // ops_mlayer_info(): ops_mlayer_map -> embedded layer 0
-        body.f(0b101, 4); // ops_tlayer_map for embedded layer 0
-        body.align();
+        crate::test_bits::tbits! { body; rg(0, 2), f(1, 8), f(13, 8), f(6, 8), raw("11") }
+        crate::test_bits::tbits! { body; uvlc(10), uvlc(20), raw("11"), f(3, 4), f(0b1, 8) }
+        crate::test_bits::tbits! { body; f(0b101, 4), align() }
         let body_len = (body.bit_len() / 8) as u32;
-
         let mut bits = Bits::default();
-        bits.bit(0); // ops_reset_flag
-        bits.f(2, 4); // ops_id
-        bits.f(1, 3); // ops_cnt
-        bits.f(0, 4); // ops_priority
-        bits.f(0, 7); // ops_intent
-        bits.bit(0); // ops_intent_present_flag
-        bits.bit(0); // ops_ptl_present_flag
-        bits.bit(1); // ops_color_info_present_flag
-        bits.f(0, 2); // ops_reserved_2bits
-        bits.f(body_len, 8); // ops_data_size
+        crate::test_bits::tbits! { bits; bit(0), f(2, 4), f(1, 3), f(0, 4), f(0, 7) }
+        crate::test_bits::tbits! { bits; raw("001"), f(0, 2), f(body_len, 8) }
         bits.append(&body);
-
         let data = bits.into_bytes();
         let ops = parse(&data, ExtendedLayerId::from_bits(1)).unwrap();
         let payload = &ops.payloads[0];
@@ -899,13 +698,11 @@ mod tests {
         assert_eq!(mlayer.mlayer_map, 0b1);
         assert_eq!(mlayer.tlayer_maps, vec![(0, 0b101)]);
     }
-
     #[test]
     fn truncated_input_is_error_not_panic() {
         let mut bits = Bits::default();
-        bits.bit(0);
-        bits.f(0, 4);
-        bits.f(1, 3); // ops_cnt = 1, but nothing follows
+        crate::test_bits::tbits! { bits; bit(0), f(0, 4) }
+        bits.f(1, 3);
         let data = bits.into_bytes();
         assert!(parse(&data, ExtendedLayerId::from_bits(0)).is_err());
     }
@@ -917,16 +714,13 @@ mod proptests {
     use crate::span::ByteOffset;
     use crate::types::{ExtendedLayerId, GLOBAL_XLAYER_ID};
     use proptest::prelude::*;
-
     proptest! {
-        /// The OPS parser must never panic on arbitrary input.
         #[test]
         fn operating_point_set_parser_never_panics(
             data in proptest::collection::vec(any::<u8>(), 0..256),
         ) {
             let mut global = BitReader::new(&data, ByteOffset::new(0));
             let _ = parse_operating_point_set(&mut global, GLOBAL_XLAYER_ID);
-
             let mut local = BitReader::new(&data, ByteOffset::new(0));
             let _ = parse_operating_point_set(&mut local, ExtendedLayerId::from_bits(2));
         }

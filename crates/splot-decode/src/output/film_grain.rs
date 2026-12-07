@@ -43,8 +43,7 @@ impl GrainPlanes {
     }
 }
 
-/// Applies `grain` to `frame` into `spare` using `backend` and the wider
-/// kernels of `kernels`.
+/// Applies `grain` to `frame` into `spare` using `backend` and the wider kernels of `kernels`.
 pub(crate) fn apply<T: ReconSample>(
     backend: SimdBackend,
     kernels: splot_recon::KernelSelection,
@@ -62,8 +61,7 @@ pub(crate) fn apply<T: ReconSample>(
     )?)
 }
 
-/// Gives `write` the displayed form of `frame`: the frame itself, or a grained
-/// copy in the `spare` planes, which keep its storage for the next frame.
+/// Gives `write` the displayed form of `frame`: the frame itself, or a grained copy in the `spare` planes, which keep its storage for the next frame.
 fn write_display<T: ReconSample>(
     backend: SimdBackend,
     kernels: splot_recon::KernelSelection,

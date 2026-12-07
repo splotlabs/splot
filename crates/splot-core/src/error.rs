@@ -2,10 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Typed error model for `splot-core`.
-//!
-//! Library code never panics on malformed input; every failure is one of these
-//! variants. Recognized-but-unmodeled functionality returns
-//! [`Error::Unimplemented`] rather than `todo!()`/`unimplemented!()`.
 
 use thiserror::Error;
 
@@ -112,8 +108,7 @@ pub enum SequenceHeaderErrorKind {
     TimingNumTicksOutOfRange,
 }
 
-/// Specific structural violations of `layer_config_record_obu()` (AV2 § 5.8 / § 6.8)
-/// that prevent further parsing.
+/// Specific structural violations of `layer_config_record_obu()` (AV2 § 5.8 / § 6.8) that prevent further parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum LayerConfigRecordErrorKind {
     /// The bits parsed for `lcr_global_payload(n, sz)` exceeded the declared `sz * 8` payload bits (AV2 § 5.8.5: `RemainingLcrPayloadBits` would be negative).
@@ -121,12 +116,10 @@ pub enum LayerConfigRecordErrorKind {
     PayloadSizeOverflow,
 }
 
-/// Specific structural violations of `atlas_segment_info_obu()` (AV2 § 5.9 / § 6.9)
-/// that prevent further parsing.
+/// Specific structural violations of `atlas_segment_info_obu()` (AV2 § 5.9 / § 6.9) that prevent further parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum AtlasSegmentErrorKind {
-    /// `ats_atlas_segment_mode_idc` is greater than 4 (AV2 § 6.9, Table 6.11): no
-    /// per-mode syntax is defined, so parsing cannot continue.
+    /// `ats_atlas_segment_mode_idc` is greater than 4 (AV2 § 6.9, Table 6.11): no per-mode syntax is defined, so parsing cannot continue.
     #[error("ats_atlas_segment_mode_idc must be less than or equal to 4")]
     ModeOutOfRange,
     /// Multistream modes require global scope (AV2 § 6.9).
@@ -143,16 +136,13 @@ pub enum AtlasSegmentErrorKind {
     SegmentCountOutOfRange,
 }
 
-/// Specific structural violations of `padding_obu()` (AV2 § 5.16 / § 6.15) that
-/// prevent further parsing.
+/// Specific structural violations of `padding_obu()` (AV2 § 5.16 / § 6.15) that prevent further parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum PaddingErrorKind {
-    /// A non-empty padding payload is entirely zero. AV2 § 5.16 / § 6.15 require at
-    /// least one non-zero byte (the `trailing_bits()` byte) when any payload is present.
+    /// A non-empty padding payload is entirely zero.
     #[error("a non-empty padding OBU payload must contain at least one non-zero byte")]
     AllZeroPayload,
-    /// The bytes from the last non-zero payload byte through the payload end are not a
-    /// valid `trailing_bits()` pattern (AV2 § 5.2.3 / § 6.2.3).
+    /// The bytes from the last non-zero payload byte through the payload end are not a valid `trailing_bits()` pattern (AV2 § 5.2.3 / § 6.2.3).
     #[error("padding OBU trailing_bits() must start with trailing_one_bit followed by zeros")]
     InvalidTrailingBits,
 }
@@ -283,8 +273,7 @@ pub enum TileParamsErrorKind {
     TileRowsOutOfRange,
 }
 
-/// Specific structural violations of the metadata OBUs (AV2 § 5.17 / § 6.16) that
-/// prevent further parsing.
+/// Specific structural violations of the metadata OBUs (AV2 § 5.17 / § 6.16) that prevent further parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum MetadataErrorKind {
     /// A metadata unit's declared payload size is too small to hold the parsed content: either `obuPayloadSize - 2 - Leb128Bytes` underflows for a short OBU (§ 5.17.2), or the child syntax would read past `metadataPayloadSize` so `remainingMuPayloadBits` would be negative (§ 6.16.1).
@@ -308,7 +297,6 @@ pub enum Error {
         /// Short, stable name of the missing feature.
         feature: &'static str,
     },
-
     /// A bit-read requested more bits than the reader supports for the target.
     #[error("cannot read {requested} bits (maximum is {max})")]
     BitWidthTooLarge {
@@ -317,7 +305,6 @@ pub enum Error {
         /// Maximum number of bits supported for this read.
         max: u32,
     },
-
     /// The input ended before a complete syntax element could be read.
     #[error("unexpected end of input at byte {offset}: needed {needed} more byte(s)")]
     UnexpectedEof {
@@ -326,7 +313,6 @@ pub enum Error {
         /// Number of additional bytes required.
         needed: usize,
     },
-
     /// A LEB128 value violated AV2 § 4.11.6.
     #[error("invalid LEB128 at byte {offset}: {kind}")]
     InvalidLeb128 {
@@ -335,7 +321,6 @@ pub enum Error {
         /// Specific LEB128 violation.
         kind: Leb128ErrorKind,
     },
-
     /// A `uvlc()` descriptor violated AV2 § 4.11.3 (`leadingZeros >= 32`).
     #[error("invalid uvlc() at byte {offset}.{bit_offset}: leadingZeros must be less than 32")]
     InvalidUvlc {
@@ -344,7 +329,6 @@ pub enum Error {
         /// Bit offset within [`Self::InvalidUvlc::offset`].
         bit_offset: BitOffset,
     },
-
     /// An `ns(n)` descriptor was requested with an invalid parameter.
     #[error("invalid ns(n) at byte {offset}.{bit_offset}: {kind}")]
     InvalidNs {
@@ -355,9 +339,7 @@ pub enum Error {
         /// Specific `ns(n)` violation.
         kind: NsErrorKind,
     },
-
-    /// An `rg(n)` descriptor violated AV2 § 4.11.10 (it must never return a value
-    /// less than 0, i.e. its unary prefix must terminate within 32 bits).
+    /// An `rg(n)` descriptor violated AV2 § 4.11.10 (it must never return a value less than 0, i.e. its unary prefix must terminate within 32 bits).
     #[error("invalid rg(n) at byte {offset}.{bit_offset}: {kind}")]
     InvalidRg {
         /// Offset of the start of the descriptor.
@@ -367,7 +349,6 @@ pub enum Error {
         /// Specific `rg(n)` violation.
         kind: RgErrorKind,
     },
-
     /// A `quantizer_matrix_obu()` / `user_defined_qm()` value violated AV2 § 5.13 / § 6.4.11 (for example a `quant_delta` outside the conformant `-128..=127` range).
     #[error(
         "invalid quantizer matrix at byte {offset}.{bit_offset}: quant_delta {quant_delta} must be in -128..=127"
@@ -380,14 +361,12 @@ pub enum Error {
         /// Out-of-range `quant_delta` value.
         quant_delta: i32,
     },
-
     /// An OBU header violated AV2 § 5.2.2 (start offset overflowed `usize`).
     #[error("invalid OBU header at byte {offset}: start offset overflows usize")]
     InvalidObuHeader {
         /// Offset of the start of the OBU header.
         offset: ByteOffset,
     },
-
     /// `trailing_bits(nbBits)` violated AV2 § 6.2.3.
     #[error("invalid trailing_bits() at byte {offset}.{bit_offset}: {kind}")]
     InvalidTrailingBits {
@@ -398,7 +377,6 @@ pub enum Error {
         /// Specific trailing-bits violation.
         kind: TrailingBitsErrorKind,
     },
-
     /// `byte_alignment()` violated AV2 § 6.2.4.
     #[error("invalid byte_alignment() at byte {offset}.{bit_offset}: {kind}")]
     InvalidByteAlignment {
@@ -409,7 +387,6 @@ pub enum Error {
         /// Specific byte-alignment violation.
         kind: ByteAlignmentErrorKind,
     },
-
     /// `sequence_header_obu()` violated AV2 § 6.4.1.
     #[error("invalid sequence_header_obu() at byte {offset}.{bit_offset}: {kind}")]
     InvalidSequenceHeader {
@@ -420,7 +397,6 @@ pub enum Error {
         /// Specific sequence-header violation.
         kind: SequenceHeaderErrorKind,
     },
-
     /// `tile_params()` violated the tile-count limits in AV2 § 6.17.7.2.
     #[error("invalid tile_params() at byte {offset}.{bit_offset}: {kind}")]
     InvalidTileParams {
@@ -431,7 +407,6 @@ pub enum Error {
         /// Specific tile-parameter violation.
         kind: TileParamsErrorKind,
     },
-
     /// `global_motion_params()` violated AV2 § 6.17.9.
     #[error("invalid global_motion_params() at byte {offset}.{bit_offset}: {kind}")]
     InvalidGlobalMotion {
@@ -442,7 +417,6 @@ pub enum Error {
         /// Specific global-motion violation.
         kind: GlobalMotionErrorKind,
     },
-
     /// A declared OBU size was structurally invalid (for example, zero).
     #[error("OBU size out of range at byte {offset}: {size}")]
     ObuSizeOutOfRange {
@@ -451,7 +425,6 @@ pub enum Error {
         /// The offending declared size.
         size: u64,
     },
-
     /// `obu_extension_flag` was non-zero, violating AV2 § 6.2.1.
     #[error(
         "invalid obu_extension_flag at byte {offset}.{bit_offset}: must be 0 in this specification version (§ 6.2.1)"
@@ -462,7 +435,6 @@ pub enum Error {
         /// Bit offset within [`Self::InvalidObuExtension::offset`].
         bit_offset: BitOffset,
     },
-
     /// A declared OBU payload extends beyond the available input.
     #[error(
         "OBU payload out of range at byte {offset}: size {size} exceeds {remaining} remaining byte(s)"
@@ -475,9 +447,7 @@ pub enum Error {
         /// Bytes actually remaining in the input.
         remaining: usize,
     },
-
-    /// `layer_config_record_obu()` violated AV2 § 5.8 / § 6.8 in a way that prevents
-    /// further parsing.
+    /// `layer_config_record_obu()` violated AV2 § 5.8 / § 6.8 in a way that prevents further parsing.
     #[error("invalid layer_config_record_obu() at byte {offset}.{bit_offset}: {kind}")]
     InvalidLayerConfigRecord {
         /// Offset of the offending syntax element.
@@ -487,9 +457,7 @@ pub enum Error {
         /// Specific layer-config-record violation.
         kind: LayerConfigRecordErrorKind,
     },
-
-    /// `atlas_segment_info_obu()` violated AV2 § 5.9 / § 6.9 in a way that prevents
-    /// further parsing.
+    /// `atlas_segment_info_obu()` violated AV2 § 5.9 / § 6.9 in a way that prevents further parsing.
     #[error("invalid atlas_segment_info_obu() at byte {offset}.{bit_offset}: {kind}")]
     InvalidAtlasSegment {
         /// Offset of the offending syntax element.
@@ -499,9 +467,7 @@ pub enum Error {
         /// Specific atlas-segment violation.
         kind: AtlasSegmentErrorKind,
     },
-
-    /// `padding_obu()` violated AV2 § 5.16 / § 6.15 in a way that prevents further
-    /// parsing.
+    /// `padding_obu()` violated AV2 § 5.16 / § 6.15 in a way that prevents further parsing.
     #[error("invalid padding_obu() at byte {offset}.{bit_offset}: {kind}")]
     InvalidPadding {
         /// Offset of the offending syntax element.
@@ -511,9 +477,7 @@ pub enum Error {
         /// Specific padding violation.
         kind: PaddingErrorKind,
     },
-
-    /// A metadata OBU (`metadata_short_obu()` / `metadata_group_obu()`) violated AV2
-    /// § 5.17 / § 6.16 in a way that prevents further parsing.
+    /// A metadata OBU (`metadata_short_obu()` / `metadata_group_obu()`) violated AV2 § 5.17 / § 6.16 in a way that prevents further parsing.
     #[error("invalid metadata OBU at byte {offset}.{bit_offset}: {kind}")]
     InvalidMetadata {
         /// Offset of the offending syntax element.
@@ -523,7 +487,6 @@ pub enum Error {
         /// Specific metadata violation.
         kind: MetadataErrorKind,
     },
-
     /// A caller-supplied CDF row violated the constraints enforced before AV2 § 8.2.6.
     #[error("invalid symbol CDF at byte {offset}.{bit_offset}: {kind}")]
     InvalidSymbolCdf {
@@ -534,7 +497,6 @@ pub enum Error {
         /// Specific CDF-row violation.
         kind: SymbolCdfErrorKind,
     },
-
     /// The AV2 § 8.2 symbol decoder reached a malformed or unsupported local state.
     #[error("invalid symbol decoder state at byte {offset}.{bit_offset}: {kind}")]
     InvalidSymbolDecoderState {
@@ -626,7 +588,6 @@ pub type Result<T> = core::result::Result<T, Error>;
 #[cfg(test)]
 mod tests {
     use super::Error;
-
     #[test]
     fn core_error_stays_compact() {
         assert!(

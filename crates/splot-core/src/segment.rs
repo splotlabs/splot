@@ -2,15 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 `seg_info(numSegments)` segment-information syntax (AV2 v1.0.0 § 5.4.9).
-//!
-//! This is the reusable segmentation-feature parser shared by the sequence segment
-//! config (§ 5.4.4) and the multi-frame header (§ 5.7). It reads syntax only and
-//! performs no segmentation decoding; clipped feature values are stored as the spec
-//! specifies (clipping is not, by itself, a conformance error).
 
 use crate::bitio::BitReader;
 use crate::error::Result;
-use crate::syntax::{NoopObserver, SyntaxObserver, SyntaxReader};
+use crate::syntax::{SyntaxObserver, SyntaxReader};
 
 /// `MAX_SEGMENTS`: number of segments allowed in segmentation (AV2 v1.0.0 § 3).
 pub const MAX_SEGMENTS: usize = 16;
@@ -18,20 +13,12 @@ pub const MAX_SEGMENTS: usize = 16;
 /// `SEG_LVL_MAX`: number of segment features (AV2 v1.0.0 § 3).
 pub const SEG_LVL_MAX: usize = 3;
 
-/// `Segmentation_Feature_Bits[SEG_LVL_MAX]` (AV2 v1.0.0 § 5.4.9): the number of value
-/// bits coded for each enabled feature.
 const SEGMENTATION_FEATURE_BITS: [u32; SEG_LVL_MAX] = [9, 0, 0];
 
-/// `Segmentation_Feature_Signed[SEG_LVL_MAX]` (AV2 v1.0.0 § 5.4.9): whether each
-/// feature value is signed (`su`) or unsigned (`f`).
 const SEGMENTATION_FEATURE_SIGNED: [bool; SEG_LVL_MAX] = [true, false, false];
 
-/// `MAXQ_BITS = MAXQ_8_BITS + 4 * MAXQ_OFFSET = 255 + 4 * 24` (AV2 v1.0.0 § 3): the
-/// maximum quantizer irrespective of bit depth, used as the `SEG_LVL_ALT_Q` clip.
 const MAXQ_BITS: i32 = 255 + 4 * 24;
 
-/// `Segmentation_Feature_Max[SEG_LVL_MAX]` (AV2 v1.0.0 § 5.4.9): the clipping limit for
-/// each feature value.
 const SEGMENTATION_FEATURE_MAX: [i32; SEG_LVL_MAX] = [MAXQ_BITS, 0, 0];
 
 /// One segment feature `(enabled, data)` pair (AV2 v1.0.0 § 5.4.9).
@@ -77,9 +64,7 @@ impl SegmentInfo {
 /// # Errors
 /// Returns descriptor errors or [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends mid-field.
 pub fn parse_seg_info(reader: &mut BitReader<'_>, num_segments: u8) -> Result<SegmentInfo> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_seg_info_with_reader(&mut sr, num_segments)
+    SyntaxReader::with_noop(reader, |sr| parse_seg_info_with_reader(sr, num_segments))
 }
 
 pub(crate) fn parse_seg_info_with_reader<O: SyntaxObserver>(
@@ -89,7 +74,6 @@ pub(crate) fn parse_seg_info_with_reader<O: SyntaxObserver>(
     sr.in_struct("seg_info", Some("5.4.9"), |sr| {
         let count = (num_segments as usize).min(MAX_SEGMENTS);
         let mut features = [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
-
         for (i, segment) in features.iter_mut().take(count).enumerate() {
             sr.in_loop_item("i", i, |sr| {
                 for (j, feature) in segment.iter_mut().enumerate() {
@@ -116,7 +100,6 @@ pub(crate) fn parse_seg_info_with_reader<O: SyntaxObserver>(
                 Ok(())
             })?;
         }
-
         Ok(SegmentInfo {
             num_segments: count as u8,
             features,
@@ -129,9 +112,7 @@ mod tests {
     use super::*;
     use crate::error::Error;
     use crate::span::ByteOffset;
-
     use crate::test_bits::Bits;
-
     #[test]
     fn all_disabled_eight_segments_consumes_one_bit_per_feature() {
         let mut bits = Bits::default();
@@ -151,7 +132,6 @@ mod tests {
         assert_eq!(info.segment(8), None);
         assert_eq!(info.features[15][0], SegmentFeature::DISABLED);
     }
-
     #[test]
     fn all_disabled_sixteen_segments() {
         let mut bits = Bits::default();
@@ -170,17 +150,10 @@ mod tests {
                 .all(|f| *f == SegmentFeature::DISABLED)
         );
     }
-
     #[test]
     fn signed_quantizer_feature_is_read_via_su_and_clipped() {
         let mut bits = Bits::default();
-        bits.bit(1); // feature_enabled[0][0]
-        bits.f(0b10_0000_0000, 10); // su(10) value = -512
-        bits.bit(0); // feature_enabled[0][1]
-        bits.bit(0); // feature_enabled[0][2]
-        bits.bit(0);
-        bits.bit(0);
-        bits.bit(0);
+        crate::test_bits::tbits! { bits; bit(1), f(0b10_0000_0000, 10), raw("00000") }
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let info = parse_seg_info(&mut reader, 2).unwrap();
@@ -190,21 +163,16 @@ mod tests {
         assert_eq!(info.features[0][1], SegmentFeature::DISABLED);
         assert_eq!(info.features[1][0], SegmentFeature::DISABLED);
     }
-
     #[test]
     fn signed_quantizer_feature_within_limit_is_not_clipped() {
         let mut bits = Bits::default();
-        bits.bit(1); // feature_enabled[0][0]
-        bits.f(100, 10); // su(10) value = 100
-        bits.bit(0); // feature_enabled[0][1]
-        bits.bit(0); // feature_enabled[0][2]
+        crate::test_bits::tbits! { bits; bit(1), f(100, 10), raw("00") }
         let data = bits.into_bytes();
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         let info = parse_seg_info(&mut reader, 1).unwrap();
         assert!(info.features[0][0].enabled);
         assert_eq!(info.features[0][0].data, 100);
     }
-
     #[test]
     fn reports_eof_without_panicking() {
         let mut reader = BitReader::new(&[], ByteOffset::new(0));
@@ -220,9 +188,7 @@ mod proptests {
     use super::*;
     use crate::span::ByteOffset;
     use proptest::prelude::*;
-
     proptest! {
-        /// `seg_info()` must never panic on arbitrary input or segment counts.
         #[test]
         fn parse_seg_info_never_panics(
             data in proptest::collection::vec(any::<u8>(), 0..64),

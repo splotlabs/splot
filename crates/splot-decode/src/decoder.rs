@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! A streaming decoder: send temporal units, take pictures that share the
-//! decoder's sample storage.
-//!
-//! Feature tracking: `DECODE-STREAMING-API`, `DECODE-ZERO-COPY-PICTURE`.
+//! A streaming decoder: send temporal units, take pictures that share the decoder's sample storage.
 
 mod composition;
 pub use composition::{
@@ -46,15 +43,11 @@ use crate::{
 pub struct DecoderSettings {
     /// The threads the decoder runs.
     pub threads: ThreadCount,
-    /// Frames the decoder may decode in parallel; also how many temporal
-    /// units it holds before [`Decoder::send_data`] reports
-    /// [`SendStatus::Full`].
+    /// Frames the decoder may decode in parallel; also how many temporal units it holds before [`Decoder::send_data`] reports [`SendStatus::Full`].
     pub frame_delay: FrameDelay,
-    /// Resource limits. [`DecodeLimitName::MaxInputBytes`] counts every byte
-    /// sent since the decoder opened or [`Decoder::flush`] ran.
+    /// Resource limits.
     pub limits: DecodeLimits,
-    /// Leaves film grain out of the pictures; [`Picture::apply_film_grain`]
-    /// adds it to a picture later.
+    /// Leaves film grain out of the pictures; [`Picture::apply_film_grain`] adds it to a picture later.
     pub skip_film_grain: bool,
     /// Startup SIMD backend policy. Defaults to [`SimdPolicy::Auto`].
     pub simd_policy: SimdPolicy,
@@ -64,93 +57,47 @@ pub struct DecoderSettings {
     pub embedded_layer_selection: EmbeddedLayerSelection,
     /// Extended enhancement layers to decode and emit. Defaults to [`ExtendedLayerSelection::All`].
     pub extended_layer_selection: ExtendedLayerSelection,
-    /// Operating-point selection within an `OBU_OPERATING_POINT_SET`. Defaults to
-    /// [`OperatingPointSelection::None`].
+    /// Operating-point selection within an `OBU_OPERATING_POINT_SET`.
     pub operating_point_selection: OperatingPointSelection,
 }
 
+macro_rules! with_setters {
+    ($($(#[$m:meta])* $method:ident($field:ident: $ty:ty);)*) => {
+        $(
+            $(#[$m])*
+            #[must_use]
+            pub const fn $method(mut self, $field: $ty) -> Self {
+                self.$field = $field;
+                self
+            }
+        )*
+    };
+}
+
 impl DecoderSettings {
-    /// Returns a copy with the worker-thread count replaced.
-    #[must_use]
-    pub const fn with_threads(mut self, threads: ThreadCount) -> Self {
-        self.threads = threads;
-        self
-    }
-
-    /// Returns a copy with the frame delay replaced.
-    #[must_use]
-    pub const fn with_frame_delay(mut self, frame_delay: FrameDelay) -> Self {
-        self.frame_delay = frame_delay;
-        self
-    }
-
-    /// Returns a copy with the resource limits replaced.
-    #[must_use]
-    pub const fn with_limits(mut self, limits: DecodeLimits) -> Self {
-        self.limits = limits;
-        self
-    }
-
-    /// Returns a copy that leaves film grain out of the pictures (`true`) or
-    /// applies it (`false`, the default).
-    #[must_use]
-    pub const fn with_skip_film_grain(mut self, skip: bool) -> Self {
-        self.skip_film_grain = skip;
-        self
-    }
-
-    /// Returns a copy with the startup SIMD backend policy replaced.
-    #[must_use]
-    pub const fn with_simd_policy(mut self, simd_policy: SimdPolicy) -> Self {
-        self.simd_policy = simd_policy;
-        self
-    }
-
-    /// Returns a copy with the temporal-layer selection policy replaced.
-    #[must_use]
-    pub const fn with_temporal_layer_selection(
-        mut self,
-        temporal_layer_selection: TemporalLayerSelection,
-    ) -> Self {
-        self.temporal_layer_selection = temporal_layer_selection;
-        self
-    }
-
-    /// Returns a copy with the embedded-layer selection policy replaced.
-    #[must_use]
-    pub const fn with_embedded_layer_selection(
-        mut self,
-        embedded_layer_selection: EmbeddedLayerSelection,
-    ) -> Self {
-        self.embedded_layer_selection = embedded_layer_selection;
-        self
-    }
-
-    /// Returns a copy with the extended-layer selection policy replaced.
-    #[must_use]
-    pub const fn with_extended_layer_selection(
-        mut self,
-        extended_layer_selection: ExtendedLayerSelection,
-    ) -> Self {
-        self.extended_layer_selection = extended_layer_selection;
-        self
-    }
-
-    /// Returns a copy with the operating-point selection policy replaced.
-    #[must_use]
-    pub const fn with_operating_point_selection(
-        mut self,
-        operating_point_selection: OperatingPointSelection,
-    ) -> Self {
-        self.operating_point_selection = operating_point_selection;
-        self
+    with_setters! {
+        /// Returns a copy with the worker-thread count replaced.
+        with_threads(threads: ThreadCount);
+        /// Returns a copy with the frame delay replaced.
+        with_frame_delay(frame_delay: FrameDelay);
+        /// Returns a copy with the resource limits replaced.
+        with_limits(limits: DecodeLimits);
+        /// Returns a copy that leaves film grain out of the pictures (`true`) or applies it (`false`, the default).
+        with_skip_film_grain(skip_film_grain: bool);
+        /// Returns a copy with the startup SIMD backend policy replaced.
+        with_simd_policy(simd_policy: SimdPolicy);
+        /// Returns a copy with the temporal-layer selection policy replaced.
+        with_temporal_layer_selection(temporal_layer_selection: TemporalLayerSelection);
+        /// Returns a copy with the embedded-layer selection policy replaced.
+        with_embedded_layer_selection(embedded_layer_selection: EmbeddedLayerSelection);
+        /// Returns a copy with the extended-layer selection policy replaced.
+        with_extended_layer_selection(extended_layer_selection: ExtendedLayerSelection);
+        /// Returns a copy with the operating-point selection policy replaced.
+        with_operating_point_selection(operating_point_selection: OperatingPointSelection);
     }
 }
 
 /// Caller data that goes with one temporal unit to the pictures it codes.
-///
-/// A picture gets the data of the temporal unit that coded it; a
-/// show-existing picture gets the data of the unit that showed it.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct DataProps {
@@ -163,25 +110,13 @@ pub struct DataProps {
 }
 
 impl DataProps {
-    /// Returns a copy with the presentation timestamp replaced.
-    #[must_use]
-    pub const fn with_pts(mut self, pts: i64) -> Self {
-        self.pts = pts;
-        self
-    }
-
-    /// Returns a copy with the duration replaced.
-    #[must_use]
-    pub const fn with_duration(mut self, duration: i64) -> Self {
-        self.duration = duration;
-        self
-    }
-
-    /// Returns a copy with the opaque caller value replaced.
-    #[must_use]
-    pub const fn with_user_data(mut self, user_data: u64) -> Self {
-        self.user_data = user_data;
-        self
+    with_setters! {
+        /// Returns a copy with the presentation timestamp replaced.
+        with_pts(pts: i64);
+        /// Returns a copy with the duration replaced.
+        with_duration(duration: i64);
+        /// Returns a copy with the opaque caller value replaced.
+        with_user_data(user_data: u64);
     }
 }
 
@@ -287,8 +222,7 @@ impl PictureProvenance {
 pub enum SendStatus {
     /// The decoder took a copy of the unit.
     Accepted,
-    /// The decoder holds as many units as it takes. Take pictures with
-    /// [`Decoder::get_picture`], then send the same unit again.
+    /// The decoder holds as many units as it takes. Take pictures with [`Decoder::get_picture`], then send the same unit again.
     Full,
 }
 
@@ -305,16 +239,6 @@ pub enum FilmGrainState {
 }
 
 /// A decoded picture.
-///
-/// The planes are the decoder's own sample storage, shared without a copy.
-/// Each plane's storage starts on a [`PLANE_ALIGNMENT`](crate::PLANE_ALIGNMENT)-byte
-/// boundary and its row stride is a multiple of that many bytes; the visible
-/// area may start inside it (see [`PlaneRef::visible_rect`]). The decoder never
-/// writes the planes again; dropping the last picture that holds them gives
-/// the storage back to the decoder, which reuses frame-sized planes for later
-/// pictures and frees smaller ones. Film grain, when the stream signals it and
-/// [`DecoderSettings::skip_film_grain`] is not set, is applied into planes from
-/// that same storage, with the same layout guarantees.
 #[derive(Debug)]
 pub struct Picture {
     samples: Option<Samples>,
@@ -349,6 +273,29 @@ impl Samples {
             Self::Ten(frame) => frame.info(),
         }
     }
+
+    fn apply_grain(
+        &self,
+        backend: SimdBackend,
+        kernels: splot_recon::KernelSelection,
+        grain: Option<&ActiveFilmGrain>,
+        pool: Option<&Arc<PlanePool>>,
+    ) -> Result<Self> {
+        Ok(match self {
+            Self::Eight(f) => Self::Eight(display(backend, kernels, f.share(), grain, pool)?),
+            Self::Ten(f) => Self::Ten(display(backend, kernels, f.share(), grain, pool)?),
+        })
+    }
+}
+
+macro_rules! picture_getters {
+    ($($(#[$m:meta])* $name:ident -> $ty:ty : |$s:ident| $body:expr;)*) => {
+        $(
+            $(#[$m])*
+            #[must_use]
+            pub const fn $name(&self) -> $ty { let $s = self; $body }
+        )*
+    };
 }
 
 /// A decoded frame borrowed from a [`Picture`].
@@ -413,13 +360,6 @@ impl Picture {
         })
     }
 
-    /// Whether the stream signals film grain for this picture (AV2 § 7.21.1),
-    /// whether or not [`DecoderSettings::skip_film_grain`] left it out.
-    #[must_use]
-    pub const fn has_film_grain(&self) -> bool {
-        self.has_film_grain
-    }
-
     /// Film-grain state of this picture's current samples.
     #[must_use]
     pub const fn film_grain_state(&self) -> FilmGrainState {
@@ -434,32 +374,21 @@ impl Picture {
 
     /// This picture with the film grain of AV2 § 7.21.7 applied.
     ///
-    /// The grain goes into planes of its own. A picture that has its grain,
-    /// or whose stream signals none, shares its samples with the result.
-    ///
     /// # Errors
     /// Returns [`DecodeError::Reconstruction`] when the synthesis fails.
     pub fn apply_film_grain(&self) -> Result<Self> {
-        let (backend, kernels) = (self.backend, self.kernels);
-        let grain = self.pending_grain.as_ref();
-        let pool = self.pool.as_ref();
-        let samples = match &self.samples {
-            Some(Samples::Eight(frame)) => Some(Samples::Eight(display(
-                backend,
-                kernels,
-                frame.share(),
-                grain,
-                pool,
-            )?)),
-            Some(Samples::Ten(frame)) => Some(Samples::Ten(display(
-                backend,
-                kernels,
-                frame.share(),
-                grain,
-                pool,
-            )?)),
-            None => None,
-        };
+        let samples = self
+            .samples
+            .as_ref()
+            .map(|s| {
+                s.apply_grain(
+                    self.backend,
+                    self.kernels,
+                    self.pending_grain.as_ref(),
+                    self.pool.as_ref(),
+                )
+            })
+            .transpose()?;
         Ok(Self {
             info: samples.as_ref().map_or(self.info, Samples::info),
             samples,
@@ -479,65 +408,34 @@ impl Picture {
             kernels: self.kernels,
         })
     }
-
-    /// The `FrameType` of the frame this picture shows (AV2 § 5.18.2):
-    /// [`FrameType::Key`] for a closed-loop or open-loop key frame. A
-    /// show-existing picture has the type of the frame it shows again.
-    #[must_use]
-    pub const fn frame_type(&self) -> Option<FrameType> {
-        self.frame_type
+    picture_getters! {
+        /// Whether the stream signals film grain for this picture (AV2 § 7.21.1), whether or not [`DecoderSettings::skip_film_grain`] left it out.
+        has_film_grain -> bool : |s| s.has_film_grain;
+        /// The `FrameType` of the frame this picture shows (AV2 § 5.18.2): [`FrameType::Key`] for a closed-loop or open-loop key frame.
+        frame_type -> Option<FrameType> : |s| s.frame_type;
+        /// Extended layer id (`obu_xlayer_id`, AV2 § 6.2.2) of the coded or show-existing frame that produced this picture.
+        extended_layer_id -> ExtendedLayerId : |s| s.extended_layer_id;
+        /// Embedded layer ID (`obu_mlayer_id`, AV2 § 6.2.2) of this output picture.
+        embedded_layer_id -> EmbeddedLayerId : |s| s.embedded_layer_id;
+        /// Temporal layer ID (`obu_tlayer_id`, AV2 § 6.2.2) of this output picture.
+        temporal_layer_id -> TemporalLayerId : |s| s.temporal_layer_id;
+        /// Visible width in luma samples.
+        width -> usize : |s| s.info.visible_luma_rect().width();
+        /// Visible height in luma samples.
+        height -> usize : |s| s.info.visible_luma_rect().height();
+        /// Sample bit depth.
+        bit_depth -> BitDepth : |s| s.info.bit_depth();
+        /// Chroma subsampling, or monochrome.
+        pixel_format -> PixelFormat : |s| s.info.pixel_format();
+        /// The caller data of the temporal unit that coded or showed this picture.
+        props -> DataProps : |s| s.props;
+        /// The coded, display, and sequence header locations for this picture.
+        provenance -> PictureProvenance : |s| s.provenance;
+        /// The content interpretation (color description, timing) in effect for this picture, from AV2 § 5.15.
+        content_interpretation -> Option<&ContentInterpretation> : |s| s.content_interpretation.as_ref();
     }
 
-    /// Extended layer id (`obu_xlayer_id`, AV2 § 6.2.2) of the coded or
-    /// show-existing frame that produced this picture.
-    #[must_use]
-    pub const fn extended_layer_id(&self) -> ExtendedLayerId {
-        self.extended_layer_id
-    }
-
-    /// Embedded layer ID (`obu_mlayer_id`, AV2 § 6.2.2) of this output picture.
-    /// A show-existing frame with a derived order hint uses the reference layer ID.
-    #[must_use]
-    pub const fn embedded_layer_id(&self) -> EmbeddedLayerId {
-        self.embedded_layer_id
-    }
-
-    /// Temporal layer ID (`obu_tlayer_id`, AV2 § 6.2.2) of this output picture.
-    /// A show-existing frame with a derived order hint uses the reference layer ID.
-    #[must_use]
-    pub const fn temporal_layer_id(&self) -> TemporalLayerId {
-        self.temporal_layer_id
-    }
-
-    /// Visible width in luma samples.
-    #[must_use]
-    pub const fn width(&self) -> usize {
-        self.info.visible_luma_rect().width()
-    }
-
-    /// Visible height in luma samples.
-    #[must_use]
-    pub const fn height(&self) -> usize {
-        self.info.visible_luma_rect().height()
-    }
-
-    /// Sample bit depth.
-    #[must_use]
-    pub const fn bit_depth(&self) -> BitDepth {
-        self.info.bit_depth()
-    }
-
-    /// Chroma subsampling, or monochrome.
-    #[must_use]
-    pub const fn pixel_format(&self) -> PixelFormat {
-        self.info.pixel_format()
-    }
-
-    /// Borrows the decoded frame without a copy. The frame gives the coded
-    /// and storage sizes and the visible rectangle. It contains the same
-    /// samples as [`Self::plane`], with or without film grain.
-    ///
-    /// Use the order from [`Decoder::get_picture`] for display order.
+    /// Borrows the decoded frame without a copy.
     #[must_use]
     pub fn decoded_frame(&self) -> Option<PictureFrame<'_>> {
         Some(match self.samples.as_ref()? {
@@ -546,8 +444,7 @@ impl Picture {
         })
     }
 
-    /// The visible samples of `plane`, or `None` for a chroma plane of a
-    /// monochrome picture.
+    /// The visible samples of `plane`, or `None` for a chroma plane of a monochrome picture.
     #[must_use]
     pub fn plane(&self, plane: PlaneId) -> Option<PictureSamples<'_>> {
         Some(match self.samples.as_ref()? {
@@ -556,35 +453,13 @@ impl Picture {
         })
     }
 
-    /// The caller data of the temporal unit that coded or showed this picture.
-    #[must_use]
-    pub const fn props(&self) -> DataProps {
-        self.props
-    }
-
-    /// The coded, display, and sequence header locations for this picture.
-    /// Submit a distinct [`DataProps::user_data`] value for each temporal unit
-    /// to distinguish locations in different units.
-    #[must_use]
-    pub const fn provenance(&self) -> PictureProvenance {
-        self.provenance
-    }
-
-    /// The content interpretation (color description, timing) in effect for
-    /// this picture, from AV2 § 5.15.
-    #[must_use]
-    pub const fn content_interpretation(&self) -> Option<&ContentInterpretation> {
-        self.content_interpretation.as_ref()
-    }
-
     /// Applicable global and local atlas associations in source order by scope (global first).
     #[must_use]
     pub fn atlas_associations(&self) -> &[crate::AtlasAssociation] {
         &self.atlas
     }
 
-    /// The metadata units (HDR, ITU-T T.35 and others) attached to this
-    /// picture, from AV2 § 5.17.
+    /// The metadata units (HDR, ITU-T T.35 and others) attached to this picture, from AV2 § 5.17.
     #[must_use]
     pub fn metadata(&self) -> &[MetadataUnit] {
         self.metadata.as_deref().unwrap_or_default()
@@ -603,8 +478,7 @@ impl Drop for Picture {
     }
 }
 
-/// The displayed form of `frame`: grain goes into planes from the decoder's
-/// pool, which the picture gives them back to when the caller drops it.
+/// The displayed form of `frame`: grain goes into planes from the decoder's pool, which the picture gives them back to when the caller drops it.
 fn display<T: ReconSample>(
     backend: SimdBackend,
     kernels: splot_recon::KernelSelection,
@@ -628,14 +502,9 @@ fn recycle<T: ReconSample>(frame: SharedFrame<T>, pool: &Arc<PlanePool>) {
 
 /// A streaming AV2 decoder.
 ///
-/// Send one temporal unit (the OBUs of one IVF frame record, MP4 sample or
-/// Matroska block) with [`Self::send_data`], take the pictures it produced
-/// with [`Self::get_picture`], and call [`Self::drain`] at end of stream to
-/// take the rest. The decoder runs on its own threads.
+/// Send one temporal unit (the OBUs of one IVF frame record, MP4 sample or Matroska block) with [`Self::send_data`], take the pictures it produced with [`Self::get_picture`], and call [`Self::drain`] at end of stream to take the rest. The decoder runs on its own threads.
 ///
-/// An error ends the session: the call that sees it returns it, and later
-/// calls return [`DecoderStateError::Failed`] until [`Self::flush`] starts a
-/// new session on the same threads.
+/// An error ends the session: the call that sees it returns it, and later calls return [`DecoderStateError::Failed`] until [`Self::flush`] starts a new session on the same threads.
 ///
 /// ```no_run
 /// # fn run(units: &[&[u8]]) -> splot_decode::Result<()> {
@@ -673,8 +542,7 @@ struct Shared {
     state: Mutex<State>,
     /// Wakes a caller that waits for a picture or for the driver to stop.
     caller: Condvar,
-    /// Wakes the driver when the caller sent a unit, took a picture, drained
-    /// or closed.
+    /// Wakes the driver when the caller sent a unit, took a picture, drained or closed.
     driver: Condvar,
 }
 
@@ -721,8 +589,7 @@ impl Shared {
         self.driver.notify_all();
     }
 
-    /// Records the outcome of one session, then waits for a flush or the
-    /// close. Returns `true` when a flush starts the next session.
+    /// Records the outcome of one session, then waits for a flush or the close.
     fn park(&self, result: Result<()>) -> bool {
         let mut state = self.state.lock();
         if !state.flushing && matches!(state.outcome, Outcome::Running) {
@@ -824,27 +691,15 @@ fn run_driver_session(launch: DriverLaunch) {
 }
 
 impl Decoder {
-    /// Opens a decoder, validates its settings and SIMD policy, and starts its
-    /// driver and row workers.
+    /// Opens a decoder, validates its settings and SIMD policy, and starts its driver and row workers.
     ///
     /// # Errors
-    /// Returns [`DecodeError::InvalidTemporalSelection`] if
-    /// `settings.temporal_layer_selection` is invalid,
-    /// [`DecodeError::InvalidEmbeddedSelection`] if
-    /// `settings.embedded_layer_selection` is invalid,
-    /// [`DecodeError::InvalidExtendedSelection`] if
-    /// `settings.extended_layer_selection` is invalid,
-    /// [`DecodeError::InvalidOperatingPointSelection`] if
-    /// `settings.operating_point_selection` is invalid or conflicts with layer selections,
-    /// [`DecodeError::UnsupportedBackend`] if the requested SIMD policy cannot
-    /// run on this host, [`DecodeError::QueueReservation`] if a frame queue
-    /// cannot reserve storage, or [`DecodeError::Pool`] if a thread cannot start.
+    /// Returns [`DecodeError::InvalidTemporalSelection`] if `settings.temporal_layer_selection` is invalid, [`DecodeError::InvalidEmbeddedSelection`] if `settings.embedded_layer_selection` is invalid, [`DecodeError::InvalidExtendedSelection`] if `settings.extended_layer_selection` is invalid, [`DecodeError::InvalidOperatingPointSelection`] if `settings.operating_point_selection` is invalid or conflicts with layer selections, [`DecodeError::UnsupportedBackend`] if the requested SIMD policy cannot run on this host, [`DecodeError::QueueReservation`] if a frame queue cannot reserve storage, or [`DecodeError::Pool`] if a thread cannot start.
     pub fn new(settings: DecoderSettings) -> Result<Self> {
         Self::new_with_external_atlases(settings, crate::ExternalAtlases::default())
     }
 
-    /// Opens a decoder with caller-supplied atlas metadata. In-band OBUs can replace those atlases.
-    /// Each flush restores the supplied metadata for the next decode.
+    /// Opens a decoder with caller-supplied atlas metadata.
     ///
     /// # Errors
     /// Returns the errors from [`Self::new`].
@@ -863,15 +718,6 @@ impl Decoder {
 
     /// Opens a decoder with an observer for frames admitted on its decode path.
     ///
-    /// The driver calls the observer in coded order, before the corresponding
-    /// picture can be returned. An event can precede a later decode error.
-    /// Skipped frames and show-existing OBUs do not generate coded-frame events.
-    /// The observer remains installed across [`Self::flush`].
-    /// Return promptly from the observer. Do not call this decoder from it.
-    /// Do not panic in the observer. A panic that unwinds stops the driver permanently.
-    /// Assign a distinct [`DataProps::user_data`] value to each input unit if the
-    /// observer must distinguish locations in different units.
-    ///
     /// # Errors
     /// Returns the errors from [`Self::new`].
     pub fn new_with_coded_frame_observer(
@@ -888,16 +734,6 @@ impl Decoder {
     }
 
     /// Opens a decoder with an observer for admitted coded frames' reference states.
-    ///
-    /// The driver calls the observer in coded order. An event can precede a later
-    /// decode error. Skipped frames and show-existing output do not generate events.
-    /// The decoder uses in-band reference pictures. Missing prerequisites still
-    /// produce the usual decode errors.
-    ///
-    /// The observer remains installed across [`Self::flush`]. Return promptly.
-    /// Do not call this decoder from the observer. Do not panic in the observer.
-    /// A panic that unwinds stops the driver permanently. Assign distinct
-    /// [`DataProps::user_data`] values to distinguish locations in different units.
     ///
     /// # Errors
     /// Returns the errors from [`Self::new`].
@@ -917,11 +753,6 @@ impl Decoder {
     }
 
     /// Opens a decoder with a bounded capture for partitions and coding blocks.
-    /// The capture does not skip prerequisite decoding.
-    /// The driver waits for a selected frame to settle before it admits another frame.
-    /// Assign distinct [`DataProps::user_data`] values to distinguish input units.
-    /// A flush ends the capture and resets the decoder.
-    /// Enable the `block-evidence` Cargo feature to use this method.
     ///
     /// # Errors
     /// Returns the errors from [`Self::new`].
@@ -1015,14 +846,10 @@ impl Decoder {
         self.selected_backend
     }
 
-    /// Sends one whole temporal unit. The decoder copies it.
+    /// Sends one whole temporal unit.
     ///
     /// # Errors
-    /// Returns the decode error that ended the session,
-    /// [`DecoderStateError::Failed`] after that error was returned,
-    /// [`DecoderStateError::Draining`] after [`Self::drain`], or
-    /// [`DecodeError::Limit`] when the unit takes the input past
-    /// [`DecodeLimitName::MaxInputBytes`].
+    /// Returns the decode error that ended the session, [`DecoderStateError::Failed`] after that error was returned, [`DecoderStateError::Draining`] after [`Self::drain`], or [`DecodeError::Limit`] when the unit takes the input past [`DecodeLimitName::MaxInputBytes`].
     pub fn send_data(&mut self, data: &[u8], props: DataProps) -> Result<SendStatus> {
         let mut state = self.shared.state.lock();
         state.take_failure()?;
@@ -1052,47 +879,26 @@ impl Decoder {
 
     /// Takes the next picture in display order.
     ///
-    /// Returns `None` when the decoder needs more data to make progress, or,
-    /// after [`Self::drain`], when every picture was taken. Blocks while the
-    /// decoder holds as many units as it takes, or drains, until a picture is
-    /// ready.
-    ///
     /// # Errors
-    /// Returns the decode error that ended the session, then
-    /// [`DecoderStateError::Failed`] on later calls.
+    /// Returns the decode error that ended the session, then [`DecoderStateError::Failed`] on later calls.
     pub fn get_picture(&mut self) -> Result<Option<Picture>> {
-        let mut state = self.shared.state.lock();
-        loop {
-            if let Some(picture) = state.output.pop_front() {
-                self.shared.bump(state);
-                return Ok(Some(picture));
-            }
-            match state.outcome {
-                Outcome::Running => {}
-                Outcome::Finished => return Ok(None),
-                Outcome::Failed(_) => return state.take_failure().map(|()| None),
-            }
-            if !state.draining && state.input.len() < state.input_capacity {
-                return Ok(None);
-            }
-            self.shared.caller.wait(&mut state);
-        }
+        self.poll_picture(false)
     }
 
-    /// Takes the next picture in display order, waiting for the units the
-    /// decoder holds.
-    ///
-    /// Returns `None` once every unit sent was decoded and no picture is
-    /// ready: a unit can give no picture, when its frame is shown later.
-    /// After [`Self::drain`] this is [`Self::get_picture`].
+    /// Takes the next picture in display order, waiting for the units the decoder holds.
     ///
     /// # Errors
-    /// Returns the decode error that ended the session, then
-    /// [`DecoderStateError::Failed`] on later calls.
+    /// Returns the decode error that ended the session, then [`DecoderStateError::Failed`] on later calls.
     pub fn wait_picture(&mut self) -> Result<Option<Picture>> {
+        self.poll_picture(true)
+    }
+
+    fn poll_picture(&mut self, wait_settle: bool) -> Result<Option<Picture>> {
         let mut state = self.shared.state.lock();
-        state.settle = Settle::Requested;
-        self.shared.driver.notify_all();
+        if wait_settle {
+            state.settle = Settle::Requested;
+            self.shared.driver.notify_all();
+        }
         loop {
             if let Some(picture) = state.output.pop_front() {
                 self.shared.bump(state);
@@ -1103,22 +909,19 @@ impl Decoder {
                 Outcome::Finished => return Ok(None),
                 Outcome::Failed(_) => return state.take_failure().map(|()| None),
             }
-            if state.settle == Settle::Done {
-                state.settle = Settle::Idle;
+            if wait_settle {
+                if state.settle == Settle::Done {
+                    state.settle = Settle::Idle;
+                    return Ok(None);
+                }
+            } else if !state.draining && state.input.len() < state.input_capacity {
                 return Ok(None);
             }
             self.shared.caller.wait(&mut state);
         }
     }
 
-    /// Drops every unit and picture the decoder holds and starts a new
-    /// session on the same threads and sample storage, for a seek or after an
-    /// error. The next unit sent must be a random access point
-    /// ([`splot_core::stream_reader::is_random_access_point`]).
-    ///
-    /// Waits for the frames in decode, which are not interrupted. Pictures
-    /// taken earlier stay valid. [`DecodeLimitName::MaxInputBytes`] counts
-    /// from zero again.
+    /// Drops every unit and picture the decoder holds and starts a new session on the same threads and sample storage, for a seek or after an error.
     pub fn flush(&mut self) {
         let mut state = self.shared.state.lock();
         state.flushing = true;
@@ -1128,8 +931,7 @@ impl Decoder {
         }
     }
 
-    /// Ends the input. The decoder decodes what it holds, and
-    /// [`Self::get_picture`] returns the remaining pictures.
+    /// Ends the input. The decoder decodes what it holds, and [`Self::get_picture`] returns the remaining pictures.
     pub fn drain(&mut self) {
         let mut state = self.shared.state.lock();
         state.draining = true;
@@ -1138,8 +940,7 @@ impl Decoder {
 }
 
 impl Drop for Decoder {
-    /// Stops the driver and joins it, so no decoder code runs after the
-    /// decoder is gone.
+    /// Stops the driver and joins it, so no decoder code runs after the decoder is gone.
     fn drop(&mut self) {
         let mut state = self.shared.state.lock();
         state.closing = true;
@@ -1161,8 +962,7 @@ impl State {
     }
 }
 
-/// The most pictures one temporal unit can release at once: a new sequence
-/// flushes every pending and referenced frame.
+/// The most pictures one temporal unit can release at once: a new sequence flushes every pending and referenced frame.
 const MAX_OUTPUTS_PER_UNIT: usize = 2 * splot_core::headers::sequence::MAX_REF_FRAMES + 2;
 
 impl Shared {

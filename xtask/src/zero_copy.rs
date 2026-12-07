@@ -3,22 +3,9 @@
 
 //! Zero-copy media-buffer policy check.
 //!
-//! `splot` defaults to borrowing decoded media (frames, planes, reference-frame
-//! storage, pixel/sample buffers) through view types and never duplicates that
-//! storage implicitly. This gate is line-based defense-in-depth that flags the
-//! patterns which silently copy a whole frame — a `Clone` derive on a
-//! media-storage type, an unmarked sample copy (`.to_vec()` /
-//! `copy_from_slice` / `extend_from_slice` / `clone_from_slice` /
-//! `Vec::from(&…)`), a `.clone()` on a media-named binding, `Arc/Rc::make_mut`,
-//! unaudited `unsafe` / `from_raw_parts`, `transmute`, an `include!` bypass —
-//! plus banned byte/transmute dependencies. A flagged copy passes only with a
-//! nearby specific `splot-copy-ok: <reason>` marker. The policy and the
-//! deliberate scope of this gate are documented in
-//! [`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md).
+//! `splot` defaults to borrowing decoded media (frames, planes, reference-frame storage, pixel/sample buffers) through view types and never duplicates that storage implicitly. This gate is line-based defense-in-depth that flags the patterns which silently copy a whole frame — a `Clone` derive on a media-storage type, an unmarked sample copy (`.to_vec()` / `copy_from_slice` / `extend_from_slice` / `clone_from_slice` / `Vec::from(&…)`), a `.clone()` on a media-named binding, `Arc/Rc::make_mut`, unaudited `unsafe` / `from_raw_parts`, `transmute`, an `include!` bypass — plus banned byte/transmute dependencies. A flagged copy passes only with a nearby specific `splot-copy-ok: <reason>` marker. The policy and the deliberate scope of this gate are documented in [`docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md).
 //!
-//! This module is a thin IO wrapper around the pure
-//! [`evaluate_zero_copy_policy`] evaluator so the rules can be unit-tested
-//! against synthetic fixtures.
+//! This module is a thin IO wrapper around the pure [`evaluate_zero_copy_policy`] evaluator so the rules can be unit-tested against synthetic fixtures.
 //!
 //! Feature tracking: `INFRA-ZERO-COPY-MEDIA-POLICY`.
 
@@ -28,8 +15,7 @@ use anyhow::{Context as _, Result};
 
 use crate::concurrency_policy::{CrateManifestInfo, collect_crate_manifest_info};
 
-/// Byte/transmute/zero-copy alternative crates that would bypass the splot view
-/// model. None may be added.
+/// Byte/transmute/zero-copy alternative crates that would bypass the splot view model. None may be added.
 const BANNED_BYTE_CRATES: &[&str] = &[
     "zerocopy",
     "bytes",
@@ -41,10 +27,7 @@ const BANNED_BYTE_CRATES: &[&str] = &[
     "arrayvec",
 ];
 
-/// Modules allowed to own a reviewed `unsafe` implementation: the disjoint
-/// direct frame/filter leases.
-/// Every one still needs a safety rationale beside each use, and every other
-/// media module remains under the workspace-wide unsafe ban enforced below.
+/// Modules allowed to own a reviewed `unsafe` implementation: the disjoint direct frame/filter leases. Every one still needs a safety rationale beside each use, and every other media module remains under the workspace-wide unsafe ban enforced below.
 const AUDITED_UNSAFE_MEDIA_MODULES: &[&str] = &[
     "crates/splot-recon/src/plane_buf.rs",
     "crates/splot-recon/src/gather.rs",
@@ -53,11 +36,7 @@ const AUDITED_UNSAFE_MEDIA_MODULES: &[&str] = &[
     "crates/splot-decode/src/pipeline/frame_progress.rs",
 ];
 
-/// Exact type names treated as large media storage: a `Clone` derive/impl on any
-/// of these duplicates frame/plane/reference/sample storage. Matched by exact
-/// identifier so small-metadata names (`PlaneSize`, `PlaneRect`, `PlaneId`,
-/// `DecodedFrameInfo`, `BitDepth`, `PixelFormat`, `ReferenceSlot`, `OutputIndex`)
-/// and borrow views (`PlaneRef`, `FrameRef`, …) are never caught.
+/// Exact type names treated as large media storage: a `Clone` derive/impl on any of these duplicates frame/plane/reference/sample storage. Matched by exact identifier so small-metadata names (`PlaneSize`, `PlaneRect`, `PlaneId`, `DecodedFrameInfo`, `BitDepth`, `PixelFormat`, `ReferenceSlot`, `OutputIndex`) and borrow views (`PlaneRef`, `FrameRef`, …) are never caught.
 const MEDIA_TYPE_NAMES: &[&str] = &[
     "Plane",
     "FramePlanes",
@@ -78,9 +57,7 @@ const MEDIA_TYPE_NAMES: &[&str] = &[
     "Reconstruction",
 ];
 
-/// Binding names whose `.clone()` is suspicious: cloning one of these likely
-/// duplicates a media buffer. Matched against the identifier immediately before
-/// `.clone()`, so `frame.rows.clone()` (a `rows` clone) is not flagged.
+/// Binding names whose `.clone()` is suspicious: cloning one of these likely duplicates a media buffer. Matched against the identifier immediately before `.clone()`, so `frame.rows.clone()` (a `rows` clone) is not flagged.
 const SUSPICIOUS_CLONE_BINDINGS: &[&str] = &[
     "frame",
     "ref_frame",
@@ -96,9 +73,7 @@ const SUSPICIOUS_CLONE_BINDINGS: &[&str] = &[
     "recon",
 ];
 
-/// Bulk sample-copy needles flagged in `splot-recon/src` unless a nearby specific
-/// `splot-copy-ok:` marker names the materialization boundary. Each entry is
-/// `(needle, human-readable form)`.
+/// Bulk sample-copy needles flagged in `splot-recon/src` unless a nearby specific `splot-copy-ok:` marker names the materialization boundary. Each entry is `(needle, human-readable form)`.
 const SAMPLE_COPY_NEEDLES: &[(&str, &str)] = &[
     (".to_vec(", ".to_vec()"),
     (".to_owned(", ".to_owned()"),
@@ -110,16 +85,13 @@ const SAMPLE_COPY_NEEDLES: &[(&str, &str)] = &[
     ("clone_from_slice", "clone_from_slice"),
 ];
 
-/// Vague `splot-copy-ok:` reasons the gate rejects: a reviewer cannot tell which
-/// boundary forced the copy. Compared case-insensitively against the trimmed
-/// reason.
+/// Vague `splot-copy-ok:` reasons the gate rejects: a reviewer cannot tell which boundary forced the copy. Compared case-insensitively against the trimmed reason.
 const VAGUE_MARKER_REASONS: &[&str] = &["temporary", "fix", "needed", "convenience", "todo"];
 
 /// The `splot-copy-ok:` marker token.
 const MARKER_TOKEN: &str = "splot-copy-ok";
 
-/// One scanned source line: display path (forward-slash normalized), 1-based line
-/// number, and text (trailing newline stripped).
+/// One scanned source line: display path (forward-slash normalized), 1-based line number, and text (trailing newline stripped).
 pub(crate) struct ZcSourceLine {
     /// Display path of the source file.
     pub path: String,
@@ -140,34 +112,27 @@ enum MarkerStatus {
     Specific,
 }
 
-/// Returns whether `path` (forward-slash, repo-relative) is under `crate_name`'s
-/// `src/` directory.
+/// Returns whether `path` (forward-slash, repo-relative) is under `crate_name`'s `src/` directory.
 fn is_src_of(path: &str, crate_name: &str) -> bool {
     path.starts_with(&format!("crates/{crate_name}/src/"))
 }
 
-/// `splot-recon/src` — the only crate that owns decoded sample buffers today, so
-/// the bulk sample-copy needles are scanned here.
+/// `splot-recon/src` — the only crate that owns decoded sample buffers today, so the bulk sample-copy needles are scanned here.
 fn is_recon_src(path: &str) -> bool {
     is_src_of(path, "splot-recon")
 }
 
-/// Media crates whose `src` is scanned for the `include!` bypass: `splot-core`
-/// legitimately `include!`s test modules under `src/write/`, so it is excluded.
+/// Media crates whose `src` is scanned for the `include!` bypass: `splot-core` legitimately `include!`s test modules under `src/write/`, so it is excluded.
 fn is_media_crate_src(path: &str) -> bool {
     is_recon_src(path) || is_src_of(path, "splot-decode") || is_src_of(path, "splot-encode")
 }
 
-/// Crates scanned for `Clone`/`make_mut`/`unsafe` and the
-/// suspicious `.clone()` rule: the media crates plus `splot-core` (compressed
-/// payload/container code).
+/// Crates scanned for `Clone`/`make_mut`/`unsafe` and the suspicious `.clone()` rule: the media crates plus `splot-core` (compressed payload/container code).
 fn is_clone_scan_src(path: &str) -> bool {
     is_media_crate_src(path) || is_src_of(path, "splot-core")
 }
 
-/// Classifies the `splot-copy-ok` marker (if any) in `text`. The marker is only
-/// honored inside a line comment, so a string literal or test-data line containing
-/// the token is not mistaken for a review-visible marker.
+/// Classifies the `splot-copy-ok` marker (if any) in `text`. The marker is only honored inside a line comment, so a string literal or test-data line containing the token is not mistaken for a review-visible marker.
 fn marker_in_text(text: &str) -> Option<MarkerStatus> {
     let comment = text.find("//")?;
     let comment_text = &text[comment..];
@@ -190,8 +155,7 @@ fn marker_in_text(text: &str) -> Option<MarkerStatus> {
     }
 }
 
-/// Returns the best marker status on `sources[i]` or the preceding two lines of
-/// the same file (a specific marker anywhere in that window wins).
+/// Returns the best marker status on `sources[i]` or the preceding two lines of the same file (a specific marker anywhere in that window wins).
 fn marker_status(sources: &[ZcSourceLine], i: usize) -> MarkerStatus {
     let target = &sources[i];
     let mut best = MarkerStatus::Missing;
@@ -216,8 +180,7 @@ fn marker_status(sources: &[ZcSourceLine], i: usize) -> MarkerStatus {
     best
 }
 
-/// Records a violation for a marker-suppressible copy at `sources[i]`: passes on a
-/// specific marker, flags a vague marker, and flags an unmarked copy with `unmarked`.
+/// Records a violation for a marker-suppressible copy at `sources[i]`: passes on a specific marker, flags a vague marker, and flags an unmarked copy with `unmarked`.
 fn check_marked_copy(sources: &[ZcSourceLine], i: usize, what: &str, violations: &mut Vec<String>) {
     let line = &sources[i];
     let where_at = format!("{}:{}", line.path, line.line_no);
@@ -232,10 +195,7 @@ fn check_marked_copy(sources: &[ZcSourceLine], i: usize, what: &str, violations:
     }
 }
 
-/// Removes whitespace immediately before each `(` so a call written with
-/// Rust-permitted spacing (`samples.to_vec ()`, `Vec::from (&x)`, `include! (…)`)
-/// still matches the call needles. rustfmt would remove these spaces, but the gate
-/// must not be evadable by formatting alone.
+/// Removes whitespace immediately before each `(` so a call written with Rust-permitted spacing (`samples.to_vec ()`, `Vec::from (&x)`, `include! (…)`) still matches the call needles. rustfmt would remove these spaces, but the gate must not be evadable by formatting alone.
 fn collapse_space_before_parens(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -249,8 +209,7 @@ fn collapse_space_before_parens(text: &str) -> String {
     out
 }
 
-/// Returns whether `block` (joined attribute text) contains a `derive(...)` listing
-/// any of the requested traits.
+/// Returns whether `block` (joined attribute text) contains a `derive(...)` listing any of the requested traits.
 fn derive_has(block: &str, traits: &[&str]) -> bool {
     let mut rest = block;
     while let Some(pos) = rest.find("derive(") {
@@ -349,18 +308,14 @@ fn has_safety_rationale(sources: &[ZcSourceLine], i: usize) -> bool {
     })
 }
 
-/// Evaluates the zero-copy policy against owned manifest and source inputs,
-/// returning sorted, human-readable violation strings.
+/// Evaluates the zero-copy policy against owned manifest and source inputs, returning sorted, human-readable violation strings.
 ///
-/// This is the pure core of the check: it performs no IO, so it can be exercised
-/// directly with synthetic fixtures. See the module docs for the rule set and
-/// `docs/ARCHITECTURE.md` for the policy.
+/// This is the pure core of the check: it performs no IO, so it can be exercised directly with synthetic fixtures. See the module docs for the rule set and `docs/ARCHITECTURE.md` for the policy.
 pub(crate) fn evaluate_zero_copy_policy(
     crates: &[CrateManifestInfo],
     sources: &[ZcSourceLine],
 ) -> Vec<String> {
     let mut violations: Vec<String> = Vec::new();
-
     for krate in crates {
         for dep in &krate.direct_deps {
             if BANNED_BYTE_CRATES.contains(&dep.as_str()) {
@@ -371,7 +326,6 @@ pub(crate) fn evaluate_zero_copy_policy(
             }
         }
     }
-
     for (i, line) in sources.iter().enumerate() {
         let text = &line.text;
         let trimmed = text.trim_start();
@@ -380,7 +334,6 @@ pub(crate) fn evaluate_zero_copy_policy(
         }
         let where_at = format!("{}:{}", line.path, line.line_no);
         let scan = collapse_space_before_parens(text);
-
         if is_clone_scan_src(&line.path) {
             if let Some(name) = declared_type_name(text)
                 && MEDIA_TYPE_NAMES.contains(&name)
@@ -431,7 +384,6 @@ pub(crate) fn evaluate_zero_copy_policy(
                 ));
             }
         }
-
         if is_recon_src(&line.path) {
             for (needle, shown) in SAMPLE_COPY_NEEDLES {
                 if scan.contains(needle) {
@@ -444,25 +396,18 @@ pub(crate) fn evaluate_zero_copy_policy(
                 }
             }
         }
-
         if is_media_crate_src(&line.path) && scan.contains("include!(") {
             violations.push(format!(
                 "{where_at}: `include!` is banned in media crates (it can hide a copy from this scan)"
             ));
         }
     }
-
     violations.sort();
     violations.dedup();
     violations
 }
 
-/// Joins the contiguous attribute lines immediately above `sources[i]` (the type
-/// declaration), in source order, so a multi-line `#[derive(\n Clone,\n)]` is seen
-/// as one block. Comment and blank lines are traversed but excluded from the join
-/// (so doc-comment prose mentioning `Clone` cannot create a false positive);
-/// continuation lines of a multi-line attribute are included via bracket balance.
-/// Scanning stops at the first real code line above the preamble.
+/// Joins the contiguous attribute lines immediately above `sources[i]` (the type declaration), in source order, so a multi-line `#[derive(\n Clone,\n)]` is seen as one block. Comment and blank lines are traversed but excluded from the join (so doc-comment prose mentioning `Clone` cannot create a false positive); continuation lines of a multi-line attribute are included via bracket balance. Scanning stops at the first real code line above the preamble.
 fn attribute_block_above(sources: &[ZcSourceLine], i: usize) -> String {
     let path = &sources[i].path;
     let mut lines: Vec<&str> = Vec::new();
@@ -513,13 +458,10 @@ fn clone_impl_target(text: &str) -> Option<&str> {
 
 /// Verifies the workspace honors the zero-copy media-buffer policy.
 ///
-/// Reads every workspace member's manifest for direct dependencies and walks the
-/// `splot-core`/`splot-recon`/`splot-decode`/`splot-encode` source trees, then
-/// applies [`evaluate_zero_copy_policy`]. Fails the gate on any violation.
+/// Reads every workspace member's manifest for direct dependencies and walks the `splot-core`/`splot-recon`/`splot-decode`/`splot-encode` source trees, then applies [`evaluate_zero_copy_policy`]. Fails the gate on any violation.
 ///
 /// # Errors
-/// Returns an error if a manifest or source file cannot be read/parsed, or if the
-/// evaluator reports one or more policy violations.
+/// Returns an error if a manifest or source file cannot be read/parsed, or if the evaluator reports one or more policy violations.
 pub(crate) fn check_zero_copy_policy(root: &Path) -> Result<()> {
     crate::util::report_policy_violations(
         "check-zero-copy-policy",
@@ -530,9 +472,7 @@ pub(crate) fn check_zero_copy_policy(root: &Path) -> Result<()> {
     )
 }
 
-/// Walks the scanned crate `src` trees and returns every line, sorted by
-/// `(path, line_no)`. All lines (including comments) are kept so the marker
-/// lookback can see `splot-copy-ok` comments above a copy.
+/// Walks the scanned crate `src` trees and returns every line, sorted by `(path, line_no)`. All lines (including comments) are kept so the marker lookback can see `splot-copy-ok` comments above a copy.
 fn collect_source_lines(root: &Path) -> Result<Vec<ZcSourceLine>> {
     let crates_dir = root.join("crates");
     let mut sources = Vec::new();
@@ -566,15 +506,12 @@ fn collect_source_lines(root: &Path) -> Result<Vec<ZcSourceLine>> {
 mod tests {
 
     use super::*;
-
     fn krate(name: &str, deps: &[&str]) -> CrateManifestInfo {
         CrateManifestInfo {
             name: name.to_owned(),
             direct_deps: deps.iter().map(|d| (*d).to_owned()).collect(),
         }
     }
-
-    /// Builds source lines for one synthetic file, numbering from 1.
     fn file(path: &str, lines: &[&str]) -> Vec<ZcSourceLine> {
         lines
             .iter()
@@ -586,15 +523,12 @@ mod tests {
             })
             .collect()
     }
-
     fn run_src(sources: &[ZcSourceLine]) -> Vec<String> {
         evaluate_zero_copy_policy(&[], sources)
     }
-
     const RECON: &str = "crates/splot-recon/src/x.rs";
     const CORE: &str = "crates/splot-core/src/x.rs";
     const DECODE: &str = "crates/splot-decode/src/x.rs";
-
     #[test]
     fn banned_byte_crate_is_a_violation() {
         for dep in ["bytemuck", "bytes", "rkyv", "smallvec", "zerocopy"] {
@@ -605,7 +539,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn media_clone_derive_is_a_violation() {
         let src = file(
@@ -622,7 +555,6 @@ mod tests {
             "got {v:?}"
         );
     }
-
     #[test]
     fn multiline_media_clone_derive_is_a_violation() {
         let src = file(
@@ -641,7 +573,6 @@ mod tests {
             "multi-line Clone derive must be flagged, got {v:?}"
         );
     }
-
     #[test]
     fn shared_frame_clone_derive_is_a_violation() {
         let src = file(
@@ -659,7 +590,6 @@ mod tests {
             "Debug-only SharedFrame must not be flagged"
         );
     }
-
     #[test]
     fn doc_comment_naming_clone_above_a_media_type_is_not_flagged() {
         let src = file(
@@ -675,7 +605,6 @@ mod tests {
             "doc comment mentioning Clone must not be flagged"
         );
     }
-
     #[test]
     fn to_owned_in_recon_is_a_violation() {
         let v = run_src(&file(RECON, &["    let owned = samples.to_owned();"]));
@@ -684,7 +613,6 @@ mod tests {
             "`.to_owned()` bulk copy in recon must be flagged"
         );
     }
-
     #[test]
     fn small_metadata_clone_derive_is_ok() {
         let src = file(
@@ -699,7 +627,6 @@ mod tests {
             "DecodedFrameInfo must not be flagged"
         );
     }
-
     #[test]
     fn view_type_clone_derive_is_ok() {
         let src = file(
@@ -711,7 +638,6 @@ mod tests {
         );
         assert!(run_src(&src).is_empty(), "PlaneRef must not be flagged");
     }
-
     #[test]
     fn impl_clone_for_media_type_is_a_violation() {
         let src = file(RECON, &["impl<T> Clone for Plane<T> {"]);
@@ -721,13 +647,11 @@ mod tests {
             "got {v:?}"
         );
     }
-
     #[test]
     fn suspicious_clone_on_media_binding_is_a_violation() {
         let v = run_src(&file(RECON, &["    let copy = frame.clone();"]));
         assert!(v.iter().any(|m| m.contains("frame.clone()")), "got {v:?}");
     }
-
     #[test]
     fn clone_on_non_media_binding_is_ok() {
         let src = file(
@@ -742,7 +666,6 @@ mod tests {
             "non-media clones must not be flagged"
         );
     }
-
     #[test]
     fn marked_clone_is_ok_with_specific_reason() {
         let src = file(
@@ -757,7 +680,6 @@ mod tests {
             "a specifically-marked clone must pass"
         );
     }
-
     #[test]
     fn vague_marker_is_a_violation() {
         let src = file(
@@ -770,14 +692,12 @@ mod tests {
         let v = run_src(&src);
         assert!(v.iter().any(|m| m.contains("vague")), "got {v:?}");
     }
-
     #[test]
     fn bare_marker_without_reason_is_vague() {
         let src = file(RECON, &["    let v = samples.to_vec(); // splot-copy-ok"]);
         let v = run_src(&src);
         assert!(v.iter().any(|m| m.contains("vague")), "got {v:?}");
     }
-
     #[test]
     fn unmarked_sample_copy_in_recon_is_a_violation() {
         for code in [
@@ -791,7 +711,6 @@ mod tests {
             assert!(!v.is_empty(), "expected `{code}` flagged in recon");
         }
     }
-
     #[test]
     fn sample_copy_outside_recon_is_not_flagged() {
         for path in [CORE, DECODE] {
@@ -808,7 +727,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn marker_on_same_line_suppresses() {
         let src = file(
@@ -817,7 +735,6 @@ mod tests {
         );
         assert!(run_src(&src).is_empty());
     }
-
     #[test]
     fn marker_three_lines_away_does_not_suppress() {
         let src = file(
@@ -832,20 +749,17 @@ mod tests {
         let v = run_src(&src);
         assert!(!v.is_empty(), "a marker 3 lines above must not suppress");
     }
-
     #[test]
     fn make_mut_is_always_a_violation() {
         let v = run_src(&file(RECON, &["    Arc::make_mut(&mut frame_arc);"]));
         assert!(v.iter().any(|m| m.contains("make_mut")), "got {v:?}");
     }
-
     #[test]
     fn unsafe_transmute_and_from_raw_parts_are_violations() {
         assert!(!run_src(&file(RECON, &["    unsafe { do_it(); }"])).is_empty());
         assert!(!run_src(&file(RECON, &["    let x = core::mem::transmute(y);"])).is_empty());
         assert!(!run_src(&file(RECON, &["    let s = slice::from_raw_parts(p, n);"])).is_empty());
     }
-
     #[test]
     fn reviewed_direct_lease_modules_are_the_only_unsafe_exception() {
         let reviewed = file(
@@ -857,20 +771,17 @@ mod tests {
             ],
         );
         assert!(run_src(&reviewed).is_empty());
-
         let unreviewed = file(
             "crates/splot-decode/src/filters/source.rs",
             &["    unsafe { do_it(); }"],
         );
         assert!(!run_src(&unreviewed).is_empty());
-
         let adjacent = file(
             "crates/splot-decode/src/filters/cdef.rs",
             &["    unsafe { do_it(); }"],
         );
         assert!(!run_src(&adjacent).is_empty());
     }
-
     #[test]
     fn include_in_media_crate_is_a_violation_but_core_is_ok() {
         let recon = run_src(&file(RECON, &["include!(\"x_tests.rs\");"]));
@@ -881,7 +792,6 @@ mod tests {
         let core = run_src(&file(CORE, &["include!(\"x_tests.rs\");"]));
         assert!(core.is_empty(), "core include! must not be flagged");
     }
-
     #[test]
     fn comment_prose_naming_a_pattern_is_not_flagged() {
         let src = file(
@@ -893,7 +803,6 @@ mod tests {
             "comment prose must not be flagged"
         );
     }
-
     #[test]
     fn marker_in_string_literal_does_not_suppress() {
         let src = file(
@@ -919,7 +828,6 @@ mod tests {
             "a real comment marker must suppress"
         );
     }
-
     #[test]
     fn whitespace_before_paren_does_not_evade_needles() {
         for code in [
@@ -933,7 +841,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn real_repo_passes_zero_copy_policy() {
         let root = crate::workspace_root().unwrap();

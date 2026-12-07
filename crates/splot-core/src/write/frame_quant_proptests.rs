@@ -13,15 +13,12 @@ mod proptests {
     use crate::span::ByteOffset;
     use crate::test_support::arbitrary_quant_seq;
     use proptest::prelude::*;
-
     fn pack(bits: &[bool]) -> Vec<u8> {
         crate::test_bits::Bits::pack_padded(bits, 8)
     }
-
     fn reader(bytes: &[u8]) -> BitReader<'_> {
         BitReader::new(bytes, ByteOffset::new(0))
     }
-
     proptest! {
         #[test]
         fn read_delta_q_round_trips(value in -64i32..=63) {
@@ -29,7 +26,6 @@ mod proptests {
             write_read_delta_q(&mut w, value).unwrap();
             prop_assert_eq!(read_delta_q(&mut reader(&w.into_bytes())).unwrap(), value);
         }
-
         #[test]
         fn quantization_params_round_trips(
             seq in arbitrary_quant_seq(),
@@ -43,7 +39,6 @@ mod proptests {
                 prop_assert_eq!(parse_quantization_params(&mut reader(&w.into_bytes()), &seq, tip).unwrap(), params);
             }
         }
-
         #[test]
         fn setup_qm_params_round_trips(
             seq in arbitrary_quant_seq(),
@@ -57,7 +52,6 @@ mod proptests {
                 prop_assert_eq!(parse_setup_qm_params(&mut reader(&w.into_bytes()), &seq, seg_enabled).unwrap(), qm);
             }
         }
-
         #[test]
         fn delta_q_params_round_trips(
             base_q_idx in any::<u32>(),
@@ -70,7 +64,6 @@ mod proptests {
                 prop_assert_eq!(parse_delta_q_params(&mut reader(&w.into_bytes()), base_q_idx).unwrap(), dq);
             }
         }
-
         #[test]
         fn lossless_info_round_trips(
             seq in arbitrary_quant_seq(),

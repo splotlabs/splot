@@ -1235,8 +1235,7 @@ fn switchable_luma_dispatches_mixed_units_from_one_snapshot() {
 }
 
 /// A 200x16 10-bit luma plane, uneven except for columns `56..140` (flat
-/// 500) and `186..` (flat 300): of the 64-column strips of a whole-width LR
-/// block, the second and the last, partial one are flat.
+/// 500) and `186..` (flat 300): of the 64-column strips of a whole-width LR block, the second and the last, partial one are flat.
 fn wide_luma_sink() -> WienerNsLrReconSink<u16> {
     let (width, height) = (200, 16);
     let mut workspace =

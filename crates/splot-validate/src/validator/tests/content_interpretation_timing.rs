@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -17,19 +19,18 @@ pub(in crate::validator::tests) fn content_interpretation_obu(
     timing: Option<CiTiming>,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.zeros(5);
-    bits.bit(u8::from(timing.is_some()));
-    bits.f(reserved_2bit, 2);
+    crate::validator::tests::fixtures::tbits! { bits; zeros(5) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(timing.is_some())) }
+    crate::validator::tests::fixtures::tbits! { bits; f(reserved_2bit, 2) }
     if let Some(t) = timing {
-        bits.f(t.display_tick, 32);
-        bits.f(t.time_scale, 32);
-        bits.bit(u8::from(t.equal_picture_interval));
+        crate::validator::tests::fixtures::tbits! { bits; f(t.display_tick, 32) }
+        crate::validator::tests::fixtures::tbits! { bits; f(t.time_scale, 32) }
+        crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(t.equal_picture_interval)) }
         if t.equal_picture_interval {
             bits.uvlc(t.num_ticks_minus_1);
         }
     }
-    bits.bit(0);
-    bits.bit(1);
+    bits.raw("01");
     annex_b_obu_with_header(&layer_obu_header(24, 0, mlayer, 0), &bits.into_bytes())
 }
 
@@ -333,25 +334,15 @@ pub(in crate::validator::tests) fn content_interpretation_chroma_obu(
     bottom: u32,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.f(2, 2);
-    bits.bit(0);
-    bits.bit(1);
-    bits.zeros(4);
-    bits.uvlc(top);
-    bits.uvlc(bottom);
-    bits.bit(0);
-    bits.bit(1);
+    crate::validator::tests::fixtures::tbits! { bits; f(2, 2), raw("01"), zeros(4), uvlc(top) }
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(bottom), raw("01") }
     annex_b_obu_with_header(&layer_obu_header(24, 0, 0, 0), &bits.into_bytes())
 }
 
 pub(in crate::validator::tests) fn content_interpretation_aspect_obu(idc: u32) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.zeros(4);
-    bits.bit(1);
-    bits.zeros(3);
-    bits.f(idc, 8);
-    bits.bit(0);
-    bits.bit(1);
+    crate::validator::tests::fixtures::tbits! { bits; zeros(4), bit(1), zeros(3), f(idc, 8) }
+    crate::validator::tests::fixtures::tbits! { bits; raw("01") }
     annex_b_obu_with_header(&layer_obu_header(24, 0, 0, 0), &bits.into_bytes())
 }
 

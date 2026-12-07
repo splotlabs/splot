@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 pub(in crate::validator::tests) fn complete_intra_clk_frame_header_body() -> Bits {
     let mut fb = Bits::default();
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.zeros(6);
+    crate::validator::tests::fixtures::tbits! { fb; uvlc(0), uvlc(0), zeros(6) }
     intra_structure_tail(&mut fb, 0);
     fb.zeros(3);
     fb
@@ -24,8 +24,7 @@ pub(in crate::validator::tests) fn clk_first_tile_group() -> Vec<u8> {
 
 pub(in crate::validator::tests) fn clk_non_first_tile_group(body_bits: &[u8]) -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(0);
-    fb.bit(1);
+    fb.raw("01");
     for &b in body_bits {
         fb.bit(b);
     }
@@ -54,9 +53,7 @@ pub(in crate::validator::tests) fn finish_multitile_tile_group(
 ) -> Vec<u8> {
     match tg_range {
         Some((start, end)) => {
-            fb.bit(1);
-            fb.f(start, 2);
-            fb.f(end, 2);
+            crate::validator::tests::fixtures::tbits! { fb; bit(1), f(start, 2), f(end, 2) }
         }
         None => {
             fb.bit(0);
@@ -188,20 +185,13 @@ fn validator_flags_tile_group_structure_truncation() {
     });
     let mut fh = Bits::default();
     clk_frame_until_tile_info(&mut fh, 160, 160, (8, 8));
-    fh.bit(1);
-    fh.bit(1);
-    fh.bit(1);
-    fh.bit(1);
-    fh.bit(1);
-    fh.zeros(6);
+    crate::validator::tests::fixtures::tbits! { fh; raw("11111"), zeros(6) }
     quant_seg_tail(&mut fh);
     fh.zeros(5);
     let fh_bits = fh.bit_len();
     let fh_bytes = fh_bits.div_ceil(8);
     let mut fb = fh;
-    fb.bit(1);
-    fb.f(0, 4);
-    fb.f(8, 4);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), f(0, 4), f(8, 4) }
     let mut payload = fb.into_bytes();
     payload.truncate(fh_bytes);
     data.extend(annex_b_obu(CLK_HEADER, &payload));
@@ -348,8 +338,7 @@ fn tile_group_batch_2() {
         data.extend(clk_first_tile_group());
         let body = complete_intra_clk_frame_header_body().drain_bits();
         let mut copy = Bits::default();
-        copy.bit(0);
-        copy.bit(1);
+        copy.raw("01");
         for b in body {
             copy.bit(b);
         }
@@ -380,15 +369,10 @@ fn tile_group_batch_2() {
     {
         let mut data = td_and_frame_core_seq(FrameCoreSeq::base());
         let mut first = Bits::default();
-        first.bit(1);
-        first.uvlc(0);
-        first.uvlc(0);
-        first.bit(1);
+        crate::validator::tests::fixtures::tbits! { first; bit(1), uvlc(0), uvlc(0), bit(1) }
         data.extend(annex_b_obu(RTG_HEADER, &first.into_bytes()));
         let mut second = Bits::default();
-        second.bit(0);
-        second.bit(1);
-        second.f(0xFFFF, 16);
+        crate::validator::tests::fixtures::tbits! { second; raw("01"), f(0xFFFF, 16) }
         data.extend(annex_b_obu(RTG_HEADER, &second.into_bytes()));
         let report = validate(&data);
         assert!(
@@ -547,10 +531,7 @@ fn tile_group_batch_2() {
     {
         let mut data = td_and_frame_core_seq_160();
         let mut first = Bits::default();
-        first.bit(1);
-        first.uvlc(0);
-        first.uvlc(0);
-        first.bit(1);
+        crate::validator::tests::fixtures::tbits! { first; bit(1), uvlc(0), uvlc(0), bit(1) }
         data.extend(annex_b_obu(RTG_HEADER, &first.into_bytes()));
         let mut second = Bits::default();
         second.zeros(2);
@@ -569,10 +550,6 @@ fn tile_group_batch_2() {
 
 pub(in crate::validator::tests) fn conformant_sef_same_triple() -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.f(0, 3);
-    fb.bit(1);
-    fb.bit(1);
+    crate::validator::tests::fixtures::tbits! { fb; uvlc(0), uvlc(0), f(0, 3), raw("11") }
     annex_b_obu(REGULAR_SEF_HEADER, &fb.into_bytes())
 }

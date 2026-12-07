@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Unit tests for the [`super`] AV2 § 5.18 frame-header parser.
-
 use super::*;
 use crate::error::Error;
 use crate::headers::frame::filtering::InterpolationFilter;
@@ -22,7 +20,6 @@ fn base_seq() -> SequenceHeader {
     seq
 }
 
-/// Parses the activation prefix then the core body, returning the result and the
 fn parse_body(
     data: &[u8],
     obu_type: ObuType,
@@ -32,7 +29,6 @@ fn parse_body(
     parse_body_with_mfh(data, obu_type, first_picture_in_tu, seq, None)
 }
 
-/// Like [`parse_body`] but resolves a `cur_mfh_id > 0` reference against `mfh_view`
 fn parse_body_with_mfh(
     data: &[u8],
     obu_type: ObuType,
@@ -43,7 +39,6 @@ fn parse_body_with_mfh(
     parse_body_with_ref(data, obu_type, first_picture_in_tu, seq, mfh_view, None)
 }
 
-/// Like [`parse_body_with_mfh`] but threads a modeled reference state into the core
 fn parse_body_with_ref(
     data: &[u8],
     obu_type: ObuType,
@@ -63,30 +58,11 @@ fn parse_body_with_ref(
 #[test]
 fn frame_header_core_reads_direct_sequence_reference() {
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(1); // seq_header_id_in_frame_header
-    bits.bit(0); // immediate_output_frame
-    bits.bit(0); // implicit_output_frame
-    bits.bit(1); // frame_size_override_flag
-    bits.f(5, 4); // order_hint
-    bits.f(1920 - 1, 12); // frame_width_minus_1
-    bits.f(1080 - 1, 12); // frame_height_minus_1
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // disable_cdf_update
-    bits.bit(1); // uniform_tile_spacing_flag
-    bits.bit(0); // increment_tile_cols_log2 = 0
-    bits.bit(0); // increment_tile_rows_log2 = 0
-    bits.f(90, 8); // base_q_idx
-    bits.bit(0); // segmentation_enabled (§ 5.18.7.1)
-    bits.bit(0); // using_qmatrix (§ 5.18.6.2)
-    bits.bit(0); // delta_q_present (§ 5.18.7.8, base_q_idx > 0)
-    bits.bit(0); // apply_deblocking_filter[0]
-    bits.bit(0); // apply_deblocking_filter[1] (both 0 -> no chroma pair, no delta-Q)
-    bits.bit(0); // tx_mode_select = 0 -> TX_MODE_LARGEST
-    bits.f(0, 2); // reduced_tx_set = 0
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(1), raw("001"), f(5, 4), f(1920 - 1, 12) }
+    crate::test_bits::tbits! { bits; f(1080 - 1, 12), raw("00100"), f(90, 8), raw("000000") }
+    bits.f(0, 2);
     let data = bits.into_bytes();
     let (core, consumed) = parse_body(&data, ObuType::ClosedLoopKey, true, &base_seq()).unwrap();
-
     assert_eq!(core.status, FrameHeaderParseStatus::IntraHeaderComplete);
     assert!(core.cur_mfh_id.is_zero());
     assert_eq!(core.seq_header_id_in_frame_header, Some(1));
@@ -125,7 +101,6 @@ fn frame_header_core_reads_direct_sequence_reference() {
     assert_eq!(consumed, 4 + 33 + 14 + 2 + 3);
 }
 
-/// A fixed in-band multi-frame-header record resolving `cur_mfh_id` for the
 fn mfh_record(
     mfh_frame_size: Option<crate::hls::MfhFrameSize>,
     seg: Option<&(bool, bool, SegmentInfo)>,
@@ -150,7 +125,6 @@ fn mfh_record(
     }
 }
 
-/// Like [`mfh_record`] but sets the § 5.18.5.2 deblocking-update arm inputs.
 fn mfh_record_with_deblocking(
     mfh_frame_size: Option<crate::hls::MfhFrameSize>,
     update: bool,
@@ -172,27 +146,9 @@ fn frame_header_core_mfh_deblocking_update_copies_apply_no_apply_bits() {
     });
     let record = mfh_record_with_deblocking(mfh_size, true, [true, false, true, true]);
     let view = record;
-
     let mut bits = Bits::default();
-    bits.uvlc(1); // cur_mfh_id == 1
-    bits.bit(0); // immediate_output_frame
-    bits.bit(0); // implicit_output_frame
-    bits.bit(0); // frame_size_override_flag == 0 (MFH default dims, no bits)
-    bits.f(7, 4); // order_hint
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // disable_cdf_update
-    bits.bit(1); // uniform_tile_spacing_flag (single tile)
-    bits.bit(0); // increment_tile_cols_log2
-    bits.bit(0); // increment_tile_rows_log2
-    bits.f(70, 8); // base_q_idx (non-lossless)
-    bits.bit(0); // segmentation_enabled
-    bits.bit(0); // using_qmatrix
-    bits.bit(0); // delta_q_present
-    bits.bit(0); // df_delta_q_present[0]
-    bits.bit(0); // df_delta_q_present[2]
-    bits.bit(0); // df_delta_q_present[3]
-    bits.bit(0); // tx_mode_select = 0
-    bits.f(0, 2); // reduced_tx_set = 0
+    crate::test_bits::tbits! { bits; uvlc(1), raw("000"), f(7, 4), raw("00100"), f(70, 8) }
+    crate::test_bits::tbits! { bits; raw("0000000"), f(0, 2) }
     let data = bits.into_bytes();
     let (core, _) = parse_body_with_mfh(
         &data,
@@ -202,7 +158,6 @@ fn frame_header_core_mfh_deblocking_update_copies_apply_no_apply_bits() {
         Some(&view),
     )
     .unwrap();
-
     let deblocking = core.deblocking_filter_params.unwrap();
     assert_eq!(
         deblocking.apply_deblocking_filter,
@@ -214,35 +169,19 @@ fn frame_header_core_mfh_deblocking_update_copies_apply_no_apply_bits() {
     assert!(core.intra_tail.is_some());
 }
 
-/// A `base_seq()` whose `order_hint_bits` is widened to 5 so the intra body built by
 fn byte_aligned_filter_seq() -> SequenceHeader {
     let mut seq = base_seq();
     seq.inter.as_mut().unwrap().order_hint_bits = 5;
     seq
 }
 
-/// Builds an intra CLK frame-header body parsed cleanly through the § 5.18.2 structure
 fn intra_body_up_to_filter_cluster() -> Bits {
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.bit(0); // immediate_output_frame == 0
-    bits.bit(0); // implicit_output_frame == 0
-    bits.bit(1); // frame_size_override_flag
-    bits.f(5, 5); // order_hint f(order_hint_bits == 5)
-    bits.f(16 - 1, 12); // frame_width_minus_1 -> FrameWidth 16
-    bits.f(16 - 1, 12); // frame_height_minus_1 -> FrameHeight 16
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // disable_cdf_update
-    bits.bit(1); // uniform_tile_spacing_flag (single tile)
-    bits.f(90, 8); // base_q_idx (non-lossless -> deblocking reads apply bits)
-    bits.bit(0); // segmentation_enabled
-    bits.bit(0); // using_qmatrix
-    bits.bit(0); // delta_q_present
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("001"), f(5, 5), f(16 - 1, 12) }
+    crate::test_bits::tbits! { bits; f(16 - 1, 12), raw("001"), f(90, 8), raw("000") }
     bits
 }
 
-/// Asserts the control-region facts parsed before the loop-filter cluster survived a
 fn assert_truncated_filter_cluster_preserves_facts(core: &FrameHeaderCore) {
     assert_eq!(
         core.status,
@@ -274,7 +213,7 @@ fn frame_header_core_eof_inside_deblocking_filter_params_preserves_facts() {
         cluster_start, 48,
         "with order_hint_bits == 5 the loop-filter cluster starts on byte 6"
     );
-    bits.bit(0); // apply_deblocking_filter[0] (in the dropped byte 6)
+    bits.bit(0);
     let mut data = bits.into_bytes();
     data.truncate(6); // 48 bits: the deblocking apply reads overrun
     let (core, _) = parse_body(
@@ -298,20 +237,13 @@ fn frame_header_core_eof_inside_gdf_params_preserves_facts() {
     let mut seq = byte_aligned_filter_seq();
     seq.filter.as_mut().unwrap().enable_gdf = true; // gdf_params() reads bits instead of short-circuiting
     let mut bits = intra_body_up_to_filter_cluster();
-    bits.bit(1); // apply_deblocking_filter[0]
-    bits.bit(1); // apply_deblocking_filter[1]
-    bits.bit(1); // apply_deblocking_filter[2] (NumPlanes 3, luma set)
-    bits.bit(1); // apply_deblocking_filter[3]
-    bits.bit(0); // df_delta_q_present[0]
-    bits.bit(0); // df_delta_q_present[1]
-    bits.bit(0); // df_delta_q_present[2]
-    bits.bit(0); // df_delta_q_present[3] -> deblocking ends at bit 56 (byte boundary)
+    bits.raw("11110000");
     assert_eq!(
         bits.bit_len(),
         56,
         "deblocking consumes exactly byte 6 so gdf starts on byte 7"
     );
-    bits.bit(1); // gdf_frame_enable (byte 7) -> dropped
+    bits.bit(1);
     let mut data = bits.into_bytes();
     data.truncate(7); // 56 bits: the gdf_frame_enable read overruns
     let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
@@ -332,15 +264,7 @@ fn frame_header_core_eof_inside_cdef_params_preserves_facts() {
     let mut seq = byte_aligned_filter_seq();
     seq.filter.as_mut().unwrap().enable_cdef = true; // cdef_params() reads bits instead of short-circuiting
     let mut bits = intra_body_up_to_filter_cluster();
-    bits.bit(1); // apply_deblocking_filter[0]
-    bits.bit(1); // apply_deblocking_filter[1]
-    bits.bit(1); // apply_deblocking_filter[2]
-    bits.bit(1); // apply_deblocking_filter[3]
-    bits.bit(0); // df_delta_q_present[0]
-    bits.bit(0); // df_delta_q_present[1]
-    bits.bit(0); // df_delta_q_present[2]
-    bits.bit(0); // df_delta_q_present[3] -> deblocking ends at bit 56 (byte boundary)
-    bits.bit(1); // cdef_frame_enable (byte 7) -> dropped
+    bits.raw("111100001");
     let mut data = bits.into_bytes();
     data.truncate(7); // 56 bits: the cdef_frame_enable read overruns
     let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
@@ -367,17 +291,8 @@ fn frame_header_core_intra_tail_parses_lr_ccso_and_tail_to_completion() {
     seq.filter.as_mut().unwrap().lr_uv_pc_wiener_disabled = true;
     seq.filter.as_mut().unwrap().enable_ccso = true;
     let mut bits = intra_body_up_to_filter_cluster();
-    bits.bit(0); // apply_deblocking_filter[0]
-    bits.bit(0); // apply_deblocking_filter[1]
-    bits.ns(0, 4); // plane 0 tool_index -> RESTORE_NONE
-    bits.ns(0, 2); // plane 1 tool_index -> RESTORE_NONE
-    bits.ns(0, 2); // plane 2 tool_index -> RESTORE_NONE
-    bits.bit(1); // ccso_frame_flag
-    bits.bit(0); // ccso_planes[0]
-    bits.bit(0); // ccso_planes[1]
-    bits.bit(0); // ccso_planes[2]
-    bits.bit(1); // tx_mode_select = 1 -> TX_MODE_SELECT
-    bits.f(3, 2); // reduced_tx_set = 3
+    crate::test_bits::tbits! { bits; raw("00"), ns(0, 4), ns(0, 2), ns(0, 2), raw("10001") }
+    bits.f(3, 2);
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
     assert_eq!(core.status, FrameHeaderParseStatus::IntraHeaderComplete);
@@ -411,23 +326,8 @@ fn frame_header_core_frame_filters_on_parses_wienerns_bank() {
     seq.filter.as_mut().unwrap().lr_uv_pc_wiener_disabled = true;
     seq.filter.as_mut().unwrap().enable_ccso = true;
     let mut bits = intra_body_up_to_filter_cluster();
-    bits.bit(0); // apply_deblocking_filter[0]
-    bits.bit(0); // apply_deblocking_filter[1]
-    bits.ns(1, 2); // plane 0 -> RESTORE_WIENER_NONSEP
-    bits.bit(1); // frame_filters_on[0] == 1
-    bits.f(1, 3); // num_filter_classes_idx == 1 -> Decode_Num_Filter_Classes[1] == 2
-    bits.ns(0, 2); // plane 1 -> RESTORE_NONE
-    bits.ns(0, 2); // plane 2 -> RESTORE_NONE
-    bits.bit(1); // lr_luma_use_half_size
-    bits.bit(0); // class 1 match_index == 1
-    bits.bit(1); // merged[0]
-    bits.bit(1); // merged[1]
-    bits.bit(1); // ccso_frame_flag
-    bits.bit(0); // ccso_planes[0]
-    bits.bit(0); // ccso_planes[1]
-    bits.bit(0); // ccso_planes[2]
-    bits.bit(1); // tx_mode_select = 1 -> TX_MODE_SELECT
-    bits.f(3, 2); // reduced_tx_set = 3
+    crate::test_bits::tbits! { bits; raw("00"), ns(1, 2), bit(1), f(1, 3), ns(0, 2), ns(0, 2) }
+    crate::test_bits::tbits! { bits; raw("101110001"), f(3, 2) }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
     assert_eq!(core.status, FrameHeaderParseStatus::IntraHeaderComplete);
@@ -461,15 +361,7 @@ fn frame_header_core_eof_inside_ccso_params_preserves_facts() {
     let mut seq = byte_aligned_filter_seq();
     seq.filter.as_mut().unwrap().enable_ccso = true;
     let mut bits = intra_body_up_to_filter_cluster();
-    bits.bit(1); // apply_deblocking_filter[0]
-    bits.bit(1); // apply_deblocking_filter[1]
-    bits.bit(1); // apply_deblocking_filter[2]
-    bits.bit(1); // apply_deblocking_filter[3]
-    bits.bit(0); // df_delta_q_present[0]
-    bits.bit(0); // df_delta_q_present[1]
-    bits.bit(0); // df_delta_q_present[2]
-    bits.bit(0); // df_delta_q_present[3] -> deblocking ends at bit 56 (byte boundary)
-    bits.bit(1); // ccso_frame_flag (byte 7) -> dropped by truncation
+    bits.raw("111100001");
     let mut data = bits.into_bytes();
     data.truncate(7); // 56 bits: the ccso_frame_flag read overruns
     let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
@@ -493,14 +385,7 @@ fn frame_header_core_eof_inside_intra_tail_preserves_cluster_facts() {
     let mut seq = byte_aligned_filter_seq();
     seq.filter.as_mut().unwrap().enable_ccso = true;
     let mut bits = intra_body_up_to_filter_cluster();
-    bits.bit(0); // apply_deblocking_filter[0]
-    bits.bit(0); // apply_deblocking_filter[1]
-    bits.bit(1); // ccso_frame_flag
-    bits.bit(0); // ccso_planes[0]
-    bits.bit(0); // ccso_planes[1]
-    bits.bit(0); // ccso_planes[2]
-    bits.bit(0); // tx_mode_select = 0 -> Largest
-    bits.bit(0); // 1 of 2 reduced_tx_set bits; the next bit is missing
+    bits.raw("00100000");
     let total_bits = bits.bit_len();
     let mut data = bits.into_bytes();
     let keep_bytes = total_bits / 8; // drop the partial trailing byte -> reduced_tx_set overruns
@@ -519,27 +404,9 @@ fn frame_header_core_intra_tail_with_grain_present_reads_id_and_seed() {
     let mut seq = base_seq();
     seq.film_grain_params_present = Some(true);
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.bit(1); // immediate_output_frame == 1 (output frame -> apply_grain readable)
-    bits.bit(0); // frame_size_override_flag == 0 (cur_mfh_id == 0 -> max dims)
-    bits.f(3, 4); // order_hint f(4)
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // disable_cdf_update
-    bits.bit(1); // uniform_tile_spacing_flag (4096x2304 single uniform tile)
-    bits.bit(0); // increment_tile_cols_log2 = 0
-    bits.bit(0); // increment_tile_rows_log2 = 0
-    bits.f(90, 8); // base_q_idx (non-lossless)
-    bits.bit(0); // segmentation_enabled
-    bits.bit(0); // using_qmatrix
-    bits.bit(0); // delta_q_present
-    bits.bit(0); // apply_deblocking_filter[0]
-    bits.bit(0); // apply_deblocking_filter[1]
-    bits.bit(1); // tx_mode_select = 1 -> Select
-    bits.f(1, 2); // reduced_tx_set = 1
-    bits.bit(1); // apply_grain = 1
-    bits.f(4, 3); // fgm_id = 4
-    bits.f(0xC0DE, 16); // grain_seed
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("10"), f(3, 4), raw("00100") }
+    crate::test_bits::tbits! { bits; f(90, 8), raw("000001"), f(1, 2), bit(1), f(4, 3) }
+    bits.f(0xC0DE, 16);
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
     assert_eq!(core.immediate_output_frame, Some(true));
@@ -557,22 +424,8 @@ fn frame_header_core_intra_unknown_grain_flag_parses_control_region_then_stops()
     let mut seq = base_seq();
     seq.film_grain_params_present = None;
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.bit(1); // immediate_output_frame == 1
-    bits.bit(0); // frame_size_override_flag == 0 (cur_mfh_id == 0 -> max dims 4096x2304)
-    bits.f(3, 4); // order_hint f(4)
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // disable_cdf_update
-    bits.bit(1); // uniform_tile_spacing_flag
-    bits.bit(0); // increment_tile_cols_log2 = 0
-    bits.bit(0); // increment_tile_rows_log2 = 0
-    bits.f(90, 8); // base_q_idx (non-lossless)
-    bits.bit(0); // segmentation_enabled
-    bits.bit(0); // using_qmatrix
-    bits.bit(0); // delta_q_present
-    bits.bit(0); // apply_deblocking_filter[0]
-    bits.bit(0); // apply_deblocking_filter[1]
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("10"), f(3, 4), raw("00100") }
+    crate::test_bits::tbits! { bits; f(90, 8), raw("00000") }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
     assert_eq!(core.immediate_output_frame, Some(true));
@@ -600,11 +453,7 @@ fn frame_header_core_sef_unknown_grain_flag_preserves_facts_then_stops() {
     let mut seq = base_seq();
     seq.film_grain_params_present = None;
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.f(6, 3); // frame_to_show_map_idx
-    bits.bit(0); // derive_sef_order_hint == 0
-    bits.f(11, 4); // sef_order_hint f(4)
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(6, 3), bit(0), f(11, 4) }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::RegularSef, true, &seq).unwrap();
     assert_eq!(core.show_existing_frame, Some(true));
@@ -632,14 +481,8 @@ fn frame_header_core_sef_with_grain_reads_apply_grain_then_completes() {
     let mut seq = base_seq();
     seq.film_grain_params_present = Some(true);
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.f(6, 3); // frame_to_show_map_idx
-    bits.bit(1); // derive_sef_order_hint == 1 -> no sef_order_hint
-    bits.bit(1); // apply_grain = 1
-    bits.f(2, 3); // fgm_id = 2
-    bits.f(0x1357, 16); // grain_seed
-    bits.bit(1); // trailing_one_bit
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(6, 3), raw("11"), f(2, 3) }
+    crate::test_bits::tbits! { bits; f(0x1357, 16), bit(1) }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::RegularSef, true, &seq).unwrap();
     assert_eq!(core.show_existing_frame, Some(true));
@@ -660,13 +503,7 @@ fn frame_header_core_sef_eof_inside_film_grain_preserves_facts() {
     let mut seq = base_seq();
     seq.film_grain_params_present = Some(true);
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.f(6, 3); // frame_to_show_map_idx
-    bits.bit(1); // derive_sef_order_hint == 1
-    bits.bit(1); // apply_grain = 1
-    bits.f(2, 3); // fgm_id = 2
-    bits.f(0, 8); // only 8 of 16 grain_seed bits, then EOF
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(6, 3), raw("11"), f(2, 3), f(0, 8) }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::RegularSef, true, &seq).unwrap();
     assert_eq!(core.show_existing_frame, Some(true));
@@ -689,12 +526,7 @@ fn frame_header_core_sef_eof_inside_film_grain_preserves_facts() {
 #[test]
 fn frame_header_core_sef_nonzero_bits_after_fields_flag_trailing_bits() {
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.f(6, 3); // frame_to_show_map_idx
-    bits.bit(1); // derive_sef_order_hint == 1 -> no sef_order_hint
-    bits.bit(0); // would-be trailing_one_bit, but it is 0
-    bits.f(0b1011, 4); // arbitrary nonzero bits after the SEF fields
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(6, 3), raw("10"), f(0b1011, 4) }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::RegularSef, true, &base_seq()).unwrap();
     assert_eq!(core.show_existing_frame, Some(true));
@@ -715,14 +547,8 @@ fn frame_header_core_sef_grain_seed_short_one_bit_eats_trailing_marker() {
     let mut seq = base_seq();
     seq.film_grain_params_present = Some(true);
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.f(6, 3); // frame_to_show_map_idx
-    bits.bit(1); // derive_sef_order_hint == 1
-    bits.bit(1); // apply_grain = 1
-    bits.f(2, 3); // fgm_id = 2
-    bits.f(0x0000, 15); // 15 seed bits
-    bits.bit(1); // the marker bit, consumed as the 16th grain_seed bit
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(6, 3), raw("11"), f(2, 3) }
+    crate::test_bits::tbits! { bits; f(0x0000, 15), bit(1) }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::RegularSef, true, &seq).unwrap();
     assert_eq!(
@@ -745,16 +571,9 @@ fn frame_header_core_sef_grain_seed_short_one_bit_eats_trailing_marker() {
 #[test]
 fn frame_header_core_unresolvable_mfh_default_size_stays_unsupported() {
     let mut bits = Bits::default();
-    bits.uvlc(2); // cur_mfh_id == 2 -> no seq_header_id_in_frame_header
-    bits.bit(0); // immediate_output_frame
-    bits.bit(0); // implicit_output_frame
-    bits.bit(0); // frame_size_override_flag == 0 (default dims)
-    bits.f(7, 4); // order_hint
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // disable_cdf_update
+    crate::test_bits::tbits! { bits; uvlc(2), raw("000"), f(7, 4), raw("00") }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &base_seq()).unwrap();
-
     assert_eq!(core.cur_mfh_id.get(), 2);
     assert_eq!(core.seq_header_id_in_frame_header, None);
     assert_eq!(core.order_hint_lsb, Some(7));
@@ -775,22 +594,10 @@ fn frame_header_core_unresolvable_mfh_default_size_stays_unsupported() {
 #[test]
 fn frame_header_core_unresolvable_mfh_with_explicit_size_stops_before_segmentation() {
     let mut bits = Bits::default();
-    bits.uvlc(1); // cur_mfh_id == 1 -> no seq_header_id_in_frame_header
-    bits.bit(0); // immediate_output_frame
-    bits.bit(0); // implicit_output_frame
-    bits.bit(1); // frame_size_override_flag == 1 (explicit dims)
-    bits.f(7, 4); // order_hint
-    bits.f(1920 - 1, 12); // frame_width_minus_1
-    bits.f(1080 - 1, 12); // frame_height_minus_1
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // disable_cdf_update
-    bits.bit(1); // uniform_tile_spacing_flag (tile_info, single tile)
-    bits.bit(0); // increment_tile_cols_log2 = 0
-    bits.bit(0); // increment_tile_rows_log2 = 0
-    bits.f(70, 8); // base_q_idx (quantization_params)
+    crate::test_bits::tbits! { bits; uvlc(1), raw("001"), f(7, 4), f(1920 - 1, 12) }
+    crate::test_bits::tbits! { bits; f(1080 - 1, 12), raw("00100"), f(70, 8) }
     let data = bits.into_bytes();
     let (core, consumed) = parse_body(&data, ObuType::ClosedLoopKey, true, &base_seq()).unwrap();
-
     assert_eq!(core.cur_mfh_id.get(), 1);
     assert_eq!(core.frame_size, Some(FrameSize::new(1920, 1080)));
     assert_eq!(
@@ -821,26 +628,9 @@ fn frame_header_core_mfh_default_dims_parse_through_tile_info() {
     });
     let record = mfh_record(mfh_size, None); // mfh_seg_info_present_flag == 0
     let view = record;
-
     let mut bits = Bits::default();
-    bits.uvlc(1); // cur_mfh_id == 1
-    bits.bit(0); // immediate_output_frame
-    bits.bit(0); // implicit_output_frame
-    bits.bit(0); // frame_size_override_flag == 0 (MFH default dims, no bits)
-    bits.f(7, 4); // order_hint
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // disable_cdf_update
-    bits.bit(1); // uniform_tile_spacing_flag (single tile)
-    bits.bit(0); // increment_tile_cols_log2 = 0
-    bits.bit(0); // increment_tile_rows_log2 = 0
-    bits.f(70, 8); // base_q_idx
-    bits.bit(0); // segmentation_enabled
-    bits.bit(0); // using_qmatrix (setup_qm_params)
-    bits.bit(0); // delta_q_present (base_q_idx 70 > 0; 0 -> no further delta_q bits)
-    bits.bit(0); // apply_deblocking_filter[0]
-    bits.bit(0); // apply_deblocking_filter[1]
-    bits.bit(0); // tx_mode_select = 0
-    bits.f(0, 2); // reduced_tx_set = 0
+    crate::test_bits::tbits! { bits; uvlc(1), raw("000"), f(7, 4), raw("00100"), f(70, 8) }
+    crate::test_bits::tbits! { bits; raw("000000"), f(0, 2) }
     let data = bits.into_bytes();
     let (core, _) = parse_body_with_mfh(
         &data,
@@ -850,7 +640,6 @@ fn frame_header_core_mfh_default_dims_parse_through_tile_info() {
         Some(&view),
     )
     .unwrap();
-
     assert_eq!(core.cur_mfh_id.get(), 1);
     assert_eq!(
         core.frame_size,
@@ -873,22 +662,9 @@ fn frame_header_core_mfh_omitted_size_infers_sequence_maxima() {
     let record = mfh_record(None, None); // no mfh_frame_size, no seg info
     let view = record;
     assert_eq!(view.default_dims(&base_seq()), (4096, 2304));
-
     let mut bits = Bits::default();
-    bits.uvlc(1); // cur_mfh_id == 1
-    bits.bit(0); // immediate_output_frame
-    bits.bit(0); // implicit_output_frame
-    bits.bit(0); // frame_size_override_flag == 0 (MFH default = inferred maxima)
-    bits.f(7, 4); // order_hint
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // disable_cdf_update
-    bits.bit(1); // uniform_tile_spacing_flag
-    bits.bit(0); // increment_tile_cols_log2
-    bits.bit(0); // increment_tile_rows_log2
-    bits.f(0, 8); // base_q_idx == 0 (no delta_q bits)
-    bits.bit(0); // segmentation_enabled
-    bits.bit(0); // using_qmatrix
-    bits.f(0, 2); // reduced_tx_set = 0 (no tx_mode_select bit on the lossless gate)
+    crate::test_bits::tbits! { bits; uvlc(1), raw("000"), f(7, 4), raw("00100"), f(0, 8) }
+    crate::test_bits::tbits! { bits; raw("00"), f(0, 2) }
     let data = bits.into_bytes();
     let (core, _) = parse_body_with_mfh(
         &data,
@@ -898,7 +674,6 @@ fn frame_header_core_mfh_omitted_size_infers_sequence_maxima() {
         Some(&view),
     )
     .unwrap();
-
     assert_eq!(
         core.frame_size,
         Some(FrameSize::new(4096, 2304)),
@@ -936,28 +711,10 @@ fn frame_header_core_mfh_segmentation_arm_reuses_mfh_feature_data() {
         )),
     );
     let view = record;
-
     let mut bits = Bits::default();
-    bits.uvlc(1); // cur_mfh_id == 1
-    bits.bit(0); // immediate_output_frame
-    bits.bit(0); // implicit_output_frame
-    bits.bit(1); // frame_size_override_flag == 1
-    bits.f(7, 4); // order_hint
-    bits.f(1920 - 1, 12); // frame_width_minus_1
-    bits.f(1080 - 1, 12); // frame_height_minus_1
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // disable_cdf_update
-    bits.bit(1); // uniform_tile_spacing_flag
-    bits.bit(0); // increment_tile_cols_log2
-    bits.bit(0); // increment_tile_rows_log2
-    bits.f(70, 8); // base_q_idx
-    bits.bit(1); // segmentation_enabled
-    bits.bit(0); // using_qmatrix
-    bits.bit(0); // delta_q_present
-    bits.bit(0); // apply_deblocking_filter[0]
-    bits.bit(0); // apply_deblocking_filter[1]
-    bits.bit(0); // tx_mode_select = 0
-    bits.f(0, 2); // reduced_tx_set = 0
+    crate::test_bits::tbits! { bits; uvlc(1), raw("001"), f(7, 4), f(1920 - 1, 12) }
+    crate::test_bits::tbits! { bits; f(1080 - 1, 12), raw("00100"), f(70, 8), raw("100000") }
+    bits.f(0, 2);
     let data = bits.into_bytes();
     let (core, _) = parse_body_with_mfh(
         &data,
@@ -967,7 +724,6 @@ fn frame_header_core_mfh_segmentation_arm_reuses_mfh_feature_data() {
         Some(&view),
     )
     .unwrap();
-
     let seg = core
         .segmentation_params
         .expect("segmentation parsed on MFH arm");
@@ -1000,63 +756,21 @@ fn frame_header_core_intra_tail_parses_full_structure_cluster() {
     seq.filter.as_mut().unwrap().enable_gdf = true;
     seq.filter.as_mut().unwrap().enable_cdef = true;
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.bit(0); // immediate_output_frame
-    bits.bit(0); // implicit_output_frame
-    bits.bit(1); // frame_size_override_flag
-    bits.f(5, 4); // order_hint
-    bits.f(1920 - 1, 12); // frame_width_minus_1
-    bits.f(1080 - 1, 12); // frame_height_minus_1
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // disable_cdf_update
-    bits.bit(1); // uniform_tile_spacing_flag
-    bits.bit(1); // increment_tile_cols_log2 = 1
-    bits.bit(0); // increment_tile_cols_log2 = 0
-    bits.bit(0); // increment_tile_rows_log2 = 0
-    bits.f(1, 1); // context_update_tile_id f(TileRowsLog2 + TileColsLog2 == 1)
-    bits.f(3, 2); // tile_size_bytes_minus_1 -> TileSizeBytes = 4
-    bits.f(40, 8); // base_q_idx
-    bits.bit(1); // segmentation_enabled
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("001"), f(5, 4), f(1920 - 1, 12) }
+    crate::test_bits::tbits! { bits; f(1080 - 1, 12), raw("001100"), f(1, 1), f(3, 2) }
+    crate::test_bits::tbits! { bits; f(40, 8), bit(1) }
     for _ in 0..8 {
-        bits.f(0, 3); // seg_info: feature_enabled[i][0..3] = 0
+        bits.f(0, 3);
     }
-    bits.bit(1); // using_qmatrix
-    bits.f(1, 2); // pic_qm_num_minus_1 -> qmNum = 2
-    bits.f(3, 4); // qm_y[0]
-    bits.bit(1); // qm_uv_same_as_y[0]
-    bits.f(5, 4); // qm_y[1]
-    bits.bit(1); // qm_uv_same_as_y[1]
-    bits.bit(0); // delta_q_present
+    crate::test_bits::tbits! { bits; bit(1), f(1, 2), f(3, 4), bit(1), f(5, 4), raw("10") }
     for _ in 0..8 {
-        bits.bit(1); // qm_index
+        bits.bit(1);
     }
-    bits.bit(0); // allow_tcq (choose_tcq_per_frame)
-    bits.bit(1); // allow_parity_hiding
-    bits.bit(1); // apply_deblocking_filter[0]
-    bits.bit(0); // apply_deblocking_filter[1]
-    bits.bit(0); // apply_deblocking_filter[2]
-    bits.bit(0); // apply_deblocking_filter[3]
-    bits.bit(1); // df_delta_q_present[0]
-    bits.f(3, 2); // df_delta_q[0]
-    bits.bit(1); // gdf_frame_enable
-    bits.bit(0); // gdf_per_block
-    bits.f(2, 2); // gdf_pic_qc_idx
-    bits.f(3, 2); // gdf_pic_scale_idx -> GdfPixScale = 4
-    bits.bit(1); // cdef_frame_enable
-    bits.f(1, 2); // cdef_damping_minus_3 -> CdefDamping = 4
-    bits.f(0, 3); // cdef_strengths_minus_1 -> CdefStrengths = 1
-    bits.bit(1); // cdef_on_skip_txfm_frame_enable (adaptive -> read)
-    bits.bit(0); // cdef_y_pri_zero -> read f(4)
-    bits.f(9, 4); // cdef_y_pri_strength[0]
-    bits.f(1, 2); // cdef_y_sec_strength[0]
-    bits.bit(1); // cdef_uv_pri_zero -> 0
-    bits.f(3, 2); // cdef_uv_sec_strength[0] == 3 -> 4
-    bits.bit(1); // tx_mode_select = 1 -> TX_MODE_SELECT
-    bits.f(2, 2); // reduced_tx_set = 2
+    crate::test_bits::tbits! { bits; raw("0110001"), f(3, 2), raw("10"), f(2, 2), f(3, 2) }
+    crate::test_bits::tbits! { bits; bit(1), f(1, 2), f(0, 3), raw("10"), f(9, 4), f(1, 2) }
+    crate::test_bits::tbits! { bits; bit(1), f(3, 2), bit(1), f(2, 2) }
     let data = bits.into_bytes();
     let (core, consumed) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
-
     assert_eq!(core.status, FrameHeaderParseStatus::IntraHeaderComplete);
     let tile_info = core.tile_info.as_ref().unwrap();
     assert_eq!(tile_info.tile_cols, 2);
@@ -1121,16 +835,8 @@ fn frame_header_core_intra_tail_parses_full_structure_cluster() {
 #[test]
 fn frame_header_core_eof_inside_intra_structures() {
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.bit(0); // immediate_output_frame
-    bits.bit(0); // implicit_output_frame
-    bits.bit(1); // frame_size_override_flag
-    bits.f(5, 4); // order_hint
-    bits.f(1920 - 1, 12); // frame_width_minus_1
-    bits.f(1080 - 1, 12); // frame_height_minus_1
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // disable_cdf_update
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("001"), f(5, 4), f(1920 - 1, 12) }
+    crate::test_bits::tbits! { bits; f(1080 - 1, 12), raw("00") }
     let data = bits.into_bytes();
     let err = parse_body(&data, ObuType::ClosedLoopKey, true, &base_seq()).unwrap_err();
     assert!(matches!(err, Error::UnexpectedEof { .. }));
@@ -1139,30 +845,10 @@ fn frame_header_core_eof_inside_intra_structures() {
 #[test]
 fn frame_header_core_intra_only_reads_refresh_frame_flags() {
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.bit(0); // frame_is_inter == 0 -> INTRA_ONLY
-    bits.bit(0); // immediate_output_frame
-    bits.bit(0); // implicit_output_frame
-    bits.bit(0); // frame_size_override_flag == 0 (cur_mfh_id == 0 -> max dims)
-    bits.f(3, 4); // order_hint
-    bits.f(0b0000_0101, 8); // refresh_frame_flags f(NumRefFrames == 8)
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // disable_cdf_update
-    bits.bit(1); // uniform_tile_spacing_flag
-    bits.bit(0); // increment_tile_cols_log2 = 0
-    bits.bit(0); // increment_tile_rows_log2 = 0
-    bits.f(45, 8); // base_q_idx
-    bits.bit(0); // segmentation_enabled
-    bits.bit(0); // using_qmatrix
-    bits.bit(0); // delta_q_present
-    bits.bit(0); // apply_deblocking_filter[0]
-    bits.bit(0); // apply_deblocking_filter[1]
-    bits.bit(0); // tx_mode_select = 0
-    bits.f(0, 2); // reduced_tx_set = 0
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("0000"), f(3, 4), f(0b0000_0101, 8) }
+    crate::test_bits::tbits! { bits; raw("00100"), f(45, 8), raw("000000"), f(0, 2) }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::RegularTileGroup, true, &base_seq()).unwrap();
-
     assert_eq!(core.frame_type, Some(FrameType::IntraOnly));
     assert_eq!(core.frame_is_intra, Some(true));
     assert_eq!(core.refresh_frame_flags, Some(0b0000_0101));
@@ -1178,25 +864,10 @@ fn frame_header_core_single_picture_path() {
     seq.general.single_picture_header_flag = true;
     seq.general.single_picture_header_flag = true;
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.f(9, 4); // order_hint
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // disable_cdf_update
-    bits.bit(1); // uniform_tile_spacing_flag
-    bits.bit(0); // increment_tile_cols_log2 = 0
-    bits.bit(0); // increment_tile_rows_log2 = 0
-    bits.f(45, 8); // base_q_idx
-    bits.bit(0); // segmentation_enabled
-    bits.bit(0); // using_qmatrix
-    bits.bit(0); // delta_q_present
-    bits.bit(0); // apply_deblocking_filter[0]
-    bits.bit(0); // apply_deblocking_filter[1]
-    bits.bit(0); // tx_mode_select = 0 -> TX_MODE_LARGEST
-    bits.f(1, 2); // reduced_tx_set = 1
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(9, 4), raw("00100"), f(45, 8) }
+    crate::test_bits::tbits! { bits; raw("000000"), f(1, 2) }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::ClosedLoopKey, true, &seq).unwrap();
-
     assert_eq!(core.show_existing_frame, Some(false));
     assert_eq!(core.frame_type, Some(FrameType::Key));
     assert_eq!(core.immediate_output_frame, Some(true));
@@ -1216,12 +887,8 @@ fn frame_header_core_single_picture_bridge_reads_prefix_then_bridge_return() {
     seq.general.single_picture_header_flag = true;
     seq.general.single_picture_header_flag = true;
     let mut bits = Bits::default();
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.f(5, 3); // bridge_frame_ref_idx = 5 f(CeilLog2(8) == 3) — read before single-pic
-    bits.bit(0); // bridge_frame_overwrite_flag = 0 f(1) (mirror :4423)
-    bits.f(32 - 1, 12); // bridge_frame_width_minus_1 (§ 5.18.4.2)
-    bits.f(48 - 1, 12); // bridge_frame_height_minus_1 (§ 5.18.4.2)
-    bits.bit(0); // allow_intrabc = 0 f(1) (intrabc_params(), mirror :4571)
+    crate::test_bits::tbits! { bits; uvlc(0), f(5, 3), bit(0), f(32 - 1, 12), f(48 - 1, 12) }
+    bits.bit(0);
     let data = bits.into_bytes();
     let mut reference_state = ReferenceHeaderState::empty(NUM_REF_FRAMES);
     let mut facts = RefSlotFacts::minimal(64, 64, 9);
@@ -1236,7 +903,6 @@ fn frame_header_core_single_picture_bridge_reads_prefix_then_bridge_return() {
         Some(&reference_state),
     )
     .unwrap();
-
     assert!(core.is_bridge, "the OBU is still an OBU_BRIDGE_FRAME");
     assert_eq!(
         core.bridge_frame_ref_idx,
@@ -1310,21 +976,10 @@ fn frame_header_core_single_picture_bridge_reads_scc_and_intrabc_conditionals() 
         .seq_force_screen_content_tools = 2; // SELECT_SCREEN_CONTENT_TOOLS -> read the bit
     seq.screen_content.as_mut().unwrap().seq_force_integer_mv = 2; // SELECT_INTEGER_MV -> read force_integer_mv when SCC on
     let mut bits = Bits::default();
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.f(5, 3); // bridge_frame_ref_idx = 5
-    bits.bit(1); // bridge_frame_overwrite_flag = 1 (mirror :4423) -> refresh IS read
-    bits.bit(1); // has_refresh_frame_flags = 1 (overwrite==1 short path)
-    bits.f(5, 3); // frame_to_refresh = 5 f(CeilLog2(8) == 3) -> refresh = 1 << 5
-    bits.f(64 - 1, 12); // bridge_frame_width_minus_1
-    bits.f(64 - 1, 12); // bridge_frame_height_minus_1
-    bits.bit(1); // allow_screen_content_tools = 1 (mirror :4569 / §5.18.3.3)
-    bits.bit(1); // force_integer_mv = 1 (allow_sct && seq_force_integer_mv == SELECT)
-    bits.bit(1); // allow_intrabc = 1 (mirror :4571 / §5.18.3.4)
-    bits.bit(1); // allow_global_intrabc = 1 (allow_intrabc && FrameIsIntra)
-    bits.bit(0); // allow_local_intrabc = 0 (allow_global_intrabc == 1 -> read)
+    crate::test_bits::tbits! { bits; uvlc(0), f(5, 3), raw("11"), f(5, 3), f(64 - 1, 12) }
+    crate::test_bits::tbits! { bits; f(64 - 1, 12), raw("11110") }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::BridgeFrame, true, &seq).unwrap();
-
     let inter = core.inter.as_ref().expect("bridge facts recorded");
     assert_eq!(inter.bridge_frame_overwrite_flag, Some(true));
     assert_eq!(
@@ -1351,12 +1006,9 @@ fn frame_header_core_single_picture_bridge_eof_in_prefix_is_truncation() {
     seq.general.single_picture_header_flag = true;
     seq.general.single_picture_header_flag = true;
     let mut bits = Bits::default();
-    bits.uvlc(0); // seq_header_id_in_frame_header (1 bit)
-    bits.f(5, 3); // bridge_frame_ref_idx = 5 (3 bits)
-    bits.bit(1); // bridge_frame_overwrite_flag = 1 (1 bit) -> 5 bits, padded to 1 byte
+    crate::test_bits::tbits! { bits; uvlc(0), f(5, 3), bit(1) }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::BridgeFrame, true, &seq).unwrap();
-
     assert_eq!(
         core.status,
         FrameHeaderParseStatus::StoppedInsideInterControl,
@@ -1386,14 +1038,8 @@ fn frame_header_core_single_picture_bridge_reads_film_grain_tail() {
     seq.general.single_picture_header_flag = true;
     seq.film_grain_params_present = Some(true);
     let mut bits = Bits::default();
-    bits.uvlc(0); // seq_header_id_in_frame_header (1 bit)
-    bits.f(5, 3); // bridge_frame_ref_idx = 5 (3 bits)
-    bits.bit(0); // bridge_frame_overwrite_flag = 0 (1 bit) -> refresh inferred 1 << 5, no bits
-    bits.f(64 - 1, 12); // bridge_frame_width_minus_1
-    bits.f(64 - 1, 12); // bridge_frame_height_minus_1
-    bits.bit(0); // allow_intrabc = 0 (1 bit)
-    bits.f(5, 3); // fgm_id = 5
-    bits.f(0xBEEF, 16); // grain_seed
+    crate::test_bits::tbits! { bits; uvlc(0), f(5, 3), bit(0), f(64 - 1, 12), f(64 - 1, 12) }
+    crate::test_bits::tbits! { bits; bit(0), f(5, 3), f(0xBEEF, 16) }
     let data = bits.into_bytes();
     let mut reference_state = ReferenceHeaderState::empty(NUM_REF_FRAMES);
     let mut facts = RefSlotFacts::minimal(64, 64, 0);
@@ -1408,7 +1054,6 @@ fn frame_header_core_single_picture_bridge_reads_film_grain_tail() {
         Some(&reference_state),
     )
     .unwrap();
-
     assert!(core.is_bridge);
     let inter = core.inter.as_ref().expect("bridge facts recorded");
     assert_eq!(
@@ -1439,16 +1084,10 @@ fn frame_header_core_single_picture_bridge_waits_for_tile_state_before_film_grai
     seq.general.single_picture_header_flag = true;
     seq.film_grain_params_present = Some(true);
     let mut bits = Bits::default();
-    bits.uvlc(0); // seq_header_id (1 bit)
-    bits.f(5, 3); // bridge_frame_ref_idx (3 bits) -> 4
-    bits.bit(0); // bridge_frame_overwrite_flag = 0 (1 bit) -> 5; refresh inferred (no bits)
-    bits.f(64 - 1, 12); // bridge_frame_width_minus_1
-    bits.f(64 - 1, 12); // bridge_frame_height_minus_1
-    bits.bit(0); // allow_intrabc (1 bit) -> 6
-    bits.f(5, 3); // fgm_id f(3) -> 9; grain_seed f(16) then runs out of bits -> EOF.
+    crate::test_bits::tbits! { bits; uvlc(0), f(5, 3), bit(0), f(64 - 1, 12), f(64 - 1, 12) }
+    crate::test_bits::tbits! { bits; bit(0), f(5, 3) }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::BridgeFrame, true, &seq).unwrap();
-
     assert!(matches!(
         core.status,
         FrameHeaderParseStatus::UnsupportedUntilFeature { .. }
@@ -1473,16 +1112,9 @@ fn frame_header_core_single_picture_bridge_waits_for_tile_state_before_film_grai
 #[test]
 fn frame_header_core_bridge_parses_overwrite_refresh_and_size_arms() {
     let mut bits = Bits::default();
-    bits.uvlc(4); // seq_header_id_in_frame_header (bridge infers cur_mfh_id == 0)
-    bits.f(5, 3); // bridge_frame_ref_idx = 5
-    bits.bit(0); // bridge_frame_overwrite_flag = 0 -> refresh = 1 << 5 (no bits)
-    bits.f(1920 - 1, 12); // bridge_frame_width_minus_1
-    bits.f(1080 - 1, 12); // bridge_frame_height_minus_1
-    bits.bit(1); // tile_info: uniform_tile_spacing_flag
-    bits.bit(0); // increment_tile_cols_log2
-    bits.bit(0); // increment_tile_rows_log2
+    crate::test_bits::tbits! { bits; uvlc(4), f(5, 3), bit(0), f(1920 - 1, 12) }
+    crate::test_bits::tbits! { bits; f(1080 - 1, 12), raw("100") }
     let data = bits.into_bytes();
-
     let mut rs = ReferenceHeaderState::empty(NUM_REF_FRAMES);
     rs.slots[5] = RefSlotState::Valid(RefSlotFacts::minimal(1280, 720, 0));
     let (core, _) = parse_body_with_ref(
@@ -1494,7 +1126,6 @@ fn frame_header_core_bridge_parses_overwrite_refresh_and_size_arms() {
         Some(&rs),
     )
     .unwrap();
-
     assert!(core.is_bridge);
     assert_eq!(core.bridge_frame_ref_idx, Some(5));
     assert_eq!(core.frame_type, Some(FrameType::Inter));
@@ -1516,17 +1147,9 @@ fn frame_header_core_bridge_parses_overwrite_refresh_and_size_arms() {
 #[test]
 fn frame_header_core_bridge_overwrite_reads_refresh_frame_flags() {
     let mut bits = Bits::default();
-    bits.uvlc(4); // seq_header_id_in_frame_header
-    bits.f(5, 3); // bridge_frame_ref_idx = 5
-    bits.bit(1); // bridge_frame_overwrite_flag = 1 -> refresh f(NumRefFrames)
-    bits.f(0b1010_0101, 8); // refresh_frame_flags f(8)
-    bits.f(1920 - 1, 12); // bridge_frame_width_minus_1
-    bits.f(1080 - 1, 12); // bridge_frame_height_minus_1
-    bits.bit(1); // tile_info: uniform_tile_spacing_flag
-    bits.bit(0); // increment_tile_cols_log2
-    bits.bit(0); // increment_tile_rows_log2
+    crate::test_bits::tbits! { bits; uvlc(4), f(5, 3), bit(1), f(0b1010_0101, 8) }
+    crate::test_bits::tbits! { bits; f(1920 - 1, 12), f(1080 - 1, 12), raw("100") }
     let data = bits.into_bytes();
-
     let mut rs = ReferenceHeaderState::empty(NUM_REF_FRAMES);
     rs.slots[5] = RefSlotState::Valid(RefSlotFacts::minimal(1280, 720, 0));
     let (core, _) = parse_body_with_ref(
@@ -1538,7 +1161,6 @@ fn frame_header_core_bridge_overwrite_reads_refresh_frame_flags() {
         Some(&rs),
     )
     .unwrap();
-
     let inter = core.inter.as_ref().expect("bridge inter control parsed");
     assert_eq!(inter.bridge_frame_overwrite_flag, Some(true));
     assert_eq!(inter.refresh_frame_flags, Some(0b1010_0101));
@@ -1549,13 +1171,9 @@ fn frame_header_core_bridge_overwrite_reads_refresh_frame_flags() {
 #[test]
 fn frame_header_core_bridge_completes_with_reference_quantizer_state() {
     let mut bits = Bits::default();
-    bits.uvlc(4); // seq_header_id_in_frame_header
-    bits.f(5, 3); // bridge_frame_ref_idx = 5
-    bits.bit(0); // bridge_frame_overwrite_flag = 0 -> refresh = 1 << 5
-    bits.f(1920 - 1, 12); // bridge_frame_width_minus_1
-    bits.f(1080 - 1, 12); // bridge_frame_height_minus_1
+    crate::test_bits::tbits! { bits; uvlc(4), f(5, 3), bit(0), f(1920 - 1, 12) }
+    bits.f(1080 - 1, 12);
     let data = bits.into_bytes();
-
     let mut rs = ReferenceHeaderState::empty(NUM_REF_FRAMES);
     let mut facts = RefSlotFacts::minimal(1280, 720, 0);
     facts.base_q_idx = 91;
@@ -1571,7 +1189,6 @@ fn frame_header_core_bridge_completes_with_reference_quantizer_state() {
         Some(&rs),
     )
     .unwrap();
-
     assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
     assert_eq!(core.frame_size, Some(FrameSize::new(1280, 720)));
     assert!(core.tile_info.is_some());
@@ -1592,15 +1209,9 @@ fn frame_header_core_bridge_completes_with_reference_quantizer_state() {
 #[test]
 fn frame_header_core_show_existing_frame_reads_map_idx_and_order_hint() {
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.f(6, 3); // frame_to_show_map_idx
-    bits.bit(0); // derive_sef_order_hint == 0
-    bits.f(11, 4); // sef_order_hint
-    bits.bit(1); // § 5.2.3 trailing_one_bit; into_bytes() zero-pads the rest.
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(6, 3), bit(0), f(11, 4), bit(1) }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::RegularSef, true, &base_seq()).unwrap();
-
     assert_eq!(core.show_existing_frame, Some(true));
     assert_eq!(core.frame_to_show_map_idx, Some(6));
     assert_eq!(core.order_hint_lsb, Some(11));
@@ -1622,14 +1233,9 @@ fn frame_header_core_show_existing_frame_reads_map_idx_and_order_hint() {
 #[test]
 fn frame_header_core_show_existing_frame_derives_order_hint() {
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.f(2, 3); // frame_to_show_map_idx
-    bits.bit(1); // derive_sef_order_hint == 1 -> no sef_order_hint bits
-    bits.bit(1); // § 5.2.3 trailing_one_bit; into_bytes() zero-pads the rest.
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(2, 3), raw("11") }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::RegularSef, true, &base_seq()).unwrap();
-
     assert_eq!(core.show_existing_frame, Some(true));
     assert_eq!(core.frame_to_show_map_idx, Some(2));
     assert_eq!(
@@ -1647,19 +1253,10 @@ fn frame_header_core_show_existing_frame_derives_order_hint() {
 #[test]
 fn frame_header_core_inter_implicit_map_stops_unmodeled() {
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.bit(1); // frame_is_inter == 1
-    bits.bit(0); // immediate_output_frame
-    bits.bit(0); // implicit_output_frame
-    bits.bit(0); // frame_size_override_flag
-    bits.f(5, 4); // order_hint f(OrderHintBits == 4)
-    bits.bit(0); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init (not TIP)
-    bits.f(0, 8); // refresh_frame_flags f(NumRefFrames == 8)
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("1000"), f(5, 4), raw("00") }
+    bits.f(0, 8);
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::RegularTileGroup, true, &base_seq()).unwrap();
-
     assert_eq!(core.frame_type, Some(FrameType::Inter));
     assert_eq!(core.frame_is_intra, Some(false));
     assert_eq!(core.immediate_output_frame, Some(false));
@@ -1682,28 +1279,10 @@ fn frame_header_core_inter_explicit_map_reaches_shared_tail() {
     seq.inter.as_mut().unwrap().explicit_ref_frame_map = true;
     seq.inter.as_mut().unwrap().enable_ref_frame_mvs = true;
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.bit(1); // frame_is_inter == 1
-    bits.bit(0); // immediate_output_frame
-    bits.bit(0); // implicit_output_frame
-    bits.bit(0); // frame_size_override_flag
-    bits.f(7, 4); // order_hint
-    bits.bit(0); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init
-    bits.f(0, 8); // refresh_frame_flags
-    bits.bit(1); // frame_explicit_ref_frame_map
-    bits.f(1, 3); // num_total_refs = 1
-    bits.f(2, 3); // ref_frame_idx[0]
-    bits.bit(0); // use_ref_frame_mvs (num_total_refs == 1 -> no tmvp)
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // use_qtr_precision_mv
-    bits.bit(0); // allow_high_precision_mv
-    bits.bit(1); // is_filter_switchable
-    bits.bit(0); // disable_cdf_update f(1) (mirror :5041), just before the shared tail.
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("1000"), f(7, 4), raw("00") }
+    crate::test_bits::tbits! { bits; f(0, 8), bit(1), f(1, 3), f(2, 3), raw("000010") }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::RegularTileGroup, true, &seq).unwrap();
-
     assert_eq!(core.frame_type, Some(FrameType::Inter));
     let inter = core.inter.as_ref().unwrap();
     assert_eq!(inter.explicit_ref_frame_map, Some(true));
@@ -1728,7 +1307,6 @@ fn frame_header_core_inter_explicit_map_reaches_shared_tail() {
     assert!(core.status.is_truncated_in_modeled_region());
 }
 
-/// A 64x64 minimal-tool inter sequence view matching the verified
 fn minimal_inter_seq_64() -> SequenceHeader {
     use crate::tile::TileParams;
     let mut seq = SequenceHeader::minimal_intra(64, 64).expect("64x64 is valid");
@@ -1751,33 +1329,18 @@ fn minimal_inter_seq_64() -> SequenceHeader {
     seq
 }
 
-/// Builds the inter control-region prefix (activation + output flags + the implicit-map
 fn minimal_inter_control_prefix(bits: &mut Bits) {
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.bit(1); // frame_is_inter == 1
-    bits.bit(1); // immediate_output_frame == 1 -> implicit_output_frame inferred 0 (no bit)
-    bits.bit(0); // frame_size_override_flag
-    bits.f(1, 4); // order_hint
-    bits.bit(0); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init
-    bits.f(0, 8); // refresh_frame_flags f(NumRefFrames == 8)
-    bits.bit(0); // use_ref_frame_mvs = 0
-    bits.bit(0); // intrabc_params(): allow_intrabc = 0
-    bits.bit(0); // use_qtr_precision_mv = 0
-    bits.bit(0); // allow_high_precision_mv = 0 -> HALF_PEL
-    bits.bit(1); // is_filter_switchable = 1
-    bits.bit(0); // disable_cdf_update f(1), the shared-tail boundary.
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("110"), f(1, 4), raw("00"), f(0, 8) }
+    bits.raw("000010");
 }
 
 fn minimal_inter_shared_tail_before_lr(bits: &mut Bits) {
-    bits.f(90, 8); // quantization_params(): base_q_idx
+    bits.f(90, 8);
     for _ in 0..6 {
-        bits.bit(0); // segmentation/QM/delta-Q/deblocking flags
+        bits.bit(0);
     }
 }
 
-/// The post-key reference state the fixture parse uses: only slot 0 valid (OrderHint 0,
 fn one_valid_ref_64() -> ReferenceHeaderState {
     let mut state = ReferenceHeaderState::empty(NUM_REF_FRAMES);
     state.slots[0] = RefSlotState::Valid(RefSlotFacts::minimal(64, 64, 0));
@@ -1790,7 +1353,6 @@ fn wrapped_display_order_hint_drives_implicit_reference_ranking() {
     minimal_inter_control_prefix(&mut bits);
     let data = bits.into_bytes();
     let seq = minimal_inter_seq_64();
-
     let mut reference_state = ReferenceHeaderState::empty(NUM_REF_FRAMES);
     for (slot, hint) in [(0, 127), (1, 126)] {
         let mut f = RefSlotFacts::minimal(64, 64, hint);
@@ -1798,7 +1360,6 @@ fn wrapped_display_order_hint_drives_implicit_reference_ranking() {
         reference_state.slots[slot] = RefSlotState::Valid(f);
         reference_state.counters[slot] = slot as u32;
     }
-
     let (core, _) = parse_body_with_ref(
         &data,
         ObuType::RegularTileGroup,
@@ -1828,24 +1389,9 @@ fn tip_output_seq_64() -> SequenceHeader {
     seq
 }
 
-/// Builds an exactly byte-aligned TIP-as-output header through `tip_sharp`. The two
 fn tip_output_control_prefix(bits: &mut Bits) {
-    bits.uvlc(0); // cur_mfh_id
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.bit(1); // immediate_output_frame; implicit_output_frame inferred 0
-    bits.bit(0); // frame_size_override_flag
-    bits.f(4, 4); // order_hint
-    bits.bit(0); // signal_primary_ref_frame
-    bits.f(0, 8); // refresh_frame_flags
-    bits.bit(1); // frame_explicit_ref_frame_map
-    bits.f(2, 3); // num_total_refs
-    bits.f(0, 3); // ref_frame_idx[0]
-    bits.f(1, 3); // ref_frame_idx[1]
-    bits.bit(1); // use_ref_frame_mvs
-    bits.bit(0); // tmvp_sample_step_minus_1
-    bits.bit(0); // allow_tip_hole_fill
-    bits.bit(1); // tip_mv_zero
-    bits.bit(1); // tip_sharp
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("10"), f(4, 4), bit(0), f(0, 8) }
+    crate::test_bits::tbits! { bits; bit(1), f(2, 3), f(0, 3), f(1, 3), raw("10011") }
 }
 
 fn two_tip_refs_64() -> ReferenceHeaderState {
@@ -1860,17 +1406,11 @@ fn frame_header_core_tip_output_parses_terminal_tail() {
     let seq = tip_output_seq_64();
     let mut bits = Bits::default();
     tip_output_control_prefix(&mut bits);
-    bits.f(77, 8); // explicit TIP base_q_idx
-    bits.bit(1); // allow_df_sub_pu
-    bits.bit(1); // apply_deblocking_filter_tip
-    bits.bit(1); // tile_info(): uniform_tile_spacing_flag
-    bits.bit(0); // film_grain_config(): apply_grain
+    crate::test_bits::tbits! { bits; f(77, 8), raw("1110") }
     let data = bits.into_bytes();
     let rs = two_tip_refs_64();
-
     let (core, consumed) =
         parse_body_with_ref(&data, ObuType::RegularTip, false, &seq, None, Some(&rs)).unwrap();
-
     assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
     assert_eq!(core.quantization_params.as_ref().unwrap().base_q_idx, 77);
     let tile = core.tile_info.as_ref().unwrap();
@@ -1893,10 +1433,8 @@ fn frame_header_core_tip_output_infers_disabled_tail_gates() {
     tip_output_control_prefix(&mut bits);
     let data = bits.into_bytes();
     let rs = two_tip_refs_64();
-
     let (core, consumed) =
         parse_body_with_ref(&data, ObuType::RegularTip, false, &seq, None, Some(&rs)).unwrap();
-
     assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
     assert!(core.quantization_params.is_none());
     assert!(core.tile_info.is_none());
@@ -1914,10 +1452,8 @@ fn frame_header_core_tip_output_eof_in_tail_is_truncation() {
     tip_output_control_prefix(&mut bits);
     let data = bits.into_bytes();
     let rs = two_tip_refs_64();
-
     let (core, consumed) =
         parse_body_with_ref(&data, ObuType::RegularTip, false, &seq, None, Some(&rs)).unwrap();
-
     assert_eq!(
         core.status,
         FrameHeaderParseStatus::StoppedInsideInterControl
@@ -1937,13 +1473,7 @@ fn frame_header_core_inter_shared_tail_reads_inter_arms_with_asymmetric_values()
     let mut bits = Bits::default();
     minimal_inter_control_prefix(&mut bits);
     minimal_inter_shared_tail_before_lr(&mut bits);
-    bits.bit(1); // read_tx_mode(): tx_mode_select = 1 -> TX_MODE_SELECT
-    bits.bit(1); // frame_reference_mode(): reference_select = 1
-    bits.bit(1); // skip_mode_params(): skip_mode_present = 1 (skipModeAllowed)
-    bits.f(2, 2); // reduced_tx_set f(2) = 2
-    bits.bit(1); // film_grain_config(): apply_grain = 1 (output frame, grain present)
-    bits.f(5, 3); // fgm_id
-    bits.f(0x1234, 16); // grain_seed
+    crate::test_bits::tbits! { bits; raw("111"), f(2, 2), bit(1), f(5, 3), f(0x1234, 16) }
     let data = bits.into_bytes();
     let rs = one_valid_ref_64();
     let (core, _) = parse_body_with_ref(
@@ -1986,14 +1516,8 @@ fn frame_header_core_inter_missing_lr_reference_taps_is_a_coverage_stop() {
     let mut bits = Bits::default();
     minimal_inter_control_prefix(&mut bits);
     minimal_inter_shared_tail_before_lr(&mut bits);
-    bits.ns(1, 2); // plane 0 -> RESTORE_WIENER_NONSEP
-    bits.bit(1); // frame_filters_on[0]
-    bits.bit(0); // temporal_pred_flag[0]
-    bits.f(0, 3); // one local filter class
-    bits.ns(0, 2); // plane 1 -> RESTORE_NONE
-    bits.ns(0, 2); // plane 2 -> RESTORE_NONE
-    bits.bit(1); // lr_luma_use_half_size
-    bits.bit(1); // local class selects the retained reference filter
+    crate::test_bits::tbits! { bits; ns(1, 2), raw("10"), f(0, 3), ns(0, 2), ns(0, 2) }
+    bits.raw("11");
     let data = bits.into_bytes();
     let mut rs = one_valid_ref_64();
     rs.slots[0]
@@ -2047,38 +1571,11 @@ fn frame_header_core_inter_mfh_segmentation_reuses_mfh_feature_data() {
     record.mfh_deblocking_filter_update = true;
     record.mfh_apply_deblocking_filter = [true, false, true, true];
     let view = record;
-
     let mut bits = Bits::default();
-    bits.uvlc(1); // cur_mfh_id == 1, resolved from the MFH view.
-    bits.bit(1); // frame_is_inter == 1
-    bits.bit(1); // immediate_output_frame == 1 -> implicit_output_frame inferred 0
-    bits.bit(1); // frame_size_override_flag
-    bits.f(1, 4); // order_hint
-    bits.bit(0); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init
-    bits.f(0, 8); // refresh_frame_flags
-    bits.bit(1); // frame_size_with_refs(): found_ref = 1 -> slot 0 dimensions
-    bits.bit(0); // use_ref_frame_mvs = 0
-    bits.bit(0); // intrabc_params(): allow_intrabc = 0
-    bits.bit(0); // use_qtr_precision_mv = 0
-    bits.bit(0); // allow_high_precision_mv = 0 -> HALF_PEL
-    bits.bit(1); // is_filter_switchable = 1
-    bits.bit(0); // disable_cdf_update
-    bits.f(90, 8); // quantization_params(): base_q_idx
-    bits.bit(1); // segmentation_enabled; MFH reuse consumes no seg_info bits
-    bits.bit(0); // setup_qm_params(): using_qmatrix = 0
-    bits.bit(0); // delta_q_params(): delta_q_present = 0
-    bits.bit(0); // allow_df_sub_pu
-    bits.bit(0); // df_delta_q_present[0] from MFH apply_deblocking_filter[0]
-    bits.bit(0); // df_delta_q_present[2] from MFH apply_deblocking_filter[2]
-    bits.bit(0); // df_delta_q_present[3] from MFH apply_deblocking_filter[3]
-    bits.bit(1); // read_tx_mode(): tx_mode_select = 1 -> TX_MODE_SELECT
-    bits.bit(1); // frame_reference_mode(): reference_select = 1
-    bits.bit(1); // skip_mode_params(): skip_mode_present = 1
-    bits.f(2, 2); // reduced_tx_set
-    bits.bit(0); // film_grain_config(): apply_grain = 0
+    crate::test_bits::tbits! { bits; uvlc(1), raw("111"), f(1, 4), raw("00"), f(0, 8) }
+    crate::test_bits::tbits! { bits; raw("1000010"), f(90, 8), raw("1000000111"), f(2, 2) }
+    bits.bit(0);
     let data = bits.into_bytes();
-
     let mut rs = one_valid_ref_64();
     rs.slots[0].facts_mut().unwrap().base_q_idx = 90;
     let (core, _) = parse_body_with_ref(
@@ -2090,7 +1587,6 @@ fn frame_header_core_inter_mfh_segmentation_reuses_mfh_feature_data() {
         Some(&rs),
     )
     .unwrap();
-
     assert_eq!(core.status, FrameHeaderParseStatus::InterHeaderComplete);
     let seg = core.segmentation_params.expect("inter segmentation parsed");
     assert!(seg.segmentation_enabled);
@@ -2112,25 +1608,9 @@ fn frame_header_core_inter_mfh_segmentation_reuses_mfh_feature_data() {
 fn frame_header_core_inter_missing_mfh_stops_before_mfh_gated_tail() {
     let seq = minimal_inter_seq_64();
     let mut bits = Bits::default();
-    bits.uvlc(1); // cur_mfh_id == 1, but no MFH view is supplied.
-    bits.bit(1); // frame_is_inter == 1
-    bits.bit(1); // immediate_output_frame == 1 -> implicit_output_frame inferred 0
-    bits.bit(1); // frame_size_override_flag
-    bits.f(1, 4); // order_hint
-    bits.bit(0); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init
-    bits.f(0, 8); // refresh_frame_flags
-    bits.bit(1); // frame_size_with_refs(): found_ref = 1 -> slot 0 dimensions
-    bits.bit(0); // use_ref_frame_mvs = 0
-    bits.bit(0); // intrabc_params(): allow_intrabc = 0
-    bits.bit(0); // use_qtr_precision_mv = 0
-    bits.bit(0); // allow_high_precision_mv = 0 -> HALF_PEL
-    bits.bit(1); // is_filter_switchable = 1
-    bits.bit(0); // disable_cdf_update
-    bits.f(90, 8); // quantization_params(): base_q_idx
-    bits.bit(1); // padding that must not be read as segmentation_enabled
+    crate::test_bits::tbits! { bits; uvlc(1), raw("111"), f(1, 4), raw("00"), f(0, 8) }
+    crate::test_bits::tbits! { bits; raw("1000010"), f(90, 8), bit(1) }
     let data = bits.into_bytes();
-
     let rs = one_valid_ref_64();
     let (core, _) = parse_body_with_ref(
         &data,
@@ -2141,7 +1621,6 @@ fn frame_header_core_inter_missing_mfh_stops_before_mfh_gated_tail() {
         Some(&rs),
     )
     .unwrap();
-
     assert!(matches!(
         core.status,
         FrameHeaderParseStatus::UnsupportedUntilFeature { .. }
@@ -2160,27 +1639,9 @@ fn frame_header_core_inter_shared_tail_segmentation_on_stops_unmodeled() {
     let mut seq = minimal_inter_seq_64();
     seq.inter.as_mut().unwrap().explicit_ref_frame_map = true;
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.bit(1); // frame_is_inter == 1
-    bits.bit(1); // immediate_output_frame == 1
-    bits.bit(0); // frame_size_override_flag
-    bits.f(1, 4); // order_hint
-    bits.bit(0); // signal_primary_ref_frame = 0 -> PRIMARY_REF_CHOOSE
-    bits.bit(0); // disable_cross_frame_cdf_init
-    bits.f(0, 8); // refresh_frame_flags
-    bits.bit(1); // frame_explicit_ref_frame_map
-    bits.f(1, 3); // num_total_refs = 1
-    bits.f(0, 3); // ref_frame_idx[0] = 0
-    bits.bit(0); // use_ref_frame_mvs = 0
-    bits.bit(0); // allow_intrabc = 0
-    bits.bit(0); // use_qtr_precision_mv = 0
-    bits.bit(0); // allow_high_precision_mv = 0
-    bits.bit(1); // is_filter_switchable = 1
-    bits.bit(0); // disable_cdf_update
-    bits.f(90, 8); // base_q_idx
-    bits.bit(1); // segmentation_enabled = 1 -> stop right after this bit
-    bits.f(0, 8); // padding (never read)
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("110"), f(1, 4), raw("00"), f(0, 8) }
+    crate::test_bits::tbits! { bits; bit(1), f(1, 3), f(0, 3), raw("000010"), f(90, 8), bit(1) }
+    bits.f(0, 8);
     let data = bits.into_bytes();
     let (core, _) =
         parse_body_with_ref(&data, ObuType::RegularTileGroup, false, &seq, None, None).unwrap();
@@ -2230,18 +1691,8 @@ fn frame_header_core_inter_eof_inside_control_region_is_truncation() {
     let mut seq = base_seq();
     seq.inter.as_mut().unwrap().explicit_ref_frame_map = true;
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.bit(1); // frame_is_inter == 1
-    bits.bit(0); // immediate_output_frame
-    bits.bit(0); // implicit_output_frame
-    bits.bit(0); // frame_size_override_flag
-    bits.f(7, 4); // order_hint
-    bits.bit(0); // signal_primary_ref_frame
-    bits.bit(0); // disable_cross_frame_cdf_init
-    bits.f(0, 8); // refresh_frame_flags
-    bits.bit(1); // frame_explicit_ref_frame_map
-    bits.f(2, 3); // num_total_refs = 2 (last field that fits; ref_frame_idx truncated)
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), raw("1000"), f(7, 4), raw("00") }
+    crate::test_bits::tbits! { bits; f(0, 8), bit(1), f(2, 3) }
     let data = bits.into_bytes();
     assert_eq!(
         data.len(),
@@ -2249,7 +1700,6 @@ fn frame_header_core_inter_eof_inside_control_region_is_truncation() {
         "the test relies on an exact 3-byte truncation"
     );
     let (core, _) = parse_body(&data, ObuType::RegularTileGroup, true, &seq).unwrap();
-
     assert_eq!(
         core.status,
         FrameHeaderParseStatus::StoppedInsideInterControl,
@@ -2278,13 +1728,9 @@ fn frame_header_core_inter_eof_inside_control_region_is_truncation() {
 #[test]
 fn frame_header_core_bridge_eof_inside_control_region_is_truncation() {
     let mut bits = Bits::default();
-    bits.uvlc(0); // seq_header_id_in_frame_header (bridge infers cur_mfh_id == 0)
-    bits.f(5, 3); // bridge_frame_ref_idx = 5 f(CeilLog2(8) == 3)
-    bits.bit(0); // bridge_frame_overwrite_flag = 0 -> refresh = 1 << 5 (no bits)
-    bits.f(0b1111, 4); // only 4 of the 12 width bits, then EOF
+    crate::test_bits::tbits! { bits; uvlc(0), f(5, 3), bit(0), f(0b1111, 4) }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::BridgeFrame, true, &base_seq()).unwrap();
-
     assert_eq!(
         core.status,
         FrameHeaderParseStatus::StoppedInsideInterControl,
@@ -2307,18 +1753,10 @@ fn frame_header_core_ras_with_unknown_reference_state_stops_after_long_term_ids(
     let mut seq = base_seq();
     seq.inter.as_mut().unwrap().long_term_frame_id_bits = 4;
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.bit(0); // restricted_prediction_switch
-    bits.f(2, 3); // num_key_ref_frames == 2
-    bits.f(5, 4); // ref_long_term_id[0]
-    bits.f(9, 4); // ref_long_term_id[1]
-    bits.bit(0); // immediate_output_frame
-    bits.bit(0); // implicit_output_frame
-    bits.f(3, 4); // order_hint f(OrderHintBits == 4)
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), bit(0), f(2, 3), f(5, 4), f(9, 4) }
+    crate::test_bits::tbits! { bits; raw("00"), f(3, 4) }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::RasFrame, true, &seq).unwrap();
-
     assert_eq!(core.frame_type, Some(FrameType::Switch));
     assert_eq!(core.frame_is_intra, Some(false));
     assert_eq!(core.order_hint_lsb, Some(3));
@@ -2340,11 +1778,7 @@ fn frame_header_core_flags_reserved_ref_long_term_id() {
     let mut seq = base_seq();
     seq.inter.as_mut().unwrap().long_term_frame_id_bits = 4;
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.bit(0); // restricted_prediction_switch
-    bits.f(1, 3); // num_key_ref_frames == 1
-    bits.f(15, 4); // ref_long_term_id[0] == (1 << 4) - 1 (reserved)
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), bit(0), f(1, 3), f(15, 4) }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::RasFrame, true, &seq).unwrap();
     assert!(core.forbidden_ref_long_term_id);
@@ -2355,10 +1789,7 @@ fn frame_header_core_eof_in_ref_long_term_id_loop() {
     let mut seq = base_seq();
     seq.inter.as_mut().unwrap().long_term_frame_id_bits = 4;
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.bit(0); // restricted_prediction_switch
-    bits.f(7, 3); // num_key_ref_frames == 7; the ref_long_term_id loop overruns
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), bit(0), f(7, 3) }
     let data = bits.into_bytes();
     let err = parse_body(&data, ObuType::RasFrame, true, &seq).unwrap_err();
     assert!(matches!(err, Error::UnexpectedEof { .. }));
@@ -2369,31 +1800,11 @@ fn frame_header_core_olk_reads_long_term_ids_then_intra_tail() {
     let mut seq = base_seq();
     seq.inter.as_mut().unwrap().long_term_frame_id_bits = 4;
     let mut bits = Bits::default();
-    bits.uvlc(0); // cur_mfh_id == 0
-    bits.uvlc(0); // seq_header_id_in_frame_header
-    bits.f(1, 4); // long_term_id_plus_1
-    bits.f(1, 3); // num_key_ref_frames == 1
-    bits.f(3, 4); // ref_long_term_id[0]
-    bits.bit(0); // implicit_output_frame
-    bits.bit(0); // frame_size_override_flag (cur_mfh_id == 0 -> max dims)
-    bits.f(2, 4); // order_hint
-    bits.f(0b0000_0101, 8); // refresh_frame_flags f(NumRefFrames == 8)
-    bits.bit(0); // allow_intrabc
-    bits.bit(0); // disable_cdf_update
-    bits.bit(1); // uniform_tile_spacing_flag
-    bits.bit(0); // increment_tile_cols_log2 = 0
-    bits.bit(0); // increment_tile_rows_log2 = 0
-    bits.f(45, 8); // base_q_idx
-    bits.bit(0); // segmentation_enabled
-    bits.bit(0); // using_qmatrix
-    bits.bit(0); // delta_q_present
-    bits.bit(0); // apply_deblocking_filter[0]
-    bits.bit(0); // apply_deblocking_filter[1]
-    bits.bit(0); // tx_mode_select = 0
-    bits.f(0, 2); // reduced_tx_set = 0
+    crate::test_bits::tbits! { bits; uvlc(0), uvlc(0), f(1, 4), f(1, 3), f(3, 4), raw("00") }
+    crate::test_bits::tbits! { bits; f(2, 4), f(0b0000_0101, 8), raw("00100"), f(45, 8) }
+    crate::test_bits::tbits! { bits; raw("000000"), f(0, 2) }
     let data = bits.into_bytes();
     let (core, _) = parse_body(&data, ObuType::OpenLoopKey, true, &seq).unwrap();
-
     assert_eq!(core.frame_type, Some(FrameType::Key));
     assert_eq!(core.frame_is_intra, Some(true));
     assert_eq!(core.immediate_output_frame, Some(false));

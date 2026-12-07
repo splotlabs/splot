@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 #[test]
@@ -22,7 +24,6 @@ fn obu_header_and_syntax_batch_1() {
         {
             let valid = validate(&[0x02, 0x08, 0x80]);
             assert!(only_lacks_coded_layer(&valid), "report was: {valid}");
-
             assert_err(
                 &validate(&[0x02, 0x08, 0x00]),
                 "trailing-bits/missing-one-bit",
@@ -31,12 +32,8 @@ fn obu_header_and_syntax_batch_1() {
     }
     {
         let mut bits = Bits::default();
-        bits.uvlc(0);
-        bits.f(0, 5);
-        bits.bit(1);
-        bits.f(0, 5);
-        bits.uvlc(4);
-
+        crate::validator::tests::fixtures::tbits! { bits; uvlc(0), f(0, 5), bit(1), f(0, 5) }
+        crate::validator::tests::fixtures::tbits! { bits; uvlc(4) }
         let data = annex_b_obu(0x04, &bits.into_bytes());
         assert_err(
             &validate(&data),

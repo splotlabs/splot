@@ -142,7 +142,6 @@ fn assert_minimal_fixture_limit(limits: DecodeLimits, expected: DecodeLimitName)
     let error = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(MINIMAL_FIXTURE, DecodeOptions::new(limits))
         .unwrap_err();
-
     assert!(matches!(
         error,
         DecodeError::Limit { source } if source.name() == expected
@@ -154,7 +153,6 @@ fn minimal_fixture_decodes_to_hash_report() {
     let report = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(MINIMAL_FIXTURE, DecodeOptions::default())
         .unwrap();
-
     assert_eq!(report.contract_id, crate::DECODE_HASH_REPORT_CONTRACT_ID);
     assert_eq!(report.contract_version, 1);
     assert_eq!(report.selected_thread_policy, "1");
@@ -195,7 +193,6 @@ fn output_effect_single_frame_fixtures_match_reference_hashes() {
             "0f43b4de99455e2cc4d1444290bdb07240f92f2a505211351ee0e3cb70826d86",
         ),
     ];
-
     for (fixture, expected) in fixtures {
         let report = context(ThreadCount::from(1usize))
             .decode_hash_report_bytes(fixture, DecodeOptions::default())
@@ -210,7 +207,6 @@ fn content_interpretation_fixture_decodes_both_frames() {
     let report = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(OUTPUT_EFFECT_CI_FIXTURE, DecodeOptions::default())
         .unwrap();
-
     assert_eq!(report.frames.len(), 2);
 }
 
@@ -225,7 +221,6 @@ fn empty_ivf_decodes_to_deterministic_empty_hash_report() {
         let report = context(threads)
             .decode_hash_report_bytes(&input, DecodeOptions::default())
             .unwrap();
-
         assert_eq!(report.contract_id, crate::DECODE_HASH_REPORT_CONTRACT_ID);
         assert_eq!(report.selected_output_variants.len(), 1);
         assert!(report.frames.is_empty());
@@ -238,7 +233,6 @@ fn truncated_empty_ivf_fails_as_malformed_source() {
     let error = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(&input[..input.len() - 1], DecodeOptions::default())
         .unwrap_err();
-
     assert!(matches!(error, DecodeError::MalformedSource { .. }));
 }
 
@@ -247,7 +241,6 @@ fn standalone_open_loop_key_matches_expected_output_hash() {
     let report = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(STANDALONE_OLK_FIXTURE, DecodeOptions::default())
         .unwrap();
-
     assert_eq!(report.frames.len(), 1);
     assert_eq!(
         report.frames[0].hashes[0].digest_hex,
@@ -302,7 +295,6 @@ fn open_loop_key_random_access_discards_leading_frames() {
             ],
         ),
     ];
-
     for (name, fixture, expected) in cases {
         let cut = ivf_without_first_record(fixture);
         for threads in [ThreadCount::from(1usize), ThreadCount::from(2usize)] {
@@ -324,7 +316,6 @@ fn bridge_celu_matches_expected_output_hashes() {
     let report = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(BRIDGE_CELU_FIXTURE, DecodeOptions::default())
         .unwrap();
-
     assert_eq!(report.frames.len(), 2);
     assert_eq!(
         report
@@ -344,7 +335,6 @@ fn scaled_bridge_matches_expected_output_hashes() {
     let report = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(SCALED_BRIDGE_FIXTURE, DecodeOptions::default())
         .unwrap();
-
     assert_eq!(report.frames.len(), 2);
     assert_eq!(
         report
@@ -364,7 +354,6 @@ fn single_picture_bridge_matches_expected_output_hashes() {
     let report = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(SINGLE_PICTURE_BRIDGE_FIXTURE, DecodeOptions::default())
         .unwrap();
-
     assert_eq!(report.frames.len(), 2);
     assert_eq!(
         report
@@ -384,7 +373,6 @@ fn large_scaled_bridge_matches_expected_output_hashes() {
     let report = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(LARGE_BRIDGE_FIXTURE, DecodeOptions::default())
         .unwrap();
-
     assert_eq!(report.frames.len(), 2);
     assert_eq!(
         report
@@ -404,7 +392,6 @@ fn large_bru_inactive_matches_expected_output_hashes() {
     let report = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(LARGE_BRU_INACTIVE_FIXTURE, DecodeOptions::default())
         .unwrap();
-
     assert_eq!(report.frames.len(), 6);
     assert_eq!(
         report
@@ -429,7 +416,6 @@ fn lossless_fsc_palette_matches_expected_output_hash() {
         let report = context(ThreadCount::from(threads))
             .decode_hash_report_bytes(LOSSLESS_FSC_PALETTE_FIXTURE, DecodeOptions::default())
             .unwrap();
-
         assert_eq!(report.frames.len(), 1);
         assert_eq!(
             report.frames[0].hashes[0].digest_hex,
@@ -493,7 +479,6 @@ fn crop_window_fixture_reports_and_hashes_only_visible_samples() {
     let report = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(CROP_FIXTURE, DecodeOptions::default())
         .unwrap();
-
     let frame = &report.frames[0];
     assert_eq!(frame.visible_luma_left, 2);
     assert_eq!(frame.visible_luma_top, 2);
@@ -512,7 +497,6 @@ fn per_block_gdf_fixture_matches_reference_output_hash() {
         let report = context(ThreadCount::from(threads))
             .decode_hash_report_bytes(GDF_PER_BLOCK_FIXTURE, DecodeOptions::default())
             .unwrap();
-
         assert_eq!(report.frames.len(), 1);
         assert_eq!(
             report.frames[0].hashes[0].digest_hex,
@@ -527,7 +511,6 @@ fn multi_tile_gdf_fixture_matches_reference_output_hash() {
         let report = context(ThreadCount::from(threads))
             .decode_hash_report_bytes(GDF_MULTI_TILE_FIXTURE, DecodeOptions::default())
             .unwrap();
-
         assert_eq!(report.frames.len(), 1);
         assert_eq!(
             report.frames[0].hashes[0].digest_hex,
@@ -541,7 +524,6 @@ fn inter_444_fixture_matches_reference_output_hash() {
     let report = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(INTER_444_FIXTURE, DecodeOptions::default())
         .unwrap();
-
     assert_eq!(report.frames.len(), 2);
     for frame in report.frames {
         assert_eq!(frame.pixel_format, PixelFormat::Yuv444);
@@ -559,7 +541,6 @@ fn reference_scaling_fixture_matches_reference_output_hashes() {
         let report = context(ThreadCount::from(threads))
             .decode_hash_report_bytes(REFERENCE_SCALING_FIXTURE, DecodeOptions::default())
             .unwrap();
-
         assert_eq!(report.frames.len(), 2);
         assert_eq!(
             (
@@ -590,7 +571,6 @@ fn directional_tx_partition_fixture_matches_reference_output_hash() {
     let report = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(DIRECTIONAL_TX_PARTITION_FIXTURE, DecodeOptions::default())
         .unwrap();
-
     assert_eq!(report.frames.len(), 1);
     assert_eq!(
         report.frames[0].hashes[0].digest_hex,
@@ -609,7 +589,6 @@ fn reduced_tx_partition_fixtures_match_reference_output_hashes_at_one_and_eight_
             intra.frames[0].hashes[0].digest_hex,
             REDUCED_TX_PARTITION_INTRA_EXPECTED_DIGEST
         );
-
         let inter = context(ThreadCount::from(threads))
             .decode_hash_report_bytes(REDUCED_TX_PARTITION_INTER_FIXTURE, DecodeOptions::default())
             .unwrap();
@@ -648,7 +627,6 @@ fn rect_noedge_d113follow_chroma_fixture_matches_reference_output_hash() {
             DecodeOptions::default(),
         )
         .unwrap();
-
     assert_eq!(report.frames.len(), 1);
     assert_eq!(
         report.frames[0].hashes[0].digest_hex,
@@ -661,7 +639,6 @@ fn rect_chroma_chunks_444_fixture_matches_reference_output_hash() {
     let report = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(RECT_CHROMA_CHUNKS_444_FIXTURE, DecodeOptions::default())
         .unwrap();
-
     assert_eq!(report.frames.len(), 1);
     let frame = &report.frames[0];
     assert_eq!(frame.pixel_format, PixelFormat::Yuv444);
@@ -689,13 +666,11 @@ fn ten_bit_d45_fixtures_match_reference_output_hashes() {
             TEN_BIT_D45_MONO_EXPECTED_DIGEST,
         ),
     ];
-
     for (fixture, pixel_format, expected_digest) in cases {
         let report = context(ThreadCount::from(1usize))
             .decode_hash_report_bytes(fixture, DecodeOptions::default())
             .unwrap();
         let frame = &report.frames[0];
-
         assert_eq!(report.frames.len(), 1);
         assert_eq!(frame.bit_depth, 10);
         assert_eq!(frame.pixel_format, pixel_format);
@@ -712,7 +687,6 @@ fn zero_ivf_timebase_does_not_block_hash_output() {
         let report = context(ThreadCount::from(1usize))
             .decode_hash_report_bytes(&input, DecodeOptions::default())
             .unwrap();
-
         assert_eq!(report.frames[0].hashes[0].digest_hex, EXPECTED_DIGEST);
     }
 }
@@ -724,7 +698,6 @@ fn hash_report_records_resolved_thread_count() {
     let report = context
         .decode_hash_report_bytes(MINIMAL_FIXTURE, DecodeOptions::default())
         .unwrap();
-
     assert_eq!(report.selected_thread_policy, resolved);
     assert_ne!(report.selected_thread_policy, "auto");
 }
@@ -734,7 +707,6 @@ fn monochrome_fixture_decodes_to_luma_only_hash_report() {
     let report = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(MONO_FIXTURE, DecodeOptions::default())
         .unwrap();
-
     assert_eq!(report.frames.len(), 1);
     let frame = &report.frames[0];
     assert_eq!(frame.visible_luma_width, 64);
@@ -750,7 +722,6 @@ fn malformed_annex_b_fails_in_planner_before_runtime() {
     let error = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(&[0x01, 0x14, 0x05, 0x10], DecodeOptions::default())
         .unwrap_err();
-
     assert!(matches!(
         error,
         DecodeError::MalformedSource {
@@ -766,7 +737,6 @@ fn raw_annex_b_payload_decodes_to_hash_report() {
     let report = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(ivf_payload, DecodeOptions::default())
         .unwrap();
-
     assert_eq!(report.frames[0].hashes[0].digest_hex, EXPECTED_DIGEST);
 }
 
@@ -785,7 +755,6 @@ fn tile_symbol_mutations_are_malformed_identically_across_decode_paths() {
             COMPOUND_FIXTURE[COMPOUND_FIXTURE.len() - 1] ^ 0x01,
         ),
     ];
-
     for (fixture, offset, value) in cases {
         let mut bytes = fixture.to_vec();
         bytes[offset] = value;
@@ -824,13 +793,11 @@ fn tile_symbol_mutations_are_malformed_identically_across_decode_paths() {
 fn tile_payload_byte_mutations_return_typed_results() {
     let context = context(ThreadCount::from(1usize));
     let tile_payload_offsets = (MINIMAL_FIXTURE.len() - 2)..MINIMAL_FIXTURE.len();
-
     for offset in tile_payload_offsets {
         for value in u8::MIN..=u8::MAX {
             let mut bytes = MINIMAL_FIXTURE.to_vec();
             let original = bytes[offset];
             bytes[offset] = value;
-
             if let Ok(mut report) =
                 context.decode_hash_report_bytes(&bytes, DecodeOptions::default())
             {
@@ -862,7 +829,6 @@ fn long_hash_decode_keeps_reference_storage_bounded() {
         .unwrap()
         .decode_hash_report_bytes(ORDER_HINT_WRAP_FIXTURE, options)
         .unwrap();
-
         assert_eq!(report.frames.len(), 121);
         assert_eq!(
             report.frames[119].hashes[0].digest_hex,
@@ -879,7 +845,6 @@ fn long_hash_decode_rejects_live_store_cap_below_peak() {
     let error = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(ORDER_HINT_WRAP_FIXTURE, options)
         .unwrap_err();
-
     assert!(matches!(error, DecodeError::Limit { .. }));
     let DecodeError::Limit { source } = error else {
         return;
@@ -904,7 +869,6 @@ fn requested_hash_output_limit_emits_one_frame() {
     let report = context(ThreadCount::from(1usize))
         .decode_hash_report_bytes(ORDER_HINT_WRAP_FIXTURE, options)
         .unwrap();
-
     assert_eq!(report.frames.len(), 1);
     assert_eq!(
         report.frames[0].hashes[0].digest_hex,
@@ -931,7 +895,6 @@ fn hash_report_numbers_frames_in_emission_order() {
             let report = context
                 .decode_hash_report_bytes(ORDER_HINT_WRAP_FIXTURE, DecodeOptions::default())
                 .unwrap();
-
             assert_eq!(report.frames.len(), 121);
             assert!(
                 report
@@ -945,7 +908,6 @@ fn hash_report_numbers_frames_in_emission_order() {
     }
 }
 
-/// Pins every frame delay and worker width to the canonical one-worker decode.
 #[test]
 fn hash_decode_matches_the_canonical_one_worker_digests_at_every_depth() {
     let digests = |threads: usize, frame_delay: FrameDelay| {
@@ -961,10 +923,8 @@ fn hash_decode_matches_the_canonical_one_worker_digests_at_every_depth() {
         .collect::<Vec<_>>()
     };
     let depth_one = FrameDelay::Fixed(NonZeroUsize::MIN);
-
     let single_threaded = digests(1, depth_one);
     assert_eq!(single_threaded.len(), 121);
-
     for threads in [1usize, 2, 3, 4, 8, 10] {
         for frame_delay in [
             depth_one,
@@ -993,7 +953,6 @@ fn decoded_hash_is_deterministic_across_thread_policies() {
             .remove(0)
             .digest_hex
     };
-
     assert_eq!(digest(ThreadCount::from(1usize)), EXPECTED_DIGEST);
     assert_eq!(digest(ThreadCount::Auto), EXPECTED_DIGEST);
     assert_eq!(digest(ThreadCount::from(2usize)), EXPECTED_DIGEST);

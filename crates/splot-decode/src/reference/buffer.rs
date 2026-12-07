@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Minimal-tier AV2 § 7.23 reference-frame buffer state.
-//!
-//! Feature tracking: `DECODE-INTER-MULTIREF-RUNTIME`.
 
 use splot_core::headers::frame::{
     FrameSize, RESTRICTED_ORDER_HINT, RefSlotFacts, ReferenceHeaderState,
@@ -52,7 +50,6 @@ impl RuntimeReferenceBuffer {
             lr_frame_filter_spares: Vec::new(),
         })
     }
-
     pub(crate) fn snapshot(&self, frames: &FrameStore) -> ReferenceSnapshot {
         let slots = (0..self.len())
             .map(
@@ -75,11 +72,9 @@ impl RuntimeReferenceBuffer {
             .collect();
         ReferenceSnapshot { slots }
     }
-
     pub(crate) fn allowed_input_slots(&self) -> Option<u32> {
         self.header.allowed_frames
     }
-
     pub(crate) fn len(&self) -> usize {
         self.header.active_len()
     }
@@ -162,7 +157,6 @@ impl RuntimeReferenceBuffer {
         let mask = self.header.restrict_for_switch(current_layer, presence);
         (0..self.len()).filter(|&i| (mask >> i) & 1 != 0).collect()
     }
-
     pub(crate) fn retains_hidden_long_term_reference(
         &self,
         long_term_id: u32,
@@ -178,7 +172,6 @@ impl RuntimeReferenceBuffer {
         })
     }
 
-    /// Out of line, so a caller's frame holds only the built state.
     #[inline(never)]
     pub(crate) fn state<T: SplitSample>(
         &self,

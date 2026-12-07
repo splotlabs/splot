@@ -8,7 +8,6 @@ mod proptests {
     use crate::headers::sequence::{LevelIdx, SequenceTileConfig, Tier};
     use crate::test_support::base_seq;
     use proptest::prelude::*;
-
     proptest! {
         #[test]
         fn tile_info_round_trips(

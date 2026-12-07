@@ -8,9 +8,7 @@ use crate::error::{FrameDelayParseError, impl_auto_or_count_policy};
 
 /// How many frames a pipelined decoder may keep in flight at once.
 ///
-/// `Auto` resolves once per pipeline setup (never inside hot loops) to the
-/// worker-thread count. `Fixed(n)` requires `n > 0` (enforced by the
-/// `NonZeroUsize`).
+/// `Auto` resolves once per pipeline setup (never inside hot loops) to the worker-thread count. `Fixed(n)` requires `n > 0` (enforced by the `NonZeroUsize`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum FrameDelay {
     /// Resolve the pipelining depth from the worker-thread count.
@@ -30,13 +28,9 @@ impl FrameDelay {
         }
     }
 
-    /// Resolves to a concrete non-zero pipelining depth for a pool of `threads`
-    /// workers.
+    /// Resolves to a concrete non-zero pipelining depth for a pool of `threads` workers.
     ///
-    /// `Auto` uses the worker count. `Fixed(n)` preserves the requested policy;
-    /// a consumer may cap its effective in-flight work at the worker count
-    /// because a larger queue cannot add execution concurrency. A resolved
-    /// depth of 1 means one admitted frame.
+    /// `Auto` uses the worker count. `Fixed(n)` preserves the requested policy; a consumer may cap its effective in-flight work at the worker count because a larger queue cannot add execution concurrency. A resolved depth of 1 means one admitted frame.
     #[must_use]
     pub fn resolve(self, threads: NonZeroUsize) -> NonZeroUsize {
         match self {
@@ -51,11 +45,9 @@ impl_auto_or_count_policy!(FrameDelay, FrameDelayParseError);
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn nz(n: usize) -> NonZeroUsize {
         NonZeroUsize::new(n).unwrap()
     }
-
     #[test]
     fn parse_table_covers_auto_zero_and_positive_depths() {
         for input in ["auto", "AUTO", "Auto", "0", "  auto  "] {
@@ -68,7 +60,6 @@ mod tests {
         assert_eq!("1".parse::<FrameDelay>().unwrap(), FrameDelay::Fixed(nz(1)));
         assert_eq!("7".parse::<FrameDelay>().unwrap(), FrameDelay::Fixed(nz(7)));
     }
-
     #[test]
     fn parse_error_table_covers_empty_and_non_numeric_inputs() {
         let invalid = |input: &str| FrameDelayParseError::Invalid {
@@ -85,7 +76,6 @@ mod tests {
             assert_eq!(input.parse::<FrameDelay>().unwrap_err(), expected);
         }
     }
-
     #[test]
     fn display_round_trips_through_parse() {
         for delay in [FrameDelay::Auto, FrameDelay::Fixed(nz(3))] {
@@ -94,7 +84,6 @@ mod tests {
         assert_eq!(FrameDelay::Auto.to_string(), "auto");
         assert_eq!(FrameDelay::Fixed(nz(4)).to_string(), "4");
     }
-
     #[test]
     fn resolve_maps_auto_to_worker_count_and_honors_fixed_depths() {
         for threads in 1..=10 {
@@ -109,7 +98,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn from_usize_maps_zero_to_auto() {
         assert_eq!(FrameDelay::from_count_or_auto(0), FrameDelay::Auto);
@@ -117,7 +105,6 @@ mod tests {
         assert_eq!(FrameDelay::from(4usize), FrameDelay::Fixed(nz(4)));
         assert_eq!(FrameDelay::from(nz(4)), FrameDelay::Fixed(nz(4)));
     }
-
     #[test]
     fn default_is_auto() {
         assert_eq!(FrameDelay::default(), FrameDelay::Auto);

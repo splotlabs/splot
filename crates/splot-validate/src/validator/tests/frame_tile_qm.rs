@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 #[test]
@@ -53,11 +55,8 @@ pub(in crate::validator::tests) fn uniform_3x1_tile_info(
     fb: &mut Bits,
     context_update_tile_id: u32,
 ) {
-    fb.bit(1);
-    fb.bit(1);
-    fb.bit(1);
-    fb.f(context_update_tile_id, 2);
-    fb.f(0, 2);
+    crate::validator::tests::fixtures::tbits! { fb; raw("111"), f(context_update_tile_id, 2) }
+    crate::validator::tests::fixtures::tbits! { fb; f(0, 2) }
 }
 
 #[test]
@@ -109,23 +108,14 @@ fn frame_tile_qm_batch_2() {
 pub(in crate::validator::tests) fn clk_frame_with_qm_reference(level: u32) -> Vec<u8> {
     let mut fb = Bits::default();
     clk_frame_until_tile_info(&mut fb, 16, 16, (8, 8));
-    fb.bit(1);
-    fb.f(100, 9);
-    fb.bit(0);
-    fb.bit(1);
-    fb.f(level, 4);
-    fb.bit(1);
-    fb.bit(0);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), f(100, 9), raw("01"), f(level, 4) }
+    crate::validator::tests::fixtures::tbits! { fb; raw("10") }
     annex_b_obu(CLK_HEADER, &fb.into_bytes())
 }
 
 pub(in crate::validator::tests) fn qm_default_level_obu_chroma(level: u32) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.f(1 << level, 15);
-    bits.bit(1);
-    bits.bit(1);
-    bits.bit(1);
-    bits.align();
+    crate::validator::tests::fixtures::tbits! { bits; f(1 << level, 15), raw("111"), align() }
     annex_b_obu(QM_HEADER, &bits.into_bytes())
 }
 
@@ -135,20 +125,13 @@ pub(in crate::validator::tests) fn qm_default_level_obu_chroma_at_layer(
     mlayer: u8,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.f(1 << level, 15);
-    bits.bit(1);
-    bits.bit(1);
-    bits.bit(1);
-    bits.align();
+    crate::validator::tests::fixtures::tbits! { bits; f(1 << level, 15), raw("111"), align() }
     annex_b_obu_with_header(&layer_obu_header(22, tlayer, mlayer, 0), &bits.into_bytes())
 }
 
 pub(in crate::validator::tests) fn qm_reset_obu_chroma() -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.f(0, 15);
-    bits.bit(1);
-    bits.bit(1);
-    bits.align();
+    crate::validator::tests::fixtures::tbits! { bits; f(0, 15), raw("11"), align() }
     annex_b_obu(QM_HEADER, &bits.into_bytes())
 }
 
@@ -259,43 +242,22 @@ fn frame_tile_qm_cases_1() {
 
 pub(in crate::validator::tests) fn ras_frame_confirmed_reset() -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.zeros(6);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), zeros(6) }
     annex_b_obu(RAS_HEADER, &fb.into_bytes())
 }
 
 pub(in crate::validator::tests) fn ras_frame_truncated_before_reset() -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.bit(0);
-    fb.f(7, 3);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), bit(0), f(7, 3) }
     annex_b_obu(RAS_HEADER, &fb.into_bytes())
 }
 
 pub(in crate::validator::tests) fn intra_only_frame_with_qm_reference(level: u32) -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.bit(0);
-    fb.bit(1);
-    fb.bit(1);
-    fb.f(0, 1);
-    fb.f(16 - 1, 8);
-    fb.f(16 - 1, 8);
-    fb.f(1, 8);
-    fb.zeros(3);
-    fb.bit(1);
-    fb.f(100, 9);
-    fb.bit(0);
-    fb.bit(1);
-    fb.f(level, 4);
-    fb.bit(1);
-    fb.bit(0);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), raw("011") }
+    crate::validator::tests::fixtures::tbits! { fb; f(0, 1), f(16 - 1, 8), f(16 - 1, 8) }
+    crate::validator::tests::fixtures::tbits! { fb; f(1, 8), zeros(3), bit(1), f(100, 9) }
+    crate::validator::tests::fixtures::tbits! { fb; raw("01"), f(level, 4), raw("10") }
     annex_b_obu(RTG_HEADER, &fb.into_bytes())
 }
 
@@ -501,13 +463,8 @@ pub(in crate::validator::tests) fn ras_frame_truncated_inside_ref_frame_idx(
     num_ref_frames: u32,
 ) -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.zeros(6);
-    fb.f(0, num_ref_frames);
-    fb.bit(1);
-    fb.f(7, 3);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), zeros(6) }
+    crate::validator::tests::fixtures::tbits! { fb; f(0, num_ref_frames), bit(1), f(7, 3) }
     annex_b_obu(RAS_HEADER, &fb.into_bytes())
 }
 
@@ -540,13 +497,8 @@ pub(in crate::validator::tests) fn switch_frame_rps_truncated_inside_ref_frame_i
 ) -> Vec<u8> {
     const SWITCH_HEADER: u8 = 0x28;
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.bit(1);
-    fb.zeros(2);
-    fb.f(0, num_ref_frames);
-    fb.f(7, 3);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), bit(1) }
+    crate::validator::tests::fixtures::tbits! { fb; zeros(2), f(0, num_ref_frames), f(7, 3) }
     annex_b_obu(SWITCH_HEADER, &fb.into_bytes())
 }
 

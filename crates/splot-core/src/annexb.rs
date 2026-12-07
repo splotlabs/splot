@@ -12,8 +12,7 @@
 //! }
 //! ```
 //!
-//! `num_bytes_in_obu` includes the OBU header bytes; the payload is therefore
-//! `num_bytes_in_obu - header_size_bytes` (AV2 § 5.2.1 `open_bitstream_unit`).
+//! `num_bytes_in_obu` includes the OBU header bytes; the payload is therefore `num_bytes_in_obu - header_size_bytes` (AV2 § 5.2.1 `open_bitstream_unit`).
 
 use crate::error::{Error, Result};
 use crate::leb128::read_leb128_slice;
@@ -52,8 +51,7 @@ impl<'a> ObuEnvelope<'a> {
     }
 }
 
-/// As much of an Annex B bitstream as could be parsed: every OBU parsed before
-/// the first structural error, plus that error (if any).
+/// As much of an Annex B bitstream as could be parsed: every OBU parsed before the first structural error, plus that error (if any).
 #[derive(Debug)]
 pub struct PartialParse<'a> {
     /// OBUs parsed before the first structural error (or all of them).
@@ -71,8 +69,7 @@ pub struct AnnexBObuCursor<'a> {
 }
 
 impl<'a> AnnexBObuCursor<'a> {
-    /// Creates a cursor for `input`, whose first byte appears at `base_offset`
-    /// in a larger source.
+    /// Creates a cursor for `input`, whose first byte appears at `base_offset` in a larger source.
     #[must_use]
     pub const fn new(input: &'a [u8], base_offset: ByteOffset) -> Self {
         Self {
@@ -96,15 +93,13 @@ impl<'a> AnnexBObuCursor<'a> {
         if !self.has_remaining() {
             return Ok(None);
         }
-
         let (envelope, next) = parse_one_obu(self.input, self.cursor, self.base_offset)?;
         self.cursor = next;
         Ok(Some(envelope))
     }
 }
 
-/// Parses an AV2 Annex B bitstream, keeping every OBU parsed before the first
-/// structural error together with that error (AV2 v1.0.0 Annex B § B.2).
+/// Parses an AV2 Annex B bitstream, keeping every OBU parsed before the first structural error together with that error (AV2 v1.0.0 Annex B § B.2).
 #[must_use]
 pub fn parse_annex_b_obus_partial(input: &[u8]) -> PartialParse<'_> {
     parse_annex_b_obus_partial_at(input, ByteOffset::new(0))
@@ -115,7 +110,6 @@ pub fn parse_annex_b_obus_partial(input: &[u8]) -> PartialParse<'_> {
 pub fn parse_annex_b_obus_partial_at(input: &[u8], base_offset: ByteOffset) -> PartialParse<'_> {
     let mut obus = Vec::new();
     let mut cursor = AnnexBObuCursor::new(input, base_offset);
-
     while cursor.has_remaining() {
         match cursor.next_obu() {
             Ok(Some(envelope)) => {
@@ -132,15 +126,13 @@ pub fn parse_annex_b_obus_partial_at(input: &[u8], base_offset: ByteOffset) -> P
             }
         }
     }
-
     PartialParse { obus, error: None }
 }
 
-/// Parses a complete AV2 Annex B length-delimited bitstream into OBU envelopes
-/// (AV2 v1.0.0 Annex B § B.2).
+/// Parses a complete AV2 Annex B length-delimited bitstream into OBU envelopes (AV2 v1.0.0 Annex B § B.2).
 ///
 /// # Errors
-/// Returns an [`Error`] describing the first malformed length prefix, header, or out-of-range size. The parser never panics on malformed input. Use [`parse_annex_b_obus_partial`] to retain the OBUs parsed before the error.
+/// Returns an [`Error`] describing the first malformed length prefix, header, or out-of-range size.
 pub fn parse_annex_b_obus(input: &[u8]) -> Result<Vec<ObuEnvelope<'_>>> {
     let partial = parse_annex_b_obus_partial(input);
     match partial.error {
@@ -149,8 +141,6 @@ pub fn parse_annex_b_obus(input: &[u8]) -> Result<Vec<ObuEnvelope<'_>>> {
     }
 }
 
-/// Parses a single OBU starting at absolute byte `cursor`, returning the envelope
-/// and the cursor position immediately after it.
 fn parse_one_obu(
     input: &[u8],
     cursor: usize,
@@ -160,14 +150,12 @@ fn parse_one_obu(
     let prefix = read_leb128_slice(input.get(cursor..).unwrap_or_default(), prefix_offset)?;
     let header_start = cursor.saturating_add(usize::from(prefix.bytes_read));
     let size = prefix.value;
-
     if size == 0 {
         return Err(Error::ObuSizeOutOfRange {
             offset: prefix_offset,
             size: 0,
         });
     }
-
     let size_usize = size as usize;
     let remaining = input.len().saturating_sub(header_start);
     let header_offset = base_offset.saturating_add(header_start as u64);
@@ -178,7 +166,6 @@ fn parse_one_obu(
             remaining,
         });
     }
-
     let obu_end = header_start.saturating_add(size_usize);
     let Some(obu_bytes) = input.get(header_start..obu_end) else {
         return Err(Error::ObuPayloadOutOfRange {
@@ -187,12 +174,10 @@ fn parse_one_obu(
             remaining,
         });
     };
-
     let header = read_obu_header_from_slice(obu_bytes, header_offset)?;
     let payload = obu_bytes
         .get(usize::from(header.header_size_bytes)..)
         .unwrap_or(&[]);
-
     let envelope = ObuEnvelope {
         offset: header_offset,
         size,
@@ -207,7 +192,6 @@ mod tests {
     use super::*;
     use crate::obu::PayloadStatus;
     use crate::types::{GLOBAL_XLAYER_ID, ObuType};
-
     #[test]
     fn parses_temporal_delimiter() {
         let stream = [0x01, 0x08];
@@ -219,7 +203,6 @@ mod tests {
         assert_eq!(obus[0].header.extended_layer_id, GLOBAL_XLAYER_ID);
         assert!(obus[0].payload.is_empty());
     }
-
     #[test]
     fn parses_two_obus_with_payload() {
         let stream = [0x01, 0x08, 0x02, 0x04, 0xAB];
@@ -229,7 +212,6 @@ mod tests {
         assert_eq!(obus[1].size, 2);
         assert_eq!(obus[1].payload, &[0xAB]);
     }
-
     #[test]
     fn envelope_payload_status_is_opt_in_and_preserves_raw_payload() {
         let stream = [0x02, 0x1C, 0xAB];
@@ -245,7 +227,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn zero_length_is_error() {
         assert!(matches!(
@@ -253,7 +234,6 @@ mod tests {
             Err(Error::ObuSizeOutOfRange { .. })
         ));
     }
-
     #[test]
     fn size_exceeding_input_is_error() {
         assert!(matches!(
@@ -261,7 +241,6 @@ mod tests {
             Err(Error::ObuPayloadOutOfRange { .. })
         ));
     }
-
     #[test]
     fn truncated_length_is_error() {
         assert!(matches!(
@@ -269,12 +248,10 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn empty_input_yields_no_obus() {
         assert!(parse_annex_b_obus(&[]).unwrap().is_empty());
     }
-
     #[test]
     fn partial_parse_keeps_prefix_and_reports_error() {
         let stream = [0x02, 0x88, 0x05, 0x05, 0x08];
@@ -287,7 +264,6 @@ mod tests {
         ));
         assert!(parse_annex_b_obus(&stream).is_err());
     }
-
     #[test]
     fn partial_parse_at_preserves_absolute_offsets() {
         let stream = [0x01, 0x08, 0x05, 0x08];
@@ -303,7 +279,6 @@ mod tests {
             }) if offset == ByteOffset::new(103)
         ));
     }
-
     #[test]
     fn header_parsing_is_bounded_to_declared_obu_size() {
         assert!(matches!(
@@ -327,9 +302,7 @@ mod proptests {
     use crate::leb128::read_leb128;
     use crate::obu::read_obu_header;
     use proptest::prelude::*;
-
     proptest! {
-        /// The parsers must never panic on arbitrary input.
         #[test]
         fn parsers_never_panic(data in proptest::collection::vec(any::<u8>(), 0..1024)) {
             let _ = read_leb128(&data, ByteOffset::new(0));

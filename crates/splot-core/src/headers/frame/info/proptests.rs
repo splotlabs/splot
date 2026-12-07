@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Property (no-panic) tests for the [`super`] frame-header parser.
-
 use super::*;
 use crate::headers::sequence::{
     CdefOnSkipTxfm, ChromaFormatIdc, FrameDimensionBits, FrameHeight, FrameWidth, LevelIdx,
@@ -83,7 +81,6 @@ fn arbitrary_seq() -> impl Strategy<Value = SequenceHeader> {
             inter.enable_opfl_refine = scc.1;
             inter.enable_bawp = flags[0];
             inter.enable_global_motion = flags[1];
-
             let mut features = [[SegmentFeature::DISABLED; SEG_LVL_MAX]; MAX_SEGMENTS];
             features[seg_in.2][seg_in.3] = SegmentFeature {
                 enabled: true,
@@ -99,7 +96,6 @@ fn arbitrary_seq() -> impl Strategy<Value = SequenceHeader> {
                     features,
                 }),
             });
-
             let p = seq.partition.as_mut().unwrap();
             p.use_128x128_superblock = tile_in.3 == 1;
             p.use_256x256_superblock = tile_in.3 == 2;
@@ -125,7 +121,6 @@ fn arbitrary_seq() -> impl Strategy<Value = SequenceHeader> {
                 seq_sb_col_starts: std::sync::Arc::from(Vec::new()),
                 seq_sb_row_starts: std::sync::Arc::from(Vec::new()),
             });
-
             let f = seq.filter.as_mut().unwrap();
             f.enable_cdef = flt_in.0[0];
             f.enable_gdf = flt_in.0[1];
@@ -190,7 +185,6 @@ proptest! {
         };
         let _ = parse_frame_header_core(&mut reader, &input);
     }
-
     #[test]
     fn parse_core_body_with_sequence_never_panics(
         data in proptest::collection::vec(any::<u8>(), 0..96),

@@ -1,29 +1,19 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 pub(in crate::validator::tests) fn sequence_header_payload_mlayer_dep_cleared(
     seq_header_id: u32,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.uvlc(seq_header_id);
-    bits.zeros(11);
-    bits.uvlc(0);
-    bits.uvlc(0);
-    bits.zeros(4);
-    bits.f(1, 2);
-    bits.f(1, 3);
-    bits.f(1, 1);
-    bits.bit(1);
-    bits.f(3, 4);
-    bits.f(3, 4);
-    bits.f(15, 4);
-    bits.f(7, 4);
-    bits.zeros(3);
-    bits.bit(1);
-    bits.bit(1);
-    bits.zeros(2);
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(seq_header_id), zeros(11), uvlc(0) }
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(0), zeros(4), f(1, 2), f(1, 3) }
+    crate::validator::tests::fixtures::tbits! { bits; f(1, 1), bit(1), f(3, 4), f(3, 4) }
+    crate::validator::tests::fixtures::tbits! { bits; f(15, 4), f(7, 4), zeros(3), raw("11") }
+    crate::validator::tests::fixtures::tbits! { bits; zeros(2) }
     append_non_single_child_configs(&mut bits);
     bits.into_bytes()
 }
@@ -36,13 +26,10 @@ pub(in crate::validator::tests) fn local_ops_mlayer_obu(
 ) -> Vec<u8> {
     assert_eq!(mlayer_map.count_ones() as usize, tlayer_maps.len());
     let mut bits = Bits::default();
-    bits.bit(0);
-    bits.f(ops_id, 4);
-    bits.f(1, 3);
-    bits.zeros(16);
+    crate::validator::tests::fixtures::tbits! { bits; bit(0), f(ops_id, 4), f(1, 3) }
+    crate::validator::tests::fixtures::tbits! { bits; zeros(16) }
     let mut body = Bits::default();
-    body.zeros(2);
-    body.f(u32::from(mlayer_map), 8);
+    crate::validator::tests::fixtures::tbits! { body; zeros(2), f(u32::from(mlayer_map), 8) }
     for &tlayer_map in tlayer_maps {
         body.f(u32::from(tlayer_map), 4);
     }
@@ -64,15 +51,11 @@ pub(in crate::validator::tests) fn global_ops_explicit_obu(
 ) -> Vec<u8> {
     assert_eq!(mlayer_map.count_ones() as usize, tlayer_maps.len());
     let mut bits = Bits::default();
-    bits.bit(0);
-    bits.f(ops_id, 4);
-    bits.f(1, 3);
-    bits.zeros(14);
-    bits.f(1, 2);
+    crate::validator::tests::fixtures::tbits! { bits; bit(0), f(ops_id, 4), f(1, 3) }
+    crate::validator::tests::fixtures::tbits! { bits; zeros(14), f(1, 2) }
     let mut body = Bits::default();
-    body.zeros(2);
-    body.f(1u32 << target_xlayer, 31);
-    body.f(u32::from(mlayer_map), 8);
+    crate::validator::tests::fixtures::tbits! { body; zeros(2), f(1u32 << target_xlayer, 31) }
+    crate::validator::tests::fixtures::tbits! { body; f(u32::from(mlayer_map), 8) }
     for &tlayer_map in tlayer_maps {
         body.f(u32::from(tlayer_map), 4);
     }
@@ -101,8 +84,7 @@ pub(in crate::validator::tests) fn append_lcr_embedded_layer_info(
         if j > 0 {
             bits.f(0, u32::from(j));
         }
-        bits.bit(1);
-        bits.align();
+        crate::validator::tests::fixtures::tbits! { bits; bit(1), align() }
     }
 }
 
@@ -120,14 +102,13 @@ pub(in crate::validator::tests) fn append_lcr_embedded_layer_info_with_dims(
         if mlayer_map & (1u8 << j) == 0 {
             continue;
         }
-        bits.f(u32::from(tlayer_maps[next]), 4);
-        bits.zeros(16);
+        crate::validator::tests::fixtures::tbits! { bits; f(u32::from(tlayer_maps[next]), 4) }
+        crate::validator::tests::fixtures::tbits! { bits; zeros(16) }
         if j > 0 {
             bits.f(0, u32::from(j));
         }
-        bits.bit(0);
-        bits.uvlc(dims[next].0);
-        bits.uvlc(dims[next].1);
+        crate::validator::tests::fixtures::tbits! { bits; bit(0), uvlc(dims[next].0) }
+        crate::validator::tests::fixtures::tbits! { bits; uvlc(dims[next].1) }
         next += 1;
         bits.align();
     }
@@ -141,11 +122,8 @@ pub(in crate::validator::tests) fn local_lcr_obu_with_expected_dims(
     dims: &[(u32, u32)],
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.f(0, 3);
-    bits.f(local_id, 3);
-    bits.zeros(13);
-    bits.bit(1);
-    bits.align();
+    crate::validator::tests::fixtures::tbits! { bits; f(0, 3), f(local_id, 3), zeros(13) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(1), align() }
     append_lcr_embedded_layer_info_with_dims(&mut bits, mlayer_map, tlayer_maps, dims);
     extensible_obu_tail(&mut bits);
     annex_b_obu_with_header(&layer_obu_header(16, 0, 0, xlayer), &bits.into_bytes())
@@ -158,11 +136,8 @@ pub(in crate::validator::tests) fn local_lcr_obu_with_embedded(
     tlayer_maps: &[u8],
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.f(0, 3);
-    bits.f(local_id, 3);
-    bits.zeros(13);
-    bits.bit(1);
-    bits.align();
+    crate::validator::tests::fixtures::tbits! { bits; f(0, 3), f(local_id, 3), zeros(13) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(1), align() }
     append_lcr_embedded_layer_info(&mut bits, mlayer_map, tlayer_maps);
     extensible_obu_tail(&mut bits);
     annex_b_obu_with_header(&layer_obu_header(16, 0, 0, xlayer), &bits.into_bytes())
@@ -175,15 +150,11 @@ pub(in crate::validator::tests) fn global_lcr_obu_with_embedded(
     tlayer_maps: &[u8],
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.f(global_id, 3);
-    bits.f(1u32 << target_xlayer, 31);
-    bits.zeros(2);
-    bits.bit(1);
-    bits.zeros(19);
+    crate::validator::tests::fixtures::tbits! { bits; f(global_id, 3) }
+    crate::validator::tests::fixtures::tbits! { bits; f(1u32 << target_xlayer, 31), zeros(2) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(1), zeros(19) }
     let mut body = Bits::default();
-    body.zeros(3);
-    body.bit(1);
-    body.align();
+    crate::validator::tests::fixtures::tbits! { body; zeros(3), bit(1), align() }
     append_lcr_embedded_layer_info(&mut body, mlayer_map, tlayer_maps);
     let body_bytes = (body.bits.len() / 8) as u32;
     bits.f(body_bytes, 8);
@@ -198,10 +169,8 @@ pub(in crate::validator::tests) fn multi_frame_header_obu_with_layers(
     mlayer: u8,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.uvlc(seq_header_id);
-    bits.uvlc(0);
-    bits.zeros(4);
-    bits.bit(1);
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(seq_header_id), uvlc(0), zeros(4) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(1) }
     annex_b_obu_with_header(&layer_obu_header(3, tlayer, mlayer, 0), &bits.into_bytes())
 }
 
@@ -211,8 +180,7 @@ pub(in crate::validator::tests) fn frame_obu_mfh_ref_with_layers(
     cur_mfh_id: u32,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.bit(1);
-    bits.uvlc(cur_mfh_id);
+    crate::validator::tests::fixtures::tbits! { bits; bit(1), uvlc(cur_mfh_id) }
     annex_b_obu_with_header(&layer_obu_header(4, tlayer, mlayer, 0), &bits.into_bytes())
 }
 
@@ -222,18 +190,12 @@ pub(in crate::validator::tests) fn global_ops_layer0_inherited_obu(
     embedded_op_index: u32,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.bit(0);
-    bits.f(ops_id, 4);
-    bits.f(1, 3);
-    bits.zeros(14);
-    bits.f(2, 2);
+    crate::validator::tests::fixtures::tbits! { bits; bit(0), f(ops_id, 4), f(1, 3) }
+    crate::validator::tests::fixtures::tbits! { bits; zeros(14), f(2, 2) }
     let mut body = Bits::default();
-    body.zeros(2);
-    body.f(0b1, 31);
-    body.bit(0);
-    body.f(embedded_ops_id, 4);
-    body.f(embedded_op_index, 3);
-    body.align();
+    crate::validator::tests::fixtures::tbits! { body; zeros(2), f(0b1, 31), bit(0) }
+    crate::validator::tests::fixtures::tbits! { body; f(embedded_ops_id, 4) }
+    crate::validator::tests::fixtures::tbits! { body; f(embedded_op_index, 3), align() }
     let body_bytes = (body.bits.len() / 8) as u32;
     bits.f(body_bytes, 8);
     bits.bits.extend_from_slice(&body.bits);
@@ -555,13 +517,11 @@ fn layer_dependency_core_cases_2() {
 
 fn film_grain_obu_at_layer(update_flags: u32, chroma_idc: u32, tlayer: u8, mlayer: u8) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.f(update_flags, 8);
-    bits.uvlc(chroma_idc);
+    crate::validator::tests::fixtures::tbits! { bits; f(update_flags, 8), uvlc(chroma_idc) }
     for _ in 0..update_flags.count_ones() {
         append_minimal_film_grain_model(&mut bits);
     }
-    bits.bit(1);
-    bits.align();
+    crate::validator::tests::fixtures::tbits! { bits; bit(1), align() }
     annex_b_obu_with_header(&layer_obu_header(23, tlayer, mlayer, 0), &bits.into_bytes())
 }
 

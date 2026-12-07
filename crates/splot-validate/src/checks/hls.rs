@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Stateless high-level-syntax OBU checks: MSDO, multi-frame header, layer
-//! configuration record, and content interpretation (AV2 § 5.6 – § 5.15).
-//! Cross-OBU stateful checks live in [`crate::context`].
+//! Stateless high-level-syntax OBU checks: MSDO, multi-frame header, layer configuration record, and content interpretation (AV2 § 5.6 – § 5.15).
 
 use splot_core::annexb::ObuEnvelope;
 use splot_core::error::Error;
@@ -30,15 +28,13 @@ pub(super) fn check_msdo(
             "6.6",
             obu.offset,
             format!(
-                "OBU_MSDO requires obu_tlayer_id == 0, obu_mlayer_id == 0, and \
-                     obu_xlayer_id == GLOBAL_XLAYER_ID (found tlayer={}, mlayer={}, xlayer={})",
+                "OBU_MSDO requires obu_tlayer_id == 0, obu_mlayer_id == 0, and obu_xlayer_id == GLOBAL_XLAYER_ID (found tlayer={}, mlayer={}, xlayer={})",
                 header.temporal_layer_id.get(),
                 header.embedded_layer_id.get(),
                 header.extended_layer_id.get()
             ),
         );
     }
-
     match result {
         Ok((msdo, tail)) => {
             if msdo.num_streams_minus_2 > 2 {
@@ -59,10 +55,7 @@ pub(super) fn check_msdo(
                         "6.6",
                         obu.offset,
                         format!(
-                            "multistream_profile_idc {} is below \
-                                 sub_stream_max_profile[{i}] {} (§ 6.6: \
-                                 multistream_profile_idc must be >= every \
-                                 sub_stream_max_profile[i])",
+                            "multistream_profile_idc {} is below sub_stream_max_profile[{i}] {} (§ 6.6: multistream_profile_idc must be >= every sub_stream_max_profile[i])",
                             msdo.multistream_profile_idc.get(),
                             sub.sub_stream_max_profile
                         ),
@@ -86,11 +79,7 @@ pub(super) fn check_msdo(
                     "A.2",
                     obu.offset,
                     format!(
-                        "multistream_profile_idc {} is reserved (5..=30); it conforms \
-                             to no AV2 profile defined in this version of the specification \
-                             (§ 6.6 binds its value space to seq_profile_idc / Annex A.2 \
-                             Table A.1; the spec's \"Table A.4\" cross-reference is an \
-                             erratum)",
+                        "multistream_profile_idc {} is reserved (5..=30); it conforms to no AV2 profile defined in this version of the specification (§ 6.6 binds its value space to seq_profile_idc / Annex A.2 Table A.1; the spec's \"Table A.4\" cross-reference is an erratum)",
                         msdo.multistream_profile_idc.get()
                     ),
                 );
@@ -145,8 +134,7 @@ pub(super) fn check_layer_config_record(
                     "lcr/reserved-bits-nonzero",
                     "6.8",
                     obu.offset,
-                    "a layer configuration record reserved-zero field is non-zero; \
-                         the value is ignored by a decoder",
+                    "a layer configuration record reserved-zero field is non-zero; the value is ignored by a decoder",
                 );
             }
             check_layer_config_record_semantics(record, obu, report);
@@ -239,8 +227,7 @@ pub(super) fn check_content_interpretation(
                     "6.14",
                     obu.offset,
                     format!(
-                        "ci_reserved_2bit must be 0 (found {}); the value is ignored by a \
-                             decoder",
+                        "ci_reserved_2bit must be 0 (found {}); the value is ignored by a decoder",
                         content_interpretation.reserved_2bit
                     ),
                 );

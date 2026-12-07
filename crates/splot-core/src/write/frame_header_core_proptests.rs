@@ -7,9 +7,7 @@ mod proptests {
     use crate::headers::frame::FrameHeaderParseStatus;
     use crate::headers::sequence::LevelIdx;
     use proptest::prelude::*;
-
     proptest! {
-        /// Every parser-reachable intra frame header round-trips byte-exactly and semantically.
         #[test]
         fn intra_header_round_trips(
             type_idx in 0u8..3,
@@ -27,7 +25,6 @@ mod proptests {
             let seq = proptest_seq(grain, short_refresh, monotonic);
             let mut data = payload;
             data.extend_from_slice(&[0u8; 16]);
-
             let Ok(core) =
                 parse_core_body_for_test(&data, obu_type, first_pic, &seq, None)
             else {
@@ -36,11 +33,9 @@ mod proptests {
             if core.status != FrameHeaderParseStatus::IntraHeaderComplete {
                 return Ok(());
             }
-
             let mut writer = BitWriter::new();
             write_frame_header_core(&mut writer, &core, &seq, None, first_pic).unwrap();
             let written = writer.into_bytes();
-
             let reparsed =
                 parse_core_body_for_test(&written, obu_type, first_pic, &seq, None).unwrap();
             let mut a = reparsed.clone();
@@ -48,14 +43,10 @@ mod proptests {
             a.consumed_bits = 0;
             b.consumed_bits = 0;
             prop_assert_eq!(a, b);
-
             let mut writer2 = BitWriter::new();
             write_frame_header_core(&mut writer2, &reparsed, &seq, None, first_pic).unwrap();
             prop_assert_eq!(writer2.into_bytes(), written);
         }
-
-        /// The writer never panics for any core / sequence pair: a non-canonical or
-        /// non-intra model returns `Err`, a canonical one returns `Ok`, never a panic.
         #[test]
         fn writer_never_panics(
             payload in proptest::collection::vec(any::<u8>(), 0..24),
@@ -79,10 +70,6 @@ mod proptests {
             }
         }
     }
-
-    /// A `base_seq()`-shaped view (OrderHintBits 4, NumRefFrames 8, screen content off,
-    /// 12-bit dims, 4096x2304 max) with grain / short-refresh / monotonic toggles for the
-    /// property generator.
     fn proptest_seq(grain: bool, short_refresh: bool, monotonic: bool) -> SequenceHeader {
         let mut seq = SequenceHeader::minimal_intra(4096, 2304).unwrap();
         let inter = seq.inter.as_mut().unwrap();

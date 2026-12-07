@@ -36,10 +36,7 @@ fn padding_payload_round_trips() {
 fn quantization_matrix_payload_round_trips() {
     let header = read_obu_header_from_slice(&[0x58], ByteOffset::new(0)).unwrap();
     let mut bits = Bits::default();
-    bits.f(1, 15);
-    bits.bit(0);
-    bits.bit(1);
-    bits.bit(1);
+    crate::test_bits::tbits! { bits; f(1, 15), raw("011") }
     while bits.bits.len() % 8 != 0 {
         bits.bit(0);
     }
@@ -165,15 +162,12 @@ fn sequence_content_brt_msdo_mfh_and_metadata_payloads_round_trip() {
             &[],
         ),
     ];
-
     for (header, payload, pt) in cases {
         let mut w = BitWriter::new();
         write_obu_payload(&mut w, &payload, header.obu_type.is_extensible_obu(), pt).unwrap();
         let bytes = w.into_bytes();
         assert_eq!(reparse_payload(header, &bytes), payload);
     }
-
-    // MetadataGroup via fixture round-trip
     let mg_header = header_for(ObuType::MetadataGroup);
     let mg_payload = reparse_payload(mg_header, &[0x00u8, 0x01, 0x04, 0x01, 0x04, 0x01, 0x80]);
     let mut w = BitWriter::new();

@@ -51,8 +51,7 @@ struct ActiveCommitState {
     active: Vec<u64>,
 }
 
-/// Tracks uncommitted split frames so parse backpressure always exempts the
-/// oldest uncommitted frame even when later frames commit or fail out of order.
+/// Tracks uncommitted split frames so parse backpressure always exempts the oldest uncommitted frame even when later frames commit or fail out of order.
 #[derive(Default)]
 struct ActiveCommitTracker {
     oldest: AtomicU64,
@@ -118,7 +117,6 @@ impl<T> BufferPool<T> {
         state.total_bytes = state.total_bytes.saturating_sub(bytes);
         Some(item)
     }
-
     pub(crate) fn give(&self, item: T, capacity_bytes: usize) {
         if capacity_bytes == 0 || capacity_bytes > MAX_POOLED_BYTES {
             return;
@@ -142,8 +140,7 @@ pub(crate) type WalkTemporal = (TemporalMvContext, Vec<TemporalMotionBlock>);
 /// The storage one decode's finished work leaves for the work behind it.
 #[derive(Default)]
 pub(crate) struct DecodeBuffers {
-    /// The kernels this decode selected at its start; its workspaces carry
-    /// them to the kernels that have a wider form.
+    /// The kernels this decode selected at its start; its workspaces carry them to the kernels that have a wider form.
     kernels: splot_recon::KernelSelection,
     planes: Arc<splot_recon::PlanePool>,
     tile_records: Mutex<FrameFilterRecordCapacities>,
@@ -153,11 +150,9 @@ pub(crate) struct DecodeBuffers {
     live_units: AtomicUsize,
     active_commits: ActiveCommitTracker,
     pub(crate) parse_states: Mutex<Vec<TileParseState>>,
-    /// Spent filter stripe windows of every frame: a frame's frontier fills
-    /// only the few stripes its filters have not run yet.
+    /// Spent filter stripe windows of every frame: a frame's frontier fills only the few stripes its filters have not run yet.
     pub(crate) filter_windows: Mutex<Vec<splot_recon::RetiredFramePlanes>>,
-    /// One walk's temporal state for the whole decode: the inter and TIP output
-    /// walks take turns, so a copy per walk or lane is memory nobody reads.
+    /// One walk's temporal state for the whole decode: the inter and TIP output walks take turns, so a copy per walk or lane is memory nobody reads.
     walk_temporal: Mutex<Option<WalkTemporal>>,
     trajectory_scratch: BufferPool<OwnedTrajectoryScratch>,
     trajectory_fields: BufferPool<OwnedTrajectoryFields>,
@@ -187,19 +182,16 @@ impl DecodeBuffers {
             ..Self::default()
         })
     }
-
     pub(crate) fn kernels(&self) -> splot_recon::KernelSelection {
         self.kernels
     }
 
-    /// The kernels of the decode behind `buffers`; work outside a decode,
-    /// which has none, selected none.
+    /// The kernels of the decode behind `buffers`; work outside a decode, which has none, selected none.
     pub(crate) fn kernels_of(buffers: Option<&Arc<Self>>) -> splot_recon::KernelSelection {
         buffers.map(|buffers| buffers.kernels).unwrap_or_default()
     }
 
-    /// The frame-sized plane storage, which reconstruction workspaces name so
-    /// their buffers come home whichever holder releases them last.
+    /// The frame-sized plane storage, which reconstruction workspaces name so their buffers come home whichever holder releases them last.
     pub(crate) fn planes(&self) -> &Arc<splot_recon::PlanePool> {
         &self.planes
     }
@@ -227,8 +219,7 @@ impl DecodeBuffers {
         self.pop_unit_buffers()
     }
 
-    /// Checks out row buffers for one parsed superblock unit and returns a
-    /// lease that tracks it as live until committed or dropped.
+    /// Checks out row buffers for one parsed superblock unit and returns a lease that tracks it as live until committed or dropped.
     pub(crate) fn checkout_unit_buffers(self: &Arc<Self>) -> (ReconRowBuffers, LiveUnitLease) {
         let buffers = self.pop_unit_buffers().unwrap_or_default();
         self.live_units.fetch_add(1, Ordering::AcqRel);
@@ -245,8 +236,7 @@ impl DecodeBuffers {
         self.active_commits.register()
     }
 
-    /// Marks split frame `seq` as committed or failed; returns whether the oldest
-    /// uncommitted frame advanced.
+    /// Marks split frame `seq` as committed or failed; returns whether the oldest uncommitted frame advanced.
     pub(crate) fn complete_commit(&self, seq: u64) -> bool {
         self.active_commits.complete(seq)
     }
@@ -257,8 +247,7 @@ impl DecodeBuffers {
         self.active_commits.is_oldest(seq)
     }
 
-    /// Takes back a committed unit's row buffers, dropping empty, oversized, or
-    /// overflow buffers so a burst cannot pin unbounded memory.
+    /// Takes back a committed unit's row buffers, dropping empty, oversized, or overflow buffers so a burst cannot pin unbounded memory.
     pub(crate) fn give_unit_buffers(&self, buffers: ReconRowBuffers) {
         let bytes = buffers.allocated_bytes();
         if bytes == 0 || bytes > MAX_UNIT_BYTES {
@@ -273,8 +262,7 @@ impl DecodeBuffers {
         }
     }
 
-    /// Lends the decode's walk temporal state to one walk, or a new one when
-    /// another walk holds it or there are no decode buffers.
+    /// Lends the decode's walk temporal state to one walk, or a new one when another walk holds it or there are no decode buffers.
     pub(crate) fn lend_temporal(buffers: Option<&Self>) -> TemporalLease<'_> {
         let (temporal, records) = buffers
             .and_then(|buffers| buffers.walk_temporal.lock().take())
@@ -285,38 +273,30 @@ impl DecodeBuffers {
             records,
         }
     }
-
     pub(crate) fn take_trajectory_scratch(&self) -> OwnedTrajectoryScratch {
         self.trajectory_scratch.take().unwrap_or_default()
     }
-
     pub(crate) fn give_trajectory_scratch(&self, scratch: OwnedTrajectoryScratch) {
         let bytes = scratch.capacity_bytes();
         self.trajectory_scratch.give(scratch, bytes);
     }
-
     pub(crate) fn take_trajectory_fields(&self) -> Option<OwnedTrajectoryFields> {
         self.trajectory_fields.take()
     }
-
     pub(crate) fn give_trajectory_fields(&self, mut fields: OwnedTrajectoryFields) {
         fields.clear();
         let bytes = fields.capacity_bytes();
         self.trajectory_fields.give(fields, bytes);
     }
-
     pub(crate) fn temporal_cells(&self) -> &Arc<TemporalCellPool> {
         &self.temporal_cells
     }
-
     pub(crate) fn segment_id_cells(&self) -> &Arc<SegmentIdCellPool> {
         &self.segment_id_cells
     }
-
     pub(crate) fn take_deblock_grids(&self) -> crate::filters::deblock::DeblockGridStorage {
         self.deblock_grids.take().unwrap_or_default()
     }
-
     pub(crate) fn give_deblock_grids(&self, grids: crate::filters::deblock::DeblockGridStorage) {
         let bytes = grids.capacity_bytes();
         self.deblock_grids.give(grids, bytes);
@@ -342,16 +322,13 @@ impl Drop for TemporalLease<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn buffer_pool_rejects_zero_and_oversized_and_caps_item_count() {
         let pool = BufferPool::<u32>::default();
         pool.give(1, 0);
         assert!(pool.take().is_none());
-
         pool.give(2, MAX_POOLED_BYTES + 1);
         assert!(pool.take().is_none());
-
         for value in 0..(MAX_POOLED_ITEMS + 4) {
             pool.give(value as u32, 64);
         }
@@ -361,7 +338,6 @@ mod tests {
         }
         assert_eq!(popped.len(), MAX_POOLED_ITEMS);
         assert_eq!(popped.first().copied(), Some((MAX_POOLED_ITEMS - 1) as u32));
-
         let per_item = MAX_POOLED_BYTES;
         let expected_fit = MAX_POOL_TOTAL_BYTES / per_item;
         for value in 0..(expected_fit + 2) {
@@ -375,19 +351,16 @@ mod tests {
         pool.give(99, per_item);
         assert_eq!(pool.take(), Some(99));
     }
-
     #[test]
     fn unit_buffer_pool_rejects_empty_oversized_and_overflow_units() {
         let buffers = DecodeBuffers::new();
         buffers.give_unit_buffers(ReconRowBuffers::default());
         assert!(buffers.take_unit_buffers().is_none());
-
         let mut oversized = ReconRowBuffers::default();
         oversized.reserve_for_test((MAX_UNIT_BYTES / size_of::<i32>()) + 1);
         assert!(oversized.allocated_bytes() > MAX_UNIT_BYTES);
         buffers.give_unit_buffers(oversized);
         assert!(buffers.take_unit_buffers().is_none());
-
         for _ in 0..(MAX_POOLED_UNITS + 8) {
             let mut unit = ReconRowBuffers::default();
             unit.reserve_for_test(64);
@@ -399,53 +372,42 @@ mod tests {
         }
         assert_eq!(count, MAX_POOLED_UNITS);
     }
-
     #[test]
     fn live_units_track_checkout_return_and_drop_without_leaking() {
         let buffers = DecodeBuffers::new();
         assert_eq!(buffers.live_units(), 0);
-
         buffers.give_unit_buffers(ReconRowBuffers::default());
         assert_eq!(buffers.live_units(), 0);
-
         let (mut returned, returned_lease) = buffers.checkout_unit_buffers();
         returned.reserve_for_test(64);
         let (_dropped, dropped_lease) = buffers.checkout_unit_buffers();
         let (mut oversized, oversized_lease) = buffers.checkout_unit_buffers();
         oversized.reserve_for_test((MAX_UNIT_BYTES / size_of::<i32>()) + 1);
         assert_eq!(buffers.live_units(), 3);
-
         buffers.give_unit_buffers(returned);
         drop(returned_lease);
         assert_eq!(buffers.live_units(), 2);
-
         buffers.give_unit_buffers(oversized);
         drop(oversized_lease);
         assert_eq!(buffers.live_units(), 1);
-
         drop(dropped_lease);
         assert_eq!(buffers.live_units(), 0);
     }
-
     #[test]
     fn active_commit_tracker_exempts_oldest_across_out_of_order_completions() {
         let buffers = DecodeBuffers::new();
         let first = buffers.register_commit();
         let second = buffers.register_commit();
         let third = buffers.register_commit();
-
         assert!(buffers.is_oldest_commit(first));
         assert!(!buffers.is_oldest_commit(second));
         assert!(!buffers.is_oldest_commit(third));
-
         assert!(!buffers.complete_commit(second));
         assert!(buffers.is_oldest_commit(first));
         assert!(!buffers.is_oldest_commit(third));
-
         assert!(buffers.complete_commit(first));
         assert!(!buffers.is_oldest_commit(first));
         assert!(buffers.is_oldest_commit(third));
-
         assert!(buffers.complete_commit(third));
         assert!(!buffers.is_oldest_commit(third));
     }

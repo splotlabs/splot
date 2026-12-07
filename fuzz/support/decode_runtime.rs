@@ -15,13 +15,11 @@ pub(crate) fn mutated_minimal_fixture(mutations: &[u8]) -> Vec<u8> {
         None => (0, &[][..]),
     };
     let mutation_count = count.min(MAX_FIXTURE_MUTATIONS);
-
     for chunk in mutation_bytes.chunks_exact(3).take(mutation_count) {
         let offset_seed = u16::from_le_bytes([chunk[0], chunk[1]]);
         let offset = usize::from(offset_seed) % bytes.len();
         bytes[offset] = chunk[2];
     }
-
     bytes
 }
 
@@ -29,7 +27,6 @@ pub(crate) fn limits(flags: u8, input_len: usize) -> DecodeLimits {
     let raw_input_limit = input_len.max(MINIMAL_FIXTURE.len()).max(1) as u64;
     let scale = 1 + u64::from(flags & 0b0000_1111);
     let max = DecodeLimitThreshold::Max;
-
     DecodeLimits::DEFAULT
         .with_max_input_bytes(max(raw_input_limit))
         .with_max_obus(max(4 + scale * 4))

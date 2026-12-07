@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 OBU-header and Annex B framing writers — the inverse of the § 5.2.2 header
-//! parser ([`crate::obu::read_obu_header_from_slice`];
-//! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-2-2`) and the Annex B OBU
-//! envelope ([`crate::annexb`];
-//! `docs/spec/av2/1.0.0/annex-b-length-delimited-bitstream-format.md#s-annex-b-2`)
-//! (`AV2-5.2.2-OBU-HEADER`, with trailing bits in
-//! [`crate::write::BitWriter::write_trailing_bits`] for `AV2-5.2.3-TRAILING-BITS`).
+//! AV2 OBU-header and Annex B framing writers — the inverse of the § 5.2.2 header parser ([`crate::obu::read_obu_header_from_slice`]; `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-2-2`) and the Annex B OBU envelope ([`crate::annexb`]; `docs/spec/av2/1.0.0/annex-b-length-delimited-bitstream-format.md#s-annex-b-2`) (`AV2-5.2.2-OBU-HEADER`, with trailing bits in [`crate::write::BitWriter::write_trailing_bits`] for `AV2-5.2.3-TRAILING-BITS`).
 
 use crate::obu::ObuHeader;
 use crate::types::{EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType};
@@ -23,11 +17,9 @@ pub fn write_obu_header(writer: &mut BitWriter, header: &ObuHeader) -> WriteResu
         return Err(WriteError::WriterNotByteAligned);
     }
     check_header_encodable(*header)?;
-
     writer.write_flag(header.has_header_extension)?;
     writer.write_bits_u8(header.obu_type.raw(), 5)?;
     writer.write_bits_u8(header.temporal_layer_id.get(), 2)?;
-
     if header.has_header_extension {
         write_obu_header_extension(writer, header.embedded_layer_id, header.extended_layer_id)
     } else {
@@ -128,14 +120,11 @@ mod tests {
     use crate::obu::read_obu_header_from_slice;
     use crate::span::ByteOffset;
     use crate::types::{ObuType, TemporalLayerId};
-
     fn write_header(header: ObuHeader) -> Vec<u8> {
         let mut writer = BitWriter::new();
         write_obu_header(&mut writer, &header).unwrap();
         writer.into_bytes()
     }
-
-    /// A + B: the four canonical parser vectors round-trip semantically and byte-exactly.
     #[test]
     fn canonical_headers_round_trip_semantic_and_byte_exact() {
         for bytes in [&[0x04u8][..], &[0x99, 0x65][..], &[0x08][..], &[0x50][..]] {
@@ -146,8 +135,6 @@ mod tests {
             assert_eq!(reparsed, header);
         }
     }
-
-    /// C: exhaustive header-byte sweep, every header the parser can produce.
     #[test]
     fn header_byte_sweep_round_trips() {
         for type_raw in 0u8..32 {
@@ -171,14 +158,11 @@ mod tests {
             }
         }
     }
-
-    /// E: Annex B framing round-trips byte-exactly and reparses for the canonical subset.
     #[test]
     fn annexb_framing_round_trips() {
         let td = read_obu_header_from_slice(&[0x08], ByteOffset::new(0)).unwrap();
         let seq = read_obu_header_from_slice(&[0x04], ByteOffset::new(0)).unwrap();
         let ext = read_obu_header_from_slice(&[0x99, 0x65], ByteOffset::new(0)).unwrap();
-
         for (header, payload, expected) in [
             (&td, &[][..], vec![0x01, 0x08]),
             (&seq, &[0xAB][..], vec![0x02, 0x04, 0xAB]),
@@ -195,8 +179,6 @@ mod tests {
             assert_eq!(parsed.obus[0].payload, payload);
         }
     }
-
-    /// F: error paths — inconsistent header, non-inferable ids, oversize OBU.
     #[test]
     fn rejects_invalid_headers_and_oversize() {
         let mut writer = BitWriter::new();
@@ -215,7 +197,6 @@ mod tests {
                 size_bytes: 1
             })
         ));
-
         let bad_ids = ObuHeader {
             has_header_extension: false,
             obu_type: ObuType::SequenceHeader,
@@ -231,20 +212,17 @@ mod tests {
                 extended: 5
             })
         ));
-
         assert_eq!(obu_total_len(1, 0).unwrap(), 1);
         assert!(matches!(
             obu_total_len(1, u32::MAX as usize),
             Err(WriteError::ObuTooLarge { .. })
         ));
-
         let mut clean = BitWriter::new();
         assert!(write_obu_header(&mut clean, &bad_ids).is_err());
         assert_eq!(clean.bit_len(), 0);
         let mut clean_framed = BitWriter::new();
         assert!(write_annexb_obu(&mut clean_framed, &bad, &[0xAB]).is_err());
         assert_eq!(clean_framed.bit_len(), 0);
-
         let wide_tlayer = ObuHeader {
             has_header_extension: false,
             obu_type: ObuType::SequenceHeader,
@@ -259,7 +237,6 @@ mod tests {
             Err(WriteError::ValueTooWide { .. })
         ));
         assert_eq!(w_tl.bit_len(), 0);
-
         let wide_xlayer = ObuHeader {
             has_header_extension: true,
             obu_type: ObuType::SequenceHeader,
@@ -274,7 +251,6 @@ mod tests {
             Err(WriteError::ValueTooWide { .. })
         ));
         assert_eq!(w_xl.bit_len(), 0);
-
         let aliased = ObuHeader {
             has_header_extension: false,
             obu_type: ObuType::Reserved(1), // raw 1 reparses as SequenceHeader
@@ -289,7 +265,6 @@ mod tests {
             Err(WriteError::NonCanonicalObuType { raw: 1 })
         ));
         assert_eq!(w_alias.bit_len(), 0);
-
         let td = read_obu_header_from_slice(&[0x08], ByteOffset::new(0)).unwrap();
         let mut unaligned = BitWriter::new();
         unaligned.write_bit(1).unwrap();
@@ -298,7 +273,6 @@ mod tests {
             Err(WriteError::WriterNotByteAligned)
         ));
         assert_eq!(unaligned.bit_len(), 1); // unchanged — the framer wrote nothing
-
         let mut unaligned_h = BitWriter::new();
         unaligned_h.write_bit(1).unwrap();
         assert!(matches!(
@@ -307,9 +281,6 @@ mod tests {
         ));
         assert_eq!(unaligned_h.bit_len(), 1);
     }
-
-    /// G: non-canonical caveat — a non-minimal LEB128 size re-emits canonically
-    /// (different bytes) but is semantically equal on reparse.
     #[test]
     fn non_canonical_size_reemits_canonically() {
         let input = [0x81u8, 0x00, 0x08];
@@ -318,11 +289,9 @@ mod tests {
         assert_eq!(parsed.obus.len(), 1);
         let header = parsed.obus[0].header;
         let payload = parsed.obus[0].payload.to_vec();
-
         let mut writer = BitWriter::new();
         write_annexb_obu(&mut writer, &header, &payload).unwrap();
         let reemitted = writer.into_bytes();
-
         assert_ne!(reemitted, input);
         assert_eq!(reemitted, vec![0x01, 0x08]);
         let reparsed = parse_annex_b_obus_partial(&reemitted);
@@ -339,9 +308,6 @@ mod proptests {
     use crate::span::ByteOffset;
     use crate::types::{ObuType, TemporalLayerId};
     use proptest::prelude::*;
-
-    /// Builds an `ObuHeader` exactly as the § 5.2.2 parser would, so it is always
-    /// representable by [`write_obu_header`].
     fn parser_faithful_header(
         ext: bool,
         type_raw: u8,
@@ -369,9 +335,7 @@ mod proptests {
             header_size_bytes: size,
         }
     }
-
     proptest! {
-        /// Every parser-producible header round-trips through write -> reparse.
         #[test]
         fn roundtrip_obu_header(
             ext in any::<bool>(),
@@ -387,8 +351,6 @@ mod proptests {
             let parsed = read_obu_header_from_slice(&bytes, ByteOffset::new(0)).unwrap();
             prop_assert_eq!(parsed, header);
         }
-
-        /// Every framed OBU round-trips through write -> Annex B parse (header + payload).
         #[test]
         fn roundtrip_annexb_obu(
             ext in any::<bool>(),
@@ -408,8 +370,6 @@ mod proptests {
             prop_assert_eq!(parsed.obus[0].header, header);
             prop_assert_eq!(parsed.obus[0].payload, &payload[..]);
         }
-
-        /// The OBU writers never panic on arbitrary header fields — they return `Result`.
         #[test]
         fn obu_writers_never_panic(
             ext in any::<bool>(),

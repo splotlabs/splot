@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 bitstream **writer** primitives — the inverse of the [`crate::bitio`]
-//! reader (`ENC-BITSTREAM-WRITER`).
-//!
-//! [`BitWriter`] emits AV2 descriptors; the domain modules compose them into
-//! headers and payloads. [`write_complete_obu`] adds framing, and [`roundtrip_obu`]
-//! verifies semantic parser/writer round trips.
-//!
-//! Film-grain widths and quantizer-matrix compression are canonicalized; their
-//! emitted bytes need not match the original representation.
+//! AV2 bitstream **writer** primitives — the inverse of the [`crate::bitio`] reader (`ENC-BITSTREAM-WRITER`).
 
 pub mod atlas_segment;
 pub mod bit_writer;
@@ -93,8 +85,6 @@ pub use tile_group::{
     write_tile_group_structure, write_tile_group_structure_with_bru,
 };
 
-/// Writes the shared 16-bit aggregate profile/level/tier/interop layout used by
-/// `lcr_aggregate_info()` (§ 5.8.3) and `ops_aggregate_info()` (§ 5.11.1).
 pub(super) fn write_aggregate_info_fields(
     writer: &mut BitWriter,
     config_idc: u8,

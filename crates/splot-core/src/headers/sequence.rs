@@ -7,7 +7,7 @@ use crate::bitio::BitReader;
 use crate::error::{Error, Result, SequenceHeaderErrorKind};
 use crate::headers::frame::ceil_log2;
 use crate::span::{BitOffset, ByteOffset};
-use crate::syntax::{NoopObserver, SyntaxObserver, SyntaxReader};
+use crate::syntax::{SyntaxObserver, SyntaxReader};
 use crate::tile::TileParamsInput;
 use crate::types::{EmbeddedLayerId, TemporalLayerId};
 
@@ -80,8 +80,7 @@ impl LevelIdx {
     }
 }
 
-/// `seq_tier` (AV2 v1.0.0 § 5.4.1 / § 6.4.1). `Default` is the main tier,
-/// the value of an absent `seq_tier`.
+/// `seq_tier` (AV2 v1.0.0 § 5.4.1 / § 6.4.1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tier {
     /// Main tier (`seq_tier == 0`).
@@ -142,8 +141,7 @@ impl ChromaFormatIdc {
         matches!(self, Self::Monochrome)
     }
 
-    /// Returns `(SubsamplingX, SubsamplingY)` (§ 6.4.1): monochrome streams derive the
-    /// 4:2:0 values.
+    /// Returns `(SubsamplingX, SubsamplingY)` (§ 6.4.1): monochrome streams derive the 4:2:0 values.
     #[inline]
     #[must_use]
     pub const fn subsampling(self) -> (bool, bool) {
@@ -278,8 +276,7 @@ impl FrameHeight {
     }
 }
 
-/// Cropping window offsets of a sequence header (AV2 v1.0.0 § 5.4.1 / § 6.4.1)
-/// or of an `lcr_rep_info()` (`lcr_cropping_win_*_offset`, § 5.8.7).
+/// Cropping window offsets of a sequence header (AV2 v1.0.0 § 5.4.1 / § 6.4.1) or of an `lcr_rep_info()` (`lcr_cropping_win_*_offset`, § 5.8.7).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CroppingWindow {
     /// `seq_cropping_win_left_offset`.
@@ -391,16 +388,13 @@ pub struct SequenceHeaderGeneral {
     pub seq_decoder_model_info_present_flag: bool,
     /// Parsed `seq_decoder_model_info()` (§ 5.4.13), present when signalled.
     pub decoder_model_info: Option<SequenceDecoderModelInfo>,
-    /// `mlayer_dependency_present_flag` (`f(1)`), read only when
-    /// `max_mlayer_id > 0` and inferred `0` otherwise (AV2 § 5.4.1).
+    /// `mlayer_dependency_present_flag` (`f(1)`), read only when `max_mlayer_id > 0` and inferred `0` otherwise (AV2 § 5.4.1).
     pub mlayer_dependency_present_flag: bool,
-    /// `tlayer_dependency_present_flag` (`f(1)`), read only when
-    /// `max_tlayer_id > 0` and inferred `0` otherwise (AV2 § 5.4.1).
+    /// `tlayer_dependency_present_flag` (`f(1)`), read only when `max_tlayer_id > 0` and inferred `0` otherwise (AV2 § 5.4.1).
     pub tlayer_dependency_present_flag: bool,
     /// `multi_tlayer_dependency_map_present_flag` (`f(1)`), read only when `tlayer_dependency_present_flag` is set and `max_mlayer_id > 0`; inferred `0` otherwise (AV2 § 5.4.1).
     pub multi_tlayer_dependency_map_present_flag: bool,
-    /// Derived `MLayerDependencyMap` (AV2 § 5.4.1 default fill plus signaled
-    /// overrides).
+    /// Derived `MLayerDependencyMap` (AV2 § 5.4.1 default fill plus signaled overrides).
     pub mlayer_dependency_map: MLayerDependencyMap,
     /// Derived `TLayerDependencyMap` (AV2 § 5.4.1 default fill plus signaled overrides, with embedded-layer-0 row replication when `multi_tlayer_dependency_map_present_flag == 0`).
     pub tlayer_dependency_map: TLayerDependencyMap,
@@ -411,44 +405,16 @@ pub struct SequenceHeaderGeneral {
 /// # Errors
 /// Returns typed [`Error`] values for EOF, malformed descriptors, or local § 6.4.1 conformance violations.
 pub fn parse_sequence_header_general(reader: &mut BitReader<'_>) -> Result<SequenceHeaderGeneral> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_sequence_header_general_with_reader(&mut sr)
-}
-
-/// Parses the general `sequence_header_obu()` fields (AV2 v1.0.0 § 5.4.1) while
-/// reporting syntax fields and bit spans to `observer`.
-///
-/// # Errors
-/// Returns typed [`Error`] values for EOF, malformed descriptors, or local § 6.4.1 conformance violations.
-pub fn parse_sequence_header_general_observed(
-    reader: &mut BitReader<'_>,
-    observer: &mut dyn SyntaxObserver,
-) -> Result<SequenceHeaderGeneral> {
-    let mut observer = observer;
-    let mut sr = SyntaxReader::new(reader, &mut observer);
-    parse_sequence_header_general_with_reader(&mut sr)
+    SyntaxReader::with_noop(reader, |sr| parse_sequence_header_general_with_reader(sr))
 }
 
 pub(crate) fn parse_sequence_header_general_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<SequenceHeaderGeneral> {
-    let seq_header_id_start = sr.rel_bit();
-    let seq_header_id_offset = sr.byte_offset();
-    let seq_header_id_bit_offset = sr.bit_offset();
-    let seq_header_id_raw = sr.read_uvlc("seq_header_id")?;
-    let Some(seq_header_id) = SequenceHeaderId::try_new(seq_header_id_raw) else {
-        return sr.fail(
-            seq_header_id_start,
-            Some("seq_header_id"),
-            invalid_sequence_header(
-                seq_header_id_offset,
-                seq_header_id_bit_offset,
-                SequenceHeaderErrorKind::SeqHeaderIdOutOfRange,
-            ),
-        );
-    };
-
+    let seq_header_id =
+        sr.read_checked_uvlc("seq_header_id", SequenceHeaderId::try_new, |o, b| {
+            invalid_sequence_header(o, b, SequenceHeaderErrorKind::SeqHeaderIdOutOfRange)
+        })?;
     let seq_profile_idc = ProfileIdc::from_bits(sr.read_bits_u8("seq_profile_idc", 5)?);
     let single_picture_header_flag = sr.read_flag("single_picture_header_flag")?;
     let seq_level_idx = LevelIdx::from_bits(sr.read_bits_u8("seq_level_idx", 5)?);
@@ -462,39 +428,13 @@ pub(crate) fn parse_sequence_header_general_with_reader<O: SyntaxObserver>(
         );
         Tier::Main
     };
-
-    let chroma_start = sr.rel_bit();
-    let chroma_offset = sr.byte_offset();
-    let chroma_bit_offset = sr.bit_offset();
-    let chroma_raw = sr.read_uvlc("chroma_format_idc")?;
-    let Some(chroma_format_idc) = ChromaFormatIdc::try_new(chroma_raw) else {
-        return sr.fail(
-            chroma_start,
-            Some("chroma_format_idc"),
-            invalid_sequence_header(
-                chroma_offset,
-                chroma_bit_offset,
-                SequenceHeaderErrorKind::ChromaFormatOutOfRange,
-            ),
-        );
-    };
-
-    let bit_depth_start = sr.rel_bit();
-    let bit_depth_offset = sr.byte_offset();
-    let bit_depth_bit_offset = sr.bit_offset();
-    let bit_depth_raw = sr.read_uvlc("bit_depth_idc")?;
-    let Some(bit_depth_idc) = BitDepthIdc::try_new(bit_depth_raw) else {
-        return sr.fail(
-            bit_depth_start,
-            Some("bit_depth_idc"),
-            invalid_sequence_header(
-                bit_depth_offset,
-                bit_depth_bit_offset,
-                SequenceHeaderErrorKind::BitDepthOutOfRange,
-            ),
-        );
-    };
-
+    let chroma_format_idc =
+        sr.read_checked_uvlc("chroma_format_idc", ChromaFormatIdc::try_new, |o, b| {
+            invalid_sequence_header(o, b, SequenceHeaderErrorKind::ChromaFormatOutOfRange)
+        })?;
+    let bit_depth_idc = sr.read_checked_uvlc("bit_depth_idc", BitDepthIdc::try_new, |o, b| {
+        invalid_sequence_header(o, b, SequenceHeaderErrorKind::BitDepthOutOfRange)
+    })?;
     let (
         seq_lcr_id,
         still_picture,
@@ -505,12 +445,13 @@ pub(crate) fn parse_sequence_header_general_with_reader<O: SyntaxObserver>(
     ) = if single_picture_header_flag {
         sr.inferred_u64("seq_lcr_id", "single_picture_header_flag", 0);
         sr.inferred_bool("still_picture", "single_picture_header_flag", true);
-        sr.inferred_u64("max_tlayer_id", "single_picture_header_flag", 0);
-        sr.inferred_u64("max_mlayer_id", "single_picture_header_flag", 0);
-        sr.inferred_u64(
-            "seq_max_mlayer_cnt_minus_1",
+        sr.inferred_u64s(
             "single_picture_header_flag",
-            0,
+            &[
+                ("max_tlayer_id", 0),
+                ("max_mlayer_id", 0),
+                ("seq_max_mlayer_cnt_minus_1", 0),
+            ],
         );
         sr.inferred_bool(
             "monotonic_output_order_flag",
@@ -564,7 +505,6 @@ pub(crate) fn parse_sequence_header_general_with_reader<O: SyntaxObserver>(
             monotonic_output_order_flag,
         )
     };
-
     let frame_width_bits =
         FrameDimensionBits::from_minus_1(sr.read_bits_u8("frame_width_bits_minus_1", 4)?);
     let frame_height_bits =
@@ -577,10 +517,8 @@ pub(crate) fn parse_sequence_header_general_with_reader<O: SyntaxObserver>(
     )?;
     let max_frame_width = FrameWidth::from_minus_1(max_frame_width_minus_1);
     let max_frame_height = FrameHeight::from_minus_1(max_frame_height_minus_1);
-
     let (seq_cropping_window_present_flag, cropping_window) =
         parse_cropping_window(sr, max_frame_width, max_frame_height)?;
-
     let (
         seq_initial_display_delay_minus_1,
         decoder_model_info_present_flag,
@@ -588,29 +526,23 @@ pub(crate) fn parse_sequence_header_general_with_reader<O: SyntaxObserver>(
         seq_decoder_model_info_present_flag,
         decoder_model_info,
     ) = if single_picture_header_flag {
-        sr.inferred_bool(
-            "seq_initial_display_delay_present_flag",
+        sr.inferred_bools(
             "single_picture_header_flag",
-            false,
-        );
-        sr.inferred_bool(
-            "decoder_model_info_present_flag",
-            "single_picture_header_flag",
-            false,
+            &[
+                ("seq_initial_display_delay_present_flag", false),
+                ("decoder_model_info_present_flag", false),
+            ],
         );
         (None, false, None, false, None)
     } else {
         let seq_initial_display_delay_present_flag =
             sr.read_flag("seq_initial_display_delay_present_flag")?;
-        let seq_initial_display_delay_minus_1 = if seq_initial_display_delay_present_flag {
-            Some(sr.read_bits_u8("seq_initial_display_delay_minus_1", 4)?)
-        } else {
-            sr.absent(
-                "seq_initial_display_delay_minus_1",
-                "!seq_initial_display_delay_present_flag",
-            );
-            None
-        };
+        let seq_initial_display_delay_minus_1 = sr.read_opt_bits_u8(
+            seq_initial_display_delay_present_flag,
+            "seq_initial_display_delay_minus_1",
+            4,
+            "!seq_initial_display_delay_present_flag",
+        )?;
         let decoder_model_info_present_flag = sr.read_flag("decoder_model_info_present_flag")?;
         if decoder_model_info_present_flag {
             let num_units_start = sr.rel_bit();
@@ -650,10 +582,8 @@ pub(crate) fn parse_sequence_header_general_with_reader<O: SyntaxObserver>(
             (seq_initial_display_delay_minus_1, false, None, false, None)
         }
     };
-
     let dependency_maps =
         layer_dependency::parse_dependency_maps(sr, max_tlayer_id, max_mlayer_id)?;
-
     Ok(SequenceHeaderGeneral {
         seq_header_id,
         seq_profile_idc,
@@ -712,8 +642,7 @@ pub struct SequenceHeader {
     pub tile: Option<SequenceTileConfig>,
     /// `film_grain_params_present` (§ 5.4.1), read after the child configs.
     pub film_grain_params_present: Option<bool>,
-    /// Feature ID at which parsing stopped for a bounded, table-dependent child,
-    /// or `None` if the whole sequence header was parsed.
+    /// Feature ID at which parsing stopped for a bounded, table-dependent child, or `None` if the whole sequence header was parsed.
     pub unimplemented_at: Option<&'static str>,
 }
 
@@ -848,12 +777,7 @@ impl SequenceHeader {
                 max_frame_width: FrameWidth::from_minus_1(max_frame_width - 1),
                 max_frame_height: FrameHeight::from_minus_1(max_frame_height - 1),
                 seq_cropping_window_present_flag: false,
-                cropping_window: CroppingWindow {
-                    left: 0,
-                    right: 0,
-                    top: 0,
-                    bottom: 0,
-                },
+                cropping_window: CroppingWindow::default(),
                 seq_initial_display_delay_minus_1: None,
                 decoder_model_info_present_flag: false,
                 num_units_in_decoding_tick: None,
@@ -869,72 +793,21 @@ impl SequenceHeader {
                 ),
             },
             partition: Some(SequencePartitionConfig {
-                use_256x256_superblock: false,
                 use_128x128_superblock: true,
-                enable_sdp: false,
-                enable_extended_sdp: false,
-                enable_ext_partitions: false,
-                enable_uneven_4way_partitions: false,
-                reduce_pb_aspect_ratio: false,
                 max_pb_aspect_ratio: 8,
+                ..SequencePartitionConfig::default()
             }),
             segment: Some(SequenceSegmentConfig {
-                enable_ext_seg: false,
                 max_segments: 8,
-                seq_seg_info_present_flag: false,
-                seq_allow_seg_info_change: None,
-                segment_info: None,
+                ..SequenceSegmentConfig::default()
             }),
-            intra: Some(SequenceIntraConfig {
-                enable_dip: false,
-                enable_intra_edge_filter: false,
-                enable_mrls: false,
-                enable_cfl_intra: false,
-                cfl_ds_filter_index: 0,
-                enable_mhccp: false,
-                enable_ibp: false,
-            }),
+            intra: Some(SequenceIntraConfig::default()),
             inter: Some(SequenceInterConfig {
-                seq_enabled_motion_modes: [false; 5],
-                seq_frame_motion_modes_present_flag: false,
-                enable_six_param_warp_delta: false,
-                enable_masked_compound: false,
-                enable_ref_frame_mvs: false,
-                reduced_ref_frame_mvs_mode: false,
                 order_hint_bits: 4,
-                enable_refmvbank: false,
-                drl_reorder: DrlReorder::Disabled,
-                explicit_ref_frame_map: false,
                 num_ref_frames: 8,
-                long_term_frame_id_bits: 0,
-                seq_max_drl_bits_minus_1: 0,
-                allow_frame_max_drl_bits: false,
-                seq_max_bvp_drl_bits_minus_1: 0,
-                allow_frame_max_bvp_drl_bits: false,
-                num_same_ref_compound: 0,
-                enable_tip: false,
-                enable_tip_output: false,
-                enable_tip_hole_fill: false,
-                enable_mv_traj: false,
-                enable_bawp: false,
-                enable_cwp: false,
-                enable_imp_msk_bld: false,
-                enable_df_sub_pu: false,
-                enable_tip_explicit_qp: false,
-                enable_opfl_refine: 0,
-                enable_refinemv: false,
-                enable_tip_refinemv: false,
-                enable_bru: false,
-                enable_adaptive_mvd: false,
-                enable_mvd_sign_derive: false,
-                enable_flex_mvres: false,
-                enable_global_motion: false,
-                enable_short_refresh_frame_flags: false,
+                ..SequenceInterConfig::default()
             }),
-            screen_content: Some(SequenceSccConfig {
-                seq_force_screen_content_tools: 0,
-                seq_force_integer_mv: 0,
-            }),
+            screen_content: Some(SequenceSccConfig::default()),
             transform_quant_entropy: Some(SequenceTqEntropyConfig {
                 base_y_dc_delta_q: 23,
                 base_uv_dc_delta_q: 23,
@@ -942,13 +815,7 @@ impl SequenceHeader {
                 ..SequenceTqEntropyConfig::default()
             }),
             filter: Some(SequenceFilterConfig::default()),
-            tile: Some(SequenceTileConfig {
-                seq_tile_info_present_flag: false,
-                allow_tile_info_change: None,
-                params: None,
-                seq_sb_col_starts: std::sync::Arc::from([]),
-                seq_sb_row_starts: std::sync::Arc::from([]),
-            }),
+            tile: Some(SequenceTileConfig::default()),
             film_grain_params_present: Some(false),
             unimplemented_at: None,
         })
@@ -980,29 +847,12 @@ impl SequenceHeader {
     }
 }
 
-/// Parses the full `sequence_header_obu()` syntax, including the child config
-/// structures (AV2 v1.0.0 § 5.4.1).
+/// Parses the full `sequence_header_obu()` syntax, including the child config structures (AV2 v1.0.0 § 5.4.1).
 ///
 /// # Errors
 /// Returns typed [`Error`] values for EOF, malformed descriptors, or local § 6.4 conformance violations.
 pub fn parse_sequence_header(reader: &mut BitReader<'_>) -> Result<SequenceHeader> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_sequence_header_with_reader(&mut sr)
-}
-
-/// Parses the full `sequence_header_obu()` syntax (AV2 v1.0.0 § 5.4.1) while
-/// reporting syntax fields and bit spans to `observer`.
-///
-/// # Errors
-/// Returns typed [`Error`] values for EOF, malformed descriptors, or local § 6.4 conformance violations.
-pub fn parse_sequence_header_observed(
-    reader: &mut BitReader<'_>,
-    observer: &mut dyn SyntaxObserver,
-) -> Result<SequenceHeader> {
-    let mut observer = observer;
-    let mut sr = SyntaxReader::new(reader, &mut observer);
-    parse_sequence_header_with_reader(&mut sr)
+    SyntaxReader::with_noop(reader, |sr| parse_sequence_header_with_reader(sr))
 }
 
 pub(crate) fn parse_sequence_header_with_reader<O: SyntaxObserver>(
@@ -1012,14 +862,12 @@ pub(crate) fn parse_sequence_header_with_reader<O: SyntaxObserver>(
         let general = parse_sequence_header_general_with_reader(sr)?;
         let monochrome = general.chroma_format_idc.is_monochrome();
         let single_picture = general.single_picture_header_flag;
-
         let partition = child_configs::parse_sequence_partition_config_with_reader(
             sr,
             monochrome,
             single_picture,
         )?;
         let seq_sb_size = partition.seq_sb_size();
-
         let segment = child_configs::parse_sequence_segment_config_with_reader(sr)?;
         let intra = child_configs::parse_sequence_intra_config_with_reader(sr, monochrome)?;
         let inter = child_configs::parse_sequence_inter_config_with_reader(sr, single_picture)?;
@@ -1036,7 +884,6 @@ pub(crate) fn parse_sequence_header_with_reader<O: SyntaxObserver>(
             single_picture,
             seq_sb_size,
         )?;
-
         let tile_params_input = TileParamsInput {
             frame_width: general.max_frame_width.get(),
             frame_height: general.max_frame_height.get(),
@@ -1047,14 +894,12 @@ pub(crate) fn parse_sequence_header_with_reader<O: SyntaxObserver>(
             seq_level_idx: general.seq_level_idx,
         };
         let tile = child_configs::parse_sequence_tile_config_with_reader(sr, tile_params_input)?;
-
         let unimplemented_at = tile.unimplemented_at();
         let film_grain_params_present = if unimplemented_at.is_none() {
             Some(sr.read_flag("film_grain_params_present")?)
         } else {
             None
         };
-
         Ok(SequenceHeader {
             general,
             partition: Some(partition),
@@ -1089,84 +934,35 @@ pub struct TimingInfo {
 /// # Errors
 /// Returns [`Error::InvalidSequenceHeader`] for zero `num_units_in_display_tick`, zero `time_scale`, or an out-of-range `num_ticks_per_picture_minus_1`, and [`Error::UnexpectedEof`] if the payload ends mid-field.
 pub fn parse_timing_info(reader: &mut BitReader<'_>) -> Result<TimingInfo> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_timing_info_with_reader(&mut sr)
-}
-
-/// Parses `timing_info()` (AV2 v1.0.0 § 5.4.12) while reporting syntax fields
-/// and bit spans to `observer`.
-///
-/// # Errors
-/// Returns [`Error::InvalidSequenceHeader`] or [`Error::UnexpectedEof`].
-pub fn parse_timing_info_observed(
-    reader: &mut BitReader<'_>,
-    observer: &mut dyn SyntaxObserver,
-) -> Result<TimingInfo> {
-    let mut observer = observer;
-    let mut sr = SyntaxReader::new(reader, &mut observer);
-    parse_timing_info_with_reader(&mut sr)
+    SyntaxReader::with_noop(reader, |sr| parse_timing_info_with_reader(sr))
 }
 
 pub(crate) fn parse_timing_info_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<TimingInfo> {
     sr.in_struct("timing_info", Some("5.4.12"), |sr| {
-        let display_tick_start = sr.rel_bit();
-        let display_tick_offset = sr.byte_offset();
-        let display_tick_bit_offset = sr.bit_offset();
-        let num_units_in_display_tick = sr.read_bits("num_units_in_display_tick", 32)?;
-        if num_units_in_display_tick == 0 {
-            return sr.fail(
-                display_tick_start,
-                Some("num_units_in_display_tick"),
-                invalid_sequence_header(
-                    display_tick_offset,
-                    display_tick_bit_offset,
-                    SequenceHeaderErrorKind::TimingDisplayTickZero,
-                ),
-            );
-        }
-
-        let time_scale_start = sr.rel_bit();
-        let time_scale_offset = sr.byte_offset();
-        let time_scale_bit_offset = sr.bit_offset();
-        let time_scale = sr.read_bits("time_scale", 32)?;
-        if time_scale == 0 {
-            return sr.fail(
-                time_scale_start,
-                Some("time_scale"),
-                invalid_sequence_header(
-                    time_scale_offset,
-                    time_scale_bit_offset,
-                    SequenceHeaderErrorKind::TimingTimeScaleZero,
-                ),
-            );
-        }
-
+        let num_units_in_display_tick = read_nonzero_seq_u32(
+            sr,
+            "num_units_in_display_tick",
+            SequenceHeaderErrorKind::TimingDisplayTickZero,
+        )?;
+        let time_scale = read_nonzero_seq_u32(
+            sr,
+            "time_scale",
+            SequenceHeaderErrorKind::TimingTimeScaleZero,
+        )?;
         let equal_picture_interval = sr.read_flag("equal_picture_interval")?;
         let num_ticks_per_picture_minus_1 = if equal_picture_interval {
-            let ticks_start = sr.rel_bit();
-            let ticks_offset = sr.byte_offset();
-            let ticks_bit_offset = sr.bit_offset();
-            let value = sr.read_uvlc("num_ticks_per_picture_minus_1")?;
-            if value == u32::MAX {
-                return sr.fail(
-                    ticks_start,
-                    Some("num_ticks_per_picture_minus_1"),
-                    invalid_sequence_header(
-                        ticks_offset,
-                        ticks_bit_offset,
-                        SequenceHeaderErrorKind::TimingNumTicksOutOfRange,
-                    ),
-                );
-            }
-            Some(value)
+            Some(read_checked_seq_uvlc(
+                sr,
+                "num_ticks_per_picture_minus_1",
+                u32::MAX - 1,
+                SequenceHeaderErrorKind::TimingNumTicksOutOfRange,
+            )?)
         } else {
             sr.absent("num_ticks_per_picture_minus_1", "!equal_picture_interval");
             None
         };
-
         Ok(TimingInfo {
             num_units_in_display_tick,
             time_scale,
@@ -1174,6 +970,23 @@ pub(crate) fn parse_timing_info_with_reader<O: SyntaxObserver>(
             num_ticks_per_picture_minus_1,
         })
     })
+}
+
+fn read_nonzero_seq_u32<O: SyntaxObserver>(
+    sr: &mut SyntaxReader<'_, '_, O>,
+    name: &'static str,
+    kind: SequenceHeaderErrorKind,
+) -> Result<u32> {
+    let (start, offset, bit_offset) = (sr.rel_bit(), sr.byte_offset(), sr.bit_offset());
+    let value = sr.read_bits(name, 32)?;
+    if value == 0 {
+        return sr.fail(
+            start,
+            Some(name),
+            invalid_sequence_header(offset, bit_offset, kind),
+        );
+    }
+    Ok(value)
 }
 
 /// `seq_decoder_model_info()` (AV2 v1.0.0 § 5.4.13 / § 6.4.13).
@@ -1194,23 +1007,9 @@ pub struct SequenceDecoderModelInfo {
 pub fn parse_sequence_decoder_model_info(
     reader: &mut BitReader<'_>,
 ) -> Result<SequenceDecoderModelInfo> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_sequence_decoder_model_info_with_reader(&mut sr)
-}
-
-/// Parses `seq_decoder_model_info()` (AV2 v1.0.0 § 5.4.13) while reporting
-/// syntax fields and bit spans to `observer`.
-///
-/// # Errors
-/// Returns descriptor errors or [`Error::UnexpectedEof`].
-pub fn parse_sequence_decoder_model_info_observed(
-    reader: &mut BitReader<'_>,
-    observer: &mut dyn SyntaxObserver,
-) -> Result<SequenceDecoderModelInfo> {
-    let mut observer = observer;
-    let mut sr = SyntaxReader::new(reader, &mut observer);
-    parse_sequence_decoder_model_info_with_reader(&mut sr)
+    SyntaxReader::with_noop(reader, |sr| {
+        parse_sequence_decoder_model_info_with_reader(sr)
+    })
 }
 
 pub(crate) fn parse_sequence_decoder_model_info_with_reader<O: SyntaxObserver>(
@@ -1220,7 +1019,6 @@ pub(crate) fn parse_sequence_decoder_model_info_with_reader<O: SyntaxObserver>(
         let decoder_buffer_delay = sr.read_uvlc("decoder_buffer_delay")?;
         let encoder_buffer_delay = sr.read_uvlc("encoder_buffer_delay")?;
         let low_delay_mode_flag = sr.read_flag("low_delay_mode_flag")?;
-
         Ok(SequenceDecoderModelInfo {
             decoder_buffer_delay,
             encoder_buffer_delay,
@@ -1236,75 +1034,64 @@ fn parse_cropping_window<O: SyntaxObserver>(
 ) -> Result<(bool, CroppingWindow)> {
     let seq_cropping_window_present_flag = sr.read_flag("seq_cropping_window_present_flag")?;
     if !seq_cropping_window_present_flag {
-        sr.inferred_u64(
-            "seq_cropping_win_left_offset",
+        sr.inferred_u64s(
             "!seq_cropping_window_present_flag",
-            0,
-        );
-        sr.inferred_u64(
-            "seq_cropping_win_right_offset",
-            "!seq_cropping_window_present_flag",
-            0,
-        );
-        sr.inferred_u64(
-            "seq_cropping_win_top_offset",
-            "!seq_cropping_window_present_flag",
-            0,
-        );
-        sr.inferred_u64(
-            "seq_cropping_win_bottom_offset",
-            "!seq_cropping_window_present_flag",
-            0,
+            &[
+                ("seq_cropping_win_left_offset", 0),
+                ("seq_cropping_win_right_offset", 0),
+                ("seq_cropping_win_top_offset", 0),
+                ("seq_cropping_win_bottom_offset", 0),
+            ],
         );
         return Ok((false, CroppingWindow::default()));
     }
-
-    let left = read_checked_crop(
-        sr,
-        "seq_cropping_win_left_offset",
-        max_frame_width.minus_1(),
-        SequenceHeaderErrorKind::CropLeftOutOfRange,
-    )?;
-    let right = read_checked_crop(
-        sr,
-        "seq_cropping_win_right_offset",
-        max_frame_width.minus_1(),
-        SequenceHeaderErrorKind::CropRightOutOfRange,
-    )?;
-    let top = read_checked_crop(
-        sr,
-        "seq_cropping_win_top_offset",
-        max_frame_height.minus_1(),
-        SequenceHeaderErrorKind::CropTopOutOfRange,
-    )?;
-    let bottom = read_checked_crop(
-        sr,
-        "seq_cropping_win_bottom_offset",
-        max_frame_height.minus_1(),
-        SequenceHeaderErrorKind::CropBottomOutOfRange,
-    )?;
+    let [w, h] = [max_frame_width.minus_1(), max_frame_height.minus_1()];
+    let mut vals = [0u32; 4];
+    let fields = [
+        (
+            "seq_cropping_win_left_offset",
+            w,
+            SequenceHeaderErrorKind::CropLeftOutOfRange,
+        ),
+        (
+            "seq_cropping_win_right_offset",
+            w,
+            SequenceHeaderErrorKind::CropRightOutOfRange,
+        ),
+        (
+            "seq_cropping_win_top_offset",
+            h,
+            SequenceHeaderErrorKind::CropTopOutOfRange,
+        ),
+        (
+            "seq_cropping_win_bottom_offset",
+            h,
+            SequenceHeaderErrorKind::CropBottomOutOfRange,
+        ),
+    ];
+    for (slot, (name, max, kind)) in vals.iter_mut().zip(fields) {
+        *slot = read_checked_seq_uvlc(sr, name, max, kind)?;
+    }
     Ok((
         true,
         CroppingWindow {
-            left,
-            right,
-            top,
-            bottom,
+            left: vals[0],
+            right: vals[1],
+            top: vals[2],
+            bottom: vals[3],
         },
     ))
 }
 
-fn read_checked_crop<O: SyntaxObserver>(
+fn read_checked_seq_uvlc<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     name: &'static str,
-    max_minus_1: u32,
+    max: u32,
     kind: SequenceHeaderErrorKind,
 ) -> Result<u32> {
-    let start = sr.rel_bit();
-    let offset = sr.byte_offset();
-    let bit_offset = sr.bit_offset();
+    let (start, offset, bit_offset) = (sr.rel_bit(), sr.byte_offset(), sr.bit_offset());
     let value = sr.read_uvlc(name)?;
-    if value > max_minus_1 {
+    if value > max {
         return sr.fail(
             start,
             Some(name),

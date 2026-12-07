@@ -7,7 +7,7 @@ use splot_core::annexb::ObuEnvelope;
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ObuType};
 
-use crate::diagnostic::{Diagnostic, ValidationReport};
+use crate::diagnostic::ValidationReport;
 use crate::frame_unit::FrameBoundary;
 use crate::{MLayerSet, XLayerSet};
 
@@ -40,8 +40,9 @@ pub(crate) enum Leadingness {
     Indeterminate,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CeluPhase {
+    #[default]
     Start,
     LayerConfigurationRecord,
     OperatingPointSet,
@@ -61,7 +62,7 @@ struct EmbeddedLayerState {
     output_presence_poisoned: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct CeluState {
     phase: CeluPhase,
     first_offset: ByteOffset,
@@ -91,21 +92,8 @@ struct LowestEmbeddedFirstUnit {
 impl CeluState {
     fn new(first_offset: ByteOffset) -> Self {
         Self {
-            phase: CeluPhase::Start,
             first_offset,
-            embedded: [const { None }; 8],
-            active_embedded: MLayerSet::default(),
-            max_embedded_seen: None,
-            saw_frame_bearing_obu: false,
-            output_order_hint: None,
-            order_hint_undecidable: false,
-            order_hint_mismatch: None,
-            leading: None,
-            leading_mismatch_reported: false,
-            saw_clk: false,
-            saw_olk: false,
-            clk_olk_mix_reported: false,
-            lowest_embedded_first_unit: None,
+            ..Self::default()
         }
     }
 
@@ -144,7 +132,6 @@ impl CodedExtendedLayerTracker {
         if matches!(role, CeluRole::Padding) {
             return;
         }
-
         let xlayer = obu.header.extended_layer_id;
         let embedded = obu.header.embedded_layer_id;
         let x = usize::from(xlayer.get());
@@ -153,7 +140,6 @@ impl CodedExtendedLayerTracker {
         if is_new {
             **celu = CeluState::new(obu.offset);
         }
-
         match role {
             CeluRole::LayerConfigurationRecord => {
                 Self::advance_hls_phase(celu, CeluPhase::LayerConfigurationRecord, obu, report);
@@ -199,16 +185,15 @@ impl CodedExtendedLayerTracker {
                 | CeluPhase::SequenceHeader
         );
         if earlier_hls_phase && celu.phase > phase {
-            report.push(celu_error(
+            report.err(
                 "celu/in-unit-order",
-                obu,
+                "7.3.6",
+                obu.offset,
                 format!(
-                    "{} appears after a later HLS-header phase in its coded extended layer \
-                     unit; § 7.3.6 orders the HLS headers layer-configuration-record → \
-                     operating-point-set → atlas-segment → sequence-header",
+                    "{} appears after a later HLS-header phase in its coded extended layer unit; § 7.3.6 orders the HLS headers layer-configuration-record → operating-point-set → atlas-segment → sequence-header",
                     obu.header.obu_type.spec_name()
                 ),
-            ));
+            );
         }
         // Advance monotonically: never move the phase backward, so a later in-order header
         // of an already-passed phase (zero-or-more of each) does not reset progress.
@@ -226,17 +211,16 @@ impl CodedExtendedLayerTracker {
         if let Some(prev) = celu.max_embedded_seen
             && embedded < prev
         {
-            report.push(celu_error(
+            report.err(
                 "celu/in-unit-order",
-                obu,
+                "7.3.6",
+                obu.offset,
                 format!(
-                    "a frame unit at obu_mlayer_id {} opens after a frame unit at \
-                     obu_mlayer_id {}; § 7.3.6 orders the embedded-layer frame units in \
-                     ascending obu_mlayer_id",
+                    "a frame unit at obu_mlayer_id {} opens after a frame unit at obu_mlayer_id {}; § 7.3.6 orders the embedded-layer frame units in ascending obu_mlayer_id",
                     embedded.get(),
                     prev.get()
                 ),
-            ));
+            );
         }
         if celu.max_embedded_seen.is_none_or(|prev| embedded > prev) {
             celu.max_embedded_seen = Some(embedded);
@@ -257,14 +241,13 @@ impl CodedExtendedLayerTracker {
         }
         if celu.saw_clk && celu.saw_olk && !celu.clk_olk_mix_reported {
             celu.clk_olk_mix_reported = true;
-            report.push(celu_error(
+            report.err(
                 "celu/clk-olk-mixed",
-                obu,
-                "a coded extended layer unit contains both an OBU_CLOSED_LOOP_KEY and an \
-                 OBU_OPEN_LOOP_KEY; § 7.3.6 forbids mixing the two in one coded extended \
-                 layer unit"
+                "7.3.6",
+                obu.offset,
+                "a coded extended layer unit contains both an OBU_CLOSED_LOOP_KEY and an OBU_OPEN_LOOP_KEY; § 7.3.6 forbids mixing the two in one coded extended layer unit"
                     .to_owned(),
-            ));
+            );
         }
     }
 
@@ -284,14 +267,13 @@ impl CodedExtendedLayerTracker {
                 None => celu.leading = Some(is_leading),
                 Some(prev) if prev != is_leading && !celu.leading_mismatch_reported => {
                     celu.leading_mismatch_reported = true;
-                    report.push(celu_error(
+                    report.err(
                         "celu/leading-frame-mix",
-                        obu,
-                        "a coded extended layer unit mixes leading and non-leading frame units; \
-                         § 7.3.6 requires all frame units in a coded extended layer unit to be \
-                         leading frames if any is a leading frame"
+                        "7.3.6",
+                        obu.offset,
+                        "a coded extended layer unit mixes leading and non-leading frame units; § 7.3.6 requires all frame units in a coded extended layer unit to be leading frames if any is a leading frame"
                             .to_owned(),
-                    ));
+                    );
                 }
                 Some(_) => {}
             }
@@ -308,13 +290,13 @@ impl CodedExtendedLayerTracker {
             .as_ref()
             .map_or(0, |state| state.units_opened);
         if units_opened >= 1 {
-            report.push(celu_error(
+            report.err(
                 "celu/content-interpretation-not-in-first-unit",
-                obu,
-                "OBU_CONTENT_INTERPRETATION appears outside the first frame unit of its \
-                 embedded layer in the coded extended layer unit (§ 7.3.6)"
+                "7.3.6",
+                obu.offset,
+                "OBU_CONTENT_INTERPRETATION appears outside the first frame unit of its embedded layer in the coded extended layer unit (§ 7.3.6)"
                     .to_owned(),
-            ));
+            );
         }
     }
 
@@ -325,49 +307,34 @@ impl CodedExtendedLayerTracker {
         obu: &ObuEnvelope<'_>,
         report: &mut ValidationReport,
     ) {
-        match facts.boundary {
-            FrameBoundary::ContinuesUnit => {
-                Self::note_embedded_layer_ordering(celu, embedded, obu, report);
-                Self::record_clk_olk_identity(celu, facts.obu_type, obu, report);
-                Self::record_leadingness(celu, facts.leadingness, obu, report);
-                return;
+        if facts.boundary != FrameBoundary::OpensNewUnit {
+            Self::note_embedded_layer_ordering(celu, embedded, obu, report);
+            Self::record_clk_olk_identity(celu, facts.obu_type, obu, report);
+            Self::record_leadingness(celu, facts.leadingness, obu, report);
+            if facts.boundary == FrameBoundary::Ambiguous && facts.output != Some(false) {
+                celu.embedded_mut(embedded).output_presence_poisoned = true;
             }
-            FrameBoundary::Ambiguous => {
-                Self::note_embedded_layer_ordering(celu, embedded, obu, report);
-                Self::record_clk_olk_identity(celu, facts.obu_type, obu, report);
-                Self::record_leadingness(celu, facts.leadingness, obu, report);
-                if facts.output != Some(false) {
-                    celu.embedded_mut(embedded).output_presence_poisoned = true;
-                }
-                return;
-            }
-            FrameBoundary::OpensNewUnit => {}
+            return;
         }
-
         {
             let layer = celu.embedded_mut(embedded);
             if layer.output_slot_consumed && !layer.output_slot_grammar_reported {
                 layer.output_slot_grammar_reported = true;
-                report.push(celu_error(
+                report.err(
                     "celu/in-unit-order",
-                    obu,
+                    "7.3.6",
+                    obu.offset,
                     format!(
-                        "a coded frame unit opens in obu_mlayer_id {} after that embedded \
-                         layer's coded output frame unit; § 7.3.6 requires the coded output \
-                         frame unit to be the last frame unit in each embedded layer of a \
-                         coded extended layer unit",
+                        "a coded frame unit opens in obu_mlayer_id {} after that embedded layer's coded output frame unit; § 7.3.6 requires the coded output frame unit to be the last frame unit in each embedded layer of a coded extended layer unit",
                         embedded.get()
                     ),
-                ));
+                );
             }
         }
-
         Self::note_embedded_layer_ordering(celu, embedded, obu, report);
-
         let is_clk = facts.obu_type == ObuType::ClosedLoopKey;
         let is_olk = facts.obu_type == ObuType::OpenLoopKey;
         Self::record_clk_olk_identity(celu, facts.obu_type, obu, report);
-
         let layer = celu.embedded_mut(embedded);
         let unit_index = layer.units_opened;
         layer.units_opened = layer.units_opened.saturating_add(1);
@@ -379,7 +346,6 @@ impl CodedExtendedLayerTracker {
             Some(false) => layer.saw_nonoutput_unit = true,
             None => layer.output_class_unknown = true,
         }
-
         let is_first_unit_of_layer = unit_index == 0;
         if is_first_unit_of_layer {
             let replace = celu
@@ -394,26 +360,22 @@ impl CodedExtendedLayerTracker {
                 });
             }
         }
-
         if (is_clk || is_olk) && !is_first_unit_of_layer {
             let key = if is_clk {
                 "OBU_CLOSED_LOOP_KEY"
             } else {
                 "OBU_OPEN_LOOP_KEY"
             };
-            report.push(celu_error(
+            report.err(
                 "celu/key-not-in-first-unit",
-                obu,
+                "7.3.6",
+                obu.offset,
                 format!(
-                    "{key} opens a frame unit that is not the first coded frame unit of its \
-                     embedded layer in the coded extended layer unit; § 7.3.6 permits CLK / \
-                     OLK OBUs only in each embedded layer's first frame unit"
+                    "{key} opens a frame unit that is not the first coded frame unit of its embedded layer in the coded extended layer unit; § 7.3.6 permits CLK / OLK OBUs only in each embedded layer's first frame unit"
                 ),
-            ));
+            );
         }
-
         Self::record_leadingness(celu, facts.leadingness, obu, report);
-
         if facts.output == Some(true) {
             match facts.order_hint {
                 Some(order_hint) => match celu.output_order_hint {
@@ -453,12 +415,10 @@ impl CodedExtendedLayerTracker {
                 "celu/missing-output-frame-unit",
                 "7.3.6",
                 celu.first_offset,
-                "a coded extended layer unit contains no coded output frame unit; § 7.3.6 \
-                     requires at least one coded output frame unit per coded extended layer unit"
+                "a coded extended layer unit contains no coded output frame unit; § 7.3.6 requires at least one coded output frame unit per coded extended layer unit"
                     .to_owned(),
             );
         }
-
         for embedded in celu.active_embedded.iter() {
             let Some(layer) = celu.embedded[usize::from(embedded.get())].as_ref() else {
                 continue;
@@ -473,16 +433,12 @@ impl CodedExtendedLayerTracker {
                     "7.3.6",
                     celu.first_offset,
                     format!(
-                        "embedded layer {} of a coded extended layer unit has a coded \
-                             non-output frame unit but no coded output frame unit; § 7.3.6 \
-                             requires a coded output frame unit in each embedded layer that \
-                             has a coded non-output frame unit",
+                        "embedded layer {} of a coded extended layer unit has a coded non-output frame unit but no coded output frame unit; § 7.3.6 requires a coded output frame unit in each embedded layer that has a coded non-output frame unit",
                         embedded.get()
                     ),
                 );
             }
         }
-
         if let Some(lowest) = celu.lowest_embedded_first_unit
             && !(celu.saw_clk && celu.saw_olk)
         {
@@ -491,9 +447,7 @@ impl CodedExtendedLayerTracker {
                     "celu/lowest-layer-not-key",
                     "7.3.6",
                     lowest.offset,
-                    "a coded extended layer unit contains an OBU_CLOSED_LOOP_KEY, but the \
-                         lowest embedded layer's first coded frame unit is not a CLK; § 7.3.6 \
-                         requires it to be a CLK"
+                    "a coded extended layer unit contains an OBU_CLOSED_LOOP_KEY, but the lowest embedded layer's first coded frame unit is not a CLK; § 7.3.6 requires it to be a CLK"
                         .to_owned(),
                 );
             }
@@ -502,35 +456,27 @@ impl CodedExtendedLayerTracker {
                     "celu/lowest-layer-not-key",
                     "7.3.6",
                     lowest.offset,
-                    "a coded extended layer unit contains an OBU_OPEN_LOOP_KEY, but the \
-                         lowest embedded layer's first coded frame unit is not an OLK; § 7.3.6 \
-                         requires it to be an OLK"
+                    "a coded extended layer unit contains an OBU_OPEN_LOOP_KEY, but the lowest embedded layer's first coded frame unit is not an OLK; § 7.3.6 requires it to be an OLK"
                         .to_owned(),
                 );
             }
         }
-
         if let Some((first, found, offset)) = celu.order_hint_mismatch {
             report.err(
                 "celu/output-order-hint-mismatch",
                 "7.3.6",
                 offset,
                 format!(
-                    "coded output frame units in one coded extended layer unit carry \
-                         different OrderHint values ({first} and {found}); § 7.3.6 requires \
-                         all coded output frame units in a coded extended layer unit to share \
-                         one OrderHint"
+                    "coded output frame units in one coded extended layer unit carry different OrderHint values ({first} and {found}); § 7.3.6 requires all coded output frame units in a coded extended layer unit to share one OrderHint"
                 ),
             );
         }
-
         if !celu.order_hint_undecidable
             && let Some((order_hint, order_hint_bits, offset)) = celu.output_order_hint
         {
             doh.note_celu_output_order_hint(order_hint, order_hint_bits, offset);
         }
     }
-
     pub(crate) fn note_order_hint_bits(
         &mut self,
         order_hint_bits: Option<u32>,
@@ -540,11 +486,9 @@ impl CodedExtendedLayerTracker {
             self.doh.note_order_hint_bits(bits, offset);
         }
     }
-
     pub(crate) fn set_doh_flag_active(&mut self, active: bool) {
         self.doh_flag_active = active;
     }
-
     pub(crate) fn reset_temporal_unit(&mut self, report: &mut ValidationReport) {
         for xlayer in self.active_xlayers.iter() {
             if let Some(celu) = self.celus[usize::from(xlayer.get())].as_deref() {
@@ -558,7 +502,6 @@ impl CodedExtendedLayerTracker {
         self.doh = DohTuAccumulator::default();
         self.doh_flag_active = false;
     }
-
     pub(crate) fn finish(&mut self, report: &mut ValidationReport) {
         self.reset_temporal_unit(report);
     }
@@ -608,9 +551,7 @@ impl DohTuAccumulator {
                 "7.3.7",
                 offset,
                 format!(
-                    "frame units in one temporal unit carry different OrderHintBits \
-                         ({first} and {found}) while a DOH constraint flag is set; § 7.3.7 \
-                         requires all frame units in a temporal unit to share one OrderHintBits"
+                    "frame units in one temporal unit carry different OrderHintBits ({first} and {found}) while a DOH constraint flag is set; § 7.3.7 requires all frame units in a temporal unit to share one OrderHintBits"
                 ),
             );
         }
@@ -620,20 +561,11 @@ impl DohTuAccumulator {
                 "7.3.7",
                 offset,
                 format!(
-                    "coded output frame units in different coded extended layer units of \
-                         one temporal unit carry different OrderHint values ({first} and \
-                         {found}) while a DOH constraint flag is set; § 7.3.7 / § 7.4.6 \
-                         require them to share one OrderHint"
+                    "coded output frame units in different coded extended layer units of one temporal unit carry different OrderHint values ({first} and {found}) while a DOH constraint flag is set; § 7.3.7 / § 7.4.6 require them to share one OrderHint"
                 ),
             );
         }
     }
-}
-
-fn celu_error(rule_id: &'static str, obu: &ObuEnvelope<'_>, message: String) -> Diagnostic {
-    Diagnostic::error(rule_id, message)
-        .with_spec_section("7.3.6")
-        .with_byte_offset(obu.offset)
 }
 
 #[cfg(test)]

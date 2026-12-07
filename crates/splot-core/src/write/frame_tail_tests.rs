@@ -8,12 +8,9 @@ mod tests {
     use crate::bitio::BitReader;
     use crate::headers::frame::{parse_film_grain_config, parse_intra_tail, read_tx_mode};
     use crate::span::ByteOffset;
-
     fn reader(bytes: &[u8]) -> BitReader<'_> {
         BitReader::new(bytes, ByteOffset::new(0))
     }
-
-    /// An output intra frame with grain present and not single-picture (apply_grain coded).
     fn base_input() -> FrameTailInput {
         FrameTailInput {
             coded_lossless: false,
@@ -23,8 +20,6 @@ mod tests {
             implicit_output_frame: false,
         }
     }
-
-
     #[test]
     fn tx_mode_lossless_only_4x4_writes_no_bit() {
         let mut writer = BitWriter::new();
@@ -32,7 +27,6 @@ mod tests {
         assert_eq!(writer.bit_len(), 0);
         assert_eq!(read_tx_mode(&mut reader(&[]), true).unwrap(), TxMode::Only4x4);
     }
-
     #[test]
     fn tx_mode_largest_and_select_round_trip() {
         for mode in [TxMode::Largest, TxMode::Select] {
@@ -42,7 +36,6 @@ mod tests {
             assert_eq!(read_tx_mode(&mut reader(&bytes), false).unwrap(), mode);
         }
     }
-
     #[test]
     fn tx_mode_lossless_non_only_4x4_is_rejected() {
         let mut writer = BitWriter::new();
@@ -52,7 +45,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn tx_mode_non_lossless_only_4x4_is_rejected() {
         let mut writer = BitWriter::new();
@@ -62,8 +54,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
-
     fn fg_round_trip(fg: FilmGrainConfig, input: FrameTailInput) {
         let mut writer = BitWriter::new();
         write_film_grain_config(&mut writer, &fg, &input).unwrap();
@@ -71,7 +61,6 @@ mod tests {
         let reparsed = parse_film_grain_config(&mut reader(&bytes), &input).unwrap();
         assert_eq!(reparsed, fg);
     }
-
     #[test]
     fn film_grain_gated_off_round_trips() {
         let input = FrameTailInput {
@@ -88,7 +77,6 @@ mod tests {
         write_film_grain_config(&mut writer, &fg, &input).unwrap();
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn film_grain_not_output_frame_round_trips() {
         let input = FrameTailInput {
@@ -103,7 +91,6 @@ mod tests {
         };
         fg_round_trip(fg, input);
     }
-
     #[test]
     fn film_grain_single_picture_infers_apply_round_trips() {
         let input = FrameTailInput {
@@ -117,7 +104,6 @@ mod tests {
         };
         fg_round_trip(fg, input);
     }
-
     #[test]
     fn film_grain_coded_apply_true_round_trips() {
         let fg = FilmGrainConfig {
@@ -127,7 +113,6 @@ mod tests {
         };
         fg_round_trip(fg, base_input());
     }
-
     #[test]
     fn film_grain_coded_apply_false_round_trips() {
         let fg = FilmGrainConfig {
@@ -137,7 +122,6 @@ mod tests {
         };
         fg_round_trip(fg, base_input());
     }
-
     #[test]
     fn film_grain_apply_true_when_gated_off_is_rejected() {
         let input = FrameTailInput {
@@ -158,7 +142,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn film_grain_apply_false_when_single_picture_is_rejected() {
         let input = FrameTailInput {
@@ -179,7 +162,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn film_grain_apply_with_missing_field_is_rejected() {
         let fg = FilmGrainConfig {
@@ -196,7 +178,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn film_grain_field_present_when_not_apply_is_rejected() {
         let fg = FilmGrainConfig {
@@ -213,7 +194,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn film_grain_out_of_domain_fgm_id_is_rejected() {
         let fg = FilmGrainConfig {
@@ -230,8 +210,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
-
     fn tail_round_trip(tail: &FrameHeaderTail, input: FrameTailInput) {
         let mut writer = BitWriter::new();
         write_intra_tail(&mut writer, tail, &input).unwrap();
@@ -239,7 +217,6 @@ mod tests {
         let reparsed = parse_intra_tail(&mut reader(&bytes), &input).unwrap();
         assert_eq!(&reparsed, tail);
     }
-
     fn base_tail() -> FrameHeaderTail {
         FrameHeaderTail {
             tx_mode: TxMode::Select,
@@ -256,12 +233,10 @@ mod tests {
             },
         }
     }
-
     #[test]
     fn intra_tail_non_lossless_round_trips() {
         tail_round_trip(&base_tail(), base_input());
     }
-
     #[test]
     fn intra_tail_lossless_round_trips() {
         let input = FrameTailInput {
@@ -274,7 +249,6 @@ mod tests {
         };
         tail_round_trip(&tail, input);
     }
-
     #[test]
     fn intra_tail_grain_absent_round_trips() {
         let input = FrameTailInput {
@@ -291,7 +265,6 @@ mod tests {
         };
         tail_round_trip(&tail, input);
     }
-
     #[test]
     fn intra_tail_inference_true_is_rejected() {
         let tail = FrameHeaderTail {
@@ -307,7 +280,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn intra_tail_out_of_domain_reduced_tx_set_is_rejected() {
         let tail = FrameHeaderTail {
@@ -323,7 +295,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn intra_tail_tx_mode_mismatch_is_rejected_before_any_bit() {
         let tail = FrameHeaderTail {
@@ -337,7 +308,6 @@ mod tests {
         ));
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn intra_tail_bad_film_grain_rejects_before_any_bit() {
         let tail = FrameHeaderTail {

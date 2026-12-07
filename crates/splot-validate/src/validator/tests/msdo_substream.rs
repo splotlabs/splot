@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 pub(in crate::validator::tests) type SubStreamEntry = (u32, u32, u32, u32);
@@ -29,22 +31,20 @@ pub(in crate::validator::tests) fn msdo_with_allocation(
     assert!(entries.len() >= 2, "an MSDO has at least 2 sub-streams");
     let num_streams_minus_2 = (entries.len() - 2) as u32;
     let mut bits = Bits::default();
-    bits.f(num_streams_minus_2, 3);
-    bits.f(multistream_profile_idc, 5);
-    bits.f(level, 5);
-    bits.bit(0);
-    bits.bit(u8::from(large_index.is_none()));
+    crate::validator::tests::fixtures::tbits! { bits; f(num_streams_minus_2, 3) }
+    crate::validator::tests::fixtures::tbits! { bits; f(multistream_profile_idc, 5) }
+    crate::validator::tests::fixtures::tbits! { bits; f(level, 5), bit(0) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(large_index.is_none())) }
     if let Some(index) = large_index {
         bits.f(index, 3);
     }
     for &(sub_xlayer_id, max_profile, max_level, max_tier) in entries {
-        bits.f(sub_xlayer_id, 5);
-        bits.f(max_profile, 5);
-        bits.f(max_level, 5);
-        bits.f(max_tier, 1);
+        crate::validator::tests::fixtures::tbits! { bits; f(sub_xlayer_id, 5) }
+        crate::validator::tests::fixtures::tbits! { bits; f(max_profile, 5), f(max_level, 5) }
+        crate::validator::tests::fixtures::tbits! { bits; f(max_tier, 1) }
     }
-    bits.bit(u8::from(doh_constraint_flag));
-    bits.bit(1);
+    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(doh_constraint_flag)) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(1) }
     annex_b_obu(0x50, &bits.into_bytes())
 }
 

@@ -18,8 +18,7 @@ impl TemporalLayerId {
     /// Temporal layer id 0 (the base temporal layer).
     pub const BASE: Self = Self(0);
 
-    /// Creates a temporal layer id from a value already known to fit the 2-bit
-    /// `obu_tlayer_id` field (for example, just read from the bitstream).
+    /// Creates a temporal layer id from a value already known to fit the 2-bit `obu_tlayer_id` field (for example, just read from the bitstream).
     #[must_use]
     pub const fn from_bits(value: u8) -> Self {
         Self(value)
@@ -48,8 +47,7 @@ impl EmbeddedLayerId {
     /// Embedded layer id 0 (the base embedded layer).
     pub const BASE: Self = Self(0);
 
-    /// Creates an embedded layer id from a value already known to fit the 3-bit
-    /// `obu_mlayer_id` field.
+    /// Creates an embedded layer id from a value already known to fit the 3-bit `obu_mlayer_id` field.
     #[must_use]
     pub const fn from_bits(value: u8) -> Self {
         Self(value)
@@ -78,8 +76,7 @@ impl ExtendedLayerId {
     /// Extended layer id 0 (the base extended layer).
     pub const BASE: Self = Self(0);
 
-    /// Creates an extended layer id from a value already known to fit the 5-bit
-    /// `obu_xlayer_id` field.
+    /// Creates an extended layer id from a value already known to fit the 5-bit `obu_xlayer_id` field.
     #[must_use]
     pub const fn from_bits(value: u8) -> Self {
         Self(value)
@@ -375,8 +372,7 @@ impl_obu_type_table!(
 );
 
 impl ObuType {
-    /// `true` for reserved OBU types (`0` or `26..=31`); conformant decoders ignore
-    /// them (AV2 Table 6.1).
+    /// `true` for reserved OBU types (`0` or `26..=31`); conformant decoders ignore them (AV2 Table 6.1).
     #[must_use]
     pub const fn is_reserved(self) -> bool {
         matches!(self, Self::Reserved0 | Self::Reserved(_))
@@ -438,8 +434,7 @@ impl ObuType {
         )
     }
 
-    /// `true` for leading frame OBU types (`OBU_LEADING_TILE_GROUP`,
-    /// `OBU_LEADING_SEF`, `OBU_LEADING_TIP`; AV2 v1.0.0 § 2, § 7.4.4).
+    /// `true` for leading frame OBU types (`OBU_LEADING_TILE_GROUP`, `OBU_LEADING_SEF`, `OBU_LEADING_TIP`; AV2 v1.0.0 § 2, § 7.4.4).
     #[must_use]
     pub const fn is_leading_frame(self) -> bool {
         matches!(
@@ -448,15 +443,13 @@ impl ObuType {
         )
     }
 
-    /// `true` if `obu_xlayer_id` must equal [`GLOBAL_XLAYER_ID`] for this type
-    /// (AV2 v1.0.0 § 5.2.2 / § 6.2.2: `OBU_MSDO`, `OBU_TEMPORAL_DELIMITER`).
+    /// `true` if `obu_xlayer_id` must equal [`GLOBAL_XLAYER_ID`] for this type (AV2 v1.0.0 § 5.2.2 / § 6.2.2: `OBU_MSDO`, `OBU_TEMPORAL_DELIMITER`).
     #[must_use]
     pub const fn requires_global_xlayer(self) -> bool {
         matches!(self, Self::Msdo | Self::TemporalDelimiter)
     }
 
-    /// `true` if this type is permitted to carry `obu_xlayer_id == GLOBAL_XLAYER_ID`
-    /// (AV2 v1.0.0 § 6.2.2).
+    /// `true` if this type is permitted to carry `obu_xlayer_id == GLOBAL_XLAYER_ID` (AV2 v1.0.0 § 6.2.2).
     #[must_use]
     pub const fn permits_global_xlayer(self) -> bool {
         matches!(
@@ -473,8 +466,7 @@ impl ObuType {
         )
     }
 
-    /// `true` if both `obu_tlayer_id` and `obu_mlayer_id` must be `0` for this type
-    /// (AV2 v1.0.0 § 6.2.2).
+    /// `true` if both `obu_tlayer_id` and `obu_mlayer_id` must be `0` for this type (AV2 v1.0.0 § 6.2.2).
     #[must_use]
     pub const fn requires_base_temporal_and_embedded_layer(self) -> bool {
         matches!(
@@ -487,8 +479,7 @@ impl ObuType {
         )
     }
 
-    /// `true` if `obu_tlayer_id` must be `0` for this type (AV2 v1.0.0 § 6.2.2:
-    /// `OBU_CLOSED_LOOP_KEY`, `OBU_OPEN_LOOP_KEY`, `OBU_SWITCH`, `OBU_RAS_FRAME`).
+    /// `true` if `obu_tlayer_id` must be `0` for this type (AV2 v1.0.0 § 6.2.2: `OBU_CLOSED_LOOP_KEY`, `OBU_OPEN_LOOP_KEY`, `OBU_SWITCH`, `OBU_RAS_FRAME`).
     #[must_use]
     pub const fn requires_base_temporal_layer(self) -> bool {
         matches!(
@@ -501,14 +492,12 @@ impl ObuType {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn raw_round_trips_for_all_values() {
         for raw in 0u8..=31 {
             assert_eq!(ObuType::from_raw(raw).raw(), raw);
         }
     }
-
     #[test]
     fn reserved_values() {
         assert_eq!(ObuType::from_raw(0), ObuType::Reserved0);
@@ -516,14 +505,12 @@ mod tests {
         assert!(ObuType::from_raw(31).is_reserved());
         assert!(!ObuType::SequenceHeader.is_reserved());
     }
-
     #[test]
     fn global_xlayer_constant() {
         assert_eq!(GLOBAL_XLAYER_ID.get(), 31);
         assert!(GLOBAL_XLAYER_ID.is_global());
         assert!(!ExtendedLayerId::from_bits(0).is_global());
     }
-
     #[test]
     fn checked_constructors_enforce_field_widths() {
         assert_eq!(
@@ -542,21 +529,17 @@ mod tests {
         );
         assert!(ExtendedLayerId::try_new(32).is_none());
     }
-
     #[test]
     fn helper_predicates_match_spec() {
         assert!(ObuType::Msdo.requires_global_xlayer());
         assert!(ObuType::TemporalDelimiter.requires_global_xlayer());
         assert!(!ObuType::SequenceHeader.requires_global_xlayer());
-
         assert!(ObuType::RegularTileGroup.is_tile_group());
         assert!(ObuType::Switch.is_tile_group());
         assert!(!ObuType::SequenceHeader.is_tile_group());
-
         assert!(ObuType::SequenceHeader.is_extensible_obu());
         assert!(ObuType::AtlasSegment.is_extensible_obu());
         assert!(!ObuType::TemporalDelimiter.is_extensible_obu());
-
         assert!(ObuType::AtlasSegment.requires_base_temporal_and_embedded_layer());
         assert!(ObuType::ClosedLoopKey.requires_base_temporal_layer());
         assert!(ObuType::Padding.permits_global_xlayer());

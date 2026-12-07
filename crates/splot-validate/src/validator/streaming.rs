@@ -2,12 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Streaming, `Read`-based validation (`INFRA-VALIDATE-STREAMING-READER`).
-//!
-//! [`validate_reader_with_options`] drives a [`TemporalUnitReader`] one temporal
-//! unit at a time, feeding OBUs through the same per-OBU engine as the in-memory
-//! path ([`super::runner::process_obu`]) and emitting deferred diagnostics in the
-//! exact order [`super::runner::validate_bytes_with_options`] uses. Peak input
-//! memory is bounded to one unit instead of the whole stream.
 
 use std::fmt;
 use std::io::Read;
@@ -26,9 +20,6 @@ use super::{
 };
 
 /// A streaming-validation failure that is **not** a bitstream conformance finding.
-///
-/// Truncated and malformed bitstreams remain `ValidationReport` diagnostics (never
-/// an error); only a genuine reader I/O failure or an over-cap unit aborts.
 #[derive(Debug)]
 pub enum StreamValidateError {
     /// A non-EOF I/O error from the underlying reader.
@@ -136,7 +127,6 @@ fn run_stream<R: Read>(
     let mut report = ValidationReport::new();
     let mut context = ValidatorContext::with_options(options);
     let mut terminal_diagnostic = None;
-
     execution.completion = 'stream: loop {
         if should_cancel() {
             break ValidationCompletion::Cancelled;
@@ -177,7 +167,6 @@ fn run_stream<R: Read>(
                 });
             }
         };
-
         let mut cursor = AnnexBObuCursor::new(bytes, offset);
         while cursor.has_remaining() {
             if should_cancel() {
@@ -217,7 +206,6 @@ fn run_stream<R: Read>(
             }
         }
     };
-
     if matches!(execution.completion, ValidationCompletion::EndOfInput) && should_cancel() {
         execution.completion = ValidationCompletion::Cancelled;
     }
@@ -229,11 +217,9 @@ fn run_stream<R: Read>(
         context.finish(options, &mut report);
         execution.coverage.finalized = true;
     }
-
     if let Some(diagnostic) = terminal_diagnostic {
         report.push(diagnostic);
     }
-
     if let Some(limits) = limits {
         retain_findings(&mut execution, &mut report, limits.max_diagnostics);
     } else {
@@ -245,13 +231,10 @@ fn run_stream<R: Read>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
-
+    use crate::validator::Validator;
     use proptest::prelude::*;
     use splot_core::ivf::{IvfHeader, write_ivf_frame, write_ivf_header};
-
-    use crate::validator::Validator;
-
+    use std::io::Cursor;
     fn signature(report: &ValidationReport) -> Vec<String> {
         report
             .diagnostics
@@ -259,9 +242,6 @@ mod tests {
             .map(std::string::ToString::to_string)
             .collect()
     }
-
-    /// Streams `data` with an unbounded cap so the comparison is pure equivalence
-    /// (never aborted by the size cap).
     fn streamed_signature(data: &[u8]) -> Vec<String> {
         let reader =
             TemporalUnitReader::with_max_unit_bytes(Cursor::new(data.to_vec()), usize::MAX);
@@ -274,7 +254,6 @@ mod tests {
         .expect("cursor never errors");
         signature(&report)
     }
-
     fn assert_equivalent(data: &[u8]) {
         let in_memory = Validator::new(false).validate_bytes(data);
         assert_eq!(
@@ -283,7 +262,6 @@ mod tests {
             "stream/in-memory mismatch for input {data:02X?}"
         );
     }
-
     fn ivf(frames: &[&[u8]]) -> Vec<u8> {
         let mut bytes = Vec::new();
         write_ivf_header(
@@ -296,7 +274,6 @@ mod tests {
         }
         bytes
     }
-
     #[test]
     fn equivalent_on_curated_cases() {
         let mut cases: Vec<Vec<u8>> = vec![
@@ -316,26 +293,21 @@ mod tests {
         cases.push(ivf(&[&[0x01, 0x08, 0x02, 0x04, 0xAB]]));
         cases.push(ivf(&[&[0x02, 0x88, 0x05]])); // frame OBU producing an error diag
         cases.push(ivf(&[&[0x05, 0x08]])); // Annex B error inside a frame payload
-
         let mut truncated_header = ivf(&[]);
         truncated_header.extend_from_slice(&[0x05, 0x00]);
         cases.push(truncated_header);
-
         let mut trailing = ivf(&[&[0x01, 0x08]]);
         trailing.extend_from_slice(&[0x05, 0x00]);
         cases.push(trailing);
-
         let mut truncated_payload = ivf(&[&[0x01, 0x08]]);
         truncated_payload.extend_from_slice(&5u32.to_le_bytes());
         truncated_payload.extend_from_slice(&0u64.to_le_bytes());
         truncated_payload.extend_from_slice(&[0x01, 0x08]);
         cases.push(truncated_payload);
-
         for case in &cases {
             assert_equivalent(case);
         }
     }
-
     #[test]
     fn validate_reader_matches_validate_bytes_via_default_cap() {
         let data = ivf(&[&[0x01, 0x08]]);
@@ -348,7 +320,6 @@ mod tests {
             signature(&validator.validate_bytes(&data))
         );
     }
-
     #[test]
     fn over_cap_unit_is_a_reader_error_not_a_diagnostic() {
         let mut data = vec![0xE8, 0x07];
@@ -370,7 +341,6 @@ mod tests {
             }
         ));
     }
-
     fn evidence(reader: impl Read, max_diagnostics: usize) -> ValidationExecution {
         Validator::new(false).validate_reader_with_evidence(
             reader,
@@ -383,7 +353,6 @@ mod tests {
             || false,
         )
     }
-
     #[test]
     fn evidence_records_bounded_findings_and_counts_all_severities() {
         let data = [0x02, 0x88, 0x05, 0x02, 0x88, 0x05];
@@ -407,7 +376,6 @@ mod tests {
         assert_eq!(execution.counts.warnings, legacy.warnings().count());
         assert!(execution.counts.errors > 1);
     }
-
     #[test]
     fn evidence_distinguishes_terminal_and_recoverable_framing_errors() {
         let data = [0x02, 0x88, 0x05, 0x05, 0x08];
@@ -423,7 +391,6 @@ mod tests {
         );
         assert_eq!(execution.coverage.malformed_units, 1);
         assert!(!execution.coverage.finalized);
-
         let data = ivf(&[&[0x05, 0x08], &[0x01, 0x08]]);
         let execution = evidence(data.as_slice(), 16);
         assert!(matches!(
@@ -438,7 +405,6 @@ mod tests {
         assert_eq!(execution.coverage.malformed_units, 1);
         assert!(execution.coverage.finalized);
     }
-
     #[test]
     fn evidence_keeps_the_trailing_ivf_warning_without_finalizing() {
         let mut data = ivf(&[&[0x01, 0x08]]);
@@ -455,15 +421,12 @@ mod tests {
         assert_eq!(warning.rule_id, "ivf/trailing-partial-frame-header");
         assert_eq!(warning.byte_offset, Some(ByteOffset::new(47)));
     }
-
     struct FailingRead;
-
     impl Read for FailingRead {
         fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
             Err(std::io::Error::other("read failed"))
         }
     }
-
     #[test]
     fn evidence_retains_the_prefix_after_limits_io_failure_and_cancellation() {
         let data = [0x02, 0x88, 0x05, 0x02, 0x88, 0x05];
@@ -481,7 +444,6 @@ mod tests {
         assert_eq!(execution.coverage.checked_obus, 2);
         assert!(!execution.coverage.finalized);
         assert!(execution.counts.errors > 0);
-
         let execution = evidence(data.as_slice().chain(FailingRead), 16);
         assert!(matches!(
             execution.completion,
@@ -490,7 +452,6 @@ mod tests {
         assert_eq!(execution.coverage.checked_obus, 2);
         assert!(!execution.coverage.finalized);
         assert!(execution.counts.errors > 0);
-
         let mut polls = 0;
         let execution = Validator::new(false).validate_reader_with_evidence(
             data.as_slice(),
@@ -513,7 +474,6 @@ mod tests {
         assert!(!execution.coverage.finalized);
         assert!(execution.counts.errors > 0);
     }
-
     #[test]
     fn cancellation_stops_before_parsing_the_next_obu_in_an_ivf_record() {
         let data = ivf(&[&[0x02, 0x88, 0x05, 0x05, 0x08]]);
@@ -539,7 +499,6 @@ mod tests {
         assert_eq!(execution.coverage.malformed_units, 0);
         assert!(execution.counts.errors > 0);
     }
-
     #[test]
     fn cancellation_at_end_of_input_skips_finalization() {
         let mut polls = 0;
@@ -562,7 +521,6 @@ mod tests {
         ));
         assert!(!execution.coverage.finalized);
     }
-
     #[test]
     fn obu_limit_keeps_checked_prefix_and_skips_finalization() {
         let data = ivf(&[&[0x02, 0x88, 0x05, 0x01, 0x08]]);
@@ -583,7 +541,6 @@ mod tests {
         assert!(!execution.coverage.finalized);
         assert!(execution.report.diagnostics.is_empty());
         assert!(execution.counts.errors > 0);
-
         let data = ivf(&[&[0x02, 0x88, 0x05]]);
         let execution =
             validator.validate_reader_with_evidence(data.as_slice(), &options, limits, || false);
@@ -594,19 +551,13 @@ mod tests {
         assert_eq!(execution.coverage.checked_obus, 1);
         assert!(execution.coverage.finalized);
     }
-
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
-
-        /// Streaming must produce byte-identical reports to the in-memory path for
-        /// arbitrary raw input.
         #[test]
         fn streamed_matches_in_memory(data in proptest::collection::vec(any::<u8>(), 0..512)) {
             let in_memory = Validator::new(false).validate_bytes(&data);
             prop_assert_eq!(streamed_signature(&data), signature(&in_memory));
         }
-
-        /// Same guarantee for arbitrary DKIF-prefixed (IVF) input.
         #[test]
         fn streamed_matches_in_memory_ivf(tail in proptest::collection::vec(any::<u8>(), 0..512)) {
             let mut data = b"DKIF".to_vec();

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 #[test]
@@ -400,16 +402,11 @@ fn film_grain_seq_obu() -> Vec<u8> {
 
 pub(in crate::validator::tests) fn clk_intra_frame_applying_grain(fgm_id: u8) -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.bit(1);
-    fb.zeros(5);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), bit(1) }
+    crate::validator::tests::fixtures::tbits! { fb; zeros(5) }
     intra_structure_tail(&mut fb, 0);
-    fb.zeros(3);
-    fb.bit(1);
-    fb.f(u32::from(fgm_id), 3);
-    fb.f(0, 16);
+    crate::validator::tests::fixtures::tbits! { fb; zeros(3), bit(1), f(u32::from(fgm_id), 3) }
+    crate::validator::tests::fixtures::tbits! { fb; f(0, 16) }
     annex_b_obu(CLK_HEADER, &fb.into_bytes())
 }
 

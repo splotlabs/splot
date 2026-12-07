@@ -3,16 +3,9 @@
 
 //! The committed fixture-manifest gate (`cargo xtask check-fixtures`).
 //!
-//! Verifies that the hand-crafted `tests/fixtures/*.av2` corpus and its
-//! `tests/fixtures/MANIFEST.toml` agree: every committed fixture is listed exactly
-//! once, exists, and matches its recorded `sha256`, with unique `name`/`path` and a
-//! `category` consistent with `expect`. The check is hermetic — it reads files and
-//! computes SHA-256 only; it never spawns the validator, invokes a decoder, or
-//! touches the network. The `expect` outcomes are separately verified against the
-//! real validator in-process by `crates/splot-cli/tests/fixture_manifest.rs`.
+//! Verifies that the hand-crafted `tests/fixtures/*.av2` corpus and its `tests/fixtures/MANIFEST.toml` agree: every committed fixture is listed exactly once, exists, and matches its recorded `sha256`, with unique `name`/`path` and a `category` consistent with `expect`. The check is hermetic — it reads files and computes SHA-256 only; it never spawns the validator, invokes a decoder, or touches the network. The `expect` outcomes are separately verified against the real validator in-process by `crates/splot-cli/tests/fixture_manifest.rs`.
 //!
-//! Mirrors the manifest schema of [`crate::conformance`] and the problem-count
-//! reporting style of the spec-mirror gate.
+//! Mirrors the manifest schema of [`crate::conformance`] and the problem-count reporting style of the spec-mirror gate.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -22,8 +15,7 @@ use serde::Deserialize;
 
 use crate::util::{run_git, sha256_hex};
 
-/// The canonical parse-error rule id: the sole `diagnostics` entry a
-/// `parse-error` fixture's `expect` arm must contain.
+/// The canonical parse-error rule id: the sole `diagnostics` entry a `parse-error` fixture's `expect` arm must contain.
 const PARSE_ERROR_RULE_ID: &str = "bitstream/parse-error";
 
 /// The manifest root: an array of `[[fixture]]` entries.
@@ -62,8 +54,7 @@ enum Category {
     ParseError,
 }
 
-/// The expected validation outcome. `expect = "clean"` deserializes from the bare
-/// string; `expect = { diagnostics = [...] }` from the table.
+/// The expected validation outcome. `expect = "clean"` deserializes from the bare string; `expect = { diagnostics = [...] }` from the table.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum Expect {
@@ -87,8 +78,7 @@ fn is_sha256_hex(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Validates one entry's metadata (format + category/expect consistency) without
-/// touching the filesystem. Returns a problem string per defect.
+/// Validates one entry's metadata (format + category/expect consistency) without touching the filesystem. Returns a problem string per defect.
 fn validate_metadata(entry: &FixtureEntry) -> Vec<String> {
     let mut problems = Vec::new();
     let label = if entry.name.is_empty() {
@@ -130,8 +120,7 @@ fn validate_metadata(entry: &FixtureEntry) -> Vec<String> {
     problems
 }
 
-/// Enforces that `category` matches the shape of `expect` (see the manifest schema
-/// comment). Returns a problem string when they disagree.
+/// Enforces that `category` matches the shape of `expect` (see the manifest schema comment). Returns a problem string when they disagree.
 fn category_expect_consistency(label: &str, category: Category, expect: &Expect) -> Option<String> {
     let is_parse_error_set = matches!(
         expect,
@@ -160,32 +149,26 @@ fn category_expect_consistency(label: &str, category: Category, expect: &Expect)
     }
 }
 
-/// Verifies `tests/fixtures/` against `tests/fixtures/MANIFEST.toml`: presence,
-/// SHA-256, uniqueness, metadata/category consistency, and no orphan committed
-/// `.av2` files. Hermetic (no validator, no decoder, no network).
+/// Verifies `tests/fixtures/` against `tests/fixtures/MANIFEST.toml`: presence, SHA-256, uniqueness, metadata/category consistency, and no orphan committed `.av2` files. Hermetic (no validator, no decoder, no network).
 pub(crate) fn check_fixtures(root: &Path) -> Result<()> {
     let fixtures_dir = root.join("tests").join("fixtures");
     let manifest_path = fixtures_dir.join("MANIFEST.toml");
     let manifest: Manifest = crate::util::load_toml(&manifest_path)?;
-
     if manifest.fixture.is_empty() {
         bail!(
             "manifest {} has no [[fixture]] entries",
             manifest_path.display()
         );
     }
-
     let tracked: BTreeSet<String> = run_git(root, &["ls-files", "tests/fixtures"])?
         .lines()
         .filter_map(|line| line.trim().strip_prefix("tests/fixtures/"))
         .filter(|rel| std::path::Path::new(rel).extension() == Some(std::ffi::OsStr::new("av2")))
         .map(str::to_owned)
         .collect();
-
     let mut problems: Vec<String> = Vec::new();
     let mut seen_names: BTreeSet<&str> = BTreeSet::new();
     let mut seen_paths: BTreeSet<&str> = BTreeSet::new();
-
     for entry in &manifest.fixture {
         problems.extend(validate_metadata(entry));
         if !entry.name.is_empty() && !seen_names.insert(entry.name.as_str()) {
@@ -222,7 +205,6 @@ pub(crate) fn check_fixtures(root: &Path) -> Result<()> {
             )),
         }
     }
-
     for rel in &tracked {
         if !seen_paths.contains(rel.as_str()) {
             problems.push(format!(
@@ -230,7 +212,6 @@ pub(crate) fn check_fixtures(root: &Path) -> Result<()> {
             ));
         }
     }
-
     if problems.is_empty() {
         eprintln!("check-fixtures: ok ({} fixture(s))", manifest.fixture.len());
         Ok(())
@@ -250,7 +231,6 @@ fn short(hash: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn entry(category: Category, expect: Expect) -> FixtureEntry {
         FixtureEntry {
             name: "x".to_owned(),
@@ -261,17 +241,14 @@ mod tests {
             expect,
         }
     }
-
     fn clean() -> Expect {
         Expect::Clean(CleanTag::Clean)
     }
-
     fn diags(ids: &[&str]) -> Expect {
         Expect::Diagnostics {
             diagnostics: ids.iter().map(|s| (*s).to_owned()).collect(),
         }
     }
-
     #[test]
     fn sha256_hex_format() {
         assert!(is_sha256_hex(&"a".repeat(64)));
@@ -280,7 +257,6 @@ mod tests {
         assert!(!is_sha256_hex(&"A".repeat(64))); // uppercase rejected
         assert!(!is_sha256_hex(&"g".repeat(64))); // non-hex rejected
     }
-
     #[test]
     fn consistent_categories_pass() {
         assert!(validate_metadata(&entry(Category::Valid, clean())).is_empty());
@@ -299,7 +275,6 @@ mod tests {
             .is_empty()
         );
     }
-
     #[test]
     fn inconsistent_categories_are_flagged() {
         assert!(!validate_metadata(&entry(Category::Valid, diags(&["x/y"]))).is_empty());
@@ -320,15 +295,12 @@ mod tests {
         );
         assert!(!validate_metadata(&entry(Category::ValidationError, clean())).is_empty());
     }
-
     #[test]
     fn empty_diagnostics_set_is_flagged() {
         assert!(!validate_metadata(&entry(Category::ValidationError, diags(&[]))).is_empty());
     }
-
     #[test]
     fn non_bare_paths_are_flagged() {
-        // A bare filename is fine.
         assert!(validate_metadata(&entry(Category::Valid, clean())).is_empty());
         for bad in ["./conformant.av2", "sub/x.av2", "../x.av2", ".hidden.av2"] {
             let mut e = entry(Category::Valid, clean());
@@ -339,7 +311,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn manifest_parses_both_expect_arms() -> Result<()> {
         let text = r#"

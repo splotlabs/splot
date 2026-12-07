@@ -5,12 +5,9 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// A monotonic progress watermark readers poll. Raising it wakes the row
-/// scheduler the publishing thread works for, whose frames re-read the value
-/// when they claim rows.
+/// A monotonic progress watermark readers poll. Raising it wakes the row scheduler the publishing thread works for, whose frames re-read the value when they claim rows.
 ///
-/// A failed producer publishes [`WatermarkCell::FAILED`] so every dependent is
-/// admitted and can observe the producer's failure state.
+/// A failed producer publishes [`WatermarkCell::FAILED`] so every dependent is admitted and can observe the producer's failure state.
 #[derive(Debug, Default)]
 pub struct WatermarkCell {
     value: AtomicUsize,
@@ -50,7 +47,6 @@ impl WatermarkCell {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn publish_is_monotonic_and_reset_clears_a_failure() {
         let mut cell = WatermarkCell::new();

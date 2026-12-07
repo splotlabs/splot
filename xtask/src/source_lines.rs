@@ -38,17 +38,14 @@ pub(crate) fn check_source_lines(root: &Path) -> Result<()> {
             lines: physical_line_count(&contents),
         });
     }
-
     let report = evaluate_source_lines(&counts);
     emit_report(&report);
-
     if !report.hard_violations.is_empty() {
         bail!(
             "check-source-lines: {} hard violation(s)",
             report.hard_violations.len()
         );
     }
-
     eprintln!(
         "check-source-lines: ok ({} file(s), {} advisory warning(s))",
         counts.len(),
@@ -106,27 +103,23 @@ fn normalize_source_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn file(path: &str, lines: usize) -> SourceFileLineCount {
         SourceFileLineCount {
             path: path.to_owned(),
             lines,
         }
     }
-
     #[test]
     fn soft_warning_does_not_create_hard_violation() {
         let report = evaluate_source_lines(&[file("src/lib.rs", SOFT_LINE_LIMIT + 1)]);
         assert_eq!(report.soft_warnings, vec![file("src/lib.rs", 1_001)]);
         assert!(report.hard_violations.is_empty());
     }
-
     #[test]
     fn hard_cap_fails() {
         let report = evaluate_source_lines(&[file("src/lib.rs", HARD_LINE_LIMIT + 1)]);
         assert_eq!(report.hard_violations, vec![file("src/lib.rs", 2_501)]);
     }
-
     #[test]
     fn limits_are_inclusive_and_paths_are_normalized() {
         let report = evaluate_source_lines(&[
@@ -139,7 +132,6 @@ mod tests {
         );
         assert!(report.hard_violations.is_empty());
     }
-
     #[test]
     fn physical_line_count_counts_final_unterminated_line() {
         assert_eq!(physical_line_count(""), 0);

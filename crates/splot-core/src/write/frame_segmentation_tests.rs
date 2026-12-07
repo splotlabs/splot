@@ -11,18 +11,15 @@ mod tests {
     use crate::segment::{SegmentFeature, SegmentInfo};
     use crate::span::ByteOffset;
     use crate::test_bits::Bits;
-
     fn no_seq_info_view(max_segments: u8) -> SequenceSegmentConfig {
         SequenceSegmentConfig {
             enable_ext_seg: max_segments == 16, max_segments,
             seq_seg_info_present_flag: false, seq_allow_seg_info_change: None, segment_info: None,
         }
     }
-
     fn parse(bytes: &[u8], seq: &SequenceSegmentConfig, mfh: Option<&MultiFrameHeaderRecord>) -> SegmentationParams {
         parse_segmentation_params(&mut BitReader::new(bytes, ByteOffset::new(0)), seq, mfh).unwrap()
     }
-
     fn alt_q_segment_two() -> SegmentationParams {
         let mut features = ALL_DISABLED;
         features[2][0] = SegmentFeature { enabled: true, data: -100 };
@@ -32,14 +29,12 @@ mod tests {
             seg_id_pre_skip: false, last_active_seg_id: 2,
         }
     }
-
     fn write_coded_map(params: &SegmentationParams, is_switch: bool) -> WriteResult<Vec<u8>> {
         let mut w = BitWriter::new();
         let seg = no_seq_info_view(8);
         write_inter_segmentation_params(&mut w, params, (&seg, None), Some(is_switch))?;
         Ok(w.into_bytes())
     }
-
     #[test]
     fn segmentation_round_trips_and_rejections() {
         let seg = no_seq_info_view(8);
@@ -48,7 +43,6 @@ mod tests {
         let mut w = BitWriter::new();
         write_segmentation_params(&mut w, &disabled, &seg, None).unwrap();
         assert_eq!(parse(&w.into_bytes(), &seg, None), disabled);
-
         let mut seq_features = ALL_DISABLED;
         seq_features[0][0] = SegmentFeature { enabled: true, data: 20 };
         let info = SegmentInfo { num_segments: 8, features: seq_features };
@@ -61,7 +55,6 @@ mod tests {
         let mut w = BitWriter::new();
         write_segmentation_params(&mut w, &p, &inherited, None).unwrap();
         assert_eq!(parse(&w.into_bytes(), &inherited, None), p);
-
         let mut mfh = MultiFrameHeaderRecord::minimal(MfhId::from_raw(1), SequenceHeaderId::ZERO);
         mfh.mfh_seg_info_present_flag = true;
         mfh.mfh_ext_seg_flag = Some(false);
@@ -72,16 +65,13 @@ mod tests {
         let mut w = BitWriter::new();
         write_segmentation_params(&mut w, &mp, &seg, Some(&mfh)).unwrap();
         assert_eq!(parse(&w.into_bytes(), &seg, Some(&mfh)), mp);
-
         let mut bad = alt_q_segment_two(); bad.last_active_seg_id = 7;
         let mut w = BitWriter::new();
         assert!(write_segmentation_params(&mut w, &bad, &seg, None).is_err() && w.bit_len() == 0);
-
         let mut bad_map = alt_q_segment_two(); bad_map.segmentation_update_map = false;
         let mut w = BitWriter::new();
         assert!(write_segmentation_params(&mut w, &bad_map, &seg, None).is_err() && w.bit_len() == 0);
     }
-
     #[test]
     fn coded_map_flags_follow_the_feature_data() {
         let mut bits = Bits::default();
@@ -99,7 +89,6 @@ mod tests {
         let seg = no_seq_info_view(8);
         write_inter_segmentation_params(&mut switch, &params, (&seg, None), Some(true)).unwrap();
         assert_eq!(switch.bit_len(), 36);
-
         let mut bad_temporal = params; bad_temporal.segmentation_temporal_update = true;
         assert!(write_coded_map(&bad_temporal, true).is_err());
         bad_temporal.segmentation_update_map = false;

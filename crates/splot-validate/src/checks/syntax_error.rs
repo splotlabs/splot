@@ -217,7 +217,6 @@ pub(crate) fn payload_parse_error_diagnostic(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn syntax_error_diagnostic_maps_known_error_families() {
         let cases = [

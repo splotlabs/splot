@@ -86,9 +86,7 @@ pub struct BlockEvidenceRequest {
 }
 
 impl BlockEvidenceRequest {
-    /// Selects the first matching coded OBU and a region in coded luma coordinates.
-    /// The byte budget counts records, coefficients and stage samples. It
-    /// includes spare capacity. Zero stops before the first record.
+    /// Selects the first matching coded OBU and a region in coded luma coordinates. The byte budget counts records, coefficients and stage samples. It includes spare capacity. Zero stops before the first record.
     ///
     /// Return promptly from the predicate. Do not call this decoder or panic.
     #[must_use]
@@ -114,9 +112,7 @@ impl BlockEvidenceRequest {
         }
     }
 
-    /// Selects at most this number of matching coded frames, in decode order.
-    /// The record and byte budgets apply to the full range. A range stops when
-    /// a selected frame exceeds a budget. The frame limit also bounds report metadata.
+    /// Selects at most this number of matching coded frames, in decode order. The record and byte budgets apply to the full range. A range stops when a selected frame exceeds a budget. The frame limit also bounds report metadata.
     #[must_use]
     pub const fn with_frame_limit(mut self, frames: NonZeroUsize) -> Self {
         self.frame_limit = frames;
@@ -145,10 +141,7 @@ impl BlockEvidenceRequest {
         self
     }
 
-    /// Captures sample stages for one plane. The region uses native plane coordinates.
-    /// The decoder intersects the region with the visible plane. The byte budget
-    /// counts allocated sample storage. The event budget applies to structural records.
-    /// The selected frame uses ordered reconstruction before its filter stages.
+    /// Captures sample stages for one plane. The region uses native plane coordinates. The decoder intersects the region with the visible plane. The byte budget counts allocated sample storage. The event budget applies to structural records. The selected frame uses ordered reconstruction before its filter stages.
     #[must_use]
     pub fn with_stage_samples(mut self, plane: PlaneId, region: PlaneRect) -> Self {
         self.stage_samples = Some((plane, region));
@@ -161,8 +154,7 @@ impl BlockEvidenceRequest {
 
     /// Selects one transform and includes its exact coefficient grids.
     ///
-    /// The byte budget includes both grids, at most 8192 bytes in total.
-    /// The scan borrows a static table. It consumes no allocation budget.
+    /// The byte budget includes both grids, at most 8192 bytes in total. The scan borrows a static table. It consumes no allocation budget.
     #[must_use]
     pub fn with_transform_coefficients(self, transform: BlockTransformId) -> Self {
         let mut request = self.with_transform_details(transform);
@@ -170,9 +162,7 @@ impl BlockEvidenceRequest {
         request
     }
 
-    /// Collects symbols from one exact block or transform within each selected frame.
-    /// The exact selection replaces the region filter. The event and byte
-    /// budgets apply to the symbol records.
+    /// Collects symbols from one exact block or transform within each selected frame. The exact selection replaces the region filter. The event and byte budgets apply to the symbol records.
     #[must_use]
     pub fn with_entropy(mut self, scope: BlockEntropyScope) -> Self {
         self.entropy = Some(scope);
@@ -183,20 +173,14 @@ impl BlockEvidenceRequest {
         self
     }
 
-    /// Starts the [`Self::with_entropy`] capture at this scope ordinal in each
-    /// selected frame. Reads that begin earlier are not recorded and use no
-    /// budget. Ordinals stay absolute. A start at or after the end ordinal gives
-    /// no symbols. To continue a truncated capture, start at the last symbol's
-    /// ordinal plus its bypass bit count (one for a CDF read).
+    /// Starts the [`Self::with_entropy`] capture at this scope ordinal in each selected frame. Reads that begin earlier are not recorded and use no budget. Ordinals stay absolute. A start at or after the end ordinal gives no symbols. To continue a truncated capture, start at the last symbol's ordinal plus its bypass bit count (one for a CDF read).
     #[must_use]
     pub const fn with_entropy_start(mut self, ordinal: u64) -> Self {
         self.entropy_start = ordinal;
         self
     }
 
-    /// Cancels capture when the predicate returns true.
-    /// The decoder continues normal decoding. The predicate may run on a worker.
-    /// Return promptly from the predicate. Do not call this decoder or panic.
+    /// Cancels capture when the predicate returns true. The decoder continues normal decoding. The predicate may run on a worker. Return promptly from the predicate. Do not call this decoder or panic.
     #[must_use]
     pub fn with_cancellation(
         mut self,
@@ -247,8 +231,7 @@ pub struct BlockEvidenceFrame {
 pub struct BlockEvidenceRecord {
     /// The node the record describes.
     pub id: BlockEvidenceId,
-    /// The containing partition, if this record describes a child node.
-    /// Supplemental motion records omit the parent.
+    /// The containing partition, if this record describes a child node. Supplemental motion records omit the parent.
     pub parent: Option<BlockEvidenceId>,
     /// The intersection with the visible picture, in coded luma coordinates.
     pub visible: Option<PlaneRect>,
@@ -312,8 +295,7 @@ impl BlockEvidenceCapture {
         self.0.state.lock().finished
     }
 
-    /// Takes the next available report in coded order. Returns `None` when
-    /// no report is ready. Drain the decoder to finish a range that remains open.
+    /// Takes the next available report in coded order. Returns `None` when no report is ready. Drain the decoder to finish a range that remains open.
     #[must_use]
     pub fn take(&self) -> Option<BlockEvidenceReport> {
         let mut state = self.0.state.lock();
@@ -368,7 +350,6 @@ impl BlockEvidenceState {
             .as_ref()
             .is_some_and(|cancelled| cancelled())
     }
-
     pub(crate) fn select(
         self: &Arc<Self>,
         provenance: PictureProvenance,
@@ -399,7 +380,6 @@ impl BlockEvidenceState {
         });
         Some(Arc::clone(self))
     }
-
     pub(crate) fn start_walk(
         self: &Arc<Self>,
         visible: PlaneRect,
@@ -429,7 +409,6 @@ impl BlockEvidenceState {
             subsampling,
         }
     }
-
     pub(crate) fn finish(&self, decoded: bool) {
         if self.state.lock().finished {
             return;
@@ -522,7 +501,6 @@ impl BlockEvidenceState {
         }
         state.last_report = Some(report);
     }
-
     pub(crate) fn finish_frame(&self, frame: &crate::pipeline::PipelineFrame) {
         let matches = {
             let state = self.state.lock();
@@ -550,15 +528,12 @@ impl BlockEvidenceState {
             self.complete(decoded, false, self.cancelled());
         }
     }
-
     pub(crate) fn captures_stages(&self) -> bool {
         self.request.stage_samples.is_some()
     }
-
     pub(crate) fn stage_capture(self: &Arc<Self>) -> Option<Arc<Self>> {
         self.captures_stages().then(|| Arc::clone(self))
     }
-
     pub(crate) fn stage_region(&self) -> Option<(PlaneId, PlaneRect)> {
         if self.stopped.load(Ordering::Relaxed) {
             return None;
@@ -569,7 +544,6 @@ impl BlockEvidenceState {
             .as_ref()
             .map(|samples| (samples.plane, samples.region))
     }
-
     pub(crate) fn record_stage(
         &self,
         stage: DecodeStage,
@@ -701,7 +675,6 @@ impl BlockEvidenceTile<'_> {
     fn node_id(self, call: TilePartitionCall) -> Option<BlockEvidenceId> {
         BlockEvidenceId::of_call(self.tile, call)
     }
-
     pub(crate) fn record_partition(
         self,
         call: TilePartitionCall,
@@ -720,7 +693,6 @@ impl BlockEvidenceTile<'_> {
             );
         }
     }
-
     pub(crate) fn record_terminal_partition(
         self,
         call: TilePartitionCall,
@@ -730,7 +702,6 @@ impl BlockEvidenceTile<'_> {
             self.record_partition(call, parent, BlockPartition::None);
         }
     }
-
     pub(crate) fn record_block(
         self,
         frontier: &DecodeBlockFrontier,
@@ -755,11 +726,9 @@ impl BlockEvidenceTile<'_> {
             );
         }
     }
-
     pub(crate) fn wants_blocks(self) -> bool {
         self.recorder.state.request.entropy.is_none() && self.recorder.state.request.kind.blocks()
     }
-
     pub(crate) fn wants_transforms(self) -> bool {
         self.recorder.state.request.entropy.is_none()
             && self.recorder.state.request.kind.transforms()
@@ -776,7 +745,6 @@ impl BlockEvidenceTile<'_> {
         let [h, w] = frontier.b_size.num_4x4();
         self.id(tree, frontier.c * 4, frontier.r * 4, w * 4, h * 4)
     }
-
     pub(crate) fn record_motion(
         self,
         tree: BlockEvidenceTree,
@@ -792,7 +760,6 @@ impl BlockEvidenceTile<'_> {
             self.record(id, None, id.coded, BlockEvidenceData::Motion(motion));
         }
     }
-
     pub(crate) fn record_transform(
         self,
         frontier: &DecodeBlockFrontier,
@@ -913,7 +880,6 @@ fn intersection(first: PlaneRect, second: PlaneRect) -> Option<PlaneRect> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn record_storage_stays_within_the_byte_budget() {
         let limit = 33;

@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 #[test]
 fn metadata_timecode_seconds_out_of_range_is_flagged() {
     let mut bits = Bits::default();
-    bits.f(0, 5);
-    bits.bit(1);
-    bits.zeros(11);
-    bits.f(60, 6);
-    bits.zeros(16);
-    bits.align();
+    crate::validator::tests::fixtures::tbits! { bits; f(0, 5), bit(1), zeros(11), f(60, 6) }
+    crate::validator::tests::fixtures::tbits! { bits; zeros(16), align() }
     let payload = metadata_short_payload(0x00, 4, &bits.into_bytes());
     assert_err(
         &validate(&global_metadata_short_stream(&payload)),
@@ -27,14 +25,9 @@ pub(in crate::validator::tests) fn timecode_short_payload(
     hours: u32,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.f(0, 5);
-    bits.bit(1);
-    bits.zeros(11);
-    bits.f(seconds, 6);
-    bits.f(minutes, 6);
-    bits.f(hours, 5);
-    bits.f(0, 5);
-    bits.align();
+    crate::validator::tests::fixtures::tbits! { bits; f(0, 5), bit(1), zeros(11) }
+    crate::validator::tests::fixtures::tbits! { bits; f(seconds, 6), f(minutes, 6) }
+    crate::validator::tests::fixtures::tbits! { bits; f(hours, 5), f(0, 5), align() }
     metadata_short_payload(TIMECODE_SHORT_LAYER_GLOBAL, 4, &bits.into_bytes())
 }
 
@@ -94,22 +87,20 @@ pub(in crate::validator::tests) fn timecode_unit_bits(
         "hours_value requires minutes_value present (§ 5.17.7)"
     );
     let mut bits = Bits::default();
-    bits.zeros(8);
-    bits.f(n_frames, 9);
-    bits.bit(u8::from(seconds.is_some()));
+    crate::validator::tests::fixtures::tbits! { bits; zeros(8), f(n_frames, 9) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(seconds.is_some())) }
     if let Some(s) = seconds {
-        bits.f(s, 6);
-        bits.bit(u8::from(minutes.is_some()));
+        crate::validator::tests::fixtures::tbits! { bits; f(s, 6) }
+        crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(minutes.is_some())) }
         if let Some(m) = minutes {
-            bits.f(m, 6);
-            bits.bit(u8::from(hours.is_some()));
+            crate::validator::tests::fixtures::tbits! { bits; f(m, 6) }
+            crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(hours.is_some())) }
             if let Some(h) = hours {
                 bits.f(h, 5);
             }
         }
     }
-    bits.f(0, 5);
-    bits.align();
+    crate::validator::tests::fixtures::tbits! { bits; f(0, 5), align() }
     bits.into_bytes()
 }
 
@@ -243,7 +234,6 @@ fn timecode_basic_batch_2() {
             &timecode_flagged_payload(30, Some(0), Some(0), Some(0)),
         ));
         assert_err(&validate(&data), "metadata/timecode-n-frames-exceeds-rate");
-
         let data = obus![
             temporal_delimiter_obu(),
             annex_b_obu(0x04, &sequence_header_payload(0, 1)),

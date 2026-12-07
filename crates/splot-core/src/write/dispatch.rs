@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The unified complete-OBU payload writer (`ENC-BITSTREAM-WRITER`) — the inverse of
-//! [`crate::obu::dispatch_obu_payload`] + [`crate::obu::finish_obu_payload`].
+//! The unified complete-OBU payload writer (`ENC-BITSTREAM-WRITER`) — the inverse of [`crate::obu::dispatch_obu_payload`] + [`crate::obu::finish_obu_payload`].
 
 use crate::headers::padding::PaddingObu;
 use crate::obu::{ObuHeader, ParsedObu};
@@ -11,7 +10,10 @@ use crate::write::atlas_segment::write_atlas_segment;
 use crate::write::bit_writer::BitWriter;
 use crate::write::buffer_removal_timing::write_buffer_removal_timing;
 use crate::write::content_interpretation::write_content_interpretation;
-use crate::write::error::{WriteError, WriteResult};
+use crate::write::error::{
+    WriteError, WriteResult, reject_atlas, reject_brt, reject_ci, reject_fg, reject_lcr,
+    reject_meta, reject_mfh, reject_msdo, reject_ops, reject_qm, reject_seq,
+};
 use crate::write::film_grain::write_film_grain;
 use crate::write::layer_config_record::write_layer_config_record;
 use crate::write::metadata::{write_metadata_group_obu_flat, write_metadata_short_obu};
@@ -89,22 +91,13 @@ fn write_obu_payload_inner(
     if !writer.is_byte_aligned() {
         return Err(WriteError::WriterNotByteAligned);
     }
-
     let mut scratch = BitWriter::new();
     match payload {
         ParsedObu::TemporalDelimiter => {
-            if !passthrough.is_empty() {
-                return Err(WriteError::NonCanonicalMetadata {
-                    what: "temporal_delimiter_passthrough",
-                });
-            }
+            reject_meta(!passthrough.is_empty(), "temporal_delimiter_passthrough")?;
         }
         ParsedObu::SequenceHeader(header) => {
-            if !passthrough.is_empty() {
-                return Err(WriteError::NonCanonicalSequenceValue {
-                    what: "sequence_header_passthrough",
-                });
-            }
+            reject_seq(!passthrough.is_empty(), "sequence_header_passthrough")?;
             write_sequence_header(&mut scratch, header)?;
             write_generic_tail(&mut scratch, is_extensible)?;
         }
@@ -120,83 +113,47 @@ fn write_obu_payload_inner(
             write_generic_tail(&mut scratch, is_extensible)?;
         }
         ParsedObu::BufferRemovalTiming(brt) => {
-            if !passthrough.is_empty() {
-                return Err(WriteError::NonCanonicalBufferRemovalTiming {
-                    what: "passthrough",
-                });
-            }
+            reject_brt(!passthrough.is_empty(), "passthrough")?;
             write_buffer_removal_timing(&mut scratch, brt)?;
             write_generic_tail(&mut scratch, is_extensible)?;
         }
         ParsedObu::Msdo(msdo) => {
-            if !passthrough.is_empty() {
-                return Err(WriteError::NonCanonicalMsdo {
-                    what: "passthrough",
-                });
-            }
+            reject_msdo(!passthrough.is_empty(), "passthrough")?;
             write_msdo(&mut scratch, msdo)?;
             write_generic_tail(&mut scratch, is_extensible)?;
         }
         ParsedObu::OperatingPointSet(ops) => {
-            if !passthrough.is_empty() {
-                return Err(WriteError::NonCanonicalOperatingPointSet {
-                    what: "passthrough",
-                });
-            }
+            reject_ops(!passthrough.is_empty(), "passthrough")?;
             write_operating_point_set(&mut scratch, ops, obu_xlayer_id)?;
             write_generic_tail(&mut scratch, is_extensible)?;
         }
         ParsedObu::ContentInterpretation(ci) => {
-            if !passthrough.is_empty() {
-                return Err(WriteError::NonCanonicalContentInterpretation {
-                    what: "passthrough",
-                });
-            }
+            reject_ci(!passthrough.is_empty(), "passthrough")?;
             write_content_interpretation(&mut scratch, ci)?;
             write_generic_tail(&mut scratch, is_extensible)?;
         }
         ParsedObu::FilmGrain(fg) => {
-            if !passthrough.is_empty() {
-                return Err(WriteError::NonCanonicalFilmGrain {
-                    what: "passthrough",
-                });
-            }
+            reject_fg(!passthrough.is_empty(), "passthrough")?;
             write_film_grain(&mut scratch, fg)?;
             write_generic_tail(&mut scratch, is_extensible)?;
         }
         ParsedObu::AtlasSegment(atlas) => {
-            if !passthrough.is_empty() {
-                return Err(WriteError::NonCanonicalAtlasSegment {
-                    what: "passthrough",
-                });
-            }
+            reject_atlas(!passthrough.is_empty(), "passthrough")?;
             write_atlas_segment(&mut scratch, atlas)?;
             write_generic_tail(&mut scratch, is_extensible)?;
         }
         ParsedObu::MultiFrameHeader(mfh) => {
-            if !passthrough.is_empty() {
-                return Err(WriteError::NonCanonicalMultiFrameHeader {
-                    what: "passthrough",
-                });
-            }
+            reject_mfh(!passthrough.is_empty(), "passthrough")?;
             write_multi_frame_header(&mut scratch, mfh)?;
             write_generic_tail(&mut scratch, is_extensible)?;
         }
         ParsedObu::LayerConfigurationRecord(record) => {
-            if !passthrough.is_empty() {
-                return Err(WriteError::NonCanonicalLayerConfigRecord {
-                    what: "passthrough",
-                });
-            }
+            reject_lcr(!passthrough.is_empty(), "passthrough")?;
             write_layer_config_record(&mut scratch, record, obu_xlayer_id)?;
             write_generic_tail(&mut scratch, is_extensible)?;
         }
         ParsedObu::QuantizationMatrix(qm) => {
-            if !passthrough.is_empty() {
-                return Err(WriteError::NonCanonicalQuantizationMatrix {
-                    what: "passthrough",
-                });
-            }
+            reject_qm(!passthrough.is_empty(), "passthrough")?;
             write_quantizer_matrix(&mut scratch, qm)?;
             write_generic_tail(&mut scratch, is_extensible)?;
         }
@@ -222,16 +179,14 @@ fn write_padding_payload(
     padding: &PaddingObu,
     passthrough: &[u8],
 ) -> WriteResult<()> {
-    if padding.trailing_len == 0 && padding.padding_len != 0 {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "padding_trailing_len",
-        });
-    }
-    if passthrough.len() != padding.padding_len {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "padding_passthrough_len",
-        });
-    }
+    reject_meta(
+        padding.trailing_len == 0 && padding.padding_len != 0,
+        "padding_trailing_len",
+    )?;
+    reject_meta(
+        passthrough.len() != padding.padding_len,
+        "padding_passthrough_len",
+    )?;
     scratch.write_le(passthrough)?;
     if padding.trailing_len > 0 {
         let nb_bits = (padding.trailing_len as u64).saturating_mul(8);

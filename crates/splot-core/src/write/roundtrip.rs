@@ -1,32 +1,28 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The writer round-trip harness (`ENC-BITSTREAM-WRITER`): `parse → write → reparse` over the
-//! complete-OBU dispatch ([`crate::write::write_complete_obu`]).
+//! The writer round-trip harness (`ENC-BITSTREAM-WRITER`): `parse → write → reparse` over the complete-OBU dispatch ([`crate::write::write_complete_obu`]).
 
 use crate::annexb::parse_annex_b_obus;
 use crate::obu::{ObuHeader, ParsedObu, PayloadStatus};
 use crate::write::bit_writer::BitWriter;
 use crate::write::dispatch::write_complete_obu;
-use crate::write::error::{WriteError, WriteResult};
+use crate::write::error::{WriteError, WriteResult, reject_meta};
 use crate::write::metadata::{metadata_group_unit_passthrough_len, metadata_unit_passthrough_len};
 
 /// The result of round-tripping one OBU through [`roundtrip_obu`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoundtripOutcome {
-    /// The OBU was written via [`crate::write::write_complete_obu`] and reparsed to a model equal to
-    /// the input — a clean round-trip.
+    /// The OBU was written via [`crate::write::write_complete_obu`] and reparsed to a model equal to the input — a clean round-trip.
     RoundTripped,
-    /// A round-trip defect for a *parser-produced* model: a writer reject, an unrecoverable
-    /// passthrough, a reparse failure, or a header / model mismatch. `reason` names the class.
+    /// A round-trip defect for a *parser-produced* model: a writer reject, an unrecoverable passthrough, a reparse failure, or a header / model mismatch.
     Failed {
         /// A short, stable label for the failure class (for a fuzz panic message / test assertion).
         reason: &'static str,
     },
 }
 
-/// Recovers the opaque `passthrough` bytes needed to re-write `parsed` (parsed from `payload`) via
-/// [`crate::write::write_complete_obu`], sufficient for a *semantic* round-trip.
+/// Recovers the opaque `passthrough` bytes needed to re-write `parsed` (parsed from `payload`) via [`crate::write::write_complete_obu`], sufficient for a *semantic* round-trip.
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
@@ -63,11 +59,7 @@ fn slice_recover(payload: &[u8], len: usize) -> WriteResult<Vec<u8>> {
 }
 
 fn zero_fill_recover(payload: &[u8], len: usize) -> WriteResult<Vec<u8>> {
-    if len > payload.len() {
-        return Err(WriteError::NonCanonicalMetadata {
-            what: "roundtrip_passthrough_len",
-        });
-    }
+    reject_meta(len > payload.len(), "roundtrip_passthrough_len")?;
     Ok(vec![0u8; len])
 }
 
@@ -79,7 +71,6 @@ pub fn roundtrip_obu(header: &ObuHeader, payload: &[u8], parsed: &ParsedObu) -> 
             reason: "passthrough_unrecoverable",
         };
     };
-
     let mut complete_writer = BitWriter::new();
     if write_complete_obu(&mut complete_writer, header, parsed, &passthrough).is_err() {
         return RoundtripOutcome::Failed {
@@ -87,7 +78,6 @@ pub fn roundtrip_obu(header: &ObuHeader, payload: &[u8], parsed: &ParsedObu) -> 
         };
     }
     let complete = complete_writer.into_bytes();
-
     let Ok(total) = u32::try_from(complete.len()) else {
         return RoundtripOutcome::Failed {
             reason: "oversize_obu",
@@ -100,7 +90,6 @@ pub fn roundtrip_obu(header: &ObuHeader, payload: &[u8], parsed: &ParsedObu) -> 
         };
     }
     let bytes = framed.into_bytes();
-
     let Ok(obus) = parse_annex_b_obus(&bytes) else {
         return RoundtripOutcome::Failed {
             reason: "reparse_failed",

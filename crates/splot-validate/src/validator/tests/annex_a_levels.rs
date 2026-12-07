@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 pub(in crate::validator::tests) fn level_2_0_stream(width: u32, height: u32) -> Vec<u8> {
@@ -156,17 +158,12 @@ pub(in crate::validator::tests) fn ops_obu_with_profile_level_tier(
     high_tier: bool,
 ) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.zeros(5);
-    bits.f(1, 3);
-    bits.zeros(12);
-    bits.bit(1);
-    bits.zeros(3);
+    crate::validator::tests::fixtures::tbits! { bits; zeros(5), f(1, 3), zeros(12), bit(1) }
+    crate::validator::tests::fixtures::tbits! { bits; zeros(3) }
     let mut body = Bits::default();
-    body.f(profile_idc, 5);
-    body.f(level_idx, 5);
-    body.bit(u8::from(high_tier));
-    body.zeros(15);
-    body.align();
+    crate::validator::tests::fixtures::tbits! { body; f(profile_idc, 5), f(level_idx, 5) }
+    crate::validator::tests::fixtures::tbits! { body; bit(u8::from(high_tier)), zeros(15) }
+    crate::validator::tests::fixtures::tbits! { body; align() }
     let body_bytes = (body.bits.len() / 8) as u32;
     bits.f(body_bytes, 8);
     bits.bits.extend_from_slice(&body.bits);
@@ -203,7 +200,6 @@ fn annex_a_levels_batch_2() {
 fn frame_allocations_follow_the_whole_temporal_unit_and_descriptor_order() {
     use splot_core::annexb::parse_annex_b_obus;
     use splot_core::types::ObuType;
-
     let source = include_bytes!(
         "../../../../../tests/conformance/vectors/valid/syn-msdo-two-streams-8bit.obu"
     );

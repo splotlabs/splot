@@ -18,8 +18,7 @@ pub(super) fn frame_header_unavailable_mfh(cur_mfh_id: MfhId, obu: &ObuEnvelope<
     Diagnostic::error(
         "hls/unavailable-multi-frame-header",
         format!(
-            "frame header references cur_mfh_id {}, but no multi-frame header with that id is \
-             available in-band (external HLS is disabled)",
+            "frame header references cur_mfh_id {}, but no multi-frame header with that id is available in-band (external HLS is disabled)",
             cur_mfh_id.get()
         ),
     )
@@ -34,7 +33,6 @@ impl ValidatorContext {
             state.film_grain.reset_coded_frame_window();
         }
     }
-
     pub(super) fn observe_frame_bearing_obu(
         &mut self,
         obu: &ObuEnvelope<'_>,
@@ -44,22 +42,17 @@ impl ValidatorContext {
         if !is_frame_bearing(obu.header.obu_type) {
             return ObservedFrame::default();
         }
-
         let is_first_tile_group = Self::frame_is_first_tile_group(obu);
         let first_picture_in_tu = self.first_picture_in_tu(obu.header.extended_layer_id);
         self.frames_seen_in_tu.insert(obu.header.extended_layer_id);
-
         let Some(prefix) = parse_frame_prefix(obu, first_picture_in_tu) else {
             return ObservedFrame {
                 is_first_tile_group,
                 core: None,
             };
         };
-
         let resolved = self.resolve_frame_header_reference(&prefix, obu, options, report);
-
         self.note_frame_rap_references(&prefix, resolved, obu.header.extended_layer_id, obu.offset);
-
         let Some(seq_id) = resolved else {
             self.apply_qm_reset_for_frame(obu, first_picture_in_tu, None, None);
             return ObservedFrame {
@@ -67,7 +60,6 @@ impl ValidatorContext {
                 core: None,
             };
         };
-
         let xlayer = obu.header.extended_layer_id;
         if prefix.is_key_frame && !xlayer.is_global() {
             self.activate_global_lcr_reference(xlayer, seq_id);
@@ -86,7 +78,6 @@ impl ValidatorContext {
             options,
             report,
         );
-
         let previous = self.active_sequence_by_xlayer[x_idx].replace(seq_id);
         let newly_confirmed = self.frame_confirmed_xlayers.insert(xlayer);
         self.frame_confirmed_activation_cvs[x_idx] = self.cvs.cvs_epoch(xlayer);
@@ -119,9 +110,7 @@ impl ValidatorContext {
             }
         }
         self.check_monotonic_output_order_agreement(xlayer, obu.offset, options, report);
-
         self.check_seq_buffer_delay_sum(obu.header.extended_layer_id, obu.offset, options, report);
-
         let prelim_role = Self::prelim_seg_role_for_frame(obu.header.obu_type, is_first_tile_group);
         if self.frame_unit.commits_pending_ref_update(obu, prelim_role) {
             self.commit_pending_ref_update();
@@ -131,7 +120,6 @@ impl ValidatorContext {
                 first_picture_in_tu,
             );
         }
-
         let mut reader = BitReader::new(obu.payload, obu.payload_offset());
         let parsed_core = if let Some(active_sequence) = self.hls.sequence_header(xlayer, seq_id) {
             let mfh_record = self.hls.frame_mfh_record(xlayer, prefix.cur_mfh_id, seq_id);
@@ -147,7 +135,6 @@ impl ValidatorContext {
         } else {
             None
         };
-
         let verified_core_matches = parsed_core
             .as_ref()
             .and_then(|res| res.as_ref().ok().and_then(Option::as_ref))
@@ -161,7 +148,6 @@ impl ValidatorContext {
                 };
                 referenced == Some(seq_id)
             });
-
         let core_for_qm = if verified_core_matches {
             parsed_core
                 .as_ref()
@@ -170,7 +156,6 @@ impl ValidatorContext {
             None
         };
         self.apply_qm_reset_for_frame(obu, first_picture_in_tu, Some(seq_id), core_for_qm);
-
         let mut rap_refs = FrameRapReferences::default();
         if let Some(parsed) = parsed_core.as_ref()
             && let Some(state) = self.hls.layer(xlayer)
@@ -192,7 +177,6 @@ impl ValidatorContext {
                 report,
             );
         }
-
         if let Some(slot) = rap_refs.film_grain_slot {
             self.note_rap_reference(RapHlsKey::FilmGrain { xlayer, slot }, xlayer, obu.offset);
         }
@@ -202,7 +186,6 @@ impl ValidatorContext {
             qm_mask &= qm_mask - 1;
             self.note_rap_reference(RapHlsKey::QmLevel { xlayer, level }, xlayer, obu.offset);
         }
-
         let core = if verified_core_matches {
             parsed_core.and_then(|res| res.ok().flatten())
         } else {
@@ -246,16 +229,13 @@ impl ValidatorContext {
             "7.3.6",
             obu.offset,
             format!(
-                "obu_xlayer_id {} activates sequence header {} while sequence header {} is \
-                     still active for the same coded video sequence; only one sequence header \
-                     may remain active until a CLK starts a new coded video sequence",
+                "obu_xlayer_id {} activates sequence header {} while sequence header {} is still active for the same coded video sequence; only one sequence header may remain active until a CLK starts a new coded video sequence",
                 xlayer.get(),
                 new_seq.get(),
                 prior_seq.get()
             ),
         );
     }
-
     pub(super) fn resolve_frame_header_reference(
         &self,
         prefix: &FrameHeaderPrefix,
@@ -271,8 +251,7 @@ impl ValidatorContext {
                     "6.17",
                     obu.offset,
                     format!(
-                        "seq_header_id_in_frame_header {raw} must be less than MAX_SEQ_NUM \
-                         ({MAX_SEQ_NUM})"
+                        "seq_header_id_in_frame_header {raw} must be less than MAX_SEQ_NUM ({MAX_SEQ_NUM})"
                     ),
                 );
                 return None;
@@ -297,7 +276,7 @@ impl ValidatorContext {
                 .multi_frame_header(obu.header.extended_layer_id, cur)
             else {
                 // TODO(spec: AV2-7.3.8-HLS-AVAILABILITY): let options declare external MFHs.
-                if !matches!(options.external_hls, ExternalHlsMode::Provided(_)) {
+                if !options.has_external_hls() {
                     report.push(frame_header_unavailable_mfh(cur, obu));
                 }
                 return None;
@@ -306,7 +285,6 @@ impl ValidatorContext {
             let mfh_tlayer_id = record.mfh_tlayer_id;
             let seq_raw = u32::from(record.mfh_seq_header_id.get());
             let resolved = self.resolve_referenced_sequence_header(seq_raw, obu, options, report);
-
             if let Some(seq_id) = resolved
                 && let Some(header) = self
                     .hls
@@ -324,9 +302,7 @@ impl ValidatorContext {
                         "7.3.8.7",
                         obu.offset,
                         format!(
-                            "frame header at obu_mlayer_id {} references multi-frame header {} \
-                             recorded at obu_mlayer_id {}, but the loaded sequence header {}'s \
-                             MLayerDependencyMap[{}][{}] is 0 (§ 6.17.2)",
+                            "frame header at obu_mlayer_id {} references multi-frame header {} recorded at obu_mlayer_id {}, but the loaded sequence header {}'s MLayerDependencyMap[{}][{}] is 0 (§ 6.17.2)",
                             frame_mlayer.get(),
                             cur.get(),
                             mfh_mlayer_id.get(),
@@ -346,9 +322,7 @@ impl ValidatorContext {
                         "7.3.8.7",
                         obu.offset,
                         format!(
-                            "frame header at obu_tlayer_id {} references multi-frame header {} \
-                             recorded at obu_tlayer_id {}, but the loaded sequence header {}'s \
-                             TLayerDependencyMap[{}][{}][{}] is 0 (§ 6.17.2)",
+                            "frame header at obu_tlayer_id {} references multi-frame header {} recorded at obu_tlayer_id {}, but the loaded sequence header {}'s TLayerDependencyMap[{}][{}][{}] is 0 (§ 6.17.2)",
                             frame_tlayer.get(),
                             cur.get(),
                             mfh_tlayer_id.get(),
@@ -363,7 +337,6 @@ impl ValidatorContext {
             resolved
         }
     }
-
     pub(super) fn resolve_referenced_sequence_header(
         &self,
         seq_header_id: u32,
@@ -388,8 +361,7 @@ impl ValidatorContext {
                     "7.3.8.6",
                     obu.offset,
                     format!(
-                        "frame header references sequence header {seq_header_id}, but no \
-                             sequence header with that id is available{external_note}"
+                        "frame header references sequence header {seq_header_id}, but no sequence header with that id is available{external_note}"
                     ),
                 );
                 if matches!(options.external_hls, ExternalHlsMode::Disabled) {
@@ -430,182 +402,115 @@ pub(super) fn frame_header_core_checks(
         qm: qm_state,
         film_grain: film_grain_state,
     } = state;
+    let off = obu.offset;
     if obu.header.obu_type == ObuType::RasFrame
-        && let Some(inter) = active_sequence.inter.as_ref()
-        && inter.long_term_frame_id_bits == 0
+        && active_sequence
+            .inter
+            .as_ref()
+            .is_some_and(|i| i.long_term_frame_id_bits == 0)
     {
-        report.err(
-            "frame-header/ras-requires-long-term-frame-id-bits",
-            "6.4.6",
-            obu.offset,
-            "OBU_RAS_FRAME is present, but the active sequence header has \
-             long_term_frame_id_bits == 0"
-                .to_owned(),
-        );
+        report.err("frame-header/ras-requires-long-term-frame-id-bits", "6.4.6", off, "OBU_RAS_FRAME is present, but the active sequence header has long_term_frame_id_bits == 0");
     }
-
     if matches!(obu.header.obu_type, ObuType::Switch | ObuType::RasFrame) {
         let curr = obu.header.embedded_layer_id;
         let map = &active_sequence.general.mlayer_dependency_map;
         for raw_m in 0..MAX_NUM_MLAYERS {
             let m = EmbeddedLayerId::from_bits(raw_m as u8);
-            if m == curr {
-                continue;
-            }
-            if map.depends_on(curr, m) {
+            if m != curr && map.depends_on(curr, m) {
                 report.err(
                     "frame-header/switch-or-ras-mlayer-dependency-not-self-contained",
                     "6.4.1",
-                    obu.offset,
-                    format!(
-                        "{} with obu_mlayer_id {} has MLayerDependencyMap[{}][{}] != 0 in the \
-                         active sequence header, but a SWITCH / RAS frame must not depend on any \
-                         other embedded layer",
-                        obu.header.obu_type.spec_name(),
-                        curr.get(),
-                        curr.get(),
-                        m.get()
-                    ),
+                    off,
+                    format!("{} with obu_mlayer_id {} has MLayerDependencyMap[{}][{}] != 0 in the active sequence header, but a SWITCH / RAS frame must not depend on any other embedded layer", obu.header.obu_type.spec_name(), curr.get(), curr.get(), m.get()),
                 );
             }
         }
     }
-
-    let max_width = active_sequence.general.max_frame_width.get();
-    let max_height = active_sequence.general.max_frame_height.get();
-
-    let mfh_stored_dims = if let Some(record) = mfh_record
-        && let Some(mfh_size) = record.mfh_frame_size
-    {
-        let (mfh_width, mfh_height) = (mfh_size.width_minus_1 + 1, mfh_size.height_minus_1 + 1);
-        if mfh_width > max_width || mfh_height > max_height {
-            report.err(
-                "frame-header/mfh-frame-size-exceeds-sequence-max",
-                "6.17.2",
-                obu.offset,
-                format!(
-                    "the referenced multi-frame header (cur_mfh_id {}) stores \
-                     FrameWidth={mfh_width}, FrameHeight={mfh_height}, exceeding active sequence \
-                     maximum {max_width}x{max_height}",
-                    record.mfh_id.get(),
-                ),
-            );
+    let (max_w, max_h) = (
+        active_sequence.general.max_frame_width.get(),
+        active_sequence.general.max_frame_height.get(),
+    );
+    let mfh_stored_dims = mfh_record.and_then(|r| r.mfh_frame_size.map(|s| (r.mfh_id.get(), s.width_minus_1 + 1, s.height_minus_1 + 1))).map(|(id, w, h)| {
+        if w > max_w || h > max_h {
+            report.err("frame-header/mfh-frame-size-exceeds-sequence-max", "6.17.2", off, format!("the referenced multi-frame header (cur_mfh_id {id}) stores FrameWidth={w}, FrameHeight={h}, exceeding active sequence maximum {max_w}x{max_h}"));
         }
-        Some((mfh_width, mfh_height))
-    } else {
-        None
-    };
-
+        (w, h)
+    });
     allocations.check_frame(parsed.ok().flatten(), active_sequence, obu, report);
     let core = match parsed {
         Ok(Some(core)) => core,
         Err(Error::InvalidTileParams { kind, .. }) => {
-            let rule_id = match kind {
+            let rule = match kind {
                 TileParamsErrorKind::TileColsOutOfRange => "frame-header/tile-cols-out-of-range",
                 TileParamsErrorKind::TileRowsOutOfRange => "frame-header/tile-rows-out-of-range",
             };
-            report.err(rule_id, "6.17.7.2", obu.offset, kind.to_string());
+            report.err(rule, "6.17.7.2", off, kind.to_string());
             return FrameRapReferences::default();
         }
         Ok(None) | Err(_) => return FrameRapReferences::default(),
     };
-
     if core.status.is_truncated_in_modeled_region() {
-        report.err(
-            "frame-header/truncated-frame-header",
-            "6.2.1",
-            obu.offset,
-            format!(
-                "the OBU payload ends inside the frame header before mandatory \
-                 frame_header_info() syntax (§5.18.2) could be read (parse stopped: {}); \
-                 the §6.2.1 OBU payload must contain every mandatory frame-header syntax \
-                 element",
-                core.status.label()
-            ),
-        );
+        report.err("frame-header/truncated-frame-header", "6.2.1", off, format!("the OBU payload ends inside the frame header before mandatory frame_header_info() syntax (§5.18.2) could be read (parse stopped: {}); the §6.2.1 OBU payload must contain every mandatory frame-header syntax element", core.status.label()));
     }
-
-    if let Some(violation) = core.sef_trailing_bits
-        && let Some(message) = violation.violation_message()
+    if let Some(msg) = core
+        .sef_trailing_bits
+        .and_then(splot_core::headers::frame::SefTrailingBits::violation_message)
     {
         report.err(
             "frame-header/sef-trailing-bits-invalid",
             "6.2.3",
-            obu.offset,
+            off,
             format!(
-                "the show-existing-frame OBU payload's §5.2.3 trailing_bits() is malformed: \
-                 {message}"
+                "the show-existing-frame OBU payload's §5.2.3 trailing_bits() is malformed: {msg}"
             ),
         );
     }
-
-    if let Some(idx) = core.bridge_frame_ref_idx
-        && let Some(inter) = active_sequence.inter.as_ref()
+    if let (Some(idx), Some(inter)) = (core.bridge_frame_ref_idx, active_sequence.inter.as_ref())
         && idx >= u32::from(inter.num_ref_frames)
     {
         report.err(
             "frame-header/bridge-ref-index-out-of-range",
             "6.17.2",
-            obu.offset,
+            off,
             format!(
                 "bridge_frame_ref_idx {idx} must be less than NumRefFrames {}",
                 inter.num_ref_frames
             ),
         );
     }
-
     if let Some(inter) = core.inter.as_ref() {
-        if let Some(num_total_refs) = inter.num_total_refs {
-            if let Some(seq_inter) = active_sequence.inter.as_ref() {
+        if let Some(ntr) = inter.num_total_refs {
+            if let Some(si) = active_sequence.inter.as_ref() {
                 const REFS_PER_FRAME: u32 = 7;
-                let active_num_ref_frames = REFS_PER_FRAME.min(u32::from(seq_inter.num_ref_frames));
-                if num_total_refs > active_num_ref_frames {
-                    report.err(
-                        "frame-header/num-total-refs-out-of-range",
-                        "6.17.2",
-                        obu.offset,
-                        format!(
-                            "num_total_refs {num_total_refs} must be <= ActiveNumRefFrames \
-                             {active_num_ref_frames} = Min({REFS_PER_FRAME}, NumRefFrames {})",
-                            seq_inter.num_ref_frames
-                        ),
-                    );
+                let active = REFS_PER_FRAME.min(u32::from(si.num_ref_frames));
+                if ntr > active {
+                    report.err("frame-header/num-total-refs-out-of-range", "6.17.2", off, format!("num_total_refs {ntr} must be <= ActiveNumRefFrames {active} = Min({REFS_PER_FRAME}, NumRefFrames {})", si.num_ref_frames));
                 }
             }
             if inter.signal_primary_ref_frame == Some(true)
-                && let Some(primary_ref_frame) = inter.primary_ref_frame
-                && primary_ref_frame != PRIMARY_REF_NONE
-                && u32::from(primary_ref_frame) >= num_total_refs
+                && let Some(prf) = inter.primary_ref_frame
+                && prf != PRIMARY_REF_NONE
+                && u32::from(prf) >= ntr
             {
-                report.err(
-                    "frame-header/primary-ref-frame-out-of-range",
-                    "6.17.2",
-                    obu.offset,
-                    format!(
-                        "primary_ref_frame {primary_ref_frame} is neither PRIMARY_REF_NONE \
-                         ({PRIMARY_REF_NONE}) nor < NumTotalRefs ({num_total_refs})"
-                    ),
-                );
+                report.err("frame-header/primary-ref-frame-out-of-range", "6.17.2", off, format!("primary_ref_frame {prf} is neither PRIMARY_REF_NONE ({PRIMARY_REF_NONE}) nor < NumTotalRefs ({ntr})"));
             }
         }
         if inter.use_bru == Some(true) {
-            if let (Some(bru_ref), Some(num_total_refs)) = (inter.bru_ref, inter.num_total_refs)
-                && bru_ref >= num_total_refs
+            if let (Some(bru), Some(ntr)) = (inter.bru_ref, inter.num_total_refs)
+                && bru >= ntr
             {
                 report.err(
                     "frame-header/bru-ref-out-of-range",
                     "6.17.2",
-                    obu.offset,
-                    format!(
-                        "bru_ref {bru_ref} must be < NumTotalRefs ({num_total_refs}) when use_bru == 1"
-                    ),
+                    off,
+                    format!("bru_ref {bru} must be < NumTotalRefs ({ntr}) when use_bru == 1"),
                 );
             }
             if core.immediate_output_frame == Some(false) {
                 report.err(
                     "frame-header/bru-without-immediate-output",
                     "6.17.2",
-                    obu.offset,
+                    off,
                     "use_bru == 1 requires immediate_output_frame == 1",
                 );
             }
@@ -614,65 +519,49 @@ pub(super) fn frame_header_core_checks(
             report.err(
                 "frame-header/ref-frame-idx-invalid-slot",
                 "6.17.2",
-                obu.offset,
+                off,
                 "a ref_frame_idx[i] names an invalid or out-of-range reference slot",
             );
         }
     }
-
-    let derived_is_mfh_default = core.frame_size_override_flag == Some(false)
+    let derived_mfh = core.frame_size_override_flag == Some(false)
         && !core.cur_mfh_id.is_zero()
         && mfh_stored_dims.is_some();
-    if !derived_is_mfh_default
-        && let Some(size) = core.frame_size
-        && (size.width > max_width || size.height > max_height)
+    if !derived_mfh
+        && let Some(s) = core.frame_size
+        && (s.width > max_w || s.height > max_h)
     {
-        report.err(
-            "frame-header/frame-size-exceeds-sequence-max",
-            "6.17.4.1",
-            obu.offset,
-            format!(
-                "frame_header_info() derives FrameWidth={}, FrameHeight={}, which \
-                 exceeds the active sequence maximum {}x{}",
-                size.width, size.height, max_width, max_height
-            ),
-        );
+        report.err("frame-header/frame-size-exceeds-sequence-max", "6.17.4.1", off, format!("frame_header_info() derives FrameWidth={}, FrameHeight={}, which exceeds the active sequence maximum {max_w}x{max_h}", s.width, s.height));
     }
-
     if core.forbidden_ref_long_term_id {
         report.err(
             "frame-header/ref-long-term-id-reserved",
             "6.17.2",
-            obu.offset,
-            "a ref_long_term_id[i] equals the reserved (1 << long_term_frame_id_bits) - 1"
-                .to_owned(),
+            off,
+            "a ref_long_term_id[i] equals the reserved (1 << long_term_frame_id_bits) - 1",
         );
     }
-
     if core.immediate_output_frame == Some(false) && core.refresh_frame_flags == Some(0) {
         report.err(
             "frame-header/refresh-frame-flags-zero-on-deferred-output",
             "6.17.2",
-            obu.offset,
-            "immediate_output_frame == 0 requires refresh_frame_flags to be nonzero".to_owned(),
+            off,
+            "immediate_output_frame == 0 requires refresh_frame_flags to be nonzero",
         );
     }
-
     if active_sequence.general.still_picture
-        && (matches!(core.frame_type, Some(frame_type) if frame_type != FrameType::Key)
+        && (matches!(core.frame_type, Some(ft) if ft != FrameType::Key)
             || core.immediate_output_frame == Some(false))
     {
         report.err(
             "frame-header/still-picture-requires-key-frame",
             "6.17.2",
-            obu.offset,
-            "a still_picture sequence requires a KEY_FRAME with immediate_output_frame == 1"
-                .to_owned(),
+            off,
+            "a still_picture sequence requires a KEY_FRAME with immediate_output_frame == 1",
         );
     }
-
-    if let Some(tile_info) = core.tile_info.as_ref() {
-        frame_tile_info_checks(tile_info, obu, report);
+    if let Some(ti) = core.tile_info.as_ref() {
+        frame_tile_info_checks(ti, obu, report);
         if obu.header.obu_type.is_tile_group()
             && core.status == FrameHeaderParseStatus::IntraHeaderComplete
             && core.frame_is_intra == Some(true)
@@ -680,87 +569,55 @@ pub(super) fn frame_header_core_checks(
             tile_group_structure_checks(
                 obu,
                 reader,
-                TileGroupLayout::from(tile_info),
-                tile_info.tile_size_bytes,
+                TileGroupLayout::from(ti),
+                ti.tile_size_bytes,
                 true,
                 report,
             );
         }
     }
-
-    let qm_levels_mask = if let Some(setup_qm) = core.setup_qm_params.as_ref() {
-        frame_qm_reference_checks(setup_qm, active_sequence, qm_state, options, obu, report)
-    } else {
-        0
-    };
-
+    let qm_levels_mask = core.setup_qm_params.as_ref().map_or(0, |qm| {
+        frame_qm_reference_checks(qm, active_sequence, qm_state, options, obu, report)
+    });
     if let Some(ccso) = core.ccso_params.as_ref() {
         frame_ccso_params_checks(ccso, obu, report);
     }
-
-    let film_grain_rap_slot = if let Some(film_grain) = core
+    let film_grain_slot = core
         .sef_film_grain
         .as_ref()
-        .or_else(|| core.intra_tail.as_ref().map(|tail| &tail.film_grain))
-    {
-        frame_film_grain_reference_checks(
-            *film_grain,
-            film_grain_state,
-            active_sequence,
-            options,
-            obu,
-            report,
-        )
-    } else {
-        None
-    };
-
+        .or_else(|| core.intra_tail.as_ref().map(|t| &t.film_grain))
+        .and_then(|fg| {
+            frame_film_grain_reference_checks(
+                *fg,
+                film_grain_state,
+                active_sequence,
+                options,
+                obu,
+                report,
+            )
+        });
     let rap_refs = FrameRapReferences {
-        film_grain_slot: film_grain_rap_slot,
+        film_grain_slot,
         qm_levels_mask,
     };
-
-    let Some(num_ref_frames) = active_sequence
-        .inter
-        .as_ref()
-        .map(|inter| u32::from(inter.num_ref_frames))
-    else {
+    let (Some(nref), Some(refresh)) = (
+        active_sequence
+            .inter
+            .as_ref()
+            .map(|i| u32::from(i.num_ref_frames)),
+        core.refresh_frame_flags,
+    ) else {
         return rap_refs;
     };
-    let Some(refresh) = core.refresh_frame_flags else {
+    let Some(all_plus_1) = 1u32.checked_shl(nref) else {
         return rap_refs;
     };
-    let Some(all_slots_plus_1) = 1u32.checked_shl(num_ref_frames) else {
-        return rap_refs;
-    };
-
-    if refresh >= all_slots_plus_1 {
-        report.err(
-            "frame-header/frame-to-refresh-out-of-range",
-            "6.17.2",
-            obu.offset,
-            format!(
-                "refresh_frame_flags {refresh:#x} sets a reference slot at or beyond \
-                 NumRefFrames {num_ref_frames} (frame_to_refresh must be less than NumRefFrames)"
-            ),
-        );
+    if refresh >= all_plus_1 {
+        report.err("frame-header/frame-to-refresh-out-of-range", "6.17.2", off, format!("refresh_frame_flags {refresh:#x} sets a reference slot at or beyond NumRefFrames {nref} (frame_to_refresh must be less than NumRefFrames)"));
     }
-
-    if core.frame_type == Some(FrameType::IntraOnly)
-        && num_ref_frames > 1
-        && refresh == all_slots_plus_1 - 1
-    {
-        report.err(
-            "frame-header/intra-only-refresh-all-slots",
-            "6.17.2",
-            obu.offset,
-            format!(
-                "an INTRA_ONLY_FRAME with NumRefFrames {num_ref_frames} must not set \
-                 refresh_frame_flags to all slots"
-            ),
-        );
+    if core.frame_type == Some(FrameType::IntraOnly) && nref > 1 && refresh == all_plus_1 - 1 {
+        report.err("frame-header/intra-only-refresh-all-slots", "6.17.2", off, format!("an INTRA_ONLY_FRAME with NumRefFrames {nref} must not set refresh_frame_flags to all slots"));
     }
-
     rap_refs
 }
 
@@ -798,10 +655,8 @@ pub(super) fn check_frame_header_copy(
         );
         return;
     }
-
     let start_byte = reader.byte_offset();
     let start_bit = u64::from(reader.bit_offset().get());
-
     let copy_outcome = parse_frame_header_copy(&mut reader, &recorded.header_bits);
     #[expect(clippy::match_same_arms)]
     match copy_outcome {
@@ -815,11 +670,7 @@ pub(super) fn check_frame_header_copy(
                 Diagnostic::error(
                     "frame-header/copy-bits-mismatch",
                     format!(
-                        "frame_header_copy() differs from the first tile group's frame header: \
-                         header_bit[{mismatch_bit}] is not equal to the bit at offset \
-                         {mismatch_bit} of the first frame header (NumFrameHeaderBits == {}); \
-                         the differing bit is at byte {mismatch_byte}, bit {mismatch_bit_in_byte} \
-                         (MSB-first) of the OBU payload",
+                        "frame_header_copy() differs from the first tile group's frame header: header_bit[{mismatch_bit}] is not equal to the bit at offset {mismatch_bit} of the first frame header (NumFrameHeaderBits == {}); the differing bit is at byte {mismatch_byte}, bit {mismatch_bit_in_byte} (MSB-first) of the OBU payload",
                         recorded.header_bits.num_frame_header_bits()
                     ),
                 )
@@ -834,16 +685,13 @@ pub(super) fn check_frame_header_copy(
                 "6.2.1",
                 obu.offset,
                 format!(
-                    "the OBU payload ends inside frame_header_copy() after {available_bits} of \
-                     {} header_bit f(1) reads; frame_header( isFirst == 0 ) must contain exactly \
-                     NumFrameHeaderBits copied bits (§ 5.18.1), read from the § 6.2.1 OBU payload",
+                    "the OBU payload ends inside frame_header_copy() after {available_bits} of {} header_bit f(1) reads; frame_header( isFirst == 0 ) must contain exactly NumFrameHeaderBits copied bits (§ 5.18.1), read from the § 6.2.1 OBU payload",
                     recorded.header_bits.num_frame_header_bits()
                 ),
             );
         }
         _ => {}
     }
-
     if matches!(
         copy_outcome,
         FrameHeaderCopyOutcome::Matches | FrameHeaderCopyOutcome::Mismatch { .. }
@@ -890,7 +738,6 @@ impl ValidatorContext {
         let x = usize::from(xlayer.get());
         let m = usize::from(obu.header.embedded_layer_id.get());
         let t = usize::from(obu.header.temporal_layer_id.get());
-
         let is_tile_group = obu.header.obu_type.is_tile_group();
         match boundary {
             FrameBoundary::OpensNewUnit => {
@@ -925,7 +772,6 @@ impl ValidatorContext {
             }
         }
     }
-
     pub(super) fn clear_frame_header_copy_records(&mut self) {
         for xlayer in self.frame_header_copy_xlayers.iter() {
             if let Some(layer) =
@@ -942,7 +788,6 @@ impl ValidatorContext {
         }
         self.frame_header_copy_xlayers.clear();
     }
-
     pub(super) fn record_first_frame_header_into(
         slot: &mut Option<FrameHeaderCopyRecord>,
         obu: &ObuEnvelope<'_>,
@@ -1081,7 +926,6 @@ impl ValidatorContext {
             _ => SegRole::Padding,
         }
     }
-
     pub(super) fn seg_role_for(&self, obu: &ObuEnvelope<'_>, frame: &ObservedFrame) -> SegRole {
         let obu_type = obu.header.obu_type;
         if obu_type == ObuType::Padding {
@@ -1119,7 +963,6 @@ impl ValidatorContext {
             .sequence_header(obu.header.extended_layer_id, seq_id)?;
         Some(seq.general.single_picture_header_flag)
     }
-
     pub(super) fn frame_is_first_tile_group(obu: &ObuEnvelope<'_>) -> Option<bool> {
         if !obu.header.obu_type.is_tile_group() {
             return None;
@@ -1145,7 +988,6 @@ impl ValidatorContext {
             _ => CeluRole::Padding,
         }
     }
-
     pub(super) fn frame_celu_facts(
         &self,
         obu: &ObuEnvelope<'_>,
@@ -1154,13 +996,11 @@ impl ValidatorContext {
     ) -> (FrameFacts, Option<u32>) {
         let obu_type = obu.header.obu_type;
         let leadingness = frame_leadingness(obu_type);
-
         let type_decided = if obu_type == ObuType::BridgeFrame {
             self.bridge_output_class(obu)
         } else {
             type_decided_output(obu_type)
         };
-
         let (flag_output, order_hint, bits) = match core {
             Some(core) => {
                 let flag_output = core_output_class(Some(core));
@@ -1176,9 +1016,7 @@ impl ValidatorContext {
             }
             None => (None, None, None),
         };
-
         let output = type_decided.or(flag_output);
-
         (
             FrameFacts {
                 obu_type,
@@ -1207,54 +1045,43 @@ pub(super) fn tile_group_structure_checks(
             "tile-group/byte-alignment-zero-bit",
             "6.2.4",
             obu.offset,
-            "the §5.19 tile_group_obu() byte_alignment() padding contains a non-zero \
-             zero_bit (§6.2.4 requires every alignment bit to be 0)"
+            "the §5.19 tile_group_obu() byte_alignment() padding contains a non-zero zero_bit (§6.2.4 requires every alignment bit to be 0)"
                 .to_owned(),
         );
         return;
     };
-
     if structure.outcome == TileGroupStructureOutcome::Truncated {
         report.err(
             "tile-group/truncated-structure",
             "6.2.1",
             obu.offset,
-            "the OBU payload ends inside the §5.19 tile_group_obu() structure \
-             (tile_start_and_end_present_flag / tg_start / tg_end / byte_alignment) before \
-             it could be read; the §6.2.1 OBU payload must contain every mandatory \
-             tile-group syntax element"
+            "the OBU payload ends inside the §5.19 tile_group_obu() structure (tile_start_and_end_present_flag / tg_start / tg_end / byte_alignment) before it could be read; the §6.2.1 OBU payload must contain every mandatory tile-group syntax element"
                 .to_owned(),
         );
         return;
     }
-
     if is_first && structure.tile_start_and_end_present_flag && structure.tg_start != 0 {
         report.err(
             "tile-group/first-tg-start-not-zero",
             "6.18",
             obu.offset,
             format!(
-                "the first tile group codes tg_start={}, but §6.18 requires tg_start to \
-                 equal TileNum at tile_group_payload, which is 0 for the first tile group \
-                 of the coded frame (§5.19 mirror :3956)",
+                "the first tile group codes tg_start={}, but §6.18 requires tg_start to equal TileNum at tile_group_payload, which is 0 for the first tile group of the coded frame (§5.19 mirror :3956)",
                 structure.tg_start
             ),
         );
     }
-
     if structure.tg_end < structure.tg_start {
         report.err(
             "tile-group/tg-end-before-tg-start",
             "6.18",
             obu.offset,
             format!(
-                "the tile group codes tg_end={} < tg_start={}, but §6.18 requires tg_end to \
-                 be greater than or equal to tg_start",
+                "the tile group codes tg_end={} < tg_start={}, but §6.18 requires tg_end to be greater than or equal to tg_start",
                 structure.tg_end, structure.tg_start
             ),
         );
     }
-
     if structure.tile_start_and_end_present_flag
         && num_tiles > 0
         && structure.tg_end > num_tiles - 1
@@ -1264,14 +1091,12 @@ pub(super) fn tile_group_structure_checks(
             "6.18",
             obu.offset,
             format!(
-                "the tile group codes tg_end={}, which exceeds NumTiles-1={} (§6.18: tg_end \
-                 is a zero-based tile index and the last tile group's tg_end is NumTiles-1)",
+                "the tile group codes tg_end={}, which exceeds NumTiles-1={} (§6.18: tg_end is a zero-based tile index and the last tile group's tg_end is NumTiles-1)",
                 structure.tg_end,
                 num_tiles - 1
             ),
         );
     }
-
     if structure.tg_end < structure.tg_start || (num_tiles > 0 && structure.tg_end > num_tiles - 1)
     {
         return;
@@ -1289,20 +1114,17 @@ pub(super) fn tile_group_framing_checks(
     else {
         return;
     };
-
     let num_tiles_in_group = u64::from(structure.tg_end - structure.tg_start) + 1;
     let tile_size_bytes = match tile_size_bytes_field {
         Some(tsb) if (1..=4).contains(&tsb) => tsb,
         None if num_tiles_in_group == 1 => 1,
         _ => return,
     };
-
     let start = usize::try_from(header_bytes).unwrap_or(usize::MAX);
     let end = usize::try_from(header_bytes.saturating_add(payload_size)).unwrap_or(usize::MAX);
     let Some(region) = obu.payload.get(start..end.min(obu.payload.len())) else {
         return;
     };
-
     let Some(defect) = check_tile_group_framing(
         region,
         structure.tg_start,
@@ -1312,10 +1134,8 @@ pub(super) fn tile_group_framing_checks(
     ) else {
         return;
     };
-
     let region_base = obu.payload_offset().get().saturating_add(header_bytes);
     let anchor = ByteOffset::new(region_base.saturating_add(defect.size_field_offset()));
-
     match defect {
         TileFramingDefect::SizeFieldTruncated {
             tile_num,
@@ -1327,11 +1147,7 @@ pub(super) fn tile_group_framing_checks(
                 "5.20.1",
                 anchor,
                 format!(
-                    "the §5.20.1 tile_group_payload() size field for TileNum={tile_num} is \
-                         truncated: tile_size_minus_1 le(TileSizeBytes={tile_size_bytes}) needs \
-                         {tile_size_bytes} bytes but only {available} remain in the payload \
-                         region (§4.11.5 reads exactly TileSizeBytes bytes; §6.2.1 the OBU \
-                         payload must contain every mandatory tile syntax element)"
+                    "the §5.20.1 tile_group_payload() size field for TileNum={tile_num} is truncated: tile_size_minus_1 le(TileSizeBytes={tile_size_bytes}) needs {tile_size_bytes} bytes but only {available} remain in the payload region (§4.11.5 reads exactly TileSizeBytes bytes; §6.2.1 the OBU payload must contain every mandatory tile syntax element)"
                 ),
             );
         }
@@ -1347,11 +1163,7 @@ pub(super) fn tile_group_framing_checks(
                 "5.20.1",
                 anchor,
                 format!(
-                    "the §5.20.1 tile_group_payload() framing for TileNum={tile_num} \
-                         overflows the payload region: tileSize={tile_size} + \
-                         TileSizeBytes={tsb} exceeds the {remaining} bytes still available, so \
-                         the bookkeeping sz -= tileSize + TileSizeBytes (mirror :8571) would go \
-                         negative"
+                    "the §5.20.1 tile_group_payload() framing for TileNum={tile_num} overflows the payload region: tileSize={tile_size} + TileSizeBytes={tsb} exceeds the {remaining} bytes still available, so the bookkeeping sz -= tileSize + TileSizeBytes (mirror :8571) would go negative"
                 ),
             );
         }
@@ -1361,11 +1173,7 @@ pub(super) fn tile_group_framing_checks(
                 "8.2.4",
                 anchor,
                 format!(
-                    "the §5.20.1 tile_group_payload() framing gives TileNum={tile_num} a \
-                         zero-size coded tile: init_symbol(0) starts SymbolMaxBits at -15 \
-                         (§8.2.2, mirror 08:87) and the counter only decreases, so the \
-                         §8.2.4 exit_symbol() requirement SymbolMaxBits >= -14 (mirror 08:342) \
-                         can never be satisfied"
+                    "the §5.20.1 tile_group_payload() framing gives TileNum={tile_num} a zero-size coded tile: init_symbol(0) starts SymbolMaxBits at -15 (§8.2.2, mirror 08:87) and the counter only decreases, so the §8.2.4 exit_symbol() requirement SymbolMaxBits >= -14 (mirror 08:342) can never be satisfied"
                 ),
             );
         }
@@ -1384,8 +1192,7 @@ pub(super) fn frame_tile_info_checks(
             "6.17.7.2",
             obu.offset,
             format!(
-                "tile_info() derives TileCols {}, which must be less than or equal to \
-                 MAX_TILE_COLS ({MAX_TILE_COLS})",
+                "tile_info() derives TileCols {}, which must be less than or equal to MAX_TILE_COLS ({MAX_TILE_COLS})",
                 tile_info.tile_cols
             ),
         );
@@ -1396,8 +1203,7 @@ pub(super) fn frame_tile_info_checks(
             "6.17.7.2",
             obu.offset,
             format!(
-                "tile_info() derives TileRows {}, which must be less than or equal to \
-                 MAX_TILE_ROWS ({MAX_TILE_ROWS})",
+                "tile_info() derives TileRows {}, which must be less than or equal to MAX_TILE_ROWS ({MAX_TILE_ROWS})",
                 tile_info.tile_rows
             ),
         );
@@ -1428,8 +1234,7 @@ pub(super) fn frame_ccso_params_checks(
                 "6.17.7.8",
                 obu.offset,
                 format!(
-                    "ccso_ext_filter for plane {plane} is 7, which is the reserved value \
-                     §6.17.7.8 forbids"
+                    "ccso_ext_filter for plane {plane} is 7, which is the reserved value §6.17.7.8 forbids"
                 ),
             );
         }
@@ -1441,9 +1246,7 @@ pub(super) fn frame_ccso_params_checks(
                     "6.17.7.8",
                     obu.offset,
                     format!(
-                        "ccso_max_band_log2 for plane {plane} is {max_band_log2}, so \
-                         1 << ccso_max_band_log2 == {max_band} exceeds CCSO_BAND_NUM \
-                         ({CCSO_BAND_NUM})"
+                        "ccso_max_band_log2 for plane {plane} is {max_band_log2}, so 1 << ccso_max_band_log2 == {max_band} exceeds CCSO_BAND_NUM ({CCSO_BAND_NUM})"
                     ),
                 );
             }
@@ -1506,7 +1309,6 @@ impl ReferenceStateTracker {
             FrameRefUpdate::PoisonAll => layer.poison_all(),
         }
     }
-
     pub(super) fn prepare_for_frame(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -1517,7 +1319,6 @@ impl ReferenceStateTracker {
             layer.prepare_for_frame(obu_type, first_picture_in_tu);
         }
     }
-
     pub(super) fn note_frame(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -1530,13 +1331,11 @@ impl ReferenceStateTracker {
             layer.note_open_loop_frame(mlayer, obu_type, first_picture_in_tu, refresh_frame_flags);
         }
     }
-
     pub(super) fn slot(&self, xlayer: ExtendedLayerId, idx: usize) -> RefSlotState {
         self.layers[usize::from(xlayer.get())]
             .as_deref()
             .map_or(RefSlotState::Unknown, |layer| layer.slot(idx))
     }
-
     pub(super) fn layer_slots(&self, xlayer: ExtendedLayerId) -> &[RefSlotState] {
         self.layers[usize::from(xlayer.get())]
             .as_deref()
@@ -1553,40 +1352,11 @@ impl ReferenceStateTracker {
             .as_deref()
             .and_then(|layer| layer.slot_long_term_id(idx))
     }
-
     pub(super) fn known_for(&self, xlayer: ExtendedLayerId) -> Option<&ReferenceHeaderState> {
         self.layers[usize::from(xlayer.get())]
             .as_deref()
             .filter(|layer| !layer.has_unknown_active_slots())
     }
-}
-
-fn slot_facts(
-    order_hints: (Option<u32>, Option<u32>),
-    dimensions: (Option<u32>, Option<u32>),
-    base_q_idx: Option<u32>,
-    quantizer_deltas: (Option<i32>, Option<i32>),
-    output_flags: (Option<bool>, Option<bool>),
-    frame_type: Option<FrameType>,
-    long_term_id: Option<i32>,
-) -> Option<RefSlotFacts> {
-    Some(RefSlotFacts {
-        order_hint: order_hints.0?,
-        order_hint_lsb: order_hints.1?,
-        width: dimensions.0?,
-        height: dimensions.1?,
-        base_q_idx: base_q_idx?,
-        delta_q_u_ac: quantizer_deltas.0?,
-        delta_q_v_ac: quantizer_deltas.1?,
-        implicit_output_frame: output_flags.0?,
-        immediate_output_frame: output_flags.1?,
-        frame_type: frame_type?,
-        long_term_id: long_term_id.and_then(|id| u32::try_from(id).ok()),
-        lr_frame_filter_class_counts: [0; 3],
-        mlayer_id: 0,
-        tlayer_id: 0,
-        num_total_refs: IDENTITY_GLOBAL_MOTION.0,
-    })
 }
 
 impl ValidatorContext {
@@ -1621,7 +1391,6 @@ impl ValidatorContext {
             }
         }
     }
-
     pub(super) fn commit_pending_ref_update(&mut self) {
         if let Some((header, first_picture_in_tu, update)) = self.pending_ref_update.take() {
             self.reference_state
@@ -1641,7 +1410,6 @@ impl ValidatorContext {
             }
         }
     }
-
     pub(super) fn derive_ref_update(
         &self,
         obu: &ObuEnvelope<'_>,
@@ -1650,7 +1418,6 @@ impl ValidatorContext {
         let Some(core) = core else {
             return FrameRefUpdate::PoisonAll;
         };
-
         if !matches!(
             core.status,
             FrameHeaderParseStatus::IntraHeaderComplete
@@ -1659,19 +1426,12 @@ impl ValidatorContext {
         ) {
             return FrameRefUpdate::PoisonAll;
         }
-
         if core.show_existing_frame == Some(true) {
             return FrameRefUpdate::SefNoUpdate;
         }
-
-        let (Some(refresh_frame_flags), Some(frame_type)) =
-            (core.refresh_frame_flags, core.frame_type)
-        else {
-            return FrameRefUpdate::PoisonAll;
-        };
         let quantizer = core
             .quantization_params
-            .map(|quant| (quant.base_q_idx, quant.delta_q_u_ac, quant.delta_q_v_ac))
+            .map(|q| (q.base_q_idx, q.delta_q_u_ac, q.delta_q_v_ac))
             .or_else(|| {
                 infer_tip_output_quantizer(
                     core,
@@ -1679,38 +1439,55 @@ impl ValidatorContext {
                     &self.reference_state,
                 )
             });
-        let Some(mut facts) = slot_facts(
-            (core.order_hint, core.order_hint_lsb),
-            (
-                core.frame_size.map(|size| size.width),
-                core.frame_size.map(|size| size.height),
-            ),
-            quantizer.map(|values| values.0),
-            (
-                quantizer.map(|values| values.1),
-                quantizer.map(|values| values.2),
-            ),
-            (core.implicit_output_frame, core.immediate_output_frame),
+        let (
+            Some(refresh_frame_flags),
+            Some(frame_type),
+            Some(order_hint),
+            Some(order_hint_lsb),
+            Some(size),
+            Some((base_q_idx, delta_q_u_ac, delta_q_v_ac)),
+            Some(implicit_output_frame),
+            Some(immediate_output_frame),
+        ) = (
+            core.refresh_frame_flags,
             core.frame_type,
-            core.long_term_id,
-        ) else {
+            core.order_hint,
+            core.order_hint_lsb,
+            core.frame_size,
+            quantizer,
+            core.implicit_output_frame,
+            core.immediate_output_frame,
+        )
+        else {
             return FrameRefUpdate::PoisonAll;
         };
         let (num_total_refs, saved_order_hints, saved_gm_params) = core.saved_global_motion_state();
-        facts.num_total_refs = num_total_refs;
-        let saved_gm = (saved_order_hints, saved_gm_params);
-        facts.mlayer_id = obu.header.embedded_layer_id.get();
-        facts.tlayer_id = obu.header.temporal_layer_id.get();
-
+        let mut lr_frame_filter_class_counts = [0; 3];
         if let Some(lr) = core.lr_params.as_ref() {
-            for (plane, params) in lr.planes.iter().enumerate() {
+            for (p, params) in lr.planes.iter().enumerate() {
                 if params.frame_filters_on {
-                    facts.lr_frame_filter_class_counts[plane] =
-                        params.num_filter_classes.unwrap_or(1);
+                    lr_frame_filter_class_counts[p] = params.num_filter_classes.unwrap_or(1);
                 }
             }
         }
-
+        let facts = RefSlotFacts {
+            order_hint,
+            order_hint_lsb,
+            width: size.width,
+            height: size.height,
+            base_q_idx,
+            delta_q_u_ac,
+            delta_q_v_ac,
+            implicit_output_frame,
+            immediate_output_frame,
+            frame_type,
+            long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
+            lr_frame_filter_class_counts,
+            mlayer_id: obu.header.embedded_layer_id.get(),
+            tlayer_id: obu.header.temporal_layer_id.get(),
+            num_total_refs,
+        };
+        let saved_gm = (saved_order_hints, saved_gm_params);
         if core.starts_cvs && obu.header.obu_type == ObuType::ClosedLoopKey {
             let num_ref_frames = self.active_sequence_by_xlayer
                 [usize::from(obu.header.extended_layer_id.get())]
@@ -1727,7 +1504,6 @@ impl ValidatorContext {
                 saved_gm,
             };
         }
-
         FrameRefUpdate::Refresh {
             refresh_frame_flags,
             is_key_or_switch: is_key_or_switch(frame_type),
@@ -1735,7 +1511,6 @@ impl ValidatorContext {
             saved_gm,
         }
     }
-
     pub(super) fn reference_state_checks(
         &self,
         obu: &ObuEnvelope<'_>,
@@ -1757,13 +1532,10 @@ impl ValidatorContext {
                 "6.17.2",
                 obu.offset,
                 format!(
-                    "show-existing-frame references reference slot frame_to_show_map_idx {idx}, \
-                     but the §7.23 reference-frame buffer state proves RefValid[{idx}] == 0 \
-                     (the slot was invalidated by a CLK reset and not refreshed since)"
+                    "show-existing-frame references reference slot frame_to_show_map_idx {idx}, but the §7.23 reference-frame buffer state proves RefValid[{idx}] == 0 (the slot was invalidated by a CLK reset and not refreshed since)"
                 ),
             );
         }
-
         let Some(inter) = core.inter.as_ref() else {
             return;
         };
@@ -1780,7 +1552,6 @@ impl ValidatorContext {
                 format!("inter frame ref_frame_idx names invalid reference slot {idx}"),
             );
         }
-
         if let Some(size) = core.frame_size {
             for &idx in &inter.ref_frame_idx {
                 let RefSlotState::Valid(facts) = self.reference_state.slot(xlayer, idx as usize)
@@ -1805,7 +1576,6 @@ impl ValidatorContext {
                 }
             }
         }
-
         if inter.use_bru == Some(true)
             && let Some(bru_ref) = inter.bru_ref
             && let Some(&idx) = inter.ref_frame_idx.get(bru_ref as usize)
@@ -1838,7 +1608,6 @@ impl ValidatorContext {
                 );
             }
         }
-
         if obu.header.obu_type == ObuType::RasFrame {
             for &idx in &inter.ref_frame_idx {
                 let Some(slot_lt) = self.reference_state.slot_long_term_id(xlayer, idx as usize)
@@ -1859,7 +1628,6 @@ impl ValidatorContext {
                 }
             }
         }
-
         if inter
             .tip_frame_mode
             .is_some_and(|mode| mode != TipFrameMode::Disabled)
@@ -1890,7 +1658,6 @@ fn tip_reference_pair<'a>(
 ) -> Option<[(u32, &'a RefSlotFacts); 2]> {
     use splot_core::headers::frame::{REFS_PER_FRAME, ReferenceOrder, ReferenceOrderEntry};
     use splot_core::tile::InlineVec;
-
     let current = i32::try_from(core.order_hint?).ok()?;
     let slots = reference_state.layer_slots(xlayer);
     let facts = |index: usize| slots.get(index).and_then(RefSlotState::facts);
@@ -1918,7 +1685,6 @@ fn infer_tip_output_quantizer(
     if inter.tip_frame_mode != Some(TipFrameMode::AsOutput) {
         return None;
     }
-
     let [(_, past), (_, future)] = tip_reference_pair(core, inter, xlayer, reference_state)?;
     Some((
         u32::try_from((u64::from(past.base_q_idx) + u64::from(future.base_q_idx) + 1) >> 1).ok()?,

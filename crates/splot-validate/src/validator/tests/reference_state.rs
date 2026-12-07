@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 use splot_core::types::ObuType;
 
@@ -10,21 +12,14 @@ fn has_err(report: &ValidationReport, rule_id: &str) -> bool {
 
 fn ref_sef(slot: u32) -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.f(slot, 3);
-    fb.bit(1);
-    fb.bit(1);
+    crate::validator::tests::fixtures::tbits! { fb; uvlc(0), uvlc(0), f(slot, 3), raw("11") }
     annex_b_obu(REGULAR_SEF_HEADER, &fb.into_bytes())
 }
 
 fn ref_inter_tile_group() -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.bit(1);
-    fb.zeros(2);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), bit(1) }
+    crate::validator::tests::fixtures::tbits! { fb; zeros(2) }
     annex_b_obu(REGULAR_TILE_GROUP_HEADER, &fb.into_bytes())
 }
 
@@ -64,21 +59,17 @@ impl Default for InterSpec {
 
 fn build_inter(spec: InterSpec) -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.bit(1);
-    fb.bit(u8::from(spec.immediate_output));
-    fb.bit(u8::from(!matches!(spec.size_override, SizeOverride::Off)));
-    fb.f(0, 1);
-    fb.bit(u8::from(spec.primary_ref.is_some()));
-    fb.bit(0);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), bit(1) }
+    crate::validator::tests::fixtures::tbits! { fb; bit(u8::from(spec.immediate_output)) }
+    crate::validator::tests::fixtures::tbits! { fb; bit(u8::from(!matches!(spec.size_override, SizeOverride::Off))) }
+    crate::validator::tests::fixtures::tbits! { fb; f(0, 1) }
+    crate::validator::tests::fixtures::tbits! { fb; bit(u8::from(spec.primary_ref.is_some())) }
+    crate::validator::tests::fixtures::tbits! { fb; bit(0) }
     if let Some(primary) = spec.primary_ref {
         fb.f(primary, 3);
     }
-    fb.f(spec.refresh, spec.num_ref_frames);
-    fb.bit(1);
-    fb.f(spec.num_total_refs, 3);
+    crate::validator::tests::fixtures::tbits! { fb; f(spec.refresh, spec.num_ref_frames) }
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), f(spec.num_total_refs, 3) }
     let slot_bits = ceil_log2_u32(spec.num_ref_frames);
     for _ in 0..spec.num_total_refs {
         fb.f(spec.ref_slot, slot_bits);
@@ -87,37 +78,27 @@ fn build_inter(spec: InterSpec) -> Vec<u8> {
         SizeOverride::Off => {}
         SizeOverride::FromRef => fb.bit(1),
         SizeOverride::Explicit(w, h) => {
-            fb.bit(0);
-            fb.f(w - 1, 8);
-            fb.f(h - 1, 8);
+            crate::validator::tests::fixtures::tbits! { fb; bit(0), f(w - 1, 8), f(h - 1, 8) }
         }
     }
     if let Some(bru_ref) = spec.bru_ref {
-        fb.bit(1);
-        fb.f(bru_ref, ceil_log2_u32(spec.num_total_refs));
-        fb.bit(0);
+        crate::validator::tests::fixtures::tbits! { fb; bit(1) }
+        crate::validator::tests::fixtures::tbits! { fb; f(bru_ref, ceil_log2_u32(spec.num_total_refs)) }
+        crate::validator::tests::fixtures::tbits! { fb; bit(0) }
     }
-    fb.zeros(4);
-    fb.bit(1);
-    fb.bit(0);
+    crate::validator::tests::fixtures::tbits! { fb; zeros(4), raw("10") }
     annex_b_obu(REGULAR_TILE_GROUP_HEADER, &fb.into_bytes())
 }
 
 fn clk_frame_long_term(long_term_id_plus_1: u32, max_mlayer_id: u32) -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.f(long_term_id_plus_1, 4);
-    fb.bit(1);
-    fb.bit(1);
-    fb.f(0, 1);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0) }
+    crate::validator::tests::fixtures::tbits! { fb; f(long_term_id_plus_1, 4), raw("11") }
+    crate::validator::tests::fixtures::tbits! { fb; f(0, 1) }
     if max_mlayer_id != 0 {
         fb.f(1, 8);
     }
-    fb.f(15, 8);
-    fb.f(15, 8);
-    fb.zeros(3);
+    crate::validator::tests::fixtures::tbits! { fb; f(15, 8), f(15, 8), zeros(3) }
     intra_structure_tail(&mut fb, 0);
     annex_b_obu(CLK_HEADER, &fb.into_bytes())
 }
@@ -130,14 +111,8 @@ pub(in crate::validator::tests) fn ras_frame_explicit_map_at_layer(
     num_total_refs: u32,
 ) -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.bit(0);
-    fb.f(1, 3);
-    fb.f(ref_long_term_id, 4);
-    fb.bit(1);
-    fb.f(0, 1);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), bit(0), f(1, 3) }
+    crate::validator::tests::fixtures::tbits! { fb; f(ref_long_term_id, 4), bit(1), f(0, 1) }
     if max_mlayer_id != 0 {
         fb.f(0, num_ref_frames);
     }
@@ -145,8 +120,7 @@ pub(in crate::validator::tests) fn ras_frame_explicit_map_at_layer(
     for _ in 0..num_total_refs {
         fb.f(0, ceil_log2_u32(num_ref_frames));
     }
-    fb.f(15, 8);
-    fb.f(15, 8);
+    crate::validator::tests::fixtures::tbits! { fb; f(15, 8), f(15, 8) }
     if mlayer == 0 {
         annex_b_obu(RAS_HEADER, &fb.into_bytes())
     } else {
@@ -156,15 +130,9 @@ pub(in crate::validator::tests) fn ras_frame_explicit_map_at_layer(
 
 fn clk_override_size(width: u32, height: u32, col_inc: u32) -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.bit(1);
-    fb.bit(1);
-    fb.f(0, 1);
-    fb.f(width - 1, 8);
-    fb.f(height - 1, 8);
-    fb.zeros(3);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), raw("11") }
+    crate::validator::tests::fixtures::tbits! { fb; f(0, 1), f(width - 1, 8) }
+    crate::validator::tests::fixtures::tbits! { fb; f(height - 1, 8), zeros(3) }
     intra_structure_tail(&mut fb, col_inc);
     fb.zeros(3);
     annex_b_obu(CLK_HEADER, &fb.into_bytes())
@@ -191,17 +159,10 @@ fn inter_control_num_total_refs_primary_ref_and_truncation_checks() {
             "num_total_refs={num_total_refs}: {report}"
         );
     }
-
     let mut data = td_and_frame_core_seq(seq2);
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.bit(1);
-    fb.bit(1);
-    fb.zeros(6);
-    fb.bit(1);
-    fb.f(3, 3);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), raw("11") }
+    crate::validator::tests::fixtures::tbits! { fb; zeros(6), bit(1), f(3, 3) }
     let keep = fb.bit_len().div_ceil(8);
     fb.f(0, 1);
     let mut payload = fb.into_bytes();
@@ -210,7 +171,6 @@ fn inter_control_num_total_refs_primary_ref_and_truncation_checks() {
     let report = validate(&data);
     assert!(has_err(&report, "frame-header/truncated-frame-header"));
     assert!(has_err(&report, "frame-header/num-total-refs-out-of-range"));
-
     let seq8 = FrameCoreSeq {
         explicit_ref_frame_map: true,
         ..FrameCoreSeq::base()
@@ -252,7 +212,6 @@ fn ras_ref_long_term_checks_cover_grounded_and_unknown_slots() {
             "max_mlayer_id={max_mlayer_id}: {report}"
         );
     }
-
     let seq = FrameCoreSeq {
         long_term_frame_id_bits: 4,
         explicit_ref_frame_map: true,
@@ -320,7 +279,6 @@ fn bru_conformance_and_reference_size_checks() {
             );
         }
     }
-
     for (clk_dims, want_err) in [
         (Some((16, 16)), false),
         (Some((16, 8)), true),
@@ -344,7 +302,6 @@ fn bru_conformance_and_reference_size_checks() {
         );
         assert!(!has_err(&report, "frame-header/ref-frame-scale-ratio"));
     }
-
     let no_bru = FrameCoreSeq {
         explicit_ref_frame_map: true,
         ..FrameCoreSeq::base()
@@ -384,7 +341,6 @@ fn reference_slot_validity_poisoning_and_olk_preservation() {
             "with_clk={with_clk}, slot={slot}: {report}"
         );
     }
-
     let cases: &[(&str, Vec<Vec<u8>>, bool)] = &[
         (
             "sef_invalid",
@@ -438,7 +394,6 @@ fn reference_slot_validity_poisoning_and_olk_preservation() {
             "case {name}: {report}"
         );
     }
-
     let mut data = td_and_frame_core_seq(explicit_seq);
     data.extend(clk_frame_decidable(true, true));
     data.extend(build_inter(InterSpec::default()));
@@ -448,19 +403,14 @@ fn reference_slot_validity_poisoning_and_olk_preservation() {
         &report,
         "frame-header/show-existing-frame-invalid-slot"
     ));
-
     let key_frame = |obu_type: ObuType, mlayer, order_hint, refresh| {
         let mut fb = Bits::default();
-        fb.bit(1);
-        fb.uvlc(0);
-        fb.uvlc(0);
+        crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0) }
         if obu_type == ObuType::ClosedLoopKey {
             fb.bit(1);
         }
-        fb.bit(0);
-        fb.f(order_hint, 1);
-        fb.f(refresh, 8);
-        fb.zeros(3);
+        crate::validator::tests::fixtures::tbits! { fb; bit(0), f(order_hint, 1) }
+        crate::validator::tests::fixtures::tbits! { fb; f(refresh, 8), zeros(3) }
         intra_structure_tail(&mut fb, 0);
         fb.zeros(3);
         annex_b_obu_with_header(
@@ -522,7 +472,6 @@ fn reference_size_propagation_and_scaling_ratio_checks() {
         d.rule_id == "frame-header/frame-size-exceeds-sequence-max"
             && d.byte_offset.map(splot_core::span::ByteOffset::get) == Some(inter_offset)
     }));
-
     for (ref_dims, slot, frame_dims, want_scale, want_invalid) in [
         (Some((16, 16)), 0, (16, 16), false, false),
         (Some((16, 16)), 0, (8, 8), false, false),
@@ -567,7 +516,6 @@ fn tip_ref_pair_validation_and_truncation_safety() {
         .find(|d| d.rule_id == "frame-header/tip-ref-pair-ineligible-frame-type")
         .unwrap_or_else(|| panic!("expected TIP pair error: {report}"));
     assert_eq!(diag.spec_section.as_deref(), Some("7.9"));
-
     for valid in [
         &include_bytes!(
             "../../../../../tests/conformance/vectors/valid/syn-frame-tip-families-64x64.ivf"
@@ -579,7 +527,6 @@ fn tip_ref_pair_validation_and_truncation_safety() {
         let report = validate(valid);
         assert!(report.is_conformant(), "valid TIP stream: {report}");
     }
-
     let mut saw_trunc = false;
     for len in [
         0,
@@ -596,7 +543,6 @@ fn tip_ref_pair_validation_and_truncation_safety() {
             .any(|d| d.rule_id.contains("truncated") || d.rule_id == "bitstream/empty");
     }
     assert!(saw_trunc);
-
     let mut annex_b = Vec::new();
     let mut pos = 32;
     let mut last_start = 0;

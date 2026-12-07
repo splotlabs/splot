@@ -2,31 +2,19 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! The diagnostic registry backing `splot explain <rule-id>`.
-//!
-//! A read-only catalog of every diagnostic the validator emits — `rule_id`,
-//! `severity`, the AV2 spec section, and a one-line summary — keyed by rule id.
-//! The backing table (`generated::REGISTRY`) is **generated** from the CI-enforced
-//! `docs/DIAGNOSTICS.md` by `cargo xtask gen-explain`; nothing here is
-//! hand-authored or invented, and `cargo xtask ci` fails if the generated file
-//! drifts from the doc. This module only *reads* that catalog — it changes no
-//! validator behavior and emits no diagnostics.
 
 use serde::Serialize;
 
 mod generated;
 
-/// Catalog entry describing one validator diagnostic rule id. All fields are taken
-/// verbatim from `docs/DIAGNOSTICS.md`.
+/// Catalog entry describing one validator diagnostic rule id.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct DiagnosticInfo {
     /// The stable rule id (e.g. `"obu-header/global-xlayer-required"`).
     pub rule_id: &'static str,
-    /// The diagnostic's severity as the registry records it — `error`, `warning`,
-    /// `info`, or a comma-separated dual value (e.g. `error, warning`) for a rule
-    /// emitted at more than one severity.
+    /// The diagnostic's severity as the registry records it — `error`, `warning`, `info`, or a comma-separated dual value (e.g.
     pub severity: &'static str,
-    /// The registry's `Section` for the rule, verbatim (e.g. `"§ 6.2.2"`, `"§ A.4"`,
-    /// or a non-AV2 label like `"IVF"` / `"varies"`), when one is recorded.
+    /// The registry's `Section` for the rule, verbatim (e.g.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub section: Option<&'static str>,
     /// A one-line description of the condition the rule flags.
@@ -48,9 +36,7 @@ pub fn explain(rule_id: &str) -> Option<&'static DiagnosticInfo> {
         .map(|index| &generated::REGISTRY[index])
 }
 
-/// Returns up to a few catalogued rule ids "closest" to `rule_id` for an unknown-id
-/// hint: ids sharing its namespace (text before the first `/`), else ids sharing a
-/// leading character. Purely advisory; never panics.
+/// Returns up to a few catalogued rule ids "closest" to `rule_id` for an unknown-id hint: ids sharing its namespace (text before the first `/`), else ids sharing a leading character.
 #[must_use]
 pub fn did_you_mean(rule_id: &str) -> Vec<&'static str> {
     let namespace = rule_id.split('/').next().unwrap_or(rule_id);
@@ -75,7 +61,6 @@ pub fn did_you_mean(rule_id: &str) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn registry_is_sorted_and_unique() {
         let ids: Vec<&str> = all().iter().map(|info| info.rule_id).collect();
@@ -92,7 +77,6 @@ mod tests {
             "REGISTRY must have unique rule ids"
         );
     }
-
     #[test]
     fn registry_has_a_substantial_catalog() {
         assert!(
@@ -101,7 +85,6 @@ mod tests {
             all().len()
         );
     }
-
     #[test]
     fn explain_known_and_unknown() {
         let info = explain("bitstream/parse-error").expect("a known diagnostic");
@@ -109,7 +92,6 @@ mod tests {
         assert!(!info.summary.is_empty());
         assert!(explain("obu-header/this-id-does-not-exist").is_none());
     }
-
     #[test]
     fn did_you_mean_prefers_same_namespace() {
         let hits = did_you_mean("obu-header/does-not-exist");

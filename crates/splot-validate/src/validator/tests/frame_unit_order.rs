@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 pub(in crate::validator::tests) fn clk_frame_decidable(
@@ -8,11 +10,9 @@ pub(in crate::validator::tests) fn clk_frame_decidable(
     immediate_output: bool,
 ) -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(u8::from(first_tile_group));
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.bit(u8::from(immediate_output));
-    fb.zeros(5);
+    crate::validator::tests::fixtures::tbits! { fb; bit(u8::from(first_tile_group)), uvlc(0) }
+    crate::validator::tests::fixtures::tbits! { fb; uvlc(0), bit(u8::from(immediate_output)) }
+    crate::validator::tests::fixtures::tbits! { fb; zeros(5) }
     intra_structure_tail(&mut fb, 0);
     fb.zeros(3);
     annex_b_obu(CLK_HEADER, &fb.into_bytes())
@@ -118,8 +118,7 @@ fn frame_unit_order_cases_1() {
 
 pub(in crate::validator::tests) fn bridge_obu() -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.uvlc(0);
-    fb.f(0, 3);
+    crate::validator::tests::fixtures::tbits! { fb; uvlc(0), f(0, 3) }
     annex_b_obu(BRIDGE_HEADER, &fb.into_bytes())
 }
 
@@ -157,8 +156,7 @@ fn frame_unit_order_batch_1() {
         let mut data = temporal_delimiter_obu();
         data.extend(annex_b_obu(0x04, &sequence_header_payload(0, 1)));
         let mut bridge = Bits::default();
-        bridge.uvlc(0);
-        bridge.f(0, 3);
+        crate::validator::tests::fixtures::tbits! { bridge; uvlc(0), f(0, 3) }
         data.extend(annex_b_obu_with_header(
             &layer_obu_header(19, 0, 0, 0),
             &bridge.into_bytes(),
@@ -381,8 +379,7 @@ fn frame_unit_order_batch_2() {
         data.extend(content_interpretation_obu(0, 0, None));
         data.extend(annex_b_obu(REGULAR_SEF_HEADER, &[0x80]));
         let mut ci_bits = Bits::default();
-        ci_bits.zeros(9);
-        ci_bits.bit(1);
+        crate::validator::tests::fixtures::tbits! { ci_bits; zeros(9), bit(1) }
         data.extend(annex_b_obu_with_header(
             &layer_obu_header(24, 1, 0, 0),
             &ci_bits.into_bytes(),

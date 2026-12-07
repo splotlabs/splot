@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 pub(in crate::validator::tests) use super::*;
 pub(in crate::validator::tests) use crate::context::ValidatorContext;
 pub(in crate::validator::tests) use crate::diagnostic::{Diagnostic, ValidationReport};

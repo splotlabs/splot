@@ -2,24 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 metadata OBU syntax model (AV2 v1.0.0 § 5.17 / § 6.16).
-//!
-//! Two OBU types carry metadata: `OBU_METADATA_SHORT` (`metadata_short_obu()`, § 5.17.2)
-//! provides a compact 1-byte header, and `OBU_METADATA_GROUP` (`metadata_group_obu()`,
-//! § 5.17.3) carries multiple metadata units with per-unit headers, layer targeting, and
-//! priority. Both share `metadata_unit()` (§ 5.17.1), which dispatches on `metadata_type`
-//! to the typed § 5.17.4-§ 5.17.13 child payloads.
-//!
-//! Every `metadata_unit()` is bounded to exactly its declared `metadataPayloadSize`
-//! bytes (via [`BitReader::take_bytes`]), so child syntax cannot overread its declared
-//! size and the `metadata_unit_remaining_bit` padding (§ 6.16.1, "can take any value") is
-//! skipped. Reserved / unknown / private `metadata_type` values are preserved as
-//! [`MetadataPayload::UnknownRaw`] rather than returning [`Error::Unimplemented`].
-//! Variable-length blob payloads (ITU-T T.35, ICC, user data) retain only their byte
-//! length so callers never dump unbounded raw bytes.
 
 use crate::bitio::BitReader;
 use crate::error::{Error, MetadataErrorKind, Result};
-use crate::syntax::{NoopObserver, SyntaxDescriptor, SyntaxObserver, SyntaxReader, SyntaxValue};
+use crate::syntax::{SyntaxDescriptor, SyntaxObserver, SyntaxReader, SyntaxValue};
 use crate::types::ExtendedLayerId;
 
 const LAYER_VALUES: u8 = 3;
@@ -92,8 +78,7 @@ impl MetadataType {
         }
     }
 
-    /// Returns the AV2 Table 6.17 name (e.g. `"METADATA_TYPE_HDR_CLL"`), or `"Reserved"`
-    /// for a reserved value.
+    /// Returns the AV2 Table 6.17 name (e.g.
     #[must_use]
     pub const fn spec_name(self) -> &'static str {
         match self {
@@ -138,14 +123,12 @@ pub struct MetadataHdrMdcv {
     pub luminance_min: u32,
 }
 
-/// `metadata_itut_t35()` payload (AV2 v1.0.0 § 5.17.4). The registered payload bytes are
-/// summarized by length so the inspector never dumps unbounded raw data.
+/// `metadata_itut_t35()` payload (AV2 v1.0.0 § 5.17.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetadataItutT35 {
     /// `itu_t_t35_country_code` (`f(8)`).
     pub itu_t_t35_country_code: u8,
-    /// `itu_t_t35_country_code_extension_byte`, present only when the country code is
-    /// `0xFF`.
+    /// `itu_t_t35_country_code_extension_byte`, present only when the country code is `0xFF`.
     pub itu_t_t35_country_code_extension_byte: Option<u8>,
     /// Number of `itu_t_t35_payload_bytes` (`t35PayloadSize`).
     pub payload_len: usize,
@@ -207,23 +190,20 @@ pub struct MetadataDecodedFrameHash {
     pub is_monochrome: bool,
     /// `reserved` (`f(1)`).
     pub reserved: u8,
-    /// `plane_hash[i]` (`le(16)`), present when `per_plane` is set (1 plane if
-    /// `is_monochrome`, else 3).
+    /// `plane_hash[i]` (`le(16)`), present when `per_plane` is set (1 plane if `is_monochrome`, else 3).
     pub plane_hashes: Vec<[u8; 16]>,
     /// `frame_hash` (`le(16)`), present when `per_plane` is clear.
     pub frame_hash: Option<[u8; 16]>,
 }
 
-/// `metadata_icc_profile()` payload (AV2 v1.0.0 § 5.17.9). The profile bytes are
-/// summarized by length.
+/// `metadata_icc_profile()` payload (AV2 v1.0.0 § 5.17.9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetadataIccProfile {
     /// Number of `icc_profile_data_payload_bytes` (`metadataPayloadSize`).
     pub payload_len: usize,
 }
 
-/// `metadata_user_data_unregistered()` payload (AV2 v1.0.0 § 5.17.13). The user data
-/// bytes are summarized by length.
+/// `metadata_user_data_unregistered()` payload (AV2 v1.0.0 § 5.17.13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetadataUserDataUnregistered {
     /// `uuid_iso_iec_11578` (`f(128)`).
@@ -232,8 +212,7 @@ pub struct MetadataUserDataUnregistered {
     pub payload_len: usize,
 }
 
-/// A reserved / unknown / private metadata payload (AV2 § 6.16.1 NOTE): the raw bytes are
-/// preserved by length only and child parsing is skipped.
+/// A reserved / unknown / private metadata payload (AV2 § 6.16.1 NOTE): the raw bytes are preserved by length only and child parsing is skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetadataUnknownRaw {
     /// Number of raw payload bytes (`metadataPayloadSize`).
@@ -262,8 +241,7 @@ pub struct VaryingBandUnits {
     pub horz_size_in_band_blocks_minus_1: Vec<u8>,
 }
 
-/// `band_units_information_present_flag` payload of `metadata_banding_hints()`
-/// (AV2 § 5.17.8).
+/// `band_units_information_present_flag` payload of `metadata_banding_hints()` (AV2 § 5.17.8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BandUnits {
     /// `num_band_units_rows_minus_1` (`f(5)`).
@@ -272,8 +250,7 @@ pub struct BandUnits {
     pub num_band_units_cols_minus_1: u8,
     /// Varying-size band-unit info, present when `varying_size_band_units_flag` is set.
     pub varying_size: Option<VaryingBandUnits>,
-    /// `banding_in_band_unit_present_flag[r][c]` (`f(1)`), row-major over
-    /// `(rows + 1) * (cols + 1)` band units.
+    /// `banding_in_band_unit_present_flag[r][c]` (`f(1)`), row-major over `(rows + 1) * (cols + 1)` band units.
     pub banding_in_band_unit_present: Vec<bool>,
 }
 
@@ -295,8 +272,7 @@ pub struct MetadataBandingHints {
     pub coding_banding_present_flag: bool,
     /// `source_banding_present_flag` (`f(1)`).
     pub source_banding_present_flag: bool,
-    /// Banding-hint detail, present when `coding_banding_present_flag` and
-    /// `banding_hints_flag` are both set.
+    /// Banding-hint detail, present when `coding_banding_present_flag` and `banding_hints_flag` are both set.
     pub hints: Option<BandingHintsDetail>,
 }
 
@@ -375,11 +351,9 @@ pub struct MetadataGroupUnit {
     pub muh_persistence_idc: Option<u8>,
     /// `muh_priority` (`f(8)`), absent when `muh_cancel_flag` is set.
     pub muh_priority: Option<u8>,
-    /// `muh_reserved_zero_2bits` (`f(2)`), absent when `muh_cancel_flag` is set. AV2
-    /// § 6.16.3 requires this to be zero.
+    /// `muh_reserved_zero_2bits` (`f(2)`), absent when `muh_cancel_flag` is set.
     pub muh_reserved_zero_2bits: Option<u8>,
-    /// `muh_xlayer_map` (`f(32)`), present only when `muh_layer_idc == LAYER_VALUES` and
-    /// the OBU is global. AV2 § 6.16.3 requires bit 31 to be zero.
+    /// `muh_xlayer_map` (`f(32)`), present only when `muh_layer_idc == LAYER_VALUES` and the OBU is global.
     pub muh_xlayer_map: Option<u32>,
     /// The `muh_mlayer_map` (`f(8)`) bytes: one per set `muh_xlayer_map` bit when global, a single byte when local. AV2 § 6.16.3 requires bit `m` to be zero for `m` less than `obu_mlayer_id`.
     pub muh_mlayer_maps: Vec<u8>,
@@ -402,8 +376,6 @@ pub struct MetadataGroupObu {
     pub units: Vec<MetadataGroupUnit>,
 }
 
-/// Reads a `leb128()` value and the number of bytes it occupied (`Leb128Bytes`).
-///
 fn read_leb128_bytes<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     name: &'static str,
@@ -431,24 +403,9 @@ pub fn parse_metadata_short(
     reader: &mut BitReader<'_>,
     obu_payload_size: usize,
 ) -> Result<MetadataShortObu> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_metadata_short_with_reader(&mut sr, obu_payload_size)
-}
-
-/// Parses `metadata_short_obu(obuPayloadSize)` (AV2 v1.0.0 § 5.17.2) while
-/// reporting syntax fields and bit spans to `observer`.
-///
-/// # Errors
-/// Returns [`Error::InvalidMetadata`], descriptor errors, or [`Error::UnexpectedEof`].
-pub fn parse_metadata_short_observed(
-    reader: &mut BitReader<'_>,
-    obu_payload_size: usize,
-    observer: &mut dyn SyntaxObserver,
-) -> Result<MetadataShortObu> {
-    let mut observer = observer;
-    let mut sr = SyntaxReader::new(reader, &mut observer);
-    parse_metadata_short_with_reader(&mut sr, obu_payload_size)
+    SyntaxReader::with_noop(reader, |sr| {
+        parse_metadata_short_with_reader(sr, obu_payload_size)
+    })
 }
 
 pub(crate) fn parse_metadata_short_with_reader<O: SyntaxObserver>(
@@ -460,11 +417,9 @@ pub(crate) fn parse_metadata_short_with_reader<O: SyntaxObserver>(
         let muh_layer_idc = sr.read_bits_u8("muh_layer_idc", 3)?;
         let muh_cancel_flag = sr.read_flag("muh_cancel_flag")?;
         let muh_persistence_idc = sr.read_bits_u8("muh_persistence_idc", 3)?;
-
         let (metadata_type_value, metadata_type_leb128_bytes) =
             read_leb128_bytes(sr, "metadata_type")?;
         let metadata_type = MetadataType::from_value(metadata_type_value);
-
         let unit = if muh_cancel_flag {
             None
         } else {
@@ -484,7 +439,6 @@ pub(crate) fn parse_metadata_short_with_reader<O: SyntaxObserver>(
                 metadata_type,
             )?)
         };
-
         Ok(MetadataShortObu {
             metadata_is_suffix,
             muh_layer_idc,
@@ -505,24 +459,9 @@ pub fn parse_metadata_group(
     reader: &mut BitReader<'_>,
     obu_xlayer_id: ExtendedLayerId,
 ) -> Result<MetadataGroupObu> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_metadata_group_with_reader(&mut sr, obu_xlayer_id)
-}
-
-/// Parses `metadata_group_obu()` (AV2 v1.0.0 § 5.17.3) while reporting syntax
-/// fields and bit spans to `observer`.
-///
-/// # Errors
-/// Returns [`Error::InvalidMetadata`], descriptor errors, or [`Error::UnexpectedEof`].
-pub fn parse_metadata_group_observed(
-    reader: &mut BitReader<'_>,
-    obu_xlayer_id: ExtendedLayerId,
-    observer: &mut dyn SyntaxObserver,
-) -> Result<MetadataGroupObu> {
-    let mut observer = observer;
-    let mut sr = SyntaxReader::new(reader, &mut observer);
-    parse_metadata_group_with_reader(&mut sr, obu_xlayer_id)
+    SyntaxReader::with_noop(reader, |sr| {
+        parse_metadata_group_with_reader(sr, obu_xlayer_id)
+    })
 }
 
 pub(crate) fn parse_metadata_group_with_reader<O: SyntaxObserver>(
@@ -533,14 +472,12 @@ pub(crate) fn parse_metadata_group_with_reader<O: SyntaxObserver>(
         let metadata_is_suffix = sr.read_flag("metadata_is_suffix")?;
         let metadata_necessity_idc = sr.read_bits_u8("metadata_necessity_idc", 2)?;
         let metadata_application_id = sr.read_bits_u8("metadata_application_id", 5)?;
-
         let count_start = sr.rel_bit();
         let (metadata_unit_cnt_minus_1, _) = read_leb128_bytes(sr, "metadata_unit_cnt_minus_1")?;
         if metadata_unit_cnt_minus_1 >= 16383 {
             let err = metadata_error(sr.reader(), MetadataErrorKind::GroupUnitCountTooLarge);
             return sr.fail(count_start, Some("metadata_unit_cnt_minus_1"), err);
         }
-
         let unit_count = metadata_unit_cnt_minus_1 + 1;
         let mut units = Vec::new();
         for i in 0..unit_count {
@@ -549,7 +486,6 @@ pub(crate) fn parse_metadata_group_with_reader<O: SyntaxObserver>(
             })?;
             units.push(unit);
         }
-
         Ok(MetadataGroupObu {
             metadata_is_suffix,
             metadata_necessity_idc,
@@ -565,10 +501,8 @@ fn parse_metadata_group_unit<O: SyntaxObserver>(
 ) -> Result<MetadataGroupUnit> {
     let (metadata_type_value, _) = read_leb128_bytes(sr, "metadata_type")?;
     let metadata_type = MetadataType::from_value(metadata_type_value);
-
     let muh_header_size = sr.read_bits_u8("muh_header_size", 7)?;
     let muh_cancel_flag = sr.read_flag("muh_cancel_flag")?;
-
     let mut header_remaining = i32::from(muh_header_size);
     let mut muh_payload_size = None;
     let mut muh_layer_idc = None;
@@ -577,19 +511,16 @@ fn parse_metadata_group_unit<O: SyntaxObserver>(
     let mut muh_reserved_zero_2bits = None;
     let mut muh_xlayer_map = None;
     let mut muh_mlayer_maps = Vec::new();
-
     if !muh_cancel_flag {
         let (payload_size, payload_size_bytes) = read_leb128_bytes(sr, "muh_payload_size")?;
         muh_payload_size = Some(payload_size);
         header_remaining -= i32::from(payload_size_bytes);
-
         let layer_idc = sr.read_bits_u8("muh_layer_idc", 3)?;
         muh_persistence_idc = Some(sr.read_bits_u8("muh_persistence_idc", 3)?);
         muh_priority = Some(sr.read_bits_u8("muh_priority", 8)?);
         muh_reserved_zero_2bits = Some(sr.read_bits_u8("muh_reserved_zero_2bits", 2)?);
         muh_layer_idc = Some(layer_idc);
         header_remaining -= 2;
-
         if layer_idc == LAYER_VALUES {
             if obu_xlayer_id.is_global() {
                 let xlayer_map = sr.read_bits("muh_xlayer_map", 32)?;
@@ -610,17 +541,14 @@ fn parse_metadata_group_unit<O: SyntaxObserver>(
             }
         }
     }
-
     if header_remaining < 0 {
         let err = metadata_error(sr.reader(), MetadataErrorKind::GroupHeaderUnderflow);
         return sr.fail(sr.rel_bit(), Some("muh_header_size"), err);
     }
-
     let header_extension_len = header_remaining as usize;
     if header_extension_len > 0 {
         sr.read_raw_bytes("muh_header_extension_byte", header_extension_len, |_, _| {})?;
     }
-
     let unit = match muh_payload_size {
         Some(payload_size) => {
             let payload_size = payload_size as usize;
@@ -631,7 +559,6 @@ fn parse_metadata_group_unit<O: SyntaxObserver>(
         }
         None => None,
     };
-
     Ok(MetadataGroupUnit {
         metadata_type,
         muh_header_size,
@@ -795,7 +722,6 @@ fn parse_timecode<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Result
         let discontinuity_flag = sr.read_flag("discontinuity_flag")?;
         let cnt_dropped_flag = sr.read_flag("cnt_dropped_flag")?;
         let n_frames = sr.read_bits("n_frames", 9)? as u16;
-
         let mut seconds_value = None;
         let mut minutes_value = None;
         let mut hours_value = None;
@@ -817,7 +743,6 @@ fn parse_timecode<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Result
                 }
             }
         }
-
         let time_offset_length = sr.read_bits_u8("time_offset_length", 5)?;
         let time_offset_value = if time_offset_length > 0 {
             Some(sr.read_bits("time_offset_value", u32::from(time_offset_length))?)
@@ -825,7 +750,6 @@ fn parse_timecode<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Result
             sr.absent("time_offset_value", "time_offset_length == 0");
             None
         };
-
         Ok(MetadataTimecode {
             counting_type,
             full_timestamp_flag,
@@ -862,7 +786,6 @@ fn parse_decoded_frame_hash<O: SyntaxObserver>(
         let has_grain = sr.read_flag("has_grain")?;
         let is_monochrome = sr.read_flag("is_monochrome")?;
         let reserved = sr.read_bits_u8("reserved_zero_1bit", 1)?;
-
         let mut plane_hashes = Vec::new();
         let mut frame_hash = None;
         if per_plane {
@@ -874,7 +797,6 @@ fn parse_decoded_frame_hash<O: SyntaxObserver>(
         } else {
             frame_hash = Some(read_hash16(sr, "frame_hash")?);
         }
-
         Ok(MetadataDecodedFrameHash {
             hash_type,
             per_plane,
@@ -916,9 +838,7 @@ fn parse_user_data_unregistered<O: SyntaxObserver>(
 /// # Errors
 /// Returns an error when the payload ends early.
 pub fn parse_metadata_banding_hints(reader: &mut BitReader<'_>) -> Result<MetadataBandingHints> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_banding_hints(&mut sr)
+    SyntaxReader::with_noop(reader, |sr| parse_banding_hints(sr))
 }
 
 fn parse_banding_hints<O: SyntaxObserver>(
@@ -962,13 +882,9 @@ fn parse_banding_hints_detail<O: SyntaxObserver>(
                         Some(sr.read_bits_u8("max_band_step_minus_1", 4)?),
                     )
                 } else {
-                    sr.absent(
-                        "max_band_width_minus_4",
+                    sr.absents(
                         "!banding_in_component_present_flag",
-                    );
-                    sr.absent(
-                        "max_band_step_minus_1",
-                        "!banding_in_component_present_flag",
+                        &["max_band_width_minus_4", "max_band_step_minus_1"],
                     );
                     (None, None)
                 };
@@ -980,7 +896,6 @@ fn parse_banding_hints_detail<O: SyntaxObserver>(
         })?;
         components.push(comp);
     }
-
     let band_units_information_present_flag =
         sr.read_flag("band_units_information_present_flag")?;
     let band_units = if band_units_information_present_flag {
@@ -988,7 +903,6 @@ fn parse_banding_hints_detail<O: SyntaxObserver>(
     } else {
         None
     };
-
     Ok(BandingHintsDetail {
         three_color_components_flag,
         components,
@@ -1000,7 +914,6 @@ fn parse_band_units<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Resu
     let num_band_units_rows_minus_1 = sr.read_bits_u8("num_band_units_rows_minus_1", 5)?;
     let num_band_units_cols_minus_1 = sr.read_bits_u8("num_band_units_cols_minus_1", 5)?;
     let varying_size_band_units_flag = sr.read_flag("varying_size_band_units_flag")?;
-
     let varying_size = if varying_size_band_units_flag {
         let band_block_in_luma_samples = sr.read_bits_u8("band_block_in_luma_samples", 3)?;
         let mut vert_size_in_band_blocks_minus_1 =
@@ -1027,7 +940,6 @@ fn parse_band_units<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Resu
     } else {
         None
     };
-
     let mut banding_in_band_unit_present = Vec::new();
     for r in 0..=num_band_units_rows_minus_1 {
         sr.in_loop_item("row", usize::from(r), |sr| {
@@ -1040,7 +952,6 @@ fn parse_band_units<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Resu
             Ok(())
         })?;
     }
-
     Ok(BandUnits {
         num_band_units_rows_minus_1,
         num_band_units_cols_minus_1,
@@ -1081,26 +992,19 @@ pub const fn type_matches_payload(metadata_type: MetadataType, payload: &Metadat
 mod tests {
     use super::*;
     use crate::span::ByteOffset;
-    use crate::types::GLOBAL_XLAYER_ID;
-
     use crate::test_bits::Bits;
-
+    use crate::types::GLOBAL_XLAYER_ID;
     fn short_reader(payload: &[u8]) -> MetadataShortObu {
         let mut reader = BitReader::new(payload, ByteOffset::new(0));
         parse_metadata_short(&mut reader, payload.len()).unwrap()
     }
-
-    /// Builds a `metadata_short_obu()` payload: the 1-byte header, a 1-byte
-    /// `metadata_type` (`< 128`), the metadata unit bytes, and one OBU trailing byte.
     fn short_payload(first: u8, metadata_type: u8, unit: &[u8]) -> Vec<u8> {
         let mut payload = vec![first, metadata_type];
         payload.extend_from_slice(unit);
         payload.push(0x80);
         payload
     }
-
     const SHORT_HEADER: u8 = 0x00; // is_suffix=0, layer_idc=0, cancel=0, persistence=0
-
     #[test]
     fn short_header_fields_decode() {
         let payload = [0b1010_1011u8, 0x04, 0x80];
@@ -1113,7 +1017,6 @@ mod tests {
         assert_eq!(parsed.metadata_type_leb128_bytes, 1);
         assert!(parsed.unit.is_none());
     }
-
     #[test]
     fn short_hdr_cll_parses() {
         let unit = [0x12, 0x34, 0x56, 0x78];
@@ -1129,7 +1032,6 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn short_hdr_mdcv_parses() {
         let mut unit = Vec::new();
@@ -1150,7 +1052,6 @@ mod tests {
         assert_eq!(mdcv.luminance_max, 1_000_000);
         assert_eq!(mdcv.luminance_min, 5);
     }
-
     #[test]
     fn short_itut_t35_without_extension() {
         let unit = [0x01, 0xAA, 0xBB, 0xCC];
@@ -1163,7 +1064,6 @@ mod tests {
         assert_eq!(t35.itu_t_t35_country_code_extension_byte, None);
         assert_eq!(t35.payload_len, 3);
     }
-
     #[test]
     fn short_itut_t35_with_extension_byte() {
         let unit = [0xFF, 0x42, 0xAA, 0xBB];
@@ -1176,7 +1076,6 @@ mod tests {
         assert_eq!(t35.itu_t_t35_country_code_extension_byte, Some(0x42));
         assert_eq!(t35.payload_len, 2);
     }
-
     #[test]
     fn short_itut_t35_too_small_is_underflow() {
         let payload = short_payload(SHORT_HEADER, 3, &[]);
@@ -1189,19 +1088,11 @@ mod tests {
             })
         ));
     }
-
     #[test]
     fn short_timecode_full_timestamp() {
         let mut bits = Bits::default();
-        bits.f(0, 5); // counting_type
-        bits.bit(1); // full_timestamp_flag
-        bits.bit(0); // discontinuity_flag
-        bits.bit(0); // cnt_dropped_flag
-        bits.f(7, 9); // n_frames
-        bits.f(59, 6); // seconds_value
-        bits.f(58, 6); // minutes_value
-        bits.f(23, 5); // hours_value
-        bits.f(0, 5); // time_offset_length == 0
+        crate::test_bits::tbits! { bits; f(0, 5), raw("100"), f(7, 9), f(59, 6), f(58, 6) }
+        crate::test_bits::tbits! { bits; f(23, 5), f(0, 5) }
         let unit = bits.into_bytes();
         let payload = short_payload(SHORT_HEADER, 4, &unit);
         let parsed = short_reader(&payload);
@@ -1216,20 +1107,11 @@ mod tests {
         assert_eq!(tc.time_offset_length, 0);
         assert_eq!(tc.time_offset_value, None);
     }
-
     #[test]
     fn short_timecode_partial_with_time_offset() {
         let mut bits = Bits::default();
-        bits.f(1, 5); // counting_type
-        bits.bit(0); // full_timestamp_flag
-        bits.bit(0); // discontinuity_flag
-        bits.bit(0); // cnt_dropped_flag
-        bits.f(0, 9); // n_frames
-        bits.bit(1); // seconds_flag
-        bits.f(30, 6); // seconds_value
-        bits.bit(0); // minutes_flag -> no minutes/hours
-        bits.f(4, 5); // time_offset_length = 4
-        bits.f(0b1010, 4); // time_offset_value
+        crate::test_bits::tbits! { bits; f(1, 5), raw("000"), f(0, 9), bit(1), f(30, 6) }
+        crate::test_bits::tbits! { bits; bit(0), f(4, 5), f(0b1010, 4) }
         let unit = bits.into_bytes();
         let payload = short_payload(SHORT_HEADER, 4, &unit);
         let parsed = short_reader(&payload);
@@ -1243,7 +1125,6 @@ mod tests {
         assert_eq!(tc.time_offset_length, 4);
         assert_eq!(tc.time_offset_value, Some(0b1010));
     }
-
     #[test]
     fn short_scan_type_parses() {
         let payload = short_payload(SHORT_HEADER, 8, &[0x63]);
@@ -1255,7 +1136,6 @@ mod tests {
         assert_eq!(scan.mps_source_scan_type_idc, 1);
         assert!(scan.mps_duplicate_flag);
     }
-
     #[test]
     fn short_temporal_point_info_parses() {
         let payload = short_payload(SHORT_HEADER, 9, &[0xAC, 0x02, 0x00]);
@@ -1265,7 +1145,6 @@ mod tests {
         };
         assert_eq!(tpi.frame_presentation_time, 300);
     }
-
     #[test]
     fn short_decoded_frame_hash_per_plane() {
         let mut unit = vec![0b0000_1000u8];
@@ -1282,7 +1161,6 @@ mod tests {
         assert_eq!(hash.plane_hashes[1], [1u8; 16]);
         assert_eq!(hash.frame_hash, None);
     }
-
     #[test]
     fn short_decoded_frame_hash_single() {
         let mut unit = vec![0b0000_0000u8];
@@ -1297,7 +1175,6 @@ mod tests {
         assert!(hash.plane_hashes.is_empty());
         assert_eq!(hash.frame_hash, Some(expected));
     }
-
     #[test]
     fn short_icc_profile_summarizes_length() {
         let payload = short_payload(SHORT_HEADER, 7, &[0u8; 12]);
@@ -1307,7 +1184,6 @@ mod tests {
             MetadataPayload::IccProfile(MetadataIccProfile { payload_len: 12 })
         );
     }
-
     #[test]
     fn short_user_data_unregistered_summarizes_length() {
         let mut unit = vec![0u8; 16]; // uuid
@@ -1320,7 +1196,6 @@ mod tests {
         assert_eq!(udu.uuid_iso_iec_11578, [0u8; 16]);
         assert_eq!(udu.payload_len, 5);
     }
-
     #[test]
     fn short_user_data_too_small_for_uuid_is_underflow() {
         let payload = short_payload(SHORT_HEADER, 10, &[0u8; 8]);
@@ -1333,13 +1208,10 @@ mod tests {
             })
         ));
     }
-
     #[test]
     fn short_banding_hints_basic() {
         let mut bits = Bits::default();
-        bits.bit(1); // coding_banding_present_flag
-        bits.bit(0); // source_banding_present_flag
-        bits.bit(0); // banding_hints_flag = 0 -> no detail
+        bits.raw("100");
         let unit = bits.into_bytes();
         let payload = short_payload(SHORT_HEADER, 6, &unit);
         let parsed = short_reader(&payload);
@@ -1350,23 +1222,11 @@ mod tests {
         assert!(!banding.source_banding_present_flag);
         assert!(banding.hints.is_none());
     }
-
     #[test]
     fn short_banding_hints_with_band_units() {
         let mut bits = Bits::default();
-        bits.bit(1); // coding_banding_present_flag
-        bits.bit(0); // source_banding_present_flag
-        bits.bit(1); // banding_hints_flag
-        bits.bit(0); // three_color_components_flag = 0 -> 1 component
-        bits.bit(1); // banding_in_component_present_flag
-        bits.f(5, 6); // max_band_width_minus_4
-        bits.f(2, 4); // max_band_step_minus_1
-        bits.bit(1); // band_units_information_present_flag
-        bits.f(1, 5); // num_band_units_rows_minus_1 = 1 -> 2 rows
-        bits.f(0, 5); // num_band_units_cols_minus_1 = 0 -> 1 col
-        bits.bit(0); // varying_size_band_units_flag = 0
-        bits.bit(1); // banding_in_band_unit_present[0][0]
-        bits.bit(0); // banding_in_band_unit_present[1][0]
+        crate::test_bits::tbits! { bits; raw("10101"), f(5, 6), f(2, 4), bit(1), f(1, 5) }
+        crate::test_bits::tbits! { bits; f(0, 5), raw("010") }
         let unit = bits.into_bytes();
         let payload = short_payload(SHORT_HEADER, 6, &unit);
         let parsed = short_reader(&payload);
@@ -1381,7 +1241,6 @@ mod tests {
         assert_eq!(band_units.num_band_units_cols_minus_1, 0);
         assert_eq!(band_units.banding_in_band_unit_present, vec![true, false]);
     }
-
     #[test]
     fn short_unknown_metadata_type_is_raw() {
         let payload = short_payload(SHORT_HEADER, 0, &[0xDE, 0xAD, 0xBE]);
@@ -1392,7 +1251,6 @@ mod tests {
             MetadataPayload::UnknownRaw(MetadataUnknownRaw { raw_len: 3 })
         );
     }
-
     #[test]
     fn short_high_reserved_metadata_type_is_raw() {
         let payload = short_payload(SHORT_HEADER, 100, &[0x00, 0x00]);
@@ -1403,7 +1261,6 @@ mod tests {
             MetadataPayload::UnknownRaw(_)
         ));
     }
-
     #[test]
     fn short_payload_underflow_when_obu_too_small() {
         let payload = [SHORT_HEADER, 0x01];
@@ -1416,7 +1273,6 @@ mod tests {
             })
         ));
     }
-
     #[test]
     fn short_truncated_header_is_eof() {
         let mut reader = BitReader::new(&[], ByteOffset::new(0));
@@ -1425,12 +1281,10 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     fn group_reader(payload: &[u8], xlayer: ExtendedLayerId) -> MetadataGroupObu {
         let mut reader = BitReader::new(payload, ByteOffset::new(0));
         parse_metadata_group(&mut reader, xlayer).unwrap()
     }
-
     #[test]
     fn group_single_cancelled_unit() {
         let payload = [0x00, 0x00, 0x04, 0x01, 0x80];
@@ -1441,7 +1295,6 @@ mod tests {
         assert_eq!(unit.metadata_type, MetadataType::Timecode);
         assert!(unit.unit.is_none());
     }
-
     #[test]
     fn group_single_hdr_cll_unit() {
         let payload = [
@@ -1470,14 +1323,10 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn group_local_mlayer_map_is_parsed() {
         let mut middle = Bits::default();
-        middle.f(3, 3); // muh_layer_idc = LAYER_VALUES
-        middle.f(0, 3); // muh_persistence_idc
-        middle.f(0, 8); // muh_priority
-        middle.f(0, 2); // muh_reserved_zero_2bits
+        crate::test_bits::tbits! { middle; f(3, 3), f(0, 3), f(0, 8), f(0, 2) }
         let middle = middle.into_bytes(); // 2 bytes
         let mut payload = vec![0x00, 0x00, 0x00, 0x08, 0x00];
         payload.extend_from_slice(&middle);
@@ -1489,14 +1338,11 @@ mod tests {
         assert_eq!(unit.muh_xlayer_map, None);
         assert_eq!(unit.muh_mlayer_maps, vec![0b0000_0110]);
     }
-
     #[test]
     fn group_global_xlayer_map_is_parsed() {
         let mut middle = Bits::default();
-        middle.f(3, 3); // muh_layer_idc = LAYER_VALUES
-        middle.f(0, 3);
-        middle.f(0, 8);
-        middle.f(0, 2);
+        middle.f(3, 3);
+        crate::test_bits::tbits! { middle; f(0, 3), f(0, 8), f(0, 2) }
         let middle = middle.into_bytes();
         let mut payload = vec![0x00, 0x00, 0x00, 0x10, 0x00];
         payload.extend_from_slice(&middle);
@@ -1508,7 +1354,6 @@ mod tests {
         assert_eq!(unit.muh_xlayer_map, Some(1));
         assert_eq!(unit.muh_mlayer_maps, vec![0xAA]);
     }
-
     #[test]
     fn group_two_units() {
         let payload = [0x00, 0x01, 0x04, 0x01, 0x05, 0x01, 0x80];
@@ -1517,7 +1362,6 @@ mod tests {
         assert_eq!(group.units[0].metadata_type, MetadataType::Timecode);
         assert_eq!(group.units[1].metadata_type, MetadataType::DecodedFrameHash);
     }
-
     #[test]
     fn group_unit_count_too_large_is_rejected() {
         let payload = [0x00, 0xFF, 0x7F, 0x80];
@@ -1530,7 +1374,6 @@ mod tests {
             })
         ));
     }
-
     #[test]
     fn group_header_underflow_is_rejected() {
         let payload = [0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x80];
@@ -1543,7 +1386,6 @@ mod tests {
             })
         ));
     }
-
     #[test]
     fn group_header_extension_bytes_are_consumed() {
         let payload = [
@@ -1560,7 +1402,6 @@ mod tests {
         assert_eq!(unit.header_extension_len, 1);
         assert_eq!(unit.muh_payload_size, Some(0));
     }
-
     #[test]
     fn group_truncated_is_eof() {
         let mut reader = BitReader::new(&[], ByteOffset::new(0));
@@ -1569,7 +1410,6 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn metadata_type_round_trips() {
         for value in 0u32..=12 {
@@ -1585,20 +1425,16 @@ mod proptests {
     use crate::span::ByteOffset;
     use crate::types::GLOBAL_XLAYER_ID;
     use proptest::prelude::*;
-
     proptest! {
-        /// The metadata parsers must never panic on arbitrary input.
         #[test]
         fn metadata_parsers_never_panic(data in proptest::collection::vec(any::<u8>(), 0..256)) {
             let mut short = BitReader::new(&data, ByteOffset::new(0));
             let _ = parse_metadata_short(&mut short, data.len());
-
             let mut group = BitReader::new(&data, ByteOffset::new(0));
             let _ = parse_metadata_group(
                 &mut group,
                 ExtendedLayerId::from_bits(0),
             );
-
             let mut global_group = BitReader::new(&data, ByteOffset::new(0));
             let _ = parse_metadata_group(
                 &mut global_group,

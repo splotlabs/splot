@@ -29,7 +29,7 @@ use super::output_effects::{
 };
 use super::output_schedule::OutputScheduler;
 use super::stream_schedule::{key_frame_activation, mfh_sequence_association};
-use super::unsupported_feature_at;
+use super::{unsupported_at, unsupported_feature_at};
 use crate::bitstream::ops_plan::validate_ops_semantics;
 use crate::bitstream::stream_plan::DecodeSourceIssue;
 use crate::error::{DecodeError, Result};
@@ -53,7 +53,6 @@ impl InBandLongTermPrelude {
             self.frames.clear();
         }
     }
-
     pub(super) fn validate_required(
         &self,
         core: &FrameHeaderCore,
@@ -64,7 +63,6 @@ impl InBandLongTermPrelude {
             reference.retains_hidden_long_term_reference(id, frame_index)
         })
     }
-
     pub(super) fn validate_required_with(
         &self,
         required_ids: &[u32],
@@ -125,7 +123,6 @@ impl InBandLongTermPrelude {
         }
         Ok(())
     }
-
     pub(super) fn note_frame(&mut self, core: &FrameHeaderCore, frame_index: usize) {
         if !matches!(core.obu_type, ObuType::ClosedLoopKey | ObuType::OpenLoopKey) {
             return;
@@ -437,7 +434,6 @@ impl XLayerState {
         self.in_band_long_term_prelude.begin_frame(true);
         self.output_effect_state.begin_temporal_unit();
     }
-
     pub(super) fn begin_coded_picture(&mut self) -> bool {
         let first_picture_in_tu = !self.seen_frame_in_tu;
         self.seen_frame_in_tu = true;
@@ -449,7 +445,6 @@ impl XLayerState {
             .begin_frame(first_picture_in_tu);
         first_picture_in_tu
     }
-
     pub(super) fn begin_discarded_leading_frame(&mut self) {
         self.seen_frame_in_tu = true;
     }
@@ -516,7 +511,6 @@ impl XLayerTable {
             retired: Vec::new(),
         }
     }
-
     pub(super) fn take_pending_cmvs_flushed(&mut self) -> Vec<usize> {
         core::mem::take(&mut self.pending_cmvs_flushed)
     }
@@ -528,15 +522,12 @@ impl XLayerTable {
     fn iter_mut(&mut self) -> impl Iterator<Item = &mut XLayerState> {
         self.first.iter_mut().chain(self.rest.iter_mut())
     }
-
     pub(super) fn len(&self) -> usize {
         usize::from(self.first.is_some()) + self.rest.len()
     }
-
     pub(super) fn contains(&self, xlayer: ExtendedLayerId) -> bool {
         self.get(xlayer).is_some()
     }
-
     pub(super) fn get(&self, xlayer: ExtendedLayerId) -> Option<&XLayerState> {
         if let Some(first) = &self.first
             && first.xlayer_id == xlayer
@@ -545,7 +536,6 @@ impl XLayerTable {
         }
         self.rest.iter().find(|layer| layer.xlayer_id == xlayer)
     }
-
     pub(super) fn get_mut(&mut self, xlayer: ExtendedLayerId) -> Option<&mut XLayerState> {
         if let Some(first) = &mut self.first
             && first.xlayer_id == xlayer
@@ -554,7 +544,70 @@ impl XLayerTable {
         }
         self.rest.iter_mut().find(|layer| layer.xlayer_id == xlayer)
     }
+    pub(super) fn active(
+        &self,
+        xlayer: ExtendedLayerId,
+        offset: ByteOffset,
+    ) -> Result<&XLayerState> {
+        self.get(xlayer).ok_or_else(|| {
+            unsupported_at(
+                "missing_random_access_frame",
+                offset,
+                "decode runtime requires an active extended layer",
+            )
+        })
+    }
+    pub(super) fn active_mut(
+        &mut self,
+        xlayer: ExtendedLayerId,
+        offset: ByteOffset,
+    ) -> Result<&mut XLayerState> {
+        self.get_mut(xlayer).ok_or_else(|| {
+            unsupported_at(
+                "missing_random_access_frame",
+                offset,
+                "decode runtime requires an active extended layer",
+            )
+        })
+    }
 
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn init_layer(
+        &mut self,
+        xlayer: ExtendedLayerId,
+        prefix_obus: &[ObuEnvelope<'_>],
+        sequence: SequenceHeader,
+        sequence_offset: ByteOffset,
+        sequence_location: crate::ObuLocation,
+        num_ref_frames: usize,
+        discard_leading_frames: bool,
+    ) -> Result<()> {
+        let (mut output_effect_state, mut film_grain_slots) = self.take_layer_hls(xlayer);
+        Self::apply_non_global_prefix(
+            prefix_obus,
+            xlayer,
+            &sequence,
+            &mut output_effect_state,
+            &mut film_grain_slots,
+        )?;
+        self.validate_xlayer_lcr(xlayer, &sequence, sequence_offset, true)?;
+        let reference = RuntimeReferenceBuffer::new(num_ref_frames)?;
+        let scheduler = OutputScheduler::new(num_ref_frames);
+        let mut prelude = InBandLongTermPrelude::default();
+        prelude.begin_frame(true);
+        self.insert(XLayerState::new(
+            xlayer,
+            sequence,
+            sequence_location,
+            reference,
+            scheduler,
+            output_effect_state,
+            film_grain_slots,
+            prelude,
+            discard_leading_frames,
+        ));
+        Ok(())
+    }
     pub(super) fn insert(&mut self, mut state: XLayerState) {
         let Some(first) = &mut self.first else {
             self.first = Some(state);
@@ -575,7 +628,6 @@ impl XLayerTable {
             Err(idx) => self.rest.insert(idx, state),
         }
     }
-
     pub(super) fn newly_and_total(&self, xlayer: ExtendedLayerId) -> (&[usize], usize) {
         let total = self.total_emitted_count();
         let newly = self
@@ -583,7 +635,6 @@ impl XLayerTable {
             .map_or(&[][..], |layer| layer.scheduler.newly());
         (newly, total)
     }
-
     pub(super) fn available_sequence(
         &self,
         xlayer: ExtendedLayerId,
@@ -591,7 +642,6 @@ impl XLayerTable {
         self.available_hls(xlayer)
             .map(|(sequence, location, _)| (sequence, location))
     }
-
     pub(super) fn available_mfh_sequence(
         &self,
         xlayer: ExtendedLayerId,
@@ -640,7 +690,6 @@ impl XLayerTable {
                     .map(|layer| &mut layer.output_effect_state),
             )
     }
-
     pub(super) fn take_layer_hls(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -657,16 +706,13 @@ impl XLayerTable {
         self.global.sync_effects(&mut effects);
         (effects, FilmGrainSlots::new())
     }
-
     pub(super) fn is_discarding_leading_frames(&self, xlayer: ExtendedLayerId) -> bool {
         self.get(xlayer)
             .is_some_and(|layer| layer.discard_leading_frames)
     }
-
     pub(super) fn has_active_cmvs(&self) -> bool {
         self.global.has_multistream_mode()
     }
-
     pub(super) fn global_lcr_activation_in_tu(
         &self,
         obus: &[ObuEnvelope<'_>],
@@ -731,7 +777,6 @@ impl XLayerTable {
                         continue;
                     }
                     let prefix = key_frame_activation(*env)?;
-
                     let sequence_id = prefix
                         .referenced_sequence_header_id
                         .or_else(|| staged_mfhs.get(&(xlayer, prefix.cur_mfh_id)).copied())
@@ -763,7 +808,6 @@ impl XLayerTable {
         }
         Ok(None)
     }
-
     pub(super) fn check_global_lcr_group(&mut self) -> Result<()> {
         let Some(change_offset) = self.global_lcr_group_change.take() else {
             return Ok(());
@@ -848,7 +892,6 @@ impl XLayerTable {
         }
         Ok(())
     }
-
     pub(super) fn observe_global_obus(
         &mut self,
         obus: &[ObuEnvelope<'_>],
@@ -1026,7 +1069,6 @@ impl XLayerTable {
         }
         flushed
     }
-
     pub(super) fn should_skip_pre_rap_frame(
         &self,
         xlayer: ExtendedLayerId,
@@ -1037,7 +1079,6 @@ impl XLayerTable {
             && !self.contains(xlayer)
             && (self.first.is_some() || tu_has_rap)
     }
-
     pub(super) fn note_celu_order(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -1059,7 +1100,6 @@ impl XLayerTable {
         self.global.last_celu_xlayer = Some(xlayer.get());
         Ok(())
     }
-
     pub(super) fn check_msdo_frame_limits(
         &self,
         xlayer: ExtendedLayerId,
@@ -1124,7 +1164,6 @@ impl XLayerTable {
         }
         Ok(())
     }
-
     pub(super) fn check_tu_doh(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -1166,7 +1205,6 @@ impl XLayerTable {
         }
         Ok(())
     }
-
     pub(super) fn layer_atlases(&self, id: ExtendedLayerId) -> Option<&LayerAtlases> {
         self.layer_atlases.get(usize::from(id.get()))?.as_ref()
     }
@@ -1202,7 +1240,6 @@ impl XLayerTable {
         }
         Ok(())
     }
-
     pub(super) fn note_pre_rap_local_lcr(
         &mut self,
         obus: &[ObuEnvelope<'_>],
@@ -1220,7 +1257,6 @@ impl XLayerTable {
             retired.output_effect_state.note_local_lcr();
         }
     }
-
     pub(super) fn observe_other_non_global_prefix(
         &mut self,
         obus: &[ObuEnvelope<'_>],
@@ -1264,7 +1300,6 @@ impl XLayerTable {
         }
         Ok(())
     }
-
     pub(super) fn apply_non_global_prefix(
         obus: &[ObuEnvelope<'_>],
         target_xlayer: ExtendedLayerId,
@@ -1283,7 +1318,6 @@ impl XLayerTable {
         }
         Ok(())
     }
-
     pub(super) fn observe_skipped(
         &mut self,
         obus: &[ObuEnvelope<'_>],
@@ -1294,7 +1328,6 @@ impl XLayerTable {
         self.observe_global_obus(obus, true, tu_has_rap, tu_has_clk, global_lcr_activation)?;
         self.observe_other_non_global_prefix(obus, GLOBAL_XLAYER_ID)
     }
-
     pub(super) fn finish_frame(
         &mut self,
         envelope: ObuEnvelope<'_>,
@@ -1348,7 +1381,6 @@ impl XLayerTable {
         }
         Ok(output)
     }
-
     pub(super) fn observe_suffix_for_xlayer(
         &mut self,
         obus: &[ObuEnvelope<'_>],
@@ -1383,7 +1415,6 @@ impl XLayerTable {
         }
         Ok(())
     }
-
     pub(super) fn validate_xlayer_lcr(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -1415,7 +1446,6 @@ impl XLayerTable {
                 ));
             }
         }
-
         if let Some(active) = &self.global.active_msdo {
             let Some(ceiling) = active.ceiling(xlayer.get()) else {
                 return Err(malformed(
@@ -1469,7 +1499,6 @@ impl XLayerTable {
                 ));
             }
         }
-
         let binding = self
             .layer_atlases(xlayer)
             .and_then(|atlas| atlas.binding(sequence.general.seq_header_id));
@@ -1540,22 +1569,18 @@ impl XLayerTable {
                 ),
             ));
         }
-
         Ok(())
     }
-
     pub(super) fn retains(&self, frame_index: usize) -> bool {
         self.iter().any(|layer| {
             layer.reference.retains(frame_index) || layer.scheduler.retains(frame_index)
         })
     }
-
     pub(super) fn forget(&mut self, frame_index: usize) {
         for layer in self.iter_mut() {
             layer.scheduler.forget(frame_index);
         }
     }
-
     pub(super) fn total_emitted_count(&self) -> usize {
         self.prior_emitted_count
             + self
@@ -1563,7 +1588,6 @@ impl XLayerTable {
                 .map(|layer| layer.scheduler.emitted_count)
                 .sum::<usize>()
     }
-
     pub(super) fn flush_layer(&mut self, layer_pos: usize) -> Vec<usize> {
         if layer_pos == 0 {
             self.first
@@ -1580,7 +1604,6 @@ mod tests {
     use super::XLayerTable;
     use splot_core::annexb::parse_annex_b_obus;
     use splot_core::types::ObuType;
-
     #[test]
     fn only_an_msdo_at_a_random_access_point_selects_mode_one() {
         let stream = include_bytes!(

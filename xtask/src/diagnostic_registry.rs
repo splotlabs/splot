@@ -1,20 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! `check-diagnostic-registry`: enforce that diagnostic registry docs list exactly the
-//! diagnostic rule-id literals emitted by their source owners.
+//! `check-diagnostic-registry`: enforce that diagnostic registry docs list exactly the diagnostic rule-id literals emitted by their source owners.
 //!
-//! Validator diagnostics are built via `Diagnostic::{new,error,warning,info}(rule_id, …)`
-//! and a few `&'static str` helper fns; every rule id is a plain string literal (there are
-//! no `format!`-built ids). The canonical set of emitted ids is therefore extracted
+//! Validator diagnostics are built via `Diagnostic::{new,error,warning,info}(rule_id, …)` and a few `&'static str` helper fns; every rule id is a plain string literal (there are no `format!`-built ids). The canonical set of emitted ids is therefore extracted
 //! *syntactically*: every `"<ns>/<id>"` literal in non-test, non-comment source selected
-//! by a registry descriptor. Inline `#[cfg(test)] mod ...` blocks and, for the validator,
-//! standalone files under `tests/` directories are skipped so assertion literals and
-//! prefixes do not look like emitted diagnostics. Each emitted-id set must equal the ids
-//! documented between the matching marker pair in the diagnostics registry doc.
+//! by a registry descriptor. Inline `#[cfg(test)] mod ...` blocks and, for the validator, standalone files under `tests/` directories are skipped so assertion literals and prefixes do not look like emitted diagnostics. Each emitted-id set must equal the ids documented between the matching marker pair in the diagnostics registry doc.
 //!
-//! This is the full-id superset of the prefix-level `scan_diagnostics` guard in
-//! [`crate::feature_status`]; both are kept. Tracked as `XTASK-DIAGNOSTIC-REGISTRY`.
+//! This is the full-id superset of the prefix-level `scan_diagnostics` guard in [`crate::feature_status`]; both are kept. Tracked as `XTASK-DIAGNOSTIC-REGISTRY`.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -30,9 +23,7 @@ const VALIDATE_SRC: &str = "crates/splot-validate/src";
 const DIAGNOSTICS_DOC: &str = "docs/DIAGNOSTICS.md";
 /// Current decoder diagnostic emission source roots.
 ///
-/// The CLI renders the current unsupported diagnostic owned by `splot-decode`.
-/// `splot-recon` emits no `decode/*` diagnostics, so it is not scanned; add its path
-/// here if it starts to.
+/// The CLI renders the current unsupported diagnostic owned by `splot-decode`. `splot-recon` emits no `decode/*` diagnostics, so it is not scanned; add its path here if it starts to.
 const DECODER_SOURCE_ROOTS: &[&str] = &[
     "crates/splot-cli/src/commands/decode.rs",
     "crates/splot-decode/src",
@@ -83,8 +74,7 @@ const REGISTRIES: &[RegistryConfig] = &[VALIDATOR_REGISTRY, DECODER_REGISTRY];
 
 /// Entry point for `cargo xtask check-diagnostic-registry`.
 ///
-/// Fails when an emitted rule id is undocumented, or a registry documents an id that is
-/// not present in the owner source.
+/// Fails when an emitted rule id is undocumented, or a registry documents an id that is not present in the owner source.
 pub(crate) fn check_diagnostic_registry(root: &Path) -> Result<()> {
     let mut problems = Vec::new();
     for registry in REGISTRIES {
@@ -92,11 +82,9 @@ pub(crate) fn check_diagnostic_registry(root: &Path) -> Result<()> {
             problems.push(err.to_string());
         }
     }
-
     if problems.is_empty() {
         return Ok(());
     }
-
     for problem in &problems {
         eprintln!("{problem}");
     }
@@ -107,7 +95,6 @@ fn check_one_registry(root: &Path, registry: &RegistryConfig) -> Result<()> {
     let emitted = emitted_ids_for(root, registry)?;
     let documented = documented_ids_for(root, registry)?;
     let (undocumented, unemitted) = classify(&emitted, &documented);
-
     if undocumented.is_empty() && unemitted.is_empty() {
         eprintln!(
             "check-diagnostic-registry: {} ok ({} ids)",
@@ -116,7 +103,6 @@ fn check_one_registry(root: &Path, registry: &RegistryConfig) -> Result<()> {
         );
         return Ok(());
     }
-
     for id in &undocumented {
         eprintln!(
             "diagnostic registry: {} rule id `{id}` is present in {} but not documented between the registry markers in {}",
@@ -152,8 +138,7 @@ fn classify(
     (undocumented, unemitted)
 }
 
-/// The diagnostic rule-id literals present in a registry owner's non-test,
-/// non-comment source.
+/// The diagnostic rule-id literals present in a registry owner's non-test, non-comment source.
 fn emitted_ids_for(root: &Path, registry: &RegistryConfig) -> Result<BTreeSet<String>> {
     let mut ids = BTreeSet::new();
     for rel_root in registry.source_roots {
@@ -213,8 +198,7 @@ fn documented_ids_for(root: &Path, registry: &RegistryConfig) -> Result<BTreeSet
     backtick_ids_for(registry, region)
 }
 
-/// `true` if `s` is a registry rule id: a diagnostic id with exactly one `/` separator
-/// (`<ns>/<id>`). Slash-less or multi-slash strings are not rule ids.
+/// `true` if `s` is a registry rule id: a diagnostic id with exactly one `/` separator (`<ns>/<id>`). Slash-less or multi-slash strings are not rule ids.
 fn is_registry_id(s: &str) -> bool {
     is_diagnostic_id(s) && s.matches('/').count() == 1
 }
@@ -236,12 +220,7 @@ fn accepts_registry_id(registry: &RegistryConfig, s: &str, origin: &str) -> Resu
 
 /// Returns the slice of `text` before the first inline top-level `#[cfg(test)]` module.
 ///
-/// Every test module in the validate crate is a single top-level `mod tests` that runs to
-/// end of file, so cutting from the first `#[cfg(test)]`-followed-by-`mod` line to EOF
-/// removes all test-only literals (assertions, `starts_with` prefixes, fake examples). The
-/// cut triggers only when the attribute is followed by an inline `mod` declaration. An
-/// external `mod tests;` has no body to remove, and a `#[cfg(test)]` on a single `fn` does
-/// not truncate the real code after it.
+/// Every test module in the validate crate is a single top-level `mod tests` that runs to end of file, so cutting from the first `#[cfg(test)]`-followed-by-`mod` line to EOF removes all test-only literals (assertions, `starts_with` prefixes, fake examples). The cut triggers only when the attribute is followed by an inline `mod` declaration. An external `mod tests;` has no body to remove, and a `#[cfg(test)]` on a single `fn` does not truncate the real code after it.
 pub(crate) fn strip_test_modules(text: &str) -> &str {
     let lines = line_starts(text);
     for (i, (start, line)) in lines.iter().enumerate() {
@@ -275,10 +254,7 @@ fn line_starts(text: &str) -> Vec<(usize, &str)> {
     out
 }
 
-/// Extracts double-quoted string-literal contents from Rust `code`, skipping `//` line
-/// comments, `/* */` block comments (nestable), and char literals (so `'"'` does not open a
-/// string), and honoring `\"` / `\\` escapes. Raw strings are not handled — the validator
-/// uses none, and rule ids must be plain string literals to be visible here.
+/// Extracts double-quoted string-literal contents from Rust `code`, skipping `//` line comments, `/* */` block comments (nestable), and char literals (so `'"'` does not open a string), and honoring `\"` / `\\` escapes. Raw strings are not handled — the validator uses none, and rule ids must be plain string literals to be visible here.
 fn string_literals_skipping_comments(code: &str) -> Vec<String> {
     let chars: Vec<char> = code.chars().collect();
     let n = chars.len();
@@ -351,8 +327,7 @@ fn string_literals_skipping_comments(code: &str) -> Vec<String> {
     out
 }
 
-/// Returns the slice between the begin/end registry markers. Requires *exactly one* of each
-/// marker, so a stray mention of a marker (e.g. in prose) cannot silently shrink the region.
+/// Returns the slice between the begin/end registry markers. Requires *exactly one* of each marker, so a stray mention of a marker (e.g. in prose) cannot silently shrink the region.
 fn registry_region<'a>(text: &'a str, begin_marker: &str, end_marker: &str) -> Result<&'a str> {
     let begin_count = text.matches(begin_marker).count();
     if begin_count != 1 {
@@ -393,11 +368,9 @@ fn backtick_ids_for(registry: &RegistryConfig, region: &str) -> Result<BTreeSet<
 mod tests {
     use super::*;
     use crate::util::temp_root;
-
     fn ids(code: &str) -> Vec<String> {
         string_literals_skipping_comments(code)
     }
-
     #[test]
     fn scanner_collects_plain_literals() {
         assert_eq!(
@@ -405,31 +378,26 @@ mod tests {
             ["ops/foo", "brt/bar"]
         );
     }
-
     #[test]
     fn scanner_ignores_line_and_doc_comments() {
         assert_eq!(ids("// \"ops/foo\"\nd(\"brt/bar\");"), ["brt/bar"]);
         assert_eq!(ids("/// see \"ops/foo\"\nd(\"brt/bar\");"), ["brt/bar"]);
     }
-
     #[test]
     fn scanner_ignores_nested_block_comment() {
         let code = "/* a \"ops/foo\" /* b \"brt/bar\" */ c */ d(\"qm/baz\");";
         assert_eq!(ids(code), ["qm/baz"]);
     }
-
     #[test]
     fn scanner_keeps_parity_through_escaped_quote() {
         let found = ids(r#"d("a\"b"); d("ops/foo");"#);
         assert_eq!(found.len(), 2);
         assert!(found.contains(&"ops/foo".to_string()));
     }
-
     #[test]
     fn scanner_treats_comment_markers_inside_string_as_content() {
         assert_eq!(ids(r#"d("http://x"); d("a/*b");"#), ["http://x", "a/*b"]);
     }
-
     #[test]
     fn scanner_handles_char_literal_with_quote_or_slash() {
         assert_eq!(
@@ -549,9 +517,7 @@ mod tests {
             r#"const RULE: &str = "decode/unsupported-feature";"#,
             "`decode/unsupported-feature`",
         );
-
         check_one_registry(&root, &DECODER_REGISTRY).unwrap();
-
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -563,12 +529,10 @@ mod tests {
             r#"const RULE: &str = "decode/resource-limit";"#,
             "`decode/unsupported-feature`",
         );
-
         let err = check_one_registry(&root, &DECODER_REGISTRY).unwrap_err();
         let message = err.to_string();
         assert!(message.contains("1 undocumented"));
         assert!(message.contains("1 unemitted"));
-
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -580,12 +544,10 @@ mod tests {
             r#"const RULE: &str = "decode/unsupported-feature";"#,
             "`decode/unsupported-feature` `decode/resource-limit`",
         );
-
         let err = check_one_registry(&root, &DECODER_REGISTRY).unwrap_err();
         let message = err.to_string();
         assert!(message.contains("0 undocumented"));
         assert!(message.contains("1 unemitted"));
-
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -593,12 +555,10 @@ mod tests {
     fn decoder_registry_rejects_wrong_prefix_in_source() {
         let root = temp_root("decoder-wrong-prefix-source").unwrap();
         write_decoder_fixture(&root, r#"const RULE: &str = "validator/not-decoder";"#, "");
-
         let err = check_one_registry(&root, &DECODER_REGISTRY).unwrap_err();
         let message = err.to_string();
         assert!(message.contains("validator/not-decoder"));
         assert!(message.contains("must use `decode/` prefix"));
-
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -610,12 +570,10 @@ mod tests {
             r#"const RULE: &str = "decode/unsupported-feature";"#,
             "`decode/unsupported-feature` `validator/not-decoder`",
         );
-
         let err = check_one_registry(&root, &DECODER_REGISTRY).unwrap_err();
         let message = err.to_string();
         assert!(message.contains("validator/not-decoder"));
         assert!(message.contains("must use `decode/` prefix"));
-
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -645,10 +603,8 @@ mod tests {
             r#"fn test_only() { d("ops/test-only"); }"#,
         )
         .unwrap();
-
         let emitted = emitted_ids_for(&root, &VALIDATOR_REGISTRY).unwrap();
         assert_eq!(emitted, BTreeSet::from(["ops/real".to_owned()]));
-
         std::fs::remove_dir_all(root).unwrap();
     }
 

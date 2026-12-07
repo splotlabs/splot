@@ -92,7 +92,6 @@ fn refresh_rules_cover_key_inter_and_multi_slot_updates() {
     buf.update(0, &update, false);
     assert!(buf.header.is_valid(2) && buf.header.is_valid(5));
     assert_eq!(valid_count(&buf), 2);
-
     let mut buf = RuntimeReferenceBuffer::new(8).unwrap();
     buf.update(0, &key_update(), true);
     assert_eq!(valid_count(&buf), 1);
@@ -109,7 +108,6 @@ fn refresh_rules_cover_key_inter_and_multi_slot_updates() {
         ),
         (70, 0, -2, 3, Some(0), [1, 0, 0])
     );
-
     buf.update(1, &inter_update(), false);
     assert_eq!(valid_count(&buf), 2);
     let f1 = buf.header.valid_facts(1).unwrap();
@@ -153,7 +151,6 @@ fn open_loop_key_and_closed_loop_key_allowed_frames_and_invalidation() {
         [0, 1, 2, 3].map(|s| buf.header.is_valid(s)),
         [false, true, false, true]
     );
-
     let mut buf = RuntimeReferenceBuffer::new(8).unwrap();
     buf.prepare_for_frame(ObuType::OpenLoopKey, true);
     assert_eq!(buf.allowed_input_slots(), None);
@@ -177,7 +174,6 @@ fn open_loop_key_and_closed_loop_key_allowed_frames_and_invalidation() {
         [1, 2, 4].map(|s| buf.header.is_valid(s)),
         [true, false, true]
     );
-
     let mut buf = RuntimeReferenceBuffer::new(8).unwrap();
     buf.update(0, &old, true);
     buf.update(1, &olk, true);
@@ -225,7 +221,6 @@ fn refresh_preserves_order_hints_gm_state_and_retained_pipeline_products() {
             [131_072, 65_536, 65_600, 256, -128, 65_728]
         )
     );
-
     let mut prod_update = inter_update();
     prod_update.refresh_frame_flags = 1 << 2;
     let mut buf = RuntimeReferenceBuffer::new(8).unwrap();
@@ -247,7 +242,6 @@ fn refresh_preserves_order_hints_gm_state_and_retained_pipeline_products() {
     let motion_field = crate::prediction::inter::TemporalMotionField::new(16, 16).unwrap();
     frame.motion_field = crate::prediction::inter::MotionFieldHandle::settled(motion_field);
     let mf_arc = Arc::clone(frame.motion_field.field().unwrap());
-
     let metadata = buf.state::<u8>(&vec![Some(frame)].into()).unwrap();
     assert!(Arc::ptr_eq(
         metadata.ref_frame_cdfs[2]
@@ -304,7 +298,6 @@ fn retention_bounds_and_reference_state_error_paths() {
     update.refresh_frame_flags = 1 << 2;
     buf.update(3, &update, false);
     assert!(!buf.retains(1));
-
     assert!(matches!(
         RuntimeReferenceBuffer::new(0),
         Err(crate::DecodeError::Reconstruction {
@@ -314,7 +307,6 @@ fn retention_bounds_and_reference_state_error_paths() {
             }
         })
     ));
-
     let buf = RuntimeReferenceBuffer::new(8).unwrap();
     assert!(matches!(
         buf.frame_index_for_slot(8),
@@ -331,7 +323,6 @@ fn retention_bounds_and_reference_state_error_paths() {
             source: DecodeReferenceStateError::MissingFrame { slot: 0 }
         })
     ));
-
     let mut buf = RuntimeReferenceBuffer::new(8).unwrap();
     buf.header.slots[0] = RefSlotState::Valid(RefSlotFacts::minimal(64, 64, 0));
     assert!(matches!(
@@ -351,7 +342,6 @@ fn retention_bounds_and_reference_state_error_paths() {
             }
         })
     ));
-
     let mut buf = RuntimeReferenceBuffer::new(8).unwrap();
     buf.update(0, &key_update(), true);
     assert!(matches!(
@@ -401,13 +391,11 @@ fn sef_eligibility_counter_advance_and_restricted_switch() {
             source: DecodeReferenceStateError::ShowExistingFrameIneligible { slot: 1 }
         })
     ));
-
     let mut buf = RuntimeReferenceBuffer::new(8).unwrap();
     buf.update(0, &key_update(), true);
     buf.note_show_existing();
     buf.update(1, &inter_update(), false);
     assert_eq!(buf.header.counters[1], 2);
-
     let mut buf = RuntimeReferenceBuffer::new(8).unwrap();
     buf.update(0, &key_update(), false);
     let current = EmbeddedLayerId::from_bits(0);
@@ -441,7 +429,6 @@ fn a_held_snapshot_keeps_its_frame_filter_taps_across_a_refresh() {
         .collect::<Vec<_>>()
         .into();
     let held = buf.state::<u8>(&frames).unwrap();
-
     update.lr_banks[0] = Some(&banks[1]);
     buf.update(2, &update, false);
     let fresh = buf.state::<u8>(&frames).unwrap();
@@ -451,7 +438,6 @@ fn a_held_snapshot_keeps_its_frame_filter_taps_across_a_refresh() {
     assert_eq!(taps(&held, 1)[0][0], coeffs(5));
     assert_eq!(taps(&fresh, 1)[0][0], coeffs(9));
     assert!(taps(&fresh, 0)[0].is_empty());
-
     drop(held);
     update.lr_banks[0] = Some(&banks[2]);
     buf.update(3, &update, false);
@@ -459,7 +445,6 @@ fn a_held_snapshot_keeps_its_frame_filter_taps_across_a_refresh() {
     assert_eq!(taps(&fresh, 1)[0][0], coeffs(9));
     assert_eq!(taps(&reused, 1)[0][0], coeffs(7));
     assert_eq!(buf.lr_frame_filter_spares.len(), 1);
-
     update.lr_banks[0] = None;
     buf.update(4, &update, false);
     let cleared = buf.state::<u8>(&frames).unwrap();
@@ -539,7 +524,6 @@ fn sb_reuse_tracks_sef_and_isolates_new_sequence() {
     let (key_frame, key_hdr, key_grid) = ccso_frame(&base, 1);
     let (inter_frame, inter_hdr, inter_grid) = ccso_frame(&base, 2);
     let (new_key_frame, new_key_hdr, new_key_grid) = ccso_frame(&base, 3);
-
     let mut buf = RuntimeReferenceBuffer::new(8).unwrap();
     buf.update(0, &key_update(), true);
     buf.update(1, &inter_update(), false);
@@ -550,7 +534,6 @@ fn sb_reuse_tracks_sef_and_isolates_new_sequence() {
     buf.note_show_existing();
     let after = buf.state::<u8>(&frames).unwrap();
     let grids_after = crate::prediction::inter::reused_ccso_grids(&reuse, &sequence, &after);
-
     assert_eq!(
         (0..after.header_state.active_len())
             .filter(|&i| after.header_state.is_valid(i))
@@ -580,7 +563,6 @@ fn sb_reuse_tracks_sef_and_isolates_new_sequence() {
             reused_product(grids_after[plane].as_ref()).unwrap(),
         ));
     }
-
     let mut fresh = RuntimeReferenceBuffer::new(8).unwrap();
     fresh.update(2, &key_update(), true);
     let state = fresh.state::<u8>(&frames).unwrap();

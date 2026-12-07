@@ -8,9 +8,6 @@ mod tests {
     use crate::bitio::BitReader;
     use crate::headers::buffer_removal_timing::{BufferRemovalOpTiming, parse_buffer_removal_timing};
     use crate::span::ByteOffset;
-
-    /// Writes a BRT body and reparses it, asserting model equality (the body is variable-width; the
-    /// parser reads exactly the body bits and ignores the byte-padding `into_bytes` adds).
     fn round_trip(brt: &BufferRemovalTiming) {
         let mut writer = BitWriter::new();
         write_buffer_removal_timing(&mut writer, brt).unwrap();
@@ -19,8 +16,6 @@ mod tests {
         let reparsed = parse_buffer_removal_timing(&mut reader).unwrap();
         assert_eq!(&reparsed, brt);
     }
-
-    /// A per-operating-point entry with `br_time_op` present iff `Some`, `index` = `i` (canonical).
     fn op(index: u8, br_time_op: Option<u32>) -> BufferRemovalOpTiming {
         BufferRemovalOpTiming {
             index,
@@ -28,14 +23,12 @@ mod tests {
             br_time_op,
         }
     }
-
     #[test]
     fn extended_layer_round_trips() {
         round_trip(&BufferRemovalTiming::ExtendedLayer { br_time: 0 });
         round_trip(&BufferRemovalTiming::ExtendedLayer { br_time: 42 });
         round_trip(&BufferRemovalTiming::ExtendedLayer { br_time: 511 });
     }
-
     #[test]
     fn ops_dependent_round_trips() {
         round_trip(&BufferRemovalTiming::OperatingPointSet {
@@ -49,7 +42,6 @@ mod tests {
             op_times: vec![],
         });
     }
-
     #[test]
     fn op_count_mismatch_rejects_without_writing() {
         let brt = BufferRemovalTiming::OperatingPointSet {
@@ -65,7 +57,6 @@ mod tests {
         );
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn non_canonical_op_index_rejects_without_writing() {
         let brt = BufferRemovalTiming::OperatingPointSet {
@@ -81,10 +72,8 @@ mod tests {
         );
         assert_eq!(writer.bit_len(), 0, "scratch reject left bits in the caller's writer");
     }
-
     #[test]
     fn gated_br_time_op_mismatch_rejects() {
-        // decoder_model_present set but br_time_op absent — the parser ties them.
         let brt = BufferRemovalTiming::OperatingPointSet {
             br_ops_id: 0,
             br_ops_cnt: 1,
@@ -102,7 +91,6 @@ mod tests {
         );
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn out_of_range_br_time_rejects() {
         let brt = BufferRemovalTiming::ExtendedLayer { br_time: 512 };
@@ -114,7 +102,6 @@ mod tests {
         );
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn out_of_field_br_ops_id_rejects() {
         let brt = BufferRemovalTiming::OperatingPointSet {
@@ -130,7 +117,6 @@ mod tests {
         );
         assert_eq!(writer.bit_len(), 0);
     }
-
     #[test]
     fn unaligned_writer_rejects() {
         let mut writer = BitWriter::new();

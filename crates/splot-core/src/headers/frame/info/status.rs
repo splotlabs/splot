@@ -48,7 +48,6 @@ impl FrameHeaderParseStatus {
     }
 
     /// Whether the status records EOF in modeled syntax rather than a coverage stop.
-    /// The validator uses this distinction for its truncated-frame-header diagnostic.
     #[must_use]
     pub const fn is_truncated_in_modeled_region(self) -> bool {
         matches!(
@@ -88,18 +87,15 @@ impl FrameType {
     }
 }
 
-/// How a show-existing-frame OBU's `trailing_bits()` boundary resolved (AV2 v1.0.0
-/// § 5.2.1 / § 5.2.3).
+/// How a show-existing-frame OBU's `trailing_bits()` boundary resolved (AV2 v1.0.0 § 5.2.1 / § 5.2.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SefTrailingBits {
-    /// `trailing_bits( remainingPayloadBits )` was exactly one `trailing_one_bit == 1`
-    /// followed by zero bits to the OBU boundary (AV2 § 5.2.3 / § 6.2.3).
+    /// `trailing_bits( remainingPayloadBits )` was exactly one `trailing_one_bit == 1` followed by zero bits to the OBU boundary (AV2 § 5.2.3 / § 6.2.3).
     Valid,
     /// The payload ended with no bits left for `trailing_bits()` — there was no `trailing_one_bit`. This catches the `grain_seed`-eats-the-marker case: a `grain_seed` short by its final bit consumes what should have been the `trailing_one_bit`, leaving nothing for the trailing-bits boundary (AV2 § 6.2.1).
     Empty,
-    /// The first remaining bit was not the required `trailing_one_bit == 1`
-    /// (AV2 § 6.2.3).
+    /// The first remaining bit was not the required `trailing_one_bit == 1` (AV2 § 6.2.3).
     MissingOneBit,
     /// A bit after the `trailing_one_bit` was not `0` (AV2 § 6.2.3).
     ZeroBitNotZero,
@@ -117,8 +113,7 @@ impl SefTrailingBits {
         }
     }
 
-    /// A human-readable description of the specific § 5.2.3 / § 6.2.3 violation, or
-    /// `None` for [`Self::Valid`].
+    /// A human-readable description of the specific § 5.2.3 / § 6.2.3 violation, or `None` for [`Self::Valid`].
     #[must_use]
     pub const fn violation_message(self) -> Option<&'static str> {
         match self {

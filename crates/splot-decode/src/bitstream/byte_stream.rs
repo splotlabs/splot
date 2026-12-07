@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Bounded stream planning for raw Annex B and IVF inputs, and the
-//! forward-only temporal-unit source the decode loop reads them through.
-//!
-//! Feature tracking: `DECODE-BYTE-STREAM-PLANNER`, `DECODE-STREAMING-API`.
+//! Bounded stream planning for raw Annex B and IVF inputs, and the forward-only temporal-unit source the decode loop reads them through.
 
 use std::io::{Read, Take};
 use std::sync::Arc;
@@ -24,8 +21,6 @@ use crate::bitstream::stream_plan::{
 use crate::error::{DecodeError, Result};
 use crate::{DecodeLimitName, DecodeLimits, DecodeOptions};
 
-/// Input bytes addressed by absolute stream offset: the whole input, or one
-/// temporal unit that starts at `base`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SourceBytes<'a> {
     bytes: &'a [u8],
@@ -36,22 +31,17 @@ impl<'a> SourceBytes<'a> {
     pub(crate) const fn new(bytes: &'a [u8], base: u64) -> Self {
         Self { bytes, base }
     }
-
     pub(crate) const fn bytes(self) -> &'a [u8] {
         self.bytes
     }
-
     pub(crate) const fn base(self) -> u64 {
         self.base
     }
-
-    /// The bytes at absolute offsets `start..end`, if this window holds them.
     pub(crate) fn get(self, start: u64, end: u64) -> Option<&'a [u8]> {
         let start = usize::try_from(start.checked_sub(self.base)?).ok()?;
         let end = usize::try_from(end.checked_sub(self.base)?).ok()?;
         self.bytes.get(start..end)
     }
-
     pub(crate) fn end(self) -> u64 {
         self.base.saturating_add(self.bytes.len() as u64)
     }
@@ -63,7 +53,6 @@ impl<'a> From<&'a [u8]> for SourceBytes<'a> {
     }
 }
 
-/// One temporal unit's bytes, owned and shared with the tasks that parse it.
 #[derive(Clone, Debug)]
 pub(crate) struct UnitBytes {
     bytes: Arc<Vec<u8>>,
@@ -74,7 +63,6 @@ impl UnitBytes {
     pub(crate) const fn new(bytes: Arc<Vec<u8>>, base: u64) -> Self {
         Self { bytes, base }
     }
-
     pub(crate) fn view(&self) -> SourceBytes<'_> {
         SourceBytes::new(&self.bytes, self.base)
     }
@@ -129,7 +117,6 @@ pub(crate) fn plan_byte_stream(bytes: &[u8], options: &DecodeOptions) -> Result<
     }
 }
 
-/// One byte past the input limit: reading it proves the input is too long.
 fn input_cap(limits: DecodeLimits) -> u64 {
     limits
         .max_input_bytes()
@@ -137,13 +124,11 @@ fn input_cap(limits: DecodeLimits) -> u64 {
         .map_or(u64::MAX, |max| max.saturating_add(1))
 }
 
-/// Empties `obus` and keeps its storage for envelopes of another lifetime.
 pub(crate) fn recycle<'b>(mut obus: Vec<ObuEnvelope<'_>>) -> Vec<ObuEnvelope<'b>> {
     obus.clear();
     obus.into_iter().map_while(|_| None).collect()
 }
 
-/// Buffers a decode keeps for the next decode on its context to read input with.
 #[derive(Default)]
 pub(crate) struct InputScratch {
     pub(crate) records: Vec<Arc<Vec<u8>>>,
@@ -151,7 +136,6 @@ pub(crate) struct InputScratch {
 }
 
 impl InputScratch {
-    /// Trims excess oversized input buffers once all in-flight units have drained.
     pub(crate) fn trim_idle(&mut self) {
         trim_excess_oversized_buffers(&mut self.records, 0);
     }
@@ -165,7 +149,6 @@ fn oversize_threshold(len: usize) -> usize {
         .saturating_mul(OVERSIZED_CAPACITY_FACTOR)
 }
 
-/// Copies `bytes` into a buffer of `buffers` that no task still reads.
 pub(crate) fn fill_buffer(buffers: &mut Vec<Arc<Vec<u8>>>, bytes: &[u8]) -> Arc<Vec<u8>> {
     let index = free_buffer(buffers, bytes.len());
     if let Some(stored) = Arc::get_mut(&mut buffers[index]) {
@@ -177,8 +160,6 @@ pub(crate) fn fill_buffer(buffers: &mut Vec<Arc<Vec<u8>>>, bytes: &[u8]) -> Arc<
     filled
 }
 
-/// Picks the tightest warm free buffer that fits `len` without tying up an
-/// oversized keyframe buffer when a smaller free buffer is available.
 fn free_buffer(buffers: &mut Vec<Arc<Vec<u8>>>, len: usize) -> usize {
     let limit = oversize_threshold(len);
     let mut best_fit: Option<(usize, usize)> = None;
@@ -208,9 +189,6 @@ fn free_buffer(buffers: &mut Vec<Arc<Vec<u8>>>, len: usize) -> usize {
     buffers.len() - 1
 }
 
-/// Drops excess free oversized buffers so occasional keyframes do not leave
-/// multiple spare slots inflated; at most one oversized buffer (counting any
-/// live oversized buffer) is kept warm for reuse.
 fn trim_excess_oversized_buffers(buffers: &mut [Arc<Vec<u8>>], active_len: usize) {
     let limit = oversize_threshold(active_len);
     let mut kept_free: Option<(usize, usize)> = None;
@@ -242,8 +220,6 @@ fn trim_excess_oversized_buffers(buffers: &mut [Arc<Vec<u8>>], active_len: usize
     }
 }
 
-/// One non-empty temporal unit: an IVF frame record, or the Annex B OBUs from
-/// one temporal delimiter up to the next.
 #[derive(Debug)]
 pub(crate) struct SourceUnit {
     pub(crate) bytes: UnitBytes,
@@ -251,24 +227,16 @@ pub(crate) struct SourceUnit {
     pub(crate) props: crate::DataProps,
 }
 
-/// Where the decode loop reads its temporal units from.
 pub(crate) trait UnitSource: Send {
-    /// The next non-empty temporal unit, backed by a buffer from `buffers`;
-    /// `None` at end of input.
     fn next_unit(&mut self, buffers: &mut Vec<Arc<Vec<u8>>>) -> Result<Option<SourceUnit>>;
 
-    /// The IVF file header, once the first unit is read.
     fn ivf_header(&self) -> Option<IvfHeader>;
 
-    /// Waits while no unit is ready. Returns `true` when the caller wants the
-    /// pictures of the frames still decoding before the next unit comes, and
-    /// `false` once [`Self::next_unit`] can answer.
     fn await_input(&mut self) -> bool {
         false
     }
 }
 
-/// Reads IVF or Annex B input forward only, one temporal unit at a time.
 pub(crate) struct ReaderUnits<R: Read> {
     units: TemporalUnitReader<Take<R>>,
     limits: DecodeLimits,
@@ -395,7 +363,6 @@ impl<R: Read + Send> UnitSource for ReaderUnits<R> {
     }
 }
 
-/// Parses the OBUs the decode pass acts on; reserved OBUs are dropped.
 pub(crate) fn runtime_obus<'a>(
     bytes: SourceBytes<'a>,
     obus: &mut Vec<ObuEnvelope<'a>>,

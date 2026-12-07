@@ -12,23 +12,18 @@ mod proptests {
     use crate::span::ByteOffset;
     use crate::test_support::base_seq;
     use proptest::prelude::*;
-
     fn pack(bits: &[bool]) -> Vec<u8> {
         crate::test_bits::Bits::pack_padded(bits, 16)
     }
-
     fn reader(bytes: &[u8]) -> BitReader<'_> {
         BitReader::new(bytes, ByteOffset::new(0))
     }
-
     fn arbitrary_sb_size() -> impl Strategy<Value = SuperblockSize> {
         prop_oneof![Just(SuperblockSize::Block64x64), Just(SuperblockSize::Block128x128), Just(SuperblockSize::Block256x256)]
     }
-
     fn arbitrary_chroma() -> impl Strategy<Value = ChromaFormatIdc> {
         prop_oneof![Just(ChromaFormatIdc::Yuv420), Just(ChromaFormatIdc::Monochrome), Just(ChromaFormatIdc::Yuv444), Just(ChromaFormatIdc::Yuv422)]
     }
-
     proptest! {
         #[test]
         fn lr_round_trips(
@@ -55,7 +50,6 @@ mod proptests {
                 prop_assert_eq!(parse_lr_params(&mut reader(&w.into_bytes()), coded_lossless, num_planes, &filter, geometry).unwrap(), params);
             }
         }
-
         #[test]
         fn lr_writer_never_panics_on_constructed_models(
             uses_lr in any::<bool>(),
@@ -88,7 +82,6 @@ mod proptests {
                 prop_assert_eq!(w.bit_len(), 0);
             }
         }
-
         #[test]
         fn ccso_round_trips(
             coded_lossless in any::<bool>(), enable_ccso in any::<bool>(), mono in any::<bool>(),
@@ -106,7 +99,6 @@ mod proptests {
                 prop_assert_eq!(parse_ccso_params(&mut reader(&w.into_bytes()), coded_lossless, &seq).unwrap(), params);
             }
         }
-
         #[test]
         fn ccso_writer_never_panics_on_constructed_models(
             ccso_frame_flag in proptest::option::of(any::<bool>()),

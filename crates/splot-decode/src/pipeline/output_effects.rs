@@ -55,7 +55,6 @@ impl FrameOutputEffects {
             atlas: Vec::new(),
         }
     }
-
     pub(crate) fn frame_rate(&self, fallback: PipelineFrameRate) -> PipelineFrameRate {
         let Some(timing) = self
             .content_interpretation
@@ -76,7 +75,6 @@ impl FrameOutputEffects {
             }
         }
     }
-
     pub(crate) fn validate_for_output(&self) -> Result<()> {
         if self
             .content_interpretation
@@ -132,7 +130,6 @@ impl OutputEffectState {
     pub(crate) fn new() -> Self {
         Self::new_for_xlayer(ExtendedLayerId::from_bits(0))
     }
-
     pub(crate) fn new_for_xlayer(active_xlayer: ExtendedLayerId) -> Self {
         Self {
             mfh: MfhSlotTable::default(),
@@ -149,22 +146,18 @@ impl OutputEffectState {
             tu_index: 0,
         }
     }
-
     pub(crate) fn set_tu_index(&mut self, tu_index: u64) {
         self.tu_index = tu_index;
     }
-
     pub(super) fn note_local_lcr(&mut self) {
         self.local_lcr_tu = Some(self.tu_index);
         self.local_lcr_in_cvs = true;
     }
-
     pub(crate) fn apply_global_lcr(&mut self, id: u8, xlayer_map: u32) {
         if let Some(slot) = self.global_lcr_xlayers.get_mut(usize::from(id)) {
             *slot = Some(xlayer_map);
         }
     }
-
     pub(crate) fn apply_ops_record(&mut self, ops: &OperatingPointSet) {
         if ops.reset_flag
             && let Some(row) = self.ops_counts.get_mut(usize::from(ops.xlayer_id.get()))
@@ -173,7 +166,6 @@ impl OutputEffectState {
         }
         self.apply_ops_entry(ops.xlayer_id, ops.ops_id, ops.ops_cnt);
     }
-
     pub(crate) fn apply_ops_entry(&mut self, xlayer: ExtendedLayerId, ops_id: u8, ops_cnt: u8) {
         if let Some(slot) = self
             .ops_counts
@@ -183,13 +175,11 @@ impl OutputEffectState {
             *slot = ops_cnt;
         }
     }
-
     pub(crate) fn begin_temporal_unit(&mut self) {
         self.tu_index = self.tu_index.saturating_add(1);
         self.qm.clear_protected();
         self.ci.begin_temporal_unit();
     }
-
     pub(crate) fn observe_prefix_obu(
         &mut self,
         envelope: ObuEnvelope<'_>,
@@ -210,7 +200,6 @@ impl OutputEffectState {
         }
         Ok(())
     }
-
     pub(crate) fn observe_suffix_obu(&mut self, envelope: ObuEnvelope<'_>) -> Result<()> {
         match envelope.header.obu_type {
             ObuType::Padding => Ok(()),
@@ -225,11 +214,9 @@ impl OutputEffectState {
             )),
         }
     }
-
     pub(crate) fn mfh_record(&self, id: MfhId) -> Option<&MultiFrameHeaderRecord> {
         self.mfh.get(id)
     }
-
     pub(crate) fn resolve_mfh_record(
         &self,
         envelope: ObuEnvelope<'_>,
@@ -264,7 +251,6 @@ impl OutputEffectState {
                 ),
             })
     }
-
     pub(crate) fn prepare_frame(
         &mut self,
         envelope: ObuEnvelope<'_>,
@@ -372,7 +358,6 @@ impl OutputEffectState {
         }
         Ok(())
     }
-
     pub(crate) fn finish_frame(&mut self, mlayer: EmbeddedLayerId) -> FrameOutputEffects {
         let effects = FrameOutputEffects {
             content_interpretation: self.ci.effective(mlayer),
@@ -423,16 +408,14 @@ impl OutputEffectState {
 
     fn observe_mfh(&mut self, envelope: ObuEnvelope<'_>, sequence: &SequenceHeader) -> Result<()> {
         Self::check_layer_bounds(envelope, sequence, "OBU", true)?;
-        let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
-        let mfh = parse_multi_frame_header(&mut reader).map_err(|_| {
-            unsupported_feature_at(
-                "multi_frame_header_parse",
-                envelope.offset,
-                "decode requires a complete multi-frame header OBU",
-                "5.7",
-            )
-        })?;
-        finish(&mut reader, envelope, "multi_frame_header_tail", "5.7")?;
+        let mfh = parse_obu_checked(
+            envelope,
+            parse_multi_frame_header,
+            "multi_frame_header_parse",
+            "multi_frame_header_tail",
+            "decode requires a complete multi-frame header OBU",
+            "5.7",
+        )?;
         if !mfh.mfh_id_in_range() || !mfh.seq_header_id_in_range() {
             return Err(unsupported_feature_at(
                 "multi_frame_header_id_range",
@@ -462,16 +445,14 @@ impl OutputEffectState {
 
     fn observe_qm(&mut self, envelope: ObuEnvelope<'_>, sequence: &SequenceHeader) -> Result<()> {
         Self::check_layer_bounds(envelope, sequence, "quantizer matrix", true)?;
-        let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
-        let qm = parse_quantizer_matrix(&mut reader).map_err(|_| {
-            unsupported_feature_at(
-                "quantizer_matrix_parse",
-                envelope.offset,
-                "decode requires a complete quantizer matrix OBU",
-                "5.13",
-            )
-        })?;
-        finish(&mut reader, envelope, "quantizer_matrix_tail", "5.13")?;
+        let qm = parse_obu_checked(
+            envelope,
+            parse_quantizer_matrix,
+            "quantizer_matrix_parse",
+            "quantizer_matrix_tail",
+            "decode requires a complete quantizer matrix OBU",
+            "5.13",
+        )?;
         if let Some(violation) = self.qm.check_observe(&qm) {
             return Err(match violation {
                 QmObserveViolation::DuplicateResetBetweenFrames => unsupported_feature_at(
@@ -500,16 +481,14 @@ impl OutputEffectState {
 
     fn observe_ci(&mut self, envelope: ObuEnvelope<'_>, sequence: &SequenceHeader) -> Result<()> {
         Self::check_layer_bounds(envelope, sequence, "content interpretation", false)?;
-        let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
-        let content = parse_content_interpretation(&mut reader).map_err(|_| {
-            unsupported_feature_at(
-                "content_interpretation_parse",
-                envelope.offset,
-                "decode requires a complete content interpretation OBU",
-                "5.15",
-            )
-        })?;
-        finish(&mut reader, envelope, "content_interpretation_tail", "5.15")?;
+        let content = parse_obu_checked(
+            envelope,
+            parse_content_interpretation,
+            "content_interpretation_parse",
+            "content_interpretation_tail",
+            "decode requires a complete content interpretation OBU",
+            "5.15",
+        )?;
         if !self
             .ci
             .observe_in_tu(envelope.header.embedded_layer_id, content)
@@ -576,7 +555,6 @@ impl OutputEffectState {
             self.apply_metadata_action(xlayer, action);
         })
     }
-
     pub(crate) fn apply_metadata_action(
         &mut self,
         source_xlayer: ExtendedLayerId,
@@ -668,17 +646,14 @@ fn build_user_qm_level(level: &QuantizerMatrixLevel) -> Option<FrameUserQmLevel>
 }
 
 pub(crate) fn parse_validated_lcr(envelope: ObuEnvelope<'_>) -> Result<LayerConfigurationRecord> {
-    let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
-    let record = parse_layer_config_record(&mut reader, envelope.header.extended_layer_id)
-        .map_err(|_| {
-            unsupported_feature_at(
-                "layer_config_record_parse",
-                envelope.offset,
-                "decode requires a complete layer configuration record OBU",
-                "5.8",
-            )
-        })?;
-    finish(&mut reader, envelope, "layer_config_record_tail", "5.8")?;
+    let record = parse_obu_checked(
+        envelope,
+        |r| parse_layer_config_record(r, envelope.header.extended_layer_id),
+        "layer_config_record_parse",
+        "layer_config_record_tail",
+        "decode requires a complete layer configuration record OBU",
+        "5.8",
+    )?;
     let mut first = None;
     validate_lcr_record(&record, |v| {
         if first.is_none() {
@@ -714,19 +689,29 @@ pub(crate) fn parse_validated_lcr(envelope: ObuEnvelope<'_>) -> Result<LayerConf
 }
 
 pub(crate) fn parse_ops_obu(envelope: ObuEnvelope<'_>) -> Result<OperatingPointSet> {
+    parse_obu_checked(
+        envelope,
+        |r| parse_operating_point_set(r, envelope.header.extended_layer_id),
+        "operating_point_set_parse",
+        "operating_point_set_tail",
+        "BRT resolution requires a complete operating point set OBU",
+        "5.10",
+    )
+}
+
+fn parse_obu_checked<T>(
+    envelope: ObuEnvelope<'_>,
+    parse: impl FnOnce(&mut BitReader<'_>) -> splot_core::Result<T>,
+    parse_reason: &'static str,
+    tail_reason: &'static str,
+    parse_msg: &'static str,
+    spec: &'static str,
+) -> Result<T> {
     let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
-    let ops = parse_operating_point_set(&mut reader, envelope.header.extended_layer_id).map_err(
-        |_| {
-            unsupported_feature_at(
-                "operating_point_set_parse",
-                envelope.offset,
-                "BRT resolution requires a complete operating point set OBU",
-                "5.10",
-            )
-        },
-    )?;
-    finish(&mut reader, envelope, "operating_point_set_tail", "5.10")?;
-    Ok(ops)
+    let parsed = parse(&mut reader)
+        .map_err(|_| unsupported_feature_at(parse_reason, envelope.offset, parse_msg, spec))?;
+    finish(&mut reader, envelope, tail_reason, spec)?;
+    Ok(parsed)
 }
 
 pub(crate) fn parse_metadata_obu(
@@ -859,15 +844,12 @@ mod tests {
     use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
     use splot_core::types::TemporalLayerId;
     use splot_core::write::{BitWriter, write_buffer_removal_timing};
-
     const STANDALONE_OLK_FIXTURE: &[u8] =
         include_bytes!("../../../../tests/conformance/vectors/valid/syn-standalone-olk-64x64.ivf");
-
     fn content(scan_type: u8) -> ContentInterpretation {
         let payload = [scan_type << 6];
         parse_content_interpretation(&mut BitReader::new(&payload, ByteOffset::new(0))).unwrap()
     }
-
     fn brt_bytes(br_time: u32) -> Vec<u8> {
         let mut w = BitWriter::new();
         write_buffer_removal_timing(&mut w, &BufferRemovalTiming::ExtendedLayer { br_time })
@@ -877,7 +859,6 @@ mod tests {
             .unwrap();
         w.into_bytes()
     }
-
     fn brt_env(payload: &[u8], offset: u64) -> ObuEnvelope<'_> {
         ObuEnvelope {
             offset: ByteOffset::new(offset),
@@ -893,7 +874,6 @@ mod tests {
             payload,
         }
     }
-
     fn olk_frame() -> (ObuEnvelope<'static>, SequenceHeader, FrameHeaderCore) {
         let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(STANDALONE_OLK_FIXTURE) else {
             unreachable!()
@@ -910,7 +890,6 @@ mod tests {
         let core = crate::pipeline::parse_frame_core(*frame_env, &seq).unwrap();
         (*frame_env, seq, core)
     }
-
     fn hdr_cll(max_cll: u16) -> MetadataUnit {
         MetadataUnit {
             metadata_type: MetadataType::HdrCll,
@@ -921,7 +900,6 @@ mod tests {
             }),
         }
     }
-
     fn collect_clls(units: &[MetadataUnit]) -> Vec<u16> {
         units
             .iter()
@@ -931,7 +909,6 @@ mod tests {
             })
             .collect()
     }
-
     fn store_md(
         state: &mut OutputEffectState,
         mlayer: u8,
@@ -949,7 +926,6 @@ mod tests {
             state.tu_index,
         );
     }
-
     #[test]
     fn brt_classification_duplicate_and_malformed_cases() {
         let (env, seq, base_core) = olk_frame();
@@ -971,7 +947,6 @@ mod tests {
             let _ = s.finish_frame(EmbeddedLayerId::BASE);
             assert_eq!((s.brt_count, s.second_brt_offset), (BrtCount::None, None));
         }
-
         let mut dup = OutputEffectState::new();
         dup.observe_brt(brt_env(&first, 10)).unwrap();
         dup.observe_brt(brt_env(&second, 20)).unwrap();
@@ -987,7 +962,6 @@ mod tests {
                     && issue.frame_index() == Some(7)
         ));
         assert_eq!(dup.metadata.len(), 1);
-
         let mut missing = base_core;
         missing.implicit_output_frame = None;
         assert!(matches!(
@@ -996,7 +970,6 @@ mod tests {
                 source: DecodeHeaderStateError::MissingFrameOutputClassification
             })
         ));
-
         let mut bad_tail = first.clone();
         bad_tail.push(0x80);
         for (payload, offset) in [(&first[..0], 30u64), (bad_tail.as_slice(), 40)] {
@@ -1011,7 +984,6 @@ mod tests {
             assert_eq!(s.brt_count, BrtCount::None);
         }
     }
-
     #[test]
     fn metadata_persistence_cancel_scoping_and_cvs_pruning() {
         let mut s = OutputEffectState::new();
@@ -1028,7 +1000,6 @@ mod tests {
             s.metadata.items()[0].persistence,
             MetadataPersistence::Global
         );
-
         let mut s = OutputEffectState::new();
         store_md(&mut s, 0, METADATA_LAYER_CURRENT, 1, None, 10);
         store_md(&mut s, 0, METADATA_LAYER_CURRENT, 1, None, 20);
@@ -1040,7 +1011,6 @@ mod tests {
             MetadataAction::Cancel(MetadataType::HdrCll),
         );
         assert!(s.metadata.is_empty());
-
         let mut s = OutputEffectState::new();
         store_md(&mut s, 0, METADATA_LAYER_GLOBAL, 0, None, 10);
         store_md(&mut s, 0, METADATA_LAYER_CURRENT, 1, None, 20);
@@ -1059,7 +1029,6 @@ mod tests {
             collect_clls(&s.finish_frame(EmbeddedLayerId::from_bits(1)).metadata),
             vec![10]
         );
-
         let (env, seq, core) = olk_frame();
         let mut s = OutputEffectState::new();
         store_md(&mut s, 0, METADATA_LAYER_GLOBAL, 1, None, 10);
@@ -1068,7 +1037,6 @@ mod tests {
         s.prepare_frame(env, &core, &seq, true, None).unwrap();
         assert_eq!(s.metadata.len(), 1);
     }
-
     #[test]
     fn ci_scoping_mfh_qm_dependencies_switch_reset_and_annex_a_lcr() {
         let (mut env, mut seq, mut core) = olk_frame();
@@ -1094,7 +1062,6 @@ mod tests {
                 .content_interpretation,
             Some(ci1)
         );
-
         let sparse_obu: &[u8] = include_bytes!(
             "../../../../tests/conformance/vectors/valid/syn-tlayer4-sparse-dependencies.obu"
         );
@@ -1131,7 +1098,6 @@ mod tests {
             Err(DecodeError::UnsupportedFeature { unsupported })
                 if unsupported.reason() == "multi_frame_header_layer_dependency"
         ));
-
         s.qm.slots[2] = Some(QmSlotRecord {
             mlayer_id: Some(0),
             tlayer_id: Some(1),
@@ -1155,7 +1121,6 @@ mod tests {
             Err(DecodeError::UnsupportedFeature { unsupported })
                 if unsupported.reason() == "quantizer_matrix_tlayer_dependency"
         ));
-
         seq.general.max_mlayer_id = EmbeddedLayerId::from_bits(1);
         seq.general.mlayer_dependency_map =
             splot_core::headers::sequence::MLayerDependencyMap::default_for(
@@ -1180,7 +1145,6 @@ mod tests {
         s.qm.slots[1] = mk_slot(1);
         s.qm.reset_for_switch_or_ras(EmbeddedLayerId::BASE, Some(&presence));
         assert!(s.qm.slots[0].is_none() && s.qm.slots[1].is_none());
-
         let mlayer_obu: &[u8] = include_bytes!(
             "../../../../tests/conformance/vectors/valid/syn-mlayer2-crossref-8bit.obu"
         );

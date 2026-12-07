@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Streaming `Decoder` tests: the pictures must match the batch raw output,
-//! carry each temporal unit's caller data, and share the decoder's storage.
 
 #![expect(clippy::unwrap_used, clippy::panic)]
 
@@ -142,8 +141,6 @@ fn decoder(threads: usize, frame_delay: usize) -> Decoder {
     .unwrap()
 }
 
-/// Sends every unit with `props(index)` and keeps every picture, the way a
-/// host's send/receive loop does.
 fn decode(
     decoder: &mut Decoder,
     units: &[Vec<u8>],
@@ -161,8 +158,6 @@ fn decode(
     pictures
 }
 
-/// The picture's visible samples in the raw output layout: Y, U, V rows, one
-/// byte per eight-bit sample, two little-endian bytes per ten-bit sample.
 fn raw(picture: &Picture, out: &mut Vec<u8>) {
     for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
         match picture.plane(plane) {
@@ -221,7 +216,6 @@ fn borrowed_frames_match_batch_raw_y4m_and_hash_output() {
         y4m.write_frame(frame).unwrap();
         samples.compute_hash().to_hex()
     }
-
     let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).unwrap();
     let rate = Y4mFrameRate::new(24_000, 1001).unwrap();
     for (fixture, skip_grain) in [
@@ -287,7 +281,6 @@ fn borrowed_frame_keeps_geometry_and_writer_errors() {
         frame.y().samples().as_ptr() as usize,
         luma_storage(&pictures[0])
     );
-
     let pictures = decode(&mut decoder(1, 1), &units(PADDED), |_| DataProps::default());
     let PictureFrame::Ten(frame) = pictures[0].decoded_frame().unwrap() else {
         panic!("a ten-bit frame")
@@ -301,7 +294,6 @@ fn borrowed_frame_keeps_geometry_and_writer_errors() {
         frame.y().samples().as_ptr() as usize,
         luma_storage(&pictures[0])
     );
-
     let mut bytes = [0; 64];
     let rate = Y4mFrameRate::new(30, 1).unwrap();
     let mut y4m = Y4mWriter::from_frame(bytes.as_mut_slice(), frame, rate).unwrap();
@@ -312,7 +304,6 @@ fn borrowed_frame_keeps_geometry_and_writer_errors() {
     assert_eq!(y4m.frames_written(), 0);
 }
 
-/// The address of the picture's first stored luma sample.
 fn luma_storage(picture: &Picture) -> usize {
     match picture.plane(PlaneId::Y) {
         Some(PictureSamples::Eight(luma)) => luma.samples().as_ptr() as usize,
@@ -339,7 +330,6 @@ fn coded_frame_observer_reports_hidden_frames_and_tile_group_continuations() {
         move |event| observed.lock().unwrap().push(event),
     )
     .unwrap();
-
     let pictures = decode(&mut decoder, &units(BRIDGE), |_| {
         DataProps::default().with_user_data(17)
     });
@@ -374,7 +364,6 @@ fn coded_frame_observer_reports_hidden_frames_and_tile_group_continuations() {
             .iter()
             .all(|location| frames.contains(location))
     );
-
     decoder.flush();
     let fixture = include_bytes!(
         "../../../tests/conformance/vectors/valid/syn-multi-tile-group-intra-256x128.ivf"
@@ -405,11 +394,9 @@ fn coded_frame_observer_reports_hidden_frames_and_tile_group_continuations() {
     }
 }
 
-/// AVM 01803db6af inspection callbacks report the indexes in coded order.
 #[test]
 fn coded_frame_base_quantizer_matches_avm() {
     use BaseQuantizerOrigin::{Derived, Inherited, Signaled};
-
     let cases: &[(&[u8], &[_])] = &[
         (BRIDGE, &[(21, Signaled), (21, Inherited), (57, Signaled)]),
         (
@@ -804,9 +791,6 @@ fn a_decoder_dropped_mid_stream_stops_its_driver() {
     }
 }
 
-/// Sends every unit and takes pictures only with `wait_picture`, never
-/// draining before the end. Returns the pictures and how many were out after
-/// each unit.
 fn decode_waiting(decoder: &mut Decoder, units: &[Vec<u8>]) -> (Vec<Picture>, Vec<usize>) {
     let mut pictures = Vec::new();
     let mut counts = Vec::new();
@@ -857,7 +841,6 @@ fn flush_starts_a_new_session_mid_stream_and_after_an_error() {
             raw_of(&decode(&mut decoder, &units, |_| DataProps::default())),
             expected
         );
-
         decoder.flush();
         let _ = decoder.send_data(&units[1], DataProps::default()).unwrap();
         assert!(decoder.wait_picture().is_err());
@@ -901,18 +884,15 @@ fn a_picture_reports_the_type_of_the_frame_it_shows() {
 #[test]
 fn decoder_validates_simd_policy_once_and_retains_it_across_flush() {
     use splot_decode::SelectedBackend;
-
     #[cfg(target_arch = "x86_64")]
     {
         use splot_decode::SimdPolicy;
-
         let err = Decoder::new(DecoderSettings::default().with_simd_policy(SimdPolicy::Neon))
             .unwrap_err();
         assert!(
             matches!(err, DecodeError::UnsupportedBackend { .. }),
             "{err}"
         );
-
         if !splot_core::simd::detect_capabilities().has_avx512() {
             let err = Decoder::new(DecoderSettings::default().with_simd_policy(SimdPolicy::Avx512))
                 .unwrap_err();
@@ -922,7 +902,6 @@ fn decoder_validates_simd_policy_once_and_retains_it_across_flush() {
             );
         }
     }
-
     let expected_units = units(MULTIREF);
     let expected = batch_raw(MULTIREF);
     let mut decoder = Decoder::new(DecoderSettings::default()).unwrap();
@@ -940,11 +919,9 @@ fn decoder_validates_simd_policy_once_and_retains_it_across_flush() {
     );
     #[cfg(target_arch = "aarch64")]
     assert_eq!(initial, SelectedBackend::Neon);
-
     let first = decode(&mut decoder, &expected_units, |_| DataProps::default());
     assert_eq!(raw_of(&with_film_grain(&first)), expected);
     assert_eq!(decoder.selected_backend(), initial);
-
     decoder.flush();
     assert_eq!(decoder.selected_backend(), initial);
     let second = decode(&mut decoder, &expected_units, |_| DataProps::default());
@@ -1020,7 +997,6 @@ fn bru_inactive_and_refresh_vectors_match_batch_and_chunked_streaming() {
             None,
         ),
     ];
-
     for (name, bytes, expected_frames, inactive_pair) in bru_fixtures {
         let units = units(bytes);
         let expected = batch_raw(bytes);
@@ -1042,7 +1018,6 @@ fn bru_inactive_and_refresh_vectors_match_batch_and_chunked_streaming() {
                 );
             }
         }
-
         for threads in [1, 3, 12] {
             let context =
                 DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(threads))).unwrap();
@@ -1051,7 +1026,6 @@ fn bru_inactive_and_refresh_vectors_match_batch_and_chunked_streaming() {
                 .decode_raw_bytes(bytes, DecodeOptions::default(), &mut batch_out)
                 .unwrap();
             assert_eq!(batch_out, expected, "{name} batch at {threads} threads");
-
             let mut chunked_out = Vec::new();
             let reader = ChunkedSliceReader {
                 bytes,
@@ -1063,7 +1037,6 @@ fn bru_inactive_and_refresh_vectors_match_batch_and_chunked_streaming() {
                 .decode_raw_reader(reader, DecodeOptions::default(), &mut chunked_out)
                 .unwrap();
             assert_eq!(chunked_out, expected, "{name} chunked at {threads} threads");
-
             let mut dec = decoder(threads, threads.min(4));
             let pics = decode(&mut dec, &units, |_| DataProps::default());
             assert_eq!(pics.len(), expected_frames, "{name}");
@@ -1072,7 +1045,6 @@ fn bru_inactive_and_refresh_vectors_match_batch_and_chunked_streaming() {
                 expected,
                 "{name} stream at {threads} threads"
             );
-
             dec.flush();
             dec.drain();
             assert!(dec.get_picture().unwrap().is_none());
@@ -1100,7 +1072,6 @@ fn bru_inactive_film_grain_does_not_mutate_reference_or_double_apply() {
         "film-grain bru_inactive fixture pre-grain output must equal non-grain fixture"
     );
     assert_ne!(grained_expected, skipped);
-
     let frame_bytes = skipped.len() / 8;
     assert_eq!(frame_bytes * 8, skipped.len());
     assert_eq!(
@@ -1113,7 +1084,6 @@ fn bru_inactive_film_grain_does_not_mutate_reference_or_double_apply() {
         &skipped[5 * frame_bytes..6 * frame_bytes],
         "bru_inactive frame must apply its own output film grain"
     );
-
     let units = units(BRU_INACTIVE_FILMGRAIN_8BIT);
     for threads in [1, 3, 12] {
         let mut clean_dec = Decoder::new(
@@ -1125,7 +1095,6 @@ fn bru_inactive_film_grain_does_not_mutate_reference_or_double_apply() {
         let clean_pics = decode(&mut clean_dec, &units, |_| DataProps::default());
         assert_eq!(raw_of(&clean_pics), skipped);
         assert!(clean_pics.iter().all(Picture::has_film_grain));
-
         let applied_pics = with_film_grain(&clean_pics);
         assert_eq!(raw_of(&applied_pics), grained_expected);
         assert_eq!(
@@ -1138,7 +1107,6 @@ fn bru_inactive_film_grain_does_not_mutate_reference_or_double_apply() {
             grained_expected,
             "re-applying grain double-applied grain"
         );
-
         let mut grained_dec = decoder(threads, threads.min(4));
         let grained_pics = decode(&mut grained_dec, &units, |_| DataProps::default());
         assert_eq!(raw_of(&grained_pics), grained_expected);
@@ -1182,7 +1150,6 @@ fn assert_bru_batch_chunked_streaming(fixtures: &[(&str, &[u8])], kind: &str) {
                 .decode_raw_bytes(bytes, DecodeOptions::default(), &mut batch_out)
                 .unwrap();
             assert_eq!(batch_out, expected, "{name} batch at {threads} threads");
-
             let mut chunked_out = Vec::new();
             let reader = ChunkedSliceReader {
                 bytes,
@@ -1194,7 +1161,6 @@ fn assert_bru_batch_chunked_streaming(fixtures: &[(&str, &[u8])], kind: &str) {
                 .decode_raw_reader(reader, DecodeOptions::default(), &mut chunked_out)
                 .unwrap();
             assert_eq!(chunked_out, expected, "{name} chunked at {threads} threads");
-
             let mut dec = decoder(threads, threads.min(4));
             let pics = decode(&mut dec, &stream_units, |_| DataProps::default());
             assert_eq!(pics.len(), 6, "{name}");
@@ -1203,7 +1169,6 @@ fn assert_bru_batch_chunked_streaming(fixtures: &[(&str, &[u8])], kind: &str) {
                 expected,
                 "{name} stream at {threads} threads"
             );
-
             dec.flush();
             dec.drain();
             assert!(dec.get_picture().unwrap().is_none());
@@ -1260,13 +1225,11 @@ fn bru_lr_vectors_match_batch_and_chunked_streaming_and_recover_on_flush() {
             BRU_LR_MULTITILE_ISOLATED_8BIT,
         ),
     ];
-
     assert_ne!(
         batch_raw(BRU_LR_MULTITILE_CROSS_8BIT),
         batch_raw(BRU_LR_MULTITILE_ISOLATED_8BIT),
         "multitile cross-tile and isolated BRU+LR streams must produce distinct pixels"
     );
-
     assert_bru_batch_chunked_streaming(&bru_lr_fixtures, "BRU+LR");
     assert_bru_flush_recovery(
         &[
@@ -1288,7 +1251,6 @@ fn bru_gdf_vectors_match_batch_and_chunked_streaming_and_recover_on_flush() {
         ("syn-bru-gdf-lr-8bit", BRU_GDF_LR_8BIT),
         ("syn-bru-gdf-multitile-8bit", BRU_GDF_MULTITILE_8BIT),
     ];
-
     assert_bru_batch_chunked_streaming(&bru_gdf_fixtures, "BRU+GDF");
     assert_bru_flush_recovery(
         &[
@@ -1312,7 +1274,6 @@ fn bru_local_intrabc_vectors_match_batch_and_chunked_streaming_and_recover_on_fl
         ("syn-bru-local-intrabc-lr-8bit", BRU_LOCAL_INTRABC_LR_8BIT),
         ("syn-bru-local-intrabc-gdf-8bit", BRU_LOCAL_INTRABC_GDF_8BIT),
     ];
-
     assert_bru_batch_chunked_streaming(&bru_intrabc_fixtures, "BRU+local-IntraBC");
     assert_bru_flush_recovery(
         &[
@@ -1347,7 +1308,6 @@ fn reference_observer_reports_refresh_reuse_and_sequence_reset() {
     let pictures = decode(&mut decoder, &units, |index| {
         DataProps::default().with_user_data(index as u64)
     });
-
     let events = events.lock().unwrap();
     let [key, inter, multi, reset] = events.as_slice() else {
         panic!("expected four coded frames");
@@ -1379,7 +1339,6 @@ fn reference_observer_reports_refresh_reuse_and_sequence_reset() {
     assert_eq!(retained(multi.before.slots[0]), key.frame.coded);
     assert_eq!(retained(multi.before.slots[1]), inter.frame.coded);
     assert_eq!(multi.scaled_slots, 0);
-
     assert!(reset.resets_sequence);
     assert_eq!(reset.before.slots, multi.after.slots);
     assert_eq!(retained(reset.after.slots[0]), reset.frame.coded);
@@ -1464,14 +1423,12 @@ fn reference_observer_uses_switch_signaling_and_omits_display_events() {
         );
         events.clear();
     }
-
     decoder.flush();
     let _ = decoder
         .send_data(&units_switch[1], DataProps::default())
         .unwrap();
     assert!(decoder.wait_picture().is_err());
     assert!(events.lock().unwrap().is_empty());
-
     decoder.flush();
     let pictures = decode(&mut decoder, &units(SEF_FAMILIES), |index| {
         DataProps::default().with_user_data(index as u64)

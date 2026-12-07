@@ -82,10 +82,7 @@ pub(crate) struct DecodeArgs {
     /// Worker-thread policy: `auto` (default), a positive integer, or `0` (alias for auto).
     #[arg(long, default_value_t = ThreadCount::Auto)]
     threads: ThreadCount,
-    /// Frame-pipelining depth: `auto` (default) resolves to the worker count, while a positive
-    /// integer requests an explicit depth. Every depth uses the same admission/task path; the
-    /// effective capacity is the requested depth capped by the worker count. `0` aliases auto.
-    /// At low worker counts, each in-flight single-tile inter frame may temporarily retain about one extra decoded-frame-sized buffer plus parsed data for the full frame.
+    /// Frame-pipelining depth: `auto` (default) resolves to the worker count, while a positive integer requests an explicit depth. Every depth uses the same admission/task path; the effective capacity is the requested depth capped by the worker count. `0` aliases auto. At low worker counts, each in-flight single-tile inter frame may temporarily retain about one extra decoded-frame-sized buffer plus parsed data for the full frame.
     #[arg(long, default_value_t = FrameDelay::Auto)]
     frame_delay: FrameDelay,
     /// Stop after emitting this many output frames.
@@ -94,8 +91,7 @@ pub(crate) struct DecodeArgs {
     /// Output frames without film grain synthesis. Hash output never has it.
     #[arg(long)]
     skip_film_grain: bool,
-    /// Temporal enhancement layers to decode and emit: `all` (default) or `0..=3`
-    /// (layers `0..=LAYER`).
+    /// Temporal enhancement layers to decode and emit: `all` (default) or `0..=3` (layers `0..=LAYER`).
     #[arg(
         long,
         value_name = "LAYER",
@@ -103,8 +99,7 @@ pub(crate) struct DecodeArgs {
         conflicts_with = "temporal_output_mask"
     )]
     temporal_layer: Option<TemporalLayerSelection>,
-    /// Bitmask (`1..=15` or `0x1..=0xf`) of temporal layers to emit; transitive
-    /// dependencies still decode.
+    /// Bitmask (`1..=15` or `0x1..=0xf`) of temporal layers to emit; transitive dependencies still decode.
     #[arg(
         long,
         value_name = "MASK",
@@ -120,8 +115,7 @@ pub(crate) struct DecodeArgs {
         conflicts_with = "embedded_output_mask"
     )]
     embedded_layer: Option<EmbeddedLayerSelection>,
-    /// Bitmask (`1..=255` or `0x1..=0xff`) of embedded layers to emit;
-    /// transitive dependencies still decode.
+    /// Bitmask (`1..=255` or `0x1..=0xff`) of embedded layers to emit; transitive dependencies still decode.
     #[arg(
         long,
         value_name = "MASK",
@@ -137,8 +131,7 @@ pub(crate) struct DecodeArgs {
         conflicts_with = "extended_output_mask"
     )]
     extended_layer: Option<ExtendedLayerSelection>,
-    /// Bitmask (`1..=2147483647` or `0x1..=0x7fffffff`) of extended layers
-    /// to emit.
+    /// Bitmask (`1..=2147483647` or `0x1..=0x7fffffff`) of extended layers to emit.
     #[arg(
         long,
         value_name = "MASK",
@@ -146,8 +139,7 @@ pub(crate) struct DecodeArgs {
         conflicts_with = "extended_layer"
     )]
     extended_output_mask: Option<ExtendedLayerSelection>,
-    /// Operating point to decode: `global:OPS_ID:OP_INDEX` or
-    /// `local:XLAYER:OPS_ID:OP_INDEX`.
+    /// Operating point to decode: `global:OPS_ID:OP_INDEX` or `local:XLAYER:OPS_ID:OP_INDEX`.
     #[arg(
         long,
         value_name = "SPEC",
@@ -464,7 +456,6 @@ impl<'a> DecodeDiagnosticJson<'a> {
             bit_offset: None,
             ivf_frame_index: None,
         };
-
         match &report.details {
             DecodeDiagnosticDetails::MalformedSource(details) => {
                 json.detail_kind = "malformed_source";
@@ -504,7 +495,6 @@ impl<'a> DecodeDiagnosticJson<'a> {
                 json.detail_kind = "unknown";
             }
         }
-
         json
     }
 }
@@ -604,7 +594,6 @@ fn render_hash_report(report: &DecodeHashReport, json: bool) -> Result<()> {
         out.flush()?;
         return Ok(());
     }
-
     writeln!(out, "contract_id: {}", report.contract_id)?;
     writeln!(out, "contract_version: {}", report.contract_version)?;
     writeln!(
@@ -649,12 +638,10 @@ fn render_hash_report(report: &DecodeHashReport, json: bool) -> Result<()> {
 
 /// Runs `splot decode` through the byte-stream decode handoff.
 ///
-/// Null, hash, raw, and Y4M modes decode streams the runtime supports; unsupported
-/// streams surface structured diagnostics instead of output.
+/// Null, hash, raw, and Y4M modes decode streams the runtime supports; unsupported streams surface structured diagnostics instead of output.
 ///
 /// # Errors
-/// Returns an error if input cannot be read, the decode context cannot be
-/// constructed, the worker pool fails, or JSON serialization fails.
+/// Returns an error if input cannot be read, the decode context cannot be constructed, the worker pool fails, or JSON serialization fails.
 pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
     let target = args
         .output_target()
@@ -663,7 +650,6 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
     if args.frame_rate.is_some() && output_format != DecodeOutputFormat::Y4m {
         anyhow::bail!("--frame-rate is only valid with Y4M output");
     }
-
     let temporal_layer_selection = args
         .temporal_layer
         .or(args.temporal_output_mask)
@@ -703,7 +689,6 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
     else {
         return Ok(ExitCode::SUCCESS);
     };
-
     if args.json {
         let view = DecodeDiagnosticJson::new(&report, output_format);
         if stdout_carries_output {
@@ -722,7 +707,6 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
     } else {
         render_text_diagnostic(&report, output_format)?;
     }
-
     Ok(ExitCode::from(1))
 }
 
@@ -868,10 +852,8 @@ fn publish_output_with<E: From<DecodeError>>(
             .map_err(|source| output_io(artifact.write_stream_operation, source))?;
         return write_stream_output(file, artifact, write, ignore_stream_error);
     }
-
     let (parent, final_name) = output_parent_and_name(path, artifact)?;
     let mut output = AtomicOutput::new(parent, final_name, artifact);
-
     if let Err(error) = write(&mut output) {
         let error = output.take_write_error().map_or(error, E::from);
         return Err(output.cleanup(error));
@@ -942,7 +924,6 @@ impl<'a> AtomicOutput<'a> {
             return Err(self.cleanup(error));
         }
         self.file.take();
-
         let temp_path = self.temp_path.take().ok_or_else(|| {
             output_io(
                 self.artifact.create_temp_operation,
@@ -1073,7 +1054,6 @@ fn create_temp_file(
             }
         }
     }
-
     Err(output_io(
         artifact.create_temp_operation,
         last_collision.unwrap_or_else(|| {

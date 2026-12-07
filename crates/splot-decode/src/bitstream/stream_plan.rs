@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Plan-only AV2 stream traversal over already parsed `splot-core` structures.
-//!
-//! Feature tracking: `DECODE-STREAM-STATE-PLANNER`.
 
 use core::fmt;
 
@@ -15,7 +13,7 @@ use splot_core::headers::sequence::{
 use splot_core::ivf::{IvfError, IvfHeader, IvfWarning};
 use splot_core::obu::ObuHeader;
 use splot_core::span::ByteOffset;
-use splot_core::stream::{BitstreamFormat, ParsedBitstream};
+use splot_core::stream::BitstreamFormat;
 use splot_core::types::{
     EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType, TemporalLayerId,
 };
@@ -28,54 +26,21 @@ use crate::{DecodeLimitName, DecodeOptions, UNSUPPORTED_FEATURE_RULE_ID};
 /// Feature ID for parsed stream planning.
 pub const DECODE_STREAM_STATE_FEATURE_ID: &str = "DECODE-STREAM-STATE-PLANNER";
 
-/// Parsed stream input for [`crate::DecodeContext::plan_stream`].
-#[derive(Clone, Copy, Debug)]
-pub struct DecodeStreamInput<'a> {
-    parsed: &'a ParsedBitstream<'a>,
-    input_len_bytes: u64,
-}
-
-impl<'a> DecodeStreamInput<'a> {
-    /// Builds a stream-planner input from already parsed `splot-core` output.
-    #[must_use]
-    pub const fn new(parsed: &'a ParsedBitstream<'a>, input_len_bytes: u64) -> Self {
-        Self {
-            parsed,
-            input_len_bytes,
-        }
-    }
-
-    /// Already parsed stream/container output.
-    #[must_use]
-    pub const fn parsed(self) -> &'a ParsedBitstream<'a> {
-        self.parsed
-    }
-
-    /// Original input length in bytes, supplied by the caller.
-    #[must_use]
-    pub const fn input_len_bytes(self) -> u64 {
-        self.input_len_bytes
-    }
-}
-
 /// Caller-selected temporal enhancement layers to decode and emit.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TemporalLayerSelection {
     /// Decode and emit all temporal layers present in the stream (up to `max_tlayer_id`).
     #[default]
     All,
-    /// Decode and emit temporal layers `0..=target` along with their transitive
-    /// dependencies in `TLayerDependencyMap`.
+    /// Decode and emit temporal layers `0..=target` along with their transitive dependencies in `TLayerDependencyMap`.
     Target(TemporalLayerId),
-    /// Decode all transitive temporal dependencies required to emit only the layers
-    /// whose bit (`1 << tlayer_id`, within `1..=0b1111`) is set in this mask.
+    /// Decode all transitive temporal dependencies required to emit only the layers whose bit (`1 << tlayer_id`, within `1..=0b1111`) is set in this mask.
     OutputMask(u8),
 }
 
 impl TemporalLayerSelection {
     /// Selects only the temporal base layer (`obu_tlayer_id == 0`).
     pub const BASE_ONLY: Self = Self::Target(TemporalLayerId::BASE);
-
     pub(crate) const fn validate(self) -> Result<()> {
         match self {
             Self::All => Ok(()),
@@ -103,7 +68,6 @@ impl TemporalLayerSelection {
             }
         }
     }
-
     pub(crate) const fn requested_output_mask(self) -> u8 {
         match self {
             Self::All => 0x0F,
@@ -124,15 +88,13 @@ pub enum EmbeddedLayerSelection {
     All,
     /// Decode transitive dependencies required to emit only embedded layer `target`.
     Target(EmbeddedLayerId),
-    /// Decode all transitive embedded dependencies required to emit only the layers
-    /// whose bit (`1 << mlayer_id`, within `1..=0xFF`) is set in this mask.
+    /// Decode all transitive embedded dependencies required to emit only the layers whose bit (`1 << mlayer_id`, within `1..=0xFF`) is set in this mask.
     OutputMask(u8),
 }
 
 impl EmbeddedLayerSelection {
     /// Selects only the embedded base layer (`obu_mlayer_id == 0`).
     pub const BASE_ONLY: Self = Self::Target(EmbeddedLayerId::BASE);
-
     pub(crate) const fn validate(self) -> Result<()> {
         match self {
             Self::Target(target) if target.get() > 7 => {
@@ -146,7 +108,6 @@ impl EmbeddedLayerSelection {
             _ => Ok(()),
         }
     }
-
     pub(crate) const fn requested_output_mask(self) -> u8 {
         match self {
             Self::All => u8::MAX,
@@ -167,8 +128,7 @@ pub enum ExtendedLayerSelection {
     All,
     /// Decode and emit only extended layer `target` (`0..=30`) alongside global state.
     Target(ExtendedLayerId),
-    /// Decode and emit only the extended layers whose bit (`1u32 << xlayer_id`,
-    /// within bits `0..=30`) is set in this mask.
+    /// Decode and emit only the extended layers whose bit (`1u32 << xlayer_id`, within bits `0..=30`) is set in this mask.
     OutputMask(u32),
 }
 
@@ -301,8 +261,6 @@ impl LayerDependencyFilter {
     }
 }
 
-/// Active temporal, embedded, and extended layer decode/output bitmasks derived
-/// from caller selections and each extended layer's active sequence header.
 #[derive(Clone, Debug)]
 pub(crate) struct ActiveLayerFilter {
     extended: ExtendedLayerSelection,
@@ -338,7 +296,6 @@ impl ActiveLayerFilter {
                 .then(|| Box::new(OperatingPointTracker::from_valid_selection(operating_point))),
         }
     }
-
     pub(crate) fn from_options(options: &DecodeOptions) -> Self {
         Self::new_with_selections(
             options.temporal_layer_selection(),
@@ -347,23 +304,18 @@ impl ActiveLayerFilter {
             options.operating_point_selection(),
         )
     }
-
     pub(crate) const fn selection(&self) -> TemporalLayerSelection {
         self.default_filter.temporal
     }
-
     pub(crate) const fn embedded_selection(&self) -> EmbeddedLayerSelection {
         self.default_filter.embedded
     }
-
     pub(crate) const fn extended_selection(&self) -> ExtendedLayerSelection {
         self.extended
     }
-
     pub(crate) const fn extended_filtering_disabled(&self) -> bool {
         matches!(self.extended, ExtendedLayerSelection::All) && self.ops.is_none()
     }
-
     pub(crate) fn is_xlayer_selected(&self, xlayer: ExtendedLayerId) -> bool {
         if let Some(ops) = &self.ops {
             ops.is_xlayer_selected(xlayer)
@@ -397,7 +349,6 @@ impl ActiveLayerFilter {
         let len = self.rest.len();
         &mut self.rest[len - 1].1
     }
-
     pub(crate) fn observe_envelope(&mut self, envelope: ObuEnvelope<'_>) -> Result<()> {
         if OperatingPointTracker::accepts(&envelope)
             && let Some(ops) = &mut self.ops
@@ -439,7 +390,6 @@ impl ActiveLayerFilter {
             self.filter_for_mut(xlayer).set_output_tlayer_masks(masks);
         }
     }
-
     pub(crate) fn check_operating_point_for_frame(
         &mut self,
         xlayer: ExtendedLayerId,
@@ -453,7 +403,6 @@ impl ActiveLayerFilter {
         }
         Ok(())
     }
-
     pub(crate) fn ensure_operating_point_at_eof(
         &self,
         saw_frame: bool,
@@ -562,6 +511,26 @@ impl Default for DecodeLayerSelection {
     }
 }
 
+macro_rules! const_getters {
+    ($($(#[$m:meta])* $name:ident (self) -> $ty:ty : $field:ident;)*) => {
+        $(
+            $(#[$m])*
+            #[must_use]
+            pub const fn $name(self) -> $ty { self.$field }
+        )*
+    };
+}
+
+macro_rules! ref_getters {
+    ($($(#[$m:meta])* $name:ident -> $ty:ty : |$s:ident| $body:expr;)*) => {
+        $(
+            $(#[$m])*
+            #[must_use]
+            pub const fn $name(&self) -> $ty { let $s = self; $body }
+        )*
+    };
+}
+
 impl DecodeLayerSelection {
     /// The base layer: temporal 0, embedded 0, extended 0.
     pub const BASE: Self = Self {
@@ -578,65 +547,41 @@ impl DecodeLayerSelection {
     pub const fn base() -> Self {
         Self::BASE
     }
-
-    /// Selected temporal layer id.
-    #[must_use]
-    pub const fn temporal_layer_id(self) -> TemporalLayerId {
-        self.temporal_layer_id
-    }
-
-    /// Configured temporal-layer selection policy.
-    #[must_use]
-    pub const fn temporal_selection(self) -> TemporalLayerSelection {
-        self.temporal_selection
+    const_getters! {
+        /// Selected temporal layer id.
+        temporal_layer_id(self) -> TemporalLayerId : temporal_layer_id;
+        /// Configured temporal-layer selection policy.
+        temporal_selection(self) -> TemporalLayerSelection : temporal_selection;
+        /// Selected embedded layer id.
+        embedded_layer_id(self) -> EmbeddedLayerId : embedded_layer_id;
+        /// Configured embedded-layer selection policy.
+        embedded_selection(self) -> EmbeddedLayerSelection : embedded_selection;
+        /// Selected extended layer id.
+        extended_layer_id(self) -> ExtendedLayerId : extended_layer_id;
+        /// Configured extended-layer selection policy.
+        extended_selection(self) -> ExtendedLayerSelection : extended_selection;
     }
 
     /// Returns a copy with the configured temporal-layer selection policy.
     #[must_use]
     pub const fn with_temporal_selection(mut self, selection: TemporalLayerSelection) -> Self {
         self.temporal_selection = selection;
-        self.temporal_layer_id = if let TemporalLayerSelection::Target(target) = selection {
-            target
-        } else {
-            TemporalLayerId::BASE
+        self.temporal_layer_id = match selection {
+            TemporalLayerSelection::Target(t) => t,
+            _ => TemporalLayerId::BASE,
         };
         self
-    }
-
-    /// Selected embedded layer id.
-    #[must_use]
-    pub const fn embedded_layer_id(self) -> EmbeddedLayerId {
-        self.embedded_layer_id
-    }
-
-    /// Configured embedded-layer selection policy.
-    #[must_use]
-    pub const fn embedded_selection(self) -> EmbeddedLayerSelection {
-        self.embedded_selection
     }
 
     /// Returns a copy with the configured embedded-layer selection policy.
     #[must_use]
     pub const fn with_embedded_selection(mut self, selection: EmbeddedLayerSelection) -> Self {
         self.embedded_selection = selection;
-        self.embedded_layer_id = if let EmbeddedLayerSelection::Target(target) = selection {
-            target
-        } else {
-            EmbeddedLayerId::BASE
+        self.embedded_layer_id = match selection {
+            EmbeddedLayerSelection::Target(t) => t,
+            _ => EmbeddedLayerId::BASE,
         };
         self
-    }
-
-    /// Selected extended layer id.
-    #[must_use]
-    pub const fn extended_layer_id(self) -> ExtendedLayerId {
-        self.extended_layer_id
-    }
-
-    /// Configured extended-layer selection policy.
-    #[must_use]
-    pub const fn extended_selection(self) -> ExtendedLayerSelection {
-        self.extended_selection
     }
 
     /// Returns a copy with the configured extended-layer selection policy.
@@ -660,34 +605,17 @@ pub struct DecodeStreamPlan {
 }
 
 impl DecodeStreamPlan {
-    /// Source container format.
-    #[must_use]
-    pub const fn format(&self) -> BitstreamFormat {
-        self.format
-    }
-
-    /// Selected layer.
-    #[must_use]
-    pub const fn selected_layer(&self) -> DecodeLayerSelection {
-        self.selected_layer
-    }
-
-    /// Caller-supplied input length in bytes.
-    #[must_use]
-    pub const fn input_len_bytes(&self) -> u64 {
-        self.input_len_bytes
-    }
-
-    /// Count of planned OBUs.
-    #[must_use]
-    pub const fn obu_count(&self) -> u64 {
-        self.obu_count
-    }
-
-    /// Count of accepted frame candidates.
-    #[must_use]
-    pub const fn frame_candidate_count(&self) -> u64 {
-        self.frame_candidate_count
+    ref_getters! {
+        /// Source container format.
+        format -> BitstreamFormat : |s| s.format;
+        /// Selected layer.
+        selected_layer -> DecodeLayerSelection : |s| s.selected_layer;
+        /// Caller-supplied input length in bytes.
+        input_len_bytes -> u64 : |s| s.input_len_bytes;
+        /// Count of planned OBUs.
+        obu_count -> u64 : |s| s.obu_count;
+        /// Count of accepted frame candidates.
+        frame_candidate_count -> u64 : |s| s.frame_candidate_count;
     }
 
     /// Planned OBUs in deterministic source order.
@@ -695,9 +623,7 @@ impl DecodeStreamPlan {
         self.obus.iter()
     }
 
-    /// Accepted frame candidates of any kind (key or inter), in deterministic
-    /// source order. This is the per-frame decode order the multi-frame runtime
-    /// walks (AV2 § 5.2.1, § 6.18).
+    /// Accepted frame candidates of any kind (key or inter), in deterministic source order.
     #[cfg(test)]
     pub fn frame_candidates_all(&self) -> impl Iterator<Item = &DecodePlannedObu> {
         self.obus.iter().filter(|obu| obu.role.is_frame_candidate())
@@ -743,29 +669,15 @@ impl DecodeIvfFrameContext {
             pts,
         }
     }
-
-    /// Zero-based IVF frame index.
-    #[must_use]
-    pub const fn frame_index(self) -> usize {
-        self.frame_index
-    }
-
-    /// Absolute offset of the IVF frame payload.
-    #[must_use]
-    pub const fn frame_payload_offset(self) -> ByteOffset {
-        self.frame_payload_offset
-    }
-
-    /// Declared IVF frame payload size.
-    #[must_use]
-    pub const fn frame_payload_size(self) -> u32 {
-        self.frame_payload_size
-    }
-
-    /// IVF presentation timestamp metadata.
-    #[must_use]
-    pub const fn pts(self) -> u64 {
-        self.pts
+    const_getters! {
+        /// Zero-based IVF frame index.
+        frame_index(self) -> usize : frame_index;
+        /// Absolute offset of the IVF frame payload.
+        frame_payload_offset(self) -> ByteOffset : frame_payload_offset;
+        /// Declared IVF frame payload size.
+        frame_payload_size(self) -> u32 : frame_payload_size;
+        /// IVF presentation timestamp metadata.
+        pts(self) -> u64 : pts;
     }
 }
 
@@ -775,24 +687,20 @@ impl DecodeIvfFrameContext {
 pub enum DecodePlannedObuRole {
     /// Ordering/global marker accepted by the planner.
     Global,
-    /// OBU retained for source traversal but not selected for base temporal-layer
-    /// extraction (AV2 Annex F.3.2).
+    /// OBU retained for source traversal but not selected for base temporal-layer extraction (AV2 Annex F.3.2).
     UnselectedLayer,
     /// State OBU for the selected base layer.
     SelectedLayerState,
     /// Key-frame candidate for the decode stage (AV2 § 5.2.1).
     FrameCandidate,
     /// A non-first tile-group OBU that continues the preceding coded frame.
-    /// Continuations are retained in source order but do not consume a frame
-    /// decode slot of their own (AV2 § 7.3.3 / § 7.3.4).
     FrameContinuation,
     /// Non-key frame candidate admitted so the multi-frame runtime can process it.
     InterFrameCandidate,
 }
 
 impl DecodePlannedObuRole {
-    /// Whether this role is a frame candidate (key or inter) the runtime decodes
-    /// into an output frame, as opposed to a global marker or layer-state OBU.
+    /// Whether this role is a frame candidate (key or inter) the runtime decodes into an output frame, as opposed to a global marker or layer-state OBU.
     #[must_use]
     pub const fn is_frame_candidate(self) -> bool {
         matches!(self, Self::FrameCandidate | Self::InterFrameCandidate)
@@ -841,59 +749,25 @@ impl DecodePlannedObu {
     fn end(&self) -> u64 {
         self.offset.get().saturating_add(u64::from(self.size))
     }
-
-    /// Zero-based OBU index in the plan.
-    #[must_use]
-    pub const fn index(&self) -> u64 {
-        self.index
-    }
-
-    /// Source kind for this OBU.
-    #[must_use]
-    pub const fn source_kind(&self) -> DecodeObuSourceKind {
-        self.source_kind
-    }
-
-    /// IVF context when the OBU came from an IVF frame payload.
-    #[must_use]
-    pub const fn ivf_frame(&self) -> Option<DecodeIvfFrameContext> {
-        self.ivf_frame
-    }
-
-    /// Absolute byte offset of the OBU header.
-    #[must_use]
-    pub const fn offset(&self) -> ByteOffset {
-        self.offset
-    }
-
-    /// Declared OBU size in bytes, including the OBU header.
-    #[must_use]
-    pub const fn size(&self) -> u32 {
-        self.size
-    }
-
-    /// OBU payload length in bytes.
-    #[must_use]
-    pub const fn payload_len(&self) -> u64 {
-        self.payload_len
-    }
-
-    /// Parsed OBU header.
-    #[must_use]
-    pub const fn header(&self) -> ObuHeader {
-        self.header
-    }
-
-    /// Parsed OBU type.
-    #[must_use]
-    pub const fn obu_type(&self) -> ObuType {
-        self.header.obu_type
-    }
-
-    /// Planner role for this OBU.
-    #[must_use]
-    pub const fn role(&self) -> DecodePlannedObuRole {
-        self.role
+    ref_getters! {
+        /// Zero-based OBU index in the plan.
+        index -> u64 : |s| s.index;
+        /// Source kind for this OBU.
+        source_kind -> DecodeObuSourceKind : |s| s.source_kind;
+        /// IVF context when the OBU came from an IVF frame payload.
+        ivf_frame -> Option<DecodeIvfFrameContext> : |s| s.ivf_frame;
+        /// Absolute byte offset of the OBU header.
+        offset -> ByteOffset : |s| s.offset;
+        /// Declared OBU size in bytes, including the OBU header.
+        size -> u32 : |s| s.size;
+        /// OBU payload length in bytes.
+        payload_len -> u64 : |s| s.payload_len;
+        /// Parsed OBU header.
+        header -> ObuHeader : |s| s.header;
+        /// Parsed OBU type.
+        obu_type -> ObuType : |s| s.header.obu_type;
+        /// Planner role for this OBU.
+        role -> DecodePlannedObuRole : |s| s.role;
     }
 }
 
@@ -943,44 +817,15 @@ pub struct DecodeSourceIssue {
 }
 
 impl DecodeSourceIssue {
-    pub(crate) fn sequence_header_parse(
-        offset: ByteOffset,
-        spec_section: &'static str,
-        message: String,
-    ) -> Self {
-        Self {
-            kind: DecodeSourceIssueKind::SequenceHeaderParseError,
-            rule_id: None,
-            spec_section: Some(spec_section),
-            offset: Some(offset),
-            frame_index: None,
-            message,
-        }
-    }
-
-    pub(crate) fn sequence_header_conformance(
-        offset: ByteOffset,
-        spec_section: &'static str,
-        message: String,
-    ) -> Self {
-        Self {
-            kind: DecodeSourceIssueKind::SequenceHeaderConformanceError,
-            rule_id: None,
-            spec_section: Some(spec_section),
-            offset: Some(offset),
-            frame_index: None,
-            message,
-        }
-    }
-
-    pub(crate) fn frame_header_conformance(
+    const fn with_spec(
+        kind: DecodeSourceIssueKind,
         offset: ByteOffset,
         frame_index: Option<usize>,
         spec_section: &'static str,
         message: String,
     ) -> Self {
         Self {
-            kind: DecodeSourceIssueKind::FrameHeaderConformanceError,
+            kind,
             rule_id: None,
             spec_section: Some(spec_section),
             offset: Some(offset),
@@ -988,81 +833,93 @@ impl DecodeSourceIssue {
             message,
         }
     }
-
-    pub(crate) fn obu_payload_parse(
+    pub(crate) const fn sequence_header_parse(
         offset: ByteOffset,
-        spec_section: &'static str,
-        message: String,
+        spec: &'static str,
+        msg: String,
     ) -> Self {
-        Self {
-            kind: DecodeSourceIssueKind::ObuPayloadParseError,
-            rule_id: None,
-            spec_section: Some(spec_section),
-            offset: Some(offset),
-            frame_index: None,
-            message,
-        }
+        Self::with_spec(
+            DecodeSourceIssueKind::SequenceHeaderParseError,
+            offset,
+            None,
+            spec,
+            msg,
+        )
     }
-
-    pub(crate) fn frame_unit_conformance(
+    pub(crate) const fn sequence_header_conformance(
+        offset: ByteOffset,
+        spec: &'static str,
+        msg: String,
+    ) -> Self {
+        Self::with_spec(
+            DecodeSourceIssueKind::SequenceHeaderConformanceError,
+            offset,
+            None,
+            spec,
+            msg,
+        )
+    }
+    pub(crate) const fn frame_header_conformance(
         offset: ByteOffset,
         frame_index: Option<usize>,
-        spec_section: &'static str,
-        message: String,
+        spec: &'static str,
+        msg: String,
     ) -> Self {
-        Self {
-            kind: DecodeSourceIssueKind::FrameUnitConformanceError,
-            rule_id: None,
-            spec_section: Some(spec_section),
-            offset: Some(offset),
+        Self::with_spec(
+            DecodeSourceIssueKind::FrameHeaderConformanceError,
+            offset,
             frame_index,
-            message,
-        }
+            spec,
+            msg,
+        )
     }
-
-    pub(crate) fn tile_payload(
+    pub(crate) const fn obu_payload_parse(
         offset: ByteOffset,
-        spec_section: &'static str,
-        message: String,
+        spec: &'static str,
+        msg: String,
     ) -> Self {
-        Self {
-            kind: DecodeSourceIssueKind::TilePayloadParseError,
-            rule_id: None,
-            spec_section: Some(spec_section),
-            offset: Some(offset),
-            frame_index: None,
-            message,
-        }
+        Self::with_spec(
+            DecodeSourceIssueKind::ObuPayloadParseError,
+            offset,
+            None,
+            spec,
+            msg,
+        )
     }
-
-    /// Source issue category.
-    #[must_use]
-    pub const fn kind(&self) -> DecodeSourceIssueKind {
-        self.kind
+    pub(crate) const fn frame_unit_conformance(
+        offset: ByteOffset,
+        frame_index: Option<usize>,
+        spec: &'static str,
+        msg: String,
+    ) -> Self {
+        Self::with_spec(
+            DecodeSourceIssueKind::FrameUnitConformanceError,
+            offset,
+            frame_index,
+            spec,
+            msg,
+        )
     }
-
-    /// Source parser rule id, when the parser exposes one.
-    #[must_use]
-    pub const fn rule_id(&self) -> Option<&'static str> {
-        self.rule_id
+    pub(crate) const fn tile_payload(offset: ByteOffset, spec: &'static str, msg: String) -> Self {
+        Self::with_spec(
+            DecodeSourceIssueKind::TilePayloadParseError,
+            offset,
+            None,
+            spec,
+            msg,
+        )
     }
-
-    /// AV2 section associated with the issue, when known.
-    #[must_use]
-    pub const fn spec_section(&self) -> Option<&'static str> {
-        self.spec_section
-    }
-
-    /// Source byte offset, when known.
-    #[must_use]
-    pub const fn offset(&self) -> Option<ByteOffset> {
-        self.offset
-    }
-
-    /// IVF frame index, when the issue is frame-local.
-    #[must_use]
-    pub const fn frame_index(&self) -> Option<usize> {
-        self.frame_index
+    ref_getters! {
+        /// Source issue category.
+        kind -> DecodeSourceIssueKind : |s| s.kind;
+        /// Source parser rule id, when the parser exposes one.
+        rule_id -> Option<&'static str> : |s| s.rule_id;
+        /// AV2 section associated with the issue, when known.
+        spec_section -> Option<&'static str> : |s| s.spec_section;
+        /// Source byte offset, when known.
+        offset -> Option<ByteOffset> : |s| s.offset;
+        /// IVF frame index, when the issue is frame-local.
+        frame_index -> Option<usize> : |s| s.frame_index;
     }
 
     /// Human-readable source parser message.
@@ -1161,46 +1018,21 @@ pub struct DecodeUnsupportedStructure {
 }
 
 impl DecodeUnsupportedStructure {
-    /// Stable decoder diagnostic rule id for diagnostic adaptation.
-    #[must_use]
-    pub const fn rule_id(&self) -> &'static str {
-        UNSUPPORTED_FEATURE_RULE_ID
-    }
-
-    /// Feature ID that owns this unsupported planner result.
-    #[must_use]
-    pub const fn feature_id(&self) -> &'static str {
-        DECODE_STREAM_STATE_FEATURE_ID
-    }
-
-    /// Stable unsupported reason.
-    #[must_use]
-    pub const fn reason(&self) -> DecodeUnsupportedReason {
-        self.reason
-    }
-
-    /// OBU type that triggered the unsupported result.
-    #[must_use]
-    pub const fn obu_type(&self) -> ObuType {
-        self.obu_type
-    }
-
-    /// OBU byte offset that triggered the unsupported result.
-    #[must_use]
-    pub const fn offset(&self) -> ByteOffset {
-        self.offset
-    }
-
-    /// AV2 spec section associated with the unsupported result.
-    #[must_use]
-    pub const fn spec_section(&self) -> &'static str {
-        self.spec_section
-    }
-
-    /// Human-readable unsupported result.
-    #[must_use]
-    pub const fn message(&self) -> &'static str {
-        self.message
+    ref_getters! {
+        /// Stable decoder diagnostic rule id for diagnostic adaptation.
+        rule_id -> &'static str : |_s| UNSUPPORTED_FEATURE_RULE_ID;
+        /// Feature ID that owns this unsupported planner result.
+        feature_id -> &'static str : |_s| DECODE_STREAM_STATE_FEATURE_ID;
+        /// Stable unsupported reason.
+        reason -> DecodeUnsupportedReason : |s| s.reason;
+        /// OBU type that triggered the unsupported result.
+        obu_type -> ObuType : |s| s.obu_type;
+        /// OBU byte offset that triggered the unsupported result.
+        offset -> ByteOffset : |s| s.offset;
+        /// AV2 spec section associated with the unsupported result.
+        spec_section -> &'static str : |s| s.spec_section;
+        /// Human-readable unsupported result.
+        message -> &'static str : |s| s.message;
     }
 }
 
@@ -1214,51 +1046,6 @@ impl fmt::Display for DecodeUnsupportedStructure {
             self.obu_type.spec_name(),
             self.message
         )
-    }
-}
-
-pub(crate) fn plan_stream(
-    input: DecodeStreamInput<'_>,
-    options: &DecodeOptions,
-) -> Result<DecodeStreamPlan> {
-    let mut builder = PlanBuilder::new(input.parsed.format(), input.input_len_bytes, options)?;
-    match input.parsed {
-        ParsedBitstream::AnnexB(partial) => {
-            if let Some(error) = &partial.error {
-                return Err(payload_error(None, error));
-            }
-            for &obu in &partial.obus {
-                builder.push_parsed(obu, None)?;
-                if builder.first_unsupported.is_some() {
-                    break;
-                }
-            }
-            builder.finish(&[])
-        }
-        ParsedBitstream::Ivf(ivf) => {
-            if let Some(error) = &ivf.error {
-                return Err(DecodeError::MalformedSource {
-                    issue: issue_from_ivf_error(error),
-                });
-            }
-            if let Some(header) = ivf.header {
-                check_ivf_codec(header)?;
-            }
-            for parsed in &ivf.frames {
-                let frame = parsed.frame;
-                builder
-                    .limits
-                    .ensure(DecodeLimitName::MaxIvfFrameRecords, frame.index as u64 + 1)?;
-                if let Some(error) = &parsed.error {
-                    return Err(payload_error(Some(frame.index), error));
-                }
-                let context = Some(ivf_frame_context(frame));
-                for &obu in &parsed.obus {
-                    builder.push_parsed(obu, context)?;
-                }
-            }
-            builder.finish(&ivf.warnings)
-        }
     }
 }
 
@@ -1309,8 +1096,7 @@ impl PlanBuilder {
         })
     }
 
-    /// Stages roles until all payload envelopes parse. Returns an envelope error
-    /// separately so the caller can check the IVF codec before reporting it.
+    /// Stages roles until all payload envelopes parse.
     pub(super) fn read_obus(
         &mut self,
         bytes: &[u8],
@@ -1348,19 +1134,6 @@ impl PlanBuilder {
         }
         Ok(None)
     }
-
-    fn push_parsed(
-        &mut self,
-        obu: ObuEnvelope<'_>,
-        frame: Option<DecodeIvfFrameContext>,
-    ) -> Result<()> {
-        self.begin_obu()?;
-        if let Some(role) = self.classify(obu)? {
-            self.append(obu, role, frame);
-        }
-        Ok(())
-    }
-
     // Check the OBU limit before the cursor reads a potentially malformed envelope.
     fn begin_obu(&mut self) -> Result<()> {
         self.traversed_obu_count = self.traversed_obu_count.saturating_add(1);
@@ -1424,7 +1197,6 @@ impl PlanBuilder {
             role,
         ));
     }
-
     pub(super) fn finish(self, warnings: &[IvfWarning]) -> Result<DecodeStreamPlan> {
         if let Some(unsupported) = self.first_unsupported {
             return Err(DecodeError::UnsupportedStructure { unsupported });
@@ -1476,11 +1248,9 @@ fn classify_obu(
 ) -> Result<DecodePlannedObuRole> {
     let header = envelope.header;
     let obu_type = header.obu_type;
-
     if obu_type.is_reserved() {
         return Ok(DecodePlannedObuRole::Global);
     }
-
     if obu_type.requires_global_xlayer() && header.extended_layer_id != GLOBAL_XLAYER_ID {
         return unsupported(
             DecodeUnsupportedReason::InvalidLayerScope,
@@ -1511,12 +1281,10 @@ fn classify_obu(
     if obu_type == ObuType::TemporalDelimiter {
         return Ok(DecodePlannedObuRole::Global);
     }
-
     layer_filter.observe_envelope(envelope)?;
     if is_coded_frame_obu(obu_type) {
         layer_filter.check_operating_point_for_frame(header.extended_layer_id, envelope.offset)?;
     }
-
     if header.extended_layer_id != GLOBAL_XLAYER_ID
         && !layer_filter.is_xlayer_selected(header.extended_layer_id)
     {
@@ -1531,7 +1299,6 @@ fn classify_obu(
     {
         return Ok(DecodePlannedObuRole::UnselectedLayer);
     }
-
     match header.obu_type {
         ObuType::Padding => Ok(DecodePlannedObuRole::Global),
         _ if is_tile_group_continuation(&envelope) => Ok(DecodePlannedObuRole::FrameContinuation),
@@ -1567,8 +1334,7 @@ fn classify_obu(
     }
 }
 
-/// Finds the planned frame candidates again, in order, in the bytes the decode
-/// pass reads. Scanning every OBU once reproduces their plan indices.
+/// Finds the planned frame candidates again, in order, in the bytes the decode pass reads.
 pub(crate) struct CandidateScan {
     resume: u64,
     index: u64,
@@ -1587,18 +1353,15 @@ impl CandidateScan {
             layer_filter: ActiveLayerFilter::from_options(options),
         }
     }
-
     pub(crate) const fn layer_filter(&self) -> &ActiveLayerFilter {
         &self.layer_filter
     }
-
     pub(crate) fn finish_eof(&self, offset: ByteOffset) -> Result<()> {
         self.layer_filter
             .ensure_operating_point_at_eof(self.saw_any_frame, offset)
     }
 
-    /// The next frame candidate in `bytes`, one temporal unit, after the last
-    /// candidate found, counting OBUs and candidates against `limits`.
+    /// The next frame candidate in `bytes`, one temporal unit, after the last candidate found, counting OBUs and candidates against `limits`.
     pub(crate) fn next(
         &mut self,
         bytes: SourceBytes<'_>,
@@ -1644,8 +1407,7 @@ impl CandidateScan {
     }
 }
 
-/// The tile-group OBUs in `bytes` that continue `candidate`'s coded frame,
-/// skipping padding, up to the end of the candidate's IVF frame record.
+/// The tile-group OBUs in `bytes` that continue `candidate`'s coded frame, skipping padding, up to the end of the candidate's IVF frame record.
 pub(crate) fn tile_group_continuations<'a>(
     bytes: SourceBytes<'a>,
     candidate: &'a DecodePlannedObu,
@@ -1719,7 +1481,7 @@ pub(crate) fn issue_from_core_error(
         kind,
         rule_id: None,
         spec_section: None,
-        offset: core_error_offset(error),
+        offset: error.byte_offset(),
         frame_index,
         message: error.to_string(),
     }
@@ -1797,30 +1559,6 @@ fn ivf_error_frame_index(error: &IvfError) -> Option<usize> {
 fn ivf_warning_frame_index(warning: &IvfWarning) -> Option<usize> {
     match warning {
         IvfWarning::TrailingPartialFrameHeader { frame_index, .. } => Some(*frame_index),
-        _ => None,
-    }
-}
-
-fn core_error_offset(error: &splot_core::Error) -> Option<ByteOffset> {
-    match error {
-        splot_core::Error::UnexpectedEof { offset, .. }
-        | splot_core::Error::InvalidLeb128 { offset, .. }
-        | splot_core::Error::InvalidUvlc { offset, .. }
-        | splot_core::Error::InvalidNs { offset, .. }
-        | splot_core::Error::InvalidRg { offset, .. }
-        | splot_core::Error::InvalidQuantizerMatrix { offset, .. }
-        | splot_core::Error::InvalidObuHeader { offset, .. }
-        | splot_core::Error::InvalidTrailingBits { offset, .. }
-        | splot_core::Error::InvalidByteAlignment { offset, .. }
-        | splot_core::Error::InvalidSequenceHeader { offset, .. }
-        | splot_core::Error::InvalidTileParams { offset, .. }
-        | splot_core::Error::ObuSizeOutOfRange { offset, .. }
-        | splot_core::Error::InvalidObuExtension { offset, .. }
-        | splot_core::Error::ObuPayloadOutOfRange { offset, .. }
-        | splot_core::Error::InvalidLayerConfigRecord { offset, .. }
-        | splot_core::Error::InvalidAtlasSegment { offset, .. }
-        | splot_core::Error::InvalidPadding { offset, .. }
-        | splot_core::Error::InvalidMetadata { offset, .. } => Some(*offset),
         _ => None,
     }
 }

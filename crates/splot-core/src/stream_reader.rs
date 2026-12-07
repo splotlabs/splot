@@ -2,26 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Forward-only, `Read`-based temporal-unit demuxer (`INFRA-STREAMING-TU-READER`).
-//!
-//! [`TemporalUnitReader`] frames an AV2 bitstream into one temporal unit at a
-//! time over a [`std::io::Read`] source, so a consumer (e.g. the streaming
-//! validator) can bound peak input memory to a single unit instead of the whole
-//! file. It is **forward-only** — it never seeks — so it works on pipes and
-//! stdin, mirroring the dav2d Annex-B/Section-5 demuxers (which set `.seek =
-//! NULL`) and AVM's `obudec_read_temporal_unit`.
-//!
-//! Two container formats are framed, reusing the existing slice parsers:
-//!
-//! - **Annex B** ([`crate::annexb`]): each yielded unit is one OBU's bytes
-//!   (`[leb128 length ++ OBU]`), to be parsed at the carried absolute offset with
-//!   [`crate::annexb::parse_annex_b_obus_partial_at`]. Peak memory ≈ one OBU.
-//! - **IVF** ([`crate::ivf`]): each yielded unit is one frame payload, to be
-//!   parsed at the carried payload offset. Peak memory ≈ one frame.
-//!
-//! The reader never copies the whole stream and never allocates a unit larger
-//! than the configured per-unit cap (it returns [`ReaderError::UnitTooLarge`]
-//! instead). It stays in safe Rust by the push-then-drop discipline: each unit
-//! borrows the reused buffer and must be consumed before the next call.
 
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -35,8 +15,7 @@ use crate::span::ByteOffset;
 use crate::stream::BitstreamFormat;
 use crate::types::ObuType;
 
-/// Default per-unit byte cap (256 MiB), matching the IVF tooling frame cap. A
-/// declared unit larger than this is rejected rather than allocated.
+/// Default per-unit byte cap (256 MiB), matching the IVF tooling frame cap.
 pub const DEFAULT_MAX_UNIT_BYTES: usize = 256 * 1024 * 1024;
 
 const READ_CHUNK_BYTES: usize = 64 * 1024;
@@ -51,8 +30,7 @@ pub enum StreamUnit<'a> {
         /// `[leb128 length ++ OBU]` bytes for exactly this OBU.
         bytes: &'a [u8],
     },
-    /// One IVF frame payload. Parse with
-    /// [`crate::annexb::parse_annex_b_obus_partial_at`] at `payload_offset`.
+    /// One IVF frame payload.
     IvfFrame {
         /// Zero-based IVF frame index in file order.
         index: usize,
@@ -67,16 +45,14 @@ pub enum StreamUnit<'a> {
     IvfWarning(IvfWarning),
 }
 
-/// Where one temporal unit starts in the stream, for
-/// [`TemporalUnitReader::seek`].
+/// Where one temporal unit starts in the stream, for [`TemporalUnitReader::seek`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnitPosition {
     offset: u64,
     index: usize,
 }
 
-/// One whole temporal unit borrowed from the reader: an IVF frame payload, or
-/// the Annex B OBUs from one temporal delimiter up to the next.
+/// One whole temporal unit borrowed from the reader: an IVF frame payload, or the Annex B OBUs from one temporal delimiter up to the next.
 #[derive(Debug)]
 pub struct TemporalUnit<'a> {
     /// Zero-based index: the IVF frame record index, or the Annex B unit count.
@@ -85,14 +61,12 @@ pub struct TemporalUnit<'a> {
     pub pts: Option<u64>,
     /// Absolute offset of `bytes` in the stream.
     pub offset: ByteOffset,
-    /// The unit's OBUs (`[leb128 length ++ OBU]` each). Empty for an IVF frame
-    /// record with no payload.
+    /// The unit's OBUs (`[leb128 length ++ OBU]` each).
     pub bytes: &'a [u8],
 }
 
 impl TemporalUnit<'_> {
-    /// Where the unit starts; pass it to [`TemporalUnitReader::seek`] to read
-    /// the stream again from this unit.
+    /// Where the unit starts; pass it to [`TemporalUnitReader::seek`] to read the stream again from this unit.
     #[must_use]
     pub const fn position(&self) -> UnitPosition {
         let record_header = match self.pts {
@@ -134,8 +108,7 @@ pub fn is_random_access_point(unit: &[u8]) -> bool {
     false
 }
 
-/// An error that aborts streaming (as opposed to a malformed-but-reportable
-/// bitstream, which is delivered in-band as unit bytes the consumer parses).
+/// An error that aborts streaming (as opposed to a malformed-but-reportable bitstream, which is delivered in-band as unit bytes the consumer parses).
 #[derive(Debug, thiserror::Error)]
 pub enum ReaderError {
     /// A non-EOF I/O error from the underlying reader.
@@ -164,8 +137,7 @@ pub struct TemporalUnitReader<R: Read> {
     inner: R,
     /// Reused unit buffer; holds one OBU/frame at a time.
     buf: Vec<u8>,
-    /// Bytes read ahead (format probe / not yet consumed by unit logic). Drained
-    /// before reading from `inner`.
+    /// Bytes read ahead (format probe / not yet consumed by unit logic).
     pending: [u8; 4],
     pending_len: usize,
     pending_pos: usize,
@@ -219,8 +191,6 @@ impl<R: Read> TemporalUnitReader<R> {
         }
     }
 
-    /// Test-only: the reused buffer's current capacity, used to assert that peak
-    /// input memory stays bounded by the largest unit, not the stream size.
     #[cfg(test)]
     fn buf_capacity(&self) -> usize {
         self.buf.capacity()
@@ -353,8 +323,7 @@ impl<R: Read> TemporalUnitReader<R> {
         }))
     }
 
-    /// The IVF container warning that ended [`Self::next_temporal_unit`]: the
-    /// file stops inside a frame record header.
+    /// The IVF container warning that ended [`Self::next_temporal_unit`]: the file stops inside a frame record header.
     #[must_use]
     pub const fn ivf_warning(&self) -> Option<&IvfWarning> {
         self.warning.as_ref()
@@ -520,7 +489,6 @@ impl<R: Read> TemporalUnitReader<R> {
     /// Frames the next IVF frame payload (parsing the file header on first use).
     fn next_ivf_unit(&mut self) -> Result<Option<StreamUnit<'_>>, ReaderError> {
         self.read_ivf_header()?;
-
         self.buf.clear();
         let got = self.read_into_buf(IVF_FRAME_HEADER_SIZE)?;
         let Some(header) = self.buf.first_chunk::<IVF_FRAME_HEADER_SIZE>() else {
@@ -570,8 +538,7 @@ impl<R: Read> TemporalUnitReader<R> {
 }
 
 impl<R: Read + Seek> TemporalUnitReader<R> {
-    /// Moves the reader to a unit that [`Self::next_temporal_unit`] yielded
-    /// from this stream, so the next call yields that unit again.
+    /// Moves the reader to a unit that [`Self::next_temporal_unit`] yielded from this stream, so the next call yields that unit again.
     ///
     /// # Errors
     /// Returns [`ReaderError`] when the stream start cannot be read or the underlying seek fails.
@@ -598,14 +565,10 @@ mod tests {
     use super::*;
     use crate::ivf::{IvfHeader, write_ivf_header};
     use crate::test_support::ivf_with_frame;
-
-    /// A `Read` that hands out at most one byte per call, to stress cross-read
-    /// reassembly.
     struct OneByteAtATime<'a> {
         data: &'a [u8],
         pos: usize,
     }
-
     impl Read for OneByteAtATime<'_> {
         fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
             if out.is_empty() || self.pos >= self.data.len() {
@@ -616,7 +579,6 @@ mod tests {
             Ok(1)
         }
     }
-
     fn collect_annexb_units(data: &[u8]) -> Vec<(u64, Vec<u8>)> {
         let mut reader = TemporalUnitReader::new(data);
         let mut out = Vec::new();
@@ -625,7 +587,6 @@ mod tests {
         }
         out
     }
-
     #[test]
     fn annexb_yields_each_obu_with_base_offset() {
         let data = [0x01, 0x08, 0x02, 0x04, 0xAB];
@@ -635,11 +596,8 @@ mod tests {
             vec![(0, vec![0x01, 0x08]), (2, vec![0x02, 0x04, 0xAB])]
         );
     }
-
-    /// Two temporal units: a delimiter and a one-byte sequence header each.
     const TWO_ANNEX_B_UNITS: [u8; 10] =
         [0x01, 0x08, 0x02, 0x04, 0xAB, 0x01, 0x08, 0x02, 0x04, 0xCD];
-
     fn collect_temporal_units<R: Read>(reader: &mut TemporalUnitReader<R>) -> Vec<(u64, Vec<u8>)> {
         let mut out = Vec::new();
         while let Some(unit) = reader.next_temporal_unit().unwrap() {
@@ -648,7 +606,6 @@ mod tests {
         }
         out
     }
-
     #[test]
     fn annexb_obus_group_into_temporal_units() {
         let expected = vec![
@@ -663,21 +620,18 @@ mod tests {
         });
         assert_eq!(collect_temporal_units(&mut trickled), expected);
     }
-
     #[test]
     fn temporal_unit_into_keeps_the_next_annex_b_delimiter() {
         let mut reader = TemporalUnitReader::new(&TWO_ANNEX_B_UNITS[..]);
         let mut owned = Vec::new();
         let first = reader.next_temporal_unit_into(&mut owned).unwrap().unwrap();
         let second = reader.next_temporal_unit().unwrap().unwrap();
-
         assert_eq!(first.bytes, &TWO_ANNEX_B_UNITS[..5]);
         assert_eq!(
             (second.index, second.offset.get(), second.bytes),
             (1, 5, &TWO_ANNEX_B_UNITS[5..])
         );
     }
-
     #[test]
     fn annexb_temporal_unit_over_cap_is_error() {
         let mut reader = TemporalUnitReader::with_max_unit_bytes(&TWO_ANNEX_B_UNITS[..], 4);
@@ -686,7 +640,6 @@ mod tests {
             Err(ReaderError::UnitTooLarge { declared: 5, .. })
         ));
     }
-
     #[test]
     fn seek_reads_a_unit_again_in_both_formats() {
         let mut ivf = ivf_with_frame(&[0x01, 0x08, 0x02, 0x04, 0xAB]);
@@ -712,13 +665,11 @@ mod tests {
             assert!(fresh.next_temporal_unit().unwrap().is_none());
         }
     }
-
     #[test]
     fn annexb_clean_eof_yields_none() {
         let mut reader = TemporalUnitReader::new(&[][..]);
         assert!(reader.next_unit().unwrap().is_none());
     }
-
     #[test]
     fn reused_buffer_stays_bounded_by_largest_unit() {
         let data: Vec<u8> = [0x01u8, 0x08].repeat(1000);
@@ -735,7 +686,6 @@ mod tests {
             data.len()
         );
     }
-
     #[test]
     fn declared_large_but_truncated_unit_does_not_eagerly_allocate() {
         let mut data = vec![0x80, 0x80, 0x80, 0x64]; // leb128(200 MiB)
@@ -748,7 +698,6 @@ mod tests {
             reader.buf_capacity()
         );
     }
-
     #[test]
     fn ivf_declared_large_but_truncated_frame_does_not_eagerly_allocate() {
         let mut data = Vec::new();
@@ -768,12 +717,10 @@ mod tests {
             reader.buf_capacity()
         );
     }
-
     #[test]
     fn annexb_one_byte_at_a_time_matches_whole_buffer() {
         let data = [0x01, 0x08, 0x02, 0x04, 0xAB];
         let whole = collect_annexb_units(&data);
-
         let mut reader = TemporalUnitReader::new(OneByteAtATime {
             data: &data,
             pos: 0,
@@ -784,14 +731,12 @@ mod tests {
         }
         assert_eq!(whole, chunked);
     }
-
     #[test]
     fn annexb_truncated_payload_yields_partial_tail() {
         let data = [0x05, 0x08];
         let units = collect_annexb_units(&data);
         assert_eq!(units, vec![(0, vec![0x05, 0x08])]);
     }
-
     #[test]
     fn ivf_yields_frame_payload_with_offset() {
         let payload = [0x01, 0x08];
@@ -814,7 +759,6 @@ mod tests {
         assert!(reader.next_unit().unwrap().is_none());
         assert_eq!(reader.last_ivf_payload(), None);
     }
-
     #[test]
     fn ivf_short_reads_reassemble_a_frame_across_chunk_boundaries() {
         let expected: Vec<u8> = (0..=u8::MAX).cycle().take(READ_CHUNK_BYTES + 3).collect();
@@ -830,7 +774,6 @@ mod tests {
         ));
         assert!(reader.next_unit().unwrap().is_none());
     }
-
     #[test]
     fn transferred_ivf_payload_belongs_to_the_destination() {
         let mut data = ivf_with_frame(&[1, 2]);
@@ -846,7 +789,6 @@ mod tests {
         assert_eq!(reader.last_ivf_payload(), Some([3].as_slice()));
         assert_eq!(first.bytes, &[1, 2]);
     }
-
     #[test]
     fn ivf_truncated_initial_frame_header_is_error() {
         let mut data = Vec::new();
@@ -863,7 +805,6 @@ mod tests {
             }) if offset == ByteOffset::new(data.len() as u64)
         ));
     }
-
     #[test]
     fn ivf_trailing_partial_header_after_frame_is_warning() {
         let mut data = ivf_with_frame(&[0x01, 0x08]);
@@ -884,7 +825,6 @@ mod tests {
         ));
         assert_eq!(reader.last_ivf_payload(), None);
         assert!(reader.next_unit().unwrap().is_none());
-
         let mut grouped = TemporalUnitReader::new(&data[..]);
         assert!(grouped.next_temporal_unit().unwrap().is_some());
         assert!(grouped.ivf_warning().is_none());
@@ -894,7 +834,6 @@ mod tests {
             Some(IvfWarning::TrailingPartialFrameHeader { frame_index: 1, .. })
         ));
     }
-
     #[test]
     fn annexb_unit_over_cap_is_error() {
         let mut data = Vec::new();
@@ -911,7 +850,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn ivf_truncated_frame_payload_is_error() {
         let mut data = ivf_with_frame(&[0x01, 0x08]);
@@ -935,7 +873,6 @@ mod tests {
             }) if offset == ByteOffset::new(data.len() as u64)
         ));
     }
-
     #[test]
     fn ivf_yields_each_obu_of_a_multi_obu_frame_as_one_payload() {
         let data = ivf_with_frame(&[0x01, 0x08, 0x02, 0x04, 0xAB]);
@@ -953,9 +890,6 @@ mod tests {
 mod proptests {
     use super::*;
     use proptest::prelude::*;
-
-    /// Drains a reader to exhaustion (bounded), asserting that it never panics
-    /// and always terminates, and that a seek reads each temporal unit again.
     fn drain(data: &[u8]) {
         let mut reader = TemporalUnitReader::new(data);
         for _ in 0..100_000 {
@@ -974,15 +908,11 @@ mod proptests {
             assert!(matches!(reader.next_temporal_unit(), Ok(Some(unit)) if unit.bytes == bytes));
         }
     }
-
     proptest! {
-        /// The reader must never panic on arbitrary input.
         #[test]
         fn reader_never_panics(data in proptest::collection::vec(any::<u8>(), 0..2048)) {
             drain(&data);
         }
-
-        /// The IVF branch must never panic on arbitrary DKIF-prefixed input.
         #[test]
         fn ivf_reader_never_panics(tail in proptest::collection::vec(any::<u8>(), 0..2048)) {
             let mut data = Vec::with_capacity(IVF_SIGNATURE.len() + tail.len());

@@ -2,15 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 § 5.18.2 intra coding-mode and film-grain tail after CCSO.
-//!
-//! `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2` defines the field order.
-//! Intra reference/skip/global-motion fields are inferred without bits; film grain
-//! depends on the output and sequence flags. Reference-buffer grain loading and
-//! reconstruction are handled by the caller.
 
 use crate::bitio::BitReader;
 use crate::error::Result;
-use crate::syntax::{NoopObserver, SyntaxObserver, SyntaxReader};
+use crate::syntax::{SyntaxObserver, SyntaxReader};
 
 /// `TxMode` (AV2 v1.0.0 § 5.18.8.1, mirror :7634).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,11 +35,9 @@ impl TxMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct FilmGrainConfig {
-    /// `apply_grain`. Inferred `0` when `!film_grain_params_present` or neither output
-    /// flag is set; inferred `1` for a single-picture header; otherwise read `f(1)`.
+    /// `apply_grain`.
     pub apply_grain: bool,
-    /// `fgm_id` (`f(3)`), present only when `apply_grain` (selects the loaded model
-    /// slot via `load_grain_model( fgm_id )`).
+    /// `fgm_id` (`f(3)`), present only when `apply_grain` (selects the loaded model slot via `load_grain_model( fgm_id )`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fgm_id: Option<u8>,
     /// `grain_seed` (`f(16)`), present only when `apply_grain`.
@@ -52,28 +45,23 @@ pub struct FilmGrainConfig {
     pub grain_seed: Option<u16>,
 }
 
-/// Parsed § 5.18.2 intra-tail structures (AV2 v1.0.0 § 5.18.2,
-/// `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`, mirror :5307-5341).
+/// Parsed § 5.18.2 intra-tail structures (AV2 v1.0.0 § 5.18.2, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`, mirror :5307-5341).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FrameHeaderTail {
     /// `TxMode` from `read_tx_mode()` (§ 5.18.8.1).
     pub tx_mode: TxMode,
-    /// `reference_select` from `frame_reference_mode()` (§ 5.18.8.3): always `false`
-    /// (`0`) on the intra path (no bit read).
+    /// `reference_select` from `frame_reference_mode()` (§ 5.18.8.3): always `false` (`0`) on the intra path (no bit read).
     pub reference_select: bool,
-    /// `skip_mode_present` from `skip_mode_params()` (§ 5.18.8.2): always `false` (`0`)
-    /// on the intra path (`skipModeAllowed == 0`, no bit read).
+    /// `skip_mode_present` from `skip_mode_params()` (§ 5.18.8.2): always `false` (`0`) on the intra path (`skipModeAllowed == 0`, no bit read).
     pub skip_mode_present: bool,
     /// `allow_bawp` (mirror :5313): always `false` on the intra path (no bit read).
     pub allow_bawp: bool,
-    /// `allow_warpmv_mode` (mirror :5327): always `false` on the intra path (no bit
-    /// read).
+    /// `allow_warpmv_mode` (mirror :5327): always `false` on the intra path (no bit read).
     pub allow_warpmv_mode: bool,
     /// `reduced_tx_set` (`f(2)`, mirror :5337), always read.
     pub reduced_tx_set: u8,
-    /// `use_global_motion` from `global_motion_params()` (§ 5.18.9.1): always `false`
-    /// on the intra path (the structure returns before reading it, mirror :7792).
+    /// `use_global_motion` from `global_motion_params()` (§ 5.18.9.1): always `false` on the intra path (the structure returns before reading it, mirror :7792).
     pub use_global_motion: bool,
     /// Parsed `film_grain_config()` (§ 5.18.10.1).
     pub film_grain: FilmGrainConfig,
@@ -84,11 +72,9 @@ pub struct FrameHeaderTail {
 pub struct FrameTailInput {
     /// `CodedLossless`, gating `read_tx_mode()` (§ 5.18.8.1).
     pub coded_lossless: bool,
-    /// `film_grain_params_present` (§ 5.4.1), gating `film_grain_config()`'s
-    /// `apply_grain` derivation.
+    /// `film_grain_params_present` (§ 5.4.1), gating `film_grain_config()`'s `apply_grain` derivation.
     pub film_grain_params_present: bool,
-    /// `single_picture_header_flag` (§ 5.4.1): forces `apply_grain = 1` when grain is
-    /// present (mirror :8169).
+    /// `single_picture_header_flag` (§ 5.4.1): forces `apply_grain = 1` when grain is present (mirror :8169).
     pub single_picture_header_flag: bool,
     /// `immediate_output_frame` (§ 5.18.2): part of the `apply_grain` output gate.
     pub immediate_output_frame: bool,
@@ -101,9 +87,7 @@ pub struct FrameTailInput {
 /// # Errors
 /// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends before `tx_mode_select` can be read.
 pub fn read_tx_mode(reader: &mut BitReader<'_>, coded_lossless: bool) -> Result<TxMode> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    read_tx_mode_with_reader(&mut sr, coded_lossless)
+    SyntaxReader::with_noop(reader, |sr| read_tx_mode_with_reader(sr, coded_lossless))
 }
 
 pub(crate) fn read_tx_mode_with_reader<O: SyntaxObserver>(
@@ -125,8 +109,7 @@ pub(crate) fn read_tx_mode_with_reader<O: SyntaxObserver>(
     })
 }
 
-/// Parses `film_grain_config()` (AV2 v1.0.0 § 5.18.10.1, mirror :8163) on a path where
-/// `apply_grain` is determined by the given inputs.
+/// Parses `film_grain_config()` (AV2 v1.0.0 § 5.18.10.1, mirror :8163) on a path where `apply_grain` is determined by the given inputs.
 ///
 /// # Errors
 /// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) if the payload ends before a needed `apply_grain` / `fgm_id` / `grain_seed` field can be read.
@@ -134,9 +117,7 @@ pub fn parse_film_grain_config(
     reader: &mut BitReader<'_>,
     input: &FrameTailInput,
 ) -> Result<FilmGrainConfig> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_film_grain_config_with_reader(&mut sr, *input)
+    SyntaxReader::with_noop(reader, |sr| parse_film_grain_config_with_reader(sr, *input))
 }
 
 pub(crate) fn parse_film_grain_config_with_reader<O: SyntaxObserver>(
@@ -153,23 +134,22 @@ pub(crate) fn parse_film_grain_config_with_reader<O: SyntaxObserver>(
                 false,
             );
             false
-        } else if input.single_picture_header_flag {
-            sr.inferred_bool("apply_grain", "single_picture_header_flag", true);
-            true
         } else {
-            sr.read_flag("apply_grain")?
+            sr.read_flag_or(
+                !input.single_picture_header_flag,
+                "apply_grain",
+                "single_picture_header_flag",
+                true,
+            )?
         };
-
         let (fgm_id, grain_seed) = if apply_grain {
             let fgm_id = sr.read_bits_u8("fgm_id", 3)?;
             let grain_seed = sr.read_bits("grain_seed", 16)? as u16;
             (Some(fgm_id), Some(grain_seed))
         } else {
-            sr.absent("fgm_id", "!apply_grain");
-            sr.absent("grain_seed", "!apply_grain");
+            sr.absents("!apply_grain", &["fgm_id", "grain_seed"]);
             (None, None)
         };
-
         Ok(FilmGrainConfig {
             apply_grain,
             fgm_id,
@@ -186,9 +166,7 @@ pub fn parse_intra_tail(
     reader: &mut BitReader<'_>,
     input: &FrameTailInput,
 ) -> Result<FrameHeaderTail> {
-    let mut noop = NoopObserver;
-    let mut sr = SyntaxReader::new(reader, &mut noop);
-    parse_intra_tail_with_reader(&mut sr, *input)
+    SyntaxReader::with_noop(reader, |sr| parse_intra_tail_with_reader(sr, *input))
 }
 
 pub(crate) fn parse_intra_tail_with_reader<O: SyntaxObserver>(
@@ -203,7 +181,6 @@ pub(crate) fn parse_intra_tail_with_reader<O: SyntaxObserver>(
     let reduced_tx_set = sr.read_bits_u8("reduced_tx_set", 2)?;
     let use_global_motion = false;
     let film_grain = parse_film_grain_config_with_reader(sr, input)?;
-
     Ok(FrameHeaderTail {
         tx_mode,
         reference_select,
@@ -221,14 +198,10 @@ mod tests {
     use super::*;
     use crate::error::Error;
     use crate::span::ByteOffset;
-
     use crate::test_bits::Bits;
-
     fn reader(bytes: &[u8]) -> BitReader<'_> {
         BitReader::new(bytes, ByteOffset::new(0))
     }
-
-    /// A representative output intra frame with grain present and not single-picture.
     fn base_input() -> FrameTailInput {
         FrameTailInput {
             coded_lossless: false,
@@ -238,30 +211,26 @@ mod tests {
             implicit_output_frame: false,
         }
     }
-
     #[test]
     fn read_tx_mode_lossless_reads_no_bits() {
         let mut r = reader(&[]);
         assert_eq!(read_tx_mode(&mut r, true).unwrap(), TxMode::Only4x4);
         assert_eq!(r.consumed_bits(), 0);
     }
-
     #[test]
     fn read_tx_mode_select_and_largest() {
         let mut select_bits = Bits::default();
-        select_bits.bit(1); // tx_mode_select = 1
+        select_bits.bit(1);
         let select = select_bits.into_bytes();
         let mut r = reader(&select);
         assert_eq!(read_tx_mode(&mut r, false).unwrap(), TxMode::Select);
         assert_eq!(r.consumed_bits(), 1);
-
         let mut largest_bits = Bits::default();
-        largest_bits.bit(0); // tx_mode_select = 0
+        largest_bits.bit(0);
         let largest = largest_bits.into_bytes();
         let mut r = reader(&largest);
         assert_eq!(read_tx_mode(&mut r, false).unwrap(), TxMode::Largest);
     }
-
     #[test]
     fn read_tx_mode_eof_is_error() {
         let mut r = reader(&[]);
@@ -270,7 +239,6 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn film_grain_config_no_grain_present_infers_apply_grain_zero() {
         let mut input = base_input();
@@ -282,7 +250,6 @@ mod tests {
         assert_eq!(fg.grain_seed, None);
         assert_eq!(r.consumed_bits(), 0);
     }
-
     #[test]
     fn film_grain_config_non_output_frame_infers_apply_grain_zero() {
         let mut input = base_input();
@@ -293,14 +260,12 @@ mod tests {
         assert!(!fg.apply_grain);
         assert_eq!(r.consumed_bits(), 0);
     }
-
     #[test]
     fn film_grain_config_single_picture_infers_apply_grain_one_then_reads_id_and_seed() {
         let mut input = base_input();
         input.single_picture_header_flag = true;
         let mut bits = Bits::default();
-        bits.f(5, 3); // fgm_id = 5
-        bits.f(0xBEEF, 16); // grain_seed = 0xBEEF
+        crate::test_bits::tbits! { bits; f(5, 3), f(0xBEEF, 16) }
         let data = bits.into_bytes();
         let mut r = reader(&data);
         let fg = parse_film_grain_config(&mut r, &input).unwrap();
@@ -309,14 +274,11 @@ mod tests {
         assert_eq!(fg.grain_seed, Some(0xBEEF));
         assert_eq!(r.consumed_bits(), 19); // 3 + 16, no apply_grain bit
     }
-
     #[test]
     fn film_grain_config_reads_apply_grain_bit_then_fields() {
         let input = base_input(); // present, output, not single-picture -> apply_grain f(1)
         let mut bits = Bits::default();
-        bits.bit(1); // apply_grain = 1
-        bits.f(2, 3); // fgm_id = 2
-        bits.f(0x1234, 16); // grain_seed
+        crate::test_bits::tbits! { bits; bit(1), f(2, 3), f(0x1234, 16) }
         let data = bits.into_bytes();
         let mut r = reader(&data);
         let fg = parse_film_grain_config(&mut r, &input).unwrap();
@@ -325,12 +287,11 @@ mod tests {
         assert_eq!(fg.grain_seed, Some(0x1234));
         assert_eq!(r.consumed_bits(), 20); // 1 + 3 + 16
     }
-
     #[test]
     fn film_grain_config_apply_grain_zero_when_bit_clear() {
         let input = base_input();
         let mut bits = Bits::default();
-        bits.bit(0); // apply_grain = 0
+        bits.bit(0);
         let data = bits.into_bytes();
         let mut r = reader(&data);
         let fg = parse_film_grain_config(&mut r, &input).unwrap();
@@ -338,14 +299,11 @@ mod tests {
         assert_eq!(fg.fgm_id, None);
         assert_eq!(r.consumed_bits(), 1);
     }
-
     #[test]
     fn film_grain_config_eof_inside_seed_is_error() {
         let input = base_input();
         let mut bits = Bits::default();
-        bits.bit(1); // apply_grain = 1
-        bits.f(0, 3); // fgm_id
-        bits.f(0, 8); // only 8 of 16 grain_seed bits
+        crate::test_bits::tbits! { bits; bit(1), f(0, 3), f(0, 8) }
         let data = bits.into_bytes();
         let mut r = reader(&data);
         assert!(matches!(
@@ -353,16 +311,11 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn parse_intra_tail_full_lossy_with_grain() {
         let input = base_input();
         let mut bits = Bits::default();
-        bits.bit(1); // tx_mode_select = 1 -> Select
-        bits.f(2, 2); // reduced_tx_set = 2
-        bits.bit(1); // apply_grain = 1
-        bits.f(7, 3); // fgm_id = 7
-        bits.f(0xABCD, 16); // grain_seed
+        crate::test_bits::tbits! { bits; bit(1), f(2, 2), bit(1), f(7, 3), f(0xABCD, 16) }
         let data = bits.into_bytes();
         let mut r = reader(&data);
         let tail = parse_intra_tail(&mut r, &input).unwrap();
@@ -378,14 +331,13 @@ mod tests {
         assert_eq!(tail.film_grain.grain_seed, Some(0xABCD));
         assert_eq!(r.consumed_bits(), 23);
     }
-
     #[test]
     fn parse_intra_tail_lossless_skips_tx_bit_and_no_grain() {
         let mut input = base_input();
         input.coded_lossless = true;
         input.film_grain_params_present = false;
         let mut bits = Bits::default();
-        bits.f(0, 2); // reduced_tx_set = 0
+        bits.f(0, 2);
         let data = bits.into_bytes();
         let mut r = reader(&data);
         let tail = parse_intra_tail(&mut r, &input).unwrap();
@@ -394,7 +346,6 @@ mod tests {
         assert!(!tail.film_grain.apply_grain);
         assert_eq!(r.consumed_bits(), 2);
     }
-
     #[test]
     fn parse_intra_tail_eof_at_tx_mode_select_is_error() {
         let input = base_input(); // coded_lossless == false
@@ -404,7 +355,6 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
     }
-
     #[test]
     fn parse_intra_tail_eof_at_reduced_tx_set_is_error() {
         let mut input = base_input();
@@ -422,9 +372,7 @@ mod proptests {
     use super::*;
     use crate::span::ByteOffset;
     use proptest::prelude::*;
-
     proptest! {
-        /// The intra-tail parser must never panic on arbitrary input.
         #[test]
         fn parse_intra_tail_never_panics(
             data in proptest::collection::vec(any::<u8>(), 0..32),

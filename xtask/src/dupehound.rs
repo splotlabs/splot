@@ -3,11 +3,9 @@
 
 //! Duplicate-code budget gate (`cargo xtask check-duplication`).
 //!
-//! Checks production duplicate lines against `tools/dupehound/budget.toml`.
-//! Test bodies and source test-module files are excluded.
+//! Checks production duplicate lines against `tools/dupehound/budget.toml`. Test bodies and source test-module files are excluded.
 //!
-//! CI installs the pinned `dupehound` version. Local runs skip the check with
-//! an installation hint when the binary is absent.
+//! CI installs the pinned `dupehound` version. Local runs skip the check with an installation hint when the binary is absent.
 
 use std::path::Path;
 use std::process::Command;
@@ -41,8 +39,7 @@ struct ScanScore {
     deletable_lines: u64,
 }
 
-/// Runs the duplicate-code budget gate. Skips (returning `Ok`) when `dupehound`
-/// is not installed; CI installs it, so CI always enforces the ceiling.
+/// Runs the duplicate-code budget gate. Skips (returning `Ok`) when `dupehound` is not installed; CI installs it, so CI always enforces the ceiling.
 pub(crate) fn check_duplication(root: &Path) -> Result<()> {
     if !tool_available("dupehound") {
         eprintln!(
@@ -51,7 +48,6 @@ pub(crate) fn check_duplication(root: &Path) -> Result<()> {
         );
         return Ok(());
     }
-
     let budget = read_budget(root)?;
     let report = scan(root)?;
     let message = enforce_budget(report.score.deletable_lines, budget.max_deletable_lines)?;
@@ -82,17 +78,13 @@ fn scan(root: &Path) -> Result<ScanReport> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-
     serde_json::from_slice(&output.stdout)
         .with_context(|| format!("failed to parse JSON from `{display}`"))
 }
 
 /// Compares the measured deletable-line count against the committed ceiling.
 ///
-/// Fails when `actual` exceeds `ceiling` (an aggregate regression); otherwise
-/// returns an `ok` message that, when under budget, nudges the ratchet down.
-/// Kept pure (no I/O) so the threshold logic is unit-tested without invoking
-/// `dupehound`.
+/// Fails when `actual` exceeds `ceiling` (an aggregate regression); otherwise returns an `ok` message that, when under budget, nudges the ratchet down. Kept pure (no I/O) so the threshold logic is unit-tested without invoking `dupehound`.
 fn enforce_budget(actual: u64, ceiling: u64) -> Result<String> {
     if actual > ceiling {
         bail!(
@@ -119,7 +111,6 @@ fn enforce_budget(actual: u64, ceiling: u64) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::enforce_budget;
-
     #[test]
     fn over_budget_is_rejected() {
         let result = enforce_budget(101, 100);
@@ -128,7 +119,6 @@ mod tests {
         assert!(msg.contains("exceed the budget of 100"), "{msg}");
         assert!(msg.contains("+1 over"), "{msg}");
     }
-
     #[test]
     fn at_budget_passes() {
         for (actual, ceiling) in [(100_u64, 100_u64), (0, 0)] {
@@ -138,7 +128,6 @@ mod tests {
             assert!(msg.contains("at budget"), "{msg}");
         }
     }
-
     #[test]
     fn under_budget_passes_and_nudges_ratchet() {
         let result = enforce_budget(90, 100);

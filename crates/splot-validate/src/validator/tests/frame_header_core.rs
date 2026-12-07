@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 pub(in crate::validator::tests) const BRIDGE_HEADER: u8 = 0x4C;
@@ -53,65 +55,53 @@ impl FrameCoreSeq {
 
 pub(in crate::validator::tests) fn frame_core_seq_payload(o: FrameCoreSeq) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.uvlc(o.seq_id);
-    bits.zeros(6);
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(o.seq_id), zeros(6) }
     if o.bounded_tile_config {
-        bits.f(22, 5);
-        bits.bit(0);
+        crate::validator::tests::fixtures::tbits! { bits; f(22, 5), bit(0) }
     } else {
         bits.f(0, 5);
     }
-    bits.uvlc(0);
-    bits.uvlc(0);
-    bits.f(0, 3);
-    bits.bit(u8::from(o.still_picture));
-    bits.f(o.max_tlayer_id, 2);
-    bits.f(o.max_mlayer_id, 3);
+    crate::validator::tests::fixtures::tbits! { bits; uvlc(0), uvlc(0), f(0, 3) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(o.still_picture)) }
+    crate::validator::tests::fixtures::tbits! { bits; f(o.max_tlayer_id, 2) }
+    crate::validator::tests::fixtures::tbits! { bits; f(o.max_mlayer_id, 3) }
     if o.max_mlayer_id > 0 {
         bits.f(o.max_mlayer_id, ceil_log2_u32(o.max_mlayer_id + 1));
     }
-    bits.bit(1);
-    bits.f(o.frame_width_bits_minus_1, 4);
-    bits.f(o.frame_height_bits_minus_1, 4);
-    bits.f(o.max_frame_width_minus_1, o.frame_width_bits_minus_1 + 1);
-    bits.f(o.max_frame_height_minus_1, o.frame_height_bits_minus_1 + 1);
-    bits.zeros(3);
+    crate::validator::tests::fixtures::tbits! { bits; bit(1) }
+    crate::validator::tests::fixtures::tbits! { bits; f(o.frame_width_bits_minus_1, 4) }
+    crate::validator::tests::fixtures::tbits! { bits; f(o.frame_height_bits_minus_1, 4) }
+    crate::validator::tests::fixtures::tbits! { bits; f(o.max_frame_width_minus_1, o.frame_width_bits_minus_1 + 1) }
+    crate::validator::tests::fixtures::tbits! { bits; f(o.max_frame_height_minus_1, o.frame_height_bits_minus_1 + 1) }
+    crate::validator::tests::fixtures::tbits! { bits; zeros(3) }
     if o.max_mlayer_id > 0 {
         bits.bit(0);
     }
     if o.max_tlayer_id > 0 {
         bits.bit(0);
     }
-    bits.zeros(21);
-    bits.f(o.order_hint_bits_minus_1, 4);
-    bits.bit(0);
-    bits.bit(1);
-    bits.bit(u8::from(o.explicit_ref_frame_map));
-    bits.bit(1);
-    bits.f(o.num_ref_frames_minus_1, 4);
-    bits.f(o.long_term_frame_id_bits, 3);
-    bits.zeros(16);
-    bits.bit(u8::from(o.enable_bru));
-    bits.zeros(4);
-    bits.bit(u8::from(o.enable_short_refresh_frame_flags));
-    bits.bit(1);
-    bits.bit(1);
-    bits.zeros(12);
-    bits.bit(1);
-    bits.zeros(10);
-    bits.bit(u8::from(o.enable_ccso));
+    crate::validator::tests::fixtures::tbits! { bits; zeros(21) }
+    crate::validator::tests::fixtures::tbits! { bits; f(o.order_hint_bits_minus_1, 4) }
+    crate::validator::tests::fixtures::tbits! { bits; raw("01") }
+    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(o.explicit_ref_frame_map)) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(1), f(o.num_ref_frames_minus_1, 4) }
+    crate::validator::tests::fixtures::tbits! { bits; f(o.long_term_frame_id_bits, 3) }
+    crate::validator::tests::fixtures::tbits! { bits; zeros(16), bit(u8::from(o.enable_bru)) }
+    crate::validator::tests::fixtures::tbits! { bits; zeros(4) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(o.enable_short_refresh_frame_flags)) }
+    crate::validator::tests::fixtures::tbits! { bits; raw("11"), zeros(12), bit(1), zeros(10) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(o.enable_ccso)) }
     if o.enable_ccso {
         bits.bit(0);
     }
     bits.zeros(4);
     if o.bounded_tile_config {
-        bits.bit(1);
-        bits.bit(0);
+        bits.raw("10");
         extensible_obu_tail(&mut bits);
         return bits.into_bytes();
     }
-    bits.bit(0);
-    bits.bit(u8::from(o.film_grain_params_present));
+    crate::validator::tests::fixtures::tbits! { bits; bit(0) }
+    crate::validator::tests::fixtures::tbits! { bits; bit(u8::from(o.film_grain_params_present)) }
     extensible_obu_tail(&mut bits);
     bits.into_bytes()
 }
@@ -128,8 +118,7 @@ pub(in crate::validator::tests) fn intra_structure_tail(fb: &mut Bits, col_incre
     for _ in 0..col_increment_bits {
         fb.bit(0);
     }
-    fb.f(100, 9);
-    fb.zeros(5);
+    crate::validator::tests::fixtures::tbits! { fb; f(100, 9), zeros(5) }
 }
 
 #[test]
@@ -150,9 +139,7 @@ fn frame_header_core_batch_1() {
             ..FrameCoreSeq::base()
         });
         let mut fb = Bits::default();
-        fb.uvlc(0);
-        fb.f(6, 3);
-        fb.zeros(17);
+        crate::validator::tests::fixtures::tbits! { fb; uvlc(0), f(6, 3), zeros(17) }
         data.extend(annex_b_obu(BRIDGE_HEADER, &fb.into_bytes()));
         assert_err(
             &validate(&data),
@@ -162,15 +149,9 @@ fn frame_header_core_batch_1() {
     {
         let mut data = td_and_frame_core_seq(FrameCoreSeq::base());
         let mut fb = Bits::default();
-        fb.bit(1);
-        fb.uvlc(0);
-        fb.uvlc(0);
-        fb.bit(0);
-        fb.bit(1);
-        fb.f(0, 1);
-        fb.f(256 - 1, 8);
-        fb.f(8 - 1, 8);
-        fb.zeros(3);
+        crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), raw("01") }
+        crate::validator::tests::fixtures::tbits! { fb; f(0, 1), f(256 - 1, 8), f(8 - 1, 8) }
+        crate::validator::tests::fixtures::tbits! { fb; zeros(3) }
         intra_structure_tail(&mut fb, 1);
         data.extend(annex_b_obu(CLK_HEADER, &fb.into_bytes()));
         assert_err(
@@ -181,15 +162,9 @@ fn frame_header_core_batch_1() {
     {
         let mut data = td_and_frame_core_seq(FrameCoreSeq::base());
         let mut fb = Bits::default();
-        fb.bit(1);
-        fb.uvlc(0);
-        fb.uvlc(0);
-        fb.bit(0);
-        fb.bit(1);
-        fb.f(0, 1);
-        fb.f(16 - 1, 8);
-        fb.f(16 - 1, 8);
-        fb.zeros(3);
+        crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), raw("01") }
+        crate::validator::tests::fixtures::tbits! { fb; f(0, 1), f(16 - 1, 8), f(16 - 1, 8) }
+        crate::validator::tests::fixtures::tbits! { fb; zeros(3) }
         intra_structure_tail(&mut fb, 0);
         data.extend(annex_b_obu(CLK_HEADER, &fb.into_bytes()));
         assert_no_err(
@@ -203,15 +178,9 @@ fn frame_header_core_batch_1() {
             ..FrameCoreSeq::base()
         });
         let mut fb = Bits::default();
-        fb.bit(1);
-        fb.uvlc(0);
-        fb.uvlc(0);
-        fb.bit(0);
-        fb.bit(1);
-        fb.f(0, 1);
-        fb.f(256 - 1, 8);
-        fb.f(8 - 1, 8);
-        fb.zeros(3);
+        crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), raw("01") }
+        crate::validator::tests::fixtures::tbits! { fb; f(0, 1), f(256 - 1, 8), f(8 - 1, 8) }
+        crate::validator::tests::fixtures::tbits! { fb; zeros(3) }
         intra_structure_tail(&mut fb, 1);
         data.extend(annex_b_obu(CLK_HEADER, &fb.into_bytes()));
         assert_err(
@@ -226,17 +195,11 @@ pub(in crate::validator::tests) fn frame_with_ccso_plane0(
     ccso_max_band_log2: u32,
 ) -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.zeros(6);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), zeros(6) }
     intra_structure_tail(&mut fb, 0);
-    fb.bit(1);
-    fb.bit(1);
-    fb.zeros(5);
-    fb.f(ccso_ext_filter, 3);
-    fb.bit(0);
-    fb.f(ccso_max_band_log2, 2);
+    crate::validator::tests::fixtures::tbits! { fb; raw("11"), zeros(5) }
+    crate::validator::tests::fixtures::tbits! { fb; f(ccso_ext_filter, 3), bit(0) }
+    crate::validator::tests::fixtures::tbits! { fb; f(ccso_max_band_log2, 2) }
     let max_band = 1u32 << ccso_max_band_log2;
     for _ in 0..(3 * 3 * max_band) {
         fb.bit(0);
@@ -269,16 +232,9 @@ fn frame_header_core_batch_2() {
     }
     {
         let mut fb = Bits::default();
-        fb.bit(1);
-        fb.uvlc(0);
-        fb.uvlc(0);
-        fb.zeros(6);
+        crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), zeros(6) }
         intra_structure_tail(&mut fb, 0);
-        fb.bit(1);
-        fb.bit(1);
-        fb.bit(1);
-        fb.f(0, 2);
-        fb.f(7, 3);
+        crate::validator::tests::fixtures::tbits! { fb; raw("111"), f(0, 2), f(7, 3) }
         for _ in 0..128 {
             fb.bit(0);
         }
@@ -338,19 +294,9 @@ fn validator_flags_frame_size_exceeds_max_when_truncated_inside_deblocking() {
     };
     let mut data = td_and_frame_core_seq(seq);
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.bit(0);
-    fb.bit(1);
-    fb.f(0, 2);
-    fb.f(256 - 1, 8);
-    fb.f(8 - 1, 8);
-    fb.zeros(3);
-    fb.bit(1);
-    fb.bit(0);
-    fb.f(100, 9);
-    fb.zeros(3);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), raw("01") }
+    crate::validator::tests::fixtures::tbits! { fb; f(0, 2), f(256 - 1, 8), f(8 - 1, 8) }
+    crate::validator::tests::fixtures::tbits! { fb; zeros(3), raw("10"), f(100, 9), zeros(3) }
     assert_eq!(fb.bit_len(), 40, "the body must end on a byte boundary");
     let payload = fb.into_bytes();
     data.extend(annex_b_obu(CLK_HEADER, &payload));
@@ -368,15 +314,10 @@ fn frame_header_core_batch_3() {
         };
         let mut data = td_and_frame_core_seq(seq);
         let mut fb = Bits::default();
-        fb.bit(1);
-        fb.uvlc(0);
-        fb.uvlc(0);
-        fb.bit(1);
-        fb.zeros(5);
+        crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), bit(1) }
+        crate::validator::tests::fixtures::tbits! { fb; zeros(5) }
         intra_structure_tail(&mut fb, 0);
-        fb.zeros(3);
-        fb.bit(1);
-        fb.zeros(11);
+        crate::validator::tests::fixtures::tbits! { fb; zeros(3), bit(1), zeros(11) }
         let total_bits = fb.bit_len();
         let mut payload = fb.into_bytes();
         payload.truncate(total_bits / 8);
@@ -390,12 +331,8 @@ fn frame_header_core_batch_3() {
         };
         let mut data = td_and_frame_core_seq(seq);
         let mut fb = Bits::default();
-        fb.uvlc(0);
-        fb.uvlc(0);
-        fb.f(0, 3);
-        fb.bit(1);
-        fb.bit(1);
-        fb.zeros(11);
+        crate::validator::tests::fixtures::tbits! { fb; uvlc(0), uvlc(0), f(0, 3), raw("11") }
+        crate::validator::tests::fixtures::tbits! { fb; zeros(11) }
         let total_bits = fb.bit_len();
         let mut payload = fb.into_bytes();
         payload.truncate(total_bits / 8);
@@ -406,14 +343,9 @@ fn frame_header_core_batch_3() {
 
 pub(in crate::validator::tests) fn sef_with_applied_grain(fgm_id: u8) -> Vec<u8> {
     let mut fb = Bits::default();
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.f(0, 3);
-    fb.bit(1);
-    fb.bit(1);
-    fb.f(u32::from(fgm_id), 3);
-    fb.f(0xABCD, 16);
-    fb.bit(1);
+    crate::validator::tests::fixtures::tbits! { fb; uvlc(0), uvlc(0), f(0, 3), raw("11") }
+    crate::validator::tests::fixtures::tbits! { fb; f(u32::from(fgm_id), 3), f(0xABCD, 16) }
+    crate::validator::tests::fixtures::tbits! { fb; bit(1) }
     annex_b_obu(REGULAR_SEF_HEADER, &fb.into_bytes())
 }
 
@@ -475,12 +407,8 @@ fn frame_header_core_cases_1() {
     {
         let mut data = td_and_frame_core_seq(FrameCoreSeq::base());
         let mut fb = Bits::default();
-        fb.uvlc(0);
-        fb.uvlc(0);
-        fb.f(0, 3);
-        fb.bit(1);
-        fb.bit(0);
-        fb.f(0b101, 3);
+        crate::validator::tests::fixtures::tbits! { fb; uvlc(0), uvlc(0), f(0, 3), raw("10") }
+        crate::validator::tests::fixtures::tbits! { fb; f(0b101, 3) }
         data.extend(annex_b_obu(REGULAR_SEF_HEADER, &fb.into_bytes()));
         assert_err(&validate(&data), "frame-header/sef-trailing-bits-invalid");
     }
@@ -495,13 +423,8 @@ fn frame_header_core_batch_4() {
         };
         let mut data = td_and_frame_core_seq(seq);
         let mut fb = Bits::default();
-        fb.uvlc(0);
-        fb.uvlc(0);
-        fb.f(0, 3);
-        fb.bit(1);
-        fb.bit(1);
-        fb.zeros(18);
-        fb.bit(1);
+        crate::validator::tests::fixtures::tbits! { fb; uvlc(0), uvlc(0), f(0, 3), raw("11") }
+        crate::validator::tests::fixtures::tbits! { fb; zeros(18), bit(1) }
         data.extend(annex_b_obu(REGULAR_SEF_HEADER, &fb.into_bytes()));
         assert_err(&validate(&data), "frame-header/sef-trailing-bits-invalid");
     }
@@ -514,7 +437,6 @@ fn frame_header_core_batch_4() {
             &validate(&grain_free),
             "frame-header/sef-trailing-bits-invalid",
         );
-
         let seq = FrameCoreSeq {
             film_grain_params_present: true,
             ..FrameCoreSeq::base()
@@ -531,25 +453,17 @@ fn frame_header_core_batch_4() {
 fn validator_truncated_frame_header_silent_on_complete_and_coverage_stops() {
     let mut complete = td_and_frame_core_seq(FrameCoreSeq::base());
     let mut fb = Bits::default();
-    fb.bit(1);
-    fb.uvlc(0);
-    fb.uvlc(0);
-    fb.zeros(6);
+    crate::validator::tests::fixtures::tbits! { fb; bit(1), uvlc(0), uvlc(0), zeros(6) }
     intra_structure_tail(&mut fb, 0);
     fb.zeros(3);
     complete.extend(annex_b_obu(CLK_HEADER, &fb.into_bytes()));
     assert_no_err(&validate(&complete), "frame-header/truncated-frame-header");
-
     let mut inter = td_and_frame_core_seq(FrameCoreSeq::base());
     let mut ib = Bits::default();
-    ib.bit(1);
-    ib.uvlc(0);
-    ib.uvlc(0);
-    ib.bit(1);
-    ib.zeros(13);
+    crate::validator::tests::fixtures::tbits! { ib; bit(1), uvlc(0), uvlc(0), bit(1) }
+    crate::validator::tests::fixtures::tbits! { ib; zeros(13) }
     inter.extend(annex_b_obu(RTG_HEADER, &ib.into_bytes()));
     assert_no_err(&validate(&inter), "frame-header/truncated-frame-header");
-
     let mfh = obus![
         td_and_frame_core_seq(FrameCoreSeq::base()),
         frame_obu_mfh_ref(CLK_HEADER, 1)

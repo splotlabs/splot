@@ -9,7 +9,6 @@ mod tests {
         MetadataUserDataUnregistered,
     };
     use crate::types::GLOBAL_XLAYER_ID;
-
     fn unit(metadata_type: MetadataType, payload_size: usize, payload: MetadataPayload) -> MetadataUnit {
         MetadataUnit {
             metadata_type,
@@ -17,7 +16,6 @@ mod tests {
             payload,
         }
     }
-
     fn short_obu(
         metadata_type: MetadataType,
         leb_bytes: u8,
@@ -34,19 +32,16 @@ mod tests {
             unit,
         }
     }
-
     fn short_round_trip(obu: &MetadataShortObu, passthrough: &[u8]) {
         let mut w = BitWriter::new();
         write_metadata_short_obu(&mut w, obu, passthrough).unwrap();
         assert_eq!(&reparse_short(&w.into_bytes()).unwrap(), obu);
     }
-
     fn group_round_trip(obu: &MetadataGroupObu, xlayer: ExtendedLayerId, passthrough: &[&[u8]]) {
         let mut w = BitWriter::new();
         write_metadata_group_obu(&mut w, obu, xlayer, passthrough).unwrap();
         assert_eq!(&reparse_group(&w.into_bytes(), xlayer).unwrap(), obu);
     }
-
     fn cancel_group_unit(metadata_type: MetadataType, header_size: u8) -> MetadataGroupUnit {
         MetadataGroupUnit {
             metadata_type,
@@ -63,7 +58,6 @@ mod tests {
             unit: None,
         }
     }
-
     fn hdr_cll_group_unit() -> MetadataGroupUnit {
         let payload = MetadataPayload::HdrCll(MetadataHdrCll {
             max_cll: 0x1234,
@@ -84,7 +78,6 @@ mod tests {
             unit: Some(unit(MetadataType::HdrCll, 4, payload)),
         }
     }
-
     #[test]
     fn short_all_payloads_and_cancel_round_trip() {
         let cases: Vec<(MetadataShortObu, &[u8])> = vec![
@@ -283,7 +276,6 @@ mod tests {
             short_round_trip(obu, pt);
         }
     }
-
     #[test]
     fn short_and_payload_reject_non_canonical_before_write() {
         let mut bad_layer = short_obu(MetadataType::HdrCll, 1, None, true);
@@ -316,7 +308,6 @@ mod tests {
             assert!(write_metadata_short_obu(&mut w, obu, pt).is_err());
             assert_eq!(w.bit_len(), 0);
         }
-
         let bad_payloads: Vec<(MetadataPayload, &[u8])> = vec![
             (
                 MetadataPayload::ScanType(MetadataScanType {
@@ -352,7 +343,6 @@ mod tests {
             assert_eq!(w.bit_len(), 0);
         }
     }
-
     #[test]
     fn group_obu_round_trips_and_rejections() {
         let local = ExtendedLayerId::from_bits(0);
@@ -366,7 +356,6 @@ mod tests {
             ],
         };
         group_round_trip(&group, local, &[&[], &[]]);
-
         let mut global_u = hdr_cll_group_unit();
         global_u.muh_layer_idc = Some(3);
         global_u.muh_xlayer_map = Some(0b101);
@@ -379,7 +368,6 @@ mod tests {
             units: vec![global_u],
         };
         group_round_trip(&global_group, GLOBAL_XLAYER_ID, &[&[]]);
-
         let raw_u = |n: usize| MetadataGroupUnit {
             metadata_type: MetadataType::Reserved(99),
             muh_header_size: 3,
@@ -407,11 +395,9 @@ mod tests {
         let mut w = BitWriter::new();
         write_metadata_group_obu_flat(&mut w, &flat_group, local, &[1, 2, 3, 4, 5]).unwrap();
         assert_eq!(reparse_group(&w.into_bytes(), local).unwrap(), flat_group);
-
         let mut w_bad = BitWriter::new();
         assert!(write_metadata_group_obu_flat(&mut w_bad, &flat_group, local, &[1, 2]).is_err());
         assert_eq!(w_bad.bit_len(), 0);
-
         let empty = MetadataGroupObu {
             metadata_is_suffix: false,
             metadata_necessity_idc: 0,

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+//! Integration tests.
+
 use super::*;
 
 pub(in crate::validator::tests) fn frame_hash_payload(reserved: u8) -> Vec<u8> {
     let mut bits = Bits::default();
-    bits.zeros(7);
-    bits.bit(reserved);
+    crate::validator::tests::fixtures::tbits! { bits; zeros(7), bit(reserved) }
     for _ in 0..16 {
         bits.f(0, 8);
     }
@@ -77,7 +78,6 @@ fn metadata_semantics_batch_1() {
             only_lacks_coded_layer(&report),
             "a reserved value is a warning, not an error: {report}"
         );
-
         let report = Validator::new(false)
             .validate_bytes(&global_metadata_group_stream(&group_unit_payload(0, 4)));
         assert!(
@@ -93,14 +93,12 @@ fn metadata_semantics_batch_1() {
             !has_warning(&report, "metadata/persistence-idc-reserved"),
             "report was: {report}"
         );
-
         let report = Validator::new(false)
             .validate_bytes(&global_metadata_group_stream(&group_unit_payload(0, 1)));
         assert!(
             !has_warning(&report, "metadata/persistence-idc-reserved"),
             "report was: {report}"
         );
-
         let cancelled = [0x0C, 0x01, 0x80];
         let report = validate(&global_metadata_short_stream(&cancelled));
         assert!(
@@ -156,13 +154,11 @@ fn cancel_unknown_type_emits_nothing() {
 #[test]
 fn metadata_truncated_observer_is_silent() {
     use splot_core::annexb::parse_annex_b_obus;
-
     let data = obus![
         temporal_delimiter_obu(),
         annex_b_obu_with_header(&layer_obu_header(8, 0, 0, 31), &[0x00, 0x01],),
         annex_b_obu_with_header(&layer_obu_header(9, 0, 0, 31), &[0x00],)
     ];
-
     let validation = validate(&data);
     assert_err(&validation, "metadata/unit-payload-underflow");
     assert_err(&validation, "bitstream/parse-error");
@@ -178,7 +174,6 @@ fn metadata_truncated_observer_is_silent() {
         }),
         "malformed metadata must not create stateful semantic false positives: {validation}"
     );
-
     let obus = parse_annex_b_obus(&data).unwrap_or_default();
     assert_eq!(obus.len(), 3, "the test stream must parse into three OBUs");
     let options = ValidationOptions::default();
@@ -341,7 +336,6 @@ fn metadata_semantics_batch_3() {
             global_group_cll_obu(0b10, [0x99, 0x99, 0x56, 0x78])
         ];
         assert_no_err(&validate(&data), "metadata/hdr-cll-repeat-content-differs");
-
         let data = obus![
             temporal_delimiter_obu(),
             global_group_cll_obu(0b0011, [0x12, 0x34, 0x56, 0x78]),
