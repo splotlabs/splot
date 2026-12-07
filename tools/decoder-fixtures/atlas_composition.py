@@ -261,15 +261,14 @@ def lanczos3_f32(x):
 
 
 def build_weights_q15(in_size, out_size, filter_name):
-    """Independent 1D policy weights: exact rational bounds, f32 Lanczos3 taps normalized in f64."""
+    """Independent 1D policy weights: exact rational bounds, f64-derived f32 Lanczos3 taps normalized in f64."""
     if filter_name == "bilinear":
         return [(s, quantize_q15(ws)) for s, ws in build_weights_f64(in_size, out_size, "bilinear")]
 
     assert filter_name == "lanczos3"
     denom = 2 * out_size
-    scale = f32(f32(in_size) / f32(out_size))
-    cutoff = max(scale, f32(1.0))
-    fscale = f32(f32(1.0) / cutoff)
+    cutoff = max(in_size / out_size, 1.0)
+    fscale = f32(1.0 / cutoff)
     support = 6 * in_size if in_size > out_size else 6 * out_size
     rows = []
     for i in range(out_size):
@@ -277,11 +276,17 @@ def build_weights_q15(in_size, out_size, filter_name):
         lower = center_num - support
         start = 0 if lower < 0 else (lower // denom + 1)
         end = min((center_num + support + denom - 1) // denom, in_size)
-        cx = min(f32(f32(f32(i) + f32(0.5)) * scale), f32(in_size))
-        center = f32(cx - f32(0.5))
-        vals = [lanczos3_f32(f32(abs(f32(f32(k) - center)) * fscale)) for k in range(start, end)]
+        vals = [
+            lanczos3_f32(f32(abs(f32((k * denom - center_num) / float(denom))) * fscale))
+            for k in range(start, end)
+        ]
         inv = 1.0 / sum(vals)
-        rows.append((start, quantize_q15([f32(v * inv) for v in vals])))
+        ws = [f32(v * inv) for v in vals]
+        nz = [idx for idx, w in enumerate(ws) if w != 0.0]
+        if nz:
+            start += nz[0]
+            ws = ws[nz[0]:nz[-1] + 1]
+        rows.append((start, quantize_q15(ws)))
     return rows
 
 

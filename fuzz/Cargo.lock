@@ -223,8 +223,9 @@ dependencies = [
 
 [[package]]
 name = "pic-scale"
-version = "0.7.14"
-source = "git+https://github.com/bartekplus/pic-scale?rev=66fb8b275db2f3fc28e7898fa5d13f31e62b6dbe#66fb8b275db2f3fc28e7898fa5d13f31e62b6dbe"
+version = "0.7.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63e8eae12c5cbac280532217d2ef10211d4a97fd25b15cfdbb42803a2aed64c2"
 dependencies = [
  "num-traits",
  "pxfm",

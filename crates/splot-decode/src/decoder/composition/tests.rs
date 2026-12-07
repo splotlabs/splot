@@ -321,9 +321,8 @@ fn oracle_weights_q15(
             } else {
                 6 * out_size as i128
             };
-            let scale = in_size as f32 / out_size as f32;
-            let cutoff = scale.max(1.0);
-            let fscale = 1.0f32 / cutoff;
+            let cutoff = (in_size as f64 / out_size as f64).max(1.0);
+            let fscale = (1.0f64 / cutoff) as f32;
             (0..out_size)
                 .map(|i| {
                     let center_num = (2 * i as i128 + 1) * in_size as i128 - out_size as i128;
@@ -335,14 +334,23 @@ fn oracle_weights_q15(
                     };
                     let end =
                         ((center_num + support + denom - 1) / denom).min(in_size as i128) as usize;
-                    let cx = ((i as f32 + 0.5) * scale).min(in_size as f32);
-                    let center = cx - 0.5;
                     let vals: Vec<f64> = (start..end)
-                        .map(|k| f64::from(kernel((k as f32 - center).abs() * fscale)))
+                        .map(|k| {
+                            let dx =
+                                ((k as i128 * denom - center_num) as f64 / denom as f64) as f32;
+                            f64::from(kernel(dx.abs() * fscale))
+                        })
                         .collect();
                     let inv = vals.iter().sum::<f64>().recip();
                     let ws: Vec<f32> = vals.iter().map(|&v| (v * inv) as f32).collect();
-                    (start, oracle_quantize_q15(&ws))
+                    if let (Some(first), Some(last)) = (
+                        ws.iter().position(|&w| w != 0.0),
+                        ws.iter().rposition(|&w| w != 0.0),
+                    ) {
+                        (start + first, oracle_quantize_q15(&ws[first..=last]))
+                    } else {
+                        (start, oracle_quantize_q15(&ws))
+                    }
                 })
                 .collect()
         }

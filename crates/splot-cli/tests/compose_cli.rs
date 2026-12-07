@@ -29,7 +29,7 @@ fn atlas_presentation_matches_independent_raw_planes() {
             55_296,
             "20a8e51779232b000421884c4b7e4b8f8fa74780d7c1fa93f9f1259dfe159d2d",
             "33f4ac6a9f939a6d70341eec9b644cdc953d8670c1f025c73e1392d593ce98ed",
-            "6ce0a46ac9a9f131890f16130d0c757605e324c1cb56f0fc8cb9b692430312ea",
+            "9c166eadab967d6cf6d3c6b36560a713b9d6633f1fde53aaa0d83386379ec1a3",
         ),
         (
             "syn-atlas-multistream-side-by-side-10bit.obu",
