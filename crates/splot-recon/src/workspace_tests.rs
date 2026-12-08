@@ -202,7 +202,7 @@ fn band_workspace_and_intra_edges_behave_as_expected() {
 
     let frozen = ws.freeze_in_place_clamped().unwrap();
     let mut recycled = frozen.into_plane_samples();
-    let ws2 = CurrentFrameWorkspace::<u8>::new_recycled_for_frame(
+    let mut ws2 = CurrentFrameWorkspace::<u8>::new_recycled_for_frame(
         fi,
         crate::KernelSelection::default(),
         &mut recycled,
@@ -210,4 +210,20 @@ fn band_workspace_and_intra_edges_behave_as_expected() {
     )
     .unwrap();
     assert_eq!(ws2.plane(PlaneId::Y).unwrap().storage_size(), sz(16, 16));
+    ws2.fill_rect(PlaneId::Y, rc(0, 0, 16, 16), 10).unwrap();
+    ws2.mark_borders_extended();
+    ws2.set_reconstructed_sample(PlaneId::Y, 0, 0, 99).unwrap();
+    let frame2 = ws2.freeze().unwrap();
+    let y2 = frame2.y().as_plane_ref();
+    assert_eq!(
+        y2.borders(),
+        (
+            crate::PLANE_BORDER as u16,
+            crate::PLANE_BORDER as u16,
+            crate::PLANE_BORDER as u16
+        )
+    );
+    assert_eq!(y2.samples()[0], 99);
+    let raw_y = frame2.into_plane_samples().take(PlaneId::Y);
+    assert_eq!(raw_y[0], 99);
 }

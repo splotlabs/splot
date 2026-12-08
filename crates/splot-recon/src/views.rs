@@ -355,10 +355,15 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
 
     /// Iterates over visible rows, excluding stride padding.
     pub fn visible_rows(&self) -> PlaneRefRows<'a, T> {
+        let rect = self.visible_rect();
+        let height = self
+            .readable_rows()
+            .saturating_sub(rect.y())
+            .min(rect.height());
         PlaneRefRows {
             samples: self.samples(),
             stride_samples: self.stride_samples(),
-            visible_rect: self.visible_rect(),
+            visible_rect: PlaneRect::new_unchecked(rect.x(), rect.y(), rect.width(), height),
             next_row: 0,
         }
     }
@@ -665,13 +670,20 @@ impl<'a, T: ReconSample> PlaneMut<'a, T> {
         prediction: &[T],
         residual: &[i32],
     ) -> Result<()> {
+        let stride = self.stride_samples as usize;
+        let start = (self.visible_y as usize) * stride + (self.visible_x as usize);
+        let dst = if start == 0 {
+            &mut *self.samples
+        } else {
+            self.samples.get_mut(start..).unwrap_or(&mut [])
+        };
         crate::reconstruct::add_block_residual_into_rows_with(
             backend,
             prediction,
             residual,
             bit_depth,
-            self.samples,
-            self.stride_samples as usize,
+            dst,
+            stride,
             self.visible_width as usize,
             self.visible_height as usize,
         )
@@ -826,6 +838,27 @@ mod tests {
         assert_eq!(
             mut_view.as_plane_ref().visible_rows().collect::<Vec<_>>(),
             vec![&[0, 1][..], &[10, 11][..]]
+        );
+        mut_view
+            .add_block_residual_with(
+                crate::test_backend(),
+                BitDepth::Eight,
+                &[5, 6, 7, 8],
+                &[1, 2, -2, 10],
+            )
+            .unwrap();
+        assert_eq!(
+            mut_view.as_plane_ref().visible_rows().collect::<Vec<_>>(),
+            vec![&[6, 8][..], &[5, 18][..]]
+        );
+        assert_eq!(
+            (samples[0], samples[1], samples[4], samples[8]),
+            (0, 1, 10, 20)
+        );
+        let partial = PlaneSlice::from_published_strided(&samples[..8], 4, 4, 3, 2).unwrap();
+        assert_eq!(
+            partial.visible_rows().collect::<Vec<_>>(),
+            vec![&[0, 1, 2, 3][..], &[10, 6, 8, 13][..]]
         );
     }
 

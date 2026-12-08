@@ -337,6 +337,14 @@ fn reads_are_refused_before_the_first_stripe_and_after_the_freeze() {
         PublishedFrame::of_slot(&slot).is_none(),
         "an unpublished frame exposes no rows"
     );
+    progress
+        .with_unpublished_workspace(|ws| {
+            ws.fill_rect(PlaneId::Y, PlaneRect::new(0, 0, 64, 64).unwrap(), 41)
+                .unwrap();
+            ws.fill_rect(PlaneId::Y, PlaneRect::new(0, 64, 64, 64).unwrap(), 82)
+                .unwrap();
+        })
+        .expect("unpublished fill");
     progress.publish(0);
     let published = PublishedFrame::of_slot(&slot).expect("a published prefix");
     assert_eq!(published.luma_rows(), 64);
@@ -352,6 +360,16 @@ fn reads_are_refused_before_the_first_stripe_and_after_the_freeze() {
         "a read taken before the freeze keeps reading the frozen frame's own rows"
     );
     assert_eq!(rows, &frame.y().samples()[..rows.len()]);
+    assert_eq!(frame.y().samples()[0], 41);
+    assert_eq!(frame.y().samples()[64 * frame.y().stride_samples()], 82);
+    assert_eq!(
+        frame.y().as_plane_ref().borders(),
+        (
+            splot_recon::PLANE_BORDER as u16,
+            splot_recon::PLANE_BORDER as u16,
+            splot_recon::PLANE_BORDER as u16
+        )
+    );
     assert!(matches!(
         slot.hold_samples(),
         Some(HeldFrameSamples::Settled(_))

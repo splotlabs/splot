@@ -152,8 +152,6 @@ struct CcsoPlaneConfig {
     lut_blocks: usize,
 }
 
-/// Offset table entries a CCSO index reaches: § 5.18.7.12 codes at most
-/// 3 x 3 edge classes x 8 bands, or 64 bands alone.
 const CCSO_LUT_LEN: usize = 80;
 
 pub(crate) fn prepare_ccso(
@@ -517,18 +515,10 @@ fn ccso_apply<D: ReconSample, L: ReconSample>(
     Ok(())
 }
 
-/// Destination columns an edge group stands after in its staging row: the
-/// taps of the group, one whole chunk of [`ccso_simd_row`], then stay in it.
 const CCSO_EDGE_PAD: usize = 2;
 
-/// Luma samples one edge group reads: two per staged destination column, and
-/// the tap reach.
 const CCSO_EDGE_LUMA: usize = 2 * (CCSO_EDGE_PAD + CCSO_LANES) + 4;
 
-/// Filters destination columns `start..end`, whose taps the § 7.19.1 luma
-/// range `(min, max)` cuts, in 16-column groups through [`ccso_simd_row`]:
-/// each group reads copies of its luma rows with the range's edge samples
-/// repeated past it, so the kernel's taps need no clamp.
 fn ccso_edge_span<D: ReconSample, L: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     destination: &mut [D],
@@ -588,7 +578,6 @@ fn ccso_edge_span<D: ReconSample, L: ReconSample>(
 
 const CCSO_LANES: usize = 16;
 
-/// The first lanes of `samples`, widened to `u16`.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn load_lanes<S: Simd, D: ReconSample>(simd: S, samples: &[D]) -> Option<u16x16<S>> {
@@ -602,7 +591,6 @@ fn load_lanes<S: Simd, D: ReconSample>(simd: S, samples: &[D]) -> Option<u16x16<
     ))
 }
 
-/// Stores `lanes`, which fit `D`, into the first lanes of `samples`.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn store_lanes<S: Simd, D: ReconSample>(lanes: u16x16<S>, samples: &mut [D]) {
@@ -616,8 +604,6 @@ fn store_lanes<S: Simd, D: ReconSample>(lanes: u16x16<S>, samples: &mut [D]) {
     }
 }
 
-/// Loads a vector of luma from the start of `row`; with `SUB_X == 1` it
-/// keeps the even columns, the luma a 2:1 chroma row samples.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn ccso_luma<S: Simd, V: SimdBase<S>, const SUB_X: usize>(
@@ -631,13 +617,6 @@ fn ccso_luma<S: Simd, V: SimdBase<S>, const SUB_X: usize>(
     Some(low.unzip_low(V::from_slice(simd, row.get(V::LEN..2 * V::LEN)?)))
 }
 
-/// Vectorises one CCSO row and returns the column span it filtered;
-/// [`ccso_edge_span`] covers the columns on either side.
-///
-/// `tile_clamp` is the § 7.19.1 luma range every tap is clamped to
-/// ([`docs/spec/av2/1.0.0/07-decoding-process.md`](../../../../docs/spec/av2/1.0.0/07-decoding-process.md));
-/// the vector loop cannot clamp per lane, so its span keeps the centre and
-/// every tap inside that range.
 #[expect(clippy::too_many_arguments)]
 fn ccso_simd_row<D: ReconSample, L: ReconSample>(
     backend: splot_core::simd::SimdBackend,
@@ -657,8 +636,6 @@ fn ccso_simd_row<D: ReconSample, L: ReconSample>(
     })
 }
 
-/// The row arguments of [`ccso_lanes_span`]: the destination row, the
-/// centre and tap luma rows, and the destination columns to filter.
 type CcsoRowArgs<'a, D, L> = (
     &'a mut [D],
     &'a [L],
@@ -667,16 +644,6 @@ type CcsoRowArgs<'a, D, L> = (
     usize,
 );
 
-/// Classifies `s - c >= -q` as `s + q >= c` and `s - c > q` as `s > c + q` in
-/// saturating lanes as wide as the luma samples; saturation cannot flip
-/// either compare. With 8-bit luma, `q` saturates to 255, which flips
-/// neither compare either, because no 8-bit difference reaches 256. Each
-/// class adds its weight in the offset table index once per compare that
-/// holds, and the offsets come from 16-entry table blocks by byte shuffles.
-///
-/// After the whole chunks, one more chunk ends at the last column whose taps
-/// stay in range. It overlaps the filtered columns, and only its lanes past
-/// them, which start at or after `first`, take the new samples.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
@@ -980,8 +947,6 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
     })
 }
 
-/// The offsets that `index` picks from the first `blocks` 16-entry blocks
-/// of `tables`; an index below 80 compares the same signed or unsigned.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn ccso_lookup<S: Simd, V: SimdInt<S, Element = u8, ByteVector = V>>(
@@ -1001,9 +966,6 @@ fn ccso_lookup<S: Simd, V: SimdInt<S, Element = u8, ByteVector = V>>(
     offset
 }
 
-/// Filters the 32-column chunks of `chunks` with a `BLOCKS`-block offset
-/// table, fixed per instance so the loop does not branch on it, and returns
-/// the columns it filtered.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn ccso_wide_chunks<'a, S: Simd, D: ReconSample, L: ReconSample, const BLOCKS: usize>(
@@ -1025,7 +987,6 @@ fn ccso_wide_chunks<'a, S: Simd, D: ReconSample, L: ReconSample, const BLOCKS: u
     done
 }
 
-/// The lane numbers of a CCSO chunk.
 const CCSO_LANE_INDEX: [u16; CCSO_LANES] = {
     let mut lanes = [0; CCSO_LANES];
     let mut lane = 0;
@@ -1036,13 +997,6 @@ const CCSO_LANE_INDEX: [u16; CCSO_LANES] = {
     lanes
 };
 
-/// The `CCSO_LANES << SUB_X` luma samples a CCSO chunk reads from `start`,
-/// whose used samples (every `1 << SUB_X`th) each take the sample clamped
-/// to the § 7.19.1 range `(min, max)`. A chunk inside the range reads the
-/// row itself; one that crosses one edge by up to three used samples takes
-/// one load inside the range and a lane slide that repeats the edge
-/// sample, stored in `staged` with its used samples in place. `None` for any
-/// other chunk.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn edge_taps<'a, S: Simd, L: ReconSample, const SUB_X: usize>(
@@ -1141,8 +1095,6 @@ fn edge_taps<'a, S: Simd, L: ReconSample, const SUB_X: usize>(
     staged.get(..step)
 }
 
-/// The § 5.18.7.12 `CcsoFilterOffset` table of a plane as `i8` bytes, in the
-/// order of `ccso_offset_idx`.
 fn ccso_offset_lut(params: &CcsoPlaneParams) -> Result<[u8; CCSO_LUT_LEN], CcsoError> {
     let scale = i32::from(params.ccso_scale_idx.ok_or(CcsoError::Params)?) + 1;
     let mut lut = [0; CCSO_LUT_LEN];
@@ -1169,10 +1121,6 @@ fn clamped_luma_row<T: ReconSample>(
     curr_luma.row(sy).ok_or(CcsoError::Geometry)
 }
 
-/// Luma-sample clamp range for the tile containing `mi`.
-///
-/// § 7.19.1 keeps CCSO's luma taps inside the current tile when the frame sets
-/// `disable_loopfilters_across_tiles`; without it the range is the picture.
 fn luma_tile_clamp(starts: Option<&[u32]>, mi: usize, frame_max: usize) -> (usize, usize) {
     let (start_mi, end_mi) = super::cdef::tile_span(starts, mi, usize::MAX);
     if starts.is_none() {

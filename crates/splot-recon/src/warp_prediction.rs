@@ -921,7 +921,7 @@ fn interior_warp_source_origin<T: ReconSample>(
         && first_row >= params.first_y
         && last_row <= params.last_y
         && usize::try_from(last_col).is_ok_and(|col| col + 1 < reference.width())
-        && usize::try_from(last_row).is_ok_and(|row| row < reference.height()))
+        && usize::try_from(last_row).is_ok_and(|row| row < reference.readable_rows()))
     .then_some(source_origin)
 }
 

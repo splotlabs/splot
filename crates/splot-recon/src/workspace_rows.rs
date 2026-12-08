@@ -688,7 +688,10 @@ mod tests {
         });
         assert!(matches!(
             short,
-            Err(ReconError::BufferLengthMismatch { .. })
+            Err(ReconError::BufferLengthMismatch {
+                expected: 16,
+                actual: 8
+            })
         ));
         assert_same_plane(&ws, &untouched, "short prediction");
 
@@ -702,7 +705,11 @@ mod tests {
         });
         assert!(matches!(
             out_of_range,
-            Err(ReconError::SampleOutOfRange { .. })
+            Err(ReconError::SampleValueUnsupportedStorage {
+                sample_type: "prediction",
+                value: 2000,
+                max: 1023
+            })
         ));
         assert_same_plane(&ws, &untouched, "out-of-range prediction");
     }

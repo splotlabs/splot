@@ -397,4 +397,23 @@ fn ext_warp_and_validation_match_oracle() {
         prep.predict_clipped_into(&p.as_plane_ref(), [0, 0, 8, 8], &mut o[..63], 8)
             .is_err()
     );
+    let partial_buf: Vec<u8> = (0..24 * 16).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    let partial = crate::PlaneSlice::from_published_strided(&partial_buf, 24, 24, 32, 16).unwrap();
+    let mut partial_params = default_params(8, 8, 24, 32);
+    partial_params.bit_depth = BitDepth::Eight;
+    let mut out = [0i32; 64];
+    warp_predict_block_into_with(
+        crate::test_backend(),
+        &partial,
+        &partial_params,
+        false,
+        &mut out,
+    )
+    .unwrap();
+    let mut clamped = partial_params;
+    clamped.last_y = 15;
+    let mut want = [0i32; 64];
+    warp_predict_block_into_with(crate::test_backend(), &partial, &clamped, false, &mut want)
+        .unwrap();
+    assert_eq!(out, want);
 }

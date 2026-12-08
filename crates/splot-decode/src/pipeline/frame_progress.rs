@@ -58,32 +58,30 @@ fn plane_table<T: ReconSample>(
     workspace: &mut CurrentFrameWorkspace<T>,
 ) -> crate::Result<[Option<PlaneStorage<T>>; 3]> {
     let mut planes = [None, None, None];
-    let mut views = workspace.padded_planes_mut()?;
-    for (idx, view) in views.iter_mut().enumerate() {
-        let Some((raw, coded_origin, stride, size, border)) = view.as_mut() else {
+    for (idx, view) in workspace.padded_planes_mut()?.into_iter().enumerate() {
+        let Some((backing, backing_len, coded_origin, stride, size, border)) = view else {
             continue;
         };
-        let backing_len = raw.len();
-        let Some(backing) = NonNull::new(raw.as_mut_ptr()) else {
+        let len = size.height() * stride;
+        if coded_origin
+            .checked_add(len)
+            .is_none_or(|end| end > backing_len)
+        {
             continue;
-        };
-        let len = size.height() * *stride;
-        let Some(coded) = raw.get_mut(*coded_origin..*coded_origin + len) else {
-            continue;
-        };
-        let Some(samples) = NonNull::new(coded.as_mut_ptr()) else {
+        }
+        let Some(samples) = NonNull::new(backing.as_ptr().wrapping_add(coded_origin)) else {
             continue;
         };
         planes[idx] = Some(PlaneStorage {
             backing,
             backing_len,
-            coded_origin: *coded_origin,
+            coded_origin,
             samples,
             len,
-            stride: *stride,
+            stride,
             height: size.height(),
-            size: *size,
-            border: *border,
+            size,
+            border,
         });
     }
     Ok(planes)
@@ -576,8 +574,11 @@ impl<T: ReconSample> FrameProgress<T> {
             return;
         };
         let mut layout = layout.lock();
+        let prev_rows = prefix_rows(&layout);
         let rows = complete_stripe(&mut layout, stripe);
-        drop(layout);
+        if rows > prev_rows {
+            self.extend_prefix_borders(prev_rows, rows);
+        }
         self.published_luma_rows.publish(rows);
     }
 
@@ -643,17 +644,13 @@ impl<T: ReconSample> FrameProgress<T> {
         entry.holds = 0;
         entry.leased = false;
         layout.direct_landed += 1;
-        let prev_rows = layout
-            .prefix
-            .checked_sub(1)
-            .and_then(|last| layout.stripes.get(last).map(|s| s.end))
-            .unwrap_or(0);
+        let prev_rows = prefix_rows(&layout);
         let rows = complete_stripe(&mut layout, stripe);
         if rows > prev_rows {
             self.extend_prefix_borders(prev_rows, rows);
         }
-        drop(layout);
         self.published_luma_rows.publish(rows);
+        drop(layout);
         true
     }
 
@@ -695,19 +692,25 @@ impl<T: ReconSample> FrameProgress<T> {
         if self.frontier_live() {
             return Err(live_direct_lease());
         }
-        let mut all_direct_extended = false;
+        let mut borders_ready = false;
         if let Some(layout) = self.layout.get() {
             let mut layout = layout.lock();
             if layout.stripes.iter().any(|stripe| stripe.leased) {
                 return Err(live_direct_lease());
             }
-            all_direct_extended = layout.all_direct_extended();
             layout.freezing = true;
+            let published = prefix_rows(&layout);
+            if layout.all_direct_extended() {
+                borders_ready = true;
+            } else if published > 0 {
+                self.extend_prefix_borders(published, self.luma_height);
+                borders_ready = true;
+            }
         }
         let mut workspace = self.workspace.lock();
         let window = AbortOnUnwind;
         let ws = workspace.as_mut().ok_or_else(taken_workspace)?;
-        let frame = finish_freeze_workspace(ws, all_direct_extended)?;
+        let frame = finish_freeze_workspace(ws, borders_ready)?;
         *workspace = None;
         drop(workspace);
         writer.complete(frame);
@@ -1004,6 +1007,14 @@ impl<T: ReconSample> FrontierRows<T> {
     }
 }
 
+fn prefix_rows(layout: &ProgressLayout) -> usize {
+    layout
+        .prefix
+        .checked_sub(1)
+        .and_then(|last| layout.stripes.get(last).map(|stripe| stripe.end))
+        .unwrap_or_default()
+}
+
 fn complete_stripe(layout: &mut ProgressLayout, stripe: usize) -> usize {
     if let Some(stripe) = layout.stripes.get_mut(stripe) {
         stripe.landed = true;
@@ -1015,11 +1026,7 @@ fn complete_stripe(layout: &mut ProgressLayout, stripe: usize) -> usize {
             layout.prefix += 1;
         }
     }
-    layout
-        .prefix
-        .checked_sub(1)
-        .and_then(|last| layout.stripes.get(last).map(|stripe| stripe.end))
-        .unwrap_or_default()
+    prefix_rows(layout)
 }
 
 /// A shared borrow of one frame's published filtered prefix.

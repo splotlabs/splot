@@ -369,23 +369,23 @@ impl<T: ReconSample> PlaneSamples<T> {
         &mut self,
         coded_origin: usize,
         coded_len: usize,
-    ) -> &mut [T] {
-        if self.owned.capacity() == 0 {
-            return &mut self.rows;
-        }
-        let total_len = self.owned.len();
+    ) -> (NonNull<T>, usize) {
+        let slice = if self.owned.capacity() == 0 {
+            &mut self.rows[..]
+        } else {
+            &mut self.owned[..]
+        };
+        let total_len = slice.len();
         debug_assert!(coded_origin.saturating_add(coded_len) <= total_len);
-        let base = NonNull::from(&mut self.owned[..]).cast::<T>(); // SAFETY: coded_origin + coded_len <= total_len within pinned self.owned.
-        unsafe {
-            let coded_ptr = NonNull::new_unchecked(base.as_ptr().add(coded_origin));
+        let base = NonNull::from(slice).cast::<T>();
+        if let Some(samples) = NonNull::new(base.as_ptr().wrapping_add(coded_origin)) {
             self.rows = LentRows {
-                samples: coded_ptr,
+                samples,
                 len: coded_len,
                 _lender: None,
             };
-            let out = core::slice::from_raw_parts_mut(base.as_ptr(), total_len); // SAFETY: base points to total_len initialized elements of self.owned.
-            out
         }
+        (base, total_len)
     }
 
     pub(crate) fn lent(rows: LentRows<T>) -> Self {

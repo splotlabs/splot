@@ -218,7 +218,7 @@ mod tests {
                 if let Some(_index) = invalid {
                     assert!(matches!(
                         reconstructed,
-                        Err(ReconError::SampleOutOfRange { .. })
+                        Err(ReconError::SampleValueUnsupportedStorage { .. })
                     ));
                 } else {
                     reconstructed.unwrap();

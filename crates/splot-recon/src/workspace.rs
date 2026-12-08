@@ -32,8 +32,8 @@ pub use workspace_interintra::{
 };
 pub use workspace_rows::IntraBlockFrame;
 
-/// Raw mutable padded plane backing parts: `(backing, coded_origin, stride, size, border)`.
-pub type PaddedPlaneMut<'a, T> = (&'a mut [T], usize, usize, PlaneSize, u16);
+/// Raw mutable padded plane backing parts: `(backing, backing_len, coded_origin, stride, size, border)`.
+pub type PaddedPlaneMut<T> = (core::ptr::NonNull<T>, usize, usize, usize, PlaneSize, u16);
 
 #[inline]
 fn copy_u16_narrow_simd<S: fearless_simd::Simd>(simd: S, target: &mut [u8], samples: &[u16]) {
@@ -1062,9 +1062,10 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// Borrows each present plane's raw padded backing parts for disjoint stripe publication.
     /// # Errors
     /// Returns an error on invalid parameters, geometry, or storage.
-    pub fn padded_planes_mut(&mut self) -> Result<[Option<PaddedPlaneMut<'_, T>>; 3]> {
-        fn part<T: ReconSample>(plane: &mut CurrentFramePlane<T>) -> Result<PaddedPlaneMut<'_, T>> {
+    pub fn padded_planes_mut(&mut self) -> Result<[Option<PaddedPlaneMut<T>>; 3]> {
+        fn part<T: ReconSample>(plane: &mut CurrentFramePlane<T>) -> Result<PaddedPlaneMut<T>> {
             plane.ensure_whole_plane()?;
+            plane.borders_extended = false;
             let (origin, stride, size) = (plane.coded_origin, plane.stride, plane.storage_size);
             let border = if plane.extend_borders {
                 plane.border
@@ -1072,8 +1073,8 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
                 0
             };
             let coded_len = size.height() * stride;
-            let raw = plane.samples.backing_mut_for_publication(origin, coded_len);
-            Ok((raw, origin, stride, size, border))
+            let (raw, len) = plane.samples.backing_mut_for_publication(origin, coded_len);
+            Ok((raw, len, origin, stride, size, border))
         }
         Ok([
             Some(part(&mut self.y)?),
@@ -1119,9 +1120,13 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     fn plane_mut(&mut self, plane: PlaneId) -> Result<&mut CurrentFramePlane<T>> {
-        plane
+        let p = plane
             .select(&mut self.y, self.u.as_mut(), self.v.as_mut())
-            .ok_or(ReconError::MissingChromaPlane { plane })
+            .ok_or(ReconError::MissingChromaPlane { plane })?;
+        if p.borders_extended {
+            p.borders_extended = false;
+        }
+        Ok(p)
     }
 }
 
@@ -1163,6 +1168,9 @@ impl<T: ReconSample> CurrentFramePlane<T> {
 
     #[inline]
     fn rect_mut(&mut self, rect: PlaneRect) -> Option<(&mut [T], usize)> {
+        if self.borders_extended {
+            self.borders_extended = false;
+        }
         let (stride, storage) = (self.stride, self.storage_size);
         let local_y = rect.y().checked_sub(self.origin_y)?;
         if rect.x().saturating_add(rect.width()) > storage.width()
@@ -1310,6 +1318,9 @@ impl<T: ReconSample> CurrentFramePlane<T> {
 
     fn as_plane_mut(&mut self) -> Result<PlaneMut<'_, T>> {
         self.ensure_whole_plane()?;
+        if self.borders_extended {
+            self.borders_extended = false;
+        }
         let stride_samples = self.stride_samples();
         Ok(PlaneMut::from_parts(
             &mut self.samples,

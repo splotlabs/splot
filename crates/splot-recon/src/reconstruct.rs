@@ -42,11 +42,13 @@ pub fn reconstruct_add_residual_with<T: ReconSample>(
     out: &mut [T],
 ) -> Result<()> {
     validate_sample_type::<T>(bit_depth)?;
-    if prediction.len() != residual.len() || out.len() != prediction.len() {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: 0,
-            actual: 0,
-        });
+    for actual in [residual.len(), out.len()] {
+        if actual != prediction.len() {
+            return Err(ReconError::BufferLengthMismatch {
+                expected: prediction.len(),
+                actual,
+            });
+        }
     }
     let max_sample = bit_depth.max_sample();
     validate_prediction_range(backend, prediction, max_sample)?;
@@ -139,11 +141,13 @@ fn validate_add_block_residual<T: ReconSample>(
         .ok_or(ReconError::ArithmeticOverflow {
             context: "residual destination sample count",
         })?;
-    if prediction_len != samples || residual_len != samples {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: 0,
-            actual: 0,
-        });
+    for actual in [prediction_len, residual_len] {
+        if actual != samples {
+            return Err(ReconError::BufferLengthMismatch {
+                expected: samples,
+                actual,
+            });
+        }
     }
     let span = (height - 1)
         .checked_mul(out_stride)
@@ -162,12 +166,11 @@ fn validate_add_block_residual<T: ReconSample>(
 
 #[cold]
 fn find_out_of_range_prediction<T: ReconSample>(prediction: &[T], max_sample: u16) -> Result<()> {
-    for (sample_index, &pred) in prediction.iter().enumerate() {
+    for &pred in prediction {
         let value = pred.to_u16();
         if value > max_sample {
-            return Err(ReconError::SampleOutOfRange {
-                plane: crate::PlaneId::Y,
-                sample_index,
+            return Err(ReconError::SampleValueUnsupportedStorage {
+                sample_type: "prediction",
                 value,
                 max: max_sample,
             });
@@ -718,12 +721,19 @@ mod tests {
         ));
         assert!(matches!(
             reconstruct_add_residual(&[0u8; 4], &[0; 4], BitDepth::Eight, &mut o8[..3]),
-            Err(ReconError::BufferLengthMismatch { .. })
+            Err(ReconError::BufferLengthMismatch {
+                expected: 4,
+                actual: 3
+            })
         ));
         let mut o2 = [0u16; 2];
         assert!(matches!(
             reconstruct_add_residual(&[10u16, 300], &[0, -100], BitDepth::Eight, &mut o2),
-            Err(ReconError::SampleOutOfRange { .. })
+            Err(ReconError::SampleValueUnsupportedStorage {
+                sample_type: "prediction",
+                value: 300,
+                max: 255
+            })
         ));
         assert_eq!(o2, [0, 0]);
     }
