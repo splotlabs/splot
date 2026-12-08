@@ -187,6 +187,7 @@ fn validate_prediction_range<T: ReconSample>(
     find_out_of_range_prediction(prediction, max_sample)
 }
 
+#[inline]
 fn add_residual_slice<T: ReconSample>(
     backend: SimdBackend,
     prediction: Option<&[T]>,

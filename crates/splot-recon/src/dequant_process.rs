@@ -179,7 +179,9 @@ fn dequantize_groups<S: Simd>(
     };
     if let Some((first, zeros)) = rest.split_first_mut() {
         *first = last.into();
-        zeros.fill([0; 8]);
+        for z in zeros.iter_mut().take(MAX_DEQUANT_DIM / 8 - 1) {
+            *z = [0; 8];
+        }
         debug_assert!(out_half.is_empty());
     } else if let Ok(half) = <&mut [i32; 4]>::try_from(out_half) {
         *half = simd.split_i32x8(last).0.into();

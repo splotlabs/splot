@@ -19,11 +19,11 @@ pub(super) struct MotionCell {
 impl MotionCell {
     #[inline]
     pub(super) fn from_optflow(base_mvs: [MotionVector; 2], delta: [[i32; 2]; 2]) -> Self {
-        let clamp = |v: i32| v.clamp(-(1 << 17), (1 << 17) - 1);
+        let c = |v: i32| v.clamp(-(1 << 17), (1 << 17) - 1);
         let mvs = core::array::from_fn(|r| {
             [
-                clamp(base_mvs[r].row * 2 + delta[r][0]),
-                clamp(base_mvs[r].col * 2 + delta[r][1]),
+                c(base_mvs[r].row * 2 + delta[r][0]),
+                c(base_mvs[r].col * 2 + delta[r][1]),
             ]
         });
         Self { base_mvs, mvs }
@@ -59,23 +59,18 @@ impl Default for GridProgram {
 }
 
 fn stored_mvs(cell: MotionCell) -> [MotionVector; 2] {
-    core::array::from_fn(|reference| {
-        let base = cell.base_mvs[reference];
-        let row_delta = cell.mvs[reference][0] - base.row * 2;
-        let col_delta = cell.mvs[reference][1] - base.col * 2;
+    core::array::from_fn(|r| {
+        let b = cell.base_mvs[r];
+        let [dr, dc] = [cell.mvs[r][0] - b.row * 2, cell.mvs[r][1] - b.col * 2];
         MotionVector {
-            row: base.row + round2_signed_i32(row_delta, 1),
-            col: base.col + round2_signed_i32(col_delta, 1),
+            row: b.row + round2_signed_i32(dr, 1),
+            col: b.col + round2_signed_i32(dc, 1),
         }
     })
 }
 
-fn subblock_reference_area_size(
-    plane: PlaneId,
-    width: usize,
-    height: usize,
-) -> Option<(usize, usize)> {
-    (plane != PlaneId::Y || (width == 8 && height == 8)).then_some((width, height))
+fn subblock_reference_area_size(plane: PlaneId, w: usize, h: usize) -> Option<(usize, usize)> {
+    (plane != PlaneId::Y || (w == 8 && h == 8)).then_some((w, h))
 }
 
 pub(super) fn tip_unit_motion_cell<'a, T: ReconSample>(
@@ -477,28 +472,31 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         edge: bool,
     ) -> Result<()> {
         if edge {
-            self.plane_into::<W, H, RUNS, true, TIP>(plane, outputs, program)
+            self.plane_edge([W, H], [RUNS, TIP], plane, outputs, program)
         } else {
-            self.plane_into::<W, H, RUNS, false, TIP>(plane, outputs, program)
+            self.plane_interior::<W, H, RUNS, TIP>(plane, outputs, program)
         }
     }
 
-    #[inline(never)]
-    fn plane_into<
-        const W: usize,
-        const H: usize,
-        const RUNS: bool,
-        const EDGE: bool,
-        const TIP: bool,
-    >(
+    #[inline]
+    #[expect(clippy::type_complexity)]
+    fn prepare_plane(
         &self,
+        [w, h]: [usize; 2],
+        [runs_flag, tip, edge_flag]: [bool; 3],
         plane: PlaneId,
-        mut outputs: [(&mut [T], usize); 2],
-        program: &mut GridProgram,
-    ) -> Result<()> {
-        let unit = if RUNS { 16 } else { 8 };
-        let sub = if TIP {
-            (u32::from(W < unit), u32::from(H < unit))
+    ) -> Result<(
+        CompoundSubpelPlane<'_, T>,
+        Option<[PlaneSlice<'_, T>; 2]>,
+        (u32, u32),
+        (usize, usize),
+        [usize; 2],
+        Option<[usize; 2]>,
+        Option<(usize, usize)>,
+    )> {
+        let unit = if runs_flag { 16 } else { 8 };
+        let sub = if tip {
+            (u32::from(w < unit), u32::from(h < unit))
         } else if plane == PlaneId::Y {
             (0, 0)
         } else {
@@ -508,31 +506,31 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         let prediction =
             super::compound_subpel_plane(self.block, plane, sub.0, sub.1, self.offset)?;
         let (block_w, block_h) = (prediction.block_w, prediction.block_h);
-        if TIP {
+        if tip {
             if prediction.scalings.into_iter().any(PlaneScaling::is_scaled) {
                 return Err(DecodeHeaderStateError::InvalidInterTipPredictionState.into());
             }
             if self.columns == 0
                 || self.candidates.len() != self.cells.len()
-                || block_w != self.columns * W
-                || block_h * self.columns != self.cells.len() * H
+                || block_w != self.columns * w
+                || block_h * self.columns != self.cells.len() * h
             {
                 return Err(DecodeHeaderStateError::InvalidBlockGeometry.into());
             }
-        } else if !block_w.is_multiple_of(W) || !block_h.is_multiple_of(H) {
+        } else if !block_w.is_multiple_of(w) || !block_h.is_multiple_of(h) {
             return Err(DecodeHeaderStateError::InvalidBlockGeometry.into());
         }
-        let second = if plane == PlaneId::U {
-            Some(super::compound_plane_views(
-                self.block,
-                PlaneId::V,
-                prediction.scalings,
-                block_h,
-                self.offset,
-            )?)
-        } else {
-            None
-        };
+        let second = (plane == PlaneId::U)
+            .then(|| {
+                super::compound_plane_views(
+                    self.block,
+                    PlaneId::V,
+                    prediction.scalings,
+                    block_h,
+                    self.offset,
+                )
+            })
+            .transpose()?;
         let storage = self.info.storage_luma_size();
         let frame = (
             storage.width().div_ceil(1 << sub.0),
@@ -542,47 +540,59 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             block_w.min(frame.0.saturating_sub(prediction.plane_x)),
             block_h.min(frame.1.saturating_sub(prediction.plane_y)),
         ];
-        if EDGE != (visible != [block_w, block_h]) {
+        if edge_flag != (visible != [block_w, block_h]) {
             return Err(DecodeHeaderStateError::InvalidBlockGeometry.into());
         }
+        let subblock_area = (!tip)
+            .then(|| subblock_reference_area_size(plane, w, h))
+            .flatten();
+        let area = (!tip)
+            .then(|| match (self.block.use_refinemv, subblock_area) {
+                (true, _) => Some([16 >> sub.0, 16 >> sub.1]),
+                (false, Some((aw, ah))) => Some([aw, ah]),
+                (false, None) => None,
+            })
+            .flatten();
+        Ok((prediction, second, sub, frame, visible, area, subblock_area))
+    }
+
+    #[inline(never)]
+    fn plane_interior<const W: usize, const H: usize, const RUNS: bool, const TIP: bool>(
+        &self,
+        plane: PlaneId,
+        mut outputs: [(&mut [T], usize); 2],
+        program: &mut GridProgram,
+    ) -> Result<()> {
+        let (prediction, second, sub, frame, _, area, subblock_area) =
+            self.prepare_plane([W, H], [RUNS, TIP, false], plane)?;
+        let (block_w, block_h) = (prediction.block_w, prediction.block_h);
         let bit_depth = self.info.bit_depth();
         let block_candidates = [self.block.mv0, self.block.mv1];
-        let (refine, subblock_area, area) = if TIP {
-            ((self.candidates, 1, unit), None, None)
+        let refine = if TIP {
+            (self.candidates, 1, if RUNS { 16 } else { 8 })
+        } else if self.block.use_refinemv {
+            (core::slice::from_ref(&block_candidates), 0, 16)
         } else {
-            let refine = if self.block.use_refinemv {
-                (core::slice::from_ref(&block_candidates), 0, 16)
-            } else {
-                (&[][..], 0, 0)
-            };
-            let subblock_area = subblock_reference_area_size(plane, W, H);
-            let area = match (self.block.use_refinemv, subblock_area) {
-                (true, _) => Some([16 >> sub.0, 16 >> sub.1]),
-                (false, Some((w, h))) => Some([w, h]),
-                (false, None) => None,
-            };
-            (refine, subblock_area, area)
+            (&[][..], 0, 0)
         };
         let weights = (self.check_uniform, self.cwp_weight, frame);
         let fullpel = (bit_depth, self.block.interp, subblock_area);
         let views = [Some(&prediction.views), second.as_ref()];
         if self.fullpel_runs
-            && !EDGE
             && let Some([params0, params1]) =
                 uniform_fullpel_params(&prediction, self.cells, refine, sub, fullpel, weights)
         {
-            let whole = |views: Option<&[PlaneSlice<'_, T>; 2]>,
-                         (output, stride): &mut (&mut [T], usize)| {
-                views.map_or(Ok(true), |views| {
+            let whole = |v: Option<&[PlaneSlice<'_, T>; 2]>, (out, s): &mut (&mut [T], usize)| {
+                v.map_or(Ok(true), |v| {
                     subpel_predict_block_compound_average_fast_validated_strided_into_with(
                         self.backend,
-                        &views[0],
+                        &v[0],
                         &params0,
-                        &views[1],
+                        &v[1],
                         &params1,
                         self.cwp_weight,
-                        output,
-                        *stride,
+                        out,
+                        *s,
                     )
                 })
             };
@@ -612,26 +622,21 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
          -> Result<()> {
             let [first, second] = outputs;
             let planes = [(views[0], first), (views[1], second)]
-                .map(|(views, (output, stride))| Some((views?, &mut **output, *stride)));
+                .map(|(v, (out, s))| Some((v?, &mut **out, *s)));
             run_program::<_, W>(self.backend, program, planes, &cell_in, pred, intermediate)?;
             program.clear();
             Ok(())
         };
         let origin = [prediction.plane_x, prediction.plane_y].map(|v| (v as i32) << 4);
         let mut bounds = prediction.scalings.map(|s| [0, 0, s.last_x, s.last_y]);
-        let runs = RUNS && self.fullpel_runs && !EDGE;
-        let luma = views[1].is_none();
-        let columns = self.columns;
+        let (runs, luma, columns) = (RUNS && self.fullpel_runs, views[1].is_none(), self.columns);
         for cell_row in 0..block_h / H {
             let row = cell_row * H;
-            if EDGE && row >= visible[1] {
-                break;
-            }
             let mut merged = [0, u64::from(RUNS && luma).wrapping_neg()];
             if runs {
                 let [(first, first_stride), (second, second_stride)] = &mut outputs;
-                let second = views[1]
-                    .map(|views| (views, &mut second[row * *second_stride..], *second_stride));
+                let second =
+                    views[1].map(|v| (v, &mut second[row * *second_stride..], *second_stride));
                 let found = predict_fullpel_runs(
                     self.backend,
                     &prediction,
@@ -665,33 +670,18 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             };
             for (cell_col, &cell) in row_cells.iter().enumerate() {
                 let col = cell_col * W;
-                if EDGE && col >= visible[0] {
-                    break;
-                }
                 if !TIP
                     && let Some([area_w, area_h]) = area
-                    && (col.is_multiple_of(area_w) || cell_col == 0)
+                    && ((col & (area_w - 1)) == 0 || cell_col == 0)
                 {
-                    let (area_x, area_y) = (col / area_w * area_w, row / area_h * area_h);
-                    let size = [area_w.min(block_w - area_x), area_h.min(block_h - area_y)];
-                    let at = [
-                        origin[0] + ((area_x as i32) << 4),
-                        origin[1] + ((area_y as i32) << 4),
-                    ];
-                    for ((b, s), cand) in bounds
-                        .iter_mut()
-                        .zip(&prediction.scalings)
-                        .zip(block_candidates)
-                    {
-                        let a = super::refinemv::unscaled_area_bounds(
-                            at,
-                            size,
-                            cand,
-                            [sub.0, sub.1],
-                            s,
-                        );
-                        *b = [a.first_x, a.first_y, a.last_x, a.last_y];
-                    }
+                    update_area_bounds(
+                        &mut bounds,
+                        &prediction.scalings,
+                        block_candidates,
+                        origin,
+                        ([col, row], [area_w, area_h], [block_w, block_h]),
+                        sub,
+                    );
                 }
                 let skip = if RUNS {
                     merged.map(|mask| mask >> cell_col.min(63) & 1 != 0)
@@ -726,8 +716,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                         !self.check_uniform || placements_inside(&placements, [W, H], frame);
                     (placements, uniform)
                 };
-                let edge = EDGE && (col + W > visible[0] || row + H > visible[1]);
-                if uniform && W == H && W <= 8 && !edge && (!RUNS || skip == [false, luma]) {
+                if uniform && W == H && W <= 8 && (!RUNS || skip == [false, luma]) {
                     if !program.push([row, col], placements) {
                         run(program, &mut outputs, pred, intermediate)?;
                         program.push([row, col], placements);
@@ -746,20 +735,6 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     else {
                         continue;
                     };
-                    if !edge {
-                        predict_cell(
-                            self.backend,
-                            views,
-                            target,
-                            &cell_in,
-                            pred,
-                            intermediate,
-                            output,
-                            *stride,
-                        )?;
-                        continue;
-                    }
-                    let mut staged = [T::default(); MAX_MOTION_GRID_SUBBLOCK_SAMPLES];
                     predict_cell(
                         self.backend,
                         views,
@@ -767,21 +742,161 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                         &cell_in,
                         pred,
                         intermediate,
-                        &mut staged,
-                        W,
+                        output,
+                        *stride,
                     )?;
-                    let width = W.min(visible[0].saturating_sub(col));
-                    for (source, target) in staged
-                        .chunks_exact(W)
-                        .zip(output.chunks_mut(*stride))
-                        .take(H.min(visible[1].saturating_sub(row)))
-                    {
-                        target[..width].copy_from_slice(&source[..width]);
-                    }
                 }
             }
         }
         run(program, &mut outputs, pred, intermediate)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn plane_edge(
+        &self,
+        [w, h]: [usize; 2],
+        [runs_flag, tip]: [bool; 2],
+        plane: PlaneId,
+        mut outputs: [(&mut [T], usize); 2],
+        program: &mut GridProgram,
+    ) -> Result<()> {
+        let (prediction, second, sub, frame, visible, area, _) =
+            self.prepare_plane([w, h], [runs_flag, tip, true], plane)?;
+        let (block_w, block_h) = (prediction.block_w, prediction.block_h);
+        let bit_depth = self.info.bit_depth();
+        let block_candidates = [self.block.mv0, self.block.mv1];
+        let views = [Some(&prediction.views), second.as_ref()];
+        let GridProgram {
+            pred, intermediate, ..
+        } = program;
+        let cell_in = CellInputs {
+            prediction: &prediction,
+            bit_depth,
+            interp: self.block.interp,
+            cwp_weight: self.cwp_weight,
+            frame,
+            sub,
+        };
+        let origin = [prediction.plane_x, prediction.plane_y].map(|v| (v as i32) << 4);
+        let mut bounds = prediction.scalings.map(|s| [0, 0, s.last_x, s.last_y]);
+        for cell_row in 0..block_h / h {
+            let row = cell_row * h;
+            if row >= visible[1] {
+                break;
+            }
+            let row_base = cell_row * self.columns;
+            let row_cells = self.cells.get(row_base..row_base + block_w / w).ok_or(
+                ReconError::ArithmeticOverflow {
+                    context: "motion-grid cell lookup",
+                },
+            )?;
+            let row_candidates = if tip {
+                self.candidates
+                    .get(row_base..row_base + block_w / w)
+                    .ok_or(ReconError::ArithmeticOverflow {
+                        context: "motion-grid candidate lookup",
+                    })?
+            } else {
+                &[]
+            };
+            for (cell_col, &cell) in row_cells.iter().enumerate() {
+                let col = cell_col * w;
+                if col >= visible[0] {
+                    break;
+                }
+                if !tip
+                    && let Some([aw, ah]) = area
+                    && ((col & (aw - 1)) == 0 || cell_col == 0)
+                {
+                    update_area_bounds(
+                        &mut bounds,
+                        &prediction.scalings,
+                        block_candidates,
+                        origin,
+                        ([col, row], [aw, ah], [block_w, block_h]),
+                        sub,
+                    );
+                }
+                let (placements, uniform) = if tip {
+                    let Some(&cand) = row_candidates.get(cell_col) else {
+                        return Err(DecodeHeaderStateError::InvalidBlockGeometry.into());
+                    };
+                    unscaled_cell_placements(
+                        &prediction,
+                        cell,
+                        cand,
+                        [col, row, w, h],
+                        sub,
+                        self.check_uniform,
+                        frame,
+                    )
+                } else {
+                    let at = [
+                        origin[0] + ((col as i32) << 4),
+                        origin[1] + ((row as i32) << 4),
+                    ];
+                    let placements = core::array::from_fn(|r| {
+                        (unscaled_cell_start(at, cell.mvs[r], sub), bounds[r])
+                    });
+                    let uniform =
+                        !self.check_uniform || placements_inside(&placements, [w, h], frame);
+                    (placements, uniform)
+                };
+                let params = placements
+                    .map(|p| unscaled_cell_params(p, [w, h], (bit_depth, self.block.interp)));
+                let target = (cell, &params, uniform, [col, row, w, h]);
+                let clipped = col + w > visible[0] || row + h > visible[1];
+                for (v, (out, stride)) in views.iter().zip(outputs.iter_mut()) {
+                    let (Some(v), Some(out)) = (v, out.get_mut(row * *stride + col..)) else {
+                        continue;
+                    };
+                    if clipped {
+                        predict_edge_cell(
+                            self.backend,
+                            v,
+                            target,
+                            &cell_in,
+                            (pred, intermediate),
+                            (visible, out, *stride),
+                        )?;
+                    } else {
+                        predict_cell(
+                            self.backend,
+                            v,
+                            target,
+                            &cell_in,
+                            pred,
+                            intermediate,
+                            out,
+                            *stride,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn update_area_bounds(
+    bounds: &mut [[i32; 4]; 2],
+    scalings: &[PlaneScaling; 2],
+    block_candidates: [MotionVector; 2],
+    origin: [i32; 2],
+    ([col, row], [area_w, area_h], [block_w, block_h]): ([usize; 2], [usize; 2], [usize; 2]),
+    sub: (u32, u32),
+) {
+    let (area_x, area_y) = (col & !(area_w - 1), row & !(area_h - 1));
+    let size = [area_w.min(block_w - area_x), area_h.min(block_h - area_y)];
+    let at = [
+        origin[0] + ((area_x as i32) << 4),
+        origin[1] + ((area_y as i32) << 4),
+    ];
+    for ((b, s), cand) in bounds.iter_mut().zip(scalings).zip(block_candidates) {
+        let a = super::refinemv::unscaled_area_bounds(at, size, cand, [sub.0, sub.1], s);
+        *b = [a.first_x, a.first_y, a.last_x, a.last_y];
     }
 }
 
@@ -851,6 +966,39 @@ fn run_program<T: ReconSample, const SIZE: usize>(
                 stride,
             )?;
         }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn predict_edge_cell<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
+    views: &[PlaneSlice<'_, T>; 2],
+    target: CellTarget<'_>,
+    cell_in: &CellInputs<'_, '_, T>,
+    (pred, intermediate): (&mut Pred, &mut Intermediate),
+    (visible, output, stride): ([usize; 2], &mut [T], usize),
+) -> Result<()> {
+    let (_, _, _, [col, row, w, h]) = target;
+    let mut staged = [T::default(); MAX_MOTION_GRID_SUBBLOCK_SAMPLES];
+    predict_cell(
+        backend,
+        views,
+        target,
+        cell_in,
+        pred,
+        intermediate,
+        &mut staged,
+        w,
+    )?;
+    let width = w.min(visible[0].saturating_sub(col));
+    for (src, dst) in staged
+        .chunks_exact(w)
+        .zip(output.chunks_mut(stride))
+        .take(h.min(visible[1].saturating_sub(row)))
+    {
+        dst[..width].copy_from_slice(&src[..width]);
     }
     Ok(())
 }
@@ -972,10 +1120,11 @@ fn unscaled_cell_start(
     [mv_row, mv_col]: [i32; 2],
     (sub_x, sub_y): (u32, u32),
 ) -> [i32; 2] {
-    [
-        ((x16 + round2_signed_sub(mv_col, sub_x)) << 6) + 32,
-        ((y16 + round2_signed_sub(mv_row, sub_y)) << 6) + 32,
-    ]
+    let (row, col) = (
+        round2_signed_sub(mv_row, sub_y),
+        round2_signed_sub(mv_col, sub_x),
+    );
+    [((x16 + col) << 6) + 32, ((y16 + row) << 6) + 32]
 }
 
 type CellUnit = ([i32; 2], [usize; 2], (u32, u32));
