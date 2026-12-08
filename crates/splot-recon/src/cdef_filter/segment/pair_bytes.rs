@@ -16,14 +16,14 @@ const PAIR_BYTE_STARTS: CdefTapStarts = cdef_tap_starts(
 );
 
 impl CdefUnitFilters {
-    /// Whether [`CdefPairSegment::gather_bytes_with`] suffices for the unit's chroma filter.
+    /// Whether `CdefPairSegment::gather_bytes_with` suffices for the unit's chroma filter.
     pub fn chroma_bytes_suffice(&self) -> bool {
         self.chroma.filter.coeff_shift == 0 && self.chroma.wide8
     }
 }
 
 impl CdefPairSegment {
-    /// Gathers the chroma pair as bytes for [`cdef_filter_segment_with`] using `backend`.
+    /// Gathers the chroma pair as bytes for `cdef_filter_segment_with` using `backend`.
     #[inline]
     pub fn gather_bytes_with(
         &mut self,

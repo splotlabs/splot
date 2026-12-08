@@ -166,10 +166,11 @@ pub(crate) fn walk_inter_frame<T: ReconSample>(
     )?;
     scratch.payload = payload_scratch;
     let mut recycled = scratch.pooled_planes();
-    let workspace = splot_recon::CurrentFrameWorkspace::new_recycled_from(
+    let workspace = splot_recon::CurrentFrameWorkspace::new_recycled_for_frame(
         geometry.info(),
         scratch.kernels(),
         &mut recycled,
+        core.refresh_frame_flags != Some(0),
     )?; // the last frame's buffers keep its samples: restore the fill if § 7.11/§ 7.13 ever leave a coded sample unwritten
     let _quantizer_delta_scope = FrameQuantizerDeltasScope::install(quantizer_deltas);
     let InterBlockDecodeOutput {
@@ -223,9 +224,6 @@ pub(crate) fn decode_tip_output_frame<T: ReconSample>(
     Ok((frame, core, frame_cdfs, None, motion_field, segment_ids))
 }
 
-/// The entropy products of a TIP output frame, which parses no blocks: the
-/// initial CDFs pass through unchanged and the segment-id map is empty. They
-/// do not depend on the frame's samples, so a caller may publish them first.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn tip_output_products(
     core: &FrameHeaderCore,
@@ -256,7 +254,6 @@ pub(crate) fn tip_output_products(
     Ok((frame_cdfs, segment_ids))
 }
 
-/// Predicts a TIP output frame's samples and its stored motion field.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn reconstruct_tip_output<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
@@ -414,9 +411,7 @@ fn frame_cdf_load(
     )
 }
 
-/// The CDFs frame `core` starts from (§ 5.18.2 `set_primary_ref_frame_and_ctx`):
-/// the defaults, or the saved CDFs of the primary reference blended with the
-/// secondary one. The encoder facade calls it with no `candidate`.
+/// The CDFs frame `core` starts from (§ 5.18.2 `set_primary_ref_frame_and_ctx`): the defaults, or the saved CDFs of the primary reference blended with the secondary one.
 pub fn resolve_initial_frame_cdfs(
     core: &FrameHeaderCore,
     sequence: &SequenceHeader,
@@ -529,26 +524,19 @@ fn resolve_initial_frame_cdfs_reusing(
         .ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
 }
 
-/// Exact pending entropy products one frame's tile parse may consume.
 #[derive(Default)]
 pub(crate) struct EntropyDependencies {
-    /// The primary and optional blend CDF slots.
     cdfs: [Option<FrameCdfHandle>; 2],
     ccso_grids: [Option<CcsoGridHandle>; 3],
     segment_ids: Option<SegmentIdMapHandle>,
 }
 
 impl EntropyDependencies {
-    /// Whether every product this parse reads has been published or failed.
-    /// The reused CCSO grids are not among them: the parse reads no flag of
-    /// a reused plane (§ 5.20.10.2).
     pub(crate) fn is_settled(&self) -> bool {
         self.cdfs.iter().flatten().all(FrameCdfHandle::is_settled)
             && self.segment_ids.iter().all(SegmentIdMapHandle::is_settled)
     }
 
-    /// Whether the grids the frame's CCSO planes reuse have been published
-    /// or failed.
     pub(crate) fn ccso_settled(&self) -> bool {
         self.ccso_grids
             .iter()
@@ -556,13 +544,11 @@ impl EntropyDependencies {
             .all(CcsoGridHandle::is_settled)
     }
 
-    /// The grid each CCSO plane reuses, once [`Self::ccso_settled`].
     pub(crate) fn reused_ccso(&self) -> [Option<&crate::filters::ccso::CcsoUnitGrid>; 3] {
         reused_ccso_sources(&self.ccso_grids)
     }
 }
 
-/// The published grid behind each handle of [`reused_ccso_grids`].
 pub(crate) fn reused_ccso_sources(
     grids: &[Option<CcsoGridHandle>; 3],
 ) -> [Option<&crate::filters::ccso::CcsoUnitGrid>; 3] {
@@ -574,7 +560,6 @@ pub(crate) fn reused_ccso_sources(
     })
 }
 
-/// Resolves entropy-product identities before the current frame refreshes slots.
 pub(crate) fn entropy_dependencies(
     core: &FrameHeaderCore,
     sequence: &SequenceHeader,
@@ -609,7 +594,6 @@ pub(crate) fn entropy_dependencies(
     }
 }
 
-/// The saved grid handle each CCSO plane's `sb_reuse_ccso` copies from.
 pub(crate) fn reused_ccso_grids(
     core: &FrameHeaderCore,
     sequence: &SequenceHeader,
@@ -669,8 +653,6 @@ fn previous_segment_slot(core: &FrameHeaderCore, reference: &ReferenceMetadata) 
         .and_then(|&slot| usize::try_from(slot).ok())
 }
 
-/// The segment-ID product of the frame § 7.21 `load_previous_segment_ids`
-/// reads, which the entropy pass holds in place of the typed references.
 fn previous_segment_handle<'a>(
     core: &FrameHeaderCore,
     reference: &'a ReferenceMetadata,
@@ -704,31 +686,17 @@ const fn cdf_blending_enabled(
     enable_avg_cdf && !matches!(tip_frame_mode, Some(TipFrameMode::AsOutput)) && !bru_inactive
 }
 
-/// Reference lists a frame header can name: `REFS_PER_FRAME` (AV2 § 3) plus
-/// the bridge slot.
 const ROW_LISTS: usize = 8;
 
-/// Each reference list's samples with its per-frame scalings, borrowed once
-/// for a row of blocks, or `None` where the list's slot lent no samples then.
-///
-/// [`hold_row_references`] runs when the row's reconstruction starts, after
-/// its reference admission: the row gate has seen every list the row reads
-/// publish the rows its blocks reach, or settle. A published row is final and
-/// the watermark only grows, so the borrowed prefix covers every block of the
-/// row however far the reference publishes or freezes meanwhile; each read
-/// still checks it.
 pub(in crate::prediction::inter) type RowReferences<'a, T> =
     [Option<reference::ReferenceSamples<'a, T>>; ROW_LISTS];
 
-/// A block's reference lists: the slots they name, their per-frame facts and
-/// the row borrows of their samples.
 pub(in crate::prediction::inter) type BlockLists<'a, T> = (
     &'a [u32],
     &'a block::FrameRefFacts,
     &'a RowReferences<'a, T>,
 );
 
-/// Borrows the slot of each list of `ref_frame_idx` for one row of blocks.
 pub(in crate::prediction::inter) fn hold_row_references<'a, T: ReconSample>(
     reference: &'a InterReferenceState<T>,
     (ref_frame_idx, facts): (&[u32], &'a block::FrameRefFacts),
@@ -740,7 +708,6 @@ pub(in crate::prediction::inter) fn hold_row_references<'a, T: ReconSample>(
     })
 }
 
-/// The row borrow of list `ref_frame`, when it has one.
 #[inline]
 fn row_reference<'a, T: ReconSample>(
     row: &RowReferences<'a, T>,
@@ -749,21 +716,12 @@ fn row_reference<'a, T: ReconSample>(
     *row.get(usize::try_from(ref_frame).ok()?)?
 }
 
-/// The reference samples one inter block reads.
 pub(in crate::prediction::inter) struct HeldInterBlockReferences<'a, T: ReconSample> {
     reference0: reference::ReferenceSamples<'a, T>,
-    /// The second list's samples; `reference0` for a single-reference block.
     reference1: reference::ReferenceSamples<'a, T>,
     compound: bool,
 }
 
-/// Borrows the reference frames one placed inter block names, from the row
-/// borrows of `row` when both lists have one.
-///
-/// # Errors
-///
-/// Returns a typed reference-state diagnostic when a named slot has no readable
-/// frame samples or `facts` no scalings for it.
 #[inline]
 pub(in crate::prediction::inter) fn hold_inter_block_references<'a, T: ReconSample>(
     (ref_frame_idx, facts, row): BlockLists<'a, T>,
@@ -815,13 +773,6 @@ impl<'a, T: ReconSample> HeldInterBlockReferences<'a, T> {
         self.reference0
     }
 
-    /// Predicts the held block, which does not refine its motion, into
-    /// `sink`: a single-reference translation straight from its motion vector.
-    ///
-    /// # Errors
-    ///
-    /// As [`mc::motion_compensate_single_block_into`] and
-    /// [`mc::predict_inter_block`].
     pub(in crate::prediction::inter) fn predict_into(
         &self,
         backend: splot_core::simd::SimdBackend,
@@ -845,7 +796,6 @@ impl<'a, T: ReconSample> HeldInterBlockReferences<'a, T> {
         mc::predict_inter_block(backend, sink, &self.block_params(placed, rect), offset)
     }
 
-    /// Builds the § 7.13.3 prediction parameters for the held block.
     pub(in crate::prediction::inter) fn block_params(
         &self,
         placed: &PlacedInterBlock,
@@ -918,7 +868,6 @@ pub(crate) fn hold_reference_slot<T: ReconSample>(
         .map_err(Into::into)
 }
 
-/// Borrows two named references in list order, once when both name one slot.
 pub(in crate::prediction::inter) fn hold_reference_pair<T: ReconSample>(
     reference: &InterReferenceState<T>,
     first: u32,
@@ -1172,8 +1121,7 @@ pub struct InterBlock {
     pub mv: MotionVector,
     pub mv1: MotionVector,
     pub interp: ReconInterpolationFilter,
-    /// Per-list § 7.13.3.23 warp models; slot 1 is only compound LOCALWARP and a
-    /// `None` slot uses translational motion compensation.
+    /// Per-list § 7.13.3.23 warp models; slot 1 is only compound LOCALWARP and a `None` slot uses translational motion compensation.
     pub warp_params: [Option<[i32; 6]>; 2],
     pub bawp: BawpSyntax,
     pub interintra: Option<InterIntraPrediction>,
@@ -1312,8 +1260,7 @@ pub struct InterResidualBlock {
     pub(crate) cctx_pair_delta: i16,
     pub(crate) coeffs: crate::bitstream::tile_payload::LumaCoeffBlock,
 }
-/// The reference frames one frame's decode reads: their samples in `store`,
-/// and everything else in [`ReferenceMetadata`], which it dereferences to.
+/// The reference frames one frame's decode reads: their samples in `store`, and everything else in `ReferenceMetadata`, which it dereferences to.
 pub struct InterReferenceState<T: ReconSample> {
     store: ReferenceFrameStore<RefFrameSlot<T>>,
     pub metadata: ReferenceMetadata,
@@ -1333,9 +1280,7 @@ impl<T: ReconSample> core::ops::DerefMut for InterReferenceState<T> {
     }
 }
 
-/// What a frame's decode reads of its reference frames apart from their
-/// samples. It names no sample type, so its readers compile once for every
-/// bit depth.
+/// What a frame's decode reads of its reference frames apart from their samples.
 #[derive(Default)]
 pub struct ReferenceMetadata {
     pub header_state: ReferenceHeaderState,
@@ -1344,8 +1289,6 @@ pub struct ReferenceMetadata {
     pub ref_ccso_unit_grids: RefSlots<Option<CcsoGridHandle>>,
     pub ref_segment_ids: RefSlots<Option<SegmentIdMapHandle>>,
     pub ref_motion_fields: RefSlots<Option<MotionFieldHandle>>,
-    /// The geometry of each stored frame, which [`InterReferenceState::put`]
-    /// records.
     ref_frame_info: [Option<DecodedFrameInfo>; ReferenceSlot::MAX_SLOTS],
 }
 
@@ -1355,11 +1298,6 @@ impl<T: ReconSample> InterReferenceState<T> {
         self.metadata.retire_handles();
     }
 
-    /// Builds a reference-free state over a minimal empty store.
-    ///
-    /// # Errors
-    /// Returns [`splot_recon::ReconError`] when the minimal store capacity is
-    /// rejected.
     pub(crate) fn empty() -> splot_recon::Result<Self> {
         Ok(Self {
             store: ReferenceFrameStore::with_capacity(1)?,
@@ -1380,10 +1318,6 @@ impl<T: ReconSample> InterReferenceState<T> {
         })
     }
 
-    /// Stores `frame` in `slot` and records its geometry in the metadata.
-    ///
-    /// # Errors
-    /// Returns [`splot_recon::ReconError`] when `slot` is outside the store.
     pub(crate) fn put(
         &mut self,
         slot: ReferenceSlot,
@@ -1397,14 +1331,12 @@ impl<T: ReconSample> InterReferenceState<T> {
         Ok(())
     }
 
-    /// The frame stored in `slot`.
     pub(crate) fn frame(&self, slot: ReferenceSlot) -> Option<&RefFrameSlot<T>> {
         self.store.get(slot).ok().flatten()
     }
 }
 
 impl ReferenceMetadata {
-    /// The geometry of the frame stored in `slot`.
     pub(crate) fn frame_info(&self, slot: u32) -> Option<DecodedFrameInfo> {
         *self.ref_frame_info.get(slot as usize)?
     }
@@ -1419,12 +1351,6 @@ impl ReferenceMetadata {
         self.ref_motion_fields = RefSlots::default();
     }
 
-    /// Shares the selected reference slots' published § 7.9 motion fields.
-    ///
-    /// A selected slot whose frame has not reconstructed yet yields `None` for
-    /// the whole list: the § 7.9 projection would otherwise read that reference
-    /// as motionless and silently decode a different frame. Unselected slots
-    /// are not projection inputs and need not stall the frame.
     pub(crate) fn resolve_motion_fields(
         &self,
         ref_frame_idx: &[u32],
@@ -1459,27 +1385,17 @@ impl ReferenceMetadata {
     }
 }
 
-/// The settled state of the reference frames one frame's prediction reads.
-///
-/// A frame's entropy walk parses without reference samples; only reconstruction
-/// reads them. A caller polls [`Self::is_ready`] before enqueuing work that
-/// reads samples, and blocks on [`Self::wait`] when it is about to read them on
-/// the driver thread itself.
 pub(crate) struct PixelReferenceGate<'a, T: ReconSample> {
     slots: RefSlots<Option<&'a RefFrameSlot<T>>>,
 }
 
-/// The reference slots a parsed frame header names for pixel prediction.
-/// Whether `core` is a `bru_inactive == 1` frame, whose § 7.2 wrapup copies
-/// `FrameStore[ ref_frame_idx[ bru_ref ] ]` and records a zero motion field on
-/// `bru_ref` instead of decoding tiles.
 pub(crate) fn bru_inactive_frame(core: &FrameHeaderCore) -> bool {
     core.inter
         .as_ref()
         .is_some_and(|inter| inter.bru_inactive == Some(true))
 }
 
-/// The reference slot `ref_frame_idx[ bru_ref ]` of a `use_bru == 1` frame.
+/// The reference slot `ref_frame_idx` bru_ref ` of a `use_bru == 1` frame.
 pub fn bru_ref_slot(core: &FrameHeaderCore) -> Option<u32> {
     let inter = core.inter.as_ref()?;
     let bru_ref = usize::try_from(inter.bru_ref?).ok()?;
@@ -1496,18 +1412,10 @@ pub(crate) fn named_pixel_reference_slots(core: &FrameHeaderCore) -> impl Iterat
 }
 
 impl<T: ReconSample> PixelReferenceGate<'_, T> {
-    /// Whether every named reference frame has settled.
     pub(crate) fn is_ready(&self) -> bool {
         self.slots.iter().flatten().all(|slot| slot.is_settled())
     }
 
-    /// Blocks the calling driver thread until every named reference frame has
-    /// settled.
-    ///
-    /// # Errors
-    ///
-    /// Returns an internal diagnostic when a referenced frame's filter phase
-    /// failed; the driver replaces it with that frame's own recorded failure.
     pub(crate) fn wait(&self) -> Result<()> {
         let mut first_error = None;
         for slot in self.slots.iter().flatten() {
@@ -1539,7 +1447,6 @@ fn distinct_reference_slots(
 }
 
 impl ReferenceMetadata {
-    /// Shares each distinct motion-field product named by a reference map.
     pub(crate) fn motion_dependencies(
         &self,
         ref_frame_idx: &[u32],
@@ -1556,10 +1463,6 @@ impl ReferenceMetadata {
 }
 
 impl<T: ReconSample> InterReferenceState<T> {
-    /// Gates on the stored frames the named reference slots resolve to.
-    ///
-    /// Slots without a stored frame are left out: reading one is already a
-    /// fail-closed diagnostic at the point of use.
     pub(crate) fn pixel_reference_gate(
         &self,
         named: impl IntoIterator<Item = u32>,
@@ -1835,9 +1738,7 @@ fn validate_sef_frame_core(
     Ok(())
 }
 
-/// Whether frame `core` over `reference` has the past/future reference pair
-/// TIP needs (§ 7.12.2) with an inter frame on at least one side (§ 7.9):
-/// the rule the decoder checks.
+/// Whether frame `core` over `reference` has the past/future reference pair TIP needs (§ 7.12.2) with an inter frame on at least one side (§ 7.9): the rule the decoder checks.
 pub fn tip_pair_available(core: &FrameHeaderCore, reference: &ReferenceMetadata) -> bool {
     required_tip_reference_pair(core, reference, ByteOffset::new(0), None).is_ok()
 }

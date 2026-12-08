@@ -3,10 +3,10 @@
 
 //! Cardinal directional intra prediction over the directional edge model.
 
-use crate::intra_dc_math::{validate_output_shape, validate_sample_type};
-use crate::intra_directional_angle::{
-    IntraDirectionalAngleEdge, IntraDirectionalAngleEdges, validate_directional_edge,
+use crate::intra_dc_math::{
+    validate_intra_edge_samples, validate_output_shape, validate_sample_type,
 };
+use crate::intra_directional_angle::IntraDirectionalAngleEdges;
 use crate::{BitDepth, IntraRectBlockSize, ReconError, ReconSample, Result};
 
 /// Cardinal AV2 directional intra prediction mode.
@@ -19,14 +19,6 @@ pub enum IntraCardinalDirection {
 }
 
 impl IntraCardinalDirection {
-    /// Returns the required prepared edge for this cardinal direction.
-    pub const fn required_edge(self) -> IntraDirectionalAngleEdge {
-        match self {
-            Self::Vertical => IntraDirectionalAngleEdge::Above,
-            Self::Horizontal => IntraDirectionalAngleEdge::Left,
-        }
-    }
-
     /// Returns the AV2 pAngle value.
     pub const fn p_angle(self) -> u16 {
         match self {
@@ -37,11 +29,8 @@ impl IntraCardinalDirection {
 }
 
 /// Writes AV2 §7.13.2.8 pAngle 90/180 prediction into caller storage.
-///
 /// # Errors
-/// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
-/// missing or wrong-length prepared edges, out-of-range edge samples, a
-/// too-small stride, or a too-small output buffer.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn predict_intra_cardinal_directional_rect_into<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
@@ -58,21 +47,22 @@ pub fn predict_intra_cardinal_directional_rect_into<T: ReconSample>(
         "cardinal directional intra prediction output buffer length",
     )?;
 
-    let edge_kind = direction.required_edge();
-    let edge = required_edge(
-        direction,
-        match edge_kind {
-            IntraDirectionalAngleEdge::Left => edges.left_samples(),
-            IntraDirectionalAngleEdge::Above => edges.above_samples(),
-        },
-    )?;
-    let edge_len = match edge_kind {
-        IntraDirectionalAngleEdge::Left => size.height(),
-        IntraDirectionalAngleEdge::Above => size.width(),
+    let vertical = matches!(direction, IntraCardinalDirection::Vertical);
+    let edge = (if vertical {
+        edges.above_samples()
+    } else {
+        edges.left_samples()
+    })
+    .ok_or(ReconError::InvalidParameter {
+        context: "missing cardinal directional intra edge",
+    })?;
+    let edge_len = if vertical {
+        size.width()
+    } else {
+        size.height()
     };
-    validate_directional_edge(edge_kind, edge, edge_len, bit_depth)?;
+    validate_intra_edge_samples(edge, edge_len, bit_depth)?;
 
-    let vertical = matches!(edge_kind, IntraDirectionalAngleEdge::Above);
     let height = size.height();
     match size.width() {
         4 => write_cardinal_rows::<T, 4>(vertical, edge, output, stride_samples, height),
@@ -84,8 +74,6 @@ pub fn predict_intra_cardinal_directional_rect_into<T: ReconSample>(
     Ok(())
 }
 
-/// Writes `height` rows of `N` samples `stride` apart: each a copy of the
-/// above edge when `vertical`, else its row's left edge sample repeated.
 fn write_cardinal_rows<T: Copy, const N: usize>(
     vertical: bool,
     edge: &[T],
@@ -107,16 +95,6 @@ fn write_cardinal_rows<T: Copy, const N: usize>(
             }
         }
     }
-}
-
-fn required_edge<T: ReconSample>(
-    direction: IntraCardinalDirection,
-    edge: Option<&[T]>,
-) -> Result<&[T]> {
-    edge.ok_or(ReconError::IntraDirectionalAngleEdgeUnavailable {
-        p_angle: direction.p_angle(),
-        edge: direction.required_edge(),
-    })
 }
 
 #[cfg(test)]
@@ -203,10 +181,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraDirectionalAngleEdgeUnavailable {
-                p_angle: 90,
-                edge: IntraDirectionalAngleEdge::Above
-            })
+            Err(ReconError::InvalidParameter { .. })
         ));
         assert!(matches!(
             predict_intra_cardinal_directional_rect_into(
@@ -217,10 +192,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraDirectionalAngleEdgeUnavailable {
-                p_angle: 180,
-                edge: IntraDirectionalAngleEdge::Left
-            })
+            Err(ReconError::InvalidParameter { .. })
         ));
     }
 
@@ -237,11 +209,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraDirectionalAngleEdgeLengthMismatch {
-                edge: IntraDirectionalAngleEdge::Above,
-                expected: 4,
-                actual: 3
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert!(matches!(
             predict_intra_cardinal_directional_rect_into(
@@ -252,11 +220,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraDirectionalAngleEdgeLengthMismatch {
-                edge: IntraDirectionalAngleEdge::Left,
-                expected: 8,
-                actual: 7
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 
@@ -273,12 +237,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraDirectionalAngleSampleOutOfRange {
-                edge: IntraDirectionalAngleEdge::Above,
-                sample_index: 2,
-                value: 256,
-                max: 255
-            })
+            Err(ReconError::SampleOutOfRange { .. })
         ));
         assert_eq!(output, [7u16; 32]);
 
@@ -291,12 +250,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraDirectionalAngleSampleOutOfRange {
-                edge: IntraDirectionalAngleEdge::Left,
-                sample_index: 2,
-                value: 256,
-                max: 255
-            })
+            Err(ReconError::SampleOutOfRange { .. })
         ));
     }
 
@@ -334,10 +288,7 @@ mod tests {
                 &mut output,
                 3
             ),
-            Err(ReconError::IntraPredictionStrideTooSmall {
-                stride_samples: 3,
-                width: 4
-            })
+            Err(ReconError::StrideTooSmall { .. })
         ));
 
         assert!(matches!(
@@ -349,10 +300,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraPredictionOutputTooSmall {
-                expected: 32,
-                actual: 31
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 

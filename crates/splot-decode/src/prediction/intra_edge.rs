@@ -2,12 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! §7.13.2.7 intra edge-filter derivation for the per-unit residual pipeline.
-//!
-//! The full-recon sink resolves the same step-1 filters from its coverage
-//! grids (`wienerns_lr/recon/edge_filter.rs`, DEFER-on-uncovered semantics);
-//! this module serves the production per-unit path, where every prior block
-//! is reconstructed, so availability comes from frame geometry and the
-//! §7.13.2.15/16 neighbour smoothness from the parse's intra edge lines.
 
 use splot_recon::{CurrentFrameWorkspace, PlaneId, ReconSample};
 

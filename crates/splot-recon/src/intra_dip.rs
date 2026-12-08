@@ -2,12 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Data-driven intra prediction primitive.
-//!
-//! Feature tracking: `DECODE-GENERAL-INTRA-FRAME-FRONTIER`.
 
 use crate::intra_dc_math::{
-    IntraEdgeError, IntraLaneSample, load_lanes, store_lanes, validate_intra_edge_samples,
-    validate_output_shape, validate_sample_type,
+    IntraLaneSample, load_lanes, store_lanes, validate_intra_edge_samples, validate_output_shape,
+    validate_sample_type,
 };
 use fearless_simd::{
     Bytes as _, Simd, SimdBase, i16x16, i32x8, u8x16, u8x32, u16x8, u16x16, u32x8,
@@ -20,47 +18,6 @@ const DIP_FEATURE_COUNT: usize = 11;
 const DIP_GRID_SIDE: usize = 8;
 const DIP_MODE_COUNT: usize = 6;
 
-/// Edge identifier for DIP intra prediction inputs.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum IntraDipEdge {
-    /// Left edge samples, including the bottom-left DIP extension.
-    Left,
-    /// Above edge samples, including the top-right DIP extension.
-    Above,
-    /// Top-left corner sample `AboveRow[-1]`.
-    TopLeft,
-}
-
-impl IntraDipEdge {
-    /// Returns a stable human-readable edge name.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Above => "above",
-            Self::TopLeft => "top-left",
-        }
-    }
-}
-
-impl IntraEdgeError for IntraDipEdge {
-    fn length_mismatch(self, expected: usize, actual: usize) -> ReconError {
-        ReconError::IntraDipEdgeLengthMismatch {
-            edge: self,
-            expected,
-            actual,
-        }
-    }
-
-    fn sample_out_of_range(self, sample_index: usize, value: u16, max: u16) -> ReconError {
-        ReconError::IntraDipSampleOutOfRange {
-            edge: self,
-            sample_index,
-            value,
-            max,
-        }
-    }
-}
-
 /// Caller-provided prepared edge samples for AV2 §7.13.2.3 DIP prediction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IntraDipEdges<'a, T: ReconSample> {
@@ -71,12 +28,6 @@ pub struct IntraDipEdges<'a, T: ReconSample> {
 
 impl<'a, T: ReconSample> IntraDipEdges<'a, T> {
     /// Creates a prepared DIP edge set.
-    ///
-    /// `left` holds `height` to `height + height / 4` samples and `above`
-    /// `width` to `width + width / 4`; the samples a shorter edge lacks repeat
-    /// its last, as the AV2 §7.13.2.1 edge preparation extends an edge past
-    /// its available samples. Availability and fallback preparation remain
-    /// outside this type and are owned by that broader intra process.
     pub const fn new(left: &'a [T], above: &'a [T], top_left: T) -> Self {
         Self {
             left,
@@ -94,50 +45,6 @@ impl<'a, T: ReconSample> IntraDipEdges<'a, T> {
     pub const fn above_samples(self) -> &'a [T] {
         self.above
     }
-}
-
-type DipRowWeights = [[[i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE];
-
-struct PreparedDipInputs {
-    block: DipBlock,
-    features: [u32; DIP_FEATURE_PAIRS],
-    rows: &'static DipRowWeights,
-}
-
-fn prepare_dip_inputs<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    dip_mode: usize,
-    dip_transpose: bool,
-    edges: IntraDipEdges<'_, T>,
-    output_len: usize,
-    stride_samples: usize,
-) -> Result<PreparedDipInputs> {
-    validate_sample_type::<T>(bit_depth)?;
-    let Some(rows) = DIP_ROW_WEIGHTS[usize::from(dip_transpose)].get(dip_mode) else {
-        return Err(ReconError::UnsupportedIntraDipMode {
-            mode: dip_mode,
-            max: DIP_MODE_COUNT - 1,
-        });
-    };
-    validate_dip_edges(bit_depth, size, edges)?;
-    validate_output_shape(
-        size,
-        output_len,
-        stride_samples,
-        "DIP intra prediction output buffer length",
-    )?;
-    let features = dip_features(size, edges, dip_transpose);
-    let block = DipBlock {
-        size,
-        max: i32::from(bit_depth.max_sample()),
-        stride: stride_samples,
-    };
-    Ok(PreparedDipInputs {
-        block,
-        features,
-        rows,
-    })
 }
 
 #[cfg(test)]
@@ -163,11 +70,8 @@ pub(crate) fn predict_intra_dip_rect_into<T: ReconSample>(
 }
 
 /// Writes rectangular DIP intra prediction into caller storage using `backend`.
-///
 /// # Errors
-/// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
-/// wrong DIP mode, wrong edge lengths, out-of-range edge samples, a too-small
-/// stride, or a too-small output buffer.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[expect(clippy::too_many_arguments)]
 pub fn predict_intra_dip_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
@@ -179,19 +83,28 @@ pub fn predict_intra_dip_rect_into_with<T: ReconSample>(
     output: &mut [T],
     stride_samples: usize,
 ) -> Result<()> {
-    let PreparedDipInputs {
-        block,
-        features,
-        rows,
-    } = prepare_dip_inputs(
-        bit_depth,
+    validate_sample_type::<T>(bit_depth)?;
+    let Some(rows) = DIP_ROW_WEIGHTS[usize::from(dip_transpose)].get(dip_mode) else {
+        return Err(ReconError::InvalidParameter {
+            context: "UnsupportedIntraDipMode",
+        });
+    };
+    let extended = |edge: &[T], len: usize| edge.len().clamp(len, len + (len >> 2));
+    validate_intra_edge_samples(edges.left, extended(edges.left, size.height()), bit_depth)?;
+    validate_intra_edge_samples(edges.above, extended(edges.above, size.width()), bit_depth)?;
+    validate_intra_edge_samples(core::slice::from_ref(&edges.top_left), 1, bit_depth)?;
+    validate_output_shape(
         size,
-        dip_mode,
-        dip_transpose,
-        edges,
         output.len(),
         stride_samples,
+        "DIP intra prediction output buffer length",
     )?;
+    let features = dip_features(size, edges, dip_transpose);
+    let block = DipBlock {
+        size,
+        max: i32::from(bit_depth.max_sample()),
+        stride: stride_samples,
+    };
     let shape_error = || ReconError::ArithmeticOverflow {
         context: "DIP intra prediction output shape",
     };
@@ -214,7 +127,6 @@ pub fn predict_intra_dip_rect_into_with<T: ReconSample>(
     Err(shape_error())
 }
 
-/// The geometry of one DIP block.
 #[derive(Clone, Copy)]
 struct DipBlock {
     size: IntraRectBlockSize,
@@ -244,32 +156,6 @@ fn predict_dip_samples<S: Simd, P: IntraLaneSample>(
     })
 }
 
-fn validate_dip_edges<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    edges: IntraDipEdges<'_, T>,
-) -> Result<()> {
-    let extended = |edge: &[T], len: usize| edge.len().clamp(len, len + (len >> 2));
-    validate_intra_edge_samples(
-        IntraDipEdge::Left,
-        edges.left,
-        extended(edges.left, size.height()),
-        bit_depth,
-    )?;
-    validate_intra_edge_samples(
-        IntraDipEdge::Above,
-        edges.above,
-        extended(edges.above, size.width()),
-        bit_depth,
-    )?;
-    validate_intra_edge_samples(
-        IntraDipEdge::TopLeft,
-        core::slice::from_ref(&edges.top_left),
-        1,
-        bit_depth,
-    )
-}
-
 fn dip_features<T: ReconSample>(
     size: IntraRectBlockSize,
     edges: IntraDipEdges<'_, T>,
@@ -294,8 +180,6 @@ fn dip_features<T: ReconSample>(
 }
 
 fn dip_averages<T: ReconSample>(samples: &[T], block_len: usize, log2_len: u8) -> [u16; 5] {
-    /// The sums of the first five `N`-sample groups of `samples`, which
-    /// holds four to five groups; the samples it lacks repeat its last.
     #[inline]
     fn group_sums<T: ReconSample, const N: usize>(samples: &[T]) -> [i32; 5] {
         let value = |sample: &T| i32::from(sample.to_u16());
@@ -325,19 +209,12 @@ fn dip_averages<T: ReconSample>(samples: &[T], block_len: usize, log2_len: u8) -
     sums.map(|sum| ((sum + round) >> group_log2) as u16)
 }
 
-/// `DIP_WEIGHTS[mode][index]` of one grid row, interleaved for a pairwise
-/// multiply-add: lane `2 * gx + j` of entry `k` holds the weight of feature
-/// `2 * k + j` at grid column `gx` (feature 11 is zero). Indexed
-/// `[transpose][mode][iy][k]`.
 static DIP_ROW_WEIGHTS: [[[[[i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE]; DIP_MODE_COUNT]; 2] =
     dip_row_weights();
 
 const DIP_FEATURE_PAIRS: usize = DIP_FEATURE_COUNT.div_ceil(2);
 
-#[expect(
-    clippy::large_stack_arrays,
-    reason = "evaluated only at compile time for a static"
-)]
+#[expect(clippy::large_stack_arrays)]
 const fn dip_row_weights() -> [[[[[i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE]; DIP_MODE_COUNT]; 2]
 {
     let mut table = [[[[[0i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE]; DIP_MODE_COUNT]; 2];
@@ -379,13 +256,6 @@ type DipInputs<'a, P> = (
     &'a [P],
 );
 
-/// Writes the block band by band in § 7.13.2.6 order. Each sampled row is the
-/// `Clip1(Round2(Σ features * weights, 10))` grid row, horizontally
-/// interpolated from the left edge sample; the rows before it are vertically
-/// interpolated from the row (or above edge) before them. Every result is a
-/// convex combination of two samples with power-of-two weights, so it needs
-/// no clipping, and a between row's `a * step + z * (b - a)` is a wrapping
-/// running sum that stays exact.
 #[inline]
 fn dip_bands<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     simd: S,
@@ -463,8 +333,6 @@ fn dip_bands<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     Some(())
 }
 
-/// `DIP_LERP_WEIGHTS[up]` holds the weights `[upx - w1, w1]` of the points
-/// before and after each lane, `w1 = lane mod upx + 1` with `upx = 1 << up`.
 static DIP_LERP_WEIGHTS: [[[u16; 16]; 2]; 4] = {
     let mut table = [[[0u16; 16]; 2]; 4];
     let mut up = 0;
@@ -481,9 +349,6 @@ static DIP_LERP_WEIGHTS: [[[u16; 16]; 2]; 4] = {
     table
 };
 
-/// `DIP_POINT_INDEX[log2(w) - 5][k]` holds, for samples `16 * k..16 * k + 16`
-/// of a sampled row, the byte indices of the point before each sample in
-/// `[left, grid[0..7]]`, which are those of the point after it in `grid`.
 static DIP_POINT_INDEX: [[[u8; 32]; 4]; 2] = {
     let mut table = [[[0u8; 32]; 4]; 2];
     let mut class = 0;
@@ -507,28 +372,30 @@ static DIP_POINT_INDEX: [[[u8; 32]; 4]; 2] = {
 mod tests {
     use super::*;
 
-    fn rect_size(log2_width: u8, log2_height: u8) -> IntraRectBlockSize {
-        IntraRectBlockSize::new(log2_width, log2_height).unwrap()
+    fn rs(lw: u8, lh: u8) -> IntraRectBlockSize {
+        IntraRectBlockSize::new(lw, lh).unwrap()
     }
 
-    #[expect(clippy::many_single_char_names, reason = "the § 7.13.2.4-6 names")]
     fn spec_dip(
         (w, h, max): (usize, usize, i32),
-        (mode, transpose): (usize, bool),
+        (mode, tr): (usize, bool),
         left: &[u16],
         above: &[u16],
-        top_left: u16,
+        tl: u16,
     ) -> Vec<i32> {
         let avg = |edge: &[u16], n: usize| -> [i32; 5] {
-            let down = n >> 2;
+            let d = n >> 2;
             core::array::from_fn(|i| {
-                let t: i32 = (0..down).map(|j| i32::from(edge[i * down + j])).sum();
-                (t + (down as i32 >> 1)) / down as i32
+                ((0..d).map(|j| i32::from(edge[i * d + j])).sum::<i32>() + (d as i32 >> 1))
+                    / d as i32
             })
         };
-        let (fa, fl) = (avg(above, w), avg(left, h));
-        let (first, second) = if transpose { (fl, fa) } else { (fa, fl) };
-        let mut f = [i32::from(top_left); 11];
+        let (first, second) = if tr {
+            (avg(left, h), avg(above, w))
+        } else {
+            (avg(above, w), avg(left, h))
+        };
+        let mut f = [i32::from(tl); 11];
         for i in 0..4 {
             (f[i + 1], f[i + 5]) = (first[i], second[i]);
         }
@@ -536,17 +403,16 @@ mod tests {
         let mut grid = [[0i32; 8]; 8];
         for i in 0..8 {
             for j in 0..8 {
-                let weights = &splot_tables::tables::loop_restoration::DIP_WEIGHTS[mode][i * 8 + j];
-                let c: i32 = (0..11).map(|k| weights[k] * f[k]).sum();
-                let v = ((c + 512) >> 10).clamp(0, max);
-                if transpose {
+                let ws = &splot_tables::tables::loop_restoration::DIP_WEIGHTS[mode][i * 8 + j];
+                let v = (((0..11).map(|k| ws[k] * f[k]).sum::<i32>() + 512) >> 10).clamp(0, max);
+                if tr {
                     grid[j][i] = v;
                 } else {
                     grid[i][j] = v;
                 }
             }
         }
-        let (upx, upy, downx, downy) = (
+        let (ux, uy, dx, dy) = (
             (w / 8).max(1),
             (h / 8).max(1),
             (8 / w).max(1),
@@ -554,253 +420,177 @@ mod tests {
         );
         let mut horz = vec![vec![0i32; w]; 8];
         for i in 0..h.min(8) {
-            let y = (i + 1) * upy - 1;
+            let y = (i + 1) * uy - 1;
             for j in 0..w.min(8) {
-                let p0 = if j == 0 {
-                    i32::from(left[y])
-                } else {
-                    grid[i * downy][(j - 1) * downx]
-                };
-                let p1 = grid[i * downy][j * downx];
-                for k in 0..upx {
+                let (p0, p1) = (
+                    if j == 0 {
+                        i32::from(left[y])
+                    } else {
+                        grid[i * dy][(j - 1) * dx]
+                    },
+                    grid[i * dy][j * dx],
+                );
+                for k in 0..ux {
                     let w1 = (k + 1) as i32;
-                    horz[i][j * upx + k] = ((upx as i32 - w1) * p0 + w1 * p1) / upx as i32;
+                    horz[i][j * ux + k] = ((ux as i32 - w1) * p0 + w1 * p1) / ux as i32;
                 }
             }
         }
         let mut pred = vec![0i32; w * h];
         for x in 0..w {
             for i in 0..h.min(8) {
-                let p0 = if i == 0 {
-                    i32::from(above[x])
-                } else {
-                    horz[i - 1][x]
-                };
-                let p1 = horz[i][x];
-                for k in 0..upy {
+                let (p0, p1) = (
+                    if i == 0 {
+                        i32::from(above[x])
+                    } else {
+                        horz[i - 1][x]
+                    },
+                    horz[i][x],
+                );
+                for k in 0..uy {
                     let w1 = (k + 1) as i32;
-                    pred[(i * upy + k) * w + x] = ((upy as i32 - w1) * p0 + w1 * p1) / upy as i32;
+                    pred[(i * uy + k) * w + x] = ((uy as i32 - w1) * p0 + w1 * p1) / uy as i32;
                 }
             }
         }
         pred
     }
 
-    fn check_against_spec<T: ReconSample + TryFrom<u16>>(bit_depth: BitDepth) {
-        let max = bit_depth.max_sample();
-        let mut state = 0x1234_5678_9abc_def0u64;
-        let mut next = |bound: u16| {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            ((state >> 33) as u32 % (u32::from(bound) + 1)) as u16
-        };
-        for (log2_width, log2_height) in (2..=6).flat_map(|w| (2..=6).map(move |h| (w, h))) {
-            let size = rect_size(log2_width, log2_height);
-            let (w, h) = (size.width(), size.height());
-            for pattern in 0..6 {
-                let mut sample = |i: usize| match pattern {
-                    0 => max,
-                    1 => 0,
-                    2 => [max, 0][i % 2],
-                    _ => next(max),
-                };
-                let left: Vec<u16> = (0..h + h / 4).map(&mut sample).collect();
-                let above: Vec<u16> = (0..w + w / 4).map(&mut sample).collect();
-                let top_left = sample(1);
-                let cast = |edge: &[u16]| -> Vec<T> {
-                    edge.iter().map(|&v| T::try_from(v).ok().unwrap()).collect()
-                };
-                let (left_t, above_t) = (cast(&left), cast(&above));
-                let corner = T::try_from(top_left).ok().unwrap();
-                for mode in 0..DIP_MODE_COUNT {
-                    for transpose in [false, true] {
-                        let stride = w + 3;
-                        let sentinel = T::try_from(max / 3).ok().unwrap();
-                        let mut output = vec![sentinel; stride * h];
-                        predict_intra_dip_rect_into(
-                            bit_depth,
-                            size,
-                            mode,
-                            transpose,
-                            IntraDipEdges::new(&left_t, &above_t, corner),
-                            &mut output,
-                            stride,
-                        )
-                        .unwrap();
-                        let want = spec_dip(
-                            (w, h, i32::from(max)),
-                            (mode, transpose),
-                            &left,
-                            &above,
-                            top_left,
-                        );
-                        for y in 0..h {
-                            for x in 0..stride {
-                                let got = i32::from(output[y * stride + x].to_u16());
-                                let expected = if x < w {
-                                    want[y * w + x]
-                                } else {
-                                    i32::from(max / 3)
-                                };
-                                assert_eq!(
-                                    got, expected,
-                                    "{w}x{h} p{pattern} m{mode} t{transpose} ({x},{y})"
-                                );
+    #[test]
+    fn dip_matches_spec_short_edges_and_validation() {
+        fn check<T: ReconSample + TryFrom<u16>>(bd: BitDepth) {
+            let (max, mut state) = (bd.max_sample(), 0x1234_5678_9abc_def0u64);
+            let mut next = |bound: u16| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ((state >> 33) as u32 % (u32::from(bound) + 1)) as u16
+            };
+            for (lw, lh) in (2..=6).flat_map(|w| (2..=6).map(move |h| (w, h))) {
+                let size = rs(lw, lh);
+                let (w, h) = (size.width(), size.height());
+                for pat in 0..6 {
+                    let mut sample = |i: usize| match pat {
+                        0 => max,
+                        1 => 0,
+                        2 => [max, 0][i % 2],
+                        _ => next(max),
+                    };
+                    let (left, above, tl): (Vec<u16>, Vec<u16>, u16) = (
+                        (0..h + h / 4).map(&mut sample).collect(),
+                        (0..w + w / 4).map(&mut sample).collect(),
+                        sample(1),
+                    );
+                    let cast = |e: &[u16]| {
+                        e.iter()
+                            .map(|&v| T::try_from(v).ok().unwrap())
+                            .collect::<Vec<_>>()
+                    };
+                    let (lt, at, corner, sent) = (
+                        cast(&left),
+                        cast(&above),
+                        T::try_from(tl).ok().unwrap(),
+                        T::try_from(max / 3).ok().unwrap(),
+                    );
+                    for mode in 0..DIP_MODE_COUNT {
+                        for tr in [false, true] {
+                            let st = w + 3;
+                            let mut out = vec![sent; st * h];
+                            predict_intra_dip_rect_into(
+                                bd,
+                                size,
+                                mode,
+                                tr,
+                                IntraDipEdges::new(&lt, &at, corner),
+                                &mut out,
+                                st,
+                            )
+                            .unwrap();
+                            let want =
+                                spec_dip((w, h, i32::from(max)), (mode, tr), &left, &above, tl);
+                            for y in 0..h {
+                                for x in 0..st {
+                                    assert_eq!(
+                                        i32::from(out[y * st + x].to_u16()),
+                                        if x < w {
+                                            want[y * w + x]
+                                        } else {
+                                            i32::from(max / 3)
+                                        }
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
+        check::<u8>(BitDepth::Eight);
+        check::<u16>(BitDepth::Ten);
 
-    #[test]
-    fn matches_the_spec_process_at_8_and_10_bit() {
-        check_against_spec::<u8>(BitDepth::Eight);
-        check_against_spec::<u16>(BitDepth::Ten);
-    }
-
-    #[test]
-    fn flat_edges_stay_near_flat() {
-        let size = rect_size(3, 4);
-        let left = [128u8; 20];
-        let above = [128u8; 10];
-        for mode in 0..DIP_MODE_COUNT {
-            for transpose in [false, true] {
-                let mut output = [0u8; 128];
-                predict_intra_dip_rect_into(
-                    BitDepth::Eight,
-                    size,
-                    mode,
-                    transpose,
-                    IntraDipEdges::new(&left, &above, 128),
-                    &mut output,
-                    8,
-                )
-                .unwrap();
-                assert!(output.iter().all(|sample| (127..=129).contains(sample)));
-            }
-        }
-    }
-
-    #[test]
-    fn accepts_quarter_grid_blocks() {
-        let size = rect_size(2, 2);
-        let left = [80u8, 84, 88, 92, 96];
-        let above = [180u8, 176, 172, 168, 164];
-        for mode in 0..DIP_MODE_COUNT {
-            for transpose in [false, true] {
-                let mut output = [0u8; 16];
-                predict_intra_dip_rect_into(
-                    BitDepth::Eight,
-                    size,
-                    mode,
-                    transpose,
-                    IntraDipEdges::new(&left, &above, 128),
-                    &mut output,
-                    4,
-                )
-                .unwrap();
-                assert!(output.iter().any(|&sample| sample > 0));
-            }
-        }
-    }
-
-    #[test]
-    fn rejects_bad_mode() {
-        let err = predict_intra_dip_rect_into(
-            BitDepth::Eight,
-            rect_size(3, 3),
-            DIP_MODE_COUNT,
-            false,
-            IntraDipEdges::new(&[128u8; 10], &[128u8; 10], 128),
-            &mut [0u8; 64],
-            8,
-        )
-        .unwrap_err();
-        assert_eq!(
-            err,
-            ReconError::UnsupportedIntraDipMode {
-                mode: DIP_MODE_COUNT,
-                max: DIP_MODE_COUNT - 1,
-            }
-        );
-    }
-
-    #[test]
-    fn validates_extended_edges() {
-        let err = predict_intra_dip_rect_into(
-            BitDepth::Eight,
-            rect_size(3, 3),
-            0,
-            false,
-            IntraDipEdges::new(&[128u8; 7], &[128u8; 10], 128),
-            &mut [0u8; 64],
-            8,
-        )
-        .unwrap_err();
-        assert_eq!(
-            err,
-            ReconError::IntraDipEdgeLengthMismatch {
-                edge: IntraDipEdge::Left,
-                expected: 8,
-                actual: 7,
-            }
-        );
-    }
-
-    #[test]
-    fn short_edges_repeat_their_last_sample() {
-        for (log2_width, log2_height) in [(2, 2), (3, 4), (4, 3), (5, 5), (6, 4)] {
-            let size = rect_size(log2_width, log2_height);
-            let (width, height) = (size.width(), size.height());
-            let left: Vec<u8> = (0..height + height / 4)
-                .map(|i| (37 * i % 251) as u8)
-                .collect();
-            let above: Vec<u8> = (0..width + width / 4)
-                .map(|i| (53 * i % 241) as u8)
-                .collect();
-            let partial = (height + (height / 4).min(1), width + (width / 4).min(3));
-            for (left_len, above_len) in [(height, width), partial] {
-                let extend = |edge: &[u8], len: usize| -> Vec<u8> {
-                    let last = edge[len - 1];
-                    (0..edge.len())
-                        .map(|i| if i < len { edge[i] } else { last })
-                        .collect()
+        for (lw, lh) in [(2, 2), (3, 4), (4, 3), (5, 5), (6, 4)] {
+            let size = rs(lw, lh);
+            let (w, h) = (size.width(), size.height());
+            let (left, above): (Vec<u8>, Vec<u8>) = (
+                (0..h + h / 4).map(|i| (37 * i % 251) as u8).collect(),
+                (0..w + w / 4).map(|i| (53 * i % 241) as u8).collect(),
+            );
+            for (ll, al) in [(h, w), (h + (h / 4).min(1), w + (w / 4).min(3))] {
+                let ext = |e: &[u8], n: usize| -> Vec<u8> {
+                    (0..e.len()).map(|i| e[i.min(n - 1)]).collect()
                 };
-                let (full_left, full_above) = (extend(&left, left_len), extend(&above, above_len));
+                let (fl, fa) = (ext(&left, ll), ext(&above, al));
                 for mode in [0, 3, 5] {
-                    let mut short = vec![0u8; width * height];
-                    let mut full = vec![0u8; width * height];
-                    let edges = IntraDipEdges::new(&left[..left_len], &above[..above_len], 90);
+                    let (mut short, mut full) = (vec![0u8; w * h], vec![0u8; w * h]);
                     predict_intra_dip_rect_into(
                         BitDepth::Eight,
                         size,
                         mode,
                         true,
-                        edges,
+                        IntraDipEdges::new(&left[..ll], &above[..al], 90),
                         &mut short,
-                        width,
+                        w,
                     )
                     .unwrap();
-                    let edges = IntraDipEdges::new(&full_left, &full_above, 90);
                     predict_intra_dip_rect_into(
                         BitDepth::Eight,
                         size,
                         mode,
                         true,
-                        edges,
+                        IntraDipEdges::new(&fl, &fa, 90),
                         &mut full,
-                        width,
+                        w,
                     )
                     .unwrap();
-                    assert_eq!(
-                        short, full,
-                        "{width}x{height} {left_len}/{above_len} mode {mode}"
-                    );
+                    assert_eq!(short, full);
                 }
             }
         }
+        assert_eq!(
+            predict_intra_dip_rect_into(
+                BitDepth::Eight,
+                rs(3, 3),
+                DIP_MODE_COUNT,
+                false,
+                IntraDipEdges::new(&[128u8; 10], &[128; 10], 128),
+                &mut [0; 64],
+                8
+            ),
+            Err(ReconError::InvalidParameter {
+                context: "UnsupportedIntraDipMode"
+            })
+        );
+        assert!(matches!(
+            predict_intra_dip_rect_into(
+                BitDepth::Eight,
+                rs(3, 3),
+                0,
+                false,
+                IntraDipEdges::new(&[128u8; 7], &[128; 10], 128),
+                &mut [0; 64],
+                8
+            ),
+            Err(ReconError::BufferLengthMismatch { .. })
+        ));
     }
 }

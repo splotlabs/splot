@@ -37,8 +37,6 @@ const MAX_FRAME_DISTANCE: i32 = 31;
 const REFMVS_LIMIT: i32 = (1 << 11) - 1;
 const MV_LIMIT: i32 = (1 << 16) - 1;
 const INVALID_TEMPORAL_REF: u8 = u8::MAX;
-/// A restricted `refIdx`, which AV2 § 7.22 stores too; § 7.9.3 projects it with
-/// `refOffset = 0` and `startRefMap = NONE`.
 const RESTRICTED_TEMPORAL_REF: u8 = MAX_SORTED_REFS as u8;
 const DIV_MULT: [i32; 32] = [
     0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170, 1092,
@@ -70,8 +68,7 @@ impl Default for TemporalMotionCell {
     }
 }
 
-/// A `TemporalMotionCell` as a field stores it, one list after the other:
-/// `[ref0, row0, col0, ref1, row1, col1]`, so a row of cells reads as bytes.
+/// A `TemporalMotionCell` as a field stores it, one list after the other: `ref0, row0, col0, ref1, row1, col1`, so a row of cells reads as bytes.
 pub type StoredTemporalCell = [u8; 6];
 
 impl TemporalMotionCell {
@@ -109,7 +106,6 @@ impl TemporalMotionCell {
     }
 }
 
-/// The order hints one motion field carries, one per reference slot.
 pub(crate) type RefOrderHints = crate::reference::buffer::RefSlots<Option<u32>>;
 
 fn empty_ref_order_hints() -> RefOrderHints {
@@ -170,9 +166,7 @@ pub struct TemporalMotionField {
     is_switch: bool,
     frame_size: Option<(usize, usize)>,
     ref_order_hints: RefOrderHints,
-    /// The cleared band list, kept while the field is contiguous.
     spare_bands: Vec<TemporalMotionBand>,
-    /// Shared context pool receiving released contiguous cell grids.
     cell_pool: Option<Arc<TemporalCellPool>>,
 }
 
@@ -204,9 +198,6 @@ impl Default for TemporalMotionStorage {
     }
 }
 
-/// Returns a released field's grid to its context pool (or thread-local pool).
-/// A field outlives its frame as a reference, so this is the only point where
-/// the storage is free.
 impl Drop for TemporalMotionField {
     fn drop(&mut self) {
         if let TemporalMotionStorage::Contiguous(cells) = core::mem::take(&mut self.storage) {
@@ -347,8 +338,6 @@ impl TemporalMotionField {
         })
     }
 
-    /// Marks the field of a `SWITCH_FRAME`, whose references the § 7 motion
-    /// field topological sort does not follow.
     pub(crate) fn set_switch(&mut self, is_switch: bool) {
         self.is_switch = is_switch;
     }
@@ -389,7 +378,6 @@ impl TemporalMotionField {
         }
     }
 
-    /// This field's cells split into bands the caller then fills in.
     #[cfg(test)]
     pub(crate) fn into_bands(mut self) -> Vec<TemporalMotionBand> {
         let layout = self.layout();
@@ -411,10 +399,6 @@ impl TemporalMotionField {
             .collect()
     }
 
-    /// This settled field's cells split into bands that share its storage.
-    ///
-    /// A published field is never written again, so its bands are windows into
-    /// it rather than copies of it.
     pub(crate) fn shared_bands(field: &Arc<Self>, mut sink: impl FnMut(TemporalMotionBand)) {
         let layout = field.layout();
         let metadata = field.metadata();
@@ -457,7 +441,6 @@ impl TemporalMotionField {
         }
     }
 
-    /// Replaces this field with `field`, keeping the cleared band list.
     pub(crate) fn replace_keeping_bands(&mut self, mut field: Self) {
         field.spare_bands = match &mut self.storage {
             TemporalMotionStorage::Bands(bands) => core::mem::take(bands),
@@ -643,7 +626,6 @@ fn visit_temporal_block_cells(
     }
 }
 
-/// The 8x8 field rows and columns a block covers, `None` when it covers none.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn temporal_block_cells8(
@@ -659,7 +641,6 @@ fn temporal_block_cells8(
         .then_some((row8_start..row8_end, col8_start..col8_end))
 }
 
-/// One list's per-cell motion along a row of a block's 8x8 cells.
 #[derive(Clone, Copy)]
 enum CellMvWalk {
     Fixed(MotionVector),
@@ -709,7 +690,6 @@ fn temporal_cell_from_mvs(
     cell
 }
 
-/// AV2 § 7.9 list ordering for a block whose two references both survive.
 fn temporal_lists_swap(block: TemporalMotionBlock) -> bool {
     let [Some(ref0), Some(ref1)] = block.ref_order_hints else {
         return false;
@@ -728,7 +708,6 @@ fn temporal_lists_swap(block: TemporalMotionBlock) -> bool {
     }
 }
 
-/// A block's field slot per list and its § 7.9 list order.
 #[derive(Clone, Copy)]
 struct BlockRefs {
     slots: [u8; 2],
@@ -756,7 +735,6 @@ impl BlockRefs {
         }
     }
 
-    /// Reuses the previous block's resolution while blocks repeat its references.
     #[inline]
     fn reuse(
         memo: &mut Option<([Option<u32>; 2], u32, Self)>,
@@ -795,9 +773,6 @@ impl TemporalMotionBlock {
         (self.mi_row, self.mi_col)
     }
 
-    /// Appends `record`, or grows the last record past `first` by it when that
-    /// record is its left neighbour with the same motion. Records past `first`
-    /// cover disjoint cells, so the merge writes the same field.
     pub(crate) fn push_merged(records: &mut Vec<Self>, first: usize, record: Self) {
         let merged = records.len() > first
             && records
@@ -808,9 +783,6 @@ impl TemporalMotionBlock {
         }
     }
 
-    /// Grows this record by `next`, the record to its right, when both store
-    /// one cell value over the same rows and this record ends on an 8x8 cell
-    /// boundary, so the grown record writes exactly the cells of the two.
     fn extend_right(&mut self, next: &Self) -> bool {
         let fits = matches!(self.motion, TemporalBlockMotion::Mvs(_))
             && self.motion == next.motion
@@ -884,7 +856,6 @@ impl TemporalBlockMotion {
 
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    /// The walks over cell row `i8` of a block at `(mi_row, mi_col)`.
     fn cell_walks(self, mi_row: usize, mi_col: usize, i8: usize) -> [CellMvWalk; 2] {
         let warp = |params| CellMvWalk::Warp(WarpSubMvWalk::new(params, mi_row, mi_col, i8));
         match self {
@@ -896,11 +867,6 @@ impl TemporalBlockMotion {
     }
 }
 
-/// One § 7.9.3 `MotionFieldMvs` cell in 8 bytes.
-///
-/// A projected vector is a decompressed saved vector (at most 2048 in
-/// magnitude) or is clipped to `REFMVS_LIMIT`, and an offset is an order-hint
-/// distance, so both fit `i16`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct ProjectedTemporalMotionCell {
     valid: bool,
@@ -938,7 +904,6 @@ struct ProjectedTemporalMotionField {
     cells: Vec<ProjectedTemporalMotionCell>,
 }
 
-/// Returns a spent projection grid to the per-thread pool.
 impl Drop for ProjectedTemporalMotionField {
     fn drop(&mut self) {
         crate::support::reusable_scratch::recycle_pooled_vec(core::mem::take(&mut self.cells));
@@ -961,7 +926,6 @@ impl ProjectedTemporalMotionField {
         })
     }
 
-    /// Resizes and clears the field while retaining its allocation.
     fn reset(&mut self, mi_rows: usize, mi_cols: usize) -> crate::Result<()> {
         self.width8 = mi_cols.div_ceil(2);
         self.height8 = mi_rows.div_ceil(2);
@@ -1017,7 +981,6 @@ pub struct TipReferencePair {
     pub(crate) ref_offset: i32,
 }
 
-/// A TIP reference pair with the [`project_mv`] scales of its two offsets.
 fn tip_projection(references: TipReferencePair) -> (TipReferencePair, [i64; 2]) {
     let scale = |offset| i64::from(clamped_tmvp_factor(offset, references.ref_offset));
     let past = scale(references.past_offset);
@@ -1065,9 +1028,7 @@ pub struct OrderHintMvContext<'a> {
 }
 
 impl<'a> OrderHintMvContext<'a> {
-    /// The context of a frame at `current_order_hint` over the per-list
-    /// `ref_order_hints`, with bit `i` of `restricted_refs` set for a
-    /// restricted list reference `i`.
+    /// The context of a frame at `current_order_hint` over the per-list `ref_order_hints`, with bit `i` of `restricted_refs` set for a restricted list reference `i`.
     pub const fn new(
         current_order_hint: u32,
         ref_order_hints: &'a [Option<u32>],
@@ -1109,8 +1070,6 @@ pub struct TemporalProjectionConfig {
     pub(crate) enable_tip: bool,
     pub(crate) enable_trajectory: bool,
     pub(crate) reduced: bool,
-    /// `bru_ref` of a `use_bru == 1` frame, whose motion field § 7.9.3 does not
-    /// project.
     pub(crate) bru_ref: Option<usize>,
 }
 
@@ -1550,7 +1509,6 @@ impl TemporalMvContext {
         self.tip_candidate_row(y8, base_mv)?(x8)
     }
 
-    /// [`Self::tip_candidate`] of row `y8`, resolved once for every column.
     pub(crate) fn tip_candidate_row(
         &self,
         y8: usize,
@@ -1673,8 +1631,6 @@ impl TemporalMvContext {
             .derive_compound_spatial_mvs(dst_refs, candidate_ref, candidate_mv, y8, x8)
     }
 
-    /// `get_relative_dist( OrderHint, OrderHints[ ref_frame ] )` of § 5.18.3.1,
-    /// which is -127 for a restricted reference (`RESTRICTED_OH`).
     fn ref_relative_dist(&self, ref_frame: i8) -> Option<i32> {
         let index = usize::try_from(ref_frame).ok()?;
         let hint = list_ref_order_hint(&self.ref_order_hints, self.restricted_refs, index)?;
@@ -1692,8 +1648,7 @@ fn reference_order_hint(
         .filter(|&hint| hint != RESTRICTED_ORDER_HINT)
 }
 
-/// Bit `i` set when list reference `i` names a valid restricted slot, which
-/// [`reference_order_hints`] reports as `None`.
+/// Bit `i` set when list reference `i` names a valid restricted slot, which `reference_order_hints` reports as `None`.
 pub fn restricted_reference_mask(
     ref_frame_idx: &[u32],
     ref_state: &splot_core::headers::frame::ReferenceHeaderState,
@@ -1745,7 +1700,6 @@ pub fn tip_reference_pair_from_hints(
     })
 }
 
-/// Reference indices through the special TIP reference.
 const MAX_SORTED_REFS: usize = TIP_REF_FRAME as usize + 1;
 
 fn reference_order<'a>(
@@ -1838,12 +1792,6 @@ fn fill_temporal_sampling_gaps(
     }
 }
 
-/// Height of the TMVP unit row bands that [`project_temporal_motion_field`]
-/// keeps its writes inside.
-///
-/// A band is one AV2 § 7.9.8 TMVP unit tall, so bands stay aligned to the unit
-/// grid that check-block-position measures against. A unit size that does not
-/// cover the sampling step cannot bound a band, and yields the whole field.
 fn projection_band_rows(height8: usize, config: TemporalProjectionConfig) -> usize {
     let step = config.step.clamp(1, 2);
     let unit = config.unit_size8.max(1);
@@ -1855,11 +1803,6 @@ fn projection_band_rows(height8: usize, config: TemporalProjectionConfig) -> usi
     .max(1)
 }
 
-/// Runs every queued projection over each TMVP unit row band.
-///
-/// Bands partition the writes, and each band replays the queue in its original
-/// order, so the result matches the whole-field scan whatever order the bands
-/// run in.
 fn run_band_projections(
     backend: splot_core::simd::SimdBackend,
     prepared: &[Option<PreparedTemporalProjection<'_>>],
@@ -1897,7 +1840,6 @@ fn run_band_projections(
     Ok(())
 }
 
-/// One unit-aligned row band of a projected motion field.
 struct ProjectedFieldBand<'a> {
     cells: &'a mut [ProjectedTemporalMotionCell],
     width8: usize,
@@ -1920,9 +1862,6 @@ impl ProjectedTemporalMotionField {
     }
 }
 
-/// One queued AV2 § 7.9.3 motion-field projection with its per-source preamble
-/// resolved once, so the scan can be replayed band by band.
-/// One frame's prepared projections, bounded like the queue that names them.
 type PreparedProjections<'a> = splot_core::tile::InlineVec<
     Option<PreparedTemporalProjection<'a>>,
     { selection::MFMV_STACK_SIZE },
@@ -1939,9 +1878,6 @@ struct TemporalProjectionSource {
     source_ref: usize,
     side: usize,
     source_to_current: i32,
-    /// One entry per reference slot and a last one for a restricted
-    /// reference ([`RESTRICTED_TEMPORAL_REF`]); a stored index past them reads
-    /// an empty entry from the lane tables. The table sits inline.
     targets: [ProjectionTarget; MAX_SORTED_REFS + 1],
 }
 
@@ -2186,8 +2122,6 @@ fn project_tmvp_mv(mv: MotionVector, numerator: i32, denominator: i32) -> Motion
     project_tmvp_mv_with_factor(mv, numerator, denominator, factor)
 }
 
-/// The TMVP projection factor: the clamped numerator times the `DIV_MULT`
-/// of the clamped denominator.
 fn clamped_tmvp_factor(numerator: i32, denominator: i32) -> i32 {
     numerator.clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE)
         * DIV_MULT[denominator.clamp(0, MAX_FRAME_DISTANCE) as usize]

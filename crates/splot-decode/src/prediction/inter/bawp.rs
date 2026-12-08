@@ -16,24 +16,12 @@ use crate::Result;
 
 const SHIFT: u32 = 8;
 
-/// Rows below its top-left reference position a § 7.13.3.25 template reaches:
-/// [`bawp_template_counts`] caps the template side at 16 luma samples.
 const MAX_TEMPLATE_EXTENT: usize = 16;
 
 pub const fn to_fullmv(mv: i32) -> i32 {
     (mv + 3 + if mv >= 0 { 1 } else { 0 }) >> 3
 }
 
-/// The luma rows of its reference one § 7.13.3.25 BAWP block's template reads.
-///
-/// The template samples the reference at the block's full-pel position
-/// `refY = lumaY + toFullMv(mvRow)`: one row above it for the above arm, and
-/// rows `refY ..= refY + height - 1` for the left arm, where `height` is
-/// [`bawp_template_counts`]'s capped block side — at most
-/// [`MAX_TEMPLATE_EXTENT`] luma samples, and never more than the block's own
-/// height. A chroma arm reads the same window subsampled, whose luma-row
-/// requirement `(refY >> subY) + (height >> subY)` shifted back up never passes
-/// the luma one, so a single luma-row count covers every plane.
 pub(super) fn bawp_reference_luma_rows(luma_y: usize, luma_h: usize, mv_row: i32) -> u32 {
     let top = (luma_y as i64) + i64::from(to_fullmv(mv_row));
     let extent = luma_h.min(MAX_TEMPLATE_EXTENT) as i64;
@@ -75,11 +63,6 @@ impl TemplateStats {
     }
 }
 
-/// The `(reference, current)` samples of a § 7.13.3.25 template, widened to
-/// `u16`: the leading 16 samples of both above rows, of which the sums keep
-/// the `len_up / num_up` step, and the `num_left <= 16` left pairs, the
-/// unused lanes zero. With samples at most 1023, `sumX` and `sumY` stay at
-/// most `32 * 1023` and `sumXX` and `sumXY` at most `32 * 1023 * 1023 < 2^31`.
 #[derive(Default)]
 struct TemplatePairs {
     above: [[u16; 16]; 2],
@@ -89,8 +72,6 @@ struct TemplatePairs {
 }
 
 impl TemplatePairs {
-    /// The above arm of `len` samples and `num` pairs from the rows
-    /// `reference` and `current`, which hold at least `len` samples.
     #[inline]
     fn add_above<T: ReconSample>(
         &mut self,
@@ -116,8 +97,6 @@ impl TemplatePairs {
         Some(())
     }
 
-    /// The left arm: the pairs `pair(i)` at `i = step >> 1, step + (step >> 1),
-    /// ...` below `len`, `step = len / num`.
     fn add_left(
         &mut self,
         (len, num): (usize, usize),
@@ -132,9 +111,6 @@ impl TemplatePairs {
         Some(())
     }
 
-    /// The template sums: the above lanes past `len` or off the step
-    /// zeroed, `u16` lanes for the sample sums and `u32` lanes for the
-    /// products.
     #[inline]
     fn stats(&self, backend: SimdBackend) -> TemplateStats {
         const LANE: [u16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -164,9 +140,6 @@ impl TemplatePairs {
     }
 }
 
-/// The samples above and left of a block's template in a current-frame
-/// plane, clamped to storage like the DC edges: indices past the stored
-/// extent repeat the last stored sample.
 struct CurrentTemplate<'a, T> {
     above: &'a [T],
     left: &'a [T],
@@ -176,7 +149,6 @@ struct CurrentTemplate<'a, T> {
 }
 
 impl<'a, T: ReconSample> CurrentTemplate<'a, T> {
-    /// `None` when an arm the template uses lies outside the frame.
     fn new(
         plane: &'a CurrentFramePlane<T>,
         (x, y): (usize, usize),
@@ -212,9 +184,6 @@ impl<'a, T: ReconSample> CurrentTemplate<'a, T> {
         }))
     }
 
-    /// The row above the template from its first column, at least `len`
-    /// samples: past the stored extent, `padded` repeats the last stored
-    /// sample.
     fn above_row<'b>(&'b self, len: usize, padded: &'b mut [T; 16]) -> Option<&'b [T]> {
         if self.last_col + 1 >= len {
             return self.above.get(..len).map(|_| self.above);
@@ -232,9 +201,6 @@ impl<'a, T: ReconSample> CurrentTemplate<'a, T> {
     }
 }
 
-/// The § 7.13.3.25 template sums: `above_ref` is the reference row above
-/// the block from its first column, `left_ref(i)` the reference sample left
-/// of block row `i`.
 #[inline]
 fn collect_template_stats<T: ReconSample>(
     backend: SimdBackend,

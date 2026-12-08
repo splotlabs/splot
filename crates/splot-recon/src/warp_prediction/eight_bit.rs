@@ -1,30 +1,15 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The § 7.13.3.19 warp of one interior 8x8 section of an eight-bit plane in
-//! byte lanes.
-//!
-//! Every `Warped_Filters` tap is an `i8`, so one `pmaddubsw` weighs two source
-//! bytes. Pairing taps `(0, 2)`, `(4, 6)`, `(1, 3)` and `(5, 7)` keeps each
-//! pair, and each of the even and odd tap halves, within `±128` (checked
-//! below), so a pair sum and a half sum of `u8` samples are exact in `i16`;
-//! the two halves then add in `i32`. The vertical pass multiplies `i16`
-//! intermediates by taps widened in the high byte of each word, which scales
-//! every sum by 256 exactly.
-//!
-//! NEON has no `pmaddubsw`: it takes `sample - 128` as `i8`, multiplies with
-//! `smull` and adds the same tap pairs and halves with `addp`, then adds back
-//! `128 * 128`, since every `Warped_Filters` row sums to 128.
+//! § 7.13.3.19 8-bit warp of an interior 8x8 section in byte lanes.
 
 use super::{
     ProjectedCenter, Shear, WARP_FILTER_CENTER, WARP_FILTER_TAPS, WARPED_FILTERS, WARPED_TAPS,
     WARPEDDIFF_PREC_BITS, WarpPredictBlockParams, two_tap_phase,
 };
+use crate::PlaneSlice;
 use crate::format::ReconSample;
-use crate::subpel_mc::ReferencePlaneView;
 
-/// One `Warped_Filters` row as bytes: taps in order (`natural`) and the even
-/// taps then the odd taps (`even_odd`).
 const fn rows(even_odd: bool) -> [[u8; WARP_FILTER_TAPS]; 512] {
     let mut table = [[0; WARP_FILTER_TAPS]; 512];
     let mut row = 0;
@@ -48,52 +33,45 @@ static EVEN_ODD: [[u8; WARP_FILTER_TAPS]; 512] = rows(true);
 #[cfg(target_arch = "x86_64")]
 static NATURAL: [[u8; WARP_FILTER_TAPS]; 512] = rows(false);
 
-/// Every two-tap pair and every four-tap half of the byte-lane pass stays
-/// within `±128`, so `255 * sum` fits `i16`, and so does `±128 * sum`. Every
-/// filter row sums to 128.
 const _: () = {
     let mut row = 0;
     while row < WARPED_TAPS.len() {
         let taps = &WARPED_TAPS[row];
         if row < WARPED_FILTERS.len() {
-            let (mut sum, mut tap) = (0, 0);
-            while tap < WARP_FILTER_TAPS {
-                sum += taps[tap];
-                tap += 1;
-            }
-            assert!(sum == 128);
+            assert!(
+                taps[0] + taps[1] + taps[2] + taps[3] + taps[4] + taps[5] + taps[6] + taps[7]
+                    == 128
+            );
         }
-        let mut group = 0;
-        while group < 6 {
-            let members: [usize; 4] = match group {
-                0 => [0, 2, 8, 8],
-                1 => [4, 6, 8, 8],
-                2 => [1, 3, 8, 8],
-                3 => [5, 7, 8, 8],
-                4 => [0, 2, 4, 6],
-                _ => [1, 3, 5, 7],
-            };
-            let (mut positive, mut negative) = (0, 0);
-            let mut member = 0;
-            while member < 4 {
-                if members[member] < 8 {
-                    let tap = taps[members[member]];
-                    if tap > 0 {
-                        positive += tap;
+        let groups = [
+            [0, 2, 8, 8],
+            [4, 6, 8, 8],
+            [1, 3, 8, 8],
+            [5, 7, 8, 8],
+            [0, 2, 4, 6],
+            [1, 3, 5, 7],
+        ];
+        let mut g = 0;
+        while g < 6 {
+            let (mut pos, mut neg, mut m) = (0, 0, 0);
+            while m < 4 {
+                if groups[g][m] < 8 {
+                    let t = taps[groups[g][m]];
+                    if t > 0 {
+                        pos += t;
                     } else {
-                        negative += tap;
+                        neg += t;
                     }
                 }
-                member += 1;
+                m += 1;
             }
-            assert!(positive <= 128 && negative >= -128);
-            group += 1;
+            assert!(pos <= 128 && neg >= -128);
+            g += 1;
         }
         row += 1;
     }
 };
 
-/// The 15 source rows of 16 bytes of an interior section from `column`.
 struct Window<'a> {
     rows: &'a [u8],
     column: usize,
@@ -101,10 +79,7 @@ struct Window<'a> {
 }
 
 impl<'a> Window<'a> {
-    fn new(
-        reference: &ReferencePlaneView<'a, u8>,
-        (first_col, first_row): (usize, usize),
-    ) -> Option<Self> {
+    fn new(reference: &PlaneSlice<'a, u8>, (first_col, first_row): (usize, usize)) -> Option<Self> {
         let (rows, stride) = reference.rows_from(first_row)?;
         (first_col + 14 * stride + 16 <= rows.len()).then_some(Self {
             rows,
@@ -112,14 +87,33 @@ impl<'a> Window<'a> {
             stride,
         })
     }
+
+    fn resolve(
+        reference: &PlaneSlice<'a, u8>,
+        origin: Option<(usize, usize)>,
+        projected: &ProjectedCenter,
+        params: &WarpPredictBlockParams,
+    ) -> Option<Self> {
+        if let Some(origin) = origin {
+            return Self::new(reference, origin);
+        }
+        let (col, row) = projected
+            .x4_int
+            .checked_sub(7)
+            .zip(projected.y4_int.checked_sub(7))?;
+        let (backing, stride, origin) =
+            reference.direct_padded_border_window(col, row, 15, 15, 16, params.bounds())?;
+        Some(Self {
+            rows: backing.get(origin..)?,
+            column: 0,
+            stride,
+        })
+    }
 }
 
-/// The `Round2(sum, round1)` rows of the section whose source window starts
-/// at `origin`. AVX2 also accepts clipped 8-bit windows of planes at least
-/// sixteen samples wide. Other shapes fall back to the general kernel.
 pub(super) fn section<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     shear: &Shear,
     projected: &ProjectedCenter,
     origin: Option<(usize, usize)>,
@@ -131,8 +125,7 @@ pub(super) fn section<T: ReconSample>(
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = backend.avx2_token() {
         let reference = reference.as_u8()?;
-        if let Some(origin) = origin {
-            let window = Window::new(&reference, origin)?;
+        if let Some(window) = Window::resolve(&reference, origin, projected, params) {
             return Some(avx2::section(token, &window, shear, phases, round1));
         }
         return avx2::clipped(token, &reference, params, projected, shear, phases, round1);
@@ -140,15 +133,13 @@ pub(super) fn section<T: ReconSample>(
     #[cfg(target_arch = "aarch64")]
     if let Some(token) = backend.neon_token() {
         let reference = reference.as_u8()?;
-        let window = Window::new(&reference, origin?)?;
+        let window = Window::resolve(&reference, origin, projected, params)?;
         return Some(neon::section(token, &window, shear, phases, round1));
     }
     let _ = (backend, reference, shear, phases, origin, params, round1);
     None
 }
 
-/// A pass phase offset by the `Warped_Filters` bias and shifted up so that
-/// its top nine bits are the row `filter_index` selects, masked.
 #[inline]
 fn key(phase: i32) -> u32 {
     const BIAS: i32 =
@@ -156,16 +147,12 @@ fn key(phase: i32) -> u32 {
     (phase.wrapping_add(BIAS) as u32) << (23 - WARPEDDIFF_PREC_BITS)
 }
 
-/// The table row of a [`key`].
 #[cfg(target_arch = "aarch64")]
 #[inline]
 fn tap(table: &[[u8; 8]; 512], key: u32) -> i64 {
     i64::from_le_bytes(table[(key >> 23) as usize])
 }
 
-/// The projection of the first of a row of sections, its step to the next
-/// section eight samples right (§ 7.13.3.19 `dstX` and `dstY` are affine in
-/// the section column), and the clip bounds and size of the reference.
 struct RowProjection {
     first: [i64; 2],
     step: [i64; 2],
@@ -175,38 +162,60 @@ struct RowProjection {
 }
 
 impl RowProjection {
-    /// The source window origin and the two phases of section `section`,
-    /// or `None` when its window leaves the bounds or the plane, or when a
-    /// zero shear (`two_tap`) gives it a two-tap horizontal phase.
     #[inline]
-    fn place(&self, section: usize, two_tap: bool) -> Option<((usize, usize), [i32; 2])> {
+    fn place_window<'a>(
+        &self,
+        reference: &PlaneSlice<'a, u8>,
+        section: usize,
+        two_tap: bool,
+    ) -> Option<(Window<'a>, [i32; 2])> {
         let [first_x, first_y, last_x, last_y] = self.bounds;
         let [width, height] = self.size;
         let x4 = (self.first[0] + section as i64 * self.step[0]) >> self.sub[0];
         let y4 = (self.first[1] + section as i64 * self.step[1]) >> self.sub[1];
         let (col, row) = ((x4 >> 16) - 7, (y4 >> 16) - 7);
         let phases = [(x4 & 0xffff) as i32, (y4 & 0xffff) as i32];
-        (col >= first_x
+        if two_tap && two_tap_phase(phases[0]).is_some() {
+            return None;
+        }
+        if col >= first_x
             && col + 14 <= last_x
             && col + 15 < width
             && row >= first_y
             && row + 14 <= last_y
             && row + 14 < height
-            && !(two_tap && two_tap_phase(phases[0]).is_some()))
-        .then_some(((col as usize, row as usize), phases))
+        {
+            return Some((
+                Window::new(reference, (col as usize, row as usize))?,
+                phases,
+            ));
+        }
+        let (backing, stride, origin) = reference.direct_padded_border_window(
+            i32::try_from(col).ok()?,
+            i32::try_from(row).ok()?,
+            15,
+            15,
+            16,
+            self.bounds.map(|b| b as i32),
+        )?;
+        Some((
+            Window {
+                rows: backing.get(origin..)?,
+                column: 0,
+                stride,
+            },
+            phases,
+        ))
     }
 }
 
-/// The row shape `(projection, shear, sections, stride)` of [`sections`].
 type Placed<'a> = (&'a RowProjection, [i32; 4], usize, usize);
 
-/// Runs `section` on the window, phases and output of each section of a
-/// row that [`RowProjection::place`] admits, returning the mask of them.
 #[inline]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 fn sections(
-    reference: &ReferencePlaneView<'_, u8>,
+    reference: &PlaneSlice<'_, u8>,
     (projection, shear, sections, stride): Placed<'_>,
     output: &mut [u8],
     mut section: impl FnMut(&Window<'_>, [i32; 2], &mut [u8]),
@@ -214,13 +223,10 @@ fn sections(
     let two_tap = shear[0] == 0 && shear[1] == 0;
     let mut written = 0;
     for index in 0..sections {
-        let Some((origin, phases)) = projection.place(index, two_tap) else {
+        let Some((window, phases)) = projection.place_window(reference, index, two_tap) else {
             continue;
         };
-        let (Some(window), Some(target)) = (
-            Window::new(reference, origin),
-            output.get_mut(8 * index..8 * index + 7 * stride + 8),
-        ) else {
+        let Some(target) = output.get_mut(8 * index..8 * index + 7 * stride + 8) else {
             continue;
         };
         section(&window, phases, target);
@@ -229,17 +235,9 @@ fn sections(
     written
 }
 
-/// Stores the `Clip1` single-reference prediction of each full 8x8 section
-/// of one row of `sections` whose source window lies inside its bounds and
-/// the storage, into `output` rows `stride` apart from the row's top-left,
-/// and returns the mask of the sections written; the caller predicts the
-/// rest. `params` places the row's first section.
-///
-/// Sections start below `2^20`, where every projection is exact in `i64`
-/// and an interior source position fits `i32`.
 pub(super) fn put_row<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
     shear: &Shear,
     sections: usize,
@@ -287,14 +285,12 @@ pub(super) fn put_row<T: ReconSample>(
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::{EVEN_ODD, NATURAL, Placed, WARPEDDIFF_PREC_BITS, Window, key, sections};
+    use crate::PlaneSlice;
     use crate::gather::rows_u64;
-    use crate::subpel_mc::ReferencePlaneView;
     use crate::warp_prediction::INTER_ROUND1_NON_COMPOUND;
     use core::arch::x86_64::*;
     use fearless_simd::{Avx2, SimdBase, SimdFrom, i32x8, u8x16, u8x32};
 
-    /// Source bytes of columns `0, 1 | 4, 5` (`A`) and `2, 3 | 6, 7` (`B`)
-    /// in even-odd tap order.
     const fn shuffle(first: usize) -> [u8; 32] {
         let mut out = [0; 32];
         let mut lane = 0;
@@ -329,7 +325,7 @@ mod avx2 {
     fearless_simd::kernel!(
         pub(super) fn clipped(
             t: Avx2,
-            reference: &ReferencePlaneView<'_, u8>,
+            reference: &PlaneSlice<'_, u8>,
             params: &super::WarpPredictBlockParams,
             projected: &super::ProjectedCenter,
             shear: [i32; 4],
@@ -381,7 +377,7 @@ mod avx2 {
         #[inline]
         pub(super) fn put_row(
             t: Avx2,
-            reference: &ReferencePlaneView<'_, u8>,
+            reference: &PlaneSlice<'_, u8>,
             placed: Placed<'_>,
             output: &mut [u8],
         ) -> u64 {
@@ -413,8 +409,6 @@ mod avx2 {
         }
     );
 
-    /// The phase keys of output columns `0, 1 | 4, 5` and `2, 3 | 6, 7`,
-    /// advanced as a vector from row to row.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn column_keys(first: u32, step: i32) -> __m256i {
@@ -447,9 +441,6 @@ mod avx2 {
         7 * shear.unsigned_abs() < 1 << WARPEDDIFF_PREC_BITS
     }
 
-    /// Adjacent horizontal rows rounded to `InterRound0` and interleaved
-    /// for the vertical tap pairs. Each column keeps the earlier row in
-    /// its low word and the later row in its high word.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn horizontal_pairs(
@@ -507,8 +498,6 @@ mod avx2 {
         })
     }
 
-    /// The vertical-pass sums of the eight output rows of a section, each
-    /// scaled by 256 with the `Round2(.., round1)` bias added.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn sums(
@@ -564,13 +553,11 @@ mod avx2 {
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use super::{EVEN_ODD, Placed, WARPED_TAPS, WARPEDDIFF_PREC_BITS, Window, key, sections, tap};
-    use crate::subpel_mc::ReferencePlaneView;
+    use crate::PlaneSlice;
     use crate::warp_prediction::{INTER_ROUND0, INTER_ROUND1_NON_COMPOUND};
     use core::arch::aarch64::*;
     use fearless_simd::{Neon, SimdBase, SimdCombine, SimdInto, i16x8, i32x4, u8x16};
 
-    /// `tbl` bytes of output columns `first` and `first + 1`: the eight
-    /// window bytes of each column in even-odd tap order.
     const fn column_pair(first: usize) -> [u8; 16] {
         let mut out = [0; 16];
         let mut lane = 0;
@@ -613,7 +600,7 @@ mod neon {
         #[inline]
         pub(super) fn put_row(
             t: Neon,
-            reference: &ReferencePlaneView<'_, u8>,
+            reference: &PlaneSlice<'_, u8>,
             placed: Placed<'_>,
             output: &mut [u8],
         ) -> u64 {
@@ -637,14 +624,6 @@ mod neon {
         }
     );
 
-    /// The `i32` vertical-pass sums of the eight output rows of a section,
-    /// columns `0..4` then `4..8`.
-    ///
-    /// A horizontal row is four `tbl` column pairs, `smull` of their signed
-    /// bytes by the even-odd taps, two `addp` levels in `i16` (the checked
-    /// tap pairs and halves) and one `sadalp` onto the `128 * 128` bias. The
-    /// vertical pass interleaves each intermediate row pair once, so one
-    /// `smlal` per pair weighs two taps of two columns.
     #[inline]
     #[target_feature(enable = "neon")]
     fn sums(

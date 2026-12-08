@@ -7,9 +7,7 @@ use splot_core::span::ByteOffset;
 use splot_core::symbol::SymbolDecoder;
 use std::ops::Range;
 
-use crate::bitstream::tile_payload::{
-    DecodeBlockFrontier, DecodeTileWorkUnit, TileCdfSelector, TileCdfSubset,
-};
+use crate::bitstream::tile_payload::{DecodeBlockFrontier, DecodeTileWorkUnit, TileCdfSelector};
 use crate::error::Result;
 use crate::filters::gdf::GdfBlockGrid;
 
@@ -28,24 +26,22 @@ pub struct GdfState {
 }
 
 impl GdfState {
-    /// Lays out one tile's state, on the grid a spent tile state left when
-    /// `spare` carries one.
     pub fn for_tile(
         &self,
         mi_rows: Range<usize>,
         mi_cols: Range<usize>,
         spare: Option<Self>,
     ) -> Result<Self> {
+        let mut values = spare.map(|s| s.values).unwrap_or_default();
+        values.clear();
         if !self.active {
-            let mut inactive = Self::inactive();
-            inactive.values = spare.map(|spare| spare.values).unwrap_or_default();
-            inactive.values.clear();
-            return Ok(inactive);
+            return Ok(Self {
+                values,
+                ..Self::inactive()
+            });
         }
         let window = self.window.tile(&mi_rows, &mi_cols, self.block_size / 4);
         let len = window.len().ok_or_else(gdf_state_error)?;
-        let mut values = spare.map(|spare| spare.values).unwrap_or_default();
-        values.clear();
         values
             .try_reserve_exact(len)
             .map_err(|_| gdf_allocation_error())?;
@@ -66,11 +62,11 @@ impl GdfState {
         sequence: &SequenceHeader,
         core: &FrameHeaderCore,
     ) -> Result<Self> {
-        let per_block = core
+        if !core
             .gdf_params
             .as_ref()
-            .is_some_and(|gdf| gdf.gdf_frame_enable && gdf.gdf_per_block == Some(true));
-        if !per_block {
+            .is_some_and(|g| g.gdf_frame_enable && g.gdf_per_block == Some(true))
+        {
             return Ok(Self::inactive());
         }
         let filter = sequence.filter.as_ref().ok_or_else(gdf_state_error)?;
@@ -78,7 +74,7 @@ impl GdfState {
         let frame_is_intra = core.frame_is_intra.ok_or_else(gdf_state_error)?;
         let sb_size = match (frame_is_intra, partition.seq_sb_size()) {
             (true, SuperblockSize::Block256x256) => SuperblockSize::Block128x128,
-            (_, sb_size) => sb_size,
+            (_, s) => s,
         };
         let tile = core.tile_info.as_ref().ok_or_else(gdf_state_error)?;
         let geometry = GdfGeometry {
@@ -95,9 +91,7 @@ impl GdfState {
         let sb_size4 = crate::tile::frame_superblock_h4(partition.seq_sb_size(), frame_is_intra);
         let unit_mi = block_size
             .checked_div(4)
-            .filter(|&value| {
-                value != 0 && value.is_power_of_two() && value.is_multiple_of(sb_size4)
-            })
+            .filter(|&v| v != 0 && v.is_power_of_two() && v.is_multiple_of(sb_size4))
             .ok_or_else(gdf_state_error)?;
         let window = UnitWindow::frame(mi_rows.div_ceil(unit_mi), mi_cols.div_ceil(unit_mi));
         let cells = window.len().ok_or_else(gdf_state_error)?;
@@ -149,13 +143,24 @@ impl GdfState {
             .window
             .index(unit_row, unit_col)
             .ok_or_else(gdf_state_error)?;
-        self.values[index] =
-            read_use_gdf(work_unit.cdf_mut().tile_cdfs_mut(), symbols, tile_offset)?;
+        let value = work_unit
+            .cdf_mut()
+            .tile_cdfs_mut()
+            .read_block_symbol_trace(TileCdfSelector::UseGdf, symbols)
+            .map_err(|e| match e {
+                BlockSymbolTraceReadError::Cdf(_) => gdf_state_error(),
+                BlockSymbolTraceReadError::Symbol(_) => {
+                    selectable_symbol_read_error(tile_offset, "5.20.10.3")
+                }
+            })?
+            .get();
+        if value > 1 {
+            return Err(gdf_state_error());
+        }
+        self.values[index] = value;
         Ok(())
     }
 
-    /// The `(row, col)` of the GDF unit whose `use_gdf` the block at
-    /// `frontier` codes (§ 5.20.10.3), if any.
     #[expect(clippy::inline_always, reason = "measured: a per-leaf guard")]
     #[inline(always)]
     pub fn unit_for(&self, frontier: &DecodeBlockFrontier) -> Option<(usize, usize)> {
@@ -171,12 +176,9 @@ impl GdfState {
         ))
     }
 
-    /// The units of this tile state in raster order, which is their coding order.
     pub fn units(&self) -> impl Iterator<Item = (usize, usize)> {
         self.window.units()
     }
-
-    /// `GdfBlkSize`, `0` when no block codes `use_gdf`.
     pub const fn block_size(&self) -> usize {
         self.block_size
     }
@@ -222,26 +224,6 @@ impl GdfState {
         .map(Some)
         .ok_or_else(gdf_state_error)
     }
-}
-
-fn read_use_gdf(
-    cdfs: &mut TileCdfSubset,
-    symbols: &mut SymbolDecoder<'_>,
-    tile_offset: ByteOffset,
-) -> Result<u8> {
-    let value = cdfs
-        .read_block_symbol_trace(TileCdfSelector::UseGdf, symbols)
-        .map_err(|error| match error {
-            BlockSymbolTraceReadError::Cdf(_) => gdf_state_error(),
-            BlockSymbolTraceReadError::Symbol(_) => {
-                selectable_symbol_read_error(tile_offset, "5.20.10.3")
-            }
-        })?
-        .get();
-    if value > 1 {
-        return Err(gdf_state_error());
-    }
-    Ok(value)
 }
 
 fn gdf_state_error() -> crate::error::DecodeError {

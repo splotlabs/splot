@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The column pass: the block's columns in lanes, `DCT` columns split into
-//! even and odd rows, twice from 16 rows.
+//! The column pass: the block's columns in lanes, `DCT` columns split into even and odd rows, twice from 16 rows.
 
 use core::arch::aarch64::*;
 
@@ -13,37 +12,28 @@ use super::{
     narrow,
 };
 
-/// The row outputs of a block and its destination.
 pub(super) struct Columns<'a, A> {
-    /// The `i16` row outputs, rows `w` apart.
     pub(super) rows: &'a Half,
     pub(super) w: usize,
-    /// Rows of `rows` to read, even.
     pub(super) coded: usize,
-    /// `-colShift`.
     pub(super) shift: int32x4_t,
-    /// Adds the outputs to the block.
     pub(super) add: A,
     pub(super) stride: usize,
 }
 
 impl<A: Add> Columns<'_, A> {
-    /// Row `r`, columns `8 * c..8 * c + 8` (rows `r` and `r + 1` of a
-    /// 4-wide block).
     #[inline]
     #[target_feature(enable = "neon")]
     fn row(&self, t: Neon, r: usize, c: usize) -> int16x8_t {
         get16(t, self.rows, r * self.w + 8 * c)
     }
 
-    /// Adds output row `o` of column chunk `c` from its sums.
     #[inline]
     #[target_feature(enable = "neon")]
     fn put(&mut self, o: usize, c: usize, [lo, hi]: [int32x4_t; 2]) {
         (self.add)(o * self.stride + 8 * c, None, narrow(lo, hi, self.shift));
     }
 
-    /// Adds output rows `o` and `o + 1` of a 4-wide block from their sums.
     #[inline]
     #[target_feature(enable = "neon")]
     fn put4(&mut self, o: usize, a: int32x4_t, b: int32x4_t) {
@@ -51,7 +41,6 @@ impl<A: Add> Columns<'_, A> {
     }
 }
 
-/// `acc[o] += y * kv[l]` for each pair `o l`, both halves of `y`.
 macro_rules! col_mac {
     ($acc:ident, $y:expr, $kv:expr; $($o:literal $l:literal)*) => {
         $(
@@ -61,7 +50,6 @@ macro_rules! col_mac {
     };
 }
 
-/// `a[o] += low(y) * k0[l0]` and `b[o] += high(y) * k1[l1]` for each `o l0 l1`.
 macro_rules! col_mac4 {
     ($a:ident, $b:ident, $y:expr, $k0:expr, $k1:expr; $($o:literal $l0:literal $l1:literal)*) => {
         $(
@@ -71,7 +59,6 @@ macro_rules! col_mac4 {
     };
 }
 
-/// The § 7.15.2.3 identity column pass of `scale`.
 #[inline]
 #[target_feature(enable = "neon")]
 fn col_identity(t: Neon, scale: i16, cols: &mut Columns<'_, impl Add>) {
@@ -101,7 +88,6 @@ fn col_identity(t: Neon, scale: i16, cols: &mut Columns<'_, impl Add>) {
     }
 }
 
-/// The column pass of an `M`-point kernel `k` other than a split `DCT`.
 #[inline]
 #[target_feature(enable = "neon")]
 fn col_matrix<const M: usize, const G: usize>(
@@ -147,9 +133,6 @@ fn col_matrix<const M: usize, const G: usize>(
     }
 }
 
-/// The column pass of the `M`-point `DCT` by its row pairs `k`: the even
-/// rows sum `E` and the odd rows `O` over the first `M / 2` outputs, and
-/// output `M - 1 - o` is `E - O` where output `o` is `E + O`.
 #[inline]
 #[target_feature(enable = "neon")]
 fn col_dct<const M: usize, const H: usize, const G: usize>(
@@ -195,12 +178,6 @@ fn col_dct<const M: usize, const H: usize, const G: usize>(
     }
 }
 
-/// The column pass of the `M`-point `DCT`, `M >= 16`, over a block at
-/// least 8 wide, split twice: rows `0 mod 4` sum `EE` and rows `2 mod 4`
-/// sum `EO` over the first `M / 4` outputs, giving the even-row sums `E`
-/// over the first `M / 2` (`EE + EO`, then `EE - EO` reversed), which
-/// combine with the odd-row sums `O` as in [`col_dct`]. `even` and `odd`
-/// are the [`quads`] of the kernel.
 #[inline]
 #[target_feature(enable = "neon")]
 fn col_dct2<const M: usize, const Q: usize, const GE: usize, const GO: usize>(
@@ -248,7 +225,6 @@ fn col_dct2<const M: usize, const Q: usize, const GE: usize, const GO: usize>(
     }
 }
 
-/// The column pass of `pass`.
 #[inline]
 #[target_feature(enable = "neon")]
 pub(super) fn col_pass(t: Neon, pass: Pass, cols: &mut Columns<'_, impl Add>) {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::tests::with_plane_ctx;
+use super::tests::{coded_plane_dimensions, with_plane_ctx};
 use super::*;
 
 /// Filters the TIP unit edges of one 4:2:0 plane edge by edge, in the old

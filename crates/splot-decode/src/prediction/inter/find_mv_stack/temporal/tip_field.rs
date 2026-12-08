@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 § 7.10.4 TIP motion field: the projected field scaled to the TIP pair,
-//! hole-filled and averaged inside each TMVP unit.
+//! AV2 § 7.10.4 TIP motion field: the projected field scaled to the TIP pair, hole-filled and averaged inside each TMVP unit.
 
 use fearless_simd::{Simd, i32x8, i32x16, prelude::*};
 
@@ -30,29 +29,13 @@ pub(super) fn prepare_tip_field(
     Ok(())
 }
 
-/// Largest TMVP unit side, in 8x8 cells, that TIP preparation works inside.
 const MAX_TIP_UNIT8: usize = 16;
-/// Side of the sample grid: one unit plus a zero border, so every sample has
-/// four neighbours and an absent one adds nothing to an average.
 const TIP_GRID: usize = MAX_TIP_UNIT8 + 2;
 
-/// One unit row of up to `8 * C` samples.
 type TipRow<S, const C: usize> = [i32x8<S>; C];
 
-/// A unit's sample valid flags and vector components as zero-bordered
-/// planes. An invalid sample carries a zero vector, so summing samples sums
-/// the valid vectors and counts them; every offset is the TIP pair's.
 type TipPlanes = [[i32; TIP_GRID * TIP_GRID]; 3];
 
-/// AV2 § 7.10.4 TIP motion, one TMVP unit at a time.
-///
-/// Every sampled cell is scaled to the TIP pair; holes are then filled and the
-/// samples averaged. Both read only their own unit, so a unit's samples are
-/// gathered into planes a row of up to `8 * C` at a time, settled there and
-/// written back once. A row scales lane-parallel: a component times its
-/// `DIV_MULT` fits `i32`, and split at bit 14 its product by the clamped
-/// numerator keeps the exact `Round2Signed` in `i32` too. An empty average
-/// is the default cell, because its vector sums to zero.
 #[inline(never)]
 fn prepare_tip_units<S: Simd, const C: usize, const STEP: usize>(
     simd: S,
@@ -237,27 +220,12 @@ fn prepare_tip_units<S: Simd, const C: usize, const STEP: usize>(
     })
 }
 
-/// `Round2Signed` per lane: a negative value adds one less before the
-/// arithmetic shift, so its half rounds away from zero.
-#[expect(clippy::inline_always, reason = "TIP field lane arithmetic")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn round2_signed<S: Simd>(value: i32x8<S>, shift: u32) -> i32x8<S> {
     (value + (1 << (shift - 1)) + (value >> 31)) >> shift
 }
 
-/// Copies each sample into its invalid neighbours inside the unit, in raster
-/// order, so a filled sample can fill further ones.
-///
-/// The raster pass settles row by row. A sample enters its row's scan as
-/// `own`: its value, else the scan value of the sample above. Scanning left
-/// to right, it holds the nearest valid `own` on or before it (`swept`),
-/// which it also hands up and down. A sample with none takes `own` of its
-/// right neighbour (`held`), and one still invalid takes `swept` of the
-/// sample below. Lanes past `cols` stay zero.
-///
-/// A sample travels packed in one lane as `row << 20 | col << 8 | valid`:
-/// both components are clamped to `REFMVS_LIMIT`, so they fit 12 bits, and
-/// only an invalid sample packs to zero.
 fn fill_tip_holes<S: Simd>(simd: S, planes: &mut TipPlanes, rows: usize, cols: usize) {
     splot_core::in_scope!(simd, {
         let zero = i32x16::splat(simd, 0);
@@ -305,11 +273,7 @@ fn fill_tip_holes<S: Simd>(simd: S, planes: &mut TipPlanes, rows: usize, cols: u
     });
 }
 
-/// Unpacks a row of [`fill_tip_holes`] samples into the planes at `at`.
-#[expect(
-    clippy::inline_always,
-    reason = "a lane step of its caller's SIMD loop"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn store_tip_lanes<S: Simd>(planes: &mut TipPlanes, at: usize, packed: i32x16<S>) {
     let lanes = [packed & 1, packed >> 20, (packed << 12) >> 20];
@@ -323,7 +287,6 @@ fn store_tip_lanes<S: Simd>(planes: &mut TipPlanes, at: usize, packed: i32x16<S>
     }
 }
 
-/// AV2 § 7.10.4 `Weight_Div_Mult` per sample count.
 pub(super) const TIP_AVERAGE_WEIGHTS: [i32; 6] = [0, 65_536, 32_768, 21_845, 16_384, 13_107];
 
 #[cfg(test)]

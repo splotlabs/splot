@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The block adaptive weighted prediction syntax of a single-reference block
-//! (§ 5.20.7.6): its read gate, its symbols and the reference distance its
-//! § 7.13.3.25 process uses.
+//! The block adaptive weighted prediction syntax of a single-reference block (§ 5.20.7.6): its read gate, its symbols and the reference distance its § 7.13.3.25 process uses.
 
 use super::*;
 
@@ -21,8 +19,7 @@ pub struct BawpParseInput {
     pub avail_left: bool,
 }
 
-/// Whether a single-reference block of `input` reads `use_bawp`
-/// (§ 5.20.7.6).
+/// Whether a single-reference block of `input` reads `use_bawp` (§ 5.20.7.6).
 pub const fn bawp_signal_allowed(input: BawpParseInput) -> bool {
     input.allow_bawp
         && !input.reference_scaled

@@ -1313,10 +1313,7 @@ impl EncoderInterTile {
         ref_frame: i8,
         rect: (usize, usize, usize, usize),
         (mv, filter): (MotionVector, ReconInterpolationFilter),
-        read: impl FnOnce(
-            &splot_recon::ReferencePlaneView<'_, u16>,
-            &splot_recon::SubpelPredictParams,
-        ) -> R,
+        read: impl FnOnce(&splot_recon::PlaneSlice<'_, u16>, &splot_recon::SubpelPredictParams) -> R,
     ) -> Result<R> {
         let slot = self
             .ref_frame_idx

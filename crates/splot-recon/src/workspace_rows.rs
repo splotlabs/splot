@@ -2,84 +2,47 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Write-through mutable row access to one current-frame block rectangle.
-//!
-//! [`CurrentFrameWorkspace::with_rect_block_rows_mut`] hands a caller the
-//! destination rows of a block rectangle so reconstruction lands in the frame
-//! directly, instead of filling a block buffer, range-scanning it, and copying
-//! it into the plane.
-//!
-//! Fail-atomicity survives the loss of the staging buffer. Every failure mode of
-//! the copy-based [`CurrentFrameWorkspace::write_rect_block_with`] is either checked
-//! before the view exists — plane presence, rectangle geometry, storage span,
-//! source length — or impossible once it does: the view is handed out only for a
-//! rectangle lying wholly inside plane storage, and its write helpers produce
-//! § 4.8 `Clip1`-clamped values, so the per-sample range check the copy path runs
-//! before writing cannot reject anything written through this view. A rectangle
-//! that would be clipped at the frame edge yields `Ok(None)` and never a partial
-//! write, leaving that block on the caller's buffered path.
-//!
-//! Feature tracking: `RECON-CURRENT-FRAME-WORKSPACE`, `RECON-RESIDUAL-ADDITION`,
-//! `INFRA-DECODE-PARALLEL-STAGES`.
 
-use super::owned_rect::OwnedFrameRectRows;
 use super::{
     CurrentFramePlane, CurrentFramePlaneRect, CurrentFrameRect, CurrentFrameWorkspace,
     IntraPredictionScratch, block_rect, chroma_plane_geometry, ensure_rect_in_storage,
     subsampled_rect,
 };
-use crate::reconstruct::add_block_residual_into_rows_with;
 use crate::{
-    BitDepth, DecodedFrameInfo, IntraRectBlockSize, PlaneId, PlaneRect, PlaneRefRows, PlaneSize,
+    BitDepth, DecodedFrameInfo, IntraRectBlockSize, PlaneId, PlaneMut, PlaneRect, PlaneSize,
     ReconError, ReconSample, Result,
 };
 use splot_core::simd::SimdBackend;
 
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
-    /// Creates a workspace over recycled plane storage, without initializing
-    /// its samples. `kernels` is the selection of the decode that opens it.
-    ///
-    /// The pooled buffers keep whatever the previous frame left in them, so
-    /// this is only for a stage that seals every row before it reads it.
-    ///
+    /// Creates a workspace over recycled plane storage without initializing samples.
     /// # Errors
-    /// Returns [`ReconError`] if the sample type cannot represent the frame bit
-    /// depth, geometry arithmetic overflows, or plane allocation fails.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn new_recycled(info: DecodedFrameInfo, kernels: crate::KernelSelection) -> Result<Self> {
         Self::with_planes(
             info,
             kernels,
             None,
             &mut crate::FramePlaneSamples::default(),
+            true,
         )
     }
 
-    /// Creates a workspace over the sample buffers a retired frame handed back,
-    /// without initializing its samples.
-    ///
-    /// Buffers the geometry cannot use are dropped and replaced, so a stream
-    /// that changes frame size costs one allocation rather than a wrong frame.
-    ///
+    /// Creates a workspace over retired plane buffers with explicit border-extension policy (`false` skips border extension on non-reference show-only frames while keeping uniform pool layout).
     /// # Errors
-    /// Returns [`ReconError`] if the sample type cannot represent the frame bit
-    /// depth, geometry arithmetic overflows, or plane allocation fails.
-    pub fn new_recycled_from(
+    /// Returns an error on invalid parameters, geometry, or storage.
+    pub fn new_recycled_for_frame(
         info: DecodedFrameInfo,
         kernels: crate::KernelSelection,
         recycled: &mut crate::FramePlaneSamples<T>,
+        extend_borders: bool,
     ) -> Result<Self> {
-        Self::with_planes(info, kernels, None, recycled)
+        Self::with_planes(info, kernels, None, recycled, extend_borders)
     }
 
-    /// Creates a band: each plane stores the rows of one `luma_rows` tall
-    /// superblock row plus the one row above it, from row 0.
-    ///
-    /// Every row access outside the stored rows fails closed. The buffers of
-    /// `spare`, an earlier band, are reused; a band never takes plane-pool
-    /// buffers, which are frame sized.
-    ///
+    /// Creates a band: each plane stores the rows of one `luma_rows` tall superblock row plus the one row above it, from row 0.
     /// # Errors
-    /// Returns [`ReconError`] if the sample type cannot represent the frame bit
-    /// depth, geometry arithmetic overflows, or plane allocation fails.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn new_band(
         info: DecodedFrameInfo,
         kernels: crate::KernelSelection,
@@ -99,31 +62,16 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         };
         let luma_size = info.storage_luma_size();
         let luma_rect = info.visible_luma_rect();
-        let y = CurrentFramePlane::band(
-            PlaneId::Y,
-            luma_size,
-            luma_rect,
-            luma_rows,
-            spare.take(PlaneId::Y),
-        )?;
+        let mut make = |plane, size, rect, rows| {
+            CurrentFramePlane::band(plane, size, rect, rows, spare.take(plane))
+        };
+        let y = make(PlaneId::Y, luma_size, luma_rect, luma_rows)?;
         let chroma_rows = luma_rows.div_ceil(1 << info.pixel_format().subsampling_y());
         let (u, v) = match chroma_plane_geometry(info.pixel_format(), luma_size, luma_rect)? {
             None => (None, None),
             Some((size, rect)) => (
-                Some(CurrentFramePlane::band(
-                    PlaneId::U,
-                    size,
-                    rect,
-                    chroma_rows,
-                    spare.take(PlaneId::U),
-                )?),
-                Some(CurrentFramePlane::band(
-                    PlaneId::V,
-                    size,
-                    rect,
-                    chroma_rows,
-                    spare.take(PlaneId::V),
-                )?),
+                Some(make(PlaneId::U, size, rect, chroma_rows)?),
+                Some(make(PlaneId::V, size, rect, chroma_rows)?),
             ),
         };
         Ok(Self {
@@ -136,51 +84,52 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         })
     }
 
-    /// A band over full-width plane rows another owner lends: each plane's
-    /// rows start at plane row `origin_y`, and the band keeps `scratch`.
-    ///
+    /// A band over full-width plane rows another owner lends: each plane's rows start at plane row `origin_y`, and the band keeps `scratch`.
     /// # Errors
-    /// Returns [`ReconError`] when the planes do not match `info`, or a
-    /// plane's rows are not whole rows inside its storage.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn lend_band(
         info: DecodedFrameInfo,
         kernels: crate::KernelSelection,
-        [y, u, v]: [Option<(crate::LentRows<T>, usize)>; 3],
+        [y, u, v]: [Option<(crate::LentRows<T>, usize, usize)>; 3],
         scratch: IntraPredictionScratch<T>,
     ) -> Result<Self> {
         crate::intra_dc_math::validate_sample_type::<T>(info.bit_depth())?;
-        let lent =
-            |plane, storage_size: PlaneSize, visible_rect: PlaneRect, rows: Option<(_, usize)>| {
-                let Some((samples, origin_y)) = rows else {
-                    return Err(ReconError::MissingChromaPlane { plane });
-                };
-                let samples: crate::LentRows<T> = samples;
-                let stride = crate::plane_buf::plane_stride::<T>(storage_size.width()).ok_or(
-                    ReconError::ArithmeticOverflow {
-                        context: "lent band stride",
-                    },
-                )?;
-                let end = origin_y.checked_add(samples.len() / stride);
-                if samples.is_empty()
-                    || !samples.len().is_multiple_of(stride)
-                    || end.is_none_or(|end| end > storage_size.height())
-                {
-                    return Err(ReconError::WorkspaceRectOutOfBounds {
-                        plane,
-                        storage: storage_size.into(),
-                        rect: visible_rect.into(),
-                    });
-                }
-                Ok(CurrentFramePlane {
-                    plane,
-                    storage_size,
-                    visible_rect,
-                    origin_y,
-                    stride,
-                    samples: super::PlaneSamples::lent(samples),
-                    pool: None,
-                })
+        let lent = |plane,
+                    storage_size: PlaneSize,
+                    visible_rect: PlaneRect,
+                    rows: Option<(_, usize, usize)>| {
+            let Some((samples, origin_y, stride)) = rows else {
+                return Err(ReconError::MissingChromaPlane { plane });
             };
+            let samples: crate::LentRows<T> = samples;
+            let end = samples
+                .len()
+                .checked_div(stride)
+                .and_then(|rows| origin_y.checked_add(rows));
+            if samples.is_empty()
+                || stride < storage_size.width()
+                || !samples.len().is_multiple_of(stride)
+                || end.is_none_or(|end| end > storage_size.height())
+            {
+                return Err(ReconError::WorkspaceRectOutOfBounds {
+                    plane,
+                    storage: storage_size.into(),
+                    rect: visible_rect.into(),
+                });
+            }
+            Ok(CurrentFramePlane {
+                plane,
+                storage_size,
+                visible_rect,
+                origin_y,
+                stride,
+                coded_origin: 0,
+                border: 0,
+                extend_borders: false,
+                samples: super::PlaneSamples::lent(samples),
+                pool: None,
+            })
+        };
         let luma_size = info.storage_luma_size();
         let y = lent(PlaneId::Y, luma_size, info.visible_luma_rect(), y)?;
         let (u, v) = match chroma_plane_geometry(
@@ -205,22 +154,16 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         })
     }
 
-    /// The address of the first luma sample of a band [`Self::lend_band`]
-    /// made, or `None` for a workspace that owns its samples.
+    /// The address of the first luma sample of a band `Self::lend_band` made, or `None` for a workspace that owns its samples.
     pub fn lent_luma_addr(&self) -> Option<usize> {
         self.y.samples.lent_addr()
     }
 }
 
 impl<'storage, T: ReconSample> CurrentFrameRect<'storage, T> {
-    /// The rectangle over full-width plane bands `(samples, stride)` the
-    /// caller holds exclusively, for a decode that selected `kernels`: each
-    /// band holds exactly the plane rows of `luma_rect` or of its chroma
-    /// rectangle.
-    ///
+    /// The rectangle over full-width plane bands `(samples, stride)` the caller holds exclusively, for a decode that selected `kernels`: each band holds exactly the plane rows of `luma_rect` or of its chroma rectangle.
     /// # Errors
-    /// Returns [`ReconError`] when a band does not span exactly the rows of
-    /// `luma_rect` or its chroma rectangle, or `luma_rect` is not full width.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn from_bands(
         info: DecodedFrameInfo,
         kernels: crate::KernelSelection,
@@ -256,11 +199,8 @@ impl<'storage, T: ReconSample> CurrentFrameRect<'storage, T> {
                     stride,
                     samples,
                 })
-                .ok_or(ReconError::WorkspaceRectSurfaceNotABand {
-                    plane,
-                    storage: storage_size.into(),
-                    rect: rect.into(),
-                    settled_rows: crate::error::sat_u32(rect.y()),
+                .ok_or(ReconError::InvalidBounds {
+                    context: "current-frame rectangle surface is not a full-width band",
                 })
             };
         let missing = |plane| ReconError::WorkspaceRectOutOfBounds {
@@ -292,13 +232,6 @@ impl<'storage, T: ReconSample> CurrentFrameRect<'storage, T> {
     }
 }
 
-/// Plane rows a band keeps above its superblock row.
-///
-/// AV2 § 7.11.2 reads at most one row above a superblock: `sbBoundary` forces
-/// `aboveMrlIndex` to zero, and the CfL and MHCCP luma reads clamp to
-/// `sbTop - 1`. Local IntraBC reads only the current superblock row (§ 5.20.2.1
-/// resets `IBCBufferValid` per row); a global IntraBC frame takes a band that
-/// stores every row.
 const BAND_EDGE_ROWS: usize = 1;
 
 impl<T: ReconSample> CurrentFramePlane<T> {
@@ -309,7 +242,13 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         rows: usize,
         mut samples: crate::PlaneBuf<T>,
     ) -> Result<Self> {
-        let stride = crate::plane_buf::plane_stride::<T>(storage_size.width()).ok_or(
+        let padded_width = storage_size
+            .width()
+            .checked_add(2 * crate::PLANE_BORDER)
+            .ok_or(ReconError::ArithmeticOverflow {
+                context: "current-frame band width",
+            })?;
+        let stride = crate::plane_buf::plane_stride::<T>(padded_width).ok_or(
             ReconError::ArithmeticOverflow {
                 context: "current-frame band stride",
             },
@@ -322,20 +261,21 @@ impl<T: ReconSample> CurrentFramePlane<T> {
                 context: "current-frame band sample count",
             })?;
         samples.truncate(len);
-        let missing = len - samples.len();
-        samples
-            .try_reserve_exact(missing)
-            .map_err(|_| ReconError::WorkspaceAllocationFailed {
+        samples.try_resize(len, T::default()).map_err(|_| {
+            ReconError::WorkspaceAllocationFailed {
                 plane,
                 context: "band sample buffer",
-            })?;
-        samples.resize(len, T::default());
+            }
+        })?;
         Ok(Self {
             plane,
             storage_size,
             visible_rect,
             origin_y: 0,
             stride,
+            coded_origin: 0,
+            border: 0,
+            extend_borders: false,
             samples: super::PlaneSamples::owned(samples),
             pool: None,
         })
@@ -347,10 +287,8 @@ impl<T: ReconSample> CurrentFramePlane<T> {
     }
 
     /// Plane rows `start..end`, which must all be stored.
-    ///
     /// # Errors
-    /// Returns [`ReconError::WorkspaceRectOutOfBounds`] for a row outside the
-    /// stored rows.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn rows(&self, start: usize, end: usize) -> Result<&[T]> {
         let (stride, rows) = (self.stride_samples(), end.saturating_sub(start));
         let local = self.band_row(start, rows)?;
@@ -358,176 +296,49 @@ impl<T: ReconSample> CurrentFramePlane<T> {
     }
 }
 
-/// Iterator over checked workspace rectangle rows.
-#[derive(Debug)]
-pub enum WorkspaceRectRows<'a, T: ReconSample> {
-    /// Rows backed by conventional stride-based plane storage.
-    Strided(PlaneRefRows<'a, T>),
-    /// Rows backed by tightly packed caller-owned rectangle storage.
-    Owned(OwnedFrameRectRows<'a, T>),
-}
-
-macro_rules! delegate_rect_rows {
-    ($rows:expr, $method:ident) => {
-        match $rows {
-            WorkspaceRectRows::Strided(rows) => rows.$method(),
-            WorkspaceRectRows::Owned(rows) => rows.$method(),
-        }
-    };
-}
-
-impl<T: ReconSample> WorkspaceRectRows<'_, T> {
-    fn remaining(&self) -> usize {
-        delegate_rect_rows!(self, len)
-    }
-}
-
-impl<'a, T: ReconSample> Iterator for WorkspaceRectRows<'a, T> {
-    type Item = &'a [T];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        delegate_rect_rows!(self, next)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.remaining();
-        (remaining, Some(remaining))
-    }
-}
-
-impl<T: ReconSample> ExactSizeIterator for WorkspaceRectRows<'_, T> {}
-
-/// Exclusive mutable rows of one wholly in-frame current-frame rectangle.
-///
-/// The rows are the reconstruction target itself rather than a staging buffer,
-/// so every sample written through this view is immediately part of the current
-/// frame and must already be clamped to the active bit depth.
-/// [`Self::add_block_residual_with`] guarantees that by construction.
-#[derive(Debug)]
-pub struct CurrentFrameRectRowsMut<'a, T: ReconSample> {
-    samples: &'a mut [T],
-    stride_samples: usize,
-    rect: PlaneRect,
-    bit_depth: BitDepth,
-}
-
-impl<T: ReconSample> CurrentFrameRectRowsMut<'_, T> {
-    /// Returns this view's rectangle in global plane coordinates.
-    pub const fn rect(&self) -> PlaneRect {
-        self.rect
-    }
-
-    /// The rows as one strided slice, `(samples, stride)`, for a predictor that
-    /// writes the block in place; every sample it writes must already lie
-    /// within the active bit depth.
-    pub fn prediction_target(&mut self) -> (&mut [T], usize) {
-        (&mut *self.samples, self.stride_samples)
-    }
-
-    /// Adds `residual` to `prediction` and writes clamped samples into these
-    /// rows using caller-selected `backend`.
-    ///
-    /// # Errors
-    /// Returns [`ReconError`] on sample-type/bit-depth mismatch, out-of-range
-    /// prediction samples, or short buffers.
-    pub fn add_block_residual_with(
-        &mut self,
-        backend: SimdBackend,
-        prediction: &[T],
-        residual: &[i32],
-    ) -> Result<()> {
-        add_block_residual_into_rows_with(
-            backend,
-            prediction,
-            residual,
-            self.bit_depth,
-            self.samples,
-            self.stride_samples,
-            self.rect.width(),
-            self.rect.height(),
-        )
-    }
-}
-
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
-    /// Runs `write` over the exclusive destination rows of one block rectangle.
-    ///
-    /// Returns `Ok(None)` without running `write` when the block overhangs the
-    /// frame edge, because a write-through view cannot reproduce the in-frame
-    /// clamp [`CurrentFrameWorkspace::write_rect_block_with`] applies to a block
-    /// buffer; the caller keeps its buffered path for those blocks. The whole
-    /// target geometry is resolved and bounds-checked before `write` runs, so
-    /// the view it receives addresses only in-storage samples.
-    ///
+    /// Runs `write` over the exclusive destination rows of one block rectangle as a `PlaneMut`.
     /// # Errors
-    /// Returns the caller's error type for an absent plane, a rectangle whose
-    /// origin falls outside plane storage, or any failure `write` raises.
+    /// Returns an error on invalid parameters, geometry, or storage.
+    #[inline]
     pub fn with_rect_block_rows_mut<R, E>(
         &mut self,
         plane: PlaneId,
         x: usize,
         y: usize,
         size: IntraRectBlockSize,
-        write: impl FnOnce(&mut CurrentFrameRectRowsMut<'_, T>) -> core::result::Result<R, E>,
+        write: impl FnOnce(&mut PlaneMut<'_, T>) -> core::result::Result<R, E>,
     ) -> core::result::Result<Option<R>, E>
     where
         E: From<ReconError>,
     {
         let rect = block_rect(x, y, size)?;
-        let bit_depth = self.info().bit_depth();
         let target = self.plane_mut(plane)?;
         if target.clamp_rect_to_storage(rect)? != rect {
             return Ok(None);
         }
-        let stride_samples = target.stride_samples();
-        let first = target.row_range(rect.y(), rect.x(), rect.width())?;
-        let end = (rect.height() - 1)
-            .checked_mul(stride_samples)
-            .and_then(|offset| first.start.checked_add(offset))
-            .and_then(|start| start.checked_add(rect.width()))
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: "current-frame rectangle row span",
-            })?;
-        let available = target.samples.len();
-        let samples =
-            target
-                .samples
-                .get_mut(first.start..end)
-                .ok_or(ReconError::BufferLengthMismatch {
-                    expected: end,
-                    actual: available,
-                })?;
-        let mut rows = CurrentFrameRectRowsMut {
-            samples,
-            stride_samples,
-            rect,
-            bit_depth,
-        };
-        write(&mut rows).map(Some)
+        let stride = target.stride_samples();
+        let local_y = target.band_row(rect.y(), rect.height())?;
+        let (samples, stride) =
+            super::contiguous_span(&mut target.samples, stride, rect.x(), local_y, rect)?;
+        let local_rect = PlaneRect::new_unchecked(0, 0, rect.width(), rect.height());
+        let mut view = PlaneMut::from_parts(samples, stride, rect.size(), local_rect);
+        write(&mut view).map(Some)
     }
 }
 
-/// One block lying wholly inside plane storage, with the stored samples
-/// around it: an intra predictor reads its § 7.13.2 edges straight from the
-/// frame and writes its prediction in place.
-///
-/// Every sample written through [`Self::target`] must lie within the active
-/// bit depth.
+/// One block lying wholly inside plane storage, with the stored samples around it: an intra predictor reads its § 7.13.2 edges straight from the frame and writes its prediction in place.
 pub struct IntraBlockFrame<'a, T: ReconSample> {
     samples: &'a mut [T],
     origin: usize,
-    /// Where the block's first row starts in `samples`.
     row_start: usize,
     stride: usize,
-    /// Stored samples of the row above, from the block's first column.
     above_len: usize,
-    /// Plane rows from the block's first row to the bottom storage edge.
     rows_below: usize,
 }
 
 impl<T: ReconSample> IntraBlockFrame<'_, T> {
-    /// The stored row above the block from its first column, up to the plane's
-    /// right storage edge; empty in the plane's first row.
+    /// The stored row above the block from its first column, up to the plane's right storage edge; empty in the plane's first row.
     #[inline]
     pub fn above_row(&self) -> &[T] {
         match self.origin.checked_sub(self.stride) {
@@ -539,9 +350,7 @@ impl<T: ReconSample> IntraBlockFrame<'_, T> {
         }
     }
 
-    /// Copies the column left of the block from its first row into `out`, up
-    /// to the plane's bottom storage edge, and returns how many samples it
-    /// copied: none in the plane's first column.
+    /// Copies the column left of the block from its first row into `out`, up to the plane's bottom storage edge, and returns how many samples it copied: none in the plane's first column.
     #[inline]
     pub fn left_column(&self, out: &mut [T]) -> usize {
         let stride = self.stride.max(1);
@@ -557,8 +366,7 @@ impl<T: ReconSample> IntraBlockFrame<'_, T> {
         len
     }
 
-    /// Plane rows from the block's first row down to the bottom storage edge,
-    /// stored or not.
+    /// Plane rows from the block's first row down to the bottom storage edge, stored or not.
     #[inline]
     pub const fn left_extent(&self) -> usize {
         self.rows_below
@@ -573,8 +381,7 @@ impl<T: ReconSample> IntraBlockFrame<'_, T> {
         self.samples.get(self.origin - self.stride - 1).copied()
     }
 
-    /// [`Self::above_row`] beside [`Self::target`], for a prediction that
-    /// reads its above edge straight from the frame while it writes.
+    /// `Self::above_row` beside `Self::target`, for a prediction that reads its above edge straight from the frame while it writes.
     #[inline]
     pub fn above_row_and_target(&mut self) -> (&[T], &mut [T], usize) {
         let (before, target) = self
@@ -590,8 +397,7 @@ impl<T: ReconSample> IntraBlockFrame<'_, T> {
         (above, target, self.stride)
     }
 
-    /// The block's first sample onwards and the row stride, for the
-    /// prediction write.
+    /// The block's first sample onwards and the row stride, for the prediction write.
     #[inline]
     pub fn target(&mut self) -> (&mut [T], usize) {
         (
@@ -621,11 +427,9 @@ impl<T: ReconSample> IntraBlockFrame<'_, T> {
         }
     }
 
-    /// Predicts an AV2 § 7.13.2.10 DC or IBP-DC block in place using
-    /// caller-selected `backend`.
-    ///
+    /// Predicts an AV2 § 7.13.2.10 DC or IBP-DC block in place using caller-selected `backend`.
     /// # Errors
-    /// Returns [`ReconError`] for a sample type that cannot hold `bit_depth`.
+    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
     pub fn predict_dc_with(
         &mut self,
@@ -642,14 +446,8 @@ impl<T: ReconSample> IntraBlockFrame<'_, T> {
 
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// Runs `predict` over one block and the stored samples around it.
-    ///
-    /// Returns `Ok(None)` without running `predict` when the block overhangs
-    /// plane storage or its above row lies outside a band, so the caller keeps
-    /// its buffered path for those blocks.
-    ///
     /// # Errors
-    /// Returns the caller's error type for an absent plane, a block origin
-    /// outside plane storage, or any failure `predict` raises.
+    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
     pub fn with_intra_block_frame<R, E>(
         &mut self,
@@ -668,12 +466,9 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         }
     }
 
-    /// [`Self::with_intra_block_frame`] over the U and V blocks at the same
-    /// position at once.
-    ///
+    /// `Self::with_intra_block_frame` over the U and V blocks at the same position at once.
     /// # Errors
-    /// Returns the caller's error type for a monochrome workspace, a block
-    /// origin outside plane storage, or any failure `predict` raises.
+    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
     pub fn with_intra_chroma_frames<R, E>(
         &mut self,
@@ -686,7 +481,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         E: From<ReconError>,
     {
         let (Some(u), Some(v)) = (self.u.as_mut(), self.v.as_mut()) else {
-            return Err(ReconError::MissingWorkspacePlane { plane: PlaneId::U }.into());
+            return Err(ReconError::MissingChromaPlane { plane: PlaneId::U }.into());
         };
         match (
             IntraBlockFrame::of(u, x, y, size)?,
@@ -699,12 +494,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
 }
 
 impl<'a, T: ReconSample> IntraBlockFrame<'a, T> {
-    /// The block of `target` at `(x, y)`, or `None` when it overhangs plane
-    /// storage or its above row lies outside a band.
-    #[expect(
-        clippy::inline_always,
-        reason = "measured: the intra glue folds into its caller"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn of(
         target: &'a mut CurrentFramePlane<T>,
@@ -813,7 +603,12 @@ mod tests {
                 let mut actual = workspace::<u16>(BitDepth::Ten, frame_width, frame_height, 0);
                 let written: Option<()> = actual
                     .with_rect_block_rows_mut(PlaneId::Y, x, y, size, |rows| {
-                        rows.add_block_residual_with(crate::test_backend(), &wide, &residual)
+                        rows.add_block_residual_with(
+                            crate::test_backend(),
+                            BitDepth::Ten,
+                            &wide,
+                            &residual,
+                        )
                     })
                     .unwrap();
                 assert!(written.is_some(), "{size:?} 10-bit must write through");
@@ -830,7 +625,12 @@ mod tests {
                 let mut actual = workspace::<u8>(BitDepth::Eight, frame_width, frame_height, 0);
                 let written: Option<()> = actual
                     .with_rect_block_rows_mut(PlaneId::Y, x, y, size, |rows| {
-                        rows.add_block_residual_with(crate::test_backend(), &narrow, &residual)
+                        rows.add_block_residual_with(
+                            crate::test_backend(),
+                            BitDepth::Eight,
+                            &narrow,
+                            &residual,
+                        )
                     })
                     .unwrap();
                 assert!(written.is_some(), "{size:?} 8-bit must write through");
@@ -847,7 +647,12 @@ mod tests {
         let untouched = workspace::<u16>(BitDepth::Ten, 12, 12, 7);
         let written: Option<()> = ws
             .with_rect_block_rows_mut(PlaneId::Y, 8, 8, block(3, 3), |rows| {
-                rows.add_block_residual_with(crate::test_backend(), &[0u16; 64], &[100; 64])
+                rows.add_block_residual_with(
+                    crate::test_backend(),
+                    BitDepth::Ten,
+                    &[0u16; 64],
+                    &[100; 64],
+                )
             })
             .unwrap();
         assert!(written.is_none(), "an overhanging block must decline");
@@ -863,7 +668,12 @@ mod tests {
         let untouched = workspace::<u16>(BitDepth::Ten, 16, 16, 5);
 
         let outside = ws.with_rect_block_rows_mut(PlaneId::Y, 20, 20, size, |rows| {
-            rows.add_block_residual_with(crate::test_backend(), &[0u16; 16], &[1; 16])
+            rows.add_block_residual_with(
+                crate::test_backend(),
+                BitDepth::Ten,
+                &[0u16; 16],
+                &[1; 16],
+            )
         });
         assert!(matches!(
             outside,
@@ -872,34 +682,46 @@ mod tests {
         assert_same_plane(&ws, &untouched, "out-of-frame origin");
 
         let short = ws.with_rect_block_rows_mut(PlaneId::Y, 4, 4, size, |rows| {
-            rows.add_block_residual_with(crate::test_backend(), &[0u16; 8], &[1; 8])
+            rows.add_block_residual_with(crate::test_backend(), BitDepth::Ten, &[0u16; 8], &[1; 8])
         });
         assert!(matches!(
             short,
-            Err(ReconError::ReconstructLengthMismatch { .. })
+            Err(ReconError::BufferLengthMismatch {
+                expected: 16,
+                actual: 8
+            })
         ));
         assert_same_plane(&ws, &untouched, "short prediction");
 
         let out_of_range = ws.with_rect_block_rows_mut(PlaneId::Y, 4, 4, size, |rows| {
-            rows.add_block_residual_with(crate::test_backend(), &[2000u16; 16], &[1; 16])
+            rows.add_block_residual_with(
+                crate::test_backend(),
+                BitDepth::Ten,
+                &[2000u16; 16],
+                &[1; 16],
+            )
         });
         assert!(matches!(
             out_of_range,
-            Err(ReconError::ReconstructPredictionOutOfRange { .. })
+            Err(ReconError::SampleValueUnsupportedStorage {
+                sample_type: "prediction",
+                value: 2000,
+                max: 1023
+            })
         ));
         assert_same_plane(&ws, &untouched, "out-of-range prediction");
     }
 
-    /// The view reports the rectangle its geometry was resolved for.
+    /// The view reports the size its geometry was resolved for.
     #[test]
     fn view_reports_its_rectangle() {
         let mut ws = workspace::<u16>(BitDepth::Ten, 32, 32, 0);
-        let rect: Option<PlaneRect> = ws
+        let size_out: Option<PlaneSize> = ws
             .with_rect_block_rows_mut(PlaneId::Y, 8, 16, block(3, 2), |rows| {
-                Ok::<_, ReconError>(rows.rect())
+                Ok::<_, ReconError>(rows.visible_size())
             })
             .unwrap();
-        assert_eq!(rect, Some(PlaneRect::new(8, 16, 8, 4).unwrap()));
+        assert_eq!(size_out, Some(PlaneSize::new(8, 4).unwrap()));
     }
 
     #[test]

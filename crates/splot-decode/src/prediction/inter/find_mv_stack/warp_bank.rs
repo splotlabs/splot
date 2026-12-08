@@ -41,7 +41,6 @@ impl WarpParamBank {
         }
     }
 
-    /// Clears the active ring metadata for another tile while keeping the backing array.
     pub(crate) fn reset(&mut self) {
         self.sizes.fill(0);
         self.starts.fill(0);
@@ -115,8 +114,6 @@ impl WarpParamBank {
         }
     }
 
-    /// Finds the § 7.12.2 warp candidate read by WARPMV. Candidate order
-    /// follows the shared spatial probes and the bank's newest-first order.
     pub(crate) fn find_candidate(
         &self,
         grid: &NeighbourMvGrid,

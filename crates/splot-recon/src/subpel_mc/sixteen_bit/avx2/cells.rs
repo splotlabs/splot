@@ -1,23 +1,19 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The AVX2 4x4 and 8x8 register compound cells of [`super`]: both passes
-//! of each reference in registers, the window read in place or by clamped
-//! row offsets and a column gather, so a border cell needs no copy; and the
-//! program kernel that runs a grid of cells from their placements.
+//! The AVX2 4x4 and 8x8 register compound cells of `super`: both passes of each reference in registers, the window read in place or by clamped row offsets and a column gather, so a border cell needs no copy; and the program kernel that runs a grid of cells from their placements.
 
+use super::super::super::CellPlacement;
 use super::super::super::block::{Block, Geometry, Taps, Window};
 use super::super::super::cell::{Cell as ProgramCell, Plane, Written, fullpel_u16_simd};
 use super::super::super::rows;
-use super::super::super::{CellPlacement, ReferencePlaneView};
 use super::{
     average, interleave, load8, madds, pair, pairs_of, round, store_u16, sums_of, weights,
 };
+use crate::PlaneSlice;
 use core::arch::x86_64::*;
 use fearless_simd::Avx2;
 
-/// The COMPOUND_AVERAGE, clipped to `clip.1`, of a 4x4 or 8x8 cell pair
-/// in registers.
 pub(in crate::subpel_mc::sixteen_bit) fn compound_cell(
     t: Avx2,
     blocks: [&Block<'_, u16>; 2],
@@ -28,9 +24,6 @@ pub(in crate::subpel_mc::sixteen_bit) fn compound_cell(
     cell_pair(t, blocks, clip, output, stride);
 }
 
-/// Where a cell reads window row `r`: `base + r * stride`, or when clamped
-/// `base + clamp(top + r, first, last) * stride`, window column `c` from
-/// sample `clamp(start + c, 0, high)` of the row.
 #[derive(Clone, Copy)]
 struct Reads {
     base: usize,
@@ -56,15 +49,8 @@ impl Reads {
     }
 }
 
-/// A reference of a register cell: its [`Reads`], whether they are
-/// clamped, and the taps of both passes.
 type Placed = (Reads, bool, Option<&'static Taps>, Option<&'static Taps>);
 
-/// The [`Placed`] reads of the `W`-square [`super::super::block::is_cell`]
-/// `window` in a plane of `geometry` within `bounds`: in place when every
-/// read is inside the clip bounds, else the § 7.13.3.18 `Clip3` reads;
-/// `None` for an empty clip range or a clamped row that cannot load 16
-/// samples.
 #[inline]
 fn place<const W: usize>(window: &Window, geometry: Geometry, bounds: [i32; 4]) -> Option<Placed> {
     let small = |taps: Option<&Taps>| W == 8 || taps.is_none_or(|taps| taps.count <= 2);
@@ -123,13 +109,9 @@ fearless_simd::kernel!(
     }
 );
 
-/// Stores the COMPOUND_AVERAGE, clipped to `clip.1`, of the 4x4 or 8x8
-/// cell of `windows` within `bounds`, each read in place or by clamped rows
-/// and columns of `views`; `false` without writing for a cell no kernel
-/// takes.
 pub(in crate::subpel_mc::sixteen_bit) fn compound_windows(
     t: Avx2,
-    views: [&ReferencePlaneView<'_, u16>; 2],
+    views: [&PlaneSlice<'_, u16>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
@@ -143,14 +125,14 @@ fearless_simd::kernel!(
     #[inline]
     fn windows_cell(
         t: Avx2,
-        views: [&ReferencePlaneView<'_, u16>; 2],
+        views: [&PlaneSlice<'_, u16>; 2],
         windows: &[Window; 2],
         bounds: [[i32; 4]; 2],
         clip: (i32, u16),
         output: &mut [u16],
         stride: usize,
     ) -> bool {
-        let sources = [views[0].samples, views[1].samples];
+        let sources = [views[0].samples(), views[1].samples()];
         macro_rules! cell {
             ($w:literal) => {{
                 let (Some(a), Some(b)) = (
@@ -170,9 +152,6 @@ fearless_simd::kernel!(
     }
 );
 
-/// Runs the cells of a program of `size`-square cells whose windows are
-/// read in place or by clamped rows and columns into every plane, and
-/// returns their bits.
 pub(in crate::subpel_mc::sixteen_bit) fn program(
     t: Avx2,
     planes: &mut [Option<Plane<'_, '_, u16>>; 2],
@@ -201,8 +180,6 @@ fearless_simd::kernel!(
     }
 );
 
-/// [`program`] of `W`-square cells of `filter`: each reference's reads
-/// derived once per cell, every plane stored from them.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn run_program<const W: usize>(
@@ -239,7 +216,7 @@ fn run_program<const W: usize>(
             let Some(output) = output.get_mut(at..) else {
                 continue;
             };
-            let sources = [views[0].samples, views[1].samples];
+            let sources = [views[0].samples(), views[1].samples()];
             if store_cell::<W>(t, sources, [&a, &b], clip, output, *stride) {
                 written[index / 64 % 4] |= 1 << (index % 64);
             }
@@ -248,10 +225,6 @@ fn run_program<const W: usize>(
     written
 }
 
-/// Stores the COMPOUND_AVERAGE, clipped to `clip.1`, of a `W`-square cell
-/// of both references' [`Placed`] reads of `sources`; `false` without
-/// writing when a read leaves its source or the output does not hold the
-/// cell.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn store_cell<const W: usize>(
@@ -311,8 +284,6 @@ fn store_cell<const W: usize>(
     true
 }
 
-/// Calls `cell::<$w, H, V, C>` for the listed tap-pair counts of both
-/// passes and both read forms, the in-place cell of `$common` pairs inline.
 macro_rules! by_pairs {
     ($h:expr, $v:expr, $c:expr, $w:literal, $common:literal, $args:tt, [$($hh:literal $vv:literal),*]) => {
         #[allow(unreachable_patterns, reason = "the inline key is listed again")]
@@ -325,9 +296,6 @@ macro_rules! by_pairs {
     };
 }
 
-/// The compound predictors of a `W`-square register cell of `source` read
-/// by `placed`: one group per row of an 8x8 cell, per row pair of a 4x4 one
-/// (the first two).
 #[inline]
 #[target_feature(enable = "avx2")]
 fn cell_of<const W: usize>(t: Avx2, source: &[u16], placed: &Placed) -> Option<[__m256i; 8]> {
@@ -343,7 +311,6 @@ fn cell_of<const W: usize>(t: Avx2, source: &[u16], placed: &Placed) -> Option<[
     }
 }
 
-/// [`cell`] out of line.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn cell_out<const W: usize, const H: usize, const V: usize, const C: bool>(
@@ -355,9 +322,6 @@ fn cell_out<const W: usize, const H: usize, const V: usize, const C: bool>(
     cell::<W, H, V, C>(t, source, reads, taps)
 }
 
-/// The `pshufb` pattern of a clamped row load and the lanes it takes from
-/// the second eight samples: word `j` from sample `clamp(start + j, 0,
-/// high)`.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn gather(reads: &Reads) -> (__m256i, __m256i) {
@@ -375,10 +339,6 @@ fn gather(reads: &Reads) -> (__m256i, __m256i) {
     (pattern, _mm256_cmpgt_epi16(index, _mm256_set1_epi16(7)))
 }
 
-/// The predictors of [`cell_of`] of a cell whose passes have `H` and `V`
-/// tap pairs, none for a skipped pass, its rows and columns clamped with
-/// `C`: the window rows read once, each vertical tap pair one blend of two
-/// of them.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn cell<const W: usize, const H: usize, const V: usize, const C: bool>(

@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Unscaled § 7.13.3.18 interpolation of 16-bit storage of [`super`] in
-//! AVX2 word lanes, on the validated rows of [`rows`].
-//!
-//! A group is eight `i32` outputs: one row of an 8-column strip, or two rows
-//! of a 4-column block. Each tap pair is one `pmaddwd`; a horizontal row of
-//! a strip holds its even outputs in the low lane and its odd ones in the
-//! high lane. A vertical pass keeps each window row interleaved with the row
-//! before it in the register ring of [`rows`], so each new row costs one
-//! shift and one blend. A CPU without AVX2 declines to [`super::generic`].
+//! Unscaled § 7.13.3.18 interpolation of 16-bit storage of `super` in AVX2 word lanes, on the validated rows of `rows`.
 
 #![expect(clippy::inline_always, reason = "measured word-lane row helpers")]
 
@@ -22,14 +14,10 @@ use core::arch::x86_64::*;
 use core::cell::Cell;
 use fearless_simd::{Avx2, Simd, SimdBase, SimdFrom, i32x4, i32x8, u8x32, u16x8, u16x16};
 
-/// Predicts a filtered 16-bit `block` into `sink`, as [`super::predict`]
-/// admits.
 pub(super) fn predict(t: Avx2, block: &Block<'_, u16>, sink: &mut Sink<'_>) {
     predict_lanes(t, block, sink);
 }
 
-/// Calls `$f::<W, P, _>` for 4-column pairs or 8-column strips and the
-/// pair count.
 macro_rules! specialize {
     ($four:expr, $pairs:expr, $f:ident($($arg:expr),*)) => {
         match ($four, $pairs) {
@@ -45,8 +33,6 @@ macro_rules! specialize {
     };
 }
 
-/// Calls `$f::<W, H, V, _>` for the group width and the pair counts of
-/// both passes.
 macro_rules! specialize_pairs {
     ($four:expr, $h:expr, $v:expr, $f:ident $args:tt) => {
         specialize_pairs!(@ $four, $h, $v, $f $args,
@@ -103,8 +89,6 @@ fearless_simd::kernel!(
     }
 );
 
-/// Runs the kernel of the shape of `block` into `out`, its samples at
-/// most `max`.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn shapes<O: WordOut>(t: Avx2, block: &Block<'_, u16>, out: &mut O, max: u16) {
@@ -138,24 +122,15 @@ fn shapes<O: WordOut>(t: Avx2, block: &Block<'_, u16>, out: &mut O, max: u16) {
     }
 }
 
-/// What a kernel stores from a group: eight outputs of row `a`, or four of
-/// each of rows `a` and `b`, as `Clip1` samples ([`Self::words`]) or
-/// compound predictors ([`Self::sums`]).
 trait WordOut: Out {
-    /// The first predictors of the outputs.
     fn first(t: Avx2, _: &Self::Row<'_>, _: Option<&Self::Row<'_>>) -> __m256i {
         i32x8::splat(t, 0).into()
     }
-    /// Stores eight word samples.
     fn words(_: Avx2, _: Self::Row<'_>, _: Option<Self::Row<'_>>, _: __m128i) {}
-    /// Stores eight compound predictors.
     fn sums(_: Avx2, _: Self::Row<'_>, _: Option<Self::Row<'_>>, _: __m256i) {}
-    /// Stores sixteen word samples.
     fn words16(_: Avx2, _: Self::Row<'_>, _: __m256i) {}
 }
 
-/// Stores eight `u16` samples into row `a`, or lanes `0..4` into `a` and
-/// `4..8` into `b`.
 #[inline(always)]
 pub(super) fn store_u16(t: Avx2, a: &mut [u16], b: Option<&mut [u16]>, values: __m128i) {
     super::super::rows::store_8(a, b, u16x8::<Avx2>::simd_from(t, values).to_array());
@@ -208,15 +183,12 @@ impl WordOut for Average<'_, i32, u16> {
     }
 }
 
-/// `Round2(x, S)` of each lane.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn round<const S: i32>(x: __m256i) -> __m256i {
     _mm256_srai_epi32::<S>(_mm256_add_epi32(x, _mm256_set1_epi32(1 << S >> 1)))
 }
 
-/// The COMPOUND_AVERAGE of the first predictors `first` and `sums`, as
-/// `f * p0 + (16 - f) * p1 = 16 * p1 + f * (p0 - p1)`, before `Clip1`.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn average(first: __m256i, sums: __m256i, forward: i32) -> __m256i {
@@ -227,9 +199,6 @@ fn average(first: __m256i, sums: __m256i, forward: i32) -> __m256i {
     round::<8>(_mm256_add_epi32(_mm256_slli_epi32::<4>(sums), delta))
 }
 
-/// Stores a group of `O` into row `a`, or rows `a` and `b`: the put
-/// `values` clipped to `max`, else the compound predictors `sums`, averaged
-/// with the first ones when `O` averages.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn store<O: WordOut>(
@@ -253,23 +222,18 @@ fn store<O: WordOut>(
     }
 }
 
-/// The forward weight of `out` and the splat largest sample `max`.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn clip(out: &impl Out, max: u16) -> (i32, __m128i) {
     (out.forward(), _mm_set1_epi16(max as i16))
 }
 
-/// The tap pairs of `taps` as `pmaddwd` weights, zero past its pairs.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn weights(taps: &Taps) -> [__m256i; 4] {
     taps.full.map(|pair| _mm256_set1_epi32(pair))
 }
 
-/// The sum of `$pairs` tap pairs `$pair(p)` weighted by `$weights`, expanded
-/// in its kernel: a function of an AVX2 kernel cannot be `inline(always)`,
-/// and one the compiler leaves out of line costs a call for each sum.
 macro_rules! madds {
     ($pairs:expr, $weights:expr, $pair:expr) => {{
         let (weights, pair): (&[__m256i; 4], _) = ($weights, $pair);
@@ -282,23 +246,18 @@ macro_rules! madds {
 }
 pub(super) use madds;
 
-/// Eight samples of `row` from column `k`.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn load8(t: Avx2, row: &[u16], k: usize) -> Option<__m128i> {
     Some(u16x8::load_array_ref(t, row.get(k..)?.first_chunk::<8>()?).into())
 }
 
-/// Eight samples of `row` from column `j` in the low lane and from `k` in
-/// the high lane.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn load2x8(t: Avx2, row: &[u16], j: usize, k: usize) -> Option<__m256i> {
     Some(_mm256_set_m128i(load8(t, row, k)?, load8(t, row, j)?))
 }
 
-/// The horizontal sums of `P` tap pairs of the eight outputs of `row`:
-/// even outputs in the low lane, odd ones in the high lane.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn row_sums<const P: usize>(t: Avx2, row: &[u16], weights: &[__m256i; 4]) -> Option<__m256i> {
@@ -311,7 +270,6 @@ fn row_sums<const P: usize>(t: Avx2, row: &[u16], weights: &[__m256i; 4]) -> Opt
     Some(madds!(P, weights, |_| low))
 }
 
-/// [`row_sums`] of the samples of a row from columns 0, 1 and 8.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn sums_of<const P: usize>(
@@ -328,8 +286,6 @@ fn sums_of<const P: usize>(
     })
 }
 
-/// `pshufb` patterns of 4-column rows: pair `p` of output `j` reads words
-/// `j + 2p` and `j + 2p + 1` of its lane.
 const WORD_PAIRS: [[u8; 32]; 2] = {
     let mut out = [[0; 32]; 2];
     let mut pair = 0;
@@ -346,8 +302,6 @@ const WORD_PAIRS: [[u8; 32]; 2] = {
     out
 };
 
-/// The horizontal sums of `P` tap pairs of four outputs of rows `a` (low
-/// lane) and `b` (high lane).
 #[inline]
 #[target_feature(enable = "avx2")]
 fn pair_sums<const P: usize>(
@@ -364,7 +318,6 @@ fn pair_sums<const P: usize>(
     Some(pairs_of::<P>(t, (low, high), weights))
 }
 
-/// [`pair_sums`] of the samples of both rows from columns 0 (`low`) and 4.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn pairs_of<const P: usize>(
@@ -378,14 +331,12 @@ fn pairs_of<const P: usize>(
     })
 }
 
-/// The eight samples of `row` in `i32` lanes.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn widen8(t: Avx2, row: &[u16]) -> Option<__m256i> {
     Some(_mm256_cvtepu16_epi32(load8(t, row, 0)?))
 }
 
-/// Four samples of rows `a` (low lane) and `b` (high lane) in `i32` lanes.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn widen4(t: Avx2, a: &[u16], b: &[u16]) -> Option<__m256i> {
@@ -393,16 +344,12 @@ fn widen4(t: Avx2, a: &[u16], b: &[u16]) -> Option<__m256i> {
     Some(_mm256_cvtepu16_epi32(rows))
 }
 
-/// Each `i32` lane of `previous` (an `i16` value) paired with the same lane
-/// of `next`, as the words of one `pmaddwd` tap pair.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn pair(previous: __m256i, next: __m256i) -> __m256i {
     _mm256_blend_epi16::<0b1010_1010>(previous, _mm256_slli_epi32::<16>(next))
 }
 
-/// The `line` of a vertical pass over 8-column strips: each row of `row`
-/// paired with the row before it, which `last` keeps.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn strip_line(last: &Cell<__m256i>, row: Option<__m256i>) -> Option<__m256i> {
@@ -412,9 +359,6 @@ fn strip_line(last: &Cell<__m256i>, row: Option<__m256i>) -> Option<__m256i> {
     Some(paired)
 }
 
-/// The `line` of a vertical pass over 4-column row pairs: rows `2m - 2`
-/// and `2m - 1` (kept in `last`) paired with the rows after them, the
-/// second with row `2m` of the new `rows`.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn pair_line(last: &Cell<__m256i>, rows: Option<__m256i>) -> Option<__m256i> {
@@ -427,8 +371,6 @@ fn pair_line(last: &Cell<__m256i>, rows: Option<__m256i>) -> Option<__m256i> {
     ))
 }
 
-/// Tap pair `p` of a strip's vertical pass of `V` pairs: window rows
-/// `2p` and `2p + 1` from the register `ring` at `phase` and the `next` row.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn ring_pair<const V: usize>(
@@ -444,37 +386,24 @@ fn ring_pair<const V: usize>(
     }
 }
 
-/// Tap pair `p` of a 4-column vertical pass of `V` pairs over the `ring` of
-/// paired row pairs and the `next` one.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn pairs_pair<const V: usize>(ring: &[__m256i; 4], next: __m256i, p: usize) -> __m256i {
     if p + 1 < V { ring[p + 1] } else { next }
 }
 
-/// A strip's outputs with even ones in the low lane and odd ones in the
-/// high lane, in output order.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn interleave(x: __m256i) -> __m256i {
     _mm256_permutevar8x32_epi32(x, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))
 }
 
-/// The eighths of the two taps of a BILINEAR pass, multiples of 8 that sum
-/// to 128, neither zero; `None` for another pass.
 fn eighths(taps: &Taps) -> Option<(i16, i16)> {
     let (first, second) = (taps.full[0] as i16, (taps.full[0] >> 16) as i16);
     let bilinear = taps.count == 1 && first > 0 && second > 0 && first + second == 128;
     (bilinear && first % 8 == 0 && second % 8 == 0).then_some((first / 8, second / 8))
 }
 
-/// The put of a BILINEAR `block` of at least 16 columns in 16-column strips
-/// of `u16` lanes, with a horizontal pass when `H` and a vertical pass of
-/// `V` tap pairs, whose tap eighths are `across` and `down`. Each pass sum over 8
-/// is exact in `u16` for 10-bit samples; the vertical pass of both is
-/// `c = x1 + Round2(v0 * (x0 - x1), 4)` by `pmulhrsw`, and the put
-/// `Round2(c - b, 4)` with `b` bit 3 of `v0 * (x0 - x1)`, which corrects
-/// the double rounding.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn bilinear<O: WordOut, const H: bool, const V: usize>(
@@ -530,8 +459,6 @@ fn bilinear<O: WordOut, const H: bool, const V: usize>(
     rows::strips::<u16, _, _, O, V>(block, out, (16, reach), zero, line, vertical, emit);
 }
 
-/// The full-sample `block` of a compound cell: the samples, by 16 for a
-/// compound predictor.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn copy<O: WordOut>(t: Avx2, block: &Block<'_, u16>, out: &mut O, max: u16) {
@@ -552,9 +479,6 @@ fn copy<O: WordOut>(t: Avx2, block: &Block<'_, u16>, out: &mut O, max: u16) {
     rows::strips::<u16, _, _, O, 0>(block, out, (8, 8), zero, line, |_, _, next| next, emit);
 }
 
-/// The horizontal pass of `block`, `P` tap pairs, in 8-column strips or
-/// 4-column row pairs: the compound predictor `Round2(sum, InterRound0)`,
-/// a put `Round2` of that by 4, as one `Round2(sum + 4, 7)`.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn horizontal<const W: usize, const P: usize, O: WordOut>(
@@ -585,9 +509,6 @@ fn horizontal<const W: usize, const P: usize, O: WordOut>(
     rows::strips::<u16, _, _, O, 0>(block, out, (8, reach), zero, line, |_, _, next| next, emit);
 }
 
-/// The vertical pass of `block`, `P` tap pairs, in 8-column strips or
-/// 4-column row pairs, the paired window rows in a register ring: the
-/// compound predictor `Round2(sum, 3)`, a put `Round2(sum, 7)`.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn vertical<const W: usize, const P: usize, O: WordOut>(
@@ -620,10 +541,6 @@ fn vertical<const W: usize, const P: usize, O: WordOut>(
     rows::strips::<u16, _, _, O, P>(block, out, (8, 8), zero, line, vertical, emit);
 }
 
-/// Both passes of `block`, `H` and `V` tap pairs, in 8-column strips or
-/// 4-column row pairs: the `Round2(sum, InterRound0)` horizontal rows,
-/// paired, in a register ring, the vertical sum `Round2`d by 7 for a
-/// compound predictor and by 11 for a put.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn two_pass<const W: usize, const H: usize, const V: usize, O: WordOut>(

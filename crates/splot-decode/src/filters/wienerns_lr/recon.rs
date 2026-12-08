@@ -157,59 +157,28 @@ pub(crate) enum StripeLifecycle {
 pub(crate) fn intra_edge_filter_strength(w: u32, h: u32, filter_type: u8, delta: i32) -> u8 {
     let d = delta.unsigned_abs();
     let blk_wh = w + h;
-    let mut strength = 0u8;
     if filter_type == 0 {
-        if blk_wh <= 8 {
-            if d >= 56 {
-                strength = 1;
-            }
-        } else if blk_wh <= 16 {
-            if d >= 40 {
-                strength = 1;
-            }
-        } else if blk_wh <= 24 {
-            if d >= 8 {
-                strength = 1;
-            }
-            if d >= 16 {
-                strength = 2;
-            }
-            if d >= 32 {
-                strength = 3;
-            }
-        } else if blk_wh <= 32 {
-            strength = 1;
-            if d >= 4 {
-                strength = 2;
-            }
-            if d >= 32 {
-                strength = 3;
-            }
-        } else {
-            strength = 3;
-        }
-    } else if blk_wh <= 8 {
-        if d >= 40 {
-            strength = 1;
-        }
-        if d >= 64 {
-            strength = 2;
-        }
-    } else if blk_wh <= 16 {
-        if d >= 20 {
-            strength = 1;
-        }
-        if d >= 48 {
-            strength = 2;
-        }
-    } else if blk_wh <= 24 {
-        if d >= 4 {
-            strength = 3;
+        match blk_wh {
+            ..=8 => u8::from(d >= 56),
+            9..=16 => u8::from(d >= 40),
+            17..=24 => u8::from(d >= 8) + u8::from(d >= 16) + u8::from(d >= 32),
+            25..=32 => 1 + u8::from(d >= 4) + u8::from(d >= 32),
+            _ => 3,
         }
     } else {
-        strength = 3;
+        match blk_wh {
+            ..=8 => u8::from(d >= 40) + u8::from(d >= 64),
+            9..=16 => u8::from(d >= 20) + u8::from(d >= 48),
+            17..=24 => {
+                if d >= 4 {
+                    3
+                } else {
+                    0
+                }
+            }
+            _ => 3,
+        }
     }
-    strength
 }
 
 /// The three plane storage sizes a filter setup needs from a workspace.
@@ -275,49 +244,37 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
     pub(crate) fn set_filter_records(&mut self, records: super::FrameFilterRecords) {
         self.filter_records = records;
     }
-
     pub(crate) fn take_workspace(&mut self) -> Option<CurrentFrameWorkspace<T>> {
         self.workspace.take()
     }
-
-    /// Returns the geometry the frozen frame will report: the filter chain
-    /// publishes into a workspace built from this one's metadata, so the
-    /// decoded-frame info is known before the samples are filtered.
     pub(crate) const fn frame_info(&self) -> splot_recon::DecodedFrameInfo {
         self.info
     }
-
     #[cfg(feature = "block-evidence")]
     pub(crate) fn set_stage_capture(&mut self, capture: Option<Arc<BlockEvidenceState>>) {
         self.stage_capture = capture;
     }
-
     pub(crate) fn set_cdef_grid(&mut self, grid: Option<crate::filters::cdef::CdefUnitGrid>) {
         self.cdef_grid = grid;
     }
-
     pub(crate) fn set_ccso_grid(
         &mut self,
         grid: Option<std::sync::Arc<crate::filters::ccso::CcsoUnitGrid>>,
     ) {
         self.ccso_grid = grid;
     }
-
     pub(crate) fn set_gdf_grid(&mut self, grid: Option<crate::filters::gdf::GdfBlockGrid>) {
         self.gdf_grid = grid;
     }
-
     pub(crate) const fn set_cfl_ds_filter_index(&mut self, index: u8) {
         self.cfl_ds_filter_index = index;
     }
-
     pub(crate) const fn set_gdf_reference_context(
         &mut self,
         context: Option<crate::filters::gdf::GdfReferenceContext>,
     ) {
         self.gdf_reference = context;
     }
-
     pub(crate) fn set_lossless_grid(
         &mut self,
         grid: Option<crate::filters::lossless::LosslessBlockGrid>,
@@ -2022,17 +1979,24 @@ pub(crate) fn chroma_transform_deblock_block(
     y: usize,
     chroma_tx: usize,
     log2_dimensions: Option<(u32, u32)>,
-    chroma_subsampling: (u32, u32),
+    (sub_x, sub_y): (u32, u32),
     qindex: u16,
     lossless: bool,
 ) -> Option<crate::filters::deblock::DeblockBlock> {
-    let [r, c, n4w, n4h] =
-        chroma_transform_cells(x, y, chroma_tx, log2_dimensions, chroma_subsampling)?;
+    let (log2_w, log2_h) = log2_dimensions.or_else(|| {
+        Some((
+            *TX_WIDTH_LOG2.get(chroma_tx)? as u32,
+            *TX_HEIGHT_LOG2.get(chroma_tx)? as u32,
+        ))
+    })?;
+    let (scale_x, scale_y) = (1usize.checked_shl(sub_x)?, 1usize.checked_shl(sub_y)?);
+    let r = (y / MI_SIZE).saturating_mul(scale_y);
+    let c = (x / MI_SIZE).saturating_mul(scale_x);
     Some(crate::filters::deblock::DeblockBlock {
         r: r as u16,
         c: c as u16,
-        n4w: n4w as u8,
-        n4h: n4h as u8,
+        n4w: (1usize << log2_w >> 2).max(1).saturating_mul(scale_x) as u8,
+        n4h: (1usize << log2_h >> 2).max(1).saturating_mul(scale_y) as u8,
         tx: chroma_tx as u8,
         skip: false,
         lossless,
@@ -2040,41 +2004,6 @@ pub(crate) fn chroma_transform_deblock_block(
         prediction: crate::filters::deblock::DeblockPredictionUnit::new(r, c, chroma_tx),
         sub_pu_size: None,
     })
-}
-
-/// The luma mode-info row, column, width and height of the chroma transform
-/// block `chroma_tx` (of `log2_dimensions` when given) at plane sample
-/// (`x`, `y`), which its deblock record covers.
-fn chroma_transform_cells(
-    x: usize,
-    y: usize,
-    chroma_tx: usize,
-    log2_dimensions: Option<(u32, u32)>,
-    (sub_x, sub_y): (u32, u32),
-) -> Option<[usize; 4]> {
-    let (log2_width, log2_height) = log2_dimensions.or_else(|| tx_size_log2(chroma_tx))?;
-    let (mi_w, mi_h) = mi_extent(log2_width, log2_height);
-    let scale_x = 1usize.checked_shl(sub_x)?;
-    let scale_y = 1usize.checked_shl(sub_y)?;
-    Some([
-        (y / MI_SIZE).saturating_mul(scale_y),
-        (x / MI_SIZE).saturating_mul(scale_x),
-        mi_w.saturating_mul(scale_x),
-        mi_h.saturating_mul(scale_y),
-    ])
-}
-
-fn tx_size_log2(tx_size: usize) -> Option<(u32, u32)> {
-    Some((
-        *TX_WIDTH_LOG2.get(tx_size)? as u32,
-        *TX_HEIGHT_LOG2.get(tx_size)? as u32,
-    ))
-}
-
-fn mi_extent(log2_width: u32, log2_height: u32) -> (usize, usize) {
-    let mi_w = (1usize << log2_width >> 2).max(1);
-    let mi_h = (1usize << log2_height >> 2).max(1);
-    (mi_w, mi_h)
 }
 
 mod final_filters;

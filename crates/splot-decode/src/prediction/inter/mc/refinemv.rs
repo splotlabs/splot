@@ -10,8 +10,6 @@ const REFINEMV_UNIT_SIZE: usize = 16;
 pub(super) const TIP_PREDICTION_SIZE: usize = 16;
 pub(super) const TIP_PREDICTION_AREA: usize = TIP_PREDICTION_SIZE * TIP_PREDICTION_SIZE;
 
-/// The 16x16 TIP refine-MV search areas of both references, kept by the
-/// caller so that no unit zeroes them: each unit writes what it reads.
 #[derive(Debug)]
 pub(crate) struct TipSearchScratch {
     pub(super) predictions: SearchSamples,
@@ -37,7 +35,6 @@ pub(super) struct ReferenceAreaBounds {
     pub(super) last_y: i32,
 }
 
-/// The refine-MV reference area of a luma unit on a scaled reference.
 #[inline]
 pub(super) fn scaled_area_bounds(
     plane_x: i32,
@@ -60,10 +57,7 @@ pub(super) fn scaled_area_bounds(
     }
 }
 
-/// [`scaled_area_bounds`] of an unscaled reference, from the area's
-/// 1/16-sample origin: the unscaled start is `((pos << 4) + mv_offset) << 6
-/// | 32`, so its integer sample is the 1/16 position shifted down by four.
-#[expect(clippy::inline_always, reason = "called per unit and grid cell")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn unscaled_area_bounds(
     [x16, y16]: [i32; 2],
@@ -85,17 +79,9 @@ pub(super) fn unscaled_area_bounds(
     }
 }
 
-/// A refine-MV bilinear prediction that a one-pass kernel covers, written
-/// at stride `params.w`, or `false` without writing for any other block: a
-/// block of whole eight-column groups with no clamped tap (eight-bit, or
-/// 8x8), or the `N`x`N` § 7.13.3.6 search window
-/// (`N` 16 or 24) whose clip bounds are its inner `N - 1` samples on each
-/// axis, where the clamped outer column and row read their inner neighbour
-/// twice. Every source row is filtered horizontally once and serves two
-/// output rows.
 pub(super) fn bilinear_search_window<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
 ) -> bool {
@@ -109,13 +95,10 @@ pub(super) fn bilinear_search_window<T: ReconSample>(
         || (params.w == 8 && unclamped_8x8(backend, view, params, output))
 }
 
-/// An 8x8 bilinear block whose taps all lie inside its clip bounds and the
-/// published plane: one horizontal pass per source row, shared by two
-/// output rows.
 #[inline(never)]
 fn unclamped_8x8<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
 ) -> bool {
@@ -164,21 +147,18 @@ fn unclamped_8x8<T: ReconSample>(
     true
 }
 
-/// [`bilinear_search_window`] of an `N`-sample window: `G = N / 8` lane
-/// groups per row over the `M = N - 1` inner samples.
 #[inline(never)]
 fn search_window<T: ReconSample, const N: usize, const G: usize, const M: usize>(
     backend: splot_core::simd::SimdBackend,
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
 ) -> bool {
     let (x0, y0) = (params.start_x >> 10, params.start_y >> 10);
-    let last = M as i32;
     if params.interp != InterpolationFilter::Bilinear
         || (params.step_x, params.step_y, params.w, params.h) != (1 << 10, 1 << 10, N, N)
         || [params.first_x, params.last_x, params.first_y, params.last_y]
-            != [x0 + 1, x0 + last, y0 + 1, y0 + last]
+            != [x0 + 1, x0 + M as i32, y0 + 1, y0 + M as i32]
         || x0 + 1 < 0
         || y0 + 1 < 0
     {
@@ -199,59 +179,47 @@ fn search_window<T: ReconSample, const N: usize, const G: usize, const M: usize>
     let max_sample = params.bit_depth.max_sample();
     splot_core::with_simd!(backend, simd => {
         let horizontal = |span: &[T; M]| -> [u16x8<_>; G] {
-            let mut lanes = [u16x8::splat(simd, 0); G];
-            for (group, lanes) in lanes.iter_mut().enumerate() {
-                let (left, right) = if group == 0 {
-                    let samples = sample_lanes(simd, span, 0);
-                    (u16x8::splat(simd, samples[0]).slide::<7>(samples), samples)
-                } else if group == G - 1 {
-                    let samples = sample_lanes(simd, span, 8 * group - 1);
-                    (samples, samples.slide::<1>(u16x8::splat(simd, samples[7])))
+            core::array::from_fn(|g| {
+                let (left, right) = if g == 0 {
+                    let s = sample_lanes(simd, span, 0);
+                    (u16x8::splat(simd, s[0]).slide::<7>(s), s)
+                } else if g + 1 == G {
+                    let s = sample_lanes(simd, span, 8 * g - 1);
+                    (s, s.slide::<1>(u16x8::splat(simd, s[7])))
                 } else {
-                    (sample_lanes(simd, span, 8 * group - 1), sample_lanes(simd, span, 8 * group))
+                    (sample_lanes(simd, span, 8 * g - 1), sample_lanes(simd, span, 8 * g))
                 };
-                *lanes = left * (16 - h) + right * h;
-            }
-            lanes
-        };
-        let mut write = |row: usize, top: [u16x8<_>; G], bottom: [u16x8<_>; G]| {
-            for group in 0..G {
-                if let Some(slot) =
-                    output.get_mut(row * N + 8 * group..).and_then(<[u16]>::first_chunk_mut::<8>)
-                {
-                    vertical_blend::<_, T>(simd, top[group], bottom[group], v, max_sample).store_array(slot);
-                }
-            }
+                left * (16 - h) + right * h
+            })
         };
         let mut upper = None;
-        let mut ok = true;
         for row in 0..N {
-            let lower = match spans.get(row) {
-                Some(span) => {
-                    if let Some(span) = span.first_chunk::<M>() {
-                        horizontal(span)
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                None => {
-                    if let Some(upper) = upper {
-                        upper
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
+            let lower = if let Some(span) = spans.get(row) {
+                let Some(span) = span.first_chunk::<M>() else {
+                    return false;
+                };
+                horizontal(span)
+            } else {
+                let Some(upper) = upper else {
+                    return false;
+                };
+                upper
             };
-            write(row, upper.unwrap_or(lower), lower);
+            let top = upper.unwrap_or(lower);
+            for g in 0..G {
+                if let Some(slot) = output
+                    .get_mut(row * N + 8 * g..)
+                    .and_then(<[u16]>::first_chunk_mut::<8>)
+                {
+                    vertical_blend::<_, T>(simd, top[g], lower[g], v, max_sample).store_array(slot);
+                }
+            }
             upper = Some(lower);
         }
-        ok
+        true
     })
 }
 
-/// Eight samples from `at` widened to `u16`, zero past the span.
 #[inline]
 fn sample_lanes<S: Simd, T: ReconSample>(simd: S, span: &[T], at: usize) -> u16x8<S> {
     if let Some(samples) = T::u16_slice(span).and_then(|span| span.get(at..)?.first_chunk::<8>()) {
@@ -266,12 +234,7 @@ fn sample_lanes<S: Simd, T: ReconSample>(simd: S, span: &[T], at: usize) -> u16x
     })
 }
 
-/// `Min(Round2(top * (16 - v) + bottom * v, 8), max)` of two horizontal rows
-/// of `T` samples.
-#[expect(
-    clippy::inline_always,
-    reason = "a lane step of its caller's SIMD loop"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn vertical_blend<S: Simd, T: ReconSample>(
     simd: S,
@@ -283,16 +246,10 @@ fn vertical_blend<S: Simd, T: ReconSample>(
     splot_recon::bilinear_blend_rows::<S, T>(top, bottom, v).min(u16x8::splat(simd, max))
 }
 
-/// The bilinear `(w + 8) x (h + 8)` § 7.13.3.6 search areas of one refine-MV
-/// unit of at most 16x16, for both references, as bytes or as samples.
 pub(super) type SearchBytes = [[u8; SEARCH_AREA]; 2];
 pub(super) type SearchSamples = [[u16; SEARCH_AREA]; 2];
 pub(super) const SEARCH_AREA: usize = (REFINEMV_UNIT_SIZE + 8) * (REFINEMV_UNIT_SIZE + 8);
 
-/// The § 7.13.3.6 search of the refine-MV unit `rect` (at most 16x16) from
-/// `candidates`: the refined motion vectors and whether the matching search
-/// area (`bytes` for eight-bit, `samples` otherwise) holds the bilinear
-/// predictions they were chosen from.
 pub(super) fn search_unit<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     luma: &mut [super::optflow::LumaReference<'_, T>; 2],
@@ -323,7 +280,6 @@ pub(super) fn search_unit<T: ReconSample>(
     Ok((refined_mvs(candidates, dx, dy), true))
 }
 
-/// The `(w + 8) x (h + 8)` search area of the refine-MV unit `rect`.
 const fn search_rect(rect: McBlockRect) -> McBlockRect {
     let mut prediction_rect = rect;
     prediction_rect.luma_w = rect.luma_w + 8;
@@ -331,9 +287,6 @@ const fn search_rect(rect: McBlockRect) -> McBlockRect {
     prediction_rect
 }
 
-/// The eight-bit search: the candidates when both are full-pel and the
-/// centre SAD read from the references keeps them, else the search of the
-/// byte windows.
 fn search_bytes<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     luma: &mut [super::optflow::LumaReference<'_, T>; 2],
@@ -357,8 +310,6 @@ fn search_bytes<T: ReconSample>(
     Ok((refined_mvs(candidates, dx, dy), true))
 }
 
-/// The candidates moved by the full-sample search offset `(dx, dy)`, in
-/// opposite directions.
 fn refined_mvs(candidates: [MotionVector; 2], dx: i32, dy: i32) -> [MotionVector; 2] {
     [
         MotionVector {
@@ -372,13 +323,8 @@ fn refined_mvs(candidates: [MotionVector; 2], dx: i32, dy: i32) -> [MotionVector
     ]
 }
 
-/// Both luma reference views of one TIP batch, for units whose candidates
-/// are full-pel: their bilinear initial predictions are the clamped
-/// reference samples, so the § 7.13.3.6 and optical-flow SADs read the
-/// references in place.
 pub(super) struct TipFullpelViews<'a, T: ReconSample> {
-    views: [ReferencePlaneView<'a, T>; 2],
-    /// The last column and storage row each reference's bounds clamp to.
+    views: [PlaneSlice<'a, T>; 2],
     last: [(i32, i32); 2],
     shift: u32,
     max_sample: u16,
@@ -388,7 +334,6 @@ pub(super) fn fullpel_candidates(mvs: [MotionVector; 2]) -> bool {
     mvs.iter().all(|mv| (mv.row | mv.col).trailing_zeros() >= 3)
 }
 
-/// The reference sample each full-pel candidate moves `rect`'s origin to.
 fn origins(rect: McBlockRect, mvs: [MotionVector; 2]) -> [(i32, i32); 2] {
     mvs.map(|mv| {
         (
@@ -399,10 +344,6 @@ fn origins(rect: McBlockRect, mvs: [MotionVector; 2]) -> [(i32, i32); 2] {
 }
 
 impl<'a, T: ReconSample> TipFullpelViews<'a, T> {
-    /// The views of an optical-flow batch with unscaled references, built at
-    /// its first full-pel unit (`rect`, `mvs`), or `None`. Each view is
-    /// published down to the last row that unit's fast path reads; every
-    /// later read is bounded by the published rows.
     pub(super) fn new(
         sink: &CurrentFrameSurface<'_, '_, T>,
         batch: &CompoundMcBlock<'a, T>,
@@ -446,8 +387,6 @@ impl<'a, T: ReconSample> TipFullpelViews<'a, T> {
         })
     }
 
-    /// The motion cell of an 8x8 full-pel unit when the SADs on the
-    /// references decide it, or `None` to build the initial predictions.
     pub(super) fn motion_cell(
         &self,
         backend: splot_core::simd::SimdBackend,
@@ -461,81 +400,38 @@ impl<'a, T: ReconSample> TipFullpelViews<'a, T> {
         if (rect.luma_w, rect.luma_h) != (8, 8) || !fullpel_candidates(mvs) {
             return Ok(None);
         }
-        if batch.search_refinemv && search_range_allowed(mvs) {
-            return self.searched_cell(backend, sink, batch, rect, mvs, distances);
-        }
-        self.unsearched_cell(backend, sink, batch, rect, mvs, distances)
-    }
-
-    /// [`tip_refinemv_optflow_motion_cell`] when the centre SAD keeps the
-    /// candidates. Only units whose SAD columns no bound clamps take this
-    /// path. The SAD rows `Y - 2..=Y + 8` lie inside the refine window, so the
-    /// copy clamps them to the plane alone, as in [`Self::unsearched_cell`].
-    fn searched_cell(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        sink: &CurrentFrameSurface<'_, '_, T>,
-        batch: &CompoundMcBlock<'_, T>,
-        rect: McBlockRect,
-        mvs: [MotionVector; 2],
-        distances: [i32; 2],
-    ) -> Result<Option<MotionCell>> {
+        let searched = batch.search_refinemv && search_range_allowed(mvs);
+        let (min_x, max_pad) = if searched { (2, 9) } else { (0, 7) };
+        let orig = origins(rect, mvs);
         let mut xs = [0usize; 2];
-        let mut center_rows = [[0usize; 6]; 2];
         let mut rows = [[0usize; 8]; 2];
-        for (reference, (x, y)) in origins(rect, mvs).into_iter().enumerate() {
+        for (reference, (x, y)) in orig.into_iter().enumerate() {
             let (last_x, last_y) = self.last[reference];
-            if x < 2 || x + 9 > last_x {
+            if x < min_x || x + max_pad > last_x {
                 return Ok(None);
             }
             xs[reference] = x as usize;
-            let row = |offset: i32| (y + offset).clamp(0, last_y) as usize;
-            center_rows[reference] = core::array::from_fn(|k| row(2 * k as i32 - 2));
-            rows[reference] = core::array::from_fn(|k| row(k as i32));
+            rows[reference] = core::array::from_fn(|k| (y + k as i32).clamp(0, last_y) as usize);
         }
-        let Some(center) = self
-            .spans(xs.map(|x| x - 2), center_rows, 12)
-            .and_then(|spans| self.center_sad(backend, &spans))
-        else {
-            return Ok(None);
-        };
-        let center = center >> self.shift;
-        if center - (center >> 3) >= 12 * 12 * 2 {
-            return Ok(None);
+        if searched {
+            let center_rows = core::array::from_fn(|r| {
+                let (y, last_y) = (orig[r].1, self.last[r].1);
+                core::array::from_fn(|k| (y + 2 * k as i32 - 2).clamp(0, last_y) as usize)
+            });
+            let Some(center) = self
+                .spans(xs.map(|x| x - 2), center_rows, 12)
+                .and_then(|spans| self.center_sad(backend, &spans))
+            else {
+                return Ok(None);
+            };
+            let center = center >> self.shift;
+            if center - (center >> 3) >= 12 * 12 * 2 {
+                return Ok(None);
+            }
         }
         self.optflow_cell(backend, sink, batch, xs, rows, mvs, distances)
     }
 
-    /// [`super::optflow::tip_unit_motion_cell`] for an unsearched unit. Its
-    /// rows `Y..Y + 8` lie inside the refine window `Y - 3..=Y + 11`, so the
-    /// copy clamps them to the plane alone, with or without that window.
-    /// Units whose columns would clamp take the full path.
-    fn unsearched_cell(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        sink: &CurrentFrameSurface<'_, '_, T>,
-        batch: &CompoundMcBlock<'_, T>,
-        rect: McBlockRect,
-        mvs: [MotionVector; 2],
-        distances: [i32; 2],
-    ) -> Result<Option<MotionCell>> {
-        let mut xs = [0usize; 2];
-        let mut rows = [[0usize; 8]; 2];
-        for (reference, (x, y)) in origins(rect, mvs).into_iter().enumerate() {
-            let (last_x, last_y) = self.last[reference];
-            if x < 0 || x + 7 > last_x {
-                return Ok(None);
-            }
-            xs[reference] = x as usize;
-            rows[reference] =
-                core::array::from_fn(|row| (y + row as i32).clamp(0, last_y) as usize);
-        }
-        self.optflow_cell(backend, sink, batch, xs, rows, mvs, distances)
-    }
-
-    /// The cell of a unit whose 8x8 predictions are the reference rows `rows`
-    /// from columns `xs`: the candidates when the optical-flow SAD skips the
-    /// refinement, else the § 7.13.3.9 delta derived from the same samples.
     #[expect(clippy::too_many_arguments)]
     fn optflow_cell(
         &self,
@@ -586,8 +482,6 @@ impl<'a, T: ReconSample> TipFullpelViews<'a, T> {
         )))
     }
 
-    /// The `width`-sample spans from columns `xs` of each reference's `rows`,
-    /// or `None` when a row is not published.
     fn spans<const N: usize>(
         &self,
         xs: [usize; 2],
@@ -600,7 +494,6 @@ impl<'a, T: ReconSample> TipFullpelViews<'a, T> {
         Some([first?, second?])
     }
 
-    /// `Σ |ref0 - ref1|` over the six 12-sample centre SAD rows.
     fn center_sad(
         &self,
         backend: splot_core::simd::SimdBackend,
@@ -625,7 +518,7 @@ impl<'a, T: ReconSample> TipFullpelViews<'a, T> {
             left[i] = T::u16_slice(spans[0][i])?;
             right[i] = T::u16_slice(spans[1][i])?;
         }
-        Some(sad_rows::<12>(
+        Some(sad_rows_12(
             backend,
             left.into_iter().zip(right),
             self.max_sample,
@@ -633,7 +526,6 @@ impl<'a, T: ReconSample> TipFullpelViews<'a, T> {
     }
 }
 
-/// `Σ |left - right|` over six 12-byte rows packed into `[u64; 2]` pairs.
 #[inline]
 fn byte_sad_12x6<S: Simd>(simd: S, rows: &[([u64; 2], [u64; 2]); 6]) -> u32 {
     let zero_u8 = u8x16::splat(simd, 0);
@@ -650,9 +542,6 @@ fn byte_sad_12x6<S: Simd>(simd: S, rows: &[([u64; 2], [u64; 2]); 6]) -> u32 {
     (low + high).reduce_sum()
 }
 
-/// Refines one 8x8 TIP unit. The centre SAD and the centre optical flow read
-/// only the 12x12 centre of the 16x16 bilinear search area, so the centre is
-/// predicted first and the whole area only when the search goes on.
 pub(super) fn tip_refinemv_optflow_motion_cell<'a, T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     block: &CompoundMcBlock<'_, T>,
@@ -719,32 +608,36 @@ pub(super) fn tip_refinemv_optflow_motion_cell<'a, T: ReconSample>(
         predictions,
         carries,
     )?;
-    let [pred0, pred1] = predictions;
     let bit_depth = luma[0].bit_depth();
     let base_mvs = refined_mvs(candidates, dx, dy);
-    super::optflow::tip_optflow_motion_cell_strided(
+    let starts = [unit_start(dx, dy), unit_start(-dx, -dy)];
+    let rows = [0, 1].map(|reference| {
+        let unit = predictions[reference]
+            .get(starts[reference]..)
+            .and_then(<[u16]>::first_chunk::<{ 7 * PREDICTION_SIZE + 8 }>);
+        core::array::from_fn(|row| {
+            unit.and_then(|unit| unit.get(row * PREDICTION_SIZE..)?.first_chunk::<8>())
+                .copied()
+                .unwrap_or([0; 8])
+        })
+    });
+    let delta = splot_recon::optflow_unit_8x8_u16_with(
         backend,
-        &pred0[..TIP_PREDICTION_AREA],
-        unit_start(dx, dy),
-        &pred1[..TIP_PREDICTION_AREA],
-        unit_start(-dx, -dy),
-        PREDICTION_SIZE,
+        rows,
         bit_depth,
         distances,
         block.optflow_sad_threshold,
-        base_mvs,
-    )
-    .map(Some)
+    )?;
+    Ok(Some(delta.map_or_else(
+        || MotionCell::from_refinemv(base_mvs),
+        |delta| MotionCell::from_optflow(base_mvs, delta),
+    )))
 }
 
-/// The start of the 8x8 unit that the search offset `(dx, dy)`, each in
-/// `-2..=2`, moves to in a 16x16 TIP prediction.
 const fn unit_start(dx: i32, dy: i32) -> usize {
     ((4 + dy) * TIP_PREDICTION_SIZE as i32 + 4 + dx) as usize
 }
 
-/// The search offset of a TIP unit from u16 predictions: the 12x12 centre
-/// first, the whole 16x16 area only when the search goes on.
 fn tip_search<'a, T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     luma: &mut [super::optflow::LumaReference<'a, T>; 2],
@@ -806,8 +699,6 @@ fn tip_search<'a, T: ReconSample>(
     Ok((dx, dy))
 }
 
-/// The § 7.13.3.6 neighbour search of a unit whose biased centre SAD
-/// `best_sad` did not keep the centre.
 fn search_tip_refinemv_offset<S: Simd, const N: usize>(
     simd: S,
     pred0: &[u16; N],
@@ -827,9 +718,6 @@ fn search_tip_refinemv_offset<S: Simd, const N: usize>(
     best
 }
 
-/// The six sampled rows have twelve active columns. Load a vector at each
-/// fixed row offset. Six differences of ten-bit samples fit in a signed lane.
-/// The final dot product counts only the twelve active columns.
 #[inline]
 fn tip_refinemv_sad<S: Simd, const N: usize>(
     simd: S,
@@ -879,66 +767,39 @@ fn search_range_allowed(candidates: [MotionVector; 2]) -> bool {
     })
 }
 
-/// Lanes 4..8 of a `u16x8`: the last four of the final eight samples of a
-/// row, past the samples of the full vectors.
 const HIGH_HALF: [u16; 8] = [0, 0, 0, 0, u16::MAX, u16::MAX, u16::MAX, u16::MAX];
 
-/// `Σ |Min(left, max) - Min(right, max)|` over the first `W` samples, 8 or
-/// `W % 8 == 4`, of each row pair: each column's differences add up in `u16`
-/// lanes for up to 16 rows at a time, which 12-bit samples keep below `2^16`.
-pub(super) fn sad_rows<'a, const W: usize>(
+fn sad_rows_12<'a>(
     backend: splot_core::simd::SimdBackend,
     rows: impl Iterator<Item = (&'a [u16], &'a [u16])>,
     max: u16,
 ) -> u32 {
-    splot_core::with_simd!(backend, simd => sad_row_lanes::<_, W>(simd, rows, max))
-}
-
-#[inline]
-fn sad_row_lanes<'a, S: Simd, const W: usize>(
-    simd: S,
-    rows: impl Iterator<Item = (&'a [u16], &'a [u16])>,
-    max: u16,
-) -> u32 {
-    let (zero, max) = (u16x8::splat(simd, 0), u16x8::splat(simd, max));
-    let mut lanes = [zero; 3];
-    let mut sad = 0;
-    let flush = |lanes: &mut [u16x8<S>; 3]| -> u32 {
-        let total = lanes
+    splot_core::with_simd!(backend, simd => {
+        let (zero, max) = (u16x8::splat(simd, 0), u16x8::splat(simd, max));
+        let mask = u16x8::load_array_ref(simd, &HIGH_HALF);
+        let mut lanes = [zero; 2];
+        for (left, right) in rows {
+            let (Some(left), Some(right)) = (left.first_chunk::<12>(), right.first_chunk::<12>())
+            else {
+                return u32::MAX;
+            };
+            let lo_l = u16x8::load_array_ref(simd, left.first_chunk().unwrap_or(&[0; 8])).min(max);
+            let lo_r = u16x8::load_array_ref(simd, right.first_chunk().unwrap_or(&[0; 8])).min(max);
+            let hi_l =
+                (u16x8::load_array_ref(simd, left.last_chunk().unwrap_or(&[0; 8])) & mask).min(max);
+            let hi_r = (u16x8::load_array_ref(simd, right.last_chunk().unwrap_or(&[0; 8])) & mask)
+                .min(max);
+            lanes[0] += lo_l.max(lo_r) - lo_l.min(lo_r);
+            lanes[1] += hi_l.max(hi_r) - hi_l.min(hi_r);
+        }
+        lanes
             .iter()
-            .take(W.div_ceil(8))
-            .fold(u32x4::splat(simd, 0), |total, lanes| {
-                let (low, high) = lanes.widen();
+            .fold(u32x4::splat(simd, 0), |total, v| {
+                let (low, high) = v.widen();
                 total + low + high
-            });
-        *lanes = [zero; 3];
-        total.reduce_sum()
-    };
-    for (row, (left, right)) in rows.enumerate() {
-        let (Some(left), Some(right)) = (left.first_chunk::<W>(), right.first_chunk::<W>()) else {
-            return u32::MAX;
-        };
-        let load = |samples: &[u16; W], at: usize| match samples
-            .get(at..)
-            .and_then(<[u16]>::first_chunk::<8>)
-        {
-            Some(lanes) => u16x8::load_array_ref(simd, lanes),
-            None => samples.last_chunk::<8>().map_or(zero, |lanes| {
-                u16x8::load_array_ref(simd, lanes) & u16x8::load_array_ref(simd, &HIGH_HALF)
-            }),
-        };
-        for (vector, lanes) in lanes.iter_mut().enumerate().take(W.div_ceil(8)) {
-            let (left, right) = (
-                load(left, 8 * vector).min(max),
-                load(right, 8 * vector).min(max),
-            );
-            *lanes += left.max(right) - left.min(right);
-        }
-        if row % 16 == 15 {
-            sad += flush(&mut lanes);
-        }
-    }
-    sad + flush(&mut lanes)
+            })
+            .reduce_sum()
+    })
 }
 
 #[cfg(test)]

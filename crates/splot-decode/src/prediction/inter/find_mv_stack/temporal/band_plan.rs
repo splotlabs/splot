@@ -43,8 +43,6 @@ pub(super) struct TemporalBandResult {
 }
 
 pub struct TemporalBandPlan {
-    /// Bounded by the projection queue, so the list is inline; every entry is
-    /// `Some`, the `Option` only supplies the `Default` an inline list needs.
     pub(super) projections: splot_core::tile::InlineVec<
         Option<ScheduledTemporalProjection>,
         { selection::MFMV_STACK_SIZE },
@@ -63,8 +61,6 @@ pub(super) struct ScheduledTemporalProjection {
 }
 
 impl BandedTemporalContext {
-    /// The band of row `y8`; band heights are powers of two, so a shift
-    /// replaces the division on this per-block read.
     fn band_index(&self, y8: usize) -> usize {
         y8 >> self.layout.band_rows8().trailing_zeros()
     }
@@ -106,7 +102,6 @@ impl TemporalBandPlan {
         self.layout.rows8(index)
     }
 
-    /// Reference bands read by this projection, with duplicate slots removed.
     pub(crate) fn requirements(&self, index: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.projections
             .iter()
@@ -125,8 +120,6 @@ impl TemporalBandPlan {
             .map(move |(_, projection)| (projection.slot, index))
     }
 
-    /// Whether every reference band projection `index` reads is published
-    /// (or failed); a slot without a field reads nothing.
     pub(crate) fn sources_settled(
         &self,
         index: usize,
@@ -335,8 +328,7 @@ pub(super) enum TrajectoryView<'a> {
     Band(&'a OwnedTrajectoryFields),
 }
 
-/// Read-only resolve-pass view of a [`TemporalMvContext`] with the active
-/// band's trajectory grid borrowed directly off the slot.
+/// Read-only resolve-pass view of a `TemporalMvContext` with the active band's trajectory grid borrowed directly off the slot.
 #[derive(Clone, Copy)]
 pub struct TemporalMvView<'a> {
     pub(super) context: &'a TemporalMvContext,
@@ -449,8 +441,7 @@ impl TemporalMvView<'_> {
     }
 }
 
-/// Owns a band's trajectory grid while `resolve` runs, returning it to the
-/// context's shared pool once the band finishes (or retains it on retry).
+/// Owns a band's trajectory grid while `resolve` runs, returning it to the context's shared pool once the band finishes (or retains it on retry).
 pub struct BandTrajectoriesGuard<'a> {
     pub(super) context: &'a TemporalMvContext,
     pub(super) band: usize,

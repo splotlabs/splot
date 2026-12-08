@@ -163,7 +163,6 @@ impl RelativeProbe {
         }
     }
 
-    /// The grid row, column and column offset of a probe whose column is final.
     fn adjusted_target(self, block: &MvBlockContext) -> (i32, i32, i32) {
         (
             block.mi_row as i32 + self.delta_row,
@@ -173,8 +172,6 @@ impl RelativeProbe {
     }
 }
 
-/// The § 7.12.2.6 spatial probes with the superblock-border column adjustment
-/// applied, so [`RelativeProbe::adjusted_target`] reads them.
 fn mv_stack_spatial_probes(block: &MvBlockContext) -> [Option<RelativeProbe>; 7] {
     let bw4 = block.bw4 as i32;
     let bh4 = block.bh4 as i32;
@@ -287,8 +284,6 @@ pub fn find_mode_ctx_with_tip(
     mode_ctx_from_neighbours(grid, block, tip_ref_pair, &neighbours)
 }
 
-/// [`find_mode_ctx_with_tip`] reusing the immediate neighbours that
-/// [`block_neighbour_ctx`] read for the same block position.
 pub(crate) fn mode_ctx_from_neighbours(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
@@ -301,8 +296,7 @@ pub(crate) fn mode_ctx_from_neighbours(
     }
 }
 
-/// The § 7.11.2 `NewMvContext` of [`mode_ctx_from_neighbours`].
-#[expect(clippy::inline_always, reason = "measured: per-leaf mode context")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(crate) fn new_mv_ctx_from_neighbours(
     block: &MvBlockContext,
@@ -320,9 +314,7 @@ pub(crate) fn new_mv_ctx_from_neighbours(
     nearest_match + 2 * usize::from(newmv)
 }
 
-/// The § 7.11.2 warp outputs of [`mode_ctx_from_neighbours`]; its
-/// `new_mv_context` is left 0.
-#[expect(clippy::inline_always, reason = "measured: per-leaf mode context")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(crate) fn warp_ctx_from_neighbours(
     grid: &NeighbourMvGrid,
@@ -381,7 +373,6 @@ pub struct BlockNeighbourContext {
     cell_count: usize,
     npos_cells: [NeighbourFlags; 2],
     npos_count: usize,
-    /// Flags at the four [`NeighbourMvGrid::immediate_flags`] probes.
     immediate: [NeighbourFlags; 4],
 }
 
@@ -455,8 +446,7 @@ impl BlockNeighbourContext {
             .count()
     }
 
-    /// The § 8.3.2 comp-mode context; `backward[r]` says whether logical
-    /// reference `r` lies after the current frame.
+    /// The § 8.3.2 comp-mode context; `backward`r` says whether logical reference `r` lies after the current frame.
     #[inline]
     pub fn comp_mode_ctx(&self, backward: &[bool]) -> usize {
         let is_backward = |cell| is_backward_ref_frame(cell, backward);
@@ -588,8 +578,7 @@ impl BlockNeighbourContext {
     }
 }
 
-/// The § 8.3.2 `single_ref` / `comp_ref` context of `ref_idx` from the
-/// [`BlockNeighbourContext::ref_counts`] `counts`.
+/// The § 8.3.2 `single_ref` / `comp_ref` context of `ref_idx` from the `BlockNeighbourContext::ref_counts` `counts`.
 pub const fn ref_count_ctx(counts: u32, num_total_refs: usize, ref_idx: usize) -> usize {
     let refs = if num_total_refs < 7 {
         num_total_refs
@@ -604,10 +593,7 @@ pub const fn ref_count_ctx(counts: u32, num_total_refs: usize, ref_idx: usize) -
     (this >= next) as usize + (this > next) as usize
 }
 
-#[expect(
-    clippy::inline_always,
-    reason = "measured: per-leaf neighbour contexts"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub fn block_neighbour_ctx(
     grid: &NeighbourMvGrid,
@@ -662,8 +648,6 @@ pub struct MvStack {
 }
 
 impl MvStack {
-    /// § 7.12.2 zero-initializes `RefStackMv`, so an index at or past
-    /// `NumMvFound` reads the zero entry.
     fn entry(&self, idx: usize) -> Option<&(MotionVector, (i32, i32))> {
         self.stack.get(idx)
     }
@@ -690,8 +674,7 @@ impl MvStack {
     }
 }
 
-/// AV2 § 7.12.2.2 `get_warp_motion_vector()` for a block center. The identity
-/// model moves no sample, and the precision and border clamps keep zero.
+/// AV2 § 7.12.2.2 `get_warp_motion_vector()` for a block center.
 pub fn warp_predicted_mv(params: [i32; 6], block: &MvBlockContext, precision: u8) -> MotionVector {
     if params
         .iter()
@@ -946,7 +929,6 @@ impl RefMvBank {
         }
     }
 
-    /// Clears the active ring metadata for another tile while keeping the backing array.
     pub(crate) fn reset(&mut self) {
         self.sizes.fill(0);
         self.starts.fill(0);
@@ -1378,9 +1360,6 @@ pub(crate) fn find_mv_stack_with_temporal(
     )
 }
 
-/// The § 7.12.2 stack up to index `need`, which is all a caller may read: the
-/// bank, derived and extra candidates only append after the sort, so they are
-/// skipped once the spatial and temporal scans alone reach `need`.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn find_mv_stack_upto(
     grid: &NeighbourMvGrid,
@@ -1525,7 +1504,6 @@ pub(crate) fn find_compound_mv_stack_with_temporal(
     )
 }
 
-/// [`find_mv_stack_upto`] for a compound reference pair.
 pub(crate) fn find_compound_mv_stack_upto(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
@@ -1847,11 +1825,7 @@ fn visit_mv_stack_column<'g>(
     }
 }
 
-#[expect(
-    clippy::inline_always,
-    clippy::too_many_arguments,
-    reason = "measured: keeps the stack state in registers across probes"
-)]
+#[expect(clippy::inline_always, clippy::too_many_arguments)]
 #[inline(always)]
 fn scan_mv_stack_probe(
     grid: &NeighbourMvGrid,
@@ -1901,7 +1875,6 @@ fn scan_mv_stack_probe(
     }
 }
 
-/// The § 7.12.2.15 candidates of a TIP neighbour of a non-TIP block.
 #[inline(never)]
 fn scan_tip_spatial_probe(
     grid: &NeighbourMvGrid,
@@ -2160,7 +2133,6 @@ pub(crate) fn warp_sub_mv_at(
     rounded_warp_sub_mv(row, col)
 }
 
-/// [`warp_sub_mv_at`] along one row of 8x8 cells, stepping the projection.
 #[derive(Clone, Copy)]
 pub(super) struct WarpSubMvWalk {
     row: i64,
@@ -2170,7 +2142,6 @@ pub(super) struct WarpSubMvWalk {
 }
 
 impl WarpSubMvWalk {
-    /// The walk over cell row `i8` of a block at `(block_r, block_c)`.
     pub(super) fn new(params: [i32; 6], block_r: usize, block_c: usize, i8: usize) -> Self {
         let src_x = (block_c * 4 + 4) as i32;
         let src_y = (block_r * 4 + i8 * 8 + 4) as i32;
@@ -2183,7 +2154,6 @@ impl WarpSubMvWalk {
         }
     }
 
-    /// The sub-MV of the next cell.
     pub(super) fn next(&mut self) -> MotionVector {
         let mv = rounded_warp_sub_mv(self.row, self.col);
         self.row += self.step_row;
@@ -2192,14 +2162,12 @@ impl WarpSubMvWalk {
     }
 }
 
-/// `Round2Signed(value, WARPEDMODEL_PREC_BITS - 3)` of a projected position.
 const fn round_warp_projection(value: i64) -> i64 {
     const SHIFT: u32 = WARPEDMODEL_PREC_BITS - 3;
     let magnitude = ((value.unsigned_abs() + (1 << (SHIFT - 1))) >> SHIFT) as i64;
     if value < 0 { -magnitude } else { magnitude }
 }
 
-/// [`round_warp_projection`] of a projected sub-MV, clamped.
 fn rounded_warp_sub_mv(row: i64, col: i64) -> MotionVector {
     let bound = (1 << 16) - 1;
     MotionVector {
@@ -2263,8 +2231,6 @@ pub(crate) fn reduce_warp_model(params: &mut [i32; 6]) {
     }
 }
 
-/// Uses max then min, not `clamp`: `clamp` carries a min > max panic path
-/// that keeps this out of line, and these bounds are always ordered.
 fn clamp_mv(block: &MvBlockContext, mv: MotionVector) -> MotionVector {
     let bw4 = block.bw4 as i32;
     let bh4 = block.bh4 as i32;

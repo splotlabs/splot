@@ -217,42 +217,26 @@ fn pair_gather_matches_the_scalar_copy() {
 }
 
 #[test]
-fn tap_reach_covers_direction_table() {
+fn tap_reach_and_flat_frame_invariants() {
     let max_offset = CDEF_DIRECTIONS
         .iter()
         .flatten()
         .flatten()
-        .map(|&offset| offset.unsigned_abs() as usize)
+        .map(|&o| o.unsigned_abs() as usize)
         .max()
         .unwrap();
     assert_eq!(CDEF_TAP_REACH, max_offset);
-}
-
-#[test]
-fn flat_frame_is_unchanged() {
     let mut ws = workspace_8bit(64, 64, 100);
-    cdef_general_intra_frame(
-        &mut ws,
-        CdefFrameParams {
-            y_pri: 4,
-            y_sec: 4,
-            uv_pri: 0,
-            uv_sec: 0,
-            damping: 4,
-        },
-        16,
-        16,
-        BitDepth::Eight,
-    )
-    .unwrap();
-    assert!(
-        ws.samples(PlaneId::Y).unwrap().iter().all(|&s| s == 100),
-        "flat luma unchanged"
-    );
-    assert!(
-        ws.samples(PlaneId::U).unwrap().iter().all(|&s| s == 100),
-        "flat chroma unchanged"
-    );
+    let params = CdefFrameParams {
+        y_pri: 4,
+        y_sec: 4,
+        uv_pri: 0,
+        uv_sec: 0,
+        damping: 4,
+    };
+    cdef_general_intra_frame(&mut ws, params, 16, 16, BitDepth::Eight).unwrap();
+    assert!(ws.samples(PlaneId::Y).unwrap().iter().all(|&s| s == 100));
+    assert!(ws.samples(PlaneId::U).unwrap().iter().all(|&s| s == 100));
 }
 
 #[test]
@@ -673,9 +657,20 @@ fn stripe_frames_match_full_frame_across_restoration_boundaries() {
                 PlaneId::V => frame.filtered_v.as_ref(),
             }
             .unwrap();
-            actual.extend_from_slice(filtered.samples());
+            let w = filtered.width();
+            let s = filtered.stride();
+            for row in filtered.samples().chunks(s) {
+                actual.extend_from_slice(&row[..w]);
+            }
         }
-        assert_eq!(actual, full.samples(plane).unwrap(), "plane {plane:?}");
+        let full_plane = full.plane(plane).unwrap();
+        let expected: Vec<_> = full_plane
+            .as_plane_ref()
+            .unwrap()
+            .visible_rows()
+            .flat_map(|row| row.iter().copied())
+            .collect();
+        assert_eq!(actual, expected, "plane {plane:?}");
     }
 }
 

@@ -104,16 +104,11 @@ pub(crate) struct DecodeSession {
     pub(crate) block_evidence: Option<Arc<crate::block_evidence::BlockEvidenceState>>,
     pub(crate) external_atlases: crate::ExternalAtlases,
     frame_delay: NonZeroUsize,
-    /// Immutable concrete SIMD backend validated when the session opened.
     backend: splot_core::simd::ResolvedBackend,
-    /// The kernels that backend selected beyond its level.
     kernels: splot_recon::KernelSelection,
-    /// The row scheduler of a multi-threaded context, which the split inter frames run on.
     rows: Option<Arc<DecoderRowScheduler>>,
     retained: Mutex<Option<RetainedDecode>>,
-    /// Whether frames that an outside owner still holds leave the store.
     detach_held: bool,
-    /// The plane pool of the decode in progress, which held frames return to.
     planes: Mutex<Option<Arc<splot_recon::PlanePool>>>,
 }
 
@@ -214,7 +209,6 @@ impl DecodeSession {
     }
 }
 
-/// The storage one decode leaves for the next decode on its context.
 pub(super) struct RetainedDecode {
     width: usize,
     pub(super) ring: InflightRing,
@@ -235,7 +229,6 @@ impl RetainedDecode {
         }
     }
 
-    /// Opens the state for a new decode: the last decode's frames retire into their slots.
     pub(super) fn begin(&mut self) {
         for entry in &mut self.frames.entries {
             if let Some(frame) = entry.frame.take() {
@@ -331,7 +324,6 @@ impl FrameStore {
         Ok(motion.clone())
     }
 
-    /// Publishes an already derived field through this frame's reusable handle, so a fused walk builds no handle, band list or field cell.
     pub(super) fn settle_motion(
         &mut self,
         field: crate::prediction::inter::TemporalMotionField,
@@ -349,7 +341,6 @@ impl FrameStore {
             .ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
     }
 
-    /// Shares `core` through this frame's header cell, rewriting it in place once the previous frame's readers have dropped it.
     pub(super) fn share_core(&mut self, core: FrameHeaderCore) -> Result<Arc<FrameHeaderCore>> {
         let index = self.reserve()?;
         let cell = &mut self.entries[index].core;

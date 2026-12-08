@@ -1,64 +1,47 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! § 7.13.3.18 blocks as unclipped source windows, the sinks their final
-//! pass writes, and the dispatch to the vector kernels.
-//!
-//! An unscaled block reads one rectangular window of the reference. When
-//! every read of that window is inside the clip bounds and the storage, the
-//! kernels read the plane in place; otherwise the window is first copied
-//! with each coordinate clamped, which is the `Clip3` read of the spec, so
-//! one unclipped kernel serves every block, single-reference or compound,
-//! of either sample depth. Scaled blocks take the general per-sample
-//! convolution.
+//! § 7.13.3.18 unclipped source windows, sinks, and kernel dispatch.
 
 use super::{
     INTER_ROUND1_COMPOUND, INTER_ROUND1_NON_COMPOUND, InterpolationFilter, NUM_FILTER_TYPES,
-    NUM_PHASES, NUM_TAPS, ReferencePlaneView, SCALE_SUBPEL_BITS, SUBPEL_FILTERS, SUBPEL_MASK,
-    SubpelPredictParams, plane_bounded, with_compound_pred0, with_subpel_intermediate,
+    NUM_PHASES, NUM_TAPS, SCALE_SUBPEL_BITS, SUBPEL_FILTERS, SUBPEL_MASK, SubpelPredictParams,
+    plane_bounded, with_compound_pred0, with_compound_pred0_narrow, with_subpel_intermediate,
 };
+use crate::PlaneSlice;
 use crate::format::ReconSample;
 use fearless_simd::{Simd, SimdBase, i8x16, prelude::*, u8x16, u16x8};
 
-/// Where the final pass of a block lands. Every value it stores is the
-/// `Round2(.., InterRound1)` output of the convolution.
 pub(super) enum Sink<'a> {
-    /// `Clip1` of a single-reference prediction into `u8` storage.
-    Put { output: &'a mut [u8], stride: usize },
-    /// `Clip1` to `max` of a single-reference prediction into `u16` storage.
+    Put {
+        output: &'a mut [u8],
+        stride: usize,
+    },
     PutWide {
         output: &'a mut [u16],
         stride: usize,
         max: u16,
     },
-    /// The `InterRound1 == 7` compound predictor.
     Prep {
         output: &'a mut [i32],
         stride: usize,
     },
-    /// [`Self::Prep`] of an eight-bit block, whose compound predictors
-    /// fit `i16` (see [`super::eight_bit`]).
     PrepNarrow {
         output: &'a mut [i16],
         stride: usize,
     },
-    /// The § 7.13.3.15 COMPOUND_AVERAGE of the contiguous `w * h` first
-    /// predictor `pred0` and this block's compound predictor, into `u8`.
     Average {
         pred0: &'a [i32],
         forward: i32,
         output: &'a mut [u8],
         stride: usize,
     },
-    /// [`Self::Average`] of an eight-bit block and its `i16` first
-    /// predictor.
     AverageNarrow {
         pred0: &'a [i16],
         forward: i32,
         output: &'a mut [u8],
         stride: usize,
     },
-    /// [`Self::Average`] clipped to `max` into `u16` storage.
     AverageWide {
         pred0: &'a [i32],
         forward: i32,
@@ -68,20 +51,17 @@ pub(super) enum Sink<'a> {
     },
 }
 
-/// The COMPOUND_AVERAGE `Round2(f * p0 + (16 - f) * p1, 4 + InterPostRound)`.
 #[cfg(test)]
 pub(super) fn blend(pred0: i32, pred1: i32, forward: i32, max: i32) -> i32 {
-    let post_round = 2 * super::FILTER_BITS - (super::INTER_ROUND0 + INTER_ROUND1_COMPOUND);
+    let post_round = 14 - (super::INTER_ROUND0 + INTER_ROUND1_COMPOUND);
     crate::math::round2_i32(forward * pred0 + (16 - forward) * pred1, 4 + post_round).clamp(0, max)
 }
 
 impl Sink<'_> {
-    /// Whether the sink takes a single-reference prediction.
     pub(super) const fn is_put(&self) -> bool {
         matches!(self, Self::Put { .. } | Self::PutWide { .. })
     }
 
-    /// `InterRound1` of the values the sink takes.
     pub(super) const fn inter_round1(&self) -> u32 {
         if self.is_put() {
             INTER_ROUND1_NON_COMPOUND
@@ -90,38 +70,35 @@ impl Sink<'_> {
         }
     }
 
-    /// Whether a `w x h` block fits the sink's storage.
     fn fits(&self, w: usize, h: usize) -> bool {
-        let end = |stride: usize| (h - 1) * stride + w;
-        match self {
-            Self::Put { output, stride } => output.len() >= end(*stride),
-            Self::PutWide { output, stride, .. } => output.len() >= end(*stride),
-            Self::Prep { output, stride } => output.len() >= end(*stride),
-            Self::PrepNarrow { output, stride } => output.len() >= end(*stride),
+        let (out_len, stride, pred_ok) = match self {
+            Self::Put { output, stride } => (output.len(), *stride, true),
+            Self::PutWide { output, stride, .. } => (output.len(), *stride, true),
+            Self::Prep { output, stride } => (output.len(), *stride, true),
+            Self::PrepNarrow { output, stride } => (output.len(), *stride, true),
             Self::AverageNarrow {
                 pred0,
                 output,
                 stride,
                 ..
-            } => output.len() >= end(*stride) && pred0.len() >= w * h,
+            } => (output.len(), *stride, pred0.len() >= w * h),
             Self::Average {
                 pred0,
                 output,
                 stride,
                 ..
-            } => output.len() >= end(*stride) && pred0.len() >= w * h,
+            } => (output.len(), *stride, pred0.len() >= w * h),
             Self::AverageWide {
                 pred0,
                 output,
                 stride,
                 ..
-            } => output.len() >= end(*stride) && pred0.len() >= w * h,
-        }
+            } => (output.len(), *stride, pred0.len() >= w * h),
+        };
+        pred_ok && out_len >= (h - 1) * stride + w
     }
 }
 
-/// Active tap pairs from `start`, with halved byte weights and both
-/// halved and full word weights.
 #[derive(Clone, Copy)]
 pub(super) struct Taps {
     pub(super) start: usize,
@@ -139,8 +116,6 @@ pub(super) struct Taps {
     pub(super) full: [i32; NUM_TAPS / 2],
 }
 
-/// The first tap and the even tap count, 2, 4, 6 or 8, of a filter row's
-/// nonzero span, so a pass has a whole number of tap pairs.
 pub(super) const fn even_tap_span(row: &[i32; NUM_TAPS]) -> (usize, usize) {
     let mut start = 0;
     while start < NUM_TAPS && row[start] == 0 {
@@ -164,7 +139,6 @@ pub(super) const fn even_tap_span(row: &[i32; NUM_TAPS]) -> (usize, usize) {
     (start, count)
 }
 
-/// The [`Taps`] of every nonzero `Subpel_Filters` phase.
 pub(super) static TAPS: [[Option<Taps>; NUM_PHASES]; NUM_FILTER_TYPES] = {
     let mut table = [[None; NUM_PHASES]; NUM_FILTER_TYPES];
     let mut filter = 0;
@@ -203,8 +177,6 @@ impl Taps {
     }
 }
 
-/// Per filter type and phase, the [`TAPS`] of a pass with the offset of its
-/// first window column from the sample position and its extra columns.
 static PASSES: [[(Option<&Taps>, i32, u32); NUM_PHASES]; NUM_FILTER_TYPES] = {
     let mut table = [[(None, 0, 0); NUM_PHASES]; NUM_FILTER_TYPES];
     let mut filter = 0;
@@ -221,8 +193,6 @@ static PASSES: [[(Option<&Taps>, i32, u32); NUM_PHASES]; NUM_FILTER_TYPES] = {
     table
 };
 
-/// A block read in place: window row `r` starts at `source[origin + r *
-/// stride]` and has [`reach`] readable samples.
 pub(super) struct Block<'a, T> {
     pub(super) source: &'a [T],
     pub(super) stride: usize,
@@ -234,7 +204,6 @@ pub(super) struct Block<'a, T> {
 }
 
 impl<'a, T> Block<'a, T> {
-    /// This block read from `source`, the same storage as other samples.
     pub(super) fn with_source<U>(&self, source: &'a [U]) -> Block<'a, U> {
         Block {
             source,
@@ -247,21 +216,17 @@ impl<'a, T> Block<'a, T> {
         }
     }
 
-    /// The source index of column 0 of window row `row`.
-    #[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn start(&self, row: usize) -> usize {
         self.origin + row * self.stride
     }
 }
 
-/// Window columns every kernel may read past the window origin of a row.
 pub(super) const fn reach(w: usize) -> usize {
     w.next_multiple_of(16) + 16
 }
 
-/// The intermediate storage the portable kernels stage `rows` window rows
-/// of a `w`-wide block in, none without a vertical pass.
 pub(super) const fn stage_len(rows: usize, w: usize, vertical: Option<&Taps>) -> usize {
     match vertical {
         Some(_) if w <= 4 => rows.div_ceil(2) * 8,
@@ -270,22 +235,15 @@ pub(super) const fn stage_len(rows: usize, w: usize, vertical: Option<&Taps>) ->
     }
 }
 
-/// [`stage_len`] of the window rows of `block`.
 pub(super) fn stage_needed<T>(block: &Block<'_, T>) -> usize {
     let rows = block.h + block.vertical.map_or(0, |taps| taps.span() - 1);
     stage_len(rows, block.w, block.vertical)
 }
 
-/// The samples the vector kernels load: eight-bit and 16-bit storage.
 pub(super) trait Sample: super::portable::Lanes {
-    /// Runs `f` on retained storage `slot`, 0 or 1, of at least `len`
-    /// samples.
     fn with_storage<R>(slot: usize, len: usize, f: impl FnOnce(&mut [Self]) -> R) -> R;
-    /// The 16 bytes of the samples from `at`, `None` past them, or with
-    /// `PADDED` the samples left zero-padded.
     fn bytes<S: Simd, const PADDED: bool>(simd: S, samples: &[Self], at: usize)
     -> Option<u8x16<S>>;
-    /// Stores 16 bytes into the samples from `at`.
     fn put_bytes<S: Simd>(samples: &mut [Self], at: usize, bytes: u8x16<S>);
 }
 
@@ -334,34 +292,29 @@ macro_rules! retained {
 
 retained!(u8, WINDOW_U8, u8x16, 16);
 retained!(u16, WINDOW_U16, u16x8, 8);
-/// The window of an unscaled `w x h` block: the taps of each pass and the
-/// first source column and row it reads, with their counts.
 #[derive(Clone, Copy)]
 pub(super) struct Window {
     pub(super) horizontal: Option<&'static Taps>,
     pub(super) vertical: Option<&'static Taps>,
     pub(super) column: i32,
     pub(super) row: i32,
-    columns: u16,
-    rows: u16,
+    pub(super) columns: u16,
+    pub(super) rows: u16,
     pub(super) w: u16,
     pub(super) h: u16,
 }
 
-/// The `[stride, width, readable rows, storage length]` of a plane.
 pub(super) type Geometry = [usize; 4];
 
 impl Window {
-    /// The window of a block of `interp` from 1/1024-sample `[x, y]`.
-    #[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn new(interp: InterpolationFilter, w: usize, h: usize, [x, y]: [i32; 2]) -> Self {
         let filters = [interp.pass_index(w as u32), interp.pass_index(h as u32)];
         Self::of_filters(filters.map(usize::from), w, h, [x, y])
     }
 
-    /// [`Self::new`] of the `Subpel_Filters` rows of each pass.
-    #[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn of_filters(filters: [usize; 2], w: usize, h: usize, [x, y]: [i32; 2]) -> Self {
         let pass = |filter: usize, size: usize, start: i32| {
@@ -387,10 +340,7 @@ impl Window {
         }
     }
 
-    /// The source index of the window origin in a plane of `geometry` when
-    /// the window lies inside `[firstX, firstY, lastX, lastY]` clamped to the
-    /// plane and its last row has [`reach`] samples of storage.
-    #[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn origin(
         &self,
@@ -410,8 +360,24 @@ impl Window {
         (end <= len).then_some(origin)
     }
 
-    /// The block of this window read in place from `source`.
-    #[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+    #[inline]
+    pub(super) fn direct_padded_block<'a, T: ReconSample>(
+        &self,
+        view: &PlaneSlice<'a, T>,
+        bounds: [i32; 4],
+    ) -> Option<Block<'a, T>> {
+        let (source, stride, origin) = view.direct_padded_border_window(
+            self.column,
+            self.row,
+            usize::from(self.columns),
+            usize::from(self.rows),
+            reach(usize::from(self.w)),
+            bounds,
+        )?;
+        Some(self.block(source, stride, origin))
+    }
+
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn block<'a, T>(
         &self,
@@ -430,28 +396,28 @@ impl Window {
         }
     }
 
-    /// The block over a copy of the window in `storage`, each sample the
-    /// § 7.13.3.18 `Clip3` read of `view` within `bounds` clamped to the
-    /// plane, or `None` when that clip range is empty.
     fn emulate<'s, T: Sample>(
         &self,
         backend: splot_core::simd::SimdBackend,
-        view: &ReferencePlaneView<'_, T>,
+        view: &PlaneSlice<'_, T>,
         bounds: [i32; 4],
         storage: &'s mut [T],
     ) -> Option<Block<'s, T>> {
         let bound = |value: i32, size: usize| value.max(0).min(size as i32 - 1);
-        let (first_x, last_x) = (bound(bounds[0], view.width), bound(bounds[2], view.width));
+        let (first_x, last_x) = (
+            bound(bounds[0], view.width()),
+            bound(bounds[2], view.width()),
+        );
         let (first_y, last_y) = (
-            bound(bounds[1], view.readable_rows),
-            bound(bounds[3], view.readable_rows),
+            bound(bounds[1], view.readable_rows()),
+            bound(bounds[3], view.readable_rows()),
         );
         if first_x > last_x || first_y > last_y {
             return None;
         }
         let clip = [first_x, first_y, last_x, last_y];
         let stride = reach(usize::from(self.w));
-        if view.width * size_of::<T>() < 16 {
+        if view.width() * size_of::<T>() < 16 {
             splot_core::with_simd!(backend, simd => {
                 self.emulate_chunks::<_, T, true>(simd, view, clip, stride, storage)
             })?;
@@ -463,16 +429,12 @@ impl Window {
         Some(self.block(storage, stride, 0))
     }
 
-    /// The copy of [`Self::emulate`] in chunks of 16 bytes: each chunk of
-    /// window columns gathers every row's clipped samples from one load of
-    /// that row, zero-padded past a plane narrower than 16 bytes, through
-    /// one byte index vector.
-    #[expect(clippy::inline_always, reason = "border window copy")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn emulate_chunks<S: Simd, T: Sample, const PADDED: bool>(
         &self,
         simd: S,
-        view: &ReferencePlaneView<'_, T>,
+        view: &PlaneSlice<'_, T>,
         [first_x, first_y, last_x, last_y]: [i32; 4],
         stride: usize,
         storage: &mut [T],
@@ -482,7 +444,7 @@ impl Window {
         let lanes = u8x16::load_array(simd, core::array::from_fn(|lane| lane as u8));
         let within: i8x16<S> = (lanes >> (size as u32 - 1)).bitcast();
         let parity = lanes & u8x16::splat(simd, size as u8 - 1);
-        let last = (size * view.width).saturating_sub(16);
+        let last = (size * view.width()).saturating_sub(16);
         let plan = |chunk: usize| {
             let x = self.column + (chunk * per) as i32;
             let first = x.clamp(first_x, last_x);
@@ -511,25 +473,22 @@ impl Window {
         }
     }
 
-    /// The `C` chunks `(source column, window column, byte indices)` of
-    /// [`Self::emulate_chunks`] of every window row: the rows above
-    /// `first_y` and below `last_y` store the gather of that row.
-    #[expect(clippy::inline_always, reason = "border window copy")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn copy_rows<S: Simd, T: Sample, const C: usize, const PADDED: bool>(
         &self,
         simd: S,
-        view: &ReferencePlaneView<'_, T>,
+        view: &PlaneSlice<'_, T>,
         [first_y, last_y]: [i32; 2],
         stride: usize,
         storage: &mut [T],
         plans: [(usize, usize, u8x16<S>); C],
     ) -> Option<()> {
         let gather = |y: i32| -> Option<[u8x16<S>; C]> {
-            let row = y as usize * view.stride;
+            let row = y as usize * view.stride_samples();
             let mut values = [u8x16::splat(simd, 0); C];
             for (value, &(offset, _, indices)) in values.iter_mut().zip(&plans) {
-                let bytes = T::bytes::<S, PADDED>(simd, view.samples, row + offset)?;
+                let bytes = T::bytes::<S, PADDED>(simd, view.samples(), row + offset)?;
                 *value = simd.swizzle_dyn_u8x16(bytes, indices);
             }
             Some(values)
@@ -558,87 +517,109 @@ impl Window {
         Some(())
     }
 }
-/// Runs `f` on the block of `window` read in place from `view`, else on a
-/// copy in retained storage `slot`; `None` without running it when the clip
-/// range of `bounds` is empty.
-#[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn with_block<T: Sample, Res>(
     backend: splot_core::simd::SimdBackend,
     window: &Window,
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     bounds: [i32; 4],
     slot: usize,
     f: impl FnOnce(&Block<'_, T>) -> Res,
 ) -> Option<Res> {
     if let Some(origin) = window.origin(view.geometry(), bounds) {
-        return Some(f(&window.block(view.samples, view.stride, origin)));
+        return Some(f(&window.block(
+            view.samples(),
+            view.stride_samples(),
+            origin,
+        )));
     }
     emulated(backend, *window, view, bounds, slot, f)
 }
 
-/// [`with_block`] of a window that is not read in place.
 #[cold]
 #[inline(never)]
 fn emulated<T: Sample, Res>(
     backend: splot_core::simd::SimdBackend,
     window: Window,
-    view: &ReferencePlaneView<'_, T>,
+    view: &PlaneSlice<'_, T>,
     bounds: [i32; 4],
     slot: usize,
     f: impl FnOnce(&Block<'_, T>) -> Res,
 ) -> Option<Res> {
+    if let Some(block) = window.direct_padded_block(view, bounds) {
+        return Some(f(&block));
+    }
     let len = usize::from(window.rows) * reach(usize::from(window.w));
     T::with_storage(slot, len, |storage| {
         Some(f(&window.emulate(backend, view, bounds, storage)?))
     })
 }
 
-/// Predicts a validated block whose sink fits it.
 pub(super) fn predict<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    reference: &ReferencePlaneView<'_, T>,
+    reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     mut sink: Sink<'_>,
     scratch: Option<&mut [i16]>,
 ) {
+    #[expect(clippy::inline_always)]
+    #[inline(always)]
+    fn dispatch_depth<S: Sample>(
+        backend: splot_core::simd::SimdBackend,
+        view: &PlaneSlice<'_, S>,
+        params: &SubpelPredictParams,
+        sink: &mut Sink<'_>,
+        scratch: Option<&mut [i16]>,
+    ) {
+        if params.step_x == 1 << SCALE_SUBPEL_BITS && params.step_y == 1 << SCALE_SUBPEL_BITS {
+            let window = Window::new(
+                params.interp,
+                params.w,
+                params.h,
+                [params.start_x, params.start_y],
+            );
+            with_block(backend, &window, view, params.bounds(), 0, |block| {
+                kernels(backend, block, sink, scratch);
+            });
+            return;
+        }
+        let params = &plane_bounded(view, params);
+        let rows = super::validate_subpel_params(params).unwrap_or(0);
+        with_subpel_intermediate(super::portable::scaled_stage(rows, params.w), |stage| {
+            super::portable::scaled(backend, view, params, sink, (stage, rows));
+        });
+    }
     if !sink.fits(params.w, params.h) {
         return;
     }
-    let unscaled =
-        params.step_x == 1 << SCALE_SUBPEL_BITS && params.step_y == 1 << SCALE_SUBPEL_BITS;
-    let window = Window::new(
-        params.interp,
-        params.w,
-        params.h,
-        [params.start_x, params.start_y],
-    );
-    let bounds = params.bounds();
-    if unscaled && let Some(view) = reference.as_u8() {
-        with_block(backend, &window, &view, bounds, 0, |block| {
-            kernels(backend, block, &mut sink, scratch);
-        });
-        return;
-    }
-    if unscaled && let Some(view) = reference.as_u16() {
-        with_block(backend, &window, &view, bounds, 0, |block| {
-            kernels(backend, block, &mut sink, scratch);
-        });
-        return;
-    }
-    let params = &plane_bounded(reference, params);
-    let rows = super::validate_subpel_params(params).unwrap_or(0);
-    with_subpel_intermediate(super::portable::scaled_stage(rows, params.w), |stage| {
-        if let Some(view) = reference.as_u8() {
-            super::portable::scaled(backend, &view, params, &mut sink, (stage, rows));
-        } else if let Some(view) = reference.as_u16() {
-            super::portable::scaled(backend, &view, params, &mut sink, (stage, rows));
+    if params.step_x == 1 << SCALE_SUBPEL_BITS && params.step_y == 1 << SCALE_SUBPEL_BITS {
+        let window = Window::new(
+            params.interp,
+            params.w,
+            params.h,
+            [params.start_x, params.start_y],
+        );
+        if let Some(origin) = window.origin(reference.geometry(), params.bounds()) {
+            if let Some(src) = T::u8_slice(reference.samples()) {
+                let blk = window.block(src, reference.stride_samples(), origin);
+                kernels(backend, &blk, &mut sink, scratch);
+                return;
+            }
+            if let Some(src) = T::u16_slice(reference.samples()) {
+                let blk = window.block(src, reference.stride_samples(), origin);
+                kernels(backend, &blk, &mut sink, scratch);
+                return;
+            }
         }
-    });
+    }
+    if let Some(view) = reference.as_u8() {
+        dispatch_depth(backend, &view, params, &mut sink, scratch);
+    } else if let Some(view) = reference.as_u16() {
+        dispatch_depth(backend, &view, params, &mut sink, scratch);
+    }
 }
 
-/// Runs `f` on a stage of `len` values: `scratch` when it holds them, else
-/// the stack or retained storage.
 pub(super) fn with_stage<R>(
     len: usize,
     scratch: Option<&mut [i16]>,
@@ -652,11 +633,8 @@ pub(super) fn with_stage<R>(
     }
 }
 
-/// The stage of an eight-tap put of up to 16x16 samples.
 const PUT_STAGE: usize = 23 * 16 + 64;
 
-/// Runs the kernels of `block`: the eight-bit or 16-bit kernels of its
-/// shape and sink, else the portable kernels on a stage.
 pub(super) fn kernels<T: Sample>(
     backend: splot_core::simd::SimdBackend,
     block: &Block<'_, T>,
@@ -673,10 +651,7 @@ pub(super) fn kernels<T: Sample>(
     });
 }
 
-/// Whether a `w x h` block whose passes have `horizontal` and `vertical`
-/// taps is a register cell: 8x8, or 4x4 with at most two tap pairs in each
-/// pass.
-#[expect(clippy::inline_always, reason = "measured compound hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn is_cell(
     w: usize,
@@ -688,47 +663,56 @@ pub(super) fn is_cell(
     w == h && (w == 8 || (w == 4 && small(horizontal) && small(vertical)))
 }
 
-/// Stores the COMPOUND_AVERAGE, clipped to `clip.1`, of the blocks of
-/// `windows` read from `references` within their `bounds` into `output`;
-/// `false` without writing when a clip range is empty or the output samples
-/// are neither 8- nor 16-bit.
-#[expect(clippy::inline_always, reason = "measured compound hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn compound<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    references: [&ReferencePlaneView<'_, T>; 2],
+    references: [&PlaneSlice<'_, T>; 2],
     windows: [Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
     output: &mut [O],
     stride: usize,
 ) -> bool {
-    let place = |window: &Window, view: &ReferencePlaneView<'_, T>, bounds: [i32; 4]| {
+    let place = |window: &Window, view: &PlaneSlice<'_, T>, bounds: [i32; 4]| {
         window.origin(view.geometry(), bounds)
     };
     if let (Some(first), Some(second)) = (
         place(&windows[0], references[0], bounds[0]),
         place(&windows[1], references[1], bounds[1]),
     ) {
-        let first = windows[0].block(references[0].samples, references[0].stride, first);
-        let second = windows[1].block(references[1].samples, references[1].stride, second);
+        let first = windows[0].block(
+            references[0].samples(),
+            references[0].stride_samples(),
+            first,
+        );
+        let second = windows[1].block(
+            references[1].samples(),
+            references[1].stride_samples(),
+            second,
+        );
         return compound_blocks(backend, [&first, &second], clip, output, stride);
     }
     compound_emulated(backend, references, windows, bounds, clip, output, stride)
 }
 
-/// [`compound`] of a pair with a window that is not read in place.
 #[cold]
 #[inline(never)]
-fn compound_emulated<T: Sample, O: ReconSample>(
+pub(super) fn compound_emulated<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    references: [&ReferencePlaneView<'_, T>; 2],
+    references: [&PlaneSlice<'_, T>; 2],
     windows: [Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
     output: &mut [O],
     stride: usize,
 ) -> bool {
+    if let (Some(a), Some(b)) = (
+        windows[0].direct_padded_block(references[0], bounds[0]),
+        windows[1].direct_padded_block(references[1], bounds[1]),
+    ) {
+        return compound_blocks(backend, [&a, &b], clip, output, stride);
+    }
     let cell = windows.iter().all(|window| {
         window.w == windows[0].w
             && is_cell(
@@ -754,10 +738,9 @@ fn compound_emulated<T: Sample, O: ReconSample>(
     copied(backend, references, &windows, bounds, clip, output, stride)
 }
 
-/// [`compound_emulated`] of each window copied with its reads clamped.
 pub(super) fn copied<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    references: [&ReferencePlaneView<'_, T>; 2],
+    references: [&PlaneSlice<'_, T>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
@@ -778,12 +761,9 @@ pub(super) fn copied<T: Sample, O: ReconSample>(
     .unwrap_or(false)
 }
 
-/// The register-cell kernel of a 4x4 or 8x8 compound pair of [`is_cell`]
-/// windows read by clamped rows and columns, `false` without writing for a
-/// pair it does not cover.
 fn clamped_cell<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    references: [&ReferencePlaneView<'_, T>; 2],
+    references: [&PlaneSlice<'_, T>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
@@ -791,7 +771,7 @@ fn clamped_cell<T: Sample, O: ReconSample>(
     stride: usize,
 ) -> bool {
     if let ([Some(first), Some(second)], Some(output)) = (
-        references.map(ReferencePlaneView::as_u8),
+        references.map(PlaneSlice::as_u8),
         O::u8_slice_mut(&mut *output),
     ) {
         let views = [&first, &second];
@@ -800,7 +780,7 @@ fn clamped_cell<T: Sample, O: ReconSample>(
         );
     }
     if let ([Some(first), Some(second)], Some(output)) = (
-        references.map(ReferencePlaneView::as_u16),
+        references.map(PlaneSlice::as_u16),
         O::u16_slice_mut(&mut *output),
     ) {
         let views = [&first, &second];
@@ -811,10 +791,9 @@ fn clamped_cell<T: Sample, O: ReconSample>(
     false
 }
 
-/// [`compound`] of two blocks read in place.
-#[expect(clippy::inline_always, reason = "measured compound hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
-fn compound_blocks<T: Sample, O: ReconSample>(
+pub(super) fn compound_blocks<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     blocks: [&Block<'_, T>; 2],
     (forward, max): (i32, u16),
@@ -825,42 +804,26 @@ fn compound_blocks<T: Sample, O: ReconSample>(
     let still = blocks
         .iter()
         .all(|block| block.horizontal.is_none() && block.vertical.is_none());
-    if still && w == h && (w == 4 || w == 8) {
-        let origins = blocks.map(|block| block.origin);
-        if let (Some(first), Some(second), Some(output)) = (
-            T::u8_slice(blocks[0].source),
-            T::u8_slice(blocks[1].source),
-            O::u8_slice_mut(&mut *output),
-        ) {
-            let sources = [(first, blocks[0].stride), (second, blocks[1].stride)];
-            if super::cell::fullpel_u8(backend, sources, origins, w, forward, output, stride) {
-                return true;
-            }
-        }
-        if let (Some(first), Some(second), Some(output)) = (
-            T::u16_slice(blocks[0].source),
-            T::u16_slice(blocks[1].source),
-            O::u16_slice_mut(&mut *output),
-        ) {
-            let sources = [(first, blocks[0].stride), (second, blocks[1].stride)];
-            if super::cell::fullpel_u16(
-                backend,
-                sources,
-                origins,
-                w,
-                (forward, max),
-                output,
-                stride,
-            ) {
-                return true;
-            }
-        }
-    }
+    let is_small_still = still && w == h && (w == 4 || w == 8);
+    let origins = blocks.map(|b| b.origin);
     if let (Some(first), Some(second), Some(output)) = (
         T::u8_slice(blocks[0].source),
         T::u8_slice(blocks[1].source),
         O::u8_slice_mut(&mut *output),
     ) {
+        if is_small_still
+            && super::cell::fullpel_u8(
+                backend,
+                [(first, blocks[0].stride), (second, blocks[1].stride)],
+                origins,
+                w,
+                forward,
+                output,
+                stride,
+            )
+        {
+            return true;
+        }
         let blocks = [blocks[0].with_source(first), blocks[1].with_source(second)];
         super::eight_bit::compound(backend, [&blocks[0], &blocks[1]], forward, output, stride);
         return true;
@@ -869,23 +832,44 @@ fn compound_blocks<T: Sample, O: ReconSample>(
         T::u16_slice(blocks[0].source),
         T::u16_slice(blocks[1].source),
         O::u16_slice_mut(&mut *output),
-    ) && (still || w * h <= 64)
-    {
-        let blocks = [blocks[0].with_source(first), blocks[1].with_source(second)];
-        let blocks = [&blocks[0], &blocks[1]];
-        if still {
-            super::portable::compound_u16(backend, blocks, forward, max, &mut [], output, stride);
+    ) {
+        if is_small_still
+            && super::cell::fullpel_u16(
+                backend,
+                [(first, blocks[0].stride), (second, blocks[1].stride)],
+                origins,
+                w,
+                (forward, max),
+                output,
+                stride,
+            )
+        {
             return true;
         }
-        if super::sixteen_bit::compound(backend, blocks, (forward, max), output, stride) {
-            return true;
+        if still || w * h <= 64 {
+            let blocks = [blocks[0].with_source(first), blocks[1].with_source(second)];
+            let blocks = [&blocks[0], &blocks[1]];
+            if still {
+                super::portable::compound_u16(
+                    backend,
+                    blocks,
+                    forward,
+                    max,
+                    &mut [],
+                    output,
+                    stride,
+                );
+                return true;
+            }
+            if super::sixteen_bit::compound(backend, blocks, (forward, max), output, stride) {
+                return true;
+            }
         }
     }
     two_pass(backend, blocks, (forward, max), output, stride)
 }
 
-/// [`compound_blocks`] through the first predictor staged for the second:
-/// `false` without writing for output samples neither 8- nor 16-bit.
+#[inline(never)]
 pub(super) fn two_pass<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     blocks: [&Block<'_, T>; 2],
@@ -897,7 +881,7 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
     if T::u8_slice(blocks[0].source).is_some()
         && let Some(output) = O::u8_slice_mut(&mut *output)
     {
-        return with_subpel_intermediate(w * h, |pred0| {
+        return with_compound_pred0_narrow(w * h, |pred0| {
             kernels(
                 backend,
                 blocks[0],

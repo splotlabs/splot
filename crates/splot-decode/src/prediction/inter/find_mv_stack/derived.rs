@@ -34,15 +34,12 @@ struct SingleMvCandidate {
     mv: MotionVector,
 }
 
-/// One compound probe's other-reference candidates, kept until
-/// [`CompoundDerivedMvState::fill`] shows the stack still has room.
 #[derive(Clone, Copy, Default)]
 struct CompoundDerivedSource {
     candidates: [Option<(i8, MotionVector)>; 2],
     global_mv: [bool; 2],
 }
 
-/// Spatial probes of one compound stack: six, the last one, and two columns.
 const COMPOUND_PENDING_SOURCES: usize = 9;
 
 pub(super) struct CompoundDerivedMvState {
@@ -82,7 +79,6 @@ impl CompoundDerivedMvState {
         }
     }
 
-    /// Records a probe's candidates; [`Self::fill`] derives them in order.
     pub(super) fn add_spatial(
         &mut self,
         block: &MvBlockContext,
@@ -228,8 +224,6 @@ impl CompoundDerivedMvState {
     }
 }
 
-/// Inputs of one derived candidate, kept until [`DerivedMvState::fill`]
-/// shows that the stack still has room for it.
 #[derive(Clone, Copy)]
 struct DerivedSource {
     refs: [i8; 2],
@@ -268,9 +262,7 @@ impl<'a> DerivedMvState<'a> {
         }
     }
 
-    /// Records a candidate on another reference; [`Self::fill`] derives it
-    /// only when the stack still has room, which most blocks never reach.
-    #[expect(clippy::inline_always, reason = "measured: once per stack probe")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn add_spatial(
         &mut self,
@@ -307,8 +299,6 @@ impl<'a> DerivedMvState<'a> {
         self.pending_len += 1;
     }
 
-    /// Derives the recorded candidates in order, as an eager derivation
-    /// would have; a full derived stack ignores the rest.
     fn derive_pending(&mut self, block: &MvBlockContext) {
         let pending = core::mem::take(&mut self.pending_len).min(PENDING_SOURCES);
         for index in 0..pending {

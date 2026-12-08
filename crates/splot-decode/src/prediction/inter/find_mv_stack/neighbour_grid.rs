@@ -2,15 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Neighbour mode-info grid.
-//!
-//! The grid keeps one plane over a window of two superblock rows of one tile:
-//! every § 7.12 probe reads the current superblock row or the row above it,
-//! so a plane row is reused once its superblock row is two rows old. Each
-//! cell names the leaf that covers it; the leaf table holds the syntax facts
-//! that neighbour context derivation reads while symbols are decoded, and,
-//! once § 7.12 has resolved the leaf, the motion payload that the reference
-//! MV stack and the warp derivations read. A leaf's flags are visible as soon
-//! as they are published and its motion only once it is resolved.
 
 use core::num::NonZeroU32;
 use core::ops::Range;
@@ -25,10 +16,6 @@ use crate::filters::wienerns_lr::intrabc_ref_mv_stack::{
 use crate::prediction::{TileGridConstructionError, tile_grid_dimensions};
 use crate::tile::SbRowWindow;
 
-/// Syntax facts read by neighbour context derivation during symbol decode,
-/// one byte per field: the flag bits, `ref_frame0`, `ref_frame1`
-/// ([`Self::NO_REF`] when absent), `interp_filter`, `motion_mode`, the two
-/// halves of the [`BlockPrecisionRecord`], and whether a leaf was published.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct NeighbourFlags(u64);
 
@@ -150,7 +137,6 @@ impl NeighbourFlags {
     }
 }
 
-/// The flags of a position where no leaf is published: a non-inter leaf.
 pub(super) const ABSENT_NEIGHBOUR_FLAGS: NeighbourFlags = NeighbourFlags(u64::from_le_bytes([
     0,
     -1i8 as u8,
@@ -162,10 +148,6 @@ pub(super) const ABSENT_NEIGHBOUR_FLAGS: NeighbourFlags = NeighbourFlags(u64::fr
     0,
 ]));
 
-/// Motion payload read by AV2 § 7.12 stack, bank and warp-sample derivation.
-///
-/// This is the read-side value only: the grid stores it once per leaf, see
-/// [`LeafRecord`], and derives the per-cell sub-MVs when a cell is read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct NeighbourMotion {
     pub(super) mv: MotionVector,
@@ -201,10 +183,6 @@ enum NeighbourMotionModel {
 }
 
 /// One published leaf: its flags, and its motion once § 7.12 resolves it.
-///
-/// Publication writes one plane cell per mode-info position and reads perhaps
-/// ten positions per leaf, so everything constant over the leaf lives here and
-/// the plane cell is only the leaf's name.
 #[derive(Clone, Copy)]
 pub struct LeafRecord {
     pub(super) flags: NeighbourFlags,
@@ -228,7 +206,6 @@ impl LeafRecord {
     pub const SPLAT0: u8 = 1 << 0;
     /// List-1 § 7.12.2.2 sub-MV splat model.
     pub const SPLAT1: u8 = 1 << 1;
-    /// Neighbour-facing model, the same as the list-0 splat model.
     const STORED_IS_SPLAT0: u8 = 1 << 2;
     /// Neighbour-facing model held in its own table entry.
     pub const STORED_OWN: u8 = 1 << 3;
@@ -243,24 +220,18 @@ impl LeafRecord {
     }
 }
 
-/// Footprint guard: a plane cell is four bytes and a leaf record forty-eight.
 const _: () = {
     assert!(size_of::<Option<NonZeroU32>>() == 4);
     assert!(size_of::<LeafRecord>() == 48);
     assert!(size_of::<NeighbourMotion>() == 72);
 };
 
-/// Both halves of one occupied grid position.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct NeighbourCell {
     pub(super) flags: NeighbourFlags,
     pub(super) motion: NeighbourMotion,
 }
 
-/// A resolved leaf seen from one probed position, [`NeighbourMvGrid::probe`].
-///
-/// The warp-derived parts (sub-MVs of a splat model, the stored model) are
-/// only computed when a reader asks for them.
 #[derive(Clone, Copy)]
 pub(super) struct ProbedLeaf<'g> {
     leaf: &'g LeafRecord,
@@ -297,7 +268,6 @@ impl ProbedLeaf<'_> {
         }
     }
 
-    /// The neighbour-facing warp model, `NeighbourMotion::warp_params`.
     pub(super) fn stored_warp(&self) -> Option<[i32; 6]> {
         let bits = self.leaf.model_bits;
         if bits & LeafRecord::STORED_IS_SPLAT0 != 0 {
@@ -312,8 +282,7 @@ impl ProbedLeaf<'_> {
         }
     }
 
-    /// The list's § 7.12.2.2 sub-MV at the probed position.
-    #[expect(clippy::inline_always, reason = "measured: every stack probe")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn sub_mv(&self, list: usize) -> MotionVector {
         if self.leaf.model_bits & (LeafRecord::SPLAT0 << list) == 0 {
@@ -349,7 +318,6 @@ impl ProbedLeaf<'_> {
         [self.sub_mv(0), self.sub_mv(1)]
     }
 
-    /// Whether the list is a GLOBALMV list of a leaf without a stored model.
     #[inline]
     pub(super) fn is_global_mv(&self, list: usize) -> bool {
         self.leaf.global_mv_lists & (1 << list) != 0
@@ -412,9 +380,7 @@ pub const fn compound_motion_mode(local_warp: bool) -> MotionMode {
     }
 }
 
-/// § 5.20.7 flag record of a leaf that carries no motion of its own — intra
-/// and intra block copy. Call sites fill in `is_inter`, `skip`,
-/// `interp_filter` and `precision`; the rest of the record is fixed.
+/// § 5.20.7 flag record of a leaf that carries no motion of its own — intra and intra block copy.
 pub const NON_INTER_FLAG_SYNTAX: NeighbourFlagSyntax = NeighbourFlagSyntax {
     is_inter: false,
     ref_frame0: -1,
@@ -433,8 +399,6 @@ pub const NON_INTER_FLAG_SYNTAX: NeighbourFlagSyntax = NeighbourFlagSyntax {
     },
 };
 
-/// The [`NeighbourMvGrid::record_flags`] result of a leaf the grid keeps no
-/// record of.
 pub(crate) const NO_LEAF: u32 = u32::MAX;
 
 /// Motion-plane inputs for one leaf, all of them AV2 § 7.12 resolution output.
@@ -442,7 +406,7 @@ pub(crate) const NO_LEAF: u32 = u32::MAX;
 pub struct NeighbourMotionValues {
     pub mv: [MotionVector; 2],
     pub cwp_weight: i16,
-    /// Model the neighbour-facing derivations read (AVM `wm_params[0]`).
+    /// Model the neighbour-facing derivations read (AVM `wm_params`0`).
     pub stored_warp: Option<[i32; 6]>,
     /// Per-list GLOBALMV facts; the model is frame state, not leaf state.
     pub global_mv: [bool; 2],
@@ -450,8 +414,7 @@ pub struct NeighbourMotionValues {
     pub splat_warp: [Option<[i32; 6]>; 2],
 }
 
-/// § 7.12 motion record of a leaf that carries no motion of its own, which
-/// the resolve pass publishes in the leaf's turn.
+/// § 7.12 motion record of a leaf that carries no motion of its own, which the resolve pass publishes in the leaf's turn.
 pub const ZERO_NEIGHBOUR_MOTION_VALUES: NeighbourMotionValues = NeighbourMotionValues {
     mv: [MotionVector::ZERO; 2],
     cwp_weight: CWP_EQUAL,
@@ -470,7 +433,6 @@ pub struct GridPlanes {
     pub models: Vec<[i32; 6]>,
 }
 
-/// The flags at `at` of an edge line, absent unless `inside`.
 fn edge(line: &[NeighbourFlags], inside: bool, at: usize) -> NeighbourFlags {
     line.get(at)
         .copied()
@@ -478,7 +440,6 @@ fn edge(line: &[NeighbourFlags], inside: bool, at: usize) -> NeighbourFlags {
         .unwrap_or(ABSENT_NEIGHBOUR_FLAGS)
 }
 
-/// Sizes one tile's grid plane and empties its tables.
 fn reset_grid_planes(
     planes: &mut GridPlanes,
     cells: usize,
@@ -509,7 +470,6 @@ fn take_spare_plane<T: Send + 'static>(plane: &mut Vec<T>, cells: usize) {
     }
 }
 
-/// Returns a retired grid's plane and tables to the per-thread spare set.
 impl Drop for NeighbourMvGrid {
     fn drop(&mut self) {
         use crate::support::reusable_scratch::recycle_pooled_vec;
@@ -526,20 +486,12 @@ pub struct NeighbourMvGrid {
     pub(super) mi_rows: usize,
     pub(super) mi_cols: usize,
     window: SbRowWindow,
-    /// [`SbRowWindow::readable_rows`] of `window`, in tile rows.
     readable: (usize, usize, usize),
-    /// First grid row past the window's superblock row, zero before the first.
     sb_row_end: usize,
     pub(super) planes: GridPlanes,
-    /// Whether only the edge lines are kept: a resolve pass rebuilds the
-    /// plane on its own grid from the parsed leaves.
     edges_only: bool,
-    /// Start index in `planes.leaves` and `planes.models` of the current
-    /// superblock row, used to drop older rows once tables exceed the budget.
     sb_start_leaves: usize,
     sb_start_models: usize,
-    /// With edge tracking, the last leaf on each tile column and row
-    /// (see `TileMiSizeState`), and `above` as the superblock row began.
     above: Vec<NeighbourFlags>,
     sb_above: Vec<NeighbourFlags>,
     left: Vec<NeighbourFlags>,
@@ -569,9 +521,6 @@ impl NeighbourMvGrid {
     }
 
     /// Lays this grid out for another tile, keeping the plane storage.
-    ///
-    /// The decoder holds one grid for the whole stream, so a steady-state tile
-    /// reuses the planes the last one left instead of sizing new ones.
     pub fn reset_for_tile(
         &mut self,
         mi_rows: core::ops::Range<usize>,
@@ -619,12 +568,7 @@ impl NeighbourMvGrid {
         Ok(())
     }
 
-    /// The flags at the four § 7.12.2.6 immediate probes of a block: the
-    /// left-bottom, above-right, left-top and above-left.
-    #[expect(
-        clippy::inline_always,
-        reason = "measured: per-block neighbour contexts"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn immediate_flags(
         &self,
@@ -648,7 +592,6 @@ impl NeighbourMvGrid {
         ]
     }
 
-    /// [`Self::immediate_flags`] of a grid without edge lines (the encoder's).
     #[cold]
     #[inline(never)]
     fn immediate_plane_flags(
@@ -662,8 +605,6 @@ impl NeighbourMvGrid {
         self.flags_at_each([(r + bh4 - 1, left), (up, c + bw4 - 1), (r, left), (up, c)])
     }
 
-    /// The flags on row `up` above a block at column `c` on its superblock
-    /// row's top, at columns `cols`.
     pub(super) fn sb_border_flags(
         &self,
         c: usize,
@@ -680,10 +621,7 @@ impl NeighbourMvGrid {
         })
     }
 
-    /// Publishes the flag plane for one leaf. The entropy pass calls this as
-    /// soon as the leaf's syntax is parsed, before any § 7.12 resolution.
-    /// Returns the leaf's record index for [`Self::record_leaf_motion`], or
-    /// [`NO_LEAF`] when this grid keeps no record of it.
+    /// Publishes the flag plane for one leaf.
     #[inline]
     pub fn record_flags(
         &mut self,
@@ -773,12 +711,7 @@ impl NeighbourMvGrid {
         slot.get() - 1
     }
 
-    /// Resolves the motion of one leaf whose flags this grid already holds,
-    /// once § 7.12 resolution has produced its motion vectors and warp models.
-    ///
-    /// The leaf is found through its own first cell. A cell that names another
-    /// leaf is a publication-order defect, and the leaf then stays unresolved,
-    /// which every reader treats as unpublished.
+    /// Resolves the motion of one leaf whose flags this grid already holds, once § 7.12 resolution has produced its motion vectors and warp models.
     #[inline]
     pub fn record_motion(
         &mut self,
@@ -799,8 +732,6 @@ impl NeighbourMvGrid {
         }
     }
 
-    /// [`Self::record_motion`] of [`ZERO_NEIGHBOUR_MOTION_VALUES`], which a
-    /// leaf's record holds from its publication.
     #[inline]
     pub(crate) fn record_zero_motion(&mut self, r: usize, c: usize, n4w: usize, n4h: usize) {
         if let Some(slot) = self
@@ -814,8 +745,6 @@ impl NeighbourMvGrid {
         }
     }
 
-    /// [`Self::record_motion`] for the leaf whose [`Self::record_flags`]
-    /// returned `leaf`; a record that is not that leaf's stays unresolved.
     #[inline]
     pub(crate) fn record_leaf_motion(
         &mut self,
@@ -1223,18 +1152,14 @@ impl NeighbourMvGrid {
         }
     }
 
-    /// Plane row of tile row `row`, `None` outside the readable window.
     fn plane_row(&self, row: usize) -> Option<usize> {
         self.window.plane_row(row.checked_sub(self.origin_row)?)
     }
 
-    /// Whether an access touched a row the window had already reused.
     pub(crate) fn window_violated(&self) -> bool {
         self.window.violated()
     }
 
-    /// Plane row and column ranges covered by one leaf, `None` when the leaf
-    /// lies entirely outside this tile's grid.
     fn footprint(
         &self,
         r: usize,
@@ -1249,12 +1174,10 @@ impl NeighbourMvGrid {
         (!rows.is_empty() && !cols.is_empty()).then_some((rows, cols))
     }
 
-    /// Plane index range covering `cols` on grid row `rr`.
     fn row_span(&self, rr: usize, cols: &Range<usize>) -> Option<Range<usize>> {
         self.plane_span(self.plane_row(rr)?, cols)
     }
 
-    /// Plane index range covering `cols` on plane row `plane_row`.
     fn plane_span(&self, plane_row: usize, cols: &Range<usize>) -> Option<Range<usize>> {
         let row_base = plane_row.checked_mul(self.mi_cols)?;
         let start = row_base.checked_add(cols.start.checked_sub(self.origin_col)?)?;
@@ -1262,14 +1185,13 @@ impl NeighbourMvGrid {
         Some(start..end)
     }
 
-    #[expect(clippy::inline_always, reason = "measured: every neighbour probe")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn index(&self, r: i32, c: i32) -> Option<usize> {
         self.index_at(r as isize as usize, c as isize as usize)
     }
 
-    /// [`Self::index`] of a position whose negative coordinates wrapped.
-    #[expect(clippy::inline_always, reason = "measured: every neighbour probe")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn index_at(&self, r: usize, c: usize) -> Option<usize> {
         let (lo, hi, bias) = self.readable;
@@ -1284,8 +1206,6 @@ impl NeighbourMvGrid {
         Some(row.wrapping_add(bias).wrapping_mul(self.mi_cols) + col)
     }
 
-    /// [`Self::index`] of a row outside the readable rows, which reads as
-    /// unpublished and flags a row the window has reused.
     #[cold]
     #[inline(never)]
     fn index_outside_readable_rows(&self, r: usize, c: usize) -> Option<usize> {
@@ -1294,7 +1214,6 @@ impl NeighbourMvGrid {
         r.checked_mul(self.mi_cols)?.checked_add(c)
     }
 
-    /// § 5.20.9.1 is_inside: whether the mi position lies inside this tile.
     pub(super) fn is_inside(&self, r: usize, c: usize) -> bool {
         r >= self.origin_row
             && r < self.origin_row.saturating_add(self.mi_rows)
@@ -1307,12 +1226,7 @@ impl NeighbourMvGrid {
         self.planes.leaves.get(slot.get() as usize - 1)
     }
 
-    /// [`Self::flags_at`] of each position, negative coordinates wrapped, with
-    /// the grid layout read once for all of them.
-    #[expect(
-        clippy::inline_always,
-        reason = "measured: per-block neighbour contexts"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn flags_at_each<const N: usize>(
         &self,
@@ -1327,20 +1241,11 @@ impl NeighbourMvGrid {
         })
     }
 
-    /// Reads the flag half only, published or not resolved yet.
     pub(super) fn flags_at(&self, r: i32, c: i32) -> Option<NeighbourFlags> {
         self.leaf_at(r, c).map(|leaf| leaf.flags)
     }
 
-    /// Reads both halves, and only where the leaf has been resolved: a leaf
-    /// whose flags are already visible but whose § 7.12 resolution has not run
-    /// is not a candidate. That is what keeps the decode-order candidates (the
-    /// § 7.12 bottom-left probe above all) out of the stack once the flags run
-    /// ahead of resolution.
-    #[expect(
-        clippy::inline_always,
-        reason = "measured: probes read a few cell fields"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn get(&self, r: i32, c: i32) -> Option<NeighbourCell> {
         let leaf = self.leaf_at(r, c)?;
@@ -1374,8 +1279,7 @@ impl NeighbourMvGrid {
         })
     }
 
-    /// The resolved leaf covering `(r, c)`, `None` like [`Self::get`].
-    #[expect(clippy::inline_always, reason = "measured: every stack probe")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn probe(&self, r: i32, c: i32) -> Option<ProbedLeaf<'_>> {
         let leaf = self.leaf_at(r, c)?;
@@ -1387,8 +1291,6 @@ impl NeighbourMvGrid {
         })
     }
 
-    /// Warp-model half of [`Self::get`], out of line so the inlined
-    /// translation-only path stays small.
     #[inline(never)]
     fn warp_motion(
         &self,
@@ -1423,7 +1325,7 @@ impl NeighbourMvGrid {
         )
     }
 
-    /// `motion.base_c` of [`Self::get`]`(r, c)` without building the cell.
+    /// `motion.base_c` of `Self::get`(r, c)` without building the cell.
     #[inline]
     pub fn base_c_at(&self, r: i32, c: i32) -> Option<u32> {
         self.leaf_at(r, c)
@@ -1437,8 +1339,6 @@ impl NeighbourMvGrid {
             .then_some(cell.motion.mv)
     }
 
-    /// The § 7.12.2.6 spatial IntraBC probes of a block, over the leaves
-    /// resolved so far: those decoded before it.
     pub(crate) fn capture_spatial_intrabc_probes(
         &self,
         block: &super::MvBlockContext,

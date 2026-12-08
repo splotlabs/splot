@@ -11,8 +11,7 @@ use super::*;
 use crate::bitstream::tile_payload::ChromaRefGeometry;
 use crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord;
 
-/// One inter leaf's deblock and tx-skip geometry, which the parse queues and
-/// the in-order resolve expands, so the record building leaves the parse.
+/// One inter leaf's deblock and tx-skip geometry, which the parse queues and the in-order resolve expands, so the record building leaves the parse.
 pub struct InterDeblockLeaf {
     row: u16,
     col: u16,
@@ -56,7 +55,6 @@ impl TileFilterRecords {
         ]
     }
 
-    /// Queues an inter leaf's geometry for [`Self::publish_into`].
     pub(super) fn defer_inter_leaf(
         &mut self,
         frontier: &DecodeBlockFrontier,
@@ -83,9 +81,6 @@ impl TileFilterRecords {
         ));
     }
 
-    /// Moves the unit's records onto the end of `target`'s lists in leaf
-    /// order, expanding the queued inter leaves between the records the parse
-    /// built, and leaves these lists empty with their capacity.
     pub(super) fn publish_into(
         &mut self,
         deblock_blocks: &mut Vec<crate::filters::deblock::DeblockBlock>,

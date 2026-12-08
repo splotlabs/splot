@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Prediction and residual reconstruction handoffs for decoded frames.
-//!
-//! Feature tracking: `DECODE-GENERAL-INTRA-FRAME-FRONTIER`.
 
 mod first_block;
 mod ibp;

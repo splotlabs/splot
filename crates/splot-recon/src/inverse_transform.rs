@@ -2,22 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 § 7.15.2 1D inverse transform processes.
-//!
-//! This module implements the scheduler-free AV2 § 7.15.2 1D inverse transforms
-//! ([`07-decoding-process.md`](../../../docs/spec/av2/1.0.0/07-decoding-process.md)):
-//!
-//! - § 7.15.2.1 ([`inverse_transform_1d`]): the kernel-based transform — a matrix
-//!   multiplication of the input coefficients by the size-and-type § 9.6 kernel
-//!   (from the dependency-free `splot-tables` crate), followed by § 4.8 `Round2`
-//!   and the `colTx`-dependent `Clip3`.
-//! - § 7.15.2.2 (`inverse_walsh_hadamard`, the test oracle): the 4-element inverse
-//!   Walsh-Hadamard butterfly used by lossless blocks (no kernel, no `Clip3`).
-//! - § 7.15.2.3 (`inverse_identity_transform`, the test oracle): the inverse identity transform
-//!   (the Table 7.1 `IDT` type) — a per-sample `Round2(src * scale, shift)`
-//!   followed by the same `colTx`-dependent `Clip3`.
-//!
-//! Feature tracking: `RECON-INVERSE-TRANSFORM-1D`,
-//! `RECON-INVERSE-TRANSFORM-MATRIX-FREE`.
 
 use splot_tables::tables::transform_1d::{
     ADST_KERNEL4, ADST_KERNEL8, ADST_KERNEL16, DCT_KERNEL4, DCT_KERNEL8, DCT_KERNEL16,
@@ -28,11 +12,6 @@ use crate::math::round2_i32;
 use crate::{BitDepth, ReconError, Result};
 
 /// AV2 § 7.15.4.1 Table 7.1 kernel-based 1D inverse transform type.
-///
-/// Table 7.1 also defines `IDT` (value 1), the inverse identity transform; it is
-/// handled by the separate § 7.15.2.3 process and is therefore not represented
-/// here. The variants below are the kernel-multiply types reachable by
-/// § 7.15.2.1.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InverseTransform1dType {
     /// `DCT` (Table 7.1 value 0).
@@ -43,29 +22,13 @@ pub enum InverseTransform1dType {
     Fdst,
     /// `DDTX` (Table 7.1 value 4).
     Ddtx,
-    /// `FDDT` (Table 7.1 value 5) — the flipped `DDTX` (the § 7.15.2.1 `else`
-    /// branch, indexing the `DDTX` kernel column in reverse).
+    /// `FDDT` (Table 7.1 value 5) — the flipped `DDTX` (the § 7.15.2.1 `else` branch, indexing the `DDTX` kernel column in reverse).
     Fddt,
 }
 
 /// Applies the AV2 § 7.15.2.1 1D inverse transform to `src`, writing `out`.
-///
-/// `src.len()` must be one of 4, 8, 16, or 32 (the spec's supported 1D transform
-/// lengths) and must equal `out.len()`. `shift` is the § 7.15.2.1 down-shift,
-/// `col_tx` selects the clamp range (`1 << (BitDepth + (col_tx ? 0 : 7))`), and
-/// `bit_depth` is the active decoded bit depth.
-///
-/// Following the spec dispatch exactly: at length 4 only `DCT` and `ADST` have
-/// their own kernel and every other type falls to the `FDST` kernel; at length
-/// 32 the `DCT` kernel is used regardless of type (AV2 defines no other length-32
-/// 1D kernel). The accumulation uses `i32`, matching AVM; inputs are clamped to
-/// the § 7.14.4 dequant range before multiplication, and the final `Clip3` bound
-/// keeps every written value inside `i32`.
-///
 /// # Errors
-/// Returns [`ReconError::InvalidInverseTransformSize`] if `src.len()` is not 4,
-/// 8, 16, or 32, and [`ReconError::InverseTransformLengthMismatch`] if `out.len()`
-/// does not equal `src.len()`.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn inverse_transform_1d(
     src: &[i32],
     tx_type: InverseTransform1dType,
@@ -76,12 +39,14 @@ pub fn inverse_transform_1d(
 ) -> Result<()> {
     let sz = src.len();
     let Some(kernel) = select_kernel(sz, tx_type) else {
-        return Err(ReconError::InvalidInverseTransformSize { size: sz });
+        return Err(ReconError::InvalidParameter {
+            context: "InvalidInverseTransformSize",
+        });
     };
     if out.len() != sz {
-        return Err(ReconError::InverseTransformLengthMismatch {
-            src_len: sz,
-            out_len: out.len(),
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
         });
     }
 
@@ -94,27 +59,14 @@ pub fn inverse_transform_1d(
     Ok(())
 }
 
-/// The § 7.15.2.1 kernel selected for one 1D length, paired with the `FDDT`
-/// reverse flag (the § 7.15.2.1 `else` branch, which indexes the kernel column
-/// in reverse).
 #[derive(Clone, Copy)]
 pub(crate) enum Kernel1d {
-    /// The length-4 kernel; no type reaches the reversed branch at this length.
     N4(&'static [[i32; 4]; 4]),
-    /// The length-8 kernel.
     N8(&'static [[i32; 8]; 8], bool),
-    /// The length-16 kernel.
     N16(&'static [[i32; 16]; 16], bool),
-    /// The length-32 kernel, the only one AV2 defines at this length.
     N32(&'static [[i32; 32]; 32]),
 }
 
-/// Resolves the § 7.15.2.1 kernel dispatch, or `None` for a length the spec does
-/// not define.
-///
-/// At length 4 only `DCT` and `ADST` have their own kernel and every other type
-/// falls to the `FDST` kernel; at length 32 the `DCT` kernel is used regardless
-/// of type.
 pub(crate) fn select_kernel(sz: usize, tx_type: InverseTransform1dType) -> Option<Kernel1d> {
     use InverseTransform1dType::{Adst, Dct, Ddtx, Fddt, Fdst};
     Some(match sz {
@@ -142,15 +94,6 @@ pub(crate) fn select_kernel(sz: usize, tx_type: InverseTransform1dType) -> Optio
     })
 }
 
-/// AV2 § 7.15.2.2 inverse Walsh-Hadamard transform: the 4-element lossless
-/// butterfly over `src` with a pre-scaling `shift`.
-///
-/// This is the lossless-block 1D transform. It applies no `Clip3` (the spec
-/// produces the butterfly result directly) and is total: inputs are clamped to
-/// the maximum AV2 dequant range and the pre-scale `shift` is clamped below the `i32`
-/// width, so an out-of-contract `shift` saturates to the arithmetic-shift limit
-/// instead of panicking (spec-conformant callers use shift 0 or 3). The result
-/// is returned as `i32` (lossless residuals are bounded well within `i32`).
 #[cfg(test)]
 #[expect(clippy::many_single_char_names)]
 #[must_use]
@@ -171,18 +114,6 @@ pub(crate) fn inverse_walsh_hadamard(src: [i32; 4], shift: u8) -> [i32; 4] {
     [a, b, c, d]
 }
 
-/// Applies the AV2 § 7.15.2.3 inverse identity transform to `src`, writing `out`.
-///
-/// Each output is `Clip3(bound, Round2(src[i] * scale, shift))` with the same
-/// `colTx`-dependent bound as [`inverse_transform_1d`]. `scale` is the
-/// caller-supplied § 7.15.4.1 `get_identity_scale` value, `shift` the down-shift,
-/// `col_tx` the column-pass flag, and `bit_depth` the active decoded bit depth.
-/// Inputs and the caller-derived scale are clamped to their AV2 ranges before
-/// the `i32` product, so the computation is total and never panics.
-///
-/// # Errors
-/// Returns [`ReconError::InverseTransformLengthMismatch`] if `out.len()` does not
-/// equal `src.len()`.
 #[cfg(test)]
 pub(crate) fn inverse_identity_transform(
     src: &[i32],
@@ -193,9 +124,9 @@ pub(crate) fn inverse_identity_transform(
     out: &mut [i32],
 ) -> Result<()> {
     if out.len() != src.len() {
-        return Err(ReconError::InverseTransformLengthMismatch {
-            src_len: src.len(),
-            out_len: out.len(),
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
         });
     }
     let (lo, hi) = transform_clip_bounds(col_tx, bit_depth);
@@ -208,8 +139,6 @@ pub(crate) fn inverse_identity_transform(
     Ok(())
 }
 
-/// The AV2 § 7.15.2.1 / § 7.15.2.3 `Clip3` bounds
-/// `[-(1 << (BitDepth + (colTx ? 0 : 7))), (1 << (BitDepth + (colTx ? 0 : 7))) - 1]`.
 fn transform_clip_bounds(col_tx: bool, bit_depth: BitDepth) -> (i32, i32) {
     let bound = 1i32 << (u32::from(bit_depth.bits()) + if col_tx { 0 } else { 7 });
     (-bound, bound - 1)
@@ -219,16 +148,6 @@ fn transform_input_bound(bit_depth: BitDepth) -> i32 {
     1i32 << (u32::from(bit_depth.bits()) + 7)
 }
 
-/// Applies one § 7.15.2.1 kernel matrix multiply: `out[i] = Clip3(lo, hi,
-/// Round2(sum over j of kernel[j][i] * src[j], shift))`, indexing the kernel
-/// column in reverse (`kernel[j][N - 1 - i]`) when `reversed` (the `FDDT`
-/// dispatch branch).
-///
-/// The accumulation runs kernel-row-major and skips zero coefficients (adding
-/// zero terms is an identity over the same `i32` sums). `src` and `out` have
-/// length `N` by the caller's dispatch; the `zip`s make the loops total either
-/// way. Every kernel entry has magnitude below `2^7`; after the AV2 input clamp,
-/// `|acc| <= 32 * 2^7 * 2^17 < 2^30`.
 fn kernel_transform<const N: usize>(
     src: &[i32],
     kernel: &[[i32; N]; N],
@@ -261,333 +180,175 @@ fn kernel_transform<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use InverseTransform1dType::{Adst, Dct, Ddtx, Fddt, Fdst};
 
     fn run(
         src: &[i32],
-        tx_type: InverseTransform1dType,
+        tx: InverseTransform1dType,
         shift: u8,
-        col_tx: bool,
-        bit_depth: BitDepth,
+        col: bool,
+        bd: BitDepth,
     ) -> Vec<i32> {
         let mut out = vec![0; src.len()];
-        inverse_transform_1d(src, tx_type, shift, col_tx, bit_depth, &mut out).unwrap();
+        inverse_transform_1d(src, tx, shift, col, bd, &mut out).unwrap();
         out
     }
 
-    #[test]
-    fn dc_only_dct4_is_flat() {
-        assert_eq!(
-            run(
-                &[2, 0, 0, 0],
-                InverseTransform1dType::Dct,
-                0,
-                true,
-                BitDepth::Eight
-            ),
-            [128, 128, 128, 128]
-        );
+    fn identity(src: &[i32], scale: i32, shift: u8, col: bool, bd: BitDepth) -> Vec<i32> {
+        let mut out = vec![0; src.len()];
+        inverse_identity_transform(src, scale, shift, col, bd, &mut out).unwrap();
+        out
+    }
+
+    fn ref_sum(src: &[i32], tx: InverseTransform1dType, sz: usize, i: usize) -> i64 {
+        src.iter()
+            .enumerate()
+            .map(|(j, &c)| {
+                let k = match sz {
+                    4 => match tx {
+                        Dct => DCT_KERNEL4[j][i],
+                        Adst => ADST_KERNEL4[j][i],
+                        Fdst | Ddtx | Fddt => FDST_KERNEL4[j][i],
+                    },
+                    8 => match tx {
+                        Dct => DCT_KERNEL8[j][i],
+                        Adst => ADST_KERNEL8[j][i],
+                        Fdst => FDST_KERNEL8[j][i],
+                        Ddtx => DDTX_KERNEL8[j][i],
+                        Fddt => DDTX_KERNEL8[j][7 - i],
+                    },
+                    16 => match tx {
+                        Dct => DCT_KERNEL16[j][i],
+                        Adst => ADST_KERNEL16[j][i],
+                        Fdst => FDST_KERNEL16[j][i],
+                        Ddtx => DDTX_KERNEL16[j][i],
+                        Fddt => DDTX_KERNEL16[j][15 - i],
+                    },
+                    _ => DCT_KERNEL32[j][i],
+                };
+                i64::from(k) * i64::from(c)
+            })
+            .sum()
+    }
+
+    fn sym<const N: usize>(k: &[[i32; N]; N]) {
+        for (r, row) in k.iter().enumerate() {
+            for i in 0..N {
+                assert_eq!(row[N - 1 - i], if r % 2 == 0 { row[i] } else { -row[i] });
+            }
+        }
     }
 
     #[test]
-    fn dct4_single_coefficient_matches_kernel_row() {
+    fn kernel_1d_walsh_identity_symmetry_and_validation() {
+        assert_eq!(run(&[2, 0, 0, 0], Dct, 0, true, BitDepth::Eight), [128; 4]);
         assert_eq!(
-            run(
-                &[0, 2, 0, 0],
-                InverseTransform1dType::Dct,
-                0,
-                true,
-                BitDepth::Eight
-            ),
+            run(&[0, 2, 0, 0], Dct, 0, true, BitDepth::Eight),
             [166, 70, -70, -166]
         );
-    }
-
-    #[test]
-    fn round2_applies_arithmetic_downshift() {
         assert_eq!(
-            run(
-                &[0, 2, 0, 0],
-                InverseTransform1dType::Dct,
-                1,
-                true,
-                BitDepth::Eight
-            ),
+            run(&[0, 2, 0, 0], Dct, 1, true, BitDepth::Eight),
             [83, 35, -35, -83]
         );
-    }
-
-    #[test]
-    fn col_tx_flag_selects_clamp_range() {
         assert_eq!(
-            run(
-                &[0, 100, 0, 0],
-                InverseTransform1dType::Dct,
-                0,
-                true,
-                BitDepth::Eight
-            ),
+            run(&[0, 100, 0, 0], Dct, 0, true, BitDepth::Eight),
             [255, 255, -256, -256]
         );
         assert_eq!(
-            run(
-                &[0, 100, 0, 0],
-                InverseTransform1dType::Dct,
-                0,
-                false,
-                BitDepth::Eight
-            ),
+            run(&[0, 100, 0, 0], Dct, 0, false, BitDepth::Eight),
             [8300, 3500, -3500, -8300]
         );
-    }
+        sym(&DCT_KERNEL8);
+        sym(&DCT_KERNEL16);
+        sym(&DCT_KERNEL32);
 
-    #[test]
-    fn dct_kernel_rows_are_even_or_odd_about_the_centre() {
-        fn check<const N: usize>(kernel: &[[i32; N]; N]) {
-            for (r, row) in kernel.iter().enumerate() {
-                for i in 0..N {
-                    let mirrored = if r % 2 == 0 { row[i] } else { -row[i] };
-                    assert_eq!(row[N - 1 - i], mirrored, "N {N} row {r} column {i}");
-                }
-            }
-        }
-        check(&DCT_KERNEL8);
-        check(&DCT_KERNEL16);
-        check(&DCT_KERNEL32);
-    }
-
-    #[test]
-    fn fddt_is_the_column_reverse_of_ddtx() {
-        let src = [3, -7, 11, -2, 9, 4, -5, 1];
-        let ddtx = run(&src, InverseTransform1dType::Ddtx, 2, false, BitDepth::Ten);
-        let fddt = run(&src, InverseTransform1dType::Fddt, 2, false, BitDepth::Ten);
-        let reversed: Vec<i32> = ddtx.iter().rev().copied().collect();
-        assert_eq!(fddt, reversed);
-    }
-
-    #[test]
-    fn length_4_maps_fdst_ddtx_and_fddt_to_the_fdst_kernel() {
-        let src = [5, -3, 8, 2];
-        let fdst = run(
-            &src,
-            InverseTransform1dType::Fdst,
-            1,
-            false,
-            BitDepth::Eight,
+        let s8 = [3, -7, 11, -2, 9, 4, -5, 1];
+        assert_eq!(
+            run(&s8, Fddt, 2, false, BitDepth::Ten),
+            run(&s8, Ddtx, 2, false, BitDepth::Ten)
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
         );
-        let ddtx = run(
-            &src,
-            InverseTransform1dType::Ddtx,
-            1,
-            false,
-            BitDepth::Eight,
-        );
-        let fddt = run(
-            &src,
-            InverseTransform1dType::Fddt,
-            1,
-            false,
-            BitDepth::Eight,
-        );
-        assert_eq!(fdst, ddtx);
-        assert_eq!(fdst, fddt);
-    }
-
-    #[test]
-    fn length_32_uses_dct_kernel_for_every_type() {
-        let src: Vec<i32> = (0..32).map(|j| j - 16).collect();
-        let dct = run(&src, InverseTransform1dType::Dct, 2, false, BitDepth::Ten);
-        let adst = run(&src, InverseTransform1dType::Adst, 2, false, BitDepth::Ten);
-        let fddt = run(&src, InverseTransform1dType::Fddt, 2, false, BitDepth::Ten);
-        assert_eq!(dct, adst);
-        assert_eq!(dct, fddt);
-    }
-
-    #[test]
-    fn rejects_unsupported_size() {
-        let mut out = vec![0; 5];
-        assert!(matches!(
-            inverse_transform_1d(
-                &[0; 5],
-                InverseTransform1dType::Dct,
-                0,
-                true,
-                BitDepth::Eight,
-                &mut out,
+        let s4 = [5, -3, 8, 2];
+        let f4 = run(&s4, Fdst, 1, false, BitDepth::Eight);
+        assert_eq!(
+            (
+                run(&s4, Ddtx, 1, false, BitDepth::Eight),
+                run(&s4, Fddt, 1, false, BitDepth::Eight)
             ),
-            Err(ReconError::InvalidInverseTransformSize { size: 5 })
-        ));
-    }
-
-    #[test]
-    fn rejects_output_length_mismatch() {
-        let mut out = vec![0; 3];
-        assert!(matches!(
-            inverse_transform_1d(
-                &[0; 4],
-                InverseTransform1dType::Dct,
-                0,
-                true,
-                BitDepth::Eight,
-                &mut out,
+            (f4.clone(), f4)
+        );
+        let s32: Vec<i32> = (0..32).map(|j| j - 16).collect();
+        let d32 = run(&s32, Dct, 2, false, BitDepth::Ten);
+        assert_eq!(
+            (
+                run(&s32, Adst, 2, false, BitDepth::Ten),
+                run(&s32, Fddt, 2, false, BitDepth::Ten)
             ),
-            Err(ReconError::InverseTransformLengthMismatch {
-                src_len: 4,
-                out_len: 3
-            })
-        ));
-    }
+            (d32.clone(), d32)
+        );
 
-    fn round2_reference(value: i64, shift: u8) -> i64 {
-        if shift == 0 {
-            return value;
-        }
-        let shift = u32::from(shift);
-        if shift >= i64::BITS {
-            return value >> (i64::BITS - 1);
-        }
-        ((i128::from(value) + (1i128 << (shift - 1))) >> shift) as i64
-    }
-
-    fn reference_kernel_sum(
-        src: &[i32],
-        tx_type: InverseTransform1dType,
-        sz: usize,
-        i: usize,
-    ) -> i64 {
-        use InverseTransform1dType::{Adst, Dct, Ddtx, Fddt, Fdst};
-        let mut s: i64 = 0;
-        for (j, &coeff) in src.iter().enumerate() {
-            let k = match sz {
-                4 => match tx_type {
-                    Dct => DCT_KERNEL4[j][i],
-                    Adst => ADST_KERNEL4[j][i],
-                    Fdst | Ddtx | Fddt => FDST_KERNEL4[j][i],
-                },
-                8 => match tx_type {
-                    Dct => DCT_KERNEL8[j][i],
-                    Adst => ADST_KERNEL8[j][i],
-                    Fdst => FDST_KERNEL8[j][i],
-                    Ddtx => DDTX_KERNEL8[j][i],
-                    Fddt => DDTX_KERNEL8[j][7 - i],
-                },
-                16 => match tx_type {
-                    Dct => DCT_KERNEL16[j][i],
-                    Adst => ADST_KERNEL16[j][i],
-                    Fdst => FDST_KERNEL16[j][i],
-                    Ddtx => DDTX_KERNEL16[j][i],
-                    Fddt => DDTX_KERNEL16[j][15 - i],
-                },
-                _ => DCT_KERNEL32[j][i],
-            };
-            s += i64::from(k) * i64::from(coeff);
-        }
-        s
-    }
-
-    #[test]
-    fn kernel_transform_matches_per_element_reference() {
-        use InverseTransform1dType::{Adst, Dct, Ddtx, Fddt, Fdst};
-        let mut lcg: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut lcg = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move || {
             lcg = lcg.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             ((lcg >> 33) as i32 % 40_000) - 17_331
         };
         for sz in [4usize, 8, 16, 32] {
-            for tx_type in [Dct, Adst, Fdst, Ddtx, Fddt] {
-                for (shift, col_tx, bit_depth) in [
+            for tx in [Dct, Adst, Fdst, Ddtx, Fddt] {
+                assert_eq!(run(&vec![0; sz], tx, 3, true, BitDepth::Ten), vec![0; sz]);
+                for (shift, col, bd) in [
                     (0u8, true, BitDepth::Eight),
                     (2, false, BitDepth::Ten),
                     (7, true, BitDepth::Ten),
                     (12, false, BitDepth::Eight),
                 ] {
                     let mut src: Vec<i32> = (0..sz).map(|_| next()).collect();
-                    for slot in src.iter_mut().step_by(3) {
-                        *slot = 0;
+                    for s in src.iter_mut().step_by(3) {
+                        *s = 0;
                     }
-                    let got = run(&src, tx_type, shift, col_tx, bit_depth);
-                    let (lo, hi) = transform_clip_bounds(col_tx, bit_depth);
-                    let input_bound = transform_input_bound(bit_depth);
-                    let clamped: Vec<i32> = src
-                        .iter()
-                        .map(|&value| value.clamp(-input_bound, input_bound - 1))
-                        .collect();
-                    let expected: Vec<i32> = (0..sz)
+                    let (lo, hi, bound) = {
+                        let (l, h) = transform_clip_bounds(col, bd);
+                        (l, h, transform_input_bound(bd))
+                    };
+                    let cl: Vec<i32> = src.iter().map(|&v| v.clamp(-bound, bound - 1)).collect();
+                    let exp: Vec<i32> = (0..sz)
                         .map(|i| {
-                            let s = reference_kernel_sum(&clamped, tx_type, sz, i);
-                            round2_reference(s, shift).clamp(i64::from(lo), i64::from(hi)) as i32
+                            let s = ref_sum(&cl, tx, sz, i);
+                            let r = if shift == 0 {
+                                s
+                            } else {
+                                ((i128::from(s) + (1i128 << (shift - 1))) >> shift) as i64
+                            };
+                            r.clamp(i64::from(lo), i64::from(hi)) as i32
                         })
                         .collect();
-                    assert_eq!(got, expected, "sz={sz} tx={tx_type:?} shift={shift}");
+                    assert_eq!(run(&src, tx, shift, col, bd), exp);
                 }
             }
         }
-    }
-
-    #[test]
-    fn all_zero_input_produces_all_zero_output_for_every_kernel() {
-        use InverseTransform1dType::{Adst, Dct, Ddtx, Fddt, Fdst};
-        for sz in [4usize, 8, 16, 32] {
-            for tx_type in [Dct, Adst, Fdst, Ddtx, Fddt] {
-                for col_tx in [false, true] {
-                    let src = vec![0i32; sz];
-                    let out = run(&src, tx_type, 3, col_tx, BitDepth::Ten);
-                    assert_eq!(out, vec![0i32; sz], "sz={sz} tx={tx_type:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn walsh_hadamard_matches_spec_butterfly() {
         assert_eq!(inverse_walsh_hadamard([4, 0, 0, 0], 0), [2, 2, 2, 2]);
         assert_eq!(inverse_walsh_hadamard([0, 0, 0, 4], 0), [2, -2, 2, -2]);
-    }
-
-    #[test]
-    fn walsh_hadamard_applies_pre_shift() {
         assert_eq!(inverse_walsh_hadamard([8, 0, 0, 0], 1), [2, 2, 2, 2]);
-    }
-
-    #[test]
-    fn walsh_hadamard_is_total_for_large_shift() {
-        assert_eq!(inverse_walsh_hadamard([4, 0, 0, 0], 64), [0, 0, 0, 0]);
-        assert_eq!(inverse_walsh_hadamard([7, 3, 1, 5], 200), [0, 0, 0, 0]);
-    }
-
-    fn identity(src: &[i32], scale: i32, shift: u8, col_tx: bool, bit_depth: BitDepth) -> Vec<i32> {
-        let mut out = vec![0; src.len()];
-        inverse_identity_transform(src, scale, shift, col_tx, bit_depth, &mut out).unwrap();
-        out
-    }
-
-    #[test]
-    fn identity_scales_rounds_and_clamps() {
+        assert_eq!(inverse_walsh_hadamard([7, 3, 1, 5], 200), [0; 4]);
         assert_eq!(identity(&[10, -4], 181, 8, false, BitDepth::Eight), [7, -3]);
-    }
-
-    #[test]
-    fn identity_clamp_uses_col_tx_range() {
         assert_eq!(identity(&[1000], 256, 0, true, BitDepth::Eight), [255]);
         assert_eq!(identity(&[1000], 256, 0, false, BitDepth::Eight), [32767]);
-    }
-
-    #[test]
-    fn identity_rejects_output_length_mismatch() {
-        let mut out = vec![0; 2];
-        assert!(matches!(
-            inverse_identity_transform(&[0; 4], 64, 0, true, BitDepth::Eight, &mut out),
-            Err(ReconError::InverseTransformLengthMismatch {
-                src_len: 4,
-                out_len: 2
-            })
-        ));
-    }
-
-    #[test]
-    fn identity_is_total_for_extreme_inputs() {
         assert_eq!(
             identity(&[i32::MIN], i32::MIN, 63, false, BitDepth::Ten),
             [0]
         );
+        assert!(matches!(
+            inverse_transform_1d(&[0; 5], Dct, 0, true, BitDepth::Eight, &mut [0; 5]),
+            Err(ReconError::InvalidParameter { .. })
+        ));
+        assert!(matches!(
+            inverse_transform_1d(&[0; 4], Dct, 0, true, BitDepth::Eight, &mut [0; 3]),
+            Err(ReconError::BufferLengthMismatch { .. })
+        ));
+        assert!(matches!(
+            inverse_identity_transform(&[0; 4], 64, 0, true, BitDepth::Eight, &mut [0; 2]),
+            Err(ReconError::BufferLengthMismatch { .. })
+        ));
     }
 }

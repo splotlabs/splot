@@ -152,7 +152,6 @@ pub(super) struct GlobalHlsState {
     active_msdo: Option<ActiveMsdo>,
     cmvs_start_tu_index: Option<u64>,
     tu_saw_msdo: bool,
-    /// MultiStreamDecoderMode from the most recent RAP (§ 7.4.1).
     multistream_decoder_mode: bool,
     tu_saw_non_msdo_prefix: bool,
     last_celu_xlayer: Option<u8>,

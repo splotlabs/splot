@@ -107,33 +107,32 @@ pub use cdef_filter::{
     CDEF_DIRECTIONS, CDEF_PADDED_AREA, CDEF_PADDED_SIDE, CDEF_PAIR_OUTPUT,
     CDEF_PAIR_SEGMENT_STRIDE, CDEF_PAIR_STRIDE, CDEF_SEGMENT_BLOCKS, CDEF_SEGMENT_STRIDE,
     CDEF_UNAVAILABLE, CDEF_UV_DIR, CdefBlockFilter, CdefLumaSegment, CdefPairSegment,
-    CdefSampleTaps, CdefSegmentBlock, CdefSegmentOutput, CdefStrengths, CdefTap, CdefUnitFilters,
+    CdefSegmentBlock, CdefSegmentOutput, CdefStrengths, CdefUnitFilters,
     cdef_direction_padded_with, cdef_filter_block_boundary_to_valid_stride_with,
     cdef_filter_block_chroma_pair_with, cdef_filter_block_interior_to_valid_stride_with,
     cdef_filter_segment_with, cdef_publish_chroma_pair_with,
 };
 #[cfg(any(test, feature = "test-oracle"))]
-pub use cdef_filter::{cdef_direction, cdef_filter_sample};
+pub use cdef_filter::{CdefSampleTaps, CdefTap, cdef_direction, cdef_filter_sample};
 pub use coefficient_scan::{
     TransformClass, coefficient_scan_position, coefficient_scan_slice, tx_class,
 };
 pub use deblock_filter::{
-    DeblockEdge, DeblockFilterChoice, DeblockSampleFilter, deblock_adaptive_filter_strength,
-    deblock_filter_max_width, deblock_horizontal_edges_with, deblock_side_threshold_index,
-    deblock_vertical_edge_band_with, deblock_vertical_edges_with,
+    DeblockEdge, deblock_adaptive_filter_strength, deblock_filter_max_width,
+    deblock_horizontal_edges_with, deblock_side_threshold_index, deblock_vertical_edge_band_with,
+    deblock_vertical_edges_with,
 };
 #[cfg(any(test, feature = "test-oracle"))]
 pub use deblock_filter::{
-    deblock_filter_choice, deblock_filter_choice_strided, deblock_sample_filter,
-    deblock_sample_filter_strided, deblock_sample_filter_strided_4,
+    DeblockFilterChoice, DeblockSampleFilter, deblock_filter_choice, deblock_filter_choice_strided,
+    deblock_sample_filter, deblock_sample_filter_strided, deblock_sample_filter_strided_4,
 };
 pub use dequant::{
     QuantizerDeltas, ac_quantizer, dc_quantizer, max_quantizer_index, quantizer_value,
 };
 pub use dequant_process::{
-    CCTX_MTX, DequantBlockParams, QmDequant, QmFrameLevels, QmUserPlane, QmWeightIndex,
-    dequant_coefficient, dequantize_block_with, dequantize_cctx_pair_with, qm_weighted_quantizer,
-    quantization_matrix_weight,
+    CCTX_MTX, DequantBlockParams, QmDequant, QmFrameLevels, QmUserPlane, dequant_coefficient,
+    dequantize_block_with, dequantize_cctx_pair_with, qm_weighted_quantizer,
 };
 pub use error::{ErrorRect, ErrorSize, ReconError, Result};
 pub use film_grain::{apply_film_grain, apply_film_grain_into_with};
@@ -148,21 +147,20 @@ pub use hash_input::{
     write_visible_plane,
 };
 pub use intra::{
-    IntraDcEdge, IntraDcEdges, IntraRectBlockSize, IntraSquareBlockSize,
-    average_intra_predictions_with, predict_intra_dc_rect_into, predict_intra_dc_rect_value,
-    predict_intra_dc_square_value, predict_intra_palette_into_with,
+    IntraDcEdges, IntraRectBlockSize, average_intra_predictions_with, predict_intra_dc_rect_into,
+    predict_intra_dc_rect_value, predict_intra_palette_into_with,
 };
-pub use intra_basic::{IntraPaethEdge, IntraPaethEdges, predict_intra_paeth_rect_into_with};
+pub use intra_basic::{IntraPaethEdges, predict_intra_paeth_rect_into_with};
 pub use intra_dc_math::resolve_divisor;
 pub use intra_dc_subsampled::{
     predict_intra_dc_subsampled_rect_into, predict_intra_dc_subsampled_rect_value,
     predict_intra_dc_value_from_edge_sums,
 };
-pub use intra_dip::{IntraDipEdge, IntraDipEdges, predict_intra_dip_rect_into_with};
+pub use intra_dip::{IntraDipEdges, predict_intra_dip_rect_into_with};
 pub use intra_directional::{IntraCardinalDirection, predict_intra_cardinal_directional_rect_into};
 pub use intra_directional_angle::{
-    IntraDirectionalAngle, IntraDirectionalAngleEdge, IntraDirectionalAngleEdges,
-    IntraDirectionalAngleIdifEdges, IntraMiddleDirectionalAngle, IntraMiddleDirectionalAngleEdges,
+    IntraDirectionalAngle, IntraDirectionalAngleEdges, IntraDirectionalAngleIdifEdges,
+    IntraMiddleDirectionalAngle, IntraMiddleDirectionalAngleEdges,
     IntraMiddleDirectionalAngleIdifEdges, IntraMiddleDirectionalAngleIdifMrlEdges,
     filter_intra_edge_corner, predict_intra_directional_angle_rect_into_with,
     predict_intra_directional_angle_rect_one_sided_idif_into_with,
@@ -175,8 +173,7 @@ pub use intra_edge_filter::apply_intra_edge_filter_with;
 pub use intra_ibp_angular::apply_ibp_dr_blend_rect_with;
 pub use intra_ibp_dc::predict_intra_ibp_dc_rect_into_with;
 pub use intra_smooth::{
-    IntraSmoothEdge, IntraSmoothEdges, IntraSmoothFrameRequest, IntraSmoothMode,
-    predict_intra_smooth_rect_into_with,
+    IntraSmoothEdges, IntraSmoothFrameRequest, IntraSmoothMode, predict_intra_smooth_rect_into_with,
 };
 pub use inverse_transform::{InverseTransform1dType, inverse_transform_1d};
 pub use inverse_transform_2d::{
@@ -192,18 +189,17 @@ pub use loop_restoration::{
     LoopRestorationSourceSample, loop_restoration_source_sample,
 };
 pub use optflow::{
-    OptflowScratch, derive_optflow_mv_delta_8x8_strided_into_with,
-    derive_optflow_mv_deltas_into_with, optflow_unit_8x8_u8_with, optflow_unit_8x8_u16_with,
+    OptflowScratch, derive_optflow_mv_deltas_into_with, optflow_unit_8x8_u8_with,
+    optflow_unit_8x8_u16_with,
 };
 pub use pc_wiener::{
     PC_WIENER_CLASSIFY_READ_RADIUS, PC_WIENER_FILTER_TAP_RADIUS, PC_WIENER_FULL_CLASSES,
-    PC_WIENER_LUT_CLASSES, PcWienerClassification, PcWienerClassifyPaddedSource,
-    PcWienerClassifyParams, PcWienerClassifyScratch, PcWienerFilter, PcWienerPaddedSource,
-    PcWienerTxSkipLookup, PcWienerTxSkipRun, pc_wiener_classify_grid,
-    pc_wiener_classify_grid_padded_classes_into_with, pc_wiener_filter_block_padded_with,
-    pc_wiener_filter_set_index, pc_wiener_subclass_table, transpose4,
+    PC_WIENER_LUT_CLASSES, PcWienerClassifyParams, PcWienerClassifyScratch, PcWienerFilter,
+    PcWienerTxSkipRun, pc_wiener_classify_grid_padded_classes_into_with,
+    pc_wiener_filter_block_padded_with, pc_wiener_filter_set_index, pc_wiener_subclass_table,
+    transpose4,
 };
-pub use plane::{Plane, VisibleRows};
+pub use plane::{PLANE_BORDER, Plane, extend_plane_borders_slice};
 pub use reconstruct::reconstruct_add_residual_with;
 pub use reconstruct_block::{
     dequantize_with_secondary_and_backend, reconstruct_transform_block_residual_with,
@@ -223,46 +219,39 @@ pub use secondary_transform::{
 pub use splot_tables::tables::quantizer::QM_OFFSET;
 pub use subpel_mc::{
     BilinearOverlapCarry, CellPlacement, CompoundCells, CompoundPredictor, InterpolationFilter,
-    REFINEMV_NEIGHBORS, REFINEMV_SEARCH_AREA, ReferencePlaneView, SubpelPredictParams, UnscaledPut,
-    WindowSample, bilinear_blend_rows, blend_compound_average_weighted_sample,
-    refinemv_area_sad_u8_with, refinemv_search_windows_with, subpel_compound_block_with,
-    subpel_compound_cells_with, subpel_predict_12x12_bilinear_overlap_into_with,
-    subpel_predict_bilinear_u8_with,
+    REFINEMV_NEIGHBORS, REFINEMV_SEARCH_AREA, SubpelPredictParams, UnscaledPut,
+    bilinear_blend_rows, refinemv_area_sad_u8_with, refinemv_search_windows_with,
+    subpel_compound_block_with, subpel_compound_cells_with,
+    subpel_predict_12x12_bilinear_overlap_into_with, subpel_predict_bilinear_u8_with,
     subpel_predict_block_compound_average_fast_validated_strided_into_with,
-    subpel_predict_block_compound_average_strided_into_u8_with,
     subpel_predict_block_compound_average_strided_into_with,
-    subpel_predict_block_compound_average_unscaled_strided_into_with,
     subpel_predict_block_compound_intermediate_into_with, subpel_predict_block_into_with,
-    subpel_predict_block_strided_into_u8_with, subpel_predict_block_strided_into_with,
-    subpel_put_block_with,
+    subpel_predict_block_strided_into_with, subpel_put_block_with,
 };
 pub use transform_params::{
     TransformPass, dpcm_direction, get_transform_1d_type, transform_shift, tx_size_index,
 };
-pub use views::{FrameMut, FrameRef, PlaneMut, PlaneMutRows, PlaneRef, PlaneRefRows};
+pub use views::{FrameRef, PlaneMut, PlaneRef, PlaneRefRows, PlaneSlice};
 pub use warp_prediction::{
     IDENTITY_WARP_PARAMS, PreparedWarpPrediction, WARPED_BLOCK_SIZE, WarpPredictBlockParams,
-    ext_warp_predict_unit_with, warp_predict_block_into_with, warp_predict_block_with,
-    warp_shear_is_valid,
+    ext_warp_predict_unit_with, warp_predict_block_into_with, warp_shear_is_valid,
 };
 pub use wide_kernels::KernelSelection;
 pub use wienerns_chroma_filter::{
     WIENER_NS_CHROMA_COEFFS, WIENER_NS_CHROMA_TAP_RADIUS, WIENER_NS_CONFIG_UV,
-    WienerNsChromaFilter, WienerNsChromaLumaWindow, WienerNsChromaPaddedSource,
-    WienerNsChromaScratch, wiener_ns_chroma_luma_window_with,
-    wiener_ns_filter_chroma_block_padded_into_with,
+    WienerNsChromaFilter, WienerNsChromaLumaWindow, WienerNsChromaScratch,
+    wiener_ns_chroma_luma_window_with, wiener_ns_filter_chroma_block_padded_into_with,
 };
 pub use wienerns_filter::{
     WIENER_NS_CONFIG_Y_PAIRS, WIENER_NS_LUMA_COEFFS, WIENER_NS_LUMA_TAP_RADIUS, WienerNsLumaFilter,
-    WienerNsLumaPaddedSource, WienerNsLumaScratch,
-    wiener_ns_filter_luma_block_padded_cells_into_with,
+    WienerNsLumaScratch, wiener_ns_filter_luma_block_padded_cells_into_with,
     wiener_ns_filter_luma_block_padded_into_with,
 };
 pub use workspace::{
-    CurrentFrameIntraEdges, CurrentFramePlane, CurrentFrameRect, CurrentFrameRectRowsMut,
-    CurrentFrameSurface, CurrentFrameWorkspace, InterIntraMode, IntraBlockFrame,
-    IntraPredictionScratch, IntraPredictionScratchBuffer, OwnedFrameRect, OwnedFrameRectRows,
-    WorkspaceRectRows, wedge_mask_into_with, wedge_mask_rows, wedge_mask_unit,
+    CurrentFrameIntraEdges, CurrentFramePlane, CurrentFrameRect, CurrentFrameSurface,
+    CurrentFrameWorkspace, InterIntraMode, IntraBlockFrame, IntraPredictionScratch,
+    IntraPredictionScratchBuffer, OwnedFrameRect, PaddedPlaneMut, wedge_mask_into_with,
+    wedge_mask_rows, wedge_mask_unit,
 };
 pub use y4m::{
     Y4mChromaTag, Y4mError, Y4mFrameFormat, Y4mFrameHeader, Y4mFrameRate, Y4mResult,

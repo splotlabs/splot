@@ -2,16 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! The unified generic AV2 §7 frame-decode engine.
-//!
-//! `walk_frame` is the single entry for every frame: it runs the entropy walk
-//! and reconstruction and leaves the filter phase owed as a
-//! `finish::WalkedFrame`, which the driver hands to the row scheduler
-//! (see [`crate::pipeline::inflight`]). `FrameSetup` carries
-//! the frame-level branch between key (intra) and inter frames — the
-//! frame-level divergence (references, CDF load, order-hint history, warp /
-//! temporal-MV banks, skip-mode, segmentation, CfL enable). Below the setup, the
-//! partition walk, per-block engine ([`crate::prediction::inter::block`]), coeff /
-//! residual decode, inverse transform, loop filters, and output are shared.
 
 use splot_core::annexb::ObuEnvelope;
 use splot_core::headers::frame::FrameHeaderCore;
@@ -31,13 +21,6 @@ pub(crate) enum FrameSetup<'a, T: ReconSample> {
     Inter(&'a InterReferenceState<T>),
 }
 
-/// Runs one frame's walk phase: the entropy walk and reconstruction, up to the
-/// end-of-walk artifacts the filter phase and the driver each consume.
-///
-/// # Errors
-///
-/// Returns the walk's own diagnostic when the header, tile plan, or block walk
-/// fails.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn walk_frame<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,

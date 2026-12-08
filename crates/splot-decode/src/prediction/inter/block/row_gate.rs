@@ -2,37 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Per-row reference admission for reconstruction work.
-//!
-//! Feature tracking: `INFRA-DECODE-FRAME-PIPELINING`.
-//!
-//! A frame's entropy walk parses without reference samples; only its
-//! reconstruction reads them. Waiting for a whole reference frame to settle
-//! before any reconstruction starts throws away the prefix a still-filtering
-//! reference has already published, so each parsed row instead carries the
-//! reference rows its own reconstruction will reach, and is released as soon as
-//! its references have published them.
-//!
-//! [`RowReferenceGate::bounds_for_row`] derives that requirement per reference
-//! list, as the last luma row of the reference the row's reads can touch. It
-//! runs after the row's § 7.12 resolve pass, so warp models, final motion
-//! vectors and the § 7.10 TIP motion field are all settled by then:
-//!
-//! - single-reference translational prediction is exact: the row's blocks read through the same § 7.13.3.18 scaling the prediction derives, so the bound is [`subpel_last_row`] over the resolved motion vector;
-//! - compound prediction uses [`compound_last_row`], which adds the vertical excursion § 7.13.3.6 refine-MV and § 7.13.3.9 optical-flow refinement can reach past the resolved motion vector;
-//! - a warped list adds [`warp_last_row`], the largest row the § 7.13.3.23 model projects the block's plane rectangle onto;
-//! - a § 7.13.3.25 BAWP list adds [`bawp_reference_luma_rows`], the template window below the block's full-pel reference position;
-//! - a § 7.13.3.2 TIP block reads the frame's TIP reference pair through the projected motion field, so it is bounded band by band over the 8x8 field cells its prediction units sample.
-//!
-//! What is left is unboundable here: a list that resolves to no slot,
-//! a scaled reference read through the § 7.13.3.20 extended warp, and a TIP
-//! block whose reference pair or motion field is missing. Those rows require
-//! their references to settle.
-//!
-//! The requirement is an upper bound on the rows a read can reach, never a
-//! licence to read: the per-block admission check in
-//! [`ReferenceSamples::plane_view`](super::super::reference::ReferenceSamples)
-//! still fails closed on every read, so an under-tight bound here is a
-//! diagnostic and never a wrong sample.
 
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_recon::{DecodedFrameInfo, PlaneId, ReconSample, ReferenceSlot};
@@ -50,33 +19,20 @@ use super::deferred_recon::InterReconCommand;
 use super::tile::ReconRow;
 use crate::pipeline::inflight::RefFrameSlot;
 
-/// Reference lists a frame header can name: `REFS_PER_FRAME` (AV2 § 3) plus the
-/// bridge slot.
 const MAX_LISTS: usize = 8;
 
-/// Luma side of the § 7.10 motion-field cell one TIP prediction unit samples.
 const TIP_FIELD_CELL: usize = 8;
 
-/// Largest § 7.13.3.2 prediction unit, the luma rows one field cell's motion
-/// vector can predict.
 const TIP_MAX_UNIT: usize = 16;
 
-/// How far past its plane rectangle one list's reads reach.
 #[derive(Clone, Copy, Default)]
 struct ListReach {
-    /// Whether § 7.13.3.16 compound refinement may move the read.
     compound: bool,
-    /// The list's § 7.13.3.23 warp model, when it has one.
     warp: Option<[i32; 6]>,
-    /// Luma rows the § 7.13.3.25 BAWP template needs, or zero.
     bawp: u32,
 }
 
 /// One parsed row's reference requirement.
-///
-/// `needs[list]` is the number of luma rows the reference behind that list must
-/// have published before the row's reconstruction may run, and zero when the
-/// row reads nothing through that list.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RowReferenceBounds {
     needs: [u32; MAX_LISTS],
@@ -94,7 +50,6 @@ impl RowReferenceBounds {
 
 type ListSlot<'a, T> = (&'a RefFrameSlot<T>, Option<[PlaneScaling; 2]>);
 
-/// One frame's reference lists, resolved to the slots its rows read.
 pub(super) struct RowReferenceGate<'a, T: ReconSample> {
     lists: [Option<ListSlot<'a, T>>; MAX_LISTS],
     settle: PixelReferenceGate<'a, T>,
@@ -104,8 +59,6 @@ pub(super) struct RowReferenceGate<'a, T: ReconSample> {
 }
 
 impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
-    /// Resolves the frame's reference lists, keeping the whole-frame gate the
-    /// unbounded readers and the end-of-walk drain still need.
     pub(super) fn new(
         reference: &'a InterReferenceState<T>,
         core: &FrameHeaderCore,
@@ -134,16 +87,10 @@ impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
         }
     }
 
-    /// Whether every named reference frame has settled, which admits every row.
     pub(super) fn is_ready(&self) -> bool {
         self.settle.is_ready()
     }
 
-    /// The per-list reference-row requirement of one parsed row.
-    ///
-    /// A frame whose references have all settled by the time the row is parsed
-    /// requires nothing: settled slots never unsettle, so the empty requirement
-    /// admits the row for good and the walk skips the whole derivation.
     pub(super) fn bounds_for_row(&self, row: &ReconRow) -> RowReferenceBounds {
         let mut bounds = RowReferenceBounds::default();
         if self.is_ready() {
@@ -199,25 +146,12 @@ impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
         }
     }
 
-    /// The reference rows one § 7.13.3.2 TIP block reads, as a bound a
-    /// scheduler can check later through [`bounds_satisfied`].
     pub(super) fn tip_bounds(&self, placed: &PlacedInterBlock) -> RowReferenceBounds {
         let mut bounds = RowReferenceBounds::default();
         self.note_tip(placed, TIP_FIELD_CELL, &mut bounds);
         bounds
     }
 
-    /// Bounds one § 7.13.3.2 TIP block against the frame's TIP reference pair.
-    ///
-    /// The block's prediction units read the projected motion field at their
-    /// `unit` origins and predict at most [`TIP_MAX_UNIT`] rows
-    /// from each cell they sample, so each band of units is bounded as a
-    /// [`TIP_MAX_UNIT`]-tall rectangle carrying that band's furthest-reaching
-    /// projected vector. The batched optical-flow path also opens the whole
-    /// block from its first unit's candidate before applying that grid, so the
-    /// same candidate bounds the full block rectangle. Both lists are bounded
-    /// even when the frame's weighting leaves the future reference unread,
-    /// which only delays admission.
     fn note_tip(&self, placed: &PlacedInterBlock, unit: usize, bounds: &mut RowReferenceBounds) {
         let Some(references) = self.tip else {
             bounds.settle = true;
@@ -326,8 +260,6 @@ impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
     }
 }
 
-/// Whether `bounds` hold now for a frame whose reference lists are
-/// `ref_frame_idx`, without the temporal state the gate itself carries.
 pub(crate) fn bounds_satisfied<T: ReconSample>(
     reference: &InterReferenceState<T>,
     core: &FrameHeaderCore,
@@ -353,11 +285,6 @@ pub(crate) fn bounds_satisfied<T: ReconSample>(
     })
 }
 
-/// The luma rows one list's reference must have published for one block
-/// rectangle, over every plane the block predicts.
-///
-/// Returns `None` when a warped list resamples a scaled reference, which
-/// [`warp_last_row`] does not bound.
 fn block_published_rows(
     frame: DecodedFrameInfo,
     reference: DecodedFrameInfo,

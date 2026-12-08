@@ -291,7 +291,7 @@ fn two_frame_key_frame_reconstructs_flat_h_pred_chroma() {
     let frame = decode_eight(&key_stream);
 
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 64);
-    assert_all_samples_eq(frame.y().samples(), Q80_LUMA, "luma");
+    assert_all_samples_eq(&crate::test_support::packed(frame.y()), Q80_LUMA, "luma");
     assert_chroma_eq(&frame, Q80_CHROMA_U, Q80_CHROMA_V);
 }
 
@@ -299,7 +299,7 @@ fn two_frame_key_frame_reconstructs_flat_h_pred_chroma() {
 fn q80_intra_frame_reconstructs_flat_planes() {
     let frame = decode_eight(Q80_FIXTURE);
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 64);
-    assert_all_samples_eq(frame.y().samples(), Q80_LUMA, "luma");
+    assert_all_samples_eq(&crate::test_support::packed(frame.y()), Q80_LUMA, "luma");
     assert_chroma_eq(&frame, Q80_CHROMA_U, Q80_CHROMA_V);
 }
 
@@ -317,7 +317,11 @@ fn q80_10bit_intra_frame_reconstructs_flat_planes() {
     let frame = decode_ten(Q80_10BIT_FIXTURE);
     assert_yuv420_frame(&frame, BitDepth::Ten, 64, 64);
     assert_chroma_size(&frame, 32, 32);
-    assert_all_samples_eq(frame.y().samples(), Q80_10BIT_LUMA, "10-bit luma");
+    assert_all_samples_eq(
+        &crate::test_support::packed(frame.y()),
+        Q80_10BIT_LUMA,
+        "10-bit luma",
+    );
     assert_chroma_eq(&frame, Q80_10BIT_CHROMA_U, Q80_10BIT_CHROMA_V);
 }
 
@@ -335,7 +339,7 @@ fn q180_cos_10bit_intra_frame_decodes_ac_residual_luma() {
     let frame = decode_ten(Q180_COS_10BIT_FIXTURE);
     assert_yuv420_frame(&frame, BitDepth::Ten, 64, 64);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     assert_distinct_gt(y, 4, "10-bit luma non-flat AC reconstruction");
     assert_hash(
         &frame,
@@ -348,7 +352,7 @@ fn two_superblock_10bit_intra_frame_decodes_to_oracle() {
     let frame = decode_ten(TWO_SB_10BIT_FIXTURE);
     assert_yuv420_frame(&frame, BitDepth::Ten, 128, 64);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     assert_eq!(y[0], 400, "left-superblock luma must be 400");
     assert_eq!(y[64], 460, "right-superblock luma (column 64) must be 460");
     assert_hash(
@@ -418,7 +422,7 @@ fn q180_cos_intra_frame_decodes_multi_coefficient_luma() {
     let frame = decode_eight(Q180_COS_FIXTURE);
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 64);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     assert_distinct_gt(y, 4, "luma non-flat AC reconstruction");
     assert_hash(
         &frame,
@@ -431,7 +435,11 @@ fn qmseg_intra_frame_decodes_to_oracle() {
     let frame = decode_eight(QMSEG_FIXTURE);
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 64);
     assert_chroma_size(&frame, 32, 32);
-    assert_distinct_gt(frame.y().samples(), 16, "QM+seg luma reconstruction");
+    assert_distinct_gt(
+        &crate::test_support::packed(frame.y()),
+        16,
+        "QM+seg luma reconstruction",
+    );
     assert_hash(
         &frame,
         "e6d6dc0726e808ddbc5f4410a3d0d0cc351b17803edd76f012157d912e47396e",
@@ -452,7 +460,7 @@ fn assert_lossless_flat_oracle(fixture: &[u8], y_sample: u8, expected_hash: &str
     let frame = decode_eight(fixture);
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 64);
     assert_chroma_size(&frame, 32, 32);
-    assert_all_samples_eq(frame.y().samples(), y_sample, "Y");
+    assert_all_samples_eq(&crate::test_support::packed(frame.y()), y_sample, "Y");
     assert_chroma_eq(&frame, 128, 128);
     assert_hash(&frame, expected_hash);
 }
@@ -488,7 +496,7 @@ fn assert_nonflat_luma_oracle(
 
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 64);
     assert_chroma_size(&frame, 32, 32);
-    assert_distinct_gt(frame.y().samples(), 16, label);
+    assert_distinct_gt(&crate::test_support::packed(frame.y()), 16, label);
     if let Some((u, v)) = expected_chroma {
         assert_chroma_eq(&frame, u, v);
     }
@@ -556,7 +564,7 @@ fn d45_right_edge_clamped_above_intra_frame_decodes_to_oracle() {
     assert_chroma_size(&frame, 64, 64);
     assert_chroma_eq(&frame, 120, 130);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     let at = |r: usize, c: usize| y[r * 128 + c];
     let block: Vec<u8> = (0..64)
         .flat_map(|i| (0..64).map(move |j| at(64 + i, 64 + j)))
@@ -619,7 +627,7 @@ fn lossless_nondc_luma_paeth_frame_decodes_to_oracle() {
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 64);
     assert_chroma_size(&frame, 32, 32);
     assert_distinct_gt(
-        frame.y().samples(),
+        &crate::test_support::packed(frame.y()),
         16,
         "lossless Paeth vertical-gradient luma",
     );
@@ -660,7 +668,11 @@ fn lossless_fsc_d135_10bit_frame_decodes_to_oracle() {
 
     assert_yuv420_frame(&frame, BitDepth::Ten, 32, 32);
     assert_chroma_size(&frame, 16, 16);
-    assert_distinct_gt(frame.y().samples(), 4, "lossless FSC D135 luma");
+    assert_distinct_gt(
+        &crate::test_support::packed(frame.y()),
+        4,
+        "lossless FSC D135 luma",
+    );
     assert_chroma_eq(&frame, 512, 512);
     assert_hash(
         &frame,
@@ -678,7 +690,11 @@ fn lossless_nondc_luma_d113_and_d157_chroma_follow_leftedge_frames_decode_to_ora
 
     assert_yuv420_frame(&d113_frame, BitDepth::Eight, 128, 64);
     assert_chroma_size(&d113_frame, 64, 32);
-    assert_distinct_gt(d113_frame.y().samples(), 16, "lossless D113 left-edge luma");
+    assert_distinct_gt(
+        &crate::test_support::packed(d113_frame.y()),
+        16,
+        "lossless D113 left-edge luma",
+    );
     assert_distinct_gt(
         &crate::test_support::packed(d113_frame.u().unwrap()),
         16,
@@ -702,7 +718,11 @@ fn lossless_nondc_luma_d113_and_d157_chroma_follow_leftedge_frames_decode_to_ora
 
     assert_yuv420_frame(&d157_frame, BitDepth::Eight, 128, 64);
     assert_chroma_size(&d157_frame, 64, 32);
-    assert_distinct_gt(d157_frame.y().samples(), 16, "lossless D157 left-edge luma");
+    assert_distinct_gt(
+        &crate::test_support::packed(d157_frame.y()),
+        16,
+        "lossless D157 left-edge luma",
+    );
     assert_chroma_eq(&d157_frame, 128, 128);
     assert_hash(
         &d157_frame,
@@ -717,7 +737,11 @@ fn lossless_nondc_luma_d113_and_d157_chroma_follow_leftedge_frames_decode_to_ora
 
     assert_yuv420_frame(&d203_frame, BitDepth::Eight, 128, 64);
     assert_chroma_size(&d203_frame, 64, 32);
-    assert_distinct_gt(d203_frame.y().samples(), 16, "lossless D203 left-edge luma");
+    assert_distinct_gt(
+        &crate::test_support::packed(d203_frame.y()),
+        16,
+        "lossless D203 left-edge luma",
+    );
     assert_chroma_eq(&d203_frame, 120, 130);
     assert_hash(
         &d203_frame,
@@ -739,7 +763,7 @@ pub(super) fn assert_lossless_directional_luma_oracle(
 
     assert_yuv420_frame(&frame, BitDepth::Eight, width, height);
     assert_chroma_size(&frame, chroma_width, chroma_height);
-    assert_eq!(distinct_count(frame.y().samples()), 3);
+    assert_eq!(distinct_count(&crate::test_support::packed(frame.y())), 3);
     assert_chroma_eq(&frame, 128, 128);
     assert_hash(&frame, expected_hash);
 }
@@ -826,7 +850,7 @@ fn assert_lossless_chroma_v_oracle<T>(
 
     assert_yuv420_frame(&frame, bit_depth, 64, 64);
     assert_chroma_size(&frame, 32, 32);
-    assert_all_samples_eq(frame.y().samples(), luma, luma_label);
+    assert_all_samples_eq(&crate::test_support::packed(frame.y()), luma, luma_label);
     assert_eq!(
         distinct_count(&crate::test_support::packed(frame.u().unwrap())),
         2
@@ -844,7 +868,7 @@ fn assert_lossless_chroma_h_oracle(fixture: &[u8], expected_len: usize, luma_lab
 
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 64);
     assert_chroma_size(&frame, 32, 32);
-    assert_all_samples_eq(frame.y().samples(), 128, luma_label);
+    assert_all_samples_eq(&crate::test_support::packed(frame.y()), 128, luma_label);
     assert_eq!(
         distinct_count(&crate::test_support::packed(frame.u().unwrap())),
         2
@@ -908,7 +932,7 @@ pub(super) fn assert_lossless_explicit_chroma_oracle(
     assert_yuv420_frame(&frame, BitDepth::Eight, frame_size.0, frame_size.1);
     assert_chroma_size(&frame, chroma_size.0, chroma_size.1);
     assert_all_samples_eq(
-        frame.y().samples(),
+        &crate::test_support::packed(frame.y()),
         128,
         &format!("{label_prefix} chroma luma"),
     );
@@ -1085,7 +1109,7 @@ fn assert_lossless_chroma_d135_oracle(
 
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 64);
     assert_chroma_size(&frame, 32, 32);
-    assert_all_samples_eq(frame.y().samples(), 128, luma_label);
+    assert_all_samples_eq(&crate::test_support::packed(frame.y()), 128, luma_label);
     assert_eq!(
         distinct_count(&crate::test_support::packed(frame.u().unwrap())),
         expected_u_distinct
@@ -1108,7 +1132,7 @@ fn assert_lossless_dpcm_uv_oracle(
 
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 64);
     assert_chroma_size(&frame, 32, 32);
-    assert_all_samples_eq(frame.y().samples(), 128, label);
+    assert_all_samples_eq(&crate::test_support::packed(frame.y()), 128, label);
     assert_distinct_gt(&crate::test_support::packed(frame.u().unwrap()), 16, label);
     assert_distinct_gt(&crate::test_support::packed(frame.v().unwrap()), 16, label);
     assert_hash(&frame, expected_hash);
@@ -1161,7 +1185,7 @@ fn deep_split_sub_32x32_intra_frame_decodes_to_oracle() {
     let frame = decode_eight(DEEP_SPLIT_FIXTURE);
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 64);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     let at = |col: usize, row: usize| y[row * 64 + col];
     assert_eq!(
         (at(8, 8), at(24, 8), at(8, 24), at(24, 24)),
@@ -1190,7 +1214,7 @@ fn two_superblock_intra_frame_decodes_to_oracle() {
     assert_yuv420_frame(&frame, BitDepth::Eight, 128, 64);
     assert_chroma_size(&frame, 64, 32);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     assert!(
         (0..64).all(|r| (0..64).all(|c| y[r * 128 + c] == 80)),
         "left superblock luma must be flat 80"
@@ -1215,7 +1239,7 @@ fn multi_row_superblock_intra_frame_decodes_to_oracle() {
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 128);
     assert_chroma_size(&frame, 32, 64);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     assert!(
         (0..64).all(|r| (0..64).all(|c| y[r * 64 + c] == 80)),
         "top superblock luma must be flat 80"
@@ -1240,7 +1264,7 @@ fn grid_2d_intra_frame_decodes_to_oracle() {
     assert_yuv420_frame(&frame, BitDepth::Eight, 128, 128);
     assert_chroma_size(&frame, 64, 64);
 
-    assert_all_samples_eq(frame.y().samples(), 100, "luma");
+    assert_all_samples_eq(&crate::test_support::packed(frame.y()), 100, "luma");
 
     let quad = |plane: &[u8], qr: usize, qc: usize| -> Vec<u8> {
         let mut out = Vec::new();
@@ -1291,7 +1315,7 @@ fn vsmooth_single_block_intra_frame_decodes_to_oracle() {
     let frame = decode_eight(VSMOOTH_FIXTURE);
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 64);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     assert!(
         y[0..64].iter().all(|&s| s == y[0]),
         "top row should be constant across columns"
@@ -1320,7 +1344,7 @@ fn hsmooth_single_block_intra_frame_decodes_to_oracle() {
     let frame = decode_eight(HSMOOTH_FIXTURE);
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 64);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     assert!(
         (0..64).all(|r| y[r * 64] == y[0]),
         "left column should be constant across rows"
@@ -1349,7 +1373,7 @@ fn smooth_single_block_intra_frame_decodes_to_oracle() {
     let frame = decode_eight(SMOOTH_FIXTURE);
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 64);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     assert!(
         !y[0..64].iter().all(|&s| s == y[0]),
         "plain SMOOTH must vary along the top row (not SMOOTH_V)"
@@ -1434,7 +1458,7 @@ fn hedge_directional_d135_intra_frame_decodes_to_oracle() {
     let frame = decode_eight(HEDGE_DIR_FIXTURE);
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 64);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     assert!(y[0] < y[63 * 64], "luma should increase top-to-bottom");
     assert_distinct_gt(y, 4, "luma should be a non-flat reconstruction");
     assert!(
@@ -1463,7 +1487,7 @@ fn dfchroma_directional_follow_chroma_intra_frame_decodes_to_oracle() {
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 64);
     assert_chroma_size(&frame, 32, 32);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     assert!(y[0] < y[63 * 64], "luma should increase top-to-bottom");
 
     let u = &crate::test_support::packed(frame.u().unwrap());
@@ -1495,7 +1519,7 @@ fn mbvg_multiblock_smooth_v_neighbour_intra_frame_decodes_to_oracle() {
     assert_yuv420_frame(&frame, BitDepth::Eight, 128, 64);
     assert_chroma_size(&frame, 64, 32);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     let at = |r: usize, c: usize| y[r * 128 + c];
     assert!(
         (0..64).all(|c| at(20, c) == at(20, 0)),
@@ -1545,7 +1569,7 @@ fn dirneigh_directional_neighbour_ctx_intra_frame_decodes_to_oracle() {
     assert_yuv420_frame(&frame, BitDepth::Eight, 128, 64);
     assert_chroma_size(&frame, 64, 32);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     let at = |r: usize, c: usize| y[r * 128 + c];
     assert!(
         (1..64).any(|c| at(0, c) != at(0, 0)),
@@ -1586,7 +1610,7 @@ fn vgrid_multirow_smooth_v_above_row_intra_frame_decodes_to_oracle() {
     assert_yuv420_frame(&frame, BitDepth::Eight, 192, 128);
     assert_chroma_size(&frame, 96, 64);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     let at = |r: usize, c: usize| y[r * 192 + c];
 
     assert!(
@@ -1637,7 +1661,7 @@ fn shgrid_multirow_smooth_h_above_right_intra_frame_decodes_to_oracle() {
     assert_yuv420_frame(&frame, BitDepth::Eight, 128, 128);
     assert_chroma_size(&frame, 64, 64);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     let at = |r: usize, c: usize| y[r * 128 + c];
 
     assert!(
@@ -1690,7 +1714,7 @@ fn rdir_neighbour_directional_d135_intra_frame_decodes_to_oracle() {
     assert_yuv420_frame(&frame, BitDepth::Eight, 128, 64);
     assert_chroma_size(&frame, 64, 32);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     let at = |r: usize, c: usize| y[r * 128 + c];
     assert!(
         (0..64).all(|c| at(20, c) == at(20, 0)),
@@ -1731,7 +1755,7 @@ fn vpred_cardinal_multirow_intra_frame_decodes_to_oracle() {
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 128);
     assert_chroma_size(&frame, 32, 64);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     let at = |r: usize, c: usize| y[r * 64 + c];
 
     for c in (0..64).step_by(8) {
@@ -1769,7 +1793,7 @@ fn hpred_cardinal_multicolumn_intra_frame_decodes_to_oracle() {
     assert_yuv420_frame(&frame, BitDepth::Eight, 128, 64);
     assert_chroma_size(&frame, 64, 32);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     let at = |r: usize, c: usize| y[r * 128 + c];
 
     for r in (0..64).step_by(8) {
@@ -1807,7 +1831,7 @@ fn d157_neighbour_directional_idif_intra_frame_decodes_to_oracle() {
     assert_yuv420_frame(&frame, BitDepth::Eight, 128, 64);
     assert_chroma_size(&frame, 64, 32);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     let at = |r: usize, c: usize| y[r * 128 + c];
     assert!(
         (0..64).all(|c| at(20, c) == at(20, 0)),
@@ -1848,7 +1872,7 @@ fn d135row_neighbour_directional_row_gt0_corner_intra_frame_decodes_to_oracle() 
     assert_yuv420_frame(&frame, BitDepth::Eight, 128, 128);
     assert_chroma_size(&frame, 64, 64);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     let at = |r: usize, c: usize| y[r * 128 + c];
     assert!(
         (0..64).all(|r| (0..128).all(|c| at(r, c) == 100)),
@@ -1892,7 +1916,7 @@ fn d113_neighbour_directional_idif_above_intra_frame_decodes_to_oracle() {
     assert_yuv420_frame(&frame, BitDepth::Eight, 128, 128);
     assert_chroma_size(&frame, 64, 64);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     let at = |r: usize, c: usize| y[r * 128 + c];
     assert!(
         (0..64).all(|r| (0..128).all(|c| at(r, c) == 100)),
@@ -1938,7 +1962,7 @@ fn d45_neighbour_one_sided_above_right_intra_frame_decodes_to_oracle() {
     assert_yuv420_frame(&frame, BitDepth::Eight, 192, 128);
     assert_chroma_size(&frame, 96, 64);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     let at = |r: usize, c: usize| y[r * 192 + c];
     assert_eq!(
         at(64, 64),
@@ -1983,7 +2007,7 @@ fn luma_skip_fixture_decodes_skip_branch_through_general_path() {
     let frame = decode_eight(SKIP_FIXTURE);
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 64);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     assert!(
         y.iter().all(|&s| s == 128),
         "luma must be the flat 128 skip block; first samples: {:?}",
@@ -2012,7 +2036,7 @@ fn d203_neighbour_one_sided_left_intra_frame_decodes_to_oracle() {
     assert_yuv420_frame(&frame, BitDepth::Eight, 128, 64);
     assert_chroma_size(&frame, 64, 32);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     let at = |r: usize, c: usize| y[r * 128 + c];
     assert!(
         at(0, 64) < 60,
@@ -2052,7 +2076,7 @@ fn horz_rectangular_partition_intra_frame_decodes_to_oracle() {
     let frame = decode_eight(HRECT_FIXTURE);
     assert_yuv420_frame(&frame, BitDepth::Eight, 64, 64);
 
-    let y = frame.y().samples();
+    let y = &crate::test_support::packed(frame.y());
     let at = |col: usize, row: usize| y[row * 64 + col];
     assert_eq!((at(32, 16), at(32, 48)), (60, 200));
     assert!(

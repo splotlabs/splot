@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Tile-local block decode and reconstruction.
-//!
-//! Feature tracking: `INFRA-DECODE-PARALLEL-STAGES`.
 
 use std::ops::Range;
 
@@ -33,7 +31,6 @@ pub(super) struct TileDecodeOutput {
     pub(super) motion_field: TemporalMotionField,
 }
 
-/// Folds one tile's walk-parsed filter grids into the frame-level state.
 fn merge_tile_filter_state(
     cdef_state: &mut CdefState,
     gdf_state: &mut GdfState,
@@ -98,8 +95,6 @@ pub(super) struct TileFilterRecords {
     pub(super) inter_leaves: Vec<([u32; 3], super::filter_records::InterDeblockLeaf)>,
 }
 
-/// The frame-level facts every tile phase reads, all owned so a resolve pass
-/// that runs after the driver moved on can rebuild its tile context.
 #[derive(Clone)]
 pub(crate) struct TileWalkParams {
     #[cfg(feature = "block-evidence")]
@@ -126,11 +121,8 @@ pub(crate) struct TileWalkParams {
     pub(super) frame_is_switch: bool,
     pub(super) current_order_hint: u32,
     pub(super) temporal_first_frame: bool,
-    /// AV2 § 7.12.2 TIP reference pair, derived from the reference order hints
-    /// alone so the entropy pass never reads the projected temporal field.
     pub(super) tip_ref_pair: Option<(i8, i8)>,
     pub(super) intra_tools: crate::pipeline::general_intra::GeneralIntraFrameTools,
-    /// Bit `s`: segment `s` enables `SEG_LVL_SKIP`, then `SEG_LVL_GLOBALMV`.
     pub(super) segment_skip: u16,
     pub(super) segment_globalmv: u16,
     pub(super) skip_segment_ref: i8,
@@ -138,20 +130,14 @@ pub(crate) struct TileWalkParams {
     pub(super) skip_mode_present: bool,
     pub(super) tip_frame_mode: TipFrameMode,
     pub(super) force_integer_mv: bool,
-    /// `None` when the header has no MV precision; each block that reads it
-    /// then returns the header error.
     pub(super) mv_config: Option<super::super::read_mv::MvReadConfig>,
-    /// The frame-level § 5.20.7.13 `is_mvd_sign_derive_allowed` guards.
     pub(super) mvd_sign_derive: bool,
-    /// § 5.20.7.6 `use_per_block_mv_precision` of the frame.
     pub(super) per_block_mv_precision: bool,
     pub(super) ref_facts: super::compound_path::FrameRefFacts,
-    /// The frame's `BruModes`, `None` when `use_bru == 0`.
     pub(crate) bru_modes: Option<Arc<crate::filters::bru::BruModeMap>>,
 }
 
 impl TileWalkParams {
-    /// The frame MV read configuration, or the error of a header without one.
     pub(super) fn mv_config(
         &self,
         core: &FrameHeaderCore,
@@ -214,8 +200,6 @@ impl<'a, T: ReconSample> TileDecodeContext<'a, T> {
     }
 }
 
-/// What the § 8.2 pass of one tile reads of its frame. It names no sample
-/// type, so the entropy pass compiles once for every bit depth.
 #[derive(Clone, Copy)]
 pub(super) struct TileParseContext<'a> {
     sequence: &'a SequenceHeader,
@@ -224,7 +208,6 @@ pub(super) struct TileParseContext<'a> {
     previous_segment_ids: Option<&'a FrameSegmentIdMap>,
 }
 
-/// The inter leaf syntax of one walk, storing each leaf in its row.
 impl<'payload> crate::bitstream::tile_payload::LeafDecoder<'payload>
     for super::BlockDecodeContext<'_>
 {
@@ -320,7 +303,6 @@ impl<'payload> crate::bitstream::tile_payload::LeafDecoder<'payload>
     }
 }
 
-/// How far one [`TileParser::walk_leaves`] call parses.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum WalkSpan {
     Superblock,
@@ -337,13 +319,10 @@ pub(super) struct TileParser<S> {
     frame: FrameTileCtx,
     output: TileParserOutput,
     parser_ordinal: usize,
-    /// The frame raster numbering of a scheduled tile's units.
     numbering: Option<UnitNumbering>,
     tile: usize,
 }
 
-/// Maps one tile's parse units to frame raster superblock indices, so the
-/// scheduled frame commits every tile's units in one superblock-row order.
 #[derive(Clone, Copy)]
 struct UnitNumbering {
     sb_row0: usize,
@@ -351,7 +330,6 @@ struct UnitNumbering {
     tile_sb_cols: usize,
     frame_sb_cols: usize,
     tile_sbs: usize,
-    /// The frame's trailing empty unit, which only the last tile publishes.
     trailing: Option<usize>,
 }
 
@@ -608,8 +586,6 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         })
     }
 
-    /// Parses the next superblock or superblock row into `recon_row` in place,
-    /// returning whether it ended the tile.
     pub(super) fn fill_next_unit(
         &mut self,
         tile: &mut DecodeTileWorkUnit,
@@ -634,9 +610,6 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         Ok(!more)
     }
 
-    /// Parses one superblock or one superblock row and stores every leaf's
-    /// parse record as the next reconstruction entry, in walk order, for the
-    /// resolve and reconstruction stages. Returns whether superblocks remain.
     fn walk_leaves(
         &mut self,
         tile: &mut DecodeTileWorkUnit,
@@ -707,8 +680,6 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         }
     }
 
-    /// Checks the neighbour windows after a walk and, once the tile has no
-    /// superblock left, retires the walk and its symbol decoder.
     fn close_walk(&mut self, more: bool, tile_offset: ByteOffset) -> Result<()> {
         let walk = self.walk.active_mut()?;
         if walk.window_violated()
@@ -748,8 +719,6 @@ fn finish_tile_symbols(symbols: SymbolDecoder<'_>, tile_offset: ByteOffset) -> R
         .map_err(|error| crate::pipeline::malformed_tile_payload(tile_offset, "8.2.4", error))
 }
 
-/// The § 7.12 banks one tile's resolve pass owns, alongside whichever
-/// neighbour grid the pass publishes its motion plane into.
 #[derive(Default)]
 struct TileResolveState {
     ref_mv_bank: Option<super::super::find_mv_stack::RefMvBank>,
@@ -782,10 +751,6 @@ impl TileResolveState {
             .reset_for_tile(sequence, core, tile_rows, tile_cols, sb_h4);
     }
 
-    /// Replays one parsed unit's § 7.12 work, in the leaf order the fused walk
-    /// used, and completes the inter leaves' reconstruction commands.
-    ///
-    /// Callers skip this pass for a unit carrying a terminal parser error.
     fn resolve_unit<T: ReconSample>(
         &mut self,
         grid: &mut NeighbourMvGrid,
@@ -844,10 +809,6 @@ pub(super) struct ReconRowEntry {
     pub(super) state: EntryState,
 }
 
-/// What one leaf's parse hands its reconstruction entry. A general-intra
-/// leaf, most of a typical row, keeps its small command inline; every other
-/// leaf keeps its record, then its command, in the row's [`LeafSlot`] list,
-/// so the inline entry stays small.
 pub(super) enum EntryState {
     Intra(crate::pipeline::general_intra::GeneralIntraReconCommand),
     Slot(u32),
@@ -855,7 +816,6 @@ pub(super) enum EntryState {
     Spent,
 }
 
-/// A non-intra leaf's parse output or its resolved reconstruction command.
 pub(super) enum LeafSlot {
     PendingInter(deferred_recon::PendingInterCommand),
     PendingIntrabc(PendingIntrabcBlock),
@@ -895,7 +855,6 @@ impl ReconRowEntry {
         }
     }
 
-    /// The final command, for a pass that consumes it in place.
     pub(super) fn command_mut<'a>(
         &'a mut self,
         slots: &'a mut [LeafSlot],
@@ -911,7 +870,6 @@ impl ReconRowEntry {
         }
     }
 
-    /// Marks the command consumed.
     pub(super) fn drop_command(&mut self, slots: &mut [LeafSlot]) {
         if let Some(slot) = self.slot_mut(slots) {
             *slot = LeafSlot::Spent;
@@ -919,9 +877,6 @@ impl ReconRowEntry {
         self.state = EntryState::Spent;
     }
 
-    /// The § 7.22 record a non-inter luma-tree leaf stores: every covered 8x8
-    /// cell is reset to "no reference", clearing earlier inter writes there;
-    /// a leaf on whole cells has none to clear in a field that starts empty.
     pub(super) fn temporal_clear_record(
         &self,
         origin: [usize; 2],
@@ -958,9 +913,7 @@ impl ReconRowEntry {
 pub(super) struct ReconSuperblock {
     pub(super) origin: [usize; 2],
     pub(super) entries: Range<usize>,
-    /// § 5.20.3.1 `AllowExtraIBCRange` of the superblock.
     pub(super) allow_extra_ibc_range: bool,
-    /// Whether the superblock's § 5.20.2.1 `bru_mode` is `BRU_INACTIVE`.
     pub(super) bru_inactive: bool,
 }
 
@@ -988,31 +941,22 @@ impl ReconSuperblock {
 #[derive(Default)]
 pub(super) struct ReconRow {
     pub(super) ordinal: usize,
-    /// The frame tile whose parser produced this unit.
     pub(super) tile: usize,
     pub(super) superblocks: Vec<ReconSuperblock>,
-    /// The coefficients this row's transform blocks index into.
     pub(super) residual_coeffs: Vec<i32>,
     pub(super) entries: Vec<ReconRowEntry>,
-    /// The non-intra leaves' records and commands, which entries index.
     pub(super) slots: Vec<LeafSlot>,
     pub(super) residual_blocks: Vec<InterResidualBlock>,
     pub(super) temporal: Vec<TemporalMotionBlock>,
     pub(super) residual_planes: crate::residual::pipeline::ResidualPlaneArena,
-    /// The unit's deblock and tx-skip records, published by its resolve.
     pub(super) filter_records: TileFilterRecords,
-    /// Whether this unit covers an entire superblock row of its tile.
     pub(super) full_sb_row: bool,
-    /// Last superblock index in `superblocks` that contains an IntraBC leaf.
     pub(super) last_intrabc_sb: Option<usize>,
-    /// Whether the prepass derived the entire unit's motion list into
-    /// `temporal` for the in-order commit to fold.
     pub(super) motion_folded: bool,
     failure: ReconRowFailure,
 }
 
 impl ReconRow {
-    /// Exclusive superblock index bound requiring local IntraBC tracking.
     #[inline]
     pub(super) fn local_ibc_sb_end(&self) -> usize {
         if self.full_sb_row {
@@ -1048,9 +992,6 @@ impl ReconRow {
             filter_records: self.filter_records,
         }
     }
-    /// Publishes the flags of the unit's luma-tree leaves onto `grid`, in leaf
-    /// order, as the parser published them on its own grid.
-    /// Each inter command takes its leaf index in `grid`.
     pub(super) fn replay_flags(
         &mut self,
         grid: &mut NeighbourMvGrid,
@@ -1155,10 +1096,8 @@ impl ReconRowFailure {
 #[derive(Default)]
 pub(crate) struct ReconRowBuffers {
     pub(super) superblocks: Vec<ReconSuperblock>,
-    /// The coefficients this row's transform blocks index into.
     pub(super) residual_coeffs: Vec<i32>,
     pub(super) entries: Vec<ReconRowEntry>,
-    /// The non-intra leaves' records and commands, which entries index.
     pub(super) slots: Vec<LeafSlot>,
     pub(super) residual_blocks: Vec<InterResidualBlock>,
     pub(super) temporal: Vec<TemporalMotionBlock>,
@@ -1167,7 +1106,6 @@ pub(crate) struct ReconRowBuffers {
 }
 
 impl ReconRowBuffers {
-    /// Total heap bytes currently reserved across this unit's vectors.
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.superblocks
             .capacity()
@@ -1197,12 +1135,6 @@ impl ReconRowBuffers {
             .saturating_add(self.filter_records.allocated_bytes())
     }
 
-    /// Sizes the unit's coefficient and block lists to a superblock's
-    /// geometric bound, as dav2d sizes its frame-thread block arrays: every
-    /// leaf and transform block covers at least 16 samples. The bound is far
-    /// above typical content, but the allocator commits pages only as they
-    /// are written, so content never has to grow these lists. The block lists
-    /// are only a hint: where the address space is refused they grow instead.
     pub(super) fn reserve_unit(&mut self, coefficients: usize) -> Result<()> {
         self.residual_coeffs
             .try_reserve_exact(coefficients.saturating_sub(self.residual_coeffs.len()))
@@ -1254,15 +1186,12 @@ struct ReadyReconRow<T: ReconSample> {
     bounds: row_gate::RowReferenceBounds,
 }
 
-/// One reconstruction scratch per scheduler worker, each used only by its
-/// worker, so a precompute never waits for another worker's scratch.
 pub(crate) struct InterReconScratchPool<T: ReconSample> {
     workers: Vec<Mutex<deferred_recon::InterReconScratch<T>>>,
     surfaces: std::sync::OnceLock<std::sync::Arc<admission::SpareSurfaces<T>>>,
 }
 
 impl<T: ReconSample> InterReconScratchPool<T> {
-    /// A pool for `workers` scheduler workers.
     pub(crate) fn new(workers: usize) -> Self {
         Self {
             workers: (0..workers.max(1)).map(|_| Mutex::default()).collect(),
@@ -1270,13 +1199,10 @@ impl<T: ReconSample> InterReconScratchPool<T> {
         }
     }
 
-    /// The worker count the pool was sized for.
     pub(crate) fn workers(&self) -> usize {
         self.workers.len().max(1)
     }
 
-    /// Lends worker `worker` its own scratch. The lock is only ever taken by
-    /// that worker, unless the pool has fewer slots than the scheduler.
     fn with_scratch<R>(
         &self,
         worker: usize,
@@ -1307,21 +1233,13 @@ impl<T: ReconSample> Default for InterReconScratchPool<T> {
     }
 }
 
-/// The parse state one tile at a time is laid out into.
-///
-/// dav2d keeps a frame context's arrays for the whole stream and resets them
-/// per frame. These are splot's tile-scoped equivalents: the decode holds one
-/// set per tile it parses at once, and each tile is laid out into one.
 #[derive(Default)]
 pub(crate) struct TileParseState {
     intrabc_state: TileIntrabcPreludeState,
     luma_tx_types: InterLumaTxTypeMap,
     mv_grid: NeighbourMvGrid,
     coeff_ctx: TileCoeffContextState,
-    /// The partition stack and loop-restoration record lists this tile fills.
     traversal: crate::bitstream::tile_payload::TileTraversalStorage,
-    /// The CDEF, GDF and CCSO tile states the last tile merged, whose grids
-    /// the next tile's states are laid out on.
     pub(super) spent_filters: Option<(CdefState, GdfState, CcsoState)>,
 }
 
@@ -1333,7 +1251,6 @@ pub(in crate::prediction::inter) struct TileDecodeScratch<T: ReconSample> {
     row_buffers: ReconRowBuffers,
     scheduled_rows: admission::ScheduledRowSlots<T>,
     resolve_state: Option<Box<TileResolveState>>,
-    /// The decode's reusable storage, for the row sets.
     pub(in crate::prediction::inter) buffers:
         Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
 }
@@ -1352,12 +1269,6 @@ impl<T: ReconSample> TileDecodeScratch<T> {
     }
 }
 
-/// Stamps a reused reconstruction surface with a sentinel legal at every bit
-/// depth, so any sample the prepass and commit replay leave unwritten is an
-/// obviously wrong output rather than the previous frame's plausible one.
-///
-/// Guarded exactly as `debug_assert!` is, and so is not compiled into a release
-/// build at all.
 #[cfg(debug_assertions)]
 fn poison_reused_surface<T: ReconSample>(surface: &mut splot_recon::OwnedFrameRect<T>) {
     surface.fill(T::try_from_u16(u8::MAX.into()).unwrap_or_default());
@@ -1412,14 +1323,6 @@ fn precompute_recon_row<T: ReconSample>(
     );
 }
 
-/// Precomputes the row's leading run of independent entries into `surface`,
-/// stopping at the first entry that must replay in walk order.
-///
-/// Stopping — rather than skipping past — is what keeps the prepass
-/// walk-order-exact: the whole surface publishes before any replay, so an
-/// entry precomputed past a skipped one would land writes that overlap it
-/// (mixed-region chroma residual) before it instead of after, reading
-/// prepublish samples as its residual base.
 #[expect(clippy::too_many_arguments)]
 fn precompute_recon_row_on_surface<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
@@ -1561,21 +1464,12 @@ fn precompute_recon_row_on_surface<T: ReconSample>(
     surface_written
 }
 
-/// One tile's units after the entropy pass, owned so the § 7.12 resolve pass
-/// and the reconstruction pass can run once the driver has moved on.
-///
-/// The parse pass reads no reference sample and no projected motion field, so
-/// everything here is settled by the bitstream alone; what is still owed is the
-/// resolve pass (which needs the frame's temporal prelude) and reconstruction
-/// (which needs reference pixels).
 pub(super) struct ParsedTile {
     unit_count: usize,
     output: TileParserOutput,
 }
 
 impl ParsedTile {
-    /// Finishes the scheduled one-tile path without copying its frame-sized
-    /// filter grids through a second set of tile buffers.
     pub(super) fn finish_single_tile_filter_state(
         mut self,
         parse_progress: &ParseProgress,
@@ -1610,11 +1504,6 @@ impl ParsedTile {
         Ok((self.unit_count, cdef_state, gdf_state, ccso_state))
     }
 
-    /// Folds one tile of a multi-tile scheduled frame into the frame's filter
-    /// state and loop-restoration records, in tile order as [`decode_tiles`]
-    /// does, and keeps the tile's segment ids for the frame's map.
-    ///
-    /// Returns the tile's unit count.
     pub(super) fn merge_scheduled_tile(
         self,
         tile: &DecodeTileWorkUnit,
@@ -1665,8 +1554,6 @@ impl ParsedTile {
     }
 }
 
-/// Lays one tile's filter states out of the frame's, over the states the last
-/// tile spent.
 pub(super) fn tile_filter_states(
     (cdef, gdf, ccso): (&CdefState, &GdfState, &CcsoState),
     tile: &DecodeTileWorkUnit,
@@ -1685,7 +1572,6 @@ pub(super) fn tile_filter_states(
     ))
 }
 
-/// How many parse units one tile yields, plus the terminating empty unit.
 fn tile_unit_capacity(
     mi_rows: &Range<usize>,
     mi_cols: &Range<usize>,
@@ -1706,15 +1592,10 @@ fn tile_unit_capacity(
     sb_rows * sb_cols + 1
 }
 
-/// The frame geometry the § 8.2 parser settles before it reads its first
-/// unit, which is everything the scheduled reconstruction needs to lay out
-/// batches and surfaces. Units are numbered in frame superblock raster order,
-/// plus one trailing empty unit.
 pub(crate) struct TileGeometry {
     pub(super) mi_rows: Range<usize>,
     pub(super) mi_cols: Range<usize>,
     pub(super) unit_count: usize,
-    /// Every tile in tile order.
     pub(super) tiles: Vec<GeometryTile>,
 }
 
@@ -1725,7 +1606,6 @@ pub(super) struct GeometryTile {
     pub(super) mi_cols: Range<usize>,
 }
 
-/// Parsed units stored at their ordinal, which tiles reach out of order.
 #[derive(Default)]
 struct ParsedRows {
     slots: Vec<
@@ -1734,13 +1614,11 @@ struct ParsedRows {
             Option<crate::support::decode_buffers::LiveUnitLease>,
         )>,
     >,
-    /// Every unit before this one has been published.
     prefix: usize,
 }
 
 #[derive(Default)]
 pub(crate) struct ParseProgress {
-    /// The decode's storage, which lends the units their row buffers.
     buffers: Option<Arc<crate::support::decode_buffers::DecodeBuffers>>,
     finished: splot_parallel::WatermarkCell,
     rows: Mutex<ParsedRows>,
@@ -1757,7 +1635,6 @@ enum GeometryState {
 }
 
 impl ParseProgress {
-    /// Resets a retired frame's parse state while keeping its backing storage.
     pub(crate) fn reset(
         &mut self,
         buffers: &Arc<crate::support::decode_buffers::DecodeBuffers>,
@@ -1793,12 +1670,6 @@ impl ParseProgress {
         true
     }
 
-    /// Stores one finished unit at its ordinal and publishes how many units
-    /// from the first are now all present.
-    ///
-    /// Tiles parse one after another, so a later tile fills slots before an
-    /// earlier superblock row is complete; the watermark only covers the
-    /// contiguous prefix, which is what the scheduler claims in order.
     pub(super) fn publish_row(
         &self,
         row: ReconRow,
@@ -1821,8 +1692,6 @@ impl ParseProgress {
         Ok(())
     }
 
-    /// Publishes a unit's deblock and tx-skip records; units are pulled in
-    /// order, so the frame's lists stay in leaf order.
     pub(super) fn publish_records(
         &self,
         row: &mut ReconRow,
@@ -1840,7 +1709,6 @@ impl ParseProgress {
         )
     }
 
-    /// Takes the unit at `index`, which a caller may claim exactly once.
     pub(super) fn take_row(
         &self,
         index: usize,
@@ -1851,7 +1719,6 @@ impl ParseProgress {
         self.rows.lock().slots.get_mut(index).and_then(Option::take)
     }
 
-    /// Moves the deblock records published so far into `deblock`.
     pub(super) fn take_deblock_records(&self, deblock: &mut crate::filters::deblock::FrameDeblock) {
         let mut records = self.records.lock();
         let records = &mut *records;
@@ -1861,12 +1728,6 @@ impl ParseProgress {
         );
     }
 
-    /// Moves the parsed records into the frame.
-    ///
-    /// The frame-sized tx-skip list moves whole when the frame has none yet.
-    /// The frontier has drained the deblock lists by now, and their capacity
-    /// is freed: it only ever held records in transit, so a slot keeping it
-    /// would hold its worst frame's backlog for every frame after.
     pub(super) fn append_records(
         &self,
         target: &mut crate::filters::wienerns_lr::FrameFilterRecords,
@@ -1881,7 +1742,6 @@ impl ParseProgress {
         target.append(&mut records);
     }
 
-    /// Lays out an empty slot for each of the frame's units up front.
     pub(super) fn reserve(&self, capacity: usize) -> Result<()> {
         let mut rows = self.rows.lock();
         rows.slots.clear();
@@ -1893,15 +1753,10 @@ impl ParseProgress {
         Ok(())
     }
 
-    /// Hands back the row buffers of a unit that is not published: a tile's
-    /// trailing empty unit, which only the frame's last tile keeps.
     fn recycle_unpublished(&self, row: ReconRow) {
         self.return_row_buffers(row.into_buffers());
     }
 
-    /// Publishes the frame geometry `fill` lays out, which the parser settles
-    /// before its first unit. A retired frame's geometry is laid out over, so
-    /// its tile list keeps its storage.
     pub(super) fn publish_geometry(
         &self,
         fill: impl FnOnce(&mut TileGeometry) -> Result<()>,
@@ -1931,7 +1786,6 @@ impl ParseProgress {
         filled
     }
 
-    /// The published tile geometry, if the parser has reached its first unit.
     pub(super) fn geometry(&self) -> Option<Arc<TileGeometry>> {
         match &*self.geometry.lock() {
             GeometryState::Published(geometry) => Some(Arc::clone(geometry)),
@@ -1939,23 +1793,15 @@ impl ParseProgress {
         }
     }
 
-    /// Releases every waiter and unconsumed parsed unit after a failed pass.
-    ///
-    /// Batches and resolve steps wait on unit thresholds the pass will now
-    /// never reach, so the watermark is driven past all of them.
     pub(crate) fn fail(&self) {
         self.rows.lock().slots.clear();
         self.finished.publish(splot_parallel::WatermarkCell::FAILED);
     }
 
-    /// Whether the entropy pass or its frame has failed.
     pub(super) fn is_failed(&self) -> bool {
         self.finished.current() == splot_parallel::WatermarkCell::FAILED
     }
 
-    /// Lends one unit the decode's spent row buffers, so the decode holds a
-    /// set per unit parsed and not yet committed rather than one per unit of
-    /// every frame in flight.
     fn take_row_buffers(
         &self,
     ) -> (
@@ -1971,7 +1817,6 @@ impl ParseProgress {
         }
     }
 
-    /// The kernels this decode selected, for the bands it opens.
     pub(crate) fn kernels(&self) -> splot_recon::KernelSelection {
         crate::support::decode_buffers::DecodeBuffers::kernels_of(self.buffers.as_ref())
     }
@@ -1982,7 +1827,6 @@ impl ParseProgress {
         }
     }
 
-    /// A spent tile's parse state, whose storage the next tile lays out over.
     pub(super) fn take_parse_state(&self) -> TileParseState {
         self.parse_states()
             .and_then(|mut states| states.pop())
@@ -1995,18 +1839,11 @@ impl ParseProgress {
             .map(|shared| shared.parse_states.lock())
     }
 
-    /// The cell a batch waits on for its own units.
     pub(crate) fn cell(&self) -> &splot_parallel::WatermarkCell {
         &self.finished
     }
 }
 
-/// Settles the frame geometry and publishes it, before anything reads a unit.
-///
-/// The scheduled reconstruction is built from this alone, and it is promoted
-/// while the § 8.2 pass still runs, so this must be called before the walk is
-/// promoted -- not as the pass's first act, which would race it. The raster
-/// numbering needs every tile to start on a superblock.
 pub(crate) fn publish_tile_geometry(
     tiles: &[DecodeTileWorkUnit],
     params: &TileWalkParams,
@@ -2059,7 +1896,6 @@ pub(crate) fn publish_tile_geometry(
 }
 
 impl<'payload> TileParser<SymbolDecoder<'payload>> {
-    /// Opens tile `index` of a scheduled frame of `tiles` tiles.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn scheduled(
         tile: &mut DecodeTileWorkUnit,
@@ -2112,7 +1948,6 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         Ok(parser)
     }
 
-    /// Parses and publishes the next unit, returning whether the tile ended.
     pub(super) fn parse_scheduled_unit(
         &mut self,
         tile: &mut DecodeTileWorkUnit,

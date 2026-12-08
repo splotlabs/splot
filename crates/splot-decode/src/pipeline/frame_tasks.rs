@@ -1,24 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! In-flight frames as row-scheduled stages: a [`SplitFrame`] per single-tile
-//! inter frame, a [`TipFrame`] per TIP output frame, and a [`FinishFrame`]
-//! for the filter phase of a frame the driver walked itself.
-//!
-//! A [`SplitFrame`] runs on the [`RowScheduler`] as eight stages: parse (one
-//! superblock row at a time while within the live-unit budget, publishing a
-//! unit count as it goes), prepare (the temporal
-//! prelude and the per-tile reconstruction state), attach (the filter state
-//! the parse settles last), project (one § 7.9.8 temporal band at a time, at
-//! most one band ahead of the resolve, each when its reference bands are
-//! published), resolve (one projected temporal band at a time), recon (one
-//! batch of superblocks at a time, in order, straight into the frame
-//! workspace), frontier (one superblock row at a time: in-place deblock behind
-//! the lead, then the filter stripes that row releases), and output (the
-//! freeze). Readiness is read from the frame's own counters and from the
-//! cells its references publish; nothing registers a waiter.
-//!
-//! Feature tracking: `INFRA-DECODE-FRAME-PIPELINING`.
+//! In-flight frames as row-scheduled stages: a `SplitFrame` per single-tile inter frame, a `TipFrame` per TIP output frame, and a `FinishFrame` for the filter phase of a frame the driver walked itself.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -56,8 +39,6 @@ const TILE: usize = 9;
 const PROJECT: usize = 10;
 const UNSET_SEQ: u64 = u64::MAX;
 
-/// Structural live-unit budget across in-flight frames before non-oldest frames
-/// pause entropy parsing until commit recycles row buffers.
 const fn parse_unit_budget(threads: usize, units_per_row: core::num::NonZeroUsize) -> usize {
     let rows = if threads > 4 {
         threads.saturating_mul(2)
@@ -76,7 +57,6 @@ enum ParseState<T: SplitSample> {
     Pending(Box<inter::PendingInterWalk>),
 }
 
-/// A sample type the decode driver is typed for below its bit-depth boundary.
 pub(crate) trait SplitSample: SpareFramePlanes + Send + 'static {
     const BIT_DEPTH: BitDepth;
     fn erase(slot: RefFrameSlot<Self>) -> PipelineFrameSlot;
@@ -119,7 +99,6 @@ macro_rules! impl_split_sample {
 impl_split_sample!(u8, Eight, slot_eight, eight, Split8, Tip8, Finish8);
 impl_split_sample!(u16, Ten, slot_ten, ten, Split16, Tip16, Finish16);
 
-/// Concrete handle to an in-flight decode job scheduled onto [`DecoderRowScheduler`].
 #[derive(Clone)]
 pub(crate) enum DecoderWork {
     Split8(Arc<SplitFrame<u8>>),
@@ -175,14 +154,12 @@ impl FrameWork for DecoderWork {
 }
 
 impl DecoderWork {
-    /// Executes one claimed row on the worker's startup-selected backend.
     #[inline]
     pub(crate) fn run_with_backend(&self, backend: SimdBackend, claim: Claim, worker: usize) {
         delegate_work!(self, frame => frame.run_with_backend(backend, claim, worker));
     }
 }
 
-/// What the driver settles for one frame before its parse starts.
 pub(crate) struct SplitFrameInputs<T: SplitSample> {
     pub(crate) records: FrameFilterRecords,
     pub(crate) candidate: DecodePlannedObu,
@@ -201,8 +178,6 @@ pub(crate) struct SplitFrameInputs<T: SplitSample> {
     pub(crate) finish: PendingFinish<T>,
 }
 
-/// The deblock frontier publishes consecutive stripes. Workers claim them
-/// in order and can finish them in any order.
 #[derive(Default)]
 struct FilterStripes {
     published: AtomicUsize,
@@ -225,7 +200,6 @@ impl FilterStripes {
     }
 }
 
-/// One inter frame's row-scheduled state, reused across frames by its slot.
 pub(crate) struct SplitFrame<T: SplitSample> {
     wake: RowWake,
     options: DecodeOptions,
@@ -329,8 +303,6 @@ impl<T: SplitSample> SplitFrame<T> {
         }
     }
 
-    /// Returns the slot's storage to its idle state, or `false` while a
-    /// reader of the last frame still holds part of it.
     fn reset(&mut self) -> bool {
         let _ = self.settle_commit();
         self.tile_jobs.take();
@@ -375,7 +347,6 @@ impl<T: SplitSample> SplitFrame<T> {
         true
     }
 
-    /// Loads one frame into an idle slot. The parse stage becomes claimable.
     fn arm(&mut self, mut inputs: SplitFrameInputs<T>) {
         let (_, mi_cols) = inputs.geometry.mi_dimensions();
         let units_per_row =
@@ -621,17 +592,11 @@ impl<T: SplitSample> SplitFrame<T> {
         Ok(())
     }
 
-    /// Whether frontier row `row` may run: its rows are committed, and the
-    /// final row, which releases the frame's last stripes, also has the
-    /// filter setup the finished parse attaches. Earlier rows deblock while
-    /// the parse runs.
     fn frontier_ready(&self, row: usize) -> bool {
         row < self.closed_rows.load(Ordering::Acquire)
             && (row + 1 < self.stages[FRONTIER].rows() || self.attached.load(Ordering::Acquire))
     }
 
-    /// Whether resolve band `band` may run: its band is projected and the
-    /// parse reached the unit the last resolve run waited for.
     fn resolve_ready(&self, band: usize) -> bool {
         let awaiting = self.awaiting_units.load(Ordering::Acquire);
         (awaiting == 0
@@ -642,15 +607,12 @@ impl<T: SplitSample> SplitFrame<T> {
             && band < self.project.next()
     }
 
-    /// Claims the first resolved batch whose references are published.
     fn claim_precompute(&self, recon: &ScheduledTileRecon<T>) -> Option<usize> {
         self.precompute.claim(|batch| {
             batch < self.resolved_batches.load(Ordering::Acquire) && recon.batch_ready(batch)
         })
     }
 
-    /// Resolves one temporal band; `false` when the parse has not reached
-    /// every unit the band owes, so the row is claimed again later.
     fn resolve(&self, band: usize) -> Result<bool> {
         let recon = self.recon_state()?;
         let (batches, awaiting) = recon.resolve(band)?;
@@ -731,7 +693,6 @@ impl<T: SplitSample> SplitFrame<T> {
         Ok(())
     }
 
-    /// Claims the frame's error before clearing rows or waking dependent workers.
     fn fail(&self, error: DecodeError) {
         if self.failed.swap(true, Ordering::AcqRel) {
             return;
@@ -769,7 +730,6 @@ impl<T: SplitSample> SplitFrame<T> {
         self.notify();
     }
 
-    /// The parse and its tiles: the next frame's parse waits for its CDFs.
     fn claim_critical(&self) -> Option<Claim> {
         if self.failed.load(Ordering::Acquire) || !self.parse_budget_allows() {
             return None;
@@ -848,10 +808,6 @@ impl<T: SplitSample> SplitFrame<T> {
         self.failed.load(Ordering::Acquire) || self.stages[OUTPUT].is_finished()
     }
 
-    /// Runs the claimed row, then the row it released when that one is next
-    /// (a projected band's resolve, a resolved band's first batch or the next
-    /// band, a batch's commit, a commit's frontier row or the next commit),
-    /// without a scan or a wake.
     fn run_with_backend(&self, backend: SimdBackend, mut claim: Claim, worker: usize) {
         loop {
             let outcome = match claim.stage {
@@ -942,7 +898,6 @@ impl<T: SplitSample> SplitFrame<T> {
     }
 }
 
-/// The `D` reusable slots one decode runs its split inter frames through.
 pub(crate) struct SplitFrames<T: SplitSample> {
     slots: Vec<Arc<SplitFrame<T>>>,
     parse: Vec<Arc<inter::ParseProgress>>,
@@ -968,8 +923,6 @@ impl<T: SplitSample> SplitFrames<T> {
         }
     }
 
-    /// Frees the next slot and its parse progress, waiting for its previous
-    /// frame to finish and release the storage other frames borrowed from it.
     pub(crate) fn reserve(
         &mut self,
         rows: &DecoderRowScheduler,
@@ -999,8 +952,6 @@ impl<T: SplitSample> SplitFrames<T> {
         (index, Arc::clone(parse))
     }
 
-    /// Loads one frame into the slot [`Self::reserve`] freed and hands it to
-    /// the scheduler.
     pub(crate) fn push(
         &mut self,
         rows: &DecoderRowScheduler,
@@ -1018,17 +969,12 @@ impl<T: SplitSample> SplitFrames<T> {
         Ok(())
     }
 
-    /// Waits for every slot's frame to finish.
     pub(crate) fn drain(&mut self, rows: &DecoderRowScheduler) {
         for slot in &mut self.slots {
             rows.wait(|| Arc::strong_count(slot) == 1);
         }
     }
 
-    /// Resets every finished slot now instead of at its next reuse, so the
-    /// reference handles it keeps stop pinning the driver's frame entries.
-    /// A slot can hold storage another finished slot borrowed, so the passes
-    /// repeat until one resets no more slots.
     fn retire_idle(&mut self) {
         let mut idle = 0;
         loop {
@@ -1046,7 +992,6 @@ impl<T: SplitSample> SplitFrames<T> {
     }
 }
 
-/// What the driver settles for one `TIP_FRAME_AS_OUTPUT` frame.
 pub(crate) struct TipFrameInputs<T: SplitSample> {
     pub(crate) candidate: DecodePlannedObu,
     pub(crate) core: Arc<FrameHeaderCore>,
@@ -1066,17 +1011,9 @@ const TIP_FINISH: usize = 1;
 const TIP_PROJECT: usize = 2;
 const TIP_BAND: usize = 3;
 
-/// One TIP output frame as row-scheduled stages: the header products, the
-/// projection of each motion-field band once the references published that
-/// band of their fields, the bands' motion (any order, concurrently, each
-/// admitted once its band is projected and its references published the rows
-/// it reads, each predicting its samples; the last band of a row publishes
-/// that row of the field the next TIP frame projects), and the deblock plus
-/// freeze.
 pub(crate) struct TipFrame<T: SplitSample> {
     wake: RowWake,
     options: DecodeOptions,
-    /// Set when the stages run on the driver, which predicts bands in place.
     inline: bool,
     spares: Arc<inter::TipSpares>,
     stages: [Stage; 3],
@@ -1085,13 +1022,9 @@ pub(crate) struct TipFrame<T: SplitSample> {
     inputs: Mutex<Option<TipFrameInputs<T>>>,
     core: OnceLock<Arc<FrameHeaderCore>>,
     sequence: OnceLock<Arc<SequenceHeader>>,
-    /// Taken by the stage that last reads them, so the handles they share
-    /// retire before the slot is reused.
     reference: RwLock<Option<inter::InterReferenceState<T>>>,
     entropy: Mutex<Option<inter::EntropyDependencies>>,
     motion_deps: Mutex<Option<RefSlots<Option<inter::MotionFieldHandle>>>>,
-    /// Each band's reference rows, set when its motion-field band is
-    /// projected; empty when the bands run in place.
     band_bounds: OnceLock<Vec<OnceLock<inter::RowReferenceBounds>>>,
     work: RwLock<Option<inter::TipOutputStages<T>>>,
     motion: Mutex<Option<inter::MotionFieldHandle>>,
@@ -1231,8 +1164,6 @@ impl<T: SplitSample> TipFrame<T> {
         Ok(())
     }
 
-    /// Projects motion-field band `index` and records the reference rows of
-    /// the bands in it.
     fn project(&self, backend: SimdBackend, index: usize) -> Result<()> {
         let (Some(core), Some(bounds)) = (self.core.get(), self.band_bounds.get()) else {
             return Err(inter::invalid_inter_tile_scheduling_state());
@@ -1278,7 +1209,6 @@ impl<T: SplitSample> TipFrame<T> {
         Ok(())
     }
 
-    /// Claims the first band [`band_admitted`] admits.
     fn claim_band(&self) -> Option<Claim> {
         let (Some(core), Some(bounds)) = (self.core.get(), self.band_bounds.get()) else {
             return None;
@@ -1319,7 +1249,6 @@ impl<T: SplitSample> TipFrame<T> {
         self.wake.notify();
     }
 
-    /// The init, which settles the CDFs the next frame's parse loads.
     fn claim_critical(&self) -> Option<Claim> {
         if self.failed.load(Ordering::Acquire) || self.stages[TIP_INIT].is_finished() {
             return None;
@@ -1371,8 +1300,6 @@ impl<T: SplitSample> TipFrame<T> {
         self.failed.load(Ordering::Acquire) || self.stages[TIP_FINISH].is_finished()
     }
 
-    /// Runs the claimed row, then a band the projection admitted or the
-    /// finish the last band released, without a scan or a wake.
     fn run_with_backend(&self, backend: SimdBackend, mut claim: Claim, _worker: usize) {
         loop {
             let outcome = match claim.stage {
@@ -1405,9 +1332,6 @@ impl<T: SplitSample> TipFrame<T> {
     }
 }
 
-/// Whether TIP band `band` may run: its motion-field band is projected and
-/// the references published every row it reads. Bands that run in place have
-/// no bounds and are always admitted.
 fn band_admitted<T: SplitSample>(
     reference: &RwLock<Option<inter::InterReferenceState<T>>>,
     bounds: &[OnceLock<inter::RowReferenceBounds>],
@@ -1428,7 +1352,6 @@ fn band_admitted<T: SplitSample>(
     })
 }
 
-/// Reserves the pending frame and product handles published by one TIP job.
 pub(crate) fn reserve_tip_output<T: SpareFramePlanes>(
     core: &FrameHeaderCore,
     sequence: &SequenceHeader,
@@ -1446,8 +1369,14 @@ pub(crate) fn reserve_tip_output<T: SpareFramePlanes>(
 )> {
     let geometry = inter::FrameDecodeGeometry::new(core, sequence, bit_depth, false)?;
     let motion = frames.reserve_motion(geometry.motion_layout())?;
-    let (slot, finish) =
-        super::inflight::reserve_pending_slot(geometry.info(), erase, ring, frames, frame_index)?;
+    let (slot, finish) = super::inflight::reserve_pending_slot(
+        geometry.info(),
+        core.refresh_frame_flags != Some(0),
+        erase,
+        ring,
+        frames,
+        frame_index,
+    )?;
     let products = frames.reserve_products()?;
     Ok((slot, finish, geometry, products, motion))
 }
@@ -1457,9 +1386,6 @@ const FINISH_ADVANCE: usize = 1;
 const FINISH_OUTPUT: usize = 2;
 const FINISH_FILTER: usize = 3;
 
-/// The filter phase of a frame the driver walked itself: the setup, the
-/// deblock advancing one stripe at a time and releasing that stripe's filter
-/// job, the filter stripes (any order, concurrently), and the freeze.
 pub(crate) struct FinishFrame<T: SplitSample> {
     wake: RowWake,
     stages: [Stage; 3],
@@ -1476,7 +1402,6 @@ pub(crate) struct FinishFrame<T: SplitSample> {
     frontier: Mutex<Option<OwnedFilterFrontier<T>>>,
     filter_jobs: Mutex<Vec<Option<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>>>,
     filter_error: Mutex<Option<DecodeError>>,
-    /// The emptied setup shell of the last frame, reused by the next.
     filter_shell: Mutex<Option<crate::filters::wienerns_lr::recon::OwnedFilterShell<T>>>,
 }
 
@@ -1637,7 +1562,6 @@ impl<T: SplitSample> FinishFrame<T> {
     }
 }
 
-/// A growable pool of reusable frame slots, bounded by the in-flight ring.
 pub(crate) struct WorkPool<W> {
     slots: Vec<Arc<W>>,
 }
@@ -1649,7 +1573,6 @@ impl<W> Default for WorkPool<W> {
 }
 
 impl<W> WorkPool<W> {
-    /// The index of an idle slot reset for reuse, or of a new one.
     fn reserve(&mut self, make: impl FnOnce() -> W, reset: impl Fn(&mut W) -> bool) -> usize {
         let idle = self
             .slots
@@ -1677,8 +1600,6 @@ impl<W> WorkPool<W> {
     }
 }
 
-/// The decode state of one sample type: the driver's inter scratch, the split
-/// inter frames, and the reusable TIP output and finish works.
 pub(crate) struct SamplePools<T: SplitSample> {
     pub(super) scratch: inter::InterDecodeScratch<T>,
     pub(super) split: SplitFrames<T>,
@@ -1721,7 +1642,6 @@ fn release_idle<W>(slots: &mut [Arc<W>], reset: impl Fn(&mut W) -> bool) {
     }
 }
 
-/// The per-sample-type decode state of one decode, initialized on demand per bit depth.
 pub(crate) struct RowPools {
     depth: usize,
     threads: usize,
@@ -1741,8 +1661,6 @@ impl RowPools {
         }
     }
 
-    /// Returns a harvested frame's filter records to the scratch of its
-    /// sample type.
     pub(crate) fn recycle_frame_filter_records(
         &mut self,
         slot: &PipelineFrameSlot,
@@ -1762,7 +1680,6 @@ impl RowPools {
         }
     }
 
-    /// Releases what the finished split frames of initialized sample types still hold.
     pub(crate) fn retire_idle(&mut self) {
         if let Some(eight) = &mut self.eight {
             eight.release_idle();
@@ -1772,7 +1689,6 @@ impl RowPools {
         }
     }
 
-    /// Hands one TIP output frame to the scheduler, or decodes it inline.
     pub(crate) fn push_tip<T: SplitSample>(
         &mut self,
         backend: SimdBackend,
@@ -1813,7 +1729,6 @@ impl RowPools {
         }
     }
 
-    /// Hands one walked frame's filter phase to the scheduler, or runs it inline.
     pub(crate) fn push_finish<T: SplitSample>(
         &mut self,
         backend: SimdBackend,
@@ -1839,7 +1754,6 @@ impl RowPools {
         Ok(())
     }
 
-    /// Waits for every work in every initialized pool to finish.
     pub(crate) fn drain(&mut self, rows: &DecoderRowScheduler) {
         if let Some(eight) = &mut self.eight {
             eight.drain(rows);
@@ -1855,8 +1769,6 @@ impl RowPools {
     }
 }
 
-/// Runs filter stripe `stripe` of `jobs`; the first stripe error is kept in
-/// `error` to fail the frame's output.
 fn run_filter_stripe<T: SplitSample>(
     backend: SimdBackend,
     jobs: &Mutex<Vec<Option<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>>>,

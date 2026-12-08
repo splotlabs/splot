@@ -56,18 +56,6 @@ pub fn temporal_motion_block(
     )
 }
 
-/// One frame's AV2 § 7.9 motion field while its parse units are still landing.
-///
-/// A unit writes cells no other unit touches — units are superblock or tile
-/// aligned and a field cell covers 8x8 luma — so a unit folds its records in as
-/// soon as they are all derived, whatever order the units finish in. Only the
-/// order *inside* a unit matters, and every caller keeps it.
-///
-/// A frame that names its unit count publishes the field through its handle the
-/// moment the last unit lands. Units whose records the prepass derives in full
-/// land there, so a frame's motion field can publish at the end of its prepass
-/// instead of at the end of its ordered pixel commit, which is what lets the
-/// next frame's § 7.9 prelude start while this one is still committing.
 #[derive(Debug)]
 pub(super) struct MotionFieldUnits {
     field: Mutex<Option<TemporalMotionField>>,
@@ -84,7 +72,6 @@ struct MotionBandUnits {
 }
 
 impl MotionFieldUnits {
-    /// Collects one frame's units and leaves the field for the caller to take.
     pub(super) fn new(field: TemporalMotionField) -> Self {
         Self {
             field: Mutex::new(Some(field)),
@@ -96,8 +83,6 @@ impl MotionFieldUnits {
         }
     }
 
-    /// Collects `units` units and publishes the field once the last one lands.
-    ///
     pub(super) fn publishing(
         field: TemporalMotionField,
         units: usize,
@@ -114,8 +99,6 @@ impl MotionFieldUnits {
         self.field.get_mut().take();
     }
 
-    /// Collects units into `field` with nothing to publish, for a caller that
-    /// takes the field with [`Self::take_field`].
     pub(super) fn reset(&mut self, field: TemporalMotionField) {
         self.retire();
         *self.field.get_mut() = Some(field);
@@ -125,7 +108,6 @@ impl MotionFieldUnits {
         self.units_per_row = 0;
     }
 
-    /// Takes the collected field, or `None` once it has been taken.
     pub(super) fn take_field(&self) -> Option<TemporalMotionField> {
         self.locked().take()
     }
@@ -161,7 +143,6 @@ impl MotionFieldUnits {
         Ok(())
     }
 
-    /// Folds one run of records into the field, in the caller's own order.
     pub(super) fn fold(&self, records: &[TemporalMotionBlock]) {
         if records.is_empty() {
             return;
@@ -171,7 +152,6 @@ impl MotionFieldUnits {
         }
     }
 
-    /// Folds one source unit into its exclusive full-width row-band owner.
     pub(super) fn fold_unit(
         &self,
         ordinal: usize,
@@ -190,7 +170,6 @@ impl MotionFieldUnits {
         Ok(())
     }
 
-    /// Reports that every record of one unit has been folded in.
     pub(super) fn unit_landed(&self) {
         let Some(handle) = self.handle.as_ref() else {
             return;
@@ -203,8 +182,6 @@ impl MotionFieldUnits {
         }
     }
 
-    /// Settles one unit and publishes its source superblock-row band when the
-    /// last horizontal unit in that row lands.
     pub(super) fn unit_landed_for(&self, ordinal: usize) {
         if self.bands.is_empty() {
             self.unit_landed();
@@ -237,7 +214,6 @@ impl MotionFieldUnits {
         handle.publish_whole_from_bands();
     }
 
-    /// Takes the field, or an empty one once it has been published.
     pub(super) fn into_field(self) -> TemporalMotionField {
         self.field
             .into_inner()

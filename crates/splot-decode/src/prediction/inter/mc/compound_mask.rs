@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Compound blocks that blend through a mask: the § 7.13.3.27 wedge, the
-//! § 7.13.3.28 difference weight, and the § 7.13.3.14 implicit mask of a
-//! COMPOUND_AVERAGE plane at the frame edge. A plane predicts both
-//! references (`i16` at eight bits in `u8` frames, else `i32`) and blends
-//! them with one kernel call; the luma difference-weight call also writes the
-//! chroma mask.
+//! Compound blocks that blend through a mask: the § 7.13.3.27 wedge, the § 7.13.3.28 difference weight, and the § 7.13.3.14 implicit mask of a COMPOUND_AVERAGE plane at the frame edge.
 
 use std::cell::Cell;
 
@@ -19,16 +14,12 @@ use splot_recon::{
 };
 
 use super::super::mv_scaling::PlaneScaling;
-use super::compound_average::predict_unscaled_or_two_call;
 use super::{
-    CompoundBlend, CompoundMcBlock, RecycledMcSamples, compound_average_weights_are_uniform,
-    mc_planes, predict_plane, translational_compound_plane,
+    CompoundBlend, CompoundMcBlock, compound_average_weights_are_uniform, grown, mc_planes,
+    predict_compound_average_into, predict_plane, translational_compound_plane, write_plane,
 };
 use crate::Result;
 
-/// The two predictors of a plane and the plane's mask, which the chroma
-/// planes of a difference-weight block read from the luma call; buffers
-/// only grow.
 #[derive(Default)]
 struct Scratch {
     preds: [Vec<i16>; 2],
@@ -47,15 +38,12 @@ fn with_scratch<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
     result
 }
 
-/// The predictors of one plane, `w` samples per row.
 #[derive(Clone, Copy)]
 enum Preds<'a> {
     Narrow([&'a [i16]; 2]),
     Wide([&'a [i32]; 2]),
 }
 
-/// Where a plane lies: its size and subsampling, the reference starts, and
-/// the plane size of the frame (for the implicit mask).
 pub(super) struct PlaneLayout {
     pub(super) plane: PlaneId,
     pub(super) size: (usize, usize),
@@ -65,8 +53,6 @@ pub(super) struct PlaneLayout {
     pub(super) frame: (usize, usize),
 }
 
-/// Predicts a compound block without warp or motion grid and returns
-/// `true`; returns `false` without writing for a warp block.
 pub(super) fn predict<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
@@ -140,34 +126,49 @@ fn predict_planes<T: ReconSample>(
             )
         {
             write_plane(backend, sink, plane, target, |output, stride| {
-                predict_unscaled_or_two_call(backend, &translation, cwp_weight, output, stride)
+                Ok(predict_compound_average_into(
+                    backend,
+                    &translation.plane,
+                    &translation.params,
+                    cwp_weight,
+                    None,
+                    None,
+                    output,
+                    stride,
+                )?)
             })?;
             continue;
         }
         let len = w * h;
         let views = geometry.views.iter().zip(&translation.params);
         let preds = if narrow {
-            let [pred0, pred1] = &mut scratch.preds;
-            let preds = [grown(pred0, len), grown(pred1, len)];
-            for (pred, (view, params)) in preds.into_iter().zip(views) {
+            for (pred, (view, params)) in scratch.preds.iter_mut().zip(views) {
                 subpel_predict_block_compound_intermediate_into_with(
-                    backend, view, params, None, pred, w,
+                    backend,
+                    view,
+                    params,
+                    None,
+                    grown(pred, len),
+                    w,
                 )?;
             }
             Preds::Narrow([&scratch.preds[0][..len], &scratch.preds[1][..len]])
         } else {
-            let [pred0, pred1] = &mut scratch.wide;
-            let preds = [grown(pred0, len), grown(pred1, len)];
-            for (pred, (view, params)) in preds.into_iter().zip(views) {
+            for (pred, (view, params)) in scratch.wide.iter_mut().zip(views) {
                 subpel_predict_block_compound_intermediate_into_with(
-                    backend, view, params, None, pred, w,
+                    backend,
+                    view,
+                    params,
+                    None,
+                    grown(pred, len),
+                    w,
                 )?;
             }
             Preds::Wide([&scratch.wide[0][..len], &scratch.wide[1][..len]])
         };
         let mask = &mut scratch.mask;
         write_plane(backend, sink, plane, target, |output, stride| {
-            blend_plane(
+            Ok(blend_plane(
                 backend,
                 block,
                 &layout,
@@ -175,14 +176,12 @@ fn predict_planes<T: ReconSample>(
                 mask,
                 (output, stride),
                 bit_depth,
-            )
+            )?)
         })?;
     }
     Ok(())
 }
 
-/// Blends a non-average plane of a warp compound block, whose `i32`
-/// predictors the warp kernels made, into `output`.
 pub(super) fn blend_warp_plane<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     block: &CompoundMcBlock<'_, T>,
@@ -205,9 +204,6 @@ pub(super) fn blend_warp_plane<T: ReconSample>(
     })
 }
 
-/// Makes the mask of the plane and blends `preds` with it into `output`. The
-/// luma plane of a difference-weight block makes the chroma mask in `mask`
-/// instead, which its chroma planes then read.
 fn blend_plane<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     block: &CompoundMcBlock<'_, T>,
@@ -266,14 +262,13 @@ fn blend_plane<T: ReconSample>(
                 Ok(())
             }
             Preds::Wide(preds) => {
-                let shape = (inverse, bit_depth);
                 blend_diff_weighted_wide_with(
                     backend,
                     output,
                     stride,
                     preds,
                     (w, h),
-                    shape,
+                    (inverse, bit_depth),
                     chroma_mask,
                 );
                 Ok(())
@@ -303,30 +298,6 @@ const fn unsupported<T: ReconSample>(bit_depth: BitDepth) -> ReconError {
     }
 }
 
-/// Runs `predict` on the target of `rect`, or on a staged block that is
-/// then written, when the frame edge clips the target.
-fn write_plane<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    sink: &mut CurrentFrameSurface<'_, '_, T>,
-    plane: PlaneId,
-    rect: PlaneRect,
-    predict: impl FnOnce(&mut [T], usize) -> splot_recon::Result<()>,
-) -> Result<()> {
-    if let Some((output, stride)) = sink.rect_mut(plane, rect) {
-        return Ok(predict(output, stride)?);
-    }
-    let mut staged = RecycledMcSamples::<T>::take();
-    staged.clear();
-    staged.resize(rect.width() * rect.height(), T::default());
-    predict(&mut staged, rect.width())?;
-    Ok(sink.write_rect_with(backend, plane, rect, &staged, rect.width())?)
-}
-
-/// The § 7.13.3.14 `get_mask` of each sample times 32, row by row: 64 where
-/// only reference 0 reads inside the `frame` plane, 0 where only reference 1
-/// does, else 32. The references are unscaled, so each reads a run of
-/// columns of a row inside the frame: the first row of each band of rows
-/// that the same references read is four fills, and the band copies it.
 fn implicit_mask_map(
     mask: &mut [u8],
     w: usize,
@@ -361,13 +332,6 @@ fn implicit_mask_map(
         }
         row = end;
     }
-}
-
-fn grown<V: Copy + Default>(buffer: &mut Vec<V>, len: usize) -> &mut [V] {
-    if buffer.len() < len {
-        buffer.resize(len, V::default());
-    }
-    &mut buffer[..len]
 }
 
 #[cfg(test)]

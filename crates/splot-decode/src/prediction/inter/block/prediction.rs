@@ -5,9 +5,6 @@ use super::*;
 use crate::pipeline::reconstruct::IntraEdgeAvailability;
 use splot_recon::CurrentFrameSurface;
 
-/// § 7.11.3.1 disables compound chroma prediction in two cases: the § 5.20.4
-/// `sub8x8Inter` mismatch between the block and its chroma reference, and any
-/// thin 4xN / Nx4 block. TIP is excluded by its own caller.
 pub(super) fn sub8x8_chroma_disables_compound(
     luma_size: BlockSize,
     chroma_size: BlockSize,
@@ -15,8 +12,6 @@ pub(super) fn sub8x8_chroma_disables_compound(
     luma_size.index() != chroma_size.index() || is_thin_4xn_nx4_block(luma_size)
 }
 
-/// § 7.11.3.1 `is_thin_4xn_nx4_block`: a block with a four-sample side whose
-/// long side reaches 16.
 fn is_thin_4xn_nx4_block(size: BlockSize) -> bool {
     let (width, height) = (size.width_samples(), size.height_samples());
     width.min(height) == 4 && width.max(height) >= 16
@@ -152,8 +147,6 @@ pub(super) fn reconstruct_placed_inter_block<T: ReconSample>(
     Ok(())
 }
 
-/// Predicts one deferable inter block (no interintra, no BAWP, no
-/// current-frame reads, no refined motion) into `sink`.
 #[inline]
 pub(super) fn reconstruct_pure_inter_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
@@ -173,10 +166,6 @@ pub(super) fn reconstruct_pure_inter_block<T: ReconSample>(
     )
 }
 
-/// Predicts the compound block `placed` that refines its motion (§ 7.13.3.3
-/// refine-MV, § 7.13.3.8 optical flow) in one pass: the luma motion of every
-/// unit into `units`, then `records` from it (§ 7.22), then with `predict`
-/// every plane from it into `sink`.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn predict_refined_inter_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,

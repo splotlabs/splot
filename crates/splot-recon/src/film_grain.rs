@@ -2,18 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 § 7.21.7 display film-grain synthesis.
-//!
-//! The § 7.21.7.5 noise image is never materialized: each noise stripe is
-//! built, blended with its predecessor's overlap rows and added to the output
-//! rows it covers before the next stripe replaces the older buffer. Output
-//! rows start as copies of the source rows and take their noise in place;
-//! chroma reads the untouched source luma, as § 7.21.7.5 adds luma noise last.
-//!
-//! Every plane resolves its 256-entry `ScalingLut` once per frame so SIMD
-//! table lookups run directly over sample vectors (interpolating adjacent
-//! entries at 10 bits). At 8 and 10 bits the scaled noise fits `i16` lanes:
-//! a table value is at most 255 and the grain lies in `GrainMin..=GrainMax`,
-//! so `|scale * noise| <= 32640` at 8 bits.
 
 use fearless_simd::{Simd, i16x8, i16x16, i16x32, i32x8, prelude::*, u8x16, u8x32, u16x16};
 
@@ -40,13 +28,9 @@ struct ActiveFilmGrain<'a> {
     grain_seed: u16,
 }
 
-/// Applies AV2 § 7.21.7 display film grain to a decoded frame using the
-/// runtime-selected SIMD backend.
-///
+/// Applies AV2 § 7.21.7 display film grain to a decoded frame using the runtime-selected SIMD backend.
 /// # Errors
-///
-/// Returns [`ReconError`](crate::ReconError) if the synthesized frame geometry
-/// or sample representation cannot be constructed.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn apply_film_grain<T: ReconSample>(
     frame: &DecodedFrame<T>,
     model: &FilmGrainModel,
@@ -65,12 +49,9 @@ pub fn apply_film_grain<T: ReconSample>(
     )
 }
 
-/// [`apply_film_grain`] using the caller's startup-selected static
-/// SIMD backend `backend`.
-///
+/// `apply_film_grain` using the caller's startup-selected static SIMD backend `backend`.
 /// # Errors
-///
-/// See [`apply_film_grain`].
+/// Returns an error on invalid parameters, geometry, or storage.
 #[inline(never)]
 pub fn apply_film_grain_into_with<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
@@ -242,7 +223,6 @@ impl<T: ReconSample> GrainDestination<T> {
         Self { samples, stride }
     }
 
-    /// Appends a copy of `source` as the next row and returns it for its noise.
     fn push_row(&mut self, source: &[T]) -> &mut [T] {
         let start = self.samples.len();
         self.samples.append_samples(source); // splot-copy-ok: a film-grain output row starts as its source row
@@ -261,12 +241,9 @@ fn plane_from_visible<T: ReconSample>(
     Plane::from_buf(size, destination.stride, rect, destination.samples)
 }
 
-/// How one plane takes its noise; planes without one pass through unchanged.
 struct PlaneNoise {
     lut: ScaleLut,
     max: i32,
-    /// § 7.21.7.5 `merged` weights and offset of a chroma plane that does not
-    /// scale from luma.
     mix: Option<ChromaMix>,
 }
 
@@ -277,7 +254,6 @@ struct ChromaMix {
     offset: i32,
 }
 
-/// Per-row working storage shared by every plane.
 struct RowScratch {
     noise: Vec<i16>,
     index: Vec<i16>,
@@ -490,8 +466,6 @@ fn plane_noise(
     })
 }
 
-/// Single-byte packed `(scale - min_s, delta - min_d)` table for 9/10-bit
-/// curves whose scale span and adjacent-entry delta span fit together in 8 bits.
 #[derive(Clone, Copy)]
 pub(super) struct PackedScaleLut {
     pub(super) bytes: [u8; 256],
@@ -500,30 +474,19 @@ pub(super) struct PackedScaleLut {
     pub(super) s_bits: u8,
 }
 
-/// Exhaustive representation of a plane's `scale_lut` (§ 7.21.7.5).
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Bytes is the common 8/10-bit variant and stays inline to avoid per-plane heap allocation"
-)]
+#[expect(clippy::large_enum_variant)]
 pub(super) enum ScaleTable {
-    /// Constant `0..=255` scale value across the entire plane.
     Flat(u8),
-    /// Compact 256-byte table (`bit_depth <= 10`, `coarse[256] == coarse[255]`,
-    /// entries in `0..=255`), plus an optional single-lookup packed table for
-    /// 9/10-bit curves whose value and delta spans fit together in 8 bits.
     Bytes {
         table: [u8; 256],
         packed: Option<PackedScaleLut>,
     },
-    /// Four 256-byte native-endian planes of `coarse[..256]` and `coarse[256]`
-    /// cached once per frame for planes requiring 32-bit scaling.
     Wide {
         planes: Box<[[u8; 256]; 4]>,
         tail: i32,
     },
 }
 
-/// A plane's `scale_lut` (§ 7.21.7.5) ready for SIMD evaluation.
 struct ScaleLut {
     table: ScaleTable,
     bit_depth: u8,
@@ -599,12 +562,6 @@ impl ScaleLut {
     }
 }
 
-/// § 7.21.7.5 `merged` scaling index of each chroma sample of a row.
-///
-/// # Errors
-///
-/// Returns [`ReconError::BufferLengthMismatch`] when `luma` does not reach
-/// the luma sample of the last chroma column.
 fn chroma_index_row<S: Simd, T: ReconSample>(
     simd: S,
     index: &mut [i16],
@@ -631,8 +588,6 @@ fn chroma_index_row<S: Simd, T: ReconSample>(
     Ok(())
 }
 
-/// The last `N` of `values`, or all of them zero-padded when fewer: the
-/// final group of a row that ends inside a group, overlapping the one before.
 #[inline]
 fn last_group<T: Copy + Default, const N: usize>(values: &[T]) -> [T; N] {
     values
@@ -641,8 +596,6 @@ fn last_group<T: Copy + Default, const N: usize>(values: &[T]) -> [T; N] {
         .unwrap_or_else(|| crate::sample_range::zero_padded_group(values))
 }
 
-/// Stores the group `store` writes over the last `N` of `values`, or its low
-/// lanes over all of them when fewer.
 #[inline]
 fn store_last_group<T: Copy + Default, const N: usize>(
     values: &mut [T],
@@ -657,11 +610,9 @@ fn store_last_group<T: Copy + Default, const N: usize>(
     }
 }
 
-/// Samples a lane kernel loads and stores as `i16` lanes.
 trait GrainLanes: Copy + Default {
     fn load16<S: Simd>(simd: S, samples: &[Self; 16]) -> i16x16<S>;
     fn load32<S: Simd>(simd: S, samples: &[Self; 32]) -> (i16x16<S>, i16x16<S>);
-    /// Stores lanes already clamped to the sample range.
     fn store32<S: Simd>(low: i16x16<S>, high: i16x16<S>, samples: &mut [Self; 32]);
 }
 
@@ -709,12 +660,6 @@ impl GrainLanes for u16 {
     }
 }
 
-/// Lane-group [`chroma_index_row`] over a `luma` row that reaches the luma
-/// sample of the last column. Indices are at most `max_index`, below `2^15`.
-/// A row that ends inside a group, or whose odd luma width leaves the last
-/// group without its final luma sample, ends on one more group over its last
-/// 16 columns; a shorter row takes one padded group. That group repeats a
-/// missing final luma sample, the clamp of § 7.21.7.5 `lumaNextX`.
 #[inline]
 fn chroma_index_lanes<S: Simd, L: GrainLanes>(
     simd: S,
@@ -794,11 +739,9 @@ pub(crate) struct NoiseParams {
     shift: u8,
     min: i32,
     max: i32,
-    /// The bit depth less 8: the low noise bits [`add_noise_vector`] scales apart.
     extra_bits: u8,
 }
 
-/// Ensures `max` fits in the target sample storage `T`.
 fn validate_noise_max<T: ReconSample>(max: i32) -> Result<()> {
     let value = u16::try_from(max).map_err(|_| ReconError::ArithmeticOverflow {
         context: "film grain sample maximum",
@@ -813,11 +756,7 @@ fn validate_noise_max<T: ReconSample>(max: i32) -> Result<()> {
     Ok(())
 }
 
-/// Adds the scaled noise to one output row in place.
-#[expect(
-    clippy::inline_always,
-    reason = "keep the row in the selected SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(crate) fn add_noise_row<S: Simd, T: ReconSample, const WIDE: bool>(
     simd: S,
@@ -835,12 +774,7 @@ pub(crate) fn add_noise_row<S: Simd, T: ReconSample, const WIDE: bool>(
     Ok(())
 }
 
-/// Adds grain using the same rounding and saturation for a half or full group.
-/// The product stays in `i16` lanes: a scale is at most 255, and the noise of
-/// a depth past 8 bits splits into its top 8 bits and its `extra_bits` low
-/// bits, whose scaled parts sum to `Floor(scale * noise / 2^extra_bits)`. The
-/// shift before the rounding keeps the last sum in `i16` too.
-#[expect(clippy::inline_always, reason = "shared vector noise arithmetic")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn add_noise_vector<S, V>(simd: S, orig: V, scale: V, noise: V, params: NoiseParams) -> V
 where
@@ -861,15 +795,7 @@ where
     )
 }
 
-/// Lane-group [`add_noise_row`]. The wide backend processes all 32 samples
-/// in the group together. A row that ends inside a group takes one more
-/// group over its last 32 samples, or one padded group for a shorter row,
-/// copied from the source samples before the full groups update theirs and
-/// stored last: the samples both groups cover take the same value from each.
-#[expect(
-    clippy::inline_always,
-    reason = "keep the row in the selected SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn add_noise_lanes<S: Simd, L: GrainLanes, const WIDE: bool>(
     simd: S,
@@ -918,8 +844,6 @@ fn add_noise_lanes<S: Simd, L: GrainLanes, const WIDE: bool>(
     });
 }
 
-/// The § 7.21.7.5 vertical overlap of two noise rows, exact in `i16` lanes
-/// since `|grain| <= 512` and the weights sum to at most 45.
 fn blend_noise_row<S: Simd>(
     simd: S,
     output: &mut [i16],
@@ -1021,8 +945,6 @@ fn init_scaling_lut(points: &[FilmGrainScalingPoint], lut: &mut [i32; SCALING_LU
     lut[256] = lut[255];
 }
 
-/// One § 7.21.7.5 `noiseStripe`: per plane `(lumaSize + 2) >> subY` rows of
-/// `widths[plane]` samples, stored contiguously in `samples`.
 struct Stripe {
     samples: Vec<i16>,
     offsets: [usize; 4],
@@ -1088,13 +1010,13 @@ fn fill_stripe<S: Simd>(
     let mut block_x = 0usize;
     while block_x < half_width {
         let offset_y = (rng.get(9) * (3 - block_size)) >> 6;
-        let _ = rng.get(1);
-        let _ = rng.get(1);
-        let _ = rng.get(1);
+        for _ in 0..3 {
+            let _ = rng.get(1);
+        }
         let offset_x = (rng.get(9) * (3 - block_size)) >> 6;
-        let _ = rng.get(1);
-        let _ = rng.get(1);
-        let _ = rng.get(1);
+        for _ in 0..3 {
+            let _ = rng.get(1);
+        }
         for plane in (0..stripe.plane_count).filter(|&plane| active[plane]) {
             fill_stripe_plane(
                 simd,
@@ -1140,18 +1062,18 @@ fn fill_stripe_plane<S: Simd>(
     };
     let block_height = (luma_size + 2) >> plane_sub_y;
     let block_width = (luma_size + 2) >> plane_sub_x;
-    let (template, template_width) = template_plane(templates, plane);
-    let dst_col = if plane_sub_x == 0 {
-        block_x * 2
-    } else {
-        block_x
+    let (template, template_width) = match plane {
+        0 => (&templates.y[..], LUMA_GRAIN_WIDTH),
+        1 => (&templates.cb[..], templates.chroma_width),
+        _ => (&templates.cr[..], templates.chroma_width),
     };
-    let blended_cols = if !grain.model.overlap_flag || block_x == 0 {
-        0
+    let dst_col = block_x << (1 - plane_sub_x);
+    let blend: &'static [[i16; 2]] = if !grain.model.overlap_flag || block_x == 0 {
+        &[]
     } else if plane_sub_x == 0 {
-        2
+        &[[27, 17], [17, 27]]
     } else {
-        1
+        &[[23, 22]]
     };
     let block = GrainBlock {
         template,
@@ -1160,11 +1082,7 @@ fn fill_stripe_plane<S: Simd>(
         stripe_width: stripe.widths[plane],
         target: dst_col,
         rows: block_height,
-        blend: match blended_cols {
-            0 => &[],
-            _ if plane_sub_x == 0 => &[[27, 17], [17, 27]],
-            _ => &[[23, 22]],
-        },
+        blend,
         range: (grain_min as i16, grain_max as i16),
     };
     let target = stripe.plane_mut(plane);
@@ -1176,9 +1094,6 @@ fn fill_stripe_plane<S: Simd>(
     }
 }
 
-/// One grain block of a noise stripe: `rows` template rows from `source` to
-/// stripe column `target`, the leading columns blended with what the
-/// previous block left there.
 struct GrainBlock<'a> {
     template: &'a [i16],
     template_width: usize,
@@ -1186,16 +1101,11 @@ struct GrainBlock<'a> {
     stripe_width: usize,
     target: usize,
     rows: usize,
-    /// `[old, new]` weights of the leading overlap columns, at most two.
     blend: &'static [[i16; 2]],
     range: (i16, i16),
 }
 
 impl GrainBlock<'_> {
-    /// Copies the block with its § 7.21.7.5 width as a constant, so each row
-    /// copy inlines. The overlap columns of a row are the leading lanes of
-    /// one multiply-add over interleaved old and new samples: a lane past
-    /// them takes weights `[0, 32]`, which return the new sample.
     #[inline]
     fn copy<S: Simd, const WIDTH: usize>(&self, simd: S, stripe: &mut [i16]) {
         splot_core::in_scope!(simd, {
@@ -1235,14 +1145,6 @@ impl GrainBlock<'_> {
                 }
             }
         });
-    }
-}
-
-fn template_plane(templates: &GrainTemplates, plane: usize) -> (&[i16], usize) {
-    match plane {
-        0 => (&templates.y, LUMA_GRAIN_WIDTH),
-        1 => (&templates.cb, templates.chroma_width),
-        _ => (&templates.cr, templates.chroma_width),
     }
 }
 

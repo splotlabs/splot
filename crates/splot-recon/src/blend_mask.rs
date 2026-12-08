@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! § 7.13.3.30 mask blends of two compound predictors, and the § 7.13.3.28
-//! difference-weight mask made in the same pass: `i16` predictors into `u8`
-//! samples at eight bits, `i32` predictors into `u8` or `u16` samples at
-//! either bit depth.
-//!
-//! The predictors and the mask are packed (`w` elements per row) and the
-//! caller validates the shapes. The entries do not panic and write only
-//! inside their output buffers for any input; for inputs outside their
-//! contract the written values are unspecified.
+//! § 7.13.3.30 mask blends of two compound predictors, and the § 7.13.3.28 difference-weight mask made in the same pass: `i16` predictors into `u8` samples at eight bits, `i32` predictors into `u8` or `u16` samples at either bit depth.
 
 use fearless_simd::{Simd, i16x8, i32x4, i32x8, prelude::*, u8x16, u8x32, u16x8};
 use splot_core::simd::SimdBackend;
@@ -95,10 +87,8 @@ fn diff_wide_simd<S: Simd, O: WideSample>(
 
 const LANES: usize = 8;
 
-/// A chroma mask, its stride and `(sub_x, sub_y)`.
 type ChromaMask<'a> = Option<(&'a mut [u8], usize, (u32, u32))>;
 
-/// Eight lanes of each predictor and of the output.
 type Chunk<'a, P, O> = ((&'a [P; LANES], &'a [P; LANES]), &'a mut [O; LANES]);
 
 /// Blends two eight-bit compound predictors with a caller mask (§ 7.13.3.30).
@@ -116,8 +106,7 @@ pub fn blend_mask_u8_with(
     });
 }
 
-/// Derives the § 7.13.3.28 difference-weight mask of two eight-bit compound
-/// predictors and blends the luma block with it (§ 7.13.3.30), in one pass.
+/// Derives the § 7.13.3.28 difference-weight mask of two eight-bit compound predictors and blends the luma block with it (§ 7.13.3.30), in one pass.
 #[inline]
 pub fn blend_diff_weighted_u8_with(
     backend: SimdBackend,
@@ -133,8 +122,7 @@ pub fn blend_diff_weighted_u8_with(
     });
 }
 
-/// [`blend_mask_u8_with`] of `i32` compound predictors at either bit depth, into
-/// `u8` or `u16` samples: `Clip1` clips to `0..=bit_depth.max_sample()`.
+/// `blend_mask_u8_with` of `i32` compound predictors at either bit depth, into `u8` or `u16` samples: `Clip1` clips to `0..=bit_depth.max_sample()`.
 pub fn blend_mask_wide_with<O: ReconSample>(
     backend: SimdBackend,
     output: &mut [O],
@@ -156,8 +144,7 @@ pub fn blend_mask_wide_with<O: ReconSample>(
     }
 }
 
-/// [`blend_diff_weighted_u8_with`] of `i32` compound predictors at either bit
-/// depth, into `u8` or `u16` samples.
+/// `blend_diff_weighted_u8_with` of `i32` compound predictors at either bit depth, into `u8` or `u16` samples.
 pub fn blend_diff_weighted_wide_with<O: ReconSample>(
     backend: SimdBackend,
     output: &mut [O],
@@ -185,11 +172,7 @@ fn rest<V>(buffer: &[V], start: usize) -> &[V] {
     buffer.get(start..).unwrap_or_default()
 }
 
-/// `Clip1(Round2(64 * p1 + m * (p0 - p1), 10))` of eight lanes, `diff = p0 - p1`.
-#[expect(
-    clippy::inline_always,
-    reason = "a lane step of its caller's SIMD loop"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn blend<S: Simd>(p1: i16x8<S>, diff: i16x8<S>, mask: i16x8<S>) -> [u8; LANES] {
     let simd = p1.simd;
@@ -202,7 +185,6 @@ fn blend<S: Simd>(p1: i16x8<S>, diff: i16x8<S>, mask: i16x8<S>) -> [u8; LANES] {
     })
 }
 
-/// [`blend`] of `i32` predictors, clipped to `0..=max`.
 #[inline]
 fn wide_blend<S: Simd>(
     simd: S,
@@ -220,8 +202,6 @@ fn wide_blend<S: Simd>(
     })
 }
 
-/// The § 7.13.3.28 weight `|flip - Min(38 + ((|p0 - p1| + round) >> shift), 64)|`
-/// of eight `i32` lanes.
 #[inline]
 fn wide_weight<S: Simd>(
     simd: S,
@@ -237,7 +217,6 @@ fn wide_weight<S: Simd>(
     })
 }
 
-/// A sample type that [`blend_mask_wide`] stores.
 trait WideSample: Copy + Default {
     fn put<S: Simd>(values: [i32x4<S>; 2], output: &mut [Self; LANES]);
 }
@@ -272,10 +251,6 @@ fn to_bytes<S: Simd>(values: u16x8<S>) -> [u8; LANES] {
     core::array::from_fn(|lane| bytes[lane])
 }
 
-/// Runs `chunk` on every eight-lane chunk of a `w x h` block whose
-/// predictors and mask are packed: whole chunks in place, an overlapping
-/// last chunk when `w % 8 != 0`, and `8 / w` rows in one chunk when `w` is
-/// 1, 2 or 4.
 #[inline]
 fn mask_block<P: Copy + Default, O: Copy + Default>(
     (output, stride): (&mut [O], usize),
@@ -306,8 +281,6 @@ fn mask_block<P: Copy + Default, O: Copy + Default>(
     }
 }
 
-/// [`mask_block`] of a block at least 8 wide: `8 * N` wide, or `w` wide when
-/// `N == 0`.
 #[inline]
 fn rows_block<P: Copy, O: Copy, const N: usize>(
     (output, stride): (&mut [O], usize),
@@ -344,8 +317,6 @@ fn rows_block<P: Copy, O: Copy, const N: usize>(
     }
 }
 
-/// [`mask_block`] of a `W`-wide block: each chunk is `8 / W` packed rows,
-/// and a last part chunk is padded.
 #[inline]
 fn small_block<P: Copy + Default, O: Copy + Default, const W: usize>(
     (output, stride): (&mut [O], usize),
@@ -366,7 +337,6 @@ fn small_block<P: Copy + Default, O: Copy + Default, const W: usize>(
     }
 }
 
-/// Stores `count` rows of `W` values; returns the output after them.
 #[inline]
 fn store_rows<'a, O: Copy, const W: usize>(
     (mut output, stride): (&'a mut [O], usize),
@@ -383,7 +353,6 @@ fn store_rows<'a, O: Copy, const W: usize>(
     output
 }
 
-/// The last part chunk of a [`small_block`], padded to eight lanes.
 #[cold]
 #[inline(never)]
 fn small_tail<P: Copy + Default, O: Copy + Default, const W: usize>(
@@ -404,12 +373,7 @@ fn small_tail<P: Copy + Default, O: Copy + Default, const W: usize>(
     store_rows::<O, W>((output, stride), &values, preds[0].len() / W);
 }
 
-/// Runs `weighted` on every eight-lane chunk of a packed `w x h` block (`w %
-/// 8 == 0`) and stores the weights it returns as the chroma mask.
-#[expect(
-    clippy::inline_always,
-    reason = "inlines with `weighted` into its caller's target-feature scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn diff_block<S: Simd, P: Copy, O: Copy>(
     simd: S,
@@ -435,7 +399,6 @@ fn diff_block<S: Simd, P: Copy, O: Copy>(
     }
 }
 
-/// [`diff_block`] of a block `8 * N` wide, or `w` wide when `N == 0`.
 #[inline]
 fn diff_rows<S: Simd, P: Copy, O: Copy, const N: usize>(
     simd: S,
@@ -517,9 +480,6 @@ fn diff_rows<S: Simd, P: Copy, O: Copy, const N: usize>(
     });
 }
 
-/// The eight-lane chunks of one row of two packed predictors and the first
-/// `row0.len()` samples of an output row; `None` when the output row is
-/// shorter.
 #[inline]
 fn row<'a, P, O>(
     row0: &'a [P],
@@ -530,8 +490,6 @@ fn row<'a, P, O>(
     Some(chunks.zip(out.get_mut(..row0.len())?.as_chunks_mut().0))
 }
 
-/// The § 7.13.3.28 weight of eight `i16` lanes, `|flip - m|` (`flip` is 64
-/// for `mask_type`, else 0), after blending them into `out`.
 #[inline]
 fn narrow_weighted<S: Simd>(
     simd: S,
@@ -549,9 +507,6 @@ fn narrow_weighted<S: Simd>(
     m
 }
 
-/// The § 7.13.3.30 chroma mask of a luma mask whose rows start `stride`
-/// apart, into the packed `w`-wide `mask` (`w % 4 == 0`): the `Round2` of
-/// each 2x1 sum by 1 when `sub_y == 0`, else of each 2x2 sum by 2.
 #[inline]
 pub(crate) fn subsample_mask_with(
     backend: SimdBackend,

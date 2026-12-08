@@ -1,20 +1,15 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The AVX2 4x4 and 8x8 register cells of [`super`]: both passes of a
-//! cell in registers, the vertical pass reading its rows from the
-//! horizontal groups. A cell reads its window in place, or by clamped row
-//! addresses and a `pshufb` column gather, so a border cell needs no copy.
+//! The AVX2 4x4 and 8x8 register cells of `super`: both passes of a cell in registers, the vertical pass reading its rows from the horizontal groups.
 
 use super::{Horizontal, SKIPPED, load16, store_rows};
-use crate::subpel_mc::ReferencePlaneView;
+use crate::PlaneSlice;
 use crate::subpel_mc::block::{Block, Geometry, Taps, Window, is_cell};
 use crate::subpel_mc::cell::{Cell, Plane, Written};
 use core::arch::x86_64::*;
 use fearless_simd::{Avx2, SimdBase, SimdFrom, u8x32, u32x8};
 
-/// `pshufb` pattern widening columns `0..4` of the two 8-byte rows of
-/// each lane to words.
 const NARROW_ROWS: [u8; 32] = {
     let mut out = [0x80; 32];
     let mut lane = 0;
@@ -28,8 +23,6 @@ const NARROW_ROWS: [u8; 32] = {
     out
 };
 
-/// `Some` of `$f::<$w, G, H, V, $put, $c>` for the kernel key `5 * H + V`
-/// of a reference of a `$w`-square cell, `None` for any other key.
 macro_rules! by_key {
     ($key:expr, 8, $put:literal, $c:expr, $f:ident $args:tt) => {
         by_key!(@ $key, 8, $put, $c, $f $args, [
@@ -53,9 +46,6 @@ macro_rules! by_key {
     };
 }
 
-/// Where a cell reads window row `r`: `base + r * stride`, or when
-/// clamped `base + rows[r]`, window column `c` from byte
-/// `clamp(start + c, 0, high)` of the load.
 #[derive(Clone, Copy)]
 struct Reads {
     base: u32,
@@ -66,8 +56,6 @@ struct Reads {
 }
 
 impl Reads {
-    /// The in-place reads of `block`, `None` when its storage reaches
-    /// `2^32` or its stride is below 16 or reaches `2^32`.
     fn of(block: &Block<'_, u8>) -> Option<Self> {
         u32::try_from(block.source.len()).ok()?;
         let stride = u32::try_from(block.stride)
@@ -87,11 +75,6 @@ impl Reads {
     }
 }
 
-/// The [`Reads`] of a `W`-square [`is_cell`] `window` in a plane of
-/// `geometry` within `bounds` and whether they are clamped: in place when
-/// every read is inside the clip bounds, else the § 7.13.3.18 `Clip3`
-/// reads; `None` for another window, an empty clip range, a clamped row
-/// that cannot load 16 samples or storage of `2^32` samples or more.
 #[expect(clippy::inline_always, reason = "in-place reads of every cell")]
 #[inline(always)]
 fn reads<const W: usize>(
@@ -113,7 +96,6 @@ fn reads<const W: usize>(
 }
 
 fearless_simd::kernel!(
-    /// The clamped [`reads`] of a window that crosses its clip bounds.
     #[inline(never)]
     fn clamped(
         t: Avx2,
@@ -145,8 +127,6 @@ fearless_simd::kernel!(
     }
 );
 
-/// The offsets `clamp(top + r, first, last) * stride` of window rows
-/// `r` in `0..16`; `top` is first clamped so the sums cannot overflow.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn row_offsets(t: Avx2, top: i32, [first, last]: [i32; 2], stride: u32) -> [u32; 16] {
@@ -163,14 +143,10 @@ fn row_offsets(t: Avx2, top: i32, [first, last]: [i32; 2], stride: u32) -> [u32;
     out
 }
 
-/// The kernel key `5 * H + V` of a reference's tap-pair counts, zero for
-/// a skipped pass.
 fn key(horizontal: Option<&Taps>, vertical: Option<&Taps>) -> usize {
     5 * horizontal.map_or(0, |taps| taps.count) + vertical.map_or(0, |taps| taps.count)
 }
 
-/// The groups of one reference of a `W`-square cell of `G` groups, `None`
-/// for a key no kernel takes.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn groups<const W: usize, const G: usize, const PUT: bool>(
@@ -190,7 +166,6 @@ fn groups<const W: usize, const G: usize, const PUT: bool>(
     }
 }
 
-/// An output stride whose eight rows stay below `2^32`.
 #[inline]
 fn output_stride(stride: usize) -> Option<u32> {
     u32::try_from(stride)
@@ -198,8 +173,6 @@ fn output_stride(stride: usize) -> Option<u32> {
         .filter(|&stride| stride <= u32::MAX / 8)
 }
 
-/// Stores the COMPOUND_AVERAGE of the groups `[first, second]` of a
-/// `$w`-square cell, the average form chosen once per cell, in the caller.
 macro_rules! store_average {
     ($t:expr, $w:ident, [$first:expr, $second:expr], $forward:expr, $output:expr, $stride:expr) => {{
         let (t, forward, output, stride) = ($t, $forward, $output, $stride);
@@ -226,8 +199,6 @@ macro_rules! store_average {
     }};
 }
 
-/// The COMPOUND_AVERAGE of the in-place blocks of a `W`-square cell pair,
-/// `None` without writing.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn compound_blocks<const W: usize, const G: usize>(
@@ -256,8 +227,6 @@ fn compound_blocks<const W: usize, const G: usize>(
 }
 
 fearless_simd::kernel!(
-    /// Stores the COMPOUND_AVERAGE of the blocks of a `size`-square
-    /// cell, or returns `false` without writing.
     #[inline]
     pub(super) fn compound(
         t: Avx2,
@@ -280,8 +249,6 @@ fearless_simd::kernel!(
 );
 
 fearless_simd::kernel!(
-    /// Stores the `Clip1` prediction of a filtered `size`-square block, or
-    /// returns `false` without writing.
     #[inline]
     pub(super) fn put(
         t: Avx2,
@@ -311,20 +278,18 @@ fearless_simd::kernel!(
     }
 );
 
-/// The groups of the `W`-square cell of `window` of `view` within
-/// `bounds`, in place or clamped; `None` for a cell no kernel takes.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn window_groups<const W: usize, const G: usize>(
     t: Avx2,
-    view: &ReferencePlaneView<'_, u8>,
+    view: &PlaneSlice<'_, u8>,
     window: &Window,
     bounds: [i32; 4],
 ) -> Option<[__m256i; G]> {
     let (reads, clamped) = reads::<W>(t, window, view.geometry(), bounds)?;
     groups::<W, G, false>(
         t,
-        view.samples,
+        view.samples(),
         (&reads, clamped),
         window.horizontal,
         window.vertical,
@@ -332,13 +297,10 @@ fn window_groups<const W: usize, const G: usize>(
 }
 
 fearless_simd::kernel!(
-    /// Stores the COMPOUND_AVERAGE of the 4x4 or 8x8 cell of `windows`
-    /// within `bounds`, each read in place or by clamped rows and columns
-    /// of `views`; `false` without writing for a cell no kernel takes.
     #[inline]
     pub(in crate::subpel_mc) fn compound_windows(
         t: Avx2,
-        views: [&ReferencePlaneView<'_, u8>; 2],
+        views: [&PlaneSlice<'_, u8>; 2],
         windows: &[Window; 2],
         bounds: [[i32; 4]; 2],
         forward: i32,
@@ -361,12 +323,11 @@ fearless_simd::kernel!(
     }
 );
 
-/// [`compound_windows`] of a `W`-square cell of `G` groups.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn windows_cell<const W: usize, const G: usize>(
     t: Avx2,
-    views: [&ReferencePlaneView<'_, u8>; 2],
+    views: [&PlaneSlice<'_, u8>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     forward: i32,
@@ -380,9 +341,6 @@ fn windows_cell<const W: usize, const G: usize>(
 }
 
 fearless_simd::kernel!(
-    /// Runs the cells of a program of `size`-square cells, 4 or 8, whose
-    /// windows are read in place or by clamped rows and columns into every
-    /// plane, and returns their bits.
     #[inline]
     pub(in crate::subpel_mc) fn program(
         t: Avx2,
@@ -401,8 +359,6 @@ fearless_simd::kernel!(
     }
 );
 
-/// The program of `W`-square cells of `filter`: the reads of each window
-/// derived once, both planes stored from them.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn run_program<const W: usize, const G: usize>(
@@ -441,14 +397,14 @@ fn run_program<const W: usize, const G: usize>(
             let (Some(a), Some(b)) = (
                 groups::<W, G, false>(
                     t,
-                    views[0].samples,
+                    views[0].samples(),
                     (&first.0, first.1),
                     windows[0].horizontal,
                     windows[0].vertical,
                 ),
                 groups::<W, G, false>(
                     t,
-                    views[1].samples,
+                    views[1].samples(),
                     (&second.0, second.1),
                     windows[1].horizontal,
                     windows[1].vertical,
@@ -463,9 +419,6 @@ fn run_program<const W: usize, const G: usize>(
     written
 }
 
-/// The 16-byte loads of window rows `0..16` of a cell of `rows` rows read
-/// by `reads`, rows past the window repeating its last: in place one
-/// bounds check per window, clamped one per row.
 #[expect(clippy::inline_always, reason = "one bounds check per window")]
 #[inline(always)]
 fn rows_of<'a, const C: bool>(
@@ -504,9 +457,6 @@ fn rows_of<'a, const C: bool>(
     Some(out)
 }
 
-/// The predictors of one `W`-square cell of `G` groups whose passes have
-/// `H` and `V` tap pairs, none for a skipped pass, read by `reads`, with
-/// `C` clamped; with `PUT` single-reference predictions before `Clip1`.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn predict<

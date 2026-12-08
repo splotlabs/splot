@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The x86_64 form of the § 7.13.3.9 sums of an 8x8 optical-flow unit: rows
-//! in pairs, row `2k` in the low 128-bit block of pair `k` and row `2k + 1`
-//! in the high block, so that one 256-bit operation and one `pmaddwd` serve
-//! two rows and the sums need no recombination.
+//! The x86_64 form of the § 7.13.3.9 sums of an 8x8 optical-flow unit: rows in pairs, row `2k` in the low 128-bit block of pair `k` and row `2k + 1` in the high block, so that one 256-bit operation and one `pmaddwd` serve two rows and the sums need no recombination.
 
 use fearless_simd::{i16x8, i16x16, i32x8, prelude::*, u8x32, u64x4};
 
 use super::{edge_round, gradient_16, solve_sums, whole_8x8};
 use crate::Result;
 
-/// Byte indices that reverse the eight `i16` lanes of each 128-bit block.
 const REVERSE: [u8; 32] = {
     let mut out = [0; 32];
     let mut byte = 0;
@@ -22,8 +18,6 @@ const REVERSE: [u8; 32] = {
     out
 };
 
-/// [`super::optflow_unit_8x8_u8`] of its eight-byte rows and reduced
-/// `distances`, in row pairs.
 #[inline]
 pub(super) fn unit_8x8<S: Simd>(
     simd: S,
@@ -59,7 +53,6 @@ pub(super) fn unit_8x8<S: Simd>(
 }
 
 fearless_simd::kernel!(
-    /// The 64 byte differences reduced directly by two four-row SADs.
     #[inline]
     fn sad_8x8(simd: Avx2, rows: &[[u64; 8]; 2]) -> u32 {
         use core::arch::x86_64::{
@@ -87,8 +80,6 @@ fearless_simd::kernel!(
     }
 );
 
-/// The lane sums of the top and bottom halves of an 8x8 unit of rows in
-/// lanes, paired first.
 #[expect(clippy::inline_always, reason = "per-unit optical-flow hot path")]
 #[inline(always)]
 pub(super) fn rows_8x8_sums<S: Simd>(
@@ -102,7 +93,6 @@ pub(super) fn rows_8x8_sums<S: Simd>(
     sums(simd, pairs(weighted), pairs(difference))
 }
 
-/// [`rows_8x8_sums`] of rows that are already paired.
 #[expect(clippy::inline_always, reason = "per-unit optical-flow hot path")]
 #[inline(always)]
 pub(super) fn sums<S: Simd>(
@@ -162,7 +152,6 @@ pub(super) fn sums<S: Simd>(
     halves
 }
 
-/// The eight-bit rows of an 8x8 prediction, two rows to a pair.
 #[expect(clippy::inline_always, reason = "per-unit optical-flow hot path")]
 #[inline(always)]
 fn byte_rows<S: Simd>(simd: S, rows: &[u64; 8]) -> [i16x16<S>; 4] {

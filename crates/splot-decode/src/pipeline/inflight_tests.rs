@@ -12,10 +12,11 @@ use crate::test_support::decoded_frame;
 fn next_luma(ring: &InflightRing, info: DecodedFrameInfo) -> *const u8 {
     let mut planes =
         splot_recon::FramePlaneSamples::default().with_pool(Some(ring.buffers.planes()));
-    splot_recon::CurrentFrameWorkspace::<u8>::new_recycled_from(
+    splot_recon::CurrentFrameWorkspace::<u8>::new_recycled_for_frame(
         info,
         ring.buffers.kernels(),
         &mut planes,
+        false,
     )
     .expect("workspace")
     .samples(splot_recon::PlaneId::Y)
@@ -26,8 +27,11 @@ fn next_luma(ring: &InflightRing, info: DecodedFrameInfo) -> *const u8 {
 #[test]
 fn a_retired_frame_leaves_its_sample_buffers_in_the_pool() {
     let mut ring = InflightRing::new(nz(1), test_plane_pool(), 1);
-    let frame = decoded_frame(128, 128);
-    let info = frame.info();
+    let info = decoded_frame(128, 128).info();
+    let frame = splot_recon::CurrentFrameWorkspace::<u8>::new(info, 0)
+        .expect("workspace")
+        .freeze()
+        .expect("frame");
     let samples = frame
         .plane(splot_recon::PlaneId::Y)
         .expect("luma plane")
@@ -370,6 +374,7 @@ fn failed_finish_reports_its_error_before_harvest() {
     let frame = decoded_frame(4, 4);
     let (_slot, finish) = reserve_pending_slot(
         frame.info(),
+        true,
         PipelineFrameSlot::Eight,
         &mut ring,
         &mut crate::pipeline::FrameStore::new(2),
@@ -437,10 +442,11 @@ fn retired_publications_keep_their_identity_and_exclude_direct_readers() {
     let info = decoded_frame(8, 8).info();
     let mut planes = splot_recon::FramePlaneSamples::default();
     let workspace = |planes: &mut splot_recon::FramePlaneSamples<u8>| {
-        splot_recon::CurrentFrameWorkspace::new_recycled_from(
+        splot_recon::CurrentFrameWorkspace::new_recycled_for_frame(
             info,
             splot_recon::KernelSelection::default(),
             planes,
+            false,
         )
         .unwrap()
     };

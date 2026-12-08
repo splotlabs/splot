@@ -2,9 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Admission-scheduled reconstruction state for one parsed tile.
-//!
-//! Feature tracking: `INFRA-DECODE-PARALLEL-STAGES`,
-//! `INFRA-DECODE-FRAME-PIPELINING`.
 
 use std::sync::Arc;
 
@@ -15,7 +12,6 @@ use crate::prediction::inter::block::row_gate::RowReferenceGate;
 use crate::prediction::inter::find_mv_stack::TemporalBandPlan;
 use parking_lot::Mutex;
 
-/// What a direct tile hands back to the decoder when its commit spine ends.
 pub(super) type FinishedDirectTile<T> = (
     Box<deferred_recon::InterReconScratch<T>>,
     CurrentFrameWorkspace<T>,
@@ -27,17 +23,13 @@ pub(super) type FinishedDirectTile<T> = (
 pub(super) struct TileCommit<T: ReconSample> {
     next: usize,
     handed_rows: usize,
-    /// Luma rows this spine has handed to the frontier to seal.
     sealed_rows: usize,
-    /// Frontier links whose superblock rows are complete.
     closed_rows: usize,
     ordered: Box<deferred_recon::InterReconScratch<T>>,
     workspace: Option<CurrentFrameWorkspace<T>>,
-    /// Whether `workspace` is lent frame rows rather than a full-frame owned band.
     lent: bool,
     intra_prediction_scratch: splot_recon::IntraPredictionScratch<T>,
     block_decoded: TileBlockDecodedState,
-    /// The tile `block_decoded` is laid out for, on the scheduled spine.
     block_decoded_tile: Option<usize>,
     decoded_any: bool,
     frame_filter_records: crate::filters::wienerns_lr::FrameFilterRecords,
@@ -131,25 +123,16 @@ struct CommittedBatch<T: ReconSample> {
     terminal: bool,
 }
 
-/// The § 7.17 frontier's own storage, advanced by one ordered chain per frame.
-///
-/// The chain runs beside the commit spine, so it owns the frame rows the spine
-/// seals into it one superblock row at a time, deblocks them in place, and
-/// copies each filter stripe's input window out of them.
 struct ScheduledFrontier<T: ReconSample> {
     sealed: Option<crate::pipeline::frame_progress::FrontierRows<T>>,
-    /// Luma rows sealed into `sealed`, the rows the deblock may read.
     sealed_rows: usize,
-    /// The window rows the next stripe shares with the last one.
     carry: crate::filters::source::DeblockedWindow<T>,
     deblock: Option<crate::filters::deblock::FrameDeblock>,
     filter: Option<crate::filters::wienerns_lr::recon::OwnedFilterShell<T>>,
     next_filter_stripe: usize,
-    /// The job list a published link handed back, for the next link to fill.
     spare_filters: Vec<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>,
 }
 
-/// The resolve pass's tile-local § 7.12 state, one grid and bank set per tile.
 struct ScheduledResolve {
     next: usize,
     submitted_batches: usize,
@@ -207,9 +190,6 @@ enum TileReconRow<T: ReconSample> {
     Taken,
 }
 
-/// One lock per unit, so a precompute take, a resolve and a pull of other
-/// units never wait on each other. The tile owns the slots until it retires
-/// by value, which hands them to the slot's reusable workspace.
 type TileRowSlots<T> = Vec<Mutex<TileReconRow<T>>>;
 
 fn reset_row_slots<T: ReconSample>(rows: &mut TileRowSlots<T>, units: usize) -> Result<()> {
@@ -258,40 +238,30 @@ impl<T: ReconSample> ScheduledRowSlots<T> {
     }
 }
 
-/// Filter jobs made ready by one ordered frontier link.
 pub(crate) struct ScheduledFrameProgress<T: ReconSample> {
     pub(crate) filters: Vec<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>,
     pub(crate) output: Option<crate::filters::wienerns_lr::recon::OwnedFilterFinish<T>>,
-    /// Frontier links whose rows the link handed over for the idle spine.
     pub(crate) handed_rows: usize,
 }
 
-/// Canonical rows one ordered commit handed to the frontier chain.
 pub(crate) struct ScheduledCommitProgress {
-    /// Frontier links whose rows are now sealed, in chain order.
     pub(crate) frontier_rows: core::ops::Range<usize>,
-    /// Whether this commit completed the frame's reconstruction.
     pub(crate) recon_complete: bool,
 }
 
-/// Resolved rows and the concrete reconstruction work they feed.
 struct TileRecon<T: ReconSample> {
-    /// The decode's reusable storage, for the tile scratch each commit opens.
     buffers: Option<Arc<crate::support::decode_buffers::DecodeBuffers>>,
     slots: ScheduledRowSlots<T>,
     rows: TileRowSlots<T>,
-    /// Units pulled into `rows`, a prefix the pull mutex extends in order.
     pulled: core::sync::atomic::AtomicUsize,
     pull: Mutex<()>,
     unit_count: usize,
     units_per_row: usize,
     batches: Vec<core::ops::Range<usize>>,
     frontier_rows: usize,
-    /// Every tile of the frame, which a unit's `tile` indexes.
     tiles: Vec<GeometryTile>,
     commit: Mutex<Option<TileCommit<T>>>,
     scratch: Mutex<Option<TileDecodeScratch<T>>>,
-    /// The rest of the frame's decode scratch, parked until the tile returns.
     parked: Mutex<Option<super::super::InterDecodeScratch<T>>>,
     workers: Arc<InterReconScratchPool<T>>,
     prepass_block_decoded: TileBlockDecodedState,
@@ -311,7 +281,6 @@ pub struct ScheduledTileRecon<T: ReconSample> {
     recon: TileRecon<T>,
     filter_count: usize,
     frontier: Mutex<ScheduledFrontier<T>>,
-    /// The commit's retired band or intra-prediction scratch once reconstruction completes.
     spare_band: Mutex<(
         Option<CurrentFrameWorkspace<T>>,
         splot_recon::IntraPredictionScratch<T>,
@@ -340,9 +309,7 @@ pub struct ScheduledTileWorkspace<T: ReconSample> {
     reference: Option<Arc<InterReferenceState<T>>>,
     initial_cdfs: Option<Arc<FrameCdfSubset>>,
     carry: crate::filters::source::DeblockedWindow<T>,
-    /// The last global-IntraBC frame's reconstruction band.
     pub(crate) recon_band: Option<CurrentFrameWorkspace<T>>,
-    /// Reusable intra-prediction scratch for lent-row scheduled frames.
     intra_prediction_scratch: splot_recon::IntraPredictionScratch<T>,
 }
 
@@ -397,14 +364,6 @@ impl<T: ReconSample> ScheduledTileWorkspace<T> {
     }
 }
 
-/// Hands out one reconstruction surface per superblock, lazily.
-///
-/// A surface is only needed between a unit's precompute and its commit, so the
-/// source allocates on demand and takes published surfaces back. Interior
-/// superblocks all need the same buffer and differ only in position, so a
-/// returned surface is retargeted rather than reallocated: the live set follows
-/// how many units are in flight instead of how many the frame has. The spare
-/// surfaces are shared by every frame in flight, whose peaks do not coincide.
 pub(super) struct SurfaceSource<T: ReconSample> {
     info: splot_recon::DecodedFrameInfo,
     kernels: splot_recon::KernelSelection,
@@ -412,16 +371,12 @@ pub(super) struct SurfaceSource<T: ReconSample> {
     free: Arc<SpareSurfaces<T>>,
 }
 
-/// The decode's spare reconstruction surfaces: a list per scheduler worker,
-/// which only that worker takes from and gives to, beside a shared list that
-/// takes what a worker list cannot hold.
 #[derive(Default)]
 pub(super) struct SpareSurfaces<T: ReconSample> {
     workers: Vec<Mutex<Vec<splot_recon::OwnedFrameRect<T>>>>,
     pub(super) shared: Mutex<Vec<splot_recon::OwnedFrameRect<T>>>,
 }
 
-/// Spare surfaces one worker list holds: two precompute batches' worth.
 const WORKER_SPARE_SURFACES: usize = 2 * RECON_BATCH_UNITS;
 
 impl<T: ReconSample> SpareSurfaces<T> {
@@ -452,8 +407,6 @@ impl<T: ReconSample> SurfaceSource<T> {
         }
     }
 
-    /// Lays this source out for another tile and lends its rectangle list,
-    /// which the caller fills for the new tile.
     pub(super) fn reset(
         &mut self,
         info: splot_recon::DecodedFrameInfo,
@@ -466,10 +419,6 @@ impl<T: ReconSample> SurfaceSource<T> {
         &mut self.rects
     }
 
-    /// Hands out the surface for `unit`, whose rectangle the frame fixed when
-    /// it partitioned its superblocks. Units precompute concurrently and in no
-    /// particular order, so the rectangle must follow the unit rather than a
-    /// cursor.
     pub(super) fn take(
         &self,
         unit: usize,
@@ -545,7 +494,6 @@ impl<T: ReconSample> TileRecon<T> {
         self.batches.get(index).cloned()
     }
 
-    /// The slots of `range`, if every one of them has been pulled.
     fn pulled_rows(&self, range: core::ops::Range<usize>) -> Option<&[Mutex<TileReconRow<T>>]> {
         if range.end > self.pulled.load(core::sync::atomic::Ordering::Acquire) {
             return None;
@@ -758,8 +706,6 @@ impl<T: ReconSample> TileRecon<T> {
     }
 }
 
-/// Parses and replays one tile one superblock row at a time through a single
-/// reusable row buffer, once every reference row is settled.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn run_ordinary_tile<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
@@ -903,12 +849,10 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         }
     }
 
-    /// Number of independently admitted reconstruction units.
     pub(crate) const fn len(&self) -> usize {
         self.recon.batches.len()
     }
 
-    /// Number of final-filter stripes this frame owes.
     pub(crate) const fn filter_count(&self) -> usize {
         self.filter_count
     }
@@ -917,14 +861,11 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         self.temporal_plan.len()
     }
 
-    /// Whether every reference motion band step `index` projects has settled.
     pub(crate) fn resolve_ready(&self, index: usize) -> bool {
         self.temporal_plan
             .sources_settled(index, &self.recon.reference.ref_motion_fields)
     }
 
-    /// Precomputes one admitted batch on scheduler worker `worker` without
-    /// entering the ordered commit spine.
     pub(crate) fn precompute(
         &self,
         backend: splot_core::simd::SimdBackend,
@@ -940,9 +881,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         )
     }
 
-    /// Whether batch `index` is parsed, resolved, and admitted by its
-    /// references' published rows. A busy row reads as not ready: its holder
-    /// is a resolve or precompute run, which notifies when it ends.
     pub(crate) fn batch_ready(&self, index: usize) -> bool {
         let Some(range) = self.recon.batch_range(index) else {
             return false;
@@ -971,16 +909,10 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         )
     }
 
-    /// Whether the § 8.2 pass failed.
-    ///
-    /// A failed pass drives the watermark past every threshold, so a stalled
-    /// step that waited on it again would spin until the failure settles.
     fn parse_failed(&self) -> bool {
         self.parse_progress.is_failed()
     }
 
-    /// Projects temporal band `index`. A band reads only the same band of
-    /// each reference field (§ 7.9.8), so it projects ahead of the resolve.
     pub(crate) fn project(
         &self,
         backend: splot_core::simd::SimdBackend,
@@ -1114,8 +1046,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         }
     }
 
-    /// Lays out the § 7.17 deblock the frontier advances over the deblock
-    /// records the parse publishes, before any of them exists.
     pub(in crate::prediction::inter::block) fn arm_deblock(
         &self,
         storage: crate::filters::deblock::OwnedDeblockRecords,
@@ -1158,8 +1088,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         Ok(())
     }
 
-    /// Hands the frontier every deblock record of the finished parse and
-    /// returns the incrementally built lossless grid, if any.
     pub(in crate::prediction::inter::block) fn take_deblock_records(
         &self,
     ) -> Option<crate::filters::lossless::LosslessBlockGrid> {
@@ -1170,11 +1098,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         deblock.take_lossless_grid()
     }
 
-    /// Hands the frontier its final-filter setup.
-    ///
-    /// Reconstruction and the deblock never read it, so it arrives once the
-    /// § 8.2 pass has settled the grids it is built from; until then the
-    /// frontier deblocks without releasing filter stripes.
     pub(in crate::prediction::inter::block) fn attach_filters(
         &self,
         filter_setup: crate::filters::wienerns_lr::recon::OwnedFilterSetup<T>,
@@ -1191,12 +1114,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         Ok(())
     }
 
-    /// Pulls published units into the scheduled row list, up to `units`,
-    /// and publishes their deblock records in unit order.
-    ///
-    /// The § 8.2 pass emits units in order, so a caller that has waited on
-    /// the parse watermark for `units` finds exactly that prefix available,
-    /// and a unit the pass has not reached simply stops the pull.
     fn materialize_rows(&self, units: usize) {
         use core::sync::atomic::Ordering;
         let units = units.min(self.recon.unit_count);
@@ -1239,10 +1156,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         }
     }
 
-    /// Hands the spine's rows of its complete frontier links to the frontier.
-    /// A lent band holds every frame row from its superblock row down, so a
-    /// busy frontier is left to take the rows itself when its link ends; the
-    /// spine never waits for it before the frame's last commit.
     fn seal_committed_rows(&self, commit: &mut TileCommit<T>) -> Result<()> {
         let side = self.recon.params.sb_h4.saturating_mul(4).max(1);
         let height = self.info.storage_luma_size().height();
@@ -1260,8 +1173,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         self.hand_over(commit, &mut self.frontier.lock())
     }
 
-    /// Moves the spine's band past its complete superblock rows and seals
-    /// them; a workspace that stores every row is copied from.
     fn hand_over(
         &self,
         commit: &mut TileCommit<T>,
@@ -1304,9 +1215,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         Ok(())
     }
 
-    /// Hands over the rows a parked spine deferred. A link does it as it
-    /// ends, and the spine does it again once parked, since a link that ended
-    /// before then found no spine to take the rows from.
     fn help_hand_over(&self, frontier: &mut ScheduledFrontier<T>) -> Result<usize> {
         let Some(mut holder) = self.recon.commit.try_lock() else {
             return Ok(0);
@@ -1322,15 +1230,10 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         }
     }
 
-    /// Number of ordered links in this frame's § 7.17 frontier chain.
     pub(crate) const fn frontier_len(&self) -> usize {
         self.recon.frontier_rows
     }
 
-    /// Advances the § 7.17 deblock frontier over the rows sealed by superblock
-    /// row `row` and takes the filter stripes that frontier releases.
-    ///
-    /// The one caller that runs the final link receives the completed tile.
     pub(crate) fn frontier(
         &self,
         backend: splot_core::simd::SimdBackend,
@@ -1466,11 +1369,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         Ok(())
     }
 
-    /// Takes back a published link's job list, so the next link fills a list
-    /// that is already sized instead of growing a new one.
-    ///
-    /// A link's jobs are spawned and dropped by the frame that published them,
-    /// which is the only point where the list is free again.
     pub(crate) fn recycle_filter_jobs(
         &self,
         mut spent: Vec<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>,
@@ -1482,7 +1380,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         }
     }
 
-    /// Completes the frame's filter stripes after the final frontier link.
     fn finish_frontier(
         frontier: &mut ScheduledFrontier<T>,
         mut filters: Vec<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>,
@@ -1532,9 +1429,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         Ok(parked.with_scheduled_tile(tile))
     }
 
-    /// Commits one precomputed unit after its predecessor has completed.
-    ///
-    /// The one caller that commits the final unit receives the completed tile.
     pub(crate) fn commit(
         &self,
         backend: splot_core::simd::SimdBackend,
@@ -1578,11 +1472,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
     }
 }
 
-/// Frontier links whose superblock rows are complete after `committed` units.
-///
-/// The terminal commit closes every remaining link, so a frame whose last
-/// parsed unit carries no superblock still hands its final row over exactly
-/// once.
 const fn closed_frontier_rows(
     committed: usize,
     unit_count: usize,
@@ -1603,26 +1492,8 @@ const fn closed_frontier_rows(
     }
 }
 
-/// Mode-info rows the § 7.17 frontier keeps below the reconstructed rows.
-///
-/// Ordinary current-frame prediction reads one row above a superblock row:
-/// luma forces reference line 0 across that boundary, chroma has no multiple
-/// reference line, and the cross-component references clamp to the
-/// superblock's own first row. Reconstructed mode-info rows `F` therefore
-/// leave luma row `4F - 1` and chroma row `2F - 1` readable, and no deblock
-/// pass may write them. The vertical pass filters four plane rows per
-/// mode-info row, which on a vertically subsampled plane spans two mode-info
-/// rows, so its frontier must satisfy `2 * end_0 + 1 <= 2F - 2`; it also runs
-/// four mode-info rows ahead of the horizontal one. The horizontal pass writes
-/// at most four chroma rows past its edge, which is the weaker bound.
 const RECON_READ_LEAD_MI_ROWS: usize = 6;
 
-/// Returns the § 7.17 deblock frontier after `completed_rows` canonical rows.
-///
-/// The frontier deblocks the rows sealed into the frame, so its only bound is
-/// the sealed rows it may read. Current-frame readers — ordinary intra, and local or global
-/// IntraBC — keep reading the spine's raw workspace, which no deblock pass
-/// writes, so an IntraBC source's liveness places no constraint here.
 fn safe_deblock_mi_end(
     completed_units: usize,
     units_per_row: usize,
@@ -1644,32 +1515,14 @@ fn safe_deblock_mi_end(
     )
 }
 
-/// Most superblocks one row-bounded precompute batch prepares.
 const RECON_BATCH_UNITS: usize = 4;
 
-/// Superblocks per precompute batch, so that a superblock row splits into
-/// about one batch per one and a half workers. Four 256-wide superblocks a
-/// batch put a 720p row in two batches, which serialized the frame's
-/// reconstruction and every frame that reads it. One batch per worker was
-/// 2% slower on a 1080p natural stream whose workers were already busy.
-/// A batch holds at least two: one-superblock batches doubled the precompute
-/// time of a 480x270 stream at 12 workers, whose frames in flight already
-/// kept the workers busy.
 fn recon_batch_units(units_per_row: usize, workers: usize) -> usize {
     units_per_row
         .div_ceil((workers * 2 / 3).max(1))
         .clamp(2, RECON_BATCH_UNITS)
 }
 
-/// Splits the units into precompute batches that never cross a superblock row.
-///
-/// A batch's admission waits for the furthest reference row any of its units
-/// reads, and a unit in superblock row `r` reads about `sb_h4 * 4 * (r + 1)`
-/// reference rows. A batch that straddles the boundary therefore holds the
-/// whole superblock row it completes behind the *next* row's reference bound,
-/// which delays the § 7.17 frontier, the filter stripes that frontier releases,
-/// and the dependent frame those stripes admit. Aligning the split keeps the
-/// batch size and the commit order unchanged; only the grouping moves.
 #[cfg(test)]
 fn superblock_row_batches(
     unit_count: usize,
@@ -1681,7 +1534,6 @@ fn superblock_row_batches(
     batches
 }
 
-/// Lays this tile's batches into a list a previous tile left behind.
 fn superblock_row_batches_into(
     unit_count: usize,
     units_per_row: usize,
@@ -1736,7 +1588,6 @@ fn prepare_scheduled_motion(
     Ok((core::mem::take(&mut reusable.grids), motion))
 }
 
-/// Resolves a parsed tile and turns each unit into owned admission state.
 #[expect(clippy::too_many_arguments)]
 pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample>(
     mut scratch: TileDecodeScratch<T>,

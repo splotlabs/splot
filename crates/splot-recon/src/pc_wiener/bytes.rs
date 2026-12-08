@@ -2,22 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Eight-bit § 7.20.4 PC-Wiener filtering in byte lanes on x86.
-//!
-//! Every `Pc_Wiener_Filters` row sums to zero, so with `m` the center the
-//! filter sum is `128 * m + S`, `S = Σ c (p - m)` over the 24 outer taps.
-//! The taps split into two groups that each hold one tap of every
-//! symmetric pair, the center joining each group with weight `-Σ c`. A
-//! group's `S` lies in `±255 * max(P, N)` for the positive and negative
-//! coefficient sums of the 12 pairs, so with both at most 128 it is exact in
-//! `i16` lanes, and so is every `pmaddubsw` pair whose weights' magnitudes
-//! sum to at most 128. The groups meet as in the Wiener NS byte kernel: a
-//! rounding unsigned average with biases `32768 + 64` and `32767`, then
-//! a sign-bit flip, signed shift by 6 and addition of the widened center
-//! give `m + Round2(S, 7)`, which `packuswb` clips to 8 bits. Classes outside these bounds take the
-//! `pmaddwd` kernel.
-//!
-//! Adjacent taps of a row weigh even and odd outputs from two byte loads;
-//! the other taps pair across rows through an unpack.
 
 use core::arch::x86_64::*;
 use std::sync::LazyLock;
@@ -27,19 +11,11 @@ use fearless_simd::{Avx2, SimdBase, SimdInto, u8x32};
 use super::{PC_WIENER_CONFIG, PC_WIENER_FILTERS, PC_WIENER_FULL_CLASSES};
 use crate::wienerns_filter::eight_bit::ByteLaneOutput;
 
-/// Output columns per vector.
 pub(super) const LANES: usize = 32;
-/// Source bytes one vector row reads.
 const REACH: usize = LANES + 2 * super::PC_WIENER_FILTER_TAP_RADIUS;
-/// Weight pairs of the kernel.
 const UNITS: usize = 14;
-/// The source bytes of one vector row: a fixed size puts every tap at a
-/// constant offset.
 type Row = [u8; REACH];
 
-/// The two taps `(dy, dx)` of each weight pair in the order the kernel reads
-/// them, `(0, 0)` the center share and `None` a zero weight. Pairs `0..7` are
-/// one group and `7..14` the other, each with one interleaved pair last.
 const UNIT_TAPS: [[Option<(isize, isize)>; 2]; UNITS] = [
     [Some((0, 0)), Some((0, 1))],
     [Some((0, 2)), Some((0, 3))],
@@ -57,15 +33,11 @@ const UNIT_TAPS: [[Option<(isize, isize)>; 2]; UNITS] = [
     [Some((-1, -2)), Some((-2, -1))],
 ];
 
-/// The byte weights of every class of one filter set: per class and pair
-/// the bytes `w0, w1, w0, w1`, and bit `k` of `fits` set when class `k`
-/// meets the bounds of the module docs.
 pub(super) struct ByteClasses {
     units: [[u32; 16]; PC_WIENER_FULL_CLASSES],
     fits: u64,
 }
 
-/// [`ByteClasses`] of every § 9.8 filter set.
 pub(super) static BYTE_CLASSES: LazyLock<Vec<ByteClasses>> = LazyLock::new(|| {
     PC_WIENER_FILTERS
         .iter()
@@ -85,7 +57,6 @@ pub(super) static BYTE_CLASSES: LazyLock<Vec<ByteClasses>> = LazyLock::new(|| {
         .collect()
 });
 
-/// The weight-pair dwords of one class, or `None` outside the bounds.
 fn unit_weights(coeffs: &[i32; 13]) -> Option<[u32; 16]> {
     let taps = &coeffs[..PC_WIENER_CONFIG.len()];
     let center = -taps.iter().sum::<i32>();
@@ -114,8 +85,6 @@ fn unit_weights(coeffs: &[i32; 13]) -> Option<[u32; 16]> {
     Some(units)
 }
 
-/// The weight vectors of one 32-column group: one per adjacent pair, and per
-/// interleaved pair one for each unpack half.
 #[derive(Clone, Copy)]
 struct Weights {
     pairs: [__m256i; UNITS - 2],
@@ -138,9 +107,6 @@ fearless_simd::kernel!(
 );
 
 fearless_simd::kernel!(
-    /// Pair `u` of cell `k` sits in dword `k` of vector `u`: an 8x8 dword
-    /// transpose of the cells' tables. An interleaved pair's low unpack half
-    /// covers cells `0, 1, 4, 5` and its high half cells `2, 3, 6, 7`.
     #[inline]
     fn mixed_weights(t: Avx2, cells: [&[u32; 16]; 8]) -> Weights {
         let transpose = |half: usize| -> [__m256i; 8] {
@@ -196,8 +162,6 @@ fn at<const O: usize>(row: &Row) -> &[u8; LANES] {
 }
 
 fearless_simd::kernel!(
-    /// One row of 32 outputs from the seven source rows `rows[dy + 3]`,
-    /// which start three columns left of the first output.
     #[inline]
     fn filter_row(t: Avx2, rows: &[&Row; 7], w: &Weights) -> __m256i {
         macro_rules! ld {
@@ -273,10 +237,6 @@ fearless_simd::kernel!(
     }
 );
 
-/// Filters the 32-column groups from column `x` to `end` of the `rows`
-/// output rows of a cell row, output row `r` at `r * stride` of `output` and
-/// reading the padded rows `window[r..r + 7]`, while every cell's class in
-/// `cells` fits; returns the column reached.
 pub(super) fn filter_groups<O: ByteLaneOutput>(
     t: Avx2,
     window: &[&[u8]; 10],

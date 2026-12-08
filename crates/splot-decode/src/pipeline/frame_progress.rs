@@ -24,63 +24,64 @@ use parking_lot::Mutex;
 
 #[derive(Clone, Copy, Default)]
 struct StripeProgress {
-    /// The stripe's exclusive luma row end.
     end: usize,
-    /// Whether the stripe has landed.
     landed: bool,
     leased: bool,
-    /// Live holders of the stripe's direct lease: the lease itself plus one per plane target.
     holds: u32,
 }
 
 struct ProgressLayout {
-    /// Each stripe's publication state, in stripe order.
     stripes: Vec<StripeProgress>,
     direct_aligned: bool,
     freezing: bool,
-    /// The next stripe the contiguous prefix is waiting for.
     prefix: usize,
+    direct_landed: usize,
 }
 
 #[derive(Clone, Copy)]
 struct PlaneStorage<T> {
+    backing: NonNull<T>,
+    backing_len: usize,
+    coded_origin: usize,
     samples: NonNull<T>,
     len: usize,
     stride: usize,
     height: usize,
     size: PlaneSize,
+    border: u16,
 }
 
-/// SAFETY: a plane table is dereferenced only through the row ownership rules of `FrameProgress`: published prefixes, leased stripes, the frontier's rows.
-unsafe impl<T: ReconSample> Send for PlaneStorage<T> {}
-/// SAFETY: as for `Send`; a shared table copy creates no sample access itself.
-unsafe impl<T: ReconSample> Sync for PlaneStorage<T> {}
+unsafe impl<T: ReconSample> Send for PlaneStorage<T> {} // SAFETY: FrameProgress synchronizes disjoint stripe and published slice access.
+unsafe impl<T: ReconSample> Sync for PlaneStorage<T> {} // SAFETY: FrameProgress synchronizes disjoint stripe and published slice access.
 
 fn plane_table<T: ReconSample>(
     workspace: &mut CurrentFrameWorkspace<T>,
 ) -> crate::Result<[Option<PlaneStorage<T>>; 3]> {
     let mut planes = [None, None, None];
-    let sizes = crate::filters::wienerns_lr::recon::plane_storage_sizes(workspace);
-    let mut frame = workspace.as_frame_mut()?;
-    for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-        let Some(view) = frame.plane_mut(plane) else {
+    for (idx, view) in workspace.padded_planes_mut()?.into_iter().enumerate() {
+        let Some((backing, backing_len, coded_origin, stride, size, border)) = view else {
             continue;
         };
-        let stride = view.stride_samples();
-        let Some(size) = sizes[plane.index()] else {
+        let len = size.height() * stride;
+        if coded_origin
+            .checked_add(len)
+            .is_none_or(|end| end > backing_len)
+        {
+            continue;
+        }
+        let Some(samples) = NonNull::new(backing.as_ptr().wrapping_add(coded_origin)) else {
             continue;
         };
-        let samples = view.samples_mut();
-        let len = samples.len();
-        let Some(samples) = NonNull::new(samples.as_mut_ptr()) else {
-            continue;
-        };
-        planes[plane.index()] = Some(PlaneStorage {
+        planes[idx] = Some(PlaneStorage {
+            backing,
+            backing_len,
+            coded_origin,
             samples,
             len,
             stride,
-            height: len / stride,
+            height: size.height(),
             size,
+            border,
         });
     }
     Ok(planes)
@@ -95,8 +96,7 @@ struct DirectPlaneRegion<T> {
     origin_y: usize,
 }
 
-/// SAFETY: moving this unique disjoint-band capability transfers ownership.
-unsafe impl<T: Send> Send for DirectPlaneRegion<T> {}
+unsafe impl<T: Send> Send for DirectPlaneRegion<T> {} // SAFETY: FrameProgress synchronizes disjoint stripe and published slice access.
 
 pub(crate) struct DirectPlaneTarget<T: ReconSample> {
     region: DirectPlaneRegion<T>,
@@ -245,10 +245,14 @@ impl<T: ReconSample> DirectStripeLease<T> {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PublishedPlane<'a, T> {
+    pub(crate) backing: &'a [T],
+    pub(crate) coded_origin: usize,
+    #[cfg(test)]
     pub(crate) samples: &'a [T],
     pub(crate) stride: usize,
     pub(crate) size: PlaneSize,
     pub(crate) rows: usize,
+    pub(crate) border: u16,
 }
 
 /// One pending frame's filtered workspace and its published-row watermark.
@@ -273,33 +277,43 @@ pub(crate) struct FrameProgress<T: ReconSample> {
 const UNCLAIMED: usize = usize::MAX;
 const RELEASED: usize = usize::MAX - 1;
 
-/// The terminal watermark of a frame whose samples are in its settled slot.
 const FROZEN: usize = WatermarkCell::FAILED - 1;
 
+fn finish_freeze_workspace<T: ReconSample>(
+    ws: &mut CurrentFrameWorkspace<T>,
+    borders_ready: bool,
+) -> Result<splot_recon::DecodedFrame<T>> {
+    Ok(ws.freeze_in_place_clamped_with_borders(borders_ready)?)
+}
+
+impl ProgressLayout {
+    fn all_direct_extended(&self) -> bool {
+        self.direct_aligned
+            && !self.stripes.is_empty()
+            && self.direct_landed == self.stripes.len()
+            && self.prefix == self.stripes.len()
+    }
+}
+
 impl<T: ReconSample> FrameProgress<T> {
-    /// The decode's reusable storage, which every frame reads back from its progress rather than inheriting down a chain of defaultable scratches.
     pub(crate) fn buffers(
         &self,
     ) -> Option<&std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>> {
         self.buffers.as_ref()
     }
 
-    /// The kernels of the decode this frame belongs to.
     pub(crate) fn kernels(&self) -> splot_recon::KernelSelection {
         crate::support::decode_buffers::DecodeBuffers::kernels_of(self.buffers.as_ref())
     }
 
-    /// The decoded frame geometry of this progress owner's workspace.
     pub(crate) const fn info(&self) -> DecodedFrameInfo {
         self.info
     }
 
-    /// The storage sizes of this progress owner's Y, U and V planes.
     pub(crate) fn plane_storage_sizes(&self) -> [Option<PlaneSize>; 3] {
         self.planes.map(|plane| plane.map(|storage| storage.size))
     }
 
-    /// Opens the workspace one pending frame's filter phase filters in place and publishes, before that phase is handed to a worker.
     pub(crate) fn from_workspace(
         mut workspace: CurrentFrameWorkspace<T>,
         buffers: Option<&std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
@@ -342,16 +356,16 @@ impl<T: ReconSample> FrameProgress<T> {
     #[cfg(test)]
     pub(crate) fn new(info: DecodedFrameInfo) -> Result<Self> {
         Self::from_workspace(
-            CurrentFrameWorkspace::new_recycled_from(
+            CurrentFrameWorkspace::new_recycled_for_frame(
                 info,
                 splot_recon::KernelSelection::default(),
                 &mut splot_recon::FramePlaneSamples::default(),
+                true,
             )?,
             None,
         )
     }
 
-    /// Publishes the terminal watermark of a filter phase that ended.
     pub(crate) fn publish_terminal(&self, filtered: bool) {
         self.published_luma_rows.publish(if filtered {
             FROZEN
@@ -364,7 +378,6 @@ impl<T: ReconSample> FrameProgress<T> {
         let () = self.terminal_published.wait();
     }
 
-    /// Installs the stripe geometry the filter phase will publish through.
     pub(crate) fn begin(&self, ranges: &[(usize, usize)]) -> Result<()> {
         let invalid = crate::filters::wienerns_lr::recon::lr_pipeline_state_error;
         let mut next = 0usize;
@@ -397,6 +410,7 @@ impl<T: ReconSample> FrameProgress<T> {
                 .all(|&(_, end)| end.is_multiple_of(1 << self.subsampling_y)),
             freezing: false,
             prefix: 0,
+            direct_landed: 0,
         };
         self.layout.set(Mutex::new(layout)).map_err(|_| invalid())
     }
@@ -481,7 +495,6 @@ impl<T: ReconSample> FrameProgress<T> {
         })
     }
 
-    /// The rows of `plane` below a watermark of `rows` luma rows.
     fn readable_rows(&self, plane: PlaneId, rows: usize) -> usize {
         if plane == PlaneId::Y {
             rows
@@ -492,21 +505,48 @@ impl<T: ReconSample> FrameProgress<T> {
         }
     }
 
-    /// Borrows at most the first `rows` rows of one plane below the watermark for the slot's lifetime; the acquire watermark load publishes prior writes, rows below it are never mutated again, and freeze transfers the same backing allocation into the borrowed slot (see [`PublishedFrame::of_slot`]).
     fn published_plane(&self, plane: PlaneId, rows: usize) -> Option<PublishedPlane<'_, T>> {
         let storage = self.planes[plane.index()]?;
         let readable = self.readable_rows(plane, self.published_luma_rows());
         let rows = rows.min(readable).min(storage.height);
-        let len = rows.checked_mul(storage.stride)?.min(storage.len);
-        let samples = unsafe {
-            // SAFETY: rows below W of a slot-bounded allocation; see the doc above.
-            slice::from_raw_parts(storage.samples.as_ptr(), len)
+        let alloc_border = if storage.coded_origin > 0 {
+            splot_recon::PLANE_BORDER
+        } else {
+            0
+        };
+        let backing_end_rows = if rows == 0 {
+            0
+        } else if rows == storage.height {
+            storage.height + 2 * alloc_border
+        } else {
+            alloc_border + rows
+        };
+        let backing_len = backing_end_rows
+            .checked_mul(storage.stride)?
+            .min(storage.backing_len);
+        let ptr = storage.backing.as_ptr();
+        let backing = unsafe { slice::from_raw_parts(ptr, backing_len) }; // SAFETY: published rows and extended borders below rows are immutable and disjoint.
+        #[cfg(test)]
+        let samples = {
+            let sample_len = if rows == 0 {
+                0
+            } else {
+                rows.checked_mul(storage.stride)?
+                    .min(backing.len().saturating_sub(storage.coded_origin))
+            };
+            backing
+                .get(storage.coded_origin..storage.coded_origin + sample_len)
+                .unwrap_or_default()
         };
         Some(PublishedPlane {
+            backing,
+            coded_origin: storage.coded_origin,
+            #[cfg(test)]
             samples,
             stride: storage.stride,
             size: storage.size,
             rows,
+            border: storage.border,
         })
     }
 
@@ -525,16 +565,66 @@ impl<T: ReconSample> FrameProgress<T> {
         }
     }
 
-    /// Records that one stripe's samples have landed in the workspace and advances the watermark over the contiguous published prefix.
     #[cfg(test)]
     pub(crate) fn publish(&self, stripe: usize) {
         let Some(layout) = self.layout.get() else {
             return;
         };
         let mut layout = layout.lock();
+        let prev_rows = prefix_rows(&layout);
         let rows = complete_stripe(&mut layout, stripe);
-        drop(layout);
+        if rows > prev_rows {
+            self.extend_prefix_borders(prev_rows, rows);
+        }
         self.published_luma_rows.publish(rows);
+    }
+
+    fn extend_prefix_borders(&self, prev_luma: usize, new_luma: usize) {
+        if new_luma <= prev_luma {
+            return;
+        }
+        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+            let Some(storage) = self.planes[plane.index()] else {
+                continue;
+            };
+            let border = usize::from(storage.border);
+            if border == 0 {
+                continue;
+            }
+            let shift = usize::from(plane != PlaneId::Y) * self.subsampling_y;
+            let start = prev_luma >> shift;
+            let end = if new_luma == self.luma_height {
+                storage.height
+            } else {
+                (new_luma >> shift).min(storage.height)
+            };
+            if start >= end {
+                continue;
+            }
+            let backing_start_row = if start == 0 { 0 } else { border + start };
+            let backing_end_row = if end == storage.height {
+                storage.height + 2 * border
+            } else {
+                border + end
+            };
+            let off = backing_start_row * storage.stride;
+            let len = (backing_end_row - backing_start_row) * storage.stride;
+            if off + len > storage.backing_len {
+                continue;
+            }
+            let ptr = storage.backing.as_ptr().wrapping_add(off);
+            let slice = unsafe { slice::from_raw_parts_mut(ptr, len) }; // SAFETY: layout lock holds exclusive access to newly completed unleased border rows.
+            splot_recon::extend_plane_borders_slice(
+                slice,
+                backing_start_row,
+                storage.stride,
+                storage.size.width(),
+                storage.height,
+                border,
+                start,
+                end,
+            );
+        }
     }
 
     fn publish_direct(&self, stripe: usize) -> bool {
@@ -550,13 +640,17 @@ impl<T: ReconSample> FrameProgress<T> {
         }
         entry.holds = 0;
         entry.leased = false;
+        layout.direct_landed += 1;
+        let prev_rows = prefix_rows(&layout);
         let rows = complete_stripe(&mut layout, stripe);
-        drop(layout);
+        if rows > prev_rows {
+            self.extend_prefix_borders(prev_rows, rows);
+        }
         self.published_luma_rows.publish(rows);
+        drop(layout);
         true
     }
 
-    /// The number of luma rows from the frame top whose samples are final.
     pub(crate) fn published_luma_rows(&self) -> usize {
         let published = self.published_luma_rows.current();
         if published == WatermarkCell::FAILED {
@@ -565,7 +659,6 @@ impl<T: ReconSample> FrameProgress<T> {
         published.min(self.luma_height)
     }
 
-    /// Lends the whole workspace to a pass of a frame that publishes no row before its freeze.
     pub(crate) fn with_unpublished_workspace<R>(
         &self,
         f: impl FnOnce(&mut CurrentFrameWorkspace<T>) -> R,
@@ -589,11 +682,6 @@ impl<T: ReconSample> FrameProgress<T> {
         Ok(f(workspace.as_mut().ok_or_else(taken_workspace)?))
     }
 
-    /// Freezes the filtered workspace into the paired slot.
-    ///
-    /// # Errors
-    ///
-    /// Returns the freeze's own diagnostic, or an internal diagnostic when the writer belongs to another frame, a stripe or the frontier is still live, or the workspace has already been taken.
     pub(crate) fn freeze_workspace(&self, writer: FrameSlotWriter<T>) -> Result<()> {
         if !core::ptr::eq(Arc::as_ptr(&writer.progress), self) {
             return Err(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into());
@@ -601,19 +689,25 @@ impl<T: ReconSample> FrameProgress<T> {
         if self.frontier_live() {
             return Err(live_direct_lease());
         }
+        let mut borders_ready = false;
         if let Some(layout) = self.layout.get() {
             let mut layout = layout.lock();
             if layout.stripes.iter().any(|stripe| stripe.leased) {
                 return Err(live_direct_lease());
             }
             layout.freezing = true;
+            let published = prefix_rows(&layout);
+            if layout.all_direct_extended() {
+                borders_ready = true;
+            } else if published > 0 {
+                self.extend_prefix_borders(published, self.luma_height);
+                borders_ready = true;
+            }
         }
         let mut workspace = self.workspace.lock();
         let window = AbortOnUnwind;
-        let frame = workspace
-            .as_mut()
-            .ok_or_else(taken_workspace)?
-            .freeze_in_place_clamped()?;
+        let ws = workspace.as_mut().ok_or_else(taken_workspace)?;
+        let frame = finish_freeze_workspace(ws, borders_ready)?;
         *workspace = None;
         drop(workspace);
         writer.complete(frame);
@@ -621,22 +715,20 @@ impl<T: ReconSample> FrameProgress<T> {
         Ok(())
     }
 
-    /// Freezes the workspace of a progress no slot shares, which no reader or stripe can hold since the caller has it exclusively.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::freeze_workspace`].
     pub(crate) fn freeze(&mut self) -> Result<splot_recon::DecodedFrame<T>> {
+        let all_direct_extended = self
+            .layout
+            .get_mut()
+            .is_some_and(|layout| layout.get_mut().all_direct_extended());
         let mut workspace = self
             .workspace
             .get_mut()
             .take()
             .ok_or_else(taken_workspace)?;
-        Ok(workspace.freeze_in_place_clamped()?)
+        finish_freeze_workspace(&mut workspace, all_direct_extended)
     }
 }
 
-/// Aborts the process when the freeze window unwinds: readers may hold rows of the buffers it moves, so dropping them on the way out would free memory still in use.
 struct AbortOnUnwind;
 
 impl Drop for AbortOnUnwind {
@@ -648,7 +740,6 @@ impl Drop for AbortOnUnwind {
 }
 
 impl<T: ReconSample> FrameProgress<T> {
-    /// Claims the frame's one frontier handle, which seals, deblocks and copies the rows no stripe has been handed yet.
     pub(crate) fn frontier_rows(self: &Arc<Self>) -> Option<FrontierRows<T>> {
         self.frontier
             .compare_exchange(UNCLAIMED, 0, Ordering::AcqRel, Ordering::Acquire)
@@ -667,13 +758,11 @@ impl<T: ReconSample> FrameProgress<T> {
     }
 }
 
-/// The § 7.17 frontier's exclusive handle on the frame rows at or past the last stripe it handed to a filter job.
 pub(crate) struct FrontierRows<T: ReconSample> {
     progress: Arc<FrameProgress<T>>,
     final_luma_rows: usize,
     released_luma_rows: usize,
     commit_start: [usize; 3],
-    /// The first luma sample address of the live commit band, which keeps the frontier claimed when this handle drops, so the frame cannot freeze.
     commit_lease: Option<usize>,
 }
 
@@ -693,6 +782,9 @@ impl<T: ReconSample> FrontierRows<T> {
         let storage = self.progress.planes[plane.index()]?;
         Some((storage.size.width(), storage.height))
     }
+    pub(crate) fn plane_stride(&self, plane: PlaneId) -> Option<usize> {
+        Some(self.progress.planes[plane.index()]?.stride)
+    }
     pub(crate) const fn final_luma_rows(&self) -> usize {
         self.final_luma_rows
     }
@@ -701,7 +793,6 @@ impl<T: ReconSample> FrontierRows<T> {
         usize::from(plane != PlaneId::Y) * self.progress.subsampling_y
     }
 
-    /// The checked start pointer and length of plane rows `start..end`.
     fn span(&self, plane: PlaneId, start: usize, end: usize) -> Option<(*mut T, usize)> {
         let storage = self.progress.planes[plane.index()]?;
         let sample_end = end.checked_mul(storage.stride)?;
@@ -715,7 +806,6 @@ impl<T: ReconSample> FrontierRows<T> {
         ))
     }
 
-    /// Lends plane rows `start..end` that no deblock pass has finalized.
     pub(crate) fn with_plane_rows_mut<R>(
         &mut self,
         plane: PlaneId,
@@ -735,7 +825,6 @@ impl<T: ReconSample> FrontierRows<T> {
         Some(f(samples, stride, width, height, start))
     }
 
-    /// Seals reconstructed luma rows and their chroma rows into the frame.
     pub(crate) fn copy_rows_from(
         &mut self,
         source: &CurrentFrameWorkspace<T>,
@@ -757,8 +846,19 @@ impl<T: ReconSample> FrontierRows<T> {
             let end = luma_rows.end.div_ceil(1 << shift);
             let stride = source.stride_samples();
             let rows = source.rows(start, end)?;
-            self.with_plane_rows_mut(plane, start, end, |target, target_stride, _, _, _| {
-                (target_stride == stride).then(|| target.copy_from_slice(rows))
+            self.with_plane_rows_mut(plane, start, end, |target, target_stride, width, _, _| {
+                if target_stride == stride {
+                    target.copy_from_slice(rows);
+                    Some(())
+                } else {
+                    for (dst, src) in target
+                        .chunks_exact_mut(target_stride)
+                        .zip(rows.chunks_exact(stride))
+                    {
+                        dst[..width].copy_from_slice(&src[..width]);
+                    }
+                    Some(())
+                }
             })
             .flatten()
             .ok_or_else(geometry)?;
@@ -780,12 +880,12 @@ impl<T: ReconSample> FrontierRows<T> {
         true
     }
 
-    /// Appends final plane rows `start..end` that no stripe has been handed.
-    pub(crate) fn append_rows(
+    pub(crate) fn append_rows_with_stride(
         &self,
         plane: PlaneId,
         start: usize,
         end: usize,
+        keep_stride: bool,
         out: &mut splot_recon::PlaneBuf<T>,
     ) -> Option<()> {
         let scale = 1 << self.shift(plane);
@@ -796,21 +896,28 @@ impl<T: ReconSample> FrontierRows<T> {
         }
         let (samples, len) = self.span(plane, start, end)?; // SAFETY: final rows at or past `released_luma_rows` are, as in `with_plane_rows_mut`, viewed by no stripe or reader, and no deblock pass writes below `final_luma_rows`.
         let rows = unsafe { slice::from_raw_parts(samples, len) };
-        let (width, stride) = (
-            self.plane_size(plane)?.0,
-            self.progress.planes[plane.index()]?.stride,
-        );
-        if width == stride {
+        if keep_stride {
             out.append_samples(rows);
         } else {
-            for row in rows.chunks_exact(stride) {
-                out.append_samples(row.get(..width)?);
-            }
+            let (width, stride) = (
+                self.plane_size(plane)?.0,
+                self.progress.planes[plane.index()]?.stride,
+            );
+            out.append_strided_rows(rows, stride, width);
         }
         Some(())
     }
 
-    /// Hands the rows below `luma_end` to stripe jobs for good.
+    pub(crate) fn append_rows(
+        &self,
+        plane: PlaneId,
+        start: usize,
+        end: usize,
+        out: &mut splot_recon::PlaneBuf<T>,
+    ) -> Option<()> {
+        self.append_rows_with_stride(plane, start, end, false, out)
+    }
+
     pub(crate) fn release_rows(&mut self, luma_end: usize) -> bool {
         if luma_end < self.released_luma_rows || luma_end > self.final_luma_rows {
             return false;
@@ -820,10 +927,6 @@ impl<T: ReconSample> FrontierRows<T> {
         true
     }
 
-    /// Lends the commit spine the full-width rows of the superblock row from luma row `top`, `rows` tall, and the plane row above it, as a band that keeps `scratch`.
-    ///
-    /// # Errors
-    /// Returns an internal diagnostic while another band lives, or when the rows reach a final row.
     pub(crate) fn lend_commit_rows(
         &mut self,
         top: usize,
@@ -852,15 +955,17 @@ impl<T: ReconSample> FrontierRows<T> {
                 NonNull::new(samples).ok_or_else(live_direct_lease)?,
                 len,
                 start,
+                storage.stride,
             ));
         }
         let lender: Arc<dyn Send + Sync> = self.progress.clone();
         let planes = spans.map(|span| {
-            span.map(|(samples, len, start)| {
+            span.map(|(samples, len, start, stride)| {
                 // SAFETY: these rows are at or past `final_luma_rows` and below no stripe, so only this frontier could reach them, and `with_plane_rows_mut` refuses them from `commit_start` on; no other band lives; `lender` keeps the frame allocated and a live band keeps the frontier claimed, so the frame cannot freeze or be reset under it.
                 (
                     unsafe { splot_recon::LentRows::lend(samples, len, Arc::clone(&lender)) },
                     start,
+                    stride,
                 )
             })
         });
@@ -875,7 +980,6 @@ impl<T: ReconSample> FrontierRows<T> {
         Ok(band)
     }
 
-    /// The most luma rows [`Self::publish_final_rows`] accepts while the commit band holds the rows from `commit_start`.
     pub(crate) fn unlent_luma_rows(&self) -> usize {
         [PlaneId::Y, PlaneId::U, PlaneId::V]
             .into_iter()
@@ -884,10 +988,6 @@ impl<T: ReconSample> FrontierRows<T> {
             .unwrap_or(usize::MAX)
     }
 
-    /// Takes back the commit band, so every row is this frontier's again, and hands back its scratch.
-    ///
-    /// # Errors
-    /// Returns an internal diagnostic when `band` is not the live band.
     pub(crate) fn return_commit_rows(
         &mut self,
         mut band: CurrentFrameWorkspace<T>,
@@ -904,6 +1004,14 @@ impl<T: ReconSample> FrontierRows<T> {
     }
 }
 
+fn prefix_rows(layout: &ProgressLayout) -> usize {
+    layout
+        .prefix
+        .checked_sub(1)
+        .and_then(|last| layout.stripes.get(last).map(|stripe| stripe.end))
+        .unwrap_or_default()
+}
+
 fn complete_stripe(layout: &mut ProgressLayout, stripe: usize) -> usize {
     if let Some(stripe) = layout.stripes.get_mut(stripe) {
         stripe.landed = true;
@@ -915,11 +1023,7 @@ fn complete_stripe(layout: &mut ProgressLayout, stripe: usize) -> usize {
             layout.prefix += 1;
         }
     }
-    layout
-        .prefix
-        .checked_sub(1)
-        .and_then(|last| layout.stripes.get(last).map(|stripe| stripe.end))
-        .unwrap_or_default()
+    prefix_rows(layout)
 }
 
 /// A shared borrow of one frame's published filtered prefix.
@@ -937,7 +1041,6 @@ impl<T: ReconSample> core::fmt::Debug for PublishedFrame<'_, T> {
 }
 
 impl<'a, T: ReconSample> PublishedFrame<'a, T> {
-    /// Borrows the published prefix of a still-filtering slot's samples.
     pub(crate) fn of_slot(slot: &'a RefFrameSlot<T>) -> Option<Self> {
         Self::of_progress(slot.progress()?)
     }
@@ -957,14 +1060,12 @@ impl<'a, T: ReconSample> PublishedFrame<'a, T> {
         })
     }
 
-    /// The frame's storage alone, which a reader carries beside these rows.
     pub(crate) const fn storage(self) -> PublishedStorage<'a, T> {
         PublishedStorage {
             progress: self.progress,
         }
     }
 
-    /// Borrows one plane's published rows.
     #[cfg(test)]
     pub(crate) fn plane(self, plane: PlaneId) -> Option<PublishedPlane<'a, T>> {
         let rows = if plane == PlaneId::Y {
@@ -975,18 +1076,15 @@ impl<'a, T: ReconSample> PublishedFrame<'a, T> {
         self.storage().plane(plane, rows)
     }
 
-    /// The number of final luma rows, which is never zero.
     pub(crate) const fn luma_rows(self) -> usize {
         self.luma_rows.get()
     }
 
-    /// The number of final chroma rows.
     pub(crate) const fn chroma_rows(self) -> usize {
         self.chroma_rows
     }
 }
 
-/// The storage of a [`PublishedFrame`], one pointer wide.
 #[derive(Clone, Copy)]
 pub(crate) struct PublishedStorage<'a, T: ReconSample> {
     progress: &'a FrameProgress<T>,
@@ -1003,7 +1101,6 @@ impl<'a, T: ReconSample> PublishedStorage<'a, T> {
         self.progress.info
     }
 
-    /// Borrows at most `rows` published rows of one plane.
     pub(crate) fn plane(self, plane: PlaneId, rows: usize) -> Option<PublishedPlane<'a, T>> {
         self.progress.published_plane(plane, rows)
     }

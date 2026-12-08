@@ -38,11 +38,6 @@ impl MotionBandSlot {
 }
 
 /// One frame's § 7.9 temporal motion field, named before it is derived.
-///
-/// The canonical `PipelineFrame` owns this handle before reconstruction derives
-/// the field. Reconstruction fills it exactly once; `RuntimeReferenceBuffer`
-/// resolves it from the retained frame in `build_store`, and `Self::field`
-/// fails closed rather than reporting an absent field as no motion.
 #[derive(Clone, Debug)]
 pub struct MotionFieldHandle(Arc<MotionFieldPublication>);
 
@@ -73,8 +68,6 @@ impl MotionFieldHandle {
         }))
     }
 
-    /// Names a pending field with enough geometry to create every row-band
-    /// completion before its entropy pass starts.
     pub(crate) fn pending_with_layout(layout: MotionFieldLayout) -> Self {
         let bands = (0..layout.band_count())
             .map(|_| MotionBandSlot::new())
@@ -88,15 +81,10 @@ impl MotionFieldHandle {
         }))
     }
 
-    /// Publishes the parse-derived semantic metadata independently of pixels.
     pub(crate) fn publish_metadata(&self, metadata: TemporalMotionFieldMetadata) {
         let _ = self.0.metadata.set(Some(metadata));
     }
 
-    /// Publishes the derived field, which every consumer then reads.
-    ///
-    /// A second publication is ignored: the first is the frame's field, and a
-    /// handle is filled by exactly one reconstruction.
     pub(crate) fn publish(&self, field: TemporalMotionField) {
         if self.0.field.get().is_some() {
             return;
@@ -163,7 +151,6 @@ impl MotionFieldHandle {
         }
     }
 
-    /// Publishes the terminal view over the resident band buffers.
     pub(crate) fn publish_whole_from_bands(&self) {
         if self.0.field.get().is_some() {
             return;
@@ -195,7 +182,6 @@ impl MotionFieldHandle {
         }
     }
 
-    /// Reclaims internal views before checking independent field and band readers.
     pub(crate) fn try_retire(&mut self) -> bool {
         let Some(publication) = Arc::get_mut(&mut self.0) else {
             return false;
@@ -242,8 +228,6 @@ impl MotionFieldHandle {
         Ok(())
     }
 
-    /// Publishes terminal failure so dependent scheduler jobs are released and
-    /// fail closed instead of remaining stranded.
     pub(crate) fn fail(&self) {
         let _ = self.0.metadata.set(None);
         for band in self.0.bands.iter().take(self.0.layout.band_count()) {
@@ -252,12 +236,10 @@ impl MotionFieldHandle {
         let _ = self.0.field.set(None);
     }
 
-    /// Borrows the published field, or `None` while it is still owed.
     pub(crate) fn field(&self) -> Option<&Arc<TemporalMotionField>> {
         self.0.field.get().and_then(Option::as_ref)
     }
 
-    /// Waits for terminal field publication while assisting the installed pool.
     pub(crate) fn wait_field(&self) {
         let _ = self.0.field.wait();
     }
@@ -283,13 +265,10 @@ impl MotionFieldHandle {
         self.0.bands.get(index)?.ready.get()
     }
 
-    /// Whether the metadata was published or the field failed.
     pub(crate) fn metadata_settled(&self) -> bool {
         self.0.metadata.is_set()
     }
 
-    /// Whether band `index` was published or the field failed; a band outside
-    /// the layout needs nothing.
     pub(crate) fn band_settled(&self, index: usize) -> bool {
         index >= self.0.layout.band_count()
             || self

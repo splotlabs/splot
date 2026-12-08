@@ -44,9 +44,9 @@ fn predict_params(bit_depth: BitDepth, size: usize) -> SubpelPredictParams {
     }
 }
 
-fn subpel<T: ReconSample + WindowSample>(backend: SimdBackend, depth: BitDepth) {
+fn subpel<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
     let pixels = samples::<T>(depth);
-    let view = ReferencePlaneView::new(&pixels, 64, 64).unwrap();
+    let view = PlaneSlice::from_contiguous(&pixels, 64, 64).unwrap();
     let mut out = [T::default(); 32 * 32];
     let mut wide = [0u16; 32 * 32];
     let mut prep = [0i32; 32 * 32];
@@ -68,25 +68,14 @@ fn subpel<T: ReconSample + WindowSample>(backend: SimdBackend, depth: BitDepth) 
                 ..p
             };
             measure(&format!("{prefix}/{case}"), || {
-                if let Some(bytes) = T::u8_slice_mut(&mut out) {
-                    subpel_predict_block_strided_into_u8_with(
-                        backend,
-                        black_box(&view),
-                        black_box(&params),
-                        black_box(bytes),
-                        size,
-                    )
-                    .unwrap();
-                } else {
-                    subpel_predict_block_strided_into_with(
-                        backend,
-                        black_box(&view),
-                        black_box(&params),
-                        black_box(&mut wide),
-                        size,
-                    )
-                    .unwrap();
-                }
+                subpel_predict_block_strided_into_with(
+                    backend,
+                    black_box(&view),
+                    black_box(&params),
+                    black_box(&mut out),
+                    size,
+                )
+                .unwrap();
             });
         }
         let params1 = SubpelPredictParams {
@@ -112,7 +101,7 @@ fn subpel<T: ReconSample + WindowSample>(backend: SimdBackend, depth: BitDepth) 
             }
             measure(&format!("{prefix}/{case}"), || {
                 assert!(
-                    subpel_predict_block_compound_average_unscaled_strided_into_with(
+                    subpel_predict_block_compound_average_fast_validated_strided_into_with(
                         backend,
                         black_box(&view),
                         black_box(first),
@@ -158,7 +147,7 @@ fn subpel<T: ReconSample + WindowSample>(backend: SimdBackend, depth: BitDepth) 
             )
             .unwrap();
             measure(&format!("{prefix}/compound-average-i16"), || {
-                subpel_predict_block_compound_average_strided_into_u8_with(
+                subpel_predict_block_compound_average_strided_into_with(
                     backend,
                     black_box(&view),
                     black_box(&p),
@@ -178,31 +167,17 @@ fn subpel<T: ReconSample + WindowSample>(backend: SimdBackend, depth: BitDepth) 
         )
         .unwrap();
         measure(&format!("{prefix}/compound-average"), || {
-            if let Some(bytes) = T::u8_slice_mut(&mut out) {
-                subpel_predict_block_compound_average_strided_into_u8_with(
-                    backend,
-                    black_box(&view),
-                    black_box(&p),
-                    black_box(&*pred0),
-                    8,
-                    None,
-                    black_box(bytes),
-                    size,
-                )
-                .unwrap();
-            } else {
-                subpel_predict_block_compound_average_strided_into_with(
-                    backend,
-                    black_box(&view),
-                    black_box(&p),
-                    black_box(&*pred0),
-                    8,
-                    None,
-                    black_box(&mut wide),
-                    size,
-                )
-                .unwrap();
-            }
+            subpel_predict_block_compound_average_strided_into_with(
+                backend,
+                black_box(&view),
+                black_box(&p),
+                black_box(&*pred0),
+                8,
+                None,
+                black_box(&mut out),
+                size,
+            )
+            .unwrap();
         });
     }
     let p = SubpelPredictParams {
@@ -323,7 +298,7 @@ fn subpel<T: ReconSample + WindowSample>(backend: SimdBackend, depth: BitDepth) 
 
 fn warp<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
     let pixels = samples::<T>(depth);
-    let view = ReferencePlaneView::new(&pixels, 64, 64).unwrap();
+    let view = PlaneSlice::from_contiguous(&pixels, 64, 64).unwrap();
     let mut out = [T::default(); 64];
     let mut intermediate = [0; 64];
     let unit = IDENTITY_WARP_PARAMS[2];
@@ -414,7 +389,7 @@ fn warp<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
     });
 }
 
-fn flow<T: ReconSample + WindowSample>(backend: SimdBackend, depth: BitDepth) {
+fn flow<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
     let pixels = samples::<T>(depth);
     let mut scratch = OptflowScratch::default();
     for (size, unit) in [(8, 4), (8, 8), (16, 8), (32, 8)] {
@@ -439,21 +414,6 @@ fn flow<T: ReconSample + WindowSample>(backend: SimdBackend, depth: BitDepth) {
         );
     }
     if let Some(words) = T::u16_slice(&pixels) {
-        measure("optflow/10/strided8", || {
-            black_box(
-                derive_optflow_mv_delta_8x8_strided_into_with(
-                    backend,
-                    black_box(words),
-                    0,
-                    black_box(words),
-                    65,
-                    64,
-                    depth,
-                    [-1, 1],
-                )
-                .unwrap(),
-            );
-        });
         let rows = std::array::from_fn(|r| {
             std::array::from_fn(|y| std::array::from_fn(|x| words[(y + r) * 64 + x + r]))
         });

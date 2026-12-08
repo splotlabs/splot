@@ -231,9 +231,6 @@ impl TileLocalIbcState {
         self.mark_coded(mi_row, mi_col, n4w, n4h);
     }
 
-    /// Runs the § 5.20.9 2x2-grouped 64x64 chunk `update_ibc_buffers` walk for
-    /// blocks wider or taller than 64 luma samples (`n4w > 16 || n4h > 16`).
-    #[inline]
     pub(crate) fn finish_large_leaf(
         &mut self,
         mi_row: usize,
@@ -245,31 +242,18 @@ impl TileLocalIbcState {
         if n4w <= 16 && n4h <= 16 {
             return;
         }
-        let width_chunks = (n4w >> 4).max(1);
-        let height_chunks = (n4h >> 4).max(1);
-        for start_y in (0..height_chunks).step_by(2) {
-            for start_x in (0..width_chunks).step_by(2) {
-                for chunk_y in start_y..(start_y + 2).min(height_chunks) {
-                    for chunk_x in start_x..(start_x + 2).min(width_chunks) {
-                        self.update_buffer(
-                            mi_row + (chunk_y << 4),
-                            mi_col + (chunk_x << 4),
-                            bru_inactive,
-                        );
+        let (wc, hc) = ((n4w >> 4).max(1), (n4h >> 4).max(1));
+        for sy in (0..hc).step_by(2) {
+            for sx in (0..wc).step_by(2) {
+                for cy in sy..(sy + 2).min(hc) {
+                    for cx in sx..(sx + 2).min(wc) {
+                        self.update_buffer(mi_row + (cy << 4), mi_col + (cx << 4), bru_inactive);
                     }
                 }
             }
         }
     }
 
-    /// Marks an entire 64x64 superblock (`sb_h4 == 16`) coded and advances its
-    /// single 64x64 `IbcBuffers` chunk when the superblock contains no IntraBC
-    /// leaf.
-    ///
-    /// Every block inside a 64x64 superblock maps to the same 64x64 chunk
-    /// `(sb_row >> 4, sb_col >> 4)`, so updating the buffer once and marking
-    /// the whole 16x16 MI square coded is bit-identical to walking any
-    /// partition tree of non-IntraBC leaves.
     #[inline]
     pub(crate) fn record_non_intrabc_sb64(
         &mut self,
@@ -282,8 +266,6 @@ impl TileLocalIbcState {
         self.enter_leaf(sb_row, sb_col, 16, 16, bru_inactive);
     }
 
-    /// Runs § 5.20.3.1 `if (r >= MiRows || c >= MiCols)` for an out-of-frame
-    /// partition node: marks padded 4x4 cells coded and updates 64x64 chunks.
     pub(crate) fn record_out_of_frame(
         &mut self,
         mi_row: usize,
@@ -293,31 +275,26 @@ impl TileLocalIbcState {
         bru_inactive: bool,
     ) {
         self.mark_coded(mi_row, mi_col, n4w, n4h);
-        let width_chunks = (n4w >> 4).max(1);
-        let height_chunks = (n4h >> 4).max(1);
-        for chunk_y in 0..height_chunks {
-            for chunk_x in 0..width_chunks {
-                self.update_buffer(
-                    mi_row + (chunk_y << 4),
-                    mi_col + (chunk_x << 4),
-                    bru_inactive,
-                );
+        for cy in 0..(n4h >> 4).max(1) {
+            for cx in 0..(n4w >> 4).max(1) {
+                self.update_buffer(mi_row + (cy << 4), mi_col + (cx << 4), bru_inactive);
             }
         }
     }
 
-    /// Returns `IBCCoded[mi_row][mi_col]` inside the active superblock row.
     #[inline]
     pub(crate) fn is_coded(&self, mi_row: usize, mi_col: usize) -> bool {
-        let row = mi_row.wrapping_sub(self.cur_sb_row);
-        let col = mi_col.wrapping_sub(self.tile_cols.start);
+        let (row, col) = (
+            mi_row.wrapping_sub(self.cur_sb_row),
+            mi_col.wrapping_sub(self.tile_cols.start),
+        );
         let word = col >> 6;
-        if row >= self.sb_h4 || word >= self.row_words {
-            return false;
-        }
-        self.coded
-            .get(row * self.row_words + word)
-            .is_some_and(|&bits| ((bits >> (col & 63)) & 1) == 1)
+        row < self.sb_h4
+            && word < self.row_words
+            && self
+                .coded
+                .get(row * self.row_words + word)
+                .is_some_and(|&bits| ((bits >> (col & 63)) & 1) == 1)
     }
 
     #[inline]
@@ -330,33 +307,35 @@ impl TileLocalIbcState {
 
     #[inline]
     fn mark_coded(&mut self, mi_row: usize, mi_col: usize, n4w: usize, n4h: usize) {
-        let Some(row0) = mi_row.checked_sub(self.cur_sb_row) else {
-            return;
-        };
-        let Some(col0) = mi_col.checked_sub(self.tile_cols.start) else {
+        let (Some(row0), Some(col0)) = (
+            mi_row.checked_sub(self.cur_sb_row),
+            mi_col.checked_sub(self.tile_cols.start),
+        ) else {
             return;
         };
         let row_end = row0.saturating_add(n4h).min(self.sb_h4);
         let col_end = col0
             .saturating_add(n4w)
             .min(self.row_words.saturating_mul(64));
-        if row0 >= row_end || col0 >= col_end {
-            return;
-        }
-        let Some(slice) = self
-            .coded
-            .get_mut(row0 * self.row_words..row_end * self.row_words)
+        let Some(slice) = (row0 < row_end && col0 < col_end)
+            .then(|| {
+                self.coded
+                    .get_mut(row0 * self.row_words..row_end * self.row_words)
+            })
+            .flatten()
         else {
             return;
         };
-        let bit = col0 & 63;
-        let width = col_end - col0;
-        if bit + width <= 64 {
-            let mask = if width == 64 {
+        let mask_of = |bit: usize, take: usize| {
+            if take == 64 {
                 u64::MAX
             } else {
-                ((1u64 << width) - 1) << bit
-            };
+                ((1u64 << take) - 1) << bit
+            }
+        };
+        let (bit, width) = (col0 & 63, col_end - col0);
+        if bit + width <= 64 {
+            let mask = mask_of(bit, width);
             let mut word = col0 >> 6;
             while let Some(cell) = slice.get_mut(word) {
                 *cell |= mask;
@@ -367,16 +346,9 @@ impl TileLocalIbcState {
         for row in slice.chunks_exact_mut(self.row_words) {
             let mut c = col0;
             while c < col_end {
-                let word = c >> 6;
-                let bit = c & 63;
-                let take = (64 - bit).min(col_end - c);
-                let mask = if take == 64 {
-                    u64::MAX
-                } else {
-                    ((1u64 << take) - 1) << bit
-                };
-                if let Some(cell) = row.get_mut(word) {
-                    *cell |= mask;
+                let take = (64 - (c & 63)).min(col_end - c);
+                if let Some(cell) = row.get_mut(c >> 6) {
+                    *cell |= mask_of(c & 63, take);
                 }
                 c += take;
             }

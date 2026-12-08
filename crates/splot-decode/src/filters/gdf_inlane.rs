@@ -14,25 +14,13 @@ use super::{
     TAP_GROUPS, TAP_REACH, WindowRows, window_range,
 };
 
-/// The class-0 clip bounds and weights of one GDF table for [`InLane`].
 #[repr(C, align(32))]
 pub(super) struct SlotParams {
-    /// Each tap's clip bounds `[-alpha, alpha]` plus [`ABOVE_OFFSET`], then
-    /// plus [`BELOW_OFFSET`], as whole vectors that the clamps read from memory.
     bounds: [[[u16; 16]; 4]; GDF_COORDS.len()],
-    /// The weights of each `SYM_PAIRS` entry in alternating lanes.
     pair_weights: [[i16; 16]; SYM_PAIRS.len()],
-    /// The widest `tap_range` at which every comb skips the clips: the
-    /// smallest clip bound, at most [`LINEAR_RANGE`].
     linear_bound: u16,
-    /// The widest `tap_range` at which [`MIXED_PAIRS`] comb pairs skip the
-    /// clips, at most [`LINEAR_RANGE`].
     mixed_bound: u16,
-    /// Bit `g` is set when `TAP_GROUPS` entry `g` clips in tier [`MIXED`]:
-    /// one of its unit's clip bounds is below `mixed_bound`.
     mixed_groups: u32,
-    /// The bias less [`COMB_BIAS`] times the weights of each sum, which the
-    /// biased combs add back.
     tap_bias: [i32; 3],
     index_radix: i16,
     index_radix_sq: i16,
@@ -110,8 +98,6 @@ impl RowPairs<Avx2> for InLane {
     }
 }
 
-/// Bit `index * 18 + k` is set when weight `index` of tap `k` is zero in every
-/// GDF table for every class in the `classes` bit set.
 const fn zero_weight_taps(classes: u8) -> u64 {
     let mut mask = 0;
     let mut bit = 0;
@@ -136,9 +122,6 @@ const fn zero_weight_taps(classes: u8) -> u64 {
     mask
 }
 
-/// The tap that class `class` reads in place of class-0 tap `k`: class bit 0
-/// transposes the tap and bit 1 mirrors it horizontally. A tap and its
-/// negation are the same tap. `GDF_COORDS.len()` marks a missing tap.
 const fn class_tap(k: usize, class: usize) -> usize {
     let (mut dy, mut dx) = GDF_COORDS[k];
     if class & 1 != 0 {
@@ -157,8 +140,6 @@ const fn class_tap(k: usize, class: usize) -> usize {
     tap
 }
 
-/// Every table's weights and clip bounds of class `c` are those of class 0
-/// with the taps moved by `class_tap`, so one class-0 table serves all lanes.
 const _: () = {
     let mut index = 0;
     while index < 6 * 6 * 4 * GDF_COORDS.len() {
@@ -180,7 +161,6 @@ const _: () = {
     }
 };
 
-/// Class-0 tap pairs and the sum that each pair's multiply-add feeds.
 const SYM_PAIRS: [(usize, usize, usize); 15] = [
     (0, 1, 0),
     (12, 13, 1),
@@ -201,7 +181,6 @@ const SYM_PAIRS: [(usize, usize, usize); 15] = [
 
 const CLASS0_ZERO_WEIGHTS: u64 = zero_weight_taps(0b0001);
 
-/// The distinct tap pairs of `SYM_PAIRS`, in the order [`row_index`] interleaves them.
 const COMB_PAIRS: [(usize, usize); 10] = [
     (0, 1),
     (12, 13),
@@ -215,7 +194,6 @@ const COMB_PAIRS: [(usize, usize); 10] = [
     (5, 16),
 ];
 
-/// The `COMB_PAIRS` slot of each `SYM_PAIRS` entry.
 const PAIR_SLOT: [usize; SYM_PAIRS.len()] = {
     let mut slots = [0; SYM_PAIRS.len()];
     let mut pair = 0;
@@ -230,7 +208,6 @@ const PAIR_SLOT: [usize; SYM_PAIRS.len()] = {
     slots
 };
 
-/// `SYM_PAIRS` adds every class-0 weight that some table makes nonzero once.
 const _: () = {
     let mut bit = 0;
     while bit < 3 * GDF_COORDS.len() {
@@ -249,9 +226,6 @@ const _: () = {
     }
 };
 
-/// Adds to `sums` the combs `pair` of `COMB_PAIRS` slot `slot` times their
-/// weights in each `SYM_PAIRS` entry of the slot, or subtracts them when the
-/// combs are `negated`.
 #[inline(always)]
 fn accumulate(
     simd: Avx2,
@@ -273,8 +247,6 @@ fn accumulate(
     add_pairs!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14);
 }
 
-/// Pairs by AVX2 in-lane unpacks: the first half holds samples `0..4` and
-/// `8..12`, which an in-lane pack of the two halves puts back in order.
 #[derive(Clone, Copy)]
 pub(super) struct InLane;
 
@@ -290,7 +262,6 @@ kernel!(
 );
 
 kernel!(
-    /// Saturating the sums to i16 preserves every clipped, rounded digit.
     #[inline(always)]
     fn packed_digits(t: Avx2, low: i32x8<Avx2>, high: i32x8<Avx2>, scale: i16) -> i16x16<Avx2> {
         use core::arch::x86_64::{
@@ -339,28 +310,19 @@ kernel!(
     }
 );
 
-/// Offsets of the negated tap reads above and below a sample: each read
-/// `center - tap` is taken modulo 2^16 with its offset added, which keeps it
-/// in `u16`. The offsets sum to [`COMB_OFFSET`], so that a saturating `u16`
-/// add of the two clipped reads clips their negated comb to at most 512.
 const ABOVE_OFFSET: u16 = 32512;
 const BELOW_OFFSET: u16 = COMB_OFFSET - ABOVE_OFFSET;
 const COMB_OFFSET: u16 = u16::MAX - 512;
-/// A negated comb plus [`COMB_OFFSET`], read as `i16`, is the comb less this.
 const COMB_BIAS: i32 = 65536 - COMB_OFFSET as i32;
 
-/// The centre samples of a row plus [`ABOVE_OFFSET`] and [`BELOW_OFFSET`].
 type Centers<S> = (u16x16<S>, u16x16<S>);
 
-/// The samples of `row` from column `col`.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn samples<S: Simd>(simd: S, row: &[u16; 28], col: usize) -> u16x16<S> {
     u16x16::from_slice(simd, &row[col..col + 16])
 }
 
-/// The offset negated differences `center - tap` of tap `TAP` for row
-/// `ROW`: the tap's two mirrored reads.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn tap_diffs<S: Simd, W: WindowRows, const TAP: usize, const ROW: usize>(
@@ -386,10 +348,6 @@ fn tap_diffs<S: Simd, W: WindowRows, const TAP: usize, const ROW: usize>(
     )
 }
 
-/// The negated comb, less [`COMB_BIAS`], of the offset negated reads
-/// `above` and `below`, each clipped to its offset tap bounds: the
-/// saturating add clips the comb's upper end at 512 and the max its lower
-/// end at -511.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn clipped_sum<S: Simd>(
@@ -409,9 +367,6 @@ fn clipped_sum<S: Simd>(
         .bitcast()
 }
 
-/// `a` and `b` with the lanes where `select` (all ones or zero per lane) is
-/// set exchanged: two xors of one masked difference, four operations where
-/// two AVX2 blends are six micro-ops.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn swap<S: Simd>(a: u16x16<S>, b: u16x16<S>, select: u16x16<S>) -> (u16x16<S>, u16x16<S>) {
@@ -419,10 +374,6 @@ fn swap<S: Simd>(a: u16x16<S>, b: u16x16<S>, select: u16x16<S>) -> (u16x16<S>, u
     (a ^ moved, b ^ moved)
 }
 
-/// The comb of tap `TAP` for row `ROW` plus [`COMB_BIAS`], without the
-/// clips: `center2` is the centre doubled less [`COMB_BIAS`]. It is the
-/// clipped negated comb, negated, when no tap read differs from the centre
-/// by more than the tap's bound or by more than [`LINEAR_RANGE`].
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn linear_comb<S: Simd, W: WindowRows, const TAP: usize, const ROW: usize>(
@@ -443,14 +394,8 @@ fn linear_comb<S: Simd, W: WindowRows, const TAP: usize, const ROW: usize>(
     ) - center2
 }
 
-/// The class lane masks that transpose and mirror the taps.
 type Masks<S> = (u16x16<S>, u16x16<S>);
 
-/// The clipped sums of taps `K` and `T`, whose candidate samples coincide:
-/// each lane of one reads the tap its class moves `K` to, so the two combs
-/// select between the same two diff pairs. `select` is the class mask that
-/// sends `K`'s lanes to `T` (`transposed`, or `mirrored` when `K`'s transpose
-/// is itself and its mirror is `T`).
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn paired_combs<
@@ -485,9 +430,6 @@ fn paired_combs<
     ]
 }
 
-/// The clipped sums of the tap cycle `A`, `B`, `C`, `D`, whose four combs
-/// select among the same four diff pairs: mirroring swaps `A`/`B` and
-/// `C`/`D`, transposing swaps the pairs.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn cycle_combs<
@@ -533,21 +475,13 @@ fn cycle_combs<
     ]
 }
 
-/// The [`row_index`] tier whose combs all skip the clips.
 const LINEAR: u8 = 0;
-/// The [`row_index`] tier whose combs clip in the `TAP_GROUPS` entries of a bit set.
 const MIXED: u8 = 1;
-/// The [`row_index`] tier whose combs all clip.
 const CLIPPED: u8 = 2;
 
-/// The units of [`row_index`], each by one tap of each of its `TAP_GROUPS`
-/// entries: the groups of a unit share multiply-adds.
 const UNITS: [&[usize]; 6] = [&[4], &[0, 1], &[2, 3], &[8], &[9], &[5]];
-/// The comb pairs that skip the clips in every window of tier [`MIXED`]:
-/// with fewer, the tier's branches cost more than the clips.
 const MIXED_PAIRS: usize = 6;
 
-/// The comb pairs of `unit`.
 const fn unit_pairs(unit: &[usize]) -> usize {
     let (mut pairs, mut index) = (0, 0);
     while index < unit.len() {
@@ -557,13 +491,11 @@ const fn unit_pairs(unit: &[usize]) -> usize {
     pairs
 }
 
-/// The smallest class-0 clip bound of `unit`'s taps in `alpha`.
 fn unit_bound(alpha: &[[u16; 4]], unit: &[usize]) -> u16 {
     let groups = unit.iter().flat_map(|&tap| TAP_GROUPS[tap_group(tap)]);
     groups.fold(u16::MAX, |bound, &k| bound.min(alpha[k][0]))
 }
 
-/// Bit `g` for each `TAP_GROUPS` entry `g` of `unit`.
 const fn unit_groups(unit: &[usize]) -> u32 {
     let (mut groups, mut index) = (0, 0);
     while index < unit.len() {
@@ -573,7 +505,6 @@ const fn unit_groups(unit: &[usize]) -> u32 {
     groups
 }
 
-/// The `TAP_GROUPS` entry of tap `k`.
 const fn tap_group(k: usize) -> usize {
     let mut group = 0;
     loop {
@@ -588,10 +519,8 @@ const fn tap_group(k: usize) -> usize {
     }
 }
 
-/// The three § 7.20.5 `gdfIdx` sums of a row, in the halves of [`unpack_blocks`].
 type Sums = [[i32x8<Avx2>; 2]; 3];
 
-/// The § 7.20.5 error index `pos` of the biased `gdfIdx` sums `sums`.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn error_index(simd: Avx2, sums: Sums, params: &GdfSymParams) -> [u16; 16] {
@@ -603,18 +532,6 @@ fn error_index(simd: Avx2, sums: Sums, params: &GdfSymParams) -> [u16; 16] {
         .to_array()
 }
 
-/// The § 7.20.5 error indices of row `ROW` of 16 samples of any class mix:
-/// each `COMB_PAIRS` slot's combs, paired by [`unpack_pairs`], go
-/// into the sums from `init` as soon as they exist. Taps are grouped so that
-/// each group's combs share their candidate samples and selects: a tap and
-/// its transpose read mirrored offsets, and taps `4`, `6`, `7`, `11` form a
-/// cycle. Each of the [`UNITS`] skips the clips and swaps its combs instead
-/// of each diff in tier [`LINEAR`], and in tier [`MIXED`] when `clipped` has
-/// bit `g` clear for each of its `TAP_GROUPS` entries `g`. Each unit
-/// puts its own combs into the sums, adding where it skips the clips and
-/// subtracting where it clips: the two forms keep the compiler from merging
-/// them after the branch, which would hold every product on the stack. Out
-/// of line, so that the rows share no loads that would spill.
 #[inline(never)]
 fn row_index<W: WindowRows, const ROW: usize, const TIER: u8, const SWAP_TRANSPOSE: bool>(
     simd: Avx2,
@@ -726,10 +643,6 @@ fn row_index<W: WindowRows, const ROW: usize, const TIER: u8, const SWAP_TRANSPO
     })
 }
 
-/// Filters in place a row pair of 16 samples whose class changes every two
-/// samples, reading class-0 weights and moving each lane's taps by its
-/// class. A window with `tap_range` 0 adds zero at every tap, so its sums
-/// stay at the bias.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn slot_rows_with<W: WindowRows, R: RowSink>(

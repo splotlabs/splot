@@ -196,10 +196,7 @@ pub struct DeblockRecorder<'a> {
 }
 
 impl DeblockRecorder<'_> {
-    /// Records a chroma transform unit once for both planes: from its U
-    /// unit, as V's has the same geometry ([`ChromaDeblockRecords`]).
-    ///
-    /// [`ChromaDeblockRecords`]: crate::filters::deblock::ChromaDeblockRecords
+    /// Records a chroma transform unit once for both planes: from its U unit, as V's has the same geometry (`ChromaDeblockRecords`).
     pub fn record_chroma_unit(&mut self, plane_id: PlaneId, x: usize, y: usize, tx_size: usize) {
         if !self.needs.deblock || plane_id != PlaneId::U {
             return;

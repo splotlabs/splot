@@ -4,21 +4,15 @@
 use splot_core::span::ByteOffset;
 use splot_recon::{
     CurrentFrameSurface, PlaneId, PlaneRect, ReconSample, UnscaledPut, subpel_compound_block_with,
-    subpel_predict_block_compound_average_unscaled_strided_into_with,
 };
 
 use super::{
-    CWP_EQUAL, CompoundBlend, CompoundMcBlock, TranslationalCompoundPlane, ceil_shift,
-    compound_average_weights_are_uniform, luma_view, mc_planes, predict_compound_average_into,
-    translational_compound_plane, unscaled_put,
+    CWP_EQUAL, CompoundBlend, CompoundMcBlock, ceil_shift, compound_average_weights_are_uniform,
+    luma_view, mc_planes, predict_compound_average_into, translational_compound_plane,
+    unscaled_put,
 };
 use crate::Result;
 
-/// Predicts a translational COMPOUND_AVERAGE block straight into `sink` and
-/// returns whether it did; `false` for any other block, one whose weights
-/// are not uniform or one with a plane the frame edge clips, which the
-/// caller predicts through the general path. A declined block may have had
-/// planes written; the general path rewrites them.
 pub(super) fn predict_translational_direct<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
@@ -59,10 +53,6 @@ pub(super) fn predict_translational_direct<T: ReconSample>(
     )
 }
 
-/// The unscaled descriptor path: both references' windows of luma and of
-/// both chroma planes resolved once and stored by one recon call. Returns
-/// which of luma and chroma it stored, or `None` without writing when the
-/// weights of a plane are not uniform.
 fn predict_unscaled<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
@@ -131,9 +121,6 @@ fn predict_unscaled<T: ReconSample>(
     )))
 }
 
-/// Predicts the planes of `block` that `done` does not mark, each through
-/// its translational plane, when every one has uniform weights and a
-/// contiguous target; `false` without writing them otherwise.
 fn predict_planes<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
@@ -180,33 +167,17 @@ fn predict_planes<T: ReconSample>(
     }
     for (plane, target, translation) in translations.into_iter().flatten() {
         sink.with_contiguous_rect_mut(plane, target, |output, stride| {
-            predict_unscaled_or_two_call(backend, &translation, cwp_weight, output, stride)
+            predict_compound_average_into(
+                backend,
+                &translation.plane,
+                &translation.params,
+                cwp_weight,
+                None,
+                None,
+                output,
+                stride,
+            )
         })?;
     }
     Ok(true)
-}
-
-pub(super) fn predict_unscaled_or_two_call<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    translation: &TranslationalCompoundPlane<'_, T>,
-    cwp_weight: i16,
-    output: &mut [T],
-    stride: usize,
-) -> splot_recon::Result<()> {
-    let ([view0, view1], [params0, params1]) = (&translation.plane.views, &translation.params);
-    if subpel_predict_block_compound_average_unscaled_strided_into_with(
-        backend, view0, params0, view1, params1, cwp_weight, output, stride,
-    )? {
-        return Ok(());
-    }
-    predict_compound_average_into(
-        backend,
-        &translation.plane,
-        &translation.params,
-        cwp_weight,
-        None,
-        None,
-        output,
-        stride,
-    )
 }

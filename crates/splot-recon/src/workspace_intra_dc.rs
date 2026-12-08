@@ -8,13 +8,8 @@ use crate::{IntraRectBlockSize, PlaneId, ReconSample, Result};
 
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// Extracts left and above in-storage edges for a rectangular block.
-    ///
-    /// Reads only adjacent in-storage edges; AV2 edge availability remains
-    /// caller-owned.
-    ///
     /// # Errors
-    /// Returns [`crate::ReconError`] when the plane is absent or the target rectangle is
-    /// out of bounds.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn intra_dc_edges_for_rect(
         &self,
         plane: PlaneId,
@@ -27,11 +22,9 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         Ok(edges)
     }
 
-    /// [`Self::intra_dc_edges_for_rect`] into caller storage, which avoids
-    /// moving the sample arrays after they are written.
-    ///
+    /// `Self::intra_dc_edges_for_rect` into caller storage, which avoids moving the sample arrays after they are written.
     /// # Errors
-    /// As [`Self::intra_dc_edges_for_rect`].
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn intra_dc_edges_for_rect_into(
         &self,
         plane: PlaneId,

@@ -20,15 +20,9 @@ use super::mc::{McBlockRect, motion_compensate_single_block_into};
 use super::mv_scaling::PlaneScaling;
 use super::reference::HeldFrameSamples;
 
-/// Maximum luma tile side accepted by `splot-recon` subpel MC (AV2 max superblock side).
 const MAX_UNSCALED_TILE: usize = 256;
 
 /// Reconstructs an `OBU_BRIDGE_FRAME` or `bru_inactive = 1` frame from its sole reference.
-///
-/// AV2 § 5.20.2.1 forces `bru_mode = BRU_INACTIVE`; § 5.20.5.2 then fixes every
-/// block to reference 0, zero motion vector, skip, and `EIGHTTAP_SHARP`. With bridge
-/// frame filters disabled by § 5.18.2, the resulting coded frame is a sharp-filtered,
-/// zero-motion prediction from the selected reference, including reference scaling.
 #[expect(clippy::too_many_arguments)]
 pub fn reconstruct_u16(
     backend: splot_core::simd::SimdBackend,
@@ -127,12 +121,6 @@ pub(crate) fn reconstruct<T: ReconSample>(
     Ok(workspace.freeze()?)
 }
 
-/// Visits the luma MC rectangles for a bridge or `bru_inactive = 1` frame.
-///
-/// Unscaled frames (AV2 § 7.2 / § 7.13.3.17: unit scale, zero MV) tile into
-/// `<= 256x256` chunks; scaled frames walk the normative § 5.20.2.1 / § 5.20.3.1
-/// superblock and boundary-implied partition leaves so each block preserves its
-/// § 7.13.3.17 scaled origin and § 7.13.3.18 tap selection.
 #[cold]
 #[inline(never)]
 fn visit_bridge_rects(
@@ -175,9 +163,7 @@ fn visit_bridge_rects(
     })
 }
 
-/// Builds the § 7.2 / § 7.23 saved motion field for bridge and `bru_inactive`
-/// frames: every covered 8x8 cell references the selected source with a zero
-/// motion vector (§ 5.20.5.2, § 7.2).
+/// Builds the § 7.2 / § 7.23 saved motion field for bridge and `bru_inactive` frames: every covered 8x8 cell references the selected source with a zero motion vector (§ 5.20.5.2, § 7.2).
 #[cold]
 #[inline(never)]
 pub fn motion_field(

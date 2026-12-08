@@ -13,10 +13,6 @@ use super::{
 };
 
 /// One full-width source superblock row of temporal motion.
-///
-/// A band the frame is still filling owns its cells. A band sliced off a field
-/// that is already published borrows that field's cells instead, so publishing
-/// a settled field costs one shared handle per band rather than a copy of it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TemporalMotionBand {
     pub(super) layout: MotionFieldLayout,
@@ -116,7 +112,6 @@ impl TemporalMotionBand {
         }
     }
 
-    /// Publishes owned cells once; complete-field views share the same storage.
     pub(crate) fn into_shared(mut self) -> Self {
         if let BandCells::Owned(cells) = &mut self.cells {
             self.cells = BandCells::Published(Arc::new(core::mem::take(cells)));
@@ -130,10 +125,7 @@ impl TemporalMotionBand {
             .min(self.layout.height8)
     }
 
-    #[expect(
-        clippy::inline_always,
-        reason = "TMVP projection reads one row at a time"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn row(&self, y8: usize) -> Option<&[StoredTemporalCell]> {
         let row = y8.checked_sub(self.row_base8)?;

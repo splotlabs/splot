@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AVX2 table gathers behind a safe interface: every index is masked into the
-//! table before the gather reads it.
+//! AVX2 table gathers behind a safe interface: every index is masked into the table before the gather reads it.
 
 #![allow(
     unsafe_code,
@@ -11,8 +10,6 @@
 
 use core::arch::x86_64::{__m128i, __m256i, _mm_and_si128, _mm_set1_epi32, _mm256_i32gather_epi64};
 
-/// The eight-byte rows `table[rows[k] % N]` of the four `i32` lanes of
-/// `rows`, in lane order.
 #[inline]
 #[target_feature(enable = "avx2")]
 pub(crate) fn rows_u64<const N: usize>(table: &[[u8; 8]; N], rows: __m128i) -> __m256i {

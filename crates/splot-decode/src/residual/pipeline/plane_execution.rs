@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Shared residual-plane parsing and reconstruction.
-//!
-//! Feature tracking: `INFRA-DECODE-PARALLEL-STAGES`.
 
 use core::{num::NonZeroU32, ops::Range};
 
@@ -29,23 +27,13 @@ use super::{
 use crate::tile::block_context::{BlockCtx, FrameTileCtx};
 use splot_core::headers::sequence::ChromaFormatIdc;
 
-/// One block's planes, as a range of the row's arena.
-///
-/// A list per block cost an allocation for every general-intra block until the
-/// pools saturated, because the pipeline holds a whole frame's blocks at once.
-/// The row already outlives them all -- the commit spine replays it later --
-/// so its blocks share one arena and keep a range into it, the way they share
-/// one coefficient buffer.
 pub(crate) struct ParsedGeneralIntraResidual {
     planes: core::ops::Range<u32>,
 }
 
-/// The planes a row's blocks have parsed so far, and the frame and tile
-/// facts of the row's tile.
 pub(crate) struct ResidualPlaneArena {
     planes: Vec<ParsedResidualPlane>,
     units: Vec<ParsedTransformUnit>,
-    /// Palette map offsets in planes and units address this row's samples.
     pub(super) palette_maps: Vec<u8>,
     pub(crate) frame: FrameTileCtx,
 }
@@ -134,7 +122,6 @@ impl ResidualPlaneArena {
         u32::try_from(self.planes.len()).map_err(|_| ResidualPlanError::InvalidGeometry)
     }
 
-    /// Reads each planned plane into the arena in syntax order.
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn parse(
         &mut self,

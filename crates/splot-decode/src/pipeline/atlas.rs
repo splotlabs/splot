@@ -32,7 +32,7 @@ pub struct AtlasLayout {
 /// The association between one decoded picture and one scoped atlas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AtlasAssociation {
-    /// Extended-layer ID of the atlas. ID 31 identifies a global atlas.
+    /// Extended-layer ID of the atlas.
     pub scope: ExtendedLayerId,
     /// Atlas ID in this scope.
     pub atlas_id: u8,
@@ -45,7 +45,7 @@ pub struct AtlasAssociation {
     pub priority_order: Option<u8>,
     /// LCR rendering method, when specified.
     pub rendering_method: Option<u8>,
-    /// Layout at the picture's source position. A referenced global atlas can be absent.
+    /// Layout at the picture's source position.
     pub layout: Option<Arc<AtlasLayout>>,
 }
 
@@ -65,9 +65,8 @@ pub struct ExternalAtlases {
 
 impl ExternalAtlases {
     /// Supplies one Annex B length-delimited atlas OBU.
-    ///
     /// # Errors
-    /// Returns a malformed-source error for an invalid scope, payload, offset range, or OBU count.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn insert(&mut self, obu: &[u8], base_offset: ByteOffset) -> Result<()> {
         if base_offset.get().checked_add(obu.len() as u64).is_none() {
             return Err(invalid(

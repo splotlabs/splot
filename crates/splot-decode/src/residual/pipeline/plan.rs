@@ -135,8 +135,7 @@ impl GeneralIntraResidualPlan {
         Ok(plan)
     }
 
-    /// The planned transform blocks in syntax order as
-    /// `(plane, x, y, tx_size, tx_fills_residual_block)`, positions in plane samples.
+    /// The planned transform blocks in syntax order as `(plane, x, y, tx_size, tx_fills_residual_block)`, positions in plane samples.
     pub fn transform_blocks(
         &self,
     ) -> impl Iterator<Item = (usize, usize, usize, usize, bool)> + '_ {
@@ -152,7 +151,6 @@ impl GeneralIntraResidualPlan {
     }
 }
 
-/// [`ResidualPlanInput::Chroma`] into `sink`, in syntax order.
 fn plan_chroma<E: From<ResidualPlanError>>(
     sink: &mut impl FnMut(ResidualPlanePlan) -> Result<(), E>,
     block_ctx: BlockCtx,
@@ -246,7 +244,6 @@ impl ResidualPlanePlan {
     }
 }
 
-/// [`ResidualPlanInput::Rect`] into `planes`, in syntax order.
 fn plan_rect<E: From<ResidualPlanError>>(
     planes: &mut impl FnMut(ResidualPlanePlan) -> Result<(), E>,
     block_ctx: BlockCtx,

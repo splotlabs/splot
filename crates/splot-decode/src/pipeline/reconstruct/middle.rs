@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Middle directional, two-sided, and cardinal neighbour intra entries with middle edge assembly.
-//!
-//! Feature tracking: `RECON-INTRA-MIDDLE-DIRECTIONAL-ANGLE-PREDICTION`.
 
 use splot_core::simd::SimdBackend;
 use splot_recon::{
@@ -494,8 +492,6 @@ fn build_above_only_middle_mrl_left_idif_edge<T: ReconSample>(
     filled_middle_mrl_idif_edge(height, mrl_index, seed, seed)
 }
 
-/// The last plane position, along the row (`row`) or column, of a `side`-long
-/// edge run from `start` clamped to the plane storage.
 fn clamped_limit<T: ReconSample>(
     workspace: &CurrentFrameWorkspace<T>,
     plane_id: PlaneId,
@@ -597,8 +593,6 @@ fn build_two_sided_middle_mrl_left_idif_edge<T: ReconSample>(
     )
 }
 
-/// An MRL IDIF edge whose negative logical positions hold `negative` and
-/// whose others hold `positive`.
 fn filled_middle_mrl_idif_edge<T: ReconSample>(
     side: usize,
     mrl_index: usize,
@@ -619,9 +613,6 @@ fn filled_middle_mrl_idif_edge<T: ReconSample>(
     )
 }
 
-/// The `side + mrlIndex + 4` MRL IDIF edge: `negative` writes logical
-/// `-1 - mrlIndex ..= -1`, `positive` logical `0 ..= side + 1`, and slice index
-/// zero repeats logical `-1 - mrlIndex`.
 fn build_two_sided_middle_mrl_idif_edge<T: ReconSample>(
     side: usize,
     mrl_index: usize,

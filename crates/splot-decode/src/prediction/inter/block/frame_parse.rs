@@ -2,15 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! The block-level parse/reconstruct seam of one inter frame.
-//!
-//! The entropy pass reads no reference sample and no projected motion field —
-//! its § 7.12.2 TIP reference pair comes from the header's order hints — so it
-//! settles by the bitstream alone. [`InterFrameParser`] advances one unit at a
-//! time, then finalizes the frame's CDF subset and filter
-//! grids, which are entropy-pass products too. What is still owed is the § 7.9
-//! temporal prelude, the § 7.12 resolve pass and reconstruction.
-//! [`prepare_scheduled_recon`] converts that work into the row graph
-//! once the frame becomes admissible.
 
 use super::super::MotionFieldHandle;
 use super::*;
@@ -20,16 +11,12 @@ use std::sync::Arc;
 #[cfg(test)]
 mod scheduled_frame;
 
-/// One inter frame after its entropy pass, owned so its reconstruction can run
-/// after the driver has moved on to the next frame's parse.
+/// One inter frame after its entropy pass, owned so its reconstruction can run after the driver has moved on to the next frame's parse.
 pub struct InterFrameParse {
     unit_count: usize,
     records: crate::filters::wienerns_lr::FrameFilterRecords,
-    /// The end-of-walk CDF subset published to the canonical `PipelineFrame`.
     pub(crate) frame_cdfs: Arc<FrameCdfSubset>,
     cdef_grid: crate::filters::cdef::CdefUnitGrid,
-    /// The walk-parsed CCSO blocks, whose reused planes are copied once the
-    /// grids they reuse are published.
     ccso_state: crate::filters::wienerns_lr::tx_records::ccso::CcsoState,
     pub(crate) segment_ids: Arc<FrameSegmentIdMap>,
     gdf_grid: Option<crate::filters::gdf::GdfBlockGrid>,
@@ -42,12 +29,8 @@ pub struct InterFrameParser {
     single_parsed: Option<tile::ParsedTile>,
     setup: super::InterParseSetup,
     tiles: usize,
-    /// Tiles parsed so far.
     tile: usize,
-    /// The parsed tiles of a multi-tile frame, until they merge in tile order.
     kept: Vec<Option<tile::ParsedTile>>,
-    /// Units the merged tiles published: all but the last tile parse a
-    /// trailing empty unit they do not publish.
     merged_units: usize,
     segment_ids: Vec<TileSegmentIdState>,
 }
@@ -66,8 +49,6 @@ impl InterFrameParser {
         }
     }
 
-    /// Lays tile `tile`'s filter states out of the frame's, which no tile
-    /// merges into before every tile is parsed.
     pub(crate) fn open_tile(
         &self,
         tile: &crate::bitstream::tile_payload::DecodeTileWorkUnit,
@@ -87,7 +68,6 @@ impl InterFrameParser {
         })
     }
 
-    /// Keeps tile `index`'s parse, returning whether every tile is kept.
     pub(crate) fn keep_tile(&mut self, index: usize, parsed: TileParse) -> Result<bool> {
         if self.kept.is_empty() {
             self.kept
@@ -103,7 +83,6 @@ impl InterFrameParser {
         Ok(self.tile == self.tiles)
     }
 
-    /// Merges the kept tiles into the frame in tile order.
     pub(crate) fn merge_tiles(
         &mut self,
         work_units: &[crate::bitstream::tile_payload::DecodeTileWorkUnit],
@@ -133,8 +112,6 @@ impl InterFrameParser {
         Ok(())
     }
 
-    /// Parses superblock units in `chunk_units` batches while `continue_parsing`
-    /// holds, returning whether the frame's entropy pass has ended.
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn parse_chunks_while(
         &mut self,
@@ -260,10 +237,7 @@ impl InterFrameParser {
     }
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "transient parse step return value; Finished is moved immediately into kept or single_parsed"
-)]
+#[expect(clippy::large_enum_variant)]
 enum ParserStep {
     Paused(Box<tile::TileParser<splot_core::symbol::SymbolDecoderState>>),
     Finished(tile::ParsedTile),
@@ -291,7 +265,6 @@ fn step_scheduled_parser(
     }
 }
 
-/// One tile of a multi-tile frame, laid out to parse on its own.
 pub(crate) struct OpenTile {
     params: tile::TileWalkParams,
     states: (CdefState, GdfState, CcsoState),
@@ -303,24 +276,17 @@ struct PausedTileState {
     parser: tile::TileParser<splot_core::symbol::SymbolDecoderState>,
 }
 
-/// A multi-tile parser suspended between superblock rows under backpressure.
 pub(crate) struct PausedTile(Box<PausedTileState>);
 
-/// Outcome of one bounded parse step on a multi-tile job.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "transient parse step return value; Finished is moved immediately into kept"
-)]
+#[expect(clippy::large_enum_variant)]
 pub(crate) enum TileParseStep {
     Paused(PausedTile),
     Finished(TileParse),
 }
 
-/// One parsed tile, kept until the frame merges every tile.
 pub(crate) struct TileParse(tile::ParsedTile);
 
 impl OpenTile {
-    /// Steps tile `index` of `tiles` in `chunk_units` batches while `continue_parsing` holds.
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn parse_chunks_while(
         self,
@@ -364,7 +330,6 @@ impl OpenTile {
 }
 
 impl PausedTile {
-    /// Resumes a paused multi-tile parser in `chunk_units` batches while `continue_parsing` holds.
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn parse_chunks_while(
         self,
@@ -407,7 +372,6 @@ fn finish_tile_step(params: tile::TileWalkParams, step: ParserStep) -> TileParse
 }
 
 impl InterFrameParse {
-    /// Publishes the products the next frames' entropy passes read.
     pub(crate) fn publish_products(&mut self) -> Result<()> {
         self.products
             .as_mut()
@@ -415,10 +379,6 @@ impl InterFrameParse {
             .settle_entropy(Arc::clone(&self.frame_cdfs), Arc::clone(&self.segment_ids));
         Ok(())
     }
-    /// Hands the frontier the filter state the § 8.2 pass settles last.
-    ///
-    /// Reconstruction is already admitted by the time this runs; only the
-    /// § 7.17 frontier chain waits on it.
     pub(in crate::prediction::inter) fn attach_filters<T: ReconSample>(
         self,
         pending: PendingFilterAttach<T>,
@@ -477,8 +437,7 @@ impl InterFrameParse {
     }
 }
 
-/// The frame-level filter inputs a scheduled walk keeps until its § 8.2 pass
-/// has settled the grids they are built from.
+/// The frame-level filter inputs a scheduled walk keeps until its § 8.2 pass has settled the grids they are built from.
 pub struct PendingFilterAttach<T: ReconSample> {
     info: splot_recon::DecodedFrameInfo,
     plane_sizes: [Option<splot_recon::PlaneSize>; 3],
@@ -487,8 +446,6 @@ pub struct PendingFilterAttach<T: ReconSample> {
     progress: Arc<crate::pipeline::frame_progress::FrameProgress<T>>,
 }
 
-/// Runs the temporal prelude and builds the scheduled reconstruction from the
-/// half of the walk that is settled before the entropy pass reads a unit.
 #[expect(clippy::too_many_arguments)]
 pub(in crate::prediction::inter) fn prepare_scheduled_recon<T: ReconSample>(
     scratch: InterDecodeScratch<T>,

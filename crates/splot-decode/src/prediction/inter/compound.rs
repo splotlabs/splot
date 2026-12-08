@@ -132,9 +132,7 @@ pub(crate) fn read_compound_reference_pair(
     compound_reference_pair(input, &mut TileModeSymbols { cdfs, symbols })
 }
 
-/// § 5.20.7.11 `read_compound_ref`: `symbols` answers each `comp_ref`
-/// symbol, so a writer that answers for a target pair codes exactly the
-/// symbols the decoder reads.
+/// § 5.20.7.11 `read_compound_ref`: `symbols` answers each `comp_ref` symbol, so a writer that answers for a target pair codes exactly the symbols the decoder reads.
 #[inline]
 pub fn compound_reference_pair(
     input: CompoundParseInput,
@@ -226,8 +224,7 @@ pub(crate) fn read_compound_mode_syntax(
     }
 }
 
-/// § 5.20.7.6 compound `YMode` of the reference `pair` with the
-/// `(NewMvContext, is_joint)` contexts; `symbols` answers each symbol.
+/// § 5.20.7.6 compound `YMode` of the reference `pair` with the `(NewMvContext, is_joint)` contexts; `symbols` answers each symbol.
 #[inline]
 pub fn compound_y_mode(
     pair: (i8, i8),

@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! § 5.20.7.13/14 warp motion syntax and the § 7.13.3.23/24 model
-//! derivations: is_warp/warp_mv/extend/local reads, the shared
-//! DRL+precision+MVD tail, least-squares and extension estimation, and the
-//! warp-delta parameter reads.
+//! § 5.20.7.13/14 warp motion syntax and the § 7.13.3.23/24 model derivations: is_warp/warp_mv/extend/local reads, the shared DRL+precision+MVD tail, least-squares and extension estimation, and the warp-delta parameter reads.
 
 use super::super::find_mv_stack::reduce_warp_model;
 use super::*;
@@ -227,8 +224,6 @@ pub(super) fn extend_warp_estimation(
     Ok(extended)
 }
 
-/// AVM `get_extend_base_pos` rejects TIP spatial bases, although that guard is
-/// absent from the mirrored AV2 § 7.13.3.24 pseudocode.
 pub(super) fn extend_warp_base_position(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
@@ -244,8 +239,6 @@ pub(super) fn extend_warp_base_position(
     fallback
 }
 
-/// § 5.20.7.13 warp syntax for one leaf: the model source plus the indices,
-/// precision and MVD the § 7.13.3 derivations consume.
 pub(super) struct ParsedWarpSyntax {
     pub(super) source: WarpModelSource,
     pub(super) ref_mv_idx: usize,
@@ -254,8 +247,6 @@ pub(super) struct ParsedWarpSyntax {
     pub(super) precision: BlockPrecisionRecord,
 }
 
-/// § 5.20.7.13 DRL index, per-block precision and MVD read by both WARP_NEWMV
-/// forms once the warp reference index (if any) is known.
 struct WarpNewmvTail {
     ref_mv_idx: usize,
     precision: BlockPrecisionRecord,
@@ -317,8 +308,7 @@ pub fn frame_mvd_sign_derivation_allowed(
         && frame_config.precision() <= MV_PRECISION_QUARTER_PEL
 }
 
-/// AV2 § 5.20.7.13 `is_mvd_sign_derive_allowed` of a block whose frame
-/// passes [`frame_mvd_sign_derivation_allowed`] as `frame_allowed`.
+/// AV2 § 5.20.7.13 `is_mvd_sign_derive_allowed` of a block whose frame passes `frame_mvd_sign_derivation_allowed` as `frame_allowed`.
 pub const fn inter_mvd_sign_derivation_allowed(
     frame_allowed: bool,
     single_mode: u8,
@@ -509,10 +499,6 @@ pub const WEDGE_ANGLE_DIST_TO_INDEX: [[i8; 4]; 20] = [
     [-1, 65, 66, 67],
 ];
 
-/// Reads the AV2 section 5.20.7.15 inter-intra tail shared by the plain and warp
-/// readers: the inter-intra mode, the wedge flag, and the wedge index. Each caller
-/// keeps its own eligibility test and enable symbol and delegates once the block is
-/// known to be inter-intra coded.
 pub(super) fn read_active_inter_intra_tail(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
@@ -659,8 +645,6 @@ fn read_warp_delta_syntax(
     })
 }
 
-/// AV2 § 7.13.3.25: the parsed warp deltas applied to the § 7.12 warp
-/// candidate, reduced and re-centred on the block's motion vector.
 pub(super) fn apply_warp_delta(
     mut params: [i32; 6],
     delta: WarpDeltaSyntax,
@@ -700,8 +684,6 @@ pub(super) fn apply_warp_delta(
     Ok(params)
 }
 
-/// The four AV2 section 5.20.5.9 `warp_delta_param` positions. Their CDF context is
-/// shared pairwise, so the enum keeps the index-to-context mapping total.
 #[derive(Clone, Copy)]
 enum WarpDeltaParam {
     Two,

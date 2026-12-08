@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 § 7.13.3.30 inter-intra prediction: per-plane intra predictors built
-//! from reconstructed neighbour edges, blended over the in-storage inter
-//! prediction by the block engine.
-//!
-//! Feature tracking: `INFRA-DECODE-SERIAL-HOT-PATHS`.
+//! AV2 § 7.13.3.30 inter-intra prediction: per-plane intra predictors built from reconstructed neighbour edges, blended over the in-storage inter prediction by the block engine.
 
 use splot_core::simd::SimdBackend;
 use splot_recon::{

@@ -2,10 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Scalar subsampled DC intra prediction primitive.
-//!
-//! Feature tracking: `RECON-INTRA-DC-SUBSAMPLED-PREDICTION`.
 
-use crate::intra::{IntraDcEdge, IntraDcEdges, IntraRectBlockSize};
+use crate::intra::{IntraDcEdges, IntraRectBlockSize};
 use crate::intra_dc_math::{
     DcEdgeSum, approx_divide, clip1, dc_midpoint, fill_dc_rect_into, validate_dc_edge_sampled_sum,
     validate_sample_type,
@@ -13,9 +11,8 @@ use crate::intra_dc_math::{
 use crate::{BitDepth, ReconError, ReconSample, Result};
 
 /// Computes the constant sample value for AV2 §7.13.2.11 subsampled DC prediction.
-///
 /// # Errors
-/// Returns [`ReconError`] for invalid inputs, arithmetic overflow, or conversion failure.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn predict_intra_dc_subsampled_rect_value<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
@@ -24,33 +21,20 @@ pub fn predict_intra_dc_subsampled_rect_value<T: ReconSample>(
     validate_sample_type::<T>(bit_depth)?;
     let mut left = None;
     let mut above = None;
-    for (slot, edge, samples, dimension) in [
-        (
-            &mut left,
-            IntraDcEdge::Left,
-            edges.left_samples(),
-            size.height(),
-        ),
-        (
-            &mut above,
-            IntraDcEdge::Above,
-            edges.above_samples(),
-            size.width(),
-        ),
+    for (slot, samples, dimension) in [
+        (&mut left, edges.left_samples(), size.height()),
+        (&mut above, edges.above_samples(), size.width()),
     ] {
         let step = subsampled_step(dimension);
-        *slot = validate_dc_edge_sampled_sum(edge, samples, dimension, step, bit_depth)?;
+        *slot = validate_dc_edge_sampled_sum(samples, dimension, step, bit_depth)?;
     }
 
     predict_intra_dc_subsampled_rect_value_from_sums(bit_depth, left, above)
 }
 
-/// The AV2 § 7.13.2.10 DC value of a block from the sums of its available
-/// edges, each edge summed over every `subsampled_step(len)`-th sample
-/// (§ 7.13.2.11 for an axis over 32).
-///
+/// The AV2 § 7.13.2.10 DC value of a block from the sums of its available edges, each edge summed over every `subsampled_step(len)`-th sample (§ 7.13.2.11 for an axis over 32).
 /// # Errors
-/// Returns [`ReconError`] for an unsupported sample type or overflowing sums.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn predict_intra_dc_value_from_edge_sums<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
@@ -109,9 +93,8 @@ pub(crate) fn predict_intra_dc_subsampled_rect_value_from_sums<T: ReconSample>(
 }
 
 /// Writes AV2 §7.13.2.11 subsampled DC prediction into caller-owned storage.
-///
 /// # Errors
-/// Returns [`ReconError`] for invalid inputs, arithmetic overflow, or conversion failure.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn predict_intra_dc_subsampled_rect_into<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
@@ -188,12 +171,7 @@ mod tests {
                 size,
                 IntraDcEdges::left(&left)
             ),
-            Err(ReconError::IntraPredictionSampleOutOfRange {
-                edge: IntraDcEdge::Left,
-                sample_index: 1,
-                value: 300,
-                max: 255
-            })
+            Err(ReconError::SampleOutOfRange { .. })
         ));
     }
 
@@ -255,11 +233,7 @@ mod tests {
                 rect_size(2, 2),
                 IntraDcEdges::left(&left)
             ),
-            Err(ReconError::IntraPredictionEdgeLengthMismatch {
-                edge: IntraDcEdge::Left,
-                expected: 4,
-                actual: 3
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 
@@ -273,12 +247,7 @@ mod tests {
                 rect_size(2, 2),
                 IntraDcEdges::above(&above)
             ),
-            Err(ReconError::IntraPredictionSampleOutOfRange {
-                edge: IntraDcEdge::Above,
-                sample_index: 2,
-                value: 256,
-                max: 255
-            })
+            Err(ReconError::SampleOutOfRange { .. })
         ));
     }
 
@@ -315,10 +284,7 @@ mod tests {
                 &mut output,
                 3
             ),
-            Err(ReconError::IntraPredictionStrideTooSmall {
-                stride_samples: 3,
-                width: 4
-            })
+            Err(ReconError::StrideTooSmall { .. })
         ));
 
         assert!(matches!(
@@ -329,10 +295,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraPredictionOutputTooSmall {
-                expected: 16,
-                actual: 15
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 }

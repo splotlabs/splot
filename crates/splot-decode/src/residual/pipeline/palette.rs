@@ -23,7 +23,6 @@ const PALETTE_ROW_COPY_LAST: u8 = 1;
 const PALETTE_DIRECTION_REASON: &str = "palette_direction";
 const PALETTE_UNIFORM_REASON: &str = "palette_color_idx_uniform";
 
-/// One-based byte offset into the row's packed palette samples.
 fn palette_offset(start: usize) -> Result<NonZeroU32, GeneralIntraResidualError> {
     u32::try_from(start)
         .ok()
@@ -98,8 +97,6 @@ impl ResidualPlanePlan {
 }
 
 impl ResidualPlaneArena {
-    /// Reads § 5.20.8.4 `palette_tokens` into the arena before `read_block_tx_size`
-    /// (§ 5.20.4 `decode_block`).
     #[cold]
     #[inline(never)]
     pub(crate) fn read_palette_color_map(
@@ -226,10 +223,6 @@ fn read_palette_colors(
     Ok(())
 }
 
-/// Extends the visible `cols` x `rows` corner of the row-major `map` over the
-/// whole block, as § 5.20.8.4 `palette_tokens` ends: each visible row repeats
-/// its last visible sample, and each row below repeats the last visible row.
-/// An empty corner leaves `map` as it is.
 fn extend_palette_map(map: &mut [u8], width: usize, cols: usize, rows: usize) {
     if cols == 0 || rows == 0 {
         return;
@@ -285,7 +278,6 @@ const fn unsigned_bits(num_values: usize) -> usize {
 
 type ColorOrder = [u8; PALETTE_MAX_SIZE];
 
-/// The § 5.20.8.5 context and color order indexed by left, top and diagonal color.
 static COLOR_CONTEXTS: [[[(u8, ColorOrder); PALETTE_MAX_SIZE]; PALETTE_MAX_SIZE];
     PALETTE_MAX_SIZE] = {
     let mut contexts =

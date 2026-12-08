@@ -2,14 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Intra (key / intra-only) frame decode through the unified block engine.
-//!
-//! An intra frame runs the same shared block walk as inter frames
-//! (`decode_inter_blocks`) with a null reference set (`num_total_refs == 0`), so
-//! every block takes the `is_inter == 0` arm and reconstructs through the shared
-//! general-intra block parser. The
-//! frame-level loop filters run through the same shared `into_filtered_frame` sink
-//! as the inter path (deblock, then CDEF over the walk-parsed strength grid, then
-//! CCSO and loop-restoration), so intra and inter share one final-filter stage.
 
 use splot_core::annexb::ObuEnvelope;
 use splot_core::headers::frame::{FrameHeaderCore, InterpolationFilter};
@@ -102,10 +94,11 @@ pub(crate) fn walk_intra_frame<T: ReconSample>(
         sequence.general.chroma_format_idc,
     )?;
     let mut recycled = scratch.pooled_planes();
-    let workspace = CurrentFrameWorkspace::<T>::new_recycled_from(
+    let workspace = CurrentFrameWorkspace::<T>::new_recycled_for_frame(
         geometry.info(),
         scratch.kernels(),
         &mut recycled,
+        core.refresh_frame_flags != Some(0),
     )?; // § 7.11 writes every coded sample before any read
 
     let reference = InterReferenceState::<T>::empty().map_err(|_| {

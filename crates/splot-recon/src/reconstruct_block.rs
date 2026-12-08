@@ -2,23 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 transform-block reconstruction: the residual chain composition.
-//!
-//! This module composes the three scheduler-free `splot-recon` residual
-//! primitives into the AV2 transform-block reconstruction sequence a decoder (or
-//! an encoder closed loop) runs to turn decoded quantized coefficients into
-//! reconstructed samples:
-//!
-//! 1. § 7.14.4 dequantization
-//!    ([`07-decoding-process.md`](../../../docs/spec/av2/1.0.0/07-decoding-process.md)
-//!    `#s-7-14-4`) via [`dequantize_block`],
-//! 2. § 7.15.4 inverse transform (`#s-7-15-4`) via [`inverse_transform_2d_outer`], and
-//! 3. § 7.14.3 reconstruction / residual addition with § 4.8 `Clip1` (`#s-7-14-3`)
-//!    via [`reconstruct_add_residual`].
-//!
-//! Feature tracking: `RECON-RECONSTRUCT-TRANSFORM-BLOCK`.
-//!
-//! The caller supplies decoded coefficients, resolved transform and
-//! dequantization parameters, and working buffers.
 
 use splot_core::simd::SimdBackend;
 
@@ -31,7 +14,6 @@ use crate::secondary_transform::{
 };
 use crate::{ReconSample, Result};
 
-/// Reconstructs one transform block from its decoded quantized coefficients.
 #[cfg(test)]
 pub(crate) fn reconstruct_transform_block_residual<T: ReconSample>(
     prediction: &[T],
@@ -54,12 +36,9 @@ pub(crate) fn reconstruct_transform_block_residual<T: ReconSample>(
     )
 }
 
-/// Reconstructs one transform block from its decoded quantized coefficients
-/// using `backend`.
-///
+/// Reconstructs one transform block from its decoded quantized coefficients using `backend`.
 /// # Errors
-/// Propagates the first failing primitive: dequantization, primary inverse
-/// transform, or residual addition.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[expect(clippy::too_many_arguments)]
 pub fn reconstruct_transform_block_residual_with<T: ReconSample>(
     backend: SimdBackend,
@@ -85,12 +64,9 @@ pub fn reconstruct_transform_block_residual_with<T: ReconSample>(
     )
 }
 
-/// Reconstructs one transform block with an optional AV2 § 7.15.3 secondary
-/// inverse transform using `backend` and the wider kernels of `kernels`.
-///
+/// Reconstructs one transform block with an optional AV2 § 7.15.3 secondary inverse transform using `backend` and the wider kernels of `kernels`.
 /// # Errors
-/// Propagates the first failing primitive: dequantization, secondary transform,
-/// primary inverse transform, or residual addition.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[expect(clippy::too_many_arguments)]
 pub fn reconstruct_transform_block_residual_with_secondary_and_backend<T: ReconSample>(
     backend: SimdBackend,
@@ -128,11 +104,9 @@ pub fn reconstruct_transform_block_residual_with_secondary_and_backend<T: ReconS
     Ok(())
 }
 
-/// Runs AV2 § 7.14.4 dequantization of `quant` into `dequant`, then the optional
-/// § 7.15.3 secondary inverse transform, using `backend` and `kernels`.
-///
+/// Runs AV2 § 7.14.4 dequantization of `quant` into `dequant`, then the optional § 7.15.3 secondary inverse transform, using `backend` and `kernels`.
 /// # Errors
-/// Propagates the [`dequantize_block_with`] or secondary transform error.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
 pub fn dequantize_with_secondary_and_backend(
     backend: SimdBackend,
@@ -168,8 +142,8 @@ mod tests {
     use super::*;
     use crate::{BitDepth, PlaneId, QuantizerDeltas, ReconError, ac_quantizer, dc_quantizer};
 
-    fn dct_dequant_params(tx_width: usize, tx_height: usize, qindex: u32) -> DequantBlockParams {
-        let deltas = QuantizerDeltas {
+    fn dq_params(tw: usize, th: usize, qindex: u32, bd: BitDepth) -> DequantBlockParams {
+        let d = QuantizerDeltas {
             y_dc: 0,
             u_dc: 0,
             v_dc: 0,
@@ -177,235 +151,146 @@ mod tests {
             v_ac: 0,
         };
         DequantBlockParams {
-            dc_quant: dc_quantizer(PlaneId::Y, qindex, deltas, BitDepth::Eight),
-            ac_quant: ac_quantizer(PlaneId::Y, qindex, deltas, BitDepth::Eight),
-            tx_width,
-            tx_height,
+            dc_quant: dc_quantizer(PlaneId::Y, qindex, d, bd),
+            ac_quant: ac_quantizer(PlaneId::Y, qindex, d, bd),
+            tx_width: tw,
+            tx_height: th,
             dq_denom: 1,
-            bit_depth: BitDepth::Eight,
+            bit_depth: bd,
             qm: None,
         }
     }
 
-    fn dct_transform(log2: u32) -> InverseTransform2dOuter {
-        InverseTransform2dOuter::resolve(0, log2, log2, false, false, BitDepth::Eight, None)
-            .unwrap()
-    }
-
     #[test]
-    fn all_zero_quant_preserves_prediction_4x4() {
-        let transform = dct_transform(2);
-        let params = dct_dequant_params(4, 4, 100);
-        let prediction: [u8; 16] = core::array::from_fn(|i| 120 + (i as u8 % 7));
-        let (mut dq, mut res, mut out) = ([0i32; 16], [0i32; 16], [0u8; 16]);
-
-        reconstruct_transform_block_residual(
-            &prediction,
-            &[0i32; 16],
-            &params,
-            &transform,
-            &mut dq,
-            &mut res,
-            &mut out,
-        )
-        .unwrap();
-
-        assert_eq!(out, prediction);
-    }
-
-    #[test]
-    fn nonzero_dc_produces_uniform_signed_residual_4x4() {
-        let transform = dct_transform(2);
-        let params = dct_dequant_params(4, 4, 100);
-        let prediction = [128u8; 16];
-        let (mut dq, mut res) = ([0i32; 16], [0i32; 16]);
-
-        let mut positive = [0u8; 16];
-        let mut pos_quant = [0i32; 16];
-        pos_quant[0] = 200;
-        reconstruct_transform_block_residual(
-            &prediction,
-            &pos_quant,
-            &params,
-            &transform,
-            &mut dq,
-            &mut res,
-            &mut positive,
-        )
-        .unwrap();
-        assert!(
-            positive.iter().all(|&s| s == positive[0]),
-            "DC residual must be flat"
-        );
-        assert!(positive[0] > 128, "positive DC must raise the samples");
-
-        let mut negative = [0u8; 16];
-        let mut neg_quant = [0i32; 16];
-        neg_quant[0] = -200;
-        reconstruct_transform_block_residual(
-            &prediction,
-            &neg_quant,
-            &params,
-            &transform,
-            &mut dq,
-            &mut res,
-            &mut negative,
-        )
-        .unwrap();
-        assert!(
-            negative.iter().all(|&s| s == negative[0]),
-            "DC residual must be flat"
-        );
-        assert!(negative[0] < 128, "negative DC must lower the samples");
-    }
-
-    #[test]
-    fn all_zero_quant_preserves_prediction_tx_64x64() {
-        let transform = dct_transform(6);
-        let params = dct_dequant_params(32, 32, 100);
-        let prediction: [u8; 64 * 64] = core::array::from_fn(|i| 100 + (i as u8 % 11));
-        let mut dq = [0i32; 32 * 32];
-        let mut res = [0i32; 64 * 64];
-        let mut out = [0u8; 64 * 64];
-
-        reconstruct_transform_block_residual(
-            &prediction,
-            &[0i32; 32 * 32],
-            &params,
-            &transform,
-            &mut dq,
-            &mut res,
-            &mut out,
-        )
-        .unwrap();
-
-        assert_eq!(out, prediction);
-    }
-
-    #[test]
-    fn nonzero_dc_is_uniform_after_expansion_tx_64x64() {
-        let transform = dct_transform(6);
-        let params = dct_dequant_params(32, 32, 100);
-        let prediction = [128u8; 64 * 64];
-        let mut quant = [0i32; 32 * 32];
-        quant[0] = 200;
-        let mut dq = [0i32; 32 * 32];
-        let mut res = [0i32; 64 * 64];
-        let mut out = [0u8; 64 * 64];
-
-        reconstruct_transform_block_residual(
-            &prediction,
-            &quant,
-            &params,
-            &transform,
-            &mut dq,
-            &mut res,
-            &mut out,
-        )
-        .unwrap();
-
-        assert!(
-            out.iter().all(|&s| s == out[0]),
-            "DC residual must be flat after expansion"
-        );
-        assert!(out[0] > 128, "positive DC must raise the samples");
-    }
-
-    #[test]
-    fn rejects_inconsistent_buffers_before_writing_output() {
-        let transform = dct_transform(2);
-        let params = dct_dequant_params(4, 4, 100);
-        let prediction = [50u8; 16];
-        let mut dq = [0i32; 8]; // wrong: should be 16
-        let mut res = [0i32; 16];
-        let mut out = [7u8; 16];
-
-        assert!(matches!(
+    fn reconstruct_zero_dc_prefix_secondary_and_backend_parity() {
+        for (log2, n_adj, n_out) in [(2u32, 16usize, 16usize), (6, 1024, 4096)] {
+            let tx = InverseTransform2dOuter::resolve(
+                0,
+                log2,
+                log2,
+                false,
+                false,
+                BitDepth::Eight,
+                None,
+            )
+            .unwrap();
+            let p = dq_params(1 << log2.min(5), 1 << log2.min(5), 100, BitDepth::Eight);
+            let pred: Vec<u8> = (0..n_out).map(|i| 100 + (i as u8 % 11)).collect();
+            let (mut dq, mut res, mut out) =
+                (vec![0i32; n_adj], vec![0i32; n_out], vec![0u8; n_out]);
             reconstruct_transform_block_residual(
-                &prediction,
-                &[0i32; 16],
-                &params,
-                &transform,
+                &pred,
+                &vec![0; n_adj],
+                &p,
+                &tx,
                 &mut dq,
                 &mut res,
                 &mut out,
+            )
+            .unwrap();
+            assert_eq!(out, pred);
+            for dc in [200i32, -200] {
+                let mut q = vec![0i32; n_adj];
+                q[0] = dc;
+                reconstruct_transform_block_residual(
+                    &vec![128u8; n_out],
+                    &q,
+                    &p,
+                    &tx,
+                    &mut dq,
+                    &mut res,
+                    &mut out,
+                )
+                .unwrap();
+                assert!(
+                    out.iter().all(|&s| s == out[0])
+                        && if dc > 0 { out[0] > 128 } else { out[0] < 128 }
+                );
+            }
+        }
+        let mut out_untouched = [7u8; 16];
+        let tx2 =
+            InverseTransform2dOuter::resolve(0, 2, 2, false, false, BitDepth::Eight, None).unwrap();
+        assert!(matches!(
+            reconstruct_transform_block_residual(
+                &[50u8; 16],
+                &[0; 16],
+                &dq_params(4, 4, 100, BitDepth::Eight),
+                &tx2,
+                &mut [0; 8],
+                &mut [0; 16],
+                &mut out_untouched
             ),
-            Err(ReconError::DequantBlockLengthMismatch { .. })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
-        assert_eq!(out, [7u8; 16], "output is untouched on a rejected input");
-    }
+        assert_eq!(out_untouched, [7u8; 16]);
 
-    #[test]
-    fn coded_prefix_matches_dense_block() {
-        let shapes = [
+        for (lw, lh, lossless) in [
             (2, 2, false),
             (2, 2, true),
             (3, 4, false),
             (5, 5, false),
             (6, 4, false),
-        ];
-        for (log2_w, log2_h, lossless) in shapes {
-            let (adj_w, adj_h) = (1usize << log2_w.min(5), 1usize << log2_h.min(5));
-            let samples = 1usize << (log2_w + log2_h);
-            let mut params = dct_dequant_params(adj_w, adj_h, 100);
-            params.bit_depth = BitDepth::Ten;
-            let prediction = vec![512u16; samples];
+        ] {
+            let (aw, ah, samples) = (
+                1usize << lw.min(5),
+                1usize << lh.min(5),
+                1usize << (lw + lh),
+            );
+            let p = dq_params(aw, ah, 100, BitDepth::Ten);
+            let pred = vec![512u16; samples];
             for tx_type in [0, 9, 10, 13] {
-                let transform = InverseTransform2dOuter::resolve(
+                let tx = InverseTransform2dOuter::resolve(
                     tx_type,
-                    log2_w,
-                    log2_h,
+                    lw,
+                    lh,
                     false,
                     lossless,
                     BitDepth::Ten,
                     None,
                 )
                 .unwrap();
-                for last in [0, 1, adj_w + 1, adj_w * adj_h / 2, adj_w * adj_h - 1] {
-                    let mut dense = vec![0i32; adj_w * adj_h];
-                    for (i, slot) in dense.iter_mut().enumerate().take(last + 1).step_by(3) {
-                        *slot = 9 - (i % 19) as i32;
+                for last in [0, 1, aw + 1, aw * ah / 2, aw * ah - 1] {
+                    let mut dense = vec![0i32; aw * ah];
+                    for (i, s) in dense.iter_mut().enumerate().take(last + 1).step_by(3) {
+                        *s = 9 - (i % 19) as i32;
                     }
                     dense[last] = -5;
-                    let (mut dq, mut res) = (vec![0; adj_w * adj_h], vec![0; samples]);
-                    let (mut want, mut got) = (vec![0u16; samples], vec![0u16; samples]);
+                    let (mut dq, mut res, mut want, mut got) = (
+                        vec![0; aw * ah],
+                        vec![0; samples],
+                        vec![0u16; samples],
+                        vec![0u16; samples],
+                    );
                     reconstruct_transform_block_residual(
-                        &prediction,
-                        &dense,
-                        &params,
-                        &transform,
-                        &mut dq,
-                        &mut res,
-                        &mut want,
+                        &pred, &dense, &p, &tx, &mut dq, &mut res, &mut want,
                     )
                     .unwrap();
                     dq.fill(i32::MIN);
                     reconstruct_transform_block_residual(
-                        &prediction,
+                        &pred,
                         &dense[..=last],
-                        &params,
-                        &transform,
+                        &p,
+                        &tx,
                         &mut dq,
                         &mut res,
                         &mut got,
                     )
                     .unwrap();
-                    assert_eq!(got, want, "{log2_w}x{log2_h} type {tx_type} last {last}");
+                    assert_eq!(got, want);
                 }
             }
         }
-    }
 
-    #[test]
-    fn secondary_from_quant_matches_dequantized_prefix() {
         let mut seed = 0x9E37_79B9u32;
         for (w, h, n) in [(4, 4, 8), (8, 8, 16), (16, 16, 32), (32, 8, 32), (4, 16, 8)] {
-            for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+            for bd in [BitDepth::Eight, BitDepth::Ten] {
                 for (kernel, transpose) in [(0, false), (3, true)] {
-                    let mut params = dct_dequant_params(w, h, 180);
-                    params.bit_depth = bit_depth;
-                    params.dq_denom = 2;
-                    let secondary = SecondaryInverseTransform {
+                    let p = DequantBlockParams {
+                        dq_denom: 2,
+                        ..dq_params(w, h, 180, bd)
+                    };
+                    let sec = SecondaryInverseTransform {
                         w,
                         h,
                         n,
@@ -413,59 +298,49 @@ mod tests {
                         sec_tx_type: 2,
                         primary_scan_class: crate::TransformClass::TwoD,
                         transpose,
-                        bit_depth,
+                        bit_depth: bd,
                     };
                     let mut quant = vec![0i32; w * h];
-                    for value in &mut quant[..3 * w] {
+                    for v in &mut quant[..3 * w] {
                         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                        *value = (seed >> 20) as i32 % 300 - 150;
+                        *v = (seed >> 20) as i32 % 300 - 150;
                     }
                     let (mut fast, mut slow) = (vec![7; w * h], vec![0; w * h]);
                     let len = dequantize_with_secondary_and_backend(
                         crate::test_backend(),
                         crate::KernelSelection::default(),
-                        &params,
+                        &p,
                         &quant,
-                        Some(&secondary),
+                        Some(&sec),
                         &mut fast,
                     )
                     .unwrap();
                     let coded =
-                        crate::dequant_process::dequantize_block(&params, &quant, &mut slow)
-                            .unwrap();
-                    let slow_len =
-                        crate::secondary_transform::secondary_inverse_transform_prefix_with(
-                            crate::test_backend(),
-                            crate::KernelSelection::default(),
-                            &mut slow,
-                            coded,
-                            &secondary,
-                        )
-                        .unwrap();
-                    assert_eq!(fast[..len], slow[..len], "{w}x{h} {bit_depth:?}");
-                    assert!(slow[len..slow_len].iter().all(|&v| v == 0));
+                        crate::dequant_process::dequantize_block(&p, &quant, &mut slow).unwrap();
+                    let slen = crate::secondary_transform::secondary_inverse_transform_prefix_with(
+                        crate::test_backend(),
+                        crate::KernelSelection::default(),
+                        &mut slow,
+                        coded,
+                        &sec,
+                    )
+                    .unwrap();
+                    assert_eq!(fast[..len], slow[..len]);
+                    assert!(slow[len..slen].iter().all(|&v| v == 0));
                 }
             }
         }
-    }
 
-    #[test]
-    fn typed_backend_matches_compatibility_routes() {
-        use splot_core::simd::{SimdPolicy, resolve_backend};
-
-        let resolved = resolve_backend(SimdPolicy::Auto).expect("auto backend");
+        let resolved =
+            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap();
         let (backend, kernels) = (resolved.backend(), crate::KernelSelection::of(resolved));
-        let params = dct_dequant_params(8, 8, 140);
-        let transform =
+        let p = dq_params(8, 8, 140, BitDepth::Eight);
+        let tx =
             InverseTransform2dOuter::resolve(0, 3, 3, false, false, BitDepth::Eight, None).unwrap();
         let pred: Vec<u8> = (0..64).map(|i| ((i * 37 + 15) % 251) as u8).collect();
         let quant: Vec<i32> = (0..64)
             .map(|i| if i < 16 { ((i * 23) % 61) - 30 } else { 0 })
             .collect();
-
-        let (mut deq_a, mut res_a, mut out_a) = (vec![0i32; 64], vec![0i32; 64], vec![0u8; 64]);
-        let (mut deq_b, mut res_b, mut out_b) = (vec![0i32; 64], vec![0i32; 64], vec![0u8; 64]);
-
         let sec = SecondaryInverseTransform {
             w: 8,
             h: 8,
@@ -476,17 +351,25 @@ mod tests {
             transpose: false,
             bit_depth: BitDepth::Eight,
         };
+        let (mut da, mut ra, mut oa, mut db, mut rb, mut ob) = (
+            vec![0; 64],
+            vec![0; 64],
+            vec![0u8; 64],
+            vec![0; 64],
+            vec![0; 64],
+            vec![0u8; 64],
+        );
         reconstruct_transform_block_residual_with_secondary_and_backend(
             crate::test_backend(),
             crate::KernelSelection::default(),
             &pred,
             &quant,
-            &params,
-            &transform,
+            &p,
+            &tx,
             Some(&sec),
-            &mut deq_a,
-            &mut res_a,
-            &mut out_a,
+            &mut da,
+            &mut ra,
+            &mut oa,
         )
         .unwrap();
         reconstruct_transform_block_residual_with_secondary_and_backend(
@@ -494,42 +377,42 @@ mod tests {
             kernels,
             &pred,
             &quant,
-            &params,
-            &transform,
+            &p,
+            &tx,
             Some(&sec),
-            &mut deq_b,
-            &mut res_b,
-            &mut out_b,
+            &mut db,
+            &mut rb,
+            &mut ob,
         )
         .unwrap();
-        assert_eq!(out_b, out_a);
-
-        let mut qm_params = dct_dequant_params(8, 8, 140);
-        qm_params.qm = Some(crate::QmDequant {
-            seg_level: 1,
-            plane_is_chroma: false,
-            qm_offset: 0,
-            user: None,
-        });
-        let len_a = dequantize_with_secondary_and_backend(
+        assert_eq!(ob, oa);
+        let qp = DequantBlockParams {
+            qm: Some(crate::QmDequant {
+                seg_level: 1,
+                plane_is_chroma: false,
+                qm_offset: 0,
+                user: None,
+            }),
+            ..p
+        };
+        let la = dequantize_with_secondary_and_backend(
             crate::test_backend(),
             crate::KernelSelection::default(),
-            &qm_params,
+            &qp,
             &quant,
             Some(&sec),
-            &mut deq_a,
+            &mut da,
         )
         .unwrap();
-        let len_b = dequantize_with_secondary_and_backend(
+        let lb = dequantize_with_secondary_and_backend(
             backend,
             kernels,
-            &qm_params,
+            &qp,
             &quant,
             Some(&sec),
-            &mut deq_b,
+            &mut db,
         )
         .unwrap();
-        assert_eq!(len_b, len_a);
-        assert_eq!(deq_b[..len_b], deq_a[..len_a]);
+        assert_eq!((lb, &db[..lb]), (la, &da[..la]));
     }
 }

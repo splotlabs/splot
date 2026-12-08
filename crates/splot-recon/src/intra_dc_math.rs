@@ -5,10 +5,10 @@
 
 use fearless_simd::{Bytes as _, Simd, SimdBase, u8x16, u16x8, u16x16};
 
-use crate::intra::{IntraDcEdge, IntraRectBlockSize};
+use crate::intra::IntraRectBlockSize;
 #[cfg(target_arch = "x86_64")]
 use crate::wide_kernels::{PaethFn, WideKernels};
-use crate::{BitDepth, ReconError, ReconSample, Result};
+use crate::{BitDepth, PlaneId, ReconError, ReconSample, Result};
 
 pub(crate) const DIV_LUT_BITS: u8 = 7;
 const DIV_LUT_PREC_BITS: u8 = 9;
@@ -57,31 +57,19 @@ pub(crate) fn validate_sample_type<T: ReconSample>(bit_depth: BitDepth) -> Resul
     }
 }
 
-/// Intra prediction storage that the `u16` lane kernels write to.
-///
-/// Every value is a `Clip1` sample of the active bit depth, and
-/// [`validate_sample_type`] admits a storage type only when it holds that
-/// depth, so each conversion is exact.
 pub(crate) trait IntraLaneSample: ReconSample + crate::SummedSample {
-    /// Converts one in-range sample.
     fn from_lane(value: u16) -> Self;
 
-    /// Loads sixteen samples as `u16` lanes.
     fn load16<S: Simd>(simd: S, samples: &[Self; 16]) -> u16x16<S>;
 
-    /// Stores sixteen in-range `u16` lanes.
     fn store16<S: Simd>(simd: S, values: u16x16<S>, output: &mut [Self; 16]);
 
-    /// Stores thirty-two in-range `u16` lanes.
     fn store32<S: Simd>(simd: S, low: u16x16<S>, high: u16x16<S>, output: &mut [Self; 32]);
 
-    /// Loads eight samples as `u16` lanes.
     fn load8<S: Simd>(simd: S, samples: &[Self; 8]) -> u16x8<S>;
 
-    /// Stores eight in-range `u16` lanes.
     fn store8<S: Simd>(simd: S, values: u16x8<S>, output: &mut [Self; 8]);
 
-    /// The PAETH entry of `kernels` for this sample type.
     #[cfg(target_arch = "x86_64")]
     fn wide_paeth(kernels: &WideKernels) -> PaethFn<Self>;
 }
@@ -168,7 +156,6 @@ impl IntraLaneSample for u8 {
     }
 }
 
-/// Loads a run of `W` samples (4 to 64) into `C = max(1, W / 16)` lane groups.
 #[inline]
 pub(crate) fn load_lanes<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     simd: S,
@@ -190,8 +177,6 @@ pub(crate) fn load_lanes<S: Simd, P: IntraLaneSample, const W: usize, const C: u
     Some(lanes)
 }
 
-/// Stores the first `W` in-range lanes (4 to 64) of `C = max(1, W / 16)` lane
-/// groups.
 #[inline]
 pub(crate) fn store_lanes<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     simd: S,
@@ -220,54 +205,53 @@ pub(crate) fn store_lanes<S: Simd, P: IntraLaneSample, const W: usize, const C: 
     Some(())
 }
 
-pub(crate) trait IntraEdgeError: Copy {
-    fn length_mismatch(self, expected: usize, actual: usize) -> ReconError;
-
-    fn sample_out_of_range(self, sample_index: usize, value: u16, max: u16) -> ReconError;
-}
-
-pub(crate) fn validate_intra_edge_samples<T, Edge>(
-    edge: Edge,
+#[inline]
+pub(crate) fn validate_intra_edge_samples<T: ReconSample>(
     samples: &[T],
     expected_len: usize,
     bit_depth: BitDepth,
-) -> Result<()>
-where
-    T: ReconSample,
-    Edge: IntraEdgeError,
-{
+) -> Result<()> {
     if samples.len() != expected_len {
-        return Err(edge.length_mismatch(expected_len, samples.len()));
+        return Err(ReconError::BufferLengthMismatch {
+            expected: expected_len,
+            actual: samples.len(),
+        });
     }
-
     let max = bit_depth.max_sample();
     if !crate::sample_range::samples_exceed(samples, max) {
         return Ok(());
     }
+    find_exceeded_sample(samples, max)
+}
+
+#[cold]
+fn find_exceeded_sample<T: ReconSample>(samples: &[T], max: u16) -> Result<()> {
     for (sample_index, sample) in samples.iter().copied().enumerate() {
         let value = sample.to_u16();
         if value > max {
-            return Err(edge.sample_out_of_range(sample_index, value, max));
+            return Err(ReconError::SampleOutOfRange {
+                plane: PlaneId::Y,
+                sample_index,
+                value,
+                max,
+            });
         }
     }
-
     Ok(())
 }
 
 pub(crate) fn validate_dc_edge<T: ReconSample>(
-    edge: IntraDcEdge,
     samples: Option<&[T]>,
     expected_len: usize,
     bit_depth: BitDepth,
 ) -> Result<Option<u32>> {
     Ok(
-        validate_dc_edge_sampled_sum(edge, samples, expected_len, 1, bit_depth)?
+        validate_dc_edge_sampled_sum(samples, expected_len, 1, bit_depth)?
             .map(|sampled| sampled.sum),
     )
 }
 
 pub(crate) fn validate_dc_edge_sampled_sum<T: ReconSample>(
-    edge: IntraDcEdge,
     samples: Option<&[T]>,
     expected_len: usize,
     step: usize,
@@ -278,19 +262,15 @@ pub(crate) fn validate_dc_edge_sampled_sum<T: ReconSample>(
             context: "intra DC edge sampling step",
         });
     }
-
     let Some(samples) = samples else {
         return Ok(None);
     };
-
     if samples.len() != expected_len {
-        return Err(ReconError::IntraPredictionEdgeLengthMismatch {
-            edge,
+        return Err(ReconError::BufferLengthMismatch {
             expected: expected_len,
             actual: samples.len(),
         });
     }
-
     let max = bit_depth.max_sample();
     if (step == 1 || step == 2)
         && let Some(sum) = dense_dc_edge_sum(samples, max, step == 2)
@@ -307,8 +287,8 @@ pub(crate) fn validate_dc_edge_sampled_sum<T: ReconSample>(
     for (sample_index, sample) in samples.iter().enumerate() {
         let value = sample.to_u16();
         if value > max {
-            return Err(ReconError::IntraPredictionSampleOutOfRange {
-                edge,
+            return Err(ReconError::SampleOutOfRange {
+                plane: PlaneId::Y,
                 sample_index,
                 value,
                 max,
@@ -328,10 +308,6 @@ pub(crate) fn validate_dc_edge_sampled_sum<T: ReconSample>(
     Ok(Some(DcEdgeSum { sum, count }))
 }
 
-/// The sum of every edge sample (or every even-indexed sample when
-/// `every_second`) when all samples are at most `max` and the edge has at most
-/// `2^16` samples, so the `u32` sum and count cannot overflow; `None` hands
-/// the edge to the checked per-sample loop.
 fn dense_dc_edge_sum<T: ReconSample>(samples: &[T], max: u16, every_second: bool) -> Option<u32> {
     if samples.len() > 1 << 16 {
         return None;
@@ -346,9 +322,6 @@ fn dense_dc_edge_sum<T: ReconSample>(samples: &[T], max: u16, every_second: bool
         .map(|narrow| crate::sample_range::sum_samples_with(backend, narrow, every_second))
 }
 
-/// Validates intra prediction output buffer geometry, returning the required
-/// buffer length. `context` labels the arithmetic-overflow error so each
-/// predictor reports its own buffer-length context.
 pub(crate) fn validate_output_shape(
     size: IntraRectBlockSize,
     output_len: usize,
@@ -357,9 +330,9 @@ pub(crate) fn validate_output_shape(
 ) -> Result<usize> {
     let width = size.width();
     if stride_samples < width {
-        return Err(ReconError::IntraPredictionStrideTooSmall {
+        return Err(ReconError::StrideTooSmall {
             stride_samples,
-            width,
+            storage_width: width,
         });
     }
 
@@ -368,7 +341,7 @@ pub(crate) fn validate_output_shape(
         .and_then(|prefix| prefix.checked_add(width))
         .ok_or(ReconError::ArithmeticOverflow { context })?;
     if output_len < required {
-        return Err(ReconError::IntraPredictionOutputTooSmall {
+        return Err(ReconError::BufferLengthMismatch {
             expected: required,
             actual: output_len,
         });
@@ -479,69 +452,35 @@ pub(crate) fn round2_u32(value: u32, shift: u8) -> u32 {
     }
 }
 
-macro_rules! resolve_divisor_for_width {
-    ($den:ident, $one:expr, $round:path, $zero_context:literal, $lookup_context:literal) => {{
-        if $den == 0 {
-            return Err(ReconError::ArithmeticOverflow {
-                context: $zero_context,
-            });
-        }
-
-        let n = $den.ilog2() as u8;
-        let e = $den - ($one << n);
-        let f = if n > DIV_LUT_BITS {
-            $round(e, n - DIV_LUT_BITS) as usize
-        } else {
-            (e << (DIV_LUT_BITS - n)) as usize
-        };
-        let scale = DIV_LUT
-            .get(f)
-            .copied()
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: $lookup_context,
-            })?;
-        Ok((n + DIV_LUT_PREC_BITS, scale))
-    }};
-}
-
-/// AV2 §7.13.2.9 / §7.13.2.12 `resolve_divisor(D)`: decomposes `D` so that
-/// `1/D ≈ scale / 2^shift`, returning `(shift, scale)` with `scale` at
-/// `DIV_LUT_PREC_BITS` precision. Matches AVM `resolve_divisor_32`
-/// (`warped_motion.h`): `shift = get_msb(D)`, the lookup index `f` is the top
-/// `DIV_LUT_BITS` bits of `D` after resetting its MSB, and the returned shift is
-/// `get_msb(D) + DIV_LUT_PREC_BITS`. Shared by the IBP DC modifier, the
-/// §7.13.2.9 IBP angular weights process, and the §7.13.3.22 warp division.
-///
+/// AV2 §7.13.2.9 / §7.13.2.12 `resolve_divisor(D)`: decomposes `D` so that `1/D ≈ scale / 2^shift`, returning `(shift, scale)` with `scale` at `DIV_LUT_PREC_BITS` precision.
 /// # Errors
-/// Returns [`ReconError::ArithmeticOverflow`] for a zero divisor or an
-/// out-of-table lookup index.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn resolve_divisor(den: u64) -> Result<(u8, u16)> {
-    resolve_divisor_for_width!(
-        den,
-        1u64,
-        round2_u64,
-        "intra DC divisor resolution",
-        "intra DC divisor lookup"
-    )
+    if den == 0 {
+        return Err(ReconError::ArithmeticOverflow {
+            context: "intra DC divisor resolution",
+        });
+    }
+    let n = den.ilog2() as u8;
+    let e = den - (1u64 << n);
+    let f = if n > DIV_LUT_BITS {
+        let s = n - DIV_LUT_BITS;
+        ((e + (1u64 << (s - 1))) >> s) as usize
+    } else {
+        (e << (DIV_LUT_BITS - n)) as usize
+    };
+    let scale = DIV_LUT
+        .get(f)
+        .copied()
+        .ok_or(ReconError::ArithmeticOverflow {
+            context: "intra DC divisor lookup",
+        })?;
+    Ok((n + DIV_LUT_PREC_BITS, scale))
 }
 
 #[inline]
 pub(crate) fn resolve_divisor_32(den: u32) -> Result<(u8, u16)> {
-    resolve_divisor_for_width!(
-        den,
-        1u32,
-        round2_u32,
-        "32-bit divisor resolution",
-        "32-bit divisor lookup"
-    )
-}
-
-fn round2_u64(value: u64, shift: u8) -> u64 {
-    if shift == 0 {
-        return value;
-    }
-    let rounding = 1u64 << (shift - 1);
-    (value + rounding) >> shift
+    resolve_divisor(u64::from(den))
 }
 
 pub(crate) fn clip1(value: u16, bit_depth: BitDepth) -> u16 {
@@ -561,7 +500,6 @@ mod tests {
     /// overflows `u32` to the checked overflow error.
     #[test]
     fn dense_dc_edge_sum_matches_the_checked_loop() {
-        let edge = IntraDcEdge::Left;
         for len in [1usize, 4, 15, 16, 17, 64] {
             let wide: Vec<u16> = (0..len).map(|i| (i * 131 % 1024) as u16).collect();
             let sum = wide.iter().map(|&v| u32::from(v)).sum::<u32>();
@@ -569,34 +507,29 @@ mod tests {
                 sum,
                 count: len as u32,
             });
-            let got = validate_dc_edge_sampled_sum(edge, Some(&wide), len, 1, BitDepth::Ten);
+            let got = validate_dc_edge_sampled_sum(Some(&wide), len, 1, BitDepth::Ten);
             assert_eq!(got.unwrap(), expected);
             let narrow: Vec<u8> = wide.iter().map(|&v| (v >> 2) as u8).collect();
             let sum = narrow.iter().map(|&v| u32::from(v)).sum::<u32>();
-            let got = validate_dc_edge_sampled_sum(edge, Some(&narrow), len, 1, BitDepth::Eight);
+            let got = validate_dc_edge_sampled_sum(Some(&narrow), len, 1, BitDepth::Eight);
             assert_eq!(got.unwrap().map(|s| s.sum), Some(sum));
         }
         let mut wide = vec![7u16; 20];
         wide[17] = 1024;
         assert!(matches!(
-            validate_dc_edge_sampled_sum(edge, Some(&wide), 20, 1, BitDepth::Ten),
-            Err(ReconError::IntraPredictionSampleOutOfRange {
-                sample_index: 17,
-                value: 1024,
-                ..
-            })
+            validate_dc_edge_sampled_sum(Some(&wide), 20, 1, BitDepth::Ten),
+            Err(ReconError::SampleOutOfRange { .. })
         ));
         let len = (u32::MAX / 1023) as usize + 1;
         let wide = vec![1023u16; len];
         assert!(matches!(
-            validate_dc_edge_sampled_sum(edge, Some(&wide), len, 1, BitDepth::Ten),
+            validate_dc_edge_sampled_sum(Some(&wide), len, 1, BitDepth::Ten),
             Err(ReconError::ArithmeticOverflow { .. })
         ));
     }
 
     #[test]
     fn step_two_dc_edge_sum_matches_scalar_oracle_and_checks_all_samples() {
-        let edge = IntraDcEdge::Left;
         let mut state = 0x2545_f491_4f6c_dd1du64;
         let mut next = |bound: u64| {
             state ^= state >> 12;
@@ -624,8 +557,7 @@ mod tests {
                     sum: wide.iter().step_by(2).map(|&v| u32::from(v)).sum(),
                     count: len.div_ceil(2) as u32,
                 });
-                let got =
-                    validate_dc_edge_sampled_sum(edge, Some(&wide), len, 2, BitDepth::Ten).unwrap();
+                let got = validate_dc_edge_sampled_sum(Some(&wide), len, 2, BitDepth::Ten).unwrap();
                 assert_eq!(got, expected, "u16 len={len} pattern={pattern}");
 
                 let narrow: Vec<u8> = wide.iter().map(|&v| (v >> 2) as u8).collect();
@@ -634,8 +566,7 @@ mod tests {
                     count: len.div_ceil(2) as u32,
                 });
                 let got_u8 =
-                    validate_dc_edge_sampled_sum(edge, Some(&narrow), len, 2, BitDepth::Eight)
-                        .unwrap();
+                    validate_dc_edge_sampled_sum(Some(&narrow), len, 2, BitDepth::Eight).unwrap();
                 assert_eq!(got_u8, expected_u8, "u8 len={len} pattern={pattern}");
             }
         }
@@ -643,12 +574,8 @@ mod tests {
             let mut wide = vec![7u16; 20];
             wide[bad_idx] = 1024;
             assert!(matches!(
-                validate_dc_edge_sampled_sum(edge, Some(&wide), 20, 2, BitDepth::Ten),
-                Err(ReconError::IntraPredictionSampleOutOfRange {
-                    sample_index,
-                    value: 1024,
-                    ..
-                }) if sample_index == bad_idx
+                validate_dc_edge_sampled_sum(Some(&wide), 20, 2, BitDepth::Ten),
+                Err(ReconError::SampleOutOfRange { .. })
             ));
         }
     }

@@ -30,7 +30,6 @@ pub(super) struct RuntimeStream<'a> {
     limits: DecodeLimits,
     current: Option<SourceUnit>,
     checked_rap_flags: Option<(bool, bool)>,
-    /// The index of the current unit among the units read so far.
     record: usize,
     scan: CandidateScan,
 }

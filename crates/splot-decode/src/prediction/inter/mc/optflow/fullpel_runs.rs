@@ -1,21 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Full-pel compound cells of a motion grid predicted together: a row's runs
-//! of equal cells, or a whole grid of one cell, as one block each.
+//! Full-pel compound cells of a motion grid predicted together: a row's runs of equal cells, or a whole grid of one cell, as one block each.
 
 use super::*;
 
-/// Predicts each run of full-width, full-pel cells in one grid row that share
-/// their motion and clipping-bound source as one block of at most 64 samples,
-/// and returns a mask of the cells it predicted. With `second`, the same runs
-/// are predicted from those views into that output too (the V plane of a
-/// shared U pass), and the second mask holds its cells.
-///
-/// Each cell's bounds are the run's first cell's unclamped bounds shifted by
-/// the cell's offset, so when the first cell reads inside its bounds and the
-/// whole run reads inside the plane, no cell clamps a column. Rows clamp
-/// identically.
 #[expect(clippy::too_many_arguments)]
 #[inline(never)]
 pub(super) fn predict_fullpel_runs<T: ReconSample>(
@@ -74,29 +63,16 @@ pub(super) fn predict_fullpel_runs<T: ReconSample>(
             )
         {
             let run_cells = ((1 << run) - 1) << start;
-            if subpel_predict_block_compound_average_fast_validated_strided_into_with(
-                backend,
-                &prediction.views[0],
-                &params[0],
-                &prediction.views[1],
-                &params[1],
-                cwp_weight,
-                &mut output[col..],
-                output_stride,
-            )? {
+            let run_plane = |views: &[PlaneSlice<'_, T>; 2], out: &mut [T], stride: usize| {
+                subpel_predict_block_compound_average_fast_validated_strided_into_with(
+                    backend, &views[0], &params[0], &views[1], &params[1], cwp_weight, out, stride,
+                )
+            };
+            if run_plane(&prediction.views, &mut output[col..], output_stride)? {
                 merged[0] |= run_cells;
             }
-            if let Some((views, output, output_stride)) = &mut second
-                && subpel_predict_block_compound_average_fast_validated_strided_into_with(
-                    backend,
-                    &views[0],
-                    &params[0],
-                    &views[1],
-                    &params[1],
-                    cwp_weight,
-                    &mut output[col..],
-                    *output_stride,
-                )?
+            if let Some((views, out, stride)) = &mut second
+                && run_plane(views, &mut out[col..], *stride)?
             {
                 merged[1] |= run_cells;
             }
@@ -106,8 +82,6 @@ pub(super) fn predict_fullpel_runs<T: ReconSample>(
     Ok(merged)
 }
 
-/// The area whose § 7.13.3.5 bounds clip grid cell `cell_index`, or `None`
-/// when only the plane clips the cell.
 fn cell_clip_area(
     (candidates, step, unit_size): (&[[MotionVector; 2]], usize, usize),
     cell: MotionCell,
@@ -129,9 +103,6 @@ fn cell_clip_area(
     }
 }
 
-/// The areas that tile a grid plane from its origin, each clipping its cells
-/// by bounds centred on `centre`. A refine-MV unit `shrinks` to the block at
-/// its right and bottom edges; a subblock area keeps its size.
 #[derive(Clone, Copy)]
 struct ClipArea {
     size: [usize; 2],
@@ -139,15 +110,6 @@ struct ClipArea {
     shrinks: bool,
 }
 
-/// The parameters that predict the rectangle `[col, row, width, height]` of a
-/// grid plane, whose cells all hold the full-pel `cell` and are clipped by
-/// areas of one size centred on one motion, as one block; `None` when that
-/// could change a sample, or the rectangle's weights are not uniform.
-///
-/// Along an axis the rectangle keeps inside one area, every cell shares that
-/// area's bounds. Along any other axis the areas are the first one moved by
-/// whole areas, so when the first area's reach lies inside its bounds and the
-/// rectangle's reach inside the plane, no cell's clip moves a sample there.
 fn fullpel_rect_params<T: ReconSample>(
     prediction: &CompoundSubpelPlane<'_, T>,
     cell: MotionCell,
@@ -257,8 +219,6 @@ fn fullpel_rect_params<T: ReconSample>(
     Some([params(0)?, params(1)?])
 }
 
-/// The parameters that predict a grid of equal cells with equal refine-MV
-/// candidates as one block; see [`fullpel_rect_params`].
 pub(super) fn uniform_fullpel_params<T: ReconSample>(
     prediction: &CompoundSubpelPlane<'_, T>,
     cells: &[MotionCell],

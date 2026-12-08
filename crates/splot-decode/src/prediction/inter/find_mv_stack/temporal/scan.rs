@@ -16,82 +16,48 @@ use super::{
 const LANES: usize = 16;
 const GROUPS: usize = 4;
 const CHUNK: usize = LANES * GROUPS;
-/// Bytes of the stored cells a chunk spans at the widest step.
 const WINDOW: usize = CHUNK * 2 * size_of::<StoredTemporalCell>();
 
 type Lanes<S> = i32x16<S>;
 type Grid<T> = [[T; LANES]; GROUPS];
 
-/// One source reference's AV2 § 7.9.3 projection constants, indexed by the
-/// reference a source cell stores. An index without an order hint is all false.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ProjectionTarget {
     pub(super) end_ref: Option<usize>,
     pub(super) ref_distance: i32,
     pub(super) negate_mv: bool,
-    /// `DIV_MULT[|ref_offset|]` with the sign of `ref_offset` when the reference
-    /// admits a projection factor, else 0. Times `source_to_current` it is the
-    /// projection factor with the offset sign folded in, which projects the
-    /// stored vector exactly as the factor projects its negation.
     pub(super) divisor: i16,
-    /// The factor that projects the stored vector onto the § 7.9.8 trajectory
-    /// end, the vector `observe_projection_at` records for `end_ref`.
     pub(super) end_factor: i32,
-    /// Whether `end_ref` is the projection's target reference.
     pub(super) end_is_target: bool,
-    /// [`PROJECTS`] when the reference admits a projection factor, and
-    /// [`INTERSECTS`] when it maps to a current-frame reference.
     pub(super) flags: u8,
 }
 
 pub(super) const PROJECTS: u8 = 1;
 pub(super) const INTERSECTS: u8 = 2;
 
-/// The trajectory end of an intersecting lane is in the scanned cell's TMVP
-/// unit row and in the band, so the reverse § 7.9.8 walk reads its record.
 const REVERSE: u8 = 1;
-/// The trajectory end of an intersecting lane is in the band and inside the
-/// projected position's window, so an observation records it for the end.
 const END_WRITE: u8 = 2;
-/// The lane projects.
 const PROJECT: u8 = 4;
-/// The lane runs the § 7.9.8 intersection check.
 const INTERSECT: u8 = 8;
-/// The lane projects from a cell inside the trajectory grid, so it observes.
 const OBSERVE: u8 = 16;
 
-/// Rows of [`ChunkLanes::ints`]: the decompressed vector, its projection and
-/// the sampled position (two rows each, row then column).
 const MV: usize = 0;
 const PROJECTED: usize = 2;
 const POSITION: usize = 4;
-/// The projected position's cell in the output band, past it when the
-/// position sits above the band.
 const OUTPUT_CELL: usize = 6;
-/// The same cell in the trajectory band.
 const TRAJECTORY_CELL: usize = 7;
-/// The trajectory band cell where the unprojected vector lands, the end of a
-/// § 7.9.8 trajectory.
 const END_CELL: usize = 8;
 const INT_ROWS: usize = 9;
-/// One lane's view of [`ChunkLanes::ints`], from its first row to its last.
 const LANE_SPAN: usize = (INT_ROWS - 1) * CHUNK + 1;
 
-/// Scratch values for up to [`CHUNK`] sampled cells of one source row.
-/// Only lanes in the walk mask need initialized scratch values.
 #[derive(Debug, Default)]
 pub(super) struct ChunkLanes {
     window: Window,
     refs: Grid<u8>,
-    /// One row per integer value, so one lane reads every value at a fixed
-    /// offset from one address.
     ints: [Grid<i32>; INT_ROWS],
-    /// [`REVERSE`], [`END_WRITE`], [`PROJECT`], [`INTERSECT`] and [`OBSERVE`]
-    /// for a tracked scan.
     bits: Grid<u8>,
 }
 
-/// One lane's integer values.
 #[derive(Clone, Copy)]
 struct LaneInts<'a>(&'a [i32; LANE_SPAN]);
 
@@ -104,7 +70,6 @@ impl LaneInts<'_> {
         (self.get(row), self.get(row + 1))
     }
 
-    /// A band cell; -1 reads as a cell past every band.
     fn cell(self, row: usize) -> usize {
         self.get(row) as u32 as usize
     }
@@ -115,14 +80,8 @@ impl LaneInts<'_> {
     }
 }
 
-/// One source's [`ProjectionTarget`] flags and divisor bytes as lane tables
-/// indexed by the stored reference. Entries past the targets, and lookups past
-/// the table, read 0, as the empty target does, except that every reference
-/// admits [`REVERSE`] and [`END_WRITE`]. [`INTERSECT`] is admitted only when
-/// the source and the end reference both index the trajectory grid.
 struct TargetTables<S: Simd> {
     simd: S,
-    /// The lane bits each reference admits.
     allow: u8x16<S>,
     divisor: [u8x16<S>; 2],
     source_to_current: i32,
@@ -154,8 +113,6 @@ impl<S: Simd> TargetTables<S> {
         }
     }
 
-    /// The folded factor of `table` at each lane's reference, signed bytes
-    /// reassembled into one `i16` per lane.
     fn folded(&self, [low, high]: [u8x16<S>; 2], refs: u8x16<S>) -> Lanes<S> {
         let (low, high) = (
             low.swizzle_dyn_precise(refs),
@@ -169,7 +126,6 @@ impl<S: Simd> TargetTables<S> {
     }
 }
 
-/// A row band's origin and width, which turn a position into its band cell.
 #[derive(Clone, Copy, Default)]
 struct BandLanes {
     row_base: i32,
@@ -184,11 +140,7 @@ impl BandLanes {
         })
     }
 
-    /// The band cell of `(y8, x8)`, or -1 for a row above the band.
-    #[expect(
-        clippy::inline_always,
-        reason = "a lane step of its caller's SIMD loop"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn index<S: Simd>(self, [y8, x8]: [Lanes<S>; 2]) -> Lanes<S> {
         let row = y8 - self.row_base;
@@ -196,7 +148,6 @@ impl BandLanes {
     }
 }
 
-/// The trajectory band geometry the per-lane arithmetic of a tracked scan uses.
 #[derive(Clone, Copy, Default)]
 struct TrackLanes {
     band: BandLanes,
@@ -226,14 +177,12 @@ impl TrackLanes {
     }
 }
 
-/// Fixed geometry the per-lane arithmetic of one scan shares.
 #[derive(Clone, Copy)]
 struct LaneGeometry {
     step: usize,
     step_mask: i32,
     unit_mask: i32,
     horizontal_offset8: i32,
-    /// Columns a source cell may sit from the left edge of its window.
     window8: u32,
     width8: u32,
     height8: u32,
@@ -243,7 +192,6 @@ struct LaneGeometry {
 }
 
 impl LaneGeometry {
-    /// `None` when a band cell of an in-frame position could overflow `i32`.
     fn new(
         step: usize,
         unit_size8: usize,
@@ -275,22 +223,6 @@ impl LaneGeometry {
     }
 }
 
-/// Projects `rows` of one source motion field into the current frame's field.
-///
-/// Every write this makes — projected cell, trajectory field, trajectory
-/// position — lands in the TMVP unit row the scanned cell belongs to: AV2
-/// § 7.9.8 admits a sample only when the source row sits inside the projected
-/// position's unit, and its vertical bound carries no offset. A caller may
-/// therefore replay disjoint unit-aligned row bands in any order and observe
-/// the whole-field result.
-///
-/// Each row is scanned in chunks: the arithmetic every cell needs is computed
-/// lane-parallel first, then only cells with an order-dependent effect are
-/// walked, in raster order.
-///
-/// The trajectory flag admits extension from earlier scans. At the first
-/// scan of a fresh band each source slot is visited before it is recorded,
-/// and every end record made by this scan already has a source vector.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn project_temporal_motion_field(
     backend: splot_core::simd::SimdBackend,
@@ -326,7 +258,6 @@ pub(super) fn project_temporal_motion_field(
     });
 }
 
-/// [`project_temporal_motion_field`] with the SIMD token bound.
 fn project_rows<S: Simd>(
     (tables, lanes): (&TargetTables<S>, &mut ChunkLanes),
     prepared: &TemporalProjectionSource,
@@ -370,11 +301,8 @@ fn project_rows<S: Simd>(
     }
 }
 
-/// One chunk's lanes, walked in raster order for their order-dependent effects.
 struct ChunkWalk<'a> {
     lanes: &'a ChunkLanes,
-    /// The lanes with an effect: those that project, and for a tracked scan
-    /// those that intersect.
     walk: u64,
     y8: usize,
     x_base: usize,
@@ -406,8 +334,6 @@ impl<'a> ChunkWalk<'a> {
         targets.get(usize::from(*reference))
     }
 
-    /// The walk with trajectories: every intersecting lane runs the § 7.9.8
-    /// intersection check, then every projecting lane observes and writes.
     #[inline(never)]
     fn project_tracked<const EXTEND: bool>(
         &self,
@@ -470,7 +396,6 @@ impl<'a> ChunkWalk<'a> {
         }
     }
 
-    /// The walk without trajectories: only projecting lanes have an effect.
     #[inline(never)]
     fn project(&self, prepared: &TemporalProjectionSource, output: &mut ProjectedFieldBand<'_>) {
         let mut walk = self.walk;
@@ -486,8 +411,6 @@ impl<'a> ChunkWalk<'a> {
     }
 }
 
-/// Writes one projection into the output band cell `index` when AV2 § 7.9.3
-/// admits it there, and returns whether it wrote.
 fn write_projection(
     output: &mut ProjectedFieldBand<'_>,
     target: &ProjectionTarget,
@@ -514,18 +437,7 @@ fn write_projection(
     true
 }
 
-/// Reads the sampled cells of one chunk and computes, for each, its
-/// decompressed vector, its projection, its sampled position and its band
-/// cell; a `TRACKED` scan also places the § 7.9.8 trajectory end. A group
-/// of sub-cell projection and end offsets keeps its scanned positions, so
-/// its output and trajectory indices share one row base per band. The lane
-/// window only needs the scanned list's `count * step` cells: a step-1 group
-/// spans one six-byte list per cell and a step-2 group skips every other
-/// cell, so lanes past that read stale bytes that the walk mask drops.
-#[expect(
-    clippy::inline_always,
-    reason = "compile the chunk inside its SIMD entry"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn chunk_lanes<S: Simd, const TRACKED: bool>(
     lanes: &mut ChunkLanes,
@@ -695,7 +607,6 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
     Some(walk & live)
 }
 
-/// A chunk's stored cells from the scanned list's first byte on.
 #[derive(Debug)]
 struct Window([u8; WINDOW]);
 
@@ -705,10 +616,6 @@ impl Default for Window {
     }
 }
 
-/// The stored reference and saved row and column of each lane of `group`,
-/// read from a chunk window whose cells start at the scanned list. A step-2
-/// group is four runs of four cells; a step-1 group's even cells and its odd
-/// cells, six bytes further, each form two such runs, whose bytes interleave.
 #[inline]
 fn deinterleave<S: Simd>(
     simd: S,
@@ -751,10 +658,6 @@ fn deinterleave<S: Simd>(
     })
 }
 
-/// The run of four cells twelve bytes apart at `start`: each cell's three
-/// bytes sit in their own dword of the run's three blocks, so dword blends
-/// collect them in one vector, whose bytes are then grouped as four
-/// references, four rows and four columns.
 #[inline]
 fn compact<S: Simd, const N: usize>(simd: S, span: &[u8; N], start: usize) -> Option<u8x16<S>> {
     const ORDER: [u8; LANES] = [0, 12, 8, 4, 1, 13, 9, 5, 2, 14, 10, 6, 3, 7, 11, 15];
@@ -773,8 +676,6 @@ fn compact<S: Simd, const N: usize>(simd: S, span: &[u8; N], start: usize) -> Op
     )
 }
 
-/// The references, rows and columns of two vectors holding lanes 0..8 and
-/// 8..16 of the references and rows, and two holding their columns.
 fn transpose<S: Simd>(low: [u8x16<S>; 2], high: [u8x16<S>; 2]) -> [u8x16<S>; 3] {
     let [first, second] = low.map(Bytes::bitcast::<u64x2<S>>);
     let [low_columns, high_columns] = high.map(Bytes::bitcast::<u64x2<S>>);
@@ -782,11 +683,7 @@ fn transpose<S: Simd>(low: [u8x16<S>; 2], high: [u8x16<S>; 2]) -> [u8x16<S>; 3] 
     [first.zip_low(second), first.zip_high(second), columns].map(Bytes::bitcast)
 }
 
-/// `i8` lanes sign-extended to `i32`.
-#[expect(
-    clippy::inline_always,
-    reason = "a lane step of its caller's SIMD loop"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn widen_i8<S: Simd>(simd: S, bytes: u8x16<S>) -> Lanes<S> {
     let bytes = bytes.bitcast();
@@ -795,25 +692,18 @@ fn widen_i8<S: Simd>(simd: S, bytes: u8x16<S>) -> Lanes<S> {
     widen_i16(simd, low, high)
 }
 
-/// Two halves of `i16` lanes sign-extended to `i32`, each through the lower
-/// half of a doubled vector, which AVX2 widens in one instruction.
 fn widen_i16<S: Simd>(simd: S, low: i16x8<S>, high: i16x8<S>) -> Lanes<S> {
     let widen = |half: i16x8<S>| simd.widen_i16x16(simd.combine_i16x8(half, half)).0;
     simd.combine_i32x8(widen(low), widen(high))
 }
 
-/// `i32` lanes saturated to `i8` lanes.
 fn narrow_bytes<S: Simd>(simd: S, lanes: Lanes<S>) -> u8x16<S> {
     let (low, high) = simd.split_i32x16(lanes);
     let (low, high) = simd.split_i16x16(low.saturating_narrow(high));
     low.saturating_narrow(high).bitcast()
 }
 
-/// AV2 § 7.9.2 decompression of a saved vector component, lane by lane.
-#[expect(
-    clippy::inline_always,
-    reason = "a lane step of its caller's SIMD loop"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn decompress<S: Simd>(value: Lanes<S>) -> Lanes<S> {
     let magnitude = value.abs();
@@ -823,26 +713,18 @@ fn decompress<S: Simd>(value: Lanes<S>) -> Lanes<S> {
     (decompressed ^ sign) - sign
 }
 
-/// `Round2Signed(component * factor, 14)` of a decompressed component. A
-/// magnitude of at most 2048 keeps the product inside `i32` and the result
-/// under `MV_LIMIT` for every admitted factor, so the scalar clamp never binds.
-#[expect(
-    clippy::inline_always,
-    reason = "a lane step of its caller's SIMD loop"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn project<S: Simd>(component: Lanes<S>, factor: Lanes<S>) -> Lanes<S> {
     let scaled = component * factor;
     (scaled + (scaled >> 31) + (1 << 13)) >> 14
 }
 
-/// [`project`] for one component.
 pub(super) fn project_component(component: i32, factor: i32) -> i32 {
     let scaled = component * factor;
     (scaled + (scaled >> 31) + (1 << 13)) >> 14
 }
 
-/// Division by 64 that truncates toward zero, as the scalar `/` does.
 fn divide_by_64<S: Simd>(value: Lanes<S>) -> Lanes<S> {
     (value + ((value >> 31) & 63)) >> 6
 }

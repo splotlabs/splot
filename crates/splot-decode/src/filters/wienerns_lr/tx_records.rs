@@ -646,8 +646,10 @@ pub(crate) fn read_tx_partition_symbols(
     reduced_tx_part_set: bool,
     tile_offset: ByteOffset,
 ) -> Result<LumaTxPartition> {
-    let tx_width = tx_dimension("Tx_Width", &TX_WIDTH, tx_size)?;
-    let tx_height = tx_dimension("Tx_Height", &TX_HEIGHT, tx_size)?;
+    let tx_width =
+        table_usize("Tx_Width", &TX_WIDTH, tx_size).map_err(selectable_transform_record_error)?;
+    let tx_height =
+        table_usize("Tx_Height", &TX_HEIGHT, tx_size).map_err(selectable_transform_record_error)?;
     crate::bitstream::tile_payload::read_luma_tx_partition_type(
         work_unit.cdf_mut().tile_cdfs_mut(),
         symbols,
@@ -724,10 +726,6 @@ pub fn delta_q_is_coded_for_block(
     let width4 = table_usize("Num_4x4_Blocks_Wide", &NUM_4X4_BLOCKS_WIDE, block_size)?;
     let height4 = table_usize("Num_4x4_Blocks_High", &NUM_4X4_BLOCKS_HIGH, block_size)?;
     Ok(width4 != sb_size4 || height4 != sb_size4 || !skip)
-}
-
-fn tx_dimension(table: &'static str, values: &[i32], tx_size: usize) -> Result<usize> {
-    table_usize(table, values, tx_size).map_err(selectable_transform_record_error)
 }
 
 fn table_usize(

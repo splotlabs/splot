@@ -2,17 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 § 7.13.5/§ 7.13.6 chroma-from-luma reconstruction helpers.
-//!
-//! § 7.13.5 applies 64-sample clamping to `L`; `lumaAvg` and `implicitAlpha` use
-//! transform-local reference lines (docs/spec/av2/1.0.0/07-decoding-process.md).
-//!
-//! A block resolves its luma rows, neighbour sums and per-plane models once,
-//! before either chroma plane is written, then predicts each plane straight
-//! into the frame when it codes no residual.
-//!
-//! Feature tracking: `INFRA-DECODE-PARALLEL-STAGES`,
-//! `DECODE-GENERAL-INTRA-CFL-NON-420`,
-//! `DECODE-MHCCP-FRAME-EDGE-REFERENCE-EXTENT`.
 
 use fearless_simd::{
     Bytes as _, Select as _, Simd, SimdBase, SimdNarrow as _, i16x8, i16x16, i32x8, u16x8,
@@ -40,40 +29,32 @@ use crate::pipeline::reconstruct::{commit_intra_prediction, predict_intra_in_fra
 use crate::tile::block_context::NeighbourAvailability;
 
 const MI_SIZE: usize = 4;
-/// `Cfl_Filters_420[filterIdx][dy + 1][dx + 1]` (§ 7.13.5): the luma taps
-/// of a 4:2:0 CfL sample, `dy` and `dx` in `-1..=1`, summing to `8`.
+/// `Cfl_Filters_420filterIdx`dx + 1` (§ 7.13.5): the luma taps of a 4:2:0 CfL sample, `dy` and `dx` in `-1..=1`, summing to `8`.
 pub const CFL_FILTERS_420: [[[i32; 3]; 3]; 3] = [
     [[0, 0, 0], [0, 2, 2], [0, 2, 2]],
     [[0, 0, 0], [1, 2, 1], [1, 2, 1]],
     [[0, 1, 0], [1, 4, 1], [0, 1, 0]],
 ];
-/// `Cfl_Filters_422[filterIdx][dx + 1]` (§ 7.13.5): the luma taps of a 4:2:2
-/// CfL sample, summing to `8`.
+/// `Cfl_Filters_422filterIdx` (§ 7.13.5): the luma taps of a 4:2:2 CfL sample, summing to `8`.
 pub const CFL_FILTERS_422: [[i32; 3]; 3] = [[0, 4, 4], [2, 4, 2], [0, 8, 0]];
 const CFL_ALPHA_SHIFT: u32 = 11;
 const CFL_ALPHA_SCALE: i32 = 32;
 const CFL_DERIVED_ALPHA_SHIFT: u8 = 8;
 const NUM_REF_SAM_CFL: usize = 8;
-/// The widest CfL block axis.
 const MAX_CFL_AXIS: usize = 64;
-/// [`CflLuma`] filter selector for weights only known at run time.
 const RUNTIME_WEIGHTS: usize = 3;
 
-/// A chroma edge the block's neighbours claim is not stored.
 const CHROMA_EDGE_UNSTORED: GeneralIntraResidualError =
     GeneralIntraResidualError::InvalidReconstructionState {
         context: "CfL chroma edge",
     };
-/// An MHCCP block whose luma references do not fit its prediction.
 const MHCCP_GEOMETRY: GeneralIntraResidualError =
     GeneralIntraResidualError::InvalidReconstructionState {
         context: "MHCCP reference geometry",
     };
 
-/// One chroma plane of a CfL block: its id, coefficients and neighbours.
 type CflPlane<'c> = (PlaneId, CoeffBlock<'c>, NeighbourAvailability);
 
-/// The chroma transform block every plane of a CfL block shares.
 #[derive(Clone, Copy)]
 struct CflBlock {
     x: usize,
@@ -190,8 +171,6 @@ impl CflBlock {
     }
 }
 
-/// Reconstructs `planes` (one, or U then V with the same geometry): the
-/// luma side is analysed once for all planes before any plane is written.
 fn reconstruct_cfl_planes<T: ReconSample>(
     backend: SimdBackend,
     scratch: &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T>,
@@ -391,7 +370,6 @@ fn reconstruct_cfl_planes<T: ReconSample>(
     Ok(())
 }
 
-/// The § 7.13.5 luma side of a linear CfL block, shared by its planes.
 struct LinearCfl<'a> {
     edges: &'a CflLumaEdges,
     luma: &'a [i16],
@@ -401,8 +379,6 @@ struct LinearCfl<'a> {
 }
 
 impl LinearCfl<'_> {
-    /// The `[dc, alpha, lumaAvg, max]` prediction model of `plane_id` from
-    /// its DC and `implicitAlpha`.
     fn model(&self, plane_id: PlaneId, (dc, implicit_alpha): (i32, i32)) -> [i32; 4] {
         let alpha_q3 = match self.cfl_params {
             CflParams::Explicit { alpha_u, alpha_v } => {
@@ -424,9 +400,6 @@ impl LinearCfl<'_> {
         ]
     }
 
-    /// Predicts both chroma planes of a block lying in the stored frame,
-    /// with the same neighbours, in place and adds their residuals; `false`,
-    /// writing nothing, for a block outside the stored frame.
     fn reconstruct_pair<T: ReconSample>(
         &self,
         backend: SimdBackend,
@@ -500,8 +473,6 @@ impl LinearCfl<'_> {
         Ok(true)
     }
 
-    /// Predicts one chroma plane from its edges and adds its residual: in
-    /// place when the block lies in the stored frame, else staged.
     fn reconstruct<T: ReconSample>(
         &self,
         backend: SimdBackend,
@@ -574,9 +545,6 @@ impl LinearCfl<'_> {
     }
 }
 
-/// Builds the shared luma side of a block: the luma edges, `L` and
-/// `lumaAvg` (CfL, returned with where `L` starts in `luma_ac`) or the luma
-/// references in `luma_ac` and every plane's predictor (MHCCP).
 #[expect(clippy::too_many_arguments)]
 fn analyse_cfl_block<T: ReconSample, P: CflLaneSample, const F: usize>(
     backend: SimdBackend,
@@ -625,8 +593,6 @@ fn analyse_cfl_block<T: ReconSample, P: CflLaneSample, const F: usize>(
     Ok(None)
 }
 
-/// [`cfl_predict_block`] of the U and V `models` of one `L`, in one pass
-/// over it when both alphas fit the 16-bit lanes.
 fn cfl_predict_pair<T: ReconSample>(
     backend: SimdBackend,
     models: [[i32; 4]; 2],
@@ -659,8 +625,6 @@ fn cfl_predict_pair<T: ReconSample>(
     cfl_predict_block(backend, models[1], luma, width, v, v_stride)
 }
 
-/// Writes the § 7.13.5 CfL prediction `[dc, alpha, lumaAvg, max]` of a
-/// `width`-wide block of luma `L` into `out`, row `r` at `out[r * stride..]`.
 fn cfl_predict_block<T: ReconSample>(
     backend: SimdBackend,
     model: [i32; 4],
@@ -707,17 +671,12 @@ fn cfl_predict_block<T: ReconSample>(
     Ok(())
 }
 
-/// One § 7.13.5 CfL sample: `Clip1(dc + Round2Signed(alpha * (L - lumaAvg), 11))`.
 #[cfg(test)]
 fn cfl_predict([dc, alpha_q3, average_q3, max]: [i32; 4], luma: i32) -> i32 {
     (dc + splot_recon::math::round2_signed_i32(alpha_q3 * (luma - average_q3), CFL_ALPHA_SHIFT))
         .clamp(0, max)
 }
 
-/// The § 7.13.5 CfL samples of `luma` (rows 4 or a multiple of 8 wide) in
-/// 8-lane groups.
-/// `Round2Signed` rounds the magnitude, so each lane rounds `|alpha * L|` and
-/// restores the sign.
 #[inline]
 fn cfl_predict_rows<S: Simd, P: CflLaneSample>(
     simd: S,
@@ -755,8 +714,6 @@ fn cfl_predict_rows<S: Simd, P: CflLaneSample>(
     }
 }
 
-/// The § 7.13.5 downsampled luma above and left of a CfL block (`t`, in
-/// Q3), each sample gathered once for `lumaAvg` and `implicitAlpha`.
 struct CflLumaEdges {
     above: [i16; MAX_CFL_AXIS],
     left: [i16; MAX_CFL_AXIS],
@@ -772,10 +729,6 @@ impl Default for CflLumaEdges {
 }
 
 impl CflLumaEdges {
-    /// Gathers the edges and the `L` of a block into `luma`, returning where
-    /// `L` starts: in one [`CflLuma::block_luma_420`] pass after the above
-    /// row when the block crosses no 64-sample luma column clamp, else
-    /// through [`Self::gather_above`] and [`CflLuma::fill_luma`].
     fn gather<S: Simd, P: CflLaneSample, const F: usize>(
         &mut self,
         backend: SimdBackend,
@@ -817,8 +770,6 @@ impl CflLumaEdges {
         Ok(0)
     }
 
-    /// Gathers the above edge when any plane in `planes` reads it; the left
-    /// edge comes with the block's luma from [`CflLuma::fill_luma`].
     fn gather_above<S: Simd, P: CflLaneSample, const F: usize>(
         &mut self,
         backend: SimdBackend,
@@ -856,7 +807,6 @@ impl CflLumaEdges {
         Ok(())
     }
 
-    /// § 7.13.5 `lumaAvg`.
     fn average_q3(
         &self,
         backend: SimdBackend,
@@ -881,8 +831,6 @@ impl CflLumaEdges {
         Ok(i32::from(approx_divide(sum, count)?.min(max)))
     }
 
-    /// The chroma model from the edges of `chroma`, each sample past
-    /// its right or bottom edge repeating the last.
     fn plane_chroma_model<T: ReconSample>(
         &self,
         backend: SimdBackend,
@@ -933,12 +881,6 @@ impl CflLumaEdges {
         Ok(model)
     }
 
-    /// The § 7.13.5 DC prediction each of `N` CfL planes scales its luma
-    /// around and, when `derive`, its `implicitAlpha`, from the planes'
-    /// available `above` and `left` chroma edges; the luma terms of
-    /// `implicitAlpha` are shared. Its edge lengths and sample counts are
-    /// powers of two and its sums are non-negative, so its divisions are
-    /// shifts: the sample step, and the sums over a count of 4 or 8.
     fn chroma_models<T: ReconSample, const N: usize>(
         &self,
         backend: SimdBackend,
@@ -1019,19 +961,15 @@ impl CflLumaEdges {
     }
 }
 
-/// The § 7.13.2.10 edge sampling step: every second sample past 32.
 const fn dc_step(len: usize) -> usize {
     if len > 32 { 2 } else { 1 }
 }
 
-/// The sum of an edge's samples at its [`dc_step`]; every sample is at most
-/// `8 << 10`, so a 64-sample edge cannot overflow.
 #[inline]
 fn edge_sum<V: splot_recon::SummedSample>(backend: SimdBackend, edge: &[V]) -> u32 {
     splot_recon::sum_samples_with(backend, edge, dc_step(edge.len()) == 2)
 }
 
-/// [`edge_sum`] of `u8` or `u16` sample storage.
 #[inline]
 fn sample_edge_sum<T: ReconSample>(backend: SimdBackend, edge: &[T]) -> u32 {
     T::u8_slice(edge)
@@ -1060,8 +998,6 @@ fn cfl_above_min_luma_ref_y(
         .and_then(|sb_y| sb_y.checked_sub(1))
 }
 
-/// Where a block's § 7.13.6 `CflRef` buffers sit around it. Both chroma
-/// planes of a block with the same neighbours share it.
 #[derive(Clone, Copy)]
 struct MhccpGeometry {
     reference_width: usize,
@@ -1144,8 +1080,6 @@ impl MhccpGeometry {
         })
     }
 
-    /// Where [`Self::gather_luma`] puts the luma references of `block` for
-    /// direction `mh_dir`.
     fn layout(&self, block: CflBlock, mh_dir: u8) -> MhccpLayout {
         let (w, h) = (block.width, block.height);
         let (above, left) = (self.above, self.left);
@@ -1190,12 +1124,6 @@ impl MhccpGeometry {
         }
     }
 
-    /// Captures the § 7.13.6 luma `CflRef[0]` into `arena` in Q3, as
-    /// [`MhccpLayout`] places it. § 7.13.7 reads neither row 0 nor column 0
-    /// of the edge as a centre: luma only as `v[0]` of direction 1 (row 0)
-    /// or 2 (column 0), or as block samples when the edge is absent. The
-    /// block's own rows and the left columns of the rows beside and below
-    /// it each take one pass when their taps are stored.
     fn gather_luma<S: Simd, P: CflLaneSample, const F: usize>(
         &self,
         backend: SimdBackend,
@@ -1332,9 +1260,6 @@ impl MhccpGeometry {
         Ok(())
     }
 
-    /// Captures the § 7.13.6 chroma `CflRef[1]` of `plane_id` that § 7.13.7
-    /// reads into `chroma`: the above edge, then the left edge, each as
-    /// [`MhccpLayout`] counts them.
     fn gather_chroma<T: ReconSample>(
         &self,
         workspace: &CurrentFrameWorkspace<T>,
@@ -1377,27 +1302,18 @@ impl MhccpGeometry {
     }
 }
 
-/// Where the § 7.13.6 luma references of an MHCCP block sit in its arena,
-/// all in Q3: `(h + 1) * w` samples of the `v[0]` row of direction 1 above
-/// the `h` centre rows of the block, then `h * w` samples of direction 2's
-/// `v[0]` rows, the two edge rows `CflRef[0][0..2]`, one free sample and the
-/// `strip_rows` rows of the `strip_width` columns left of the block, and for
-/// direction 2 the left edge's `v[0]` and centres apart.
 #[derive(Clone, Copy)]
 struct MhccpLayout {
     mh_dir: u8,
     width: usize,
     height: usize,
     top: usize,
-    /// The edge rows hold columns `first_col..reference_width`.
     top_stride: usize,
     first_col: usize,
     strip: usize,
     strip_width: usize,
     strip_rows: usize,
     deinterleaved: usize,
-    /// `CflAbove`, and the § 7.13.7 samples of the above edge (row 1 from
-    /// column 1) and the left edge (column 1 from row `first_left_row`).
     above: usize,
     above_len: usize,
     first_left_row: usize,
@@ -1406,7 +1322,6 @@ struct MhccpLayout {
 }
 
 impl MhccpLayout {
-    /// The block's `v[0]` and centre luma, and the § 7.13.7 edges.
     fn views<'a>(&self, arena: &'a [i16]) -> ([&'a [i16]; 2], [MhccpEdge<'a>; 2]) {
         let (w, h, ts) = (self.width, self.height, self.top_stride);
         let centre = &arena[w..(h + 1) * w];
@@ -1442,7 +1357,6 @@ impl MhccpLayout {
     }
 }
 
-/// One plane of the current frame, resolved once for many row reads.
 struct PlaneSamples<'a, T> {
     samples: &'a [T],
     origin_y: usize,
@@ -1476,7 +1390,6 @@ impl<'a, T> PlaneSamples<'a, T> {
         })
     }
 
-    /// Stored row `y`, which must be inside the plane.
     #[inline]
     fn row_or_err(&self, y: usize) -> core::result::Result<&'a [T], GeneralIntraResidualError> {
         const UNSTORED: GeneralIntraResidualError =
@@ -1496,8 +1409,6 @@ impl<'a, T> PlaneSamples<'a, T> {
         }
     }
 
-    /// Column `x` of the `rows` stored rows from `y`: the samples from
-    /// `(x, y)` on, the row stride, and `rows`, which must be at least one.
     #[inline]
     fn column(
         &self,
@@ -1528,8 +1439,6 @@ impl<'a, T> PlaneSamples<'a, T> {
 }
 
 impl<'a, T: ReconSample> PlaneSamples<'a, T> {
-    /// Column `x` from row `y` into `out`, each sample past the plane's
-    /// bottom edge repeating its last.
     #[inline]
     fn gather_column(
         &self,
@@ -1555,14 +1464,11 @@ impl<'a, T: ReconSample> PlaneSamples<'a, T> {
     }
 }
 
-/// The luma plane of one CfL block and its § 7.13.5 downsampling filter:
-/// the 4:2:0 filter `F`, or [`RUNTIME_WEIGHTS`] for any format.
 struct CflLuma<'a, P, const F: usize> {
     plane: PlaneSamples<'a, P>,
     pixel_format: PixelFormat,
     sub_x: usize,
     sub_y: usize,
-    /// `weights[dy + 1][dx + 1]`, zero off the subsampled axes.
     weights: [[i32; 3]; 3],
 }
 
@@ -1594,7 +1500,6 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
         })
     }
 
-    /// The taps, constant for a 4:2:0 filter.
     #[inline]
     fn weights(&self) -> [[i32; 3]; 3] {
         if F < RUNTIME_WEIGHTS {
@@ -1604,8 +1509,6 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
         }
     }
 
-    /// The luma rows the taps of chroma row `chroma_y` read; a row with no
-    /// tap aliases the middle row.
     #[inline]
     fn row(
         &self,
@@ -1634,7 +1537,6 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
         Ok([edge(-1, weights[0])?, middle, edge(1, weights[2])?])
     }
 
-    /// The § 7.13.5 downsampled luma sample at `chroma_x` of `rows`, in Q3.
     #[cfg(test)]
     fn q3(&self, rows: &[&[P]; 3], chroma_x: usize, clamp_x: bool) -> i32 {
         let max_x = self.plane.width - 1;
@@ -1659,10 +1561,6 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
         total
     }
 
-    /// `out[i] = q3(chroma_x0 + i)` in 8-lane groups: the left tap clamps at
-    /// the first sample when `clamp_first`, and on every 64th luma column
-    /// when `periodic`. Columns past the plane's last chroma column repeat
-    /// it, as its clamped luma coordinate does.
     #[inline]
     fn q3_run<S: Simd>(
         &self,
@@ -1712,10 +1610,6 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
         });
     }
 
-    /// Eight Q3 downsampled luma samples of chroma columns `x..x + 8`, the first one
-    /// clamped when `clamp_first` and every 64th luma column when `periodic`;
-    /// taps past the end of a row read its last sample. A 4:2:0 filter `F` takes
-    /// each row as pairwise products of adjacent samples and their two weights.
     #[expect(
         clippy::inline_always,
         reason = "measured: out of line it returns through memory"
@@ -1818,11 +1712,6 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
         })
     }
 
-    /// The 8-bit 4:2:0 downsampled luma of the chroma rectangle at `(x, y)`,
-    /// `width` wide, in one AVX2 pass when every tap lies in the stored
-    /// plane: `[periodic, clamp_row0, clamp_col0]` as in [`Luma420Block`].
-    /// With `above`, the luma tap rows of a row above the rectangle, `out`
-    /// starts with that row. `false` leaves `out` and `left` unwritten.
     #[expect(
         clippy::too_many_arguments,
         clippy::inline_always,
@@ -1885,8 +1774,6 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
         false
     }
 
-    /// The § 7.13.5 `L` of a block into `luma`, and the downsampled luma left
-    /// of each block row into `left` when given.
     fn fill_luma<S: Simd>(
         &self,
         backend: SimdBackend,
@@ -1944,8 +1831,6 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
     }
 }
 
-/// The § 7.13.5 Q3 sums of eight samples whose taps were gathered into
-/// `taps[dy + 1][dx + 1]`, weighted by `weights[dy + 1][dx + 1]`, in lanes.
 pub(super) fn gathered_q3<S: Simd>(
     simd: S,
     taps: &[[[u16; 8]; 3]; 3],
@@ -1964,9 +1849,7 @@ pub(super) fn gathered_q3<S: Simd>(
     })
 }
 
-/// A luma sample type the CfL lane forms load as `u16` lanes.
 trait CflLaneSample: PredictedSample {
-    /// Loads `row[..16]` as two halves of eight.
     fn load_halves<S: Simd>(simd: S, row: &[Self]) -> (u16x8<S>, u16x8<S>);
 }
 
@@ -1987,7 +1870,6 @@ impl CflLaneSample for u16 {
     }
 }
 
-/// The first `out.len()` (below 8) of `lanes`, in fixed-size moves.
 #[inline]
 fn store_partial(lanes: [i16; 8], out: &mut [i16]) {
     let mut at = 0;
@@ -1999,9 +1881,6 @@ fn store_partial(lanes: [i16; 8], out: &mut [i16]) {
     }
 }
 
-/// The 17 taps of a [`CflLuma::q3_group`] from `row[start - lead]` when the
-/// row does not hold them: the samples past its end repeat its last one, and
-/// a tap left of its first sample reads that sample.
 #[cold]
 fn padded_taps<P: Copy>(row: &[P], start: usize, lead: usize) -> [P; 17] {
     let mut padded = [row[row.len() - 1]; 17];

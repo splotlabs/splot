@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 § 7.20.3 non-separable Wiener filter sample math.
-//!
-//! This module implements the scheduler-free luma portion of the AV2 § 7.20.3
-//! non-separable Wiener filter process
-//! ([`07-decoding-process.md`](../../../docs/spec/av2/1.0.0/07-decoding-process.md#s-7-20-3)).
-//! The caller resolves the § 7.20.2 source-sample process, frame/restoration-unit
-//! traversal, frame-vs-unit coefficient selection, and any § 7.20.4
-//! pixel-classified Wiener subclass mapping. Temporal/reference filter state and
-//! runtime decode wiring stay outside this primitive.
-//!
-//! Feature tracking: `RECON-WIENERNS-FILTER-PRIMITIVE`.
+//! AV2 § 7.20.3 luma non-separable Wiener filter SIMD primitives.
 
 use fearless_simd::{Simd, SimdBase, u8x16, u16x16};
 use std::ops::Range;
@@ -23,10 +13,11 @@ use {
 
 use crate::PlaneId;
 use crate::intra_dc_math::validate_sample_type;
-use crate::loop_restoration::PaddedRows;
-use crate::lr_madd::{self, LrBackend, TapPairs};
+use crate::loop_restoration::{row_slice, rows_cover};
+use crate::lr_madd::{self, TapPairs};
 #[cfg(test)]
 use crate::math::round2_i32;
+use crate::sample_range::u16_samples_exceed_with;
 use crate::{BitDepth, ReconError, ReconSample, Result};
 use splot_core::simd::SimdBackend;
 
@@ -37,24 +28,14 @@ mod flat;
 pub(crate) use flat::FlatChunks;
 use flat::LumaFlatGroup;
 
-/// AV2 § 3 `WIENER_NS_PREC_BITS`, used by § 7.20.3 for the accumulator scale.
 const WIENER_NS_PREC_BITS: u32 = 7;
-
-/// Number of luma Wiener NS coefficient slots (`WIENER_NS_LUMA_COEFFS`) consumed
-/// by AV2 § 7.20.3 `Wiener_Ns_Config_Y`.
+/// Number of luma Wiener NS coefficient slots.
 pub const WIENER_NS_LUMA_COEFFS: usize = 16;
-
-/// Number of luma Wiener NS taps (`WIENER_NS_TAPS_Y`) in AV2 § 7.20.3.
+/// Number of luma Wiener NS taps (`WIENER_NS_TAPS_Y`).
 pub const WIENER_NS_LUMA_TAPS: usize = 32;
-
-/// Maximum absolute § 7.20.3 `Wiener_Ns_Config_Y` tap offset in either axis.
-///
-/// Callers that pre-resolve § 7.20.2 source samples may materialize a window
-/// extending this many samples beyond the output block on every side; the
-/// filter never reads farther.
+/// Maximum absolute luma Wiener NS tap offset.
 pub const WIENER_NS_LUMA_TAP_RADIUS: usize = 4;
 
-/// AV2 § 7.20.3 `Wiener_Ns_Config_Y`: `(dy, dx, coeff_index)`.
 const WIENER_NS_CONFIG_Y: [(isize, isize, usize); WIENER_NS_LUMA_TAPS] = [
     (1, 0, 0),
     (-1, 0, 0),
@@ -90,8 +71,7 @@ const WIENER_NS_CONFIG_Y: [(isize, isize, usize); WIENER_NS_LUMA_TAPS] = [
     (-3, 3, 15),
 ];
 
-/// First tap `(dy, dx, coeff_index)` of each § 7.20.3 `Wiener_Ns_Config_Y`
-/// symmetric pair; the partner tap is `(-dy, -dx, coeff_index)`.
+/// First tap `(dy, dx, coeff_index)` of each § 7.20.3 symmetric pair.
 pub const WIENER_NS_CONFIG_Y_PAIRS: [(isize, isize, usize); WIENER_NS_LUMA_COEFFS] = {
     let mut pairs = [(0isize, 0isize, 0usize); WIENER_NS_LUMA_COEFFS];
     let mut j = 0;
@@ -103,27 +83,14 @@ pub const WIENER_NS_CONFIG_Y_PAIRS: [(isize, isize, usize); WIENER_NS_LUMA_COEFF
 };
 
 /// Caller-resolved parameters for AV2 § 7.20.3 luma Wiener NS filtering.
-///
-/// `width` and `height` describe the output block in samples. `output_stride`
-/// is the distance in samples between adjacent output rows. `coeffs_by_class`
-/// supplies one or more caller-resolved luma coefficient classes indexed by the
-/// optional `subclasses` map. When `subclasses` is `None`, every output sample
-/// uses class `0`; otherwise the first `width * height` entries are read in
-/// row-major order. The caller is responsible for deriving those classes from
-/// `FilterClass` / `SubclassLookup` when frame-level classified filters are used.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(missing_docs)]
 pub struct WienerNsLumaFilter<'a> {
-    /// Output block width in samples.
     pub width: usize,
-    /// Output block height in samples.
     pub height: usize,
-    /// Distance in samples between adjacent output rows.
     pub output_stride: usize,
-    /// Active decoded bit depth used for source validation and `Clip1`.
     pub bit_depth: BitDepth,
-    /// Caller-resolved luma coefficient classes.
     pub coeffs_by_class: &'a [[i16; WIENER_NS_LUMA_COEFFS]],
-    /// Optional row-major per-output-sample subclass map.
     pub subclasses: Option<&'a [usize]>,
 }
 
@@ -134,10 +101,8 @@ pub struct WienerNsLumaScratch {
     eight_bit: eight_bit::EightBitLuma,
 }
 
-/// One class's coefficients and center scale.
 type PreparedLumaClass = lr_madd::LaneClass;
 
-/// The § 7.20.3 luma taps for [`lr_madd`].
 struct LumaTaps;
 
 impl TapPairs for LumaTaps {
@@ -157,13 +122,10 @@ impl TapPairs for LumaTaps {
     };
 }
 
-/// Source columns one 16-sample vector row reads.
 const CELL_REACH: usize = 16 + 2 * WIENER_NS_LUMA_TAP_RADIUS;
 
-/// `pmaddwd` pairs over the 16 symmetric tap sums.
 const MADD_PAIRS: usize = WIENER_NS_LUMA_COEFFS / 2;
 
-/// Padded source rows one § 7.20.3 luma output row reads.
 const LUMA_WINDOW_ROWS: usize = 2 * WIENER_NS_LUMA_TAP_RADIUS + 1;
 
 #[derive(Clone, Copy)]
@@ -175,26 +137,9 @@ enum LumaSubclassLayout<'a> {
 
 struct PreparedLumaFilter {
     max_sample: u16,
-    /// The block takes the byte-lane kernel of [`eight_bit`].
     eight_bit: bool,
 }
 
-/// Applies AV2 § 7.20.3 luma non-separable Wiener filtering to a block.
-///
-/// `source_sample(x, y)` is called with block-relative coordinates for the
-/// center sample and each § 7.20.3 tap. The callback must implement the caller's
-/// selected source-sample behavior, including § 7.20.2 clipping/stripe handling
-/// and any frame-coordinate offset. The function writes the filtered block into
-/// `output` using `params.output_stride`; any samples outside the block but
-/// inside the strided buffer are left unchanged.
-///
-/// # Errors
-///
-/// Returns typed [`ReconError`] values for unsupported sample storage, zero block
-/// dimensions, output shape errors, missing coefficient classes, too-short or
-/// out-of-range subclass maps, and source samples outside the active bit-depth
-/// range. The caller output is not modified unless all validation and filtering
-/// succeeds.
 #[cfg(test)]
 pub(crate) fn wiener_ns_filter_luma_block<T, F>(
     output: &mut [T],
@@ -230,65 +175,12 @@ where
     Ok(())
 }
 
-/// § 7.20.2-pre-resolved source samples for [`wiener_ns_filter_luma_block_padded_into_with`].
-///
-/// Rows covering the output block extended by [`WIENER_NS_LUMA_TAP_RADIUS`]
-/// on every side: sample `0` of row `0` is at block-relative
-/// `(-WIENER_NS_LUMA_TAP_RADIUS, -WIENER_NS_LUMA_TAP_RADIUS)`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WienerNsLumaPaddedSource<'a, T> {
-    rows: PaddedRows<'a, T>,
-}
-
-impl<'a, T: ReconSample> WienerNsLumaPaddedSource<'a, T> {
-    /// Wraps padded rows: padded row `i` starts at column `col` of
-    /// `rows[i]`. Filtering checks the sample range.
-    ///
-    /// # Errors
-    /// Returns a typed error when a row cannot cover the block plus the
-    /// § 7.20.3 luma tap reach.
-    pub fn from_rows(rows: &'a [&'a [T]], col: usize, width: usize, height: usize) -> Result<Self> {
-        Self::check_table(PaddedRows::table(rows, col), width, height)
-    }
-
-    fn check_table(rows: PaddedRows<'a, T>, width: usize, height: usize) -> Result<Self> {
-        let padded_width = width.checked_add(2 * WIENER_NS_LUMA_TAP_RADIUS);
-        let padded_rows = height.checked_add(2 * WIENER_NS_LUMA_TAP_RADIUS);
-        let (Some(padded_width), Some(padded_rows)) = (padded_width, padded_rows) else {
-            return Err(ReconError::ArithmeticOverflow {
-                context: "Wiener NS padded source rows",
-            });
-        };
-        if !rows.covers(padded_rows, padded_width) {
-            return Err(ReconError::WienerNsFilterOutputTooSmall {
-                expected: padded_width,
-                actual: 0,
-            });
-        }
-        Ok(Self { rows })
-    }
-
-    fn validate_cover(&self, width: usize, height: usize) -> Result<()> {
-        Self::check_table(self.rows, width, height).map(drop)
-    }
-}
-
-/// Applies AV2 § 7.20.3 luma non-separable Wiener filtering from a padded
-/// pre-resolved source.
-///
-/// `scratch` retains its allocations between calls, and `output` is not
-/// modified unless filtering succeeds.
-///
-/// # Errors
-/// Returns typed errors for parameter and output shape errors, missing
-/// coefficient classes, source samples outside the active bit-depth range,
-/// and scratch buffers that cannot reserve enough storage.
 #[cfg(test)]
 #[inline]
 pub(crate) fn wiener_ns_filter_luma_block_padded_into<T: ReconSample>(
     output: &mut [T],
     params: &WienerNsLumaFilter<'_>,
-    source: &WienerNsLumaPaddedSource<'_, T>,
+    source: (&[&[T]], usize),
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
     wiener_ns_filter_luma_block_padded_into_with(
@@ -300,16 +192,15 @@ pub(crate) fn wiener_ns_filter_luma_block_padded_into<T: ReconSample>(
     )
 }
 
-/// Applies padded luma Wiener NS filtering using startup-selected `backend`.
-///
+/// Applies padded luma Wiener NS filtering from `(rows, col)` using startup-selected `backend`.
 /// # Errors
-/// Returns typed parameter, source-range, output-shape, and allocation errors.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
 pub fn wiener_ns_filter_luma_block_padded_into_with<T: ReconSample>(
     backend: SimdBackend,
     output: &mut [T],
     params: &WienerNsLumaFilter<'_>,
-    source: &WienerNsLumaPaddedSource<'_, T>,
+    source: (&[&[T]], usize),
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
     let subclasses = params
@@ -325,7 +216,7 @@ pub fn wiener_ns_filter_luma_block_padded_into_with<T: ReconSample>(
 pub(crate) fn wiener_ns_filter_luma_block_padded_cells_into<T: ReconSample>(
     output: &mut [T],
     params: &WienerNsLumaFilter<'_>,
-    source: &WienerNsLumaPaddedSource<'_, T>,
+    source: (&[&[T]], usize),
     cell_subclasses: &[u8],
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
@@ -339,18 +230,15 @@ pub(crate) fn wiener_ns_filter_luma_block_padded_cells_into<T: ReconSample>(
     )
 }
 
-/// Applies padded luma Wiener NS filtering with one subclass per 4x4 cell using
-/// startup-selected `backend`.
-///
+/// Applies padded luma Wiener NS filtering with one subclass per 4x4 cell using `backend`.
 /// # Errors
-/// Returns the same errors as [`wiener_ns_filter_luma_block_padded_into_with`], plus
-/// a subclass-map length error when `cell_subclasses` does not cover the block.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
 pub fn wiener_ns_filter_luma_block_padded_cells_into_with<T: ReconSample>(
     backend: SimdBackend,
     output: &mut [T],
     params: &WienerNsLumaFilter<'_>,
-    source: &WienerNsLumaPaddedSource<'_, T>,
+    source: (&[&[T]], usize),
     cell_subclasses: &[u8],
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
@@ -371,7 +259,7 @@ pub fn wiener_ns_filter_luma_block_padded_cells_into_with<T: ReconSample>(
 fn wiener_ns_filter_luma_block_padded_u8_into<T: ReconSample>(
     output: &mut [u8],
     params: &WienerNsLumaFilter<'_>,
-    source: &WienerNsLumaPaddedSource<'_, T>,
+    source: (&[&[T]], usize),
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
     let subclasses = params
@@ -391,7 +279,7 @@ fn wiener_ns_filter_luma_block_padded_u8_into<T: ReconSample>(
 fn wiener_ns_filter_luma_block_padded_cells_u8_into<T: ReconSample>(
     output: &mut [u8],
     params: &WienerNsLumaFilter<'_>,
-    source: &WienerNsLumaPaddedSource<'_, T>,
+    source: (&[&[T]], usize),
     cell_subclasses: &[u8],
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
@@ -408,11 +296,11 @@ fn wiener_ns_filter_luma_block_padded_cells_u8_into<T: ReconSample>(
     )
 }
 
-fn wiener_ns_filter_luma_block_padded_layout_into<L: LrBackend, T: ReconSample>(
-    backend: L,
+fn wiener_ns_filter_luma_block_padded_layout_into<T: ReconSample>(
+    backend: SimdBackend,
     output: &mut [T],
     params: &WienerNsLumaFilter<'_>,
-    source: &WienerNsLumaPaddedSource<'_, T>,
+    source: (&[&[T]], usize),
     subclasses: LumaSubclassLayout<'_>,
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
@@ -421,7 +309,7 @@ fn wiener_ns_filter_luma_block_padded_layout_into<L: LrBackend, T: ReconSample>(
         backend,
         output,
         params.output_stride,
-        source.rows,
+        source,
         0..params.height,
         params,
         &scratch.prepared_classes,
@@ -431,22 +319,37 @@ fn wiener_ns_filter_luma_block_padded_layout_into<L: LrBackend, T: ReconSample>(
     )
 }
 
-fn prepare_luma_padded<L: LrBackend, T: ReconSample>(
-    backend: L,
+fn prepare_luma_padded<T: ReconSample>(
+    backend: SimdBackend,
     output_len: usize,
     params: &WienerNsLumaFilter<'_>,
-    source: &WienerNsLumaPaddedSource<'_, T>,
+    source: (&[&[T]], usize),
     subclasses: LumaSubclassLayout<'_>,
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<PreparedLumaFilter> {
     validate_sample_type::<T>(params.bit_depth)?;
     let sample_count = validate_luma_params(output_len, params)?;
     validate_subclass_layout(params, sample_count, subclasses)?;
-    source.validate_cover(params.width, params.height)?;
+    let padded_width = params
+        .width
+        .checked_add(2 * WIENER_NS_LUMA_TAP_RADIUS)
+        .ok_or(ReconError::ArithmeticOverflow {
+            context: "Wiener NS padded source rows",
+        })?;
+    let padded_rows = params
+        .height
+        .checked_add(2 * WIENER_NS_LUMA_TAP_RADIUS)
+        .ok_or(ReconError::ArithmeticOverflow {
+            context: "Wiener NS padded source rows",
+        })?;
+    if !rows_cover(source.0, source.1, padded_rows, padded_width) {
+        return Err(ReconError::BufferLengthMismatch {
+            expected: padded_width,
+            actual: 0,
+        });
+    }
 
     let max_sample = params.bit_depth.max_sample();
-    let padded_width = params.width + 2 * WIENER_NS_LUMA_TAP_RADIUS;
-    let padded_rows = params.height + 2 * WIENER_NS_LUMA_TAP_RADIUS;
     if scratch.prepared_classes.len() != params.coeffs_by_class.len()
         || scratch
             .prepared_classes
@@ -465,8 +368,9 @@ fn prepare_luma_padded<L: LrBackend, T: ReconSample>(
         for &coeffs in params.coeffs_by_class {
             let center_scale = (1 << WIENER_NS_PREC_BITS)
                 - 2 * coeffs.iter().map(|&coeff| i32::from(coeff)).sum::<i32>();
-            let center = i16::try_from(center_scale)
-                .map_err(|_| ReconError::WienerNsFilterCenterScaleOutOfRange { center_scale })?;
+            let center = i16::try_from(center_scale).map_err(|_| ReconError::InvalidParameter {
+                context: "WienerNsFilterCenterScaleOutOfRange",
+            })?;
             scratch.prepared_classes.push((coeffs, center));
         }
     }
@@ -476,21 +380,23 @@ fn prepare_luma_padded<L: LrBackend, T: ReconSample>(
             .prepare(backend, params.width, params.coeffs_by_class, subclasses)
         && scratch.eight_bit.stage(
             backend,
-            |index| padded_row(source.rows, index, padded_width).ok(),
+            |index| padded_row(source, index, padded_width).ok(),
             params.width,
             params.height,
         );
     if !eight_bit && T::MAX_VALUE > max_sample {
         let mut checked_until = 0;
         for index in 0..padded_rows {
-            let row = padded_row(source.rows, index, padded_width)?;
-            if T::u16_slice(row).is_some_and(|row| backend.u16_samples_exceed(row, max_sample)) {
+            let row = padded_row(source, index, padded_width)?;
+            if T::u16_slice(row)
+                .is_some_and(|row| u16_samples_exceed_with(backend, row, max_sample))
+            {
                 let first = index
                     .saturating_sub(LUMA_WINDOW_ROWS - 1)
                     .max(checked_until);
                 checked_until = (index + 1).min(params.height);
                 for r in first..checked_until {
-                    first_out_of_range_read(backend, source.rows, r, params.width, max_sample)?;
+                    first_out_of_range_read(backend, source, r, params.width, max_sample)?;
                 }
             }
         }
@@ -502,11 +408,11 @@ fn prepare_luma_padded<L: LrBackend, T: ReconSample>(
 }
 
 #[cfg(test)]
-fn wiener_ns_filter_luma_block_padded_layout_u8_into<L: LrBackend, T: ReconSample>(
-    backend: L,
+fn wiener_ns_filter_luma_block_padded_layout_u8_into<T: ReconSample>(
+    backend: SimdBackend,
     output: &mut [u8],
     params: &WienerNsLumaFilter<'_>,
-    source: &WienerNsLumaPaddedSource<'_, T>,
+    source: (&[&[T]], usize),
     subclasses: LumaSubclassLayout<'_>,
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
@@ -518,7 +424,7 @@ fn wiener_ns_filter_luma_block_padded_layout_u8_into<L: LrBackend, T: ReconSampl
                 backend,
                 output,
                 params.output_stride,
-                source.rows,
+                source,
                 $cast,
                 0..params.height,
                 params,
@@ -541,14 +447,9 @@ fn wiener_ns_filter_luma_block_padded_layout_u8_into<L: LrBackend, T: ReconSampl
     }
 }
 
-/// Reports the first sample above `max_sample` that the § 7.20.3 filter of
-/// output row `r` reads, in its per-sample read order (columns left to
-/// right, the centre and then each tap), as the per-sample filter would.
-/// Each tap's source row is compared 16 lanes at a time; only a hit is
-/// located sample by sample.
-fn first_out_of_range_read<L: LrBackend, T: ReconSample>(
-    backend: L,
-    rows: PaddedRows<'_, T>,
+fn first_out_of_range_read<T: ReconSample>(
+    backend: SimdBackend,
+    rows: (&[&[T]], usize),
     r: usize,
     width: usize,
     max_sample: u16,
@@ -574,7 +475,7 @@ fn first_out_of_range_read<L: LrBackend, T: ReconSample>(
         let Some(reads) = reads.get(..limit) else {
             continue;
         };
-        if !backend.u16_samples_exceed(reads, max_sample) {
+        if !u16_samples_exceed_with(backend, reads, max_sample) {
             continue;
         }
         if let Some(c) = reads.iter().position(|&value| value > max_sample) {
@@ -582,9 +483,9 @@ fn first_out_of_range_read<L: LrBackend, T: ReconSample>(
         }
     }
     match first {
-        Some((c, dy, dx, value)) => Err(ReconError::WienerNsFilterSourceSampleOutOfRange {
-            x: c as isize + dx,
-            y: r as isize + dy,
+        Some((c, _dy, _dx, value)) => Err(ReconError::SampleOutOfRange {
+            plane: PlaneId::Y,
+            sample_index: r * width + c,
             value,
             max: max_sample,
         }),
@@ -592,23 +493,24 @@ fn first_out_of_range_read<L: LrBackend, T: ReconSample>(
     }
 }
 
-fn padded_row<T>(rows: PaddedRows<'_, T>, row_index: usize, padded_width: usize) -> Result<&[T]> {
-    rows.row(row_index, padded_width)
-        .ok_or(ReconError::BufferLengthMismatch {
-            expected: padded_width,
-            actual: 0,
-        })
+fn padded_row<'a, T>(
+    (rows, col): (&'a [&'a [T]], usize),
+    row_index: usize,
+    padded_width: usize,
+) -> Result<&'a [T]> {
+    row_slice(rows, col, row_index, padded_width).ok_or(ReconError::BufferLengthMismatch {
+        expected: padded_width,
+        actual: 0,
+    })
 }
 
-/// Filters output `rows` whose full tap windows are known in range; row `r`
-/// lands at `(r - rows.start) * output_stride` in `output`.
 #[inline]
 #[expect(clippy::too_many_arguments)]
-fn filter_padded_luma_rows_in_range<L: LrBackend, T: ReconSample>(
-    backend: L,
+fn filter_padded_luma_rows_in_range<T: ReconSample>(
+    backend: SimdBackend,
     output: &mut [T],
     output_stride: usize,
-    source: PaddedRows<'_, T>,
+    source: (&[&[T]], usize),
     rows: Range<usize>,
     params: &WienerNsLumaFilter<'_>,
     prepared_classes: &[PreparedLumaClass],
@@ -701,16 +603,12 @@ fn for_each_luma_segment(
     Ok(())
 }
 
-/// Filters output `rows` like [`filter_padded_luma_rows_in_range`], finding the
-/// subclass segments once per 4x4 cell row instead of once per row.
-///
-/// `cast` views each source row as the SIMD lane source type.
 #[expect(clippy::too_many_arguments)]
-fn filter_padded_luma_rows_simd<'a, L: LrBackend, S, T: LumaSimdSource + 'a, O: LumaSimdOutput>(
-    backend: L,
+fn filter_padded_luma_rows_simd<'a, S, T: LumaSimdSource + 'a, O: LumaSimdOutput>(
+    backend: SimdBackend,
     output: &mut [O],
     output_stride: usize,
-    source_rows: PaddedRows<'a, S>,
+    source_rows: (&'a [&'a [S]], usize),
     cast: impl Fn(&'a [S]) -> Option<&'a [T]>,
     rows: Range<usize>,
     params: &WienerNsLumaFilter<'_>,
@@ -816,13 +714,9 @@ fn filter_padded_luma_rows_simd<'a, L: LrBackend, S, T: LumaSimdSource + 'a, O: 
     Ok(())
 }
 
-/// Filters the rows `first..end` of the 4x4 cell row they share in groups of
-/// four cells, 16 columns at a time from column `x`, with each cell's class
-/// weights; returns the columns done. Sample-subclass layouts are left to
-/// the segment filter.
 #[expect(clippy::too_many_arguments)]
-fn filter_luma_cell_groups<L: LrBackend, T: LumaSimdSource, O: LumaSimdOutput>(
-    backend: L,
+fn filter_luma_cell_groups<T: LumaSimdSource, O: LumaSimdOutput>(
+    backend: SimdBackend,
     output: &mut [O],
     output_stride: usize,
     window: &[&[T]; LUMA_WINDOW_ROWS + 3],
@@ -891,7 +785,7 @@ fn filter_luma_cell_groups<L: LrBackend, T: LumaSimdSource, O: LumaSimdOutput>(
         let Some(out) = output.get_mut((first - origin) * output_stride..) else {
             return Err(luma_segment_error(width));
         };
-        if !lr_madd::filter_run::<L, LumaTaps, T, O, LUMA_WINDOW_ROWS, CELL_REACH>(
+        if !lr_madd::filter_run::<LumaTaps, T, O, LUMA_WINDOW_ROWS, CELL_REACH>(
             backend,
             window,
             end - first,
@@ -907,8 +801,6 @@ fn filter_luma_cell_groups<L: LrBackend, T: LumaSimdSource, O: LumaSimdOutput>(
     Ok(x)
 }
 
-/// The [`CELL_REACH`] columns from `x` of up to [`LUMA_WINDOW_ROWS`]` + 3`
-/// window rows; unused trailing slots repeat the first row.
 #[expect(
     clippy::inline_always,
     reason = "measured: an outlined call per lane group costs more than the window"
@@ -929,10 +821,8 @@ fn cell_window<'a, T>(
 pub(crate) trait LumaSimdOutput: Copy + eight_bit::ByteLaneOutput {
     fn from_u16(value: u16) -> Self;
 
-    /// Stores 16 values already within the sample range.
     fn store16<S: Simd>(simd: S, values: [u16; 16], output: &mut [Self; 16]);
 
-    /// The output as samples of the AArch64 run kernel.
     #[cfg(target_arch = "aarch64")]
     fn lanes_mut(output: &mut [Self]) -> lr_madd::by_lane::Out<'_>;
 }
@@ -976,16 +866,13 @@ impl LumaSimdOutput for u8 {
 }
 
 pub(crate) trait LumaSimdSource: Copy + Default {
-    /// Zero-extends 16 samples.
     fn widen16<S: Simd>(simd: S, samples: &[Self; 16]) -> u16x16<S>;
 
-    /// The rows as `u16` rows when the samples are `u16`.
     #[cfg(target_arch = "x86_64")]
     fn u16_rows<'a, const ROWS: usize, const REACH: usize>(
         rows: &[&'a [Self; REACH]; ROWS],
     ) -> Option<[&'a [u16; REACH]; ROWS]>;
 
-    /// The rows as `u8` rows when the samples are `u8`.
     #[cfg(target_arch = "x86_64")]
     fn u8_rows<'a, const ROWS: usize, const REACH: usize>(
         rows: &[&'a [Self; REACH]; ROWS],
@@ -993,22 +880,16 @@ pub(crate) trait LumaSimdSource: Copy + Default {
 
     fn scalar(samples: &[Self], index: usize) -> u16;
 
-    /// The row table as `u16` rows when the samples are `u16`.
     fn u16_table<'a>(rows: &'a [&'a [Self]]) -> Option<&'a [&'a [u16]]>;
 
-    /// The row table as `u8` rows when the samples are `u8`.
     fn u8_table<'a>(rows: &'a [&'a [Self]]) -> Option<&'a [&'a [u8]]>;
 
-    /// The rows of the AArch64 run kernel.
     #[cfg(target_arch = "aarch64")]
     fn lane_rows<'a>(window: &'a [&'a [Self]]) -> lr_madd::by_lane::Rows<'a>;
 
-    /// 16 samples as the two `i16` halves of the AArch64 run kernel.
     #[cfg(target_arch = "aarch64")]
     fn lanes16(t: Neon, samples: &[Self; 16]) -> [int16x8_t; 2];
 
-    /// `lanes` with a known-zero sign hidden from LLVM by OR-ing the opaque
-    /// zero `pad`, where the samples are bytes.
     #[cfg(target_arch = "aarch64")]
     fn hide(t: Neon, lanes: [int16x8_t; 2], pad: i16x8<Neon>) -> [int16x8_t; 2];
 }
@@ -1139,18 +1020,8 @@ impl LumaSimdSource for u8 {
     }
 }
 
-/// Filters output columns `c0..c0 + filtered.len()` of one row from its nine
-/// padded source `rows`, 16 columns at a time: the last group of a segment
-/// at least 16 wide overlaps the one before it, and a narrower segment, or a
-/// group whose window runs past its rows, reads a zero-padded copy of the
-/// window and stores only its own columns.
-///
-/// The lane groups follow [`lr_madd`]: `plus + minus` stays in `i16` lanes
-/// because § 6 Table 6.3 caps `BitDepth` at 10 and this path only runs over
-/// rows validated against `max_sample`, so every factor is 16-bit; `|sum|`
-/// stays near `2^30`, so `Round2` as `(sum + 64) >> 7` cannot overflow.
-fn filter_luma_segment_simd<L: LrBackend, T: LumaSimdSource, O: LumaSimdOutput>(
-    backend: L,
+fn filter_luma_segment_simd<T: LumaSimdSource, O: LumaSimdOutput>(
+    backend: SimdBackend,
     filtered: &mut [O],
     rows: &[&[T]; LUMA_WINDOW_ROWS],
     c0: usize,
@@ -1158,7 +1029,7 @@ fn filter_luma_segment_simd<L: LrBackend, T: LumaSimdSource, O: LumaSimdOutput>(
     max_sample: u16,
 ) {
     splot_core::in_scope!(backend, {
-        let weights = lr_madd::run_weights::<L, LumaTaps>(backend, [class; 4]);
+        let weights = lr_madd::run_weights::<LumaTaps>(backend, [class; 4]);
         let weights = &weights[..=MADD_PAIRS];
         let len = filtered.len();
         let mut copy = [[T::default(); CELL_REACH]; LUMA_WINDOW_ROWS];
@@ -1167,7 +1038,7 @@ fn filter_luma_segment_simd<L: LrBackend, T: LumaSimdSource, O: LumaSimdOutput>(
             let at = if len >= 16 { col.min(len - 16) } else { 0 };
             let window = cell_window(rows, c0 + at);
             let filter = |window: &[&[T; CELL_REACH]; LUMA_WINDOW_ROWS], target: &mut [O; 16]| {
-                lr_madd::filter16_store::<L, LumaTaps, T, O, LUMA_WINDOW_ROWS, CELL_REACH>(
+                lr_madd::filter16_store::<LumaTaps, T, O, LUMA_WINDOW_ROWS, CELL_REACH>(
                     backend, window, weights, max_sample, target,
                 );
             };
@@ -1220,15 +1091,16 @@ fn validate_luma_params(output_len: usize, params: &WienerNsLumaFilter<'_>) -> R
         });
     }
     if params.output_stride < params.width {
-        return Err(ReconError::WienerNsFilterOutputStrideTooSmall {
-            stride_samples: params.output_stride,
-            width: params.width,
+        return Err(ReconError::StrideTooSmall {
+            stride_samples: 0,
+            storage_width: 0,
         });
     }
     if params.coeffs_by_class.is_empty() {
-        return Err(ReconError::WienerNsFilterMissingClasses);
+        return Err(ReconError::InvalidParameter {
+            context: "WienerNsFilterMissingClasses",
+        });
     }
-
     let sample_count =
         params
             .width
@@ -1238,14 +1110,14 @@ fn validate_luma_params(output_len: usize, params: &WienerNsLumaFilter<'_>) -> R
             })?;
     let expected = (params.height - 1)
         .checked_mul(params.output_stride)
-        .and_then(|prefix| prefix.checked_add(params.width))
+        .and_then(|p| p.checked_add(params.width))
         .ok_or(ReconError::ArithmeticOverflow {
             context: "Wiener NS luma filter output length",
         })?;
     if output_len < expected {
-        return Err(ReconError::WienerNsFilterOutputTooSmall {
-            expected,
-            actual: output_len,
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
         });
     }
     Ok(sample_count)
@@ -1256,19 +1128,18 @@ fn validate_subclasses(params: &WienerNsLumaFilter<'_>, sample_count: usize) -> 
         return Ok(());
     };
     if subclasses.len() < sample_count {
-        return Err(ReconError::WienerNsFilterSubclassMapTooShort {
-            expected: sample_count,
-            actual: subclasses.len(),
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
         });
     }
-    for (sample_index, &subclass) in subclasses.iter().take(sample_count).enumerate() {
-        if subclass >= params.coeffs_by_class.len() {
-            return Err(ReconError::WienerNsFilterSubclassOutOfRange {
-                sample_index,
-                subclass,
-                classes: params.coeffs_by_class.len(),
-            });
-        }
+    if subclasses[..sample_count]
+        .iter()
+        .any(|&s| s >= params.coeffs_by_class.len())
+    {
+        return Err(ReconError::InvalidBounds {
+            context: "WienerNsFilterSubclassOutOfRange",
+        });
     }
     Ok(())
 }
@@ -1281,41 +1152,23 @@ fn validate_subclass_layout(
     let LumaSubclassLayout::Cells { values, cols } = subclasses else {
         return validate_subclasses(params, sample_count);
     };
-    let rows = params.height.div_ceil(4);
-    let expected = cols
-        .checked_mul(rows)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "Wiener NS luma cell subclass count",
-        })?;
+    let expected =
+        cols.checked_mul(params.height.div_ceil(4))
+            .ok_or(ReconError::ArithmeticOverflow {
+                context: "Wiener NS luma cell subclass count",
+            })?;
     if values.len() < expected {
-        return Err(ReconError::WienerNsFilterSubclassMapTooShort {
-            expected,
-            actual: values.len(),
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
         });
     }
-    let classes = params.coeffs_by_class.len();
-    if usize::from(
-        values[..expected]
-            .iter()
-            .fold(0, |max, &value| max.max(value)),
-    ) < classes
+    if usize::from(values[..expected].iter().copied().max().unwrap_or(0))
+        >= params.coeffs_by_class.len()
     {
-        return Ok(());
-    }
-    for (cell_index, subclass) in values[..expected]
-        .iter()
-        .map(|&value| usize::from(value))
-        .enumerate()
-    {
-        if subclass >= classes {
-            let cell_row = cell_index / cols;
-            let cell_col = cell_index % cols;
-            return Err(ReconError::WienerNsFilterSubclassOutOfRange {
-                sample_index: cell_row * 4 * params.width + cell_col * 4,
-                subclass,
-                classes: params.coeffs_by_class.len(),
-            });
-        }
+        return Err(ReconError::InvalidBounds {
+            context: "WienerNsFilterSubclassOutOfRange",
+        });
     }
     Ok(())
 }
@@ -1372,11 +1225,11 @@ where
 {
     let value = source_sample(x, y).to_u16();
     if value > max_sample {
-        return Err(ReconError::WienerNsFilterSourceSampleOutOfRange {
-            x,
-            y,
-            value,
-            max: max_sample,
+        return Err(ReconError::SampleOutOfRange {
+            plane: crate::PlaneId::Y,
+            sample_index: 0,
+            value: 0,
+            max: 0,
         });
     }
     Ok(value)

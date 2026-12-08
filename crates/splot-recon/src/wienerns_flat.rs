@@ -2,14 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Flat-window detection for the § 7.20 loop-restoration filters.
-//!
-//! A § 7.20.3 or § 7.20.4 filter whose taps sum to zero leaves a sample
-//! unchanged when every sample its taps read holds one value. A row group's
-//! output splits into 32-column chunks, and each chunk is flat when its whole
-//! tap reach in the group's padded source window holds one value. What one
-//! group learns about a chunk carries to the next group, whose window
-//! overlaps it: a flat chunk needs only its new rows checked, and a row that
-//! shows two values keeps the chunk uneven while the window holds it.
 
 use fearless_simd::{Simd, prelude::*, u16x16};
 
@@ -19,27 +11,17 @@ use super::{
     luma_segment_error,
 };
 use crate::Result;
-use crate::lr_madd::{LrBackend, LrSimdOp};
+use splot_core::simd::SimdBackend;
 
-/// Output columns per chunk.
 const CHUNK: usize = 32;
-/// Chunks a row may hold; later chunks are never flat.
 const MAX_CHUNKS: usize = 32;
-/// Lanes of the flatness check; a narrower partial chunk is never flat.
 const LANES: usize = 16;
 
-/// The flat chunks of consecutive row groups whose tap reach extends `R`
-/// columns past each side of the output.
 pub(crate) struct FlatChunks<const R: usize> {
-    /// First source row of the last group's window.
     first: usize,
-    /// Chunk `k` holds `values[k]` in source rows `first..flat_until[k]`.
     flat_until: [usize; MAX_CHUNKS],
     values: [u16; MAX_CHUNKS],
-    /// Every window that holds source row `rough_until[k] - 1` shows two
-    /// values in chunk `k`.
     rough_until: [usize; MAX_CHUNKS],
-    /// Bit `k` marks chunk `k` flat in the last group.
     mask: u32,
 }
 
@@ -54,7 +36,6 @@ impl<const R: usize> FlatChunks<R> {
         }
     }
 
-    /// The value of chunk `chunk` when the last row group found it flat.
     pub(crate) fn chunk_value(&self, chunk: usize) -> Option<u16> {
         let bit = u32::try_from(chunk)
             .ok()
@@ -62,16 +43,13 @@ impl<const R: usize> FlatChunks<R> {
         (self.mask & bit != 0).then(|| self.values.get(chunk).copied())?
     }
 
-    /// Whether the last row group has a flat chunk.
     pub(crate) const fn any(&self) -> bool {
         self.mask != 0
     }
 
-    /// Finds the flat chunks of the `width`-column output whose padded source
-    /// `window` starts at source row `first`.
-    pub(crate) fn update<L: LrBackend, T: LumaSimdSource>(
+    pub(crate) fn update<T: LumaSimdSource>(
         &mut self,
-        backend: L,
+        backend: SimdBackend,
         window: &[&[T]],
         first: usize,
         width: usize,
@@ -81,11 +59,17 @@ impl<const R: usize> FlatChunks<R> {
         }
         self.first = first;
         self.mask = 0;
-        backend.run(UpdateFlatOp {
-            chunks: self,
-            window,
-            first,
-            width,
+        splot_core::with_simd!(backend, simd => {
+            let full = (width / CHUNK).min(MAX_CHUNKS);
+            for chunk in 0..full {
+                self.update_chunk(simd, window, first, chunk, CHUNK + 2 * R);
+            }
+            if full < MAX_CHUNKS
+                && !width.is_multiple_of(CHUNK)
+                && width % CHUNK + 2 * R >= LANES
+            {
+                self.update_chunk(simd, window, first, full, width % CHUNK + 2 * R);
+            }
         });
     }
 
@@ -124,9 +108,6 @@ impl<const R: usize> FlatChunks<R> {
         }
     }
 
-    /// Splits output columns `col..end` before the first flat chunk: the
-    /// columns to filter end at the returned column, and the flat run that
-    /// follows, if any, has the returned value and end.
     pub(crate) fn split(&self, col: usize, end: usize) -> (usize, Option<(u16, usize)>) {
         if self.mask == 0 {
             return (end, None);
@@ -143,9 +124,6 @@ impl<const R: usize> FlatChunks<R> {
     }
 }
 
-/// A row group of [`super::filter_padded_luma_rows_simd`] with a flat chunk: the
-/// padded source `window` of output rows from `rows.0`, written from output
-/// row `rows.1`.
 pub(super) struct LumaFlatGroup<'f, 's, 'a, T> {
     pub(super) window: &'s [&'a [T]],
     pub(super) rows: (usize, usize),
@@ -155,12 +133,10 @@ pub(super) struct LumaFlatGroup<'f, 's, 'a, T> {
 }
 
 impl<T: LumaSimdSource> LumaFlatGroup<'_, '_, '_, T> {
-    /// Filters the group, writing each flat chunk's value instead of
-    /// filtering it.
     #[inline(never)]
-    pub(super) fn filter<L: LrBackend, O: LumaSimdOutput>(
+    pub(super) fn filter<O: LumaSimdOutput>(
         &self,
-        backend: L,
+        backend: SimdBackend,
         output: &mut [O],
         params: &WienerNsLumaFilter<'_>,
         prepared_classes: &[PreparedLumaClass],
@@ -210,38 +186,6 @@ impl<T: LumaSimdSource> LumaFlatGroup<'_, '_, '_, T> {
     }
 }
 
-struct UpdateFlatOp<'a, 'b, T, const R: usize> {
-    chunks: &'a mut FlatChunks<R>,
-    window: &'b [&'b [T]],
-    first: usize,
-    width: usize,
-}
-
-impl<T: LumaSimdSource, const R: usize> LrSimdOp<()> for UpdateFlatOp<'_, '_, T, R> {
-    #[inline]
-    fn run<S: Simd>(self, simd: S) {
-        let full = (self.width / CHUNK).min(MAX_CHUNKS);
-        for chunk in 0..full {
-            self.chunks
-                .update_chunk(simd, self.window, self.first, chunk, CHUNK + 2 * R);
-        }
-        if full < MAX_CHUNKS
-            && !self.width.is_multiple_of(CHUNK)
-            && self.width % CHUNK + 2 * R >= LANES
-        {
-            self.chunks.update_chunk(
-                simd,
-                self.window,
-                self.first,
-                full,
-                self.width % CHUNK + 2 * R,
-            );
-        }
-    }
-}
-
-/// Returns whether `window` holds a single constant sample across columns
-/// `start..start + width` of rows `known..`.
 #[expect(
     clippy::inline_always,
     reason = "a constant width unrolls the row check"
@@ -285,9 +229,8 @@ fn flat_value_lanes<S: Simd, T: LumaSimdSource>(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        WIENER_NS_LUMA_COEFFS, WienerNsLumaPaddedSource, WienerNsLumaScratch,
-        wiener_ns_filter_luma_block, wiener_ns_filter_luma_block_padded_cells_into,
-        wiener_ns_filter_luma_block_padded_u8_into,
+        WIENER_NS_LUMA_COEFFS, WienerNsLumaScratch, wiener_ns_filter_luma_block,
+        wiener_ns_filter_luma_block_padded_cells_into, wiener_ns_filter_luma_block_padded_u8_into,
     };
     use super::*;
     use crate::BitDepth;
@@ -338,8 +281,7 @@ mod tests {
                     padded[(y + R as isize) as usize * stride + (x + R as isize) as usize]
                 };
                 let source_lines: Vec<_> = padded.chunks(stride).collect();
-                let source =
-                    WienerNsLumaPaddedSource::from_rows(&source_lines, 0, width, height).unwrap();
+                let source = (source_lines.as_slice(), 0);
                 let params = WienerNsLumaFilter {
                     width,
                     height,
@@ -358,7 +300,7 @@ mod tests {
                 wiener_ns_filter_luma_block_padded_cells_into(
                     &mut actual,
                     &params,
-                    &source,
+                    source,
                     &cells,
                     &mut scratch,
                 )
@@ -374,7 +316,7 @@ mod tests {
                     wiener_ns_filter_luma_block_padded_u8_into(
                         &mut narrow,
                         &params,
-                        &source,
+                        source,
                         &mut scratch,
                     )
                     .unwrap();

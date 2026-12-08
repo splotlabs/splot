@@ -75,7 +75,7 @@ fn compound_blocks() {
 
 fn compound<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
     let pixels = samples::<T>(depth);
-    let view = ReferencePlaneView::new(&pixels, 64, 64).unwrap();
+    let view = PlaneSlice::from_contiguous(&pixels, 64, 64).unwrap();
     for (size, case, left, right, phase, weight) in [
         (16, "compound-fullpel-average", 12, 15, 0, 8),
         (16, "compound-fullpel-weighted", 12, 15, 0, 6),
@@ -105,7 +105,7 @@ fn compound<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
         let label = format!("subpel/{}/{size}x{size}/{case}", depth.bits());
         let mut run = || {
             assert!(
-                subpel_predict_block_compound_average_unscaled_strided_into_with(
+                subpel_predict_block_compound_average_fast_validated_strided_into_with(
                     backend,
                     black_box(&view),
                     black_box(&first),
@@ -137,7 +137,7 @@ fn frame_blocks<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
     let pixels = samples::<T>(depth);
     let planes = pixels.as_chunks::<{ SIDE * SIDE }>().0;
     let views: [[_; 2]; 3] = std::array::from_fn(|p| {
-        [0, 1].map(|r| ReferencePlaneView::new(&planes[2 * p + r], SIDE, SIDE).unwrap())
+        [0, 1].map(|r| PlaneSlice::from_contiguous(&planes[2 * p + r], SIDE, SIDE).unwrap())
     });
     let [luma, chroma_u, chroma_v] = views.each_ref().map(<[_; 2]>::each_ref);
     let info = DecodedFrameInfo::new(

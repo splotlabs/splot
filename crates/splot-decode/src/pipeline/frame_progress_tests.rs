@@ -63,13 +63,18 @@ fn direct_stripes_write_the_canonical_allocation_and_publish_out_of_order() {
     let plane = published
         .plane(splot_recon::PlaneId::Y)
         .expect("published luma");
-    let (samples, half) = (plane.samples, 4 * plane.stride);
-    assert!(samples[..half].iter().all(|&sample| sample == 11));
-    assert!(samples[half..].iter().all(|&sample| sample == 22));
+    let stride = plane.stride;
+    for (row, slice) in plane.samples.chunks(stride).enumerate() {
+        let expected = if row < 4 { 11 } else { 22 };
+        assert!(slice[..8].iter().all(|&sample| sample == expected));
+    }
+    assert_eq!(plane.border as usize, splot_recon::PLANE_BORDER);
     progress.freeze_workspace(writer).expect("frozen frame");
     let frame = slot.try_frozen().expect("settled slot");
-    assert_eq!(&frame.y().samples()[..half], vec![11; half]);
-    assert_eq!(&frame.y().samples()[half..], vec![22; half]);
+    for (row, slice) in frame.y().samples().chunks(stride).enumerate() {
+        let expected = if row < 4 { 11 } else { 22 };
+        assert!(slice[..8].iter().all(|&sample| sample == expected));
+    }
 }
 
 #[test]
@@ -332,6 +337,14 @@ fn reads_are_refused_before_the_first_stripe_and_after_the_freeze() {
         PublishedFrame::of_slot(&slot).is_none(),
         "an unpublished frame exposes no rows"
     );
+    progress
+        .with_unpublished_workspace(|ws| {
+            ws.fill_rect(PlaneId::Y, PlaneRect::new(0, 0, 64, 64).unwrap(), 41)
+                .unwrap();
+            ws.fill_rect(PlaneId::Y, PlaneRect::new(0, 64, 64, 64).unwrap(), 82)
+                .unwrap();
+        })
+        .expect("unpublished fill");
     progress.publish(0);
     let published = PublishedFrame::of_slot(&slot).expect("a published prefix");
     assert_eq!(published.luma_rows(), 64);
@@ -347,6 +360,16 @@ fn reads_are_refused_before_the_first_stripe_and_after_the_freeze() {
         "a read taken before the freeze keeps reading the frozen frame's own rows"
     );
     assert_eq!(rows, &frame.y().samples()[..rows.len()]);
+    assert_eq!(frame.y().samples()[0], 41);
+    assert_eq!(frame.y().samples()[64 * frame.y().stride_samples()], 82);
+    assert_eq!(
+        frame.y().as_plane_ref().borders(),
+        (
+            splot_recon::PLANE_BORDER as u16,
+            splot_recon::PLANE_BORDER as u16,
+            splot_recon::PLANE_BORDER as u16
+        )
+    );
     assert!(matches!(
         slot.hold_samples(),
         Some(HeldFrameSamples::Settled(_))
@@ -547,10 +570,11 @@ fn resetting_progress_retains_stripes_and_clears_terminal_publication() {
         progress.publish_terminal(cycle % 2 == 0);
         progress
             .reset(
-                splot_recon::CurrentFrameWorkspace::new_recycled_from(
+                splot_recon::CurrentFrameWorkspace::new_recycled_for_frame(
                     geometry,
                     splot_recon::KernelSelection::default(),
                     &mut planes,
+                    false,
                 )
                 .expect("reset workspace"),
             )

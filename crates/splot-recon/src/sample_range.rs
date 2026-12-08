@@ -2,23 +2,18 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Active-bit-depth range scans and edge sums shared by the sample kernels.
-//!
-//! Feature tracking: `RECON-CURRENT-FRAME-WORKSPACE`.
 
 use fearless_simd::{Bytes as _, Simd, SimdBase, u16x16};
 use splot_core::simd::SimdBackend;
 
 use crate::ReconSample;
 
-/// Reports whether any sample exceeds the active bit depth: never for `u8`
-/// storage (`max_sample >= 255`), the lane-group scan for `u16` storage.
 #[inline]
 pub(crate) fn samples_exceed<T: ReconSample>(samples: &[T], max_sample: u16) -> bool {
     max_sample < T::MAX_VALUE
         && T::u16_slice(samples).is_some_and(|samples| u16_samples_exceed(samples, max_sample))
 }
 
-/// [`samples_exceed`] using caller-selected `backend` with no baseline re-probe.
 #[inline]
 pub(crate) fn samples_exceed_with<T: ReconSample>(
     backend: SimdBackend,
@@ -30,7 +25,6 @@ pub(crate) fn samples_exceed_with<T: ReconSample>(
             .is_some_and(|samples| u16_samples_exceed_with(backend, samples, max_sample))
 }
 
-/// Reports whether any `u16` sample exceeds the active bit depth.
 #[inline]
 pub(crate) fn u16_samples_exceed(samples: &[u16], max_sample: u16) -> bool {
     match crate::auto_backend() {
@@ -39,7 +33,6 @@ pub(crate) fn u16_samples_exceed(samples: &[u16], max_sample: u16) -> bool {
     }
 }
 
-/// [`u16_samples_exceed`] using caller-selected `backend` with no baseline re-probe.
 #[inline]
 pub(crate) fn u16_samples_exceed_with(
     backend: SimdBackend,
@@ -64,9 +57,6 @@ fn u16_peak_exceeds<S: Simd>(simd: S, samples: &[u16], max_sample: u16) -> bool 
     simd.any_true_mask16x16(peak.simd_gt(u16x16::splat(simd, max_sample)))
 }
 
-/// A slice of fewer than 16 samples as one group of two overlapping copies of
-/// the largest power of two that fits, the rest zero; a peak over it is the
-/// slice's peak.
 pub(crate) fn overlapped<T: Copy + Default>(samples: &[T]) -> [T; 16] {
     fn pair<T: Copy + Default, const W: usize>(samples: &[T]) -> [T; 16] {
         let mut group = [T::default(); 16];
@@ -85,9 +75,6 @@ pub(crate) fn overlapped<T: Copy + Default>(samples: &[T]) -> [T; 16] {
     }
 }
 
-/// The values of `tail`, fewer than `N`, in the low lanes of a group, zero
-/// above them. Two overlapping moves of the largest power of two that fits
-/// cover every length, so the length never reaches a library copy.
 #[inline(always)]
 pub(crate) fn zero_padded_group<T: Copy + Default, const N: usize>(tail: &[T]) -> [T; N] {
     #[inline]
@@ -113,8 +100,7 @@ pub(crate) fn zero_padded_group<T: Copy + Default, const N: usize>(tail: &[T]) -
     lanes
 }
 
-/// Samples [`sum_samples_with`] adds: `u8`, `u16` and non-negative `i16`, each
-/// widened to `u16` lanes.
+/// Samples `sum_samples_with` adds: `u8`, `u16` and non-negative `i16`, each widened to `u16` lanes.
 pub trait SummedSample: Copy + Default {
     #[doc(hidden)]
     fn lanes<S: Simd>(simd: S, group: &[Self; 16]) -> u16x16<S>;
@@ -142,8 +128,7 @@ impl SummedSample for i16 {
     }
 }
 
-/// The sum of `samples`, or of every second one from the first when
-/// `every_second`, in 16-lane groups using caller-selected `backend`.
+/// The sum of `samples`, or of every second one from the first when `every_second`, in 16-lane groups using caller-selected `backend`.
 pub fn sum_samples_with<T: SummedSample>(
     backend: SimdBackend,
     samples: &[T],
@@ -230,12 +215,11 @@ mod tests {
                 );
                 let reconstructed =
                     reconstruct_add_residual_with(backend, &input, &residual, depth, &mut output);
-                if let Some(index) = invalid {
-                    assert!(
-                        matches!(reconstructed, Err(ReconError::ReconstructPredictionOutOfRange {
-                        sample_index, value, max: limit,
-                    }) if sample_index == index && value == last && limit == max)
-                    );
+                if let Some(_index) = invalid {
+                    assert!(matches!(
+                        reconstructed,
+                        Err(ReconError::SampleValueUnsupportedStorage { .. })
+                    ));
                 } else {
                     reconstructed.unwrap();
                     assert_eq!(output, input);

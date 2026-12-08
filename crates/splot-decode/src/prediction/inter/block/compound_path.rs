@@ -23,45 +23,26 @@ const MV_PROJECTION_DIV_MULT: [i32; 32] = [
     0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170, 1092,
     1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528,
 ];
-/// Logical references `0..=TIP_REF_FRAME`, the indices a block can name.
 const FACT_REFS: usize = 8;
 
-/// A failed logical-reference lookup, kept `Copy` so the per-frame table can
-/// sit in the tile walk parameters.
 #[derive(Clone, Copy, Debug)]
 enum RefFactError {
-    /// The index is outside `ref_frame_idx`.
     List,
-    Slot {
-        slot: usize,
-        slot_count: usize,
-    },
+    Slot { slot: usize, slot_count: usize },
 }
 
-/// One logical reference's lookups, each with the error its per-block
-/// derivation reported first.
 #[derive(Clone, Copy, Debug)]
 struct RefFact {
     hint: core::result::Result<CompoundOrderHint, RefFactError>,
-    /// Width and height.
     dims: core::result::Result<(u32, u32), RefFactError>,
-    /// The raw order hint the temporal-first distance reads.
     temporal_hint: Option<i32>,
-    /// The raw order hint `ref_dist_gt4` reads, slot 0 for an absent index.
     bawp_hint: i32,
-    /// The § 8.3.2 `comp_group_idx` absolute distance to the current frame.
     abs_dist: i32,
-    /// Whether the reference is scaled, `None` without frame or reference size.
     scaled: Option<bool>,
-    /// The luma and chroma § 7.13.3.18 scalings of the reference frame,
-    /// `None` without frame size or reference frame.
     scalings: Option<[PlaneScaling; 2]>,
 }
 
-/// The frame-constant reference facts every block derived per block before:
-/// order hints, distances and sizes of the logical references, looked up
-/// once per frame. A block that names a reference whose lookup failed gets
-/// the error the per-block derivation returned.
+/// The frame-constant reference facts every block derived per block before: order hints, distances and sizes of the logical references, looked up once per frame.
 #[derive(Clone, Copy, Debug)]
 pub struct FrameRefFacts {
     current_order_hint: u32,
@@ -71,13 +52,9 @@ pub struct FrameRefFacts {
     list_len: usize,
     raw_order_hints: [Option<u32>; FACT_REFS],
     refs: [RefFact; FACT_REFS],
-    /// The facts of an index past the table.
     absent: RefFact,
-    /// § 7.12 comp-mode context: the reference lies after the current frame.
     backward: [bool; FACT_REFS],
     distance_signs: core::result::Result<[bool; 7], RefFactError>,
-    /// The § 8.3.2 furthest future reference, or the index whose order hint
-    /// is missing.
     furthest_future: core::result::Result<Option<i8>, i8>,
 }
 
@@ -242,7 +219,6 @@ impl FrameRefFacts {
             .map_err(|error| self.error(index, error))
     }
 
-    /// Whether `ref_frame` is scaled against the current frame.
     pub(super) fn scaled(&self, ref_frame: i8) -> Result<bool> {
         let fact = self.fact(ref_frame);
         match (fact.scaled, fact.dims) {
@@ -257,8 +233,7 @@ impl FrameRefFacts {
         Ok(self.hint(ref_frame)?.is_restricted() || self.scaled(ref_frame)?)
     }
 
-    /// The per-frame § 7.13.3.18 scalings of `ref_frame`, `None` when the
-    /// frame has no size or the reference no frame.
+    /// The per-frame § 7.13.3.18 scalings of `ref_frame`, `None` when the frame has no size or the reference no frame.
     pub fn scalings(&self, ref_frame: i8) -> Option<&[PlaneScaling; 2]> {
         self.fact(ref_frame).scalings.as_ref()
     }
@@ -286,7 +261,6 @@ impl FrameRefFacts {
         }
     }
 
-    /// The order hint, width and height of `index`.
     fn size(&self, index: i8) -> Result<(CompoundOrderHint, u32, u32)> {
         let fact = self.fact(index);
         let sized = fact.hint.and_then(|hint| Ok((hint, fact.dims?)));
@@ -294,8 +268,6 @@ impl FrameRefFacts {
         Ok((hint, width, height))
     }
 
-    /// The order hints of a compound pair whose references are unrestricted
-    /// and unscaled, `None` otherwise or on a switch frame.
     fn sized_pair(
         &self,
         ref_frame0: i8,
@@ -643,9 +615,7 @@ fn resolve_compound_interp_filter(
     )
 }
 
-/// The signed order-hint distances of an optical-flow compound block
-/// `motion` over `ref_frame0` to its two references; `None` without optical
-/// flow.
+/// The signed order-hint distances of an optical-flow compound block `motion` over `ref_frame0` to its two references; `None` without optical flow.
 pub fn compound_optflow_distances(
     facts: &FrameRefFacts,
     ref_frame0: i8,
@@ -693,11 +663,6 @@ pub fn compound_local_warp_signal_allowed(
         && warp_sample_found() == [true; 2]
 }
 
-/// AV2 § 7.13.3.23: § 7.12.3 warp-sample search plus least-squares estimation
-/// once per reference list. A signalled list can gather no samples because the
-/// § 5.20.7.14 `WarpSampleFound` scan is wider than the § 7.12.3.1 gathering.
-/// AVM marks that list's warp model invalid, which selects the translational
-/// prediction equivalent to the spec's det==0 identity model.
 pub(super) fn compound_local_warp_models(
     mv_grid: &NeighbourMvGrid,
     block_ctx: &MvBlockContext,
@@ -732,10 +697,7 @@ fn compound_ref_warp_model(
     )?))
 }
 
-/// AV2 § 7.13.3.14: compound LOCALWARP (`compoundWarp = 1`) and
-/// `GLOBAL_GLOBALMV` disable the implicit-mask average branch, so
-/// COMPOUND_AVERAGE collapses to the plain weighted average; wedge and
-/// diff-weighted blends are unaffected.
+/// AV2 § 7.13.3.14: compound LOCALWARP (`compoundWarp = 1`) and `GLOBAL_GLOBALMV` disable the implicit-mask average branch, so COMPOUND_AVERAGE collapses to the plain weighted average; wedge and diff-weighted blends are unaffected.
 pub fn compound_warp_blend(
     blend: mc::CompoundBlend,
     local_warp: bool,
@@ -752,8 +714,6 @@ pub fn compound_warp_blend(
     }
 }
 
-/// AV2 § 5.20.7.14 `read_motion_mode`: reads `use_local_warp` when LOCALWARP is
-/// allowed and returns whether the block uses compound LOCALWARP (AVM WARP_CAUSAL).
 fn read_compound_motion_mode_syntax(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
@@ -764,7 +724,6 @@ fn read_compound_motion_mode_syntax(
     signal_local_warp && read_row(symbols, row_at(rows, neighbour_ctx.use_local_warp_ctx())) != 0
 }
 
-/// Input to the § 5.20.7.7 compound motion-vector difference reads.
 #[derive(Clone, Copy)]
 struct CompoundMvdInput {
     y_mode: CompoundMode,
@@ -775,8 +734,6 @@ struct CompoundMvdInput {
     motion_mode: MotionMode,
 }
 
-/// AV2 § 5.20.7.7 compound motion-vector differences: one per NEWMV list, with
-/// JOINT_NEWMV reading a single difference the § 7.12.2.4 projection reuses.
 fn read_compound_mvd_syntax(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
@@ -966,10 +923,6 @@ fn wedge_temporal_allowed_lists(
     wedge_dominant_lists(backend, luma_width, luma_height, (index, sign), x, y)
 }
 
-/// The lists that keep a temporal record of the 8x8 unit at `(x, y)` of a
-/// wedge block: one list where the mask of 60 or more samples favours it.
-/// Lane counts of `mask > 60` and `mask < 4` stay at most 4, their sums at
-/// most 64.
 #[cold]
 #[inline(never)]
 fn wedge_dominant_lists(
@@ -1085,12 +1038,8 @@ pub(super) fn decode_skip_mode_inter_block(
     )
 }
 
-/// The § 5.20.7.10 `skip_mode_frames` reference pair of a skip-mode block
-/// whose neighbours give `neighbour_ctx`; the encoder facade calls it too.
-#[expect(
-    clippy::inline_always,
-    reason = "keeps the parse path of the parent with the facade as second caller"
-)]
+/// The § 5.20.7.10 `skip_mode_frames` reference pair of a skip-mode block whose neighbours give `neighbour_ctx`; the encoder facade calls it too.
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub fn skip_mode_reference_pair(
     facts: &FrameRefFacts,
@@ -1112,7 +1061,6 @@ pub fn skip_mode_reference_pair(
     )
 }
 
-/// AV2 § 5.9.22 `skip_mode_params` fallback reference pair.
 fn skip_mode_default_pair(
     current: CompoundOrderHint,
     order_hints: Option<(CompoundOrderHint, CompoundOrderHint)>,
@@ -1176,9 +1124,7 @@ fn read_compound_use_optflow_syntax(
     read_row(symbols, row_at(rows, use_optflow_ctx(y_mode))) != 0
 }
 
-/// The § 8.3.2 `use_refinemv` context `1 + (YMode - NEAR_NEARMV) + 6 *
-/// use_optflow`, reduced by one for optical-flow modes past
-/// `GLOBAL_GLOBALMV`.
+/// The § 8.3.2 `use_refinemv` context `1 + (YMode - NEAR_NEARMV) + 6 * use_optflow`, reduced by one for optical-flow modes past `GLOBAL_GLOBALMV`.
 pub const fn use_refinemv_ctx(y_mode: CompoundMode, use_optflow: bool) -> usize {
     let mode_delta = match y_mode {
         CompoundMode::NearNear => 0usize,
@@ -1201,8 +1147,6 @@ pub fn use_optflow_ctx(y_mode: CompoundMode) -> usize {
     usize::from(y_mode != CompoundMode::NearNear)
 }
 
-/// AV2 § 5.20.7.17 switchable `use_refinemv` read over
-/// `TileUseRefinemvCdf[ctx]` with the [`use_refinemv_ctx`] context.
 fn read_compound_use_refinemv_syntax(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
@@ -1455,8 +1399,7 @@ fn read_compound_use_amvd_syntax(
     Ok(use_amvd != 0)
 }
 
-/// The `use_amvd` selector of a compound block coding `y_mode` (§ 5.20.7.6);
-/// `None` where the decoder reads no `use_amvd`.
+/// The `use_amvd` selector of a compound block coding `y_mode` (§ 5.20.7.6); `None` where the decoder reads no `use_amvd`.
 pub fn compound_use_amvd_selector(
     enable_adaptive_mvd: bool,
     y_mode: CompoundMode,

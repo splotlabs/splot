@@ -1,17 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The two passes of an unscaled § 7.13.3.20 extended-warp 4x4 unit as
-//! `i16` multiply-adds.
-//!
-//! A horizontal output column is the dot product of its six samples with the
-//! phase's taps; the window at the unit's first (second) column fills both
-//! halves of a 16-lane vector, and the taps at lane 0 and shifted by two lanes
-//! give its first and third (second and fourth) columns. An 8- or 10-bit
-//! horizontal value stays below `155 * 1023 / 8`, so the intermediate fits
-//! `i16`, and the vertical pass pairs consecutive intermediate rows as in
-//! `subpel_mc::pairs`. Integer sums are exact, so the regrouping leaves the
-//! per-tap result unchanged.
+//! The two passes of an unscaled § 7.13.3.20 extended-warp 4x4 unit as `i16` multiply-adds.
 
 use super::{EXT_WARP_TAPS, hadd_blocks};
 use fearless_simd::{Simd, i16x8, i16x16, i32x4, i32x8, prelude::*};
@@ -19,8 +9,6 @@ use splot_core::tables::warp_filter::EXT_WARPED_FILTERS;
 
 const PHASES: usize = EXT_WARPED_FILTERS.len();
 
-/// Each phase's taps at lanes `0..6`, then shifted to lanes `10..16`. Loading
-/// them keeps the weights opaque, which keeps the multiply-add one `pmaddwd`.
 const HORIZONTAL: [[i16; 16]; PHASES] = {
     let mut taps = [[0; 16]; PHASES];
     let mut phase = 0;
@@ -37,7 +25,6 @@ const HORIZONTAL: [[i16; 16]; PHASES] = {
     taps
 };
 
-/// Each phase's tap pairs `2j, 2j + 1` repeated across 16 lanes.
 const VERTICAL: [[[i16; 16]; EXT_WARP_TAPS / 2]; PHASES] = {
     let mut pairs = [[[0; 16]; EXT_WARP_TAPS / 2]; PHASES];
     let mut phase = 0;
@@ -53,9 +40,7 @@ const VERTICAL: [[[i16; 16]; EXT_WARP_TAPS / 2]; PHASES] = {
     pairs
 };
 
-/// The four horizontal sums of a row from its samples at the unit's first
-/// column (`first`) and the next (`second`).
-#[expect(clippy::inline_always, reason = "measured warp hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn horizontal<S: Simd>(
     simd: S,
@@ -69,9 +54,7 @@ pub(super) fn horizontal<S: Simd>(
     low.unzip_low(high) + low.unzip_high(high)
 }
 
-/// `Round2` of the vertical sums of the unit's nine intermediate rows of four
-/// lanes, in row-major order.
-#[expect(clippy::inline_always, reason = "measured warp hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn vertical<S: Simd>(
     simd: S,

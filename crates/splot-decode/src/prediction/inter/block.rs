@@ -176,30 +176,20 @@ pub struct InterBlockDecodeOutput<T: ReconSample> {
 }
 
 impl InterFilterInputs {
-    /// Takes the walk-derived temporal motion field, leaving an empty one.
     pub(crate) fn take_motion_field(&mut self) -> TemporalMotionField {
         core::mem::replace(&mut self.motion_field, TemporalMotionField::empty())
     }
 }
 
-/// Record sets kept for frames in flight; a set beyond this many is freed.
 const MAX_SPARE_FILTER_RECORDS: usize = 16;
 
 #[derive(Default)]
 pub struct InterDecodeScratch<T: ReconSample> {
-    /// Held in an `Option` so taking it for a frame leaves nothing behind:
-    /// `TileDecodeScratch`'s `Default` reserves a whole reconstruction scratch,
-    /// which a placeholder would build and discard on every frame.
     tile: Option<tile::TileDecodeScratch<T>>,
-    /// One record set per frame in flight, so none is dropped and rebuilt.
     frame_filter_records: Vec<crate::filters::wienerns_lr::FrameFilterRecords>,
-    /// The payload plan's framing, work units and tile CDFs, kept across frames.
     pub(crate) payload: crate::bitstream::tile_payload::TilePayloadScratch,
-    /// The fused walk's initial CDF cell, reset in place for each frame.
     pub(in crate::prediction::inter) initial_cdfs: Option<Arc<FrameCdfSubset>>,
-    /// The TIP output walk's scratch, kept across frames.
     tip_output: tip::TipOutputScratch,
-    /// The reusable storage this decode's retired work leaves behind.
     buffers: Option<Arc<crate::support::decode_buffers::DecodeBuffers>>,
 }
 
@@ -213,7 +203,6 @@ impl<T: ReconSample> InterDecodeScratch<T> {
         self
     }
 
-    /// Lends the recycled filter-record buffers to one frame's walk.
     pub(crate) fn take_frame_filter_records(
         &mut self,
     ) -> crate::filters::wienerns_lr::FrameFilterRecords {
@@ -231,12 +220,10 @@ impl<T: ReconSample> InterDecodeScratch<T> {
             .with_pool(self.buffers.as_ref().map(|buffers| buffers.planes()))
     }
 
-    /// The kernels this decode selected, for the workspaces it opens.
     pub(crate) fn kernels(&self) -> splot_recon::KernelSelection {
         crate::support::decode_buffers::DecodeBuffers::kernels_of(self.buffers.as_ref())
     }
 
-    /// Names the pool this decode's workspaces retire into.
     pub(crate) fn set_decode_buffers(
         &mut self,
         buffers: &Arc<crate::support::decode_buffers::DecodeBuffers>,
@@ -254,14 +241,12 @@ impl<T: ReconSample> InterDecodeScratch<T> {
     }
 }
 
-/// A reconstruction command a row entry holds inline or in its row's slot list.
 enum ReconCommandRef<'a> {
     GeneralIntra,
     Intrabc,
     Inter(&'a deferred_recon::InterReconCommand),
 }
 
-/// [`ReconCommandRef`] for a pass that consumes the command in place.
 enum ReconCommandMut<'a> {
     GeneralIntra(&'a mut crate::pipeline::general_intra::GeneralIntraReconCommand),
     Intrabc(&'a mut intrabc::IntrabcReconCommand),
@@ -269,15 +254,12 @@ enum ReconCommandMut<'a> {
 }
 
 impl InterBlockSetup {
-    /// The § 7.9 motion metadata the pre-parse derivation already settles.
     pub(crate) fn motion_field_metadata(
         &self,
     ) -> super::find_mv_stack::TemporalMotionFieldMetadata {
         self.motion_field.metadata()
     }
 
-    /// Splits the derivation into the half the entropy pass consumes and the
-    /// half the scheduled reconstruction needs, which it can use straight away.
     pub(crate) fn split(
         self,
     ) -> (
@@ -299,18 +281,12 @@ impl InterBlockSetup {
     }
 }
 
-/// The half of the pre-parse derivation the § 8.2 pass consumes.
 pub(crate) struct InterParseSetup {
     pub(crate) params: TileWalkParams,
     pub(crate) filter_states: Option<(CdefState, GdfState, CcsoState)>,
     pub(crate) initial_frame_cdfs: Arc<FrameCdfSubset>,
 }
 
-/// The frame-level facts one inter walk derives from its header and tile plan
-/// before any tile syntax is read.
-///
-/// Both the fused walk and the split parse pass derive exactly this, so the two
-/// enter their tile phases from the same frame state.
 pub(crate) struct InterBlockSetup {
     params: tile::TileWalkParams,
     prelude: TemporalPrelude,
@@ -321,8 +297,7 @@ pub(crate) struct InterBlockSetup {
     initial_frame_cdfs: Arc<FrameCdfSubset>,
 }
 
-/// The per-frame inputs of the entropy pass that neither the header nor the
-/// sequence carries directly.
+/// The per-frame inputs of the entropy pass that neither the header nor the sequence carries directly.
 #[derive(Clone, Copy)]
 pub struct InterBlockFacts {
     pub(crate) geometry: super::FrameDecodeGeometry,
@@ -517,8 +492,6 @@ pub(crate) fn derive_inter_block_setup(
     })
 }
 
-/// Folds every completed tile's saved CDFs into the frame's end-of-walk
-/// subset, which the entropy pass alone settles.
 fn finish_frame_cdfs(
     initial: &Arc<FrameCdfSubset>,
     work_units: &mut [DecodeTileWorkUnit],
@@ -765,8 +738,7 @@ pub fn temporal_projection_config(
     }
 }
 
-/// The frame-level inputs of the AV2 § 7.9 temporal prelude, captured so the
-/// prelude can run after the entropy pass instead of before it.
+/// The frame-level inputs of the AV2 § 7.9 temporal prelude, captured so the prelude can run after the entropy pass instead of before it.
 #[derive(Clone, Copy)]
 pub struct TemporalPrelude {
     pub geometry: super::FrameDecodeGeometry,
@@ -876,11 +848,6 @@ fn scheduled_motion_field_inputs(
         .ok_or(DecodeReferenceStateError::MissingMotionFieldPublication.into())
 }
 
-/// Runs the AV2 § 7.9 temporal prelude: reference motion-field projection and
-/// the § 7.11.3 TIP motion field.
-///
-/// The driver derives the TIP reference pair once and passes that exact pair to
-/// both the entropy pass and this prelude.
 #[expect(clippy::too_many_arguments)]
 fn frame_temporal_context<'a>(
     backend: splot_core::simd::SimdBackend,
@@ -908,11 +875,6 @@ fn frame_temporal_context<'a>(
     Ok(temporal_context)
 }
 /// AV2 § 7.12.2 TIP reference pair as the entropy pass sees it.
-///
-/// `tip::prepare_motion_field` leaves the projected field's pair set exactly
-/// when the frame enables TIP and the reference order hints admit a pair, and
-/// that derivation reads no motion field, so the driver can settle it before
-/// the temporal prelude runs.
 pub fn derived_tip_reference_pair(
     core: &FrameHeaderCore,
     ref_order_hints: &[Option<u32>],
@@ -985,12 +947,7 @@ fn read_segment_id(
     validate_segment_id(segment_id, seg.last_active_seg_id, tile_offset)
 }
 
-/// [`read_enabled_segment_id`], zero without a call when segmentation is off.
-#[expect(
-    clippy::too_many_arguments,
-    clippy::inline_always,
-    reason = "measured: per block"
-)]
+#[expect(clippy::too_many_arguments, clippy::inline_always)]
 #[inline(always)]
 fn read_inter_segment_id(
     work_unit: &mut DecodeTileWorkUnit,
@@ -1111,7 +1068,6 @@ fn read_enabled_segment_id(
     Ok(segment_id)
 }
 
-/// Bit `s` set: segment feature `feature` is enabled for segment `s`.
 fn segment_feature_mask(core: &FrameHeaderCore, feature: usize) -> u16 {
     let Some(seg) = core.segmentation_params.as_ref() else {
         return 0;
@@ -1186,8 +1142,7 @@ struct SegmentIdOutOfRange {
     last_active: u8,
 }
 
-/// § 5.11.4 `AvailU` / `AvailL`: `is_inside` bounds the up and left neighbour
-/// to the current tile, and the block's own position keeps the far edges slack.
+/// § 5.11.4 `AvailU` / `AvailL`: `is_inside` bounds the up and left neighbour to the current tile, and the block's own position keeps the far edges slack.
 pub const fn tile_neighbour_availability(
     r: usize,
     c: usize,
@@ -1232,8 +1187,7 @@ pub fn frame_uses_temporal_mvs(core: &FrameHeaderCore) -> bool {
         == Some(true)
 }
 
-/// Whether the frame orders temporal candidates first: DRL reordering is not
-/// `Always`, temporal MVs are on and every reference lies on one side.
+/// Whether the frame orders temporal candidates first: DRL reordering is not `Always`, temporal MVs are on and every reference lies on one side.
 pub fn frame_temporal_first(
     sequence: &SequenceHeader,
     core: &FrameHeaderCore,
@@ -1253,8 +1207,6 @@ pub fn frame_temporal_first(
         && references_on_one_side(hints, current_order_hint)
 }
 
-/// Whether `NumPastRefs` or `NumFutureRefs` (§ 7) is zero: no two of the
-/// unrestricted references lie on opposite sides of the current frame.
 fn references_on_one_side(hints: impl Iterator<Item = u32>, current_order_hint: u32) -> bool {
     let mut has_past = false;
     let mut has_future = false;
@@ -1269,9 +1221,6 @@ fn references_on_one_side(hints: impl Iterator<Item = u32>, current_order_hint: 
     !has_past || !has_future
 }
 
-/// The tile parse state and frame facts every [`decode_block`] call of a
-/// superblock row reads or updates, borrowed once for the row so a leaf call
-/// passes one pointer instead of each piece.
 pub(super) struct BlockDecodeContext<'a> {
     pub(super) sink: InterLeafSink<'a>,
     pub(super) previous_segment_ids: Option<&'a FrameSegmentIdMap>,
@@ -1287,8 +1236,6 @@ pub(super) struct BlockDecodeContext<'a> {
     pub(super) arena: &'a mut crate::residual::pipeline::ResidualPlaneArena,
 }
 
-/// The part of a [`BlockDecodeContext`] that [`finish_inter_leaf`] and the
-/// compound paths read or update, lent down by one pointer.
 pub(super) struct InterLeafSink<'a> {
     pub(super) sequence: &'a SequenceHeader,
     pub(super) core: &'a FrameHeaderCore,
@@ -1305,7 +1252,6 @@ pub(super) struct InterLeafSink<'a> {
     pub(super) sb_has_intrabc: bool,
 }
 
-/// Decodes one leaf and stores its record as the row's next entry.
 fn decode_block(
     work_unit: &mut DecodeTileWorkUnit,
     symbols: &mut SymbolDecoder<'_>,
@@ -2082,9 +2028,6 @@ pub const fn parsed_inter_block(
     }
 }
 
-/// The part every inter leaf shares once its mode info is read: the residual,
-/// the filter, IntraBC and neighbour-flag records, then the leaf's command,
-/// written once into its row slot.
 #[expect(clippy::too_many_arguments)]
 fn finish_inter_leaf(
     work_unit: &mut DecodeTileWorkUnit,
@@ -2191,8 +2134,6 @@ fn finish_inter_leaf(
     Ok(index)
 }
 
-/// The neighbour flags of a non-inter leaf, or of an IntraBC leaf with its
-/// skip flag.
 pub(super) fn non_inter_flag_syntax(
     intrabc_skip: Option<bool>,
     frame_precision: u8,

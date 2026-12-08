@@ -22,9 +22,7 @@ use crate::prediction::inter::reference::HeldFrameSamples;
 use parking_lot::Mutex;
 
 enum SlotValue<T: ReconSample> {
-    /// The filter phase published the frame's samples.
     Ready(SharedFrame<T>),
-    /// The filter phase failed; its diagnostic travels on the ring entry.
     Failed,
 }
 
@@ -43,7 +41,6 @@ pub struct RefFrameSlot<T: ReconSample> {
     progress: Option<Arc<FrameProgress<T>>>,
     progressive: bool,
     info: DecodedFrameInfo,
-    /// The emptied handle of the frame this slot last retired, for the next.
     shell: Option<splot_recon::SharedFrameShell<T>>,
 }
 
@@ -137,16 +134,16 @@ impl<T: ReconSample> RefFrameSlot<T> {
     #[cfg(test)]
     pub(crate) fn pending(info: DecodedFrameInfo) -> Result<(Self, FrameSlotWriter<T>)> {
         Self::pending_recycled(
-            CurrentFrameWorkspace::new_recycled_from(
+            CurrentFrameWorkspace::new_recycled_for_frame(
                 info,
                 splot_recon::KernelSelection::default(),
                 &mut splot_recon::FramePlaneSamples::default(),
+                true,
             )?,
             None,
         )
     }
 
-    /// Takes the published frame when this is the last handle to both the slot and its samples, so its buffers can outlive it.
     fn retire_frame(&mut self) -> Option<DecodedFrame<T>> {
         let cell = Arc::get_mut(&mut self.cell)?;
         let value = core::mem::replace(cell.get_mut()?, SlotValue::Failed);
@@ -161,12 +158,10 @@ impl<T: ReconSample> RefFrameSlot<T> {
         Some(frame)
     }
 
-    /// Whether this is the only handle to the slot, so [`Self::retire_frame`] can take the published frame out of it.
     pub(crate) fn is_sole_handle(&self) -> bool {
         Arc::strong_count(&self.cell) == 1
     }
 
-    /// Returns a second handle to the same completion slot without copying pixels, and without requiring the slot to be settled.
     pub(crate) fn share(&self) -> Self {
         Self {
             cell: Arc::clone(&self.cell),
@@ -177,14 +172,12 @@ impl<T: ReconSample> RefFrameSlot<T> {
         }
     }
 
-    /// Borrows the row-granular publication state of a still-filtering frame.
     pub(crate) fn progress(&self) -> Option<&FrameProgress<T>> {
         self.progressive
             .then_some(self.progress.as_deref())
             .flatten()
     }
 
-    /// Borrows this slot's samples for one reader's block.
     pub(crate) fn hold_samples(&self) -> Option<HeldFrameSamples<'_, T>> {
         if let Some(frame) = self.try_frozen() {
             return Some(HeldFrameSamples::Settled(frame));
@@ -195,7 +188,6 @@ impl<T: ReconSample> RefFrameSlot<T> {
         self.try_frozen().map(HeldFrameSamples::Settled)
     }
 
-    /// Borrows the decoded frame when its samples have already been published.
     pub(crate) fn try_frozen(&self) -> Option<&DecodedFrame<T>> {
         self.cell
             .get()
@@ -203,17 +195,14 @@ impl<T: ReconSample> RefFrameSlot<T> {
             .map(SharedFrame::get)
     }
 
-    /// Whether the slot has settled, either with samples or with a failure.
     pub(crate) fn is_settled(&self) -> bool {
         self.cell.is_set()
     }
 
-    /// Returns the decoded frame geometry, which is known before the samples.
     pub(crate) const fn info(&self) -> DecodedFrameInfo {
         self.info
     }
 
-    /// Returns the number of live handles on the published frame storage, or one while no storage exists yet.
     pub(crate) fn handle_count(&self) -> usize {
         self.cell
             .get()
@@ -221,7 +210,6 @@ impl<T: ReconSample> RefFrameSlot<T> {
             .map_or(1, SharedFrame::handle_count)
     }
 
-    /// Shares the published frame storage, failing closed when the samples have not landed.
     pub(crate) fn ready(&self) -> Result<SharedFrame<T>> {
         match self.cell.get() {
             Some(SlotValue::Ready(frame)) => Ok(frame.share()),
@@ -230,7 +218,6 @@ impl<T: ReconSample> RefFrameSlot<T> {
         }
     }
 
-    /// Blocks the driver thread until the slot settles, then shares the published frame storage.
     pub(crate) fn wait_ready(&self) -> Result<SharedFrame<T>> {
         match self.cell.wait() {
             SlotValue::Ready(frame) => Ok(frame.share()),
@@ -238,7 +225,6 @@ impl<T: ReconSample> RefFrameSlot<T> {
         }
     }
 
-    /// Blocks the driver thread until the slot settles.
     pub(crate) fn wait_settled(&self) -> Result<()> {
         let result = match self.cell.wait() {
             SlotValue::Ready(_) => Ok(()),
@@ -260,12 +246,10 @@ pub struct FrameSlotWriter<T: ReconSample> {
 }
 
 impl<T: ReconSample> FrameSlotWriter<T> {
-    /// Shares the progress this writer's frame publishes its stripes through.
     pub(crate) fn progress_handle(&self) -> Arc<FrameProgress<T>> {
         Arc::clone(&self.progress)
     }
 
-    /// Publishes the filtered samples and wakes the driver.
     pub(crate) fn complete(mut self, frame: DecodedFrame<T>) {
         debug_assert_eq!(frame.info(), self.info);
         let frame = SharedFrame::new_in(self.shell.take(), frame);
@@ -284,11 +268,8 @@ impl<T: ReconSample> Drop for FrameSlotWriter<T> {
     }
 }
 
-/// A decoded-frame handle in the pipeline's active sample storage bit depth.
 pub(crate) enum PipelineFrameSlot {
-    /// Eight-bit sample storage.
     Eight(RefFrameSlot<u8>),
-    /// Ten-bit sample storage.
     Ten(RefFrameSlot<u16>),
 }
 
@@ -325,7 +306,6 @@ impl PipelineFrameSlot {
         })
     }
 
-    /// Returns the decoded frame geometry, which is known before the samples.
     pub(crate) fn info(&self) -> DecodedFrameInfo {
         match self {
             Self::Eight(slot) => slot.info(),
@@ -333,7 +313,6 @@ impl PipelineFrameSlot {
         }
     }
 
-    /// Shares the eight-bit storage, or `None` when the slot is ten-bit.
     pub(crate) fn eight(&self) -> Option<RefFrameSlot<u8>> {
         match self {
             Self::Eight(slot) => Some(slot.share()),
@@ -341,7 +320,6 @@ impl PipelineFrameSlot {
         }
     }
 
-    /// Shares the ten-bit storage, or `None` when the slot is eight-bit.
     pub(crate) fn ten(&self) -> Option<RefFrameSlot<u16>> {
         match self {
             Self::Ten(slot) => Some(slot.share()),
@@ -349,7 +327,6 @@ impl PipelineFrameSlot {
         }
     }
 
-    /// Whether the slot has settled, either with samples or with a failure.
     pub(crate) fn is_settled(&self) -> bool {
         match self {
             Self::Eight(slot) => slot.is_settled(),
@@ -357,7 +334,6 @@ impl PipelineFrameSlot {
         }
     }
 
-    /// Whether two settled slots hold the same sample allocation.
     pub(crate) fn shares_samples(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Eight(left), Self::Eight(right)) => left
@@ -372,7 +348,6 @@ impl PipelineFrameSlot {
         }
     }
 
-    /// Returns the number of live handles on the published frame storage.
     pub(crate) fn handle_count(&self) -> usize {
         match self {
             Self::Eight(slot) => slot.handle_count(),
@@ -380,7 +355,6 @@ impl PipelineFrameSlot {
         }
     }
 
-    /// Whether this is the only handle to the slot.
     pub(crate) fn is_sole_handle(&self) -> bool {
         match self {
             Self::Eight(slot) => slot.is_sole_handle(),
@@ -403,17 +377,14 @@ impl PipelineFrameSlot {
         })
     }
 
-    /// Shares the published frame storage, failing closed when the samples have not landed.
     pub(crate) fn ready(&self) -> Result<PipelineDecodedFrame> {
         self.finish(false)
     }
 
-    /// Blocks the driver thread until the slot settles, then shares the published frame storage.
     pub(crate) fn wait_ready(&self) -> Result<PipelineDecodedFrame> {
         self.finish(true)
     }
 
-    /// Blocks the driver thread until the slot settles.
     pub(crate) fn wait_settled(&self) -> Result<()> {
         match self {
             Self::Eight(slot) => slot.wait_settled(),
@@ -422,7 +393,6 @@ impl PipelineFrameSlot {
     }
 }
 
-/// What a deferred filter phase reports back to the driver.
 #[derive(Default)]
 struct FinishOutcome {
     error: Option<DecodeError>,
@@ -444,14 +414,12 @@ impl Drop for FinishReportWriter {
     }
 }
 
-/// One frame whose filter phase the driver has not collected yet.
 struct InflightEntry {
     frame_index: usize,
     slot: PipelineFrameSlot,
     report: FinishReport,
 }
 
-/// The bounded set of frames whose filter phase runs on the row scheduler.
 pub(crate) struct InflightRing {
     capacity: usize,
     entries: VecDeque<InflightEntry>,
@@ -460,7 +428,6 @@ pub(crate) struct InflightRing {
     buffers: Arc<crate::support::decode_buffers::DecodeBuffers>,
 }
 
-/// Routes a frame's slot to the ring state of its sample type.
 pub(crate) trait SpareFramePlanes: ReconSample {
     fn take_slot(slot: PipelineFrameSlot) -> Option<RefFrameSlot<Self>>;
 }
@@ -484,7 +451,6 @@ impl SpareFramePlanes for u16 {
 }
 
 impl InflightRing {
-    /// Builds the in-flight ring for a resolved frame-delay depth.
     pub(crate) fn new(
         depth: NonZeroUsize,
         buffers: Arc<crate::support::decode_buffers::DecodeBuffers>,
@@ -511,7 +477,6 @@ impl InflightRing {
             .ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
     }
 
-    /// Hands a retired frame's sample buffers to the decode's pool, which the next workspace is taken from.
     pub(crate) fn keep_frame_planes(&mut self, mut slot: PipelineFrameSlot) -> PipelineFrameSlot {
         let pool = Some(self.buffers.planes());
         match &mut slot {
@@ -534,24 +499,20 @@ impl InflightRing {
         self.buffers.kernels()
     }
 
-    /// The pool retired frame buffers return to.
     pub(crate) fn planes(&self) -> &Arc<splot_recon::PlanePool> {
         self.buffers.planes()
     }
 
-    /// Resolved frame-admission depth used to bound pending frame slots.
     pub(crate) const fn capacity(&self) -> usize {
         self.capacity
     }
 
-    /// Whether the ring still holds this frame's second slot handle, which keeps the frame's sample storage alive however few other owners remain.
     pub(crate) fn holds(&self, frame_index: usize) -> bool {
         self.entries
             .iter()
             .any(|entry| entry.frame_index == frame_index)
     }
 
-    /// Admits one more frame, harvesting the oldest entries until the frame about to be walked plus the uncollected filter phases fit the depth.
     pub(crate) fn reserve(&mut self, pools: &mut RowPools) -> bool {
         let mut harvested = false;
         while self.entries.len() >= self.capacity && self.harvest_oldest(pools) {
@@ -560,12 +521,10 @@ impl InflightRing {
         harvested
     }
 
-    /// Collects every outstanding filter phase.
     pub(crate) fn harvest_all(&mut self, pools: &mut RowPools) {
         while self.harvest_oldest(pools) {}
     }
 
-    /// Takes the lowest-indexed filter-phase failure the ring collected.
     pub(crate) fn take_failure(&mut self) -> Option<DecodeError> {
         self.failure.take().map(|(_, error)| error)
     }
@@ -602,11 +561,6 @@ impl InflightRing {
     }
 }
 
-/// Settles one frame's walk into a decoded-frame handle.
-///
-/// # Errors
-///
-/// A deferred phase hands its single-use writer to the freeze, so the slot settles before the frame's published row prefix closes; a freeze the phase never reaches drops the writer instead, settling the slot as failed.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn settle_walk_stage<T: super::frame_tasks::SplitSample>(
     backend: splot_core::simd::SimdBackend,
@@ -637,6 +591,7 @@ pub(super) fn settle_walk_stage<T: super::frame_tasks::SplitSample>(
         .ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
     let (slot, pending) = reserve_slot(
         walked.info(),
+        true,
         Some(workspace),
         erase,
         ring,
@@ -647,30 +602,25 @@ pub(super) fn settle_walk_stage<T: super::frame_tasks::SplitSample>(
     Ok(slot)
 }
 
-/// The single publisher of one reserved decoded-frame slot, plus the channel its filter phase reports back through.
 pub(crate) struct PendingFinish<T: ReconSample> {
     writer: FrameSlotWriter<T>,
     report: FinishReportWriter,
 }
 
-/// Reserves one frame's decoded-frame handle from its known geometry and records it on the in-flight ring.
-///
-/// # Errors
-///
-/// Returns the filtered-workspace allocation's own diagnostic.
 pub(crate) fn reserve_pending_slot<T: SpareFramePlanes>(
     info: DecodedFrameInfo,
+    padded: bool,
     erase: fn(RefFrameSlot<T>) -> PipelineFrameSlot,
     ring: &mut InflightRing,
     frames: &mut super::FrameStore,
     frame_index: usize,
 ) -> Result<(PipelineFrameSlot, PendingFinish<T>)> {
-    reserve_slot(info, None, erase, ring, frames, frame_index)
+    reserve_slot(info, padded, None, erase, ring, frames, frame_index)
 }
 
-/// Reserves a slot whose filter phase filters `workspace` in place, or a pooled workspace when the frame is not reconstructed yet.
 fn reserve_slot<T: SpareFramePlanes>(
     info: DecodedFrameInfo,
+    padded: bool,
     workspace: Option<CurrentFrameWorkspace<T>>,
     erase: fn(RefFrameSlot<T>) -> PipelineFrameSlot,
     ring: &mut InflightRing,
@@ -681,10 +631,11 @@ fn reserve_slot<T: SpareFramePlanes>(
     let buffers = Arc::clone(&ring.buffers);
     let workspace = match workspace {
         Some(workspace) => workspace,
-        None => CurrentFrameWorkspace::new_recycled_from(
+        None => CurrentFrameWorkspace::new_recycled_for_frame(
             info,
             buffers.kernels(),
             &mut splot_recon::FramePlaneSamples::default().with_pool(Some(buffers.planes())),
+            padded,
         )?,
     };
     let (slot, writer) = match frames.take_retired()?.and_then(T::take_slot) {
@@ -709,12 +660,10 @@ fn reserve_slot<T: SpareFramePlanes>(
 }
 
 impl<T: ReconSample + Send + 'static> PendingFinish<T> {
-    /// Shares the progressive output owner with scheduled filter-stripe tasks.
     pub(crate) fn progress_handle(&self) -> Arc<FrameProgress<T>> {
         self.writer.progress_handle()
     }
 
-    /// Runs `pass` over a frame written whole into its workspace, then freezes it into the slot; the frame has no filter records to return.
     pub(crate) fn freeze_written(
         self,
         pass: impl FnOnce(&mut CurrentFrameWorkspace<T>) -> Result<()>,
@@ -727,7 +676,6 @@ impl<T: ReconSample + Send + 'static> PendingFinish<T> {
         Ok(())
     }
 
-    /// Freezes one scheduler-owned setup after every stripe job has settled.
     pub(crate) fn run_owned_finish(
         self,
         filter: crate::filters::wienerns_lr::recon::OwnedFilterFinish<T>,
@@ -745,7 +693,6 @@ impl<T: ReconSample + Send + 'static> PendingFinish<T> {
         shell
     }
 
-    /// Settles the reserved slot as failed and records the reconstruction diagnostic for the in-flight ring.
     pub(crate) fn fail(mut self, error: DecodeError) {
         self.report.outcome.error = Some(error);
     }

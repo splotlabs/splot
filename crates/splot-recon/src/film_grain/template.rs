@@ -2,12 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 § 7.21.7.3 grain templates.
-//!
-//! White noise takes sixteen § 7.21.7.2 register steps at a time. The
-//! autoregressive filter splits each row in two. The taps on the rows above
-//! are pair products over the whole row. The taps on the row itself read the
-//! samples just filtered, so they run one sample a step, with two planes in
-//! the lanes: Cb and Cr, or luma twice.
 
 use fearless_simd::{Simd, i16x16, i32x4, i32x8, prelude::*, u32x8};
 use splot_core::tables::conversion::GAUSSIAN_SEQUENCE;
@@ -15,11 +9,8 @@ use splot_core::tables::conversion::GAUSSIAN_SEQUENCE;
 use super::{ActiveFilmGrain, LUMA_GRAIN_BASE, LUMA_GRAIN_HEIGHT, LUMA_GRAIN_WIDTH};
 use crate::{ReconError, Result};
 
-/// `ar_coeff_lag` is `f(2)`.
 const MAX_LAG: usize = 3;
-/// Filtered columns of the widest template.
 const MAX_COLUMNS: usize = LUMA_GRAIN_WIDTH - 2 * LUMA_GRAIN_BASE;
-/// Samples of one vector step.
 const STEP: usize = 16;
 
 pub(super) struct GrainTemplates {
@@ -29,8 +20,6 @@ pub(super) struct GrainTemplates {
     pub(super) chroma_width: usize,
 }
 
-/// The § 7.21.7.3 templates of `grain`. A plane without scaling points stays
-/// zero, as its noise and its coefficients are absent.
 pub(super) fn generate_grain<S: Simd>(
     simd: S,
     grain: &ActiveFilmGrain<'_>,
@@ -88,11 +77,6 @@ pub(super) fn generate_grain<S: Simd>(
     })
 }
 
-/// § 7.21.7.3 white noise of `len` samples from `seed`, zero without one.
-///
-/// Bit `n` of `window` is bit 0 of the § 7.21.7.2 register `n` steps on: the
-/// register's feedback yields the bits past the sixteen it holds, four at a
-/// time, and the number of step `k` is bits `k + 5` to `k + 15`.
 fn white_noise<S: Simd>(simd: S, seed: Option<u16>, len: usize, shift: u32) -> Vec<i16> {
     let mut noise = vec![0; len];
     let Some(seed) = seed else {
@@ -123,34 +107,29 @@ fn white_noise<S: Simd>(simd: S, seed: Option<u16>, len: usize, shift: u32) -> V
     noise
 }
 
-/// The § 7.21.7.3 autoregressive filter of a frame.
 struct ArFilter {
     lag: usize,
     shift: u32,
     range: (i32, i32),
 }
 
-/// A template plane under the filter, with its coefficients.
 struct ArPlane<'a> {
     grain: &'a mut [i16],
-    /// Per row above, oldest first, the coefficients from `deltaCol = -lag`
-    /// on in pairs; each pair fills the lanes of one pair product.
     above: [[[i16; STEP]; MAX_LAG + 1]; MAX_LAG],
-    /// Coefficients of the samples one, two and three columns to the left.
     left: [i32; MAX_LAG],
-    /// Coefficient of the luma under the sample, zero without that tap.
     luma: i32,
 }
 
-/// The luma template as a tap of the chroma filter.
 struct LumaTap<'a> {
     grain: &'a [i16],
     sub_x: usize,
     sub_y: usize,
 }
 
-const fn out_of_range(field: &'static str) -> ReconError {
-    ReconError::FilmGrainModelOutOfRange { field }
+const fn out_of_range(_field: &'static str) -> ReconError {
+    ReconError::InvalidParameter {
+        context: "FilmGrainModelOutOfRange",
+    }
 }
 
 fn load<S: Simd>(simd: S, grain: &[i16], at: usize) -> i16x16<S> {
@@ -200,12 +179,6 @@ impl<'a> ArPlane<'a> {
         })
     }
 
-    /// The filter sum of the `STEP` samples of `row` from `column`, short of
-    /// the taps on the row itself: the noise at the filter's precision, the
-    /// rounding offset, the taps on the rows above and the luma tap.
-    ///
-    /// A pair product weighs two neighbouring samples for every second
-    /// sample, so the even and the odd samples sum apart.
     fn predict<S: Simd>(
         &self,
         simd: S,
@@ -239,8 +212,6 @@ impl<'a> ArPlane<'a> {
 }
 
 impl LumaTap<'_> {
-    /// `Round2` of the luma under each of the `STEP` chroma samples of `row`
-    /// from `column`.
     fn average<S: Simd>(&self, simd: S, (row, column): (usize, usize)) -> (i32x8<S>, i32x8<S>) {
         let luma_row = ((row - LUMA_GRAIN_BASE) << self.sub_y) + LUMA_GRAIN_BASE;
         let luma_column = ((column - LUMA_GRAIN_BASE) << self.sub_x) + LUMA_GRAIN_BASE;
@@ -268,9 +239,6 @@ impl LumaTap<'_> {
 }
 
 impl ArFilter {
-    /// Filters up to two planes together, one in each lane of a sample step;
-    /// a plane on its own takes both lanes. The last vector step of a row
-    /// ends on its last column and overlaps the step before.
     fn run<S: Simd>(
         &self,
         simd: S,

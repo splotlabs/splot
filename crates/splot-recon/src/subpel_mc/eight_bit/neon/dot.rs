@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The choice between the `usdot`, the `sdot` and the multiply-accumulate
-//! kernels, and the `usdot` instruction, which has no intrinsic yet.
+//! The choice between the `usdot`, the `sdot` and the multiply-accumulate kernels, and the `usdot` instruction, which has no intrinsic yet.
 
 #![allow(
     unsafe_code,
@@ -13,39 +12,18 @@ use super::{ByteOut, Compound, Programs, Strip, Strips, Windows};
 use core::arch::aarch64::{int8x16_t, int32x4_t, uint8x16_t};
 use fearless_simd::Neon;
 
-/// One call of the kernels, compiled with `usdot`, with `sdot` and with
-/// multiply-accumulate horizontal sums.
 pub(super) trait Job {
-    /// What the call returns.
     type Output;
 
-    /// Whether the `usdot` kernels take fewer instructions than the `sdot`
-    /// ones for this call's kernel class, once their call is paid.
     fn usdot_wins(&self) -> bool;
 
-    /// Runs the call in the multiply-accumulate kernels.
     fn mla(self, t: Neon) -> Self::Output;
 
-    /// Runs the call in the `sdot` kernels.
-    ///
-    /// # Safety
-    ///
-    /// Safety: the CPU has `FEAT_DotProd`.
-    unsafe fn sdot(self, t: Neon) -> Self::Output;
+    unsafe fn sdot(self, t: Neon) -> Self::Output; // SAFETY: caller verified dotprod.
 
-    /// Runs the call in the `usdot` kernels.
-    ///
-    /// # Safety
-    ///
-    /// Safety: the CPU has `FEAT_DotProd` and `FEAT_I8MM`.
-    unsafe fn usdot(self, t: Neon) -> Self::Output;
+    unsafe fn usdot(self, t: Neon) -> Self::Output; // SAFETY: caller verified i8mm.
 }
 
-/// Runs `job` in the `usdot` kernels when its kernel class wins with them
-/// ([`Job::usdot_wins`]) and the CPU has `FEAT_DotProd` and `FEAT_I8MM`,
-/// which the standard library detects once and caches, else in
-/// the `sdot` kernels when it has `FEAT_DotProd`, else in the
-/// multiply-accumulate kernels.
 #[allow(clippy::inline_always, reason = "one dispatch per kernel call")]
 #[inline(always)]
 pub(super) fn run<J: Job>(t: Neon, job: J) -> J::Output {
@@ -63,8 +41,6 @@ pub(super) fn run<J: Job>(t: Neon, job: J) -> J::Output {
     }
 }
 
-/// `usdot` of the unsigned bytes `samples` by the signed bytes of word `L`
-/// of `taps`, added to `acc`.
 #[inline]
 #[target_feature(enable = "neon,i8mm")]
 pub(super) fn usdot_lane<const L: usize>(
@@ -99,13 +75,13 @@ impl<O: ByteOut> Job for Strip<'_, '_, O> {
         super::mla_strips(t, self.0, self.1);
     }
 
-    /// Safety: as [`Job::sdot`].
+    /// Safety: caller verified dotprod.
     #[target_feature(enable = "neon,dotprod")]
     unsafe fn sdot(self, t: Neon) {
         super::sdot::strips(t, self.0, self.1);
     }
 
-    /// Safety: as [`Job::usdot`].
+    /// Safety: caller verified i8mm.
     #[target_feature(enable = "neon,dotprod,i8mm")]
     unsafe fn usdot(self, t: Neon) {
         super::usdot::strips(t, self.0, self.1);
@@ -127,7 +103,7 @@ impl<O: ByteOut> Job for Strips<'_, '_, O> {
         }
     }
 
-    /// Safety: as [`Job::sdot`].
+    /// Safety: caller verified dotprod.
     #[target_feature(enable = "neon,dotprod")]
     unsafe fn sdot(self, t: Neon) {
         for Strip(block, out) in self.0 {
@@ -135,7 +111,7 @@ impl<O: ByteOut> Job for Strips<'_, '_, O> {
         }
     }
 
-    /// Safety: as [`Job::usdot`].
+    /// Safety: caller verified i8mm.
     #[target_feature(enable = "neon,dotprod,i8mm")]
     unsafe fn usdot(self, t: Neon) {
         for Strip(block, out) in self.0 {
@@ -160,7 +136,7 @@ impl<const CELL: bool, const P: usize> Job for Compound<'_, '_, CELL, P> {
         }
     }
 
-    /// Safety: as [`Job::sdot`].
+    /// Safety: caller verified dotprod.
     #[target_feature(enable = "neon,dotprod")]
     unsafe fn sdot(self, t: Neon) {
         let Compound(pairs, forward, outputs) = self;
@@ -173,7 +149,7 @@ impl<const CELL: bool, const P: usize> Job for Compound<'_, '_, CELL, P> {
         }
     }
 
-    /// Safety: as [`Job::usdot`].
+    /// Safety: caller verified i8mm.
     #[target_feature(enable = "neon,dotprod,i8mm")]
     unsafe fn usdot(self, t: Neon) {
         let Compound(pairs, forward, outputs) = self;
@@ -202,7 +178,7 @@ impl Job for Windows<'_, '_> {
         super::mla_windows(t, self)
     }
 
-    /// Safety: as [`Job::sdot`].
+    /// Safety: caller verified dotprod.
     #[target_feature(enable = "neon,dotprod")]
     unsafe fn sdot(self, t: Neon) -> bool {
         if self.1[0].w == 4 {
@@ -212,7 +188,7 @@ impl Job for Windows<'_, '_> {
         }
     }
 
-    /// Safety: as [`Job::usdot`].
+    /// Safety: caller verified i8mm.
     #[target_feature(enable = "neon,dotprod,i8mm")]
     unsafe fn usdot(self, t: Neon) -> bool {
         if self.1[0].w == 4 {
@@ -236,7 +212,7 @@ impl Job for Programs<'_, '_> {
         super::mla_program(t, self);
     }
 
-    /// Safety: as [`Job::sdot`].
+    /// Safety: caller verified dotprod.
     #[target_feature(enable = "neon,dotprod")]
     unsafe fn sdot(self, t: Neon) {
         *self.2 = if self.1 == 4 {
@@ -246,7 +222,7 @@ impl Job for Programs<'_, '_> {
         };
     }
 
-    /// Safety: as [`Job::usdot`].
+    /// Safety: caller verified i8mm.
     #[target_feature(enable = "neon,dotprod,i8mm")]
     unsafe fn usdot(self, t: Neon) {
         *self.2 = if self.1 == 4 {

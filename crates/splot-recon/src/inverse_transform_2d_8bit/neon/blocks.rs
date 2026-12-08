@@ -12,10 +12,6 @@ use super::{
     scaled, unsaturated,
 };
 
-/// An 8x8 block with its rows in registers: no scratch and no loops over
-/// a runtime size. Each output row `o` goes to `add(o * stride, v)`; with
-/// `WORDS`, nothing does and the result is `false` when a row output is at
-/// an `i16` limit.
 #[inline]
 #[target_feature(enable = "neon")]
 pub(super) fn block8<const WORDS: bool>(
@@ -83,7 +79,6 @@ pub(super) fn block8<const WORDS: bool>(
     true
 }
 
-/// A 4x4 block: rows `0, 1` and `2, 3` in two registers.
 #[inline]
 #[target_feature(enable = "neon")]
 pub(super) fn block4x4<const WORDS: bool>(
@@ -119,7 +114,6 @@ pub(super) fn block4x4<const WORDS: bool>(
     })
 }
 
-/// An 8x4 block: one row per register.
 #[inline]
 #[target_feature(enable = "neon")]
 pub(super) fn block8x4<const WORDS: bool>(
@@ -153,7 +147,6 @@ pub(super) fn block8x4<const WORDS: bool>(
     })
 }
 
-/// A 4x8 block: row pairs `2p, 2p + 1` in four registers.
 #[inline]
 #[target_feature(enable = "neon")]
 pub(super) fn block4x8<const WORDS: bool>(

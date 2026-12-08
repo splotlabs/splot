@@ -25,11 +25,8 @@ use super::{GDF_BIAS, GDF_COORDS, GDF_INTRA_REF_DST, GDF_READ_RADIUS, GdfBlock, 
 use super::{GdfSource, exact_slice, gdf_state_error};
 
 pub(super) const TAP_REACH: usize = GDF_READ_RADIUS - 1;
-/// Source rows a row pair reads: `TAP_REACH` above the pair to `TAP_REACH` below it.
 pub(super) const WINDOW_ROWS: usize = 2 * TAP_REACH + 2;
 
-/// The source rows a row pair reads, each `len` samples from column `origin.0 - TAP_REACH`.
-/// Inlined so callers see that every row has length `len`.
 #[cfg(test)]
 #[expect(clippy::inline_always)]
 #[inline(always)]
@@ -54,7 +51,6 @@ pub(super) fn source_rows<'a>(
     Ok(rows)
 }
 
-/// The `WIN` samples of every row in `rows` from column `x`.
 #[cfg(test)]
 #[inline]
 pub(super) fn window_at<'a, const WIN: usize>(
@@ -72,19 +68,14 @@ pub(super) fn window_at<'a, const WIN: usize>(
     }))
 }
 
-/// The window of a 16-sample row pair: its rows with the tap reach on both sides.
 type Window<'a> = [&'a [u16; 28]; WINDOW_ROWS];
 
-/// The most columns of one column tile of a run, whose source rows sit
-/// [`TILE_STRIDE`] apart: the tile's rows of a row pair window stay in L1, and
-/// every window row is a constant offset from the window's first sample.
 pub(super) const TILE_COLS: usize = 256;
 pub(super) const TILE_STRIDE: usize = TILE_COLS + 32;
 const TILE_SPAN: usize = (WINDOW_ROWS - 1) * TILE_STRIDE + 28;
 const _: () =
     assert!(TILE_STRIDE >= TILE_COLS + 2 * GDF_READ_RADIUS && TILE_COLS.is_multiple_of(16));
 
-/// The rows of a row pair window.
 trait WindowRows {
     fn row(&self, index: usize) -> &[u16; 28];
 }
@@ -97,7 +88,6 @@ impl WindowRows for Window<'_> {
     }
 }
 
-/// A row pair window of a column tile, its rows [`TILE_STRIDE`] apart.
 struct TiledWindow<'a>(&'a [u16; TILE_SPAN]);
 
 impl WindowRows for TiledWindow<'_> {
@@ -111,7 +101,6 @@ impl WindowRows for TiledWindow<'_> {
     }
 }
 
-/// The largest column distance of a tap at each row distance.
 const TAP_COLUMN_REACH: [usize; TAP_REACH + 1] = {
     let mut reach = [0; TAP_REACH + 1];
     let mut k = 0;
@@ -125,11 +114,6 @@ const TAP_COLUMN_REACH: [usize; TAP_REACH + 1] = {
     reach
 };
 
-/// The largest minus the smallest sample that the row pair's taps read, the
-/// window's `tap_range`, or [`ROUGH`] once it exceeds `limit`. The
-/// center rows go first: in textured windows they alone usually exceed it.
-/// The rows are unrolled so that each row's tap reach is a constant.
-/// `range` is the largest lane of its second vector minus the smallest of its first.
 #[inline]
 fn window_range<S: Simd, W: WindowRows>(
     simd: S,
@@ -168,7 +152,6 @@ fn window_range<S: Simd, W: WindowRows>(
     })
 }
 
-/// Bit `lane` in each lane.
 const LANE_BITS: [u16; 16] = {
     let mut bits = [0; 16];
     let mut lane = 0;
@@ -179,17 +162,10 @@ const LANE_BITS: [u16; 16] = {
     bits
 };
 
-/// The widest `tap_range` whose combs may skip the § 7.20.5 comb clip:
-/// two tap differences within it sum to at most 510.
 const LINEAR_RANGE: u16 = 255;
-/// The widest `tap_range` at which some tap's differences may skip the
-/// § 7.20.5 clip: the largest clip bound.
 const CLIP_RANGE: u16 = 511;
-/// [`window_range`] of a window wider than [`CLIP_RANGE`].
 const ROUGH: u16 = u16::MAX;
 
-/// The taps of each group that a class's transpose or mirror permutes: a
-/// group clips as one.
 const TAP_GROUPS: [&[usize]; 8] = [
     &[0, 12],
     &[1, 13],
@@ -201,8 +177,6 @@ const TAP_GROUPS: [&[usize]; 8] = [
     &[5, 16],
 ];
 
-/// The error tables as `i8`, the inter ones padded to a power of two so
-/// that a masked index needs no bounds check.
 static GDF_INTRA_ERROR_I8: [[i8; 4096]; 6] = {
     let mut table = [[0; 4096]; 6];
     let mut index = 0;
@@ -227,8 +201,6 @@ static GDF_INTER_ERROR_I8: [[[i8; 1024]; 6]; 5] = {
     table
 };
 
-/// The § 7.20.5 `err` of `block`'s table at each error index of `pos`, as
-/// bytes: a byte lookup inserts straight from the table.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn errors(block: &GdfBlock, pos: &[u16; 16]) -> [i8; 16] {
@@ -241,7 +213,6 @@ fn errors(block: &GdfBlock, pos: &[u16; 16]) -> [i8; 16] {
     })
 }
 
-/// `block`'s § 7.20.5 error table, a power of two long.
 fn error_table(block: &GdfBlock) -> Option<&'static [i8]> {
     if block.ref_dst_idx == GDF_INTRA_REF_DST {
         Some(GDF_INTRA_ERROR_I8.get(block.qp_idx)?)
@@ -254,26 +225,15 @@ fn error_table(block: &GdfBlock) -> Option<&'static [i8]> {
     }
 }
 
-/// The by-class clip bounds and weights of one GDF table, with its bias and
-/// the § 7.20.5 `scale`.
 pub(super) struct GdfSymParams {
-    /// Each `TAP_GROUPS` entry's widest `tap_range` at which its combs skip
-    /// the clips (its smallest clip bound, at most [`LINEAR_RANGE`]), then its
-    /// smallest clip bound: a window marks the bounds below its `tap_range`.
     group_bounds: [u16; 16],
-    /// The clip bounds of taps `2j` and `2j + 1` by class, for [`rough_half`].
     lane_alpha: [[u16; 8]; GDF_COORDS.len() / 2],
-    /// Each sum's weights of taps `2j` and `2j + 1` by class times
-    /// `2 * scale`, with sums 0 and 1 exchanged for odd classes.
     lane_weights: [[[i16; 8]; GDF_COORDS.len() / 2]; 3],
-    /// Each sum's taps' weights times twice their clip bounds, by class twice.
     clip_offsets: [[i32; 8]; 3],
     bias: [i32; 3],
     scale: i16,
-    /// The tables of the x86 slot kernel.
     #[cfg(target_arch = "x86_64")]
     slot: inlane::SlotParams,
-    /// Whether a flat window with gradient bias 0 keeps its samples.
     keeps_flat: bool,
 }
 
@@ -333,9 +293,6 @@ impl GdfSymParams {
     }
 }
 
-/// Bit `sum * 18 + k` is set when weight `sum` of tap `k` is zero in every
-/// GDF table for every class, with sums 0 and 1 exchanged for odd classes
-/// as [`rough_half`] adds them.
 const LANE_ZERO_WEIGHTS: u64 = {
     let mut mask = 0;
     let mut bit = 0;
@@ -361,7 +318,6 @@ const LANE_ZERO_WEIGHTS: u64 = {
     mask
 };
 
-/// How [`filter_run_with`] filters a row pair of 16 samples into a sink.
 trait RowPairs<S: Simd>: Copy {
     fn rows<W: WindowRows, R: RowSink>(
         self,
@@ -373,7 +329,6 @@ trait RowPairs<S: Simd>: Copy {
     );
 }
 
-/// [`sym_rows_with`]: [`rough_half`] for every window.
 #[derive(Clone, Copy)]
 struct Rough;
 
@@ -392,16 +347,8 @@ impl<S: Simd> RowPairs<S> for Rough {
     }
 }
 
-/// The three sums of 8 samples, each lane in sample order.
 type HalfSums<S> = [i32x8<S>; 3];
 
-/// Writes into `pos` the § 7.20.5 error indices of both rows of a row pair
-/// for the 8 samples from column `8 * HALF`: it adds to the sums from `init`
-/// every tap's comb times its weight, each lane
-/// with its own class's clip bounds and weights: `index` holds each lane's
-/// byte offsets into a by-class table of two taps. With `CLIP` every tap
-/// clips its differences, with `COMB` its combs. With `CLIP` alone `init`
-/// adds the `clip_offsets` and each tap subtracts twice its bound minus its comb.
 #[inline(never)]
 fn rough_half<S: Simd, W: WindowRows, const HALF: usize, const CLIP: bool, const COMB: bool>(
     simd: S,
@@ -491,8 +438,6 @@ fn rough_half<S: Simd, W: WindowRows, const HALF: usize, const CLIP: bool, const
     });
 }
 
-/// The § 7.20.5 error indices of 8 samples from their [`rough_half`] sums,
-/// which hold sums 0 and 1 exchanged where `odd` is set.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn rough_index<S: Simd>(
@@ -514,12 +459,8 @@ fn rough_index<S: Simd>(
     ((first * radix + second) * radix + third + offset).bitcast()
 }
 
-/// Byte `b` of each half's lookup index: the low byte of lane `b / 2`'s
-/// class block, then its high byte.
 const HALF_INDEX: [u8; 16] = [0, 1, 0, 1, 4, 5, 4, 5, 8, 9, 8, 9, 12, 13, 12, 13];
 
-/// Filters a row pair through [`rough_half`] into `sink`: `classes` holds
-/// each class block's class and gradient bias.
 #[inline(never)]
 fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
     simd: S,
@@ -601,8 +542,6 @@ fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
     });
 }
 
-/// Adds to the samples of `output` the § 7.20.5 residual of the error
-/// indices `pos`.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn add_residual<S: Simd, O: GdfSample>(
@@ -616,7 +555,6 @@ fn add_residual<S: Simd, O: GdfSample>(
     apply_residuals(simd, residual, output, block);
 }
 
-/// The § 7.20.5 residuals of the `err` lanes `error`.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn residuals<S: Simd>(error: i16x16<S>, block: &GdfBlock) -> i16x16<S> {
@@ -629,7 +567,6 @@ fn residuals<S: Simd>(error: i16x16<S>, block: &GdfBlock) -> i16x16<S> {
     }
 }
 
-/// Adds `residual` to `output`.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn apply_residuals<S: Simd, O: GdfSample>(
@@ -645,13 +582,9 @@ fn apply_residuals<S: Simd, O: GdfSample>(
     O::store(simd, filtered, output);
 }
 
-/// A sample type of the luma rows GDF reads and filters.
 pub(super) trait GdfSample: Copy + Default {
-    /// The 16 samples of `samples` as `u16` lanes.
     fn load<S: Simd>(simd: S, samples: &[Self; 16]) -> u16x16<S>;
-    /// Stores 16 lanes, each within the sample range, into `samples`.
     fn store<S: Simd>(simd: S, lanes: i16x16<S>, samples: &mut [Self; 16]);
-    /// Adds to each sample of `output` its § 7.20.5 residual in `residuals`.
     fn add_residuals<S: Simd>(simd: S, residuals: &[i8], output: &mut [Self], block: &GdfBlock);
 }
 
@@ -715,9 +648,6 @@ impl GdfSample for u8 {
     }
 }
 
-/// Filters in place a row pair of 16 samples whose class changes every two
-/// samples. A window with `tap_range` 0 adds zero at every tap, so its sums
-/// stay at the bias.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn sym_rows_with<S: Simd, W: WindowRows, R: RowSink>(
@@ -750,15 +680,11 @@ fn sym_rows_with<S: Simd, W: WindowRows, R: RowSink>(
     );
 }
 
-/// Where [`sym_rows_with`] puts a row pair's § 7.20.5 error indices.
 trait RowSink {
-    /// Takes the error indices `pos` of row `row` (0 or 1) of the pair.
     fn row<S: Simd>(&mut self, simd: S, row: usize, pos: &[u16; 16], block: &GdfBlock);
-    /// Takes a pair whose samples all keep their values.
     fn keep<S: Simd>(&mut self, simd: S);
 }
 
-/// Adds the residuals to the pair's two output rows at once.
 impl<O: GdfSample> RowSink for [&mut [O; 16]; 2] {
     #[expect(clippy::inline_always)]
     #[inline(always)]
@@ -772,12 +698,6 @@ impl<O: GdfSample> RowSink for [&mut [O; 16]; 2] {
     fn keep<S: Simd>(&mut self, _simd: S) {}
 }
 
-/// Stores the pair's residual bytes for [`GdfSample::add_residuals`]: each is a scalar
-/// load and store, independent of the others, where inserting them into one
-/// vector chains every lookup on the one before. The table holds the
-/// residual of each entry of the block's error table from index 0, so that
-/// any `u16` index reads it without a mask or bounds check; every residual
-/// fits a byte, as `err` does and `GdfPixScale <= 1 << (12 - BitDepth)`.
 struct ErrorRows<'a>([&'a mut [i8; 16]; 2], &'a [i8; 1 << 16]);
 
 impl RowSink for ErrorRows<'_> {
@@ -800,7 +720,6 @@ impl RowSink for ErrorRows<'_> {
     }
 }
 
-/// [`sym_rows_with`] through the target's widest kernel.
 #[inline(never)]
 pub(super) fn sym_rows<O: GdfSample>(
     backend: splot_core::simd::SimdBackend,
@@ -820,7 +739,6 @@ pub(super) fn sym_rows<O: GdfSample>(
     sym_rows_portable(backend, window, output, classes, block, params);
 }
 
-/// [`sym_rows_with`] through the portable kernel.
 pub(super) fn sym_rows_portable<O: GdfSample>(
     backend: splot_core::simd::SimdBackend,
     window: &Window<'_>,
@@ -839,8 +757,6 @@ pub(super) fn sym_rows_portable<O: GdfSample>(
     ));
 }
 
-/// Filters in place `width` samples (at most 16) from column `x` of a row
-/// pair through `sym_rows`, on copies padded to 16 lanes.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn sym_rows_narrow<O: GdfSample>(
     backend: splot_core::simd::SimdBackend,
@@ -880,7 +796,6 @@ pub(super) fn sym_rows_narrow<O: GdfSample>(
     Some(())
 }
 
-/// Copies source samples into the 10-bit GDF window.
 pub(super) fn copy_shifted<T: GdfSample>(
     backend: splot_core::simd::SimdBackend,
     src: &[T],
@@ -920,38 +835,26 @@ fn copy_shifted_with<S: Simd, T: GdfSample>(simd: S, src: &[T], dst: &mut [u16],
     }
 }
 
-/// Gradient sums of 16 columns, one row per direction.
 type GradChunk = [[u16; 16]; 4];
 
-/// Scratch of [`band_classes`]: for the last two gradient row pairs, the
-/// four direction gradients of each column summed over the pair's two rows,
-/// in 16-column chunks.
 #[derive(Default)]
 pub(super) struct ClassScratch {
     pub(super) grads: Vec<GradChunk>,
-    /// A row pair's residual bytes, two rows of [`ClassScratch::error_row`]
-    /// each, for [`GdfSample::add_residuals`].
     pub(super) errors: Vec<i8>,
-    /// [`ErrorRows`]' table, and the block facts it was built for.
     pub(super) table: Vec<i8>,
     pub(super) table_key: Option<(usize, usize, i32, BitDepth)>,
 }
 
 impl ClassScratch {
-    /// One gradient chunk per eight class columns, plus the next chunk
-    /// for the last class chunk's two-column lookahead.
     pub(super) fn chunks(class_cols: usize) -> usize {
         class_cols.div_ceil(8) + 1
     }
 
-    /// The `err` bytes of one row of a run `run` samples wide.
     pub(super) fn error_row(run: usize) -> usize {
         run.next_multiple_of(16)
     }
 }
 
-/// The four § 7.20.5 `grad` directions of the 16 columns from column 1 of
-/// the row `rows[1]`, `rows[0]` above it and `rows[2]` below it.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn gradients<S: Simd>(simd: S, rows: [&[u16; 18]; 3]) -> [i16x16<S>; 4] {
@@ -970,9 +873,6 @@ fn gradients<S: Simd>(simd: S, rows: [&[u16; 18]; 3]) -> [i16x16<S>; 4] {
     ]
 }
 
-/// Fills `out` with the gradients of the gradient row pair between the four
-/// source rows, summed over its two rows, for the columns from column 1 of
-/// each row; a chunk that reads past the rows reads zeros there.
 #[cfg(test)]
 fn gradient_row<S: Simd>(simd: S, rows: &[&[u16]; 4], out: &mut [GradChunk]) -> Option<()> {
     for (chunk, out) in out.iter_mut().enumerate() {
@@ -987,8 +887,6 @@ fn gradient_row<S: Simd>(simd: S, rows: &[&[u16]; 4], out: &mut [GradChunk]) -> 
     Some(())
 }
 
-/// [`gradient_row`] for one chunk whose rows end before its reach, on
-/// zero-padded copies; out of line, so that the padding is only built here.
 #[cfg(test)]
 #[inline(never)]
 fn padded_gradients<S: Simd>(
@@ -1009,8 +907,6 @@ fn padded_gradients<S: Simd>(
     })
 }
 
-/// For the final gradient chunk only the lanes within the staged tap
-/// halo are used. The fixed stride leaves room to load the whole chunk.
 #[inline(always)]
 fn tiled_gradient_sources(rows: &[[u16; TILE_STRIDE]; 4]) -> impl Iterator<Item = [&[u16; 18]; 4]> {
     const START: usize = TAP_REACH - 2;
@@ -1093,10 +989,6 @@ fn classify_tiled_gradient_row<S: Simd>(
     })
 }
 
-/// Each direction strength sums four columns across two gradient row pairs.
-/// The maximum is `8 * 4092`, which fits in an `i16`. Compare the full
-/// strengths to select the class, then shift by four for the gradient bias.
-/// The clip bounds and weights alternate by direction in each lane pair.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn classify_chunk<S: Simd>(
@@ -1128,8 +1020,6 @@ fn classify_chunk<S: Simd>(
     (bias << 2) | index
 }
 
-/// The four source rows of gradient row pair `row_pair` of the run of
-/// `class_cols` class columns whose top-left sample sits at `origin`.
 #[cfg(test)]
 fn gradient_source_rows<'a>(
     source: &GdfSource<'a>,
@@ -1149,7 +1039,6 @@ fn gradient_source_rows<'a>(
     Some([row(0)?, row(1)?, row(2)?, row(3)?])
 }
 
-/// The gradient-tap tables of [`classify_chunk`] for `block`'s GDF table.
 fn class_tables(block: &GdfBlock) -> [[i16; 16]; 4] {
     let alpha = &GDF_ALPHA[block.ref_dst_idx][block.qp_idx][GDF_COORDS.len()..];
     let weight = &GDF_WEIGHT[block.ref_dst_idx][block.qp_idx][2][GDF_COORDS.len()..];
@@ -1165,7 +1054,6 @@ fn class_tables(block: &GdfBlock) -> [[i16; 16]; 4] {
     })
 }
 
-/// Kernel and classification tables shared by all column tiles of a run.
 pub(super) struct RunParams {
     sym: GdfSymParams,
     classes: [[i16; 16]; 4],
@@ -1180,9 +1068,6 @@ impl RunParams {
     }
 }
 
-/// Filters a staged column tile in place in `output`. The source rows have
-/// `TAP_REACH` samples of halo on each side and `TILE_STRIDE` samples of
-/// storage per row.
 #[inline(never)]
 pub(super) fn filter_run<O: GdfSample>(
     backend: splot_core::simd::SimdBackend,
@@ -1310,8 +1195,6 @@ fn filter_run_with<S: Simd, P: RowPairs<S>, O: GdfSample>(
     Some(())
 }
 
-/// The § 7.20.5 `gdfCls` and gradient bias of every 2x2 class block of
-/// `block`, whose top-left sample sits at `origin` in `source`.
 #[cfg(test)]
 pub(super) fn band_classes(
     source: &GdfSource<'_>,

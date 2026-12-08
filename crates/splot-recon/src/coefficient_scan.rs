@@ -2,26 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 § 5.20.7.30 `get_scan` coefficient scan order.
-//!
-//! Computes the order in which transform coefficients are scanned for a `w * h`
-//! transform block ([`05-syntax-structures.md`](../../../docs/spec/av2/1.0.0/05-syntax-structures.md)
-//! `#s-5-20-7-30`). The coefficient decode loop (§ 5.20.7) and the § 7.14.4
-//! coefficient placement consume this permutation of `0..w*h`:
-//!
-//! - `TX_CLASS_VERT`: row-major raster order (identity).
-//! - `TX_CLASS_HORIZ`: column-major (transpose) order.
-//! - `TX_CLASS_2D`: the AV2 anti-diagonal scan — each anti-diagonal `x + y`
-//!   traversed from high `y` (low `x`) to low `y` (high `x`).
-//!
-//! Like the rest of `splot-recon`, the block shape is caller-resolved: callers
-//! pass `w = Min(Tx_Width[txSz], 32)` and `h = Min(Tx_Height[txSz], 32)` rather
-//! than a `txSz` enum.
-//!
-//! It also provides [`tx_class`], the AV2 `get_tx_class` mapping from a
-//! `PlaneTxType` to its [`TransformClass`] (the class then selects the scan via
-//! [`coefficient_scan_slice`]).
-//!
-//! Feature tracking: `RECON-COEFFICIENT-SCAN-ORDER`, `RECON-GET-TX-CLASS`.
 
 use crate::{ReconError, Result};
 
@@ -36,24 +16,16 @@ pub enum TransformClass {
     Vertical,
 }
 
-/// Total scan positions over every `(w, h)` shape: `(4 + 8 + 16 + 32)^2`.
 const SCAN_TABLE_LEN: usize = 3600;
 
-/// The largest single scan, `32 * 32`.
 const MAX_SCAN_LEN: usize = 1024;
 
-/// `TX_CLASS_VERT` is the identity permutation, so every shape's scan is the
-/// `w * h` prefix of one shared table rather than its own packed run.
 const VERTICAL_SCAN: [u16; MAX_SCAN_LEN] = build_vertical_scan();
 
-/// Packed `TX_CLASS_HORIZ` scans for every `(w, h)` shape.
 const HORIZONTAL_SCAN: [u16; SCAN_TABLE_LEN] = build_horizontal_scan();
 
-/// Packed `TX_CLASS_2D` scans for every `(w, h)` shape.
 const TWO_D_SCAN: [u16; SCAN_TABLE_LEN] = build_two_d_scan();
 
-/// Start of a shape's scan. Earlier widths each cover 60 rows' worth
-/// of positions, and preceding heights at this width sum to `h - 4`.
 const fn scan_offset(w: usize, h: usize) -> usize {
     60 * (w - 4) + w * (h - 4)
 }
@@ -127,9 +99,7 @@ const fn build_two_d_scan() -> [u16; SCAN_TABLE_LEN] {
     out
 }
 
-/// Position `c` of the [`coefficient_scan_slice`] scan of a
-/// `4 << wi` by `4 << hi` block, for tables derived at compile time; `wi`,
-/// `hi` above 3 and `c` past the block clamp to the last entry.
+/// Position `c` of the `coefficient_scan_slice` scan of a `4 << wi` by `4 << hi` block, for tables derived at compile time; `wi`, `hi` above 3 and `c` past the block clamp to the last entry.
 #[must_use]
 pub const fn coefficient_scan_position(
     wi: usize,
@@ -148,23 +118,14 @@ pub const fn coefficient_scan_position(
     }
 }
 
-/// Returns the AV2 § 5.20.7.30 `get_scan(txSz, txClass)` coefficient scan order
-/// for a `w * h` transform block as a borrowed table
-/// ([`05-syntax-structures.md`](../../../docs/spec/av2/1.0.0/05-syntax-structures.md)
-/// `#s-5-20-7-30`). `scan[c]` is the flattened `y * w + x` position of the `c`-th
-/// scanned coefficient.
-///
-/// The scan is a pure function of `(w, h, class)`, so the 48 permutations are
-/// built once at compile time and every caller borrows one.
-///
-/// `w` and `h` are the operating dimensions `Min(Tx_Width[txSz], 32)` /
-/// `Min(Tx_Height[txSz], 32)`, each 4, 8, 16, or 32.
-///
+/// Returns the AV2 § 5.20.7.30 `get_scan(txSz, txClass)` coefficient scan order for a `w * h` transform block as a borrowed table (`05-syntax-structures.md` `#s-5-20-7-30`).
 /// # Errors
-/// Returns [`ReconError::InvalidScanShape`] if `w` / `h` are not each 4/8/16/32.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
 pub fn coefficient_scan_slice(w: usize, h: usize, class: TransformClass) -> Result<&'static [u16]> {
-    let invalid = || ReconError::InvalidScanShape { w, h };
+    let invalid = || ReconError::InvalidParameter {
+        context: "InvalidScanShape",
+    };
     if !matches!(w, 4 | 8 | 16 | 32) || !matches!(h, 4 | 8 | 16 | 32) {
         return Err(invalid());
     }
@@ -177,21 +138,6 @@ pub fn coefficient_scan_slice(w: usize, h: usize, class: TransformClass) -> Resu
     table.get(base..base + len).ok_or_else(invalid)
 }
 
-/// Writes the AV2 § 5.20.7.30 `get_scan(txSz, txClass)` coefficient scan order
-/// for a `w * h` transform block into `out`. `out[c]` is the flattened
-/// `y * w + x` position of the `c`-th scanned coefficient.
-///
-/// `w` and `h` are the operating dimensions `Min(Tx_Width[txSz], 32)` /
-/// `Min(Tx_Height[txSz], 32)`, each 4, 8, 16, or 32. Scan positions never exceed
-/// `w * h - 1 <= 1023`, so they fit `u16`.
-///
-/// Callers that only read the order should use [`coefficient_scan_slice`], which
-/// borrows the same table and copies nothing. This entry point exists for
-/// callers that already own scan storage.
-///
-/// # Errors
-/// Returns [`ReconError::InvalidScanShape`] if `w` / `h` are not each 4/8/16/32,
-/// and [`ReconError::ScanLengthMismatch`] if `out` is not exactly `w * h` long.
 #[cfg(test)]
 pub(crate) fn coefficient_scan_order(
     w: usize,
@@ -201,28 +147,16 @@ pub(crate) fn coefficient_scan_order(
 ) -> Result<()> {
     let scan = coefficient_scan_slice(w, h, class)?;
     if out.len() != scan.len() {
-        return Err(ReconError::ScanLengthMismatch {
-            expected: scan.len(),
-            out_len: out.len(),
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
         });
     }
     out.copy_from_slice(scan); // splot-copy-ok: fill caller-owned scan storage
     Ok(())
 }
 
-/// Returns the AV2 § 8.3.2 `get_tx_class(txType)` transform class for a
-/// `PlaneTxType`
-/// ([`08-parsing-process.md`](../../../docs/spec/av2/1.0.0/08-parsing-process.md)
-/// `#s-8-3-2`): the vertical-only transforms map to
-/// [`TransformClass::Vertical`], the horizontal-only transforms to
-/// [`TransformClass::Horizontal`], and every other transform (including all 2D
-/// and identity transforms) to [`TransformClass::TwoD`].
-///
-/// The vertical types are `V_DCT` (10), `V_ADST` (12), and `V_FLIPADST` (14); the
-/// horizontal types are `H_DCT` (11), `H_ADST` (13), and `H_FLIPADST` (15)
-/// (`03-symbols.md` `TX_TYPE` values). The result selects the scan in
-/// [`coefficient_scan_slice`]. Total over all inputs: the spec's `else` branch
-/// maps any non-directional value to `TX_CLASS_2D`.
+/// Returns the AV2 § 8.3.2 `get_tx_class(txType)` transform class for a `PlaneTxType` (`08-parsing-process.md` `#s-8-3-2`): the vertical-only transforms map to `TransformClass::Vertical`, the horizontal-only transforms to `TransformClass::Horizontal`, and every other transform (including all 2D and identity transforms) to `TransformClass::TwoD`.
 #[must_use]
 pub const fn tx_class(plane_tx_type: usize) -> TransformClass {
     match plane_tx_type {
@@ -295,15 +229,12 @@ mod tests {
         let mut out = [0u16; 20];
         assert!(matches!(
             coefficient_scan_order(5, 4, TransformClass::TwoD, &mut out),
-            Err(ReconError::InvalidScanShape { w: 5, h: 4 })
+            Err(ReconError::InvalidParameter { .. })
         ));
         let mut short = [0u16; 15];
         assert!(matches!(
             coefficient_scan_order(4, 4, TransformClass::TwoD, &mut short),
-            Err(ReconError::ScanLengthMismatch {
-                expected: 16,
-                out_len: 15
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 
@@ -371,11 +302,11 @@ mod tests {
     fn scan_slice_rejects_an_invalid_shape() {
         assert!(matches!(
             coefficient_scan_slice(5, 4, TransformClass::TwoD),
-            Err(ReconError::InvalidScanShape { w: 5, h: 4 })
+            Err(ReconError::InvalidParameter { .. })
         ));
         assert!(matches!(
             coefficient_scan_slice(4, 64, TransformClass::Vertical),
-            Err(ReconError::InvalidScanShape { w: 4, h: 64 })
+            Err(ReconError::InvalidParameter { .. })
         ));
     }
 

@@ -996,6 +996,16 @@ pub(super) fn ccso_unit_grid(
     .map_err(rule("CCSO grid"))
 }
 
+const IDENTITY_PC_WIENER_CLASSES: [u8; splot_recon::PC_WIENER_LUT_CLASSES] = {
+    let mut table = [0u8; splot_recon::PC_WIENER_LUT_CLASSES];
+    let mut i = 0;
+    while i < splot_recon::PC_WIENER_LUT_CLASSES {
+        table[i] = i as u8;
+        i += 1;
+    }
+    table
+};
+
 /// The § 7.20.4 PC-Wiener class `cls` of every 4x4 luma cell of the frame
 /// `core`, row by row over `(MiRows, MiCols)`, as its loop restoration
 /// classifies the luma of `filtered`, the CDEF and CCSO output. The § 7.20.2
@@ -1031,6 +1041,12 @@ pub fn pc_wiener_cell_classes(
     let across = seq
         .filter
         .is_some_and(|filter| filter.disable_loopfilters_across_tiles);
+    let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
+        .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?
+        .backend();
+    let mut scratch = splot_recon::PcWienerClassifyScratch::default();
+    let mut cell_out = Vec::new();
+    let mut window = Vec::new();
     let mut classes = vec![0u8; mi_rows * mi_cols];
     for tile in 0..tile_count(core) {
         let (rows, cols) = tile_ranges(core, tile)?;
@@ -1056,6 +1072,8 @@ pub fn pc_wiener_cell_classes(
             }
             for block_x in (cols.start * 4..cols.end * 4).step_by(64) {
                 let block_end_x = (cols.end * 4 - 1).min(block_x + 63);
+                let cell_cols = (block_end_x + 1 - block_x) / 4;
+                let cell_rows = (bottom - top) / 4;
                 let params = splot_recon::PcWienerClassifyParams {
                     x: block_x as isize,
                     y: top as isize,
@@ -1068,33 +1086,47 @@ pub fn pc_wiener_cell_classes(
                     tile_start_y: rows.start * 4,
                     tile_end_y: rows.end * 4 - 1,
                 };
-                let source = |x: isize, y: isize| -> splot_recon::Result<u16> {
-                    let x = (x.max(start_x as isize) as usize).min(end_x);
-                    let y = (y.max(start_y as isize) as usize).min(end_y);
-                    let y = y.clamp(stripe_start.saturating_sub(2), stripe_end + 2);
-                    let (x, y) = (x.min(storage.width() - 1), y.min(storage.height() - 1));
-                    Ok(if (stripe_start..=stripe_end).contains(&y) {
-                        inside[y * stride + x]
+                let radius = splot_recon::PC_WIENER_CLASSIFY_READ_RADIUS;
+                let origin_x = block_x as isize - radius as isize;
+                let origin_y = top as isize - radius as isize;
+                let win_w = (block_end_x + 1 - block_x) + 2 * radius;
+                let win_h = (bottom - top) + 2 * radius;
+                window.clear();
+                window.reserve(win_w * win_h);
+                for dy in 0..win_h {
+                    let sy = ((origin_y + dy as isize).max(start_y as isize) as usize)
+                        .min(end_y)
+                        .clamp(stripe_start.saturating_sub(2), stripe_end + 2)
+                        .min(storage.height() - 1);
+                    let (src, row_stride) = if (stripe_start..=stripe_end).contains(&sy) {
+                        (inside, stride)
                     } else {
-                        outside[y * outside_stride + x]
-                    })
-                };
-                let skip = |lookup: splot_recon::PcWienerTxSkipLookup| {
-                    grid.run(lookup.row, lookup.col, 1)
-                        .map(|run| i32::from(run[0]))
-                };
-                let cells = splot_recon::pc_wiener_classify_grid(
+                        (outside, outside_stride)
+                    };
+                    let base_idx = sy * row_stride;
+                    for dx in 0..win_w {
+                        let sx = ((origin_x + dx as isize).max(start_x as isize) as usize)
+                            .min(end_x)
+                            .min(storage.width() - 1);
+                        window.push(src[base_idx + sx]);
+                    }
+                }
+                let row_ptrs: Vec<&[u16]> = window.chunks_exact(win_w).collect();
+                let cells = splot_recon::pc_wiener_classify_grid_padded_classes_into_with(
+                    backend,
                     &params,
-                    (block_end_x + 1 - block_x) / 4,
-                    (bottom - top) / 4,
-                    source,
-                    skip,
+                    cell_cols,
+                    cell_rows,
+                    (&row_ptrs, 0, origin_x, origin_y),
+                    |run| grid.run(run.row, run.col, run.len),
+                    &IDENTITY_PC_WIENER_CLASSES,
+                    &mut scratch,
+                    &mut cell_out,
                 )
                 .map_err(rule("PC-Wiener classes"))?;
-                let width = (block_end_x + 1 - block_x) / 4;
-                for (index, cell) in cells.iter().enumerate() {
-                    let (row, col) = (top / 4 + index / width, block_x / 4 + index % width);
-                    classes[row * mi_cols + col] = cell.class;
+                for (index, &class) in cells.iter().enumerate() {
+                    let (row, col) = (top / 4 + index / cell_cols, block_x / 4 + index % cell_cols);
+                    classes[row * mi_cols + col] = class;
                 }
             }
         }

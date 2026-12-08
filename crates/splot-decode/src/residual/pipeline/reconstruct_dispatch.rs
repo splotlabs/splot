@@ -17,7 +17,6 @@ use super::RectLumaPlan;
 
 use super::{ResidualPlanePlan, ResidualReconstructionPlan};
 
-/// AV2 section 7.13.2 `MI_SIZE`: the 4x4 prediction-unit edge tested by `not4x4`.
 const MI_SIZE: usize = 4;
 
 #[derive(Clone, Copy)]

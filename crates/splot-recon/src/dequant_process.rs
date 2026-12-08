@@ -2,28 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 § 7.14.4 dequantization process.
-//!
-//! This module dequantizes coded transform coefficients (`Quant`) into the
-//! `Dequant` array consumed by the § 7.15.4 inverse transform
-//! ([`07-decoding-process.md`](../../../docs/spec/av2/1.0.0/07-decoding-process.md)
-//! `#s-7-14-4`). It provides the per-coefficient core (steps 3-8) and a
-//! transform-block helper that selects the DC quantizer for the `(0, 0)`
-//! coefficient and the AC quantizer otherwise.
-//!
-//! Feature tracking: `RECON-DEQUANT-PROCESS`.
-//!
-//! Scope: the dequantization arithmetic over a caller-resolved per-coefficient
-//! quantizer `q2` and the dequant denominator `dq_denom = 1 << shift`, plus the
-//! § 7.14.4 step-2 quantization-matrix weighting for the built-in
-//! `Quantizer_Matrix` (the `quantization_matrix_weight` lookup and the
-//! `qm_weighted_quantizer` `Round2(q * m, 5)`). The caller resolves `q2` (the
-//! § 7.14.2 [`dc_quantizer`](crate::dc_quantizer) /
-//! [`ac_quantizer`](crate::ac_quantizer) value, optionally passed through
-//! `qm_weighted_quantizer`) and `dq_denom` (the § 7.14.4 `shift` derivation,
-//! including the `allow_tcq` adjustment). The `useQm` / `useUserQm` / `segLvl`
-//! gating, the `shift` / `useFsc` derivation, and the adjusted-size handling
-//! beyond the `Min(32, ·)` block are caller-resolved. User-defined `UserQm`
-//! planes are carried by [`QmDequant`] when `useUserQm` is true.
 
 use std::sync::Arc;
 
@@ -42,27 +20,13 @@ mod cctx;
 
 pub use cctx::{CCTX_MTX, dequantize_cctx_pair_with};
 
-/// Maximum dequantized transform-block side (§ 7.14.4 `Min(32, Tx_Width/Height)`).
 const MAX_DEQUANT_DIM: usize = 32;
 
-/// AV2 § 3 `QUANT_TABLE_BITS`: the number of low bits discarded from the
-/// quantizer product before the denominator divide.
 const QUANT_TABLE_BITS: u32 = 3;
 
-/// AV2 § 7.14.4 quantization-matrix weight shift: `q2 = Round2(q * m, 5)`.
 const QM_WEIGHT_SHIFT: u32 = 5;
 
 /// AV2 § 7.14.4 per-coefficient dequantization (steps 3-8).
-///
-/// `quant_coeff` is the coded coefficient `Quant[i][j]`, `q2` is the resolved
-/// per-coefficient quantizer (the § 7.14.2 DC/AC quantizer, optionally
-/// quantization-matrix-weighted `Round2(q * m, 5)`), and `dq_denom` is
-/// `1 << shift`. The result is
-/// `Clip3(-(1 << (7 + BitDepth)), (1 << (7 + BitDepth)) - 1, sign * (Round2(Abs(qc) * q2 & 0xFFFFFF, QUANT_TABLE_BITS) / dq_denom))`.
-///
-/// The computation is total and panic-free: only the product's low 24 bits are
-/// normative, so wrapping `u32` multiplication computes them exactly;
-/// `unsigned_abs` handles `i32::MIN`, and a zero `dq_denom` is treated as 1.
 #[must_use]
 pub fn dequant_coefficient(quant_coeff: i32, q2: u32, dq_denom: u32, bit_depth: BitDepth) -> i32 {
     let sign = if quant_coeff < 0 { -1 } else { 1 };
@@ -73,67 +37,49 @@ pub fn dequant_coefficient(quant_coeff: i32, q2: u32, dq_denom: u32, bit_depth: 
     dq2.clamp(-bound, bound - 1)
 }
 
-/// Caller-resolved parameters for the AV2 § 7.14.4 transform-block
-/// dequantization (the non-quantization-matrix path).
-///
-/// `tx_width` / `tx_height` are the dequantized block dimensions
-/// `Min(32, Tx_Width[txSz])` / `Min(32, Tx_Height[txSz])`, each 4, 8, 16, or 32.
-/// `dc_quant` / `ac_quant` are the § 7.14.2 DC/AC quantizers and `dq_denom` is
-/// `1 << shift`.
+/// Caller-resolved parameters for the AV2 § 7.14.4 transform-block dequantization (the non-quantization-matrix path).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DequantBlockParams {
     /// DC quantizer for the `(0, 0)` coefficient (`get_dc_quant`).
     pub dc_quant: u32,
     /// AC quantizer for every non-DC coefficient (`get_ac_quant`).
     pub ac_quant: u32,
-    /// Dequantized block width `Min(32, Tx_Width[txSz])` (4, 8, 16, or 32).
+    /// Dequantized block width `Min(32, Tx_Width`txSz`)` (4, 8, 16, or 32).
     pub tx_width: usize,
-    /// Dequantized block height `Min(32, Tx_Height[txSz])` (4, 8, 16, or 32).
+    /// Dequantized block height `Min(32, Tx_Height`txSz`)` (4, 8, 16, or 32).
     pub tx_height: usize,
     /// Dequant denominator `1 << shift`.
     pub dq_denom: u32,
     /// Active decoded bit depth.
     pub bit_depth: BitDepth,
-    /// § 7.14.4 built-in quantization-matrix weighting (`useQm`). When `Some`, each
-    /// coefficient's quantizer `q` is replaced by `q2 = Round2(q * m, 5)`, where `m`
-    /// is the `Quantizer_Matrix` weight at the coefficient's position. `None` is the
-    /// flat path (`useQm == 0`).
+    /// § 7.14.4 built-in quantization-matrix weighting (`useQm`).
     pub qm: Option<QmDequant>,
 }
 
-/// Frame-level § 7.14.4 built-in quantization-matrix levels, carried on the decode
-/// workspace when `using_qmatrix == 1`. `levels_gt8[plane]` is `qm_y/u/v[0]` (the
-/// `segLvl` used when `tw > 8 || th > 8`); `levels_le8[segment_id][plane]` is
-/// `SegQMLevel[plane][segment_id]` (used otherwise). The per-block `segLvl` /
-/// `useQm` / `Qm_Offset` are resolved from these by the transform-block dequant.
+/// Frame-level § 7.14.4 built-in quantization-matrix levels, carried on the decode workspace when `using_qmatrix == 1`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QmFrameLevels {
-    /// `qm_y[0]`, `qm_u[0]`, `qm_v[0]` (Y/U/V), used when `tw > 8 || th > 8`.
+    /// `qm_y`0`, `qm_u`0`, `qm_v`0` (Y/U/V), used when `tw > 8 || th > 8`.
     pub levels_gt8: [u8; 3],
-    /// `SegQMLevel[Y/U/V][segment_id]`, indexed as `[segment_id][plane]`.
+    /// `SegQMLevelY/U/V`, indexed as `segment_id`.
     pub levels_le8: [[u8; 3]; 16],
 }
 
-/// § 7.14.4 built-in quantization-matrix selection for a transform block, resolved
-/// by the caller from `segLvl`, `plane`, and `txSz`. Applied per coefficient by
-/// [`dequantize_block_with`] via [`quantization_matrix_weight`].
+/// § 7.14.4 built-in quantization-matrix selection for a transform block, resolved by the caller from `segLvl`, `plane`, and `txSz`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QmDequant {
     /// `segLvl` quantization-matrix level (`< NUM_CUSTOM_QMS`).
     pub seg_level: usize,
     /// `plane > 0` (chroma selects the second `Quantizer_Matrix` plane row).
     pub plane_is_chroma: bool,
-    /// Caller-resolved `Qm_Offset[txSz]` (from `splot_tables` `QM_OFFSET`).
+    /// Caller-resolved `Qm_Offset`txSz` (from `splot_tables` `QM_OFFSET`).
     pub qm_offset: usize,
-    /// § 7.14.4 `UserQm[segLvl][t][plane]`, selected by the caller for transform
-    /// shape `t`. `None` selects the generated default quantizer matrix.
+    /// § 7.14.4 `UserQmsegLvl`plane`, selected by the caller for transform shape `t`.
     pub user: Option<QmUserPlane>,
 }
 
 impl QmDequant {
-    /// The built-in `Quantizer_Matrix` weights of the first `len` raster
-    /// coefficients of the block, `None` for a user matrix or a region the
-    /// table does not cover.
+    /// The built-in `Quantizer_Matrix` weights of the first `len` raster coefficients of the block, `None` for a user matrix or a region the table does not cover.
     #[must_use]
     pub fn built_in_weights(&self, len: usize) -> Option<&'static [u8]> {
         if self.user.is_some() {
@@ -155,21 +101,6 @@ pub struct QmUserPlane {
     pub values: Arc<[u8]>,
 }
 
-/// AV2 § 7.14.4 dequantization over a `tx_width * tx_height` row-major transform
-/// block, selecting `dc_quant` for the DC coefficient `(0, 0)` and `ac_quant`
-/// for every other coefficient (the non-quantization-matrix path), writing the
-/// `Dequant` block into `out`.
-///
-/// `quant` may stop early, at the last coded coefficient: the missing tail is
-/// zero, and dequantizes to zero. Only the rows that `quant` reaches are written
-/// (a partial last row is completed with zeros); the returned length is that
-/// whole-row prefix of `out`, and the rest of `out` is left untouched.
-///
-/// # Errors
-/// Returns [`ReconError::InvalidDequantBlockShape`] if `tx_width` / `tx_height`
-/// are not each 4/8/16/32, and [`ReconError::DequantBlockLengthMismatch`] if
-/// `quant` is longer than `tx_width * tx_height` or `out` is not exactly that
-/// long.
 #[cfg(test)]
 pub(crate) fn dequantize_block(
     params: &DequantBlockParams,
@@ -179,14 +110,9 @@ pub(crate) fn dequantize_block(
     dequantize_block_with(crate::test_backend(), params, quant, out)
 }
 
-/// AV2 § 7.14.4 dequantization over a `tx_width * tx_height` row-major transform
-/// block using caller-selected `backend`.
-///
+/// AV2 § 7.14.4 dequantization over a `tx_width * tx_height` row-major transform block using caller-selected `backend`.
 /// # Errors
-/// Returns [`ReconError::InvalidDequantBlockShape`] if `tx_width` / `tx_height`
-/// are not each 4/8/16/32, and [`ReconError::DequantBlockLengthMismatch`] if
-/// `quant` is longer than `tx_width * tx_height` or `out` is not exactly that
-/// long.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
 pub fn dequantize_block_with(
     backend: SimdBackend,
@@ -199,8 +125,6 @@ pub fn dequantize_block_with(
     Ok(written)
 }
 
-/// Validates a § 7.14.4 block of `quant_len` coded coefficients and returns
-/// the length of the whole rows they reach.
 fn dequant_block_prefix(
     params: &DequantBlockParams,
     quant_len: usize,
@@ -208,45 +132,27 @@ fn dequant_block_prefix(
 ) -> Result<usize> {
     let (tx_width, tx_height) = (params.tx_width, params.tx_height);
     if !matches!(tx_width, 4 | 8 | 16 | 32) || !matches!(tx_height, 4 | 8 | 16 | 32) {
-        return Err(ReconError::InvalidDequantBlockShape {
-            tx_width,
-            tx_height,
+        return Err(ReconError::InvalidParameter {
+            context: "InvalidDequantBlockShape",
         });
     }
     debug_assert!(tx_width <= MAX_DEQUANT_DIM && tx_height <= MAX_DEQUANT_DIM);
     let expected = tx_width * tx_height;
     if quant_len > expected || out_len != expected {
-        return Err(ReconError::DequantBlockLengthMismatch {
-            expected,
-            quant_len,
-            out_len,
+        return Err(ReconError::BufferLengthMismatch {
+            expected: 0,
+            actual: 0,
         });
     }
     if !params.dq_denom.max(1).is_power_of_two() {
-        return Err(ReconError::InvalidDequantDenominator {
-            dq_denom: params.dq_denom,
+        return Err(ReconError::InvalidParameter {
+            context: "InvalidDequantDenominator",
         });
     }
     Ok(quant_len.next_multiple_of(tx_width))
 }
 
-/// Dequantizes `quant` into `out`, the whole rows it reaches, with the
-/// § 7.14.4 quantizer carried in registers, eight coefficients a group, for a
-/// power-of-two `dq_denom`.
-///
-/// Every coefficient but `(0, 0)` takes `ac_quant`, so the first lane group
-/// takes `dc_quant` in lane 0 and the rest `ac_quant` throughout, each
-/// weighted by its quantization-matrix row under `useQm` — the values the
-/// per-coefficient [`dequant_coefficient`] writes, in the same slots. The
-/// group that `quant` ends in loads zero-padded. Whole rows of 4, 8, 16 or 32
-/// end on a group or on half of one, which stores its low four lanes; the
-/// groups of the row past `quant` are zero. A row holds at most
-/// `MAX_DEQUANT_DIM / 8` groups, and the loop over them is counted to keep the
-/// zero stores inline: an open one compiles to `memset`.
-#[expect(
-    clippy::inline_always,
-    reason = "measured § 7.14.4 dequantization hot path"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn dequantize_groups<S: Simd>(
     simd: S,
@@ -273,26 +179,17 @@ fn dequantize_groups<S: Simd>(
     };
     if let Some((first, zeros)) = rest.split_first_mut() {
         *first = last.into();
-        let mut zeros = zeros.iter_mut();
-        for _ in 1..MAX_DEQUANT_DIM / 8 {
-            if let Some(out) = zeros.next() {
-                *out = [0; 8];
-            }
+        for z in zeros.iter_mut().take(MAX_DEQUANT_DIM / 8 - 1) {
+            *z = [0; 8];
         }
-        debug_assert!(zeros.next().is_none() && out_half.is_empty());
+        debug_assert!(out_half.is_empty());
     } else if let Ok(half) = <&mut [i32; 4]>::try_from(out_half) {
         *half = simd.split_i32x8(last).0.into();
     }
     Ok(())
 }
 
-/// The § 7.14.4 quantizers of the `len <= 8` coefficients of lane group
-/// `group`: `dc_quant` for coefficient `(0, 0)` and `ac_quant` for the rest,
-/// each weighted by its quantization-matrix weight under `useQm`.
-#[expect(
-    clippy::inline_always,
-    reason = "measured § 7.14.4 dequantization hot path"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn group_quantizers<S: Simd>(
     simd: S,
@@ -313,10 +210,6 @@ fn group_quantizers<S: Simd>(
     Ok(qm_weighted_lanes(simd, base, weights))
 }
 
-/// The § 7.14.4 quantization-matrix weights of the `len <= 8` coefficients
-/// from raster index `start`, zero past them: a slice of the built-in
-/// `Quantizer_Matrix` row, or the per-coefficient lookup of a user matrix
-/// (and of a built-in row the table does not cover, to report its error).
 #[inline]
 fn qm_weights<S: Simd>(
     simd: S,
@@ -362,24 +255,12 @@ fn qm_weights<S: Simd>(
         let (row, col) = (index / tx_width, index % tx_width);
         *weight = match &qm.user {
             Some(user) => user_quantization_matrix_weight(user, row, col, tx_width, tx_height)?,
-            None => quantization_matrix_weight(&QmWeightIndex {
-                seg_level: qm.seg_level,
-                plane_is_chroma: qm.plane_is_chroma,
-                qm_offset: qm.qm_offset,
-                row,
-                col,
-                tx_width,
-                tx_height,
-            })?,
+            None => quantization_matrix_weight(qm, row, col, tx_width, tx_height)?,
         };
     }
     Ok(i32x8::load_array(simd, weights))
 }
 
-/// [`qm_weighted_quantizer`] of eight lanes, `Round2(q * m, 5)` saturating
-/// at `u32::MAX`, for weights below `2^16`: with `q = qh * 2^16 + ql` the
-/// result is `qh * m * 2^11 + Round2(ql * m, 5)`, and every product fits
-/// `u32`. A negative weight counts as zero, as the clamp does.
 #[inline]
 fn qm_weighted_lanes<S: Simd>(simd: S, q: u32x8<S>, m: i32x8<S>) -> u32x8<S> {
     splot_core::in_scope!(simd, {
@@ -394,12 +275,7 @@ fn qm_weighted_lanes<S: Simd>(simd: S, q: u32x8<S>, m: i32x8<S>) -> u32x8<S> {
     })
 }
 
-/// [`dequant_coefficient`] of eight lanes with per-lane quantizers `q2`, a
-/// power-of-two `dq_denom` of `1 << denom_shift` and the clamp bound.
-#[expect(
-    clippy::inline_always,
-    reason = "measured § 7.14.4 dequantization hot path"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(crate) fn dequant_lanes<S: Simd>(
     simd: S,
@@ -426,7 +302,7 @@ fn user_quantization_matrix_weight(
     tx_width: usize,
     tx_height: usize,
 ) -> Result<i32> {
-    let (user_row, user_col) = if tx_width == tx_height {
+    let (r, c) = if tx_width == tx_height {
         (
             row.saturating_mul(8) / tx_height,
             col.saturating_mul(8) / tx_width,
@@ -434,111 +310,37 @@ fn user_quantization_matrix_weight(
     } else {
         (row, col)
     };
-    let position = user_row
-        .checked_mul(user.width)
-        .and_then(|base| base.checked_add(user_col))
-        .ok_or(ReconError::InvalidQuantizerMatrixIndex {
-            seg_level: 0,
-            qm_offset: 0,
-            position: usize::MAX,
-        })?;
-    if user_row >= user.height || user_col >= user.width {
-        return Err(ReconError::InvalidQuantizerMatrixIndex {
-            seg_level: 0,
-            qm_offset: 0,
-            position,
-        });
-    }
-    user.values.get(position).copied().map(i32::from).ok_or(
-        ReconError::InvalidQuantizerMatrixIndex {
-            seg_level: 0,
-            qm_offset: 0,
-            position,
-        },
-    )
+    let pos = (r < user.height && c < user.width)
+        .then(|| r.checked_mul(user.width)?.checked_add(c))
+        .flatten();
+    pos.and_then(|pos| user.values.get(pos).copied())
+        .map(i32::from)
+        .ok_or(ReconError::InvalidParameter {
+            context: "InvalidQuantizerMatrixIndex",
+        })
 }
 
-/// Caller-resolved indices for the § 7.14.4 built-in quantization-matrix weight
-/// lookup `Quantizer_Matrix[seg_level][plane > 0][qm_offset + row * tx_width + col]`.
-///
-/// Every field is resolved by the caller from a single `txSz`, matching the
-/// crate-wide "caller resolves the spec dimensions" contract used by the § 7.15
-/// inverse-transform primitives (which take `Tx_Width_Log2` / `Tx_Height_Log2`
-/// rather than `txSz`, since `splot-recon` does not depend on the § 9.2
-/// conversion tables in `splot-core`). `qm_offset`, `tx_width`, and `tx_height`
-/// are therefore derived together — `Qm_Offset[txSz]`,
-/// `Min(32, Tx_Width[txSz])`, and `Min(32, Tx_Height[txSz])` — so the region
-/// offset and the row stride cannot disagree.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct QmWeightIndex {
-    /// `segLvl` quantization-matrix segment level (`0..NUM_CUSTOM_QMS`).
-    pub seg_level: usize,
-    /// `plane > 0` (chroma selects the second `Quantizer_Matrix` plane row).
-    pub plane_is_chroma: bool,
-    /// Caller-resolved `Qm_Offset[txSz]`: the start of `txSz`'s region in the
-    /// flattened `Quantizer_Matrix` row (from `splot_tables` `QM_OFFSET`).
-    pub qm_offset: usize,
-    /// Coefficient row `i` (must be `< tx_height`).
-    pub row: usize,
-    /// Coefficient column `j` (must be `< tx_width`).
-    pub col: usize,
-    /// Dequantized block width `tw = Min(32, Tx_Width[txSz])`, the row stride.
-    pub tx_width: usize,
-    /// Dequantized block height `th = Min(32, Tx_Height[txSz])`.
-    pub tx_height: usize,
-}
-
-/// AV2 § 7.14.4 built-in quantization-matrix weight `m`
-/// (`Quantizer_Matrix[segLvl][plane > 0][Qm_Offset[txSz] + i * tw + j]`), the
-/// non-`UserQm` path.
-///
-/// The coefficient `(row, col)` must lie inside the selected transform's
-/// `tx_width * tx_height` sub-block, so a coordinate outside the transform is
-/// rejected rather than silently reading a neighbouring transform's weight.
-/// Because `qm_offset` (the region start) and `tx_width` (the row stride) are
-/// resolved from the same `txSz` by the caller, the flattened index stays inside
-/// the intended region; the final matrix-row bound is a defensive backstop.
-///
-/// # Errors
-/// Returns [`ReconError::InvalidQuantizerMatrixIndex`] if `row` / `col` are
-/// outside the `tx_width * tx_height` sub-block, or if `seg_level` or the derived
-/// position is out of range for the generated `Quantizer_Matrix`.
-pub fn quantization_matrix_weight(index: &QmWeightIndex) -> Result<i32> {
-    if index.row >= index.tx_height || index.col >= index.tx_width {
-        return Err(ReconError::InvalidQuantizerMatrixIndex {
-            seg_level: index.seg_level,
-            qm_offset: index.qm_offset,
-            position: index
-                .qm_offset
-                .saturating_add(index.row.saturating_mul(index.tx_width))
-                .saturating_add(index.col),
-        });
-    }
-    let level =
-        QUANTIZER_MATRIX
-            .get(index.seg_level)
-            .ok_or(ReconError::InvalidQuantizerMatrixIndex {
-                seg_level: index.seg_level,
-                qm_offset: index.qm_offset,
-                position: 0,
-            })?;
-    let plane = &level[usize::from(index.plane_is_chroma)];
-    let position = index
+fn quantization_matrix_weight(
+    qm: &QmDequant,
+    row: usize,
+    col: usize,
+    tx_width: usize,
+    tx_height: usize,
+) -> Result<i32> {
+    let pos = qm
         .qm_offset
-        .saturating_add(index.row.saturating_mul(index.tx_width))
-        .saturating_add(index.col);
-    plane.get(position).map(|&weight| i32::from(weight)).ok_or(
-        ReconError::InvalidQuantizerMatrixIndex {
-            seg_level: index.seg_level,
-            qm_offset: index.qm_offset,
-            position,
-        },
-    )
+        .saturating_add(row.saturating_mul(tx_width))
+        .saturating_add(col);
+    (row < tx_height && col < tx_width)
+        .then(|| QUANTIZER_MATRIX.get(qm.seg_level)?[usize::from(qm.plane_is_chroma)].get(pos))
+        .flatten()
+        .map(|&weight| i32::from(weight))
+        .ok_or(ReconError::InvalidParameter {
+            context: "InvalidQuantizerMatrixIndex",
+        })
 }
 
-/// AV2 § 7.14.4 step 2 quantization-matrix-weighted quantizer
-/// `q2 = Round2(q * m, 5)`, computed in `i64` and clamped into `u32` so it is
-/// total (the built-in `Quantizer_Matrix` weights are non-negative).
+/// AV2 § 7.14.4 step 2 quantization-matrix-weighted quantizer `q2 = Round2(q * m, 5)`, computed in `i64` and clamped into `u32` so it is total (the built-in `Quantizer_Matrix` weights are non-negative).
 #[must_use]
 pub fn qm_weighted_quantizer(q: u32, m: i32) -> u32 {
     let product = i64::from(q) * i64::from(m);
@@ -552,61 +354,7 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn dequant_coefficient_applies_round2_mask_and_denom() {
-        assert_eq!(dequant_coefficient(4, 16, 1, BitDepth::Eight), 8);
-        assert_eq!(dequant_coefficient(-4, 16, 1, BitDepth::Eight), -8);
-        assert_eq!(dequant_coefficient(0, 16, 1, BitDepth::Eight), 0);
-    }
-
-    #[test]
-    fn dequant_coefficient_divides_by_dq_denom() {
-        assert_eq!(dequant_coefficient(8, 16, 4, BitDepth::Eight), 4);
-    }
-
-    #[test]
-    fn dequant_coefficient_masks_to_24_bits() {
-        assert_eq!(dequant_coefficient(4096, 4096, 1, BitDepth::Eight), 0);
-        assert_eq!(dequant_coefficient(0x100_0008, 1, 1, BitDepth::Eight), 1);
-    }
-
-    #[test]
-    fn dequant_coefficient_clips_to_bit_depth_bound() {
-        let max = dequant_coefficient(0xFF_FFFF, 1, 1, BitDepth::Eight);
-        assert_eq!(max, 32767);
-        let min = dequant_coefficient(-0xFF_FFFF, 1, 1, BitDepth::Eight);
-        assert_eq!(min, -32768);
-        let wide = dequant_coefficient(0xFF_FFFF, 1, 1, BitDepth::Ten);
-        assert_eq!(wide, 131_071);
-    }
-
-    #[test]
-    fn dequant_coefficient_is_total_for_extreme_inputs() {
-        let _ = dequant_coefficient(i32::MIN, u32::MAX, 0, BitDepth::Eight);
-        let _ = dequant_coefficient(i32::MAX, u32::MAX, 8, BitDepth::Ten);
-    }
-
-    #[test]
-    fn dequantize_block_uses_dc_quant_for_origin_and_ac_elsewhere() {
-        let quant = [1i32; 16];
-        let mut out = [0i32; 16];
-        let params = DequantBlockParams {
-            dc_quant: 16,
-            ac_quant: 32,
-            tx_width: 4,
-            tx_height: 4,
-            dq_denom: 1,
-            bit_depth: BitDepth::Eight,
-            qm: None,
-        };
-        dequantize_block(&params, &quant, &mut out).unwrap();
-        assert_eq!(out[0], 2, "DC coefficient uses dc_quant");
-        for (idx, &v) in out.iter().enumerate().skip(1) {
-            assert_eq!(v, 4, "AC coefficient {idx} uses ac_quant");
-        }
-    }
-
-    fn params(tx_width: usize, tx_height: usize) -> DequantBlockParams {
+    fn mk_params(tx_width: usize, tx_height: usize) -> DequantBlockParams {
         DequantBlockParams {
             dc_quant: 1,
             ac_quant: 1,
@@ -618,330 +366,256 @@ mod tests {
         }
     }
 
-    /// A 4x4 luma block (`TX_4X4`, `Qm_Offset == 0`) at qm level 0: each output must
-    /// equal the § 7.14.4 `Round2(q * m, 5)` weighted quantizer for that position's
-    /// weight, not the flat dc/ac quantizer.
+    pub(super) fn reference_dequantize(p: &DequantBlockParams, quant: &[i32]) -> Result<Vec<i32>> {
+        let (tw, th) = (p.tx_width, p.tx_height);
+        quant
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                let base_q = if i == 0 { p.dc_quant } else { p.ac_quant };
+                let q2 = match &p.qm {
+                    Some(qm) => {
+                        let m = match &qm.user {
+                            Some(u) => user_quantization_matrix_weight(u, i / tw, i % tw, tw, th)?,
+                            None => quantization_matrix_weight(qm, i / tw, i % tw, tw, th)?,
+                        };
+                        qm_weighted_quantizer(base_q, m)
+                    }
+                    None => base_q,
+                };
+                Ok(dequant_coefficient(c, q2, p.dq_denom, p.bit_depth))
+            })
+            .collect()
+    }
+
     #[test]
-    fn dequantize_block_applies_qm_weight_per_coefficient() {
-        let quant = [1i32; 16];
+    fn scalar_dequant_qm_and_validation_invariants() {
+        for (c, q, d, bd, want) in [
+            (4, 16, 1, BitDepth::Eight, 8),
+            (-4, 16, 1, BitDepth::Eight, -8),
+            (0, 16, 1, BitDepth::Eight, 0),
+            (8, 16, 4, BitDepth::Eight, 4),
+            (4096, 4096, 1, BitDepth::Eight, 0),
+            (0x100_0008, 1, 1, BitDepth::Eight, 1),
+            (0xFF_FFFF, 1, 1, BitDepth::Eight, 32767),
+            (-0xFF_FFFF, 1, 1, BitDepth::Eight, -32768),
+            (0xFF_FFFF, 1, 1, BitDepth::Ten, 131_071),
+        ] {
+            assert_eq!(dequant_coefficient(c, q, d, bd), want);
+        }
+        let _ = (
+            dequant_coefficient(i32::MIN, u32::MAX, 0, BitDepth::Eight),
+            dequant_coefficient(i32::MAX, u32::MAX, 8, BitDepth::Ten),
+            qm_weighted_quantizer(u32::MAX, i32::MAX),
+        );
+        assert_eq!(
+            (
+                qm_weighted_quantizer(8, 64),
+                qm_weighted_quantizer(40, 32),
+                qm_weighted_quantizer(100, 0)
+            ),
+            (16, 40, 0)
+        );
+
         let mut out = [0i32; 16];
-        let params = DequantBlockParams {
+        dequantize_block(
+            &DequantBlockParams {
+                dc_quant: 16,
+                ac_quant: 32,
+                ..mk_params(4, 4)
+            },
+            &[1; 16],
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!((out[0], &out[1..]), (2, &[4; 15][..]));
+
+        let qm = QmDequant {
+            seg_level: 0,
+            plane_is_chroma: false,
+            qm_offset: QM_OFFSET[0] as usize,
+            user: None,
+        };
+        let qp = DequantBlockParams {
             dc_quant: 40,
             ac_quant: 40,
-            tx_width: 4,
-            tx_height: 4,
-            dq_denom: 1,
-            bit_depth: BitDepth::Eight,
-            qm: Some(QmDequant {
-                seg_level: 0,
-                plane_is_chroma: false,
-                qm_offset: QM_OFFSET[0] as usize,
-                user: None,
-            }),
+            qm: Some(qm.clone()),
+            ..mk_params(4, 4)
         };
-        dequantize_block(&params, &quant, &mut out).unwrap();
-        for i in 0..4 {
-            for j in 0..4 {
-                let m = quantization_matrix_weight(&QmWeightIndex {
-                    seg_level: 0,
-                    plane_is_chroma: false,
-                    qm_offset: QM_OFFSET[0] as usize,
-                    row: i,
-                    col: j,
-                    tx_width: 4,
-                    tx_height: 4,
-                })
-                .unwrap();
-                let q2 = qm_weighted_quantizer(40, m);
-                let expected = dequant_coefficient(1, q2, 1, BitDepth::Eight);
-                assert_eq!(out[i * 4 + j], expected, "qm weight at ({i},{j})");
-            }
-        }
+        dequantize_block(&qp, &[1; 16], &mut out).unwrap();
         assert_eq!(
-            out[0],
-            dequant_coefficient(1, 40, 1, BitDepth::Eight),
-            "top-left weight 32 is identity"
+            out.as_slice(),
+            reference_dequantize(&qp, &[1; 16]).unwrap().as_slice()
         );
-        assert_ne!(
-            out[15], out[0],
-            "a non-identity qm weight changes the dequant"
-        );
-    }
+        assert_ne!(out[15], out[0]);
 
-    /// The per-coefficient § 7.14.4 oracle of [`dequantize_groups`].
-    pub(super) fn reference_dequantize(
-        params: &DequantBlockParams,
-        quant: &[i32],
-    ) -> Result<Vec<i32>> {
-        let (tw, th) = (params.tx_width, params.tx_height);
-        let mut out = vec![0; quant.len()];
-        for (idx, (slot, &coeff)) in out.iter_mut().zip(quant).enumerate() {
-            let (row, col) = (idx / tw, idx % tw);
-            let base_q = if idx == 0 {
-                params.dc_quant
-            } else {
-                params.ac_quant
-            };
-            let q2 = match &params.qm {
-                Some(qm) => {
-                    let m = match &qm.user {
-                        Some(user) => user_quantization_matrix_weight(user, row, col, tw, th)?,
-                        None => quantization_matrix_weight(&QmWeightIndex {
-                            seg_level: qm.seg_level,
-                            plane_is_chroma: qm.plane_is_chroma,
-                            qm_offset: qm.qm_offset,
-                            row,
-                            col,
-                            tx_width: tw,
-                            tx_height: th,
-                        })?,
-                    };
-                    qm_weighted_quantizer(base_q, m)
-                }
-                None => base_q,
-            };
-            *slot = dequant_coefficient(coeff, q2, params.dq_denom, params.bit_depth);
+        assert_eq!(
+            quantization_matrix_weight(&qm, 0, 0, 4, 4).unwrap(),
+            i32::from(QUANTIZER_MATRIX[0][0][0])
+        );
+        assert_eq!(
+            quantization_matrix_weight(
+                &QmDequant {
+                    plane_is_chroma: true,
+                    ..qm.clone()
+                },
+                0,
+                0,
+                4,
+                4
+            )
+            .unwrap(),
+            i32::from(QUANTIZER_MATRIX[0][1][0])
+        );
+        let off = QM_OFFSET[1] as usize;
+        assert_eq!(
+            quantization_matrix_weight(
+                &QmDequant {
+                    qm_offset: off,
+                    ..qm.clone()
+                },
+                1,
+                2,
+                8,
+                8
+            )
+            .unwrap(),
+            i32::from(QUANTIZER_MATRIX[0][0][off + 10])
+        );
+        for (q, r, c) in [
+            (
+                &QmDequant {
+                    seg_level: 99,
+                    ..qm.clone()
+                },
+                0,
+                0,
+            ),
+            (&qm, 4, 0),
+            (&qm, 0, 4),
+        ] {
+            assert!(matches!(
+                quantization_matrix_weight(q, r, c, 4, 4),
+                Err(ReconError::InvalidParameter { .. })
+            ));
         }
-        Ok(out)
+        assert!(matches!(
+            dequantize_block(
+                &DequantBlockParams {
+                    dq_denom: 3,
+                    ..mk_params(4, 4)
+                },
+                &[7; 16],
+                &mut out
+            ),
+            Err(ReconError::InvalidParameter { .. })
+        ));
+        assert!(matches!(
+            dequantize_block(&mk_params(5, 4), &[0; 20], &mut [0; 20]),
+            Err(ReconError::InvalidParameter { .. })
+        ));
+        assert!(matches!(
+            dequantize_block(&mk_params(4, 4), &[0; 17], &mut out),
+            Err(ReconError::BufferLengthMismatch { .. })
+        ));
     }
 
-    /// The lane groups must reproduce the per-coefficient oracle exactly for
-    /// every block shape, bit depth and `dq_denom` shift, flat and under a
-    /// built-in or user quantization matrix, over randomized coefficients
-    /// including the `i32` extremes and huge quantizers, for every length of
-    /// the last group and the zero rest of its row; a matrix lookup past the
-    /// table reports the oracle's first error.
     #[test]
     fn lane_groups_match_the_per_coefficient_reference() {
         let selected = crate::kernel_backend::selected_backend().backend();
-        check_lane_groups(selected);
+        let mut backends = vec![selected];
         if let Ok(sse2) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Sse2)
             && sse2.backend() != selected
         {
-            check_lane_groups(sse2.backend());
+            backends.push(sse2.backend());
         }
-    }
-
-    fn check_lane_groups(backend: SimdBackend) {
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        for &bit_depth in &[BitDepth::Eight, BitDepth::Ten] {
-            for &tx_width in &[4usize, 8, 16, 32] {
-                for &tx_height in &[4usize, 8, 16, 32] {
-                    for (dq_shift, matrix) in
-                        (0..4u32).flat_map(|s| (0..5).map(move |matrix| (s, matrix)))
-                    {
-                        let user = QmUserPlane {
-                            width: 8,
-                            height: if tx_width > tx_height { 4 } else { 8 },
-                            values: (0..if matrix == 4 { 17 } else { 64 })
-                                .map(|v| (v * 7 % 255 + 1) as u8)
-                                .collect(),
-                        };
-                        let (seg_level, chroma) = ((next() % 15) as usize, next() % 2 == 1);
-                        let offset = (next() % 2000) as usize;
-                        let qm = |qm_offset: usize, user: Option<QmUserPlane>| {
-                            Some(QmDequant {
-                                seg_level,
-                                plane_is_chroma: chroma,
-                                qm_offset,
-                                user,
-                            })
-                        };
-                        let huge = next() % 4 == 0;
-                        let quantizer = |n: u64| {
-                            if huge {
-                                u32::MAX - (n % 9) as u32
-                            } else {
-                                (n % 8192) as u32 + 1
-                            }
-                        };
-                        let params = DequantBlockParams {
-                            dc_quant: quantizer(next()),
-                            ac_quant: quantizer(next()),
-                            tx_width,
-                            tx_height,
-                            dq_denom: 1 << dq_shift,
-                            bit_depth,
-                            qm: match matrix {
-                                0 => None,
-                                1 => qm(offset, None),
-                                2 => qm(3600 - 13, None),
-                                _ => qm(0, Some(user)),
-                            },
-                        };
-                        let samples = tx_width * tx_height;
-                        let mut quant = vec![0i32; samples];
-                        for (index, slot) in quant.iter_mut().enumerate() {
-                            *slot = match index % 16 {
-                                0 => i32::MIN,
-                                1 => i32::MAX,
-                                2 => 0,
-                                _ => (next() as i32) >> (next() % 24) as i32,
+        for backend in backends {
+            let mut state = 0x2545_f491_4f6c_dd1du64;
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            for bd in [BitDepth::Eight, BitDepth::Ten] {
+                for tw in [4usize, 8, 16, 32] {
+                    for th in [4usize, 8, 16, 32] {
+                        for (dq_shift, matrix) in
+                            (0..4u32).flat_map(|s| (0..5).map(move |m| (s, m)))
+                        {
+                            let user = QmUserPlane {
+                                width: 8,
+                                height: if tw > th { 4 } else { 8 },
+                                values: (0..if matrix == 4 { 17 } else { 64 })
+                                    .map(|v| (v * 7 % 255 + 1) as u8)
+                                    .collect(),
                             };
-                        }
-                        for len in (1..=9).chain([samples - 5, samples]) {
-                            let rows = len.next_multiple_of(tx_width);
-                            let expected =
-                                reference_dequantize(&params, &quant[..len]).map(|mut expected| {
-                                    expected.resize(rows, 0);
-                                    expected
-                                });
-                            let mut actual = vec![i32::MIN; rows];
-                            let got = splot_core::with_simd!(backend, simd => dequantize_groups(simd, &params, &quant[..len], &mut actual));
-                            let label = format!(
-                                "{tx_width}x{tx_height} {bit_depth:?} shift {dq_shift} matrix {matrix} len {len}"
+                            let (seg, ch, off, huge) = (
+                                (next() % 15) as usize,
+                                next() % 2 == 1,
+                                (next() % 2000) as usize,
+                                next() % 4 == 0,
                             );
-                            match expected {
-                                Ok(expected) => {
-                                    got.unwrap();
-                                    assert_eq!(actual, expected, "{label}");
+                            let qf = |n: u64| {
+                                if huge {
+                                    u32::MAX - (n % 9) as u32
+                                } else {
+                                    (n % 8192) as u32 + 1
                                 }
-                                Err(error) => assert_eq!(
-                                    got.unwrap_err().to_string(),
-                                    error.to_string(),
-                                    "{label}"
-                                ),
+                            };
+                            let qm = |qm_offset, user| {
+                                Some(QmDequant {
+                                    seg_level: seg,
+                                    plane_is_chroma: ch,
+                                    qm_offset,
+                                    user,
+                                })
+                            };
+                            let p = DequantBlockParams {
+                                dc_quant: qf(next()),
+                                ac_quant: qf(next()),
+                                tx_width: tw,
+                                tx_height: th,
+                                dq_denom: 1 << dq_shift,
+                                bit_depth: bd,
+                                qm: match matrix {
+                                    0 => None,
+                                    1 => qm(off, None),
+                                    2 => qm(3600 - 13, None),
+                                    _ => qm(0, Some(user)),
+                                },
+                            };
+                            let samples = tw * th;
+                            let quant: Vec<i32> = (0..samples)
+                                .map(|i| match i % 16 {
+                                    0 => i32::MIN,
+                                    1 => i32::MAX,
+                                    2 => 0,
+                                    _ => (next() as i32) >> (next() % 24) as i32,
+                                })
+                                .collect();
+                            for len in (1..=9).chain([samples - 5, samples]) {
+                                let rows = len.next_multiple_of(tw);
+                                let exp = reference_dequantize(&p, &quant[..len]).map(|mut v| {
+                                    v.resize(rows, 0);
+                                    v
+                                });
+                                let mut act = vec![i32::MIN; rows];
+                                let got = splot_core::with_simd!(backend, simd => dequantize_groups(simd, &p, &quant[..len], &mut act));
+                                match exp {
+                                    Ok(e) => {
+                                        got.unwrap();
+                                        assert_eq!(act, e);
+                                    }
+                                    Err(e) => {
+                                        assert_eq!(got.unwrap_err().to_string(), e.to_string());
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
-
-    /// A `dq_denom` that is not the § 7.14.4 `1 << shift` is rejected.
-    #[test]
-    fn dequantize_block_rejects_a_non_power_of_two_denominator() {
-        let params = DequantBlockParams {
-            dq_denom: 3,
-            ..params(4, 4)
-        };
-        let mut out = [0i32; 16];
-        assert!(matches!(
-            dequantize_block(&params, &[7i32; 16], &mut out),
-            Err(ReconError::InvalidDequantDenominator { dq_denom: 3 })
-        ));
-    }
-
-    #[test]
-    fn dequantize_block_rejects_unsupported_shape() {
-        let mut out = [0i32; 20];
-        assert!(matches!(
-            dequantize_block(&params(5, 4), &[0i32; 20], &mut out),
-            Err(ReconError::InvalidDequantBlockShape {
-                tx_width: 5,
-                tx_height: 4
-            })
-        ));
-    }
-
-    #[test]
-    fn dequantize_block_rejects_length_mismatch() {
-        let mut out = [0i32; 16];
-        assert!(matches!(
-            dequantize_block(&params(4, 4), &[0i32; 17], &mut out),
-            Err(ReconError::DequantBlockLengthMismatch {
-                expected: 16,
-                quant_len: 17,
-                out_len: 16
-            })
-        ));
-    }
-
-    #[test]
-    fn qm_weighted_quantizer_applies_round2_shift5() {
-        assert_eq!(qm_weighted_quantizer(8, 64), 16);
-        assert_eq!(qm_weighted_quantizer(40, 32), 40);
-        assert_eq!(qm_weighted_quantizer(100, 0), 0);
-    }
-
-    #[test]
-    fn qm_weighted_quantizer_is_total_for_extreme_inputs() {
-        let _ = qm_weighted_quantizer(u32::MAX, i32::MAX);
-    }
-
-    #[test]
-    fn quantization_matrix_weight_matches_the_generated_table() {
-        let index = QmWeightIndex {
-            seg_level: 0,
-            plane_is_chroma: false,
-            qm_offset: QM_OFFSET[0] as usize,
-            row: 0,
-            col: 0,
-            tx_width: 4,
-            tx_height: 4,
-        };
-        let m = quantization_matrix_weight(&index).unwrap();
-        assert_eq!(m, i32::from(QUANTIZER_MATRIX[0][0][0]));
-        let chroma = QmWeightIndex {
-            plane_is_chroma: true,
-            ..index
-        };
-        assert_eq!(
-            quantization_matrix_weight(&chroma).unwrap(),
-            i32::from(QUANTIZER_MATRIX[0][1][0])
-        );
-        let off = QM_OFFSET[1] as usize;
-        let pos = QmWeightIndex {
-            qm_offset: off,
-            row: 1,
-            col: 2,
-            tx_width: 8,
-            tx_height: 8,
-            ..index
-        };
-        assert_eq!(
-            quantization_matrix_weight(&pos).unwrap(),
-            i32::from(QUANTIZER_MATRIX[0][0][off + pos.row * pos.tx_width + pos.col])
-        );
-    }
-
-    #[test]
-    fn quantization_matrix_weight_rejects_out_of_range_indices() {
-        let bad_level = QmWeightIndex {
-            seg_level: 99,
-            plane_is_chroma: false,
-            qm_offset: QM_OFFSET[0] as usize,
-            row: 0,
-            col: 0,
-            tx_width: 4,
-            tx_height: 4,
-        };
-        assert!(matches!(
-            quantization_matrix_weight(&bad_level),
-            Err(ReconError::InvalidQuantizerMatrixIndex { seg_level: 99, .. })
-        ));
-    }
-
-    #[test]
-    fn quantization_matrix_weight_rejects_coords_outside_the_transform_sub_block() {
-        let outside_row = QmWeightIndex {
-            seg_level: 0,
-            plane_is_chroma: false,
-            qm_offset: QM_OFFSET[0] as usize,
-            row: 4,
-            col: 0,
-            tx_width: 4,
-            tx_height: 4,
-        };
-        assert!(matches!(
-            quantization_matrix_weight(&outside_row),
-            Err(ReconError::InvalidQuantizerMatrixIndex { qm_offset: 0, .. })
-        ));
-        let outside_col = QmWeightIndex {
-            col: 4,
-            row: 0,
-            ..outside_row
-        };
-        assert!(matches!(
-            quantization_matrix_weight(&outside_col),
-            Err(ReconError::InvalidQuantizerMatrixIndex { qm_offset: 0, .. })
-        ));
     }
 }

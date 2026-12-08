@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Basic/PAETH intra prediction primitive.
-//!
-//! Feature tracking: `RECON-INTRA-BASIC-PAETH-PREDICTION`.
 
 use fearless_simd::{Bytes as _, Select as _, Simd, SimdBase, i16x16, u64x4};
 #[cfg(target_arch = "x86_64")]
@@ -12,51 +10,9 @@ use splot_core::simd::SimdBackend;
 
 use crate::KernelSelection;
 use crate::intra_dc_math::{
-    IntraEdgeError, IntraLaneSample, validate_intra_edge_samples, validate_output_shape,
-    validate_sample_type,
+    IntraLaneSample, validate_intra_edge_samples, validate_output_shape, validate_sample_type,
 };
 use crate::{BitDepth, IntraRectBlockSize, ReconError, ReconSample, Result};
-
-/// Edge identifier for PAETH intra prediction inputs.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum IntraPaethEdge {
-    /// Left edge samples.
-    Left,
-    /// Above edge samples.
-    Above,
-    /// Top-left corner sample.
-    TopLeft,
-}
-
-impl IntraPaethEdge {
-    /// Returns a stable human-readable edge name.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Above => "above",
-            Self::TopLeft => "top-left",
-        }
-    }
-}
-
-impl IntraEdgeError for IntraPaethEdge {
-    fn length_mismatch(self, expected: usize, actual: usize) -> ReconError {
-        ReconError::IntraPaethEdgeLengthMismatch {
-            edge: self,
-            expected,
-            actual,
-        }
-    }
-
-    fn sample_out_of_range(self, sample_index: usize, value: u16, max: u16) -> ReconError {
-        ReconError::IntraPaethSampleOutOfRange {
-            edge: self,
-            sample_index,
-            value,
-            max,
-        }
-    }
-}
 
 /// Caller-provided prepared edge samples for AV2 §7.13.2.2 basic prediction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,10 +24,6 @@ pub struct IntraPaethEdges<'a, T: ReconSample> {
 
 impl<'a, T: ReconSample> IntraPaethEdges<'a, T> {
     /// Creates a prepared PAETH edge set.
-    ///
-    /// `top_left` is the sample identified by AV2 §7.13.2.2 as
-    /// `AboveRow[-1]`. Availability and fallback preparation remain outside
-    /// this type and are owned by the broader §7.13.2.1 intra process.
     pub const fn new(left: &'a [T], above: &'a [T], top_left: T) -> Self {
         Self {
             left,
@@ -124,57 +76,9 @@ fn run_paeth<O: IntraLaneSample>(
     });
 }
 
-fn prepare_paeth_inputs<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    edges: IntraPaethEdges<'_, T>,
-    output_len: usize,
-    stride_samples: usize,
-) -> Result<()> {
-    validate_sample_type::<T>(bit_depth)?;
-    validate_intra_edge_samples(IntraPaethEdge::Left, edges.left, size.height(), bit_depth)?;
-    validate_intra_edge_samples(IntraPaethEdge::Above, edges.above, size.width(), bit_depth)?;
-    validate_intra_edge_samples(
-        IntraPaethEdge::TopLeft,
-        core::slice::from_ref(&edges.top_left),
-        1,
-        bit_depth,
-    )?;
-    validate_output_shape(
-        size,
-        output_len,
-        stride_samples,
-        "PAETH intra prediction output buffer length",
-    )?;
-    Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn predict_intra_paeth_rect_into<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    edges: IntraPaethEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_paeth_rect_into_with(
-        crate::test_backend(),
-        KernelSelection::default(),
-        bit_depth,
-        size,
-        edges,
-        output,
-        stride_samples,
-    )
-}
-
-/// Writes rectangular AV2 §7.13.2.2 basic/PAETH prediction into caller storage
-/// using caller-selected `backend` and `kernels`.
-///
+/// Writes rectangular AV2 §7.13.2.2 basic/PAETH prediction into caller storage using caller-selected `backend` and `kernels`.
 /// # Errors
-/// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
-/// wrong edge lengths, out-of-range edge samples, a too-small stride, or a
-/// too-small output buffer.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn predict_intra_paeth_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
     kernels: KernelSelection,
@@ -184,7 +88,17 @@ pub fn predict_intra_paeth_rect_into_with<T: ReconSample>(
     output: &mut [T],
     stride_samples: usize,
 ) -> Result<()> {
-    prepare_paeth_inputs(bit_depth, size, edges, output.len(), stride_samples)?;
+    validate_sample_type::<T>(bit_depth)?;
+    validate_intra_edge_samples(edges.left, size.height(), bit_depth)?;
+    validate_intra_edge_samples(edges.above, size.width(), bit_depth)?;
+    validate_intra_edge_samples(core::slice::from_ref(&edges.top_left), 1, bit_depth)?;
+    validate_output_shape(
+        size,
+        output.len(),
+        stride_samples,
+        "PAETH intra prediction output buffer length",
+    )?;
+    let tl = edges.top_left.to_u16();
     if let (Some(left), Some(above), Some(output)) = (
         T::u16_slice(edges.left),
         T::u16_slice(edges.above),
@@ -196,7 +110,7 @@ pub fn predict_intra_paeth_rect_into_with<T: ReconSample>(
             size,
             left,
             above,
-            edges.top_left.to_u16(),
+            tl,
             output,
             stride_samples,
         );
@@ -213,13 +127,12 @@ pub fn predict_intra_paeth_rect_into_with<T: ReconSample>(
             size,
             left,
             above,
-            edges.top_left.to_u16(),
+            tl,
             output,
             stride_samples,
         );
         return Ok(());
     }
-
     Err(ReconError::SampleTypeUnsupportedBitDepth {
         sample_type: T::TYPE_NAME,
         bit_depth,
@@ -280,14 +193,8 @@ fn paeth_rows<S: Simd, O: IntraLaneSample>(
     }
 }
 
-/// [`paeth_rows`] for a block 32 or 64 wide, 32 lanes a step. The above row
-/// with its distance to the corner and `above - 2 * top_left` are the same
-/// for every row, so they are widened and taken once per block.
 #[cfg(target_arch = "x86_64")]
-#[expect(
-    clippy::inline_always,
-    reason = "must be compiled inside its caller's AVX-512 context"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(crate) fn paeth_rows_wide<S: Simd, O: IntraLaneSample>(
     simd: S,
@@ -322,7 +229,6 @@ pub(crate) fn paeth_rows_wide<S: Simd, O: IntraLaneSample>(
     }
 }
 
-/// One lane group of [`predict_paeth_lanes`].
 #[inline]
 fn paeth_lanes<S: Simd>(above: i16x16<S>, left: i16x16<S>, top_left: i16x16<S>) -> i16x16<S> {
     let p_left = (above - top_left).abs();
@@ -331,6 +237,25 @@ fn paeth_lanes<S: Simd>(above: i16x16<S>, left: i16x16<S>, top_left: i16x16<S>) 
     let take_left = p_left.simd_le(p_top) & p_left.simd_le(p_top_left);
     let take_top = p_top.simd_le(p_top_left);
     take_left.select(left, take_top.select(above, top_left))
+}
+
+#[cfg(test)]
+pub(crate) fn predict_intra_paeth_rect_into<T: ReconSample>(
+    bit_depth: BitDepth,
+    size: IntraRectBlockSize,
+    edges: IntraPaethEdges<'_, T>,
+    output: &mut [T],
+    stride_samples: usize,
+) -> Result<()> {
+    predict_intra_paeth_rect_into_with(
+        SimdBackend::auto().expect("host SIMD backend"),
+        KernelSelection::default(),
+        bit_depth,
+        size,
+        edges,
+        output,
+        stride_samples,
+    )
 }
 
 #[cfg(test)]
@@ -437,11 +362,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraPaethEdgeLengthMismatch {
-                edge: IntraPaethEdge::Left,
-                expected: 8,
-                actual: 4
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert!(matches!(
             predict_intra_paeth_rect_into(
@@ -451,11 +372,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraPaethEdgeLengthMismatch {
-                edge: IntraPaethEdge::Above,
-                expected: 4,
-                actual: 8
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 
@@ -471,12 +388,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraPaethSampleOutOfRange {
-                edge: IntraPaethEdge::Above,
-                sample_index: 2,
-                value: 256,
-                max: 255
-            })
+            Err(ReconError::SampleOutOfRange { .. })
         ));
         assert_eq!(output, [7u16; 32]);
 
@@ -488,12 +400,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraPaethSampleOutOfRange {
-                edge: IntraPaethEdge::TopLeft,
-                sample_index: 0,
-                value: 256,
-                max: 255
-            })
+            Err(ReconError::SampleOutOfRange { .. })
         ));
     }
 
@@ -530,10 +437,7 @@ mod tests {
                 &mut output,
                 3
             ),
-            Err(ReconError::IntraPredictionStrideTooSmall {
-                stride_samples: 3,
-                width: 4
-            })
+            Err(ReconError::StrideTooSmall { .. })
         ));
 
         assert!(matches!(
@@ -544,10 +448,7 @@ mod tests {
                 &mut output,
                 4
             ),
-            Err(ReconError::IntraPredictionOutputTooSmall {
-                expected: 32,
-                actual: 31
-            })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 

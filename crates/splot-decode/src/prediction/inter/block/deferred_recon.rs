@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Owned inter reconstruction commands and consumer-local scratch.
-//!
-//! Feature tracking: `INFRA-DECODE-PARALLEL-STAGES`.
 
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
@@ -52,7 +50,6 @@ pub(super) struct PendingInterCommand {
     pub(super) syntax: InterBlockSyntax,
     pub(super) segment_id: u8,
     pub(super) qindex: u32,
-    /// The leaf's record in the grid the resolve pass publishes into.
     pub(super) leaf: u32,
 }
 
@@ -86,14 +83,11 @@ pub(super) struct InterReconScratch<T: ReconSample> {
     mc: super::super::mc::McScratch,
 }
 
-/// The frame-level facts every inter reconstruction reads, gathered once so the
-/// motion and prediction halves take one argument instead of eight.
 pub(super) struct ReconShared<'a, T: ReconSample> {
     pub(super) tile_offset: ByteOffset,
     pub(super) reference: &'a InterReferenceState<T>,
     pub(super) ref_frame_idx: &'a [u32],
     pub(super) ref_facts: &'a FrameRefFacts,
-    /// The row's reference borrows, taken after its reference admission.
     pub(super) held: super::super::RowReferences<'a, T>,
     pub(super) temporal_context: &'a TemporalMvContext,
     pub(super) sequence: &'a SequenceHeader,
@@ -159,7 +153,6 @@ impl<'a, T: ReconSample> ReconShared<'a, T> {
 }
 
 impl PendingInterCommand {
-    /// The neighbour flags the parser published for this leaf.
     pub(super) fn flag_syntax(&self) -> NeighbourFlagSyntax {
         self.syntax.flag_syntax(self.placed.block.ref_frame0)
     }
@@ -249,9 +242,6 @@ impl PendingInterCommand {
         })
     }
 
-    /// Resolves the leaf's § 7.12 motion. A warp block of a
-    /// `force_integer_mv` frame keeps its stored warp model but predicts by
-    /// translation (`useWarp = 0`, § 7.13.3.14).
     pub(super) fn resolve(&self, state: &mut MvResolutionState<'_>) -> Result<InterReconCommand> {
         let placed = &self.placed;
         let parsed = &placed.block;
@@ -358,12 +348,10 @@ fn inter_motion_evidence(
 }
 
 impl InterReconCommand {
-    /// The placed block this command reconstructs.
     pub(super) const fn placed(&self) -> &PlacedInterBlock {
         &self.placed
     }
 
-    /// Whether § 7.13.3.2 TIP synthesis reconstructs this command.
     pub(super) const fn is_tip(&self) -> bool {
         matches!(self.kind, InterReconKind::Tip { .. })
     }
@@ -504,9 +492,6 @@ impl InterReconCommand {
         )
     }
 
-    /// `(use_refinemv, refinemv_switchable)` of a compound block that refines
-    /// its motion by § 7.13.3.3 refine-MV or § 7.13.3.8 optical flow, which
-    /// [`super::prediction::predict_refined_inter_block`] predicts.
     fn refined(&self) -> Option<(bool, bool)> {
         match self.kind {
             InterReconKind::Compound {
@@ -519,8 +504,6 @@ impl InterReconCommand {
         }
     }
 
-    /// Appends the § 7.22 temporal records of a compound block, from the
-    /// refined `motion` of its units when it refines.
     fn compound_records<T: ReconSample>(
         &self,
         backend: splot_core::simd::SimdBackend,
@@ -541,11 +524,6 @@ impl InterReconCommand {
         )
     }
 
-    /// Derives the block's § 7.22 temporal records (for a refined block from
-    /// the motion it derives into `refined`).
-    ///
-    /// This reads reference samples and writes none, so it is the half a motion
-    /// resolution pass runs ahead of reconstruction.
     fn derive_motion<T: ReconSample>(
         &self,
         backend: splot_core::simd::SimdBackend,
@@ -593,7 +571,6 @@ impl InterReconCommand {
         Ok(())
     }
 
-    /// Reconstructs the samples of a block that does not refine its motion.
     #[expect(clippy::too_many_arguments)]
     fn reconstruct_from_motion<T: ReconSample>(
         &self,
@@ -651,8 +628,6 @@ impl InterReconCommand {
         Ok(())
     }
 
-    /// Reconstructs a § 7.13.3.2 TIP block or a refined compound block in
-    /// one pass, deriving its § 7.22 records unless a motion pass already did.
     #[inline(never)]
     fn reconstruct_unit_block<T: ReconSample>(
         &self,

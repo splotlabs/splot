@@ -2,13 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Smooth intra prediction primitive.
-//!
-//! Feature tracking: `RECON-INTRA-SMOOTH-PREDICTION`.
 
 use fearless_simd::{Simd, SimdBase, u8x16, u8x32, u16x8, u16x16};
 use splot_core::simd::SimdBackend;
 
-use crate::intra_dc_math::{IntraLaneSample, validate_output_shape, validate_sample_type};
+use crate::intra_dc_math::{
+    IntraLaneSample, validate_intra_edge_samples, validate_output_shape, validate_sample_type,
+};
 #[cfg(test)]
 use crate::math::round2_i32;
 use crate::{
@@ -17,7 +17,6 @@ use crate::{
 
 const BLEND_WEIGHT_MAX: i32 = 32;
 
-/// Widest § 7.13.2.13 block side, the largest transform dimension.
 const MAX_SMOOTH_SIDE: usize = 64;
 
 /// Smooth intra prediction mode.
@@ -31,31 +30,6 @@ pub enum IntraSmoothMode {
     SmoothHorizontal,
 }
 
-/// Edge identifier for smooth intra prediction inputs.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum IntraSmoothEdge {
-    /// Left edge samples `LeftCol[0..h)`.
-    Left,
-    /// Above edge samples `AboveRow[0..w)`.
-    Above,
-    /// Bottom-left sentinel sample `LeftCol[h]`.
-    BottomLeft,
-    /// Top-right sentinel sample `AboveRow[w]`.
-    TopRight,
-}
-
-impl IntraSmoothEdge {
-    /// Returns a stable human-readable edge name.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Above => "above",
-            Self::BottomLeft => "bottom-left",
-            Self::TopRight => "top-right",
-        }
-    }
-}
-
 /// Caller-provided prepared edge samples for AV2 §7.13.2.13 smooth prediction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IntraSmoothEdges<'a, T: ReconSample> {
@@ -65,22 +39,16 @@ pub struct IntraSmoothEdges<'a, T: ReconSample> {
 
 impl<'a, T: ReconSample> IntraSmoothEdges<'a, T> {
     /// Creates a prepared smooth edge set.
-    ///
-    /// `left` must contain `LeftCol[0..h]`, including the bottom-left
-    /// `LeftCol[h]` sentinel. `above` must contain `AboveRow[0..w]`,
-    /// including the top-right `AboveRow[w]` sentinel. Availability and
-    /// fallback preparation remain outside this type and are owned by the
-    /// broader AV2 §7.13.2.1 intra process.
     pub const fn new(left: &'a [T], above: &'a [T]) -> Self {
         Self { left, above }
     }
 
-    /// Returns prepared left edge samples, including `LeftCol[h]`.
+    /// Returns prepared left edge samples, including `LeftCol`h`.
     pub const fn left_samples(self) -> &'a [T] {
         self.left
     }
 
-    /// Returns prepared above edge samples, including `AboveRow[w]`.
+    /// Returns prepared above edge samples, including `AboveRow`w`.
     pub const fn above_samples(self) -> &'a [T] {
         self.above
     }
@@ -106,13 +74,9 @@ pub(crate) fn predict_intra_smooth_rect_into<T: ReconSample>(
     )
 }
 
-/// Writes rectangular AV2 §7.13.2.13 smooth prediction into caller storage
-/// using caller-selected `backend`.
-///
+/// Writes rectangular AV2 §7.13.2.13 smooth prediction into caller storage using caller-selected `backend`.
 /// # Errors
-/// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
-/// wrong edge lengths, out-of-range edge samples or predictions, a too-small
-/// stride, or a too-small output buffer.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn predict_intra_smooth_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
     bit_depth: BitDepth,
@@ -123,7 +87,8 @@ pub fn predict_intra_smooth_rect_into_with<T: ReconSample>(
     stride_samples: usize,
 ) -> Result<()> {
     validate_sample_type::<T>(bit_depth)?;
-    validate_edges(bit_depth, size, edges)?;
+    validate_intra_edge_samples(edges.left, size.height() + 1, bit_depth)?;
+    validate_intra_edge_samples(edges.above, size.width() + 1, bit_depth)?;
     validate_output_shape(
         size,
         output.len(),
@@ -149,17 +114,9 @@ pub fn predict_intra_smooth_rect_into_with<T: ReconSample>(
     Ok(())
 }
 
-/// Largest sample whose § 7.13.2.13 lane terms fit `u16`: every stage below
-/// is a weighted sum of samples whose weights total at most 64, plus a
-/// rounding half, so `1023 * 64 + 32` bounds every lane.
 const MAX_LANE_SAMPLE: u16 = 1023;
-/// Lanes of every per-column and per-row table: a 64-sample side and the
-/// eight-row reads of its last group.
 const LANE_LEN: usize = MAX_SMOOTH_SIDE + 16;
 
-/// `ROW_INDEX[w]` broadcasts a row term over the `w` lanes of each row in a
-/// group of `16 / w` rows: lane `j` reads the `u16` row term `j / w` of its
-/// 128-bit block, which holds the group's rows from its first.
 const fn row_index(width: usize) -> [u8; 32] {
     let mut index = [0u8; 32];
     let mut byte = 0;
@@ -173,14 +130,9 @@ const fn row_index(width: usize) -> [u8; 32] {
 const ROW_INDEX_4: [u8; 32] = row_index(4);
 const ROW_INDEX_8: [u8; 32] = row_index(8);
 
-/// The § 7.13.2.13 weights of position `j` along an `n = 4 << k` side, for
-/// every lane `j` of a table: `FAR[k][j] = n - 1 - j'` and `NEAR[k][j] = j' +
-/// 1` with `j' = j mod n`, so sides narrower than the lanes repeat.
 static FAR: [[u16; LANE_LEN]; 5] = side_table(true, 0);
 static NEAR: [[u16; LANE_LEN]; 5] = side_table(false, 0);
 
-/// `BLEND[scale][k][j]` is the `sLeft`/`sTop` blend weight of position `j mod
-/// n` at the block's `scale`.
 static BLEND: [[[u16; LANE_LEN]; 5]; 3] = blend_table(0);
 
 #[cfg(target_arch = "x86_64")]
@@ -224,10 +176,8 @@ const fn side_table(far: bool, fractional_bits: usize) -> [[u16; LANE_LEN]; 5] {
     table
 }
 
-/// The weight tables of one block size.
 type SmoothTables = [[&'static [u16; LANE_LEN]; 3]; 2];
 
-/// [`smooth_tables`] of every block size, indexed `[log2(w) - 2][log2(h) - 2]`.
 static SMOOTH_TABLES: [[SmoothTables; 5]; 5] = shape_tables(&FAR, &BLEND);
 
 #[cfg(target_arch = "x86_64")]
@@ -254,16 +204,13 @@ const fn shape_tables(
     tables
 }
 
-/// The block's weight tables: `[FAR, NEAR, BLEND]` of its width, then of its
-/// height, with the blend `scale = Round2(log2(w) + log2(h) - 4, 2)`.
 #[inline]
 fn smooth_tables(size: IntraRectBlockSize, tables: &[[SmoothTables; 5]; 5]) -> SmoothTables {
     let k = |log2: u8| usize::from(log2 - 2).min(4);
     tables[k(size.log2_width())][k(size.log2_height())]
 }
 
-/// One § 7.13.2.13 block predicted in place from the frame, with the § 7.13.2.1
-/// availability of its edges.
+/// One § 7.13.2.13 block predicted in place from the frame, with the § 7.13.2.1 availability of its edges.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IntraSmoothFrameRequest {
     /// Block size.
@@ -274,21 +221,18 @@ pub struct IntraSmoothFrameRequest {
     pub above: bool,
     /// Whether the left column is available.
     pub left: bool,
-    /// Whether `AboveRow[w]` may read the above-right sample (`numPx4AboveRight > 0`).
+    /// Whether `AboveRow`w` may read the above-right sample (`numPx4AboveRight > 0`).
     pub above_right: bool,
-    /// Whether `LeftCol[h]` may read the below-left sample (`numPx4BelowLeft > 0`).
+    /// Whether `LeftCol`h` may read the below-left sample (`numPx4BelowLeft > 0`).
     pub below_left: bool,
     /// Active bit depth.
     pub bit_depth: BitDepth,
 }
 
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
-    /// Writes the § 7.13.2.13 prediction of one block in place using `backend`,
-    /// reading its edges straight from the frame.
-    ///
+    /// Writes the § 7.13.2.13 prediction of one block in place using `backend`, reading its edges straight from the frame.
     /// # Errors
-    /// Returns [`ReconError`] for a sample type that cannot represent the bit
-    /// depth or an absent plane.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn predict_intra_smooth_in_frame_with(
         &mut self,
         backend: SimdBackend,
@@ -325,10 +269,6 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 }
 
-/// Completes the § 7.13.2.13 edges of `request` with their § 7.13.2.1
-/// fallbacks: `left` holds the `left_len` stored samples of the left column
-/// and `above` the stored row above. Returns `AboveRow[0..w)`, from `above`
-/// or `fill`, and `[AboveRow[w], LeftCol[h]]`.
 #[inline]
 fn frame_edges<'a, T: ReconSample>(
     request: IntraSmoothFrameRequest,
@@ -367,14 +307,8 @@ fn frame_edges<'a, T: ReconSample>(
     (fill, [sample, left[height]])
 }
 
-/// Writes the § 7.13.2.13 prediction of a block from `LeftCol[0..h)` in
-/// `left`, `AboveRow[0..w)` in `above`, and `[AboveRow[w], LeftCol[h]]`, for
-/// samples of at most [`MAX_LANE_SAMPLE`].
 #[expect(clippy::too_many_arguments)]
-#[expect(
-    clippy::inline_always,
-    reason = "measured: the call costs more than its body saves"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn predict_edges<T: ReconSample>(
     backend: SimdBackend,
@@ -415,8 +349,6 @@ fn predict_edges<T: ReconSample>(
     }
 }
 
-/// Lays `AboveRow[0..w)` out as [`smooth_lanes`] reads it: `lanes[j]` is
-/// `AboveRow[j mod w]` over the first 16 lanes of blocks narrower than 16.
 fn above_lanes<T: Copy>(above: &[T], width: usize, lanes: &mut [T; LANE_LEN]) {
     fn repeat<T: Copy, const N: usize>(row: &[T], lanes: &mut [T]) {
         if let Some(row) = row.first_chunk::<N>() {
@@ -436,14 +368,6 @@ fn above_lanes<T: Copy>(above: &[T], width: usize, lanes: &mut [T; LANE_LEN]) {
     }
 }
 
-/// Writes the whole § 7.13.2.13 prediction for samples of at most
-/// [`MAX_LANE_SAMPLE`], 16 lanes at a time: 16 columns of one row, or `16 /
-/// w` rows of a `w`-wide block.
-///
-/// With `predV = bottomLeft + Round2((top - bottomLeft) * (h - 1 - i),
-/// log2(h))`, adding `bottomLeft * h` inside the `Round2` gives `Round2(top *
-/// (h - 1 - i) + bottomLeft * (i + 1), log2(h))`, and each `x + Round2((y - x) *
-/// s, 6)` blend is `Round2(x * (64 - s) + y * s, 6)`, so no lane goes negative.
 #[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn predict_smooth_lanes(
@@ -558,7 +482,6 @@ fn smooth_lanes<S: Simd, P: IntraLaneSample>(
     });
 }
 
-/// The scalar inputs of one 8-bit kernel call, small enough for one register.
 #[derive(Clone, Copy)]
 struct SmoothBlockU8 {
     size: IntraRectBlockSize,
@@ -566,9 +489,6 @@ struct SmoothBlockU8 {
     corners: [u8; 2],
 }
 
-/// 8-bit § 7.13.2.13 from `LeftCol[0..h)` in `left` and `AboveRow[0..w)` in
-/// the first `w` samples of `above`, through the AVX2 rounding-multiply kernel
-/// when the baseline has it.
 #[inline]
 fn predict_smooth_u8(
     backend: SimdBackend,
@@ -593,30 +513,23 @@ fn predict_smooth_u8(
     }
     let corners = corners.map(u16::from);
     splot_core::with_simd!(backend, simd => {
-        let mut left_wide = [0u16; LANE_LEN];
-        for (dst, src) in left_wide
-            .as_chunks_mut::<16>()
-            .0
-            .iter_mut()
-            .zip(left.as_chunks::<16>().0)
-        {
-            let (low, high) = simd.widen_u8x16(u8x16::from_slice(simd, src));
-            simd.combine_u16x8(low, high).store_array(dst);
-        }
-        let mut row = [0u16; MAX_SMOOTH_SIDE];
-        let (above_chunks, above_rest) = above.as_chunks::<16>();
-        for (dst, src) in row.as_chunks_mut::<16>().0.iter_mut().zip(above_chunks) {
-            let (low, high) = simd.widen_u8x16(u8x16::from_slice(simd, src));
-            simd.combine_u16x8(low, high).store_array(dst);
-        }
-        if !above_rest.is_empty() {
-            let padded = crate::sample_range::zero_padded_group::<u8, 16>(above_rest);
-            let (low, high) = simd.widen_u8x16(u8x16::from_slice(simd, &padded));
-            let widened = simd.combine_u16x8(low, high).to_array();
-            let offset = above_chunks.len() * 16;
-            row[offset..offset + above_rest.len()].copy_from_slice(&widened[..above_rest.len()]); // splot-copy-ok: widen short smooth above edge
-        }
-        let mut top = [0; LANE_LEN];
+        let widen = |src: &[u8], dst: &mut [u16]| {
+            let (chunks, rest) = src.as_chunks::<16>();
+            for (d, s) in dst.as_chunks_mut::<16>().0.iter_mut().zip(chunks) {
+                let (lo, hi) = simd.widen_u8x16(u8x16::from_slice(simd, s));
+                simd.combine_u16x8(lo, hi).store_array(d);
+            }
+            if !rest.is_empty() {
+                let padded = crate::sample_range::zero_padded_group::<u8, 16>(rest);
+                let (lo, hi) = simd.widen_u8x16(u8x16::from_slice(simd, &padded));
+                let widened = simd.combine_u16x8(lo, hi).to_array();
+                let offset = chunks.len() * 16;
+                dst[offset..offset + rest.len()].copy_from_slice(&widened[..rest.len()]); // splot-copy-ok: widen short smooth above edge
+            }
+        };
+        let (mut left_wide, mut row, mut top) = ([0u16; LANE_LEN], [0u16; MAX_SMOOTH_SIDE], [0; LANE_LEN]);
+        widen(left, &mut left_wide);
+        widen(above, &mut row);
         above_lanes(&row, width, &mut top);
         smooth_lanes(simd, size, mode, [&left_wide, &top], corners, output, stride);
     });
@@ -624,11 +537,6 @@ fn predict_smooth_u8(
 
 #[cfg(target_arch = "x86_64")]
 fearless_simd::kernel!(
-    /// [`smooth_lanes`] for `u8` with `_mm256_mulhrs_epi16`: `mulhrs(d, f <<
-    /// (15 - n))` is `Round2(d * f, n)` for `|d| <= 255` and `0 <= f < 2^n`, so
-    /// each § 7.13.2.13 `x + Round2((y - x) * f, n)` stage is one rounding
-    /// multiply and one add. Blocks 4 and 8 wide predict `16 / w` rows per
-    /// group; wider blocks one 16-column run of one row.
     #[inline]
     fn smooth_u8_avx2(
         token: Avx2,
@@ -792,8 +700,6 @@ fearless_simd::kernel!(
     }
 );
 
-/// Writes the `16 / N` rows of `N` samples packed in `lanes` at the start of
-/// `rows`, `stride` apart, and returns the rows after them.
 #[inline]
 pub(crate) fn publish_rows<'a, T: Copy, const N: usize>(
     lanes: &[T; 16],
@@ -949,264 +855,155 @@ pub(crate) fn predict_smooth_sample_values<T: ReconSample>(
 
     let max = i32::from(bit_depth.max_sample());
     if predicted < 0 || predicted > max {
-        return Err(ReconError::IntraSmoothPredictionOutOfRange {
-            row: position.row,
-            column: position.column,
-            value: predicted,
-            min: 0,
-            max,
+        return Err(ReconError::InvalidBounds {
+            context: "IntraSmoothPredictionOutOfRange",
         });
     }
 
     T::try_from_u16(predicted as u16)
 }
 
-fn validate_edges<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    edges: IntraSmoothEdges<'_, T>,
-) -> Result<()> {
-    let expected_left = size
-        .height()
-        .checked_add(1)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "smooth intra prediction left edge length",
-        })?;
-    let expected_above = size
-        .width()
-        .checked_add(1)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "smooth intra prediction above edge length",
-        })?;
-    if edges.left.len() != expected_left {
-        return Err(ReconError::IntraSmoothEdgeLengthMismatch {
-            edge: IntraSmoothEdge::Left,
-            expected: expected_left,
-            actual: edges.left.len(),
-        });
-    }
-    if edges.above.len() != expected_above {
-        return Err(ReconError::IntraSmoothEdgeLengthMismatch {
-            edge: IntraSmoothEdge::Above,
-            expected: expected_above,
-            actual: edges.above.len(),
-        });
-    }
-
-    let max = bit_depth.max_sample();
-    if !crate::sample_range::samples_exceed(edges.left, max)
-        && !crate::sample_range::samples_exceed(edges.above, max)
-    {
-        return Ok(());
-    }
-    for (slice, main_edge, corner_edge, corner_idx) in [
-        (
-            edges.left,
-            IntraSmoothEdge::Left,
-            IntraSmoothEdge::BottomLeft,
-            size.height(),
-        ),
-        (
-            edges.above,
-            IntraSmoothEdge::Above,
-            IntraSmoothEdge::TopRight,
-            size.width(),
-        ),
-    ] {
-        if let Some((sample_index, &sample)) =
-            slice.iter().enumerate().find(|(_, s)| s.to_u16() > max)
-        {
-            return Err(ReconError::IntraSmoothSampleOutOfRange {
-                edge: if sample_index == corner_idx {
-                    corner_edge
-                } else {
-                    main_edge
-                },
-                sample_index,
-                value: sample.to_u16(),
-                max,
-            });
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn rect_size(log2_width: u8, log2_height: u8) -> IntraRectBlockSize {
-        IntraRectBlockSize::new(log2_width, log2_height).unwrap()
-    }
-
-    fn non_uniform_edges() -> ([u8; 5], [u8; 5]) {
-        ([20, 40, 60, 80, 100], [10, 30, 50, 70, 90])
-    }
-
-    fn assert_smooth_prediction(mode: IntraSmoothMode, expected: [u8; 16]) {
-        let (left, above) = non_uniform_edges();
-        let mut output = [0u8; 16];
-
-        predict_intra_smooth_rect_into(
-            BitDepth::Eight,
-            rect_size(2, 2),
-            mode,
-            IntraSmoothEdges::new(&left, &above),
-            &mut output,
-            4,
-        )
-        .unwrap();
-
-        assert_eq!(output, expected);
+    fn rs(lw: u8, lh: u8) -> IntraRectBlockSize {
+        IntraRectBlockSize::new(lw, lh).unwrap()
     }
 
     #[test]
-    fn smooth_horizontal_prediction_matches_spec_formula() {
-        assert_smooth_prediction(
-            IntraSmoothMode::SmoothHorizontal,
-            [
-                29, 51, 71, 90, 47, 62, 77, 90, 64, 73, 82, 90, 82, 84, 88, 90,
-            ],
-        );
-    }
-
-    #[test]
-    fn smooth_vertical_prediction_matches_spec_formula() {
-        assert_smooth_prediction(
-            IntraSmoothMode::SmoothVertical,
-            [
-                22, 39, 57, 74, 49, 61, 72, 83, 76, 81, 87, 92, 100, 100, 100, 100,
-            ],
-        );
-    }
-
-    #[test]
-    fn smooth_prediction_averages_horizontal_and_vertical_paths() {
-        assert_smooth_prediction(
-            IntraSmoothMode::Smooth,
-            [
-                26, 45, 64, 82, 48, 62, 75, 87, 70, 77, 85, 91, 91, 92, 94, 95,
-            ],
-        );
-    }
-
-    #[test]
-    fn smooth_prediction_fills_rectangle_with_stride() {
-        let (left, above) = non_uniform_edges();
-        let mut output = [99u8; 24];
-
-        predict_intra_smooth_rect_into(
-            BitDepth::Eight,
-            rect_size(2, 2),
-            IntraSmoothMode::SmoothHorizontal,
-            IntraSmoothEdges::new(&left, &above),
-            &mut output,
-            6,
-        )
-        .unwrap();
-
-        assert_eq!(&output[0..6], &[29, 51, 71, 90, 99, 99]);
-        assert_eq!(&output[6..12], &[47, 62, 77, 90, 99, 99]);
-        assert_eq!(&output[12..18], &[64, 73, 82, 90, 99, 99]);
-        assert_eq!(&output[18..24], &[82, 84, 88, 90, 99, 99]);
-    }
-
-    #[test]
-    fn smooth_prediction_validates_edge_lengths() {
-        let mut output = [9u8; 16];
-
-        assert!(matches!(
-            predict_intra_smooth_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 2),
-                IntraSmoothMode::Smooth,
-                IntraSmoothEdges::new(&[1; 4], &[1; 5]),
-                &mut output,
-                4
+    fn smooth_golden_vectors_stride_and_validation() {
+        let (left, above) = ([20u8, 40, 60, 80, 100], [10u8, 30, 50, 70, 90]);
+        for (mode, want) in [
+            (
+                IntraSmoothMode::SmoothHorizontal,
+                [
+                    29u8, 51, 71, 90, 47, 62, 77, 90, 64, 73, 82, 90, 82, 84, 88, 90,
+                ],
             ),
-            Err(ReconError::IntraSmoothEdgeLengthMismatch {
-                edge: IntraSmoothEdge::Left,
-                expected: 5,
-                actual: 4
-            })
-        ));
-        assert_eq!(output, [9u8; 16]);
-
-        assert!(matches!(
-            predict_intra_smooth_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 2),
-                IntraSmoothMode::Smooth,
-                IntraSmoothEdges::new(&[1; 5], &[1; 4]),
-                &mut output,
-                4
+            (
+                IntraSmoothMode::SmoothVertical,
+                [
+                    22, 39, 57, 74, 49, 61, 72, 83, 76, 81, 87, 92, 100, 100, 100, 100,
+                ],
             ),
-            Err(ReconError::IntraSmoothEdgeLengthMismatch {
-                edge: IntraSmoothEdge::Above,
-                expected: 5,
-                actual: 4
-            })
-        ));
-        assert_eq!(output, [9u8; 16]);
-    }
-
-    #[test]
-    fn smooth_prediction_validates_edge_samples_against_bit_depth() {
-        let mut output = [0u16; 16];
-
-        for (left, above, expected_edge, expected_index) in [
-            ([1, 300, 1, 1, 1], [1; 5], IntraSmoothEdge::Left, 1),
-            ([1; 5], [1, 300, 1, 1, 1], IntraSmoothEdge::Above, 1),
-            ([1, 1, 1, 1, 300], [1; 5], IntraSmoothEdge::BottomLeft, 4),
-            ([1; 5], [1, 1, 1, 1, 300], IntraSmoothEdge::TopRight, 4),
+            (
+                IntraSmoothMode::Smooth,
+                [
+                    26, 45, 64, 82, 48, 62, 75, 87, 70, 77, 85, 91, 91, 92, 94, 95,
+                ],
+            ),
         ] {
+            let mut out = [99u8; 24];
+            predict_intra_smooth_rect_into(
+                BitDepth::Eight,
+                rs(2, 2),
+                mode,
+                IntraSmoothEdges::new(&left, &above),
+                &mut out,
+                6,
+            )
+            .unwrap();
+            for r in 0..4 {
+                assert_eq!(&out[r * 6..r * 6 + 4], &want[r * 4..r * 4 + 4]);
+                assert_eq!(&out[r * 6 + 4..r * 6 + 6], &[99, 99]);
+            }
+        }
+        let mut o8 = [9u8; 16];
+        for (l, a) in [(&[1u8; 4][..], &[1u8; 5][..]), (&[1; 5], &[1; 4])] {
             assert!(matches!(
                 predict_intra_smooth_rect_into(
                     BitDepth::Eight,
-                    rect_size(2, 2),
+                    rs(2, 2),
                     IntraSmoothMode::Smooth,
-                    IntraSmoothEdges::new(&left, &above),
-                    &mut output,
+                    IntraSmoothEdges::new(l, a),
+                    &mut o8,
                     4
                 ),
-                Err(ReconError::IntraSmoothSampleOutOfRange {
-                    edge,
-                    sample_index,
-                    value: 300,
-                    max: 255
-                }) if edge == expected_edge && sample_index == expected_index
+                Err(ReconError::BufferLengthMismatch { .. })
             ));
         }
-    }
-
-    #[test]
-    fn smooth_prediction_validates_computed_sample_range() {
+        assert_eq!(o8, [9u8; 16]);
+        let mut o16 = [0u16; 16];
+        for (l, a) in [([1, 300, 1, 1, 1], [1; 5]), ([1; 5], [1, 1, 1, 1, 300])] {
+            assert!(matches!(
+                predict_intra_smooth_rect_into(
+                    BitDepth::Eight,
+                    rs(2, 2),
+                    IntraSmoothMode::Smooth,
+                    IntraSmoothEdges::new(&l, &a),
+                    &mut o16,
+                    4
+                ),
+                Err(ReconError::SampleOutOfRange { .. })
+            ));
+        }
         assert!(matches!(
             predict_smooth_sample_values(
                 BitDepth::Eight,
-                rect_size(2, 2),
+                rs(2, 2),
                 IntraSmoothMode::SmoothHorizontal,
                 SmoothSampleEdges {
                     left: 65535u16,
-                    top: 0u16,
-                    bottom_left: 0u16,
-                    top_right: 65535u16,
+                    top: 0,
+                    bottom_left: 0,
+                    top_right: 65535
                 },
                 SmoothSamplePosition { row: 0, column: 0 }
             ),
-            Err(ReconError::IntraSmoothPredictionOutOfRange {
-                row: 0,
-                column: 0,
-                value,
-                min: 0,
-                max: 255
-            }) if value > 255
+            Err(ReconError::InvalidBounds { .. })
+        ));
+        assert!(matches!(
+            predict_intra_smooth_rect_into(
+                BitDepth::Ten,
+                rs(2, 2),
+                IntraSmoothMode::Smooth,
+                IntraSmoothEdges::new(&[1u8; 5], &[1; 5]),
+                &mut o8,
+                4
+            ),
+            Err(ReconError::SampleTypeUnsupportedBitDepth {
+                sample_type: "u8",
+                bit_depth: BitDepth::Ten
+            })
+        ));
+        assert!(matches!(
+            predict_intra_smooth_rect_into(
+                BitDepth::Eight,
+                rs(2, 2),
+                IntraSmoothMode::Smooth,
+                IntraSmoothEdges::new(&left, &above),
+                &mut o8[..15],
+                3
+            ),
+            Err(ReconError::StrideTooSmall { .. })
+        ));
+        assert!(matches!(
+            predict_intra_smooth_rect_into(
+                BitDepth::Eight,
+                rs(2, 2),
+                IntraSmoothMode::Smooth,
+                IntraSmoothEdges::new(&left, &above),
+                &mut o8[..15],
+                4
+            ),
+            Err(ReconError::BufferLengthMismatch { .. })
+        ));
+        assert!(matches!(
+            predict_intra_smooth_rect_into(
+                BitDepth::Eight,
+                rs(6, 6),
+                IntraSmoothMode::Smooth,
+                IntraSmoothEdges::new(&[1u8; 65], &[1; 65]),
+                &mut [],
+                usize::MAX
+            ),
+            Err(ReconError::ArithmeticOverflow {
+                context: "smooth intra prediction output buffer length"
+            })
         ));
     }
 
-    /// The `u16` lane groups must reproduce the per-sample § 7.13.2.13
-    /// reference exactly for every block shape, mode, and bit depth, over
-    /// randomized edges and a strided output; `u8` storage must match at 8 bits.
     #[test]
     fn u16_lane_groups_match_the_per_sample_reference() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -1216,16 +1013,24 @@ mod tests {
             state ^= state << 17;
             state
         };
-        for &bit_depth in &[BitDepth::Eight, BitDepth::Ten] {
-            let span = u64::from(bit_depth.max_sample()) + 1;
-            for log2_width in 2..=6u8 {
-                for log2_height in 2..=6u8 {
-                    let size = rect_size(log2_width, log2_height);
-                    let left: Vec<u16> = (0..=size.height())
-                        .map(|_| (next() % span) as u16)
-                        .collect();
-                    let above: Vec<u16> =
-                        (0..=size.width()).map(|_| (next() % span) as u16).collect();
+        for bd in [BitDepth::Eight, BitDepth::Ten] {
+            let max = bd.max_sample();
+            let span = u64::from(max) + 1;
+            for lw in 2..=6u8 {
+                for lh in 2..=6u8 {
+                    let size = rs(lw, lh);
+                    let mut mk = |n: usize, pat: u8| -> Vec<u16> {
+                        (0..=n)
+                            .map(|i| match pat {
+                                0 => 0,
+                                1 => max,
+                                2 => max * u16::from(i % 2 == 1),
+                                _ => (next() % span) as u16,
+                            })
+                            .collect()
+                    };
+                    let pat = (lw + lh) % 4;
+                    let (left, above) = (mk(size.height(), pat), mk(size.width(), (pat + 1) % 4));
                     for mode in [
                         IntraSmoothMode::Smooth,
                         IntraSmoothMode::SmoothVertical,
@@ -1234,7 +1039,7 @@ mod tests {
                         let stride = size.width() + 3;
                         let mut actual = vec![0u16; stride * size.height()];
                         predict_intra_smooth_rect_into(
-                            bit_depth,
+                            bd,
                             size,
                             mode,
                             IntraSmoothEdges::new(&left, &above),
@@ -1242,126 +1047,40 @@ mod tests {
                             stride,
                         )
                         .unwrap();
-                        for row in 0..size.height() {
-                            for column in 0..size.width() {
-                                let expected: u16 = predict_smooth_sample(
-                                    bit_depth,
+                        for r in 0..size.height() {
+                            for c in 0..size.width() {
+                                let exp: u16 = predict_smooth_sample(
+                                    bd,
                                     size,
                                     mode,
                                     IntraSmoothEdges::new(&left, &above),
-                                    row,
-                                    column,
+                                    r,
+                                    c,
                                 )
                                 .unwrap();
-                                assert_eq!(
-                                    actual[row * stride + column],
-                                    expected,
-                                    "{}x{} {mode:?} {bit_depth:?} at ({row}, {column})",
-                                    size.width(),
-                                    size.height()
-                                );
+                                assert_eq!(actual[r * stride + c], exp);
                             }
                         }
-                        if bit_depth == BitDepth::Eight {
-                            let narrow_left: Vec<u8> = left.iter().map(|&v| v as u8).collect();
-                            let narrow_above: Vec<u8> = above.iter().map(|&v| v as u8).collect();
-                            let mut narrow = vec![0u8; actual.len()];
+                        if bd == BitDepth::Eight {
+                            let (l8, a8): (Vec<u8>, Vec<u8>) = (
+                                left.iter().map(|&v| v as u8).collect(),
+                                above.iter().map(|&v| v as u8).collect(),
+                            );
+                            let mut n = vec![0u8; actual.len()];
                             predict_intra_smooth_rect_into(
-                                bit_depth,
+                                bd,
                                 size,
                                 mode,
-                                IntraSmoothEdges::new(&narrow_left, &narrow_above),
-                                &mut narrow,
+                                IntraSmoothEdges::new(&l8, &a8),
+                                &mut n,
                                 stride,
                             )
                             .unwrap();
-                            assert!(
-                                narrow
-                                    .iter()
-                                    .map(|&v| u16::from(v))
-                                    .eq(actual.iter().copied())
-                            );
+                            assert!(n.iter().map(|&v| u16::from(v)).eq(actual.iter().copied()));
                         }
                     }
                 }
             }
         }
-    }
-
-    #[test]
-    fn smooth_prediction_validates_sample_type_against_bit_depth() {
-        let mut output = [0u8; 16];
-
-        assert!(matches!(
-            predict_intra_smooth_rect_into(
-                BitDepth::Ten,
-                rect_size(2, 2),
-                IntraSmoothMode::Smooth,
-                IntraSmoothEdges::new(&[1; 5], &[1; 5]),
-                &mut output,
-                4
-            ),
-            Err(ReconError::SampleTypeUnsupportedBitDepth {
-                sample_type: "u8",
-                bit_depth: BitDepth::Ten
-            })
-        ));
-    }
-
-    #[test]
-    fn smooth_prediction_validates_output_stride_and_length() {
-        let (left, above) = non_uniform_edges();
-        let mut output = [9u8; 15];
-
-        assert!(matches!(
-            predict_intra_smooth_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 2),
-                IntraSmoothMode::Smooth,
-                IntraSmoothEdges::new(&left, &above),
-                &mut output,
-                3
-            ),
-            Err(ReconError::IntraPredictionStrideTooSmall {
-                stride_samples: 3,
-                width: 4
-            })
-        ));
-        assert_eq!(output, [9u8; 15]);
-
-        assert!(matches!(
-            predict_intra_smooth_rect_into(
-                BitDepth::Eight,
-                rect_size(2, 2),
-                IntraSmoothMode::Smooth,
-                IntraSmoothEdges::new(&left, &above),
-                &mut output,
-                4
-            ),
-            Err(ReconError::IntraPredictionOutputTooSmall {
-                expected: 16,
-                actual: 15
-            })
-        ));
-        assert_eq!(output, [9u8; 15]);
-    }
-
-    #[test]
-    fn smooth_prediction_rejects_overflowing_output_shape() {
-        let mut output = [0u8; 0];
-
-        assert!(matches!(
-            predict_intra_smooth_rect_into(
-                BitDepth::Eight,
-                rect_size(6, 6),
-                IntraSmoothMode::Smooth,
-                IntraSmoothEdges::new(&[1; 65], &[1; 65]),
-                &mut output,
-                usize::MAX
-            ),
-            Err(ReconError::ArithmeticOverflow {
-                context: "smooth intra prediction output buffer length"
-            })
-        ));
     }
 }

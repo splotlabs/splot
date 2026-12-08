@@ -2,31 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 § 7.15.4 inverse-transform parameter derivations.
-//!
-//! This module resolves the per-pass parameters the § 7.15.4 outer 2D inverse
-//! transform ([`inverse_transform_2d_outer`](crate::inverse_transform_2d_outer))
-//! consumes but leaves caller-resolved. It provides the [`transform_shift`]
-//! lookup (the `rowShift` / `colShift` down-shifts), the
-//! [`get_transform_1d_type`] row/column transform-type derivation, and the
-//! [`dpcm_direction`] § 7.15.4 DPCM cumulative-sum direction selection. The
-//! combined resolve helper that ties the shifts and types together is the
-//! [`InverseTransform2dOuter::resolve`](crate::InverseTransform2dOuter::resolve)
-//! constructor.
-//!
-//! Feature tracking: `RECON-TRANSFORM-SHIFT-LOOKUP`,
-//! `RECON-GET-TRANSFORM-1D-TYPE`, `RECON-DPCM-DIRECTION`.
 
 use crate::inverse_transform::InverseTransform1dType;
 use crate::inverse_transform_2d::InverseTransform2dDim;
 use crate::inverse_transform_2d_outer::DpcmDirection;
 use crate::{ReconError, Result};
 
-/// AV2 § 7.15.4 `Transform_Shift[TX_SIZES_ALL][2]` = `(rowShift, colShift)` per
-/// transform-size ordinal, transcribed verbatim from the spec process body
-/// (`docs/spec/av2/1.0.0/07-decoding-process.md#s-7-15-4`, the constant table at
-/// lines 10610-10636). This is a § 7.15.4 process-body constant and is **not**
-/// part of the generated `all_tables.h` § 9 attachment, so it is a hand-written,
-/// spec-cited constant rather than a `cargo xtask gen-tables` output.
 const TRANSFORM_SHIFT: [(u8, u8); 25] = [
     (7, 10), // 0  TX_4X4
     (7, 11), // 1  TX_8X8
@@ -55,13 +36,6 @@ const TRANSFORM_SHIFT: [(u8, u8); 25] = [
     (6, 13), // 24 TX_64X4
 ];
 
-/// AV2 § 9 `(Tx_Width_Log2[txSz], Tx_Height_Log2[txSz])` per transform-size
-/// ordinal, parallel to [`TRANSFORM_SHIFT`] (same `txSz` index). Mirrored from
-/// the generated `all_tables.h` § 9.2 values (`Tx_Width_Log2` / `Tx_Height_Log2`),
-/// keyed by the original `(log2W, log2H)` shape; the
-/// `tx_size_log2_dims_keys_are_distinct` test pins the uniqueness invariant the
-/// search relies on, and the spot-check tests pin individual values against the
-/// spec.
 const TX_SIZE_LOG2_DIMS: [(u32, u32); 25] = [
     (2, 2), // 0  TX_4X4
     (3, 3), // 1  TX_8X8
@@ -90,21 +64,9 @@ const TX_SIZE_LOG2_DIMS: [(u32, u32); 25] = [
     (6, 2), // 24 TX_64X4
 ];
 
-/// Returns the AV2 § 7.15.4 `(rowShift, colShift)` down-shifts for a transform
-/// block of original (unadjusted) base-2 log dimensions `(log2_width,
-/// log2_height)` — i.e. `(Transform_Shift[txSz][0], Transform_Shift[txSz][1])`
-/// for the `txSz` whose `(Tx_Width_Log2, Tx_Height_Log2)` equals the requested
-/// shape (`07-decoding-process.md#s-7-15-4`).
-///
-/// The result drops straight into the `row_shift` / `col_shift` fields of
-/// [`InverseTransform2dOuter`](crate::InverseTransform2dOuter).
-///
-/// This is a `const fn` so callers can resolve a fixed transform shape's shifts
-/// at compile time; [`tx_size_index`] owns the const-compatible shape search.
-///
+/// Returns the AV2 § 7.15.4 `(rowShift, colShift)` down-shifts for a transform block of original (unadjusted) base-2 log dimensions `(log2_width, log2_height)` — i.e. `(Transform_ShifttxSz, Transform_ShifttxSz)` for the `txSz` whose `(Tx_Width_Log2, Tx_Height_Log2)` equals the requested shape (`07-decoding-process.md#s-7-15-4`).
 /// # Errors
-/// Returns [`ReconError::InvalidTransformShiftShape`] if `(log2_width,
-/// log2_height)` is not one of the 25 AV2 `TX_SIZES_ALL` transform shapes.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub const fn transform_shift(log2_width: u32, log2_height: u32) -> Result<(u8, u8)> {
     match tx_size_index(log2_width, log2_height) {
         Ok(index) => Ok(TRANSFORM_SHIFT[index]),
@@ -112,14 +74,9 @@ pub const fn transform_shift(log2_width: u32, log2_height: u32) -> Result<(u8, u
     }
 }
 
-/// The `TX_SIZES_ALL` ordinal `txSz` whose `(Tx_Width_Log2, Tx_Height_Log2)` equals
-/// `(log2_width, log2_height)`, for indexing per-`txSz` § 9 tables such as
-/// `Qm_Offset[txSz]`. The lookup is exact because `(log2W, log2H)` uniquely
-/// identifies every ordinal.
-///
+/// The `TX_SIZES_ALL` ordinal `txSz` whose `(Tx_Width_Log2, Tx_Height_Log2)` equals `(log2_width, log2_height)`, for indexing per-`txSz` § 9 tables such as `Qm_Offset`txSz`.
 /// # Errors
-/// Returns [`ReconError::InvalidTransformShiftShape`] if `(log2_width,
-/// log2_height)` is not one of the 25 AV2 `TX_SIZES_ALL` transform shapes.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub const fn tx_size_index(log2_width: u32, log2_height: u32) -> Result<usize> {
     let (w, h) = (
         log2_width.wrapping_sub(2) as usize,
@@ -128,14 +85,11 @@ pub const fn tx_size_index(log2_width: u32, log2_height: u32) -> Result<usize> {
     if w < 5 && h < 5 {
         return Ok(TX_SIZE_BY_LOG2[w][h] as usize);
     }
-    Err(ReconError::InvalidTransformShiftShape {
-        log2_width,
-        log2_height,
+    Err(ReconError::InvalidParameter {
+        context: "tx_size_index",
     })
 }
 
-/// [`TX_SIZE_LOG2_DIMS`] inverted: `[log2W - 2][log2H - 2]` is the ordinal,
-/// every pair of 4- to 64-sample sides being a `TX_SIZES_ALL` shape.
 const TX_SIZE_BY_LOG2: [[u8; 5]; 5] = {
     let mut out = [[u8::MAX; 5]; 5];
     let mut i = 0;
@@ -152,9 +106,7 @@ const TX_SIZE_BY_LOG2: [[u8; 5]; 5] = {
     out
 };
 
-/// Which § 7.15.4.1 transform pass a [`get_transform_1d_type`] query is for: the
-/// row pass (`get_transform_1d_type(0, w)`) or the column pass
-/// (`get_transform_1d_type(1, h)`).
+/// Which § 7.15.4.1 transform pass a `get_transform_1d_type` query is for: the row pass (`get_transform_1d_type(0, w)`) or the column pass (`get_transform_1d_type(1, h)`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransformPass {
     /// The first (row) pass — spec `dir = 0`, sized by the transform width.
@@ -164,7 +116,6 @@ pub enum TransformPass {
 }
 
 impl TransformPass {
-    /// The spec `dir` table index (`Row = 0`, `Col = 1`).
     const fn dir_index(self) -> usize {
         match self {
             Self::Row => 0,
@@ -178,14 +129,6 @@ const ADST: InverseTransform2dDim = InverseTransform2dDim::Kernel(InverseTransfo
 const FDST: InverseTransform2dDim = InverseTransform2dDim::Kernel(InverseTransform1dType::Fdst);
 const IDT: InverseTransform2dDim = InverseTransform2dDim::Identity;
 
-/// AV2 § 7.15.4 `Transform_1d_Type[TX_TYPES][2]` = `(rowType, colType)` per
-/// `PlaneTxType`, transcribed verbatim from the spec process body
-/// (`docs/spec/av2/1.0.0/07-decoding-process.md#s-7-15-4`, the constant table at
-/// lines 10679-10696). Like `Transform_Shift`, this is a § 7.15.4 process-body
-/// constant that is **not** part of the generated `all_tables.h` § 9 attachment,
-/// so it is a hand-written, spec-cited constant rather than a `gen-tables`
-/// output. `IDT` maps to [`InverseTransform2dDim::Identity`]; the kernel types
-/// map to [`InverseTransform2dDim::Kernel`].
 const TRANSFORM_1D_TYPE: [[InverseTransform2dDim; 2]; 16] = [
     [DCT, DCT],   // 0  DCT_DCT
     [DCT, ADST],  // 1  ADST_DCT
@@ -205,22 +148,9 @@ const TRANSFORM_1D_TYPE: [[InverseTransform2dDim; 2]; 16] = [
     [FDST, IDT],  // 15 H_FDST
 ];
 
-/// Returns the AV2 § 7.15.4 1D transform type for the `pass` pass of a transform
-/// block, i.e. `get_transform_1d_type(dir, sz)` =
-/// `Transform_1d_Type[PlaneTxType][dir]` with the `useDdt` substitution
-/// (`07-decoding-process.md#s-7-15-4`).
-///
-/// `plane_tx_type` is `PlaneTxType` (`0..TX_TYPES`), `pass` selects the table
-/// column (`dir`), and `size` is the pass dimension's adjusted sample size (`w`
-/// for [`TransformPass::Row`], `h` for [`TransformPass::Col`]). When `use_ddt`
-/// (the caller-resolved `enable_inter_ddt && !use_intrabc && is_inter`) is set
-/// and the base type is `ADST` or `FDST` and `size != 4`, the type is replaced by
-/// `DDTX` or `FDDT` respectively. The result drops into the `row_type` /
-/// `col_type` fields of [`InverseTransform2dOuter`](crate::InverseTransform2dOuter).
-///
+/// Returns the AV2 § 7.15.4 1D transform type for the `pass` pass of a transform block, i.e. `get_transform_1d_type(dir, sz)` = `Transform_1d_TypePlaneTxType` with the `useDdt` substitution (`07-decoding-process.md#s-7-15-4`).
 /// # Errors
-/// Returns [`ReconError::InvalidPlaneTxType`] if `plane_tx_type` is not a valid
-/// `TX_TYPES` index (`0..16`).
+/// Returns an error on invalid parameters, geometry, or storage.
 pub const fn get_transform_1d_type(
     plane_tx_type: usize,
     pass: TransformPass,
@@ -228,7 +158,9 @@ pub const fn get_transform_1d_type(
     use_ddt: bool,
 ) -> Result<InverseTransform2dDim> {
     if plane_tx_type >= TRANSFORM_1D_TYPE.len() {
-        return Err(ReconError::InvalidPlaneTxType { plane_tx_type });
+        return Err(ReconError::InvalidParameter {
+            context: "InvalidPlaneTxType",
+        });
     }
     let base = TRANSFORM_1D_TYPE[plane_tx_type][pass.dir_index()];
     if use_ddt && size != 4 {
@@ -245,23 +177,7 @@ pub const fn get_transform_1d_type(
     Ok(base)
 }
 
-/// Selects the AV2 § 7.15.4 DPCM cumulative-sum direction for a transform block,
-/// or `None` when DPCM is not applied
-/// (`docs/spec/av2/1.0.0/07-decoding-process.md#s-7-15-4`).
-///
-/// § 7.15.4 sets `useDpcm = (plane == 0 ? use_dpcm_y : use_dpcm_uv)` and
-/// `mode = (plane == 0 ? YMode : UVMode)`; when `useDpcm` is 1 the cumulative sum
-/// runs down each column for `V_PRED` ([`DpcmDirection::Vertical`]) and across
-/// each row otherwise ([`DpcmDirection::Horizontal`]). `use_dpcm` is the
-/// plane-selected `useDpcm` flag and `mode_is_v_pred` is whether the
-/// plane-selected prediction `mode` equals `V_PRED`, both caller-resolved so
-/// `splot-recon` holds no frame state or prediction-mode enum. The result drops
-/// into the `dpcm` field of
-/// [`InverseTransform2dOuter`](crate::InverseTransform2dOuter), which applies the
-/// cumulative sum after the inverse transform.
-///
-/// This is a `const fn` and is total: every `(use_dpcm, mode_is_v_pred)`
-/// combination maps to a defined result with no error path.
+/// Selects the AV2 § 7.15.4 DPCM cumulative-sum direction for a transform block, or `None` when DPCM is not applied (`docs/spec/av2/1.0.0/07-decoding-process.md#s-7-15-4`).
 pub const fn dpcm_direction(use_dpcm: bool, mode_is_v_pred: bool) -> Option<DpcmDirection> {
     if !use_dpcm {
         None
@@ -336,21 +252,21 @@ mod tests {
     fn transform_shift_rejects_non_av2_shapes() {
         assert!(matches!(
             transform_shift(1, 1),
-            Err(ReconError::InvalidTransformShiftShape {
-                log2_width: 1,
-                log2_height: 1
+            Err(ReconError::InvalidParameter {
+                context: "tx_size_index"
             })
         ));
         assert!(matches!(
             transform_shift(7, 7),
-            Err(ReconError::InvalidTransformShiftShape {
-                log2_width: 7,
-                log2_height: 7
+            Err(ReconError::InvalidParameter {
+                context: "tx_size_index"
             })
         ));
         assert!(matches!(
             transform_shift(3, 7),
-            Err(ReconError::InvalidTransformShiftShape { .. })
+            Err(ReconError::InvalidParameter {
+                context: "tx_size_index"
+            })
         ));
     }
 
@@ -428,11 +344,11 @@ mod tests {
     fn get_transform_1d_type_rejects_out_of_range_plane_tx_type() {
         assert!(matches!(
             get_transform_1d_type(16, TransformPass::Row, 8, false),
-            Err(ReconError::InvalidPlaneTxType { plane_tx_type: 16 })
+            Err(ReconError::InvalidParameter { .. })
         ));
         assert!(matches!(
             get_transform_1d_type(usize::MAX, TransformPass::Col, 8, true),
-            Err(ReconError::InvalidPlaneTxType { .. })
+            Err(ReconError::InvalidParameter { .. })
         ));
     }
 

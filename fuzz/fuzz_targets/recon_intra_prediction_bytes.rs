@@ -12,13 +12,12 @@ use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, IntraCardinalDirection, IntraDcEdges,
     IntraDirectionalAngle, IntraDirectionalAngleEdges, IntraMiddleDirectionalAngle,
     IntraMiddleDirectionalAngleEdges, IntraPaethEdges, IntraRectBlockSize, IntraSmoothEdges,
-    IntraSmoothMode, IntraSquareBlockSize, OutputIndex, PixelFormat, PlaneId, PlaneRect, PlaneSize,
-    ReconSample, predict_intra_cardinal_directional_rect_into, predict_intra_dc_rect_into,
-    predict_intra_dc_rect_value, predict_intra_dc_square_value,
-    predict_intra_dc_subsampled_rect_into, predict_intra_dc_subsampled_rect_value,
-    predict_intra_directional_angle_rect_into_with, predict_intra_ibp_dc_rect_into_with,
-    predict_intra_middle_directional_angle_rect_into_with, predict_intra_paeth_rect_into_with,
-    predict_intra_smooth_rect_into_with,
+    IntraSmoothMode, OutputIndex, PixelFormat, PlaneId, PlaneRect, PlaneSize, ReconSample,
+    predict_intra_cardinal_directional_rect_into, predict_intra_dc_rect_into,
+    predict_intra_dc_rect_value, predict_intra_dc_subsampled_rect_into,
+    predict_intra_dc_subsampled_rect_value, predict_intra_directional_angle_rect_into_with,
+    predict_intra_ibp_dc_rect_into_with, predict_intra_middle_directional_angle_rect_into_with,
+    predict_intra_paeth_rect_into_with, predict_intra_smooth_rect_into_with,
 };
 
 const MIN_BLOCK_LOG2: u8 = 2;
@@ -98,23 +97,21 @@ fn run_direct_dc_case<T: ReconSample>(input: &mut FuzzInput<'_>, bit_depth: BitD
         &mut subsampled_output,
         subsampled_stride,
     );
-    let Some(square_left) = samples_from_input::<T>(input, square_size.side_len(), bit_depth)
-    else {
+    let Some(square_left) = samples_from_input::<T>(input, square_size.width(), bit_depth) else {
         return;
     };
-    let Some(square_above) = samples_from_input::<T>(input, square_size.side_len(), bit_depth)
-    else {
+    let Some(square_above) = samples_from_input::<T>(input, square_size.width(), bit_depth) else {
         return;
     };
     let square_edges = dc_edges(edge_selector, &square_left, &square_above);
-    let _ = predict_intra_dc_square_value(bit_depth, square_size, square_edges);
-    let Some(mut square_output) = output_buffer::<T>(input, square_size.into(), bit_depth) else {
+    let _ = predict_intra_dc_rect_value(bit_depth, square_size, square_edges);
+    let Some(mut square_output) = output_buffer::<T>(input, square_size, bit_depth) else {
         return;
     };
-    let square_stride = output_stride(input, square_size.side_len());
+    let square_stride = output_stride(input, square_size.width());
     let _ = predict_intra_dc_rect_into(
         bit_depth,
-        square_size.into(),
+        square_size,
         square_edges,
         &mut square_output,
         square_stride,
@@ -458,9 +455,9 @@ fn rect_size_from_input(input: &mut FuzzInput<'_>) -> Option<IntraRectBlockSize>
     IntraRectBlockSize::new(log2_width, log2_height).ok()
 }
 
-fn square_size_from_input(input: &mut FuzzInput<'_>) -> Option<IntraSquareBlockSize> {
+fn square_size_from_input(input: &mut FuzzInput<'_>) -> Option<IntraRectBlockSize> {
     let log2_size = MIN_BLOCK_LOG2 + input.byte() % BLOCK_LOG2_SPAN;
-    IntraSquareBlockSize::new(log2_size).ok()
+    IntraRectBlockSize::new(log2_size, log2_size).ok()
 }
 
 fn dc_edges<'a, T: ReconSample>(

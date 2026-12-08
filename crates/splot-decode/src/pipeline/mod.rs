@@ -94,7 +94,6 @@ pub(crate) fn decode_frames_from_plan(
     decode_frames_from_plan_on_threads(bytes, options, 1)
 }
 
-/// [`decode_frames_from_plan`] on a row scheduler of `threads` workers, with one frame in flight.
 #[cfg(test)]
 pub(crate) fn decode_frames_from_plan_on_threads(
     bytes: &[u8],
@@ -104,7 +103,6 @@ pub(crate) fn decode_frames_from_plan_on_threads(
     collect_frames_from_plan(bytes, options, threads, PipelineFrame::ready_frame)
 }
 
-/// Decodes `bytes` through [`emit_frames`] and keeps `collect` of each emitted frame. The session detaches held frames, as the streaming decoder does.
 #[cfg(test)]
 pub(crate) fn collect_frames_from_plan<R: Send>(
     bytes: &[u8],
@@ -139,7 +137,6 @@ pub(crate) struct BruLrAuditFrame {
     pub(crate) motion_field: Option<Arc<crate::prediction::inter::TemporalMotionField>>,
 }
 
-/// Captures per-frame BRU state and the restoration spans before and after the BRU gate.
 #[cfg(test)]
 pub(crate) fn collect_bru_lr_audit(
     bytes: &[u8],
@@ -181,7 +178,6 @@ pub(crate) fn collect_bru_lr_audit(
     Ok((frames?, audits))
 }
 
-/// Decodes every temporal unit of `source` and passes each displayed frame to `emit` in display order.
 pub(crate) fn emit_frames(
     source: &mut dyn UnitSource,
     options: &DecodeOptions,
@@ -211,7 +207,6 @@ pub(crate) fn emit_frames(
     decoded
 }
 
-/// Retires unowned frames into their physical entries and returns their planes.
 pub(in crate::pipeline) trait FrameRetention {
     fn retains(&self, frame_index: usize) -> bool;
     fn forget(&mut self, frame_index: usize);
@@ -290,7 +285,6 @@ pub(in crate::pipeline) fn reclaim_unowned_frames_with(
     Ok(())
 }
 
-/// Runs the `max_reference_store_bytes` admission `check` of the next frame.
 #[expect(clippy::too_many_arguments)]
 fn admit_within_reference_store(
     mut check: impl FnMut(&XLayerTable, u64) -> Result<()>,
@@ -402,7 +396,6 @@ fn parse_inter_core_with_effects(
         frame_index,
     )
 }
-/// Runs `$body` with `$t` bound to the sample type of `$sequence`: the one place the driver picks a bit depth.
 macro_rules! with_sample_bit_depth {
     ($bit_depth:expr, $t:ident, $body:expr) => {
         match $bit_depth {
@@ -469,7 +462,6 @@ pub(crate) fn decode_key_frame(
     }
 }
 
-/// The null reference set of a key / intra-only frame walk.
 fn empty_key_reference<T: splot_recon::ReconSample>(
     offset: ByteOffset,
 ) -> Result<inter::InterReferenceState<T>> {
@@ -622,10 +614,6 @@ fn decode_key_frame_with_effects(
     })
 }
 
-/// Starts the row scheduler of a context with more than one worker thread.
-///
-/// # Errors
-/// Returns [`crate::DecodeError::Pool`] when a worker thread cannot start.
 pub(crate) fn row_scheduler(
     threads: NonZeroUsize,
     backend: splot_core::simd::ResolvedBackend,
@@ -644,7 +632,6 @@ pub(crate) fn row_scheduler(
     )?)))
 }
 
-/// Runs one decode over its retained storage, and resolves the run's outcome against the filter phases the ring collected.
 fn drive_frames(
     source: &mut dyn UnitSource,
     options: &DecodeOptions,
@@ -682,7 +669,6 @@ fn drive_frames(
     }
 }
 
-/// Hands one single-tile inter frame to the row scheduler and returns the handles the driver records for it before its samples exist.
 fn share_sequence(
     cached: &mut Option<Arc<SequenceHeader>>,
     sequence: &SequenceHeader,
@@ -725,8 +711,14 @@ fn push_split_inter<T: SplitSample>(
         core.frame_is_intra == Some(true),
     )?;
     let motion = frames.reserve_motion(geometry.motion_layout())?;
-    let (slot, finish) =
-        inflight::reserve_pending_slot(geometry.info(), T::erase, ring, frames, frame_index)?;
+    let (slot, finish) = inflight::reserve_pending_slot(
+        geometry.info(),
+        core.refresh_frame_flags != Some(0),
+        T::erase,
+        ring,
+        frames,
+        frame_index,
+    )?;
     let entropy = inter::entropy_dependencies(&core, sequence, &reference);
     let motion_deps = core
         .inter

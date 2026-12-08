@@ -30,17 +30,14 @@ pub struct PlaneSize {
 }
 
 impl PlaneSize {
-    /// The size of a plane that holds no samples, used only for an emptied
-    /// [`crate::SharedFrame`] allocation that is never read.
     pub(crate) const EMPTY: Self = Self {
         width: 0,
         height: 0,
     };
 
     /// Creates a positive plane size.
-    ///
     /// # Errors
-    /// Returns [`ReconError::ZeroDimension`] if either dimension is zero.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub const fn new(width: usize, height: usize) -> Result<Self> {
         match check_dimensions(width, height, "plane width", "plane height") {
             Ok((width, height)) => Ok(Self { width, height }),
@@ -48,7 +45,6 @@ impl PlaneSize {
         }
     }
 
-    /// Creates a positive plane size without rechecking invariants.
     pub(crate) const fn new_unchecked(width: usize, height: usize) -> Self {
         Self { width, height }
     }
@@ -74,7 +70,6 @@ pub struct PlaneRect {
 }
 
 impl PlaneRect {
-    /// The rectangle of a plane that holds no samples; see [`PlaneSize::EMPTY`].
     pub(crate) const EMPTY: Self = Self {
         x: 0,
         y: 0,
@@ -83,9 +78,8 @@ impl PlaneRect {
     };
 
     /// Creates a positive visible rectangle.
-    ///
     /// # Errors
-    /// Returns [`ReconError::ZeroDimension`] if width or height is zero.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub const fn new(x: usize, y: usize, width: usize, height: usize) -> Result<Self> {
         match check_dimensions(width, height, "visible width", "visible height") {
             Ok((width, height)) => Ok(Self {
@@ -95,6 +89,15 @@ impl PlaneRect {
                 height,
             }),
             Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) const fn new_unchecked(x: usize, y: usize, width: usize, height: usize) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
         }
     }
 
@@ -136,10 +139,8 @@ impl PlaneRect {
     }
 
     /// Validates that this rectangle is fully inside `storage`.
-    ///
     /// # Errors
-    /// Returns [`ReconError::VisibleRectOutOfBounds`] when the rectangle
-    /// exceeds the storage bounds.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn ensure_within(self, storage: PlaneSize) -> Result<()> {
         if self.is_within(storage) {
             Ok(())

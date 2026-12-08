@@ -1,24 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! NEON form of the [`InverseTransformAdd`] passes.
-//!
-//! At 8 bits the § 7.14.4 dequantization clamp and the § 7.15.2.1 row
-//! clamps are all `±2^15`, the `i16` range, so the row inputs and outputs
-//! are `i16` lanes and each of those clamps is one `sqxtn` saturation. Each
-//! product is one `smlal` by lane into `i32`: a row's lanes are its outputs,
-//! a column's lanes are the block's columns. A `DCT` row splits into even
-//! and odd inputs at every length and a `DCT` column into even and odd rows,
-//! by the § 9.6 table identities checked here and in the parent module;
-//! every product is still an input times a table entry, so the sums are the
-//! § 7.15.2.1 matrix sums. The add is `Clip1(p + Sat16(r))` as in the parent.
-//! The row kernels are macros: as functions, LLVM keeps the larger ones out
-//! of line and passes their sums through memory.
-//!
-//! A deeper block takes the same passes while its row inputs and outputs stay
-//! inside `i16`, where its wider clamps do not bind: [`add_words`] reports a
-//! block whose inputs may leave that range or whose row output reaches an
-//! `i16` limit before it writes any sample.
+//! NEON form of the `InverseTransformAdd` passes.
 
 use core::arch::aarch64::*;
 
@@ -43,14 +26,10 @@ use blocks::{block4x4, block4x8, block8, block8x4};
 use columns::{Columns, col_pass};
 use rows::{row_pass, scaled};
 
-/// Eight `i16` table entries, one vector, aligned so that no load of it
-/// crosses a cache line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(align(16))]
 pub(super) struct Lanes([i16; 8]);
 
-/// `kernel[j][i]` (input `j`, output `i`) as `i16` in groups of eight
-/// outputs, zero padded, the output index reversed for `FDDT`.
 const fn table<const N: usize, const G: usize>(
     kernel: &[[i32; N]; N],
     reversed: bool,
@@ -71,7 +50,6 @@ const fn table<const N: usize, const G: usize>(
     out
 }
 
-/// The odd rows of the `DCT` `kernel` over its first `H = N / 2` outputs.
 const fn odd<const N: usize, const H: usize, const G: usize>(
     kernel: &[[i32; N]; N],
 ) -> [[Lanes; G]; H] {
@@ -89,8 +67,6 @@ const fn odd<const N: usize, const H: usize, const G: usize>(
     out
 }
 
-/// The `DCT` `kernel` for the column pass: entry `[p][g]` holds
-/// `kernel[2p][4g..4g + 4]`, then `kernel[2p + 1][4g..4g + 4]`.
 const fn pairs<const N: usize, const H: usize, const G: usize>(
     kernel: &[[i32; N]; N],
 ) -> [[Lanes; G]; H] {
@@ -109,10 +85,6 @@ const fn pairs<const N: usize, const H: usize, const G: usize>(
     out
 }
 
-/// Row quads of the `DCT` `kernel` for the two-level column split: with
-/// `odd == 0`, entry `[q][g]` holds `kernel[4q][4g..4g + 4]` then
-/// `kernel[4q + 2][4g..4g + 4]` over the first `N / 4` outputs; with
-/// `odd == 1`, `kernel[4q + 1]` then `kernel[4q + 3]` over the first `N / 2`.
 const fn quads<const N: usize, const Q: usize, const G: usize>(
     kernel: &[[i32; N]; N],
     odd: usize,
@@ -132,8 +104,6 @@ const fn quads<const N: usize, const Q: usize, const G: usize>(
     out
 }
 
-/// `full[2m][i] == half[m][i]` for `i < H`: the even rows of a `DCT` are the
-/// half-size `DCT`.
 const fn even_rows_halve<const N: usize, const H: usize>(
     full: &[[i32; N]; N],
     half: &[[i32; H]; H],
@@ -180,7 +150,6 @@ static ODD16C: [[Lanes; 2]; 4] = quads(&DCT_KERNEL16, 1);
 static EVEN32: [[Lanes; 2]; 8] = quads(&DCT_KERNEL32, 0);
 static ODD32C: [[Lanes; 4]; 8] = quads(&DCT_KERNEL32, 1);
 
-/// The row `DCT` tables: the 4-point `DCT` and the odd rows at 8, 16 and 32.
 type DctTables = (
     [[Lanes; 1]; 4],
     [[Lanes; 1]; 4],
@@ -189,32 +158,21 @@ type DctTables = (
 );
 static DCT_TABLES: DctTables = (DCT4, ODD8, ODD16, ODD32);
 
-/// [`DCT_TABLES`] behind an opaque pointer: read once per row, it keeps the
-/// table loads in the row loops instead of hoisting more vectors than there
-/// are registers.
 #[inline]
 fn tables() -> &'static DctTables {
     core::hint::black_box(&DCT_TABLES)
 }
 
-/// One resolved pass.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Pass {
-    /// The § 7.15.2.3 identity with its scale.
     Identity(i16),
-    /// A 4-point kernel.
     Four(&'static [[Lanes; 1]; 4]),
-    /// An 8-point kernel other than `DCT`.
     Eight(&'static [[Lanes; 1]; 8]),
-    /// A 16-point kernel other than `DCT`.
     Sixteen(&'static [[Lanes; 2]; 16]),
-    /// The `DCT` of the given length, at least 8.
     Dct(usize),
 }
 
 impl Pass {
-    /// The pass of `dim` over `len` samples, as
-    /// [`crate::inverse_transform::select_kernel`] resolves it.
     pub(super) const fn of(dim: InverseTransform2dDim, len: usize) -> Self {
         use InverseTransform1dType::{Adst, Dct, Ddtx, Fddt, Fdst};
         let InverseTransform2dDim::Kernel(kind) = dim else {
@@ -237,14 +195,12 @@ impl Pass {
     }
 }
 
-/// `lanes` as a vector.
 #[inline]
 #[target_feature(enable = "neon")]
 fn lanes(t: Neon, lanes: &Lanes) -> int16x8_t {
     i16x8::load_array_ref(t, &lanes.0).into()
 }
 
-/// The four lanes of `v` reversed.
 #[inline]
 #[target_feature(enable = "neon")]
 fn reverse(v: int32x4_t) -> int32x4_t {
@@ -252,15 +208,12 @@ fn reverse(v: int32x4_t) -> int32x4_t {
     vextq_s32::<2>(pairs, pairs)
 }
 
-/// `Sat16(Round2(v, shift))` of two vectors, for `shift` holding `-shift`.
 #[inline]
 #[target_feature(enable = "neon")]
 fn narrow(lo: int32x4_t, hi: int32x4_t, shift: int32x4_t) -> int16x8_t {
     vqmovn_high_s32(vqmovn_s32(vrshlq_s32(lo, shift)), vrshlq_s32(hi, shift))
 }
 
-/// Whether no lane of `rows` is at an `i16` limit (or at `-i16::MAX`), as a
-/// saturated row output is.
 #[inline]
 #[target_feature(enable = "neon")]
 fn unsaturated(rows: &[int16x8_t]) -> bool {
@@ -270,31 +223,24 @@ fn unsaturated(rows: &[int16x8_t]) -> bool {
     vmaxvq_s16(largest) < i16::MAX
 }
 
-/// Adds eight residuals to a block at sample index `at`: contiguous, or with
-/// `Some(stride)` four there and four `stride` later.
 pub(super) trait Add: FnMut(usize, Option<usize>, int16x8_t) {}
 
 impl<F: FnMut(usize, Option<usize>, int16x8_t)> Add for F {}
 
-/// Half of the scratch: 1024 `i16` in groups of eight.
 type Half = [[i32; 4]; 128];
 
-/// The eight `i16` from `i16` index `at` (a multiple of 8) of `buf`.
 #[inline]
 #[target_feature(enable = "neon")]
 fn get16(t: Neon, buf: &Half, at: usize) -> int16x8_t {
     vreinterpretq_s16_s32(i32x4::from_slice(t, &buf[(at / 8) & 127]).into())
 }
 
-/// Stores eight `i16` at `i16` index `at` (a multiple of 8) of `buf`.
 #[inline]
 #[target_feature(enable = "neon")]
 fn put16(t: Neon, buf: &mut Half, at: usize, v: int16x8_t) {
     i32x4::<Neon>::simd_from(t, vreinterpretq_s32_s16(v)).store_array(&mut buf[(at / 8) & 127]);
 }
 
-/// `tbl` indices that move the last `n` of eight `i32` lanes to lanes
-/// `0..n` and zero the rest, for `n` below 8.
 static TAIL: [[[u8; 16]; 2]; 8] = {
     let mut out = [[[0xFF; 16]; 2]; 8];
     let mut n = 0;
@@ -309,7 +255,6 @@ static TAIL: [[[u8; 16]; 2]; 8] = {
     out
 };
 
-/// Eight `i32` as two vectors.
 #[inline]
 #[target_feature(enable = "neon")]
 fn split8(t: Neon, v: &[i32; 8]) -> (int32x4_t, int32x4_t) {
@@ -320,8 +265,6 @@ fn split8(t: Neon, v: &[i32; 8]) -> (int32x4_t, int32x4_t) {
     )
 }
 
-/// The coefficients of `coeffs` from `start` (fewer than eight), zero
-/// padded to eight lanes.
 #[inline]
 #[target_feature(enable = "neon")]
 fn load_tail(t: Neon, coeffs: &[i32], start: usize) -> (int32x4_t, int32x4_t) {
@@ -340,10 +283,6 @@ fn load_tail(t: Neon, coeffs: &[i32], start: usize) -> (int32x4_t, int32x4_t) {
     (vreinterpretq_s32_u8(lo), vreinterpretq_s32_u8(hi))
 }
 
-/// § 7.14.4 `sign * (Round2(Abs(q) * q2 & 0xFFFFFF, 3) >> denom)`, unclamped,
-/// for `q2_8` holding `q2 << 8` and `denom` holding `-denom`: the product
-/// by `q2 << 8` wraps to `(Abs(q) * q2 & 0xFFFFFF) << 8`, so one rounding
-/// shift by 11 is the masked `Round2(.., 3)`.
 #[inline]
 #[target_feature(enable = "neon")]
 fn dequantize<const DENOM: bool>(v: int32x4_t, q2_8: uint32x4_t, denom: int32x4_t) -> int32x4_t {
@@ -358,10 +297,6 @@ fn dequantize<const DENOM: bool>(v: int32x4_t, q2_8: uint32x4_t, denom: int32x4_
     vsubq_s32(veorq_s32(vreinterpretq_s32_u32(scaled), sign), sign)
 }
 
-/// Hands chunk `i` of `$coeffs`, its eight inputs `(a, b)` through `$f`,
-/// to `$sink(i, v)`, skipping all-zero chunks when `$mode` is
-/// `(first, true)`; `$dc` marks chunk 0 when `first`. Returns the chunk
-/// count.
 macro_rules! load_chunks {
     ($t:ident, $coeffs:expr, $mode:expr, $sink:expr, |$a:ident, $b:ident, $dc:ident| $f:expr) => {{
         let (coeffs, (first, skip)): (&[i32], (bool, bool)) = ($coeffs, $mode);
@@ -388,13 +323,6 @@ macro_rules! load_chunks {
     }};
 }
 
-/// Hands each chunk of eight row inputs of `coeffs` to `sink(i, v)`, with
-/// `SKIP` only the chunks with a nonzero coefficient: the § 7.14.4
-/// dequantization with its clamp when `dequant` is given, the optional
-/// `Round2(x * 2896, 12)` rescale (`sqrdmulh` by `2896 * 8` of the clamped
-/// value) and the § 7.15.2.1 row input clamp; an input without `dequant`,
-/// the secondary transform output, is already in the clamp. `first` marks
-/// chunk 0 as holding the DC coefficient. Returns the chunk count.
 #[inline]
 #[target_feature(enable = "neon")]
 fn load_prefix<const SKIP: bool>(
@@ -438,9 +366,6 @@ fn load_prefix<const SKIP: bool>(
     }
 }
 
-/// The row inputs of `coeffs` (rows `in_w` apart) as `i16` rows of `w` in
-/// `out` for the first `coded` rows, as [`load_prefix`] gives them; a macro,
-/// so that each instance of [`transform`] keeps it inline.
 macro_rules! load_rows {
     ($t:ident, $input:expr, $load:expr, $geometry:expr, $out:expr) => {{
         let ((coeffs, in_w), load, (coded, w), out): (
@@ -470,7 +395,6 @@ macro_rules! load_rows {
     }};
 }
 
-/// `Sat16(Round2(v * scale, shift))`.
 #[inline]
 #[target_feature(enable = "neon")]
 fn scale(v: int16x8_t, scale: i16, shift: int32x4_t) -> int16x8_t {
@@ -481,7 +405,6 @@ fn scale(v: int16x8_t, scale: i16, shift: int32x4_t) -> int16x8_t {
     )
 }
 
-/// `Clip1(p + v)` of the eight bytes from `at`.
 #[inline]
 #[target_feature(enable = "neon")]
 fn add8(dst: &mut [u8], at: usize, v: int16x8_t) {
@@ -490,8 +413,6 @@ fn add8(dst: &mut [u8], at: usize, v: int16x8_t) {
     }
 }
 
-/// `Clip1(p + v)` of the four bytes from `at` (low lanes) and from
-/// `at + stride` (high lanes).
 #[inline]
 #[target_feature(enable = "neon")]
 fn add4x2(dst: &mut [u8], at: usize, stride: usize, v: int16x8_t) {
@@ -509,7 +430,6 @@ fn add4x2(dst: &mut [u8], at: usize, stride: usize, v: int16x8_t) {
     }
 }
 
-/// `Clip1(p + v)` of the eight bytes of `pred`.
 #[inline]
 #[target_feature(enable = "neon")]
 fn add_bytes(pred: u64, v: int16x8_t) -> u64 {
@@ -517,7 +437,6 @@ fn add_bytes(pred: u64, v: int16x8_t) -> u64 {
     vget_lane_u64::<0>(vreinterpret_u64_u8(vqmovun_s16(vqaddq_s16(v, pred))))
 }
 
-/// The [`Add`] of the 8-bit block `dst`.
 #[inline]
 #[target_feature(enable = "neon")]
 fn bytes(dst: &mut [u8]) -> impl Add + '_ {
@@ -527,8 +446,6 @@ fn bytes(dst: &mut [u8]) -> impl Add + '_ {
     }
 }
 
-/// `p = Min(Sat_u16(p + v), max)` of the samples `p` of `out`, which is
-/// `Clip1(p + v)` for `p <= max`.
 #[inline]
 #[target_feature(enable = "neon")]
 fn clip_words(t: Neon, out: &mut [u16; 8], v: int16x8_t, max: uint16x8_t) {
@@ -536,7 +453,6 @@ fn clip_words(t: Neon, out: &mut [u16; 8], v: int16x8_t, max: uint16x8_t) {
     u16x8::<Neon>::simd_from(t, sum).store_array(out);
 }
 
-/// The [`Add`] of the block `dst` of samples up to `max`, by [`clip_words`].
 #[inline]
 #[target_feature(enable = "neon")]
 fn words(t: Neon, dst: &mut [u16], max: uint16x8_t) -> impl Add + '_ {
@@ -568,9 +484,6 @@ fn words(t: Neon, dst: &mut [u16], max: uint16x8_t) -> impl Add + '_ {
     }
 }
 
-/// Whether every row input [`load_prefix`] gives for `coeffs` fits `i16`
-/// before its narrowing: the largest magnitude, dequantized without the
-/// § 7.14.4 mask, which only lowers it.
 #[inline]
 #[target_feature(enable = "neon")]
 fn inputs_fit(t: Neon, coeffs: &[i32], dequant: Option<FlatDequant>) -> bool {
@@ -601,7 +514,6 @@ fn inputs_fit(t: Neon, coeffs: &[i32], dequant: Option<FlatDequant>) -> bool {
     i16::try_from(level).is_ok()
 }
 
-/// Adds the constant `residual` to the `w x h` block at the start of `dst`.
 #[inline]
 #[target_feature(enable = "neon")]
 fn add_constant(t: Neon, dst: &mut [u8], (w, h, stride): (usize, usize, usize), residual: i32) {
@@ -633,8 +545,6 @@ fn add_constant(t: Neon, dst: &mut [u8], (w, h, stride): (usize, usize, usize), 
 }
 
 fearless_simd::kernel!(
-    /// Adds the transform of a `DCT_DCT` block whose only coefficient is
-    /// `dc` to the 8-bit block at the start of `dst`: one constant residual.
     #[inline(never)]
     pub(super) fn add_flat(
         t: Neon,
@@ -665,14 +575,6 @@ fearless_simd::kernel!(
     }
 );
 
-/// [`add`] of a block with more than a DC coefficient or another type than
-/// `DCT_DCT` to `dst`, through its [`Add`] `adder(dst)`. With identity rows
-/// and columns each output depends on its own coefficient only, so all-zero
-/// chunks add nothing.
-/// With `WORDS` every sample is added, after the whole row pass, and the
-/// result is `Err(coded)`, with nothing added, when a row output is at an
-/// `i16` limit: the row pass stops at that row, and the first half of
-/// `scratch` holds the row inputs of the `coded` rows.
 #[inline(never)]
 #[target_feature(enable = "neon")]
 fn transform<const WORDS: bool, D, A: Add>(
@@ -776,8 +678,6 @@ fn transform<const WORDS: bool, D, A: Add>(
     Ok(())
 }
 
-/// [`add_small`] through `add`; with `WORDS`, `false` with nothing added
-/// when a row output is at an `i16` limit.
 #[inline]
 #[target_feature(enable = "neon")]
 fn small<const WORDS: bool>(
@@ -820,10 +720,6 @@ fn small<const WORDS: bool>(
 }
 
 fearless_simd::kernel!(
-    /// Adds the transform of the coefficients (rows `in_w` apart) to the
-    /// 8-bit block at the start of `dst`, as [`InverseTransformAdd::add`]
-    /// does; the caller checked the shape, the lengths and that the block
-    /// fits.
     #[inline(never)]
     pub(super) fn add(
         t: Neon,
@@ -837,8 +733,6 @@ fearless_simd::kernel!(
 );
 
 fearless_simd::kernel!(
-    /// [`add`] of a 4x4, 8x4 or 4x8 block, its rows and columns in registers;
-    /// a separate entry, so that the general kernel keeps its code layout.
     #[inline(never)]
     pub(super) fn add_small(
         t: Neon,
@@ -852,8 +746,6 @@ fearless_simd::kernel!(
 );
 
 fearless_simd::kernel!(
-    /// Adds the column-clamped constant `residual` to the block of
-    /// `bit_depth` samples at the start of `dst`, as [`add_flat`] does.
     #[inline(never)]
     pub(super) fn add_flat_words(
         t: Neon,
@@ -883,11 +775,6 @@ fearless_simd::kernel!(
 );
 
 fearless_simd::kernel!(
-    /// [`add`] onto the block of `bit_depth` samples at the start of `dst`.
-    /// `Err(coded)`, with `dst` unwritten, when a row input may leave `i16`
-    /// or a row output reaches an `i16` limit; with `coded > 0` the first
-    /// half of `scratch` holds the row inputs of the first `coded` rows, for
-    /// [`wide_rows`].
     #[inline(never)]
     pub(super) fn add_words(
         t: Neon,
@@ -914,10 +801,6 @@ fearless_simd::kernel!(
 );
 
 fearless_simd::kernel!(
-    /// The row pass over the row inputs of the first `coded` rows that
-    /// [`add_words`] leaves in the first half of `scratch[1]`, into
-    /// `scratch[0]` as the generic kernel holds its row outputs: `i32` in the
-    /// § 7.15.2.1 row clamp of `bit_depth`.
     #[cold]
     #[inline(never)]
     pub(super) fn wide_rows(

@@ -1,33 +1,22 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The eight-bit unscaled § 7.13.3.18 interpolation of [`super`] in NEON
-//! lanes.
-//!
-//! With halved taps one pass over eight-bit samples sums exactly in `i16`,
-//! and the vertical pass of a two-pass block weighs its rounded horizontal
-//! rows into `i32`. A strip kernel runs 8 or 16 columns of a row per vector
-//! and a 4-column kernel two rows; the rows of a vertical pass stay in a
-//! register ring, so no pass stages through memory. A compound cell keeps
-//! both predictors of a 4x4 or 8x8 cell in registers for the average. Each
-//! entry takes the blocks [`super`] sends it.
+//! The eight-bit unscaled § 7.13.3.18 interpolation of `super` in NEON lanes.
 
 #![allow(
     clippy::inline_always,
     reason = "measured strip-kernel row and store helpers"
 )]
 
+use super::super::CellPlacement;
 use super::super::block::{Block, Geometry, Sink, Taps, Window, is_cell};
 use super::super::cell::{Cell, Plane, Written};
 use super::super::rows::{Average, Out, Prep, Put, rows, rows_mut, span, store_pair};
-use super::super::{CellPlacement, ReferencePlaneView};
 use super::pairs;
+use crate::PlaneSlice;
 use core::arch::aarch64::*;
 use fearless_simd::{Bytes, Neon, Simd, SimdBase, SimdFrom, i8x16, i16x8, i32x4, u8x16, u64x2};
 
-/// Where a register cell reads window row `r`: `base + r * stride`, or
-/// when clamped row `top + r` clamped to `first..=last` from column `base`,
-/// window column `c` from column `clamp(start + c, low, high)` of the load.
 #[derive(Clone, Copy, Default)]
 pub(in crate::subpel_mc) struct Reads {
     pub(in crate::subpel_mc) base: usize,
@@ -38,10 +27,6 @@ pub(in crate::subpel_mc) struct Reads {
     pub(in crate::subpel_mc) columns: [i16; 3],
 }
 
-/// The [`Reads`] of `window` in a plane of `geometry` within `bounds`, and
-/// whether they are clamped: in place when every read is inside the clip
-/// bounds, else the § 7.13.3.18 `Clip3` reads; `None` when the clip range
-/// is empty or a clamped row cannot load 16 samples.
 #[inline(always)]
 pub(in crate::subpel_mc) fn reads(
     window: &Window,
@@ -82,30 +67,19 @@ pub(in crate::subpel_mc) fn reads(
     Some((reads, true))
 }
 
-/// What a kernel stores from byte lanes: `N` outputs of a row at a time,
-/// `N` 8 or 16, or four of each of two rows, as `Clip1` samples
-/// ([`Self::bytes`]) or compound predictors ([`Self::preds`]).
 pub(in crate::subpel_mc) trait ByteOut: Out {
-    /// The `N` first predictors of `row`.
     fn first<const N: usize>(t: Neon, _: &Self::Row<'_>) -> [int16x8_t; 2] {
         [i16x8::splat(t, 0).into(); 2]
     }
-    /// The four first predictors of each of rows `a` and `b`.
     fn first_pair(t: Neon, _: &Self::Row<'_>, _: &Self::Row<'_>) -> int16x8_t {
         i16x8::splat(t, 0).into()
     }
-    /// Stores `N` samples.
     fn bytes<const N: usize>(_: Neon, _: Self::Row<'_>, _: uint8x16_t) {}
-    /// Stores four samples into each of rows `a` (lanes `0..4`) and `b`
-    /// (lanes `4..8`).
     fn bytes_pair(_: Neon, _: Self::Row<'_>, _: Self::Row<'_>, _: uint8x16_t) {}
-    /// Stores `N` compound predictors, the second eight in `values[1]`.
     fn preds<const N: usize>(_: Neon, _: Self::Row<'_>, _: [int16x8_t; 2]) {}
-    /// Stores four compound predictors into each of rows `a` and `b`.
     fn preds_pair(_: Neon, _: Self::Row<'_>, _: Self::Row<'_>, _: int16x8_t) {}
 }
 
-/// `N` bytes into `row`.
 #[inline(always)]
 fn store_row<const N: usize>(t: Neon, row: &mut [u8], values: uint8x16_t) {
     let values = u8x16::<Neon>::simd_from(t, values);
@@ -152,16 +126,10 @@ impl ByteOut for Put<'_, u16> {
     }
 }
 
-/// A compound predictor sample: eight-bit predictors fit `i16`, 16-bit
-/// ones need `i32`.
 pub(in crate::subpel_mc) trait Pred: Copy {
-    /// Stores `N` predictors, 8 or 16.
     fn store<const N: usize>(t: Neon, row: &mut [Self], values: [int16x8_t; 2]);
-    /// Loads `N` predictors, 8 or 16, zero past the slice.
     fn load<const N: usize>(t: Neon, row: &[Self]) -> [int16x8_t; 2];
-    /// Stores lanes `0..4` into row `a` and `4..8` into row `b`.
     fn store_pair(t: Neon, a: &mut [Self], b: &mut [Self], values: int16x8_t);
-    /// Loads four predictors of each of rows `a` and `b`, zero past them.
     fn load_pair(t: Neon, a: &[Self], b: &[Self]) -> int16x8_t;
 }
 
@@ -240,7 +208,6 @@ impl Pred for i32 {
     }
 }
 
-/// Four `i32` values from `at`, zero past the slice.
 #[inline(always)]
 fn load4(t: Neon, values: &[i32], at: usize) -> i32x4<Neon> {
     values
@@ -284,9 +251,6 @@ impl<P: Pred> ByteOut for Average<'_, P, u8> {
     }
 }
 
-/// Calls `$f::<H, V, N>` for the shape key `15 * (N / 16) + 5 * (H / 2) +
-/// V` of a strip kernel, `N` 8 or 16, `H` 0, 2 or 4 and `V` 0 to 4; a
-/// 16-column strip has one pass.
 macro_rules! strip_shapes {
     ($key:expr, $f:ident::<$o:ident> $args:tt) => {
         strip_shapes!(@ $key, $f $o $args, [
@@ -303,8 +267,6 @@ macro_rules! strip_shapes {
     };
 }
 
-/// Calls `$f::<H, V>` of a 4-column block for the shape key `5 * (H / 2) +
-/// V`, `H` 0 or 2 and `V` 0 to 4.
 macro_rules! pair_shapes {
     ($key:expr, $f:ident::<$o:ident> $args:tt) => {
         pair_shapes!(@ $key, $f $o $args,
@@ -318,9 +280,6 @@ macro_rules! pair_shapes {
     };
 }
 
-/// [`cell_groups`] of the `W`-square cell whose passes have `$h` and `$v`
-/// tap pairs, which [`is_cell`] admits, read in place or with `$c` clamped;
-/// zero for any other shape.
 macro_rules! cells {
     ($h:expr, $v:expr, $c:expr, $args:tt) => {
         if W == 4 {
@@ -342,13 +301,8 @@ macro_rules! cells {
     };
 }
 
-/// A reference of a register cell: its [`Reads`], whether they are
-/// clamped, and the taps of both passes.
 type Placed = (Reads, bool, Option<&'static Taps>, Option<&'static Taps>);
 
-/// The [`Placed`] reads of the `W`-square register cell of `filter` at
-/// `placement` in a plane of `geometry`; `None` for a cell [`is_cell`] does
-/// not admit or an empty clip range.
 #[inline(always)]
 fn place<const W: usize>(
     filter: usize,
@@ -362,7 +316,6 @@ fn place<const W: usize>(
     )
 }
 
-/// [`place`] of the window of a `W`-square cell.
 #[inline(always)]
 fn place_reads<const W: usize>(
     window: &Window,
@@ -384,13 +337,8 @@ fn place_reads<const W: usize>(
     Some((reads, clamped, horizontal, vertical))
 }
 
-/// Both references' samples, the output and its stride of one plane of a
-/// [`Program`].
 pub(in crate::subpel_mc) type ProgramPlane<'a, 'b> = ([&'b [u8]; 2], &'a mut [u8], usize);
 
-/// A program of compound cells of `subpel_mc::cell` for the kernels: each
-/// cell whose windows are read in place is stored into both `planes` (U and
-/// V share the geometry) and marked in the result.
 pub(in crate::subpel_mc) struct Program<'a, 'b> {
     pub(in crate::subpel_mc) planes: [Option<ProgramPlane<'a, 'b>>; 2],
     pub(in crate::subpel_mc) geometry: [Geometry; 2],
@@ -399,23 +347,16 @@ pub(in crate::subpel_mc) struct Program<'a, 'b> {
     pub(in crate::subpel_mc) forward: i32,
 }
 
-/// The kernels of a block into its `O`.
 pub(in crate::subpel_mc) struct Strip<'a, 'b, O>(&'a Block<'b, u8>, &'a mut O);
 
-/// The [`Strip`]s of two blocks of one window.
 pub(in crate::subpel_mc) struct Strips<'a, 'b, O>([Strip<'a, 'b, O>; 2]);
 
-/// The kernels of `P` compound pairs of one window shape, each into its
-/// `u8` storage: with `CELL` 4x4 or 8x8 register cells, else the first
-/// predictor staged for the second.
 pub(in crate::subpel_mc) struct Compound<'a, 'b, const CELL: bool, const P: usize>(
     [[&'a Block<'b, u8>; 2]; P],
     i32,
     [(&'a mut [u8], usize); P],
 );
 
-/// The kernels of a compound cell of two windows within their bounds, read
-/// from each reference's samples of its geometry, into `u8` storage.
 pub(in crate::subpel_mc) struct Windows<'a, 'b>(
     [(&'b [u8], Geometry); 2],
     [&'a Window; 2],
@@ -425,32 +366,24 @@ pub(in crate::subpel_mc) struct Windows<'a, 'b>(
     usize,
 );
 
-/// Stores the COMPOUND_AVERAGE of the 4x4 or 8x8 cell of `windows` within
-/// `bounds` read from `views`, in place or by clamped rows and columns, or
-/// returns `false` without writing when a clamped row cannot load 16
-/// samples or the output cannot hold the cell.
 #[inline]
 pub(in crate::subpel_mc) fn compound_windows(
     t: Neon,
-    views: [&ReferencePlaneView<'_, u8>; 2],
+    views: [&PlaneSlice<'_, u8>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     forward: i32,
     output: &mut [u8],
     stride: usize,
 ) -> bool {
-    let references = views.map(|view| (view.samples, view.geometry()));
+    let references = views.map(|view| (view.samples(), view.geometry()));
     let windows = [&windows[0], &windows[1]];
     let job = Windows(references, windows, bounds, forward, output, stride);
     dot::run(t, job)
 }
 
-/// The kernels of a [`Program`] of `size`-square cells.
 pub(in crate::subpel_mc) struct Programs<'a, 'b>(Program<'a, 'b>, usize, &'a mut Written);
 
-/// Runs the cells of a program of `size`-square cells, 4 or 8, whose
-/// windows are read in place or by clamped rows and columns into both
-/// `planes`, and returns their bits.
 #[inline]
 pub(in crate::subpel_mc) fn program(
     t: Neon,
@@ -463,10 +396,14 @@ pub(in crate::subpel_mc) fn program(
     let Some((views, ..)) = &planes[0] else {
         return written;
     };
-    let geometry = views.each_ref().map(ReferencePlaneView::geometry);
+    let geometry = views.each_ref().map(PlaneSlice::geometry);
     let planes = planes.each_mut().map(|plane| {
         let (views, output, stride) = plane.as_mut()?;
-        Some(([views[0].samples, views[1].samples], &mut **output, *stride))
+        Some((
+            [views[0].samples(), views[1].samples()],
+            &mut **output,
+            *stride,
+        ))
     });
     let program = Program {
         planes,
@@ -479,7 +416,6 @@ pub(in crate::subpel_mc) fn program(
     written
 }
 
-/// Predicts `block` into an eight-bit `sink`, as [`super::predict`] admits.
 #[inline]
 pub(in crate::subpel_mc) fn predict(t: Neon, block: &Block<'_, u8>, sink: &mut Sink<'_>) -> bool {
     let w = block.w;
@@ -579,7 +515,6 @@ pub(in crate::subpel_mc) fn predict(t: Neon, block: &Block<'_, u8>, sink: &mut S
     true
 }
 
-/// Stores the `Clip1` single-reference prediction of `block`.
 #[inline]
 pub(in crate::subpel_mc) fn put(
     t: Neon,
@@ -591,7 +526,6 @@ pub(in crate::subpel_mc) fn put(
     true
 }
 
-/// [`put`] of two blocks of one window into `outputs`.
 #[inline]
 pub(in crate::subpel_mc) fn put_pair(
     t: Neon,
@@ -613,8 +547,6 @@ pub(in crate::subpel_mc) fn put_pair(
     true
 }
 
-/// The COMPOUND_AVERAGE of each of `P` 4x4 or 8x8 register cell pairs into
-/// its output.
 #[inline]
 pub(in crate::subpel_mc) fn compound_cell<const P: usize>(
     t: Neon,
@@ -626,7 +558,6 @@ pub(in crate::subpel_mc) fn compound_cell<const P: usize>(
     true
 }
 
-/// The COMPOUND_AVERAGE of two full-sample blocks into `output`.
 #[inline]
 pub(in crate::subpel_mc) fn compound_fullpel(
     t: Neon,
@@ -640,7 +571,6 @@ pub(in crate::subpel_mc) fn compound_fullpel(
 }
 
 fearless_simd::kernel!(
-    /// [`fullpel`] entered through the NEON token.
     #[inline]
     fn fullpel_pair(
         t: Neon,
@@ -653,8 +583,6 @@ fearless_simd::kernel!(
     }
 );
 
-/// The COMPOUND_AVERAGE of each of `P` compound pairs into its output, the
-/// first predictor staged for the second.
 #[inline]
 pub(in crate::subpel_mc) fn compound_strips<const P: usize>(
     t: Neon,
@@ -667,7 +595,6 @@ pub(in crate::subpel_mc) fn compound_strips<const P: usize>(
 }
 
 fearless_simd::kernel!(
-    /// [`mla::strips`] entered through the NEON token.
     #[inline]
     fn mla_strips(t: Neon, block: &Block<'_, u8>, out: &mut impl ByteOut) {
         mla::strips(t, block, out);
@@ -675,8 +602,6 @@ fearless_simd::kernel!(
 );
 
 fearless_simd::kernel!(
-    /// [`mla::compound_cell`] or [`mla::compound_strips`] entered through
-    /// the NEON token.
     #[inline]
     fn mla_compound(
         t: Neon,
@@ -695,7 +620,6 @@ fearless_simd::kernel!(
 );
 
 fearless_simd::kernel!(
-    /// [`mla::windows_cell`] entered through the NEON token.
     #[inline]
     fn mla_windows(t: Neon, job: Windows<'_, '_>) -> bool {
         if job.1[0].w == 4 {
@@ -707,7 +631,6 @@ fearless_simd::kernel!(
 );
 
 fearless_simd::kernel!(
-    /// [`mla::run_program`] entered through the NEON token.
     #[inline]
     fn mla_program(t: Neon, job: Programs<'_, '_>) {
         *job.2 = if job.1 == 4 {
@@ -721,7 +644,6 @@ fearless_simd::kernel!(
 pub(in crate::subpel_mc) mod dot;
 mod kernels;
 
-/// The kernels whose horizontal sums multiply-accumulate halved taps.
 mod mla {
     use super::*;
     use super::{mla_line as hline, pair_sums as hpair, row_sums_of as hrow, weights as taps};
@@ -729,7 +651,6 @@ mod mla {
     super::kernels::kernels!("neon");
 }
 
-/// The kernels whose horizontal sums are `usdot` dot products.
 mod usdot {
     use super::*;
     use super::{
@@ -739,7 +660,6 @@ mod usdot {
     super::kernels::kernels!("neon,dotprod,i8mm");
 }
 
-/// The kernels whose horizontal sums are `sdot` dot products.
 mod sdot {
     use super::*;
     use super::{
@@ -749,8 +669,6 @@ mod sdot {
     super::kernels::kernels!("neon,dotprod");
 }
 
-/// The halved taps of a horizontal pass as `i8`, taps `0..4` in word 0 and
-/// `4..8` in word 1, zero past its pairs.
 #[inline]
 #[target_feature(enable = "neon")]
 fn dot_taps(_: Neon, taps: Option<&Taps>) -> int8x16_t {
@@ -760,8 +678,6 @@ fn dot_taps(_: Neon, taps: Option<&Taps>) -> int8x16_t {
     )
 }
 
-/// The clamping [`Reads`] of a cell read in place, which only a clamped
-/// cell kernel reads.
 static IN_PLACE: Reads = Reads {
     base: 0,
     stride: 0,
@@ -771,11 +687,8 @@ static IN_PLACE: Reads = Reads {
     columns: [0; 3],
 };
 
-/// Byte lane indices `0..16`.
 const BYTE_LANES: [i8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
-/// Byte indices of the four 4-byte windows of outputs `0..4` from byte
-/// `4 * k`, as two little-endian words, for `k` 0, 1 and 2.
 const DOT_WINDOWS: [[u64; 2]; 3] = {
     let mut out = [[0; 2]; 3];
     let mut k = 0;
@@ -790,24 +703,18 @@ const DOT_WINDOWS: [[u64; 2]; 3] = {
     out
 };
 
-/// The `tbl` indices of [`DOT_WINDOWS`] `K`.
 #[inline]
 #[target_feature(enable = "neon")]
 fn dot_windows<const K: usize>() -> uint8x16_t {
     vcombine_u8(vcreate_u8(DOT_WINDOWS[K][0]), vcreate_u8(DOT_WINDOWS[K][1]))
 }
 
-/// The halved-tap sums of eight outputs of `bytes`, as [`row_sums_of`]: the
-/// samples biased to `i8` weigh exactly in `sdot`, and the bias times the
-/// halved taps' sum, `128 * 64`, starts each sum.
 #[inline]
 #[target_feature(enable = "neon,dotprod")]
 fn dot_row_sums<const P: usize>(bytes: uint8x16_t, taps: int8x16_t) -> int16x8_t {
     dot_line::<P, 8>(bytes, bytes, taps, 0)[0]
 }
 
-/// The halved-tap sums plus `bias` of `N` outputs, 8 or 16, of a window row
-/// whose columns `0..16` are `a` and `8..24` are `b`, as [`dot_row_sums`].
 #[inline]
 #[target_feature(enable = "neon,dotprod")]
 fn dot_line<const P: usize, const N: usize>(
@@ -841,7 +748,6 @@ fn dot_line<const P: usize, const N: usize>(
     [low, pack(sum(a[2], b1), sum(b1, b2))]
 }
 
-/// [`dot_line`] in multiply-accumulate lanes.
 #[inline]
 #[target_feature(enable = "neon")]
 fn mla_line<const P: usize, const N: usize>(
@@ -858,9 +764,6 @@ fn mla_line<const P: usize, const N: usize>(
     [low, vaddq_s16(row_sums_of::<P>(b, weights), bias)]
 }
 
-/// The halved-tap sums plus `bias` of four outputs of each of the window
-/// rows `a` and `b`, the first row in lanes `0..4`, as [`pair_sums`] of at
-/// most two tap pairs.
 #[inline]
 #[target_feature(enable = "neon,dotprod")]
 fn dot_pair_sums(a: uint8x8_t, b: uint8x8_t, taps: int8x16_t, bias: i32) -> int16x8_t {
@@ -872,14 +775,12 @@ fn dot_pair_sums(a: uint8x8_t, b: uint8x8_t, taps: int8x16_t, bias: i32) -> int1
     vuzp1q_s16(vreinterpretq_s16_s32(low), vreinterpretq_s16_s32(high))
 }
 
-/// [`dot_row_sums`] in `usdot`, which weighs the unbiased samples.
 #[inline]
 #[target_feature(enable = "neon,i8mm")]
 fn usdot_row_sums<const P: usize>(bytes: uint8x16_t, taps: int8x16_t) -> int16x8_t {
     usdot_line::<P, 8>(bytes, bytes, taps, 0)[0]
 }
 
-/// [`dot_line`] in `usdot`.
 #[inline]
 #[target_feature(enable = "neon,i8mm")]
 fn usdot_line<const P: usize, const N: usize>(
@@ -908,10 +809,6 @@ fn usdot_line<const P: usize, const N: usize>(
     [low, pack(sum(a[2], b1), sum(b1, b2))]
 }
 
-/// Byte indices of window columns `k..k + 4` (lanes `0..4`) and `k + 1..k +
-/// 5` (lanes `8..12`) of a row in bytes `0..8`, and the same of a row in
-/// bytes `8..16` in lanes `4..8` and `12..16`, for `k` 0 and 2, as two
-/// little-endian words.
 const PAIR_TAPS: [[u64; 2]; 2] = {
     let mut out = [[0; 2]; 2];
     let mut pair = 0;
@@ -927,8 +824,6 @@ const PAIR_TAPS: [[u64; 2]; 2] = {
     out
 };
 
-/// The halved-tap horizontal sums plus `bias` of four outputs of each of
-/// the window rows `a` and `b`, the first row in lanes `0..4`.
 #[inline]
 #[target_feature(enable = "neon")]
 fn pair_sums(a: uint8x8_t, b: uint8x8_t, weights: int16x8_t, bias: i32) -> int16x8_t {
@@ -951,7 +846,6 @@ fn pair_sums(a: uint8x8_t, b: uint8x8_t, weights: int16x8_t, bias: i32) -> int16
     vaddq_s16(sums, vdupq_n_s16(bias as i16))
 }
 
-/// The COMPOUND_AVERAGE of the groups of two `W`-square cells.
 #[inline]
 #[target_feature(enable = "neon")]
 fn store_cell<const W: usize>(
@@ -992,7 +886,6 @@ fn store_cell<const W: usize>(
     }
 }
 
-/// Four bytes from `at` as a little-endian word, zero past the slice.
 #[inline]
 fn load_u32(samples: &[u8], at: usize) -> u32 {
     samples
@@ -1001,9 +894,6 @@ fn load_u32(samples: &[u8], at: usize) -> u32 {
         .map_or(0, |bytes| u32::from_le_bytes(*bytes))
 }
 
-/// The compound pair of two full-sample blocks: the COMPOUND_AVERAGE of the
-/// `<< 4` samples is `(a * f + b * (16 - f) + 8) >> 4`, and for `f == 8` the
-/// rounded halving add, 16 samples per vector.
 #[inline(never)]
 #[target_feature(enable = "neon")]
 fn fullpel(t: Neon, blocks: [&Block<'_, u8>; 2], forward: i32, output: &mut [u8], stride: usize) {
@@ -1032,9 +922,6 @@ fn fullpel(t: Neon, blocks: [&Block<'_, u8>; 2], forward: i32, output: &mut [u8]
     }
 }
 
-/// The rows of [`fullpel`] averaged by `average`: 16-sample chunks of each
-/// row, the last one overlapping the one before it, or one 4- or 8-sample
-/// group of a narrower row.
 #[inline]
 #[target_feature(enable = "neon")]
 fn fullpel_rows<'a>(
@@ -1104,7 +991,6 @@ fn fullpel_rows<'a>(
     }
 }
 
-/// Sixteen bytes from `at`, zero past the slice.
 #[inline]
 #[target_feature(enable = "neon")]
 fn load16(t: Neon, samples: &[u8], at: usize) -> uint8x16_t {
@@ -1114,7 +1000,6 @@ fn load16(t: Neon, samples: &[u8], at: usize) -> uint8x16_t {
     }
 }
 
-/// Eight bytes from `at`, zero past the slice.
 #[inline]
 #[target_feature(enable = "neon")]
 fn load8(samples: &[u8], at: usize) -> uint8x8_t {
@@ -1125,14 +1010,12 @@ fn load8(samples: &[u8], at: usize) -> uint8x8_t {
     vcreate_u8(word)
 }
 
-/// Widens eight bytes to `i16` lanes.
 #[inline]
 #[target_feature(enable = "neon")]
 fn widen(bytes: uint8x8_t) -> int16x8_t {
     vreinterpretq_s16_u16(vmovl_u8(bytes))
 }
 
-/// The halved taps of a pass in `i16` lanes, zero past its pairs.
 #[inline]
 #[target_feature(enable = "neon")]
 fn weights(t: Neon, taps: Option<&Taps>) -> int16x8_t {
@@ -1168,7 +1051,6 @@ macro_rules! neon_tap_sums {
 }
 pub(in crate::subpel_mc) use neon_tap_sums;
 
-/// `Σ` over `2 * P` taps of `tap(k) * weights[k]` in `i16` lanes.
 #[inline]
 #[target_feature(enable = "neon")]
 fn sums16<const P: usize>(
@@ -1178,7 +1060,6 @@ fn sums16<const P: usize>(
     neon_tap_sums!(P, vmulq_laneq_s16::<0>(tap(0), weights), tap, weights, mla)
 }
 
-/// The `i32` sums of a group: outputs `0..4` and `4..8`.
 pub(in crate::subpel_mc) type Sums = (int32x4_t, int32x4_t);
 
 #[inline]
@@ -1190,7 +1071,6 @@ fn mac<const L: i32>((low, high): Sums, x: int16x8_t, weights: int16x8_t) -> Sum
     )
 }
 
-/// `Σ` over `2 * P` taps of `tap(k) * weights[k]` in `i32` lanes.
 #[inline]
 #[target_feature(enable = "neon")]
 pub(in crate::subpel_mc) fn sums32<const P: usize>(
@@ -1205,9 +1085,6 @@ pub(in crate::subpel_mc) fn sums32<const P: usize>(
     neon_tap_sums!(P, first, tap, weights, mac)
 }
 
-/// The halved-tap horizontal sums of eight outputs of the window bytes
-/// `bytes`: zipped with zero bytes, its halves stay `i16` vectors that the
-/// taps slide, one `ext` each.
 #[inline]
 #[target_feature(enable = "neon")]
 fn row_sums_of<const P: usize>(bytes: uint8x16_t, weights: int16x8_t) -> int16x8_t {
@@ -1219,7 +1096,6 @@ fn row_sums_of<const P: usize>(bytes: uint8x16_t, weights: int16x8_t) -> int16x8
     sums16::<P>(weights, |k| slide(a, b, k))
 }
 
-/// Window columns `k..k + 8` of the 16 samples `(a, b)`.
 #[inline]
 #[target_feature(enable = "neon")]
 pub(in crate::subpel_mc) fn slide(a: int16x8_t, b: int16x8_t, k: usize) -> int16x8_t {
@@ -1235,8 +1111,6 @@ pub(in crate::subpel_mc) fn slide(a: int16x8_t, b: int16x8_t, k: usize) -> int16
     }
 }
 
-/// The COMPOUND_AVERAGE of two groups of compound predictors, before
-/// `Clip1`.
 #[inline]
 #[target_feature(enable = "neon")]
 fn blend(first: int16x8_t, second: int16x8_t, forward: i32) -> int16x8_t {

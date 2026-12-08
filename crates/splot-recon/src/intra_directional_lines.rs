@@ -2,17 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! § 7.13.2.8 directional prediction over `u8` and `u16` edges.
-//!
-//! Every directional zone is a set of lines whose `shift` is fixed and whose
-//! `base` steps by one sample: zone-1 rows, zone-3 columns, and the zone-2 above
-//! row runs and left column runs. A line is one 4-tap filter over a contiguous
-//! edge window. The IDIF taps are `Dr_Interp_Filter[shift]`, and the bilinear
-//! `Round2(a * (32 - shift) + b * shift, 5)` is the same filter with taps `[0,
-//! 4 * (32 - shift), 4 * shift, 0]` rounded by 7 bits, so both take one line
-//! kernel per sample type. Column lines are filtered into a transposed scratch
-//! first.
-//!
-//! Feature tracking: `RECON-INTRA-DIRECTIONAL-ANGLE`.
 
 use fearless_simd::{
     Bytes as _, Simd, SimdBase, i16x16, i32x8, u8x16, u16x8, u16x16, u32x4, u32x8,
@@ -28,16 +17,10 @@ use super::{
 use crate::intra_dc_math::IntraLaneSample;
 use crate::{IntraRectBlockSize, ReconError, Result};
 
-/// Samples a padded edge holds: the longest edge (the one-sided IDIF `64 + 64
-/// + 4 + 2 * 3`), one leading sample and the kernel over-read.
 const PADDED_LEN: usize = 184;
-/// Widest block side.
 const MAX_SIDE: usize = 64;
-/// Samples past a line's samples its kernels read: three taps and the rest of a
-/// 32-sample step.
 const OVER_READ: usize = 40;
 
-/// The two § 7.13.2.8 line filters.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum LineFilter {
     Idif,
@@ -45,9 +28,6 @@ pub(super) enum LineFilter {
 }
 
 impl LineFilter {
-    /// The 4-tap kernel at `shift`, or `None` for the `shift == 0` copy of the
-    /// second tap. Every IDIF tap but the unused `128` of shift 0 fits `i8`, as
-    /// do the scaled bilinear taps.
     fn taps(self, shift: u16) -> Option<[i8; 4]> {
         if shift == 0 {
             return None;
@@ -59,7 +39,6 @@ impl LineFilter {
     }
 }
 
-/// `DR_INTERP_FILTER` as `i8` taps.
 static IDIF_TAPS: [[i8; 4]; 32] = {
     let mut taps = [[0i8; 4]; 32];
     let mut shift = 0;
@@ -120,11 +99,7 @@ fn filter_u8_avx2(token: fearless_simd::Avx2, window: &[u8], taps: [i8; 4], out:
     );
 }
 
-/// A sample type with a directional line kernel and a column transpose.
 pub(super) trait LineSample: IntraLaneSample + Default {
-    /// Filters `out.len()` samples: `out[j] = Clip1(Round2(Σ taps[t] *
-    /// window[j + t], 7))` with `Clip1` to `max`, `taps` those of `filter`.
-    /// `window` holds [`OVER_READ`] samples past the line.
     fn filter(
         backend: SimdBackend,
         window: &[Self],
@@ -134,12 +109,8 @@ pub(super) trait LineSample: IntraLaneSample + Default {
         out: &mut [Self],
     );
 
-    /// Copies `out.len()` samples of `window`, which holds [`OVER_READ`]
-    /// samples past them.
     fn copy(window: &[Self], out: &mut [Self]);
 
-    /// Sixteen small-block lanes: `Clip1(Round2(sum of taps[t] * weights[t], 7))`
-    /// with `Clip1` to `max`, `last` where `along >= active`.
     fn small_lanes(
         backend: SimdBackend,
         lanes: &SmallLanes<Self>,
@@ -148,10 +119,6 @@ pub(super) trait LineSample: IntraLaneSample + Default {
         last: Self,
     ) -> [Self; 16];
 
-    /// Writes the first `width` columns of the column-major `columns` (column
-    /// `c` at `c * height`) as the rows of a `height`-row block. `width` and
-    /// `height` are multiples of 4; `columns` holds [`COLUMN_SLACK`] samples
-    /// past its last column.
     fn transpose(
         backend: SimdBackend,
         width: usize,
@@ -220,10 +187,7 @@ impl LineSample for u16 {
         splot_core::with_simd!(backend, simd => small_lanes_u16(simd, lanes, filter, max, last))
     }
 
-    #[expect(
-        clippy::inline_always,
-        reason = "measured: one call per line was the line cost"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn filter(
         backend: SimdBackend,
@@ -258,8 +222,6 @@ impl LineSample for u16 {
     }
 }
 
-/// An edge copied after `front` zero samples into a buffer every line kernel
-/// may over-read, with the `Clip1` maximum of its bit depth.
 pub(super) struct PaddedEdge<P: LineSample> {
     samples: [P; PADDED_LEN],
     max: u16,
@@ -278,12 +240,7 @@ impl<P: LineSample> PaddedEdge<P> {
         Ok(Self { samples, max })
     }
 
-    /// Filters `out.len()` samples from the window at `first`: `out[j] =
-    /// Clip1(Round2(Σ taps[t] * edge[first + j + t], 7))`.
-    #[expect(
-        clippy::inline_always,
-        reason = "measured: one call per line was the line cost"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn line(
         &self,
@@ -311,18 +268,9 @@ impl<P: LineSample> PaddedEdge<P> {
     }
 }
 
-/// Bias that lifts every 8-bit 4-tap sum above zero in [`line_lanes`]: the
-/// negative taps total at least `-24`, so `-24 * 255 + 48 * 128 > 0`, and the
-/// positive at most `152`, so `152 * 255 + 48 * 128 + 64` fits `u16`.
 const LINE_BIAS: u16 = 48;
 
-/// The portable 8-bit line kernel in wrapping `u16` lanes: the biased sum is
-/// exact, so `(sum >> 7) - 48` is the signed `Round2`, clipped by the
-/// saturating subtract and the minimum.
-#[expect(
-    clippy::inline_always,
-    reason = "measured: a call per line was the line cost"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn line_lanes<S: Simd>(simd: S, window: &[u8], taps: [i8; 4], out: &mut [u8]) {
     let taps = taps.map(|tap| i16::from(tap) as u16);
@@ -351,11 +299,7 @@ fn line_lanes<S: Simd>(simd: S, window: &[u8], taps: [i8; 4], out: &mut [u8]) {
     );
 }
 
-/// Writes `out` from the `N`-sample chunks `lanes(at)` of `out[at..at + N]`:
-/// the whole chunks, then the last `N` samples once more (overlapping, so the
-/// same values), or for a line shorter than `N` one chunk by two overlapping
-/// power-of-two stores, so no store is ever partial.
-#[expect(clippy::inline_always, reason = "keeps every store a fixed-size one")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn store_chunks<P: Copy, const N: usize>(out: &mut [P], mut lanes: impl FnMut(usize) -> [P; N]) {
     let len = out.len();
@@ -377,7 +321,6 @@ fn store_chunks<P: Copy, const N: usize>(out: &mut [P], mut lanes: impl FnMut(us
     }
 }
 
-/// The `N` samples of `window` at `at`, zero past its end.
 #[inline]
 fn window_chunk<P: Copy + Default, const N: usize>(window: &[P], at: usize) -> [P; N] {
     window
@@ -387,8 +330,6 @@ fn window_chunk<P: Copy + Default, const N: usize>(window: &[P], at: usize) -> [
         .unwrap_or([P::default(); N])
 }
 
-/// Stores the first `out.len()` (`1..N`) of `lanes` as two overlapping copies
-/// of the largest power of two that fits.
 #[inline(always)]
 fn store_short<P: Copy, const N: usize>(out: &mut [P], lanes: &[P; N]) {
     fn pair<P: Copy, const W: usize>(out: &mut [P], lanes: &[P]) {
@@ -414,14 +355,7 @@ fn store_short<P: Copy, const N: usize>(out: &mut [P], lanes: &[P; N]) {
     }
 }
 
-/// The `u16` IDIF line kernel, eight samples per step: two pairwise
-/// multiply-adds of the interleaved windows `(edge[j], edge[j + 1])` and
-/// `(edge[j + 2], edge[j + 3])` with the tap pairs, in `i32` sums. Callers
-/// validate the edge samples to the bit depth, so each fits an `i16` lane.
-#[expect(
-    clippy::inline_always,
-    reason = "measured: a call per line was the line cost"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn line_lanes_u16<S: Simd>(simd: S, window: &[u16], taps: [i8; 4], max: u16, out: &mut [u16]) {
     splot_core::in_scope!(simd, {
@@ -461,8 +395,6 @@ fn line_lanes_u16<S: Simd>(simd: S, window: &[u16], taps: [i8; 4], max: u16, out
     });
 }
 
-/// [`LineSample::small_lanes`] over `u16` samples: the bilinear form in `u16`
-/// lanes, the IDIF form as two pairwise multiply-adds in `i32` lanes.
 #[inline]
 fn small_lanes_u16<S: Simd>(
     simd: S,
@@ -529,14 +461,7 @@ fn small_lanes_u16<S: Simd>(
     })
 }
 
-/// The `u16` bilinear line kernel, sixteen samples per step: `Round2(a * (32 -
-/// shift) + b * shift, 5)` of the windows at taps 1 and 2. Callers validate the
-/// edge samples to the bit depth (at most 10 bits), so each weighted sum fits
-/// `u16` lanes.
-#[expect(
-    clippy::inline_always,
-    reason = "measured: a call per line was the line cost"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn bilinear_lanes_u16<S: Simd>(simd: S, window: &[u16], [near, far]: [u16; 2], out: &mut [u16]) {
     splot_core::in_scope!(simd, {
@@ -556,10 +481,6 @@ fn bilinear_lanes_u16<S: Simd>(simd: S, window: &[u16], [near, far]: [u16; 2], o
 
 #[cfg(target_arch = "x86_64")]
 fearless_simd::kernel!(
-    /// The AVX2 line kernel, 32 samples per step: in-lane byte interleaves of
-    /// the windows at taps 0/1 and 2/3, two `pmaddubsw`, a saturating add, a
-    /// `pmulhrsw` by 256 for `Round2(sum, 7)` and an unsigned pack. A sum past
-    /// `i16::MAX` saturates to a value that still packs to 255.
     #[inline]
     fn line_avx2(token: Avx2, window: &[u8], pair01: i16, pair23: i16, out: &mut [u8]) {
         use core::arch::x86_64::{
@@ -604,7 +525,6 @@ fearless_simd::kernel!(
 
 #[cfg(target_arch = "x86_64")]
 fearless_simd::kernel!(
-    /// [`line_avx2`] in 128-bit lanes for lines of at most 16 samples.
     #[inline]
     fn short_line_avx2(token: Avx2, window: &[u8], pair01: i16, pair23: i16, out: &mut [u8]) {
         use core::arch::x86_64::{
@@ -637,8 +557,6 @@ fearless_simd::kernel!(
     }
 );
 
-/// One line of a one-sided zone: its window, shift, and how many of its
-/// samples precede the clamped `maxBase` tail.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Line {
     pub(super) first: usize,
@@ -646,13 +564,8 @@ pub(super) struct Line {
     pub(super) active: usize,
 }
 
-/// Samples a small block's padded edge holds: an 8x8 block's longest edge (`8 +
-/// 8 + 4 + 2 * 3`), one leading sample and an 8-sample line plus three taps
-/// past its last base.
 const SMALL_PADDED_LEN: usize = 48;
 
-/// The sixteen lanes of up to four small-block lines: their four tap windows,
-/// tap weights, positions along the line and active lengths.
 pub(super) struct SmallLanes<P> {
     taps: [[P; 32]; 4],
     weights: [[u16; 32]; 4],
@@ -661,7 +574,6 @@ pub(super) struct SmallLanes<P> {
 }
 
 impl<P> SmallLanes<P> {
-    /// `values` with `last` in every lane at or past its line's active length.
     #[inline]
     fn clamp_tail<S: Simd>(&self, simd: S, values: u16x16<S>, last: u16) -> u16x16<S> {
         let tail = simd.simd_ge_u16x16(
@@ -672,8 +584,6 @@ impl<P> SmallLanes<P> {
     }
 }
 
-/// Whether [`write_one_sided_small`] takes a block of `size`: at most 64
-/// samples in lines of 4 or 8.
 pub(super) fn is_small_one_sided(size: IntraRectBlockSize, branch: DirectionalAngleBranch) -> bool {
     let along = match branch {
         DirectionalAngleBranch::Above { .. } => size.width(),
@@ -682,8 +592,6 @@ pub(super) fn is_small_one_sided(size: IntraRectBlockSize, branch: DirectionalAn
     size.width() * size.height() <= 64 && matches!(along, 4 | 8)
 }
 
-/// Keep the same supported IDIF edge lengths for the direct D45 row copy as
-/// for the small-block and padded line writers.
 pub(super) fn diagonal_idif_edge_fits(size: IntraRectBlockSize, len: usize) -> bool {
     if is_small_one_sided(size, DirectionalAngleBranch::Above { derivative: 64 }) {
         len <= SMALL_PADDED_LEN - size.width() - 3
@@ -692,9 +600,6 @@ pub(super) fn diagonal_idif_edge_fits(size: IntraRectBlockSize, len: usize) -> b
     }
 }
 
-/// [`write_one_sided`] for a block that [`is_small_one_sided`]: four 4-sample
-/// or two 8-sample lines per sixteen lanes, read from a small padded copy of
-/// `edge` after `front` zero samples, with no per-line kernel call.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn write_one_sided_small<P: LineSample>(
     backend: SimdBackend,
@@ -726,7 +631,6 @@ pub(super) fn write_one_sided_small<P: LineSample>(
     }
 }
 
-/// The block facts of one [`write_one_sided_small`] call.
 #[derive(Clone, Copy)]
 struct SmallRequest<P> {
     size: IntraRectBlockSize,
@@ -755,21 +659,10 @@ fn small_lines<P: LineSample, const L: usize>(
     let overflow = || ReconError::ArithmeticOverflow {
         context: "small directional block edge",
     };
-    if front + edge.len() + L + 3 > SMALL_PADDED_LEN || edge.len() < 8 {
+    if edge.len() < 8 {
         return Err(overflow());
     }
-    let mut padded = [last; SMALL_PADDED_LEN];
-    padded[0] = P::default();
-    for at in (0..edge.len() - 8).step_by(8).chain([edge.len() - 8]) {
-        if let (Some(to), Some(from)) = (
-            padded
-                .get_mut(front + at..)
-                .and_then(<[P]>::first_chunk_mut::<8>),
-            edge.get(at..).and_then(<[P]>::first_chunk::<8>),
-        ) {
-            *to = *from;
-        }
-    }
+    let padded = small_padded(edge, front, last)?;
     let rows = matches!(branch, DirectionalAngleBranch::Above { .. });
     let lines = if rows { size.height() } else { size.width() };
     let mut columns = [P::default(); 64 + COLUMN_SLACK];
@@ -831,8 +724,6 @@ fn small_lines<P: LineSample, const L: usize>(
     Ok(())
 }
 
-/// `edge` after `front` zero samples in a [`SMALL_PADDED_LEN`] buffer whose
-/// other samples repeat `fill`, by overlapping fixed-size copies.
 fn small_padded<P: Copy + Default>(
     edge: &[P],
     front: usize,
@@ -853,7 +744,7 @@ fn small_padded<P: Copy + Default>(
     padded[0] = P::default();
     let to = padded
         .get_mut(front..front + edge.len())
-        .filter(|_| front + edge.len() + 19 <= SMALL_PADDED_LEN)
+        .filter(|_| front + edge.len() + 11 <= SMALL_PADDED_LEN)
         .ok_or(ReconError::ArithmeticOverflow {
             context: "small directional block edge",
         })?;
@@ -867,15 +758,10 @@ fn small_padded<P: Copy + Default>(
     Ok(padded)
 }
 
-/// Whether [`write_middle_small`] takes a block of `size`: at most 64 samples.
 pub(super) fn is_small_middle(size: IntraRectBlockSize) -> bool {
     size.width() * size.height() <= 64
 }
 
-/// [`write_middle`] for a block that [`is_small_middle`]: every sample's above
-/// candidate from its row's line and left candidate from its column's line,
-/// each line copied whole into sixteen-lane groups from the first lane it
-/// owns, then one select per lane by the row's left run.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn write_middle_small<P: LineSample>(
     backend: SimdBackend,
@@ -918,7 +804,6 @@ pub(super) fn write_middle_small<P: LineSample>(
     }
 }
 
-/// The angle facts of one [`write_middle_small`] call.
 #[derive(Clone, Copy)]
 struct MiddleRequest {
     angle: IntraMiddleDirectionalAngle,
@@ -928,9 +813,6 @@ struct MiddleRequest {
     max: u16,
 }
 
-/// Copies line `window` from its lane `from` into lane group `lanes` at
-/// `at`, with the line's `taps` weights; `at + N` may pass the group into
-/// its slack.
 #[inline]
 fn put_line<P: Copy, const N: usize>(
     lanes: &mut SmallLanes<P>,
@@ -956,8 +838,6 @@ fn put_line<P: Copy, const N: usize>(
     }
 }
 
-/// The 19-sample tap window of a small block's line from padded position
-/// `first`.
 fn small_window<P>(edge: &[P; SMALL_PADDED_LEN], first: i32) -> Option<&[P; 19]> {
     usize::try_from(first)
         .ok()
@@ -1076,8 +956,6 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
     Ok(())
 }
 
-/// Writes a zone-1 (`rows`) or zone-3 prediction whose `line(i)` gives row or
-/// column `i`, filling each line past its active samples with `last`.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn write_one_sided<P: LineSample>(
     backend: SimdBackend,
@@ -1202,10 +1080,6 @@ fn transpose_tiles<S: Simd>(
     });
 }
 
-/// The `u16` [`LineSample::transpose`]: each 4- or 8-wide tile of 4 or 8 rows
-/// loads its columns as eight `u16x8` (the missing ones zero), transposes them
-/// by three rounds of interleaving lane `i` with lane `i + 4`, and stores the
-/// tile's rows.
 #[inline]
 fn transpose_tiles_u16<S: Simd>(
     simd: S,
@@ -1257,11 +1131,8 @@ fn transpose_tiles_u16<S: Simd>(
     });
 }
 
-/// Samples past a block's columns that [`LineSample::transpose`] may read.
 const COLUMN_SLACK: usize = 16;
 
-/// Runs `write` over a zeroed column-major scratch of at least `len` samples
-/// plus [`COLUMN_SLACK`], sized to the block so small blocks clear little.
 fn with_columns<P: LineSample, R>(len: usize, write: impl FnOnce(&mut [P]) -> R) -> R {
     if len <= 256 {
         write(&mut [P::default(); 256 + COLUMN_SLACK])
@@ -1272,8 +1143,6 @@ fn with_columns<P: LineSample, R>(len: usize, write: impl FnOnce(&mut [P]) -> R)
     }
 }
 
-/// The window start and shift of a zone-2 line from its § 7.13.2.8 index,
-/// with `front` the padded position of the line's first tap less its base.
 fn middle_line(idx: i32, front: i32) -> Result<(usize, u16)> {
     let first =
         usize::try_from((idx >> 6) + front).map_err(|_| ReconError::ArithmeticOverflow {
@@ -1282,11 +1151,6 @@ fn middle_line(idx: i32, front: i32) -> Result<(usize, u16)> {
     Ok((first, directional_shift(idx)))
 }
 
-/// Writes a zone-2 prediction: each row's above run, then each column's left
-/// runs into a transposed scratch that the rows read back. `left_front` and
-/// `above_front` map a tap-0 base to its padded window start, and
-/// `above_last`/`left_last` bound each run's active samples as in the lane
-/// writers (`None` when the run has no clamped tail).
 #[expect(clippy::too_many_arguments)]
 pub(super) fn write_middle<P: LineSample>(
     backend: SimdBackend,

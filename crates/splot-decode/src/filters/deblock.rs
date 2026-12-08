@@ -341,8 +341,6 @@ impl FrameDeblock {
         self.init_facts()
     }
 
-    /// Enables incremental population of a [`LosslessBlockGrid`] as deblock
-    /// records stream in, reusing `cells`.
     pub(crate) fn enable_lossless_grid(
         &mut self,
         cells: [Vec<bool>; 2],
@@ -351,7 +349,7 @@ impl FrameDeblock {
             (self.mi_rows, self.grid.cell_cols),
             cells,
         )
-        .map_err(|error| match error {
+        .map_err(|e| match e {
             crate::filters::lossless::LosslessGridError::Allocation(plane) => {
                 DeblockError::Allocation {
                     plane,
@@ -366,7 +364,6 @@ impl FrameDeblock {
         Ok(())
     }
 
-    /// Takes the incrementally populated [`LosslessBlockGrid`], if enabled.
     pub(crate) fn take_lossless_grid(
         &mut self,
     ) -> Option<crate::filters::lossless::LosslessBlockGrid> {
@@ -774,10 +771,6 @@ impl FrameDeblock {
     }
 }
 
-/// Deblocks the TIP unit edges of a `TIP_FRAME_AS_OUTPUT` frame: every unit
-/// column, then every unit row, of each plane through the batched passes. An
-/// edge changes and reads only its own 4 lines, so the result is the same as
-/// in the per-edge order.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn deblock_tip_frame<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
@@ -790,101 +783,87 @@ pub(crate) fn deblock_tip_frame<T: ReconSample>(
     bit_depth: BitDepth,
 ) -> Result<(), DeblockError> {
     let pixel_format = workspace.info().pixel_format();
-    let mut dimensions = [None; 3];
-    for (plane, dimension) in dimensions.iter_mut().enumerate() {
-        let plane_id = plane_index_to_id(plane);
-        if workspace.plane(plane_id).is_ok() {
-            *dimension = Some(coded_plane_dimensions(workspace, plane_id)?);
-        }
-    }
-    let frame = workspace
-        .as_frame_mut()
+    let dimensions: [Option<(usize, usize)>; 3] = core::array::from_fn(|p| {
+        workspace.plane(plane_index_to_id(p)).ok().map(|pl| {
+            let s = pl.storage_size();
+            (s.width(), s.height())
+        })
+    });
+    let mut views = workspace
+        .planes_mut()
         .map_err(|_| DeblockError::Workspace)?;
-    let (y, u, v) = frame.into_planes();
-    let views = [Some(y), u, v];
     if views
         .iter()
         .zip(&dimensions)
-        .any(|(view, size)| view.is_none() && size.is_some())
+        .any(|(v, d)| v.is_none() && d.is_some())
     {
         return Err(DeblockError::Workspace);
     }
-    let mut planes = views.into_iter().enumerate().map(|(plane, view)| {
-        view.zip(dimensions[plane])
-            .map(|(view, size)| (plane, view, size))
-    });
-    let mut slots: [_; 3] = core::array::from_fn(|_| planes.next().flatten());
     let mut edges = PassEdges::default();
-    let deblock_plane =
-        |slot: &mut Option<(usize, splot_recon::PlaneMut<'_, T>, (usize, usize))>| {
-            let Some((plane, view, (width, height))) = slot.as_mut() else {
-                return Ok(());
-            };
-            let plane = *plane;
-            let (width, height) = (*width, *height);
-            let (sub_x, sub_y) = if plane == 0 {
-                (0, 0)
-            } else {
-                (
-                    usize::from(pixel_format.subsampling_x()),
-                    usize::from(pixel_format.subsampling_y()),
-                )
-            };
-            let unit_width = (luma_unit_size >> sub_x).max(1);
-            let unit_height = (luma_unit_size >> sub_y).max(1);
-            let quant_delta = match plane {
-                1 => quant.delta_q_u_ac + base_uv_ac_delta_q,
-                2 => quant.delta_q_v_ac + base_uv_ac_delta_q,
-                _ => 0,
-            };
-            let (q_thr, side) = adaptive_strength(
-                q_clamped(quant.base_q_idx, quant_delta, bit_depth),
-                bit_depth,
-            );
-            let stride = view.stride_samples();
-            let mut band = PlaneBand::plane(view.samples_mut(), stride, width, height);
-            let mut plane_ctx = PlaneCtx::new(&mut band)?;
-            let edge = |tile_edge: bool, (max_width_neg, max_width_pos): (usize, usize)| {
-                if disable_loopfilters_across_tiles && tile_edge {
-                    return Ok(DeblockEdge::NONE);
-                }
-                DeblockEdge::new(q_thr, side, max_width_neg, max_width_pos, false, false)
-                    .ok_or(DeblockError::SampleFilter)
-            };
-            edges.tip::<0>((width, height), unit_width, |x| {
-                let tile_edge = tip_tile_edge(tile_starts.map(|(cols, _)| cols), x, sub_x);
-                edge(
-                    tile_edge,
-                    deblock_filter_max_width(unit_width, plane != 0, tile_edge),
-                )
-            })?;
-            edges.apply::<T, 0>(backend, &mut plane_ctx, bit_depth)?;
-            edges.tip::<1>((width, height), unit_height, |y| {
-                let tile_edge = tip_tile_edge(tile_starts.map(|(_, rows)| rows), y, sub_y);
-                let sb_edge = y.is_multiple_of(64 >> sub_y);
-                edge(
-                    tile_edge,
-                    deblock_filter_max_width(unit_height, plane != 0, sb_edge),
-                )
-            })?;
-            edges.apply::<T, 1>(backend, &mut plane_ctx, bit_depth)
+    for (plane, (view, dim)) in views.iter_mut().zip(dimensions).enumerate() {
+        let (Some(view), Some((width, height))) = (view.as_mut(), dim) else {
+            continue;
         };
-    slots.iter_mut().try_for_each(deblock_plane)
+        let (sub_x, sub_y) = if plane == 0 {
+            (0, 0)
+        } else {
+            (
+                usize::from(pixel_format.subsampling_x()),
+                usize::from(pixel_format.subsampling_y()),
+            )
+        };
+        let (unit_w, unit_h) = (
+            (luma_unit_size >> sub_x).max(1),
+            (luma_unit_size >> sub_y).max(1),
+        );
+        let quant_delta = match plane {
+            1 => quant.delta_q_u_ac + base_uv_ac_delta_q,
+            2 => quant.delta_q_v_ac + base_uv_ac_delta_q,
+            _ => 0,
+        };
+        let (q_thr, side) = adaptive_strength(
+            q_clamped(quant.base_q_idx, quant_delta, bit_depth),
+            bit_depth,
+        );
+        let stride = view.stride_samples();
+        let mut band = PlaneBand::plane(view.samples_mut(), stride, width, height);
+        let mut plane_ctx = PlaneCtx::new(&mut band)?;
+        let edge = |tile_edge: bool, (neg, pos): (usize, usize)| {
+            if disable_loopfilters_across_tiles && tile_edge {
+                return Ok(DeblockEdge::NONE);
+            }
+            DeblockEdge::new(q_thr, side, neg, pos, false, false).ok_or(DeblockError::SampleFilter)
+        };
+        edges.tip::<0>((width, height), unit_w, |x| {
+            let te = tip_tile_edge(tile_starts.map(|(cols, _)| cols), x, sub_x);
+            edge(te, deblock_filter_max_width(unit_w, plane != 0, te))
+        })?;
+        edges.apply::<T, 0>(backend, &mut plane_ctx, bit_depth)?;
+        edges.tip::<1>((width, height), unit_h, |y| {
+            let te = tip_tile_edge(tile_starts.map(|(_, rows)| rows), y, sub_y);
+            edge(
+                te,
+                deblock_filter_max_width(unit_h, plane != 0, y.is_multiple_of(64 >> sub_y)),
+            )
+        })?;
+        edges.apply::<T, 1>(backend, &mut plane_ctx, bit_depth)?;
+    }
+    Ok(())
 }
 
 fn tip_tile_edge(starts: Option<&[u32]>, coordinate: usize, subsampling: usize) -> bool {
     let Some(starts) = starts else {
         return false;
     };
-    let Some(luma_coordinate) = coordinate.checked_mul(1 << subsampling) else {
-        return false;
-    };
-    let Ok(mi_coordinate) = u32::try_from(luma_coordinate / MI_SIZE) else {
+    let Some(mi) = coordinate
+        .checked_mul(1 << subsampling)
+        .and_then(|c| u32::try_from(c / MI_SIZE).ok())
+    else {
         return false;
     };
     starts
         .get(1..starts.len().saturating_sub(1))
-        .is_some_and(|starts| starts.contains(&mi_coordinate))
+        .is_some_and(|s| s.contains(&mi))
 }
 
 struct PlaneRows<'samples, T> {
@@ -1478,53 +1457,42 @@ fn on_sub_pu_edge<const PASS: usize>(
     (at > base && round_down(at - base, sub_pu_size) == at - base).then_some(sub_pu_size)
 }
 
-fn coded_plane_dimensions<T: ReconSample>(
-    workspace: &CurrentFrameWorkspace<T>,
-    plane_id: PlaneId,
-) -> Result<(usize, usize), DeblockError> {
-    let plane = workspace
-        .plane(plane_id)
-        .map_err(|_| DeblockError::Workspace)?;
-    let storage_size = plane.storage_size();
-    Ok((storage_size.width(), storage_size.height()))
-}
-
 const GATHER_HALF: usize = 8;
-
 const DF_DELTA_SCALE: i32 = 8;
 
 fn deblock_level(qindex: u32, quant_delta: i32, df_delta_q: i32, bit_depth: BitDepth) -> u32 {
-    let q_clamped = q_clamped(qindex, quant_delta, bit_depth);
-    q_clamped.saturating_add_signed(df_delta_q.saturating_mul(DF_DELTA_SCALE))
+    q_clamped(qindex, quant_delta, bit_depth)
+        .saturating_add_signed(df_delta_q.saturating_mul(DF_DELTA_SCALE))
 }
 
 fn q_clamped(qindex: u32, delta: i32, bit_depth: BitDepth) -> u32 {
     if qindex == 0 && delta <= 0 {
-        return 0;
+        0
+    } else {
+        qindex
+            .saturating_add_signed(delta)
+            .clamp(1, max_quantizer_index(bit_depth))
     }
-    let adjusted = qindex.saturating_add_signed(delta);
-    adjusted.clamp(1, max_quantizer_index(bit_depth))
 }
 
 #[inline]
 fn adaptive_strength(lvl: u32, bit_depth: BitDepth) -> (i32, i32) {
-    let q_ind = deblock_side_threshold_index(lvl, bit_depth);
-    let side_threshold = SIDE_THRESHOLDS[q_ind];
-    deblock_adaptive_filter_strength(lvl, side_threshold, bit_depth)
+    deblock_adaptive_filter_strength(
+        lvl,
+        SIDE_THRESHOLDS[deblock_side_threshold_index(lvl, bit_depth)],
+        bit_depth,
+    )
 }
 
 fn combine_strengths(curr_q: i32, prev_q: i32, curr_side: i32, prev_side: i32) -> (i32, i32) {
-    let q_thr = if curr_q != 0 && prev_q != 0 {
-        (curr_q + prev_q + 1) >> 1
-    } else {
-        curr_q.max(prev_q)
+    let avg = |a: i32, b: i32| {
+        if a != 0 && b != 0 {
+            (a + b + 1) >> 1
+        } else {
+            a.max(b)
+        }
     };
-    let side = if curr_side != 0 && prev_side != 0 {
-        (curr_side + prev_side + 1) >> 1
-    } else {
-        curr_side.max(prev_side)
-    };
-    (q_thr, side)
+    (avg(curr_q, prev_q), avg(curr_side, prev_side))
 }
 
 fn plane_index_to_id(plane: usize) -> PlaneId {
