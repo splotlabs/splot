@@ -281,12 +281,9 @@ const FROZEN: usize = WatermarkCell::FAILED - 1;
 
 fn finish_freeze_workspace<T: ReconSample>(
     ws: &mut CurrentFrameWorkspace<T>,
-    all_direct_extended: bool,
+    borders_ready: bool,
 ) -> Result<splot_recon::DecodedFrame<T>> {
-    if all_direct_extended {
-        ws.mark_borders_extended();
-    }
-    Ok(ws.freeze_in_place_clamped()?)
+    Ok(ws.freeze_in_place_clamped_with_borders(borders_ready)?)
 }
 
 impl ProgressLayout {

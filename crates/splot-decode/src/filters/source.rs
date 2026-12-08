@@ -10,8 +10,6 @@
 use splot_recon::CurrentFrameWorkspace;
 use splot_recon::{PlaneId, PlaneRect, ReconSample};
 
-/// Why a stripe/window copy failed: inconsistent geometry, or storage that
-/// could not be reserved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StripeCopyError {
     Geometry,
@@ -27,15 +25,6 @@ impl StripeCopyError {
     }
 }
 
-/// Staging buffers one worker's filter stage keeps between stripes.
-///
-/// dav2d gives each worker a task context whose scratch is sized once and
-/// reused for the life of the decode. A stripe that cannot be filtered straight
-/// into the published frame stages its rows here instead, and hands the buffer
-/// back when the stripe's planes drop. The slot count is the most a single
-/// stripe holds at once -- three planes for the stripe itself and three for the
-/// fringe rows the GDF read radius needs -- so it is a fixed context, not a
-/// store that grows with the stream.
 const STRIPE_STAGING_SLOTS: usize = 6;
 
 type StagingSlots = (
@@ -54,7 +43,6 @@ std::thread_local! {
         const { core::cell::RefCell::new(splot_recon::RetiredFramePlanes::None) };
 }
 
-/// Runs `f` with this worker thread's reusable [`DeblockedWindow`] scratch.
 pub(crate) fn with_worker_deblocked_window<T: ReconSample, R>(
     f: impl FnOnce(&mut DeblockedWindow<T>) -> R,
 ) -> R {
@@ -76,7 +64,6 @@ pub(crate) fn with_worker_deblocked_window<T: ReconSample, R>(
     result
 }
 
-/// This worker's staging slots of sample type `T`, when they are free.
 fn with_staging_slots<T: ReconSample, R>(
     f: impl FnOnce(&mut dyn Iterator<Item = &mut Vec<T>>) -> R,
 ) -> Option<R> {
@@ -91,9 +78,6 @@ fn with_staging_slots<T: ReconSample, R>(
     })
 }
 
-/// Takes this worker's tightest free staging buffer that fits `sample_count`
-/// (or its largest smaller free buffer), holding `sample_count` samples of
-/// whatever it last held, for a caller that overwrites every one before reading it.
 fn take_stripe_sample_buffer<T: ReconSample>(
     sample_count: usize,
 ) -> Result<Vec<T>, StripeCopyError> {
@@ -123,7 +107,6 @@ fn take_stripe_sample_buffer<T: ReconSample>(
     Ok(buffer)
 }
 
-/// Returns a spent staging buffer to this worker's context.
 fn give_stripe_sample_buffer<T: ReconSample>(buffer: Vec<T>) {
     if buffer.capacity() == 0 {
         return;
@@ -182,8 +165,6 @@ impl<'a, T: ReconSample> FramePlane<'a, T> {
         Self::strided(samples, (width, height), width, origin_y, rows)
     }
 
-    /// Views `samples` as the plane rows `origin_y..origin_y + rows` of a plane
-    /// `width` wide and `height` tall, rows `stride` samples apart.
     pub(crate) fn strided(
         samples: &'a [T],
         (width, height): (usize, usize),
@@ -212,7 +193,6 @@ impl<'a, T: ReconSample> FramePlane<'a, T> {
         })
     }
 
-    /// This view, serving the rows it does not carry from `lower`.
     pub(crate) fn over(self, lower: &'a FramePlane<'a, T>) -> Self {
         Self {
             lower: Some(lower),
@@ -220,8 +200,6 @@ impl<'a, T: ReconSample> FramePlane<'a, T> {
         }
     }
 
-    /// The span of this view or of a lower one that carries every plane row of
-    /// `start..end` inside the plane, or this view when none does.
     pub(crate) fn covering(self, start: usize, end: usize) -> Self {
         let end = end.min(self.frame_height());
         let mut plane = Some(&self);
@@ -246,12 +224,10 @@ impl<'a, T: ReconSample> FramePlane<'a, T> {
         self.stride as usize
     }
 
-    /// The first plane row this view carries.
     pub(crate) const fn origin_y(self) -> usize {
         self.storage_origin_y as usize
     }
 
-    /// The exclusive last plane row this view carries.
     pub(crate) const fn end_y(self) -> usize {
         self.storage_origin_y as usize + self.storage_rows as usize
     }
@@ -276,7 +252,6 @@ impl<'a, T: ReconSample> FramePlane<'a, T> {
         None
     }
 
-    /// Copies rows `origin_y..end_y` into `destination`, rows `stride` apart.
     fn copy_rows(
         self,
         origin_y: usize,
@@ -338,11 +313,6 @@ impl<'a, T: ReconSample> FramePlane<'a, T> {
     }
 }
 
-/// The deblocked planes one filter stripe reads.
-///
-/// The chain reads whole frame coordinates, so a stripe that reads from a
-/// window of the deblocked frame reads exactly the same rows as one reading the
-/// frame; a row outside the window is refused rather than aliased onto another.
 #[derive(Clone, Copy)]
 pub(crate) struct DeblockedPlanes<'a, T> {
     pub(crate) y: FramePlane<'a, T>,
@@ -395,15 +365,9 @@ fn carry_overlap<T>(
     })
 }
 
-/// Only the inter-stripe overlap border rows (`margin` rows above and below
-/// one filter stripe) saved during `FRONTIER` so out-of-order `FILTER` workers
-/// can lazily materialize their full input window from the untouched interior
-/// frame rows without holding full-stripe copies across all in-flight frames.
 #[derive(Default)]
 pub(crate) struct DeblockedFringes<T> {
     planes: [splot_recon::PlaneBuf<T>; 3],
-    /// `(top_rows, bottom_rows)` stored back-to-back in `planes[index]`,
-    /// or `None` when the plane is absent.
     counts: [Option<(usize, usize)>; 3],
     sizes: [(usize, usize); 3],
 }
@@ -425,10 +389,6 @@ impl<T: ReconSample> DeblockedFringes<T> {
         self.counts[plane.index()]
     }
 
-    /// Captures the `margin` rows above and below stripe `luma` (from `carry`
-    /// above and `frame` below), updates `carry` with the trailing `margin`
-    /// rows of this stripe for the next stripe, and releases rows up to
-    /// `luma.1` for direct stripe filtering.
     pub(crate) fn capture_fringes(
         &mut self,
         frame: &mut crate::pipeline::frame_progress::FrontierRows<T>,
@@ -594,18 +554,12 @@ fn append_plane_rows<T: ReconSample>(
     Some(())
 }
 
-/// One filter stripe's private copy of its deblocked input rows.
-///
-/// A stripe writes its output into the frame the deblock ran on, so it reads
-/// its input from this copy; the rows above it come from the carry, because the
-/// stripe above may already have overwritten them in the frame.
 #[derive(Default)]
 pub(crate) struct DeblockedWindow<T> {
     planes: [splot_recon::PlaneBuf<T>; 3],
     rows: [Option<(usize, usize)>; 3],
     sizes: [(usize, usize); 3],
     strides: [usize; 3],
-    /// The rows a plane of edge rows leaves out: `(top_end, bottom_start)`.
     gaps: [Option<(usize, usize)>; 3],
 }
 
@@ -621,14 +575,11 @@ impl<T: ReconSample> DeblockedWindow<T> {
         into_frame_samples(self.planes)
     }
 
-    /// Forgets the rows a previous frame left in this carry.
     pub(crate) fn clear(&mut self) {
         self.rows = [None; 3];
         self.gaps = [None; 3];
     }
 
-    /// Lazily assembles this stripe's deblocked input window from the saved
-    /// inter-stripe `fringes` and the untouched interior rows in `target`.
     #[expect(
         clippy::too_many_arguments,
         reason = "takes the stripe geometry, plane flags, and subsampling directly"
@@ -711,10 +662,6 @@ impl<T: ReconSample> DeblockedWindow<T> {
         Ok(())
     }
 
-    /// Fills one sequential inline stripe directly from `frame`, carrying any
-    /// overlapping border rows in place via `copy_within` without an
-    /// intermediate fringe copy or separate carry buffer, then releases rows up
-    /// to `luma.1`.
     pub(crate) fn fill_inline(
         &mut self,
         frame: &mut crate::pipeline::frame_progress::FrontierRows<T>,
@@ -876,7 +823,6 @@ impl<T: ReconSample> DeblockedWindow<T> {
         })
     }
 
-    /// The rows the last CDEF block row of a plane of edge rows reads.
     pub(crate) fn lower(&self, plane: PlaneId) -> Option<FramePlane<'_, T>> {
         let index = plane.index();
         let ((start, end), (top_end, bottom_start)) = self.rows[index].zip(self.gaps[index])?;
@@ -986,11 +932,7 @@ pub struct StripePlane<T: ReconSample> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StripeInitialization {
     CopyAll,
-    /// The caller proves every destination sample is written, or already holds
-    /// its source sample, before publication.
     FullyOverwritten,
-    /// The caller copies from the source every destination sample that its
-    /// filter may not write, before publication.
     Partial,
 }
 
@@ -1017,8 +959,6 @@ impl<T: ReconSample> StripePlane<T> {
         })
     }
 
-    /// The target as a stripe plane, for a stripe whose target already holds
-    /// the rows it starts from.
     pub(crate) fn from_target(target: DirectPlaneTarget<T>) -> Self {
         Self {
             width: target.width(),
@@ -1052,8 +992,6 @@ impl<T: ReconSample> StripePlane<T> {
         }
     }
 
-    /// Rows `origin_y..end_y` of `source` in `target`, or in a pooled buffer
-    /// without one; a `FullyOverwritten` target is not initialized.
     pub(crate) fn copy_from_into(
         source: FramePlane<'_, T>,
         origin_y: usize,
@@ -1100,7 +1038,6 @@ impl<T: ReconSample> StripePlane<T> {
         )
     }
 
-    /// These rows as a frame-plane view.
     pub(crate) fn view(&self) -> Result<FramePlane<'_, T>, StripeCopyError> {
         let end_y = self.end_y().ok_or(StripeCopyError::Geometry)?;
         let size = (self.width, self.frame_height);
@@ -1171,7 +1108,6 @@ impl<T: ReconSample> StripePlane<T> {
         Some((self.samples_mut().get_mut(start..end)?, stride))
     }
 
-    /// Copies columns `x0..x1` of rows `y0..y1` from `source`.
     pub(crate) fn copy_columns_from(
         &mut self,
         source: FramePlane<'_, T>,

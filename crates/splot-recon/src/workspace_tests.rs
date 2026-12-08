@@ -211,9 +211,8 @@ fn band_workspace_and_intra_edges_behave_as_expected() {
     .unwrap();
     assert_eq!(ws2.plane(PlaneId::Y).unwrap().storage_size(), sz(16, 16));
     ws2.fill_rect(PlaneId::Y, rc(0, 0, 16, 16), 10).unwrap();
-    ws2.mark_borders_extended();
     ws2.set_reconstructed_sample(PlaneId::Y, 0, 0, 99).unwrap();
-    let frame2 = ws2.freeze().unwrap();
+    let frame2 = ws2.freeze_in_place_clamped_with_borders(false).unwrap();
     let y2 = frame2.y().as_plane_ref();
     assert_eq!(
         y2.borders(),

@@ -593,6 +593,26 @@ pub(super) fn predict<T: ReconSample>(
     if !sink.fits(params.w, params.h) {
         return;
     }
+    if params.step_x == 1 << SCALE_SUBPEL_BITS && params.step_y == 1 << SCALE_SUBPEL_BITS {
+        let window = Window::new(
+            params.interp,
+            params.w,
+            params.h,
+            [params.start_x, params.start_y],
+        );
+        if let Some(origin) = window.origin(reference.geometry(), params.bounds()) {
+            if let Some(src) = T::u8_slice(reference.samples()) {
+                let blk = window.block(src, reference.stride_samples(), origin);
+                kernels(backend, &blk, &mut sink, scratch);
+                return;
+            }
+            if let Some(src) = T::u16_slice(reference.samples()) {
+                let blk = window.block(src, reference.stride_samples(), origin);
+                kernels(backend, &blk, &mut sink, scratch);
+                return;
+            }
+        }
+    }
     if let Some(view) = reference.as_u8() {
         dispatch_depth(backend, &view, params, &mut sink, scratch);
     } else if let Some(view) = reference.as_u16() {
@@ -678,7 +698,7 @@ pub(super) fn compound<T: Sample, O: ReconSample>(
 
 #[cold]
 #[inline(never)]
-fn compound_emulated<T: Sample, O: ReconSample>(
+pub(super) fn compound_emulated<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     references: [&PlaneSlice<'_, T>; 2],
     windows: [Window; 2],
@@ -773,7 +793,7 @@ fn clamped_cell<T: Sample, O: ReconSample>(
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn compound_blocks<T: Sample, O: ReconSample>(
+pub(super) fn compound_blocks<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     blocks: [&Block<'_, T>; 2],
     (forward, max): (i32, u16),

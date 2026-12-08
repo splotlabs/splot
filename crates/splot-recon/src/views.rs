@@ -216,7 +216,9 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         let samples = if coded_origin == 0 && border == 0 {
             backing
         } else {
-            let end = (coded_origin + (readable_rows as usize) * stride_samples).min(backing.len());
+            let end = coded_origin
+                .saturating_add((readable_rows as usize).saturating_mul(stride_samples))
+                .min(backing.len());
             backing.get(coded_origin..end).unwrap_or_default()
         };
         Self {
@@ -860,6 +862,9 @@ mod tests {
             partial.visible_rows().collect::<Vec<_>>(),
             vec![&[0, 1, 2, 3][..], &[10, 6, 8, 13][..]]
         );
+        let max_stride =
+            PlaneSlice::from_published_padded(&[7u8, 8], 1, usize::MAX, 1, 1, 1, 0).unwrap();
+        assert_eq!(max_stride.row(0), &[8]);
     }
 
     #[test]

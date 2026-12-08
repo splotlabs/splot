@@ -126,7 +126,6 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
                 coded_origin: 0,
                 border: 0,
                 extend_borders: false,
-                borders_extended: false,
                 samples: super::PlaneSamples::lent(samples),
                 pool: None,
             })
@@ -277,7 +276,6 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             coded_origin: 0,
             border: 0,
             extend_borders: false,
-            borders_extended: false,
             samples: super::PlaneSamples::owned(samples),
             pool: None,
         })

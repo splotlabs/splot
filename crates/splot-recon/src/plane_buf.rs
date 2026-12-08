@@ -379,11 +379,8 @@ impl<T: ReconSample> PlaneSamples<T> {
         debug_assert!(coded_origin.saturating_add(coded_len) <= total_len);
         let base = NonNull::from(slice).cast::<T>();
         if let Some(samples) = NonNull::new(base.as_ptr().wrapping_add(coded_origin)) {
-            self.rows = LentRows {
-                samples,
-                len: coded_len,
-                _lender: None,
-            };
+            self.rows.samples = samples;
+            self.rows.len = coded_len;
         }
         (base, total_len)
     }

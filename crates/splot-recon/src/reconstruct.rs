@@ -42,13 +42,16 @@ pub fn reconstruct_add_residual_with<T: ReconSample>(
     out: &mut [T],
 ) -> Result<()> {
     validate_sample_type::<T>(bit_depth)?;
-    for actual in [residual.len(), out.len()] {
-        if actual != prediction.len() {
-            return Err(ReconError::BufferLengthMismatch {
-                expected: prediction.len(),
-                actual,
-            });
-        }
+    if prediction.len() != residual.len() || out.len() != prediction.len() {
+        let actual = if residual.len() != prediction.len() {
+            residual.len()
+        } else {
+            out.len()
+        };
+        return Err(ReconError::BufferLengthMismatch {
+            expected: prediction.len(),
+            actual,
+        });
     }
     let max_sample = bit_depth.max_sample();
     validate_prediction_range(backend, prediction, max_sample)?;
@@ -141,13 +144,16 @@ fn validate_add_block_residual<T: ReconSample>(
         .ok_or(ReconError::ArithmeticOverflow {
             context: "residual destination sample count",
         })?;
-    for actual in [prediction_len, residual_len] {
-        if actual != samples {
-            return Err(ReconError::BufferLengthMismatch {
-                expected: samples,
-                actual,
-            });
-        }
+    if prediction_len != samples || residual_len != samples {
+        let actual = if prediction_len != samples {
+            prediction_len
+        } else {
+            residual_len
+        };
+        return Err(ReconError::BufferLengthMismatch {
+            expected: samples,
+            actual,
+        });
     }
     let span = (height - 1)
         .checked_mul(out_stride)

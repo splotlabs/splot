@@ -1039,24 +1039,24 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// # Errors
     /// Returns an error on invalid parameters, geometry, or storage.
     pub fn freeze(mut self) -> Result<DecodedFrame<T>> {
-        self.freeze_planes(true)
+        self.freeze_planes(true, false)
     }
 
     /// `Self::freeze` without the sample-range scan, for a decoder workspace: every AV2 writer ends in `Clip1` or copies in-range samples.
     /// # Errors
     /// Returns an error on invalid parameters, geometry, or storage.
     pub fn freeze_in_place_clamped(&mut self) -> Result<DecodedFrame<T>> {
-        self.freeze_planes(false)
+        self.freeze_planes(false, false)
     }
 
-    /// Marks all planes' padded borders as already extended (e.g. via disjoint stripe writes).
-    pub fn mark_borders_extended(&mut self) {
-        for plane in [Some(&mut self.y), self.u.as_mut(), self.v.as_mut()]
-            .into_iter()
-            .flatten()
-        {
-            plane.borders_extended = plane.extend_borders;
-        }
+    /// `Self::freeze_in_place_clamped` when `preextended` already populated every plane's padded borders.
+    /// # Errors
+    /// Returns an error on invalid parameters, geometry, or storage.
+    pub fn freeze_in_place_clamped_with_borders(
+        &mut self,
+        preextended: bool,
+    ) -> Result<DecodedFrame<T>> {
+        self.freeze_planes(false, preextended)
     }
 
     /// Borrows each present plane's raw padded backing parts for disjoint stripe publication.
@@ -1065,7 +1065,6 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     pub fn padded_planes_mut(&mut self) -> Result<[Option<PaddedPlaneMut<T>>; 3]> {
         fn part<T: ReconSample>(plane: &mut CurrentFramePlane<T>) -> Result<PaddedPlaneMut<T>> {
             plane.ensure_whole_plane()?;
-            plane.borders_extended = false;
             let (origin, stride, size) = (plane.coded_origin, plane.stride, plane.storage_size);
             let border = if plane.extend_borders {
                 plane.border
@@ -1083,13 +1082,13 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         ])
     }
 
-    fn freeze_planes(&mut self, scan: bool) -> Result<DecodedFrame<T>> {
+    fn freeze_planes(&mut self, scan: bool, preextended: bool) -> Result<DecodedFrame<T>> {
         for plane in [Some(&mut self.y), self.u.as_mut(), self.v.as_mut()]
             .into_iter()
             .flatten()
         {
             plane.check_freeze()?;
-            plane.extend_borders_if_needed();
+            plane.extend_borders_if_needed(preextended);
         }
         let planes = FramePlanes::new(
             self.y.take_frozen(),
@@ -1120,13 +1119,9 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     fn plane_mut(&mut self, plane: PlaneId) -> Result<&mut CurrentFramePlane<T>> {
-        let p = plane
+        plane
             .select(&mut self.y, self.u.as_mut(), self.v.as_mut())
-            .ok_or(ReconError::MissingChromaPlane { plane })?;
-        if p.borders_extended {
-            p.borders_extended = false;
-        }
-        Ok(p)
+            .ok_or(ReconError::MissingChromaPlane { plane })
     }
 }
 
@@ -1141,14 +1136,13 @@ pub struct CurrentFramePlane<T: ReconSample> {
     coded_origin: usize,
     border: u16,
     extend_borders: bool,
-    borders_extended: bool,
     samples: PlaneSamples<T>,
     pool: Option<Arc<crate::PlanePool>>,
 }
 
 impl<T: ReconSample> CurrentFramePlane<T> {
-    fn extend_borders_if_needed(&mut self) {
-        if self.extend_borders && !self.borders_extended && self.border > 0 {
+    fn extend_borders_if_needed(&mut self, preextended: bool) {
+        if self.extend_borders && !preextended && self.border > 0 {
             let (stride, width, height, border, origin) = (
                 self.stride,
                 self.storage_size.width(),
@@ -1162,15 +1156,11 @@ impl<T: ReconSample> CurrentFramePlane<T> {
                         backing, 0, stride, width, height, border, 0, height,
                     );
                 });
-            self.borders_extended = true;
         }
     }
 
     #[inline]
     fn rect_mut(&mut self, rect: PlaneRect) -> Option<(&mut [T], usize)> {
-        if self.borders_extended {
-            self.borders_extended = false;
-        }
         let (stride, storage) = (self.stride, self.storage_size);
         let local_y = rect.y().checked_sub(self.origin_y)?;
         if rect.x().saturating_add(rect.width()) > storage.width()
@@ -1247,7 +1237,6 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             coded_origin,
             border: border as u16,
             extend_borders,
-            borders_extended: false,
             samples: PlaneSamples::owned_coded(samples, coded_origin, coded_len),
         })
     }
@@ -1318,9 +1307,6 @@ impl<T: ReconSample> CurrentFramePlane<T> {
 
     fn as_plane_mut(&mut self) -> Result<PlaneMut<'_, T>> {
         self.ensure_whole_plane()?;
-        if self.borders_extended {
-            self.borders_extended = false;
-        }
         let stride_samples = self.stride_samples();
         Ok(PlaneMut::from_parts(
             &mut self.samples,
@@ -1405,11 +1391,7 @@ impl<T: ReconSample> CurrentFramePlane<T> {
     }
 
     fn take_frozen(&mut self) -> Plane<T> {
-        let valid_border = if self.borders_extended {
-            self.border
-        } else {
-            0
-        };
+        let valid_border = if self.extend_borders { self.border } else { 0 };
         Plane::from_padded_checked_buf(
             self.storage_size,
             self.stride_samples(),

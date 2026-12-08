@@ -120,30 +120,29 @@ fn compound_pair<T: ReconSample>(
     let filtered = windows
         .iter()
         .any(|window| window.horizontal.is_some() || window.vertical.is_some());
-    if let (true, [Some(u0), Some(u1), Some(v0), Some(v1)], Some(u8_u), Some(u8_v)) = (
-        filtered,
-        [u[0], u[1], v[0], v[1]].map(PlaneSlice::as_u8),
-        T::u8_slice_mut(&mut *u_out),
-        T::u8_slice_mut(&mut *v_out),
-    ) {
-        #[inline]
-        fn place<'a>(
-            window: &block::Window,
-            view: &PlaneSlice<'a, u8>,
-            bounds: [i32; 4],
-        ) -> Option<block::Block<'a, u8>> {
-            let origin = window.origin(view.geometry(), bounds)?;
-            Some(window.block(view.samples(), view.stride_samples(), origin))
-        }
+    if filtered
+        && let (Some(u0), Some(u1), Some(v0), Some(v1), Some(u8_u), Some(u8_v)) = (
+            T::u8_slice(u[0].samples()),
+            T::u8_slice(u[1].samples()),
+            T::u8_slice(v[0].samples()),
+            T::u8_slice(v[1].samples()),
+            T::u8_slice_mut(&mut *u_out),
+            T::u8_slice_mut(&mut *v_out),
+        )
+    {
         let [first, second] = &windows;
-        if let (Some(a), Some(b), Some(c), Some(d)) = (
-            place(first, &u0, bounds[0]),
-            place(second, &u1, bounds[1]),
-            place(first, &v0, bounds[0]),
-            place(second, &v1, bounds[1]),
+        if let (Some(oa), Some(ob), Some(oc), Some(od)) = (
+            first.origin(u[0].geometry(), bounds[0]),
+            second.origin(u[1].geometry(), bounds[1]),
+            first.origin(v[0].geometry(), bounds[0]),
+            second.origin(v[1].geometry(), bounds[1]),
         ) {
+            let bu0 = first.block(u0, u[0].stride_samples(), oa);
+            let bu1 = second.block(u1, u[1].stride_samples(), ob);
+            let bv0 = first.block(v0, v[0].stride_samples(), oc);
+            let bv1 = second.block(v1, v[1].stride_samples(), od);
             let outputs = [(u8_u, u_stride), (u8_v, v_stride)];
-            super::eight_bit::compound_pair(backend, [[&a, &b], [&c, &d]], clip.0, outputs);
+            super::eight_bit::compound_pair(backend, [[&bu0, &bu1], [&bv0, &bv1]], clip.0, outputs);
             return true;
         }
     }
@@ -161,17 +160,18 @@ fn put_pair<T: ReconSample>(
     max: u16,
     [(first, first_stride), (second, second_stride)]: [(&mut [T], usize); 2],
 ) -> bool {
-    if let ([Some(u), Some(v)], Some(first), Some(second)) = (
-        views.map(PlaneSlice::as_u8),
+    if let (Some(u_s), Some(v_s), Some(first), Some(second)) = (
+        T::u8_slice(views[0].samples()),
+        T::u8_slice(views[1].samples()),
         T::u8_slice_mut(&mut *first),
         T::u8_slice_mut(&mut *second),
     ) && let (Some(u_origin), Some(v_origin)) = (
-        window.origin(u.geometry(), bounds),
-        window.origin(v.geometry(), bounds),
+        window.origin(views[0].geometry(), bounds),
+        window.origin(views[1].geometry(), bounds),
     ) {
         let blocks = [
-            window.block(u.samples(), u.stride_samples(), u_origin),
-            window.block(v.samples(), v.stride_samples(), v_origin),
+            window.block(u_s, views[0].stride_samples(), u_origin),
+            window.block(v_s, views[1].stride_samples(), v_origin),
         ];
         super::eight_bit::put_pair(
             backend,

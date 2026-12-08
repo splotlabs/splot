@@ -319,8 +319,10 @@ pub fn subpel_predict_block_strided_into_with<T: ReconSample, O: ReconSample>(
     output_stride: usize,
 ) -> Result<()> {
     let (w, h) = (params.w, params.h);
-    if let (Some(view), Some(out)) = (reference.as_u8(), O::u8_slice_mut(&mut *output))
-        && params.bit_depth == BitDepth::Eight
+    if let (Some(src), Some(out)) = (
+        T::u8_slice(reference.samples()),
+        O::u8_slice_mut(&mut *output),
+    ) && params.bit_depth == BitDepth::Eight
         && (params.step_x, params.step_y) == (1 << SCALE_SUBPEL_BITS, 1 << SCALE_SUBPEL_BITS)
         && (1..=MAX_BLOCK_DIM).contains(&w)
         && (1..=MAX_BLOCK_DIM).contains(&h)
@@ -337,10 +339,16 @@ pub fn subpel_predict_block_strided_into_with<T: ReconSample, O: ReconSample>(
             .is_some_and(|end| end <= out.len())
     {
         let window = block::Window::new(params.interp, w, h, [params.start_x, params.start_y]);
-        if block::with_block(backend, &window, &view, params.bounds(), 0, |block| {
-            eight_bit::put(backend, block, out, output_stride);
-        })
-        .is_some()
+        if let Some(origin) = window.origin(reference.geometry(), params.bounds()) {
+            let blk = window.block(src, reference.stride_samples(), origin);
+            eight_bit::put(backend, &blk, out, output_stride);
+            return Ok(());
+        }
+        if let Some(view) = reference.as_u8()
+            && block::with_block(backend, &window, &view, params.bounds(), 0, |block| {
+                eight_bit::put(backend, block, out, output_stride);
+            })
+            .is_some()
         {
             return Ok(());
         }
@@ -676,8 +684,51 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
     output: &mut [O],
     output_stride: usize,
 ) -> bool {
+    if let (Some(o0), Some(o1)) = (
+        windows[0].origin(references[0].geometry(), bounds[0]),
+        windows[1].origin(references[1].geometry(), bounds[1]),
+    ) {
+        if let (Some(s0), Some(s1)) = (
+            T::u8_slice(references[0].samples()),
+            T::u8_slice(references[1].samples()),
+        ) {
+            let b0 = windows[0].block(s0, references[0].stride_samples(), o0);
+            let b1 = windows[1].block(s1, references[1].stride_samples(), o1);
+            return block::compound_blocks(backend, [&b0, &b1], clip, output, output_stride);
+        }
+        if let (Some(s0), Some(s1)) = (
+            T::u16_slice(references[0].samples()),
+            T::u16_slice(references[1].samples()),
+        ) {
+            let b0 = windows[0].block(s0, references[0].stride_samples(), o0);
+            let b1 = windows[1].block(s1, references[1].stride_samples(), o1);
+            return block::compound_blocks(backend, [&b0, &b1], clip, output, output_stride);
+        }
+    }
+    compound_windows_emulated(
+        backend,
+        references,
+        windows,
+        bounds,
+        clip,
+        output,
+        output_stride,
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn compound_windows_emulated<T: ReconSample, O: ReconSample>(
+    backend: SimdBackend,
+    references: [&PlaneSlice<'_, T>; 2],
+    windows: [block::Window; 2],
+    bounds: [[i32; 4]; 2],
+    clip: (i32, u16),
+    output: &mut [O],
+    output_stride: usize,
+) -> bool {
     if let [Some(first), Some(second)] = references.map(PlaneSlice::as_u8) {
-        block::compound(
+        block::compound_emulated(
             backend,
             [&first, &second],
             windows,
@@ -687,7 +738,7 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
             output_stride,
         )
     } else if let [Some(first), Some(second)] = references.map(PlaneSlice::as_u16) {
-        block::compound(
+        block::compound_emulated(
             backend,
             [&first, &second],
             windows,
