@@ -10,9 +10,6 @@ use crate::{
 };
 
 /// Padded sample border allocated on all four sides of full decoded/reference planes.
-///
-/// 64 samples equals 64 bytes for `u8` and 128 bytes for `u16`, preserving the
-/// 64-byte alignment of coded `(0, 0)` when row stride is a 64-byte multiple.
 pub const PLANE_BORDER: usize = 64;
 
 /// Immutable owned decoded plane with explicit storage and visible geometry.
@@ -28,7 +25,6 @@ pub struct Plane<T: ReconSample> {
 }
 
 impl<T: ReconSample> Plane<T> {
-    /// A plane that holds no samples and allocates nothing.
     pub(crate) fn vacant() -> Self {
         Self {
             storage_size: PlaneSize::EMPTY,
@@ -42,14 +38,9 @@ impl<T: ReconSample> Plane<T> {
     }
 
     /// Creates a plane from owned sample storage.
-    ///
     /// # Errors
-    /// Returns [`ReconError`] if stride is too small, arithmetic overflows, `samples.len()` does
-    /// not match the derived backing length, or `visible_rect` falls outside `storage_size`.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "callers hand over plain Vec storage; it is copied into aligned storage"
-    )]
+    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::needless_pass_by_value)]
     pub fn from_vec(
         storage_size: PlaneSize,
         stride_samples: usize,
@@ -64,10 +55,9 @@ impl<T: ReconSample> Plane<T> {
         )
     }
 
-    /// [`Self::from_vec`] over aligned plane storage, without a copy.
-    ///
+    /// `Self::from_vec` over aligned plane storage, without a copy.
     /// # Errors
-    /// See [`Self::from_vec`].
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn from_buf(
         storage_size: PlaneSize,
         stride_samples: usize,
@@ -83,8 +73,6 @@ impl<T: ReconSample> Plane<T> {
         ))
     }
 
-    /// Computes `(stride_samples, required_samples, coded_origin)` for a plane
-    /// allocated with `border`-sample borders on all four sides (`0` or [`PLANE_BORDER`]).
     pub(crate) fn padded_layout(
         storage_size: PlaneSize,
         border: usize,
@@ -136,7 +124,6 @@ impl<T: ReconSample> Plane<T> {
         Ok((required_samples, coded_origin))
     }
 
-    /// Checks [`Self::from_buf`] preconditions on a buffer of `len` samples.
     pub(crate) fn check_buf(
         storage_size: PlaneSize,
         stride_samples: usize,
@@ -146,7 +133,6 @@ impl<T: ReconSample> Plane<T> {
         Self::check_padded_buf(storage_size, stride_samples, visible_rect, 0, 0, len)
     }
 
-    /// Checks unbordered or padded plane backing preconditions.
     pub(crate) fn check_padded_buf(
         storage_size: PlaneSize,
         stride_samples: usize,
@@ -181,7 +167,6 @@ impl<T: ReconSample> Plane<T> {
         Ok(())
     }
 
-    /// [`Self::from_buf`] after [`Self::check_buf`] accepted these parts.
     pub(crate) const fn from_checked_buf(
         storage_size: PlaneSize,
         stride_samples: usize,
@@ -191,7 +176,6 @@ impl<T: ReconSample> Plane<T> {
         Self::from_padded_checked_buf(storage_size, stride_samples, visible_rect, 0, 0, samples)
     }
 
-    /// Creates a plane after [`Self::check_padded_buf`] accepted these parts.
     pub(crate) const fn from_padded_checked_buf(
         storage_size: PlaneSize,
         stride_samples: usize,
@@ -258,7 +242,7 @@ impl<T: ReconSample> Plane<T> {
         self.as_plane_ref().visible_rows()
     }
 
-    /// Borrows this plane's storage as an immutable [`PlaneSlice`] without copying.
+    /// Borrows this plane's storage as an immutable `PlaneSlice` without copying.
     #[inline]
     pub fn as_plane_ref(&self) -> PlaneSlice<'_, T> {
         PlaneSlice::from_settled_parts(
@@ -273,13 +257,7 @@ impl<T: ReconSample> Plane<T> {
     }
 }
 
-/// Extends padded borders for coded rows `start_row..end_row` within a contiguous backing
-/// slice whose first row is backing row `first_backing_row`.
-///
-/// Left and right borders (plus trailing stride alignment) are replicated for every row in
-/// `start_row..end_row`. When `start_row == 0`, the top `border` rows are replicated from
-/// coded row `0`; when `end_row == height`, the bottom `border` rows are replicated from
-/// coded row `height - 1`. Disjoint stripes own disjoint backing row ranges.
+/// Extends padded borders for coded rows `start_row..end_row` within a contiguous backing slice whose first row is backing row `first_backing_row`.
 #[expect(clippy::too_many_arguments)]
 pub fn extend_plane_borders_slice<T: ReconSample>(
     backing_slice: &mut [T],
@@ -309,37 +287,10 @@ pub fn extend_plane_borders_slice<T: ReconSample>(
     let Some(coded_rows) = backing_slice.get_mut(off..off + row_count * stride) else {
         return;
     };
-    if border == PLANE_BORDER && right_end - right_start == PLANE_BORDER {
-        if let Some(bytes) = T::u8_slice_mut(coded_rows) {
-            for row in bytes.chunks_exact_mut(stride) {
-                let left = row[PLANE_BORDER];
-                let right = row[right_start - 1];
-                if let Some(dst) = row[..PLANE_BORDER].first_chunk_mut::<PLANE_BORDER>() {
-                    *dst = [left; PLANE_BORDER];
-                }
-                if let Some(dst) = row[right_start..right_end].first_chunk_mut::<PLANE_BORDER>() {
-                    *dst = [right; PLANE_BORDER];
-                }
-            }
-        } else if let Some(words) = T::u16_slice_mut(coded_rows) {
-            for row in words.chunks_exact_mut(stride) {
-                let left = row[PLANE_BORDER];
-                let right = row[right_start - 1];
-                for chunk in row[..PLANE_BORDER].as_chunks_mut::<16>().0 {
-                    *chunk = [left; 16];
-                }
-                for chunk in row[right_start..right_end].as_chunks_mut::<16>().0 {
-                    *chunk = [right; 16];
-                }
-            }
-        }
-    } else {
-        for row in coded_rows.chunks_exact_mut(stride) {
-            let left = row[border];
-            let right = row[right_start - 1];
-            row[..border].fill(left);
-            row[right_start..right_end].fill(right);
-        }
+    for row in coded_rows.chunks_exact_mut(stride) {
+        let (left, right) = (row[border], row[right_start - 1]);
+        row[..border].fill(left);
+        row[right_start..right_end].fill(right);
     }
     if start_row == 0 && first_backing_row == 0 {
         replicate_border_rows(backing_slice, border * stride, 0, border, stride);

@@ -1,14 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The unscaled § 7.13.3.18 convolution on 128-bit `i16` lanes, for every
-//! sample type and block width.
-//!
-//! A vector holds eight outputs of a row (or two four-column rows when
-//! `w <= 4`). A zero phase skips its pass: `Round2(128 * s, 3) == s << 4`
-//! and `Round2(Round2(x, 3) << 7, 11) == Round2(Round2(x, 3), 4)` keep the
-//! two-pass value. § 6 Table 6.3 admits only 8- and 10-bit samples, so a
-//! horizontal value fits `i16`.
+//! The unscaled § 7.13.3.18 convolution on 128-bit `i16` lanes, for every sample type and block width.
 
 use super::block::{self, Block, Sample, Sink, Taps};
 use super::{
@@ -30,17 +23,14 @@ pub(super) fn predict_staged<T: Sample>(
     });
 }
 
-/// Samples the kernels widen to `i16` lanes.
 pub(super) trait Lanes: crate::ReconSample {
-    /// Eight samples from `at`, zero past the slice.
     fn lanes<S: Simd>(simd: S, samples: &[Self], at: usize) -> i16x8<S>;
 
-    /// Sixteen samples from `at` as two eight-lane vectors, zero past the slice.
     fn lanes16<S: Simd>(simd: S, samples: &[Self], at: usize) -> (i16x8<S>, i16x8<S>);
 }
 
 impl Lanes for u8 {
-    #[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn lanes<S: Simd>(simd: S, samples: &[Self], at: usize) -> i16x8<S> {
         match samples.get(at..).and_then(<[u8]>::first_chunk::<16>) {
@@ -49,7 +39,7 @@ impl Lanes for u8 {
         }
     }
 
-    #[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn lanes16<S: Simd>(simd: S, samples: &[Self], at: usize) -> (i16x8<S>, i16x8<S>) {
         match samples.get(at..).and_then(<[u8]>::first_chunk::<16>) {
@@ -63,7 +53,7 @@ impl Lanes for u8 {
 }
 
 impl Lanes for u16 {
-    #[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn lanes<S: Simd>(simd: S, samples: &[Self], at: usize) -> i16x8<S> {
         match samples.get(at..).and_then(<[u16]>::first_chunk::<8>) {
@@ -72,7 +62,7 @@ impl Lanes for u16 {
         }
     }
 
-    #[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn lanes16<S: Simd>(simd: S, samples: &[Self], at: usize) -> (i16x8<S>, i16x8<S>) {
         (
@@ -82,7 +72,6 @@ impl Lanes for u16 {
     }
 }
 
-/// Calls `$f::<P>` for the run-time pair count.
 macro_rules! with_pairs {
     ($pairs:expr, $f:ident::<$($ty:ty),*>($($arg:expr),*)) => {
         match $pairs {
@@ -94,7 +83,6 @@ macro_rules! with_pairs {
     };
 }
 
-/// Predicts the block into `sink`; `stage` holds every intermediate row.
 pub(super) fn predict<T: Lanes>(
     backend: splot_core::simd::SimdBackend,
     block: &Block<'_, T>,
@@ -104,8 +92,6 @@ pub(super) fn predict<T: Lanes>(
     splot_core::with_simd!(backend, simd => run(simd, block, sink, stage));
 }
 
-/// Predicts both blocks of a 16-bit compound cell (`w * h <= 64` or full-pel)
-/// and stores their COMPOUND_AVERAGE clipped to `max` into `output`.
 pub(super) fn compound_u16(
     backend: splot_core::simd::SimdBackend,
     blocks: [&Block<'_, u16>; 2],
@@ -248,11 +234,8 @@ pub(super) fn run<S: Simd, T: Lanes>(
     }
 }
 
-/// The source columns one row of a scaled block reads at most: the widest
-/// block at the largest step, and the taps.
 const SCALED_LINE: usize = 2 * (super::MAX_BLOCK_DIM - 1) + NUM_TAPS + 1;
 
-/// `SUBPEL_FILTERS` as multiply-add operands.
 static SCALED_TAPS: [[[i16; NUM_TAPS]; NUM_PHASES]; SUBPEL_FILTERS.len()] = {
     let mut taps = [[[0; NUM_TAPS]; NUM_PHASES]; SUBPEL_FILTERS.len()];
     let mut index = 0;
@@ -270,14 +253,10 @@ static SCALED_TAPS: [[[i16; NUM_TAPS]; NUM_PHASES]; SUBPEL_FILTERS.len()] = {
     taps
 };
 
-/// The stage length [`scaled`] needs for `rows` intermediate rows of `w`
-/// values: the rows, eight spare values that a vector load past the last
-/// row reads, and one source line with eight spare values of its own.
 pub(super) const fn scaled_stage(rows: usize, w: usize) -> usize {
     rows * w + 8 + SCALED_LINE + 8
 }
 
-/// The § 7.13.3.18 two-pass convolution of a scaled block into `sink`.
 pub(super) fn scaled<T: Lanes>(
     backend: splot_core::simd::SimdBackend,
     reference: &PlaneSlice<'_, T>,
@@ -288,11 +267,6 @@ pub(super) fn scaled<T: Lanes>(
     splot_core::with_simd!(backend, simd => scaled_with(simd, reference, params, sink, (stage, rows)));
 }
 
-/// [`scaled`] on `simd`. A horizontal output is one multiply-add of its
-/// eight source samples and the taps of its phase, read from a line that
-/// holds the row's source columns with the edge columns repeated; four
-/// outputs fold their lane sums together. An output row is the tap sum of
-/// its eight stage rows.
 #[inline(never)]
 fn scaled_with<S: Simd, T: Lanes>(
     simd: S,
@@ -431,8 +405,7 @@ fn widen_line_to_i16<S: Simd, T: Lanes>(simd: S, src: &[T], dst: &mut [i16]) {
     }
 }
 
-/// The active tap weights of `taps` splatted into eight-lane vectors.
-#[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn weights<S: Simd>(simd: S, taps: &Taps) -> [i16x8<S>; 8] {
     core::array::from_fn(|t| {
@@ -446,9 +419,7 @@ fn weights<S: Simd>(simd: S, taps: &Taps) -> [i16x8<S>; 8] {
     })
 }
 
-/// `Σ` over `2 * P` taps of `row(t) * weights[t]` into `i32` lanes `0..4` and
-/// `4..8`.
-#[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn tap_sums<S: Simd, const P: usize>(
     weights: &[i16x8<S>; 8],
@@ -463,8 +434,7 @@ fn tap_sums<S: Simd, const P: usize>(
     (low, high)
 }
 
-/// `Σ` over `2 * P` taps of the low four lanes of `row(t) * weights[t]`.
-#[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn tap_sums4<S: Simd, const P: usize>(
     weights: &[i16x8<S>; 8],
@@ -477,7 +447,7 @@ fn tap_sums4<S: Simd, const P: usize>(
     sum
 }
 
-#[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn slide_ab<S: Simd>(a: i16x8<S>, b: i16x8<S>, t: usize) -> i16x8<S> {
     match t {
@@ -492,8 +462,7 @@ fn slide_ab<S: Simd>(a: i16x8<S>, b: i16x8<S>, t: usize) -> i16x8<S> {
     }
 }
 
-/// The horizontal sums of an 8-column window `(a, b)`.
-#[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn horizontal_sums_ab<S: Simd, const P: usize>(
     a: i16x8<S>,
@@ -503,8 +472,7 @@ fn horizontal_sums_ab<S: Simd, const P: usize>(
     tap_sums::<S, P>(weights, |t| slide_ab(a, b, t))
 }
 
-/// The horizontal sums of a 4-column window starting at `start`.
-#[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn horizontal_sums4<S: Simd, T: Lanes, const P: usize>(
     simd: S,
@@ -521,7 +489,7 @@ fn horizontal_sums4<S: Simd, T: Lanes, const P: usize>(
     tap_sums4::<S, P>(weights, |t| slide_ab(a, b, t))
 }
 
-#[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn round<S: Simd>(
     (low, high): (i32x4<S>, i32x4<S>),
@@ -625,8 +593,7 @@ fn horizontal<S: Simd, T: Lanes, const P: usize>(
     }
 }
 
-/// Shared 8-column vertical tap-ring pass for both direct `vertical` and `filter_stage`.
-#[expect(clippy::inline_always, reason = "measured sub-pel vertical tap ring")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn vertical_strip<S: Simd, const P: usize>(
     simd: S,
@@ -675,7 +642,6 @@ fn vertical<S: Simd, T: Lanes, const P: usize>(
     }
 }
 
-/// The horizontal pass: `rows` intermediate rows into `stage`.
 #[inline(never)]
 fn stage_rows<S: Simd, T: Lanes, const P: usize>(
     simd: S,
@@ -716,7 +682,6 @@ fn stage_rows<S: Simd, T: Lanes, const P: usize>(
     }
 }
 
-/// The vertical pass over [`stage_rows`].
 #[inline(never)]
 fn filter_stage<S: Simd, const P: usize>(
     simd: S,
@@ -786,7 +751,7 @@ fn filter_stage<S: Simd, const P: usize>(
     }
 }
 
-#[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn load4_pred0<S: Simd, P: Copy + Into<i32>>(simd: S, pred0: &[P], at: usize) -> i32x4<S> {
     if let Some(lanes) = pred0.get(at..).and_then(<[P]>::first_chunk::<4>) {
@@ -797,13 +762,13 @@ fn load4_pred0<S: Simd, P: Copy + Into<i32>>(simd: S, pred0: &[P], at: usize) ->
     i32x4::load_array_ref(simd, &[get(0), get(1), get(2), get(3)])
 }
 
-#[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn emit4<S: Simd>(simd: S, sink: &mut Sink<'_>, w: usize, row: usize, low: i32x4<S>) {
     emit(simd, sink, w, row, 0, (low, low));
 }
 
-#[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn blend_pair<S: Simd, P: Copy + Into<i32>>(
     simd: S,
@@ -825,7 +790,7 @@ fn blend_pair<S: Simd, P: Copy + Into<i32>>(
     )
 }
 
-#[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn emit<S: Simd>(
     simd: S,
@@ -922,7 +887,7 @@ fn emit<S: Simd>(
     });
 }
 
-#[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn store_wide<S: Simd>(output: &mut [u16], at: usize, count: usize, lanes: u16x8<S>) {
     match output.get_mut(at..).and_then(<[u16]>::first_chunk_mut::<8>) {
@@ -931,7 +896,7 @@ fn store_wide<S: Simd>(output: &mut [u16], at: usize, count: usize, lanes: u16x8
     }
 }
 
-#[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn store4<T: Copy>(output: &mut [T], at: usize, count: usize, lanes: [T; 4]) {
     let slot = output.get_mut(at..).unwrap_or(&mut []);
@@ -953,7 +918,7 @@ fn store4<T: Copy>(output: &mut [T], at: usize, count: usize, lanes: [T; 4]) {
     }
 }
 
-#[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn store<T: Copy>(output: &mut [T], at: usize, count: usize, lanes: [T; 8]) {
     if count == 8 {

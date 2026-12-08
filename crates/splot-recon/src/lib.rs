@@ -131,9 +131,8 @@ pub use dequant::{
     QuantizerDeltas, ac_quantizer, dc_quantizer, max_quantizer_index, quantizer_value,
 };
 pub use dequant_process::{
-    CCTX_MTX, DequantBlockParams, QmDequant, QmFrameLevels, QmUserPlane, QmWeightIndex,
-    dequant_coefficient, dequantize_block_with, dequantize_cctx_pair_with, qm_weighted_quantizer,
-    quantization_matrix_weight,
+    CCTX_MTX, DequantBlockParams, QmDequant, QmFrameLevels, QmUserPlane, dequant_coefficient,
+    dequantize_block_with, dequantize_cctx_pair_with, qm_weighted_quantizer,
 };
 pub use error::{ErrorRect, ErrorSize, ReconError, Result};
 pub use film_grain::{apply_film_grain, apply_film_grain_into_with};
@@ -190,8 +189,8 @@ pub use loop_restoration::{
     LoopRestorationSourceSample, loop_restoration_source_sample,
 };
 pub use optflow::{
-    OptflowScratch, derive_optflow_mv_delta_8x8_strided_into_with,
-    derive_optflow_mv_deltas_into_with, optflow_unit_8x8_u8_with, optflow_unit_8x8_u16_with,
+    OptflowScratch, derive_optflow_mv_deltas_into_with, optflow_unit_8x8_u8_with,
+    optflow_unit_8x8_u16_with,
 };
 pub use pc_wiener::{
     PC_WIENER_CLASSIFY_READ_RADIUS, PC_WIENER_FILTER_TAP_RADIUS, PC_WIENER_FULL_CLASSES,

@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Chroma intra mode dispatch over AV2 § 7.13.2.1 prediction edges.
-//!
-//! Feature tracking: `DECODE-GENERAL-INTRA-FRAME-FRONTIER`.
 
 use splot_core::simd::SimdBackend;
 use splot_recon::{

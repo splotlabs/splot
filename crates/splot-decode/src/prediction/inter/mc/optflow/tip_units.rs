@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The 8x8 or 16x16 units of a § 7.13.3.2 TIP block: every unit's
-//! refinement, then every plane predicted cell by cell straight into the
-//! frame, with U and V sharing one pass of placements. A block of equal
-//! full-pel units is predicted as one block.
+//! The 8x8 or 16x16 units of a § 7.13.3.2 TIP block: every unit's refinement, then every plane predicted cell by cell straight into the frame, with U and V sharing one pass of placements.
 
 use super::super::refinemv::{TipFullpelViews, fullpel_candidates};
 use super::*;
 use crate::DecodeHeaderStateError;
 
-/// The refined units of one TIP block and the scratch that predicts them,
-/// kept by the caller so that no block allocates or zeroes them.
+/// The refined units of one TIP block and the scratch that predicts them, kept by the caller so that no block allocates or zeroes them.
 #[derive(Debug, Default)]
 pub struct TipUnits {
     pub(super) cells: Vec<MotionCell>,
@@ -27,16 +23,11 @@ impl core::fmt::Debug for GridProgram {
 }
 
 impl TipUnits {
-    /// The § 5.20.4 stored motion vectors of unit `index`.
     pub(crate) fn stored_mvs(&self, index: usize) -> Option<[MotionVector; 2]> {
         self.cells.get(index).copied().map(stored_mvs)
     }
 }
 
-/// Refines the `unit_size` units of the TIP block `block` in raster order of
-/// `columns` per row, each from its § 7.11.3 `candidates`: optical flow
-/// (8x8 units only), else the § 7.13.3.3 refine-MV search when the block
-/// searches, else the candidates.
 pub(crate) fn refine_tip_units<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &CurrentFrameSurface<'_, '_, T>,
@@ -119,8 +110,6 @@ pub(crate) fn refine_tip_units<T: ReconSample>(
     Ok(())
 }
 
-/// The cells of units without optical flow: each unit's § 7.13.3.6 search
-/// result when the block searches, else its candidates.
 #[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn search_tip_units<T: ReconSample>(
@@ -157,8 +146,6 @@ fn search_tip_units<T: ReconSample>(
     Ok(())
 }
 
-/// Predicts every plane of the TIP block `block` from the units
-/// [`refine_tip_units`] refined from `candidates`.
 pub(crate) fn predict_tip_units<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,

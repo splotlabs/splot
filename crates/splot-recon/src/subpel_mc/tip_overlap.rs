@@ -6,10 +6,7 @@ use fearless_simd::{Bytes, Simd, SimdBase, SimdWiden, i16x8, u8x16, u16x8};
 #[cfg(target_arch = "aarch64")]
 use fearless_simd::{Neon, SimdFrom};
 
-/// Output columns 4..12 of the last block that
-/// [`subpel_predict_12x12_bilinear_overlap_into_with`] predicted, with the reference
-/// and geometry it read them at. Only that function writes it; the held
-/// reference borrow keeps those samples unchanged while the carry lives.
+/// Output columns 4..12 of the last block that `subpel_predict_12x12_bilinear_overlap_into_with` predicted, with the reference and geometry it read them at.
 pub struct BilinearOverlapCarry<'a, T: ReconSample> {
     source: Option<(&'a [T], usize, [i32; 4])>,
     columns: [[u16; 8]; 12],
@@ -24,15 +21,9 @@ impl<T: ReconSample> Default for BilinearOverlapCarry<'_, T> {
     }
 }
 
-/// Predicts an unscaled 12x12 bilinear block whose every tap lies inside both
-/// the clip bounds and the plane, so no sample is clamped, writing it at
-/// `stride` using caller-selected `backend`; returns `Ok(false)` without writing
-/// for any other block.
-///
+/// Predicts an unscaled 12x12 bilinear block whose every tap lies inside both the clip bounds and the plane, so no sample is clamped, writing it at `stride` using caller-selected `backend`; returns `Ok(false)` without writing for any other block.
 /// # Errors
-/// Returns [`ReconError::BufferLengthMismatch`] when `output` cannot hold the
-/// strided block, or [`ReconError::ArithmeticOverflow`] when its length
-/// overflows.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn subpel_predict_12x12_bilinear_overlap_into_with<'a, T: ReconSample>(
     backend: SimdBackend,
     reference: &PlaneSlice<'a, T>,
@@ -122,14 +113,9 @@ fn prepare_12x12_overlap<'a, 'o, T: ReconSample>(
     Ok(Some((window, output, geometry, ref_stride, reuse)))
 }
 
-/// A source window and its stride, an output and its stride, and the carry
-/// columns.
 pub(super) type Block12x12<'s, T> = (&'s [T], usize, &'s mut [u16], usize, &'s mut [[u16; 8]; 12]);
 
-/// Filters a 12x12 bilinear block whose 13x13 source window holds every tap
-/// unclamped into the strided output, keeping columns 4..12 in the carry
-/// columns. With `REUSE`, carried columns 8..12 become columns 0..4.
-#[expect(clippy::inline_always, reason = "measured TIP predictor hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn bilinear_12x12_block<S: Simd, T: ReconSample, const REUSE: bool>(
     simd: S,
@@ -156,14 +142,9 @@ pub(super) fn bilinear_12x12_block<S: Simd, T: ReconSample, const REUSE: bool>(
     }
 }
 
-/// `Round2(top * (16 - v) + bottom * v, 8)` of two horizontal bilinear rows
-/// of `T` samples, in 16-bit lanes. A row of 8-bit samples is at most
-/// `16 * 255`, so the sum and its rounding bias stay below `2^16`. A row of
-/// 10-bit samples is at most `16 * 1023`: the sum is `16 * top + v * d` for
-/// `d = bottom - top`, and `Floor(v * d / 16)` from the two parts of `d`
-/// keeps every term inside `i16`; NEON takes that floor in one `sqdmulh`.
+/// `Round2(top * (16 - v) + bottom * v, 8)` of two horizontal bilinear rows of `T` samples, in 16-bit lanes.
 #[doc(hidden)]
-#[expect(clippy::inline_always, reason = "a lane step of bilinear row loops")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub fn bilinear_blend_rows<S: Simd, T: ReconSample>(
     top: u16x8<S>,
@@ -191,8 +172,6 @@ pub fn bilinear_blend_rows<S: Simd, T: ReconSample>(
 
 #[cfg(target_arch = "aarch64")]
 fearless_simd::kernel!(
-    /// [`bilinear_blend_rows`] of 10-bit rows: `sqdmulh` of `d` and `v << 11`
-    /// is `Floor(v * d / 16)`, exact and unsaturated for `|d| < 2^14`.
     #[inline(always)]
     fn neon_blend_rows(neon: Neon, top: [u16; 8], bottom: [u16; 8], v: u16) -> [u16; 8] {
         use core::arch::aarch64::{
@@ -206,8 +185,7 @@ fearless_simd::kernel!(
     }
 );
 
-/// Eight samples from `col` as `u16` lanes.
-#[expect(clippy::inline_always, reason = "measured TIP predictor hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn sample_lanes<S: Simd, T: ReconSample>(simd: S, line: &[T], col: usize) -> u16x8<S> {
     if let Some(lanes) = T::u16_slice(line).and_then(|line| line.get(col..)?.first_chunk::<8>()) {
@@ -221,10 +199,7 @@ fn sample_lanes<S: Simd, T: ReconSample>(simd: S, line: &[T], col: usize) -> u16
     u16x8::splat(simd, 0)
 }
 
-/// Runs the rows of [`bilinear_12x12_block`] in one pass: `horizontal`
-/// filters eight columns of one source line and `vertical` blends two such
-/// results.
-#[expect(clippy::inline_always, reason = "measured TIP predictor hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn bilinear_12x12_rows<S: Simd, T: ReconSample, const REUSE: bool>(
     (window, ref_stride, output, stride, columns): Block12x12<'_, T>,

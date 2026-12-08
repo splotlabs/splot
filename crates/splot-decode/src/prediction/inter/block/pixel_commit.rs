@@ -2,15 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! One tile row's ordered commit into the frame.
-//!
-//! Feature tracking: `INFRA-DECODE-FRAME-PIPELINING`.
-//!
-//! [`replay_recon_row`] is the single serial frontier every walk commits
-//! through. It reconstructs the row's entries — all of them on the serial and
-//! multi-tile paths, and the ones the parallel prepass left behind on its own
-//! out-of-order surface — folds the row's § 7.12 temporal motion records into
-//! the frame's motion field, and advances the block-decoded availability
-//! grid.
 
 use splot_core::simd::SimdBackend;
 use splot_recon::{CurrentFrameSurface, CurrentFrameWorkspace, ReconSample};
@@ -22,8 +13,6 @@ use super::{ReconCommandMut, ReconCommandRef};
 use crate::Result;
 use crate::bitstream::tile_payload::TileBlockDecodedState;
 
-/// Commits one parsed row into the frame, in tile order, clearing its buffers
-/// in place for reuse.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn replay_recon_row<T: ReconSample, const INTRA_INSTALLED: bool>(
     backend: SimdBackend,

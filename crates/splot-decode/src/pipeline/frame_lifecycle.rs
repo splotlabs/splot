@@ -76,18 +76,13 @@ pub struct PipelineFrame {
     pub(crate) output_effects: super::output_effects::FrameOutputEffects,
     pub(crate) frame_cdfs: inter::FrameCdfHandle,
     pub(crate) motion_field: inter::MotionFieldHandle,
-    /// The frame's header: CCSO reads it, and a picture takes its frame type from it.
     pub(crate) ccso_header: Option<std::sync::Arc<FrameHeaderCore>>,
     pub(crate) ccso_grid: inter::CcsoGridHandle,
     pub(crate) segment_ids: inter::SegmentIdMapHandle,
     pub(crate) frame_rate: PipelineFrameRate,
-    /// Extended layer id of the coded or show-existing frame OBU.
     pub(crate) extended_layer_id: ExtendedLayerId,
-    /// Embedded layer ID of the output picture.
     pub(crate) embedded_layer_id: EmbeddedLayerId,
-    /// Temporal layer ID of the output picture.
     pub(crate) temporal_layer_id: TemporalLayerId,
-    /// The caller data of the temporal unit that coded or showed this frame.
     pub(crate) props: crate::DataProps,
     pub(crate) provenance: crate::PictureProvenance,
 }
@@ -126,7 +121,6 @@ impl PipelineFrame {
         Ok(splot_recon::visible_byte_len(self.frame.info())?)
     }
 
-    /// The grain output adds to this frame: none when the caller skips it.
     pub(crate) fn output_grain(&self, options: &crate::DecodeOptions) -> Option<&ActiveFilmGrain> {
         self.display_grain
             .as_ref()
@@ -136,17 +130,14 @@ impl PipelineFrame {
         self.output_effects.validate_for_output()
     }
 
-    /// Shares the decoded samples, failing closed when they have not landed.
     pub(crate) fn ready_frame(&self) -> Result<PipelineDecodedFrame> {
         self.frame.ready()
     }
 
-    /// Blocks the driver thread until the samples land, then shares them.
     pub(crate) fn wait_ready_frame(&self) -> Result<PipelineDecodedFrame> {
         self.frame.wait_ready()
     }
 
-    /// Blocks the driver thread until the frame's filter phase has settled.
     pub(crate) fn wait_settled(&self) -> Result<()> {
         self.frame.wait_settled()
     }
@@ -162,7 +153,6 @@ impl PipelineDecodedFrame {
     }
 }
 
-/// Reports the slot whose storage depth does not match the requested one.
 fn mismatched_slot_storage(frame: &PipelineFrameSlot) -> DecodeError {
     match frame {
         PipelineFrameSlot::Eight(_) => unsupported(

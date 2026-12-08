@@ -135,7 +135,6 @@ pub(super) struct OutputScheduler {
     pub(super) pending: Vec<Option<(usize, u64)>>,
     emitted: Vec<usize>,
     suppressed: Vec<usize>,
-    /// The frames the last `refresh` or `on_immediate` released, kept so the per-frame calls reuse one list.
     newly: Vec<usize>,
     pub(super) emitted_count: usize,
     open_loop_active: bool,

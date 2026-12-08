@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Canonical borrowed plane and frame views (`PlaneSlice`, `PlaneMut`, `FrameRef`).
-//!
-//! Feature tracking: `INFRA-ZERO-COPY-MEDIA-POLICY`.
 
 use crate::{
     BitDepth, DecodedFrameInfo, Plane, PlaneId, PlaneRect, PlaneSize, ReconError, ReconSample,
@@ -11,12 +9,11 @@ use crate::{
 };
 use splot_core::simd::SimdBackend;
 
-/// Validates that `visible_rect` fits in a borrowed sample buffer at `stride_samples`.
 fn validate_plane_view(
     samples_len: usize,
     stride_samples: usize,
     visible_rect: PlaneRect,
-) -> Result<()> {
+) -> Result<PlaneSize> {
     let row_end = visible_rect.x().checked_add(visible_rect.width()).ok_or(
         ReconError::ArithmeticOverflow {
             context: "plane view visible row end",
@@ -45,7 +42,7 @@ fn validate_plane_view(
             actual: samples_len,
         });
     }
-    Ok(())
+    PlaneSize::new(row_end, bottom)
 }
 
 const ORIGIN_MASK: u32 = 0x00ff_ffff;
@@ -64,8 +61,7 @@ const fn pack_origin_border(coded_origin: usize, border: u16) -> u32 {
     }
 }
 
-/// Canonical immutable view over a decoded or reference plane, with optional padded borders
-/// and progressive readable-row prefix.
+/// Canonical immutable view over a decoded or reference plane, with optional padded borders and progressive readable-row prefix.
 #[derive(Clone, Copy, Debug)]
 pub struct PlaneSlice<'a, T: ReconSample = u16> {
     samples: &'a [T],
@@ -81,21 +77,15 @@ pub struct PlaneSlice<'a, T: ReconSample = u16> {
     visible_height: u32,
 }
 
-/// Backward-compatible alias for [`PlaneSlice`].
+/// Backward-compatible alias for `PlaneSlice`.
 pub type PlaneRef<'a, T> = PlaneSlice<'a, T>;
 
 impl<'a, T: ReconSample> PlaneSlice<'a, T> {
     /// Borrows `samples` as an immutable plane view over `visible_rect`.
-    ///
     /// # Errors
-    /// Returns [`ReconError`] when stride is too small, arithmetic overflows, or the visible
-    /// rectangle falls outside `samples`.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn new(samples: &'a [T], stride_samples: usize, visible_rect: PlaneRect) -> Result<Self> {
-        validate_plane_view(samples.len(), stride_samples, visible_rect)?;
-        let storage_size = PlaneSize::new(
-            visible_rect.x() + visible_rect.width(),
-            visible_rect.y() + visible_rect.height(),
-        )?;
+        let storage_size = validate_plane_view(samples.len(), stride_samples, visible_rect)?;
         Ok(Self::from_parts(
             samples,
             stride_samples,
@@ -105,9 +95,8 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
     }
 
     /// Borrows a contiguous row-major `width * height` sample buffer.
-    ///
     /// # Errors
-    /// Returns [`ReconError`] when a dimension is zero or `samples.len() != width * height`.
+    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
     pub fn from_contiguous(samples: &'a [T], width: usize, height: usize) -> Result<Self> {
         let expected = width
@@ -125,9 +114,8 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
     }
 
     /// Borrows `height` rows of `width` samples spaced `stride` samples apart.
-    ///
     /// # Errors
-    /// Returns [`ReconError`] when dimensions are zero, `stride < width`, or `samples` is short.
+    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
     pub fn from_strided(
         samples: &'a [T],
@@ -135,16 +123,12 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         width: usize,
         height: usize,
     ) -> Result<Self> {
-        Self::from_published_strided(samples, stride, width, height, height)
+        Self::from_published_padded(samples, 0, stride, width, height, height, 0)
     }
 
-    /// Borrows a full-geometry plane backed by an already-published row prefix.
-    ///
-    /// # Errors
-    /// Returns [`ReconError`] when dimensions are zero, `readable_rows` is outside `1..=height`,
-    /// `stride < width`, or `samples` cannot cover `readable_rows`.
+    #[cfg(test)]
     #[inline]
-    pub fn from_published_strided(
+    pub(crate) fn from_published_strided(
         samples: &'a [T],
         stride: usize,
         width: usize,
@@ -154,11 +138,9 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         Self::from_published_padded(samples, 0, stride, width, height, readable_rows, 0)
     }
 
-    /// Borrows a full-geometry plane backed by an already-published padded backing buffer.
-    ///
+    /// Borrows a full-geometry plane backed by an already-published padded buffer.
     /// # Errors
-    /// Returns [`ReconError`] when dimensions are zero, `readable_rows` is outside `1..=height`,
-    /// `stride < width`, or `backing` cannot cover `coded_origin` plus `readable_rows`.
+    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
     pub fn from_published_padded(
         backing: &'a [T],
@@ -214,14 +196,13 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         ))
     }
 
-    /// Borrows every row of a settled [`Plane`], or `None` for a vacant one.
+    /// Borrows every row of a settled `Plane`, or `None` for a vacant one.
     #[inline]
     pub fn of_plane(plane: &'a Plane<T>) -> Option<Self> {
         let size = plane.storage_size();
         (size.width() != 0 && size.height() != 0).then(|| plane.as_plane_ref())
     }
 
-    /// Borrows already-validated parts without rechecking.
     #[inline]
     pub(crate) fn from_padded_parts(
         backing: &'a [T],
@@ -253,7 +234,6 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         }
     }
 
-    /// Borrows already-validated settled plane parts with precomputed coded slice (branch-free).
     #[inline]
     pub(crate) const fn from_settled_parts(
         samples: &'a [T],
@@ -280,7 +260,6 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         }
     }
 
-    /// Borrows already-validated unbordered parts without rechecking.
     #[inline]
     pub(crate) const fn from_parts(
         samples: &'a [T],
@@ -288,19 +267,15 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         storage_size: PlaneSize,
         visible_rect: PlaneRect,
     ) -> Self {
-        Self {
+        Self::from_settled_parts(
             samples,
-            backing: samples,
-            origin_and_border: 0,
-            stride_samples: crate::error::sat_u32(stride_samples),
-            width: crate::error::sat_u32(storage_size.width()),
-            height: crate::error::sat_u32(storage_size.height()),
-            readable_rows: crate::error::sat_u32(storage_size.height()),
-            visible_x: crate::error::sat_u32(visible_rect.x()),
-            visible_y: crate::error::sat_u32(visible_rect.y()),
-            visible_width: crate::error::sat_u32(visible_rect.width()),
-            visible_height: crate::error::sat_u32(visible_rect.height()),
-        }
+            samples,
+            0,
+            stride_samples,
+            storage_size,
+            visible_rect,
+            0,
+        )
     }
 
     /// Returns the storage stride in samples.
@@ -365,23 +340,17 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         )
     }
 
-    /// Returns the sample offset of coded `(0, 0)` within [`Self::padded_samples`].
+    /// Returns the sample offset of coded `(0, 0)` within the backing allocation.
     #[inline]
     pub const fn coded_origin(&self) -> usize {
         (self.origin_and_border & ORIGIN_MASK) as usize
     }
 
     /// Returns the sample buffer starting at coded `(0, 0)`, including row stride padding.
-    #[expect(clippy::inline_always, reason = "measured reference-plane hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub const fn samples(&self) -> &'a [T] {
         self.samples
-    }
-
-    /// Returns the full backing buffer, including any padded borders.
-    #[inline]
-    pub const fn padded_samples(&self) -> &'a [T] {
-        self.backing
     }
 
     /// Iterates over visible rows, excluding stride padding.
@@ -394,7 +363,7 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         }
     }
 
-    /// Reads `ref[row][col]`, clamping to readable rows and storage width.
+    /// Reads `refrow`, clamping to readable rows and storage width.
     #[inline]
     pub fn sample(&self, row: usize, col: usize) -> i32 {
         let row = row.min(self.readable_rows().saturating_sub(1));
@@ -402,7 +371,7 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         i32::from(self.samples()[row * self.stride_samples() + col].to_u16())
     }
 
-    /// Row `row` of the view (`width()` samples), clamped like [`Self::sample`].
+    /// Row `row` of the view (`width()` samples), clamped like `Self::sample`.
     #[inline]
     pub fn row(&self, row: usize) -> &'a [T] {
         let row = row.min(self.readable_rows().saturating_sub(1));
@@ -446,8 +415,7 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         Some(spans)
     }
 
-    /// Returns `[stride, width, readable_rows, samples_len]` for interior kernel fast-path checks.
-    #[expect(clippy::inline_always, reason = "measured reference-plane hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(crate) fn geometry(&self) -> [usize; 4] {
         [
@@ -458,16 +426,12 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         ]
     }
 
-    /// Returns the coded samples from `row` onward and the row stride.
     #[inline]
     pub(crate) fn rows_from(&self, row: usize) -> Option<(&'a [T], usize)> {
         let stride = self.stride_samples();
         Some((self.samples().get(row * stride..)?, stride))
     }
 
-    /// Cold-path direct read over padded borders: returns `(backing, stride, origin)` when
-    /// `(col..col+cols) x (row..row+rows)` (with `reach_cols` horizontal SIMD reach) is
-    /// AV2 `Clip3`-equivalent under `bounds` inside the allocated padded borders.
     #[cold]
     #[inline(never)]
     pub(crate) fn direct_padded_border_window(
@@ -519,7 +483,7 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         (end <= self.backing.len()).then_some((self.backing, stride, origin))
     }
 
-    #[expect(clippy::inline_always, reason = "measured reference-plane hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn cast_samples<U: ReconSample>(
         &self,
@@ -541,22 +505,20 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         })
     }
 
-    /// Reinterprets an 8-bit plane view as `u8` samples.
-    #[expect(clippy::inline_always, reason = "measured reference-plane hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(crate) fn as_u8(&self) -> Option<PlaneSlice<'a, u8>> {
         self.cast_samples(T::u8_slice(self.samples), T::u8_slice(self.backing))
     }
 
-    /// Reinterprets a 16-bit plane view as `u16` samples.
-    #[expect(clippy::inline_always, reason = "measured reference-plane hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(crate) fn as_u16(&self) -> Option<PlaneSlice<'a, u16>> {
         self.cast_samples(T::u16_slice(self.samples), T::u16_slice(self.backing))
     }
 }
 
-/// Iterator over visible rows of a [`PlaneSlice`].
+/// Iterator over visible rows of a `PlaneSlice`.
 #[derive(Clone, Debug)]
 pub struct PlaneRefRows<'a, T: ReconSample> {
     samples: &'a [T],
@@ -602,20 +564,14 @@ pub struct PlaneMut<'a, T: ReconSample> {
 
 impl<'a, T: ReconSample> PlaneMut<'a, T> {
     /// Borrows `samples` as an exclusive plane view.
-    ///
     /// # Errors
-    /// Returns [`ReconError`] when stride is too small, arithmetic overflows, or `visible_rect`
-    /// falls outside `samples`.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn new(
         samples: &'a mut [T],
         stride_samples: usize,
         visible_rect: PlaneRect,
     ) -> Result<Self> {
-        validate_plane_view(samples.len(), stride_samples, visible_rect)?;
-        let storage_size = PlaneSize::new(
-            visible_rect.x() + visible_rect.width(),
-            visible_rect.y() + visible_rect.height(),
-        )?;
+        let storage_size = validate_plane_view(samples.len(), stride_samples, visible_rect)?;
         Ok(Self::from_parts(
             samples,
             stride_samples,
@@ -624,7 +580,6 @@ impl<'a, T: ReconSample> PlaneMut<'a, T> {
         ))
     }
 
-    /// Borrows already-validated parts without rechecking.
     #[inline]
     pub(crate) const fn from_parts(
         samples: &'a mut [T],
@@ -686,24 +641,22 @@ impl<'a, T: ReconSample> PlaneMut<'a, T> {
     }
 
     /// Returns the mutable sample buffer starting at coded `(0, 0)`.
-    #[expect(clippy::inline_always, reason = "measured workspace hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub fn samples_mut(&mut self) -> &mut [T] {
         self.samples
     }
 
     /// Returns `(samples, stride)` for an in-place block predictor.
-    #[expect(clippy::inline_always, reason = "measured block prediction hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub fn prediction_target(&mut self) -> (&mut [T], usize) {
         (self.samples, self.stride_samples as usize)
     }
 
     /// Adds `residual` to `prediction` and writes `Clip1`-clamped samples into this block target.
-    ///
     /// # Errors
-    /// Returns [`ReconError`] on bit-depth/type mismatch, out-of-range prediction samples, or
-    /// short buffers.
+    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
     pub fn add_block_residual_with(
         &mut self,
@@ -724,7 +677,7 @@ impl<'a, T: ReconSample> PlaneMut<'a, T> {
         )
     }
 
-    /// Borrows this plane immutably as a [`PlaneSlice`].
+    /// Borrows this plane immutably as a `PlaneSlice`.
     #[inline]
     pub fn as_plane_ref(&self) -> PlaneSlice<'_, T> {
         PlaneSlice::from_parts(
@@ -736,7 +689,6 @@ impl<'a, T: ReconSample> PlaneMut<'a, T> {
     }
 }
 
-/// Validates view plane presence and visible geometry against frame metadata.
 fn validate_frame_planes(
     info: DecodedFrameInfo,
     y_visible: PlaneSize,
@@ -777,9 +729,8 @@ pub struct FrameRef<'a, T: ReconSample> {
 
 impl<'a, T: ReconSample> FrameRef<'a, T> {
     /// Builds a frame view after validating plane presence and visible geometry.
-    ///
     /// # Errors
-    /// Returns [`ReconError`] when chroma plane presence or visible sizes disagree with `info`.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn new(
         info: DecodedFrameInfo,
         y: PlaneSlice<'a, T>,
@@ -795,7 +746,6 @@ impl<'a, T: ReconSample> FrameRef<'a, T> {
         Ok(Self { info, y, u, v })
     }
 
-    /// Builds a frame view from already-validated parts.
     pub(crate) const fn from_parts(
         info: DecodedFrameInfo,
         y: PlaneSlice<'a, T>,
@@ -871,8 +821,8 @@ mod tests {
 
         let mut mut_view = PlaneMut::new(&mut samples, 4, rect(1, 1, 2, 2)).unwrap();
         let (buf, stride) = mut_view.prediction_target();
-        buf[stride + 1..stride + 3].copy_from_slice(&[0, 1]);
-        buf[2 * stride + 1..2 * stride + 3].copy_from_slice(&[10, 11]);
+        buf[stride + 1..stride + 3].copy_from_slice(&[0, 1]); // splot-copy-ok: test PlaneMut row write
+        buf[2 * stride + 1..2 * stride + 3].copy_from_slice(&[10, 11]); // splot-copy-ok: test PlaneMut row write
         assert_eq!(
             mut_view.as_plane_ref().visible_rows().collect::<Vec<_>>(),
             vec![&[0, 1][..], &[10, 11][..]]

@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! § 7.13.2.18 intra edge filter and § 7.13.2.14 corner filter.
-//!
-//! Feature tracking: `RECON-INTRA-ONE-SIDED-DIRECTIONAL-ANGLE-PREDICTION`.
 
 use fearless_simd::{Bytes, Simd, SimdBase, SimdMask, u16x16, u32x8};
 
@@ -11,15 +9,9 @@ use crate::intra_dc_math::IntraLaneSample;
 use crate::{ReconError, ReconSample, Result};
 use splot_core::simd::SimdBackend;
 
-/// Number of §7.13.2.18 intra edge filter kernel rows (`INTRA_EDGE_KERNELS`).
 const INTRA_EDGE_KERNELS: usize = 3;
-/// Number of taps per §7.13.2.18 intra edge filter kernel (`INTRA_EDGE_TAPS`).
 const INTRA_EDGE_TAPS: usize = 5;
 
-/// AV2 §7.13.2.18 `Intra_Edge_Kernel[INTRA_EDGE_KERNELS][INTRA_EDGE_TAPS]`,
-/// transcribed VERBATIM from the committed spec mirror
-/// `docs/spec/av2/1.0.0/07-decoding-process.md#s-7-13-2-18`. Indexed by
-/// `strength - 1` (strength `1..=3`).
 pub(crate) const INTRA_EDGE_KERNEL: [[i32; INTRA_EDGE_TAPS]; INTRA_EDGE_KERNELS] =
     [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
 
@@ -42,11 +34,8 @@ pub(crate) fn apply_intra_edge_filter<T: ReconSample>(
 }
 
 /// AV2 §7.13.2.18 Intra edge filter process using caller-selected `backend`.
-///
 /// # Errors
-/// Returns `Ok(())` without validation when `strength == 0` or `sz == 0`.
-/// Otherwise returns [`ReconError::ArithmeticOverflow`] when `sz` exceeds
-/// `edge.len()` or `strength` is outside `1..=3`.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn apply_intra_edge_filter_with<T: ReconSample>(
     backend: SimdBackend,
     edge: &mut [T],
@@ -103,7 +92,6 @@ fn fits_narrow_sum<S: Simd>(simd: S, samples: &[u16]) -> bool {
         .all_true()
 }
 
-/// Keeps the previous and current source vectors until their last use.
 #[inline]
 fn filter_rolling<S: Simd, P: IntraLaneSample, const WIDE: bool>(
     simd: S,
@@ -171,12 +159,7 @@ fn filter_rolling<S: Simd, P: IntraLaneSample, const WIDE: bool>(
     }
 }
 
-/// AV2 §7.13.2.14 Filter corner process. Returns the three-tap top-left corner
-/// value `Round2(LeftCol[0] * 5 + AboveRow[-1] * 6 + AboveRow[0] * 5, 4)`,
-/// written by the caller into both `AboveRow[-1]` and `LeftCol[-1]`. Transcribed
-/// VERBATIM from the committed spec mirror
-/// (`filter_intra_edge_corner_high`, `~/Devel/avm/av2/common/reconintra.c:1020-1028`):
-/// `s = left0 * 5 + above_neg1 * 6 + above0 * 5; out = (s + 8) >> 4`.
+/// AV2 §7.13.2.14 Filter corner process.
 #[must_use]
 pub fn filter_intra_edge_corner(left0: u16, above_neg1: u16, above0: u16) -> u16 {
     let s = i32::from(left0) * 5 + i32::from(above_neg1) * 6 + i32::from(above0) * 5;

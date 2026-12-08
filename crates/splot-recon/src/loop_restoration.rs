@@ -37,9 +37,8 @@ pub struct LoopRestorationSourceSample {
 }
 
 /// Resolves the AV2 § 7.20.2 loop-restoration source sample.
-///
 /// # Errors
-/// Returns [`ReconError`] when bounds, subsampling, or coordinate ranges are invalid.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn loop_restoration_source_sample(
     plane: PlaneId,
     x: isize,
@@ -49,7 +48,7 @@ pub fn loop_restoration_source_sample(
     Ok(LoopRestorationPlaneBounds::new(plane, bounds)?.sample(x, y))
 }
 
-/// [`LoopRestorationSourceBounds`] validated and shifted into one plane's coordinates.
+/// `LoopRestorationSourceBounds` validated and shifted into one plane's coordinates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LoopRestorationPlaneBounds {
     min_x: isize,
@@ -62,9 +61,8 @@ pub struct LoopRestorationPlaneBounds {
 
 impl LoopRestorationPlaneBounds {
     /// Resolves `bounds` for `plane`.
-    ///
     /// # Errors
-    /// Returns [`ReconError`] when bounds or subsampling are invalid or overflow `isize`.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn new(plane: PlaneId, bounds: &LoopRestorationSourceBounds) -> Result<Self> {
         if bounds.subsampling_x > 1 || bounds.subsampling_y > 1 {
             return Err(ReconError::InvalidParameter {
@@ -139,7 +137,7 @@ impl LoopRestorationPlaneBounds {
     }
 }
 
-#[expect(clippy::inline_always, reason = "loop restoration inner row fetch")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(crate) fn row_slice<'a, T>(
     rows: &'a [&'a [T]],

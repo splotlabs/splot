@@ -2,19 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 § 7.15.4.1 kernel-by-kernel 2D matrix transform.
-//!
-//! Every § 7.15.2.1 input lies in the row clamp `±2^(BitDepth + 7)`, every
-//! row output in the row `Clip3` bound of the same range (§ 7.15.2.1,
-//! `docs/spec/av2/1.0.0/07-decoding-process.md#s-7-15-2-1`), and every kernel
-//! entry below `2^7`, so at 10 bits `|sum| < 32 * 2^7 * 2^17` never wraps an
-//! `i32` and the re-associated sums are the scalar sums.
-//!
-//! The lane form here is one `i32` multiply-add per input and output, four
-//! outputs per vector: the row pass vectorizes over a row's outputs, the
-//! column pass over the block's columns, and the `DCT` passes split into
-//! even and odd halves. At 8 bits the AVX2 form in [`avx2`] runs on
-//! `pmaddwd` pairs instead, and the NEON form in `neon` keeps `i16` lanes
-//! between the passes.
 
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdInt, i16x8, i16x16, i32x4, i32x8, u8x16, u16x8, u16x16,
@@ -37,7 +24,6 @@ mod avx2;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 
-/// One § 7.15.4.1 kernel-by-kernel transform.
 #[derive(Clone, Copy)]
 pub(crate) struct Transform8 {
     pub bit_depth: crate::BitDepth,
@@ -50,14 +36,11 @@ pub(crate) struct Transform8 {
     pub rescale: bool,
     pub row_shift: u8,
     pub col_shift: u8,
-    /// The flat dequantization of a quantized input, or `None` for an
-    /// already dequantized whole-row prefix.
+    /// The flat dequantization of a quantized input, or `None` for an already dequantized whole-row prefix.
     pub dequant: Option<FlatDequant>,
 }
 
-/// The § 7.14.4 `useQm == 0` dequantization of a transform block with a
-/// power-of-two `dq_denom`, applied as the row pass loads its input; its
-/// clamp `±2^(BitDepth + 7)` is the row input clamp.
+/// The § 7.14.4 `useQm == 0` dequantization of a transform block with a power-of-two `dq_denom`, applied as the row pass loads its input; its clamp `±2^(BitDepth + 7)` is the row input clamp.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FlatDequant {
     dc: u32,
@@ -66,8 +49,7 @@ pub struct FlatDequant {
 }
 
 impl FlatDequant {
-    /// The flat dequantization by the `dc_quant` and `ac_quant` quantizers
-    /// and `dq_denom`, or `None` when `dq_denom` is not a power of two.
+    /// The flat dequantization by the `dc_quant` and `ac_quant` quantizers and `dq_denom`, or `None` when `dq_denom` is not a power of two.
     #[must_use]
     pub const fn new(dc_quant: u32, ac_quant: u32, dq_denom: u32) -> Option<Self> {
         if !dq_denom.is_power_of_two() {
@@ -81,8 +63,6 @@ impl FlatDequant {
     }
 }
 
-/// How the row pass loads its input: the optional rescale and the optional
-/// dequantization.
 #[derive(Clone, Copy)]
 struct Load {
     rescale: bool,
@@ -90,9 +70,6 @@ struct Load {
 }
 
 impl Load {
-    /// Up to eight coefficients of `row` from `start`, zero past its end,
-    /// dequantized to `±bound` when the input is quantized; `dc` marks lane
-    /// 0 as the DC coefficient. No rescale or row clamp.
     #[inline]
     fn coeffs<S: Simd>(
         self,
@@ -131,18 +108,15 @@ impl Load {
     }
 }
 
-/// Row `row` of a `w`-wide input, short when the input ends inside it.
 #[inline]
 fn input_row(input: &[i32], row: usize, w: usize) -> &[i32] {
     let row = input.get(row * w..).unwrap_or_default();
     &row[..row.len().min(w)]
 }
 
-/// Working memory of [`InverseTransformAdd`]: the row-pass outputs of a block
-/// and its tile.
+/// Working memory of `InverseTransformAdd`: the row-pass outputs of a block and its tile.
 pub type InverseTransformAddScratch = [[i32; 32 * 32]; 2];
 
-/// Writes chunk `index` of 8 row-pass outputs to `out`.
 #[inline]
 fn put<S: Simd>(out: &mut [i32], index: usize, v: i32x8<S>) {
     if let Some(out) = out.as_chunks_mut::<8>().0.get_mut(index) {
@@ -150,11 +124,6 @@ fn put<S: Simd>(out: &mut [i32], index: usize, v: i32x8<S>) {
     }
 }
 
-/// Writes group `index` of 8 column-pass outputs to `tile`. A tile holds the
-/// `w * h` rounded column sums of a block in raster order as `Sat16`, two to
-/// an `i32` word: the § 7.14.3 add reads them as they are, since
-/// `Clip1(p + Clip3(-2^BitDepth, 2^BitDepth - 1, r)) == Clip1(p + Sat16(r))`
-/// for a sample `p` below `2^15`.
 #[inline]
 fn put_tile<S: Simd>(simd: S, tile: &mut [i32], index: usize, v: i32x8<S>) {
     if let Some(out) = tile.as_chunks_mut::<4>().0.get_mut(index) {
@@ -164,16 +133,11 @@ fn put_tile<S: Simd>(simd: S, tile: &mut [i32], index: usize, v: i32x8<S>) {
     }
 }
 
-/// Group `index` of 8 tile samples in `words`.
 #[inline]
 fn tile_group<S: Simd>(simd: S, words: &[i32; 4]) -> i16x8<S> {
     i32x4::from_slice(simd, words).bitcast()
 }
 
-/// Writes group `index` of 8 rounded column sums to `out`: with `RESIDUAL`
-/// their column `Clip3` to `±bound` as the residual, else into the tile.
-/// The residual is an output of its own because widening it from the tile
-/// costs the streams that read it (quantization matrices) 0.5%.
 #[inline]
 fn put_out<S: Simd, const RESIDUAL: bool>(
     simd: S,
@@ -192,8 +156,6 @@ fn put_out<S: Simd, const RESIDUAL: bool>(
     }
 }
 
-/// The § 7.14.3 `Clip1(prediction + residual)` of the tile of a `w`-wide
-/// block onto the 8-bit block at the start of `dst`, rows `stride` apart.
 fn add_tile_u8<S: Simd>(simd: S, tile: &[i32], w: usize, dst: &mut [u8], stride: usize) {
     let groups = tile.as_chunks::<4>().0;
     if w == 4 {
@@ -222,8 +184,6 @@ fn add_tile_u8<S: Simd>(simd: S, tile: &[i32], w: usize, dst: &mut [u8], stride:
     }
 }
 
-/// [`add_tile_u8`] onto a 16-bit block of samples up to `max`, 16 samples at
-/// a time in a block at least 16 wide.
 fn add_tile_u16<S: Simd>(
     simd: S,
     tile: &[i32],
@@ -272,9 +232,6 @@ fn add_tile_u16<S: Simd>(
     }
 }
 
-/// `Clip1(p + residual)` over the `w x h` block at the start of `dst`, `w`
-/// at least 8, for the column-clamped constant `residual` and samples up to
-/// `max`.
 #[inline]
 fn add_constant_u16<S: Simd>(
     simd: S,
@@ -298,8 +255,6 @@ fn add_constant_u16<S: Simd>(
     }
 }
 
-/// Eight `Clip1(p + r)` of `pred` and the tile samples `res`, for samples up
-/// to `max`.
 #[inline]
 fn add_u16x8<S: Simd>(simd: S, pred: [u16; 8], res: i16x8<S>, max: i16) -> [u16; 8] {
     let pred = u16x8::load_array(simd, pred).bitcast::<i16x8<S>>();
@@ -310,8 +265,6 @@ fn add_u16x8<S: Simd>(simd: S, pred: [u16; 8], res: i16x8<S>, max: i16) -> [u16;
     sum.bitcast::<u16x8<S>>().into()
 }
 
-/// Eight `Clip1(p + r)` of the eight bytes of `pred` and the tile samples
-/// `res`.
 #[inline]
 fn add_u8x8<S: Simd>(simd: S, pred: u64, res: i16x8<S>) -> u64 {
     let pred: u8x16<S> = u64x2::load_array(simd, [pred, 0]).bitcast();
@@ -323,9 +276,7 @@ fn add_u8x8<S: Simd>(simd: S, pred: u64, res: i16x8<S>) -> u64 {
     packed.bitcast::<u64x2<S>>().as_array()[0]
 }
 
-/// One transform shape and type that has the fused form of the
-/// § 7.15.4 process: the § 7.15.4.1 transform added in place as the § 7.14.3
-/// `Clip1(prediction + Residual)`. A block resolves it with one table lookup.
+/// One transform shape and type that has the fused form of the § 7.15.4 process: the § 7.15.4.1 transform added in place as the § 7.14.3 `Clip1(prediction + Residual)`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InverseTransformAdd {
     row: InverseTransform2dDim,
@@ -335,7 +286,6 @@ pub struct InverseTransformAdd {
     row_shift: u8,
     col_shift: u8,
     rescale: bool,
-    /// Whether both passes are `DCT`, whose DC-only residual is constant.
     flat: bool,
     #[cfg(target_arch = "x86_64")]
     passes: (avx2::Pass, avx2::Pass),
@@ -343,8 +293,6 @@ pub struct InverseTransformAdd {
     passes: (neon::Pass, neon::Pass),
 }
 
-/// [`InverseTransformAdd`] by `[log2W - 2][log2H - 2][PlaneTxType][useDdt]`
-/// for sides of 4 to 32 samples.
 static FUSED: [[[[Option<InverseTransformAdd>; 2]; 16]; 4]; 4] = {
     let mut out = [[[[None; 2]; 16]; 4]; 4];
     let mut i = 0;
@@ -358,12 +306,7 @@ static FUSED: [[[[Option<InverseTransformAdd>; 2]; 16]; 4]; 4] = {
 };
 
 impl InverseTransformAdd {
-    /// The fused form of `PlaneTxType` `plane_tx_type` on the original
-    /// `log2_width x log2_height` transform with the `use_ddt` substitution,
-    /// as [`InverseTransform2dOuter::resolve`] derives its transform, or
-    /// `None` for a 64-sample side or an invalid shape or type.
-    ///
-    /// [`InverseTransform2dOuter::resolve`]: crate::InverseTransform2dOuter::resolve
+    /// The fused form of `PlaneTxType` `plane_tx_type` on the original `log2_width x log2_height` transform with the `use_ddt` substitution, as `InverseTransform2dOuter::resolve` derives its transform, or `None` for a 64-sample side or an invalid shape or type.
     #[inline]
     #[must_use]
     pub fn new(
@@ -405,9 +348,6 @@ impl InverseTransformAdd {
         )
     }
 
-    /// The fused form of the adjusted `log2W x log2H` transform with the
-    /// given passes and shifts, and with `rescale` the `Round2(x * 2896, 12)`
-    /// row input rescale.
     pub(crate) const fn of(
         row: InverseTransform2dDim,
         col: InverseTransform2dDim,
@@ -451,24 +391,15 @@ impl InverseTransformAdd {
         })
     }
 
-    /// The adjusted width.
     const fn w(self) -> usize {
         1 << self.w_log2
     }
 
-    /// The adjusted height.
     const fn h(self) -> usize {
         1 << self.h_log2
     }
 
-    /// Adds the transform of `coeffs` at `bit_depth` to the block at the
-    /// start of `dst`, whose rows are `stride` apart, using `backend`.
-    ///
-    /// With `dequant`, `coeffs` holds the quantized coefficients in raster
-    /// order up to the last nonzero one, dequantized as they load; with
-    /// `None` it is an already dequantized prefix of the block. Returns
-    /// `false` with `dst` untouched when `coeffs` is longer than the block,
-    /// the block does not fit `dst`, or `T` does not hold `bit_depth`.
+    /// Adds the transform of `coeffs` at `bit_depth` to the block at the start of `dst`, whose rows are `stride` apart, using `backend`.
     #[inline]
     pub fn add_with<T: ReconSample>(
         self,
@@ -548,8 +479,7 @@ impl InverseTransformAdd {
         )
     }
 
-    /// [`Self::put_prediction_with`], then [`Self::add_with`] onto it using
-    /// `backend`; `false` with `dst` untouched where either would return it.
+    /// `Self::put_prediction_with`, then `Self::add_with` onto it using `backend`; `false` with `dst` untouched where either would return it.
     #[expect(clippy::too_many_arguments)]
     #[inline]
     pub fn add_onto_with<T: ReconSample>(
@@ -567,8 +497,7 @@ impl InverseTransformAdd {
             && self.add_with(backend, coeffs, (dequant, bit_depth), dst, stride, scratch)
     }
 
-    /// Writes the `w x h` block `prediction` (rows `w` apart) into the block
-    /// at the start of `dst`, rows `stride` apart, checking sample range with `backend`.
+    /// Writes the `w x h` block `prediction` (rows `w` apart) into the block at the start of `dst`, rows `stride` apart, checking sample range with `backend`.
     #[inline]
     pub fn put_prediction_with<T: ReconSample>(
         self,
@@ -622,14 +551,9 @@ impl InverseTransformAdd {
         true
     }
 
-    /// Adds the § 7.15.3 secondary inverse transform plus primary transform onto
-    /// `dst` using `backend` and the wider kernels of `kernels`.
-    ///
-    /// # Errors
-    /// Returns the same secondary-transform validation errors as
-    /// [`Self::add_secondary_with`].
+    #[cfg(test)]
     #[expect(clippy::too_many_arguments)]
-    pub fn add_secondary_with<T: ReconSample>(
+    pub(crate) fn add_secondary_with<T: ReconSample>(
         self,
         backend: SimdBackend,
         kernels: crate::KernelSelection,
@@ -650,12 +574,9 @@ impl InverseTransformAdd {
         )
     }
 
-    /// Adds the secondary and primary inverse transforms using either
-    /// row-major coefficients or the active primary-scan prefix, using `backend`.
-    ///
+    /// Adds the secondary and primary inverse transforms using either row-major coefficients or the active primary-scan prefix, using `backend`.
     /// # Errors
-    /// Returns the [`secondary_inverse_transform_with`](crate::secondary_inverse_transform_with)
-    /// errors, or if a scan prefix exceeds `secondary.n`.
+    /// Returns an error on invalid parameters, geometry, or storage.
     #[expect(clippy::too_many_arguments)]
     pub fn add_secondary_quant_with<T: ReconSample>(
         self,
@@ -758,8 +679,6 @@ impl InverseTransformAdd {
         ))
     }
 
-    /// Runs `t` over `input` into the tile, as [`run`] takes it, then adds it
-    /// to the `u8` or `u16` block at the start of `dst`.
     fn run_add<T: ReconSample>(
         self,
         backend: SimdBackend,
@@ -799,7 +718,6 @@ impl InverseTransformAdd {
         true
     }
 
-    /// Whether a `w x h` block with rows `stride` apart fits `len` samples.
     fn fits(self, len: usize, stride: usize) -> bool {
         (self.h() - 1)
             .checked_mul(stride)
@@ -821,9 +739,7 @@ impl InverseTransformAdd {
         }
     }
 
-    /// The constant residual at `bit_depth` of a `DCT_DCT` block whose only
-    /// nonzero coefficient is the first of `coeffs` (as [`Self::add_with`] takes
-    /// them), or `None` when the block's residual is not constant.
+    /// The constant residual at `bit_depth` of a `DCT_DCT` block whose only nonzero coefficient is the first of `coeffs` (as `Self::add_with` takes them), or `None` when the block's residual is not constant.
     #[inline]
     #[must_use]
     pub fn flat_residual(
@@ -885,13 +801,10 @@ pub(crate) fn inverse_transform_2d_8bit_with(
     run::<true>(backend, t, (dequant, t.w, false), residual, scratch)
 }
 
-/// Whether `t` and `dequant` have a lane form.
 fn valid(t: &Transform8, dequant: &[i32]) -> bool {
     dequant.len() <= t.w * t.h && matches!(t.w, 4 | 8 | 16 | 32) && matches!(t.h, 4 | 8 | 16 | 32)
 }
 
-/// The DC coefficient of a block whose only non-zero coefficient it is, with
-/// input rows `in_w` apart.
 fn dc_only(t: &Transform8, dequant: &[i32], in_w: usize) -> Option<i32> {
     let (&dc, rest) = dequant.split_first()?;
     (rest.len() < in_w && rest.iter().all(|&coeff| coeff == 0)).then(|| {
@@ -901,18 +814,13 @@ fn dc_only(t: &Transform8, dequant: &[i32], in_w: usize) -> Option<i32> {
     })
 }
 
-/// The row and column `Clip3` bounds `2^(BitDepth + 7)` and `2^BitDepth`.
 const fn bounds(bit_depth: crate::BitDepth) -> (i32, i32) {
     let bits = bit_depth.bits() as u32;
     (1 << (bits + 7), 1 << bits)
 }
 
-/// One resolved pass: `None` for the § 7.15.2.3 identity, or the § 7.15.2.1
-/// kernel and whether its type is `DCT`.
 type Pass1d = Option<(Kernel1d, bool)>;
 
-/// `kernel[j][N - 1 - i] == (-1)^j * kernel[j][i]`, the `DCT` symmetry the
-/// split passes take.
 const fn dct_symmetric<const N: usize>(kernel: &[[i32; N]; N]) -> bool {
     let mut j = 0;
     while j < N {
@@ -933,12 +841,6 @@ const _: () = assert!(
     dct_symmetric(&DCT_KERNEL8) && dct_symmetric(&DCT_KERNEL16) && dct_symmetric(&DCT_KERNEL32)
 );
 
-/// Runs `t` over the whole-row prefix `dequant`, whose input rows are `in_w`
-/// apart (`t.w`, or 8 for a 16- or 32-wide block whose inputs are zero past
-/// column 8), into `out`: the `w * h` residual with `RESIDUAL`, else the
-/// `w * h / 2` words of the tile; with `rows_done`, `scratch` holds the row
-/// outputs already. Returns `false` with nothing written when the shape or
-/// a shift has no lane form.
 fn run<const RESIDUAL: bool>(
     backend: SimdBackend,
     t: Transform8,
@@ -989,13 +891,7 @@ fn run<const RESIDUAL: bool>(
     true
 }
 
-/// The row pass into `scratch` unless `rows_done`, then the column pass over
-/// it into `out`. A § 7.15.2.3 identity column output depends on its own
-/// sample only.
-#[allow(
-    clippy::inline_always,
-    reason = "measured § 7.15.4.1 transform hot path"
-)]
+#[allow(clippy::inline_always)]
 #[inline(always)]
 fn transform<S: Simd, const RESIDUAL: bool>(
     simd: S,
@@ -1039,12 +935,7 @@ fn transform<S: Simd, const RESIDUAL: bool>(
     }
 }
 
-/// The row pass of `row` over a `w`-wide block into `out`, every coded row
-/// written.
-#[expect(
-    clippy::inline_always,
-    reason = "measured § 7.15.4.1 row-pass hot path"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn row_dispatch<S: Simd>(simd: S, row: Pass1d, w: usize, rows: Rows<'_>, out: &mut [i32]) {
     match row {
@@ -1068,8 +959,6 @@ fn row_dispatch<S: Simd>(simd: S, row: Pass1d, w: usize, rows: Rows<'_>, out: &m
     }
 }
 
-/// § 7.15.4.1 `get_identity_scale` of an adjusted side `len`, which a
-/// 64-sample side shares with a 32-sample one.
 const fn identity_scale(len: usize) -> i32 {
     match len {
         4 => 128,
@@ -1079,8 +968,6 @@ const fn identity_scale(len: usize) -> i32 {
     }
 }
 
-/// Row 0 of the § 7.15.2.1 kernel of `pass` at length `len`, reversed for
-/// `FDDT` (the identity scale at index 0 for the § 7.15.2.3 identity).
 fn first_kernel_row(pass: Pass1d, len: usize) -> [i32; 32] {
     let mut row = [0; 32];
     let (first, reversed): (&[i32], bool) = match pass {
@@ -1100,11 +987,6 @@ fn first_kernel_row(pass: Pass1d, len: usize) -> [i32; 32] {
     row
 }
 
-/// The transform of a block whose only non-zero coefficient is `dc`: the
-/// row pass leaves only row 0, `Clip3(Round2(dc * kr[c], rowShift))` for
-/// row-kernel row 0 `kr`, and every column sum has the one term
-/// `kc[r] * row0[c]` for column-kernel row 0 `kc`. With `DCT` both ways every
-/// kernel row 0 is constant and so is the residual.
 fn dc_only_transform<S: Simd, const RESIDUAL: bool>(
     simd: S,
     t: Transform8,
@@ -1156,7 +1038,6 @@ fn dc_only_transform<S: Simd, const RESIDUAL: bool>(
     }
 }
 
-/// The optional `Round2(x * 2896, 12)` rescale.
 #[inline]
 fn rescaled<S: Simd>(v: i32x8<S>, rescale: bool) -> i32x8<S> {
     if rescale {
@@ -1166,11 +1047,7 @@ fn rescaled<S: Simd>(v: i32x8<S>, rescale: bool) -> i32x8<S> {
     }
 }
 
-/// The optional rescale and the row input clamp to `±bound`.
-#[expect(
-    clippy::inline_always,
-    reason = "a lane step of its caller's SIMD loop"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn row_input<S: Simd>(v: i32x8<S>, rescale: bool, bound: i32) -> i32x8<S> {
     let v = rescaled(v, rescale);
@@ -1178,7 +1055,6 @@ fn row_input<S: Simd>(v: i32x8<S>, rescale: bool, bound: i32) -> i32x8<S> {
         .min(i32x8::splat(v.simd, bound - 1))
 }
 
-/// The `Clip3` to `±bound` of `Round2(sum, shift)`.
 #[inline]
 fn clip_round<S: Simd>(sum: i32x8<S>, shift: u32, bound: i32) -> i32x8<S> {
     round_lanes(sum, shift)
@@ -1186,31 +1062,22 @@ fn clip_round<S: Simd>(sum: i32x8<S>, shift: u32, bound: i32) -> i32x8<S> {
         .min(i32x8::splat(sum.simd, bound - 1))
 }
 
-/// `Round2(sum, shift)` over `V` lanes for `shift <= 31` and `|sum| < 2^30`
-/// (zero at 31).
 #[inline]
 fn round_lanes<S: Simd, V: SimdInt<S, Element = i32>>(sum: V, shift: u32) -> V {
     (sum + ((1u32 << shift) >> 1) as i32) >> shift
 }
 
-/// The coded input rows of a row pass and how they load.
 #[derive(Clone, Copy)]
 struct Rows<'a> {
-    /// The whole-row prefix, rows `in_w` apart.
     input: &'a [i32],
     in_w: usize,
-    /// Rows the prefix holds, at most the block height.
     coded: usize,
     load: Load,
-    /// Row-pass down-shift, at most 31.
     shift: u32,
-    /// The row input and output clamp `2^(BitDepth + 7)`.
     bound: i32,
 }
 
 impl Rows<'_> {
-    /// The clamped § 7.15.2.1 inputs of the eight coefficients of `row` from
-    /// `8 * k`; `dc` marks lane 0 as the DC coefficient.
     #[inline]
     fn inputs<S: Simd>(self, simd: S, row: &[i32], k: usize, dc: bool) -> i32x8<S> {
         row_input(
@@ -1221,27 +1088,12 @@ impl Rows<'_> {
     }
 }
 
-/// Whether any lane of `v` is non-zero.
 #[inline]
 fn any<S: Simd>(simd: S, v: i32x4<S>) -> bool {
     simd.any_true_mask32x4(v.simd_ne(i32x4::splat(simd, 0)))
 }
 
-/// The row pass of an `N`-wide block, `N >= 8`, into chunks `r * N / 8..` of
-/// `out` for every coded row `r`. Each output lane takes one multiply-add
-/// per coded group of four inputs, four outputs at a time, from the `i32`
-/// kernel row of each input; a 32-wide row skips its all-zero groups. Rows
-/// below 32 wide run `32 / N` at a time, so one kernel load serves them all,
-/// and fixed trip counts keep the inputs in registers.
-///
-/// `SPLIT` takes the `DCT` symmetry `kernel[j][N - 1 - i] == (-1)^j *
-/// kernel[j][i]`: the even inputs sum `E` and the odd inputs `O` over the
-/// first `N / 2` outputs, and output `N - 1 - i` is `E - O` where output `i`
-/// is `E + O`. `REV` reverses the outputs (`FDDT`).
-#[expect(
-    clippy::inline_always,
-    reason = "measured § 7.15.4.1 row-pass hot path"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn row_pass<S: Simd, const N: usize, const SPLIT: bool, const REV: bool>(
     simd: S,
@@ -1297,7 +1149,6 @@ fn row_pass<S: Simd, const N: usize, const SPLIT: bool, const REV: bool>(
     }
 }
 
-/// [`row_pass`] of a 4-wide block, two rows per input load.
 fn row_pass_4<S: Simd>(simd: S, kernel: &[[i32; 4]; 4], rows: Rows<'_>, out: &mut [i32]) {
     splot_core::in_scope!(simd, {
         let k = kernel.map(|k| i32x4::from_slice(simd, &k));
@@ -1313,8 +1164,6 @@ fn row_pass_4<S: Simd>(simd: S, kernel: &[[i32; 4]; 4], rows: Rows<'_>, out: &mu
     });
 }
 
-/// [`row_pass`] for the § 7.15.2.3 identity transform: each row output is
-/// its own clamped input times the identity scale, in the row `Clip3`.
 fn row_pass_identity<S: Simd>(simd: S, w: usize, rows: Rows<'_>, out: &mut [i32]) {
     splot_core::in_scope!(simd, {
         let scale = identity_scale(w);
@@ -1338,22 +1187,15 @@ fn row_pass_identity<S: Simd>(simd: S, w: usize, rows: Rows<'_>, out: &mut [i32]
     });
 }
 
-/// The column-pass geometry of one block.
 #[derive(Clone, Copy)]
 struct ColPass {
-    /// Block width and height.
     w: usize,
     h: usize,
-    /// Column-pass down-shift, at most 31.
     shift: u32,
-    /// The column `Clip3` bound `2^BitDepth`.
     bound: i32,
 }
 
-/// The column lanes of one column pass: 4 for a 4-wide block, else 8.
 trait Lanes<S: Simd>: SimdInt<S, Element = i32> {
-    /// Puts the column `Clip3` outputs `v` of rows `start..start + 4`
-    /// (`start` a multiple of 4), lanes `c * LEN..`, of a `w`-wide block.
     fn put<const RESIDUAL: bool>(
         simd: S,
         at: (usize, usize, usize),
@@ -1363,10 +1205,7 @@ trait Lanes<S: Simd>: SimdInt<S, Element = i32> {
 }
 
 impl<S: Simd> Lanes<S> for i32x4<S> {
-    #[expect(
-        clippy::inline_always,
-        reason = "keeps the column outputs in registers"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn put<const RESIDUAL: bool>(
         simd: S,
@@ -1384,10 +1223,7 @@ impl<S: Simd> Lanes<S> for i32x4<S> {
 }
 
 impl<S: Simd> Lanes<S> for i32x8<S> {
-    #[expect(
-        clippy::inline_always,
-        reason = "keeps the column outputs in registers"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn put<const RESIDUAL: bool>(
         simd: S,
@@ -1412,13 +1248,7 @@ fn col_input_rows(height: usize, coded: usize) -> usize {
     }
 }
 
-/// The kernel column pass of `col` over the first `coded` rows of
-/// `scratch`, with any padding up to the selected input height zeroed.
-/// Identity columns run in place after the row pass instead.
-#[allow(
-    clippy::inline_always,
-    reason = "measured § 7.15.4.1 column-pass hot path"
-)]
+#[allow(clippy::inline_always)]
 #[inline(always)]
 fn col_dispatch<S: Simd, V: Lanes<S>, const RESIDUAL: bool>(
     simd: S,
@@ -1456,15 +1286,7 @@ fn col_dispatch<S: Simd, V: Lanes<S>, const RESIDUAL: bool>(
     }
 }
 
-/// The column pass of an `M`-tall block over the `V` column lanes of the
-/// first `coded` rows of `scratch`, four outputs at a time: each output lane
-/// takes one multiply-add per input row. Below 32, the input height is fixed
-/// at `M`, or `M / 2` if every coded row fits. `SPLIT` and `REV` are as in
-/// [`row_pass`], over the rows.
-#[expect(
-    clippy::inline_always,
-    reason = "measured § 7.15.4.1 column-pass hot path"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn col_pass<
     S: Simd,

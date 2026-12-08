@@ -13,11 +13,6 @@ use super::{
 };
 use crate::Result;
 
-/// Predicts a translational COMPOUND_AVERAGE block straight into `sink` and
-/// returns whether it did; `false` for any other block, one whose weights
-/// are not uniform or one with a plane the frame edge clips, which the
-/// caller predicts through the general path. A declined block may have had
-/// planes written; the general path rewrites them.
 pub(super) fn predict_translational_direct<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
@@ -58,10 +53,6 @@ pub(super) fn predict_translational_direct<T: ReconSample>(
     )
 }
 
-/// The unscaled descriptor path: both references' windows of luma and of
-/// both chroma planes resolved once and stored by one recon call. Returns
-/// which of luma and chroma it stored, or `None` without writing when the
-/// weights of a plane are not uniform.
 fn predict_unscaled<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
@@ -130,9 +121,6 @@ fn predict_unscaled<T: ReconSample>(
     )))
 }
 
-/// Predicts the planes of `block` that `done` does not mark, each through
-/// its translational plane, when every one has uniform weights and a
-/// contiguous target; `false` without writing them otherwise.
 fn predict_planes<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,

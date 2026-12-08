@@ -51,9 +51,7 @@ impl MvReadConfig {
     }
 }
 
-/// The source of the § 5.20.7.20 `read_mv` symbols: the decoder reads them,
-/// and the encoder facade answers them for a target difference, so both run
-/// the one `read_mv` branching.
+/// The source of the § 5.20.7.20 `read_mv` symbols: the decoder reads them, and the encoder facade answers them for a target difference, so both run the one `read_mv` branching.
 pub trait MvSymbols {
     /// An `S()` symbol coded with the `read_mv` row of `selector`.
     fn symbol(
@@ -69,16 +67,12 @@ pub trait MvSymbols {
     /// The `ns(n)` column remainder.
     fn ns(&mut self, n: i32, tile_offset: ByteOffset) -> Result<i32>;
 
-    /// The sign bit of the nonzero `component` (`0` row, `1` column) of
-    /// difference `vector`.
+    /// The sign bit of the nonzero `component` (`0` row, `1` column) of difference `vector`.
     fn sign(&mut self, vector: usize, component: usize, tile_offset: ByteOffset) -> Result<u8>;
 }
 
 impl MvSymbols for SymbolDecoder<'_> {
-    #[expect(
-        clippy::inline_always,
-        reason = "constant selectors fold into a direct row read"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn symbol(
         &mut self,
@@ -105,8 +99,7 @@ impl MvSymbols for SymbolDecoder<'_> {
     }
 }
 
-/// The joint shell classes of shell set `0` at `precision`; set `1` codes
-/// the classes from this one on.
+/// The joint shell classes of shell set `0` at `precision`; set `1` codes the classes from this one on.
 pub const fn shell_set0_classes(precision: u8) -> i32 {
     ((11 + precision) >> 1) as i32
 }
@@ -500,10 +493,7 @@ fn read_ns(symbols: &mut SymbolDecoder<'_>, n: i32, tile_offset: ByteOffset) -> 
     i32::try_from(result).map_err(|_| mv_overflow(tile_offset))
 }
 
-#[expect(
-    clippy::inline_always,
-    reason = "constant selectors fold into a direct row read"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn read_symbol(
     cdfs: &mut TileCdfSubset,

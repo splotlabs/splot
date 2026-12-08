@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Row segments of [`CDEF_SEGMENT_BLOCKS`] interior CDEF blocks, gathered once
-//! per plane, and the § 7.18.3 filters that read them.
-//!
-//! A segment's scratch and the sample range of each block's window are
-//! private and only its gather writes them, so a range always bounds the
-//! samples that it describes. The filters select their kernel from that
-//! range.
+//! Row segments of `CDEF_SEGMENT_BLOCKS` interior CDEF blocks, gathered once per plane, and the § 7.18.3 filters that read them.
 
 mod byte_filter;
 mod luma_bytes;
@@ -31,20 +25,14 @@ const LUMA_SEGMENT_AREA: usize = 8 * (CDEF_SEGMENT_BLOCKS - 1) + CDEF_SEGMENT_BL
 const PAIR_SEGMENT_AREA: usize = 8 * (CDEF_SEGMENT_BLOCKS - 1) + CDEF_PAIR_SEGMENT_BLOCK_AREA;
 const PAIR_ROWS: usize = 4 + 2 * TAP_REACH;
 const PAIR_SPAN: usize = CDEF_PAIR_SEGMENT_STRIDE / 2;
-/// The byte scratch of an 8-bit segment, past which an 8-byte row read may
-/// load 16 bytes.
 const LUMA_BLOCK_BYTES: usize = CDEF_SEGMENT_BLOCK_AREA + 8;
 const PAIR_BLOCK_BYTES: usize = CDEF_PAIR_SEGMENT_BLOCK_AREA + 8;
 
-/// The tap rows of one luma row segment of [`CDEF_SEGMENT_BLOCKS`] 8x8
-/// blocks at [`CDEF_SEGMENT_STRIDE`] lanes per row, and the least and
-/// greatest sample of each block's 12x12 window.
+/// The tap rows of one luma row segment of `CDEF_SEGMENT_BLOCKS` 8x8 blocks at `CDEF_SEGMENT_STRIDE` lanes per row, and the least and greatest sample of each block's 12x12 window.
 pub struct CdefLumaSegment {
     pad: [u16; LUMA_SEGMENT_AREA],
-    /// Bytes offset by 128, row-major with `has_pad`, else 16-byte rows per block.
     bytes: [u8; LUMA_BYTES_AREA],
     has_bytes: bool,
-    /// Whether `pad` holds the segment, which a bytes-only gather skips.
     has_pad: bool,
     ranges: [[u16; 2]; CDEF_SEGMENT_BLOCKS],
 }
@@ -87,8 +75,7 @@ impl CdefLumaSegment {
         self.gather_with(crate::test_backend(), samples, width, stride, origin)
     }
 
-    /// Copies the tap rows of the segment whose first block starts at column
-    /// `origin.0`, row `origin.1` of `samples` using `backend`.
+    /// Copies the tap rows of the segment whose first block starts at column `origin.0`, row `origin.1` of `samples` using `backend`.
     pub fn gather_with<T: crate::ReconSample>(
         &mut self,
         backend: SimdBackend,
@@ -133,7 +120,6 @@ impl CdefLumaSegment {
         ranges.is_some()
     }
 
-    /// [`CdefLumaSegment::block`] as offset bytes, for an 8-bit segment.
     #[inline]
     fn block_bytes(&self, block: usize) -> Option<&[u8; LUMA_BLOCK_BYTES]> {
         if !self.has_pad || !self.has_bytes || block >= CDEF_SEGMENT_BLOCKS {
@@ -150,8 +136,7 @@ impl CdefLumaSegment {
         self.bytes.get(LUMA_BYTE_BLOCK * block..)?.first_chunk()
     }
 
-    /// The scratch from the first tap-reach lane of block `block` on, or
-    /// `None` when `block` is not below [`CDEF_SEGMENT_BLOCKS`].
+    /// The scratch from the first tap-reach lane of block `block` on, or `None` when `block` is not below `CDEF_SEGMENT_BLOCKS`.
     #[inline]
     pub fn block(&self, block: usize) -> Option<&[u16; CDEF_SEGMENT_BLOCK_AREA]> {
         if !self.has_pad {
@@ -160,8 +145,6 @@ impl CdefLumaSegment {
         self.scratch(block)
     }
 
-    /// The `u16` scratch of block `block`, whether or not it holds the
-    /// segment.
     #[inline]
     fn scratch(&self, block: usize) -> Option<&[u16; CDEF_SEGMENT_BLOCK_AREA]> {
         if block >= CDEF_SEGMENT_BLOCKS {
@@ -177,13 +160,9 @@ impl CdefLumaSegment {
     }
 }
 
-/// The tap rows of one row segment of both chroma planes, interleaved as
-/// for [`cdef_filter_block_chroma_pair_with`] at [`CDEF_PAIR_SEGMENT_STRIDE`]
-/// lanes per row, and for each 4x4 block the larger of its two planes'
-/// window ranges (greatest minus least sample).
+/// The tap rows of one row segment of both chroma planes, interleaved as for `cdef_filter_block_chroma_pair_with` at `CDEF_PAIR_SEGMENT_STRIDE` lanes per row, and for each 4x4 block the larger of its two planes' window ranges (greatest minus least sample).
 pub struct CdefPairSegment {
     pad: [u16; PAIR_SEGMENT_AREA],
-    /// The scratch of an 8-bit segment as bytes offset by 128, `has_bytes`.
     bytes: [u8; PAIR_BYTES_AREA],
     has_bytes: bool,
     bytes_only: bool,
@@ -254,7 +233,6 @@ impl CdefPairSegment {
         ranges.is_some()
     }
 
-    /// [`CdefPairSegment::block`] as offset bytes, for an 8-bit segment.
     #[inline]
     fn block_bytes(&self, block: usize) -> Option<&[u8; PAIR_BLOCK_BYTES]> {
         if self.bytes_only || !self.has_bytes || block >= CDEF_SEGMENT_BLOCKS {
@@ -263,8 +241,7 @@ impl CdefPairSegment {
         self.bytes.get(8 * block..)?.first_chunk()
     }
 
-    /// [`CdefLumaSegment::block`] for the interleaved chroma pair. Bytes-only
-    /// gathers do not hold this view.
+    /// `CdefLumaSegment::block` for the interleaved chroma pair.
     #[inline]
     pub fn block(&self, block: usize) -> Option<&[u16; CDEF_PAIR_SEGMENT_BLOCK_AREA]> {
         if self.bytes_only || block >= CDEF_SEGMENT_BLOCKS {
@@ -280,10 +257,6 @@ impl CdefPairSegment {
     }
 }
 
-/// The `rows` rows of `span` samples from column `x0 - TAP_REACH`, row
-/// `y0 - TAP_REACH` on, as one slice whose row `r` starts at `r * stride`,
-/// provided they lie inside `width` and `samples` and rows `stride` apart do
-/// not overlap (`stride` is at least `width`).
 fn reach_rows<T>(
     samples: &[T],
     width: usize,
@@ -303,12 +276,10 @@ fn reach_rows<T>(
     samples.get(first..)?.get(..len)
 }
 
-/// How a gather reduces eight `u16` lanes to their least and greatest.
 trait LaneBounds<S: SimdToken>: Copy {
     fn bounds(self, simd: S, min: u16x8<S>, max: u16x8<S>) -> [u16; 2];
 }
 
-/// The generic lane reductions.
 #[derive(Clone, Copy)]
 struct Reduced;
 
@@ -320,8 +291,6 @@ impl<S: SimdToken> LaneBounds<S> for Reduced {
     }
 }
 
-/// `phminposuw` reductions, the greatest lane as the complement of the
-/// least complemented one.
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 struct MinPos;
@@ -350,8 +319,6 @@ impl LaneBounds<Avx2> for MinPos {
     }
 }
 
-/// The least and greatest lanes of `min` and `max` over lanes `0..8` and
-/// lanes `0..4` of the next eighth `next_min`/`next_max`.
 #[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
 #[inline(always)]
 fn window_bounds<S: SimdToken, R: LaneBounds<S>>(
@@ -411,9 +378,6 @@ fn gather_luma_with<S: SimdToken, R: LaneBounds<S>, T: crate::ReconSample>(
     Some(segment_bounds(simd, reduce, min, max))
 }
 
-/// The 8-lane `u16` chunks at columns 0, 8, 16, 24 and
-/// `CDEF_SEGMENT_STRIDE - 8` of a row whose bytes from 0 are `head` and
-/// from 4 are `tail`.
 #[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
 #[inline(always)]
 fn byte_eighths<S: SimdToken>(simd: S, head: u8x32<S>, tail: u8x32<S>) -> [u16x8<S>; 5] {
@@ -422,9 +386,6 @@ fn byte_eighths<S: SimdToken>(simd: S, head: u8x32<S>, tail: u8x32<S>) -> [u16x8
     [a, b, c, d, simd.split_u16x16(simd.widen_u8x32(tail).1).1]
 }
 
-/// The least and greatest sample of each block's 12-column window from the
-/// column-wise least and greatest of a segment's rows at the chunk starts
-/// of [`byte_eighths`].
 #[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
 #[inline(always)]
 fn segment_bounds<S: SimdToken, R: LaneBounds<S>>(
@@ -526,9 +487,6 @@ fn gather_pair_with<S: SimdToken, R: LaneBounds<S>, T: crate::ReconSample, const
     Some(pair_ranges(simd, reduce, min, max))
 }
 
-/// The larger plane window range of each block from the column-wise least
-/// and greatest of the two planes' rows at the chunk starts of
-/// [`pair_eighths`].
 #[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
 #[inline(always)]
 fn pair_ranges<S: SimdToken, R: LaneBounds<S>>(
@@ -562,8 +520,6 @@ fn pair_ranges<S: SimdToken, R: LaneBounds<S>>(
     })
 }
 
-/// The 8-column chunks of a chroma row from columns 0, 8 and
-/// `PAIR_SPAN - 8` as `u16` lanes.
 #[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
 #[inline(always)]
 fn pair_eighths<S: SimdToken>(simd: S, row: &[u16; PAIR_SPAN]) -> [u16x8<S>; 3] {
@@ -571,15 +527,6 @@ fn pair_eighths<S: SimdToken>(simd: S, row: &[u16; PAIR_SPAN]) -> [u16x8<S>; 3] 
     [eighth(0), eighth(8), eighth(PAIR_SPAN - 8)]
 }
 
-/// [`cdef_filter_block_chroma_pair_with`] for block `block` of `segment`. The
-/// block's window range selects the kernel: the linear kernel, which skips
-/// `constrain`, when `cdef_window_mode` calls the range linear; its `CLAMP`
-/// mode, which clips each tap to the centre -/+ strength, when it calls it
-/// clamped; else the 32-lane kernel when
-/// `cdef_wide8_fits` admits the filter, or the general kernel. The taps of
-/// one lane all come from one plane, so the larger plane range bounds every
-/// tap difference. Returns `false` when `block` is not below
-/// [`CDEF_SEGMENT_BLOCKS`].
 #[cfg(test)]
 pub(crate) fn cdef_filter_block_chroma_pair_segment(
     segment: &CdefPairSegment,
@@ -677,29 +624,16 @@ fn pair_segment_with<S: SimdToken, Q: QuadLanes<S>>(
         .is_some()
 }
 
-/// Whether [`cdef_filter_rows_wide8`] computes `filter` exactly: besides
-/// [`cdef_i8_diffs_fit`], the primary sum `2 * pair0 + pair1`, at most
-/// `6 * pri_str`, and the secondary sum `2 * family0 + family1`, at most
-/// `12 * sec_str`, fit `i8`.
 #[inline]
 fn cdef_wide8_fits(filter: &CdefBlockFilter) -> bool {
     cdef_i8_diffs_fit(filter) && filter.pri_str <= 21 && filter.sec_str <= 10
 }
 
-/// How [`cdef_filter_rows_wide8`] packs four 8-lane rows, two `i16` row
-/// pairs, into one `i8` vector and back.
 trait QuadLanes<S: SimdToken>: Copy {
-    /// The block rows, from the first of four, that the lanes hold in
-    /// order, eight each.
     const ROWS: [usize; 4];
-    /// Whether one vector holds the four rows, so that
-    /// [`cdef_filter_rows_u8_quad`] is the wider kernel.
     const QUAD: bool;
-    /// The row pairs saturated to `i8`.
     fn narrow(self, simd: S, pairs: [i16x16<S>; 2]) -> i8x32<S>;
-    /// The row pairs, every lane below 256, as `u8`.
     fn pack(self, simd: S, pairs: [u16x16<S>; 2]) -> u8x32<S>;
-    /// The inverse of [`QuadLanes::narrow`] for lanes that fit `i8`.
     fn widen(self, simd: S, lanes: i8x32<S>) -> [i16x16<S>; 2];
     #[expect(clippy::inline_always)]
     #[inline(always)]
@@ -710,24 +644,19 @@ trait QuadLanes<S: SimdToken>: Copy {
         })
     }
 
-    /// Extracts the first eight bytes from each padded 16-byte row.
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn padded_rows(self, simd: S, a: u64x4<S>, b: u64x4<S>) -> i8x32<S> {
         simd.unzip_low_u64x4(a, b).bitcast()
     }
-    /// The direction and variance of a block's already centered luma rows.
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn direction(self, simd: S, rows: [i16x8<S>; 8]) -> (usize, i32) {
         cdef_direction_rows(simd, rows)
     }
-    /// `diff`, whose absolute value is `magnitude`, clamped to `-clip..=clip`
-    /// for a `clip` below 128.
     fn clamp(self, simd: S, diff: i8x32<S>, magnitude: u8x32<S>, clip: u8x32<S>) -> i8x32<S>;
 }
 
-/// Rows in order: the first pair fills lanes `0..16`.
 #[derive(Clone, Copy)]
 struct Ordered;
 
@@ -762,8 +691,6 @@ impl<S: SimdToken> QuadLanes<S> for Ordered {
     }
 }
 
-/// Rows 0, 2, 1, 3, the order in which an in-lane AVX2 saturating pack of
-/// the `i16` row pairs leaves them.
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 struct InLane;
@@ -810,7 +737,6 @@ fearless_simd::kernel!(
 
 #[cfg(target_arch = "x86_64")]
 fearless_simd::kernel!(
-    /// The smaller of `magnitude` and `clip` with the sign of `diff`.
     #[inline(always)]
     fn signed_min(
         t: Avx2,
@@ -877,16 +803,6 @@ impl QuadLanes<Avx2> for InLane {
     }
 }
 
-/// AV2 § 7.18.3 CDEF over interior 8x8 luma block `block` of `segment`.
-/// With `use_range`, the block's window range selects the kernel: the
-/// linear kernel, which skips `constrain`, when `cdef_window_mode` calls
-/// the range linear; its `CLAMP` mode, which clips each tap to the centre -/+
-/// strength, when it calls it clamped; else the 32-lane kernel
-/// when `cdef_wide8_fits` admits the filter, or `u8` lanes when the range is
-/// below 256 and the filter fits them. Other blocks take the
-/// kernel of [`cdef_filter_block_interior_to`]. Returns `false` without
-/// writing when `block` is not below [`CDEF_SEGMENT_BLOCKS`], `out_stride` is
-/// below 8, or `out` cannot hold the block at `out_stride`.
 #[cfg(test)]
 pub(crate) fn cdef_filter_block_segment<T: crate::ReconSample>(
     segment: &CdefLumaSegment,
@@ -1022,8 +938,6 @@ fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
         .is_some()
 }
 
-/// The 32-lane kernel of [`luma_segment_with`] alone, for a block of a
-/// bytes-only segment; `false` when the filter does not fit it.
 #[inline(always)]
 fn luma_wide8_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
     simd: S,
@@ -1060,8 +974,7 @@ fn luma_wide8_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
     .is_some()
 }
 
-/// A 64x64 unit's § 7.18.1 strengths and damping as signalled, `BitDepth -
-/// 8`, and the `Cdef_Uv_Dir[SubsamplingX][SubsamplingY]` row.
+/// A 64x64 unit's § 7.18.1 strengths and damping as signalled, `BitDepth - 8`, and the `Cdef_Uv_DirSubsamplingX` row.
 #[derive(Clone, Copy, Debug)]
 pub struct CdefStrengths {
     /// `cdef_y_pri_strength`.
@@ -1081,8 +994,7 @@ pub struct CdefStrengths {
 }
 
 impl CdefStrengths {
-    /// The § 7.18.1 luma and chroma filters of a block whose § 7.18.2
-    /// direction is `y_dir` with variance `var`.
+    /// The § 7.18.1 luma and chroma filters of a block whose § 7.18.2 direction is `y_dir` with variance `var`.
     #[inline]
     pub fn filters(&self, y_dir: usize, var: i32) -> [CdefBlockFilter; 2] {
         let shift = self.coeff_shift;
@@ -1117,9 +1029,6 @@ impl CdefStrengths {
     }
 }
 
-/// A filter and what selects its kernel: the `constrain` dampingAdj of each
-/// strength and the largest window ranges that [`cdef_window_mode`] calls
-/// linear and clamped.
 #[derive(Clone, Copy, Debug)]
 struct CdefFilterPlan {
     filter: CdefBlockFilter,
@@ -1129,7 +1038,6 @@ struct CdefFilterPlan {
     wide8: bool,
     u8_lanes: bool,
     i8_diffs: bool,
-    /// [`QUAD_DIFFS`] computes the filter exactly.
     quad_diffs: bool,
 }
 
@@ -1166,7 +1074,6 @@ impl CdefFilterPlan {
         }
     }
 
-    /// [`cdef_window_mode`] of the filter for a window spanning `range`.
     #[expect(clippy::inline_always, reason = "measured CDEF per-block hot path")]
     #[inline(always)]
     fn mode(&self, range: i32) -> u8 {
@@ -1180,8 +1087,7 @@ impl CdefFilterPlan {
     }
 }
 
-/// The filters [`CdefStrengths::filters`] gives a unit, for each luma
-/// variance level and for chroma, with their kernel selection.
+/// The filters `CdefStrengths::filters` gives a unit, for each luma variance level and for chroma, with their kernel selection.
 #[derive(Clone, Copy, Debug)]
 pub struct CdefUnitFilters {
     luma: [CdefFilterPlan; 14],
@@ -1212,15 +1118,11 @@ impl CdefUnitFilters {
         }
     }
 
-    /// Whether every luma filter of the unit, over every variance, fits the
-    /// 32-lane kernel of 8-bit samples, so that a segment gathered with
-    /// [`CdefLumaSegment::gather_bytes_with`] filters.
+    /// Whether every luma filter of the unit, over every variance, fits the 32-lane kernel of 8-bit samples, so that a segment gathered with `CdefLumaSegment::gather_bytes_with` filters.
     pub fn luma_bytes_suffice(&self) -> bool {
         self.luma_bytes
     }
 
-    /// The luma and chroma filters of a block with § 7.18.2 direction
-    /// `y_dir` and variance `var`.
     #[expect(clippy::inline_always, reason = "measured CDEF per-block hot path")]
     #[inline(always)]
     fn block(&self, y_dir: usize, var: i32) -> [CdefFilterPlan; 2] {
@@ -1236,10 +1138,7 @@ impl CdefUnitFilters {
     }
 }
 
-/// Which planes § 7.18.1 filters in one block of a segment: `luma` unless
-/// the block is luma-lossless, `chroma` unless both chroma planes are
-/// lossless. A block with neither, or one whose 8x8 is all skipped, is left
-/// as it is.
+/// Which planes § 7.18.1 filters in one block of a segment: `luma` unless the block is luma-lossless, `chroma` unless both chroma planes are lossless.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CdefSegmentBlock {
     /// Whether the luma block is filtered.
@@ -1248,20 +1147,12 @@ pub struct CdefSegmentBlock {
     pub chroma: bool,
 }
 
-/// One segment's output rows: luma rows from the segment's first sample on
-/// with their stride, and, when its chroma pair was gathered, the pair
-/// segment and the U and V rows.
+/// One segment's output rows: luma rows from the segment's first sample on with their stride, and, when its chroma pair was gathered, the pair segment and the U and V rows.
 pub type CdefSegmentOutput<'a, T> = (
     (&'a mut [T], usize),
     Option<(&'a CdefPairSegment, [(&'a mut [T], usize); 2])>,
 );
 
-/// AV2 § 7.18.2 and § 7.18.3 CDEF over the [`CDEF_SEGMENT_BLOCKS`] blocks of
-/// a gathered segment with the unit's `strengths`. Each block takes the
-/// direction and kernel of `cdef_filter_block_segment` and
-/// `cdef_filter_block_chroma_pair_segment`; a block whose window is flat
-/// filters to itself, and is written only for the planes `fill_flat` marks
-/// (luma, U, V). Returns `false` when the rows cannot hold the segment.
 #[cfg(test)]
 pub(crate) fn cdef_filter_segment<T: crate::ReconSample>(
     segment: &CdefLumaSegment,
@@ -1280,11 +1171,7 @@ pub(crate) fn cdef_filter_segment<T: crate::ReconSample>(
     )
 }
 
-/// Variant of [`cdef_filter_segment_with`] using the caller's startup-selected
-/// SIMD backend `backend`. Kept out of line: inlined into its one caller, the
-/// block loop sits deep enough that LLVM rates the call of the direction
-/// kernel, a `kernel!` body that can only be `#[inline]`, cold and leaves it
-/// out of line, 20 instructions a block more.
+/// Variant of `cdef_filter_segment_with` using the caller's startup-selected SIMD backend `backend`.
 #[inline(never)]
 pub fn cdef_filter_segment_with<T: crate::ReconSample>(
     backend: SimdBackend,
@@ -1431,8 +1318,6 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
     true
 }
 
-/// Fills the first `side` samples of `side` rows of `rows`, `stride` apart,
-/// with `value`.
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn fill_rows<T: crate::ReconSample>(
@@ -1448,10 +1333,7 @@ fn fill_rows<T: crate::ReconSample>(
     Some(())
 }
 
-/// Writes the interleaved chroma pair `output` of
-/// `cdef_filter_block_chroma_pair` into the four rows of the U and V `planes`
-/// using the caller's startup-selected SIMD backend `backend`; `false` when a
-/// plane cannot hold them.
+/// Writes the interleaved chroma pair `output` of `cdef_filter_block_chroma_pair` into the four rows of the U and V `planes` using the caller's startup-selected SIMD backend `backend`; `false` when a plane cannot hold them.
 pub fn cdef_publish_chroma_pair_with<T: crate::ReconSample>(
     backend: SimdBackend,
     output: &[u16; CDEF_PAIR_OUTPUT],
@@ -1460,9 +1342,6 @@ pub fn cdef_publish_chroma_pair_with<T: crate::ReconSample>(
     splot_core::with_simd!(backend, simd => publish_pair(simd, output, planes)).is_some()
 }
 
-/// Writes the interleaved chroma pair `output` into the four rows of the U
-/// and V `planes`. It loads `output` one 8-lane row at a time, as the
-/// kernels store it, so that each load forwards from one store.
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn publish_pair<S: SimdToken, T: crate::ReconSample>(
@@ -1480,7 +1359,6 @@ fn publish_pair<S: SimdToken, T: crate::ReconSample>(
     store_lanes(simd, simd.unzip_high_u16x16(low, high), v)
 }
 
-/// [`store_quad`] of 16 `u16` lanes into `T` rows.
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn store_lanes<S: SimdToken, T: crate::ReconSample>(
@@ -1505,7 +1383,6 @@ fn store_lanes<S: SimdToken, T: crate::ReconSample>(
     )
 }
 
-/// Stores the rows of a 4x4 block in their lane `order`, `stride` apart.
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn store_quad<E: Copy>(
@@ -1710,7 +1587,7 @@ mod tests {
                         let [yf, uvf] = st.filters(yd, var);
                         let wr = |out: &mut [u16], os: usize, w: usize, s: Vec<u16>| {
                             for (r, l) in s.chunks(w).enumerate() {
-                                out[r * os..r * os + w].copy_from_slice(l);
+                                out[r * os..r * os + w].copy_from_slice(l); // splot-copy-ok: stage padded 8x8 test segment
                             }
                         };
                         if fl.luma && (yf.pri_str != 0 || yf.sec_str != 0) {
@@ -1782,6 +1659,9 @@ mod tests {
 
     #[test]
     fn u8_quad_and_filter_plan_modes_match_oracle() {
+        const STRIDE: usize = CDEF_SEGMENT_STRIDE;
+        const SPAN: usize = 7 * STRIDE + 8;
+        const AREA: usize = CDEF_SEGMENT_BLOCK_AREA;
         for (pri_str, sec_str, damping) in (-2..66)
             .step_by(6)
             .flat_map(|p| [0, 2, 4, 16, -1].map(|s| (p, s)))
@@ -1799,9 +1679,6 @@ mod tests {
                 assert_eq!(plan.mode(r), cdef_window_mode(&f, r));
             }
         }
-        const STRIDE: usize = CDEF_SEGMENT_STRIDE;
-        const SPAN: usize = 7 * STRIDE + 8;
-        const AREA: usize = CDEF_SEGMENT_BLOCK_AREA;
         for (seed, (shift, mode)) in [(0u32, 0u8), (2, 1), (2, 2), (0, 3)]
             .into_iter()
             .enumerate()

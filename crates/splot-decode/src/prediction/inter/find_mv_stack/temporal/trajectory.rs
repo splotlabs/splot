@@ -12,7 +12,6 @@ type PhasePositions = [PackedPosition; 3];
 
 const MAX_TRAJECTORY_REFERENCES: usize = 7;
 
-/// Word-aligned, so the walk writes both components with one store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(C, align(4))]
 pub(super) struct PackedTrajectoryMv {
@@ -40,7 +39,6 @@ impl PackedTrajectoryMv {
         }
     }
 
-    /// Stored vectors are clamped to `REFMVS_LIMIT`, so only `INVALID` has this row.
     fn unpack(self) -> Option<MotionVector> {
         (self.row != Self::INVALID.row).then_some(MotionVector {
             row: i32::from(self.row),
@@ -74,13 +72,11 @@ impl PackedPosition {
     }
 }
 
-/// Aligned to 16 bytes so a record never straddles two cache lines.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(C, align(16))]
 pub(super) struct TrajectoryPositions {
     phases: PhasePositions,
     mask: u8,
-    /// The scratch epoch that wrote this record; any other epoch reads empty.
     epoch: u8,
 }
 
@@ -133,14 +129,6 @@ impl TrajectoryMotionField {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct TrajectoryState {
-    /// Every reference's § 7.9.8 trajectory motion vector for one cell, adjacent.
-    ///
-    /// The § 7.9.3 walk reads two references' vectors at the same cell before it
-    /// writes either, so reference-major planes put those two reads a whole
-    /// plane apart — hundreds of kilobytes at 1080p, and a separate line every
-    /// time. Interleaving by reference lands them in one line: pushing the
-    /// planes 64 KiB further apart measured **+1.80%** against an allocation-
-    /// matched control, which is the cost this layout reclaims.
     pub(super) cells: Vec<PackedTrajectoryMv>,
     pub(super) reference_count: usize,
     pub(super) scratch: OwnedTrajectoryScratch,
@@ -170,7 +158,6 @@ impl TrajectoryState {
         Some(state)
     }
 
-    /// Writes one reference's trajectory vector at a whole-field cell.
     #[cfg(test)]
     pub(super) fn set_trajectory_cell(
         &mut self,
@@ -189,7 +176,6 @@ impl TrajectoryState {
         }
     }
 
-    /// Reads one reference's trajectory vector at a whole-field cell.
     #[inline]
     pub(super) fn trajectory_cell(
         &self,
@@ -275,13 +261,6 @@ impl TrajectoryState {
             .collect()
     }
 
-    /// Splits the trajectory grid into `band_rows`-tall row bands, which share position scratch.
-    ///
-    /// Bands are unit-aligned, and AV2 § 7.9.8 keeps each projected sample in
-    /// the TMVP unit row of the position it was sampled from, so the bands
-    /// partition every write the § 7.9.3 scan makes and a band's position
-    /// scratch is dead once its scan ends. Returns `None` when the grid is not
-    /// sized to this state's geometry, leaving the caller whole-field.
     pub(super) fn grids(
         &mut self,
         band_rows: usize,
@@ -309,7 +288,6 @@ impl TrajectoryState {
         Some((grids, &mut self.scratch))
     }
 
-    /// The whole field as one band whose position scratch persists across calls.
     #[cfg(test)]
     pub(super) fn whole_band(&mut self) -> Option<TrajectoryBand<'_>> {
         let cells = self.width8.checked_mul(self.height8)?;
@@ -325,14 +303,9 @@ impl TrajectoryState {
     }
 }
 
-/// One unit-aligned row band of a [`TrajectoryState`].
-///
-/// Geometry stays whole-frame — projections are sampled against the full grid
-/// — while the storage slices cover `row_base .. row_base + band_rows` only.
 pub(super) struct TrajectoryBand<'a> {
     fields: &'a mut [PackedTrajectoryMv],
     reference_count: usize,
-    /// Every reference's position records, one plane of `cells` per reference.
     positions: &'a mut [TrajectoryPositions],
     cells: usize,
     epoch: u8,
@@ -346,7 +319,6 @@ pub(super) struct TrajectoryBand<'a> {
     height8: usize,
 }
 
-/// The row bands of a [`TrajectoryState`]'s grid, lent out one at a time.
 pub(super) struct TrajectoryGrids<'a> {
     fields: core::slice::ChunksMut<'a, PackedTrajectoryMv>,
     reference_count: usize,
@@ -359,7 +331,6 @@ pub(super) struct TrajectoryGrids<'a> {
 }
 
 impl<'a> TrajectoryGrids<'a> {
-    /// The next band, with its position scratch cleared in `scratch`.
     pub(super) fn next_band<'s>(
         &mut self,
         scratch: &'s mut OwnedTrajectoryScratch,
@@ -419,8 +390,6 @@ pub(super) struct OwnedTrajectoryBand<'s> {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct OwnedTrajectoryScratch {
     pub(super) positions: Vec<TrajectoryPositions>,
-    /// Stamps this band's position records, so a new band clears them by
-    /// moving to the next epoch instead of rewriting every record.
     pub(super) epoch: u8,
 }
 
@@ -431,7 +400,6 @@ impl OwnedTrajectoryScratch {
             .saturating_mul(core::mem::size_of::<TrajectoryPositions>())
     }
 
-    /// Clears the scratch for a band of `cells` cells per reference.
     pub(super) fn reset(&mut self, cells: usize, reference_count: usize) -> Option<()> {
         let total = cells.checked_mul(reference_count)?;
         self.epoch = self.epoch.wrapping_add(1);
@@ -472,14 +440,12 @@ impl OwnedTrajectoryFields {
         self.cells.as_ptr()
     }
 
-    /// One reference's trajectory vector at a whole-field cell of this band.
     #[inline]
     pub(super) fn cell(&self, reference: usize, y8: usize, x8: usize) -> Option<MotionVector> {
         self.rows.cell(&self.cells, reference, y8, x8)
     }
 }
 
-/// The rows `row_base..row_end` of a reference-interleaved trajectory grid.
 #[derive(Clone, Copy, Debug)]
 struct GridRows {
     width8: usize,
@@ -508,8 +474,6 @@ impl GridRows {
             .and_then(PackedTrajectoryMv::unpack)
     }
 
-    /// Whether two positions share a TMVP unit. The unit is a power of two
-    /// (8 or 16 luma samples), so the comparison is a shift pair.
     fn same_unit(self, a: usize, b: usize) -> bool {
         let unit = self.unit_size8;
         debug_assert!(unit.is_power_of_two());
@@ -517,10 +481,6 @@ impl GridRows {
         (a >> shift) == (b >> shift)
     }
 
-    /// One reference's vector at `(y8, x8)`. A step-2 projection writes only
-    /// the even cells of a row pair; any other cell reads as the average of its
-    /// anchor and the anchor's written neighbours in the same TMVP unit, so the
-    /// gap fill costs nothing until a block asks for that cell.
     fn cell(
         self,
         cells: &[PackedTrajectoryMv],
@@ -652,16 +612,13 @@ impl<'s> OwnedTrajectoryBand<'s> {
     }
 }
 
-/// The geometry the § 7.9.3 lane pass indexes a [`TrajectoryBand`] with.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct BandGeometry {
     pub(super) row_base: usize,
     pub(super) width8: usize,
     pub(super) height8: usize,
-    /// Cells per reference.
     pub(super) cells: usize,
     pub(super) unit_size8: usize,
-    /// Columns a trajectory window reaches past its TMVP unit on each side.
     pub(super) col_offset8: usize,
     pub(super) reference_count: usize,
 }
@@ -684,20 +641,14 @@ impl TrajectoryBand<'_> {
         }
     }
 
-    /// The slot of one reference's position record at a band-relative cell.
     fn position_slot(&self, reference: usize, index: usize) -> Option<usize> {
         (index < self.cells).then(|| self.slot(reference, index))
     }
 
-    /// The slot of one reference's position record at a band cell the caller
-    /// keeps below `cells`. A reference past `reference_count` reaches no record.
     pub(super) fn slot(&self, reference: usize, index: usize) -> usize {
         reference * self.cells + index
     }
 
-    /// The slot of `reference`'s record at `(y8, x8)`, or a slot past every
-    /// record when row `y8` is outside the band. A column `x8 + dx` below
-    /// `width8` has its record at this slot plus `dx`.
     pub(super) fn row_slot(&self, reference: usize, y8: usize, x8: usize) -> usize {
         match y8.checked_sub(self.row_base) {
             Some(row) if row * self.width8 < self.cells => {
@@ -707,8 +658,6 @@ impl TrajectoryBand<'_> {
         }
     }
 
-    /// The positions this band recorded in a slot; a record from an earlier
-    /// band reads as none.
     fn positions_at_slot(&self, slot: usize) -> Option<TrajectoryPositions> {
         let slots = self.positions.get(slot)?;
         (slots.epoch == self.epoch && slots.mask != 0).then_some(*slots)
@@ -724,13 +673,6 @@ impl TrajectoryBand<'_> {
         self.positions_at_slot(self.position_slot(reference, self.band_index(at.0, at.1)?)?)
     }
 
-    /// Reads one reference's trajectory vector at a band-relative cell.
-    ///
-    /// See [`TrajectoryState::cells`] for why the reference is the minor axis.
-    /// A reference past `reference_count` addresses a later cell's slot rather
-    /// than running off the grid, so callers carry that bound: the scan admits
-    /// only references below it, and `observe_projection_at` inherits it from
-    /// the reference tables its `source` and `end` are resolved through.
     fn trajectory_mv(&self, reference: usize, index: usize) -> Option<MotionVector> {
         debug_assert!(reference < self.reference_count);
         self.fields
@@ -756,7 +698,7 @@ impl TrajectoryBand<'_> {
         }
     }
 
-    #[expect(clippy::inline_always, reason = "measured trajectory hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn set_position(&mut self, reference: usize, at: Position, phase: usize, position: Position) {
         if let Some(slot) = self
@@ -812,9 +754,6 @@ impl TrajectoryBand<'_> {
         Some((self.round_step(y8), self.round_step(x8)))
     }
 
-    /// Writes one reference's trajectory vector at a band-relative cell.
-    ///
-    /// Carries [`Self::trajectory_mv`]'s reference bound for the same reason.
     fn set_field_at(&mut self, reference: usize, index: usize, mv: MotionVector) -> MotionVector {
         debug_assert!(reference < self.reference_count);
         let mv = clamp_mv(mv);
@@ -830,8 +769,6 @@ impl TrajectoryBand<'_> {
         mv
     }
 
-    /// The § 7.9.8 intersection check of one scanned cell, with the trajectory
-    /// end sampled here and the scan's guards.
     #[cfg(test)]
     pub(super) fn check_intersection(
         &mut self,
@@ -866,19 +803,7 @@ impl TrajectoryBand<'_> {
         Some(end_position)
     }
 
-    /// Extends to `to` every trajectory recorded for `from` in the record
-    /// `slot`, moving each by `delta`: `from` the source and `to` the end for
-    /// the scanned cell's record, and the reverse, with the negated vector, for
-    /// the end record the scanned cell's vector reaches. The caller keeps
-    /// `from` and `to` below `reference_count`.
-    ///
-    /// `column` is the scanned column for the reverse walk. Every write keeps a
-    /// record in the TMVP unit row of the trajectories it holds, and the caller
-    /// passes an end record in the scanned cell's unit row, so only the column
-    /// is tested against a trajectory's window.
-    /// A vector that moves less than one 8x8 cell on both axes keeps the
-    /// trajectory's stored sample position.
-    #[expect(clippy::inline_always, reason = "measured trajectory scan walk")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn extend_trajectories(
         &mut self,
@@ -978,12 +903,6 @@ impl TrajectoryBand<'_> {
         );
     }
 
-    /// Records the § 7.9.3 trajectory observation of a projection that replaced
-    /// the motion field cell at the projected position, band cell `index`.
-    ///
-    /// `source_slot` is the scanned cell's record for `source`, and `end_slot`
-    /// the trajectory end's record for `end` when the end lies inside the
-    /// position's window; `end_mv` is evaluated only for a recorded observation.
     #[expect(clippy::too_many_arguments, clippy::inline_always)]
     #[inline(always)]
     pub(super) fn observe_projection_at(
@@ -1020,7 +939,6 @@ impl TrajectoryBand<'_> {
     }
 }
 
-/// Operands are stored (`REFMVS_LIMIT`) or decompressed (at most 2048) vectors.
 fn add_mv(a: MotionVector, b: MotionVector) -> MotionVector {
     MotionVector {
         row: a.row + b.row,

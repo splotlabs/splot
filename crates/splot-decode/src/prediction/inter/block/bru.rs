@@ -16,11 +16,6 @@ use crate::bitstream::tile_payload::{
 };
 use crate::error::Result;
 
-/// Decodes one leaf of a superblock whose `bru_mode` is not `BRU_ACTIVE`:
-/// § 5.20.5.2 infers a skipped single-reference `NEWMV` block on `bru_ref`
-/// with a zero motion vector, `EIGHTTAP_SHARP` and `segment_id = 0`, resets
-/// `CurrentQIndex` to `base_q_idx`, and reads only `read_gdf()` and
-/// `read_ccso()`.
 #[inline(never)]
 pub(super) fn decode_bru_leaf(
     work_unit: &mut DecodeTileWorkUnit,

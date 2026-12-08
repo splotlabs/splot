@@ -57,31 +57,19 @@ pub(crate) fn validate_sample_type<T: ReconSample>(bit_depth: BitDepth) -> Resul
     }
 }
 
-/// Intra prediction storage that the `u16` lane kernels write to.
-///
-/// Every value is a `Clip1` sample of the active bit depth, and
-/// [`validate_sample_type`] admits a storage type only when it holds that
-/// depth, so each conversion is exact.
 pub(crate) trait IntraLaneSample: ReconSample + crate::SummedSample {
-    /// Converts one in-range sample.
     fn from_lane(value: u16) -> Self;
 
-    /// Loads sixteen samples as `u16` lanes.
     fn load16<S: Simd>(simd: S, samples: &[Self; 16]) -> u16x16<S>;
 
-    /// Stores sixteen in-range `u16` lanes.
     fn store16<S: Simd>(simd: S, values: u16x16<S>, output: &mut [Self; 16]);
 
-    /// Stores thirty-two in-range `u16` lanes.
     fn store32<S: Simd>(simd: S, low: u16x16<S>, high: u16x16<S>, output: &mut [Self; 32]);
 
-    /// Loads eight samples as `u16` lanes.
     fn load8<S: Simd>(simd: S, samples: &[Self; 8]) -> u16x8<S>;
 
-    /// Stores eight in-range `u16` lanes.
     fn store8<S: Simd>(simd: S, values: u16x8<S>, output: &mut [Self; 8]);
 
-    /// The PAETH entry of `kernels` for this sample type.
     #[cfg(target_arch = "x86_64")]
     fn wide_paeth(kernels: &WideKernels) -> PaethFn<Self>;
 }
@@ -168,7 +156,6 @@ impl IntraLaneSample for u8 {
     }
 }
 
-/// Loads a run of `W` samples (4 to 64) into `C = max(1, W / 16)` lane groups.
 #[inline]
 pub(crate) fn load_lanes<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     simd: S,
@@ -190,8 +177,6 @@ pub(crate) fn load_lanes<S: Simd, P: IntraLaneSample, const W: usize, const C: u
     Some(lanes)
 }
 
-/// Stores the first `W` in-range lanes (4 to 64) of `C = max(1, W / 16)` lane
-/// groups.
 #[inline]
 pub(crate) fn store_lanes<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     simd: S,
@@ -323,10 +308,6 @@ pub(crate) fn validate_dc_edge_sampled_sum<T: ReconSample>(
     Ok(Some(DcEdgeSum { sum, count }))
 }
 
-/// The sum of every edge sample (or every even-indexed sample when
-/// `every_second`) when all samples are at most `max` and the edge has at most
-/// `2^16` samples, so the `u32` sum and count cannot overflow; `None` hands
-/// the edge to the checked per-sample loop.
 fn dense_dc_edge_sum<T: ReconSample>(samples: &[T], max: u16, every_second: bool) -> Option<u32> {
     if samples.len() > 1 << 16 {
         return None;
@@ -341,9 +322,6 @@ fn dense_dc_edge_sum<T: ReconSample>(samples: &[T], max: u16, every_second: bool
         .map(|narrow| crate::sample_range::sum_samples_with(backend, narrow, every_second))
 }
 
-/// Validates intra prediction output buffer geometry, returning the required
-/// buffer length. `context` labels the arithmetic-overflow error so each
-/// predictor reports its own buffer-length context.
 pub(crate) fn validate_output_shape(
     size: IntraRectBlockSize,
     output_len: usize,
@@ -474,69 +452,35 @@ pub(crate) fn round2_u32(value: u32, shift: u8) -> u32 {
     }
 }
 
-macro_rules! resolve_divisor_for_width {
-    ($den:ident, $one:expr, $round:path, $zero_context:literal, $lookup_context:literal) => {{
-        if $den == 0 {
-            return Err(ReconError::ArithmeticOverflow {
-                context: $zero_context,
-            });
-        }
-
-        let n = $den.ilog2() as u8;
-        let e = $den - ($one << n);
-        let f = if n > DIV_LUT_BITS {
-            $round(e, n - DIV_LUT_BITS) as usize
-        } else {
-            (e << (DIV_LUT_BITS - n)) as usize
-        };
-        let scale = DIV_LUT
-            .get(f)
-            .copied()
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: $lookup_context,
-            })?;
-        Ok((n + DIV_LUT_PREC_BITS, scale))
-    }};
-}
-
-/// AV2 §7.13.2.9 / §7.13.2.12 `resolve_divisor(D)`: decomposes `D` so that
-/// `1/D ≈ scale / 2^shift`, returning `(shift, scale)` with `scale` at
-/// `DIV_LUT_PREC_BITS` precision. Matches AVM `resolve_divisor_32`
-/// (`warped_motion.h`): `shift = get_msb(D)`, the lookup index `f` is the top
-/// `DIV_LUT_BITS` bits of `D` after resetting its MSB, and the returned shift is
-/// `get_msb(D) + DIV_LUT_PREC_BITS`. Shared by the IBP DC modifier, the
-/// §7.13.2.9 IBP angular weights process, and the §7.13.3.22 warp division.
-///
+/// AV2 §7.13.2.9 / §7.13.2.12 `resolve_divisor(D)`: decomposes `D` so that `1/D ≈ scale / 2^shift`, returning `(shift, scale)` with `scale` at `DIV_LUT_PREC_BITS` precision.
 /// # Errors
-/// Returns [`ReconError::ArithmeticOverflow`] for a zero divisor or an
-/// out-of-table lookup index.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn resolve_divisor(den: u64) -> Result<(u8, u16)> {
-    resolve_divisor_for_width!(
-        den,
-        1u64,
-        round2_u64,
-        "intra DC divisor resolution",
-        "intra DC divisor lookup"
-    )
+    if den == 0 {
+        return Err(ReconError::ArithmeticOverflow {
+            context: "intra DC divisor resolution",
+        });
+    }
+    let n = den.ilog2() as u8;
+    let e = den - (1u64 << n);
+    let f = if n > DIV_LUT_BITS {
+        let s = n - DIV_LUT_BITS;
+        ((e + (1u64 << (s - 1))) >> s) as usize
+    } else {
+        (e << (DIV_LUT_BITS - n)) as usize
+    };
+    let scale = DIV_LUT
+        .get(f)
+        .copied()
+        .ok_or(ReconError::ArithmeticOverflow {
+            context: "intra DC divisor lookup",
+        })?;
+    Ok((n + DIV_LUT_PREC_BITS, scale))
 }
 
 #[inline]
 pub(crate) fn resolve_divisor_32(den: u32) -> Result<(u8, u16)> {
-    resolve_divisor_for_width!(
-        den,
-        1u32,
-        round2_u32,
-        "32-bit divisor resolution",
-        "32-bit divisor lookup"
-    )
-}
-
-fn round2_u64(value: u64, shift: u8) -> u64 {
-    if shift == 0 {
-        return value;
-    }
-    let rounding = 1u64 << (shift - 1);
-    (value + rounding) >> shift
+    resolve_divisor(u64::from(den))
 }
 
 pub(crate) fn clip1(value: u16, bit_depth: BitDepth) -> u16 {

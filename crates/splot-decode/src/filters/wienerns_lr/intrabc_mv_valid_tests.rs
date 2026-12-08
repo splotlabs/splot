@@ -387,6 +387,7 @@ fn large_leaves_collisions_slot_reset_and_non_intrabc_sb64() {
             && a.buffers().stored() == [None; 4]
     );
 
+    #[expect(clippy::type_complexity)]
     let cases: &[&[(usize, usize, usize, usize, bool)]] = &[
         &[(0, 0, 16, 16, false)],
         &[(0, 0, 16, 8, false), (8, 0, 16, 8, false)],

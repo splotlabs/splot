@@ -30,7 +30,6 @@ impl<T> EntropyProductHandle<T> {
         self.0.get().and_then(Option::as_ref)
     }
 
-    /// Whether the producer published or failed.
     pub(crate) fn is_settled(&self) -> bool {
         self.0.is_set()
     }
@@ -79,7 +78,6 @@ impl CcsoGridHandle {
         let _ = self.0.set(None);
     }
 
-    /// Whether the producer published or failed.
     pub(crate) fn is_settled(&self) -> bool {
         self.0.is_set()
     }
@@ -190,8 +188,6 @@ impl FrameProductWriters {
             .ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
     }
 
-    /// The frame's segment-id map to fill, or `None` when `enabled` is false:
-    /// the published map is then the empty all-zero one.
     pub(crate) fn segment_ids(
         &mut self,
         mi_rows: usize,
@@ -292,8 +288,6 @@ impl FrameProductWriters {
         self.settle_ccso(ccso_grid)
     }
 
-    /// Publishes the products a later frame's entropy pass reads; the CCSO
-    /// grid follows with [`Self::settle_ccso`].
     pub(crate) fn settle_entropy(
         &mut self,
         frame_cdfs: Arc<FrameCdfSubset>,

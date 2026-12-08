@@ -19,7 +19,8 @@ fn ccso_state_alignment_context_bounds_and_tile_merge() {
         (6, 5, 8)
     );
     let mask = (1usize << state.shift) - 1;
-    assert!((0 & mask) == 0 && (32 & mask) != 0 && (64 & mask) == 0);
+    assert_eq!(mask, 63);
+    assert!((32 & mask) != 0 && (64 & mask) == 0);
 
     assert_eq!(state.block_value(0, 0, 0), 0);
     state.set_block_value(0, 0, 0, 1).unwrap();

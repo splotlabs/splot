@@ -2,14 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Owned rectangular current-frame reconstruction storage.
-//!
-//! Feature tracking: `RECON-CURRENT-FRAME-WORKSPACE`.
 
 use core::fmt;
 
 use super::*;
 
-/// One plane's slice of an [`OwnedFrameRect`]'s single allocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct OwnedFramePlaneRect {
     pub(super) plane: PlaneId,
@@ -19,20 +16,7 @@ pub(super) struct OwnedFramePlaneRect {
     len: usize,
 }
 
-/// One plane's samples plus the geometry describing them.
-pub(super) struct OwnedPlaneRef<'a, T: ReconSample> {
-    region: OwnedFramePlaneRect,
-    samples: &'a [T],
-}
-
-/// The mutable counterpart of [`OwnedPlaneRef`].
-pub(super) struct OwnedPlaneMut<'a, T: ReconSample> {
-    region: OwnedFramePlaneRect,
-    samples: &'a mut [T],
-}
-
 impl OwnedFramePlaneRect {
-    /// Describes one plane's slice, starting at `start` in the shared buffer.
     fn new(plane: PlaneId, storage_size: PlaneSize, rect: PlaneRect, start: usize) -> Result<Self> {
         ensure_rect_in_storage(plane, storage_size, rect)?;
         let len =
@@ -50,51 +34,12 @@ impl OwnedFramePlaneRect {
         })
     }
 
-    fn end(&self) -> usize {
+    const fn end(&self) -> usize {
         self.start.saturating_add(self.len)
     }
 
     fn ensure_rect(&self, rect: PlaneRect) -> Result<()> {
         ensure_surface_rect(self.plane, self.rect, rect)
-    }
-}
-
-impl<'a, T: ReconSample> OwnedPlaneRef<'a, T> {
-    pub(super) const fn storage_size(&self) -> PlaneSize {
-        self.region.storage_size
-    }
-
-    pub(super) fn rect_rows(&self, rect: PlaneRect) -> Result<PlaneRefRows<'a, T>> {
-        ensure_rect_in_storage(self.region.plane, self.region.storage_size, rect)?;
-        self.region.ensure_rect(rect)?;
-        let local = PlaneRect::new(
-            rect.x() - self.region.rect.x(),
-            rect.y() - self.region.rect.y(),
-            rect.width(),
-            rect.height(),
-        )?;
-        Ok(PlaneSlice::from_parts(
-            self.samples,
-            self.region.rect.width(),
-            self.region.rect.size(),
-            local,
-        )
-        .visible_rows())
-    }
-}
-
-impl<'a, T: ReconSample> OwnedPlaneMut<'a, T> {
-    pub(super) const fn rect(&self) -> PlaneRect {
-        self.region.rect
-    }
-
-    pub(super) fn ensure_rect(&self, rect: PlaneRect) -> Result<()> {
-        self.region.ensure_rect(rect)
-    }
-
-    /// Releases the plane's samples for the caller's own lifetime.
-    pub(super) const fn into_samples_mut(self) -> &'a mut [T] {
-        self.samples
     }
 }
 
@@ -126,10 +71,6 @@ fn publish_plane_into<T: ReconSample>(
 }
 
 /// Caller-owned Y/U/V storage for one rectangular current-frame region.
-///
-/// The three planes share **one** allocation, laid out Y then U then V, so a
-/// band costs the allocator a single block rather than three. dav2d packs a
-/// whole picture the same way.
 pub struct OwnedFrameRect<T: ReconSample> {
     info: DecodedFrameInfo,
     kernels: crate::KernelSelection,
@@ -166,11 +107,6 @@ impl<T: ReconSample + PartialEq> PartialEq for OwnedFrameRect<T> {
 impl<T: ReconSample + Eq> Eq for OwnedFrameRect<T> {}
 
 impl<T: ReconSample> OwnedFrameRect<T> {
-    /// Allocates one tightly packed rectangular reconstruction target.
-    ///
-    /// # Errors
-    /// Returns [`ReconError`] when the rectangle exceeds the frame or its
-    /// storage cannot be allocated.
     fn regions(
         info: DecodedFrameInfo,
         luma_rect: PlaneRect,
@@ -204,36 +140,26 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         Ok((y, u, v))
     }
 
-    /// Allocates one tightly packed rectangular reconstruction target for a
-    /// decode that selected `kernels`.
-    ///
+    /// Allocates one tightly packed rectangular reconstruction target for a decode that selected `kernels`.
     /// # Errors
-    /// Returns [`ReconError`] when the rectangle exceeds the frame or its
-    /// storage cannot be allocated.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn new(
         info: DecodedFrameInfo,
         kernels: crate::KernelSelection,
         luma_rect: PlaneRect,
         fill: T,
     ) -> Result<Self> {
-        let (y, u, v) = Self::regions(info, luma_rect)?;
-        let total = v.or(u).map_or_else(|| y.end(), |last| last.end());
-        let mut samples = Vec::new();
-        samples
-            .try_reserve_exact(total)
-            .map_err(|_| ReconError::WorkspaceAllocationFailed {
-                plane: PlaneId::Y,
-                context: "owned rectangle samples",
-            })?;
-        samples.resize(total, fill);
-        Ok(Self {
+        let mut rect = Self {
             info,
             kernels,
-            samples,
-            y,
-            u,
-            v,
-        })
+            samples: Vec::new(),
+            y: OwnedFramePlaneRect::new(PlaneId::Y, info.storage_luma_size(), luma_rect, 0)?,
+            u: None,
+            v: None,
+        };
+        rect.reshape(info, kernels, luma_rect)?;
+        rect.fill(fill);
+        Ok(rect)
     }
 
     /// Returns the decoded-frame metadata for this rectangle.
@@ -247,16 +173,8 @@ impl<T: ReconSample> OwnedFrameRect<T> {
     }
 
     /// Points this rectangle's storage at another region of the same frame.
-    ///
-    /// Reconstruction targets are one superblock each, so every interior
-    /// superblock needs exactly the same buffer; only the coordinates differ.
-    /// Retargeting lets one allocation serve any of them in turn instead of
-    /// keeping one per superblock alive for the whole frame.
-    ///
     /// # Errors
-    ///
-    /// Returns [`ReconError`] when the new rectangle needs different storage,
-    /// leaving this rectangle untouched so the caller can allocate instead.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn retarget(&mut self, luma_rect: PlaneRect) -> Result<()> {
         let (y, u, v) = Self::regions(self.info, luma_rect)?;
         let total = v.or(u).map_or_else(|| y.end(), |last| last.end());
@@ -281,17 +199,8 @@ impl<T: ReconSample> OwnedFrameRect<T> {
     }
 
     /// Lays this rectangle out over another one, keeping the sample storage.
-    ///
-    /// [`Self::retarget`] only moves a rectangle of the same size; this also
-    /// resizes it, so a surface a frame has finished with serves the next
-    /// rectangle of any shape rather than being replaced. Existing storage is
-    /// retained untouched (matching [`Self::retarget`]); any newly grown tail
-    /// is zero-initialized with [`Default::default`]. Call [`Self::fill`] if
-    /// uniform samples are required.
-    ///
     /// # Errors
-    /// Returns [`ReconError`] when the rectangle exceeds the frame or the
-    /// storage cannot grow to hold it.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn reshape(
         &mut self,
         info: DecodedFrameInfo,
@@ -329,23 +238,37 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         self.samples[..active].fill(sample);
     }
 
-    pub(super) fn plane(&self, plane: PlaneId) -> Result<OwnedPlaneRef<'_, T>> {
-        let region = *select_plane(plane, &self.y, self.u.as_ref(), self.v.as_ref())?;
-        Ok(OwnedPlaneRef {
-            region,
-            samples: &self.samples[region.start..region.end()],
-        })
+    pub(super) fn plane_storage_size(&self, plane: PlaneId) -> Result<PlaneSize> {
+        Ok(select_plane(plane, &self.y, self.u.as_ref(), self.v.as_ref())?.storage_size)
     }
 
-    pub(super) fn plane_mut(&mut self, plane: PlaneId) -> Result<OwnedPlaneMut<'_, T>> {
+    pub(super) fn rect_rows(&self, plane: PlaneId, rect: PlaneRect) -> Result<PlaneRefRows<'_, T>> {
         let region = *select_plane(plane, &self.y, self.u.as_ref(), self.v.as_ref())?;
-        Ok(OwnedPlaneMut {
-            region,
-            samples: &mut self.samples[region.start..region.end()],
-        })
+        ensure_rect_in_storage(region.plane, region.storage_size, rect)?;
+        region.ensure_rect(rect)?;
+        let local = PlaneRect::new(
+            rect.x() - region.rect.x(),
+            rect.y() - region.rect.y(),
+            rect.width(),
+            rect.height(),
+        )?;
+        Ok(PlaneSlice::from_parts(
+            &self.samples[region.start..region.end()],
+            region.rect.width(),
+            region.rect.size(),
+            local,
+        )
+        .visible_rows())
     }
 
-    /// Both chroma planes' spans of `rect`, or `None` where it is clipped or outside them.
+    pub(super) fn plane_region_mut(
+        &mut self,
+        plane: PlaneId,
+    ) -> Result<(OwnedFramePlaneRect, &mut [T])> {
+        let region = *select_plane(plane, &self.y, self.u.as_ref(), self.v.as_ref())?;
+        Ok((region, &mut self.samples[region.start..region.end()]))
+    }
+
     pub(super) fn chroma_rects_mut(&mut self, rect: PlaneRect) -> Option<[(&mut [T], usize); 2]> {
         let (u, v) = (self.u?, self.v?);
         if clamp_rect_to_storage(PlaneId::U, u.storage_size, rect).ok()? != rect {
@@ -361,20 +284,17 @@ impl<T: ReconSample> OwnedFrameRect<T> {
     }
 
     /// Publishes this completed rectangle into its matching frame workspace.
-    ///
     /// # Errors
-    /// Returns [`ReconError`] when plane geometry differs.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn publish_into(&self, workspace: &mut CurrentFrameWorkspace<T>) -> Result<()> {
-        publish_plane_into(
-            self.y,
-            &self.samples[self.y.start..self.y.end()],
-            &mut workspace.y,
-        )?;
-        if let (Some(region), Some(target)) = (self.u, workspace.u.as_mut()) {
-            publish_plane_into(region, &self.samples[region.start..region.end()], target)?;
-        }
-        if let (Some(region), Some(target)) = (self.v, workspace.v.as_mut()) {
-            publish_plane_into(region, &self.samples[region.start..region.end()], target)?;
+        for (region, target) in [
+            (Some(self.y), Some(&mut workspace.y)),
+            (self.u, workspace.u.as_mut()),
+            (self.v, workspace.v.as_mut()),
+        ] {
+            if let (Some(region), Some(target)) = (region, target) {
+                publish_plane_into(region, &self.samples[region.start..region.end()], target)?;
+            }
         }
         Ok(())
     }

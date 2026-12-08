@@ -84,7 +84,6 @@ pub(super) fn blend_compound_average<T: ReconSample>(
     )
 }
 
-/// Clips each of `samples` to `0..=max_sample` (at most 1023) into `output`, eight at a time.
 pub(super) fn clip_samples_into<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     samples: &[i32],
@@ -111,41 +110,43 @@ pub(super) fn clip_samples_into<T: ReconSample>(
 }
 
 #[cfg(test)]
-#[test]
-fn clipped_samples_match_the_sample_clip() {
-    fn check<T: ReconSample>(max_sample: i32) {
-        let vals = [
-            i32::MIN,
-            -70_000,
-            -1,
-            0,
-            1,
-            254,
-            255,
-            256,
-            1023,
-            1024,
-            70_000,
-            i32::MAX,
-        ];
-        let samples: Vec<i32> = (0..64)
-            .map(|i| vals[i % vals.len()] + (i as i32 % 3) * i32::from(i > 60))
-            .collect();
-        for len in [16, 64] {
-            let mut out = vec![T::default(); len];
-            crate::test_support::with_auto_backend!(b => clip_samples_into(b, &samples[..len], max_sample, &mut out));
-            for (got, &s) in out.iter().zip(&samples) {
-                assert_eq!(i32::from(got.to_u16()), s.clamp(0, max_sample));
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipped_samples_match_the_sample_clip() {
+        fn check<T: ReconSample>(max_sample: i32) {
+            let vals = [
+                i32::MIN,
+                -70_000,
+                -1,
+                0,
+                1,
+                254,
+                255,
+                256,
+                1023,
+                1024,
+                70_000,
+                i32::MAX,
+            ];
+            let samples: Vec<i32> = (0..64)
+                .map(|i| vals[i % vals.len()] + (i as i32 % 3) * i32::from(i > 60))
+                .collect();
+            for len in [16, 64] {
+                let mut out = vec![T::default(); len];
+                crate::test_support::with_auto_backend!(b => clip_samples_into(b, &samples[..len], max_sample, &mut out));
+                for (got, &s) in out.iter().zip(&samples) {
+                    assert_eq!(i32::from(got.to_u16()), s.clamp(0, max_sample));
+                }
             }
         }
+        check::<u8>(255);
+        check::<u16>(255);
+        check::<u16>(1023);
     }
-    check::<u8>(255);
-    check::<u16>(255);
-    check::<u16>(1023);
 }
 
-/// The § 7.13.3.14 implicit-mask blend of a translational region whose
-/// reference starts `scalings` hold, in rows of `width` samples.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn blend_nonuniform_implicit_mask<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
@@ -175,8 +176,6 @@ pub(super) fn blend_nonuniform_implicit_mask<T: ReconSample>(
     Ok(())
 }
 
-/// The implicit-mask weights: a reference whose sample position falls outside
-/// the frame yields its whole weight to the other reference.
 #[derive(Clone, Copy)]
 pub(super) struct ImplicitMaskBlend {
     last: (i32, i32),
@@ -235,8 +234,6 @@ impl ImplicitMaskBlend {
     }
 }
 
-/// The § 7.13.3.16 `cwpWeight` blend of a row: [`masked_row`] with the
-/// mask `4 * cwp_weight`, the same rounding at four times the scale.
 pub(super) fn weighted_row<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     left: &[i32],
@@ -252,11 +249,6 @@ pub(super) fn weighted_row<T: ReconSample>(
     }))
 }
 
-/// `Round2(mask * left + (64 - mask) * right, 6 + InterPostRound)` of each
-/// sample of `output`, clipped to `0..=max_sample` (§ 7.13.3.30), as
-/// `mask * (left - right) + 64 * right` in eight lanes, with `masks(col)` the
-/// masks of columns `col..col + 4`. A ragged end repeats the last four columns; a row
-/// under four samples is padded.
 #[inline]
 fn masked_row<S: Simd, T: ReconSample>(
     simd: S,

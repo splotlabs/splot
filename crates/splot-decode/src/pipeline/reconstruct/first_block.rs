@@ -211,14 +211,6 @@ fn dip_reference_edges<'a, T: ReconSample>(
     Ok((left_slice, above_slice, top_left))
 }
 
-/// Gathers the § 7.13.2.3 DIP edges of an in-storage block straight from the
-/// frame, the counterpart of [`dip_reference_edges`]: an available left edge
-/// reads its first `readable` samples, clamped at the storage edge, into
-/// `left`, and an available above edge stays in its frame row; an absent edge
-/// takes its fallback value in `above` or `left`. Returns how many `left`
-/// samples hold the edge, whose last repeats past them, and the top-left
-/// sample, or `None` when an edge the availability claims is not stored,
-/// which the checked path reports.
 fn gather_dip_edges<T: ReconSample>(
     frame: &IntraBlockFrame<'_, T>,
     availability: IntraEdgeAvailability,
@@ -307,12 +299,6 @@ fn collect_available_dip_edge<T: ReconSample>(
     Ok(())
 }
 
-/// Resolves the neighbour sample origins an available edge points at.
-///
-/// `BlockCtx::neighbours` derives availability as `row4 > tile_mi_row_start` /
-/// `col4 > tile_mi_col_start`, so an available edge always sits at a non-zero
-/// coordinate and the subtraction is total. Doing it once here lets every use
-/// site read the origin straight out of the `Option` instead of re-deriving it.
 fn neighbour_origin(
     availability: IntraEdgeAvailability,
     x: usize,

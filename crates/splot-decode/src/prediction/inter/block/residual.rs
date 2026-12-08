@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! § 5.20.7.23 inter residual reads: transform partitioning, coefficient
-//! decode, and skipped-block coefficient-context resets.
-//!
-//! Feature tracking: `DECODE-INTER-RESIDUAL-DCT`.
+//! § 5.20.7.23 inter residual reads: transform partitioning, coefficient decode, and skipped-block coefficient-context resets.
 
 use super::*;
 use crate::bitstream::tile_payload::LumaTxPartition;
@@ -241,16 +238,6 @@ pub(crate) fn read_inter_residual(
     Ok(InterResidual::new(block_start..blocks.len()))
 }
 
-/// Returns the chroma group's top-left chunk position when `(chunk_x, chunk_y)`
-/// is the first collocated luma 64x64 chunk of a chroma group, or `None` when
-/// this chunk's chroma is folded into an earlier chunk's group.
-///
-/// AV2 § 5.20.7.23 `residual( )` parses each chroma transform unit once, at the
-/// group's `atStart` chunk interleaved before the remaining luma chunks, where
-/// `doubleChromaW/H = Subsampling && chunks > 1 && !Lossless`
-/// (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-20-7-23`). Emitting chroma
-/// at `atEnd` instead desynchronizes the entropy coder for blocks taller or
-/// wider than 64 luma samples.
 fn chroma_parse_group_start(
     chunk_x: usize,
     chunk_y: usize,
@@ -444,22 +431,14 @@ fn read_inter_residual_chroma_group(
     Ok(())
 }
 
-/// The end of the luma 4x4 loop of one 64x64 chunk: § 5.20.7.23 stops the
-/// loop at `MiRows` / `MiCols`.
 fn luma_chunk_end(block_end4: usize, chunk_start4: usize, mi_limit: usize) -> usize {
     block_end4.min(chunk_start4 + CHUNK_64_N4).min(mi_limit)
 }
 
-/// § 5.20.7.24 `transform_block` codes nothing for a transform block that
-/// starts at or past `maxX = (MiCols * MI_SIZE) >> subX` (and `maxY`): the
-/// first plane 4x4 column (or row) past the plane of `mi_limit` luma 4x4 units.
 fn plane_end4(mi_limit: usize, subsampling: bool) -> usize {
     ((mi_limit * MI_SIZE) >> usize::from(subsampling)).div_ceil(MI_SIZE)
 }
 
-/// The § 5.20.7.23 geometry of the chroma group that starts at luma chunk
-/// `chunk` of a block: one transform size and the 4x4 offsets of its
-/// transform blocks from `base`, the chroma origin of the block.
 pub(super) struct InterChromaGroup {
     tx_size: usize,
     cctx_allowed: bool,
@@ -525,8 +504,6 @@ impl InterChromaGroup {
         })
     }
 
-    /// Drops the transform blocks that start at or past the plane edge of a
-    /// `(MiRows, MiCols)` frame.
     fn clip_to_frame(
         &mut self,
         (mi_rows, mi_cols): (usize, usize),
@@ -538,8 +515,6 @@ impl InterChromaGroup {
         self.extent.1 = self.extent.1.min(end_y4.saturating_sub(self.start.1));
     }
 
-    /// The 4x4 offsets `(x4, y4)` from `base` of the group's transform
-    /// blocks, in raster order.
     fn units(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         use crate::support::step_range;
         let ((x0, y0), (w4, h4), (step_x, step_y)) = (self.start, self.extent, self.step);
@@ -548,15 +523,9 @@ impl InterChromaGroup {
     }
 }
 
-/// One transform block of a leaf: `(plane, x, y, tx_size, fills_block)` in
-/// plane samples.
 pub(crate) type ResidualUnit = (usize, usize, usize, usize, bool);
 
-/// The transform blocks of an inter leaf with its largest luma transforms,
-/// in the § 5.20.7.23 order `read_inter_residual` reads them: the luma
-/// blocks of each 64x64 chunk, each followed at the first chunk of a chroma
-/// group by the U blocks, then the V blocks, of the group; a `lossless` leaf
-/// groups no chunks and codes 4x4 chroma blocks.
+/// The transform blocks of an inter leaf with its largest luma transforms, in the § 5.20.7.23 order `read_inter_residual` reads them: the luma blocks of each 64x64 chunk, each followed at the first chunk of a chroma group by the U blocks, then the V blocks, of the group; a `lossless` leaf groups no chunks and codes 4x4 chroma blocks.
 pub fn inter_residual_units(
     frontier: &DecodeBlockFrontier,
     chroma: ChromaFormatIdc,
@@ -765,10 +734,6 @@ pub(super) fn residual_geometry_error() -> crate::error::DecodeError {
 }
 
 /// § 5.20.4 `reset_block_context`.
-///
-/// The spec takes `c`/`r`/`w4`/`h4` from `ChromaMiCol`, `ChromaMiRow` and
-/// `ChromaMiSize` for the chroma planes, and from the luma block only for plane
-/// 0. For a sub-8x8 luma block the two differ: the chroma reference is anchored at the group's base and spans the whole group, so clearing from the luma position leaves the group's leading chroma columns holding a stale level.
 pub fn reset_inter_skip_coeff_contexts(
     coeff_ctx: &mut TileCoeffContextState,
     frontier: &DecodeBlockFrontier,

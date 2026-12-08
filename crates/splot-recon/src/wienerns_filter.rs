@@ -101,10 +101,8 @@ pub struct WienerNsLumaScratch {
     eight_bit: eight_bit::EightBitLuma,
 }
 
-/// One class's coefficients and center scale.
 type PreparedLumaClass = lr_madd::LaneClass;
 
-/// The § 7.20.3 luma taps for [`lr_madd`].
 struct LumaTaps;
 
 impl TapPairs for LumaTaps {
@@ -124,13 +122,10 @@ impl TapPairs for LumaTaps {
     };
 }
 
-/// Source columns one 16-sample vector row reads.
 const CELL_REACH: usize = 16 + 2 * WIENER_NS_LUMA_TAP_RADIUS;
 
-/// `pmaddwd` pairs over the 16 symmetric tap sums.
 const MADD_PAIRS: usize = WIENER_NS_LUMA_COEFFS / 2;
 
-/// Padded source rows one § 7.20.3 luma output row reads.
 const LUMA_WINDOW_ROWS: usize = 2 * WIENER_NS_LUMA_TAP_RADIUS + 1;
 
 #[derive(Clone, Copy)]
@@ -142,26 +137,9 @@ enum LumaSubclassLayout<'a> {
 
 struct PreparedLumaFilter {
     max_sample: u16,
-    /// The block takes the byte-lane kernel of [`eight_bit`].
     eight_bit: bool,
 }
 
-/// Applies AV2 § 7.20.3 luma non-separable Wiener filtering to a block.
-///
-/// `source_sample(x, y)` is called with block-relative coordinates for the
-/// center sample and each § 7.20.3 tap. The callback must implement the caller's
-/// selected source-sample behavior, including § 7.20.2 clipping/stripe handling
-/// and any frame-coordinate offset. The function writes the filtered block into
-/// `output` using `params.output_stride`; any samples outside the block but
-/// inside the strided buffer are left unchanged.
-///
-/// # Errors
-///
-/// Returns typed [`ReconError`] values for unsupported sample storage, zero block
-/// dimensions, output shape errors, missing coefficient classes, too-short or
-/// out-of-range subclass maps, and source samples outside the active bit-depth
-/// range. The caller output is not modified unless all validation and filtering
-/// succeeds.
 #[cfg(test)]
 pub(crate) fn wiener_ns_filter_luma_block<T, F>(
     output: &mut [T],
@@ -215,9 +193,8 @@ pub(crate) fn wiener_ns_filter_luma_block_padded_into<T: ReconSample>(
 }
 
 /// Applies padded luma Wiener NS filtering from `(rows, col)` using startup-selected `backend`.
-///
 /// # Errors
-/// Returns typed parameter, source-range, output-shape, and allocation errors.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
 pub fn wiener_ns_filter_luma_block_padded_into_with<T: ReconSample>(
     backend: SimdBackend,
@@ -254,9 +231,8 @@ pub(crate) fn wiener_ns_filter_luma_block_padded_cells_into<T: ReconSample>(
 }
 
 /// Applies padded luma Wiener NS filtering with one subclass per 4x4 cell using `backend`.
-///
 /// # Errors
-/// Returns [`ReconError`] when parameters, source rows, or subclass map are invalid.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
 pub fn wiener_ns_filter_luma_block_padded_cells_into_with<T: ReconSample>(
     backend: SimdBackend,
@@ -825,8 +801,6 @@ fn filter_luma_cell_groups<T: LumaSimdSource, O: LumaSimdOutput>(
     Ok(x)
 }
 
-/// The [`CELL_REACH`] columns from `x` of up to [`LUMA_WINDOW_ROWS`]` + 3`
-/// window rows; unused trailing slots repeat the first row.
 #[expect(
     clippy::inline_always,
     reason = "measured: an outlined call per lane group costs more than the window"
@@ -847,10 +821,8 @@ fn cell_window<'a, T>(
 pub(crate) trait LumaSimdOutput: Copy + eight_bit::ByteLaneOutput {
     fn from_u16(value: u16) -> Self;
 
-    /// Stores 16 values already within the sample range.
     fn store16<S: Simd>(simd: S, values: [u16; 16], output: &mut [Self; 16]);
 
-    /// The output as samples of the AArch64 run kernel.
     #[cfg(target_arch = "aarch64")]
     fn lanes_mut(output: &mut [Self]) -> lr_madd::by_lane::Out<'_>;
 }
@@ -894,16 +866,13 @@ impl LumaSimdOutput for u8 {
 }
 
 pub(crate) trait LumaSimdSource: Copy + Default {
-    /// Zero-extends 16 samples.
     fn widen16<S: Simd>(simd: S, samples: &[Self; 16]) -> u16x16<S>;
 
-    /// The rows as `u16` rows when the samples are `u16`.
     #[cfg(target_arch = "x86_64")]
     fn u16_rows<'a, const ROWS: usize, const REACH: usize>(
         rows: &[&'a [Self; REACH]; ROWS],
     ) -> Option<[&'a [u16; REACH]; ROWS]>;
 
-    /// The rows as `u8` rows when the samples are `u8`.
     #[cfg(target_arch = "x86_64")]
     fn u8_rows<'a, const ROWS: usize, const REACH: usize>(
         rows: &[&'a [Self; REACH]; ROWS],
@@ -911,22 +880,16 @@ pub(crate) trait LumaSimdSource: Copy + Default {
 
     fn scalar(samples: &[Self], index: usize) -> u16;
 
-    /// The row table as `u16` rows when the samples are `u16`.
     fn u16_table<'a>(rows: &'a [&'a [Self]]) -> Option<&'a [&'a [u16]]>;
 
-    /// The row table as `u8` rows when the samples are `u8`.
     fn u8_table<'a>(rows: &'a [&'a [Self]]) -> Option<&'a [&'a [u8]]>;
 
-    /// The rows of the AArch64 run kernel.
     #[cfg(target_arch = "aarch64")]
     fn lane_rows<'a>(window: &'a [&'a [Self]]) -> lr_madd::by_lane::Rows<'a>;
 
-    /// 16 samples as the two `i16` halves of the AArch64 run kernel.
     #[cfg(target_arch = "aarch64")]
     fn lanes16(t: Neon, samples: &[Self; 16]) -> [int16x8_t; 2];
 
-    /// `lanes` with a known-zero sign hidden from LLVM by OR-ing the opaque
-    /// zero `pad`, where the samples are bytes.
     #[cfg(target_arch = "aarch64")]
     fn hide(t: Neon, lanes: [int16x8_t; 2], pad: i16x8<Neon>) -> [int16x8_t; 2];
 }
@@ -1057,16 +1020,6 @@ impl LumaSimdSource for u8 {
     }
 }
 
-/// Filters output columns `c0..c0 + filtered.len()` of one row from its nine
-/// padded source `rows`, 16 columns at a time: the last group of a segment
-/// at least 16 wide overlaps the one before it, and a narrower segment, or a
-/// group whose window runs past its rows, reads a zero-padded copy of the
-/// window and stores only its own columns.
-///
-/// The lane groups follow [`lr_madd`]: `plus + minus` stays in `i16` lanes
-/// because § 6 Table 6.3 caps `BitDepth` at 10 and this path only runs over
-/// rows validated against `max_sample`, so every factor is 16-bit; `|sum|`
-/// stays near `2^30`, so `Round2` as `(sum + 64) >> 7` cannot overflow.
 fn filter_luma_segment_simd<T: LumaSimdSource, O: LumaSimdOutput>(
     backend: SimdBackend,
     filtered: &mut [O],

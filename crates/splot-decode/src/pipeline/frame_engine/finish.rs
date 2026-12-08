@@ -2,18 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! The frame-finish phase and the end-of-walk artifact that feeds it.
-//!
-//! Decoding one frame is two phases. The walk runs the entropy walk and
-//! reconstruction, and leaves a [`WalkedFrame`]: an owned, `Send` capture of
-//! everything the shared § 7.2 in-loop filter chain and the frame freeze still
-//! need, so the finish phase depends on no borrow of the driver's scratch or
-//! reference state. [`WalkedFrame::into_frontier`] opens its filter frontier.
-//! TIP output and bridge frames have no filter phase, so they leave the walk
-//! already final, as [`WalkStage::Complete`].
-//!
-//! The frame header is shared as an [`Arc`] between the walk output the driver
-//! reads and the walked frame the filter phase consumes, so a deferred filter
-//! phase owns everything it reads without copying a header per frame.
 
 use std::sync::Arc;
 
@@ -29,42 +17,27 @@ use crate::filters::wienerns_lr::recon::WienerNsLrReconSink;
 use crate::pipeline::frame_progress::FrameProgress;
 use crate::prediction::inter::{InterFilterInputs, TemporalMotionField};
 
-/// One frame's walk output: the sample-side stage plus the frame-level state the
-/// driver consumes as soon as the walk is done.
 pub(crate) struct FrameWalk<T: ReconSample> {
-    /// How far the frame's samples got during the walk.
     pub(crate) stage: WalkStage<T>,
-    /// The frame header the walk consumed, shared with the filter phase.
     pub(crate) core: Arc<FrameHeaderCore>,
-    /// The frame's end-of-walk CDF subset.
     pub(crate) frame_cdfs: Arc<FrameCdfSubset>,
-    /// The walk-parsed CCSO unit grid retained by the canonical `PipelineFrame`.
     pub(crate) ccso_grid: Option<std::sync::Arc<CcsoUnitGrid>>,
     pub(crate) segment_ids: Arc<FrameSegmentIdMap>,
-    /// The walk-derived temporal motion field.
     pub(crate) motion_field: TemporalMotionField,
 }
 
-/// How far one frame's samples got during its walk.
-///
-/// Held inline: the stage moves once per frame, which costs less than boxing it.
 #[expect(clippy::large_enum_variant)]
 pub(crate) enum WalkStage<T: ReconSample> {
-    /// The filter stages are still owed; [`WalkedFrame::into_frontier`] starts them.
     Pending(WalkedFrame<T>),
-    /// The frame has no filter phase and left the walk final.
     Complete(DecodedFrame<T>),
 }
 
 impl<T: ReconSample> WalkStage<T> {
-    /// Records that a frame left the walk without owing a filter phase.
     pub(crate) fn complete(frame: DecodedFrame<T>) -> Self {
         Self::Complete(frame)
     }
 }
 
-/// The frame-level facts that turn a filtered-frame sink into a walked frame,
-/// captured once so the inter and intra walks share one tail.
 pub(crate) struct FilterSinkSetup {
     pub(crate) luma_width: usize,
     pub(crate) luma_height: usize,
@@ -76,8 +49,6 @@ pub(crate) struct FilterSinkSetup {
 }
 
 impl FilterSinkSetup {
-    /// Builds the owned filter setup for a frame whose workspace the
-    /// reconstruction already owns.
     pub(crate) fn deferred_filter_setup<T: ReconSample>(
         self,
         info: splot_recon::DecodedFrameInfo,
@@ -142,8 +113,6 @@ impl FilterSinkSetup {
         self.fill_sink(sink, filter_inputs)
     }
 
-    /// Wraps one reconstructed frame and its filter inputs into the walked
-    /// frame the § 7.2 filter chain consumes.
     pub(crate) fn walked_frame<T: ReconSample>(
         self,
         workspace: splot_recon::CurrentFrameWorkspace<T>,
@@ -160,10 +129,6 @@ impl FilterSinkSetup {
         )
     }
 
-    /// Turns one frame's walk output into the driver's [`FrameWalk`].
-    ///
-    /// `carries_motion_field` is false for intra frames, whose canonical
-    /// `PipelineFrame` stores an empty field whatever the walk derived.
     pub(crate) fn frame_walk<T: ReconSample>(
         self,
         workspace: splot_recon::CurrentFrameWorkspace<T>,
@@ -195,7 +160,6 @@ impl FilterSinkSetup {
     }
 }
 
-/// Everything one frame's filter stages and freeze need, fully owned and `Send`.
 pub(crate) struct WalkedFrame<T: ReconSample> {
     sink: WienerNsLrReconSink<T>,
     core: Arc<FrameHeaderCore>,
@@ -204,10 +168,6 @@ pub(crate) struct WalkedFrame<T: ReconSample> {
 }
 
 impl<T: ReconSample> WalkedFrame<T> {
-    /// Opens the frame's filter frontier over its shared progress owner.
-    ///
-    /// # Errors
-    /// Returns the filter setup's or the deblock preparation's diagnostic.
     pub(crate) fn into_frontier(
         self,
         progress: Arc<FrameProgress<T>>,
@@ -225,7 +185,6 @@ impl<T: ReconSample> WalkedFrame<T> {
         )
     }
 
-    /// Captures one frame's end-of-walk filter state.
     pub(crate) const fn new(
         sink: WienerNsLrReconSink<T>,
         core: Arc<FrameHeaderCore>,
@@ -240,27 +199,15 @@ impl<T: ReconSample> WalkedFrame<T> {
         }
     }
 
-    /// Returns the geometry the finished frame will report, which the filter
-    /// chain carries through unchanged from the reconstruction workspace.
     pub(crate) fn info(&self) -> DecodedFrameInfo {
         self.sink.frame_info()
     }
 
-    /// Takes the reconstructed frame, which its pending slot then filters in place.
     pub(crate) fn take_workspace(&mut self) -> Option<splot_recon::CurrentFrameWorkspace<T>> {
         self.sink.take_workspace()
     }
 }
 
-/// Runs the shared § 7.2 in-loop filter chain over a walked frame, freezes it
-/// and settles `writer`'s slot with it. A filter stage that fails drops
-/// `writer` instead, which is how a pending slot learns its filter phase
-/// failed.
-///
-/// # Errors
-///
-/// Returns the filter chain's own diagnostic when a filter stage or the freeze
-/// fails.
 #[cfg(test)]
 pub(crate) fn finish_walked_frame<T: ReconSample>(
     walked: WalkedFrame<T>,

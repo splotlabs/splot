@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Scalar subsampled DC intra prediction primitive.
-//!
-//! Feature tracking: `RECON-INTRA-DC-SUBSAMPLED-PREDICTION`.
 
 use crate::intra::{IntraDcEdges, IntraRectBlockSize};
 use crate::intra_dc_math::{
@@ -13,9 +11,8 @@ use crate::intra_dc_math::{
 use crate::{BitDepth, ReconError, ReconSample, Result};
 
 /// Computes the constant sample value for AV2 §7.13.2.11 subsampled DC prediction.
-///
 /// # Errors
-/// Returns [`ReconError`] for invalid inputs, arithmetic overflow, or conversion failure.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn predict_intra_dc_subsampled_rect_value<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
@@ -35,12 +32,9 @@ pub fn predict_intra_dc_subsampled_rect_value<T: ReconSample>(
     predict_intra_dc_subsampled_rect_value_from_sums(bit_depth, left, above)
 }
 
-/// The AV2 § 7.13.2.10 DC value of a block from the sums of its available
-/// edges, each edge summed over every `subsampled_step(len)`-th sample
-/// (§ 7.13.2.11 for an axis over 32).
-///
+/// The AV2 § 7.13.2.10 DC value of a block from the sums of its available edges, each edge summed over every `subsampled_step(len)`-th sample (§ 7.13.2.11 for an axis over 32).
 /// # Errors
-/// Returns [`ReconError`] for an unsupported sample type or overflowing sums.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn predict_intra_dc_value_from_edge_sums<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
@@ -99,9 +93,8 @@ pub(crate) fn predict_intra_dc_subsampled_rect_value_from_sums<T: ReconSample>(
 }
 
 /// Writes AV2 §7.13.2.11 subsampled DC prediction into caller-owned storage.
-///
 /// # Errors
-/// Returns [`ReconError`] for invalid inputs, arithmetic overflow, or conversion failure.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn predict_intra_dc_subsampled_rect_into<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,

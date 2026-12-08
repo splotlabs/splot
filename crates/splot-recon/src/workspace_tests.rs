@@ -202,10 +202,11 @@ fn band_workspace_and_intra_edges_behave_as_expected() {
 
     let frozen = ws.freeze_in_place_clamped().unwrap();
     let mut recycled = frozen.into_plane_samples();
-    let ws2 = CurrentFrameWorkspace::<u8>::new_recycled_from(
+    let ws2 = CurrentFrameWorkspace::<u8>::new_recycled_for_frame(
         fi,
         crate::KernelSelection::default(),
         &mut recycled,
+        true,
     )
     .unwrap();
     assert_eq!(ws2.plane(PlaneId::Y).unwrap().storage_size(), sz(16, 16));

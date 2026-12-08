@@ -34,8 +34,6 @@ fn fits<T>(block: &Block<'_, T>) -> bool {
     (block.w == 4 && block.h.is_multiple_of(2)) || block.w >= 8
 }
 
-/// Predicts a filtered 16-bit block, returning `false` for full-pel, uncovered
-/// shapes, or eight-bit compound sinks.
 pub(super) fn predict<T: ReconSample>(
     backend: SimdBackend,
     block: &Block<'_, T>,
@@ -66,8 +64,6 @@ fn predict_u16(backend: SimdBackend, block: &Block<'_, u16>, sink: &mut Sink<'_>
     );
 }
 
-/// Predicts both blocks of a 4x4 or 8x8 compound cell in registers and stores
-/// their clipped COMPOUND_AVERAGE.
 pub(super) fn compound(
     backend: SimdBackend,
     blocks: [&Block<'_, u16>; 2],
@@ -100,7 +96,6 @@ fn compound_cell(
     });
 }
 
-/// Stores the clipped COMPOUND_AVERAGE of a 4x4 or 8x8 register cell from `views`.
 pub(super) fn compound_windows(
     backend: SimdBackend,
     views: [&PlaneSlice<'_, u16>; 2],
@@ -117,7 +112,6 @@ pub(super) fn compound_windows(
     )
 }
 
-/// Runs the cells of a program covered by arch-specific kernels and returns their bits.
 pub(super) fn program(
     backend: SimdBackend,
     planes: &mut [Option<Plane<'_, '_, u16>>; 2],

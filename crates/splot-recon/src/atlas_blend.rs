@@ -20,9 +20,8 @@ pub enum AtlasAlphaRow<'a> {
 /// Decoded samples that support atlas composition.
 pub trait AtlasSample: ReconSample {
     /// Blends aligned texture and alpha rows into the destination with Annex D.5 rounding.
-    ///
     /// # Errors
-    /// Returns a length error if the required texture or alpha samples are missing.
+    /// Returns an error on invalid parameters, geometry, or storage.
     fn blend_atlas_row(
         backend: SimdBackend,
         canvas: &mut [Self],
@@ -31,12 +30,8 @@ pub trait AtlasSample: ReconSample {
     ) -> Result<()>;
 
     /// Resamples one clipped run by selecting the sample at floor(x * source width / target width).
-    ///
-    /// The first output sample has coordinate `first` in the complete target row.
-    /// Horizontal chroma subsampling selects every second target coordinate for alpha.
-    ///
     /// # Errors
-    /// Returns an error for an empty source, invalid target coordinates, or an overflowing index.
+    /// Returns an error on invalid parameters, geometry, or storage.
     fn nearest_atlas_row(
         backend: SimdBackend,
         out: &mut [Self],
@@ -75,8 +70,6 @@ impl<T: IntraLaneSample> AtlasSample for T {
         Ok(())
     }
 
-    /// During enlargement each lane advances by its integer offset, plus one
-    /// when the group's initial phase reaches the lane's remainder threshold.
     fn nearest_atlas_row(
         backend: SimdBackend,
         out: &mut [T],
@@ -203,7 +196,6 @@ fn load<S: Simd, T: IntraLaneSample>(simd: S, source: &[T]) -> u16x8<S> {
     T::load8(simd, &padded)
 }
 
-/// For byte inputs the biased numerator is at most 65,408, so wrapping word arithmetic is exact.
 fn blend<S: Simd, T: IntraLaneSample, A: IntraLaneSample>(
     simd: S,
     canvas: &mut [T],

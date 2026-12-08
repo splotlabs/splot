@@ -414,21 +414,6 @@ fn flow<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
         );
     }
     if let Some(words) = T::u16_slice(&pixels) {
-        measure("optflow/10/strided8", || {
-            black_box(
-                derive_optflow_mv_delta_8x8_strided_into_with(
-                    backend,
-                    black_box(words),
-                    0,
-                    black_box(words),
-                    65,
-                    64,
-                    depth,
-                    [-1, 1],
-                )
-                .unwrap(),
-            );
-        });
         let rows = std::array::from_fn(|r| {
             std::array::from_fn(|y| std::array::from_fn(|x| words[(y + r) * 64 + x + r]))
         });

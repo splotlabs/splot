@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The kernels a decoder selects once, at its start, beyond those its backend
-//! runs. On x86-64 that is the AVX-512 set, bound to safe function pointers.
-//!
-//! Adding one: write the kernel generic over `S: Simd` and
-//! `#[inline(always)]`, add its entry to [`wide_kernels!`], branch on
-//! [`KernelSelection`] at the entry of the kernel it widens, and compare the
-//! two in a test.
+//! The kernels a decoder selects once, at its start, beyond those its backend runs.
 
 #[cfg(target_arch = "x86_64")]
 use std::sync::OnceLock;
@@ -18,29 +12,20 @@ use fearless_simd::Avx512;
 #[cfg(target_arch = "x86_64")]
 use crate::IntraRectBlockSize;
 
-/// PAETH prediction of one block: its size, the left and above edges with the
-/// corner sample, and the output rows with their stride.
 #[cfg(target_arch = "x86_64")]
 pub(crate) type PaethFn<O> = fn(IntraRectBlockSize, (&[O], &[O], u16), &mut [O], usize);
 
-/// The palette lookup of one block: the low and high bytes of its colors, its
-/// color map and the output samples; returns the largest index of the map.
 #[cfg(target_arch = "x86_64")]
 pub(crate) type PaletteFn<O> = fn([u8; 16], Option<[u8; 16]>, &[u8], &mut [O]) -> u8;
 
-/// Scaled film-grain noise added to one row: the row, its scaling values and
-/// its noise.
 #[cfg(target_arch = "x86_64")]
 pub(crate) type GrainFn<O> =
     fn(&mut [O], &[i16], &[i16], crate::film_grain::NoiseParams) -> crate::Result<()>;
 
-/// Luma film-grain noise of one row through its packed scaling table.
 #[cfg(target_arch = "x86_64")]
 pub(crate) type LumaGrainFn<O> =
     fn(&mut [O], &[u8; 256], &[i16], crate::film_grain::NoiseParams) -> crate::Result<()>;
 
-/// The 8x8 secondary-transform sums of one kernel: its paired weight rows,
-/// the input coefficients and whether one exceeds `i16`.
 #[cfg(target_arch = "x86_64")]
 pub(crate) type IstSumsFn = fn(
     &[[i16; 2 * crate::secondary_transform::IST_8X8_WIDTH];
@@ -49,10 +34,6 @@ pub(crate) type IstSumsFn = fn(
     bool,
 ) -> [i32; crate::secondary_transform::IST_8X8_WIDTH];
 
-/// Declares [`WideKernels`]: each entry names a field, the arguments and
-/// pointer type of its kernel, and the generic kernel it runs. Each pointer
-/// is made by a `fearless_simd::kernel!` factory, so the kernel is compiled
-/// where the AVX-512 features are enabled.
 macro_rules! wide_kernels {
     ($( $field:ident($($arg:ident),*): $pointer:ty => $kernel:expr; )*) => {
         /// One entry per kernel and sample type.
@@ -97,9 +78,7 @@ wide_kernels! {
     ist_8x8_sums(pairs, coefs, wide): IstSumsFn => crate::secondary_transform::ist_8x8_sums_wide;
 }
 
-/// What a decoder selected beyond its backend: the AVX-512 kernels when it
-/// selected AVX-512, nothing otherwise. The frame workspace carries it to the
-/// kernels that have a wider form.
+/// What a decoder selected beyond its backend: the AVX-512 kernels when it selected AVX-512, nothing otherwise.
 #[derive(Clone, Copy, Default)]
 pub struct KernelSelection {
     #[cfg(target_arch = "x86_64")]
@@ -145,7 +124,6 @@ impl KernelSelection {
         self.wide
     }
 
-    /// Whether the selection holds the AVX-512 kernels; there is one set.
     const fn holds_avx512(self) -> bool {
         #[cfg(target_arch = "x86_64")]
         {
@@ -159,7 +137,6 @@ impl KernelSelection {
     }
 }
 
-/// What the comparison and timing tests of the AVX-512 kernels share.
 #[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) mod test_support {
     use fearless_simd::{Avx512, Level};

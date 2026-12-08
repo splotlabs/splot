@@ -83,9 +83,6 @@ pub(crate) fn reconstruct_general_intra_luma_smooth_rect_block_into<T: ReconSamp
     )
 }
 
-/// Reconstructs a smooth block whose edges the frame stores straight into
-/// the frame; `false` when [`CurrentFrameWorkspace::predict_intra_smooth_in_frame_with`]
-/// declines it.
 #[expect(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn reconstruct_smooth_in_frame<T: ReconSample>(
@@ -211,7 +208,6 @@ pub(crate) fn predict_intra_smooth_over_available_edges_into<T: ReconSample>(
     Ok(())
 }
 
-/// The `[left, above]` § 7.13.2.13 edges, sentinels included.
 type SmoothEdgeArrays<T> = [[T; SMOOTH_EDGE_CAPACITY]; 2];
 
 fn predict_smooth_from_edges<T: ReconSample>(
@@ -317,8 +313,6 @@ fn smooth_prediction_edges<T: ReconSample>(
     Ok([left_edge, above_edge])
 }
 
-/// Fills the `[left, above]` edges in place, so that no edge array moves
-/// after its sample stores.
 #[expect(clippy::too_many_arguments)]
 fn build_smooth_edges<T: ReconSample>(
     left_neighbour: Option<&[T]>,

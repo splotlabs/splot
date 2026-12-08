@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The row pass: each row's outputs in lanes, one `smlal` by lane per
-//! product, `DCT` rows split into even and odd inputs at every length.
+//! The row pass: each row's outputs in lanes, one `smlal` by lane per product, `DCT` rows split into even and odd inputs at every length.
 
 use core::arch::aarch64::*;
 
@@ -10,7 +9,6 @@ use fearless_simd::Neon;
 
 use super::{DCT_TABLES, DctTables, Half, Pass, get16, lanes, reverse, tables};
 
-/// `acc += k[j][0][0..4] * x[l]` for each `(j, l)`.
 macro_rules! mac4 {
     ($t:ident, $acc:ident, $k:expr, $x:expr; $($j:literal $l:literal),*) => {
         $(
@@ -19,7 +17,6 @@ macro_rules! mac4 {
     };
 }
 
-/// `(lo, hi) += k[j0 + l][g] * x[l]` for each lane `l`.
 macro_rules! mac8 {
     ($t:ident, $lo:ident, $hi:ident, $k:expr, $j0:literal, $g:literal, $x:expr) => {
         mac8!(@ $t, $lo, $hi, $k, $j0, $g, $x; 0 1 2 3 4 5 6 7)
@@ -33,8 +30,6 @@ macro_rules! mac8 {
     };
 }
 
-/// Two 4-wide rows in the low and high lanes of `x` by the 4-point kernel
-/// `k`.
 macro_rules! four {
     ($t:ident, $k:expr, $x:expr) => {{
         let (mut a, mut b, k, x) = (vdupq_n_s32(0), vdupq_n_s32(0), $k, $x);
@@ -44,7 +39,6 @@ macro_rules! four {
     }};
 }
 
-/// One 8-wide row `x` by the 8-point kernel `k`.
 macro_rules! eight {
     ($t:ident, $k:expr, $x:expr) => {{
         let (mut lo, mut hi, k, x) = (vdupq_n_s32(0), vdupq_n_s32(0), $k, $x);
@@ -53,7 +47,6 @@ macro_rules! eight {
     }};
 }
 
-/// One 16-wide row `x` by the 16-point kernel `k`.
 macro_rules! sixteen {
     ($t:ident, $k:expr, $x:expr) => {{
         let ([mut a, mut b, mut c, mut d], k, [x0, x1]) = ([vdupq_n_s32(0); 4], $k, $x);
@@ -65,8 +58,6 @@ macro_rules! sixteen {
     }};
 }
 
-/// The 8-point `DCT` of `x`: the even lanes by the 4-point `DCT`, the odd
-/// lanes by the odd rows.
 macro_rules! dct8 {
     ($t:ident, $k:expr, $x:expr) => {{
         let (mut even, mut odd, [x]) = (vdupq_n_s32(0), vdupq_n_s32(0), $x);
@@ -77,7 +68,6 @@ macro_rules! dct8 {
     }};
 }
 
-/// The 16-point `DCT` of `x`.
 macro_rules! dct16 {
     ($t:ident, $k:expr, $x:expr) => {{
         let ([x0, x1], k): ([int16x8_t; 2], &DctTables) = ($x, $k);
@@ -92,7 +82,6 @@ macro_rules! dct16 {
     }};
 }
 
-/// The 32-point `DCT` of `x`.
 macro_rules! dct32 {
     ($t:ident, $k:expr, $x:expr) => {{
         let ([x0, x1, x2, x3], k): ([int16x8_t; 4], &DctTables) = ($x, $k);
@@ -107,7 +96,6 @@ macro_rules! dct32 {
     }};
 }
 
-/// The products of `x` and the identity scale `s`.
 #[inline]
 #[target_feature(enable = "neon")]
 pub(super) fn scaled<const N: usize, const M: usize>(x: [int16x8_t; N], s: i16) -> [int32x4_t; M] {
@@ -119,7 +107,6 @@ pub(super) fn scaled<const N: usize, const M: usize>(x: [int16x8_t; N], s: i16) 
     sums
 }
 
-/// Whether any lane of the vectors of `x` from `from` is nonzero.
 #[inline]
 #[target_feature(enable = "neon")]
 fn nonzero_from<const N: usize>(x: &[int16x8_t; N], from: usize) -> bool {
@@ -130,12 +117,6 @@ fn nonzero_from<const N: usize>(x: &[int16x8_t; N], from: usize) -> bool {
     from < N && vmaxvq_u16(vreinterpretq_u16_s16(any)) != 0
 }
 
-/// The row pass of `$kernel` over the `$n` input vectors `$x` of each of
-/// the first `coded` rows of `$rows`, the sums of each output vector `k` of
-/// row `r` handed to `$put(r, k, sums)`, up to the first row for which
-/// `$put` returns `false`; `false` when there is one. Inputs past a row's last nonzero
-/// vector are zero: each expansion of `$kernel` sees them as literal zero
-/// vectors, so their products fold away.
 macro_rules! row_loop {
     ($t:ident, $geometry:expr, $rows:expr, $put:expr, |$x:ident: $n:literal| $kernel:expr) => {{
         let (coded, w): (usize, usize) = $geometry;
@@ -166,9 +147,6 @@ macro_rules! row_loop {
     }};
 }
 
-/// The row pass of `pass` over the first `coded` rows of `rows`, the sums of
-/// each output vector `k` of row `r` handed to `put(r, k, sums)`, as
-/// `row_loop!` runs it.
 #[inline]
 #[target_feature(enable = "neon")]
 pub(super) fn row_pass(

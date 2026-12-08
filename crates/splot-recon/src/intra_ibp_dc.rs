@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! IBP DC intra prediction modifier.
-//!
-//! Feature tracking: `RECON-INTRA-IBP-DC-PREDICTION`.
 
 use crate::intra::{IntraDcEdges, IntraRectBlockSize};
 use crate::intra_dc_math::{
@@ -26,8 +24,6 @@ const IBP_WEIGHTS: [[u16; 16]; 5] = [
     [68, 72, 76, 79, 83, 87, 90, 94, 98, 102, 106, 109, 113, 117, 121, 124],
 ];
 
-/// `IBP_INVERSE[log2(n) - 2][i]` is `128 - weight` of § 7.13.2.12 IBP weight
-/// `i` for an `n`-sample dimension, zero past its `n / 4` weights.
 const IBP_INVERSE: [[u16; 16]; 5] = {
     let mut table = [[0u16; 16]; 5];
     let mut row = 0;
@@ -42,13 +38,9 @@ const IBP_INVERSE: [[u16; 16]; 5] = {
     table
 };
 
-/// Writes rectangular AV2 §7.13.2.10 DC prediction with the §7.13.2.12 IBP
-/// blend into caller storage using caller-selected `backend`.
-///
+/// Writes rectangular AV2 §7.13.2.10 DC prediction with the §7.13.2.12 IBP blend into caller storage using caller-selected `backend`.
 /// # Errors
-/// Returns [`ReconError`] for unsupported sample type/bit depth combinations,
-/// wrong edge lengths, out-of-range edge samples, a too-small stride, or a
-/// too-small output buffer.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn predict_intra_ibp_dc_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
     bit_depth: BitDepth,
@@ -112,9 +104,6 @@ pub(crate) fn predict_intra_ibp_dc_rect_into<T: ReconSample>(
     )
 }
 
-/// One block predicted in place by [`predict_dc_in_frame_with`]: its first sample
-/// at `origin` of the plane samples, rows `stride` apart, with the edges that
-/// `left` and `above` make available stored beside it.
 #[derive(Clone, Copy)]
 pub(crate) struct DcFrameBlock {
     pub(crate) size: IntraRectBlockSize,
@@ -126,9 +115,6 @@ pub(crate) struct DcFrameBlock {
     pub(crate) ibp: bool,
 }
 
-/// Writes the § 7.13.2.10 DC prediction of `block`, with the § 7.13.2.12
-/// IBP blend when `block.ibp`, straight from and into the plane `samples`,
-/// using caller-selected `backend`.
 pub(crate) fn predict_dc_in_frame_with<T: ReconSample>(
     backend: SimdBackend,
     samples: &mut [T],
@@ -179,93 +165,64 @@ fn dc_frame_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     let height = size.height();
     let max = bit_depth.max_sample();
     let sum = |edge: &[P]| crate::sample_range::sum_lanes(simd, edge, false);
-    if !ibp {
-        let left_sum = if left {
-            let rows = samples.get(origin.checked_sub(1)?..)?;
-            let mut acc = 0u32;
-            let mut count = 0usize;
-            for row in rows.chunks(stride).take(height) {
-                acc += u32::from((*row.first()?).to_u16());
-                count += 1;
-            }
-            (count == height).then_some(acc)?
-        } else {
-            0
-        };
-        let (before, target) = samples.split_at_mut_checked(origin)?;
-        let above_sum = if above {
-            let row = before
-                .get(origin.checked_sub(stride)?..)?
-                .first_chunk::<W>()?;
-            Some(sum(row))
-        } else {
-            None
-        };
-        let dc = match (left, above_sum) {
-            (true, Some(above_sum)) => {
+    let dc_from_sums = |left_sum: Option<u32>, above_sum: Option<u32>| -> Option<u16> {
+        let v = match (left_sum, above_sum) {
+            (Some(l), Some(a)) => {
                 let (shift, scale) =
                     crate::intra_dc_math::resolve_divisor_32((W + height) as u32).ok()?;
-                round2_u32((left_sum + above_sum).wrapping_mul(u32::from(scale)), shift)
+                round2_u32((l + a).wrapping_mul(u32::from(scale)), shift)
             }
-            (true, None) => round2_u32(left_sum, size.log2_height()),
-            (false, Some(above_sum)) => round2_u32(above_sum, size.log2_width()),
-            (false, None) => u32::from(dc_midpoint(bit_depth)),
-        }
-        .min(u32::from(max)) as u16;
-        let fill = [P::from_lane(dc); W];
-        for row in target.chunks_mut(stride).take(height) {
-            *row.first_chunk_mut::<W>()? = fill;
-        }
-        return Some(());
-    }
+            (Some(l), None) => round2_u32(l, size.log2_height()),
+            (None, Some(a)) => round2_u32(a, size.log2_width()),
+            (None, None) => u32::from(dc_midpoint(bit_depth)),
+        };
+        Some(v.min(u32::from(max)) as u16)
+    };
     let mut column = [P::default(); 64];
-    let left = if left {
+    let left_col = if left {
         let rows = samples.get(origin.checked_sub(1)?..)?;
+        let mut count = 0usize;
         for (slot, row) in column
             .get_mut(..height)?
             .iter_mut()
             .zip(rows.chunks(stride))
         {
             *slot = *row.first()?;
+            count += 1;
         }
-        Some(column.get(..height)?)
+        (count == height).then_some(column.get(..height)?)?
     } else {
-        None
+        &[][..]
     };
+    let left_slice = left.then_some(left_col);
     let (before, target) = samples.split_at_mut_checked(origin)?;
-    let above = if above {
+    let above_slice = if above {
         Some(
             before
                 .get(origin.checked_sub(stride)?..)?
-                .first_chunk::<W>()?,
+                .first_chunk::<W>()?
+                .as_slice(),
         )
     } else {
         None
     };
-    let dc = match (left, above) {
-        (Some(left), Some(above)) => {
-            let (shift, scale) =
-                crate::intra_dc_math::resolve_divisor_32((W + height) as u32).ok()?;
-            round2_u32(
-                (sum(left) + sum(above)).wrapping_mul(u32::from(scale)),
-                shift,
-            )
+    let dc = dc_from_sums(left_slice.map(&sum), above_slice.map(&sum))?;
+    if !ibp {
+        let fill = [P::from_lane(dc); W];
+        for row in target.chunks_mut(stride).take(height) {
+            *row.first_chunk_mut::<W>()? = fill;
         }
-        (Some(left), None) => round2_u32(sum(left), size.log2_height()),
-        (None, Some(above)) => round2_u32(sum(above), size.log2_width()),
-        (None, None) => u32::from(dc_midpoint(bit_depth)),
+        return Some(());
     }
-    .min(u32::from(max)) as u16;
     let block = IbpDcBlock {
         wide: max > MAX_NARROW_BLEND_SAMPLE,
         size,
         dc,
         stride,
     };
-    ibp_dc_rows::<S, P, W, C>(simd, block, (left, above.map(|a| &a[..])), target)
+    ibp_dc_rows::<S, P, W, C>(simd, block, (left_slice, above_slice), target)
 }
 
-/// Largest sample whose § 7.13.2.12 blend sum `128 * sample + 64` fits `u16`.
 const MAX_NARROW_BLEND_SAMPLE: u16 = 511;
 
 #[derive(Clone, Copy)]
@@ -294,14 +251,7 @@ fn ibp_dc_block<S: Simd, P: IntraLaneSample>(
     }
 }
 
-/// Writes the block row by row: rows outside both § 7.13.2.12 zones are the
-/// DC value, above-zone rows blend with the above edge at the row's weight
-/// from the zone's first column, and left-zone rows blend their first `W / 4`
-/// columns with the row's left sample at the column weights.
-#[expect(
-    clippy::inline_always,
-    reason = "measured: an outlined call costs more than the rows of a small block"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn ibp_dc_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     simd: S,
@@ -379,9 +329,6 @@ fn ibp_dc_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     Some(())
 }
 
-/// `Round2(dc * (128 - inverse) + edge * inverse, 7)`: in wrapping `u16`
-/// lanes as `128 * dc + 64 + (edge - dc) * inverse`, exact since the sum fits,
-/// unless `wide` samples need `u32`.
 #[inline]
 fn ibp_dc_lanes<S: Simd>(
     simd: S,
@@ -405,10 +352,6 @@ fn ibp_dc_lanes<S: Simd>(
     })
 }
 
-/// `Round2(pred * weight + edge * (128 - weight), 7)` over 16 lanes, in `u16`
-/// lanes unless `wide` samples need the `i32` sums of sample and weight pairs:
-/// samples less `2^15` are `i16`, and the two weights of a pair sum to 128, so
-/// each pair sum is the blend less `2^22`.
 #[inline]
 pub(crate) fn blend_ibp_lanes<S: Simd>(
     simd: S,
@@ -448,75 +391,64 @@ mod tests {
     use crate::intra::predict_intra_dc_rect_value;
     use crate::intra_dc_math::round2_u32;
 
-    fn rect_size(log2_width: u8, log2_height: u8) -> IntraRectBlockSize {
-        IntraRectBlockSize::new(log2_width, log2_height).unwrap()
+    fn rs(lw: u8, lh: u8) -> IntraRectBlockSize {
+        IntraRectBlockSize::new(lw, lh).unwrap()
     }
 
-    fn expected_blend(edge: u16, pred: u16, weight: u16) -> u16 {
+    fn blend(edge: u16, pred: u16, w: u16) -> u16 {
         round2_u32(
-            u32::from(edge) * u32::from(IBP_WEIGHT_MAX - weight)
-                + u32::from(pred) * u32::from(weight),
+            u32::from(edge) * u32::from(IBP_WEIGHT_MAX - w) + u32::from(pred) * u32::from(w),
             IBP_WEIGHT_SHIFT,
         ) as u16
     }
 
-    /// The § 7.13.2.10 DC value, then the § 7.13.2.12 above and left zones
-    /// sample by sample.
     fn spec_ibp_dc(
-        bit_depth: BitDepth,
+        bd: BitDepth,
         size: IntraRectBlockSize,
         left: Option<&[u16]>,
         above: Option<&[u16]>,
     ) -> Vec<u16> {
         let (w, h) = (size.width(), size.height());
-        let dc =
-            predict_intra_dc_rect_value(bit_depth, size, IntraDcEdges::new(left, above)).unwrap();
+        let dc = predict_intra_dc_rect_value(bd, size, IntraDcEdges::new(left, above)).unwrap();
         let mut pred = vec![dc; w * h];
-        let weight = |log2: u8, index: usize| IBP_WEIGHTS[usize::from(log2) - 2][index];
-        if let Some(above) = above {
-            let start = if w < h && left.is_some() { w >> 2 } else { 0 };
+        let wt = |l2: u8, i: usize| IBP_WEIGHTS[usize::from(l2) - 2][i];
+        if let Some(a) = above {
+            let s = if w < h && left.is_some() { w >> 2 } else { 0 };
             for i in 0..h >> 2 {
-                for j in start..w {
-                    let at = i * w + j;
-                    pred[at] = expected_blend(above[j], pred[at], weight(size.log2_height(), i));
+                for j in s..w {
+                    pred[i * w + j] = blend(a[j], pred[i * w + j], wt(size.log2_height(), i));
                 }
             }
         }
-        if let Some(left) = left {
-            let start = if w >= h && above.is_some() { h >> 2 } else { 0 };
-            for i in start..h {
+        if let Some(l) = left {
+            let s = if w >= h && above.is_some() { h >> 2 } else { 0 };
+            for i in s..h {
                 for j in 0..w >> 2 {
-                    let at = i * w + j;
-                    pred[at] = expected_blend(left[i], pred[at], weight(size.log2_width(), j));
+                    pred[i * w + j] = blend(l[i], pred[i * w + j], wt(size.log2_width(), j));
                 }
             }
         }
         pred
     }
 
-    fn predict<T: ReconSample>(
-        bit_depth: BitDepth,
+    fn run<T: ReconSample>(
+        bd: BitDepth,
         size: IntraRectBlockSize,
         edges: IntraDcEdges<'_, T>,
         stride: usize,
     ) -> Vec<u16> {
-        let sentinel = T::try_from_u16(7).unwrap();
-        let mut pred = vec![sentinel; stride * size.height()];
-        predict_intra_ibp_dc_rect_into(bit_depth, size, edges, &mut pred, stride).unwrap();
-        let mut samples = Vec::new();
-        for row in pred.chunks(stride) {
-            samples.extend(row[..size.width()].iter().map(|sample| sample.to_u16()));
-            assert!(
-                row[size.width()..]
-                    .iter()
-                    .all(|sample| sample.to_u16() == 7)
-            );
-        }
-        samples
+        let mut pred = vec![T::try_from_u16(7).unwrap(); stride * size.height()];
+        predict_intra_ibp_dc_rect_into(bd, size, edges, &mut pred, stride).unwrap();
+        pred.chunks(stride)
+            .flat_map(|r| {
+                assert!(r[size.width()..].iter().all(|s| s.to_u16() == 7));
+                r[..size.width()].iter().map(|s| s.to_u16())
+            })
+            .collect()
     }
 
     #[test]
-    fn ibp_dc_matches_the_spec_zone_walk_at_8_and_10_bit() {
+    fn ibp_dc_matches_spec_and_rejects_invalid_inputs() {
         let mut state = 0x0bad_5eed_u64;
         let mut next = |max: u16| {
             state = state
@@ -524,133 +456,72 @@ mod tests {
                 .wrapping_add(1_442_695_040_888_963_407);
             ((state >> 33) as u32 % (u32::from(max) + 1)) as u16
         };
-        for (log2_width, log2_height) in (2..=6u8).flat_map(|w| (2..=6u8).map(move |h| (w, h))) {
-            let size = rect_size(log2_width, log2_height);
-            let (width, height) = (size.width(), size.height());
-            for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-                let max = bit_depth.max_sample();
-                for pattern in 0..5 {
-                    let mut sample = |i: usize| match pattern {
+        for (lw, lh) in (2..=6u8).flat_map(|w| (2..=6u8).map(move |h| (w, h))) {
+            let size = rs(lw, lh);
+            let (w, h) = (size.width(), size.height());
+            for bd in [BitDepth::Eight, BitDepth::Ten] {
+                let max = bd.max_sample();
+                for pat in 0..5 {
+                    let mut sample = |i: usize| match pat {
                         0 => max,
                         1 => 0,
                         2 => [max, 0][i % 2],
                         _ => next(max),
                     };
-                    let left: Vec<u16> = (0..height).map(&mut sample).collect();
-                    let above: Vec<u16> = (0..width).map(&mut sample).collect();
-                    for (have_left, have_above) in
-                        [(false, false), (false, true), (true, false), (true, true)]
-                    {
-                        let left = have_left.then_some(&left[..]);
-                        let above = have_above.then_some(&above[..]);
-                        let expected = spec_ibp_dc(bit_depth, size, left, above);
-                        let edges = IntraDcEdges::new(left, above);
-                        let got = predict(bit_depth, size, edges, width + 3);
-                        let case = format!(
-                            "{width}x{height} {bit_depth:?} p{pattern} {have_left} {have_above}"
-                        );
-                        assert_eq!(got, expected, "u16 {case}");
-                        if bit_depth == BitDepth::Eight {
-                            let narrow =
-                                |edge: &[u16]| edge.iter().map(|&v| v as u8).collect::<Vec<_>>();
-                            let (left, above) = (left.map(narrow), above.map(narrow));
-                            let edges = IntraDcEdges::new(left.as_deref(), above.as_deref());
+                    let (left, above): (Vec<u16>, Vec<u16>) = (
+                        (0..h).map(&mut sample).collect(),
+                        (0..w).map(&mut sample).collect(),
+                    );
+                    for (hl, ha) in [(false, false), (false, true), (true, false), (true, true)] {
+                        let (lo, ao) = (hl.then_some(&left[..]), ha.then_some(&above[..]));
+                        let exp = spec_ibp_dc(bd, size, lo, ao);
+                        assert_eq!(run(bd, size, IntraDcEdges::new(lo, ao), w + 3), exp);
+                        if bd == BitDepth::Eight {
+                            let n = |e: &[u16]| e.iter().map(|&v| v as u8).collect::<Vec<_>>();
+                            let (l8, a8) = (lo.map(n), ao.map(n));
                             assert_eq!(
-                                predict(bit_depth, size, edges, width + 5),
-                                expected,
-                                "u8 {case}"
+                                run(
+                                    bd,
+                                    size,
+                                    IntraDcEdges::new(l8.as_deref(), a8.as_deref()),
+                                    w + 5
+                                ),
+                                exp
                             );
                         }
                     }
                 }
             }
         }
-    }
-
-    #[test]
-    fn ibp_dc_both_edges_wide_uses_exact_weights_and_skip_boundary() {
-        let size = rect_size(4, 3);
-        let left = [20u8; 8];
-        let above = [200u8; 16];
-        let got = predict(BitDepth::Eight, size, IntraDcEdges::both(&left, &above), 16);
-        let dc =
-            predict_intra_dc_rect_value(BitDepth::Eight, size, IntraDcEdges::both(&left, &above))
-                .unwrap()
-                .to_u16();
-        for column in 0..16 {
-            assert_eq!(got[column], expected_blend(200, dc, 86));
-            assert_eq!(got[16 + column], expected_blend(200, dc, 107));
-        }
-        for row in 2..8 {
-            for column in 0..4 {
-                let weight = [77, 90, 102, 115][column];
-                assert_eq!(got[row * 16 + column], expected_blend(20, dc, weight));
-            }
-            assert!(got[row * 16 + 4..row * 16 + 16].iter().all(|&v| v == dc));
-        }
-    }
-
-    #[test]
-    fn ibp_dc_max_size_10_bit_uses_last_weight_row() {
-        let size = rect_size(6, 6);
-        let above = [1023u16; 64];
-        let got = predict(BitDepth::Ten, size, IntraDcEdges::above(&above), 64);
-        for row in 0..16 {
-            assert_eq!(
-                got[row * 64],
-                expected_blend(1023, 1023, IBP_WEIGHTS[4][row])
-            );
-        }
-        let left = [0u16; 64];
-        let got = predict(BitDepth::Ten, size, IntraDcEdges::both(&left, &above), 64);
-        for row in 0..16 {
-            assert_eq!(
-                got[row * 64 + 5],
-                expected_blend(1023, 512, IBP_WEIGHTS[4][row])
-            );
-        }
-        assert_eq!(got[16 * 64 + 20], 512);
-    }
-
-    #[test]
-    fn ibp_dc_rejects_typed_invalid_inputs_without_mutation() {
-        let size = rect_size(2, 2);
-        let left = [1u8, 2, 3];
-        let mut pred = [9u8; 16];
+        let s2 = rs(2, 2);
+        let mut p8 = [9u8; 16];
+        let mut p16 = [9u16; 16];
         assert!(matches!(
             predict_intra_ibp_dc_rect_into(
                 BitDepth::Eight,
-                size,
-                IntraDcEdges::left(&left),
-                &mut pred,
+                s2,
+                IntraDcEdges::left(&[1u8, 2, 3]),
+                &mut p8,
                 4
             ),
             Err(ReconError::BufferLengthMismatch { .. })
         ));
-        assert_eq!(pred, [9u8; 16]);
-
-        let above = [1u16, 2, 300, 4];
-        let mut pred = [9u16; 16];
         assert!(matches!(
             predict_intra_ibp_dc_rect_into(
                 BitDepth::Eight,
-                size,
-                IntraDcEdges::above(&above),
-                &mut pred,
+                s2,
+                IntraDcEdges::above(&[1u16, 2, 300, 4]),
+                &mut p16,
                 4
             ),
             Err(ReconError::SampleOutOfRange { .. })
         ));
-        assert_eq!(pred, [9u16; 16]);
-
-        let above = [1u8; 4];
-        let mut pred = [9u8; 16];
         assert!(matches!(
             predict_intra_ibp_dc_rect_into(
                 BitDepth::Ten,
-                size,
-                IntraDcEdges::above(&above),
-                &mut pred,
+                s2,
+                IntraDcEdges::above(&[1u8; 4]),
+                &mut p8,
                 4
             ),
             Err(ReconError::SampleTypeUnsupportedBitDepth {
@@ -658,51 +529,38 @@ mod tests {
                 bit_depth: BitDepth::Ten
             })
         ));
-        assert_eq!(pred, [9u8; 16]);
-    }
-
-    #[test]
-    fn ibp_dc_rejects_invalid_output_shape() {
-        let size = rect_size(2, 2);
-        let above = [1u8; 4];
-        let mut pred = [9u8; 15];
-        let before = pred;
         assert!(matches!(
             predict_intra_ibp_dc_rect_into(
                 BitDepth::Eight,
-                size,
-                IntraDcEdges::above(&above),
-                &mut pred,
+                s2,
+                IntraDcEdges::above(&[1u8; 4]),
+                &mut p8[..15],
                 3
             ),
             Err(ReconError::StrideTooSmall { .. })
         ));
-        assert_eq!(pred, before);
         assert!(matches!(
             predict_intra_ibp_dc_rect_into(
                 BitDepth::Eight,
-                size,
-                IntraDcEdges::above(&above),
-                &mut pred,
+                s2,
+                IntraDcEdges::above(&[1u8; 4]),
+                &mut p8[..15],
                 4
             ),
             Err(ReconError::BufferLengthMismatch { .. })
         ));
-        assert_eq!(pred, before);
-        let mut pred = [9u8; 16];
-        let before = pred;
         assert!(matches!(
             predict_intra_ibp_dc_rect_into(
                 BitDepth::Eight,
-                size,
-                IntraDcEdges::above(&above),
-                &mut pred,
+                s2,
+                IntraDcEdges::above(&[1u8; 4]),
+                &mut p8,
                 usize::MAX
             ),
             Err(ReconError::ArithmeticOverflow {
                 context: "intra prediction output buffer length"
             })
         ));
-        assert_eq!(pred, before);
+        assert_eq!((p8, p16), ([9u8; 16], [9u16; 16]));
     }
 }

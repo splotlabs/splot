@@ -80,7 +80,6 @@ fn apply_bawp_with<T: ReconSample>(
     });
 }
 
-/// AV2 § 7.13.3.29 `Ii_Weights_1d[128]` smooth-interintra blending weights.
 const II_WEIGHTS_1D: [u8; 128] = [
     60, 58, 56, 54, 52, 50, 48, 47, 45, 44, 42, 41, 39, 38, 37, 35, 34, 33, 32, 31, 30, 29, 28, 27,
     26, 25, 24, 23, 22, 22, 21, 20, 19, 19, 18, 18, 17, 16, 16, 15, 15, 14, 14, 13, 13, 12, 12, 12,
@@ -89,8 +88,6 @@ const II_WEIGHTS_1D: [u8; 128] = [
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
 ];
 
-/// `Ii_Weights_1d[j * sizeScale]` of § 7.13.3.29 at `j` in `0..64`, for
-/// `sizeScale = 128 / Max(w, h)` of `Max(w, h) = 64 >> k` at row `k`.
 const II_SCALED_WEIGHTS: [[u8; 64]; 5] = {
     let mut rows = [[0; 64]; 5];
     let mut k = 0;
@@ -106,9 +103,6 @@ const II_SCALED_WEIGHTS: [[u8; 64]; 5] = {
     rows
 };
 const MASK_MASTER_SIZE: usize = 128;
-/// Stored rows of a sharp master mask. A sharp mask serves blocks up to 16
-/// rows high, whose windows start at row `MASK_MASTER_SIZE / 2 - 16` or later
-/// and end at row `MASK_MASTER_SIZE / 2 + 16` or earlier.
 const SHARP_MASK_ROWS: usize = 32;
 const SHARP_MASK_FIRST_ROW: usize = (MASK_MASTER_SIZE - SHARP_MASK_ROWS) / 2;
 const MAX_WEDGE_TYPES: usize = 68;
@@ -139,82 +133,23 @@ const POS_DIST_2_BLD_WEIGHT: [u16; 128] = [
     15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16,
     16, 16, 16, 16, 16,
 ];
-const NEG_DIST_2_BLD_WEIGHT: [u16; 128] = [
-    8, 8, 8, 8, 8, 7, 7, 7, 7, 7, 7, 7, 7, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4,
-    4, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-    2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+const WEDGE_CODEBOOK: [u16; MAX_WEDGE_TYPES] = [
+    0o054, 0o064, 0o074, 0o144, 0o154, 0o164, 0o174, 0o244, 0o254, 0o264, 0o274, 0o344, 0o354,
+    0o364, 0o374, 0o444, 0o443, 0o442, 0o441, 0o543, 0o542, 0o541, 0o644, 0o643, 0o642, 0o641,
+    0o744, 0o734, 0o724, 0o714, 0o1044, 0o1034, 0o1024, 0o1014, 0o1144, 0o1134, 0o1124, 0o1114,
+    0o1234, 0o1224, 0o1214, 0o1334, 0o1324, 0o1314, 0o1434, 0o1424, 0o1414, 0o1534, 0o1524, 0o1514,
+    0o1645, 0o1646, 0o1647, 0o1745, 0o1746, 0o1747, 0o2045, 0o2046, 0o2047, 0o2154, 0o2164, 0o2174,
+    0o2254, 0o2264, 0o2274, 0o2354, 0o2364, 0o2374,
 ];
-const WEDGE_CODEBOOK: [(usize, usize, usize); MAX_WEDGE_TYPES] = [
-    (0, 5, 4),
-    (0, 6, 4),
-    (0, 7, 4),
-    (1, 4, 4),
-    (1, 5, 4),
-    (1, 6, 4),
-    (1, 7, 4),
-    (2, 4, 4),
-    (2, 5, 4),
-    (2, 6, 4),
-    (2, 7, 4),
-    (3, 4, 4),
-    (3, 5, 4),
-    (3, 6, 4),
-    (3, 7, 4),
-    (4, 4, 4),
-    (4, 4, 3),
-    (4, 4, 2),
-    (4, 4, 1),
-    (5, 4, 3),
-    (5, 4, 2),
-    (5, 4, 1),
-    (6, 4, 4),
-    (6, 4, 3),
-    (6, 4, 2),
-    (6, 4, 1),
-    (7, 4, 4),
-    (7, 3, 4),
-    (7, 2, 4),
-    (7, 1, 4),
-    (8, 4, 4),
-    (8, 3, 4),
-    (8, 2, 4),
-    (8, 1, 4),
-    (9, 4, 4),
-    (9, 3, 4),
-    (9, 2, 4),
-    (9, 1, 4),
-    (10, 3, 4),
-    (10, 2, 4),
-    (10, 1, 4),
-    (11, 3, 4),
-    (11, 2, 4),
-    (11, 1, 4),
-    (12, 3, 4),
-    (12, 2, 4),
-    (12, 1, 4),
-    (13, 3, 4),
-    (13, 2, 4),
-    (13, 1, 4),
-    (14, 4, 5),
-    (14, 4, 6),
-    (14, 4, 7),
-    (15, 4, 5),
-    (15, 4, 6),
-    (15, 4, 7),
-    (16, 4, 5),
-    (16, 4, 6),
-    (16, 4, 7),
-    (17, 5, 4),
-    (17, 6, 4),
-    (17, 7, 4),
-    (18, 5, 4),
-    (18, 6, 4),
-    (18, 7, 4),
-    (19, 5, 4),
-    (19, 6, 4),
-    (19, 7, 4),
-];
+
+#[inline]
+const fn decode_wedge_entry(packed: u16) -> (usize, usize, usize) {
+    (
+        (packed >> 6) as usize,
+        ((packed >> 3) & 7) as usize,
+        (packed & 7) as usize,
+    )
+}
 
 /// The § 5.20.7.15 `interintra_mode` selecting the § 7.13.3.29 mask variant.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -229,7 +164,6 @@ pub enum InterIntraMode {
     Smooth,
 }
 
-/// Returns the § 7.13.3.29 `Mask[i][j]` blending weight for one sample.
 #[cfg(test)]
 fn intra_mode_variant_weight(mode: InterIntraMode, i: usize, j: usize, size_scale: usize) -> u16 {
     let index = match mode {
@@ -249,7 +183,6 @@ fn wedge_boundary_index(luma_width: usize, luma_height: usize) -> usize {
     }
 }
 
-/// The § 7.13.3.27 `MasterMask[boundary][direction][n][m]` (AVM values).
 const fn master_weight(boundary: usize, direction: usize, column: usize, row: usize) -> u16 {
     let x = 2 * column as i32 + 1 - MASK_MASTER_SIZE as i32;
     let y = 2 * row as i32 + 1 - MASK_MASTER_SIZE as i32;
@@ -257,13 +190,11 @@ const fn master_weight(boundary: usize, direction: usize, column: usize, row: us
     let weight = if d >= 0 {
         POS_DIST_2_BLD_WEIGHT[if d < 127 { d as usize } else { 127 }]
     } else {
-        NEG_DIST_2_BLD_WEIGHT[if d > -127 { (-d) as usize } else { 127 }]
+        16 - POS_DIST_2_BLD_WEIGHT[if d > -127 { (-d) as usize } else { 127 }]
     };
     weight << 2
 }
 
-/// Rows `first_row..first_row + LEN / MASK_MASTER_SIZE` of
-/// `MasterMask[boundary][angle]`.
 const fn master_masks<const LEN: usize>(
     boundary: usize,
     first_row: usize,
@@ -287,11 +218,6 @@ static SHARP_MASKS: [[u8; SHARP_MASK_ROWS * MASK_MASTER_SIZE]; WEDGE_ANGLES] =
 static SMOOTH_MASKS: [[u8; MASK_MASTER_SIZE * MASK_MASTER_SIZE]; WEDGE_ANGLES] =
     master_masks(WEDGE_BOUNDARY_SMOOTH, 0);
 
-/// The § 7.13.3.27 `WedgeMasks[MiSize][sign][wedge_index]` of a luma block:
-/// its rows start `MASK_MASTER_SIZE` apart in one master mask. The inverse
-/// mask `64 - MasterMask[angle]` is `MasterMask[angle + 10]`, because both
-/// luts negate there and `Pos_Dist_2_Bld_Weight[k] + Neg_Dist_2_Bld_Weight[k]`
-/// is 16.
 fn wedge_mask_window(
     luma_width: usize,
     luma_height: usize,
@@ -299,9 +225,11 @@ fn wedge_mask_window(
     sign: bool,
 ) -> Result<&'static [u8]> {
     let overflow = |context| ReconError::ArithmeticOverflow { context };
-    let &(direction, x_offset, y_offset) = WEDGE_CODEBOOK
-        .get(wedge_index)
-        .ok_or(overflow("interintra wedge index"))?;
+    let (direction, x_offset, y_offset) = decode_wedge_entry(
+        *WEDGE_CODEBOOK
+            .get(wedge_index)
+            .ok_or(overflow("interintra wedge index"))?,
+    );
     let direction = direction + usize::from(sign) * WEDGE_ANGLES / 2;
     let direction = direction.checked_sub(WEDGE_ANGLES).unwrap_or(direction);
     let start = |offset: usize, size: usize| {
@@ -326,12 +254,9 @@ fn wedge_mask_window(
     Ok(master.get(start..start + len).unwrap_or_default())
 }
 
-/// The rows of the § 7.13.3.27 wedge mask of a `luma_width x luma_height`
-/// block, `luma_width` weights each.
-///
+/// The rows of the § 7.13.3.27 wedge mask of a `luma_width x luma_height` block, `luma_width` weights each.
 /// # Errors
-/// Returns [`ReconError`] when the block size or the wedge index does not
-/// select an AV2 wedge mask.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn wedge_mask_rows(
     luma_width: usize,
     luma_height: usize,
@@ -343,12 +268,9 @@ pub fn wedge_mask_rows(
     Ok(rows.map(move |row| row.get(..luma_width).unwrap_or_default()))
 }
 
-/// The 8x8 unit at luma `(x, y)` of the § 7.13.3.27 wedge mask of a
-/// `luma_width x luma_height` block, row by row.
-///
+/// The 8x8 unit at luma `(x, y)` of the § 7.13.3.27 wedge mask of a `luma_width x luma_height` block, row by row.
 /// # Errors
-/// Returns [`ReconError`] when the block size or the wedge index does not
-/// select an AV2 wedge mask, or when the unit leaves the block.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn wedge_mask_unit(
     luma_width: usize,
     luma_height: usize,
@@ -373,15 +295,9 @@ pub fn wedge_mask_unit(
     Ok(unit)
 }
 
-/// Writes the wedge mask of a `luma` block for a `w x h` plane block, as
-/// § 7.13.3.30 subsamples it by `(sub_x, sub_y)`, into the packed `mask`
-/// using caller-selected `backend`.
-///
+/// Writes the wedge mask of a `luma` block for a `w x h` plane block, as § 7.13.3.30 subsamples it by `(sub_x, sub_y)`, into the packed `mask` using caller-selected `backend`.
 /// # Errors
-/// Returns [`ReconError`] when the block size or the wedge index does not
-/// select an AV2 wedge mask, when the plane block is larger than the
-/// subsampled luma block or, when subsampled, not a multiple of 4 wide, or
-/// when `mask` is shorter than `w * h`.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
 pub fn wedge_mask_into_with(
     backend: SimdBackend,
@@ -416,14 +332,9 @@ pub fn wedge_mask_into_with(
 }
 
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
-    /// Blends caller-supplied intra prediction samples over the in-storage
-    /// inter prediction with the AV2 § 7.13.3.29 smooth-interintra mask using
-    /// caller-selected `backend`.
-    ///
+    /// Blends caller-supplied intra prediction samples over the in-storage inter prediction with the AV2 § 7.13.3.29 smooth-interintra mask using caller-selected `backend`.
     /// # Errors
-    /// Returns [`ReconError`] when the plane is absent, the target rectangle
-    /// is out of bounds or not stored, or `intra.len()` is not the
-    /// rectangular sample count.
+    /// Returns an error on invalid parameters, geometry, or storage.
     #[expect(clippy::too_many_arguments)]
     pub fn blend_smooth_interintra_rect_with(
         &mut self,
@@ -439,13 +350,9 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         target.blend_smooth_interintra_rect(backend, rect, size, mode, intra)
     }
 
-    /// Blends caller-supplied intra prediction samples over the in-storage inter
-    /// prediction with the AV2 § 7.13.3.27 wedge mask and § 7.13.3.30
-    /// interintra blend using caller-selected `backend`.
-    ///
+    /// Blends caller-supplied intra prediction samples over the in-storage inter prediction with the AV2 § 7.13.3.27 wedge mask and § 7.13.3.30 interintra blend using caller-selected `backend`.
     /// # Errors
-    /// Returns [`ReconError`] when geometry is invalid, the wedge index is
-    /// outside the AVM codebook, or the target rows are not stored.
+    /// Returns an error on invalid parameters, geometry, or storage.
     #[expect(clippy::too_many_arguments)]
     pub fn blend_wedge_interintra_rect_with(
         &mut self,
@@ -488,9 +395,6 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
 }
 
 impl<T: ReconSample> CurrentFramePlane<T> {
-    /// Row `i` of the § 7.13.3.29 mask is `Max(base[j], floor(i))`: the
-    /// weights fall as their index grows, so `Ii_Weights_1d[Min(i, j) * s]`
-    /// is the larger of the row and column weights.
     fn blend_smooth_interintra_rect(
         &mut self,
         backend: SimdBackend,
@@ -557,10 +461,6 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         )
     }
 
-    /// The § 7.13.3.30 interintra blend
-    /// `CurrFrame = Round2(m * IntraPred + (64 - m) * CurrFrame, 6)` over the
-    /// storage-clamped `rect`, with `m = Max(mask[j], floor)` of the
-    /// `(mask, floor)` of each row. `intra` rows start `intra_stride` apart.
     fn blend_interintra<'m>(
         &mut self,
         backend: SimdBackend,
@@ -607,8 +507,6 @@ impl<T: ReconSample> CurrentFramePlane<T> {
     }
 }
 
-/// Runs `chunk` on the `N`-lane chunks of each `width`-sample row, the last
-/// chunk of a row zero-padded, with the row's mask lanes raised to its floor.
 #[inline]
 fn blend_interintra_rows<'m, P: Copy + Default, const N: usize>(
     (rows, stride): (&mut [P], usize),
@@ -642,8 +540,6 @@ fn blend_interintra_rows<'m, P: Copy + Default, const N: usize>(
     }
 }
 
-/// [`blend_interintra_rows`] lanes of eight-bit samples: `u8 x u8` products
-/// widen to `u16`, where `64 * 255 + 32` fits.
 #[inline]
 fn blend_interintra_u8<S: Simd>(
     simd: S,
@@ -661,8 +557,6 @@ fn blend_interintra_u8<S: Simd>(
         .to_array();
 }
 
-/// [`blend_interintra_rows`] lanes of samples up to ten bits in `u16`:
-/// `m * intra + (64 - m) * inter + 32 <= 64 * 1023 + 32` fits.
 #[inline]
 fn blend_interintra_u16<S: Simd>(
     simd: S,
@@ -682,14 +576,9 @@ fn blend_interintra_u16<S: Simd>(
 }
 
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
-    /// AV2 § 7.13.3.25 block adaptive weighted prediction application using
-    /// caller-selected `backend`: `CurrFrame = Clip1((orig * alpha + beta) >> 8)`
-    /// in place over the rect, dropping frame-edge overhang like the
-    /// reconstruction writes.
-    ///
+    /// AV2 § 7.13.3.25 block adaptive weighted prediction application using caller-selected `backend`: `CurrFrame = Clip1((orig * alpha + beta) >> 8)` in place over the rect, dropping frame-edge overhang like the reconstruction writes.
     /// # Errors
-    /// Returns [`ReconError`] when the plane is absent, the rect rows are
-    /// not stored, or the storage-clamped width is not a multiple of 4.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn apply_bawp_rect_with(
         &mut self,
         backend: SimdBackend,
@@ -709,9 +598,6 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
 }
 
 impl<T: ReconSample> CurrentFramePlane<T> {
-    /// Scales the clamped-to-storage rectangle in place: motion compensation
-    /// drops frame-edge overhang on write, so the BAWP scale covers the same
-    /// clamped samples.
     fn apply_bawp_rect(
         &mut self,
         backend: SimdBackend,
@@ -747,10 +633,6 @@ impl<T: ReconSample> CurrentFramePlane<T> {
 
 #[cfg(target_arch = "x86_64")]
 fearless_simd::kernel!(
-    /// [`bawp_scale`] for 8-bit rows: `madd` of the zero-extended samples
-    /// with `(alpha, 0)` pairs is `orig * alpha`, and the saturating
-    /// `packs`/`packus` narrowing is the `Clip1`. Rows 4 and 8 wide scale
-    /// `16 / w` at a time, so `rows` holds whole groups of them.
     #[inline]
     fn bawp_u8_avx2(
         token: Avx2,
@@ -823,7 +705,6 @@ fearless_simd::kernel!(
     }
 );
 
-/// `Clip3(0, max, (orig * alpha + beta) >> 8)` lane-wise, the BAWP scale.
 #[inline]
 fn bawp_scale<S: Simd, const N: usize>(
     simd: S,
@@ -872,9 +753,11 @@ mod tests {
         y: usize,
     ) -> Result<u16> {
         let overflow = |context| ReconError::ArithmeticOverflow { context };
-        let &(direction, x_offset, y_offset) = WEDGE_CODEBOOK
-            .get(wedge_index)
-            .ok_or(overflow("interintra wedge index"))?;
+        let (direction, x_offset, y_offset) = decode_wedge_entry(
+            *WEDGE_CODEBOOK
+                .get(wedge_index)
+                .ok_or(overflow("interintra wedge index"))?,
+        );
         let master = |offset: usize, size: usize, at: usize| {
             (MASK_MASTER_SIZE / 2 + at)
                 .checked_sub((offset * size) >> 3)

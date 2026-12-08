@@ -7,7 +7,6 @@ use super::{
 };
 use crate::reference::buffer::RefSlots;
 
-/// One projection candidate list, bounded by [`MFMV_STACK_SIZE`].
 pub(super) type ProjectionQueue = splot_core::tile::InlineVec<TemporalProjection, MFMV_STACK_SIZE>;
 
 const TIP_MFMV_STACK_SIZE: usize = 3;
@@ -113,7 +112,6 @@ fn closest_interpolation_distance(
         .unwrap_or(i32::MAX)
 }
 
-/// The § 7 `MotionFieldStack`: the references in dependency order.
 fn reference_stack(
     ref_frame_idx: &[u32],
     ref_order_hints: &[Option<u32>],

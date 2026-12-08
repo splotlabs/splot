@@ -1,19 +1,14 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The AV2 § 7.13.5 4:2:0 8-bit CfL luma `L` of a whole block in one AVX2
-//! or NEON pass: `pmaddubsw` pairs the centre and right taps of each luma
-//! row, and the left tap where the filter has one. Also the CfL prediction
-//! from `L` in 16-bit lanes.
+//! The AV2 § 7.13.5 4:2:0 8-bit CfL luma `L` of a whole block in one AVX2 or NEON pass: `pmaddubsw` pairs the centre and right taps of each luma row, and the left tap where the filter has one.
 
 use super::cfl::{CFL_FILTERS_420, gathered_q3};
 #[cfg(target_arch = "aarch64")]
 pub(super) use neon::{cfl_predict_pair_u8, cfl_predict_pair_u16, cfl_predict_u8, cfl_predict_u16};
 
-/// The token of this target's kernels.
 #[cfg(target_arch = "x86_64")]
 pub(super) type LumaToken = fearless_simd::Avx2;
-/// The token of this target's kernels.
 #[cfg(target_arch = "aarch64")]
 pub(super) type LumaToken = fearless_simd::Neon;
 
@@ -27,7 +22,6 @@ pub(super) fn luma_token() -> Option<LumaToken> {
     return fearless_simd::Level::baseline().as_neon();
 }
 
-/// The [`LumaToken`] carried by `backend`, if it has one.
 #[expect(clippy::inline_always, reason = "a token read in hot CfL paths")]
 #[inline(always)]
 pub(super) fn luma_token_for(backend: splot_core::simd::SimdBackend) -> Option<LumaToken> {
@@ -37,34 +31,20 @@ pub(super) fn luma_token_for(backend: splot_core::simd::SimdBackend) -> Option<L
     return backend.neon_token();
 }
 
-/// A block whose every luma tap lies inside the stored plane, so no tap
-/// clamps at a frame edge.
 #[derive(Clone, Copy)]
 pub(super) struct Luma420Block {
-    /// Index of luma sample `(2 * x, 2 * y)` in the plane samples.
     pub(super) origin: usize,
     pub(super) stride: usize,
-    /// Luma coordinates of the block origin, for the § 7.13.5 64-sample clamps.
     pub(super) luma_x: usize,
     pub(super) luma_y: usize,
-    /// Chroma block width.
     pub(super) width: usize,
-    /// The CfL `L` clamps: the first row and column, and every 64th luma
-    /// row and column; otherwise only the first row or column clamps, when
-    /// [`Self::clamp_row0`] or [`Self::clamp_col0`].
     pub(super) periodic: bool,
     pub(super) clamp_row0: bool,
     pub(super) clamp_col0: bool,
-    /// The top, centre and bottom tap rows (as indices of luma column
-    /// `2 * x`) of an extra first output row, which takes no row clamp: the
-    /// § 7.13.5 `lumaAbove` row above the block. Its left sample is not
-    /// written.
     pub(super) above: Option<[usize; 3]>,
 }
 
 impl Luma420Block {
-    /// Whether every load of a block of `height` rows below any
-    /// [`Self::above`] row stays inside `len` samples.
     #[expect(
         clippy::inline_always,
         reason = "measured: out of line it costs more than its body"
@@ -81,7 +61,6 @@ impl Luma420Block {
             && self.origin + (2 * height - 1) * self.stride + row_reach <= len
     }
 
-    /// The first luma row any tap reads.
     fn first_tap_row(&self) -> Option<usize> {
         let first = if self.clamp_row0 {
             Some(self.origin)
@@ -95,7 +74,6 @@ impl Luma420Block {
     }
 }
 
-/// The luma rows of tap rows top, centre and bottom of output row `r`.
 #[inline]
 fn tap_rows(block: &Luma420Block, r: usize) -> [usize; 3] {
     let r = match block.above {
@@ -113,9 +91,6 @@ fn tap_rows(block: &Luma420Block, r: usize) -> [usize; 3] {
     ]
 }
 
-/// `pmaddubsw` byte-pair weights of each tap row: the (centre, right) pair
-/// read from the centre column and the (left, centre) pair from one before;
-/// with `clamped`, the left tap folded into the centre.
 #[cfg(target_arch = "x86_64")]
 const fn pair_taps(weights: &[[i32; 3]; 3], clamped: bool) -> [(i16, i16); 3] {
     let mut taps = [(0i16, 0i16); 3];
@@ -148,11 +123,6 @@ const fn lane_tap_index(filter: usize, variant: usize) -> usize {
     }
 }
 
-/// `LANE_TAPS[lane_tap_index(filter, variant)][pair][row]`: 16 `pmaddubsw` lanes of the
-/// [`pair_taps`] (centre, right) (`pair` 0) and (left, centre) (`pair` 1)
-/// weights of each tap row: unclamped (`variant` 0), or with the left tap of
-/// lane 0 (`variant` 1) or lane 8 (`variant` 2) clamped. Filter 0 has no
-/// left taps, so all three variants share a single entry.
 #[cfg(target_arch = "x86_64")]
 static LANE_TAPS: [LaneTaps; 7] = {
     let mut table = [[[[0i16; 16]; 3]; 2]; 7];
@@ -186,12 +156,6 @@ static LANE_TAPS: [LaneTaps; 7] = {
     table
 };
 
-/// Writes `L` of the block rows with the 4:2:0 filter `F` into `out` (row
-/// `r` at `r * width`) and, when given, the downsampled luma left of each
-/// row into `left`; `false`, writing nothing, for a filter outside 4:2:0 or
-/// a clamped column off a 16-lane group start. Blocks up to 8 wide whose
-/// taps reach 17 samples before the first tap row take the left column from
-/// lane 7; [`left_420`] gathers it for the others.
 #[inline]
 pub(super) fn luma_420<const F: usize>(
     token: LumaToken,
@@ -303,7 +267,6 @@ fn narrow_f2_source<'a>(
 
 #[cfg(target_arch = "x86_64")]
 fearless_simd::kernel!(
-    /// Consecutive narrow output rows share the bottom and top tap row.
     #[inline]
     fn luma_420_narrow_f2(
         token: Avx2,
@@ -359,8 +322,6 @@ fearless_simd::kernel!(
     }
 );
 
-/// The downsampled luma left of each block row into `left`: each row's taps
-/// (clamped only on the block's first row) gathered, then summed in lanes.
 fn left_420(
     token: impl fearless_simd::Simd,
     luma: &[u8],
@@ -390,7 +351,6 @@ fn left_420(
     }
 }
 
-/// Defines the `pmaddubsw` part of [`luma_420`] for one constant filter.
 macro_rules! luma_420_rows {
     ($name:ident, $filter:literal) => {
         fearless_simd::kernel!(
@@ -528,8 +488,6 @@ luma_420_rows!(luma_420_rows_f0, 0);
 luma_420_rows!(luma_420_rows_f1, 1);
 luma_420_rows!(luma_420_rows_f2, 2);
 
-/// Defines the paired-row narrow part of [`luma_420`] for one filter without
-/// top taps.
 macro_rules! luma_420_pairs {
     ($name:ident, $filter:literal) => {
         fearless_simd::kernel!(
@@ -601,7 +559,6 @@ macro_rules! luma_420_pairs {
 luma_420_pairs!(luma_420_pairs_f0, 0);
 luma_420_pairs!(luma_420_pairs_f1, 1);
 
-/// Stores the first `out.len()` (at most 8) lanes of `row`.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn store_row8(token: fearless_simd::Avx2, row: core::arch::x86_64::__m128i, out: &mut [i16]) {
@@ -618,16 +575,10 @@ fn store_row8(token: fearless_simd::Avx2, row: core::arch::x86_64::__m128i, out:
     }
 }
 
-/// Whether [`cfl_predict_u8`] and [`cfl_predict_u16`] cover a CfL `alpha`:
-/// `16 * |alpha|` must fit a `pmulhrsw` operand.
 pub(super) const fn cfl_alpha_fits_i16(alpha: i32) -> bool {
     alpha.unsigned_abs() < 2048
 }
 
-/// Sixteen § 7.13.5 CfL samples `dc + Round2Signed(alpha * (L - lumaAvg), 11)`
-/// before `Clip1`, from the `L` of `luma[..16]`. With `d = L - lumaAvg` signed
-/// by `alpha`, `pmulhrsw` of `|d|` by `16 * |alpha|` is
-/// `(16 * |alpha * d| + 2^14) >> 15 = Round2(|alpha * d|, 11)`.
 #[cfg(target_arch = "x86_64")]
 macro_rules! cfl_predict16 {
     ($token:ident, $luma:expr, [$average:ident, $sign:ident, $scale:ident, $dc:ident]) => {{
@@ -638,8 +589,6 @@ macro_rules! cfl_predict16 {
     }};
 }
 
-/// The broadcast `lumaAvg`, `alpha` sign, `16 * |alpha|` and `dc` of a
-/// `[dc, alpha, lumaAvg, max]` model.
 #[cfg(target_arch = "x86_64")]
 macro_rules! cfl_predict_constants {
     ($model:expr) => {{
@@ -653,9 +602,6 @@ macro_rules! cfl_predict_constants {
     }};
 }
 
-/// Writes the rows of a CfL block narrower than 16 samples into each
-/// `(out, stride, samples)` plane: each group of sixteen `samples(luma)`
-/// covers `16 / $width` rows.
 macro_rules! cfl_narrow_rows {
     ($width:literal, $luma:ident, $(($out:ident, $stride:ident, $samples:ident)),+) => {
         $(let mut $out = &mut *$out;)+
@@ -674,8 +620,6 @@ macro_rules! cfl_narrow_rows {
     };
 }
 
-/// [`cfl_narrow_rows`] for any CfL width: 4, 8, or a multiple of 16; each
-/// group of `L` serves every plane.
 macro_rules! cfl_rows {
     ($width:ident, $luma:ident, $(($out:ident, $stride:ident, $samples:ident)),+) => {
         match $width {
@@ -709,10 +653,6 @@ macro_rules! cfl_rows {
 }
 
 fearless_simd::kernel!(
-    /// The 8-bit § 7.13.5 CfL prediction `[dc, alpha, lumaAvg, max]` of `L`
-    /// (`luma`, rows `width` wide: 4, 8 or a multiple of 16, and a multiple
-    /// of 16 samples) into `out`, row `r` at `r * stride`, for an `alpha`
-    /// that [`cfl_alpha_fits_i16`]; `packuswb` is the 8-bit `Clip1`.
     #[inline]
     pub(super) fn cfl_predict_u8(
         token: Avx2,
@@ -741,7 +681,6 @@ fearless_simd::kernel!(
 );
 
 fearless_simd::kernel!(
-    /// [`cfl_predict_u8`] for samples up to `model[3]`, at most 10 bits.
     #[inline]
     pub(super) fn cfl_predict_u16(
         token: Avx2,
@@ -769,8 +708,6 @@ fearless_simd::kernel!(
 );
 
 fearless_simd::kernel!(
-    /// [`cfl_predict_u8`] of the U and V `[dc, alpha, lumaAvg, max]` models of
-    /// one `L` in one pass: each group of `L` serves both planes.
     #[inline]
     pub(super) fn cfl_predict_pair_u8(
         token: Avx2,
@@ -806,7 +743,6 @@ fearless_simd::kernel!(
 );
 
 fearless_simd::kernel!(
-    /// [`cfl_predict_pair_u8`] for samples up to `models[_][3]`, at most 10 bits.
     #[inline]
     pub(super) fn cfl_predict_pair_u16(
         token: Avx2,
@@ -841,10 +777,6 @@ fearless_simd::kernel!(
     }
 );
 
-/// The NEON form of the AVX2 kernels: `umlal` of the deinterleaved left,
-/// centre and right luma columns is `pmaddubsw` (every weight and sum is
-/// non-negative and below `2^11`), and `sqrdmulh` is `pmulhrsw` (its
-/// operands are non-negative, so it never saturates).
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use core::arch::aarch64::{
@@ -857,10 +789,6 @@ mod neon {
 
     use super::{CFL_FILTERS_420, Luma420Block, tap_rows};
 
-    /// `WEIGHTS[filter][variant][row][tap]`: the 16 lane weights of the left,
-    /// centre and right `tap` of each tap row, unclamped (`variant` 0) or with
-    /// the left tap of lane 0 (`variant` 1) or lane 8 (`variant` 2) folded
-    /// into the centre.
     static WEIGHTS: [[[[[u8; 16]; 3]; 3]; 3]; 3] = {
         let mut table = [[[[[0; 16]; 3]; 3]; 3]; 3];
         let mut i = 0;
@@ -879,8 +807,6 @@ mod neon {
         table
     };
 
-    /// The `L` of filter `F` in 16 lanes (8 unless `WIDE`) from luma
-    /// column `at[row]` of each tap row, with lane weights `weights[row]`.
     #[target_feature(enable = "neon")]
     #[inline]
     fn taps<const F: usize, const WIDE: bool>(
@@ -923,14 +849,12 @@ mod neon {
         acc
     }
 
-    /// The lanes of `v` as `i16`; every `L` is below `2^11`.
     #[target_feature(enable = "neon")]
     #[inline]
     fn signed(token: Neon, v: uint16x8_t) -> i16x8<Neon> {
         i16x8::simd_from(token, vreinterpretq_s16_u16(v))
     }
 
-    /// Stores the first `out.len()` (at most 8) lanes of `row`.
     #[target_feature(enable = "neon")]
     #[inline]
     fn store_row8(token: Neon, row: uint16x8_t, out: &mut [i16]) {
@@ -944,7 +868,6 @@ mod neon {
         }
     }
 
-    /// Stores the first `out.len()` (at most 16) lanes of `[low, high]`.
     #[target_feature(enable = "neon")]
     #[inline]
     fn store_row16(token: Neon, [low, high]: [uint16x8_t; 2], out: &mut [i16]) {
@@ -959,7 +882,6 @@ mod neon {
     }
 
     fearless_simd::kernel!(
-        /// Applies luma filter `F` to each row of a 4:2:0 block.
         #[inline]
         pub(in super::super) fn luma_420_rows<const F: usize>(
             token: Neon,
@@ -999,7 +921,6 @@ mod neon {
     );
 
     fearless_simd::kernel!(
-        /// Applies luma filter `F` without top taps from consecutive row pairs.
         #[inline]
         pub(in super::super) fn luma_420_pairs<const F: usize>(
             token: Neon,
@@ -1030,8 +951,6 @@ mod neon {
         }
     );
 
-    /// The broadcast `lumaAvg`, `alpha` sign mask, `16 * |alpha|` and `dc`
-    /// of a `[dc, alpha, lumaAvg, max]` model.
     #[target_feature(enable = "neon")]
     #[inline]
     fn constants([dc, alpha, average, _]: [i32; 4]) -> [int16x8_t; 4] {
@@ -1043,9 +962,6 @@ mod neon {
         ]
     }
 
-    /// Eight CfL samples before `Clip1` from `luma[..8]`, as the AVX2
-    /// `cfl_predict16`: `Round2(|alpha * d|, 11)` from `sqrdmulh`, then the
-    /// sign of `alpha * d` from the sign masks of `d` and `alpha`.
     #[target_feature(enable = "neon")]
     #[inline]
     fn predict8(
@@ -1060,7 +976,6 @@ mod neon {
     }
 
     fearless_simd::kernel!(
-        /// The NEON `cfl_predict_u8`; `sqxtun` is the 8-bit `Clip1`.
         #[inline]
         pub(in super::super) fn cfl_predict_u8(
             token: Neon,
@@ -1081,7 +996,6 @@ mod neon {
     );
 
     fearless_simd::kernel!(
-        /// The NEON `cfl_predict_pair_u8`.
         #[inline]
         pub(in super::super) fn cfl_predict_pair_u8(
             token: Neon,
@@ -1110,7 +1024,6 @@ mod neon {
     );
 
     fearless_simd::kernel!(
-        /// The NEON `cfl_predict_pair_u16`.
         #[inline]
         pub(in super::super) fn cfl_predict_pair_u16(
             token: Neon,
@@ -1147,7 +1060,6 @@ mod neon {
     );
 
     fearless_simd::kernel!(
-        /// The NEON `cfl_predict_u16`.
         #[inline]
         pub(in super::super) fn cfl_predict_u16(
             token: Neon,

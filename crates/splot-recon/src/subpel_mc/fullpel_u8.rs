@@ -8,16 +8,13 @@ use super::*;
 pub struct UnscaledPut {
     /// The output rectangle.
     pub rect: crate::PlaneRect,
-    /// `[startX, startY]`.
+    /// `startX, startY`.
     pub start: [i32; 2],
-    /// `[lastX, lastY]`.
+    /// `lastX, lastY`.
     pub last: [i32; 2],
 }
 
 impl UnscaledPut {
-    /// The window of this plane and its clip bounds, or `None` for a side
-    /// above 256 samples, a negative last sample or a start whose last
-    /// column overflows.
     #[inline]
     fn window(&self, interp: InterpolationFilter) -> Option<(block::Window, [i32; 4])> {
         let (w, h) = (self.rect.width(), self.rect.height());
@@ -36,9 +33,7 @@ impl UnscaledPut {
     }
 }
 
-/// Stores the single-reference prediction, clipped to the frame bit depth,
-/// of a block's luma plane straight into `surface`, and with `chroma` that
-/// of both chroma planes, using caller-selected `backend`.
+/// Stores the single-reference prediction, clipped to the frame bit depth, of a block's luma plane straight into `surface`, and with `chroma` that of both chroma planes, using caller-selected `backend`.
 #[inline]
 pub fn subpel_put_block_with<T: ReconSample>(
     backend: SimdBackend,
@@ -68,7 +63,6 @@ pub fn subpel_put_block_with<T: ReconSample>(
     [luma_put, chroma_put]
 }
 
-/// Both references' views of one plane.
 type Views<'a, 'b, T> = [&'a PlaneSlice<'b, T>; 2];
 
 /// The COMPOUND_AVERAGE of an unscaled block from two references using `backend`.
@@ -103,9 +97,7 @@ pub fn subpel_compound_block_with<T: ReconSample>(
     [luma_put, chroma_put]
 }
 
-/// The windows and clip bounds of both references of a compound part, which
-/// share its rectangle, as [`UnscaledPut::window`].
-#[expect(clippy::inline_always, reason = "measured compound hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn windows(
     interp: InterpolationFilter,
@@ -115,9 +107,7 @@ fn windows(
     (first.rect == second.rect).then_some(([a, b], [a_bounds, b_bounds]))
 }
 
-/// [`compound_windows`] of the U and V views, which share `windows`, into
-/// their outputs: filtered eight-bit pairs read in place in one pair call.
-#[expect(clippy::inline_always, reason = "measured compound hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn compound_pair<T: ReconSample>(
     backend: SimdBackend,
@@ -161,9 +151,7 @@ fn compound_pair<T: ReconSample>(
         && compound_windows(backend, v, windows, bounds, clip, v_out, v_stride)
 }
 
-/// [`put_window`] of two views of one geometry, U and V, into their
-/// outputs: eight-bit planes read in place in one pair call.
-#[expect(clippy::inline_always, reason = "measured put hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn put_pair<T: ReconSample>(
     backend: SimdBackend,
@@ -222,7 +210,7 @@ fn put_wide(
     }
 }
 
-#[expect(clippy::inline_always, reason = "measured put hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn put_window<T: ReconSample>(
     backend: SimdBackend,

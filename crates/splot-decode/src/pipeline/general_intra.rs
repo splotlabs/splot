@@ -149,7 +149,6 @@ pub fn sequence_cfl_ds_filter_index(sequence: &SequenceHeader) -> u8 {
         .map_or(0, |intra| intra.cfl_ds_filter_index)
 }
 
-/// The frame facts every general-intra leaf of a frame reads, derived once.
 #[derive(Clone, Copy)]
 pub(crate) struct GeneralIntraFrameTools {
     chroma_tools: GeneralIntraChromaToolConfig,
@@ -179,8 +178,6 @@ impl GeneralIntraFrameTools {
     }
 }
 
-/// The tile state a general-intra leaf parses into and its per-leaf facts,
-/// lent down the mode and residual syntax by one pointer.
 pub(crate) struct GeneralIntraLeafParse<'a, 'p> {
     pub(crate) work_unit: &'a mut crate::bitstream::tile_payload::DecodeTileWorkUnit,
     pub(crate) symbols: &'a mut SymbolDecoder<'p>,
@@ -199,7 +196,6 @@ pub(crate) struct GeneralIntraLeafParse<'a, 'p> {
     pub(crate) tile_offset: ByteOffset,
 }
 
-/// The residual-plan facts of one leaf beside its [`GeneralIntraLeafParse`].
 struct LeafResidualFacts<'a> {
     block_ctx: &'a BlockCtx,
     intra_edge: crate::prediction::intra_edge::IntraEdgeCtx,

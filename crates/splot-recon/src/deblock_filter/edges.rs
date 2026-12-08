@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Batched AV2 § 7.17.7 deblocking of runs of four-line edge segments
-//! (`docs/spec/av2/1.0.0/07-decoding-process.md#s-7-17-7`).
-//!
-//! A chunk of four segments holds one sample line per vector lane, so the
-//! § 7.17.7.2 width choice of every segment becomes lane masks and the
-//! § 7.17.7.1 ramp applies to all sixteen lines at once: no per-edge branch.
+//! Batched AV2 § 7.17.7 deblocking of runs of four-line edge segments (`docs/spec/av2/1.0.0/07-decoding-process.md#s-7-17-7`).
 
 use fearless_simd::{Bytes, Simd, SimdBase, i16x8, i16x16, u8x16, u16x8, u16x16, u64x4};
 use splot_core::simd::SimdBackend;
@@ -15,23 +10,14 @@ use splot_core::tables::conversion::{Q_FIRST, Q_THRESH_MULTS, W_MULT};
 use crate::intra_dc_math::validate_sample_type;
 use crate::{BitDepth, ReconError, ReconSample, Result};
 
-/// Lines of one edge segment (`MI_SIZE`).
 const LINES: usize = 4;
-/// Segments one chunk filters.
 const SEGMENTS: usize = 4;
-/// Lines of one chunk, one per lane.
 const LANES: usize = LINES * SEGMENTS;
-/// Samples the widest filter reads on either side of an edge.
 const REACH: usize = 8;
-/// Sample rows across the edge a chunk holds.
 const ROWS: usize = 2 * REACH;
 
-/// The filter widths § 7.17.7.2 can choose, by compressed index.
 const WIDTHS: [usize; 7] = [0, 1, 2, 3, 4, 6, 8];
 
-/// `W_Mult[w - 1] * (w - j) * 64` by row `j` from the edge and compressed
-/// width index: the per-sample ramp weight, scaled so that a high-half
-/// multiply leaves `deltaM2 * weight >> 10`.
 #[cfg(target_arch = "x86_64")]
 const RAMP: [[i16; 8]; REACH] = {
     let mut table = [[0; 8]; REACH];
@@ -50,7 +36,6 @@ const RAMP: [[i16; 8]; REACH] = {
     table
 };
 
-/// `Q_Thresh_Mults[w - 1]` by compressed width index.
 const CLAMP: [i16; 8] = {
     let mut table = [0; 8];
     let mut index = 1;
@@ -61,14 +46,10 @@ const CLAMP: [i16; 8] = {
     table
 };
 
-/// Largest `qThr` an edge may carry: `qThr * Q_First[0]` stays in `i16`.
 const MAX_Q_THR: i32 = 700;
-/// Largest `sideThr` an edge may carry: `sideThr * 6` stays in `i16`.
 const MAX_SIDE: i32 = 4095;
 
-/// One four-line edge segment's § 7.17.7 inputs, packed for the batched
-/// kernels: `qThr`, `sideThr`, `maxWidthPos`, `maxWidthNeg` and the two
-/// lossless flags. [`DeblockEdge::NONE`] filters nothing.
+/// One four-line edge segment's § 7.17.7 inputs, packed for the batched kernels: `qThr`, `sideThr`, `maxWidthPos`, `maxWidthNeg` and the two lossless flags.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DeblockEdge(u64);
 
@@ -76,11 +57,7 @@ impl DeblockEdge {
     /// The edge § 7.17.2 does not filter.
     pub const NONE: Self = Self(0);
 
-    /// Packs one edge's inputs, or `None` when they are outside what § 7.17
-    /// derives: `maxWidthPos` in `{1, 3, 4, 6, 8}`, `maxWidthNeg` in
-    /// `{1, 2, 3, 4, 6, 8}` and at most `maxWidthPos`, and non-negative
-    /// thresholds within the kernels' 16-bit range. A zero threshold is
-    /// [`DeblockEdge::NONE`], as § 7.17.7.2 then chooses width 0.
+    /// Packs one edge's inputs, or `None` when they are outside what § 7.17 derives: `maxWidthPos` in `{1, 3, 4, 6, 8}`, `maxWidthNeg` in `{1, 2, 3, 4, 6, 8}` and at most `maxWidthPos`, and non-negative thresholds within the kernels' 16-bit range.
     pub const fn new(
         q_thr: i32,
         side: i32,
@@ -110,11 +87,7 @@ impl DeblockEdge {
         ))
     }
 
-    /// Writes to `out` the sixteen edges whose `qThr`, `sideThr`,
-    /// `maxWidthPos | maxWidthNeg << 8` and lossless flags (`prev | curr <<
-    /// 1`) are the lanes of `words`, the thresholds capped at the largest
-    /// values [`DeblockEdge::new`] accepts and the widths taken as § 7.17.3
-    /// gives them.
+    /// Writes to `out` the sixteen edges whose `qThr`, `sideThr`, `maxWidthPos | maxWidthNeg << 8` and lossless flags (`prev | curr << 1`) are the lanes of `words`, the thresholds capped at the largest values `DeblockEdge::new` accepts and the widths taken as § 7.17.3 gives them.
     #[inline]
     pub fn from_words<S: Simd>(simd: S, words: [u16x16<S>; 4], out: &mut [Self; 16]) {
         splot_core::in_scope!(simd, {
@@ -158,12 +131,12 @@ impl DeblockEdge {
         (self.0 >> 16) as u16 as i16
     }
 
-    /// The § 7.17.3 `maxWidthPos` (0 for [`DeblockEdge::NONE`]).
+    /// The § 7.17.3 `maxWidthPos` (0 for `DeblockEdge::NONE`).
     pub const fn max_width_pos(self) -> usize {
         (self.0 >> 32) as u8 as usize
     }
 
-    /// The § 7.17.3 `maxWidthNeg` (0 for [`DeblockEdge::NONE`]).
+    /// The § 7.17.3 `maxWidthNeg` (0 for `DeblockEdge::NONE`).
     pub const fn max_width_neg(self) -> usize {
         (self.0 >> 40) as u8 as usize
     }
@@ -179,9 +152,6 @@ impl DeblockEdge {
     }
 }
 
-/// The rows either side of the edge a chunk must hold: the § 7.17.7.2
-/// cascade of its widest edge reads `maxWidthPos + 1` samples past it, at
-/// least 3, and the `dist2 = 7` stage reads 8.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn chunk_reach(edges: &[DeblockEdge; SEGMENTS]) -> usize {
@@ -195,8 +165,6 @@ fn chunk_reach(edges: &[DeblockEdge; SEGMENTS]) -> usize {
     }
 }
 
-/// The rows either side of the edge a chunk of `reach` can change: every
-/// width of an edge is at most its `maxWidthPos`.
 #[cfg(target_arch = "x86_64")]
 const fn chunk_writes(reach: usize) -> usize {
     match reach {
@@ -224,14 +192,9 @@ pub(crate) fn deblock_vertical_edges<T: ReconSample>(
     )
 }
 
-/// Filters the vertical edges (§ 7.17.1 pass 0) of `edges.len()` segments
-/// stacked down one column using caller-selected `backend`.
-///
+/// Filters the vertical edges (§ 7.17.1 pass 0) of `edges.len()` segments stacked down one column using caller-selected `backend`.
 /// # Errors
-/// [`ReconError::SampleTypeUnsupportedBitDepth`] when `T` cannot hold
-/// `bit_depth`, [`ReconError::StrideTooSmall`] when a row is narrower than
-/// the 16 samples one edge spans, and [`ReconError::InvalidBounds { context: "DeblockFilterLineTooShort" }`]
-/// when a row's 16 samples leave its row or `samples`.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn deblock_vertical_edges_with<T: ReconSample>(
     backend: SimdBackend,
     samples: &mut [T],
@@ -252,14 +215,9 @@ pub fn deblock_vertical_edges_with<T: ReconSample>(
     )
 }
 
-/// Filters a vertical edge band over `live.len()` columns 4 samples apart
-/// using caller-selected `backend`.
-///
+/// Filters a vertical edge band over `live.len()` columns 4 samples apart using caller-selected `backend`.
 /// # Errors
-/// As [`deblock_vertical_edges_with`], for every column, and
-/// [`ReconError::InvalidBounds { context: "DeblockFilterLineTooShort" }`] when `edges` holds fewer
-/// segments than the columns name or a row of `live` columns overlaps the
-/// next.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[expect(clippy::too_many_arguments)]
 pub fn deblock_vertical_edge_band_with<T: ReconSample>(
     backend: SimdBackend,
@@ -316,8 +274,6 @@ pub fn deblock_vertical_edge_band_with<T: ReconSample>(
     Ok(())
 }
 
-/// [`deblock_vertical_edge_band_with`] through [`run`], one live column at a
-/// time, sharing a single SIMD dispatch across the whole band.
 fn band<E: EdgeSample>(
     backend: SimdBackend,
     samples: &mut [E],
@@ -355,12 +311,9 @@ pub(crate) fn deblock_horizontal_edges<T: ReconSample>(
     )
 }
 
-/// Filters the horizontal edges (§ 7.17.1 pass 1) of `edges.len()` segments
-/// side by side along one row using caller-selected `backend`.
-///
+/// Filters the horizontal edges (§ 7.17.1 pass 1) of `edges.len()` segments side by side along one row using caller-selected `backend`.
 /// # Errors
-/// As [`deblock_vertical_edges_with`], with [`ReconError::StrideTooSmall`] when a
-/// row is narrower than the run's columns.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn deblock_horizontal_edges_with<T: ReconSample>(
     backend: SimdBackend,
     samples: &mut [T],
@@ -424,19 +377,15 @@ fn too_short(_boundary: usize, _len: usize) -> ReconError {
     }
 }
 
-/// Sample storage the chunk kernels filter in place.
 trait EdgeSample: Copy + Default {
     fn load16<S: Simd>(simd: S, samples: &[Self], at: usize) -> i16x16<S>;
     fn store16<S: Simd>(simd: S, samples: &mut [Self], at: usize, values: i16x16<S>);
-    /// `s[-4..4]` of each of `lines` across a vertical edge, one vector per
-    /// `j` with one lane per line.
     fn load_columns<S: Simd>(
         simd: S,
         samples: &[Self],
         stride: usize,
         lines: &[usize; 8],
     ) -> [i16x8<S>; 8];
-    /// Stores `columns` back as [`EdgeSample::load_columns`] loaded them.
     fn store_columns<S: Simd>(
         simd: S,
         samples: &mut [Self],
@@ -447,7 +396,7 @@ trait EdgeSample: Copy + Default {
 }
 
 impl EdgeSample for u8 {
-    #[expect(clippy::inline_always, reason = "measured deblock hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn load16<S: Simd>(simd: S, samples: &[Self], at: usize) -> i16x16<S> {
         let bytes = fearless_simd::u8x16::from_slice(simd, &samples[at..at + LANES]);
@@ -455,7 +404,7 @@ impl EdgeSample for u8 {
         simd.combine_u16x8(low, high).bitcast()
     }
 
-    #[expect(clippy::inline_always, reason = "measured deblock hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn store16<S: Simd>(simd: S, samples: &mut [Self], at: usize, values: i16x16<S>) {
         let (low, high) = simd.split_u16x16(values.bitcast());
@@ -463,7 +412,7 @@ impl EdgeSample for u8 {
             .store_slice(&mut samples[at..at + LANES]);
     }
 
-    #[expect(clippy::inline_always, reason = "measured deblock hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn load_columns<S: Simd>(
         simd: S,
@@ -488,7 +437,7 @@ impl EdgeSample for u8 {
         out
     }
 
-    #[expect(clippy::inline_always, reason = "measured deblock hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn store_columns<S: Simd>(
         simd: S,
@@ -520,9 +469,7 @@ impl EdgeSample for u8 {
     }
 }
 
-/// `s[-4..4]` of lines `pair[0]` and `pair[1]` across a vertical edge as one
-/// vector.
-#[expect(clippy::inline_always, reason = "measured deblock hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn line_pair<S: Simd>(simd: S, samples: &[u8], stride: usize, pair: [usize; 2]) -> u8x16<S> {
     let mut bytes = [0; LANES];
@@ -534,13 +481,13 @@ fn line_pair<S: Simd>(simd: S, samples: &[u8], stride: usize, pair: [usize; 2]) 
 }
 
 impl EdgeSample for u16 {
-    #[expect(clippy::inline_always, reason = "measured deblock hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn load16<S: Simd>(simd: S, samples: &[Self], at: usize) -> i16x16<S> {
         u16x16::from_slice(simd, &samples[at..at + LANES]).bitcast()
     }
 
-    #[expect(clippy::inline_always, reason = "measured deblock hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn store16<S: Simd>(_simd: S, samples: &mut [Self], at: usize, values: i16x16<S>) {
         values
@@ -548,7 +495,7 @@ impl EdgeSample for u16 {
             .store_slice(&mut samples[at..at + LANES]);
     }
 
-    #[expect(clippy::inline_always, reason = "measured deblock hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn load_columns<S: Simd>(
         simd: S,
@@ -564,7 +511,7 @@ impl EdgeSample for u16 {
         portable::transpose8(simd, rows)
     }
 
-    #[expect(clippy::inline_always, reason = "measured deblock hot path")]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn store_columns<S: Simd>(
         simd: S,
@@ -582,8 +529,6 @@ impl EdgeSample for u16 {
     }
 }
 
-/// Runs the `count` validated segments `edges[k * edge_stride]`, `k <
-/// count`, in chunks of [`SEGMENTS`] under an already-active SIMD token.
 #[inline]
 fn run_with_simd<S: Simd, E: EdgeSample, const VERTICAL: bool>(
     simd: S,
@@ -646,9 +591,6 @@ fn dispatch_u16_chunk<const VERTICAL: bool>(
     });
 }
 
-/// Runs the `count` validated segments `edges[k * edge_stride]`, `k <
-/// count`, in chunks of [`SEGMENTS`]. A last partial chunk filters a copy of
-/// its window, so no load or store leaves the run.
 #[inline]
 fn run_chunks<E: EdgeSample, const VERTICAL: bool>(
     samples: &mut [E],
@@ -706,9 +648,6 @@ fn run_chunks<E: EdgeSample, const VERTICAL: bool>(
     }
 }
 
-/// Where window row `line` of a partial chunk at `origin` copies from: a
-/// whole 16-sample line across a vertical edge, or the run's `lines` columns
-/// of one row across a horizontal one. Rows past the run copy nothing.
 const fn window_line<const VERTICAL: bool>(
     origin: usize,
     stride: usize,
@@ -726,9 +665,6 @@ const fn window_line<const VERTICAL: bool>(
     }
 }
 
-/// The portable chunk: decides the four segments on one vector of their
-/// first and last lines, then filters eight lines at a time across the
-/// widest width chosen, storing back the lines of a half that moved.
 #[inline]
 fn portable_chunk<S: Simd, E: EdgeSample, const VERTICAL: bool>(
     simd: S,
@@ -769,9 +705,6 @@ fn portable_chunk<S: Simd, E: EdgeSample, const VERTICAL: bool>(
     });
 }
 
-/// [`portable_chunk`] for the window from `s[-8]` of the chunk's first line
-/// (vertical edges) or row (horizontal edges), whose widest `maxWidthPos`
-/// is `WIDEST`.
 #[inline(always)]
 fn portable_class<S: Simd, E: EdgeSample, const VERTICAL: bool, const WIDEST: usize>(
     simd: S,
@@ -868,15 +801,9 @@ mod portable {
         CLAMP, DeblockEdge, EdgeSample, LINES, Q_FIRST, REACH, ROWS, SEGMENTS, W_MULT, WIDTHS,
     };
 
-    /// The lines whose samples decide the segments, in the lane order of a
-    /// decision vector: each segment's first line, then each one's last.
     pub(super) const DECISION_LINES: [usize; 8] = [0, 4, 8, 12, 3, 7, 11, 15];
-    /// The chunk's other lines.
     pub(super) const OTHER_LINES: [usize; 8] = [1, 2, 5, 6, 9, 10, 13, 14];
 
-    /// Byte indices that copy each segment's decision word to the lanes of
-    /// [`OTHER_LINES`], then to the lanes of the two halves of a row across a
-    /// horizontal edge (lines `0..8` and `8..16`).
     pub(super) const OTHER_SEGMENTS: [u8; 16] = segments(OTHER_LINES);
     pub(super) const HALF_SEGMENTS: [[u8; 16]; 2] = [
         segments([0, 1, 2, 3, 4, 5, 6, 7]),
@@ -893,8 +820,6 @@ mod portable {
         words(segments)
     }
 
-    /// Byte indices that pick each lane's 16-bit word from a vector by the
-    /// word index `words[lane]`.
     const fn words(words: [usize; 8]) -> [u8; 16] {
         let mut bytes = [0; 16];
         let mut byte = 0;
@@ -905,11 +830,8 @@ mod portable {
         bytes
     }
 
-    /// The [`DECISION_LINES`] of the two halves of a row of 16 lines.
     const SIDES: [u8; 16] = words(DECISION_LINES);
 
-    /// The bytes of the four packed edges that set decision word `w` to
-    /// bytes `low` and `high` of edge `w % 4`; byte 7 of an edge is zero.
     const fn field(low: u8, high: u8) -> [u8; 16] {
         let mut bytes = [0; 16];
         let mut byte = 0;
@@ -921,8 +843,6 @@ mod portable {
         bytes
     }
 
-    /// `W_Mult[w - 1] * w * 64` and `W_Mult[w - 1] * 64` by compressed width
-    /// index: the ramp weight of row 0 and its step outwards.
     const START: [i16; 8] = ramp_table(true);
     const STEP: [i16; 8] = ramp_table(false);
 
@@ -938,33 +858,21 @@ mod portable {
         table
     }
 
-    /// A ramp step of each lane: `(delta * weight + (1 << 16)) >> 17`.
     pub(super) trait Step<S: Simd>: Fn(S, i16x8<S>, i16x8<S>) -> i16x8<S> + Copy {}
 
     impl<S: Simd, F: Fn(S, i16x8<S>, i16x8<S>) -> i16x8<S> + Copy> Step<S> for F {}
 
-    /// The [`Step`] of any level, from the high half of the product.
-    #[expect(
-        clippy::inline_always,
-        reason = "keeps the portable lanes in registers"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn ramp_step<S: Simd>(simd: S, delta: i16x8<S>, weight: i16x8<S>) -> i16x8<S> {
         let (low, high) = simd.widening_mul_i16x8(delta, weight);
         (simd.unzip_high_i16x8(low.bitcast(), high.bitcast()) + 1) >> 1
     }
 
-    /// The § 7.17.7.1 ramp inputs of the four segments, one word each in a
-    /// decision vector: `qThrClamp`, then the weights of row 0 and their
-    /// steps, current side then previous.
     pub(super) struct Ramp<S: Simd>(pub(super) [i16x8<S>; 5]);
 
     impl<S: Simd> Ramp<S> {
-        /// The ramp over lanes whose segment words `pattern` picks.
-        #[expect(
-            clippy::inline_always,
-            reason = "keeps the portable lanes in registers"
-        )]
+        #[expect(clippy::inline_always)]
         #[inline(always)]
         pub(super) fn spread(&self, simd: S, pattern: &[u8; 16]) -> [i16x8<S>; 5] {
             let pattern = u8x16::from_slice(simd, pattern);
@@ -978,10 +886,7 @@ mod portable {
         }
     }
 
-    #[expect(
-        clippy::inline_always,
-        reason = "keeps the portable lanes in registers"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn transpose8<S: Simd>(simd: S, x: [i16x8<S>; 8]) -> [i16x8<S>; 8] {
         let a = [
@@ -1016,12 +921,7 @@ mod portable {
         ]
     }
 
-    /// The 8x8 byte transpose of lines packed `[l0 | l2]`, `[l1 | l3]`,
-    /// `[l4 | l6]`, `[l5 | l7]`, as columns packed `[c0 | c1]` .. `[c6 | c7]`.
-    #[expect(
-        clippy::inline_always,
-        reason = "keeps the portable lanes in registers"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn transpose_bytes<S: Simd>(simd: S, [a, b, c, d]: [u8x16<S>; 4]) -> [u8x16<S>; 4] {
         let quads = |x: u8x16<S>, y: u8x16<S>| {
@@ -1041,13 +941,7 @@ mod portable {
         ]
     }
 
-    /// Loads `lines` across a vertical edge into `rows`: row `REACH + j`
-    /// holds `s[j]` of each line, over `s[-8..8]` when `wide`, else over
-    /// `s[-4..4]` (the other rows are left as they were).
-    #[expect(
-        clippy::inline_always,
-        reason = "keeps the portable lanes in registers"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn load_lines<S: Simd, E: EdgeSample>(
         simd: S,
@@ -1077,11 +971,7 @@ mod portable {
         }
     }
 
-    /// Stores `rows` back to `lines` as [`load_lines`] loaded them.
-    #[expect(
-        clippy::inline_always,
-        reason = "keeps the portable lanes in registers"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn store_lines<S: Simd, E: EdgeSample>(
         simd: S,
@@ -1107,11 +997,7 @@ mod portable {
         }
     }
 
-    /// The [`DECISION_LINES`] of a row of 16 lines split into halves.
-    #[expect(
-        clippy::inline_always,
-        reason = "keeps the portable lanes in registers"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn sides<S: Simd>(simd: S, low: i16x8<S>, high: i16x8<S>) -> i16x8<S> {
         let pattern = u8x16::from_slice(simd, &SIDES);
@@ -1119,14 +1005,7 @@ mod portable {
             .bitcast()
     }
 
-    /// Whether no line whose rows across the edge are `rows` (row `REACH + j`
-    /// is `s[j]` of every line) can move: § 7.17.7.1 rounds every ramp step
-    /// to zero when `|p1 - q1 + 3 * (q0 - p0)| <= 2`, as `W_Mult[w - 1] * w`
-    /// stays below 128.
-    #[expect(
-        clippy::inline_always,
-        reason = "keeps the portable lanes in registers"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn still<S: Simd>(simd: S, rows: &[i16x8<S>; ROWS]) -> bool {
         let s = |j: usize| rows[REACH - 2 + j];
@@ -1134,12 +1013,7 @@ mod portable {
         !simd.any_true_mask16x8(inner.simd_gt(i16x8::splat(simd, 2)))
     }
 
-    /// Looks the 8-entry `table` up by the compressed width index in each
-    /// word of `index`.
-    #[expect(
-        clippy::inline_always,
-        reason = "keeps the portable lanes in registers"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn lookup<S: Simd>(simd: S, table: &[i16; 8], index: i16x8<S>) -> i16x8<S> {
         let bytes = (index * 0x0202 + 0x0100).bitcast::<u8x16<S>>();
@@ -1147,14 +1021,7 @@ mod portable {
         simd.swizzle_dyn_within_blocks_u8x16(table, bytes).bitcast()
     }
 
-    /// The § 7.17.7.2 widths of the four segments whose decision vectors are
-    /// `sides`: vector `REACH + j` holds `s[j]` of every [`DECISION_LINES`]
-    /// line, over `s[-n..n]`, `n = Clip3(3, 8, widest + 1)`. Returns the widest
-    /// width chosen and the segments' [`Ramp`], or `None` when every width is 0.
-    #[expect(
-        clippy::inline_always,
-        reason = "keeps the portable lanes in registers"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn decide<S: Simd>(
         simd: S,
@@ -1276,14 +1143,7 @@ mod portable {
         })
     }
 
-    /// Filters the lines of `N` halves whose sample rows across the edge are
-    /// `halves` (row `REACH + j` is `s[j]` of every line) over
-    /// `s[-width..width]` by their [`Ramp::spread`]. Returns `false`, having
-    /// changed nothing, when no line moves.
-    #[expect(
-        clippy::inline_always,
-        reason = "keeps the portable lanes in registers"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn filter<S: Simd, const WIDEST: usize, const N: usize>(
         simd: S,
@@ -1357,9 +1217,6 @@ mod neon {
     use fearless_simd::{Neon, SimdInto, i16x8};
 
     fearless_simd::kernel!(
-        /// The [`super::portable::Step`] as `sqdmulh` and a rounding shift by
-        /// 2: `2 * delta * weight` fits in `i32`, so `sqdmulh` is exactly
-        /// `delta * weight >> 15`, and `(x + 2) >> 2` of it is the step.
         #[inline(always)]
         pub(super) fn ramp_step(
             token: Neon,
@@ -1382,8 +1239,6 @@ mod avx2 {
     use super::{CLAMP, Q_FIRST, RAMP, REACH, ROWS};
 
     kernel!(
-        /// The § 7.17.7.2 `(derivS + derivT + 1) >> 1` of each segment's
-        /// first and last line, over the segment's lanes.
         #[inline(always)]
         fn segment_mean(token: Avx2, x: __m256i) -> __m256i {
             let first = _mm256_setr_epi8(
@@ -1399,8 +1254,6 @@ mod avx2 {
     );
 
     kernel!(
-        /// One field of each packed edge over its segment's lanes: bytes
-        /// `low` and `high` of the edge, `high < 0` reading zero.
         #[inline(always)]
         fn field(token: Avx2, packed: __m256i, low: i8, high: i8) -> __m256i {
             let (low2, high2) = (low + 8, if high < 0 { high } else { high + 8 });
@@ -1414,7 +1267,6 @@ mod avx2 {
     );
 
     kernel!(
-        /// Looks `values` up in each lane by the byte pair `bytes` holds.
         #[inline(always)]
         fn table(token: Avx2, values: [i16; 8], bytes: __m256i) -> __m256i {
             let table = _mm256_setr_epi16(
@@ -1427,7 +1279,6 @@ mod avx2 {
     );
 
     kernel!(
-        /// The [`table`] byte pairs of a compressed width index.
         #[inline(always)]
         fn table_bytes(token: Avx2, index: __m256i) -> __m256i {
             _mm256_add_epi16(
@@ -1437,13 +1288,6 @@ mod avx2 {
         }
     );
 
-    /// Filters the chunk whose sample rows across the edge are `$rows`: row
-    /// `REACH + j` holds `s[j]` of every line. Rows past `$reach` either side
-    /// are neither read nor written. Evaluates to `false`, having changed
-    /// nothing, when no line can move: § 7.17.7.1 rounds a ramp step to zero
-    /// below `|deltaM2 * W_Mult[w - 1] * w| = 1024`, which needs
-    /// `|p1 - q1 + 3 * (q0 - p0)| > 3` at width 1 and `> 2` otherwise. A macro rather than a kernel so that the
-    /// rows stay in registers in each kernel that loads them.
     macro_rules! filter_rows {
         ($token:ident, $rows:ident, $packed:expr, $reach:expr) => {{
             let token = $token;
@@ -1593,7 +1437,6 @@ mod avx2 {
     );
 
     kernel!(
-        /// Stores the 16 lanes of `x` clipped to `0..=max`.
         #[inline(always)]
         fn store_u16(token: Avx2, samples: &mut [u16], at: usize, x: __m256i, max: __m256i) {
             let clipped = _mm256_min_epi16(_mm256_max_epi16(x, _mm256_setzero_si256()), max);
@@ -1601,8 +1444,6 @@ mod avx2 {
         }
     );
 
-    /// One chunk kernel: filters the four horizontal-edge segments at
-    /// `first` whose widest edge needs `$reach` rows either side.
     macro_rules! chunk_kernel {
         ($name:ident, $reach:expr) => {
             kernel!(
@@ -1641,7 +1482,6 @@ mod avx2 {
         };
     }
 
-    /// The horizontal-edge chunk kernels over `u16` storage, by reach.
     #[inline]
     pub(super) fn horizontal_u16(
         token: fearless_simd::Avx2,

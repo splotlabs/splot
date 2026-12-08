@@ -12,10 +12,11 @@ use crate::test_support::decoded_frame;
 fn next_luma(ring: &InflightRing, info: DecodedFrameInfo) -> *const u8 {
     let mut planes =
         splot_recon::FramePlaneSamples::default().with_pool(Some(ring.buffers.planes()));
-    splot_recon::CurrentFrameWorkspace::<u8>::new_recycled_from(
+    splot_recon::CurrentFrameWorkspace::<u8>::new_recycled_for_frame(
         info,
         ring.buffers.kernels(),
         &mut planes,
+        false,
     )
     .expect("workspace")
     .samples(splot_recon::PlaneId::Y)
@@ -441,10 +442,11 @@ fn retired_publications_keep_their_identity_and_exclude_direct_readers() {
     let info = decoded_frame(8, 8).info();
     let mut planes = splot_recon::FramePlaneSamples::default();
     let workspace = |planes: &mut splot_recon::FramePlaneSamples<u8>| {
-        splot_recon::CurrentFrameWorkspace::new_recycled_from(
+        splot_recon::CurrentFrameWorkspace::new_recycled_for_frame(
             info,
             splot_recon::KernelSelection::default(),
             planes,
+            false,
         )
         .unwrap()
     };

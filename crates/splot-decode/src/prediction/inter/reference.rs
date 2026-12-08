@@ -2,11 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Reference-sample access for AV2 § 7.13.3 inter prediction.
-//!
-//! Feature tracking: `INFRA-DECODE-FRAME-PIPELINING`.
-//!
-//! [`ReferenceSamples`] reads either a settled [`DecodedFrame`] or a still-filtering
-//! frame's published prefix, fail-closed against the last reachable row.
 
 use splot_core::span::ByteOffset;
 use splot_recon::{
@@ -26,7 +21,6 @@ const SUBPEL_TAP_REACH: i64 = 4;
 const WARP_ROW_REACH: i64 = 7;
 const COMPOUND_REFINE_REACH: i32 = 8;
 
-/// How far down each plane of a partially published frame its samples are final.
 #[derive(Clone, Copy, Debug)]
 struct PublishedRows {
     luma: u32,
@@ -34,7 +28,6 @@ struct PublishedRows {
 }
 
 impl PublishedRows {
-    /// Saturates at `u32::MAX`, past every AV2 plane height.
     fn new(luma: usize, chroma: usize) -> Self {
         let rows = |rows: usize| u32::try_from(rows).unwrap_or(u32::MAX);
         Self {
@@ -43,7 +36,6 @@ impl PublishedRows {
         }
     }
 
-    /// The published rows of `plane`.
     const fn of(self, plane: PlaneId) -> usize {
         (if matches!(plane, PlaneId::Y) {
             self.luma
@@ -53,10 +45,8 @@ impl PublishedRows {
     }
 }
 
-/// Which storage a reference frame's samples currently live in.
 #[derive(Clone, Copy, Debug)]
 enum SampleSource<'a, T: ReconSample> {
-    /// The frame has settled into its slot.
     Frozen(&'a DecodedFrame<T>),
     Publishing(PublishedStorage<'a, T>, PublishedRows),
     #[cfg(test)]
@@ -72,7 +62,6 @@ pub struct ReferenceSamples<'a, T: ReconSample> {
 }
 
 impl<'a, T: ReconSample> ReferenceSamples<'a, T> {
-    /// Reads a settled reference frame, every row of which is final.
     fn settled_with(frame: &'a DecodedFrame<T>, scalings: &'a [PlaneScaling; 2]) -> Self {
         let source = SampleSource::Frozen(frame);
         #[cfg(test)]
@@ -87,14 +76,11 @@ impl<'a, T: ReconSample> ReferenceSamples<'a, T> {
         Box::leak(Box::new(scalings))
     }
 
-    /// Reads a settled reference frame against a current frame of its own
-    /// coded size.
     #[cfg(test)]
     pub(crate) fn settled(frame: &'a DecodedFrame<T>) -> Self {
         Self::settled_with(frame, Self::leaked_scalings(frame.info()))
     }
 
-    /// Reads the published prefix of a still-filtering reference frame.
     fn publishing_with(published: &PublishedFrame<'a, T>, scalings: &'a [PlaneScaling; 2]) -> Self {
         Self {
             source: SampleSource::Publishing(
@@ -105,26 +91,20 @@ impl<'a, T: ReconSample> ReferenceSamples<'a, T> {
         }
     }
 
-    /// Reads a still-filtering reference frame against a current frame of its
-    /// own coded size.
     #[cfg(test)]
     pub(crate) fn publishing(published: &PublishedFrame<'a, T>) -> Self {
         Self::publishing_with(published, Self::leaked_scalings(published.storage().info()))
     }
 
-    /// The same samples read through other per-frame `scalings`.
     pub(crate) const fn with_scalings(self, scalings: &'a [PlaneScaling; 2]) -> Self {
         Self { scalings, ..self }
     }
 
-    /// The frame-constant § 7.13.3.18 scaling of `plane` against the current
-    /// frame, before a block position and motion vector apply.
     #[inline]
     pub(crate) fn scaling(self, plane: PlaneId) -> &'a PlaneScaling {
         &self.scalings[usize::from(plane != PlaneId::Y)]
     }
 
-    /// Returns the reference frame's decoded geometry.
     pub(crate) fn info(self) -> DecodedFrameInfo {
         match self.source {
             SampleSource::Frozen(frame) => frame.info(),
@@ -157,8 +137,6 @@ impl<'a, T: ReconSample> ReferenceSamples<'a, T> {
         }
     }
 
-    /// [`Self::plane_view`] of a settled reference, which needs no row bound;
-    /// `None` for a publishing reference or a missing plane.
     #[inline]
     pub(crate) fn settled_plane_view(self, plane: PlaneId) -> Option<PlaneSlice<'a, T>> {
         let SampleSource::Frozen(frame) = self.source else {
@@ -167,7 +145,6 @@ impl<'a, T: ReconSample> ReferenceSamples<'a, T> {
         PlaneSlice::of_plane(frame.plane(plane)?)
     }
 
-    /// [`Self::plane_view`] through the published-row check.
     pub(super) fn banded_plane_view(
         self,
         plane: PlaneId,
@@ -221,12 +198,10 @@ fn ensure_published(
     Err(unpublished_rows(offset))
 }
 
-/// Last reference row § 7.13.3.18 subpel prediction reads for `params`.
 pub(crate) fn subpel_last_reference_row(params: &SubpelPredictParams) -> i32 {
     subpel_last_row(params.start_y, params.step_y, params.h, params.last_y)
 }
 
-/// Last reference row a § 7.13.3.18 subpel read reaches from vertical scaling alone.
 pub(crate) fn subpel_last_row(start_y: i32, step_y: i32, height: usize, last_y: i32) -> i32 {
     let span = i64::from(step_y) * (height.saturating_sub(1) as i64);
     let last = (i64::from(start_y).saturating_add(span) >> SCALE_SUBPEL_BITS)
@@ -234,14 +209,12 @@ pub(crate) fn subpel_last_row(start_y: i32, step_y: i32, height: usize, last_y: 
     last.min(i64::from(last_y)).max(0) as i32
 }
 
-/// Last reference row a § 7.13.3.16 compound plane prediction reads (including refine-MV/optflow reach).
 pub(crate) fn compound_last_row(start_y: i32, step_y: i32, height: usize, last_y: i32) -> i32 {
     let reach = ((i64::from(COMPOUND_REFINE_REACH) * i64::from(step_y)) >> SCALE_SUBPEL_BITS) + 1;
     (i64::from(subpel_last_row(start_y, step_y, height, last_y)).saturating_add(reach))
         .clamp(0, i64::from(last_y).max(0)) as i32
 }
 
-/// Last reference row an unscaled § 7.13.3.19/20 warped plane prediction reads.
 pub(crate) fn warp_last_row(
     warp_params: [i32; 6],
     (plane_x, plane_y, block_w, block_h): (usize, usize, usize, usize),
@@ -267,9 +240,6 @@ pub(crate) fn warp_last_row(
         .clamp(0, i64::from(last_y).max(0)) as i32
 }
 
-/// The last reference row one warped plane prediction reads, or [`ALL_ROWS`]
-/// when § 7.13.3.20 resamples a scaled reference through the § 7.13.3.18
-/// scaling, which [`warp_last_row`]'s corner projection does not bound.
 pub(crate) fn warp_plane_last_row(
     warp_params: [i32; 6],
     plane_rect: (usize, usize, usize, usize),
@@ -284,10 +254,6 @@ pub(crate) fn warp_plane_last_row(
 }
 
 /// A borrow of one reference slot's samples, held for one block's reads.
-///
-/// A still-filtering frame lends the rows below the watermark it published
-/// when the borrow was taken; the borrow takes no lock, so it may live across
-/// that frame's later stripes and its freeze.
 #[derive(Clone, Copy)]
 pub enum HeldFrameSamples<'a, T: ReconSample> {
     /// The slot has settled; every row is final.
@@ -297,8 +263,7 @@ pub enum HeldFrameSamples<'a, T: ReconSample> {
 }
 
 impl<'a, T: ReconSample> HeldFrameSamples<'a, T> {
-    /// Resolves the held borrow into the samples blocks read, with the
-    /// reference's per-frame `scalings`.
+    /// Resolves the held borrow into the samples blocks read, with the reference's per-frame `scalings`.
     pub fn samples(self, scalings: &'a [PlaneScaling; 2]) -> ReferenceSamples<'a, T> {
         match self {
             Self::Settled(frame) => ReferenceSamples::settled_with(frame, scalings),
@@ -347,11 +312,6 @@ fn unpublished_rows(offset: ByteOffset) -> crate::error::DecodeError {
 static FORCE_BANDED_READS: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// Reads settled frames through the banded path, with the whole frame published.
-///
-/// The forced band changes no sample: it drives the same storage, geometry, and
-/// admission check a pipelined read takes, with a watermark that admits every
-/// row. Concurrent decodes therefore stay byte-identical while it is set.
 #[cfg(test)]
 pub(crate) fn set_forced_banded_reads(enabled: bool) {
     FORCE_BANDED_READS.store(enabled, core::sync::atomic::Ordering::Relaxed);

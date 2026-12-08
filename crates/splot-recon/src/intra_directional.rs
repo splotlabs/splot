@@ -29,10 +29,8 @@ impl IntraCardinalDirection {
 }
 
 /// Writes AV2 §7.13.2.8 pAngle 90/180 prediction into caller storage.
-///
 /// # Errors
-/// Returns [`ReconError`] for invalid sample type/bit depth, missing or wrong-length edges,
-/// out-of-range samples, or short output buffer.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn predict_intra_cardinal_directional_rect_into<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
@@ -76,8 +74,6 @@ pub fn predict_intra_cardinal_directional_rect_into<T: ReconSample>(
     Ok(())
 }
 
-/// Writes `height` rows of `N` samples `stride` apart: each a copy of the
-/// above edge when `vertical`, else its row's left edge sample repeated.
 fn write_cardinal_rows<T: Copy, const N: usize>(
     vertical: bool,
     edge: &[T],

@@ -24,8 +24,17 @@ fn reference<T: ReconSample>(
             .map(|i| T::try_from_u16(((i * seed + salt * 7 + i / 5) % (max + 1)) as u16).unwrap())
             .collect()
     };
-    let clen = w.div_ceil(1 << format.subsampling_x()) * h.div_ceil(1 << format.subsampling_y());
-    frame_for(bd, format, w, h, mk(w * h, 1), mk(clen, 2), mk(clen, 3))
+    let chroma_len =
+        w.div_ceil(1 << format.subsampling_x()) * h.div_ceil(1 << format.subsampling_y());
+    frame_for(
+        bd,
+        format,
+        w,
+        h,
+        mk(w * h, 1),
+        mk(chroma_len, 2),
+        mk(chroma_len, 3),
+    )
 }
 
 fn predict<T: ReconSample + Send>(

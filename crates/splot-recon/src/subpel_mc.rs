@@ -8,8 +8,6 @@ use crate::format::{BitDepth, ReconSample};
 use crate::views::PlaneSlice;
 use splot_core::simd::SimdBackend;
 
-/// Expands `$body` with `$row` bound to each listed index below `$rows`, a
-/// constant, so a kernel's rows or ring phases unroll.
 #[cfg_attr(not(target_arch = "aarch64"), allow(unused_macros))]
 macro_rules! unroll {
     ($row:ident < $rows:expr, [$($n:literal)*] => $body:block) => {
@@ -73,7 +71,7 @@ const NUM_PHASES: usize = 16;
 const NUM_FILTER_TYPES: usize = 6;
 const SMALL_BLOCK_DIM: u32 = 4;
 
-/// AV2 § 7.13.3.18 `Subpel_Filters[6][16][8]` interpolation-filter coefficients.
+/// AV2 § 7.13.3.18 `Subpel_Filters6`8` interpolation-filter coefficients.
 pub const SUBPEL_FILTERS: [[[i32; NUM_TAPS]; NUM_PHASES]; NUM_FILTER_TYPES] = [
     [
         [0, 0, 0, 128, 0, 0, 0, 0],
@@ -251,17 +249,14 @@ pub struct SubpelPredictParams {
 }
 
 impl SubpelPredictParams {
-    /// `[firstX, firstY, lastX, lastY]`.
     const fn bounds(&self) -> [i32; 4] {
         [self.first_x, self.first_y, self.last_x, self.last_y]
     }
 }
 
-/// An unscaled block's § 7.13.3.18 1/1024-sample start `[x, y]` and clip
-/// bounds `[firstX, firstY, lastX, lastY]`.
+/// An unscaled block's § 7.13.3.18 1/1024-sample start `x, y` and clip bounds `firstX, firstY, lastX, lastY`.
 pub type CellPlacement = ([i32; 2], [i32; 4]);
 
-/// The maximum supported block dimension (the AV2 256x256 super-block side).
 const MAX_BLOCK_DIM: usize = 256;
 
 #[cfg(test)]
@@ -285,9 +280,8 @@ pub(crate) fn subpel_predict_block_into<T: ReconSample>(
 }
 
 /// Writes one single-reference prediction into contiguous `u16` storage using `backend`.
-///
 /// # Errors
-/// Returns parameter, stride, or buffer-length errors before writing.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn subpel_predict_block_into_with<T: ReconSample>(
     backend: SimdBackend,
     reference: &PlaneSlice<'_, T>,
@@ -314,9 +308,8 @@ pub(crate) fn subpel_predict_block_strided_into<T: ReconSample, O: ReconSample>(
 }
 
 /// Writes one single-reference prediction into row-strided `O` storage using `backend`.
-///
 /// # Errors
-/// Returns parameter, sample-type, stride, or buffer-length errors before writing.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
 pub fn subpel_predict_block_strided_into_with<T: ReconSample, O: ReconSample>(
     backend: SimdBackend,
@@ -376,7 +369,6 @@ pub fn subpel_predict_block_strided_into_with<T: ReconSample, O: ReconSample>(
     Ok(())
 }
 
-/// Rejects a strided output shorter than the `w x h` prediction rectangle.
 fn validate_output_len(
     params: &SubpelPredictParams,
     len: usize,
@@ -442,9 +434,8 @@ pub(crate) fn subpel_predict_block_compound_intermediate_into<
 }
 
 /// Writes one compound intermediate predictor into strided storage using `backend`.
-///
 /// # Errors
-/// Returns parameter, stride, or buffer-length errors before writing.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn subpel_predict_block_compound_intermediate_into_with<
     T: ReconSample,
     P: CompoundPredictor,
@@ -475,13 +466,12 @@ pub fn subpel_predict_block_compound_intermediate_into_with<
     Ok(())
 }
 
-/// A § 7.13.3.18 compound predictor sample: `i32` at every bit depth, or
-/// `i16` for eight-bit references, whose predictors span `-5132..=9212`.
+/// A § 7.13.3.18 compound predictor sample: `i32` at every bit depth, or `i16` for eight-bit references, whose predictors span `-5132..=9212`.
 pub trait CompoundPredictor: Copy + sealed::Sealed {
     /// `Ok` of `i32` storage, `Err` of `i16` storage.
     #[doc(hidden)]
     fn slice(values: &[Self]) -> core::result::Result<&[i32], &[i16]>;
-    /// [`Self::slice`] of mutable storage.
+    /// `Self::slice` of mutable storage.
     #[doc(hidden)]
     fn slice_mut(values: &mut [Self]) -> core::result::Result<&mut [i32], &mut [i16]>;
 }
@@ -510,7 +500,6 @@ impl CompoundPredictor for i16 {
     }
 }
 
-/// Rejects `i16` compound predictors of a reference that is not eight-bit.
 fn narrow_admitted<T: ReconSample>(
     reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
@@ -524,8 +513,6 @@ fn narrow_admitted<T: ReconSample>(
     })
 }
 
-/// Validates the parameters, the first predictor and the strided output of
-/// a compound-average prediction.
 fn validate_compound_average<P>(
     params: &SubpelPredictParams,
     pred0: &[P],
@@ -548,11 +535,9 @@ fn validate_compound_average<P>(
     validate_output_len(params, output_len, output_stride)
 }
 
-/// Produces and blends the second compound predictor into caller-owned strided
-/// `O` output using caller-selected `backend`.
-///
+/// Produces and blends the second compound predictor into caller-owned strided `O` output using caller-selected `backend`.
 /// # Errors
-/// Returns parameter, sample-type, stride, or buffer-length errors before writing.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
 #[expect(clippy::too_many_arguments)]
 pub fn subpel_predict_block_compound_average_strided_into_with<
@@ -642,9 +627,8 @@ pub(crate) fn subpel_predict_block_compound_average_fast_validated_strided_into<
 }
 
 /// Fast compound dispatch for unscaled blocks using `backend`.
-///
 /// # Errors
-/// Returns sample-type, stride, or buffer-length errors before writing.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[doc(hidden)]
 #[inline]
 #[expect(clippy::too_many_arguments)]
@@ -681,7 +665,7 @@ pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
     ))
 }
 
-#[expect(clippy::inline_always, reason = "measured compound hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn compound_windows<T: ReconSample, O: ReconSample>(
     backend: SimdBackend,
@@ -718,9 +702,7 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
 }
 
 std::thread_local! {
-    /// Retained storage of the first compound predictor of a fused pair.
     static COMPOUND_PRED0: std::cell::Cell<Vec<i32>> = const { std::cell::Cell::new(Vec::new()) };
-    /// [`COMPOUND_PRED0`] of eight-bit references.
     static COMPOUND_PRED0_NARROW: std::cell::Cell<Vec<i16>> =
         const { std::cell::Cell::new(Vec::new()) };
 }
@@ -748,12 +730,6 @@ pub(super) fn with_compound_pred0<R>(len: usize, f: impl FnOnce(&mut [i32]) -> R
     COMPOUND_PRED0.with(|slot| with_scratch_slot(slot, len, f))
 }
 
-/// The COMPOUND_AVERAGE, clipped to `bit_depth`, of one unscaled
-/// `size`-square cell, 4 or 8, from each reference's [`CellPlacement`] into
-/// `output` rows `stride` apart, as
-/// [`subpel_predict_block_compound_average_fast_validated_strided_into`]
-/// stores it; `false` without writing for a cell outside the register-cell
-/// subset or an output that cannot hold it.
 #[doc(hidden)]
 #[inline]
 #[cfg(test)]
@@ -807,9 +783,7 @@ pub(crate) fn subpel_compound_cell<T: ReconSample, O: ReconSample>(
     )
 }
 
-/// Whether both blocks have one unscaled shape in `1..=MAX_BLOCK_DIM`, one
-/// bit depth, uninverted clipping ranges and a last column that fits.
-#[expect(clippy::inline_always, reason = "measured TIP compound hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn fast_admitted(params0: &SubpelPredictParams, params1: &SubpelPredictParams) -> bool {
     let unscaled = |params: &SubpelPredictParams| {
@@ -832,8 +806,7 @@ fn fast_admitted(params0: &SubpelPredictParams, params1: &SubpelPredictParams) -
         && unscaled(params1)
 }
 
-/// Clamps § 7.13.3.18 clipping bounds into the plane's readable area.
-#[expect(clippy::inline_always, reason = "measured subpel hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn plane_bounded<T: ReconSample>(
     reference: &PlaneSlice<'_, T>,
@@ -853,7 +826,6 @@ fn plane_bounded<T: ReconSample>(
 }
 
 std::thread_local! {
-    /// Retained storage for the AV2 § 7.13.3.18 `intermediate[r][c]` horizontal pass (`-7161..=23529` fits in `i16`).
     static SUBPEL_INTERMEDIATE: std::cell::Cell<Vec<i16>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
@@ -861,7 +833,7 @@ fn with_subpel_intermediate<R>(len: usize, f: impl FnOnce(&mut [i16]) -> R) -> R
     SUBPEL_INTERMEDIATE.with(|slot| with_scratch_slot(slot, len, f))
 }
 
-#[expect(clippy::inline_always, reason = "measured sub-pel hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn validate_subpel_params(params: &SubpelPredictParams) -> Result<usize> {
     let SubpelPredictParams {

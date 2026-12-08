@@ -12,28 +12,13 @@ use super::{
 use crate::{ReconError, Result};
 use splot_core::simd::SimdBackend;
 
-/// Cells one vector covers.
 const LANES: usize = 16;
-/// Cells across one § 7.20.4 64-sample block.
 const BLOCK_CELLS: u8 = 16;
 
-/// The row stride of the sums [`window_sums`] writes for `cell_cols` cells.
 pub(super) fn sums_stride(cell_cols: usize) -> usize {
     cell_cols.div_ceil(LANES) * LANES
 }
 
-/// The window tx-skip sum of every cell, written into `buffer`; row `r` is
-/// at `r * sums_stride(cell_cols)`.
-///
-/// `get_tx_skip` clips x to `[BlockStartX, BlockEndX]` before `>> 2`, and the
-/// clip commutes with the shift, so the six feature columns of the cell at
-/// grid column `g` read columns `g - 1`, `g`, `g + 1` clipped to its block,
-/// weighted by `x & 3`. Each grid row's weighted column sums are built once
-/// from a run clipped to the span's outer bounds; with `split_blocks`, a
-/// cell on an inner 64-sample block edge takes its own column for the
-/// neighbor outside its block. A cell's sum then adds the rows of its six
-/// feature rows, each clipped to the stripe, then to the tile, which never
-/// decrease down the grid.
 pub(super) fn window_sums<'b, 'g, FT>(
     backend: SimdBackend,
     params: &PcWienerClassifyParams,
@@ -130,8 +115,6 @@ where
     Ok(sums)
 }
 
-/// Writes `cells` at `clipped[pre..]` and replicates its end values over the
-/// rest; `clipped` holds `LANES` bytes of slack past the edge-replicated run.
 #[inline]
 fn replicate_run<S: fearless_simd::Simd>(simd: S, clipped: &mut [u8], pre: usize, cells: &[u8]) {
     let (Some(&first), Some(&last)) = (cells.first(), cells.last()) else {
@@ -168,9 +151,6 @@ fn replicate_run<S: fearless_simd::Simd>(simd: S, clipped: &mut [u8], pre: usize
     }
 }
 
-/// One grid row's weighted column sums from its edge-replicated run
-/// `clipped` (cell `c` at `clipped[c + 1]`); returns whether a value
-/// exceeds 1.
 #[inline]
 fn column_row<S: fearless_simd::Simd>(
     simd: S,
@@ -205,7 +185,6 @@ fn column_row<S: fearless_simd::Simd>(
     any.reduce_max() > 1
 }
 
-/// Sums grid rows `rows` with the weights of the six feature rows they hold.
 #[inline]
 fn add_rows<S: fearless_simd::Simd, const W0: u8, const W1: u8, const W2: u8>(
     simd: S,

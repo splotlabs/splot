@@ -93,13 +93,10 @@ impl<'a, T: ReconSample> TipPrediction<'a, T> {
     }
 }
 
-/// The reference pair and § 7.13.3.2 prediction settings one TIP block reads
-/// through, resolved once so the borrows can be retaken per unit batch.
 #[derive(Clone, Copy, Debug)]
 struct TipReferencePlan {
     past: u32,
     future: Option<u32>,
-    /// The reference lists that name `past` and `future`.
     lists: [i8; 2],
     interpolation_filter: ReconInterpolationFilter,
     blend: mc::CompoundBlend,
@@ -109,16 +106,12 @@ struct TipReferencePlan {
     optflow_sad_threshold: Option<u32>,
 }
 
-/// One TIP block's borrow of its reference pair.
 struct TipHeldReferences<'a, T: ReconSample> {
     past: ReferenceSamples<'a, T>,
-    /// The future reference's samples, absent when it names the past slot.
     future: Option<ReferenceSamples<'a, T>>,
 }
 
 impl TipReferencePlan {
-    /// Borrows the reference pair for one block's prediction units, from the
-    /// row borrows of `row` when the lists have them.
     fn hold<'a, T: ReconSample>(
         &self,
         reference: &'a InterReferenceState<T>,
@@ -145,8 +138,6 @@ impl TipReferencePlan {
 }
 
 impl<'a, T: ReconSample> TipHeldReferences<'a, T> {
-    /// The samples the block's units read, with the per-frame `scalings` of
-    /// the past and the future reference.
     fn prediction(
         &self,
         plan: &TipReferencePlan,
@@ -175,7 +166,6 @@ pub struct TipReconstructScratch {
     tip_units: mc::TipUnits,
 }
 
-/// The TIP output walk's reusable state: one entry per full-width row band.
 #[derive(Debug, Default)]
 pub(crate) struct TipOutputScratch {
     bands: Vec<parking_lot::Mutex<TipOutputBand>>,
@@ -184,8 +174,7 @@ pub(crate) struct TipOutputScratch {
     motion: Option<super::temporal::MotionFieldUnits>,
 }
 
-/// The storage TIP output frames of one decode hand back when they finish,
-/// shared by every TIP work so the frames in flight bound it, not the slots.
+/// The storage TIP output frames of one decode hand back when they finish, shared by every TIP work so the frames in flight bound it, not the slots.
 #[derive(Debug, Default)]
 pub struct TipSpares {
     temporal: parking_lot::Mutex<Vec<TemporalMvContext>>,
@@ -209,8 +198,6 @@ impl TipSpares {
     }
 }
 
-/// One TIP output band's scratch, the motion records it produced and the
-/// surface it predicts into, until the band is committed.
 #[derive(Debug, Default)]
 struct TipOutputBand {
     scratch: TipReconstructScratch,
@@ -435,11 +422,9 @@ pub struct TipFramePlan {
     frame_size: splot_recon::PlaneSize,
     current_order_hint: u32,
     ref_order_hints: [Option<u32>; 2],
-    /// The § 7.13.3.18 scalings of the past and the future reference.
     scalings: [[PlaneScaling; 2]; 2],
 }
 
-/// The § 7.13.3.2 settings one TIP block derives from.
 #[derive(Debug)]
 struct TipBlockPlan {
     plan: TipReferencePlan,
@@ -468,7 +453,6 @@ impl TipBlockPlan {
         )
     }
 
-    /// The whole block predicted with `mvs`, its first unit's candidates.
     const fn batch_unit(&self, mvs: [MotionVector; 2]) -> TipUnit {
         TipUnit {
             rect: self.batch_rect,
@@ -477,7 +461,6 @@ impl TipBlockPlan {
         }
     }
 
-    /// The § 7.22 temporal motion record of the luma rectangle `rect`.
     fn temporal_record(
         &self,
         frame: &TipFramePlan,
@@ -661,8 +644,6 @@ impl TipFramePlan {
     }
 }
 
-/// Fills `unit_mvs` with the § 7.13.3.2 `get_tip_cand` candidates of a
-/// block's units, read at each unit's top-left 8x8 cell.
 fn batch_candidates(
     unit_mvs: &mut Vec<[MotionVector; 2]>,
     plan: &TipBlockPlan,
@@ -688,15 +669,7 @@ fn batch_candidates(
     Ok(())
 }
 
-/// Derives one § 7.13.3.2 TIP block's units and, with `records`, every
-/// unit's § 7.22 temporal record; with `predict`, it also predicts the block
-/// into `sink`.
-///
-/// An optical-flow unit stores its refined motion vectors, a refine-MV unit
-/// its own § 7.13.3.3 refinement (the § 5.20.4 `store_refined_mvs`
-/// `RefineMvs`), and every other unit the § 7.11.3 candidate it was built
-/// with. A compound block goes through the plane pass of `mc::predict_tip_units`;
-/// a single-reference block (§ 7.13.3.1 weight 16) puts each unit.
+/// Derives one § 7.13.3.2 TIP block's units and, with `records`, every unit's § 7.22 temporal record; with `predict`, it also predicts the block into `sink`.
 #[expect(clippy::too_many_arguments)]
 pub fn predict_block_u16(
     backend: splot_core::simd::SimdBackend,
@@ -807,8 +780,6 @@ pub(super) fn predict_block<T: ReconSample>(
     Ok(())
 }
 
-/// Pushes one § 7.22 record per run of a batched row's units with equal stored
-/// vectors: the records `push_merged` would grow unit by unit.
 fn push_batch_records(
     records: &mut Vec<TemporalMotionBlock>,
     plan: &TipBlockPlan,
@@ -843,7 +814,6 @@ fn push_batch_records(
     Ok(())
 }
 
-/// `placed` moved onto `rect`, luma and chroma alike.
 fn rect_placed(placed: &PlacedInterBlock, rect: splot_recon::PlaneRect) -> PlacedInterBlock {
     let mut band = placed.clone();
     band.luma = [rect.x(), rect.y(), rect.width(), rect.height()].map(|v| v as u32);
@@ -851,13 +821,6 @@ fn rect_placed(placed: &PlacedInterBlock, rect: splot_recon::PlaneRect) -> Place
     band
 }
 
-/// Luma rows and columns per § 7.10.6 TIP-as-output prediction band.
-///
-/// The whole frame is one TIP block, so predicting it in one pass sized the
-/// compound scratch at frame scale. Banding keeps that scratch bounded; both
-/// sizes are multiples of both prediction unit sizes and of chroma
-/// subsampling, so a band boundary never splits a unit. A scheduled band is
-/// one motion-field band tall instead, see [`TipOutputStages::init`].
 const TIP_OUTPUT_BAND_LUMA_ROWS: usize = 64;
 
 const TIP_OUTPUT_BAND_LUMA_COLS: usize = 256;
@@ -922,38 +885,21 @@ pub(in crate::prediction::inter) fn reconstruct_output<T: ReconSample>(
     Ok((frame, motion_field))
 }
 
-/// A `TIP_FRAME_AS_OUTPUT` reconstruction split into row-scheduled steps:
-/// [`init`](Self::init) lays out the bands (and projects the whole motion
-/// field for a frame decoded in place), [`project`](Self::project) projects
-/// one motion-field band of a scheduled frame and bounds the reference rows
-/// of the bands in it, [`band`](Self::band) predicts one full-width band
-/// into the frame's own rows and folds its records (a motion-field band
-/// publishes once all its bands folded), and [`finish`](Self::finish) ends
-/// the walk; [`deblock_output`] then runs before the freeze.
 pub(crate) struct TipOutputStages<T: ReconSample> {
     temporal: TemporalMvContext,
     output: TipOutputScratch,
     info: splot_recon::DecodedFrameInfo,
     progress: Arc<crate::pipeline::frame_progress::FrameProgress<T>>,
-    /// The § 7.22 records every band folds in; a scheduled frame publishes
-    /// its field through it band by band.
     motion: super::temporal::MotionFieldUnits,
-    /// The band-by-band § 7.9 projection of a scheduled frame.
     plan: Option<super::super::find_mv_stack::TemporalBandPlan>,
-    /// Bands whose records were folded.
     folded: core::sync::atomic::AtomicUsize,
     placed: PlacedInterBlock,
-    /// Bands per motion-field band, whose records fold into it alone.
     parts: usize,
     band_w: usize,
     offset: ByteOffset,
 }
 
 impl<T: ReconSample> TipOutputStages<T> {
-    /// Projects the references' motion into the frame and lays out its bands.
-    ///
-    /// # Errors
-    /// Returns the header, projection or workspace diagnostic.
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn init(
         backend: splot_core::simd::SimdBackend,
@@ -1154,35 +1100,22 @@ impl<T: ReconSample> TipOutputStages<T> {
         })
     }
 
-    /// The bands the frame predicts, in raster order.
     pub(crate) fn band_count(&self) -> usize {
         self.output.rects.len()
     }
 
-    /// The motion-field bands [`Self::project`] projects one at a time; zero
-    /// when init projected the whole frame.
     pub(crate) fn projected_bands(&self) -> usize {
         self.plan
             .as_ref()
             .map_or(0, super::super::find_mv_stack::TemporalBandPlan::len)
     }
 
-    /// Whether every reference band field band `index` projects from was
-    /// published, so [`Self::project`] may run. § 7.9.8 keeps a projection in
-    /// its source's TMVP row and § 7.10.3 to § 7.10.5 stay inside one TMVP
-    /// unit, so a band reads only the same band of each reference field.
     pub(crate) fn projection_ready(&self, index: usize, reference: &ReferenceMetadata) -> bool {
         self.plan
             .as_ref()
             .is_some_and(|plan| plan.sources_settled(index, &reference.ref_motion_fields))
     }
 
-    /// Projects motion-field band `index` and hands `bounds` the reference
-    /// rows each band in it reads, so a scheduler admits the band once
-    /// those rows are published.
-    ///
-    /// # Errors
-    /// Returns the projection's own diagnostic.
     pub(crate) fn project(
         &self,
         backend: splot_core::simd::SimdBackend,
@@ -1227,8 +1160,6 @@ impl<T: ReconSample> TipOutputStages<T> {
         Ok(())
     }
 
-    /// Folds band `index`'s § 7.22 records into the field, which publishes
-    /// the band's motion-field band once its last band lands.
     fn fold(&self, index: usize, records: &mut Vec<TemporalMotionBlock>) -> Result<()> {
         self.motion.fold_unit(index, records)?;
         records.clear();
@@ -1238,12 +1169,6 @@ impl<T: ReconSample> TipOutputStages<T> {
         Ok(())
     }
 
-    /// Predicts band `index` into the frame's rows it leases and folds its
-    /// records. Bands are disjoint, so any number of them run at once.
-    /// Returns the field of a frame that collects it, with the last band.
-    ///
-    /// # Errors
-    /// Returns the prediction's own diagnostic.
     pub(crate) fn band(
         &self,
         backend: splot_core::simd::SimdBackend,
@@ -1359,11 +1284,6 @@ impl<T: ReconSample> TipOutputStages<T> {
         Ok(())
     }
 
-    /// Ends the walk once every band folded, handing back its scratch.
-    ///
-    /// # Errors
-    /// Returns [`DecodeHeaderStateError::IncompleteTipOutput`] when a band
-    /// did not fold.
     pub(crate) fn finish(self) -> Result<(TipOutputScratch, TemporalMvContext)> {
         let Self {
             temporal,
@@ -1381,10 +1301,6 @@ impl<T: ReconSample> TipOutputStages<T> {
     }
 }
 
-/// Deblocks the TIP unit edges of a frame written whole.
-///
-/// # Errors
-/// Returns the deblock diagnostic.
 pub(crate) fn deblock_output<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,

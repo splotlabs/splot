@@ -51,7 +51,6 @@ pub(crate) const fn mc_planes(pixel_format: PixelFormat) -> [(PlaneId, u32, u32)
 }
 pub const CWP_EQUAL: i16 = 8;
 
-/// The warp samples clipped to `0..=max_sample`; `N` is 16 or 64.
 fn clip_and_pack_warp_samples<T: ReconSample, const N: usize>(
     backend: splot_core::simd::SimdBackend,
     samples: &[i32; N],
@@ -127,7 +126,6 @@ impl McBlockRect {
     }
 }
 
-/// `value.div_ceil(1 << shift)` without a division by a variable.
 const fn ceil_shift(value: usize, shift: u32) -> usize {
     (value >> shift) + (value & ((1 << shift) - 1) != 0) as usize
 }
@@ -369,7 +367,6 @@ pub(crate) struct CompoundMcBlock<'a, T: ReconSample> {
     optflow_sad_threshold: Option<u32>,
 }
 
-/// Stores one block's recycled buffers across calls.
 struct RecycledMcSamples<T: Send + 'static>(Vec<T>);
 impl<T: Send + 'static> RecycledMcSamples<T> {
     fn take() -> Self {
@@ -394,8 +391,6 @@ impl<T: Send + 'static> Drop for RecycledMcSamples<T> {
     }
 }
 
-/// Predicts `block` into `sink`; a compound block that refines its motion
-/// derives it first into a scratch of its own.
 #[cfg(test)]
 pub(crate) fn motion_compensate_inter_block_into<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
@@ -413,7 +408,6 @@ pub(crate) fn motion_compensate_inter_block_into<T: ReconSample>(
     predict_inter_block(backend, sink, &block, offset)
 }
 
-/// Predicts a block that does not refine its motion into `sink`.
 pub(crate) fn predict_inter_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
@@ -522,9 +516,6 @@ pub(crate) fn motion_compensate_single_block_into<T: ReconSample>(
     Ok(())
 }
 
-/// The unscaled § 7.13.3.17 window of `plane` of `rect` moved by `mv`, read
-/// from `reference` within its per-frame § 7.13.3.18 clip region, or `None`
-/// for an empty rectangle.
 #[inline]
 pub(super) fn unscaled_put<T: ReconSample>(
     rect: McBlockRect,
@@ -544,7 +535,6 @@ pub(super) fn unscaled_put<T: ReconSample>(
     })
 }
 
-/// The luma view of `reference` that an unscaled `put` reads.
 #[inline]
 pub(super) fn luma_view<T: ReconSample>(
     reference: ReferenceSamples<'_, T>,
@@ -581,8 +571,6 @@ pub(super) fn grown<V: Copy + Default>(buffer: &mut Vec<V>, len: usize) -> &mut 
     &mut buffer[..len]
 }
 
-/// Runs `predict` directly on `sink`'s contiguous target of `rect`, or stages
-/// into a recycled buffer and writes back when the frame edge clips the target.
 #[inline]
 pub(super) fn write_plane<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
@@ -607,9 +595,6 @@ pub(super) fn write_plane<T: ReconSample>(
     Ok(sink.write_rect_with(backend, plane, rect, &staged, rect.width())?)
 }
 
-/// Predicts a compound block straight into `sink`; a block without warp
-/// goes to [`compound_mask::predict`]. Only a warp plane that the frame edge
-/// clips goes through a temporary first.
 pub(super) fn predict_compound_into<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
@@ -1140,7 +1125,6 @@ fn with_compound_primary_prediction<R>(
 }
 
 impl CompoundPlanePrediction {
-    /// The two `block_w * block_h` intermediates; the pooled buffers may be longer.
     fn predictions(&self) -> (&[i32], &[i32]) {
         let len = self.block_w * self.block_h;
         (
@@ -1174,7 +1158,7 @@ struct TranslationalCompoundPlane<'a, T: ReconSample> {
     params: [SubpelPredictParams; 2],
 }
 
-#[expect(clippy::inline_always, reason = "per-plane result copy")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn compound_subpel_plane<'a, T: ReconSample>(
     block: &CompoundMcBlock<'a, T>,
@@ -1205,7 +1189,6 @@ fn compound_subpel_plane<'a, T: ReconSample>(
     })
 }
 
-/// The two reference views of a `block_h`-row compound plane prediction.
 fn compound_plane_views<'a, T: ReconSample>(
     block: &CompoundMcBlock<'a, T>,
     plane: PlaneId,
@@ -1247,10 +1230,6 @@ fn translational_compound_plane<'a, T: ReconSample>(
     Ok(TranslationalCompoundPlane { plane, params })
 }
 
-/// AV2 § 7.13.3.14 compound LOCALWARP plane prediction: warp each list with its
-/// own § 7.13.3.23 model (§ 7.13.3.19 block warp, § 7.13.3.20 extended warp for
-/// invalid shear / sub-8x8, or translational when the list has no samples), then
-/// feed the two § 7.13.3.16 `Preds[refList]` intermediates to the compound blend.
 fn compound_warp_plane_prediction<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     info: DecodedFrameInfo,
@@ -1456,7 +1435,6 @@ fn compound_average_weights_are_uniform(
 
 const INTER_POST_ROUND: u32 = 4;
 
-/// Visits the 4x4 units of each § 7.13.3.20 reference bounding box.
 fn ext_warp_units<E>(
     params: WarpPredictBlockParams,
     rect: McBlockRect,

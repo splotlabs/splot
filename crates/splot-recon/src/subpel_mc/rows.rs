@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The rows the vector kernels of both sample sizes walk: each block's
-//! window rows and output rows validated once, then handed out as whole
-//! rows, so no load or store of a row checks its index.
+//! The rows the vector kernels of both sample sizes walk: each block's window rows and output rows validated once, then handed out as whole rows, so no load or store of a row checks its index.
 
 #![expect(clippy::inline_always, reason = "measured strip-kernel row helpers")]
 
@@ -11,19 +9,12 @@ use super::block::Block;
 use core::num::NonZeroU32;
 use core::slice::{ChunksExact, ChunksExactMut};
 
-/// The stride and the count of the first `n - 1` rows of [`rows`] in narrow
-/// types, `None` for a zero `stride` or one of 2^32 or more, or `n` zero or
-/// above 2^16: their product, the length of those rows, divides by the
-/// stride exactly, so no row iterator divides.
 #[inline(always)]
 pub(super) fn span(stride: usize, n: usize) -> Option<(NonZeroU32, u16)> {
     let stride = NonZeroU32::new(u32::try_from(stride).ok()?)?;
     Some((stride, u16::try_from(n.wrapping_sub(1)).ok()?))
 }
 
-/// Rows `0..n` of a 2-D array in `data` from `at`, of the [`span`] of their
-/// stride and `n`, `len` wide: the first `n - 1` as whole strides, then the
-/// last, `len` long. `None` when they leave `data`.
 #[inline(always)]
 pub(super) fn rows<T>(
     data: &[T],
@@ -39,7 +30,6 @@ pub(super) fn rows<T>(
     Some((body.chunks_exact(stride), last))
 }
 
-/// [`rows`] of mutable `data`, `stride` apart.
 #[inline(always)]
 pub(super) fn rows_mut<T>(
     data: &mut [T],
@@ -60,7 +50,6 @@ pub(super) fn rows_mut<T>(
     (stride >= len).then(|| (body.chunks_exact_mut(stride), last))
 }
 
-/// Lanes `0..4` of `values` into row `a`, lanes `4..8` into row `b`.
 #[inline(always)]
 pub(super) fn store_pair<T: Copy, const N: usize>(a: &mut [T], b: &mut [T], lanes: [T; N]) {
     for (row, lanes) in [a, b].into_iter().zip(lanes.as_chunks::<4>().0) {
@@ -70,7 +59,6 @@ pub(super) fn store_pair<T: Copy, const N: usize>(a: &mut [T], b: &mut [T], lane
     }
 }
 
-/// Stores eight values into `a`, or lanes `0..4` into `a` and `4..8` into `b`.
 #[inline]
 pub(super) fn store_8<T: Copy>(a: &mut [T], b: Option<&mut [T]>, values: [T; 8]) {
     match (b, a.first_chunk_mut::<8>()) {
@@ -80,31 +68,22 @@ pub(super) fn store_8<T: Copy>(a: &mut [T], b: Option<&mut [T]>, values: [T; 8])
     }
 }
 
-/// Where a kernel stores: the output rows of a strip, as `Clip1` samples
-/// or as compound predictors.
 pub(super) trait Out {
-    /// Whether the outputs are single-reference predictions.
     const PUT: bool;
-    /// Whether the outputs average a first predictor.
     const AVERAGE: bool = false;
-    /// One output row of a strip.
     type Row<'r>
     where
         Self: 'r;
-    /// Output rows of a strip.
     type Rows<'r>: Iterator<Item = Self::Row<'r>>
     where
         Self: 'r;
-    /// The COMPOUND_AVERAGE weight of the first predictor.
     fn forward(&self) -> i32 {
         8
     }
-    /// Rows `0..n` of the strip `len` wide from column `col`, as [`rows`].
     fn rows(&mut self, col: usize, len: usize, n: usize)
     -> Option<(Self::Rows<'_>, Self::Row<'_>)>;
 }
 
-/// Strided output storage for `Put` (`PUT = true`) or `Prep` (`PUT = false`).
 pub(super) struct Strided<'a, T, const PUT: bool> {
     pub(super) output: &'a mut [T],
     pub(super) stride: usize,
@@ -134,8 +113,6 @@ impl<T, const PUT: bool> Out for Strided<'_, T, PUT> {
     }
 }
 
-/// The § 7.13.3.15 COMPOUND_AVERAGE of the contiguous `w`-wide first
-/// predictor `pred0` and the block's compound predictor into `T` storage.
 pub(super) struct Average<'a, P, T> {
     pub(super) pred0: &'a [P],
     pub(super) w: usize,
@@ -172,11 +149,6 @@ impl<P, T> Out for Average<'_, P, T> {
     }
 }
 
-/// The strips of `n` columns of `block` whose vertical pass has `V` tap
-/// pairs, the last overlapping the one before it: each window row of a
-/// strip, `reach` long, read once by `line`, the last `2 * V - 1` kept in a
-/// register ring unrolled by its period, and `vertical` of the ring, its
-/// phase and the next row handed to `emit` with its output row.
 #[inline(always)]
 pub(super) fn strips<T, X: Copy, Y, O: Out, const V: usize>(
     block: &Block<'_, T>,
@@ -241,12 +213,6 @@ pub(super) fn strips<T, X: Copy, Y, O: Out, const V: usize>(
     }
 }
 
-/// A 4-column `block` whose vertical pass has `V` tap pairs, two rows per
-/// vector: `line` of each pair of window rows, `reach` long, `stride`
-/// apart within one item of a double-stride row iterator, the row past the
-/// window repeating the last, the last `V` pairs kept in a register
-/// ring, and `vertical` of the ring and the next pair handed to `emit` with
-/// its two output rows.
 #[inline(always)]
 pub(super) fn pairs<T, X: Copy, Y, O: Out, const V: usize>(
     block: &Block<'_, T>,

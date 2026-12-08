@@ -2,52 +2,20 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Eight-bit § 7.20.3 luma Wiener NS filtering in byte lanes.
-//!
-//! A vector covers 32 outputs of one row. Each `pmaddubsw` weighs a pair of
-//! source bytes per output: two horizontally adjacent taps of one row, read
-//! as unaligned byte pairs for the even and the odd outputs, or two taps of
-//! different rows interleaved by an unpack. The center joins a row-0 pair as
-//! `k * m`, which turns the sum into the difference form
-//! `Σ c (p - m)` per group of taps.
-//!
-//! The 33 taps form two groups, the upper half of the diamond plus both
-//! `c3` taps and the lower half. A group's difference sum lies in
-//! `±255 * max(P, N)` for its positive and negative coefficient sums, so with
-//! both at most 128 each group and every tap pair in it fit `i16`. The groups
-//! meet in a rounding unsigned average with biases `32768 + 64` and `32767`,
-//! which gives `((S + 64) >> 1) + 32768`. Flipping its sign bit subtracts
-//! 32768 before the signed shift by 6. Adding the widened center gives
-//! the filtered value, which `packuswb` clips to 8 bits.
-//! Classes outside these bounds, which the § 5.20.2.1 tap ranges allow, take
-//! the general kernel.
-//!
-//! The aarch64 kernel has no byte-pair multiply. It adds each symmetric tap
-//! pair in `u16` lanes and weighs the sums in `i16` lanes, in four groups of
-//! four coefficients. A group's sum lies in `±510 * max(P, N)`, so with both
-//! at most 64 it is exact in `i16` lanes, and every § 5.20.2.1 class fits.
-//! The groups and the center meet in `i32` lanes.
 
 #[cfg(target_arch = "aarch64")]
 use super::WIENER_NS_CONFIG_Y_PAIRS;
 use super::{FlatChunks, LumaSubclassLayout, WIENER_NS_LUMA_COEFFS, WIENER_NS_LUMA_TAP_RADIUS};
 use splot_core::simd::SimdBackend;
 
-/// Distinct weight pairs: ten adjacent-tap pairs, then four interleaved ones.
 #[cfg(target_arch = "x86_64")]
 const UNITS: usize = 14;
-/// Output columns per vector.
 #[cfg(target_arch = "x86_64")]
 const LANES: usize = 32;
-/// A subclass map indexes classes through 16-entry byte tables.
 const MAX_CLASSES: usize = 16;
-/// Bytes per staged row: the widest § 7.20 block, a last restoration unit
-/// of 1.5 times `RESTORATION_TILESIZE_MAX`, plus the tap reach. A fixed row
-/// size puts every tap of a vector group at a constant offset from one base.
 pub(crate) const STAGE_STRIDE: usize = 3 * 512 / 2 + 2 * WIENER_NS_LUMA_TAP_RADIUS;
-/// Source rows of one 4x4 cell row group.
 const GROUP_ROWS: usize = 12;
 
-/// A weight of [`unit_weights`]: coefficient `j`, or a group's center share.
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 enum Weight {
@@ -59,7 +27,6 @@ enum Weight {
 #[cfg(target_arch = "x86_64")]
 use Weight::{Coeff, LowerCenter, UpperCenter};
 
-/// The weight pairs in the order the kernel reads them.
 #[cfg(target_arch = "x86_64")]
 const UNIT_WEIGHTS: [[Weight; 2]; UNITS] = [
     [Coeff(6), Coeff(2)],
@@ -81,8 +48,6 @@ const UNIT_WEIGHTS: [[Weight; 2]; UNITS] = [
 #[cfg(target_arch = "x86_64")]
 type UnitWeights = [[i8; 2]; UNITS];
 
-/// The byte-lane weights of one coefficient class, or `None` outside the
-/// exactness bounds of the module docs.
 #[cfg(target_arch = "x86_64")]
 pub(super) fn unit_weights(coeffs: &[i16; WIENER_NS_LUMA_COEFFS]) -> Option<UnitWeights> {
     let coeffs = coeffs.map(i32::from);
@@ -116,18 +81,13 @@ type ClassWeights = PairWeights;
 #[cfg(not(target_arch = "x86_64"))]
 use pair_weights as class_weights;
 
-/// The coefficients of the aarch64 kernel's four groups, in the order it
-/// reads them.
 #[cfg(not(target_arch = "x86_64"))]
 const PAIR_ORDER: [usize; WIENER_NS_LUMA_COEFFS] =
     [0, 6, 7, 8, 1, 9, 10, 11, 2, 3, 12, 13, 4, 5, 14, 15];
 
-/// A class's coefficients in [`PAIR_ORDER`], then its center scale.
 #[cfg(not(target_arch = "x86_64"))]
 type PairWeights = [i16; WIENER_NS_LUMA_COEFFS + 1];
 
-/// The tap-pair weights of one coefficient class, or `None` outside the
-/// group bounds of the module docs.
 #[cfg(not(target_arch = "x86_64"))]
 pub(super) fn pair_weights(coeffs: &[i16; WIENER_NS_LUMA_COEFFS]) -> Option<PairWeights> {
     let mut weights = [0; WIENER_NS_LUMA_COEFFS + 1];
@@ -147,21 +107,16 @@ pub(super) fn pair_weights(coeffs: &[i16; WIENER_NS_LUMA_COEFFS]) -> Option<Pair
     Some(weights)
 }
 
-/// Byte rows and class weights of one block.
 #[derive(Debug, Default)]
 pub(super) struct EightBitLuma {
     staged: Vec<[u8; STAGE_STRIDE]>,
     classes: Vec<ClassWeights>,
-    /// The last bank examined. An empty `classes` marks an ineligible bank.
     prepared: Vec<[i16; WIENER_NS_LUMA_COEFFS]>,
-    /// Each dword holds the byte weight pairs of two consecutive classes.
     #[cfg(target_arch = "x86_64")]
     tables: [[u8; 2 * MAX_CLASSES]; UNITS],
 }
 
 impl EightBitLuma {
-    /// Narrows the padded rows `rows(i)` of a `width` x `height` block;
-    /// returns whether every row is present and every sample at most 255.
     pub(super) fn stage<'r, T: crate::ReconSample>(
         &mut self,
         backend: SimdBackend,
@@ -252,11 +207,6 @@ impl EightBitLuma {
         true
     }
 
-    /// Filters the rows `first..end` of one 4x4 cell row, block row `r`
-    /// landing at output row `r - origin`, over the leading whole vectors of
-    /// `width` columns, filling the vectors that `flat` marks; returns the
-    /// columns done. A missing class or output stops early and leaves the
-    /// rest to the general kernel.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn filter_cell_rows<O: ByteLaneOutput>(
         &self,
@@ -309,7 +259,6 @@ impl EightBitLuma {
     }
 }
 
-/// The narrowest block the kernel takes: one vector of outputs.
 #[cfg(target_arch = "x86_64")]
 const MIN_WIDTH: usize = LANES;
 #[cfg(not(target_arch = "x86_64"))]
@@ -331,9 +280,6 @@ fn kernel_available(backend: SimdBackend) -> bool {
     }
 }
 
-/// Narrows `row` into `staged` 32 lanes at a time: whole chunks, an
-/// overlapping last chunk, and a row under 32 samples through a zero-padded
-/// chunk. Returns whether every sample is at most 255.
 #[inline]
 fn narrow_row_lanes<S: fearless_simd::Simd>(simd: S, staged: &mut [u8], row: &[u16]) -> bool {
     use fearless_simd::{prelude::*, u16x16};
@@ -369,7 +315,6 @@ fn narrow_row_lanes<S: fearless_simd::Simd>(simd: S, staged: &mut [u8], row: &[u
     peak.reduce_max() <= 255
 }
 
-/// Output samples the byte-lane kernel writes.
 pub(crate) trait ByteLaneOutput: Copy {
     fn store16<S: fearless_simd::Simd>(
         simd: S,
@@ -600,13 +545,10 @@ mod avx2 {
     };
 
     const PAIR_UNITS: usize = 10;
-    /// Source bytes one vector row reads.
     const REACH: usize = LANES + 2 * WIENER_NS_LUMA_TAP_RADIUS;
     const INTERLEAVED: usize = UNITS - PAIR_UNITS;
     type Row = [u8; STAGE_STRIDE];
 
-    /// The weight vectors of one 32-column group: one per adjacent-tap unit,
-    /// and per interleaved unit one for each unpack half.
     #[derive(Clone, Copy)]
     struct Weights {
         pairs: [__m256i; PAIR_UNITS],
@@ -679,9 +621,6 @@ mod avx2 {
     );
 
     fearless_simd::kernel!(
-        /// One row of 32 outputs from columns `x..x + REACH` of the nine
-        /// source rows `rows[dy + 4]`, which start four columns left of the
-        /// first output; `x + REACH` is at most the row size.
         #[inline]
         fn filter_row(t: Avx2, rows: &[Row; 9], x: usize, w: &Weights) -> __m256i {
             let x = x.min(STAGE_STRIDE - REACH);
@@ -846,8 +785,6 @@ mod avx2 {
     }
 }
 
-/// The tap-pair kernel of the module docs, 16 outputs of one row per vector.
-/// It uses only `fearless_simd` operations; x86 keeps the byte-pair kernel.
 #[cfg(target_arch = "aarch64")]
 mod paired {
     use fearless_simd::{Simd, i16x8, i32x4, prelude::*, u8x16};
@@ -860,7 +797,6 @@ mod paired {
 
     const LANES: usize = 16;
     const R: usize = WIENER_NS_LUMA_TAP_RADIUS;
-    /// Source bytes one vector row reads.
     const REACH: usize = LANES + 2 * R;
     const SLOTS: usize = WIENER_NS_LUMA_COEFFS + 1;
     type Row = [u8; STAGE_STRIDE];
@@ -872,9 +808,6 @@ mod paired {
             .unwrap_or(&[0; LANES])
     }
 
-    /// One row of 16 outputs from columns `x..x + REACH` of the nine source
-    /// rows `rows[dy + 4]`; `weight(slot, half)` gives the [`PairWeights`]
-    /// slot of outputs `8 * half..8 * half + 8`.
     #[allow(
         clippy::inline_always,
         reason = "the row kernel must inline into its row loop"
@@ -924,7 +857,6 @@ mod paired {
         )
     }
 
-    /// The x86 `filter_cell_rows` contract over 16-column vectors.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn filter_cell_rows<S: Simd, O: ByteLaneOutput>(
         simd: S,
@@ -999,8 +931,6 @@ mod paired {
         x
     }
 
-    /// Filters the vector at column `x` of the rows `first..end`; returns
-    /// `false`, the vector unfinished, when an output row is short.
     #[allow(
         clippy::inline_always,
         reason = "the weights must stay in registers across the rows"

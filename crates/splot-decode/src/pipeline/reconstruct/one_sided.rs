@@ -25,7 +25,6 @@ use crate::bitstream::tile_payload::{
 
 const ONE_SIDED_IDIF_EDGE_CAPACITY: usize = 138;
 
-/// An IDIF reference edge of `len` samples held inline, at most `N`.
 pub(crate) struct IdifEdge<T: ReconSample, const N: usize> {
     samples: [T; N],
     len: usize,
@@ -838,9 +837,6 @@ pub(super) fn build_one_sided_left_idif_edge<T: ReconSample>(
     )
 }
 
-/// Fills `out[i]` with the reconstructed sample at `(Min(x + i, limit), y)`,
-/// reading the row with one bounds check. It fails exactly when one of those
-/// per-sample reads would fail.
 pub(super) fn gather_row_clamped<T: ReconSample>(
     workspace: &CurrentFrameWorkspace<T>,
     plane_id: PlaneId,
@@ -871,8 +867,6 @@ pub(super) fn gather_row_clamped<T: ReconSample>(
     Ok(())
 }
 
-/// The stored plane samples from `(x, y)` covering `width` columns of
-/// `height` rows, rows `stride` apart, when they all lie in plane storage.
 fn stored_run<T: ReconSample>(
     workspace: &CurrentFrameWorkspace<T>,
     plane_id: PlaneId,
@@ -891,9 +885,6 @@ fn stored_run<T: ReconSample>(
         .get(start..start + (height - 1) * stride + width)
 }
 
-/// Fills `out[i]` with the reconstructed sample at `(x, Min(y + i, limit))`,
-/// checking the rows once. It fails exactly when one of those per-sample reads
-/// would fail.
 pub(super) fn gather_column_clamped<T: ReconSample>(
     workspace: &CurrentFrameWorkspace<T>,
     plane_id: PlaneId,

@@ -552,10 +552,11 @@ fn resetting_progress_retains_stripes_and_clears_terminal_publication() {
         progress.publish_terminal(cycle % 2 == 0);
         progress
             .reset(
-                splot_recon::CurrentFrameWorkspace::new_recycled_from(
+                splot_recon::CurrentFrameWorkspace::new_recycled_for_frame(
                     geometry,
                     splot_recon::KernelSelection::default(),
                     &mut planes,
+                    false,
                 )
                 .expect("reset workspace"),
             )

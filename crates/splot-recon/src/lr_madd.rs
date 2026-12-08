@@ -2,16 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! 16-lane § 7.20.3 and § 7.20.4 row kernels on `pmaddwd` tap pairs.
-//!
-//! Both filters sum symmetric taps first, so every tap sum, the center and
-//! each weight fit `i16`, and a pair of tap sums times a pair of weights is
-//! one `pmaddwd`. The last pair weighs the center and a lane of ones by the
-//! center weight and the rounding offset. Four 4-sample cells share a
-//! vector; each cell's weights are a [`MaddPattern`] of four lanes.
-//!
-//! On x86 the pairs interleave in-lane, so the weights of cells 0 and 2 and
-//! of cells 1 and 3 share a vector, and the final pack restores the order;
-//! the portable kernel interleaves in sample order.
 
 #[cfg(not(target_arch = "x86_64"))]
 use fearless_simd::i32x4;
@@ -20,7 +10,6 @@ use splot_core::simd::SimdBackend;
 
 use crate::wienerns_filter::{LumaSimdOutput, LumaSimdSource};
 
-/// Whether [`MaddWeights`] take the in-lane arrangement of the x86 kernel.
 #[expect(
     clippy::inline_always,
     reason = "preserves constant propagation and avoids per-chunk LR dispatch calls"
@@ -38,13 +27,10 @@ pub(crate) fn in_lane(backend: SimdBackend) -> bool {
     }
 }
 
-/// One 4-sample cell's weights for one pair: `[w0, w1]` per lane.
 pub(crate) type MaddPattern = [i16; 8];
 
-/// Both `pmaddwd` weight vectors of one pair over four cells.
 pub(crate) type MaddWeights = [[i16; 16]; 2];
 
-/// Writes the weights of one pair for cells `0..4` in the kernel's arrangement.
 #[inline]
 pub(crate) fn arrange_into(in_lane: bool, weights: &mut MaddWeights, cells: [&MaddPattern; 4]) {
     let [a, b, c, d] = if in_lane {
@@ -71,16 +57,11 @@ pub(crate) fn arrange_into(in_lane: bool, weights: &mut MaddWeights, cells: [&Ma
     }
 }
 
-/// One class of a [`TapPairs`] filter: the weight of each pair, then the
-/// center weight.
 pub(crate) type LaneClass = ([i16; 16], i16);
 
-/// The classes of the 4-column cells of a run.
 #[derive(Clone, Copy)]
 pub(crate) enum Classes<'a> {
-    /// One class for every cell.
     Uniform(&'a LaneClass),
-    /// Cell `k` of the run takes `table[cells[k] % table.len()]`.
     Cells {
         cells: &'a [u8],
         table: &'a [LaneClass],
@@ -88,7 +69,6 @@ pub(crate) enum Classes<'a> {
 }
 
 impl<'a> Classes<'a> {
-    /// The classes of the four cells of group `group` of the run.
     #[inline]
     pub(crate) fn group(self, group: usize) -> Option<[&'a LaneClass; 4]> {
         match self {
@@ -107,9 +87,6 @@ impl<'a> Classes<'a> {
     }
 }
 
-/// The `pmaddwd` pattern of pair `pair` of `class` over the `pairs` tap
-/// pairs of a filter; pair `pairs` weighs the center and the `Round2` by 7
-/// offset.
 #[inline]
 pub(crate) fn pattern(class: &LaneClass, pairs: usize, pair: usize) -> MaddPattern {
     let [low, high] = match class.0.get(2 * pair..2 * pair + 2) {
@@ -119,7 +96,6 @@ pub(crate) fn pattern(class: &LaneClass, pairs: usize, pair: usize) -> MaddPatte
     [low, high, low, high, low, high, low, high]
 }
 
-/// The [`filter16_store`] weights of `F` for cells `0..4` of `classes`.
 #[inline]
 pub(crate) fn run_weights<F: TapPairs>(
     backend: SimdBackend,
@@ -144,8 +120,6 @@ fn pattern_weights<F: TapPairs>(in_lane: bool, classes: [&LaneClass; 4]) -> [Mad
     weights
 }
 
-/// [`run_weights`] in the in-lane arrangement: each 128-bit half of a pair's
-/// weights broadcasts one 32-bit weight pair of its cell.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn in_lane_weights(
@@ -197,12 +171,6 @@ fn in_lane_weights(
     kernel(t, classes, pairs)
 }
 
-/// Filters the 16-column groups from column `x` to `end` of `rows` output
-/// rows, row `r` stored at `r * stride + x` of `output`, with the cell
-/// `classes`. Window row `k` of output row `r` is `window[r + k]`, from the
-/// group's column on. The [`by_lane`] kernel runs it on AArch64, the
-/// [`filter16_store`] group kernel otherwise; returns `false` when a row, a class
-/// or the output is short.
 #[inline]
 pub(crate) fn filter_run<
     F: TapPairs,
@@ -335,13 +303,9 @@ fn filter_run_groups<
     })
 }
 
-/// The symmetric taps `(dy, dx)` paired with `(-dy, -dx)` of one filter.
 pub(crate) trait TapPairs {
-    /// Tap reach in rows and columns.
     const RADIUS: usize;
-    /// Pair `j` of the symmetric taps.
     const TAPS: &'static [(isize, isize)];
-    /// The x86 kernel.
     #[cfg(target_arch = "x86_64")]
     fn avx2<T: LumaSimdSource, const ROWS: usize, const REACH: usize>(
         t: fearless_simd::Avx2,
@@ -349,7 +313,6 @@ pub(crate) trait TapPairs {
         weights: &[MaddWeights],
         max_sample: u16,
     ) -> Option<[u16; 16]>;
-    /// The [`by_lane`] run kernel.
     #[cfg(target_arch = "aarch64")]
     fn by_lane(
         t: fearless_simd::Neon,
@@ -362,8 +325,6 @@ pub(crate) trait TapPairs {
     ) -> bool;
 }
 
-/// Implements [`TapPairs::by_lane`] for a tap table whose windows are
-/// `ROWS` rows of `REACH` columns.
 #[cfg(target_arch = "aarch64")]
 macro_rules! by_lane_kernel {
     ($taps:ty, $rows:literal, $reach:literal) => {
@@ -551,8 +512,6 @@ fn portable<S: Simd, F: TapPairs, T: LumaSimdSource, const ROWS: usize, const RE
     values.min(u16x16::splat(simd, max_sample)).into()
 }
 
-/// Implements [`TapPairs::avx2`] for a tap table with one x86 kernel over
-/// `ROWS` rows of `REACH` columns, for `u16` and for `u8` rows.
 #[cfg(target_arch = "x86_64")]
 macro_rules! madd_avx2 {
     ($taps:ty, $rows:literal, $reach:literal) => {
@@ -604,8 +563,6 @@ macro_rules! madd_avx2 {
 #[cfg(target_arch = "x86_64")]
 pub(crate) use madd_avx2;
 
-/// The [`madd_avx2`] row kernel `$name` over `$sample` rows, `$words`
-/// zero-extending 16 samples `$lanes` to word lanes.
 #[cfg(target_arch = "x86_64")]
 macro_rules! madd_row_kernel {
     ($name:ident, $sample:ty, $taps:ty, $rows:literal, $reach:literal, |$t:ident, $lanes:ident| $words:block) => {
@@ -674,17 +631,6 @@ macro_rules! madd_row_kernel {
 #[cfg(target_arch = "x86_64")]
 pub(crate) use madd_row_kernel;
 
-/// The AArch64 kernels for runs of 16-column groups that share one class,
-/// and for runs of groups whose 4-column cells take classes of their own.
-///
-/// The weights stay in registers for the whole run, or for every row of a
-/// group of cells; each tap pair is its symmetric sum times a weight lane
-/// (one `smlal` per 4-output cell), and a uniform run whose last pairs weigh
-/// zero takes a variant that stops before them: the far taps that end both
-/// tap tables are the ones classes zero most. Tap sums of samples validated
-/// against a `BitDepth` of at most 10 (§ 6 Table 6.3) stay below `2^11`, so
-/// they are `i16` lanes; `sqrshrun` by 7 is `Round2` and the clip to `0`,
-/// `umin` the clip to the maximum sample.
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod by_lane {
     use core::arch::aarch64::*;
@@ -692,7 +638,6 @@ pub(crate) mod by_lane {
 
     use super::{Classes, LaneClass as Class, LumaSimdSource, TapPairs};
 
-    /// Filters a [`super::filter_run`] run.
     #[inline]
     #[target_feature(enable = "neon")]
     pub(crate) fn filter_run<
@@ -737,7 +682,6 @@ pub(crate) mod by_lane {
         }
     }
 
-    /// Adds pair `$j` of `$F` when it is below `$used` to the cell sums.
     macro_rules! pair_term {
         ($F:ty, $used:expr, $j:literal, $load:ident, $hide:ident, $tap:ident, $low:ident, $high:ident, $acc:ident) => {
             if $j < <$F>::TAPS.len() && $j < $used {
@@ -755,9 +699,6 @@ pub(crate) mod by_lane {
         };
     }
 
-    /// The 16 filtered samples of one row of a group: `$load(row, col)`
-    /// reads 16 window samples, `$low` and `$high` hold pairs `0..8` and
-    /// `8..16` of each cell, lane `k` of `$center` its center weight.
     macro_rules! group16 {
         ($F:ty, $used:expr, ($load:expr, $hide:expr), $low:expr, $high:expr, $center:expr, $max:expr) => {{
             let (load, hide) = ($load, $hide);
@@ -793,8 +734,6 @@ pub(crate) mod by_lane {
         }};
     }
 
-    /// The weights of the four cells of a group: pairs `0..8`, pairs
-    /// `8..16`, and lane `k` the center weight of cell `k`.
     #[inline]
     #[target_feature(enable = "neon")]
     fn weights(t: Neon, cells: [&Class; 4]) -> ([int16x8_t; 4], [int16x8_t; 4], int16x8_t) {
@@ -811,7 +750,6 @@ pub(crate) mod by_lane {
         )
     }
 
-    /// 16 samples from `col` of `row` of `group`, zero past the window.
     #[allow(clippy::inline_always, reason = "one load per tap")]
     #[inline(always)]
     fn lanes<T: LumaSimdSource, const ROWS: usize, const REACH: usize>(
@@ -829,14 +767,11 @@ pub(crate) mod by_lane {
         }
     }
 
-    /// Zero lanes LLVM cannot see as zero: 8-bit tap sums it can prove
-    /// non-negative it widens to `i32` multiplies instead of `smlal`.
     #[inline]
     fn opaque_zero(t: Neon) -> i16x8<Neon> {
         i16x8::splat(t, core::hint::black_box(0))
     }
 
-    /// A uniform run: rows outer, groups inner.
     #[inline]
     #[target_feature(enable = "neon")]
     fn run<
@@ -898,8 +833,6 @@ pub(crate) mod by_lane {
         true
     }
 
-    /// A run of groups whose cells take classes of their own: groups outer,
-    /// rows inner, each group's weights loaded once.
     #[inline]
     #[target_feature(enable = "neon")]
     fn cells<F: TapPairs, T: LumaSimdSource, O: Store, const ROWS: usize, const REACH: usize>(
@@ -955,9 +888,7 @@ pub(crate) mod by_lane {
         true
     }
 
-    /// Output samples of the run kernels.
     pub(crate) trait Store: Copy {
-        /// Stores 16 values within the sample range.
         fn store16(t: Neon, values: [u16x8<Neon>; 2], output: &mut [Self; 16]);
     }
 
@@ -983,13 +914,11 @@ pub(crate) mod by_lane {
         }
     }
 
-    /// The output of a run: `u16` or `u8` samples.
     pub(crate) enum Out<'a> {
         Words(&'a mut [u16]),
         Bytes(&'a mut [u8]),
     }
 
-    /// The source rows of a run: `u16` or `u8` samples.
     #[derive(Clone, Copy)]
     pub(crate) enum Rows<'a> {
         Words(&'a [&'a [u16]]),

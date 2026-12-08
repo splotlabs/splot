@@ -14,7 +14,7 @@ fn pattern_plane<T: ReconSample>(w: usize, h: usize, depth: BitDepth, kind: u8) 
                 0 => 0,
                 1 => max,
                 2 => {
-                    if (i + (i / w)) % 2 == 0 {
+                    if (i + (i / w)).is_multiple_of(2) {
                         0
                     } else {
                         max

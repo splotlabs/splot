@@ -15,15 +15,10 @@ use super::{
 const R: usize = WIENER_NS_CHROMA_TAP_RADIUS;
 const REACH: usize = 16 + 2 * R;
 
-/// One plane's padded rows.
 type Plane<'a, S> = &'a [&'a [S]];
 
-/// The padded rows of one 16-sample group: row `R + dy` from column
-/// `R + dx` holds the taps at offset `(dy, dx)`.
 pub(super) type Window<'a, S> = [&'a [S; REACH]; 2 * R + 1];
 
-/// The `2 * R + 1` rows of `plane` from row `r`, each `width + 2 * R`
-/// long, so one length check covers a group in all of them.
 #[inline]
 fn rows<'a, S>(plane: &[&'a [S]], r: usize, width: usize) -> Option<[&'a [S]; 5]> {
     let mut rows = [&[][..]; 2 * R + 1];
@@ -33,18 +28,13 @@ fn rows<'a, S>(plane: &[&'a [S]], r: usize, width: usize) -> Option<[&'a [S]; 5]
     Some(rows)
 }
 
-/// The luma [`Window`] of a filter without luma taps.
 const NO_LUMA: Window<'static, u16> = [&[0; REACH]; 2 * R + 1];
 
-/// The [`Window`] from column `c` of `rows`.
 #[inline]
 fn group<'a, S>(rows: &[&'a [S]; 5], c: usize) -> Option<Window<'a, S>> {
     five_rows(rows, c)
 }
 
-/// `filter_chroma_rows` over a block at least 16 samples wide, the last
-/// group of a row overlapping the one before it; returns `false` when a
-/// window or the output is short.
 pub(super) fn filter_block<O: super::ChromaOutputSample, S: Sample>(
     t: Avx2,
     (output, output_stride): (&mut [O], usize),
@@ -100,7 +90,6 @@ fn at<'a, S>(window: &Window<'a, S>, dy: isize, dx: isize) -> Option<&'a [S; 16]
     window[R.wrapping_add_signed(dy)][R.wrapping_add_signed(dx)..].first_chunk::<16>()
 }
 
-/// The three chroma and six luma coefficient pairs as `pmaddwd` weights.
 pub(super) struct PairVectors {
     weights: [__m256i; 9],
 }
@@ -128,9 +117,6 @@ fearless_simd::kernel!(
     }
 );
 
-/// The § 7.20.3 chroma sum over tap loaders `chroma(dy, dx)` and
-/// `luma(dy, dx)` that return 16 lanes, with the in-lane unpack the final
-/// saturating pack restores.
 macro_rules! chroma_lanes {
     ($chroma:expr, $luma:expr, $pairs:expr, $reads_luma:expr, $max_sample:expr) => {{
         let (chroma, luma, pairs) = ($chroma, $luma, $pairs);
@@ -182,14 +168,11 @@ macro_rules! chroma_lanes {
     }};
 }
 
-/// The padded rows of one 8-sample group, as [`Window`] for 8 lanes.
 pub(super) type HalfWindow<'a, S> = [&'a [S; HALF_REACH]; 2 * R + 1];
 const HALF_REACH: usize = 8 + 2 * R;
 
-/// The luma [`HalfWindow`] of a filter without luma taps.
 pub(super) const NO_HALF_LUMA: HalfWindow<'static, u16> = [&[0; HALF_REACH]; 2 * R + 1];
 
-/// The [`HalfWindow`] from column `c` of `rows`.
 #[inline]
 pub(super) fn half_window<'a, S>(rows: &[&'a [S]], c: usize) -> Option<HalfWindow<'a, S>> {
     five_rows(rows, c)
@@ -200,13 +183,9 @@ fn half_at<'a, S>(window: &HalfWindow<'a, S>, dy: isize, dx: isize) -> Option<&'
     window[R.wrapping_add_signed(dy)][R.wrapping_add_signed(dx)..].first_chunk::<8>()
 }
 
-/// The chroma sample types of the group kernels.
 pub(super) trait Sample: Copy {
-    /// 16 samples as word lanes.
     fn words16(t: Avx2, lanes: &[Self; 16]) -> __m256i;
-    /// 8 samples of each of two rows as word lanes, `low` first.
     fn words8x2(t: Avx2, low: &[Self; 8], high: &[Self; 8]) -> __m256i;
-    /// One 16-sample group of one row of `filter_chroma_rows`.
     fn filter16(
         t: Avx2,
         chroma: &Window<'_, Self>,
@@ -215,8 +194,6 @@ pub(super) trait Sample: Copy {
         reads_luma: bool,
         max_sample: u16,
     ) -> [u16; 16];
-    /// One 8-sample group of two rows of `filter_chroma_rows`, the first
-    /// row in the low lane halves and the second in the high ones.
     fn filter8x2(
         t: Avx2,
         chroma: [&HalfWindow<'_, Self>; 2],
@@ -227,7 +204,6 @@ pub(super) trait Sample: Copy {
     ) -> [u16; 16];
 }
 
-/// Implements [`Sample`] for `$sample` with its word loads.
 macro_rules! sample_kernels {
     ($sample:ty, |$t:ident, $lanes:ident| $words16:block, |$u:ident, $low:ident, $high:ident| $words8x2:block) => {
         impl Sample for $sample {

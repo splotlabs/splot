@@ -2,18 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! § 5.20.7 inter syntax records and their § 7.12 motion resolution.
-//!
-//! [`InterBlockSyntax`] holds everything the entropy pass reads for one inter
-//! leaf, with no reference MV stack consulted. [`resolve_inter_block`] turns
-//! that record into motion vectors and warp models: it builds the § 7.12
-//! stack, derives global-motion and warp models, publishes the neighbour
-//! motion plane and updates the reference MV and warp parameter banks.
-//!
-//! The parse pass publishes only the flag plane and stores one
-//! `EntryState` on each reconstruction entry. `resolve_parsed_leaves`
-//! then replays those entries in leaf order, so every bank reseed, bank hit and
-//! motion publication lands in the fused walk's order even though symbol
-//! decode has already run ahead to the end of the unit.
 
 use super::super::compound::CompoundMode;
 use super::super::find_mv_stack::{
@@ -36,7 +24,6 @@ use crate::block_evidence::{
 };
 
 impl LeafSlot {
-    /// The neighbour flags the parser published for this leaf.
     pub(super) fn flag_syntax(&self, frame_precision: u8) -> NeighbourFlagSyntax {
         match self {
             Self::PendingInter(command) => command.flag_syntax(),
@@ -50,7 +37,6 @@ impl LeafSlot {
     }
 }
 
-/// Stores `slot` as the row's next slot. Rows hold far fewer than `u32::MAX` leaves.
 fn push_slot(slots: &mut Vec<LeafSlot>, slot: LeafSlot) -> EntryState {
     let index = slots.len() as u32;
     slots.push(slot);
@@ -70,7 +56,6 @@ pub(super) struct PendingIntrabcBlock {
     pub(super) luma_use_tcq: bool,
     pub(super) bit_depth: BitDepth,
     pub(super) subsampling: (u32, u32),
-    /// § 7.13.3.25 `AvailU` / `AvailL`, which `is_inside` scopes to the current tile.
     pub(super) avail_up: bool,
     pub(super) avail_left: bool,
 }
@@ -82,10 +67,6 @@ pub(super) fn pending_intrabc_leaf(
     push_slot(slots, LeafSlot::PendingIntrabc(pending))
 }
 
-/// Replays one parse unit's queued § 7.12 work in leaf order.
-///
-/// Each entry owns its resolve record, so record and command pairing cannot
-/// skew while a row is parsed, admitted, resolved, or recycled.
 pub(super) fn resolve_parsed_leaves(
     row: &mut ReconRow,
     state: &mut MvResolutionState<'_>,
@@ -382,9 +363,7 @@ fn resolve_pending_intrabc(
     Ok(command)
 }
 
-/// Drops the warp model a warp block of a `force_integer_mv` frame predicts
-/// with: it keeps the stored model but predicts by translation (`useWarp = 0`,
-/// § 7.13.3.14). The encoder facade predicts through it too.
+/// Drops the warp model a warp block of a `force_integer_mv` frame predicts with: it keeps the stored model but predicts by translation (`useWarp = 0`, § 7.13.3.14).
 pub fn predict_by_translation_under_integer_mv(
     syntax: &InterBlockSyntax,
     core: &FrameHeaderCore,
@@ -395,8 +374,7 @@ pub fn predict_by_translation_under_integer_mv(
     }
 }
 
-/// Per-leaf § 5.20.7 inter syntax that § 7.12 resolution and the neighbour
-/// flags read; the leaf's [`InterBlock`] holds the rest.
+/// Per-leaf § 5.20.7 inter syntax that § 7.12 resolution and the neighbour flags read; the leaf's `InterBlock` holds the rest.
 pub struct InterBlockSyntax {
     pub motion: InterMotionSyntax,
     pub interp: ReconInterpolationFilter,
@@ -407,13 +385,12 @@ pub struct InterBlockSyntax {
     pub blend: mc::CompoundBlend,
 }
 
-/// Mode-dependent half of [`InterBlockSyntax`].
+/// Mode-dependent half of `InterBlockSyntax`.
 pub enum InterMotionSyntax {
     Single(SingleMotionSyntax),
     Warp(WarpMotionSyntax),
     Compound(CompoundMotionSyntax),
-    /// § 5.20.5.2 `bru_mode_info()`: `NEWMV` with `BlockMvs` set to zero, in a
-    /// superblock whose `bru_mode` is not `BRU_ACTIVE`.
+    /// § 5.20.5.2 `bru_mode_info()`: `NEWMV` with `BlockMvs` set to zero, in a superblock whose `bru_mode` is not `BRU_ACTIVE`.
     Bru,
 }
 
@@ -487,14 +464,9 @@ pub struct CompoundMotionSyntax {
     pub mvd: [MotionVector; 2],
     pub joint: Option<CompoundJointMvProjection>,
     pub jmvd_scale_mode: u8,
-    /// Whether the paired stack admits a temporal candidate: § 7.12.2 allows one
-    /// when the two references differ **or** the block is skip mode. Skip mode is
-    /// the reason this is not simply `ref_frame0 != ref_frame1`.
+    /// Whether the paired stack admits a temporal candidate: § 7.12.2 allows one when the two references differ **or** the block is skip mode.
     pub temporal_allowed: bool,
-    /// Per-list temporal-first priority for the second-DRL stacks. Those are two
-    /// independent single-reference stacks, so each takes the single-reference
-    /// condition on its own reference; `temporal_allowed` is a question about a
-    /// compound pair and does not apply here.
+    /// Per-list temporal-first priority for the second-DRL stacks.
     pub temporal_first: [bool; 2],
     pub use_refinemv: bool,
     pub refinemv_switchable: bool,
@@ -507,8 +479,7 @@ pub struct ResolvedInterBlock {
     pub blend: mc::CompoundBlend,
 }
 
-/// Mutable state the § 7.12 resolution chain owns, plus the frame-level facts
-/// its derivations read.
+/// Mutable state the § 7.12 resolution chain owns, plus the frame-level facts its derivations read.
 pub struct MvResolutionState<'a> {
     #[cfg(feature = "block-evidence")]
     pub(super) evidence: Option<BlockEvidenceTile<'a>>,
@@ -574,8 +545,7 @@ impl<'a> MvResolutionState<'a> {
 }
 
 impl InterBlockSyntax {
-    /// Flag-plane record for this leaf. Symbol decode of later leaves reads
-    /// only this half, so the parse side publishes it before resolution runs.
+    /// Flag-plane record for this leaf.
     pub fn flag_syntax(&self, ref_frame0: i8) -> NeighbourFlagSyntax {
         let (ref_frame1, newmv, skip_mode, motion_mode) = match &self.motion {
             InterMotionSyntax::Single(single) => (
@@ -621,8 +591,7 @@ impl CompoundMotionSyntax {
     }
 }
 
-/// Resolves one parsed inter leaf: § 7.12 stack, warp models, motion-plane
-/// publication and bank maintenance, in the fused walk's order.
+/// Resolves one parsed inter leaf: § 7.12 stack, warp models, motion-plane publication and bank maintenance, in the fused walk's order.
 pub fn resolve_inter_block(
     block: &MvBlockContext,
     syntax: &InterBlockSyntax,
@@ -701,9 +670,6 @@ pub fn resolve_inter_block(
     Ok(resolved)
 }
 
-/// § 5.20.5.2 `bru_mode_info()` motion: a zero motion vector, published to
-/// the motion planes without the § 5.20.4.1 bank update of a non-active
-/// superblock.
 #[cold]
 #[inline(never)]
 fn resolve_bru(
@@ -743,12 +709,8 @@ impl ResolvedInterBlock {
     }
 }
 
-/// The § 7.12 motion of a single-reference block; the encoder facade calls
-/// it too.
-#[expect(
-    clippy::inline_always,
-    reason = "keeps the resolve path of the parent with the facade as second caller"
-)]
+/// The § 7.12 motion of a single-reference block; the encoder facade calls it too.
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub fn resolve_single(
     block: &MvBlockContext,
@@ -876,8 +838,7 @@ fn resolve_warp(
     Ok(resolved)
 }
 
-/// The § 7.12 motion and § 7.13.3 model of a warp block, before the warp bank
-/// update; the encoder facade calls it too.
+/// The § 7.12 motion and § 7.13.3 model of a warp block, before the warp bank update; the encoder facade calls it too.
 pub fn warp_motion(
     block: &MvBlockContext,
     syntax: &InterBlockSyntax,
@@ -1011,13 +972,8 @@ fn resolve_compound(
     Ok(resolved)
 }
 
-/// The § 7.12 motion of a compound or skip-mode block, before the warp bank
-/// update; the encoder facade calls it too, so its vectors are the ones the
-/// decoder resolves.
-#[expect(
-    clippy::inline_always,
-    reason = "keeps the resolve path of the parent with the facade as second caller"
-)]
+/// The § 7.12 motion of a compound or skip-mode block, before the warp bank update; the encoder facade calls it too, so its vectors are the ones the decoder resolves.
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub fn compound_motion(
     block: &MvBlockContext,
@@ -1114,8 +1070,6 @@ fn single_list_candidate(
     single_list_stack(state, block, ref_frame, global_mv, use_temporal_first, idx).candidate(idx)
 }
 
-/// The single-reference stack of list reference `ref_frame` that
-/// [`single_list_candidate`] indexes.
 #[inline]
 fn single_list_stack(
     state: &MvResolutionState<'_>,
@@ -1144,10 +1098,7 @@ fn single_list_stack(
     )
 }
 
-/// The `NEAR_NEARMV` vectors [`compound_motion`] resolves for each of
-/// `syntaxes`, compound blocks at one position with one reference pair
-/// that differ in DRL indices, from one paired stack and one stack per list
-/// instead of one per block; `None` for any other block.
+/// The `NEAR_NEARMV` vectors `compound_motion` resolves for each of `syntaxes`, compound blocks at one position with one reference pair that differ in DRL indices, from one paired stack and one stack per list instead of one per block; `None` for any other block.
 pub fn near_near_mvs(
     block: &MvBlockContext,
     syntaxes: &[([usize; 2], InterBlockSyntax)],
@@ -1218,11 +1169,7 @@ pub fn near_near_mvs(
     out
 }
 
-/// AV2 § 7.12.2 compound predictors combined with the parsed MVD pair.
-#[expect(
-    clippy::inline_always,
-    reason = "keeps the resolve path of the parent with the facade as second caller"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn compound_mvs(
     syntax: &InterBlockSyntax,
@@ -1265,8 +1212,6 @@ fn compound_mvs(
     }
 }
 
-/// AV2 § 7.12.2.4 JOINT_NEWMV: the base list takes the parsed MVD, the other
-/// list takes it projected across the reference distances.
 fn joint_new_mvs(
     syntax: &InterBlockSyntax,
     compound: &CompoundMotionSyntax,

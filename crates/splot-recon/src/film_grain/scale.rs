@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Vectorized film-grain scaling evaluation (256-byte swizzle lookup for
-//! 8-bit and 10-bit planes, constant-scale splat, fused luma grain
-//! application, and 32-bit out-of-range scaling per AV2 § 7.21.7.5).
+//! Vectorized film-grain scaling evaluation (256-byte swizzle lookup for 8-bit and 10-bit planes, constant-scale splat, fused luma grain application, and 32-bit out-of-range scaling per AV2 § 7.21.7.5).
 
 use fearless_simd::{
     Simd, i8x64, i16x16, i16x32, i32x4, i32x8, prelude::*, u8x16, u8x64, u16x8, u16x16, u16x32,
@@ -17,34 +15,23 @@ use super::{
     store_last_group, validate_noise_max,
 };
 
-/// Loads four `N`-lane SIMD vectors from a `4 * N`-element array.
-#[expect(clippy::inline_always, reason = "keep 4-vector load in the SIMD scope")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn load_four<S: Simd, T, V, const N: usize, const M: usize>(simd: S, src: &[T; M]) -> [V; 4]
 where
     V: fearless_simd::SimdBase<S, Element = T, Array = [T; N]>,
 {
     let parts = src.as_chunks::<N>().0;
-    [
-        V::load_array_ref(simd, &parts[0]),
-        V::load_array_ref(simd, &parts[1]),
-        V::load_array_ref(simd, &parts[2]),
-        V::load_array_ref(simd, &parts[3]),
-    ]
+    core::array::from_fn(|k| V::load_array_ref(simd, &parts[k]))
 }
 
-/// Loads a 256-byte lookup table into four 64-byte SIMD vectors.
-#[expect(clippy::inline_always, reason = "keep table load in the SIMD scope")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn load_byte_tables<S: Simd>(simd: S, table: &[u8; 256]) -> [u8x64<S>; 4] {
     load_four(simd, table)
 }
 
-/// Looks up 64 byte indices in a 256-byte table loaded by [`load_byte_tables`].
-#[expect(
-    clippy::inline_always,
-    reason = "keep 256-entry swizzle in the SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn lookup_256<S: Simd>(simd: S, [a, b, c, d]: &[u8x64<S>; 4], index: u8x64<S>) -> u8x64<S> {
     let in_half = index & u8x64::splat(simd, 127);
@@ -57,11 +44,7 @@ fn lookup_256<S: Simd>(simd: S, [a, b, c, d]: &[u8x64<S>; 4], index: u8x64<S>) -
         )
 }
 
-/// Widens 64 unsigned bytes into four `i16x16` vectors.
-#[expect(
-    clippy::inline_always,
-    reason = "keep 64-byte widening in the SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn widen_u8_64<S: Simd>(simd: S, values: u8x64<S>) -> [i16x16<S>; 4] {
     let (lo, hi) = simd.split_u8x64(values);
@@ -70,33 +53,22 @@ fn widen_u8_64<S: Simd>(simd: S, values: u8x64<S>) -> [i16x16<S>; 4] {
     [v0.bitcast(), v1.bitcast(), v2.bitcast(), v3.bitcast()]
 }
 
-/// Widens 64 signed 16-bit values into eight `i32x8` vectors.
-#[expect(
-    clippy::inline_always,
-    reason = "keep 64-lane widening in the SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn widen_i16_64<S: Simd>(simd: S, values: &[i16; 64]) -> [i32x8<S>; 8] {
     let parts = values.as_chunks::<16>().0;
-    let (v0, v1) = i16x16::load_array_ref(simd, &parts[0]).widen();
-    let (v2, v3) = i16x16::load_array_ref(simd, &parts[1]).widen();
-    let (v4, v5) = i16x16::load_array_ref(simd, &parts[2]).widen();
-    let (v6, v7) = i16x16::load_array_ref(simd, &parts[3]).widen();
-    [v0, v1, v2, v3, v4, v5, v6, v7]
+    let p: [(i32x8<S>, i32x8<S>); 4] =
+        core::array::from_fn(|k| i16x16::load_array_ref(simd, &parts[k]).widen());
+    core::array::from_fn(|k| if k % 2 == 0 { p[k / 2].0 } else { p[k / 2].1 })
 }
 
-/// Loads 64 unsigned 16-bit values into four `u16x16` vectors.
-#[expect(clippy::inline_always, reason = "keep 64-lane load in the SIMD scope")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn load_u16_64<S: Simd>(simd: S, src: &[u16; 64]) -> [u16x16<S>; 4] {
     load_four(simd, src)
 }
 
-/// Shifts and clamps 64 `u16` indices to `0..=255` and packs them into `u8x64`.
-#[expect(
-    clippy::inline_always,
-    reason = "keep 64-lane index narrowing in the SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn clamp_u16_indices_64<S: Simd>(simd: S, indices: [u16x16<S>; 4], shift: u32) -> u8x64<S> {
     let max_x = u16x16::splat(simd, 255);
@@ -107,12 +79,7 @@ fn clamp_u16_indices_64<S: Simd>(simd: S, indices: [u16x16<S>; 4], shift: u32) -
     )
 }
 
-/// Looks up and interpolates 64 unsigned sample indices in a 256-byte table
-/// for `bit_depth = 8 + extra_bits` (`extra_bits <= 2`).
-#[expect(
-    clippy::inline_always,
-    reason = "keep 64-lane scale interpolation in the SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn lookup_u16_64<S: Simd>(
     simd: S,
@@ -136,20 +103,10 @@ fn lookup_u16_64<S: Simd>(
         let rem = i.bitcast::<i16x16<S>>() & mask;
         s + (((n - s) * rem + round) >> shift)
     };
-    [
-        interp(indices[0], s[0], n[0]),
-        interp(indices[1], s[1], n[1]),
-        interp(indices[2], s[2], n[2]),
-        interp(indices[3], s[3], n[3]),
-    ]
+    core::array::from_fn(|k| interp(indices[k], s[k], n[k]))
 }
 
-/// Evaluates 64 9/10-bit sample indices with one 256-byte swizzle over a
-/// packed `(scale - min_s, delta - min_d)` table.
-#[expect(
-    clippy::inline_always,
-    reason = "keep single-lookup 10-bit scale interpolation in the SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn lookup_packed_u16_64<S: Simd>(
     simd: S,
@@ -173,19 +130,10 @@ fn lookup_packed_u16_64<S: Simd>(
         let rem = i.bitcast::<i16x16<S>>() & rem_mask;
         s + ((d * rem + round) >> shift)
     };
-    [
-        unpack(indices[0], p[0]),
-        unpack(indices[1], p[1]),
-        unpack(indices[2], p[2]),
-        unpack(indices[3], p[3]),
-    ]
+    core::array::from_fn(|k| unpack(indices[k], p[k]))
 }
 
-/// Applies four `i16x16` scale vectors and 64 noise values to a `u16` block.
-#[expect(
-    clippy::inline_always,
-    reason = "keep 64-sample u16 noise application in the SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn apply_noise_u16_64<S: Simd>(
     simd: S,
@@ -209,8 +157,7 @@ fn apply_noise_u16_64<S: Simd>(
     }
 }
 
-/// Stores `K` `i16x16` vectors into a `16 * K`-element output block.
-#[expect(clippy::inline_always, reason = "keep lane store in the SIMD scope")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn store_i16_blocks<S: Simd, const K: usize, const N: usize>(
     values: [i16x16<S>; K],
@@ -222,12 +169,7 @@ fn store_i16_blocks<S: Simd, const K: usize, const N: usize>(
     }
 }
 
-/// Runs an `N`-lane block mapper from `src` into `dst`, finishing any partial
-/// tail with one overlapping (or zero-padded) final block.
-#[expect(
-    clippy::inline_always,
-    reason = "keep N-lane row mapping in the SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn map_row_to_i16<T: Copy + Default, const N: usize>(
     dst: &mut [i16],
@@ -255,12 +197,7 @@ fn map_row_to_i16<T: Copy + Default, const N: usize>(
     }
 }
 
-/// Runs an `N`-lane in-place row transform with a pre-copied final tail so
-/// overlapping tail writes never read already-mutated samples.
-#[expect(
-    clippy::inline_always,
-    reason = "keep N-lane in-place row loop in the SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn map_row_in_place<T: Copy + Default, const N: usize>(
     row: &mut [T],
@@ -290,12 +227,8 @@ fn map_row_in_place<T: Copy + Default, const N: usize>(
     }
 }
 
-/// Vectorized `scale_lut` lookup for a luma row into `scale`.
 #[cfg(test)]
-#[expect(
-    clippy::inline_always,
-    reason = "keep luma scale lookup in the selected SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn luma_scale_row<S: Simd, T: ReconSample>(
     simd: S,
@@ -341,12 +274,7 @@ pub(super) fn luma_scale_row<S: Simd, T: ReconSample>(
     });
 }
 
-/// Vectorized `scale_lut` lookup for a row of non-negative `i16` scaling
-/// indices (such as [`super::chroma_index_row`] output).
-#[expect(
-    clippy::inline_always,
-    reason = "keep chroma scale lookup in the selected SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn scale_index_row<S: Simd>(simd: S, scale: &mut [i16], index: &[i16], lut: &ScaleLut) {
     splot_core::in_scope!(simd, {
@@ -354,40 +282,22 @@ pub(super) fn scale_index_row<S: Simd>(simd: S, scale: &mut [i16], index: &[i16]
         let zero = i16x16::splat(simd, 0);
         let load_clamped = |src: &[i16; 64]| {
             let parts = src.as_chunks::<16>().0;
-            let clamp = |p: &[i16; 16]| i16x16::load_array_ref(simd, p).max(zero).bitcast();
-            [
-                clamp(&parts[0]),
-                clamp(&parts[1]),
-                clamp(&parts[2]),
-                clamp(&parts[3]),
-            ]
+            core::array::from_fn(|k| i16x16::load_array_ref(simd, &parts[k]).max(zero).bitcast())
         };
         match &lut.table {
             ScaleTable::Flat(flat) => {
                 let len = scale.len().min(index.len());
                 scale[..len].fill(i16::from(*flat));
             }
-            ScaleTable::Bytes {
-                packed: Some(packed),
-                ..
-            } => {
-                let tables = load_byte_tables(simd, &packed.bytes);
+            ScaleTable::Bytes { table, packed } => {
+                let tables = load_byte_tables(simd, packed.as_ref().map_or(table, |p| &p.bytes));
                 map_row_to_i16::<i16, 64>(scale, index, |src, dst| {
                     let idx = load_clamped(src);
-                    store_i16_blocks(
-                        lookup_packed_u16_64(simd, &tables, packed, idx, extra_bits),
-                        dst,
-                    );
-                });
-            }
-            ScaleTable::Bytes {
-                table,
-                packed: None,
-            } => {
-                let tables = load_byte_tables(simd, table);
-                map_row_to_i16::<i16, 64>(scale, index, |src, dst| {
-                    let idx = load_clamped(src);
-                    store_i16_blocks(lookup_u16_64(simd, &tables, idx, extra_bits), dst);
+                    let vals = match packed {
+                        Some(p) => lookup_packed_u16_64(simd, &tables, p, idx, extra_bits),
+                        None => lookup_u16_64(simd, &tables, idx, extra_bits),
+                    };
+                    store_i16_blocks(vals, dst);
                 });
             }
             ScaleTable::Wide { .. } => {}
@@ -395,11 +305,7 @@ pub(super) fn scale_index_row<S: Simd>(simd: S, scale: &mut [i16], index: &[i16]
     });
 }
 
-/// Applies constant-scale grain across a row without a table lookup.
-#[expect(
-    clippy::inline_always,
-    reason = "keep constant-scale noise loop in the SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn add_flat_noise_lanes<S: Simd, L: GrainLanes>(
     simd: S,
@@ -418,11 +324,7 @@ fn add_flat_noise_lanes<S: Simd, L: GrainLanes>(
     });
 }
 
-/// Fused luma `scale_lut` evaluation and noise addition on a row.
-#[expect(
-    clippy::inline_always,
-    reason = "keep fused luma row in the selected SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn add_luma_noise_row<S: Simd, T: ReconSample>(
     simd: S,
@@ -486,12 +388,7 @@ pub(super) fn add_luma_noise_row<S: Simd, T: ReconSample>(
     })
 }
 
-/// Fused luma `scale_lut` lookup and noise addition on an 8-bit `u8` row via
-/// a 256-byte table (`WIDE = true` uses 512-bit AVX-512 lanes).
-#[expect(
-    clippy::inline_always,
-    reason = "keep the complete luma row in its SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(crate) fn add_luma_noise_u8<S: Simd, const WIDE: bool>(
     simd: S,
@@ -514,10 +411,7 @@ pub(crate) fn add_luma_noise_u8<S: Simd, const WIDE: bool>(
     })
 }
 
-#[expect(
-    clippy::inline_always,
-    reason = "keep each 64-byte luma block in the SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn apply_luma_u8_block<S: Simd, const WIDE: bool>(
     simd: S,
@@ -553,25 +447,22 @@ fn apply_luma_u8_block<S: Simd, const WIDE: bool>(
         let orig = widen_u8_64(simd, samples);
         let scales = widen_u8_64(simd, scale);
         let noise = noise.as_chunks::<16>().0;
-        let step = |o: i16x16<S>, s: i16x16<S>, g: &[i16; 16]| {
-            add_noise_vector(simd, o, s, i16x16::load_array_ref(simd, g), params)
-                .bitcast::<u16x16<S>>()
-        };
-        let o0 = step(orig[0], scales[0], &noise[0]);
-        let o1 = step(orig[1], scales[1], &noise[1]);
-        let o2 = step(orig[2], scales[2], &noise[2]);
-        let o3 = step(orig[3], scales[3], &noise[3]);
-        simd.combine_u8x32(o0.narrow(o1), o2.narrow(o3))
+        let out: [u16x16<S>; 4] = core::array::from_fn(|k| {
+            add_noise_vector(
+                simd,
+                orig[k],
+                scales[k],
+                i16x16::load_array_ref(simd, &noise[k]),
+                params,
+            )
+            .bitcast()
+        });
+        simd.combine_u8x32(out[0].narrow(out[1]), out[2].narrow(out[3]))
             .store_array(row);
     }
 }
 
-/// Fused luma `scale_lut` lookup and noise addition on a `u16` row (`bit_depth <= 10`)
-/// via a 256-byte table (`WIDE = true` uses 512-bit AVX-512 lanes).
-#[expect(
-    clippy::inline_always,
-    reason = "keep the complete luma row in its SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(crate) fn add_luma_noise_u16<S: Simd, const WIDE: bool>(
     simd: S,
@@ -590,10 +481,7 @@ pub(crate) fn add_luma_noise_u16<S: Simd, const WIDE: bool>(
     })
 }
 
-#[expect(
-    clippy::inline_always,
-    reason = "keep each 64-sample luma block in the SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn apply_luma_u16_block<S: Simd, const WIDE: bool>(
     simd: S,
@@ -607,40 +495,25 @@ fn apply_luma_u16_block<S: Simd, const WIDE: bool>(
     if WIDE {
         let out = row.as_chunks_mut::<16>().0;
         let noise = noise.as_chunks::<32>().0;
-        let orig_lo = simd.combine_i16x16(orig[0].bitcast(), orig[1].bitcast());
-        let orig_hi = simd.combine_i16x16(orig[2].bitcast(), orig[3].bitcast());
-        let scale_lo = simd.combine_i16x16(scale[0], scale[1]);
-        let scale_hi = simd.combine_i16x16(scale[2], scale[3]);
-        let res_lo = add_noise_vector(
-            simd,
-            orig_lo,
-            scale_lo,
-            i16x32::load_array_ref(simd, &noise[0]),
-            params,
-        );
-        let res_hi = add_noise_vector(
-            simd,
-            orig_hi,
-            scale_hi,
-            i16x32::load_array_ref(simd, &noise[1]),
-            params,
-        );
-        let (r0, r1) = simd.split_i16x32(res_lo);
-        let (r2, r3) = simd.split_i16x32(res_hi);
-        r0.bitcast::<u16x16<S>>().store_array(&mut out[0]);
-        r1.bitcast::<u16x16<S>>().store_array(&mut out[1]);
-        r2.bitcast::<u16x16<S>>().store_array(&mut out[2]);
-        r3.bitcast::<u16x16<S>>().store_array(&mut out[3]);
+        for half in 0..2 {
+            let res = add_noise_vector(
+                simd,
+                simd.combine_i16x16(orig[2 * half].bitcast(), orig[2 * half + 1].bitcast()),
+                simd.combine_i16x16(scale[2 * half], scale[2 * half + 1]),
+                i16x32::load_array_ref(simd, &noise[half]),
+                params,
+            );
+            let (r0, r1) = simd.split_i16x32(res);
+            r0.bitcast::<u16x16<S>>().store_array(&mut out[2 * half]);
+            r1.bitcast::<u16x16<S>>()
+                .store_array(&mut out[2 * half + 1]);
+        }
     } else {
         apply_noise_u16_64(simd, orig, scale, noise, row, params);
     }
 }
 
-/// Reassembles 16 32-bit integers from four native-endian byte planes.
-#[expect(
-    clippy::inline_always,
-    reason = "keep byte-plane reassembly in the SIMD scope"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn zip_i32_16<S: Simd>(
     simd: S,
@@ -660,34 +533,20 @@ fn zip_i32_16<S: Simd>(
     (simd.combine_i32x4(v0, v1), simd.combine_i32x4(v2, v3))
 }
 
-/// Looks up 64 32-bit table entries from four byte-plane 256-byte tables.
-#[expect(clippy::inline_always, reason = "keep 32-bit lookup in the SIMD scope")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn lookup_i32_64<S: Simd>(simd: S, planes: &[[u8x64<S>; 4]; 4], index: u8x64<S>) -> [i32x8<S>; 8] {
-    let split4 = |plane: &[u8x64<S>; 4]| {
+    let qs = planes.each_ref().map(|plane| {
         let (lo, hi) = simd.split_u8x64(lookup_256(simd, plane, index));
-        let (q0, q1) = simd.split_u8x32(lo);
-        let (q2, q3) = simd.split_u8x32(hi);
+        let ((q0, q1), (q2, q3)) = (simd.split_u8x32(lo), simd.split_u8x32(hi));
         [q0, q1, q2, q3]
-    };
-    let q0 = split4(&planes[0]);
-    let q1 = split4(&planes[1]);
-    let q2 = split4(&planes[2]);
-    let q3 = split4(&planes[3]);
-    let (a0, a1) = zip_i32_16(simd, q0[0], q1[0], q2[0], q3[0]);
-    let (a2, a3) = zip_i32_16(simd, q0[1], q1[1], q2[1], q3[1]);
-    let (a4, a5) = zip_i32_16(simd, q0[2], q1[2], q2[2], q3[2]);
-    let (a6, a7) = zip_i32_16(simd, q0[3], q1[3], q2[3], q3[3]);
-    [a0, a1, a2, a3, a4, a5, a6, a7]
+    });
+    let p: [(i32x8<S>, i32x8<S>); 4] =
+        core::array::from_fn(|k| zip_i32_16(simd, qs[0][k], qs[1][k], qs[2][k], qs[3][k]));
+    core::array::from_fn(|k| if k % 2 == 0 { p[k / 2].0 } else { p[k / 2].1 })
 }
 
-/// Vectorized § 7.21.7.5 scaling and noise addition for planes whose scaling
-/// entries leave `0..=255` or whose bit depth exceeds 10.
-#[expect(
-    clippy::inline_always,
-    clippy::too_many_arguments,
-    reason = "keep 32-bit scaling row in the selected SIMD scope"
-)]
+#[expect(clippy::inline_always, clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn add_wide_scale_noise_row<S: Simd, T: ReconSample>(
     simd: S,
@@ -714,11 +573,7 @@ pub(super) fn add_wide_scale_noise_row<S: Simd, T: ReconSample>(
     })
 }
 
-#[expect(
-    clippy::inline_always,
-    clippy::too_many_arguments,
-    reason = "keep 32-bit scaling loop in the SIMD scope"
-)]
+#[expect(clippy::inline_always, clippy::too_many_arguments)]
 #[inline(always)]
 fn add_wide_scale_noise_lanes<S: Simd, L: GrainLanes>(
     simd: S,
@@ -737,12 +592,7 @@ fn add_wide_scale_noise_lanes<S: Simd, L: GrainLanes>(
     if len == 0 {
         return;
     }
-    let planes = [
-        load_byte_tables(simd, &raw_planes[0]),
-        load_byte_tables(simd, &raw_planes[1]),
-        load_byte_tables(simd, &raw_planes[2]),
-        load_byte_tables(simd, &raw_planes[3]),
-    ];
+    let planes = raw_planes.each_ref().map(|p| load_byte_tables(simd, p));
     let (row, noise) = (&mut row[..len], &noise[..len]);
     let index = index.map(|index| &index[..len]);
     let tail_idx = (!len.is_multiple_of(64))
@@ -761,11 +611,7 @@ fn add_wide_scale_noise_lanes<S: Simd, L: GrainLanes>(
     });
 }
 
-#[expect(
-    clippy::inline_always,
-    clippy::too_many_arguments,
-    reason = "keep 32-bit scaling block in the SIMD scope"
-)]
+#[expect(clippy::inline_always, clippy::too_many_arguments)]
 #[inline(always)]
 fn apply_wide_scale_block<S: Simd, L: GrainLanes>(
     simd: S,
@@ -778,75 +624,58 @@ fn apply_wide_scale_block<S: Simd, L: GrainLanes>(
     params: NoiseParams,
 ) {
     let halves = row.as_chunks::<32>().0;
-    let (o0, o1) = L::load32(simd, &halves[0]);
-    let (o2, o3) = L::load32(simd, &halves[1]);
-    let widen_u16 = |v: i16x16<S>| {
+    let ((o0, o1), (o2, o3)) = (L::load32(simd, &halves[0]), L::load32(simd, &halves[1]));
+    let orig_pairs = [o0, o1, o2, o3].map(|v| {
         let (a, b) = v.bitcast::<u16x16<S>>().widen();
         (a.bitcast::<i32x8<S>>(), b.bitcast::<i32x8<S>>())
-    };
-    let (orig0, orig1) = widen_u16(o0);
-    let (orig2, orig3) = widen_u16(o1);
-    let (orig4, orig5) = widen_u16(o2);
-    let (orig6, orig7) = widen_u16(o3);
-    let orig = [orig0, orig1, orig2, orig3, orig4, orig5, orig6, orig7];
+    });
+    let orig: [i32x8<S>; 8] = core::array::from_fn(|k| {
+        if k % 2 == 0 {
+            orig_pairs[k / 2].0
+        } else {
+            orig_pairs[k / 2].1
+        }
+    });
     let idx_i32 = index.map_or(orig, |index| widen_i16_64(simd, index));
 
     let shift = u32::from(bit_depth - 8);
-    let zero = i32x8::splat(simd, 0);
-    let max_x = i32x8::splat(simd, 255);
-    let clamp_x = |v: i32x8<S>| (v >> shift).clamp(zero, max_x);
-    let x_i32 = [
-        clamp_x(idx_i32[0]),
-        clamp_x(idx_i32[1]),
-        clamp_x(idx_i32[2]),
-        clamp_x(idx_i32[3]),
-        clamp_x(idx_i32[4]),
-        clamp_x(idx_i32[5]),
-        clamp_x(idx_i32[6]),
-        clamp_x(idx_i32[7]),
-    ];
-    let x_u16: [u16x16<S>; 4] = [
-        x_i32[0].narrow(x_i32[1]).bitcast(),
-        x_i32[2].narrow(x_i32[3]).bitcast(),
-        x_i32[4].narrow(x_i32[5]).bitcast(),
-        x_i32[6].narrow(x_i32[7]).bitcast(),
-    ];
+    let (zero, max_x) = (i32x8::splat(simd, 0), i32x8::splat(simd, 255));
+    let x_i32 = idx_i32.map(|v| (v >> shift).clamp(zero, max_x));
+    let x_u16: [u16x16<S>; 4] =
+        core::array::from_fn(|k| x_i32[2 * k].narrow(x_i32[2 * k + 1]).bitcast());
     let x_u8 = simd.combine_u8x32(x_u16[0].narrow(x_u16[1]), x_u16[2].narrow(x_u16[3]));
     let start = lookup_i32_64(simd, planes, x_u8);
     let scale = if shift == 0 {
         start
     } else {
-        let next_x = simd.saturating_add_u8x64(x_u8, u8x64::splat(simd, 1));
-        let next = lookup_i32_64(simd, planes, next_x);
-        let c256 = i32x8::splat(simd, tail);
-        let round = i32x8::splat(simd, 1 << (shift - 1));
-        let interp = |k: usize| {
+        let next = lookup_i32_64(
+            simd,
+            planes,
+            simd.saturating_add_u8x64(x_u8, u8x64::splat(simd, 1)),
+        );
+        let (c256, round) = (
+            i32x8::splat(simd, tail),
+            i32x8::splat(simd, 1 << (shift - 1)),
+        );
+        core::array::from_fn(|k| {
             let rem = idx_i32[k] - (x_i32[k] << shift);
             let hi = x_i32[k].simd_eq(max_x).select(c256, next[k]);
             start[k] + (((hi - start[k]) * rem + round) >> shift)
-        };
-        [
-            interp(0),
-            interp(1),
-            interp(2),
-            interp(3),
-            interp(4),
-            interp(5),
-            interp(6),
-            interp(7),
-        ]
+        })
     };
 
     let grain = widen_i16_64(simd, noise);
-    let min_v = i32x8::splat(simd, params.min);
-    let max_v = i32x8::splat(simd, params.max);
-    let p_shift = u32::from(params.shift);
+    let (min_v, max_v, p_shift) = (
+        i32x8::splat(simd, params.min),
+        i32x8::splat(simd, params.max),
+        u32::from(params.shift),
+    );
     let p_round = if p_shift == 0 {
         zero
     } else {
         i32x8::splat(simd, 1 << (p_shift - 1))
     };
-    let apply = |k: usize| -> u32x8<S> {
+    let out_u32: [u32x8<S>; 8] = core::array::from_fn(|k| {
         let prod = scale[k] * grain[k];
         let delta = if p_shift == 0 {
             prod
@@ -854,26 +683,14 @@ fn apply_wide_scale_block<S: Simd, L: GrainLanes>(
             (prod + p_round) >> p_shift
         };
         (orig[k] + delta).clamp(min_v, max_v).bitcast()
-    };
-    let out_u32 = [
-        apply(0),
-        apply(1),
-        apply(2),
-        apply(3),
-        apply(4),
-        apply(5),
-        apply(6),
-        apply(7),
-    ];
+    });
     let dst = row.as_chunks_mut::<32>().0;
-    L::store32(
-        out_u32[0].narrow(out_u32[1]).bitcast(),
-        out_u32[2].narrow(out_u32[3]).bitcast(),
-        &mut dst[0],
-    );
-    L::store32(
-        out_u32[4].narrow(out_u32[5]).bitcast(),
-        out_u32[6].narrow(out_u32[7]).bitcast(),
-        &mut dst[1],
-    );
+    for half in 0..2 {
+        let k = 4 * half;
+        L::store32(
+            out_u32[k].narrow(out_u32[k + 1]).bitcast(),
+            out_u32[k + 2].narrow(out_u32[k + 3]).bitcast(),
+            &mut dst[half],
+        );
+    }
 }

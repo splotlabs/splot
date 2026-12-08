@@ -108,6 +108,7 @@ fn full_state(r: usize, c: usize, seq: &SequenceHeader, intra: bool) -> TileIntr
     TileIntrabcPreludeState::new_for_tile((r, c), 0..r, 0..c, seq, intra, true).unwrap()
 }
 
+#[expect(clippy::too_many_arguments)]
 fn read_info(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,

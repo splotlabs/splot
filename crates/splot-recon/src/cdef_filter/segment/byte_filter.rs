@@ -5,7 +5,6 @@
 
 use super::*;
 
-/// [`CdefConstrain8::apply_diff`] on 32 lanes.
 #[derive(Clone, Copy)]
 struct CdefConstrainWide<S: SimdToken> {
     threshold: u8x32<S>,
@@ -26,8 +25,6 @@ impl<S: SimdToken> CdefConstrainWide<S> {
         self.apply_magnitude(simd, quads, diff, diff.abs().bitcast())
     }
 
-    /// `constrain` of a difference with the sign of `diff` and the absolute
-    /// value `magnitude`, either saturated.
     #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
     #[inline(always)]
     fn apply_magnitude<Q: QuadLanes<S>>(
@@ -41,9 +38,6 @@ impl<S: SimdToken> CdefConstrainWide<S> {
         quads.clamp(simd, diff, magnitude, clip)
     }
 
-    /// `constrain(tap - center)` on `u8` samples as the tap clipped to
-    /// `center -/+ clip` minus the centre: the clip is below 128, so the
-    /// wrapping difference is exact.
     #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
     #[inline(always)]
     fn apply(self, tap: u8x32<S>, center: u8x32<S>) -> i8x32<S> {
@@ -56,31 +50,14 @@ impl<S: SimdToken> CdefConstrainWide<S> {
     }
 }
 
-/// The window samples minus `base` fit `u8`: taps constrain as clipped bytes.
 pub(super) const QUAD_REBASED: u8 = 0;
-/// As [`QUAD_REBASED`] with a window range below 128: a wrapping byte
-/// difference is the tap difference.
 pub(super) const QUAD_SIGNED: u8 = 1;
-/// Any window of a filter [`cdef_quad_diffs_fit`] admits: each tap difference
-/// is its sign with its magnitude saturated to `u8`.
 pub(super) const QUAD_DIFFS: u8 = 2;
 
-/// Whether [`QUAD_DIFFS`] computes `filter` exactly: strengths below 64 whose
-/// `strength << dampingAdj` is at most 255, so that `constrain` is already
-/// zero for every magnitude that saturates `u8`, and a secondary family that
-/// sums in `i8`. The rounded sum moves the centre by less than 127, so the
-/// `min`/`max` clamp may read differences saturated to `i8`.
 pub(super) fn cdef_quad_diffs_fit(filter: &CdefBlockFilter) -> bool {
     filter.sec_str < 32 && cdef_diffs_fit(filter, 255)
 }
 
-/// [`cdef_filter_rows_8bit`] for a segment block of `ROWS` rows of 8 lanes,
-/// four rows per 32-lane vector, in the `QUAD_*` tap form `MODE`: one vector
-/// per tap view holds the window samples minus `base`, or their differences
-/// from the centre. A primary pair, at most `2 * pri_str`, and a
-/// secondary family, at most `4 * sec_str`, sum in `i8`; the rounded offset,
-/// below 72 in magnitude, is clamped to the tap range in `i8` and added to
-/// the centre samples.
 #[inline(never)]
 pub(super) fn cdef_filter_rows_u8_quad<
     S: SimdToken,
@@ -224,17 +201,6 @@ pub(super) fn cdef_filter_rows_u8_quad<
     )
 }
 
-/// Filters the byte scratch of a segment's
-/// `ROWS`-row block, 8 lanes wide, four rows per 32-lane vector, for
-/// filters [`cdef_wide8_fits`] admits, with `constrain` in the
-/// [`cdef_window_mode`] `MODE`.
-/// The constrained taps are summed in `i8` per family, the primary as
-/// `2 * pair0 + pair1` for `Cdef_Pri_Taps` `[4, 2]` or `pair0 + pair1` for
-/// `[3, 3]`, then widen once and take the remaining weight 2 or 3.
-/// Packed chroma pairs keep the quad's lane order for deinterleaving.
-///
-/// Kept out of line: inlined into the kernel dispatch it ran more
-/// instructions.
 #[inline(never)]
 pub(super) fn cdef_filter_rows_wide8<
     S: SimdToken,
@@ -388,7 +354,6 @@ pub(super) fn cdef_filter_rows_wide8<
 
 #[cfg(target_arch = "x86_64")]
 fearless_simd::kernel!(
-    /// Rounds a single tap family's byte sum with its remaining weight.
     #[inline(always)]
     pub(super) fn round_single_avx2(t: Avx2, taps: i8x32<Avx2>, scale: i16) -> i8x32<Avx2> {
         use core::arch::x86_64::{

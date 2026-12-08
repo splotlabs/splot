@@ -13,8 +13,6 @@ mod x86_sums;
 #[cfg(target_arch = "x86_64")]
 use x86_sums::{rows_8x8_sums, unit_8x8};
 
-/// `OPFL_GRAD_UNIT` (§ 3): the gradients of § 7.13.3.11 clamp their taps to
-/// units of this many samples in each direction.
 const GRADIENT_UNIT: usize = 16;
 const MAX_LS_BITS: u32 = 26;
 const MV_REFINE_PREC_BITS: i32 = 4;
@@ -142,9 +140,8 @@ pub(crate) fn derive_optflow_mv_deltas_into<'a, P: ReconSample>(
 }
 
 /// Derives AV2 § 7.13.3.9 optical-flow deltas for each `unit_size` square using `backend`.
-///
 /// # Errors
-/// Returns parameter, buffer-length, or solve-overflow errors.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[expect(clippy::too_many_arguments)]
 pub fn derive_optflow_mv_deltas_into_with<'a, P: ReconSample>(
     backend: SimdBackend,
@@ -177,8 +174,6 @@ pub fn derive_optflow_mv_deltas_into_with<'a, P: ReconSample>(
     Ok(&scratch.deltas)
 }
 
-/// The reduced § 7.13.3.9 distances, the § 7.13.3.10 `BitDepth - 8` rounding
-/// shift and the `Clip1` maximum of one block's optical flow.
 #[derive(Clone, Copy)]
 struct Weights {
     distances: [i32; 2],
@@ -186,16 +181,10 @@ struct Weights {
     max: u16,
 }
 
-/// A validated block of [`derive_optflow_mv_deltas_into`]: predictions,
-/// starts, stride, `[width, height]` and unit size.
 type Block<'a, P> = ([&'a [P]; 2], [usize; 2], usize, [usize; 2], usize);
 
-/// One gradient unit of a [`Block`]: predictions, starts and stride.
 type Tile<'a, P> = ([&'a [P]; 2], [usize; 2], usize);
 
-/// The deltas of [`derive_optflow_mv_deltas_into`] over its validated block,
-/// one gradient unit (`W` and `H` 16, or 8 at a block narrower or lower
-/// than 16) at a time.
 #[inline]
 fn block_deltas<S: Simd, P: ReconSample>(
     simd: S,
@@ -238,21 +227,12 @@ fn block_deltas<S: Simd, P: ReconSample>(
     })
 }
 
-/// Byte indices that repeat the first `i16` lane of a 128-bit block.
 const FIRST_LANE: [u8; 16] = [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1];
-/// Byte indices that repeat the last `i16` lane of a 128-bit block.
 const LAST_LANE: [u8; 16] = [
     14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
 ];
 
-/// The `[su2, sv2, suv, suw, svw]` sums of the 8x8 units of one `W` x `H`
-/// gradient unit (8 or 16 each, not both 8) in raster order: row by row, the
-/// § 7.13.3.10 `tmp` and `pDiff` lanes of both predictions, their § 7.13.3.11
-/// gradients with the taps clamped to the unit, and the products, all in
-/// registers. The `tmp` rows two above and two below the current row stay
-/// in a five-row window; `pDiff` is derived again from the current row's
-/// samples. An 8-wide unit fills the low eight lanes.
-#[expect(clippy::inline_always, reason = "per-unit optical-flow hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn tile_sums<S: Simd, P: ReconSample, const W: usize, const H: usize>(
     simd: S,
@@ -312,7 +292,7 @@ fn tile_sums<S: Simd, P: ReconSample, const W: usize, const H: usize>(
     units.map(|sums| unit_sums(sums, 64))
 }
 
-#[expect(clippy::inline_always, reason = "per-row optical-flow hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn horizontal_gradient<S: Simd, const W: usize>(row: i16x16<S>) -> i16x16<S> {
     let simd = row.simd;
@@ -335,7 +315,7 @@ fn horizontal_gradient<S: Simd, const W: usize>(row: i16x16<S>) -> i16x16<S> {
     })
 }
 
-#[expect(clippy::inline_always, reason = "per-unit optical-flow hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn tile_8x8<S: Simd, P: ReconSample>(
     simd: S,
@@ -371,7 +351,7 @@ fn tile_8x8<S: Simd, P: ReconSample>(
     units.map(|sums| unit_sums(sums, 16))
 }
 
-#[expect(clippy::inline_always, reason = "per-row optical-flow hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn sample_row<S: Simd, P: ReconSample>(simd: S, pred: &[P], at: usize, max: u16) -> u16x16<S> {
     let at = at.min(pred.len().saturating_sub(16));
@@ -386,7 +366,7 @@ fn sample_row<S: Simd, P: ReconSample>(simd: S, pred: &[P], at: usize, max: u16)
     u16x16::load_array(simd, words.unwrap_or_default()).min(u16x16::splat(simd, max))
 }
 
-#[expect(clippy::inline_always, reason = "per-row optical-flow hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn sample_pair<S: Simd, P: ReconSample>(
     simd: S,
@@ -412,154 +392,9 @@ fn sample_pair<S: Simd, P: ReconSample>(
     first.combine(second).min(u16x16::splat(simd, max))
 }
 
-struct ValidatedStrided8x8<'a> {
-    pred0: &'a [u16],
-    pred1: &'a [u16],
-    distances: [i32; 2],
-    downshift: u32,
-    max_sample: u16,
-}
-
-#[inline]
-fn validate_strided_8x8<'a>(
-    (pred0, start0): (&'a [u16], usize),
-    (pred1, start1): (&'a [u16], usize),
-    stride: usize,
-    bit_depth: BitDepth,
-    distances: [i32; 2],
-) -> Result<Option<ValidatedStrided8x8<'a>>> {
-    if stride < 8 {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: 8,
-            actual: stride,
-        });
-    }
-    let span_len = stride
-        .checked_mul(7)
-        .and_then(|offset| offset.checked_add(8))
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "strided optical-flow predictor span",
-        })?;
-    let pred0 = pred0.get(start0..start0.saturating_add(span_len)).ok_or(
-        ReconError::BufferLengthMismatch {
-            expected: start0.saturating_add(span_len),
-            actual: pred0.len(),
-        },
-    )?;
-    let pred1 = pred1.get(start1..start1.saturating_add(span_len)).ok_or(
-        ReconError::BufferLengthMismatch {
-            expected: start1.saturating_add(span_len),
-            actual: pred1.len(),
-        },
-    )?;
-    if distances.contains(&0) {
-        return Ok(None);
-    }
-
-    Ok(Some(ValidatedStrided8x8 {
-        pred0,
-        pred1,
-        distances: reduce_distances(distances),
-        downshift: u32::from(bit_depth.bits().saturating_sub(8)),
-        max_sample: bit_depth.max_sample(),
-    }))
-}
-
-/// Derives the AV2 § 7.13.3.9 optical-flow delta for one 8x8 strided unit using
-/// caller-selected `backend`.
-///
+/// Derives the § 7.13.3.9 optical-flow delta for an 8x8 eight-bit unit using caller-selected `backend`, returning `Ok(None)` when its SAD falls below `sad_threshold`.
 /// # Errors
-/// Returns [`ReconError`] when `stride` or buffer lengths are too short or the
-/// solve overflows.
-#[doc(hidden)]
-#[expect(clippy::too_many_arguments)]
-#[inline]
-pub fn derive_optflow_mv_delta_8x8_strided_into_with(
-    backend: SimdBackend,
-    pred0: &[u16],
-    start0: usize,
-    pred1: &[u16],
-    start1: usize,
-    stride: usize,
-    bit_depth: BitDepth,
-    distances: [i32; 2],
-) -> Result<[[i32; 2]; 2]> {
-    let Some(v) = validate_strided_8x8(
-        (pred0, start0),
-        (pred1, start1),
-        stride,
-        bit_depth,
-        distances,
-    )?
-    else {
-        return Ok([[0; 2]; 2]);
-    };
-    splot_core::with_simd!(backend, simd => {
-        strided_8x8_delta(
-            simd,
-            v.pred0,
-            v.pred1,
-            stride,
-            v.distances,
-            v.downshift,
-            v.max_sample,
-        )
-    })
-}
-
-/// [`derive_optflow_mv_delta_8x8_strided_into_with`] over its validated spans.
-#[inline]
-fn strided_8x8_delta<S: Simd>(
-    simd: S,
-    pred0: &[u16],
-    pred1: &[u16],
-    stride: usize,
-    distances: [i32; 2],
-    downshift: u32,
-    max_sample: u16,
-) -> Result<[[i32; 2]; 2]> {
-    let mut peak = u16x16::splat(simd, 0);
-    let mut weighted = [i16x16::splat(simd, 0); 4];
-    let mut difference = weighted;
-    for pair in 0..4 {
-        let rows = |pred: &[u16]| {
-            let row = |row: usize| pred.get(row * stride..).and_then(<[u16]>::first_chunk::<8>);
-            let (upper, lower) = (row(2 * pair)?, row(2 * pair + 1)?);
-            Some(simd.combine_u16x8(
-                u16x8::load_array_ref(simd, upper),
-                u16x8::load_array_ref(simd, lower),
-            ))
-        };
-        let (Some(left), Some(right)) = (rows(pred0), rows(pred1)) else {
-            return Err(ReconError::BufferLengthMismatch {
-                expected: (2 * pair + 1) * stride + 8,
-                actual: pred0.len().min(pred1.len()),
-            });
-        };
-        peak = peak.max(left).max(right);
-        (weighted[pair], difference[pair]) =
-            weighted_difference_row(left.bitcast(), right.bitcast(), distances, downshift);
-    }
-    if peak.reduce_max() > max_sample {
-        return Err(ReconError::SampleOutOfRange {
-            plane: crate::PlaneId::Y,
-            sample_index: 0,
-            value: 0,
-            max: 0,
-        });
-    }
-    if unchanged(simd, &difference) {
-        return Ok([[0; 2]; 2]);
-    }
-    solve_sums(whole_8x8(pair_sums(simd, weighted, difference)), distances)
-}
-
-/// Derives the § 7.13.3.9 optical-flow delta for an 8x8 eight-bit unit using
-/// caller-selected `backend`, returning `Ok(None)` when its SAD falls below
-/// `sad_threshold`.
-///
-/// # Errors
-/// Returns [`ReconError`] if the optical-flow solve overflows.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[doc(hidden)]
 #[inline]
 pub fn optflow_unit_8x8_u8_with(
@@ -576,8 +411,6 @@ pub fn optflow_unit_8x8_u8_with(
     splot_core::with_simd!(backend, simd => unit_8x8(simd, &rows, reduced, sad_threshold.unwrap_or(0)))
 }
 
-/// [`optflow_unit_8x8_u8_with`] of its eight-byte rows and reduced `distances`:
-/// the SAD from the `i16` differences, then the sums of [`rows_8x8_sums`].
 #[cfg(not(target_arch = "x86_64"))]
 #[inline]
 fn unit_8x8<S: Simd>(
@@ -620,12 +453,9 @@ fn unit_8x8<S: Simd>(
     .map(Some)
 }
 
-/// Derives the § 7.13.3.9 optical-flow delta for an 8x8 `u16` unit using
-/// caller-selected `backend`, returning `Ok(None)` when its SAD falls below
-/// `sad_threshold`.
-///
+/// Derives the § 7.13.3.9 optical-flow delta for an 8x8 `u16` unit using caller-selected `backend`, returning `Ok(None)` when its SAD falls below `sad_threshold`.
 /// # Errors
-/// Returns [`ReconError`] if the optical-flow solve overflows.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[doc(hidden)]
 #[inline]
 pub fn optflow_unit_8x8_u16_with(
@@ -690,7 +520,6 @@ fn unit_8x8_u16_simd<S: Simd>(
     solve_sums(whole_8x8(pair_sums(simd, weighted, difference)), distances).map(Some)
 }
 
-/// Whether every lane of the row pairs `difference` is zero.
 #[inline]
 fn unchanged<S: Simd>(simd: S, difference: &[i16x16<S>; 4]) -> bool {
     difference
@@ -702,8 +531,7 @@ fn unchanged<S: Simd>(simd: S, difference: &[i16x16<S>; 4]) -> bool {
         == 0
 }
 
-/// [`rows_8x8_sums`] of rows held two per vector.
-#[expect(clippy::inline_always, reason = "per-unit optical-flow hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn pair_sums<S: Simd>(
     simd: S,
@@ -728,7 +556,7 @@ fn pair_sums<S: Simd>(
     }
 }
 
-#[expect(clippy::inline_always, reason = "per-row optical-flow hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn weighted_difference_row<S: Simd, V: SimdInt<S, Element = i16>>(
     left: V,
@@ -779,7 +607,7 @@ macro_rules! gradient_lanes {
     }};
 }
 
-#[expect(clippy::inline_always, reason = "per-row optical-flow hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn gradient_16<S: Simd>(
     near: [i16x16<S>; 2],
@@ -789,18 +617,13 @@ fn gradient_16<S: Simd>(
     gradient_lanes!(i16x16<S>, near, far, round)
 }
 
-/// `(magnitude + 64) >> 7` with the `edges` lanes, whose taps are doubled,
-/// rounded by 6 bits instead.
-#[expect(clippy::inline_always, reason = "per-row optical-flow hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn edge_round<S: Simd>(magnitude: u16x16<S>, edges: u64) -> u16x16<S> {
     mask16x16::from_bitmask(magnitude.simd, edges)
         .select((magnitude + 32) >> 6, (magnitude + 64) >> 7)
 }
 
-/// Solves the § 7.13.3.9 least-squares system from one unit's
-/// `[su2, sv2, suv, suw, svw]` sums. Each covers at most 64 normalized
-/// samples with gradient magnitude at most 564.
 fn solve_sums(sums: [i32; 5], distances: [i32; 2]) -> Result<[[i32; 2]; 2]> {
     let [mut su2, mut sv2, mut suv, mut suw, mut svw] = sums;
     let (b_su2, b_sv2, b_suv, b_suw, b_svw) = (
@@ -839,7 +662,7 @@ fn solve_sums(sums: [i32; 5], distances: [i32; 2]) -> Result<[[i32; 2]; 2]> {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-#[allow(clippy::inline_always, reason = "per-unit optical-flow hot path")]
+#[allow(clippy::inline_always)]
 #[inline(always)]
 fn rows_8x8_sums<S: Simd>(
     simd: S,
@@ -875,8 +698,7 @@ fn rows_8x8_sums<S: Simd>(
     halves
 }
 
-/// The unit sums of a whole 8x8 unit from the lane sums of its halves.
-#[expect(clippy::inline_always, reason = "per-unit optical-flow hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn whole_8x8<S: Simd>([top, bottom]: [[i32x8<S>; 5]; 2]) -> [i32; 5] {
     let sums = splot_core::simd::lanes_from_fn(
@@ -886,7 +708,7 @@ fn whole_8x8<S: Simd>([top, bottom]: [[i32x8<S>; 5]; 2]) -> [i32; 5] {
     unit_sums(sums, 64)
 }
 
-#[expect(clippy::inline_always, reason = "per-row optical-flow hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn accumulate_unit_sums<S: Simd>(
     sums: &mut [i32x8<S>; 5],
@@ -914,8 +736,7 @@ fn accumulate_unit_sums<S: Simd>(
     }
 }
 
-/// The sums of columns 0..4 and 4..8 in the lanes [`rows_8x8_sums`] fills.
-#[expect(clippy::inline_always, reason = "per-unit optical-flow hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn column_halves<S: Simd>(lanes: i32x8<S>) -> [i32; 2] {
     let (first, second) = lanes.split();
@@ -931,7 +752,7 @@ fn column_halves<S: Simd>(lanes: i32x8<S>) -> [i32; 2] {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-#[allow(clippy::inline_always, reason = "per-row optical-flow hot path")]
+#[allow(clippy::inline_always)]
 #[inline(always)]
 fn clamped_neighbours<S: Simd, V: SimdBase<S>, const LAST: usize>(
     samples: V,
@@ -945,7 +766,7 @@ fn clamped_neighbours<S: Simd, V: SimdBase<S>, const LAST: usize>(
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-#[allow(clippy::inline_always, reason = "per-row optical-flow hot path")]
+#[allow(clippy::inline_always)]
 #[inline(always)]
 fn row_8x8_gradients<S: Simd, const ROW: usize>(rows: &[i16x8<S>; 8]) -> (i16x8<S>, i16x8<S>) {
     let reversed = rows[ROW].reverse();
@@ -963,9 +784,8 @@ fn row_8x8_gradients<S: Simd, const ROW: usize>(rows: &[i16x8<S>; 8]) -> (i16x8<
     (u, v)
 }
 
-/// [`gradient_16`] in eight lanes.
 #[cfg(not(target_arch = "x86_64"))]
-#[allow(clippy::inline_always, reason = "per-row optical-flow hot path")]
+#[allow(clippy::inline_always)]
 #[inline(always)]
 fn gradient_i16<S: Simd>(
     near: [i16x8<S>; 2],
@@ -975,8 +795,6 @@ fn gradient_i16<S: Simd>(
     gradient_lanes!(i16x8<S>, near, far, round)
 }
 
-/// Adds the regularizing unit `area` to the `su2` and `sv2` diagonal of raw
-/// `[su2, sv2, suv, suw, svw]` sums.
 fn unit_sums(raw: [i32; 5], area: i32) -> [i32; 5] {
     [raw[0] + area, raw[1] + area, raw[2], raw[3], raw[4]]
 }
@@ -1211,17 +1029,8 @@ mod tests {
                         .zip(&b)
                         .map(|(&x, &y)| u32::from(x.abs_diff(y)))
                         .sum();
-                    let delta = derive_optflow_mv_delta_8x8_strided_into_with(
-                        crate::test_backend(),
-                        &a,
-                        0,
-                        &b,
-                        0,
-                        8,
-                        bit_depth,
-                        distances,
-                    )
-                    .unwrap();
+                    let delta =
+                        derive_optflow_mv_deltas(&a, &b, 8, 8, 8, bit_depth, distances).unwrap()[0];
                     for threshold in [None, Some(sad >> shift), Some((sad >> shift) + 1)] {
                         let want = threshold
                             .is_none_or(|t| (sad >> shift) >= t)
@@ -1375,20 +1184,5 @@ mod tests {
             );
             assert!(scratch.deltas.is_empty());
         }
-        let (mut l, mut r) = ([0u16; 96], [0u16; 96]);
-        (r[12], l[13]) = (256, 257);
-        assert!(matches!(
-            derive_optflow_mv_delta_8x8_strided_into_with(
-                crate::test_backend(),
-                &l,
-                0,
-                &r,
-                0,
-                12,
-                BitDepth::Eight,
-                [1, -1]
-            ),
-            Err(ReconError::SampleOutOfRange { .. })
-        ));
     }
 }

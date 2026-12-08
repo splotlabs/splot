@@ -157,12 +157,8 @@ where
 }
 
 /// Executes padded PC-Wiener classification using startup-selected `backend`.
-///
-/// `source` is `(rows, col, origin_x, origin_y)` where row `i` starts at `rows[i][col..]` and
-/// corresponds to current-plane luma coordinate `(origin_x, origin_y + i)`.
-///
 /// # Errors
-/// Returns [`ReconError`] when bounds, bit depth, or source samples are invalid.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[expect(clippy::too_many_arguments)]
 #[inline]
 pub fn pc_wiener_classify_grid_padded_classes_into_with<'a, 'g, T, FT>(
@@ -468,8 +464,6 @@ where
     })
 }
 
-/// Adds both outer pooled rows into the middle row. The last outer row
-/// becomes the first outer row of the next 6x6 window.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn window_rows<S: Simd>(simd: S, outer: &[u16], window: &mut [u16]) {
@@ -486,9 +480,6 @@ fn window_rows<S: Simd>(simd: S, outer: &[u16], window: &mut [u16]) {
     }
 }
 
-/// Finishes the cells of a grid row from its window rows `window`, one per
-/// feature: cell `c` sums window columns `2c..2c + 3`, as one pair sum and
-/// one even lane.
 #[inline(always)]
 fn classify_cells<S: Simd>(
     simd: S,
@@ -535,7 +526,6 @@ fn classify_cells<S: Simd>(
     Some(())
 }
 
-/// A subclass table and its `lutInput` composition.
 type SubclassLut = (
     Option<&'static [u8; PC_WIENER_LUT_CLASSES]>,
     [u8; PC_WIENER_LUT_INPUTS],
@@ -550,9 +540,6 @@ pub(super) fn check_tx_skip_cells(_run: PcWienerTxSkipRun, cells: &[u8]) -> Resu
     }
 }
 
-/// The § 7.20.4 `get_features` column clip as pooled-row build inputs: the
-/// count of feature columns whose center stays linear, and the source column
-/// every other center clips to.
 fn pooled_feature_columns(geo: &ClassifyGridGeometry) -> Result<[usize; 2]> {
     let linear_cols = if geo.feature_start_x > geo.block_end_plus_two {
         0
@@ -573,14 +560,6 @@ fn pooled_feature_columns(geo: &ClassifyGridGeometry) -> Result<[usize; 2]> {
     Ok([linear_cols, clamped_center])
 }
 
-/// The chunks of every pooled row of one grid, from its pooled width and
-/// [`pooled_feature_columns`].
-///
-/// Entries `0..linear` pair two unclipped feature columns; every later entry
-/// pairs two copies of the clipped feature, whose center is `center`.
-/// Stepping 32-column chunks cover the entries below `16 * (linear / 16)`,
-/// then up to two `tail` chunks of 16 or 8 entries overlap them up to
-/// `linear`; a chunk past the `reach` linear samples reads them zero-padded.
 struct PooledPlan {
     reach: usize,
     tails: [Option<(usize, bool)>; 2],
@@ -613,15 +592,6 @@ impl PooledPlan {
     }
 }
 
-/// Builds one row of the 2x2-pooled feature planes from its four source
-/// `rows`: entry `j` of plane `i` sums the § 7.20.4 `get_features` value `i`
-/// of the row's two feature rows and feature columns `2j..2j + 2`. Entries
-/// from `plan.width` on hold no feature.
-///
-/// Every 6x6 `get_box_features` window starts on an even feature row and
-/// column, so it is exactly 3x3 pooled entries. A pooled feature is at most
-/// `4 * 2 * 1023` under § 6 Table 6.3's 10-bit cap, so three pooled rows still
-/// fit `i16` lanes.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn pooled_feature_row<'a, S: Simd, T: LumaSimdSource>(
@@ -674,9 +644,6 @@ fn pooled_feature_row<'a, S: Simd, T: LumaSimdSource>(
     Some(())
 }
 
-/// Pools the `REACH - 2` feature columns from entry `start` into 16 entries
-/// of each plane (the upper half undefined for an 8-entry chunk), reading the rows
-/// zero-padded past their ends; `None` when a plane is short.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn pooled_chunk<'a, S: Simd, T: LumaSimdSource, const REACH: usize>(
@@ -710,7 +677,6 @@ fn pooled_chunk<'a, S: Simd, T: LumaSimdSource, const REACH: usize>(
     Some(())
 }
 
-/// The first `N` of `samples`, zero past their end.
 #[inline]
 fn zero_padded<T: Copy + Default, const N: usize>(samples: &[T]) -> [T; N] {
     samples
@@ -719,8 +685,6 @@ fn zero_padded<T: Copy + Default, const N: usize>(samples: &[T]) -> [T; N] {
         .unwrap_or_else(|| crate::sample_range::zero_padded_group::<T, N>(samples))
 }
 
-/// Pools `REACH - 2` feature columns of two feature rows into 16 entries of
-/// each plane; `rows` are the four source rows of the pooled row.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn pooled_lanes<S: Simd, T: LumaSimdSource, const REACH: usize>(
@@ -745,8 +709,6 @@ fn pooled_lanes<S: Simd, T: LumaSimdSource, const REACH: usize>(
     narrow(2).store_array(diag);
 }
 
-/// Twice the two-row sum of each feature at the first center of `rows`: the
-/// pooled entry of two clipped feature columns.
 #[inline(always)]
 fn clipped_features<S: Simd, T: LumaSimdSource>(simd: S, rows: [&[T; 18]; 4]) -> [u16; 3] {
     const FIRST: [i16; 16] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -772,8 +734,6 @@ fn pooled_sums<S: Simd, T: LumaSimdSource, const REACH: usize>(
     ]
 }
 
-/// § 7.20.4 `get_features` absolute second derivatives (vertical, anti-diagonal,
-/// diagonal) for sixteen consecutive centers `up[1..17]`.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn second_derivative_lanes<S: Simd, T: LumaSimdSource>(
@@ -908,9 +868,8 @@ pub const fn pc_wiener_filter_set_index(base_q_idx: u32) -> usize {
 }
 
 /// Returns the full-class to filter-subclass map for one filter configuration.
-///
 /// # Errors
-/// Returns [`ReconError`] for an unsupported class count or filter-set index.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn pc_wiener_subclass_table(
     num_classes: usize,
     filter_set_index: usize,
@@ -1040,9 +999,8 @@ pub(crate) fn pc_wiener_filter_block_padded<T: ReconSample>(
 }
 
 /// Applies the fixed AV2 § 7.20.4 PC-Wiener filter from padded pre-resolved rows `(rows, col)`.
-///
 /// # Errors
-/// Returns [`ReconError`] when parameters, bounds, or source samples are invalid.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
 pub fn pc_wiener_filter_block_padded_with<T: ReconSample>(
     backend: SimdBackend,
@@ -1256,8 +1214,6 @@ fn filter_pc_wiener_padded<
     Ok(())
 }
 
-/// Every `Pc_Wiener_Filters` row sums to zero over its 25 taps, so a window
-/// that holds one value filters to that value.
 const _: () = {
     let mut index = 0;
     while index < PC_WIENER_FILTERS.len() * PC_WIENER_FULL_CLASSES {
@@ -1274,7 +1230,6 @@ const _: () = {
     }
 };
 
-/// Padded source rows one § 7.20.4 PC-Wiener output row reads.
 const PC_WIENER_WINDOW_ROWS: usize = 2 * PC_WIENER_FILTER_TAP_RADIUS + 1;
 
 fn validate_pc_wiener_filter(

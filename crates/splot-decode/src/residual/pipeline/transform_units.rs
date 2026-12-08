@@ -19,9 +19,7 @@ use super::{
 };
 
 impl GeneralIntraResidualPlan {
-    /// Reconstructs planned transform block `index` from its row-major adjusted
-    /// `quant` and `eob`, through the decoder's own kernel dispatch; a palette
-    /// luma block predicts from its row-major `palette_map`.
+    /// Reconstructs planned transform block `index` from its row-major adjusted `quant` and `eob`, through the decoder's own kernel dispatch; a palette luma block predicts from its row-major `palette_map`.
     #[expect(clippy::too_many_arguments)]
     pub fn reconstruct_unit(
         &self,
@@ -60,9 +58,7 @@ impl GeneralIntraResidualPlan {
         )
     }
 
-    /// Reconstructs the planned chroma blocks `u` and `v` of one position from
-    /// their row-major adjusted `quant` and `eob`, with cross-chroma transform
-    /// `cctx_type`, through the decoder's paired reconstruction.
+    /// Reconstructs the planned chroma blocks `u` and `v` of one position from their row-major adjusted `quant` and `eob`, with cross-chroma transform `cctx_type`, through the decoder's paired reconstruction.
     #[expect(clippy::too_many_arguments)]
     pub fn reconstruct_cctx_pair(
         &self,
@@ -101,9 +97,7 @@ impl GeneralIntraResidualPlan {
         )
     }
 
-    /// Replaces the first plan, the luma plane of a block of at most 64x64, with
-    /// the in-frame units of the § 5.20.6.3 `partition` of its `tx_size`, planned
-    /// as the decoder plans parsed partition units.
+    /// Replaces the first plan, the luma plane of a block of at most 64x64, with the in-frame units of the § 5.20.6.3 `partition` of its `tx_size`, planned as the decoder plans parsed partition units.
     pub fn partition_luma(
         &mut self,
         tx_size: usize,
@@ -166,9 +160,7 @@ impl GeneralIntraResidualPlan {
         Ok(())
     }
 
-    /// Replaces each plane block of a lossless leaf with the 4x4 units that
-    /// start in the frame, in the raster order of the decoder's lossless
-    /// parse (§ 5.20.6.1 `TxSize = TX_4X4`), none of which fills the block.
+    /// Replaces each plane block of a lossless leaf with the 4x4 units that start in the frame, in the raster order of the decoder's lossless parse (§ 5.20.6.1 `TxSize = TX_4X4`), none of which fills the block.
     pub fn split_lossless_units(&mut self) -> core::result::Result<(), GeneralIntraResidualError> {
         let mut units = Vec::with_capacity(self.planes.len());
         for plane in &self.planes {
@@ -196,8 +188,7 @@ impl GeneralIntraResidualPlan {
         Ok(())
     }
 
-    /// Marks the reconstructed lossless unit `index` of any plane as decoded,
-    /// as the decoder's lossless reconstruction does after each unit.
+    /// Marks the reconstructed lossless unit `index` of any plane as decoded, as the decoder's lossless reconstruction does after each unit.
     pub fn publish_lossless_unit(
         &self,
         index: usize,
@@ -236,7 +227,6 @@ impl GeneralIntraResidualPlan {
         )
     }
 
-    /// Plan `index` and `coeffs` with the coefficient span of its adjusted `quant` and `eob`.
     fn unit_coeffs(
         &self,
         (index, quant, eob): (usize, &[i32], usize),

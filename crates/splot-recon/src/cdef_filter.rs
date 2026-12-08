@@ -13,16 +13,14 @@ use fearless_simd::{
 use crate::ReconSample;
 use splot_core::simd::SimdBackend;
 
-/// AV2 § 7.18.2 `Div_Table[9]`: reciprocal-scaling weights for the direction cost.
 const DIV_TABLE: [i32; 9] = [0, 840, 420, 280, 210, 168, 140, 120, 105];
 
-/// AV2 § 7.18.3 primary-tap weights for the strength's parity.
 fn cdef_primary_taps(strength: i32, coeff_shift: u32) -> [i32; 2] {
     let parity = (strength >> coeff_shift) & 1;
     [4 - parity, 2 + parity]
 }
 
-/// AV2 § 7.18.3 `Cdef_Directions[8][2][2]`: `(dy, dx)` neighbour offsets.
+/// AV2 § 7.18.3 `Cdef_Directions8`2`: `(dy, dx)` neighbour offsets.
 pub const CDEF_DIRECTIONS: [[[i32; 2]; 2]; 8] = [
     [[-1, 1], [-2, 2]],
     [[0, 1], [-1, 2]],
@@ -34,7 +32,7 @@ pub const CDEF_DIRECTIONS: [[[i32; 2]; 2]; 8] = [
     [[1, 0], [2, -1]],
 ];
 
-/// AV2 § 7.18.1 `Cdef_Uv_Dir[2][2][8]`: chroma direction remap.
+/// AV2 § 7.18.1 `Cdef_Uv_Dir2`8`: chroma direction remap.
 pub const CDEF_UV_DIR: [[[usize; 8]; 2]; 2] = [
     [[0, 1, 2, 3, 4, 5, 6, 7], [1, 2, 2, 2, 3, 4, 6, 0]],
     [[7, 0, 2, 4, 5, 6, 6, 6], [0, 1, 2, 3, 4, 5, 6, 7]],
@@ -62,8 +60,7 @@ pub(crate) fn cdef_direction_with_stride<const STRIDE: usize, const AREA: usize>
     })
 }
 
-/// AV2 § 7.18.2 CDEF direction search over the interior padded block layout
-/// using the caller's startup-selected SIMD backend `backend`.
+/// AV2 § 7.18.2 CDEF direction search over the interior padded block layout using the caller's startup-selected SIMD backend `backend`.
 pub fn cdef_direction_padded_with(
     backend: SimdBackend,
     pad: &[u16; CDEF_PADDED_AREA],
@@ -72,7 +69,6 @@ pub fn cdef_direction_padded_with(
     cdef_direction_with_stride::<CDEF_PADDED_SIDE, CDEF_PADDED_AREA>(backend, pad, coeff_shift)
 }
 
-/// The eight pre-shifted rows of the block at row 2, column 2 of `pad`.
 #[expect(clippy::inline_always, reason = "measured CDEF direction hot path")]
 #[inline(always)]
 fn cdef_direction_input<S: SimdToken, const STRIDE: usize, const AREA: usize>(
@@ -92,7 +88,6 @@ fn cdef_direction_input<S: SimdToken, const STRIDE: usize, const AREA: usize>(
     }
 }
 
-/// `[row(0), .., row(7)]` unrolled: the inliner left `core::array::from_fn` out of line.
 #[expect(clippy::inline_always, reason = "measured CDEF direction hot path")]
 #[inline(always)]
 fn eight_rows<T>(row: impl Fn(usize) -> T) -> [T; 8] {
@@ -108,11 +103,8 @@ fn eight_rows<T>(row: impl Fn(usize) -> T) -> [T; 8] {
     ]
 }
 
-/// A 16-lane partial-sum accumulator held as its low and high halves.
 type CdefPartial<S> = [i16x8<S>; 2];
 
-/// § 7.18.2 `Div_Table` weights of a `len`-entry partial (15 for the
-/// diagonals, 11 for the alternates) whose entry `n` sits in lane `n + lane`.
 const fn cdef_cost_weights(len: usize, lane: usize) -> [[i32; 8]; 2] {
     let mut weights = [[0; 8]; 2];
     let mut n = 0;
@@ -130,7 +122,6 @@ const fn cdef_cost_weights(len: usize, lane: usize) -> [[i32; 8]; 2] {
     weights
 }
 
-/// § 7.18.2 partial sums and costs over eight pre-shifted rows.
 #[expect(clippy::inline_always, reason = "measured CDEF direction hot path")]
 #[inline(always)]
 fn cdef_direction_rows<S: SimdToken>(simd: S, rows: [i16x8<S>; 8]) -> (usize, i32) {
@@ -224,7 +215,6 @@ fn cdef_direction_rows<S: SimdToken>(simd: S, rows: [i16x8<S>; 8]) -> (usize, i3
 
 #[cfg(target_arch = "x86_64")]
 fearless_simd::kernel!(
-    /// AVX2 paired-row CDEF direction search.
     #[inline(always)]
     fn cdef_direction_avx2(_t: Avx2, rows: [i16x8<Avx2>; 8]) -> (usize, i32) {
         use core::arch::x86_64::{
@@ -342,7 +332,7 @@ pub const CDEF_SEGMENT_STRIDE: usize = 8 * CDEF_SEGMENT_BLOCKS + 4;
 pub const CDEF_SEGMENT_BLOCK_AREA: usize = u8::MAX as usize + 7 * CDEF_SEGMENT_STRIDE + 8;
 /// Lanes per row of the interleaved chroma-pair segment scratch.
 pub const CDEF_PAIR_SEGMENT_STRIDE: usize = 8 * CDEF_SEGMENT_BLOCKS + 8;
-/// [`CDEF_SEGMENT_BLOCK_AREA`] for the chroma-pair segment scratch.
+/// `CDEF_SEGMENT_BLOCK_AREA` for the chroma-pair segment scratch.
 pub const CDEF_PAIR_SEGMENT_BLOCK_AREA: usize = u8::MAX as usize + 3 * CDEF_PAIR_SEGMENT_STRIDE + 8;
 
 /// Per-block § 7.18.3 filter constants.
@@ -364,8 +354,6 @@ type CdefPrimaryOffsets = [[isize; 2]; 2];
 type CdefSecondaryOffsets = [[[isize; 2]; 2]; 2];
 type CdefTapOffsets = [(CdefPrimaryOffsets, CdefSecondaryOffsets); 8];
 
-/// Tap displacements for every direction in a padded layout `stride` lanes per
-/// row whose column step is `col_step` lanes.
 const fn cdef_tap_offsets(stride: isize, col_step: isize) -> CdefTapOffsets {
     let mut offsets = [([[0; 2]; 2], [[[0; 2]; 2]; 2]); 8];
     let mut dir = 0;
@@ -398,9 +386,6 @@ const fn cdef_tap_offsets(stride: isize, col_step: isize) -> CdefTapOffsets {
 
 const CDEF_RELATIVE_OFFSETS: CdefTapOffsets = cdef_tap_offsets(CDEF_PADDED_SIDE as isize, 1);
 
-/// Scratch index of each direction's twelve taps for the block's first
-/// sample, four primary taps (`[k][sign]`) then eight secondary
-/// (`[k][sign][dirOff]`).
 type CdefTapStarts = [[u8; 12]; 8];
 
 const fn cdef_tap_starts(offsets: &CdefTapOffsets, center: usize) -> CdefTapStarts {
@@ -438,9 +423,6 @@ const CDEF_SEGMENT_TAP_STARTS: CdefTapStarts = cdef_tap_starts(
     2 * CDEF_SEGMENT_STRIDE + 2,
 );
 
-/// [`CDEF_TAP_STARTS`] for the interleaved chroma-pair layout: rows are
-/// `CDEF_PAIR_STRIDE` lanes apart and a column displacement moves two lanes
-/// because the two planes alternate.
 const CDEF_PAIR_TAP_STARTS: CdefTapStarts = cdef_tap_starts(
     &cdef_tap_offsets(CDEF_PAIR_STRIDE as isize, 2),
     2 * CDEF_PAIR_STRIDE + 4,
@@ -451,7 +433,6 @@ const CDEF_PAIR_SEGMENT_TAP_STARTS: CdefTapStarts = cdef_tap_starts(
     2 * CDEF_PAIR_SEGMENT_STRIDE + 4,
 );
 
-/// Two consecutive 8-lane rows of one tap view as one 16-lane vector.
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn cdef_row_pair<S: SimdToken, const STRIDE: usize, const SPAN: usize>(
@@ -467,7 +448,6 @@ fn cdef_row_pair<S: SimdToken, const STRIDE: usize, const SPAN: usize>(
     ))
 }
 
-/// [`cdef_row_pair`] as `i16` lanes.
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn cdef_row_pair_i16<S: SimdToken, const STRIDE: usize, const SPAN: usize>(
@@ -478,22 +458,18 @@ fn cdef_row_pair_i16<S: SimdToken, const STRIDE: usize, const SPAN: usize>(
     Some(cdef_row_pair::<S, STRIDE, SPAN>(simd, view, row)?.bitcast())
 }
 
-/// `i8` lanes widened to `i16`, through the lower half of a doubled vector,
-/// which AVX2 widens in one instruction.
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn widen_i8<S: SimdToken>(simd: S, lanes: i8x16<S>) -> i16x16<S> {
     simd.widen_i8x32(simd.combine_i8x16(lanes, lanes)).0
 }
 
-/// [`widen_i8`] for `u8` lanes.
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn widen_u8<S: SimdToken>(simd: S, lanes: u8x16<S>) -> u16x16<S> {
     simd.widen_u8x32(simd.combine_u8x16(lanes, lanes)).0
 }
 
-/// `i16` lanes narrowed to `i8` with saturation.
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn narrow_i16<S: SimdToken>(simd: S, lanes: i16x16<S>) -> i8x16<S> {
@@ -501,15 +477,12 @@ fn narrow_i16<S: SimdToken>(simd: S, lanes: i16x16<S>) -> i8x16<S> {
     simd.saturating_narrow_i16x8(low, high)
 }
 
-/// `(8 + sum - (sum < 0)) >> 4`, the § 7.18.3 rounding of a tap sum.
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn cdef_round<S: SimdToken>(sum: i16x16<S>) -> i16x16<S> {
     (sum + 8 + (sum >> 15)) >> 4
 }
 
-/// Writes the two 8-lane rows of `filtered` to rows `row` and `row + 1` of
-/// `out`, `W` samples each; the second only when it is below `h`.
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn cdef_store_row_pair<S: SimdToken, const W: usize, T: ReconSample>(
@@ -538,7 +511,6 @@ fn cdef_store_row_pair<S: SimdToken, const W: usize, T: ReconSample>(
     )
 }
 
-/// [`cdef_store_row_pair`] of the row pair `lanes`.
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn cdef_store_rows<const W: usize, E: Copy>(
@@ -555,8 +527,6 @@ fn cdef_store_rows<const W: usize, E: Copy>(
     Some(())
 }
 
-/// Runs `body`, which returns an `Option`, with `row` set to each `first`
-/// below `rows` and `h`, unrolled so that every row offset is a constant.
 macro_rules! for_each_row_pair {
     ([$($first:literal),*], $rows:expr, $h:expr, |$row:ident| $body:block) => {
         $({
@@ -568,7 +538,6 @@ macro_rules! for_each_row_pair {
     };
 }
 
-/// Per-block § 7.18.3 `constrain` threshold and damping shift.
 #[derive(Clone, Copy)]
 struct CdefConstrain<S: SimdToken> {
     threshold: u16x16<S>,
@@ -594,17 +563,9 @@ impl<S: SimdToken> CdefConstrain<S> {
     }
 }
 
-/// A block's centre view and its four primary and eight secondary tap views.
 type CdefTapViews<'a, E, const SPAN: usize> =
     (&'a [E; SPAN], [&'a [E; SPAN]; 4], [&'a [E; SPAN]; 8]);
 
-/// Binds the tap views of direction `dir` for [`cdef_filter_rows`]; an
-/// inactive tap family gets the centre view.
-///
-/// Each of the twelve taps is bound once per block to a `SPAN`-lane view of
-/// `pad` that starts at its displacement from the block's first sample. The
-/// scratch leaves room for a view from any byte start, so the compiler knows
-/// that the view is in bounds.
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn cdef_tap_views<
@@ -648,8 +609,6 @@ fn cdef_tap_views<
     Some((center_view, pri_views, sec_views))
 }
 
-/// The output rows and filter of a block kernel: `pad`, rows below `h`, the
-/// § 7.18.3 filter, the tap starts, and `out` with its stride.
 type CdefRowsArgs<'a, const AREA: usize, T> = (
     &'a [u16; AREA],
     usize,
@@ -659,7 +618,6 @@ type CdefRowsArgs<'a, const AREA: usize, T> = (
     usize,
 );
 
-/// § 7.18.3 over a padded block, two 8-lane rows per vector.
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn cdef_filter_rows<
@@ -726,7 +684,6 @@ fn cdef_filter_rows<
     Some(())
 }
 
-/// Per-block § 7.18.3 `constrain` for 8-bit samples in `u8` lanes.
 #[derive(Clone, Copy)]
 struct CdefConstrain8<S: SimdToken> {
     threshold: u8x16<S>,
@@ -741,8 +698,6 @@ impl<S: SimdToken> CdefConstrain8<S> {
         }
     }
 
-    /// `constrain(tap - center)` as `sign * min(|diff|, clip)`, which is the
-    /// clamp to `[-clip, clip]` that [`CdefConstrain::apply`] computes.
     #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
     #[inline(always)]
     fn apply(self, tap: u8x16<S>, center: u8x16<S>) -> i8x16<S> {
@@ -752,8 +707,6 @@ impl<S: SimdToken> CdefConstrain8<S> {
         tap.simd_lt(center).select(-magnitude, magnitude)
     }
 
-    /// `constrain(diff)` on a tap difference in `i8` lanes; the wrapping
-    /// `abs` read as `u8` is `|diff|` also for `-128`.
     #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
     #[inline(always)]
     fn apply_diff(self, diff: i8x16<S>) -> i8x16<S> {
@@ -766,9 +719,6 @@ impl<S: SimdToken> CdefConstrain8<S> {
     }
 }
 
-/// Whether [`cdef_filter_rows_8bit`] computes `filter` exactly on samples
-/// that fit `u8` lanes: strengths below 64 so that a constrained tap pair
-/// fits in `i8`, and damping shifts below 8 so that `u8` shifts do not wrap.
 fn cdef_u8_lanes_fit(filter: &CdefBlockFilter) -> bool {
     [filter.pri_str, filter.sec_str]
         .into_iter()
@@ -777,11 +727,6 @@ fn cdef_u8_lanes_fit(filter: &CdefBlockFilter) -> bool {
         })
 }
 
-/// [`cdef_filter_rows`] in an interior layout for windows whose samples
-/// minus `base` fit `u8`. Each row pair narrows to one 16-lane `u8` vector,
-/// so a tap's constrain is one vector operation per step instead of two.
-/// § 7.18.3 reads only tap differences and clamps to tap values, so the
-/// result moved back by `base` is the same as the `i16` kernel's.
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn cdef_filter_rows_8bit<
@@ -864,8 +809,6 @@ fn cdef_output_row<const W: usize, E>(
     out.get_mut(row.checked_mul(stride)?..)?.first_chunk_mut()
 }
 
-/// Runs `kernel` with its `PRI` and `SEC` parameters set to which tap
-/// families `filter` makes active, or evaluates `none` when neither is.
 macro_rules! cdef_by_families {
     ($filter:expr, $kernel:ident::<$($generic:tt),*>($($arg:expr),*), $none:expr) => {
         match ($filter.pri_str != 0, $filter.sec_str != 0) {
@@ -877,9 +820,6 @@ macro_rules! cdef_by_families {
     };
 }
 
-/// Copies a block's centre samples, the output of a block with no active
-/// tap family; into `u8` storage, `W <= 8` centre samples narrow as one
-/// zero-padded lane group, and a sample above 255 fails the copy.
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn cdef_copy_centre_rows<
@@ -918,8 +858,6 @@ fn cdef_copy_centre_rows<
     Some(())
 }
 
-/// Whether both filter strengths are below 64 and `strength << dampingAdj <= limit`,
-/// so `constrain` is zero for every tap difference that saturates past `limit`.
 pub(super) fn cdef_diffs_fit(filter: &CdefBlockFilter, limit: i32) -> bool {
     [filter.pri_str, filter.sec_str]
         .into_iter()
@@ -929,18 +867,10 @@ pub(super) fn cdef_diffs_fit(filter: &CdefBlockFilter, limit: i32) -> bool {
         })
 }
 
-/// Whether [`cdef_filter_rows_diff8`] computes `filter` exactly: strengths
-/// below 64, and `strength << dampingAdj` at most 127, so that `constrain`
-/// is already zero for every difference that saturates `i8`.
 fn cdef_i8_diffs_fit(filter: &CdefBlockFilter) -> bool {
     cdef_diffs_fit(filter, 127)
 }
 
-/// [`cdef_filter_rows`] in an interior layout on tap differences saturated
-/// to `i8`, for filters [`cdef_i8_diffs_fit`] admits. A saturated
-/// difference constrains to zero like the true one, the rounded sum moves
-/// the centre by less than 128, and the `min`/`max` clamp reads the
-/// differences, so the result is the same as the `i16` kernel's.
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn cdef_filter_rows_diff8<
@@ -1004,18 +934,10 @@ fn cdef_filter_rows_diff8<
     Some(())
 }
 
-/// `constrain` passes every tap difference through unchanged.
 const CDEF_LINEAR: u8 = 2;
-/// `constrain` is `Clip3(-strength, strength, d)`.
 const CDEF_CLAMPED: u8 = 1;
-/// Neither holds.
 const CDEF_GENERAL: u8 = 0;
 
-/// How `constrain` acts on every tap difference of a window whose samples
-/// span `range`: `constrain(d)` is `d` when `|d| + (|d| >> dampingAdj)` is
-/// at most the strength, and `Clip3(-strength, strength, d)` when
-/// `|d| >> dampingAdj` is 0. Both grow with `|d|`, so `range` decides them
-/// for the whole window.
 #[cfg(test)]
 fn cdef_window_mode(filter: &CdefBlockFilter, range: i32) -> u8 {
     let (mut linear, mut clamped) = (true, true);
@@ -1035,7 +957,6 @@ fn cdef_window_mode(filter: &CdefBlockFilter, range: i32) -> u8 {
     }
 }
 
-/// `value >> shift` for a non-negative `value`, 0 for a shift past its width.
 fn shr_or_zero(value: i32, shift: i32) -> i32 {
     u32::try_from(shift)
         .ok()
@@ -1043,12 +964,6 @@ fn shr_or_zero(value: i32, shift: i32) -> i32 {
         .unwrap_or(0)
 }
 
-/// [`cdef_filter_rows`] in an interior layout for windows that
-/// [`cdef_window_mode`] calls clamped, or with `!CLAMP` linear. A constrained difference is then the
-/// difference clipped to the strength, `Clip3(c - s, c + s, tap) - c`, or
-/// the difference itself, so the weighted sum is the weighted sum of the
-/// (clipped) taps minus the centre times the active weight, 12 per tap
-/// family.
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn cdef_filter_rows_clamped<
@@ -1114,8 +1029,6 @@ fn cdef_filter_rows_clamped<
     Some(())
 }
 
-/// Dispatches [`cdef_filter_rows`] on which tap families are active; with
-/// neither, the block is its centre samples.
 #[inline(always)]
 fn cdef_filter_block_rows<
     S: SimdToken,
@@ -1237,10 +1150,6 @@ fn cdef_filter_block_to_valid_stride_simd<
     })
 }
 
-/// Writes the first `w` lanes of the first `h` rows of `block` to `out`, rows
-/// `out_stride` apart. `u8` storage takes filtered lanes with saturation;
-/// an `unfiltered` block keeps its centre samples, and one above 255 in its
-/// lane group (4 lanes for a 4-wide block, else 8) fails the write.
 fn cdef_publish_block<S: SimdToken, T: ReconSample>(
     simd: S,
     block: &[u16; 64],
@@ -1271,8 +1180,6 @@ fn cdef_publish_block<S: SimdToken, T: ReconSample>(
     })
 }
 
-/// Writes the first `w` of the 8 `lanes` of one row to the start of `out`,
-/// the whole lane group at once for the 8- and 4-wide blocks.
 #[allow(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
 fn cdef_publish_row<E: Copy>(lanes: &[E; 8], w: usize, out: &mut [E]) -> Option<()> {
@@ -1284,17 +1191,13 @@ fn cdef_publish_row<E: Copy>(lanes: &[E; 8], w: usize, out: &mut [E]) -> Option<
     Some(())
 }
 
-/// Lanes per padded row of the interleaved chroma-pair scratch consumed by
-/// [`cdef_filter_block_chroma_pair_with`]: four block columns plus the tap reach of
-/// two on each side, two planes deep.
+/// Lanes per padded row of the interleaved chroma-pair scratch consumed by.
 pub const CDEF_PAIR_STRIDE: usize = 16;
 
-/// Sample count of one interleaved chroma-pair filter result: four rows of four
-/// U and four V samples, U and V alternating.
+/// Sample count of one interleaved chroma-pair filter result: four rows of four U and four V samples, U and V alternating.
 pub const CDEF_PAIR_OUTPUT: usize = 32;
 
-/// Variant of [`cdef_filter_block_chroma_pair_with`] using the caller's
-/// startup-selected SIMD backend `backend`.
+/// Variant of `cdef_filter_block_chroma_pair_with` using the caller's startup-selected SIMD backend `backend`.
 #[inline]
 pub fn cdef_filter_block_chroma_pair_with(
     backend: SimdBackend,

@@ -149,8 +149,7 @@ pub(super) fn read_use_amvd_syntax(
         ) != 0
 }
 
-/// The `use_amvd` selector of a single-reference block coding `single_mode`
-/// (§ 5.20.7.6); `None` where the decoder reads no `use_amvd`.
+/// The `use_amvd` selector of a single-reference block coding `single_mode` (§ 5.20.7.6); `None` where the decoder reads no `use_amvd`.
 pub fn single_use_amvd_selector(
     enable_adaptive_mvd: bool,
     single_mode: u8,
@@ -218,11 +217,7 @@ pub(super) fn read_block_mv_precision_syntax(
     )
 }
 
-/// The § 5.20.7.6 block motion vector precision of a block that codes
-/// `NEWMV` and adaptive MVD as `(block_has_newmv, is_adaptive_mvd)` in a
-/// frame whose [`use_per_block_mv_precision`] is `per_block_precision`;
-/// `symbols` gives each `use_most_probable_precision` and `pb_mv_precision`
-/// value, and the encoder facade answers it for a target.
+/// The § 5.20.7.6 block motion vector precision of a block that codes `NEWMV` and adaptive MVD as `(block_has_newmv, is_adaptive_mvd)` in a frame whose `use_per_block_mv_precision` is `per_block_precision`; `symbols` gives each `use_most_probable_precision` and `pb_mv_precision` value, and the encoder facade answers it for a target.
 pub fn block_mv_precision_with(
     per_block_precision: bool,
     neighbour_ctx: &BlockNeighbourContext,

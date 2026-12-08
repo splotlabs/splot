@@ -1,18 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The § 7.13.3.6 refine-MV search: the eight-bit bilinear window of each
-//! unclamped reference as bytes, and the SADs between two byte or `u16`
-//! windows.
+//! The § 7.13.3.6 refine-MV search: the eight-bit bilinear window of each unclamped reference as bytes, and the SADs between two byte or `u16` windows.
 
 use super::*;
 
-/// Predicts the `w x h` bilinear refine-MV search window of `params` (`w`
-/// and `h` each 16 or 24) but its last row, which no search reads, into
-/// `output` at stride `w` as bytes, or returns `false` without writing for
-/// any other block. Its clip bounds are its
-/// inner `w - 1` columns and `h - 1` rows, so the outer column and row read
-/// their inner neighbour twice.
 #[must_use]
 pub(super) fn subpel_predict_bilinear_search_window_u8<T: ReconSample>(
     backend: SimdBackend,
@@ -90,7 +82,6 @@ pub(super) fn subpel_predict_bilinear_search_window_u8<T: ReconSample>(
     true
 }
 
-/// Copies the inner samples and replicates the leading column and row.
 #[inline]
 fn copy_fullpel_rows<const W: usize>(source: &[u8], stride: usize, h: usize, output: &mut [u8]) {
     let rows = &mut output[..(h - 1) * W];
@@ -104,15 +95,11 @@ fn copy_fullpel_rows<const W: usize>(source: &[u8], stride: usize, h: usize, out
     rows.copy_within(W..2 * W, 0); // splot-copy-ok: replicate the first clipped prediction row
 }
 
-/// The horizontal and vertical filter phases of `params`.
 pub(super) fn phases(params: &SubpelPredictParams) -> [u8; 2] {
     [params.start_x, params.start_y].map(|start| ((start >> 6) & SUBPEL_MASK) as u8)
 }
 
-/// Predicts a bilinear block of eight-bit storage, `w` a multiple of 8 and
-/// `h` even, whose taps all lie inside its clip bounds and the plane into
-/// `output` at `stride` using caller-selected `backend`, or returns `false`
-/// without writing for any other block.
+/// Predicts a bilinear block of eight-bit storage, `w` a multiple of 8 and `h` even, whose taps all lie inside its clip bounds and the plane into `output` at `stride` using caller-selected `backend`, or returns `false` without writing for any other block.
 #[must_use]
 pub fn subpel_predict_bilinear_u8_with<T: ReconSample>(
     backend: SimdBackend,
@@ -198,9 +185,7 @@ pub const REFINEMV_NEIGHBORS: [(i32, i32); 24] = {
     out
 };
 
-/// The § 7.13.3.6 SAD of the `w x h` areas (`w` 12 or 20, `h` even) at
-/// `[x, y]` `corners` of two eight-bit planes, over every other row, using
-/// caller-selected `backend`.
+/// The § 7.13.3.6 SAD of the `w x h` areas (`w` 12 or 20, `h` even) at `x, y` `corners` of two eight-bit planes, over every other row, using caller-selected `backend`.
 #[must_use]
 pub fn refinemv_area_sad_u8_with<T: ReconSample>(
     backend: SimdBackend,
@@ -242,8 +227,6 @@ fn prepare_area_sad_u8<'a, T: ReconSample>(
     Some((planes, strides))
 }
 
-/// The § 7.13.3.6 search over the biased `center` SAD, kept when below
-/// `threshold`, and the SADs of the 24 neighbours in [`REFINEMV_NEIGHBORS`] order.
 #[expect(clippy::inline_always, reason = "per refine-MV unit search")]
 #[inline(always)]
 fn best_offset(
@@ -277,9 +260,6 @@ pub(super) mod avx2 {
 
     use crate::subpel_mc::refinemv_window::lanes_at;
 
-    /// The `(left, right)` source index pairs of output columns `first..first
-    /// + 16` of an `m`-sample row read from index `base`, both clamped to the
-    /// row, as `pshufb` bytes for two lanes of eight columns.
     const fn pairs(first: usize, base: usize, m: usize) -> [u8; 32] {
         let mut out = [0u8; 32];
         let mut lane = 0;
@@ -299,7 +279,6 @@ pub(super) mod avx2 {
     const PAIRS_24_LOW: [u8; 32] = pairs(0, 0, 23);
     const PAIRS_24_HIGH: [u8; 32] = pairs(16, 15, 23);
 
-    /// Lanes below `n` set: the mask of an `n`-sample SAD row.
     const fn row_mask(n: usize) -> [u8; 32] {
         let mut out = [0u8; 32];
         let mut lane = 0;
@@ -312,8 +291,6 @@ pub(super) mod avx2 {
 
     const MASK_20: [u8; 32] = row_mask(20);
 
-    /// `pshufb` patterns moving bytes `s..s + 12` of each lane to its first
-    /// 12 bytes and zeroing the other four, for `s` in `0..5`.
     const SHIFTS: [[u8; 32]; 5] = {
         let mut out = [[0x80; 32]; 5];
         let mut s = 0;
@@ -371,8 +348,6 @@ pub(super) mod avx2 {
         }
     );
 
-    /// [`window`] of a `W x H` window of `N` bytes, whose output rows sit at
-    /// fixed offsets.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn window_for<const W: usize, const H: usize, const N: usize>(
@@ -453,7 +428,6 @@ pub(super) mod avx2 {
         Some(())
     }
 
-    /// The `(c, c + 1)` byte pairs of eight columns, in both lanes.
     const PAIRS_8: [u8; 32] = {
         let mut out = [0u8; 32];
         let mut lane = 0;
@@ -487,8 +461,6 @@ pub(super) mod avx2 {
         }
     );
 
-    /// [`block`] of a `w x h` block, or of an `N x N` one at stride `N`
-    /// when `N` is not zero.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn block_rows<const N: usize>(
@@ -557,7 +529,6 @@ pub(super) mod avx2 {
         }
     );
 
-    /// The total of the four `u64` lanes of `sum`.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn fold(sum: __m256i) -> __m128i {
@@ -568,12 +539,6 @@ pub(super) mod avx2 {
         _mm_add_epi64(half, _mm_unpackhi_epi64(half, half))
     }
 
-    /// [`search`] of 16-wide windows of `AREA` bytes and `SAD_H`-row areas:
-    /// two rows per `ymm`, read once per vertical offset and moved to each
-    /// horizontal one by a `pshufb`; the 24 neighbour SADs packed as `u16`
-    /// lanes in `Refinemv_Neighbors` order, eight per `xmm` (each below
-    /// `12 * 10 * 255`), and the first least one found by one `phminposuw`
-    /// per eight.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn search16<const SAD_H: usize, const AREA: usize>(
@@ -657,8 +622,6 @@ pub(super) mod avx2 {
             .map_or((0, 0), |&(dy, dx)| (dx, dy))
     }
 
-    /// [`search`] of 24-wide windows and `SAD_H`-row areas, each read as one
-    /// `SPAN`-byte run, one masked 20-byte row per `ymm`.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn search24<const SAD_H: usize, const SPAN: usize, const AREA: usize>(
@@ -706,13 +669,9 @@ pub(super) mod avx2 {
     }
 }
 
-/// The bilinear windows and blocks in generic `u16` lanes, and the SADs in
-/// generic byte lanes.
 pub(super) mod generic {
     use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u16x16, u64x2};
 
-    /// The source index, from `base`, of the left or right tap of output
-    /// columns `first..first + 16` of an `m`-sample row, clamped to the row.
     const fn taps(first: usize, base: usize, m: usize, right: bool) -> [u8; 16] {
         let mut out = [0u8; 16];
         let mut lane = 0;
@@ -729,8 +688,6 @@ pub(super) mod generic {
         out
     }
 
-    /// Left and right taps of columns `0..16` of a 16-wide window, then of
-    /// columns `0..16` and `16..24` of a 24-wide one.
     const TAPS: [[[u8; 16]; 2]; 3] = [
         [taps(0, 0, 15, false), taps(0, 0, 15, true)],
         [taps(0, 0, 23, false), taps(0, 0, 23, true)],
@@ -748,7 +705,6 @@ pub(super) mod generic {
             })
     }
 
-    /// `Round2((16 - phase) * top + phase * bottom, 8)` of two horizontal rows.
     #[expect(clippy::inline_always, reason = "per refine-MV unit search")]
     #[inline(always)]
     fn blend<S: Simd>(simd: S, phase: u8, top: u16x8<S>, bottom: u16x8<S>) -> u16x8<S> {
@@ -761,8 +717,6 @@ pub(super) mod generic {
         })
     }
 
-    /// The `w x h` search window, `w` and `h` each 16 or 24, of the rows of
-    /// `source` from `origin`, into `output` at stride `w`.
     #[inline(never)]
     pub(in crate::subpel_mc) fn window<S: Simd>(
         simd: S,
@@ -820,8 +774,6 @@ pub(super) mod generic {
         }
     }
 
-    /// The bilinear `w x h` block, `w` a multiple of 8, of the rows of
-    /// `source` from `origin`, into `output` at `stride`.
     #[inline(never)]
     pub(in crate::subpel_mc) fn block<S: Simd>(
         simd: S,
@@ -852,9 +804,6 @@ pub(super) mod generic {
         }
     }
 
-    /// The byte refine-MV search of `[stride, sad_h]`:
-    /// each row's masked absolute differences widened and summed in `u16`
-    /// lanes.
     #[inline(never)]
     pub(in crate::subpel_mc) fn search<S: Simd>(
         simd: S,
@@ -904,8 +853,6 @@ pub(super) mod generic {
         acc + (x.max(y) - x.min(y))
     }
 
-    /// Searches the 16-bit windows using fixed-size spans. Each span ends
-    /// immediately after the last sampled row's vector loads.
     #[inline]
     pub(in crate::subpel_mc) fn search_u16<
         S: Simd,
@@ -979,9 +926,6 @@ pub(super) mod generic {
         )
     }
 
-    /// `Σ |a - b|` over every other row of the `w x h` areas (`w` 12 or 20)
-    /// from `starts` in `planes` at `strides`: each row's masked absolute
-    /// differences widened and summed in `u16` lanes.
     #[expect(clippy::inline_always, reason = "per refine-MV unit search")]
     #[inline(always)]
     pub(in crate::subpel_mc) fn area_sad<S: Simd>(
@@ -1017,7 +961,6 @@ pub(super) mod generic {
     }
 }
 
-/// The windows and the SADs in NEON byte lanes.
 #[cfg(target_arch = "aarch64")]
 pub(super) mod neon {
     use super::generic::load;
@@ -1028,7 +971,6 @@ pub(super) mod neon {
     use fearless_simd::{Neon, SimdBase, SimdFrom, u8x16, u16x8};
 
     fearless_simd::kernel!(
-        /// `acc + |x - y|` in eight `u16` lanes.
         #[inline(always)]
         pub(super) fn add_abs_diff_u16(
             t: Neon,
@@ -1042,9 +984,6 @@ pub(super) mod neon {
         }
     );
 
-    /// Left taps `max(c, 1) - 1` of columns `0..16` from the row at column 1,
-    /// right taps `min(c, 14)` of a 16-wide window, and the left then right
-    /// taps of columns `16..24` of a 24-wide one from the row at column 9.
     const TAPS: [[u8; 16]; 3] = {
         let mut out = [[0u8; 16]; 3];
         let mut lane = 0;
@@ -1082,11 +1021,6 @@ pub(super) mod neon {
         }
     );
 
-    /// [`window`] of a `W x H` window of `N` bytes: each source row filtered
-    /// once (`umull` and `umlal` by the horizontal weights) and multiplied by
-    /// both vertical weights, so an output row is one `raddhn` of the upper
-    /// row's top product and the lower row's bottom product. A 24-wide row
-    /// stores columns `0..16` and `8..24`.
     #[inline]
     #[target_feature(enable = "neon")]
     fn window_for<const W: usize, const H: usize, const N: usize>(
@@ -1180,10 +1114,6 @@ pub(super) mod neon {
         }
     );
 
-    /// [`search`] of `STRIDE`-wide windows of `AREA` bytes and `SAD_H`-row
-    /// areas: `uabd` and `uadalp` over each 12-byte row at stride 16, or
-    /// 20-byte row at stride 24 (its last four bytes from a second load),
-    /// then one `uaddlv`.
     #[inline]
     #[target_feature(enable = "neon")]
     fn search_for<const STRIDE: usize, const SAD_H: usize, const AREA: usize>(

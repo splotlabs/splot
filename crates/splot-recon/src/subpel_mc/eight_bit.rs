@@ -2,11 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Eight-bit unscaled § 7.13.3.18 interpolation in byte lanes.
-//!
-//! Every `Subpel_Filters` tap is even, so halved taps fit `i8` and one multiply
-//! weighs a pair of source bytes. Eight-bit compound predictors fit `i16`
-//! (`-5132..=9212`, `Sink::PrepNarrow`). Kernels dispatch to `avx2`/`neon` and
-//! fall back to portable staged kernels for uncovered shapes.
 
 use super::block::{self, Block, Sink, Taps, Window, is_cell};
 use super::cell::{Cell, Plane, Written};
@@ -37,23 +32,18 @@ macro_rules! kernel_or {
     }};
 }
 
-/// Whether the byte-lane kernels cover `block`: strips of 8 columns or 4
-/// columns in pairs of rows with at most two horizontal tap pairs.
 #[expect(clippy::inline_always, reason = "measured put hot path")]
 #[inline(always)]
 pub(super) fn fits<T>(block: &Block<'_, T>) -> bool {
     block.w >= 8 || (block.w == 4 && block.h.is_multiple_of(2) && pairs(block.horizontal) <= 2)
 }
 
-/// The tap pairs of a pass, zero for a skipped pass.
 #[expect(clippy::inline_always, reason = "measured put hot path")]
 #[inline(always)]
 pub(super) fn pairs(taps: Option<&Taps>) -> usize {
     taps.map_or(0, |taps| taps.count)
 }
 
-/// Predicts an eight-bit block in byte lanes, returning `false` without writing
-/// for an uncovered shape or wider-than-8-bit sink.
 pub(super) fn predict<T: ReconSample>(
     backend: SimdBackend,
     block: &Block<'_, T>,
@@ -81,7 +71,6 @@ fn predict_u8(backend: SimdBackend, block: &Block<'_, u8>, sink: &mut Sink<'_>) 
     );
 }
 
-/// Stores the `Clip1` single-reference prediction of `block` into `output`.
 #[expect(clippy::inline_always, reason = "measured put hot path")]
 #[inline(always)]
 pub(super) fn put(backend: SimdBackend, block: &Block<'_, u8>, output: &mut [u8], stride: usize) {
@@ -99,7 +88,6 @@ pub(super) fn put(backend: SimdBackend, block: &Block<'_, u8>, output: &mut [u8]
     block::kernels(backend, block, &mut Sink::Put { output, stride }, None);
 }
 
-/// [`put`] of two blocks of one window (U and V planes).
 #[inline]
 pub(super) fn put_pair(
     backend: SimdBackend,
@@ -122,7 +110,6 @@ pub(super) fn put_pair(
     put(backend, blocks[1], second, second_stride);
 }
 
-/// Stores a zero-phase block directly; returns `false` if storage is too short.
 #[inline(never)]
 fn copy(block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
     let (w, h) = (block.w, block.h);
@@ -252,7 +239,6 @@ fn compound_many<const P: usize>(
     }
 }
 
-/// Predicts both blocks of a compound pair and stores their COMPOUND_AVERAGE.
 pub(super) fn compound(
     backend: SimdBackend,
     blocks: [&Block<'_, u8>; 2],
@@ -263,7 +249,6 @@ pub(super) fn compound(
     compound_many(backend, [blocks], forward, [(output, stride)]);
 }
 
-/// [`compound`] of the U and V pairs of one block sharing their windows.
 #[inline]
 pub(super) fn compound_pair(
     backend: SimdBackend,
@@ -274,7 +259,6 @@ pub(super) fn compound_pair(
     compound_many(backend, pairs, forward, outputs);
 }
 
-/// Stores the COMPOUND_AVERAGE of a 4x4 or 8x8 register cell from `views`.
 pub(super) fn compound_windows(
     backend: SimdBackend,
     views: [&PlaneSlice<'_, u8>; 2],
@@ -296,7 +280,6 @@ pub(super) fn compound_windows(
     block::copied(backend, views, windows, bounds, clip, output, stride)
 }
 
-/// Runs the cells of a program covered by arch-specific kernels and returns their bits.
 pub(super) fn program(
     backend: SimdBackend,
     planes: &mut [Option<Plane<'_, '_, u8>>; 2],

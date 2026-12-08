@@ -2,14 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Flat-window detection for the § 7.20 loop-restoration filters.
-//!
-//! A § 7.20.3 or § 7.20.4 filter whose taps sum to zero leaves a sample
-//! unchanged when every sample its taps read holds one value. A row group's
-//! output splits into 32-column chunks, and each chunk is flat when its whole
-//! tap reach in the group's padded source window holds one value. What one
-//! group learns about a chunk carries to the next group, whose window
-//! overlaps it: a flat chunk needs only its new rows checked, and a row that
-//! shows two values keeps the chunk uneven while the window holds it.
 
 use fearless_simd::{Simd, prelude::*, u16x16};
 
@@ -21,25 +13,15 @@ use super::{
 use crate::Result;
 use splot_core::simd::SimdBackend;
 
-/// Output columns per chunk.
 const CHUNK: usize = 32;
-/// Chunks a row may hold; later chunks are never flat.
 const MAX_CHUNKS: usize = 32;
-/// Lanes of the flatness check; a narrower partial chunk is never flat.
 const LANES: usize = 16;
 
-/// The flat chunks of consecutive row groups whose tap reach extends `R`
-/// columns past each side of the output.
 pub(crate) struct FlatChunks<const R: usize> {
-    /// First source row of the last group's window.
     first: usize,
-    /// Chunk `k` holds `values[k]` in source rows `first..flat_until[k]`.
     flat_until: [usize; MAX_CHUNKS],
     values: [u16; MAX_CHUNKS],
-    /// Every window that holds source row `rough_until[k] - 1` shows two
-    /// values in chunk `k`.
     rough_until: [usize; MAX_CHUNKS],
-    /// Bit `k` marks chunk `k` flat in the last group.
     mask: u32,
 }
 
@@ -54,7 +36,6 @@ impl<const R: usize> FlatChunks<R> {
         }
     }
 
-    /// The value of chunk `chunk` when the last row group found it flat.
     pub(crate) fn chunk_value(&self, chunk: usize) -> Option<u16> {
         let bit = u32::try_from(chunk)
             .ok()
@@ -62,13 +43,10 @@ impl<const R: usize> FlatChunks<R> {
         (self.mask & bit != 0).then(|| self.values.get(chunk).copied())?
     }
 
-    /// Whether the last row group has a flat chunk.
     pub(crate) const fn any(&self) -> bool {
         self.mask != 0
     }
 
-    /// Finds the flat chunks of the `width`-column output whose padded source
-    /// `window` starts at source row `first`.
     pub(crate) fn update<T: LumaSimdSource>(
         &mut self,
         backend: SimdBackend,
@@ -130,9 +108,6 @@ impl<const R: usize> FlatChunks<R> {
         }
     }
 
-    /// Splits output columns `col..end` before the first flat chunk: the
-    /// columns to filter end at the returned column, and the flat run that
-    /// follows, if any, has the returned value and end.
     pub(crate) fn split(&self, col: usize, end: usize) -> (usize, Option<(u16, usize)>) {
         if self.mask == 0 {
             return (end, None);
@@ -149,9 +124,6 @@ impl<const R: usize> FlatChunks<R> {
     }
 }
 
-/// A row group of [`super::filter_padded_luma_rows_simd`] with a flat chunk: the
-/// padded source `window` of output rows from `rows.0`, written from output
-/// row `rows.1`.
 pub(super) struct LumaFlatGroup<'f, 's, 'a, T> {
     pub(super) window: &'s [&'a [T]],
     pub(super) rows: (usize, usize),
@@ -161,8 +133,6 @@ pub(super) struct LumaFlatGroup<'f, 's, 'a, T> {
 }
 
 impl<T: LumaSimdSource> LumaFlatGroup<'_, '_, '_, T> {
-    /// Filters the group, writing each flat chunk's value instead of
-    /// filtering it.
     #[inline(never)]
     pub(super) fn filter<O: LumaSimdOutput>(
         &self,
@@ -216,8 +186,6 @@ impl<T: LumaSimdSource> LumaFlatGroup<'_, '_, '_, T> {
     }
 }
 
-/// Returns whether `window` holds a single constant sample across columns
-/// `start..start + width` of rows `known..`.
 #[expect(
     clippy::inline_always,
     reason = "a constant width unrolls the row check"

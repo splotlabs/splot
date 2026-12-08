@@ -2,26 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AVX2 form of the 8-bit § 7.15.4.1 transform.
-//!
-//! The row pass computes the rows of one column pair together and stores them
-//! as the column pass's `pmaddwd` operands: column `n` of both rows as one
-//! `i16` pair. A row's lanes are its outputs, so a `DCT` row splits once into
-//! even and odd inputs. A column's lanes are the block's columns, so a `DCT`
-//! column factors fully: by `Dct_Kernel2N[2i][j] == Dct_KernelN[i][j]` its
-//! even rows give the half-size `DCT` of its first `N` outputs, and by
-//! `Dct_KernelN[j][N - 1 - i] == (-1)^j Dct_KernelN[j][i]` the last outputs
-//! are the first ones with the odd half negated. Both identities of the § 9.6
-//! tables are checked at compile time; every product is a raw input times a
-//! table entry, so the sums equal the § 7.15.2.1 matrix sums exactly.
-//!
-//! The row `Clip3` is the `packssdw` saturation. Before the § 7.14.3 add the
-//! column `Clip3` folds into the saturating `i16` add, since
-//! `Clip1(p + Clip3(-256, 255, r)) == Clip1(p + Sat16(r))` for 8-bit `p`.
-//!
-//! A deeper block takes the same passes while its row inputs and outputs stay
-//! inside `i16`, where its wider row `Clip3` does not bind either:
-//! [`transform_words`] reports a block that leaves that range before it writes any
-//! sample.
 
 use core::arch::x86_64::*;
 
@@ -38,9 +18,6 @@ use tables::{
     TWO_LEVEL_ORDER, pack,
 };
 
-/// The four output chunks of a two-level split `DCT32` row from its sums
-/// `EE` (with the rounding offset), `EO` and the odd halves `oa` (outputs
-/// `0..8`) and `ob` (`15..7`): chunks 1 and 3 in reversed order.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn two_level(ee: __m256i, eo: __m256i, (oa, ob): (__m256i, __m256i), round: Round) -> [__m256i; 4] {
@@ -54,8 +31,6 @@ fn two_level(ee: __m256i, eo: __m256i, (oa, ob): (__m256i, __m256i), round: Roun
     .map(|v| _mm256_sra_epi32(v, round.shift))
 }
 
-/// One pass of a fused transform: the § 7.15.2.3 identity or a § 7.15.2.1
-/// kernel at its length, with the paired kernel the scalar selection picks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Pass {
     Identity4,
@@ -79,7 +54,6 @@ pub(super) enum Pass {
 }
 
 impl Pass {
-    /// The pass of `dim` at length `len`.
     pub(super) const fn of(dim: InverseTransform2dDim, len: usize) -> Option<Self> {
         use InverseTransform1dType::{Adst, Dct, Ddtx, Fddt, Fdst};
         use InverseTransform2dDim::{Identity, Kernel};
@@ -106,17 +80,13 @@ impl Pass {
         })
     }
 
-    /// Whether this is the factored `DCT` of a column pass.
     const fn is_dct(self) -> bool {
         matches!(self, Self::Dct4 | Self::Dct8 | Self::Dct16 | Self::Dct32)
     }
 }
 
-/// Where the column pass goes.
 pub(super) enum Sink<'a> {
-    /// Added in place to the 8-bit block at the start of `dst`.
     Add { dst: &'a mut [u8], stride: usize },
-    /// The `w * h` column `Clip3` outputs.
     Residual(&'a mut [i32]),
 }
 
@@ -167,7 +137,6 @@ fn store4(t: Avx2, s: &mut [i32], at: usize, v: __m128i) {
     store_chunk(s, at, v.to_array());
 }
 
-/// The 128-bit pair weights at `k` in both lanes.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn weights128(t: Avx2, k: &[u32]) -> __m256i {
@@ -188,7 +157,6 @@ fn madd_splat(acc: __m256i, v: __m256i, k: u32) -> __m256i {
     _mm256_add_epi32(acc, _mm256_madd_epi16(v, _mm256_set1_epi32(k as i32)))
 }
 
-/// `Round2(v, shift)` for the rounding offset `rnd` and the count `shift`.
 #[derive(Clone, Copy)]
 struct Round {
     rnd: __m256i,
@@ -212,8 +180,6 @@ impl Round {
     }
 }
 
-/// The coefficient prefix with the § 7.14.4 flat dequantization in lanes
-/// with `DQ` and the `Round2(x * 2896, 12)` rescale with `RS`.
 #[derive(Clone, Copy)]
 struct Input<'a, const DQ: bool, const RS: bool> {
     coeffs: &'a [i32],
@@ -222,7 +188,6 @@ struct Input<'a, const DQ: bool, const RS: bool> {
     shift: __m128i,
 }
 
-/// Stages the first `count` coefficients of `coeffs` (see [`Input::stage`]).
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn stage<const DQ: bool, const RS: bool>(
@@ -248,7 +213,6 @@ impl<'a, const DQ: bool, const RS: bool> Input<'a, DQ, RS> {
         }
     }
 
-    /// Four coefficients from `start`, zero past the end of the prefix.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn coeffs4(self, t: Avx2, start: usize) -> __m128i {
@@ -264,7 +228,6 @@ impl<'a, const DQ: bool, const RS: bool> Input<'a, DQ, RS> {
         i32x4::load_array(t, padded).into()
     }
 
-    /// Eight coefficients from `start`, zero past the end of the prefix.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn coeffs8(self, t: Avx2, start: usize) -> __m256i {
@@ -292,8 +255,6 @@ impl<'a, const DQ: bool, const RS: bool> Input<'a, DQ, RS> {
         i32x8::load_array(t, padded).into()
     }
 
-    /// The § 7.15.2.1 row inputs, before the clamp, of eight coefficients;
-    /// `dc` marks lane 0 as the DC coefficient.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn finish(self, mut v: __m256i, dc: bool) -> __m256i {
@@ -316,9 +277,6 @@ impl<'a, const DQ: bool, const RS: bool> Input<'a, DQ, RS> {
         v
     }
 
-    /// Writes the clamped § 7.15.2.1 row inputs of the first `count`
-    /// coefficients to `staged` as `i16` in raster order, in whole vectors of
-    /// 16.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn stage(self, t: Avx2, count: usize, staged: &mut [i32]) {
@@ -335,7 +293,6 @@ impl<'a, const DQ: bool, const RS: bool> Input<'a, DQ, RS> {
     }
 }
 
-/// The `Round2(x * 2896, 12)` row input rescale.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn rescale(v: __m256i) -> __m256i {
@@ -358,8 +315,6 @@ fn is_zero(v: __m256i) -> bool {
     _mm256_testz_si256(v, v) != 0
 }
 
-/// The staged `i16` row inputs of an `N`-wide block whose first `coded` rows
-/// are staged; later rows are zero.
 #[derive(Clone, Copy)]
 struct Staged<'a, const N: usize> {
     rows: &'a [i32],
@@ -367,7 +322,6 @@ struct Staged<'a, const N: usize> {
 }
 
 impl<const N: usize> Staged<'_, N> {
-    /// Sixteen inputs of row `r` from column `at`.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn x16(self, t: Avx2, r: usize, at: usize) -> __m256i {
@@ -378,7 +332,6 @@ impl<const N: usize> Staged<'_, N> {
         }
     }
 
-    /// Eight inputs of row `r` from column `at`.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn x8(self, t: Avx2, r: usize, at: usize) -> __m128i {
@@ -390,16 +343,12 @@ impl<const N: usize> Staged<'_, N> {
     }
 }
 
-/// Packs rows `a` and `b` (four outputs per lane) as eight column pairs in
-/// the lane order of `order`.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn pair_columns(t: Avx2, a: __m256i, b: __m256i, order: &[u8; 32]) -> __m256i {
     _mm256_shuffle_epi8(_mm256_packs_epi32(a, b), bytes(t, order))
 }
 
-/// Rows `a` (low lane) and `b` (high lane) of four outputs as four column
-/// pairs.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn unpack4(v: __m256i) -> __m128i {
@@ -414,15 +363,9 @@ const IDENTITY: u8 = 0;
 const SPLIT: u8 = 1;
 const DENSE: u8 = 2;
 
-/// The words between two column pairs of the row-pass output and between two
-/// rows of the tile: those of the widest block, so that neither layout
-/// depends on the block width and every offset of a pass is in bounds.
 const PAIR: usize = 32;
 const TILE_ROW: usize = 16;
 
-/// The row pass of a 16- or 32-wide block (`H = N / 2`) over the column `pairs`
-/// with the `KIND` transform on the pair `kernel` or the identity `scale`:
-/// writes pair `q` at `scratch[q * PAIR..][..N]` and returns the written pairs.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn row_pass<const N: usize, const H: usize, const KIND: u8>(
@@ -462,8 +405,6 @@ fn row_pass<const N: usize, const H: usize, const KIND: u8>(
     mask
 }
 
-/// The `W`-sample rows (4 or 8) of a coefficient prefix: row `r` whole,
-/// the one partial row zero-padded, zero past the prefix.
 #[derive(Clone, Copy)]
 struct Rows<'a, const W: usize> {
     full: &'a [[i32; W]],
@@ -484,7 +425,6 @@ impl<'a, const W: usize> Rows<'a, W> {
         Self { full, tail }
     }
 
-    /// Row `r` (in the low lane when `W == 4`).
     #[inline]
     #[target_feature(enable = "avx2")]
     fn row(self, t: Avx2, r: usize) -> __m256i {
@@ -497,10 +437,6 @@ impl<'a, const W: usize> Rows<'a, W> {
     }
 }
 
-/// [`row_pass`] of a 4- or 8-wide block (`WH = W / 2`) straight from the
-/// coefficient prefix `coeffs`, dequantized by `dq` with `DQ`, with the `RK`
-/// transform `row`: writes the column pair of every coded row pair `q` of
-/// `pairs` at `out[q * PAIR..][..8]`, a 4-wide one in both halves.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 #[expect(
@@ -558,8 +494,6 @@ fn row_pass_direct<
     mask
 }
 
-/// One pair of 4-sample rows, `x` holding row `a` in its low and row `b` in
-/// its high lane, on the 4-point pair kernel `k`, as four column pairs.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn row4_pairs(t: Avx2, x: __m256i, k: &[u32], round: Round) -> __m128i {
@@ -573,9 +507,6 @@ fn row4_pairs(t: Avx2, x: __m256i, k: &[u32], round: Round) -> __m128i {
     unpack4(round.apply(sum))
 }
 
-/// One pair of 8-sample rows, `x` holding row `a` in its low and row `b` in
-/// its high lane, as eight column pairs: the split `DCT` on `DCT8_SPLIT` or
-/// the paired kernel `k`.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn row8_pairs<const KIND: u8>(t: Avx2, x: __m256i, k: &[u32], round: Round) -> __m256i {
@@ -619,9 +550,6 @@ fn row8_pairs<const KIND: u8>(t: Avx2, x: __m256i, k: &[u32], round: Round) -> _
     _mm256_shuffle_epi8(packed, bytes(t, order))
 }
 
-/// One pair of `N`-sample rows (`H = N / 2`) on the pair `kernel`, split
-/// into even and odd inputs with `split`. Both rows share one pass over the
-/// kernel rows up to the last non-zero input pair of either.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn row_wide<const N: usize, const H: usize>(
@@ -742,8 +670,6 @@ fn row_wide<const N: usize, const H: usize>(
     true
 }
 
-/// Stores the `N / 8` output chunks of rows `ya` and `yb` as column pairs,
-/// chunk `c` in reversed order where bit `c` of `reversed` is set.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn put_row_pairs<const N: usize>(
@@ -764,9 +690,6 @@ fn put_row_pairs<const N: usize>(
     }
 }
 
-/// The coded rows of a 16- or 32-wide block whose inputs are zero past
-/// column 8: the first 8 columns of row `r` at `rows[r]`, with the
-/// `Round2(x * 2896, 12)` row input rescale when `rescale`.
 #[derive(Clone, Copy)]
 struct Rows8<'a> {
     rows: &'a [[i32; 8]],
@@ -774,7 +697,6 @@ struct Rows8<'a> {
 }
 
 impl Rows8<'_> {
-    /// The eight clamped `i16` inputs of row `r`.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn x8(self, t: Avx2, r: usize) -> __m128i {
@@ -789,8 +711,6 @@ impl Rows8<'_> {
     }
 }
 
-/// [`row_pass`] of a block whose `rows` hold inputs only in their first 8
-/// columns, each row on its four input pairs.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 #[expect(
@@ -883,8 +803,6 @@ fn row_pass8<const N: usize, const H: usize, const KIND: u8>(
     mask
 }
 
-/// The row pass of a 16- or 32-wide `shape` over `rows` (see [`Rows8`]);
-/// no pairs for an identity row pass, which has no secondary transform.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn rows8_pass(t: Avx2, shape: &InverseTransformAdd, rows: Rows8<'_>, scratch: &mut [i32]) -> u32 {
@@ -903,7 +821,6 @@ fn rows8_pass(t: Avx2, shape: &InverseTransformAdd, rows: Rows8<'_>, scratch: &m
     }
 }
 
-/// `sum[n] = init + Σ pair[p] * k[p][n]` over the pairs written in `mask`.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn products<const H: usize, const P: usize>(
@@ -923,7 +840,6 @@ fn products<const H: usize, const P: usize>(
     sum
 }
 
-/// Outputs `e + o` and, mirrored, `e - o`.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn butterfly<const H: usize, const M: usize>(e: &[__m256i; H], o: &[__m256i; H]) -> [__m256i; M] {
@@ -987,26 +903,16 @@ fn dct16(v: &[__m256i], mask: u32, rnd: __m256i) -> [__m256i; 16] {
     dct_butterfly(&dct8(v, mask, rnd), v, mask, &ODD16)
 }
 
-/// Column outputs as `i16` rows of a tile, added after the pass.
 const TILE: u8 = 0;
-/// Column `Clip3` outputs stored as `i32`.
 const RESIDUAL: u8 = 1;
-/// Column outputs kept in registers and added in row order, for a block at
-/// most 8 wide, whose columns are one chunk.
 const DIRECT: u8 = 2;
 
-/// The outputs of a column pass, of which `OUT` takes one: the tile, the
-/// residual, or the 8-bit block at the start of `dst` with its row stride.
 struct Sinks<'a> {
     tile: &'a mut [i32; 512],
     residual: &'a mut [i32],
     dst: (&'a mut [u8], usize),
 }
 
-/// Where the column pass puts the shifted output rows of chunk `c` of a
-/// `w`-wide block, by `OUT`: as `i16` rows of `tile`, `TILE_ROW` words apart
-/// (a 4-wide block leaves the last 4 samples of its chunk unused), clamped
-/// into `residual`, or as `i32` rows in `rows`.
 struct Put<'a, const OUT: u8> {
     tile: &'a mut [i32; 512],
     residual: &'a mut [i32],
@@ -1017,7 +923,6 @@ struct Put<'a, const OUT: u8> {
 }
 
 impl<const OUT: u8> Put<'_, OUT> {
-    /// Puts output rows `a` and `b` before their `Round2`.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn rows(&mut self, t: Avx2, (a, b): (usize, usize), va: __m256i, vb: __m256i) {
@@ -1050,7 +955,6 @@ impl<const OUT: u8> Put<'_, OUT> {
     }
 }
 
-/// The first `2 * j` of `len` pairs that hold every written pair of `mask`.
 #[inline]
 fn used_pairs(mask: u32, len: usize) -> usize {
     ((u32::BITS - mask.leading_zeros()) as usize)
@@ -1058,9 +962,6 @@ fn used_pairs(mask: u32, len: usize) -> usize {
         .min(len)
 }
 
-/// Puts rows `n` and `2H - 1 - n` of a `DCT` column from its even half `e`
-/// and its odd inputs `v`, the first `U` of them non-zero, on the odd pairs
-/// `k`.
 #[inline]
 #[target_feature(enable = "avx2")]
 #[expect(
@@ -1089,7 +990,6 @@ fn odd_rows<const H: usize, const P: usize, const OUT: u8, const U: usize>(
     }
 }
 
-/// [`odd_rows`] over the first `used` odd inputs, the rest being zero.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn odd_rows_used<const H: usize, const P: usize, const OUT: u8>(
@@ -1105,8 +1005,6 @@ fn odd_rows_used<const H: usize, const P: usize, const OUT: u8>(
     }
 }
 
-/// The dense column outputs of the first `U` input pairs `v`, the rest
-/// being zero.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn dense_rows<const M: usize, const HM: usize, const OUT: u8, const U: usize>(
@@ -1127,13 +1025,6 @@ fn dense_rows<const M: usize, const HM: usize, const OUT: u8, const U: usize>(
     }
 }
 
-/// The column pass of a `w`-wide, `M`-tall block (`HM = M / 2`) over the
-/// written pairs `mask` of `pairs` with the `KIND` transform on the pair
-/// kernel `k` or the identity `scale`, through `Put` by `OUT`.
-/// Each output row is summed with its inputs in registers and put at once.
-/// A 4-wide block runs as the low half of an 8-wide chunk. `W` is the block
-/// width where the pass stores at offsets that depend on it (the residual),
-/// else 0 for the run-time width `w`.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 #[allow(
@@ -1181,9 +1072,6 @@ fn col_pass<const M: usize, const HM: usize, const KIND: u8, const OUT: u8, cons
     }
 }
 
-/// The `KIND` column transform of one chunk's input pairs `v` (the pairs
-/// written in `mask`) on the pair kernel `k` or the identity `scale`, every
-/// output row put through `put`.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn col_rows<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
@@ -1246,10 +1134,6 @@ fn col_rows<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
     }
 }
 
-/// Whether every row input of `coeffs` (dequantized by `dequant` as it loads)
-/// is inside `i16`, from the largest coefficient magnitude: the § 7.14.4
-/// level of the larger quantizer bounds every level, and its 24-bit mask only
-/// lowers one.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn inputs_fit(t: Avx2, coeffs: &[i32], dequant: Option<&FlatDequant>) -> bool {
@@ -1276,8 +1160,6 @@ fn inputs_fit(t: Avx2, coeffs: &[i32], dequant: Option<&FlatDequant>) -> bool {
     i16::try_from(level).is_ok()
 }
 
-/// Whether a written pair of the row pass holds an `i16` limit, as a row
-/// output that `packssdw` saturated does.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn rows_saturated(t: Avx2, pairs: &[i32; 16 * PAIR], mask: u32, w: usize) -> bool {
@@ -1293,8 +1175,6 @@ fn rows_saturated(t: Avx2, pairs: &[i32; 16 * PAIR], mask: u32, w: usize) -> boo
     !is_zero(limits)
 }
 
-/// Adds the residuals `res` to the first 8 samples of `out`, or to the 4 of
-/// a shorter one, with the § 7.14.3 `Clip1` for samples up to `max`.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn add_words(t: Avx2, out: &mut [u16], res: __m128i, max: __m128i) {
@@ -1318,8 +1198,6 @@ fn add_words(t: Avx2, out: &mut [u16], res: __m128i, max: __m128i) {
     }
 }
 
-/// [`add_words`] over the `w x h` block at the start of `dst`: `res(r, c)`
-/// holds the residuals of columns `8 * c..` of row `r`.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn add_block_words(
@@ -1340,8 +1218,6 @@ fn add_block_words(
     }
 }
 
-/// Adds the `h` rows of the `W`-wide `i16` `tile` (`W` 16 or 32) to the 8-bit
-/// block at the start of `dst` with the § 7.14.3 `Clip1`, one row at a time.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn add_tile<const W: usize>(t: Avx2, tile: &[i32; 512], h: usize, dst: &mut [u8], stride: usize) {
@@ -1361,8 +1237,6 @@ fn add_tile<const W: usize>(t: Avx2, tile: &[i32; 512], h: usize, dst: &mut [u8]
     }
 }
 
-/// Adds the `packs` of two rows of 8 (4 when `W == 4`) columns to the
-/// samples at the start of `a` and `b` with the § 7.14.3 `Clip1`.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn add_rows<const W: usize>(a: &mut [u8], b: &mut [u8], packed: __m256i) {
@@ -1396,9 +1270,6 @@ fn add_rows<const W: usize>(a: &mut [u8], b: &mut [u8], packed: __m256i) {
     }
 }
 
-/// Adds the `packs` of row pairs `pair(m)` (rows `2m` and `2m + 1`, 8
-/// columns per chunk) to the `W`-wide, `h`-tall block at the start of `dst`,
-/// walking its rows in order.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn add_pairs<const W: usize>(
@@ -1425,7 +1296,6 @@ fn add_pairs<const W: usize>(
     }
 }
 
-/// The constant residual `value` of a `W`-wide, `h`-tall block added to `dst`.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn add_flat<const W: usize>(value: i32, h: usize, (dst, stride): (&mut [u8], usize)) {
@@ -1433,7 +1303,6 @@ fn add_flat<const W: usize>(value: i32, h: usize, (dst, stride): (&mut [u8], usi
     add_pairs::<W>(dst, (stride, h), |_| _mm256_packs_epi32(v, v));
 }
 
-/// The constant residual `value` stored in every 8 samples of `residual`.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn put_flat(t: Avx2, value: i32, residual: &mut [i32]) {
@@ -1443,7 +1312,6 @@ fn put_flat(t: Avx2, value: i32, residual: &mut [i32]) {
     }
 }
 
-/// The row pairs of the column pass `col` of an `h`-tall block.
 fn pairs_of(col: Pass, h: usize) -> &'static [(u8, u8)] {
     let pairs = if col.is_dct() {
         &DCT_PAIRS[(h.trailing_zeros() as usize).saturating_sub(2).min(3)]
@@ -1453,8 +1321,6 @@ fn pairs_of(col: Pass, h: usize) -> &'static [(u8, u8)] {
     pairs.get(..h / 2).unwrap_or_default()
 }
 
-/// The row pass of `shape` over its `staged` inputs, returning the written
-/// column pairs.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn rows(
@@ -1496,7 +1362,6 @@ fn rows(
     }
 }
 
-/// [`row_pass_direct`] by whether its input is `quantized` and rescaled.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn row_direct<const W: usize, const WH: usize, const RK: u8>(
@@ -1515,8 +1380,6 @@ fn row_direct<const W: usize, const WH: usize, const RK: u8>(
     }
 }
 
-/// The row pass of a 4- or 8-wide `shape` straight from `coeffs`,
-/// dequantized by `dq` when `quantized`, returning the written column pairs.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn rows_direct(
@@ -1546,7 +1409,6 @@ fn rows_direct(
     }
 }
 
-/// A 4- or 8-point row pass: its kind, pair kernel and identity scale.
 type Spec<const N: usize, const H: usize> = (u8, &'static [[u32; N]; H], i32);
 
 macro_rules! define_row_spec {
@@ -1576,7 +1438,6 @@ define_row_spec!(row_spec8, 8, 4, {
     Pass::Fddt8 => (DENSE, &FDDT8, 0),
 });
 
-/// The column pass of `shape` over the written `mask` pairs of `pairs`.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn cols<const OUT: u8>(
@@ -1628,10 +1489,6 @@ fn cols<const OUT: u8>(
     }
 }
 
-/// The row pass of `$shape` over `$coeffs`, dequantized by `$dequant` as they
-/// load, into the column `$pairs`, with the inputs of a block over 8 wide
-/// staged in `$staged`: the written pairs. A macro so that each kernel keeps
-/// the pass in its own body.
 macro_rules! row_passes {
     ($t:ident, $shape:ident, $dequant:ident, $coeffs:ident, $rows8:ident, $pairs:ident, $staged:ident) => {{
         let (w, h) = ($shape.w(), $shape.h());
@@ -1665,11 +1522,6 @@ macro_rules! row_passes {
 }
 
 fearless_simd::kernel!(
-    /// Runs `shape` over `coeffs` (dequantized by `dequant` as they load, or
-    /// already dequantized) into `sink`, with the 32x32 `scratch` holding the
-    /// column pairs. With `rows8`, `shape` is 16 or 32 wide without an
-    /// identity row pass and `coeffs` holds only the first 8 columns of its
-    /// coded rows, row `r` at `coeffs[8 * r..]`, dequantized.
     pub(super) fn transform(
         t: Avx2,
         shape: &InverseTransformAdd,
@@ -1736,9 +1588,6 @@ fearless_simd::kernel!(
 );
 
 fearless_simd::kernel!(
-    /// [`transform`] added in place to the block of `bit_depth` samples at the
-    /// start of `dst`, whose rows are `stride` apart. `false`, with `dst`
-    /// unwritten, when a row input or output may leave `i16`.
     pub(super) fn transform_words(
         t: Avx2,
         shape: &InverseTransformAdd,

@@ -201,7 +201,8 @@ fn exercise_mutable_views<T: ReconSample>() {
         .unwrap_or_else(|err| panic!("fixed mutable-view plane should be valid: {err:?}"));
     assert_eq!(y.visible_size(), size(4, 4));
     let mut rows_seen = 0;
-    for row in y.visible_rows_mut() {
+    let stride = y.stride_samples();
+    for row in y.samples_mut().chunks_exact_mut(stride) {
         assert_eq!(row.len(), 4);
         rows_seen += 1;
     }

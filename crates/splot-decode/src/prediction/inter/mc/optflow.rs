@@ -4,7 +4,7 @@
 use splot_recon::math::round2_signed_i32;
 use splot_recon::{
     BilinearOverlapCarry, CompoundCells, OptflowScratch, REFINEMV_SEARCH_AREA,
-    derive_optflow_mv_delta_8x8_strided_into_with, derive_optflow_mv_deltas_into_with,
+    derive_optflow_mv_deltas_into_with,
 };
 
 use super::*;
@@ -37,15 +37,11 @@ impl MotionCell {
     }
 }
 
-/// Largest motion-grid subblock (refine-MV unit): 16x16 samples.
 const MAX_MOTION_GRID_SUBBLOCK_SAMPLES: usize = 256;
-/// Horizontal-pass rows for an unscaled 16-sample-tall subblock: 16 + 7 taps.
 const MAX_MOTION_GRID_SUBPEL_INTERMEDIATE: usize = 16 * (16 + 7);
 type Pred = [[i32; MAX_MOTION_GRID_SUBBLOCK_SAMPLES]; 2];
 type Intermediate = [i16; MAX_MOTION_GRID_SUBPEL_INTERMEDIATE];
 
-/// A grid plane's cell program and the scratch of the cells it declines,
-/// kept by the caller so that a plane neither zeroes nor allocates them.
 pub(super) struct GridProgram {
     cells: CompoundCells,
     pred: Pred,
@@ -80,37 +76,6 @@ fn subblock_reference_area_size(
     height: usize,
 ) -> Option<(usize, usize)> {
     (plane != PlaneId::Y || (width == 8 && height == 8)).then_some((width, height))
-}
-
-#[expect(clippy::too_many_arguments)]
-#[inline]
-pub(super) fn tip_optflow_motion_cell_strided(
-    backend: splot_core::simd::SimdBackend,
-    pred0: &[u16],
-    start0: usize,
-    pred1: &[u16],
-    start1: usize,
-    stride: usize,
-    bit_depth: splot_recon::BitDepth,
-    distances: [i32; 2],
-    sad_threshold: Option<u32>,
-    base_mvs: [MotionVector; 2],
-) -> Result<MotionCell> {
-    if sad_threshold.is_some_and(|threshold| {
-        let rows = (0..8).map(|row| {
-            let at = |start: usize| start + row * stride..;
-            let (left, right) = (pred0.get(at(start0)), pred1.get(at(start1)));
-            (left.unwrap_or_default(), right.unwrap_or_default())
-        });
-        let sad = super::refinemv::sad_rows::<8>(backend, rows, u16::MAX);
-        sad >> bit_depth.bits().saturating_sub(8) < threshold
-    }) {
-        return Ok(MotionCell::from_refinemv(base_mvs));
-    }
-    let delta = derive_optflow_mv_delta_8x8_strided_into_with(
-        backend, pred0, start0, pred1, start1, stride, bit_depth, distances,
-    )?;
-    Ok(MotionCell::from_optflow(base_mvs, delta))
 }
 
 pub(super) fn tip_unit_motion_cell<'a, T: ReconSample>(
@@ -151,8 +116,6 @@ pub(super) fn tip_unit_motion_cell<'a, T: ReconSample>(
     ))
 }
 
-/// Whether some row holds two adjacent equal cells, or every cell is equal,
-/// with motion full-pel under either subsampling.
 fn fullpel_run_pairs(cells: &[MotionCell], columns: usize) -> bool {
     let fullpel = |cell: &MotionCell| {
         cell.mvs
@@ -168,9 +131,6 @@ fn fullpel_run_pairs(cells: &[MotionCell], columns: usize) -> bool {
         .is_some_and(|first| fullpel(first) && cells.iter().all(|cell| cell == first))
 }
 
-/// One luma reference of a block's refine-MV and optical-flow predictions,
-/// with the setup [`initial_luma_prediction`] would repeat for each unit: the
-/// unit-independent plane scaling and the last plane view it fetched.
 #[derive(Clone, Copy)]
 pub(super) struct LumaReference<'a, T: ReconSample> {
     samples: ReferenceSamples<'a, T>,
@@ -207,7 +167,6 @@ impl<'a, T: ReconSample> LumaReference<'a, T> {
         self.bit_depth
     }
 
-    /// Keeps reference opening out of the repeated optical-flow cache check.
     #[inline(never)]
     fn fetch_view(
         samples: ReferenceSamples<'a, T>,
@@ -217,9 +176,6 @@ impl<'a, T: ReconSample> LumaReference<'a, T> {
         samples.plane_view(PlaneId::Y, last_row, offset)
     }
 
-    /// The luma view, published down to `last_row`: the last fetched view
-    /// when its published rows reach that row, else a new one (with the same
-    /// errors as fetching it per unit).
     fn view(&mut self, last_row: i32) -> Result<&PlaneSlice<'a, T>> {
         let fetch = || Self::fetch_view(self.samples, last_row, self.offset);
         match &mut self.view {
@@ -235,9 +191,6 @@ impl<'a, T: ReconSample> LumaReference<'a, T> {
     }
 }
 
-/// Predicts the bilinear refine-MV or optical-flow luma area `rect`, `INSET`
-/// samples in from each edge. `tip_centre` holds the carry of the 12x12 TIP
-/// refine-MV centre, which then takes the dedicated kernel when it applies.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn initial_luma_prediction<'a, T: ReconSample, const INSET: usize>(
     backend: splot_core::simd::SimdBackend,
@@ -312,12 +265,6 @@ pub(super) fn initial_luma_prediction<'a, T: ReconSample, const INSET: usize>(
         .map_err(Into::into)
 }
 
-/// Whether the § 7.13.3.6 search of the eight-bit refine-MV unit `rect` ends
-/// at its biased centre SAD, read straight from the references when both
-/// candidates are full-pel: the centre area of a full-sample window
-/// [`search_windows`] builds holds the reference samples unclipped.
-/// `None` when a candidate is not full-pel or the byte kernel would not take
-/// its window.
 pub(super) fn fullpel_center_ends_search<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     luma: &mut [LumaReference<'_, T>; 2],
@@ -366,12 +313,6 @@ pub(super) fn fullpel_center_ends_search<T: ReconSample>(
     Ok(Some(sad - (sad >> 3) < (2 * sad_w * sad_h) as u32))
 }
 
-/// The § 7.13.3.6 search of the refine-MV unit whose search area `rect` is
-/// four samples wider on each side, around `candidates`: both bilinear
-/// windows into `windows` and the search offset. References are unscaled
-/// for every searching block (§ 5.20.7.17 `is_refinemv_allowed_reference`,
-/// TIP `search_refinemv`), so a scaled one or a window the kernel rejects
-/// is a state error.
 pub(super) fn search_windows<T: ReconSample, P: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     luma: &mut [LumaReference<'_, T>; 2],
@@ -419,7 +360,6 @@ pub(super) fn search_windows<T: ReconSample, P: ReconSample>(
 
 type GridPlane<'a, 'b, T> = (&'a [PlaneSlice<'b, T>; 2], &'a mut [T], usize);
 
-/// Shared block-wide inputs for TIP and refined motion-grid plane passes.
 pub(super) struct MotionGridPass<'a, 'b, T: ReconSample> {
     pub(super) backend: splot_core::simd::SimdBackend,
     pub(super) info: DecodedFrameInfo,
@@ -916,7 +856,7 @@ fn run_program<T: ReconSample, const SIZE: usize>(
 }
 
 #[expect(clippy::too_many_arguments)]
-#[expect(clippy::inline_always, reason = "per-cell motion-grid hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn predict_cell<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
@@ -1008,7 +948,7 @@ fn unscaled_cell_placements<T: ReconSample>(
     (placements, uniform)
 }
 
-#[expect(clippy::inline_always, reason = "per-cell grid hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn placements_inside(
     placements: &[CellPlacement; 2],
@@ -1025,7 +965,7 @@ fn placements_inside(
     inside(&placements[0]) && inside(&placements[1])
 }
 
-#[expect(clippy::inline_always, reason = "per-cell grid hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn unscaled_cell_start(
     [x16, y16]: [i32; 2],
@@ -1040,9 +980,7 @@ fn unscaled_cell_start(
 
 type CellUnit = ([i32; 2], [usize; 2], (u32, u32));
 
-/// One reference's placement of [`unscaled_cell_placements`] for the cell at
-/// 1/16-sample `[x16, y16]`.
-#[expect(clippy::inline_always, reason = "per-cell grid hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn unscaled_cell_placement(
     scaling: &PlaneScaling,
@@ -1063,8 +1001,7 @@ fn unscaled_cell_placement(
     )
 }
 
-/// The unscaled parameters of a [`CellPlacement`].
-#[expect(clippy::inline_always, reason = "per-cell grid hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn unscaled_cell_params(
     ([start_x, start_y], [first_x, first_y, last_x, last_y]): CellPlacement,
@@ -1087,17 +1024,11 @@ fn unscaled_cell_params(
     }
 }
 
-/// `Round2Signed(mv, sub)` of a chroma subsampling shift `sub` (0 or 1): a
-/// negative `mv` shifted down without the rounding bit is the negated
-/// `Round2` of its magnitude.
 #[inline]
 fn round2_signed_sub(mv: i32, sub: u32) -> i32 {
     (mv + (((1 << sub) >> 1) & !(mv >> 31))) >> sub
 }
 
-/// The unscaled start phase `(start >> 6) & 15` of a prescaled MV component:
-/// the low four bits of `Round2Signed(mv, sub)`, which are zero exactly when
-/// they are for `|mv|`.
 #[inline]
 fn fullpel_phase(mv: i32, sub: u32) -> u32 {
     ((mv.unsigned_abs() + ((1 << sub) >> 1)) >> sub) & 15

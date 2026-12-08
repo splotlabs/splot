@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AVX2 § 7.17.7 deblocking of 8-bit runs, eight segments (32 lines) per
-//! chunk (`docs/spec/av2/1.0.0/07-decoding-process.md#s-7-17-7`).
-//!
-//! Vector `8 + j` of a chunk holds byte `s[j]` of all 32 lines: horizontal
-//! edges load sample rows as they are, vertical edges transpose 8 or 16
-//! bytes of each line. The § 7.17.7.2 choice reads only the first and last
-//! line of a segment, so it runs on 16-bit lanes of those two lines of all
-//! eight segments; the § 7.17.7.1 ramp widens a row only to apply its taps.
-//! A chunk takes the cheapest kernel that covers its widest `maxWidthPos`.
+//! AVX2 § 7.17.7 deblocking of 8-bit runs, eight segments (32 lines) per chunk (`docs/spec/av2/1.0.0/07-decoding-process.md#s-7-17-7`).
 
 use core::arch::x86_64::*;
 
@@ -17,12 +9,9 @@ use fearless_simd::{Avx2, SimdBase, SimdFrom, i16x16, kernel, u8x16, u8x32};
 
 use super::{CLAMP, DeblockEdge, Q_FIRST, RAMP, REACH};
 
-/// Segments, and lines, one chunk filters.
 const SEGMENTS: usize = 8;
 const LINES: usize = 4 * SEGMENTS;
 
-/// A shuffle that sets word `w` of each 128-bit lane to bytes `low[w]` and
-/// `high[w]` of that lane, [`ZERO`] clearing a byte.
 const fn words(low: [u8; 8], high: [u8; 8]) -> [u8; 32] {
     let mut bytes = [0; 32];
     let mut i = 0;
@@ -35,18 +24,10 @@ const fn words(low: [u8; 8], high: [u8; 8]) -> [u8; 32] {
 }
 
 const ZERO: u8 = 0x80;
-/// Adjacent words hold each segment's first and last lines so a multiply-add
-/// can sum their derivatives into the low word of the segment's dword.
-/// The unrounded sum exceeds twice the threshold exactly when its rounded
-/// mean exceeds the threshold.
 const SIDES: [u8; 32] = words([0, 3, 4, 7, 8, 11, 12, 15], [ZERO; 8]);
-/// A segment word over the lines of the low and high halves of a widened
-/// row: lines `0..8` and `8..16` of each lane's 16.
 const LOW_LINES: [u8; 32] = words([0, 0, 0, 0, 4, 4, 4, 4], [1, 1, 1, 1, 5, 5, 5, 5]);
 const HIGH_LINES: [u8; 32] = words([8, 8, 8, 8, 12, 12, 12, 12], [9, 9, 9, 9, 13, 13, 13, 13]);
 
-/// [`RAMP`] scaled for a rounding high multiply, then [`CLAMP`], over both
-/// lanes.
 const RAMP_LANES: [[i16; 16]; REACH] = {
     let mut table = [[0; 16]; REACH];
     let mut j = 0;
@@ -70,10 +51,6 @@ const CLAMP_LANES: [i16; 16] = {
     table
 };
 
-/// Filters the validated horizontal-edge segments `edges` of one run. Each
-/// chunk covers eight segments; a run's last chunk ends at its last segment
-/// and skips those an earlier chunk filtered, and a run of fewer than eight
-/// filters a copy of its window.
 pub(super) fn horizontal_run(
     token: Avx2,
     samples: &mut [u8],
@@ -88,9 +65,6 @@ pub(super) fn horizontal_run(
     }
 }
 
-/// Filters the validated vertical-edge band of
-/// [`super::deblock_vertical_edge_band`]; a band of fewer than eight rows of
-/// segments filters each live column through a copy of its window.
 pub(super) fn band(
     token: Avx2,
     samples: &mut [u8],
@@ -122,8 +96,6 @@ pub(super) fn band(
     }
 }
 
-/// Filters the `edges.len() < 8` segments at `first` through a copy of
-/// their window, so that no load or store leaves their lines.
 fn window<const VERTICAL: bool>(
     token: Avx2,
     samples: &mut [u8],
@@ -167,15 +139,8 @@ fn window<const VERTICAL: bool>(
     }
 }
 
-/// Largest row stride the kernels take: bounding it lets the line loops
-/// prove their trip counts and row offsets.
 pub(super) const MAX_STRIDE: usize = 1 << 24;
 
-/// Runs `$body` for each chunk of a run of `edges.len() >= 8` segments that
-/// filters something, with `$start` its first segment, `$low` and `$high`
-/// the packed words of its edges (`qThr | sideThr << 16` and `maxWidthPos |
-/// maxWidthNeg << 8 | flags << 16`, four edges per 128-bit lane) and
-/// `$widest` their largest `maxWidthPos`.
 macro_rules! for_chunks {
     ($token:ident, $edges:ident, |$start:ident, $low:ident, $high:ident, $widest:ident| $body:block) => {
         let count = $edges.len();
@@ -197,8 +162,6 @@ macro_rules! for_chunks {
 }
 
 kernel!(
-    /// The packed words of eight edges, the first `done` cleared, and their
-    /// largest `maxWidthPos`.
     #[inline(always)]
     fn pack(token: Avx2, lanes: [i64; SEGMENTS], done: i32) -> (__m256i, __m256i, usize) {
         let split = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
@@ -237,13 +200,6 @@ kernel!(
     }
 );
 
-/// Filters the chunk whose sample rows across the edge are `$rows`
-/// (`$rows[REACH + j]` holds `s[j]` of every line) for edges whose widest
-/// `maxWidthPos` is at most `$class`: reads the § 7.17.7.2 `s[-n..n]`, `n =
-/// Clip3(3, 8, $class + 1)`, and changes `s[-$class..$class]`. Evaluates to
-/// whether any sample may have changed. The raw delta is four times the
-/// inner term in § 7.17.7.1. Its magnitude rounds to zero through the ramp
-/// for up to 8 at any width or up to 12 at width 1.
 macro_rules! filter_chunk {
     ($token:ident, $rows:ident, $low:expr, $high:expr, $class:literal) => {{
         let (p1, p0, q0, q1) = (
@@ -433,8 +389,6 @@ macro_rules! apply_chunk {
 }
 
 kernel!(
-    /// Filters the horizontal edges of the `edges.len() >= 8` segments at
-    /// `first`.
     #[inline]
     fn horizontal(
         token: Avx2,
@@ -486,11 +440,6 @@ kernel!(
 );
 
 kernel!(
-    /// One round of the byte network that transposes 8 bytes of 32 lines:
-    /// vector `i` of `v` holds lines `2i, 2i + 1` and `16 + 2i, 17 + 2i`.
-    /// Interleaving vector `i` with `i + 4` rotates the 7-bit vector-and-byte
-    /// address left by one, so four rounds leave byte `c` of every line in
-    /// vector `c` and three more restore the lines.
     #[inline(always)]
     fn narrow_round(token: Avx2, v: &mut [__m256i; 8]) {
         let source = *v;
@@ -502,8 +451,6 @@ kernel!(
 );
 
 kernel!(
-    /// [`narrow_round`] for 16 bytes of 32 lines, vector `i` holding lines
-    /// `i` and `16 + i`: four rounds transpose, four more restore.
     #[inline(always)]
     fn wide_round(token: Avx2, v: &mut [__m256i; 16]) {
         let source = *v;
@@ -514,8 +461,6 @@ kernel!(
     }
 );
 
-/// Runs `$body` once for each literal in the list, with `$i` bound to it as
-/// a constant, so that every array index folds.
 macro_rules! each {
     ($i:ident in [$($n:literal),*] $body:block) => {
         $({
@@ -526,12 +471,6 @@ macro_rules! each {
 }
 
 kernel!(
-    /// Filters the vertical edges of a band of `segments >= 8` rows of
-    /// segments, `edges[c + k * edge_stride]` for column `c` and row `k`,
-    /// chunk row by chunk row and the `live` columns of each left to right:
-    /// bytes `s[-4..4]` of each line for chunks no wider than 3, `s[-8..8]`
-    /// otherwise. Lines load and store in place: the bounded stride lets one
-    /// check of the chunk's block cover every line.
     #[inline]
     fn vertical(
         token: Avx2,

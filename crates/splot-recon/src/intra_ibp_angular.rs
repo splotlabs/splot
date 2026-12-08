@@ -2,11 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 §7.13.2.9 Intra Bilateral Prediction (IBP) angular blend.
-//!
-//! Feature tracking: `RECON-INTRA-IBP-ANGULAR-PREDICTION`.
-//!
-//! Blends a primary one-sided directional prediction with the opposite-zone
-//! `secondPred` when the §7.13.2.7 `useIBP` gate and §7.13.2.9 mode gate fire.
 
 use crate::intra::IntraRectBlockSize;
 use crate::intra_dc_math::{DIV_LUT_BITS, IntraLaneSample, resolve_divisor_32, round2_u32};
@@ -60,20 +55,11 @@ fn enabled_weight_angle(p_angle: u16) -> Option<u16> {
         .then_some(weight_angle)
 }
 
-/// AV2 § 7.13.2.9 blend weights for one angle.
 type IbpWeights = [[u16; IBP_WEIGHT_SIZE]; IBP_WEIGHT_SIZE];
 
-/// Derived § 7.13.2.9 weight tables, one slot per clamped weight angle: the
-/// zone 1 `[row][column]` table and its zone 3 transpose.
 static IBP_WEIGHT_TABLES: [OnceLock<[IbpWeights; 2]>; ZONE_1_MAX as usize + 1] =
     [const { OnceLock::new() }; ZONE_1_MAX as usize + 1];
 
-/// Returns the § 7.13.2.9 weight table for `p_angle` and its transpose,
-/// deriving them once.
-///
-/// The table depends only on the clamped weight angle, so the per-block
-/// derivation is memoized rather than repeated for every predicted block. The
-/// slot lookup rejects exactly the angles [`ibp_weights`] rejects.
 fn ibp_weight_table(p_angle: u16) -> Result<&'static [IbpWeights; 2]> {
     let slot = IBP_WEIGHT_TABLES
         .get(usize::from(p_angle.max(IBP_WEIGHT_MIN_ANGLE)))
@@ -156,9 +142,8 @@ fn blend_with_backend<O: IntraLaneSample>(
 }
 
 /// Blends opposite-zone directional predictions in place using caller-selected `backend`.
-///
 /// # Errors
-/// Returns [`ReconError`] for overflowing sizes, short buffers, or unsupported sample types.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn apply_ibp_dr_blend_rect_with<T: ReconSample>(
     backend: SimdBackend,
     size: IntraRectBlockSize,
@@ -187,28 +172,13 @@ pub fn apply_ibp_dr_blend_rect_with<T: ReconSample>(
     let c_shift = (width as u32) >> shift;
     let r_shift = (height as u32) >> shift;
     let (primary, second) = (&mut primary[..needed], &second[..needed]);
+    let shifts = (c_shift, r_shift);
     if let (Some(primary), Some(second)) = (T::u16_slice_mut(primary), T::u16_slice(second)) {
-        blend_with_backend(
-            backend,
-            weights,
-            (c_shift, r_shift),
-            width,
-            true,
-            primary,
-            second,
-        );
+        blend_with_backend(backend, weights, shifts, width, true, primary, second);
         return Ok(());
     }
     if let (Some(primary), Some(second)) = (T::u8_slice_mut(primary), T::u8_slice(second)) {
-        blend_with_backend(
-            backend,
-            weights,
-            (c_shift, r_shift),
-            width,
-            false,
-            primary,
-            second,
-        );
+        blend_with_backend(backend, weights, shifts, width, false, primary, second);
         return Ok(());
     }
     Err(ReconError::ArithmeticOverflow {
@@ -226,9 +196,6 @@ pub(crate) fn apply_ibp_dr_blend_rect<T: ReconSample>(
     apply_ibp_dr_blend_rect_with(crate::test_backend(), size, p_angle, primary, second)
 }
 
-/// [`blend_rows_lanes`] for rows of at most `W` samples. Rows of at most 16
-/// samples read their weights straight from the table (no column shift); wider
-/// rows expand each distinct weight row into `W`-wide scratch once.
 #[inline]
 fn blend_rows<S: Simd, O: IntraLaneSample, const W: usize>(
     simd: S,

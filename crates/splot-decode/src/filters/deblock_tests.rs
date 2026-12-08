@@ -676,6 +676,7 @@ fn tip_and_sub_pu_geometry_and_cross_tile_rules() {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn blk(
     r: usize,
     c: usize,
@@ -701,6 +702,7 @@ fn blk(
     }
 }
 
+#[expect(clippy::many_single_char_names)]
 fn with_plane_band<R>(
     ws: &mut CurrentFrameWorkspace<u8>,
     plane: PlaneId,
@@ -1032,7 +1034,7 @@ fn assert_gather_and_apply<T: ReconSample + core::fmt::Debug + Eq>(
     ] {
         let perp = PerpLine::new(x, y, dx, dy);
         with_plane_ctx(&mut direct, plane, |ctx| {
-            apply_sample_filter(ctx, perp, base).unwrap()
+            apply_sample_filter(ctx, perp, base).unwrap();
         });
         ref_apply(&mut reference, perp, base);
     }
@@ -1062,7 +1064,7 @@ fn assert_gather_and_apply<T: ReconSample + core::fmt::Debug + Eq>(
         ] {
             let perp = PerpLine::new(x, y, dx, dy);
             with_plane_ctx(&mut direct, plane, |ctx| {
-                apply_edge_samples(ctx, perp, lanes, p).unwrap()
+                apply_edge_samples(ctx, perp, lanes, p).unwrap();
             });
             for lane in 0..lanes {
                 ref_apply(
@@ -1541,6 +1543,7 @@ fn grid_overlays_edge_gating_and_pass_direction_filters() {
 }
 
 #[test]
+#[expect(clippy::many_single_char_names)]
 fn streamed_facts_lazy_mi_grid_and_lossless_grid_match_full_frame() {
     let (mi_rows, mi_cols, params) = (192, 32, filter([true; 4]));
     let (w, h) = (mi_cols * MI_SIZE, mi_rows * MI_SIZE);

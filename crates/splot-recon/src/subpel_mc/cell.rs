@@ -71,8 +71,7 @@ pub(super) fn compound_at<P: CellSample>(
         )
 }
 
-/// The COMPOUND_AVERAGE of two full-sample `N`-square windows (`N` 4 or 8).
-#[expect(clippy::inline_always, reason = "full-sample compound cell hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn fullpel_cell<S: Simd, const N: usize>(
     simd: S,
@@ -140,8 +139,7 @@ fn fullpel_cell<S: Simd, const N: usize>(
     }
 }
 
-/// [`fullpel_cell`] of 16-bit windows, clipped to `max`.
-#[expect(clippy::inline_always, reason = "full-sample compound cell hot path")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn fullpel_cell_u16<S: Simd, const N: usize>(
     simd: S,
@@ -264,12 +262,9 @@ pub(super) fn fullpel_u16_simd<S: Simd>(
     });
 }
 
-/// The most cells one [`CompoundCells`] program holds.
 const PROGRAM_CELLS: usize = 256;
 
-/// A program of unscaled compound cells of one grid plane that share a
-/// size and filter: each cell's `[row, col]` output position and both
-/// references' [`CellPlacement`].
+/// A program of unscaled compound cells of one grid plane that share a size and filter: each cell's `row, col` output position and both references' `CellPlacement`.
 #[derive(Clone)]
 pub struct CompoundCells {
     len: usize,
@@ -286,8 +281,7 @@ impl Default for CompoundCells {
 }
 
 impl CompoundCells {
-    /// Appends a cell at output `[row, col]`, or returns `false` without
-    /// storing it when the program is full.
+    /// Appends a cell at output `row, col`, or returns `false` without storing it when the program is full.
     #[inline]
     pub fn push(&mut self, [row, col]: [usize; 2], placements: [CellPlacement; 2]) -> bool {
         let (Ok(row), Ok(col)) = (u32::try_from(row), u32::try_from(col)) else {
@@ -328,10 +322,8 @@ impl CompoundCells {
 }
 
 type CellPlane<'a, 'b, T, O> = (&'a [PlaneSlice<'b, T>; 2], &'a mut [O], usize);
-/// Both references' views, the output and its stride of one program plane.
 pub(super) type Plane<'a, 'b, P> = ([PlaneSlice<'b, P>; 2], &'a mut [P], usize);
 pub(super) type Written = [[u64; PROGRAM_CELLS / 64]; 2];
-/// A [`CompoundCells`] cell: output `[row, col]` and both placements.
 pub(super) type Cell = ([u32; 2], [CellPlacement; 2]);
 
 #[cfg(test)]
@@ -346,7 +338,7 @@ pub(crate) fn subpel_compound_cells<T: ReconSample, O: ReconSample>(
     subpel_compound_cells_with(crate::test_backend(), planes, interp, size, cells, clip)
 }
 
-/// Runs a [`CompoundCells`] program of `size`-square cells into each plane using `backend`.
+/// Runs a `CompoundCells` program of `size`-square cells into each plane using `backend`.
 #[doc(hidden)]
 #[inline]
 pub fn subpel_compound_cells_with<T: ReconSample, O: ReconSample>(
@@ -380,8 +372,6 @@ pub fn subpel_compound_cells_with<T: ReconSample, O: ReconSample>(
     }
 }
 
-/// Runs `run` on both planes when they share their reference geometry,
-/// else on each plane alone.
 fn by_geometry<P: CellSample>(
     planes: [Option<Plane<'_, '_, P>>; 2],
     mut run: impl FnMut([Option<Plane<'_, '_, P>>; 2]) -> Written,
@@ -405,8 +395,6 @@ fn by_geometry<P: CellSample>(
     [run([first, None])[0], run([second, None])[0]]
 }
 
-/// Runs `cells` into `planes` of one geometry: the cells the program kernel
-/// leaves, each from the windows of its placements.
 #[inline(never)]
 fn program<P: CellSample>(
     backend: SimdBackend,
@@ -423,8 +411,6 @@ fn program<P: CellSample>(
     cell_by_cell(backend, &mut planes, (filter, size), cells, clip, written)
 }
 
-/// The cells of a program whose bits `written` does not set, each through
-/// [`block::compound`] into every plane, and the bits of all stored cells.
 pub(super) fn cell_by_cell<P: CellSample>(
     backend: SimdBackend,
     planes: &mut [Option<Plane<'_, '_, P>>; 2],

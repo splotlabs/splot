@@ -20,14 +20,12 @@ const DIVISION_POW2_W: [i32; 8] = [214, 153, 113, 86, 67, 53, 43, 35];
 const DIVISION_POW2_O: [i32; 8] = [4822, 5952, 6624, 6792, 6408, 5424, 3792, 1466];
 const DIVISION_POW2_B: [i32; 8] = [12784, 12054, 11670, 11583, 11764, 12195, 12870, 13782];
 
-/// One edge of the AV2 § 7.13.7 reference samples of an MHCCP block: the
-/// `v[0]` and the centre luma `CflRef[0][i][j]` of each sample, in Q3 (eight
-/// times the luma reference). Both planes of a block share it.
+/// One edge of the AV2 § 7.13.7 reference samples of an MHCCP block: the `v`0` and the centre luma `CflRef0`j` of each sample, in Q3 (eight times the luma reference).
 #[derive(Clone, Copy, Default)]
 pub struct MhccpEdge<'a> {
-    /// `v[0]` of each sample, in Q3.
+    /// `v`0` of each sample, in Q3.
     pub linear: &'a [i16],
-    /// The centre luma of each sample, in Q3, as many as [`Self::linear`].
+    /// The centre luma of each sample, in Q3, as many as `Self::linear`.
     pub centre: &'a [i16],
 }
 
@@ -40,9 +38,6 @@ struct NormalEquations {
 }
 
 impl NormalEquations {
-    /// The § 7.13.7 statistics with `v[2]` fixed at `mid`. Each product of
-    /// two `BitDepth`-bit samples is below `2^(2 * BitDepth)`, so the sums of
-    /// at most `2^(31 - 2 * BitDepth)` samples are exact in `i32`.
     fn from_sums(luma: &LumaSums, cross: [i32; 3], mid: i32) -> Self {
         let [s00, s01, s11, s0, s1] = luma.sums;
         let count = luma.count as i32;
@@ -61,20 +56,17 @@ impl NormalEquations {
             return;
         }
         let shift = matrix_shift.unsigned_abs();
+        let scale = |v: &mut i32| {
+            if matrix_shift.is_positive() {
+                *v = v.saturating_mul(1i32 << shift);
+            } else {
+                *v >>= shift;
+            }
+        };
         for (row, col) in UPPER_TRIANGLE {
-            if matrix_shift.is_positive() {
-                self.ata[row][col] = self.ata[row][col].saturating_mul(1i32 << shift);
-            } else {
-                self.ata[row][col] >>= shift;
-            }
+            scale(&mut self.ata[row][col]);
         }
-        for value in &mut self.b {
-            if matrix_shift.is_positive() {
-                *value = value.saturating_mul(1i32 << shift);
-            } else {
-                *value >>= shift;
-            }
-        }
+        self.b.iter_mut().for_each(scale);
     }
 }
 
@@ -104,10 +96,7 @@ fn gather_mhccp_sums<S: Simd, const N: usize>(
     (luma, cross)
 }
 
-/// Derives the three MHCCP model parameters of each chroma plane in
-/// `chroma` from the § 7.13.7 reference samples of `edges` (above, then
-/// left), whose targets `CflRef[1]` are `chroma[plane][edge]`, at least as
-/// long as the edge; the luma statistics are gathered once for all planes.
+/// Derives the three MHCCP model parameters of each chroma plane in `chroma` from the § 7.13.7 reference samples of `edges` (above, then left), whose targets `CflRef`1` are `chromaplane`, at least as long as the edge; the luma statistics are gathered once for all planes.
 #[must_use]
 pub fn derive_mhccp_params_with<const N: usize>(
     backend: SimdBackend,
@@ -133,16 +122,12 @@ pub fn derive_mhccp_params_with<const N: usize>(
     solve_mhccp(&equations, bit_depth)
 }
 
-/// Wrapping sums of the § 7.13.7 luma products `v0 * v0`, `v0 * v1`,
-/// `v1 * v1`, `v0` and `v1` over the edge samples.
 #[derive(Debug, Default)]
 struct LumaSums {
     sums: [i32; 5],
     count: usize,
 }
 
-/// The § 7.13.7 sums of [`LumaSums`] and the per-plane `v0 * t`, `v1 * t`,
-/// `t` sums, eight samples per lane, wrapping like the scalar sums.
 struct LaneSums<S: Simd, const N: usize> {
     luma: [i32x8<S>; 5],
     cross: [[i32x8<S>; 3]; N],
@@ -160,8 +145,6 @@ impl<S: Simd, const N: usize> LaneSums<S, N> {
         }
     }
 
-    /// Adds `count` samples of `v[0]`, centre luma and each plane's target;
-    /// the lanes past `count` are zero, so every term they add is zero.
     #[inline]
     fn add(
         &mut self,
@@ -205,9 +188,6 @@ impl<S: Simd, const N: usize> LaneSums<S, N> {
     }
 }
 
-/// The § 7.13.8 Gaussian elimination of each plane's `equations`, which
-/// share their matrix: its eliminated rows are worked out once, and each
-/// plane's right-hand side follows the same steps.
 fn solve_mhccp<const N: usize>(
     equations: &[NormalEquations; N],
     bit_depth: BitDepth,
@@ -218,7 +198,11 @@ fn solve_mhccp<const N: usize>(
     let mut c = [[0i32; MHCCP_PARAM_COUNT]; MHCCP_PARAM_COUNT];
     for (row, values) in c.iter_mut().enumerate() {
         for (col, value) in values.iter_mut().enumerate() {
-            *value = symmetric_equation_value(first, row, col);
+            *value = if col >= row {
+                first.ata[row][col]
+            } else {
+                first.ata[col][row]
+            };
         }
         values[row] = values[row].saturating_add(2i32 << (u32::from(bit_depth.bits()) - 8));
     }
@@ -240,12 +224,7 @@ fn solve_mhccp<const N: usize>(
     })
 }
 
-/// Step `I` of [`solve_mhccp`]: scales pivot row `I` and eliminates it from
-/// the rows below.
-#[expect(
-    clippy::inline_always,
-    reason = "constant loop bounds unroll each step"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn eliminate<const I: usize, const N: usize>(
     c: &mut [[i32; MHCCP_PARAM_COUNT]; MHCCP_PARAM_COUNT],
@@ -271,42 +250,26 @@ fn eliminate<const I: usize, const N: usize>(
     }
 }
 
-fn symmetric_equation_value(equations: &NormalEquations, row: usize, col: usize) -> i32 {
-    if col >= row {
-        equations.ata[row][col]
-    } else {
-        equations.ata[col][row]
-    }
-}
-
 fn mhccp_division_scale_shift(denom: u32) -> (i32, u32) {
     let shift = denom.checked_ilog2().unwrap_or(0);
-    let norm_diff_clip =
-        normalized_divisor(denom, shift).clamp(1, (1i32 << (DIV_PREC_BITS + 1)) - 1);
-    let norm_diff = norm_diff_clip & ((1i32 << DIV_PREC_BITS) - 1);
-    (division_scale(norm_diff), shift)
-}
-
-fn normalized_divisor(denom: u32, shift: u32) -> i32 {
     let delta = shift as i32 - DIV_PREC_BITS as i32;
-    if delta >= 0 {
+    let normalized = if delta >= 0 {
         let right = delta as u32;
         let bias = right.checked_sub(1).map_or(0, |bits| 1u32 << bits);
-        return ((denom.saturating_add(bias)) >> right) as i32;
-    }
-    let left = (-delta) as u32;
-    (denom << left) as i32
-}
-
-fn division_scale(norm_diff: i32) -> i32 {
+        ((denom.saturating_add(bias)) >> right) as i32
+    } else {
+        (denom << (-delta) as u32) as i32
+    };
+    let norm_diff =
+        normalized.clamp(1, (1i32 << (DIV_PREC_BITS + 1)) - 1) & ((1i32 << DIV_PREC_BITS) - 1);
     let index = ((norm_diff >> DIV_INTR_BITS) as usize).min(DIVISION_POW2_W.len() - 1);
     let norm_diff2 = norm_diff - DIVISION_POW2_O[index];
     let squared = (norm_diff2.saturating_mul(norm_diff2)) >> DIV_PREC_BITS;
-    let mut scale = ((DIVISION_POW2_W[index].saturating_mul(squared)) >> DIV_PREC_BITS_POW2)
+    let scale = (((DIVISION_POW2_W[index].saturating_mul(squared)) >> DIV_PREC_BITS_POW2)
         - (norm_diff2 >> 1)
-        + DIVISION_POW2_B[index];
-    scale <<= MHCCP_BITS - DIV_PREC_BITS;
-    scale
+        + DIVISION_POW2_B[index])
+        << (MHCCP_BITS - DIV_PREC_BITS);
+    (scale, shift)
 }
 
 /// The § 7.13.6 per-sample MHCCP prediction for one block's parameters.
@@ -316,13 +279,11 @@ pub struct MhccpPredictor {
     offset: i32,
     bits: u32,
     max: i32,
-    /// `vec[0]` and `vec[1]` are at most `bits` wide, so `mul_fixed32_adapt`
-    /// never down-shifts when each data parameter fits in `29 - bits` bits.
     narrow: bool,
 }
 
 impl MhccpPredictor {
-    /// Resolves the constant `vec[2]` term of § 7.13.6 once per block.
+    /// Resolves the constant `vec`2` term of § 7.13.6 once per block.
     #[must_use]
     pub fn new(params: [i32; MHCCP_PARAM_COUNT], bit_depth: BitDepth) -> Self {
         let bits = u32::from(bit_depth.bits());
@@ -337,10 +298,6 @@ impl MhccpPredictor {
         }
     }
 
-    /// Predicts the block of centre luma `centre` (rows `width` wide: 4 or a
-    /// multiple of 8) from its `v[0]` luma `linear`, both in Q3, into `out`,
-    /// row `r` at `out[r * stride..]`; `false`, writing nothing, when `out`
-    /// or `linear` is too short or the block shape is not one MHCCP codes.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn predict_block<T: ReconSample>(
@@ -361,10 +318,7 @@ impl MhccpPredictor {
         )
     }
 
-    /// Predicts the block of centre luma `centre` (rows `width` wide: 4 or a
-    /// multiple of 8) from its `v[0]` luma `linear`, both in Q3, into `out`,
-    /// row `r` at `out[r * stride..]`; `false`, writing nothing, when `out`
-    /// or `linear` is too short or the block shape is not one MHCCP codes.
+    /// Predicts the block of centre luma `centre` (rows `width` wide: 4 or a multiple of 8) from its `v`0` luma `linear`, both in Q3, into `out`, row `r` at `out`r * stride..`; `false`, writing nothing, when `out` or `linear` is too short or the block shape is not one MHCCP codes.
     #[must_use]
     pub fn predict_block_with<T: ReconSample>(
         &self,
@@ -378,8 +332,7 @@ impl MhccpPredictor {
         Self::predict_planes_with(backend, [self], linear, centre, width, [(out, stride)])
     }
 
-    /// [`Self::predict_block_with`] of the `N` planes of `predictors`, which share
-    /// the block's luma, in one pass over it.
+    /// `Self::predict_block_with` of the `N` planes of `predictors`, which share the block's luma, in one pass over it.
     #[must_use]
     pub fn predict_planes_with<T: ReconSample, const N: usize>(
         backend: SimdBackend,
@@ -405,31 +358,18 @@ impl MhccpPredictor {
         let bits = predictors.first().map_or(8, |predictor| predictor.bits);
         if T::u16_slice(&[T::default()]).is_some() {
             let outs = outs.map(|out| T::u16_slice_mut(out.0).unwrap_or_default());
-            if wide {
-                splot_core::with_simd!(backend, simd => {
-                    predict_rows::<_, _, N, true>(simd, bits, predictors, linear, centre, width, outs, strides);
-                });
-            } else {
-                splot_core::with_simd!(backend, simd => {
-                    predict_rows::<_, _, N, false>(simd, bits, predictors, linear, centre, width, outs, strides);
-                });
-            }
+            dispatch_planes(
+                backend, wide, bits, predictors, linear, centre, width, outs, strides,
+            );
         } else {
             let outs = outs.map(|out| T::u8_slice_mut(out.0).unwrap_or_default());
-            if wide {
-                splot_core::with_simd!(backend, simd => {
-                    predict_rows::<_, _, N, true>(simd, bits, predictors, linear, centre, width, outs, strides);
-                });
-            } else {
-                splot_core::with_simd!(backend, simd => {
-                    predict_rows::<_, _, N, false>(simd, bits, predictors, linear, centre, width, outs, strides);
-                });
-            }
+            dispatch_planes(
+                backend, wide, bits, predictors, linear, centre, width, outs, strides,
+            );
         }
         true
     }
 
-    /// [`Self::predict_block`] sample by sample: the oracle of the lanes.
     #[cfg(test)]
     fn predict_wide<T: ReconSample>(
         &self,
@@ -453,23 +393,39 @@ impl MhccpPredictor {
     }
 }
 
-/// The parameter lanes of one plane.
+#[expect(clippy::too_many_arguments)]
+fn dispatch_planes<P: PredictedSample, const N: usize>(
+    backend: SimdBackend,
+    wide: bool,
+    bits: u32,
+    predictors: [&MhccpPredictor; N],
+    linear: &[i16],
+    centre: &[i16],
+    width: usize,
+    outs: [&mut [P]; N],
+    strides: [usize; N],
+) {
+    if wide {
+        splot_core::with_simd!(backend, simd => {
+            predict_rows::<_, _, N, true>(simd, bits, predictors, linear, centre, width, outs, strides);
+        });
+    } else {
+        splot_core::with_simd!(backend, simd => {
+            predict_rows::<_, _, N, false>(simd, bits, predictors, linear, centre, width, outs, strides);
+        });
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PlaneLanes<S: Simd> {
     params: [i32x8<S>; 2],
-    /// `GetMsb(Abs(param)) + 1` of each data parameter, when one of them is
-    /// wide enough that `mul_fixed32_adapt` may down-shift.
     wide: Option<[i32; 2]>,
     offset: i32x8<S>,
     max: i32x8<S>,
 }
 
 impl<S: Simd> PlaneLanes<S> {
-    /// Writes eight § 7.13.6 samples from their shared luma terms.
-    #[expect(
-        clippy::inline_always,
-        reason = "keeps the parameter lanes in registers"
-    )]
+    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn store8<P: PredictedSample, const WIDE: bool>(
         self,
@@ -496,11 +452,6 @@ impl<S: Simd> PlaneLanes<S> {
     }
 }
 
-/// `mul_fixed32_adapt(param, v, MHCCP_BITS)` of each lane `v` in
-/// `0..1 << 10`, with `bits` the bit width of `param`: the bit width of `v`
-/// is the exponent of `v` as `f32`, exact below `2^24`. Each term then has
-/// at most 29 bits, so every product and the sum of the three § 7.13.6
-/// terms fit in `i32`.
 #[inline]
 fn adapt_lanes<S: Simd>(simd: S, param: i32x8<S>, bits: i32, v: i32x8<S>) -> i32x8<S> {
     splot_core::in_scope!(simd, {
@@ -520,8 +471,6 @@ fn adapt_lanes<S: Simd>(simd: S, param: i32x8<S>, bits: i32, v: i32x8<S>) -> i32
     })
 }
 
-/// [`MhccpPredictor::predict_planes`] in 8-lane groups, two rows each for
-/// a 4-wide block: each group's `vec[0]` and `vec[1]` serve every plane.
 #[expect(clippy::too_many_arguments)]
 #[inline]
 fn predict_rows<S: Simd, P: PredictedSample, const N: usize, const WIDE: bool>(
@@ -618,7 +567,6 @@ impl PredictedSample for u16 {
     }
 }
 
-/// The eight samples of `samples` from `start`, zero past its end.
 #[inline]
 fn lanes8<L: WideLanes>(samples: &[L], start: usize) -> [L; 8] {
     let rest = samples.get(start..).unwrap_or_default();
@@ -627,7 +575,6 @@ fn lanes8<L: WideLanes>(samples: &[L], start: usize) -> [L; 8] {
         .unwrap_or_else(|| crate::sample_range::zero_padded_group::<L, 8>(rest))
 }
 
-/// A 16-bit lane type the MHCCP sums widen to `i32` lanes.
 trait WideLanes: Copy + Default {
     fn widen<S: Simd>(simd: S, lanes: [Self; 8]) -> i32x8<S>;
 }
@@ -648,16 +595,15 @@ impl WideLanes for i16 {
     }
 }
 
-/// Multiplies fixed-point values with adaptive down-shifting to avoid
-/// overflow: the shifted terms have at most 29 bits in all, so their
-/// product is exact in `i32`.
+/// Multiplies fixed-point values with adaptive down-shifting to avoid overflow: the shifted terms have at most 29 bits in all, so their product is exact in `i32`.
 #[must_use]
 pub fn mul_fixed32_adapt(a: i32, b: i32, shift: u32) -> i32 {
-    let (lhs, rhs, adjustment) = scaled_multiply_terms(a, b, shift);
-    round_scaled_product(lhs.wrapping_mul(rhs), adjustment)
-}
-
-fn round_scaled_product(product: i32, adjustment: i32) -> i32 {
+    let overflow_bits = bit_width_abs(a)
+        .saturating_add(bit_width_abs(b))
+        .saturating_sub(29);
+    let left_shift = overflow_bits / 2;
+    let product = (a >> left_shift).wrapping_mul(b >> (overflow_bits - left_shift));
+    let adjustment = shift.min(i32::MAX as u32) as i32 - overflow_bits as i32;
     if adjustment <= 0 {
         product
     } else if adjustment > 29 {
@@ -669,22 +615,8 @@ fn round_scaled_product(product: i32, adjustment: i32) -> i32 {
     }
 }
 
-fn scaled_multiply_terms(a: i32, b: i32, shift: u32) -> (i32, i32, i32) {
-    let overflow_bits = bit_width_abs(a)
-        .saturating_add(bit_width_abs(b))
-        .saturating_sub(29);
-    let left_shift = overflow_bits / 2;
-    let right_shift = overflow_bits - left_shift;
-    (
-        a >> left_shift,
-        b >> right_shift,
-        shift.min(i32::MAX as u32) as i32 - overflow_bits as i32,
-    )
-}
-
 fn bit_width_abs(value: i32) -> u32 {
-    let bits = u32::BITS - value.unsigned_abs().leading_zeros();
-    bits.max(1)
+    (u32::BITS - value.unsigned_abs().leading_zeros()).max(1)
 }
 
 fn ceil_log2_usize(value: usize) -> u32 {

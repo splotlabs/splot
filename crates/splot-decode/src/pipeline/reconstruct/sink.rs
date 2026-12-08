@@ -365,10 +365,6 @@ pub(crate) fn write_intra_prediction_block<T: ReconSample>(
     result
 }
 
-/// Predicts an in-frame block straight into its frame rows, then adds any
-/// coded residual there, so no staging buffer is copied into the frame.
-///
-/// Returns `false` without predicting when the block overhangs the frame edge.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn predict_intra_in_frame<T: ReconSample>(
     backend: SimdBackend,
@@ -437,8 +433,6 @@ pub(crate) fn predict_intra_in_frame<T: ReconSample>(
     Ok(true)
 }
 
-/// [`predict_intra_in_frame`], or for a block it declines, `predict` into a
-/// staging buffer that [`write_intra_prediction_block`] commits.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn predict_intra_block<T: ReconSample>(
     backend: SimdBackend,
@@ -495,12 +489,6 @@ pub(crate) fn predict_intra_block<T: ReconSample>(
     )
 }
 
-/// Commits one intra block's prediction and residual into the current frame.
-///
-/// A coefficient-free block writes its prediction directly. Otherwise the block
-/// reconstructs write-through, straight into the frame rows, and only a block
-/// [`reconstruct_general_intra_coeff_block_rect_into_frame_with`] declines falls back
-/// to reconstructing through a staging buffer and copying that into the frame.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn commit_intra_prediction<T: ReconSample>(
     backend: SimdBackend,

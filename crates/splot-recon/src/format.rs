@@ -16,9 +16,8 @@ pub enum BitDepth {
 
 impl BitDepth {
     /// Converts AV2 § 6.4.1 `bit_depth_idc` into a bit-depth value.
-    ///
     /// # Errors
-    /// Returns [`ReconError::UnsupportedBitDepthIdc`] for reserved values.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub const fn from_av2_bit_depth_idc(idc: u8) -> Result<Self> {
         match idc {
             0 => Ok(Self::Ten),
@@ -59,9 +58,8 @@ pub enum PixelFormat {
 
 impl PixelFormat {
     /// Converts AV2 § 6.4.1 `chroma_format_idc` into a pixel format.
-    ///
     /// # Errors
-    /// Returns [`ReconError::UnsupportedChromaFormatIdc`] for values above 3.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub const fn from_av2_chroma_format_idc(idc: u8) -> Result<Self> {
         match idc {
             0 => Ok(Self::Yuv420),
@@ -98,8 +96,7 @@ impl PixelFormat {
         }
     }
 
-    /// Returns the stable label of decode hash reports: `monochrome`,
-    /// `yuv420`, `yuv422` or `yuv444`.
+    /// Returns the stable label of decode hash reports: `monochrome`, `yuv420`, `yuv422` or `yuv444`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -121,12 +118,8 @@ impl PixelFormat {
     }
 
     /// Derives the § 7.21.2 chroma output size from a visible luma size.
-    ///
-    /// Returns `Ok(None)` for monochrome output because U and V are absent.
-    ///
     /// # Errors
-    /// Returns [`ReconError::ArithmeticOverflow`] if adding the AV2 subsampling
-    /// offset would overflow.
+    /// Returns an error on invalid parameters, geometry, or storage.
     pub fn chroma_size(self, luma_size: PlaneSize) -> Result<Option<PlaneSize>> {
         if self.is_monochrome() {
             return Ok(None);
@@ -173,7 +166,6 @@ impl PlaneId {
         }
     }
 
-    /// Selects the plane entry matching `self` from `(y, u, v)`.
     #[inline]
     pub(crate) fn select<P>(self, y: P, u: Option<P>, v: Option<P>) -> Option<P> {
         match self {
@@ -205,10 +197,8 @@ pub trait ReconSample:
     fn to_u16(self) -> u16;
 
     /// Converts a decoded sample value into this storage type.
-    ///
     /// # Errors
-    /// Returns [`ReconError::SampleValueUnsupportedStorage`] if `value` cannot
-    /// be represented by this storage type.
+    /// Returns an error on invalid parameters, geometry, or storage.
     fn try_from_u16(value: u16) -> Result<Self>;
 
     /// Returns whether this storage type can represent the supplied bit depth.
@@ -216,13 +206,10 @@ pub trait ReconSample:
         Self::MAX_VALUE >= bit_depth.max_sample()
     }
 
-    /// Reinterprets a sample slice as `u16` storage when this type is `u16`,
-    /// letting reference readers borrow plane storage without a widening
-    /// copy; `None` for narrower storage types.
+    /// Reinterprets a sample slice as `u16` storage when this type is `u16`, letting reference readers borrow plane storage without a widening copy; `None` for narrower storage types.
     fn u16_slice(samples: &[Self]) -> Option<&[u16]>;
 
-    /// Reinterprets a mutable sample slice as `u16` storage when this type is
-    /// `u16`; `None` for narrower storage types.
+    /// Reinterprets a mutable sample slice as `u16` storage when this type is `u16`; `None` for narrower storage types.
     fn u16_slice_mut(samples: &mut [Self]) -> Option<&mut [u16]>;
 
     /// Tags a frame's retired plane buffers with this storage depth.
@@ -231,12 +218,10 @@ pub trait ReconSample:
     /// Takes back buffers of this storage depth, leaving any of another depth.
     fn reclaim_planes(retired: &mut crate::RetiredFramePlanes) -> crate::FramePlaneSamples<Self>;
 
-    /// Reinterprets a mutable sample slice as `u8` storage when this type is
-    /// `u8`; `None` for wider storage types.
+    /// Reinterprets a mutable sample slice as `u8` storage when this type is `u8`; `None` for wider storage types.
     fn u8_slice_mut(samples: &mut [Self]) -> Option<&mut [u8]>;
 
-    /// Reinterprets a sample slice as `u8` storage when this type is `u8`;
-    /// `None` for wider storage types.
+    /// Reinterprets a sample slice as `u8` storage when this type is `u8`; `None` for wider storage types.
     fn u8_slice(samples: &[Self]) -> Option<&[u8]>;
 
     /// This storage depth's buffer of a pair kept for both depths.

@@ -1,16 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The kernels of one horizontal-sum form, defined by [`kernels`] in
-//! `super::mla` and `super::sdot`.
+//! The kernels of one horizontal-sum form, defined by `kernels` in `super::mla` and `super::sdot`.
 
-/// Defines every kernel that runs a horizontal pass with `$features`, in a
-/// module that supplies `taps`, `hline`, `hrow` and `hpair`.
 macro_rules! kernels {
     ($features:literal) => {
-        /// Predicts `block`, which [`fits`], into `out`: a 4-column block in
-        /// row pairs, else in strips of 16 columns, or 8 for a two-pass
-        /// block.
         #[inline]
         #[target_feature(enable = $features)]
         pub(super) fn strips<O: ByteOut>(t: Neon, block: &Block<'_, u8>, out: &mut O) {

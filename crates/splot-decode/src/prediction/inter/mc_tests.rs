@@ -576,21 +576,6 @@ fn dispatcher_optflow_and_refinemv_grids() {
         derive(InterpolationFilter::Bilinear)
     );
 
-    fn make_refinemv<'a>(
-        r0: &'a DecodedFrame<u8>,
-        r1: &'a DecodedFrame<u8>,
-    ) -> InterBlockParams<'a, u8> {
-        InterBlockParams::compound_average(
-            ReferenceSamples::settled(r0),
-            ReferenceSamples::settled(r1),
-            McBlockRect::from_luma_rect(8, 8, 16, 16),
-            MotionVector::ZERO,
-            MotionVector::ZERO,
-            InterpolationFilter::EightTapSharp,
-            CompoundBlend::default(),
-        )
-        .with_refinemv(true)
-    }
     let mut ws = workspace(32, 32);
     let grid = refined_units(
         &CurrentFrameSurface::Frame(&mut ws),
@@ -1020,7 +1005,7 @@ fn patterned_frame_with_format(
             .map(|i| ((i * 29 + seed + offset) % 251) as u8)
             .collect()
     };
-    let clen = width.div_ceil(1 << pixel_format.subsampling_x())
+    let chroma_len = width.div_ceil(1 << pixel_format.subsampling_x())
         * height.div_ceil(1 << pixel_format.subsampling_y());
     frame_for(
         BitDepth::Eight,
@@ -1028,8 +1013,8 @@ fn patterned_frame_with_format(
         width,
         height,
         samples(width * height, 0),
-        samples(clen, 37),
-        samples(clen, 83),
+        samples(chroma_len, 37),
+        samples(chroma_len, 83),
     )
 }
 
@@ -1045,7 +1030,7 @@ fn flat_frame_with_format(
     u: u8,
     v: u8,
 ) -> DecodedFrame<u8> {
-    let clen = width.div_ceil(1 << pixel_format.subsampling_x())
+    let chroma_len = width.div_ceil(1 << pixel_format.subsampling_x())
         * height.div_ceil(1 << pixel_format.subsampling_y());
     frame_for(
         BitDepth::Eight,
@@ -1053,8 +1038,8 @@ fn flat_frame_with_format(
         width,
         height,
         vec![y; width * height],
-        vec![u; clen],
-        vec![v; clen],
+        vec![u; chroma_len],
+        vec![v; chroma_len],
     )
 }
 
@@ -1102,15 +1087,31 @@ pub(super) fn frame_for<T: ReconSample>(
     DecodedFrame::try_new(info, planes).unwrap()
 }
 
+fn make_refinemv<'a>(
+    r0: &'a DecodedFrame<u8>,
+    r1: &'a DecodedFrame<u8>,
+) -> InterBlockParams<'a, u8> {
+    InterBlockParams::compound_average(
+        ReferenceSamples::settled(r0),
+        ReferenceSamples::settled(r1),
+        McBlockRect::from_luma_rect(8, 8, 16, 16),
+        MotionVector::ZERO,
+        MotionVector::ZERO,
+        InterpolationFilter::EightTapSharp,
+        CompoundBlend::default(),
+    )
+    .with_refinemv(true)
+}
+
 fn band_surface(
     workspace: &mut CurrentFrameWorkspace<u8>,
     luma: PlaneRect,
 ) -> splot_recon::CurrentFrameRect<'_, u8> {
-    fn band<'a>(
-        plane: splot_recon::PlaneMut<'a, u8>,
+    fn band(
+        plane: splot_recon::PlaneMut<'_, u8>,
         (top, bottom): (usize, usize),
         shift: u8,
-    ) -> (&'a mut [u8], usize) {
+    ) -> (&mut [u8], usize) {
         let stride = plane.stride_samples();
         let rows = (top >> shift) * stride..bottom.div_ceil(1 << shift) * stride;
         (&mut plane.into_samples()[rows], stride)

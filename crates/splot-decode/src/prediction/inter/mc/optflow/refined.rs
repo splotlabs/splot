@@ -1,23 +1,17 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! A compound block that is not TIP and refines its motion: the § 7.13.3.3
-//! refine-MV units and the § 7.13.3.8 optical-flow cells of its luma, then
-//! every plane predicted cell by cell straight into the frame, with U and V
-//! sharing one pass of placements.
+//! A compound block that is not TIP and refines its motion: the § 7.13.3.3 refine-MV units and the § 7.13.3.8 optical-flow cells of its luma, then every plane predicted cell by cell straight into the frame, with U and V sharing one pass of placements.
 
 use super::super::refinemv::{SEARCH_AREA, search_unit};
 use super::*;
 use crate::DecodeHeaderStateError;
 
-/// The cells of one refined block and the scratch that derives and predicts
-/// them, kept by the caller so that no block allocates or zeroes them.
+/// The cells of one refined block and the scratch that derives and predicts them, kept by the caller so that no block allocates or zeroes them.
 #[derive(Debug)]
 pub struct RefinedUnits {
     cells: Vec<MotionCell>,
     columns: usize,
-    /// The luma size cells are indexed by: the optical-flow cell, or 16 for
-    /// the refine-MV units of a block without optical flow.
     unit_size: usize,
     fullpel_runs: bool,
     optflow: OptflowScratch,
@@ -44,10 +38,6 @@ impl Default for RefinedUnits {
 }
 
 impl RefinedUnits {
-    /// The § 7.22 motion vectors of the 8x8 luma unit at offset `(x, y)`:
-    /// the stored vectors of its cell, or for 4x4 cells the base vectors
-    /// moved by the rounded mean of the four deltas, a cell outside the
-    /// block counting as a zero delta.
     pub(crate) fn temporal_mvs_at_luma_offset(
         &self,
         x: usize,
@@ -108,14 +98,6 @@ impl RefinedUnits {
     }
 }
 
-/// Derives the luma motion of the refined compound `block` into `units`:
-/// per § 7.13.3.3 refine-MV unit (16x16 at most) its § 7.13.3.6 search and,
-/// with optical flow, the § 7.13.3.9 delta of each 8x8 cell, from the
-/// unit's bilinear search area when the search built it; with optical flow
-/// alone, the delta of each cell of the whole block (§ 7.13.3.8: 4x4 cells
-/// in an 8x8 block, else 8x8). Optical flow and refine-MV need unscaled
-/// references (§ 5.20.7.6 `opfl_allowed_for_refs`, § 5.20.7.17
-/// `is_refinemv_allowed_reference`), so a scaled one is a state error.
 pub(crate) fn refine_block_units<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &CurrentFrameSurface<'_, '_, T>,
@@ -299,8 +281,6 @@ pub(crate) fn refine_block_units<T: ReconSample>(
     Ok(())
 }
 
-/// Predicts luma and both chroma planes of the refined `block` from the cells
-/// [`refine_block_units`] derived.
 pub(crate) fn predict_refined_block<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,

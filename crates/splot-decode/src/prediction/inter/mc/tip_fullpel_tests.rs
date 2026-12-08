@@ -139,11 +139,11 @@ fn tip_sad_and_byte_sad_12x6_match_scalar_oracle() {
                 }
             }
         }
-        type Grid = [[u8; 12]; 6];
         let pack = |b: &[u8; 12]| [u64::from_le_bytes(b[..8].try_into().unwrap()), u64::from(u32::from_le_bytes(b[8..12].try_into().unwrap()))];
         let mut s = 0x5EED_CAFE_1234_5678u64;
         let mut nu8 = || { s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407); (s >> 56) as u8 };
-        let cases: [(Grid, Grid); 5] = [
+        #[expect(clippy::type_complexity)]
+        let cases: [([[u8; 12]; 6], [[u8; 12]; 6]); 5] = [
             ([[0; 12]; 6], [[0; 12]; 6]),
             ([[255; 12]; 6], [[0; 12]; 6]),
             ([[255; 12]; 6], [[255; 12]; 6]),
@@ -172,7 +172,7 @@ fn tip_fullpel_cells_and_centre_predictions_match_full_path() {
         };
         let still = [reference::<T>(bd, &[]), reference::<T>(bd, &[])];
         let chk = |refs: &[DecodedFrame<T>; 2], c: Case| {
-            check_at(refs.each_ref().map(ReferenceSamples::settled), 16, c)
+            check_at(refs.each_ref().map(ReferenceSamples::settled), 16, c);
         };
         for c in [
             base(true, true, Some(6), true),

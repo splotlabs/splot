@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Compound blocks that blend through a mask: the § 7.13.3.27 wedge, the
-//! § 7.13.3.28 difference weight, and the § 7.13.3.14 implicit mask of a
-//! COMPOUND_AVERAGE plane at the frame edge. A plane predicts both
-//! references (`i16` at eight bits in `u8` frames, else `i32`) and blends
-//! them with one kernel call; the luma difference-weight call also writes the
-//! chroma mask.
+//! Compound blocks that blend through a mask: the § 7.13.3.27 wedge, the § 7.13.3.28 difference weight, and the § 7.13.3.14 implicit mask of a COMPOUND_AVERAGE plane at the frame edge.
 
 use std::cell::Cell;
 
@@ -25,9 +20,6 @@ use super::{
 };
 use crate::Result;
 
-/// The two predictors of a plane and the plane's mask, which the chroma
-/// planes of a difference-weight block read from the luma call; buffers
-/// only grow.
 #[derive(Default)]
 struct Scratch {
     preds: [Vec<i16>; 2],
@@ -46,15 +38,12 @@ fn with_scratch<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
     result
 }
 
-/// The predictors of one plane, `w` samples per row.
 #[derive(Clone, Copy)]
 enum Preds<'a> {
     Narrow([&'a [i16]; 2]),
     Wide([&'a [i32]; 2]),
 }
 
-/// Where a plane lies: its size and subsampling, the reference starts, and
-/// the plane size of the frame (for the implicit mask).
 pub(super) struct PlaneLayout {
     pub(super) plane: PlaneId,
     pub(super) size: (usize, usize),
@@ -64,8 +53,6 @@ pub(super) struct PlaneLayout {
     pub(super) frame: (usize, usize),
 }
 
-/// Predicts a compound block without warp or motion grid and returns
-/// `true`; returns `false` without writing for a warp block.
 pub(super) fn predict<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
@@ -195,8 +182,6 @@ fn predict_planes<T: ReconSample>(
     Ok(())
 }
 
-/// Blends a non-average plane of a warp compound block, whose `i32`
-/// predictors the warp kernels made, into `output`.
 pub(super) fn blend_warp_plane<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     block: &CompoundMcBlock<'_, T>,
@@ -219,9 +204,6 @@ pub(super) fn blend_warp_plane<T: ReconSample>(
     })
 }
 
-/// Makes the mask of the plane and blends `preds` with it into `output`. The
-/// luma plane of a difference-weight block makes the chroma mask in `mask`
-/// instead, which its chroma planes then read.
 fn blend_plane<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     block: &CompoundMcBlock<'_, T>,
@@ -316,11 +298,6 @@ const fn unsupported<T: ReconSample>(bit_depth: BitDepth) -> ReconError {
     }
 }
 
-/// The § 7.13.3.14 `get_mask` of each sample times 32, row by row: 64 where
-/// only reference 0 reads inside the `frame` plane, 0 where only reference 1
-/// does, else 32. The references are unscaled, so each reads a run of
-/// columns of a row inside the frame: the first row of each band of rows
-/// that the same references read is four fills, and the band copies it.
 fn implicit_mask_map(
     mask: &mut [u8],
     w: usize,

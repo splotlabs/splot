@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The symbols of the inter mode walks that the decoder shares with the
-//! encoder (§ 5.20.7.6, § 5.20.7.11).
+//! The symbols of the inter mode walks that the decoder shares with the encoder (§ 5.20.7.6, § 5.20.7.11).
 
 use splot_core::symbol::SymbolDecoder;
 
 use crate::bitstream::tile_payload::{TileCdfSubset, read_row, row_at};
 
-/// One method per syntax element of the shared walks, taking its contexts:
-/// the decoder reads the element and the encoder answers it for a target.
+/// One method per syntax element of the shared walks, taking its contexts: the decoder reads the element and the encoder answers it for a target.
 pub trait InterModeSymbols {
     fn comp_ref0(&mut self, ctx: usize, ref_idx: usize) -> u8;
     fn comp_ref1(&mut self, ctx: usize, bit_type: usize, ref_idx: usize) -> u8;
@@ -20,7 +18,6 @@ pub trait InterModeSymbols {
     fn pb_mv_precision(&mut self, ctx: usize, frame_ctx: usize) -> u8;
 }
 
-/// Reads each element from its row of the tile CDFs.
 pub(crate) struct TileModeSymbols<'a, 'data> {
     pub(crate) cdfs: &'a mut TileCdfSubset,
     pub(crate) symbols: &'a mut SymbolDecoder<'data>,
@@ -70,7 +67,7 @@ impl InterModeSymbols for TileModeSymbols<'_, '_> {
     }
 }
 
-#[expect(clippy::inline_always, reason = "measured: per-leaf reference read")]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(crate) fn read_single_ref(
     cdfs: &mut TileCdfSubset,

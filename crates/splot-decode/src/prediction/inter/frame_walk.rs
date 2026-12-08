@@ -2,14 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! The frame-level parse/reconstruct seam of the inter walk.
-//!
-//! [`derive_inter_walk_prologue`] settles everything one inter frame's walk
-//! reads from its header before any tile syntax: the tile plan, the
-//! reconstruction workspace, the § 7.2 filter-sink facts and the frame's
-//! quantizer state. The fused walk goes straight on to its tile phase from
-//! there; [`PendingInterWalk`] instead runs only the entropy pass and returns
-//! a [`DeferredInterWalk`], which owns everything the reconstruction still
-//! needs so the driver can run it after it has moved on.
 
 use std::sync::Arc;
 
@@ -28,8 +20,6 @@ use crate::bitstream::tile_payload::{
 use crate::filters::wienerns_lr::FrameFilterRecords;
 use parking_lot::{Mutex, RwLock};
 
-/// One inter frame's header-derived walk state, shared by the fused walk and
-/// the split parse pass so both enter their tile phase identically.
 pub(super) struct InterWalkPrologue<'payload> {
     pub(super) tile_plan: DecodeTilePayloadPlan<'payload>,
     pub(super) setup: FilterSinkSetup,
@@ -309,12 +299,7 @@ pub(super) fn required_inter_quantizer_deltas(
         .ok_or_else(|| DecodeHeaderStateError::MissingSequenceTransformQuantEntropy.into())
 }
 
-/// Whether one frame's walk can run as an entropy pass now and a deferred
-/// reconstruction later.
-///
-/// Inter tile groups and key frames split; a multi-tile frame parses its
-/// tiles one after another and numbers their units in frame superblock order.
-/// Every other frame keeps the fused walk.
+/// Whether one frame's walk can run as an entropy pass now and a deferred reconstruction later.
 #[must_use]
 pub fn splittable_inter_frame(obu_type: ObuType, core: &FrameHeaderCore) -> bool {
     use splot_core::headers::frame::FrameHeaderParseStatus;
@@ -334,20 +319,14 @@ pub fn splittable_inter_frame(obu_type: ObuType, core: &FrameHeaderCore) -> bool
         && !super::bru_inactive_frame(core)
 }
 
-/// One inter frame whose entropy pass is done and whose reconstruction is
-/// still owed.
-///
-/// Everything reconstruction reads is owned here. Entropy products publish to
-/// the canonical `PipelineFrame`, while the reference update records header
-/// metadata before reconstruction runs after the next frame's entropy pass.
+/// One inter frame whose entropy pass is done and whose reconstruction is still owed.
 pub struct DeferredInterWalk {
     parse: InterFrameParse,
     parse_progress: Arc<super::ParseProgress>,
     payload_scratch: crate::bitstream::tile_payload::TilePayloadScratch,
 }
 
-/// The half of an inter walk that is settled before the § 8.2 pass reads its
-/// first unit, so the scheduled reconstruction can be built while the pass runs.
+/// The half of an inter walk that is settled before the § 8.2 pass reads its first unit, so the scheduled reconstruction can be built while the pass runs.
 pub struct InterWalkEarly<T: ReconSample> {
     pub(crate) core: Arc<FrameHeaderCore>,
     pub(crate) motion: MotionFieldHandle,
@@ -361,11 +340,7 @@ pub struct InterWalkEarly<T: ReconSample> {
     pub(crate) params: block::TileWalkParams,
     pub(crate) prelude: block::TemporalPrelude,
     pub(crate) motion_field: super::find_mv_stack::TemporalMotionField,
-    /// The frame records' deblock storage, which the frontier fills from the
-    /// records the parse publishes.
     pub(crate) deblock: Option<crate::filters::deblock::OwnedDeblockRecords>,
-    /// Recycled lossless grid storage for frames with a lossless segment when
-    /// deblock streams records incrementally.
     pub(crate) lossless_cells: Option<[Vec<bool>; 2]>,
 }
 
@@ -553,11 +528,7 @@ impl<T: ReconSample> InterFrameStart<'_, T> {
     }
 }
 
-/// Splitting the walk here lets the frame build its reconstruction batches
-/// from the published prologue before the pass reads its first unit, so the
-/// batches exist -- and can claim units -- while the pass runs. The pass owns
-/// everything it reads, so it runs as its own row on any worker. It holds no
-/// sample: the pass compiles once for every bit depth.
+/// Splitting the walk here lets the frame build its reconstruction batches from the published prologue before the pass reads its first unit, so the batches exist -- and can claim units -- while the pass runs.
 pub struct PendingInterWalk {
     unit: UnitBytes,
     work_units: Vec<DecodeTileWorkUnit>,
@@ -575,8 +546,6 @@ pub struct PendingInterWalk {
 }
 
 impl PendingInterWalk {
-    /// Parses superblock units in `chunk_units` batches while `continue_parsing`
-    /// holds, returning whether entropy has ended.
     pub(crate) fn parse_units_while(
         &mut self,
         chunk_units: core::num::NonZeroUsize,
@@ -604,7 +573,6 @@ impl PendingInterWalk {
         )
     }
 
-    /// Finalizes entropy products after the last parsed unit.
     pub(crate) fn finish(mut self) -> Result<DeferredInterWalk> {
         let _quantizer_scopes = self.quantizer.install_frame();
         let parse = self.parser.finish(
@@ -630,7 +598,6 @@ impl PendingInterWalk {
         self.work_units.len()
     }
 
-    /// Hands each tile to its own scheduler row.
     pub(crate) fn into_tile_jobs(mut self) -> Result<TileParseJobs> {
         let mut tiles = Vec::new();
         tiles
@@ -683,20 +650,14 @@ enum TileJobSlot {
 }
 
 /// Outcome of one scheduled tile parse step.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "transient return value from parse_tile; FrameDone is moved immediately into deferred"
-)]
+#[expect(clippy::large_enum_variant)]
 pub enum TileParseOutcome {
     Paused,
     TileDone,
     FrameDone(DeferredInterWalk),
 }
 
-/// A multi-tile frame's § 8.2 pass as one scheduler row per tile. Every tile
-/// starts from the frame's initial CDFs with its own symbol decoder and
-/// above contexts (§ 8.2.2), so the tiles parse at once; the row that ends
-/// the last tile merges them in tile order and saves the CDFs (§ 8.2.4).
+/// A multi-tile frame's § 8.2 pass as one scheduler row per tile.
 pub struct TileParseJobs {
     tiles: Vec<Mutex<Option<TileJobSlot>>>,
     rest: RwLock<Option<TileWalkRest>>,
@@ -729,7 +690,6 @@ impl TileParseJobs {
         }
     }
 
-    /// Releases the shared bitstream unit and remaining tile jobs after a failure.
     pub(crate) fn fail(&self) {
         self.rest.write().take();
         for slot in &self.tiles {
@@ -737,8 +697,6 @@ impl TileParseJobs {
         }
     }
 
-    /// Steps tile `index` while `continue_parsing` holds; the row that finishes
-    /// the last tile returns [`TileParseOutcome::FrameDone`].
     pub(crate) fn parse_tile(
         &self,
         index: usize,
@@ -866,7 +824,6 @@ impl DeferredInterWalk {
     pub(crate) fn publish_products(&mut self) -> Result<()> {
         self.parse.publish_products()
     }
-    /// Hands the scheduled frontier the filter state the pass settles last.
     pub(crate) fn attach_filters<T: ReconSample>(
         self,
         pending: block::PendingFilterAttach<T>,
@@ -886,8 +843,6 @@ impl DeferredInterWalk {
 }
 
 impl<T: ReconSample> InterWalkEarly<T> {
-    /// Runs the temporal prelude and builds the scheduled reconstruction,
-    /// which is everything the § 8.2 pass does not have to have finished for.
     pub(crate) fn prepare_scheduled(
         self,
         decode_scratch: InterDecodeScratch<T>,

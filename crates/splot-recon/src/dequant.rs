@@ -2,35 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 § 7.14.2 dequantization quantizer functions.
-//!
-//! This module implements the scheduler-free AV2 § 7.14.2 quantizer functions
-//! used by the dequantization process
-//! ([`07-decoding-process.md`](../../../docs/spec/av2/1.0.0/07-decoding-process.md)
-//! `#s-7-14-2`): the `Ac_Qlookup` base table, the `qlookup` shift-extension
-//! function, the `MaxQ` derivation from the active decoded bit depth
-//! (§ 6.4.1 Table 6.3), `get_q` ([`quantizer_value`]) mapping a resolved
-//! quantizer index and a signed delta to a quantizer value, and the per-plane
-//! `get_dc_quant` / `get_ac_quant` composition ([`dc_quantizer`] /
-//! [`ac_quantizer`]).
-//!
-//! Feature tracking: `RECON-DEQUANT-QUANTIZER-LOOKUP`,
-//! `RECON-DEQUANT-QUANTIZER-INDEX-RESOLUTION`.
-//!
-//! Scope: every function takes caller-resolved inputs and never reads frame,
-//! segment, or tile state. `get_qindex`'s segmentation and `delta_q` evaluation
-//! (`seg_feature_active_idx`, the `FeatureData` array, the `CurrentQIndex`
-//! update) stays with the caller, which passes the already-resolved facts. The
-//! § 7.14.4 dequantization process that applies these quantizers (with
-//! quantizer-matrix weighting) to coded coefficients, the § 7.14.3 reconstruct
-//! process, inverse transforms, and residual addition are outside this module.
 
 use crate::{BitDepth, PlaneId};
 
-/// AV2 § 7.14.2 `Ac_Qlookup` base quantizer table (25 entries).
-///
-/// Spec:
-/// [`07-decoding-process.md`](../../../docs/spec/av2/1.0.0/07-decoding-process.md)
-/// `#s-7-14-2`.
 #[rustfmt::skip]
 const AC_QLOOKUP: [u16; 25] = [
     64, 40, 41, 43, 44, 45, 47, 48, 49, 51, 52,
@@ -38,23 +12,11 @@ const AC_QLOOKUP: [u16; 25] = [
     74, 76, 78,
 ];
 
-/// AV2 § 3 `MAXQ_8_BITS`: maximum quantizer index when bit depth is 8.
 const MAXQ_8_BITS: u32 = 255;
-/// AV2 § 3 `MAXQ_OFFSET`: quantizer-index increase per bit-depth step.
 const MAXQ_OFFSET: u32 = 24;
-/// AV2 § 3 `MAXQ_10_BITS`: maximum quantizer index when bit depth is 10.
 const MAXQ_10_BITS: u32 = MAXQ_8_BITS + 2 * MAXQ_OFFSET;
 
 /// Returns the AV2 § 6.4.1 Table 6.3 `MaxQ` for the active decoded bit depth.
-///
-/// 8-bit decoded output uses `MAXQ_8_BITS` (255) and 10-bit decoded output uses
-/// `MAXQ_10_BITS` (303); AV2 v1.0.0 Table 6.3 defines no other decoded bit
-/// depth (`bit_depth_idc` greater than 1 is reserved), which is why
-/// [`BitDepth`] models only those two cases.
-///
-/// This is the spec `MaxQ` used to clamp quantizer indices in
-/// [`quantizer_value`]; it is distinct from `MAXQ_BITS`, the bit-depth-agnostic
-/// segmentation feature ceiling.
 #[must_use]
 pub const fn max_quantizer_index(bit_depth: BitDepth) -> u32 {
     match bit_depth {
@@ -63,17 +25,6 @@ pub const fn max_quantizer_index(bit_depth: BitDepth) -> u32 {
     }
 }
 
-/// AV2 § 7.14.2 `qlookup( q )`: the shift-extended base quantizer value.
-///
-/// For `q < 25` the value is `Ac_Qlookup[q]`; otherwise it is
-/// `Ac_Qlookup[((q - 1) % 24) + 1] << ((q - 1) / 24)`.
-///
-/// Callers pass `q` in `0..=MaxQ` for the active bit depth ([`quantizer_value`]
-/// guarantees this by clamping before calling), so for the largest defined
-/// `MaxQ` (303) the shift is at most 12 and the result is exact. For any
-/// out-of-contract `q` whose shift would reach or exceed the `u32` width the
-/// result saturates to `u32::MAX` via `checked_shl`, so the function is total
-/// and never panics regardless of caller input.
 fn qlookup(q: u32) -> u32 {
     if q < 25 {
         u32::from(AC_QLOOKUP[q as usize])
@@ -86,18 +37,7 @@ fn qlookup(q: u32) -> u32 {
     }
 }
 
-/// AV2 § 7.14.2 `get_q( qindex, delta )`: a quantizer value for the active bit
-/// depth.
-///
-/// `qindex` is the resolved quantizer index from the § 7.14.2 `get_qindex`
-/// process (in `0..=MaxQ`), and `delta` is the signed per-plane DC or AC delta
-/// that `get_dc_quant` / `get_ac_quant` would add. The result is `Ac_Qlookup[0]`
-/// when `qindex` is 0 and `delta` is non-positive; otherwise it is `qlookup`
-/// of `qindex + delta` clamped to `1..=MaxQ`.
-///
-/// Saturating `u32` add/subtract keeps any caller value (including
-/// out-of-contract `qindex` or `delta` extremes) produces a clamped quantizer
-/// value rather than overflowing or panicking.
+/// AV2 § 7.14.2 `get_q( qindex, delta )`: a quantizer value for the active bit depth.
 #[must_use]
 pub fn quantizer_value(qindex: u32, delta: i32, bit_depth: BitDepth) -> u32 {
     if qindex == 0 && delta <= 0 {
@@ -107,27 +47,6 @@ pub fn quantizer_value(qindex: u32, delta: i32, bit_depth: BitDepth) -> u32 {
     qlookup(adjusted.clamp(1, max_quantizer_index(bit_depth)))
 }
 
-/// AV2 § 7.14.2 `get_qindex( ignoreDeltaQ, segmentId )`: the resolved quantizer
-/// index for the current block.
-///
-/// The segmentation and `delta_q` facts are resolved by the caller (this crate
-/// holds no frame, segment, or tile state):
-/// - `base_q_idx` is the frame base quantizer index.
-/// - `current_q_index` is the running `CurrentQIndex` (already clamped to
-///   `1..=MaxQ` where the caller maintains it).
-/// - `segment_alt_q_active` is `seg_feature_active_idx( segmentId, SEG_LVL_ALT_Q )`.
-/// - `segment_alt_q_data` is `FeatureData[ segmentId ][ SEG_LVL_ALT_Q ]`.
-/// - `delta_q_present` is the frame `delta_q_present` flag.
-/// - `ignore_delta_q` is the spec `ignoreDeltaQ` argument.
-///
-/// When the alternative-quantizer segment feature is active, the index is
-/// `Clip3(0, MaxQ, base + segment_alt_q_data)` where `base` is `current_q_index`
-/// if `delta_q` applies (`!ignore_delta_q && delta_q_present`) and `base_q_idx`
-/// otherwise. When the feature is inactive, the result is `current_q_index` if
-/// `delta_q` applies and `base_q_idx` otherwise (returned unclamped, matching the
-/// spec, since those inputs are already in range where the caller maintains
-/// them). Saturating `u32` add/subtract keeps all inputs total
-/// and panic-free.
 #[must_use]
 #[cfg(test)]
 pub(crate) fn quantizer_index(
@@ -156,10 +75,6 @@ pub(crate) fn quantizer_index(
 }
 
 /// AV2 § 7.14.2 resolved per-plane DC and AC quantizer delta offsets.
-///
-/// Each field is the caller-resolved sum that the spec's `get_dc_quant` /
-/// `get_ac_quant` add to the quantizer index. The luma AC delta is always 0 per
-/// § 7.14.2 and is therefore not stored.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct QuantizerDeltas {
     /// Y plane DC delta: `DeltaQYDc + BaseYDcDeltaQ`.
@@ -175,9 +90,6 @@ pub struct QuantizerDeltas {
 }
 
 /// AV2 § 7.14.2 `get_dc_quant( plane )`: the DC quantizer value for a plane.
-///
-/// Selects the plane's DC delta from `deltas` and applies [`quantizer_value`] to
-/// the resolved `qindex` (the `get_qindex` output).
 #[must_use]
 pub fn dc_quantizer(
     plane: PlaneId,
@@ -194,10 +106,6 @@ pub fn dc_quantizer(
 }
 
 /// AV2 § 7.14.2 `get_ac_quant( plane )`: the AC quantizer value for a plane.
-///
-/// The luma AC delta is 0 per § 7.14.2; chroma selects its AC delta from
-/// `deltas`. The result applies [`quantizer_value`] to the resolved `qindex`
-/// (the `get_qindex` output).
 #[must_use]
 pub fn ac_quantizer(
     plane: PlaneId,

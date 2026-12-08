@@ -64,7 +64,7 @@ pub struct WienerNsChromaFilter<'a> {
     pub cfl_ds_filter_index: u8,
 }
 
-/// Subset of [`WienerNsChromaFilter`] governing § 7.20.3 `get_luma_sample`.
+/// Subset of `WienerNsChromaFilter` governing § 7.20.3 `get_luma_sample`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(missing_docs)]
 pub struct WienerNsChromaLumaWindow {
@@ -148,23 +148,6 @@ fn validate_padded_window<T>(src: (&[&[T]], usize), (w, h): (usize, usize)) -> R
     Ok(())
 }
 
-/// Applies AV2 § 7.20.3 chroma non-separable Wiener filtering to a block.
-///
-/// `chroma_source_sample(x, y)` is called with current-plane chroma coordinates
-/// for the center sample and each `Wiener_Ns_Config_Uv` chroma tap.
-/// `luma_source_sample(x, y)` is called with luma-plane coordinates selected by
-/// the spec `get_luma_sample` process. The caller owns §7.20.2 source-frame
-/// selection and any frame-coordinate mapping outside these per-plane
-/// coordinates.
-///
-/// # Errors
-///
-/// Returns typed [`ReconError`] values for unsupported sample storage, zero block
-/// dimensions, output shape errors, invalid subsampling or luma bounds, invalid
-/// `cfl_ds_filter_index`, and source samples outside the active bit-depth range.
-/// Luma source samples are read and checked only when
-/// [`WienerNsChromaFilter::reads_luma`] is true. The caller output is not
-/// modified unless all validation and filtering succeeds.
 #[cfg(test)]
 pub(crate) fn wiener_ns_filter_chroma_block<T, C, L>(
     output: &mut [T],
@@ -211,17 +194,6 @@ where
     Ok(())
 }
 
-/// Applies chroma Wiener NS filtering from padded source windows directly into
-/// strided `O` storage.
-///
-/// Both supported source storage types use the same SIMD arithmetic and may
-/// write an exact rectangle within a wider strided destination. All output and
-/// source geometry and every fallible source transformation are validated
-/// before the first destination write.
-///
-/// # Errors
-/// Returns typed parameter, source-range, output-shape, and allocation
-/// errors, and rejects a bit depth that `O` cannot represent.
 #[cfg(test)]
 pub(crate) fn wiener_ns_filter_chroma_block_padded_into<O: ReconSample, T: ReconSample>(
     output: &mut [O],
@@ -241,9 +213,8 @@ pub(crate) fn wiener_ns_filter_chroma_block_padded_into<O: ReconSample, T: Recon
 }
 
 /// Applies chroma Wiener NS filtering from padded `(chroma_rows, col)` and optional luma rows.
-///
 /// # Errors
-/// Returns [`ReconError`] when parameters, source rows, or samples are invalid.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
 pub fn wiener_ns_filter_chroma_block_padded_into_with<O: ReconSample, T: ReconSample>(
     backend: SimdBackend,
@@ -316,7 +287,6 @@ fn filter_chroma_padded_output<O: ChromaOutputSample, T: ReconSample>(
     }
 }
 
-/// Rows `first..` of `(rows, col)`, `width` samples each, as `S` samples.
 fn band_rows<'a, T, S>(
     (rows, col): (&'a [&'a [T]], usize),
     first: usize,
@@ -355,9 +325,8 @@ fn prepare_chroma_padded<T: ReconSample>(
 }
 
 /// The § 7.20.3 `get_luma_sample` value at every position of the padded chroma window.
-///
 /// # Errors
-/// Returns [`ReconError`] when parameters, rows, or samples are invalid.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn wiener_ns_chroma_luma_window_with<'s, T: ReconSample>(
     backend: SimdBackend,
     window: &WienerNsChromaLumaWindow,
@@ -778,8 +747,6 @@ fn downsample_luma_short<S: Simd, T: LumaSimdSource, const MODE: u8>(
     output.copy_from_slice(&lanes[..len]); // splot-copy-ok: publish a short downsampled luma span
 }
 
-/// Sixteen outputs per step over full groups and one overlapping final group;
-/// shorter spans run one zero-padded 16-lane vector step.
 #[expect(
     clippy::inline_always,
     reason = "keep the luma downsample loop inside the selected SIMD scope"
@@ -930,9 +897,6 @@ fn filter_chroma_padded_simd<O: ChromaOutputSample, T: ReconSample + LumaSimdSou
     });
 }
 
-/// [`filter_chroma_rows`] for a whole block at least 16 samples wide with the
-/// architecture's block kernel, where it has one; returns `false`, the rows
-/// left to the group kernel, otherwise.
 #[inline]
 fn filter_chroma_block<O: ChromaOutputSample, T: ReconSample + LumaSimdSource>(
     backend: SimdBackend,
@@ -974,9 +938,6 @@ fn filter_chroma_block<O: ChromaOutputSample, T: ReconSample + LumaSimdSource>(
     false
 }
 
-/// [`filter_chroma_rows`] for a block 8 to 15 samples wide: two rows per
-/// vector, the last 8 columns overlapping the first when the width is not 8.
-/// Returns `false`, having written nothing, when a window is short.
 #[cfg(target_arch = "x86_64")]
 fn filter_chroma_narrow<O: ChromaOutputSample, S: avx2::Sample>(
     token: fearless_simd::Avx2,
@@ -1041,10 +1002,6 @@ fn filter_chroma_narrow<O: ChromaOutputSample, S: avx2::Sample>(
     })
 }
 
-/// [`filter_chroma_rows`] for a block narrower than 16 samples: 8-lane
-/// groups, the last one of a row overlapping the one before it, or one group
-/// whose lanes past a block narrower than 8 are discarded. A group whose
-/// source is not a whole `u16` window reads a zero-padded `u16` copy.
 fn filter_chroma_lanes8<S: Simd, O: ChromaOutputSample, T: ReconSample + LumaSimdSource>(
     simd: S,
     output: &mut [O],
@@ -1188,12 +1145,6 @@ fn luma_context(params: &WienerNsChromaLumaWindow) -> Result<ChromaFilterContext
     })
 }
 
-/// Memoized § 7.20.3 `get_luma_sample` values keyed by chroma coordinate.
-///
-/// Adjacent chroma samples tap the same downsampled-luma positions up to 13
-/// times each; the cache resolves each position once. Entries are computed
-/// lazily on first read, so which positions reach the luma source — and the
-/// first out-of-range read that errors — match uncached filtering exactly.
 #[cfg(test)]
 struct LumaDsCache {
     values: Vec<Option<u16>>,
@@ -1386,7 +1337,6 @@ fn scale_coord(value: isize, shift: u8, context: &'static str) -> Result<isize> 
     }
 }
 
-/// Five consecutive padded rows sliced into `N`-sample chunks starting at `c`.
 #[inline]
 pub(super) fn five_rows<'a, S, const N: usize>(
     rows: &[&'a [S]],
@@ -1400,8 +1350,6 @@ pub(super) fn five_rows<'a, S, const N: usize>(
 #[path = "wienerns_chroma_filter_tests.rs"]
 mod tests;
 
-/// The 8-lane kernel of [`filter_chroma_lanes8`], with only `fearless_simd`
-/// operations: each tap term widens into `i32` lanes by its coefficient.
 mod lanes8 {
     use fearless_simd::{Simd, SimdIntWiden, i16x8, i32x4, prelude::*, u8x16, u16x8};
 
@@ -1416,18 +1364,13 @@ mod lanes8 {
     pub(super) const REACH: usize = 8 + 2 * R;
     const TERMS: usize = WIENER_NS_CHROMA_COEFF_SLOTS + WIENER_NS_CONFIG_UV.len();
 
-    /// The padded rows of one 8-sample group: row `R + dy` from column
-    /// `R + dx` holds the taps at offset `(dy, dx)`.
     pub(super) type Window<'a> = [&'a [u16; REACH]; 2 * R + 1];
 
-    /// The [`Window`] from column `c` of `rows`.
     #[inline]
     pub(super) fn window<'a>(rows: &[&'a [u16]], c: usize) -> Option<Window<'a>> {
         five_rows(rows, c)
     }
 
-    /// The [`Window`] of `rows` from column `c` as [`window`] reads it,
-    /// widened into `copy` and zero past the end of each row.
     #[inline]
     pub(super) fn padded_window<'c, S: Simd, T: ReconSample>(
         simd: S,
@@ -1462,7 +1405,6 @@ mod lanes8 {
             .unwrap_or(&[0; 8])
     }
 
-    /// The coefficient of each chroma tap pair, then of each luma tap.
     #[inline]
     pub(super) fn weights<S: Simd>(
         simd: S,
@@ -1477,7 +1419,6 @@ mod lanes8 {
         })
     }
 
-    /// One 8-sample group of one row.
     #[inline]
     pub(super) fn filter8<S: Simd>(
         simd: S,
@@ -1525,13 +1466,6 @@ mod lanes8 {
     }
 }
 
-/// The AArch64 kernel of a whole block at least 16 samples wide: rows outer,
-/// 16-column groups inner, the last group of a row overlapping the one
-/// before it. The 18 coefficients stay in three registers; each chroma pair
-/// is `p + q - 2m` and each luma tap `l - lm` times a weight lane (one
-/// `smlal` per four outputs). Validated samples of at most 10 bits keep
-/// both differences in `i16` lanes; `sqrshrun` by 7 is `Round2` and the clip
-/// to `0`, `umin` the clip to the maximum sample.
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use core::arch::aarch64::*;
@@ -1546,13 +1480,9 @@ mod neon {
     const ROWS: usize = 2 * R + 1;
     const REACH: usize = 16 + 2 * R;
 
-    /// One plane's padded rows.
     type Plane<'a> = &'a [&'a [u16]];
 
     fearless_simd::kernel!(
-        /// Filters the `width` x `height` block into `output`, reading
-        /// `luma` only when `reads_luma`; returns `false` when a window or
-        /// the output is short.
         #[inline]
         pub(super) fn filter_block(
             t: Neon,
@@ -1573,7 +1503,6 @@ mod neon {
     );
 
     fearless_simd::kernel!(
-        /// [`filter_block`] over `u8` chroma into `u8` output.
         #[inline]
         pub(super) fn filter_block_bytes(
             t: Neon,
@@ -1593,7 +1522,6 @@ mod neon {
         }
     );
 
-    /// The `ROWS` rows of `plane` from row `r`, each `width + 2 * R` long.
     #[inline]
     #[target_feature(enable = "neon")]
     fn window<'a, S>(plane: &[&'a [S]], r: usize, width: usize) -> Option<[&'a [S]; ROWS]> {
@@ -1604,7 +1532,6 @@ mod neon {
         Some(rows)
     }
 
-    /// The `REACH` columns from `c` of each of `rows`.
     #[inline]
     fn group<'a, S>(rows: &[&'a [S]; ROWS], c: usize) -> Option<[&'a [S; REACH]; ROWS]> {
         let first = rows[0].get(c..)?.first_chunk::<REACH>()?;

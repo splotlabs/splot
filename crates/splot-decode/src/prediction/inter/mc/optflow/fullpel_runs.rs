@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Full-pel compound cells of a motion grid predicted together: a row's runs
-//! of equal cells, or a whole grid of one cell, as one block each.
+//! Full-pel compound cells of a motion grid predicted together: a row's runs of equal cells, or a whole grid of one cell, as one block each.
 
 use super::*;
 
-/// Predicts each run of equal full-pel cells in one grid row as one block (<= 64 samples).
 #[expect(clippy::too_many_arguments)]
 #[inline(never)]
 pub(super) fn predict_fullpel_runs<T: ReconSample>(
@@ -84,8 +82,6 @@ pub(super) fn predict_fullpel_runs<T: ReconSample>(
     Ok(merged)
 }
 
-/// The area whose § 7.13.3.5 bounds clip grid cell `cell_index`, or `None`
-/// when only the plane clips the cell.
 fn cell_clip_area(
     (candidates, step, unit_size): (&[[MotionVector; 2]], usize, usize),
     cell: MotionCell,
@@ -107,9 +103,6 @@ fn cell_clip_area(
     }
 }
 
-/// The areas that tile a grid plane from its origin, each clipping its cells
-/// by bounds centred on `centre`. A refine-MV unit `shrinks` to the block at
-/// its right and bottom edges; a subblock area keeps its size.
 #[derive(Clone, Copy)]
 struct ClipArea {
     size: [usize; 2],
@@ -117,7 +110,6 @@ struct ClipArea {
     shrinks: bool,
 }
 
-/// Parameters to predict `[col, row, width, height]` of equal full-pel cells as one block.
 fn fullpel_rect_params<T: ReconSample>(
     prediction: &CompoundSubpelPlane<'_, T>,
     cell: MotionCell,
@@ -227,8 +219,6 @@ fn fullpel_rect_params<T: ReconSample>(
     Some([params(0)?, params(1)?])
 }
 
-/// The parameters that predict a grid of equal cells with equal refine-MV
-/// candidates as one block; see [`fullpel_rect_params`].
 pub(super) fn uniform_fullpel_params<T: ReconSample>(
     prediction: &CompoundSubpelPlane<'_, T>,
     cells: &[MotionCell],

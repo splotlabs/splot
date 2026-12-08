@@ -57,7 +57,6 @@ pub(super) fn gather_luma_bytes_with<S: SimdToken, R: LaneBounds<S>>(
     Some(segment_bounds(simd, reduce, chunks(min), chunks(max)))
 }
 
-/// The § 7.18.2 luma direction inputs from bytes already offset by 128.
 #[expect(clippy::inline_always, reason = "measured CDEF direction hot path")]
 #[inline(always)]
 pub(super) fn direction_byte_rows<S: SimdToken>(

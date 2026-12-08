@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 § 7.14.6 get dequant process of a cross-chroma transform pair: the
-//! § 7.14.4 dequantization of the U and V blocks and their rotation, in one
-//! pass over the coefficients.
+//! AV2 § 7.14.6 get dequant process of a cross-chroma transform pair: the § 7.14.4 dequantization of the U and V blocks and their rotation, in one pass over the coefficients.
 
 use fearless_simd::{Simd, SimdBase as _, i32x8};
 use splot_core::simd::SimdBackend;
@@ -12,11 +10,9 @@ use super::{DequantBlockParams, dequant_block_prefix, dequant_lanes, group_quant
 use crate::sample_range::zero_padded_group;
 use crate::{ReconError, Result};
 
-/// AV2 § 3 `CCTX_PREC_BITS`: the fraction bits of `Cctx_Mtx`.
 const CCTX_PREC_BITS: u32 = 8;
 
-/// AV2 § 7.14.6 `Cctx_Mtx`: `[cos, sin] << CCTX_PREC_BITS` of the rotation
-/// that `cctxType - 1` selects.
+/// AV2 § 7.14.6 `Cctx_Mtx`: `cos, sin` << CCTX_PREC_BITS` of the rotation that `cctxType - 1` selects.
 pub const CCTX_MTX: [[i32; 2]; 6] = [
     [181, 181],
     [222, 128],
@@ -26,19 +22,9 @@ pub const CCTX_MTX: [[i32; 2]; 6] = [
     [128, -222],
 ];
 
-/// AV2 § 7.14.6 dequantized coefficients of a cross-chroma pair: the § 7.14.4
-/// `Dequant` blocks of U and V (`params`, `quant` and `out` in that order),
-/// rotated by `rotation`, the pair's [`CCTX_MTX`] row.
-///
-/// Each `quant` may stop early as in [`dequantize_block_with`](super::dequantize_block_with).
-/// The pair is written over the whole rows that the longer `quant` reaches,
-/// the shorter one counting as zero there; the returned length is that prefix
-/// of both `out` blocks, and the rest of them is left untouched.
-///
+/// AV2 § 7.14.6 dequantized coefficients of a cross-chroma pair: the § 7.14.4 `Dequant` blocks of U and V (`params`, `quant` and `out` in that order), rotated by `rotation`, the pair's `CCTX_MTX` row.
 /// # Errors
-/// Returns the errors of [`dequantize_block_with`](super::dequantize_block_with) for
-/// either block, and [`ReconError::InvalidParameter { context: "InvalidDequantBlockShape" }`] if the V block
-/// does not have the shape of the U block.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
 pub fn dequantize_cctx_pair_with(
     backend: SimdBackend,
@@ -61,12 +47,6 @@ pub fn dequantize_cctx_pair_with(
     Ok(coded)
 }
 
-/// Dequantizes and rotates the pair into the as long `u_out` and `v_out`,
-/// eight coefficients a group. A group past the end of a `quant` is zero, and
-/// one that it ends in loads zero-padded. Whole rows of 4, 8, 16 or 32 end on
-/// a group or on half of one, which stores its low four lanes.
-/// `Round2Signed` rounds the magnitude: a negative sum takes one less before
-/// the arithmetic shift.
 #[inline]
 fn pair_groups<S: Simd>(
     simd: S,
@@ -135,7 +115,6 @@ fn pair_groups<S: Simd>(
     })
 }
 
-/// § 7.14.4 and § 7.14.6 clip coefficients to `±(1 << (BitDepth + 7))`.
 fn clamp_bound(params: &DequantBlockParams) -> i32 {
     1 << (7 + u32::from(params.bit_depth.bits()))
 }

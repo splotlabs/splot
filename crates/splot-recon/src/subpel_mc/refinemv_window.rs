@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The § 7.13.3.6 refine-MV search of one unit in one call: the § 7.13.3.18
-//! bilinear search windows of both references under any § 7.13.3.5 clip
-//! bounds, then the SAD search on them, the windows left for optical flow.
+//! The § 7.13.3.6 refine-MV search of one unit in one call: the § 7.13.3.18 bilinear search windows of both references under any § 7.13.3.5 clip bounds, then the SAD search on them, the windows left for optical flow.
 
 use super::search_window;
 use super::*;
@@ -30,8 +28,7 @@ pub(crate) fn refinemv_search_windows<T: ReconSample, P: ReconSample>(
     )
 }
 
-/// Builds the bilinear § 7.13.3.6 search windows of one refine-MV unit of
-/// both references and runs the SAD search on them using caller-selected `backend`.
+/// Builds the bilinear § 7.13.3.6 search windows of one refine-MV unit of both references and runs the SAD search on them using caller-selected `backend`.
 #[must_use]
 pub fn refinemv_search_windows_with<T: ReconSample, P: ReconSample>(
     backend: SimdBackend,
@@ -92,8 +89,6 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: ReconSample>(
     ))
 }
 
-/// Predicts the `(w - 4) x (h - 4)` centre at `(2, 2)` of the `u16` window
-/// `params` into `window` at stride `w`, after the checks of [`plan`].
 fn predict_centre<T: ReconSample, P: ReconSample>(
     backend: SimdBackend,
     view: &PlaneSlice<'_, T>,
@@ -114,8 +109,6 @@ fn predict_centre<T: ReconSample, P: ReconSample>(
     subpel_predict_block_strided_into_with(backend, view, &centre, output, w).ok()
 }
 
-/// Whether the biased centre SAD of two `u16` windows of `[stride, sad_h]`
-/// keeps the centre, from their centre alone.
 fn centre_ends_search(
     backend: SimdBackend,
     windows: [&[u16]; 2],
@@ -131,7 +124,6 @@ fn centre_ends_search(
     Some(sad - (sad >> 3) < (2 * (geometry[0] - 4) * geometry[1]) as u32)
 }
 
-/// The SAD search of two word windows of `[stride, sad_h]`, shifted down by `shift`.
 pub(super) fn search_words(
     backend: SimdBackend,
     windows: [&[u16]; 2],
@@ -147,7 +139,6 @@ pub(super) fn search_words(
     })
 }
 
-/// The SAD search of two byte windows of `[stride, sad_h]`.
 pub(super) fn search_bytes(
     backend: SimdBackend,
     windows: [&[u8]; 2],
@@ -168,13 +159,6 @@ pub(super) fn search_bytes(
     )
 }
 
-/// Where one window reads its reference: `[y0, first, last]` of its rows,
-/// row `i` reading source row `clamp(y0 + i, first, last)` for `i` in
-/// `0..=h`, the view stride, and per eight-column group and tap (left,
-/// right) the load column and the `[a, lo, hi]` that map group column `j` to
-/// lane `clamp(a + j, lo, hi)` of that load. In a byte view both taps of
-/// columns `0..16` share one 16-byte load, and those of `16..24` another.
-/// Every load of every row lies in the view's storage, which `u32` indexes.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Plan {
     pub(super) rows: [i32; 3],
@@ -185,15 +169,12 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    /// The storage offset of the source row of window row 0.
     #[inline]
     pub(super) fn first_row(&self) -> u32 {
         let [y0, first, last] = self.rows;
         y0.max(first).min(last) as u32 * self.stride
     }
 
-    /// The storage offset of the source row of window row `i` from that of
-    /// row `i - 1`: one row down inside the clip bounds, else the same row.
     #[expect(clippy::inline_always, reason = "per window row")]
     #[inline(always)]
     pub(super) fn next_row(&self, row: u32, i: usize) -> u32 {
@@ -202,8 +183,6 @@ impl Plan {
         if inside { row + self.stride } else { row }
     }
 
-    /// The storage offset of the load of `tap` of `group` in the source
-    /// row at `row`.
     #[expect(clippy::inline_always, reason = "per window row")]
     #[inline(always)]
     pub(super) fn at(&self, row: u32, group: usize, tap: usize) -> u32 {
@@ -211,8 +190,6 @@ impl Plan {
     }
 }
 
-/// The `N` samples of `source` from `at`, or zeros when they leave it: a
-/// `u32` start ends one compare from the storage end.
 #[expect(clippy::inline_always, reason = "per window row")]
 #[inline(always)]
 pub(super) fn lanes_at<T, const N: usize>(source: &[T], at: u32) -> Option<&[T; N]> {
@@ -223,9 +200,6 @@ pub(super) fn lanes_at<T, const N: usize>(source: &[T], at: u32) -> Option<&[T; 
     source.get(at..)?.first_chunk::<N>()
 }
 
-/// The checks of the window `params` in `view` that every kernel needs:
-/// bilinear and unscaled, bounds in order, and every read inside the
-/// view's width, published rows and `u32`-indexed storage.
 #[inline]
 fn checked<T: ReconSample>(view: &PlaneSlice<'_, T>, params: &SubpelPredictParams) -> Option<()> {
     let unscaled = 1 << SCALE_SUBPEL_BITS;
@@ -245,8 +219,6 @@ fn checked<T: ReconSample>(view: &PlaneSlice<'_, T>, params: &SubpelPredictParam
     .then_some(())
 }
 
-/// The [`Plan`] of the window `params` in `view` with loads of `lanes`
-/// samples, or `None` when the window is outside the contract.
 #[inline]
 pub(super) fn plan<T: ReconSample>(
     view: &PlaneSlice<'_, T>,
@@ -298,7 +270,6 @@ pub(super) fn plan<T: ReconSample>(
     })
 }
 
-/// Predicts one planned window of `size` into `window`.
 pub(super) fn predict_window<T: ReconSample, P: ReconSample>(
     backend: SimdBackend,
     view: &PlaneSlice<'_, T>,
@@ -325,28 +296,20 @@ pub(super) fn predict_window<T: ReconSample, P: ReconSample>(
     });
 }
 
-/// The windows in generic `u16` lanes, eight columns per group.
 pub(super) mod generic {
     use super::{Plan, ReconSample};
     use fearless_simd::{Simd, i8x16, prelude::*, u8x16, u16x8, u64x2};
 
-    /// Group column `j` of each lane: the left taps then the right taps of
-    /// eight columns.
     const BYTE_TAPS: [i8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, 8];
 
-    /// Group column `j` of each byte of the left `u16` taps of eight columns.
     const WORD_TAPS: [i8; 16] = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7];
 
-    /// The lane indices `clamp(a + pattern, lo, hi)` of one tap.
     fn lanes<S: Simd>(simd: S, pattern: [i8; 16], [a, lo, hi]: [i8; 3]) -> i8x16<S> {
         (i8x16::load_array(simd, pattern) + a)
             .max(i8x16::splat(simd, lo))
             .min(i8x16::splat(simd, hi))
     }
 
-    /// `Σ |a - b|` over every other row of the `(STRIDE - 4) x SAD_H` centres
-    /// at `(2, 2)` of two `STRIDE`-wide windows of `AREA` samples, summed as
-    /// the word search sums it, or `None` for a short window.
     #[expect(
         clippy::inline_always,
         reason = "keep the centre SAD in the caller's SIMD scope"
@@ -392,7 +355,6 @@ pub(super) mod generic {
         Some(total.reduce_sum())
     }
 
-    /// The `w x h` window of `plan` from `source` into `output` at stride `w`.
     #[inline(never)]
     pub(in crate::subpel_mc) fn window<S: Simd, T: ReconSample, P: ReconSample>(
         simd: S,
@@ -475,9 +437,6 @@ pub(super) mod generic {
         rows(plan, [groups, h], horizontal, blend, output);
     }
 
-    /// Blends the horizontal rows of `plan` vertically into the `h` output
-    /// rows of `groups` eight-sample groups, filtering each distinct source
-    /// row once.
     #[expect(clippy::inline_always, reason = "per refine-MV window")]
     #[inline(always)]
     fn rows<S: Simd, P: ReconSample>(
@@ -522,17 +481,12 @@ pub(super) mod generic {
     }
 }
 
-/// The windows in AVX2, two eight-column groups per `ymm`: byte taps paired
-/// by `pshufb` from one broadcast load per 16 columns and filtered by
-/// `pmaddubsw`, word taps gathered by `pshufb` from a load per group and tap
-/// and blended vertically by `pmaddwd`.
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::Plan;
     use core::arch::x86_64::*;
     use fearless_simd::{Avx2, SimdBase, SimdFrom, u8x16, u16x8, u16x16};
 
-    /// Group column `j` of each `(left, right)` byte pair of eight columns.
     const PAIRS: [u8; 16] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8];
 
     fearless_simd::kernel!(
@@ -553,7 +507,6 @@ mod avx2 {
         }
     );
 
-    /// [`window_u8`] of a `W x H` window of `N` bytes.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn rows<const W: usize, const H: usize, const N: usize>(
@@ -632,7 +585,6 @@ mod avx2 {
         Some(())
     }
 
-    /// Group column `j` of each byte of the left `u16` taps of eight columns.
     const WORDS: [u8; 16] = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7];
 
     fearless_simd::kernel!(
@@ -653,7 +605,6 @@ mod avx2 {
         }
     );
 
-    /// [`window_u16`] of a `W x H` window of `N` samples.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn words<const W: usize, const H: usize, const N: usize>(

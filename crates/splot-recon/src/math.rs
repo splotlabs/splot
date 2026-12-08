@@ -1,25 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! AV2 § 4.8 mathematical functions shared across reconstruction primitives
-//! (`docs/spec/av2/1.0.0/04-conventions.md#s-4-8`).
-//!
-//! These are the spec's integer-operation definitions of `Round2`,
-//! `Round2Signed`, `Clip3`, and `approx_divide`, given one citable home so the
-//! reconstruction, deblocking, restoration, secondary-transform, dequant, and
-//! motion-compensation paths do not each re-derive them. Per-file `FloorLog2`
-//! helpers and the `isize`-typed, value-first `Clip3` specializations in loop
-//! restoration and chroma WienerNS keep their own definitions: they have
-//! incompatible signatures, not duplicated logic.
+//! AV2 § 4.8 mathematical functions shared across reconstruction primitives (`docs/spec/av2/1.0.0/04-conventions.md#s-4-8`).
 
 use crate::Result;
 
-/// AV2 § 4.8 `Round2` evaluated in `i128` so the public `i64` wrappers stay
-/// total and panic-free for any argument. The rounding add cannot overflow
-/// `i128` for in-`i64` magnitudes, and a shift at or above the `i128` width
-/// saturates to the arithmetic-shift limit rather than shifting past the type
-/// width. The codec only ever passes a small `n`; the guards exist so untrusted
-/// public callers cannot trigger an overflow-checked panic.
 const fn round2_i128(value: i128, n: u32) -> i128 {
     if n == 0 {
         value
@@ -30,27 +15,13 @@ const fn round2_i128(value: i128, n: u32) -> i128 {
     }
 }
 
-/// AV2 § 4.8 `Round2(value, n)` using the spec's integer-operation definition:
-/// `value` when `n == 0`, otherwise `(value + (1 << (n - 1))) >> n`
-/// (`docs/spec/av2/1.0.0/04-conventions.md#s-4-8`, eq. 6).
-///
-/// The shift is arithmetic, so a negative `value` rounds toward negative
-/// infinity, matching the spec's floored division. Total and panic-free for
-/// every `(value, n)`: the rounding add is widened to `i128` so it cannot
-/// overflow near `i64::MAX`, and an out-of-range `n` saturates instead of
-/// shifting past the type width.
+/// AV2 § 4.8 `Round2(value, n)` using the spec's integer-operation definition: `value` when `n == 0`, otherwise `(value + (1 << (n - 1))) >> n` (`docs/spec/av2/1.0.0/04-conventions.md#s-4-8`, eq. 6).
 #[inline]
 pub const fn round2(value: i64, n: u32) -> i64 {
     round2_i128(value as i128, n) as i64
 }
 
-/// AV2 § 4.8 `Round2Signed(value, n)`: `Round2(value, n)` for `value >= 0` and
-/// `-Round2(-value, n)` for `value < 0`
-/// (`docs/spec/av2/1.0.0/04-conventions.md#s-4-8`, eq. 7).
-///
-/// Total and panic-free for every `(value, n)`, including `i64::MIN` (whose
-/// `i64` negation would overflow): the magnitude and the final negation are
-/// taken in `i128`.
+/// AV2 § 4.8 `Round2Signed(value, n)`: `Round2(value, n)` for `value >= 0` and `-Round2(-value, n)` for `value < 0` (`docs/spec/av2/1.0.0/04-conventions.md#s-4-8`, eq. 7).
 #[inline]
 pub const fn round2_signed(value: i64, n: u32) -> i64 {
     let widened = value as i128;
@@ -95,9 +66,7 @@ pub const fn round2_signed_i32(value: i32, n: u32) -> i32 {
     }
 }
 
-/// AV2 § 4.8 `Clip3(low, high, value)` (spec `Clip3(x, y, z)`): `low` when
-/// `value < low`, `high` when `value > high`, else `value`
-/// (`docs/spec/av2/1.0.0/04-conventions.md#s-4-8`, eq. 3).
+/// AV2 § 4.8 `Clip3(low, high, value)` (spec `Clip3(x, y, z)`): `low` when `value < low`, `high` when `value > high`, else `value` (`docs/spec/av2/1.0.0/04-conventions.md#s-4-8`, eq. 3).
 #[inline]
 pub const fn clip3(low: i64, high: i64, value: i64) -> i64 {
     if value < low {
@@ -109,30 +78,16 @@ pub const fn clip3(low: i64, high: i64, value: i64) -> i64 {
     }
 }
 
-/// AV2 `approx_divide(num, den)` via the shared §7.13.2.9
-/// `resolve_divisor` implementation.
-///
+/// AV2 `approx_divide(num, den)` via the shared §7.13.2.9 `resolve_divisor` implementation.
 /// # Errors
-/// Returns [`ReconError`](crate::ReconError) for a zero divisor or arithmetic
-/// overflow.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn approx_divide(num: u32, den: u32) -> Result<u16> {
     crate::intra_dc_math::approx_divide(num, den)
 }
 
-/// AV2 `resolve_division(N, D, shift)` used by CfL/MHCCP-style linear
-/// predictors.
+/// AV2 `resolve_division(N, D, shift)` used by CfL/MHCCP-style linear predictors.
 pub fn resolve_division(num: i32, den: i32, shift: u8) -> i16 {
     crate::intra_dc_math::resolve_division(num, den, shift)
-}
-
-/// AV2 § 4.8 `Clip1` over a block of `Round2(s, InterRound1)` predictor values,
-/// clamping each to `[0, max_sample]` for the single-reference write path.
-#[cfg(test)]
-pub(crate) fn clip1_predicted_samples(values: Vec<i32>, max_sample: i32) -> Vec<u16> {
-    values
-        .into_iter()
-        .map(|value| value.clamp(0, max_sample) as u16)
-        .collect()
 }
 
 #[cfg(test)]

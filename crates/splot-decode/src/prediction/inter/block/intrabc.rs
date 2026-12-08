@@ -21,7 +21,6 @@ pub struct IntrabcReconPrediction {
     luma_source: IntrabcLumaSource,
     chroma: Option<IntrabcChromaPrediction>,
     morph_mv: Option<MotionVector>,
-    /// § 7.13.3.25 `AvailU` / `AvailL`, which `is_inside` scopes to the current tile.
     morph_avail: (bool, bool),
 }
 

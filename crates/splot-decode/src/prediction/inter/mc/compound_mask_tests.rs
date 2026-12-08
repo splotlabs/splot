@@ -62,6 +62,7 @@ fn predictors(len: usize, seed: u32, depth: Depth) -> [Vec<i32>; 2] {
     preds
 }
 
+#[expect(clippy::many_single_char_names)]
 fn scalar_mask_blend(
     preds: &[Vec<i32>; 2],
     (w, h): (usize, usize),

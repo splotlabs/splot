@@ -2,16 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 § 7.15.3 secondary (inverse) transform process.
-//!
-//! This module implements the scheduler-free matrix-based secondary transform
-//! ([`07-decoding-process.md`](../../../docs/spec/av2/1.0.0/07-decoding-process.md)
-//! `#s-7-15-3`) that runs over the dequantized coefficients before the § 7.15.4
-//! 2D inverse transform when `sec_tx_type != 0`. It gathers the first `n`
-//! coefficients in the caller-resolved primary scan order, multiplies them by
-//! the § 9.7 IST kernel, and scatters the `Round2Signed` / `Clip3` results back
-//! into the top-left scan sub-block of `Dequant`.
-//!
-//! Feature tracking: `RECON-SECONDARY-INVERSE-TRANSFORM`.
 
 use fearless_simd::{Bytes as _, Simd, SimdBase as _, SimdIntWiden as _, i16x16, i32x8, u32x8};
 #[cfg(target_arch = "aarch64")]
@@ -25,33 +15,17 @@ use splot_tables::tables::secondary_transform::{IST_4X4_KERNEL, IST_8X8_KERNEL, 
 use crate::coefficient_scan::TransformClass;
 use crate::{BitDepth, KernelSelection, ReconError, Result};
 
-/// AV2 § 3 `IST_4X4_HEIGHT`: rows in the 4x4 secondary-transform matrix.
 const IST_4X4_HEIGHT: usize = 8;
-/// AV2 § 3 `IST_4X4_WIDTH`: columns in the 4x4 secondary-transform matrix.
 const IST_4X4_WIDTH: usize = 16;
-/// AV2 § 3 `IST_8X8_HEIGHT`: rows in the 8x8 secondary-transform matrix.
 pub(crate) const IST_8X8_HEIGHT: usize = 32;
-/// AV2 § 3 `IST_8X8_WIDTH`: columns in the 8x8 secondary-transform matrix.
 pub(crate) const IST_8X8_WIDTH: usize = 48;
-/// AV2 § 3 `IST_SET_SIZE_4X4`: number of 4x4 secondary-transform kernel sets.
 const IST_SET_SIZE_4X4: usize = 14;
-/// AV2 § 3 `IST_SET_SIZE_8X8`: number of 8x8 secondary-transform kernel sets.
 const IST_SET_SIZE_8X8: usize = 11;
-/// AV2 § 3 `STX_TYPES`: number of secondary transform types (`sec_tx_type`
-/// `0..=3`; `0` is "no secondary transform", and types `1..=3` index the kernel
-/// at `sec_tx_type - 1`).
 const STX_TYPES: usize = 4;
 
-/// AV2 § 7.15.3 `Stx_Scan_Order_4x4[IST_4X4_WIDTH]`, transcribed verbatim from the
-/// spec process body (`07-decoding-process.md#s-7-15-3`). It is a § 7.15.3
-/// process-body constant absent from the generated `all_tables.h`, so it is a
-/// hand-written, spec-cited constant.
 const STX_SCAN_ORDER_4X4: [usize; IST_4X4_WIDTH] =
     [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 
-/// AV2 § 7.15.3 `Stx_Scan_Order_8x8[64]`, transcribed verbatim from the spec
-/// process body (`07-decoding-process.md#s-7-15-3`). Like `Stx_Scan_Order_4x4`,
-/// it is a hand-written, spec-cited process-body constant.
 const STX_SCAN_ORDER_8X8: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
     13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
@@ -59,22 +33,11 @@ const STX_SCAN_ORDER_8X8: [usize; 64] = [
 ];
 
 /// Caller-resolved parameters for the AV2 § 7.15.3 secondary transform.
-///
-/// `w` / `h` are the operating dimensions `Min(32, Tx_Width[txSz])` /
-/// `Min(32, Tx_Height[txSz])` (each a power of two in `4..=32`); `large` (whether
-/// `w >= 8 && h >= 8`), `bwl` (`Min(5, Tx_Width_Log2[txSz])`, i.e. `log2(w)`), and
-/// the output width are derived internally. `n` is the § 7.15.3 input
-/// coefficient count (`IST_4X4_HEIGHT`, `IST_8X8_HEIGHT`, or the reduced
-/// `IST_8X8_HEIGHT_RED`), or a block's smaller end of block, past which the
-/// § 7.15.3 inputs are zero; `kernel` and `sec_tx_type` (`1..=3`) select the § 9.7
-/// IST kernel; `primary_scan_class` aligns the IST input support with the
-/// primary transform scan; `transpose` chooses the § 7.15.3 output layout;
-/// `bit_depth` bounds the `Clip3`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SecondaryInverseTransform {
-    /// Operating width `Min(32, Tx_Width[txSz])` (a power of two in `4..=32`).
+    /// Operating width `Min(32, Tx_Width`txSz`)` (a power of two in `4..=32`).
     pub w: usize,
-    /// Operating height `Min(32, Tx_Height[txSz])` (a power of two in `4..=32`).
+    /// Operating height `Min(32, Tx_Height`txSz`)` (a power of two in `4..=32`).
     pub h: usize,
     /// § 7.15.3 input coefficient count (`n`), at most the kernel height.
     pub n: usize,
@@ -90,10 +53,7 @@ pub struct SecondaryInverseTransform {
     pub bit_depth: BitDepth,
 }
 
-/// The § 7.15.3 geometry of one secondary transform, shared by the inverse
-/// and an encoder's forward transform: the row-major block positions of the
-/// `n` inputs (the first `n` of the primary scan), the block position of each
-/// of the `width` outputs, and the `n` kernel rows.
+/// The § 7.15.3 geometry of one secondary transform, shared by the inverse and an encoder's forward transform: the row-major block positions of the `n` inputs (the first `n` of the primary scan), the block position of each of the `width` outputs, and the `n` kernel rows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SecondaryTransformLayout {
     /// § 7.15.3 `n`.
@@ -111,11 +71,8 @@ pub struct SecondaryTransformLayout {
 }
 
 /// The § 7.15.3 layout of `params`.
-///
 /// # Errors
-/// Returns [`ReconError::InvalidParameter { context: "SecondaryTransformInvalidShape" }`] if `w` / `h` are not
-/// powers of two in `4..=32`, and [`ReconError::InvalidParameter { context: "SecondaryTransformInvalidParams" }`]
-/// if `n`, `kernel`, or `sec_tx_type` are out of range for the kernel set.
+/// Returns an error on invalid parameters, geometry, or storage.
 pub fn secondary_transform_layout(
     params: &SecondaryInverseTransform,
 ) -> Result<SecondaryTransformLayout> {
@@ -171,25 +128,6 @@ pub fn secondary_transform_layout(
     })
 }
 
-/// Applies the AV2 § 7.15.3 secondary inverse transform to the dequantized block
-/// `dequant` (a `w * h` row-major array), modifying it in place.
-///
-/// The process gathers the first `params.n` coefficients of `dequant` in
-/// § 5.20.7.30 2D scan order, multiplies the gathered vector by the § 9.7 IST
-/// kernel (`Ist_4x4_Kernel` or `Ist_8x8_Kernel` selected by
-/// `large = w >= 8 && h >= 8`), clears the dequantized coefficient block as
-/// AVM does before writeback, applies `Round2Signed(t, 7)` and the
-/// `Clip3(±(1 << (BitDepth + 7)))` bound, and scatters the results into the
-/// top-left scan sub-block ([`secondary_transform_layout`]).
-///
-/// The computation is total and panic-free for valid inputs: the accumulation
-/// uses `i32` (at most 32 products of clipped coefficients and kernels below
-/// 128, fitting below 2^30), and every table index is validated before use.
-///
-/// # Errors
-/// Returns the [`secondary_transform_layout`] errors, and
-/// [`ReconError::BufferLengthMismatch { expected: 0, actual: 0 }`] if `dequant` is not
-/// `w * h`. All inputs are validated before any coefficient is modified.
 #[cfg(test)]
 pub(crate) fn secondary_inverse_transform(
     dequant: &mut [i32],
@@ -203,13 +141,9 @@ pub(crate) fn secondary_inverse_transform(
     )
 }
 
-/// Applies the AV2 § 7.15.3 secondary inverse transform to `dequant` using
-/// caller-selected `backend` and the wider kernels of `kernels`.
-///
+/// Applies the AV2 § 7.15.3 secondary inverse transform to `dequant` using caller-selected `backend` and the wider kernels of `kernels`.
 /// # Errors
-/// Returns the [`secondary_transform_layout`] errors, and
-/// [`ReconError::BufferLengthMismatch { expected: 0, actual: 0 }`] if `dequant` is not
-/// `w * h`. All inputs are validated before any coefficient is modified.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
 pub fn secondary_inverse_transform_with(
     backend: SimdBackend,
@@ -221,9 +155,6 @@ pub fn secondary_inverse_transform_with(
     secondary_inverse_transform_prefix_with(backend, kernels, dequant, coded, params).map(|_| ())
 }
 
-/// [`secondary_inverse_transform_with`] of a block whose samples from `coded`
-/// on are zero and may be unwritten: zeroes only the whole-row prefix that may
-/// be non-zero afterwards, and returns its length.
 #[inline]
 pub(crate) fn secondary_inverse_transform_prefix_with(
     backend: SimdBackend,
@@ -245,7 +176,6 @@ pub(crate) fn secondary_inverse_transform_prefix_with(
 }
 
 /// Quantized inputs of a § 7.15.3 secondary inverse transform.
-/// Coefficients beyond the supplied prefix are implicitly zero.
 #[derive(Clone, Copy, Debug)]
 pub enum SecondaryQuant<'a> {
     /// Row-major coefficients through the last stored raster position.
@@ -254,15 +184,11 @@ pub enum SecondaryQuant<'a> {
     Scan(&'a [i32]),
 }
 
-/// Storage layout for the secondary transform's output coefficients.
 pub(crate) enum SecondaryOutput<'a> {
     Full(&'a mut [i32]),
-    /// The leading eight columns of a block at least 16 samples wide.
     Rows8(&'a mut [i32; 64]),
 }
 
-/// [`secondary_inverse_transform_prefix_with`] of the § 7.14.4 flat
-/// dequantization of the `quant` prefix by `(dc_quant, ac_quant, dq_denom)`.
 #[inline]
 pub(crate) fn secondary_inverse_transform_quant_with(
     backend: SimdBackend,
@@ -298,12 +224,9 @@ pub(crate) fn secondary_inverse_transform_quant_with(
     ))
 }
 
-/// Applies flat dequantization and the secondary inverse transform to a
-/// primary-scan prefix. Returns the length of the written row prefix in `out`.
-///
+/// Applies flat dequantization and the secondary inverse transform to a primary-scan prefix.
 /// # Errors
-/// Returns the [`secondary_inverse_transform_with`] errors, or a buffer mismatch
-/// if `quant` contains more than `params.n` coefficients.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
 pub fn secondary_inverse_transform_scan_with(
     backend: SimdBackend,
@@ -426,8 +349,6 @@ fn ist_4x4_simd<S: Simd>(
     clipped
 }
 
-/// The dequantized inputs of [`secondary_inverse_transform_quant_with`] into a
-/// `len`-sample `Dequant`.
 fn dequantized_inputs_with(
     backend: SimdBackend,
     quant: SecondaryQuant<'_>,
@@ -468,8 +389,6 @@ fn dequantized_inputs_with(
     Ok(coefs)
 }
 
-/// The checked shape, parameters and buffer of `params` with the primary
-/// scan and the § 7.15.3 clamp bound.
 fn validated(
     params: &SecondaryInverseTransform,
     len: usize,
@@ -510,10 +429,6 @@ fn validated(
     Ok((scan, 1i32 << (u32::from(bit_depth.bits()) + 7)))
 }
 
-/// Runs the kernel over the gathered `coefs` and writes `Dequant`: zero over
-/// its first `coded` entries and the output rows, with the outputs scattered
-/// into the top-left sub-block. Returns the written whole-row prefix.
-/// Adding 32768 maps the coefficients that fit in `i16` to `0..=65535`.
 fn transform_into_with(
     backend: SimdBackend,
     kernels: KernelSelection,
@@ -576,7 +491,6 @@ fn transform_into_with(
     len
 }
 
-/// The § 7.15.3 `Round2Signed(t, 7)` output clamped to `bound`.
 #[inline]
 fn clip<S: Simd>(simd: S, t: i32x8<S>, bound: i32) -> i32x8<S> {
     ((t + (1 << 6) + (t >> 31)) >> 7)
@@ -597,7 +511,6 @@ struct IstKernel {
     pairs: [[i16; 2 * IST_8X8_WIDTH]; IST_8X8_HEIGHT / 2],
 }
 
-/// Paired § 9.7 `Ist_8x8_Kernel` weights for the 48 raster-ordered outputs.
 static IST_8X8_PACKED: [[[IstKernel; STX_TYPES - 1]; IST_SET_SIZE_8X8]; 2] = {
     const EMPTY: IstKernel = IstKernel {
         layout: IstRaster::TaperedRows,
@@ -651,7 +564,6 @@ static IST_8X8_PACKED: [[[IstKernel; STX_TYPES - 1]; IST_SET_SIZE_8X8]; 2] = {
     kernels
 };
 
-/// Fills the unused raster positions of the § 7.15.3 output with zeros.
 fn raster_rows<S: Simd>(
     simd: S,
     layout: IstRaster,
@@ -688,8 +600,6 @@ fn raster_rows<S: Simd>(
     }
 }
 
-/// The § 9.7 4x4 kernel in raster output order, with adjacent input weights
-/// paired for the SIMD multiply-add. The row pass can store four pixels at once.
 static IST_4X4_PAIRS: [[[[i16; 2 * IST_4X4_WIDTH]; IST_4X4_HEIGHT / 2]; STX_TYPES - 1];
     IST_SET_SIZE_4X4] = pair_kernels(&IST_4X4_KERNEL, &STX_SCAN_ORDER_4X4);
 
@@ -718,14 +628,6 @@ const fn pair_kernels<
     out
 }
 
-/// Adds `coef * row` over the kernel rows of the nonzero input coefficients
-/// (an even count, zero padded) as `pmaddwd` pairs of adjacent rows, the sums
-/// in registers; NEON keeps 32 unpaired `smlal2` sums per pass and pairs them.
-///
-/// A coefficient inside `i16` (every 8-bit one) is one multiply-add operand;
-/// a `wide` coefficient `c` splits into `a = c >> 8` and `b = c & 255`, both
-/// inside `i16`, and the row sum takes `256 * sum(k * a) + sum(k * b)`, the
-/// same `i32` value.
 #[inline]
 fn accumulate_kernel_pairs<S: Simd, const W2: usize, const N: usize>(
     simd: S,
@@ -779,13 +681,8 @@ fn accumulate_kernel_pairs<S: Simd, const W2: usize, const N: usize>(
     }
 }
 
-/// [`accumulate_kernel_pairs`] of the 8x8 kernel in 32 lanes, the 48 sums
-/// in three 16-lane registers.
 #[cfg(target_arch = "x86_64")]
-#[expect(
-    clippy::inline_always,
-    reason = "must be compiled inside its caller's AVX-512 context"
-)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(crate) fn ist_8x8_sums_wide<S: Simd>(
     simd: S,
@@ -821,7 +718,6 @@ pub(crate) fn ist_8x8_sums_wide<S: Simd>(
     out
 }
 
-/// Whether `side` is a valid § 7.15.3 operating side: a power of two in `4..=32`.
 const fn is_valid_side(side: usize) -> bool {
     matches!(side, 4 | 8 | 16 | 32)
 }
@@ -836,26 +732,12 @@ mod tests {
     use super::*;
     use crate::coefficient_scan::coefficient_scan_order;
 
-    fn round2_signed_reference(value: i64, shift: u32) -> i64 {
-        let magnitude = value.unsigned_abs();
-        let rounded = if shift == 0 {
-            magnitude
-        } else {
-            (magnitude + (1u64 << (shift - 1))) >> shift
-        };
-        if value < 0 {
-            -(rounded as i64)
-        } else {
-            rounded as i64
-        }
-    }
-
-    fn params(
+    fn mk(
         w: usize,
         h: usize,
         n: usize,
         kernel: usize,
-        sec: usize,
+        sec_tx_type: usize,
         transpose: bool,
     ) -> SecondaryInverseTransform {
         SecondaryInverseTransform {
@@ -863,7 +745,7 @@ mod tests {
             h,
             n,
             kernel,
-            sec_tx_type: sec,
+            sec_tx_type,
             primary_scan_class: TransformClass::TwoD,
             transpose,
             bit_depth: BitDepth::Eight,
@@ -873,39 +755,43 @@ mod tests {
     #[expect(clippy::many_single_char_names)]
     fn reference(dequant: &mut [i32], p: &SecondaryInverseTransform) {
         let large = p.w >= 8 && p.h >= 8;
-        let (kernel_width, scan_bwl, scan_w) = if large {
+        let (kw, sbwl, sw) = if large {
             (IST_8X8_WIDTH, 3u32, 8usize)
         } else {
             (IST_4X4_WIDTH, 2u32, 4usize)
         };
         let mut scan = [0u16; 32 * 32];
-        let scan = &mut scan[..p.w * p.h];
-        coefficient_scan_order(p.w, p.h, p.primary_scan_class, scan).unwrap();
+        coefficient_scan_order(p.w, p.h, p.primary_scan_class, &mut scan[..p.w * p.h]).unwrap();
         let coefs: Vec<i64> = scan[..p.n]
             .iter()
             .map(|&pos| i64::from(dequant[pos as usize]))
             .collect();
         dequant.fill(0);
-        let stx = p.sec_tx_type - 1;
-        let bound = 1i64 << (u32::from(p.bit_depth.bits()) + 7);
-        for i in 0..kernel_width {
-            let mut t = 0i64;
-            for (j, &c) in coefs.iter().enumerate() {
-                let weight = if large {
-                    IST_8X8_KERNEL[p.kernel][stx][j][i]
-                } else {
-                    IST_4X4_KERNEL[p.kernel][stx][j][i]
-                };
-                t += c * i64::from(weight);
-            }
-            let v = round2_signed_reference(t, 7).clamp(-bound, bound - 1) as i32;
+        let (stx, bound) = (
+            p.sec_tx_type - 1,
+            1i64 << (u32::from(p.bit_depth.bits()) + 7),
+        );
+        for i in 0..kw {
+            let t: i64 = coefs
+                .iter()
+                .enumerate()
+                .map(|(j, &c)| {
+                    c * i64::from(if large {
+                        IST_8X8_KERNEL[p.kernel][stx][j][i]
+                    } else {
+                        IST_4X4_KERNEL[p.kernel][stx][j][i]
+                    })
+                })
+                .sum();
+            let mag = (t.unsigned_abs() + 64) >> 7;
+            let v =
+                (if t < 0 { -(mag as i64) } else { mag as i64 }).clamp(-bound, bound - 1) as i32;
             let pos = if large {
                 STX_SCAN_ORDER_8X8[STX_SCAN_MAP[p.kernel][stx][i] as usize]
             } else {
                 STX_SCAN_ORDER_4X4[i]
             };
-            let x = pos & (scan_w - 1);
-            let y = pos >> scan_bwl;
+            let (x, y) = (pos & (sw - 1), pos >> sbwl);
             dequant[if p.transpose {
                 x * p.w + y
             } else {
@@ -914,68 +800,44 @@ mod tests {
         }
     }
 
-    fn assert_matches_reference<const N: usize>(base: [i32; N], p: &SecondaryInverseTransform) {
-        let mut produced = base;
-        secondary_inverse_transform(&mut produced, p).unwrap();
-        let mut expected = base;
-        reference(&mut expected, p);
-        assert_eq!(produced, expected);
+    fn check_ref<const N: usize>(base: [i32; N], p: &SecondaryInverseTransform) {
+        let (mut got, mut exp) = (base, base);
+        secondary_inverse_transform(&mut got, p).unwrap();
+        reference(&mut exp, p);
+        assert_eq!(got, exp);
     }
 
     #[test]
-    fn small_4x4_matches_independent_reference() {
-        let base: [i32; 16] = core::array::from_fn(|i| (i as i32 - 7) * 11);
-        assert_matches_reference(base, &params(4, 4, IST_4X4_HEIGHT, 3, 2, false));
-    }
+    fn secondary_transform_matches_reference_extremes_and_backends() {
+        let mut dc = [0i32; 16];
+        dc[0] = 128;
+        secondary_inverse_transform(&mut dc, &mk(4, 4, IST_4X4_HEIGHT, 0, 1, false)).unwrap();
+        assert_eq!((dc[0], dc[1], dc[4]), (102, -45, -53));
+        let mut clr = [0i32; 16];
+        clr[15] = 4096;
+        secondary_inverse_transform(&mut clr, &mk(4, 4, IST_4X4_HEIGHT, 0, 1, false)).unwrap();
+        assert_eq!(clr[15], 0);
 
-    #[test]
-    fn small_4x4_transpose_swaps_output_axes() {
-        let base: [i32; 16] = core::array::from_fn(|i| (i as i32) * 5 - 30);
-        let p_plain = params(4, 4, IST_4X4_HEIGHT, 1, 1, false);
-        let p_transposed = params(4, 4, IST_4X4_HEIGHT, 1, 1, true);
-        assert_matches_reference(base, &p_plain);
-        assert_matches_reference(base, &p_transposed);
+        let b16: [i32; 16] = core::array::from_fn(|i| (i as i32) * 5 - 30);
+        let (p_plain, p_tr) = (
+            mk(4, 4, IST_4X4_HEIGHT, 1, 1, false),
+            mk(4, 4, IST_4X4_HEIGHT, 1, 1, true),
+        );
+        check_ref(b16, &p_plain);
+        check_ref(b16, &p_tr);
+        let (mut r0, mut r1) = (b16, b16);
+        secondary_inverse_transform(&mut r0, &p_plain).unwrap();
+        secondary_inverse_transform(&mut r1, &p_tr).unwrap();
+        assert_ne!(r0, r1);
+        let p_horiz = SecondaryInverseTransform {
+            primary_scan_class: TransformClass::Horizontal,
+            ..p_plain
+        };
+        check_ref(b16, &p_horiz);
+        let mut r2 = b16;
+        secondary_inverse_transform(&mut r2, &p_horiz).unwrap();
+        assert_ne!(r0, r2);
 
-        let mut plain = base;
-        secondary_inverse_transform(&mut plain, &p_plain).unwrap();
-        let mut transposed = base;
-        secondary_inverse_transform(&mut transposed, &p_transposed).unwrap();
-        assert_ne!(plain, transposed);
-    }
-
-    #[test]
-    fn input_scan_class_selects_gather_order() {
-        let base: [i32; 16] = core::array::from_fn(|i| (i as i32 + 1) * 3);
-        let two_d = params(4, 4, IST_4X4_HEIGHT, 2, 1, false);
-        let mut horizontal = two_d;
-        horizontal.primary_scan_class = TransformClass::Horizontal;
-
-        let mut produced_two_d = base;
-        secondary_inverse_transform(&mut produced_two_d, &two_d).unwrap();
-        let mut produced_horizontal = base;
-        secondary_inverse_transform(&mut produced_horizontal, &horizontal).unwrap();
-
-        assert_ne!(produced_two_d, produced_horizontal);
-        assert_matches_reference(base, &horizontal);
-    }
-
-    #[test]
-    fn secondary_transform_clears_coefficients_outside_the_support_region() {
-        let mut dequant = [0i32; 16];
-        dequant[15] = 4096;
-        secondary_inverse_transform(&mut dequant, &params(4, 4, IST_4X4_HEIGHT, 0, 1, false))
-            .unwrap();
-        assert_eq!(dequant[15], 0);
-    }
-
-    #[test]
-    fn large_8x8_matches_independent_reference() {
-        let base: [i32; 64] = core::array::from_fn(|i| (i as i32 % 9 - 4) * 13);
-        assert_matches_reference(base, &params(8, 8, IST_8X8_HEIGHT, 7, 3, false));
-    }
-
-    #[test]
-    fn paired_kernel_rows_match_the_reference_at_both_depths() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move || {
             state ^= state << 13;
@@ -983,16 +845,20 @@ mod tests {
             state ^= state << 17;
             (state >> 40) as i32 - (1 << 23)
         };
-        for (bit_depth, range) in [(BitDepth::Eight, 8), (BitDepth::Ten, 6)] {
+        for (bd, range) in [(BitDepth::Eight, 8), (BitDepth::Ten, 6)] {
             for kernel in 0..IST_SET_SIZE_8X8 {
                 for sec in 1..STX_TYPES {
                     for transpose in [false, true] {
                         for shift in [range, range + 3] {
                             let base: [i32; 64] = core::array::from_fn(|_| next() >> shift);
                             for n in [IST_8X8_HEIGHT, 20, 7] {
-                                let mut p = params(8, 8, n, kernel, sec, transpose);
-                                p.bit_depth = bit_depth;
-                                assert_matches_reference(base, &p);
+                                check_ref(
+                                    base,
+                                    &SecondaryInverseTransform {
+                                        bit_depth: bd,
+                                        ..mk(8, 8, n, kernel, sec, transpose)
+                                    },
+                                );
                             }
                         }
                     }
@@ -1000,164 +866,121 @@ mod tests {
             }
             for (kernel, sec) in [(0, 1), (5, 2), (10, 3)] {
                 let small: [i32; 16] = core::array::from_fn(|_| next() >> (range + (next() & 3)));
-                let mut p = params(4, 4, IST_4X4_HEIGHT, kernel, sec, true);
-                p.bit_depth = bit_depth;
-                assert_matches_reference(small, &p);
+                check_ref(
+                    small,
+                    &SecondaryInverseTransform {
+                        bit_depth: bd,
+                        ..mk(4, 4, IST_4X4_HEIGHT, kernel, sec, true)
+                    },
+                );
             }
         }
-    }
-
-    #[test]
-    fn large_8x8_reduced_height_uses_only_n_inputs() {
-        let base: [i32; 64] = core::array::from_fn(|i| (i as i32 % 5 - 2) * 7);
-        assert_matches_reference(base, &params(8, 8, 20, 2, 1, false));
-    }
-
-    #[test]
-    fn rejects_invalid_shape_buffer_and_params() {
-        let mut nine = [0i32; 9];
-        assert!(matches!(
-            secondary_inverse_transform(&mut nine, &params(3, 3, 8, 0, 1, false)),
-            Err(ReconError::InvalidParameter { .. })
-        ));
-        let mut short = [0i32; 15];
-        assert!(matches!(
-            secondary_inverse_transform(&mut short, &params(4, 4, 8, 0, 1, false)),
-            Err(ReconError::BufferLengthMismatch { .. })
-        ));
-        let mut block = [0i32; 16];
-        assert!(matches!(
-            secondary_inverse_transform(&mut block, &params(4, 4, 9, 0, 1, false)),
-            Err(ReconError::InvalidParameter { .. })
-        ));
-        assert!(matches!(
-            secondary_inverse_transform(&mut block, &params(4, 4, 8, 0, 0, false)),
-            Err(ReconError::InvalidParameter { .. })
-        ));
-        assert!(matches!(
-            secondary_inverse_transform(&mut block, &params(4, 4, 8, 14, 1, false)),
-            Err(ReconError::InvalidParameter { .. })
-        ));
-        assert_eq!(block, [0i32; 16]);
-    }
-
-    #[test]
-    fn is_total_for_extreme_coefficients() {
-        for &(w, h, n, kernel) in &[
+        for (w, h, n, k) in [
             (4usize, 4usize, IST_4X4_HEIGHT, 13usize),
             (32, 32, IST_8X8_HEIGHT, 0),
         ] {
-            let mut max_block = vec![i32::MAX; w * h];
-            secondary_inverse_transform(&mut max_block, &params(w, h, n, kernel, 3, true)).unwrap();
-            let mut min_block = vec![i32::MIN; w * h];
-            secondary_inverse_transform(&mut min_block, &params(w, h, n, kernel, 3, false))
+            secondary_inverse_transform(&mut vec![i32::MAX; w * h], &mk(w, h, n, k, 3, true))
+                .unwrap();
+            secondary_inverse_transform(&mut vec![i32::MIN; w * h], &mk(w, h, n, k, 3, false))
                 .unwrap();
         }
-    }
+        assert!(matches!(
+            secondary_inverse_transform(&mut [0; 9], &mk(3, 3, 8, 0, 1, false)),
+            Err(ReconError::InvalidParameter { .. })
+        ));
+        assert!(matches!(
+            secondary_inverse_transform(&mut [0; 15], &mk(4, 4, 8, 0, 1, false)),
+            Err(ReconError::BufferLengthMismatch { .. })
+        ));
+        let mut blk = [0i32; 16];
+        for bad in [
+            mk(4, 4, 9, 0, 1, false),
+            mk(4, 4, 8, 0, 0, false),
+            mk(4, 4, 8, 14, 1, false),
+        ] {
+            assert!(matches!(
+                secondary_inverse_transform(&mut blk, &bad),
+                Err(ReconError::InvalidParameter { .. })
+            ));
+        }
+        assert_eq!(blk, [0; 16]);
 
-    #[test]
-    fn small_4x4_dc_only_matches_hand_computed_kernel_values() {
-        let mut dequant = [0i32; 16];
-        dequant[0] = 128; // scan position 0 is the DC for a 4x4 2D scan
-        secondary_inverse_transform(&mut dequant, &params(4, 4, IST_4X4_HEIGHT, 0, 1, false))
-            .unwrap();
-        assert_eq!(dequant[0], 102); // (128*102 + 64) >> 7 = 102
-        assert_eq!(dequant[1], -45); // -((128*45 + 64) >> 7) = -45
-        assert_eq!(dequant[4], -53); // -((128*53 + 64) >> 7) = -53
-    }
-
-    #[test]
-    fn typed_backend_variants_match_compatibility_routes() {
-        use splot_core::simd::{SimdPolicy, resolve_backend};
-
-        let resolved = resolve_backend(SimdPolicy::Auto).expect("auto backend");
-        for (w, h, n, kernel, transpose) in [
+        let resolved =
+            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap();
+        let (backend, kernels) = (resolved.backend(), KernelSelection::of(resolved));
+        for (w, h, n, k, tr) in [
             (4usize, 4usize, 8usize, 0usize, false),
             (8, 8, 24, 3, true),
             (16, 8, 32, 5, false),
         ] {
-            let p = params(w, h, n, kernel, 2, transpose);
-            let dequant_init: Vec<i32> = (0..w * h).map(|i| (i as i32 * 53) - 310).collect();
+            let p = mk(w, h, n, k, 2, tr);
+            let init: Vec<i32> = (0..w * h).map(|i| (i as i32 * 53) - 310).collect();
             let quant: Vec<i32> = (0..(w * h).min(36))
                 .map(|i| (i as i32 * 19) - 100)
                 .collect();
-            let coded = (w * h).min(w * 2);
-            let quantizers = (96, 144, 2);
-
-            let mut c_full = dequant_init.clone();
-            secondary_inverse_transform(&mut c_full, &p).unwrap();
-            let mut c_pref = dequant_init.clone();
-            let c_pref_len = secondary_inverse_transform_prefix_with(
+            let (coded, qz) = ((w * h).min(w * 2), (96, 144, 2));
+            let (mut cf, mut tf, mut cp, mut tp, mut cq, mut tq, mut cr, mut tr8) = (
+                init.clone(),
+                init.clone(),
+                init.clone(),
+                init.clone(),
+                vec![0; w * h],
+                vec![0; w * h],
+                [0; 64],
+                [0; 64],
+            );
+            secondary_inverse_transform(&mut cf, &p).unwrap();
+            secondary_inverse_transform_with(backend, kernels, &mut tf, &p).unwrap();
+            let cl = secondary_inverse_transform_prefix_with(
                 crate::test_backend(),
                 KernelSelection::default(),
-                &mut c_pref,
+                &mut cp,
                 coded,
                 &p,
             )
             .unwrap();
-            let mut c_q = vec![0i32; w * h];
-            let c_q_len = secondary_inverse_transform_quant_with(
+            let tl = secondary_inverse_transform_prefix_with(backend, kernels, &mut tp, coded, &p)
+                .unwrap();
+            let cql = secondary_inverse_transform_quant_with(
                 crate::test_backend(),
                 KernelSelection::default(),
                 SecondaryQuant::Raster(&quant),
-                quantizers,
+                qz,
                 &p,
-                SecondaryOutput::Full(&mut c_q),
+                SecondaryOutput::Full(&mut cq),
             )
             .unwrap();
-            let mut c_rows = [0i32; 64];
-            let c_r_len = if w >= 16 {
-                secondary_inverse_transform_quant_with(
-                    crate::test_backend(),
-                    KernelSelection::default(),
-                    SecondaryQuant::Raster(&quant),
-                    quantizers,
-                    &p,
-                    SecondaryOutput::Rows8(&mut c_rows),
-                )
-                .unwrap()
-            } else {
-                0
-            };
-
-            let (backend, kernels) = (resolved.backend(), KernelSelection::of(resolved));
-            let mut t_full = dequant_init.clone();
-            secondary_inverse_transform_with(backend, kernels, &mut t_full, &p).unwrap();
-
-            let mut t_pref = dequant_init.clone();
-            let t_pref_len =
-                secondary_inverse_transform_prefix_with(backend, kernels, &mut t_pref, coded, &p)
-                    .unwrap();
-
-            let mut t_q = vec![0i32; dequant_init.len()];
-            let t_q_len = secondary_inverse_transform_quant_with(
+            let tql = secondary_inverse_transform_quant_with(
                 backend,
                 kernels,
                 SecondaryQuant::Raster(&quant),
-                quantizers,
+                qz,
                 &p,
-                SecondaryOutput::Full(&mut t_q),
+                SecondaryOutput::Full(&mut tq),
             )
             .unwrap();
-
-            let mut t_rows = [0i32; 64];
-            let t_r_len = if p.w >= 16 {
-                secondary_inverse_transform_quant_with(
+            assert_eq!((tf, tl, tp, tql, tq), (cf, cl, cp, cql, cq));
+            if w >= 16 {
+                let crl = secondary_inverse_transform_quant_with(
+                    crate::test_backend(),
+                    KernelSelection::default(),
+                    SecondaryQuant::Raster(&quant),
+                    qz,
+                    &p,
+                    SecondaryOutput::Rows8(&mut cr),
+                )
+                .unwrap();
+                let trl = secondary_inverse_transform_quant_with(
                     backend,
                     kernels,
                     SecondaryQuant::Raster(&quant),
-                    quantizers,
+                    qz,
                     &p,
-                    SecondaryOutput::Rows8(&mut t_rows),
+                    SecondaryOutput::Rows8(&mut tr8),
                 )
-                .unwrap()
-            } else {
-                0
-            };
-            assert_eq!(t_full, c_full);
-            assert_eq!((t_pref_len, t_pref), (c_pref_len, c_pref));
-            assert_eq!((t_q_len, t_q), (c_q_len, c_q));
-            assert_eq!((t_r_len, t_rows), (c_r_len, c_rows));
+                .unwrap();
+                assert_eq!((trl, tr8), (crl, cr));
+            }
         }
     }
 }
