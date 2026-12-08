@@ -801,13 +801,6 @@ mod paired {
     const SLOTS: usize = WIENER_NS_LUMA_COEFFS + 1;
     type Row = [u8; STAGE_STRIDE];
 
-    #[inline]
-    fn at(row: &Row, x: usize) -> &[u8; LANES] {
-        row.get(x..)
-            .and_then(<[u8]>::first_chunk::<LANES>)
-            .unwrap_or(&[0; LANES])
-    }
-
     #[allow(
         clippy::inline_always,
         reason = "the row kernel must inline into its row loop"
@@ -820,13 +813,18 @@ mod paired {
         weight: &impl Fn(usize, usize) -> i16x8<S>,
     ) -> u8x16<S> {
         let x = x.min(STAGE_STRIDE - REACH);
+        let window: [&[u8; REACH]; 9] = rows.each_ref().map(|row| {
+            row.get(x..)
+                .and_then(<[u8]>::first_chunk::<REACH>)
+                .unwrap_or(&[0; REACH])
+        });
         let load = |dy: isize, dx: isize| {
+            let row = window[R.wrapping_add_signed(dy)];
             u8x16::load_array_ref(
                 simd,
-                at(
-                    &rows[R.wrapping_add_signed(dy)],
-                    x + R.wrapping_add_signed(dx),
-                ),
+                row[R.wrapping_add_signed(dx)..]
+                    .first_chunk::<LANES>()
+                    .unwrap_or(&[0; LANES]),
             )
         };
         let mut groups = [i16x8::splat(simd, 0); 8];
@@ -944,6 +942,9 @@ mod paired {
         x: usize,
         weight: &impl Fn(usize, usize) -> i16x8<S>,
     ) -> bool {
+        let weights: [[i16x8<S>; 2]; SLOTS] =
+            core::array::from_fn(|slot| [weight(slot, 0), weight(slot, 1)]);
+        let weight = |slot: usize, half: usize| weights[slot][half];
         for r in first..end {
             let (Some(rows), Some(target)) = (
                 group.get(r - first..).and_then(<[Row]>::first_chunk::<9>),
@@ -953,7 +954,7 @@ mod paired {
             ) else {
                 return false;
             };
-            O::store16(simd, filter_row(simd, rows, x, weight), target);
+            O::store16(simd, filter_row(simd, rows, x, &weight), target);
         }
         true
     }
