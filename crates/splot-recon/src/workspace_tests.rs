@@ -98,6 +98,60 @@ fn workspace_rejects_invalid_geometry_and_out_of_range_samples() {
 }
 
 #[test]
+fn residual_blocks_clipped_by_the_frame_edge_add_column_aligned() {
+    fn check<T: ReconSample>(bd: BitDepth, base: u16) {
+        let max = i32::from(bd.max_sample());
+        let residual_at = |r: usize, c: usize| (r as i32 * 7 + c as i32 * 3) % 41 - 20;
+        for (frame, log2, adjusted) in [(12, 4, false), (20, 5, false), (40, 6, true)] {
+            let fi = info(bd, PixelFormat::Monochrome, frame, frame);
+            let mut ws =
+                CurrentFrameWorkspace::<T>::new(fi, T::try_from_u16(base).unwrap()).unwrap();
+            let side = 1usize << log2;
+            let src = if adjusted { side / 2 } else { side };
+            let residual: Vec<i32> = (0..src * src)
+                .map(|i| residual_at(i / src, i % src))
+                .collect();
+            let mut s = CurrentFrameSurface::Frame(&mut ws);
+            let size = block(log2, log2);
+            if adjusted {
+                s.add_adjusted_residual_rect_block_with(
+                    crate::test_backend(),
+                    PlaneId::Y,
+                    0,
+                    0,
+                    size,
+                    &residual,
+                )
+                .unwrap();
+            } else {
+                s.add_residual_rect_block_with(
+                    crate::test_backend(),
+                    PlaneId::Y,
+                    0,
+                    0,
+                    size,
+                    &residual,
+                )
+                .unwrap();
+            }
+            for r in 0..frame {
+                for c in 0..frame {
+                    let (sr, sc) = if adjusted { (r / 2, c / 2) } else { (r, c) };
+                    let expected = (i32::from(base) + residual_at(sr, sc)).clamp(0, max) as u16;
+                    assert_eq!(
+                        ws.reconstructed_sample(PlaneId::Y, c, r).unwrap().to_u16(),
+                        expected,
+                        "{bd:?} frame {frame} block {side} at ({c}, {r})"
+                    );
+                }
+            }
+        }
+    }
+    check::<u8>(BitDepth::Eight, 128);
+    check::<u16>(BitDepth::Ten, 512);
+}
+
+#[test]
 fn surfaces_frame_rect_and_owned_rect_support_writes_and_residuals() {
     let fi = info(BitDepth::Eight, PixelFormat::Yuv420, 16, 16);
     let mut ws = CurrentFrameWorkspace::<u8>::new(fi, 10).unwrap();

@@ -255,10 +255,11 @@ pub(crate) fn add_residual_rows_in_place_with<T: ReconSample>(
 ) {
     macro_rules! run_rows {
         ($simd:expr, $samples:expr, $add_row:expr) => {{
+            let width = width.min(source_stride << width_shift);
             let mut duplicated = [0i32; 64];
             if width_shift == 0 {
                 for row in 0..height {
-                    let src = &residual[(row >> height_shift) * source_stride..][..source_stride];
+                    let src = &residual[(row >> height_shift) * source_stride..][..width];
                     let target_start = base + row * stride;
                     $add_row(src, &mut $samples[target_start..target_start + width]);
                 }
@@ -274,12 +275,15 @@ pub(crate) fn add_residual_rows_in_place_with<T: ReconSample>(
                     );
                     let target_start = base + row * stride;
                     $add_row(
-                        &duplicated,
+                        &duplicated[..width],
                         &mut $samples[target_start..target_start + width],
                     );
                     if height_shift != 0 && row + 1 < height {
                         let next_start = base + (row + 1) * stride;
-                        $add_row(&duplicated, &mut $samples[next_start..next_start + width]);
+                        $add_row(
+                            &duplicated[..width],
+                            &mut $samples[next_start..next_start + width],
+                        );
                         row += 2;
                     } else {
                         row += 1;
