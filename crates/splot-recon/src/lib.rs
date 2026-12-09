@@ -195,7 +195,8 @@ pub use optflow::{
 pub use pc_wiener::{
     PC_WIENER_CLASSIFY_READ_RADIUS, PC_WIENER_FILTER_TAP_RADIUS, PC_WIENER_FULL_CLASSES,
     PC_WIENER_LUT_CLASSES, PcWienerClassifyParams, PcWienerClassifyScratch, PcWienerFilter,
-    PcWienerTxSkipRun, pc_wiener_classify_grid_padded_classes_into_with,
+    PcWienerTxSkipRun, pc_wiener_classify_grid_padded_classes_clamped_into_with,
+    pc_wiener_classify_grid_padded_classes_into_with, pc_wiener_filter_block_padded_clamped_with,
     pc_wiener_filter_block_padded_with, pc_wiener_filter_set_index, pc_wiener_subclass_table,
     transpose4,
 };
@@ -240,12 +241,16 @@ pub use wide_kernels::KernelSelection;
 pub use wienerns_chroma_filter::{
     WIENER_NS_CHROMA_COEFFS, WIENER_NS_CHROMA_TAP_RADIUS, WIENER_NS_CONFIG_UV,
     WienerNsChromaFilter, WienerNsChromaLumaWindow, WienerNsChromaScratch,
-    wiener_ns_chroma_luma_window_with, wiener_ns_filter_chroma_block_padded_into_with,
+    wiener_ns_chroma_luma_window_clamped_with, wiener_ns_chroma_luma_window_with,
+    wiener_ns_filter_chroma_block_padded_into_with,
+    wiener_ns_filter_chroma_block_padded_with_luma_ds_clamped_into_with,
     wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with,
 };
 pub use wienerns_filter::{
     WIENER_NS_CONFIG_Y_PAIRS, WIENER_NS_LUMA_COEFFS, WIENER_NS_LUMA_TAP_RADIUS, WienerNsLumaFilter,
-    WienerNsLumaScratch, wiener_ns_filter_luma_block_padded_cells_into_with,
+    WienerNsLumaScratch, wiener_ns_filter_luma_block_padded_cells_clamped_into_with,
+    wiener_ns_filter_luma_block_padded_cells_into_with,
+    wiener_ns_filter_luma_block_padded_clamped_into_with,
     wiener_ns_filter_luma_block_padded_into_with,
 };
 pub use workspace::{

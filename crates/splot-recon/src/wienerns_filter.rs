@@ -207,7 +207,26 @@ pub fn wiener_ns_filter_luma_block_padded_into_with<T: ReconSample>(
         .subclasses
         .map_or(LumaSubclassLayout::Uniform, LumaSubclassLayout::Samples);
     wiener_ns_filter_luma_block_padded_layout_into(
-        backend, output, params, source, subclasses, scratch,
+        backend, output, params, source, subclasses, scratch, true,
+    )
+}
+
+/// [`wiener_ns_filter_luma_block_padded_into_with`] for decoder-owned planes whose samples are already clamped to `params.bit_depth`.
+/// # Errors
+/// Returns an error on invalid parameters, geometry, or storage.
+#[inline]
+pub fn wiener_ns_filter_luma_block_padded_clamped_into_with<T: ReconSample>(
+    backend: SimdBackend,
+    output: &mut [T],
+    params: &WienerNsLumaFilter<'_>,
+    source: (&[&[T]], usize),
+    scratch: &mut WienerNsLumaScratch,
+) -> Result<()> {
+    let subclasses = params
+        .subclasses
+        .map_or(LumaSubclassLayout::Uniform, LumaSubclassLayout::Samples);
+    wiener_ns_filter_luma_block_padded_layout_into(
+        backend, output, params, source, subclasses, scratch, false,
     )
 }
 
@@ -252,6 +271,33 @@ pub fn wiener_ns_filter_luma_block_padded_cells_into_with<T: ReconSample>(
             cols: params.width.div_ceil(4),
         },
         scratch,
+        true,
+    )
+}
+
+/// [`wiener_ns_filter_luma_block_padded_cells_into_with`] for decoder-owned planes whose samples are already clamped to `params.bit_depth`.
+/// # Errors
+/// Returns an error on invalid parameters, geometry, or storage.
+#[inline]
+pub fn wiener_ns_filter_luma_block_padded_cells_clamped_into_with<T: ReconSample>(
+    backend: SimdBackend,
+    output: &mut [T],
+    params: &WienerNsLumaFilter<'_>,
+    source: (&[&[T]], usize),
+    cell_subclasses: &[u8],
+    scratch: &mut WienerNsLumaScratch,
+) -> Result<()> {
+    wiener_ns_filter_luma_block_padded_layout_into(
+        backend,
+        output,
+        params,
+        source,
+        LumaSubclassLayout::Cells {
+            values: cell_subclasses,
+            cols: params.width.div_ceil(4),
+        },
+        scratch,
+        false,
     )
 }
 
@@ -303,8 +349,17 @@ fn wiener_ns_filter_luma_block_padded_layout_into<T: ReconSample>(
     source: (&[&[T]], usize),
     subclasses: LumaSubclassLayout<'_>,
     scratch: &mut WienerNsLumaScratch,
+    validate_samples: bool,
 ) -> Result<()> {
-    let context = prepare_luma_padded(backend, output.len(), params, source, subclasses, scratch)?;
+    let context = prepare_luma_padded(
+        backend,
+        output.len(),
+        params,
+        source,
+        subclasses,
+        scratch,
+        validate_samples,
+    )?;
     filter_padded_luma_rows_in_range(
         backend,
         output,
@@ -326,6 +381,7 @@ fn prepare_luma_padded<T: ReconSample>(
     source: (&[&[T]], usize),
     subclasses: LumaSubclassLayout<'_>,
     scratch: &mut WienerNsLumaScratch,
+    validate_samples: bool,
 ) -> Result<PreparedLumaFilter> {
     validate_sample_type::<T>(params.bit_depth)?;
     let sample_count = validate_luma_params(output_len, params)?;
@@ -384,7 +440,7 @@ fn prepare_luma_padded<T: ReconSample>(
             params.width,
             params.height,
         );
-    if !eight_bit && T::MAX_VALUE > max_sample {
+    if validate_samples && !eight_bit && T::MAX_VALUE > max_sample {
         let mut checked_until = 0;
         for index in 0..padded_rows {
             let row = padded_row(source, index, padded_width)?;
@@ -417,7 +473,15 @@ fn wiener_ns_filter_luma_block_padded_layout_u8_into<T: ReconSample>(
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
     validate_sample_type::<u8>(params.bit_depth)?;
-    let context = prepare_luma_padded(backend, output.len(), params, source, subclasses, scratch)?;
+    let context = prepare_luma_padded(
+        backend,
+        output.len(),
+        params,
+        source,
+        subclasses,
+        scratch,
+        true,
+    )?;
     macro_rules! filter_source {
         ($cast:expr) => {
             filter_padded_luma_rows_simd(

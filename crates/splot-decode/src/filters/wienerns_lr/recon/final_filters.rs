@@ -19,11 +19,16 @@ use splot_recon::{
     ReconError, ReconSample, Result as ReconResult, WIENER_NS_CHROMA_COEFFS,
     WIENER_NS_CHROMA_TAP_RADIUS, WIENER_NS_LUMA_COEFFS, WIENER_NS_LUMA_TAP_RADIUS,
     WienerNsChromaFilter, WienerNsChromaScratch, WienerNsLumaFilter, WienerNsLumaScratch,
-    pc_wiener_classify_grid_padded_classes_into_with, pc_wiener_filter_block_padded_with,
-    pc_wiener_filter_set_index, pc_wiener_subclass_table, wiener_ns_chroma_luma_window_with,
-    wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with,
-    wiener_ns_filter_luma_block_padded_cells_into_with,
-    wiener_ns_filter_luma_block_padded_into_with,
+    pc_wiener_classify_grid_padded_classes_clamped_into_with,
+    pc_wiener_filter_block_padded_clamped_with, pc_wiener_filter_set_index,
+    pc_wiener_subclass_table, wiener_ns_chroma_luma_window_clamped_with,
+    wiener_ns_filter_chroma_block_padded_with_luma_ds_clamped_into_with,
+    wiener_ns_filter_luma_block_padded_cells_clamped_into_with,
+    wiener_ns_filter_luma_block_padded_clamped_into_with,
+};
+#[cfg(test)]
+use splot_recon::{
+    pc_wiener_filter_block_padded_with, wiener_ns_filter_luma_block_padded_cells_into_with,
 };
 
 thread_local! {
@@ -1370,7 +1375,7 @@ impl StripeChain<'_> {
                             )
                             .map_err(lr_window_error)?;
                             let luma_rows = &luma_window.rows[..luma_window.len];
-                            let _ = wiener_ns_chroma_luma_window_with(
+                            let _ = wiener_ns_chroma_luma_window_clamped_with(
                                 backend,
                                 &params.luma_window(),
                                 luma_rows,
@@ -1383,7 +1388,7 @@ impl StripeChain<'_> {
                     } else {
                         &[]
                     };
-                    wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(
+                    wiener_ns_filter_chroma_block_padded_with_luma_ds_clamped_into_with(
                         backend,
                         output,
                         &params,
@@ -1502,8 +1507,10 @@ impl StripeChain<'_> {
                                 filter_set_index,
                                 subclasses,
                             };
-                            pc_wiener_filter_block_padded_with(backend, output, &params, source)
-                                .map_err(lr_window_error)
+                            pc_wiener_filter_block_padded_clamped_with(
+                                backend, output, &params, source,
+                            )
+                            .map_err(lr_window_error)
                         }
                         LumaLrKind::WienerNonsep {
                             num_classes,
@@ -1533,10 +1540,12 @@ impl StripeChain<'_> {
                             };
                             with_reusable_scratch(&WIENER_NS_LUMA_SCRATCH, |scratch| match cell_map
                             {
-                                Some(cells) => wiener_ns_filter_luma_block_padded_cells_into_with(
-                                    backend, output, &params, source, cells, scratch,
-                                ),
-                                None => wiener_ns_filter_luma_block_padded_into_with(
+                                Some(cells) => {
+                                    wiener_ns_filter_luma_block_padded_cells_clamped_into_with(
+                                        backend, output, &params, source, cells, scratch,
+                                    )
+                                }
+                                None => wiener_ns_filter_luma_block_padded_clamped_into_with(
                                     backend, output, &params, source, scratch,
                                 ),
                             })
@@ -1652,7 +1661,7 @@ impl StripeChain<'_> {
             tile_end_y,
         };
         with_reusable_scratch(&PC_WIENER_CLASSIFY_SCRATCH, |scratch| {
-            pc_wiener_classify_grid_padded_classes_into_with::<T, _>(
+            pc_wiener_classify_grid_padded_classes_clamped_into_with::<T, _>(
                 backend,
                 &params,
                 cell_cols,
