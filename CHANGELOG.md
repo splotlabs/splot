@@ -2,6 +2,82 @@
 
 ## Unreleased
 
+## [0.4.0](https://github.com/splotlabs/splot/compare/v0.3.0...v0.4.0) - 2026-12-09
+
+### Added
+
+- *(encode)* add bridge frame encoding behind Config::bridge_frames ([#2274](https://github.com/splotlabs/splot/pull/2274))
+- *(encode)* add per-frame resize schedule with scaled references ([#2258](https://github.com/splotlabs/splot/pull/2258))
+- *(encode)* add Backward Reference Update (BRU) encoder support ([#2256](https://github.com/splotlabs/splot/pull/2256))
+- *(encode)* add mid-stream sequence change and seq_header_id plumbing ([#2251](https://github.com/splotlabs/splot/pull/2251))
+- *(encode)* add multistream Annex B muxer and splot mux CLI ([#2248](https://github.com/splotlabs/splot/pull/2248))
+- *(encode)* add frequency-domain Wiener pre-denoiser for film grain ([#2246](https://github.com/splotlabs/splot/pull/2246))
+- *(encode)* add single-stream extended_layer and single-mode atlas OBU ([#2245](https://github.com/splotlabs/splot/pull/2245))
+- *(encode)* repack temporal-layer hidden frames and widen order_hint_bits ([#2243](https://github.com/splotlabs/splot/pull/2243))
+- *(encode)* add per-frame film grain slot updates via fgm_id 0..7 ([#2244](https://github.com/splotlabs/splot/pull/2244))
+- *(encode)* add two-layer embedded quality scalability behind embedded_layers ([#2242](https://github.com/splotlabs/splot/pull/2242))
+- *(encode)* add film grain block size, overlap and restricted-range modes ([#2240](https://github.com/splotlabs/splot/pull/2240))
+- *(encode)* emit local LCR and OPS OBUs behind layer_records ([#2236](https://github.com/splotlabs/splot/pull/2236))
+- *(encode)* signal the Annex E decoder model behind Config::decoder_model ([#2100](https://github.com/splotlabs/splot/pull/2100))
+- *(encode)* add extended segmentation, SKIP/GLOBALMV, temporal update, and per-segment QM ([#2272](https://github.com/splotlabs/splot/pull/2272))
+- *(encode)* emit user quantizer matrices in OBU_QUANTIZATION_MATRIX ([#2247](https://github.com/splotlabs/splot/pull/2247))
+- *(encode)* fit the film grain model to the source noise ([#2234](https://github.com/splotlabs/splot/pull/2234))
+- *(encode)* code restricted prediction switch frames behind switch_type 2 ([#2233](https://github.com/splotlabs/splot/pull/2233))
+- *(encode)* add per-frame fast in-loop filter search behind fast_filter_search ([#2303](https://github.com/splotlabs/splot/pull/2303))
+- *(encode)* add open-loop adaptive partition depth floor behind hme_depth_floor ([#2304](https://github.com/splotlabs/splot/pull/2304))
+- *(encode)* add early inter-skip breakout behind skip_early_breakout ([#2302](https://github.com/splotlabs/splot/pull/2302))
+- *(encode)* enable p0 extended partitions, extended SDP, and intra IST ([#2300](https://github.com/splotlabs/splot/pull/2300))
+- *(encode)* skip redundant transform types on zero/DC blocks behind tx_eob_skip ([#2299](https://github.com/splotlabs/splot/pull/2299))
+- *(encode)* prune weak inter references using open-loop HME SAD behind hme_ref_prune ([#2294](https://github.com/splotlabs/splot/pull/2294))
+- *(encode)* enable p0 batch 3a tools ([#2291](https://github.com/splotlabs/splot/pull/2291))
+- *(encode)* add subsampling-aware chroma RD lambda behind chroma_lambda_pct ([#2292](https://github.com/splotlabs/splot/pull/2292))
+- *(encode)* enable IntraBC and lossless screen tools in SCREEN_PRESETS ([#2288](https://github.com/splotlabs/splot/pull/2288))
+- *(encode)* rank switchable optflow compound variants behind optflow_typed_rank ([#2280](https://github.com/splotlabs/splot/pull/2280))
+- *(encode)* add per-frame OPFL refine type choice behind opfl_refine_choose ([#2278](https://github.com/splotlabs/splot/pull/2278))
+- *(encode)* add per-frame TIP hole fill choice behind tip_hole_fill_choose ([#2277](https://github.com/splotlabs/splot/pull/2277))
+- *(encode)* keep mini-GOPs across repeated frames under sef_repeat ([#2238](https://github.com/splotlabs/splot/pull/2238))
+
+### Fixed
+
+- *(encode)* keep every IST kernel and make InlineVec overflow explicit ([#2308](https://github.com/splotlabs/splot/pull/2308))
+- *(encode)* use deblocked stripe borders in loop-restoration search ([#2276](https://github.com/splotlabs/splot/pull/2276))
+- *(decode)* preserve superblock band height on bridge motion fields ([#2270](https://github.com/splotlabs/splot/pull/2270))
+- *(decode)* read tip_mode before SEG_LVL_SKIP and SEG_LVL_GLOBALMV ([#2266](https://github.com/splotlabs/splot/pull/2266))
+- *(encode)* fit Wiener-NS on the decoder's restoration stripe sources ([#2241](https://github.com/splotlabs/splot/pull/2241))
+- *(decode)* read lossless_tx_size after palette_tokens per AV2 5.20.4 ([#2260](https://github.com/splotlabs/splot/pull/2260))
+- *(decode)* tile bridge frame motion compensation for frames over 256 samples ([#2257](https://github.com/splotlabs/splot/pull/2257))
+- *(encode)* rate-aware JMVD dedup and gated same-ref compound search ([#2286](https://github.com/splotlabs/splot/pull/2286))
+- *(encode)* search bracketing grid vectors for flex_mvres and adaptive_mvd ([#2285](https://github.com/splotlabs/splot/pull/2285))
+- *(encode)* verify quantized global motion models in pixel domain ([#2283](https://github.com/splotlabs/splot/pull/2283))
+- *(encode)* count DRL and BVD bits in IntraBC reference vector selection ([#2281](https://github.com/splotlabs/splot/pull/2281))
+- *(encode)* preserve lossless_tx_size across chroma intra shortlist ([#2275](https://github.com/splotlabs/splot/pull/2275))
+- *(encode)* gate x86_64-only pack_top_u8_8 import in compound kernel ([#2268](https://github.com/splotlabs/splot/pull/2268))
+
+### Other
+
+- *(decode)* switch pic-scale to crates.io 0.7.15 ([#2296](https://github.com/splotlabs/splot/pull/2296))
+- *(core)* share unified hls, reference-slot, and layer state machine ([#2290](https://github.com/splotlabs/splot/pull/2290))
+- *(decode)* evict encoder facades and feature-gate writers ([#2289](https://github.com/splotlabs/splot/pull/2289))
+- *(codec)* simplify codebase and optimize hot paths (pass 2) ([#2287](https://github.com/splotlabs/splot/pull/2287))
+- simplify splot codebase and remove redundant work ([#2284](https://github.com/splotlabs/splot/pull/2284))
+- *(deps)* bump the cargo group with 2 updates ([#2265](https://github.com/splotlabs/splot/pull/2265))
+- *(simd)* audit x86 and ARM kernels in isolation ([#2230](https://github.com/splotlabs/splot/pull/2230))
+- *(simd)* optimize encoder and reconstruction kernels ([#2223](https://github.com/splotlabs/splot/pull/2223))
+- *(decode)* single-thread decode optimizations, re-validated on main ([#2282](https://github.com/splotlabs/splot/pull/2282))
+- *(recon)* add 64-sample padded planes and detriplicate recon kernels ([#2305](https://github.com/splotlabs/splot/pull/2305))
+- *(encode)* vectorize TCQ trellis predecessor gather with SIMD swizzles ([#2298](https://github.com/splotlabs/splot/pull/2298))
+- *(encode)* reuse wavefront row coders and drain raster commits lock-free ([#2297](https://github.com/splotlabs/splot/pull/2297))
+- *(encode)* cache lookahead pyramid levels and parallelize HME pair searches ([#2295](https://github.com/splotlabs/splot/pull/2295))
+- *(encode)* parallelize CDEF and deblocking trial search passes ([#2293](https://github.com/splotlabs/splot/pull/2293))
+- *(encode)* vectorize residual and distinct block-colour kernels ([#2279](https://github.com/splotlabs/splot/pull/2279))
+- *(encode)* isolate global-motion predict bit-savings check from tip_output ([#2273](https://github.com/splotlabs/splot/pull/2273))
+- *(encode)* end encoder kernel rows in a final vector group ([#2250](https://github.com/splotlabs/splot/pull/2250))
+- *(recon)* filter two LR madd rows per AVX2 call ([#2306](https://github.com/splotlabs/splot/pull/2306))
+- *(recon)* vectorize film-grain scale lookups and out-of-range scaling ([#2271](https://github.com/splotlabs/splot/pull/2271))
+- *(recon)* vectorize 4:2:2 and 4:4:4 chroma Wiener-NS luma downsample ([#2259](https://github.com/splotlabs/splot/pull/2259))
+- *(recon)* cover film-grain row remainders in the SIMD kernels ([#2254](https://github.com/splotlabs/splot/pull/2254))
+- *(recon)* restore NEON uaba/uabd in 16-bit RefineMV search_u16 ([#2253](https://github.com/splotlabs/splot/pull/2253))
+
 ## [0.3.0](https://github.com/splotlabs/splot/compare/v0.2.0...v0.3.0) - 2026-12-03
 
 ### Added
