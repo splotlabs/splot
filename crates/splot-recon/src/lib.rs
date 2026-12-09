@@ -241,6 +241,7 @@ pub use wienerns_chroma_filter::{
     WIENER_NS_CHROMA_COEFFS, WIENER_NS_CHROMA_TAP_RADIUS, WIENER_NS_CONFIG_UV,
     WienerNsChromaFilter, WienerNsChromaLumaWindow, WienerNsChromaScratch,
     wiener_ns_chroma_luma_window_with, wiener_ns_filter_chroma_block_padded_into_with,
+    wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with,
 };
 pub use wienerns_filter::{
     WIENER_NS_CONFIG_Y_PAIRS, WIENER_NS_LUMA_COEFFS, WIENER_NS_LUMA_TAP_RADIUS, WienerNsLumaFilter,
