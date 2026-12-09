@@ -1104,6 +1104,31 @@ fn every_ist_kernel_and_set_round_trips() {
     }
 }
 
+/// The RD search of an intra luma block gets all three kernels of every IST
+/// set.
+#[test]
+fn ist_kernels_cover_every_set() {
+    let mut case = Case::new(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
+    case.tools.intra_ist = true;
+    let (seq, core) = headers(case.tools);
+    let mut syntax = IntraTileSyntax::new(&seq, &core, &refs_for(&seq), 0).unwrap();
+    let root = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(root);
+    let mut node = root;
+    for _ in 0..2 {
+        node = syntax.children(node, Partition::Horz).unwrap()[0];
+        node = syntax.children(node, Partition::Vert).unwrap()[0];
+    }
+    let leaf = syntax.leaf(node).unwrap();
+    let tx = syntax.plan_leaf(&leaf, IntraModes::DC).unwrap()[0];
+    assert_eq!(syntax.ist_sets(&tx).unwrap(), IST_SETS);
+    let kernels = crate::tx_choice::ist_kernels(&mut syntax, &tx, IST_SETS).unwrap();
+    let every: Vec<Ist> = (0..IST_SETS)
+        .flat_map(|set| (1..=3).map(move |sec_tx_type| Ist { sec_tx_type, set }))
+        .collect();
+    assert_eq!(&*kernels, every.as_slice());
+}
+
 /// Every luma type each transform size offers, every transform partition, and
 /// the `eob == 1` recode round-trip at both bit depths.
 #[test]

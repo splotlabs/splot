@@ -252,14 +252,13 @@ fn predecessors(rows: usize, cols: usize) -> Vec<InlineVec<usize, 2>> {
     let mut out = Vec::with_capacity(rows * cols);
     for i in 0..rows * cols {
         let (r, c) = (i / cols, i % cols);
-        let mut search = InlineVec::default();
-        if c > 0 {
-            search.push(i - 1);
-        }
-        if r > 0 {
-            search.push((r - 1) * cols + (c + 1).min(cols - 1));
-        }
-        out.push(search);
+        let left = (c > 0).then(|| i - 1);
+        let up = (r > 0).then(|| (r - 1) * cols + (c + 1).min(cols - 1));
+        out.push(match (left, up) {
+            (None, None) => InlineVec::from_array(0, []),
+            (Some(pred), None) | (None, Some(pred)) => InlineVec::from_array(0, [pred]),
+            (Some(left), Some(up)) => InlineVec::from_array(0, [left, up]),
+        });
     }
     out
 }
@@ -290,7 +289,9 @@ fn run_graph(
     let mut succs: Vec<InlineVec<usize, 2>> = vec![InlineVec::default(); preds.len()];
     for (index, preds) in preds.iter().enumerate() {
         for &pred in preds {
-            succs[pred].push(index);
+            succs[pred].push(index).ok_or(Error::Unsupported {
+                what: "a wavefront node with more than two successors",
+            })?;
         }
     }
     let roots = preds

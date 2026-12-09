@@ -6,7 +6,7 @@
 //! The RD search prices each choice with the writer's own syntax.
 
 use crate::encoder_syntax::{
-    IntraTileSyntax, Ist, TransformBlock, TxType, recon_params_for_segment, tx_log2,
+    IST_SETS, IntraTileSyntax, Ist, TransformBlock, TxType, recon_params_for_segment, tx_log2,
 };
 use crate::headers::KeyFrameTxParams;
 use splot_core::headers::frame::TxMode;
@@ -17,7 +17,7 @@ use splot_recon::{
 };
 
 use crate::preset::{PresetContext, PresetParams};
-use crate::tile_writer::{Result, coeffs::adjusted_log2};
+use crate::tile_writer::{Result, TileWriterError, coeffs::adjusted_log2};
 
 /// The frame-header transform choices of `preset` in `context`: `TX_MODE_SELECT` when it
 /// searches transform partitions, and every intra type (`reduced_tx_set = 0`)
@@ -138,12 +138,16 @@ pub(crate) const fn tx_eob_skip_accepts(level: u8, eob: usize) -> bool {
     eob < level as usize
 }
 
+/// The secondary transforms of every `most_probable_stx_set`: three
+/// `sec_tx_type` kernels per set.
+const IST_KERNELS: usize = 3 * IST_SETS as usize;
+
 /// Every secondary transform of the first `sets` sets that `tx` can code.
 pub(crate) fn ist_kernels(
     syntax: &mut IntraTileSyntax,
     tx: &TransformBlock,
     sets: u8,
-) -> Result<InlineVec<Ist, 12>> {
+) -> Result<InlineVec<Ist, IST_KERNELS>> {
     let mut out = InlineVec::empty(Ist::OFF);
     for set in 0..sets.min(syntax.ist_sets(tx)?) {
         for sec_tx_type in 1..=3 {
@@ -152,7 +156,9 @@ pub(crate) fn ist_kernels(
                 .secondary_transform(&TransformBlock { ist, ..*tx })?
                 .is_some()
             {
-                out.push(ist);
+                out.push(ist).ok_or(TileWriterError::Unsupported(
+                    "more IST kernels than IST_KERNELS",
+                ))?;
             }
         }
     }

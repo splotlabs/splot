@@ -213,7 +213,7 @@ impl RuntimeReferenceBuffer {
         state.header_state = self.header.clone();
         for i in 0..num {
             let Some(facts) = self.header.valid_facts(i) else {
-                state.push_runtime_handles(None);
+                state.push_runtime_handles(i, None)?;
                 continue;
             };
             let frame_index =
@@ -221,7 +221,7 @@ impl RuntimeReferenceBuffer {
             let (reference_frame, frame) = lookup(i, frame_index)?;
             let reference_slot = ReferenceSlot::new(i)?;
             ensure_slot_matches_frame(i, facts, frame_index, reference_frame.info())?;
-            state.push_runtime_handles(frame);
+            state.push_runtime_handles(i, frame)?;
             state.put(reference_slot, reference_frame)?;
         }
         Ok(state)
@@ -341,17 +341,30 @@ fn ensure_slot_matches_frame(
 pub type RefSlots<T> = splot_core::tile::InlineVec<T, MAX_REF_FRAMES>;
 
 impl ReferenceMetadata {
-    fn push_runtime_handles(&mut self, frame: Option<&PipelineFrame>) {
+    fn push_runtime_handles(
+        &mut self,
+        slot: usize,
+        frame: Option<&PipelineFrame>,
+    ) -> core::result::Result<(), DecodeReferenceStateError> {
+        let full = || DecodeReferenceStateError::SlotOutOfRange {
+            slot,
+            slot_count: MAX_REF_FRAMES,
+        };
         self.ref_frame_cdfs
-            .push(frame.map(|frame| frame.frame_cdfs.clone()));
+            .push(frame.map(|frame| frame.frame_cdfs.clone()))
+            .ok_or_else(full)?;
         self.ref_ccso_headers
-            .push(frame.and_then(|frame| frame.ccso_header.clone()));
+            .push(frame.and_then(|frame| frame.ccso_header.clone()))
+            .ok_or_else(full)?;
         self.ref_ccso_unit_grids
-            .push(frame.map(|frame| frame.ccso_grid.clone()));
+            .push(frame.map(|frame| frame.ccso_grid.clone()))
+            .ok_or_else(full)?;
         self.ref_segment_ids
-            .push(frame.map(|frame| frame.segment_ids.clone()));
+            .push(frame.map(|frame| frame.segment_ids.clone()))
+            .ok_or_else(full)?;
         self.ref_motion_fields
-            .push(frame.map(|frame| frame.motion_field.clone()));
+            .push(frame.map(|frame| frame.motion_field.clone()))
+            .ok_or_else(full)
     }
 }
 

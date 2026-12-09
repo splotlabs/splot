@@ -345,7 +345,7 @@ fn inter_implicit_map_two_valid_slots_with_base_q_idx_ranks_exact() {
         });
     let coeffs =
         crate::headers::frame::restoration::WienerNsCoeffs::from_iter_checked([1i16; 12]).unwrap();
-    let _ = slot0_taps[0].push(coeffs);
+    slot0_taps[0].push(coeffs).unwrap();
     partial_taps.lr_frame_filter_taps = Some(std::sync::Arc::from([slot0_taps]));
     let (counts, entries) = crate::headers::frame::inter_shared_tail::lr_reference_filters(
         Some(&partial_taps),
