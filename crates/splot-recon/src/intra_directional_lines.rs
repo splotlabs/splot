@@ -102,7 +102,7 @@ fn filter_u8_avx2(token: fearless_simd::Avx2, window: &[u8], taps: [i8; 4], out:
 pub(super) trait LineSample: IntraLaneSample + Default {
     fn filter<S: Simd>(
         simd: S,
-        #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::x86_64::Avx2>,
+        #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
         window: &[Self],
         filter: LineFilter,
         taps: [i8; 4],
@@ -145,7 +145,7 @@ impl LineSample for u8 {
     #[inline]
     fn filter<S: Simd>(
         simd: S,
-        #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::x86_64::Avx2>,
+        #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
         window: &[u8],
         _filter: LineFilter,
         taps: [i8; 4],
@@ -194,7 +194,7 @@ impl LineSample for u16 {
     #[inline(always)]
     fn filter<S: Simd>(
         simd: S,
-        #[cfg(target_arch = "x86_64")] _avx2: Option<fearless_simd::x86_64::Avx2>,
+        #[cfg(target_arch = "x86_64")] _avx2: Option<fearless_simd::Avx2>,
         window: &[u16],
         filter: LineFilter,
         taps: [i8; 4],
@@ -250,7 +250,7 @@ impl<P: LineSample> PaddedEdge<P> {
     pub(super) fn line<S: Simd>(
         &self,
         simd: S,
-        #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::x86_64::Avx2>,
+        #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
         filter: LineFilter,
         first: usize,
         shift: u16,
