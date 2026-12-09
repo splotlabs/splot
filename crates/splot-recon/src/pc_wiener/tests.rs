@@ -204,20 +204,6 @@ fn check_classify_and_filter<T: ReconSample + Eq + core::fmt::Debug>(depth: BitD
             scalar_filter_block(&mut ref_out, &fparams, flt_rows, col_off);
             pc_wiener_filter_block_padded(&mut got_out, &fparams, (flt_rows, col_off)).unwrap();
             assert_eq!(got_out, ref_out, "filter {w}x{h} {depth:?} kind={kind}");
-            let checked =
-                crate::CheckedRows::new_with(crate::test_backend(), flt_rows, depth).unwrap();
-            got_out.fill(T::default());
-            pc_wiener_filter_block_padded_checked_with(
-                crate::test_backend(),
-                &mut got_out,
-                &fparams,
-                (checked, col_off),
-            )
-            .unwrap();
-            assert_eq!(
-                got_out, ref_out,
-                "checked filter {w}x{h} {depth:?} kind={kind}"
-            );
         }
     }
 }
@@ -246,7 +232,9 @@ fn pc_wiener_rejects_invalid_bounds_and_out_of_range_samples() {
         pc_wiener_filter_block_padded(&mut out, &fparams, (&rows, 0)),
         Err(ReconError::SampleOutOfRange { .. })
     ));
-    let short_rows = vec![&bad_row[..4]; 4];
+    let good_row = vec![1023u16; 16];
+    let good_rows = vec![good_row.as_slice(); 16];
+    let short_rows = vec![&good_row[..4]; 4];
     assert!(matches!(
         pc_wiener_filter_block_padded(&mut out, &fparams, (&short_rows, 0)),
         Err(ReconError::InvalidBounds { .. })
@@ -256,7 +244,7 @@ fn pc_wiener_rejects_invalid_bounds_and_out_of_range_samples() {
         ..fparams
     };
     assert!(matches!(
-        pc_wiener_filter_block_padded(&mut out, &bad_set, (&rows, 0)),
+        pc_wiener_filter_block_padded(&mut out, &bad_set, (&good_rows, 0)),
         Err(ReconError::InvalidBounds { .. })
     ));
 }
@@ -297,7 +285,7 @@ fn checked_rows_reject_out_of_range_samples_and_other_bit_depths() {
     };
     let mut out = vec![0u16; 16];
     assert!(matches!(
-        pc_wiener_filter_block_padded_checked_with(backend, &mut out, &eight_bit, (checked, 0)),
+        pc_wiener_filter_block_padded_with(backend, &mut out, &eight_bit, (checked, 0)),
         Err(ReconError::InvalidParameter { .. })
     ));
 }

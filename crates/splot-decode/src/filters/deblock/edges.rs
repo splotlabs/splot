@@ -321,35 +321,19 @@ impl PassEdges {
         let lines = if PASS == 0 { self.cols } else { self.rows };
         self.live.clear();
         self.live.resize(lines, false);
-        let mut cached = self.strengths[PLANE].take();
-        let strengths = match &mut cached {
-            Some(existing)
-                if existing.matches(
-                    plane_pass.quant_delta,
-                    plane_pass.df_delta_q,
-                    plane_pass.bit_depth,
-                ) =>
-            {
-                &*existing
-            }
-            Some(existing) => {
-                existing.reset(
-                    plane_pass.quant_delta,
-                    plane_pass.df_delta_q,
-                    plane_pass.bit_depth,
-                );
-                &*existing
-            }
-            None => &*cached.insert(Box::new(StrengthCache::new(
-                plane_pass.quant_delta,
-                plane_pass.df_delta_q,
-                plane_pass.bit_depth,
-            ))),
-        };
-        let result = self.build_specialized_with_strengths::<PLANE, PASS>(
-            backend, grid, plane_pass, geometry, first, strengths,
+        let (quant_delta, df_delta_q, bit_depth) = (
+            plane_pass.quant_delta,
+            plane_pass.df_delta_q,
+            plane_pass.bit_depth,
         );
-        self.strengths[PLANE] = cached;
+        let mut strengths = self.strengths[PLANE]
+            .take()
+            .unwrap_or_else(|| Box::new(StrengthCache::new(quant_delta, df_delta_q, bit_depth)));
+        strengths.prepare(quant_delta, df_delta_q, bit_depth);
+        let result = self.build_specialized_with_strengths::<PLANE, PASS>(
+            backend, grid, plane_pass, geometry, first, &strengths,
+        );
+        self.strengths[PLANE] = Some(strengths);
         result
     }
 

@@ -573,8 +573,12 @@ impl<T: ReconSample> FrameProgress<T> {
         let Some(layout) = self.layout.get() else {
             return;
         };
-        let mut layout = layout.lock();
-        let rows = complete_stripe(&mut layout, stripe);
+        let rows = complete_stripe(&mut layout.lock(), stripe);
+        self.publish_rows(rows);
+    }
+
+    /// Extends borders through `rows` under `border_publish`, then publishes the watermark.
+    fn publish_rows(&self, rows: usize) {
         let mut extended = self.border_publish.lock();
         if rows > *extended {
             self.extend_prefix_borders(*extended, rows);
@@ -648,12 +652,7 @@ impl<T: ReconSample> FrameProgress<T> {
             layout.direct_landed += 1;
             complete_stripe(&mut layout, stripe)
         };
-        let mut extended = self.border_publish.lock();
-        if rows > *extended {
-            self.extend_prefix_borders(*extended, rows);
-            *extended = rows;
-        }
-        self.published_luma_rows.publish(rows);
+        self.publish_rows(rows);
         true
     }
 
@@ -704,16 +703,9 @@ impl<T: ReconSample> FrameProgress<T> {
                 layout.freezing = true;
                 (layout.all_direct_extended(), prefix_rows(&layout))
             };
-            let mut extended = self.border_publish.lock();
-            if all_direct {
-                if *extended < self.luma_height {
-                    self.extend_prefix_borders(*extended, self.luma_height);
-                    *extended = self.luma_height;
-                }
-                borders_ready = true;
-            } else if published > 0 {
-                let from = (*extended).min(published);
-                self.extend_prefix_borders(from, self.luma_height);
+            if all_direct || published > 0 {
+                let mut extended = self.border_publish.lock();
+                self.extend_prefix_borders(*extended, self.luma_height);
                 *extended = self.luma_height;
                 borders_ready = true;
             }

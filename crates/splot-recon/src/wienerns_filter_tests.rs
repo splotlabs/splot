@@ -166,6 +166,8 @@ fn wiener_ns_luma_rejects_invalid_inputs() {
         wiener_ns_filter_luma_block_padded_into(&mut out, &params, (&rows, 0), &mut scratch),
         Err(ReconError::SampleOutOfRange { .. })
     ));
+    let good_row = vec![1023u16; 16];
+    let rows = vec![good_row.as_slice(); 16];
     let empty = WienerNsLumaFilter {
         coeffs_by_class: &[],
         ..params

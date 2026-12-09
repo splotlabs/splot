@@ -788,7 +788,12 @@ fn wiener_classify<T: ReconSample>(
         tile_start_y: 0,
         tile_end_y: 63,
     };
-    let source = (rows, 0, origin, origin);
+    let source = (
+        CheckedRows::new_with(backend, rows, depth).unwrap(),
+        0,
+        origin,
+        origin,
+    );
     let mut scratch = PcWienerClassifyScratch::default();
     let mut subclass_output = Vec::new();
     let table = pc_wiener_subclass_table(PC_WIENER_FULL_CLASSES, 0).unwrap();
@@ -819,6 +824,7 @@ fn wiener<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usize) {
     let input = samples::<T>(96 * 96, depth);
     let mut out = vec![T::default(); w * w];
     let rows = input.chunks_exact(96).collect::<Vec<_>>();
+    let checked = CheckedRows::new_with(backend, &rows, depth).unwrap();
     let label = |name| format!("recon/{name}/{}bit/{w}x{w}", depth.bits());
     let cell_count = w * w / 16;
     let classes: Vec<_> = (0..cell_count).map(|i| (i % 8) as u8).collect();
@@ -830,13 +836,12 @@ fn wiener<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usize) {
         filter_set_index: 0,
         subclasses: &classes,
     };
-    let source = (rows.as_slice(), 0);
+    let source = (checked, 0);
     measure(&label("pc_wiener_filter"), || {
         pc_wiener_filter_block_padded_with(backend, black_box(&mut out), &pc, source).unwrap();
     });
     if w == 32 {
         let mut out = vec![T::default(); 64 * 64];
-        let source = (rows.as_slice(), 0);
         for (name, first) in [("fitting", 1), ("one-wide-cell", 0)] {
             let classes: Vec<_> = (0..16 * 16)
                 .map(|i| {
@@ -874,7 +879,6 @@ fn wiener<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usize) {
         coeffs_by_class: &coeffs,
         subclasses: None,
     };
-    let source = (rows.as_slice(), 0);
     let mut scratch = WienerNsLumaScratch::default();
     measure_warm_scratch(&label("wiener_ns_luma"), || {
         wiener_ns_filter_luma_block_padded_into_with(

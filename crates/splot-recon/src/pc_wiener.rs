@@ -13,7 +13,7 @@ use crate::dequant::quantizer_value;
 use crate::intra_dc_math::validate_sample_type;
 use crate::loop_restoration::{row_slice, rows_cover};
 use crate::math::{round2_i32, round2_signed_i32};
-use crate::sample_range::{CheckedRows, u16_samples_exceed_with};
+use crate::sample_range::CheckedRows;
 use crate::wienerns_filter::eight_bit::ByteLaneOutput;
 use crate::wienerns_filter::{FlatChunks, LumaSimdOutput, LumaSimdSource};
 use crate::{BitDepth, ReconError, ReconSample, Result};
@@ -143,12 +143,18 @@ where
     T: ReconSample,
     FT: FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
 {
+    let (rows, col, origin_x, origin_y) = source;
     pc_wiener_classify_grid_padded_classes_into_with(
         crate::test_backend(),
         params,
         cell_cols,
         cell_rows,
-        source,
+        (
+            CheckedRows::new_with(crate::test_backend(), rows, params.bit_depth)?,
+            col,
+            origin_x,
+            origin_y,
+        ),
         tx_skip,
         subclasses,
         scratch,
@@ -156,9 +162,9 @@ where
     )
 }
 
-/// Executes padded PC-Wiener classification using startup-selected `backend`.
+/// Executes padded PC-Wiener classification on range-checked `source` rows using startup-selected `backend`.
 /// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+/// Returns an error on invalid parameters, geometry, or storage, or when `source` was checked against another bit depth.
 #[expect(clippy::too_many_arguments)]
 #[inline]
 pub fn pc_wiener_classify_grid_padded_classes_into_with<'a, 'g, T, FT>(
@@ -166,62 +172,7 @@ pub fn pc_wiener_classify_grid_padded_classes_into_with<'a, 'g, T, FT>(
     params: &PcWienerClassifyParams,
     cell_cols: usize,
     cell_rows: usize,
-    source: (&[&[T]], usize, isize, isize),
-    tx_skip: FT,
-    subclasses: &'static [u8; PC_WIENER_LUT_CLASSES],
-    scratch: &mut PcWienerClassifyScratch,
-    output: &'a mut Vec<u8>,
-) -> Result<&'a [u8]>
-where
-    T: ReconSample,
-    FT: FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
-{
-    pc_wiener_classify_grid_padded_classes_impl::<true, _, _>(
-        backend, params, cell_cols, cell_rows, source, tx_skip, subclasses, scratch, output,
-    )
-}
-
-/// [`pc_wiener_classify_grid_padded_classes_into_with`] on rows [`CheckedRows`] already range-checked, skipping the source scan.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage, or when `source` was checked against another bit depth.
-#[expect(clippy::too_many_arguments)]
-#[inline]
-pub fn pc_wiener_classify_grid_padded_classes_checked_into_with<'a, 'g, T, FT>(
-    backend: SimdBackend,
-    params: &PcWienerClassifyParams,
-    cell_cols: usize,
-    cell_rows: usize,
     (source, col, origin_x, origin_y): (CheckedRows<'_, T>, usize, isize, isize),
-    tx_skip: FT,
-    subclasses: &'static [u8; PC_WIENER_LUT_CLASSES],
-    scratch: &mut PcWienerClassifyScratch,
-    output: &'a mut Vec<u8>,
-) -> Result<&'a [u8]>
-where
-    T: ReconSample,
-    FT: FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
-{
-    let rows = source.for_depth(params.bit_depth)?;
-    pc_wiener_classify_grid_padded_classes_impl::<false, _, _>(
-        backend,
-        params,
-        cell_cols,
-        cell_rows,
-        (rows, col, origin_x, origin_y),
-        tx_skip,
-        subclasses,
-        scratch,
-        output,
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
-fn pc_wiener_classify_grid_padded_classes_impl<'a, 'g, const VALIDATE: bool, T, FT>(
-    backend: SimdBackend,
-    params: &PcWienerClassifyParams,
-    cell_cols: usize,
-    cell_rows: usize,
-    source: (&[&[T]], usize, isize, isize),
     mut tx_skip: FT,
     subclasses: &'static [u8; PC_WIENER_LUT_CLASSES],
     scratch: &mut PcWienerClassifyScratch,
@@ -251,10 +202,8 @@ where
         return Ok(output);
     }
     let geo = classify_grid_geometry(params, cell_cols, cell_rows)?;
+    let source = (source.for_depth(params.bit_depth)?, col, origin_x, origin_y);
     let region = padded_source_region(source, &geo)?;
-    if VALIDATE {
-        validate_padded_u16_source(backend, region, &geo, params.bit_depth)?;
-    }
     let key = (params.base_q_idx, params.bit_depth);
     if scratch.qval_cache_key != Some(key) {
         prepare_qval_offsets_cache(
@@ -396,32 +345,6 @@ fn padded_source_region<'a, T: ReconSample>(
             context: "PC-Wiener padded source rows",
         })?;
     Ok((sliced, region_col))
-}
-
-fn validate_padded_u16_source<T: ReconSample>(
-    backend: SimdBackend,
-    (rows, col): (&[&[T]], usize),
-    geo: &ClassifyGridGeometry,
-    bit_depth: BitDepth,
-) -> Result<()> {
-    let max_sample = bit_depth.max_sample();
-    for row in 0..geo.source_height {
-        let Some(row_samples) = row_slice(rows, col, row, geo.source_width).and_then(T::u16_slice)
-        else {
-            continue;
-        };
-        if u16_samples_exceed_with(backend, row_samples, max_sample)
-            && let Some(c) = row_samples.iter().position(|&value| value > max_sample)
-        {
-            return Err(ReconError::SampleOutOfRange {
-                plane: crate::PlaneId::Y,
-                sample_index: row * geo.source_width + c,
-                value: row_samples[c],
-                max: max_sample,
-            });
-        }
-    }
-    Ok(())
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -957,58 +880,10 @@ struct PcWienerPaddedFilterSetup {
 }
 
 #[cold]
-fn validate_pc_wiener_padded_range<T: ReconSample>(
-    params: &PcWienerFilter<'_>,
-    (rows, col): (&[&[T]], usize),
-) -> Result<()> {
-    const R: isize = PC_WIENER_FILTER_TAP_RADIUS as isize;
-    let padded_w = params.width + 2 * PC_WIENER_FILTER_TAP_RADIUS;
-    let max = params.bit_depth.max_sample();
-    let check = |x: isize, y: isize| -> Result<()> {
-        let r = usize::try_from(y + R).map_err(|_| overflow("PC-Wiener padded tap offset"))?;
-        let c = usize::try_from(x + R).map_err(|_| overflow("PC-Wiener padded tap offset"))?;
-        let value = row_slice(rows, col, r, padded_w)
-            .and_then(|row| row.get(c))
-            .ok_or(ReconError::InvalidBounds {
-                context: "PC-Wiener padded source rows",
-            })?
-            .to_u16();
-        if value > max {
-            return Err(ReconError::SampleOutOfRange {
-                plane: PlaneId::Y,
-                sample_index: r * padded_w + c,
-                value,
-                max,
-            });
-        }
-        Ok(())
-    };
-    for row in 0..params.height {
-        let row = usize_to_isize(row, "PC-Wiener filter row")?;
-        for c in 0..params.width {
-            let c = usize_to_isize(c, "PC-Wiener filter column")?;
-            check(c, row)?;
-            for &(dy, dx) in &PC_WIENER_CONFIG {
-                check(
-                    coordinate_add(c, dx, "PC-Wiener filter x")?,
-                    coordinate_add(row, dy, "PC-Wiener filter y")?,
-                )?;
-                check(
-                    coordinate_add(c, -dx, "PC-Wiener filter x")?,
-                    coordinate_add(row, -dy, "PC-Wiener filter y")?,
-                )?;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn prepare_pc_wiener_padded_filter<T: ReconSample>(
-    backend: SimdBackend,
     output_len: usize,
     params: &PcWienerFilter<'_>,
     source: (&[&[T]], usize),
-    validate_samples: bool,
 ) -> Result<PcWienerPaddedFilterSetup> {
     validate_sample_type::<T>(params.bit_depth)?;
     let _ = validate_pc_wiener_filter(output_len, params)?;
@@ -1031,20 +906,9 @@ fn prepare_pc_wiener_padded_filter<T: ReconSample>(
             context: "PC-Wiener padded source rows",
         });
     }
-    let max_sample = params.bit_depth.max_sample();
-    if validate_samples
-        && T::MAX_VALUE > max_sample
-        && (0..padded_rows).any(|row| {
-            row_slice(source.0, source.1, row, padded_width)
-                .and_then(T::u16_slice)
-                .is_none_or(|samples| u16_samples_exceed_with(backend, samples, max_sample))
-        })
-    {
-        validate_pc_wiener_padded_range(params, source)?;
-    }
     Ok(PcWienerPaddedFilterSetup {
         classes,
-        max_sample,
+        max_sample: params.bit_depth.max_sample(),
     })
 }
 
@@ -1054,45 +918,22 @@ pub(crate) fn pc_wiener_filter_block_padded<T: ReconSample>(
     params: &PcWienerFilter<'_>,
     source: (&[&[T]], usize),
 ) -> Result<()> {
-    pc_wiener_filter_block_padded_with(crate::test_backend(), output, params, source)
+    let rows = CheckedRows::new_with(crate::test_backend(), source.0, params.bit_depth)?;
+    pc_wiener_filter_block_padded_with(crate::test_backend(), output, params, (rows, source.1))
 }
 
-/// Applies the fixed AV2 § 7.20.4 PC-Wiener filter from padded pre-resolved rows `(rows, col)`.
+/// Applies the fixed AV2 § 7.20.4 PC-Wiener filter from padded range-checked rows `(rows, col)`.
 /// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+/// Returns an error on invalid parameters, geometry, or storage, or when `rows` were checked against another bit depth.
 #[inline]
 pub fn pc_wiener_filter_block_padded_with<T: ReconSample>(
     backend: SimdBackend,
     output: &mut [T],
     params: &PcWienerFilter<'_>,
-    source: (&[&[T]], usize),
+    (rows, col): (CheckedRows<'_, T>, usize),
 ) -> Result<()> {
-    pc_wiener_filter_block_padded_impl(backend, output, params, source, true)
-}
-
-/// [`pc_wiener_filter_block_padded_with`] on rows [`CheckedRows`] already range-checked, skipping the source scan.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage, or when `source` was checked against another bit depth.
-#[inline]
-pub fn pc_wiener_filter_block_padded_checked_with<T: ReconSample>(
-    backend: SimdBackend,
-    output: &mut [T],
-    params: &PcWienerFilter<'_>,
-    (source, col): (CheckedRows<'_, T>, usize),
-) -> Result<()> {
-    let rows = source.for_depth(params.bit_depth)?;
-    pc_wiener_filter_block_padded_impl(backend, output, params, (rows, col), false)
-}
-
-fn pc_wiener_filter_block_padded_impl<T: ReconSample>(
-    backend: SimdBackend,
-    output: &mut [T],
-    params: &PcWienerFilter<'_>,
-    source: (&[&[T]], usize),
-    validate_samples: bool,
-) -> Result<()> {
-    let setup =
-        prepare_pc_wiener_padded_filter(backend, output.len(), params, source, validate_samples)?;
+    let source = (rows.for_depth(params.bit_depth)?, col);
+    let setup = prepare_pc_wiener_padded_filter(output.len(), params, source)?;
 
     if let Some(destination) = T::u16_slice_mut(output) {
         return filter_pc_wiener_padded(backend, destination, params, source, T::u16_slice, &setup);

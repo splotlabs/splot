@@ -776,7 +776,7 @@ pub(crate) fn reconstruct_inter_coeff_block_residual_rect_into_with<T: ReconSamp
         let added = sink
             .residual_rect_mut(plane_id, x, y, block_size)?
             .is_some_and(|(dst, stride)| {
-                fused.add_nonflat_with(
+                fused.add_with(
                     backend,
                     block.quant,
                     (Some(flat), bit_depth),

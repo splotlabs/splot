@@ -115,6 +115,18 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                             got_out, ref_out,
                             "chroma {w}x{h} {depth:?} sub=({sub_x},{sub_y}) ds={ds_idx} kind={kind}"
                         );
+                        if pass_luma {
+                            got_out.fill(T::default());
+                            wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(
+                                crate::test_backend(),
+                                &mut got_out,
+                                &params,
+                                (&crows, 0),
+                                &scratch,
+                            )
+                            .unwrap();
+                            assert_eq!(got_out, ref_out, "prepared luma {w}x{h} {depth:?}");
+                        }
                     }
                 }
             }
@@ -184,5 +196,30 @@ fn wiener_ns_chroma_rejects_invalid_inputs() {
             &mut scratch
         ),
         Err(ReconError::BufferLengthMismatch { .. })
+    ));
+    let luma_eight = WienerNsChromaLumaWindow {
+        bit_depth: BitDepth::Eight,
+        ..params.luma_window()
+    };
+    let luma = vec![255u16; 32];
+    let eight_bit_rows = vec![luma.as_slice(); 32];
+    wiener_ns_chroma_luma_window_with(
+        crate::test_backend(),
+        &luma_eight,
+        &eight_bit_rows,
+        &mut scratch,
+    )
+    .unwrap();
+    let chroma = vec![0u16; 32];
+    let chroma_rows = vec![chroma.as_slice(); 32];
+    assert!(matches!(
+        wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(
+            crate::test_backend(),
+            &mut out,
+            &params,
+            (&chroma_rows, 0),
+            &scratch
+        ),
+        Err(ReconError::InvalidParameter { .. })
     ));
 }

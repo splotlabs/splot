@@ -53,12 +53,6 @@ impl<'a, T: ReconSample> CheckedRows<'a, T> {
         self.rows
     }
 
-    /// The bit depth the rows were checked against.
-    #[must_use]
-    pub const fn bit_depth(self) -> BitDepth {
-        self.bit_depth
-    }
-
     /// Rows `start..end`, still checked; `None` when the range is out of bounds.
     #[must_use]
     pub fn sub_rows(self, start: usize, end: usize) -> Option<Self> {

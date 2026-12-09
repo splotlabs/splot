@@ -195,8 +195,7 @@ pub use optflow::{
 pub use pc_wiener::{
     PC_WIENER_CLASSIFY_READ_RADIUS, PC_WIENER_FILTER_TAP_RADIUS, PC_WIENER_FULL_CLASSES,
     PC_WIENER_LUT_CLASSES, PcWienerClassifyParams, PcWienerClassifyScratch, PcWienerFilter,
-    PcWienerTxSkipRun, pc_wiener_classify_grid_padded_classes_checked_into_with,
-    pc_wiener_classify_grid_padded_classes_into_with, pc_wiener_filter_block_padded_checked_with,
+    PcWienerTxSkipRun, pc_wiener_classify_grid_padded_classes_into_with,
     pc_wiener_filter_block_padded_with, pc_wiener_filter_set_index, pc_wiener_subclass_table,
     transpose4,
 };
@@ -246,9 +245,7 @@ pub use wienerns_chroma_filter::{
 };
 pub use wienerns_filter::{
     WIENER_NS_CONFIG_Y_PAIRS, WIENER_NS_LUMA_COEFFS, WIENER_NS_LUMA_TAP_RADIUS, WienerNsLumaFilter,
-    WienerNsLumaScratch, wiener_ns_filter_luma_block_padded_cells_checked_into_with,
-    wiener_ns_filter_luma_block_padded_cells_into_with,
-    wiener_ns_filter_luma_block_padded_checked_into_with,
+    WienerNsLumaScratch, wiener_ns_filter_luma_block_padded_cells_into_with,
     wiener_ns_filter_luma_block_padded_into_with,
 };
 pub use workspace::{

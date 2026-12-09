@@ -1373,7 +1373,10 @@ fn unsplit_luma_lr(
                 subclasses,
             };
             let (rows, col) = window.tail(PC_WIENER_FILTER_TAP_RADIUS).unwrap();
-            let source = (rows, col);
+            let source = (
+                splot_recon::CheckedRows::new_with(backend, rows, BitDepth::Ten).unwrap(),
+                col,
+            );
             pc_wiener_filter_block_padded_with(backend, &mut output, &params, source).unwrap();
         } else {
             let num_classes = usize::from(plane.num_filter_classes.unwrap());
@@ -1398,7 +1401,10 @@ fn unsplit_luma_lr(
                 subclasses: None,
             };
             let (rows, col) = window.tail(WIENER_NS_LUMA_TAP_RADIUS).unwrap();
-            let source = (rows, col);
+            let source = (
+                splot_recon::CheckedRows::new_with(backend, rows, BitDepth::Ten).unwrap(),
+                col,
+            );
             wiener_ns_filter_luma_block_padded_cells_into_with(
                 backend,
                 &mut output,

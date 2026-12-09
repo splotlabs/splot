@@ -1112,12 +1112,14 @@ pub fn pc_wiener_cell_classes(
                     }
                 }
                 let row_ptrs: Vec<&[u16]> = window.chunks_exact(win_w).collect();
+                let rows = splot_recon::CheckedRows::new_with(backend, &row_ptrs, params.bit_depth)
+                    .map_err(rule("PC-Wiener classes"))?;
                 let cells = splot_recon::pc_wiener_classify_grid_padded_classes_into_with(
                     backend,
                     &params,
                     cell_cols,
                     cell_rows,
-                    (&row_ptrs, 0, origin_x, origin_y),
+                    (rows, 0, origin_x, origin_y),
                     |run| grid.run(run.row, run.col, run.len),
                     &IDENTITY_PC_WIENER_CLASSES,
                     &mut scratch,

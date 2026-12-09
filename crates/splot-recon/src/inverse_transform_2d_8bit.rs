@@ -410,33 +410,6 @@ impl InverseTransformAdd {
         stride: usize,
         scratch: &mut InverseTransformAddScratch,
     ) -> bool {
-        self.add_impl::<true, T>(backend, coeffs, (dequant, bit_depth), dst, stride, scratch)
-    }
-
-    /// [`Self::add_with`] when the caller has already ruled out [`Self::flat_residual`].
-    #[inline]
-    pub fn add_nonflat_with<T: ReconSample>(
-        self,
-        backend: SimdBackend,
-        coeffs: &[i32],
-        (dequant, bit_depth): (Option<FlatDequant>, BitDepth),
-        dst: &mut [T],
-        stride: usize,
-        scratch: &mut InverseTransformAddScratch,
-    ) -> bool {
-        self.add_impl::<false, T>(backend, coeffs, (dequant, bit_depth), dst, stride, scratch)
-    }
-
-    #[inline]
-    fn add_impl<const CHECK_FLAT: bool, T: ReconSample>(
-        self,
-        backend: SimdBackend,
-        coeffs: &[i32],
-        (dequant, bit_depth): (Option<FlatDequant>, BitDepth),
-        dst: &mut [T],
-        stride: usize,
-        scratch: &mut InverseTransformAddScratch,
-    ) -> bool {
         let (w, h) = (self.w(), self.h());
         if !self.fits(dst.len(), stride) || coeffs.len() > w * h {
             return false;
@@ -450,7 +423,7 @@ impl InverseTransformAdd {
         }
         #[cfg(target_arch = "aarch64")]
         if let (Some(token), Some(words)) = (backend.neon_token(), T::u16_slice_mut(&mut *dst)) {
-            if CHECK_FLAT && let Some(residual) = self.flat_residual(coeffs, dequant, bit_depth) {
+            if let Some(residual) = self.flat_residual(coeffs, dequant, bit_depth) {
                 neon::add_flat_words(token, self, residual, (words, stride, bit_depth));
                 return true;
             }

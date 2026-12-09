@@ -1006,13 +1006,13 @@ impl StrengthCache {
         }
     }
 
-    fn matches(&self, quant_delta: i32, df_delta_q: i32, bit_depth: BitDepth) -> bool {
-        self.quant_delta == quant_delta
-            && self.df_delta_q == df_delta_q
-            && self.bit_depth == bit_depth
-    }
-
-    fn reset(&mut self, quant_delta: i32, df_delta_q: i32, bit_depth: BitDepth) {
+    /// Keeps the derived strengths when the inputs match, else clears them for the new inputs.
+    fn prepare(&mut self, quant_delta: i32, df_delta_q: i32, bit_depth: BitDepth) {
+        if (self.quant_delta, self.df_delta_q, self.bit_depth)
+            == (quant_delta, df_delta_q, bit_depth)
+        {
+            return;
+        }
         for slot in &mut self.values {
             *slot.get_mut() = 0;
         }
