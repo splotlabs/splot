@@ -262,6 +262,7 @@ pub(crate) struct FrameProgress<T: ReconSample> {
     /// The filtered workspace while it owns the frame's sample buffers.
     workspace: Mutex<Option<CurrentFrameWorkspace<T>>>,
     layout: OnceLock<Mutex<ProgressLayout>>,
+    border_publish: Mutex<usize>,
     spare_stripes: Mutex<Vec<StripeProgress>>,
     published_luma_rows: WatermarkCell,
     terminal_published: CompletionCell<()>,
@@ -328,6 +329,7 @@ impl<T: ReconSample> FrameProgress<T> {
             frontier: AtomicUsize::new(UNCLAIMED),
             workspace: Mutex::new(Some(workspace)),
             layout: OnceLock::new(),
+            border_publish: Mutex::new(0),
             spare_stripes: Mutex::new(Vec::new()),
             published_luma_rows: WatermarkCell::new(),
             terminal_published: CompletionCell::new(),
@@ -342,6 +344,7 @@ impl<T: ReconSample> FrameProgress<T> {
             *self.spare_stripes.get_mut() = layout.into_inner().stripes;
         }
         self.spare_stripes.get_mut().clear();
+        *self.border_publish.get_mut() = 0;
         self.info = info;
         self.planes = planes;
         *self.frontier.get_mut() = UNCLAIMED;
@@ -631,23 +634,25 @@ impl<T: ReconSample> FrameProgress<T> {
         let Some(layout) = self.layout.get() else {
             return false;
         };
-        let mut layout = layout.lock();
-        let Some(entry) = layout.stripes.get_mut(stripe) else {
-            return false;
+        let rows = {
+            let mut layout = layout.lock();
+            let Some(entry) = layout.stripes.get_mut(stripe) else {
+                return false;
+            };
+            if entry.holds != 1 {
+                return false;
+            }
+            entry.holds = 0;
+            entry.leased = false;
+            layout.direct_landed += 1;
+            complete_stripe(&mut layout, stripe)
         };
-        if entry.holds != 1 {
-            return false;
+        let mut extended = self.border_publish.lock();
+        if rows > *extended {
+            self.extend_prefix_borders(*extended, rows);
+            *extended = rows;
+            self.published_luma_rows.publish(rows);
         }
-        entry.holds = 0;
-        entry.leased = false;
-        layout.direct_landed += 1;
-        let prev_rows = prefix_rows(&layout);
-        let rows = complete_stripe(&mut layout, stripe);
-        if rows > prev_rows {
-            self.extend_prefix_borders(prev_rows, rows);
-        }
-        self.published_luma_rows.publish(rows);
-        drop(layout);
         true
     }
 
@@ -691,16 +696,25 @@ impl<T: ReconSample> FrameProgress<T> {
         }
         let mut borders_ready = false;
         if let Some(layout) = self.layout.get() {
-            let mut layout = layout.lock();
-            if layout.stripes.iter().any(|stripe| stripe.leased) {
-                return Err(live_direct_lease());
-            }
-            layout.freezing = true;
-            let published = prefix_rows(&layout);
-            if layout.all_direct_extended() {
+            let (all_direct, published) = {
+                let mut layout = layout.lock();
+                if layout.stripes.iter().any(|stripe| stripe.leased) {
+                    return Err(live_direct_lease());
+                }
+                layout.freezing = true;
+                (layout.all_direct_extended(), prefix_rows(&layout))
+            };
+            let mut extended = self.border_publish.lock();
+            if all_direct {
+                if *extended < self.luma_height {
+                    self.extend_prefix_borders(*extended, self.luma_height);
+                    *extended = self.luma_height;
+                }
                 borders_ready = true;
             } else if published > 0 {
-                self.extend_prefix_borders(published, self.luma_height);
+                let from = (*extended).min(published);
+                self.extend_prefix_borders(from, self.luma_height);
+                *extended = self.luma_height;
                 borders_ready = true;
             }
         }
