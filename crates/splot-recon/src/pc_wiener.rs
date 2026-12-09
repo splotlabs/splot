@@ -166,7 +166,6 @@ where
 /// # Errors
 /// Returns an error on invalid parameters, geometry, or storage, or when `source` was checked against another bit depth.
 #[expect(clippy::too_many_arguments)]
-#[inline]
 pub fn pc_wiener_classify_grid_padded_classes_into_with<'a, 'g, T, FT>(
     backend: SimdBackend,
     params: &PcWienerClassifyParams,
@@ -925,7 +924,6 @@ pub(crate) fn pc_wiener_filter_block_padded<T: ReconSample>(
 /// Applies the fixed AV2 § 7.20.4 PC-Wiener filter from padded range-checked rows `(rows, col)`.
 /// # Errors
 /// Returns an error on invalid parameters, geometry, or storage, or when `rows` were checked against another bit depth.
-#[inline]
 pub fn pc_wiener_filter_block_padded_with<T: ReconSample>(
     backend: SimdBackend,
     output: &mut [T],
