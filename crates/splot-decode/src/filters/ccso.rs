@@ -792,6 +792,9 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
         if count >= 2 {
             let tables = tables.map(|table| simd.combine_u8x16(table, table));
             let quant_step = u8x32::splat(simd, config.quant_step.clamp(0, 255) as u8);
+            let band_shift = u32::from(config.band_shift.min(8));
+            let band_mask = u8x32::splat(simd, (0xffu16 >> band_shift) as u8);
+            let bias = u8x32::splat(simd, 0x80);
             let luma = {
                 #[inline(always)]
                 |row: &[L]| ccso_luma::<S, u8x32<S>, SUB_X>(simd, L::u8_slice(row)?)
@@ -808,12 +811,12 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
                         };
                         return Some(simd.combine_u8x16(half(0)?, half(step)?));
                     }
-                    let (centers, row0, row1) = (luma(centers)?, luma(taps0)?, luma(taps1)?);
-                    let mut index = match config.band_shift {
-                        shift @ 0..8 => centers >> u32::from(shift),
-                        _ => u8x32::splat(simd, 0),
-                    };
+                    let centers = luma(centers)?;
+                    let mut index = (centers.bitcast::<u16x16<S>>() >> band_shift)
+                        .bitcast::<u8x32<S>>()
+                        & band_mask;
                     if offset_rows.is_some() {
+                        let (row0, row1) = (luma(taps0)?, luma(taps1)?);
                         index += edge_offset!(u8x32, u8, row0, row1, centers, quant_step);
                     }
                     Some(index)
@@ -829,11 +832,8 @@ fn ccso_lanes_span<S: Simd, D: ReconSample, L: ReconSample, const SUB_X: usize>(
                 |offset: u8x32<S>, output: &mut [D; 2 * CCSO_LANES]| {
                     let offset = offset.bitcast::<i8x32<S>>();
                     if let Some(bytes) = D::u8_slice_mut(output) {
-                        let zero = i8x32::splat(simd, 0);
-                        let (up, down) = (offset.max(zero), (zero - offset).max(zero));
-                        u8x32::from_slice(simd, bytes)
-                            .saturating_add(up.bitcast::<u8x32<S>>())
-                            .saturating_sub(down.bitcast::<u8x32<S>>())
+                        let samples = (u8x32::from_slice(simd, bytes) ^ bias).bitcast::<i8x32<S>>();
+                        (samples.saturating_add(offset).bitcast::<u8x32<S>>() ^ bias)
                             .store_slice(bytes);
                         return;
                     }

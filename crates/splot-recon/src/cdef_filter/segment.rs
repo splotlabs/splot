@@ -1181,20 +1181,44 @@ pub fn cdef_filter_segment_with<T: crate::ReconSample>(
     fill_flat: [bool; 3],
     output: CdefSegmentOutput<'_, T>,
 ) -> bool {
+    let bytes = !segment.has_pad
+        && size_of::<T>() == 1
+        && output
+            .1
+            .as_ref()
+            .is_none_or(|(pair, _)| pair.bytes_only && pair.has_bytes);
+    if bytes {
+        segment_backend::<T, true>(backend, segment, unit, blocks, fill_flat, output)
+    } else {
+        segment_backend::<T, false>(backend, segment, unit, blocks, fill_flat, output)
+    }
+}
+
+/// [`segment_with`] on `backend`; `BYTES` compiles the loop for a bytes-only
+/// 8-bit segment without the padded `u16` paths.
+#[inline(never)]
+fn segment_backend<T: crate::ReconSample, const BYTES: bool>(
+    backend: SimdBackend,
+    segment: &CdefLumaSegment,
+    unit: &CdefUnitFilters,
+    blocks: [CdefSegmentBlock; CDEF_SEGMENT_BLOCKS],
+    fill_flat: [bool; 3],
+    output: CdefSegmentOutput<'_, T>,
+) -> bool {
     #[cfg(target_arch = "x86_64")]
     if let Some(avx2) = backend.avx2_token() {
         return splot_core::in_scope!(
             avx2,
-            segment_with(avx2, InLane, segment, unit, blocks, fill_flat, output)
+            segment_with::<_, _, _, BYTES>(avx2, InLane, segment, unit, blocks, fill_flat, output)
         );
     }
-    splot_core::with_simd!(backend, simd => segment_with(
+    splot_core::with_simd!(backend, simd => segment_with::<_, _, _, BYTES>(
         simd, Ordered, segment, unit, blocks, fill_flat, output,
     ))
 }
 
 #[inline(always)]
-fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
+fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTES: bool>(
     simd: S,
     quads: Q,
     segment: &CdefLumaSegment,
@@ -1226,16 +1250,24 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
         if !filters.luma && chroma_block.is_none() {
             continue;
         }
-        let (Some(luma), Some([least, greatest])) = (segment.scratch(block), segment.range(block))
-        else {
+        let Some([least, greatest]) = segment.range(block) else {
             return false;
         };
         let packed = segment.padded_block_bytes(block);
+        let luma = match (BYTES, segment.scratch(block)) {
+            (true, _) => None,
+            (false, Some(luma)) => Some(luma),
+            (false, None) => return false,
+        };
+        let padded = !BYTES && segment.has_pad;
         let use_range = filters.luma && unit.luma_active;
         let luma_flat = use_range && least == greatest;
         let (y_dir, var) = if !unit.directions || luma_flat {
             (0, 0)
-        } else if segment.has_pad {
+        } else if padded {
+            let Some(luma) = luma else {
+                return false;
+            };
             quads.direction(
                 simd,
                 cdef_direction_input::<_, CDEF_SEGMENT_STRIDE, _>(simd, luma, shift),
@@ -1252,7 +1284,7 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
             };
             let written = if luma_flat {
                 !fill_flat[0] || fill_rows(out, luma_stride, 8, least).is_some()
-            } else if segment.has_pad {
+            } else if let (true, Some(luma)) = (padded, luma) {
                 luma_segment_with(
                     simd,
                     quads,
@@ -1293,7 +1325,7 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
                 [(u, *u_stride), (v, *v_stride)],
             )
         } else {
-            let Some(pad) = pair.block(block) else {
+            let (false, Some(pad)) = (BYTES, pair.block(block)) else {
                 return false;
             };
             if range == 0 {
@@ -1391,7 +1423,10 @@ fn store_quad<E: Copy>(
     stride: usize,
     order: [usize; 4],
 ) -> Option<()> {
-    let rows = out.get_mut(..stride.checked_mul(3)?.checked_add(4)?)?;
+    if !(4..=(1 << 24)).contains(&stride) {
+        return None;
+    }
+    let rows = out.get_mut(..stride * 3 + 4)?;
     for (row, lanes) in order.into_iter().zip(lanes.chunks_exact(4)) {
         let start = row * stride;
         rows.get_mut(start..start + 4)?.copy_from_slice(lanes); // splot-copy-ok: publish the pair's deinterleaved samples

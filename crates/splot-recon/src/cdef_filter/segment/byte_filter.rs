@@ -223,16 +223,20 @@ pub(super) fn cdef_filter_rows_wide8<
     simd.vectorize(
         #[inline(always)]
         || {
+            const {
+                assert!(u8::MAX as usize + SPAN8 <= AREA8 && 2 * STRIDE + CENTER + SPAN8 <= AREA8);
+            }
             let filter = &plan.filter;
-            let (center_bytes, pri_bytes, sec_bytes) =
-                cdef_tap_views::<_, STRIDE, CENTER, SPAN8, AREA8, PRI, SEC>(
-                    bytes, filter.dir, starts,
-                )?;
+            let starts = &starts[filter.dir & 7];
+            let center_bytes = bytes.get(2 * STRIDE + CENTER..)?.first_chunk()?;
             let packed_pair = STRIDE == LUMA_BYTE_STRIDE && ROWS == 4;
+            if !packed_pair && !(8..=(1 << 24)).contains(&out_stride) {
+                return None;
+            }
             let len = if packed_pair {
                 CDEF_PAIR_OUTPUT
             } else {
-                out_stride.checked_mul(ROWS - 1)?.checked_add(8)?
+                out_stride * (ROWS - 1) + 8
             };
             let out = out.get_mut(..len)?;
             let heavy_first = (filter.pri_str >> filter.coeff_shift) & 1 == 0;
@@ -266,13 +270,17 @@ pub(super) fn cdef_filter_rows_wide8<
                         Some(simd.combine_u64x2(low, high).bitcast())
                     }
                 };
+                let tap_quad = {
+                    #[inline(always)]
+                    |tap: usize| -> Option<i8x32<S>> {
+                        byte_quad(bytes.get(usize::from(starts[tap])..)?.first_chunk()?)
+                    }
+                };
                 let center_signed = byte_quad(center_bytes)?;
-                let [low, high] = quads.widen(simd, center_signed);
-                let center = [low + 128, high + 128];
                 let (mut min, mut max) = (i8x32::splat(simd, 0), i8x32::splat(simd, 0));
                 macro_rules! tap {
-                    ($view:expr, $constrain:expr) => {{
-                        let diff = byte_quad($view)?.saturating_sub(center_signed);
+                    ($tap:literal, $constrain:expr) => {{
+                        let diff = tap_quad($tap)?.saturating_sub(center_signed);
                         if PRI && SEC {
                             min = min.min(diff);
                             max = max.max(diff);
@@ -288,21 +296,15 @@ pub(super) fn cdef_filter_rows_wide8<
                     }};
                 }
                 let primary = if PRI {
-                    let pair0 = tap!(pri_bytes[0], pri) + tap!(pri_bytes[1], pri);
-                    let pair1 = tap!(pri_bytes[2], pri) + tap!(pri_bytes[3], pri);
+                    let pair0 = tap!(0, pri) + tap!(1, pri);
+                    let pair1 = tap!(2, pri) + tap!(3, pri);
                     pair0 + pair1 + (pair0 & pri_double)
                 } else {
                     i8x32::splat(simd, 0)
                 };
                 let secondary = if SEC {
-                    let family0 = tap!(sec_bytes[0], sec)
-                        + tap!(sec_bytes[1], sec)
-                        + tap!(sec_bytes[2], sec)
-                        + tap!(sec_bytes[3], sec);
-                    let family1 = tap!(sec_bytes[4], sec)
-                        + tap!(sec_bytes[5], sec)
-                        + tap!(sec_bytes[6], sec)
-                        + tap!(sec_bytes[7], sec);
+                    let family0 = tap!(4, sec) + tap!(5, sec) + tap!(6, sec) + tap!(7, sec);
+                    let family1 = tap!(8, sec) + tap!(9, sec) + tap!(10, sec) + tap!(11, sec);
                     family0 + family0 + family1
                 } else {
                     i8x32::splat(simd, 0)
@@ -333,6 +335,8 @@ pub(super) fn cdef_filter_rows_wide8<
                         }
                     }
                 } else {
+                    let [low, high] = quads.widen(simd, center_signed);
+                    let center = [low + 128, high + 128];
                     let offset = quads.widen(simd, offset);
                     let out = T::u16_slice_mut(&mut *out)?;
                     for half in 0..2 {
