@@ -798,6 +798,28 @@ pub(crate) fn inverse_transform_2d_8bit_with(
         avx2::transform(token, &shape, t.dequant, dequant, false, sink, scratch);
         return true;
     }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(token) = backend.neon_token()
+        && matches!(t.bit_depth, crate::BitDepth::Eight | crate::BitDepth::Ten)
+        && let Some(shape) = InverseTransformAdd::of(
+            t.row,
+            t.col,
+            (t.w.trailing_zeros(), t.h.trailing_zeros()),
+            (t.row_shift, t.col_shift),
+            t.rescale,
+        )
+        .filter(|s| s.w() == t.w && s.h() == t.h)
+        && neon::residual(
+            token,
+            shape,
+            (dequant, t.dequant),
+            residual,
+            t.bit_depth,
+            scratch,
+        )
+    {
+        return true;
+    }
     run::<true>(backend, t, (dequant, t.w, false), residual, scratch)
 }
 
