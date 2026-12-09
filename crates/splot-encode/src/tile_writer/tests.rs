@@ -1123,7 +1123,10 @@ fn ist_kernels_cover_every_set() {
     let tx = syntax.plan_leaf(&leaf, IntraModes::DC).unwrap()[0];
     assert_eq!(syntax.ist_sets(&tx).unwrap(), IST_SETS);
     let kernels = crate::tx_choice::ist_kernels(&mut syntax, &tx, IST_SETS).unwrap();
-    assert_eq!(kernels.len(), 3 * usize::from(IST_SETS));
+    let every: Vec<Ist> = (0..IST_SETS)
+        .flat_map(|set| (1..=3).map(move |sec_tx_type| Ist { sec_tx_type, set }))
+        .collect();
+    assert_eq!(&*kernels, every.as_slice());
 }
 
 /// Every luma type each transform size offers, every transform partition, and
