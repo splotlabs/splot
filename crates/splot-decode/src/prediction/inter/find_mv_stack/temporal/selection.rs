@@ -48,33 +48,32 @@ fn topo_sort_reference(
         return;
     }
     visited[ref_index] = true;
-    let Some(source) = reference_motion_field(ref_index, ref_frame_idx, ref_motion_fields)
+    if let Some(source) = reference_motion_field(ref_index, ref_frame_idx, ref_motion_fields)
         .filter(|source| source.is_inter && !source.is_switch)
-    else {
-        let _ = stack.push(ref_index);
-        return;
-    };
-    for target_hint in source.ref_order_hints.iter().flatten() {
-        let Some(target) = ref_order_hints
-            .iter()
-            .zip(overlays)
-            .position(|(hint, overlay)| {
-                !overlay && hint.is_some_and(|hint| relative_distance(hint, *target_hint) == 0)
-            })
-        else {
-            continue;
-        };
-        topo_sort_reference(
-            target,
-            ref_frame_idx,
-            ref_order_hints,
-            ref_motion_fields,
-            overlays,
-            visited,
-            stack,
-        );
+    {
+        for target_hint in source.ref_order_hints.iter().flatten() {
+            let Some(target) = ref_order_hints
+                .iter()
+                .zip(overlays)
+                .position(|(hint, overlay)| {
+                    !overlay && hint.is_some_and(|hint| relative_distance(hint, *target_hint) == 0)
+                })
+            else {
+                continue;
+            };
+            topo_sort_reference(
+                target,
+                ref_frame_idx,
+                ref_order_hints,
+                ref_motion_fields,
+                overlays,
+                visited,
+                stack,
+            );
+        }
     }
-    stack.push(ref_index);
+    // Each index of `visited` enters once, and `visited` holds no more slots than `stack`.
+    let _ = stack.push(ref_index);
 }
 
 fn has_reference_on_side(

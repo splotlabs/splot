@@ -2269,7 +2269,9 @@ impl SourceResidualCoder<'_> {
         rest.sort_unstable_by_key(|&(_, index)| index);
         let mut ordered = splot_core::tile::InlineVec::empty(TxType::DctDct);
         for &(_, index) in &ranked {
-            ordered.push(types[index]);
+            ordered
+                .push(types[index])
+                .ok_or(TileWriterError::Shape("more luma transform types than 16"))?;
         }
         Ok(ordered)
     }
@@ -2290,14 +2292,15 @@ impl SourceResidualCoder<'_> {
         let mut found = Ok(());
         for (index, &tx_type) in types.iter().enumerate() {
             let tx = TransformBlock { tx_type, ..*tx };
-            match self.model_cost(syntax, &tx, prediction, &mut scratch, &mut levels) {
-                Ok(cost) => {
-                    ranked.push((cost.unwrap_or(u128::MAX), index));
-                }
-                Err(error) => {
-                    found = Err(error);
-                    break;
-                }
+            found = self
+                .model_cost(syntax, &tx, prediction, &mut scratch, &mut levels)
+                .and_then(|cost| {
+                    ranked
+                        .push((cost.unwrap_or(u128::MAX), index))
+                        .ok_or(TileWriterError::Shape("more luma transform types than 16"))
+                });
+            if found.is_err() {
+                break;
             }
         }
         syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);

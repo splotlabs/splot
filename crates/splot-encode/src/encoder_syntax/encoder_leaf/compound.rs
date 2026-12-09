@@ -115,32 +115,26 @@ impl CompoundRefinement {
 impl EncoderMotion {
     /// The motion vector differences in coding order (§ 5.20.7.7).
     pub(crate) fn coded_mvds(self) -> splot_core::tile::InlineVec<MotionVector, 2> {
-        let mut mvds = splot_core::tile::InlineVec::empty(MotionVector::ZERO);
+        use splot_core::tile::InlineVec;
+        let zero = MotionVector::ZERO;
         match self {
             Self::Single(single) if single.mode == SINGLE_MODE_NEWMV => {
-                let _ = mvds.push(single.mvd);
+                InlineVec::from_array(zero, [single.mvd])
             }
-            Self::Warp(warp) => {
-                if let Some(mvd) = warp.mvd {
-                    let _ = mvds.push(mvd);
-                }
-            }
-            Self::Compound(compound) if !compound.skip_mode => match compound.y_mode {
-                CompoundMode::NearNew => {
-                    let _ = mvds.push(compound.mvd[1]);
-                }
-                CompoundMode::NewNear | CompoundMode::JointNew => {
-                    let _ = mvds.push(compound.mvd[0]);
-                }
-                CompoundMode::NewNew => {
-                    let _ = mvds.push(compound.mvd[0]);
-                    let _ = mvds.push(compound.mvd[1]);
-                }
-                CompoundMode::NearNear | CompoundMode::GlobalGlobal => {}
+            Self::Warp(warp) => match warp.mvd {
+                Some(mvd) => InlineVec::from_array(zero, [mvd]),
+                None => InlineVec::empty(zero),
             },
-            _ => {}
+            Self::Compound(compound) if !compound.skip_mode => match compound.y_mode {
+                CompoundMode::NearNew => InlineVec::from_array(zero, [compound.mvd[1]]),
+                CompoundMode::NewNear | CompoundMode::JointNew => {
+                    InlineVec::from_array(zero, [compound.mvd[0]])
+                }
+                CompoundMode::NewNew => InlineVec::from_array(zero, compound.mvd),
+                CompoundMode::NearNear | CompoundMode::GlobalGlobal => InlineVec::empty(zero),
+            },
+            _ => InlineVec::empty(zero),
         }
-        mvds
     }
 }
 

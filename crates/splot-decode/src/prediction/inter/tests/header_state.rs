@@ -702,13 +702,14 @@ fn missing_reference_ccso_plane_is_a_malformed_source_diagnostic() {
         .as_mut()
         .expect("CCSO state")
         .planes
-        .push(reuse_plane);
+        .push(reuse_plane)
+        .unwrap();
     let mut disabled_ccso = saved_ccso.clone();
     let mut disabled_plane = reuse_plane;
     disabled_plane.ccso_planes = false;
     disabled_plane.reuse_ccso = false;
     disabled_plane.ccso_ref_idx = None;
-    disabled_ccso.planes.push(disabled_plane);
+    disabled_ccso.planes.push(disabled_plane).unwrap();
     let mut reference = super::super::InterReferenceState::<u8>::empty().expect("reference state");
 
     for (saved, reuse_ccso, sb_reuse_ccso) in [
@@ -1563,7 +1564,8 @@ fn ras_slot_conformance_precedes_ccso_reference_reuse() {
             ccso_edge_clf: None,
             ccso_max_band_log2: None,
             ccso_offset_idx: splot_core::headers::frame::CcsoOffsets::default(),
-        });
+        })
+        .unwrap();
     let reference = super::super::InterReferenceState::<u8>::empty().expect("reference state");
 
     let error = super::super::validate_and_resolve_inter_frame_core(

@@ -197,6 +197,15 @@ impl TrialCoder<'_, '_> {
             }
         }
         let mut out = empty();
+        let mut add = |best: &mut Option<(i64, CompoundType)>| {
+            best.take().map_or(Ok(()), |(cost, blend)| {
+                out.push((cost, CompoundModes { blend, ..base })).ok_or(
+                    crate::tile_writer::TileWriterError::Shape(
+                        "more compound type families than variant slots",
+                    ),
+                )
+            })
+        };
         let keep = |cost: i64, blend: CompoundType, best: &mut Option<(i64, CompoundType)>| {
             #[cfg(test)]
             if cost < closed && cost >= average {
@@ -215,9 +224,7 @@ impl TrialCoder<'_, '_> {
                 &mut best,
             );
         }
-        if let Some((cost, blend)) = best.take() {
-            out.push((cost, CompoundModes { blend, ..base }));
-        }
+        add(&mut best)?;
         let totals = (sde, see);
         if let Some(masks) = types.wedge.then(|| wedge_masks(rect.2, rect.3)).flatten() {
             for (index, wedge) in (0u8..).zip(masks.chunks_exact(s.len())) {
@@ -228,9 +235,7 @@ impl TrialCoder<'_, '_> {
                 let sign = CompoundType::Wedge { index, sign: true };
                 keep(inverse_cost(dd, totals, moments), sign, &mut best);
             }
-            if let Some((cost, blend)) = best.take() {
-                out.push((cost, CompoundModes { blend, ..base }));
-            }
+            add(&mut best)?;
         }
         if types.masked {
             mask.clear();
@@ -243,9 +248,7 @@ impl TrialCoder<'_, '_> {
             keep(blend_cost(dd, mde, mmee), plain, &mut best);
             let inverse = CompoundType::DiffWeighted { inverse: true };
             keep(inverse_cost(dd, totals, moments), inverse, &mut best);
-            if let Some((cost, blend)) = best.take() {
-                out.push((cost, CompoundModes { blend, ..base }));
-            }
+            add(&mut best)?;
         }
         Ok((average, out))
     }

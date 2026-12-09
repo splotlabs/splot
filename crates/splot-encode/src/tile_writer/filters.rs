@@ -49,33 +49,29 @@ pub(crate) fn lr_unit_symbols(
     plane: usize,
     kind: Option<LrUnitType>,
 ) -> Result<splot_core::tile::InlineVec<(LrSymbol, bool), 2>> {
+    use splot_core::tile::InlineVec;
+    const FILL: (LrSymbol, bool) = (LrSymbol::UsePcWiener, false);
     let flex = |tool| LrSymbol::Flex { tool, plane };
-    let mut out = splot_core::tile::InlineVec::empty((LrSymbol::UsePcWiener, false));
-    match (tool, kind) {
+    Ok(match (tool, kind) {
         (FrameRestorationType::PcWiener, None | Some(LrUnitType::PcWiener)) => {
-            out.push((LrSymbol::UsePcWiener, kind.is_some()));
+            InlineVec::from_array(FILL, [(LrSymbol::UsePcWiener, kind.is_some())])
         }
         (FrameRestorationType::WienerNonsep, None | Some(LrUnitType::WienerNs)) => {
-            out.push((LrSymbol::UseWienerNs, kind.is_some()));
+            InlineVec::from_array(FILL, [(LrSymbol::UseWienerNs, kind.is_some())])
         }
-        (FrameRestorationType::Switchable, None) => {
-            out.push((flex(0), true));
-        }
+        (FrameRestorationType::Switchable, None) => InlineVec::from_array(FILL, [(flex(0), true)]),
         (FrameRestorationType::Switchable, Some(LrUnitType::PcWiener)) => {
-            out.push((flex(0), false));
-            out.push((flex(1), true));
+            InlineVec::from_array(FILL, [(flex(0), false), (flex(1), true)])
         }
         (FrameRestorationType::Switchable, Some(LrUnitType::WienerNs)) => {
-            out.push((flex(0), false));
-            out.push((flex(1), false));
+            InlineVec::from_array(FILL, [(flex(0), false), (flex(1), false)])
         }
         _ => {
             return Err(TileWriterError::Shape(
                 "a restoration unit type the plane does not code",
             ));
         }
-    }
-    Ok(out)
+    })
 }
 
 /// The filter state of one tile.

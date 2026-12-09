@@ -1180,7 +1180,12 @@ fn fully_overwritten_luma_wiener_matches_copy_all_for_class_layouts() {
 
     let luma = &mut cell_core.lr_params.as_mut().unwrap().planes[0];
     let class = luma.frame_filter_bank.as_ref().unwrap().classes[0];
-    luma.frame_filter_bank.as_mut().unwrap().classes.push(class);
+    luma.frame_filter_bank
+        .as_mut()
+        .unwrap()
+        .classes
+        .push(class)
+        .unwrap();
     luma.num_filter_classes = Some(2);
 
     for core in [&single_core, &cell_core] {
@@ -1420,7 +1425,7 @@ fn flat_lr_strips_match_the_unsplit_block_for_both_initializations() {
         .iter_mut()
         .for_each(|coeff| *coeff = -*coeff / 2);
     bank.classes.truncate(1);
-    bank.classes.push(class);
+    bank.classes.push(class).unwrap();
     luma.num_filter_classes = Some(2);
     let pc_block = wide_luma_block(LrUnitRestorationType::PcWiener);
     let wiener_ns_block = wide_luma_block(LrUnitRestorationType::WienerNonsep);

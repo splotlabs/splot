@@ -154,15 +154,10 @@ fn tap_groups(n: usize, chroma: bool, subset: usize, sym: bool) -> Vec<TapGroup>
         if !wiener_ns_tap_present(chroma, subset, j) {
             j += 1;
         } else if sym && j >= CHROMA_SHORT && j + 1 < n {
-            let mut group = TapGroup::default();
-            group.push(j);
-            group.push(j + 1);
-            groups.push(group);
+            groups.push(TapGroup::from_array(0, [j, j + 1]));
             j += 2;
         } else {
-            let mut group = TapGroup::default();
-            group.push(j);
-            groups.push(group);
+            groups.push(TapGroup::from_array(0, [j]));
             j += 1;
         }
     }

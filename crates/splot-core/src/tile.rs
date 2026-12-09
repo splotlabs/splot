@@ -213,10 +213,21 @@ impl<T: Copy, const N: usize> InlineVec<T, N> {
             len: 0,
         }
     }
+
+    /// A list of `items` with `fill` in the unused slots; more than `N` items
+    /// does not compile.
+    pub fn from_array<const M: usize>(fill: T, items: [T; M]) -> Self {
+        const { assert!(M <= N, "more items than the InlineVec capacity") };
+        let mut built = Self::empty(fill);
+        built.values[..M].copy_from_slice(&items);
+        built.len = M;
+        built
+    }
 }
 
 impl<T, const N: usize> InlineVec<T, N> {
     /// Appends one item, or `None` when the list is already full.
+    #[must_use = "a full list drops the item"]
     pub fn push(&mut self, item: T) -> Option<()> {
         let slot = self.values.get_mut(self.len)?;
         *slot = item;
@@ -415,7 +426,7 @@ pub(crate) fn parse_tile_layout_with_reader<O: SyntaxObserver>(
             let mut tile_cols = 0u32;
             let mut sb_col_starts = TileStarts::default();
             while start_sb < sb_cols {
-                if tile_cols >= MAX_TILE_COLS {
+                if tile_cols >= MAX_TILE_COLS || sb_col_starts.push(start_sb).is_none() {
                     let err = Error::InvalidTileParams {
                         offset: sr.byte_offset(),
                         bit_offset: sr.bit_offset(),
@@ -423,7 +434,6 @@ pub(crate) fn parse_tile_layout_with_reader<O: SyntaxObserver>(
                     };
                     return sr.fail(sr.rel_bit(), Some("width_in_sbs_minus_1"), err);
                 }
-                sb_col_starts.push(start_sb);
                 let n = (sb_cols - start_sb).min(max_tile_width_sb);
                 let width_in_sbs_minus_1 = sr.in_loop_item("col", tile_cols as usize, |sr| {
                     sr.read_ns("width_in_sbs_minus_1", n)
@@ -446,7 +456,7 @@ pub(crate) fn parse_tile_layout_with_reader<O: SyntaxObserver>(
             let mut tile_rows = 0u32;
             let mut sb_row_starts = TileStarts::default();
             while start_sb < sb_rows {
-                if tile_rows >= MAX_TILE_ROWS {
+                if tile_rows >= MAX_TILE_ROWS || sb_row_starts.push(start_sb).is_none() {
                     let err = Error::InvalidTileParams {
                         offset: sr.byte_offset(),
                         bit_offset: sr.bit_offset(),
@@ -454,7 +464,6 @@ pub(crate) fn parse_tile_layout_with_reader<O: SyntaxObserver>(
                     };
                     return sr.fail(sr.rel_bit(), Some("height_in_sbs_minus_1"), err);
                 }
-                sb_row_starts.push(start_sb);
                 let max_height = (sb_rows - start_sb).min(max_tile_height_sb);
                 let height_in_sbs_minus_1 = sr.in_loop_item("row", tile_rows as usize, |sr| {
                     sr.read_ns("height_in_sbs_minus_1", max_height)
@@ -621,6 +630,16 @@ mod tests {
         assert_eq!(list.len(), 65536);
         list.truncate(0);
         assert!(list.is_empty());
+    }
+    #[test]
+    fn inline_list_from_array_matches_pushes() {
+        let full = InlineVec::<u8, 3>::from_array(0, [1, 2, 3]);
+        assert_eq!(full, InlineVec::from_iter_checked([1, 2, 3]).unwrap());
+        let mut partial = InlineVec::<u8, 3>::from_array(0, [1]);
+        assert_eq!(&*partial, [1].as_slice());
+        assert!(partial.push(2).is_some());
+        assert_eq!(&*partial, [1, 2].as_slice());
+        assert!(InlineVec::<u8, 3>::from_array(0, []).is_empty());
     }
     #[test]
     fn tile_log2_returns_smallest_k() {
