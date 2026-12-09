@@ -410,6 +410,33 @@ impl InverseTransformAdd {
         stride: usize,
         scratch: &mut InverseTransformAddScratch,
     ) -> bool {
+        self.add_impl::<true, T>(backend, coeffs, (dequant, bit_depth), dst, stride, scratch)
+    }
+
+    /// [`Self::add_with`] when the caller has already ruled out [`Self::flat_residual`].
+    #[inline]
+    pub fn add_nonflat_with<T: ReconSample>(
+        self,
+        backend: SimdBackend,
+        coeffs: &[i32],
+        (dequant, bit_depth): (Option<FlatDequant>, BitDepth),
+        dst: &mut [T],
+        stride: usize,
+        scratch: &mut InverseTransformAddScratch,
+    ) -> bool {
+        self.add_impl::<false, T>(backend, coeffs, (dequant, bit_depth), dst, stride, scratch)
+    }
+
+    #[inline]
+    fn add_impl<const CHECK_FLAT: bool, T: ReconSample>(
+        self,
+        backend: SimdBackend,
+        coeffs: &[i32],
+        (dequant, bit_depth): (Option<FlatDequant>, BitDepth),
+        dst: &mut [T],
+        stride: usize,
+        scratch: &mut InverseTransformAddScratch,
+    ) -> bool {
         let (w, h) = (self.w(), self.h());
         if !self.fits(dst.len(), stride) || coeffs.len() > w * h {
             return false;
@@ -423,7 +450,7 @@ impl InverseTransformAdd {
         }
         #[cfg(target_arch = "aarch64")]
         if let (Some(token), Some(words)) = (backend.neon_token(), T::u16_slice_mut(&mut *dst)) {
-            if let Some(residual) = self.flat_residual(coeffs, dequant, bit_depth) {
+            if CHECK_FLAT && let Some(residual) = self.flat_residual(coeffs, dequant, bit_depth) {
                 neon::add_flat_words(token, self, residual, (words, stride, bit_depth));
                 return true;
             }
@@ -487,14 +514,63 @@ impl InverseTransformAdd {
         backend: SimdBackend,
         prediction: &[T],
         coeffs: &[i32],
+        params: (Option<FlatDequant>, BitDepth),
+        dst: &mut [T],
+        stride: usize,
+        scratch: &mut InverseTransformAddScratch,
+    ) -> bool {
+        self.add_onto_impl::<true, T>(backend, prediction, coeffs, params, dst, stride, scratch)
+    }
+
+    /// [`Self::add_onto_with`] for decoder-owned predictions already clamped to `bit_depth`.
+    #[inline]
+    #[expect(clippy::too_many_arguments)]
+    pub fn add_onto_clamped_with<T: ReconSample>(
+        self,
+        backend: SimdBackend,
+        prediction: &[T],
+        coeffs: &[i32],
+        params: (Option<FlatDequant>, BitDepth),
+        dst: &mut [T],
+        stride: usize,
+        scratch: &mut InverseTransformAddScratch,
+    ) -> bool {
+        self.add_onto_impl::<false, T>(backend, prediction, coeffs, params, dst, stride, scratch)
+    }
+
+    #[inline]
+    #[expect(clippy::too_many_arguments)]
+    fn add_onto_impl<const CHECK_RANGE: bool, T: ReconSample>(
+        self,
+        backend: SimdBackend,
+        prediction: &[T],
+        coeffs: &[i32],
         (dequant, bit_depth): (Option<FlatDequant>, BitDepth),
         dst: &mut [T],
         stride: usize,
         scratch: &mut InverseTransformAddScratch,
     ) -> bool {
+        let written = if CHECK_RANGE {
+            self.put_prediction_with(backend, prediction, bit_depth, dst, stride)
+        } else {
+            self.put_prediction_clamped_with(prediction, bit_depth, dst, stride)
+        };
         coeffs.len() <= self.w() * self.h()
-            && self.put_prediction_with(backend, prediction, bit_depth, dst, stride)
+            && written
             && self.add_with(backend, coeffs, (dequant, bit_depth), dst, stride, scratch)
+    }
+
+    /// [`Self::put_prediction_with`] for decoder-owned predictions already clamped to `bit_depth`.
+    #[inline]
+    pub fn put_prediction_clamped_with<T: ReconSample>(
+        self,
+        prediction: &[T],
+        bit_depth: BitDepth,
+        dst: &mut [T],
+        stride: usize,
+    ) -> bool {
+        let in_range = T::u16_slice(prediction).is_some() || bit_depth == BitDepth::Eight;
+        self.write_prediction_checked(prediction, dst, stride, in_range)
     }
 
     /// Writes the `w x h` block `prediction` (rows `w` apart) into the block at the start of `dst`, rows `stride` apart, checking sample range with `backend`.

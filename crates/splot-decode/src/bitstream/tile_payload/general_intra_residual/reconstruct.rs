@@ -284,7 +284,7 @@ pub(crate) fn reconstruct_general_intra_coeff_block_rect_into_frame_with<T: Reco
         super::with_residual_scratch(|scratch| {
             let (dst, stride) = rows.prediction_target();
             if let Some((fused, flat)) = residual_capture_path!(fused, fused.filter(|_| !capture))
-                && fused.add_onto_with(
+                && fused.add_onto_clamped_with(
                     backend,
                     prediction,
                     block.quant,
@@ -437,7 +437,7 @@ fn add_secondary_fused<T: ReconSample>(
     let samples = block_size.sample_count();
     let dq_denom = dq_denom(samples, use_tcq, block.plane_tx_type());
     if let Some(prediction) = prediction
-        && !fused.put_prediction_with(backend, prediction, bit_depth, dst, stride)
+        && !fused.put_prediction_clamped_with(prediction, bit_depth, dst, stride)
     {
         return Ok(false);
     }
@@ -776,7 +776,7 @@ pub(crate) fn reconstruct_inter_coeff_block_residual_rect_into_with<T: ReconSamp
         let added = sink
             .residual_rect_mut(plane_id, x, y, block_size)?
             .is_some_and(|(dst, stride)| {
-                fused.add_with(
+                fused.add_nonflat_with(
                     backend,
                     block.quant,
                     (Some(flat), bit_depth),

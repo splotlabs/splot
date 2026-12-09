@@ -146,7 +146,7 @@ fn reconstruct_cctx_pair_vec<T: ReconSample>(
         ];
         for (setup, dequant, prediction, out) in pairs {
             if let Some(fused) = setup.fused_pre_dequant()
-                && fused.add_onto_with(
+                && fused.add_onto_clamped_with(
                     backend,
                     prediction,
                     dequant,
