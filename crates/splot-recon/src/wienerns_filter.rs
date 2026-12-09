@@ -17,7 +17,7 @@ use crate::loop_restoration::{row_slice, rows_cover};
 use crate::lr_madd::{self, TapPairs};
 #[cfg(test)]
 use crate::math::round2_i32;
-use crate::sample_range::u16_samples_exceed_with;
+use crate::sample_range::CheckedRows;
 use crate::{BitDepth, ReconError, ReconSample, Result};
 use splot_core::simd::SimdBackend;
 
@@ -183,31 +183,37 @@ pub(crate) fn wiener_ns_filter_luma_block_padded_into<T: ReconSample>(
     source: (&[&[T]], usize),
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
+    let rows = CheckedRows::new_with(crate::test_backend(), source.0, params.bit_depth)?;
     wiener_ns_filter_luma_block_padded_into_with(
         crate::test_backend(),
         output,
         params,
-        source,
+        (rows, source.1),
         scratch,
     )
 }
 
-/// Applies padded luma Wiener NS filtering from `(rows, col)` using startup-selected `backend`.
+/// Applies padded luma Wiener NS filtering from range-checked `(rows, col)` using startup-selected `backend`.
 /// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+/// Returns an error on invalid parameters, geometry, or storage, or when `rows` were checked against another bit depth.
 #[inline]
 pub fn wiener_ns_filter_luma_block_padded_into_with<T: ReconSample>(
     backend: SimdBackend,
     output: &mut [T],
     params: &WienerNsLumaFilter<'_>,
-    source: (&[&[T]], usize),
+    (rows, col): (CheckedRows<'_, T>, usize),
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
     let subclasses = params
         .subclasses
         .map_or(LumaSubclassLayout::Uniform, LumaSubclassLayout::Samples);
     wiener_ns_filter_luma_block_padded_layout_into(
-        backend, output, params, source, subclasses, scratch,
+        backend,
+        output,
+        params,
+        (rows.for_depth(params.bit_depth)?, col),
+        subclasses,
+        scratch,
     )
 }
 
@@ -220,25 +226,26 @@ pub(crate) fn wiener_ns_filter_luma_block_padded_cells_into<T: ReconSample>(
     cell_subclasses: &[u8],
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
+    let rows = CheckedRows::new_with(crate::test_backend(), source.0, params.bit_depth)?;
     wiener_ns_filter_luma_block_padded_cells_into_with(
         crate::test_backend(),
         output,
         params,
-        source,
+        (rows, source.1),
         cell_subclasses,
         scratch,
     )
 }
 
-/// Applies padded luma Wiener NS filtering with one subclass per 4x4 cell using `backend`.
+/// Applies padded luma Wiener NS filtering from range-checked `(rows, col)` with one subclass per 4x4 cell using `backend`.
 /// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+/// Returns an error on invalid parameters, geometry, or storage, or when `rows` were checked against another bit depth.
 #[inline]
 pub fn wiener_ns_filter_luma_block_padded_cells_into_with<T: ReconSample>(
     backend: SimdBackend,
     output: &mut [T],
     params: &WienerNsLumaFilter<'_>,
-    source: (&[&[T]], usize),
+    (rows, col): (CheckedRows<'_, T>, usize),
     cell_subclasses: &[u8],
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
@@ -246,7 +253,7 @@ pub fn wiener_ns_filter_luma_block_padded_cells_into_with<T: ReconSample>(
         backend,
         output,
         params,
-        source,
+        (rows.for_depth(params.bit_depth)?, col),
         LumaSubclassLayout::Cells {
             values: cell_subclasses,
             cols: params.width.div_ceil(4),
@@ -384,23 +391,6 @@ fn prepare_luma_padded<T: ReconSample>(
             params.width,
             params.height,
         );
-    if !eight_bit && T::MAX_VALUE > max_sample {
-        let mut checked_until = 0;
-        for index in 0..padded_rows {
-            let row = padded_row(source, index, padded_width)?;
-            if T::u16_slice(row)
-                .is_some_and(|row| u16_samples_exceed_with(backend, row, max_sample))
-            {
-                let first = index
-                    .saturating_sub(LUMA_WINDOW_ROWS - 1)
-                    .max(checked_until);
-                checked_until = (index + 1).min(params.height);
-                for r in first..checked_until {
-                    first_out_of_range_read(backend, source, r, params.width, max_sample)?;
-                }
-            }
-        }
-    }
     Ok(PreparedLumaFilter {
         max_sample,
         eight_bit,
@@ -444,52 +434,6 @@ fn wiener_ns_filter_luma_block_padded_layout_u8_into<T: ReconSample>(
             sample_type: T::TYPE_NAME,
             bit_depth: params.bit_depth,
         })
-    }
-}
-
-fn first_out_of_range_read<T: ReconSample>(
-    backend: SimdBackend,
-    rows: (&[&[T]], usize),
-    r: usize,
-    width: usize,
-    max_sample: u16,
-) -> Result<()> {
-    const R: usize = WIENER_NS_LUMA_TAP_RADIUS;
-    let padded_width = width + 2 * R;
-    let taps =
-        core::iter::once((0, 0)).chain(WIENER_NS_CONFIG_Y.iter().map(|&(dy, dx, _)| (dy, dx)));
-    let mut first: Option<(usize, isize, isize, u16)> = None;
-    for (dy, dx) in taps {
-        let row = padded_row(rows, (r + R).wrapping_add_signed(dy), padded_width)?;
-        let Some(samples) = T::u16_slice(row) else {
-            return Ok(());
-        };
-        let start = R.wrapping_add_signed(dx);
-        let reads = samples
-            .get(start..start + width)
-            .ok_or(ReconError::BufferLengthMismatch {
-                expected: start + width,
-                actual: samples.len(),
-            })?;
-        let limit = first.map_or(width, |(c, ..)| c);
-        let Some(reads) = reads.get(..limit) else {
-            continue;
-        };
-        if !u16_samples_exceed_with(backend, reads, max_sample) {
-            continue;
-        }
-        if let Some(c) = reads.iter().position(|&value| value > max_sample) {
-            first = Some((c, dy, dx, reads[c]));
-        }
-    }
-    match first {
-        Some((c, _dy, _dx, value)) => Err(ReconError::SampleOutOfRange {
-            plane: PlaneId::Y,
-            sample_index: r * width + c,
-            value,
-            max: max_sample,
-        }),
-        None => Ok(()),
     }
 }
 

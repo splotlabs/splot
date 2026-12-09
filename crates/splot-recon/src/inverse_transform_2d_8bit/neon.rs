@@ -800,6 +800,75 @@ fearless_simd::kernel!(
     }
 );
 
+#[inline]
+#[target_feature(enable = "neon")]
+fn residuals(t: Neon, dst: &mut [i32], min: int16x8_t, max: int16x8_t) -> impl Add + '_ {
+    move |at, pair, v| {
+        let clamped = vmaxq_s16(vminq_s16(v, max), min);
+        let lo = i32x4::simd_from(t, vmovl_s16(vget_low_s16(clamped)));
+        let hi = i32x4::simd_from(t, vmovl_high_s16(clamped));
+        if let Some(stride) = pair {
+            if let Some(out) = dst.get_mut(at..).and_then(<[i32]>::first_chunk_mut::<4>) {
+                lo.store_array(out);
+            }
+            if let Some(out) = dst
+                .get_mut(at + stride..)
+                .and_then(<[i32]>::first_chunk_mut::<4>)
+            {
+                hi.store_array(out);
+            }
+            return;
+        }
+        if let Some(out) = dst.get_mut(at..).and_then(<[i32]>::first_chunk_mut::<8>) {
+            let (a, b) = out.split_at_mut(4);
+            if let (Some(a), Some(b)) = (a.first_chunk_mut::<4>(), b.first_chunk_mut::<4>()) {
+                lo.store_array(a);
+                hi.store_array(b);
+            }
+        }
+    }
+}
+
+fearless_simd::kernel!(
+    #[inline(never)]
+    pub(super) fn residual(
+        t: Neon,
+        shape: InverseTransformAdd,
+        input: (&[i32], Option<FlatDequant>),
+        dst: &mut [i32],
+        bit_depth: BitDepth,
+        scratch: &mut [i32; 32 * 32],
+    ) -> bool {
+        let (coeffs, dequant) = input;
+        let (w, h) = (shape.w(), shape.h());
+        if !inputs_fit(t, coeffs, dequant) {
+            return false;
+        }
+        if coeffs.is_empty() {
+            dst.fill(0);
+            return true;
+        }
+        if matches!(shape.passes.1, Pass::Identity(_)) {
+            dst.fill(0);
+        }
+        let bound = 1i16 << bit_depth.bits();
+        let (min, max) = (vdupq_n_s16(-bound), vdupq_n_s16(bound - 1));
+        if w * h <= 32 {
+            let sink = residuals(t, dst, min, max);
+            return small::<true>(t, shape, (coeffs, dequant), sink, w);
+        }
+        transform::<true, _, _>(
+            t,
+            shape,
+            (coeffs, w, dequant),
+            (dst, w),
+            |dst| residuals(t, dst, min, max),
+            scratch,
+        )
+        .is_ok()
+    }
+);
+
 fearless_simd::kernel!(
     #[cold]
     #[inline(never)]

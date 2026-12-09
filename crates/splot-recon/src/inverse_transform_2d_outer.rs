@@ -202,13 +202,18 @@ pub fn inverse_transform_2d_outer_with_scratch_and_backend(
     )?;
 
     let h_shift = (orig_h / adj_h).trailing_zeros();
-    for (oi, dst) in residual.chunks_exact_mut(orig_w).enumerate() {
-        let src = &adj[(oi >> h_shift) * adj_w..][..adj_w];
-        if orig_w == adj_w {
+    if orig_w == adj_w {
+        for (oi, dst) in residual.chunks_exact_mut(orig_w).enumerate() {
+            let src = &adj[(oi >> h_shift) * adj_w..][..adj_w];
             dst.copy_from_slice(src); // splot-copy-ok: § 7.15.4 sample duplication row
-        } else {
-            duplicate_columns_with(backend, src, dst);
         }
+    } else {
+        splot_core::with_simd!(backend, simd => {
+            for (oi, dst) in residual.chunks_exact_mut(orig_w).enumerate() {
+                let src = &adj[(oi >> h_shift) * adj_w..][..adj_w];
+                duplicate_columns_lanes(simd, src, dst);
+            }
+        });
     }
     Ok(())
 }
@@ -447,7 +452,7 @@ fn horizontal_sum<S: Simd>(simd: S, v: i32x4<S>, carry: &mut i32x4<S>) -> i32x4<
 }
 
 #[inline]
-fn duplicate_columns_lanes<S: Simd>(simd: S, src: &[i32], dst: &mut [i32]) {
+pub(crate) fn duplicate_columns_lanes<S: Simd>(simd: S, src: &[i32], dst: &mut [i32]) {
     let dst = dst.as_chunks_mut::<8>().0;
     for (pair, &src) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
         let v = i32x4::load_array(simd, src);
@@ -460,6 +465,7 @@ fn duplicate_columns_lanes<S: Simd>(simd: S, src: &[i32], dst: &mut [i32]) {
 }
 
 #[inline]
+#[cfg(test)]
 pub(crate) fn duplicate_columns_with(backend: SimdBackend, src: &[i32], dst: &mut [i32]) {
     splot_core::with_simd!(backend, simd => duplicate_columns_lanes(simd, src, dst));
 }

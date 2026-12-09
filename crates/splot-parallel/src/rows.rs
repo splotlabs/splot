@@ -66,6 +66,7 @@ impl<W: FrameWork + ?Sized> FrameWork for Arc<W> {
 ///
 /// The next row and its running bit share one atomic, so the bit is set only by the claim that wins the row: a scan that sees it set knows a worker runs that row and scans again after it.
 #[derive(Debug)]
+#[repr(align(128))]
 pub struct Stage {
     /// The next row, shifted left by one, plus [`Self::RUNNING`].
     state: AtomicUsize,
@@ -152,6 +153,7 @@ const DONE: u8 = 2;
 ///
 /// The row list is published once per frame and only read after that, a row changes state by an atomic exchange, and the counts of pending and unfinished rows let a scan of a stage with nothing to hand out return early.
 #[derive(Debug, Default)]
+#[repr(align(128))]
 pub struct ParallelStage {
     rows: OnceLock<Vec<AtomicU8>>,
     /// The last frame's row list, kept for its allocation.

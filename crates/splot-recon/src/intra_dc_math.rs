@@ -218,6 +218,13 @@ pub(crate) fn validate_intra_edge_samples<T: ReconSample>(
         });
     }
     let max = bit_depth.max_sample();
+    if samples.len() == 1 {
+        return if samples[0].to_u16() > max {
+            find_exceeded_sample(samples, max)
+        } else {
+            Ok(())
+        };
+    }
     if !crate::sample_range::samples_exceed(samples, max) {
         return Ok(());
     }

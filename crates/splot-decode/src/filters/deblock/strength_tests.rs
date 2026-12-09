@@ -95,7 +95,10 @@ fn lane_strengths_keep_to_15_bits() {
         (9, (0x8001, 3)),
         (11, (4, 0x8000)),
     ] {
-        cache.values[qindex].set(strengths);
+        cache.values[qindex].store(
+            u64::from(strengths.0 as u32) | (u64::from(strengths.1 as u32) << 32),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
     let lane = |index: usize| [7, 9, 11][index % 3];
     let sides = [

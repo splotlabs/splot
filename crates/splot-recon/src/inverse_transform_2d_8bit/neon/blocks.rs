@@ -42,7 +42,7 @@ pub(super) fn block8<const WORDS: bool>(
         Pass::Eight(k) => rows!(|x| eight!(t, k, x)),
         _ => rows!(|x| dct8!(t, &DCT_TABLES, [x])),
     };
-    if WORDS && !unsaturated(&y) {
+    if WORDS && !unsaturated(&y[..coded]) {
         return false;
     }
     let mut put = |o: usize, [lo, hi]: [int32x4_t; 2]| add(o * stride, narrow(lo, hi, col_shift));
@@ -55,7 +55,7 @@ pub(super) fn block8<const WORDS: bool>(
         }
         Pass::Eight(k) => {
             let mut acc = [[zero32; 2]; 8];
-            for (r, &y) in y.iter().enumerate() {
+            for (r, &y) in y.iter().enumerate().take(coded) {
                 let kv = lanes(t, &k[r][0]);
                 col_mac!(acc, y, kv; 0 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7);
             }
@@ -65,7 +65,13 @@ pub(super) fn block8<const WORDS: bool>(
         }
         _ => {
             let (mut even, mut odd) = ([[zero32; 2]; 4], [[zero32; 2]; 4]);
-            for (p, pair) in y.as_chunks::<2>().0.iter().enumerate() {
+            for (p, pair) in y
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .enumerate()
+                .take(coded.div_ceil(2))
+            {
                 let kv = lanes(t, &COL8[p][0]);
                 col_mac!(even, pair[0], kv; 0 0 1 1 2 2 3 3);
                 col_mac!(odd, pair[1], kv; 0 4 1 5 2 6 3 7);

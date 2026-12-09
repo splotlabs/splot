@@ -46,6 +46,8 @@ pub(crate) struct PassEdges {
     /// decided its last row's edges only from cells that, met again in the
     /// next row, decide the same.
     repeat: Vec<bool>,
+    /// Per-plane cached adaptive deblock strengths reused across sections and frames.
+    strengths: [Option<Box<StrengthCache>>; 3],
 }
 
 /// Where one plane pass's edges sit: its plane geometry and the frame
@@ -319,15 +321,37 @@ impl PassEdges {
         let lines = if PASS == 0 { self.cols } else { self.rows };
         self.live.clear();
         self.live.resize(lines, false);
-        let strengths = StrengthCache::new(
+        let (quant_delta, df_delta_q, bit_depth) = (
             plane_pass.quant_delta,
             plane_pass.df_delta_q,
             plane_pass.bit_depth,
         );
+        let mut strengths = self.strengths[PLANE]
+            .take()
+            .unwrap_or_else(|| Box::new(StrengthCache::new(quant_delta, df_delta_q, bit_depth)));
+        strengths.prepare(quant_delta, df_delta_q, bit_depth);
+        let result = self.build_specialized_with_strengths::<PLANE, PASS>(
+            backend, grid, plane_pass, geometry, first, &strengths,
+        );
+        self.strengths[PLANE] = Some(strengths);
+        result
+    }
+
+    fn build_specialized_with_strengths<const PLANE: usize, const PASS: usize>(
+        &mut self,
+        backend: splot_core::simd::SimdBackend,
+        grid: &MiGrid<'_>,
+        plane_pass: &PlanePass,
+        geometry: &PassGeometry<'_>,
+        first: usize,
+        strengths: &StrengthCache,
+    ) -> Result<(), DeblockError> {
+        let sub_x = plane_pass.plane_sub_x;
+        let row_step = plane_pass.row_step;
         if !plane_pass.allow_df_sub_pu {
             let facts = grid.facts.ok_or(DeblockError::Workspace)?;
             return self.build_from_facts::<PLANE, PASS>(
-                backend, facts, plane_pass, geometry, first, &strengths,
+                backend, facts, plane_pass, geometry, first, strengths,
             );
         }
         if PASS == 0 {
@@ -383,7 +407,7 @@ impl PassEdges {
                                         starts_tile(geometry.tile_starts, c),
                                     );
                                     let edge = edge_at_blocks::<PLANE, 0>(
-                                        blocks, ctx, geometry, &strengths,
+                                        blocks, ctx, geometry, strengths,
                                     )?;
                                     if repeats::<0>(blocks, ctx) {
                                         self.seen[col_index] = (left, id, edge);
@@ -419,7 +443,7 @@ impl PassEdges {
                                     (prev, prev),
                                     plane_pass.edge_context(r, k << sub_x, tile_edge),
                                     geometry,
-                                    &strengths,
+                                    strengths,
                                 )?,
                             };
                             if alike {
@@ -461,12 +485,8 @@ impl PassEdges {
                     let record = grid.record::<PLANE>(ids.0, r, c)?;
                     if record.sub_pu_size.is_some() {
                         let ctx = plane_pass.edge_context(r, c, row_tile_edge);
-                        let edge = edge_at_blocks::<PLANE, 1>(
-                            (record, record),
-                            ctx,
-                            geometry,
-                            &strengths,
-                        )?;
+                        let edge =
+                            edge_at_blocks::<PLANE, 1>((record, record), ctx, geometry, strengths)?;
                         if !edge.is_none() {
                             self.edges[row_out + col_index..row_out + col_index + run].fill(edge);
                             row_live = true;
@@ -487,7 +507,7 @@ impl PassEdges {
                 } else {
                     1
                 };
-                let edge = edge_at_blocks::<PLANE, 1>((curr, prev), ctx, geometry, &strengths)?;
+                let edge = edge_at_blocks::<PLANE, 1>((curr, prev), ctx, geometry, strengths)?;
                 if !edge.is_none() {
                     self.edges[row_out + col_index..row_out + col_index + run].fill(edge);
                     row_live = true;

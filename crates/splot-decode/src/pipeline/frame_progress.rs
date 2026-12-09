@@ -262,6 +262,7 @@ pub(crate) struct FrameProgress<T: ReconSample> {
     /// The filtered workspace while it owns the frame's sample buffers.
     workspace: Mutex<Option<CurrentFrameWorkspace<T>>>,
     layout: OnceLock<Mutex<ProgressLayout>>,
+    border_publish: Mutex<usize>,
     spare_stripes: Mutex<Vec<StripeProgress>>,
     published_luma_rows: WatermarkCell,
     terminal_published: CompletionCell<()>,
@@ -328,6 +329,7 @@ impl<T: ReconSample> FrameProgress<T> {
             frontier: AtomicUsize::new(UNCLAIMED),
             workspace: Mutex::new(Some(workspace)),
             layout: OnceLock::new(),
+            border_publish: Mutex::new(0),
             spare_stripes: Mutex::new(Vec::new()),
             published_luma_rows: WatermarkCell::new(),
             terminal_published: CompletionCell::new(),
@@ -342,6 +344,7 @@ impl<T: ReconSample> FrameProgress<T> {
             *self.spare_stripes.get_mut() = layout.into_inner().stripes;
         }
         self.spare_stripes.get_mut().clear();
+        *self.border_publish.get_mut() = 0;
         self.info = info;
         self.planes = planes;
         *self.frontier.get_mut() = UNCLAIMED;
@@ -570,11 +573,16 @@ impl<T: ReconSample> FrameProgress<T> {
         let Some(layout) = self.layout.get() else {
             return;
         };
-        let mut layout = layout.lock();
-        let prev_rows = prefix_rows(&layout);
-        let rows = complete_stripe(&mut layout, stripe);
-        if rows > prev_rows {
-            self.extend_prefix_borders(prev_rows, rows);
+        let rows = complete_stripe(&mut layout.lock(), stripe);
+        self.publish_rows(rows);
+    }
+
+    /// Extends borders through `rows` under `border_publish`, then publishes the watermark.
+    fn publish_rows(&self, rows: usize) {
+        let mut extended = self.border_publish.lock();
+        if rows > *extended {
+            self.extend_prefix_borders(*extended, rows);
+            *extended = rows;
         }
         self.published_luma_rows.publish(rows);
     }
@@ -613,7 +621,7 @@ impl<T: ReconSample> FrameProgress<T> {
                 continue;
             }
             let ptr = storage.backing.as_ptr().wrapping_add(off);
-            let slice = unsafe { slice::from_raw_parts_mut(ptr, len) }; // SAFETY: layout lock holds exclusive access to newly completed unleased border rows.
+            let slice = unsafe { slice::from_raw_parts_mut(ptr, len) }; // SAFETY: the caller holds `border_publish`, so no other extension runs; rows past the published watermark are landed, unleased and not yet readable, and `with_unpublished_workspace` refuses once any stripe lands in the prefix.
             splot_recon::extend_plane_borders_slice(
                 slice,
                 backing_start_row,
@@ -631,23 +639,20 @@ impl<T: ReconSample> FrameProgress<T> {
         let Some(layout) = self.layout.get() else {
             return false;
         };
-        let mut layout = layout.lock();
-        let Some(entry) = layout.stripes.get_mut(stripe) else {
-            return false;
+        let rows = {
+            let mut layout = layout.lock();
+            let Some(entry) = layout.stripes.get_mut(stripe) else {
+                return false;
+            };
+            if entry.holds != 1 {
+                return false;
+            }
+            entry.holds = 0;
+            entry.leased = false;
+            layout.direct_landed += 1;
+            complete_stripe(&mut layout, stripe)
         };
-        if entry.holds != 1 {
-            return false;
-        }
-        entry.holds = 0;
-        entry.leased = false;
-        layout.direct_landed += 1;
-        let prev_rows = prefix_rows(&layout);
-        let rows = complete_stripe(&mut layout, stripe);
-        if rows > prev_rows {
-            self.extend_prefix_borders(prev_rows, rows);
-        }
-        self.published_luma_rows.publish(rows);
-        drop(layout);
+        self.publish_rows(rows);
         true
     }
 
@@ -670,10 +675,9 @@ impl<T: ReconSample> FrameProgress<T> {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        if layout
-            .as_ref()
-            .is_some_and(|layout| layout.stripes.iter().any(|stripe| stripe.leased))
-            || released.is_err_and(|frontier| frontier != RELEASED)
+        if layout.as_ref().is_some_and(|layout| {
+            prefix_rows(layout) != 0 || layout.stripes.iter().any(|stripe| stripe.leased)
+        }) || released.is_err_and(|frontier| frontier != RELEASED)
             || self.published_luma_rows.current() != 0
         {
             return Err(live_direct_lease());
@@ -691,16 +695,18 @@ impl<T: ReconSample> FrameProgress<T> {
         }
         let mut borders_ready = false;
         if let Some(layout) = self.layout.get() {
-            let mut layout = layout.lock();
-            if layout.stripes.iter().any(|stripe| stripe.leased) {
-                return Err(live_direct_lease());
-            }
-            layout.freezing = true;
-            let published = prefix_rows(&layout);
-            if layout.all_direct_extended() {
-                borders_ready = true;
-            } else if published > 0 {
-                self.extend_prefix_borders(published, self.luma_height);
+            let (all_direct, published) = {
+                let mut layout = layout.lock();
+                if layout.stripes.iter().any(|stripe| stripe.leased) {
+                    return Err(live_direct_lease());
+                }
+                layout.freezing = true;
+                (layout.all_direct_extended(), prefix_rows(&layout))
+            };
+            if all_direct || published > 0 {
+                let mut extended = self.border_publish.lock();
+                self.extend_prefix_borders(*extended, self.luma_height);
+                *extended = self.luma_height;
                 borders_ready = true;
             }
         }
