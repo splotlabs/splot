@@ -574,10 +574,11 @@ impl<T: ReconSample> FrameProgress<T> {
             return;
         };
         let mut layout = layout.lock();
-        let prev_rows = prefix_rows(&layout);
         let rows = complete_stripe(&mut layout, stripe);
-        if rows > prev_rows {
-            self.extend_prefix_borders(prev_rows, rows);
+        let mut extended = self.border_publish.lock();
+        if rows > *extended {
+            self.extend_prefix_borders(*extended, rows);
+            *extended = rows;
         }
         self.published_luma_rows.publish(rows);
     }
@@ -616,7 +617,7 @@ impl<T: ReconSample> FrameProgress<T> {
                 continue;
             }
             let ptr = storage.backing.as_ptr().wrapping_add(off);
-            let slice = unsafe { slice::from_raw_parts_mut(ptr, len) }; // SAFETY: layout lock holds exclusive access to newly completed unleased border rows.
+            let slice = unsafe { slice::from_raw_parts_mut(ptr, len) }; // SAFETY: the caller holds `border_publish`, so no other extension runs; rows past the published watermark are landed, unleased and not yet readable, and `with_unpublished_workspace` refuses once any stripe lands in the prefix.
             splot_recon::extend_plane_borders_slice(
                 slice,
                 backing_start_row,
@@ -651,8 +652,8 @@ impl<T: ReconSample> FrameProgress<T> {
         if rows > *extended {
             self.extend_prefix_borders(*extended, rows);
             *extended = rows;
-            self.published_luma_rows.publish(rows);
         }
+        self.published_luma_rows.publish(rows);
         true
     }
 
@@ -675,10 +676,9 @@ impl<T: ReconSample> FrameProgress<T> {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        if layout
-            .as_ref()
-            .is_some_and(|layout| layout.stripes.iter().any(|stripe| stripe.leased))
-            || released.is_err_and(|frontier| frontier != RELEASED)
+        if layout.as_ref().is_some_and(|layout| {
+            prefix_rows(layout) != 0 || layout.stripes.iter().any(|stripe| stripe.leased)
+        }) || released.is_err_and(|frontier| frontier != RELEASED)
             || self.published_luma_rows.current() != 0
         {
             return Err(live_direct_lease());

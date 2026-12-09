@@ -115,14 +115,6 @@ pub struct WienerNsChromaScratch {
     luma_ds: Vec<u16>,
 }
 
-impl WienerNsChromaScratch {
-    /// Returns the most recently computed downsampled luma window.
-    #[must_use]
-    pub fn luma_ds(&self) -> &[u16] {
-        &self.luma_ds
-    }
-}
-
 fn overflow(context: &'static str) -> ReconError {
     ReconError::ArithmeticOverflow { context }
 }
@@ -240,9 +232,9 @@ pub fn wiener_ns_filter_chroma_block_padded_into_with<O: ReconSample, T: ReconSa
     Ok(())
 }
 
-/// Applies chroma Wiener NS filtering from padded `(chroma_rows, col)` and a precomputed downsampled luma window (from [`wiener_ns_chroma_luma_window_with`]).
+/// Applies chroma Wiener NS filtering from padded `(chroma_rows, col)` and the downsampled luma window that [`wiener_ns_chroma_luma_window_with`] last left in `luma`.
 /// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+/// Returns an error on invalid parameters, geometry, or storage, or when `luma` holds no window of this block's size.
 #[inline]
 pub fn wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with<
     O: ReconSample,
@@ -252,39 +244,7 @@ pub fn wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with<
     output: &mut [O],
     params: &WienerNsChromaFilter<'_>,
     chroma: (&[&[T]], usize),
-    luma_ds: &[u16],
-) -> Result<()> {
-    wiener_ns_filter_chroma_block_padded_with_luma_ds_impl(
-        backend, output, params, chroma, luma_ds, true,
-    )
-}
-
-/// [`wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with`] for decoder-owned planes whose samples are already clamped to `params.bit_depth`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
-#[inline]
-pub fn wiener_ns_filter_chroma_block_padded_with_luma_ds_clamped_into_with<
-    O: ReconSample,
-    T: ReconSample,
->(
-    backend: SimdBackend,
-    output: &mut [O],
-    params: &WienerNsChromaFilter<'_>,
-    chroma: (&[&[T]], usize),
-    luma_ds: &[u16],
-) -> Result<()> {
-    wiener_ns_filter_chroma_block_padded_with_luma_ds_impl(
-        backend, output, params, chroma, luma_ds, false,
-    )
-}
-
-fn wiener_ns_filter_chroma_block_padded_with_luma_ds_impl<O: ReconSample, T: ReconSample>(
-    backend: SimdBackend,
-    output: &mut [O],
-    params: &WienerNsChromaFilter<'_>,
-    chroma: (&[&[T]], usize),
-    luma_ds: &[u16],
-    validate_samples: bool,
+    luma: &WienerNsChromaScratch,
 ) -> Result<()> {
     validate_sample_type::<O>(params.bit_depth)?;
     validate_sample_type::<T>(params.bit_depth)?;
@@ -292,14 +252,13 @@ fn wiener_ns_filter_chroma_block_padded_with_luma_ds_impl<O: ReconSample, T: Rec
     let max_sample = params.bit_depth.max_sample();
     let chroma_shape = padded_window_shape(params.width, params.height, 0, 0)?;
     validate_padded_window(chroma, chroma_shape)?;
-    if validate_samples {
-        validate_padded_samples(backend, chroma, chroma_shape, max_sample)?;
-    }
+    validate_padded_samples(backend, chroma, chroma_shape, max_sample)?;
+    let luma_ds = &luma.luma_ds;
     if params.reads_luma() {
         let ds_len = (params.width + 2 * WIENER_NS_CHROMA_TAP_RADIUS)
             .checked_mul(params.height + 2 * WIENER_NS_CHROMA_TAP_RADIUS)
             .ok_or(overflow("Wiener NS chroma downsample scratch length"))?;
-        if luma_ds.len() < ds_len {
+        if luma_ds.len() != ds_len {
             return Err(ReconError::BufferLengthMismatch {
                 expected: ds_len,
                 actual: luma_ds.len(),
@@ -409,14 +368,7 @@ fn prepare_chroma_padded<T: ReconSample>(
         return Ok(context);
     }
     let luma = luma.unwrap_or((&[], 0));
-    prepare_luma_ds(
-        backend,
-        &params.luma_window(),
-        luma,
-        &context,
-        scratch,
-        true,
-    )?;
+    prepare_luma_ds(backend, &params.luma_window(), luma, &context, scratch)?;
     Ok(context)
 }
 
@@ -431,22 +383,7 @@ pub fn wiener_ns_chroma_luma_window_with<'s, T: ReconSample>(
 ) -> Result<&'s [u16]> {
     validate_sample_type::<T>(window.bit_depth)?;
     let context = luma_context(window)?;
-    prepare_luma_ds(backend, window, (luma_rows, 0), &context, scratch, true)?;
-    Ok(&scratch.luma_ds)
-}
-
-/// [`wiener_ns_chroma_luma_window_with`] for decoder-owned planes whose samples are already clamped to `window.bit_depth`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
-pub fn wiener_ns_chroma_luma_window_clamped_with<'s, T: ReconSample>(
-    backend: SimdBackend,
-    window: &WienerNsChromaLumaWindow,
-    luma_rows: &[&[T]],
-    scratch: &'s mut WienerNsChromaScratch,
-) -> Result<&'s [u16]> {
-    validate_sample_type::<T>(window.bit_depth)?;
-    let context = luma_context(window)?;
-    prepare_luma_ds(backend, window, (luma_rows, 0), &context, scratch, false)?;
+    prepare_luma_ds(backend, window, (luma_rows, 0), &context, scratch)?;
     Ok(&scratch.luma_ds)
 }
 
@@ -456,7 +393,6 @@ fn prepare_luma_ds<T: ReconSample>(
     luma: (&[&[T]], usize),
     context: &ChromaFilterContext,
     scratch: &mut WienerNsChromaScratch,
-    validate_samples: bool,
 ) -> Result<()> {
     let max_sample = params.bit_depth.max_sample();
     let luma_shape = padded_window_shape(
@@ -466,9 +402,7 @@ fn prepare_luma_ds<T: ReconSample>(
         params.subsampling_y,
     )?;
     validate_padded_window(luma, luma_shape)?;
-    if validate_samples {
-        validate_padded_samples(backend, luma, luma_shape, max_sample)?;
-    }
+    validate_padded_samples(backend, luma, luma_shape, max_sample)?;
 
     let ds_width = params.width + 2 * WIENER_NS_CHROMA_TAP_RADIUS;
     let ds_height = params.height + 2 * WIENER_NS_CHROMA_TAP_RADIUS;

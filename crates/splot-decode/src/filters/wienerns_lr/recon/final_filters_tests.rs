@@ -1357,7 +1357,7 @@ fn unsplit_luma_lr(
                 .luma_lr_cell_subclasses(
                     backend,
                     block,
-                    &window,
+                    (splot_recon::CheckedRows::new_with(backend, &window.rows[..window.len], BitDepth::Ten).unwrap(), window.origin_x, window.origin_y),
                     qindex,
                     PC_WIENER_FULL_CLASSES,
                     filter_set_index,
@@ -1382,7 +1382,7 @@ fn unsplit_luma_lr(
                 .luma_lr_cell_subclasses(
                     backend,
                     block,
-                    &window,
+                    (splot_recon::CheckedRows::new_with(backend, &window.rows[..window.len], BitDepth::Ten).unwrap(), window.origin_x, window.origin_y),
                     qindex,
                     num_classes,
                     filter_set_index,

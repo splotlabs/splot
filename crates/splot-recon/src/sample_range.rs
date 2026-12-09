@@ -6,7 +6,78 @@
 use fearless_simd::{Bytes as _, Simd, SimdBase, u16x16};
 use splot_core::simd::SimdBackend;
 
-use crate::ReconSample;
+use crate::{BitDepth, PlaneId, ReconError, ReconSample, Result};
+
+/// Source rows whose every sample `splot-recon` has checked against a bit depth, so filters that take them skip their own range scan.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckedRows<'a, T> {
+    rows: &'a [&'a [T]],
+    bit_depth: BitDepth,
+}
+
+impl<'a, T: ReconSample> CheckedRows<'a, T> {
+    /// Checks every sample of every row against `bit_depth` using `backend`.
+    /// # Errors
+    /// Returns an error when `T` cannot hold `bit_depth` samples or a sample exceeds its maximum.
+    pub fn new_with(
+        backend: SimdBackend,
+        rows: &'a [&'a [T]],
+        bit_depth: BitDepth,
+    ) -> Result<Self> {
+        crate::intra_dc_math::validate_sample_type::<T>(bit_depth)?;
+        let max = bit_depth.max_sample();
+        let mut offset = 0;
+        for row in rows {
+            if samples_exceed_with(backend, row, max)
+                && let Some((index, value)) = row
+                    .iter()
+                    .map(|sample| sample.to_u16())
+                    .enumerate()
+                    .find(|&(_, value)| value > max)
+            {
+                return Err(ReconError::SampleOutOfRange {
+                    plane: PlaneId::Y,
+                    sample_index: offset + index,
+                    value,
+                    max,
+                });
+            }
+            offset += row.len();
+        }
+        Ok(Self { rows, bit_depth })
+    }
+
+    /// The checked rows.
+    #[must_use]
+    pub const fn rows(self) -> &'a [&'a [T]] {
+        self.rows
+    }
+
+    /// The bit depth the rows were checked against.
+    #[must_use]
+    pub const fn bit_depth(self) -> BitDepth {
+        self.bit_depth
+    }
+
+    /// Rows `start..end`, still checked; `None` when the range is out of bounds.
+    #[must_use]
+    pub fn sub_rows(self, start: usize, end: usize) -> Option<Self> {
+        Some(Self {
+            rows: self.rows.get(start..end)?,
+            bit_depth: self.bit_depth,
+        })
+    }
+
+    pub(crate) fn for_depth(self, bit_depth: BitDepth) -> Result<&'a [&'a [T]]> {
+        if self.bit_depth == bit_depth {
+            Ok(self.rows)
+        } else {
+            Err(ReconError::InvalidParameter {
+                context: "checked rows bit depth differs from the filter bit depth",
+            })
+        }
+    }
+}
 
 #[inline]
 pub(crate) fn samples_exceed<T: ReconSample>(samples: &[T], max_sample: u16) -> bool {

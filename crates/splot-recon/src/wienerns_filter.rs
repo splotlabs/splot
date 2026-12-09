@@ -17,7 +17,7 @@ use crate::loop_restoration::{row_slice, rows_cover};
 use crate::lr_madd::{self, TapPairs};
 #[cfg(test)]
 use crate::math::round2_i32;
-use crate::sample_range::u16_samples_exceed_with;
+use crate::sample_range::{CheckedRows, u16_samples_exceed_with};
 use crate::{BitDepth, ReconError, ReconSample, Result};
 use splot_core::simd::SimdBackend;
 
@@ -211,22 +211,29 @@ pub fn wiener_ns_filter_luma_block_padded_into_with<T: ReconSample>(
     )
 }
 
-/// [`wiener_ns_filter_luma_block_padded_into_with`] for decoder-owned planes whose samples are already clamped to `params.bit_depth`.
+/// [`wiener_ns_filter_luma_block_padded_into_with`] on rows [`CheckedRows`] already range-checked, skipping the source scan.
 /// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+/// Returns an error on invalid parameters, geometry, or storage, or when `source` was checked against another bit depth.
 #[inline]
-pub fn wiener_ns_filter_luma_block_padded_clamped_into_with<T: ReconSample>(
+pub fn wiener_ns_filter_luma_block_padded_checked_into_with<T: ReconSample>(
     backend: SimdBackend,
     output: &mut [T],
     params: &WienerNsLumaFilter<'_>,
-    source: (&[&[T]], usize),
+    (source, col): (CheckedRows<'_, T>, usize),
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
+    let rows = source.for_depth(params.bit_depth)?;
     let subclasses = params
         .subclasses
         .map_or(LumaSubclassLayout::Uniform, LumaSubclassLayout::Samples);
     wiener_ns_filter_luma_block_padded_layout_into(
-        backend, output, params, source, subclasses, scratch, false,
+        backend,
+        output,
+        params,
+        (rows, col),
+        subclasses,
+        scratch,
+        false,
     )
 }
 
@@ -275,23 +282,24 @@ pub fn wiener_ns_filter_luma_block_padded_cells_into_with<T: ReconSample>(
     )
 }
 
-/// [`wiener_ns_filter_luma_block_padded_cells_into_with`] for decoder-owned planes whose samples are already clamped to `params.bit_depth`.
+/// [`wiener_ns_filter_luma_block_padded_cells_into_with`] on rows [`CheckedRows`] already range-checked, skipping the source scan.
 /// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+/// Returns an error on invalid parameters, geometry, or storage, or when `source` was checked against another bit depth.
 #[inline]
-pub fn wiener_ns_filter_luma_block_padded_cells_clamped_into_with<T: ReconSample>(
+pub fn wiener_ns_filter_luma_block_padded_cells_checked_into_with<T: ReconSample>(
     backend: SimdBackend,
     output: &mut [T],
     params: &WienerNsLumaFilter<'_>,
-    source: (&[&[T]], usize),
+    (source, col): (CheckedRows<'_, T>, usize),
     cell_subclasses: &[u8],
     scratch: &mut WienerNsLumaScratch,
 ) -> Result<()> {
+    let rows = source.for_depth(params.bit_depth)?;
     wiener_ns_filter_luma_block_padded_layout_into(
         backend,
         output,
         params,
-        source,
+        (rows, col),
         LumaSubclassLayout::Cells {
             values: cell_subclasses,
             cols: params.width.div_ceil(4),

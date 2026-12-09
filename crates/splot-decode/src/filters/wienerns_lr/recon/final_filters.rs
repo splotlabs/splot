@@ -13,18 +13,18 @@ use crate::filters::source::{FramePlane, StripeCopyError, StripeInitialization, 
 use crate::support::reusable_scratch::with_reusable_scratch;
 use splot_core::headers::frame::{FrameHeaderCore, FrameRestorationType, LrPlaneParams};
 use splot_recon::{
-    LoopRestorationPlaneBounds, LoopRestorationSource, LoopRestorationSourceBounds,
+    CheckedRows, LoopRestorationPlaneBounds, LoopRestorationSource, LoopRestorationSourceBounds,
     PC_WIENER_CLASSIFY_READ_RADIUS, PC_WIENER_FILTER_TAP_RADIUS, PC_WIENER_FULL_CLASSES,
     PcWienerClassifyParams, PcWienerClassifyScratch, PcWienerFilter, PlaneId, PlaneRect,
     ReconError, ReconSample, Result as ReconResult, WIENER_NS_CHROMA_COEFFS,
     WIENER_NS_CHROMA_TAP_RADIUS, WIENER_NS_LUMA_COEFFS, WIENER_NS_LUMA_TAP_RADIUS,
     WienerNsChromaFilter, WienerNsChromaScratch, WienerNsLumaFilter, WienerNsLumaScratch,
-    pc_wiener_classify_grid_padded_classes_clamped_into_with,
-    pc_wiener_filter_block_padded_clamped_with, pc_wiener_filter_set_index,
-    pc_wiener_subclass_table, wiener_ns_chroma_luma_window_clamped_with,
-    wiener_ns_filter_chroma_block_padded_with_luma_ds_clamped_into_with,
-    wiener_ns_filter_luma_block_padded_cells_clamped_into_with,
-    wiener_ns_filter_luma_block_padded_clamped_into_with,
+    pc_wiener_classify_grid_padded_classes_checked_into_with,
+    pc_wiener_filter_block_padded_checked_with, pc_wiener_filter_set_index,
+    pc_wiener_subclass_table, wiener_ns_chroma_luma_window_with,
+    wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with,
+    wiener_ns_filter_luma_block_padded_cells_checked_into_with,
+    wiener_ns_filter_luma_block_padded_checked_into_with,
 };
 #[cfg(test)]
 use splot_recon::{
@@ -947,9 +947,15 @@ impl<'a, T: ReconSample> LrSourceRows<'a, T> {
 
     /// The rows reaching `tap_radius` around the block, and the column in
     /// each row where they start.
-    fn tail(&self, tap_radius: usize) -> Option<(&[&'a [T]], usize)> {
+    fn tail_offsets(&self, tap_radius: usize) -> Option<(usize, usize)> {
         let skip_x = self.radius.0.checked_sub(tap_radius)?;
         let skip_y = self.radius.1.checked_sub(tap_radius)?;
+        (2 * skip_y <= self.len).then_some((skip_y, skip_x))
+    }
+
+    #[cfg(test)]
+    fn tail(&self, tap_radius: usize) -> Option<(&[&'a [T]], usize)> {
+        let (skip_y, skip_x) = self.tail_offsets(tap_radius)?;
         Some((self.rows.get(skip_y..self.len - skip_y)?, skip_x))
     }
 }
@@ -1340,60 +1346,55 @@ impl StripeChain<'_> {
                     )
                     .map_err(lr_window_error)?;
                     let chroma_rows = &chroma_window.rows[..chroma_window.len];
-                    let luma_ds: &[u16] = if params.reads_luma() {
-                        if !luma_ds_ready {
-                            let luma_scratch = luma_scratch
-                                .take()
-                                .ok_or_else(super::lr_pipeline_state_error)?;
-                            let luma_block_x = block_x
-                                .checked_mul(1 << sub_x)
-                                .ok_or_else(super::lr_pipeline_state_error)?;
-                            let luma_block_y = block_y
-                                .checked_mul(1 << sub_y)
-                                .ok_or_else(super::lr_pipeline_state_error)?;
-                            let luma_window = LrSourceRows::resolve(
-                                luma_scratch,
-                                PlaneId::Y,
-                                curr_luma,
-                                cdef_luma,
-                                cdef_luma_overlap,
-                                &bounds,
-                                luma_block_x,
-                                luma_block_y,
-                                clipped
-                                    .width
-                                    .checked_shl(sub_x as u32)
-                                    .ok_or_else(super::lr_pipeline_state_error)?,
-                                clipped
-                                    .height
-                                    .checked_shl(sub_y as u32)
-                                    .ok_or_else(super::lr_pipeline_state_error)?,
-                                (
-                                    WIENER_NS_CHROMA_TAP_RADIUS << sub_x,
-                                    WIENER_NS_CHROMA_TAP_RADIUS << sub_y,
-                                ),
-                            )
-                            .map_err(lr_window_error)?;
-                            let luma_rows = &luma_window.rows[..luma_window.len];
-                            let _ = wiener_ns_chroma_luma_window_clamped_with(
-                                backend,
-                                &params.luma_window(),
-                                luma_rows,
-                                chroma_scratch,
-                            )
-                            .map_err(|error| lr_plane_window_error(&error, plane.plane_id))?;
-                            luma_ds_ready = true;
-                        }
-                        chroma_scratch.luma_ds()
-                    } else {
-                        &[]
-                    };
-                    wiener_ns_filter_chroma_block_padded_with_luma_ds_clamped_into_with(
+                    if params.reads_luma() && !luma_ds_ready {
+                        let luma_scratch = luma_scratch
+                            .take()
+                            .ok_or_else(super::lr_pipeline_state_error)?;
+                        let luma_block_x = block_x
+                            .checked_mul(1 << sub_x)
+                            .ok_or_else(super::lr_pipeline_state_error)?;
+                        let luma_block_y = block_y
+                            .checked_mul(1 << sub_y)
+                            .ok_or_else(super::lr_pipeline_state_error)?;
+                        let luma_window = LrSourceRows::resolve(
+                            luma_scratch,
+                            PlaneId::Y,
+                            curr_luma,
+                            cdef_luma,
+                            cdef_luma_overlap,
+                            &bounds,
+                            luma_block_x,
+                            luma_block_y,
+                            clipped
+                                .width
+                                .checked_shl(sub_x as u32)
+                                .ok_or_else(super::lr_pipeline_state_error)?,
+                            clipped
+                                .height
+                                .checked_shl(sub_y as u32)
+                                .ok_or_else(super::lr_pipeline_state_error)?,
+                            (
+                                WIENER_NS_CHROMA_TAP_RADIUS << sub_x,
+                                WIENER_NS_CHROMA_TAP_RADIUS << sub_y,
+                            ),
+                        )
+                        .map_err(lr_window_error)?;
+                        let luma_rows = &luma_window.rows[..luma_window.len];
+                        let _ = wiener_ns_chroma_luma_window_with(
+                            backend,
+                            &params.luma_window(),
+                            luma_rows,
+                            chroma_scratch,
+                        )
+                        .map_err(|error| lr_plane_window_error(&error, plane.plane_id))?;
+                        luma_ds_ready = true;
+                    }
+                    wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(
                         backend,
                         output,
                         &params,
                         (chroma_rows, 0),
-                        luma_ds,
+                        chroma_scratch,
                     )
                     .map_err(|error| lr_plane_window_error(&error, plane.plane_id))?;
                     self.preserve_lossless_lr_samples(
@@ -1462,9 +1463,16 @@ impl StripeChain<'_> {
                 [tap_radius.max(PC_WIENER_CLASSIFY_READ_RADIUS); 2].into(),
             )
             .map_err(lr_window_error)?;
-            let (rows, col) = window
-                .tail(tap_radius)
+            let checked =
+                CheckedRows::new_with(backend, &window.rows[..window.len], self.bit_depth)
+                    .map_err(lr_window_error)?;
+            let (skip_rows, col) = window
+                .tail_offsets(tap_radius)
                 .ok_or_else(super::lr_pipeline_state_error)?;
+            let tail = checked
+                .sub_rows(skip_rows, window.len - skip_rows)
+                .ok_or_else(super::lr_pipeline_state_error)?;
+            let rows = tail.rows();
             for_each_lr_strip(
                 backend,
                 rows,
@@ -1487,13 +1495,13 @@ impl StripeChain<'_> {
                             T::try_from_u16(value).map_err(|_| super::lr_pipeline_state_error())?;
                         return fill_lr_rect(output, output_stride, sub.width, sub.height, value);
                     }
-                    let source = (rows, col + x);
+                    let source = (tail, col + x);
                     match kind {
                         LumaLrKind::PcWiener { filter_set_index } => {
                             let subclasses = self.luma_lr_cell_subclasses(
                                 backend,
                                 &sub,
-                                &window,
+                                (checked, window.origin_x, window.origin_y),
                                 qindex,
                                 PC_WIENER_FULL_CLASSES,
                                 filter_set_index,
@@ -1507,7 +1515,7 @@ impl StripeChain<'_> {
                                 filter_set_index,
                                 subclasses,
                             };
-                            pc_wiener_filter_block_padded_clamped_with(
+                            pc_wiener_filter_block_padded_checked_with(
                                 backend, output, &params, source,
                             )
                             .map_err(lr_window_error)
@@ -1522,7 +1530,7 @@ impl StripeChain<'_> {
                                     self.luma_lr_cell_subclasses(
                                         backend,
                                         &sub,
-                                        &window,
+                                        (checked, window.origin_x, window.origin_y),
                                         qindex,
                                         num_classes,
                                         filter_set_index,
@@ -1541,11 +1549,11 @@ impl StripeChain<'_> {
                             with_reusable_scratch(&WIENER_NS_LUMA_SCRATCH, |scratch| match cell_map
                             {
                                 Some(cells) => {
-                                    wiener_ns_filter_luma_block_padded_cells_clamped_into_with(
+                                    wiener_ns_filter_luma_block_padded_cells_checked_into_with(
                                         backend, output, &params, source, cells, scratch,
                                     )
                                 }
-                                None => wiener_ns_filter_luma_block_padded_clamped_into_with(
+                                None => wiener_ns_filter_luma_block_padded_checked_into_with(
                                     backend, output, &params, source, scratch,
                                 ),
                             })
@@ -1616,7 +1624,7 @@ impl StripeChain<'_> {
         &self,
         backend: splot_core::simd::SimdBackend,
         block: &WienerNsLrSourceBlock,
-        window: &LrSourceRows<'_, T>,
+        (window, origin_x, origin_y): (CheckedRows<'_, T>, isize, isize),
         qindex: u32,
         num_classes: usize,
         filter_set_index: usize,
@@ -1633,12 +1641,7 @@ impl StripeChain<'_> {
             .map_err(|_| super::lr_pipeline_state_error())?;
         let subclass_table =
             pc_wiener_subclass_table(num_classes, filter_set_index).map_err(lr_window_error)?;
-        let source = (
-            &window.rows[..window.len],
-            0,
-            window.origin_x,
-            window.origin_y,
-        );
+        let source = (window, 0, origin_x, origin_y);
         let last_x = cell_cols
             .checked_sub(1)
             .and_then(|last| last.checked_mul(MI_SIZE))
@@ -1661,7 +1664,7 @@ impl StripeChain<'_> {
             tile_end_y,
         };
         with_reusable_scratch(&PC_WIENER_CLASSIFY_SCRATCH, |scratch| {
-            pc_wiener_classify_grid_padded_classes_clamped_into_with::<T, _>(
+            pc_wiener_classify_grid_padded_classes_checked_into_with::<T, _>(
                 backend,
                 &params,
                 cell_cols,

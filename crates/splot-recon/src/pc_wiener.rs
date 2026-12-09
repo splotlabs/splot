@@ -13,7 +13,7 @@ use crate::dequant::quantizer_value;
 use crate::intra_dc_math::validate_sample_type;
 use crate::loop_restoration::{row_slice, rows_cover};
 use crate::math::{round2_i32, round2_signed_i32};
-use crate::sample_range::u16_samples_exceed_with;
+use crate::sample_range::{CheckedRows, u16_samples_exceed_with};
 use crate::wienerns_filter::eight_bit::ByteLaneOutput;
 use crate::wienerns_filter::{FlatChunks, LumaSimdOutput, LumaSimdSource};
 use crate::{BitDepth, ReconError, ReconSample, Result};
@@ -181,17 +181,17 @@ where
     )
 }
 
-/// [`pc_wiener_classify_grid_padded_classes_into_with`] for decoder-owned planes whose samples are already clamped to `params.bit_depth`.
+/// [`pc_wiener_classify_grid_padded_classes_into_with`] on rows [`CheckedRows`] already range-checked, skipping the source scan.
 /// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+/// Returns an error on invalid parameters, geometry, or storage, or when `source` was checked against another bit depth.
 #[expect(clippy::too_many_arguments)]
 #[inline]
-pub fn pc_wiener_classify_grid_padded_classes_clamped_into_with<'a, 'g, T, FT>(
+pub fn pc_wiener_classify_grid_padded_classes_checked_into_with<'a, 'g, T, FT>(
     backend: SimdBackend,
     params: &PcWienerClassifyParams,
     cell_cols: usize,
     cell_rows: usize,
-    source: (&[&[T]], usize, isize, isize),
+    (source, col, origin_x, origin_y): (CheckedRows<'_, T>, usize, isize, isize),
     tx_skip: FT,
     subclasses: &'static [u8; PC_WIENER_LUT_CLASSES],
     scratch: &mut PcWienerClassifyScratch,
@@ -201,8 +201,17 @@ where
     T: ReconSample,
     FT: FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
 {
+    let rows = source.for_depth(params.bit_depth)?;
     pc_wiener_classify_grid_padded_classes_impl::<false, _, _>(
-        backend, params, cell_cols, cell_rows, source, tx_skip, subclasses, scratch, output,
+        backend,
+        params,
+        cell_cols,
+        cell_rows,
+        (rows, col, origin_x, origin_y),
+        tx_skip,
+        subclasses,
+        scratch,
+        output,
     )
 }
 
@@ -1061,17 +1070,18 @@ pub fn pc_wiener_filter_block_padded_with<T: ReconSample>(
     pc_wiener_filter_block_padded_impl(backend, output, params, source, true)
 }
 
-/// [`pc_wiener_filter_block_padded_with`] for decoder-owned planes whose samples are already clamped to `params.bit_depth`.
+/// [`pc_wiener_filter_block_padded_with`] on rows [`CheckedRows`] already range-checked, skipping the source scan.
 /// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+/// Returns an error on invalid parameters, geometry, or storage, or when `source` was checked against another bit depth.
 #[inline]
-pub fn pc_wiener_filter_block_padded_clamped_with<T: ReconSample>(
+pub fn pc_wiener_filter_block_padded_checked_with<T: ReconSample>(
     backend: SimdBackend,
     output: &mut [T],
     params: &PcWienerFilter<'_>,
-    source: (&[&[T]], usize),
+    (source, col): (CheckedRows<'_, T>, usize),
 ) -> Result<()> {
-    pc_wiener_filter_block_padded_impl(backend, output, params, source, false)
+    let rows = source.for_depth(params.bit_depth)?;
+    pc_wiener_filter_block_padded_impl(backend, output, params, (rows, col), false)
 }
 
 fn pc_wiener_filter_block_padded_impl<T: ReconSample>(
