@@ -353,7 +353,6 @@ impl PassEdges {
         result
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn build_specialized_with_strengths<const PLANE: usize, const PASS: usize>(
         &mut self,
         backend: splot_core::simd::SimdBackend,
@@ -424,7 +423,7 @@ impl PassEdges {
                                         starts_tile(geometry.tile_starts, c),
                                     );
                                     let edge = edge_at_blocks::<PLANE, 0>(
-                                        blocks, ctx, geometry, &strengths,
+                                        blocks, ctx, geometry, strengths,
                                     )?;
                                     if repeats::<0>(blocks, ctx) {
                                         self.seen[col_index] = (left, id, edge);
@@ -460,7 +459,7 @@ impl PassEdges {
                                     (prev, prev),
                                     plane_pass.edge_context(r, k << sub_x, tile_edge),
                                     geometry,
-                                    &strengths,
+                                    strengths,
                                 )?,
                             };
                             if alike {
@@ -502,12 +501,8 @@ impl PassEdges {
                     let record = grid.record::<PLANE>(ids.0, r, c)?;
                     if record.sub_pu_size.is_some() {
                         let ctx = plane_pass.edge_context(r, c, row_tile_edge);
-                        let edge = edge_at_blocks::<PLANE, 1>(
-                            (record, record),
-                            ctx,
-                            geometry,
-                            &strengths,
-                        )?;
+                        let edge =
+                            edge_at_blocks::<PLANE, 1>((record, record), ctx, geometry, strengths)?;
                         if !edge.is_none() {
                             self.edges[row_out + col_index..row_out + col_index + run].fill(edge);
                             row_live = true;
@@ -528,7 +523,7 @@ impl PassEdges {
                 } else {
                     1
                 };
-                let edge = edge_at_blocks::<PLANE, 1>((curr, prev), ctx, geometry, &strengths)?;
+                let edge = edge_at_blocks::<PLANE, 1>((curr, prev), ctx, geometry, strengths)?;
                 if !edge.is_none() {
                     self.edges[row_out + col_index..row_out + col_index + run].fill(edge);
                     row_live = true;
