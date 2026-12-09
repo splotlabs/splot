@@ -869,14 +869,14 @@ pub(crate) trait LumaSimdSource: Copy + Default {
     fn widen16<S: Simd>(simd: S, samples: &[Self; 16]) -> u16x16<S>;
 
     #[cfg(target_arch = "x86_64")]
-    fn u16_rows<'a, const ROWS: usize, const REACH: usize>(
-        rows: &[&'a [Self; REACH]; ROWS],
-    ) -> Option<[&'a [u16; REACH]; ROWS]>;
+    fn u16_rows<'a, const REACH: usize>(
+        rows: &'a [&'a [Self; REACH]],
+    ) -> Option<&'a [&'a [u16; REACH]]>;
 
     #[cfg(target_arch = "x86_64")]
-    fn u8_rows<'a, const ROWS: usize, const REACH: usize>(
-        rows: &[&'a [Self; REACH]; ROWS],
-    ) -> Option<[&'a [u8; REACH]; ROWS]>;
+    fn u8_rows<'a, const REACH: usize>(
+        rows: &'a [&'a [Self; REACH]],
+    ) -> Option<&'a [&'a [u8; REACH]]>;
 
     fn scalar(samples: &[Self], index: usize) -> u16;
 
@@ -902,17 +902,17 @@ impl LumaSimdSource for u16 {
 
     #[cfg(target_arch = "x86_64")]
     #[inline]
-    fn u16_rows<'a, const ROWS: usize, const REACH: usize>(
-        rows: &[&'a [Self; REACH]; ROWS],
-    ) -> Option<[&'a [u16; REACH]; ROWS]> {
-        Some(*rows)
+    fn u16_rows<'a, const REACH: usize>(
+        rows: &'a [&'a [Self; REACH]],
+    ) -> Option<&'a [&'a [u16; REACH]]> {
+        Some(rows)
     }
 
     #[cfg(target_arch = "x86_64")]
     #[inline]
-    fn u8_rows<'a, const ROWS: usize, const REACH: usize>(
-        _rows: &[&'a [Self; REACH]; ROWS],
-    ) -> Option<[&'a [u8; REACH]; ROWS]> {
+    fn u8_rows<'a, const REACH: usize>(
+        _rows: &'a [&'a [Self; REACH]],
+    ) -> Option<&'a [&'a [u8; REACH]]> {
         None
     }
 
@@ -970,18 +970,18 @@ impl LumaSimdSource for u8 {
 
     #[cfg(target_arch = "x86_64")]
     #[inline]
-    fn u16_rows<'a, const ROWS: usize, const REACH: usize>(
-        _rows: &[&'a [Self; REACH]; ROWS],
-    ) -> Option<[&'a [u16; REACH]; ROWS]> {
+    fn u16_rows<'a, const REACH: usize>(
+        _rows: &'a [&'a [Self; REACH]],
+    ) -> Option<&'a [&'a [u16; REACH]]> {
         None
     }
 
     #[cfg(target_arch = "x86_64")]
     #[inline]
-    fn u8_rows<'a, const ROWS: usize, const REACH: usize>(
-        rows: &[&'a [Self; REACH]; ROWS],
-    ) -> Option<[&'a [u8; REACH]; ROWS]> {
-        Some(*rows)
+    fn u8_rows<'a, const REACH: usize>(
+        rows: &'a [&'a [Self; REACH]],
+    ) -> Option<&'a [&'a [u8; REACH]]> {
+        Some(rows)
     }
 
     #[inline]

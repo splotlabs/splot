@@ -283,10 +283,39 @@ fn filter_run_groups<
                     None => return false,
                 }
             }
-            for (r, target) in targets.iter_mut().enumerate().take(rows) {
+            let mut r = 0;
+            while r < rows {
+                #[cfg(target_arch = "x86_64")]
+                if r + 1 < rows
+                    && let Some(token) = backend.avx2_token()
+                    && let Some(values) = group.get(r..need).and_then(|window| {
+                        let weights = &weights[..=pairs];
+                        if uniform.is_some() {
+                            F::avx2::<T, 2, REACH, true>(token, window, weights, max_sample)
+                        } else {
+                            F::avx2::<T, 2, REACH, false>(token, window, weights, max_sample)
+                        }
+                    })
+                {
+                    let Ok(pair) = targets.get_disjoint_mut([r, r + 1]) else {
+                        return false;
+                    };
+                    for (values, target) in values.into_iter().zip(pair) {
+                        let Some(target) = target.get_mut(col..).and_then(<[O]>::first_chunk_mut)
+                        else {
+                            return false;
+                        };
+                        <O as LumaSimdOutput>::store16(token, values, target);
+                    }
+                    r += 2;
+                    continue;
+                }
                 let (Some(rows_of), Some(target)) = (
                     group.get(r..).and_then(<[_]>::first_chunk::<ROWS>),
-                    target.get_mut(col..).and_then(<[O]>::first_chunk_mut::<16>),
+                    targets
+                        .get_mut(r)
+                        .and_then(|target| target.get_mut(col..))
+                        .and_then(<[O]>::first_chunk_mut::<16>),
                 ) else {
                     return false;
                 };
@@ -297,6 +326,7 @@ fn filter_run_groups<
                     max_sample,
                     target,
                 );
+                r += 1;
             }
         }
         true
@@ -307,12 +337,12 @@ pub(crate) trait TapPairs {
     const RADIUS: usize;
     const TAPS: &'static [(isize, isize)];
     #[cfg(target_arch = "x86_64")]
-    fn avx2<T: LumaSimdSource, const ROWS: usize, const REACH: usize>(
+    fn avx2<T: LumaSimdSource, const N: usize, const REACH: usize, const SAME: bool>(
         t: fearless_simd::Avx2,
-        window: &[&[T; REACH]; ROWS],
+        window: &[&[T; REACH]],
         weights: &[MaddWeights],
         max_sample: u16,
-    ) -> Option<[u16; 16]>;
+    ) -> Option<[[u16; 16]; N]>;
     #[cfg(target_arch = "aarch64")]
     fn by_lane(
         t: fearless_simd::Neon,
@@ -401,7 +431,7 @@ pub(crate) fn filter16_store<
 ) {
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = backend.avx2_token()
-        && let Some(values) = F::avx2(token, window, weights, max_sample)
+        && let Some([values]) = F::avx2::<T, 1, REACH, false>(token, window, weights, max_sample)
     {
         <O as LumaSimdOutput>::store16(token, values, output);
         return;
@@ -518,14 +548,15 @@ macro_rules! madd_avx2 {
         #[inline(always)]
         fn avx2<
             T: $crate::wienerns_filter::LumaSimdSource,
-            const ROWS: usize,
+            const N: usize,
             const REACH: usize,
+            const SAME: bool,
         >(
             t: fearless_simd::Avx2,
-            window: &[&[T; REACH]; ROWS],
+            window: &[&[T; REACH]],
             weights: &[$crate::lr_madd::MaddWeights],
             max_sample: u16,
-        ) -> Option<[u16; 16]> {
+        ) -> Option<[[u16; 16]; N]> {
             use core::arch::x86_64::*;
             use fearless_simd::{Avx2, SimdBase, SimdInto, i16x16, u8x16, u16x16};
             use $crate::lr_madd::MaddWeights;
@@ -538,14 +569,12 @@ macro_rules! madd_avx2 {
             });
 
             #[inline(always)]
-            fn cut<S, const ROWS: usize, const REACH: usize>(
-                window: [&[S; REACH]; ROWS],
-            ) -> Option<[&[S; $reach]; $rows]> {
+            fn cut<'a, S, const N: usize, const REACH: usize>(
+                window: &[&'a [S; REACH]],
+            ) -> Option<[&'a [S; $reach]; $rows + 1]> {
+                let window = window.get(..$rows + N - 1)?;
                 let first = window.first()?.first_chunk::<$reach>()?;
-                let mut rows = [first; $rows];
-                if ROWS != $rows {
-                    return None;
-                }
+                let mut rows = [first; $rows + 1];
                 for (slot, row) in rows.iter_mut().zip(window) {
                     *slot = row.first_chunk::<$reach>()?;
                 }
@@ -553,9 +582,11 @@ macro_rules! madd_avx2 {
             }
 
             if let Some(window) = T::u8_rows(window) {
-                return Some(bytes(t, &cut(window)?, weights, max_sample));
+                let window = cut::<_, N, REACH>(window)?;
+                return Some(bytes::<N, SAME>(t, &window, weights, max_sample));
             }
-            Some(words(t, &cut(T::u16_rows(window)?)?, weights, max_sample))
+            let window = cut::<_, N, REACH>(T::u16_rows(window)?)?;
+            Some(words::<N, SAME>(t, &window, weights, max_sample))
         }
     };
 }
@@ -568,12 +599,12 @@ macro_rules! madd_row_kernel {
     ($name:ident, $sample:ty, $taps:ty, $rows:literal, $reach:literal, |$t:ident, $lanes:ident| $words:block) => {
         fearless_simd::kernel!(
             #[inline(always)]
-            fn $name(
+            fn $name<const N: usize, const SAME: bool>(
                 $t: Avx2,
-                window: &[&[$sample; $reach]; $rows],
+                window: &[&[$sample; $reach]; $rows + 1],
                 weights: &[MaddWeights],
                 max_sample: u16,
-            ) -> [u16; 16] {
+            ) -> [[u16; 16]; N] {
                 let r = <$taps as $crate::lr_madd::TapPairs>::RADIUS;
                 let taps = <$taps as $crate::lr_madd::TapPairs>::TAPS;
                 let load = |row: usize, col: usize| -> __m256i {
@@ -586,43 +617,58 @@ macro_rules! madd_row_kernel {
                         None => _mm256_setzero_si256(),
                     }
                 };
-                let term = |j: usize| {
+                let term = |n: usize, j: usize| {
                     let (dy, dx) = taps[j];
                     _mm256_add_epi16(
-                        load(r.wrapping_add_signed(dy), r.wrapping_add_signed(dx)),
-                        load(r.wrapping_add_signed(-dy), r.wrapping_add_signed(-dx)),
+                        load(n + r.wrapping_add_signed(dy), r.wrapping_add_signed(dx)),
+                        load(n + r.wrapping_add_signed(-dy), r.wrapping_add_signed(-dx)),
                     )
                 };
-                let half = |weights: &MaddWeights, half: usize| -> __m256i {
-                    i16x16::load_array_ref($t, &weights[half]).into()
+                let halves = |weights: &MaddWeights| -> [__m256i; 2] {
+                    debug_assert!(
+                        !SAME || weights[0] == weights[1],
+                        "SAME needs uniform weights"
+                    );
+                    let low = i16x16::load_array_ref($t, &weights[0]).into();
+                    let high = if SAME {
+                        low
+                    } else {
+                        i16x16::load_array_ref($t, &weights[1]).into()
+                    };
+                    [low, high]
                 };
-                let mut sums = [_mm256_setzero_si256(); 2];
-                let mut add = |a: __m256i, b: __m256i, weights: &MaddWeights| {
-                    sums[0] = _mm256_add_epi32(
-                        sums[0],
-                        _mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), half(weights, 0)),
-                    );
-                    sums[1] = _mm256_add_epi32(
-                        sums[1],
-                        _mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), half(weights, 1)),
-                    );
+                let mut sums = [[_mm256_setzero_si256(); 2]; N];
+                let mut add = |n: usize, a: __m256i, b: __m256i, [low, high]: [__m256i; 2]| {
+                    let sums = &mut sums[n];
+                    let low = _mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), low);
+                    let high = _mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), high);
+                    sums[0] = _mm256_add_epi32(sums[0], low);
+                    sums[1] = _mm256_add_epi32(sums[1], high);
                 };
                 let pairs = taps.len() / 2;
                 for (pair, weights) in weights.iter().enumerate().take(pairs) {
-                    add(term(2 * pair), term(2 * pair + 1), weights);
+                    let weights = halves(weights);
+                    for n in 0..N {
+                        add(n, term(n, 2 * pair), term(n, 2 * pair + 1), weights);
+                    }
                 }
                 if let Some(weights) = weights.get(pairs) {
-                    add(load(r, r), _mm256_set1_epi16(1), weights);
+                    let weights = halves(weights);
+                    for n in 0..N {
+                        add(n, load(n + r, r), _mm256_set1_epi16(1), weights);
+                    }
                 }
-                let values = _mm256_min_epu16(
-                    _mm256_packus_epi32(
-                        _mm256_srai_epi32::<7>(sums[0]),
-                        _mm256_srai_epi32::<7>(sums[1]),
-                    ),
-                    _mm256_set1_epi16(max_sample as i16),
-                );
-                let values: u16x16<Avx2> = values.simd_into($t);
-                values.into()
+                sums.map(|[low, high]| {
+                    let values = _mm256_min_epu16(
+                        _mm256_packus_epi32(
+                            _mm256_srai_epi32::<7>(low),
+                            _mm256_srai_epi32::<7>(high),
+                        ),
+                        _mm256_set1_epi16(max_sample as i16),
+                    );
+                    let values: u16x16<Avx2> = values.simd_into($t);
+                    values.into()
+                })
             }
         );
     };
@@ -1106,18 +1152,64 @@ mod backend_tests {
             for r in 0..rows {
                 for c in 0..width {
                     let cl = &classes[usize::from(cell_map[c / 4])];
-                    let at = |dy: isize, dx: isize| {
-                        i32::from(
-                            padded[(r + 1).wrapping_add_signed(dy)]
-                                [(c + 1).wrapping_add_signed(dx)],
-                        )
-                    };
-                    let mut sum = at(0, 0) * i32::from(cl.1);
-                    for (j, &(dy, dx)) in SmallTaps::TAPS.iter().enumerate() {
-                        sum += (at(dy, dx) + at(-dy, -dx)) * i32::from(cl.0[j]);
-                    }
-                    let want = round2_i32(sum, 7).clamp(0, i32::from(max_sample)) as u16;
+                    let want = scalar(&padded, (r, c), cl, max_sample);
                     assert_eq!(out16[r * stride + c], want, "({c}, {r})");
+                }
+            }
+        }
+    }
+
+    fn scalar(padded: &[Vec<u16>], (r, c): (usize, usize), cl: &LaneClass, max_sample: u16) -> u16 {
+        let at = |dy: isize, dx: isize| {
+            i32::from(padded[(r + 1).wrapping_add_signed(dy)][(c + 1).wrapping_add_signed(dx)])
+        };
+        let mut sum = at(0, 0) * i32::from(cl.1);
+        for (j, &(dy, dx)) in SmallTaps::TAPS.iter().enumerate() {
+            sum += (at(dy, dx) + at(-dy, -dx)) * i32::from(cl.0[j]);
+        }
+        round2_i32(sum, 7).clamp(0, i32::from(max_sample)) as u16
+    }
+
+    #[test]
+    fn uniform_row_pairs_match_scalar_on_extreme_inputs() {
+        let backend = crate::test_backend();
+        let (width, rows, stride, max_sample) = (32usize, 3usize, 34usize, 1023u16);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % 1024) as u16
+        };
+        let (max, min) = (i16::MAX, i16::MIN);
+        let taps = [[3, -2, 5, -1], [max; 4], [min; 4], [max, min, min, max]];
+        for (case, taps) in taps.into_iter().enumerate() {
+            let lanes = core::array::from_fn(|j| taps.get(j).copied().unwrap_or(0));
+            let class: LaneClass = (lanes, [118, max, min, 0][case]);
+            for fill in [None, Some(0), Some(max_sample)] {
+                let padded: Vec<Vec<u16>> = (0..rows + 2)
+                    .map(|_| {
+                        (0..width + 2)
+                            .map(|_| fill.unwrap_or_else(&mut next))
+                            .collect()
+                    })
+                    .collect();
+                let window: Vec<&[u16]> = padded.iter().map(Vec::as_slice).collect();
+                let mut out = vec![0u16; rows * stride];
+                assert!(filter_run::<SmallTaps, u16, u16, 3, 18>(
+                    backend,
+                    &window,
+                    rows,
+                    (0, width),
+                    Classes::Uniform(&class),
+                    (&mut out, stride),
+                    max_sample,
+                ));
+                for r in 0..rows {
+                    for c in 0..width {
+                        let want = scalar(&padded, (r, c), &class, max_sample);
+                        assert_eq!(out[r * stride + c], want, "case {case} {fill:?} ({c}, {r})");
+                    }
                 }
             }
         }
