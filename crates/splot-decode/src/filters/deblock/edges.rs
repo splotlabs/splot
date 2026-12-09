@@ -46,6 +46,8 @@ pub(crate) struct PassEdges {
     /// decided its last row's edges only from cells that, met again in the
     /// next row, decide the same.
     repeat: Vec<bool>,
+    /// Per-plane cached adaptive deblock strengths reused across sections and frames.
+    strengths: [Option<Box<StrengthCache>>; 3],
 }
 
 /// Where one plane pass's edges sit: its plane geometry and the frame
@@ -319,15 +321,54 @@ impl PassEdges {
         let lines = if PASS == 0 { self.cols } else { self.rows };
         self.live.clear();
         self.live.resize(lines, false);
-        let strengths = StrengthCache::new(
-            plane_pass.quant_delta,
-            plane_pass.df_delta_q,
-            plane_pass.bit_depth,
+        let mut cached = self.strengths[PLANE].take();
+        let strengths = match &mut cached {
+            Some(existing)
+                if existing.matches(
+                    plane_pass.quant_delta,
+                    plane_pass.df_delta_q,
+                    plane_pass.bit_depth,
+                ) =>
+            {
+                &*existing
+            }
+            Some(existing) => {
+                existing.reset(
+                    plane_pass.quant_delta,
+                    plane_pass.df_delta_q,
+                    plane_pass.bit_depth,
+                );
+                &*existing
+            }
+            None => &*cached.insert(Box::new(StrengthCache::new(
+                plane_pass.quant_delta,
+                plane_pass.df_delta_q,
+                plane_pass.bit_depth,
+            ))),
+        };
+        let result = self.build_specialized_with_strengths::<PLANE, PASS>(
+            backend, grid, plane_pass, geometry, first, strengths,
         );
+        self.strengths[PLANE] = cached;
+        result
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn build_specialized_with_strengths<const PLANE: usize, const PASS: usize>(
+        &mut self,
+        backend: splot_core::simd::SimdBackend,
+        grid: &MiGrid<'_>,
+        plane_pass: &PlanePass,
+        geometry: &PassGeometry<'_>,
+        first: usize,
+        strengths: &StrengthCache,
+    ) -> Result<(), DeblockError> {
+        let sub_x = plane_pass.plane_sub_x;
+        let row_step = plane_pass.row_step;
         if !plane_pass.allow_df_sub_pu {
             let facts = grid.facts.ok_or(DeblockError::Workspace)?;
             return self.build_from_facts::<PLANE, PASS>(
-                backend, facts, plane_pass, geometry, first, &strengths,
+                backend, facts, plane_pass, geometry, first, strengths,
             );
         }
         if PASS == 0 {

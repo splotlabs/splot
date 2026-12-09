@@ -8,7 +8,10 @@ use splot_recon::{
     deblock_adaptive_filter_strength, deblock_filter_max_width, deblock_side_threshold_index,
     max_quantizer_index,
 };
-use std::{cell::Cell, ops::Range};
+use std::{
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 mod edges;
 mod facts;
@@ -986,8 +989,8 @@ impl<'rows, 'samples, T: ReconSample> PlaneCtx<'rows, 'samples, T> {
 }
 
 struct StrengthCache {
-    /// `(qThr + 1, side)` per qindex, zero until derived: qThr is never negative.
-    values: [Cell<(i32, i32)>; max_quantizer_index(BitDepth::Ten) as usize + 1],
+    /// Packed `(qThr + 1) as u32 | ((side as u32) << 32)` per qindex, zero until derived.
+    values: [AtomicU64; max_quantizer_index(BitDepth::Ten) as usize + 1],
     quant_delta: i32,
     df_delta_q: i32,
     bit_depth: BitDepth,
@@ -996,11 +999,26 @@ struct StrengthCache {
 impl StrengthCache {
     fn new(quant_delta: i32, df_delta_q: i32, bit_depth: BitDepth) -> Self {
         Self {
-            values: [const { Cell::new((0, 0)) }; max_quantizer_index(BitDepth::Ten) as usize + 1],
+            values: [const { AtomicU64::new(0) }; max_quantizer_index(BitDepth::Ten) as usize + 1],
             quant_delta,
             df_delta_q,
             bit_depth,
         }
+    }
+
+    fn matches(&self, quant_delta: i32, df_delta_q: i32, bit_depth: BitDepth) -> bool {
+        self.quant_delta == quant_delta
+            && self.df_delta_q == df_delta_q
+            && self.bit_depth == bit_depth
+    }
+
+    fn reset(&mut self, quant_delta: i32, df_delta_q: i32, bit_depth: BitDepth) {
+        for slot in &mut self.values {
+            *slot.get_mut() = 0;
+        }
+        self.quant_delta = quant_delta;
+        self.df_delta_q = df_delta_q;
+        self.bit_depth = bit_depth;
     }
 
     #[expect(clippy::inline_always, reason = "measured deblock hot path")]
@@ -1018,12 +1036,14 @@ impl StrengthCache {
         else {
             return calculate();
         };
-        let (q_thr, side) = entry.get();
+        let packed = entry.load(Ordering::Relaxed);
+        let q_thr = packed as u32 as i32;
         if q_thr != 0 {
-            return (q_thr - 1, side);
+            return (q_thr - 1, (packed >> 32) as u32 as i32);
         }
         let (q_thr, side) = calculate();
-        entry.set((q_thr + 1, side));
+        let encoded = u64::from((q_thr + 1) as u32) | (u64::from(side as u32) << 32);
+        entry.store(encoded, Ordering::Relaxed);
         (q_thr, side)
     }
 }
