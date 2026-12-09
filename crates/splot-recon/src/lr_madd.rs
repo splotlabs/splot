@@ -625,6 +625,10 @@ macro_rules! madd_row_kernel {
                     )
                 };
                 let halves = |weights: &MaddWeights| -> [__m256i; 2] {
+                    debug_assert!(
+                        !SAME || weights[0] == weights[1],
+                        "SAME needs uniform weights"
+                    );
                     let low = i16x16::load_array_ref($t, &weights[0]).into();
                     let high = if SAME {
                         low
@@ -1148,18 +1152,64 @@ mod backend_tests {
             for r in 0..rows {
                 for c in 0..width {
                     let cl = &classes[usize::from(cell_map[c / 4])];
-                    let at = |dy: isize, dx: isize| {
-                        i32::from(
-                            padded[(r + 1).wrapping_add_signed(dy)]
-                                [(c + 1).wrapping_add_signed(dx)],
-                        )
-                    };
-                    let mut sum = at(0, 0) * i32::from(cl.1);
-                    for (j, &(dy, dx)) in SmallTaps::TAPS.iter().enumerate() {
-                        sum += (at(dy, dx) + at(-dy, -dx)) * i32::from(cl.0[j]);
-                    }
-                    let want = round2_i32(sum, 7).clamp(0, i32::from(max_sample)) as u16;
+                    let want = scalar(&padded, (r, c), cl, max_sample);
                     assert_eq!(out16[r * stride + c], want, "({c}, {r})");
+                }
+            }
+        }
+    }
+
+    fn scalar(padded: &[Vec<u16>], (r, c): (usize, usize), cl: &LaneClass, max_sample: u16) -> u16 {
+        let at = |dy: isize, dx: isize| {
+            i32::from(padded[(r + 1).wrapping_add_signed(dy)][(c + 1).wrapping_add_signed(dx)])
+        };
+        let mut sum = at(0, 0) * i32::from(cl.1);
+        for (j, &(dy, dx)) in SmallTaps::TAPS.iter().enumerate() {
+            sum += (at(dy, dx) + at(-dy, -dx)) * i32::from(cl.0[j]);
+        }
+        round2_i32(sum, 7).clamp(0, i32::from(max_sample)) as u16
+    }
+
+    #[test]
+    fn uniform_row_pairs_match_scalar_on_extreme_inputs() {
+        let backend = crate::test_backend();
+        let (width, rows, stride, max_sample) = (32usize, 3usize, 34usize, 1023u16);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % 1024) as u16
+        };
+        let (max, min) = (i16::MAX, i16::MIN);
+        let taps = [[3, -2, 5, -1], [max; 4], [min; 4], [max, min, min, max]];
+        for (case, taps) in taps.into_iter().enumerate() {
+            let lanes = core::array::from_fn(|j| taps.get(j).copied().unwrap_or(0));
+            let class: LaneClass = (lanes, [118, max, min, 0][case]);
+            for fill in [None, Some(0), Some(max_sample)] {
+                let padded: Vec<Vec<u16>> = (0..rows + 2)
+                    .map(|_| {
+                        (0..width + 2)
+                            .map(|_| fill.unwrap_or_else(&mut next))
+                            .collect()
+                    })
+                    .collect();
+                let window: Vec<&[u16]> = padded.iter().map(Vec::as_slice).collect();
+                let mut out = vec![0u16; rows * stride];
+                assert!(filter_run::<SmallTaps, u16, u16, 3, 18>(
+                    backend,
+                    &window,
+                    rows,
+                    (0, width),
+                    Classes::Uniform(&class),
+                    (&mut out, stride),
+                    max_sample,
+                ));
+                for r in 0..rows {
+                    for c in 0..width {
+                        let want = scalar(&padded, (r, c), &class, max_sample);
+                        assert_eq!(out[r * stride + c], want, "case {case} {fill:?} ({c}, {r})");
+                    }
                 }
             }
         }
