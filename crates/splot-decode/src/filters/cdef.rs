@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use fearless_simd::{SimdBase, prelude::*, u8x16, u16x8, u16x16, u64x2};
-
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::simd::SimdBackend;
 use splot_recon::{
@@ -11,7 +9,8 @@ use splot_recon::{
     CdefPairSegment, CdefSegmentBlock, CdefStrengths, CdefUnitFilters, PlaneId, PlaneRect,
     ReconSample, cdef_direction_padded_with, cdef_filter_block_boundary_to_valid_stride_with,
     cdef_filter_block_chroma_pair_with, cdef_filter_block_interior_to_valid_stride_with,
-    cdef_filter_segment_with, cdef_publish_chroma_pair_with,
+    cdef_filter_segment_with, cdef_gather_chroma_pair_with, cdef_gather_interior_rows,
+    cdef_publish_chroma_pair_with, cdef_row_holds_value_with, cdef_window_flat_with,
 };
 
 use super::source::{DeblockedPlanes, FramePlane, StripeInitialization, StripePlane};
@@ -21,7 +20,6 @@ const MI_SIZE_LOG2: u32 = 2;
 const CDEF_UNIT_MI: usize = 16;
 const STEP4: usize = 2;
 const CHROMA_PAIR_SIDE: usize = 4;
-const CHROMA_PAIR_SPAN: usize = CHROMA_PAIR_SIDE + 2 * CDEF_TAP_REACH;
 const SEGMENT_MI: usize = STEP4 * CDEF_SEGMENT_BLOCKS;
 
 /// Resolves the MI span of the tile containing `pos`.
@@ -955,58 +953,11 @@ fn flat_window<S: ReconSample, const W: usize, const H: usize>(
     let value = window.first()?.to_u16();
     for row in window.chunks(stride) {
         let samples = row.get(..width)?;
-        if holds_value(backend, samples, value) != Some(true) {
+        if cdef_row_holds_value_with(backend, samples, value) != Some(true) {
             return None;
         }
     }
     Some(value)
-}
-
-/// Whether every one of `samples` is `value`, or `None` when they are fewer
-/// than 16.
-#[inline]
-pub(crate) fn holds_value<S: ReconSample>(
-    backend: SimdBackend,
-    samples: &[S],
-    value: u16,
-) -> Option<bool> {
-    match (S::u16_slice(samples), S::u8_slice(samples)) {
-        (Some(samples), _) => splot_core::with_simd!(backend, simd => {
-            let value = u16x16::splat(simd, value);
-            chunks_repeat(samples, |lanes| u16x16::load_array_ref(simd, lanes) ^ value)
-                .map(|diff| !simd.any_true_mask16x16(diff.simd_ne(u16x16::splat(simd, 0))))
-        }),
-        (_, Some(samples)) => {
-            let Ok(value) = u8::try_from(value) else {
-                return (samples.len() >= 16).then_some(false);
-            };
-            splot_core::with_simd!(backend, simd => {
-                let value = u8x16::splat(simd, value);
-                chunks_repeat(samples, |lanes| u8x16::load_array_ref(simd, lanes) ^ value)
-                    .map(|diff| !simd.any_true_mask8x16(diff.simd_ne(u8x16::splat(simd, 0))))
-            })
-        }
-        _ => None,
-    }
-}
-
-/// The bitwise or of `diff` over every 16-sample chunk of `samples`, or
-/// `None` when it is shorter than 16; the last chunk overlaps the one
-/// before it.
-#[expect(clippy::inline_always, reason = "measured CDEF and LR flat checks")]
-#[inline(always)]
-fn chunks_repeat<T, V: core::ops::BitOr<Output = V>>(
-    samples: &[T],
-    diff: impl Fn(&[T; 16]) -> V,
-) -> Option<V> {
-    let last = samples.last_chunk::<16>()?;
-    Some(
-        samples[..samples.len() - 1]
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .fold(diff(last), |acc, chunk| acc | diff(chunk)),
-    )
 }
 
 /// Writes a flat segment's values into the planes `lookup.fill_flat` marks.
@@ -1042,39 +993,6 @@ fn fill_flat_segment<T: ReconSample>(
         )?;
     }
     Ok(())
-}
-
-/// Whether each of the `PLANES` interleaved planes of the `ROWS` x `WIDTH`-lane
-/// window of `pad`, rows `STRIDE` lanes apart, holds one value. A flat block
-/// filters to itself (§ 7.18.3), and on a flat luma block every § 7.18.2
-/// direction cost is equal, so the search gives direction 0 and variance 0.
-/// Callers check only high-bit-depth blocks: on 8-bit streams the check cost
-/// more than it saved.
-fn window_flat<
-    const STRIDE: usize,
-    const ROWS: usize,
-    const WIDTH: usize,
-    const PLANES: usize,
-    const AREA: usize,
->(
-    backend: SimdBackend,
-    pad: &[u16; AREA],
-) -> bool {
-    let last = (ROWS - 1) * STRIDE;
-    if pad[last + WIDTH - PLANES..last + WIDTH] != pad[..PLANES]
-        || pad[last..last + PLANES] != pad[WIDTH - PLANES..WIDTH]
-    {
-        return false;
-    }
-    let lanes: [u16; 16] = core::array::from_fn(|lane| pad[lane % PLANES]);
-    let width: [u16; 16] = core::array::from_fn(|lane| if lane < WIDTH { u16::MAX } else { 0 });
-    splot_core::with_simd!(backend, simd => {
-        let lanes = u16x16::from_slice(simd, &lanes);
-        let diff = (0..ROWS).fold(u16x16::splat(simd, 0), |diff, row| {
-            diff | (u16x16::from_slice(simd, &pad[row * STRIDE..row * STRIDE + 16]) ^ lanes)
-        });
-        (diff & u16x16::from_slice(simd, &width)).simd_eq(u16x16::splat(simd, 0)).all_true()
-    })
 }
 
 fn fill_rect<T: ReconSample>(
@@ -1329,10 +1247,10 @@ fn compute_cdef_block<S: ReconSample>(
     let luma_pad_ready = luma_interior && !ctx.luma_lossless && (sec_str != 0 || pri_base != 0);
     let mut luma_flat = false;
     if luma_pad_ready {
-        gather_interior_pad(luma_snap, pad, x0, y0, block_w, block_h)?;
+        gather_interior_pad(backend, luma_snap, pad, x0, y0, block_w, block_h)?;
         luma_flat = S::MAX_VALUE > u16::from(u8::MAX)
             && ctx.coeff_shift > 0
-            && window_flat::<CDEF_PADDED_SIDE, 12, 12, 1, CDEF_PADDED_AREA>(backend, pad);
+            && cdef_window_flat_with::<CDEF_PADDED_SIDE, 12, 12, 1, CDEF_PADDED_AREA>(backend, pad);
     }
 
     let (y_dir, var) = if (pri_base == 0 && uv_pri == 0) || luma_flat {
@@ -1435,19 +1353,15 @@ fn compute_cdef_chroma_pair<S: ReconSample>(
     }
     let base = (y0 - u_snap.origin_y() - CDEF_TAP_REACH) * u_snap.stride() + left;
     let (u_samples, v_samples) = (u_snap.samples(), v_snap.samples());
-    if let (Some(u), Some(v)) = (S::u16_slice(u_samples), S::u16_slice(v_samples)) {
-        gather_chroma_pair(backend, u, v, base, u_snap.stride(), pad)?;
-    } else if let (Some(u), Some(v)) = (S::u8_slice(u_samples), S::u8_slice(v_samples)) {
-        gather_chroma_pair(backend, u, v, base, u_snap.stride(), pad)?;
-    } else {
-        return Ok(false);
+    if !cdef_gather_chroma_pair_with(backend, u_samples, v_samples, base, u_snap.stride(), pad) {
+        return Err(CdefError::Workspace);
     }
     write_chroma_pair(
         backend,
         pad,
         S::MAX_VALUE > u16::from(u8::MAX)
             && filter.coeff_shift > 0
-            && window_flat::<CDEF_PAIR_STRIDE, 8, 16, 2, CDEF_PADDED_AREA>(backend, pad),
+            && cdef_window_flat_with::<CDEF_PAIR_STRIDE, 8, 16, 2, CDEF_PADDED_AREA>(backend, pad),
         [ctx.fill_flat[1], ctx.fill_flat[2]],
         |output| cdef_filter_block_chroma_pair_with(backend, pad, h, filter, output),
         (filtered_u, filtered_v),
@@ -1513,64 +1427,6 @@ fn stripe_rows_from<T: ReconSample>(
     Some((plane.samples_mut().get_mut(start..)?, stride))
 }
 
-/// Interleaves the chroma pair's tap rows, `CHROMA_PAIR_SPAN` samples of each
-/// plane from `base` on, into `pad` at `CDEF_PAIR_STRIDE` lanes per row.
-///
-/// Kept out of line: inlined into the stripe loop, it reloaded its plane
-/// bases, lengths and stride from the stack for every row.
-#[inline(never)]
-fn gather_chroma_pair<T: ReconSample>(
-    backend: SimdBackend,
-    u_samples: &[T],
-    v_samples: &[T],
-    base: usize,
-    stride: usize,
-    pad: &mut [u16; CDEF_PADDED_AREA],
-) -> Result<(), CdefError> {
-    let gathered = splot_core::with_simd!(backend, simd => {
-        gather_chroma_pair_lanes(simd, (u_samples, v_samples), base, stride, pad)
-    });
-    gathered.ok_or(CdefError::Workspace)
-}
-
-/// [`gather_chroma_pair`] with one `u` and one `v` row zipped per vector:
-/// `u8` rows byte-interleaved then widened, `u16` rows interleaved as they are.
-#[expect(clippy::inline_always, reason = "one dispatch per pair block")]
-#[inline(always)]
-fn gather_chroma_pair_lanes<S: Simd, T: ReconSample>(
-    simd: S,
-    (u_samples, v_samples): (&[T], &[T]),
-    mut base: usize,
-    stride: usize,
-    pad: &mut [u16; CDEF_PADDED_AREA],
-) -> Option<()> {
-    for row in 0..CHROMA_PAIR_SIDE + 2 * CDEF_TAP_REACH {
-        let u_row = u_samples.get(base..)?.first_chunk::<CHROMA_PAIR_SPAN>()?;
-        let v_row = v_samples.get(base..)?.first_chunk::<CHROMA_PAIR_SPAN>()?;
-        let lanes = pad
-            .get_mut(row * CDEF_PAIR_STRIDE..)?
-            .first_chunk_mut::<{ 2 * CHROMA_PAIR_SPAN }>()?;
-        if let (Some(u), Some(v)) = (T::u8_slice(u_row), T::u8_slice(v_row)) {
-            let bytes = |row: &[u8]| {
-                let word = row
-                    .first_chunk::<8>()
-                    .map_or(0, |row| u64::from_le_bytes(*row));
-                u64x2::load_array(simd, [word, 0]).bitcast::<u8x16<S>>()
-            };
-            let (low, high) = simd.widen_u8x16(simd.zip_low_u8x16(bytes(u), bytes(v)));
-            *lanes = simd.combine_u16x8(low, high).into();
-        } else {
-            let (u, v) = (T::u16_slice(u_row)?, T::u16_slice(v_row)?);
-            let (u, v) = (u16x8::from_slice(simd, u), u16x8::from_slice(simd, v));
-            *lanes = simd
-                .combine_u16x8(simd.zip_low_u16x8(u, v), simd.zip_high_u16x8(u, v))
-                .into();
-        }
-        base += stride;
-    }
-    Some(())
-}
-
 fn compute_cdef_filter_plane<S: ReconSample>(
     backend: SimdBackend,
     snap: FramePlane<'_, S>,
@@ -1603,7 +1459,7 @@ fn compute_cdef_filter_plane<S: ReconSample>(
         && y0 + h - 1 + CDEF_TAP_REACH < inside_y;
 
     if interior {
-        gather_interior_pad(snap, pad, x0, y0, w, h)?;
+        gather_interior_pad(backend, snap, pad, x0, y0, w, h)?;
         return filter_pad_into(backend, filtered, pad, x0, y0, w, h, filter, false);
     }
 
@@ -1613,11 +1469,8 @@ fn compute_cdef_filter_plane<S: ReconSample>(
     filter_pad_into(backend, filtered, pad, x0, y0, w, h, filter, true)
 }
 
-/// Gathers the `w`x`h` block plus a two-sample border from `snap` into `pad`, in the
-/// `CDEF_PADDED_SIDE`-wide layout [`cdef_filter_block_interior_to`] indexes. The caller
-/// guarantees the bordered region is inside the filter region (interior block), so the
-/// gather covers exactly the samples the kernel reads and `pad` needs no re-zeroing.
 fn gather_interior_pad<S: ReconSample>(
+    backend: SimdBackend,
     snap: FramePlane<'_, S>,
     pad: &mut [u16; CDEF_PADDED_AREA],
     x0: usize,
@@ -1626,18 +1479,20 @@ fn gather_interior_pad<S: ReconSample>(
     h: usize,
 ) -> Result<(), CdefError> {
     let inside = y0 >= snap.origin_y() + CDEF_TAP_REACH && y0 + h + CDEF_TAP_REACH <= snap.end_y();
-    let window_y = inside.then(|| y0 - snap.origin_y());
-    let (width, stride) = (snap.width(), snap.stride());
-    let windowed = window_y.and_then(|y0| {
-        let samples = snap.samples();
-        match (S::u16_slice(samples), S::u8_slice(samples)) {
-            (Some(samples), _) => gather_interior_window(samples, width, stride, pad, x0, y0, w, h),
-            (_, Some(samples)) => gather_interior_window(samples, width, stride, pad, x0, y0, w, h),
-            _ => None,
-        }
-    });
-    if let Some(gathered) = windowed {
-        return gathered;
+    if inside
+        && let Some(ok) = cdef_gather_interior_rows(
+            backend,
+            snap.samples(),
+            snap.width(),
+            snap.stride(),
+            pad,
+            x0,
+            y0 - snap.origin_y(),
+            w,
+            h,
+        )
+    {
+        return ok.then_some(()).ok_or(CdefError::Workspace);
     }
     for r in 0..h + 2 * CDEF_TAP_REACH {
         let src = snap
@@ -1651,75 +1506,6 @@ fn gather_interior_pad<S: ReconSample>(
         for (dst, src) in dst.iter_mut().zip(src) {
             *dst = src.to_u16();
         }
-    }
-    Ok(())
-}
-
-/// [`gather_interior_rows`] for the block sizes CDEF filters, or `None` for
-/// any other size.
-#[expect(clippy::too_many_arguments)]
-fn gather_interior_window<T: ReconSample>(
-    samples: &[T],
-    width: usize,
-    stride: usize,
-    pad: &mut [u16; CDEF_PADDED_AREA],
-    x0: usize,
-    y0: usize,
-    w: usize,
-    h: usize,
-) -> Option<Result<(), CdefError>> {
-    Some(match (w, h) {
-        (8, 8) => gather_interior_rows::<12, 12, CDEF_PADDED_SIDE, CDEF_PADDED_AREA, _>(
-            samples, width, stride, pad, x0, y0,
-        ),
-        (4, 4) => gather_interior_rows::<8, 8, CDEF_PADDED_SIDE, CDEF_PADDED_AREA, _>(
-            samples, width, stride, pad, x0, y0,
-        ),
-        (4, 8) => gather_interior_rows::<8, 12, CDEF_PADDED_SIDE, CDEF_PADDED_AREA, _>(
-            samples, width, stride, pad, x0, y0,
-        ),
-        _ => return None,
-    })
-}
-
-/// [`gather_interior_pad`] for `u16` or `u8` plane storage, widening `SPAN`
-/// samples per row of `ROWS` rows off one hoisted row base.
-fn gather_interior_rows<
-    const SPAN: usize,
-    const ROWS: usize,
-    const DST_STRIDE: usize,
-    const AREA: usize,
-    T: ReconSample,
->(
-    samples: &[T],
-    width: usize,
-    stride: usize,
-    pad: &mut [u16; AREA],
-    x0: usize,
-    y0: usize,
-) -> Result<(), CdefError> {
-    let left = x0.checked_sub(CDEF_TAP_REACH).ok_or(CdefError::Workspace)?;
-    if left + SPAN > width {
-        return Err(CdefError::Workspace);
-    }
-    let mut base = y0
-        .checked_sub(CDEF_TAP_REACH)
-        .and_then(|top| top.checked_mul(stride))
-        .and_then(|row| row.checked_add(left))
-        .ok_or(CdefError::Workspace)?;
-    for r in 0..ROWS {
-        let src = samples
-            .get(base..)
-            .and_then(<[T]>::first_chunk::<SPAN>)
-            .ok_or(CdefError::Workspace)?;
-        let dst = pad
-            .get_mut(r * DST_STRIDE..)
-            .and_then(<[u16]>::first_chunk_mut::<SPAN>)
-            .ok_or(CdefError::Workspace)?;
-        for (dst, &src) in dst.iter_mut().zip(src) {
-            *dst = src.to_u16();
-        }
-        base += stride;
     }
     Ok(())
 }

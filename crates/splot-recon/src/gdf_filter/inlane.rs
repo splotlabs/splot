@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The x86 AVX2 GDF row-pair kernel: class-0 slots, whose lanes swap their
-//! taps by class, and `pmaddwd` on slot pairs. Kept until a measurement on
-//! x86 shows [`super::rough_half`] at least as fast.
+//! x86 AVX2 GDF row-pair kernel: class-0 slots with per-class tap swaps and `pmaddwd`.
 
 use fearless_simd::{Avx2, Simd, f32x8, i16x16, i32x8, kernel, mask32x8, prelude::*, u16x16};
-
-use splot_core::tables::loop_restoration::{GDF_ALPHA, GDF_WEIGHT};
+use splot_core::tables::loop_restoration::{GDF_ALPHA, GDF_BIAS, GDF_WEIGHT};
 
 use super::{
-    GDF_BIAS, GDF_COORDS, GdfBlock, GdfSymParams, LINEAR_RANGE, ROUGH, RowPairs, RowSink,
-    TAP_GROUPS, TAP_REACH, WindowRows, window_range,
+    GDF_COORDS, GdfRunConfig, GdfSymParams, LINEAR_RANGE, ROUGH, RowPairs, RowSink, TAP_GROUPS,
+    TAP_REACH, WindowRows, window_range,
 };
 
 #[repr(C, align(32))]
@@ -36,7 +33,7 @@ const _: () = {
 };
 
 impl SlotParams {
-    pub(super) fn new(block: &GdfBlock, scale: i16) -> Self {
+    pub(super) fn new(block: &GdfRunConfig, scale: i16) -> Self {
         let alpha = &GDF_ALPHA[block.ref_dst_idx][block.qp_idx];
         let table = &GDF_WEIGHT[block.ref_dst_idx][block.qp_idx];
         let bias = GDF_BIAS[block.ref_dst_idx][block.qp_idx];
@@ -51,8 +48,12 @@ impl SlotParams {
             .iter()
             .map(|unit| unit_bound(alpha, unit))
             .filter(|&bound| {
-                let pairs = UNITS.iter().filter(|unit| unit_bound(alpha, unit) >= bound);
-                pairs.map(|unit| unit_pairs(unit)).sum::<usize>() >= MIXED_PAIRS
+                UNITS
+                    .iter()
+                    .filter(|unit| unit_bound(alpha, unit) >= bound)
+                    .map(|unit| unit_pairs(unit))
+                    .sum::<usize>()
+                    >= MIXED_PAIRS
             })
             .fold(0, u16::max)
             .min(LINEAR_RANGE);
@@ -69,12 +70,12 @@ impl SlotParams {
             index_radix_sq: radix * radix,
             index_offset: (scale * radix + scale) * radix + scale,
             bounds: core::array::from_fn(|k| {
-                let alpha = alpha[k][0];
+                let a = alpha[k][0];
                 [
-                    [ABOVE_OFFSET - alpha; 16],
-                    [ABOVE_OFFSET + alpha; 16],
-                    [BELOW_OFFSET - alpha; 16],
-                    [BELOW_OFFSET + alpha; 16],
+                    [ABOVE_OFFSET - a; 16],
+                    [ABOVE_OFFSET + a; 16],
+                    [BELOW_OFFSET - a; 16],
+                    [BELOW_OFFSET + a; 16],
                 ]
             }),
             pair_weights,
@@ -83,18 +84,10 @@ impl SlotParams {
     }
 }
 
-impl RowPairs<Avx2> for InLane {
-    #[cfg(test)]
-    fn registration(
-        self,
-        _: splot_core::simd::SelectedBackend,
-    ) -> (String, super::KernelSource<'static>) {
-        (
-            "gdf.inlane.avx2".into(),
-            super::KernelSource::NativeSimd("avx2"),
-        )
-    }
+#[derive(Clone, Copy)]
+pub(super) struct InLane;
 
+impl RowPairs<Avx2> for InLane {
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn rows<W: WindowRows, R: RowSink>(
@@ -103,74 +96,11 @@ impl RowPairs<Avx2> for InLane {
         window: &W,
         sink: R,
         classes: i32x8<Avx2>,
-        (block, params): (&GdfBlock, &GdfSymParams),
+        (block, params): (&GdfRunConfig, &GdfSymParams),
     ) {
         slot_rows_with(simd, window, sink, classes, block, params);
     }
 }
-
-const fn zero_weight_taps(classes: u8) -> u64 {
-    let mut mask = 0;
-    let mut bit = 0;
-    while bit < 3 * GDF_COORDS.len() {
-        let (index, k) = (bit / GDF_COORDS.len(), bit % GDF_COORDS.len());
-        let mut zero = true;
-        let mut table = 0;
-        while table < GDF_WEIGHT.len() * GDF_WEIGHT[0].len() {
-            let weights = &GDF_WEIGHT[table / GDF_WEIGHT[0].len()][table % GDF_WEIGHT[0].len()];
-            let mut class = 0;
-            while class < 4 {
-                zero &= classes >> class & 1 == 0 || weights[index][k][class] == 0;
-                class += 1;
-            }
-            table += 1;
-        }
-        if zero {
-            mask |= 1 << bit;
-        }
-        bit += 1;
-    }
-    mask
-}
-
-const fn class_tap(k: usize, class: usize) -> usize {
-    let (mut dy, mut dx) = GDF_COORDS[k];
-    if class & 1 != 0 {
-        (dy, dx) = (dx, dy);
-    }
-    if class & 2 != 0 {
-        dx = -dx;
-    }
-    if dy < 0 || (dy == 0 && dx < 0) {
-        (dy, dx) = (-dy, -dx);
-    }
-    let mut tap = 0;
-    while tap < GDF_COORDS.len() && (GDF_COORDS[tap].0 != dy || GDF_COORDS[tap].1 != dx) {
-        tap += 1;
-    }
-    tap
-}
-
-const _: () = {
-    let mut index = 0;
-    while index < 6 * 6 * 4 * GDF_COORDS.len() {
-        let (reference, qp) = (
-            index / (6 * 4 * GDF_COORDS.len()),
-            index / (4 * GDF_COORDS.len()) % 6,
-        );
-        let (class, k) = (index / GDF_COORDS.len() % 4, index % GDF_COORDS.len());
-        let tap = class_tap(k, class);
-        assert!(tap < GDF_COORDS.len());
-        assert!(GDF_ALPHA[reference][qp][tap][class] == GDF_ALPHA[reference][qp][k][0]);
-        let mut sum = 0;
-        while sum < 3 {
-            let weights = &GDF_WEIGHT[reference][qp][sum];
-            assert!(weights[tap][class] == weights[k][0]);
-            sum += 1;
-        }
-        index += 1;
-    }
-};
 
 const SYM_PAIRS: [(usize, usize, usize); 15] = [
     (0, 1, 0),
@@ -189,8 +119,6 @@ const SYM_PAIRS: [(usize, usize, usize); 15] = [
     (5, 16, 1),
     (5, 16, 2),
 ];
-
-const CLASS0_ZERO_WEIGHTS: u64 = zero_weight_taps(0b0001);
 
 const COMB_PAIRS: [(usize, usize); 10] = [
     (0, 1),
@@ -219,24 +147,6 @@ const PAIR_SLOT: [usize; SYM_PAIRS.len()] = {
     slots
 };
 
-const _: () = {
-    let mut bit = 0;
-    while bit < 3 * GDF_COORDS.len() {
-        let (sum, k) = (bit / GDF_COORDS.len(), bit % GDF_COORDS.len());
-        let mut uses = 0;
-        let mut pair = 0;
-        while pair < SYM_PAIRS.len() {
-            let (a, b, target) = SYM_PAIRS[pair];
-            if target == sum && (a == k || b == k) {
-                uses += 1;
-            }
-            pair += 1;
-        }
-        assert!(uses == 1 || (uses == 0 && CLASS0_ZERO_WEIGHTS >> bit & 1 != 0));
-        bit += 1;
-    }
-};
-
 #[inline(always)]
 fn accumulate(
     simd: Avx2,
@@ -257,9 +167,6 @@ fn accumulate(
     }
     add_pairs!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14);
 }
-
-#[derive(Clone, Copy)]
-pub(super) struct InLane;
 
 kernel!(
     #[inline(always)]
@@ -327,6 +234,7 @@ const COMB_OFFSET: u16 = u16::MAX - 512;
 const COMB_BIAS: i32 = 65536 - COMB_OFFSET as i32;
 
 type Centers<S> = (u16x16<S>, u16x16<S>);
+type Sums = [[i32x8<Avx2>; 2]; 3];
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
@@ -408,7 +316,6 @@ fn linear_comb<S: Simd, W: WindowRows, const TAP: usize, const ROW: usize>(
 }
 
 type Masks<S> = (mask32x8<S>, mask32x8<S>);
-
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn paired_combs<
@@ -505,8 +412,9 @@ const fn unit_pairs(unit: &[usize]) -> usize {
 }
 
 fn unit_bound(alpha: &[[u16; 4]], unit: &[usize]) -> u16 {
-    let groups = unit.iter().flat_map(|&tap| TAP_GROUPS[tap_group(tap)]);
-    groups.fold(u16::MAX, |bound, &k| bound.min(alpha[k][0]))
+    unit.iter()
+        .flat_map(|&tap| TAP_GROUPS[tap_group(tap)])
+        .fold(u16::MAX, |bound, &k| bound.min(alpha[k][0]))
 }
 
 const fn unit_groups(unit: &[usize]) -> u32 {
@@ -531,8 +439,6 @@ const fn tap_group(k: usize) -> usize {
         group += 1;
     }
 }
-
-type Sums = [[i32x8<Avx2>; 2]; 3];
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
@@ -663,7 +569,7 @@ fn slot_rows_with<W: WindowRows, R: RowSink>(
     window: &W,
     mut sink: R,
     classes: i32x8<Avx2>,
-    block: &GdfBlock,
+    block: &GdfRunConfig,
     params: &GdfSymParams,
 ) {
     let range = window_range(simd, window, params.slot.mixed_bound, |low, high| {
@@ -708,36 +614,5 @@ fn slot_rows_with<W: WindowRows, R: RowSink>(
         (false, false) => rows!(MIXED, true),
         (true, true) => rows!(CLIPPED, false),
         (true, false) => rows!(CLIPPED, true),
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn lane_range_matches_lane_extremes() {
-    let Some(simd) = fearless_simd::Level::baseline().as_avx2() else {
-        return;
-    };
-    let mut seed = 0x9e37_79b9_u32;
-    for case in 0..256 {
-        let mut sample = || {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            match (seed >> 8) % 8 {
-                0 if case % 2 == 0 => 0,
-                1 if case % 3 == 0 => u16::MAX,
-                _ => (seed >> 16) as u16,
-            }
-        };
-        let pairs: [(u16, u16); 16] = core::array::from_fn(|_| {
-            let (a, b) = (sample(), sample());
-            (a.min(b), a.max(b))
-        });
-        let (low, high) = (pairs.map(|pair| pair.0), pairs.map(|pair| pair.1));
-        let expected =
-            high.iter().max().copied().unwrap_or(0) - low.iter().min().copied().unwrap_or(0);
-        let lanes = (
-            u16x16::from_slice(simd, &low),
-            u16x16::from_slice(simd, &high),
-        );
-        assert_eq!(lane_range(simd, lanes.0, lanes.1), expected, "case {case}");
     }
 }

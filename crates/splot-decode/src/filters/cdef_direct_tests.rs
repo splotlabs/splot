@@ -994,7 +994,10 @@ fn measure_padded_flat<
         });
         assert_eq!(expected, pattern == "flat");
         let run = || {
-            window_flat::<STRIDE, ROWS, WIDTH, PLANES, CDEF_PADDED_AREA>(backend, black_box(&pad))
+            cdef_window_flat_with::<STRIDE, ROWS, WIDTH, PLANES, CDEF_PADDED_AREA>(
+                backend,
+                black_box(&pad),
+            )
         };
         let label = format!("cdef/padded-flat/10/{layout}/{pattern}");
         let descriptor = format!(
@@ -1050,8 +1053,14 @@ fn kernel_timing_chroma_gather() {
                 (&id, KernelSource::generic(backend.kind().as_str()), true),
                 &mut pad,
                 |pad| {
-                    gather_chroma_pair(backend, black_box(&u), black_box(&v), base, 16, pad)
-                        .unwrap();
+                    assert!(cdef_gather_chroma_pair_with(
+                        backend,
+                        black_box(&u),
+                        black_box(&v),
+                        base,
+                        16,
+                        pad,
+                    ));
                 },
                 |pad, ()| {
                     let mut expected = [u16::MAX; CDEF_PADDED_AREA];

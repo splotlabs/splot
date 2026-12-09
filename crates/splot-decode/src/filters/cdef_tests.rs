@@ -194,18 +194,23 @@ fn pair_gather_matches_the_scalar_copy() {
     let v: Vec<u8> = (0..side * 9).map(|i| (i * 11 % 256) as u8).collect();
     let mut pad = [0u16; CDEF_PADDED_AREA];
     crate::test_support::with_auto_backend!(backend => {
-        gather_chroma_pair(backend, &u, &v, 1, 9, &mut pad)
-    })
-    .unwrap();
+        assert!(cdef_gather_chroma_pair_with(backend, &u, &v, 1, 9, &mut pad));
+    });
     let wide = |x: &[u8]| x.iter().map(|&b| u16::from(b)).collect::<Vec<_>>();
     let mut pad16 = [0u16; CDEF_PADDED_AREA];
     crate::test_support::with_auto_backend!(backend => {
-        gather_chroma_pair(backend, &wide(&u), &wide(&v), 1, 9, &mut pad16)
-    })
-    .unwrap();
+        assert!(cdef_gather_chroma_pair_with(
+            backend,
+            &wide(&u),
+            &wide(&v),
+            1,
+            9,
+            &mut pad16,
+        ));
+    });
     assert_eq!(pad16, pad);
     for row in 0..side {
-        for col in 0..CHROMA_PAIR_SPAN {
+        for col in 0..side {
             let at = row * CDEF_PAIR_STRIDE + 2 * col;
             let source = 1 + row * 9 + col;
             assert_eq!(

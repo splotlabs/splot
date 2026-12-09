@@ -954,7 +954,7 @@ fn flat_lr_window<T: ReconSample>(
     rows.iter()
         .all(|row| {
             row.get(start..end).is_some_and(|row| {
-                crate::filters::cdef::holds_value(backend, row, value) == Some(true)
+                splot_recon::cdef_row_holds_value_with(backend, row, value) == Some(true)
             })
         })
         .then_some(value)

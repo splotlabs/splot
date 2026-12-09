@@ -6,8 +6,8 @@
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::{Avx2, SimdInto};
 use fearless_simd::{
-    Bytes, Select as _, Simd as SimdToken, SimdBase, SimdInt as _, i8x16, i16x8, i16x16, i32x4,
-    u8x16, u16x8, u16x16,
+    Bytes, Select as _, Simd as SimdToken, SimdBase, SimdInt as _, SimdMask as _, i8x16, i16x8,
+    i16x16, i32x4, u8x16, u16x8, u16x16, u64x2,
 };
 
 use crate::ReconSample;
@@ -1263,6 +1263,189 @@ pub use segment::{
 };
 #[cfg(test)]
 pub(crate) use segment::{cdef_filter_block_chroma_pair_segment, cdef_filter_block_segment};
+
+/// Returns whether every sample in `samples` equals `value`, or `None` when fewer than 16 samples.
+#[inline]
+pub fn cdef_row_holds_value_with<S: ReconSample>(
+    backend: SimdBackend,
+    samples: &[S],
+    value: u16,
+) -> Option<bool> {
+    match (S::u16_slice(samples), S::u8_slice(samples)) {
+        (Some(samples), _) => splot_core::with_simd!(backend, simd => {
+            let value = u16x16::splat(simd, value);
+            let last = samples.last_chunk::<16>()?;
+            let diff = samples[..samples.len() - 1]
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .fold(u16x16::load_array_ref(simd, last) ^ value, |acc, chunk| {
+                    acc | (u16x16::load_array_ref(simd, chunk) ^ value)
+                });
+            Some(!simd.any_true_mask16x16(diff.simd_ne(u16x16::splat(simd, 0))))
+        }),
+        (_, Some(samples)) => {
+            let Ok(value) = u8::try_from(value) else {
+                return (samples.len() >= 16).then_some(false);
+            };
+            splot_core::with_simd!(backend, simd => {
+                let value = u8x16::splat(simd, value);
+                let last = samples.last_chunk::<16>()?;
+                let diff = samples[..samples.len() - 1]
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .fold(u8x16::load_array_ref(simd, last) ^ value, |acc, chunk| {
+                        acc | (u8x16::load_array_ref(simd, chunk) ^ value)
+                    });
+                Some(!simd.any_true_mask8x16(diff.simd_ne(u8x16::splat(simd, 0))))
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Returns whether each of the `PLANES` interleaved planes in a `ROWS`x`WIDTH` window of `pad`
+/// (stride `STRIDE`) is completely flat.
+pub fn cdef_window_flat_with<
+    const STRIDE: usize,
+    const ROWS: usize,
+    const WIDTH: usize,
+    const PLANES: usize,
+    const AREA: usize,
+>(
+    backend: SimdBackend,
+    pad: &[u16; AREA],
+) -> bool {
+    let last = (ROWS - 1) * STRIDE;
+    if pad[last + WIDTH - PLANES..last + WIDTH] != pad[..PLANES]
+        || pad[last..last + PLANES] != pad[WIDTH - PLANES..WIDTH]
+    {
+        return false;
+    }
+    let lanes: [u16; 16] = core::array::from_fn(|lane| pad[lane % PLANES]);
+    let width: [u16; 16] = core::array::from_fn(|lane| if lane < WIDTH { u16::MAX } else { 0 });
+    splot_core::with_simd!(backend, simd => {
+        let lanes = u16x16::from_slice(simd, &lanes);
+        let diff = (0..ROWS).fold(u16x16::splat(simd, 0), |diff, row| {
+            diff | (u16x16::from_slice(simd, &pad[row * STRIDE..row * STRIDE + 16]) ^ lanes)
+        });
+        (diff & u16x16::from_slice(simd, &width))
+            .simd_eq(u16x16::splat(simd, 0))
+            .all_true()
+    })
+}
+
+/// Interleaves an interior 4x4 chroma pair (8x8 tap window) from `u_samples` and `v_samples`
+/// starting at `base` (row stride `stride`) into `pad` at `CDEF_PAIR_STRIDE` lanes per row.
+#[inline(never)]
+pub fn cdef_gather_chroma_pair_with<T: ReconSample>(
+    backend: SimdBackend,
+    u_samples: &[T],
+    v_samples: &[T],
+    mut base: usize,
+    stride: usize,
+    pad: &mut [u16; CDEF_PADDED_AREA],
+) -> bool {
+    const CHROMA_PAIR_SPAN: usize = 8;
+    splot_core::with_simd!(backend, simd => {
+        for row in 0..CHROMA_PAIR_SPAN {
+            let (Some(u_row), Some(v_row), Some(lanes)) = (
+                u_samples.get(base..).and_then(<[T]>::first_chunk::<CHROMA_PAIR_SPAN>),
+                v_samples.get(base..).and_then(<[T]>::first_chunk::<CHROMA_PAIR_SPAN>),
+                pad.get_mut(row * CDEF_PAIR_STRIDE..)
+                    .and_then(<[u16]>::first_chunk_mut::<{ 2 * CHROMA_PAIR_SPAN }>),
+            ) else {
+                return false;
+            };
+            if let (Some(u), Some(v)) = (T::u8_slice(u_row), T::u8_slice(v_row)) {
+                let bytes = |row: &[u8]| {
+                    let word = row.first_chunk::<8>().map_or(0, |r| u64::from_le_bytes(*r));
+                    u64x2::load_array(simd, [word, 0]).bitcast::<u8x16<_>>()
+                };
+                let (low, high) = simd.widen_u8x16(simd.zip_low_u8x16(bytes(u), bytes(v)));
+                *lanes = simd.combine_u16x8(low, high).into();
+            } else if let (Some(u), Some(v)) = (T::u16_slice(u_row), T::u16_slice(v_row)) {
+                let (u, v) = (u16x8::from_slice(simd, u), u16x8::from_slice(simd, v));
+                *lanes = simd
+                    .combine_u16x8(simd.zip_low_u16x8(u, v), simd.zip_high_u16x8(u, v))
+                    .into();
+            } else {
+                return false;
+            }
+            base += stride;
+        }
+        true
+    })
+}
+
+/// Widens an interior `(w + 4) x (h + 4)` CDEF tap window from `samples` into `pad`.
+#[expect(clippy::too_many_arguments)]
+pub fn cdef_gather_interior_rows<T: ReconSample>(
+    backend: SimdBackend,
+    samples: &[T],
+    width: usize,
+    stride: usize,
+    pad: &mut [u16; CDEF_PADDED_AREA],
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+) -> Option<bool> {
+    fn copy_rows<const SPAN: usize, const ROWS: usize, T: ReconSample>(
+        backend: SimdBackend,
+        samples: &[T],
+        width: usize,
+        stride: usize,
+        pad: &mut [u16; CDEF_PADDED_AREA],
+        x0: usize,
+        y0: usize,
+    ) -> bool {
+        let Some(left) = x0.checked_sub(2) else {
+            return false;
+        };
+        if left + SPAN > width {
+            return false;
+        }
+        let Some(mut base) = y0
+            .checked_sub(2)
+            .and_then(|top| top.checked_mul(stride))
+            .and_then(|row| row.checked_add(left))
+        else {
+            return false;
+        };
+        splot_core::with_simd!(backend, simd => {
+            for r in 0..ROWS {
+                let (Some(src), Some(dst)) = (
+                    samples.get(base..).and_then(<[T]>::first_chunk::<SPAN>),
+                    pad.get_mut(r * CDEF_PADDED_SIDE..)
+                        .and_then(<[u16]>::first_chunk_mut::<SPAN>),
+                ) else {
+                    return false;
+                };
+                if let Some(words) = T::u16_slice(src) {
+                    dst.copy_from_slice(words); // splot-copy-ok: stage interior CDEF tap row into padded block scratch
+                } else if let Some(bytes) = T::u8_slice(src) {
+                    let mut staged = [0u8; 16];
+                    staged[..SPAN].copy_from_slice(bytes); // splot-copy-ok: stage 8-bit interior CDEF tap row for SIMD widening
+                    let (lo, hi) = simd.widen_u8x16(u8x16::load_array(simd, staged));
+                    let wide = simd.combine_u16x8(lo, hi).to_array();
+                    dst.copy_from_slice(&wide[..SPAN]); // splot-copy-ok: store widened interior CDEF tap row into padded block scratch
+                } else {
+                    return false;
+                }
+                base += stride;
+            }
+            true
+        })
+    }
+    Some(match (w, h) {
+        (8, 8) => copy_rows::<12, 12, T>(backend, samples, width, stride, pad, x0, y0),
+        (4, 4) => copy_rows::<8, 8, T>(backend, samples, width, stride, pad, x0, y0),
+        (4, 8) => copy_rows::<8, 12, T>(backend, samples, width, stride, pad, x0, y0),
+        _ => return None,
+    })
+}
 
 const fn constrain_damping_adj(threshold: i32, damping: i32) -> i32 {
     if threshold == 0 {
