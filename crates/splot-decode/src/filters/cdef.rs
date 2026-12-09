@@ -880,11 +880,11 @@ fn flat_segment<S: ReconSample>(
     if !luma && chroma.is_none() {
         return Some([None; 3]);
     }
-    if cfg!(target_arch = "x86_64") && luma && S::u8_slice(&[]).is_some() {
+    if luma {
         let x = c * MI_SIZE;
-        let row = S::u8_slice(y_plane.row(r * MI_SIZE)?)?;
-        let first = *row.get(x)?;
-        if first != *row.get(x + 63)? || first != *row.get(x + 32)? {
+        let row = y_plane.row(r * MI_SIZE)?;
+        let first = row.get(x)?.to_u16();
+        if first != row.get(x + 63)?.to_u16() || first != row.get(x + 32)?.to_u16() {
             return None;
         }
     }
