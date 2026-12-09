@@ -229,6 +229,7 @@ fn add_residual_slice<T: ReconSample>(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn add_residual_in_place_with<T: ReconSample>(
     backend: SimdBackend,
     samples: &mut [T],
@@ -236,6 +237,80 @@ pub(crate) fn add_residual_in_place_with<T: ReconSample>(
     max: i32,
 ) {
     add_residual_slice(backend, None, residual, max, samples);
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn add_residual_rows_in_place_with<T: ReconSample>(
+    backend: SimdBackend,
+    samples: &mut [T],
+    base: usize,
+    stride: usize,
+    width: usize,
+    height: usize,
+    residual: &[i32],
+    source_stride: usize,
+    width_shift: usize,
+    height_shift: usize,
+    max: i32,
+) {
+    macro_rules! run_rows {
+        ($simd:expr, $samples:expr, $add_row:expr) => {{
+            let mut duplicated = [0i32; 64];
+            if width_shift == 0 {
+                for row in 0..height {
+                    let src = &residual[(row >> height_shift) * source_stride..][..source_stride];
+                    let target_start = base + row * stride;
+                    $add_row(src, &mut $samples[target_start..target_start + width]);
+                }
+            } else {
+                let mut row = 0;
+                while row < height {
+                    let src_row = row >> height_shift;
+                    let src = &residual[src_row * source_stride..][..source_stride];
+                    crate::inverse_transform_2d_outer::duplicate_columns_lanes(
+                        $simd,
+                        src,
+                        &mut duplicated,
+                    );
+                    let target_start = base + row * stride;
+                    $add_row(
+                        &duplicated,
+                        &mut $samples[target_start..target_start + width],
+                    );
+                    if height_shift != 0 && row + 1 < height {
+                        let next_start = base + (row + 1) * stride;
+                        $add_row(&duplicated, &mut $samples[next_start..next_start + width]);
+                        row += 2;
+                    } else {
+                        row += 1;
+                    }
+                }
+            }
+        }};
+    }
+    if let Some(samples) = T::u16_slice_mut(samples) {
+        splot_core::with_simd!(backend, simd => {
+            run_rows!(simd, samples, |src: &[i32], dst: &mut [u16]| {
+                add_residual_u16_lanes(simd, None, src, max, dst);
+            });
+        });
+    } else if let Some(samples) = T::u8_slice_mut(samples) {
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = backend.avx2_token();
+        splot_core::with_simd!(backend, simd => {
+            run_rows!(simd, samples, |src: &[i32], dst: &mut [u8]| {
+                add_residual_u8_lanes(
+                    simd,
+                    #[cfg(target_arch = "x86_64")]
+                    avx2,
+                    None,
+                    src,
+                    max,
+                    dst,
+                );
+            });
+        });
+    }
 }
 
 #[inline]

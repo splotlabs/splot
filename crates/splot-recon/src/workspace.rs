@@ -260,16 +260,25 @@ struct CurrentFrameResidualTarget<'surface, T: ReconSample> {
 }
 
 impl<T: ReconSample> CurrentFrameResidualTarget<'_, T> {
-    #[expect(clippy::inline_always)]
-    #[inline(always)]
-    fn add_row(&mut self, backend: SimdBackend, row: usize, residual: &[i32]) {
-        let target_start = self.base + row * self.stride;
-        let samples = &mut self.samples[target_start..target_start + self.rect.width()];
-        debug_assert!(residual.len() >= samples.len());
-        crate::reconstruct::add_residual_in_place_with(
+    fn add_rows(
+        &mut self,
+        backend: SimdBackend,
+        residual: &[i32],
+        source_stride: usize,
+        width_shift: usize,
+        height_shift: usize,
+    ) {
+        crate::reconstruct::add_residual_rows_in_place_with(
             backend,
-            samples,
+            self.samples,
+            self.base,
+            self.stride,
+            self.rect.width(),
+            self.rect.height(),
             residual,
+            source_stride,
+            width_shift,
+            height_shift,
             i32::from(self.max_sample),
         );
     }
@@ -557,12 +566,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         let rect = checked_sample_block_rect(plane, x, y, size, residual.len())?;
         let source_stride = size.width();
         let mut target = self.residual_rect_target(plane, rect)?;
-        let rows = residual
-            .chunks_exact(source_stride)
-            .take(target.rect.height());
-        for (row, residual) in rows.enumerate() {
-            target.add_row(backend, row, residual);
-        }
+        target.add_rows(backend, residual, source_stride, 0, 0);
         Ok(())
     }
 
@@ -620,20 +624,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         }
         let rect = PlaneRect::new(x, y, size.width(), size.height())?;
         let mut target = self.residual_rect_target(plane, rect)?;
-        let mut duplicated = [0i32; 64];
-        for row in 0..target.rect.height() {
-            let source = &residual[(row >> height_shift) * adjusted_width..][..adjusted_width];
-            if width_shift == 0 {
-                target.add_row(backend, row, source);
-                continue;
-            }
-            crate::inverse_transform_2d_outer::duplicate_columns_with(
-                backend,
-                source,
-                &mut duplicated,
-            );
-            target.add_row(backend, row, &duplicated);
-        }
+        target.add_rows(backend, residual, adjusted_width, width_shift, height_shift);
         Ok(())
     }
 
