@@ -945,7 +945,6 @@ pub fn pc_wiener_filter_block_padded_with<T: ReconSample>(
     filter_pc_wiener_padded(backend, destination, params, source, T::u8_slice, &setup)
 }
 
-#[cfg_attr(target_arch = "x86_64", inline(always))]
 fn filter_pc_wiener_padded<
     'a,
     S,
