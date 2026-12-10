@@ -92,6 +92,15 @@ fn kernel_timing_word_interpolation() {
                 neon::compound_cell(neon, blocks, (i32::from(WEIGHT), MAX), output, stride);
             },
         );
+        register_cell_routes(
+            "neon",
+            &fixture,
+            &input,
+            |views, windows, output, stride| {
+                neon::compound_windows(neon, views, windows, [BOUNDS; 2], CLIP, output, stride)
+            },
+            |planes, shape, cells| neon::program(neon, planes, shape, cells, CLIP),
+        );
     }
     #[cfg(target_arch = "x86_64")]
     if let Some(avx2) = backend.avx2_token() {
@@ -113,6 +122,15 @@ fn kernel_timing_word_interpolation() {
             |blocks, output, stride, _| {
                 avx2::compound_cell(avx2, blocks, (i32::from(WEIGHT), MAX), output, stride);
             },
+        );
+        register_cell_routes(
+            "avx2",
+            &fixture,
+            &input,
+            |views, windows, output, stride| {
+                avx2::compound_windows(avx2, views, windows, [BOUNDS; 2], CLIP, output, stride)
+            },
+            |planes, shape, cells| avx2::program(avx2, planes, shape, cells, CLIP),
         );
     }
 }
@@ -198,7 +216,7 @@ fn register(
                     },
                 );
             },
-            || reference_subpel(input, SIDE, SIDE, &p),
+            || (reference_subpel(input, SIDE, SIDE, &p), ()),
         );
         input_case.check(
             "prep",
@@ -209,7 +227,7 @@ fn register(
             |output, stride| {
                 predict(black_box(&block), &mut Sink::Prep { output, stride });
             },
-            || prep(input, &p),
+            || (prep(input, &p), ()),
         );
         let positions = [pos(&first), pos(&p)];
         if selected_case(&format!("{workload}/average-weighted/{variant}")) {
@@ -241,7 +259,7 @@ fn register(
                         },
                     );
                 },
-                || blend(first.iter().copied(), prep(input, &p)),
+                || (blend(first.iter().copied(), prep(input, &p)), ()),
             );
         }
     }
@@ -282,9 +300,112 @@ fn register(
             |output, stride| {
                 pair(black_box(blocks.each_ref()), output, stride, &mut stage);
             },
-            || blend(prep(input, &left).into_iter(), prep(input, &right)),
+            || {
+                (
+                    blend(prep(input, &left).into_iter(), prep(input, &right)),
+                    (),
+                )
+            },
         );
     }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const BOUNDS: [i32; 4] = [0, 0, SIDE as i32 - 1, SIDE as i32 - 1];
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const CLIP: (i32, u16) = (WEIGHT as i32, MAX);
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn register_cell_routes(
+    variant: &str,
+    base: &Fixture<'_>,
+    input: &[u16],
+    mut window: impl FnMut([&PlaneSlice<'_, u16>; 2], &[Window; 2], &mut [u16], usize) -> bool,
+    mut program: impl FnMut(&mut [Option<Plane<'_, '_, u16>>; 2], (usize, usize), &[Cell]) -> Written,
+) {
+    const SIZE: usize = 8;
+    let filter = InterpolationFilter::Bilinear;
+    let clamped = [
+        params(filter, [SIZE; 2], [-2, 12], [320, 640]),
+        params(filter, [SIZE; 2], [16, 20], [192, 384]),
+    ];
+    let interior = [
+        params(filter, [SIZE; 2], [8, 12], [576, 384]),
+        params(filter, [SIZE; 2], [16, 20], [128, 512]),
+    ];
+    let view = PlaneSlice::from_contiguous(input, SIDE, SIDE).unwrap();
+    let views = [&view; 2];
+    let windows = clamped.map(|p| Window::new(filter, SIZE, SIZE, pos(&p)));
+    assert!(windows[0].origin(view.geometry(), BOUNDS).is_none());
+    assert!(windows[1].origin(view.geometry(), BOUNDS).is_some());
+    let samples = |[left, right]: &[SubpelPredictParams; 2]| {
+        blend(prep(input, left).into_iter(), prep(input, right))
+    };
+    WordCase {
+        variant,
+        workload: "subpel/10/8x8/word-compound-windows/clamped",
+        shape: [SIZE; 2],
+        filter,
+    }
+    .check(
+        "",
+        &Fixture {
+            implementation: &format!("subpel.word.compound-windows.{variant}"),
+            ..*base
+        },
+        &clamped.each_ref().map(pos),
+        WORD_GUARD,
+        Some(WEIGHT),
+        |output, stride| window(views, black_box(&windows), output, stride),
+        || (samples(&clamped), true),
+    );
+    let starts = [clamped, interior].map(|pair| pair.each_ref().map(pos));
+    let cells = [
+        ([0, 0], starts[0].map(|start| (start, BOUNDS))),
+        ([0, SIZE as u32], starts[1].map(|start| (start, BOUNDS))),
+    ];
+    let shape = (usize::from(filter.pass_index(SIZE as u32)), SIZE);
+    let input_fingerprint = fingerprint(
+        input.iter().flat_map(|x| x.to_le_bytes()).chain(
+            cells
+                .iter()
+                .flat_map(|(position, _)| position.iter().flat_map(|x| x.to_le_bytes())),
+        ),
+    );
+    WordCase {
+        variant,
+        workload: "subpel/10/16x8/word-compound-program/two-cells",
+        shape: [2 * SIZE, SIZE],
+        filter,
+    }
+    .check(
+        "",
+        &Fixture {
+            implementation: &format!("subpel.word.compound-program.{variant}"),
+            input_fingerprint,
+            ..*base
+        },
+        starts.as_flattened(),
+        WORD_GUARD,
+        Some(WEIGHT),
+        |output, stride| {
+            program(
+                &mut [Some(([view; 2], output, stride)), None],
+                shape,
+                black_box(&cells),
+            )
+        },
+        || {
+            let a = samples(&clamped);
+            let b = samples(&interior);
+            let pixels = a
+                .chunks_exact(SIZE)
+                .zip(b.chunks_exact(SIZE))
+                .flat_map(|(a, b)| a.iter().chain(b).copied())
+                .collect();
+            (pixels, [[3, 0, 0, 0], [0; 4]])
+        },
+    );
 }
 
 fn pos(params: &SubpelPredictParams) -> [i32; 2] {
@@ -311,15 +432,15 @@ struct WordCase<'a> {
 
 impl WordCase<'_> {
     #[expect(clippy::too_many_arguments)]
-    fn check<O: Copy + Eq + Debug + Into<i32>>(
+    fn check<O: Copy + Eq + Debug + Into<i32>, R: Eq + Debug>(
         &self,
         sink: &str,
         fixture: &Fixture<'_>,
         positions: &[[i32; 2]],
         guard: O,
         weight: Option<i16>,
-        mut run: impl FnMut(&mut [O], usize),
-        expected: impl FnOnce() -> Vec<O>,
+        mut run: impl FnMut(&mut [O], usize) -> R,
+        expected: impl FnOnce() -> (Vec<O>, R),
     ) {
         let workload_with_sink;
         let workload = if sink.is_empty() {
@@ -361,8 +482,10 @@ impl WordCase<'_> {
             &fixture,
             &mut vec![guard; area + 2][..],
             |dst| run(&mut dst[1..], stride),
-            |dst, ()| {
-                let mut dense = expected().into_iter();
+            |dst, result| {
+                let (pixels, expected_result) = expected();
+                assert_eq!(result, expected_result, "{label}: result");
+                let mut dense = pixels.into_iter();
                 assert_eq!(dst[0], guard, "{label}: leading guard");
                 for (i, &actual) in dst[1..].iter().enumerate() {
                     let expected = if i < area && i % stride < w {
