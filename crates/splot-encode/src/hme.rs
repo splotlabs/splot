@@ -20,7 +20,6 @@
 //! so the result does not depend on the thread count.
 
 use splot_parallel::WorkerPool;
-use splot_parallel::prelude::*;
 
 use crate::frame::SourceFrame;
 use crate::kernels::kernels;
@@ -283,7 +282,7 @@ pub(crate) fn search(
             .collect()
     };
     let rows: Vec<Vec<Tree>> = match pool {
-        Some(pool) => pool.install(|| (0..sb_rows).into_par_iter().map(row).collect()),
+        Some(pool) => pool.map_range(sb_rows, row),
         None => (0..sb_rows).map(row).collect(),
     };
     let blocks = core::array::from_fn(|size| {

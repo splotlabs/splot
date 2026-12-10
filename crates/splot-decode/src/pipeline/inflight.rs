@@ -40,6 +40,7 @@ pub struct RefFrameSlot<T: ReconSample> {
     cell: Arc<CompletionCell<SlotValue<T>>>,
     progress: Option<Arc<FrameProgress<T>>>,
     progressive: bool,
+    aliased: bool,
     info: DecodedFrameInfo,
     shell: Option<splot_recon::SharedFrameShell<T>>,
 }
@@ -52,6 +53,7 @@ impl<T: ReconSample> RefFrameSlot<T> {
             cell: Arc::new(CompletionCell::completed(SlotValue::Ready(frame))),
             progress: None,
             progressive: false,
+            aliased: false,
             info,
             shell: None,
         }
@@ -73,6 +75,7 @@ impl<T: ReconSample> RefFrameSlot<T> {
             cell,
             progress: Some(progress),
             progressive: true,
+            aliased: false,
             info,
             shell: None,
         };
@@ -100,6 +103,7 @@ impl<T: ReconSample> RefFrameSlot<T> {
         cell.reset();
         self.info = info;
         self.progressive = true;
+        self.aliased = false;
         let progress = self
             .progress
             .as_ref()
@@ -119,6 +123,7 @@ impl<T: ReconSample> RefFrameSlot<T> {
         cell.reset();
         self.info = frame.get().info();
         self.progressive = false;
+        self.aliased = false;
         let _ = cell.set(SlotValue::Ready(frame));
         Ok(self)
     }
@@ -167,6 +172,18 @@ impl<T: ReconSample> RefFrameSlot<T> {
             cell: Arc::clone(&self.cell),
             progress: self.progress.clone(),
             progressive: self.progressive,
+            aliased: false,
+            info: self.info,
+            shell: None,
+        }
+    }
+
+    fn alias(&self) -> Self {
+        Self {
+            cell: Arc::clone(&self.cell),
+            progress: self.progress.clone(),
+            progressive: self.progressive,
+            aliased: true,
             info: self.info,
             shell: None,
         }
@@ -218,6 +235,7 @@ impl<T: ReconSample> RefFrameSlot<T> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn wait_ready(&self) -> Result<SharedFrame<T>> {
         match self.cell.wait() {
             SlotValue::Ready(frame) => Ok(frame.share()),
@@ -287,24 +305,6 @@ impl PipelineFrameSlot {
             Self::Ten(slot) => slot.can_reuse(),
         }
     }
-    pub(super) fn completed_recycled(
-        frame: PipelineDecodedFrame,
-        frames: &mut super::FrameStore,
-    ) -> Result<Self> {
-        let retired = frames.take_retired()?;
-        Ok(match frame {
-            PipelineDecodedFrame::Eight(frame) => {
-                Self::Eight(match retired.and_then(u8::take_slot) {
-                    Some(slot) => slot.reuse_completed(frame)?,
-                    None => RefFrameSlot::completed(frame),
-                })
-            }
-            PipelineDecodedFrame::Ten(frame) => Self::Ten(match retired.and_then(u16::take_slot) {
-                Some(slot) => slot.reuse_completed(frame)?,
-                None => RefFrameSlot::completed(frame),
-            }),
-        })
-    }
 
     pub(crate) fn info(&self) -> DecodedFrameInfo {
         match self {
@@ -334,16 +334,36 @@ impl PipelineFrameSlot {
         }
     }
 
+    pub(super) fn alias(&self) -> Self {
+        match self {
+            Self::Eight(slot) => Self::Eight(slot.alias()),
+            Self::Ten(slot) => Self::Ten(slot.alias()),
+        }
+    }
+
+    pub(crate) const fn is_alias(&self) -> bool {
+        match self {
+            Self::Eight(slot) => slot.aliased,
+            Self::Ten(slot) => slot.aliased,
+        }
+    }
+
     pub(crate) fn shares_samples(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Eight(left), Self::Eight(right)) => left
-                .try_frozen()
-                .zip(right.try_frozen())
-                .is_some_and(|(left, right)| std::ptr::eq(left, right)),
-            (Self::Ten(left), Self::Ten(right)) => left
-                .try_frozen()
-                .zip(right.try_frozen())
-                .is_some_and(|(left, right)| std::ptr::eq(left, right)),
+            (Self::Eight(left), Self::Eight(right)) => {
+                Arc::ptr_eq(&left.cell, &right.cell)
+                    || left
+                        .try_frozen()
+                        .zip(right.try_frozen())
+                        .is_some_and(|(left, right)| std::ptr::eq(left, right))
+            }
+            (Self::Ten(left), Self::Ten(right)) => {
+                Arc::ptr_eq(&left.cell, &right.cell)
+                    || left
+                        .try_frozen()
+                        .zip(right.try_frozen())
+                        .is_some_and(|(left, right)| std::ptr::eq(left, right))
+            }
             _ => false,
         }
     }
@@ -362,27 +382,17 @@ impl PipelineFrameSlot {
         }
     }
 
-    fn finish(&self, wait: bool) -> Result<PipelineDecodedFrame> {
+    pub(crate) fn ready(&self) -> Result<PipelineDecodedFrame> {
         Ok(match self {
-            Self::Eight(slot) => PipelineDecodedFrame::Eight(if wait {
-                slot.wait_ready()?
-            } else {
-                slot.ready()?
-            }),
-            Self::Ten(slot) => PipelineDecodedFrame::Ten(if wait {
-                slot.wait_ready()?
-            } else {
-                slot.ready()?
-            }),
+            Self::Eight(slot) => PipelineDecodedFrame::Eight(slot.ready()?),
+            Self::Ten(slot) => PipelineDecodedFrame::Ten(slot.ready()?),
         })
     }
 
-    pub(crate) fn ready(&self) -> Result<PipelineDecodedFrame> {
-        self.finish(false)
-    }
-
+    #[cfg(feature = "block-evidence")]
     pub(crate) fn wait_ready(&self) -> Result<PipelineDecodedFrame> {
-        self.finish(true)
+        self.wait_settled()?;
+        self.ready()
     }
 
     pub(crate) fn wait_settled(&self) -> Result<()> {

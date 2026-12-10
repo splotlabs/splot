@@ -3,77 +3,71 @@
 
 //! Error types for the splot parallel-runtime primitives.
 
-/// An error returned when constructing or using a [`crate::WorkerPool`].
-#[derive(Debug, thiserror::Error)]
+/// An error returned when starting a worker thread or scheduler.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ParallelError {
-    /// The underlying Rayon thread pool could not be built.
-    #[error("failed to build the splot worker pool: {source}")]
-    PoolBuild {
-        /// The Rayon build error.
-        #[from]
-        source: rayon::ThreadPoolBuildError,
-    },
-    /// A dedicated row worker thread could not start.
-    #[error("failed to start a splot row worker: {message}")]
+    /// A worker thread could not start.
+    #[error("failed to start a splot worker thread: {message}")]
     ThreadSpawn {
         /// The OS error text.
         message: String,
     },
 }
 
-/// The rejection reason from the shared `auto` / `0` / positive-integer grammar.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum AutoOrCountError {
+/// An error returned when parsing a [`crate::ThreadCount`] from a string.
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ThreadCountParseError {
     /// The input was empty after trimming.
+    #[error("thread count must not be empty; use `auto` or a positive integer")]
     Empty,
-    /// The trimmed input parsed as neither `auto` nor a `usize`.
-    Invalid(String),
+    /// The input was neither `auto`, `0`, nor a non-negative integer.
+    #[error(
+        "invalid thread count {input:?}: expected `auto`, `0` (alias for auto), or a positive integer"
+    )]
+    Invalid {
+        /// The rejected input (trimmed).
+        input: String,
+    },
 }
 
-/// Parses the `auto` / `0` / positive-integer grammar shared by the policy types, mapping `auto` onto the `0` alias their constructors already accept.
-pub(crate) fn parse_auto_or_count(s: &str) -> Result<usize, AutoOrCountError> {
+/// An error returned when parsing a [`crate::FrameDelay`] from a string.
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FrameDelayParseError {
+    /// The input was empty after trimming.
+    #[error("frame delay must not be empty; use `auto` or a positive integer")]
+    Empty,
+    /// The input was neither `auto`, `0`, nor a non-negative integer.
+    #[error(
+        "invalid frame delay {input:?}: expected `auto`, `0` (alias for auto), or a positive integer"
+    )]
+    Invalid {
+        /// The rejected input (trimmed).
+        input: String,
+    },
+}
+
+pub(crate) fn parse_auto_or_count<E>(
+    s: &str,
+    empty: E,
+    invalid: impl FnOnce(String) -> E,
+) -> Result<usize, E> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
-        return Err(AutoOrCountError::Empty);
+        return Err(empty);
     }
     if trimmed.eq_ignore_ascii_case("auto") {
         return Ok(0);
     }
     trimmed
         .parse::<usize>()
-        .map_err(|_| AutoOrCountError::Invalid(trimmed.to_owned()))
-}
-
-macro_rules! define_auto_or_count_parse_error {
-    ($(#[$meta:meta])* $name:ident, $empty_msg:literal, $invalid_msg:literal) => {
-        $(#[$meta])*
-        #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
-        #[non_exhaustive]
-        pub enum $name {
-            /// The input was empty after trimming.
-            #[error($empty_msg)]
-            Empty,
-            /// The input was neither `auto`, `0`, nor a non-negative integer.
-            #[error($invalid_msg)]
-            Invalid {
-                /// The rejected input (trimmed).
-                input: String,
-            },
-        }
-        impl From<AutoOrCountError> for $name {
-            fn from(error: AutoOrCountError) -> Self {
-                match error {
-                    AutoOrCountError::Empty => Self::Empty,
-                    AutoOrCountError::Invalid(input) => Self::Invalid { input },
-                }
-            }
-        }
-    };
+        .map_err(|_| invalid(trimmed.to_owned()))
 }
 
 macro_rules! impl_auto_or_count_policy {
-    ($name:ident, $err:ty) => {
+    ($name:ident, $err:ident) => {
         impl core::fmt::Display for $name {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 match self {
@@ -86,9 +80,10 @@ macro_rules! impl_auto_or_count_policy {
             type Err = $err;
 
             fn from_str(s: &str) -> Result<Self, Self::Err> {
-                Ok(Self::from_count_or_auto(crate::error::parse_auto_or_count(
-                    s,
-                )?))
+                let count = crate::error::parse_auto_or_count(s, $err::Empty, |input| {
+                    $err::Invalid { input }
+                })?;
+                Ok(Self::from_count_or_auto(count))
             }
         }
         impl From<core::num::NonZeroUsize> for $name {
@@ -104,17 +99,3 @@ macro_rules! impl_auto_or_count_policy {
     };
 }
 pub(crate) use impl_auto_or_count_policy;
-
-define_auto_or_count_parse_error!(
-    /// An error returned when parsing a [`crate::ThreadCount`] from a string.
-    ThreadCountParseError,
-    "thread count must not be empty; use `auto` or a positive integer",
-    "invalid thread count {input:?}: expected `auto`, `0` (alias for auto), or a positive integer"
-);
-
-define_auto_or_count_parse_error!(
-    /// An error returned when parsing a [`crate::FrameDelay`] from a string.
-    FrameDelayParseError,
-    "frame delay must not be empty; use `auto` or a positive integer",
-    "invalid frame delay {input:?}: expected `auto`, `0` (alias for auto), or a positive integer"
-);

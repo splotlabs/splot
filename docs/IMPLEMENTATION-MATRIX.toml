@@ -13815,7 +13815,7 @@ diagnostics = []
 
 [[feature]]
 id = "INFRA-PARALLEL-RUNTIME-POLICY"
-name = "Parallel runtime policy (Rayon worker pool)"
+name = "Parallel runtime policy (owned worker pool)"
 category = "infrastructure"
 kind = "infrastructure"
 spec_sections = []
@@ -13825,7 +13825,7 @@ module = "crates/splot-parallel/src/lib.rs"
 change_id = "parallel-runtime-policy"
 owner = "core"
 risk = "low"
-notes = "Each decoder/encoder context owns a local Rayon WorkerPool. ThreadCount accepts auto or a positive fixed count, with zero aliasing auto. The CLI exposes decode --threads; check-concurrency-policy rejects competing runtimes and global-pool use."
+notes = "Each decoder/encoder context owns a local splot-parallel scheduler (RowScheduler or WorkerPool) with no external thread-pool or async-runtime dependencies. ThreadCount accepts auto or a positive fixed count, with zero aliasing auto. The CLI exposes --threads; check-concurrency-policy rejects competing runtimes and ad-hoc thread spawns."
 
 [feature.status]
 mapped = "done"
@@ -13849,8 +13849,8 @@ commands = [
 fixtures = [
     "crates/splot-parallel/src/lib.rs",
     "crates/splot-parallel/src/pool.rs",
+    "crates/splot-parallel/src/rows.rs",
     "crates/splot-parallel/src/thread_count.rs",
-    "crates/splot-parallel/src/queue.rs",
     "xtask/src/concurrency_policy.rs",
 ]
 diagnostics = []
@@ -21368,7 +21368,7 @@ perf = "done"
 tests = [
     "crates/splot-recon/src/wienerns_filter.rs::tests::flat_chunks_match_the_callback_reference",
     "crates/splot-recon/src/cdef_filter.rs::tests::direction_constrain_and_tables_match_spec",
-    "crates/splot-parallel/src/pool.rs::tests::on_worker_pool_rejects_unrelated_rayon_pool",
+    "crates/splot-parallel/src/pool.rs::tests::multi_worker_wake_runs_barrier_concurrently",
 ]
 commands = [
     "cargo test -p splot-recon --lib",

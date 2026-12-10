@@ -77,9 +77,9 @@ writer) -> temporal unit and IVF output.
 
 ## Concurrency
 
-Only `splot-parallel` may depend on Rayon or spawn threads. The decoder runs
-its frames on the `RowScheduler` (dedicated threads claiming frame rows); the
-encoder uses the owned `WorkerPool`. The Rayon global pool is banned.
+Only `splot-parallel` may spawn threads. External thread-pool and async-runtime
+crates are banned. The decoder runs frames on `RowScheduler`. The encoder runs
+data-parallel loops and wavefront graphs on the owned `WorkerPool`.
 
 Gate: `cargo xtask check-concurrency-policy`.
 
@@ -98,7 +98,7 @@ Gate: `cargo xtask check-zero-copy-policy`.
 ## Unsafe and Errors
 
 `unsafe_code = "forbid"` applies across the workspace, except reviewed blocks
-in `splot-decode`, the `splot-recon` plane allocator and the `splot-capi` C
-ABI. Libraries return typed
+in `splot-decode`, `splot-parallel` scoped task dispatch, the `splot-recon`
+plane allocator and the `splot-capi` C ABI. Libraries return typed
 errors and do not panic on malformed input. `anyhow` is limited to `splot-cli`
 and `xtask`.

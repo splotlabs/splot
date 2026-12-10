@@ -136,6 +136,7 @@ struct ScheduledFrontier<T: ReconSample> {
 struct ScheduledResolve {
     next: usize,
     submitted_batches: usize,
+    pending_bounds: row_gate::RowReferenceBounds,
     grids: Vec<NeighbourMvGrid>,
     states: Vec<TileResolveState>,
 }
@@ -279,6 +280,7 @@ struct TileRecon<T: ReconSample> {
 /// Owned state shared by one admission job per parsed reconstruction unit.
 pub struct ScheduledTileRecon<T: ReconSample> {
     recon: TileRecon<T>,
+    batch_bounds: Vec<std::sync::OnceLock<row_gate::RowReferenceBounds>>,
     filter_count: usize,
     frontier: Mutex<ScheduledFrontier<T>>,
     spare_band: Mutex<(
@@ -304,6 +306,7 @@ pub struct ScheduledTileWorkspace<T: ReconSample> {
     surfaces: Option<Arc<SurfaceSource<T>>>,
     motion: Option<MotionFieldUnits>,
     batches: Vec<core::ops::Range<usize>>,
+    batch_bounds: Vec<std::sync::OnceLock<row_gate::RowReferenceBounds>>,
     rows: TileRowSlots<T>,
     filters: Vec<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>,
     reference: Option<Arc<InterReferenceState<T>>>,
@@ -824,6 +827,9 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         for slot in &mut self.recon.rows {
             *slot.get_mut() = TileReconRow::Taken;
         }
+        for bound in &mut self.batch_bounds {
+            bound.take();
+        }
         self.recon.motion.retire();
         let resolve = self.resolve.into_inner();
         let mut filters = core::mem::take(&mut self.frontier.get_mut().spare_filters);
@@ -839,6 +845,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             surfaces: Some(self.pending_surfaces),
             motion: Some(self.recon.motion),
             batches: self.recon.batches,
+            batch_bounds: self.batch_bounds,
             rows: self.recon.rows,
             filters,
             reference: Some(self.recon.reference),
@@ -882,6 +889,18 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
     }
 
     pub(crate) fn batch_ready(&self, index: usize) -> bool {
+        if let Some(bounds) = self
+            .batch_bounds
+            .get(index)
+            .and_then(std::sync::OnceLock::get)
+        {
+            return row_gate::bounds_satisfied(
+                &self.recon.reference,
+                &self.recon.core,
+                self.recon.ref_frame_idx.as_slice(),
+                bounds,
+            );
+        }
         let Some(range) = self.recon.batch_range(index) else {
             return false;
         };
@@ -900,6 +919,9 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                 TileReconRow::Ready(ready) => bounds.merge(ready.bounds),
                 TileReconRow::Unresolved { .. } | TileReconRow::Taken => return false,
             }
+        }
+        if let Some(slot) = self.batch_bounds.get(index) {
+            let _ = slot.set(bounds);
         }
         row_gate::bounds_satisfied(
             &self.recon.reference,
@@ -948,6 +970,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         let temporal_view = band_trajectories.view();
         let mut awaiting = None;
         let mut resolve = self.resolve.lock();
+        let prev_submitted = resolve.submitted_batches;
         loop {
             let next = resolve.next;
             let (mut row, lease, surface) = {
@@ -1008,6 +1031,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             )?;
             row.return_terminal_error()?;
             let bounds = row_gate.bounds_for_row(&row);
+            resolve.pending_bounds.merge(bounds);
             self.recon.accept_resolved(
                 next,
                 ReadyReconRow {
@@ -1021,13 +1045,20 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                 &self.parse_progress,
             )?;
             resolve.next = resolve.next.saturating_add(1);
+            if self
+                .recon
+                .batches
+                .get(resolve.submitted_batches)
+                .is_some_and(|batch| batch.end == resolve.next)
+            {
+                let done_bounds = core::mem::take(&mut resolve.pending_bounds);
+                if let Some(slot) = self.batch_bounds.get(resolve.submitted_batches) {
+                    let _ = slot.set(done_bounds);
+                }
+                resolve.submitted_batches += 1;
+            }
         }
-        let ready_batches = self
-            .recon
-            .batches
-            .partition_point(|batch| batch.end <= resolve.next);
-        let ready = resolve.submitted_batches..ready_batches;
-        resolve.submitted_batches = ready_batches;
+        let ready = prev_submitted..resolve.submitted_batches;
         drop(resolve);
         if awaiting.is_some() {
             band_trajectories.retain();
@@ -1518,9 +1549,12 @@ fn safe_deblock_mi_end(
 const RECON_BATCH_UNITS: usize = 4;
 
 fn recon_batch_units(units_per_row: usize, workers: usize) -> usize {
+    if units_per_row == 0 {
+        return 1;
+    }
     units_per_row
-        .div_ceil((workers * 2 / 3).max(1))
-        .clamp(2, RECON_BATCH_UNITS)
+        .div_ceil(workers.max(1))
+        .clamp(1, RECON_BATCH_UNITS)
 }
 
 #[cfg(test)]
@@ -1650,6 +1684,15 @@ pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample
         recon_batch_units(units_per_row, workers.workers()),
         &mut batches,
     );
+    let mut batch_bounds = core::mem::take(&mut reusable.batch_bounds);
+    batch_bounds.truncate(batches.len());
+    for bound in &mut batch_bounds {
+        bound.take();
+    }
+    batch_bounds
+        .try_reserve(batches.len() - batch_bounds.len())
+        .map_err(|_| inter_allocation!("inter admission batch bounds"))?;
+    batch_bounds.resize_with(batches.len(), std::sync::OnceLock::new);
     scratch.scheduled_rows.reset(&batches)?;
     let mut rows = core::mem::take(&mut reusable.rows);
     reset_row_slots(&mut rows, unit_count)?;
@@ -1751,6 +1794,7 @@ pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample
             core,
             initial_cdfs: reusable.initial_cdfs.take(),
         },
+        batch_bounds,
         filter_count,
         spare_band: Mutex::new((None, splot_recon::IntraPredictionScratch::new())),
         frontier: Mutex::new(ScheduledFrontier {
@@ -1765,6 +1809,7 @@ pub(in crate::prediction::inter::block) fn prepare_scheduled_tile<T: ReconSample
         resolve: Mutex::new(ScheduledResolve {
             next: 0,
             submitted_batches: 0,
+            pending_bounds: row_gate::RowReferenceBounds::default(),
             grids: resolve_grids,
             states: resolve_states,
         }),
@@ -2162,12 +2207,12 @@ mod tests {
     #[test]
     fn precompute_batches_split_a_row_by_the_worker_count() {
         assert_eq!(super::recon_batch_units(15, 4), 4);
-        assert_eq!(super::recon_batch_units(15, 8), 3);
-        assert_eq!(super::recon_batch_units(8, 8), 2);
-        assert_eq!(super::recon_batch_units(5, 8), 2);
-        assert_eq!(super::recon_batch_units(4, 12), 2);
+        assert_eq!(super::recon_batch_units(15, 8), 2);
+        assert_eq!(super::recon_batch_units(8, 8), 1);
+        assert_eq!(super::recon_batch_units(5, 8), 1);
+        assert_eq!(super::recon_batch_units(4, 12), 1);
         assert_eq!(super::recon_batch_units(40, 1), 4);
-        assert_eq!(super::recon_batch_units(0, 0), 2);
+        assert_eq!(super::recon_batch_units(0, 0), 1);
     }
 
     #[test]

@@ -113,7 +113,7 @@ enum Task {
     CheckAiSlop,
     /// Verify member crates honor the one-way dependency direction.
     CheckDependencyDirection,
-    /// Verify the workspace honors the Rayon + crossbeam-channel concurrency policy.
+    /// Verify the workspace honors the concurrency policy.
     CheckConcurrencyPolicy,
     /// Verify the workspace honors the zero-copy media-buffer policy.
     CheckZeroCopyPolicy,

@@ -397,7 +397,7 @@ pub(super) fn ensure_retained_frame_byte_limits_for_bytes(
 }
 
 pub(super) fn retained_decoded_frame_bytes(frame: &PipelineFrame) -> Result<u64> {
-    if frame.frame.handle_count() == 1 {
+    if !frame.frame.is_alias() && frame.frame.handle_count() == 1 {
         Ok(frame.byte_len()? as u64)
     } else {
         Ok(0)
