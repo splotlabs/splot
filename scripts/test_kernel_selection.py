@@ -239,6 +239,8 @@ class KernelAlternativesTest(unittest.TestCase):
         args = ["kernel-suite.py", "list", "--implementations", "--suite", "splot_recon",
                 "--case", "family/", "--json"]
         rows = [
+            catalog_case("family/dispatch", "vector", production_dispatch=True,
+                         implementation_kind="generic-simd", implementation_isa="neon"),
             catalog_case("family/shape2", "vector", implementation_kind="generic-simd", implementation_isa="neon"),
             catalog_case("family/shape1", "vector", implementation_kind="generic-simd", implementation_isa="neon"),
             catalog_case("family/reference", "scalar", implementation_kind="reference"),
@@ -258,7 +260,7 @@ class KernelAlternativesTest(unittest.TestCase):
         self.assertEqual(by_id["vector"], {
             "suite": "splot_recon", "selector": "family/shape1", "requested_policy": "auto",
             "implementation": "vector", "implementation_kind": "generic-simd",
-            "implementation_isa": "neon", "case_count": 2,
+            "implementation_isa": "neon", "production_dispatch": False, "case_count": 3,
         })
 
     def test_group_verification_rejects_a_source_change_after_listing(self):

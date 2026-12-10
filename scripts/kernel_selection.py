@@ -137,14 +137,15 @@ def implementations(rows):
         key = dump((row["suite"], implementation_source(row), row.get("producer")))
         groups.setdefault(key, []).append(row)
     for _, cases in sorted(groups.items()):
-        sample = min(cases, key=lambda row: (row["selector"], row["requested_policy"] != "auto",
-                                             row["requested_policy"]))
+        sample = min(cases, key=lambda row: (row["production_dispatch"] is not False, row["selector"],
+                                             row["requested_policy"] != "auto", row["requested_policy"]))
         implementation, kind, isa = implementation_source(sample)
         result = {
             "suite": sample["suite"], "selector": sample["selector"],
             "requested_policy": sample["requested_policy"],
             "implementation": implementation, "implementation_kind": kind,
-            "implementation_isa": isa, "case_count": len({row["selector"] for row in cases}),
+            "implementation_isa": isa, "production_dispatch": sample["production_dispatch"],
+            "case_count": len({row["selector"] for row in cases}),
         }
         if "producer" in sample:
             result["producer"] = sample["producer"]
@@ -156,6 +157,8 @@ def text_implementation(row):
     noun = "case" if count == 1 else "cases"
     text = (f"{row['suite']}\t{row['selector']}\t{row['implementation']}\t{source_name(row)}\t"
             f"{count} {noun}\tpolicy {row['requested_policy']}")
+    if row["production_dispatch"]:
+        text += "\tproduction dispatch"
     if "producer" in row:
         from kernel_catalog import text_producer
 
