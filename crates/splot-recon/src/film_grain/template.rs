@@ -13,6 +13,7 @@ const MAX_LAG: usize = 3;
 const MAX_COLUMNS: usize = LUMA_GRAIN_WIDTH - 2 * LUMA_GRAIN_BASE;
 const STEP: usize = 16;
 
+#[derive(Default)]
 pub(super) struct GrainTemplates {
     pub(super) y: Vec<i16>,
     pub(super) cb: Vec<i16>,
@@ -27,7 +28,8 @@ pub(super) fn generate_grain<S: Simd>(
     sub_y: usize,
     bit_depth: u8,
     range: (i32, i32),
-) -> Result<GrainTemplates> {
+    templates: &mut GrainTemplates,
+) -> Result<()> {
     let model = grain.model;
     let filter = ArFilter {
         lag: usize::from(model.ar_coeff_lag),
@@ -38,9 +40,15 @@ pub(super) fn generate_grain<S: Simd>(
 
     let luma_seed = (model.num_y_points > 0).then_some(grain.grain_seed);
     let luma_len = LUMA_GRAIN_WIDTH * LUMA_GRAIN_HEIGHT;
-    let mut y = white_noise(simd, luma_seed, luma_len, noise_shift);
+    white_noise(simd, &mut templates.y, luma_seed, luma_len, noise_shift);
     if luma_seed.is_some() {
-        let plane = ArPlane::new(&mut y, &model.ar_coeffs_y, "ar_coeffs_y", &filter, false)?;
+        let plane = ArPlane::new(
+            &mut templates.y,
+            &model.ar_coeffs_y,
+            "ar_coeffs_y",
+            &filter,
+            false,
+        )?;
         filter.run(simd, &mut [plane], LUMA_GRAIN_WIDTH, None);
     }
 
@@ -52,16 +60,26 @@ pub(super) fn generate_grain<S: Simd>(
     let cb_seed = chroma_seed(model.num_cb_points, 0xb524);
     let cr_seed = chroma_seed(model.num_cr_points, 0x49d8);
     let chroma_len = chroma_width * chroma_height;
-    let mut cb = white_noise(simd, cb_seed, chroma_len, noise_shift);
-    let mut cr = white_noise(simd, cr_seed, chroma_len, noise_shift);
+    white_noise(simd, &mut templates.cb, cb_seed, chroma_len, noise_shift);
+    white_noise(simd, &mut templates.cr, cr_seed, chroma_len, noise_shift);
     let luma = luma_seed.map(|_| LumaTap {
-        grain: &y,
+        grain: &templates.y,
         sub_x,
         sub_y,
     });
     let mut planes = [
-        (cb_seed, &mut cb, &model.ar_coeffs_cb, "ar_coeffs_cb"),
-        (cr_seed, &mut cr, &model.ar_coeffs_cr, "ar_coeffs_cr"),
+        (
+            cb_seed,
+            &mut templates.cb,
+            &model.ar_coeffs_cb,
+            "ar_coeffs_cb",
+        ),
+        (
+            cr_seed,
+            &mut templates.cr,
+            &model.ar_coeffs_cr,
+            "ar_coeffs_cr",
+        ),
     ]
     .into_iter()
     .filter(|plane| plane.0.is_some())
@@ -69,18 +87,15 @@ pub(super) fn generate_grain<S: Simd>(
     .collect::<Result<Vec<_>>>()?;
     filter.run(simd, &mut planes, chroma_width, luma.as_ref());
 
-    Ok(GrainTemplates {
-        y,
-        cb,
-        cr,
-        chroma_width,
-    })
+    templates.chroma_width = chroma_width;
+    Ok(())
 }
 
-fn white_noise<S: Simd>(simd: S, seed: Option<u16>, len: usize, shift: u32) -> Vec<i16> {
-    let mut noise = vec![0; len];
+fn white_noise<S: Simd>(simd: S, noise: &mut Vec<i16>, seed: Option<u16>, len: usize, shift: u32) {
+    noise.resize(len, 0);
     let Some(seed) = seed else {
-        return noise;
+        noise.fill(0);
+        return;
     };
     let mut window = u32::from(seed);
     let first_bits = u32x8::from_fn(simd, |lane| lane as u32 + 6);
@@ -104,7 +119,6 @@ fn white_noise<S: Simd>(simd: S, seed: Option<u16>, len: usize, shift: u32) -> V
         sixteen().store_array(step);
     }
     tail.copy_from_slice(&sixteen().as_array()[..tail.len()]); // splot-copy-ok: the last step keeps only the samples the plane has left
-    noise
 }
 
 struct ArFilter {

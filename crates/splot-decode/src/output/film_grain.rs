@@ -27,18 +27,30 @@ impl GrainPlanes {
         write_eight: impl FnOnce(&mut C, &DecodedFrame<u8>) -> Result<()>,
         write_ten: impl FnOnce(&mut C, &DecodedFrame<u16>) -> Result<()>,
     ) -> Result<()> {
-        let (backend, kernels) = (session.backend().backend(), session.kernels());
+        let (backend, kernels, pool) = (
+            session.backend().backend(),
+            session.kernels(),
+            session.planes(),
+        );
         match frame {
-            PipelineDecodedFrame::Eight(frame) => {
-                write_display(backend, kernels, frame.get(), grain, &mut self.eight, |d| {
-                    write_eight(ctx, d)
-                })
-            }
-            PipelineDecodedFrame::Ten(frame) => {
-                write_display(backend, kernels, frame.get(), grain, &mut self.ten, |d| {
-                    write_ten(ctx, d)
-                })
-            }
+            PipelineDecodedFrame::Eight(frame) => write_display(
+                backend,
+                kernels,
+                frame.get(),
+                grain,
+                &mut self.eight,
+                pool.as_ref(),
+                |d| write_eight(ctx, d),
+            ),
+            PipelineDecodedFrame::Ten(frame) => write_display(
+                backend,
+                kernels,
+                frame.get(),
+                grain,
+                &mut self.ten,
+                pool.as_ref(),
+                |d| write_ten(ctx, d),
+            ),
         }
     }
 }
@@ -68,12 +80,19 @@ fn write_display<T: ReconSample>(
     frame: &DecodedFrame<T>,
     grain: Option<&ActiveFilmGrain>,
     spare: &mut FramePlaneSamples<T>,
+    pool: Option<&std::sync::Arc<splot_recon::PlanePool>>,
     write: impl FnOnce(&DecodedFrame<T>) -> Result<()>,
 ) -> Result<()> {
     let Some(grain) = grain else {
         return write(frame);
     };
-    let grained = apply(backend, kernels, frame, grain, core::mem::take(spare))?;
+    let grained = apply(
+        backend,
+        kernels,
+        frame,
+        grain,
+        core::mem::take(spare).with_pool(pool),
+    )?;
     let written = write(&grained);
     *spare = grained.into_plane_samples();
     written

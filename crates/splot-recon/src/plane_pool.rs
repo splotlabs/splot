@@ -15,6 +15,7 @@ const MIN_POOLED_SAMPLES: usize = 1 << 14;
 pub struct PlanePool {
     eight: Mutex<Vec<PlaneBuf<u8>>>,
     ten: Mutex<Vec<PlaneBuf<u16>>>,
+    grain: Mutex<Option<crate::film_grain::FilmGrainScratch>>,
 }
 
 impl core::fmt::Debug for PlanePool {
@@ -55,6 +56,20 @@ impl PlanePool {
             && spares.len() < MAX_SPARE_BUFFERS
         {
             spares.push(buffer);
+        }
+    }
+
+    pub(crate) fn take_grain(&self) -> crate::film_grain::FilmGrainScratch {
+        self.grain
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn recycle_grain(&self, scratch: crate::film_grain::FilmGrainScratch) {
+        if let Ok(mut slot) = self.grain.lock() {
+            *slot = Some(scratch);
         }
     }
 }

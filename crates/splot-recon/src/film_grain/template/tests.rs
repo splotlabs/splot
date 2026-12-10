@@ -191,7 +191,8 @@ fn templates_match_scalar<S: Simd>(simd: S) {
                         for bd in [8, 10] {
                             let range = (-(1 << (bd - 1)), (1 << (bd - 1)) - 1);
                             let want = scalar_templates(&grain, sx, sy, bd, range);
-                            let got = generate_grain(simd, &grain, sx, sy, bd, range).unwrap();
+                            let mut got = GrainTemplates::default();
+                            generate_grain(simd, &grain, sx, sy, bd, range, &mut got).unwrap();
                             assert_eq!(
                                 (got.chroma_width, got.y, got.cb, got.cr),
                                 (want.chroma_width, want.y, want.cb, want.cr)
@@ -234,7 +235,11 @@ fn templates_match_the_scalar_process() {
             grain_seed: 0,
         };
         assert_eq!(
-            baseline_simd!(simd => generate_grain(simd, &g, 1, 1, 8, (-128, 127))).err(),
+            baseline_simd!(simd => {
+                let mut got = GrainTemplates::default();
+                generate_grain(simd, &g, 1, 1, 8, (-128, 127), &mut got)
+            })
+            .err(),
             Some(ReconError::InvalidParameter {
                 context: "FilmGrainModelOutOfRange"
             })
