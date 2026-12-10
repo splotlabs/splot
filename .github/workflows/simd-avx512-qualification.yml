@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 name: Native x86 kernel qualification
-run-name: Native x86 corrected TIP corpus verification
+run-name: Native x86 Wiener production boundary qualification
 on:
   push:
     branches: [codex/2363-x86-sad-audit]
@@ -423,13 +423,13 @@ jobs:
           path: ${{ runner.temp }}/tip-corpus
           if-no-files-found: warn
   wiener-word:
-    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'wiener-word'
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d0f4cffc2e38860910bc11ad51ca06041d5c569a
+          ref: 5ceb3399c8bc6c6191cd4cb15ea855f9aa18a643
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -446,7 +446,7 @@ jobs:
           CARGO_PROFILE_RELEASE_STRIP: none
           RUST_MIN_STACK: '16777216'
         run: |
-          test "$(git rev-parse HEAD)" = d0f4cffc2e38860910bc11ad51ca06041d5c569a
+          test "$(git rev-parse HEAD)" = 5ceb3399c8bc6c6191cd4cb15ea855f9aa18a643
           test "$(git -C audit-base rev-parse HEAD)" = 2da57c963b709ebfc621b238336bf0697466fd87
           mv audit-base "$RUNNER_TEMP/audit-base"
           python3 audit-scripts/scripts/audit-wiener-native.py "$RUNNER_TEMP/audit-base" "$RUNNER_TEMP/wiener-word"
@@ -458,7 +458,7 @@ jobs:
           path: ${{ runner.temp }}/wiener-word
           if-no-files-found: warn
   tip-corrected:
-    if: github.event_name == 'push'
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'tip-corrected'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
