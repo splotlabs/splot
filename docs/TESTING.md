@@ -42,8 +42,7 @@ python3 scripts/kernel-suite.py screen --suite splot_decode --case gdf
 
 ### Compare release implementations and revisions
 
-Run both GDF depths. The comparison checks the selected output and the
-workload identity before timing. Use a new output directory for each run.
+Use comparable commits for `BASE` and `HEAD`. Use a new output directory per run.
 
 ```sh
 for depth in Eight Ten; do
@@ -58,26 +57,18 @@ python3 scripts/kernel-suite.py compare --suite splot_decode \
 python3 scripts/kernel-suite.py report gdf-revisions
 ```
 
-Set `BASE` and `HEAD` to commits with comparable fixtures. On Intel Linux,
-add `--core-class p --cpu "$CPU"` and select a P-core as described below.
-Repeat with `--cpu-time` to measure process CPU time per call.
-Use `--perf-stat` on Linux or `--macos-counters` on macOS to collect counters
-in separate child executions. On Apple silicon, macOS manages core placement.
-Compare results within one host and core class.
+On Intel Linux, add `--core-class p --cpu "$CPU"`. On Apple silicon, macOS
+manages core placement. Compare within one host and core class. Repeat with
+`--cpu-time` for process CPU time. Add `--perf-stat` or `--macos-counters`
+on the respective host for separate counter runs.
 
-A negative paired change means the candidate took less time. For a repeatable
-change, require at least two fresh repeats of six balanced pairs. Require the
-same direction in at least five pairs in each repeat. Also require each repeat's
-absolute paired median to exceed the 90th percentile of the absolute A/A changes.
-The A/A control repeats the full baseline to estimate noise. Measure a separate
-reset-only case, such as `gdf/reset/mixed/Eight/16x2`, to estimate copy cost.
-Report the full and reset-only times separately.
+A negative change means faster. Require two repeats of six balanced pairs.
+Within each repeat, require five pairs in the same direction and an absolute
+paired median above the 90th percentile of absolute A/A changes. Report the
+reset-only case (for example, `gdf/reset/mixed/Eight/16x2`) separately.
 
-To compare saved executables for a legacy fixture, use
-`compare-kernels.py BEFORE AFTER --test TEST --case CASE --cpu-time --control`.
-Run the family's parity tests and use the exact same fixture at both revisions.
-For fixed work, the runner subtracts time for N calls from time for 2N calls.
-Increase N if the CPU-time difference is below 100 ms.
+For legacy fixtures, check parity and compare the same case in each executable.
+Use `compare-kernels.py BEFORE AFTER --test TEST --case CASE --cpu-time --control`.
 
 Check the pinned 8-bit and 10-bit streams in [the conformance guide](CONFORMANCE.md).
 Compare `decode --output-format hash` at 1 and 12 threads before claiming a
@@ -86,9 +77,8 @@ arguments on each side.
 
 ### Profile one case
 
-Use the executable from the timing report if available. Otherwise, ask Cargo for
-the release test executable through the case list. Read the actual libtest name
-from the JSON record. Stop if a command fails.
+Use the timing executable if available. The case list gives the release
+executable path and the actual libtest name. Stop if a command fails.
 
 ```sh
 CASE=gdf/target/mixed/Eight/16x2
@@ -103,27 +93,20 @@ export SPLOT_KERNEL="$CASE" SPLOT_KERNEL_CALLS="$CALLS"
 export SPLOT_KERNEL_EXACT=1 SPLOT_KERNEL_JSON=1 RUST_MIN_STACK=16777216
 unset SPLOT_KERNEL_LIST SPLOT_KERNEL_SCREEN SPLOT_KERNEL_SMOKE SPLOT_KERNEL_VERIFY
 "$BIN" "$TEST" --exact --ignored --nocapture --test-threads=1 > kernel-run.log
-PYTHONPATH=scripts python3 - "$CASE" "$TEST" "$CALLS" <<'PY'
+PYTHONPATH=scripts python3 -c '
 import sys
-from pathlib import Path
 from kernel_records import exact_record
-
-case, test, calls = sys.argv[1:]
-row = exact_record(Path("kernel-run.log").read_text(), case, "splot_decode", test)
-if row.get("calls") != int(calls):
+row = exact_record(sys.stdin.read(), sys.argv[1], "splot_decode", sys.argv[2])
+if row.get("calls") != int(sys.argv[3]):
     raise SystemExit("Incorrect fixed call count.")
-print(row)
-PY
+print(row)' "$CASE" "$TEST" "$CALLS" < kernel-run.log
 ```
 
-Check the one result record for the case and implementation. Use the same
-executable, case, call count, and backend policy for profiling. Increase the call
-count if the profiler collects too few samples. Run paired timing separately
-without a profiler. Use separate N and 2N runs for counter deltas per call.
-
-On Intel Linux, select an allowed logical CPU from
-`/sys/bus/event_source/devices/cpu_core/cpus`. Set `CPU` to that P-core.
-Use `perf list` to check the available events for `cpu_core`.
+Check the reported implementation. Keep the executable, case, and backend for
+profiling. Increase the call count if needed. Run paired timing without a profiler.
+Use separate N and 2N runs for counter deltas per call.
+On Intel Linux, set `CPU` to an allowed logical CPU listed in
+`/sys/bus/event_source/devices/cpu_core/cpus`. Check events with `perf list`.
 
 ```sh
 taskset -c "$CPU" perf stat -e cpu_core/cycles/u,cpu_core/instructions/u -- \
@@ -134,12 +117,12 @@ perf report --stdio -i kernel.perf
 perf annotate --stdio -i kernel.perf
 ```
 
-If counters are unavailable, record the reason. Use `objdump -d -C "$BIN"`
-to inspect the linked executable. See the [perf stat manual](https://man7.org/linux/man-pages/man1/perf-stat.1.html).
+If counters are unavailable, record the reason and use `objdump -d -C "$BIN"`.
+See the [perf stat manual](https://man7.org/linux/man-pages/man1/perf-stat.1.html).
 
-On Apple silicon, use `xcrun xctrace list templates` to find the installed
-CPU Counters template. Use its name as shown. Run Instruments with the same
-executable, arguments, and environment, or run this command.
+On Apple silicon, find the CPU Counters template with `xcrun xctrace list templates`.
+Use Instruments with the same executable, arguments, and environment, or run
+this command. Pass a forced `SPLOT_SIMD` with `--env`.
 
 ```sh
 xcrun xctrace record --template 'CPU Counters' --output kernel.trace \
@@ -149,30 +132,22 @@ xcrun xctrace record --template 'CPU Counters' --output kernel.trace \
   --launch -- "$BIN" "$TEST" --exact --ignored --nocapture --test-threads=1
 ```
 
-If the timing uses a forced backend, set the same `SPLOT_SIMD` with `--env`.
-If the counters or template are unavailable, use an installed CPU Profiler or
-Time Profiler template to find hot addresses. Open the trace in Instruments.
-Find the test process and the hot stack frames, or export the `time-profile`
-table with `xcrun xctrace export` if the table is available. Use
-`xcrun llvm-objdump -d --demangle "$BIN"` to inspect the linked executable.
+If counters are unavailable, use the CPU Profiler or Time Profiler template.
+Find the hot frames in Instruments or export the `time-profile` table with
+`xcrun xctrace export`. Disassemble with `xcrun llvm-objdump -d --demangle "$BIN"`.
 See [Apple's CPU profiling guide](https://developer.apple.com/documentation/xcode/addressing-cpu-bottlenecks).
 
-Inspect the sampled addresses in the executable that produced the timing.
-On macOS, subtract the runtime image load address and add the linked
-`__TEXT` address from `xcrun llvm-objdump --macho --private-headers "$BIN"`.
-If ThinLTO inlines the kernel, inspect the hot caller and follow its loop.
-Check the vector operations and target-feature boundary. Look for spills,
-reloads, indirect calls, repeated feature checks, bounds checks, hidden copies,
-and tail handling. Identify scalar control flow and stack accesses separately
-from scalar sample processing. One mnemonic cannot identify the branch that ran.
+Map samples to the timed executable. On macOS, subtract the image load address
+and add the linked `__TEXT` address from `xcrun llvm-objdump --macho --private-headers "$BIN"`.
+Inspect the caller if ThinLTO inlines the kernel. Check the vector work, feature
+boundaries, spills, reloads, indirect calls, feature and bounds checks, copies, and tails.
+Distinguish scalar sample work from control flow and stack accesses.
 
-Release builds strip symbols. If necessary, build a companion executable
-with `CARGO_PROFILE_RELEASE_STRIP=none` and
+For stripped symbols, set `CARGO_PROFILE_RELEASE_STRIP=none` and
 `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only` in a separate `CARGO_TARGET_DIR`.
-Keep the target, compiler flags, ThinLTO and codegen units. Record the differences
-and compare the code around the sampled loop with the timing executable. Cite
-the commit, executable hash, command, and observed hot region with the result.
-Report a static inspection as such when samples cannot identify the hot region.
+Keep the optimization settings. Match the companion code to the timed artifact.
+Report the command, commit, executable hash, code region, and any build differences.
+Identify unsampled code as static evidence.
 
 ### Common workload selection
 
