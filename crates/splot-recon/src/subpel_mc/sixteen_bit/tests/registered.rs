@@ -102,7 +102,7 @@ fn kernel_timing_word_interpolation() {
                 ..fixture
             };
             case.sinks("avx2", &fixture, |sink| {
-                avx2::predict(avx2, black_box(&block), sink)
+                avx2::predict(avx2, black_box(&block), sink);
             });
         }
     }

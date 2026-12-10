@@ -50,12 +50,7 @@ impl<'a> Implementation<'a> {
 
 impl<'a> From<&'a str> for Implementation<'a> {
     fn from(name: &'a str) -> Self {
-        let source = match build_backend() {
-            "fallback" => KernelSource::Scalar,
-            "unknown" => KernelSource::Unknown,
-            isa => KernelSource::GenericSimd(isa),
-        };
-        Self::new(name, source)
+        Self::new(name, KernelSource::generic(build_backend()))
     }
 }
 

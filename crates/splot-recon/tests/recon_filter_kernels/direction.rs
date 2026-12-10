@@ -290,7 +290,7 @@ pub(super) fn extra<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
                 predict_intra_cardinal_directional_rect_into(
                     depth, size, direction, edges, out, stride,
                 )
-                .unwrap()
+                .unwrap();
             },
         );
     }
