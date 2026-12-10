@@ -247,10 +247,10 @@ fn compound(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             ),
             || Inputs::default().add(m).add(&coefficients).add(&reversed),
         );
-        let reference = |_: &mut ()| {
+        let reference = |(): &mut ()| {
             ScalarKernels.mask_moments(black_box(m), black_box(&coefficients), black_box(&reversed))
         };
-        let simd = |_: &mut ()| {
+        let simd = |(): &mut ()| {
             kernels().mask_moments(black_box(m), black_box(&coefficients), black_box(&reversed))
         };
         case.pair(
@@ -525,7 +525,7 @@ fn hme(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                     (black_box(&prediction), reference_stride),
                     cols,
                     &mut out[..blocks],
-                )
+                );
             },
             |out| {
                 kernels().sad8x8_x4(
@@ -533,7 +533,7 @@ fn hme(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                     (black_box(&prediction), reference_stride),
                     cols,
                     &mut out[..blocks],
-                )
+                );
             },
         );
     }
