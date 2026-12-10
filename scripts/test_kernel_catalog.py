@@ -62,6 +62,36 @@ class KernelCatalogTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid catalog provenance"):
             list(read_catalogs([first], {"splot_recon"}))
 
+    def test_isa_must_match_the_producer_architecture(self):
+        for target, isa in (("x86_64-unknown-linux-gnu", "neon+dotprod+i8mm"),
+                            ("i686-pc-windows-msvc", "neon"),
+                            ("aarch64-apple-darwin", "avx2"),
+                            ("armv7-unknown-linux-gnueabihf", "sse4.2")):
+            path = self.save("cases.json", target, "CPU", "same-id", "motion/8x8")
+            catalog = json.loads(path.read_text())
+            row, = catalog["cases"]
+            for kind in ("native-simd", "generic-simd"):
+                with self.subTest(target=target, isa=isa, kind=kind):
+                    row.update(implementation_isa=isa, implementation_kind=kind)
+                    path.write_text(json.dumps(catalog))
+                    with self.assertRaises(ValueError) as error:
+                        list(read_catalogs([path], {"splot_recon"}))
+                    for detail in (target, isa, row["selector"]):
+                        self.assertIn(detail, str(error.exception))
+
+    def test_unknown_isa_and_legacy_source_remain_observations(self):
+        path = self.save("cases.json", "x86_64-unknown-linux-gnu", "CPU", "neon-in-the-ID", "motion/8x8")
+        catalog = json.loads(path.read_text())
+        row, = catalog["cases"]
+        row["implementation_isa"] = "unclassified"
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                if legacy:
+                    del row["implementation_isa"], row["implementation_kind"]
+                path.write_text(json.dumps(catalog))
+                observed, = read_catalogs([path], {"splot_recon"})
+                self.assertEqual(observed.get("implementation_isa"), row.get("implementation_isa"))
+
     def test_selector_is_unique_within_each_input_catalog(self):
         arm = self.save("arm.json", "aarch64-apple-darwin", "Apple", "neon", "default")
         x86 = self.save("x86.json", "x86_64-unknown-linux-gnu", "Intel", "avx2", "default")

@@ -126,6 +126,20 @@ def validate_build(source):
             raise ValueError("Invalid Cargo artifact profile or features.")
 
 
+def validate_catalog_isa(row, target):
+    """Check ISA family consistency without inferring which CPU features are available."""
+    isa = row.get("implementation_isa")
+    if isa is None:
+        return
+    arch = target.partition("-")[0]
+    features = set(isa.split("+"))
+    requires_arm = not features.isdisjoint({"neon", "dotprod", "i8mm"})
+    requires_x86 = not features.isdisjoint({"sse2", "sse4.2", "avx2", "avx512"})
+    if ((requires_arm and not arch.startswith(("aarch64", "arm", "thumb")))
+            or (requires_x86 and not re.fullmatch(r"x86(?:_64h?)?|i[3-6]86", arch))):
+        raise ValueError(f"{row['selector']}: ISA {isa!r} is incompatible with producer target {target!r}.")
+
+
 def read_catalogs(paths, suites):
     revision = None
     seen = set()
@@ -156,6 +170,7 @@ def read_catalogs(paths, suites):
             selectors = set()
             for row in catalog["cases"]:
                 validate_identity(row)
+                validate_catalog_isa(row, source["target"])
                 if row["mode"] != "list" or row["suite"] not in source["binaries"]:
                     raise ValueError("Expected a discovery record with a producer binary.")
                 key = (row["suite"], row["selector"])
