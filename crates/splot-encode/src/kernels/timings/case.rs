@@ -64,19 +64,19 @@ impl Inputs {
     }
 }
 
-pub(super) struct Case {
+pub(super) struct Case<I> {
     workload_id: String,
     descriptor: String,
-    fingerprint: u64,
+    inputs: I,
 }
 
-impl Case {
+impl<I: Fn() -> Inputs> Case<I> {
     pub(super) fn new(
         depth: BitDepth,
         selector: &str,
         operation: &str,
         fields: Arguments<'_>,
-        inputs: Inputs,
+        inputs: I,
     ) -> Self {
         let workload_id = format!("encode/{}/{selector}", depth.bits());
         let descriptor = format!(
@@ -86,7 +86,7 @@ impl Case {
         Self {
             workload_id,
             descriptor,
-            fingerprint: fingerprint(inputs.0),
+            inputs,
         }
     }
 
@@ -116,7 +116,7 @@ impl Case {
         let fixture = Fixture {
             workload_id: &self.workload_id,
             descriptor: &self.descriptor,
-            input_fingerprint: self.fingerprint,
+            input_fingerprint: fingerprint((self.inputs)().0),
             implementation,
             requested_policy: "auto",
             resolved_backend: baseline_name(),
