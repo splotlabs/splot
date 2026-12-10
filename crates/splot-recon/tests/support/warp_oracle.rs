@@ -5,8 +5,8 @@ use crate::{PlaneSlice, ReconSample, WarpPredictBlockParams};
 use splot_core::tables::warp_filter::{EXT_WARPED_FILTERS, WARPED_FILTERS};
 
 fn project(params: &WarpPredictBlockParams, x: i32, y: i32) -> [i32; 2] {
-    let [tx, ty, a, b, c, d] = params.warp_params;
-    [tx + a * x + b * y, ty + c * x + d * y]
+    let [tx, ty, xx, xy, yx, yy] = params.warp_params;
+    [tx + xx * x + xy * y, ty + yx * x + yy * y]
 }
 
 fn round(value: i32, shift: u32) -> i32 {
