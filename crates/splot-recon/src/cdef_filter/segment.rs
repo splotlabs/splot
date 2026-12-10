@@ -162,12 +162,7 @@ impl CdefLumaSegment {
     /// Reads the logical tap window row for a byte-only gather check.
     #[cfg(feature = "test-oracle")]
     pub fn packed_window_row(&self, block: usize, row: usize) -> Option<[u16; 12]> {
-        let start = row.checked_mul(LUMA_BYTE_STRIDE)?;
-        let bytes = self
-            .padded_block_bytes(block)?
-            .get(start..)?
-            .first_chunk::<12>()?;
-        Some(bytes.map(|sample| u16::from(sample ^ 0x80)))
+        unpack_window_row(self.padded_block_bytes(block)?, row)
     }
 }
 
@@ -270,13 +265,15 @@ impl CdefPairSegment {
     /// Reads the interleaved tap window row for a byte-only gather check.
     #[cfg(feature = "test-oracle")]
     pub fn packed_window_row(&self, block: usize, row: usize) -> Option<[u16; 16]> {
-        let start = row.checked_mul(LUMA_BYTE_STRIDE)?;
-        let bytes = self
-            .padded_block_bytes(block)?
-            .get(start..)?
-            .first_chunk::<16>()?;
-        Some(bytes.map(|sample| u16::from(sample ^ 0x80)))
+        unpack_window_row(self.padded_block_bytes(block)?, row)
     }
+}
+
+#[cfg(feature = "test-oracle")]
+fn unpack_window_row<const N: usize>(bytes: &[u8], row: usize) -> Option<[u16; N]> {
+    let start = row.checked_mul(LUMA_BYTE_STRIDE)?;
+    let bytes = bytes.get(start..)?.first_chunk::<N>()?;
+    Some(bytes.map(|sample| u16::from(sample ^ 0x80)))
 }
 
 fn reach_rows<T>(
