@@ -94,51 +94,6 @@ pub(crate) fn select_kernel(sz: usize, tx_type: InverseTransform1dType) -> Optio
     })
 }
 
-#[cfg(test)]
-#[expect(clippy::many_single_char_names)]
-#[must_use]
-pub(crate) fn inverse_walsh_hadamard(src: [i32; 4], shift: u8) -> [i32; 4] {
-    let shift = u32::from(shift).min(i32::BITS - 1);
-    let bound = 1 << 17;
-    let mut a = src[0].clamp(-bound, bound - 1) >> shift;
-    let mut c = src[1].clamp(-bound, bound - 1) >> shift;
-    let mut d = src[2].clamp(-bound, bound - 1) >> shift;
-    let mut b = src[3].clamp(-bound, bound - 1) >> shift;
-    a += c;
-    d -= b;
-    let e = (a - d) >> 1;
-    b = e - b;
-    c = e - c;
-    a -= b;
-    d += c;
-    [a, b, c, d]
-}
-
-#[cfg(test)]
-pub(crate) fn inverse_identity_transform(
-    src: &[i32],
-    scale: i32,
-    shift: u8,
-    col_tx: bool,
-    bit_depth: BitDepth,
-    out: &mut [i32],
-) -> Result<()> {
-    if out.len() != src.len() {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: 0,
-            actual: 0,
-        });
-    }
-    let (lo, hi) = transform_clip_bounds(col_tx, bit_depth);
-    let input_bound = transform_input_bound(bit_depth);
-    let scale = scale.clamp(0, 362);
-    for (slot, &coeff) in out.iter_mut().zip(src) {
-        let scaled = coeff.clamp(-input_bound, input_bound - 1) * scale;
-        *slot = round2_i32(scaled, u32::from(shift)).clamp(lo, hi);
-    }
-    Ok(())
-}
-
 fn transform_clip_bounds(col_tx: bool, bit_depth: BitDepth) -> (i32, i32) {
     let bound = 1i32 << (u32::from(bit_depth.bits()) + if col_tx { 0 } else { 7 });
     (-bound, bound - 1)
@@ -180,6 +135,7 @@ fn kernel_transform<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transform_reference::{inverse_identity_transform, inverse_walsh_hadamard};
     use InverseTransform1dType::{Adst, Dct, Ddtx, Fddt, Fdst};
 
     fn run(

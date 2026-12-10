@@ -1423,9 +1423,7 @@ mod tests {
         storage: &str,
         mut run: impl FnMut(&[i32], usize, &mut [T], usize, i16),
     ) {
-        use crate::kernel_timing::{
-            Fixture, KernelSource, checked_case, fingerprint, selected_case,
-        };
+        use crate::kernel_timing::{Fixture, KernelSource, selected_case};
         use std::hint::black_box;
         let (policy, resolved) = crate::kernel_backend::policy_and_backend();
         let isa = resolved.backend().kind().as_str();
@@ -1452,38 +1450,23 @@ mod tests {
             let fixture = Fixture {
                 workload_id: &label,
                 descriptor: &descriptor,
-                input_fingerprint: fingerprint(
-                    tile.iter()
-                        .flat_map(|x| x.to_le_bytes())
-                        .chain(initial.iter().flat_map(|x| x.to_u16().to_le_bytes())),
-                ),
+                input_fingerprint: registered::add_fingerprint(&tile, &initial, &[]),
                 implementation: &implementation,
                 source: KernelSource::generic(isa),
                 requested_policy: policy.as_str(),
                 resolved_backend: resolved.name(),
                 production_dispatch: false,
             };
-            let mut output = initial.clone();
-            checked_case(
+            registered::checked_add(
                 &label,
                 &fixture,
-                &mut output[..],
+                &initial,
+                (w, stride, max),
                 |dst| {
-                    dst.copy_from_slice(black_box(&initial));
-                    run(black_box(&tile), w, &mut dst[1..], stride, max as i16);
+                    run(black_box(&tile), w, dst, stride, max as i16);
+                    true
                 },
-                |dst, ()| {
-                    let mut expected: Vec<_> = initial.iter().map(|p| p.to_u16()).collect();
-                    for (i, &sample) in samples.iter().enumerate() {
-                        let pos = 1 + i / w * stride + i % w;
-                        expected[pos] = (i32::from(expected[pos]) + i32::from(sample))
-                            .clamp(0, i32::from(max))
-                            as u16;
-                    }
-                    for (i, (got, want)) in dst.iter().zip(expected).enumerate() {
-                        assert_eq!(got.to_u16(), want, "{label}, sample {i}");
-                    }
-                },
+                || samples.iter().copied().map(i32::from).collect(),
             );
         }
     }
@@ -1509,19 +1492,8 @@ mod tests {
                 let pred: Vec<u16> = (0..len)
                     .map(|i| [0, max, (i as u16 * 37) % (max + 1)][i % 3])
                     .collect();
-                let expected = |i: usize, p: u16| {
-                    let (row, col) = (i / stride, i % stride);
-                    if col >= w {
-                        return p;
-                    }
-                    (i32::from(p) + i32::from(samples[row * w + col])).clamp(0, i32::from(max))
-                        as u16
-                };
-                let want: Vec<u16> = pred
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &p)| expected(i, p))
-                    .collect();
+                let mut want = pred.clone();
+                crate::transform_reference::add_samples(&mut want, (0, w, stride), max, &samples);
                 let mut wide = pred.clone();
                 baseline_simd!(simd => add_tile_u16(simd, &tile, w, (&mut wide, stride), max as i16));
                 assert_eq!(wide, want, "{w}x{h} u16 max {max}");

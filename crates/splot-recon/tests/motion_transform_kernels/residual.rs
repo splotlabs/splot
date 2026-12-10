@@ -75,26 +75,17 @@ pub(super) fn reference_outer(params: &InverseTransform2dOuter, coefs: &[i32]) -
             *out = c >> down;
         }
     } else {
-        let rescale = params.log2_width.abs_diff(params.log2_height) % 2 == 1;
-        let mut inter = vec![0; aw * ah];
-        let mut stage = [0; 32];
-        for (y, out) in inter.chunks_exact_mut(aw).enumerate() {
-            for (x, slot) in stage[..aw].iter_mut().enumerate() {
-                let c = coefs.get(y * aw + x).copied().unwrap_or(0);
-                *slot = if rescale { (2896 * c + 2048) >> 12 } else { c };
-            }
-            pass(params, &stage[..aw], out, false);
-        }
-        let mut column = [0; 32];
-        for x in 0..aw {
-            for y in 0..ah {
-                stage[y] = inter[y * aw + x];
-            }
-            pass(params, &stage[..ah], &mut column[..ah], true);
-            for y in 0..ah {
-                adjusted[y * aw + x] = column[y];
-            }
-        }
+        let inner = InverseTransform2d {
+            log2_width: params.log2_width,
+            log2_height: params.log2_height,
+            lossless: params.lossless,
+            row_type: params.row_type,
+            col_type: params.col_type,
+            row_shift: params.row_shift,
+            col_shift: params.col_shift,
+            bit_depth: params.bit_depth,
+        };
+        transform_reference::reference_transform_2d(&inner, coefs, &mut adjusted);
     }
     for i in 0..adjusted.len() {
         match params.dpcm {
@@ -110,48 +101,4 @@ pub(super) fn reference_outer(params: &InverseTransform2dOuter, coefs: &[i32]) -
     (0..w * h)
         .map(|i| adjusted[(i / w * ah / h) * aw + (i % w * aw / w)])
         .collect()
-}
-
-fn pass(params: &InverseTransform2dOuter, input: &[i32], out: &mut [i32], column: bool) {
-    if params.lossless {
-        let [a, c, d, b]: [i32; 4] = input.try_into().unwrap();
-        let [a, c, d, b] =
-            [a, c, d, b].map(|x| x.clamp(-131_072, 131_071) >> if column { 0 } else { 3 });
-        let [sum, difference] = [a + c, d - b];
-        let middle = (sum - difference) >> 1;
-        let expected = [
-            sum + b - middle,
-            middle - b,
-            middle - c,
-            difference + middle - c,
-        ];
-        for (slot, value) in out.iter_mut().zip(expected) {
-            *slot = value;
-        }
-        return;
-    }
-    let (dim, shift) = if column {
-        (params.col_type, params.col_shift)
-    } else {
-        (params.row_type, params.row_shift)
-    };
-    match dim {
-        InverseTransform2dDim::Kernel(kind) => {
-            inverse_transform_1d(input, kind, shift, column, params.bit_depth, out).unwrap();
-        }
-        InverseTransform2dDim::Identity => {
-            let scale = [128, 181, 256, 362][input.len().ilog2() as usize - 2];
-            let input_bound = 1 << (7 + params.bit_depth.bits());
-            let output_bound = if column {
-                1 << params.bit_depth.bits()
-            } else {
-                input_bound
-            };
-            for (slot, &coefficient) in out.iter_mut().zip(input) {
-                let scaled = coefficient.clamp(-input_bound, input_bound - 1) * scale;
-                *slot =
-                    ((scaled + (1 << (shift - 1))) >> shift).clamp(-output_bound, output_bound - 1);
-            }
-        }
-    }
 }

@@ -202,50 +202,9 @@ fn transpose_4x4<S: Simd>(simd: S, [r0, r1, r2, r3]: [i32x4<S>; 4]) -> [i32x4<S>
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use crate::inverse_transform::{
-        inverse_identity_transform, inverse_transform_1d, inverse_walsh_hadamard,
-    };
-
-    #[expect(clippy::too_many_arguments)]
-    fn run_1d(
-        src: &[i32],
-        out: &mut [i32],
-        lossless: bool,
-        dim: InverseTransform2dDim,
-        shift: u8,
-        col_tx: bool,
-        log2_size: u32,
-        bit_depth: BitDepth,
-    ) -> Result<()> {
-        if lossless {
-            let walsh = inverse_walsh_hadamard(
-                [src[0], src[1], src[2], src[3]],
-                if col_tx { 0 } else { 3 },
-            );
-            out.copy_from_slice(&walsh); // splot-copy-ok: test oracle output row
-            return Ok(());
-        }
-        let scale = match log2_size {
-            2 => 128,
-            3 => 181,
-            4 => 256,
-            _ => 362,
-        };
-        match dim {
-            InverseTransform2dDim::Identity => {
-                inverse_identity_transform(src, scale, shift, col_tx, bit_depth, out)
-            }
-            InverseTransform2dDim::Kernel(t) => {
-                inverse_transform_1d(src, t, shift, col_tx, bit_depth, out)
-            }
-        }
-    }
-
-    fn round2_2896(x: i32) -> i32 {
-        (x * 2896 + (1 << 11)) >> 12
-    }
+    use crate::transform_reference::{reference_transform_2d, round2_2896};
 
     #[expect(clippy::too_many_arguments)]
     fn mk(
@@ -267,56 +226,6 @@ pub(crate) mod tests {
             row_shift,
             col_shift,
             bit_depth,
-        }
-    }
-
-    pub(crate) fn reference_transform_2d(
-        p: &InverseTransform2d,
-        dequant: &[i32],
-        residual: &mut [i32],
-        inter: &mut [i32; MAX_DIM * MAX_DIM],
-    ) {
-        let (w, h) = (1usize << p.log2_width, 1usize << p.log2_height);
-        let odd = p.log2_width.abs_diff(p.log2_height) % 2 == 1;
-        let (mut bi, mut bo) = ([0i32; MAX_DIM], [0i32; MAX_DIM]);
-        for (dr, ir) in dequant
-            .chunks_exact(w)
-            .zip(inter.chunks_exact_mut(w))
-            .take(h)
-        {
-            for (s, &c) in bi.iter_mut().zip(dr) {
-                *s = if odd { round2_2896(c) } else { c };
-            }
-            run_1d(
-                &bi[..w],
-                ir,
-                p.lossless,
-                p.row_type,
-                p.row_shift,
-                false,
-                p.log2_width,
-                p.bit_depth,
-            )
-            .unwrap();
-        }
-        for j in 0..w {
-            for i in 0..h {
-                bi[i] = inter[i * w + j];
-            }
-            run_1d(
-                &bi[..h],
-                &mut bo[..h],
-                p.lossless,
-                p.col_type,
-                p.col_shift,
-                true,
-                p.log2_height,
-                p.bit_depth,
-            )
-            .unwrap();
-            for i in 0..h {
-                residual[i * w + j] = bo[i];
-            }
         }
     }
 
@@ -357,10 +266,9 @@ pub(crate) mod tests {
             }
             let p = mk(2, 2, true, dct, dct, 0, 0, BitDepth::Eight);
             for coded in [16, 12, 8, 4, 0] {
-                let (mut full, mut exp, mut got, mut scr) =
-                    ([0; 16], [0; 16], [i32::MIN; 16], [0; MAX_DIM * MAX_DIM]);
+                let (mut full, mut exp, mut got) = ([0; 16], [0; 16], [i32::MIN; 16]);
                 full[..coded].copy_from_slice(&dq[..coded]); // splot-copy-ok: test coded-row prefix
-                reference_transform_2d(&p, &full, &mut exp, &mut scr);
+                reference_transform_2d(&p, &full, &mut exp);
                 inverse_transform_2d(&p, &dq[..coded], &mut got).unwrap();
                 assert_eq!(got, exp);
             }
@@ -478,7 +386,7 @@ pub(crate) mod tests {
                                 &mut scr,
                             )
                             .unwrap();
-                            reference_transform_2d(&p, &dq, &mut exp, &mut scr);
+                            reference_transform_2d(&p, &dq, &mut exp);
                             assert_eq!(
                                 got, exp,
                                 "{w}x{h} {rt:?} {ct:?} {rs}/{cs} {bd:?} pat {pat}"

@@ -356,13 +356,12 @@ pub(super) fn transform_adds<T: ReconSample>(
                         "{label}"
                     );
                 }
-                for (value, delta) in expected
-                    .iter_mut()
-                    .zip(residual::reference_outer(&params, &dequant))
-                {
-                    *value =
-                        (i32::from(*value) + delta).clamp(0, i32::from(depth.max_sample())) as u16;
-                }
+                transform_reference::add_samples(
+                    &mut expected,
+                    (0, w, w),
+                    depth.max_sample(),
+                    &residual::reference_outer(&params, &dequant),
+                );
             }
             if reset_in_call {
                 dst[..prediction.len()].fill(guard);

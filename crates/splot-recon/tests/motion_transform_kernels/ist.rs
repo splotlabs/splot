@@ -287,18 +287,18 @@ fn add_case<T: ReconSample>(
                 None,
             )
             .unwrap();
-            let expected = residual::reference_outer(&primary, &dequant);
-            check_samples(
-                &label,
-                out,
-                &[SAMPLE_GUARD]
-                    .into_iter()
-                    .chain(prediction.iter().zip(expected).map(|(p, r)| {
-                        (i32::from(p.to_u16()) + r).clamp(0, i32::from(depth.max_sample())) as u16
-                    }))
-                    .chain([SAMPLE_GUARD])
-                    .collect::<Vec<_>>(),
+            let mut expected: Vec<_> = [SAMPLE_GUARD]
+                .into_iter()
+                .chain(prediction.iter().map(|p| p.to_u16()))
+                .chain([SAMPLE_GUARD])
+                .collect();
+            transform_reference::add_samples(
+                &mut expected,
+                (1, w, w),
+                depth.max_sample(),
+                &residual::reference_outer(&primary, &dequant),
             );
+            check_samples(&label, out, &expected);
             let mut expected_coeff = vec![GUARD; coeff.len()];
             let active = if w >= 8 && h >= 8 { 8 } else { 4 };
             let cols = if w >= 16 { 8 } else { w };

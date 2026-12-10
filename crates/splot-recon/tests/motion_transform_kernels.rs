@@ -25,6 +25,9 @@ mod residual;
 #[path = "motion_transform_kernels/warp.rs"]
 mod warp;
 
+#[path = "../src/inverse_transform_reference_tests.rs"]
+mod transform_reference;
+
 use common::{policy_and_backend, selected_backend};
 use kernel_timing::measure;
 use splot_core::simd::{ResolvedBackend, SimdBackend, SimdPolicy};

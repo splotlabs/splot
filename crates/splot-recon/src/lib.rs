@@ -76,6 +76,9 @@ mod pc_wiener;
 mod plane;
 mod plane_buf;
 mod plane_pool;
+#[cfg(test)]
+#[path = "inverse_transform_reference_tests.rs"]
+mod transform_reference;
 pub use mhccp::{
     MHCCP_BITS, MhccpEdge, MhccpPredictor, PredictedSample, derive_mhccp_params_with,
     mul_fixed32_adapt,

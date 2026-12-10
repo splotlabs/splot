@@ -2,14 +2,63 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use crate::inverse_transform_2d::{InverseTransform2d, tests::reference_transform_2d};
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
+use crate::{InverseTransform2d, transform_reference::reference_transform_2d};
 use std::hint::black_box;
 
 const GUARD: i32 = i32::MIN;
 const SEED: u32 = 0x1745_aa06;
 
-fn scalar_residual(transform: Transform8, coefs: &[i32], out: &mut [i32]) {
+pub(super) fn add_fingerprint<T: ReconSample>(
+    coefficients: &[i32],
+    initial: &[T],
+    rows: &[i32],
+) -> u64 {
+    fingerprint(
+        coefficients
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .chain(initial.iter().flat_map(|p| p.to_u16().to_le_bytes()))
+            .chain(rows.iter().flat_map(|x| x.to_le_bytes())),
+    )
+}
+
+pub(super) fn checked_add<T: ReconSample>(
+    label: &str,
+    fixture: &Fixture<'_>,
+    initial: &[T],
+    (w, stride, max): (usize, usize, u16),
+    mut run: impl FnMut(&mut [T]) -> bool,
+    residual: impl FnOnce() -> Vec<i32>,
+) {
+    let mut output = vec![T::default(); initial.len()];
+    let active_end = output.len() - 1;
+    checked_case(
+        label,
+        fixture,
+        &mut output[..],
+        |dst| {
+            dst.copy_from_slice(black_box(initial)); // splot-copy-ok: restore the guarded prediction before each in-place add
+            run(&mut dst[1..active_end])
+        },
+        |dst, added| {
+            assert!(added, "{label}: transform declined");
+            let mut expected: Vec<_> = initial.iter().map(|p| p.to_u16()).collect();
+            crate::transform_reference::add_samples(
+                &mut expected,
+                (1, w, stride),
+                max,
+                &residual(),
+            );
+            for (i, (got, want)) in dst.iter().zip(expected).enumerate() {
+                assert_eq!(got.to_u16(), want, "{label}, sample {i}");
+            }
+        },
+    );
+}
+
+fn scalar_residual(transform: Transform8, coefs: &[i32]) -> Vec<i32> {
+    let mut out = vec![0; transform.w * transform.h];
     let params = InverseTransform2d {
         log2_width: transform.w.ilog2(),
         log2_height: transform.h.ilog2(),
@@ -20,7 +69,8 @@ fn scalar_residual(transform: Transform8, coefs: &[i32], out: &mut [i32]) {
         col_shift: transform.col_shift,
         bit_depth: transform.bit_depth,
     };
-    reference_transform_2d(&params, coefs, out, &mut [0; 1024]);
+    reference_transform_2d(&params, coefs, &mut out);
+    out
 }
 
 #[test]
@@ -158,9 +208,8 @@ fn direct_case(
             assert!(succeeded, "{label}: direct transform declined");
         },
         |dst, ()| {
-            let mut expected = vec![GUARD; area + 2];
-            scalar_residual(transform, coefs, &mut expected[1..=area]);
-            assert_eq!(dst, expected, "{label}");
+            assert_eq!([dst[0], dst[area + 1]], [GUARD; 2], "{label}");
+            assert_eq!(dst[1..=area], scalar_residual(transform, coefs), "{label}");
         },
     );
 }
@@ -252,17 +301,10 @@ fn kernel_timing_word_recovery() {
         let fixture = Fixture {
             workload_id: &label,
             descriptor: &desc,
-            input_fingerprint: fingerprint(
-                quant
-                    .iter()
-                    .flat_map(|x| x.to_le_bytes())
-                    .chain(initial.iter().flat_map(|x| x.to_le_bytes()))
-                    .chain(
-                        scratch[0]
-                            .iter()
-                            .take(if rows_done { AREA } else { 0 })
-                            .flat_map(|x| x.to_le_bytes()),
-                    ),
+            input_fingerprint: add_fingerprint(
+                &quant,
+                &initial,
+                if rows_done { &scratch[0] } else { &[] },
             ),
             implementation: &implementation,
             source: KernelSource::generic(isa),
@@ -270,31 +312,22 @@ fn kernel_timing_word_recovery() {
             resolved_backend: resolved.name(),
             production_dispatch: false,
         };
-        checked_case(
+        checked_add(
             &label,
             &fixture,
-            &mut dst,
+            &initial,
+            (SIDE, SIDE, depth.max_sample()),
             |dst| {
-                dst.copy_from_slice(black_box(&initial));
                 shape.run_add(
                     backend,
                     transform,
                     (black_box(&quant), SIDE, rows_done),
-                    &mut dst[1..=AREA],
+                    dst,
                     SIDE,
                     &mut scratch,
                 )
             },
-            |dst, added| {
-                assert!(added, "{label}: shared transform declined");
-                let mut residual = [0; AREA];
-                scalar_residual(transform, &dequant, &mut residual);
-                let mut expected = initial;
-                for (p, r) in expected[1..=AREA].iter_mut().zip(residual) {
-                    *p = (i32::from(*p) + r).clamp(0, 1023) as u16;
-                }
-                assert_eq!(dst, &expected, "{label}");
-            },
+            || scalar_residual(transform, &dequant),
         );
     }
 }
@@ -437,12 +470,7 @@ fn add_case<T: ReconSample>(
     let fixture = Fixture {
         workload_id: &workload,
         descriptor: &desc,
-        input_fingerprint: fingerprint(
-            coefs
-                .iter()
-                .flat_map(|x| x.to_le_bytes())
-                .chain(initial.iter().flat_map(|x| x.to_u16().to_le_bytes())),
-        ),
+        input_fingerprint: add_fingerprint(&coefs, &initial, &[]),
         implementation,
         source,
         requested_policy: policy.as_str(),
@@ -450,29 +478,12 @@ fn add_case<T: ReconSample>(
         production_dispatch: false,
     };
     let mut scratch = [[0; 1024]; 2];
-    let mut output = initial;
-    checked_case(
+    checked_add(
         &label,
         &fixture,
-        &mut output,
-        |dst| {
-            dst.copy_from_slice(black_box(&initial));
-            run(black_box(&coefs), &mut dst[1..=AREA], &mut scratch)
-        },
-        |dst, added| {
-            assert!(added, "{label}: transform declined");
-            let mut residual = [0; AREA];
-            scalar_residual(transform, &coefs, &mut residual);
-            let mut expected = initial;
-            for (p, r) in expected[1..=AREA].iter_mut().zip(residual) {
-                *p = T::try_from_u16(
-                    (i32::from(p.to_u16()) + r).clamp(0, i32::from(depth.max_sample())) as u16,
-                )
-                .unwrap();
-            }
-            for (i, (got, want)) in dst.iter().zip(expected).enumerate() {
-                assert_eq!(got.to_u16(), want.to_u16(), "{label}, sample {i}");
-            }
-        },
+        &initial,
+        (ADD_SIDE, ADD_SIDE, depth.max_sample()),
+        |dst| run(black_box(&coefs), dst, &mut scratch),
+        || scalar_residual(transform, &coefs),
     );
 }
