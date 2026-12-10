@@ -4,7 +4,7 @@
 use super::{ResolvedBackend, black_box, measure, samples};
 use splot_recon::*;
 
-/// Interintra and BAWP include restoring the fixed inter predictor. The `write_u16`
+/// Interintra includes restoring the fixed inter predictor. The `write_u16`
 /// case measures the identical write alone. Constant residual alternates between
 /// two in-range blocks by applying equal and opposite deltas.
 pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
@@ -61,12 +61,6 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
         restore(&mut surface);
         black_box(&mut surface)
             .blend_wedge_interintra_rect_with(backend, plane, 0, 0, size, w, w, 1, 0, 0, &intra)
-            .unwrap();
-    });
-    measure(&label("bawp"), || {
-        restore(&mut surface);
-        black_box(&mut surface)
-            .apply_bawp_rect_with(backend, plane, rect, 200, 12_800)
             .unwrap();
     });
     measure(&label("write_u16"), || restore(&mut surface));
