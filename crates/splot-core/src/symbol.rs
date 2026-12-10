@@ -187,12 +187,14 @@ impl CdfStorage for u16 {
                     *entry = (shrunk ^ ((shrunk ^ grown) & keep)) as u16;
                 }
             }
-            3..=5 => adapt_probability_lanes::<4>(cdf, 0, n - 1, rate, symbol),
-            6 => {
-                adapt_probabilities_scalar(cdf, 0..1, rate, symbol);
-                adapt_probability_lanes::<4>(cdf, 1, n - 1, rate, symbol);
-            }
-            7 | 8 => adapt_probability_lanes::<8>(cdf, 0, n - 1, rate, symbol),
+            3..=8 => match row_lanes(n) {
+                4 => adapt_probability_lanes::<4>(cdf, 0, n - 1, rate, symbol),
+                5 => {
+                    adapt_probabilities_scalar(cdf, 0..1, rate, symbol);
+                    adapt_probability_lanes::<4>(cdf, 1, n - 1, rate, symbol);
+                }
+                _ => adapt_probability_lanes::<8>(cdf, 0, n - 1, rate, symbol),
+            },
             _ => adapt_probabilities_scalar(cdf, 0..n.saturating_sub(1), rate, symbol),
         }
     }
@@ -390,6 +392,11 @@ fn early_exit_search<T: CdfStorage, const N: usize>(
     (N - 1, 0, prev)
 }
 
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const fn low_word_interval(n: usize) -> bool {
+    n <= 4
+}
+
 /// The lane search of [`early_exit_search`] in one register: the signed high-half multiply and the compare.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
@@ -408,7 +415,7 @@ fn search_lanes<const N: usize>(
     let scaled = mul_high(token, range7, pp4.bitcast());
     let boundaries: u16x8<LaneToken> = (scaled << 3).bitcast();
     let below = scaled.simd_gt(i16x8::splat(token, threshold));
-    if N <= 4 {
+    if low_word_interval(N) {
         let word = |lanes: i16x8<LaneToken>| lanes.bitcast::<u64x2<LaneToken>>().as_array()[0];
         #[cfg(any(not(target_arch = "x86_64"), target_feature = "popcnt"))]
         let shift = word(token.to_vector_mask16x8(below)).count_ones();
@@ -446,11 +453,10 @@ fn bits_set(bits: u64) -> u32 {
 }
 
 /// The lane count [`load_row_lanes`] reads for an `N`-ary row.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const fn row_lanes<const N: usize>() -> usize {
-    if N >= 7 {
+const fn row_lanes(n: usize) -> usize {
+    if n >= 7 {
         8
-    } else if N == 6 {
+    } else if n == 6 {
         5
     } else {
         4
@@ -467,7 +473,7 @@ fn row_search_lanes<const N: usize>(
     symbol_value: u32,
     range: u32,
 ) -> (u32, u32, u32, u16x8<LaneToken>, mask16x8<LaneToken>) {
-    let value = load_row_lanes(token, cdf, row_lanes::<N>());
+    let value = load_row_lanes(token, cdf, row_lanes(N));
     let (above, cur, prev, below) = search_lanes::<N>(
         token,
         value,
@@ -539,6 +545,31 @@ const LOWER_LANES: [u64; 8] = {
     }
     lanes
 };
+
+#[derive(Clone, Copy)]
+enum ReadPath {
+    Word,
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    Lanes(LaneToken),
+    EarlyExit,
+}
+
+impl ReadPath {
+    #[inline(always)]
+    #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
+    fn select<const N: usize>() -> Self {
+        if (3..=6).contains(&N) && !cfg!(target_arch = "x86_64") {
+            return Self::Word;
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if N > 2
+            && let Some(token) = lane_token()
+        {
+            return Self::Lanes(token);
+        }
+        Self::EarlyExit
+    }
+}
 
 /// The entries of an `N`-ary row that its word holds, entry `i` in lane `i`: the whole row up to four entries.
 const fn word_entries<const N: usize>() -> usize {
@@ -1305,21 +1336,32 @@ impl<'a> SymbolDecoder<'a> {
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     fn read_trusted_arity<const N: usize>(&mut self, cdf: &mut [u16], update: bool) -> u32 {
+        self.read_selected::<N>(cdf, update, ReadPath::select::<N>())
+    }
+
+    #[inline(always)]
+    #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
+    fn read_selected<const N: usize>(
+        &mut self,
+        cdf: &mut [u16],
+        update: bool,
+        path: ReadPath,
+    ) -> u32 {
         if cdf.len() <= N {
             return 0;
         }
         self.ensure_buffered(15);
-        if (3..=6).contains(&N) && !cfg!(target_arch = "x86_64") {
-            return self
-                .read_trusted_word::<N>(cdf, row_word::<N>(cdf), update)
-                .0;
-        }
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if N > 2
-            && let Some(token) = lane_token()
-        {
-            let symbol_value = (self.dif >> SV_SHIFT) as u32;
-            return self.read_trusted_lanes::<N>(token, cdf, symbol_value, update);
+        match path {
+            ReadPath::Word => {
+                return self
+                    .read_trusted_word::<N>(cdf, row_word::<N>(cdf), update)
+                    .0;
+            }
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            ReadPath::Lanes(token) => {
+                return self.read_trusted_lanes::<N>(token, cdf, self.symbol_value(), update);
+            }
+            ReadPath::EarlyExit => {}
         }
         let (symbol, cur, prev) = early_exit_search::<u16, N>(cdf, self.dif, self.range_hi);
         #[cfg(feature = "entropy-observation")]

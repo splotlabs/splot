@@ -1401,6 +1401,76 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    #[ignore = "isolated kernel timing"]
+    fn kernel_timing_tile_sinks() {
+        let (_, resolved) = crate::kernel_backend::policy_and_backend();
+        let backend = resolved.backend();
+        splot_core::with_simd!(backend, simd => {
+            tile_sink_case::<u8>(BitDepth::Eight, "u8", |tile, w, dst, stride, _| {
+                add_tile_u8(simd, tile, w, dst, stride);
+            });
+            for depth in [BitDepth::Eight, BitDepth::Ten] {
+                tile_sink_case::<u16>(depth, "u16", |tile, w, dst, stride, max| {
+                    add_tile_u16(simd, tile, w, (dst, stride), max);
+                });
+            }
+        });
+    }
+
+    fn tile_sink_case<T: ReconSample>(
+        depth: BitDepth,
+        storage: &str,
+        mut run: impl FnMut(&[i32], usize, &mut [T], usize, i16),
+    ) {
+        use crate::kernel_timing::{Fixture, KernelSource, selected_case};
+        use std::hint::black_box;
+        let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+        let isa = resolved.backend().kind().as_str();
+        let max = depth.max_sample();
+        for w in [4usize, 16] {
+            let h = 4;
+            let label = format!("transform/{}/{w}x{h}/tile-add-{storage}", depth.bits());
+            if !selected_case(&label) {
+                continue;
+            }
+            let seed = (w * 31 + h) as u32;
+            let samples = tile_samples(w * h, seed);
+            let tile = tile_words(&samples);
+            let stride = w + 3;
+            let initial: Vec<_> = (0..stride * h + 2)
+                .map(|i| T::try_from_u16((i * 37) as u16 & max).unwrap())
+                .collect();
+            let descriptor = format!(
+                r#"{{"version":1,"parity":true,"bit_depth":{},"shape":[{w},{h}],"stride":{stride},"destination_offset":1,"sample_type":"{storage}","input_type":"packed i16","seed":{seed},"mutable_state":"restore prediction","pixels_per_call":{},"blocks_per_call":1}}"#,
+                depth.bits(),
+                w * h
+            );
+            let implementation = format!("transform.add-tile-{storage}.{isa}");
+            let fixture = Fixture {
+                workload_id: &label,
+                descriptor: &descriptor,
+                input_fingerprint: registered::add_fingerprint(&tile, &initial, &[]),
+                implementation: &implementation,
+                source: KernelSource::generic(isa),
+                requested_policy: policy.as_str(),
+                resolved_backend: resolved.name(),
+                production_dispatch: false,
+            };
+            registered::checked_add(
+                &label,
+                &fixture,
+                &initial,
+                (w, stride, max),
+                |dst| {
+                    run(black_box(&tile), w, dst, stride, max as i16);
+                    true
+                },
+                || samples.iter().copied().map(i32::from).collect(),
+            );
+        }
+    }
+
     /// The tile sinks must match the per-sample § 7.14.3 add for every width, into a strided destination whose samples
     /// outside the block stay untouched.
     #[test]
@@ -1422,19 +1492,8 @@ mod tests {
                 let pred: Vec<u16> = (0..len)
                     .map(|i| [0, max, (i as u16 * 37) % (max + 1)][i % 3])
                     .collect();
-                let expected = |i: usize, p: u16| {
-                    let (row, col) = (i / stride, i % stride);
-                    if col >= w {
-                        return p;
-                    }
-                    (i32::from(p) + i32::from(samples[row * w + col])).clamp(0, i32::from(max))
-                        as u16
-                };
-                let want: Vec<u16> = pred
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &p)| expected(i, p))
-                    .collect();
+                let mut want = pred.clone();
+                crate::transform_reference::add_samples(&mut want, (0, w, stride), max, &samples);
                 let mut wide = pred.clone();
                 baseline_simd!(simd => add_tile_u16(simd, &tile, w, (&mut wide, stride), max as i16));
                 assert_eq!(wide, want, "{w}x{h} u16 max {max}");
@@ -1544,3 +1603,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "inverse_transform_2d_8bit/tests/registered.rs"]
+mod registered;

@@ -149,6 +149,15 @@ pub fn predict_intra_dc_rect_into<T: ReconSample>(
 }
 
 #[inline]
+pub(crate) fn palette_kernel(kernels: KernelSelection, len: usize) -> KernelSelection {
+    if len > 128 && len.is_multiple_of(64) {
+        kernels
+    } else {
+        KernelSelection::default()
+    }
+}
+
+#[inline]
 fn run_palette<P: PaletteSample>(
     backend: SimdBackend,
     kernels: KernelSelection,
@@ -157,14 +166,13 @@ fn run_palette<P: PaletteSample>(
     map: &[u8],
     output: &mut [P],
 ) -> u8 {
+    let selection = palette_kernel(kernels, map.len());
     #[cfg(target_arch = "x86_64")]
-    if map.len().is_multiple_of(64)
-        && let Some(wide) = kernels.wide()
-    {
+    if let Some(wide) = selection.wide() {
         return P::wide_palette(wide)(low, high, map, output);
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
+    let _ = selection;
     splot_core::with_simd!(backend, simd => palette_lanes(simd, low, high, map, output))
 }
 
@@ -602,3 +610,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "intra_public_tests.rs"]
+mod public_prediction;

@@ -163,6 +163,23 @@ struct RowProjection {
 
 impl RowProjection {
     #[inline]
+    fn new(reference: &PlaneSlice<'_, u8>, params: &WarpPredictBlockParams) -> Self {
+        let sub = [
+            u32::from(params.subsampling_x),
+            u32::from(params.subsampling_y),
+        ];
+        let [w0, w1, w2, w3, w4, w5] = params.warp_params.map(i64::from);
+        let src_x = i64::from(params.block_x + 4) << sub[0];
+        let src_y = i64::from(params.block_y + 4) << sub[1];
+        Self {
+            first: [w2 * src_x + w3 * src_y + w0, w4 * src_x + w5 * src_y + w1],
+            step: [w2 << (3 + sub[0]), w4 << (3 + sub[0])],
+            sub,
+            bounds: params.bounds().map(i64::from),
+            size: [reference.width() as i64, reference.height() as i64],
+        }
+    }
+    #[inline]
     fn place_window<'a>(
         &self,
         reference: &PlaneSlice<'a, u8>,
@@ -254,20 +271,7 @@ pub(super) fn put_row<T: ReconSample>(
     let (Some(reference), Some(output)) = (reference.as_u8(), T::u8_slice_mut(output)) else {
         return 0;
     };
-    let sub = [
-        u32::from(params.subsampling_x),
-        u32::from(params.subsampling_y),
-    ];
-    let [w0, w1, w2, w3, w4, w5] = params.warp_params.map(i64::from);
-    let src_x = i64::from(params.block_x + 4) << sub[0];
-    let src_y = i64::from(params.block_y + 4) << sub[1];
-    let projection = RowProjection {
-        first: [w2 * src_x + w3 * src_y + w0, w4 * src_x + w5 * src_y + w1],
-        step: [w2 << (3 + sub[0]), w4 << (3 + sub[0])],
-        sub,
-        bounds: params.bounds().map(i64::from),
-        size: [reference.width() as i64, reference.height() as i64],
-    };
+    let projection = RowProjection::new(&reference, params);
     let shear = [shear.alpha, shear.beta, shear.gamma, shear.delta];
     let placed = (&projection, shear, sections, stride);
     #[cfg(target_arch = "x86_64")]
@@ -726,3 +730,7 @@ mod neon {
         })
     }
 }
+
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[path = "eight_bit/registered.rs"]
+mod registered;

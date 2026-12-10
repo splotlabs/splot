@@ -5,31 +5,141 @@
 
 use super::*;
 
-fn pattern_plane<T: ReconSample>(w: usize, h: usize, depth: BitDepth, kind: u8) -> Vec<T> {
-    let max = depth.max_sample();
-    let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ ((w as u64) << 12) ^ u64::from(kind);
-    (0..w * h)
-        .map(|i| {
-            let v = match kind {
-                0 => 0,
-                1 => max,
-                2 => {
-                    if (i + (i / w)).is_multiple_of(2) {
-                        0
-                    } else {
-                        max
-                    }
-                }
-                _ => {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    (state as u16) % (max + 1)
-                }
+use crate::restoration_test_pattern::pattern_plane;
+
+pub(super) fn reference_luma<T: ReconSample>(
+    out: &mut [T],
+    params: &WienerNsLumaFilter<'_>,
+    rows: &[&[T]],
+) {
+    let r = WIENER_NS_LUMA_TAP_RADIUS as isize;
+    wiener_ns_filter_luma_block(out, params, |x, y| rows[(y + r) as usize][(x + r) as usize])
+        .unwrap();
+}
+
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_wiener_luma() {
+    time_luma::<u8>(BitDepth::Eight);
+    time_luma::<u16>(BitDepth::Ten);
+}
+
+fn time_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
+    use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+
+    const R: usize = WIENER_NS_LUMA_TAP_RADIUS;
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let backend = resolved.backend();
+    for w in [16usize, 32] {
+        let padded = w + 2 * R;
+        let stride = w + 3;
+        let input = pattern_plane::<T>(padded, padded, depth, 3, 0x9e37_79b9_7f4a_7c15);
+        let rows: Vec<_> = input.chunks_exact(padded).collect();
+        let flat_row = vec![T::try_from_u16(depth.max_sample()).unwrap(); padded];
+        let flat_rows = vec![flat_row.as_slice(); padded];
+        let cols = w / 4;
+        let cells: Vec<u8> = (0..cols * cols).map(|i| (i & 1) as u8).collect();
+        let classes: Vec<_> = (0..w * w)
+            .map(|i| usize::from(cells[(i / w / 4) * cols + (i % w / 4)]))
+            .collect();
+        for (name, mixed, wide_coeffs, kind) in [
+            ("wiener_ns_luma", false, false, 3),
+            ("wiener_ns_luma_cells", true, false, 3),
+            ("wiener_ns_luma_coefficient_decline", false, true, 3),
+            ("wiener_ns_luma_flat", false, false, 1),
+        ] {
+            if wide_coeffs && (depth != BitDepth::Eight || w != 32) {
+                continue;
+            }
+            let rows = if kind == 1 { &flat_rows } else { &rows };
+            let checked = CheckedRows::new_with(backend, rows, depth).unwrap();
+            let coeffs = [
+                [if wide_coeffs { 17 } else { 1 }; WIENER_NS_LUMA_COEFFS],
+                [-2; WIENER_NS_LUMA_COEFFS],
+            ];
+            let params = WienerNsLumaFilter {
+                width: w,
+                height: w,
+                output_stride: stride,
+                bit_depth: depth,
+                coeffs_by_class: &coeffs[..=usize::from(mixed)],
+                subclasses: None,
             };
-            T::try_from_u16(v).unwrap()
-        })
-        .collect()
+            let label = format!("recon/{name}/{}bit/{w}x{w}", depth.bits());
+            let descriptor = format!(
+                r#"{{"version":1,"parity":true,"bit_depth":{},"storage_bits":{},"width":{w},"height":{w},"source_stride":{padded},"output_stride":{stride},"class_cells":{mixed},"wide_coefficients":{wide_coeffs},"pattern":{kind},"guard":7,"pixels_per_call":{},"timed_work":"warm-filter"}}"#,
+                depth.bits(),
+                size_of::<T>() * 8,
+                w * w,
+            );
+            let hash = fingerprint(
+                rows.iter()
+                    .flat_map(|row| row.iter().flat_map(|&s| s.to_u16().to_le_bytes()))
+                    .chain(
+                        params
+                            .coeffs_by_class
+                            .iter()
+                            .flatten()
+                            .flat_map(|&c| c.to_le_bytes()),
+                    )
+                    .chain(
+                        cells
+                            .iter()
+                            .copied()
+                            .take(if mixed { cells.len() } else { 0 }),
+                    ),
+            );
+            let guard = T::try_from_u16(7).unwrap();
+            let mut state = (vec![guard; stride * w], WienerNsLumaScratch::default());
+            let run = |(out, scratch): &mut (Vec<T>, WienerNsLumaScratch)| {
+                if mixed {
+                    wiener_ns_filter_luma_block_padded_cells_into_with(
+                        backend,
+                        out,
+                        &params,
+                        (checked, 0),
+                        &cells,
+                        scratch,
+                    )
+                } else {
+                    wiener_ns_filter_luma_block_padded_into_with(
+                        backend,
+                        out,
+                        &params,
+                        (checked, 0),
+                        scratch,
+                    )
+                }
+                .unwrap();
+            };
+            run(&mut state);
+            state.0.fill(guard);
+            checked_case(
+                &label,
+                &Fixture {
+                    workload_id: &label,
+                    descriptor: &descriptor,
+                    input_fingerprint: hash,
+                    requested_policy: policy.as_str(),
+                    resolved_backend: resolved.name(),
+                    implementation: "wiener.ns.luma.dispatch",
+                    source: KernelSource::Composite,
+                    production_dispatch: true,
+                },
+                &mut state,
+                run,
+                |(out, _), ()| {
+                    let mut expected = vec![guard; stride * w];
+                    let oracle = WienerNsLumaFilter {
+                        subclasses: mixed.then_some(&classes),
+                        ..params
+                    };
+                    reference_luma(&mut expected, &oracle, rows);
+                    assert_eq!(out, &expected);
+                },
+            );
+        }
+    }
 }
 
 fn check_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
@@ -54,7 +164,8 @@ fn check_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
             })
             .collect();
         for kind in 0..4u8 {
-            let buf = pattern_plane::<T>(pw, ph, depth, kind);
+            let seed = 0x9e37_79b9_7f4a_7c15 ^ ((pw as u64) << 12);
+            let buf = pattern_plane::<T>(pw, ph, depth, kind, seed);
             let rows: Vec<&[T]> = buf.chunks_exact(pw).collect();
             let params_uniform = WienerNsLumaFilter {
                 width: w,
@@ -66,10 +177,7 @@ fn check_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
             };
             let mut ref_out = vec![T::default(); h * stride];
             let mut got_out = vec![T::default(); h * stride];
-            wiener_ns_filter_luma_block(&mut ref_out, &params_uniform, |x, y| {
-                rows[(y + R as isize) as usize][(x + R as isize) as usize]
-            })
-            .unwrap();
+            reference_luma(&mut ref_out, &params_uniform, &rows);
             wiener_ns_filter_luma_block_padded_into(
                 &mut got_out,
                 &params_uniform,
@@ -86,10 +194,7 @@ fn check_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
             };
             ref_out.fill(T::default());
             got_out.fill(T::default());
-            wiener_ns_filter_luma_block(&mut ref_out, &params_cls, |x, y| {
-                rows[(y + R as isize) as usize][(x + R as isize) as usize]
-            })
-            .unwrap();
+            reference_luma(&mut ref_out, &params_cls, &rows);
             wiener_ns_filter_luma_block_padded_into(
                 &mut got_out,
                 &params_cls,

@@ -1834,5 +1834,9 @@ fn warp_product(left: i32, middle: i32, right: i32, context: &'static str) -> Re
 }
 
 #[cfg(test)]
+#[path = "../tests/support/warp_oracle.rs"]
+mod oracle;
+
+#[cfg(test)]
 #[path = "warp_prediction_tests.rs"]
 mod tests;

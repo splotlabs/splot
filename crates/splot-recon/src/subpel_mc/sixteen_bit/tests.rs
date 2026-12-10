@@ -6,6 +6,8 @@
 use super::super::block::{Block, Sink, TAPS, Taps, is_cell, stage_len};
 use super::super::{NUM_FILTER_TYPES, portable};
 
+mod registered;
+
 const STRIDE: usize = 160;
 const ROWS: usize = 48;
 

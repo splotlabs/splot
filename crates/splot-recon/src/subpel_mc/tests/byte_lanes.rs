@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
+use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
+use std::hint::black_box;
 
 fn blend_sample(a: i32, b: i32, depth: BitDepth, weight: i16) -> u16 {
     super::super::block::blend(a, b, i32::from(weight), i32::from(depth.max_sample())) as u16
@@ -47,18 +49,6 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
             }
         }
     }
-    let best_scalar = |sad: &dyn Fn(i32, i32) -> u32, sw: usize, sh: usize, allow: bool| {
-        let c = sad(0, 0);
-        let (mut best, mut bs) = ((0, 0), if allow { c - (c >> 3) } else { u32::MAX });
-        if !allow || bs >= (2 * sw * sh) as u32 {
-            for &(dy, dx) in &REFINEMV_NEIGHBORS {
-                if sad(dy, dx) < bs {
-                    (best, bs) = ((dx, dy), sad(dy, dx));
-                }
-            }
-        }
-        best
-    };
     for seed in 0..15usize {
         let noise = |i: usize, salt: usize| ((i * 37 + i / 5 + seed * salt) % 256) as u8;
         let wins: [Vec<u8>; 2] = match seed {
@@ -83,22 +73,9 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
         };
         for (sw, sh) in [(12, 12), (12, 20), (20, 12), (20, 20)] {
             let st = sw + 4;
-            let sad = |dy: i32, dx: i32| -> u32 {
-                (0..sh)
-                    .step_by(2)
-                    .flat_map(|r| (0..sw).map(move |c| (r, c)))
-                    .map(|(r, c)| {
-                        u32::from(
-                            wins[0][((2 + dy) as usize + r) * st + (2 + dx) as usize + c].abs_diff(
-                                wins[1][((2 - dy) as usize + r) * st + (2 - dx) as usize + c],
-                            ),
-                        )
-                    })
-                    .sum()
-            };
             let pair = [&wins[0][..], &wins[1][..]];
             for allow in [false, true] {
-                let best = best_scalar(&sad, sw, sh, allow);
+                let best = super::refinemv_windows::scalar_search(pair, [st, sh + 4], allow, 0).0;
                 assert_eq!(
                     refinemv_window::search_bytes(crate::test_backend(), pair, [st, sh], allow),
                     best
@@ -131,22 +108,6 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
             };
             for (sw, sh) in [(12, 12), (12, 20), (20, 12), (20, 20)] {
                 let (st, shift) = (sw + 4, u32::from(bd.bits() - 8));
-                let sad = |dy: i32, dx: i32| -> u32 {
-                    let tot: u32 = (0..sh)
-                        .step_by(2)
-                        .flat_map(|r| (0..sw).map(move |c| (r, c)))
-                        .map(|(r, c)| {
-                            u32::from(
-                                wins[0][((2 + dy) as usize + r) * st + (2 + dx) as usize + c]
-                                    .abs_diff(
-                                        wins[1]
-                                            [((2 - dy) as usize + r) * st + (2 - dx) as usize + c],
-                                    ),
-                            )
-                        })
-                        .sum();
-                    tot >> shift
-                };
                 let pair = [&wins[0][..st * (sh + 4)], &wins[1][..]];
                 for allow in [false, true] {
                     assert_eq!(
@@ -157,7 +118,7 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
                             allow,
                             shift
                         ),
-                        best_scalar(&sad, sw, sh, allow)
+                        super::refinemv_windows::scalar_search(pair, [st, sh + 4], allow, shift).0
                     );
                 }
             }
@@ -577,66 +538,144 @@ fn block_entries_and_cells_match_oracle() {
             assert_eq!((got, pgot), (want.clone(), want));
         }
     }
-    let (step, st) = (12usize, 11usize);
-    for (bd, max) in [(BitDepth::Eight, 255u16), (BitDepth::Ten, 1023)] {
-        let mk = |sd: usize| {
-            (0..step * 10)
-                .map(|i| match (i * 7 + sd) % 5 {
-                    0 => 0,
-                    1 => max,
-                    _ => ((i * 37 + sd * 101) % (usize::from(max) + 1)) as u16,
-                })
-                .collect::<Vec<_>>()
-        };
-        let tex = [mk(1), mk(4)];
-        let bytes = tex
-            .each_ref()
-            .map(|x| x.iter().map(|&v| v as u8).collect::<Vec<_>>());
-        for size in [4usize, 8] {
-            let origins = [step + 1, 2 * step];
-            for weight in [-5, -1, 0, 8, 16, 17, 40] {
-                let (mut got, mut narrow) = (vec![0xabcd_u16; st * size], vec![0xa5_u8; st * size]);
-                let stored = super::super::cell::fullpel_u16(
-                    crate::test_backend(),
-                    [(&tex[0][..], step), (&tex[1][..], step)],
-                    origins,
-                    size,
-                    (weight, max),
-                    &mut got,
-                    st,
-                );
-                let ns = bd == BitDepth::Eight
-                    && super::super::cell::fullpel_u8(
-                        crate::test_backend(),
-                        [(&bytes[0][..], step), (&bytes[1][..], step)],
-                        origins,
-                        size,
-                        weight,
-                        &mut narrow,
-                        st,
-                    );
-                let valid = (0..=16).contains(&weight);
-                assert_eq!((stored, ns), (valid, valid && bd == BitDepth::Eight));
-                for (at, &v) in got.iter().enumerate() {
-                    let (r, c) = (at / st, at % st);
-                    let want = if valid && c < size {
-                        let [x, y] =
-                            [0, 1].map(|k| i32::from(tex[k][origins[k] + r * step + c]) << 4);
-                        blend_sample(x, y, bd, weight as i16)
-                    } else {
-                        0xabcd
-                    };
-                    assert_eq!(v, want);
-                    if bd == BitDepth::Eight {
-                        assert_eq!(
-                            narrow[at],
-                            if valid && c < size { want as u8 } else { 0xa5 }
-                        );
-                    }
+    fullpel_cells(crate::test_backend(), None);
+}
+
+const CELL_SRC_STRIDE: usize = 12;
+const CELL_SRC_ROWS: usize = 10;
+const CELL_DST_STRIDE: usize = 11;
+const CELL_ORIGINS: [usize; 2] = [CELL_SRC_STRIDE + 1, 2 * CELL_SRC_STRIDE];
+
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_fullpel_cells() {
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let backend = resolved.backend();
+    let fixture = Fixture {
+        workload_id: "",
+        descriptor: "",
+        input_fingerprint: 0,
+        requested_policy: policy.as_str(),
+        resolved_backend: resolved.name(),
+        implementation: "",
+        source: KernelSource::generic(backend.kind().as_str()),
+        production_dispatch: false,
+    };
+    fullpel_cells(backend, Some(&fixture));
+}
+
+fn fullpel_cells(backend: SimdBackend, fixture: Option<&Fixture<'_>>) {
+    let registration = fixture.map(|base| (base, backend.kind().as_str()));
+    let weights: &[i16] = if fixture.is_some() {
+        &[8, 11]
+    } else {
+        &[-5, -1, 0, 8, 11, 16, 17, 40]
+    };
+    for depth in [BitDepth::Eight, BitDepth::Ten] {
+        let max = depth.max_sample();
+        let words = [1, 4].map(|salt| {
+            std::array::from_fn(|i| match (i * 7 + salt) % 5 {
+                0 => 0,
+                1 => max,
+                _ => ((i * 37 + salt * 101) % (usize::from(max) + 1)) as u16,
+            })
+        });
+        let bytes = words.map(|plane| plane.map(|sample| sample as u8));
+        for size in [4, 8] {
+            for &weight in weights {
+                let case = (depth, size, weight);
+                if depth == BitDepth::Eight {
+                    check_fullpel_cell(case, &bytes, 0xa5, registration, |sources, dst| {
+                        super::super::cell::fullpel_u8(
+                            backend,
+                            sources,
+                            CELL_ORIGINS,
+                            size,
+                            i32::from(weight),
+                            dst,
+                            CELL_DST_STRIDE,
+                        )
+                    });
+                }
+                if depth == BitDepth::Ten || fixture.is_none() {
+                    check_fullpel_cell(case, &words, 0xabcd, registration, |sources, dst| {
+                        super::super::cell::fullpel_u16(
+                            backend,
+                            sources,
+                            CELL_ORIGINS,
+                            size,
+                            (i32::from(weight), max),
+                            dst,
+                            CELL_DST_STRIDE,
+                        )
+                    });
                 }
             }
         }
     }
+}
+
+fn check_fullpel_cell<T: Copy + Into<u16>>(
+    (depth, size, weight): (BitDepth, usize, i16),
+    input: &[[T; CELL_SRC_STRIDE * CELL_SRC_ROWS]; 2],
+    guard: T,
+    registration: Option<(&Fixture<'_>, &str)>,
+    mut call: impl FnMut([(&[T], usize); 2], &mut [T]) -> bool,
+) {
+    let area = CELL_DST_STRIDE * size;
+    let mut dst = vec![guard; area + 2];
+    let sources = input.each_ref().map(|plane| (&plane[..], CELL_SRC_STRIDE));
+    let mut run = |dst: &mut [T]| call(black_box(sources), &mut dst[1..]);
+    let check = |dst: &[T], stored: bool| {
+        let valid = (0..=16).contains(&weight);
+        assert_eq!(stored, valid, "full-pel cell weight {weight}");
+        assert_eq!(dst[0].into(), guard.into(), "leading guard");
+        for (at, &sample) in dst[1..].iter().enumerate() {
+            let (row, col) = (at / CELL_DST_STRIDE, at % CELL_DST_STRIDE);
+            let expected = if valid && row < size && col < size {
+                let [a, b] = [0, 1].map(|i| {
+                    let sample = input[i][CELL_ORIGINS[i] + row * CELL_SRC_STRIDE + col].into();
+                    i32::from(sample) << 4
+                });
+                blend_compound_average_weighted_sample(a, b, depth, weight)
+            } else {
+                guard.into()
+            };
+            assert_eq!(sample.into(), expected, "cell storage offset {}", at + 1);
+        }
+    };
+    let Some((base, isa)) = registration else {
+        let stored = run(&mut dst);
+        check(&dst, stored);
+        return;
+    };
+    let kind = if depth == BitDepth::Eight {
+        "byte"
+    } else {
+        "word"
+    };
+    let mode = if weight == 8 { "equal" } else { "weighted" };
+    let depth = depth.bits();
+    let workload = format!("subpel/{depth}/{size}x{size}/{kind}-fullpel-cell/{mode}");
+    let label = format!("{workload}/shared");
+    if !selected_case(&label) {
+        return;
+    }
+    let fixture = Fixture {
+        workload_id: &workload,
+        descriptor: &format!(
+            r#"{{"version":1,"parity":true,"bit_depth":{depth},"shape":[{size},{size}],"source_shape":[{CELL_SRC_STRIDE},{CELL_SRC_ROWS}],"source_origins":{CELL_ORIGINS:?},"destination_stride":{CELL_DST_STRIDE},"destination_offset":1,"guard":{},"forward_weight":{weight},"pixels_per_call":{}}}"#,
+            guard.into(),
+            size * size,
+        ),
+        input_fingerprint: fingerprint(input.iter().flatten().flat_map(|&sample| {
+            let bytes = sample.into().to_le_bytes();
+            bytes.into_iter().take(std::mem::size_of::<T>())
+        })),
+        implementation: &format!("subpel.{kind}.fullpel-cell.{isa}"),
+        ..*base
+    };
+    checked_case(&label, &fixture, &mut dst[..], run, check);
 }
 
 #[test]

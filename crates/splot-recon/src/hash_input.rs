@@ -287,6 +287,148 @@ fn fill_sample_bytes_simd<S: fearless_simd::Simd, T: ReconSample>(
     }
 }
 
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_output_bytes() {
+    use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+    use std::hint::black_box;
+
+    let (policy, host) = crate::kernel_backend::policy_and_backend();
+    for width in [17, 1919, 4097] {
+        let stride = width + 9;
+        let label = format!("recon/output_bytes/8bit/{width}x3");
+        let source: Vec<u8> = (0..3 * stride).map(|i| (i * 193 + 37) as u8).collect();
+        let descriptor = format!(
+            r#"{{"version":1,"parity":true,"bit_depth":8,"shape":[{width},3],"source_stride":{stride},"source_offset_samples":1,"pixels_per_call":{},"timed_work":"borrow visible byte chunks"}}"#,
+            3 * width
+        );
+        let fixture = Fixture {
+            workload_id: &label,
+            descriptor: &descriptor,
+            input_fingerprint: fingerprint(source.iter().copied()),
+            requested_policy: policy.as_str(),
+            resolved_backend: host.name(),
+            implementation: "output.bytes-direct",
+            source: KernelSource::Scalar,
+            production_dispatch: true,
+        };
+        let guard = (usize::MAX, usize::MAX);
+        checked_case(
+            &label,
+            &fixture,
+            &mut [guard; 8],
+            |spans| {
+                let mut next = 1;
+                for row in source.chunks_exact(stride) {
+                    for_each_sample_byte_chunk(
+                        BitDepth::Eight,
+                        &black_box(row)[1..=width],
+                        |bytes| {
+                            spans[next] = (bytes.as_ptr() as usize, bytes.len());
+                            next += 1;
+                        },
+                    );
+                }
+                next
+            },
+            |spans, end| {
+                let mut expected = Vec::new();
+                for row in source.chunks_exact(stride) {
+                    expected.push((row[1..].as_ptr() as usize, width.min(4096)));
+                    if width > 4096 {
+                        expected.push((row[4097..].as_ptr() as usize, width - 4096));
+                    }
+                }
+                assert_eq!(&spans[1..end], &expected);
+                assert_eq!(spans[0], guard);
+                assert!(spans[end..].iter().all(|span| *span == guard));
+            },
+        );
+    }
+}
+
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_output_words() {
+    use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
+    use std::hint::black_box;
+
+    let (policy, host) = crate::kernel_backend::policy_and_backend();
+    for depth in [BitDepth::Eight, BitDepth::Ten] {
+        let bytes = usize::from(depth == BitDepth::Ten) + 1;
+        let lanes = 16 / bytes;
+        for width in [lanes - 1, lanes, lanes + 1, 1919] {
+            let stride = width + 9;
+            let pitch = width * bytes + 11;
+            let label = format!("recon/output_words/{}bit/{width}x3", depth.bits());
+            if !selected_case(&label) {
+                continue;
+            }
+            let source: Vec<u16> = (0..3 * stride)
+                .map(|i| ((i * 193 + 37) & usize::from(depth.max_sample())) as u16)
+                .collect();
+            let guard = 0xa5;
+            let mut out = vec![guard; 3 * pitch];
+            for row in out.chunks_exact_mut(pitch) {
+                row[3..3 + width * bytes].fill(!guard);
+            }
+            let descriptor = format!(
+                r#"{{"version":1,"parity":true,"bit_depth":{},"width":{width},"height":3,"source_stride":{stride},"output_stride_bytes":{pitch},"source_offset_samples":1,"output_offset_bytes":3,"source_bytes_per_sample":2,"output_bytes_per_sample":{bytes},"pixels_per_call":{},"logical_bytes":{},"output_guard":{guard}}}"#,
+                depth.bits(),
+                3 * width,
+                3 * width * (2 + bytes)
+            );
+            let implementation = format!(
+                "output.words-{}.{}",
+                if bytes == 1 {
+                    "narrow"
+                } else {
+                    "little-endian"
+                },
+                host.backend().kind().as_str()
+            );
+            let fixture = Fixture {
+                workload_id: &label,
+                descriptor: &descriptor,
+                input_fingerprint: fingerprint(
+                    source.iter().flat_map(|sample| sample.to_le_bytes()),
+                ),
+                requested_policy: policy.as_str(),
+                resolved_backend: host.name(),
+                implementation: &implementation,
+                source: KernelSource::generic(host.backend().kind().as_str()),
+                production_dispatch: false,
+            };
+            let check = |got: &[u8], ()| {
+                let mut expected = vec![guard; 3 * pitch];
+                for (src, dst) in source
+                    .chunks_exact(stride)
+                    .zip(expected.chunks_exact_mut(pitch))
+                {
+                    for (sample, pixel) in
+                        src[1..=width].iter().zip(dst[3..].chunks_exact_mut(bytes))
+                    {
+                        pixel[0] = *sample as u8;
+                        if bytes == 2 {
+                            pixel[1] = (sample >> 8) as u8;
+                        }
+                    }
+                }
+                assert_eq!(got, expected);
+            };
+            splot_core::with_simd!(host.backend(), simd => checked_case(
+                &label, &fixture, out.as_mut_slice(),
+                |output| {
+                    for (src, dst) in source.chunks_exact(stride).zip(output.chunks_exact_mut(pitch)) {
+                        fill_sample_bytes_simd(simd, depth, &black_box(src)[1..=width], &mut dst[3..3 + width * bytes]);
+                    }
+                },
+                check,
+            ));
+        }
+    }
+}
+
 /// Passes the § 6.16.13 hash input bytes of `samples`, in order, to `update` in chunks: one byte per 8-bit sample, two little-endian bytes per 10-bit sample.
 pub fn for_each_sample_byte_chunk<T: ReconSample>(
     bit_depth: BitDepth,

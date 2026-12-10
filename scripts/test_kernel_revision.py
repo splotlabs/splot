@@ -215,6 +215,44 @@ class KernelRevisionTest(unittest.TestCase):
                             self.assertEqual(neighbor.read_text(), "Keep this input")
                             build.assert_not_called()
 
+    def test_compare_binds_each_revision_to_its_physical_test(self):
+        suite, fallback = "recon_filter_kernels", "splot_recon"
+        selector = "recon/wiener_ns_luma/8bit/16x16"
+        moved_test = "wienerns_filter::tests::kernel_timing_wiener_luma"
+        out = self.root / "report"
+        args = runner.arguments({suite: "reconstruction_filters"}, [
+            "compare", "--suite", suite, "--case", selector, "--out", str(out), "--dirty",
+            "--base", "HEAD",
+        ])
+        (self.repo / "tracked").write_text("changed fixture\n")
+        actual_command = runner.command
+        measured = []
+
+        def command(argv, *args, **kwargs):
+            if any(os.fspath(arg).endswith("/scripts/compare-kernels.py") for arg in argv):
+                measured.append(argv)
+                return 1, b"", b""
+            return actual_command(argv, *args, **kwargs)
+
+        def discover(binary, target, test, env, source, mode):
+            self.assertEqual(env["SPLOT_KERNEL"], selector)
+            if source.name == "after" and target == suite:
+                return []
+            name = moved_test if target == fallback else test
+            return [{"suite": target, "selector": selector, "test": name, "descriptor": {"parity": True}}]
+
+        with (patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.root / "cache")}),
+              patch.object(runner, "build_suite", return_value=(Path("/fake-binary"), {})),
+              patch.object(runner, "check_builds"), patch.object(runner, "command", side_effect=command),
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(runner.compare(args, self.repo, "reconstruction_filters", lambda *_: [],
+                                            None, discover), 1)
+        self.assertEqual(len(measured), 1, runner.load_report(out)[0].get("reason"))
+        argv, = measured
+        self.assertEqual(argv[argv.index("--suite") + 1], suite)
+        self.assertEqual(argv[argv.index("--after-suite") + 1], fallback)
+        self.assertEqual(argv[argv.index("--after-test") + 1], moved_test)
+
     def test_replay_flags_record_effective_backend(self):
         args = runner.arguments({"fixture": "test"}, [
             "compare", "--suite", "fixture", "--case", "example", "--out", "report",
@@ -383,6 +421,14 @@ sys.exit(runner.main(Path({str(self.repo)!r}), {{"fixture": "test"}}, build, Non
         runner.check_builds(build, {**build, "revision": self.revision, "binary_sha256": "new"})
         with self.assertRaisesRegex(ValueError, "differ in codegen_flags"):
             runner.check_builds(build, {**build, "codegen_flags": ["target-cpu=native"]})
+        recon = dict(build, features=["default"], dependency_features=[])
+        integration = dict(recon, dependency_features=[["path+$SOURCE/crates/splot-recon#0.4.0", [["default"]]]])
+        runner.check_builds(integration, recon, "recon_filter_kernels", "splot_recon")
+        with self.assertRaisesRegex(ValueError, "differ in dependency features"):
+            runner.check_builds(integration, recon)
+        integration["dependency_features"][0][1] = [["other"]]
+        with self.assertRaisesRegex(ValueError, "differ in dependency features"):
+            runner.check_builds(integration, recon, "recon_filter_kernels", "splot_recon")
         portable = runner.Portable(self.repo, self.root / "cache", self.root / "report", self.root)
         portable.private = {"user", "private.host", "auto", "complete", "cycles"}
         self.assertEqual(
@@ -476,6 +522,14 @@ sys.exit(runner.main(Path({str(self.repo)!r}), {{"fixture": "test"}}, build, Non
         save()
         with self.assertRaisesRegex(ValueError, "suite or policy"):
             runner.load_report(self.root)
+        workloads["before"]["requested_policy"] = "neon"
+        save()
+        runner.load_report(self.root)
+        workloads["before"]["resolved_backend"] = "avx2"
+        save()
+        with self.assertRaisesRegex(ValueError, "suite or policy"):
+            runner.load_report(self.root)
+        workloads["before"].update(requested_policy="auto", resolved_backend="neon")
         metadata["measurement"]["before_backend"] = "auto"
         for kind, wrong_sample in (
             ("perf_stat", {"method": "macos_time_l"}),

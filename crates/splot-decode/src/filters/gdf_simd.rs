@@ -238,6 +238,11 @@ pub(super) struct GdfSymParams {
 }
 
 impl GdfSymParams {
+    #[cfg(test)]
+    pub(super) fn keeps_flat(&self) -> bool {
+        self.keeps_flat
+    }
+
     pub(super) fn new(block: &GdfBlock) -> Self {
         let alpha = &GDF_ALPHA[block.ref_dst_idx][block.qp_idx];
         let table = &GDF_WEIGHT[block.ref_dst_idx][block.qp_idx];
@@ -319,6 +324,12 @@ const LANE_ZERO_WEIGHTS: u64 = {
 };
 
 trait RowPairs<S: Simd>: Copy {
+    #[cfg(test)]
+    fn registration(
+        self,
+        isa: splot_core::simd::SelectedBackend,
+    ) -> (String, KernelSource<'static>);
+
     fn rows<W: WindowRows, R: RowSink>(
         self,
         simd: S,
@@ -333,6 +344,17 @@ trait RowPairs<S: Simd>: Copy {
 struct Rough;
 
 impl<S: Simd> RowPairs<S> for Rough {
+    #[cfg(test)]
+    fn registration(
+        self,
+        isa: splot_core::simd::SelectedBackend,
+    ) -> (String, KernelSource<'static>) {
+        (
+            format!("gdf.fearless.{isa}"),
+            KernelSource::generic(isa.as_str()),
+        )
+    }
+
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn rows<W: WindowRows, R: RowSink>(
@@ -720,11 +742,20 @@ impl RowSink for ErrorRows<'_> {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-fn target_row_pairs(
-    backend: splot_core::simd::SimdBackend,
-) -> Option<(fearless_simd::Avx2, inlane::InLane)> {
-    backend.avx2_token().map(|token| (token, inlane::InLane))
+macro_rules! with_row_pairs {
+    ($backend:expr, $target:expr, |$simd:ident, $pairs:ident| $body:expr) => {
+        'selected: {
+            #[cfg(target_arch = "x86_64")]
+            if $target && let Some($simd) = $backend.avx2_token() {
+                let $pairs = inlane::InLane;
+                break 'selected splot_core::in_scope!($simd, $body);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = $target;
+            let $pairs = Rough;
+            break 'selected splot_core::with_simd!($backend, $simd => $body);
+        }
+    };
 }
 
 #[inline(never)]
@@ -736,16 +767,13 @@ pub(super) fn sym_rows<O: GdfSample>(
     block: &GdfBlock,
     params: &GdfSymParams,
 ) {
-    #[cfg(target_arch = "x86_64")]
-    if let Some((avx2, pairs)) = target_row_pairs(backend) {
-        return splot_core::in_scope!(avx2, {
-            let classes = i32x8::from_slice(avx2, &classes.map(|class| class.0));
-            pairs.rows(avx2, window, output, classes, (block, params));
-        });
-    }
-    sym_rows_portable(backend, window, output, classes, block, params);
+    with_row_pairs!(backend, true, |simd, pairs| {
+        let lanes = i32x8::from_slice(simd, &classes.map(|class| class.0));
+        pairs.rows(simd, window, output, lanes, (block, params));
+    });
 }
 
+#[cfg(test)]
 pub(super) fn sym_rows_portable<O: GdfSample>(
     backend: splot_core::simd::SimdBackend,
     window: &Window<'_>,
@@ -765,6 +793,9 @@ pub(super) fn sym_rows_portable<O: GdfSample>(
 }
 
 #[cfg(test)]
+use crate::kernel_timing::KernelSource;
+
+#[cfg(test)]
 pub(super) type BoundRows<'a> =
     dyn Fn(&Window<'_>, [&mut [u16; 16]; 2], &[GdfClass; 8], &GdfBlock, &GdfSymParams) + 'a;
 
@@ -772,28 +803,27 @@ pub(super) type BoundRows<'a> =
 pub(super) fn with_bound_rows(
     backend: splot_core::simd::SimdBackend,
     target: bool,
-    measure: impl FnOnce(&str, &BoundRows<'_>),
+    measure: impl FnOnce(&str, KernelSource<'_>, &BoundRows<'_>),
 ) {
     fn bind<S: Simd, P: RowPairs<S>>(
         simd: S,
         pairs: P,
-        name: &str,
-        measure: impl FnOnce(&str, &BoundRows<'_>),
+        isa: splot_core::simd::SelectedBackend,
+        measure: impl FnOnce(&str, KernelSource<'_>, &BoundRows<'_>),
     ) {
-        measure(name, &|window, output, classes, block, params| {
+        let (name, source) = pairs.registration(isa);
+        measure(&name, source, &|window, output, classes, block, params| {
             let lanes = i32x8::from_slice(simd, &classes.map(|class| class.0));
             pairs.rows(simd, window, output, lanes, (block, params));
         });
     }
 
-    #[cfg(target_arch = "x86_64")]
-    if target && let Some((avx2, pairs)) = target_row_pairs(backend) {
-        return splot_core::in_scope!(avx2, bind(avx2, pairs, "gdf.inlane.avx2", measure));
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = target;
-    let name = format!("gdf.fearless.{}", backend.kind());
-    splot_core::with_simd!(backend, simd => bind(simd, Rough, &name, measure));
+    with_row_pairs!(backend, target, |simd, pairs| bind(
+        simd,
+        pairs,
+        backend.kind(),
+        measure
+    ));
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1115,13 +1145,9 @@ pub(super) fn filter_run<O: GdfSample>(
     output: &mut [O],
     scratch: &mut ClassScratch,
 ) -> Option<()> {
-    #[cfg(target_arch = "x86_64")]
-    if let Some((avx2, pairs)) = target_row_pairs(backend) {
-        return splot_core::in_scope!(avx2, {
-            filter_run_with(backend, avx2, pairs, source, run, output, scratch)
-        });
-    }
-    splot_core::with_simd!(backend, simd => filter_run_with(backend, simd, Rough, source, run, output, scratch))
+    with_row_pairs!(backend, true, |simd, pairs| filter_run_with(
+        backend, simd, pairs, source, run, output, scratch,
+    ))
 }
 
 #[expect(clippy::inline_always)]

@@ -33,12 +33,17 @@ locally. CI runs registered fuzz-target smoke jobs separately.
 
 ## Isolated SIMD kernels
 
-Use `list` to find cases and `screen` for fast exploration.
+Use `list --implementation ID` to see every matching selector. Reproduce saved results with the same host, build flags, profile, and SIMD policy.
 
 ```sh
-python3 scripts/kernel-suite.py list --suite splot_decode --case gdf --json
-python3 scripts/kernel-suite.py screen --suite splot_decode --case gdf
+export SPLOT_SIMD=auto
+PROFILE=release CASE=encode/8/diff_mask/16/simd
+python3 scripts/kernel-suite.py list --implementations --profile "$PROFILE"
+python3 scripts/kernel-suite.py verify --profile "$PROFILE" --suite splot_encode --case "$CASE" --exact
+python3 scripts/kernel-suite.py time --profile "$PROFILE" --suite splot_encode --case "$CASE" --exact
 ```
+
+Use `list --alternatives` for matching inputs and `list --inventory` for declared architecture coverage. Export catalogs with `list --snapshot` from clean checkouts of the same revision. Pass each file with `--catalog` to any view. V2 records Cargo artifact profiles, features, build overrides, and config hashes. Private or unrecognized flag values have hashes. Keep custom configs for replay. V1 omits these settings.
 
 ### Compare release implementations and revisions
 
@@ -83,12 +88,7 @@ pairs. At least five pairs in each repeat must favor the same side across all
 repeats. Each absolute paired median must exceed the 90th percentile of absolute
 A/A changes. Report reset-only cases separately. Identical copies in one executable remain controls across policies.
 
-For legacy fixtures, check parity and compare the same case in each executable.
-
-```sh
-python3 scripts/compare-kernels.py "$BEFORE" "$AFTER" \
-  --test "$TEST" --case "$CASE" --cpu-time --control
-```
+For legacy fixtures, check parity first. Run `python3 scripts/compare-kernels.py "$BEFORE" "$AFTER" --test "$TEST" --case "$CASE" --cpu-time --control` to compare the same case in each executable.
 
 Check the pinned 8-bit and 10-bit streams in [the conformance guide](CONFORMANCE.md).
 Compare `decode --output-format hash` at 1 and 12 threads before claiming a
@@ -171,8 +171,8 @@ Identify unsampled code as static evidence.
 
 ### Common workload selection
 
-List the cases in `tests/perf/kernel-selection.toml`, then time the same
-selection on Apple Silicon and Intel Linux. Compare the JSON input fingerprints.
+Use `verify --suite splot_recon --case byte-put` to verify every matching case on this host. Add `--exact` with a full label to verify one case. With `--case`, `time` and `screen` verify parity before they measure. Exact requests with old `recon_filter_kernels` labels can resolve to the test that now owns the case.
+Use the same quick selection and compare its input fingerprints on Apple Silicon and Intel Linux.
 
 ```sh
 python3 scripts/kernel-suite.py list --selection quick --json

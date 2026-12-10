@@ -1554,7 +1554,7 @@ fn divide_tip_average(value: i32, count: usize) -> i32 {
 
 /// The whole-field § 7.10.4 reference: scale every cell, fill holes, then average
 /// through a row scratch.
-fn reference_prepare_tip_field(
+pub(super) fn reference_prepare_tip_field(
     field: &mut ProjectedTemporalMotionField,
     references: TipReferencePair,
     step: usize,
@@ -1654,7 +1654,54 @@ fn reference_prepare_tip_field(
             }
         }
     }
-    fill_temporal_sampling_gaps(field, step, unit);
+    if step == 2 {
+        let anchors = field.cells.clone();
+        for (i, dst) in field.cells.iter_mut().enumerate() {
+            let (y, x) = (i / width8, i % width8);
+            let (ay, ax) = (y & !1, x & !1);
+            let anchor = anchors[ay * width8 + ax];
+            if (y, x) == (ay, ax) || !anchor.valid {
+                continue;
+            }
+            let mut sum = anchor.mv();
+            let mut count = 1;
+            for dy in (0..=2 * (y - ay)).step_by(2) {
+                for dx in (0..=2 * (x - ax)).step_by(2) {
+                    let (ny, nx) = (ay + dy, ax + dx);
+                    if (dy, dx) == (0, 0)
+                        || ny >= height8
+                        || nx >= width8
+                        || ny / unit != ay / unit
+                        || nx / unit != ax / unit
+                    {
+                        continue;
+                    }
+                    let neighbor = anchors[ny * width8 + nx];
+                    if neighbor.valid {
+                        let mv = project_tmvp_mv(
+                            neighbor.mv(),
+                            anchor.ref_offset(),
+                            neighbor.ref_offset(),
+                        );
+                        sum.row += mv.row.clamp(-REFMVS_LIMIT, REFMVS_LIMIT);
+                        sum.col += mv.col.clamp(-REFMVS_LIMIT, REFMVS_LIMIT);
+                        count += 1;
+                    }
+                }
+            }
+            let weight = (256 + count / 2) / count;
+            let average =
+                |v: i32| splot_recon::math::round2_signed(i64::from(v * weight), 8) as i32;
+            *dst = ProjectedTemporalMotionCell::new(
+                true,
+                MotionVector {
+                    row: average(sum.row),
+                    col: average(sum.col),
+                },
+                anchor.ref_offset(),
+            );
+        }
+    }
 }
 
 #[test]

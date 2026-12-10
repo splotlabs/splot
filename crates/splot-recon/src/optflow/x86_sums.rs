@@ -163,3 +163,48 @@ fn byte_rows<S: Simd>(simd: S, rows: &[u64; 8]) -> [i16x16<S>; 4] {
     });
     [first, second, third, fourth].map(fearless_simd::Bytes::bitcast)
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_packed_optflow_sad_avx2() {
+    use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+    use std::hint::black_box;
+
+    const LABEL: &str = "optflow/8/packed8-sad/direct-avx2";
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let Some(avx2) = resolved.backend().avx2_token() else {
+        return;
+    };
+    let samples: [[[u8; 8]; 8]; 2] = core::array::from_fn(|plane| {
+        core::array::from_fn(|y| {
+            core::array::from_fn(|x| (93 * x + 47 * y + plane * (11 * x + 17 * y + 3)) as u8)
+        })
+    });
+    let rows = samples.map(|plane| plane.map(u64::from_le_bytes));
+    let fixture = Fixture {
+        workload_id: LABEL,
+        descriptor: r#"{"version":1,"parity":true,"bit_depth":8,"shape":[8,8],"packed":true,"operation":"sad","pixels_per_call":64}"#,
+        input_fingerprint: fingerprint(samples.into_iter().flatten().flatten()),
+        requested_policy: policy.as_str(),
+        resolved_backend: resolved.name(),
+        implementation: "optflow.packed8.byte-sad.avx2",
+        source: KernelSource::NativeSimd("avx2"),
+        production_dispatch: false,
+    };
+    checked_case(
+        LABEL,
+        &fixture,
+        &mut (),
+        |()| sad_8x8(avx2, black_box(&rows)),
+        |(), actual| {
+            let expected = samples[0]
+                .as_flattened()
+                .iter()
+                .zip(samples[1].as_flattened())
+                .map(|(&a, &b)| u32::from(a.abs_diff(b)))
+                .sum();
+            assert_eq!(actual, expected);
+        },
+    );
+}

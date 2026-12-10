@@ -3,9 +3,9 @@
 
 //! Scalar AV2 § 7.18 CDEF reference oracles for tests.
 
-use fearless_simd::{SimdBase, i16x8};
-
-use super::{cdef_direction_rows, cdef_primary_taps, constrain_damping_adj};
+#[cfg(test)]
+use super::{CDEF_DIRECTIONS, CdefBlockFilter};
+use super::{DIV_TABLE, cdef_primary_taps, constrain_damping_adj};
 
 /// One CDEF directional neighbour fetched by the caller's `cdef_get_at`.
 #[derive(Clone, Copy, Debug)]
@@ -25,19 +25,6 @@ pub struct CdefSampleTaps {
     pub primary: [[CdefTap; 2]; 2],
     /// Secondary taps `[k][sign_index][dir_off_index]`.
     pub secondary: [[[CdefTap; 2]; 2]; 2],
-}
-
-/// AV2 § 7.18.2 CDEF direction search over an 8x8 pre-shifted block.
-pub fn cdef_direction(block: &[[i32; 8]; 8]) -> (usize, i32) {
-    debug_assert!(block.iter().flatten().all(|&x| (-128..=127).contains(&x)));
-    let rows = block.map(|row| row.map(|x| x as i16));
-    let Some(backend) = crate::auto_backend() else {
-        return (0, 0);
-    };
-    splot_core::with_simd!(backend, simd => cdef_direction_rows(
-        simd,
-        rows.map(|row| i16x8::from_slice(simd, &row)),
-    ))
 }
 
 /// AV2 § 7.18.3 per-sample CDEF filter oracle.
@@ -90,4 +77,85 @@ pub(super) const fn constrain_with_adj(diff: i32, threshold: i32, damping_adj: i
         reduced
     };
     if diff < 0 { -mag } else { mag }
+}
+
+/// AV2 § 7.18.2 CDEF direction search over an 8x8 pre-shifted block.
+pub fn cdef_direction(block: &[[i32; 8]; 8]) -> (usize, i32) {
+    debug_assert!(block.iter().flatten().all(|&x| (-128..=127).contains(&x)));
+    let mut partial = [[0i32; 15]; 8];
+    for (i, row) in block.iter().enumerate() {
+        for (j, &x) in row.iter().enumerate() {
+            partial[0][i + j] += x;
+            partial[1][i + j / 2] += x;
+            partial[2][i] += x;
+            partial[3][3 + i - j / 2] += x;
+            partial[4][7 + i - j] += x;
+            partial[5][3 - i / 2 + j] += x;
+            partial[6][j] += x;
+            partial[7][i / 2 + j] += x;
+        }
+    }
+    let sq = |v: i32| v * v;
+    let mut cost = [0i32; 8];
+    for i in 0..8 {
+        cost[2] += sq(partial[2][i]);
+        cost[6] += sq(partial[6][i]);
+    }
+    cost[2] *= DIV_TABLE[8];
+    cost[6] *= DIV_TABLE[8];
+    for d in [0, 4] {
+        for i in 0..7 {
+            cost[d] += (sq(partial[d][i]) + sq(partial[d][14 - i])) * DIV_TABLE[i + 1];
+        }
+        cost[d] += sq(partial[d][7]) * DIV_TABLE[8];
+    }
+    for i in (1..8).step_by(2) {
+        for j in 0..5 {
+            cost[i] += sq(partial[i][3 + j]);
+        }
+        cost[i] *= DIV_TABLE[8];
+        for j in 0..3 {
+            cost[i] += (sq(partial[i][j]) + sq(partial[i][10 - j])) * DIV_TABLE[2 * j + 2];
+        }
+    }
+    let (mut best_cost, mut y_dir) = (0, 0);
+    for (i, &c) in cost.iter().enumerate() {
+        if c > best_cost {
+            (best_cost, y_dir) = (c, i);
+        }
+    }
+    (y_dir, (best_cost - cost[(y_dir + 4) & 7]) >> 10)
+}
+
+#[cfg(test)]
+pub(super) fn reference_sample(
+    filter: &CdefBlockFilter,
+    at: impl Fn(isize, isize) -> CdefTap,
+) -> i32 {
+    let center = at(0, 0);
+    let mut taps = CdefSampleTaps {
+        center: center.value,
+        primary: [[center; 2]; 2],
+        secondary: [[[center; 2]; 2]; 2],
+    };
+    let fetch = |dir: usize, k: usize, sign: isize| {
+        let [dy, dx] = CDEF_DIRECTIONS[dir & 7][k];
+        at(sign * dy as isize, sign * dx as isize)
+    };
+    for k in 0..2 {
+        for (i, sign) in [-1, 1].into_iter().enumerate() {
+            taps.primary[k][i] = fetch(filter.dir, k, sign);
+            taps.secondary[k][i] = [
+                fetch(filter.dir + 6, k, sign),
+                fetch(filter.dir + 2, k, sign),
+            ];
+        }
+    }
+    cdef_filter_sample(
+        &taps,
+        filter.pri_str,
+        filter.sec_str,
+        filter.damping,
+        filter.coeff_shift,
+    )
 }

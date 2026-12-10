@@ -462,21 +462,27 @@ fn kernel_timing_gdf() {
 fn kernel_timing_gdf_tile() {
     bench::tile::<u8>(BitDepth::Eight);
     bench::tile::<u16>(BitDepth::Ten);
-    for width in [2, 4, 64] {
-        measure_source_tile::<u8>(BitDepth::Eight, width);
-        measure_source_tile::<u16>(BitDepth::Ten, width);
+    for (width, clipped) in [(2, false), (4, false), (64, false), (2, true)] {
+        measure_source_tile::<u8>(BitDepth::Eight, width, clipped);
+        measure_source_tile::<u16>(BitDepth::Ten, width, clipped);
     }
 }
 
-fn measure_source_tile<T: ReconSample>(depth: BitDepth, width: usize) {
-    use crate::kernel_timing::measure;
+fn measure_source_tile<T: ReconSample>(depth: BitDepth, width: usize, clipped: bool) {
+    use crate::kernel_timing::{fingerprint, selected_case};
     use std::hint::black_box;
 
-    let frame_width = width + 16;
-    let frame_height = 24;
+    let suffix = if clipped { "/clipped" } else { "" };
+    let label = format!("gdf/fill-tile/{depth:?}/{width}x2{suffix}");
+    if !selected_case(&label) {
+        return;
+    }
+    let frame_width = if clipped { width } else { width + 16 };
+    let frame_height = if clipped { 60 } else { 24 };
+    let stripe_start = if clipped { 56 } else { 0 };
     let block = GdfBlock {
-        x: 8,
-        y: 8,
+        x: if clipped { 0 } else { 8 },
+        y: if clipped { stripe_start } else { 8 },
         frame_width,
         frame_height,
         base_stride: frame_width,
@@ -489,7 +495,7 @@ fn measure_source_tile<T: ReconSample>(depth: BitDepth, width: usize) {
             luma_start_y: 0,
             luma_end_x: frame_width - 1,
             luma_end_y: frame_height - 1,
-            luma_stripe_start_y: 0,
+            luma_stripe_start_y: stripe_start,
             luma_stripe_end_y: frame_height - 1,
             subsampling_x: 0,
             subsampling_y: 0,
@@ -499,32 +505,74 @@ fn measure_source_tile<T: ReconSample>(depth: BitDepth, width: usize) {
     let samples: Vec<T> = (0..frame_width * frame_height)
         .map(|i| T::try_from_u16((i * 73 + i / frame_width) as u16 & depth.max_sample()).unwrap())
         .collect();
+    let deblocked: Vec<T> = samples
+        .iter()
+        .map(|&v| T::try_from_u16(depth.max_sample() ^ v.to_u16()).unwrap())
+        .collect();
     let (cols, rows) = (width + 2 * TAP_REACH, block.height + 2 * TAP_REACH);
-    let (left, top) = (block.x - TAP_REACH, block.y - TAP_REACH);
+    let (left, top) = (
+        block.x as isize - TAP_REACH as isize,
+        block.y as isize - TAP_REACH as isize,
+    );
     let mut output = vec![u16::MAX; rows * simd::TILE_STRIDE];
     let mut expected = output.clone();
     for (y, row) in expected.chunks_exact_mut(simd::TILE_STRIDE).enumerate() {
         for (x, value) in row[..cols].iter_mut().enumerate() {
-            *value = samples[(top + y) * frame_width + left + x].to_u16() << (10 - depth.bits());
+            let sy = (top + y as isize).clamp(0, frame_height as isize - 1) as usize;
+            let sx = (left + x as isize).clamp(0, frame_width as isize - 1) as usize;
+            let sample = if sy < stripe_start {
+                deblocked[sy.max(stripe_start - 2) * frame_width + sx]
+            } else {
+                samples[sy * frame_width + sx]
+            };
+            *value = sample.to_u16() << (10 - depth.bits());
         }
     }
-    let backend = crate::kernel_backend::selected_backend().backend();
+    let resolved = crate::kernel_backend::policy_and_backend().1;
+    let backend = resolved.backend();
     let run = |output: &mut [u16]| {
-        let source = black_box(samples.as_slice());
+        let cdef = black_box(samples.as_slice());
+        let current = black_box(deblocked.as_slice());
         fill_tile(
             backend,
             black_box(output),
             (simd::TILE_STRIDE, simd::TILE_COLS, 0),
             &bounds,
             &block,
-            |_, y| source.get(y * frame_width..(y + 1) * frame_width),
+            |kind, y| {
+                let plane = match kind {
+                    LoopRestorationSource::CurrFrame => current,
+                    LoopRestorationSource::CdefFrame => cdef,
+                };
+                plane.get(y * frame_width..(y + 1) * frame_width)
+            },
         )
         .unwrap()
     };
-    assert_eq!(run(&mut output), (left as isize, top as isize));
-    assert_eq!(output, expected);
-    measure(&format!("gdf/fill-tile/{depth:?}/{width}x2"), || {
-        black_box(run(&mut output));
-    });
-    assert_eq!(output, expected);
+    let descriptor = format!(
+        r#"{{"version":1,"operation":"gdf.fill-tile","bit_depth":{},"shape":[{width},2],"frame":[{frame_width},{frame_height}],"origin":[{left},{top}],"stripe_rows":[{stripe_start},{}],"source_stride":{frame_width},"output_stride":{},"stride_unit":"samples","output_extent":[{cols},{rows}],"pattern":"linear-73","clamp":{clipped},"cache_mode":"hot","parity":true,"samples_per_call":{}}}"#,
+        depth.bits(),
+        frame_height - 1,
+        simd::TILE_STRIDE,
+        rows * cols
+    );
+    let id = format!("gdf.fill-tile.{}.{}", T::TYPE_NAME, backend.kind());
+    crate::test_support::check_kernel(
+        &label,
+        &descriptor,
+        fingerprint(
+            samples
+                .iter()
+                .chain(&deblocked)
+                .flat_map(|x| x.to_u16().to_le_bytes())
+                .chain(output.iter().flat_map(|x| x.to_le_bytes())),
+        ),
+        (&id, crate::kernel_timing::KernelSource::Composite, true),
+        output.as_mut_slice(),
+        run,
+        |got, origin| {
+            assert_eq!(origin, (left, top));
+            assert_eq!(got, expected);
+        },
+    );
 }

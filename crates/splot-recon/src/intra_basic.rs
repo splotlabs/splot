@@ -44,6 +44,15 @@ impl<'a, T: ReconSample> IntraPaethEdges<'a, T> {
 }
 
 #[inline]
+pub(crate) fn paeth_kernel(kernels: KernelSelection, size: IntraRectBlockSize) -> KernelSelection {
+    if size.width() >= 32 {
+        kernels
+    } else {
+        KernelSelection::default()
+    }
+}
+
+#[inline]
 #[expect(clippy::too_many_arguments)]
 fn run_paeth<O: IntraLaneSample>(
     backend: SimdBackend,
@@ -55,14 +64,13 @@ fn run_paeth<O: IntraLaneSample>(
     output: &mut [O],
     stride_samples: usize,
 ) {
+    let selection = paeth_kernel(kernels, size);
     #[cfg(target_arch = "x86_64")]
-    if size.width() >= 32
-        && let Some(wide) = kernels.wide()
-    {
+    if let Some(wide) = selection.wide() {
         return O::wide_paeth(wide)(size, (left, above, top_left), output, stride_samples);
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
+    let _ = selection;
     splot_core::with_simd!(backend, simd => {
         paeth_rows(
             simd,

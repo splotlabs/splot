@@ -12,7 +12,7 @@ use fearless_simd::{Level, Simd, SimdBase as _, SimdIntWiden as _, dispatch, i32
 #[cfg(test)]
 use splot_recon::math::round2_signed_i32;
 
-use super::{fresh_lanes, load_last_i32x8, store_last};
+use super::{WideProducts, fresh_lanes, load_last_i32x8, store_last};
 
 const LANES: usize = 8;
 /// `CCTX_PREC_BITS` (§ 3).
@@ -31,21 +31,52 @@ pub(crate) fn stats_scalar(u: &[i32], v: &[i32]) -> [i64; 3] {
 
 /// [`stats_scalar`] in four `i64` lanes.
 pub(crate) fn stats_simd(u: &[i32], v: &[i32]) -> [i64; 3] {
-    dispatch!(Level::baseline(), simd => stats_kernel(simd, u, v))
+    let products = stats_products(Level::baseline(), u.len().min(v.len()));
+    dispatch!(Level::baseline(), simd => match products {
+        WideProducts::Generic => stats_generic(simd, u, v),
+        #[cfg(target_arch = "x86_64")]
+        WideProducts::Avx2(avx2) => stats_native_with_tail(simd, avx2, u, v),
+    })
 }
 
 #[inline]
-fn stats_kernel<S: Simd>(simd: S, u: &[i32], v: &[i32]) -> [i64; 3] {
+pub(super) fn stats_products(level: Level, len: usize) -> WideProducts {
+    if len >= LANES {
+        WideProducts::for_level(level)
+    } else {
+        WideProducts::Generic
+    }
+}
+
+#[inline]
+pub(super) fn stats_generic<S: Simd>(simd: S, u: &[i32], v: &[i32]) -> [i64; 3] {
+    stats_with_chunks(simd, u, v, |a, b| chunk_stats(simd, a, b))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn stats_native_with_tail<S: Simd>(simd: S, avx2: Avx2, u: &[i32], v: &[i32]) -> [i64; 3] {
+    stats_with_chunks(simd, u, v, |a, b| chunk_stats_avx2(avx2, a, b))
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+fearless_simd::kernel!(
+    #[inline]
+    pub(super) fn stats_native(avx2: Avx2, u: &[i32], v: &[i32]) -> [i64; 3] {
+        stats_native_with_tail(avx2, avx2, u, v)
+    }
+);
+
+#[inline]
+fn stats_with_chunks<S: Simd>(
+    simd: S,
+    u: &[i32],
+    v: &[i32],
+    full: impl FnOnce(&[[i32; LANES]], &[[i32; LANES]]) -> [i64; 3],
+) -> [i64; 3] {
     let len = u.len().min(v.len());
     let (u, v) = (&u[..len], &v[..len]);
-    let (u_chunks, v_chunks) = (u.as_chunks::<LANES>().0, v.as_chunks::<LANES>().0);
-    #[cfg(target_arch = "x86_64")]
-    let sums = match simd.level().as_avx2() {
-        Some(avx2) => chunk_stats_avx2(avx2, u_chunks, v_chunks),
-        None => chunk_stats(simd, u_chunks, v_chunks),
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let sums = chunk_stats(simd, u_chunks, v_chunks);
+    let sums = full(u.as_chunks::<LANES>().0, v.as_chunks::<LANES>().0);
     let fresh = len % LANES;
     if fresh == 0 {
         return sums;

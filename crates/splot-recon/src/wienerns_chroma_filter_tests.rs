@@ -5,37 +5,267 @@
 
 use super::*;
 
-fn pattern_plane<T: ReconSample>(
-    w: usize,
-    h: usize,
-    depth: BitDepth,
-    kind: u8,
-    salt: u64,
-) -> Vec<T> {
-    let max = depth.max_sample();
-    let mut state = 0x2545_f491_4f6c_dd1du64 ^ salt ^ ((w as u64) << 12) ^ u64::from(kind);
-    (0..w * h)
-        .map(|i| {
-            let v = match kind {
-                0 => 0,
-                1 => max,
-                2 => {
-                    if (i + (i / w)).is_multiple_of(2) {
-                        0
-                    } else {
-                        max
-                    }
-                }
-                _ => {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    (state as u16) % (max + 1)
-                }
-            };
-            T::try_from_u16(v).unwrap()
+use crate::restoration_test_pattern::pattern_plane;
+
+fn padded_sample<T: ReconSample>(buf: &[&[T]], x: isize, y: isize) -> T {
+    let row = y.clamp(0, buf.len() as isize - 1) as usize;
+    buf[row][x.clamp(0, buf[row].len() as isize - 1) as usize]
+}
+
+fn reference_chroma<T: ReconSample>(
+    out: &mut [T],
+    params: &WienerNsChromaFilter<'_>,
+    chroma: &[&[T]],
+    luma: &[&[T]],
+) {
+    let r = WIENER_NS_CHROMA_TAP_RADIUS as isize;
+    let (ox, oy) = (params.x as isize - r, params.y as isize - r);
+    wiener_ns_filter_chroma_block(
+        out,
+        params,
+        |x, y| padded_sample(chroma, x - ox, y - oy),
+        |x, y| {
+            padded_sample(
+                luma,
+                x - (ox << params.subsampling_x),
+                y - (oy << params.subsampling_y),
+            )
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_wiener_chroma() {
+    time_chroma::<u8>(BitDepth::Eight);
+    time_chroma::<u16>(BitDepth::Ten);
+}
+
+fn time_chroma<T: LumaSimdSource + ChromaOutputSample + Eq + core::fmt::Debug>(depth: BitDepth) {
+    use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
+
+    const R: usize = WIENER_NS_CHROMA_TAP_RADIUS;
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let backend = resolved.backend();
+    let filter = [
+        ("", 1, 1, 4, true),
+        ("_422", 1, 0, 4, true),
+        ("_444", 0, 0, 4, true),
+        ("_422_edge", 1, 0, 0, true),
+        ("_444_edge", 0, 0, 0, true),
+        ("_no_luma", 1, 1, 4, false),
+    ];
+    let cases = [16, 32]
+        .into_iter()
+        .flat_map(|w| {
+            filter.map(|(name, sx, sy, origin, reads_luma)| {
+                (w, w, name, sx, sy, origin, 0, reads_luma, "filter")
+            })
         })
-        .collect()
+        .chain([4, 7, 8, 13].map(|w| (w, 7, "_narrow", 1, 1, 4, 0, true, "filter")))
+        .chain((0..4).flat_map(|ds| {
+            [
+                (32, 32, "_downsample", 1, 1, 0, ds, true, "downsample"),
+                (32, 32, "_reuse_luma", 1, 1, 0, ds, true, "reuse"),
+            ]
+        }))
+        .chain([(13, 7), (32, 32)].map(|(w, h)| (w, h, "_bound", 1, 1, 4, 0, true, "bound")));
+    for (w, h, name, sx, sy, origin, ds, reads_luma, work) in cases {
+        let suffix = if work == "filter" {
+            String::new()
+        } else {
+            format!("/filter{ds}")
+        };
+        let label = format!(
+            "recon/wiener_ns_chroma{name}/{}bit/{w}x{h}{suffix}",
+            depth.bits()
+        );
+        let selected = if work == "bound" {
+            ["generic", "native"]
+                .iter()
+                .any(|name| selected_case(&format!("{label}/{name}")))
+        } else {
+            selected_case(&label)
+        };
+        if !selected {
+            continue;
+        }
+        let cw = w + 2 * R;
+        let ch = h + 2 * R;
+        let lw = cw << sx;
+        let lh = ch << sy;
+        let stride = w + 3;
+        let chroma = pattern_plane::<T>(cw, ch, depth, 3, 0x2545_f491_4f6c_dd1d);
+        let luma = pattern_plane::<T>(lw, lh, depth, 3, 0x9e37_79b9_7f4a_7c15);
+        let crows: Vec<_> = chroma.chunks_exact(cw).collect();
+        let lrows: Vec<_> = luma.chunks_exact(lw).collect();
+        let mut coeffs = [1i16; WIENER_NS_CHROMA_COEFFS];
+        if !reads_luma {
+            coeffs[WIENER_NS_CHROMA_COEFF_SLOTS..].fill(0);
+        }
+        let params = WienerNsChromaFilter {
+            x: origin,
+            y: origin,
+            width: w,
+            height: h,
+            bit_depth: depth,
+            output_stride: stride,
+            coeffs: &coeffs,
+            subsampling_x: sx,
+            subsampling_y: sy,
+            luma_start_x: 0,
+            luma_end_x: (origin + w + 8) << sx,
+            mi_rows: ((origin + h + 8) << sy).div_ceil(4),
+            cfl_ds_filter_index: ds,
+        };
+        let window = params.luma_window();
+        let work_samples = if work == "downsample" { cw * ch } else { w * h };
+        let descriptor = format!(
+            r#"{{"version":1,"parity":true,"bit_depth":{},"storage_bits":{},"width":{w},"height":{h},"output_stride":{stride},"chroma_source_stride":{cw},"luma_source_stride":{lw},"origin":[{origin},{origin}],"subsampling":[{sx},{sy}],"luma_end_x":{},"mi_rows":{},"downsample_filter":{ds},"reads_luma":{reads_luma},"guard":7,"pixels_per_call":{work_samples},"timed_work":"{work}"}}"#,
+            depth.bits(),
+            size_of::<T>() * 8,
+            params.luma_end_x,
+            params.mi_rows,
+        );
+        let hash = fingerprint(
+            chroma
+                .iter()
+                .chain(&luma)
+                .flat_map(|&s| s.to_u16().to_le_bytes())
+                .chain(coeffs.iter().flat_map(|&c| c.to_le_bytes())),
+        );
+        let fixture = Fixture {
+            workload_id: &label,
+            descriptor: &descriptor,
+            input_fingerprint: hash,
+            requested_policy: policy.as_str(),
+            resolved_backend: resolved.name(),
+            implementation: &format!("wiener.ns.chroma.{work}"),
+            source: KernelSource::Composite,
+            production_dispatch: true,
+        };
+        let origin = origin as isize - R as isize;
+        let src_luma = |x, y| padded_sample(&lrows, x - (origin << sx), y - (origin << sy));
+        let mut scratch = WienerNsChromaScratch::default();
+        if work != "filter" {
+            wiener_ns_chroma_luma_window_with(backend, &window, &lrows, &mut scratch).unwrap();
+        }
+        if work == "downsample" {
+            scratch.luma_ds.fill(depth.max_sample() + 1);
+            checked_case(
+                &label,
+                &fixture,
+                &mut scratch,
+                |scratch| {
+                    wiener_ns_chroma_luma_window_with(backend, &window, &lrows, scratch).unwrap();
+                },
+                |scratch, ()| {
+                    let context = luma_context(&window).unwrap();
+                    assert_eq!(scratch.luma_ds.len(), cw * ch);
+                    let mut src_luma = src_luma;
+                    for (i, &got) in scratch.luma_ds.iter().enumerate() {
+                        assert_eq!(
+                            got,
+                            get_luma_sample(
+                                &context,
+                                origin + (i % cw) as isize,
+                                origin + (i / cw) as isize,
+                                depth.max_sample(),
+                                &mut src_luma
+                            )
+                            .unwrap()
+                        );
+                    }
+                },
+            );
+            continue;
+        }
+        let guard = T::try_from_u16(7).unwrap();
+        let check = |out: &[T]| {
+            let mut expected = vec![guard; stride * h];
+            reference_chroma(&mut expected, &params, &crows, &lrows);
+            assert_eq!(out, &expected);
+        };
+        if work == "bound" {
+            let luma_rows: Vec<_> = scratch.luma_ds.chunks_exact(cw).collect();
+            let max = depth.max_sample();
+            macro_rules! register {
+                ($name:literal,$isa:expr,$source:expr,$run:expr) => {
+                    checked_case(
+                        &format!("{label}/{}", $name),
+                        &Fixture {
+                            implementation: &format!("wiener.ns.chroma.{}.{}", $name, $isa),
+                            source: $source,
+                            production_dispatch: false,
+                            ..fixture
+                        },
+                        vec![guard; stride * h].as_mut_slice(),
+                        $run,
+                        |out, wrote| {
+                            assert!(wrote);
+                            check(out);
+                        },
+                    );
+                };
+            }
+            let isa = backend.kind().as_str();
+            splot_core::with_simd!(backend, simd => {
+                register!("generic", isa, KernelSource::generic(isa), |out| {
+                    filter_chroma_lanes8(simd, out, &params, &crows, &luma_rows, max);
+                    true
+                });
+            });
+            #[cfg(target_arch = "aarch64")]
+            if w >= 16
+                && let Some(token) = backend.neon_token()
+            {
+                register!("native", "neon", KernelSource::NativeSimd("neon"), |out| {
+                    filter_chroma_block_neon(token, out, &params, &crows, &luma_rows, max)
+                });
+            }
+            #[cfg(target_arch = "x86_64")]
+            if let Some(token) = backend.avx2_token() {
+                register!("native", "avx2", KernelSource::NativeSimd("avx2"), |out| {
+                    if w >= 16 {
+                        filter_chroma_avx2::<_, _, false>(
+                            token, out, &params, &crows, &luma_rows, max,
+                        )
+                    } else {
+                        filter_chroma_avx2::<_, _, true>(
+                            token, out, &params, &crows, &luma_rows, max,
+                        )
+                    }
+                });
+            }
+            continue;
+        }
+        let mut state = (vec![guard; stride * h], scratch);
+        let run = |(out, scratch): &mut (Vec<T>, WienerNsChromaScratch)| {
+            if work == "reuse" {
+                wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(
+                    backend,
+                    out,
+                    &params,
+                    (&crows, 0),
+                    scratch,
+                )
+            } else {
+                wiener_ns_filter_chroma_block_padded_into_with(
+                    backend,
+                    out,
+                    &params,
+                    (&crows, 0),
+                    reads_luma.then_some((lrows.as_slice(), 0)),
+                    scratch,
+                )
+            }
+            .unwrap();
+        };
+        run(&mut state);
+        state.0.fill(guard);
+        checked_case(&label, &fixture, &mut state, run, |(out, _), ()| check(out));
+    }
 }
 
 fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
@@ -58,12 +288,13 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                 let origin_x = 4usize;
                 let origin_y = 4usize;
                 for kind in 0..4u8 {
-                    let cbuf = pattern_plane::<T>(cpw, cph, depth, kind, 1);
-                    let lbuf = pattern_plane::<T>(lpw, lph, depth, kind, 2);
+                    let seed = 0x2545_f491_4f6c_dd1d;
+                    let cbuf =
+                        pattern_plane::<T>(cpw, cph, depth, kind, seed ^ 1 ^ ((cpw as u64) << 12));
+                    let lbuf =
+                        pattern_plane::<T>(lpw, lph, depth, kind, seed ^ 2 ^ ((lpw as u64) << 12));
                     let crows: Vec<&[T]> = cbuf.chunks_exact(cpw).collect();
                     let lrows: Vec<&[T]> = lbuf.chunks_exact(lpw).collect();
-                    let luma_origin_x = (origin_x as isize - R as isize) << sub_x;
-                    let luma_origin_y = (origin_y as isize - R as isize) << sub_y;
                     for (coeffs, pass_luma) in
                         [(&coeffs_with_luma, true), (&coeffs_chroma_only, false)]
                     {
@@ -84,25 +315,7 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                         };
                         let mut ref_out = vec![T::default(); h * stride];
                         let mut got_out = vec![T::default(); h * stride];
-                        wiener_ns_filter_chroma_block(
-                            &mut ref_out,
-                            &params,
-                            |x, y| {
-                                let cx = (x - (origin_x as isize - R as isize))
-                                    .clamp(0, cpw as isize - 1)
-                                    as usize;
-                                let cy = (y - (origin_y as isize - R as isize))
-                                    .clamp(0, cph as isize - 1)
-                                    as usize;
-                                crows[cy][cx]
-                            },
-                            |x, y| {
-                                let lx = (x - luma_origin_x).clamp(0, lpw as isize - 1) as usize;
-                                let ly = (y - luma_origin_y).clamp(0, lph as isize - 1) as usize;
-                                lrows[ly][lx]
-                            },
-                        )
-                        .unwrap();
+                        reference_chroma(&mut ref_out, &params, &crows, &lrows);
                         wiener_ns_filter_chroma_block_padded_into(
                             &mut got_out,
                             &params,

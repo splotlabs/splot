@@ -526,6 +526,7 @@ impl<'a, T: ReconSample> IntraBlockFrame<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::intra_ibp_dc_oracle::spec_dc;
     use crate::reconstruct::reconstruct_add_residual;
     use crate::{DecodedFrameInfo, OutputIndex, PixelFormat, PlaneSize};
 
@@ -769,9 +770,7 @@ mod tests {
         assert_eq!(overhang, None);
     }
 
-    fn dc_in_frame_matches_the_edge_kernels<T: ReconSample + PartialEq + core::fmt::Debug>(
-        bit_depth: BitDepth,
-    ) {
+    fn dc_in_frame_matches_spec<T: ReconSample>(bit_depth: BitDepth) {
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);
         let span = u64::from(bit_depth.max_sample()) + 1;
         let mut ws = workspace(bit_depth, 136, 136, T::default());
@@ -794,22 +793,7 @@ mod tests {
                                 stored.left_samples().filter(|_| edges[0]),
                                 stored.above_samples().filter(|_| edges[1]),
                             );
-                            let mut pred = vec![T::default(); size.sample_count()];
-                            if ibp {
-                                crate::intra_ibp_dc::predict_intra_ibp_dc_rect_into(
-                                    bit_depth,
-                                    size,
-                                    dc_edges,
-                                    &mut pred,
-                                    size.width(),
-                                )
-                                .unwrap();
-                            } else {
-                                pred.fill(
-                                    crate::predict_intra_dc_rect_value(bit_depth, size, dc_edges)
-                                        .unwrap(),
-                                );
-                            }
+                            let pred = spec_dc(bit_depth, size, dc_edges, ibp);
                             ws.with_intra_block_frame(PlaneId::Y, x, y, size, |frame| {
                                 frame.predict_dc_with(
                                     crate::test_backend(),
@@ -824,7 +808,9 @@ mod tests {
                             for (i, &value) in pred.iter().enumerate() {
                                 let (px, py) = (x + i % size.width(), y + i / size.width());
                                 assert_eq!(
-                                    ws.reconstructed_sample(PlaneId::Y, px, py).unwrap(),
+                                    ws.reconstructed_sample(PlaneId::Y, px, py)
+                                        .unwrap()
+                                        .to_u16(),
                                     value,
                                     "{size:?} at ({x}, {y}) {edges:?} ibp {ibp}"
                                 );
@@ -837,8 +823,8 @@ mod tests {
     }
 
     #[test]
-    fn dc_in_frame_matches_the_edge_kernels_at_both_depths() {
-        dc_in_frame_matches_the_edge_kernels::<u8>(BitDepth::Eight);
-        dc_in_frame_matches_the_edge_kernels::<u16>(BitDepth::Ten);
+    fn dc_in_frame_matches_spec_at_both_depths() {
+        dc_in_frame_matches_spec::<u8>(BitDepth::Eight);
+        dc_in_frame_matches_spec::<u16>(BitDepth::Ten);
     }
 }

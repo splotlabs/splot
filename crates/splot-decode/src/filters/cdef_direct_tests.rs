@@ -908,21 +908,42 @@ fn segment_path_matches_per_block_path_on(spread: usize) {
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_flat() {
-    use crate::kernel_timing::measure;
+    use crate::kernel_timing::{KernelSource, fingerprint};
     use std::hint::black_box;
 
     fn window<T: ReconSample>(frame: &CurrentFrameWorkspace<T>, depth: &str, pattern: &str) {
         let plane = FramePlane::new(frame, PlaneId::Y).unwrap();
-        let backend = crate::kernel_backend::selected_backend().backend();
-        measure(&format!("cdef/flat-window/{depth}/{pattern}"), || {
-            black_box(flat_window::<T, 64, 8>(
-                backend,
-                black_box(plane),
-                (64, 8),
-                (0, 0),
-                (144, 24),
-            ));
-        });
+        let resolved = crate::kernel_backend::policy_and_backend().1;
+        let backend = resolved.backend();
+        let label = format!("cdef/flat-window/{depth}/{pattern}");
+        let descriptor = format!(
+            r#"{{"version":1,"operation":"cdef.flat-window","shape":[64,8],"source_stride":{},"origin":[64,8],"tap_reach":2,"sample_type":"{}","bit_depth":{depth},"pattern":"{pattern}","samples_per_call":816,"parity":true}}"#,
+            plane.stride(),
+            T::TYPE_NAME
+        );
+        let id = format!("cdef.holds-value.{}.{}", T::TYPE_NAME, backend.kind());
+        crate::test_support::check_kernel(
+            &label,
+            &descriptor,
+            fingerprint(
+                plane
+                    .samples()
+                    .iter()
+                    .flat_map(|x| x.to_u16().to_le_bytes()),
+            ),
+            (&id, KernelSource::generic(backend.kind().as_str()), true),
+            &mut (),
+            |()| flat_window::<T, 64, 8>(backend, black_box(plane), (64, 8), (0, 0), (144, 24)),
+            |(), got| {
+                let first = plane.row(6).unwrap()[62].to_u16();
+                let flat = (6..18).all(|y| {
+                    plane.row(y).unwrap()[62..130]
+                        .iter()
+                        .all(|x| x.to_u16() == first)
+                });
+                assert_eq!(got, flat.then_some(first), "{label}");
+            },
+        );
     }
     for (pattern, spike) in [("flat", None), ("late-spike", Some((129, 17)))] {
         let mut frame = yuv420_workspace(144, 24, 90);
@@ -950,10 +971,11 @@ fn measure_padded_flat<
 >(
     layout: &str,
 ) {
-    use crate::kernel_timing::measure;
+    use crate::kernel_timing::{KernelSource, fingerprint};
     use std::hint::black_box;
 
-    let backend = crate::kernel_backend::selected_backend().backend();
+    let resolved = crate::kernel_backend::policy_and_backend().1;
+    let backend = resolved.backend();
     let mut pad = [u16::MAX; CDEF_PADDED_AREA];
     for row in pad.chunks_exact_mut(STRIDE).take(ROWS) {
         for (x, sample) in row[..WIDTH].iter_mut().enumerate() {
@@ -974,17 +996,28 @@ fn measure_padded_flat<
         let run = || {
             window_flat::<STRIDE, ROWS, WIDTH, PLANES, CDEF_PADDED_AREA>(backend, black_box(&pad))
         };
-        assert_eq!(run(), expected);
-        measure(&format!("cdef/padded-flat/10/{layout}/{pattern}"), || {
-            black_box(run());
-        });
+        let label = format!("cdef/padded-flat/10/{layout}/{pattern}");
+        let descriptor = format!(
+            r#"{{"version":1,"operation":"cdef.padded-flat","bit_depth":10,"shape":[{WIDTH},{ROWS}],"stride":{STRIDE},"planes":{PLANES},"pattern":"{pattern}","samples_per_call":{},"parity":true}}"#,
+            WIDTH * ROWS
+        );
+        let id = format!("cdef.window-flat.{layout}.{}", backend.kind());
+        crate::test_support::check_kernel(
+            &label,
+            &descriptor,
+            fingerprint(pad.iter().flat_map(|x| x.to_le_bytes())),
+            (&id, KernelSource::generic(backend.kind().as_str()), true),
+            &mut (),
+            |()| run(),
+            |(), got| assert_eq!(got, expected, "{label}"),
+        );
     }
 }
 
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_chroma_gather() {
-    use crate::kernel_timing::measure;
+    use crate::kernel_timing::{KernelSource, fingerprint};
     use std::hint::black_box;
 
     fn gather<T: ReconSample>(max: u16) {
@@ -994,20 +1027,83 @@ fn kernel_timing_chroma_gather() {
                 .collect()
         };
         let (u, v) = (samples(0), samples(131));
-        let mut pad = [0; CDEF_PADDED_AREA];
-        let backend = crate::kernel_backend::selected_backend().backend();
-        measure(&format!("cdef/chroma-gather/{max}"), || {
-            gather_chroma_pair(
-                backend,
-                black_box(&u),
-                black_box(&v),
-                3,
-                16,
-                black_box(&mut pad),
-            )
-            .unwrap();
-        });
+        let resolved = crate::kernel_backend::policy_and_backend().1;
+        let backend = resolved.backend();
+        for (base, suffix) in [(3, ""), (8, "/right-edge")] {
+            let label = format!("cdef/chroma-gather/{max}{suffix}");
+            let mut pad = [u16::MAX; CDEF_PADDED_AREA];
+            let descriptor = format!(
+                r#"{{"version":1,"operation":"cdef.chroma-pair-gather","bit_depth":{},"shape":[8,8],"source_stride":16,"offset":{base},"output_stride":{CDEF_PAIR_STRIDE},"sample_type":"{}","pattern":"linear-97","samples_per_call":128,"parity":true}}"#,
+                if max == 255 { 8 } else { 10 },
+                T::TYPE_NAME
+            );
+            let id = format!("cdef.zip-chroma.{}.{}", T::TYPE_NAME, backend.kind());
+            crate::test_support::check_kernel(
+                &label,
+                &descriptor,
+                fingerprint(
+                    u.iter()
+                        .chain(&v)
+                        .flat_map(|x| x.to_u16().to_le_bytes())
+                        .chain(pad.iter().flat_map(|x| x.to_le_bytes())),
+                ),
+                (&id, KernelSource::generic(backend.kind().as_str()), true),
+                &mut pad,
+                |pad| {
+                    gather_chroma_pair(backend, black_box(&u), black_box(&v), base, 16, pad)
+                        .unwrap();
+                },
+                |pad, ()| {
+                    let mut expected = [u16::MAX; CDEF_PADDED_AREA];
+                    for y in 0..8 {
+                        for x in 0..8 {
+                            let j = y * CDEF_PAIR_STRIDE + 2 * x;
+                            expected[j] = u[y * 16 + base + x].to_u16();
+                            expected[j + 1] = v[y * 16 + base + x].to_u16();
+                        }
+                    }
+                    assert_eq!(*pad, expected, "{label}");
+                },
+            );
+        }
     }
+    fn clipped<T: ReconSample>(frame: &CurrentFrameWorkspace<T>, depth: u8) {
+        let plane = FramePlane::new(frame, PlaneId::U).unwrap();
+        let label = format!("cdef/chroma-gather/{depth}bit/clipped");
+        let mut pad = [u16::MAX; CDEF_PADDED_AREA];
+        let descriptor = format!(
+            r#"{{"version":1,"operation":"cdef.boundary-pad","bit_depth":{depth},"shape":[4,4],"source_stride":{},"origin":[0,0],"bounds":[0,0,4,4],"output_stride":{CDEF_PADDED_SIDE},"samples_per_call":16,"parity":true}}"#,
+            plane.stride()
+        );
+        let id = format!("cdef.boundary-pad.{}", T::TYPE_NAME);
+        crate::test_support::check_kernel(
+            &label,
+            &descriptor,
+            fingerprint(
+                plane
+                    .samples()
+                    .iter()
+                    .flat_map(|x| x.to_u16().to_le_bytes())
+                    .chain(pad.iter().flat_map(|x| x.to_le_bytes())),
+            ),
+            (&id, crate::kernel_timing::KernelSource::Scalar, false),
+            &mut pad,
+            |pad| gather_boundary_pad(black_box(plane), pad, 0, 0, 4, 4, 0, 0, 4, 4).unwrap(),
+            |pad, ()| {
+                let mut expected = [u16::MAX; CDEF_PADDED_AREA];
+                expected[..CDEF_PADDED_SIDE * CDEF_PADDED_SIDE].fill(CDEF_UNAVAILABLE);
+                for y in 0..4 {
+                    for x in 0..4 {
+                        expected[(y + 2) * CDEF_PADDED_SIDE + x + 2] =
+                            plane.row(y).unwrap()[x].to_u16();
+                    }
+                }
+                assert_eq!(pad, &expected, "{label}");
+            },
+        );
+    }
+    clipped(&yuv420_workspace(16, 16, 73), 8);
+    clipped(&patterned_10bit_workspace(PixelFormat::Yuv420, 16, 16), 10);
     gather::<u8>(255);
     gather::<u16>(1023);
 }

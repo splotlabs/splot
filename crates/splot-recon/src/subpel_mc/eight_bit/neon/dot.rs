@@ -12,10 +12,16 @@ use super::{ByteOut, Compound, Programs, Strip, Strips, Windows};
 use core::arch::aarch64::{int8x16_t, int32x4_t, uint8x16_t};
 use fearless_simd::Neon;
 
-pub(super) trait Job {
+pub(in crate::subpel_mc) trait Job {
     type Output;
 
+    #[cfg(test)]
+    const CALLABLE: &'static str;
+
     fn usdot_wins(&self) -> bool;
+
+    #[cfg(test)]
+    fn direct_rank(&self) -> u8;
 
     fn mla(self, t: Neon) -> Self::Output;
 
@@ -24,38 +30,239 @@ pub(super) trait Job {
     unsafe fn usdot(self, t: Neon) -> Self::Output; // SAFETY: caller verified i8mm.
 }
 
-#[allow(clippy::inline_always, reason = "one dispatch per kernel call")]
-#[inline(always)]
-pub(super) fn run<J: Job>(t: Neon, job: J) -> J::Output {
-    dispatch(
-        t,
-        job,
-        #[cfg(test)]
-        |_| (),
-    )
-}
+mod selection {
+    use super::{Job, families};
+    use fearless_simd::Neon;
 
-#[allow(clippy::inline_always, reason = "one dispatch per kernel call")]
-#[inline(always)]
-fn dispatch<J: Job>(t: Neon, job: J, #[cfg(test)] observe: impl FnOnce(&'static str)) -> J::Output {
-    if !std::arch::is_aarch64_feature_detected!("dotprod") || families() == 0 {
-        #[cfg(test)]
-        observe("mla");
-        return job.mla(t);
+    #[inline(always)]
+    #[expect(clippy::inline_always, reason = "one dispatch per kernel call")]
+    pub(in crate::subpel_mc) fn run<J: Job>(t: Neon, job: J) -> J::Output {
+        select(families(), || job.usdot_wins()).run(t, job)
     }
-    let i8mm = job.usdot_wins() && std::arch::is_aarch64_feature_detected!("i8mm");
-    // SAFETY: the CPU has `FEAT_DotProd`, and with `i8mm` `FEAT_I8MM`, detected above.
-    unsafe {
-        if i8mm && families() > 1 {
-            #[cfg(test)]
-            observe("usdot");
-            job.usdot(t)
+
+    struct SelectedFamily(Family);
+
+    #[inline(always)]
+    #[expect(clippy::inline_always, reason = "one dispatch per kernel call")]
+    fn select(cap: u8, usdot_wins: impl FnOnce() -> bool) -> SelectedFamily {
+        let family = if !std::arch::is_aarch64_feature_detected!("dotprod") || cap == 0 {
+            Family::Mla
+        } else if usdot_wins() && std::arch::is_aarch64_feature_detected!("i8mm") && cap > 1 {
+            Family::Usdot
         } else {
+            Family::Sdot
+        };
+        SelectedFamily(family)
+    }
+
+    #[cfg(test)]
+    #[derive(Clone, Copy)]
+    pub(in crate::subpel_mc) struct NeonFamilyDecl {
+        pub(in crate::subpel_mc) cap: u8,
+        pub(in crate::subpel_mc) variant: &'static str,
+        pub(in crate::subpel_mc) isa: &'static str,
+        pub(in crate::subpel_mc) required_features: &'static [&'static str],
+        pub(in crate::subpel_mc) constraints: &'static str,
+    }
+
+    macro_rules! declare_neon_families {
+        (
+            shared: {
+                variant: $shared_variant:literal,
+                isa: $shared_isa:literal,
+                features: [$($shared_feat:literal),+ $(,)?],
+                constraints: $shared_constraints:literal $(,)?
+            },
+            families: [
+                $(
+                    $name:ident => {
+                        cap: $cap:literal,
+                        variant: $variant:literal,
+                        isa: $isa:literal,
+                        features: [$($feat:literal),+ $(,)?],
+                        constraints: $constraints:literal,
+                        method: $method:ident $(,)?
+                    }
+                ),+ $(,)?
+            ]
+        ) => {
+            #[derive(Clone, Copy, Eq, PartialEq)]
+            enum Family {
+                $($name,)+
+            }
+
+            impl SelectedFamily {
+                #[inline(always)]
+                #[allow(clippy::inline_always, reason = "keep direct calls to each job method")]
+                fn run<J: Job>(&self, t: Neon, job: J) -> J::Output {
+                    // SAFETY: select checks the CPU features before production or direct test use.
+                    unsafe {
+                        match self.0 {
+                            $(Family::$name => job.$method(t),)+
+                        }
+                    }
+                }
+            }
+
             #[cfg(test)]
-            observe("sdot");
-            job.sdot(t)
+            pub(in crate::subpel_mc) const NEON_SHARED_FAMILY: NeonFamilyDecl = NeonFamilyDecl {
+                cap: 0,
+                variant: $shared_variant,
+                isa: $shared_isa,
+                required_features: &[$($shared_feat),+],
+                constraints: $shared_constraints,
+            };
+
+            #[cfg(test)]
+            pub(in crate::subpel_mc) const NEON_FAMILIES: &[NeonFamilyDecl] = &[
+                $(
+                    NeonFamilyDecl {
+                        cap: $cap,
+                        variant: $variant,
+                        isa: $isa,
+                        required_features: &[$($feat),+],
+                        constraints: $constraints,
+                    },
+                )+
+            ];
+
+            #[cfg(test)]
+            impl<const CAP: u8> DirectFamily<CAP> {
+                const FAMILY: Family = [$(Family::$name),+][CAP as usize];
+            }
+
+            #[cfg(test)]
+            fn info_for<J: Job>(job: &J, family: Family) -> FamilyInfo {
+                let (variant, isa) = if job.direct_rank() == 0 {
+                    ($shared_variant, $shared_isa)
+                } else {
+                    match family {
+                        $(Family::$name => ($variant, $isa),)+
+                    }
+                };
+                FamilyInfo {
+                    callable: J::CALLABLE,
+                    variant,
+                    isa,
+                }
+            }
+
+            #[cfg(test)]
+            macro_rules! for_each_registered {
+                ($job:expr, |$info:ident, $family:ident| $body:block) => {{
+                    let job = $job;
+                    $(if let Some(($family, $info)) =
+                        $crate::subpel_mc::eight_bit::neon::dot::DirectFamily::<$cap>::admit(job)
+                    {
+                        $body
+                    })+
+                }};
+            }
+        };
+    }
+
+    declare_neon_families! {
+        shared: {
+            variant: "shared",
+            isa: "neon",
+            features: ["neon"],
+            constraints: "vertical-only byte motion; shared across dot families",
+        },
+        families: [
+            Mla => {
+                cap: 0,
+                variant: "mla",
+                isa: "neon",
+                features: ["neon"],
+                constraints: "horizontal filtered byte motion; fallback without dotprod",
+                method: mla,
+            },
+            Sdot => {
+                cap: 1,
+                variant: "sdot",
+                isa: "neon+dotprod",
+                features: ["neon", "dotprod"],
+                constraints: "horizontal filtered byte motion; dotprod baseline",
+                method: sdot,
+            },
+            Usdot => {
+                cap: 2,
+                variant: "usdot",
+                isa: "neon+dotprod+i8mm",
+                features: ["neon", "dotprod", "i8mm"],
+                constraints: "direct: horizontal filtered w>=8; production prefers w>=8 strips/programs, w>=16 compound, 8x8 2d windows",
+                method: usdot,
+            },
+        ]
+    }
+
+    #[cfg(test)]
+    #[allow(
+        clippy::single_component_path_imports,
+        reason = "re-export macro from selection module"
+    )]
+    pub(in crate::subpel_mc) use for_each_registered;
+
+    #[cfg(test)]
+    #[derive(Clone, Copy)]
+    pub(in crate::subpel_mc) struct FamilyInfo {
+        callable: &'static str,
+        pub(in crate::subpel_mc) variant: &'static str,
+        pub(in crate::subpel_mc) isa: &'static str,
+    }
+
+    #[cfg(test)]
+    impl FamilyInfo {
+        pub(in crate::subpel_mc) fn implementation(self) -> String {
+            format!("{}.{}", self.callable, self.variant)
         }
     }
+
+    #[cfg(test)]
+    pub(in crate::subpel_mc) struct DirectFamily<const CAP: u8>(());
+
+    #[cfg(test)]
+    impl<const CAP: u8> DirectFamily<CAP> {
+        pub(in crate::subpel_mc) fn admit(job: &impl Job) -> Option<(Self, FamilyInfo)> {
+            (CAP <= job.direct_rank() && select(CAP, || true).0 == Self::FAMILY)
+                .then(|| (Self(()), info_for(job, Self::FAMILY)))
+        }
+
+        #[inline]
+        #[expect(
+            clippy::unused_self,
+            reason = "the receiver proves CPU feature admission"
+        )]
+        pub(in crate::subpel_mc) fn run<J: Job>(&self, t: Neon, job: J) -> J::Output {
+            SelectedFamily(Self::FAMILY).run(t, job)
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::subpel_mc) fn family_info(job: &impl Job) -> FamilyInfo {
+        info_for(job, select(families(), || job.usdot_wins()).0)
+    }
+}
+pub(super) use selection::run;
+#[cfg(test)]
+pub(in crate::subpel_mc) use selection::{
+    DirectFamily, FamilyInfo, NEON_FAMILIES, NEON_SHARED_FAMILY, family_info, for_each_registered,
+};
+
+#[cfg(test)]
+fn rank(w: usize, horizontal: bool) -> u8 {
+    if !horizontal {
+        0
+    } else if w == 4 {
+        1
+    } else {
+        2
+    }
+}
+
+#[cfg(test)]
+fn block_rank(block: &super::Block<'_, u8>) -> u8 {
+    rank(block.w, block.horizontal.is_some())
 }
 
 #[inline]
@@ -82,9 +289,17 @@ pub(super) fn usdot_lane<const L: usize>(
 impl<O: ByteOut> Job for Strip<'_, '_, O> {
     type Output = ();
 
+    #[cfg(test)]
+    const CALLABLE: &'static str = "subpel.byte.neon";
+
     #[inline]
     fn usdot_wins(&self) -> bool {
         self.0.horizontal.is_some() && self.0.w >= 8
+    }
+
+    #[cfg(test)]
+    fn direct_rank(&self) -> u8 {
+        block_rank(self.0)
     }
 
     #[inline]
@@ -108,9 +323,17 @@ impl<O: ByteOut> Job for Strip<'_, '_, O> {
 impl<O: ByteOut> Job for Strips<'_, '_, O> {
     type Output = ();
 
+    #[cfg(test)]
+    const CALLABLE: &'static str = "subpel.paired-put.neon";
+
     #[inline]
     fn usdot_wins(&self) -> bool {
         self.0[0].usdot_wins()
+    }
+
+    #[cfg(test)]
+    fn direct_rank(&self) -> u8 {
+        self.0[0].direct_rank().max(self.0[1].direct_rank())
     }
 
     #[inline]
@@ -140,9 +363,26 @@ impl<O: ByteOut> Job for Strips<'_, '_, O> {
 impl<const CELL: bool, const P: usize> Job for Compound<'_, '_, CELL, P> {
     type Output = ();
 
+    #[cfg(test)]
+    const CALLABLE: &'static str = if CELL {
+        "subpel.compound-cell.neon"
+    } else {
+        "subpel.compound-strips.neon"
+    };
+
     #[inline]
     fn usdot_wins(&self) -> bool {
         self.0[0][0].w >= 16 && self.0[0][0].horizontal.is_some()
+    }
+
+    #[cfg(test)]
+    fn direct_rank(&self) -> u8 {
+        self.0
+            .iter()
+            .flatten()
+            .map(|block| block_rank(block))
+            .max()
+            .unwrap_or(0)
     }
 
     #[inline]
@@ -183,11 +423,23 @@ impl<const CELL: bool, const P: usize> Job for Compound<'_, '_, CELL, P> {
 impl Job for Windows<'_, '_> {
     type Output = bool;
 
+    #[cfg(test)]
+    const CALLABLE: &'static str = "subpel.cell-windows.neon";
+
     #[inline]
     fn usdot_wins(&self) -> bool {
         self.1
             .iter()
             .all(|window| window.w == 8 && window.horizontal.is_some() && window.vertical.is_some())
+    }
+
+    #[cfg(test)]
+    fn direct_rank(&self) -> u8 {
+        self.1
+            .iter()
+            .map(|window| rank(usize::from(window.w), window.horizontal.is_some()))
+            .max()
+            .unwrap_or(0)
     }
 
     #[inline]
@@ -219,9 +471,28 @@ impl Job for Windows<'_, '_> {
 impl Job for Programs<'_, '_> {
     type Output = ();
 
+    #[cfg(test)]
+    const CALLABLE: &'static str = "subpel.cell-program.neon";
+
     #[inline]
     fn usdot_wins(&self) -> bool {
         self.1 == 8
+    }
+
+    #[cfg(test)]
+    fn direct_rank(&self) -> u8 {
+        let w = self.1;
+        let filter = self.0.filter;
+        rank(
+            w,
+            self.0.cells.iter().any(|(_, placements)| {
+                placements.iter().any(|&(start, _)| {
+                    super::Window::of_filters([filter; 2], w, w, start)
+                        .horizontal
+                        .is_some()
+                })
+            }),
+        )
     }
 
     #[inline]
@@ -285,11 +556,53 @@ const fn families() -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Strip, dispatch, families, with_family_cap};
-    use crate::subpel_mc::{InterpolationFilter, block::Window, rows::Put};
+    use super::super::{Put, Strip, put};
+    use super::{
+        Job, NEON_FAMILIES, NEON_SHARED_FAMILY, Neon, families, family_info, for_each_registered,
+        run, with_family_cap,
+    };
+    use crate::subpel_mc::{InterpolationFilter, block::Window};
+
+    struct FamilyProbe<'a, J>(&'a J);
+
+    impl<J: Job> Job for FamilyProbe<'_, J> {
+        type Output = &'static str;
+        const CALLABLE: &'static str = J::CALLABLE;
+
+        fn usdot_wins(&self) -> bool {
+            self.0.usdot_wins()
+        }
+
+        fn direct_rank(&self) -> u8 {
+            self.0.direct_rank()
+        }
+
+        fn mla(self, _: Neon) -> Self::Output {
+            "mla"
+        }
+
+        /// Safety: The probe returns a label and executes no SDOT instruction.
+        unsafe fn sdot(self, _: Neon) -> Self::Output {
+            "sdot"
+        }
+
+        /// Safety: The probe returns a label and executes no USDOT instruction.
+        unsafe fn usdot(self, _: Neon) -> Self::Output {
+            "usdot"
+        }
+    }
 
     #[test]
     fn neon_dot_family_dispatch() {
+        assert!(!NEON_SHARED_FAMILY.required_features.is_empty());
+        assert!(!NEON_SHARED_FAMILY.constraints.is_empty());
+        for (index, decl) in NEON_FAMILIES.iter().enumerate() {
+            assert_eq!(usize::from(decl.cap), index);
+            assert!(!decl.variant.is_empty());
+            assert!(!decl.isa.is_empty());
+            assert!(!decl.required_features.is_empty());
+            assert!(!decl.constraints.is_empty());
+        }
         let backend = crate::test_backend();
         let neon = backend.neon_token().unwrap();
         let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
@@ -300,6 +613,13 @@ mod tests {
             let window = Window::new(InterpolationFilter::EightTap, 8, 8, start);
             let block = window.block(&samples, 32, 0);
             let mut reference = [0; 64];
+            let job = &Strip(
+                &block,
+                &mut Put::<u8> {
+                    output: &mut [],
+                    stride: 8,
+                },
+            );
             for (cap, requested) in [(0, "mla"), (1, "sdot"), (2, "usdot")] {
                 let expected = match (cap, dotprod, i8mm, shape) {
                     (0, _, _, _) | (_, false, _, _) => "mla",
@@ -307,18 +627,20 @@ mod tests {
                     _ => "sdot",
                 };
                 let mut output = [0_u8; 64];
-                let mut observed = None;
-                with_family_cap(cap, || {
-                    let mut put = Put {
-                        output: &mut output,
-                        stride: 8,
-                    };
-                    dispatch(neon, Strip(&block, &mut put), |family| {
-                        observed = Some(family);
-                    });
+                let (selected, info) = with_family_cap(cap, || {
+                    assert!(put(neon, &block, &mut output, 8));
+                    (run(neon, FamilyProbe(job)), family_info(job))
                 });
-                let observed = observed.unwrap();
-                assert_eq!(observed, expected);
+                let family = info.variant;
+                assert_eq!(selected, expected);
+                assert_eq!(
+                    family,
+                    if shape == "vertical" {
+                        "shared"
+                    } else {
+                        expected
+                    }
+                );
                 assert_eq!(families(), saved);
                 if cap == 0 {
                     assert!(output.iter().any(|&pixel| pixel != 0));
@@ -326,11 +648,35 @@ mod tests {
                 }
                 assert_eq!(output, reference);
                 println!(
-                    "backend={} shape={shape} cap={cap} requested_max={requested} observed_dispatch={observed} fallback={} dotprod={dotprod} i8mm={i8mm}",
+                    "backend={} shape={shape} cap={cap} requested_max={requested} selected_family={selected} implementation_family={family} fallback={} dotprod={dotprod} i8mm={i8mm}",
                     backend.kind().as_str(),
-                    observed != requested,
+                    selected != requested,
                 );
             }
+            let mut available = Vec::new();
+            for_each_registered!(job, |info, family| {
+                let mut output = [0; 64];
+                family.run(
+                    neon,
+                    Strip(
+                        &block,
+                        &mut Put {
+                            output: &mut output,
+                            stride: 8,
+                        },
+                    ),
+                );
+                assert_eq!(output, reference);
+                let implementation = info.implementation();
+                assert_eq!(implementation, format!("subpel.byte.neon.{}", info.variant));
+                assert!(!available.contains(&implementation));
+                available.push(implementation);
+            });
+            assert_eq!(
+                available.len(),
+                1 + usize::from(dotprod && shape == "horizontal")
+                    + usize::from(dotprod && i8mm && shape == "horizontal")
+            );
         }
     }
 }

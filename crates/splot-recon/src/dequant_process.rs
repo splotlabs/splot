@@ -552,7 +552,7 @@ mod tests {
 
     #[test]
     fn lane_groups_match_the_per_coefficient_reference() {
-        let selected = crate::kernel_backend::selected_backend().backend();
+        let selected = crate::kernel_backend::policy_and_backend().1.backend();
         let mut backends = vec![selected];
         if let Ok(sse2) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Sse2)
             && sse2.backend() != selected

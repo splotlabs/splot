@@ -668,6 +668,162 @@ fn add_residual_lanes<S: Simd, const LANES: usize>(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    #[ignore = "isolated kernel timing"]
+    fn kernel_timing_strided_residual() {
+        use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+        use splot_core::simd::{ResolvedBackend, SimdPolicy};
+        use std::hint::black_box;
+
+        fn case<T: ReconSample>(
+            depth: BitDepth,
+            (policy, resolved): (SimdPolicy, ResolvedBackend),
+        ) {
+            const SIDE: usize = 64;
+            const STRIDE: usize = 73;
+            const OFFSET: usize = STRIDE + 3;
+            let max = depth.max_sample();
+            let samples = SIDE * SIDE;
+            let prediction: Vec<T> = (0..samples)
+                .map(|i| T::try_from_u16((i as u16 * 13 + 19) & max).unwrap())
+                .collect();
+            let residual: Vec<_> = (0..samples)
+                .map(|i| [i32::MIN, -257, -11, 0, 29, 255, 701, i32::MAX][i % 8])
+                .collect();
+            let mut expected = vec![max; STRIDE * (SIDE + 2)];
+            let mut out = vec![T::try_from_u16(max).unwrap(); expected.len()];
+            for (i, (&prediction, &delta)) in prediction.iter().zip(&residual).enumerate() {
+                let at = OFFSET + (i / SIDE) * STRIDE + i % SIDE;
+                expected[at] = (i64::from(prediction.to_u16()) + i64::from(delta))
+                    .clamp(0, i64::from(max)) as u16;
+                out[at] = T::try_from_u16(expected[at] ^ 1).unwrap();
+            }
+            let id = format!("recon/residual_strided/{}bit/64x64", depth.bits());
+            let descriptor = format!(
+                r#"{{"version":1,"parity":true,"bit_depth":{},"shape":[{SIDE},{SIDE}],"source_stride":{SIDE},"destination_stride":{STRIDE},"destination_offset":{OFFSET},"output_guard":{max},"pixels_per_call":{samples}}}"#,
+                depth.bits(),
+            );
+            let fixture = Fixture {
+                workload_id: &id,
+                descriptor: &descriptor,
+                input_fingerprint: fingerprint(
+                    prediction
+                        .iter()
+                        .flat_map(|x| x.to_u16().to_le_bytes())
+                        .chain(residual.iter().flat_map(|x| x.to_le_bytes())),
+                ),
+                requested_policy: policy.as_str(),
+                resolved_backend: resolved.name(),
+                implementation: if T::u8_slice(&prediction).is_some() {
+                    "residual.strided-byte"
+                } else {
+                    "residual.strided-word"
+                },
+                source: KernelSource::Composite,
+                production_dispatch: true,
+            };
+            checked_case(
+                &id,
+                &fixture,
+                &mut out,
+                |out| {
+                    add_block_residual_into_rows_with(
+                        resolved.backend(),
+                        black_box(&prediction),
+                        black_box(&residual),
+                        depth,
+                        &mut out[OFFSET..],
+                        STRIDE,
+                        SIDE,
+                        SIDE,
+                    )
+                },
+                |out, result| {
+                    result.unwrap();
+                    assert!(out.iter().map(|x| x.to_u16()).eq(expected.iter().copied()));
+                },
+            );
+        }
+
+        let selection = crate::kernel_backend::policy_and_backend();
+        case::<u8>(BitDepth::Eight, selection);
+        case::<u16>(BitDepth::Ten, selection);
+    }
+
+    #[test]
+    #[ignore = "isolated kernel timing"]
+    fn kernel_timing_clip_add_bytes() {
+        use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+        use splot_core::simd::{ResolvedBackend, SimdPolicy};
+        use std::hint::black_box;
+
+        fn lanes<const N: usize>((policy, host): (SimdPolicy, ResolvedBackend)) {
+            let prediction: [u8; N] = std::array::from_fn(|i| (17 * i + 37) as u8);
+            let residual: [i32; N] =
+                std::array::from_fn(|i| [i32::MIN, -257, -11, 0, 29, 255, 701, i32::MAX][i % 8]);
+            let expected: [u8; N] = std::array::from_fn(|i| {
+                (i64::from(prediction[i]) + i64::from(residual[i])).clamp(0, 255) as u8
+            });
+            let id = format!("recon/clip_add_bytes/8bit/{N}");
+            let descriptor = format!(
+                r#"{{"version":1,"parity":true,"bit_depth":8,"pixels_per_call":{N},"output":"returned-array"}}"#
+            );
+            #[cfg(target_arch = "x86_64")]
+            let avx2 = host.backend().avx2_token();
+            #[cfg(not(target_arch = "x86_64"))]
+            let avx2: Option<()> = None;
+            splot_core::with_simd!(host.backend(), simd => {
+                for (variant, token) in [("generic", None), ("native", avx2)] {
+                    if variant == "native" && token.is_none() {
+                        continue;
+                    }
+                    let source = if token.is_some() {
+                        KernelSource::NativeSimd("avx2")
+                    } else {
+                        KernelSource::generic(host.backend().kind().as_str())
+                    };
+                    let label = format!("{id}/{variant}");
+                    let implementation = format!(
+                        "residual.clip-add-u8x{N}.{variant}.{}",
+                        host.backend().kind()
+                    );
+                    let fixture = Fixture {
+                        workload_id: &id,
+                        descriptor: &descriptor,
+                        input_fingerprint: fingerprint(prediction.into_iter().chain(
+                            residual.iter().flat_map(|x| x.to_le_bytes()),
+                        )),
+                        requested_policy: policy.as_str(),
+                        resolved_backend: host.name(),
+                        implementation: &implementation,
+                        source,
+                        production_dispatch: false,
+                    };
+                    checked_case(
+                        &label,
+                        &fixture,
+                        &mut (),
+                        |()| {
+                            clip_add_u8(
+                                simd,
+                                #[cfg(target_arch = "x86_64")]
+                                token,
+                                black_box(&prediction),
+                                black_box(&residual),
+                                255,
+                            )
+                        },
+                        |(), output| assert_eq!(output, expected),
+                    );
+                }
+            });
+        }
+
+        let selection = crate::kernel_backend::policy_and_backend();
+        lanes::<8>(selection);
+        lanes::<16>(selection);
+    }
     use super::*;
 
     #[test]

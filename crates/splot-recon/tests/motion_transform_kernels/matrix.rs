@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use kernel_timing::{Fixture, fingerprint, measure_case, selected_case, verify_case};
+use kernel_timing::{Fixture, KernelSource, fingerprint, measure_case, selected_case, verify_case};
 
 const GUARD: u16 = 165;
 const ROTATING_BLOCKS: usize = 32;
@@ -152,11 +152,18 @@ fn rectangular_motion<T: ReconSample>(
                 .chain(&outputs)
                 .flat_map(|block| block.iter().flat_map(|v| v.to_u16().to_le_bytes())),
         );
+        let scope = if x < 0 { "clamped" } else { "interior" };
+        let implementation = format!(
+            "subpel.horizontal-bilinear-{scope}.{}.{}",
+            T::TYPE_NAME,
+            resolved.backend().kind()
+        );
         let fixture = Fixture {
             workload_id: &label,
             descriptor: &descriptor,
             input_fingerprint: fingerprint,
-            implementation: "unknown",
+            implementation: &implementation,
+            source: KernelSource::Composite,
             requested_policy: policy.as_str(),
             resolved_backend: resolved.name(),
             production_dispatch: true,
@@ -186,7 +193,7 @@ fn rectangular_motion<T: ReconSample>(
             continue;
         }
         let mut index = 0;
-        measure_case(&label, Some(&fixture), || {
+        measure_case(&label, &fixture, || {
             let _ = black_box(run(&views[index], &mut outputs[index]));
             index = (index + 1) & (blocks - 1);
         });
@@ -211,7 +218,6 @@ pub(super) fn transform_adds<T: ReconSample>(
 ) {
     let backend = resolved.backend();
     let log = w.ilog2();
-    let add = InverseTransformAdd::new(0, log, log, false).unwrap();
     let guard = T::try_from_u16(GUARD).unwrap();
     let mut dst = vec![guard; prediction.len() + 1];
     let mut scratch = [[0; 1024]; 2];
@@ -221,7 +227,8 @@ pub(super) fn transform_adds<T: ReconSample>(
     low_energy[1] = -3;
     low_energy[w] = 4;
     let saturated = vec![8192; coefficients.len()];
-    let cases = [
+    let row_saturated = vec![3500; coefficients.len()];
+    let dct_cases = [
         ("restore-prediction", &[][..], true),
         ("add-dc", &coefficients[..1], false),
         ("add-prefix", &coefficients[..=w], false),
@@ -229,15 +236,42 @@ pub(super) fn transform_adds<T: ReconSample>(
         ("add-sparse", &low_energy, false),
         ("add-zero", &[][..], false),
         ("add-saturation", &saturated, false),
+        ("add-row-saturation", &row_saturated, false),
     ];
-    for (name, quant, copy_only) in cases {
-        if name == "add-saturation" && (depth != BitDepth::Ten || w != 32) {
+    let primary_types = [
+        ("add-identity", 9, false),
+        ("add-adst", 3, false),
+        ("add-fdst", 6, false),
+        ("add-ddtx", 3, true),
+        ("add-fddt", 6, true),
+    ];
+    let cases = dct_cases
+        .into_iter()
+        .map(|(name, quant, copy)| (name, quant, copy, 0, false))
+        .chain(
+            primary_types
+                .into_iter()
+                .filter(|&(_, _, ddt)| w <= 16 && (!ddt || w != 4))
+                .map(|(name, ty, ddt)| (name, coefficients, false, ty, ddt)),
+        );
+    for (name, quant, copy_only, ty, ddt) in cases {
+        if matches!(name, "add-saturation" | "add-row-saturation")
+            && (depth != BitDepth::Ten || w != 32)
+        {
             continue;
         }
         let label = format!("transform/{}/{w}x{w}/{name}", depth.bits());
         if !check_only && !selected_case(&label) {
             continue;
         }
+        let add = InverseTransformAdd::new(ty, log, log, ddt).unwrap();
+        let params =
+            InverseTransform2dOuter::resolve(ty, log, log, ddt, false, depth, None).unwrap();
+        let transform = if ty == 0 {
+            "dct-dct"
+        } else {
+            name.strip_prefix("add-").unwrap()
+        };
         let reset_in_call = copy_only || !quant.is_empty();
         dst[..prediction.len()].copy_from_slice(prediction);
         let mut run = |dst: &mut [T]| {
@@ -276,7 +310,7 @@ pub(super) fn transform_adds<T: ReconSample>(
         let descriptor = format!(
             r#"{{"version":1,"operation":"inverse-transform-add","bit_depth":{},"shape":[{w},{w}],
             "strides":[{w}],"offsets":[0],"units":"samples","sample_bytes":{bytes},
-            "seed":{SAMPLE_SEED},"guard":{GUARD},"pattern":"{name}","transform":"dct-dct",
+            "seed":{SAMPLE_SEED},"guard":{GUARD},"pattern":"{name}","transform":"{transform}",
             "dc_quant":192,"ac_quant":224,"dq_denom":4,"coefficient_count":{},
             "mutable_state":"{state}","cache_mode":"repeated","logical_bytes_per_call":{logical_bytes},
             "copy_control":"transform/{}/{w}x{w}/restore-prediction","blocks_per_call":1,
@@ -298,7 +332,16 @@ pub(super) fn transform_adds<T: ReconSample>(
             workload_id: &label,
             descriptor: &descriptor,
             input_fingerprint: fingerprint,
-            implementation: if copy_only { "copy-only" } else { "unknown" },
+            implementation: if copy_only {
+                "copy-only"
+            } else {
+                "transform.add-with"
+            },
+            source: if copy_only {
+                KernelSource::Control
+            } else {
+                KernelSource::Composite
+            },
             requested_policy: policy.as_str(),
             resolved_backend: resolved.name(),
             production_dispatch: !copy_only,
@@ -319,10 +362,12 @@ pub(super) fn transform_adds<T: ReconSample>(
                         "{label}"
                     );
                 }
-                for (value, delta) in expected.iter_mut().zip(reference_dct(log, depth, &dequant)) {
-                    *value =
-                        (i32::from(*value) + delta).clamp(0, i32::from(depth.max_sample())) as u16;
-                }
+                transform_reference::add_samples(
+                    &mut expected,
+                    (0, w, w),
+                    depth.max_sample(),
+                    &residual::reference_outer(&params, &dequant),
+                );
             }
             if reset_in_call {
                 dst[..prediction.len()].fill(guard);
@@ -340,36 +385,10 @@ pub(super) fn transform_adds<T: ReconSample>(
         if verify_case(&label, &fixture, verify) {
             continue;
         }
-        measure_case(&label, Some(&fixture), || {
+        measure_case(&label, &fixture, || {
             black_box(run(&mut dst));
         });
     }
-}
-
-fn reference_dct(log: u32, depth: BitDepth, dequant: &[i32]) -> Vec<i32> {
-    let w = 1 << log;
-    let (row_shift, col_shift) = transform_shift(log, log).unwrap();
-    let dct = InverseTransform1dType::Dct;
-    let mut intermediate = vec![0; w * w];
-    for (input, output) in dequant
-        .chunks_exact(w)
-        .zip(intermediate.chunks_exact_mut(w))
-    {
-        inverse_transform_1d(input, dct, row_shift, false, depth, output).unwrap();
-    }
-
-    let (mut input, mut output) = ([0; 32], [0; 32]);
-    let mut residual = vec![0; w * w];
-    for col in 0..w {
-        for (value, row) in input.iter_mut().zip(intermediate.chunks_exact(w)) {
-            *value = row[col];
-        }
-        inverse_transform_1d(&input[..w], dct, col_shift, true, depth, &mut output[..w]).unwrap();
-        for (row, &value) in residual.chunks_exact_mut(w).zip(&output) {
-            row[col] = value;
-        }
-    }
-    residual
 }
 
 #[test]

@@ -25,10 +25,6 @@ pub(super) fn policy_and_backend() -> (SimdPolicy, ResolvedBackend) {
     resolved
 }
 
-pub(super) fn selected_backend() -> ResolvedBackend {
-    policy_and_backend().1
-}
-
 #[test]
 #[should_panic(expected = "is unavailable on this host")]
 fn unsupported_policy_stops_the_fixture() {

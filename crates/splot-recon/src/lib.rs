@@ -62,6 +62,8 @@ mod intra_directional_angle;
 mod intra_edge_filter;
 mod intra_ibp_angular;
 mod intra_ibp_dc;
+#[cfg(test)]
+mod intra_ibp_dc_oracle;
 mod intra_smooth;
 mod inverse_transform;
 mod inverse_transform_2d;
@@ -76,6 +78,9 @@ mod pc_wiener;
 mod plane;
 mod plane_buf;
 mod plane_pool;
+#[cfg(test)]
+#[path = "inverse_transform_reference_tests.rs"]
+mod transform_reference;
 pub use mhccp::{
     MHCCP_BITS, MhccpEdge, MhccpPredictor, PredictedSample, derive_mhccp_params_with,
     mul_fixed32_adapt,
@@ -85,6 +90,8 @@ pub use plane_pool::PlanePool;
 mod reconstruct;
 mod reconstruct_block;
 mod reference;
+#[cfg(test)]
+mod restoration_test_pattern;
 mod sample_range;
 pub use sample_range::{CheckedRows, SummedSample, sum_samples_with};
 mod secondary_transform;

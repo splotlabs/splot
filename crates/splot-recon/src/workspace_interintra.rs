@@ -11,10 +11,80 @@ use fearless_simd::{Simd, i32x4, i32x8, prelude::*, u8x16, u16x8, u32x8};
 use splot_core::simd::SimdBackend;
 
 #[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+enum BawpByteRows {
+    Four,
+    Eight,
+    Wide,
+}
+
+#[derive(Clone, Copy)]
+enum BawpKernel {
+    Generic(SimdBackend),
+    #[cfg(target_arch = "x86_64")]
+    Avx2(fearless_simd::Avx2, BawpByteRows),
+}
+
+macro_rules! with_bawp_kernel {
+    ($kernel:expr, $apply:ident => $body:expr) => {
+        match $kernel {
+            BawpKernel::Generic(backend) => splot_core::with_simd!(backend, simd => {
+                let $apply = |rows: &mut [_], geometry, model| -> $crate::Result<()> {
+                    apply_bawp_simd(simd, rows, geometry, model);
+                    Ok(())
+                };
+                $body
+            }),
+            #[cfg(target_arch = "x86_64")]
+            BawpKernel::Avx2(token, kind) => {
+                let $apply = |rows: &mut [_], (stride, width), (alpha, beta, _)| {
+                    apply_bawp_avx2(token, kind, rows, (stride, width), (alpha, beta))
+                };
+                $body
+            }
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline]
-fn can_use_bawp_u8_avx2(width: usize, height: usize, max_sample: i32) -> bool {
-    max_sample == 0xff
-        && (width.is_multiple_of(16) || matches!(width, 4 | 8) && height.is_multiple_of(16 / width))
+fn apply_bawp_avx2<T: ReconSample>(
+    token: fearless_simd::Avx2,
+    kind: BawpByteRows,
+    rows: &mut [T],
+    (stride, width): (usize, usize),
+    (alpha, beta): (i16, i32),
+) -> Result<()> {
+    let bytes = T::u8_slice_mut(rows).ok_or(ReconError::SampleTypeUnsupportedBitDepth {
+        sample_type: T::TYPE_NAME,
+        bit_depth: crate::BitDepth::Eight,
+    })?;
+    bawp_u8_avx2(token, bytes, stride, (width, kind), alpha, beta);
+    Ok(())
+}
+
+impl BawpKernel {
+    #[inline]
+    fn select<T: ReconSample>(backend: SimdBackend, width: usize, height: usize, max: i32) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if T::MAX_VALUE == 255
+            && max == 255
+            && let Some(token) = backend.avx2_token()
+        {
+            let rows = match width {
+                4 if height.is_multiple_of(4) => Some(BawpByteRows::Four),
+                8 if height.is_multiple_of(2) => Some(BawpByteRows::Eight),
+                _ if width.is_multiple_of(16) => Some(BawpByteRows::Wide),
+                _ => None,
+            };
+            if let Some(rows) = rows {
+                return Self::Avx2(token, rows);
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (width, height, max, T::MAX_VALUE);
+        Self::Generic(backend)
+    }
 }
 
 #[inline]
@@ -79,28 +149,6 @@ fn apply_bawp_simd<S: Simd, T: ReconSample>(
             }
         }
     }
-}
-
-#[inline]
-fn apply_bawp_with<T: ReconSample>(
-    backend: SimdBackend,
-    rows: &mut [T],
-    (stride, width, height): (usize, usize, usize),
-    (alpha, beta, max_sample): (i16, i32, i32),
-) {
-    #[cfg(target_arch = "x86_64")]
-    if can_use_bawp_u8_avx2(width, height, max_sample)
-        && let Some(token) = backend.avx2_token()
-        && let Some(rows) = T::u8_slice_mut(rows)
-    {
-        bawp_u8_avx2(token, rows, stride, width, alpha, beta);
-        return;
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = height;
-    splot_core::with_simd!(backend, simd => {
-        apply_bawp_simd(simd, rows, (stride, width), (alpha, beta, max_sample));
-    });
 }
 
 const II_WEIGHTS_1D: [u8; 128] = [
@@ -653,13 +701,8 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             .samples
             .get_mut(first..first + (height - 1) * stride + width)
             .ok_or_else(short)?;
-        apply_bawp_with(
-            backend,
-            rows,
-            (stride, width, height),
-            (alpha, beta, max_sample),
-        );
-        Ok(())
+        let kernel = BawpKernel::select::<T>(backend, width, height, max_sample);
+        with_bawp_kernel!(kernel, apply => apply(rows, (stride, width), (alpha, beta, max_sample)))
     }
 }
 
@@ -670,7 +713,7 @@ fearless_simd::kernel!(
         token: Avx2,
         rows: &mut [u8],
         stride: usize,
-        width: usize,
+        geometry: (usize, BawpByteRows),
         alpha: i16,
         beta: i32,
     ) {
@@ -681,6 +724,7 @@ fearless_simd::kernel!(
             _mm256_permute4x64_epi64, _mm256_set1_epi32, _mm256_srai_epi32,
         };
         use fearless_simd::{SimdFrom, u8x16};
+        let (width, kind) = geometry;
         let alpha = _mm256_set1_epi32(i32::from(alpha as u16));
         let beta = _mm256_set1_epi32(beta);
         let scale = |samples: __m128i| -> [u8; 16] {
@@ -702,8 +746,8 @@ fearless_simd::kernel!(
             .into()
         };
         let mut rest = rows;
-        match width {
-            4 => {
+        match kind {
+            BawpByteRows::Four => {
                 while !rest.is_empty() {
                     let lane = |k| {
                         rest.get(k * stride..)
@@ -714,7 +758,7 @@ fearless_simd::kernel!(
                     rest = publish_rows::<u8, 4>(&lanes, rest, stride);
                 }
             }
-            8 => {
+            BawpByteRows::Eight => {
                 while !rest.is_empty() {
                     let lane = |k| {
                         rest.get(k * stride..)
@@ -725,7 +769,7 @@ fearless_simd::kernel!(
                     rest = publish_rows::<u8, 8>(&lanes, rest, stride);
                 }
             }
-            _ => {
+            BawpByteRows::Wide => {
                 for line in rest.chunks_mut(stride) {
                     let line = line.get_mut(..width).unwrap_or_default();
                     for lanes in line.as_chunks_mut::<16>().0 {
@@ -736,6 +780,10 @@ fearless_simd::kernel!(
         }
     }
 );
+
+#[cfg(test)]
+#[path = "workspace_bawp_tests.rs"]
+mod bawp_tests;
 
 #[cfg(test)]
 mod tests {

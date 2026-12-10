@@ -28,7 +28,8 @@ class PlacementTests(unittest.TestCase):
             linux.CPU_ROOT / "cpu15/topology/core_id": "8",
             linux.CPU_ROOT / "cpu15/topology/physical_package_id": "0",
             linux.CPU_ROOT / "cpu15/topology/thread_siblings_list": "15",
-            Path("/proc/cpuinfo"): "processor: 8\nmodel name: Intel Core i7-12700H\nflags: fma avx2",
+            Path("/proc/cpuinfo"): ("processor: 8\nmodel name: Intel Core i7-12700H\nflags: fma avx2 avx512f"
+                                    "\n\nprocessor: 15\nmodel name: Intel Core i7-12700H\nflags: fma avx2"),
         }
         read = patch.object(linux, "read", side_effect=self.files.get)
         affinity = patch.object(linux.os, "sched_getaffinity", return_value={8, 13, 15}, create=True)

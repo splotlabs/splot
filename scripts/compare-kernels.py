@@ -15,13 +15,15 @@ import statistics
 import subprocess
 import sys
 
+from kernel_records import confirms_policy, source_name
 from kernel_stats import (CPU_UNIT, MAX_CALLS, MIN_CPU_NS, SIDES, SOFTWARE_UNIT,
                           WALL_UNIT, check_calls, comparable, fixed_value, order,
                           same_implementation, summarize)
 
 
 IDENTITY = ("suite", "test", "selector", "workload_id", "descriptor", "input_fingerprint",
-            "requested_policy", "resolved_backend", "implementation", "production_dispatch")
+            "requested_policy", "resolved_backend", "implementation", "production_dispatch",
+            "implementation_kind", "implementation_isa")
 
 
 def checked(result):
@@ -48,7 +50,7 @@ class Fixture:
         if exact or legacy_exact:
             self.env["SPLOT_KERNEL_EXACT"] = "1"
         if exact:
-            self.env["SPLOT_KERNEL_JSON"] = "1"
+            self.env["SPLOT_KERNEL_JSON"] = "2"
 
     def execute(self, command=None, **options):
         env = {**self.env, **options}
@@ -66,8 +68,7 @@ class Fixture:
         if (not self.identity["workload_id"] or not self.identity["descriptor"]
                 or not self.identity["input_fingerprint"]):
             raise ValueError(f"{self.selector} lacks a verified workload. Use --case for legacy timing.")
-        if self.backend and (self.identity["requested_policy"] != self.backend or
-                             self.backend != "auto" and self.identity["resolved_backend"] != self.backend):
+        if self.backend and not confirms_policy(self.identity, self.backend):
             raise ValueError(f"The fixture did not confirm the requested policy {self.backend}.")
         self.command[1] = self.identity["test"]
         self.command.append("--exact")
@@ -221,6 +222,8 @@ def parse_args():
     parser.add_argument("after", type=Path)
     parser.add_argument("--suite", help="check the suite identity reported by each exact selector")
     parser.add_argument("--test", required=True, help="libtest name or substring")
+    parser.add_argument("--after-test", help=argparse.SUPPRESS)
+    parser.add_argument("--after-suite", help=argparse.SUPPRESS)
     parser.add_argument("--case", help="legacy mode: select identical labels by substring")
     parser.add_argument("--legacy", action="store_true", help="use --case for older binaries")
     parser.add_argument("--legacy-exact", action="store_true", help=argparse.SUPPRESS)
@@ -290,11 +293,13 @@ def measure_comparison(args, binaries, stream, metadata):
     metadata.update(host)
     exact = args.case is None
     selectors = [args.before_case, args.after_case] if exact else [args.case] * 2
-    fixtures = [Fixture(path, args.test, selector, backend, exact, pin, legacy_exact=args.legacy_exact)
-                for path, selector, backend in zip(binaries, selectors, backends)]
+    tests = [args.test, args.after_test or args.test]
+    suites = [args.suite, args.after_suite or args.suite]
+    fixtures = [Fixture(path, test, selector, backend, exact, pin, legacy_exact=args.legacy_exact)
+                for path, test, selector, backend in zip(binaries, tests, selectors, backends)]
     if exact:
-        for fixture in fixtures:
-            fixture.discover(args.suite)
+        for fixture, suite in zip(fixtures, suites):
+            fixture.discover(suite)
         a, b = [f.identity for f in fixtures]
         comparable(a, b)
         for fixture in fixtures:
@@ -387,7 +392,7 @@ def main():
         identity = next(row["contract"] for row in observations if row["side"] == side)
         print(f"{side}: {identity['selector']}  policy {identity['requested_policy']}"
               f"  backend {identity['resolved_backend']}  implementation {identity['implementation']}"
-              f"  production dispatch {identity['production_dispatch']}")
+              f"  source {source_name(identity)}  production dispatch {identity['production_dispatch']}")
     for result in results:
         print(f"{result['case']}  {result['verdict']}  ({result['rounds']} complete rounds)")
         print(f"before {result['before']:.2f} {result['unit']}  after {result['after']:.2f} {result['unit']}"

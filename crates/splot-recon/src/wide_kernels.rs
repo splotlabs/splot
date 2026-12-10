@@ -19,14 +19,6 @@ pub(crate) type PaethFn<O> = fn(IntraRectBlockSize, (&[O], &[O], u16), &mut [O],
 pub(crate) type PaletteFn<O> = fn([u8; 16], Option<[u8; 16]>, &[u8], &mut [O]) -> u8;
 
 #[cfg(target_arch = "x86_64")]
-pub(crate) type GrainFn<O> =
-    fn(&mut [O], &[O], &[i16], &[i16], crate::film_grain::NoiseParams) -> crate::Result<()>;
-
-#[cfg(target_arch = "x86_64")]
-pub(crate) type LumaGrainFn<O> =
-    fn(&mut [O], &[O], &[u8; 256], &[i16], crate::film_grain::NoiseParams) -> crate::Result<()>;
-
-#[cfg(target_arch = "x86_64")]
 pub(crate) type IstSumsFn = fn(
     &[[i16; 2 * crate::secondary_transform::IST_8X8_WIDTH];
          crate::secondary_transform::IST_8X8_HEIGHT / 2],
@@ -44,6 +36,13 @@ macro_rules! wide_kernels {
 
         #[cfg(target_arch = "x86_64")]
         impl WideKernels {
+            #[cfg(test)]
+            fn cases(selection: catalog::Selection, wide: Option<&Self>) {
+                $(<$pointer as catalog::RegisteredFixture>::cases(
+                    &catalog::Row { selection, field: stringify!($field) }, wide.map(|set| set.$field)
+                );)*
+            }
+
             /// The set for `token`, bound on first use.
             pub(crate) fn of(token: Avx512) -> &'static Self {
                 static SET: OnceLock<WideKernels> = OnceLock::new();
@@ -67,14 +66,6 @@ wide_kernels! {
     paeth_u16(size, edges, output, stride): PaethFn<u16> => crate::intra_basic::paeth_rows_wide;
     palette_u8(low, high, map, output): PaletteFn<u8> => crate::intra::palette_lanes_wide;
     palette_u16(low, high, map, output): PaletteFn<u16> => crate::intra::palette_lanes_wide;
-    grain_u8(dst, src, scale, noise, params): GrainFn<u8> =>
-        crate::film_grain::add_noise_row::<_, _, true>;
-    grain_u16(dst, src, scale, noise, params): GrainFn<u16> =>
-        crate::film_grain::add_noise_row::<_, _, true>;
-    luma_grain_u8(dst, src, table, noise, params): LumaGrainFn<u8> =>
-        crate::film_grain::add_luma_noise_u8::<_, true>;
-    luma_grain_u16(dst, src, table, noise, params): LumaGrainFn<u16> =>
-        crate::film_grain::add_luma_noise_u16::<_, true>;
     ist_8x8_sums(pairs, coefs, wide): IstSumsFn => crate::secondary_transform::ist_8x8_sums_wide;
 }
 
@@ -151,21 +142,6 @@ pub(crate) mod test_support {
         );
         native
     }
-
-    /// Prints twelve alternating rounds of the two timings after one warm-up
-    /// of each, as `label,round,narrow,wide`.
-    pub(crate) fn alternate(label: &str, narrow: impl Fn() -> f64, wide: impl Fn() -> f64) {
-        let _ = (narrow(), wide());
-        for round in 0..12 {
-            let (narrow, wide) = if round % 2 == 0 {
-                (narrow(), wide())
-            } else {
-                let wide = wide();
-                (narrow(), wide)
-            };
-            println!("{label},{},{narrow:.2},{wide:.2}", round + 1);
-        }
-    }
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -192,3 +168,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) mod catalog;

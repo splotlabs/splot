@@ -730,6 +730,10 @@ fn divide_by_64<S: Simd>(value: Lanes<S>) -> Lanes<S> {
 }
 
 #[cfg(test)]
+#[path = "scan_bench.rs"]
+mod bench;
+
+#[cfg(test)]
 mod tests {
 
     use super::super::{
@@ -830,99 +834,7 @@ mod tests {
     #[test]
     #[ignore = "isolated kernel timing in release mode"]
     fn kernel_timing_temporal_chunk() {
-        use super::super::{
-            ProjectedTemporalMotionField, TemporalMotionCell, TemporalMotionField, TrajectoryState,
-        };
-        use crate::kernel_timing::measure;
-        use std::hint::black_box;
-
-        const WIDTH: usize = 128;
-        const HEIGHT: usize = 16;
-        let mut source = TemporalMotionField::new(HEIGHT * 2, WIDTH * 2).unwrap();
-        source.set_reference_metadata(
-            true,
-            (WIDTH * 8, HEIGHT * 8),
-            &[Some(3), Some(6), Some(12), Some(9)],
-        );
-        let prepared = TemporalProjectionSource::new(
-            &source.metadata(),
-            source.layout(),
-            9,
-            7,
-            0,
-            0,
-            Some(1),
-            &[Some(9), Some(3), Some(12), Some(6)],
-        )
-        .unwrap();
-        let cell = |i: usize| TemporalMotionCell {
-            ref_indices: [[0, 1, 2, 255][(i / 2) % 4]; 2],
-            mvs: [CompressedTemporalMv {
-                row: (i % 5) as i8 - 2,
-                col: (i % 7) as i8 - 3,
-            }; 2],
-        };
-        for y in 0..HEIGHT {
-            for x in 0..WIDTH {
-                source.set_cell(y, x, cell(x + y * WIDTH));
-            }
-        }
-        let stored: Vec<_> = (0..CHUNK * 2).map(|i| cell(i).store()).collect();
-        let output = ProjectedFieldBand {
-            cells: &mut [],
-            width8: WIDTH,
-            height8: HEIGHT,
-            row_base: 0,
-        };
-        let mut lanes = ChunkLanes::default();
-        let backend = crate::kernel_backend::selected_backend().backend();
-        let dimensions = (HEIGHT * 2, WIDTH * 2);
-        let mut published = ProjectedTemporalMotionField::new(dimensions.0, dimensions.1).unwrap();
-        let mut history = TrajectoryState::new(dimensions, 4, 1, 8).unwrap();
-        let mut project = |published: &mut ProjectedTemporalMotionField,
-                           history: &mut TrajectoryState| {
-            published.reset(dimensions.0, dimensions.1).unwrap();
-            history.reset(dimensions, 4, 1, 8).unwrap();
-            project_temporal_motion_field(
-                backend,
-                &mut lanes,
-                &prepared,
-                black_box(&source),
-                0..HEIGHT,
-                (1, 8),
-                Some((&mut history.whole_band().unwrap(), true)),
-                &mut published.bands(HEIGHT).next().unwrap(),
-            );
-            black_box((&*published, &*history));
-        };
-        project(&mut published, &mut history);
-        assert!(published.cells.iter().any(|cell| cell.valid));
-        assert!((0..WIDTH).any(|x| history.trajectory_cell(0, 0, x).is_some()));
-        measure("temporal/project-tracked-with-reset/128x16", || {
-            project(&mut published, &mut history);
-        });
-        splot_core::with_simd!(backend, simd => {
-            for step in [1, 2] {
-                for tracked in [false, true] {
-                    let band = tracked.then_some(BandGeometry { row_base: 0, width8: WIDTH, height8: HEIGHT,
-                        cells: WIDTH * HEIGHT, unit_size8: 8, col_offset8: if step == 1 {4} else {8}, reference_count: 4 });
-                    let geometry = LaneGeometry::new(step, 8, &output, band, tracked).unwrap();
-                    let tables = TargetTables::new(simd, &prepared, if tracked {4} else {0});
-                    let chunk = &stored[..CHUNK * step];
-                    macro_rules! time {
-                        ($tracked:literal) => {
-                            measure(&format!("temporal/chunk/step{step}/tracked={tracked}"), || {
-                                let walk = simd.vectorize(#[inline(always)] || {
-                                    chunk_lanes::<_, $tracked>(&mut lanes, black_box(chunk), 0, &tables, 8, 32, geometry).unwrap()
-                                });
-                                black_box((walk, &lanes));
-                            })
-                        };
-                    }
-                    if tracked { time!(true); } else { time!(false); }
-                }
-            }
-        });
+        super::bench::temporal_chunk();
     }
 
     fn lane_projection_matches_scalar<S: Simd>(simd: S) {
@@ -968,6 +880,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    pub(super) fn check_chunk<const TRACKED: bool>(
+        (lanes, walk): (&ChunkLanes, u64),
+        cells: impl Iterator<Item = super::super::TemporalMotionCell>,
+        side: usize,
+        [y, x_base]: [usize; 2],
+        step: usize,
+        (band, output_base): (BandGeometry, usize),
+        project: impl Fn(usize, MotionVector) -> (Option<MotionVector>, bool),
+    ) {
+        let width = band.width8;
+        let unit = band.unit_size8;
+        let cell_index = |(r, c): (usize, usize), base: usize| {
+            r.checked_sub(base)
+                .map_or(u32::MAX as usize, |row| row * width + c)
+        };
+        let mut expected_walk = 0;
+        for (i, cell) in cells.step_by(step).enumerate() {
+            let reference = cell.ref_indices[side];
+            let mv = uncompress_tmvp_mv(cell.mvs[side]);
+            let x = x_base + i * step;
+            let (projected, intersects) = project(usize::from(reference), mv);
+            let intersects = TRACKED && intersects && x < width;
+            let position = projected.and_then(|p| {
+                sampled_temporal_position(y, x, p, step, unit, (width, band.height8))
+            });
+            if position.is_none() && !intersects {
+                continue;
+            }
+            expected_walk |= 1u64 << i;
+            let lane = |field: usize| lanes.ints[field].as_flattened()[i];
+            assert_eq!(
+                (lane(MV), lane(MV + 1)),
+                (mv.row, mv.col),
+                "motion at lane {i}"
+            );
+            assert_eq!(
+                lanes.refs.as_flattened()[i],
+                reference,
+                "reference at lane {i}"
+            );
+            if let Some(pos) = position {
+                assert_eq!(
+                    lane(OUTPUT_CELL) as u32 as usize,
+                    cell_index(pos, output_base)
+                );
+            }
+            if !TRACKED {
+                continue;
+            }
+            let bits = lanes.bits.as_flattened()[i];
+            assert_eq!(bits & PROJECT != 0, position.is_some());
+            assert_eq!(bits & OBSERVE != 0, position.is_some() && x < width);
+            assert_eq!(bits & INTERSECT != 0, intersects);
+            let end = project_no_constraint(y, mv.row, band.height8)
+                .zip(project_no_constraint(x, mv.col, width))
+                .map(|(r, c)| (r & !(step - 1), c & !(step - 1)));
+            let in_band = end
+                .map(|pos| cell_index(pos, band.row_base))
+                .filter(|&k| k < band.cells);
+            if let Some(index) = in_band {
+                assert_eq!(lane(END_CELL) as u32 as usize, index);
+            }
+            let unit_base = |coordinate: usize| coordinate & !(unit - 1);
+            assert_eq!(
+                bits & REVERSE != 0,
+                in_band.is_some() && end.is_some_and(|(r, _)| unit_base(r) == unit_base(y))
+            );
+            if let Some((p, pos)) = projected.zip(position) {
+                assert_eq!((lane(PROJECTED), lane(PROJECTED + 1)), (p.row, p.col));
+                assert_eq!((lane(POSITION) as usize, lane(POSITION + 1) as usize), pos);
+                assert_eq!(
+                    lane(TRAJECTORY_CELL) as u32 as usize,
+                    cell_index(pos, band.row_base)
+                );
+                let (r, c) = (unit_base(pos.0), unit_base(pos.1));
+                let pad = band.col_offset8;
+                let inside = end.is_some_and(|(ey, ex)| {
+                    (r..r + unit).contains(&ey)
+                        && (c.saturating_sub(pad)..c + unit + pad).contains(&ex)
+                });
+                assert_eq!(bits & END_WRITE != 0, in_band.is_some() && inside);
+            }
+        }
+        assert_eq!(walk, expected_walk, "live lanes");
     }
 
     fn chunk_lanes_match_scalar<S: Simd>(simd: S) {
@@ -1064,115 +1062,65 @@ mod tests {
                 geometry,
             )
             .unwrap();
-            let cell_index = |(y8, x8): (usize, usize), base: usize| {
-                y8.checked_sub(base)
-                    .map_or(u32::MAX as usize, |row| row * width8 + x8)
-            };
-            for (lane, cell) in cells.iter().step_by(step).enumerate() {
-                let x8 = x_base + lane * step;
-                let raw = usize::from(cell.ref_indices[side]);
-                let reference = raw.min(MAX_SORTED_REFS);
-                let mv = uncompress_tmvp_mv(cell.mvs[side]);
-                let hint = source_hints
-                    .get(reference)
-                    .filter(|_| reference < MAX_SORTED_REFS);
-                let offset = hint
-                    .copied()
-                    .flatten()
-                    .map(|hint| get_relative_dist(source_hint as i32, hint as i32))
-                    .or((raw == MAX_SORTED_REFS).then_some(0));
-                let entry = offset.map(|offset| {
-                    (
-                        offset,
-                        tmvp_projection_factor(source_to_current, offset, side),
-                    )
-                });
-                let target = source.targets[reference];
-                let intersects = entry.is_some() && target.end_ref.is_some() && x8 < width8;
-                let expected = entry.and_then(|(offset, factor)| {
-                    let mv = if offset < 0 {
-                        MotionVector {
-                            row: -mv.row,
-                            col: -mv.col,
-                        }
-                    } else {
-                        mv
-                    };
-                    let projected =
-                        project_tmvp_mv_with_factor(mv, source_to_current, offset.abs(), factor?);
-                    sampled_temporal_position(y8, x8, projected, step, unit, (width8, height8))
-                        .map(|position| (projected, position))
-                });
-                let live = expected.is_some() || intersects;
-                assert_eq!(walk >> lane & 1 == 1, live);
-                if !live {
-                    continue;
-                }
-                let lane_mv = MotionVector {
-                    row: lanes.ints[MV].as_flattened()[lane],
-                    col: lanes.ints[MV + 1].as_flattened()[lane],
-                };
-                assert_eq!(lane_mv, mv, "case {case} lane {lane}");
-                let bits = lanes.bits.as_flattened()[lane];
-                assert_eq!(bits & INTERSECT != 0, intersects);
-                let end = [(y8, mv.row, height8), (x8, mv.col, width8)]
-                    .map(|(origin, delta, max)| project_no_constraint(origin, delta, max));
-                let end = match end {
-                    [Some(end_y8), Some(end_x8)] => {
-                        Some((end_y8 & !(step - 1), end_x8 & !(step - 1)))
-                    }
-                    _ => None,
-                };
-                let end_index = end.map(|end| cell_index(end, band_base));
-                let in_band = end_index.filter(|&index| index < band_cells);
-                if let Some(index) = in_band {
-                    assert_eq!(lanes.ints[END_CELL].as_flattened()[lane] as usize, index);
-                }
-                let unit_base = |value: usize| value & !(unit - 1);
-                assert_eq!(
-                    bits & REVERSE != 0,
-                    in_band.is_some() && end.is_some_and(|end| unit_base(end.0) == unit_base(y8)),
-                    "case {case} lane {lane}"
-                );
-                if let Some((_, position)) = expected {
-                    assert_eq!(bits & OBSERVE != 0, x8 < width8);
-                    let observed = if side == 1 {
-                        -source_to_current
-                    } else {
-                        source_to_current
-                    };
-                    let offset = offset.unwrap();
-                    let observed_end = project_tmvp_mv(mv, offset.abs() - observed, offset.abs());
-                    let lane_end = MotionVector {
-                        row: project_component(mv.row, target.end_factor),
-                        col: project_component(mv.col, target.end_factor),
-                    };
-                    assert_eq!(lane_end, observed_end, "case {case} lane {lane}");
-                    let cell = |row: usize| lanes.ints[row].as_flattened()[lane] as u32 as usize;
-                    assert_eq!(cell(OUTPUT_CELL), cell_index(position, output_base));
-                    assert_eq!(cell(TRAJECTORY_CELL), cell_index(position, band_base));
-                    let (base_y8, base_x8) = (unit_base(position.0), unit_base(position.1));
-                    let window = end.is_some_and(|(end_y8, end_x8)| {
-                        (base_y8..base_y8 + unit).contains(&end_y8)
-                            && (base_x8.saturating_sub(col_offset8)..base_x8 + unit + col_offset8)
-                                .contains(&end_x8)
+            check_chunk::<true>(
+                (&lanes, walk),
+                cells.iter().copied(),
+                side,
+                [y8, x_base],
+                step,
+                (band, output_base),
+                |raw, mv| {
+                    let reference = raw.min(MAX_SORTED_REFS);
+                    let hint = source_hints
+                        .get(reference)
+                        .filter(|_| reference < MAX_SORTED_REFS);
+                    let offset = hint
+                        .copied()
+                        .flatten()
+                        .map(|hint| get_relative_dist(source_hint as i32, hint as i32))
+                        .or((raw == MAX_SORTED_REFS).then_some(0));
+                    let entry = offset.map(|offset| {
+                        (
+                            offset,
+                            tmvp_projection_factor(source_to_current, offset, side),
+                        )
                     });
-                    assert_eq!(bits & END_WRITE != 0, in_band.is_some() && window);
-                }
-                assert_eq!(bits & PROJECT != 0, expected.is_some(), "case {case}");
-                if let Some((projected, (pos_y8, pos_x8))) = expected {
-                    let lane_projected = MotionVector {
-                        row: lanes.ints[PROJECTED].as_flattened()[lane],
-                        col: lanes.ints[PROJECTED + 1].as_flattened()[lane],
-                    };
-                    assert_eq!(lane_projected, projected, "case {case} lane {lane}");
-                    assert_eq!(lanes.ints[POSITION].as_flattened()[lane] as usize, pos_y8);
-                    assert_eq!(
-                        lanes.ints[POSITION + 1].as_flattened()[lane] as usize,
-                        pos_x8
-                    );
-                }
-            }
+                    let target = source.targets[reference];
+                    let intersects = entry.is_some() && target.end_ref.is_some();
+                    let projected = entry.and_then(|(offset, factor)| {
+                        let mv = if offset < 0 {
+                            MotionVector {
+                                row: -mv.row,
+                                col: -mv.col,
+                            }
+                        } else {
+                            mv
+                        };
+                        Some(project_tmvp_mv_with_factor(
+                            mv,
+                            source_to_current,
+                            offset.abs(),
+                            factor?,
+                        ))
+                    });
+                    if projected.is_some() {
+                        let observed = if side == 1 {
+                            -source_to_current
+                        } else {
+                            source_to_current
+                        };
+                        let offset = offset.unwrap();
+                        let observed_end =
+                            project_tmvp_mv(mv, offset.abs() - observed, offset.abs());
+                        let lane_end = MotionVector {
+                            row: project_component(mv.row, target.end_factor),
+                            col: project_component(mv.col, target.end_factor),
+                        };
+                        assert_eq!(lane_end, observed_end, "case {case}");
+                    }
+                    (projected, intersects)
+                },
+            );
         }
     }
 }
@@ -1180,24 +1128,6 @@ mod tests {
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_temporal() {
-    use crate::kernel_timing::measure;
-    use std::hint::black_box;
-
-    let window = Window(core::array::from_fn(|i| (i * 197 + 31) as u8));
-    let backend = crate::kernel_backend::selected_backend().backend();
-    splot_core::with_simd!(backend, simd => {
-        for step in [1, 2] {
-            measure(&format!("temporal/deinterleave/step{step}"), || {
-                black_box(deinterleave(simd, black_box(&window), 0, step).unwrap());
-            });
-        }
-        let bytes = u8x16::from_slice(simd, &window.0[..16]);
-        let factor = Lanes::splat(simd, 239);
-        measure("temporal/project-component/16", || {
-            black_box(project(
-                decompress(widen_i8(simd, black_box(bytes))),
-                black_box(factor),
-            ));
-        });
-    });
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    splot_core::with_simd!(resolved.backend(), simd => bench::components(simd, policy.as_str(), resolved));
 }

@@ -505,6 +505,18 @@ struct SmoothBlockU8 {
     corners: [u8; 2],
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn smooth_avx2_token<T: ReconSample>(
+    backend: SimdBackend,
+) -> Option<fearless_simd::Avx2> {
+    if T::MAX_VALUE == u16::from(u8::MAX) {
+        backend.avx2_token()
+    } else {
+        None
+    }
+}
+
 #[inline]
 fn predict_smooth_u8(
     backend: SimdBackend,
@@ -524,7 +536,7 @@ fn predict_smooth_u8(
         return;
     };
     #[cfg(target_arch = "x86_64")]
-    if let Some(token) = backend.avx2_token() {
+    if let Some(token) = smooth_avx2_token::<u8>(backend) {
         return smooth_u8_avx2(token, block, left, above, output, stride);
     }
     let corners = corners.map(u16::from);

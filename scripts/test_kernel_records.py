@@ -4,6 +4,7 @@
 import unittest
 
 from kernel_records import exact_record, records
+from kernel_selection import text_row
 
 
 class KernelRecords(unittest.TestCase):
@@ -44,6 +45,40 @@ class KernelRecords(unittest.TestCase):
         self.assertEqual(row["calls_per_batch"], 8)
         with self.assertRaisesRegex(SystemExit, "Invalid elapsed batch times"):
             records(f"test timing ... {self.fixture}\ttime\t8\t[10]")
+
+    def test_source_protocol_keeps_the_body_separate_from_the_resolved_backend(self):
+        for kind, isa in [
+            ("generic-simd", "avx512"), ("native-simd", "avx2"), ("packed", ""),
+            ("scalar", ""), ("reference", ""), ("control", ""), ("composite", ""), ("unknown", ""),
+        ]:
+            with self.subTest(kind=kind, isa=isa):
+                line = self.fixture.replace("SPLOT_KERNEL_RECORD", "SPLOT_KERNEL_RECORD_V2")
+                row, = records(f"test timing ... {line}\t{kind}\t{isa}\tlist\t")
+                self.assertEqual(row["implementation_kind"], kind)
+                self.assertEqual(row["implementation_isa"], isa or None)
+                self.assertEqual(row["resolved_backend"], "avx512")
+                summary = f"{kind} ({isa})" if isa else kind
+                self.assertEqual(text_row(row), f"splot_decode\tgdf/target\tavx2-inlane\t{summary}")
+
+    def test_older_binary_does_not_infer_a_source_from_its_name_or_backend(self):
+        row, = records(f"test timing ... {self.fixture}\tverify\t")
+        self.assertEqual(row["implementation_kind"], "unknown")
+        self.assertIsNone(row["implementation_isa"])
+
+    def test_rejects_malformed_and_unregistered_source_records(self):
+        line = self.fixture.replace("SPLOT_KERNEL_RECORD", "SPLOT_KERNEL_RECORD_V2")
+        for fields, reason in [
+            ("verify\t", "Incomplete kernel source record"),
+            ("unknown-kind\t\tverify\t", "Invalid kernel implementation kind"),
+            ("generic-simd\tunknown\tverify\t", "requires its instruction set"),
+            ("native-simd\t\tverify\t", "requires its instruction set"),
+            ("control\tneon\tverify\t", "Unexpected instruction set"),
+        ]:
+            with self.subTest(fields=fields), self.assertRaisesRegex(SystemExit, reason):
+                records(f"test timing ... {line}\t{fields}")
+        no_fixture = self.legacy.replace("SPLOT_KERNEL_RECORD", "SPLOT_KERNEL_RECORD_V2")
+        with self.assertRaisesRegex(SystemExit, "Incomplete fixture contract"):
+            records("test timing ... " + no_fixture.replace("list\t", "scalar\t\tlist\t"))
 
     def test_preflight_requires_a_converted_case_with_parity_checks(self):
         for line in (self.legacy.replace("list", "verify"),

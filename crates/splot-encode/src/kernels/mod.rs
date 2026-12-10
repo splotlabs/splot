@@ -455,6 +455,25 @@ fn copy_short<T: Copy>(dst: &mut [T], src: &[T]) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WideProducts {
+    Generic,
+    #[cfg(target_arch = "x86_64")]
+    Avx2(fearless_simd::Avx2),
+}
+
+impl WideProducts {
+    #[inline]
+    fn for_level(level: fearless_simd::Level) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(avx2) = level.as_avx2() {
+            return Self::Avx2(avx2);
+        }
+        let _ = level;
+        Self::Generic
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 fearless_simd::kernel!(
     /// The sums of the signed 64-bit products of the even and of the odd

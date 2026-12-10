@@ -20,69 +20,6 @@ fn default_params(block_x: i32, block_y: i32, ref_w: i32, ref_h: i32) -> WarpPre
     }
 }
 
-fn reference_warp_rounded(
-    samples: &[u16],
-    ref_w: usize,
-    ref_h: usize,
-    params: &WarpPredictBlockParams,
-    round1: u32,
-) -> Vec<i64> {
-    let round = |v: i64, shift: u32| {
-        if shift == 0 {
-            v
-        } else {
-            (v + (1 << (shift - 1))) >> shift
-        }
-    };
-    let fetch = |r: i32, c: i32| {
-        i64::from(
-            samples[r.clamp(0, ref_h as i32 - 1) as usize * ref_w
-                + c.clamp(0, ref_w as i32 - 1) as usize],
-        )
-    };
-    let shear = setup_shear(params.warp_params).unwrap();
-    let proj = project_section_center(params).unwrap();
-    let mut inter = [0i64; WARP_INTERMEDIATE_ROWS * WARPED_BLOCK_SIZE];
-    for i1 in -7i32..8 {
-        for i2 in -4i32..4 {
-            let sx = proj.sx4 + shear.alpha * i2 + shear.beta * i1;
-            let taps = &WARPED_FILTERS[(round(i64::from(sx), WARPEDDIFF_PREC_BITS)
-                + i64::from(WARP_FILTER_CENTER)) as usize];
-            let sum: i64 = taps
-                .iter()
-                .enumerate()
-                .map(|(i3, &t)| {
-                    let rr = (proj.y4_int + i1).clamp(params.first_y, params.last_y);
-                    let cc =
-                        (proj.x4_int + i2 - 3 + i3 as i32).clamp(params.first_x, params.last_x);
-                    i64::from(t) * fetch(rr, cc)
-                })
-                .sum();
-            inter[(i1 + 7) as usize * WARPED_BLOCK_SIZE + (i2 + 4) as usize] =
-                round(sum, INTER_ROUND0);
-        }
-    }
-    let mut out = vec![0i64; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE];
-    for i1 in -4i32..4 {
-        for i2 in -4i32..4 {
-            let sy = proj.sy4 + shear.gamma * i2 + shear.delta * i1;
-            let taps = &WARPED_FILTERS[(round(i64::from(sy), WARPEDDIFF_PREC_BITS)
-                + i64::from(WARP_FILTER_CENTER)) as usize];
-            let sum: i64 = taps
-                .iter()
-                .enumerate()
-                .map(|(i3, &t)| {
-                    i64::from(t)
-                        * inter
-                            [(i1 + i3 as i32 + 4) as usize * WARPED_BLOCK_SIZE + (i2 + 4) as usize]
-                })
-                .sum();
-            out[(i1 + 4) as usize * WARPED_BLOCK_SIZE + (i2 + 4) as usize] = round2(sum, round1);
-        }
-    }
-    out
-}
-
 fn fill_plane(len: usize, max: u16, kind: usize, seed: &mut u32) -> Vec<u16> {
     (0..len)
         .map(|i| match kind {
@@ -101,113 +38,6 @@ fn fill_plane(len: usize, max: u16, kind: usize, seed: &mut u32) -> Vec<u16> {
             }
         })
         .collect()
-}
-
-fn scalar_ext_warp<T: ReconSample>(
-    reference: &PlaneSlice<'_, T>,
-    params: &WarpPredictBlockParams,
-    i4: usize,
-    j4: usize,
-    is_compound: bool,
-) -> [i32; 16] {
-    let round1 = if is_compound {
-        INTER_ROUND1_COMPOUND
-    } else {
-        INTER_ROUND1_NON_COMPOUND
-    };
-    let (sx, sy) = (
-        u32::from(params.subsampling_x),
-        u32::from(params.subsampling_y),
-    );
-    let src_x = (params.block_x + (j4 as i32) * 4 + 2) * (1 << sx);
-    let src_y = (params.block_y + (i4 as i32) * 4 + 2) * (1 << sy);
-    let dst_x = i64::from(params.warp_params[2]) * i64::from(src_x)
-        + i64::from(params.warp_params[3]) * i64::from(src_y)
-        + i64::from(params.warp_params[0]);
-    let dst_y = i64::from(params.warp_params[4]) * i64::from(src_x)
-        + i64::from(params.warp_params[5]) * i64::from(src_y)
-        + i64::from(params.warp_params[1]);
-    let (mut x4, mut y4) = (dst_x >> sx, dst_y >> sy);
-    let scaled = params.reference_scale_x != 1 << REF_SCALE_SHIFT
-        || params.reference_scale_y != 1 << REF_SCALE_SHIFT;
-    let (step_x, step_y) = if scaled {
-        x4 = round2_signed(
-            (x4 - (2 << WARPEDMODEL_PREC_BITS)) * i64::from(params.reference_scale_x),
-            REF_SCALE_SHIFT,
-        );
-        y4 = round2_signed(
-            (y4 - (2 << WARPEDMODEL_PREC_BITS)) * i64::from(params.reference_scale_y),
-            REF_SCALE_SHIFT,
-        );
-        (
-            i64::from(round2_signed_i32(
-                params.reference_scale_x,
-                REF_SCALE_SHIFT - SCALE_SUBPEL_BITS,
-            )) << (WARPEDMODEL_PREC_BITS - SCALE_SUBPEL_BITS),
-            i64::from(round2_signed_i32(
-                params.reference_scale_y,
-                REF_SCALE_SHIFT - SCALE_SUBPEL_BITS,
-            )) << (WARPEDMODEL_PREC_BITS - SCALE_SUBPEL_BITS),
-        )
-    } else {
-        (1i64 << WARPEDMODEL_PREC_BITS, 1i64 << WARPEDMODEL_PREC_BITS)
-    };
-    let (ix4, iy4) = (x4 >> WARPEDMODEL_PREC_BITS, y4 >> WARPEDMODEL_PREC_BITS);
-    let (ox, oy) = if scaled { (2i64, 2i64) } else { (4i64, 4i64) };
-    let mut out = [0i32; 16];
-    let inter_h = if scaled {
-        (((y4 + step_y * 3) >> WARPEDMODEL_PREC_BITS) - iy4 + 6) as usize
-    } else {
-        9
-    };
-    let mut inter = vec![[0i32; 4]; inter_h];
-    for (k, row_out) in inter.iter_mut().enumerate() {
-        let rr = (iy4 + k as i64 - oy).clamp(i64::from(params.first_y), i64::from(params.last_y))
-            as usize;
-        let row = reference.row(rr);
-        for l in 0..4 {
-            let cur_x = if scaled {
-                x4 + step_x * l as i64
-            } else {
-                x4 + ((l as i64 - 2) << WARPEDMODEL_PREC_BITS)
-            };
-            let px = round2(cur_x & 0xffff, EXT_WARP_ROUND_BITS) as usize;
-            let base = if scaled {
-                (cur_x >> WARPEDMODEL_PREC_BITS) - 2
-            } else {
-                ix4 - ox + l as i64
-            };
-            let sum: i32 = EXT_WARPED_FILTERS[px]
-                .iter()
-                .enumerate()
-                .map(|(m, &t)| {
-                    let cc = (base + m as i64)
-                        .clamp(i64::from(params.first_x), i64::from(params.last_x))
-                        as usize;
-                    t * i32::from(row[cc].to_u16())
-                })
-                .sum();
-            row_out[l] = (sum + (1 << (INTER_ROUND0 - 1))) >> INTER_ROUND0;
-        }
-    }
-    for k in 0..4 {
-        let cur_y = if scaled { y4 + step_y * k as i64 } else { y4 };
-        let py = round2(cur_y & 0xffff, EXT_WARP_ROUND_BITS) as usize;
-        let base = if scaled {
-            ((cur_y >> WARPEDMODEL_PREC_BITS) - iy4) as usize
-        } else {
-            k
-        };
-        for l in 0..4 {
-            let sum: i32 = EXT_WARPED_FILTERS[py]
-                .iter()
-                .enumerate()
-                .map(|(m, &t)| t * inter[base + m][l])
-                .sum();
-            out[k * 4 + l] = (sum + (1 << (round1 - 1))) >> round1;
-        }
-    }
-    out
 }
 
 #[test]
@@ -237,14 +67,6 @@ fn warp_sections_clipped_blocks_and_models_match_oracle() {
         for kind in 0..4 {
             let (rw, rh) = (40usize, 36usize);
             let samples = fill_plane(rw * rh, max, kind, &mut seed);
-            let plane16 = crate::Plane::from_vec(
-                crate::PlaneSize::new(rw, rh).unwrap(),
-                rw,
-                crate::PlaneRect::new(0, 0, rw, rh).unwrap(),
-                samples.clone(), // splot-copy-ok: test sample vector copy
-            )
-            .unwrap();
-            let view16 = plane16.as_plane_ref();
             let plane8 = (bd == BitDepth::Eight).then(|| {
                 let s8: Vec<u8> = samples.iter().map(|&v| v as u8).collect();
                 crate::Plane::from_vec(
@@ -255,7 +77,17 @@ fn warp_sections_clipped_blocks_and_models_match_oracle() {
                 )
                 .unwrap()
             });
+            let plane16 = crate::Plane::from_vec(
+                crate::PlaneSize::new(rw, rh).unwrap(),
+                rw,
+                crate::PlaneRect::new(0, 0, rw, rh).unwrap(),
+                samples,
+            )
+            .unwrap();
+            let view16 = plane16.as_plane_ref();
             for (mi, &model) in models.iter().enumerate() {
+                let shear = setup_shear(model).unwrap();
+                let shear = [shear.alpha, shear.beta, shear.gamma, shear.delta];
                 for (bx, by) in [(0, 0), (8, 8), (32, 28)] {
                     let mut params = default_params(bx, by, rw as i32, rh as i32);
                     params.warp_params = model;
@@ -266,10 +98,7 @@ fn warp_sections_clipped_blocks_and_models_match_oracle() {
                     } else {
                         INTER_ROUND1_NON_COMPOUND
                     };
-                    let want: Vec<i32> = reference_warp_rounded(&samples, rw, rh, &params, round1)
-                        .into_iter()
-                        .map(|v| v as i32)
-                        .collect();
+                    let want = oracle::section_with_shear(&view16, &params, round1, shear);
                     let got = warp_predict_block(&view16, &params, is_compound).unwrap();
                     assert_eq!(got, want, "{bd:?} kind={kind} m={mi} ({bx},{by})");
                     if let Some(p8) = &plane8 {
@@ -294,16 +123,15 @@ fn warp_sections_clipped_blocks_and_models_match_oracle() {
                                 block_y: (4 + sy) as i32,
                                 ..params
                             };
-                            let want = reference_warp_rounded(
-                                &samples,
-                                rw,
-                                rh,
+                            let want = oracle::section_with_shear(
+                                &view16,
                                 &sp,
                                 INTER_ROUND1_NON_COMPOUND,
+                                shear,
                             );
                             for r in 0..(bh - sy).min(8) {
                                 for c in 0..(bw - sx).min(8) {
-                                    let exp = want[r * 8 + c].clamp(0, i64::from(max)) as u16;
+                                    let exp = want[r * 8 + c].clamp(0, i32::from(max)) as u16;
                                     assert_eq!(out[(sy + r) * stride + sx + c], exp);
                                 }
                             }
@@ -357,7 +185,12 @@ fn ext_warp_and_validation_match_oracle() {
                 params.bit_depth = bd;
                 for compound in [false, true] {
                     let got = ext_warp_predict_unit(&view, &params, 1, 1, compound).unwrap();
-                    let want = scalar_ext_warp(&view, &params, 1, 1, compound);
+                    let shift = if compound {
+                        INTER_ROUND1_COMPOUND
+                    } else {
+                        INTER_ROUND1_NON_COMPOUND
+                    };
+                    let want = oracle::extended(&view, &params, 1, 1, shift);
                     assert_eq!(got, want);
                 }
             }

@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+use splot_recon::{
+    DpcmDirection, InverseTransform1dType, InverseTransform2dDim, InverseTransform2dOuter,
+    SecondaryInverseTransform, TransformClass, inverse_transform_2d_outer_with,
+    secondary_transform_layout,
+};
+
+use super::super::{ForwardTransform2d, Quantizer, forward_lossless_4x4, samples, tcq};
+use super::*;
+
+pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16], residual: &[i32]) {
+    forward(depth, residual);
+    let coefficients = &residual[..256];
+    lossless(depth, source);
+    ist(depth, coefficients);
+    quantize(depth, coefficients);
+    trellis(depth, source, prediction);
+}
+
+fn forward(depth: BitDepth, residual: &[i32]) {
+    let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
+    let adst = InverseTransform2dDim::Kernel(InverseTransform1dType::Adst);
+    for (name, w, h, row, kind) in [
+        ("forward_transform_2d", 4, 4, dct, "dct"),
+        ("forward_transform_2d/4x4", 2, 2, dct, "dct"),
+        ("forward_transform_2d/8x16/adst-dct", 3, 4, adst, "adst"),
+        ("forward_transform_2d/32x32", 5, 5, dct, "dct"),
+        ("forward_transform_2d/64x64/paired", 6, 6, dct, "dct"),
+    ] {
+        let tx = ForwardTransform2d::new(w, h, row, dct, depth).unwrap();
+        let pixels = tx.residual_len();
+        let residual = &residual[..pixels];
+        let (cw, ch) = (tx.coeff_width(), tx.coeff_height());
+        let count = cw * ch;
+        let [width, height] = [1 << w, 1 << h];
+        let (id, scratch) = if tx.pairs_samples() {
+            ("encoder-forward-paired", "thread-local-warm")
+        } else if cw == 4 {
+            ("encoder-forward-four-lane", "stack")
+        } else {
+            ("encoder-forward-eight-lane", "stack")
+        };
+        let initial = || vec![i32::MAX; count + 1];
+        let case = Workload::new(
+            depth,
+            name,
+            "forward-transform-2d",
+            format_args!(
+                r#""shape":[{width},{height}],"active_shape":[{cw},{ch}],"row_transform":"{kind}","column_transform":"dct","scratch":"{scratch}","sample_bytes":4,"guard":{},"blocks_per_call":1,"pixels_per_call":{pixels},"seeds":[1,7]"#,
+                i32::MAX
+            ),
+            || {
+                fingerprint(
+                    residual
+                        .iter()
+                        .copied()
+                        .chain(initial())
+                        .flat_map(i32::to_le_bytes),
+                )
+            },
+        );
+        let ready = || {
+            if tx.pairs_samples() {
+                kernels()
+                    .forward_transform_2d(&tx, residual, &mut vec![0; count])
+                    .unwrap();
+            }
+            initial()
+        };
+        pair!(case, id, ready, |kernel, dst| {
+            kernel
+                .forward_transform_2d(&tx, black_box(residual), &mut dst[..count])
+                .unwrap();
+        });
+    }
+}
+
+fn lossless(depth: BitDepth, source: &[u16]) {
+    let reference = samples(16, depth, 17);
+    let input = std::array::from_fn(|i| i32::from(source[i]) - i32::from(reference[i]));
+    for dpcm in [
+        None,
+        Some(DpcmDirection::Horizontal),
+        Some(DpcmDirection::Vertical),
+    ] {
+        let case = Workload::new(
+            depth,
+            &format!("forward_lossless_4x4/{dpcm:?}"),
+            "forward-lossless",
+            format_args!(
+                r#""shape":[4,4],"dpcm":"{dpcm:?}","sample_bytes":4,"blocks_per_call":1,"pixels_per_call":16,"seeds":[1,17]"#
+            ),
+            || fingerprint(input.into_iter().flat_map(i32::to_le_bytes)),
+        );
+        let inverse = InverseTransform2dOuter::resolve(0, 2, 2, false, true, depth, dpcm).unwrap();
+        case.checked(
+            "",
+            "encoder-forward-walsh-hadamard",
+            || (),
+            |()| forward_lossless_4x4(black_box(&input), dpcm),
+            |label, (), output| {
+                let mut restored = [0; 16];
+                inverse_transform_2d_outer_with(
+                    crate::test_simd_backend(),
+                    &inverse,
+                    &output.map(|value| value * 8),
+                    &mut restored,
+                )
+                .unwrap();
+                assert_eq!(restored, input, "{label}, inverse round trip");
+            },
+        );
+    }
+}
+
+fn quantize(depth: BitDepth, coefficients: &[i32]) {
+    let weights = std::array::from_fn::<_, 256, _>(|i| 24 + (i % 24) as u8);
+    let zeros = [0; 256];
+    let rounding_q8 = 96;
+    for (suffix, values, w) in [
+        ("", coefficients, &[][..]),
+        ("/zero", &zeros[..], &[][..]),
+        ("_weighted", coefficients, &weights[..]),
+        ("/7", &coefficients[..7], &[][..]),
+        ("/8", &coefficients[..8], &[][..]),
+        ("/9", &coefficients[..9], &[][..]),
+        ("_weighted/9/short", &coefficients[..9], &weights[..7]),
+    ] {
+        let len = values.len();
+        let quantizer = Quantizer::new(160, 240, 2, depth, rounding_q8)
+            .unwrap()
+            .with_weights((!w.is_empty()).then_some(w))
+            .unwrap();
+        let initial = || std::array::from_fn(|_| vec![i32::MAX; len + 1]);
+        let digest = || {
+            fingerprint(
+                values
+                    .iter()
+                    .copied()
+                    .chain(initial().into_iter().flatten())
+                    .flat_map(i32::to_le_bytes)
+                    .chain(w.iter().copied()),
+            )
+        };
+        macro_rules! quantizer_case {
+            ($method:ident, $id:literal) => {{
+                let op = stringify!($method);
+                let case = Workload::new(depth, &format!("{op}{suffix}"), op,
+                    format_args!(r#""coefficients":{len},"sample_bytes":4,"guards":{},"weights":{},"q_dc":160,"q_ac":240,"denom":2,"rounding_q8":{rounding_q8},"seeds":[1,7]"#, i32::MAX, w.len()), digest);
+                pair!(case, $id, initial, |kernel, [levels, dequant]| kernel.$method(&quantizer, black_box(values), &mut levels[..len], &mut dequant[..len]).unwrap());
+            }};
+        }
+        quantizer_case!(quantize, "encoder-quantize");
+        quantizer_case!(quantize_error, "encoder-quantize-error");
+    }
+}
+
+fn ist(depth: BitDepth, coefficients: &[i32]) {
+    for (suffix, side, n, kernel, kind, transpose, scan) in [
+        ("", 8, 20, 1, 2, false, TransformClass::TwoD),
+        ("/4x4", 4, 8, 0, 1, false, TransformClass::TwoD),
+        ("/8x8/transposed", 8, 20, 1, 2, true, TransformClass::TwoD),
+        (
+            "/8x8/horizontal",
+            8,
+            20,
+            1,
+            2,
+            false,
+            TransformClass::Horizontal,
+        ),
+        (
+            "/8x8/vertical",
+            8,
+            20,
+            1,
+            2,
+            false,
+            TransformClass::Vertical,
+        ),
+    ] {
+        let name = format!("forward_ist{suffix}");
+        let layout = secondary_transform_layout(&SecondaryInverseTransform {
+            w: side,
+            h: side,
+            n,
+            kernel,
+            sec_tx_type: kind,
+            primary_scan_class: scan,
+            transpose,
+            bit_depth: depth,
+        })
+        .unwrap();
+        let len = if suffix.is_empty() { 256 } else { side * side };
+        let values = &coefficients[..len];
+        let initial = || vec![i32::MAX; len + 1];
+        let reset = |dst: &mut Vec<i32>| dst[..len].copy_from_slice(black_box(values));
+        let digest = || {
+            fingerprint(
+                values
+                    .iter()
+                    .copied()
+                    .chain(initial())
+                    .flat_map(i32::to_le_bytes),
+            )
+        };
+        let fields = format!(
+            r#""coefficients":{len},"sample_bytes":4,"guard":{},"seeds":[1,7]"#,
+            i32::MAX
+        );
+        let case = Workload::new(
+            depth,
+            &name,
+            "forward-ist",
+            format_args!(
+                r#"{fields},"shape":[{side},{side}],"count":{n},"kernel":{kernel},"secondary_type":{kind},"transpose":{transpose},"scan":"{scan:?}","blocks_per_call":1,"copy_control":"encode/{}/{name}/restore""#,
+                depth.bits()
+            ),
+            digest,
+        );
+        pair!(case, "encoder-forward-ist", initial, |kernel, dst| {
+            reset(dst);
+            kernel
+                .forward_ist(black_box(&layout), &mut dst[..len])
+                .unwrap();
+        });
+        case.restore_control("restore-ist-input", &fields, digest, initial, reset, || {
+            values.iter().copied().chain([i32::MAX]).collect()
+        });
+    }
+}
+
+fn trellis(depth: BitDepth, source: &[u16], prediction: &[u16]) {
+    let branches = tcq::Branches {
+        dist: std::array::from_fn(|i| std::array::from_fn(|j| u64::from(source[8 * i + j]))),
+        rate: std::array::from_fn(|i| std::array::from_fn(|j| u32::from(prediction[8 * i + j]))),
+    };
+    let equal = tcq::Branches {
+        dist: std::array::from_fn(|_| [9; tcq::STATES]),
+        rate: std::array::from_fn(|_| [3; tcq::STATES]),
+    };
+    for (name, prev, branch) in [
+        ("tcq_step", [80; tcq::STATES], &branches),
+        ("tcq_step/ties", [80; tcq::STATES], &equal),
+        (
+            "tcq_step/mixed",
+            std::array::from_fn(|i| if i % 2 == 0 { 80 } else { tcq::UNREACHED }),
+            &branches,
+        ),
+    ] {
+        let digest = || {
+            fingerprint(
+                prev.iter()
+                    .chain(branch.dist.as_flattened())
+                    .flat_map(|x| x.to_le_bytes())
+                    .chain(
+                        branch
+                            .rate
+                            .as_flattened()
+                            .iter()
+                            .flat_map(|x| x.to_le_bytes()),
+                    ),
+            )
+        };
+        let case = Workload::new(
+            depth,
+            name,
+            "tcq-step",
+            format_args!(r#""states":8,"lambda":300"#),
+            digest,
+        );
+        pair!(case, "encoder-tcq-step", || (), |kernel, ()| kernel
+            .tcq_step(black_box(&prev), black_box(branch), 300));
+    }
+}

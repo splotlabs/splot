@@ -167,9 +167,6 @@ impl DecodeSession {
     pub(crate) const fn backend(&self) -> splot_core::simd::ResolvedBackend {
         self.backend
     }
-    pub(crate) const fn kernels(&self) -> splot_recon::KernelSelection {
-        self.kernels
-    }
     pub(crate) fn rows(&self) -> Option<&DecoderRowScheduler> {
         self.rows.as_deref()
     }

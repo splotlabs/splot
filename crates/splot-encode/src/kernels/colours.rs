@@ -192,30 +192,107 @@ fn nearest_kernel<S: Simd>(simd: S, samples: &[u16], colors: &[u16], out: &mut [
         return;
     }
     let first = colors[0];
-    let rest = &colors[1..];
-    if len > 2
-        && let [second] = rest
+    let mids = if use_palette_midpoints(len) {
+        palette_midpoints(colors)
+    } else {
+        None
+    };
+    match mids {
+        Some(PaletteMidpoints::Pair(mid)) => map_sorted_palette(simd, samples, out, [mid]),
+        Some(PaletteMidpoints::Sorted { mids, count }) => {
+            map_sorted_palette(simd, samples, out, &mids[..count]);
+        }
+        None => nearest_distances(simd, samples, first, &colors[1..], out),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn register_nearest(
+    case: &super::timings::registration::Workload<impl FnOnce() -> u64>,
+    values: &[u16],
+    palette: &[u16],
+    initial: impl Fn() -> Vec<u8>,
+) {
+    use super::{EncoderKernels as _, ScalarKernels, kernels};
+    use std::hint::black_box;
+
+    const PAIR: (&str, &str) = ("midpoints", "encoder-palette-midpoint");
+    const SORTED: (&str, &str) = ("midpoints", "encoder-palette-midpoints");
+    const DISTANCE: (&str, &str) = ("distance", "encoder-palette-distance");
+    let n = values.len();
+    let mids = palette_midpoints(palette);
+    let route = match mids {
+        Some(PaletteMidpoints::Pair(_)) => PAIR,
+        Some(PaletteMidpoints::Sorted { .. }) => SORTED,
+        None => DISTANCE,
+    };
+    let entry = if use_palette_midpoints(n) {
+        route.1
+    } else {
+        DISTANCE.1
+    };
+    let scalar = |dst: &mut Vec<u8>| ScalarKernels.nearest_colours(values, palette, &mut dst[..n]);
+    case.entry(entry, &initial, scalar, |dst| {
+        kernels().nearest_colours(black_box(values), black_box(palette), &mut dst[..n]);
+    });
+    if let Some(mids) = mids {
+        dispatch!(Level::baseline(), token => {
+            match mids {
+                PaletteMidpoints::Pair(mid) => case.prepared(PAIR, &initial,
+                    |dst| map_sorted_palette(token, black_box(values), &mut dst[..n], black_box([mid])), scalar),
+                PaletteMidpoints::Sorted { mids, count } => case.prepared(SORTED, &initial,
+                    |dst| map_sorted_palette(token, black_box(values), &mut dst[..n], black_box(&mids[..count])), scalar),
+            }
+            case.bound(DISTANCE, initial,
+                |dst| nearest_distances(token, black_box(values), black_box(palette[0]), black_box(&palette[1..]), &mut dst[..n]), scalar);
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PaletteMidpoints {
+    Pair(u16),
+    Sorted { mids: [u16; 7], count: usize },
+}
+
+#[inline]
+const fn use_palette_midpoints(len: usize) -> bool {
+    len > 2
+}
+
+#[inline]
+fn palette_midpoints(colors: &[u16]) -> Option<PaletteMidpoints> {
+    if colors.len() < 2 {
+        return None;
+    }
+    let (&first, rest) = colors.split_first()?;
+    if let [second] = rest
         && first < *second
     {
-        map_sorted_palette(simd, samples, out, [first.midpoint(*second)]);
-        return;
+        return Some(PaletteMidpoints::Pair(first.midpoint(*second)));
     }
     let mut mids = [0; 7];
-    if len > 2
-        && let Some(mids) = mids.get_mut(..rest.len())
-        && colors.windows(2).zip(mids.iter_mut()).all(|(pair, mid)| {
+    let dst = mids.get_mut(..rest.len())?;
+    colors
+        .windows(2)
+        .zip(dst)
+        .all(|(pair, mid)| {
             *mid = pair[0].midpoint(pair[1]);
             pair[0] < pair[1]
         })
-    {
-        map_sorted_palette(simd, samples, out, mids);
-        return;
-    }
+        .then_some(PaletteMidpoints::Sorted {
+            mids,
+            count: rest.len(),
+        })
+}
+
+#[inline]
+fn nearest_distances<S: Simd>(simd: S, samples: &[u16], first: u16, rest: &[u16], out: &mut [u8]) {
     let mut outs = out.chunks_exact_mut(16);
     for (chunk, out) in samples.chunks_exact(16).zip(&mut outs) {
         nearest_group(simd, u16x16::from_slice(simd, chunk), first, rest).store_slice(out);
     }
-    if !len.is_multiple_of(16) {
+    if !samples.len().is_multiple_of(16) {
         let v = load_last_u16x16(simd, samples);
         store_last(out, &nearest_group(simd, v, first, rest).into());
     }

@@ -11,9 +11,9 @@ on:
         type: boolean
         default: false
       pairs:
-        description: Measured pairs per stream and thread count
+        description: Measured pairs (multiples of 6 qualify isolated kernels, other counts screen them)
         type: number
-        default: 8
+        default: 6
 
 permissions:
   contents: read
@@ -38,19 +38,42 @@ jobs:
           lscpu
           grep -qw avx512f /proc/cpuinfo
 
+      - name: Check timing pairs
+        if: ${{ inputs.timing }}
+        env:
+          PAIRS: ${{ inputs.pairs }}
+        run: |
+          python3 - <<'PYTHON'
+          import os
+          pairs = int(os.environ["PAIRS"])
+          if pairs < 2:
+              raise SystemExit("Use at least two timing pairs.")
+          if pairs % 6:
+              print("::notice::Isolated kernel timings use screening mode. Choose a multiple of six for a directional verdict.")
+          PYTHON
+
       - name: Require and exercise the forced AVX-512 backend
         run: cargo test -p splot-decode --profile "$SPLOT_TEST_PROFILE" --locked --test simd_backend_parity
 
-      - name: Compare native wide rows with the scalar oracle
+      - name: Verify registered AVX-512 kernels and their generic counterparts
+        env:
+          SPLOT_SIMD: avx512
+          RUST_MIN_STACK: 16777216
         run: |
-          cargo test -p splot-recon --profile "$SPLOT_TEST_PROFILE" --locked --lib \
-            film_grain::tests::wide_
-          cargo test -p splot-recon --profile "$SPLOT_TEST_PROFILE" --locked --lib \
-            intra_basic::wide_tests::wide_
-          cargo test -p splot-recon --profile "$SPLOT_TEST_PROFILE" --locked --lib \
-            intra::wide_tests::wide_
-          cargo test -p splot-recon --profile "$SPLOT_TEST_PROFILE" --locked --lib \
-            secondary_transform::wide_tests::wide_
+          options=(--suite splot_recon --profile "$SPLOT_TEST_PROFILE")
+          python3 scripts/kernel-suite.py verify "${options[@]}" --case wide/ --json --binaries \
+            > "$RUNNER_TEMP/wide.jsonl" 2> "$RUNNER_TEMP/wide-build.log" || { cat "$RUNNER_TEMP/wide-build.log" >&2; exit 1; }
+          bin=$(awk -F '\t' '$1 == "splot_recon" && NF == 2 { print $2 }' "$RUNNER_TEMP/wide-build.log")
+          test -x "$bin"
+          printf '%s\n' "$bin" > "$RUNNER_TEMP/wide-binary"
+          for grain in film_grain::tests::registered::rows::row_kernels_match_scalar_oracle_across_lengths_and_tables \
+                       film_grain::tests::rows::full_and_partial_noise_rows_match_the_scalar_oracle; do
+            "$bin" "$grain" --list --exact | grep -Fx "$grain: test"
+            "$bin" "$grain" --exact
+          done
+          "$bin" wide_tests::wide_
+          jq -ers 'map(select(.selector | endswith("/avx512")))[] | [.test, .selector] | @tsv' \
+            "$RUNNER_TEMP/wide.jsonl" > "$RUNNER_TEMP/wide-cases"
 
       - name: Fetch and verify the frozen EwoutH streams
         run: python3 scripts/prepare-simd-ewouth.py "$RUNNER_TEMP/ewouth"
@@ -71,15 +94,17 @@ jobs:
           cargo test -p splot-decode --profile "$SPLOT_TEST_PROFILE" --locked --test simd_backend_parity \
             frozen_ewouth_streaming_parity -- --ignored --exact --nocapture
 
-      - name: Measure AVX2 and AVX-512 grain rows, PAETH, palette and secondary-transform sums on the same core
+      - name: Compare registered generic and AVX-512 implementations on one core
         if: ${{ inputs.timing }}
+        env:
+          PAIRS: ${{ inputs.pairs }}
         run: |
+          read -r bin < "$RUNNER_TEMP/wide-binary"
           core=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
-          taskset -c "$core" cargo test -p splot-recon --release --locked --lib \
-            film_grain::tests::measure_wide_grain_noise_rows -- --ignored --exact --nocapture
-          taskset -c "$core" cargo test -p splot-recon --release --locked --lib \
-            intra_basic::wide_tests::measure_wide_paeth_blocks -- --ignored --exact --nocapture
-          taskset -c "$core" cargo test -p splot-recon --release --locked --lib \
-            intra::wide_tests::measure_wide_palette_blocks -- --ignored --exact --nocapture
-          taskset -c "$core" cargo test -p splot-recon --release --locked --lib \
-            secondary_transform::wide_tests::measure_wide_secondary_sums -- --ignored --exact --nocapture
+          while IFS=$'\t' read -r test wide; do
+            workload=${wide%/*}
+            taskset -c "$core" python3 scripts/compare-kernels.py "$bin" "$bin" --suite splot_recon --test "$test" \
+              --before-case "$workload/generic" --before-backend avx2 --after-case "$wide" --after-backend avx512 \
+              --pairs "$PAIRS" --repeats 2 --control \
+              --raw-file "$RUNNER_TEMP/${workload//\//_}.jsonl"
+          done < "$RUNNER_TEMP/wide-cases"

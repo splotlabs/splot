@@ -3,6 +3,56 @@
 
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy)]
+#[allow(
+    dead_code,
+    reason = "Each test executable exercises different kernel sources."
+)]
+pub enum KernelSource<'a> {
+    GenericSimd(&'a str),
+    NativeSimd(&'a str),
+    Packed,
+    Scalar,
+    Reference,
+    Control,
+    Composite,
+    Unknown,
+}
+
+impl<'a> KernelSource<'a> {
+    pub fn generic(isa: &'a str) -> Self {
+        match isa {
+            "fallback" => Self::Scalar,
+            "unknown" => Self::Unknown,
+            _ => Self::GenericSimd(isa),
+        }
+    }
+
+    fn fields(&self) -> (&str, &str) {
+        match self {
+            Self::GenericSimd(isa) => ("generic-simd", isa),
+            Self::NativeSimd(isa) => ("native-simd", isa),
+            Self::Packed => ("packed", ""),
+            Self::Scalar => ("scalar", ""),
+            Self::Reference => ("reference", ""),
+            Self::Control => ("control", ""),
+            Self::Composite => ("composite", ""),
+            Self::Unknown => ("unknown", ""),
+        }
+    }
+}
+
+#[test]
+fn generic_source_records_the_bound_level() {
+    for (isa, expected) in [
+        ("avx2", ("generic-simd", "avx2")),
+        ("fallback", ("scalar", "")),
+        ("unknown", ("unknown", "")),
+    ] {
+        assert_eq!(KernelSource::generic(isa).fields(), expected);
+    }
+}
+
 pub struct Fixture<'a> {
     pub workload_id: &'a str,
     pub descriptor: &'a str,
@@ -10,6 +60,7 @@ pub struct Fixture<'a> {
     pub requested_policy: &'a str,
     pub resolved_backend: &'a str,
     pub implementation: &'a str,
+    pub source: KernelSource<'a>,
     pub production_dispatch: bool,
 }
 
@@ -24,45 +75,48 @@ fn fixture_fingerprint_uses_fnv1a64() {
     assert_eq!(fingerprint(*b"hello"), 0xa430_d846_80aa_bd0b);
 }
 
-fn record(label: &str, fixture: Option<&Fixture<'_>>, mode: &str, result: &str) {
+fn record(label: &str, fixture: &Fixture<'_>, mode: &str, result: &str) {
     let suite = env!("CARGO_CRATE_NAME");
-    let metadata = fixture.map_or_else(
-        || "\t\t\tunknown\tunknown\tunknown\t".to_string(),
-        |f| {
-            assert!(
-                !f.descriptor.contains(['\t', '\n', '\r']),
-                "Use a single JSON line for the descriptor of {label}"
-            );
-            format!(
-                "{}\t{}\tfnv1a64:{:016x}\t{}\t{}\t{}\t{}",
-                f.workload_id,
-                f.descriptor,
-                f.input_fingerprint,
-                f.requested_policy,
-                f.resolved_backend,
-                f.implementation,
-                f.production_dispatch
-            )
-        },
+    assert!(
+        !fixture.descriptor.contains(['\t', '\n', '\r']),
+        "Use a single JSON line for the descriptor of {label}"
     );
-    println!("SPLOT_KERNEL_RECORD\t{suite}\t{label}\t{metadata}\t{mode}\t{result}");
-}
-
-pub fn selected_case(label: &str) -> bool {
-    let filter = std::env::var("SPLOT_KERNEL").unwrap_or_default();
-    if std::env::var_os("SPLOT_KERNEL_EXACT").is_some()
-        || std::env::var_os("SPLOT_KERNEL_CALLS").is_some()
-    {
-        label == filter
+    let metadata = format!(
+        "{}\t{}\tfnv1a64:{:016x}\t{}\t{}\t{}\t{}",
+        fixture.workload_id,
+        fixture.descriptor,
+        fixture.input_fingerprint,
+        fixture.requested_policy,
+        fixture.resolved_backend,
+        fixture.implementation,
+        fixture.production_dispatch
+    );
+    if std::env::var("SPLOT_KERNEL_JSON").as_deref() == Ok("2") {
+        let (kind, isa) = fixture.source.fields();
+        println!(
+            "SPLOT_KERNEL_RECORD_V2\t{suite}\t{label}\t{metadata}\t{kind}\t{isa}\t{mode}\t{result}"
+        );
     } else {
-        label.contains(&filter)
+        println!("SPLOT_KERNEL_RECORD\t{suite}\t{label}\t{metadata}\t{mode}\t{result}");
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "This test module also builds in suites without a fixture oracle."
-)]
+pub fn selected_case(label: &str) -> bool {
+    static FILTER: std::sync::OnceLock<(String, bool)> = std::sync::OnceLock::new();
+    let (filter, exact) = FILTER.get_or_init(|| {
+        (
+            std::env::var("SPLOT_KERNEL").unwrap_or_default(),
+            std::env::var_os("SPLOT_KERNEL_EXACT").is_some()
+                || std::env::var_os("SPLOT_KERNEL_CALLS").is_some(),
+        )
+    });
+    if *exact {
+        label == filter
+    } else {
+        label.contains(filter.as_str())
+    }
+}
+
 pub fn verify_case(label: &str, fixture: &Fixture<'_>, verify: impl FnOnce()) -> bool {
     if std::env::var_os("SPLOT_KERNEL_VERIFY").is_none() || !selected_case(label) {
         return false;
@@ -73,15 +127,33 @@ pub fn verify_case(label: &str, fixture: &Fixture<'_>, verify: impl FnOnce()) ->
         "Verification requires the exact selector and machine output"
     );
     verify();
-    record(label, Some(fixture), "verify", "");
+    record(label, fixture, "verify", "");
     true
 }
 
-pub fn measure(label: &str, run: impl FnMut()) {
-    measure_case(label, None, run);
+#[allow(
+    dead_code,
+    reason = "The test suites share this file and use different fixture types."
+)]
+pub fn checked_case<S: ?Sized, R>(
+    label: &str,
+    fixture: &Fixture<'_>,
+    state: &mut S,
+    mut run: impl FnMut(&mut S) -> R,
+    check: impl FnOnce(&S, R),
+) {
+    if verify_case(label, fixture, || {
+        let result = run(state);
+        check(state, result);
+    }) {
+        return;
+    }
+    measure_case(label, fixture, || {
+        std::hint::black_box(run(std::hint::black_box(&mut *state)));
+    });
 }
 
-pub fn measure_case(label: &str, fixture: Option<&Fixture<'_>>, mut run: impl FnMut()) {
+pub fn measure_case(label: &str, fixture: &Fixture<'_>, mut run: impl FnMut()) {
     if !selected_case(label) {
         return;
     }

@@ -347,23 +347,26 @@ pub(in crate::subpel_mc) struct Program<'a, 'b> {
     pub(in crate::subpel_mc) forward: i32,
 }
 
-pub(in crate::subpel_mc) struct Strip<'a, 'b, O>(&'a Block<'b, u8>, &'a mut O);
+pub(in crate::subpel_mc) struct Strip<'a, 'b, O>(
+    pub(in crate::subpel_mc) &'a Block<'b, u8>,
+    pub(in crate::subpel_mc) &'a mut O,
+);
 
-pub(in crate::subpel_mc) struct Strips<'a, 'b, O>([Strip<'a, 'b, O>; 2]);
+pub(in crate::subpel_mc) struct Strips<'a, 'b, O>(pub(in crate::subpel_mc) [Strip<'a, 'b, O>; 2]);
 
 pub(in crate::subpel_mc) struct Compound<'a, 'b, const CELL: bool, const P: usize>(
-    [[&'a Block<'b, u8>; 2]; P],
-    i32,
-    [(&'a mut [u8], usize); P],
+    pub(in crate::subpel_mc) [[&'a Block<'b, u8>; 2]; P],
+    pub(in crate::subpel_mc) i32,
+    pub(in crate::subpel_mc) [(&'a mut [u8], usize); P],
 );
 
 pub(in crate::subpel_mc) struct Windows<'a, 'b>(
-    [(&'b [u8], Geometry); 2],
-    [&'a Window; 2],
-    [[i32; 4]; 2],
-    i32,
-    &'a mut [u8],
-    usize,
+    pub(in crate::subpel_mc) [(&'b [u8], Geometry); 2],
+    pub(in crate::subpel_mc) [&'a Window; 2],
+    pub(in crate::subpel_mc) [[i32; 4]; 2],
+    pub(in crate::subpel_mc) i32,
+    pub(in crate::subpel_mc) &'a mut [u8],
+    pub(in crate::subpel_mc) usize,
 );
 
 #[inline]
@@ -382,7 +385,11 @@ pub(in crate::subpel_mc) fn compound_windows(
     dot::run(t, job)
 }
 
-pub(in crate::subpel_mc) struct Programs<'a, 'b>(Program<'a, 'b>, usize, &'a mut Written);
+pub(in crate::subpel_mc) struct Programs<'a, 'b>(
+    pub(in crate::subpel_mc) Program<'a, 'b>,
+    pub(in crate::subpel_mc) usize,
+    pub(in crate::subpel_mc) &'a mut Written,
+);
 
 #[inline]
 pub(in crate::subpel_mc) fn program(
@@ -418,100 +425,7 @@ pub(in crate::subpel_mc) fn program(
 
 #[inline]
 pub(in crate::subpel_mc) fn predict(t: Neon, block: &Block<'_, u8>, sink: &mut Sink<'_>) -> bool {
-    let w = block.w;
-    match sink {
-        Sink::Put { output, stride } => {
-            dot::run(
-                t,
-                Strip(
-                    block,
-                    &mut Put {
-                        output,
-                        stride: *stride,
-                    },
-                ),
-            );
-        }
-        Sink::PutWide { output, stride, .. } => {
-            dot::run(
-                t,
-                Strip(
-                    block,
-                    &mut Put {
-                        output,
-                        stride: *stride,
-                    },
-                ),
-            );
-        }
-        Sink::Prep { output, stride } => {
-            dot::run(
-                t,
-                Strip(
-                    block,
-                    &mut Prep {
-                        output,
-                        stride: *stride,
-                    },
-                ),
-            );
-        }
-        Sink::PrepNarrow { output, stride } => {
-            dot::run(
-                t,
-                Strip(
-                    block,
-                    &mut Prep {
-                        output,
-                        stride: *stride,
-                    },
-                ),
-            );
-        }
-        Sink::Average {
-            pred0,
-            forward,
-            output,
-            stride,
-        } => {
-            let (forward, stride) = (*forward, *stride);
-            dot::run(
-                t,
-                Strip(
-                    block,
-                    &mut Average {
-                        pred0,
-                        w,
-                        forward,
-                        output,
-                        stride,
-                    },
-                ),
-            );
-        }
-        Sink::AverageNarrow {
-            pred0,
-            forward,
-            output,
-            stride,
-        } => {
-            let (forward, stride) = (*forward, *stride);
-            dot::run(
-                t,
-                Strip(
-                    block,
-                    &mut Average {
-                        pred0,
-                        w,
-                        forward,
-                        output,
-                        stride,
-                    },
-                ),
-            );
-        }
-        Sink::AverageWide { .. } => {}
-    }
+    with_byte_sink!(sink, block.w, |out| dot::run(t, Strip(block, out)));
     true
 }
 

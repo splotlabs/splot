@@ -333,6 +333,102 @@ fn filter_run_groups<
     })
 }
 
+#[cfg(test)]
+pub(crate) mod row_fixture {
+    use super::*;
+    use crate::kernel_timing::{Fixture, KernelSource, checked_case};
+
+    pub(crate) struct Rows<'a> {
+        pub window: &'a [&'a [u8]],
+        pub classes: Classes<'a>,
+        pub width: usize,
+        pub height: usize,
+        pub stride: usize,
+        pub max_sample: u16,
+    }
+
+    pub(crate) fn checked_word_rows<
+        'a,
+        F: TapPairs,
+        const WINDOW: usize,
+        const REACH: usize,
+        const N: usize,
+    >(
+        backend: SimdBackend,
+        name: &str,
+        word_rows: impl Fn() -> Rows<'a>,
+        fixture: &Fixture<'_>,
+        word_descriptor: &str,
+        expected: &[u8; N],
+        word_wrapper: impl FnMut(&mut [u8; N]) -> bool,
+    ) {
+        let isa = backend.kind().as_str();
+        let (selector, route, source) = match isa {
+            "neon" => ("word-neon", "by-lane.neon", KernelSource::NativeSimd(isa)),
+            "avx2" => ("word-avx2", "groups.avx2", KernelSource::NativeSimd(isa)),
+            _ => ("word-generic", isa, KernelSource::generic(isa)),
+        };
+        let work = fixture.workload_id;
+        let mut output = [expected[0]; N];
+        let check = |out: &[u8; N], wrote: bool| {
+            assert!(wrote);
+            assert_eq!(out, expected);
+        };
+        checked_case(
+            &format!("{work}/word"),
+            &Fixture {
+                descriptor: word_descriptor,
+                implementation: &format!("{name}.word.dispatch.{route}"),
+                source,
+                production_dispatch: false,
+                ..*fixture
+            },
+            &mut output,
+            word_wrapper,
+            check,
+        );
+
+        let direct = Fixture {
+            implementation: &format!("{name}.word.{route}"),
+            source,
+            production_dispatch: false,
+            ..*fixture
+        };
+        let selector = format!("{work}/{selector}");
+        output.fill(expected[0]);
+        #[cfg(target_arch = "aarch64")]
+        let run = {
+            let token = backend.token();
+            move |out: &mut [u8; N]| {
+                let rows = word_rows();
+                F::by_lane(
+                    token,
+                    by_lane::Rows::Bytes(rows.window),
+                    rows.height,
+                    (0, rows.width),
+                    rows.classes,
+                    (by_lane::Out::Bytes(&mut out[1..]), rows.stride),
+                    rows.max_sample,
+                )
+            }
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let run = |out: &mut [u8; N]| {
+            let rows = word_rows();
+            filter_run_groups::<F, _, _, WINDOW, REACH>(
+                backend,
+                rows.window,
+                rows.height,
+                (0, rows.width),
+                rows.classes,
+                (&mut out[1..], rows.stride),
+                rows.max_sample,
+            )
+        };
+        checked_case(&selector, &direct, &mut output, run, check);
+    }
+}
+
 pub(crate) trait TapPairs {
     const RADIUS: usize;
     const TAPS: &'static [(isize, isize)];

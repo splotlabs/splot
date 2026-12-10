@@ -185,23 +185,80 @@ pub(super) fn sse_scalar(
         .sum()
 }
 
-pub(super) fn sad_simd(
-    src: &[u16],
-    src_stride: usize,
-    pred: &[u16],
-    pred_stride: usize,
-    dims: BlockDims,
-) -> u32 {
-    dispatch!(Level::baseline(), simd => sad_kernel(simd, src, src_stride, pred, pred_stride, dims))
+macro_rules! register_block_reduction {
+    ($method:ident, $entry:ident, $kernel:ident, $register:ident: $result:ty, $packed:ident, $rows:ident) => {
+        pub(super) fn $entry(
+            src: &[u16],
+            src_stride: usize,
+            pred: &[u16],
+            pred_stride: usize,
+            dims: BlockDims,
+        ) -> $result {
+            dispatch!(Level::baseline(), token => {
+                $kernel(token, src, src_stride, pred, pred_stride, dims)
+            })
+        }
+
+        #[inline]
+        fn $kernel<S: Simd>(
+            token: S,
+            src: &[u16],
+            src_stride: usize,
+            pred: &[u16],
+            pred_stride: usize,
+            dims: BlockDims,
+        ) -> $result {
+            if let Some(blocks) = blocks_4x4(src, src_stride, pred, pred_stride, dims) {
+                $packed(token, blocks)
+            } else {
+                $rows(token, src, src_stride, pred, pred_stride, dims)
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn $register(
+            case: &super::timings::registration::Workload<impl FnOnce() -> u64>,
+            src: &[u16],
+            stride: usize,
+            pred: &[u16],
+            dims: BlockDims,
+        ) {
+            use super::{EncoderKernels as _, ScalarKernels, kernels};
+            use std::hint::black_box;
+
+            const PACKED: (&str, &str) = (
+                "packed4x4",
+                concat!("encoder-", stringify!($method), "-packed4x4"),
+            );
+            const ROWS: (&str, &str) = ("rows", concat!("encoder-", stringify!($method), "-rows"));
+            let packed = blocks_4x4(src, stride, pred, stride, dims);
+            let entry = if packed.is_some() { PACKED } else { ROWS };
+            let scalar = |(): &mut ()| ScalarKernels.$method(src, stride, pred, stride, dims);
+            case.entry(entry.1, || (), scalar, |()| {
+                kernels().$method(black_box(src), stride, black_box(pred), stride, dims)
+            });
+            if let Some(blocks) = packed {
+                dispatch!(Level::baseline(), token => {
+                    case.prepared(PACKED, || (), |()| $packed(token, *black_box(&blocks)), scalar);
+                    case.bound(ROWS, || (), |()| {
+                        $rows(token, black_box(src), stride, black_box(pred), stride, dims)
+                    }, scalar);
+                });
+            }
+        }
+    };
 }
 
-/// Loads a complete strided 4×4 block into contiguous lanes.
+register_block_reduction!(sad, sad_simd, sad_kernel, register_sad: u32, sad_packed_4x4, sad_rows);
+register_block_reduction!(sse, sse_simd, sse_kernel, register_sse: u64, sse_packed_4x4, sse_rows);
+
+/// Gets the four rows of a complete strided 4×4 block.
 #[inline]
-fn block_4x4(samples: &[u16], stride: usize) -> Option<[[u16; 4]; 4]> {
+fn block_4x4(samples: &[u16], stride: usize) -> Option<[&[u16; 4]; 4]> {
     if stride < 4 {
         return None;
     }
-    let row = |offset: usize| samples.get(offset..)?.first_chunk::<4>().copied();
+    let row = |offset: usize| samples.get(offset..)?.first_chunk::<4>();
     Some([
         row(0)?,
         row(stride)?,
@@ -210,28 +267,38 @@ fn block_4x4(samples: &[u16], stride: usize) -> Option<[[u16; 4]; 4]> {
     ])
 }
 
+type PackedBlocks<'a> = [[&'a [u16; 4]; 4]; 2];
+
 #[inline]
-fn diff_4x4<S: Simd>(
-    simd: S,
-    src: &[u16],
+fn blocks_4x4<'a>(
+    src: &'a [u16],
     src_stride: usize,
-    pred: &[u16],
+    pred: &'a [u16],
     pred_stride: usize,
     dims: BlockDims,
-) -> Option<(u32x8<S>, u32x8<S>)> {
+) -> Option<PackedBlocks<'a>> {
     if dims.width() != 4 || dims.height() != 4 {
         return None;
     }
-    let a = block_4x4(src, src_stride)?;
-    let b = block_4x4(pred, pred_stride)?;
-    let a = u16x16::from_slice(simd, a.as_flattened());
-    let b = u16x16::from_slice(simd, b.as_flattened());
-    Some((a.max(b) - a.min(b)).widen())
+    Some([block_4x4(src, src_stride)?, block_4x4(pred, pred_stride)?])
 }
 
-/// The sum of `|d|` in 8 `u32` lanes.
 #[inline]
-fn sad_kernel<S: Simd>(
+fn diff_4x4<S: Simd>(simd: S, blocks: PackedBlocks<'_>) -> (u32x8<S>, u32x8<S>) {
+    let [a, b] = blocks.map(|rows| rows.map(|&row| row));
+    let a = u16x16::from_slice(simd, a.as_flattened());
+    let b = u16x16::from_slice(simd, b.as_flattened());
+    (a.max(b) - a.min(b)).widen()
+}
+
+#[inline]
+fn sad_packed_4x4<S: Simd>(simd: S, blocks: PackedBlocks<'_>) -> u32 {
+    let (lo, hi) = diff_4x4(simd, blocks);
+    (lo + hi).reduce_sum()
+}
+
+#[inline]
+fn sad_rows<S: Simd>(
     simd: S,
     src: &[u16],
     src_stride: usize,
@@ -239,9 +306,6 @@ fn sad_kernel<S: Simd>(
     pred_stride: usize,
     dims: BlockDims,
 ) -> u32 {
-    if let Some((lo, hi)) = diff_4x4(simd, src, src_stride, pred, pred_stride, dims) {
-        return (lo + hi).reduce_sum();
-    }
     let mut acc = u32x8::splat(simd, 0);
     for_each_row_pair(src, src_stride, pred, pred_stride, dims, |a, b| {
         row_abs_diff(simd, a, b, |d| acc += d);
@@ -289,6 +353,30 @@ pub(super) fn sad_row_simd(
     });
 }
 
+const SAD_ROW_LANES: usize = 8;
+
+#[inline]
+fn prefer_candidate_lanes(dims: BlockDims, candidates: usize) -> bool {
+    dims.width() == 4 && candidates >= 6
+}
+
+#[inline]
+fn sad_row_candidate_lanes_fit(
+    src: &[u16],
+    src_stride: usize,
+    pred: &[u16],
+    pred_stride: usize,
+    dims: BlockDims,
+    candidates: usize,
+) -> bool {
+    let (w, h) = (dims.width(), dims.height());
+    src_stride >= w
+        && pred_stride >= w
+        && src.len() >= (h - 1) * src_stride + w
+        && pred.len()
+            >= (h - 1) * pred_stride + w + candidates.div_ceil(SAD_ROW_LANES) * SAD_ROW_LANES - 1
+}
+
 #[inline]
 fn sad_row_kernel<S: Simd>(
     simd: S,
@@ -299,27 +387,94 @@ fn sad_row_kernel<S: Simd>(
     dims: BlockDims,
     out: &mut [u32],
 ) {
-    const L: usize = 8;
-    let (w, h) = (dims.width(), dims.height());
-    let full = w == 4
-        && out.len() >= 6
-        && src_stride >= w
-        && pred_stride >= w
-        && src.len() >= (h - 1) * src_stride + w
-        && pred.len() >= (h - 1) * pred_stride + w + out.len().div_ceil(L) * L - 1;
-    if !full {
-        for (k, out) in out.iter_mut().enumerate() {
-            *out = sad_kernel(
-                simd,
-                src,
-                src_stride,
-                pred.get(k..).unwrap_or_default(),
+    if prefer_candidate_lanes(dims, out.len())
+        && sad_row_candidate_lanes_fit(src, src_stride, pred, pred_stride, dims, out.len())
+    {
+        sad_row_candidates(simd, src, src_stride, pred, pred_stride, dims, out);
+    } else {
+        sad_row_by_block(simd, src, src_stride, pred, pred_stride, dims, out);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn register_sad_row(
+    case: &super::timings::registration::Workload<impl FnOnce() -> u64>,
+    (src, stride): (&[u16], usize),
+    (pred, pred_stride): (&[u16], usize),
+    dims: BlockDims,
+    count: usize,
+    initial: impl Fn() -> Vec<u32>,
+) {
+    use super::{EncoderKernels as _, ScalarKernels, kernels};
+    use std::hint::black_box;
+
+    const LANES: (&str, &str) = ("candidates", "encoder-sad-row-candidates");
+    const BLOCKS: (&str, &str) = ("by-block", "encoder-sad-row-by-block");
+    let admitted = sad_row_candidate_lanes_fit(src, stride, pred, pred_stride, dims, count);
+    let scalar = |dst: &mut Vec<u32>| {
+        ScalarKernels.sad_row(src, stride, pred, pred_stride, dims, &mut dst[..count]);
+    };
+    case.entry(
+        if admitted && prefer_candidate_lanes(dims, count) {
+            LANES.1
+        } else {
+            BLOCKS.1
+        },
+        &initial,
+        scalar,
+        |dst| {
+            kernels().sad_row(
+                black_box(src),
+                stride,
+                black_box(pred),
                 pred_stride,
                 dims,
+                &mut dst[..count],
             );
-        }
-        return;
+        },
+    );
+    if admitted {
+        dispatch!(Level::baseline(), token => {
+            case.bound(LANES, &initial, |dst| sad_row_candidates(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);
+            case.bound(BLOCKS, &initial, |dst| sad_row_by_block(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);
+        });
     }
+}
+
+#[inline]
+fn sad_row_by_block<S: Simd>(
+    simd: S,
+    src: &[u16],
+    src_stride: usize,
+    pred: &[u16],
+    pred_stride: usize,
+    dims: BlockDims,
+    out: &mut [u32],
+) {
+    for (k, out) in out.iter_mut().enumerate() {
+        *out = sad_kernel(
+            simd,
+            src,
+            src_stride,
+            pred.get(k..).unwrap_or_default(),
+            pred_stride,
+            dims,
+        );
+    }
+}
+
+#[inline]
+fn sad_row_candidates<S: Simd>(
+    simd: S,
+    src: &[u16],
+    src_stride: usize,
+    pred: &[u16],
+    pred_stride: usize,
+    dims: BlockDims,
+    out: &mut [u32],
+) {
+    const L: usize = SAD_ROW_LANES;
+    let (w, h) = (dims.width(), dims.height());
     for (group, out) in out.chunks_mut(L).enumerate() {
         let mut acc = u32x8::splat(simd, 0);
         for y in 0..h {
@@ -338,26 +493,29 @@ fn sad_row_kernel<S: Simd>(
     }
 }
 
-pub(super) fn sse_simd(
+#[inline]
+fn sse_packed_4x4<S: Simd>(simd: S, blocks: PackedBlocks<'_>) -> u64 {
+    let (lo, hi) = diff_4x4(simd, blocks);
+    let mut sum = u64x4::splat(simd, 0);
+    add_squares(&mut sum, lo);
+    add_squares(&mut sum, hi);
+    sum.reduce_sum()
+}
+
+#[inline]
+fn sse_rows<S: Simd>(
+    simd: S,
     src: &[u16],
     src_stride: usize,
     pred: &[u16],
     pred_stride: usize,
     dims: BlockDims,
 ) -> u64 {
-    dispatch!(Level::baseline(), simd => {
-        if let Some((lo, hi)) = diff_4x4(simd, src, src_stride, pred, pred_stride, dims) {
-            let mut sum = u64x4::splat(simd, 0);
-            add_squares(&mut sum, lo);
-            add_squares(&mut sum, hi);
-            return sum.reduce_sum();
-        }
-        let mut acc = u64x4::splat(simd, 0);
-        for_each_row_pair(src, src_stride, pred, pred_stride, dims, |a, b| {
-            row_abs_diff(simd, a, b, |d| add_squares(&mut acc, d));
-        });
-        acc.reduce_sum()
-    })
+    let mut acc = u64x4::splat(simd, 0);
+    for_each_row_pair(src, src_stride, pred, pred_stride, dims, |a, b| {
+        row_abs_diff(simd, a, b, |d| add_squares(&mut acc, d));
+    });
+    acc.reduce_sum()
 }
 
 #[cfg(test)]
@@ -510,7 +668,7 @@ fn residual_kernel<S: Simd>(
 }
 
 /// The SATD tile side for `dims`: 8 when both sides allow it, else 4.
-fn satd_tile(dims: BlockDims) -> usize {
+pub(super) fn satd_tile(dims: BlockDims) -> usize {
     if dims.width() >= 8 && dims.height() >= 8 {
         8
     } else {
@@ -725,202 +883,4 @@ fn hadamard_columns<S: Simd, V: SimdBase<S, Element = i32>, const N: usize>(v: &
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{sse_row_scalar, sse_row_simd};
-    use crate::kernels::{tail_lengths, test_samples};
-    use proptest::prelude::*;
-
-    use super::super::{BlockDims, EncoderKernels, ScalarKernels, SimdKernels, kernels};
-
-    fn side() -> impl Strategy<Value = usize> {
-        (2u32..=8).prop_map(|log2| 1usize << log2)
-    }
-
-    /// Two strided blocks of `w x h` samples below `2^bits`.
-    fn blocks() -> impl Strategy<Value = (BlockDims, usize, Vec<u16>, usize, Vec<u16>)> {
-        (
-            side(),
-            side(),
-            prop_oneof![0usize..9, 9usize..300],
-            prop_oneof![0usize..9, 9usize..300],
-            prop_oneof![Just(8u32), Just(10), Just(16)],
-        )
-            .prop_flat_map(|(w, h, pad_a, pad_b, bits)| {
-                let max = ((1u32 << bits) - 1) as u16;
-                let (sa, sb) = (w + pad_a, w + pad_b);
-                (
-                    Just(BlockDims::new(w, h).unwrap()),
-                    Just(sa),
-                    proptest::collection::vec(0..=max, (h - 1) * sa + w),
-                    Just(sb),
-                    proptest::collection::vec(0..=max, (h - 1) * sb + w),
-                )
-            })
-    }
-
-    proptest! {
-        #[test]
-        fn simd_matches_scalar((dims, sa, a, sb, b) in blocks()) {
-            prop_assert_eq!(SimdKernels.sad(&a, sa, &b, sb, dims), ScalarKernels.sad(&a, sa, &b, sb, dims));
-            prop_assert_eq!(SimdKernels.sse(&a, sa, &b, sb, dims), ScalarKernels.sse(&a, sa, &b, sb, dims));
-            prop_assert_eq!(SimdKernels.satd(&a, sa, &b, sb, dims), ScalarKernels.satd(&a, sa, &b, sb, dims));
-            let len = dims.width() * dims.height();
-            let (mut simd, mut scalar) = (vec![0; len], vec![1; len]);
-            SimdKernels.residual(&a, sa, &b, sb, dims, &mut simd);
-            ScalarKernels.residual(&a, sa, &b, sb, dims, &mut scalar);
-            prop_assert_eq!(simd, scalar);
-        }
-
-        /// SADs at consecutive horizontal candidates, with slices that hold
-        /// every candidate or fewer.
-        #[test]
-        fn row_sad_simd_matches_scalar(
-            (dims, sa, a, sb, b) in blocks(),
-            extra in 0usize..40,
-            count in 0usize..20,
-            short in any::<prop::sample::Index>(),
-        ) {
-            let mut b = b;
-            b.extend((0..extra + count).map(|i| (i * 37 % 1021) as u16));
-            let b = if count % 3 == 0 { &b[..short.index(b.len() + 1)] } else { &b[..] };
-            let (mut simd, mut scalar) = (vec![0; count], vec![1; count]);
-            SimdKernels.sad_row(&a, sa, b, sb, dims, &mut simd);
-            ScalarKernels.sad_row(&a, sa, b, sb, dims, &mut scalar);
-            prop_assert_eq!(simd, scalar);
-        }
-
-        /// Rows of any length, both slices of different lengths.
-        #[test]
-        fn row_sse_simd_matches_scalar(
-            a in proptest::collection::vec(any::<u16>(), 0..100),
-            b in proptest::collection::vec(any::<u16>(), 0..100),
-        ) {
-            prop_assert_eq!(SimdKernels.sse_row(&a, &b), ScalarKernels.sse_row(&a, &b));
-        }
-
-        /// Short sample slices and a short `out` drop the same rows on both paths.
-        #[test]
-        fn simd_matches_scalar_on_short_slices(
-            (dims, sa, a, sb, b) in blocks(),
-            (keep_a, keep_b, keep_out) in any::<(prop::sample::Index, prop::sample::Index, prop::sample::Index)>(),
-        ) {
-            let a = &a[..keep_a.index(a.len() + 1)];
-            let b = &b[..keep_b.index(b.len() + 1)];
-            prop_assert_eq!(SimdKernels.sad(a, sa, b, sb, dims), ScalarKernels.sad(a, sa, b, sb, dims));
-            prop_assert_eq!(SimdKernels.sse(a, sa, b, sb, dims), ScalarKernels.sse(a, sa, b, sb, dims));
-            prop_assert_eq!(SimdKernels.satd(a, sa, b, sb, dims), ScalarKernels.satd(a, sa, b, sb, dims));
-            let len = keep_out.index(dims.width() * dims.height() + 1);
-            let (mut simd, mut scalar) = (vec![7; len], vec![7; len]);
-            SimdKernels.residual(a, sa, b, sb, dims, &mut simd);
-            ScalarKernels.residual(a, sa, b, sb, dims, &mut scalar);
-            prop_assert_eq!(simd, scalar);
-        }
-    }
-
-    #[test]
-    fn four_by_four_handles_strides_and_short_rows_at_full_sample_range() {
-        let dims = BlockDims::new(4, 4).unwrap();
-        let mut src = [98; 31];
-        let mut pred = [721; 37];
-        for row in 0..4 {
-            for x in 0..4 {
-                src[row * 9 + x] = if (row + x) % 2 == 0 { u16::MAX } else { 0 };
-                pred[row * 11 + x] = u16::MAX - src[row * 9 + x];
-            }
-        }
-        for a in [&src[..], &src[..30]] {
-            for b in [&pred[..], &pred[..36]] {
-                assert_eq!(
-                    SimdKernels.sad(a, 9, b, 11, dims),
-                    ScalarKernels.sad(a, 9, b, 11, dims)
-                );
-                assert_eq!(
-                    SimdKernels.sse(a, 9, b, 11, dims),
-                    ScalarKernels.sse(a, 9, b, 11, dims)
-                );
-                for out_len in [0, 3, 4, 12, 15, 16, 21] {
-                    let (mut simd, mut scalar) = (vec![-77; out_len], vec![-77; out_len]);
-                    SimdKernels.residual(a, 9, b, 11, dims, &mut simd);
-                    ScalarKernels.residual(a, 9, b, 11, dims, &mut scalar);
-                    assert_eq!(simd, scalar, "out_len={out_len}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn residual_matches_scalar_across_widths_and_extremes() {
-        for (w, h) in [(4, 4), (4, 8), (8, 4), (8, 8), (16, 4), (32, 8), (64, 4)] {
-            let dims = BlockDims::new(w, h).unwrap();
-            let (sa, sb) = (w + 3, w + 5);
-            let a = test_samples(h * sa, 16, (w * 17 + h) as u32);
-            let b = test_samples(h * sb, 16, (w * 31 + h) as u32);
-            for out_len in [w * h + 5, w * h, w * (h - 1) + w - 1] {
-                let (mut simd, mut scalar) = (vec![123_456; out_len], vec![123_456; out_len]);
-                SimdKernels.residual(&a, sa, &b, sb, dims, &mut simd);
-                ScalarKernels.residual(&a, sa, &b, sb, dims, &mut scalar);
-                assert_eq!(simd, scalar, "{w}x{h} out_len={out_len}");
-            }
-        }
-    }
-
-    #[test]
-    fn constant_difference_values() {
-        for (w, h) in [(4, 4), (8, 8), (16, 4), (128, 128), (256, 256)] {
-            let dims = BlockDims::new(w, h).unwrap();
-            let a = vec![300u16; w * h];
-            let b = vec![297u16; w * h];
-            let n = (w * h) as u64;
-            for k in [
-                &ScalarKernels as &dyn EncoderKernels,
-                &SimdKernels,
-                kernels(),
-            ] {
-                assert_eq!(u64::from(k.sad(&a, w, &b, w, dims)), 3 * n);
-                assert_eq!(k.sse(&a, w, &b, w, dims), 9 * n);
-                assert_eq!(
-                    k.satd(&a, w, &b, w, dims),
-                    3 * n,
-                    "flat SATD equals SAD at {w}x{h}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn satd_of_one_hadamard_basis_is_one_coefficient() {
-        let dims = BlockDims::new(4, 4).unwrap();
-        let a: Vec<u16> = (0..16)
-            .map(|i| if (i % 4) % 2 == 0 { 110 } else { 90 })
-            .collect();
-        let b = vec![100u16; 16];
-        assert_eq!(ScalarKernels.satd(&a, 4, &b, 4, dims), 160);
-        assert_eq!(SimdKernels.satd(&a, 4, &b, 4, dims), 160);
-    }
-
-    #[test]
-    fn rejects_unsupported_sizes() {
-        assert!(BlockDims::new(2, 4).is_err());
-        assert!(BlockDims::new(12, 4).is_err());
-        assert!(BlockDims::new(4, 512).is_err());
-    }
-
-    #[test]
-    fn row_sse_matches_scalar_at_every_tail_length() {
-        for bits in [8, 10, 16] {
-            for len in tail_lengths(16) {
-                let (a, b) = (test_samples(len, bits, 1), test_samples(len + 3, bits, 2));
-                assert_eq!(
-                    sse_row_simd(&a, &b),
-                    sse_row_scalar(&a, &b),
-                    "{bits}-bit, {len}"
-                );
-                assert_eq!(
-                    sse_row_simd(&b, &a),
-                    sse_row_scalar(&b, &a),
-                    "{bits}-bit, {len}"
-                );
-            }
-        }
-    }
-}
+mod tests;

@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use super::oracle::{middle_oracle, one_sided_oracle};
 use super::*;
-use crate::intra_dc_math::round2_u32;
-use crate::math::round2_i32;
 
 fn rect(lw: u8, lh: u8) -> IntraRectBlockSize {
     IntraRectBlockSize::new(lw, lh).unwrap()
 }
 
-fn fill_edge(len: usize, max: u16, kind: usize, seed: &mut u64) -> Vec<u16> {
+pub(super) fn fill_edge(len: usize, max: u16, kind: usize, seed: &mut u64) -> Vec<u16> {
     (0..len)
         .map(|i| match kind {
             0 => 0,
@@ -27,104 +26,6 @@ fn fill_edge(len: usize, max: u16, kind: usize, seed: &mut u64) -> Vec<u16> {
             }
         })
         .collect()
-}
-
-fn bilinear<T: ReconSample>(a: T, b: T, shift: u16) -> u16 {
-    let w =
-        u32::from(a.to_u16()) * u32::from(32 - shift) + u32::from(b.to_u16()) * u32::from(shift);
-    round2_u32(w, 5) as u16
-}
-
-fn idif_tap<T: ReconSample>(
-    edge: &[T],
-    base: i32,
-    shift: u16,
-    bit_depth: BitDepth,
-    edge_shift: i32,
-) -> u16 {
-    if shift == 0 {
-        let off = logical_edge_offset(base, edge_shift, edge.len()).unwrap();
-        return edge[off].to_u16();
-    }
-    let off = logical_edge_offset(base - 1, edge_shift, edge.len()).unwrap();
-    let sum: i32 = DR_INTERP_FILTER[usize::from(shift)]
-        .iter()
-        .zip(&edge[off..off + 4])
-        .map(|(&t, s)| t * i32::from(s.to_u16()))
-        .sum();
-    round2_i32(sum, 7).clamp(0, i32::from(bit_depth.max_sample())) as u16
-}
-
-fn one_sided_oracle<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraDirectionalAngle,
-    edge: &[T],
-    idif: bool,
-    mrl: usize,
-) -> Vec<u16> {
-    let (w, h) = (size.width(), size.height());
-    let max_base = if idif { w + h - 1 + 2 * mrl } else { w + h - 1 };
-    let mut out = vec![0u16; w * h];
-    for r in 0..h {
-        for c in 0..w {
-            let (idx, along) = match angle.branch() {
-                DirectionalAngleBranch::Above { derivative } => {
-                    ((r + 1 + mrl) * usize::from(derivative), c)
-                }
-                DirectionalAngleBranch::Left { derivative } => {
-                    ((c + 1 + mrl) * usize::from(derivative), r)
-                }
-            };
-            let base = (idx >> 6) + along;
-            let shift = ((idx >> 1) & 0x1f) as u16;
-            out[r * w + c] = if idif {
-                let b = (base.min(max_base)) as i32;
-                let s = if base > max_base { 0 } else { shift };
-                idif_tap(edge, b, s, bit_depth, 2)
-            } else if base < max_base {
-                bilinear(edge[base], edge[base + 1], shift)
-            } else {
-                edge[max_base].to_u16()
-            };
-        }
-    }
-    out
-}
-
-fn middle_oracle<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraMiddleDirectionalAngle,
-    left: &[T],
-    above: &[T],
-    idif: bool,
-    mrl: usize,
-) -> Vec<u16> {
-    let (w, h) = (size.width(), size.height());
-    let b = angle.branch();
-    let mrl_i = mrl as i32;
-    let mut out = vec![0u16; w * h];
-    for r in 0..h {
-        for c in 0..w {
-            let above_idx = (c as i32) * 64 - ((r as i32) + 1 + mrl_i) * i32::from(b.dx);
-            let above_base = above_idx >> 6;
-            let (edge, base, shift) = if above_base >= -1 - mrl_i {
-                (above, above_base, directional_shift(above_idx))
-            } else {
-                let left_idx = (r as i32) * 64 - ((c as i32) + 1 + mrl_i) * i32::from(b.dy);
-                (left, left_idx >> 6, directional_shift(left_idx))
-            };
-            out[r * w + c] = if idif {
-                idif_tap(edge, base, shift, bit_depth, 2 + mrl_i)
-            } else {
-                let o0 = logical_edge_offset(base, 1, edge.len()).unwrap();
-                let o1 = logical_edge_offset(base + 1, 1, edge.len()).unwrap();
-                bilinear(edge[o0], edge[o1], shift)
-            };
-        }
-    }
-    out
 }
 
 #[test]

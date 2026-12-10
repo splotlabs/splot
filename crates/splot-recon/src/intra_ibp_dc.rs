@@ -388,47 +388,10 @@ pub(crate) fn blend_ibp_lanes<S: Simd>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::intra::predict_intra_dc_rect_value;
-    use crate::intra_dc_math::round2_u32;
+    use crate::intra_ibp_dc_oracle::spec_dc;
 
     fn rs(lw: u8, lh: u8) -> IntraRectBlockSize {
         IntraRectBlockSize::new(lw, lh).unwrap()
-    }
-
-    fn blend(edge: u16, pred: u16, w: u16) -> u16 {
-        round2_u32(
-            u32::from(edge) * u32::from(IBP_WEIGHT_MAX - w) + u32::from(pred) * u32::from(w),
-            IBP_WEIGHT_SHIFT,
-        ) as u16
-    }
-
-    fn spec_ibp_dc(
-        bd: BitDepth,
-        size: IntraRectBlockSize,
-        left: Option<&[u16]>,
-        above: Option<&[u16]>,
-    ) -> Vec<u16> {
-        let (w, h) = (size.width(), size.height());
-        let dc = predict_intra_dc_rect_value(bd, size, IntraDcEdges::new(left, above)).unwrap();
-        let mut pred = vec![dc; w * h];
-        let wt = |l2: u8, i: usize| IBP_WEIGHTS[usize::from(l2) - 2][i];
-        if let Some(a) = above {
-            let s = if w < h && left.is_some() { w >> 2 } else { 0 };
-            for i in 0..h >> 2 {
-                for j in s..w {
-                    pred[i * w + j] = blend(a[j], pred[i * w + j], wt(size.log2_height(), i));
-                }
-            }
-        }
-        if let Some(l) = left {
-            let s = if w >= h && above.is_some() { h >> 2 } else { 0 };
-            for i in s..h {
-                for j in 0..w >> 2 {
-                    pred[i * w + j] = blend(l[i], pred[i * w + j], wt(size.log2_width(), j));
-                }
-            }
-        }
-        pred
     }
 
     fn run<T: ReconSample>(
@@ -474,7 +437,7 @@ mod tests {
                     );
                     for (hl, ha) in [(false, false), (false, true), (true, false), (true, true)] {
                         let (lo, ao) = (hl.then_some(&left[..]), ha.then_some(&above[..]));
-                        let exp = spec_ibp_dc(bd, size, lo, ao);
+                        let exp = spec_dc(bd, size, IntraDcEdges::new(lo, ao), true);
                         assert_eq!(run(bd, size, IntraDcEdges::new(lo, ao), w + 3), exp);
                         if bd == BitDepth::Eight {
                             let n = |e: &[u16]| e.iter().map(|&v| v as u8).collect::<Vec<_>>();

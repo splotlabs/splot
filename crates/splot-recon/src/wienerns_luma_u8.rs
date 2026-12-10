@@ -174,7 +174,7 @@ impl EightBitLuma {
         coeffs_by_class: &[[i16; WIENER_NS_LUMA_COEFFS]],
         layout: LumaSubclassLayout<'_>,
     ) -> bool {
-        if !kernel_available(backend)
+        if packed_token(backend).is_none()
             || width < MIN_WIDTH
             || coeffs_by_class.len() > MAX_CLASSES
             || matches!(layout, LumaSubclassLayout::Samples(_))
@@ -218,22 +218,9 @@ impl EightBitLuma {
         layout: LumaSubclassLayout<'_>,
         flat: &FlatChunks<WIENER_NS_LUMA_TAP_RADIUS>,
     ) -> usize {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(token) = backend.avx2_token() {
-            return avx2::filter_cell_rows(
-                token,
-                self,
-                output,
-                output_stride,
-                (first, end, origin),
-                width,
-                layout,
-                flat,
-            );
-        }
-        #[cfg(target_arch = "aarch64")]
-        if let Some(token) = backend.neon_token() {
-            return paired::filter_cell_rows(
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if let Some(token) = packed_token(backend) {
+            return packed_rows(
                 token,
                 self,
                 output,
@@ -264,19 +251,31 @@ const MIN_WIDTH: usize = LANES;
 #[cfg(not(target_arch = "x86_64"))]
 const MIN_WIDTH: usize = 16;
 
-fn kernel_available(backend: SimdBackend) -> bool {
+#[cfg(target_arch = "x86_64")]
+type PackedToken = fearless_simd::Avx2;
+#[cfg(target_arch = "aarch64")]
+type PackedToken = fearless_simd::Neon;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+type PackedToken = core::convert::Infallible;
+
+#[cfg(target_arch = "x86_64")]
+use avx2::filter_cell_rows as packed_rows;
+#[cfg(target_arch = "aarch64")]
+use paired::filter_cell_rows as packed_rows;
+
+fn packed_token(backend: SimdBackend) -> Option<PackedToken> {
     #[cfg(target_arch = "x86_64")]
     {
-        backend.avx2_token().is_some()
+        backend.avx2_token()
     }
     #[cfg(target_arch = "aarch64")]
     {
-        backend.neon_token().is_some()
+        backend.neon_token()
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = backend;
-        false
+        None
     }
 }
 
@@ -379,159 +378,8 @@ impl ByteLaneOutput for u16 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::WIENER_NS_CONFIG_Y_PAIRS;
-    use super::*;
-    use crate::test_backend;
-
-    /// Rows of every width 1..=64, in range and with one sample above 255
-    /// at each position, narrow like the per-sample `as u8` oracle.
-    #[test]
-    fn narrow_row_matches_the_sample_oracle() {
-        for len in 1..=64 {
-            let row: Vec<u16> = (0..len)
-                .map(|i| [255, 0, (i * 37 % 256) as u16][i % 3])
-                .collect();
-            for spike in [None].into_iter().chain((0..len).map(Some)) {
-                let mut row = row.clone();
-                if let Some(at) = spike {
-                    row[at] = 256 + at as u16;
-                }
-                let mut staged = vec![7u8; len + 1];
-                let fits = baseline_simd!(simd => narrow_row_lanes(simd, &mut staged[..len], &row));
-                assert_eq!(fits, spike.is_none(), "{len} {spike:?}");
-                if spike.is_none() {
-                    let want: Vec<u8> = row.iter().map(|&sample| sample as u8).collect();
-                    assert_eq!(&staged[..len], &want[..], "{len}");
-                }
-                assert_eq!(staged[len], 7, "{len}");
-            }
-        }
-    }
-
-    /// Every vector the kernel fills holds the § 7.20.3 sum of its class,
-    /// for random and extreme classes, cell maps, samples, and widths. On
-    /// aarch64 every class prepares and every whole vector is filled.
-    #[test]
-    fn kernel_vectors_match_the_scalar_sum() {
-        const MIN: [i16; WIENER_NS_LUMA_COEFFS] = [
-            -24, -24, -14, -14, -16, -16, -8, -8, -8, -8, -8, -8, -8, -8, -8, -8,
-        ];
-        const K: [u32; WIENER_NS_LUMA_COEFFS] = [6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4];
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move |limit: u64| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state % limit
-        };
-        let r = WIENER_NS_LUMA_TAP_RADIUS;
-        let mut luma = EightBitLuma::default();
-        let mut filled = 0;
-        for case in 0..60 {
-            let width = [16, 32, 48, 64, 80, 40, 128][case % 7];
-            let height = 1 + next(12) as usize;
-            let coeffs: Vec<[i16; WIENER_NS_LUMA_COEFFS]> = if case == 1 {
-                (0..16)
-                    .map(|class| [39, 39, 17, 0, class, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-                    .collect()
-            } else {
-                (0..=next(16))
-                    .map(|_| {
-                        let style = next(4);
-                        core::array::from_fn(|j| {
-                            let span = 1u64 << K[j];
-                            MIN[j] + [0, span - 1, next(span), next(span)][style as usize] as i16
-                        })
-                    })
-                    .collect()
-            };
-            let rows: Vec<Vec<u16>> = (0..height + 2 * r)
-                .map(|_| {
-                    let style = next(3);
-                    (0..width + 2 * r)
-                        .map(|_| match style {
-                            0 => [0, 255][next(2) as usize],
-                            _ => next(256) as u16,
-                        })
-                        .collect()
-                })
-                .collect();
-            let cols = width / 4;
-            let values: Vec<u8> = (0..cols * height.div_ceil(4))
-                .map(|_| next(coeffs.len() as u64) as u8)
-                .collect();
-            let layout = if case % 2 == 0 {
-                LumaSubclassLayout::Uniform
-            } else {
-                LumaSubclassLayout::Cells {
-                    values: &values,
-                    cols,
-                }
-            };
-            assert!(luma.stage(
-                test_backend(),
-                |index| rows.get(index).map(Vec::as_slice),
-                width,
-                height
-            ));
-            let prepared = luma.prepare(test_backend(), width, &coeffs, layout);
-            #[cfg(target_arch = "aarch64")]
-            assert!(prepared, "case {case}");
-            if case == 1 && kernel_available(test_backend()) {
-                assert!(prepared);
-            }
-            if !prepared {
-                continue;
-            }
-            let mut output = vec![0u8; width * height];
-            for first in (0..height).step_by(4) {
-                let end = (first + 4).min(height);
-                let done = luma.filter_cell_rows(
-                    test_backend(),
-                    &mut output[first * width..],
-                    width,
-                    (first, end, first),
-                    width,
-                    layout,
-                    &FlatChunks::new(),
-                );
-                #[cfg(target_arch = "aarch64")]
-                assert_eq!(done, width / 16 * 16, "case {case}");
-                if case == 1 {
-                    assert_eq!(done, width);
-                }
-                filled += done;
-                for y in first..end {
-                    for x in 0..done {
-                        let class = match layout {
-                            LumaSubclassLayout::Cells { values, cols } => {
-                                usize::from(values[(y / 4) * cols + x / 4])
-                            }
-                            _ => 0,
-                        };
-                        let c = &coeffs[class];
-                        let at = |dy: isize, dx: isize| {
-                            i32::from(
-                                rows[r.wrapping_add_signed(dy) + y][r.wrapping_add_signed(dx) + x],
-                            )
-                        };
-                        let sum: i32 = c.iter().map(|&c| i32::from(c)).sum();
-                        let mut total = (128 - 2 * sum) * at(0, 0) + 64;
-                        for &(dy, dx, j) in &WIENER_NS_CONFIG_Y_PAIRS {
-                            total += i32::from(c[j]) * (at(dy, dx) + at(-dy, -dx));
-                        }
-                        let expected = (total >> 7).clamp(0, 255) as u8;
-                        assert_eq!(output[y * width + x], expected, "case {case} ({x}, {y})");
-                    }
-                }
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        assert!(filled > 0);
-        let _ = filled;
-    }
-}
+#[path = "wienerns_luma_u8_tests.rs"]
+mod tests;
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {

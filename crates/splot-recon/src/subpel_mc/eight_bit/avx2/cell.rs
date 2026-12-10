@@ -228,7 +228,7 @@ fn compound_blocks<const W: usize, const G: usize>(
 
 fearless_simd::kernel!(
     #[inline]
-    pub(super) fn compound(
+    pub(in crate::subpel_mc) fn compound(
         t: Avx2,
         blocks: [&Block<'_, u8>; 2],
         size: usize,
@@ -250,7 +250,7 @@ fearless_simd::kernel!(
 
 fearless_simd::kernel!(
     #[inline]
-    pub(super) fn put(
+    pub(in crate::subpel_mc) fn put(
         t: Avx2,
         block: &Block<'_, u8>,
         size: usize,
