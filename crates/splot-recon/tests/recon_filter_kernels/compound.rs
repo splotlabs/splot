@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::{
-    KernelSource, ResolvedBackend, check_output, prime_output, qualify, sample_bytes, samples,
-};
+use super::surface_fixture::{check_guarded_rows, guarded_rows};
+use super::{KernelSource, ResolvedBackend, qualify, sample_bytes, samples};
 use splot_recon::{
     BitDepth, ReconSample, blend_diff_weighted_u8_with, blend_diff_weighted_wide_with,
     blend_mask_u8_with, blend_mask_wide_with,
@@ -82,33 +81,28 @@ pub(super) fn run<T: ReconSample>(
             let (sx, sy) = sub.unwrap_or_default();
             let (mw, mh) = (w >> sx, h >> sy);
             let ms = mw + 3;
-            let mut reference = vec![guard; stride * h + 2];
-            let mut output = vec![T::try_from_u16(guard).unwrap(); reference.len()];
-            let mut mask = vec![guard as u8; ms * mh + 2];
-            let mut mask_reference = vec![guard; mask.len()];
-            for y in 0..h {
-                let active = 1 + y * stride..1 + y * stride + w;
-                for (x, dst) in reference[active.clone()].iter_mut().enumerate() {
-                    let i = y * w + x;
-                    let weight = weights[i];
+            let reference: Vec<_> = weights
+                .iter()
+                .enumerate()
+                .map(|(i, &weight)| {
                     let sum = pred[0][i] * weight + pred[1][i] * (64 - weight);
-                    *dst = ((sum + 512) >> 10).clamp(0, i32::from(depth.max_sample())) as u16;
+                    ((sum + 512) >> 10).clamp(0, i32::from(depth.max_sample())) as u16
+                })
+                .collect();
+            let mut output = guarded_rows::<T>(&reference, w, stride, guard);
+            let mut mask = vec![guard as u8; ms * mh + 2];
+            let mask_reference = |x, y| {
+                if !invert {
+                    return guard;
                 }
-                prime_output(&mut output[active.clone()], &reference[active]);
-            }
-            if invert {
-                for y in 0..mh {
-                    for x in 0..mw {
-                        let top = y << sy;
-                        let left = x << sx;
-                        let sum: i32 = (top..top + (1 << sy))
-                            .flat_map(|row| &weights[row * w + left..][..1 << sx])
-                            .sum();
-                        let count = 1 << (sx + sy);
-                        mask_reference[1 + y * ms + x] = ((sum + count / 2) / count) as u16;
-                    }
-                }
-            }
+                let top = y << sy;
+                let left = x << sx;
+                let sum: i32 = (top..top + (1 << sy))
+                    .flat_map(|row| &weights[row * w + left..][..1 << sx])
+                    .sum();
+                let count = 1 << (sx + sy);
+                ((sum + count / 2) / count) as u16
+            };
             let label = format!("recon/{operation}/{}bit/{w}x{h}", depth.bits());
             let descriptor = format!(
                 r#"{{"version":1,"parity":true,"bit_depth":{},"sample_bytes":{},"shape":[{w},{h}],"predictor_fractional_bits":4,"destination_stride":{stride},"mask_stride":{ms},"mask_subsampling":[{sx},{sy}],"emits_mask":{invert},"invert":{invert},"offset":1,"guard":{guard},"initial":"reference-xor-1"}}"#,
@@ -141,8 +135,10 @@ pub(super) fn run<T: ReconSample>(
                             $run
                         },
                         |(out, mask)| {
-                            check_output(out, &reference);
-                            check_output(mask, &mask_reference);
+                            check_guarded_rows(out, (w, h, stride), guard, |x, y| {
+                                reference[y * w + x]
+                            });
+                            check_guarded_rows(mask, (mw, mh, ms), guard, mask_reference);
                         },
                     )
                 };

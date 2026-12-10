@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::{
-    AtlasSample, BitDepth, ResolvedBackend, black_box, check_output, kernel_timing, prime_output,
-};
+use super::{AtlasSample, BitDepth, ResolvedBackend, black_box, kernel_timing, prime_output};
 use kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
 
 #[expect(
@@ -50,6 +48,40 @@ pub(super) fn sample_bytes<T: splot_recon::ReconSample>(
         .flat_map(|sample| sample.to_u16().to_le_bytes())
 }
 
+pub(super) fn guarded_rows<T: splot_recon::ReconSample>(
+    expected: &[u16],
+    width: usize,
+    stride: usize,
+    guard: u16,
+) -> Vec<T> {
+    assert!(width > 0 && width <= stride && expected.len().is_multiple_of(width));
+    let end = stride * (expected.len() / width) + 1;
+    let mut out = vec![T::try_from_u16(guard).unwrap(); end + 1];
+    let output_rows = out[1..end].chunks_exact_mut(stride);
+    for (row, want) in output_rows.zip(expected.chunks_exact(width)) {
+        prime_output(&mut row[..width], want);
+    }
+    out
+}
+
+pub(super) fn check_guarded_rows<T: splot_recon::ReconSample>(
+    out: &[T],
+    (width, height, stride): (usize, usize, usize),
+    guard: u16,
+    expected: impl Fn(usize, usize) -> u16,
+) {
+    assert!(width <= stride);
+    let end = stride * height + 1;
+    assert_eq!(out.len(), end + 1);
+    assert_eq!([out[0].to_u16(), out[end].to_u16()], [guard; 2]);
+    for (y, row) in out[1..end].chunks_exact(stride).enumerate() {
+        for (x, sample) in row.iter().enumerate() {
+            let want = if x < width { expected(x, y) } else { guard };
+            assert_eq!(sample.to_u16(), want, "Sample ({x}, {y})");
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Pass the atlas row geometry without changing the production API."
@@ -77,8 +109,7 @@ pub(super) fn nearest<T: AtlasSample>(
         })
         .collect();
     let guard = depth.max_sample();
-    let mut out = vec![T::try_from_u16(guard).unwrap(); count + 2];
-    prime_output(&mut out[1..=count], &expected);
+    let mut out = guarded_rows::<T>(&expected, count, count, guard);
     let descriptor = format!(
         r#"{{"version":1,"parity":true,"bit_depth":{},"source_width":{source_width},"source_offset_samples":{source_offset},"target_width":{width},"first":{first},"step":{step},"samples":{count},"pixels_per_call":{count},"output_offset_samples":1,"output_guard":{guard}}}"#,
         depth.bits()
@@ -101,10 +132,6 @@ pub(super) fn nearest<T: AtlasSample>(
             )
             .unwrap();
         },
-        |out| {
-            check_output(&out[1..=count], &expected);
-            assert_eq!(out[0].to_u16(), guard);
-            assert_eq!(out[count + 1].to_u16(), guard);
-        },
+        |out| check_guarded_rows(out, (count, 1, count), guard, |x, _| expected[x]),
     );
 }

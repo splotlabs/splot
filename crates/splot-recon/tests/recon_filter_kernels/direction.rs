@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::{
-    KernelSource, ResolvedBackend, check_output, prime_output, qualify, sample_bytes, samples,
-};
+use super::surface_fixture::{check_guarded_rows, guarded_rows};
+use super::{KernelSource, ResolvedBackend, qualify, sample_bytes, samples};
 use splot_recon::*;
 
 #[path = "../../src/intra_directional_oracle.rs"]
@@ -40,13 +39,7 @@ pub(super) fn check_block<T: ReconSample>(
     assert_eq!(expected.len(), w * h);
     let label = format!("recon/{name}/{}bit/{w}x{h}", depth.bits());
     let guard = depth.max_sample();
-    let mut reference = vec![guard; stride * h + 2];
-    let mut output = vec![T::try_from_u16(guard).unwrap(); reference.len()];
-    for (y, expected) in expected.chunks_exact(w).enumerate() {
-        let active = 1 + y * stride..1 + y * stride + w;
-        reference[active.clone()].copy_from_slice(expected);
-        prime_output(&mut output[active], expected);
-    }
+    let mut output = guarded_rows::<T>(expected, w, stride, guard);
     let initial: Vec<_> = sample_bytes(&output).collect();
     let descriptor = format!(
         r#"{{"version":1,"parity":true,"bit_depth":{},"sample_bytes":{},"shape":[{w},{h}],"stride":{stride},"offset":1,"guard":{guard},"initial":"reference-xor-1","parameters":{params}}}"#,
@@ -61,7 +54,7 @@ pub(super) fn check_block<T: ReconSample>(
         identity,
         &mut output,
         |out| apply(&mut out[1..=stride * h]),
-        |out| check_output(out, &reference),
+        |out| check_guarded_rows(out, (w, h, stride), guard, |x, y| expected[y * w + x]),
     );
 }
 

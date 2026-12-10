@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::{check_output, prime_output, qualify, sample_bytes};
+use super::surface_fixture::{check_guarded_rows, guarded_rows};
+use super::{prime_output, qualify, sample_bytes};
 use crate::{KernelSource, ResolvedBackend};
 use splot_recon::{
     BitDepth, MHCCP_BITS, MhccpEdge, MhccpPredictor, ReconSample, derive_mhccp_params_with,
@@ -68,16 +69,19 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usi
     let guard = depth.max_sample();
     let expected = |params: [i32; 3]| {
         let mid = 1 << (bits - 1);
-        let mut output = vec![guard; n + 2];
-        for (i, dst) in output[1..=n].iter_mut().enumerate() {
-            let square = (i32::from(centre[i] >> 3).pow(2) + mid) >> bits;
-            let terms = [i32::from(linear[i] >> 3), square, mid];
-            let prediction = params.into_iter().zip(terms).fold(0_i32, |sum, (p, term)| {
-                sum.saturating_add(fixed_product(p, term))
-            });
-            *dst = prediction.clamp(0, i32::from(guard)) as u16;
-        }
-        output
+        (0..n)
+            .map(|i| {
+                let square = (i32::from(centre[i] >> 3).pow(2) + mid) >> bits;
+                let terms = [i32::from(linear[i] >> 3), square, mid];
+                let prediction = params.into_iter().zip(terms).fold(0_i32, |sum, (p, term)| {
+                    sum.saturating_add(fixed_product(p, term))
+                });
+                prediction.clamp(0, i32::from(guard)) as u16
+            })
+            .collect::<Vec<_>>()
+    };
+    let check = |out: &[T], expected: &[u16]| {
+        check_guarded_rows(out, (w, w, w), guard, |x, y| expected[y * w + x]);
     };
     let expected_v = expected(second);
     for (params, single, pair) in [
@@ -94,11 +98,8 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usi
     ] {
         let predictor = MhccpPredictor::new(params, depth);
         let expected_u = expected(params);
-        let [mut u, mut v] = [&expected_u, &expected_v].map(|want| {
-            let mut out = vec![T::try_from_u16(guard).unwrap(); n + 2];
-            prime_output(&mut out[1..=n], &want[1..=n]);
-            out
-        });
+        let [mut u, mut v] =
+            [&expected_u, &expected_v].map(|want| guarded_rows::<T>(want, w, w, guard));
         let initial_u: Vec<_> = sample_bytes(&u).collect();
         let initial_v: Vec<_> = sample_bytes(&v).collect();
         let inputs = || {
@@ -124,9 +125,9 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usi
             ),
             &mut u,
             |u| assert!(predictor.predict_block_with(backend, linear, centre, w, &mut u[1..=n], w)),
-            |u| check_output(u, &expected_u),
+            |u| check(u, &expected_u),
         );
-        prime_output(&mut u[1..=n], &expected_u[1..=n]);
+        prime_output(&mut u[1..=n], &expected_u);
         let descriptor = format!(
             r#"{{"version":1,"parity":true,{layout},"predictors":[{params:?},{second:?}]}}"#
         );
@@ -152,8 +153,8 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usi
                 ));
             },
             |[u, v]| {
-                check_output(u, &expected_u);
-                check_output(v, &expected_v);
+                check(u, &expected_u);
+                check(v, &expected_v);
             },
         );
     }

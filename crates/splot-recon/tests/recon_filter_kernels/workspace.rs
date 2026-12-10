@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use super::surface_fixture::check_guarded_rows;
 use super::{KernelSource, ResolvedBackend, black_box, qualify, sample_bytes, samples};
 use splot_recon::*;
 
@@ -68,14 +69,9 @@ fn wedge_masks(host: ResolvedBackend, depth: BitDepth) {
                 .unwrap();
             },
             |mask| {
-                let mut expected = vec![u16::from(guard); mask.len()];
-                for y in 0..w {
-                    for x in 0..w {
-                        expected[1 + y * stride + x] =
-                            wedge_weight(luma, (x, y), (sx, sy), index, sign);
-                    }
-                }
-                super::check_output(mask, &expected);
+                check_guarded_rows(mask, (w, w, stride), u16::from(guard), |x, y| {
+                    wedge_weight(luma, (x, y), (sx, sy), index, sign)
+                });
             },
         );
     }

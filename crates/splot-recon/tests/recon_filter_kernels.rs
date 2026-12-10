@@ -27,7 +27,7 @@ mod atlas_shrink;
 
 #[path = "recon_filter_kernels/surface_fixture.rs"]
 mod surface_fixture;
-use surface_fixture::{nearest, qualify, sample_bytes};
+use surface_fixture::{check_guarded_rows, nearest, qualify, sample_bytes};
 
 use std::hint::black_box;
 
@@ -172,13 +172,10 @@ fn residual_case<T: ReconSample>(
             .unwrap();
         },
         |out| {
-            assert_eq!(out[0].to_u16(), max);
-            assert_eq!(out[count + 1].to_u16(), max);
-            for (i, (&prediction, &delta)) in prediction.iter().zip(residual).enumerate() {
-                let expected =
-                    (i64::from(prediction.to_u16()) + i64::from(delta)).clamp(0, i64::from(max));
-                assert_eq!(i64::from(out[i + 1].to_u16()), expected);
-            }
+            check_guarded_rows(out, (count, 1, count), max, |i, _| {
+                (i64::from(prediction[i].to_u16()) + i64::from(residual[i]))
+                    .clamp(0, i64::from(max)) as u16
+            });
         },
     );
 }
@@ -205,14 +202,9 @@ fn atlas<T: AtlasSample>(host: ResolvedBackend, depth: BitDepth) {
             &mut out,
             |out| restore_samples(&mut out[1..=width], &canvas),
             |out| {
-                assert!(
-                    out[1..=width]
-                        .iter()
-                        .zip(&canvas)
-                        .all(|(value, wanted)| value.to_u16() == wanted.to_u16())
-                );
-                assert_eq!(out[0].to_u16(), guard.to_u16());
-                assert_eq!(out[width + 1].to_u16(), guard.to_u16());
+                check_guarded_rows(out, (width, 1, width), guard.to_u16(), |i, _| {
+                    canvas[i].to_u16()
+                })
             },
         );
         let alpha8 = samples::<u8>(width, BitDepth::Eight);
@@ -263,16 +255,12 @@ fn atlas<T: AtlasSample>(host: ResolvedBackend, depth: BitDepth) {
                 },
                 |out| {
                     let denominator = 1u32 << bits;
-                    for i in 0..width {
+                    check_guarded_rows(out, (width, 1, width), guard.to_u16(), |i, _| {
                         let a = u32::from(alpha_word(i));
                         let bg = u32::from(canvas[i].to_u16());
                         let fg = u32::from(texture[i].to_u16());
-                        let expected =
-                            ((denominator - a) * bg + a * fg + denominator / 2) / denominator;
-                        assert_eq!(u32::from(out[i + 1].to_u16()), expected);
-                    }
-                    assert_eq!(out[0].to_u16(), guard.to_u16());
-                    assert_eq!(out[width + 1].to_u16(), guard.to_u16());
+                        (((denominator - a) * bg + a * fg + denominator / 2) / denominator) as u16
+                    });
                 },
             );
         }

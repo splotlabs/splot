@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use super::surface_fixture::check_guarded_rows;
 use super::{
-    KernelSource, ResolvedBackend, check_output, direction, kernel_timing, qualify,
-    restore_samples, sample_bytes, samples,
+    KernelSource, ResolvedBackend, direction, kernel_timing, qualify, restore_samples,
+    sample_bytes, samples,
 };
 use direction::check_block;
 use direction::tables::DR_INTRA_DERIVATIVE;
@@ -239,12 +240,13 @@ pub(super) fn blocks<T: ReconSample>(
         },
         |edge| {
             let at = |i: usize| u32::from(above[i.min(w - 1)].to_u16());
-            let mut reference = vec![guard; w + 2];
-            reference[1] = above[0].to_u16();
-            for i in 1..w {
-                reference[i + 1] = ((5 * at(i - 1) + 6 * at(i) + 5 * at(i + 1) + 8) / 16) as u16;
-            }
-            check_output(edge, &reference);
+            check_guarded_rows(edge, (w, 1, w), guard, |i, _| {
+                if i == 0 {
+                    above[0].to_u16()
+                } else {
+                    ((5 * at(i - 1) + 6 * at(i) + 5 * at(i + 1) + 8) / 16) as u16
+                }
+            });
         },
     );
 }
