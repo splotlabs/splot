@@ -15,6 +15,10 @@ on:
       comparisons:
         description: Compare selector and policy pairs, or leave empty for snapshot only
         required: false
+      groups:
+        description: Verify CDF, decoder filters, and BAWP at both x86 build floors
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        floor: ${{ fromJSON(inputs.comparisons == '' && '["project"]' || '["project", "sse2"]') }}
+        floor: ${{ fromJSON((inputs.groups || inputs.comparisons != '') && '["project", "sse2"]' || '["project"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -35,7 +39,7 @@ jobs:
           lscpu
           rustup show active-toolchain || rustup toolchain install
       - name: Save and verify the native catalog
-        if: inputs.comparisons == ''
+        if: inputs.comparisons == '' && !inputs.groups
         shell: python
         env:
           AUDIT_REVISION: ${{ inputs.revision }}
@@ -82,8 +86,44 @@ jobs:
                   print(json.dumps(verified), file=evidence)
                   print(row['selector'], row['implementation_kind'], row['implementation_isa'])
           print(f'Checked {len(wide)} listed wide cases. Catalog contains {len(catalog["cases"])} cases.')
+      - name: Verify native kernel groups
+        if: inputs.groups
+        shell: python
+        env:
+          AUDIT_REVISION: ${{ inputs.revision }}
+          AUDIT_FLOOR: ${{ matrix.floor }}
+          RUST_MIN_STACK: '16777216'
+        run: |
+          import collections, json, os, pathlib, subprocess, sys
+
+          revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          assert revision == os.environ['AUDIT_REVISION'], 'Use the full commit SHA.'
+          floor = os.environ['AUDIT_FLOOR']
+          if floor == 'sse2':
+              os.environ['RUSTFLAGS'] = '-C target-cpu=x86-64'
+          os.environ['SPLOT_SIMD'] = 'sse2' if floor == 'sse2' else 'avx2'
+          out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'kernel-pairs'
+          out.mkdir()
+          groups = [('splot_core', '', 'cdf'), ('splot_decode', 'cdef/', 'cdef'),
+                    ('splot_decode', 'gdf/', 'gdf'), ('splot_recon', 'recon/bawp/', 'bawp')]
+          for suite, prefix, name in groups:
+              command = [sys.executable, 'scripts/kernel-suite.py', 'verify',
+                         '--suite', suite, '--profile', 'ci-release', '--json', '--binaries']
+              if prefix:
+                  command.extend(['--case', prefix])
+              text = subprocess.check_output(command, text=True)
+              (out / f'{name}.jsonl').write_text(text)
+              rows = [json.loads(line) for line in text.splitlines()]
+              assert rows and all(row['suite'] == suite and row['mode'] == 'verify' for row in rows)
+              ids = collections.Counter(
+                  (row['implementation'], row['implementation_kind'], row['implementation_isa'])
+                  for row in rows
+              )
+              print(f'{suite} {name} verified {len(rows)} exact selectors')
+              for (implementation, kind, isa), count in sorted(ids.items(), key=lambda item: repr(item[0])):
+                  print(implementation, kind, isa, count)
       - name: Verify and compare exact kernels
-        if: inputs.comparisons != ''
+        if: inputs.comparisons != '' && !inputs.groups
         shell: python
         env:
           AUDIT_REVISION: ${{ inputs.revision }}
