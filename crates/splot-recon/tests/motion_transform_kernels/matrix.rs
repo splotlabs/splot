@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use kernel_timing::{Fixture, fingerprint, measure_case, selected_case, verify_case};
+use kernel_timing::{Fixture, KernelSource, fingerprint, measure_case, selected_case, verify_case};
 
 const GUARD: u16 = 165;
 const ROTATING_BLOCKS: usize = 32;
@@ -157,6 +157,7 @@ fn rectangular_motion<T: ReconSample>(
             descriptor: &descriptor,
             input_fingerprint: fingerprint,
             implementation: "unknown",
+            source: KernelSource::Unknown,
             requested_policy: policy.as_str(),
             resolved_backend: resolved.name(),
             production_dispatch: true,
@@ -299,6 +300,11 @@ pub(super) fn transform_adds<T: ReconSample>(
             descriptor: &descriptor,
             input_fingerprint: fingerprint,
             implementation: if copy_only { "copy-only" } else { "unknown" },
+            source: if copy_only {
+                KernelSource::Control
+            } else {
+                KernelSource::Unknown
+            },
             requested_policy: policy.as_str(),
             resolved_backend: resolved.name(),
             production_dispatch: !copy_only,

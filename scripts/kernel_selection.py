@@ -7,6 +7,8 @@ import statistics
 import tomllib
 from typing import NamedTuple
 
+from kernel_records import source_name
+
 
 class Case(NamedTuple):
     suite: str
@@ -61,7 +63,7 @@ def select_rows(cases, mode, read_case):
 def text_row(row):
     mode = row["mode"]
     if mode == "list":
-        value = row["implementation"]
+        value = f"{row['implementation']}\t{source_name(row)}"
     elif mode in ("verify", "smoke"):
         value = "parity passed" if mode == "verify" else "smoke passed"
     else:
