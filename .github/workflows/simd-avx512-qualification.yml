@@ -47,7 +47,7 @@ jobs:
           RUST_MIN_STACK: 16777216
         run: |
           options=(--suite splot_recon --profile "$SPLOT_TEST_PROFILE")
-          python3 scripts/kernel-suite.py list "${options[@]}" --case wide/ --json --binaries \
+          python3 scripts/kernel-suite.py verify "${options[@]}" --case wide/ --json --binaries \
             > "$RUNNER_TEMP/wide.jsonl" 2> "$RUNNER_TEMP/wide-build.log" || { cat "$RUNNER_TEMP/wide-build.log" >&2; exit 1; }
           bin=$(awk -F '\t' '$1 == "splot_recon" && NF == 2 { print $2 }' "$RUNNER_TEMP/wide-build.log")
           test -x "$bin"
@@ -58,17 +58,6 @@ jobs:
           "$bin" wide_tests::wide_
           jq -ers 'map(select(.selector | endswith("/avx512")))[] | [.test, .selector] | @tsv' \
             "$RUNNER_TEMP/wide.jsonl" > "$RUNNER_TEMP/wide-cases"
-          set -o pipefail
-          export SPLOT_KERNEL_JSON=1 SPLOT_KERNEL_EXACT=1 SPLOT_KERNEL_VERIFY=1
-          while IFS=$'\t' read -r test wide; do
-            for selector in "${wide%/*}/generic" "$wide"; do
-              SPLOT_KERNEL="$selector" "$bin" "$test" --exact --ignored --nocapture --test-threads=1 | \
-                PYTHONPATH=scripts python3 -c 'import sys; from kernel_records import exact_record
-          row = exact_record(sys.stdin.read(), sys.argv[1], "splot_recon", sys.argv[2])
-          if row["mode"] != "verify": raise SystemExit("Expected exact verification.")
-          print(row["selector"], row["implementation"])' "$selector" "$test"
-            done
-          done < "$RUNNER_TEMP/wide-cases"
 
       - name: Fetch and verify the frozen EwoutH streams
         run: python3 scripts/prepare-simd-ewouth.py "$RUNNER_TEMP/ewouth"

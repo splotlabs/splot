@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 from kernel_records import records as kernel_records
-from kernel_selection import alternative_groups, select_rows, selection, text_alternatives, text_row
+from kernel_selection import Case, alternative_groups, select_rows, selection, text_alternatives, text_row
 
 
 SUITES = {
@@ -105,8 +105,6 @@ def main():
         parser.error("--selection cannot be used with --case or --exact")
     if args.exact and not args.case:
         parser.error("--exact requires --case")
-    if args.mode == "verify" and not (args.exact or args.selection):
-        parser.error("verify requires --selection or an exact case")
     if args.snapshot or args.catalog:
         if args.mode != "list" or args.selection or args.binaries or (args.snapshot and args.alternatives):
             parser.error("Use --snapshot and --catalog only with list. Use --alternatives with --catalog.")
@@ -156,6 +154,19 @@ def main():
                 "SPLOT_KERNEL_VERIFY", "SPLOT_KERNEL_EXACT"):
         env.pop(key, None)
     env.setdefault("RUST_MIN_STACK", "16777216")
+    if args.mode == "verify" and not args.exact and not selected:
+        seen = set()
+        for target, test in suites.items():
+            for row in run_suite(binaries[target], target, test, env, root, "list"):
+                label = row["selector"]
+                if label in seen:
+                    raise SystemExit(f"Duplicate kernel label: {label}")
+                if not (row["descriptor"] or {}).get("parity"):
+                    raise SystemExit(f"No correctness check for {target} / {label}")
+                seen.add(label)
+                selected.append(Case(target, row["test"], label))
+        if not selected:
+            raise SystemExit(f"No kernel labels matched {args.case!r}")
     if selected:
         if args.binaries:
             for target, binary in binaries.items():

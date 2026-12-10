@@ -171,8 +171,8 @@ Identify unsampled code as static evidence.
 
 ### Common workload selection
 
-List the cases in `tests/perf/kernel-selection.toml`, then time the same
-selection on Apple Silicon and Intel Linux. Compare the JSON input fingerprints.
+Use `verify --suite SUITE` to check a suite, `--case TEXT` for a family, or `--case LABEL --exact` for one kernel.
+Use the same quick selection and compare its input fingerprints on Apple Silicon and Intel Linux.
 
 ```sh
 python3 scripts/kernel-suite.py list --selection quick --json
