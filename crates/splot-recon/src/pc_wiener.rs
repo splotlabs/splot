@@ -932,17 +932,59 @@ pub fn pc_wiener_filter_block_padded_with<T: ReconSample>(
     params: &PcWienerFilter<'_>,
     (rows, col): (CheckedRows<'_, T>, usize),
 ) -> Result<()> {
+    pc_wiener_filter_observed(backend, output, params, (rows, col), &mut |_| {})
+}
+
+/// Runs the production PC-Wiener filter and records the selected groups for fixture verification.
+///
+/// # Errors
+/// Returns an error for invalid parameters, source rows or output storage.
+#[cfg(feature = "test-oracle")]
+pub fn pc_wiener_filter_trace_with<T: ReconSample>(
+    backend: SimdBackend,
+    output: &mut [T],
+    params: &PcWienerFilter<'_>,
+    source: (CheckedRows<'_, T>, usize),
+    observe: &mut impl FnMut(&'static str),
+) -> Result<()> {
+    pc_wiener_filter_observed(backend, output, params, source, observe)
+}
+
+#[inline]
+fn pc_wiener_filter_observed<T: ReconSample>(
+    backend: SimdBackend,
+    output: &mut [T],
+    params: &PcWienerFilter<'_>,
+    (rows, col): (CheckedRows<'_, T>, usize),
+    observe: &mut impl FnMut(&'static str),
+) -> Result<()> {
     let source = (rows.for_depth(params.bit_depth)?, col);
     let setup = prepare_pc_wiener_padded_filter(output.len(), params, source)?;
 
     if let Some(destination) = T::u16_slice_mut(output) {
-        return filter_pc_wiener_padded(backend, destination, params, source, T::u16_slice, &setup);
+        return filter_pc_wiener_padded(
+            backend,
+            destination,
+            params,
+            source,
+            T::u16_slice,
+            &setup,
+            observe,
+        );
     }
     let destination = T::u8_slice_mut(output).ok_or(ReconError::SampleTypeUnsupportedBitDepth {
         sample_type: T::TYPE_NAME,
         bit_depth: params.bit_depth,
     })?;
-    filter_pc_wiener_padded(backend, destination, params, source, T::u8_slice, &setup)
+    filter_pc_wiener_padded(
+        backend,
+        destination,
+        params,
+        source,
+        T::u8_slice,
+        &setup,
+        observe,
+    )
 }
 
 fn filter_pc_wiener_padded<
@@ -957,6 +999,7 @@ fn filter_pc_wiener_padded<
     source: (&'a [&'a [S]], usize),
     cast: impl Fn(&'a [S]) -> Option<&'a [T]>,
     setup: &PcWienerPaddedFilterSetup,
+    observe: &mut impl FnMut(&'static str),
 ) -> Result<()> {
     const R: usize = PC_WIENER_FILTER_TAP_RADIUS;
     let padded_width = params.width + 2 * R;
@@ -1005,6 +1048,7 @@ fn filter_pc_wiener_padded<
             if c0 == end
                 && let Some((value, run_end)) = run
             {
+                observe("flat-fill");
                 for row in group_rows.clone() {
                     let output = &mut destination[row * params.output_stride..];
                     output[c0..run_end].fill(O::from_u16(value.min(setup.max_sample)));
@@ -1017,6 +1061,7 @@ fn filter_pc_wiener_padded<
             let mut stop = end;
             #[cfg(target_arch = "x86_64")]
             if let Some((t, classes)) = bytes {
+                let start = c0;
                 c0 = bytes::filter_groups(
                     t,
                     &byte_window,
@@ -1028,7 +1073,11 @@ fn filter_pc_wiener_padded<
                         params.output_stride,
                     ),
                 );
+                if c0 > start {
+                    observe("avx2.byte-group");
+                }
                 if c0 + bytes::LANES <= end {
+                    observe("avx2.byte-decline");
                     stop = c0 + bytes::LANES;
                 }
             }
@@ -1036,6 +1085,9 @@ fn filter_pc_wiener_padded<
             let tail = full > 0
                 && !(stop - c0).is_multiple_of(16)
                 && stop.is_multiple_of(PC_WIENER_BLOCK_SIZE);
+            if tail {
+                observe("overlap-tail");
+            }
             let mut groups = (0..full)
                 .map(|group| c0 + 16 * group)
                 .chain(tail.then(|| stop - 16))
@@ -1047,6 +1099,7 @@ fn filter_pc_wiener_padded<
                     .copied()
             };
             while let Some(group_col) = groups.next() {
+                observe("word-group");
                 let cells = cells_at(group_col).ok_or_else(rows_error)?;
                 let uniform = cells == [cells[0]; 4];
                 let mut run_end = group_col + 16;
@@ -1091,6 +1144,7 @@ fn filter_pc_wiener_padded<
             }
             let col = if tail { stop } else { c0 + 16 * full };
             if col < stop {
+                observe("padded-tail");
                 let tail_len = stop - col;
                 let base_cell = col / PC_WIENER_BLOCK_SIZE;
                 let cell_class = |offset: usize| {
@@ -1277,6 +1331,35 @@ fn coordinate_add(value: isize, delta: isize, context: &'static str) -> Result<i
 
 fn checked_area(width: usize, height: usize, context: &'static str) -> Result<usize> {
     width.checked_mul(height).ok_or(overflow(context))
+}
+
+#[cfg(any(test, feature = "test-oracle"))]
+#[path = "pc_wiener/oracle.rs"]
+mod oracle;
+#[cfg(feature = "test-oracle")]
+pub use oracle::pc_wiener_skip_sum_scalar;
+#[cfg(any(test, feature = "test-oracle"))]
+pub use oracle::{pc_wiener_classify_cell_scalar, pc_wiener_filter_block_scalar};
+
+/// Returns the standalone PC-Wiener transform-skip sums and their row stride.
+///
+/// # Errors
+/// Returns an error for invalid parameters or skip data.
+#[cfg(feature = "test-oracle")]
+pub fn pc_wiener_skip_sums_with<'s, 'g, FT>(
+    backend: SimdBackend,
+    params: &PcWienerClassifyParams,
+    (cols, rows): (usize, usize),
+    mut skip: FT,
+    scratch: &'s mut Vec<u8>,
+) -> Result<(&'s [u8], usize)>
+where
+    FT: FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
+{
+    Ok((
+        tx_skip::window_sums(backend, params, cols, rows, true, &mut skip, scratch)?,
+        tx_skip::sums_stride(cols),
+    ))
 }
 
 #[cfg(test)]

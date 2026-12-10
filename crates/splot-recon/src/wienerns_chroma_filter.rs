@@ -6,11 +6,11 @@
 use crate::PlaneId;
 use crate::intra_dc_math::validate_sample_type;
 use crate::loop_restoration::{row_slice, rows_cover};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 use crate::math::round2_i32;
 use crate::sample_range::u16_samples_exceed_with;
 use crate::wienerns_filter::LumaSimdSource;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 use crate::wienerns_filter::validated_source_sample;
 use crate::{BitDepth, ReconError, ReconSample, Result};
 use fearless_simd::{Simd, prelude::*, u16x16};
@@ -42,7 +42,7 @@ pub const WIENER_NS_CONFIG_UV: [(isize, isize, usize); WIENER_NS_CHROMA_TAPS] = 
     (0, -2, 5),
 ];
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 const WIENER_FILTERS_420: [[[u16; 2]; 2]; 2] = [[[1, 1], [1, 1]], [[2, 0], [2, 0]]];
 
 /// Caller-resolved parameters for AV2 § 7.20.3 chroma Wiener NS filtering.
@@ -152,8 +152,12 @@ fn validate_padded_window<T>(src: (&[&[T]], usize), (w, h): (usize, usize)) -> R
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) fn wiener_ns_filter_chroma_block<T, C, L>(
+/// Scalar Wiener NS chroma filter for output and guard checks.
+///
+/// # Errors
+/// Returns an error for invalid parameters or source samples.
+#[cfg(any(test, feature = "test-oracle"))]
+pub fn wiener_ns_filter_chroma_block<T, C, L>(
     output: &mut [T],
     params: &WienerNsChromaFilter<'_>,
     mut chroma_source_sample: C,
@@ -230,7 +234,14 @@ pub fn wiener_ns_filter_chroma_block_padded_into_with<O: ReconSample, T: ReconSa
 ) -> Result<()> {
     validate_sample_type::<O>(params.bit_depth)?;
     prepare_chroma_padded(backend, output.len(), params, chroma, luma, scratch)?;
-    dispatch_chroma_padded_output(backend, output, params, chroma, &scratch.luma_ds);
+    dispatch_chroma_padded_output(
+        backend,
+        output,
+        params,
+        chroma,
+        &scratch.luma_ds,
+        &mut |_| {},
+    );
     Ok(())
 }
 
@@ -248,6 +259,34 @@ pub fn wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with<
     chroma: (&[&[T]], usize),
     luma: &WienerNsChromaScratch,
 ) -> Result<()> {
+    filter_chroma_prepared(backend, output, params, chroma, luma, &mut |_| {})
+}
+
+/// Runs the production chroma filter and records its selected implementation.
+///
+/// # Errors
+/// Returns an error for invalid parameters, rows, luma scratch or output storage.
+#[cfg(feature = "test-oracle")]
+pub fn wiener_ns_filter_chroma_trace_with<O: ReconSample, T: ReconSample>(
+    backend: SimdBackend,
+    output: &mut [O],
+    params: &WienerNsChromaFilter<'_>,
+    chroma: (&[&[T]], usize),
+    luma: &WienerNsChromaScratch,
+    observe: &mut impl FnMut(&'static str),
+) -> Result<()> {
+    filter_chroma_prepared(backend, output, params, chroma, luma, observe)
+}
+
+#[inline]
+fn filter_chroma_prepared<O: ReconSample, T: ReconSample>(
+    backend: SimdBackend,
+    output: &mut [O],
+    params: &WienerNsChromaFilter<'_>,
+    chroma: (&[&[T]], usize),
+    luma: &WienerNsChromaScratch,
+    observe: &mut impl FnMut(&'static str),
+) -> Result<()> {
     validate_sample_type::<O>(params.bit_depth)?;
     validate_sample_type::<T>(params.bit_depth)?;
     validate_chroma_params(output.len(), params)?;
@@ -260,7 +299,7 @@ pub fn wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with<
             context: "Wiener NS chroma luma scratch holds another window",
         });
     }
-    dispatch_chroma_padded_output(backend, output, params, chroma, &luma.luma_ds);
+    dispatch_chroma_padded_output(backend, output, params, chroma, &luma.luma_ds, observe);
     Ok(())
 }
 
@@ -270,11 +309,12 @@ fn dispatch_chroma_padded_output<O: ReconSample, T: ReconSample>(
     params: &WienerNsChromaFilter<'_>,
     chroma: (&[&[T]], usize),
     luma_ds: &[u16],
+    observe: &mut impl FnMut(&'static str),
 ) {
     if let Some(output) = O::u8_slice_mut(output) {
-        filter_chroma_padded_output(backend, output, params, chroma, luma_ds);
+        filter_chroma_padded_output(backend, output, params, chroma, luma_ds, observe);
     } else if let Some(output) = O::u16_slice_mut(output) {
-        filter_chroma_padded_output(backend, output, params, chroma, luma_ds);
+        filter_chroma_padded_output(backend, output, params, chroma, luma_ds, observe);
     }
 }
 
@@ -288,6 +328,7 @@ fn filter_chroma_padded_output<O: ChromaOutputSample, T: ReconSample>(
     params: &WienerNsChromaFilter<'_>,
     chroma_src: (&[&[T]], usize),
     luma_ds: &[u16],
+    observe: &mut impl FnMut(&'static str),
 ) {
     let max_sample = params.bit_depth.max_sample();
     let padded_width = params.width + 2 * WIENER_NS_CHROMA_TAP_RADIUS;
@@ -315,6 +356,7 @@ fn filter_chroma_padded_output<O: ChromaOutputSample, T: ReconSample>(
                 &chroma[..rows],
                 &luma[..rows],
                 max_sample,
+                observe,
             );
         } else if T::u8_slice(&[]).is_some() {
             let chroma = band_rows(chroma_src, first, padded_width, T::u8_slice);
@@ -325,6 +367,7 @@ fn filter_chroma_padded_output<O: ChromaOutputSample, T: ReconSample>(
                 &chroma[..rows],
                 &luma[..rows],
                 max_sample,
+                observe,
             );
         }
     }
@@ -565,6 +608,21 @@ const MODE_COPY: u8 = 0;
 const MODE_PICK_EVEN: u8 = 1;
 const MODE_BLEND_VERTICAL: u8 = 2;
 const MODE_BLEND_BOX: u8 = 3;
+
+/// Names the luma-window operation selected by the chroma downsampling dispatcher.
+#[cfg(feature = "test-oracle")]
+pub const fn wiener_ns_chroma_downsample_route(window: &WienerNsChromaLumaWindow) -> &'static str {
+    match downsample_mode(
+        window.subsampling_x,
+        window.subsampling_y,
+        window.cfl_ds_filter_index as usize,
+    ) {
+        MODE_COPY => "copy",
+        MODE_PICK_EVEN => "pick-even",
+        MODE_BLEND_VERTICAL => "blend-vertical",
+        _ => "blend-box",
+    }
+}
 
 const fn downsample_mode(subsampling_x: u8, subsampling_y: u8, filter_index: usize) -> u8 {
     match (subsampling_x, subsampling_y, filter_index) {
@@ -920,6 +978,7 @@ fn filter_chroma_padded_simd<O: ChromaOutputSample, T: ReconSample + LumaSimdSou
     chroma: &[&[T]],
     luma_ds: &[&[u16]],
     max_sample: u16,
+    observe: &mut impl FnMut(&'static str),
 ) {
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = backend.avx2_token()
@@ -934,14 +993,17 @@ fn filter_chroma_padded_simd<O: ChromaOutputSample, T: ReconSample + LumaSimdSou
             false
         };
         if done {
+            observe("avx2.narrow");
             return;
         }
     }
     if params.width >= 16
         && filter_chroma_block(backend, output, params, chroma, luma_ds, max_sample)
     {
+        observe("arch.block");
         return;
     }
+    observe("fearless.lanes8");
     splot_core::with_simd!(backend, simd => {
         filter_chroma_lanes8(simd, output, params, chroma, luma_ds, max_sample);
     });
@@ -1195,7 +1257,43 @@ fn luma_context(params: &WienerNsChromaLumaWindow) -> Result<ChromaFilterContext
     })
 }
 
-#[cfg(test)]
+/// Scalar luma sampling for checking a padded chroma window.
+///
+/// # Errors
+/// Returns an error for invalid parameters or source samples.
+#[cfg(feature = "test-oracle")]
+pub fn wiener_ns_chroma_luma_window_scalar<T, F>(
+    params: &WienerNsChromaLumaWindow,
+    mut source: F,
+) -> Result<Vec<u16>>
+where
+    T: ReconSample,
+    F: FnMut(isize, isize) -> T,
+{
+    const CONTEXT: &str = "Wiener NS scalar luma window";
+    const REACH: usize = WIENER_NS_CHROMA_TAP_RADIUS;
+    let context = luma_context(params)?;
+    let max = params.bit_depth.max_sample();
+    let width = params
+        .width
+        .checked_add(2 * REACH)
+        .ok_or(overflow(CONTEXT))?;
+    let height = params
+        .height
+        .checked_add(2 * REACH)
+        .ok_or(overflow(CONTEXT))?;
+    let mut result = Vec::new();
+    for y in 0..height {
+        let y = block_coord(params.y, y, CONTEXT)? - REACH as isize;
+        for x in 0..width {
+            let x = block_coord(params.x, x, CONTEXT)? - REACH as isize;
+            result.push(get_luma_sample(&context, x, y, max, &mut source)?);
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(any(test, feature = "test-oracle"))]
 struct LumaDsCache {
     values: Vec<Option<u16>>,
     origin_x: isize,
@@ -1203,7 +1301,7 @@ struct LumaDsCache {
     width: usize,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 impl LumaDsCache {
     fn new(params: &WienerNsChromaFilter<'_>) -> Result<Self> {
         const CONTEXT: &str = "Wiener NS chroma luma cache geometry";
@@ -1267,7 +1365,7 @@ impl LumaDsCache {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 #[expect(clippy::too_many_arguments)]
 fn filter_chroma_sample<T, C, L>(
     params: &WienerNsChromaFilter<'_>,
@@ -1315,7 +1413,7 @@ where
     T::try_from_u16(value as u16)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 fn get_luma_sample<T, F>(
     context: &ChromaFilterContext,
     x: isize,
@@ -1357,7 +1455,7 @@ where
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 fn block_coord(base: usize, offset: usize, context: &'static str) -> Result<isize> {
     let value = base
         .checked_add(offset)
@@ -1369,14 +1467,14 @@ fn checked_isize(value: usize, context: &'static str) -> Result<isize> {
     isize::try_from(value).map_err(|_| ReconError::ArithmeticOverflow { context })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 fn offset_coord(value: isize, offset: isize, context: &'static str) -> Result<isize> {
     value
         .checked_add(offset)
         .ok_or(ReconError::ArithmeticOverflow { context })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 fn scale_coord(value: isize, shift: u8, context: &'static str) -> Result<isize> {
     match shift {
         0 => Ok(value),

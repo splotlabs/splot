@@ -15,7 +15,7 @@ use crate::PlaneId;
 use crate::intra_dc_math::validate_sample_type;
 use crate::loop_restoration::{row_slice, rows_cover};
 use crate::lr_madd::{self, TapPairs};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 use crate::math::round2_i32;
 use crate::sample_range::CheckedRows;
 use crate::{BitDepth, ReconError, ReconSample, Result};
@@ -140,8 +140,12 @@ struct PreparedLumaFilter {
     eight_bit: bool,
 }
 
-#[cfg(test)]
-pub(crate) fn wiener_ns_filter_luma_block<T, F>(
+/// Scalar Wiener NS luma filter for output and guard checks.
+///
+/// # Errors
+/// Returns an error for invalid parameters or source samples.
+#[cfg(any(test, feature = "test-oracle"))]
+pub fn wiener_ns_filter_luma_block<T, F>(
     output: &mut [T],
     params: &WienerNsLumaFilter<'_>,
     mut source_sample: F,
@@ -214,6 +218,7 @@ pub fn wiener_ns_filter_luma_block_padded_into_with<T: ReconSample>(
         (rows.for_depth(params.bit_depth)?, col),
         subclasses,
         scratch,
+        &mut |_| {},
     )
 }
 
@@ -259,6 +264,7 @@ pub fn wiener_ns_filter_luma_block_padded_cells_into_with<T: ReconSample>(
             cols: params.width.div_ceil(4),
         },
         scratch,
+        &mut |_| {},
     )
 }
 
@@ -303,6 +309,42 @@ fn wiener_ns_filter_luma_block_padded_cells_u8_into<T: ReconSample>(
     )
 }
 
+/// Runs the production luma filter and records the selected groups for fixture verification.
+///
+/// # Errors
+/// Returns an error for invalid parameters, source rows or output storage.
+#[cfg(feature = "test-oracle")]
+pub fn wiener_ns_filter_luma_trace_with<T: ReconSample>(
+    backend: SimdBackend,
+    output: &mut [T],
+    params: &WienerNsLumaFilter<'_>,
+    (rows, col): (CheckedRows<'_, T>, usize),
+    cells: Option<&[u8]>,
+    scratch: &mut WienerNsLumaScratch,
+    observe: &mut impl FnMut(&'static str),
+) -> Result<()> {
+    let layout = cells.map_or_else(
+        || {
+            params
+                .subclasses
+                .map_or(LumaSubclassLayout::Uniform, LumaSubclassLayout::Samples)
+        },
+        |values| LumaSubclassLayout::Cells {
+            values,
+            cols: params.width.div_ceil(4),
+        },
+    );
+    wiener_ns_filter_luma_block_padded_layout_into(
+        backend,
+        output,
+        params,
+        (rows.for_depth(params.bit_depth)?, col),
+        layout,
+        scratch,
+        observe,
+    )
+}
+
 fn wiener_ns_filter_luma_block_padded_layout_into<T: ReconSample>(
     backend: SimdBackend,
     output: &mut [T],
@@ -310,6 +352,7 @@ fn wiener_ns_filter_luma_block_padded_layout_into<T: ReconSample>(
     source: (&[&[T]], usize),
     subclasses: LumaSubclassLayout<'_>,
     scratch: &mut WienerNsLumaScratch,
+    observe: &mut impl FnMut(&'static str),
 ) -> Result<()> {
     let context = prepare_luma_padded(backend, output.len(), params, source, subclasses, scratch)?;
     filter_padded_luma_rows_in_range(
@@ -323,6 +366,7 @@ fn wiener_ns_filter_luma_block_padded_layout_into<T: ReconSample>(
         subclasses,
         context.max_sample,
         context.eight_bit.then_some(&scratch.eight_bit),
+        observe,
     )
 }
 
@@ -422,6 +466,7 @@ fn wiener_ns_filter_luma_block_padded_layout_u8_into<T: ReconSample>(
                 subclasses,
                 context.max_sample,
                 context.eight_bit.then_some(&scratch.eight_bit),
+                &mut |_| {},
             )
         };
     }
@@ -461,6 +506,7 @@ fn filter_padded_luma_rows_in_range<T: ReconSample>(
     subclasses: LumaSubclassLayout<'_>,
     max_sample: u16,
     eight_bit: Option<&eight_bit::EightBitLuma>,
+    observe: &mut impl FnMut(&'static str),
 ) -> Result<()> {
     if let Some(output) = T::u16_slice_mut(output) {
         return filter_padded_luma_rows_simd(
@@ -475,6 +521,7 @@ fn filter_padded_luma_rows_in_range<T: ReconSample>(
             subclasses,
             max_sample,
             eight_bit,
+            observe,
         );
     }
     if let Some(output) = T::u8_slice_mut(output) {
@@ -490,6 +537,7 @@ fn filter_padded_luma_rows_in_range<T: ReconSample>(
             subclasses,
             max_sample,
             eight_bit,
+            observe,
         );
     }
     Err(ReconError::SampleTypeUnsupportedBitDepth {
@@ -560,6 +608,7 @@ fn filter_padded_luma_rows_simd<'a, S, T: LumaSimdSource + 'a, O: LumaSimdOutput
     subclasses: LumaSubclassLayout<'_>,
     max_sample: u16,
     eight_bit: Option<&eight_bit::EightBitLuma>,
+    observe: &mut impl FnMut(&'static str),
 ) -> Result<()> {
     let padded_width = params.width + 2 * WIENER_NS_LUMA_TAP_RADIUS;
     let mut flat = FlatChunks::new();
@@ -580,6 +629,9 @@ fn filter_padded_luma_rows_simd<'a, S, T: LumaSimdSource + 'a, O: LumaSimdOutput
         }
         let window = &source[..end - first + 2 * WIENER_NS_LUMA_TAP_RADIUS];
         flat.update(backend, window, first, params.width);
+        if flat.any() {
+            observe("flat-window");
+        }
         if flat.any() && matches!(subclasses, LumaSubclassLayout::Samples(_)) {
             let group = LumaFlatGroup {
                 window,
@@ -603,6 +655,9 @@ fn filter_padded_luma_rows_simd<'a, S, T: LumaSimdSource + 'a, O: LumaSimdOutput
                 &flat,
             )
         });
+        if lanes_done > 0 {
+            observe("byte-group-driver");
+        }
         let cells_done = filter_luma_cell_groups(
             backend,
             output,
@@ -614,10 +669,14 @@ fn filter_padded_luma_rows_simd<'a, S, T: LumaSimdSource + 'a, O: LumaSimdOutput
             subclasses,
             (max_sample, &flat),
         )?;
+        if cells_done > lanes_done {
+            observe("word-group-driver");
+        }
         if cells_done >= params.width {
             first = end;
             continue;
         }
+        observe("tail-or-sample-segment");
         for_each_luma_segment(
             first,
             params.width,
@@ -1117,7 +1176,7 @@ fn validate_subclass_layout(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 fn coeffs_for_sample<'a>(
     params: &'a WienerNsLumaFilter<'_>,
     sample_index: usize,
@@ -1129,7 +1188,7 @@ fn coeffs_for_sample<'a>(
     &params.coeffs_by_class[subclass]
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 #[expect(clippy::many_single_char_names)]
 fn filter_sample<T, F>(
     coeffs: &[i16; WIENER_NS_LUMA_COEFFS],
@@ -1156,7 +1215,7 @@ where
     T::try_from_u16(value as u16)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 pub(super) fn validated_source_sample<T, F>(
     source_sample: &mut F,
     x: isize,

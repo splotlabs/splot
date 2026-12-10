@@ -199,6 +199,11 @@ pub use pc_wiener::{
     pc_wiener_filter_block_padded_with, pc_wiener_filter_set_index, pc_wiener_subclass_table,
     transpose4,
 };
+#[cfg(feature = "test-oracle")]
+pub use pc_wiener::{
+    pc_wiener_classify_cell_scalar, pc_wiener_filter_block_scalar, pc_wiener_filter_trace_with,
+    pc_wiener_skip_sum_scalar, pc_wiener_skip_sums_with,
+};
 pub use plane::{PLANE_BORDER, Plane, extend_plane_borders_slice};
 pub use reconstruct::reconstruct_add_residual_with;
 pub use reconstruct_block::{
@@ -244,11 +249,18 @@ pub use wienerns_chroma_filter::{
     wiener_ns_chroma_luma_window_with, wiener_ns_filter_chroma_block_padded_into_with,
     wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with,
 };
+#[cfg(feature = "test-oracle")]
+pub use wienerns_chroma_filter::{
+    wiener_ns_chroma_downsample_route, wiener_ns_chroma_luma_window_scalar,
+    wiener_ns_filter_chroma_block, wiener_ns_filter_chroma_trace_with,
+};
 pub use wienerns_filter::{
     WIENER_NS_CONFIG_Y_PAIRS, WIENER_NS_LUMA_COEFFS, WIENER_NS_LUMA_TAP_RADIUS, WienerNsLumaFilter,
     WienerNsLumaScratch, wiener_ns_filter_luma_block_padded_cells_into_with,
     wiener_ns_filter_luma_block_padded_into_with,
 };
+#[cfg(feature = "test-oracle")]
+pub use wienerns_filter::{wiener_ns_filter_luma_block, wiener_ns_filter_luma_trace_with};
 pub use workspace::{
     CurrentFrameIntraEdges, CurrentFramePlane, CurrentFrameRect, CurrentFrameSurface,
     CurrentFrameWorkspace, InterIntraMode, IntraBlockFrame, IntraPredictionScratch,

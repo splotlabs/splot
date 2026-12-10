@@ -10,6 +10,9 @@ mod kernel_timing;
 #[path = "recon_filter_kernels/workspace.rs"]
 mod workspace;
 
+#[path = "recon_filter_kernels/wiener.rs"]
+mod wiener;
+
 #[path = "recon_filter_kernels/atlas_shrink.rs"]
 mod atlas_shrink;
 
@@ -19,6 +22,7 @@ use kernel_timing::measure;
 use splot_core::simd::ResolvedBackend;
 
 #[path = "../../../tests/perf/kernel_backend.rs"]
+#[expect(dead_code, reason = "These benchmarks preserve the requested policy.")]
 mod common;
 use splot_recon::*;
 
@@ -48,11 +52,6 @@ fn check_output<T: ReconSample>(out: &[T], expected: &[u16]) {
 
 fn restore_samples<T: Copy>(out: &mut [T], original: &[T]) {
     black_box(out).copy_from_slice(black_box(original));
-}
-
-fn measure_warm_scratch(label: &str, mut run: impl FnMut()) {
-    run();
-    measure(label, run);
 }
 
 /// The in-place IBP, average and edge filter cases include a copy of the original
@@ -768,248 +767,11 @@ fn filtering<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
     }
 }
 
-fn wiener_classify<T: ReconSample>(
-    host: ResolvedBackend,
-    depth: BitDepth,
-    rows: &[&[T]],
-    w: usize,
-) {
-    let backend = host.backend();
-    let (first, origin) = if w == 64 { (0, -8) } else { (8, 0) };
-    let classify = PcWienerClassifyParams {
-        x: first,
-        y: first,
-        bit_depth: depth,
-        base_q_idx: 110,
-        block_start_x: 0,
-        block_end_x: 63,
-        luma_stripe_start_y: 0,
-        luma_stripe_end_y: 63,
-        tile_start_y: 0,
-        tile_end_y: 63,
-    };
-    let source = (
-        CheckedRows::new_with(backend, rows, depth).unwrap(),
-        0,
-        origin,
-        origin,
-    );
-    let mut scratch = PcWienerClassifyScratch::default();
-    let mut subclass_output = Vec::new();
-    let table = pc_wiener_subclass_table(PC_WIENER_FULL_CLASSES, 0).unwrap();
-    let skips: [u8; 32] = std::array::from_fn(|i| (i % 2) as u8);
-    measure_warm_scratch(
-        &format!("recon/pc_wiener_classify/{}bit/{w}x{w}", depth.bits()),
-        || {
-            black_box(
-                pc_wiener_classify_grid_padded_classes_into_with(
-                    backend,
-                    &classify,
-                    w / 4,
-                    w / 4,
-                    source,
-                    |run| Ok(&skips[run.col..run.col + run.len]),
-                    table,
-                    &mut scratch,
-                    &mut subclass_output,
-                )
-                .unwrap(),
-            );
-        },
-    );
-}
-
-fn wiener<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usize) {
-    let backend = host.backend();
-    let input = samples::<T>(96 * 96, depth);
-    let mut out = vec![T::default(); w * w];
-    let rows = input.chunks_exact(96).collect::<Vec<_>>();
-    let checked = CheckedRows::new_with(backend, &rows, depth).unwrap();
-    let label = |name| format!("recon/{name}/{}bit/{w}x{w}", depth.bits());
-    let cell_count = w * w / 16;
-    let classes: Vec<_> = (0..cell_count).map(|i| (i % 8) as u8).collect();
-    let pc = PcWienerFilter {
-        width: w,
-        height: w,
-        output_stride: w,
-        bit_depth: depth,
-        filter_set_index: 0,
-        subclasses: &classes,
-    };
-    let source = (checked, 0);
-    measure(&label("pc_wiener_filter"), || {
-        pc_wiener_filter_block_padded_with(backend, black_box(&mut out), &pc, source).unwrap();
-    });
-    if w == 32 {
-        let mut out = vec![T::default(); 64 * 64];
-        for (name, first) in [("fitting", 1), ("one-wide-cell", 0)] {
-            let classes: Vec<_> = (0..16 * 16)
-                .map(|i| {
-                    if i % 16 == 0 {
-                        first
-                    } else {
-                        1 + (i % 7) as u8
-                    }
-                })
-                .collect();
-            let pc = PcWienerFilter {
-                width: 64,
-                height: 64,
-                output_stride: 64,
-                subclasses: &classes,
-                ..pc
-            };
-            let label = format!("recon/pc_wiener_filter/{}bit/64x64/{name}", depth.bits());
-            measure(&label, || {
-                pc_wiener_filter_block_padded_with(backend, black_box(&mut out), &pc, source)
-                    .unwrap();
-            });
-        }
-    }
-    wiener_classify(host, depth, &rows, w);
-    if w == 32 {
-        wiener_classify(host, depth, &rows, 64);
-    }
-    let coeffs = [[1; WIENER_NS_LUMA_COEFFS], [-2; WIENER_NS_LUMA_COEFFS]];
-    let luma = WienerNsLumaFilter {
-        width: w,
-        height: w,
-        output_stride: w,
-        bit_depth: depth,
-        coeffs_by_class: &coeffs,
-        subclasses: None,
-    };
-    let mut scratch = WienerNsLumaScratch::default();
-    measure_warm_scratch(&label("wiener_ns_luma"), || {
-        wiener_ns_filter_luma_block_padded_into_with(
-            backend,
-            black_box(&mut out),
-            &luma,
-            source,
-            &mut scratch,
-        )
-        .unwrap();
-    });
-    let cells: Vec<_> = (0..cell_count).map(|i| (i % 2) as u8).collect();
-    measure_warm_scratch(&label("wiener_ns_luma_cells"), || {
-        wiener_ns_filter_luma_block_padded_cells_into_with(
-            backend,
-            black_box(&mut out),
-            &luma,
-            source,
-            &cells,
-            &mut scratch,
-        )
-        .unwrap();
-    });
-    let coeffs = [1; WIENER_NS_CHROMA_COEFFS];
-    let chroma = WienerNsChromaFilter {
-        x: 4,
-        y: 4,
-        width: w,
-        height: w,
-        output_stride: w,
-        bit_depth: depth,
-        coeffs: &coeffs,
-        subsampling_x: 1,
-        subsampling_y: 1,
-        luma_start_x: 0,
-        luma_end_x: 95,
-        mi_rows: 24,
-        cfl_ds_filter_index: 0,
-    };
-    let mut scratch = WienerNsChromaScratch::default();
-    measure_warm_scratch(&label("wiener_ns_chroma"), || {
-        wiener_ns_filter_chroma_block_padded_into_with(
-            backend,
-            black_box(&mut out),
-            &chroma,
-            (rows.as_slice(), 0),
-            Some((rows.as_slice(), 0)),
-            &mut scratch,
-        )
-        .unwrap();
-    });
-    for (name, sub, origin) in [
-        ("wiener_ns_chroma_422", (1, 0), 4),
-        ("wiener_ns_chroma_444", (0, 0), 4),
-        ("wiener_ns_chroma_422_edge", (1, 0), 0),
-        ("wiener_ns_chroma_444_edge", (0, 0), 0),
-    ] {
-        let filter = WienerNsChromaFilter {
-            x: origin,
-            y: origin,
-            subsampling_x: sub.0,
-            subsampling_y: sub.1,
-            ..chroma
-        };
-        measure_warm_scratch(&label(name), || {
-            wiener_ns_filter_chroma_block_padded_into_with(
-                backend,
-                black_box(&mut out),
-                &filter,
-                (rows.as_slice(), 0),
-                Some((rows.as_slice(), 0)),
-                &mut scratch,
-            )
-            .unwrap();
-        });
-    }
-    if w == 16 {
-        wiener_ns_filter_chroma_block_padded_into_with(
-            backend,
-            &mut out,
-            &chroma,
-            (rows.as_slice(), 0),
-            Some((rows.as_slice(), 0)),
-            &mut scratch,
-        )
-        .unwrap();
-        for width in [4, 7, 8, 13] {
-            let height = 7;
-            let narrow = WienerNsChromaFilter {
-                width,
-                height,
-                output_stride: width + 3,
-                ..chroma
-            };
-            let guard = depth.max_sample();
-            let mut output = vec![T::try_from_u16(guard).unwrap(); height * narrow.output_stride];
-            let mut run = |output: &mut [T]| {
-                wiener_ns_filter_chroma_block_padded_into_with(
-                    backend,
-                    output,
-                    &narrow,
-                    (rows.as_slice(), 0),
-                    Some((rows.as_slice(), 0)),
-                    &mut scratch,
-                )
-                .unwrap();
-            };
-            run(&mut output);
-            for (row, group) in output.chunks_exact(narrow.output_stride).enumerate() {
-                for (col, &got) in group[..width].iter().enumerate() {
-                    assert_eq!(got.to_u16(), out[row * w + col].to_u16());
-                }
-                assert!(group[width..].iter().all(|sample| sample.to_u16() == guard));
-            }
-            measure(
-                &format!(
-                    "recon/wiener_ns_chroma_narrow/{}bit/{width}x{height}",
-                    depth.bits()
-                ),
-                || {
-                    run(black_box(&mut output));
-                },
-            );
-        }
-    }
-}
-
 #[test]
 #[ignore = "isolated kernel timing"]
 fn reconstruction_filters() {
-    let host = common::selected_backend();
+    let selected = common::policy_and_backend();
+    let host = selected.1;
     atlas::<u8>(host, BitDepth::Eight);
     atlas::<u16>(host, BitDepth::Ten);
     atlas_enlargement::<u8>(host, BitDepth::Eight);
@@ -1023,8 +785,8 @@ fn reconstruction_filters() {
     filtering::<u8>(host, BitDepth::Eight);
     filtering::<u16>(host, BitDepth::Ten);
     for width in [16, 32] {
-        wiener::<u8>(host, BitDepth::Eight, width);
-        wiener::<u16>(host, BitDepth::Ten, width);
+        wiener::run::<u8>(selected, BitDepth::Eight, width);
+        wiener::run::<u16>(selected, BitDepth::Ten, width);
     }
     workspace::run::<u8>(host, BitDepth::Eight);
     workspace::run::<u16>(host, BitDepth::Ten);
