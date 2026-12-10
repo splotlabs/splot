@@ -12,10 +12,13 @@ use super::{Block, ByteOut, Compound, Programs, Strip, Strips, Windows};
 use core::arch::aarch64::{int8x16_t, int32x4_t, uint8x16_t};
 use fearless_simd::Neon;
 
-pub(super) trait Job {
+pub(in crate::subpel_mc) trait Job {
     type Output;
 
     fn usdot_wins(&self) -> bool;
+
+    #[cfg(test)]
+    fn direct_rank(&self) -> u8;
 
     fn mla(self, t: Neon) -> Self::Output;
 
@@ -27,11 +30,6 @@ pub(super) trait Job {
 mod selection {
     use super::{Job, families};
     use fearless_simd::Neon;
-
-    #[cfg(test)]
-    use super::super::{Block, Put, Strip};
-    #[cfg(test)]
-    use super::strip_usdot_wins;
 
     #[inline(always)]
     #[expect(clippy::inline_always, reason = "one dispatch per kernel call")]
@@ -55,7 +53,7 @@ mod selection {
     }
 
     macro_rules! register {
-        ($($family:ident = $cap:literal => $call:ident),+ $(,)?) => {
+        ($d:tt; $($family:ident = $cap:literal => $call:ident),+ $(,)?) => {
             #[derive(Clone, Copy, Eq, PartialEq)]
             #[repr(u8)]
             enum Family { $($family = $cap),+ }
@@ -77,40 +75,72 @@ mod selection {
             }
 
             #[cfg(test)]
-            pub(in crate::subpel_mc) fn for_each_byte_put(
-                block: &Block<'_, u8>,
-                t: Neon,
-                stride: usize,
-                cases: &mut impl BytePutCases,
-            ) {
-                $(if select($cap, || strip_usdot_wins(block)).0 == Family::$family {
-                    cases.case(Family::$family.implementation(), |output| {
-                        SelectedFamily(Family::$family).run(t, Strip(block, &mut Put { output, stride }));
-                    });
-                })+
+            impl<const CAP: u8> DirectFamily<CAP> {
+                pub(in crate::subpel_mc) fn admit(job: &impl Job) -> Option<Self> {
+                    (CAP <= job.direct_rank() && select(CAP, || true).0 as u8 == CAP).then_some(Self(()))
+                }
+
+                const fn family() -> Family {
+                    match CAP { $($cap => Family::$family,)+ _ => unreachable!() }
+                }
+
+                pub(in crate::subpel_mc) const fn implementation(&self) -> &'static str {
+                    Self::family().implementation()
+                }
+
+                #[inline]
+                pub(in crate::subpel_mc) fn run<J: Job>(&self, t: Neon, job: J) -> J::Output {
+                    SelectedFamily(Self::family()).run(t, job)
+                }
             }
+
+            #[cfg(test)]
+            macro_rules! for_each_registered {
+                ($d job:expr, |$d implementation:ident, $d family:ident| $d body:block) => {
+                    $(if let Some($d family) = $d crate::subpel_mc::eight_bit::neon::dot::DirectFamily::<$cap>::admit($d job) {
+                        let $d implementation = $d family.implementation();
+                        $d body
+                    })+
+                };
+            }
+
+            #[cfg(test)]
+            pub(in crate::subpel_mc) use for_each_registered;
         };
     }
 
-    register! { Mla = 0 => mla, Sdot = 1 => sdot, Usdot = 2 => usdot }
+    register! { $; Mla = 0 => mla, Sdot = 1 => sdot, Usdot = 2 => usdot }
 
     #[cfg(test)]
-    pub(in crate::subpel_mc) trait BytePutCases {
-        fn case(&mut self, implementation: &'static str, put: impl FnMut(&mut [u8]));
-    }
+    pub(in crate::subpel_mc) struct DirectFamily<const CAP: u8>(());
 
     #[cfg(test)]
-    pub(in crate::subpel_mc) fn byte_put_implementation(block: &Block<'_, u8>) -> &'static str {
-        select(families(), || strip_usdot_wins(block))
-            .0
-            .implementation()
+    pub(in crate::subpel_mc) fn implementation(job: &impl Job) -> &'static str {
+        if job.direct_rank() == 0 {
+            return "subpel.byte.neon.shared";
+        }
+        select(families(), || job.usdot_wins()).0.implementation()
     }
 }
 pub(super) use selection::run;
 #[cfg(test)]
-pub(in crate::subpel_mc) use selection::{
-    BytePutCases, byte_put_implementation, for_each_byte_put,
-};
+pub(in crate::subpel_mc) use selection::{DirectFamily, for_each_registered, implementation};
+
+#[cfg(test)]
+fn rank(w: usize, horizontal: bool) -> u8 {
+    if !horizontal {
+        0
+    } else if w == 4 {
+        1
+    } else {
+        2
+    }
+}
+
+#[cfg(test)]
+fn block_rank(block: &Block<'_, u8>) -> u8 {
+    rank(block.w, block.horizontal.is_some())
+}
 
 #[inline]
 fn strip_usdot_wins(block: &Block<'_, u8>) -> bool {
@@ -146,6 +176,11 @@ impl<O: ByteOut> Job for Strip<'_, '_, O> {
         strip_usdot_wins(self.0)
     }
 
+    #[cfg(test)]
+    fn direct_rank(&self) -> u8 {
+        block_rank(self.0)
+    }
+
     #[inline]
     fn mla(self, t: Neon) {
         super::mla_strips(t, self.0, self.1);
@@ -170,6 +205,11 @@ impl<O: ByteOut> Job for Strips<'_, '_, O> {
     #[inline]
     fn usdot_wins(&self) -> bool {
         self.0[0].usdot_wins()
+    }
+
+    #[cfg(test)]
+    fn direct_rank(&self) -> u8 {
+        self.0[0].direct_rank().max(self.0[1].direct_rank())
     }
 
     #[inline]
@@ -202,6 +242,16 @@ impl<const CELL: bool, const P: usize> Job for Compound<'_, '_, CELL, P> {
     #[inline]
     fn usdot_wins(&self) -> bool {
         self.0[0][0].w >= 16 && self.0[0][0].horizontal.is_some()
+    }
+
+    #[cfg(test)]
+    fn direct_rank(&self) -> u8 {
+        self.0
+            .iter()
+            .flatten()
+            .map(|block| block_rank(block))
+            .max()
+            .unwrap_or(0)
     }
 
     #[inline]
@@ -249,6 +299,15 @@ impl Job for Windows<'_, '_> {
             .all(|window| window.w == 8 && window.horizontal.is_some() && window.vertical.is_some())
     }
 
+    #[cfg(test)]
+    fn direct_rank(&self) -> u8 {
+        self.1
+            .iter()
+            .map(|window| rank(usize::from(window.w), window.horizontal.is_some()))
+            .max()
+            .unwrap_or(0)
+    }
+
     #[inline]
     fn mla(self, t: Neon) -> bool {
         super::mla_windows(t, self)
@@ -281,6 +340,22 @@ impl Job for Programs<'_, '_> {
     #[inline]
     fn usdot_wins(&self) -> bool {
         self.1 == 8
+    }
+
+    #[cfg(test)]
+    fn direct_rank(&self) -> u8 {
+        let w = self.1;
+        let filter = self.0.filter;
+        rank(
+            w,
+            self.0.cells.iter().any(|(_, placements)| {
+                placements.iter().any(|&(start, _)| {
+                    super::Window::of_filters([filter; 2], w, w, start)
+                        .horizontal
+                        .is_some()
+                })
+            }),
+        )
     }
 
     #[inline]
@@ -344,29 +419,12 @@ const fn families() -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::put;
-    use super::{
-        BytePutCases, byte_put_implementation, families, for_each_byte_put, with_family_cap,
-    };
+    use super::super::{Put, Strip, put};
+    use super::{families, for_each_registered, implementation, with_family_cap};
     use crate::subpel_mc::{InterpolationFilter, block::Window};
 
     #[test]
     fn neon_dot_family_dispatch() {
-        struct CheckPuts<'a> {
-            reference: &'a [u8; 64],
-            available: Vec<&'static str>,
-        }
-
-        impl BytePutCases for CheckPuts<'_> {
-            fn case(&mut self, implementation: &'static str, mut put: impl FnMut(&mut [u8])) {
-                let mut output = [0; 64];
-                put(&mut output);
-                assert_eq!(&output, self.reference);
-                assert!(!self.available.contains(&implementation));
-                self.available.push(implementation);
-            }
-        }
-
         let backend = crate::test_backend();
         let neon = backend.neon_token().unwrap();
         let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
@@ -377,8 +435,16 @@ mod tests {
             let window = Window::new(InterpolationFilter::EightTap, 8, 8, start);
             let block = window.block(&samples, 32, 0);
             let mut reference = [0; 64];
+            let job = &Strip(
+                &block,
+                &mut Put::<u8> {
+                    output: &mut [],
+                    stride: 8,
+                },
+            );
             for (cap, requested) in [(0, "mla"), (1, "sdot"), (2, "usdot")] {
                 let expected = match (cap, dotprod, i8mm, shape) {
+                    (_, _, _, "vertical") => "shared",
                     (0, _, _, _) | (_, false, _, _) => "mla",
                     (2, true, true, "horizontal") => "usdot",
                     _ => "sdot",
@@ -386,7 +452,7 @@ mod tests {
                 let mut output = [0_u8; 64];
                 let implementation = with_family_cap(cap, || {
                     assert!(put(neon, &block, &mut output, 8));
-                    byte_put_implementation(&block)
+                    implementation(job)
                 });
                 let family = implementation.strip_prefix("subpel.byte.neon.").unwrap();
                 assert_eq!(family, expected);
@@ -402,14 +468,27 @@ mod tests {
                     family != requested,
                 );
             }
-            let mut check = CheckPuts {
-                reference: &reference,
-                available: Vec::new(),
-            };
-            for_each_byte_put(&block, neon, 8, &mut check);
+            let mut available = Vec::new();
+            for_each_registered!(job, |name, family| {
+                let mut output = [0; 64];
+                family.run(
+                    neon,
+                    Strip(
+                        &block,
+                        &mut Put {
+                            output: &mut output,
+                            stride: 8,
+                        },
+                    ),
+                );
+                assert_eq!(output, reference);
+                assert!(!available.contains(&name));
+                available.push(name);
+            });
             assert_eq!(
-                check.available.len(),
-                1 + usize::from(dotprod) + usize::from(dotprod && i8mm && shape == "horizontal")
+                available.len(),
+                1 + usize::from(dotprod && shape == "horizontal")
+                    + usize::from(dotprod && i8mm && shape == "horizontal")
             );
         }
     }

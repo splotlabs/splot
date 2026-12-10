@@ -2,128 +2,485 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::{
-    InterpolationFilter, block::Window, eight_bit::neon, full_pel_params, lcg, reference_subpel,
+    BitDepth, InterpolationFilter, blend_compound_average_weighted_sample,
+    block::{Block, Window},
+    eight_bit::neon,
+    full_pel_params, lcg, reference_subpel, reference_subpel_compound,
+    rows::{Average, Prep, Put},
 };
-use crate::kernel_timing::{Fixture, KernelSource, fingerprint, measure_case, verify_case};
-use std::hint::black_box;
+use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+use fearless_simd::Neon;
+use neon::dot::{for_each_registered, implementation};
+use std::{fmt::Debug, hint::black_box};
 
-const SIDE: usize = 16;
-const STRIDE: usize = 19;
-const GUARD: u8 = 0xa5;
-const OUTPUT_LEN: usize = 2 + SIDE * STRIDE;
+const SOURCE: usize = 64;
+const BYTE_GUARD: u8 = 0xa5;
+const FORWARD: i32 = 8;
+const BOUNDS: [i32; 4] = [0, 0, SOURCE as i32 - 1, SOURCE as i32 - 1];
+const GEOMETRY: [usize; 4] = [SOURCE, SOURCE, SOURCE, SOURCE * SOURCE];
+const SECOND_X: i32 = 128;
 
-fn run_case(
-    label: &str,
-    fixture: &Fixture<'_>,
-    expected: &[u8; OUTPUT_LEN],
-    mut put: impl FnMut(&mut [u8]),
-) {
-    let mut output = [GUARD; OUTPUT_LEN];
-    if !verify_case(label, fixture, || {
-        put(&mut output[1..]);
-        assert_eq!(&output, expected, "{label}");
-    }) {
-        measure_case(label, Some(fixture), || put(black_box(&mut output[1..])));
-    }
+fn guarded<T: Copy>(
+    w: usize,
+    h: usize,
+    stride: usize,
+    guard: T,
+    samples: impl Iterator<Item = T>,
+) -> Vec<T> {
+    let mut output = vec![guard; 2 + h * stride];
+    output[1..]
+        .chunks_mut(stride)
+        .take(h)
+        .flat_map(|row| &mut row[..w])
+        .zip(samples)
+        .for_each(|(out, sample)| *out = sample);
+    output
 }
 
-struct DirectCases<'a> {
-    fixture: Fixture<'a>,
-    expected: &'a [u8; OUTPUT_LEN],
+struct MotionCase<'a> {
+    label: &'a str,
+    direction: &'a str,
+    filter: &'a str,
+    phase: [i32; 2],
+    dimensions: [usize; 2],
+    stride: usize,
+    signature: u64,
+    policy: &'a str,
+    backend: &'a str,
 }
 
-impl neon::dot::BytePutCases for DirectCases<'_> {
-    fn case(&mut self, implementation: &'static str, put: impl FnMut(&mut [u8])) {
-        let name = implementation.rsplit('.').next().unwrap();
-        let label = format!("{}/{name}", self.fixture.workload_id);
-        let fixture = Fixture {
-            implementation,
-            ..self.fixture
+impl MotionCase<'_> {
+    fn check<T: Copy + Debug + Eq, R: Debug + Eq>(
+        &self,
+        operation: &str,
+        (variant, implementation, dispatch): (&str, &str, bool),
+        (expected, result): (&[T], R),
+        mut call: impl FnMut(&mut [T]) -> R,
+    ) {
+        let workload = format!("{}/{operation}", self.label);
+        let label = format!("{workload}/{variant}");
+        if !crate::kernel_timing::selected_case(&label) {
+            return;
+        }
+        let [w, h] = self.dimensions;
+        let [x, y] = self.phase;
+        let stride = self.stride;
+        let filter = self.filter;
+        let timed_work = if dispatch && operation == "byte-put" {
+            "production-put"
+        } else if dispatch {
+            "production-motion"
+        } else if operation == "byte-put" {
+            "bound-put"
+        } else {
+            "bound-motion"
         };
-        run_case(&label, &fixture, self.expected, put);
+        let direction = self.direction;
+        let guard = expected[0];
+        let pair = operation == "paired-put";
+        let second = pair || operation.starts_with("compound-") || operation.starts_with("cell-");
+        let second_start = if second {
+            format!(r#", "reference1_start_q10":[{},{y}]"#, x + SECOND_X)
+        } else {
+            String::new()
+        };
+        let descriptor = format!(
+            r#"{{"version":1,"parity":true,"bit_depth":8,"shape":[{w},{h}],"direction":"{direction}","filter":"{filter}","source_shape":[{SOURCE},{SOURCE}],"source_stride":{SOURCE},"start_q10":[{x},{y}],"destination_stride":{stride},"destination_offset":1,"seed":193,"guard":{guard:?},"pixels_per_call":{},"timed_work":"{timed_work}"{}}}"#,
+            w * h * (1 + usize::from(pair)),
+            if operation == "byte-put" {
+                String::new()
+            } else {
+                format!(r#", "operation":"{operation}","forward":{FORWARD}{second_start}"#)
+            },
+        );
+        let fixture = Fixture {
+            workload_id: &workload,
+            descriptor: &descriptor,
+            input_fingerprint: self.signature,
+            requested_policy: self.policy,
+            resolved_backend: self.backend,
+            implementation,
+            source: KernelSource::NativeSimd("neon"),
+            production_dispatch: dispatch,
+        };
+        let mut output = vec![expected[0]; expected.len()];
+        checked_case(
+            &label,
+            &fixture,
+            output.as_mut_slice(),
+            |out| call(&mut out[1..]),
+            |out, actual| {
+                assert_eq!(actual, result, "{label}");
+                assert_eq!(out, expected, "{label}");
+            },
+        );
     }
+}
+
+fn exercise_strips(
+    case: &MotionCase<'_>,
+    t: Neon,
+    block: &Block<'_, u8>,
+    pixels: &[u16],
+    predictions: &[i32],
+    extra: bool,
+) {
+    let block = black_box(block);
+    let [w, h] = case.dimensions;
+    let stride = case.stride;
+    let bytes = guarded(
+        w,
+        h,
+        stride,
+        BYTE_GUARD,
+        pixels.iter().map(|&x| u8::try_from(x).unwrap()),
+    );
+    let job = &neon::Strip(
+        block,
+        &mut Put::<u8> {
+            output: &mut [],
+            stride,
+        },
+    );
+    let vertical = block.horizontal.is_none();
+    let dispatch = if vertical {
+        "fallback-control"
+    } else {
+        "dispatch"
+    };
+    case.check(
+        "byte-put",
+        (dispatch, implementation(job), true),
+        (&bytes, true),
+        |output| neon::put(t, black_box(block), output, stride),
+    );
+    if vertical {
+        return;
+    }
+    let words = guarded(w, h, stride, u16::MAX, pixels.iter().copied());
+    let prep = guarded(w, h, stride, i32::MIN, predictions.iter().copied());
+    let narrow: Vec<_> = predictions
+        .iter()
+        .map(|&value| i16::try_from(value).unwrap())
+        .collect();
+    let narrow_prep = guarded(w, h, stride, i16::MIN, narrow.iter().copied());
+    let average = guarded(
+        w,
+        h,
+        stride,
+        BYTE_GUARD,
+        predictions.iter().map(|&value| {
+            u8::try_from(blend_compound_average_weighted_sample(
+                value,
+                value,
+                BitDepth::Eight,
+                FORWARD as i16,
+            ))
+            .unwrap()
+        }),
+    );
+    for_each_registered!(job, |id, family| {
+        let variant = (id.rsplit('.').next().unwrap(), id, false);
+        macro_rules! strip_case {
+            ($name:literal, $expected:ident, |$out:ident| $sink:expr) => {
+                case.check($name, variant, (&$expected, ()), |$out| {
+                    family.run(t, neon::Strip(block, &mut $sink))
+                });
+            };
+        }
+        strip_case!("byte-put", bytes, |output| Put { output, stride });
+        if extra {
+            strip_case!("word-put", words, |output| Put { output, stride });
+            strip_case!("wide-prep", prep, |output| Prep { output, stride });
+            strip_case!("narrow-prep", narrow_prep, |output| Prep { output, stride });
+            strip_case!("wide-average", average, |output| Average {
+                pred0: predictions,
+                w,
+                forward: FORWARD,
+                output,
+                stride
+            });
+            strip_case!("narrow-average", average, |output| Average {
+                pred0: &narrow,
+                w,
+                forward: FORWARD,
+                output,
+                stride
+            });
+        }
+    });
+}
+
+fn exercise_compound<const CELL: bool>(
+    case: &MotionCase<'_>,
+    t: Neon,
+    blocks: [&Block<'_, u8>; 2],
+    predictions: [&[i32]; 2],
+    windows: [Window; 2],
+) {
+    let blocks = black_box(blocks);
+    let [w, h] = case.dimensions;
+    let stride = case.stride;
+    let expected = guarded(
+        w,
+        h,
+        stride,
+        BYTE_GUARD,
+        predictions[0]
+            .iter()
+            .zip(predictions[1])
+            .map(|(&left, &right)| {
+                u8::try_from(blend_compound_average_weighted_sample(
+                    left,
+                    right,
+                    BitDepth::Eight,
+                    FORWARD as i16,
+                ))
+                .unwrap()
+            }),
+    );
+    let job = &neon::Compound::<CELL, 1>([blocks], FORWARD, [(&mut [], stride)]);
+    let operation = if CELL {
+        "compound-cell"
+    } else {
+        "compound-strips"
+    };
+    let dispatch = |output: &mut [u8]| {
+        if CELL {
+            neon::compound_cell(t, [blocks], FORWARD, [(output, stride)])
+        } else {
+            neon::compound_strips(t, [blocks], FORWARD, [(output, stride)])
+        }
+    };
+    let id = implementation(job);
+    case.check(
+        operation,
+        ("dispatch", id, true),
+        (&expected, true),
+        dispatch,
+    );
+    if id.rsplit('.').next() == Some("usdot") {
+        neon::dot::with_family_cap(1, || {
+            case.check(
+                operation,
+                ("dispatch-sdot", implementation(job), true),
+                (&expected, true),
+                dispatch,
+            );
+        });
+    }
+    for_each_registered!(job, |id, family| {
+        let variant = (id.rsplit('.').next().unwrap(), id, false);
+        case.check(operation, variant, (&expected, ()), |output| {
+            family.run(
+                t,
+                neon::Compound::<CELL, 1>([blocks], FORWARD, [(output, stride)]),
+            );
+        });
+    });
+    if CELL {
+        exercise_cells(case, t, blocks[0].source, &windows, &expected);
+    }
+}
+
+fn exercise_cells(
+    case: &MotionCase<'_>,
+    t: Neon,
+    source: &[u8],
+    windows: &[Window; 2],
+    expected: &[u8],
+) {
+    let stride = case.stride;
+    let windows = [&windows[0], &windows[1]];
+    let refs = [(source, GEOMETRY); 2];
+    let job = &neon::Windows(refs, windows, [BOUNDS; 2], FORWARD, &mut [], stride);
+    for_each_registered!(job, |id, family| {
+        let variant = (id.rsplit('.').next().unwrap(), id, false);
+        case.check("cell-windows", variant, (expected, true), |output| {
+            family.run(
+                t,
+                neon::Windows(refs, windows, [BOUNDS; 2], FORWARD, output, stride),
+            )
+        });
+    });
+
+    let [x, y] = case.phase;
+    let cells = [([0, 0], [([x, y], BOUNDS), ([x + SECOND_X, y], BOUNDS)])];
+    let program = neon::Program {
+        planes: [None, None],
+        geometry: [GEOMETRY; 2],
+        filter: usize::from(InterpolationFilter::EightTap.pass_index(8)),
+        cells: &cells,
+        forward: FORWARD,
+    };
+    let mut admission_written = [[0; 4]; 2];
+    let job = &neon::Programs(neon::Program { ..program }, 8, &mut admission_written);
+    for_each_registered!(job, |id, family| {
+        let variant = (id.rsplit('.').next().unwrap(), id, false);
+        case.check(
+            "cell-program",
+            variant,
+            (expected, [[1, 0, 0, 0], [0; 4]]),
+            |output| {
+                let mut written = [[0; 4]; 2];
+                let program = neon::Program {
+                    planes: [Some(([source; 2], output, stride)), None],
+                    ..program
+                };
+                family.run(t, neon::Programs(program, 8, &mut written));
+                written
+            },
+        );
+    });
+}
+
+fn exercise_pair(case: &MotionCase<'_>, t: Neon, blocks: [&Block<'_, u8>; 2], pixels: [&[u16]; 2]) {
+    let [w, h] = case.dimensions;
+    let stride = case.stride;
+    let [first, second] = pixels.map(|plane| {
+        guarded(
+            w,
+            h,
+            stride,
+            BYTE_GUARD,
+            plane.iter().map(|&x| u8::try_from(x).unwrap()),
+        )
+    });
+    let split = first.len() - 1;
+    let expected = [first, second].concat();
+    let [left, right] = black_box(blocks);
+    let job = &neon::Strip(
+        left,
+        &mut Put::<u8> {
+            output: &mut [],
+            stride,
+        },
+    );
+    for_each_registered!(job, |id, family| {
+        let variant = (id.rsplit('.').next().unwrap(), id, false);
+        case.check("paired-put", variant, (&expected, ()), |out| {
+            let (first, second) = out.split_at_mut(split);
+            family.run(
+                t,
+                neon::Strips([
+                    neon::Strip(
+                        left,
+                        &mut Put {
+                            output: first,
+                            stride,
+                        },
+                    ),
+                    neon::Strip(
+                        right,
+                        &mut Put {
+                            output: &mut second[1..],
+                            stride,
+                        },
+                    ),
+                ]),
+            );
+        });
+    });
 }
 
 #[test]
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_byte_put() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let neon = resolved.backend().neon_token().unwrap();
+    let t = resolved.backend().neon_token().unwrap();
     let mut seed = 193;
-    let input: [u8; 64 * 64] = std::array::from_fn(|i| match i % 16 {
+    let input: [u8; SOURCE * SOURCE] = std::array::from_fn(|i| match i % 16 {
         0 => 0,
         1 => 255,
         _ => lcg(&mut seed) as u8,
     });
     let words = input.map(u16::from);
-    for (direction, [x, y]) in [("horizontal", [320, 0]), ("vertical", [0, 640])] {
-        let workload = format!("subpel/8/16x16/{direction}/byte-put");
-        let mut p = full_pel_params(InterpolationFilter::EightTap, SIDE, SIDE, 12, 12, 64, 64);
-        p.start_x += x;
-        p.start_y += y;
-        let window = Window::new(p.interp, SIDE, SIDE, [p.start_x, p.start_y]);
-        let origin = window
-            .origin([64, 64, 64, input.len()], [0, 0, 63, 63])
-            .unwrap();
-        let block = window.block(&input, 64, origin);
-        let mut expected = [GUARD; OUTPUT_LEN];
-        for (row, samples) in reference_subpel(&words, 64, 64, &p)
-            .chunks_exact(SIDE)
-            .enumerate()
-        {
-            for (column, &sample) in samples.iter().enumerate() {
-                expected[1 + row * STRIDE + column] = u8::try_from(sample).unwrap();
+    let signature = fingerprint(input.iter().copied());
+    let dimensions = |w, h, filter, start| {
+        let window = Window::new(filter, w, h, start);
+        let origin = window.origin(GEOMETRY, BOUNDS).unwrap();
+        window.block(&input, SOURCE, origin)
+    };
+    for (w, h) in [(4, 4), (8, 8), (16, 16), (32, 16)] {
+        for (dir, filter, filter_name, [x, y]) in [
+            (
+                "horizontal",
+                InterpolationFilter::EightTap,
+                "EightTap",
+                [320, 0],
+            ),
+            ("2d", InterpolationFilter::EightTap, "EightTap", [320, 640]),
+            (
+                "horizontal-sharp",
+                InterpolationFilter::EightTapSharp,
+                "EightTapSharp",
+                [320, 0],
+            ),
+            (
+                "2d-bilinear",
+                InterpolationFilter::Bilinear,
+                "Bilinear",
+                [320, 640],
+            ),
+            (
+                "vertical",
+                InterpolationFilter::EightTap,
+                "EightTap",
+                [0, 640],
+            ),
+        ] {
+            if (x == 0 && w != 16) || (filter != InterpolationFilter::EightTap && w < 8) {
+                continue;
             }
-        }
-        let last_row = 1 + (SIDE - 1) * STRIDE;
-        let corners = [1, SIDE, last_row, last_row + SIDE - 1].map(|i| expected[i]);
-        assert_eq!(
-            corners,
-            if x == 0 {
-                [149, 102, 213, 162]
-            } else {
-                [238, 59, 146, 44]
-            }
-        );
-        let descriptor = |timed_work: &str| {
-            format!(
-                r#"{{"version":1,"parity":true,"bit_depth":8,"shape":[16,16],"direction":"{direction}","filter":"EightTap","source_shape":[64,64],"source_stride":64,"start_q10":[{},{}],"destination_stride":{STRIDE},"destination_offset":1,"seed":193,"guard":{GUARD},"pixels_per_call":256,"timed_work":"{timed_work}"}}"#,
-                p.start_x, p.start_y
-            )
-        };
-        let fixture = Fixture {
-            workload_id: &workload,
-            descriptor: &descriptor("production-put"),
-            input_fingerprint: fingerprint(input.iter().copied()),
-            requested_policy: policy.as_str(),
-            resolved_backend: resolved.name(),
-            implementation: neon::dot::byte_put_implementation(&block),
-            source: KernelSource::NativeSimd("neon"),
-            production_dispatch: true,
-        };
-        let variant = if x == 0 {
-            "fallback-control"
-        } else {
-            "dispatch"
-        };
-        run_case(
-            &format!("{workload}/{variant}"),
-            &fixture,
-            &expected,
-            |out| {
-                assert!(neon::put(neon, black_box(&block), out, STRIDE));
-            },
-        );
-        if x != 0 {
-            let mut cases = DirectCases {
-                fixture: Fixture {
-                    descriptor: &descriptor("bound-put"),
-                    production_dispatch: false,
-                    ..fixture
-                },
-                expected: &expected,
+            let mut p = full_pel_params(filter, w, h, 12, 12, SOURCE as i32, SOURCE as i32);
+            p.start_x += x;
+            p.start_y += y;
+            let block = dimensions(w, h, filter, [p.start_x, p.start_y]);
+            let case = MotionCase {
+                label: &format!("subpel/8/{w}x{h}/{dir}"),
+                direction: dir,
+                filter: filter_name,
+                phase: [p.start_x, p.start_y],
+                dimensions: [w, h],
+                stride: w + 3,
+                signature,
+                policy: policy.as_str(),
+                backend: resolved.name(),
             };
-            neon::dot::for_each_byte_put(black_box(&block), neon, STRIDE, &mut cases);
+            let pixels = reference_subpel(&words, SOURCE, SOURCE, &p);
+            let preds = reference_subpel_compound(&words, SOURCE, SOURCE, &p);
+            let extra = (w, filter, y) == (16, InterpolationFilter::EightTap, 0)
+                || (w, filter, y) == (8, InterpolationFilter::EightTap, 640);
+            exercise_strips(&case, t, &block, &pixels, &preds, extra);
+            if x != 0 && w >= 8 && filter == InterpolationFilter::EightTap {
+                let first = Window::new(filter, w, h, [p.start_x, p.start_y]);
+                p.start_x += SECOND_X;
+                let second = Window::new(filter, w, h, [p.start_x, p.start_y]);
+                let other = dimensions(w, h, filter, [p.start_x, p.start_y]);
+                let other_preds = reference_subpel_compound(&words, SOURCE, SOURCE, &p);
+                let windows = [first, second];
+                if w == 8 {
+                    exercise_compound::<true>(
+                        &case,
+                        t,
+                        [&block, &other],
+                        [&preds, &other_preds],
+                        windows,
+                    );
+                } else {
+                    exercise_compound::<false>(
+                        &case,
+                        t,
+                        [&block, &other],
+                        [&preds, &other_preds],
+                        windows,
+                    );
+                }
+                if w == 16 {
+                    let other_pixels = reference_subpel(&words, SOURCE, SOURCE, &p);
+                    exercise_pair(&case, t, [&block, &other], [&pixels, &other_pixels]);
+                }
+            }
         }
     }
 }
