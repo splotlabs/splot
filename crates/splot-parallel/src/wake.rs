@@ -564,6 +564,11 @@ impl IdleWake {
     pub(crate) fn parked_workers(&self) -> usize {
         self.state.0.lock().parked
     }
+
+    #[cfg(test)]
+    pub(crate) fn in_transit_workers(&self) -> usize {
+        self.state.0.lock().in_transit
+    }
 }
 
 #[inline]

@@ -127,6 +127,8 @@ struct Core<W> {
     parked_lists: Box<[ParkedList<W>]>,
     idle: IdleWake,
     driver: WaitSignal,
+    #[cfg(test)]
+    transit_hold: Mutex<()>,
 }
 
 impl<W: FrameWork + Clone + 'static> WakeTarget for Core<W> {
@@ -168,6 +170,8 @@ impl<W: FrameWork + Clone> Core<W> {
             parked_lists: (0..workers).map(|_| Line(Mutex::new((0, None)))).collect(),
             idle: IdleWake::new(workers),
             driver: WaitSignal::default(),
+            #[cfg(test)]
+            transit_hold: Mutex::new(()),
         }
     }
 
@@ -421,6 +425,8 @@ impl<W: FrameWork + Clone> Core<W> {
         loop {
             let seen = self.idle.epoch();
             if from_wake {
+                #[cfg(test)]
+                drop(self.transit_hold.lock());
                 self.idle.finish_transit();
             }
             let claimed = self.scan(&mut local_epoch, &mut local_list);
@@ -696,8 +702,14 @@ mod tests {
         wait_until_parked(&sched, 4);
         burst.stage.set_rows(4);
         let wake = sched.wake();
+        let hold = sched.core.transit_hold.lock();
         wake.notify_many(2);
+        assert_eq!(sched.core.idle.in_transit_workers(), 2);
+        assert_eq!(sched.parked_workers(), 2);
         wake.notify_many(4);
+        assert_eq!(sched.core.idle.in_transit_workers(), 4);
+        assert_eq!(sched.parked_workers(), 0);
+        drop(hold);
         sched.wait(|| Arc::strong_count(&burst) == 1);
         assert_eq!(burst.ran.load(Ordering::Acquire), 4);
     }
