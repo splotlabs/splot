@@ -3,6 +3,7 @@
 
 """Select exact fixtures from the common kernel workload manifest."""
 
+import json
 import statistics
 import tomllib
 from typing import NamedTuple
@@ -58,6 +59,47 @@ def select_rows(cases, mode, read_case):
             if key != "mode" and row.get(key) != value:
                 raise SystemExit(f"The {key} of {case.selector} changed after verification.")
         yield row
+
+
+def alternative_groups(rows, case="", exact=False):
+    groups = {}
+    for row in rows:
+        descriptor = row["descriptor"]
+        if (row["implementation"] in ("unknown", "copy-only")
+                or not row["workload_id"] or not row["input_fingerprint"]
+                or not descriptor or descriptor.get("parity") is not True):
+            continue
+        key = (row["suite"], row["workload_id"],
+               json.dumps(descriptor, sort_keys=True, allow_nan=False),
+               row["input_fingerprint"])
+        groups.setdefault(key, []).append(row)
+    for (suite, workload, _, fingerprint), group in sorted(groups.items()):
+        if not any(row["selector"] == case if exact else case in row["selector"] for row in group):
+            continue
+        if len({row["implementation"] for row in group}) < 2:
+            continue
+        fields = ("implementation", "selector", "test", "requested_policy", "resolved_backend",
+                  "production_dispatch")
+        options = sorted(group, key=lambda row: tuple(row[field] for field in fields))
+        yield {
+            "suite": suite,
+            "workload_id": workload,
+            "descriptor": group[0]["descriptor"],
+            "input_fingerprint": fingerprint,
+            "alternatives": [{field: row[field] for field in fields} for row in options],
+        }
+
+
+def text_alternatives(group):
+    header = f"{group['suite']}\t{group['workload_id']}\t{group['input_fingerprint']}"
+    lines = [header]
+    for row in group["alternatives"]:
+        boundary = "production dispatch" if row["production_dispatch"] else "direct"
+        lines.append(
+            f"  {row['implementation']}\t{row['selector']}\t{row['test']}\t"
+            f"{row['resolved_backend']}\t{boundary}"
+        )
+    return "\n".join(lines)
 
 
 def text_row(row):

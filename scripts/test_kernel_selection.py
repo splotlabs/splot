@@ -2,9 +2,15 @@
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 from pathlib import Path
+import contextlib
+import io
+import json
+import runpy
+import sys
 import unittest
+from unittest.mock import patch
 
-from kernel_selection import Case, select_rows, selection
+from kernel_selection import Case, alternative_groups, select_rows, selection, text_alternatives
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,6 +48,68 @@ class KernelSelectionTest(unittest.TestCase):
             list(select_rows([case], "time", read))
         with self.assertRaisesRegex(SystemExit, "Check its parity fixture"):
             list(select_rows([case], "list", lambda c, mode: [{**read(c, mode)[0], "descriptor": {}}]))
+
+
+def catalog_case(selector, implementation, **fields):
+    return {
+        "suite": "splot_recon", "workload_id": "work", "test": "test_group",
+        "descriptor": {"version": 1, "parity": True}, "input_fingerprint": "fnv1a64:0000000000000000",
+        "selector": selector, "implementation": implementation, "production_dispatch": False,
+        "resolved_backend": "neon", "requested_policy": "auto", "mode": "list",
+        **fields,
+    }
+
+
+class KernelAlternativesTest(unittest.TestCase):
+    def test_canonical_identity_and_scalar_reference(self):
+        rows = [
+            catalog_case("target", "neon-dot", production_dispatch=True),
+            catalog_case("alias", "neon-dot"),
+            catalog_case("reference", "reference.scalar", descriptor={"parity": True, "version": 1}),
+            catalog_case("other-suite", "other", suite="splot_core"),
+            catalog_case("other-workload", "other", workload_id="other"),
+            catalog_case("changed-layout", "other", descriptor={"version": 1, "parity": True, "stride": 32}),
+            catalog_case("changed-input", "other", input_fingerprint="fnv1a64:0000000000000001"),
+            catalog_case("no-parity", "other", descriptor={"version": 1, "parity": False}),
+            catalog_case("copy", "copy-only"),
+            catalog_case("unknown", "unknown"),
+        ]
+        group, = alternative_groups(rows, "target", exact=True)
+        self.assertEqual(group["suite"], "splot_recon")
+        self.assertEqual(
+            [(row["selector"], row["production_dispatch"]) for row in group["alternatives"]],
+            [("alias", False), ("target", True), ("reference", False)],
+        )
+        self.assertIn("production dispatch", text_alternatives(group))
+        self.assertEqual(list(alternative_groups(rows, "changed-")), [])
+
+    def test_aliases_do_not_establish_an_alternative(self):
+        rows = [catalog_case("a", "same"), catalog_case("b", "same", production_dispatch=True)]
+        self.assertEqual(list(alternative_groups(rows)), [])
+
+    def test_cli_discovers_siblings_before_filtering(self):
+        main = runpy.run_path(str(ROOT / "scripts/kernel-suite.py"))["main"]
+        rows = [catalog_case("target", "neon-dot"), catalog_case("reference", "reference.scalar")]
+        args = ["kernel-suite.py", "list", "--alternatives", "--suite", "splot_recon",
+                "--exact", "--case", "target", "--json"]
+
+        def discover(binary, suite, test, env, root, mode):
+            self.assertEqual(suite, "splot_recon")
+            self.assertEqual(env["SPLOT_KERNEL"], "")
+            self.assertNotIn("SPLOT_KERNEL_EXACT", env)
+            self.assertEqual(mode, "list")
+            return rows
+
+        cargo = json.dumps({
+            "reason": "compiler-artifact", "executable": "recon-test",
+            "profile": {"test": True}, "target": {"name": "splot_recon"},
+        })
+        stream = io.StringIO()
+        with (patch.object(sys, "argv", args), patch("subprocess.check_output", return_value=cargo),
+              patch.dict(main.__globals__, run_suite=discover), contextlib.redirect_stdout(stream)):
+            main()
+        group = json.loads(stream.getvalue())
+        self.assertEqual([row["selector"] for row in group["alternatives"]], ["target", "reference"])
 
 
 if __name__ == "__main__":

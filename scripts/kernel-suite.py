@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 from kernel_records import records as kernel_records
-from kernel_selection import select_rows, selection, text_row
+from kernel_selection import alternative_groups, select_rows, selection, text_alternatives, text_row
 
 
 SUITES = {
@@ -94,7 +94,10 @@ def main():
     parser.add_argument("--json", action="store_true", help="print one JSON record per case")
     parser.add_argument("--exact", action="store_true", help="match the complete case selector")
     parser.add_argument("--selection", choices=("quick", "wider"), help="run a named fixture selection")
+    parser.add_argument("--alternatives", action="store_true", help="group comparable implementations in list output")
     args = parser.parse_args()
+    if args.alternatives and (args.mode != "list" or args.selection):
+        parser.error("--alternatives requires list without --selection")
     if args.selection and (args.case or args.exact):
         parser.error("--selection cannot be used with --case or --exact")
     if args.exact and not args.case:
@@ -107,7 +110,7 @@ def main():
     command = build_command(args.profile, suites)
     records = subprocess.check_output(command, cwd=root, text=True)
     binaries = executables(records, suites)
-    env = {**os.environ, "SPLOT_KERNEL": args.case, "SPLOT_KERNEL_JSON": "2"}
+    env = {**os.environ, "SPLOT_KERNEL": "" if args.alternatives else args.case, "SPLOT_KERNEL_JSON": "2"}
     for key in ("SPLOT_KERNEL_LIST", "SPLOT_KERNEL_SMOKE", "SPLOT_KERNEL_SCREEN", "SPLOT_KERNEL_CALLS",
                 "SPLOT_KERNEL_VERIFY", "SPLOT_KERNEL_EXACT"):
         env.pop(key, None)
@@ -128,9 +131,10 @@ def main():
         for row in select_rows(selected, args.mode, read_selected_case):
             print(json.dumps(row) if args.json else text_row(row), flush=True)
         return
-    if args.exact:
+    if args.exact and not args.alternatives:
         env["SPLOT_KERNEL_EXACT"] = "1"
     labels = set()
+    catalog = []
     for target, test in suites.items():
         binary = binaries[target]
         if args.binaries:
@@ -138,12 +142,19 @@ def main():
         rows = run_suite(binary, target, test, env, root, args.mode)
         if not args.case and not rows:
             raise SystemExit(f"{target}: no kernel labels reported")
+        if args.alternatives:
+            catalog.extend(rows)
+            continue
         for row in rows:
             selector = row["selector"]
             if selector in labels:
                 raise SystemExit(f"Duplicate kernel label: {selector}")
             labels.add(selector)
             print(json.dumps(row) if args.json else text_row(row), flush=True)
+    if args.alternatives:
+        for group in alternative_groups(catalog, args.case, args.exact):
+            print(json.dumps(group) if args.json else text_alternatives(group), flush=True)
+        return
     if not labels:
         raise SystemExit(f"No kernel labels matched {args.case!r}")
 
