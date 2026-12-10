@@ -135,10 +135,16 @@ fn bench_row<const N: usize, const L: usize>(token: LaneToken) {
         let descriptor = format!(
             r#"{{"version":1,"operation":"cdf-adapt","arity":{N},"storage":"u16","probability_bits":15,"row_entries":{L},"guard_entries":1,"rate":{rate},"symbols_per_call":3,"mutable_state":"restore row before three updates","pattern":"first middle last","cache_mode":"hot","parity":true}}"#
         );
+        let route = match N {
+            3..=5 => "lanes4",
+            6 => "scalar1-lanes4",
+            7 | 8 => "lanes8",
+            _ => unreachable!("Unsupported CDF adaptation arity: {N}"),
+        };
         Case {
             label: &label,
             workload: &label,
-            implementation: &format!("cdf.adapt.{}", floor()),
+            implementation: &format!("cdf.adapt.{}.{route}", floor()),
             descriptor: &descriptor,
             dispatch: false,
             fingerprint: fingerprint(
