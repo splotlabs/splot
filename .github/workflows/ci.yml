@@ -69,6 +69,9 @@ jobs:
       - name: Test release delivery
         run: python3 -m unittest discover -s scripts/release
 
+      - name: Test kernel benchmark tools
+        run: python3 -m unittest discover -s scripts
+
       - name: Check Conventional Commits
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -225,6 +228,11 @@ jobs:
 
       # No cargo cache: third-party crates take about 12 s of a release build.
       - run: cargo test -p splot-decode --profile ci-release --lib --locked
+
+      - name: Discover and verify an exact kernel case
+        run: |
+          python3 scripts/kernel-suite.py list --profile ci-release --suite splot_decode --case gdf/portable/mixed/Eight/16x2 --exact --json
+          python3 scripts/kernel-suite.py verify --profile ci-release --suite splot_decode --case gdf/portable/mixed/Eight/16x2 --exact --json
 
   ewouth-av2-samples:
     runs-on: ubuntu-latest
