@@ -8,7 +8,7 @@
     reason = "enters the dot-product kernels on a CPU detected to have them"
 )]
 
-use super::{Block, ByteOut, Compound, Programs, Strip, Strips, Windows};
+use super::{ByteOut, Compound, Programs, Strip, Strips, Windows};
 use core::arch::aarch64::{int8x16_t, int32x4_t, uint8x16_t};
 use fearless_simd::Neon;
 
@@ -166,7 +166,7 @@ fn rank(w: usize, horizontal: bool) -> u8 {
 }
 
 #[cfg(test)]
-fn block_rank(block: &Block<'_, u8>) -> u8 {
+fn block_rank(block: &super::Block<'_, u8>) -> u8 {
     rank(block.w, block.horizontal.is_some())
 }
 
