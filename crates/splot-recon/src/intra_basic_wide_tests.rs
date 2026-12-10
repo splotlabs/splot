@@ -137,11 +137,18 @@ impl<O: IntraLaneSample + Eq + core::fmt::Debug> crate::wide_kernels::catalog::R
             O::TYPE_NAME,
             O::MAX_VALUE
         );
+        let arguments = || black_box((size, edges, 35));
         splot_core::with_simd!(row.backend(), simd => row.compare(
             ("32x8", &layout), input, initial,
-            |out| { let (l, a, c) = black_box(edges); paeth_rows(simd, size, l, a, c, &mut out[1..], 35) },
-            entry.map(|f| move |out: &mut [O; 282]| f(size, black_box(edges), &mut out[1..], 35)),
-            |out, ()| assert_eq!(out, &expected),
+            |output| {
+                let (size, (left, above, corner), stride) = arguments();
+                paeth_rows(simd, size, left, above, corner, &mut output[1..], stride);
+            },
+            entry.map(|call| move |output: &mut [O; 282]| {
+                let (size, edges, stride) = arguments();
+                call(size, edges, &mut output[1..], stride);
+            }),
+            |output, ()| assert_eq!(output, &expected),
         ));
     }
 }

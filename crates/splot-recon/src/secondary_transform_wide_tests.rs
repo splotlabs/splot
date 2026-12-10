@@ -121,11 +121,17 @@ impl crate::wide_kernels::catalog::RegisteredFixture for crate::wide_kernels::Is
             let layout = format!(
                 r#""sample_type":"i32","shape":[32,48],"wide_coefficients":{wide},"outputs_per_call":48"#
             );
-            let coefs = &coefs[..];
+            let arguments = || black_box((pairs, &coefs[..], wide));
             splot_core::with_simd!(row.backend(), simd => row.compare(
                 (shape, &layout), input, (),
-                |()| narrow_sums(simd, pairs, black_box(coefs), wide),
-                entry.map(|f| move |(): &mut ()| f(pairs, black_box(coefs), wide)),
+                |()| {
+                    let (pairs, coefs, wide) = arguments();
+                    narrow_sums(simd, pairs, coefs, wide)
+                },
+                entry.map(|call| move |(): &mut ()| {
+                    let (pairs, coefs, wide) = arguments();
+                    call(pairs, coefs, wide)
+                }),
                 |(), sums| assert_eq!(sums, expected),
             ));
         }
