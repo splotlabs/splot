@@ -230,7 +230,7 @@ pub(super) fn transform_adds<T: ReconSample>(
     let cases = [
         ("restore-prediction", &[][..], true),
         ("add-dc", &coefficients[..1], false),
-        ("add-prefix", &coefficients[..w + 1], false),
+        ("add-prefix", &coefficients[..=w], false),
         ("add-dense", coefficients, false),
         ("add-sparse", &low_energy, false),
         ("add-zero", &[][..], false),
