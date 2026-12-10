@@ -22,7 +22,7 @@ enum BawpByteRows {
 enum BawpKernel {
     Generic(SimdBackend),
     #[cfg(target_arch = "x86_64")]
-    Avx2(SimdBackend, fearless_simd::Avx2, BawpByteRows),
+    Avx2(fearless_simd::Avx2, BawpByteRows),
 }
 
 impl BawpKernel {
@@ -40,7 +40,7 @@ impl BawpKernel {
                 _ => None,
             };
             if let Some(rows) = rows {
-                return Self::Avx2(backend, token, rows);
+                return Self::Avx2(token, rows);
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
@@ -54,21 +54,24 @@ impl BawpKernel {
         rows: &mut [T],
         (stride, width): (usize, usize),
         (alpha, beta, max): (i16, i32, i32),
-    ) {
+    ) -> Result<()> {
         let backend = match self {
             Self::Generic(backend) => backend,
             #[cfg(target_arch = "x86_64")]
-            Self::Avx2(backend, token, kind) => {
-                if let Some(bytes) = T::u8_slice_mut(rows) {
-                    bawp_u8_avx2(token, bytes, stride, (width, kind), alpha, beta);
-                    return;
-                }
-                backend
+            Self::Avx2(token, kind) => {
+                let bytes =
+                    T::u8_slice_mut(rows).ok_or(ReconError::SampleTypeUnsupportedBitDepth {
+                        sample_type: T::TYPE_NAME,
+                        bit_depth: crate::BitDepth::Eight,
+                    })?;
+                bawp_u8_avx2(token, bytes, stride, (width, kind), alpha, beta);
+                return Ok(());
             }
         };
         splot_core::with_simd!(backend, simd => {
             apply_bawp_simd(simd, rows, (stride, width), (alpha, beta, max));
         });
+        Ok(())
     }
 }
 

@@ -35,7 +35,7 @@ fn workloads<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBackend), 
             }
         }
         let descriptor = format!(
-            r#"{{"version":1,"parity":true,"operation":"bawp","shape":[{width},{height}],"bit_depth":{},"sample_bytes":{},"stride":{stride},"offset":1,"guard":165,"reset":"copy-original","alpha":{alpha},"beta":{beta}}}"#,
+            r#"{{"version":1,"parity":true,"operation":"bawp","shape":[{width},{height}],"bit_depth":{},"sample_bytes":{},"stride":{stride},"offset":1,"guard":165,"timed_work":"bound-row-kernel","reset":"copy-original","alpha":{alpha},"beta":{beta}}}"#,
             depth.bits(),
             size_of::<T>()
         );
@@ -45,14 +45,14 @@ fn workloads<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBackend), 
                 .chain(original.iter().flat_map(|x| x.to_u16().to_le_bytes())),
         );
         let selected = BawpKernel::select::<T>(backend, width, height, max);
-        let run = |label: &str, kernel, production_dispatch| {
+        let run = |label: &str, kernel| {
             let (route, source) = match kernel {
                 BawpKernel::Generic(simd) => (
                     format!("bawp.fearless.{}", simd.kind()),
                     KernelSource::GenericSimd(simd.kind().as_str()),
                 ),
                 #[cfg(target_arch = "x86_64")]
-                BawpKernel::Avx2(_, _, kind) => {
+                BawpKernel::Avx2(_, kind) => {
                     let route = match kind {
                         BawpByteRows::Four => "bawp.packed4.avx2",
                         BawpByteRows::Eight => "bawp.packed8.avx2",
@@ -69,7 +69,7 @@ fn workloads<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBackend), 
                 resolved_backend: resolved.name(),
                 implementation: &route,
                 source,
-                production_dispatch,
+                production_dispatch: false,
             };
             let mut output = original.clone();
             checked_case(
@@ -78,11 +78,13 @@ fn workloads<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBackend), 
                 &mut output,
                 |output| {
                     black_box(&mut *output).copy_from_slice(black_box(&original));
-                    kernel.apply(
-                        &mut output[1..1 + stride * height],
-                        (stride, width),
-                        (alpha, beta, max),
-                    );
+                    kernel
+                        .apply(
+                            &mut output[1..1 + stride * height],
+                            (stride, width),
+                            (alpha, beta, max),
+                        )
+                        .unwrap();
                 },
                 |output, ()| {
                     assert!(
@@ -95,14 +97,10 @@ fn workloads<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBackend), 
                 },
             );
         };
-        run(&workload, selected, true);
+        run(&workload, selected);
         #[cfg(target_arch = "x86_64")]
         if matches!(selected, BawpKernel::Avx2(..)) {
-            run(
-                &format!("{workload}/generic"),
-                BawpKernel::Generic(backend),
-                false,
-            );
+            run(&format!("{workload}/generic"), BawpKernel::Generic(backend));
         }
     }
 }
