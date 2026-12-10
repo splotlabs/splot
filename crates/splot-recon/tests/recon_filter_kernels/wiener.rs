@@ -377,6 +377,7 @@ enum ChromaWork {
     Combined,
     Prepare,
     Reuse,
+    Pair { share_luma: bool },
     ChromaOnly,
 }
 
@@ -406,6 +407,12 @@ impl ChromaCase<'_> {
         if !selected_case(&label) {
             return;
         }
+        let operation = if matches!(work, ChromaWork::Pair { .. }) {
+            "wiener_ns_chroma_pair_420"
+        } else {
+            name
+        };
+        let workload = format!("recon/{operation}/{}bit/{width}x{height}", depth.bits());
         let backend = input.backend();
         let rows: Vec<_> = input.source.chunks_exact(SOURCE_STRIDE).collect();
         let mut coeffs = [1; WIENER_NS_CHROMA_COEFFS];
@@ -441,6 +448,11 @@ impl ChromaCase<'_> {
                 2 * width * height,
                 7,
             ),
+            ChromaWork::Pair { .. } => (
+                "prepare luma and filter two chroma planes",
+                2 * width * height,
+                7,
+            ),
             ChromaWork::ChromaOnly => ("filter one chroma plane without luma", width * height, 0),
         };
         let area = if pixels > 0 {
@@ -449,7 +461,7 @@ impl ChromaCase<'_> {
             String::new()
         };
         let descriptor = format!(
-            r#"{{"version":1,"parity":true,"operation":"{name}","bit_depth":{},"storage":"{}","shape":[{width},{height}],"subsampling":[{},{}],"filter_index":{ds},"origin":[{origin},{origin}],"source_stride":{SOURCE_STRIDE},"source_col":0,"v_source_col":{v_col},"luma_clip":[0,{},{}],"output_stride":{stride},"output_offset":1,"initial_sample":{GUARD},"mutable_state":"warm scratch","stages":"{stages}","seed":{SEED},"cache_mode":"hot"{area}}}"#,
+            r#"{{"version":1,"parity":true,"operation":"{operation}","bit_depth":{},"storage":"{}","shape":[{width},{height}],"subsampling":[{},{}],"filter_index":{ds},"origin":[{origin},{origin}],"source_stride":{SOURCE_STRIDE},"source_col":0,"v_source_col":{v_col},"luma_clip":[0,{},{}],"output_stride":{stride},"output_offset":1,"initial_sample":{GUARD},"mutable_state":"warm scratch","stages":"{stages}","seed":{SEED},"cache_mode":"hot"{area}}}"#,
             depth.bits(),
             T::TYPE_NAME,
             sub.0,
@@ -491,7 +503,7 @@ impl ChromaCase<'_> {
         if params.reads_luma() {
             wiener_ns_chroma_luma_window_with(backend, &window, &rows, &mut scratch).unwrap();
         }
-        let count = if matches!(work, ChromaWork::Reuse) {
+        let count = if matches!(work, ChromaWork::Reuse | ChromaWork::Pair { .. }) {
             2
         } else {
             1
@@ -516,6 +528,8 @@ impl ChromaCase<'_> {
         let stage = match work {
             ChromaWork::Combined => downsample,
             ChromaWork::Reuse => "reuse",
+            ChromaWork::Pair { share_luma: true } => "prepare-once",
+            ChromaWork::Pair { share_luma: false } => "prepare-each-plane",
             ChromaWork::ChromaOnly => "chroma-only",
             ChromaWork::Prepare => unreachable!(),
         };
@@ -525,9 +539,13 @@ impl ChromaCase<'_> {
             routes.join("."),
         );
         let run = |out: &mut [Vec<T>]| {
+            let share = matches!(work, ChromaWork::Pair { share_luma: true });
+            if share {
+                wiener_ns_chroma_luma_window_with(backend, &window, &rows, &mut scratch).unwrap();
+            }
             for (plane, out) in out.iter_mut().enumerate() {
                 let chroma = (rows.as_slice(), plane * v_col);
-                if matches!(work, ChromaWork::Reuse) {
+                if share || matches!(work, ChromaWork::Reuse) {
                     wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(
                         backend,
                         &mut out[range.clone()],
@@ -548,7 +566,7 @@ impl ChromaCase<'_> {
                 .unwrap();
             }
         };
-        let case = fixture(input.host, &label, &descriptor, data, &route);
+        let case = fixture(input.host, &workload, &descriptor, data, &route);
         checked_case(&label, &case, output.as_mut_slice(), run, |out, ()| {
             for (plane, out) in out.iter().enumerate() {
                 let mut expected = input.output(stride, height);
@@ -647,6 +665,21 @@ pub(super) fn run<T: ReconSample>(host: Host, depth: BitDepth, width: usize) {
             work: ChromaWork::Reuse,
         }
         .time(&input);
+        for (name, share_luma) in [
+            ("wiener_ns_chroma_pair_420/separate", false),
+            ("wiener_ns_chroma_pair_420/shared", true),
+        ] {
+            ChromaCase {
+                name,
+                width: 21,
+                height: 7,
+                sub: (1, 1),
+                origin: 4,
+                ds: 1,
+                work: ChromaWork::Pair { share_luma },
+            }
+            .time(&input);
+        }
         ChromaCase {
             name: "wiener_ns_chroma_only",
             width: 21,
