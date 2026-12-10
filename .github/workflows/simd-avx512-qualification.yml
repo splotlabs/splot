@@ -15,7 +15,7 @@ on:
       vendor:
         description: Required native CPU vendor
         type: choice
-        options: [GenuineIntel, AuthenticAMD]
+        options: [Any, GenuineIntel, AuthenticAMD]
         required: true
 
 permissions:
@@ -35,7 +35,9 @@ jobs:
           REQUIRED_VENDOR: ${{ inputs.vendor }}
         run: |
           lscpu
-          grep -Eq "^vendor_id[[:space:]]*:[[:space:]]*$REQUIRED_VENDOR$" /proc/cpuinfo
+          if [[ "$REQUIRED_VENDOR" != Any ]]; then
+            grep -Eq "^vendor_id[[:space:]]*:[[:space:]]*$REQUIRED_VENDOR$" /proc/cpuinfo
+          fi
           grep -qw avx512f /proc/cpuinfo
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
