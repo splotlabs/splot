@@ -86,7 +86,8 @@ def alternative_groups(rows, case="", exact=False):
             "workload_id": workload,
             "descriptor": group[0]["descriptor"],
             "input_fingerprint": fingerprint,
-            "alternatives": [{field: row[field] for field in fields} for row in options],
+            "alternatives": [{field: row[field] for field in (*fields, "producer") if field in row}
+                             for row in options],
         }
 
 
@@ -95,6 +96,10 @@ def text_alternatives(group):
     lines = [header]
     for row in group["alternatives"]:
         boundary = "production dispatch" if row["production_dispatch"] else "direct"
+        if "producer" in row:
+            from kernel_catalog import text_producer
+
+            boundary += "\t" + text_producer(row["producer"])
         lines.append(
             f"  {row['implementation']}\t{row['selector']}\t{row['test']}\t"
             f"{row['resolved_backend']}\t{boundary}"

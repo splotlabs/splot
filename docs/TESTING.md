@@ -33,11 +33,11 @@ locally. CI runs registered fuzz-target smoke jobs separately.
 
 ## Isolated SIMD kernels
 
-On NEON, use `list --alternatives` to find comparable byte prediction kernels.
+Export catalogs from clean checkouts of the same revision. Join them for discovery only.
 
 ```sh
-python3 scripts/kernel-suite.py list --alternatives --suite splot_recon --case byte-put --json
-python3 scripts/kernel-suite.py screen --suite splot_decode --case gdf
+python3 scripts/kernel-suite.py list --snapshot --suite splot_recon > ../native.json
+python3 scripts/kernel-suite.py list --catalog ../arm.json --catalog ../x86.json --alternatives --json
 ```
 
 ### Compare release implementations and revisions

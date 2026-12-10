@@ -95,6 +95,9 @@ def main():
     parser.add_argument("--exact", action="store_true", help="match the complete case selector")
     parser.add_argument("--selection", choices=("quick", "wider"), help="run a named fixture selection")
     parser.add_argument("--alternatives", action="store_true", help="group comparable implementations in list output")
+    catalogs = parser.add_mutually_exclusive_group()
+    catalogs.add_argument("--snapshot", action="store_true", help="export discovery with native build provenance")
+    catalogs.add_argument("--catalog", type=Path, action="append", help="list saved snapshots offline; repeat to join")
     args = parser.parse_args()
     if args.alternatives and (args.mode != "list" or args.selection):
         parser.error("--alternatives requires list without --selection")
@@ -104,10 +107,48 @@ def main():
         parser.error("--exact requires --case")
     if args.mode == "verify" and not (args.exact or args.selection):
         parser.error("verify requires --selection or an exact case")
+    if args.snapshot or args.catalog:
+        if args.mode != "list" or args.selection or args.binaries or (args.snapshot and args.alternatives):
+            parser.error("Use --snapshot and --catalog only with list. Use --alternatives with --catalog.")
+
+    def show_alternatives(rows):
+        for group in alternative_groups(rows, args.case, args.exact):
+            print(json.dumps(group) if args.json else text_alternatives(group), flush=True)
+
+    def matches(row):
+        return (not args.suite or row["suite"] == args.suite) and (
+            row["selector"] == args.case if args.exact else args.case in row["selector"]
+        )
+
+    if args.catalog:
+        from kernel_catalog import read_catalogs, text_producer
+
+        try:
+            rows = list(read_catalogs(args.catalog, SUITES))
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
+        if args.alternatives:
+            show_alternatives(row for row in rows if not args.suite or row["suite"] == args.suite)
+        else:
+            for row in filter(matches, rows):
+                source = row.pop("producer")
+                print(json.dumps({"producer": source, "case": row}) if args.json
+                      else f"{text_row(row)}\t{text_producer(source)}")
+        return
+    if args.snapshot:
+        from kernel_catalog import producer, snapshot
+
+        try:
+            source = producer(root, args.profile)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            raise SystemExit(str(error)) from error
+
     selected = selection(root, args.selection, SUITES, args.suite) if args.selection else []
     targets = {case.suite for case in selected} or ({args.suite} if args.suite else SUITES.keys())
     suites = {name: test for name, test in SUITES.items() if name in targets}
     command = build_command(args.profile, suites)
+    if args.snapshot:
+        command.extend(["--target", source["target"]])
     records = subprocess.check_output(command, cwd=root, text=True)
     binaries = executables(records, suites)
     env = {**os.environ, "SPLOT_KERNEL": "" if args.alternatives else args.case, "SPLOT_KERNEL_JSON": "2"}
@@ -142,7 +183,7 @@ def main():
         rows = run_suite(binary, target, test, env, root, args.mode)
         if not args.case and not rows:
             raise SystemExit(f"{target}: no kernel labels reported")
-        if args.alternatives:
+        if args.alternatives or args.snapshot:
             catalog.extend(rows)
             continue
         for row in rows:
@@ -151,9 +192,14 @@ def main():
                 raise SystemExit(f"Duplicate kernel label: {selector}")
             labels.add(selector)
             print(json.dumps(row) if args.json else text_row(row), flush=True)
+    if args.snapshot:
+        try:
+            print(json.dumps(snapshot(root, source, binaries, catalog), allow_nan=False))
+        except (OSError, ValueError) as error:
+            raise SystemExit(str(error)) from error
+        return
     if args.alternatives:
-        for group in alternative_groups(catalog, args.case, args.exact):
-            print(json.dumps(group) if args.json else text_alternatives(group), flush=True)
+        show_alternatives(catalog)
         return
     if not labels:
         raise SystemExit(f"No kernel labels matched {args.case!r}")
