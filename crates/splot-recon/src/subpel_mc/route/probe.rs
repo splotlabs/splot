@@ -31,22 +31,12 @@ impl SubpelRoute {
     }
 }
 
+#[derive(Default)]
 struct RouteProbe {
     window: &'static str,
     routes: Vec<SubpelRoute>,
     #[cfg(target_arch = "aarch64")]
-    cap: u8,
-}
-
-impl Default for RouteProbe {
-    fn default() -> Self {
-        Self {
-            window: "",
-            routes: Vec::new(),
-            #[cfg(target_arch = "aarch64")]
-            cap: 2,
-        }
-    }
+    cap: Option<u8>,
 }
 
 impl RouteProbe {
@@ -73,7 +63,7 @@ impl RouteProbe {
 impl ObserveRoute for RouteProbe {
     #[cfg(target_arch = "aarch64")]
     fn family_cap(&self) -> u8 {
-        self.cap
+        self.cap.unwrap_or(2)
     }
 
     fn window(&mut self, route: &'static str) {
@@ -160,7 +150,7 @@ pub fn subpel_predict_block_strided_capped_route_with<
 ) -> Result<Option<SubpelRoute>> {
     const { assert!(CAP <= 2) };
     let mut probe = RouteProbe {
-        cap: CAP,
+        cap: Some(CAP),
         ..Default::default()
     };
     predict_strided(
