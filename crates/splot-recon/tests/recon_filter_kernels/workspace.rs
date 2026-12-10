@@ -1,8 +1,85 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::{KernelSource, ResolvedBackend, black_box, measure, qualify, sample_bytes, samples};
+use super::{KernelSource, ResolvedBackend, black_box, qualify, sample_bytes, samples};
 use splot_recon::*;
+
+fn wedge_weight(
+    (w, h): (usize, usize),
+    (x, y): (usize, usize),
+    (sx, sy): (u32, u32),
+    index: usize,
+    invert: bool,
+) -> u16 {
+    // AV2 § 7.13.3.27 codebook entries 1 and 7.
+    let (xc, yc, dx, dy) = if index == 1 {
+        (6, 4, 32, 0)
+    } else {
+        (4, 4, 32, -16)
+    };
+    let coord =
+        |value: usize, len: usize, offset| 2 * value as i32 + 1 - 2 * (len as i32 * offset / 8);
+    let (xs, ys) = (1 << sx, 1 << sy);
+    let mut sum = 0;
+    for j in 0..ys {
+        for i in 0..xs {
+            let mut dist = coord(x * xs + i, w, xc) * dx + coord(y * ys + j, h, yc) * dy;
+            if w.max(h) > 16 {
+                dist /= 2;
+            }
+            let pos = 8 + [5, 13, 21, 31, 41, 54, 73, 110].partition_point(|&v| v <= dist.abs());
+            sum += 4 * if (dist < 0) ^ invert { 16 - pos } else { pos };
+        }
+    }
+    ((sum + xs * ys / 2) / (xs * ys)) as u16
+}
+
+fn wedge_masks(host: ResolvedBackend, depth: BitDepth) {
+    for (name, w, (sx, sy), index, sign) in [
+        ("wedge_subsample", 16, (1, 1), 1, false),
+        ("wedge_subsample420_diagonal", 8, (1, 1), 7, false),
+        ("wedge_subsample422", 16, (1, 0), 7, true),
+        ("wedge_luma", 16, (0, 0), 1, false),
+    ] {
+        let luma = (w << sx, w << sy);
+        let stride = w;
+        let guard = 165u8;
+        let mut mask = vec![guard; stride * w + 2];
+        let descriptor = format!(
+            r#"{{"version":1,"parity":true,"output_shape":[{w},{w}],"source_shape":[{},{}],"stride":{stride},"offset":1,"guard":{guard},"subsampling":[{sx},{sy}],"index":{index},"sign":{sign}}}"#,
+            luma.0, luma.1,
+        );
+        qualify(
+            host,
+            &format!("recon/{name}/{}bit/{w}x{w}", depth.bits()),
+            &descriptor,
+            descriptor.bytes(),
+            ("wedge_mask_into_with", KernelSource::Composite, true),
+            &mut mask,
+            |mask| {
+                wedge_mask_into_with(
+                    host.backend(),
+                    &mut mask[1..=stride * w],
+                    (w, w),
+                    luma,
+                    (index, sign),
+                    (sx, sy),
+                )
+                .unwrap()
+            },
+            |mask| {
+                let mut expected = vec![u16::from(guard); mask.len()];
+                for y in 0..w {
+                    for x in 0..w {
+                        expected[1 + y * stride + x] =
+                            wedge_weight(luma, (x, y), (sx, sy), index, sign);
+                    }
+                }
+                super::check_output(mask, &expected);
+            },
+        );
+    }
+}
 
 /// Interintra includes restoring the fixed inter predictor. The `write_u16`
 /// case measures the identical write alone. Constant residual alternates between
@@ -24,18 +101,7 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
     let mut surface = CurrentFrameWorkspace::new(frame, input[0]).unwrap();
     let label = |name| format!("recon/{name}/{}bit/{w}x{w}", depth.bits());
     let plane = PlaneId::Y;
-    let mut mask = vec![0; w * w];
-    measure(&label("wedge_subsample"), || {
-        wedge_mask_into_with(
-            backend,
-            black_box(&mut mask),
-            (w, w),
-            (w * 2, w * 2),
-            (1, false),
-            (1, 1),
-        )
-        .unwrap();
-    });
+    wedge_masks(host, depth);
     let intra: Vec<_> = input.iter().rev().copied().collect();
     let words: Vec<_> = input.iter().map(|x| x.to_u16()).collect();
     let restore = |surface: &mut CurrentFrameWorkspace<T>| {
@@ -43,26 +109,6 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
             .write_u16_rect_with(backend, plane, rect, black_box(&words), w)
             .unwrap();
     };
-    measure(&label("interintra_smooth"), || {
-        restore(&mut surface);
-        black_box(&mut surface)
-            .blend_smooth_interintra_rect_with(
-                backend,
-                plane,
-                0,
-                0,
-                size,
-                InterIntraMode::Smooth,
-                &intra,
-            )
-            .unwrap();
-    });
-    measure(&label("interintra_wedge"), || {
-        restore(&mut surface);
-        black_box(&mut surface)
-            .blend_wedge_interintra_rect_with(backend, plane, 0, 0, size, w, w, 1, 0, 0, &intra)
-            .unwrap();
-    });
     let storage = surface.plane(plane).unwrap().storage_size();
     let stride = surface.plane(plane).unwrap().stride_samples();
     let backing = surface.samples(plane).unwrap().to_vec();
@@ -87,6 +133,83 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
         storage.height(),
         w * w
     );
+    let interintra_inputs = || {
+        sample_bytes(&words)
+            .chain(sample_bytes(&intra))
+            .chain(sample_bytes(&backing))
+    };
+    for (name, mode) in [
+        ("interintra_smooth", Some(InterIntraMode::Smooth)),
+        ("interintra_dc", Some(InterIntraMode::Dc)),
+        ("interintra_h", Some(InterIntraMode::Horizontal)),
+        ("interintra_v", Some(InterIntraMode::Vertical)),
+        ("interintra_wedge", None),
+    ] {
+        const WEIGHTS: [u16; 16] = [60, 45, 34, 26, 19, 15, 11, 8, 6, 5, 4, 3, 2, 2, 1, 1];
+        let values: Vec<_> = (0..w * w)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let weight = match mode {
+                    Some(InterIntraMode::Dc) => 32,
+                    Some(InterIntraMode::Smooth) => WEIGHTS[x.min(y)],
+                    Some(InterIntraMode::Horizontal) => WEIGHTS[x],
+                    Some(InterIntraMode::Vertical) => WEIGHTS[y],
+                    None => wedge_weight((w, w), (x, y), (0, 0), 1, false),
+                };
+                let sum = u32::from(weight) * u32::from(intra[i].to_u16())
+                    + u32::from(64 - weight) * u32::from(words[i]);
+                ((sum + 32) >> 6) as u16
+            })
+            .collect();
+        let geometry = descriptor.trim_end_matches('}');
+        let mut target = CurrentFrameWorkspace::new(frame, input[0]).unwrap();
+        if let Some(mode) = mode {
+            let descriptor = format!(r#"{geometry},"mode":"{mode:?}","reset":"write-u16"}}"#);
+            qualify(
+                host,
+                &label(name),
+                &descriptor,
+                interintra_inputs(),
+                (
+                    "CurrentFrameWorkspace::blend_smooth_interintra_rect_with",
+                    KernelSource::Composite,
+                    true,
+                ),
+                &mut target,
+                |target| {
+                    restore(target);
+                    target
+                        .blend_smooth_interintra_rect_with(backend, plane, 0, 0, size, mode, &intra)
+                        .unwrap();
+                },
+                |target| check(target, &values, 0),
+            );
+        } else {
+            let descriptor =
+                format!(r#"{geometry},"wedge_index":1,"subsampling":[0,0],"reset":"write-u16"}}"#);
+            qualify(
+                host,
+                &label(name),
+                &descriptor,
+                interintra_inputs(),
+                (
+                    "CurrentFrameWorkspace::blend_wedge_interintra_rect_with",
+                    KernelSource::Composite,
+                    true,
+                ),
+                &mut target,
+                |target| {
+                    restore(target);
+                    target
+                        .blend_wedge_interintra_rect_with(
+                            backend, plane, 0, 0, size, w, w, 1, 0, 0, &intra,
+                        )
+                        .unwrap();
+                },
+                |target| check(target, &values, 0),
+            );
+        }
+    }
     qualify(
         host,
         &label("write_u16"),
@@ -153,51 +276,66 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
             check(&reversed.0, &initial, 0);
         },
     );
-    let (mut surface, _) = state;
-    surface
-        .write_rect_with(backend, plane, rect, &input, w)
-        .unwrap();
     let block = IntraRectBlockSize::new(3, 3).unwrap();
-    let (x, y) = (4, 4);
-    let above = &input[(y - 1) * w + x..][..block.width()];
-    let left: Vec<_> = (0..block.height())
-        .map(|r| input[(r + y) * w + x - 1])
-        .collect();
-    let edges = IntraDcEdges::both(&left, above);
-    let mut expected = vec![T::default(); block.sample_count()];
+    let (bw, bh) = (block.width(), block.height());
     for ibp in [false, true] {
-        let run = |surface: &mut CurrentFrameWorkspace<T>| {
+        let family = if ibp { "frame_ibp_dc" } else { "frame_dc" };
+        for (x, y, left, above, suffix) in [
+            (4, 4, true, true, ""),
+            (4, 0, true, false, "_left"),
+            (0, 4, false, true, "_above"),
+            (0, 0, false, false, "_no_edge"),
+        ] {
+            let mut surface = CurrentFrameWorkspace::new(frame, input[0]).unwrap();
             surface
-                .with_intra_block_frame(plane, x, y, block, |frame| {
-                    frame.predict_dc_with(backend, block, depth, [true, true], ibp)
-                })
-                .unwrap()
+                .write_rect_with(backend, plane, rect, &input, w)
                 .unwrap();
-        };
-        if ibp {
-            predict_intra_ibp_dc_rect_into_with(
-                backend,
+            let top = above.then(|| &input[(y - 1) * w + x..][..bw]);
+            let left_samples: Vec<_> = if left {
+                (0..bh).map(|row| input[(y + row) * w + x - 1]).collect()
+            } else {
+                Vec::new()
+            };
+            let values = super::intra_fixture::dc_reference(
                 depth,
                 block,
-                edges,
-                &mut expected,
-                block.width(),
-            )
-            .unwrap();
-        } else {
-            predict_intra_dc_rect_into(depth, block, edges, &mut expected, block.width()).unwrap();
+                left.then_some(&left_samples),
+                top,
+                ibp,
+            );
+            let backing = surface.samples(plane).unwrap();
+            let mut expected: Vec<_> = backing.iter().map(|sample| sample.to_u16()).collect();
+            for (row, want) in values.chunks_exact(bw).enumerate() {
+                let start = (y + row) * stride + x;
+                expected[start..start + bw].copy_from_slice(want);
+            }
+            let initial: Vec<_> = sample_bytes(backing).collect();
+            let descriptor = format!(
+                r#"{{"version":1,"parity":true,"bit_depth":{},"shape":[{bw},{bh}],"surface":[{w},{w}],"stride":{stride},"origin":[{x},{y}],"left":{left},"above":{above},"ibp":{ibp}}}"#,
+                depth.bits(),
+            );
+            qualify(
+                host,
+                &format!("recon/{family}{suffix}/{}bit/{bw}x{bh}", depth.bits()),
+                &descriptor,
+                initial,
+                (
+                    "IntraBlockFrame::predict_dc_with",
+                    KernelSource::Composite,
+                    true,
+                ),
+                &mut surface,
+                |surface| {
+                    surface
+                        .with_intra_block_frame(plane, x, y, block, |frame| {
+                            frame.predict_dc_with(backend, block, depth, [left, above], ibp)
+                        })
+                        .unwrap()
+                        .unwrap();
+                },
+                |surface| super::check_output(surface.samples(plane).unwrap(), &expected),
+            );
         }
-        run(&mut surface);
-        for (i, &sample) in expected.iter().enumerate() {
-            let got = surface
-                .reconstructed_sample(plane, x + i % block.width(), y + i / block.width())
-                .unwrap();
-            assert_eq!(got.to_u16(), sample.to_u16());
-        }
-        let name = if ibp { "frame_ibp_dc" } else { "frame_dc" };
-        measure(&format!("recon/{name}/{}bit/8x8", depth.bits()), || {
-            run(black_box(&mut surface));
-        });
     }
 }
 
