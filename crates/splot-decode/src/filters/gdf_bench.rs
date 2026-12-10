@@ -201,6 +201,15 @@ impl RowFixture<'_> {
                         run(&window, &mut output.0);
                         check_output(&output.0, &expected, label, implementation, pattern);
                     }
+                    #[cfg(feature = "kernel-trace")]
+                    if pattern == "measured" && !RESET_ONLY {
+                        let path = crate::kernel_trace::take_gdf_path()
+                            .expect("measured GDF row must select a path");
+                        eprintln!(
+                            "SPLOT_GDF_REPLAY\t{label}\t{implementation}\tfnv1a64:{:016x}\t{path}",
+                            fixture.input_fingerprint
+                        );
+                    }
                 }
             }) {
                 return;
@@ -212,7 +221,75 @@ impl RowFixture<'_> {
     }
 }
 
+fn replay_row(label: &str, args: &str) {
+    let (variant, workload) = args
+        .split_once('/')
+        .expect("expected target or portable and a GDF workload");
+    let target = match variant {
+        "target" => true,
+        "portable" => false,
+        _ => panic!("expected target or portable"),
+    };
+    let fields: Vec<_> = workload.split('/').collect();
+    let [bits, classes, reference, qp, scale, span] = fields.as_slice() else {
+        panic!("expected depth/classes/reference/qp/scale/span for a GDF row");
+    };
+    let depth = match *bits {
+        "8" => BitDepth::Eight,
+        "10" => BitDepth::Ten,
+        _ => panic!("GDF replay depth must be 8 or 10"),
+    };
+    let (class, indices) = match *classes {
+        "uniform" => ("uniform", [0; 8]),
+        "uniform-odd" => ("uniform", [1; 8]),
+        "mixed" => ("mixed", [0, 1, 2, 3, 3, 2, 1, 0]),
+        "mixed-even" => ("mixed", [0, 2, 0, 2, 2, 0, 2, 0]),
+        _ => panic!("invalid GDF replay class pattern"),
+    };
+    let reference = reference.parse::<usize>().expect("invalid reference index");
+    let qp = qp.parse::<usize>().expect("invalid QP index");
+    assert!(
+        reference < GDF_ALPHA.len() && qp < GDF_ALPHA[reference].len(),
+        "invalid GDF table"
+    );
+    let pix_scale = scale.parse::<i32>().expect("invalid pixel scale");
+    assert!((1..=4).contains(&pix_scale), "invalid pixel scale");
+    let span = span
+        .parse::<usize>()
+        .expect("invalid normalized sample range");
+    let step = 1 << (10 - depth.bits());
+    assert!(
+        span < 1024 && span.is_multiple_of(step),
+        "range must fit the normalized source samples"
+    );
+    let samples = Aligned(core::array::from_fn(|i| {
+        ((i * 73 + i / ROW_STRIDE * 29) % (span / step + 1) * step) as u16
+    }));
+    let block = GdfBlock {
+        x: INSET,
+        base_stride: 16 + 2 * INSET,
+        frame_width: 16 + 2 * INSET,
+        pix_scale,
+        ..test_block(16, depth, reference, qp)
+    };
+    let pattern = format!("normalized-range-{span}");
+    RowFixture {
+        block,
+        classes: indices.map(|index| GdfClass::new(index, if span == 0 { 0 } else { 381 })),
+        samples: &samples,
+        pattern: &pattern,
+        class,
+    }
+    .measure::<false>(label, &format!("gdf/replay/{workload}"), target);
+}
+
 pub(super) fn rows() {
+    if let Ok(label) = std::env::var("SPLOT_KERNEL")
+        && let Some(args) = label.strip_prefix("gdf/replay/")
+    {
+        replay_row(&label, args);
+        return;
+    }
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         for (case, spread, pattern) in [
             (3, "", "full-range"),
