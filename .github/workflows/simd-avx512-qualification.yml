@@ -429,7 +429,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 5ceb3399c8bc6c6191cd4cb15ea855f9aa18a643
+          ref: 3216776878406a113c25752b889561123d7aab5d
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -446,7 +446,7 @@ jobs:
           CARGO_PROFILE_RELEASE_STRIP: none
           RUST_MIN_STACK: '16777216'
         run: |
-          test "$(git rev-parse HEAD)" = 5ceb3399c8bc6c6191cd4cb15ea855f9aa18a643
+          test "$(git rev-parse HEAD)" = 3216776878406a113c25752b889561123d7aab5d
           test "$(git -C audit-base rev-parse HEAD)" = 2da57c963b709ebfc621b238336bf0697466fd87
           mv audit-base "$RUNNER_TEMP/audit-base"
           python3 audit-scripts/scripts/audit-wiener-native.py "$RUNNER_TEMP/audit-base" "$RUNNER_TEMP/wiener-word"
