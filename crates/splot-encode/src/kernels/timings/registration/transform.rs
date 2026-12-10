@@ -10,22 +10,16 @@ use splot_recon::{
 use super::super::{ForwardTransform2d, Quantizer, forward_lossless_4x4, samples, tcq};
 use super::*;
 
-pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16], coefficients: &[i32]) {
-    forward(depth);
+pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16], residual: &[i32]) {
+    forward(depth, residual);
+    let coefficients = &residual[..256];
     lossless(depth, source);
     ist(depth, coefficients);
     quantize(depth, coefficients);
     trellis(depth, source, prediction);
 }
 
-fn forward(depth: BitDepth) {
-    let source = samples(4096, depth, 1);
-    let prediction = samples(4096, depth, 7);
-    let residual: Vec<_> = source
-        .iter()
-        .zip(&prediction)
-        .map(|(&a, &b)| i32::from(a) - i32::from(b))
-        .collect();
+fn forward(depth: BitDepth, residual: &[i32]) {
     let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
     let adst = InverseTransform2dDim::Kernel(InverseTransform1dType::Adst);
     for (name, w, h, row, kind) in [
@@ -222,24 +216,9 @@ fn ist(depth: BitDepth, coefficients: &[i32]) {
             reset(dst);
             kernel.forward_ist(black_box(&layout), &mut dst[..len])
         });
-        let restore = Workload::new(
-            depth,
-            &format!("{name}/restore"),
-            "restore-ist-input",
-            format_args!(r#"{fields},"mutable_state":"copy-only""#),
-            digest,
-        );
-        restore.variant(
-            "",
-            Implementation::new("copy-only", KernelSource::Control),
-            initial,
-            reset,
-            |out| {
-                for (dst, &value) in out.iter_mut().zip(values) {
-                    *dst = value;
-                }
-            },
-        );
+        case.restore_control("restore-ist-input", &fields, digest, initial, reset, || {
+            values.iter().copied().chain([i32::MAX]).collect()
+        });
     }
 }
 

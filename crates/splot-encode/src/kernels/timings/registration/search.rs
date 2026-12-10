@@ -439,23 +439,13 @@ fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             restore(dst);
             kernel.keep_best(black_box(&baseline_sads), mv, &mut dst[..16]);
         });
-        let control = Workload::new(
-            depth,
-            &format!("{name}/restore"),
+        case.restore_control(
             "restore-hme-winners",
-            format_args!(r#""grid":[4,4],"mixed_winners":{mixed},"mutable_state":"copy-only""#),
+            &format!(r#""grid":[4,4],"mixed_winners":{mixed}"#),
             || fingerprint(state_bytes()),
-        );
-        control.variant(
-            "",
-            Implementation::new("copy-only", KernelSource::Control),
             initial,
             restore,
-            |dst| {
-                for (dst, value) in dst.iter_mut().zip(begin) {
-                    *dst = value;
-                }
-            },
+            || std::array::from_fn(|i| begin.get(i).copied().unwrap_or(motion::Motion::NONE)),
         );
     }
     for (suffix, n) in [

@@ -55,6 +55,6 @@ fn build_backend() -> &'static str {
 #[ignore = "isolated kernel timings"]
 fn encoder_kernel_timings() {
     for depth in [BitDepth::Eight, BitDepth::Ten] {
-        registration::register(depth, &samples(2048, depth, 1), &samples(2048, depth, 7));
+        registration::register(depth);
     }
 }

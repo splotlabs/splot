@@ -227,19 +227,13 @@ fn normal_equation<const N: usize>(
             assert_eq!(stats, &expected, "{label}, normal equations");
         },
     );
-    let reset = Workload::new(
-        depth,
-        &format!("{name}/restore"),
+    case.restore_control(
         "restore-wiener-accumulator",
-        format_args!(r#"{fields},"mutable_state":"copy-only""#),
+        &fields,
         || fingerprint(dirty().fixture_bytes()),
-    );
-    reset.checked(
-        "",
-        Implementation::new("copy-only", KernelSource::Control),
         dirty,
         WienerStats::restore_fixture,
-        |label, stats, ()| assert_eq!(*stats, WienerStats::new(N), "{label}, empty equations"),
+        || WienerStats::new(N),
     );
 }
 
@@ -351,18 +345,12 @@ fn class_equations(
             );
         },
     );
-    let reset = Workload::new(
-        depth,
-        &format!("wiener_class/{name}/restore"),
+    case.restore_control(
         "restore-wiener-classes",
-        format_args!(r#"{fields},"mutable_state":"copy-only""#),
+        &fields,
         || fingerprint(dirty_stats().iter().flat_map(WienerStats::fixture_bytes)),
-    );
-    reset.checked(
-        "",
-        Implementation::new("copy-only", KernelSource::Control),
         dirty_stats,
         restore,
-        |label, stats, ()| assert_eq!(stats, &initial_stats(), "{label}, empty classes"),
+        initial_stats,
     );
 }

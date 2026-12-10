@@ -92,11 +92,9 @@ fn temporal(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                 kernel.tf_accumulate(black_box(row), 231, &mut dst[..len]);
             }
         );
-        let restore_case = Workload::new(
-            depth,
-            &format!("{name}/restore"),
+        case.restore_control(
             "restore-temporal-accumulator",
-            format_args!(r#"{fields},"mutable_state":"copy-only""#),
+            &fields,
             || {
                 fingerprint(
                     initial()
@@ -105,17 +103,9 @@ fn temporal(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                         .flat_map(u32::to_le_bytes),
                 )
             },
-        );
-        restore_case.variant(
-            "",
-            Implementation::new("copy-only", KernelSource::Control),
             initial,
             restore,
-            |dst| {
-                for value in &mut dst[..len] {
-                    *value = base;
-                }
-            },
+            || std::iter::repeat_n(base, len).chain([u32::MAX]).collect(),
         );
     }
     for (suffix, len, count) in [
@@ -250,19 +240,13 @@ fn restoration(depth: BitDepth, source: &[u16], reference: &[u16], center: &[u16
                 gdf::scale_sse_scalar((a, e, b), params, (&mut dst[..5]).try_into().unwrap());
             },
         );
-        let control = Workload::new(
-            depth,
-            &format!("{name}/restore"),
+        case.restore_control(
             "restore-gdf-accumulator",
-            format_args!(r#"{descriptor},"mutable_state":"copy-only""#),
+            &descriptor,
             || fingerprint(initial().into_iter().flat_map(u64::to_le_bytes)),
-        );
-        control.variant(
-            "",
-            Implementation::new("copy-only", KernelSource::Control),
             initial,
             restore,
-            |dst| dst[..5].copy_from_slice(&[0; 5]),
+            || [0, 0, 0, 0, 0, u64::MAX],
         );
     }
 }
@@ -322,25 +306,12 @@ fn ccso_case<const N: usize>(depth: BitDepth, name: &str, row: ccso::CcsoRow<'_>
             ccso::accumulate_scalar(row, 8, shift, &mut state.0);
         },
     );
-    let reset = Workload::new(
-        depth,
-        &format!("{name}/restore"),
+    case.restore_control(
         "restore-ccso-accumulator",
-        format_args!(r#""classes":{N},"mutable_state":"copy-only""#),
+        &format!(r#""classes":{N}"#),
         || fingerprint(state_bytes()),
-    );
-    reset.variant(
-        "",
-        Implementation::new("copy-only", KernelSource::Control),
         initial,
         restore,
-        |(stats, _)| {
-            for value in &mut stats.sum {
-                *value = 0;
-            }
-            for value in &mut stats.count {
-                *value = 0;
-            }
-        },
+        || (ccso::CcsoStats::default(), u64::MAX),
     );
 }

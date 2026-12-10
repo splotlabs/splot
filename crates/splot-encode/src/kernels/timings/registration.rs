@@ -55,9 +55,10 @@ impl<'a> From<&'a str> for Implementation<'a> {
 }
 
 pub(in crate::kernels) struct Workload<F> {
-    id: String,
+    depth: BitDepth,
+    name: String,
     operation: &'static str,
-    descriptor: String,
+    fields: String,
     input_fingerprint: LazyCell<u64, F>,
 }
 
@@ -69,13 +70,11 @@ impl<F: FnOnce() -> u64> Workload<F> {
         fields: Arguments<'_>,
         digest: F,
     ) -> Self {
-        let depth = depth.bits();
         Self {
-            id: format!("encode/{depth}/{name}"),
+            depth,
+            name: name.to_owned(),
             operation,
-            descriptor: format!(
-                r#"{{"version":1,"parity":true,"bit_depth":{depth},"operation":"{operation}","cache_mode":"repeated",{fields}}}"#
-            ),
+            fields: fields.to_string(),
             input_fingerprint: LazyCell::new(digest),
         }
     }
@@ -88,12 +87,14 @@ impl<F: FnOnce() -> u64> Workload<F> {
         run: impl FnMut(&mut S) -> R,
         check: impl FnOnce(&str, &S, R),
     ) {
+        let depth = self.depth.bits();
+        let id = format!("encode/{depth}/{}", self.name);
         let label = if name.is_empty() {
-            self.id.clone()
+            &id
         } else {
-            format!("{}/{name}", self.id)
+            &format!("{id}/{name}")
         };
-        if !selected_case(&label) {
+        if !selected_case(label) {
             return;
         }
         let policy = std::env::var("SPLOT_SIMD").unwrap_or_else(|_| String::from("auto"));
@@ -102,22 +103,17 @@ impl<F: FnOnce() -> u64> Workload<F> {
             "The {label} fixture uses the build baseline. Select auto."
         );
         let implementation = implementation.into();
-        let descriptor = match implementation.boundary {
-            Boundary::Direct => std::borrow::Cow::Borrowed(self.descriptor.as_str()),
-            mode => {
-                let work = if mode == Boundary::Bound {
-                    "bound-kernel"
-                } else {
-                    "operation-entry"
-                };
-                std::borrow::Cow::Owned(format!(
-                    r#"{},"timed_work":"{work}"}}"#,
-                    self.descriptor.strip_suffix('}').unwrap()
-                ))
-            }
+        let timing = match implementation.boundary {
+            Boundary::Direct => "",
+            Boundary::Bound => r#","timed_work":"bound-kernel""#,
+            Boundary::Production => r#","timed_work":"operation-entry""#,
         };
+        let descriptor = format!(
+            r#"{{"version":1,"parity":true,"bit_depth":{depth},"operation":"{}","cache_mode":"repeated",{}{timing}}}"#,
+            self.operation, self.fields
+        );
         let fixture = Fixture {
-            workload_id: &self.id,
+            workload_id: &id,
             descriptor: &descriptor,
             input_fingerprint: *self.input_fingerprint,
             requested_policy: "auto",
@@ -127,8 +123,8 @@ impl<F: FnOnce() -> u64> Workload<F> {
             production_dispatch: implementation.boundary == Boundary::Production
                 && !matches!(implementation.source, KernelSource::Reference),
         };
-        checked_case(&label, &fixture, &mut initial(), run, |state, result| {
-            check(&label, state, result);
+        checked_case(label, &fixture, &mut initial(), run, |state, result| {
+            check(label, state, result);
         });
     }
 
@@ -200,6 +196,31 @@ impl<F: FnOnce() -> u64> Workload<F> {
             oracle,
         );
     }
+
+    fn restore_control<S: Debug + PartialEq>(
+        &self,
+        operation: &'static str,
+        fields: &str,
+        digest: impl FnOnce() -> u64,
+        initial: impl FnOnce() -> S,
+        restore: impl FnMut(&mut S),
+        expected: impl FnOnce() -> S,
+    ) {
+        Workload::new(
+            self.depth,
+            &format!("{}/restore", self.name),
+            operation,
+            format_args!(r#"{fields},"mutable_state":"copy-only""#),
+            digest,
+        )
+        .checked(
+            "",
+            Implementation::new("copy-only", KernelSource::Control),
+            initial,
+            restore,
+            |label, state, ()| assert_eq!(*state, expected(), "{label}, restored state"),
+        );
+    }
 }
 
 macro_rules! pair {
@@ -224,19 +245,22 @@ mod statistics;
 mod transform;
 mod wiener_cases;
 
-pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16]) {
-    distortion_cases(depth, source, prediction);
-    diff_masks(depth, source, prediction);
-    let (a, b) = (&source[..256], &prediction[..256]);
-    let coefficients: Vec<_> = a
+pub(super) fn register(depth: BitDepth) {
+    let source = super::samples(4096, depth, 1);
+    let prediction = super::samples(4096, depth, 7);
+    let residual: Vec<_> = source
         .iter()
-        .zip(b)
+        .zip(&prediction)
         .map(|(&x, &y)| i32::from(x) - i32::from(y))
         .collect();
+    let (source, prediction) = (&source[..2048], &prediction[..2048]);
+    let coefficients = &residual[..256];
     let reverse: Vec<_> = coefficients.iter().copied().rev().collect();
-    mask_moment_cases(depth, a, &coefficients, &reverse);
-    cctx_cases(depth, &coefficients, &reverse);
-    transform::register(depth, source, prediction, &coefficients);
+    distortion_cases(depth, source, prediction);
+    diff_masks(depth, source, prediction);
+    mask_moment_cases(depth, &source[..256], coefficients, &reverse);
+    cctx_cases(depth, coefficients, &reverse);
+    transform::register(depth, source, prediction, &residual);
     search::register(depth, source, prediction);
     statistics::register(depth, source, prediction);
     wiener_cases::register(depth, source);
@@ -566,26 +590,13 @@ fn cctx_cases(depth: BitDepth, coefficients: &[i32], reverse: &[i32]) {
             let [a, b] = dst;
             kernel.cctx_rotate(&mut a[..len], &mut b[..len], [181, 181]);
         });
-        let reset = Workload::new(
-            depth,
-            &format!("{name}/restore"),
+        workload.restore_control(
             "restore-cctx-inputs",
-            format_args!(r#"{descriptor},"mutable_state":"copy-only""#),
+            &descriptor,
             input,
-        );
-        reset.variant(
-            "",
-            Implementation::new("copy-only", KernelSource::Control),
             initial,
             restore,
-            |[a, b]| {
-                for (dst, &value) in a.iter_mut().zip(u) {
-                    *dst = value;
-                }
-                for (dst, &value) in b.iter_mut().zip(v) {
-                    *dst = value;
-                }
-            },
+            || [u, v].map(|row| row.iter().copied().chain([i32::MAX]).collect()),
         );
     }
 }
