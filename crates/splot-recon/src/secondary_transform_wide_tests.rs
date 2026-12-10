@@ -92,14 +92,16 @@ impl crate::wide_kernels::catalog::RegisteredFixture for crate::wide_kernels::Is
                 let layout = format!(
                     r#""sample_type":"i32","shape":[32,48],"wide_coefficients":{wide},"outputs_per_call":48"#
                 );
+                let prefix_shape;
                 let shape = if count == 32 {
-                    shape.to_owned()
+                    shape
                 } else {
-                    format!("{shape}/prefix-{count}")
+                    prefix_shape = format!("{shape}/prefix-{count}");
+                    &prefix_shape
                 };
                 let arguments = || black_box((pairs, &coefs[..], wide));
                 splot_core::with_simd!(row.backend(), simd => row.compare(
-                    (&shape, &layout), input, (),
+                    (shape, &layout), input, (),
                     |()| {
                         let (pairs, coefs, wide) = arguments();
                         narrow_sums(simd, pairs, coefs, wide)
