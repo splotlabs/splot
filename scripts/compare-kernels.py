@@ -4,7 +4,7 @@
 """Compare release test binaries or two implementations of one kernel workload."""
 
 import argparse
-from contextlib import nullcontext
+from contextlib import ExitStack
 import filecmp
 import json
 import os
@@ -222,8 +222,8 @@ def parse_args():
     parser.add_argument("--pairs", type=int, default=4, help="paired rounds per repeat")
     parser.add_argument("--repeats", type=int, default=1, help="independent sets of fresh child processes")
     parser.add_argument("--raw", action="store_true", help="print observations to stderr")
-    parser.add_argument("--raw-file", type=Path, help="write observations to a JSONL file")
-    parser.add_argument("--host-file", type=Path, help="write platform and activity data to a JSON file")
+    parser.add_argument("--raw-file", type=Path, help="write observations to a new JSONL file")
+    parser.add_argument("--host-file", type=Path, help="write platform and activity data to a new JSON file")
     parser.add_argument("--control", action="store_true", help="repeat the baseline in each round")
     parser.add_argument("--best-case", action="store_true", help="show p10 and minimum for at least 10 rounds")
     mode = parser.add_mutually_exclusive_group()
@@ -249,12 +249,28 @@ def parse_args():
 
 
 def run_comparison(args):
+    with ExitStack() as files:
+        def reserve(path):
+            return files.enter_context(path.open("x", encoding="utf-8")) if path else None
+
+        stream = reserve(args.raw_file)
+        host_output = reserve(args.host_file)
+        metadata = {}
+        try:
+            return measure_comparison(args, stream, metadata)
+        finally:
+            if host_output:
+                print(json.dumps(metadata, indent=2), file=host_output)
+
+
+def measure_comparison(args, stream, metadata):
     binaries = [args.before.resolve(), args.after.resolve()]
     outputs = [p.resolve() for p in (args.raw_file, args.host_file) if p]
     if len(set(outputs)) != len(outputs) or any(p in binaries for p in outputs):
         raise ValueError("Use separate paths for raw data, host data and both input binaries.")
     backends = [args.before_backend, args.after_backend]
     host, pin, collector, setup = setup_host(args, binaries)
+    metadata.update(host)
     exact = args.case is None
     selectors = [args.before_case, args.after_case] if exact else [args.case] * 2
     fixtures = [Fixture(path, args.test, selector, backend, exact, pin)
@@ -290,48 +306,44 @@ def run_comparison(args):
     if args.control:
         fixtures.append(fixtures[0])
     observations = []
-    output = args.raw_file.open("w", encoding="utf-8") if args.raw_file else nullcontext(None)
-    with output as stream:
-        for repeat in range(args.repeats):
-            for pair in range(args.pairs):
-                for position, side in enumerate(order(pair, args.control), 1):
-                    fixture = fixtures[side]
-                    fixture.observed_backends.clear()
-                    reverse = (repeat + pair + (side == 1)) % 2 == 1
-                    if unit == WALL_UNIT:
-                        samples = fixture.wall()
-                    else:
-                        totals = fixed_pair(lambda n: fixture.total(n, counter), calls, reverse)
-                        value = fixed_value(totals["N"], totals["2N"], calls, unit)
-                        name = fixture.identity["workload_id"] if exact else fixture.selector
-                        samples = {name: dict(value=value, total_N=totals["N"], total_2N=totals["2N"],
-                                              calls=calls, fixed_order=list(totals))}
-                    for name, sample in samples.items():
-                        row = dict(schema_version=1, case=name, selector=fixture.selector if exact else name,
-                                   contract=fixture.identity, same_implementation=same, unit=unit,
-                                   repeat=repeat + 1, round=pair + 1, position=position, side=SIDES[side], **sample)
-                        if not exact:
-                            row["reported_backends"] = sorted(fixture.observed_backends)
-                        if want_hw:
-                            row["hardware"] = hardware_pair(fixture, calls, reverse, collector, host, setup)
-                        observations.append(row)
-                        if stream:
-                            print(json.dumps(row, allow_nan=False), file=stream, flush=True)
-                        if args.raw:
-                            legacy_raw = dict(binary=str(fixture.binary), requested_backend=fixture.backend,
-                                              per_call={name: row["value"]}, total_N=None, total_2N=None)
-                            if unit != WALL_UNIT:
-                                legacy_raw.update(total_N={name: row["total_N"]}, total_2N={name: row["total_2N"]})
-                            print(json.dumps({**row, **legacy_raw}), file=sys.stderr)
+    for repeat in range(args.repeats):
+        for pair in range(args.pairs):
+            for position, side in enumerate(order(pair, args.control), 1):
+                fixture = fixtures[side]
+                fixture.observed_backends.clear()
+                reverse = (repeat + pair + (side == 1)) % 2 == 1
+                if unit == WALL_UNIT:
+                    samples = fixture.wall()
+                else:
+                    totals = fixed_pair(lambda n: fixture.total(n, counter), calls, reverse)
+                    value = fixed_value(totals["N"], totals["2N"], calls, unit)
+                    name = fixture.identity["workload_id"] if exact else fixture.selector
+                    samples = {name: dict(value=value, total_N=totals["N"], total_2N=totals["2N"],
+                                          calls=calls, fixed_order=list(totals))}
+                for name, sample in samples.items():
+                    row = dict(schema_version=1, case=name, selector=fixture.selector if exact else name,
+                               contract=fixture.identity, same_implementation=same, unit=unit,
+                               repeat=repeat + 1, round=pair + 1, position=position, side=SIDES[side], **sample)
+                    if not exact:
+                        row["reported_backends"] = sorted(fixture.observed_backends)
+                    if want_hw:
+                        row["hardware"] = hardware_pair(fixture, calls, reverse, collector, host, setup)
+                    observations.append(row)
+                    if stream:
+                        print(json.dumps(row, allow_nan=False), file=stream, flush=True)
+                    if args.raw:
+                        legacy_raw = dict(binary=str(fixture.binary), requested_backend=fixture.backend,
+                                          per_call={name: row["value"]}, total_N=None, total_2N=None)
+                        if unit != WALL_UNIT:
+                            legacy_raw.update(total_N={name: row["total_N"]}, total_2N={name: row["total_2N"]})
+                        print(json.dumps({**row, **legacy_raw}), file=sys.stderr)
     if "linux" in host:
-        host["activity"] = kernel_linux.activity_end(host["linux"], start)
-        print(json.dumps(host["activity"]), file=sys.stderr)
+        metadata["activity"] = kernel_linux.activity_end(host["linux"], start)
+        print(json.dumps(metadata["activity"]), file=sys.stderr)
     if "macos" in host:
         import kernel_macos
 
-        host["activity"] = kernel_macos.context_snapshot()
-    if args.host_file:
-        args.host_file.write_text(json.dumps(host, indent=2) + "\n")
+        metadata["activity"] = kernel_macos.context_snapshot()
     return observations
 
 
@@ -372,7 +384,14 @@ def main():
                   f"  minimum  before {result['before_min']:.2f}  after {result['after_min']:.2f}")
         print(result['reason'])
         if result["verdict"] == "inconclusive":
-            print("Rerun: " + shlex.join([sys.executable, *sys.argv, "--control", "--pairs", "6", "--repeats", "2"]))
+            replay = []
+            arguments = iter(sys.argv)
+            for arg in arguments:
+                if arg in ("--raw-file", "--host-file"):
+                    next(arguments)
+                elif not arg.startswith(("--raw-file=", "--host-file=")):
+                    replay.append(arg)
+            print("Rerun: " + shlex.join([sys.executable, *replay, "--control", "--pairs", "6", "--repeats", "2"]))
         if "hardware" in result:
             print("Hardware counters: " + json.dumps(result["hardware"]))
 

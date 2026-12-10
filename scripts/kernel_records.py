@@ -7,6 +7,30 @@ import json
 import re
 
 
+def validate_identity(row, require_parity=False):
+    if not isinstance(row, dict):
+        raise ValueError("Invalid fixture contract.")
+    for field in ("suite", "test", "selector", "requested_policy", "resolved_backend", "implementation"):
+        if not isinstance(row.get(field), str) or not row[field]:
+            raise ValueError(f"Invalid fixture identity field {field}.")
+    descriptor = row["descriptor"]
+    if row["workload_id"] is None:
+        if (any(row[k] is not None for k in ("descriptor", "input_fingerprint", "production_dispatch"))
+                or any(row[k] != "unknown" for k in ("requested_policy", "resolved_backend", "implementation"))):
+            raise ValueError("Incomplete fixture contract.")
+        if require_parity:
+            raise ValueError("This fixture has no parity check.")
+        return
+    if (not isinstance(row["workload_id"], str) or not row["workload_id"]
+            or not isinstance(descriptor, dict) or type(descriptor.get("version")) is not int
+            or descriptor["version"] != 1 or type(row["production_dispatch"]) is not bool
+            or not isinstance(row["input_fingerprint"], str)
+            or not re.fullmatch(r"fnv1a64:[0-9a-f]{16}", row["input_fingerprint"])):
+        raise ValueError("Invalid fixture contract.")
+    if require_parity and descriptor.get("parity") is not True:
+        raise ValueError("This fixture has no parity check.")
+
+
 def records(stdout, suite=None, test=None):
     rows = []
     seen = set()
@@ -34,19 +58,17 @@ def records(stdout, suite=None, test=None):
         seen.add(key)
         try:
             descriptor = json.loads(description) if description else None
-            if workload:
-                if (not isinstance(descriptor, dict) or type(descriptor.get("version")) is not int
-                        or descriptor["version"] != 1 or not re.fullmatch(r"fnv1a64:[0-9a-f]{16}", digest)
-                        or dispatch not in ("true", "false") or not all((requested, resolved, implementation))):
-                    raise ValueError("Invalid fixture contract")
-            elif any((description, digest, dispatch)) or (requested, resolved, implementation) != ("unknown",) * 3:
-                raise ValueError("Incomplete fixture contract")
+            if not workload and description:
+                raise ValueError("Incomplete fixture contract.")
+            if dispatch not in ("true", "false", ""):
+                raise ValueError("Invalid production dispatch field.")
             row = {
                 "suite": target, "test": active, "selector": selector, "workload_id": workload or None,
                 "descriptor": descriptor, "input_fingerprint": digest or None,
                 "requested_policy": requested, "resolved_backend": resolved, "implementation": implementation,
                 "production_dispatch": dispatch == "true" if dispatch else None, "mode": mode,
             }
+            validate_identity(row, require_parity=(mode == "verify"))
             if not workload:
                 row["limitation"] = "This fixture has no workload contract."
             elif implementation == "unknown":
@@ -64,8 +86,6 @@ def records(stdout, suite=None, test=None):
             elif mode in ("verify", "list", "smoke"):
                 if result != [""]:
                     raise ValueError("Unexpected result fields")
-                if mode == "verify" and (descriptor is None or descriptor.get("parity") is not True):
-                    raise ValueError("This fixture has no parity check")
             else:
                 raise ValueError(f"Unknown result mode {mode!r}")
             if not 1 <= row.get("calls", row.get("calls_per_batch", 1)) <= 2**32 - 1:

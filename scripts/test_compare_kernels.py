@@ -131,6 +131,33 @@ class PairedTimingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "u32"):
             runner.calibrate([Fixture(0)], MAX_CALLS)
 
+    def test_malformed_contract_cannot_earn_a_verdict(self):
+        for key, value in (("version", True), ("input_fingerprint", "unknown")):
+            rows = observations(lambda _r, _p, s, _i: (100, 80, 100)[s])
+            for row in rows:
+                target = row["contract"]["descriptor"] if key == "version" else row["contract"]
+                target[key] = value
+            with self.assertRaisesRegex(ValueError, "fixture contract"):
+                summarize(rows, True, 6, 2)
+
+    def test_saved_status_cannot_turn_multiplexed_events_into_a_valid_count(self):
+        import kernel_linux
+
+        def count(n):
+            raw = "".join(f"{n};;cpu_core/{event}/u;100000;50.00\n" for event in ("cycles", "instructions"))
+            totals = kernel_linux.parse_perf(raw, "cpu_core")
+            self.assertEqual(totals["status"], "invalid")
+            totals.update(status="ok")
+            return totals
+
+        rows = observations(lambda *_: 100)
+        n, twice = count(100), count(200)
+        for row in rows:
+            row["hardware"] = {"order": ["N", "2N"], "calls": 100, "N": n, "2N": twice,
+                               "delta": kernel_linux.counter_delta(n, twice, 100)}
+        with self.assertRaisesRegex(ValueError, "status differ"):
+            summarize(rows, True, 6, 2)
+
     def test_partial_counters_preserve_available_metric_and_validate_the_raw_output(self):
         import kernel_macos
 
@@ -165,6 +192,21 @@ class PairedTimingTests(unittest.TestCase):
 
 
 class ExactCommandTests(unittest.TestCase):
+    def test_output_must_be_new_even_when_it_links_to_an_input(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            fixture = folder / "binary"
+            fixture.write_bytes(b"untouched")
+            alias = folder / "alias"
+            os.link(fixture, alias)
+            for option in ("--host-file", "--raw-file"):
+                cmd = [sys.executable, runner.__file__, fixture, fixture, "--test", "unused",
+                       "--case", "unused", option, alias]
+                result = subprocess.run(cmd, text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("File exists", result.stderr)
+                self.assertEqual(fixture.read_bytes(), b"untouched")
+
     def test_exact_command_runs_parity_before_timing(self):
         # A libtest stand-in records process order and can inject a parity failure.
         with tempfile.TemporaryDirectory() as work:
@@ -203,6 +245,7 @@ print("ok")
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn("Mismatch in guarded output", failed.stderr)
             self.assertEqual(log.read_text().splitlines(), ["list a", "list b", "verify a", "verify b"])
+            raw.unlink()
             completed = subprocess.run(cmd, text=True, capture_output=True, env=env)
             self.assertEqual(completed.returncode, 0, completed.stderr)
             rows = [json.loads(line) for line in raw.read_text().splitlines()]

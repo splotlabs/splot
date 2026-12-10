@@ -7,6 +7,8 @@ import json
 import math
 from statistics import median
 
+from kernel_records import validate_identity
+
 
 SIDES = ("before", "after", "control")
 CPU_UNIT = "CPU ns/call"
@@ -96,6 +98,17 @@ def verdict(rows, changes, noise, pairs, repeats):
     return directions.pop(), "Each repeat exceeds the A/A noise in the same direction."
 
 
+def paired_summary(samples, rows, pairs, repeats):
+    before, after = samples[:2]
+    changes = [100 * (b / a - 1) for a, b in zip(before, after)]
+    aa = [100 * (c / a - 1) for a, c in zip(before, samples[2])] if len(samples) == 3 else []
+    noise = percentile([abs(v) for v in aa], 0.9) if aa else None
+    status, reason = verdict(rows, changes, noise, pairs, repeats)
+    return dict(before=median(before), after=median(after), change_pct=median(changes),
+                range_pct=[min(changes), max(changes)], aa_range_pct=[min(aa), max(aa)] if aa else None,
+                aa_noise_pct=noise, rounds=len(before), repeats=repeats, verdict=status, reason=reason)
+
+
 def counter_summary(sides, rows, pairs, repeats):
     if any("hardware" not in row for row in rows):
         raise ValueError("Missing hardware counter record.")
@@ -119,15 +132,19 @@ def counter_summary(sides, rows, pairs, repeats):
             if n.get("method") == "macos_time_l":
                 import kernel_macos as provider
                 for item in (n, twice):
-                    if item["events"] and item["events"] != provider.parse_time(item["raw"]):
-                        raise ValueError("The saved macOS events differ from the counter output.")
+                    if item["events"] or item["status"] == "ok":
+                        parsed = provider.parse_time(item["raw"])
+                        status, reason = provider.event_summary(parsed)
+                        if (parsed != item["events"] or status != item["status"] or reason != item["reason"]):
+                            raise ValueError("The saved macOS events or status differ from the counter output.")
             else:
                 import kernel_linux as provider
                 for item in (n, twice):
-                    if isinstance(item.get("events"), dict) and item["events"]:
+                    if item["status"] == "ok" or (item.get("events") and "exit_status" not in item
+                                                  and isinstance(item["events"], dict)):
                         parsed = provider.parse_perf(item["raw"], item["pmu"])
-                        if parsed["events"] != item["events"]:
-                            raise ValueError("The saved perf events differ from the counter output.")
+                        if any(parsed.get(k) != item.get(k) for k in ("events", "status", "reason")):
+                            raise ValueError("The saved perf events or status differ from the counter output.")
             if provider.counter_delta(n, twice, count) != delta:
                 raise ValueError("The per-call hardware estimate differs from its fixed-work totals.")
         elif delta["status"] != "unavailable":
@@ -142,16 +159,12 @@ def counter_summary(sides, rows, pairs, repeats):
         if not all(metric in delta for delta in deltas):
             continue
         samples = [[r["hardware"]["delta"][metric] for r in side] for side in sides]
-        a, b = samples[:2]
-        change = [100 * (y / x - 1) for x, y in zip(a, b)]
-        aa = [abs(100 * (y / x - 1)) for x, y in zip(a, samples[2])] if len(samples) == 3 else []
-        noise = percentile(aa, 0.9) if aa else None
-        status, reason = verdict(rows, change, noise, pairs, repeats)
-        if status in ("gain", "loss"):
-            status = "lower" if status == "gain" else "higher"
-        result[metric] = dict(before=median(a), after=median(b), before_range=[min(a), max(a)],
-                              after_range=[min(b), max(b)], change_pct=median(change), aa_noise_pct=noise,
-                              verdict=status, reason=reason)
+        summary = paired_summary(samples, rows, pairs, repeats)
+        if summary["verdict"] in ("gain", "loss"):
+            summary["verdict"] = "lower" if summary["verdict"] == "gain" else "higher"
+        for label, values in zip(("before", "after"), samples):
+            summary[f"{label}_range"] = [min(values), max(values)]
+        result[metric] = summary
     return result
 
 
@@ -164,6 +177,8 @@ def summarize(records, control, pairs, repeats):
             raise ValueError("Invalid kernel observation.")
         if type(record["schema_version"]) is not int or record["schema_version"] != 1:
             raise ValueError("Unknown kernel observation schema.")
+        if record["contract"] is not None:
+            validate_identity(record["contract"], require_parity=True)
         validate_sample(record)
         name = record["case"]
         r, p, pos = (record[k] for k in ("repeat", "round", "position"))
@@ -192,20 +207,14 @@ def summarize(records, control, pairs, repeats):
         if bool(before["contract"]) != bool(after["contract"]):
             raise ValueError("The two sides use different fixture schemas.")
         if before["contract"]:
-            for row in (before, after):
-                contract = row["contract"]
-                if (not all(isinstance(contract.get(k), str) and contract[k] for k in (
-                        "selector", "suite", "test", "requested_policy", "resolved_backend", "implementation"))
-                        or type(contract.get("production_dispatch")) is not bool
-                        or contract["descriptor"].get("version") != 1
-                        or contract["descriptor"].get("parity") is not True):
-                    raise ValueError("The observation lacks a verified fixture contract.")
             comparable(before["contract"], after["contract"])
         unit = before["unit"]
         for side in sides:
             reference = side[0] if side[0]["side"] != "control" else before
+            expected = json.dumps(reference["contract"], allow_nan=False, sort_keys=True)
             for row in side:
-                if (row["contract"] != reference["contract"] or row["selector"] != reference["selector"]
+                observed = json.dumps(row["contract"], allow_nan=False, sort_keys=True)
+                if (observed != expected or row["selector"] != reference["selector"]
                         or row["unit"] != unit or row["same_implementation"] != before["same_implementation"]):
                     raise ValueError("Fixture identity or unit changed during a comparison.")
                 if row["contract"]:
@@ -215,14 +224,9 @@ def summarize(records, control, pairs, repeats):
                     raise ValueError("The legacy observation and selector differ.")
                 if unit != WALL_UNIT and row["calls"] != before["calls"]:
                     raise ValueError("Both sides must use the same fixed call count.")
-        a, b = ([row["value"] for row in side] for side in sides[:2])
-        changes = [100 * (y / x - 1) for x, y in zip(a, b)]
-        aa = [100 * (r["value"] / x - 1) for x, r in zip(a, sides[2])] if control else []
-        noise = percentile([abs(v) for v in aa], 0.9) if aa else None
-        status, reason = verdict(rows, changes, noise, pairs, repeats)
-        result = dict(case=name, unit=unit, before=median(a), after=median(b), change_pct=median(changes),
-                      range_pct=[min(changes), max(changes)], aa_range_pct=[min(aa), max(aa)] if aa else None,
-                      aa_noise_pct=noise, rounds=len(a), repeats=repeats, verdict=status, reason=reason)
+        samples = [[row["value"] for row in side] for side in sides]
+        result = dict(case=name, unit=unit, **paired_summary(samples, rows, pairs, repeats))
+        a, b = samples[:2]
         if len(a) >= 10:
             result.update(before_p10=percentile(a, 0.1), after_p10=percentile(b, 0.1),
                           before_min=min(a), after_min=min(b))
