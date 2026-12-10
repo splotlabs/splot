@@ -276,6 +276,8 @@ pub(super) fn extra<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
         &input,
     );
 
+    dc(host, depth, &input);
+
     let bits = depth.bits();
     let [left, corner, above] = [input[0], input[1], input[2]].map(ReconSample::to_u16);
     qualify(
@@ -294,4 +296,99 @@ pub(super) fn extra<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
             );
         },
     );
+}
+
+fn dc<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, input: &[T]) {
+    let bits = depth.bits();
+    for (subsample, logs) in [(false, (4, 4)), (true, (6, 5))] {
+        let size = IntraRectBlockSize::new(logs.0, logs.1).unwrap();
+        let (w, h) = (size.width(), size.height());
+        let (left, above) = (&input[..h], &input[1..=w]);
+        let step = if subsample { 2 } else { 1 };
+        let l: u32 = left.iter().map(|sample| u32::from(sample.to_u16())).sum();
+        let a: u32 = above
+            .iter()
+            .step_by(step)
+            .map(|sample| u32::from(sample.to_u16()))
+            .sum();
+        let count = (h + w / step) as u32;
+        let expected = ((l + a + count / 2) / count) as u16;
+        let layout = format!(r#"{{"left_samples":{h},"above_samples":{w},"above_step":{step}}}"#);
+        let descriptor = format!(
+            r#"{{"version":1,"parity":true,"bit_depth":{bits},"shape":[{w},{h}],"layout":{layout},"output":"sample"}}"#,
+        );
+        if subsample {
+            qualify(
+                host,
+                &format!("recon/dc_from_edge_sums/{bits}bit/{w}x{h}"),
+                &descriptor,
+                l.to_le_bytes().into_iter().chain(a.to_le_bytes()),
+                (
+                    "predict_intra_dc_value_from_edge_sums",
+                    KernelSource::Scalar,
+                    false,
+                ),
+                &mut 0,
+                |value| {
+                    *value = predict_intra_dc_value_from_edge_sums::<T>(
+                        depth,
+                        size,
+                        Some(std::hint::black_box(l)),
+                        Some(a),
+                    )
+                    .unwrap()
+                    .to_u16();
+                },
+                |value| assert_eq!(*value, expected),
+            );
+        }
+        // The public edge-reading helpers resolve their own automatic backend.
+        if super::common::policy_and_backend().0 != splot_core::simd::SimdPolicy::Auto {
+            continue;
+        }
+        let edges = IntraDcEdges::both(left, above);
+        macro_rules! measure {
+            ($name:literal, $value:ident, $fill:ident) => {
+                let input = || sample_bytes(left).chain(sample_bytes(above));
+                qualify(
+                    host,
+                    &format!("recon/{}_value/{bits}bit/{w}x{h}", $name),
+                    &descriptor,
+                    input(),
+                    (stringify!($value), KernelSource::Composite, true),
+                    &mut 0,
+                    |value| {
+                        *value = $value(depth, size, std::hint::black_box(edges))
+                            .unwrap()
+                            .to_u16()
+                    },
+                    |value| assert_eq!(*value, expected),
+                );
+                let stride = w + 3;
+                check_block(
+                    host,
+                    ($name, depth, size),
+                    stride,
+                    &layout,
+                    input(),
+                    (stringify!($fill), KernelSource::Composite, true),
+                    &vec![expected; size.sample_count()],
+                    |out| $fill(depth, size, edges, out, stride).unwrap(),
+                );
+            };
+        }
+        if subsample {
+            measure!(
+                "dc_subsampled",
+                predict_intra_dc_subsampled_rect_value,
+                predict_intra_dc_subsampled_rect_into
+            );
+        } else {
+            measure!(
+                "dc",
+                predict_intra_dc_rect_value,
+                predict_intra_dc_rect_into
+            );
+        }
+    }
 }
