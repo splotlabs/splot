@@ -558,10 +558,13 @@ impl InverseTransformAdd {
                         (dst, stride),
                         &mut scratch[0],
                     );
-                    observe(if w == 8 && h == 8 {
-                        "neon-byte-block8"
-                    } else {
-                        "neon-byte-staged"
+                    observe(match (self.row, self.col) {
+                        (InverseTransform2dDim::Identity, InverseTransform2dDim::Identity) => {
+                            "neon-byte-identity"
+                        }
+                        _ if w == 8 && h == 8 => "neon-byte-block8",
+                        (_, InverseTransform2dDim::Identity) => "neon-byte-column-identity",
+                        _ => "neon-byte-staged",
                     });
                 }
             }

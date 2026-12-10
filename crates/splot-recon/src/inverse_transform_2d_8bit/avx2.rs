@@ -1582,14 +1582,18 @@ fearless_simd::kernel!(
                 observe("avx2-byte-direct");
                 sinks.dst = (dst, stride);
                 cols::<DIRECT>(t, shape, pairs, mask, sinks);
-            } else if w == 16 {
-                observe("avx2-byte-staged");
-                cols::<TILE>(t, shape, pairs, mask, sinks);
-                add_tile::<16>(t, tile, h, dst, stride);
             } else {
-                observe("avx2-byte-staged");
+                observe(if rows8 {
+                    "avx2-byte-rows8"
+                } else {
+                    "avx2-byte-staged"
+                });
                 cols::<TILE>(t, shape, pairs, mask, sinks);
-                add_tile::<32>(t, tile, h, dst, stride);
+                if w == 16 {
+                    add_tile::<16>(t, tile, h, dst, stride);
+                } else {
+                    add_tile::<32>(t, tile, h, dst, stride);
+                }
             }
             return;
         };
