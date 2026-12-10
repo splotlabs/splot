@@ -835,69 +835,13 @@ fn msb(value: u32) -> u32 {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/optflow_oracle.rs"]
+mod oracle;
+
+#[cfg(test)]
 mod tests {
 
     use super::*;
-
-    /// § 7.13.3.9 to § 7.13.3.12 per sample, as the specification writes
-    /// them: the deltas of every `n` x `n` unit of a `w` x `h` block whose
-    /// predictions start at `starts` with rows `stride` apart.
-    fn spec_deltas(
-        preds: [&[u16]; 2],
-        starts: [usize; 2],
-        stride: usize,
-        [width, height]: [usize; 2],
-        n: usize,
-        bit_depth: BitDepth,
-        distances: [i32; 2],
-    ) -> Vec<[[i32; 2]; 2]> {
-        if distances.contains(&0) {
-            return vec![[[0; 2]; 2]; (width / n) * (height / n)];
-        }
-        let dist = reduce_distances(distances);
-        let shift = u32::from(bit_depth.bits() - 8);
-        let max = i32::from(bit_depth.max_sample());
-        let clip1 = |pred: usize, i: usize, j: usize| {
-            i32::from(preds[pred][starts[pred] + i * stride + j]).min(max)
-        };
-        let tmp =
-            |i, j| round2_signed_i32(dist[0] * clip1(0, i, j) - dist[1] * clip1(1, i, j), shift);
-        let p_diff = |i, j| round2_signed_i32(clip1(0, i, j) - clip1(1, i, j), shift);
-        let gradient = |i: usize, j: usize, vertical: bool| {
-            let (at, len) = if vertical { (i, height) } else { (j, width) };
-            let start = (at >> 4) << 4;
-            let end = (start + GRADIENT_UNIT).min(len) - 1;
-            let tap = |k: usize| if vertical { tmp(k, j) } else { tmp(i, k) };
-            let prev = at.saturating_sub(1).max(start);
-            let prev2 = at.saturating_sub(2).max(start);
-            let mut temp = 42 * (tap((at + 1).min(end)) - tap(prev))
-                - 5 * (tap((at + 2).min(end)) - tap(prev2));
-            if at + 1 > end || at < start + 1 {
-                temp <<= 1;
-            }
-            round2_signed_i32(temp, 7)
-        };
-        let mut deltas = Vec::new();
-        for i_base in (0..height).step_by(n) {
-            for j_base in (0..width).step_by(n) {
-                let mut sums = [0; 5];
-                for i in i_base..i_base + n {
-                    for j in j_base..j_base + n {
-                        let (u, v) = (gradient(i, j, false), gradient(i, j, true));
-                        let diff = p_diff(i, j);
-                        for (sum, product) in
-                            sums.iter_mut()
-                                .zip([u * u, v * v, u * v, u * diff, v * diff])
-                        {
-                            *sum += product;
-                        }
-                    }
-                }
-                deltas.push(solve_sums(unit_sums(sums, (n * n) as i32), dist).unwrap());
-            }
-        }
-        deltas
-    }
 
     /// The fused kernel matches the per-sample oracle for every block shape
     /// of the non-TIP path (gradient units 8 or 16 wide and high, blocks
@@ -957,7 +901,7 @@ mod tests {
                                 (0..len).map(|i| fill(i, stride)).collect()
                             };
                             let words = [plane(fills[first]), plane(fills[second])];
-                            let want = spec_deltas(
+                            let want = oracle::spec_deltas(
                                 [&words[0], &words[1]],
                                 starts,
                                 stride,

@@ -4,7 +4,7 @@
 use super::*;
 use kernel_timing::{checked_case, fingerprint, measure_case, selected_case, verify_case};
 
-#[path = "flow/oracle.rs"]
+#[path = "../support/optflow_oracle.rs"]
 mod oracle;
 
 const DISTANCES: [i32; 2] = [-1, 1];
