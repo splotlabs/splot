@@ -33,8 +33,13 @@ pub(crate) fn section<T: ReconSample>(
     let [alpha, beta, gamma, delta] = match p.warp_params {
         [_, _, 65_536, 0, 0, 65_536] => [0; 4],
         [_, _, 65_792, 0, 192, 65_536] => [256, 0, 192, 0],
-        [_, _, 66_236, -900, 1100, 64_936] => [704, -896, 1088, -576],
-        model => panic!("Add the reduced shear for {model:?}"),
+        [_, _, scale_x, cross_x, cross_y, scale_y] => {
+            assert_eq!(
+                [scale_x, cross_x, cross_y, scale_y],
+                [66_236, -900, 1100, 64_936]
+            );
+            [704, -896, 1088, -576]
+        }
     };
     let [x, y] = project(p, p.block_x + 4, p.block_y + 4);
     let [ix, iy] = [x >> 16, y >> 16];
@@ -83,10 +88,12 @@ pub(crate) fn extended<T: ReconSample>(
         p.block_x + (col * 4 + 2) as i32,
         p.block_y + (row * 4 + 2) as i32,
     );
-    let [sx, sy] = [p.reference_scale_x, p.reference_scale_y].map(|scale| match scale {
-        16_384 => 1,
-        32_768 => 2,
-        _ => panic!("Use a unit or double-scale fixture"),
+    let [sx, sy] = [p.reference_scale_x, p.reference_scale_y].map(|scale| {
+        assert!(
+            matches!(scale, 16_384 | 32_768),
+            "Use a unit or double-scale fixture."
+        );
+        scale / 16_384
     });
     let phase = |q| &EXT_WARPED_FILTERS[round(q & 65_535, 10) as usize];
     std::array::from_fn(|i| {
