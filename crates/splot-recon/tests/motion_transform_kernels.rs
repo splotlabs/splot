@@ -36,11 +36,33 @@ mod warp;
 mod transform_reference;
 
 use common::policy_and_backend;
+use kernel_timing::{Fixture, KernelSource};
 use splot_core::simd::{ResolvedBackend, SimdBackend, SimdPolicy};
 use splot_recon::*;
 use std::hint::black_box;
 
 const SAMPLE_SEED: u32 = 0x1234_5678;
+
+type Selection = (SimdPolicy, ResolvedBackend);
+
+fn production_fixture<'a>(
+    (policy, resolved): Selection,
+    label: &'a str,
+    descriptor: &'a str,
+    input_fingerprint: u64,
+    (implementation, source): (&'a str, KernelSource<'a>),
+) -> Fixture<'a> {
+    Fixture {
+        workload_id: label,
+        descriptor,
+        input_fingerprint,
+        requested_policy: policy.as_str(),
+        resolved_backend: resolved.name(),
+        implementation,
+        source,
+        production_dispatch: true,
+    }
+}
 
 fn samples<T: ReconSample>(depth: BitDepth) -> Vec<T> {
     let mut state = SAMPLE_SEED;

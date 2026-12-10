@@ -3,30 +3,9 @@
 
 use super::*;
 use fearless_simd::{SimdBase, u16x8};
-use kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
+use kernel_timing::{checked_case, fingerprint, selected_case};
 
 const GUARD: u16 = 165;
-type Selection = (SimdPolicy, ResolvedBackend);
-
-fn fixture<'a>(
-    (policy, resolved): Selection,
-    label: &'a str,
-    descriptor: &'a str,
-    input_fingerprint: u64,
-    implementation: &'a str,
-    source: KernelSource<'a>,
-) -> Fixture<'a> {
-    Fixture {
-        workload_id: label,
-        descriptor,
-        input_fingerprint,
-        requested_policy: policy.as_str(),
-        resolved_backend: resolved.name(),
-        implementation,
-        source,
-        production_dispatch: true,
-    }
-}
 
 fn bilinear<T: ReconSample>(
     pixels: &[T],
@@ -112,13 +91,12 @@ pub(super) fn refinement<T: ReconSample>(selection: Selection, depth: BitDepth) 
                 depth.bits(),
             );
             let implementation = format!("refinemv.{storage}.windows-{case}.{isa}");
-            let fixture = fixture(
+            let fixture = production_fixture(
                 selection,
                 &label,
                 &descriptor,
                 input,
-                &implementation,
-                KernelSource::Composite,
+                (&implementation, KernelSource::Composite),
             );
             let mut output = ([[guard; REFINEMV_SEARCH_AREA]; 2], None);
             checked_case(
@@ -171,13 +149,12 @@ pub(super) fn refinement<T: ReconSample>(selection: Selection, depth: BitDepth) 
                 n * n / 2
             );
             let implementation = format!("refinemv.byte.area-sad.{isa}");
-            let fixture = fixture(
+            let fixture = production_fixture(
                 selection,
                 &label,
                 &descriptor,
                 input,
-                &implementation,
-                KernelSource::generic(isa),
+                (&implementation, KernelSource::generic(isa)),
             );
             let mut output = None;
             checked_case(
@@ -235,13 +212,12 @@ fn tip<T: ReconSample>(
             depth.bits()
         );
         let implementation = format!("tip.overlap.prepared-pair.{isa}");
-        let fixture = fixture(
+        let fixture = production_fixture(
             selection,
             &label,
             &descriptor,
             input,
-            &implementation,
-            KernelSource::Composite,
+            (&implementation, KernelSource::Composite),
         );
         let mut output = ([[GUARD; AREA]; 2], BilinearOverlapCarry::<T>::default());
         checked_case(
@@ -295,13 +271,12 @@ fn tip<T: ReconSample>(
     } else {
         KernelSource::Composite
     };
-    let fixture = fixture(
+    let fixture = production_fixture(
         selection,
         &label,
         &descriptor,
         fingerprint(rows.iter().flatten().flat_map(|v| v.to_le_bytes())),
-        &implementation,
-        source,
+        (&implementation, source),
     );
     let mut output = [0; 8];
     checked_case(

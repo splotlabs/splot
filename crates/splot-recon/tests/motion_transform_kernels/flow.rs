@@ -2,9 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use kernel_timing::{
-    Fixture, KernelSource, checked_case, fingerprint, measure_case, selected_case, verify_case,
-};
+use kernel_timing::{checked_case, fingerprint, measure_case, selected_case, verify_case};
 
 #[path = "flow/oracle.rs"]
 mod oracle;
@@ -12,7 +10,6 @@ mod oracle;
 const DISTANCES: [i32; 2] = [-1, 1];
 const STRIDE: usize = 64;
 const STARTS: [usize; 2] = [0, STRIDE + 1];
-type Selection = (SimdPolicy, ResolvedBackend);
 
 pub(super) fn flow<T: ReconSample>(selection: Selection, depth: BitDepth) {
     let pixels = samples::<T>(depth);
@@ -46,16 +43,13 @@ pub(super) fn flow<T: ReconSample>(selection: Selection, depth: BitDepth) {
             depth.bits(),
             w * h,
         );
-        let fixture = Fixture {
-            workload_id: &label,
-            descriptor: &descriptor,
-            input_fingerprint: fingerprint(words.iter().flat_map(|x| x.to_le_bytes())),
-            requested_policy: selection.0.as_str(),
-            resolved_backend: selection.1.name(),
-            implementation: &implementation,
-            source: KernelSource::Composite,
-            production_dispatch: true,
-        };
+        let fixture = production_fixture(
+            selection,
+            &label,
+            &descriptor,
+            fingerprint(words.iter().flat_map(|x| x.to_le_bytes())),
+            (&implementation, KernelSource::Composite),
+        );
         let mut scratch = OptflowScratch::default();
         let mut run = |check: Option<&[[[i32; 2]; 2]]>| {
             let actual = derive_optflow_mv_deltas_into_with(
@@ -125,21 +119,18 @@ fn packed((policy, resolved): Selection, depth: BitDepth, words: &[u16]) {
             ("rows-solve", KernelSource::Composite)
         };
         let implementation = format!("optflow.packed8.{body}.{isa}");
-        let fixture = Fixture {
-            workload_id: &label,
-            descriptor: &descriptor,
-            input_fingerprint: fingerprint(
+        let fixture = production_fixture(
+            (policy, resolved),
+            &label,
+            &descriptor,
+            fingerprint(
                 pair.iter()
                     .flatten()
                     .flatten()
                     .flat_map(|x| x.to_le_bytes()),
             ),
-            requested_policy: policy.as_str(),
-            resolved_backend: resolved.name(),
-            implementation: &implementation,
-            source,
-            production_dispatch: true,
-        };
+            (&implementation, source),
+        );
         let bytes = pair.map(|rows| rows.map(|row| u64::from_le_bytes(row.map(|x| x as u8))));
         let run = |threshold| {
             if byte_input {

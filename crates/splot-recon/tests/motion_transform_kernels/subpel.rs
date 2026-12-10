@@ -2,33 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
+use kernel_timing::{checked_case, fingerprint, selected_case};
 use std::fmt::Debug;
 use subpel_oracle::{
     blend_compound_average_weighted_sample, reference_subpel, reference_subpel_compound,
 };
 
 const GUARD: u16 = 165;
-type Selection = (SimdPolicy, ResolvedBackend);
-
-pub(super) fn fixture<'a>(
-    (policy, resolved): Selection,
-    label: &'a str,
-    descriptor: &'a str,
-    digest: u64,
-    implementation: &'a str,
-) -> Fixture<'a> {
-    Fixture {
-        workload_id: label,
-        descriptor,
-        input_fingerprint: digest,
-        requested_policy: policy.as_str(),
-        resolved_backend: resolved.name(),
-        implementation,
-        source: KernelSource::Composite,
-        production_dispatch: true,
-    }
-}
 
 fn descriptor_params(params: &SubpelPredictParams) -> String {
     format!(
@@ -109,7 +89,13 @@ impl<T: ReconSample> Source<'_, T> {
         let isa = self.selection.1.backend().kind().as_str();
         let operation = label.rsplit('/').next().unwrap();
         let implementation = format!("subpel.{operation}.{}.{isa}", T::TYPE_NAME);
-        let fixture = fixture(self.selection, label, &descriptor, digest, &implementation);
+        let fixture = production_fixture(
+            self.selection,
+            label,
+            &descriptor,
+            digest,
+            (&implementation, KernelSource::Composite),
+        );
         checked_case(
             label,
             &fixture,
@@ -343,12 +329,12 @@ fn cells<T: ReconSample + Eq + Debug>(source: &Source<'_, T>, base: SubpelPredic
         );
         let digest = fingerprint(words.iter().flat_map(|x| x.to_le_bytes()));
         let implementation = format!("subpel.grouped-compound.{}.{isa}", T::TYPE_NAME);
-        let fixture = fixture(
+        let fixture = production_fixture(
             source.selection,
             &label,
             &descriptor,
             digest,
-            &implementation,
+            (&implementation, KernelSource::Composite),
         );
         let views = [source.view; 2];
         checked_case(

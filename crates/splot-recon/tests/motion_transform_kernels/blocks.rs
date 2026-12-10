@@ -29,7 +29,6 @@ fn rectangular_add<T: ReconSample>(
     (policy, resolved): (SimdPolicy, ResolvedBackend),
     depth: BitDepth,
 ) {
-    use kernel_timing::{Fixture, checked_case, fingerprint, selected_case};
     let backend = resolved.backend();
     let quant: [i32; 32] = std::array::from_fn(|i| (i as i32 * 23 + 5) % 41 - 20);
     let flat = FlatDequant::new(96, 224, 1).unwrap();
@@ -64,10 +63,11 @@ fn rectangular_add<T: ReconSample>(
             h = h,
             stride = stride
         );
-        let fixture = Fixture {
-            workload_id: &label,
-            descriptor: &descriptor,
-            input_fingerprint: fingerprint(
+        let fixture = production_fixture(
+            (policy, resolved),
+            &label,
+            &descriptor,
+            fingerprint(
                 quant.iter().flat_map(|v| v.to_le_bytes()).chain(
                     prediction
                         .iter()
@@ -75,12 +75,8 @@ fn rectangular_add<T: ReconSample>(
                         .flat_map(|v| v.to_u16().to_le_bytes()),
                 ),
             ),
-            requested_policy: policy.as_str(),
-            resolved_backend: resolved.name(),
-            implementation: "transform.add-onto-with",
-            source: kernel_timing::KernelSource::Composite,
-            production_dispatch: true,
-        };
+            ("transform.add-onto-with", KernelSource::Composite),
+        );
         checked_case(
             &label,
             &fixture,
@@ -107,7 +103,6 @@ fn rectangular_add<T: ReconSample>(
 #[test]
 #[ignore = "isolated kernel timing"]
 fn checked_word_prediction() {
-    use kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
     let (policy, resolved) = policy_and_backend();
     let shape = InverseTransformAdd::new(0, 2, 3, false).unwrap();
     for (name, last) in [("at-limit", 255u16), ("over-limit", 256)] {
@@ -121,18 +116,13 @@ fn checked_word_prediction() {
         let desc = format!(
             r#"{{"version":1,"parity":true,"shape":[4,8],"bit_depth":8,"sample_type":"u16","destination_offset":1,"stride":7,"range_limit":255,"last_sample":{last},"guard":23205,"blocks_per_call":1,"prediction_samples":32}}"#
         );
-        let fixture = Fixture {
-            workload_id: &label,
-            descriptor: &desc,
-            input_fingerprint: fingerprint(
-                prediction.iter().chain(&out).flat_map(|x| x.to_le_bytes()),
-            ),
-            implementation: "transform.put-prediction-with",
-            source: KernelSource::Composite,
-            requested_policy: policy.as_str(),
-            resolved_backend: resolved.name(),
-            production_dispatch: true,
-        };
+        let fixture = production_fixture(
+            (policy, resolved),
+            &label,
+            &desc,
+            fingerprint(prediction.iter().chain(&out).flat_map(|x| x.to_le_bytes())),
+            ("transform.put-prediction-with", KernelSource::Composite),
+        );
         checked_case(
             &label,
             &fixture,
@@ -213,7 +203,13 @@ fn compound<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), depth: Bit
             size * size,
         );
         let implementation = format!("subpel.{case}.{}.{isa}", T::TYPE_NAME);
-        let fixture = subpel::fixture(selection, &label, &descriptor, digest, &implementation);
+        let fixture = production_fixture(
+            selection,
+            &label,
+            &descriptor,
+            digest,
+            (&implementation, KernelSource::Composite),
+        );
         checked_case(
             &label,
             &fixture,
@@ -295,7 +291,13 @@ fn frame_blocks<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), depth:
             3 * size * size,
         );
         let implementation = format!("subpel.frame-{case}.{}.{isa}", T::TYPE_NAME);
-        let fixture = subpel::fixture(selection, &label, &descriptor, digest, &implementation);
+        let fixture = production_fixture(
+            selection,
+            &label,
+            &descriptor,
+            digest,
+            (&implementation, KernelSource::Composite),
+        );
         checked_case(
             &label,
             &fixture,

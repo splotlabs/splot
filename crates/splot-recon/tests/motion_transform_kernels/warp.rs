@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
+use kernel_timing::{checked_case, fingerprint, selected_case};
 
 #[path = "../support/warp_oracle.rs"]
 mod oracle;
@@ -106,16 +106,13 @@ impl<T: ReconSample> WarpFixture<'_, T> {
     ) {
         let isa = self.backend.kind().as_str();
         let implementation = format!("warp.{body}.{isa}");
-        let fixture = Fixture {
-            workload_id: label,
+        let fixture = production_fixture(
+            self.selection,
+            label,
             descriptor,
-            input_fingerprint: self.input,
-            requested_policy: self.selection.0.as_str(),
-            resolved_backend: self.selection.1.name(),
-            implementation: &implementation,
-            source: KernelSource::Composite,
-            production_dispatch: true,
-        };
+            self.input,
+            (&implementation, KernelSource::Composite),
+        );
         checked_case(label, &fixture, output, run, |value, ()| check(value));
     }
 
