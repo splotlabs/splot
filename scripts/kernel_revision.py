@@ -1,0 +1,635 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+"""Build exact kernel revisions and record local comparison reports."""
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
+import getpass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+
+SCHEMA = 1
+BACKENDS = ("auto", "sse2", "avx2", "avx512", "neon")
+BUILD_ENV = re.compile(
+    r"^(?:RUST(?:C.*|FLAGS|UP_TOOLCHAIN|_MIN_STACK)|CARGO_.*|(?:CC|CXX|AR|LD|"
+    r"CFLAGS|CXXFLAGS|LDFLAGS)(?:_.*)?|SDKROOT|MACOSX_DEPLOYMENT_TARGET)$"
+)
+BUILD_SECRETS = re.compile(r"TOKEN|SECRET|PASSWORD|CREDENTIAL|PROXY", re.IGNORECASE)
+
+
+def command(args, cwd, *, env=None, data=None, check=True):
+    # A private process group lets interruption stop Cargo and its children together.
+    with subprocess.Popen(
+        args, cwd=cwd, env=env, stdin=subprocess.PIPE if data is not None else None,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(data)
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            raise
+        if check and process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, args, stdout, stderr)
+        return process.returncode, stdout, stderr
+
+
+def git(root, *args, data=None):
+    env = {key: value for key, value in os.environ.items() if key not in {
+        "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+    }}
+    return command(
+        ["git", "-c", "core.hooksPath=/dev/null", *args], root, env=env, data=data,
+    )[1]
+
+
+def resolve(root, revision):
+    return git(root, "rev-parse", "--verify", "--end-of-options", revision + "^{commit}").decode().strip()
+
+
+def digest(value):
+    return hashlib.sha256(value).hexdigest()
+
+
+def file_digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def dump(value):
+    return json.dumps(value, allow_nan=False, sort_keys=True)
+
+
+def load(text):
+    def pairs(fields):
+        value = dict(fields)
+        if len(value) != len(fields):
+            raise ValueError("JSON object contains duplicate fields.")
+        return value
+
+    def constant(name):
+        raise ValueError(f"Invalid JSON number {name}.")
+
+    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
+
+
+def write_json(path, value):
+    path.write_text(dump(value) + "\n", encoding="utf-8")
+
+
+class Portable:
+    def __init__(self, root, cache, out, temporary):
+        self.paths = {
+            str(Path.home()): "$HOME", str(root): "$REPO", str(cache): "$CACHE",
+            str(out): "$OUT", str(temporary): "$BUILD",
+        }
+        hostname = socket.gethostname()
+        self.private = {getpass.getuser(), hostname, hostname.split(".")[0]}
+        for key in ("USER", "LOGNAME", "USERNAME", "HOSTNAME", "COMPUTERNAME"):
+            if value := os.environ.get(key):
+                self.private.add(value)
+
+    def text(self, value):
+        for path, replacement in sorted(self.paths.items(), key=lambda item: -len(item[0])):
+            value = value.replace(path, replacement)
+        value = re.sub(r"/(?:Users|home)/[^/\s'\"]+", "$HOME", value)
+        value = re.sub(r"(://)[^/\s]+@", r"\1", value)
+        for private in sorted(self.private - {""}, key=lambda item: -len(item)):
+            value = re.sub(rf"(?<![\w-]){re.escape(private)}(?![\w-])", "<redacted>", value)
+        return value
+
+    def value(self, value):
+        if isinstance(value, dict):
+            return {key: self.value(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self.value(item) for item in value]
+        if isinstance(value, str):
+            return self.text(value)
+        return value
+
+
+def checkout(root, destination, revision):
+    # The clone borrows objects and has its own index, refs, and working files.
+    git(root, "clone", "--shared", "--no-checkout", "--quiet", "--", str(root), str(destination))
+    git(destination, "checkout", "--detach", "--quiet", revision)
+
+
+def dirty_snapshot(root, destination, out):
+    if resolve(root, "HEAD") != resolve(destination, "HEAD"):
+        raise ValueError("HEAD changed before the snapshot. Repeat the command.")
+    patch = git(root, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "HEAD")
+    if patch:
+        git(destination, "apply", "--binary", "--whitespace=nowarn", data=patch)
+    untracked = git(root, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0")
+    manifest = []
+    for name in filter(None, untracked):
+        path = Path(os.fsdecode(name))
+        source = root / path
+        if source.is_relative_to(out):
+            continue
+        mode = source.lstat().st_mode
+        if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+            raise ValueError(f"The snapshot cannot copy {path}. Use a regular file or symbolic link.")
+        target = destination / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target, follow_symlinks=False)
+        sha = digest(os.fsencode(os.readlink(target))) if stat.S_ISLNK(mode) else file_digest(target)
+        manifest.append([os.fsdecode(name), stat.S_IFMT(mode) | (mode & 0o111), sha])
+    if not patch and not manifest:
+        raise ValueError("The checkout is clean. Omit --dirty.")
+    if resolve(root, "HEAD") != resolve(destination, "HEAD"):
+        raise ValueError("HEAD changed during the snapshot. Repeat the command.")
+    return digest(dump([digest(patch), manifest]).encode())
+
+
+def preflight(args, root):
+    if sys.platform == "linux":
+        from kernel_linux import preflight as linux_preflight
+
+        return linux_preflight(args.core_class, args.cpu)
+    if sys.platform == "darwin":
+        from kernel_macos import preflight as macos_preflight
+
+        return macos_preflight({}, cwd=root)
+    raise ValueError("This platform does not have a native preflight.")
+
+
+def config_hashes(root):
+    cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
+    directories = [cargo_home, *(path / ".cargo" for path in (*reversed(root.parents), root))]
+    return [sha for directory in directories for sha in config_hashes_in(directory)]
+
+
+def config_hashes_in(directory):
+    return [file_digest(path) for name in ("config", "config.toml") if (path := directory / name).is_file()]
+
+
+def actual_rustc(log, suite, host):
+    invocations = []
+    for line in log.splitlines():
+        # Cargo prints a quoted rustc invocation only when it compiles the target.
+        if not (match := re.search(r"^\s*Running `(.*)`$", line)):
+            continue
+        argv = shlex.split(match[1])
+        if "--crate-name" not in argv or "--test" not in argv:
+            continue
+        if argv[argv.index("--crate-name") + 1] == suite:
+            invocations.append(argv)
+    if len(invocations) != 1:
+        raise ValueError("Cargo did not report one compiler invocation for the selected suite.")
+    argv = invocations[0]
+    target = argv[argv.index("--target") + 1] if "--target" in argv else host
+    if target != host:
+        raise ValueError("The compiler target differs from the native host.")
+    flags = [
+        argv[index + 1] for index, value in enumerate(argv)
+        if value in ("-C", "--codegen", "-Z")
+        and not argv[index + 1].startswith(("metadata=", "extra-filename=", "incremental="))
+    ]
+    return target, flags
+
+
+def cache_context(source, argv, revision, fingerprint):
+    rustc = command([os.environ.get("RUSTC", "rustc"), "-Vv"], source)[1].decode().strip()
+    cargo = command(["cargo", "-Vv"], source)[1].decode().strip()
+    profile = tomllib.loads((source / "Cargo.toml").read_text())["profile"]["release"]
+    configuration = config_hashes(source)
+    build_env = {key: value for key, value in os.environ.items() if BUILD_ENV.match(key)}
+    if any(key.startswith("CARGO_PROFILE_RELEASE_") for key in build_env):
+        raise ValueError("Remove Cargo release profile overrides before a kernel comparison.")
+    metadata = {
+        "revision": revision, "working_tree_sha256": fingerprint, "command": argv,
+        "rustc": rustc, "cargo": cargo, "profile": "release", "profile_settings": profile,
+        "config_sha256": configuration, "lock_sha256": file_digest(source / "Cargo.lock"),
+        "environment": {key: value for key, value in build_env.items() if not BUILD_SECRETS.search(key)},
+    }
+    key = digest(dump([SCHEMA, metadata, build_env, os.environ.get("PATH")]).encode())
+    reusable = len(configuration) == len(config_hashes_in(source / ".cargo"))
+    reusable &= not any(
+        name.startswith(("RUSTC", "RUSTFLAGS", "CC", "CXX", "AR", "LD", "CFLAGS", "CXXFLAGS",
+                         "CARGO_ENCODED_RUSTFLAGS", "CARGO_SOURCE_", "CARGO_PATCH_"))
+        or name.endswith(("_LINKER", "_RUNNER"))
+        for name in build_env
+    )
+    return key, metadata, reusable
+
+
+def read_cache(entry, source_key):
+    try:
+        record = load((entry / "build.json").read_text())
+        if (
+            record["key"] == source_key
+            and record["binary_sha256"] == file_digest(entry / "artifact")
+            and os.access(entry / "artifact", os.X_OK)
+        ):
+            return record
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+def build_suite(source, suite, test, argv, revision, fingerprint, cache, temporary, diagnostics,
+                portable, executables):
+    key, provenance, reusable = cache_context(source, argv, revision, fingerprint)
+    entry = (cache if reusable else temporary) / key
+    record = read_cache(entry, key) if reusable else None
+    if record is None:
+        # Change only the target directory. Cargo still resolves the repo config.
+        target = temporary / (source.name + "-target")
+        build_argv = [*argv, "--target-dir", str(target)]
+        status, output, log = command(build_argv, source, check=False)
+        log = log.decode(errors="replace")
+        for line in log.splitlines():
+            if line.lstrip().startswith(("error:", "warning:", "Caused by:", "failed to ")):
+                diagnostics.write(portable.text(line) + "\n")
+        if status:
+            raise ValueError(f"Cargo returned status {status}. See diagnostics.log.")
+        cargo_records = [load(line) for line in output.split(b"\n") if line.startswith(b"{")]
+        for row in cargo_records:
+            if row.get("reason") == "compiler-message":
+                diagnostics.write(portable.text(row["message"].get("rendered") or ""))
+        artifacts = "\n".join(dump(row) for row in cargo_records if row.get("reason") == "compiler-artifact")
+        artifact = Path(executables(artifacts, {suite: test})[suite])
+        host = next(line.removeprefix("host: ") for line in provenance["rustc"].splitlines()
+                    if line.startswith("host: "))
+        target_triple, flags = actual_rustc(log, suite, host)
+        features = next(
+            row["features"] for row in cargo_records if row.get("executable") == str(artifact)
+        )
+        entry.mkdir(exist_ok=True, mode=0o700)
+        with tempfile.TemporaryDirectory(dir=entry) as staging:
+            staging = Path(staging)
+            shutil.copy2(artifact, staging / "artifact")
+            record = {
+                "key": key, "binary_sha256": file_digest(staging / "artifact"),
+                "target": target_triple, "codegen_flags": flags, "features": sorted(features),
+                "command": portable.value(build_argv),
+            }
+            write_json(staging / "build.json", record)
+            os.replace(staging / "artifact", entry / "artifact")
+            os.replace(staging / "build.json", entry / "build.json")
+    return entry / "artifact", {**provenance, **record}
+
+
+def check_builds(before, after):
+    for name in ("rustc", "cargo", "profile", "profile_settings", "config_sha256", "lock_sha256",
+                 "environment", "target", "codegen_flags", "features"):
+        if before[name] != after[name]:
+            raise ValueError(f"The builds differ in {name}. Use comparable build inputs.")
+
+
+@contextmanager
+def locked_cache(cache):
+    cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (cache / "session.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def report_table(rows):
+    lines = [
+        "| Workload | Unit | Before | After | Change | Paired range | A/A range | Result |",
+        "| --- | --- | ---: | ---: | ---: | --- | --- | --- |",
+    ]
+
+    def interval(bounds):
+        return f"{bounds[0]:+.2f}% to {bounds[1]:+.2f}%" if bounds else "—"
+
+    reasons = []
+    for row in rows:
+        lines.append(
+            f"| {row['case']} | {row['unit']} | {row['before']:.4g} | {row['after']:.4g} | "
+            f"{row['change_pct']:+.2f}% | {interval(row['range_pct'])} | "
+            f"{interval(row['aa_range_pct'])} | {row['verdict']} |"
+        )
+        if row.get("reason"):
+            reasons.append(row["reason"])
+    if reasons:
+        lines.extend(["", *dict.fromkeys(reasons)])
+    return "\n".join(lines)
+
+
+def summary(metadata, rows):
+    lines = ["# Kernel comparison", "", f"Status **{metadata['status']}**."]
+    if metadata.get("legacy"):
+        lines.append("Legacy fixture. The binary does not attest to the workload or execution path.")
+    if metadata.get("reason"):
+        lines.extend(["", metadata["reason"]])
+    if rows:
+        lines.extend(["", report_table(rows)])
+    lines.extend(["", "See `metadata.json` for provenance and `replay.txt` for the replay command.", ""])
+    return "\n".join(lines)
+
+
+def selected_workloads(metadata, records):
+    options = metadata["measurement"]
+    work = {}
+    for side in ("before", "after"):
+        selector = options[side + "_case"]
+        matching = [item for item in records if item["side"] == side and item["selector"] == selector]
+        if not matching:
+            raise ValueError(f"No {side} records match the exact case {selector!r}.")
+        work[side] = matching[0]["contract"]
+    return work
+
+
+def validated_rows(metadata, raw):
+    if digest(raw) != metadata["raw_sha256"]:
+        raise ValueError("Raw records do not match the report digest.")
+    records = [load(line) for line in raw.splitlines()]
+    if metadata["status"] in ("failed", "interrupted"):
+        return []
+    options = metadata["measurement"]
+    from kernel_stats import summarize
+
+    if "workloads" in metadata and selected_workloads(metadata, records) != metadata["workloads"]:
+        raise ValueError("The recorded workloads differ from the selected workloads.")
+    return summarize(records, options["control"], options["pairs"], options["repeats"])
+
+
+def load_report(path):
+    metadata = load((path / "metadata.json").read_text())
+    if not isinstance(metadata, dict) or type(metadata.get("version")) is not int or metadata["version"] != SCHEMA:
+        raise ValueError("Report schema version is unsupported.")
+    if metadata.get("status") not in ("complete", "failed", "interrupted"):
+        raise ValueError("Report status is invalid.")
+    rows = validated_rows(metadata, (path / "raw.jsonl").read_bytes())
+    return metadata, rows
+
+
+def review(paths):
+    reports = [load_report(path) for path in paths]
+    if len(reports) == 1:
+        print(summary(*reports[0]))
+        return
+    (first, rows_a), (second, rows_b) = reports
+    if not rows_a or not rows_b or first["legacy"] or second["legacy"]:
+        raise ValueError("Historical review requires two completed reports with contract records.")
+    def host_identity(metadata):
+        platform = metadata.get("platform", {})
+        linux, macos = platform.get("linux", {}), platform.get("macos", {})
+        return (
+            metadata["host"],
+            [linux.get(key) for key in ("cpu_model", "available_features", "allowed_cpus",
+                                        "online_cpus", "placement")],
+            [macos.get(key) for key in ("hardware_model", "chip", "os_build",
+                                        "host_features", "qos_policy", "launcher_nice")],
+        )
+
+    if (
+        host_identity(first) != host_identity(second)
+        or first["measurement"] != second["measurement"]
+        or first["workloads"] != second["workloads"]
+    ):
+        raise ValueError("Report machine, measurement options, or workload identity differs.")
+    for side in ("before", "after"):
+        check_builds(first["builds"][side], second["builds"][side])
+    print("# Historical kernel comparison\n")
+    print("The tables describe independent sessions. Each paired change applies to its session.\n")
+    for metadata, rows in reports:
+        print(f"## Session {metadata['started_at']}\n")
+        print(report_table(rows))
+        print("\n```json")
+        print(json.dumps(metadata, indent=2, allow_nan=False, sort_keys=True))
+        print("```\n")
+
+
+def arguments(suites, argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    compare = modes.add_parser("compare", help="compare two revisions or two exact cases")
+    compare.add_argument("--suite", choices=suites, required=True)
+    compare.add_argument("--base")
+    compare.add_argument("--head", default="HEAD")
+    compare.add_argument("--case", help="select one exact label in both binaries")
+    compare.add_argument("--before-case")
+    compare.add_argument("--after-case")
+    compare.add_argument("--dirty", action="store_true", help="test a snapshot of changes to the current HEAD")
+    compare.add_argument("--expect-dirty", metavar="SHA256", help="verify the dirty snapshot before the build")
+    compare.add_argument("--legacy", action="store_true", help="use a binary without contract records")
+    compare.add_argument("--out", type=Path, required=True, help="write the report to a new directory")
+    compare.add_argument("--control", action="store_true")
+    compare.add_argument("--pairs", type=int, default=6)
+    compare.add_argument("--repeats", type=int, default=1)
+    compare.add_argument("--calls", type=int, default=2048)
+    modeset = compare.add_mutually_exclusive_group()
+    modeset.add_argument("--cpu-time", action="store_true")
+    modeset.add_argument("--instructions", type=Path, metavar="CLIENT")
+    hardware = compare.add_mutually_exclusive_group()
+    hardware.add_argument("--perf-stat", action="store_true")
+    hardware.add_argument("--macos-counters", action="store_true")
+    for side in ("before", "after"):
+        compare.add_argument(f"--{side}-backend", choices=BACKENDS)
+    flags = (compare, modes.add_parser("preflight", help="report available native measurement context"))
+    for mode in flags:
+        mode.add_argument("--core-class", choices=("p", "e"))
+        mode.add_argument("--cpu", type=int)
+    review_parser = modes.add_parser("report", help="regenerate a report or review two historical reports")
+    review_parser.add_argument("paths", type=Path, nargs="+")
+    args = parser.parse_args(argv)
+    if args.mode == "report" and len(args.paths) > 2:
+        parser.error("Pass one report directory or two report directories.")
+    if args.mode == "compare":
+        if args.pairs < 2 or args.repeats < 1:
+            parser.error("Use at least two pairs and one repeat.")
+        if not 1 <= args.calls <= (2**32 - 1) // 2:
+            parser.error("Use a call count that permits N and 2N positive u32 calls.")
+        if (args.perf_stat or args.macos_counters) and (args.instructions or args.legacy):
+            parser.error("Use exact selectors and native timing for optional hardware counters.")
+        if args.case and (args.before_case or args.after_case):
+            parser.error("Use --case or both --before-case and --after-case.")
+        if not args.case and not (args.before_case and args.after_case):
+            parser.error("Set --case or both --before-case and --after-case.")
+        if args.legacy and not args.case:
+            parser.error("Legacy mode requires --case.")
+        if args.dirty and not args.base:
+            parser.error("Dirty mode requires --base.")
+        if args.expect_dirty and not args.dirty:
+            parser.error("--expect-dirty requires --dirty.")
+    return args
+
+
+def options(args):
+    tool = args.instructions.resolve() if args.instructions else None
+    return {
+        "suite": args.suite, "before_case": args.before_case or args.case,
+        "after_case": args.after_case or args.case, "before_backend": args.before_backend,
+        "after_backend": args.after_backend, "pairs": args.pairs, "repeats": args.repeats,
+        "calls": args.calls, "control": args.control, "cpu_time": args.cpu_time,
+        "instructions": file_digest(tool) if tool else None, "cpu": args.cpu,
+        "core_class": args.core_class, "perf_stat": args.perf_stat,
+        "macos_counters": args.macos_counters,
+    }
+
+
+def comparison_flags(args):
+    flags = ["--pairs", str(args.pairs), "--repeats", str(args.repeats), "--calls", str(args.calls)]
+    for name in ("control", "cpu_time", "legacy", "perf_stat", "macos_counters"):
+        if getattr(args, name):
+            flags.append("--" + name.replace("_", "-"))
+    for name in ("before_backend", "after_backend", "instructions", "core_class", "cpu"):
+        if (value := getattr(args, name)) is not None:
+            flags.extend(["--" + name.replace("_", "-"), str(value)])
+    if args.legacy:
+        flags.extend(["--case", args.case])
+    else:
+        flags.extend(["--before-case", args.before_case or args.case,
+                      "--after-case", args.after_case or args.case])
+    return flags
+
+
+def compare(args, root, test, build_command, executables):
+    out = args.out.resolve()
+    out.mkdir(parents=True, mode=0o700)
+    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "splot/kernel-suite"
+    cache = cache.resolve()
+    metadata = {
+        "version": SCHEMA, "started_at": datetime.now(timezone.utc).isoformat(),
+        "status": "failed", "legacy": args.legacy, "builds": {},
+    }
+    rows = []
+    replay = "Resolve the setup error before you repeat the command.\n"
+    raw = b""
+    with tempfile.TemporaryDirectory(prefix="splot-kernel-") as directory, \
+            (out / "diagnostics.log").open("w", encoding="utf-8") as diagnostics:
+        temporary = Path(directory)
+        temporary_raw = temporary / "raw.jsonl"
+        portable = Portable(root, cache, out, temporary)
+        stage = "setup"
+        try:
+            metadata["measurement"] = options(args)
+            uname = os.uname()
+            metadata["host"] = {"os": uname.sysname, "release": uname.release, "arch": uname.machine}
+            head = resolve(root, args.head)
+            base = resolve(root, args.base) if args.base else head
+            if args.dirty and head != resolve(root, "HEAD"):
+                raise ValueError("Dirty mode requires the current HEAD as the candidate.")
+            if not args.base and args.head != "HEAD":
+                raise ValueError("Set --base when you specify --head.")
+            flags = comparison_flags(args)
+            replay_flags = flags.copy()
+            if args.instructions:
+                replay_flags[replay_flags.index("--instructions") + 1] = "PATH_TO_DYNAMORIO_CLIENT"
+            replay = shlex.join([
+                "python3", "scripts/kernel-suite.py", "compare", "--suite", args.suite,
+                "--out", "kernel-replay", "--base", base, "--head", head,
+                *(["--dirty"] if args.dirty else []), *replay_flags,
+            ]) + "\n"
+            metadata["revisions"] = {"before": base, "after": head}
+            argv = [*build_command("release", {args.suite: test}), "-vv"]
+            binaries = {}
+            with locked_cache(cache):
+                for side, revision in (("before", base), ("after", head)):
+                    stage = f"{side} build"
+                    dirty = side == "after" and args.dirty
+                    if side == "after" and revision == base and not dirty:
+                        binaries[side] = binaries["before"]
+                        metadata["builds"][side] = metadata["builds"]["before"]
+                        continue
+                    source = temporary / side
+                    checkout(root, source, revision)
+                    fingerprint = dirty_snapshot(root, source, out) if dirty else None
+                    if dirty:
+                        if args.expect_dirty and args.expect_dirty != fingerprint:
+                            raise ValueError("The dirty snapshot does not match --expect-dirty.")
+                        replay = replay.rstrip() + " --expect-dirty " + fingerprint + "\n"
+                    binaries[side], metadata["builds"][side] = build_suite(
+                        source, args.suite, test, argv, revision, fingerprint, cache, temporary,
+                        diagnostics, portable, executables,
+                    )
+                stage = "build compatibility"
+                check_builds(metadata["builds"]["before"], metadata["builds"]["after"])
+                stage = "comparison"
+                host_report = temporary / "host.json"
+                status, result, log = command([
+                    sys.executable, str(root / "scripts/compare-kernels.py"),
+                    str(binaries["before"]), str(binaries["after"]), "--test", test,
+                    "--suite", args.suite, "--raw-file", str(temporary_raw),
+                    "--host-file", str(host_report), *flags,
+                ], root, check=False)
+                diagnostics.write(portable.text(log.decode(errors="replace")))
+                diagnostics.write(portable.text(result.decode(errors="replace")))
+                if host_report.is_file():
+                    metadata["platform"] = load(host_report.read_text())
+                if status:
+                    raise ValueError(f"The comparison process returned status {status}. See diagnostics.log.")
+            stage = "report validation"
+            records = [load(line) for line in temporary_raw.read_bytes().splitlines()]
+            metadata["workloads"] = selected_workloads(metadata, records)
+            raw = "".join(dump(portable.value(record)) + "\n" for record in records).encode()
+            rows = validated_rows(portable.value({
+                **metadata, "status": "complete", "raw_sha256": digest(raw),
+            }), raw)
+            metadata["status"] = "complete"
+        except KeyboardInterrupt:
+            metadata.update(status="interrupted", reason=f"Interrupted during {stage}.")
+        except subprocess.CalledProcessError as error:
+            diagnostics.write(portable.text((error.stderr or b"").decode(errors="replace")))
+            metadata["reason"] = f"The {stage} command failed. See diagnostics.log."
+        except StopIteration:
+            metadata["reason"] = f"The {stage} did not return the required record."
+        except (OSError, ValueError, KeyError, TypeError, SystemExit) as error:
+            metadata["reason"] = portable.text(f"The {stage} failed. {error}")
+        finally:
+            if metadata["status"] != "complete" and temporary_raw.is_file():
+                rows, raw_parts = [], []
+                for line in temporary_raw.read_bytes().splitlines():
+                    try:
+                        record = load(line)
+                        if not isinstance(record, dict):
+                            raise ValueError("An observation must be a JSON object.")
+                        raw_parts.append(dump(portable.value(record)) + "\n")
+                    except ValueError:
+                        diagnostics.write("The raw records contained an invalid JSON line.\n")
+                raw = "".join(raw_parts).encode()
+            metadata = portable.value(metadata)
+            metadata["raw_sha256"] = digest(raw)
+            (out / "raw.jsonl").write_bytes(raw)
+            write_json(out / "metadata.json", metadata)
+            (out / "replay.txt").write_text(portable.text(replay))
+            (out / "summary.md").write_text(summary(metadata, rows))
+    print(summary(metadata, rows), file=sys.stderr if metadata["status"] != "complete" else sys.stdout)
+    return {"complete": 0, "failed": 1, "interrupted": 130}[metadata["status"]]
+
+
+def main(root, suites, build_command, executables, argv):
+    args = arguments(suites, argv)
+
+    def interrupted(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        if args.mode == "report":
+            review(args.paths)
+            return 0
+        if args.mode == "preflight":
+            native = preflight(args, root)
+            print(dump(Portable(root, root, root, root).value(native)))
+            return int(native.get("placement", {}).get("status") == "unknown")
+        return compare(args, root, suites[args.suite], build_command, executables)
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, ValueError, KeyError, TypeError, ImportError) as error:
+        print(f"Kernel suite error. {error}", file=sys.stderr)
+        return 1

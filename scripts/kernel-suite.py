@@ -61,7 +61,26 @@ def run_suite(binary, target, test, env, root, *, exact_test=False):
     return rows
 
 
+def build_command(profile, suites):
+    command = ["cargo", "test", "--no-run", "--locked", "--profile", profile,
+               "--message-format=json-render-diagnostics"]
+    libraries = [name.replace("_", "-") for name in suites if name.startswith("splot_")]
+    integrations = [name for name in suites if not name.startswith("splot_")]
+    for crate in sorted(set(libraries + (["splot-recon"] if integrations else []))):
+        command.extend(["-p", crate])
+    if libraries:
+        command.append("--lib")
+    for target in integrations:
+        command.extend(["--test", target])
+    return command
+
+
 def main():
+    root = Path(__file__).resolve().parents[1]
+    if len(sys.argv) > 1 and sys.argv[1] in ("compare", "report", "preflight"):
+        import kernel_revision
+
+        return kernel_revision.main(root, SUITES, build_command, executables, sys.argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("list", "smoke", "screen", "time", "verify"))
     parser.add_argument("--suite", choices=SUITES, help="build and run only this suite")
@@ -75,18 +94,8 @@ def main():
         parser.error("--exact requires --case")
     if args.mode == "verify" and not args.exact:
         parser.error("verify requires --exact and --case")
-    root = Path(__file__).resolve().parents[1]
     suites = {args.suite: SUITES[args.suite]} if args.suite else SUITES
-    command = ["cargo", "test", "--no-run", "--locked", "--profile", args.profile,
-               "--message-format=json-render-diagnostics"]
-    libraries = [name.replace("_", "-") for name in suites if name.startswith("splot_")]
-    integrations = [name for name in suites if not name.startswith("splot_")]
-    for crate in sorted(set(libraries + (["splot-recon"] if integrations else []))):
-        command.extend(["-p", crate])
-    if libraries:
-        command.append("--lib")
-    for target in integrations:
-        command.extend(["--test", target])
+    command = build_command(args.profile, suites)
     records = subprocess.check_output(command, cwd=root, text=True)
     binaries = executables(records, suites)
     env = {**os.environ, "SPLOT_KERNEL": args.case}
@@ -128,4 +137,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
