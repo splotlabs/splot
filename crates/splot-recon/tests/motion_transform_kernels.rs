@@ -14,6 +14,8 @@ mod common;
 mod flow;
 #[path = "motion_transform_kernels/ist.rs"]
 mod ist;
+#[path = "../src/secondary_transform_reference_tests.rs"]
+mod ist_reference;
 #[path = "../../../tests/perf/kernel_timing.rs"]
 mod kernel_timing;
 #[path = "motion_transform_kernels/matrix.rs"]

@@ -127,12 +127,12 @@ fn descriptor(
 }
 
 fn reference(coefs: &[i32], params: SecondaryInverseTransform) -> Vec<i32> {
-    let layout = secondary_transform_layout(&params).unwrap();
+    let bound = 1 << (u32::from(params.bit_depth.bits()) + 7);
     let inputs: Vec<_> = coefs
         .iter()
-        .zip(layout.inputs)
-        .map(|(&coefficient, position)| {
-            let quantizer = if position == 0 {
+        .enumerate()
+        .map(|(index, &coefficient)| {
+            let quantizer = if index == 0 {
                 QUANTIZERS.0
             } else {
                 QUANTIZERS.1
@@ -140,20 +140,11 @@ fn reference(coefs: &[i32], params: SecondaryInverseTransform) -> Vec<i32> {
             let product =
                 (u64::from(coefficient.unsigned_abs()) * u64::from(quantizer)) % (1 << 24);
             let magnitude = ((product + 4) / 8 / u64::from(QUANTIZERS.2)) as i32;
-            (magnitude * coefficient.signum()).clamp(-layout.bound, layout.bound - 1)
+            (magnitude * coefficient.signum()).clamp(-bound, bound - 1)
         })
         .collect();
     let mut block = vec![0; params.w * params.h];
-    for (column, &position) in layout.outputs[..layout.width].iter().enumerate() {
-        let sum: i64 = layout
-            .kernel
-            .chunks_exact(layout.width)
-            .zip(&inputs)
-            .map(|(row, &coefficient)| i64::from(row[column]) * i64::from(coefficient))
-            .sum();
-        let rounded = (sum.abs() + 64) / 128 * sum.signum();
-        block[usize::from(position)] = (rounded as i32).clamp(-layout.bound, layout.bound - 1);
-    }
+    ist_reference::inverse(&params, &inputs, &mut block);
     block
 }
 

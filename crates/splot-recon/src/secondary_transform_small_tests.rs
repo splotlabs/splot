@@ -35,15 +35,17 @@ fn kernel_timing_small_ist() {
         };
         let verify = |(): &(), result| {
             let mut expected = [0; IST_4X4_WIDTH];
-            for (column, index) in STX_SCAN_ORDER_4X4.into_iter().enumerate() {
-                let sum: i64 = IST_4X4_KERNEL[0][0]
-                    .iter()
-                    .zip(coefs)
-                    .map(|(row, c)| i64::from(row[column]) * i64::from(c))
-                    .sum();
-                let rounded = (sum.abs() + 64) / 128 * sum.signum();
-                expected[index] = (rounded as i32).clamp(-bound, bound - 1);
-            }
+            let params = SecondaryInverseTransform {
+                w: 4,
+                h: 4,
+                n: coefs.len(),
+                kernel: 0,
+                sec_tx_type: 1,
+                primary_scan_class: TransformClass::TwoD,
+                transpose: false,
+                bit_depth: BitDepth::Ten,
+            };
+            reference::inverse(&params, &coefs, &mut expected);
             assert_eq!(result, expected, "{label}");
         };
         splot_core::with_simd!(backend, simd => checked_case(

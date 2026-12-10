@@ -728,6 +728,10 @@ const fn is_valid_side(side: usize) -> bool {
 mod wide_tests;
 
 #[cfg(test)]
+#[path = "secondary_transform_reference_tests.rs"]
+mod reference;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::coefficient_scan::coefficient_scan_order;
@@ -752,58 +756,13 @@ mod tests {
         }
     }
 
-    #[expect(clippy::many_single_char_names)]
-    fn reference(dequant: &mut [i32], p: &SecondaryInverseTransform) {
-        let large = p.w >= 8 && p.h >= 8;
-        let (kw, sbwl, sw) = if large {
-            (IST_8X8_WIDTH, 3u32, 8usize)
-        } else {
-            (IST_4X4_WIDTH, 2u32, 4usize)
-        };
-        let mut scan = [0u16; 32 * 32];
-        coefficient_scan_order(p.w, p.h, p.primary_scan_class, &mut scan[..p.w * p.h]).unwrap();
-        let coefs: Vec<i64> = scan[..p.n]
-            .iter()
-            .map(|&pos| i64::from(dequant[pos as usize]))
-            .collect();
-        dequant.fill(0);
-        let (stx, bound) = (
-            p.sec_tx_type - 1,
-            1i64 << (u32::from(p.bit_depth.bits()) + 7),
-        );
-        for i in 0..kw {
-            let t: i64 = coefs
-                .iter()
-                .enumerate()
-                .map(|(j, &c)| {
-                    c * i64::from(if large {
-                        IST_8X8_KERNEL[p.kernel][stx][j][i]
-                    } else {
-                        IST_4X4_KERNEL[p.kernel][stx][j][i]
-                    })
-                })
-                .sum();
-            let mag = (t.unsigned_abs() + 64) >> 7;
-            let v =
-                (if t < 0 { -(mag as i64) } else { mag as i64 }).clamp(-bound, bound - 1) as i32;
-            let pos = if large {
-                STX_SCAN_ORDER_8X8[STX_SCAN_MAP[p.kernel][stx][i] as usize]
-            } else {
-                STX_SCAN_ORDER_4X4[i]
-            };
-            let (x, y) = (pos & (sw - 1), pos >> sbwl);
-            dequant[if p.transpose {
-                x * p.w + y
-            } else {
-                y * p.w + x
-            }] = v;
-        }
-    }
-
     fn check_ref<const N: usize>(base: [i32; N], p: &SecondaryInverseTransform) {
-        let (mut got, mut exp) = (base, base);
+        let mut scan = [0u16; N];
+        coefficient_scan_order(p.w, p.h, p.primary_scan_class, &mut scan).unwrap();
+        let coefficients: Vec<_> = scan[..p.n].iter().map(|&pos| base[pos as usize]).collect();
+        let (mut got, mut exp) = (base, [0; N]);
         secondary_inverse_transform(&mut got, p).unwrap();
-        reference(&mut exp, p);
+        reference::inverse(p, &coefficients, &mut exp);
         assert_eq!(got, exp);
     }
 
