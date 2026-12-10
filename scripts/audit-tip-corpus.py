@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-"""Retain both release decodes of the exact failing AVM corpus vector."""
+"""Retain release decodes of the exact AVM TIP corpus vector."""
 
 import hashlib
 import json
@@ -23,7 +23,11 @@ def build(root):
 
 
 def main():
-    base, out = (Path(arg).resolve() for arg in sys.argv[1:])
+    out = Path(sys.argv[-1]).resolve()
+    trees = [("B", Path.cwd())]
+    comparison = len(sys.argv) == 3
+    if comparison:
+        trees.insert(0, ("A", Path(sys.argv[1]).resolve()))
     out.mkdir()
     corpus = out.parent / "audit-corpus"
     subprocess.run(["git", "init", "--quiet", str(corpus)], check=True)
@@ -38,7 +42,7 @@ def main():
     result = {"corpus": CORPUS, "stream_sha256": SOURCE_SHA,
               "expected_md5": EXPECTED, "outputs": {}}
     subprocess.run(["lscpu"], check=True)
-    for label, root in (("A", base), ("B", Path.cwd())):
+    for label, root in trees:
         binary = build(root)
         raw = out / f"{label}.yuv"
         subprocess.run([binary, "decode", "--threads=1", "--output-format=raw",
@@ -56,6 +60,8 @@ def main():
         }
         (out / "manifest.json").write_text(json.dumps(result, indent=2) + "\n")
     print(result, flush=True)
+    if not comparison:
+        assert result["outputs"]["B"]["md5"] == EXPECTED, "Decoded TIP output does not match the oracle."
 
 
 if __name__ == "__main__":

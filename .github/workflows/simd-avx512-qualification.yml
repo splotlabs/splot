@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 name: Native x86 kernel qualification
-run-name: Native x86 corpus diagnosis and Wiener trial
+run-name: Native x86 corrected TIP corpus verification
 on:
   push:
     branches: [codex/2363-x86-sad-audit]
@@ -391,7 +391,7 @@ jobs:
           path: ${{ runner.temp }}/encoder-trial
           if-no-files-found: warn
   tip-corpus:
-    if: github.event_name == 'push'
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'tip-corpus'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -423,7 +423,7 @@ jobs:
           path: ${{ runner.temp }}/tip-corpus
           if-no-files-found: warn
   wiener-word:
-    if: github.event_name == 'push'
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'wiener-word'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -456,4 +456,30 @@ jobs:
         with:
           name: native-x86-wiener-word
           path: ${{ runner.temp }}/wiener-word
+          if-no-files-found: warn
+  tip-corrected:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ed6f4dcb928645e1fead269b9fdc7ee72ab1a71b
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: audit-scripts
+          persist-credentials: false
+      - name: Verify the TIP unit regression and exact upstream corpus output
+        run: |
+          test "$(git rev-parse HEAD)" = ed6f4dcb928645e1fead269b9fdc7ee72ab1a71b
+          cargo test --locked --profile ci-release -p splot-decode --lib filters::deblock::tip_tests
+          python3 audit-scripts/scripts/audit-tip-corpus.py "$RUNNER_TEMP/tip-corpus"
+      - name: Save corrected TIP evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-x86-tip-corrected
+          path: ${{ runner.temp }}/tip-corpus
           if-no-files-found: warn
