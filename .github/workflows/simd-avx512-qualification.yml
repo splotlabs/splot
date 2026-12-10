@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-name: Native x86 paired kernel measurements
-run-name: Native x86 pairs ${{ inputs.revision }}
+name: Native x86 kernel qualification
+run-name: Native x86 qualification ${{ inputs.revision }}
 on:
   workflow_dispatch:
     inputs:
@@ -13,8 +13,8 @@ on:
         description: Kernel suite
         required: true
       comparisons:
-        description: Compare selector and policy pairs for each x86 build floor
-        required: true
+        description: Compare selector and policy pairs, or leave empty for snapshot only
+        required: false
 
 permissions:
   contents: read
@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        floor: [project, sse2]
+        floor: ${{ fromJSON(inputs.comparisons == '' && '["project"]' || '["project", "sse2"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -34,7 +34,56 @@ jobs:
       - run: |
           lscpu
           rustup show active-toolchain || rustup toolchain install
+      - name: Save and verify the native catalog
+        if: inputs.comparisons == ''
+        shell: python
+        env:
+          AUDIT_REVISION: ${{ inputs.revision }}
+          AUDIT_SUITE: ${{ inputs.suite }}
+          SPLOT_SIMD: avx512
+          SPLOT_KERNEL_JSON: '2'
+          RUST_MIN_STACK: '16777216'
+        run: |
+          import hashlib, importlib.util, json, os, pathlib, subprocess, sys
+
+          root = pathlib.Path.cwd()
+          revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          assert revision == os.environ['AUDIT_REVISION'], 'Use the full commit SHA.'
+          suite = os.environ['AUDIT_SUITE']
+          profile = 'ci-release'
+          out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'kernel-pairs'
+          out.mkdir()
+          with (out / 'catalog-linux.json').open('w') as destination:
+              subprocess.run([sys.executable, 'scripts/kernel-suite.py', 'list',
+                              '--suite', suite, '--profile', profile, '--snapshot'],
+                             stdout=destination, check=True)
+          catalog = json.loads((out / 'catalog-linux.json').read_text())
+          producer = catalog['producer']
+          assert producer['revision'] == revision
+          assert producer['target'].startswith('x86_64-')
+          wide = [row for row in catalog['cases'] if row['selector'].startswith('wide/')]
+          assert any(row['implementation_kind'] == 'native-simd'
+                     and row['implementation_isa'] == 'avx512' for row in wide)
+          sys.path.insert(0, 'scripts')
+          spec = importlib.util.spec_from_file_location('kernel_cli', 'scripts/kernel-suite.py')
+          cli = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(cli)
+          suites = {suite: cli.SUITES[suite]}
+          command = cli.build_command(profile, suites) + ['--target', producer['target']]
+          cargo = subprocess.check_output(command, text=True)
+          binary = cli.executables(cargo, suites)[suite]
+          with open(binary, 'rb') as exe:
+              assert hashlib.file_digest(exe, 'sha256').hexdigest() == producer['binaries'][suite]
+          with (out / 'wide-verify.jsonl').open('w') as evidence:
+              for row in wide:
+                  env = {**os.environ, 'SPLOT_KERNEL_EXACT': '1', 'SPLOT_KERNEL': row['selector']}
+                  verified, = cli.run_suite(binary, suite, row['test'], env, root, 'verify', exact_test=True)
+                  assert verified == {**row, 'mode': 'verify'}, row
+                  print(json.dumps(verified), file=evidence)
+                  print(row['selector'], row['implementation_kind'], row['implementation_isa'])
+          print(f'Checked {len(wide)} listed wide cases. Catalog contains {len(catalog["cases"])} cases.')
       - name: Verify and compare exact kernels
+        if: inputs.comparisons != ''
         shell: python
         env:
           AUDIT_REVISION: ${{ inputs.revision }}
@@ -121,7 +170,7 @@ jobs:
                   completed += 1
           if errors or not completed:
               raise SystemExit(f'Completed {completed} comparisons. Failed pairs: {errors}.')
-      - name: Save raw comparisons and host data
+      - name: Save native qualification evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
