@@ -6,7 +6,8 @@ use crate::intra_basic::{IntraPaethEdges, paeth_kernel, predict_intra_paeth_rect
 #[cfg(target_arch = "x86_64")]
 use crate::intra_smooth::smooth_avx2_token;
 use crate::intra_smooth::{
-    IntraSmoothEdges, IntraSmoothMode, predict_intra_smooth_rect_into_with, predict_smooth_sample,
+    IntraSmoothEdges, IntraSmoothFrameRequest, IntraSmoothMode,
+    predict_intra_smooth_rect_into_with, predict_smooth_sample,
 };
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
 use splot_core::simd::{ResolvedBackend, SimdPolicy};
@@ -137,19 +138,23 @@ fn smooth<T: ReconSample>(
     }
 }
 
+fn samples(len: usize, depth: BitDepth) -> Vec<u16> {
+    let mut seed = 0x9835_67abu32;
+    (0..len)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as u16 & depth.max_sample()
+        })
+        .collect()
+}
+
 fn run<T: ReconSample>(selection @ (_, resolved): (SimdPolicy, ResolvedBackend), depth: BitDepth) {
     let backend = resolved.backend();
     let kernels = KernelSelection::of(resolved);
     for (width, height) in [(8usize, 8usize), (16, 16), (32, 16), (4, 4)] {
         let n = width * height;
         let size = IntraRectBlockSize::new(width.ilog2() as u8, height.ilog2() as u8).unwrap();
-        let mut seed = 0x9835_67abu32;
-        let input: Vec<_> = (0..n + 16)
-            .map(|_| {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (seed >> 16) as u16 & depth.max_sample()
-            })
-            .collect();
+        let input = samples(n + 16, depth);
 
         if width != 4 {
             let left: Vec<_> = input[..height]
@@ -243,4 +248,149 @@ fn kernel_timing_public_intra() {
     let selection = crate::kernel_backend::policy_and_backend();
     run::<u8>(selection, BitDepth::Eight);
     run::<u16>(selection, BitDepth::Ten);
+}
+
+fn frame_smooth<T: ReconSample>(
+    (policy, resolved): (SimdPolicy, ResolvedBackend),
+    depth: BitDepth,
+) {
+    use crate::{
+        CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneId, PlaneRect,
+        PlaneSize,
+    };
+
+    let backend = resolved.backend();
+    let size = IntraRectBlockSize::new(3, 3).unwrap();
+    let plane = PlaneId::Y;
+    let (w, h) = (16, 16);
+    let extent = PlaneRect::new(0, 0, w, h).unwrap();
+    let frame = DecodedFrameInfo::new(
+        OutputIndex::new(0),
+        depth,
+        PixelFormat::Monochrome,
+        PlaneSize::new(w, h).unwrap(),
+        extent,
+    )
+    .unwrap();
+    let input: Vec<_> = samples(w * h, depth)
+        .into_iter()
+        .map(|x| T::try_from_u16(x).unwrap())
+        .collect();
+    let at = |x, y| input[y * w + x];
+    let bits = depth.bits();
+    for (name, x, y, left, above, extend) in [
+        ("frame_smooth", 4, 4, true, true, true),
+        ("frame_smooth_clipped_halo", 8, 8, true, true, true),
+        ("frame_smooth_fallback", 4, 0, true, false, false),
+        ("frame_smooth_no_edges", 0, 0, false, false, false),
+    ] {
+        let request = IntraSmoothFrameRequest {
+            size,
+            mode: IntraSmoothMode::Smooth,
+            above,
+            left,
+            above_right: extend,
+            below_left: extend,
+            bit_depth: depth,
+        };
+        let midpoint = 1 << (bits - 1);
+        let sample = |value| T::try_from_u16(value).unwrap();
+        let top = if above {
+            at(x, y - 1)
+        } else if left {
+            at(x - 1, y)
+        } else {
+            sample(midpoint - 1)
+        };
+        let left_edge: [T; 9] = core::array::from_fn(|i| {
+            if left {
+                at(x - 1, y + if extend && y + i < h { i } else { i.min(7) })
+            } else if above {
+                top
+            } else {
+                sample(midpoint + 1)
+            }
+        });
+        let above_edge: [T; 9] = core::array::from_fn(|i| {
+            if above {
+                at(x + if extend && x + i < w { i } else { i.min(7) }, y - 1)
+            } else {
+                top
+            }
+        });
+        let edges = IntraSmoothEdges::new(&left_edge, &above_edge);
+        let expected: Vec<_> = (0..64)
+            .map(|i| {
+                predict_smooth_sample(depth, size, request.mode, edges, i / 8, i % 8)
+                    .unwrap()
+                    .to_u16()
+            })
+            .collect();
+
+        let mut state = CurrentFrameWorkspace::new(frame, sample(GUARD)).unwrap();
+        state
+            .write_rect_with(backend, plane, extent, &input, w)
+            .unwrap();
+        let different: Vec<_> = expected.iter().map(|&word| sample(word ^ 1)).collect();
+        state
+            .write_rect_with(
+                backend,
+                plane,
+                PlaneRect::new(x, y, 8, 8).unwrap(),
+                &different,
+                8,
+            )
+            .unwrap();
+        let stride = state.plane(plane).unwrap().stride_samples();
+        let backing = state.samples(plane).unwrap();
+        let mut reference: Vec<_> = backing.iter().map(|p| p.to_u16()).collect();
+        for (row, want) in expected.chunks_exact(8).enumerate() {
+            let start = (y + row) * stride + x;
+            reference[start..start + 8].copy_from_slice(want);
+        }
+        let label = format!("recon/{name}/{bits}bit/8x8");
+        let descriptor = format!(
+            r#"{{"version":1,"parity":true,"timed_work":"production-entry","mode":"Smooth","bit_depth":{bits},"shape":[8,8],"surface":[{w},{h}],"stride":{stride},"origin":[{x},{y}],"left":{left},"above":{above},"extend_edges":{extend},"guard":{GUARD},"initial":"reference-xor-1"}}"#,
+        );
+        let fixture = Fixture {
+            workload_id: &label,
+            descriptor: &descriptor,
+            input_fingerprint: fingerprint(
+                descriptor
+                    .bytes()
+                    .chain(backing.iter().flat_map(|x| x.to_u16().to_le_bytes())),
+            ),
+            requested_policy: policy.as_str(),
+            resolved_backend: resolved.name(),
+            implementation: "CurrentFrameWorkspace::predict_intra_smooth_in_frame_with",
+            source: KernelSource::Composite,
+            production_dispatch: true,
+        };
+        checked_case(
+            &label,
+            &fixture,
+            &mut state,
+            |state| {
+                state
+                    .predict_intra_smooth_in_frame_with(backend, plane, x, y, request)
+                    .unwrap()
+            },
+            |state, written| {
+                assert!(written);
+                let actual = state.samples(plane).unwrap();
+                assert_eq!(actual.len(), reference.len());
+                for (i, (&got, &want)) in actual.iter().zip(&reference).enumerate() {
+                    assert_eq!(got.to_u16(), want, "Check frame smooth sample {i}");
+                }
+            },
+        );
+    }
+}
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_frame_smooth() {
+    let selection = crate::kernel_backend::policy_and_backend();
+    frame_smooth::<u8>(selection, BitDepth::Eight);
+    frame_smooth::<u16>(selection, BitDepth::Ten);
 }
