@@ -133,12 +133,14 @@ macro_rules! luma_fixture {
     ($sample:ty, $narrow:ident) => {
         impl RegisteredFixture for LumaGrainFn<$sample> {
             fn cases(row: &Row, entry: Option<Self>) {
-                let data = GrainRow::new(65);
-                splot_core::with_simd!(row.backend(), simd => data.compare(row, &data.table,
-                    data.table.iter().copied(),
-                    |dst, src, table, noise, params| $narrow::<_, false>(simd, dst, src, table, noise, params),
-                    entry,
-                ));
+                for length in [65, 1920] {
+                    let data = GrainRow::new(length);
+                    splot_core::with_simd!(row.backend(), simd => data.compare(row, &data.table,
+                        data.table.iter().copied(),
+                        |dst, src, table, noise, params| $narrow::<_, false>(simd, dst, src, table, noise, params),
+                        entry,
+                    ));
+                }
             }
         }
     };
