@@ -22,6 +22,13 @@ mod matrix;
 mod refinement;
 #[path = "motion_transform_kernels/residual.rs"]
 mod residual;
+#[path = "motion_transform_kernels/subpel.rs"]
+mod subpel;
+#[path = "../src/subpel_mc/filters.rs"]
+mod subpel_filters;
+#[path = "support/subpel_oracle.rs"]
+mod subpel_oracle;
+use subpel_filters::SUBPEL_FILTERS;
 #[path = "motion_transform_kernels/warp.rs"]
 mod warp;
 
@@ -77,199 +84,12 @@ fn predict_params(bit_depth: BitDepth, size: usize) -> SubpelPredictParams {
     }
 }
 
-fn subpel<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
-    let pixels = samples::<T>(depth);
-    let view = PlaneSlice::from_contiguous(&pixels, 64, 64).unwrap();
-    let mut out = [T::default(); 32 * 32];
-    let mut wide = [0u16; 32 * 32];
-    let mut prep = [0i32; 32 * 32];
-    for size in [4, 8, 16, 32] {
-        let p = predict_params(depth, size);
-        let prefix = format!("subpel/{}/{size}x{size}", depth.bits());
-        for (case, x, y, step) in [
-            ("copy", 12288, 12288, 1024),
-            ("horizontal", p.start_x, 12288, 1024),
-            ("vertical", 12288, p.start_y, 1024),
-            ("two-pass", p.start_x, p.start_y, 1024),
-            ("scaled", p.start_x, p.start_y, 1100),
-            ("border", -320, -640, 1024),
-        ] {
-            let params = SubpelPredictParams {
-                start_x: x,
-                start_y: y,
-                step_x: step,
-                ..p
-            };
-            measure(&format!("{prefix}/{case}"), || {
-                subpel_predict_block_strided_into_with(
-                    backend,
-                    black_box(&view),
-                    black_box(&params),
-                    black_box(&mut out),
-                    size,
-                )
-                .unwrap();
-            });
-        }
-        let params1 = SubpelPredictParams {
-            start_x: p.start_x + 256,
-            ..p
-        };
-        let integer = SubpelPredictParams {
-            start_x: 12 << 10,
-            start_y: 12 << 10,
-            ..p
-        };
-        let other_integer = SubpelPredictParams {
-            start_x: 15 << 10,
-            ..integer
-        };
-        for (case, first, second, weight) in [
-            ("compound-pair", &p, &params1, 8),
-            ("compound-fullpel-average", &integer, &other_integer, 8),
-            ("compound-fullpel-weighted", &integer, &other_integer, 6),
-        ] {
-            if case != "compound-pair" && size > 8 {
-                continue;
-            }
-            measure(&format!("{prefix}/{case}"), || {
-                assert!(
-                    subpel_predict_block_compound_average_fast_validated_strided_into_with(
-                        backend,
-                        black_box(&view),
-                        black_box(first),
-                        black_box(&view),
-                        black_box(second),
-                        weight,
-                        black_box(&mut out),
-                        size
-                    )
-                    .unwrap()
-                );
-                black_box(&out[..size * size]);
-            });
-        }
-        measure(&format!("{prefix}/compound-prep"), || {
-            subpel_predict_block_compound_intermediate_into_with(
-                backend,
-                black_box(&view),
-                black_box(&p),
-                None,
-                black_box(&mut prep),
-                size,
-            )
-            .unwrap();
-        });
-        if let Some(bytes) = T::u8_slice_mut(&mut out) {
-            let mut narrow = [0i16; 32 * 32];
-            let pred = &mut narrow[..size * size];
-            measure(&format!("{prefix}/compound-prep-i16"), || {
-                subpel_predict_block_compound_intermediate_into_with(
-                    backend,
-                    black_box(&view),
-                    black_box(&p),
-                    None,
-                    black_box(&mut *pred),
-                    size,
-                )
-                .unwrap();
-                black_box(&*pred);
-            });
-            subpel_predict_block_compound_intermediate_into_with(
-                backend, &view, &params1, None, pred, size,
-            )
-            .unwrap();
-            measure(&format!("{prefix}/compound-average-i16"), || {
-                subpel_predict_block_compound_average_strided_into_with(
-                    backend,
-                    black_box(&view),
-                    black_box(&p),
-                    black_box(&*pred),
-                    8,
-                    None,
-                    black_box(&mut *bytes),
-                    size,
-                )
-                .unwrap();
-                black_box(&*bytes);
-            });
-        }
-        let pred0 = &mut prep[..size * size];
-        subpel_predict_block_compound_intermediate_into_with(
-            backend, &view, &params1, None, pred0, size,
-        )
-        .unwrap();
-        measure(&format!("{prefix}/compound-average"), || {
-            subpel_predict_block_compound_average_strided_into_with(
-                backend,
-                black_box(&view),
-                black_box(&p),
-                black_box(&*pred0),
-                8,
-                None,
-                black_box(&mut out),
-                size,
-            )
-            .unwrap();
-        });
-    }
-    let p = SubpelPredictParams {
-        interp: InterpolationFilter::Bilinear,
-        ..predict_params(depth, 16)
-    };
-    let p1 = SubpelPredictParams {
-        start_x: p.start_x + 1200,
-        ..p
-    };
-    if depth == BitDepth::Eight {
-        measure("subpel/8/bilinear16", || {
-            assert!(subpel_predict_bilinear_u8_with(
-                backend,
-                black_box(&view),
-                black_box(&p),
-                black_box(&mut wide),
-                16
-            ));
-        });
-    }
-    for size in [4, 8] {
-        let mut cells = CompoundCells::default();
-        for row in [0, size] {
-            for col in [0, size] {
-                assert!(cells.push(
-                    [row, col],
-                    [
-                        ([p.start_x, p.start_y], [0, 0, 63, 63]),
-                        ([p1.start_x, p1.start_y], [0, 0, 63, 63])
-                    ]
-                ));
-            }
-        }
-        let views = [view; 2];
-        measure(&format!("subpel/{}/cells{size}-four", depth.bits()), || {
-            let written = subpel_compound_cells_with(
-                backend,
-                [
-                    Some((black_box(&views), black_box(&mut out), size * 2)),
-                    None,
-                ],
-                InterpolationFilter::EightTap,
-                size,
-                black_box(&mut cells),
-                (8, depth),
-            );
-            assert_eq!(written[0][0], 15);
-        });
-    }
-}
-
 #[test]
 #[ignore = "isolated kernel timing"]
 fn motion() {
     let selection = policy_and_backend();
-    let backend = selection.1.backend();
-    subpel::<u8>(backend, BitDepth::Eight);
-    subpel::<u16>(backend, BitDepth::Ten);
+    subpel::cases::<u8>(selection, BitDepth::Eight);
+    subpel::cases::<u16>(selection, BitDepth::Ten);
     warp::warp::<u8>(selection, BitDepth::Eight);
     warp::warp::<u16>(selection, BitDepth::Ten);
     flow::flow::<u8>(selection, BitDepth::Eight);

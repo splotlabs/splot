@@ -6,6 +6,7 @@
 //! Frame timings include luma. The filtered byte jobs use the host's NEON dot-product dispatch.
 
 use super::*;
+use kernel_timing::{checked_case, fingerprint, selected_case};
 
 const RESIDUAL_8X4: [i32; 32] = [
     18, -65, -21, 36, -52, 43, -31, 4, 9, 21, 2, 8, 7, 1, 15, -28, 11, -13, 11, 2, 5, 9, -4, 39,
@@ -163,19 +164,26 @@ fn checked_word_prediction() {
 #[test]
 #[ignore = "isolated kernel timing"]
 fn compound_blocks() {
-    let backend = selected_backend().backend();
-    compound::<u8>(backend, BitDepth::Eight);
-    compound::<u16>(backend, BitDepth::Ten);
+    let selection = policy_and_backend();
+    compound::<u8>(selection, BitDepth::Eight);
+    compound::<u16>(selection, BitDepth::Ten);
 }
 
-fn compound<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
+fn compound<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), depth: BitDepth) {
+    let backend = selection.1.backend();
+    let isa = backend.kind().as_str();
     let pixels = samples::<T>(depth);
     let view = PlaneSlice::from_contiguous(&pixels, 64, 64).unwrap();
+    let digest = fingerprint(pixels.iter().flat_map(|x| x.to_u16().to_le_bytes()));
     for (size, case, left, right, phase, weight) in [
         (16, "compound-fullpel-average", 12, 15, 0, 8),
         (16, "compound-fullpel-weighted", 12, 15, 0, 6),
         (8, "compound-clamped-halfpel", -2, 15, 512, 8),
     ] {
+        let label = format!("subpel/{}/{size}x{size}/{case}", depth.bits());
+        if !selected_case(&label) {
+            continue;
+        }
         let [first, second] = [left, right].map(|x| SubpelPredictParams {
             interp: InterpolationFilter::Bilinear,
             start_x: (x << 10) + phase,
@@ -197,40 +205,60 @@ fn compound<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
             }
         }
         let mut dst = vec![T::try_from_u16(165).unwrap(); expected.len()];
-        let label = format!("subpel/{}/{size}x{size}/{case}", depth.bits());
-        let mut run = || {
-            assert!(
-                subpel_predict_block_compound_average_fast_validated_strided_into_with(
-                    backend,
-                    black_box(&view),
-                    black_box(&first),
-                    black_box(&view),
-                    black_box(&second),
-                    weight as i16,
-                    black_box(&mut dst[1..]),
-                    stride,
-                )
-                .unwrap()
-            );
-        };
-        run();
-        measure(&label, run);
-        check_samples(&label, &dst, &expected);
+        let descriptor = format!(
+            r#"{{"version":1,"parity":true,"bit_depth":{},"shape":[{size},{size}],"source_shape":[64,64],"strides":[64,{stride}],"destination_offset":1,"filter":"Bilinear","positions_q10":[[{},12288],[{},12288]],"forward_weight":{weight},"guard":165,"seed":{SAMPLE_SEED},"pixels_per_call":{}}}"#,
+            depth.bits(),
+            first.start_x,
+            second.start_x,
+            size * size,
+        );
+        let implementation = format!("subpel.{case}.{}.{isa}", T::TYPE_NAME);
+        let fixture = subpel::fixture(selection, &label, &descriptor, digest, &implementation);
+        checked_case(
+            &label,
+            &fixture,
+            &mut dst[..],
+            |dst| {
+                assert!(
+                    subpel_predict_block_compound_average_fast_validated_strided_into_with(
+                        backend,
+                        black_box(&view),
+                        black_box(&first),
+                        black_box(&view),
+                        black_box(&second),
+                        weight as i16,
+                        &mut dst[1..],
+                        stride,
+                    )
+                    .unwrap()
+                );
+            },
+            |dst, ()| check_samples(&label, dst, &expected),
+        );
     }
 }
 
 #[test]
 #[ignore = "isolated kernel timing"]
 fn filtered_planes() {
-    let backend = selected_backend().backend();
-    frame_blocks::<u8>(backend, BitDepth::Eight);
-    frame_blocks::<u16>(backend, BitDepth::Ten);
+    let selection = policy_and_backend();
+    frame_blocks::<u8>(selection, BitDepth::Eight);
+    frame_blocks::<u16>(selection, BitDepth::Ten);
 }
 
-fn frame_blocks<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
+fn frame_blocks<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), depth: BitDepth) {
     const SIDE: usize = 24;
+    let backend = selection.1.backend();
+    let isa = backend.kind().as_str();
     let pixels = samples::<T>(depth);
     let planes = pixels.as_chunks::<{ SIDE * SIDE }>().0;
+    let digest = fingerprint(
+        planes
+            .iter()
+            .take(6)
+            .flatten()
+            .flat_map(|x| x.to_u16().to_le_bytes()),
+    );
     let views: [[_; 2]; 3] = std::array::from_fn(|p| {
         [0, 1].map(|r| PlaneSlice::from_contiguous(&planes[2 * p + r], SIDE, SIDE).unwrap())
     });
@@ -249,6 +277,9 @@ fn frame_blocks<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
             "subpel/{}/{size}x{size}/yuv444-halfpel-{case}",
             depth.bits()
         );
+        if !selected_case(&label) {
+            continue;
+        }
         let rect = PlaneRect::new(3, 2, size, size).unwrap();
         let puts = [4, 6].map(|x| UnscaledPut {
             rect,
@@ -257,50 +288,63 @@ fn frame_blocks<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
         });
         let mut workspace =
             CurrentFrameWorkspace::<T>::new(info, T::try_from_u16(165).unwrap()).unwrap();
-        let mut surface = CurrentFrameSurface::Frame(&mut workspace);
         let interp = InterpolationFilter::Bilinear;
-        let mut run = || {
-            let written = if compound {
-                subpel_compound_block_with(
-                    backend,
-                    black_box(&mut surface),
-                    interp,
-                    8,
-                    (luma, black_box(puts)),
-                    Some(([chroma_u, chroma_v], black_box(puts))),
-                )
-            } else {
-                subpel_put_block_with(
-                    backend,
-                    black_box(&mut surface),
-                    interp,
-                    (luma[0], black_box(puts[0])),
-                    Some(([chroma_u[0], chroma_v[0]], black_box(puts[0]))),
-                )
-            };
-            assert_eq!(written, [true; 2]);
-        };
-        run();
-        measure(&label, run);
-        for (p, id) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
-            let plane = workspace.plane(id).unwrap();
-            let mut expected = vec![165; plane.samples().len()];
-            for y in 0..size {
-                for x in 0..size {
-                    let sum = |r: usize| {
-                        let at = (4 + y) * SIDE + 4 + 2 * r + x;
-                        let src = &planes[2 * p + r];
-                        src[at].to_u16() + src[at + 1].to_u16()
-                    };
-                    let value = if compound {
-                        (sum(0) + sum(1) + 2) / 4
-                    } else {
-                        sum(0).div_ceil(2)
-                    };
-                    expected[(rect.y() + y) * plane.stride_samples() + rect.x() + x] = value;
+        let descriptor = format!(
+            r#"{{"version":1,"parity":true,"bit_depth":{},"shape":[{size},{size}],"source_shape":[{SIDE},{SIDE}],"source_stride":{SIDE},"format":"yuv444","origin":[3,2],"filter":"Bilinear","positions_q10":[[4608,4096],[6656,4096]],"forward_weight":8,"guard":165,"seed":{SAMPLE_SEED},"pixels_per_call":{}}}"#,
+            depth.bits(),
+            3 * size * size,
+        );
+        let implementation = format!("subpel.frame-{case}.{}.{isa}", T::TYPE_NAME);
+        let fixture = subpel::fixture(selection, &label, &descriptor, digest, &implementation);
+        checked_case(
+            &label,
+            &fixture,
+            &mut workspace,
+            |workspace| {
+                let mut surface = CurrentFrameSurface::Frame(workspace);
+                if compound {
+                    subpel_compound_block_with(
+                        backend,
+                        black_box(&mut surface),
+                        interp,
+                        8,
+                        (luma, black_box(puts)),
+                        Some(([chroma_u, chroma_v], black_box(puts))),
+                    )
+                } else {
+                    subpel_put_block_with(
+                        backend,
+                        black_box(&mut surface),
+                        interp,
+                        (luma[0], black_box(puts[0])),
+                        Some(([chroma_u[0], chroma_v[0]], black_box(puts[0]))),
+                    )
                 }
-            }
-            check_samples(&format!("{label}/{id:?}"), plane.samples(), &expected);
-        }
+            },
+            |workspace, written| {
+                assert_eq!(written, [true; 2]);
+                for (p, id) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
+                    let plane = workspace.plane(id).unwrap();
+                    let mut expected = vec![165; plane.samples().len()];
+                    for y in 0..size {
+                        for x in 0..size {
+                            let sum = |r: usize| {
+                                let at = (4 + y) * SIDE + 4 + 2 * r + x;
+                                let src = &planes[2 * p + r];
+                                src[at].to_u16() + src[at + 1].to_u16()
+                            };
+                            let value = if compound {
+                                (sum(0) + sum(1) + 2) / 4
+                            } else {
+                                sum(0).div_ceil(2)
+                            };
+                            expected[(rect.y() + y) * plane.stride_samples() + rect.x() + x] =
+                                value;
+                        }
+                    }
+                    check_samples(&format!("{label}/{id:?}"), plane.samples(), &expected);
+                }
+            },
+        );
     }
 }

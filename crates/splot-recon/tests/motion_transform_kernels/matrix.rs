@@ -152,12 +152,18 @@ fn rectangular_motion<T: ReconSample>(
                 .chain(&outputs)
                 .flat_map(|block| block.iter().flat_map(|v| v.to_u16().to_le_bytes())),
         );
+        let scope = if x < 0 { "clamped" } else { "interior" };
+        let implementation = format!(
+            "subpel.horizontal-bilinear-{scope}.{}.{}",
+            T::TYPE_NAME,
+            resolved.backend().kind()
+        );
         let fixture = Fixture {
             workload_id: &label,
             descriptor: &descriptor,
             input_fingerprint: fingerprint,
-            implementation: "unknown",
-            source: KernelSource::Unknown,
+            implementation: &implementation,
+            source: KernelSource::Composite,
             requested_policy: policy.as_str(),
             resolved_backend: resolved.name(),
             production_dispatch: true,
