@@ -17,6 +17,8 @@ use crate::{
     PlaneRect, PlaneSize, ReconSample,
 };
 
+#[cfg(target_arch = "x86_64")]
+mod registered_wide;
 mod rows;
 
 pub(super) struct TestRng(pub(super) u64);
