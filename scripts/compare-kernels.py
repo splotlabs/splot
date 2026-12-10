@@ -16,7 +16,8 @@ import subprocess
 import sys
 
 from kernel_stats import (CPU_UNIT, MAX_CALLS, MIN_CPU_NS, SIDES, SOFTWARE_UNIT,
-                          WALL_UNIT, check_calls, comparable, fixed_value, order, summarize)
+                          WALL_UNIT, check_calls, comparable, fixed_value, order,
+                          same_implementation, summarize)
 
 
 IDENTITY = ("suite", "test", "selector", "workload_id", "descriptor", "input_fingerprint",
@@ -300,9 +301,7 @@ def measure_comparison(args, binaries, stream, metadata):
             fixture.record(fixture.execute(SPLOT_KERNEL_VERIFY="1"), "verify")
     else:
         print("Legacy timing uses printed labels. Fixture identity is unverified.", file=sys.stderr)
-    same = (exact and filecmp.cmp(*binaries, shallow=False)
-            and a["implementation"] not in (None, "unknown")
-            and all(a[k] == b[k] for k in ("implementation", "resolved_backend", "production_dispatch")))
+    same = exact and filecmp.cmp(*binaries, shallow=False) and same_implementation(a, b)
     counter = []
     unit = CPU_UNIT if args.cpu_time else WALL_UNIT
     if args.instructions:
