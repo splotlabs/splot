@@ -9,7 +9,7 @@ use crate::{
     AtlasComposite, AtlasCompositor, AtlasLayout, BitDepth, DecodeLimits, Picture, PictureSamples,
     PlaneId,
 };
-use std::hint::black_box;
+use std::{collections::BTreeMap, hint::black_box};
 
 #[path = "../../../../tests/common/sha256.rs"]
 mod sha256;
@@ -50,18 +50,24 @@ fn kernel_timing_atlas_compositor() {
         }
         let pictures = decode_atlas_fixture(stream, policy);
         assert_eq!(pictures.len(), 2 * frames);
-        let groups: Vec<_> = pictures
-            .chunks_exact(2)
+        let mut by_pts = BTreeMap::<_, Vec<_>>::new();
+        for picture in &pictures {
+            by_pts.entry(picture.props().pts).or_default().push(picture);
+        }
+        let groups: Vec<_> = by_pts
+            .into_values()
             .map(|pair| {
+                let pair: [&Picture; 2] = pair.try_into().unwrap();
                 let layout = pair[0]
                     .atlas_associations()
                     .iter()
                     .find(|a| a.scope.is_global())
                     .and_then(|a| a.layout.as_deref())
                     .unwrap();
-                (layout, [&pair[0], &pair[1]])
+                (layout, pair)
             })
             .collect();
+        assert_eq!(groups.len(), frames);
 
         let mut input = stream.to_vec();
         for picture in &pictures {
