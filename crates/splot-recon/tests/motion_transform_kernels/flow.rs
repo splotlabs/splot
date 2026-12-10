@@ -65,6 +65,7 @@ pub(super) fn flow<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
                         depth,
                         DISTANCES,
                     )
+                    .unwrap()
                 )
             },
         );
@@ -132,7 +133,8 @@ pub(super) fn flow<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
                     .sum();
                 let sad = sad >> (depth.bits() - 8);
                 let deltas =
-                    reference_optflow_deltas([a, b], [0; 2], 8, [8; 2], 8, depth, DISTANCES);
+                    reference_optflow_deltas([a, b], [0; 2], 8, [8; 2], 8, depth, DISTANCES)
+                        .unwrap();
                 if early {
                     assert_eq!(sad, 5);
                     assert_eq!(run(Some(5)), Some(deltas[0]));

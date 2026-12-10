@@ -172,6 +172,9 @@ pub fn derive_optflow_mv_deltas_into_with<'a, P: ReconSample>(
 
 #[cfg(feature = "test-oracle")]
 /// Returns the tile arithmetic paths selected for the fixture.
+///
+/// # Errors
+/// Returns an error on invalid fixture geometry or displacement arithmetic.
 #[expect(clippy::too_many_arguments)]
 pub fn optflow_strided_fixture_paths<P: ReconSample>(
     backend: SimdBackend,
@@ -643,6 +646,9 @@ fn unit_8x8_u16_simd<S: Simd>(
 
 #[cfg(feature = "test-oracle")]
 /// Returns the SAD and solve paths executed by a packed optical-flow fixture.
+///
+/// # Errors
+/// Returns an error if displacement arithmetic fails.
 pub fn optflow_packed_fixture_paths(
     backend: SimdBackend,
     rows: [[[u16; 8]; 8]; 2],
@@ -983,10 +989,9 @@ pub(crate) mod tests {
     /// § 7.13.3.9 to § 7.13.3.12 per sample, as the specification writes
     /// them: the deltas of every `n` x `n` unit of a `w` x `h` block whose
     /// predictions start at `starts` with rows `stride` apart.
-    #[cfg_attr(
-        not(test),
-        expect(clippy::unwrap_used, reason = "reference inputs must be valid")
-    )]
+    ///
+    /// # Errors
+    /// Returns an error on invalid displacement arithmetic.
     pub fn spec_deltas(
         preds: [&[u16]; 2],
         starts: [usize; 2],
@@ -995,9 +1000,9 @@ pub(crate) mod tests {
         n: usize,
         bit_depth: BitDepth,
         distances: [i32; 2],
-    ) -> Vec<[[i32; 2]; 2]> {
+    ) -> Result<Vec<[[i32; 2]; 2]>> {
         if distances.contains(&0) {
-            return vec![[[0; 2]; 2]; (width / n) * (height / n)];
+            return Ok(vec![[[0; 2]; 2]; (width / n) * (height / n)]);
         }
         let dist = reduce_distances(distances);
         let shift = u32::from(bit_depth.bits() - 8);
@@ -1038,10 +1043,10 @@ pub(crate) mod tests {
                         }
                     }
                 }
-                deltas.push(solve_sums(unit_sums(sums, (n * n) as i32), dist).unwrap());
+                deltas.push(solve_sums(unit_sums(sums, (n * n) as i32), dist)?);
             }
         }
-        deltas
+        Ok(deltas)
     }
 
     /// The fused kernel matches the per-sample oracle for every block shape
@@ -1110,7 +1115,8 @@ pub(crate) mod tests {
                                 n,
                                 bit_depth,
                                 distances,
-                            );
+                            )
+                            .unwrap();
                             let mut scratch = OptflowScratch::default();
                             let context = format!(
                                 "{bit_depth:?} {shape_w}x{shape_h}/{n} {first}/{second} {distances:?} {stride}"

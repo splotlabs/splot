@@ -86,6 +86,9 @@ fn tip_overlap_observed<'a, T: ReconSample>(
 
 #[cfg(feature = "test-oracle")]
 /// Returns the observed paths for a pair of overlapping predictions.
+///
+/// # Errors
+/// Returns an error on invalid fixture geometry or storage.
 pub fn tip_overlap_fixture_paths<T: ReconSample>(
     backend: SimdBackend,
     reference: &PlaneSlice<'_, T>,

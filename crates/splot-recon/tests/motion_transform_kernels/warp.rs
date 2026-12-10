@@ -22,9 +22,7 @@ fn descriptor(
     layout: &str,
 ) -> String {
     format!(
-        concat!(
-            r#"{{"version":1,"parity":true,"bit_depth":{},"shape":{shape:?},"seed":{},"source_shape":[64,64],"reference_stride":64,"output_stride":{stride},"layout":"{layout}","positions":[{},{}],"model":{:?},"scale_q14":[{},{}],"clip":[{},{},{},{}],"pixels_per_call":{}}}"#
-        ),
+        r#"{{"version":1,"parity":true,"bit_depth":{},"shape":{shape:?},"seed":{},"source_shape":[64,64],"reference_stride":64,"output_stride":{stride},"layout":"{layout}","positions":[{},{}],"model":{:?},"scale_q14":[{},{}],"clip":[{},{},{},{}],"pixels_per_call":{}}}"#,
         p.bit_depth.bits(),
         SAMPLE_SEED,
         p.block_x,
@@ -37,9 +35,6 @@ fn descriptor(
         p.last_x,
         p.last_y,
         shape.iter().product::<usize>(),
-        shape = shape,
-        stride = stride,
-        layout = layout,
     )
 }
 
@@ -128,7 +123,7 @@ impl<T: ReconSample> WarpFixture<'_, T> {
                     let max = i64::from(p.bit_depth.max_sample());
                     for (dst, sample) in expected[1..65]
                         .iter_mut()
-                        .zip(reference_warp_rounded(self.words, 64, 64, p, 11))
+                        .zip(reference_warp_rounded(self.words, 64, 64, p, 11).unwrap())
                     {
                         *dst = sample.clamp(0, max) as u16;
                     }
@@ -165,7 +160,7 @@ impl<T: ReconSample> WarpFixture<'_, T> {
                     let mut expected = [WARP_GUARD; 66];
                     for (dst, sample) in expected[1..65]
                         .iter_mut()
-                        .zip(reference_warp_rounded(self.words, 64, 64, p, 7))
+                        .zip(reference_warp_rounded(self.words, 64, 64, p, 7).unwrap())
                     {
                         *dst = sample as i32;
                     }
@@ -176,11 +171,11 @@ impl<T: ReconSample> WarpFixture<'_, T> {
     }
 
     fn compound_block(&self, label: &str, p: &WarpPredictBlockParams) {
+        const W: usize = 14;
+        const H: usize = 13;
         if !selected_case(label) {
             return;
         }
-        const W: usize = 14;
-        const H: usize = 13;
         let prepared = PreparedWarpPrediction::new(p).unwrap();
         let sections: Vec<_> = (0..H)
             .step_by(8)
@@ -216,7 +211,8 @@ impl<T: ReconSample> WarpFixture<'_, T> {
                 let mut expected = [WARP_GUARD; W * H + 2];
                 for section in sections {
                     let (x, y) = (section.block_x as usize, section.block_y as usize);
-                    let reference = reference_warp_rounded(self.words, 64, 64, &section, 7);
+                    let reference =
+                        reference_warp_rounded(self.words, 64, 64, &section, 7).unwrap();
                     for row in 0..(H - y).min(8) {
                         for col in 0..(W - x).min(8) {
                             expected[1 + (y + row) * W + x + col] = reference[row * 8 + col] as i32;

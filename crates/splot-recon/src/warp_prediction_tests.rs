@@ -22,17 +22,16 @@ fn default_params(block_x: i32, block_y: i32, ref_w: i32, ref_h: i32) -> WarpPre
 }
 
 /// Scalar reference for the samples of one prepared warp section.
-#[cfg_attr(
-    not(test),
-    expect(clippy::unwrap_used, reason = "reference inputs must be valid")
-)]
+///
+/// # Errors
+/// Returns an error on invalid shear or projection.
 pub fn reference_warp_rounded(
     samples: &[u16],
     ref_w: usize,
     ref_h: usize,
     params: &WarpPredictBlockParams,
     round1: u32,
-) -> Vec<i64> {
+) -> Result<Vec<i64>> {
     let round = |v: i64, shift: u32| {
         if shift == 0 {
             v
@@ -46,8 +45,8 @@ pub fn reference_warp_rounded(
                 + c.clamp(0, ref_w as i32 - 1) as usize],
         )
     };
-    let shear = setup_shear(params.warp_params).unwrap();
-    let proj = project_section_center(params).unwrap();
+    let shear = setup_shear(params.warp_params)?;
+    let proj = project_section_center(params)?;
     let mut inter = [0i64; WARP_INTERMEDIATE_ROWS * WARPED_BLOCK_SIZE];
     for i1 in -7i32..8 {
         for i2 in -4i32..4 {
@@ -86,7 +85,7 @@ pub fn reference_warp_rounded(
             out[(i1 + 4) as usize * WARPED_BLOCK_SIZE + (i2 + 4) as usize] = round2(sum, round1);
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -275,6 +274,7 @@ fn warp_sections_clipped_blocks_and_models_match_oracle() {
                         INTER_ROUND1_NON_COMPOUND
                     };
                     let want: Vec<i32> = reference_warp_rounded(&samples, rw, rh, &params, round1)
+                        .unwrap()
                         .into_iter()
                         .map(|v| v as i32)
                         .collect();
@@ -308,7 +308,8 @@ fn warp_sections_clipped_blocks_and_models_match_oracle() {
                                 rh,
                                 &sp,
                                 INTER_ROUND1_NON_COMPOUND,
-                            );
+                            )
+                            .unwrap();
                             for r in 0..(bh - sy).min(8) {
                                 for c in 0..(bw - sx).min(8) {
                                     let exp = want[r * 8 + c].clamp(0, i64::from(max)) as u16;
@@ -483,6 +484,9 @@ fn ext_warp_and_validation_match_oracle() {
 
 #[cfg(feature = "test-oracle")]
 /// Returns the routes observed in the prepared warp fixture in section order.
+///
+/// # Errors
+/// Returns an error on invalid fixture model, geometry, or storage.
 pub fn prepared_warp_fixture_path<T: ReconSample>(
     backend: SimdBackend,
     view: &PlaneSlice<'_, T>,
