@@ -125,13 +125,15 @@ pub(super) fn cases<T: ReconSample + Eq + Debug>(selection: Selection, depth: Bi
         let base = predict_params(depth, size);
         let prefix = format!("subpel/{}/{size}x{size}", depth.bits());
         let phase = [base.start_x, base.start_y];
-        for (case, [x, y], step_x) in [
-            ("copy", [12288; 2], 1024),
-            ("horizontal", [phase[0], 12288], 1024),
-            ("vertical", [12288, phase[1]], 1024),
-            ("two-pass", phase, 1024),
-            ("scaled", phase, 1100),
-            ("border", [-320, -640], 1024),
+        for (case, [x, y], [step_x, step_y]) in [
+            ("copy", [12288; 2], [1024; 2]),
+            ("horizontal", [phase[0], 12288], [1024; 2]),
+            ("vertical", [12288, phase[1]], [1024; 2]),
+            ("two-pass", phase, [1024; 2]),
+            ("scaled", phase, [1100, 1024]),
+            ("scaled-vertical", [12288, phase[1]], [1024, 1100]),
+            ("scaled-two-axis", phase, [1100, 960]),
+            ("border", [-320, -640], [1024; 2]),
         ] {
             let label = format!("{prefix}/{case}");
             if !selected_case(&label) {
@@ -141,6 +143,7 @@ pub(super) fn cases<T: ReconSample + Eq + Debug>(selection: Selection, depth: Bi
                 start_x: x,
                 start_y: y,
                 step_x,
+                step_y,
                 ..base
             };
             let expected: Vec<_> = reference_subpel(&source.words, 64, 64, &params)
