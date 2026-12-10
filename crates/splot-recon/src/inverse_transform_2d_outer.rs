@@ -9,7 +9,7 @@ use splot_core::simd::SimdBackend;
 #[cfg(test)]
 use crate::inverse_transform_2d::inverse_transform_2d;
 use crate::inverse_transform_2d::{
-    InverseTransform2d, InverseTransform2dDim, inverse_transform_2d_with_scratch_and_backend,
+    InverseTransform2d, InverseTransform2dDim, inverse_transform_2d_observed,
 };
 use crate::transform_params::{TransformPass, get_transform_1d_type, transform_shift};
 use crate::{BitDepth, ReconError, Result};
@@ -164,6 +164,50 @@ pub fn inverse_transform_2d_outer_with_scratch_and_backend(
     residual: &mut [i32],
     transform_scratch: &mut [i32; MAX_ADJ_DIM * MAX_ADJ_DIM],
 ) -> Result<()> {
+    outer_observed(
+        backend,
+        params,
+        dequant,
+        residual,
+        transform_scratch,
+        |_| {},
+    )
+}
+
+#[cfg(feature = "test-oracle")]
+#[doc(hidden)]
+/// Applies the outer transform and reports the route selected by the real dispatch.
+///
+/// # Errors
+/// Returns an error on invalid parameters, geometry, or storage.
+pub fn inverse_transform_2d_outer_route(
+    backend: SimdBackend,
+    params: &InverseTransform2dOuter,
+    dequant: &[i32],
+    residual: &mut [i32],
+    transform_scratch: &mut [i32; MAX_ADJ_DIM * MAX_ADJ_DIM],
+) -> Result<&'static str> {
+    let mut route = "unknown";
+    outer_observed(
+        backend,
+        params,
+        dequant,
+        residual,
+        transform_scratch,
+        |id| route = id,
+    )?;
+    Ok(route)
+}
+
+#[inline]
+fn outer_observed(
+    backend: SimdBackend,
+    params: &InverseTransform2dOuter,
+    dequant: &[i32],
+    residual: &mut [i32],
+    transform_scratch: &mut [i32; MAX_ADJ_DIM * MAX_ADJ_DIM],
+    observe: impl FnMut(&'static str),
+) -> Result<()> {
     let (adj_w, adj_h, orig_w, orig_h) = transform_dimensions(params)?;
     let adj_pels = adj_w * adj_h;
     let orig_pels = orig_w * orig_h;
@@ -184,8 +228,8 @@ pub fn inverse_transform_2d_outer_with_scratch_and_backend(
             dequant,
             residual,
             transform_scratch,
-            adj_w,
-            adj_h,
+            (adj_w, adj_h),
+            observe,
         );
     }
 
@@ -197,8 +241,8 @@ pub fn inverse_transform_2d_outer_with_scratch_and_backend(
         dequant,
         adj,
         transform_scratch,
-        adj_w,
-        adj_h,
+        (adj_w, adj_h),
+        observe,
     )?;
 
     let h_shift = (orig_h / adj_h).trailing_zeros();
@@ -246,8 +290,8 @@ pub fn inverse_transform_2d_outer_adjusted_with(
         dequant,
         residual,
         transform_scratch,
-        adj_w,
-        adj_h,
+        (adj_w, adj_h),
+        |_| {},
     )
 }
 
@@ -257,8 +301,8 @@ fn inverse_transform_2d_outer_adjusted_inner(
     dequant: &[i32],
     residual: &mut [i32],
     transform_scratch: &mut [i32; MAX_ADJ_DIM * MAX_ADJ_DIM],
-    adj_w: usize,
-    adj_h: usize,
+    (adj_w, adj_h): (usize, usize),
+    mut observe: impl FnMut(&'static str),
 ) -> Result<()> {
     let (log2_w, log2_h) = (params.log2_width, params.log2_height);
     let adj_pels = adj_w * adj_h;
@@ -268,6 +312,11 @@ fn inverse_transform_2d_outer_adjusted_inner(
         let down = 3 - shift;
         splot_core::with_simd!(backend, simd => {
             idtx_lanes(simd, dequant, residual, adj_w, down, params.dpcm);
+        });
+        observe(match params.dpcm {
+            Some(DpcmDirection::Horizontal) => "shared-idtx-dpcm-h",
+            Some(DpcmDirection::Vertical) => "shared-idtx-dpcm-v",
+            None => "shared-idtx-shift",
         });
         return Ok(());
     }
@@ -282,12 +331,13 @@ fn inverse_transform_2d_outer_adjusted_inner(
         col_shift: params.col_shift,
         bit_depth: params.bit_depth,
     };
-    inverse_transform_2d_with_scratch_and_backend(
+    inverse_transform_2d_observed(
         backend,
         &inner,
         dequant,
         residual,
         transform_scratch,
+        observe,
     )?;
 
     if let Some(direction) = params.dpcm {

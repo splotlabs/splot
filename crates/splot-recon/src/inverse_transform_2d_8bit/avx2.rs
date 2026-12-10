@@ -1529,13 +1529,15 @@ fearless_simd::kernel!(
         coeffs: &[i32],
         rows8: bool,
         sink: Sink<'_>,
-        scratch: &mut [i32; 32 * 32],
+        state: (&mut [i32; 32 * 32], impl FnMut(&'static str)),
     ) {
+        let (scratch, mut observe) = state;
         let (w, h) = (shape.w(), shape.h());
         let (dst, stride, residual) = match sink {
             Sink::Add { dst, stride } => (dst, stride, None),
             Sink::Residual(residual) => (&mut [][..], 0, Some(residual)),
         };
+        let writes_residual = residual.is_some();
         if let Some(value) = shape.flat_residual(coeffs, dequant, crate::BitDepth::Eight) {
             let out = (dst, stride);
             match (residual, shape.w_log2) {
@@ -1545,6 +1547,11 @@ fearless_simd::kernel!(
                 (None, _) => add_flat::<32>(value, h, out),
                 (Some(residual), _) => put_flat(t, value, residual),
             }
+            observe(if writes_residual {
+                "avx2-residual-dc"
+            } else {
+                "avx2-byte-dc"
+            });
             return;
         }
         let Some((pairs, staged)) = scratch.split_first_chunk_mut::<{ 16 * 32 }>() else {
@@ -1555,6 +1562,11 @@ fearless_simd::kernel!(
             if let Some(residual) = residual {
                 residual.fill(0);
             }
+            observe(if writes_residual {
+                "avx2-residual-zero"
+            } else {
+                "avx2-byte-zero"
+            });
             return;
         }
         let Some(tile) = staged.first_chunk_mut::<512>() else {
@@ -1567,12 +1579,15 @@ fearless_simd::kernel!(
                 dst: (&mut [], 0),
             };
             if w <= 8 {
+                observe("avx2-byte-direct");
                 sinks.dst = (dst, stride);
                 cols::<DIRECT>(t, shape, pairs, mask, sinks);
             } else if w == 16 {
+                observe("avx2-byte-staged");
                 cols::<TILE>(t, shape, pairs, mask, sinks);
                 add_tile::<16>(t, tile, h, dst, stride);
             } else {
+                observe("avx2-byte-staged");
                 cols::<TILE>(t, shape, pairs, mask, sinks);
                 add_tile::<32>(t, tile, h, dst, stride);
             }
@@ -1584,6 +1599,11 @@ fearless_simd::kernel!(
             dst: (&mut [], 0),
         };
         cols::<RESIDUAL>(t, shape, pairs, mask, sinks);
+        observe(if w <= 8 {
+            "avx2-residual-direct"
+        } else {
+            "avx2-residual-staged"
+        });
     }
 );
 
@@ -1595,17 +1615,20 @@ fearless_simd::kernel!(
         coeffs: &[i32],
         rows8: bool,
         block: (&mut [u16], usize, crate::BitDepth),
-        scratch: &mut [i32; 32 * 32],
+        state: (&mut [i32; 32 * 32], impl FnMut(&'static str)),
     ) -> bool {
+        let (scratch, mut observe) = state;
         let (dst, stride, bit_depth) = block;
         let (w, h) = (shape.w(), shape.h());
         let max = bit_depth.max_sample() as i16;
         if let Some(value) = shape.flat_residual(coeffs, dequant, bit_depth) {
             let flat = _mm_set1_epi16(value as i16);
             add_block_words(t, (w, h), (dst, stride), max, |_, _| flat);
+            observe("avx2-word-dc");
             return true;
         }
         if !inputs_fit(t, coeffs, dequant.as_ref()) {
+            observe("avx2-input-decline-shared");
             return false;
         }
         let Some((pairs, staged)) = scratch.split_first_chunk_mut::<{ 16 * 32 }>() else {
@@ -1613,12 +1636,14 @@ fearless_simd::kernel!(
         };
         let mask = row_passes!(t, shape, dequant, coeffs, rows8, pairs, staged);
         if mask == 0 {
+            observe("avx2-word-zero");
             return true;
         }
         let Some(tile) = staged.first_chunk_mut::<512>() else {
             return false;
         };
         if rows_saturated(t, pairs, mask, w) {
+            observe("avx2-row-decline-shared");
             return false;
         }
         let sinks = Sinks {
@@ -1629,6 +1654,13 @@ fearless_simd::kernel!(
         cols::<TILE>(t, shape, pairs, mask, sinks);
         add_block_words(t, (w, h.min(32)), (dst, stride), max, |r, c| {
             load4(t, tile, r * TILE_ROW + 4 * c)
+        });
+        observe(if w <= 8 {
+            "avx2-word-direct"
+        } else if rows8 {
+            "avx2-word-rows8"
+        } else {
+            "avx2-word-staged"
         });
         true
     }

@@ -175,11 +175,17 @@ pub use intra_ibp_dc::predict_intra_ibp_dc_rect_into_with;
 pub use intra_smooth::{
     IntraSmoothEdges, IntraSmoothFrameRequest, IntraSmoothMode, predict_intra_smooth_rect_into_with,
 };
+#[cfg(feature = "test-oracle")]
+#[doc(hidden)]
+pub mod transform_oracle;
 pub use inverse_transform::{InverseTransform1dType, inverse_transform_1d};
 pub use inverse_transform_2d::{
     InverseTransform2d, InverseTransform2dDim, inverse_transform_2d_with,
 };
 pub use inverse_transform_2d_8bit::{FlatDequant, InverseTransformAdd, InverseTransformAddScratch};
+#[cfg(feature = "test-oracle")]
+#[doc(hidden)]
+pub use inverse_transform_2d_outer::inverse_transform_2d_outer_route;
 pub use inverse_transform_2d_outer::{
     DpcmDirection, InverseTransform2dOuter, inverse_transform_2d_outer_adjusted_with,
     inverse_transform_2d_outer_with, inverse_transform_2d_outer_with_scratch_and_backend,

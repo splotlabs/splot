@@ -12,6 +12,12 @@ mod common;
 mod kernel_timing;
 #[path = "motion_transform_kernels/matrix.rs"]
 mod matrix;
+#[path = "motion_transform_kernels/transform.rs"]
+mod transform;
+#[path = "motion_transform_kernels/transform_coefficients.rs"]
+mod transform_coefficients;
+#[path = "motion_transform_kernels/transform_ist.rs"]
+mod transform_ist;
 
 use common::{policy_and_backend, selected_backend};
 use kernel_timing::measure;
@@ -491,76 +497,11 @@ fn motion() {
     flow::<u16>(backend, BitDepth::Ten);
 }
 
-/// Exercises both IST coefficient representations and the transposed output map
-/// on each of the small and large kernel tables.
-fn ist_layouts(backend: SimdBackend, kernels: KernelSelection, params: SecondaryInverseTransform) {
-    let w = params.w;
-    let area = w * w;
-    for wide in [false, true] {
-        if wide && params.bit_depth == BitDepth::Eight {
-            continue;
-        }
-        let quant: [i32; 32] = std::array::from_fn(|i| {
-            let value = if wide { 7000 } else { 100 } + 11 * i as i32;
-            if i % 2 == 0 { value } else { -value }
-        });
-        let dc = dequant_coefficient(quant[0], 192, 4, params.bit_depth);
-        assert_eq!(i16::try_from(dc).is_err(), wide);
-        let prefix = format!("ist/{}/{w}x{w}", params.bit_depth.bits());
-        let mut plain = [0; 64];
-        let mut out = [0; 64];
-        for transpose in [false, true] {
-            let params = SecondaryInverseTransform {
-                transpose,
-                ..params
-            };
-            let run = |out: &mut [i32]| {
-                secondary_inverse_transform_scan_with(
-                    backend,
-                    kernels,
-                    black_box(&quant[..params.n]),
-                    (192, 224, 4),
-                    black_box(&params),
-                    out,
-                )
-                .unwrap()
-            };
-            run(&mut out[..area]);
-            if transpose {
-                for (i, &v) in plain[..area].iter().enumerate() {
-                    assert_eq!(v, out[(i % w) * w + i / w]);
-                }
-                assert_ne!(out[..area], plain[..area]);
-            } else {
-                plain = out;
-            }
-            let name = match (wide, transpose) {
-                (false, false) => continue,
-                (false, true) => "scan-transposed",
-                (true, false) => "scan-wide",
-                (true, true) => "scan-wide-transposed",
-            };
-            measure(&format!("{prefix}/{name}"), || {
-                black_box(run(&mut out[..area]));
-                black_box(&out[..area]);
-            });
-        }
-    }
-}
-
 /// Timed additions restore the active input block. The copy-only case measures that cost.
 fn transforms<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), depth: BitDepth) {
-    let (_, resolved) = selection;
-    let (backend, kernels) = (resolved.backend(), KernelSelection::of(resolved));
     let coefs = quantized_samples(depth);
     let prediction = samples::<T>(depth);
-    let mut dst = vec![T::default(); prediction.len()];
     let quant: Vec<_> = (0..1024).map(|i| i % 255 - 123).collect();
-    let mut dequant = [0; 1024];
-    let mut chroma = [0; 1024];
-    let mut residual = [0; 4096];
-    let mut scratch = [[0; 1024]; 2];
-    let flat = FlatDequant::new(192, 224, 4).unwrap();
     for log in 2u32..=6 {
         let w = 1usize << log;
         let size = w.min(32);
@@ -580,24 +521,19 @@ fn transforms<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), depth: B
             let params =
                 InverseTransform2dOuter::resolve(ty, log, log, false, lossless, depth, dpcm)
                     .unwrap();
-            measure(&format!("{prefix}/{case}"), || {
-                inverse_transform_2d_outer_with_scratch_and_backend(
-                    backend,
-                    black_box(&params),
-                    black_box(&coefs[..area]),
-                    black_box(&mut residual[..w * w]),
-                    &mut scratch[0],
-                )
-                .unwrap();
-            });
+            transform::residual_case(
+                &format!("{prefix}/{case}"),
+                selection,
+                &params,
+                &coefs[..area],
+                ty,
+            );
         }
-        let Some(add) = InverseTransformAdd::new(0, log, log, false) else {
+        if w > 32 {
             continue;
-        };
+        }
         let prediction = &prediction[..w * w];
-        let dst = &mut dst[..prediction.len()];
-        let restore = |out: &mut [T]| out.copy_from_slice(black_box(prediction));
-        matrix::transform_adds(selection, depth, w, &coefs[..area], prediction, false);
+        transform::transform_adds(selection, depth, w, &coefs[..area], prediction, false);
         for (name, ty, ddt) in [
             ("identity", 9, false),
             ("adst", 3, false),
@@ -608,126 +544,34 @@ fn transforms<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), depth: B
             if w > 16 || (ddt && w == 4) {
                 continue;
             }
-            let add = InverseTransformAdd::new(ty, log, log, ddt).unwrap();
-            measure(&format!("{prefix}/add-{name}"), || {
-                restore(dst);
-                assert!(add.add_with(
-                    backend,
-                    black_box(&coefs[..area]),
-                    (Some(flat), depth),
-                    black_box(&mut *dst),
-                    w,
-                    &mut scratch
-                ));
-            });
-        }
-        let params = DequantBlockParams {
-            dc_quant: 192,
-            ac_quant: 224,
-            tx_width: w,
-            tx_height: w,
-            dq_denom: 4,
-            bit_depth: depth,
-            qm: None,
-        };
-        for (name, qm) in [
-            ("flat", None),
-            (
-                "builtin",
-                Some(QmDequant {
-                    seg_level: 0,
-                    plane_is_chroma: false,
-                    qm_offset: usize::try_from(QM_OFFSET[tx_size_index(log, log).unwrap()])
-                        .unwrap(),
-                    user: None,
-                }),
-            ),
-            (
-                "user",
-                Some(QmDequant {
-                    seg_level: 0,
-                    plane_is_chroma: false,
-                    qm_offset: 0,
-                    user: Some(QmUserPlane {
-                        width: 8,
-                        height: 8,
-                        values: (1..=64).collect(),
-                    }),
-                }),
-            ),
-        ] {
-            let mut params = DequantBlockParams {
-                qm,
-                ..params.clone()
-            };
-            measure(&format!("dequant/{}/{w}x{w}/{name}", depth.bits()), || {
-                black_box(
-                    dequantize_block_with(
-                        backend,
-                        black_box(&params),
-                        black_box(&quant[..area - 3]),
-                        black_box(&mut dequant[..area]),
-                    )
-                    .unwrap(),
-                );
-            });
-            if let Some(qm) = &mut params.qm {
-                qm.plane_is_chroma = true;
-            }
-            measure(&format!("cctx/{}/{w}x{w}/{name}", depth.bits()), || {
-                black_box(
-                    dequantize_cctx_pair_with(
-                        backend,
-                        black_box([&params; 2]),
-                        black_box([&coefs[..area - 3], &coefs[1..area / 2]]),
-                        CCTX_MTX[1],
-                        black_box([&mut dequant[..area], &mut chroma[..area]]),
-                    )
-                    .unwrap(),
-                );
-            });
-        }
-        let params = SecondaryInverseTransform {
-            w,
-            h: w,
-            n: if w == 4 { 8 } else { 32 },
-            kernel: 0,
-            sec_tx_type: 1,
-            primary_scan_class: TransformClass::TwoD,
-            transpose: false,
-            bit_depth: depth,
-        };
-        if w <= 8 {
-            ist_layouts(backend, kernels, params);
-        }
-        measure(&format!("ist/{}/{w}x{w}/scan", depth.bits()), || {
-            black_box(
-                secondary_inverse_transform_scan_with(
-                    backend,
-                    kernels,
-                    black_box(&coefs[..params.n]),
-                    (192, 224, 4),
-                    black_box(&params),
-                    black_box(&mut dequant[..area]),
-                )
-                .unwrap(),
+            transform::fused_case(
+                &format!("{prefix}/add-{name}"),
+                selection,
+                (depth, w, w, ty, ddt),
+                (&coefs[..area], prediction),
+                false,
             );
-        });
-        measure(&format!("ist/{}/{w}x{w}/add", depth.bits()), || {
-            restore(dst);
-            assert!(
-                add.add_secondary_quant_with(
-                    backend,
-                    kernels,
-                    ((192, 224, 4), black_box(&params)),
-                    SecondaryQuant::Scan(black_box(&coefs[..params.n])),
-                    &mut dequant[..area],
-                    (black_box(&mut *dst), w),
-                    &mut scratch
-                )
-                .unwrap()
+        }
+        if w == 32 {
+            transform::fused_case(
+                &format!("{prefix}/add-identity"),
+                selection,
+                (depth, w, w, 9, false),
+                (&coefs[..area], prediction),
+                false,
             );
-        });
+        }
+        if w == 8 {
+            transform::fused_case(
+                &format!("{prefix}/add-pre-dequantized"),
+                selection,
+                (depth, w, w, 0, false),
+                (&coefs[..area], prediction),
+                true,
+            );
+        }
+        transform_coefficients::run(selection, w, w, depth, &quant[..area], &coefs[..area]);
+        transform_ist::run(selection, depth, w, &coefs, prediction);
     }
 }
 
@@ -737,4 +581,5 @@ fn residual() {
     let selection = policy_and_backend();
     transforms::<u8>(selection, BitDepth::Eight);
     transforms::<u16>(selection, BitDepth::Ten);
+    transform::extra_cases(selection);
 }

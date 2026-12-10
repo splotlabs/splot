@@ -94,7 +94,7 @@ pub(crate) fn select_kernel(sz: usize, tx_type: InverseTransform1dType) -> Optio
     })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 #[expect(clippy::many_single_char_names)]
 #[must_use]
 pub(crate) fn inverse_walsh_hadamard(src: [i32; 4], shift: u8) -> [i32; 4] {
@@ -114,7 +114,7 @@ pub(crate) fn inverse_walsh_hadamard(src: [i32; 4], shift: u8) -> [i32; 4] {
     [a, b, c, d]
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 pub(crate) fn inverse_identity_transform(
     src: &[i32],
     scale: i32,

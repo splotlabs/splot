@@ -14,8 +14,7 @@ use crate::dequant_process::{dequant_coefficient, dequant_lanes};
 use crate::inverse_transform::{InverseTransform1dType, Kernel1d, select_kernel};
 use crate::inverse_transform_2d::InverseTransform2dDim;
 use crate::secondary_transform::{
-    SecondaryInverseTransform, SecondaryOutput, SecondaryQuant,
-    secondary_inverse_transform_quant_with,
+    SecondaryInverseTransform, SecondaryOutput, SecondaryQuant, secondary_quant_observed,
 };
 use crate::{BitDepth, ReconSample};
 
@@ -405,10 +404,64 @@ impl InverseTransformAdd {
         self,
         backend: SimdBackend,
         coeffs: &[i32],
-        (dequant, bit_depth): (Option<FlatDequant>, BitDepth),
+        dequant: (Option<FlatDequant>, BitDepth),
         dst: &mut [T],
         stride: usize,
         scratch: &mut InverseTransformAddScratch,
+    ) -> bool {
+        self.add_observed(backend, coeffs, dequant, (dst, stride), scratch, |_| {})
+    }
+
+    #[cfg(feature = "test-oracle")]
+    #[doc(hidden)]
+    /// Adds the transform and reports the route selected by the real dispatch.
+    pub fn add_with_route<T: ReconSample>(
+        self,
+        backend: SimdBackend,
+        coeffs: &[i32],
+        dequant: (Option<FlatDequant>, BitDepth),
+        dst: (&mut [T], usize),
+        scratch: &mut InverseTransformAddScratch,
+    ) -> Option<&'static str> {
+        let mut route = None;
+        self.add_observed(backend, coeffs, dequant, dst, scratch, |id| {
+            route = Some(id);
+        })
+        .then_some(route)
+        .flatten()
+    }
+
+    #[cfg(feature = "test-oracle")]
+    #[doc(hidden)]
+    /// Adds the transform through the shared SIMD path for fixture comparisons.
+    pub fn add_shared_for_fixture<T: ReconSample>(
+        self,
+        backend: SimdBackend,
+        coefficients: &[i32],
+        (dequant, depth): (Option<FlatDequant>, BitDepth),
+        (dst, stride): (&mut [T], usize),
+        scratch: &mut InverseTransformAddScratch,
+    ) -> bool {
+        self.fits(dst.len(), stride)
+            && self.run_add(
+                backend,
+                self.transform8(dequant, depth),
+                (coefficients, self.w(), false),
+                dst,
+                stride,
+                scratch,
+            )
+    }
+
+    #[inline]
+    fn add_observed<T: ReconSample>(
+        self,
+        backend: SimdBackend,
+        coeffs: &[i32],
+        (dequant, bit_depth): (Option<FlatDequant>, BitDepth),
+        (dst, stride): (&mut [T], usize),
+        scratch: &mut InverseTransformAddScratch,
+        mut observe: impl FnMut(&'static str),
     ) -> bool {
         let (w, h) = (self.w(), self.h());
         if !self.fits(dst.len(), stride) || coeffs.len() > w * h {
@@ -417,7 +470,15 @@ impl InverseTransformAdd {
         #[cfg(target_arch = "x86_64")]
         if let (Some(token), Some(dst)) = (backend.avx2_token(), T::u16_slice_mut(&mut *dst)) {
             let block = (dst, stride, bit_depth);
-            if avx2::transform_words(token, &self, dequant, coeffs, false, block, &mut scratch[0]) {
+            if avx2::transform_words(
+                token,
+                &self,
+                dequant,
+                coeffs,
+                false,
+                block,
+                (&mut scratch[0], &mut observe),
+            ) {
                 return true;
             }
         }
@@ -425,19 +486,35 @@ impl InverseTransformAdd {
         if let (Some(token), Some(words)) = (backend.neon_token(), T::u16_slice_mut(&mut *dst)) {
             if let Some(residual) = self.flat_residual(coeffs, dequant, bit_depth) {
                 neon::add_flat_words(token, self, residual, (words, stride, bit_depth));
+                observe("neon-word-dc");
                 return true;
             }
             let (input, block) = ((coeffs, w, dequant), (words, stride, bit_depth));
             let Err(coded) = neon::add_words(token, self, input, block, &mut scratch[1]) else {
+                observe(if coeffs.is_empty() {
+                    "neon-word-zero"
+                } else if w * h <= 32 {
+                    "neon-word-small"
+                } else if w == 8 && h == 8 {
+                    "neon-word-block8"
+                } else {
+                    "neon-word-staged"
+                });
                 return true;
             };
             if coded > 0 {
                 neon::wide_rows(token, self, coded, scratch, bit_depth);
+                observe("neon-wide-rows-shared-columns");
+            } else {
+                observe("neon-word-decline-shared");
             }
             let t = self.transform8(dequant, bit_depth);
             return self.run_add(backend, t, (coeffs, w, coded > 0), dst, stride, scratch);
         }
         let Some(dst) = T::u8_slice_mut(dst).filter(|_| bit_depth == BitDepth::Eight) else {
+            if backend.kind() != splot_core::simd::SelectedBackend::Avx2 {
+                observe("shared-word-add");
+            }
             return self.run_add(
                 backend,
                 self.transform8(dequant, bit_depth),
@@ -450,25 +527,47 @@ impl InverseTransformAdd {
         #[cfg(target_arch = "x86_64")]
         if let Some(token) = backend.avx2_token() {
             let sink = avx2::Sink::Add { dst, stride };
-            avx2::transform(token, &self, dequant, coeffs, false, sink, &mut scratch[0]);
+            avx2::transform(
+                token,
+                &self,
+                dequant,
+                coeffs,
+                false,
+                sink,
+                (&mut scratch[0], &mut observe),
+            );
             return true;
         }
         #[cfg(target_arch = "aarch64")]
         if let Some(token) = backend.neon_token() {
             match coeffs {
-                [] => {}
-                &[dc] if self.flat => neon::add_flat(token, self, (dc, dequant), (dst, stride)),
-                _ if w * h <= 32 => neon::add_small(token, self, (coeffs, dequant), (dst, stride)),
-                _ => neon::add(
-                    token,
-                    self,
-                    (coeffs, w, dequant),
-                    (dst, stride),
-                    &mut scratch[0],
-                ),
+                [] => observe("neon-byte-zero"),
+                &[dc] if self.flat => {
+                    neon::add_flat(token, self, (dc, dequant), (dst, stride));
+                    observe("neon-byte-dc");
+                }
+                _ if w * h <= 32 => {
+                    neon::add_small(token, self, (coeffs, dequant), (dst, stride));
+                    observe("neon-byte-small");
+                }
+                _ => {
+                    neon::add(
+                        token,
+                        self,
+                        (coeffs, w, dequant),
+                        (dst, stride),
+                        &mut scratch[0],
+                    );
+                    observe(if w == 8 && h == 8 {
+                        "neon-byte-block8"
+                    } else {
+                        "neon-byte-staged"
+                    });
+                }
             }
             return true;
         }
+        observe("shared-byte-add");
         self.run_add(
             backend,
             self.transform8(dequant, bit_depth),
@@ -588,18 +687,78 @@ impl InverseTransformAdd {
         (dst, stride): (&mut [T], usize),
         scratch: &mut InverseTransformAddScratch,
     ) -> crate::Result<bool> {
+        self.add_secondary_observed(
+            backend,
+            kernels,
+            (quantizers, secondary),
+            quant,
+            dequant,
+            (dst, stride),
+            scratch,
+            |_| {},
+        )
+    }
+
+    #[cfg(feature = "test-oracle")]
+    #[doc(hidden)]
+    /// Adds the secondary and primary transforms and reports the executed routes.
+    ///
+    /// # Errors
+    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::too_many_arguments)]
+    pub fn add_secondary_route<T: ReconSample>(
+        self,
+        backend: SimdBackend,
+        kernels: crate::KernelSelection,
+        setup: ((u32, u32, u32), &SecondaryInverseTransform),
+        quant: SecondaryQuant<'_>,
+        dequant: &mut [i32],
+        dst: (&mut [T], usize),
+        scratch: &mut InverseTransformAddScratch,
+    ) -> crate::Result<Vec<&'static str>> {
+        let mut routes = Vec::new();
+        if self.add_secondary_observed(
+            backend,
+            kernels,
+            setup,
+            quant,
+            dequant,
+            dst,
+            scratch,
+            |route| routes.push(route),
+        )? {
+            Ok(routes)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    #[inline]
+    fn add_secondary_observed<T: ReconSample>(
+        self,
+        backend: SimdBackend,
+        kernels: crate::KernelSelection,
+        (quantizers, secondary): ((u32, u32, u32), &SecondaryInverseTransform),
+        quant: SecondaryQuant<'_>,
+        dequant: &mut [i32],
+        (dst, stride): (&mut [T], usize),
+        scratch: &mut InverseTransformAddScratch,
+        mut observe: impl FnMut(&'static str),
+    ) -> crate::Result<bool> {
         let bit_depth = secondary.bit_depth;
         if self.w_log2 >= 4
             && self.fits(dst.len(), stride)
             && let Some(rows) = dequant.first_chunk_mut::<64>()
         {
-            let len = secondary_inverse_transform_quant_with(
+            let len = secondary_quant_observed(
                 backend,
                 kernels,
                 quant,
                 quantizers,
                 secondary,
                 SecondaryOutput::Rows8(rows),
+                &mut observe,
             )?;
             #[cfg(target_arch = "x86_64")]
             if let (Some(token), Some(dst), BitDepth::Eight) =
@@ -614,7 +773,7 @@ impl InverseTransformAdd {
                     &rows[..len],
                     true,
                     sink,
-                    &mut scratch[0],
+                    (&mut scratch[0], &mut observe),
                 );
                 return Ok(true);
             }
@@ -630,7 +789,7 @@ impl InverseTransformAdd {
                     &rows[..len],
                     true,
                     block,
-                    &mut scratch[0],
+                    (&mut scratch[0], &mut observe),
                 ) {
                     return Ok(true);
                 }
@@ -643,6 +802,7 @@ impl InverseTransformAdd {
                     let scratch = &mut scratch[0];
                     neon::add(token, self, (&rows[..len], 8, None), (dst, stride), scratch);
                 }
+                observe("neon-byte-rows8");
                 return Ok(true);
             }
             let t = self.transform8(None, bit_depth);
@@ -651,31 +811,37 @@ impl InverseTransformAdd {
             {
                 let (input, block) = ((&rows[..len], 8, None), (words, stride, bit_depth));
                 let Err(coded) = neon::add_words(token, self, input, block, &mut scratch[1]) else {
+                    observe("neon-word-rows8");
                     return Ok(true);
                 };
                 if coded > 0 {
                     neon::wide_rows(token, self, coded, scratch, bit_depth);
+                    observe("neon-wide-rows-shared-columns");
+                } else {
+                    observe("neon-word-decline-shared");
                 }
                 let input = (&rows[..len], 8, coded > 0);
                 return Ok(self.run_add(backend, t, input, dst, stride, scratch));
             }
+            observe("shared-rows8-add");
             return Ok(self.run_add(backend, t, (&rows[..len], 8, false), dst, stride, scratch));
         }
-        let coded = secondary_inverse_transform_quant_with(
+        let coded = secondary_quant_observed(
             backend,
             kernels,
             quant,
             quantizers,
             secondary,
             SecondaryOutput::Full(dequant),
+            &mut observe,
         )?;
-        Ok(self.add_with(
+        Ok(self.add_observed(
             backend,
             &dequant[..coded],
             (None, bit_depth),
-            dst,
-            stride,
+            (dst, stride),
             scratch,
+            observe,
         ))
     }
 
@@ -778,6 +944,7 @@ pub(crate) fn inverse_transform_2d_8bit_with(
     dequant: &[i32],
     residual: &mut [i32],
     scratch: &mut [i32; 32 * 32],
+    mut observe: impl FnMut(&'static str),
 ) -> bool {
     if residual.len() != t.w * t.h || dequant.len() > t.w * t.h {
         return false;
@@ -795,7 +962,15 @@ pub(crate) fn inverse_transform_2d_8bit_with(
         .filter(|s| s.w() == t.w && s.h() == t.h)
     {
         let sink = avx2::Sink::Residual(residual);
-        avx2::transform(token, &shape, t.dequant, dequant, false, sink, scratch);
+        avx2::transform(
+            token,
+            &shape,
+            t.dequant,
+            dequant,
+            false,
+            sink,
+            (scratch, observe),
+        );
         return true;
     }
     #[cfg(target_arch = "aarch64")]
@@ -809,17 +984,30 @@ pub(crate) fn inverse_transform_2d_8bit_with(
             t.rescale,
         )
         .filter(|s| s.w() == t.w && s.h() == t.h)
-        && neon::residual(
+    {
+        if neon::residual(
             token,
             shape,
             (dequant, t.dequant),
             residual,
             t.bit_depth,
             scratch,
-        )
-    {
-        return true;
+        ) {
+            observe(if dequant.is_empty() {
+                "neon-residual-zero"
+            } else if t.w * t.h <= 32 {
+                "neon-residual-small"
+            } else if t.w == 8 && t.h == 8 {
+                "neon-residual-block8"
+            } else {
+                "neon-residual-staged"
+            });
+            return true;
+        }
+        observe("neon-residual-decline-shared");
+        return run::<true>(backend, t, (dequant, t.w, false), residual, scratch);
     }
+    observe("shared-residual");
     run::<true>(backend, t, (dequant, t.w, false), residual, scratch)
 }
 

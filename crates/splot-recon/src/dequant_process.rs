@@ -18,6 +18,8 @@ use crate::{BitDepth, ReconError, Result};
 
 mod cctx;
 
+#[cfg(feature = "test-oracle")]
+pub use cctx::reference_cctx_pair;
 pub use cctx::{CCTX_MTX, dequantize_cctx_pair_with};
 
 const MAX_DEQUANT_DIM: usize = 32;
@@ -378,6 +380,34 @@ pub fn qm_weighted_quantizer(q: u32, m: i32) -> u32 {
     rounded.clamp(0, i64::from(u32::MAX)) as u32
 }
 
+#[cfg(any(test, feature = "test-oracle"))]
+#[doc(hidden)]
+/// Computes the scalar dequantization reference for the supplied coefficient prefix.
+///
+/// # Errors
+/// Returns an error when the quantization matrix does not cover the prefix.
+pub fn reference_dequantize(p: &DequantBlockParams, quant: &[i32]) -> Result<Vec<i32>> {
+    let (tw, th) = (p.tx_width, p.tx_height);
+    quant
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let base_q = if i == 0 { p.dc_quant } else { p.ac_quant };
+            let q2 = match &p.qm {
+                Some(qm) => {
+                    let m = match &qm.user {
+                        Some(u) => user_quantization_matrix_weight(u, i / tw, i % tw, tw, th)?,
+                        None => quantization_matrix_weight(qm, i / tw, i % tw, tw, th)?,
+                    };
+                    qm_weighted_quantizer(base_q, m)
+                }
+                None => base_q,
+            };
+            Ok(dequant_coefficient(c, q2, p.dq_denom, p.bit_depth))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use splot_tables::tables::quantizer::QM_OFFSET;
@@ -394,28 +424,6 @@ mod tests {
             bit_depth: BitDepth::Eight,
             qm: None,
         }
-    }
-
-    pub(super) fn reference_dequantize(p: &DequantBlockParams, quant: &[i32]) -> Result<Vec<i32>> {
-        let (tw, th) = (p.tx_width, p.tx_height);
-        quant
-            .iter()
-            .enumerate()
-            .map(|(i, &c)| {
-                let base_q = if i == 0 { p.dc_quant } else { p.ac_quant };
-                let q2 = match &p.qm {
-                    Some(qm) => {
-                        let m = match &qm.user {
-                            Some(u) => user_quantization_matrix_weight(u, i / tw, i % tw, tw, th)?,
-                            None => quantization_matrix_weight(qm, i / tw, i % tw, tw, th)?,
-                        };
-                        qm_weighted_quantizer(base_q, m)
-                    }
-                    None => base_q,
-                };
-                Ok(dequant_coefficient(c, q2, p.dq_denom, p.bit_depth))
-            })
-            .collect()
     }
 
     #[test]

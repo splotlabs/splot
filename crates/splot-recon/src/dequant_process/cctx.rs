@@ -118,22 +118,28 @@ fn clamp_bound(params: &DequantBlockParams) -> i32 {
     1 << (7 + u32::from(params.bit_depth.bits()))
 }
 
+#[cfg(any(test, feature = "test-oracle"))]
+#[must_use]
+/// The scalar § 7.14.6 rotation of one dequantized pair: the oracle of
+/// the lane kernel.
+pub fn reference_cctx_pair(
+    u: i32,
+    v: i32,
+    [cos, sin]: [i32; 2],
+    bit_depth: crate::BitDepth,
+) -> [i32; 2] {
+    let bound = 1i32 << (u32::from(bit_depth.bits()) + 7);
+    [u * cos - v * sin, u * sin + v * cos]
+        .map(|sum| crate::math::round2_signed_i32(sum, CCTX_PREC_BITS).clamp(-bound, bound - 1))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::tests::reference_dequantize;
+    use super::super::reference_dequantize;
     use super::super::{QmDequant, QmUserPlane};
     use super::*;
     use crate::BitDepth;
-    use crate::math::round2_signed_i32;
     use splot_core::simd::{SimdPolicy, resolve_backend};
-
-    /// The scalar § 7.14.6 rotation of one dequantized pair: the oracle of
-    /// [`pair_groups`].
-    fn rotate_pair(u: i32, v: i32, [cos, sin]: [i32; 2], bit_depth: BitDepth) -> [i32; 2] {
-        let bound = 1i32 << (u32::from(bit_depth.bits()) + 7);
-        [u * cos - v * sin, u * sin + v * cos]
-            .map(|sum| round2_signed_i32(sum, CCTX_PREC_BITS).clamp(-bound, bound - 1))
-    }
 
     fn pair<'a>(
         params: [&'a DequantBlockParams; 2],
@@ -215,7 +221,8 @@ mod tests {
                         let (mut want_u, mut want_v) =
                             (vec![i32::MAX; samples], vec![i32::MIN; samples]);
                         for (index, (&u, &v)) in u_dequant.iter().zip(&v_dequant).enumerate() {
-                            [want_u[index], want_v[index]] = rotate_pair(u, v, rotation, bit_depth);
+                            [want_u[index], want_v[index]] =
+                                reference_cctx_pair(u, v, rotation, bit_depth);
                         }
 
                         let (mut u_out, mut v_out) =
@@ -260,7 +267,7 @@ mod tests {
                         [&mut u_out, &mut v_out],
                     )
                     .unwrap();
-                    let [want_u, want_v] = rotate_pair(u, v, rotation, bit_depth);
+                    let [want_u, want_v] = reference_cctx_pair(u, v, rotation, bit_depth);
                     assert_eq!((u_out, v_out), ([want_u; 16], [want_v; 16]));
                     assert!(
                         [want_u, want_v]

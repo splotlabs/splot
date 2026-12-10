@@ -171,7 +171,13 @@ pub(crate) fn secondary_inverse_transform_prefix_with(
         }
     }
     Ok(transform_into_with(
-        backend, kernels, &coefs, params, dequant, coded,
+        backend,
+        kernels,
+        &coefs,
+        params,
+        dequant,
+        coded,
+        |_| {},
     ))
 }
 
@@ -198,6 +204,19 @@ pub(crate) fn secondary_inverse_transform_quant_with(
     params: &SecondaryInverseTransform,
     dequant: SecondaryOutput<'_>,
 ) -> Result<usize> {
+    secondary_quant_observed(backend, kernels, quant, quantizers, params, dequant, |_| {})
+}
+
+#[inline]
+pub(crate) fn secondary_quant_observed(
+    backend: SimdBackend,
+    kernels: KernelSelection,
+    quant: SecondaryQuant<'_>,
+    quantizers: (u32, u32, u32),
+    params: &SecondaryInverseTransform,
+    dequant: SecondaryOutput<'_>,
+    observe: impl FnMut(&'static str),
+) -> Result<usize> {
     let (len, output_params, dst) = match dequant {
         SecondaryOutput::Full(dst) => (dst.len(), *params, dst),
         SecondaryOutput::Rows8(rows) => {
@@ -221,6 +240,7 @@ pub(crate) fn secondary_inverse_transform_quant_with(
         &output_params,
         dst,
         0,
+        observe,
     ))
 }
 
@@ -244,6 +264,33 @@ pub fn secondary_inverse_transform_scan_with(
         params,
         SecondaryOutput::Full(out),
     )
+}
+
+#[cfg(feature = "test-oracle")]
+#[doc(hidden)]
+/// Applies the scan transform and reports the executed sum route.
+///
+/// # Errors
+/// Returns an error on invalid parameters, geometry, or storage.
+pub fn secondary_scan_route(
+    backend: SimdBackend,
+    kernels: KernelSelection,
+    quant: &[i32],
+    quantizers: (u32, u32, u32),
+    params: &SecondaryInverseTransform,
+    dst: &mut [i32],
+) -> Result<&'static str> {
+    let mut route = "unknown";
+    secondary_quant_observed(
+        backend,
+        kernels,
+        SecondaryQuant::Scan(quant),
+        quantizers,
+        params,
+        SecondaryOutput::Full(dst),
+        |id| route = id,
+    )?;
+    Ok(route)
 }
 
 #[inline]
@@ -290,23 +337,38 @@ fn ist_8x8_simd<S: Simd>(
     wide: bool,
     bound: i32,
     (w, len): (usize, usize),
-    dequant: &mut [i32],
+    (dequant, mut observe): (&mut [i32], impl FnMut(&'static str)),
 ) {
     let zero = i32x8::splat(simd, 0);
     let mut sums = [zero; 6];
     let rows = if let Some(kernel) = kernel {
         #[cfg(target_arch = "x86_64")]
         if let Some(wide_kernels) = kernels.wide() {
+            observe(if wide {
+                "large-avx512-wide"
+            } else {
+                "large-avx512-packed"
+            });
             let lanes = (wide_kernels.ist_8x8_sums)(&kernel.pairs, coefs, wide);
             for (sum, lanes) in sums.iter_mut().zip(lanes.as_chunks::<8>().0) {
                 *sum = i32x8::from_slice(simd, lanes);
             }
         } else {
+            observe(if wide {
+                "large-shared-wide"
+            } else {
+                "large-shared-packed"
+            });
             accumulate_kernel_pairs(simd, &kernel.pairs, coefs, wide, &mut sums);
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
             let _ = kernels;
+            observe(if wide {
+                "large-shared-wide"
+            } else {
+                "large-shared-packed"
+            });
             accumulate_kernel_pairs(simd, &kernel.pairs, coefs, wide, &mut sums);
         }
         raster_rows(simd, kernel.layout, sums.map(|s| clip(simd, s, bound)))
@@ -436,6 +498,7 @@ fn transform_into_with(
     params: &SecondaryInverseTransform,
     dequant: &mut [i32],
     coded: usize,
+    mut observe: impl FnMut(&'static str),
 ) -> usize {
     let SecondaryInverseTransform {
         w,
@@ -471,10 +534,15 @@ fn transform_into_with(
             .and_then(|sets| sets.get(kernel))
             .and_then(|set| set.get(stx));
         splot_core::with_simd!(backend, simd => {
-            ist_8x8_simd(simd, kernels, kernel, coefs, wide, bound, (w, len), dequant);
+            ist_8x8_simd(simd, kernels, kernel, coefs, wide, bound, (w, len), (dequant, observe));
         });
         return len;
     }
+    observe(if wide {
+        "small-shared-wide"
+    } else {
+        "small-shared-packed"
+    });
     let clipped = splot_core::with_simd!(backend, simd => {
         ist_4x4_simd(simd, kernel, stx, coefs, wide, bound)
     });
@@ -727,10 +795,68 @@ const fn is_valid_side(side: usize) -> bool {
 #[path = "secondary_transform_wide_tests.rs"]
 mod wide_tests;
 
+#[cfg(any(test, feature = "test-oracle"))]
+#[doc(hidden)]
+/// Computes the secondary transform with scalar sums and the original tables.
+///
+/// # Errors
+/// Returns an error if the scan rejects the shape.
+///
+/// # Panics
+/// Panics if the fixture does not supply valid parameters and a full block.
+#[expect(clippy::many_single_char_names)]
+pub fn reference_secondary_transform(
+    dequant: &mut [i32],
+    p: &SecondaryInverseTransform,
+) -> Result<()> {
+    let large = p.w >= 8 && p.h >= 8;
+    let (kw, sbwl, sw) = if large {
+        (IST_8X8_WIDTH, 3u32, 8usize)
+    } else {
+        (IST_4X4_WIDTH, 2u32, 4usize)
+    };
+    let scan = crate::coefficient_scan::coefficient_scan_slice(p.w, p.h, p.primary_scan_class)?;
+    let coefs: Vec<i64> = scan[..p.n]
+        .iter()
+        .map(|&pos| i64::from(dequant[pos as usize]))
+        .collect();
+    dequant.fill(0);
+    let (stx, bound) = (
+        p.sec_tx_type - 1,
+        1i64 << (u32::from(p.bit_depth.bits()) + 7),
+    );
+    for i in 0..kw {
+        let t: i64 = coefs
+            .iter()
+            .enumerate()
+            .map(|(j, &c)| {
+                c * i64::from(if large {
+                    IST_8X8_KERNEL[p.kernel][stx][j][i]
+                } else {
+                    IST_4X4_KERNEL[p.kernel][stx][j][i]
+                })
+            })
+            .sum();
+        let mag = (t.unsigned_abs() + 64) >> 7;
+        let v = (if t < 0 { -(mag as i64) } else { mag as i64 }).clamp(-bound, bound - 1) as i32;
+        let pos = if large {
+            STX_SCAN_ORDER_8X8[STX_SCAN_MAP[p.kernel][stx][i] as usize]
+        } else {
+            STX_SCAN_ORDER_4X4[i]
+        };
+        let (x, y) = (pos & (sw - 1), pos >> sbwl);
+        dequant[if p.transpose {
+            x * p.w + y
+        } else {
+            y * p.w + x
+        }] = v;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coefficient_scan::coefficient_scan_order;
 
     fn mk(
         w: usize,
@@ -752,58 +878,10 @@ mod tests {
         }
     }
 
-    #[expect(clippy::many_single_char_names)]
-    fn reference(dequant: &mut [i32], p: &SecondaryInverseTransform) {
-        let large = p.w >= 8 && p.h >= 8;
-        let (kw, sbwl, sw) = if large {
-            (IST_8X8_WIDTH, 3u32, 8usize)
-        } else {
-            (IST_4X4_WIDTH, 2u32, 4usize)
-        };
-        let mut scan = [0u16; 32 * 32];
-        coefficient_scan_order(p.w, p.h, p.primary_scan_class, &mut scan[..p.w * p.h]).unwrap();
-        let coefs: Vec<i64> = scan[..p.n]
-            .iter()
-            .map(|&pos| i64::from(dequant[pos as usize]))
-            .collect();
-        dequant.fill(0);
-        let (stx, bound) = (
-            p.sec_tx_type - 1,
-            1i64 << (u32::from(p.bit_depth.bits()) + 7),
-        );
-        for i in 0..kw {
-            let t: i64 = coefs
-                .iter()
-                .enumerate()
-                .map(|(j, &c)| {
-                    c * i64::from(if large {
-                        IST_8X8_KERNEL[p.kernel][stx][j][i]
-                    } else {
-                        IST_4X4_KERNEL[p.kernel][stx][j][i]
-                    })
-                })
-                .sum();
-            let mag = (t.unsigned_abs() + 64) >> 7;
-            let v =
-                (if t < 0 { -(mag as i64) } else { mag as i64 }).clamp(-bound, bound - 1) as i32;
-            let pos = if large {
-                STX_SCAN_ORDER_8X8[STX_SCAN_MAP[p.kernel][stx][i] as usize]
-            } else {
-                STX_SCAN_ORDER_4X4[i]
-            };
-            let (x, y) = (pos & (sw - 1), pos >> sbwl);
-            dequant[if p.transpose {
-                x * p.w + y
-            } else {
-                y * p.w + x
-            }] = v;
-        }
-    }
-
     fn check_ref<const N: usize>(base: [i32; N], p: &SecondaryInverseTransform) {
         let (mut got, mut exp) = (base, base);
         secondary_inverse_transform(&mut got, p).unwrap();
-        reference(&mut exp, p);
+        reference_secondary_transform(&mut exp, p).unwrap();
         assert_eq!(got, exp);
     }
 
