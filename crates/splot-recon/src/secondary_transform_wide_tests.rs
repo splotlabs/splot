@@ -95,3 +95,39 @@ fn measure_wide_secondary_sums() {
         }
     }
 }
+
+impl crate::wide_kernels::catalog::RegisteredFixture for crate::wide_kernels::IstSumsFn {
+    fn cases(row: &crate::wide_kernels::catalog::Row, entry: Option<Self>) {
+        let pairs = &IST_8X8_PACKED[0][0][0].pairs;
+        for wide in [false, true] {
+            let coefs = coefs(32, wide, 1);
+            let input = crate::kernel_timing::fingerprint(
+                pairs
+                    .iter()
+                    .flatten()
+                    .flat_map(|v| v.to_le_bytes())
+                    .chain(coefs.iter().flat_map(|v| v.to_le_bytes())),
+            );
+            let expected: [i32; IST_8X8_WIDTH] = core::array::from_fn(|column| {
+                pairs
+                    .iter()
+                    .zip(coefs.chunks_exact(2))
+                    .map(|(pair, c)| {
+                        i32::from(pair[2 * column]) * c[0] + i32::from(pair[2 * column + 1]) * c[1]
+                    })
+                    .sum()
+            });
+            let shape = if wide { "wide" } else { "i16" };
+            let layout = format!(
+                r#""sample_type":"i32","shape":[32,48],"wide_coefficients":{wide},"outputs_per_call":48"#
+            );
+            let coefs = &coefs[..];
+            splot_core::with_simd!(row.backend(), simd => row.compare(
+                (shape, &layout), input, (),
+                |()| narrow_sums(simd, pairs, black_box(coefs), wide),
+                entry.map(|f| move |(): &mut ()| f(pairs, black_box(coefs), wide)),
+                |(), sums| assert_eq!(sums, expected),
+            ));
+        }
+    }
+}

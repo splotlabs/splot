@@ -83,3 +83,40 @@ fn measure_wide_palette_blocks() {
         bench::<u16>(10, len);
     }
 }
+
+impl<P: PaletteSample + crate::ReconSample + Eq + core::fmt::Debug>
+    crate::wide_kernels::catalog::RegisteredFixture for crate::wide_kernels::PaletteFn<P>
+{
+    fn cases(row: &crate::wide_kernels::catalog::Row, entry: Option<Self>) {
+        let words = P::MAX_VALUE > 255;
+        let (low, high) = tables(&COLORS);
+        let high = words.then_some(high);
+        let indices = map(128, 8);
+        let input = crate::kernel_timing::fingerprint(
+            indices
+                .iter()
+                .copied()
+                .chain(low)
+                .chain(high.into_iter().flatten()),
+        );
+        let initial = [P::try_from_u16(P::MAX_VALUE).unwrap(); 130];
+        let mut expected = initial;
+        for (dst, &index) in expected[1..129].iter_mut().zip(&indices) {
+            let color = COLORS[usize::from(index)];
+            *dst = P::try_from_u16(if words { color } else { color & 255 }).unwrap();
+        }
+        let layout = format!(
+            r#""sample_type":"{}","bit_depth":{},"shape":[128],"destination_offset":1,"destination_length":130,"guard":{},"pixels_per_call":128"#,
+            P::TYPE_NAME,
+            if words { 10 } else { 8 },
+            P::MAX_VALUE
+        );
+        let map = indices.as_slice();
+        splot_core::with_simd!(row.backend(), simd => row.compare(
+            ("128", &layout), input, initial,
+            |out| palette_lanes(simd, low, high, black_box(map), &mut out[1..129]),
+            entry.map(|f| move |out: &mut [P; 130]| f(low, high, black_box(map), &mut out[1..129])),
+            |out, max| {assert_eq!(out, &expected); assert_eq!(max, 7)},
+        ));
+    }
+}

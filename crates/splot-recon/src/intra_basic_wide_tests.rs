@@ -106,3 +106,42 @@ fn measure_wide_paeth_blocks() {
         bench::<u16>(10, log2_width, log2_height);
     }
 }
+
+impl<O: IntraLaneSample + Eq + core::fmt::Debug> crate::wide_kernels::catalog::RegisteredFixture
+    for crate::wide_kernels::PaethFn<O>
+{
+    fn cases(row: &crate::wide_kernels::catalog::Row, entry: Option<Self>) {
+        use crate::kernel_timing::fingerprint;
+        let size = IntraRectBlockSize::new(5, 3).unwrap();
+        let depth = if O::MAX_VALUE == 255 { 8 } else { 10 };
+        let (left, above, corner) = inputs::<O>(32, (1 << depth) - 1);
+        let edges = (&left[..8], above.as_slice(), corner);
+        let input = fingerprint(
+            edges
+                .0
+                .iter()
+                .chain(edges.1)
+                .flat_map(|x| x.to_u16().to_le_bytes())
+                .chain(corner.to_le_bytes()),
+        );
+        let guard = O::from_lane(O::MAX_VALUE);
+        let initial = [guard; 2 + 35 * 8];
+        let mut expected = initial;
+        for (r, &left) in edges.0.iter().enumerate() {
+            for (c, &above) in edges.1.iter().enumerate() {
+                expected[1 + 35 * r + c] = predict_paeth_sample(left, above, O::from_lane(corner));
+            }
+        }
+        let layout = format!(
+            r#""sample_type":"{}","bit_depth":{depth},"shape":[32,8],"destination_stride":35,"destination_offset":1,"destination_length":282,"guard":{},"pixels_per_call":256"#,
+            O::TYPE_NAME,
+            O::MAX_VALUE
+        );
+        splot_core::with_simd!(row.backend(), simd => row.compare(
+            ("32x8", &layout), input, initial,
+            |out| { let (l, a, c) = black_box(edges); paeth_rows(simd, size, l, a, c, &mut out[1..], 35) },
+            entry.map(|f| move |out: &mut [O; 282]| f(size, black_box(edges), &mut out[1..], 35)),
+            |out, ()| assert_eq!(out, &expected),
+        ));
+    }
+}

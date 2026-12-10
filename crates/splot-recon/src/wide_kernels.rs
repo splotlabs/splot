@@ -44,6 +44,13 @@ macro_rules! wide_kernels {
 
         #[cfg(target_arch = "x86_64")]
         impl WideKernels {
+            #[cfg(test)]
+            fn cases(selection: catalog::Selection, wide: Option<&Self>) {
+                $(<$pointer as catalog::RegisteredFixture>::cases(
+                    &catalog::Row { selection, field: stringify!($field) }, wide.map(|set| set.$field)
+                );)*
+            }
+
             /// The set for `token`, bound on first use.
             pub(crate) fn of(token: Avx512) -> &'static Self {
                 static SET: OnceLock<WideKernels> = OnceLock::new();
@@ -192,3 +199,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) mod catalog;
