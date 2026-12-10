@@ -931,11 +931,7 @@ fn kernel_timing_flat() {
                     .iter()
                     .flat_map(|x| x.to_u16().to_le_bytes()),
             ),
-            (
-                &id,
-                KernelSource::generic(backend.kind().as_str()),
-                true,
-            ),
+            (&id, KernelSource::generic(backend.kind().as_str()), true),
             &mut (),
             |()| flat_window::<T, 64, 8>(backend, black_box(plane), (64, 8), (0, 0), (144, 24)),
             |(), got| {
@@ -1010,11 +1006,7 @@ fn measure_padded_flat<
             &label,
             &descriptor,
             fingerprint(pad.iter().flat_map(|x| x.to_le_bytes())),
-            (
-                &id,
-                KernelSource::generic(backend.kind().as_str()),
-                true,
-            ),
+            (&id, KernelSource::generic(backend.kind().as_str()), true),
             &mut (),
             |()| run(),
             |(), got| assert_eq!(got, expected, "{label}"),
@@ -1055,11 +1047,7 @@ fn kernel_timing_chroma_gather() {
                         .flat_map(|x| x.to_u16().to_le_bytes())
                         .chain(pad.iter().flat_map(|x| x.to_le_bytes())),
                 ),
-                (
-                    &id,
-                    KernelSource::generic(backend.kind().as_str()),
-                    true,
-                ),
+                (&id, KernelSource::generic(backend.kind().as_str()), true),
                 &mut pad,
                 |pad| {
                     gather_chroma_pair(backend, black_box(&u), black_box(&v), base, 16, pad)
