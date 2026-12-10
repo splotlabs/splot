@@ -264,6 +264,35 @@ fn chunk_case<S: Simd, const TRACKED: bool>(
                         "{label} projects {i}"
                     );
                     assert_eq!(bits & INTERSECT != 0, intersect, "{label} intersects {i}");
+                    assert_eq!(
+                        bits & OBSERVE != 0,
+                        position.is_some() && x < WIDTH,
+                        "{label} observation {i}"
+                    );
+                    let end = super::super::project_no_constraint(8, mv.row, HEIGHT)
+                        .zip(super::super::project_no_constraint(x, mv.col, WIDTH))
+                        .map(|(y, x)| (y & !(step - 1), x & !(step - 1)));
+                    if let Some((ey, ex)) = end {
+                        assert_eq!(
+                            lane(END_CELL) as usize,
+                            ey * WIDTH + ex,
+                            "{label} end cell {i}"
+                        );
+                    }
+                    assert_eq!(
+                        bits & REVERSE != 0,
+                        end.is_some_and(|(ey, _)| ey / 8 == 1),
+                        "{label} reverse {i}"
+                    );
+                    if let Some((py, px)) = position {
+                        let pad = if step == 1 { 4 } else { 8 };
+                        let (top, left) = (py & !7, px & !7);
+                        let publish = end.is_some_and(|(ey, ex)| {
+                            (top..top + 8).contains(&ey)
+                                && (left.saturating_sub(pad)..left + 8 + pad).contains(&ex)
+                        });
+                        assert_eq!(bits & END_WRITE != 0, publish, "{label} end write {i}");
+                    }
                 }
             }
             assert_eq!(walk, expected_walk, "{label} live lanes");

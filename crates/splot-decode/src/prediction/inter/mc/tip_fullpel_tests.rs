@@ -651,8 +651,18 @@ fn kernel_timing_tip_search_sad() {
                 _ => "neighbor-search",
             };
             let id = format!("tip.search.{method}.{}", backend.kind());
+            let displacement = match case {
+                "center" => "[0,0]",
+                "displaced" => "[1,0]",
+                _ => "null",
+            };
+            let storage = if case == "center" {
+                T::TYPE_NAME
+            } else {
+                "u16"
+            };
             let descriptor = format!(
-                r#"{{"version":1,"operation":"tip.search.{case}","bit_depth":{},"shape":[12,6],"source_stride":16,"candidates":{count},"center":[2,2],"displacement":[1,0],"samples_per_call":{},"parity":true}}"#,
+                r#"{{"version":1,"operation":"tip.search.{case}","bit_depth":{},"shape":[12,6],"source_stride":16,"candidates":{count},"center":[2,2],"displacement":{displacement},"storage":"{storage}","samples_per_call":{},"parity":true}}"#,
                 depth.bits(),
                 72 * count
             );
