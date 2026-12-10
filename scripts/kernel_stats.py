@@ -67,8 +67,10 @@ def same_implementation(before, after):
         return False
     if before["production_dispatch"] != after["production_dispatch"]:
         return False
-    return (before["resolved_backend"] == after["resolved_backend"]
-            or (implementation == "copy-only" and before["production_dispatch"] is False))
+    if before["resolved_backend"] == after["resolved_backend"]:
+        return True
+    return before["production_dispatch"] is False and (
+        implementation == "copy-only" or before.get("implementation_kind") in ("generic-simd", "native-simd"))
 
 
 def percentile(values, fraction):

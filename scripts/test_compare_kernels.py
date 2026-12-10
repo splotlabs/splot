@@ -79,6 +79,38 @@ class PairedTimingTests(unittest.TestCase):
             self.assertFalse(same_implementation(native, other))
         self.assertTrue(same_implementation(native, native.copy()))
 
+    def test_direct_paeth_body_is_a_control_across_policies(self):
+        workload = "wide/paeth_u8/32x8"
+        before = dict(suite="splot_recon", test="wide_kernels::catalog::kernel_timing_registered_wide",
+                      selector=workload + "/generic", workload_id=workload,
+                      descriptor=dict(version=1, parity=True, sample_type="u8", bit_depth=8, shape=[32, 8],
+                                      destination_stride=35, destination_offset=1, destination_length=282,
+                                      guard=255, pixels_per_call=256),
+                      input_fingerprint="fnv1a64:fd408a7f9cf22382", requested_policy="avx2", resolved_backend="avx2",
+                      implementation="wide.paeth_u8.generic.avx2", implementation_kind="generic-simd",
+                      implementation_isa="avx2", production_dispatch=False)
+        after = dict(before, requested_policy="avx512", resolved_backend="avx512")
+        same = same_implementation(before, after)
+        rows = observations(lambda _r, _p, side, _pos: (100, 80, 100)[side])
+        for row in rows:
+            contract = after if row["side"] == "after" else before
+            row.update(case=workload, selector=contract["selector"], contract=contract, same_implementation=same)
+        self.assertEqual(summarize(rows, True, 6, 2)[0]["verdict"], "control")
+
+    def test_policy_change_requires_a_bound_simd_body(self):
+        before = dict(observations(lambda *_: 100)[0]["contract"], requested_policy="avx2",
+                      resolved_backend="avx2", implementation_isa="avx2")
+        for fields, expected in (
+            ({"implementation_kind": "native-simd"}, True),
+            ({"production_dispatch": True}, False),
+            ({"implementation_kind": "composite", "implementation_isa": None}, False),
+            ({"implementation_kind": "unknown", "implementation_isa": None}, False),
+        ):
+            with self.subTest(fields=fields):
+                identity = dict(before, **fields)
+                after = dict(identity, requested_policy="avx512", resolved_backend="avx512")
+                self.assertEqual(same_implementation(identity, after), expected)
+
     def test_unknown_source_limits_verdict_to_same_named_operation(self):
         for baseline, candidate, verdict in (
             ("operation", "operation", "gain"),
