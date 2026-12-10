@@ -6,7 +6,7 @@ use super::{
 };
 #[path = "../../src/atlas_nearest_route.rs"]
 mod geometry;
-use geometry::{NearestRoute, nearest_route};
+use geometry::{NearestRoute, ShuffleSetup, nearest_route, shuffle_setup};
 use kernel_timing::{Fixture, checked_case, fingerprint, selected_case};
 
 #[expect(
@@ -72,7 +72,27 @@ pub(super) fn nearest<T: AtlasSample>(
     let implementation = match nearest_route(source_width as u32, width, step) {
         NearestRoute::Copy => "atlas.nearest.native-copy",
         NearestRoute::Unzip => "atlas.nearest.unzip",
-        NearestRoute::Shuffle => "atlas.nearest.shuffle",
+        NearestRoute::Shuffle => {
+            let width = u64::from(width);
+            let delta = u64::from(step) * source_width;
+            let ShuffleSetup {
+                offsets,
+                thresholds,
+                advance,
+                fraction,
+            } = shuffle_setup(width, delta);
+            assert_eq!(advance * width + fraction, 8 * delta);
+            for (lane, (&offset, &threshold)) in offsets.iter().zip(&thresholds).enumerate() {
+                let x = lane as u64 * delta;
+                assert_eq!(u64::from(offset), x / width);
+                assert_eq!(u64::from(threshold), width - x % width);
+            }
+            if fraction == 0 {
+                "atlas.nearest.fixed-shuffle"
+            } else {
+                "atlas.nearest.phase-shuffle"
+            }
+        }
         NearestRoute::Gather => "atlas.nearest.gather-shuffle",
     };
     let expected: Vec<_> = (0..count)

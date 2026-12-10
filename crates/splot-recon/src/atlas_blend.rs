@@ -10,7 +10,7 @@ use crate::{ReconError, ReconSample, Result, intra_dc_math::IntraLaneSample};
 
 #[path = "atlas_nearest_route.rs"]
 mod geometry;
-use geometry::{NearestRoute, nearest_route};
+use geometry::{NearestRoute, ShuffleSetup, nearest_route, shuffle_setup};
 
 /// Samples from the visible part of an alpha plane row.
 #[derive(Clone, Copy, Debug)]
@@ -118,18 +118,7 @@ impl<T: IntraLaneSample> AtlasSample for T {
             } else if route == NearestRoute::Shuffle {
                 let width = u64::from(width);
                 let delta = u64::from(step) * u64::from(source_width);
-                let mut offsets = [0u32; 8];
-                let mut thresholds = [0u32; 8];
-                let (mut advance, mut fraction) = (0u64, 0u64);
-                for (offset, threshold) in offsets.iter_mut().zip(&mut thresholds) {
-                    *offset = advance as u32;
-                    *threshold = (width - fraction) as u32;
-                    fraction += delta;
-                    if fraction >= width {
-                        fraction -= width;
-                        advance += 1;
-                    }
-                }
+                let ShuffleSetup { offsets, thresholds, advance, fraction } = shuffle_setup(width, delta);
                 let offsets = u32x8::load_array(simd, offsets);
                 let thresholds = u32x8::load_array(simd, thresholds);
                 let first = u64::from(first) * u64::from(source_width);
