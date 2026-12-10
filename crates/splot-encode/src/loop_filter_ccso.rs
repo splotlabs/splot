@@ -15,7 +15,7 @@
 use crate::encoder_syntax::{
     CcsoBlockMap, CcsoGrid, EncoderReferences, FrameStart, ccso_offset, ccso_taps, tile_count,
 };
-use splot_core::headers::frame::{CcsoOffsets, CcsoPlaneParams, ccso_quant_step};
+use splot_core::headers::frame::{CcsoOffsets, CcsoPlaneParams, FrameType, ccso_quant_step};
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::symbol::Symbol;
 use splot_core::symbol_encoder::adapt_cdf_u16;
@@ -317,14 +317,17 @@ fn ref_index_bits(input: &CcsoInput<'_>) -> u32 {
     }
 }
 
-/// The [`Reused`] sources of an inter frame with `ccso_reuse`; empty for a
-/// key frame or without it.
+/// The [`Reused`] sources of a regular inter frame with `ccso_reuse`; empty
+/// for intra or switch frames, or without it.
 fn reuse_sources(input: &CcsoInput<'_>, grid: CcsoGrid, planes: usize) -> Result<Reused> {
     let mut reused = Reused {
         sources: Vec::new(),
         triples: Vec::new(),
         rows: Vec::new(),
     };
+    if input.core.frame_type != Some(FrameType::Inter) {
+        return Ok(reused);
+    }
     let (Some(refs), Some(inter)) = (input.reuse, input.core.inter.as_ref()) else {
         return Ok(reused);
     };
@@ -658,10 +661,10 @@ fn header_bits(
     offsets: &[(u8, i32)],
 ) -> Bits {
     let (_, scale, quant) = ladder[variant.candidate];
-    let reuse = if input.core.frame_is_intra == Some(true) {
-        0
-    } else {
+    let reuse = if input.core.frame_type == Some(FrameType::Inter) {
         2
+    } else {
+        0
     };
     let fields = if variant.bo_only {
         1 + 2 + 3

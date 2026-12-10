@@ -330,6 +330,53 @@ fn switch_frames_after_refined_frames_decode_to_the_encoder_recon() {
     }
 }
 
+/// Switch frames in a sequence with `df_sub_pu` and `ccso_reuse` omit
+/// `allow_df_sub_pu` (§ 5.18.5.2) and CCSO reuse flags (§ 5.18.7.12) while
+/// inter frames still use them, and the stream decodes to the encoder recon.
+#[test]
+fn switch_frames_omit_df_sub_pu_and_ccso_reuse() {
+    let tools = [("df_sub_pu", "true"), ("ccso_reuse", "2")];
+    for switch_type in [0, 1, 2] {
+        crate::loop_filter::ccso::FORCE_REUSE.with(|force| force.set(true));
+        let (units, expected, frames) = planned_switch_stream(switch_type, &tools);
+        crate::loop_filter::ccso::FORCE_REUSE.with(|force| force.set(false));
+        assert_same_samples(&decode(&units), &expected, "switch df_sub_pu + ccso_reuse");
+        let switches: Vec<_> = frames
+            .iter()
+            .filter(|(plan, ..)| plan.switch.is_some())
+            .collect();
+        assert!(!switches.is_empty(), "switch_type={switch_type}");
+        for (_, core, ..) in switches {
+            assert_eq!(
+                core.frame_type,
+                Some(splot_core::headers::frame::FrameType::Switch)
+            );
+            assert!(
+                !core
+                    .deblocking_filter_params
+                    .as_ref()
+                    .unwrap()
+                    .allow_df_sub_pu
+            );
+            if let Some(ccso) = core.ccso_params.as_ref() {
+                assert!(
+                    ccso.planes
+                        .iter()
+                        .all(|plane| !plane.reuse_ccso && !plane.sb_reuse_ccso)
+                );
+            }
+        }
+        assert!(frames.iter().any(|(plan, core, ..)| {
+            plan.switch.is_none()
+                && core.ccso_params.as_ref().is_some_and(|ccso| {
+                    ccso.planes
+                        .iter()
+                        .any(|plane| plane.reuse_ccso || plane.sb_reuse_ccso)
+                })
+        }));
+    }
+}
+
 /// After a RAS frame the decoder's buffer holds only the RAS frame and the
 /// key frame (§ 7.23), the RAS frame lists the key frame's long-term id, and
 /// the frames up to the next key frame reference only the key frame, the RAS
