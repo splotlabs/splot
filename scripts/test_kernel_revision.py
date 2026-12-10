@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+from contextlib import redirect_stdout
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -177,6 +179,12 @@ sys.exit(runner.main(Path({str(self.repo)!r}), {{"fixture": "test"}}, build, Non
         self.assertIn("| example | ns/call | 2 | 1 | -50.00% |", markdown)
         self.assertIn("Fixture parity passed", markdown)
         self.assertIn("Mpx/s", markdown)
+        saved = self.root / "summary.md"
+        saved.write_text(markdown)
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            runner.review([self.root])
+        self.assertEqual(stdout.getvalue().encode(), saved.read_bytes())
         (self.root / "raw.jsonl").write_text("{}\n")
         with self.assertRaisesRegex(ValueError, "report digest"):
             runner.load_report(self.root)

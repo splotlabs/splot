@@ -322,9 +322,11 @@ def build_suite(source, suite, test, argv, revision, fingerprint, cache, tempora
 
 def check_builds(before, after):
     for name in ("rustc", "cargo", "profile", "profile_settings", "config_sha256", "lock_sha256",
-                 "environment", "target", "codegen_flags", "features", "dependency_features"):
+                 "environment", "target", "codegen_flags", "features"):
         if before[name] != after[name]:
             raise ValueError(f"The builds differ in {name}. Use comparable build inputs.")
+    if before.get("dependency_features") != after.get("dependency_features"):
+        raise ValueError("The builds differ in dependency features. Use comparable build inputs.")
 
 
 @contextmanager
@@ -492,7 +494,7 @@ def load_report(path):
 def review(paths):
     reports = [load_report(path) for path in paths]
     if len(reports) == 1:
-        print(summary(*reports[0]))
+        print(summary(*reports[0]), end="")
         return
     (first, rows_a), (second, rows_b) = reports
     if not rows_a or not rows_b or first["legacy"] or second["legacy"]:
