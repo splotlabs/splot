@@ -462,21 +462,26 @@ fn kernel_timing_gdf() {
 fn kernel_timing_gdf_tile() {
     bench::tile::<u8>(BitDepth::Eight);
     bench::tile::<u16>(BitDepth::Ten);
-    for width in [2, 4, 64] {
-        measure_source_tile::<u8>(BitDepth::Eight, width);
-        measure_source_tile::<u16>(BitDepth::Ten, width);
+    for (width, clipped) in [(2, false), (4, false), (64, false), (2, true)] {
+        measure_source_tile::<u8>(BitDepth::Eight, width, clipped);
+        measure_source_tile::<u16>(BitDepth::Ten, width, clipped);
     }
 }
 
-fn measure_source_tile<T: ReconSample>(depth: BitDepth, width: usize) {
-    use crate::kernel_timing::measure;
+fn measure_source_tile<T: ReconSample>(depth: BitDepth, width: usize, clipped: bool) {
+    use crate::kernel_timing::{Fixture, checked_case, fingerprint, selected_case};
     use std::hint::black_box;
 
-    let frame_width = width + 16;
-    let frame_height = 24;
+    let suffix = if clipped { "/clipped" } else { "" };
+    let label = format!("gdf/fill-tile/{depth:?}/{width}x2{suffix}");
+    if !selected_case(&label) {
+        return;
+    }
+    let frame_width = if clipped { width } else { width + 16 };
+    let frame_height = if clipped { 2 } else { 24 };
     let block = GdfBlock {
-        x: 8,
-        y: 8,
+        x: if clipped { 0 } else { 8 },
+        y: if clipped { 0 } else { 8 },
         frame_width,
         frame_height,
         base_stride: frame_width,
@@ -500,15 +505,21 @@ fn measure_source_tile<T: ReconSample>(depth: BitDepth, width: usize) {
         .map(|i| T::try_from_u16((i * 73 + i / frame_width) as u16 & depth.max_sample()).unwrap())
         .collect();
     let (cols, rows) = (width + 2 * TAP_REACH, block.height + 2 * TAP_REACH);
-    let (left, top) = (block.x - TAP_REACH, block.y - TAP_REACH);
+    let (left, top) = (
+        block.x as isize - TAP_REACH as isize,
+        block.y as isize - TAP_REACH as isize,
+    );
     let mut output = vec![u16::MAX; rows * simd::TILE_STRIDE];
     let mut expected = output.clone();
     for (y, row) in expected.chunks_exact_mut(simd::TILE_STRIDE).enumerate() {
         for (x, value) in row[..cols].iter_mut().enumerate() {
-            *value = samples[(top + y) * frame_width + left + x].to_u16() << (10 - depth.bits());
+            let sy = (top + y as isize).clamp(0, frame_height as isize - 1) as usize;
+            let sx = (left + x as isize).clamp(0, frame_width as isize - 1) as usize;
+            *value = samples[sy * frame_width + sx].to_u16() << (10 - depth.bits());
         }
     }
-    let backend = crate::kernel_backend::selected_backend().backend();
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let backend = resolved.backend();
     let run = |output: &mut [u16]| {
         let source = black_box(samples.as_slice());
         fill_tile(
@@ -521,10 +532,42 @@ fn measure_source_tile<T: ReconSample>(depth: BitDepth, width: usize) {
         )
         .unwrap()
     };
-    assert_eq!(run(&mut output), (left as isize, top as isize));
-    assert_eq!(output, expected);
-    measure(&format!("gdf/fill-tile/{depth:?}/{width}x2"), || {
-        black_box(run(&mut output));
-    });
-    assert_eq!(output, expected);
+    let descriptor = format!(
+        r#"{{"version":1,"operation":"gdf.fill-tile","bit_depth":{},"shape":[{width},2],"frame":[{frame_width},{frame_height}],"origin":[{left},{top}],"source_stride":{frame_width},"output_stride":{},"stride_unit":"samples","output_extent":[{cols},{rows}],"pattern":"linear-73","clamp":{clipped},"cache_mode":"hot","parity":true,"samples_per_call":{}}}"#,
+        depth.bits(),
+        simd::TILE_STRIDE,
+        rows * cols
+    );
+    let span = if clipped {
+        "padded"
+    } else if cols < 16 {
+        "overlap8"
+    } else {
+        "lanes16"
+    };
+    let id = format!("gdf.fill-tile.{span}.{}.{}", T::TYPE_NAME, backend.kind());
+    let fixture = Fixture {
+        workload_id: &label,
+        descriptor: &descriptor,
+        implementation: &id,
+        input_fingerprint: fingerprint(
+            samples
+                .iter()
+                .flat_map(|x| x.to_u16().to_le_bytes())
+                .chain(output.iter().flat_map(|x| x.to_le_bytes())),
+        ),
+        requested_policy: policy.as_str(),
+        resolved_backend: resolved.name(),
+        production_dispatch: true,
+    };
+    checked_case(
+        &label,
+        &fixture,
+        output.as_mut_slice(),
+        run,
+        |got, origin| {
+            assert_eq!(origin, (left, top));
+            assert_eq!(got, expected);
+        },
+    );
 }

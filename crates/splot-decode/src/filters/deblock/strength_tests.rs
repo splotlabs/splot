@@ -111,24 +111,91 @@ fn lane_strengths_keep_to_15_bits() {
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_strengths() {
-    use crate::kernel_timing::measure;
+    use crate::kernel_timing::{Fixture, checked_case, fingerprint};
     use std::hint::black_box;
 
-    let backend = crate::kernel_backend::selected_backend().backend();
-    for depth in [BitDepth::Eight, BitDepth::Ten] {
+    fn cases<S: Simd>(
+        simd: S,
+        depth: BitDepth,
+        policy: &str,
+        resolved: splot_core::simd::ResolvedBackend,
+    ) {
+        use std::sync::atomic::Ordering;
         let cache = StrengthCache::new(-6, 3, depth);
-        splot_core::with_simd!(backend, simd => {
-            for (name, distinct) in [("cached", 1), ("four", 4), ("distinct", 32)] {
-                let sides: Sides = core::array::from_fn(|side| {
-                    core::array::from_fn(|lane| 20 + ((side * GROUP + lane) % distinct) as u16)
-                });
-                let [curr, prev] = sides.map(|side| u16x16::from_slice(simd, &side));
+        for (name, distinct) in [("cached", 1), ("four", 4), ("distinct", 32)] {
+            let sides: Sides = core::array::from_fn(|side| {
+                core::array::from_fn(|lane| 20 + ((side * GROUP + lane) % distinct) as u16)
+            });
+            let expected = oracle(&cache, sides);
+            let final_qindex = 20 + distinct as u16 - 1;
+            let (q_thr, side) = cache.get(u32::from(final_qindex));
+            let expected_last = (final_qindex, [q_thr as u16, side as u16]);
+            let [curr, prev] = sides.map(|side| u16x16::from_slice(simd, &side));
+            for first in [false, true] {
+                if first && distinct != 1 {
+                    continue;
+                }
+                let suffix = if first { "/first-lookup" } else { "" };
+                let label = format!("deblock/strengths/{depth:?}/{name}{suffix}");
+                let route = if first {
+                    "first-lookup"
+                } else if distinct == 1 {
+                    "last-hit"
+                } else {
+                    "distinct"
+                };
+                let id = format!("deblock.strengths.{route}.{}", resolved.backend().kind());
+                let descriptor = format!(
+                    r#"{{"version":1,"operation":"deblock.strengths","bit_depth":{},"shape":[2,16],"q_delta":-6,"side_delta":3,"distinct_qindexes":{distinct},"first_lookup":{first},"samples_per_call":32,"parity":true}}"#,
+                    depth.bits()
+                );
                 let mut strengths = Strengths::new(&cache);
-                assert_eq!(strengths.of(simd, curr, prev).map(SimdBase::to_array), oracle(&cache, sides));
-                measure(&format!("deblock/strengths/{depth:?}/{name}"), || {
-                    black_box(strengths.of(simd, black_box(curr), black_box(prev)));
-                });
+                if !first {
+                    strengths.last = expected_last;
+                }
+                let initial = strengths.last;
+                let entry = &cache.values[usize::from(sides[0][0])];
+                let packed = entry.load(Ordering::Relaxed);
+                let initial_entry = if first { 0 } else { packed };
+                let fixture = Fixture {
+                    workload_id: &label,
+                    descriptor: &descriptor,
+                    input_fingerprint: fingerprint(
+                        sides
+                            .iter()
+                            .flatten()
+                            .flat_map(|x| x.to_le_bytes())
+                            .chain(initial.0.to_le_bytes())
+                            .chain(initial.1.iter().flat_map(|x| x.to_le_bytes()))
+                            .chain(initial_entry.to_le_bytes()),
+                    ),
+                    implementation: &id,
+                    requested_policy: policy,
+                    resolved_backend: resolved.name(),
+                    production_dispatch: false,
+                };
+                checked_case(
+                    &label,
+                    &fixture,
+                    &mut strengths,
+                    |s| {
+                        if first {
+                            s.last = initial;
+                            entry.store(0, Ordering::Relaxed);
+                        }
+                        s.of(simd, black_box(curr), black_box(prev))
+                    },
+                    |s, got| {
+                        assert_eq!(got.map(SimdBase::to_array), expected, "{label}");
+                        assert_eq!(s.last, expected_last, "{label}");
+                        assert_eq!(entry.load(Ordering::Relaxed), packed, "{label}");
+                    },
+                );
             }
-        });
+        }
+    }
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    for depth in [BitDepth::Eight, BitDepth::Ten] {
+        splot_core::with_simd!(resolved.backend(), simd => cases(simd, depth, policy.as_str(), resolved));
     }
 }

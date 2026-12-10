@@ -110,14 +110,27 @@ struct RowFixture<'a> {
 }
 
 impl RowFixture<'_> {
-    fn measure<const RESET_ONLY: bool>(&self, label: &str, workload: &str, target: bool) {
+    fn measure<const RESET_ONLY: bool, const NARROW: bool>(
+        &self,
+        label: &str,
+        workload: &str,
+        target: bool,
+    ) {
         if !selected_case(label) {
             return;
         }
         let (policy, resolved) = policy_and_backend();
         simd::with_bound_rows(resolved.backend(), target, |implementation, kernel| {
+            let route;
             let implementation = if RESET_ONLY {
                 "copy-only"
+            } else if NARROW {
+                route = format!("gdf.sym-rows-narrow.{implementation}");
+                &route
+            } else if self.pattern == "flat-zero-gradient" {
+                assert!(GdfSymParams::new(&self.block).keeps_flat());
+                route = format!("{implementation}.flat-keep");
+                &route
             } else {
                 implementation
             };
@@ -129,13 +142,28 @@ impl RowFixture<'_> {
                 output.copy_from_slice(black_box(&initial.0));
                 if !RESET_ONLY {
                     let (a, b) = output.split_at_mut(ROW_OUTPUT / 2);
-                    kernel(
-                        black_box(window),
-                        output_pair(a, b, INSET).unwrap(),
-                        black_box(&self.classes),
-                        block,
-                        &params,
-                    );
+                    if NARROW {
+                        let rows = window.map(<[u16; 28]>::as_slice);
+                        simd::sym_rows_narrow(
+                            resolved.backend(),
+                            black_box(&rows),
+                            0,
+                            block.width,
+                            [&mut a[INSET..], &mut b[INSET..]],
+                            black_box(&self.classes),
+                            block,
+                            &params,
+                        )
+                        .unwrap();
+                    } else {
+                        kernel(
+                            black_box(window),
+                            output_pair(a, b, INSET).unwrap(),
+                            black_box(&self.classes),
+                            block,
+                            &params,
+                        );
+                    }
                 }
                 black_box(output);
             };
@@ -175,7 +203,7 @@ impl RowFixture<'_> {
                 implementation,
                 requested_policy: policy.as_str(),
                 resolved_backend: resolved.name(),
-                production_dispatch: false,
+                production_dispatch: NARROW,
             };
             if verify_case(label, &fixture, || {
                 let mut samples = Aligned(self.samples.0);
@@ -237,12 +265,38 @@ pub(super) fn rows() {
                         pattern,
                         class,
                     };
+                    if class == "mixed" && table.is_empty() && case == 3 {
+                        let narrow = RowFixture {
+                            block: GdfBlock { width: 6, ..block },
+                            ..fixture
+                        };
+                        let label = format!("gdf/narrow/{depth:?}/6x2");
+                        narrow.measure::<false, true>(&label, &label, true);
+                    }
+                    if class == "uniform" && table.is_empty() && case == 1 {
+                        let mut flat = RowFixture {
+                            classes: [GdfClass::new(0, 0); 8],
+                            pattern: "flat-zero-gradient",
+                            ..fixture
+                        };
+                        flat.block.qp_idx = (0..GDF_ALPHA[0].len())
+                            .find(|&qp| {
+                                GdfSymParams::new(&GdfBlock {
+                                    qp_idx: qp,
+                                    ..block
+                                })
+                                .keeps_flat()
+                            })
+                            .unwrap();
+                        let label = format!("gdf/target/{depth:?}/flat-keep/16x2");
+                        flat.measure::<false, false>(&label, &label, true);
+                    }
                     for name in ["target", "portable", "reset"] {
                         let label = format!("gdf/{name}/{suffix}");
                         if name == "reset" {
-                            fixture.measure::<true>(&label, &label, false);
+                            fixture.measure::<true, false>(&label, &label, false);
                         } else {
-                            fixture.measure::<false>(
+                            fixture.measure::<false, false>(
                                 &label,
                                 &format!("gdf/{suffix}"),
                                 name == "target",
@@ -304,9 +358,16 @@ fn scratch_bytes(scratch: &simd::ClassScratch) -> impl Iterator<Item = u8> + '_ 
 }
 
 pub(super) fn tile<T: simd::GdfSample + ReconSample>(depth: BitDepth) {
-    let label = format!("gdf/filter-run/{depth:?}/64x8");
-    let reset_label = format!("gdf/reset-filter-run/{depth:?}/64x8");
-    if !selected_case(&label) && !selected_case(&reset_label) {
+    for (width, cold) in [(TILE_WIDTH, false), (22, false), (TILE_WIDTH, true)] {
+        tile_case::<T>(depth, width, cold);
+    }
+}
+
+fn tile_case<T: simd::GdfSample + ReconSample>(depth: BitDepth, width: usize, cold: bool) {
+    let suffix = if cold { "/init-table" } else { "" };
+    let label = format!("gdf/filter-run/{depth:?}/{width}x8{suffix}");
+    let reset_label = format!("gdf/reset-filter-run/{depth:?}/{width}x8{suffix}");
+    if !selected_case(&label) && (cold || !selected_case(&reset_label)) {
         return;
     }
     let block = GdfBlock {
@@ -315,7 +376,7 @@ pub(super) fn tile<T: simd::GdfSample + ReconSample>(depth: BitDepth) {
         frame_height: TILE_HEIGHT,
         frame_width: TILE_WIDTH + 2 * INSET,
         base_stride: TILE_WIDTH + 2 * INSET,
-        ..test_block(TILE_WIDTH, depth, 1, 2)
+        ..test_block(width, depth, 1, 2)
     };
     let params = simd::RunParams::new(&block);
     let tile = Aligned::<[u16; TILE_INPUT]>(core::array::from_fn(|i| {
@@ -324,13 +385,16 @@ pub(super) fn tile<T: simd::GdfSample + ReconSample>(depth: BitDepth) {
     let initial = initial_output::<T, TILE_OUTPUT>(&block);
     let mut output = Aligned(initial.0);
     let mut scratch = simd::ClassScratch {
-        grads: vec![Default::default(); 2 * simd::ClassScratch::chunks(TILE_WIDTH / 2)],
-        errors: vec![0; 2 * simd::ClassScratch::error_row(TILE_WIDTH)],
+        grads: vec![Default::default(); 2 * simd::ClassScratch::chunks(width / 2)],
+        errors: vec![0; 2 * simd::ClassScratch::error_row(width)],
         ..Default::default()
     };
     let (policy, resolved) = policy_and_backend();
     let run = |source: &[u16], output: &mut [T], scratch: &mut simd::ClassScratch| {
         output.copy_from_slice(black_box(&initial.0));
+        if cold {
+            scratch.table_key = None;
+        }
         simd::filter_run(
             resolved.backend(),
             black_box(source),
@@ -341,6 +405,9 @@ pub(super) fn tile<T: simd::GdfSample + ReconSample>(depth: BitDepth) {
     };
     run(&tile.0, &mut output.0, &mut scratch).unwrap();
     for reset_only in [false, true] {
+        if reset_only && cold {
+            continue;
+        }
         let operation = if reset_only {
             "reset-filter-run"
         } else {
@@ -351,9 +418,25 @@ pub(super) fn tile<T: simd::GdfSample + ReconSample>(depth: BitDepth) {
             continue;
         }
         simd::with_bound_rows(resolved.backend(), true, |rows, _| {
-            let implementation = if reset_only { "copy-only" } else { rows };
+            let route;
+            let implementation = if reset_only {
+                "copy-only"
+            } else if cold {
+                route = format!("{rows}.init-table");
+                &route
+            } else if !width.is_multiple_of(16) {
+                route = format!("{rows}.narrow-tail");
+                &route
+            } else {
+                rows
+            };
+            let table_state = if cold {
+                "invalidate and rebuild preallocated table per call"
+            } else {
+                "reuse warm scratch"
+            };
             let state = format!(
-                "copy guarded {} output per call, reuse warm scratch",
+                "copy guarded {} output per call, {table_state}",
                 T::TYPE_NAME
             );
             let descriptor = descriptor::<T>(
@@ -393,7 +476,17 @@ pub(super) fn tile<T: simd::GdfSample + ReconSample>(depth: BitDepth) {
                         check_output(&output.0, &expected, label, implementation, pattern);
                     } else {
                         let expected = tile_expected(&samples.0, &block, &initial.0);
+                        let expected_table = cold.then(|| scratch.table.clone());
+                        if cold {
+                            scratch.table.fill(i8::MIN);
+                        }
                         run(&samples.0, &mut output.0, &mut scratch).unwrap();
+                        if let Some(expected_table) = expected_table {
+                            assert_eq!(
+                                scratch.table, expected_table,
+                                "{label} table initialization"
+                            );
+                        }
                         let previous: Vec<_> = scratch_bytes(&scratch).collect();
                         for _ in 0..2 {
                             run(&samples.0, &mut output.0, &mut scratch).unwrap();

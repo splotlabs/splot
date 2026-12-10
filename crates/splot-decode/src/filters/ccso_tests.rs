@@ -706,7 +706,7 @@ fn ten_bit_vector_rows_match_the_scalar_path_for_every_quant_step() {
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_ccso() {
-    use crate::kernel_timing::measure;
+    use crate::kernel_timing::{Fixture, checked_case, fingerprint, selected_case};
     use std::hint::black_box;
 
     fn rows<T: ReconSample>(depth: BitDepth) {
@@ -727,56 +727,125 @@ fn kernel_timing_ccso() {
         for (name, plane, edge) in [
             ("bo", bo_plane(1), false),
             ("edge", edge_plane(2, false, 2, 36), true),
+            ("edge-binary-clamped", edge_plane(2, true, 2, 16), true),
         ] {
             for sub in [0, 1] {
                 let config = prepare_ccso_plane(sub, &plane, &grid, depth, (sub, sub)).unwrap();
-                let mut out = original.clone();
-                let width = 128 >> sub;
+                let clipped = name == "edge-binary-clamped";
+                let width = if clipped { 13 } else { 128 >> sub };
                 let active = 8..8 + width;
+                let clamp = if clipped {
+                    (active.start << sub, (active.end << sub) - 1)
+                } else {
+                    (0, 255)
+                };
                 let offsets = edge.then_some((left.as_slice(), right.as_slice()));
-                let backend = crate::kernel_backend::selected_backend().backend();
                 let label = format!("ccso/{name}/{depth:?}/sub{sub}/{width}");
-
-                let run = |out: &mut [T]| {
-                    ccso_simd_row(
-                        backend,
-                        black_box(out),
-                        black_box(&center),
-                        offsets,
-                        active.start,
-                        active.end,
-                        (0, 255),
-                        &config,
-                    )
-                };
-                assert_eq!(run(&mut out), (active.start, active.end), "{label}");
-                for (x, (&pre, &actual)) in original.iter().zip(&out).enumerate() {
-                    let expected = if active.contains(&x) {
-                        tile_ref_sample(
-                            pre.to_u16(),
-                            &luma,
-                            center.len(),
-                            (x << sub, 1),
-                            (0, center.len() - 1),
-                            (0, 2),
-                            &plane,
-                            depth,
-                        )
+                let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+                let backend = resolved.backend();
+                for reset_only in [false, true] {
+                    let operation = if reset_only {
+                        "reset-only"
                     } else {
-                        pre.to_u16()
+                        "reset+filter"
                     };
-                    assert_eq!(actual.to_u16(), expected, "{label} at x={x}");
+                    let case = format!("{label}/{operation}");
+                    if !selected_case(&case) {
+                        continue;
+                    }
+                    let mut out = original.clone();
+                    out[active.clone()].fill(T::default());
+                    let step = config.quant_step;
+                    let lut = config.lut_blocks;
+                    let descriptor = format!(
+                        r#"{{"version":1,"operation":"ccso.{operation}","bit_depth":{},"sample_type":"{}","width":{width},"source_stride":256,"output_offset":8,"stride_unit":"samples","source_clamp":[{},{}],"classifier":"{name}","sub_x":{sub},"quant_step":{step},"lut_blocks":{lut},"max_band":{},"mutable_state":"copy active destination before each call","cache_mode":"hot","parity":true,"pixels_per_call":{width}}}"#,
+                        depth.bits(),
+                        T::TYPE_NAME,
+                        clamp.0,
+                        clamp.1,
+                        config.max_band
+                    );
+                    let route = if reset_only {
+                        "copy-only".into()
+                    } else {
+                        format!(
+                            "ccso.{}.{name}.sub{sub}.{}.{}",
+                            if clipped { "edge-span" } else { "lanes-span" },
+                            T::TYPE_NAME,
+                            backend.kind()
+                        )
+                    };
+                    let fixture = Fixture {
+                        workload_id: &case,
+                        descriptor: &descriptor,
+                        implementation: &route,
+                        input_fingerprint: fingerprint(
+                            luma.iter()
+                                .flat_map(|x| x.to_le_bytes())
+                                .chain(original.iter().flat_map(|x| x.to_u16().to_le_bytes()))
+                                .chain(config.offset_lut),
+                        ),
+                        requested_policy: policy.as_str(),
+                        resolved_backend: resolved.name(),
+                        production_dispatch: !reset_only,
+                    };
+                    checked_case(
+                        &case,
+                        &fixture,
+                        out.as_mut_slice(),
+                        |out| {
+                            black_box(&mut out[active.clone()])
+                                .copy_from_slice(black_box(&original[active.clone()]));
+                            if reset_only {
+                                return (active.start, active.end);
+                            }
+                            if clipped {
+                                ccso_edge_span(
+                                    backend,
+                                    out,
+                                    black_box(&center),
+                                    offsets,
+                                    (active.start, active.end),
+                                    clamp,
+                                    &config,
+                                )
+                                .unwrap();
+                                (active.start, active.end)
+                            } else {
+                                ccso_simd_row(
+                                    backend,
+                                    out,
+                                    black_box(&center),
+                                    offsets,
+                                    active.start,
+                                    active.end,
+                                    clamp,
+                                    &config,
+                                )
+                            }
+                        },
+                        |out, span| {
+                            assert_eq!(span, (active.start, active.end), "{case}");
+                            for (x, (&pre, &actual)) in original.iter().zip(out).enumerate() {
+                                let expected = if !reset_only && active.contains(&x) {
+                                    tile_ref_sample(
+                                        pre.to_u16(),
+                                        &luma,
+                                        center.len(),
+                                        (x << sub, 1),
+                                        clamp,
+                                        (0, 2),
+                                        &plane,
+                                        depth,
+                                    )
+                                } else {
+                                    pre.to_u16()
+                                };
+                                assert_eq!(actual.to_u16(), expected, "{case} at x={x}");
+                            }
+                        },
+                    );
                 }
-
-                let seed = &original[active.clone()];
-                let reset = |out: &mut [T]| {
-                    black_box(&mut out[active.clone()]).copy_from_slice(black_box(seed));
-                };
-                measure(&format!("{label}/reset-only"), || reset(&mut out));
-                measure(&format!("{label}/reset+filter"), || {
-                    reset(&mut out);
-                    black_box(run(&mut out));
-                });
             }
         }
     }

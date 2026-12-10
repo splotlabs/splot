@@ -238,6 +238,11 @@ pub(super) struct GdfSymParams {
 }
 
 impl GdfSymParams {
+    #[cfg(test)]
+    pub(super) fn keeps_flat(&self) -> bool {
+        self.keeps_flat
+    }
+
     pub(super) fn new(block: &GdfBlock) -> Self {
         let alpha = &GDF_ALPHA[block.ref_dst_idx][block.qp_idx];
         let table = &GDF_WEIGHT[block.ref_dst_idx][block.qp_idx];

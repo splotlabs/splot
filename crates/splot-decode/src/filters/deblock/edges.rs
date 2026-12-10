@@ -1107,38 +1107,138 @@ mod strength_tests;
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_edge_decisions() {
-    use crate::kernel_timing::measure;
-    use std::hint::black_box;
+    fn case<S: Simd, const PLANE: usize, const PASS: usize>(
+        simd: S,
+        selected: (
+            splot_core::simd::SimdPolicy,
+            splot_core::simd::ResolvedBackend,
+        ),
+        count: usize,
+    ) {
+        use crate::kernel_timing::{Fixture, checked_case, fingerprint};
+        use std::hint::black_box;
 
-    let backend = crate::kernel_backend::selected_backend().backend();
-    splot_core::with_simd!(backend, simd => {
-        let lanes = |bias: u16| u16x16::from_fn(simd, |i| (i as u16 * 97 + bias) & 255);
-        let side = |bias: u16| Side {
-            keys: lanes(bias),
-            info: lanes(bias + 4) | COVERED,
-            qindex: lanes(bias + 12),
+        let plane = if PLANE == 0 { "luma" } else { "chroma" };
+        let pass = if PASS == 0 { "vertical" } else { "horizontal" };
+        let suffix = if count == 16 { "" } else { "/partial" };
+        let label = format!("deblock/decide-{plane}-{pass}/16{suffix}");
+        let lanes =
+            |bias: u16| core::array::from_fn::<_, GROUP, _>(|i| (i as u16 * 97 + bias) & 255);
+        let side = |bias: u16| {
+            let keys = lanes(bias);
+            let info: [u16; GROUP] = core::array::from_fn(|i| {
+                let info = lanes(bias + 4)[i] | COVERED;
+                if count < GROUP && i % 4 == 0 {
+                    info & !COVERED
+                } else {
+                    info
+                }
+            });
+            (
+                keys,
+                info,
+                Side {
+                    keys: u16x16::from_slice(simd, &keys),
+                    info: u16x16::from_slice(simd, &info),
+                    qindex: u16x16::from_slice(simd, &lanes(bias + 12)),
+                },
+            )
         };
-        let pair = (side(13), side(21));
-        let strengths = [21, 7, 17, 5].map(|v| u16x16::splat(simd, v));
-        let control = u16x16::splat(simd, 4);
-        let valid = control.simd_eq(control);
-        measure("deblock/decide-luma-vertical/16", || {
-            black_box(decide_lanes::<_, 0, 0>(
-                simd,
-                black_box(pair),
-                black_box(strengths),
-                black_box(control),
-                valid,
-            ));
+        let (curr_keys, curr_info, curr) = side(13);
+        let (prev_keys, prev_info, prev) = side(21);
+        let control: [u16; GROUP] = core::array::from_fn(|i| {
+            if count == GROUP {
+                4
+            } else {
+                match i % 3 {
+                    0 => 4 | SB_EDGE,
+                    1 => 4 | NO_FILTER,
+                    _ => 4,
+                }
+            }
         });
-        measure("deblock/decide-chroma-horizontal/16", || {
-            black_box(decide_lanes::<_, 1, 1>(
-                simd,
-                black_box(pair),
-                black_box(strengths),
-                black_box(control),
-                valid,
-            ));
-        });
+        let controls = u16x16::from_slice(simd, &control);
+        let valid = u16x16::from_fn(simd, |i| i as u16).simd_lt(u16x16::splat(simd, count as u16));
+        let strength_values = [21u16, 7, 17, 5];
+        let strengths = strength_values.map(|v| u16x16::splat(simd, v));
+        let (policy, resolved) = selected;
+        let descriptor = format!(
+            r#"{{"version":1,"operation":"deblock.decide","plane":"{plane}","pass":"{pass}","shape":[16],"valid_lanes":{count},"units":"edge cells","pattern":"linear-97","samples_per_call":{count},"parity":true}}"#
+        );
+        let id = format!(
+            "deblock.decide.{plane}.{pass}.{}",
+            resolved.backend().kind()
+        );
+        let fixture = Fixture {
+            workload_id: &label,
+            descriptor: &descriptor,
+            input_fingerprint: fingerprint(
+                curr_keys
+                    .iter()
+                    .chain(&curr_info)
+                    .chain(&lanes(25))
+                    .chain(&prev_keys)
+                    .chain(&prev_info)
+                    .chain(&lanes(33))
+                    .chain(&control)
+                    .chain(&strength_values)
+                    .flat_map(|x| x.to_le_bytes())
+                    .chain((count as u16).to_le_bytes()),
+            ),
+            implementation: &id,
+            requested_policy: policy.as_str(),
+            resolved_backend: resolved.name(),
+            production_dispatch: false,
+        };
+        checked_case(
+            &label,
+            &fixture,
+            &mut (),
+            |()| {
+                decide_lanes::<_, PLANE, PASS>(
+                    simd,
+                    black_box((curr, prev)),
+                    black_box(strengths),
+                    black_box(controls),
+                    black_box(valid),
+                )
+            },
+            |(), (result, uncovered)| {
+                let mut expected = [[0; GROUP]; 4];
+                for i in 0..count {
+                    let edge = if PASS == 0 { EDGE_V } else { EDGE_H };
+                    if curr_keys[i] == prev_keys[i]
+                        || (curr_info[i] & SKIP != 0 && curr_info[i] & edge == 0)
+                        || control[i] & NO_FILTER != 0
+                    {
+                        continue;
+                    }
+                    let size = |info: u16| ((info >> (3 * PASS)) & 7).min(control[i] & 255);
+                    let dim = 4 << size(curr_info[i]).min(size(prev_info[i])).saturating_sub(1);
+                    let (neg, pos) =
+                        deblock_filter_max_width(dim, PLANE != 0, control[i] & SB_EDGE != 0);
+                    expected[0][i] = 19;
+                    expected[1][i] = 6;
+                    expected[2][i] = (neg as u16) << 8 | pos as u16;
+                    expected[3][i] = u16::from(prev_info[i] & LOSSLESS != 0)
+                        + 2 * u16::from(curr_info[i] & LOSSLESS != 0);
+                }
+                assert_eq!(
+                    uncovered,
+                    (0..count).any(|i| curr_info[i] & prev_info[i] & COVERED == 0),
+                    "{label}"
+                );
+                assert_eq!(result.map(SimdBase::to_array), expected, "{label}");
+            },
+        );
+    }
+    let selected = crate::kernel_backend::policy_and_backend();
+    splot_core::with_simd!(selected.1.backend(),simd=>{
+        for count in [16,9] {
+            case::<_,0,0>(simd,selected,count);
+            case::<_,0,1>(simd,selected,count);
+            case::<_,1,0>(simd,selected,count);
+            case::<_,1,1>(simd,selected,count);
+        }
     });
 }
