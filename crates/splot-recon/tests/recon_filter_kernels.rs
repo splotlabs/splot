@@ -13,6 +13,9 @@ mod compound;
 #[path = "recon_filter_kernels/direction.rs"]
 mod direction;
 
+#[path = "recon_filter_kernels/intra.rs"]
+mod intra_fixture;
+
 #[path = "recon_filter_kernels/mhccp.rs"]
 mod mhccp;
 
@@ -76,57 +79,9 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
     let n = w * w;
     let input = samples::<T>(n + 16, depth);
     let left = &input[..w];
-    let above = &input[w..2 * w];
-    let mut out = vec![T::default(); n];
     let label = |name| format!("recon/{name}/{}bit/{w}x{w}", depth.bits());
-    macro_rules! time {
-        ($name:expr, $body:expr) => {
-            measure(&label($name), || {
-                black_box($body);
-            });
-        };
-    }
-    time!(
-        "ibp_dc",
-        predict_intra_ibp_dc_rect_into_with(
-            backend,
-            depth,
-            size,
-            IntraDcEdges::both(left, above),
-            black_box(&mut out),
-            w
-        )
-        .unwrap()
-    );
-    let primary = &input[7..7 + n];
-    measure(&label("ibp_dr"), || {
-        restore_samples(&mut out, primary);
-        apply_ibp_dr_blend_rect_with(backend, size, 45, black_box(&mut out), &input[..n]).unwrap();
-    });
-    time!(
-        "dip",
-        predict_intra_dip_rect_into_with(
-            backend,
-            depth,
-            size,
-            0,
-            false,
-            IntraDipEdges::new(left, above, input[0]),
-            black_box(&mut out),
-            w
-        )
-        .unwrap()
-    );
+    intra_fixture::blocks(host, depth, size, &input);
     direction::blocks(host, depth, size, &input);
-    measure(&label("average"), || {
-        restore_samples(&mut out, primary);
-        average_intra_predictions_with(backend, black_box(&mut out), &input[..n]).unwrap();
-    });
-    let edge = &mut out[..w];
-    measure(&label("edge_filter"), || {
-        restore_samples(edge, above);
-        apply_intra_edge_filter_with(backend, black_box(&mut *edge), w, 2).unwrap();
-    });
     for (name, decimate) in [("sum", false), ("sum_every_second", true)] {
         let descriptor = format!(
             r#"{{"version":1,"parity":true,"bit_depth":{},"samples":{w},"every_second":{decimate}}}"#,
@@ -656,6 +611,8 @@ fn reconstruction_filters() {
     compound::extra::<u16>(host, BitDepth::Ten);
     direction::extra::<u8>(host, BitDepth::Eight);
     direction::extra::<u16>(host, BitDepth::Ten);
+    intra_fixture::extra::<u8>(host, BitDepth::Eight);
+    intra_fixture::extra::<u16>(host, BitDepth::Ten);
     for count in [4, 8, 17] {
         let residual: Vec<i32> = (0..count).map(|i| [-3000, 0, 3000][i % 3]).collect();
         residual_case(
