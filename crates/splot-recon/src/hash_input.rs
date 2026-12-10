@@ -287,6 +287,86 @@ fn fill_sample_bytes_simd<S: fearless_simd::Simd, T: ReconSample>(
     }
 }
 
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_output_words() {
+    use crate::kernel_timing::{Fixture, checked_case, fingerprint, selected_case};
+    use std::hint::black_box;
+
+    let (policy, host) = crate::kernel_backend::policy_and_backend();
+    for depth in [BitDepth::Eight, BitDepth::Ten] {
+        let bytes = usize::from(depth == BitDepth::Ten) + 1;
+        let lanes = 16 / bytes;
+        for width in [lanes - 1, lanes, lanes + 1, 1919] {
+            let stride = width + 9;
+            let pitch = width * bytes + 11;
+            let label = format!("recon/output_words/{}bit/{width}x3", depth.bits());
+            if !selected_case(&label) {
+                continue;
+            }
+            let source: Vec<u16> = (0..3 * stride)
+                .map(|i| ((i * 193 + 37) & usize::from(depth.max_sample())) as u16)
+                .collect();
+            let guard = 0xa5;
+            let mut out = vec![guard; 3 * pitch];
+            let descriptor = format!(
+                r#"{{"version":1,"parity":true,"bit_depth":{},"width":{width},"height":3,"source_stride":{stride},"output_stride_bytes":{pitch},"source_offset_samples":1,"output_offset_bytes":3,"source_bytes_per_sample":2,"output_bytes_per_sample":{bytes},"pixels":{},"logical_bytes":{},"output_guard":{guard}}}"#,
+                depth.bits(),
+                3 * width,
+                3 * width * (2 + bytes)
+            );
+            let implementation = format!(
+                "output.words-{}.{}",
+                if bytes == 1 {
+                    "narrow"
+                } else {
+                    "little-endian"
+                },
+                host.backend().kind().as_str()
+            );
+            let fixture = Fixture {
+                workload_id: &label,
+                descriptor: &descriptor,
+                input_fingerprint: fingerprint(
+                    source.iter().flat_map(|sample| sample.to_le_bytes()),
+                ),
+                requested_policy: policy.as_str(),
+                resolved_backend: host.name(),
+                implementation: &implementation,
+                production_dispatch: true,
+            };
+            let run = |out: &mut [u8]| {
+                splot_core::with_simd!(host.backend(), simd => {
+                    for (src, dst) in source.chunks_exact(stride).zip(out.chunks_exact_mut(pitch)) {
+                        fill_sample_bytes_simd(simd, depth, &black_box(src)[1..1 + width], &mut dst[3..]);
+                    }
+                });
+            };
+            checked_case(
+                &label,
+                &fixture,
+                &mut out,
+                |out| run(out),
+                |got, ()| {
+                    let mut expected = vec![guard; 3 * pitch];
+                    for (src, dst) in source
+                        .chunks_exact(stride)
+                        .zip(expected.chunks_exact_mut(pitch))
+                    {
+                        for (sample, pixel) in src[1..1 + width]
+                            .iter()
+                            .zip(dst[3..].chunks_exact_mut(bytes))
+                        {
+                            pixel.copy_from_slice(&sample.to_le_bytes()[..bytes]);
+                        }
+                    }
+                    assert_eq!(got, &expected);
+                },
+            );
+        }
+    }
+}
+
 /// Passes the § 6.16.13 hash input bytes of `samples`, in order, to `update` in chunks: one byte per 8-bit sample, two little-endian bytes per 10-bit sample.
 pub fn for_each_sample_byte_chunk<T: ReconSample>(
     bit_depth: BitDepth,
