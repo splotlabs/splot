@@ -13,9 +13,9 @@ mod kernel_timing;
 #[path = "motion_transform_kernels/matrix.rs"]
 mod matrix;
 
-use common::selected_backend;
+use common::{policy_and_backend, selected_backend};
 use kernel_timing::measure;
-use splot_core::simd::{ResolvedBackend, SimdBackend};
+use splot_core::simd::{ResolvedBackend, SimdBackend, SimdPolicy};
 use splot_recon::*;
 use std::hint::black_box;
 
@@ -549,7 +549,8 @@ fn ist_layouts(backend: SimdBackend, kernels: KernelSelection, params: Secondary
 }
 
 /// Timed additions restore the active input block. The copy-only case measures that cost.
-fn transforms<T: ReconSample>(resolved: ResolvedBackend, depth: BitDepth) {
+fn transforms<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), depth: BitDepth) {
+    let (_, resolved) = selection;
     let (backend, kernels) = (resolved.backend(), KernelSelection::of(resolved));
     let coefs = quantized_samples(depth);
     let prediction = samples::<T>(depth);
@@ -596,7 +597,7 @@ fn transforms<T: ReconSample>(resolved: ResolvedBackend, depth: BitDepth) {
         let prediction = &prediction[..w * w];
         let dst = &mut dst[..prediction.len()];
         let restore = |out: &mut [T]| out.copy_from_slice(black_box(prediction));
-        matrix::transform_adds(resolved, depth, w, &coefs[..area], prediction, false);
+        matrix::transform_adds(selection, depth, w, &coefs[..area], prediction, false);
         for (name, ty, ddt) in [
             ("identity", 9, false),
             ("adst", 3, false),
@@ -733,7 +734,7 @@ fn transforms<T: ReconSample>(resolved: ResolvedBackend, depth: BitDepth) {
 #[test]
 #[ignore = "isolated kernel timing"]
 fn residual() {
-    let resolved = selected_backend();
-    transforms::<u8>(resolved, BitDepth::Eight);
-    transforms::<u16>(resolved, BitDepth::Ten);
+    let selection = policy_and_backend();
+    transforms::<u8>(selection, BitDepth::Eight);
+    transforms::<u16>(selection, BitDepth::Ten);
 }

@@ -59,17 +59,12 @@ const MOTION_CASES: [MotionCase; 5] = [
     },
 ];
 
-fn policy() -> String {
-    std::env::var("SPLOT_SIMD").unwrap_or_else(|_| String::from("auto"))
-}
-
 fn rectangular_motion<T: ReconSample>(
-    resolved: ResolvedBackend,
+    (policy, resolved): (SimdPolicy, ResolvedBackend),
     depth: BitDepth,
     check_only: bool,
 ) {
     let guard = T::try_from_u16(GUARD).unwrap();
-    let requested = policy();
     for case in &MOTION_CASES {
         let MotionCase {
             name,
@@ -121,15 +116,15 @@ fn rectangular_motion<T: ReconSample>(
             bit_depth: depth,
         };
         let run = |view: &PlaneSlice<'_, T>, out: &mut [T]| {
-            subpel_predict_block_strided_into_with(
+            let result = subpel_predict_block_strided_into_with(
                 resolved.backend(),
                 black_box(view),
                 black_box(&params),
                 black_box(&mut out[offset..]),
                 dst_pitch,
-            )
-            .unwrap();
+            );
             black_box(out);
+            result
         };
         let bytes = size_of::<T>();
         let access_cols = if x < 0 { w } else { w + 1 };
@@ -141,7 +136,7 @@ fn rectangular_motion<T: ReconSample>(
             "pattern":"lcg","seed":{SAMPLE_SEED},"guard":{GUARD},"reference_shape":[{src_w},{src_h}],
             "filter":"bilinear","start_q10":[{},1024],"step_q10":[1024,1024],
             "horizontal_halo_samples":1,"edge":"clamp","mutable_state":"overwrite",
-            "cache_mode":"{mode}","blocks":{blocks},"buffer_span_bytes":{},
+            "cache_mode":"{mode}","blocks":{blocks},"blocks_per_call":1,"buffer_span_bytes":{},
             "logical_bytes_per_call":{},"working_set_bytes":{},"pixels_per_call":{},"parity":true}}"#,
             depth.bits(),
             params.start_x,
@@ -162,7 +157,7 @@ fn rectangular_motion<T: ReconSample>(
             descriptor: &descriptor,
             input_fingerprint: fingerprint,
             implementation: "unknown",
-            requested_policy: &requested,
+            requested_policy: policy.as_str(),
             resolved_backend: resolved.name(),
             production_dispatch: true,
         };
@@ -178,7 +173,7 @@ fn rectangular_motion<T: ReconSample>(
                         expected[offset + row * dst_pitch + col] = (a + b).div_ceil(2);
                     }
                 }
-                run(view, output);
+                run(view, output).unwrap();
                 check_samples(&label, output, &expected);
                 output.fill(guard);
             }
@@ -192,7 +187,7 @@ fn rectangular_motion<T: ReconSample>(
         }
         let mut index = 0;
         measure_case(&label, Some(&fixture), || {
-            run(&views[index], &mut outputs[index]);
+            let _ = black_box(run(&views[index], &mut outputs[index]));
             index = (index + 1) & (blocks - 1);
         });
     }
@@ -201,13 +196,13 @@ fn rectangular_motion<T: ReconSample>(
 #[test]
 #[ignore = "isolated kernel timing"]
 fn rectangular_subpel() {
-    let resolved = selected_backend();
-    rectangular_motion::<u8>(resolved, BitDepth::Eight, false);
-    rectangular_motion::<u16>(resolved, BitDepth::Ten, false);
+    let selection = policy_and_backend();
+    rectangular_motion::<u8>(selection, BitDepth::Eight, false);
+    rectangular_motion::<u16>(selection, BitDepth::Ten, false);
 }
 
 pub(super) fn transform_adds<T: ReconSample>(
-    resolved: ResolvedBackend,
+    (policy, resolved): (SimdPolicy, ResolvedBackend),
     depth: BitDepth,
     w: usize,
     coefficients: &[i32],
@@ -215,7 +210,6 @@ pub(super) fn transform_adds<T: ReconSample>(
     check_only: bool,
 ) {
     let backend = resolved.backend();
-    let requested = policy();
     let log = w.ilog2();
     let add = InverseTransformAdd::new(0, log, log, false).unwrap();
     let guard = T::try_from_u16(GUARD).unwrap();
@@ -250,17 +244,17 @@ pub(super) fn transform_adds<T: ReconSample>(
             if reset_in_call {
                 dst[..prediction.len()].copy_from_slice(black_box(prediction));
             }
-            if !copy_only {
-                assert!(add.add_with(
+            let added = copy_only
+                || add.add_with(
                     backend,
                     black_box(quant),
                     (Some(flat), depth),
-                    black_box(dst),
+                    black_box(&mut *dst),
                     w,
                     &mut scratch,
-                ));
-            }
+                );
             black_box(dst);
+            added
         };
         let state = match (copy_only, reset_in_call) {
             (true, _) => "copy-only",
@@ -274,14 +268,19 @@ pub(super) fn transform_adds<T: ReconSample>(
             (_, true) => 4 * pixels * bytes + size_of_val(quant),
             _ => 0,
         };
+        let pixels_per_call = if reset_in_call {
+            format!(r#""pixels_per_call":{pixels},"#)
+        } else {
+            String::new()
+        };
         let descriptor = format!(
             r#"{{"version":1,"operation":"inverse-transform-add","bit_depth":{},"shape":[{w},{w}],
             "strides":[{w}],"offsets":[0],"units":"samples","sample_bytes":{bytes},
             "seed":{SAMPLE_SEED},"guard":{GUARD},"pattern":"{name}","transform":"dct-dct",
             "dc_quant":192,"ac_quant":224,"dq_denom":4,"coefficient_count":{},
             "mutable_state":"{state}","cache_mode":"repeated","logical_bytes_per_call":{logical_bytes},
-            "copy_control":"transform/{}/{w}x{w}/restore-prediction","pixels_per_call":{pixels},
-            "parity":true}}"#,
+            "copy_control":"transform/{}/{w}x{w}/restore-prediction","blocks_per_call":1,
+            {pixels_per_call}"parity":true}}"#,
             depth.bits(),
             quant.len(),
             depth.bits()
@@ -300,7 +299,7 @@ pub(super) fn transform_adds<T: ReconSample>(
             descriptor: &descriptor,
             input_fingerprint: fingerprint,
             implementation: if copy_only { "copy-only" } else { "unknown" },
-            requested_policy: &requested,
+            requested_policy: policy.as_str(),
             resolved_backend: resolved.name(),
             production_dispatch: !copy_only,
         };
@@ -320,19 +319,7 @@ pub(super) fn transform_adds<T: ReconSample>(
                         "{label}"
                     );
                 }
-                let params =
-                    InverseTransform2dOuter::resolve(0, log, log, false, false, depth, None)
-                        .unwrap();
-                let mut residual = vec![0; w * w];
-                inverse_transform_2d_outer_with_scratch_and_backend(
-                    backend,
-                    &params,
-                    &dequant,
-                    &mut residual,
-                    &mut [0; 1024],
-                )
-                .unwrap();
-                for (value, delta) in expected.iter_mut().zip(residual) {
+                for (value, delta) in expected.iter_mut().zip(reference_dct(log, depth, &dequant)) {
                     *value =
                         (i32::from(*value) + delta).clamp(0, i32::from(depth.max_sample())) as u16;
                 }
@@ -341,7 +328,7 @@ pub(super) fn transform_adds<T: ReconSample>(
                 dst[..prediction.len()].fill(guard);
             }
             for _ in 0..2 {
-                run(&mut dst);
+                assert!(run(&mut dst), "{label}");
                 check_samples(&label, &dst, &expected);
             }
             dst[..prediction.len()].copy_from_slice(prediction);
@@ -353,26 +340,54 @@ pub(super) fn transform_adds<T: ReconSample>(
         if verify_case(&label, &fixture, verify) {
             continue;
         }
-        measure_case(&label, Some(&fixture), || run(&mut dst));
+        measure_case(&label, Some(&fixture), || {
+            black_box(run(&mut dst));
+        });
     }
+}
+
+fn reference_dct(log: u32, depth: BitDepth, dequant: &[i32]) -> Vec<i32> {
+    let w = 1 << log;
+    let (row_shift, col_shift) = transform_shift(log, log).unwrap();
+    let dct = InverseTransform1dType::Dct;
+    let mut intermediate = vec![0; w * w];
+    for (input, output) in dequant
+        .chunks_exact(w)
+        .zip(intermediate.chunks_exact_mut(w))
+    {
+        inverse_transform_1d(input, dct, row_shift, false, depth, output).unwrap();
+    }
+
+    let (mut input, mut output) = ([0; 32], [0; 32]);
+    let mut residual = vec![0; w * w];
+    for col in 0..w {
+        for (value, row) in input.iter_mut().zip(intermediate.chunks_exact(w)) {
+            *value = row[col];
+        }
+        inverse_transform_1d(&input[..w], dct, col_shift, true, depth, &mut output[..w]).unwrap();
+        for (row, &value) in residual.chunks_exact_mut(w).zip(&output) {
+            row[col] = value;
+        }
+    }
+    residual
 }
 
 #[test]
 fn workload_matrix_parity() {
-    let resolved = selected_backend();
-    rectangular_motion::<u8>(resolved, BitDepth::Eight, true);
-    rectangular_motion::<u16>(resolved, BitDepth::Ten, true);
-    check_transforms::<u8>(resolved, BitDepth::Eight);
-    check_transforms::<u16>(resolved, BitDepth::Ten);
+    let selection = policy_and_backend();
+    rectangular_motion::<u8>(selection, BitDepth::Eight, true);
+    rectangular_motion::<u16>(selection, BitDepth::Ten, true);
+    check_transforms::<u8>(selection, BitDepth::Eight);
+    check_transforms::<u16>(selection, BitDepth::Ten);
 }
 
-fn check_transforms<T: ReconSample>(resolved: ResolvedBackend, depth: BitDepth) {
+fn check_transforms<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), depth: BitDepth) {
     let prediction = samples::<T>(depth);
     let coefs = quantized_samples(depth);
     for w in [4, 8, 16, 32] {
         let pixels = w * w;
         transform_adds(
-            resolved,
+            selection,
             depth,
             w,
             &coefs[..pixels],

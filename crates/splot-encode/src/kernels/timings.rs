@@ -34,29 +34,17 @@ fn samples(len: usize, depth: BitDepth, mut state: u32) -> Vec<u16> {
         .collect()
 }
 
-fn check_diff_mask(
-    label: &str,
-    kernels: &dyn EncoderKernels,
-    src: &[u16],
-    pred: &[u16],
-    shift: u32,
-) {
+fn check_diff_mask(label: &str, src: &[u16], pred: &[u16], shift: u32) {
     let mut reference = vec![255; src.len() + 1];
     let mut actual = reference.clone();
-    ScalarKernels.diff_mask(src, pred, shift, &mut reference);
-    kernels.diff_mask(src, pred, shift, &mut actual);
+    compound::diff_mask_scalar(src, pred, shift, &mut reference);
+    compound::diff_mask_simd(src, pred, shift, &mut actual);
     for (i, (&value, &want)) in actual.iter().zip(&reference).enumerate() {
         assert_eq!(value, want, "{label}, storage offset {i}");
     }
 }
 
-fn time_diff_mask(
-    depth: BitDepth,
-    kernels: &dyn EncoderKernels,
-    implementation: &str,
-    src: &[u16],
-    pred: &[u16],
-) {
+fn time_diff_mask(depth: BitDepth, implementation: &str, src: &[u16], pred: &[u16]) {
     let len = src.len();
     let shift = u32::from(depth.bits()) - 8;
     let label = format!("encode/{}/diff_mask/{len}/{implementation}", depth.bits());
@@ -64,6 +52,13 @@ fn time_diff_mask(
         return;
     }
     let mut out = vec![255; len + 1];
+    if implementation == "reference" {
+        measure_case(&label, None, || {
+            compound::diff_mask_scalar(black_box(src), black_box(pred), shift, black_box(&mut out));
+            black_box(&out);
+        });
+        return;
+    }
     let descriptor = format!(
         r#"{{"version":1,"operation":"encoder-diff-mask","bit_depth":{},"sample_count":{len},
         "input_sample_bytes":2,"output_sample_bytes":1,"offsets":[0,0,0],"units":"samples",
@@ -101,21 +96,18 @@ fn time_diff_mask(
         resolved_backend: resolved,
         production_dispatch: false,
     };
-    let simd = implementation == "simd";
-    if simd
-        && verify_case(&label, &fixture, || {
-            let policy = std::env::var("SPLOT_SIMD").unwrap_or_else(|_| String::from("auto"));
-            assert_eq!(
-                policy, "auto",
-                "The {label} fixture uses the build baseline. Select auto."
-            );
-            check_diff_mask(&label, kernels, src, pred, shift);
-        })
-    {
+    if verify_case(&label, &fixture, || {
+        let policy = std::env::var("SPLOT_SIMD").unwrap_or_else(|_| String::from("auto"));
+        assert_eq!(
+            policy, "auto",
+            "The {label} fixture uses the build baseline. Select auto."
+        );
+        check_diff_mask(&label, src, pred, shift);
+    }) {
         return;
     }
-    measure_case(&label, simd.then_some(&fixture), || {
-        kernels.diff_mask(black_box(src), black_box(pred), shift, black_box(&mut out));
+    measure_case(&label, Some(&fixture), || {
+        compound::diff_mask_simd(black_box(src), black_box(pred), shift, black_box(&mut out));
         black_box(&out);
     });
 }
@@ -265,7 +257,7 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
         );
     }
     for len in MASK_LENGTHS {
-        time_diff_mask(depth, kernels, implementation, &src[..len], &pred[..len]);
+        time_diff_mask(depth, implementation, &src[..len], &pred[..len]);
     }
     time!(
         "cctx_stats",
@@ -607,7 +599,7 @@ fn diff_mask_matches_reference_at_timing_sizes() {
         let shift = u32::from(depth.bits()) - 8;
         for len in MASK_LENGTHS {
             let label = format!("{depth:?}, {len} samples");
-            check_diff_mask(&label, kernels(), &source[..len], &prediction[..len], shift);
+            check_diff_mask(&label, &source[..len], &prediction[..len], shift);
         }
     }
 }
