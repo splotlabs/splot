@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 from kernel_records import records as kernel_records
-from kernel_selection import select_rows, selection, text_row
+from kernel_selection import Case, select_rows, selection, text_row
 
 
 SUITES = {
@@ -99,8 +99,6 @@ def main():
         parser.error("--selection cannot be used with --case or --exact")
     if args.exact and not args.case:
         parser.error("--exact requires --case")
-    if args.mode == "verify" and not (args.exact or args.selection):
-        parser.error("verify requires --selection or an exact case")
     selected = selection(root, args.selection, SUITES, args.suite) if args.selection else []
     targets = {case.suite for case in selected} or ({args.suite} if args.suite else SUITES.keys())
     suites = {name: test for name, test in SUITES.items() if name in targets}
@@ -112,40 +110,40 @@ def main():
                 "SPLOT_KERNEL_VERIFY", "SPLOT_KERNEL_EXACT"):
         env.pop(key, None)
     env.setdefault("RUST_MIN_STACK", "16777216")
-    if selected:
-        if args.binaries:
-            for target, binary in binaries.items():
-                print(f"{target}\t{binary}", file=sys.stderr)
-
-        def read_selected_case(case, mode):
-            exact_env = {
-                **env,
-                "SPLOT_KERNEL_EXACT": "1",
-                "SPLOT_KERNEL": case.selector,
-            }
-            return run_suite(binaries[case.suite], case.suite, case.test, exact_env, root, mode, exact_test=True)
-
-        for row in select_rows(selected, args.mode, read_selected_case):
-            print(json.dumps(row) if args.json else text_row(row), flush=True)
-        return
     if args.exact:
         env["SPLOT_KERNEL_EXACT"] = "1"
-    labels = set()
-    for target, test in suites.items():
-        binary = binaries[target]
-        if args.binaries:
+    if args.binaries:
+        for target, binary in binaries.items():
             print(f"{target}\t{binary}", file=sys.stderr)
-        rows = run_suite(binary, target, test, env, root, args.mode)
-        if not args.case and not rows:
-            raise SystemExit(f"{target}: no kernel labels reported")
-        for row in rows:
-            selector = row["selector"]
-            if selector in labels:
-                raise SystemExit(f"Duplicate kernel label: {selector}")
-            labels.add(selector)
-            print(json.dumps(row) if args.json else text_row(row), flush=True)
-    if not labels:
-        raise SystemExit(f"No kernel labels matched {args.case!r}")
+
+    def read_case(case, mode):
+        exact_env = {**env, "SPLOT_KERNEL_EXACT": "1", "SPLOT_KERNEL": case.selector}
+        return run_suite(binaries[case.suite], case.suite, case.test, exact_env, root, mode, exact_test=True)
+
+    def catalog(mode):
+        labels = set()
+        for target, test in suites.items():
+            rows = run_suite(binaries[target], target, test, env, root, mode)
+            if not args.case and not rows:
+                raise SystemExit(f"{target}: no kernel labels reported")
+            for row in rows:
+                selector = row["selector"]
+                if selector in labels:
+                    raise SystemExit(f"Duplicate kernel label: {selector}")
+                labels.add(selector)
+                yield row
+        if not labels:
+            raise SystemExit(f"No kernel labels matched {args.case!r}")
+
+    if selected:
+        rows = select_rows(selected, args.mode, read_case)
+    elif args.mode == "verify" and not args.exact:
+        cases = (Case(row["suite"], row["test"], row["selector"]) for row in catalog("list"))
+        rows = select_rows(cases, "verify", read_case)
+    else:
+        rows = catalog(args.mode)
+    for row in rows:
+        print(json.dumps(row) if args.json else text_row(row), flush=True)
 
 
 if __name__ == "__main__":

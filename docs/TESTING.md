@@ -33,12 +33,19 @@ locally. CI runs registered fuzz-target smoke jobs separately.
 
 ## Isolated SIMD kernels
 
-Use `list` to find cases and `screen` for fast exploration.
+Use `list` to find a suite and selector. Use `verify` to check the selected
+workload against its reference. Use `screen` for a short timing run.
 
 ```sh
 python3 scripts/kernel-suite.py list --suite splot_decode --case gdf --json
-python3 scripts/kernel-suite.py screen --suite splot_decode --case gdf
+CASE=gdf/portable/mixed/Eight/16x2
+python3 scripts/kernel-suite.py verify --suite splot_decode --case "$CASE" --exact --json
+python3 scripts/kernel-suite.py screen --suite splot_decode --case "$CASE" --exact
 ```
+
+To check a family, omit `--exact` and supply part of its selector.
+To check a whole suite, omit `--case` as well. Each selected case must pass
+its own correctness check. Use `compare` below to measure a change.
 
 ### Compare release implementations and revisions
 
