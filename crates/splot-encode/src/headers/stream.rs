@@ -416,8 +416,9 @@ pub struct FrameFilterParams {
     /// `cdef_on_skip_txfm_frame_enable` (§ 5.18.7.10) of a frame with CDEF
     /// on: coded under `CDEF_ON_SKIP_TXFM_ADAPTIVE`, else the inferred value.
     pub cdef_on_skip: bool,
-    /// `allow_df_sub_pu` (§ 5.18.5.2) of an inter frame of a sequence with
-    /// `enable_df_sub_pu`: deblocking also filters prediction sub-unit edges.
+    /// `allow_df_sub_pu` (§ 5.18.5.2) of a regular inter frame in a sequence
+    /// with `enable_df_sub_pu`: deblocking also filters prediction sub-unit
+    /// edges. Intra and switch frames omit this flag and reject `true`.
     pub deblocking_sub_pu: bool,
     /// `LoopRestorationSize[0]` of luma restoration (§ 5.18.7.11); `None`
     /// turns luma restoration off.
@@ -432,9 +433,10 @@ pub struct FrameFilterParams {
     /// `RESTORE_NONE`. `switchable` must be `false`.
     pub lr_chroma_wiener_ns: [Option<FrameWienerNs>; 2],
     /// `ccso_params()` of each plane (§ 5.18.7.12); the frame codes
-    /// `ccso_frame_flag = 1` when a plane sets `ccso_planes`. An inter frame
-    /// codes `reuse_ccso`, `sb_reuse_ccso` and `ccso_ref_idx` of each plane and
-    /// skips the parameters of a `reuse_ccso` plane.
+    /// `ccso_frame_flag = 1` when a plane sets `ccso_planes`. Regular inter
+    /// frames code `reuse_ccso`, `sb_reuse_ccso` and `ccso_ref_idx` of each
+    /// plane and skip the parameters of a `reuse_ccso` plane; intra and switch
+    /// frames omit the reuse flags and reject reuse fields.
     pub ccso: [CcsoPlaneParams; 3],
     /// `gdf_params()` (§ 5.18.7.9) of a frame with `gdf_frame_enable = 1`;
     /// `None` codes `gdf_frame_enable = 0` when the sequence enables GDF.

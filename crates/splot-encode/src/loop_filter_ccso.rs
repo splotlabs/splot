@@ -317,8 +317,8 @@ fn ref_index_bits(input: &CcsoInput<'_>) -> u32 {
     }
 }
 
-/// The [`Reused`] sources of an inter frame with `ccso_reuse`; empty for a
-/// key frame or without it.
+/// The [`Reused`] sources of a regular inter frame with `ccso_reuse`; empty
+/// for intra or switch frames, or without it.
 fn reuse_sources(input: &CcsoInput<'_>, grid: CcsoGrid, planes: usize) -> Result<Reused> {
     let mut reused = Reused {
         sources: Vec::new(),
