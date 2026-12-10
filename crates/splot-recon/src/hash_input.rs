@@ -356,7 +356,10 @@ fn kernel_timing_output_words() {
                         for (sample, pixel) in
                             src[1..=width].iter().zip(dst[3..].chunks_exact_mut(bytes))
                         {
-                            pixel.copy_from_slice(&sample.to_le_bytes()[..bytes]);
+                            pixel[0] = *sample as u8;
+                            if bytes == 2 {
+                                pixel[1] = (sample >> 8) as u8;
+                            }
                         }
                     }
                     assert_eq!(got, &expected);
