@@ -67,12 +67,12 @@ jobs:
           mkdir results
           for checkout in baseline candidate; do
             git -C "$checkout" rev-parse HEAD >> results/revisions
+            (cd "$checkout" && rustc -vV) > "results/rustc-$checkout"
             sha256sum "$checkout/target/release/splot" >> results/binaries
             stat -c '%s %n' "$checkout/target/release/splot" >> results/sizes
             size -A "$checkout/target/release/splot" >> results/sections
           done
           lscpu > results/cpu
-          rustc -vV > results/rustc
       - name: Check the project
         id: quality
         if: ${{ inputs.check }}
