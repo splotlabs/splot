@@ -46,6 +46,8 @@ struct MotionCase<'a> {
     direction: &'a str,
     filter: &'a str,
     phase: [i32; 2],
+    second_x: i32,
+    forward: i32,
     dimensions: [usize; 2],
     stride: usize,
     signature: u64,
@@ -81,7 +83,7 @@ impl MotionCase<'_> {
                         left,
                         right,
                         BitDepth::Eight,
-                        FORWARD as i16,
+                        self.forward as i16,
                     ))
                     .unwrap()
                 }),
@@ -136,7 +138,7 @@ impl MotionCase<'_> {
         let pair = operation == "paired-put";
         let second = pair || operation.starts_with("compound-") || operation.starts_with("cell-");
         let second_start = if second {
-            format!(r#", "reference1_start_q10":[{},{y}]"#, x + SECOND_X)
+            format!(r#", "reference1_start_q10":[{},{y}]"#, x + self.second_x)
         } else {
             String::new()
         };
@@ -154,7 +156,10 @@ impl MotionCase<'_> {
                     r#", "operation":"{operation}","source_type":"u8","destination_type":"u16""#
                 )
             } else {
-                format!(r#", "operation":"{operation}","forward":{FORWARD}{second_start}"#)
+                format!(
+                    r#", "operation":"{operation}","forward":{}{second_start}"#,
+                    self.forward
+                )
             },
         );
         let fixture = Fixture {
@@ -508,6 +513,8 @@ fn kernel_timing_byte_put() {
                 "EightTap",
                 [0, 640],
             ),
+            #[cfg(target_arch = "aarch64")]
+            ("fullpel", InterpolationFilter::EightTap, "EightTap", [0, 0]),
         ] {
             if (x == 0 && w != 16) || (filter != InterpolationFilter::EightTap && w < 8) {
                 continue;
@@ -525,12 +532,44 @@ fn kernel_timing_byte_put() {
                 direction: dir,
                 filter: filter_name,
                 phase: [p.start_x, p.start_y],
+                second_x: if dir == "fullpel" { 1024 } else { SECOND_X },
+                forward: FORWARD,
                 dimensions: [w, h],
                 stride: w + 3,
                 signature,
                 policy: policy.as_str(),
                 backend: resolved.name(),
             };
+            #[cfg(target_arch = "aarch64")]
+            if dir == "fullpel" {
+                let first = reference_subpel_compound(&words, SOURCE, SOURCE, &p);
+                p.start_x += case.second_x;
+                let other = dimensions(w, h, filter, [p.start_x, p.start_y]);
+                let second = reference_subpel_compound(&words, SOURCE, SOURCE, &p);
+                let blocks = black_box([&block, &other]);
+                assert!(
+                    blocks
+                        .iter()
+                        .all(|b| b.horizontal.is_none() && b.vertical.is_none())
+                );
+                for forward in [8, 12, 20] {
+                    let label = format!("{}/weight-{forward}", case.label);
+                    let case = MotionCase {
+                        label: &label,
+                        forward,
+                        ..case
+                    };
+                    let expected = case.compound_pixels([&first, &second]);
+                    case.measure(
+                        "compound-fullpel",
+                        ("neon", "subpel.compound.fullpel.neon", false),
+                        KernelSource::NativeSimd("neon"),
+                        (&expected, true),
+                        |output| neon::compound_fullpel(t, blocks, forward, output, case.stride),
+                    );
+                }
+                continue;
+            }
             let pixels = reference_subpel(&words, SOURCE, SOURCE, &p);
             #[cfg(target_arch = "x86_64")]
             if filter == InterpolationFilter::Bilinear {
