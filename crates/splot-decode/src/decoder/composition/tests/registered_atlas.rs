@@ -78,10 +78,10 @@ fn kernel_timing_atlas_compositor() {
             {
                 match plane {
                     PictureSamples::Eight(view) => {
-                        splot_recon::write_visible_plane(BitDepth::Eight, view, &mut input).unwrap()
+                        splot_recon::write_visible_plane(BitDepth::Eight, view, &mut input).unwrap();
                     }
                     PictureSamples::Ten(view) => {
-                        splot_recon::write_visible_plane(BitDepth::Ten, view, &mut input).unwrap()
+                        splot_recon::write_visible_plane(BitDepth::Ten, view, &mut input).unwrap();
                     }
                 }
             }
