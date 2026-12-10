@@ -16,6 +16,8 @@ mod flow;
 mod kernel_timing;
 #[path = "motion_transform_kernels/matrix.rs"]
 mod matrix;
+#[path = "motion_transform_kernels/refinement.rs"]
+mod refinement;
 
 use common::{policy_and_backend, selected_backend};
 use kernel_timing::measure;
@@ -210,59 +212,6 @@ fn subpel<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
         start_x: p.start_x + 1200,
         ..p
     };
-    let mut windows = [[T::default(); REFINEMV_SEARCH_AREA]; 2];
-    let [first, second] = &mut windows;
-    for size in [16, 24] {
-        let near = SubpelPredictParams {
-            w: size,
-            h: size,
-            first_x: 13,
-            first_y: 13,
-            last_x: 11 + size as i32,
-            last_y: 11 + size as i32,
-            ..p
-        };
-        let far = SubpelPredictParams {
-            start_x: near.start_x + 256,
-            ..near
-        };
-        for (case, other, centre) in [("search", far, false), ("centre", near, true)] {
-            measure(&format!("refinemv/{}/{case}{size}", depth.bits()), || {
-                black_box(
-                    refinemv_search_windows_with(
-                        backend,
-                        black_box([&view; 2]),
-                        black_box([&near, &other]),
-                        centre,
-                        depth,
-                        [first, second],
-                    )
-                    .unwrap(),
-                );
-            });
-        }
-    }
-    let mut carry = BilinearOverlapCarry::default();
-    let overlap = SubpelPredictParams { w: 12, h: 12, ..p };
-    let adjacent = SubpelPredictParams {
-        start_x: p.start_x + (8 << 10),
-        ..overlap
-    };
-    measure(&format!("tip/{}/overlap-12x12-pair", depth.bits()), || {
-        for params in [&overlap, &adjacent] {
-            assert!(
-                subpel_predict_12x12_bilinear_overlap_into_with(
-                    backend,
-                    black_box(&view),
-                    black_box(params),
-                    black_box(&mut wide),
-                    12,
-                    &mut carry
-                )
-                .unwrap()
-            );
-        }
-    });
     if depth == BitDepth::Eight {
         measure("subpel/8/bilinear16", || {
             assert!(subpel_predict_bilinear_u8_with(
@@ -273,19 +222,6 @@ fn subpel<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
                 16
             ));
         });
-        for size in [12, 20] {
-            measure(&format!("refinemv/8/sad{size}"), || {
-                black_box(
-                    refinemv_area_sad_u8_with(
-                        backend,
-                        black_box([&view; 2]),
-                        [[12, 12], [13, 13]],
-                        [size, size],
-                    )
-                    .unwrap(),
-                );
-            });
-        }
     }
     for size in [4, 8] {
         let mut cells = CompoundCells::default();
@@ -422,6 +358,8 @@ fn motion() {
     warp::<u16>(backend, BitDepth::Ten);
     flow::flow::<u8>(selection, BitDepth::Eight);
     flow::flow::<u16>(selection, BitDepth::Ten);
+    refinement::refinement::<u8>(selection, BitDepth::Eight);
+    refinement::refinement::<u16>(selection, BitDepth::Ten);
 }
 
 /// Exercises both IST coefficient representations and the transposed output map
