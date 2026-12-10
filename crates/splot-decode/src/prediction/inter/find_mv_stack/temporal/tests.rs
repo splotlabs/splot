@@ -1554,7 +1554,7 @@ fn divide_tip_average(value: i32, count: usize) -> i32 {
 
 /// The whole-field § 7.10.4 reference: scale every cell, fill holes, then average
 /// through a row scratch.
-fn reference_prepare_tip_field(
+pub(super) fn reference_prepare_tip_field(
     field: &mut ProjectedTemporalMotionField,
     references: TipReferencePair,
     step: usize,

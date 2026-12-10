@@ -1621,11 +1621,74 @@ mod tests;
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_wedge() {
-    use crate::kernel_timing::measure;
+    use crate::kernel_timing::{Fixture, checked_case, fingerprint};
     use std::hint::black_box;
 
-    let backend = crate::kernel_backend::selected_backend().backend();
-    measure("compound/wedge-dominant/8x8", || {
-        black_box(wedge_dominant_lists(backend, 16, 16, black_box((2, false)), 0, 0).unwrap());
-    });
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let backend = resolved.backend();
+    let method = if cfg!(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "popcnt"
+    )) {
+        "bitmask32"
+    } else {
+        "saturating16"
+    };
+    let id = format!("wedge.dominance.{method}.{}", backend.kind());
+    let mut seen = [false; 3];
+    for index in 0..68u8 {
+        for (x, y) in [(0, 0), (8, 0), (0, 8), (8, 8)] {
+            let rows = splot_recon::wedge_mask_rows(16, 16, usize::from(index), false).unwrap();
+            let mask: Vec<_> = rows
+                .skip(y)
+                .take(8)
+                .flat_map(|row| row[x..x + 8].iter().copied())
+                .collect();
+            let first = mask.iter().filter(|&&m| m > 60).count();
+            let second = mask.iter().filter(|&&m| m < 4).count();
+            let (class, suffix, expected) = if first >= 60 {
+                (0, "/first", [true, false])
+            } else if second >= 60 {
+                (1, "/second", [false, true])
+            } else {
+                (2, "/mixed", [true, true])
+            };
+            let original = index == 2 && (x, y) == (0, 0);
+            let suffix = if original {
+                ""
+            } else if !seen[class] {
+                seen[class] = true;
+                suffix
+            } else {
+                continue;
+            };
+            let label = format!("compound/wedge-dominant/8x8{suffix}");
+            let descriptor = format!(
+                r#"{{"version":1,"operation":"wedge.dominance","block":[16,16],"unit":[8,8],"origin":[{x},{y}],"index":{index},"sign":false,"samples_per_call":64,"parity":true}}"#
+            );
+            let fixture = Fixture {
+                workload_id: &label,
+                descriptor: &descriptor,
+                input_fingerprint: fingerprint(mask),
+                implementation: &id,
+                requested_policy: policy.as_str(),
+                resolved_backend: resolved.name(),
+                production_dispatch: true,
+            };
+            checked_case(
+                &label,
+                &fixture,
+                &mut (),
+                |()| {
+                    wedge_dominant_lists(backend, 16, 16, black_box((index, false)), x, y).unwrap()
+                },
+                |(), got| assert_eq!(got, expected, "{label}"),
+            );
+        }
+        if index >= 2 && seen.iter().all(|&x| x) {
+            break;
+        }
+    }
+    assert_eq!(seen, [true; 3]);
 }

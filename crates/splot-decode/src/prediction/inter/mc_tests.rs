@@ -1146,3 +1146,114 @@ fn visible_samples<T: ReconSample>(frame: &DecodedFrame<T>, plane: PlaneId) -> V
         .flat_map(|row| row.iter().copied())
         .collect()
 }
+
+#[test]
+#[ignore = "isolated kernel timing in release mode"]
+fn kernel_timing_compound_blend() {
+    use crate::kernel_timing::{Fixture, checked_case, fingerprint};
+    use std::hint::black_box;
+
+    fn cases<T: ReconSample>(depth: BitDepth) {
+        let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+        let backend = resolved.backend();
+        for (width, shape) in [
+            (3, "padded4"),
+            (4, "lanes4"),
+            (8, "lanes8"),
+            (11, "overlap4"),
+        ] {
+            let frame = 32;
+            let source = |bias: i32| {
+                (0..width as i32)
+                    .map(|i| ((i * 179 + bias) % 1200 - 35) * 16 + 3)
+                    .collect::<Vec<_>>()
+            };
+            let (left, right) = (source(157), source(379));
+            for (pattern, origin, weight) in
+                [("uniform", 0, 12), ("outside", -16, 8), ("crossing", -2, 8)]
+            {
+                let scaling = derive_plane_scaling(0, 0, 0, 0, 0, 0, frame, frame, frame, frame);
+                let first = PlaneScaling {
+                    start_x: origin << 10,
+                    ..scaling
+                };
+                let blend = CompoundBlend::Average {
+                    implicit_mask: true,
+                    cwp_weight: weight,
+                };
+                let label = format!("compound/blend/{pattern}/{depth:?}/{width}x1");
+                let route = format!(
+                    "compound.blend.{pattern}.{shape}.{}.{}",
+                    T::TYPE_NAME,
+                    backend.kind()
+                );
+                let descriptor = format!(
+                    r#"{{"version":1,"operation":"compound.blend","sample_type":"{}","bit_depth":{},"shape":[{width},1],"frame":[32,32],"first_x":{origin},"second_x":0,"cwp_weight":{weight},"pixels_per_call":{width},"parity":true}}"#,
+                    T::TYPE_NAME,
+                    depth.bits()
+                );
+                let fixture = Fixture {
+                    workload_id: &label,
+                    descriptor: &descriptor,
+                    input_fingerprint: fingerprint(
+                        left.iter()
+                            .chain(&right)
+                            .flat_map(|x| x.to_le_bytes())
+                            .chain(origin.to_le_bytes())
+                            .chain(weight.to_le_bytes()),
+                    ),
+                    implementation: &route,
+                    requested_policy: policy.as_str(),
+                    resolved_backend: resolved.name(),
+                    production_dispatch: true,
+                };
+                let guard = T::try_from_u16(107).unwrap();
+                let mut out = vec![guard; width + 2];
+                checked_case(
+                    &label,
+                    &fixture,
+                    out.as_mut_slice(),
+                    |dst| {
+                        blend_compound_average(
+                            backend,
+                            black_box(&left),
+                            black_box(&right),
+                            depth,
+                            width,
+                            1,
+                            blend,
+                            first,
+                            scaling,
+                            frame as usize,
+                            frame as usize,
+                            &mut dst[1..=width],
+                            width,
+                        )
+                        .unwrap();
+                    },
+                    |dst, ()| {
+                        assert_eq!((dst[0].to_u16(), dst[width + 1].to_u16()), (107, 107));
+                        for col in 0..width {
+                            let w = if weight != 8 {
+                                i32::from(weight)
+                            } else if origin + col as i32 >= 0 {
+                                8
+                            } else {
+                                0
+                            };
+                            let expected = round2_i32(w * left[col] + (16 - w) * right[col], 8)
+                                .clamp(0, i32::from(depth.max_sample()));
+                            assert_eq!(
+                                i32::from(dst[col + 1].to_u16()),
+                                expected,
+                                "{label} at {col}"
+                            );
+                        }
+                    },
+                );
+            }
+        }
+    }
+    cases::<u8>(BitDepth::Eight);
+    cases::<u16>(BitDepth::Ten);
+}
