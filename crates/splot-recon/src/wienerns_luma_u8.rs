@@ -502,7 +502,7 @@ mod tests {
         checked_word_rows::<LumaTaps, LUMA_WINDOW_ROWS, CELL_REACH, { H * STRIDE + 2 }>(
             backend,
             "wiener.ns.luma",
-            &Rows {
+            || Rows {
                 window: &rows,
                 classes: Classes::Cells {
                     cells: &cells,
