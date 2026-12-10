@@ -25,6 +25,7 @@ import tomllib
 
 
 SCHEMA = 1
+REPORT_FILES = {"metadata.json", "raw.jsonl", "summary.md", "replay.txt", "diagnostics.log"}
 BACKENDS = ("auto", "sse2", "avx2", "avx512", "neon")
 BUILD_ENV = re.compile(
     r"^(?:RUST(?:C.*|FLAGS|UP_TOOLCHAIN|_MIN_STACK)|CARGO_.*|(?:CC|CXX|AR|LD|"
@@ -134,6 +135,15 @@ def checkout(root, destination, revision):
     git(destination, "checkout", "--detach", "--quiet", revision)
 
 
+def previous_report(directory):
+    try:
+        metadata = load((directory / "metadata.json").read_bytes())
+        return (metadata["version"] == SCHEMA and "started_at" in metadata
+                and metadata["raw_sha256"] == file_digest(directory / "raw.jsonl"))
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
 def dirty_snapshot(root, destination, out):
     if resolve(root, "HEAD") != resolve(destination, "HEAD"):
         raise ValueError("HEAD changed before the snapshot. Repeat the command.")
@@ -141,12 +151,17 @@ def dirty_snapshot(root, destination, out):
     if patch:
         git(destination, "apply", "--binary", "--whitespace=nowarn", data=patch)
     untracked = git(root, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0")
-    manifest = []
+    manifest, reports = [], {}
     for name in filter(None, untracked):
         path = Path(os.fsdecode(name))
         source = root / path
         if source.is_relative_to(out):
             continue
+        if source.name in REPORT_FILES:
+            if source.parent not in reports:
+                reports[source.parent] = previous_report(source.parent)
+            if reports[source.parent]:
+                continue
         mode = source.lstat().st_mode
         if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
             raise ValueError(f"The snapshot cannot copy {path}. Use a regular file or symbolic link.")
@@ -201,11 +216,17 @@ def actual_rustc(log, suite, host):
     target = argv[argv.index("--target") + 1] if "--target" in argv else host
     if target != host:
         raise ValueError("The compiler target differs from the native host.")
-    flags = [
-        argv[index + 1] for index, value in enumerate(argv)
-        if value in ("-C", "--codegen", "-Z")
-        and not argv[index + 1].startswith(("metadata=", "extra-filename=", "incremental="))
-    ]
+    flags = []
+    for index, value in enumerate(argv):
+        match = re.fullmatch(r"(-C|-Z|--codegen=)(.*)", value)
+        if value == "--codegen":
+            flag = argv[index + 1]
+        elif match:
+            flag = match[2] or argv[index + 1]
+        else:
+            continue
+        if not flag.startswith(("metadata=", "extra-filename=", "incremental=")):
+            flags.append(flag)
     return target, flags
 
 
@@ -239,6 +260,7 @@ def read_cache(entry, source_key):
         record = load((entry / "build.json").read_text())
         if (
             record["key"] == source_key
+            and "dependency_features" in record
             and record["binary_sha256"] == file_digest(entry / "artifact")
             and os.access(entry / "artifact", os.X_OK)
         ):
@@ -273,9 +295,14 @@ def build_suite(source, suite, test, argv, revision, fingerprint, cache, tempora
         host = next(line.removeprefix("host: ") for line in provenance["rustc"].splitlines()
                     if line.startswith("host: "))
         target_triple, flags = actual_rustc(log, suite, host)
-        features = next(
-            row["features"] for row in cargo_records if row.get("executable") == str(artifact)
-        )
+        features = next(row["features"] for row in cargo_records if row.get("executable") == str(artifact))
+        dependency_features = {}
+        for row in cargo_records:
+            if row.get("reason") != "compiler-artifact" or row["profile"]["test"]:
+                continue
+            package = row["package_id"].replace(source.as_uri(), "$SOURCE")
+            groups = dependency_features.setdefault(package, set())
+            groups.add(tuple(sorted(row["features"])))
         entry.mkdir(exist_ok=True, mode=0o700)
         with tempfile.TemporaryDirectory(dir=entry) as staging:
             staging = Path(staging)
@@ -283,6 +310,8 @@ def build_suite(source, suite, test, argv, revision, fingerprint, cache, tempora
             record = {
                 "key": key, "binary_sha256": file_digest(staging / "artifact"),
                 "target": target_triple, "codegen_flags": flags, "features": sorted(features),
+                "dependency_features": [[name, sorted(map(list, groups))]
+                                        for name, groups in sorted(dependency_features.items())],
                 "command": portable.value(build_argv),
             }
             write_json(staging / "build.json", record)
@@ -293,7 +322,7 @@ def build_suite(source, suite, test, argv, revision, fingerprint, cache, tempora
 
 def check_builds(before, after):
     for name in ("rustc", "cargo", "profile", "profile_settings", "config_sha256", "lock_sha256",
-                 "environment", "target", "codegen_flags", "features"):
+                 "environment", "target", "codegen_flags", "features", "dependency_features"):
         if before[name] != after[name]:
             raise ValueError(f"The builds differ in {name}. Use comparable build inputs.")
 

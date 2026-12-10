@@ -42,6 +42,18 @@ class KernelRevisionTest(unittest.TestCase):
             fingerprint.append(runner.dirty_snapshot(self.repo, destination, self.root / "report"))
             self.assertEqual((destination / "tracked").read_text(), "working\n")
             self.assertEqual((destination / "untracked").read_text(), "new fixture\n")
+            if name == "first":
+                report = self.repo / "previous"
+                report.mkdir()
+                (report / "raw.jsonl").write_text("")
+                runner.write_json(report / "metadata.json", {
+                    "version": runner.SCHEMA, "started_at": "fixture",
+                    "raw_sha256": runner.digest(b""),
+                })
+                self.assertEqual(set(runner.git(self.repo, "status", "--porcelain").splitlines()),
+                                 {*before.splitlines(), b"?? previous/"})
+                before = runner.git(self.repo, "status", "--porcelain")
+        self.assertFalse((destination / "previous").exists())
         self.assertEqual(fingerprint[0], fingerprint[1])
         self.assertEqual(runner.git(self.repo, "status", "--porcelain"), before)
         self.assertEqual(runner.git(self.repo, "show", ":tracked"), b"staged\n")
@@ -54,7 +66,7 @@ class KernelRevisionTest(unittest.TestCase):
         artifact.chmod(0o700)
         runner.write_json(entry / "build.json", {
             "key": "fixture",
-            "binary_sha256": runner.file_digest(artifact),
+            "binary_sha256": runner.file_digest(artifact), "dependency_features": {},
         })
         self.assertIsNotNone(runner.read_cache(entry, "fixture"))
         self.assertIsNone(runner.read_cache(entry, "other fixture"))
@@ -98,7 +110,7 @@ sys.exit(runner.main(Path({str(self.repo)!r}), {{"fixture": "test"}}, build, Non
     def test_build_compatibility_and_redaction(self):
         build = dict.fromkeys((
             "rustc", "cargo", "profile", "profile_settings", "config_sha256", "lock_sha256",
-            "environment", "target", "codegen_flags", "features",
+            "environment", "target", "codegen_flags", "features", "dependency_features",
         ))
         runner.check_builds(build, {**build, "revision": self.revision, "binary_sha256": "new"})
         with self.assertRaisesRegex(ValueError, "differ in codegen_flags"):
