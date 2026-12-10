@@ -57,7 +57,8 @@ fn kernel_timing_atlas_compositor() {
         let groups: Vec<_> = by_pts
             .into_values()
             .map(|pair| {
-                let pair: [&Picture; 2] = pair.try_into().unwrap();
+                let mut pair: [&Picture; 2] = pair.try_into().unwrap();
+                pair.sort_unstable_by_key(|picture| picture.extended_layer_id().get());
                 let layout = pair[0]
                     .atlas_associations()
                     .iter()
@@ -70,7 +71,7 @@ fn kernel_timing_atlas_compositor() {
         assert_eq!(groups.len(), frames);
 
         let mut input = stream.to_vec();
-        for picture in &pictures {
+        for picture in groups.iter().flat_map(|(_, pair)| pair) {
             for plane in [PlaneId::Y, PlaneId::U, PlaneId::V]
                 .into_iter()
                 .filter_map(|plane| picture.plane(plane))
