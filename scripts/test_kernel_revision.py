@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import os
 from pathlib import Path
@@ -42,7 +42,7 @@ class KernelRevisionTest(unittest.TestCase):
         for name in ("first", "second"):
             destination = self.root / name
             runner.checkout(self.repo, destination, self.revision)
-            fingerprint.append(runner.dirty_snapshot(self.repo, destination, self.root / "report"))
+            fingerprint.append(runner.dirty_snapshot(self.repo, destination, self.root / "report", []))
             self.assertEqual((destination / "tracked").read_text(), "working\n")
             self.assertEqual((destination / "untracked").read_text(), "new fixture\n")
             if name == "first":
@@ -70,7 +70,7 @@ class KernelRevisionTest(unittest.TestCase):
         def snapshot(name):
             destination = self.root / name
             runner.checkout(self.repo, destination, self.revision)
-            return runner.dirty_snapshot(self.repo, destination, self.root / "report")
+            return runner.dirty_snapshot(self.repo, destination, self.root / "report", [])
 
         first = snapshot("first")
         (self.repo / "tracked").write_text("different")
@@ -92,7 +92,7 @@ class KernelRevisionTest(unittest.TestCase):
         def snapshot(name):
             destination = self.root / name
             runner.checkout(self.repo, destination, self.revision)
-            fingerprint = runner.dirty_snapshot(self.repo, destination, self.root / "new-report")
+            fingerprint = runner.dirty_snapshot(self.repo, destination, self.root / "new-report", [])
             self.assertEqual((destination / "results" / "user-file").read_text(), "local input")
             self.assertFalse((destination / "results" / "diagnostics.log").exists())
             return fingerprint
@@ -101,6 +101,41 @@ class KernelRevisionTest(unittest.TestCase):
         (report / runner.REPORT_MARKER).mkdir()
         (report / "diagnostics.log").write_text("Partial diagnostics")
         self.assertEqual(before, snapshot("after"))
+
+    def test_dirty_compare_uses_canonical_tmpdir_and_lists_reserved_files(self):
+        actual = self.root / "actual"
+        actual.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(actual, target_is_directory=True)
+        previous = self.repo / "previous"
+        previous.mkdir()
+        (previous / runner.REPORT_MARKER).mkdir()
+        (previous / "summary.md").write_text("Reserved report file")
+        (previous / "input").write_text("Keep this file")
+        out = self.repo / "new-report"
+        args = runner.arguments({"fixture": "test"}, [
+            "compare", "--suite", "fixture", "--case", "example", "--base", "HEAD",
+            "--dirty", "--out", str(out),
+        ])
+
+        def build(source, *rest):
+            if source.name == "after":
+                self.assertEqual(source, source.resolve())
+                self.assertEqual((source / "previous" / "input").read_text(), "Keep this file")
+                self.assertFalse((source / "previous" / "summary.md").exists())
+                raise KeyboardInterrupt
+            return source / "binary", {}
+
+        stderr = io.StringIO()
+        with patch.dict(os.environ, {"TMPDIR": str(alias), "XDG_CACHE_HOME": str(self.root / "cache")}), \
+                patch.object(tempfile, "tempdir", None), patch.object(runner, "build_suite", build), \
+                redirect_stderr(stderr):
+            self.assertEqual(runner.compare(args, self.repo, "test", lambda *_: [], None),
+                             130, stderr.getvalue())
+        metadata, _ = runner.load_report(out)
+        self.assertIn("after build", metadata["reason"])
+        self.assertIn("Excluded reserved report file previous/summary.md",
+                      (out / "diagnostics.log").read_text())
 
     def test_replay_flags_record_effective_backend(self):
         args = runner.arguments({"fixture": "test"}, [

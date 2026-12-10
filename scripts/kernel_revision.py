@@ -184,7 +184,7 @@ def check_snapshot_links(snapshot):
                 raise ValueError(f"Link {link.relative_to(snapshot)} must point to a file or directory in the snapshot.")
 
 
-def dirty_snapshot(root, destination, out):
+def dirty_snapshot(root, destination, out, excluded_reports):
     if resolve(root, "HEAD") != resolve(destination, "HEAD"):
         raise ValueError("HEAD changed before the snapshot. Repeat the command.")
     patch = git(root, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "HEAD")
@@ -201,6 +201,7 @@ def dirty_snapshot(root, destination, out):
             if source.parent not in reports:
                 reports[source.parent] = previous_report(source.parent)
             if reports[source.parent]:
+                excluded_reports.append(path)
                 continue
         mode = source.lstat().st_mode
         if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
@@ -703,7 +704,7 @@ def compare(args, root, test, build_command, executables):
     raw = b""
     with tempfile.TemporaryDirectory(prefix="splot-kernel-") as directory, \
             (out / "diagnostics.log").open("w", encoding="utf-8") as diagnostics:
-        temporary = Path(directory)
+        temporary = Path(directory).resolve()
         temporary_raw = temporary / "raw.jsonl"
         portable = Portable(root, cache, out, temporary)
         stage = "setup"
@@ -740,13 +741,19 @@ def compare(args, root, test, build_command, executables):
                         continue
                     source = temporary / side
                     checkout(root, source, revision)
-                    fingerprint = dirty_snapshot(root, source, out) if dirty else None
-                    if not dirty:
-                        check_snapshot_links(source)
+                    fingerprint = None
                     if dirty:
+                        excluded = []
+                        try:
+                            fingerprint = dirty_snapshot(root, source, out, excluded)
+                        finally:
+                            for path in excluded:
+                                diagnostics.write(portable.text(f"Excluded reserved report file {path}.\n"))
                         if args.expect_dirty and args.expect_dirty != fingerprint:
                             raise ValueError("The dirty snapshot does not match --expect-dirty.")
                         replay = replay.rstrip() + " --expect-dirty " + fingerprint + "\n"
+                    else:
+                        check_snapshot_links(source)
                     binaries[side], metadata["builds"][side] = build_suite(
                         source, args.suite, test, argv, revision, fingerprint, cache, temporary,
                         diagnostics, portable, executables,
