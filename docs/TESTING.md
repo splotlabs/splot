@@ -72,7 +72,11 @@ paired median above the 90th percentile of absolute A/A changes. Report the
 reset-only case (for example, `gdf/reset/mixed/Eight/16x2`) separately.
 
 For legacy fixtures, check parity and compare the same case in each executable.
-Use `compare-kernels.py BEFORE AFTER --test TEST --case CASE --cpu-time --control`.
+
+```sh
+python3 scripts/compare-kernels.py "$BEFORE" "$AFTER" \
+  --test "$TEST" --case "$CASE" --cpu-time --control
+```
 
 Check the pinned 8-bit and 10-bit streams in [the conformance guide](CONFORMANCE.md).
 Compare `decode --output-format hash` at 1 and 12 threads before claiming a
