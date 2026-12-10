@@ -669,7 +669,6 @@ fn add_residual_lanes<S: Simd, const LANES: usize>(
 #[cfg(test)]
 mod tests {
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     #[ignore = "isolated kernel timing"]
     fn kernel_timing_clip_add_bytes() {
@@ -689,7 +688,10 @@ mod tests {
                 r#"{{"version":1,"parity":true,"bit_depth":8,"pixels_per_call":{N},"output_offset_samples":1,"output_guard":165}}"#
             );
             let mut out = vec![0xa5; N + 2];
+            #[cfg(target_arch = "x86_64")]
             let avx2 = host.backend().avx2_token();
+            #[cfg(not(target_arch = "x86_64"))]
+            let avx2: Option<()> = None;
             splot_core::with_simd!(host.backend(), simd => {
                 for (variant, token) in [("generic", None), ("native", avx2)] {
                     if variant == "native" && token.is_none() {

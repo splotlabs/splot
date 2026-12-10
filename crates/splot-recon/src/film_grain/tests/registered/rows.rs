@@ -240,51 +240,59 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
                     .unwrap()
                 })
                 .collect();
-            let operation = match (chroma, &lut.table) {
-                (false, _) => format!("luma.{table}"),
-                (true, ScaleTable::Wide { .. }) => "chroma.wide-table".into(),
-                (true, _) => "chroma.noise".into(),
-            };
-            guarded(
-                timing,
-                &work,
-                selection,
-                (
-                    &format!("film-grain.{operation}.{kind}"),
-                    KernelSource::GenericSimd(kind.as_str()),
-                ),
-                &expected,
-                guard,
-                |dst| match (chroma, &lut.table) {
-                    (false, _) => add_luma_noise_row(
+            macro_rules! apply_case {
+                ($operation:expr, $run:expr) => {
+                    guarded(
+                        timing,
+                        &work,
+                        selection,
+                        (
+                            &format!("film-grain.{}.{kind}", $operation),
+                            KernelSource::GenericSimd(kind.as_str()),
+                        ),
+                        &expected,
+                        guard,
+                        $run,
+                    )
+                };
+            }
+            match (chroma, &lut.table) {
+                (false, _) => apply_case!(format_args!("luma.{table}"), |dst| {
+                    add_luma_noise_row(
                         simd,
                         dst,
                         black_box(&src),
                         black_box(&lut),
                         black_box(&noise),
                         params,
-                    ),
-                    (true, ScaleTable::Wide { planes, tail }) => add_wide_scale_noise_row(
-                        simd,
-                        dst,
-                        black_box(&src),
-                        Some(black_box(&index)),
-                        black_box(&noise),
-                        planes,
-                        *tail,
-                        depth,
-                        params,
-                    ),
-                    (true, _) => add_noise_row::<_, _, false>(
+                    )
+                }),
+                (true, ScaleTable::Wide { planes, tail }) => {
+                    apply_case!("chroma.wide-table", |dst| {
+                        add_wide_scale_noise_row(
+                            simd,
+                            dst,
+                            black_box(&src),
+                            Some(black_box(&index)),
+                            black_box(&noise),
+                            planes,
+                            *tail,
+                            depth,
+                            params,
+                        )
+                    })
+                }
+                (true, _) => apply_case!("chroma.noise", |dst| {
+                    add_noise_row::<_, _, false>(
                         simd,
                         dst,
                         black_box(&src),
                         black_box(&scale),
                         black_box(&noise),
                         params,
-                    ),
-                },
-            );
+                    )
+                }),
+            }
         }
     }
 }
