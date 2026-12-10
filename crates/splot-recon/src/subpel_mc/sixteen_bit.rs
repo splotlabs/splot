@@ -3,6 +3,7 @@
 
 //! Unscaled § 7.13.3.18 interpolation of 16-bit storage in word lanes.
 
+use super::ObserveRoute;
 use super::block::{self, Block, Sink, Window, is_cell};
 use super::cell::{Cell, Plane, Written};
 use crate::PlaneSlice;
@@ -39,6 +40,15 @@ pub(super) fn predict<T: ReconSample>(
     block: &Block<'_, T>,
     sink: &mut Sink<'_>,
 ) -> bool {
+    predict_observed(backend, block, sink, &mut ())
+}
+
+pub(super) fn predict_observed<T: ReconSample>(
+    backend: SimdBackend,
+    block: &Block<'_, T>,
+    sink: &mut Sink<'_>,
+    observer: &mut impl ObserveRoute,
+) -> bool {
     let filtered = block.horizontal.is_some() || block.vertical.is_some();
     let Some(source) = T::u16_slice(block.source).filter(|_| {
         filtered
@@ -51,17 +61,31 @@ pub(super) fn predict<T: ReconSample>(
         return false;
     };
     let block = block.with_source(source);
-    predict_u16(backend, &block, sink);
+    predict_u16(backend, &block, sink, observer);
     true
 }
 
 #[inline]
-fn predict_u16(backend: SimdBackend, block: &Block<'_, u16>, sink: &mut Sink<'_>) {
-    dispatch!(
-        backend,
-        predict(block, sink),
-        super::portable::predict_staged(backend, block, sink)
-    );
+fn predict_u16(
+    backend: SimdBackend,
+    block: &Block<'_, u16>,
+    sink: &mut Sink<'_>,
+    observer: &mut impl ObserveRoute,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(token) = backend.avx2_token() {
+        avx2::predict(token, block, sink);
+        observer.kernel("subpel.word.avx2");
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(token) = backend.neon_token() {
+        neon::predict(token, block, sink);
+        observer.kernel("subpel.word.neon");
+        return;
+    }
+    super::portable::predict_staged(backend, block, sink);
+    observer.kernel("subpel.word.portable");
 }
 
 pub(super) fn compound(

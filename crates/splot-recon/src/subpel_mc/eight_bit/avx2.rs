@@ -3,6 +3,7 @@
 
 //! The eight-bit unscaled § 7.13.3.18 interpolation of `super` in AVX2 lanes.
 
+use super::super::ObserveRoute;
 use super::super::block::{Block, Sink, Taps, Window};
 use super::super::cell::{Cell, Plane, Written};
 use super::super::rows::{self, Average, Out, Prep, Put};
@@ -17,25 +18,39 @@ fn fits<T>(block: &Block<'_, T>) -> bool {
     block.w >= 16 || (block.h.is_multiple_of(2) && (block.w == 4 || block.w >= 8))
 }
 
-pub(super) fn predict(t: Avx2, block: &Block<'_, u8>, sink: &mut Sink<'_>) -> bool {
+pub(super) fn predict(
+    t: Avx2,
+    block: &Block<'_, u8>,
+    sink: &mut Sink<'_>,
+    observer: &mut impl ObserveRoute,
+) -> bool {
     if fits(block) {
         predict_on(t, block, sink);
+        observer.kernel("subpel.byte.avx2.strips");
         true
     } else {
         false
     }
 }
 
-pub(super) fn put(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
+pub(super) fn put(
+    t: Avx2,
+    block: &Block<'_, u8>,
+    output: &mut [u8],
+    stride: usize,
+    observer: &mut impl ObserveRoute,
+) -> bool {
     let size = block.w;
     let filtered = block.horizontal.is_some() || block.vertical.is_some();
     let narrow = size == 4 && block.horizontal.is_some_and(|taps| taps.count > 2);
     let cell = block.h == size && (size == 4 || size == 8) && filtered && !narrow;
     if cell && cell::put(t, block, size, output, stride) {
+        observer.kernel("subpel.byte.avx2.cell");
         return true;
     }
     if fits(block) {
         put_on(t, block, output, stride);
+        observer.kernel("subpel.byte.avx2.strips");
         true
     } else {
         false
@@ -51,7 +66,7 @@ pub(super) fn put_pair(
         return false;
     }
     for (block, (output, stride)) in blocks.into_iter().zip(outputs) {
-        let _ = put(t, block, output, stride);
+        let _ = put(t, block, output, stride, &mut ());
     }
     true
 }

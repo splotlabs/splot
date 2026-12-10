@@ -233,6 +233,11 @@ pub use subpel_mc::{
     subpel_predict_block_compound_intermediate_into_with, subpel_predict_block_into_with,
     subpel_predict_block_strided_into_with, subpel_put_block_with,
 };
+#[cfg(feature = "test-oracle")]
+pub use subpel_mc::{
+    SubpelRoute, subpel_predict_block_compound_average_route_with,
+    subpel_predict_block_compound_intermediate_route_with, subpel_predict_block_strided_route_with,
+};
 pub use transform_params::{
     TransformPass, dpcm_direction, get_transform_1d_type, transform_shift, tx_size_index,
 };

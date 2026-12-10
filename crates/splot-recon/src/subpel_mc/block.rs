@@ -5,8 +5,9 @@
 
 use super::{
     INTER_ROUND1_COMPOUND, INTER_ROUND1_NON_COMPOUND, InterpolationFilter, NUM_FILTER_TYPES,
-    NUM_PHASES, NUM_TAPS, SCALE_SUBPEL_BITS, SUBPEL_FILTERS, SUBPEL_MASK, SubpelPredictParams,
-    plane_bounded, with_compound_pred0, with_compound_pred0_narrow, with_subpel_intermediate,
+    NUM_PHASES, NUM_TAPS, ObserveRoute, SCALE_SUBPEL_BITS, SUBPEL_FILTERS, SUBPEL_MASK,
+    SubpelPredictParams, plane_bounded, with_compound_pred0, with_compound_pred0_narrow,
+    with_subpel_intermediate,
 };
 use crate::PlaneSlice;
 use crate::format::ReconSample;
@@ -583,12 +584,24 @@ pub(super) fn with_block<T: Sample, Res>(
     slot: usize,
     f: impl FnOnce(&Block<'_, T>) -> Res,
 ) -> Option<Res> {
+    with_block_route(backend, window, view, bounds, slot, |block, _| f(block))
+}
+
+#[expect(clippy::inline_always)]
+#[inline(always)]
+pub(super) fn with_block_route<T: Sample, Res>(
+    backend: splot_core::simd::SimdBackend,
+    window: &Window,
+    view: &PlaneSlice<'_, T>,
+    bounds: [i32; 4],
+    slot: usize,
+    f: impl FnOnce(&Block<'_, T>, &'static str) -> Res,
+) -> Option<Res> {
     if let Some(origin) = window.origin(view.geometry(), bounds) {
-        return Some(f(&window.block(
-            view.samples(),
-            view.stride_samples(),
-            origin,
-        )));
+        return Some(f(
+            &window.block(view.samples(), view.stride_samples(), origin),
+            "direct",
+        ));
     }
     emulated(backend, *window, view, bounds, slot, f)
 }
@@ -601,14 +614,17 @@ fn emulated<T: Sample, Res>(
     view: &PlaneSlice<'_, T>,
     bounds: [i32; 4],
     slot: usize,
-    f: impl FnOnce(&Block<'_, T>) -> Res,
+    f: impl FnOnce(&Block<'_, T>, &'static str) -> Res,
 ) -> Option<Res> {
     if let Some(block) = window.direct_padded_block(view, bounds) {
-        return Some(f(&block));
+        return Some(f(&block, "padded"));
     }
     let len = usize::from(window.rows) * reach(usize::from(window.w));
     T::with_storage(slot, len, |storage| {
-        Some(f(&window.emulate(backend, view, bounds, storage)?))
+        Some(f(
+            &window.emulate(backend, view, bounds, storage)?,
+            "emulated",
+        ))
     })
 }
 
@@ -618,6 +634,7 @@ pub(super) fn predict<T: ReconSample>(
     params: &SubpelPredictParams,
     mut sink: Sink<'_>,
     scratch: Option<&mut [i16]>,
+    observer: &mut impl ObserveRoute,
 ) {
     #[expect(clippy::inline_always)]
     #[inline(always)]
@@ -647,30 +664,38 @@ pub(super) fn predict<T: ReconSample>(
         if let Some(origin) = window.origin(reference.geometry(), bounds) {
             if let Some(src) = T::u8_slice(reference.samples()) {
                 let blk = window.block(src, reference.stride_samples(), origin);
-                kernels(backend, &blk, &mut sink, scratch);
+                observer.window("direct");
+                kernels_observed(backend, &blk, &mut sink, scratch, observer);
                 return;
             }
             if let Some(src) = T::u16_slice(reference.samples()) {
                 let blk = window.block(src, reference.stride_samples(), origin);
-                kernels(backend, &blk, &mut sink, scratch);
+                observer.window("direct");
+                kernels_observed(backend, &blk, &mut sink, scratch, observer);
                 return;
             }
         }
         if let Some(view) = reference.as_u8() {
-            emulated(backend, window, &view, bounds, 0, |block| {
-                kernels(backend, block, &mut sink, scratch);
+            emulated(backend, window, &view, bounds, 0, |block, route| {
+                observer.window(route);
+                kernels_observed(backend, block, &mut sink, scratch, observer);
             });
         } else if let Some(view) = reference.as_u16() {
-            emulated(backend, window, &view, bounds, 0, |block| {
-                kernels(backend, block, &mut sink, scratch);
+            emulated(backend, window, &view, bounds, 0, |block, route| {
+                observer.window(route);
+                kernels_observed(backend, block, &mut sink, scratch, observer);
             });
         }
         return;
     }
     if let Some(view) = reference.as_u8() {
         dispatch_scaled(backend, &view, params, &mut sink);
+        observer.window("scaled");
+        observer.kernel("subpel.byte.scaled");
     } else if let Some(view) = reference.as_u16() {
         dispatch_scaled(backend, &view, params, &mut sink);
+        observer.window("scaled");
+        observer.kernel("subpel.word.scaled");
     }
 }
 
@@ -695,12 +720,27 @@ pub(super) fn kernels<T: Sample>(
     sink: &mut Sink<'_>,
     scratch: Option<&mut [i16]>,
 ) {
-    if super::eight_bit::predict(backend, block, sink)
-        || super::sixteen_bit::predict(backend, block, sink)
+    kernels_observed(backend, block, sink, scratch, &mut ());
+}
+
+pub(super) fn kernels_observed<T: Sample>(
+    backend: splot_core::simd::SimdBackend,
+    block: &Block<'_, T>,
+    sink: &mut Sink<'_>,
+    scratch: Option<&mut [i16]>,
+    observer: &mut impl ObserveRoute,
+) {
+    if super::eight_bit::predict_observed(backend, block, sink, observer)
+        || super::sixteen_bit::predict_observed(backend, block, sink, observer)
     {
         return;
     }
     portable(backend, block, sink, scratch);
+    observer.kernel(if size_of::<T>() == 1 {
+        "subpel.byte.portable"
+    } else {
+        "subpel.word.portable"
+    });
 }
 
 #[cold]

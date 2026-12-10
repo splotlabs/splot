@@ -3,6 +3,7 @@
 
 //! Eight-bit unscaled § 7.13.3.18 interpolation in byte lanes.
 
+use super::ObserveRoute;
 use super::block::{self, Block, Sink, Taps, Window, is_cell};
 use super::cell::{Cell, Plane, Written};
 use crate::PlaneSlice;
@@ -44,10 +45,20 @@ pub(super) fn pairs(taps: Option<&Taps>) -> usize {
     taps.map_or(0, |taps| taps.count)
 }
 
+#[cfg(test)]
 pub(super) fn predict<T: ReconSample>(
     backend: SimdBackend,
     block: &Block<'_, T>,
     sink: &mut Sink<'_>,
+) -> bool {
+    predict_observed(backend, block, sink, &mut ())
+}
+
+pub(super) fn predict_observed<T: ReconSample>(
+    backend: SimdBackend,
+    block: &Block<'_, T>,
+    sink: &mut Sink<'_>,
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     let admitted = match sink {
         Sink::PutWide { max, .. } => *max == u16::from(u8::MAX),
@@ -58,34 +69,56 @@ pub(super) fn predict<T: ReconSample>(
         return false;
     };
     let block = block.with_source(source);
-    predict_u8(backend, &block, sink);
+    predict_u8(backend, &block, sink, observer);
     true
 }
 
 #[inline]
-fn predict_u8(backend: SimdBackend, block: &Block<'_, u8>, sink: &mut Sink<'_>) {
-    kernel_or!(
-        backend,
-        predict(block, sink),
-        super::portable::predict_staged(backend, block, sink)
-    );
+fn predict_u8(
+    backend: SimdBackend,
+    block: &Block<'_, u8>,
+    sink: &mut Sink<'_>,
+    observer: &mut impl ObserveRoute,
+) {
+    kernel_or!(backend, predict(block, sink, observer), {
+        super::portable::predict_staged(backend, block, sink);
+        observer.kernel("subpel.byte.portable");
+    });
 }
 
 #[expect(clippy::inline_always, reason = "measured put hot path")]
 #[inline(always)]
 pub(super) fn put(backend: SimdBackend, block: &Block<'_, u8>, output: &mut [u8], stride: usize) {
+    put_observed(backend, block, output, stride, &mut ());
+}
+
+#[expect(clippy::inline_always, reason = "measured put hot path")]
+#[inline(always)]
+pub(super) fn put_observed(
+    backend: SimdBackend,
+    block: &Block<'_, u8>,
+    output: &mut [u8],
+    stride: usize,
+    observer: &mut impl ObserveRoute,
+) {
     if block.horizontal.is_none() && block.vertical.is_none() && copy(block, output, stride) {
+        observer.kernel("subpel.byte.copy");
         return;
     }
     if fits(block) {
-        kernel_or!(
-            backend,
-            put(block, output, stride),
-            super::portable::predict_staged(backend, block, &mut Sink::Put { output, stride })
-        );
+        kernel_or!(backend, put(block, output, stride, observer), {
+            super::portable::predict_staged(backend, block, &mut Sink::Put { output, stride });
+            observer.kernel("subpel.byte.portable");
+        });
         return;
     }
-    block::kernels(backend, block, &mut Sink::Put { output, stride }, None);
+    block::kernels_observed(
+        backend,
+        block,
+        &mut Sink::Put { output, stride },
+        None,
+        observer,
+    );
 }
 
 #[inline]

@@ -8,10 +8,10 @@
     reason = "measured strip-kernel row and store helpers"
 )]
 
-use super::super::CellPlacement;
 use super::super::block::{Block, Geometry, Sink, Taps, Window, is_cell};
 use super::super::cell::{Cell, Plane, Written};
 use super::super::rows::{Average, Out, Prep, Put, rows, rows_mut, span, store_pair};
+use super::super::{CellPlacement, ObserveRoute};
 use super::pairs;
 use crate::PlaneSlice;
 use core::arch::aarch64::*;
@@ -417,56 +417,44 @@ pub(in crate::subpel_mc) fn program(
 }
 
 #[inline]
-pub(in crate::subpel_mc) fn predict(t: Neon, block: &Block<'_, u8>, sink: &mut Sink<'_>) -> bool {
+pub(in crate::subpel_mc) fn predict(
+    t: Neon,
+    block: &Block<'_, u8>,
+    sink: &mut Sink<'_>,
+    observer: &mut impl ObserveRoute,
+) -> bool {
+    macro_rules! strip {
+        ($output:expr) => {
+            dot::dispatch(t, Strip(block, &mut $output), |route| {
+                observer.kernel(route)
+            });
+        };
+    }
     let w = block.w;
     match sink {
         Sink::Put { output, stride } => {
-            dot::run(
-                t,
-                Strip(
-                    block,
-                    &mut Put {
-                        output,
-                        stride: *stride,
-                    },
-                ),
-            );
+            strip!(Put {
+                output,
+                stride: *stride
+            });
         }
         Sink::PutWide { output, stride, .. } => {
-            dot::run(
-                t,
-                Strip(
-                    block,
-                    &mut Put {
-                        output,
-                        stride: *stride,
-                    },
-                ),
-            );
+            strip!(Put {
+                output,
+                stride: *stride
+            });
         }
         Sink::Prep { output, stride } => {
-            dot::run(
-                t,
-                Strip(
-                    block,
-                    &mut Prep {
-                        output,
-                        stride: *stride,
-                    },
-                ),
-            );
+            strip!(Prep {
+                output,
+                stride: *stride
+            });
         }
         Sink::PrepNarrow { output, stride } => {
-            dot::run(
-                t,
-                Strip(
-                    block,
-                    &mut Prep {
-                        output,
-                        stride: *stride,
-                    },
-                ),
-            );
+            strip!(Prep {
+                output,
+                stride: *stride
+            });
         }
         Sink::Average {
             pred0,
@@ -475,19 +463,13 @@ pub(in crate::subpel_mc) fn predict(t: Neon, block: &Block<'_, u8>, sink: &mut S
             stride,
         } => {
             let (forward, stride) = (*forward, *stride);
-            dot::run(
-                t,
-                Strip(
-                    block,
-                    &mut Average {
-                        pred0,
-                        w,
-                        forward,
-                        output,
-                        stride,
-                    },
-                ),
-            );
+            strip!(Average {
+                pred0,
+                w,
+                forward,
+                output,
+                stride
+            });
         }
         Sink::AverageNarrow {
             pred0,
@@ -496,19 +478,13 @@ pub(in crate::subpel_mc) fn predict(t: Neon, block: &Block<'_, u8>, sink: &mut S
             stride,
         } => {
             let (forward, stride) = (*forward, *stride);
-            dot::run(
-                t,
-                Strip(
-                    block,
-                    &mut Average {
-                        pred0,
-                        w,
-                        forward,
-                        output,
-                        stride,
-                    },
-                ),
-            );
+            strip!(Average {
+                pred0,
+                w,
+                forward,
+                output,
+                stride
+            });
         }
         Sink::AverageWide { .. } => {}
     }
@@ -521,8 +497,11 @@ pub(in crate::subpel_mc) fn put(
     block: &Block<'_, u8>,
     output: &mut [u8],
     stride: usize,
+    observer: &mut impl ObserveRoute,
 ) -> bool {
-    dot::run(t, Strip(block, &mut Put { output, stride }));
+    dot::dispatch(t, Strip(block, &mut Put { output, stride }), |route| {
+        observer.kernel(route)
+    });
     true
 }
 

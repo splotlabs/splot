@@ -28,6 +28,7 @@ mod fullpel_u8;
 pub(crate) mod oracle;
 mod portable;
 mod refinemv_window;
+mod route;
 #[cfg_attr(
     not(target_arch = "aarch64"),
     allow(
@@ -47,6 +48,12 @@ pub use fullpel_u8::{UnscaledPut, subpel_compound_block_with, subpel_put_block_w
 #[cfg(test)]
 pub(crate) use refinemv_window::refinemv_search_windows;
 pub use refinemv_window::{REFINEMV_SEARCH_AREA, refinemv_search_windows_with};
+use route::ObserveRoute;
+#[cfg(feature = "test-oracle")]
+pub use route::{
+    SubpelRoute, subpel_predict_block_compound_average_route_with,
+    subpel_predict_block_compound_intermediate_route_with, subpel_predict_block_strided_route_with,
+};
 pub use search_window::{
     REFINEMV_NEIGHBORS, refinemv_area_sad_u8_with, subpel_predict_bilinear_u8_with,
 };
@@ -320,6 +327,18 @@ pub fn subpel_predict_block_strided_into_with<T: ReconSample, O: ReconSample>(
     output: &mut [O],
     output_stride: usize,
 ) -> Result<()> {
+    predict_strided(backend, reference, params, output, output_stride, &mut ())
+}
+
+#[inline]
+fn predict_strided<T: ReconSample, O: ReconSample>(
+    backend: SimdBackend,
+    reference: &PlaneSlice<'_, T>,
+    params: &SubpelPredictParams,
+    output: &mut [O],
+    output_stride: usize,
+    observer: &mut impl ObserveRoute,
+) -> Result<()> {
     let (w, h) = (params.w, params.h);
     if let (Some(src), Some(out)) = (
         T::u8_slice(reference.samples()),
@@ -343,13 +362,22 @@ pub fn subpel_predict_block_strided_into_with<T: ReconSample, O: ReconSample>(
         let window = block::Window::new(params.interp, w, h, [params.start_x, params.start_y]);
         if let Some(origin) = window.origin(reference.geometry(), params.bounds()) {
             let blk = window.block(src, reference.stride_samples(), origin);
-            eight_bit::put(backend, &blk, out, output_stride);
+            observer.window("direct");
+            eight_bit::put_observed(backend, &blk, out, output_stride, observer);
             return Ok(());
         }
         if let Some(view) = reference.as_u8()
-            && block::with_block(backend, &window, &view, params.bounds(), 0, |block| {
-                eight_bit::put(backend, block, out, output_stride);
-            })
+            && block::with_block_route(
+                backend,
+                &window,
+                &view,
+                params.bounds(),
+                0,
+                |block, route| {
+                    observer.window(route);
+                    eight_bit::put_observed(backend, block, out, output_stride, observer);
+                },
+            )
             .is_some()
         {
             return Ok(());
@@ -375,7 +403,7 @@ pub fn subpel_predict_block_strided_into_with<T: ReconSample, O: ReconSample>(
             bit_depth: params.bit_depth,
         });
     };
-    block::predict(backend, reference, params, sink, None);
+    block::predict(backend, reference, params, sink, None, observer);
     Ok(())
 }
 
@@ -457,6 +485,27 @@ pub fn subpel_predict_block_compound_intermediate_into_with<
     output: &mut [P],
     output_stride: usize,
 ) -> Result<()> {
+    predict_compound_intermediate(
+        backend,
+        reference,
+        params,
+        scratch,
+        output,
+        output_stride,
+        &mut (),
+    )
+}
+
+#[inline]
+fn predict_compound_intermediate<T: ReconSample, P: CompoundPredictor>(
+    backend: SimdBackend,
+    reference: &PlaneSlice<'_, T>,
+    params: &SubpelPredictParams,
+    scratch: Option<&mut [i16]>,
+    output: &mut [P],
+    output_stride: usize,
+    observer: &mut impl ObserveRoute,
+) -> Result<()> {
     validate_subpel_params(params)?;
     validate_output_len(params, output.len(), output_stride)?;
     let sink = match P::slice_mut(output) {
@@ -472,7 +521,7 @@ pub fn subpel_predict_block_compound_intermediate_into_with<
             }
         }
     };
-    block::predict(backend, reference, params, sink, scratch);
+    block::predict(backend, reference, params, sink, scratch, observer);
     Ok(())
 }
 
@@ -564,6 +613,32 @@ pub fn subpel_predict_block_compound_average_strided_into_with<
     output: &mut [O],
     output_stride: usize,
 ) -> Result<()> {
+    predict_compound_average(
+        backend,
+        reference,
+        params,
+        pred0,
+        cwp_weight,
+        scratch,
+        output,
+        output_stride,
+        &mut (),
+    )
+}
+
+#[inline]
+#[expect(clippy::too_many_arguments)]
+fn predict_compound_average<T: ReconSample, P: CompoundPredictor, O: ReconSample>(
+    backend: SimdBackend,
+    reference: &PlaneSlice<'_, T>,
+    params: &SubpelPredictParams,
+    pred0: &[P],
+    cwp_weight: i16,
+    scratch: Option<&mut [i16]>,
+    output: &mut [O],
+    output_stride: usize,
+    observer: &mut impl ObserveRoute,
+) -> Result<()> {
     crate::intra_dc_math::validate_sample_type::<O>(params.bit_depth)?;
     validate_compound_average(params, pred0, output.len(), output_stride)?;
     let forward = i32::from(cwp_weight);
@@ -605,7 +680,7 @@ pub fn subpel_predict_block_compound_average_strided_into_with<
             bit_depth: params.bit_depth,
         });
     };
-    block::predict(backend, reference, params, sink, scratch);
+    block::predict(backend, reference, params, sink, scratch, observer);
     Ok(())
 }
 
