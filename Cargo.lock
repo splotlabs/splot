@@ -814,6 +814,7 @@ dependencies = [
  "fearless_simd",
  "sha2",
  "splot-core",
+ "splot-recon",
  "splot-tables",
  "thiserror",
 ]
