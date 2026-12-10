@@ -11,9 +11,9 @@ on:
         type: boolean
         default: false
       pairs:
-        description: Measured pairs per stream and thread count
+        description: Measured pairs (multiples of 6 qualify isolated kernels, other counts screen them)
         type: number
-        default: 8
+        default: 6
 
 permissions:
   contents: read
@@ -37,6 +37,20 @@ jobs:
           rustc -vV
           lscpu
           grep -qw avx512f /proc/cpuinfo
+
+      - name: Check timing pairs
+        if: ${{ inputs.timing }}
+        env:
+          PAIRS: ${{ inputs.pairs }}
+        run: |
+          python3 - <<'PYTHON'
+          import os
+          pairs = int(os.environ["PAIRS"])
+          if pairs < 2:
+              raise SystemExit("Use at least two timing pairs.")
+          if pairs % 6:
+              print("::notice::Isolated kernel timings use screening mode. Choose a multiple of six for a directional verdict.")
+          PYTHON
 
       - name: Require and exercise the forced AVX-512 backend
         run: cargo test -p splot-decode --profile "$SPLOT_TEST_PROFILE" --locked --test simd_backend_parity
