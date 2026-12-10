@@ -300,6 +300,7 @@ pub(super) fn extra<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
 
 fn dc<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, input: &[T]) {
     let bits = depth.bits();
+    let auto_policy = super::common::policy_and_backend().0 == splot_core::simd::SimdPolicy::Auto;
     for (subsample, logs) in [(false, (4, 4)), (true, (6, 5))] {
         let size = IntraRectBlockSize::new(logs.0, logs.1).unwrap();
         let (w, h) = (size.width(), size.height());
@@ -342,8 +343,7 @@ fn dc<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, input: &[T]) {
                 |value| assert_eq!(*value, expected),
             );
         }
-        // The public edge-reading helpers resolve their own automatic backend.
-        if super::common::policy_and_backend().0 != splot_core::simd::SimdPolicy::Auto {
+        if !auto_policy {
             continue;
         }
         let edges = IntraDcEdges::both(left, above);
