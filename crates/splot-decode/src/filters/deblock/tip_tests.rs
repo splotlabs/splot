@@ -15,7 +15,7 @@ fn per_edge_tip_plane<T: ReconSample>(
 ) {
     let sub = usize::from(plane != 0);
     let unit = luma_unit_size >> sub;
-    let (q_thr, side) = adaptive_strength(q_clamped(200, 0, bit_depth), bit_depth);
+    let (q_thr, side) = adaptive_strength(200, bit_depth);
     with_plane_ctx(ws, plane_index_to_id(plane), |ctx| {
         let (width, height) = (ctx.width, ctx.height);
         let max_widths = deblock_filter_max_width(unit, plane != 0, false);
@@ -104,21 +104,87 @@ fn tip_deblocking_runs_match_per_edge_filter() {
     tip_runs_match_per_edge_filter::<u16>(BitDepth::Ten);
 }
 
-#[test]
-fn tip_chroma_threshold_uses_the_unclipped_quantizer_sum() {
-    for (depth, max_q, q_thr, side_at_max_q, side_at_max_q_plus_eight, side_at_table_end) in [
-        (BitDepth::Eight, 255, 120, 40, 43, 52),
-        (BitDepth::Ten, 303, 480, 160, 170, 210),
-    ] {
-        assert_eq!(tip_strength(max_q, 0, depth), (q_thr, side_at_max_q));
-        assert_eq!(
-            tip_strength(max_q, 8, depth),
-            (q_thr, side_at_max_q_plus_eight)
-        );
-        assert_eq!(tip_strength(5, -9, depth), (0, 0));
-        assert_eq!(
-            tip_strength(u32::MAX, i32::MAX, depth),
-            (q_thr, side_at_table_end)
-        );
+fn tip_chroma_qindex_is_unclamped_above_max_q<T: ReconSample>(
+    bit_depth: BitDepth,
+    max_q: u32,
+    base: u16,
+    outer: u16,
+) {
+    let mut ws = crate::pipeline::reconstruct::new_general_intra_workspace::<T>(
+        32,
+        16,
+        bit_depth,
+        PixelFormat::Yuv420,
+    )
+    .unwrap();
+    for plane in [PlaneId::U, PlaneId::V] {
+        for y in 0..8 {
+            for x in 0..16 {
+                let sample = if x == 7 { base + outer } else { base };
+                ws.set_reconstructed_sample(plane, x, y, T::try_from_u16(sample).unwrap())
+                    .unwrap();
+            }
+        }
     }
+    let (_, clamped_side) = adaptive_strength(max_q, bit_depth);
+    let (_, unclamped_side) = adaptive_strength(max_q + 40, bit_depth);
+    assert!(clamped_side < i32::from(outer) && i32::from(outer) <= unclamped_side);
+
+    let quant = QuantizationParams::inferred_tip(max_q, 20, -20);
+    crate::test_support::with_auto_backend!(backend => deblock_tip_frame(
+        backend, &mut ws, 16, quant, 20, None, false, bit_depth,
+    ))
+    .unwrap();
+
+    assert_ne!(
+        ws.reconstructed_sample(PlaneId::U, 7, 4).unwrap().to_u16(),
+        base + outer,
+        "{bit_depth:?}: unclamped U side threshold must filter the edge"
+    );
+    assert_eq!(
+        ws.reconstructed_sample(PlaneId::V, 7, 4).unwrap().to_u16(),
+        base + outer,
+        "{bit_depth:?}: V at MaxQ must not filter an edge above its side threshold"
+    );
+
+    let mut neg_ws = crate::pipeline::reconstruct::new_general_intra_workspace::<T>(
+        32,
+        16,
+        bit_depth,
+        PixelFormat::Yuv420,
+    )
+    .unwrap();
+    for y in 0..8 {
+        for x in 0..16 {
+            let sample = if x < 8 { base } else { base + 4 };
+            neg_ws
+                .set_reconstructed_sample(PlaneId::U, x, y, T::try_from_u16(sample).unwrap())
+                .unwrap();
+        }
+    }
+    let neg_quant = QuantizationParams::inferred_tip(10, -20, 0);
+    crate::test_support::with_auto_backend!(backend => deblock_tip_frame(
+        backend, &mut neg_ws, 16, neg_quant, -10, None, false, bit_depth,
+    ))
+    .unwrap();
+    assert_eq!(
+        neg_ws
+            .reconstructed_sample(PlaneId::U, 7, 4)
+            .unwrap()
+            .to_u16(),
+        base
+    );
+    assert_eq!(
+        neg_ws
+            .reconstructed_sample(PlaneId::U, 8, 4)
+            .unwrap()
+            .to_u16(),
+        base + 4
+    );
+}
+
+#[test]
+fn tip_deblocking_does_not_clamp_chroma_qindex_to_max_q() {
+    tip_chroma_qindex_is_unclamped_above_max_q::<u8>(BitDepth::Eight, 255, 100, 46);
+    tip_chroma_qindex_is_unclamped_above_max_q::<u16>(BitDepth::Ten, 303, 400, 185);
 }

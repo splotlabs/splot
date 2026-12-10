@@ -824,7 +824,10 @@ pub(crate) fn deblock_tip_frame<T: ReconSample>(
             2 => quant.delta_q_v_ac + base_uv_ac_delta_q,
             _ => 0,
         };
-        let (q_thr, side) = tip_strength(quant.base_q_idx, quant_delta, bit_depth);
+        let (q_thr, side) = adaptive_strength(
+            quant.base_q_idx.saturating_add_signed(quant_delta),
+            bit_depth,
+        );
         let stride = view.stride_samples();
         let mut band = PlaneBand::plane(view.samples_mut(), stride, width, height);
         let mut plane_ctx = PlaneCtx::new(&mut band)?;
@@ -849,11 +852,6 @@ pub(crate) fn deblock_tip_frame<T: ReconSample>(
         edges.apply::<T, 1>(backend, &mut plane_ctx, bit_depth)?;
     }
     Ok(())
-}
-
-fn tip_strength(qindex: u32, delta: i32, bit_depth: BitDepth) -> (i32, i32) {
-    let unclipped_qindex = qindex.saturating_add_signed(delta);
-    adaptive_strength(unclipped_qindex, bit_depth)
 }
 
 fn tip_tile_edge(starts: Option<&[u32]>, coordinate: usize, subsampling: usize) -> bool {
