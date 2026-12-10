@@ -4,8 +4,7 @@
 //! Vectorized film-grain scaling evaluation (256-byte swizzle lookup for 8-bit and 10-bit planes, constant-scale splat, fused luma grain application, and 32-bit out-of-range scaling per AV2 § 7.21.7.5).
 
 use fearless_simd::{
-    Simd, i8x64, i16x16, i16x32, i32x4, i32x8, prelude::*, u8x16, u8x64, u16x8, u16x16, u16x32,
-    u32x8,
+    Simd, i8x64, i16x16, i32x4, i32x8, prelude::*, u8x16, u8x64, u16x8, u16x16, u32x8,
 };
 
 use crate::{ReconSample, Result};
@@ -351,7 +350,7 @@ pub(super) fn add_luma_noise_row<S: Simd, T: ReconSample>(
             }
             ScaleTable::Bytes { table, packed } => {
                 if let (Some(dst), Some(src)) = (T::u8_slice_mut(dst), T::u8_slice(src)) {
-                    add_luma_noise_u8::<_, false>(simd, dst, src, table, noise, params)
+                    add_luma_noise_u8(simd, dst, src, table, noise, params)
                 } else if let (Some(dst), Some(src)) = (T::u16_slice_mut(dst), T::u16_slice(src)) {
                     if let Some(packed) = packed.as_ref() {
                         validate_noise_max::<u16>(params.max)?;
@@ -369,7 +368,7 @@ pub(super) fn add_luma_noise_row<S: Simd, T: ReconSample>(
                         });
                         Ok(())
                     } else {
-                        add_luma_noise_u16::<_, false>(simd, dst, src, table, noise, params)
+                        add_luma_noise_u16(simd, dst, src, table, noise, params)
                     }
                 } else {
                     Ok(())
@@ -392,7 +391,7 @@ pub(super) fn add_luma_noise_row<S: Simd, T: ReconSample>(
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-pub(crate) fn add_luma_noise_u8<S: Simd, const WIDE: bool>(
+fn add_luma_noise_u8<S: Simd>(
     simd: S,
     dst: &mut [u8],
     src: &[u8],
@@ -408,7 +407,7 @@ pub(crate) fn add_luma_noise_u8<S: Simd, const WIDE: bool>(
         };
         let tables = load_byte_tables(simd, table);
         map_row_with_noise::<u8, 64>(dst, src, noise, |out, samples, grain| {
-            apply_luma_u8_block::<S, WIDE>(simd, out, samples, grain, &tables, params);
+            apply_luma_u8_block(simd, out, samples, grain, &tables, params);
         });
         Ok(())
     })
@@ -416,7 +415,7 @@ pub(crate) fn add_luma_noise_u8<S: Simd, const WIDE: bool>(
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn apply_luma_u8_block<S: Simd, const WIDE: bool>(
+fn apply_luma_u8_block<S: Simd>(
     simd: S,
     dst: &mut [u8; 64],
     src: &[u8; 64],
@@ -426,49 +425,26 @@ fn apply_luma_u8_block<S: Simd, const WIDE: bool>(
 ) {
     let samples = u8x64::load_array_ref(simd, src);
     let scale = lookup_256(simd, tables, samples);
-    if WIDE {
-        let (lo, hi) = samples.widen();
-        let (scale_lo, scale_hi) = scale.widen();
-        let noise = noise.as_chunks::<32>().0;
-        let lo = add_noise_vector(
+    let orig = widen_u8_64(simd, samples);
+    let scales = widen_u8_64(simd, scale);
+    let noise = noise.as_chunks::<16>().0;
+    let out: [u16x16<S>; 4] = core::array::from_fn(|k| {
+        add_noise_vector(
             simd,
-            lo.bitcast(),
-            scale_lo.bitcast(),
-            i16x32::load_array_ref(simd, &noise[0]),
+            orig[k],
+            scales[k],
+            i16x16::load_array_ref(simd, &noise[k]),
             params,
-        );
-        let hi = add_noise_vector(
-            simd,
-            hi.bitcast(),
-            scale_hi.bitcast(),
-            i16x32::load_array_ref(simd, &noise[1]),
-            params,
-        );
-        lo.bitcast::<u16x32<S>>()
-            .narrow(hi.bitcast::<u16x32<S>>())
-            .store_array(dst);
-    } else {
-        let orig = widen_u8_64(simd, samples);
-        let scales = widen_u8_64(simd, scale);
-        let noise = noise.as_chunks::<16>().0;
-        let out: [u16x16<S>; 4] = core::array::from_fn(|k| {
-            add_noise_vector(
-                simd,
-                orig[k],
-                scales[k],
-                i16x16::load_array_ref(simd, &noise[k]),
-                params,
-            )
-            .bitcast()
-        });
-        simd.combine_u8x32(out[0].narrow(out[1]), out[2].narrow(out[3]))
-            .store_array(dst);
-    }
+        )
+        .bitcast()
+    });
+    simd.combine_u8x32(out[0].narrow(out[1]), out[2].narrow(out[3]))
+        .store_array(dst);
 }
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-pub(crate) fn add_luma_noise_u16<S: Simd, const WIDE: bool>(
+fn add_luma_noise_u16<S: Simd>(
     simd: S,
     dst: &mut [u16],
     src: &[u16],
@@ -480,43 +456,12 @@ pub(crate) fn add_luma_noise_u16<S: Simd, const WIDE: bool>(
         validate_noise_max::<u16>(params.max)?;
         let tables = load_byte_tables(simd, table);
         map_row_with_noise::<u16, 64>(dst, src, noise, |out, samples, grain| {
-            apply_luma_u16_block::<S, WIDE>(simd, out, samples, grain, &tables, params);
+            let orig = load_u16_64(simd, samples);
+            let scale = lookup_u16_64(simd, &tables, orig, params.extra_bits);
+            apply_noise_u16_64(simd, orig, scale, grain, out, params);
         });
         Ok(())
     })
-}
-
-#[expect(clippy::inline_always)]
-#[inline(always)]
-fn apply_luma_u16_block<S: Simd, const WIDE: bool>(
-    simd: S,
-    dst: &mut [u16; 64],
-    src: &[u16; 64],
-    noise: &[i16; 64],
-    tables: &[u8x64<S>; 4],
-    params: NoiseParams,
-) {
-    let orig = load_u16_64(simd, src);
-    let scale = lookup_u16_64(simd, tables, orig, params.extra_bits);
-    if WIDE {
-        let out = dst.as_chunks_mut::<16>().0;
-        let noise = noise.as_chunks::<32>().0;
-        for half in 0..2 {
-            let res = add_noise_vector(
-                simd,
-                simd.combine_i16x16(orig[2 * half].bitcast(), orig[2 * half + 1].bitcast()),
-                simd.combine_i16x16(scale[2 * half], scale[2 * half + 1]),
-                i16x32::load_array_ref(simd, &noise[half]),
-                params,
-            );
-            let (r0, r1) = simd.split_i16x32(res);
-            r0.bitcast::<u16x16<S>>().store_array(&mut out[2 * half]);
-            r1.bitcast::<u16x16<S>>()
-                .store_array(&mut out[2 * half + 1]);
-        }
-    } else {
-        apply_noise_u16_64(simd, orig, scale, noise, dst, params);
-    }
 }
 
 #[expect(clippy::inline_always)]
