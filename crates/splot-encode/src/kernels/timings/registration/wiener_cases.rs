@@ -140,7 +140,7 @@ fn feature_case(
     let n = rows[0].len();
     let initial = || {
         let mut out = Vec::with_capacity(256);
-        out.push(i32::MAX);
+        out.resize(n, i32::MAX);
         out
     };
     let case = Workload::new(
@@ -148,7 +148,8 @@ fn feature_case(
         &format!("{name}{suffix}"),
         name,
         format_args!(
-            r#""samples":{n},"sample_bytes":2,"output_sample_bytes":4,"output_capacity":256,"pattern":"{suffix}","pixels_per_call":{n}"#
+            r#""samples":{n},"sample_bytes":2,"output_sample_bytes":4,"output_capacity":256,"initial_output_length":{n},"initial_output_value":{},"pattern":"{suffix}","pixels_per_call":{n}"#,
+            i32::MAX
         ),
         || {
             fingerprint(
@@ -156,7 +157,7 @@ fn feature_case(
                     .copied()
                     .flatten()
                     .flat_map(|x| x.to_le_bytes())
-                    .chain(i32::MAX.to_le_bytes()),
+                    .chain(initial().into_iter().flat_map(i32::to_le_bytes)),
             )
         },
     );
@@ -167,10 +168,10 @@ fn feature_case(
         run,
         |label, state, ()| {
             let mut expected = initial();
-            let capacity = expected.capacity();
+            assert_eq!(expected.len(), n, "{label}, initial feature length");
             oracle(&mut expected);
             assert_eq!(state, &expected, "{label}, feature samples");
-            assert_eq!(state.capacity(), capacity, "{label}, feature capacity");
+            assert_eq!(state.capacity(), 256, "{label}, feature capacity");
         },
     );
 }
