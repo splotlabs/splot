@@ -55,76 +55,45 @@ mod selection {
         SelectedFamily(family)
     }
 
-    macro_rules! register {
-        ($d:tt; $($family:ident = $cap:literal => $call:ident, $isa:literal);+ $(;)?) => {
-            #[derive(Clone, Copy, Eq, PartialEq)]
-            #[repr(u8)]
-            enum Family { $($family = $cap),+ }
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Family {
+        Mla,
+        Sdot,
+        Usdot,
+    }
 
-            impl SelectedFamily {
-                #[inline(always)]
-                #[allow(clippy::inline_always, reason = "keep direct calls to each job method")]
-                fn run<J: Job>(&self, t: Neon, job: J) -> J::Output {
-                    // SAFETY: select checks the CPU features for the chosen job method.
-                    unsafe { match self.0 { $(Family::$family => job.$call(t)),+ } }
+    impl SelectedFamily {
+        #[inline(always)]
+        #[expect(clippy::inline_always, reason = "keep direct calls to each job method")]
+        fn run<J: Job>(&self, t: Neon, job: J) -> J::Output {
+            // SAFETY: select checks the CPU features before production or direct test use.
+            unsafe {
+                match self.0 {
+                    Family::Mla => job.mla(t),
+                    Family::Sdot => job.sdot(t),
+                    Family::Usdot => job.usdot(t),
                 }
             }
+        }
+    }
 
-            #[cfg(test)]
-            impl Family {
-                const fn info(self, callable: &'static str) -> FamilyInfo {
-                    match self {
-                        $(Self::$family => FamilyInfo {
-                            callable,
-                            variant: stringify!($call),
-                            isa: $isa,
-                        }),+
-                    }
-                }
-            }
-
-            #[cfg(test)]
-            impl<const CAP: u8> DirectFamily<CAP> {
-                pub(in crate::subpel_mc) fn admit(job: &impl Job) -> Option<Self> {
-                    (CAP <= job.direct_rank() && select(CAP, || true).0 as u8 == CAP).then_some(Self(()))
-                }
-
-                const fn family() -> Family {
-                    match CAP { $($cap => Family::$family,)+ _ => unreachable!() }
-                }
-
-                pub(in crate::subpel_mc) fn info(&self, job: &impl Job) -> FamilyInfo {
-                    info_for(job, Self::family())
-                }
-
-                #[inline]
-                pub(in crate::subpel_mc) fn run<J: Job>(&self, t: Neon, job: J) -> J::Output {
-                    SelectedFamily(Self::family()).run(t, job)
-                }
-            }
-
-            #[cfg(test)]
-            macro_rules! for_each_registered {
-                ($d job:expr, |$d info:ident, $d family:ident| $d body:block) => {{
-                    let job = $d job;
-                    $(if let Some($d family) = $d crate::subpel_mc::eight_bit::neon::dot::DirectFamily::<$cap>::admit(job) {
-                        let $d info = $d family.info(job);
-                        $d body
-                    })+
-                }};
-            }
-
-            #[cfg(test)]
-            pub(in crate::subpel_mc) use for_each_registered;
+    #[cfg(test)]
+    macro_rules! for_each_registered {
+        ($job:expr, |$info:ident, $family:ident| $body:block) => {
+            for_each_registered!($job, |$info, $family| $body; 0, 1, 2)
         };
+        ($job:expr, |$info:ident, $family:ident| $body:block; $($cap:literal),+) => {{
+            let job = $job;
+            $(if let Some(($family, $info)) =
+                $crate::subpel_mc::eight_bit::neon::dot::DirectFamily::<$cap>::admit(job)
+            {
+                $body
+            })+
+        }};
     }
 
-    register! {
-        $;
-        Mla = 0 => mla, "neon";
-        Sdot = 1 => sdot, "neon+dotprod";
-        Usdot = 2 => usdot, "neon+dotprod+i8mm";
-    }
+    #[cfg(test)]
+    pub(in crate::subpel_mc) use for_each_registered;
 
     #[cfg(test)]
     #[derive(Clone, Copy)]
@@ -145,20 +114,38 @@ mod selection {
     pub(in crate::subpel_mc) struct DirectFamily<const CAP: u8>(());
 
     #[cfg(test)]
+    impl<const CAP: u8> DirectFamily<CAP> {
+        const FAMILY: Family = [Family::Mla, Family::Sdot, Family::Usdot][CAP as usize];
+
+        pub(in crate::subpel_mc) fn admit(job: &impl Job) -> Option<(Self, FamilyInfo)> {
+            (CAP <= job.direct_rank() && select(CAP, || true).0 == Self::FAMILY)
+                .then(|| (Self(()), info_for(job, Self::FAMILY)))
+        }
+
+        #[inline]
+        pub(in crate::subpel_mc) fn run<J: Job>(&self, t: Neon, job: J) -> J::Output {
+            SelectedFamily(Self::FAMILY).run(t, job)
+        }
+    }
+
+    #[cfg(test)]
     pub(in crate::subpel_mc) fn family_info(job: &impl Job) -> FamilyInfo {
         info_for(job, select(families(), || job.usdot_wins()).0)
     }
 
     #[cfg(test)]
     fn info_for<J: Job>(job: &J, family: Family) -> FamilyInfo {
-        if job.direct_rank() == 0 {
-            return FamilyInfo {
-                callable: J::CALLABLE,
-                variant: "shared",
-                isa: "neon",
-            };
+        let (variant, isa) = match family {
+            _ if job.direct_rank() == 0 => ("shared", "neon"),
+            Family::Mla => ("mla", "neon"),
+            Family::Sdot => ("sdot", "neon+dotprod"),
+            Family::Usdot => ("usdot", "neon+dotprod+i8mm"),
+        };
+        FamilyInfo {
+            callable: J::CALLABLE,
+            variant,
+            isa,
         }
-        family.info(J::CALLABLE)
     }
 }
 pub(super) use selection::run;
@@ -181,11 +168,6 @@ fn rank(w: usize, horizontal: bool) -> u8 {
 #[cfg(test)]
 fn block_rank(block: &Block<'_, u8>) -> u8 {
     rank(block.w, block.horizontal.is_some())
-}
-
-#[inline]
-fn strip_usdot_wins(block: &Block<'_, u8>) -> bool {
-    block.horizontal.is_some() && block.w >= 8
 }
 
 #[inline]
@@ -217,7 +199,7 @@ impl<O: ByteOut> Job for Strip<'_, '_, O> {
 
     #[inline]
     fn usdot_wins(&self) -> bool {
-        strip_usdot_wins(self.0)
+        self.0.horizontal.is_some() && self.0.w >= 8
     }
 
     #[cfg(test)]
