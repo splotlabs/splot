@@ -42,22 +42,39 @@ const fn floor_log2(x: u32) -> u32 {
     if x == 0 { 0 } else { x.ilog2() }
 }
 
+macro_rules! with_direction_kernel {
+    ($backend:ident, $all:literal, $call:ident) => {{
+        #[cfg(target_arch = "x86_64")]
+        if let Some(avx2) = $backend.avx2_token() {
+            let result = splot_core::in_scope!(
+                avx2,
+                $call!(avx2, cdef_direction_avx2, "native", NativeSimd, "avx2")
+            );
+            if !$all {
+                return result;
+            }
+        }
+        splot_core::with_simd!($backend, simd => $call!(
+            simd, cdef_direction_rows, "generic", GenericSimd, $backend.kind().as_str()
+        ))
+    }};
+}
+
 #[inline]
 pub(crate) fn cdef_direction_with_stride<const STRIDE: usize, const AREA: usize>(
     backend: SimdBackend,
     pad: &[u16; AREA],
     coeff_shift: u32,
 ) -> (usize, i32) {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(avx2) = backend.avx2_token() {
-        return splot_core::in_scope!(avx2, {
-            let rows = cdef_direction_input::<_, STRIDE, _>(avx2, pad, coeff_shift);
-            cdef_direction_avx2(avx2, rows)
-        });
+    macro_rules! run {
+        ($token:ident, $kernel:ident, $name:literal, $kind:ident, $isa:expr) => {
+            $kernel(
+                $token,
+                cdef_direction_input::<_, STRIDE, _>($token, pad, coeff_shift),
+            )
+        };
     }
-    splot_core::with_simd!(backend, simd => {
-        cdef_direction_rows(simd, cdef_direction_input::<_, STRIDE, _>(simd, pad, coeff_shift))
-    })
+    with_direction_kernel!(backend, false, run)
 }
 
 /// AV2 § 7.18.2 CDEF direction search over the interior padded block layout using the caller's startup-selected SIMD backend `backend`.
@@ -1266,6 +1283,61 @@ mod tests {
     fn lcg(state: &mut u32) -> u32 {
         *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         *state
+    }
+
+    #[test]
+    #[ignore = "isolated kernel timing"]
+    fn kernel_timing_cdef_direction() {
+        use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+
+        let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+        let backend = resolved.backend();
+        for depth in [8, 10] {
+            let coeff_shift = depth - 8;
+            let mut rng = 0x2545_f491;
+            let mut pad: [u16; CDEF_PADDED_AREA] =
+                core::array::from_fn(|_| (lcg(&mut rng) >> (32 - depth)) as u16);
+            let centered = core::array::from_fn(|y| {
+                core::array::from_fn(|x| {
+                    i32::from(pad[(y + 2) * CDEF_PADDED_SIDE + x + 2] >> coeff_shift) - 128
+                })
+            });
+            let workload = format!("recon/cdef-direction/{depth}bit/8x8");
+            let descriptor = format!(
+                r#"{{"version":1,"parity":true,"bit_depth":{depth},"storage_bits":16,"width":8,"height":8,"stride":{CDEF_PADDED_SIDE},"origin":[2,2],"coeff_shift":{coeff_shift},"pixels_per_call":64}}"#
+            );
+            let input_fingerprint = fingerprint(pad.iter().flat_map(|&n| n.to_le_bytes()));
+            macro_rules! register {
+                ($token:ident, $kernel:ident, $name:literal, $kind:ident, $isa:expr) => {{
+                    let isa = $isa;
+                    let label = format!("{workload}/{}", $name);
+                    checked_case(
+                        &label,
+                        &Fixture {
+                            workload_id: &workload,
+                            descriptor: &descriptor,
+                            input_fingerprint,
+                            requested_policy: policy.as_str(),
+                            resolved_backend: resolved.name(),
+                            implementation: &format!("cdef.direction.{}.{isa}", $name),
+                            source: KernelSource::$kind(isa),
+                            production_dispatch: false,
+                        },
+                        &mut pad,
+                        |pad| {
+                            let rows = cdef_direction_input::<_, CDEF_PADDED_SIDE, _>(
+                                $token,
+                                pad,
+                                coeff_shift,
+                            );
+                            $kernel($token, rows)
+                        },
+                        |_, got| assert_eq!(got, spec_direction(&centered)),
+                    );
+                }};
+            }
+            with_direction_kernel!(backend, true, register);
+        }
     }
 
     fn spec_direction(block: &[[i32; 8]; 8]) -> (usize, i32) {
