@@ -436,3 +436,29 @@ pub(super) fn read_cases() {
     reads::<7, 8>();
     reads::<8, 9>();
 }
+
+#[test]
+#[should_panic(expected = "CDF guards")]
+fn parity_detects_changed_suffix() {
+    let initial = Row::<5>::new(0);
+    let mut actual = initial;
+    actual.suffix ^= 1;
+    actual.check(
+        initial,
+        initial.entries.map(i32::from),
+        "injected guard error",
+    );
+}
+
+#[test]
+#[should_panic(expected = "CDF entries")]
+fn parity_detects_changed_count() {
+    let initial = Row::<5>::new(0);
+    let mut actual = initial;
+    actual.entries[3] ^= 1 << CDF_COUNT_SHIFT;
+    actual.check(
+        initial,
+        initial.entries.map(i32::from),
+        "injected count error",
+    );
+}
