@@ -132,14 +132,6 @@ fn kernel_timing_strengths() {
                 }
                 let suffix = if first { "/first-lookup" } else { "" };
                 let label = format!("deblock/strengths/{depth:?}/{name}{suffix}");
-                let route = if first {
-                    "first-lookup"
-                } else if distinct == 1 {
-                    "last-hit"
-                } else {
-                    "distinct"
-                };
-                let id = format!("deblock.strengths.{route}.{}", resolved.backend().kind());
                 let descriptor = format!(
                     r#"{{"version":1,"operation":"deblock.strengths","bit_depth":{},"shape":[2,16],"q_delta":-6,"side_delta":3,"distinct_qindexes":{distinct},"first_lookup":{first},"samples_per_call":32,"parity":true}}"#,
                     depth.bits()
@@ -148,6 +140,12 @@ fn kernel_timing_strengths() {
                 if !first {
                     strengths.last = expected_last;
                 }
+                let route = if strengths.reuses_last(simd, curr, prev) {
+                    "last-hit"
+                } else {
+                    "distinct"
+                };
+                let id = format!("deblock.strengths.{route}.{}", resolved.backend().kind());
                 let initial = strengths.last;
                 let entry = &cache.values[usize::from(sides[0][0])];
                 let packed = entry.load(Ordering::Relaxed);

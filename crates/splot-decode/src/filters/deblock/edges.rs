@@ -102,12 +102,17 @@ impl<'a> Strengths<'a> {
         }
     }
 
+    #[inline]
+    fn reuses_last<S: Simd>(&self, simd: S, curr: u16x16<S>, prev: u16x16<S>) -> bool {
+        let last = u16x16::splat(simd, self.last.0);
+        (curr.simd_eq(last) & prev.simd_eq(last)).all_true()
+    }
+
     /// `qThr` and `side` of the current, then the previous, side's lanes.
     #[expect(clippy::inline_always, reason = "measured deblock hot path")]
     #[inline(always)]
     fn of<S: Simd>(&mut self, simd: S, curr: u16x16<S>, prev: u16x16<S>) -> [u16x16<S>; 4] {
-        let last = u16x16::splat(simd, self.last.0);
-        if (curr.simd_eq(last) & prev.simd_eq(last)).all_true() {
+        if self.reuses_last(simd, curr, prev) {
             let [q_thr, side] = self.last.1.map(|value| u16x16::splat(simd, value));
             return [q_thr, side, q_thr, side];
         }
