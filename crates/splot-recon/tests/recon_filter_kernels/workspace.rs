@@ -135,7 +135,7 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
         sample_bytes(&initial).chain(sample_bytes(&backing)),
         (
             implementation,
-            KernelSource::GenericSimd(backend.kind().as_str()),
+            KernelSource::generic(backend.kind().as_str()),
             true,
         ),
         &mut state,

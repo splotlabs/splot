@@ -296,7 +296,7 @@ mod tests {
                     requested_policy: policy.as_str(),
                     resolved_backend: host.name(),
                     implementation: &implementation,
-                    source: KernelSource::GenericSimd(host.backend().kind().as_str()),
+                    source: KernelSource::generic(host.backend().kind().as_str()),
                     production_dispatch: true,
                 };
                 checked_case(
@@ -341,7 +341,7 @@ mod tests {
                     requested_policy: policy.as_str(),
                     resolved_backend: host.name(),
                     implementation: &implementation,
-                    source: KernelSource::GenericSimd(host.backend().kind().as_str()),
+                    source: KernelSource::generic(host.backend().kind().as_str()),
                     production_dispatch: true,
                 };
                 checked_case(
@@ -435,7 +435,7 @@ mod tests {
                 source: if invalid.is_some() {
                     KernelSource::Composite
                 } else {
-                    KernelSource::GenericSimd(host.backend().kind().as_str())
+                    KernelSource::generic(host.backend().kind().as_str())
                 },
                 production_dispatch: true,
             };

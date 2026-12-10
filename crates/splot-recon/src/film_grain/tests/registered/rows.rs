@@ -132,7 +132,7 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
         selection,
         (
             &format!("film-grain.chroma-index.{kind}"),
-            KernelSource::GenericSimd(kind.as_str()),
+            KernelSource::generic(kind.as_str()),
         ),
         &index,
         i16::MIN,
@@ -211,7 +211,7 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
                     if matches!(lut.table, ScaleTable::Flat(_)) {
                         KernelSource::Scalar
                     } else {
-                        KernelSource::GenericSimd(kind.as_str())
+                        KernelSource::generic(kind.as_str())
                     },
                 ),
                 &scale,
@@ -248,7 +248,7 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
                         selection,
                         (
                             &format!("film-grain.{}.{kind}", $operation),
-                            KernelSource::GenericSimd(kind.as_str()),
+                            KernelSource::generic(kind.as_str()),
                         ),
                         &expected,
                         guard,

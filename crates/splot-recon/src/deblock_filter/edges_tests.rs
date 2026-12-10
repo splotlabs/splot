@@ -210,7 +210,7 @@ fn kernel_timing_vertical_band() {
             macro_rules! portable {
                 ($sample:ty) => {{
                     splot_core::with_simd!(backend, simd => register!(
-                        $sample, "generic", &generic, KernelSource::GenericSimd(isa),
+                        $sample, "generic", &generic, KernelSource::generic(isa),
                         "restore-and-filter", expected,
                         |out| band_lanes(simd, out, STRIDE, FIRST, runs, &LIVE, max as i16, ramp_step)
                     ));

@@ -263,7 +263,7 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
             sample_bytes(left),
             (
                 "sample.sum",
-                KernelSource::GenericSimd(backend.kind().as_str()),
+                KernelSource::generic(backend.kind().as_str()),
                 true,
             ),
             &mut 0,
@@ -429,7 +429,7 @@ fn residual_case<T: ReconSample>(
     } else {
         (
             "residual.add.words",
-            KernelSource::GenericSimd(host.backend().kind().as_str()),
+            KernelSource::generic(host.backend().kind().as_str()),
             true,
         )
     };

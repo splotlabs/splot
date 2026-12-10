@@ -700,7 +700,7 @@ mod tests {
                     let source = if token.is_some() {
                         KernelSource::NativeSimd("avx2")
                     } else {
-                        KernelSource::GenericSimd(host.backend().kind().as_str())
+                        KernelSource::generic(host.backend().kind().as_str())
                     };
                     let label = format!("{id}/{variant}");
                     let implementation = format!(

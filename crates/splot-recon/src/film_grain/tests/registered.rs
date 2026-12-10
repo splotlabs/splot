@@ -267,7 +267,7 @@ fn stripes<S: Simd>(simd: S, selection: Selection, depth: u8) {
             selection,
             (
                 &route,
-                KernelSource::GenericSimd(selection.1.backend().kind().as_str()),
+                KernelSource::generic(selection.1.backend().kind().as_str()),
             ),
             &want,
             i16::MIN,
