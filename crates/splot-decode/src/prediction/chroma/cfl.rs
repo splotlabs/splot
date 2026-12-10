@@ -596,36 +596,156 @@ fn analyse_cfl_block<T: ReconSample, P: CflLaneSample, const F: usize>(
     Ok(None)
 }
 
+#[derive(Clone, Copy)]
+enum CflBlockKernel {
+    Rows(SimdBackend),
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    Native(super::cfl_luma::LumaToken),
+}
+
+impl CflBlockKernel {
+    fn select<T: ReconSample>(backend: SimdBackend, model: [i32; 4], length: usize) -> Self {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if (T::MAX_VALUE > 255 || model[3] == 255)
+            && cfl_alpha_fits_i16(model[1])
+            && length.is_multiple_of(16)
+            && let Some(token) = luma_token_for(backend)
+        {
+            return Self::Native(token);
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = (T::MAX_VALUE, model, length);
+        Self::Rows(backend)
+    }
+
+    fn apply<T: ReconSample>(
+        self,
+        model: [i32; 4],
+        luma: &[i16],
+        width: usize,
+        out: &mut [T],
+        stride: usize,
+    ) -> core::result::Result<(), GeneralIntraResidualError> {
+        let height = luma.len() / width.max(1);
+        if !((width == 4 && height.is_multiple_of(2)) || (width > 0 && width.is_multiple_of(8)))
+            || (height.max(1) - 1) * stride + width > out.len()
+        {
+            return Err(GeneralIntraResidualError::InvalidReconstructionState {
+                context: "CfL prediction target",
+            });
+        }
+        let storage = || GeneralIntraResidualError::InvalidReconstructionState {
+            context: "CfL sample storage",
+        };
+        match self {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            Self::Native(token) => {
+                if let Some(out) = T::u16_slice_mut(out) {
+                    cfl_predict_u16(token, model, luma, width, out, stride);
+                } else if let Some(out) = T::u8_slice_mut(out) {
+                    cfl_predict_u8(token, model, luma, width, out, stride);
+                } else {
+                    return Err(storage());
+                }
+            }
+            Self::Rows(backend) => {
+                if let Some(out) = T::u16_slice_mut(out) {
+                    splot_core::with_simd!(backend, simd => cfl_predict_rows(simd, model, luma, width, out, stride));
+                } else if model[3] <= i32::from(u8::MAX)
+                    && let Some(out) = T::u8_slice_mut(out)
+                {
+                    splot_core::with_simd!(backend, simd => cfl_predict_rows(simd, model, luma, width, out, stride));
+                } else {
+                    return Err(storage());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CflPairKernel {
+    Blocks(SimdBackend),
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    Native(super::cfl_luma::LumaToken),
+}
+
+impl CflPairKernel {
+    fn select<T: ReconSample>(
+        backend: SimdBackend,
+        models: [[i32; 4]; 2],
+        length: usize,
+        width: usize,
+        [(u_len, u_stride), (v_len, v_stride)]: [(usize, usize); 2],
+    ) -> Self {
+        let height = length / width.max(1);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if width > 0
+            && length.is_multiple_of(16)
+            && (T::MAX_VALUE > 255 || models[0][3] == 255)
+            && models.iter().all(|model| cfl_alpha_fits_i16(model[1]))
+            && [(u_len, u_stride), (v_len, v_stride)]
+                .iter()
+                .all(|&(len, stride)| (height.max(1) - 1) * stride + width <= len)
+            && let Some(token) = luma_token_for(backend)
+        {
+            return Self::Native(token);
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = (
+            T::MAX_VALUE,
+            height,
+            models,
+            u_len,
+            u_stride,
+            v_len,
+            v_stride,
+        );
+        Self::Blocks(backend)
+    }
+
+    fn apply<T: ReconSample>(
+        self,
+        models: [[i32; 4]; 2],
+        luma: &[i16],
+        width: usize,
+        [(u, u_stride), (v, v_stride)]: [(&mut [T], usize); 2],
+    ) -> core::result::Result<(), GeneralIntraResidualError> {
+        match self {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            Self::Native(token) => {
+                if let (Some(u), Some(v)) = (T::u16_slice_mut(&mut *u), T::u16_slice_mut(&mut *v)) {
+                    cfl_predict_pair_u16(token, models, luma, width, [u, v], [u_stride, v_stride]);
+                } else if let (Some(u), Some(v)) = (T::u8_slice_mut(u), T::u8_slice_mut(v)) {
+                    cfl_predict_pair_u8(token, models, luma, width, [u, v], [u_stride, v_stride]);
+                } else {
+                    return Err(GeneralIntraResidualError::InvalidReconstructionState {
+                        context: "CfL sample storage",
+                    });
+                }
+                Ok(())
+            }
+            Self::Blocks(backend) => {
+                cfl_predict_block(backend, models[0], luma, width, u, u_stride)?;
+                cfl_predict_block(backend, models[1], luma, width, v, v_stride)
+            }
+        }
+    }
+}
+
 fn cfl_predict_pair<T: ReconSample>(
     backend: SimdBackend,
     models: [[i32; 4]; 2],
     luma: &[i16],
     width: usize,
-    [(u, u_stride), (v, v_stride)]: [(&mut [T], usize); 2],
+    output: [(&mut [T], usize); 2],
 ) -> core::result::Result<(), GeneralIntraResidualError> {
-    let height = luma.len() / width.max(1);
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if width > 0
-        && luma.len().is_multiple_of(16)
-        && models.iter().all(|model| cfl_alpha_fits_i16(model[1]))
-        && [(&*u, u_stride), (&*v, v_stride)]
-            .iter()
-            .all(|(out, stride)| (height.max(1) - 1) * stride + width <= out.len())
-        && let Some(token) = luma_token_for(backend)
-    {
-        if let (Some(u), Some(v)) = (T::u16_slice_mut(&mut *u), T::u16_slice_mut(&mut *v)) {
-            cfl_predict_pair_u16(token, models, luma, width, [u, v], [u_stride, v_stride]);
-            return Ok(());
-        }
-        if models[0][3] == i32::from(u8::MAX)
-            && let (Some(u), Some(v)) = (T::u8_slice_mut(&mut *u), T::u8_slice_mut(&mut *v))
-        {
-            cfl_predict_pair_u8(token, models, luma, width, [u, v], [u_stride, v_stride]);
-            return Ok(());
-        }
-    }
-    cfl_predict_block(backend, models[0], luma, width, u, u_stride)?;
-    cfl_predict_block(backend, models[1], luma, width, v, v_stride)
+    let layout = output
+        .each_ref()
+        .map(|(samples, stride)| (samples.len(), *stride));
+    CflPairKernel::select::<T>(backend, models, luma.len(), width, layout)
+        .apply(models, luma, width, output)
 }
 
 fn cfl_predict_block<T: ReconSample>(
@@ -636,42 +756,7 @@ fn cfl_predict_block<T: ReconSample>(
     out: &mut [T],
     stride: usize,
 ) -> core::result::Result<(), GeneralIntraResidualError> {
-    let height = luma.len() / width.max(1);
-    if !((width == 4 && height.is_multiple_of(2)) || (width > 0 && width.is_multiple_of(8)))
-        || (height.max(1) - 1) * stride + width > out.len()
-    {
-        return Err(GeneralIntraResidualError::InvalidReconstructionState {
-            context: "CfL prediction target",
-        });
-    }
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if cfl_alpha_fits_i16(model[1])
-        && luma.len().is_multiple_of(16)
-        && let Some(token) = luma_token_for(backend)
-    {
-        if let Some(out) = T::u16_slice_mut(out) {
-            cfl_predict_u16(token, model, luma, width, out, stride);
-            return Ok(());
-        }
-        if model[3] == i32::from(u8::MAX)
-            && let Some(out) = T::u8_slice_mut(out)
-        {
-            cfl_predict_u8(token, model, luma, width, out, stride);
-            return Ok(());
-        }
-    }
-    if let Some(out) = T::u16_slice_mut(out) {
-        splot_core::with_simd!(backend, simd => cfl_predict_rows(simd, model, luma, width, out, stride));
-    } else if model[3] <= i32::from(u8::MAX)
-        && let Some(out) = T::u8_slice_mut(out)
-    {
-        splot_core::with_simd!(backend, simd => cfl_predict_rows(simd, model, luma, width, out, stride));
-    } else {
-        return Err(GeneralIntraResidualError::InvalidReconstructionState {
-            context: "CfL sample storage",
-        });
-    }
-    Ok(())
+    CflBlockKernel::select::<T>(backend, model, luma.len()).apply(model, luma, width, out, stride)
 }
 
 #[cfg(test)]

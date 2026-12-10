@@ -156,97 +156,163 @@ static LANE_TAPS: [LaneTaps; 7] = {
     table
 };
 
+#[derive(Clone, Copy)]
+enum Luma420Rows<'a> {
+    Rows,
+    Pairs(&'a [u8]),
+    #[cfg(target_arch = "x86_64")]
+    Narrow((&'a [u8; 16], &'a [u8])),
+}
+
+#[derive(Clone, Copy)]
+struct Luma420Kernel<'a, const F: usize> {
+    token: LumaToken,
+    luma: &'a [u8],
+    block: Luma420Block,
+    clamp_groups: u8,
+    lane_left: bool,
+    rows: Luma420Rows<'a>,
+}
+
+impl<'a, const F: usize> Luma420Kernel<'a, F> {
+    #[inline]
+    fn select(
+        token: LumaToken,
+        luma: &'a [u8],
+        block: Luma420Block,
+        has_left: bool,
+        output_len: usize,
+    ) -> Option<Self> {
+        let weights = CFL_FILTERS_420.get(F)?;
+        let (luma_x, width) = (block.luma_x, block.width);
+        let clamp_cols = weights.iter().any(|row| row[0] != 0) && block.clamp_col0;
+        let periodic = clamp_cols && block.periodic;
+        let first_periodic = (32 - (luma_x / 2) % 32) % 32;
+        let first_periodic = if first_periodic == 0 {
+            32
+        } else {
+            first_periodic
+        };
+        let mut clamp_groups = u8::from(clamp_cols);
+        if periodic && first_periodic < width {
+            if width <= 8 || !first_periodic.is_multiple_of(16) {
+                return None;
+            }
+            let mut j = first_periodic;
+            while j < width {
+                clamp_groups |= 1 << (j / 16);
+                j += 32;
+            }
+        }
+        let top_taps = weights[0] != [0; 3];
+        let lane_left = width <= 8
+            && luma_x >= 4
+            && block.first_tap_row().is_some_and(|row| row >= 17)
+            && has_left
+            && !(top_taps && block.periodic && {
+                let height = output_len / width - usize::from(block.above.is_some());
+                (block.luma_y + 2).next_multiple_of(64) < block.luma_y + 2 * height
+            });
+        let stride = block.stride;
+        let paired = !top_taps
+            && lane_left
+            && stride >= 64
+            && block.above.is_none_or(|[_, mid, bottom]| {
+                mid + 2 * stride == block.origin && bottom == mid + stride
+            });
+        let rows = if paired
+            && let Some(start) = tap_rows(&block, 0)[1].checked_sub(17)
+            && let Some(rows) = luma.get(start..)
+            && rows.len() >= 2 * stride * (output_len >> width.trailing_zeros())
+        {
+            Luma420Rows::Pairs(rows)
+        } else {
+            Luma420Rows::Rows
+        };
+        #[cfg(target_arch = "x86_64")]
+        let rows = if F == 2
+            && width <= 8
+            && !lane_left
+            && stride >= 17
+            && let Some(source) =
+                narrow_f2_source(luma, &block, tap_rows(&block, 0), output_len / width)
+        {
+            Luma420Rows::Narrow(source)
+        } else {
+            rows
+        };
+        Some(Self {
+            token,
+            luma,
+            block,
+            clamp_groups,
+            lane_left,
+            rows,
+        })
+    }
+
+    #[inline]
+    fn apply(self, mut left: Option<&mut [i16]>, out: &mut [i16]) -> bool {
+        let Self {
+            token,
+            luma,
+            block,
+            clamp_groups,
+            lane_left,
+            rows,
+        } = self;
+        match rows {
+            #[cfg(target_arch = "x86_64")]
+            Luma420Rows::Narrow(source) => {
+                luma_420_narrow_f2(token, clamp_groups & 1 != 0, source, block, out);
+            }
+            Luma420Rows::Pairs(rows) => {
+                let Some(left) = left.as_deref_mut() else {
+                    return false;
+                };
+                #[cfg(target_arch = "aarch64")]
+                neon::luma_420_pairs::<F>(token, clamp_groups, rows, block, left, out);
+                #[cfg(target_arch = "x86_64")]
+                if F == 0 {
+                    luma_420_pairs_f0(token, clamp_groups, rows, block, left, out);
+                } else {
+                    luma_420_pairs_f1(token, clamp_groups, rows, block, left, out);
+                }
+            }
+            Luma420Rows::Rows => {
+                let lane_out = left.as_deref_mut().filter(|_| lane_left);
+                #[cfg(target_arch = "aarch64")]
+                neon::luma_420_rows::<F>(token, clamp_groups, luma, block, lane_out, out);
+                #[cfg(target_arch = "x86_64")]
+                match F {
+                    0 => luma_420_rows_f0(token, clamp_groups, luma, block, lane_out, out),
+                    1 => luma_420_rows_f1(token, clamp_groups, luma, block, lane_out, out),
+                    _ => luma_420_rows_f2(token, clamp_groups, luma, block, lane_out, out),
+                }
+            }
+        }
+        if let Some(left) = left.filter(|_| !lane_left) {
+            left_420(token, luma, &block, CFL_FILTERS_420[F], left);
+        }
+        true
+    }
+}
+
 #[inline]
 pub(super) fn luma_420<const F: usize>(
     token: LumaToken,
     luma: &[u8],
     block: Luma420Block,
-    mut left: Option<&mut [i16]>,
+    left: Option<&mut [i16]>,
     out: &mut [i16],
 ) -> bool {
-    let Some(&weights) = CFL_FILTERS_420.get(F) else {
-        return false;
-    };
-    let (luma_x, width) = (block.luma_x, block.width);
-    let clamp_cols = weights.iter().any(|row| row[0] != 0) && block.clamp_col0;
-    let periodic = clamp_cols && block.periodic;
-    let first_periodic = (32 - (luma_x / 2) % 32) % 32;
-    let first_periodic = if first_periodic == 0 {
-        32
-    } else {
-        first_periodic
-    };
-    let mut clamp_groups = u8::from(clamp_cols);
-    if periodic && first_periodic < width {
-        if width <= 8 || !first_periodic.is_multiple_of(16) {
-            return false;
-        }
-        let mut j = first_periodic;
-        while j < width {
-            clamp_groups |= 1 << (j / 16);
-            j += 32;
-        }
-    }
-    let top_taps = weights[0] != [0; 3];
-    let lane_left = width <= 8
-        && luma_x >= 4
-        && block.first_tap_row().is_some_and(|row| row >= 17)
-        && left.is_some()
-        && !(top_taps && block.periodic && {
-            let height = out.len() / width - usize::from(block.above.is_some());
-            (block.luma_y + 2).next_multiple_of(64) < block.luma_y + 2 * height
-        });
-    let stride = block.stride;
-    'rows: {
-        #[cfg(target_arch = "x86_64")]
-        if F == 2
-            && width <= 8
-            && !lane_left
-            && stride >= 17
-            && let Some(source) =
-                narrow_f2_source(luma, &block, tap_rows(&block, 0), out.len() / width)
-        {
-            luma_420_narrow_f2(token, clamp_groups & 1 != 0, source, block, out);
-            break 'rows;
-        }
-
-        if !top_taps
-            && lane_left
-            && stride >= 64
-            && block.above.is_none_or(|[_, mid, bottom]| {
-                mid + 2 * stride == block.origin && bottom == mid + stride
-            })
-            && let Some(start) = tap_rows(&block, 0)[1].checked_sub(17)
-            && let Some(rows) = luma.get(start..)
-            && rows.len() >= 2 * stride * (out.len() >> width.trailing_zeros())
-            && let Some(left) = left.as_deref_mut()
-        {
-            #[cfg(target_arch = "aarch64")]
-            neon::luma_420_pairs::<F>(token, clamp_groups, rows, block, left, out);
-            #[cfg(target_arch = "x86_64")]
-            if F == 0 {
-                luma_420_pairs_f0(token, clamp_groups, rows, block, left, out);
-            } else {
-                luma_420_pairs_f1(token, clamp_groups, rows, block, left, out);
-            }
-            break 'rows;
-        }
-
-        let lane_out = left.as_deref_mut().filter(|_| lane_left);
-        #[cfg(target_arch = "aarch64")]
-        neon::luma_420_rows::<F>(token, clamp_groups, luma, block, lane_out, out);
-        #[cfg(target_arch = "x86_64")]
-        match F {
-            0 => luma_420_rows_f0(token, clamp_groups, luma, block, lane_out, out),
-            1 => luma_420_rows_f1(token, clamp_groups, luma, block, lane_out, out),
-            _ => luma_420_rows_f2(token, clamp_groups, luma, block, lane_out, out),
-        }
-    }
-    if let Some(left) = left.filter(|_| !lane_left) {
-        left_420(token, luma, &block, weights, left);
-    }
-    true
+    Luma420Kernel::<F>::select(token, luma, block, left.is_some(), out.len())
+        .is_some_and(|kernel| kernel.apply(left, out))
 }
+
+#[cfg(test)]
+#[path = "cfl_luma_fixtures.rs"]
+mod fixtures;
 
 #[cfg(target_arch = "x86_64")]
 fn narrow_f2_source<'a>(
