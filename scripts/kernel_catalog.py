@@ -54,11 +54,16 @@ def producer(root, profile):
     }
 
 
+def binary_digests(binaries):
+    return {suite: file_digest(Path(binary)) for suite, binary in binaries.items()}
+
+
 def snapshot(root, source, binaries, rows):
     if clean_revision(root) != source["revision"]:
         raise ValueError("The source revision changed during discovery. Repeat the command.")
-    digests = {suite: file_digest(Path(binary)) for suite, binary in binaries.items()}
-    return {"version": 1, "producer": {**source, "binaries": digests}, "cases": rows}
+    if binary_digests(binaries) != source["binaries"]:
+        raise ValueError("A suite binary changed during discovery. Repeat the command.")
+    return {"version": 1, "producer": source, "cases": rows}
 
 
 def read_catalogs(paths, suites):
@@ -86,10 +91,15 @@ def read_catalogs(paths, suites):
                 raise ValueError("Use catalogs from the same source revision.")
             revision = source["revision"]
             origin = {key: source[key] for key in ("revision", "target", "cpu", "profile", "rustc")}
+            selectors = set()
             for row in catalog["cases"]:
                 validate_identity(row)
                 if row["mode"] != "list" or row["suite"] not in source["binaries"]:
                     raise ValueError("Expected a discovery record with a producer binary.")
+                key = (row["suite"], row["selector"])
+                if key in selectors:
+                    raise ValueError(f"Duplicate kernel selector in {row['suite']}: {row['selector']}")
+                selectors.add(key)
                 binary = source["binaries"][row["suite"]]
                 result = {**row, "producer": {**origin, "binary_sha256": binary}}
                 identity = dump(result)

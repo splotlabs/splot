@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from kernel_catalog import read_catalogs, snapshot
+from kernel_catalog import read_catalogs
 from test_kernel_selection import ROOT, catalog_case
 
 
@@ -61,18 +61,72 @@ class KernelCatalogTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid catalog provenance"):
             list(read_catalogs([first], {"splot_recon"}))
 
-    def test_snapshot_binds_each_suite_binary(self):
+    def test_selector_is_unique_within_each_input_catalog(self):
+        arm = self.save("arm.json", "aarch64-apple-darwin", "Apple", "neon", "default")
+        x86 = self.save("x86.json", "x86_64-unknown-linux-gnu", "Intel", "avx2", "default")
+        suites = {"splot_recon"}
+        self.assertEqual(len(list(read_catalogs([arm, x86, arm], suites))), 2)
+        catalog = json.loads(arm.read_text())
+        row, = catalog["cases"]
+        for other in (row, dict(row, implementation="contradictory-body")):
+            catalog["cases"] = [row, other]
+            arm.write_text(json.dumps(catalog))
+            with self.assertRaisesRegex(ValueError, "Duplicate kernel selector in splot_recon: default"):
+                list(read_catalogs([arm], suites))
+
+    def test_id_lookup_prefers_typed_records_and_keeps_controls(self):
+        old = self.save("old.json", "aarch64-apple-darwin", "Apple", "copy-only", "reset")
+        data = json.loads(old.read_text())
+        row, = data["cases"]
+        del row["implementation_isa"], row["implementation_kind"]
+        old.write_text(json.dumps(data))
+        typed = self.root / "typed.json"
+        row.update(implementation_isa=None, implementation_kind="control")
+        typed.write_text(json.dumps(data))
+        main = runpy.run_path(str(ROOT / "scripts/kernel-suite.py"))["main"]
+
+        def kinds(*options):
+            args = ["kernel-suite.py", "list", "--catalog", str(old), "--json", *options]
+            output = io.StringIO()
+            with patch.object(sys, "argv", args), contextlib.redirect_stdout(output):
+                main()
+            return [json.loads(line)["case"].get("implementation_kind") for line in output.getvalue().splitlines()]
+
+        self.assertEqual(kinds("--implementation", "copy-only"), [None])
+        self.assertEqual(kinds("--catalog", str(typed)), [None, "control"])
+        self.assertEqual(kinds("--catalog", str(typed), "--implementation", "copy-only"), ["control"])
+
+    def test_snapshot_binds_the_binary_that_supplied_the_cases(self):
+        main = runpy.run_path(str(ROOT / "scripts/kernel-suite.py"))["main"]
         binary = self.root / "fixture"
-        binary.write_bytes(b"fixture")
-        source = {"revision": "a" * 40}
+        source = {"revision": "a" * 40, "target": "aarch64-apple-darwin"}
         rows = [catalog_case("default", "neon")]
-        with patch("kernel_catalog.clean_revision", return_value=source["revision"]):
-            result = snapshot(self.root, source, {"splot_recon": binary}, rows)
-        self.assertEqual(result["cases"], rows)
-        self.assertEqual(
-            result["producer"]["binaries"]["splot_recon"],
-            "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d",
-        )
+        args = ["kernel-suite.py", "list", "--snapshot", "--suite", "splot_recon"]
+
+        def discover(*_):
+            self.assertEqual(binary.read_bytes(), b"fixture")
+            if changed:
+                binary.write_bytes(b"replacement")
+            return rows
+
+        for changed in (False, True):
+            binary.write_bytes(b"fixture")
+            output = io.StringIO()
+            with (self.subTest(changed=changed), patch.object(sys, "argv", args),
+                  patch("subprocess.check_output"), patch("kernel_catalog.producer", return_value=source.copy()),
+                  patch("kernel_catalog.clean_revision", return_value=source["revision"]),
+                  patch.dict(main.__globals__, run_suite=discover,
+                             executables=lambda *_: {"splot_recon": binary}), contextlib.redirect_stdout(output)):
+                if changed:
+                    with self.assertRaisesRegex(SystemExit, "binary changed during discovery"):
+                        main()
+                    self.assertEqual(output.getvalue(), "")
+                else:
+                    main()
+                    result = json.loads(output.getvalue())
+                    self.assertEqual(result["cases"], rows)
+                    self.assertEqual(result["producer"]["binaries"]["splot_recon"],
+                                     "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d")
 
 
 if __name__ == "__main__":

@@ -120,7 +120,7 @@ def comparable_case(row):
             and (row["descriptor"] or {}).get("parity") is True)
 
 
-def comparable_rows(rows):
+def preferred_rows(rows):
     """Use the typed source when two records describe the same observation."""
     observations = {}
     for row in rows:
@@ -128,12 +128,12 @@ def comparable_rows(rows):
         observations.setdefault(dump(fields), []).append(row)
     for versions in observations.values():
         typed = [row for row in versions if implementation_source(row)[1] != "unknown"]
-        yield from filter(comparable_case, typed or versions)
+        yield from typed or versions
 
 
 def implementations(rows):
     groups = {}
-    for row in comparable_rows(rows):
+    for row in filter(comparable_case, preferred_rows(rows)):
         key = dump((row["suite"], implementation_source(row), row.get("producer")))
         groups.setdefault(key, []).append(row)
     for _, cases in sorted(groups.items()):
@@ -168,7 +168,7 @@ def text_implementation(row):
 
 def alternative_groups(rows, case="", exact=False):
     groups = {}
-    for row in comparable_rows(rows):
+    for row in filter(comparable_case, preferred_rows(rows)):
         key = (row["suite"], *workload_identity(row))
         groups.setdefault(key, []).append(row)
     for (suite, *_), group in sorted(groups.items()):

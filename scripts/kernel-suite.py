@@ -13,7 +13,7 @@ import sys
 
 from kernel_records import records as kernel_records
 from kernel_selection import (
-    Case, alternative_groups, implementations, moved_suite, resolve_exact,
+    Case, alternative_groups, implementations, moved_suite, preferred_rows, resolve_exact,
     select_rows, selection, text_alternatives, text_implementation, text_row,
 )
 
@@ -144,13 +144,16 @@ def main():
         if grouped:
             show_groups(row for row in rows if not args.suite or row["suite"] == args.suite)
         else:
-            for row in filter(matches, rows):
+            matched = filter(matches, rows)
+            if args.implementation is not None:
+                matched = preferred_rows(matched)
+            for row in matched:
                 source = row.pop("producer")
                 print(json.dumps({"producer": source, "case": row}) if args.json
                       else f"{text_row(row)}\t{text_producer(source)}")
         return
     if args.snapshot:
-        from kernel_catalog import producer, snapshot
+        from kernel_catalog import binary_digests, producer, snapshot
 
         try:
             source = producer(root, args.profile)
@@ -168,6 +171,11 @@ def main():
         return executables(records, targets)
 
     binaries = build(suites)
+    if args.snapshot:
+        try:
+            source["binaries"] = binary_digests(binaries)
+        except OSError as error:
+            raise SystemExit(str(error)) from error
     env = {**os.environ, "SPLOT_KERNEL": "" if args.alternatives else args.case, "SPLOT_KERNEL_JSON": "2"}
     for key in ("SPLOT_KERNEL_LIST", "SPLOT_KERNEL_SMOKE", "SPLOT_KERNEL_SCREEN", "SPLOT_KERNEL_CALLS",
                 "SPLOT_KERNEL_VERIFY", "SPLOT_KERNEL_EXACT"):
