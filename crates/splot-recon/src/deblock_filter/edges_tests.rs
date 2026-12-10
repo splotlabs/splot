@@ -204,7 +204,7 @@ fn time_edges<T: ReconSample>(depth: BitDepth) {
                 size_of::<T>() * 8,
             );
             let (implementation, source_kind) = if !restore {
-                ("deblock.disabled".to_owned(), KernelSource::Control)
+                (format!("deblock.{kind}"), KernelSource::Control)
             } else if native {
                 (
                     format!("deblock.{direction}.native.avx2"),

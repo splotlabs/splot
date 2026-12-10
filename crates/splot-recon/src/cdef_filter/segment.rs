@@ -1722,7 +1722,7 @@ mod tests {
                     let mut out: SegmentOutput<T> = ([guard; 320], [guard; 80], [guard; 80]);
                     let alias = (mask == "all" && selected_route(backend, $name)).then(|| {
                         match (depth, PACKED, spread) {
-                            (8, true, _) => "recon/cdef_segment_bytes/32x8/8bit".to_owned(),
+                            (8, true, _) => format!("recon/cdef_segment_bytes/32x8/{depth}bit"),
                             (10, false, 127 | 255) => {
                                 format!("recon/cdef_segment_rebased/10bit/spread{spread}/32x8")
                             }
