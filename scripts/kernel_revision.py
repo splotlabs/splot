@@ -355,6 +355,25 @@ def report_table(rows):
             reasons.append(row["reason"])
     if reasons:
         lines.extend(["", *dict.fromkeys(reasons)])
+    for row in rows:
+        if "before_mpx_s" in row:
+            lines.extend(["", f"Throughput for `{row['case']}` is "
+                          f"{row['before_mpx_s']:.3g} to {row['after_mpx_s']:.3g} Mpx/s."])
+        elif row["unit"] in ("ns/call", "CPU ns/call"):
+            for work in ("pixel", "block", "sample", "coefficient"):
+                if f"before_per_{work}" in row:
+                    unit = row["unit"].replace("call", work)
+                    lines.extend(["", f"Time per {work} is {row[f'before_per_{work}']:.3g} to "
+                                  f"{row[f'after_per_{work}']:.3g} {unit}."])
+                    break
+        if hardware := row.get("hardware"):
+            lines.extend(["", f"Hardware counters **{hardware['status']}**."])
+            lines.extend(hardware.get("reasons", []))
+            for metric, label in (("cycles_per_call", "cycles/call"),
+                                  ("instructions_per_call", "instructions/call"), ("ipc", "IPC")):
+                if sample := hardware.get(metric):
+                    lines.append(f"- {label} {sample['before']:.4g} to {sample['after']:.4g} "
+                                 f"({sample['change_pct']:+.2f}%, {sample['verdict']}).")
     return "\n".join(lines)
 
 
@@ -365,7 +384,37 @@ def summary(metadata, rows):
     if metadata.get("reason"):
         lines.extend(["", metadata["reason"]])
     if rows:
-        lines.extend(["", report_table(rows)])
+        lines.extend(["", report_table(rows), ""])
+        for side in ("before", "after"):
+            build = metadata["builds"][side]
+            line = (f"- {side.title()} `{build['revision'][:12]}`, binary `{build['binary_sha256'][:12]}`, "
+                    f"`{build['target']}` release")
+            if workload := metadata["workloads"][side]:
+                line += (f", `{workload['selector']}`, `{workload['implementation']}` "
+                         f"({workload['requested_policy']} → {workload['resolved_backend']})")
+                if workload["production_dispatch"]:
+                    line += ", production dispatch"
+            lines.append(line + ".")
+        if workload := metadata["workloads"]["before"]:
+            seed = workload["descriptor"].get("seed", "unavailable")
+            lines.append(f"- Fixture parity passed. Seed `{seed}`. Input `{workload['input_fingerprint']}`.")
+        host = metadata["host"]
+        platform_data = metadata.get("platform", {})
+        linux, macos = platform_data.get("linux", {}), platform_data.get("macos", {})
+        cpu = macos.get("chip") or ", ".join(linux.get("cpu_model", [])) or host["arch"]
+        placement = linux.get("placement", {})
+        policy = macos.get("placement") or placement.get("status", "unavailable")
+        if placement.get("cpu") is not None:
+            policy = f"{placement['core_class'].upper()} core, CPU {placement['cpu']}"
+        power = macos.get("power_source")
+        if power is None and linux.get("power"):
+            power = linux["power"].get("frequency", {}).get("scaling_governor")
+        power_mode = macos.get("power_mode")
+        if power_mode is not None:
+            power = f"{power or 'source unavailable'}, mode {power_mode}"
+        lines.append(f"- {host['os']} {host['release']} on {cpu}. Placement {policy}. "
+                     f"Power context {power or 'unavailable'}.")
+        lines.append("- Whole-decode status **unmeasured here**.")
     lines.extend(["", "See `metadata.json` for provenance and `replay.txt` for the replay command.", ""])
     return "\n".join(lines)
 
@@ -388,11 +437,43 @@ def validated_rows(metadata, raw):
     records = [load(line) for line in raw.splitlines()]
     if metadata["status"] in ("failed", "interrupted"):
         return []
-    options = metadata["measurement"]
-    from kernel_stats import summarize
+    from kernel_stats import CPU_UNIT, SOFTWARE_UNIT, WALL_UNIT, summarize
 
-    if "workloads" in metadata and selected_workloads(metadata, records) != metadata["workloads"]:
+    options = metadata["measurement"]
+    legacy = metadata["legacy"]
+    if type(legacy) is not bool or type(options["control"]) is not bool:
+        raise ValueError("Invalid report mode or control setting.")
+    before, after = metadata["builds"]["before"], metadata["builds"]["after"]
+    for side, build in (("before", before), ("after", after)):
+        sha = metadata["revisions"][side]
+        if (not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha)
+                or build["revision"] != sha or not re.fullmatch(r"[0-9a-f]{64}", build["binary_sha256"])
+                or build["profile"] != "release"):
+            raise ValueError(f"Invalid release build provenance for {side}.")
+    check_builds(before, after)
+    workloads = selected_workloads(metadata, records)
+    if workloads != metadata["workloads"]:
         raise ValueError("The recorded workloads differ from the selected workloads.")
+    if any((workload is None) != legacy for workload in workloads.values()):
+        raise ValueError("The fixture contract differs from the report mode.")
+    a, b = workloads["before"], workloads["after"]
+    same = bool(
+        not legacy and before["binary_sha256"] == after["binary_sha256"]
+        and a["implementation"] not in (None, "unknown")
+        and all(a[key] == b[key] for key in ("implementation", "resolved_backend", "production_dispatch"))
+    )
+    unit = SOFTWARE_UNIT if options["instructions"] else CPU_UNIT if options["cpu_time"] else WALL_UNIT
+    hardware = options["perf_stat"] or options["macos_counters"]
+    for record in records:
+        side = "before" if record["side"] == "control" else record["side"]
+        if (record["unit"] != unit or record["selector"] != options[side + "_case"]
+                or record["contract"] != workloads[side] or record["same_implementation"] is not same
+                or ("hardware" in record) != hardware):
+            raise ValueError("Observation identity differs from report provenance.")
+        if workload := workloads[side]:
+            if (workload["suite"] != options["suite"]
+                    or workload["requested_policy"] != (options[side + "_backend"] or "auto")):
+                raise ValueError("The fixture suite or policy differs from the selected options.")
     return summarize(records, options["control"], options["pairs"], options["repeats"])
 
 
@@ -421,8 +502,8 @@ def review(paths):
             metadata["host"],
             [linux.get(key) for key in ("cpu_model", "available_features", "allowed_cpus",
                                         "online_cpus", "placement")],
-            [macos.get(key) for key in ("hardware_model", "chip", "os_build",
-                                        "host_features", "qos_policy", "launcher_nice")],
+            [macos.get(key) for key in ("hardware_model", "chip", "os_build", "host_features",
+                                        "qos_policy", "launcher_nice", "power_source", "power_mode")],
         )
 
     if (
@@ -502,8 +583,9 @@ def options(args):
     tool = args.instructions.resolve() if args.instructions else None
     return {
         "suite": args.suite, "before_case": args.before_case or args.case,
-        "after_case": args.after_case or args.case, "before_backend": args.before_backend,
-        "after_backend": args.after_backend, "pairs": args.pairs, "repeats": args.repeats,
+        "after_case": args.after_case or args.case,
+        "before_backend": args.before_backend or os.environ.get("SPLOT_SIMD"),
+        "after_backend": args.after_backend or os.environ.get("SPLOT_SIMD"), "pairs": args.pairs, "repeats": args.repeats,
         "calls": args.calls, "control": args.control, "cpu_time": args.cpu_time,
         "instructions": file_digest(tool) if tool else None, "cpu": args.cpu,
         "core_class": args.core_class, "perf_stat": args.perf_stat,
@@ -517,7 +599,10 @@ def comparison_flags(args):
         if getattr(args, name):
             flags.append("--" + name.replace("_", "-"))
     for name in ("before_backend", "after_backend", "instructions", "core_class", "cpu"):
-        if (value := getattr(args, name)) is not None:
+        value = getattr(args, name)
+        if name.endswith("_backend") and value is None:
+            value = os.environ.get("SPLOT_SIMD")
+        if value is not None:
             flags.extend(["--" + name.replace("_", "-"), str(value)])
     if args.legacy:
         flags.extend(["--case", args.case])

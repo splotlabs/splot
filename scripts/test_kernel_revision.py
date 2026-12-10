@@ -125,18 +125,43 @@ sys.exit(runner.main(Path({str(self.repo)!r}), {{"fixture": "test"}}, build, Non
     def test_offline_round_trip_and_invalid_records(self):
         from kernel_stats import order
 
+        workloads = {
+            side: {
+                "suite": "fixture", "test": "test", "workload_id": "example",
+                "selector": side, "requested_policy": "auto", "resolved_backend": "neon",
+                "implementation": side, "production_dispatch": False,
+                "input_fingerprint": "fnv1a64:0000000000000001",
+                "descriptor": {"version": 1, "parity": True, "pixels_per_call": 4, "seed": 1},
+            }
+            for side in ("before", "after")
+        }
         raw = []
         for pair in range(2):
             for position, side in enumerate(order(pair, False), 1):
+                name = ("before", "after")[side]
                 raw.append({
                     "schema_version": 1, "same_implementation": False, "case": "example",
-                    "selector": "example", "repeat": 1, "round": pair + 1, "position": position,
-                    "side": ("before", "after")[side], "value": 2 - side, "unit": "ns/call",
-                    "calls": 10, "contract": None, "reported_backends": [],
+                    "selector": name, "repeat": 1, "round": pair + 1, "position": position,
+                    "side": name, "value": 2 - side, "unit": "ns/call", "calls": 10,
+                    "contract": workloads[name], "batch_ns": [20 - 10 * side] * 9,
                 })
+        build = dict.fromkeys((
+            "rustc", "cargo", "profile_settings", "config_sha256", "lock_sha256",
+            "environment", "codegen_flags", "features", "dependency_features",
+        ))
+        build.update(revision=self.revision, binary_sha256="0" * 64, profile="release",
+                     target="aarch64-apple-darwin")
         metadata = {
-            "version": runner.SCHEMA, "status": "complete", "legacy": True,
-            "measurement": {"control": False, "pairs": 2, "repeats": 1},
+            "version": runner.SCHEMA, "status": "complete", "legacy": False,
+            "builds": dict.fromkeys(workloads, build),
+            "revisions": dict.fromkeys(workloads, self.revision), "workloads": workloads,
+            "host": {"os": "Darwin", "release": "27.2", "arch": "arm64"},
+            "measurement": {
+                "suite": "fixture", "control": False, "pairs": 2, "repeats": 1,
+                "perf_stat": False, "macos_counters": False, "instructions": None,
+                "cpu_time": False, "before_case": "before", "after_case": "after",
+                "before_backend": "auto", "after_backend": "auto",
+            },
         }
 
         def save():
@@ -148,10 +173,25 @@ sys.exit(runner.main(Path({str(self.repo)!r}), {{"fixture": "test"}}, build, Non
 
         save()
         stored, rows = runner.load_report(self.root)
-        self.assertIn("| example | ns/call | 2 | 1 | -50.00% |", runner.summary(stored, rows))
+        markdown = runner.summary(stored, rows)
+        self.assertIn("| example | ns/call | 2 | 1 | -50.00% |", markdown)
+        self.assertIn("Fixture parity passed", markdown)
+        self.assertIn("Mpx/s", markdown)
         (self.root / "raw.jsonl").write_text("{}\n")
         with self.assertRaisesRegex(ValueError, "report digest"):
             runner.load_report(self.root)
+        for record in raw:
+            record["same_implementation"] = True
+        save()
+        with self.assertRaisesRegex(ValueError, "identity differs from report provenance"):
+            runner.load_report(self.root)
+        for record in raw:
+            record["same_implementation"] = False
+        metadata["measurement"]["before_backend"] = "neon"
+        save()
+        with self.assertRaisesRegex(ValueError, "suite or policy"):
+            runner.load_report(self.root)
+        metadata["measurement"]["before_backend"] = "auto"
         raw[-1]["position"] = 1
         save()
         with self.assertRaises(ValueError):
