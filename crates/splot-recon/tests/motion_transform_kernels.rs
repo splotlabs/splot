@@ -22,6 +22,8 @@ mod matrix;
 mod refinement;
 #[path = "motion_transform_kernels/residual.rs"]
 mod residual;
+#[path = "motion_transform_kernels/warp.rs"]
+mod warp;
 
 use common::{policy_and_backend, selected_backend};
 use kernel_timing::measure;
@@ -258,99 +260,6 @@ fn subpel<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
     }
 }
 
-fn warp<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
-    let pixels = samples::<T>(depth);
-    let view = PlaneSlice::from_contiguous(&pixels, 64, 64).unwrap();
-    let mut out = [T::default(); 64];
-    let mut intermediate = [0; 64];
-    let unit = IDENTITY_WARP_PARAMS[2];
-    for (name, model, pos) in [
-        ("translation", [20480, 12288, unit, 0, 0, unit], 16),
-        ("two-tap", [unit + 511, 65_535, unit, 0, 0, unit], 16),
-        (
-            "row-invariant",
-            [unit, -2 * unit, unit + 256, 0, 192, unit],
-            16,
-        ),
-        (
-            "sheared",
-            [20480, 12288, unit + 700, -900, 1100, unit - 600],
-            16,
-        ),
-        (
-            "border",
-            [20480, 12288, unit + 700, -900, 1100, unit - 600],
-            0,
-        ),
-    ] {
-        let p = WarpPredictBlockParams {
-            warp_params: model,
-            block_x: pos,
-            block_y: pos,
-            subsampling_x: 0,
-            subsampling_y: 0,
-            reference_scale_x: 1 << 14,
-            reference_scale_y: 1 << 14,
-            first_x: 0,
-            first_y: 0,
-            last_x: 63,
-            last_y: 63,
-            bit_depth: depth,
-        };
-        let prepared = PreparedWarpPrediction::new(&p).unwrap();
-        let prefix = format!("warp/{}/{name}", depth.bits());
-        measure(&format!("{prefix}/clipped"), || {
-            prepared
-                .predict_clipped_into_with(
-                    backend,
-                    black_box(&view),
-                    [pos as usize, pos as usize, 8, 8],
-                    black_box(&mut out),
-                    8,
-                )
-                .unwrap();
-        });
-        measure(&format!("{prefix}/compound"), || {
-            prepared
-                .predict_block_into_with(
-                    backend,
-                    black_box(&view),
-                    pos,
-                    pos,
-                    true,
-                    black_box(&mut intermediate),
-                )
-                .unwrap();
-        });
-        measure(&format!("{prefix}/extended"), || {
-            black_box(
-                ext_warp_predict_unit_with(backend, black_box(&view), black_box(&p), 0, 0, false)
-                    .unwrap(),
-            );
-        });
-    }
-    let scaled = WarpPredictBlockParams {
-        warp_params: IDENTITY_WARP_PARAMS,
-        block_x: 0,
-        block_y: 0,
-        subsampling_x: 0,
-        subsampling_y: 0,
-        reference_scale_x: 2 << 14,
-        reference_scale_y: 2 << 14,
-        first_x: 0,
-        first_y: 0,
-        last_x: 63,
-        last_y: 63,
-        bit_depth: depth,
-    };
-    measure(&format!("warp/{}/scaled/extended", depth.bits()), || {
-        black_box(
-            ext_warp_predict_unit_with(backend, black_box(&view), black_box(&scaled), 0, 0, false)
-                .unwrap(),
-        );
-    });
-}
-
 #[test]
 #[ignore = "isolated kernel timing"]
 fn motion() {
@@ -358,8 +267,8 @@ fn motion() {
     let backend = selection.1.backend();
     subpel::<u8>(backend, BitDepth::Eight);
     subpel::<u16>(backend, BitDepth::Ten);
-    warp::<u8>(backend, BitDepth::Eight);
-    warp::<u16>(backend, BitDepth::Ten);
+    warp::warp::<u8>(selection, BitDepth::Eight);
+    warp::warp::<u16>(selection, BitDepth::Ten);
     flow::flow::<u8>(selection, BitDepth::Eight);
     flow::flow::<u16>(selection, BitDepth::Ten);
     refinement::refinement::<u8>(selection, BitDepth::Eight);
