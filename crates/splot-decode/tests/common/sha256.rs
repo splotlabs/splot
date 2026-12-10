@@ -3,7 +3,6 @@
 
 use std::fmt::Write as _;
 
-#[expect(clippy::unwrap_used)]
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     #[rustfmt::skip]
     const ROUND_K: [u32; 64] = [
