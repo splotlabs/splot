@@ -8,7 +8,7 @@ fn rect(lw: u8, lh: u8) -> IntraRectBlockSize {
     IntraRectBlockSize::new(lw, lh).unwrap()
 }
 
-fn fill_edge(len: usize, max: u16, kind: usize, seed: &mut u64) -> Vec<u16> {
+pub(super) fn fill_edge(len: usize, max: u16, kind: usize, seed: &mut u64) -> Vec<u16> {
     (0..len)
         .map(|i| match kind {
             0 => 0,

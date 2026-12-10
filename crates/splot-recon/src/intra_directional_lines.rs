@@ -88,15 +88,28 @@ fn small_lanes_u8_simd<S: Simd>(simd: S, lanes: &SmallLanes<u8>, last: u8) -> [u
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
+fn pack_avx2_taps([a, b, c, d]: [i8; 4]) -> [i16; 2] {
+    [
+        i16::from_le_bytes([a as u8, b as u8]),
+        i16::from_le_bytes([c as u8, d as u8]),
+    ]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+const fn short_avx2_line(len: usize) -> bool {
+    len <= 16
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
 fn filter_u8_avx2(token: fearless_simd::Avx2, window: &[u8], taps: [i8; 4], out: &mut [u8]) {
-    let pair = |low: i8, high: i8| i16::from_le_bytes([low as u8, high as u8]);
-    line_avx2(
-        token,
-        window,
-        pair(taps[0], taps[1]),
-        pair(taps[2], taps[3]),
-        out,
-    );
+    let [pair01, pair23] = pack_avx2_taps(taps);
+    if short_avx2_line(out.len()) {
+        short_line_avx2(token, window, pair01, pair23, out);
+    } else {
+        full_line_avx2(token, window, pair01, pair23, out);
+    }
 }
 
 pub(super) trait LineSample: IntraLaneSample + Default {
@@ -202,7 +215,7 @@ impl LineSample for u16 {
         out: &mut [u16],
     ) {
         if filter == LineFilter::Bilinear {
-            let weights = [taps[1], taps[2]].map(|tap| tap as u8 as u16 >> 2);
+            let weights = bilinear_weights_u16(taps);
             bilinear_lanes_u16(simd, window, weights, out);
             return;
         }
@@ -476,6 +489,11 @@ fn small_lanes_u16<S: Simd>(
     })
 }
 
+#[inline]
+fn bilinear_weights_u16(taps: [i8; 4]) -> [u16; 2] {
+    [taps[1], taps[2]].map(|tap| tap as u8 as u16 >> 2)
+}
+
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn bilinear_lanes_u16<S: Simd>(simd: S, window: &[u16], [near, far]: [u16; 2], out: &mut [u16]) {
@@ -497,14 +515,11 @@ fn bilinear_lanes_u16<S: Simd>(simd: S, window: &[u16], [near, far]: [u16; 2], o
 #[cfg(target_arch = "x86_64")]
 fearless_simd::kernel!(
     #[inline]
-    fn line_avx2(token: Avx2, window: &[u8], pair01: i16, pair23: i16, out: &mut [u8]) {
+    fn full_line_avx2(token: Avx2, window: &[u8], pair01: i16, pair23: i16, out: &mut [u8]) {
         use core::arch::x86_64::{
             __m256i, _mm256_adds_epi16, _mm256_maddubs_epi16, _mm256_mulhrs_epi16,
             _mm256_packus_epi16, _mm256_set1_epi16, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
         };
-        if out.len() <= 16 {
-            return short_line_avx2(token, window, pair01, pair23, out);
-        }
         let taps01 = _mm256_set1_epi16(pair01);
         let taps23 = _mm256_set1_epi16(pair23);
         let round = _mm256_set1_epi16(256);
@@ -1280,3 +1295,7 @@ pub(super) fn write_middle<P: LineSample>(
         Ok(())
     })
 }
+
+#[cfg(test)]
+#[path = "intra_directional_lines_tests.rs"]
+mod tests;
