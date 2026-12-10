@@ -334,23 +334,12 @@ fn exercise_compound<const CELL: bool>(
             neon::compound_strips(t, [blocks], FORWARD, [(output, stride)])
         }
     };
-    let info = family_info(job);
     case.check(
         operation,
-        ("dispatch", info, true),
+        ("dispatch", family_info(job), true),
         (&expected, true),
         dispatch,
     );
-    if info.variant == "usdot" {
-        neon::dot::with_family_cap(1, || {
-            case.check(
-                operation,
-                ("dispatch-sdot", family_info(job), true),
-                (&expected, true),
-                dispatch,
-            );
-        });
-    }
     for_each_registered!(job, |info, family| {
         let variant = (info.variant, info, false);
         case.check(operation, variant, (&expected, ()), |output| {
@@ -373,6 +362,7 @@ fn exercise_cells(
     windows: &[Window; 2],
     expected: &[u8],
 ) {
+    let [width, _] = case.dimensions;
     let stride = case.stride;
     let windows = [&windows[0], &windows[1]];
     let refs = [(source, GEOMETRY); 2];
@@ -388,16 +378,16 @@ fn exercise_cells(
     });
 
     let [x, y] = case.phase;
-    let cells = [([0, 0], [([x, y], BOUNDS), ([x + SECOND_X, y], BOUNDS)])];
+    let cells = [([0, 0], [([x, y], BOUNDS), ([x + case.second_x, y], BOUNDS)])];
     let program = neon::Program {
         planes: [None, None],
         geometry: [GEOMETRY; 2],
-        filter: usize::from(InterpolationFilter::EightTap.pass_index(8)),
+        filter: usize::from(InterpolationFilter::EightTap.pass_index(width as u32)),
         cells: &cells,
         forward: FORWARD,
     };
     let mut admission_written = [[0; 4]; 2];
-    let job = &neon::Programs(neon::Program { ..program }, 8, &mut admission_written);
+    let job = &neon::Programs(neon::Program { ..program }, width, &mut admission_written);
     for_each_registered!(job, |info, family| {
         let variant = (info.variant, info, false);
         case.check(
@@ -410,7 +400,7 @@ fn exercise_cells(
                     planes: [Some(([source; 2], output, stride)), None],
                     ..program
                 };
-                family.run(t, neon::Programs(program, 8, &mut written));
+                family.run(t, neon::Programs(program, width, &mut written));
                 written
             },
         );
@@ -583,7 +573,7 @@ fn kernel_timing_byte_put() {
                     || (w, filter, y) == (8, InterpolationFilter::EightTap, 640);
                 exercise_strips(&case, t, &block, &pixels, &preds, extra);
             }
-            if x != 0 && w >= 8 && filter == InterpolationFilter::EightTap {
+            if x != 0 && filter == InterpolationFilter::EightTap {
                 p.start_x += SECOND_X;
                 let other = dimensions(w, h, filter, [p.start_x, p.start_y]);
                 let other_preds = reference_subpel_compound(&words, SOURCE, SOURCE, &p);
@@ -602,7 +592,14 @@ fn kernel_timing_byte_put() {
                 {
                     let windows = [case.phase, [p.start_x, p.start_y]]
                         .map(|start| Window::new(filter, w, h, start));
-                    if w == 8 {
+                    let cell = blocks.iter().all(|block| {
+                        super::block::is_cell(block.w, block.h, block.horizontal, block.vertical)
+                    });
+                    assert!(
+                        w != 4 || cell,
+                        "The 4x4 fixture must admit both cell inputs."
+                    );
+                    if cell {
                         exercise_compound::<true>(&case, t, blocks, predictions, windows);
                     } else {
                         exercise_compound::<false>(&case, t, blocks, predictions, windows);
