@@ -67,10 +67,17 @@ fn cdf_floor() -> &'static str {
 }
 
 impl ReadPath {
-    fn identity<const N: usize>(self) -> (String, KernelSource<'static>) {
+    fn identity<const N: usize>(self, update: bool) -> (String, KernelSource<'static>) {
         match self {
             Self::Word => ("cdf.packed-word".into(), KernelSource::Packed),
-            Self::EarlyExit => ("cdf.early-exit".into(), KernelSource::Scalar),
+            Self::EarlyExit => {
+                let source = if update && N > 2 && cdf_floor() != "fallback" {
+                    KernelSource::Composite
+                } else {
+                    KernelSource::Scalar
+                };
+                ("cdf.early-exit".into(), source)
+            }
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             Self::Lanes(token) => {
                 let isa = token_name(token);
@@ -186,7 +193,7 @@ fn row<const N: usize, const L: usize>(token: LaneToken, requested: &str) {
                 .chain(value.to_le_bytes())
                 .chain([u8::from(update)]),
         );
-        let identity = ReadPath::Lanes(token).identity::<N>();
+        let identity = ReadPath::Lanes(token).identity::<N>(update);
         checked_case(
             &label,
             &fixture(&label, &desc, digest, requested, &identity, false),
@@ -338,21 +345,32 @@ fn reads_of<const N: usize, const L: usize>(requested: &str) {
             &format!("cdf/trusted-32/{N}/update={update}"),
             "repeated",
             &repeated,
-            &path.identity::<N>(),
+            &path.identity::<N>(update),
             true,
             |dec, row, _| (dec.read_trusted(row), 0),
         );
-        if (3..=6).contains(&N) {
+        if N >= 3 {
             let label = |path| format!("cdf/trusted-{path}-32/{N}/update={update}");
-            let word = ReadPath::Word;
+            let early = ReadPath::EarlyExit;
             input.case(
-                &label("word"),
+                &label("early-exit"),
                 "repeated",
                 &repeated,
-                &word.identity::<N>(),
+                &early.identity::<N>(update),
                 false,
-                |dec, row, _| (dec.read_selected::<N>(row, update, word), 0),
+                |dec, row, _| (dec.read_selected::<N>(row, update, early), 0),
             );
+            if N <= 6 {
+                let word = ReadPath::Word;
+                input.case(
+                    &label("word"),
+                    "repeated",
+                    &repeated,
+                    &word.identity::<N>(update),
+                    false,
+                    |dec, row, _| (dec.read_selected::<N>(row, update, word), 0),
+                );
+            }
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             if let Some(token) = lane_token() {
                 let lanes = ReadPath::Lanes(token);
@@ -360,7 +378,7 @@ fn reads_of<const N: usize, const L: usize>(requested: &str) {
                     &label("lanes"),
                     "repeated",
                     &repeated,
-                    &lanes.identity::<N>(),
+                    &lanes.identity::<N>(update),
                     false,
                     |dec, row, _| (dec.read_selected::<N>(row, update, lanes), 0),
                 );
