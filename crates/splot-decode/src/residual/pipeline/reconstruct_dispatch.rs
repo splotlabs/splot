@@ -206,7 +206,16 @@ impl ResidualPlanePlan {
         luma_context: LumaTransformTypeContext,
     ) -> core::result::Result<(), GeneralIntraResidualError> {
         let (x, y) = (self.x as usize, self.y as usize);
-        match self.unit_directional_replan(luma_context) {
+        let plan = if self.tx_partitioned
+            || matches!(
+                self.reconstruction,
+                ResidualReconstructionPlan::ChromaDirectional { .. }
+            ) {
+            self.unit_directional_replan(luma_context)
+        } else {
+            self.reconstruction
+        };
+        match plan {
             ResidualReconstructionPlan::Luma(RectLumaPlan::Palette { palette, use_tcq }) => {
                 let Some(color_map) = palette_color_map else {
                     return Err(GeneralIntraResidualError::InvalidReconstructionState {

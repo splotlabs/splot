@@ -349,6 +349,7 @@ impl ResidualPlanePlan {
             residual_width4: width4 as u16,
             residual_height4: height4 as u16,
             zero_corners: block.middle,
+            tx_partitioned: true,
             reconstruction,
             ..*self
         })

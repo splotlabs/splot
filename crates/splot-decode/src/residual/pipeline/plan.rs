@@ -238,6 +238,7 @@ impl ResidualPlanePlan {
             txb_skip_fsc_mode,
             zero_corners: false,
             defer_reconstruction,
+            tx_partitioned: tx.width4() != residual_width4 || tx.height4() != residual_height4,
             reconstruction_tx_type: None,
             reconstruction,
         })

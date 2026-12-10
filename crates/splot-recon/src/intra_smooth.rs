@@ -244,7 +244,6 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         validate_sample_type::<T>(request.bit_depth)?;
         let predicted = self.with_intra_block_frame(plane, x, y, request.size, |frame| {
             let mut left = [T::default(); LANE_LEN];
-            let mut fill = [T::default(); MAX_SMOOTH_SIDE];
             let left_len = if request.left {
                 frame.left_column(&mut left[..=request.size.height()])
             } else {
@@ -252,6 +251,34 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             };
             let (above, output, stride) = frame.above_row_and_target();
             let above = if request.above { above } else { &[] };
+            let width = request.size.width();
+            if above.len() >= width {
+                let height = request.size.height();
+                let have_left = left_len >= height;
+                if have_left && (left_len == height || !request.below_left) {
+                    left[height] = left[height - 1];
+                }
+                if !have_left {
+                    left[..=height].fill(above[0]);
+                }
+                let right = if request.above_right && above.len() > width {
+                    above[width]
+                } else {
+                    above[width - 1]
+                };
+                predict_edges(
+                    backend,
+                    request.size,
+                    request.mode,
+                    &left,
+                    above,
+                    [right, left[height]],
+                    output,
+                    stride,
+                );
+                return Ok::<_, ReconError>(());
+            }
+            let mut fill = [T::default(); MAX_SMOOTH_SIDE];
             let (above, corners) = frame_edges(request, &mut left, left_len, above, &mut fill);
             predict_edges(
                 backend,

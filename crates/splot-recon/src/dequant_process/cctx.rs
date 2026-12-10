@@ -56,10 +56,17 @@ fn pair_groups<S: Simd>(
     [u_out, v_out]: [&mut [i32]; 2],
 ) -> Result<()> {
     splot_core::in_scope!(simd, {
+        let u_bound = clamp_bound(u_params);
+        let v_bound = clamp_bound(v_params);
+        let u_shift = u_params.dq_denom.max(1).trailing_zeros();
+        let v_shift = v_params.dq_denom.max(1).trailing_zeros();
         let dequant = {
             #[inline(always)]
-            |params: &DequantBlockParams, quant: &[i32], group: usize| {
-                let bound = clamp_bound(params);
+            |params: &DequantBlockParams,
+             quant: &[i32],
+             group: usize,
+             denom_shift: u32,
+             bound: i32| {
                 let coded = &quant[quant.len().min(8 * group)..];
                 let (lanes, len) = match coded.first_chunk() {
                     Some(lanes) => (*lanes, 8),
@@ -67,7 +74,6 @@ fn pair_groups<S: Simd>(
                     None => (zero_padded_group(coded), coded.len()),
                 };
                 let q2 = group_quantizers(simd, params, group, len)?;
-                let denom_shift = params.dq_denom.max(1).trailing_zeros();
                 let lanes = i32x8::load_array(simd, lanes);
                 Ok(dequant_lanes(simd, lanes, q2, denom_shift, bound))
             }
@@ -81,18 +87,11 @@ fn pair_groups<S: Simd>(
         let rotated = {
             #[inline(always)]
             |group: usize| -> Result<[i32x8<S>; 2]> {
-                let u = dequant(u_params, u_quant, group)?;
-                let v = dequant(v_params, v_quant, group)?;
-                let clip = {
-                    #[inline(always)]
-                    |sum: i32x8<S>, params| {
-                        let bound = clamp_bound(params);
-                        round(sum).clamp(-bound, bound - 1)
-                    }
-                };
+                let u = dequant(u_params, u_quant, group, u_shift, u_bound)?;
+                let v = dequant(v_params, v_quant, group, v_shift, v_bound)?;
                 Ok([
-                    clip(u * cos - v * sin, u_params),
-                    clip(u * sin + v * cos, v_params),
+                    round(u * cos - v * sin).clamp(-u_bound, u_bound - 1),
+                    round(u * sin + v * cos).clamp(-v_bound, v_bound - 1),
                 ])
             }
         };

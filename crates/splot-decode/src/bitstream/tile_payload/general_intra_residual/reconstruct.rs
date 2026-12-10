@@ -20,8 +20,9 @@ use splot_recon::{
 use super::{
     ADST_ADST, CoeffBlock, D67_PRED, D157_PRED, DCT_DCT, GeneralIntraResidualError, H_PRED,
     IST_4X4_HEIGHT, IST_8X8_HEIGHT, IST_8X8_HEIGHT_RED, LumaTransformTypeContext, SMOOTH_H_PRED,
-    block_qm_level, current_quantizers, intra_secondary_transform_kernel,
-    intra_secondary_transform_mode, invalid_reconstruction_state_error, resolve_block_qm,
+    current_quantizers_and_qm_level, intra_secondary_transform_kernel,
+    intra_secondary_transform_mode, invalid_reconstruction_state_error,
+    resolve_block_qm_from_level,
 };
 use splot_recon::TransformClass;
 
@@ -384,10 +385,9 @@ fn fused_residual_setup(
     if block.lossless || dpcm.is_some() || has_secondary(block) {
         return None;
     }
-    let fused = fused_transform(block, block_size, plane_id, use_ddt)?;
-    let plane_tx_type = block.plane_tx_type();
-    let (dc_quant, ac_quant) = current_quantizers(plane_id, qindex, bit_depth);
-    let dq_denom = dq_denom(block_size.sample_count(), use_tcq, plane_tx_type);
+    let (fused, (dc_quant, ac_quant)) =
+        fused_transform_quantizers(block, block_size, plane_id, qindex, bit_depth, use_ddt)?;
+    let dq_denom = dq_denom(block_size.sample_count(), use_tcq, block.plane_tx_type());
     FlatDequant::new(dc_quant, ac_quant, dq_denom).map(|flat| (fused, flat))
 }
 
@@ -416,7 +416,9 @@ fn add_secondary_fused<T: ReconSample>(
     if block.lossless || luma_context.is_some_and(|context| context.dpcm.is_some()) {
         return Ok(false);
     }
-    let Some(fused) = fused_transform(block, block_size, plane_id, use_ddt) else {
+    let Some((fused, (dc_quant, ac_quant))) =
+        fused_transform_quantizers(block, block_size, plane_id, qindex, bit_depth, use_ddt)
+    else {
         return Ok(false);
     };
     let (log2_width, log2_height) = (
@@ -433,7 +435,6 @@ fn add_secondary_fused<T: ReconSample>(
     else {
         return Ok(false);
     };
-    let (dc_quant, ac_quant) = current_quantizers(plane_id, qindex, bit_depth);
     let samples = block_size.sample_count();
     let dq_denom = dq_denom(samples, use_tcq, block.plane_tx_type());
     if let Some(prediction) = prediction
@@ -459,22 +460,28 @@ fn add_secondary_fused<T: ReconSample>(
         .map_err(reconstruct_error)
 }
 
-/// The fused transform of a block of `plane_id`; `None` for a shape
+/// The fused transform and quantizers of a block of `plane_id`; `None` for a shape
 /// it does not cover, a block of the wrong length or a block weighted by a
 /// quantization matrix.
 #[inline]
-fn fused_transform(
+fn fused_transform_quantizers(
     block: CoeffBlock<'_>,
     block_size: IntraRectBlockSize,
     plane_id: PlaneId,
+    qindex: u32,
+    bit_depth: BitDepth,
     use_ddt: bool,
-) -> Option<InverseTransformAdd> {
+) -> Option<(InverseTransformAdd, (u32, u32))> {
     let plane_tx_type = block.plane_tx_type();
     let (log2_w, log2_h) = (block_size.log2_width(), block_size.log2_height());
     let fused = InverseTransformAdd::new(plane_tx_type, log2_w.into(), log2_h.into(), use_ddt)?;
     let (w, h) = (block_size.width(), block_size.height());
-    let flat = block_qm_level(plane_id, plane_tx_type, w, h).is_none();
-    (block.dense_len() == w * h && flat).then_some(fused)
+    if block.dense_len() != w * h {
+        return None;
+    }
+    let (quantizers, qm) =
+        current_quantizers_and_qm_level(plane_id, qindex, bit_depth, plane_tx_type, w, h);
+    qm.is_none().then_some((fused, quantizers))
 }
 
 /// The § 7.14.4 `dq_denom` of a block of `pels` samples.
@@ -973,15 +980,9 @@ pub(super) fn reconstruct_block_setup(
         });
     }
     let dq_denom = dq_denom(samples, use_tcq, plane_tx_type);
-    let (dc_quant, ac_quant) = current_quantizers(plane_id, qindex, bit_depth);
-    let qm = resolve_block_qm(
-        plane_id,
-        plane_tx_type,
-        adj_w,
-        adj_h,
-        log2_width,
-        log2_height,
-    );
+    let ((dc_quant, ac_quant), qm_level) =
+        current_quantizers_and_qm_level(plane_id, qindex, bit_depth, plane_tx_type, adj_w, adj_h);
+    let qm = resolve_block_qm_from_level(qm_level, adj_w, adj_h, log2_width, log2_height);
     let params = DequantBlockParams {
         dc_quant,
         ac_quant,

@@ -463,23 +463,26 @@ fn words(t: Neon, dst: &mut [u16], max: uint16x8_t) -> impl Add + '_ {
             }
             return;
         };
-        let word = |dst: &[u16], at: usize| {
-            dst.get(at..)
-                .and_then(<[u16]>::first_chunk::<4>)
-                .map_or(0, |p| {
-                    p.iter().rev().fold(0, |w, &s| w << 16 | u64::from(s))
-                })
-        };
-        let pred = vcombine_u16(
-            vcreate_u16(word(dst, at)),
-            vcreate_u16(word(dst, at + stride)),
-        );
-        let sum = vreinterpretq_u64_u16(vminq_u16(vsqaddq_u16(pred, v), max));
-        let halves = [vgetq_lane_u64::<0>(sum), vgetq_lane_u64::<1>(sum)];
-        for (at, half) in [at, at + stride].into_iter().zip(halves) {
-            if let Some(out) = dst.get_mut(at..).and_then(<[u16]>::first_chunk_mut::<4>) {
-                *out = core::array::from_fn(|lane| (half >> (16 * lane)) as u16);
-            }
+        let [a0, a1, a2, a3] = dst
+            .get(at..)
+            .and_then(<[u16]>::first_chunk::<4>)
+            .copied()
+            .unwrap_or([0; 4]);
+        let [b0, b1, b2, b3] = dst
+            .get(at + stride..)
+            .and_then(<[u16]>::first_chunk::<4>)
+            .copied()
+            .unwrap_or([0; 4]);
+        let pred: uint16x8_t = u16x8::load_array(t, [a0, a1, a2, a3, b0, b1, b2, b3]).into();
+        let sum = u16x8::<Neon>::simd_from(t, vminq_u16(vsqaddq_u16(pred, v), max)).to_array();
+        if let Some(out) = dst.get_mut(at..).and_then(<[u16]>::first_chunk_mut::<4>) {
+            *out = [sum[0], sum[1], sum[2], sum[3]];
+        }
+        if let Some(out) = dst
+            .get_mut(at + stride..)
+            .and_then(<[u16]>::first_chunk_mut::<4>)
+        {
+            *out = [sum[4], sum[5], sum[6], sum[7]];
         }
     }
 }
