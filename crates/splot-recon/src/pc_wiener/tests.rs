@@ -258,7 +258,7 @@ fn kernel_timing_pc_wiener_rows() {
         cells: &cells,
         table: prepared.classes,
     };
-    checked_word_rows::<PcTaps, PC_WIENER_WINDOW_ROWS, 22>(
+    checked_word_rows::<PcTaps, PC_WIENER_WINDOW_ROWS, 22, { H * STRIDE + 2 }>(
         backend,
         "pc-wiener.rows",
         &Rows {

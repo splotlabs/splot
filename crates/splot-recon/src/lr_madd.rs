@@ -371,14 +371,19 @@ pub(crate) mod row_fixture {
         pub max_sample: u16,
     }
 
-    pub(crate) fn checked_word_rows<F: TapPairs, const WINDOW: usize, const REACH: usize>(
+    pub(crate) fn checked_word_rows<
+        F: TapPairs,
+        const WINDOW: usize,
+        const REACH: usize,
+        const N: usize,
+    >(
         backend: SimdBackend,
         name: &str,
         rows: &Rows<'_>,
         fixture: &Fixture<'_>,
         word_descriptor: &str,
-        expected: &[u8],
-        word_wrapper: impl FnMut(&mut [u8]) -> bool,
+        expected: &[u8; N],
+        word_wrapper: impl FnMut(&mut [u8; N]) -> bool,
     ) {
         let isa = backend.kind().as_str();
         let (selector, route, source) = match isa {
@@ -387,8 +392,9 @@ pub(crate) mod row_fixture {
             _ => ("word-generic", isa, KernelSource::generic(isa)),
         };
         let work = fixture.workload_id;
-        let mut output = vec![expected[0]; expected.len()];
-        let check = |out: &[u8], wrote: bool| {
+        // Keep the destination length known through the timing barrier.
+        let mut output = [expected[0]; N];
+        let check = |out: &[u8; N], wrote: bool| {
             assert!(wrote);
             assert_eq!(out, expected);
         };
@@ -401,7 +407,7 @@ pub(crate) mod row_fixture {
                 production_dispatch: false,
                 ..*fixture
             },
-            &mut output[..],
+            &mut output,
             word_wrapper,
             check,
         );
@@ -417,7 +423,7 @@ pub(crate) mod row_fixture {
         splot_core::with_simd!(backend, simd => checked_case(
             &selector,
             &direct,
-            &mut output[..],
+            &mut output,
             |out| {
                 let span = (0, rows.width);
                 let out = (&mut out[1..], rows.stride);
