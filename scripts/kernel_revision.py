@@ -591,6 +591,19 @@ def load_report(path):
     return metadata, rows
 
 
+def host_identity(metadata):
+    platform = metadata.get("platform", {})
+    linux, macos = platform.get("linux", {}), platform.get("macos", {})
+    return {
+        **metadata["host"],
+        "linux": {key: linux.get(key) for key in ("cpu_model", "available_features", "allowed_cpus",
+                                                   "online_cpus", "placement")} if linux else None,
+        "macos": {key: macos.get(key) for key in ("hardware_model", "chip", "os_build", "host_features",
+                                                   "qos_policy", "launcher_nice", "power_source",
+                                                   "power_mode")} if macos else None,
+    }
+
+
 def review(paths):
     reports = [load_report(path) for path in paths]
     if len(reports) == 1:
@@ -599,17 +612,6 @@ def review(paths):
     (first, rows_a), (second, rows_b) = reports
     if not rows_a or not rows_b or first["legacy"] or second["legacy"]:
         raise ValueError("Historical review requires two completed reports with contract records.")
-    def host_identity(metadata):
-        platform = metadata.get("platform", {})
-        linux, macos = platform.get("linux", {}), platform.get("macos", {})
-        return (
-            metadata["host"],
-            [linux.get(key) for key in ("cpu_model", "available_features", "allowed_cpus",
-                                        "online_cpus", "placement")],
-            [macos.get(key) for key in ("hardware_model", "chip", "os_build", "host_features",
-                                        "qos_policy", "launcher_nice", "power_source", "power_mode")],
-        )
-
     def workload_identity(metadata):
         return [
             tuple(metadata["workloads"][side][key] for key in

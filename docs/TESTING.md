@@ -92,8 +92,8 @@ python3 scripts/compare-kernels.py "$BEFORE" "$AFTER" \
 
 Check the pinned 8-bit and 10-bit streams in [the conformance guide](CONFORMANCE.md).
 Compare `decode --output-format hash` at 1 and 12 threads before claiming a
-decoder speedup. Measure release decode separately with the same inputs and
-arguments on each side.
+decoder speedup. Time ordinary release decodes with identical inputs and arguments.
+For GDF trace collection, representative replay and ns/frame ranking, see `python3 scripts/kernel_trace.py --help`.
 
 ### Profile one case
 
