@@ -23,6 +23,7 @@ fn time_diff_mask(depth: BitDepth, implementation: &str, src: &[u16], pred: &[u1
     if !selected_case(&label) {
         return;
     }
+    require_build_baseline(&label);
     let mut out = vec![255; len + 1];
     let descriptor = format!(
         r#"{{"version":1,"operation":"encoder-diff-mask","bit_depth":{},"sample_count":{len},
@@ -53,7 +54,6 @@ fn time_diff_mask(depth: BitDepth, implementation: &str, src: &[u16], pred: &[u1
         production_dispatch: false,
     };
     if verify_case(&label, &fixture, || {
-        require_build_baseline(&label);
         check_diff_mask(&label, src, pred, shift);
     }) {
         return;
@@ -94,6 +94,7 @@ pub(super) fn measure_all(depth: BitDepth) {
     compound(depth, &source, &prediction);
     palette(depth, &source, &prediction);
     hash_and_cfl(depth, &source, &prediction);
+    cfl_filter_selection(depth);
     rounded_half(depth);
     if depth == BitDepth::Eight {
         hme(depth, &source, &prediction);
@@ -225,17 +226,14 @@ fn compound(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                 format!("{name}/{len}")
             }
         };
-        let (s, p0, p1) = (&source_row[..len], prediction_row, &source[1..257]);
-        let guard = i32::MIN;
-        let out = || [vec![guard; 257], vec![guard; 257]];
-        Case::new(
-            depth, &stem("compound_terms"), "compound-terms",
-            format_args!(r#""sample_count":{len},"sample_bytes":2,"output_samples_per_array":257,"offsets":[0,0,1],"units":"samples","seeds":[1,7],"guard":{guard},"mutable_state":"overwrite","pixels_per_call":{len}"#),
-            || Inputs::default().add(s).add(p0).add(p1).add(&out()[0]).add(&out()[1]),
-        )
-        .pair("encoder-compound-terms", out,
-            |[de, ee]| ScalarKernels.compound_terms(black_box(s), (black_box(p0), black_box(p1)), de, ee),
-            |[de, ee]| kernels().compound_terms(black_box(s), (black_box(p0), black_box(p1)), de, ee),
+        compound_terms(
+            depth,
+            &stem("compound_terms"),
+            &source_row[..len],
+            prediction_row,
+            &source[1..257],
+            1,
+            "seeded",
         );
         let m = &mask[..len];
         let case = Case::new(
@@ -273,15 +271,65 @@ fn compound(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             },
         );
     }
+    let nearby: [u16; 9] = std::array::from_fn(|i| prediction[i].saturating_sub((i % 2) as u16));
+    compound_terms(
+        depth,
+        "compound_terms/9/nearby",
+        &source[..9],
+        &prediction[..9],
+        &nearby,
+        0,
+        "nearby-predictors",
+    );
+}
+
+fn compound_terms(
+    depth: BitDepth,
+    name: &str,
+    source: &[u16],
+    p0: &[u16],
+    p1: &[u16],
+    offset: usize,
+    pattern: &str,
+) {
+    let len = source.len();
+    let guard = i32::MIN;
+    let out = || [vec![guard; 257], vec![guard; 257]];
+    Case::new(
+        depth, name, "compound-terms",
+        format_args!(r#""sample_count":{len},"sample_bytes":2,"output_samples_per_array":257,"offsets":[0,0,{offset}],"units":"samples","pattern":"{pattern}","seeds":[1,7],"guard":{guard},"mutable_state":"overwrite","pixels_per_call":{len}"#),
+        || {
+            let [de, ee] = out();
+            Inputs::default().add(source).add(p0).add(p1).add(&de).add(&ee)
+        },
+    )
+    .pair("encoder-compound-terms", out,
+        |[de, ee]| ScalarKernels.compound_terms(black_box(source), (black_box(p0), black_box(p1)), de, ee),
+        |[de, ee]| kernels().compound_terms(black_box(source), (black_box(p0), black_box(p1)), de, ee),
+    );
 }
 
 fn palette(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     let four: Vec<_> = source[..64].iter().map(|x| (x % 4) * 63).collect();
+    let late: [u16; 60] = std::array::from_fn(|i| {
+        if i < 48 {
+            (i % 4 * 13) as u16
+        } else {
+            (64 + i) as u16
+        }
+    });
+    let single = [depth.max_sample() / 2; 15];
     for (name, block, pattern) in [
         ("block_colours/many", &source[..64], "seeded"),
         ("block_colours/many/60", &source[..60], "seeded"),
         ("block_colours/four", &four[..], "four-colours"),
         ("block_colours/four/60", &four[..60], "four-colours"),
+        (
+            "block_colours/late-limit",
+            &late[..],
+            "limit-in-final-group",
+        ),
+        ("block_colours/single/15", &single[..], "single-colour"),
     ] {
         let len = block.len();
         Case::new(
@@ -308,6 +356,15 @@ fn palette(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             "encoder-palette-distance",
         );
     }
+    let max = depth.max_sample();
+    nearest(
+        depth,
+        "nearest_colours/duplicate/17",
+        &source[..17],
+        &[0, 0, max, max],
+        "duplicate-colours",
+        "encoder-palette-distance",
+    );
     for count in [2, 4, 8] {
         let colors: Vec<_> = (0..count)
             .map(|i| (i as u32 * u32::from(depth.max_sample()) / (count - 1) as u32) as u16)
@@ -360,17 +417,22 @@ fn hash_and_cfl(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                 format!("{name}/{columns}")
             }
         };
-        let row = &source[..columns + 7];
-        let out = || vec![u32::MAX; columns + 1];
-        Case::new(
-            depth, &stem("row_hashes"), "row-hashes",
-            format_args!(r#""column_count":{columns},"input_samples":{},"sample_bytes":2,"out_sample_bytes":4,"offsets":[0,0],"units":"samples","seed":1,"guard":{},"mutable_state":"overwrite""#, row.len(), u32::MAX),
-            || Inputs::default().add(row).add(&out()),
-        )
-        .pair("encoder-row-hashes", out,
-            |out| ScalarKernels.row_hashes(black_box(row), out),
-            |out| kernels().row_hashes(black_box(row), out),
+        row_hash(
+            depth,
+            &stem("row_hashes"),
+            &source[..columns + 7],
+            columns,
+            0,
         );
+        if columns == 9 {
+            row_hash(
+                depth,
+                "row_hashes/9/offset-padded",
+                &source[1..33],
+                columns,
+                1,
+            );
+        }
         let hash_rows = std::array::from_fn(|i| &rows[i * columns..][..columns]);
         column_hash(
             depth,
@@ -397,19 +459,30 @@ fn hash_and_cfl(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     let all = [[1, 2, 1]; 3];
     let filter_420 = crate::encoder_syntax::CFL_FILTERS_420[1];
     let filter_422 = [[0; 3], crate::encoder_syntax::CFL_FILTERS_422[1], [0; 3]];
-    for (name, width, filter, weights) in [
-        ("cfl_downsample", 128, "synthetic", &all),
-        ("cfl_downsample/31", 31, "420-filter1", &filter_420),
-        ("cfl_downsample/4", 4, "420-filter1", &filter_420),
-        ("cfl_downsample/420/7", 7, "420-filter1", &filter_420),
-        ("cfl_downsample/420/8", 8, "420-filter1", &filter_420),
-        ("cfl_downsample/420/9", 9, "420-filter1", &filter_420),
-        ("cfl_downsample/422/9", 9, "422-filter1", &filter_422),
+    for (name, width, filter, weights, replicated) in [
+        ("cfl_downsample", 128, "synthetic", &all, false),
+        ("cfl_downsample/31", 31, "420-filter1", &filter_420, false),
+        ("cfl_downsample/4", 4, "420-filter1", &filter_420, false),
+        ("cfl_downsample/420/7", 7, "420-filter1", &filter_420, false),
+        ("cfl_downsample/420/8", 8, "420-filter1", &filter_420, false),
+        ("cfl_downsample/420/9", 9, "420-filter1", &filter_420, false),
+        ("cfl_downsample/422/9", 9, "422-filter1", &filter_422, false),
+        (
+            "cfl_downsample/420/9/replicated-top",
+            9,
+            "420-filter1",
+            &filter_420,
+            true,
+        ),
     ] {
         let luma_width = 2 * width;
         let luma = [
             &source[..luma_width],
-            &prediction[..luma_width],
+            if replicated {
+                &source[..luma_width]
+            } else {
+                &prediction[..luma_width]
+            },
             &source[1..=luma_width],
         ];
         let out = || vec![i32::MIN; width + 1];
@@ -421,7 +494,7 @@ fn hash_and_cfl(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         };
         Case::new(
             depth, name, "cfl-downsample",
-            format_args!(r#""luma_shape":[{luma_width},3],"chroma_samples":{width},"filter":"{filter}","sample_bytes":2,"output_sample_bytes":4,"offsets":[0,0,1,0],"units":"samples","seeds":[1,7],"guard":{},"mutable_state":"overwrite","pixels_per_call":{width}"#, i32::MIN),
+            format_args!(r#""luma_shape":[{luma_width},3],"chroma_samples":{width},"filter":"{filter}","replicated_top":{replicated},"sample_bytes":2,"output_sample_bytes":4,"offsets":[0,0,1,0],"units":"samples","seeds":[1,7],"guard":{},"mutable_state":"overwrite","pixels_per_call":{width}"#, i32::MIN),
             inputs,
         )
         .pair("encoder-cfl-downsample", out,
@@ -429,6 +502,45 @@ fn hash_and_cfl(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             |out| kernels().cfl_downsample(weights, black_box(luma), &mut out[..width]),
         );
     }
+}
+
+fn cfl_filter_selection(depth: BitDepth) {
+    for (chroma, sampling) in [
+        (crate::PixelFormat::Yuv420, "420"),
+        (crate::PixelFormat::Yuv422, "422"),
+    ] {
+        let name = format!("cfl_filter_selection/{sampling}");
+        if !selected_case(&format!("encode/{}/{name}", depth.bits())) {
+            continue;
+        }
+        let expected = 1;
+        let frame = crate::cfl_filter::sited_frame(chroma, expected, depth);
+        let [_, chroma_size, _] = frame.plane_sizes() else {
+            unreachable!("The fixture uses three planes");
+        };
+        Case::new(
+            depth, &name, "cfl-filter-selection",
+            format_args!(r#""luma_shape":[64,48],"chroma_shape":[{},{}],"chroma_sampling":"{sampling}","sample_bytes":2,"pattern":"sited-filter-1","shared_filter_tables":"splot_decode","entry":"cfl_ds_filter","includes_scratch_allocation":true"#, chroma_size.width(), chroma_size.height()),
+            || frame.planes().iter().map(Vec::as_slice).fold(Inputs::default(), Inputs::add),
+        )
+        .variant("", "encoder-cfl-filter-selection", || (),
+            |()| expected as u8,
+            |()| crate::cfl_filter::cfl_ds_filter(black_box(&frame)),
+        );
+    }
+}
+
+fn row_hash(depth: BitDepth, name: &str, row: &[u16], columns: usize, offset: usize) {
+    let out = || vec![u32::MAX; columns + 1];
+    Case::new(
+        depth, name, "row-hashes",
+        format_args!(r#""column_count":{columns},"input_samples":{},"sample_bytes":2,"out_sample_bytes":4,"offsets":[{offset},0],"units":"samples","seed":1,"guard":{},"mutable_state":"overwrite""#, row.len(), u32::MAX),
+        || Inputs::default().add(row).add(&out()),
+    )
+    .pair("encoder-row-hashes", out,
+        |out| ScalarKernels.row_hashes(black_box(row), &mut out[..columns]),
+        |out| kernels().row_hashes(black_box(row), &mut out[..columns]),
+    );
 }
 
 fn column_hash(depth: BitDepth, name: &str, rows: [&[u32]; 8], columns: usize, pattern: &str) {

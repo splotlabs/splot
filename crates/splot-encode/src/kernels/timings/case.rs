@@ -113,6 +113,7 @@ impl<I: Fn() -> Inputs> Case<I> {
         if !selected_case(&label) {
             return;
         }
+        require_build_baseline(&label);
         let fixture = Fixture {
             workload_id: &self.workload_id,
             descriptor: &self.descriptor,
@@ -124,7 +125,6 @@ impl<I: Fn() -> Inputs> Case<I> {
         };
         let mut state = initial();
         if verify_case(&label, &fixture, || {
-            require_build_baseline(&label);
             for _ in 0..2 {
                 let mut expected = initial();
                 let want = oracle(&mut expected);

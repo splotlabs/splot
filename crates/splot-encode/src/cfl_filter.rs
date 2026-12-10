@@ -87,6 +87,52 @@ fn fit_residual(luma: &[i32], chroma: &[u16], width: usize) -> u128 {
     total
 }
 
+/// A 64x48 frame of `chroma` whose U and V are its luma down-sampled by
+/// CfL filter `index`, scaled and offset per plane, over a luma texture
+/// that differs between neighbouring columns and rows.
+#[cfg(test)]
+pub(crate) fn sited_frame(
+    chroma: crate::PixelFormat,
+    index: usize,
+    depth: crate::BitDepth,
+) -> SourceFrame {
+    use crate::config::Config;
+
+    let max = depth.max_sample();
+    let mut config = Config::new(64, 48);
+    config.bit_depth = depth;
+    config.chroma = chroma;
+    let luma: Vec<u16> = (0..64 * 48)
+        .map(|i| ((i % 64) * 37 + (i / 64) * 91 + (i % 7) * (i / 64 % 5) * 29) as u16 & max)
+        .collect();
+    let size = config.plane_sizes().unwrap()[1];
+    let sample = |x: usize, y: usize| i32::from(luma[y.min(47) * 64 + x.min(63)]);
+    let down: Vec<i32> = (0..size.width() * size.height())
+        .map(|i| {
+            let (x, y) = (i % size.width(), i / size.width());
+            let (lx, ly) = (2 * x, if size.height() == 24 { 2 * y } else { y });
+            let mut t = 0;
+            for (dy, taps) in [-1isize, 0, 1].into_iter().zip(match size.height() {
+                24 => CFL_FILTERS_420[index],
+                _ => [[0; 3], CFL_FILTERS_422[index], [0; 3]],
+            }) {
+                for (dx, w) in [-1isize, 0, 1].into_iter().zip(taps) {
+                    let at = |v: usize, d: isize| v.saturating_add_signed(d);
+                    t += w * sample(at(lx, dx), at(ly, dy));
+                }
+            }
+            t / 8
+        })
+        .collect();
+    let offset = |value: i32| value >> (10 - depth.bits());
+    let u = down.iter().map(|&s| (s / 2 + offset(100)) as u16).collect();
+    let v = down
+        .iter()
+        .map(|&s| (offset(900) - s * 3 / 4) as u16)
+        .collect();
+    SourceFrame::new(&config, 0, [luma, u, v]).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use splot_core::annexb::parse_annex_b_obus_partial;
@@ -100,45 +146,11 @@ mod tests {
     use crate::preset::Preset;
     use crate::{BitDepth, Encoder, PixelFormat};
 
-    /// A 64x48 frame of `chroma` whose U and V are its luma down-sampled by
-    /// CfL filter `index`, scaled and offset per plane, over a luma texture
-    /// that differs between neighbouring columns and rows.
-    fn sited_frame(chroma: PixelFormat, index: usize) -> SourceFrame {
-        let mut config = Config::new(64, 48);
-        config.bit_depth = BitDepth::Ten;
-        config.chroma = chroma;
-        let luma: Vec<u16> = (0..64 * 48)
-            .map(|i| ((i % 64) * 37 + (i / 64) * 91 + (i % 7) * (i / 64 % 5) * 29) as u16 % 1024)
-            .collect();
-        let size = config.plane_sizes().unwrap()[1];
-        let sample = |x: usize, y: usize| i32::from(luma[y.min(47) * 64 + x.min(63)]);
-        let down: Vec<i32> = (0..size.width() * size.height())
-            .map(|i| {
-                let (x, y) = (i % size.width(), i / size.width());
-                let (lx, ly) = (2 * x, if size.height() == 24 { 2 * y } else { y });
-                let mut t = 0;
-                for (dy, taps) in [-1isize, 0, 1].into_iter().zip(match size.height() {
-                    24 => CFL_FILTERS_420[index],
-                    _ => [[0; 3], CFL_FILTERS_422[index], [0; 3]],
-                }) {
-                    for (dx, w) in [-1isize, 0, 1].into_iter().zip(taps) {
-                        let at = |v: usize, d: isize| v.saturating_add_signed(d);
-                        t += w * sample(at(lx, dx), at(ly, dy));
-                    }
-                }
-                t / 8
-            })
-            .collect();
-        let u = down.iter().map(|&s| (s / 2 + 100) as u16).collect();
-        let v = down.iter().map(|&s| (900 - s * 3 / 4) as u16).collect();
-        SourceFrame::new(&config, 0, [luma, u, v]).unwrap()
-    }
-
     #[test]
     fn picks_the_filter_that_made_the_chroma() {
         for chroma in [PixelFormat::Yuv420, PixelFormat::Yuv422] {
             for index in 0..3 {
-                let frame = sited_frame(chroma, index);
+                let frame = sited_frame(chroma, index, BitDepth::Ten);
                 assert_eq!(usize::from(cfl_ds_filter(&frame)), index, "{chroma:?}");
 
                 let mut cropped = Config::new(62, 46);
@@ -158,7 +170,7 @@ mod tests {
     /// The encoder codes the index of its first frame in the sequence header.
     #[test]
     fn the_encoder_codes_the_index_of_the_first_frame() {
-        let frame = sited_frame(PixelFormat::Yuv420, 2);
+        let frame = sited_frame(PixelFormat::Yuv420, 2, BitDepth::Ten);
         let mut config = Config::new(64, 48);
         config.bit_depth = BitDepth::Ten;
         config.preset = Preset::new(10).unwrap();
