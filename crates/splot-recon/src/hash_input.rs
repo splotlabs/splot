@@ -339,36 +339,32 @@ fn kernel_timing_output_words() {
                 source: KernelSource::GenericSimd(host.backend().kind().as_str()),
                 production_dispatch: false,
             };
-            let run = |out: &mut [u8]| {
-                splot_core::with_simd!(host.backend(), simd => {
-                    for (src, dst) in source.chunks_exact(stride).zip(out.chunks_exact_mut(pitch)) {
-                        fill_sample_bytes_simd(simd, depth, &black_box(src)[1..=width], &mut dst[3..3 + width * bytes]);
-                    }
-                });
-            };
-            checked_case(
-                &label,
-                &fixture,
-                &mut out,
-                |out| run(out),
-                |got, ()| {
-                    let mut expected = vec![guard; 3 * pitch];
-                    for (src, dst) in source
-                        .chunks_exact(stride)
-                        .zip(expected.chunks_exact_mut(pitch))
+            let check = |got: &[u8], ()| {
+                let mut expected = vec![guard; 3 * pitch];
+                for (src, dst) in source
+                    .chunks_exact(stride)
+                    .zip(expected.chunks_exact_mut(pitch))
+                {
+                    for (sample, pixel) in
+                        src[1..=width].iter().zip(dst[3..].chunks_exact_mut(bytes))
                     {
-                        for (sample, pixel) in
-                            src[1..=width].iter().zip(dst[3..].chunks_exact_mut(bytes))
-                        {
-                            pixel[0] = *sample as u8;
-                            if bytes == 2 {
-                                pixel[1] = (sample >> 8) as u8;
-                            }
+                        pixel[0] = *sample as u8;
+                        if bytes == 2 {
+                            pixel[1] = (sample >> 8) as u8;
                         }
                     }
-                    assert_eq!(got, &expected);
+                }
+                assert_eq!(got, expected);
+            };
+            splot_core::with_simd!(host.backend(), simd => checked_case(
+                &label, &fixture, out.as_mut_slice(),
+                |output| {
+                    for (src, dst) in source.chunks_exact(stride).zip(output.chunks_exact_mut(pitch)) {
+                        fill_sample_bytes_simd(simd, depth, &black_box(src)[1..=width], &mut dst[3..3 + width * bytes]);
+                    }
                 },
-            );
+                check,
+            ));
         }
     }
 }
