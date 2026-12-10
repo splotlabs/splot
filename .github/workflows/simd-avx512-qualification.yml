@@ -1,39 +1,31 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
-name: Native kernel catalog audit
-run-name: Native kernel audit ${{ inputs.revision }} · ${{ inputs.suites }}
+
+name: Native x86 paired kernel measurements
+run-name: Native x86 pairs ${{ inputs.revision }}
 on:
   workflow_dispatch:
     inputs:
       revision:
         description: Reviewed Splot commit SHA
         required: true
-      suites:
-        description: Comma-separated kernel suites
+      suite:
+        description: Kernel suite
         required: true
-      prefix:
-        description: Selector prefix (optional)
-        required: false
-      baseline:
-        description: x86 compilation floor
-        type: choice
-        options: [project, sse2]
-        default: project
-      policy:
-        description: Requested SIMD policy
-        type: choice
-        options: [auto, sse2, avx2, avx512]
-        default: auto
-      wide_comparison:
-        description: Compare this exact selector with AVX2 and AVX-512
-        type: boolean
-        default: false
+      comparisons:
+        description: Compare selector and policy pairs for each x86 build floor
+        required: true
+
 permissions:
   contents: read
 jobs:
-  verify:
+  compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        floor: [project, sse2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -42,52 +34,83 @@ jobs:
       - run: |
           lscpu
           rustup show active-toolchain || rustup toolchain install
-      - name: Check the exact input and output of each native workload
+      - name: Verify and compare exact kernels
         shell: python
         env:
           AUDIT_REVISION: ${{ inputs.revision }}
-          AUDIT_SUITES: ${{ inputs.suites }}
-          AUDIT_PREFIX: ${{ inputs.prefix }}
-          AUDIT_BASELINE: ${{ inputs.baseline }}
-          SPLOT_SIMD: ${{ inputs.policy || 'auto' }}
+          AUDIT_SUITE: ${{ inputs.suite }}
+          AUDIT_COMPARISONS: ${{ inputs.comparisons }}
+          AUDIT_FLOOR: ${{ matrix.floor }}
           RUST_MIN_STACK: '16777216'
         run: |
-          import collections, importlib.util, json, os, pathlib, subprocess, sys
-          root = pathlib.Path.cwd()
-          sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-          assert sha == os.environ['AUDIT_REVISION']
-          sys.path.insert(0, str(root / 'scripts'))
-          spec = importlib.util.spec_from_file_location('kernel_cli', root / 'scripts/kernel-suite.py')
+          import hashlib, importlib.util, json, os, pathlib, re, subprocess, sys
+
+          revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          if revision != os.environ['AUDIT_REVISION']:
+              raise SystemExit('Use the full commit SHA.')
+          floor = os.environ['AUDIT_FLOOR']
+          comparisons = json.loads(os.environ['AUDIT_COMPARISONS'])[floor]
+          if not 1 <= len(comparisons) <= 24:
+              raise SystemExit('Supply one to 24 comparison pairs per build floor.')
+          for before, before_policy, after, after_policy in comparisons:
+              if any(not re.fullmatch(r'[a-zA-Z0-9._/-]+', case) for case in (before, after)):
+                  raise SystemExit('Supply complete case selectors.')
+              if not {before_policy, after_policy} <= {'sse2', 'avx2', 'avx512'}:
+                  raise SystemExit('Supply SSE2, AVX2, or AVX-512 policies.')
+          if floor == 'sse2':
+              os.environ['RUSTFLAGS'] = '-C target-cpu=x86-64'
+          sys.path.insert(0, 'scripts')
+          spec = importlib.util.spec_from_file_location('kernel_cli', 'scripts/kernel-suite.py')
           cli = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(cli)
-          suites = {s: cli.SUITES[s] for s in os.environ['AUDIT_SUITES'].split(',')}
-          if os.environ['AUDIT_BASELINE'] == 'sse2':
-              os.environ['RUSTFLAGS'] = '-C target-cpu=x86-64'
-          records = subprocess.check_output(cli.build_command('ci-release', suites), text=True)
-          bins = cli.executables(records, suites)
-          env = {**os.environ, 'SPLOT_KERNEL_JSON': '1', 'SPLOT_KERNEL': os.environ['AUDIT_PREFIX']}
-          total = 0
-          for suite, test in suites.items():
-              rows = cli.run_suite(bins[suite], suite, test, env, root, 'list')
-              ids = collections.Counter()
-              for row in rows:
-                  if not row['selector'].startswith(os.environ['AUDIT_PREFIX']) or not (row['descriptor'] or {}).get('parity'):
-                      continue
-                  exact = {**env, 'SPLOT_KERNEL_EXACT': '1', 'SPLOT_KERNEL': row['selector']}
-                  verified, = cli.run_suite(bins[suite], suite, row['test'], exact, root, 'verify', exact_test=True)
-                  assert verified == {**row, 'mode': 'verify'}, row
-                  print(row['selector'], verified['implementation'], verified['resolved_backend'])
-                  ids[verified['implementation']] += 1
-              total += sum(ids.values())
-              print(f'{suite}: {len(rows)} listed, {sum(ids.values())} checked; ' + json.dumps(ids, sort_keys=True))
-          assert total, 'No workloads had a parity check'
-      - name: Compare one exact selector in the same release executable
-        if: inputs.wide_comparison
-        env:
-          AUDIT_SUITE: ${{ inputs.suites }}
-          AUDIT_SELECTOR: ${{ inputs.prefix }}
-        run: |
-          grep -qw avx512f /proc/cpuinfo
-          python3 scripts/kernel-suite.py compare --suite "$AUDIT_SUITE" --case "$AUDIT_SELECTOR" \
-            --before-backend avx2 --after-backend avx512 --pairs 6 --repeats 2 --control --out "$RUNNER_TEMP/paired-control"
-          python3 scripts/kernel-suite.py report "$RUNNER_TEMP/paired-control"
+          suite = os.environ['AUDIT_SUITE']
+          suites = {suite: cli.SUITES[suite]}
+          cargo = subprocess.check_output(cli.build_command('release', suites), text=True)
+          binary = pathlib.Path(cli.executables(cargo, suites)[suite]).resolve()
+
+          from kernel_linux import cpu_info
+
+          cpu = min(os.sched_getaffinity(0))
+          os.sched_setaffinity(0, {cpu})
+          if os.sched_getaffinity(0) != {cpu}:
+              raise SystemExit('The process CPU affinity differs from the selected CPU.')
+          models, features = cpu_info({str(cpu)})
+          out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'kernel-pairs'
+          out.mkdir()
+          with binary.open('rb') as exe:
+              digest = hashlib.file_digest(exe, 'sha256').hexdigest()
+          manifest = dict(revision=revision, profile='release', floor=floor,
+                          suite=suite, binary_sha256=digest, cpu=cpu, cpu_model=models,
+                          comparisons=comparisons)
+          (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+          print(json.dumps(manifest), flush=True)
+          errors = []
+          completed = 0
+          for i, (before, before_policy, after, after_policy) in enumerate(comparisons, 1):
+              print(f'{i}. {before} ({before_policy}) to {after} ({after_policy})', flush=True)
+              if 'avx512' in (before_policy, after_policy) and 'avx512f' not in features:
+                  print('This CPU does not support AVX-512F.', flush=True)
+                  continue
+              command = [sys.executable, 'scripts/compare-kernels.py', '--suite', suite,
+                         '--test', suites[suite], '--before-case', before, '--after-case', after,
+                         '--before-backend', before_policy, '--after-backend', after_policy,
+                         '--pairs', '6', '--repeats', '2', '--control', '--cpu-time',
+                         '--calls', '1000000', '--raw-file', str(out / f'{i:02}.jsonl'),
+                         '--host-file', str(out / f'{i:02}.host.json'), str(binary), str(binary)]
+              run = subprocess.run(command, text=True, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT)
+              (out / f'{i:02}.log').write_text(run.stdout)
+              print(run.stdout, end='', flush=True)
+              if run.returncode:
+                  errors.append(i)
+              else:
+                  completed += 1
+          if errors or not completed:
+              raise SystemExit(f'Completed {completed} comparisons. Failed pairs: {errors}.')
+      - name: Save raw comparisons and host data
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-x86-${{ matrix.floor }}
+          path: ${{ runner.temp }}/kernel-pairs
+          if-no-files-found: warn
