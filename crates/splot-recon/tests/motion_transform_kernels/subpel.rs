@@ -9,6 +9,11 @@ use std::fmt::Debug;
 
 const GUARD: u16 = 165;
 
+pub(super) fn implementation(route: Option<SubpelRoute>) -> String {
+    let route = route.expect("The selected interpolation fixture must execute a kernel");
+    format!("{}/{}", route.implementation(), route.source_window())
+}
+
 fn geometry(p: &SubpelPredictParams) -> String {
     format!(
         r#"{{"filter":"{:?}","shape":[{},{}],"start_q10":[{},{}],"step_q10":[{},{}],"bounds":[{},{},{},{}]}}"#,
@@ -77,7 +82,8 @@ impl<'a, T: ReconSample> Source<'a, T> {
         dst_stride: usize,
         guard: O,
         expected: &[O],
-        implementation: &str,
+        intermediate: &[i32],
+        probe: impl FnOnce(&mut [O]) -> String,
         mut run: impl FnMut(&mut [O]),
     ) {
         let p = params[0];
@@ -93,14 +99,17 @@ impl<'a, T: ReconSample> Source<'a, T> {
             self.words
                 .iter()
                 .flat_map(|v| v.to_le_bytes())
+                .chain(intermediate.iter().flat_map(|x| x.to_le_bytes()))
                 .chain(descriptor.bytes()),
         );
         let mut output = vec![guard; expected.len() + 2];
+        let implementation = probe(&mut output[1..]);
+        output.fill(guard);
         checked_motion(
             label,
             &descriptor,
             hash,
-            implementation,
+            &implementation,
             &mut output,
             |dst| run(&mut dst[1..]),
             |dst| {
@@ -176,7 +185,13 @@ pub(super) fn square<T: ReconSample + Eq + Debug>(
                 size,
                 T::try_from_u16(GUARD).unwrap(),
                 &expected,
-                "unknown",
+                &[],
+                |out| {
+                    implementation(
+                        subpel_predict_block_strided_route_with(backend, view, &p, out, size)
+                            .unwrap(),
+                    )
+                },
                 |out| {
                     subpel_predict_block_strided_into_with(
                         backend,
@@ -231,7 +246,8 @@ pub(super) fn square<T: ReconSample + Eq + Debug>(
                 size,
                 T::try_from_u16(GUARD).unwrap(),
                 &expected,
-                "unknown",
+                &[],
+                |_| String::from("unknown"),
                 |out| {
                     assert!(
                         subpel_predict_block_compound_average_fast_validated_strided_into_with(
@@ -283,7 +299,20 @@ fn intermediate<T: ReconSample + Eq + Debug, P: CompoundPredictor + TryFrom<i32>
             size,
             guard,
             &narrow(&base),
-            "unknown",
+            &[],
+            |out| {
+                implementation(
+                    subpel_predict_block_compound_intermediate_route_with(
+                        source.backend,
+                        source.view,
+                        &base,
+                        None,
+                        out,
+                        size,
+                    )
+                    .unwrap(),
+                )
+            },
             |out| {
                 subpel_predict_block_compound_intermediate_into_with(
                     source.backend,
@@ -302,7 +331,11 @@ fn intermediate<T: ReconSample + Eq + Debug, P: CompoundPredictor + TryFrom<i32>
         if !selected_case(&label) {
             continue;
         }
-        let first = narrow(&other);
+        let first_values = source.prep(&other);
+        let first: Vec<P> = first_values
+            .iter()
+            .map(|&v| P::try_from(v).unwrap())
+            .collect();
         source.check(
             &label,
             &[other, base],
@@ -310,7 +343,22 @@ fn intermediate<T: ReconSample + Eq + Debug, P: CompoundPredictor + TryFrom<i32>
             size,
             T::try_from_u16(GUARD).unwrap(),
             &source.blend(&other, &base, weight),
-            "unknown",
+            &first_values,
+            |out| {
+                implementation(
+                    subpel_predict_block_compound_average_route_with(
+                        source.backend,
+                        source.view,
+                        &base,
+                        &first,
+                        weight,
+                        None,
+                        out,
+                        size,
+                    )
+                    .unwrap(),
+                )
+            },
             |out| {
                 subpel_predict_block_compound_average_strided_into_with(
                     source.backend,
@@ -340,15 +388,25 @@ pub(super) fn bilinear<T: ReconSample>(
     }
     let source = Source::new(backend, pixels, view);
     let expected = reference_subpel(&source.words, 64, 64, p);
-    source.check(label, &[*p], 0, 16, GUARD, &expected, "unknown", |out| {
-        assert!(subpel_predict_bilinear_u8_with(
-            backend,
-            black_box(view),
-            black_box(p),
-            out,
-            16
-        ));
-    });
+    source.check(
+        label,
+        &[*p],
+        0,
+        16,
+        GUARD,
+        &expected,
+        &[],
+        |_| String::from("unknown"),
+        |out| {
+            assert!(subpel_predict_bilinear_u8_with(
+                backend,
+                black_box(view),
+                black_box(p),
+                out,
+                16
+            ));
+        },
+    );
 }
 
 pub(super) fn cells<T: ReconSample + Eq + Debug>(
@@ -392,7 +450,8 @@ pub(super) fn cells<T: ReconSample + Eq + Debug>(
             side,
             T::try_from_u16(GUARD).unwrap(),
             &expected,
-            "unknown",
+            &[],
+            |_| String::from("unknown"),
             |out| {
                 let written = subpel_compound_cells_with(
                     backend,

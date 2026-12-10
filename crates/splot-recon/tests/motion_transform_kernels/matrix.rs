@@ -152,11 +152,22 @@ fn rectangular_motion<T: ReconSample>(
                 .chain(&outputs)
                 .flat_map(|block| block.iter().flat_map(|v| v.to_u16().to_le_bytes())),
         );
+        let implementation = super::interpolation::implementation(
+            subpel_predict_block_strided_route_with(
+                resolved.backend(),
+                &views[0],
+                &params,
+                &mut outputs[0][offset..],
+                dst_pitch,
+            )
+            .unwrap(),
+        );
+        outputs[0].fill(guard);
         let fixture = Fixture {
             workload_id: &label,
             descriptor: &descriptor,
             input_fingerprint: fingerprint,
-            implementation: "unknown",
+            implementation: &implementation,
             requested_policy: policy.as_str(),
             resolved_backend: resolved.name(),
             production_dispatch: true,
