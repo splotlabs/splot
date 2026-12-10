@@ -566,6 +566,7 @@ def compare(args, root, test, build_command, executables):
             ]) + "\n"
             metadata["revisions"] = {"before": base, "after": head}
             argv = [*build_command("release", {args.suite: test}), "-vv"]
+            metadata["build_plan"] = argv
             binaries = {}
             with locked_cache(cache):
                 for side, revision in (("before", base), ("after", head)):
@@ -598,7 +599,7 @@ def compare(args, root, test, build_command, executables):
                 ], root, check=False)
                 diagnostics.write(portable.text(log.decode(errors="replace")))
                 diagnostics.write(portable.text(result.decode(errors="replace")))
-                if host_report.is_file():
+                if host_report.is_file() and host_report.stat().st_size:
                     metadata["platform"] = load(host_report.read_text())
                 if status:
                     raise ValueError(f"The comparison process returned status {status}. See diagnostics.log.")
@@ -655,7 +656,8 @@ def main(root, suites, build_command, executables, argv):
         if args.mode == "preflight":
             native = preflight(args, root)
             print(dump(Portable(root, root, root, root).value(native)))
-            return int(native.get("placement", {}).get("status") == "unknown")
+            placement = native.get("placement")
+            return int(isinstance(placement, dict) and placement.get("status") == "unknown")
         return compare(args, root, suites[args.suite], build_command, executables)
     except KeyboardInterrupt:
         return 130
