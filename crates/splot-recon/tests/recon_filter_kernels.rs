@@ -7,6 +7,9 @@
 #[path = "../../../tests/perf/kernel_timing.rs"]
 mod kernel_timing;
 
+#[path = "recon_filter_kernels/mhccp.rs"]
+mod mhccp;
+
 #[path = "recon_filter_kernels/workspace.rs"]
 mod workspace;
 
@@ -301,78 +304,7 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
             blend_diff_weighted_u8_with(backend, black_box(bytes), w, planes, (w, w), false, None)
         );
     }
-    let q3: Vec<_> = input.iter().map(|v| (v.to_u16() * 8) as i16).collect();
-    let edge = MhccpEdge {
-        linear: &q3[..w],
-        centre: &q3[1..=w],
-    };
-    let target: Vec<_> = input[..w].iter().map(|v| v.to_u16()).collect();
-    time!(
-        "mhccp_derive",
-        derive_mhccp_params_with(
-            backend,
-            black_box([edge; 2]),
-            [[target.as_slice(); 2]; 2],
-            depth
-        )
-    );
-    let linear = &q3[..n];
-    let centre = &q3[1..=n];
-    let narrow = [1 << 15, -(1 << 14), 1 << 15];
-    let wide_coeff = 1 << (29 - depth.bits());
-    let wide = [wide_coeff, -wide_coeff, 1 << 15];
-    let second = [-(1 << 15), 1 << 16, 1 << 16];
-    let second_predictor = MhccpPredictor::new(second, depth);
-    let mut v_out = vec![T::default(); n];
-    let expected = |params: [i32; 3]| {
-        let mid = 1 << (depth.bits() - 1);
-        linear
-            .iter()
-            .zip(centre)
-            .map(|(&linear, &centre)| {
-                let centre = i32::from(centre >> 3);
-                let square = (centre * centre + mid) >> depth.bits();
-                let terms = [i32::from(linear >> 3), square, mid];
-                let expected = params.into_iter().zip(terms).fold(0_i32, |sum, (p, term)| {
-                    sum.saturating_add(mul_fixed32_adapt(p, term, MHCCP_BITS))
-                });
-                expected.clamp(0, i32::from(depth.max_sample())) as u16
-            })
-            .collect::<Vec<_>>()
-    };
-    let expected_v = expected(second);
-    for (params, single_label, pair_label) in [
-        (narrow, "mhccp_predict", "mhccp_predict_pair"),
-        (wide, "mhccp_predict_wide", "mhccp_predict_pair_wide"),
-    ] {
-        let predictor = MhccpPredictor::new(params, depth);
-        let single = |out: &mut [T]| {
-            assert!(predictor.predict_block_with(backend, linear, centre, w, out, w));
-        };
-        let expected_u = expected(params);
-        prime_output(&mut out, &expected_u);
-        single(&mut out);
-        check_output(&out, &expected_u);
-        measure(&label(single_label), || single(black_box(&mut out)));
-        let pair = |u: &mut [T], v: &mut [T]| {
-            assert!(MhccpPredictor::predict_planes_with(
-                backend,
-                [&predictor, &second_predictor],
-                linear,
-                centre,
-                w,
-                [(u, w), (v, w)],
-            ));
-        };
-        prime_output(&mut out, &expected_u);
-        prime_output(&mut v_out, &expected_v);
-        pair(&mut out, &mut v_out);
-        check_output(&out, &expected_u);
-        check_output(&v_out, &expected_v);
-        measure(&label(pair_label), || {
-            pair(black_box(&mut out), black_box(&mut v_out));
-        });
-    }
+    mhccp::run(host, depth, w, &input);
 }
 
 fn residual_case<T: ReconSample>(
