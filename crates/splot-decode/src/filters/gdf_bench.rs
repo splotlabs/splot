@@ -110,7 +110,11 @@ struct RowFixture<'a> {
 }
 
 impl RowFixture<'_> {
-    fn measure<const RESET_ONLY: bool, const NARROW: bool>(
+    fn measure<const RESET_ONLY: bool>(&self, label: &str, workload: &str, target: bool) {
+        self.measure_width::<RESET_ONLY, false>(label, workload, target);
+    }
+
+    fn measure_width<const RESET_ONLY: bool, const NARROW: bool>(
         &self,
         label: &str,
         workload: &str,
@@ -271,7 +275,7 @@ pub(super) fn rows() {
                             ..fixture
                         };
                         let label = format!("gdf/narrow/{depth:?}/6x2");
-                        narrow.measure::<false, true>(&label, &label, true);
+                        narrow.measure_width::<false, true>(&label, &label, true);
                     }
                     if class == "uniform" && table.is_empty() && case == 1 {
                         let mut flat = RowFixture {
@@ -289,14 +293,14 @@ pub(super) fn rows() {
                             })
                             .unwrap();
                         let label = format!("gdf/target/{depth:?}/flat-keep/16x2");
-                        flat.measure::<false, false>(&label, &label, true);
+                        flat.measure::<false>(&label, &label, true);
                     }
                     for name in ["target", "portable", "reset"] {
                         let label = format!("gdf/{name}/{suffix}");
                         if name == "reset" {
-                            fixture.measure::<true, false>(&label, &label, false);
+                            fixture.measure::<true>(&label, &label, false);
                         } else {
-                            fixture.measure::<false, false>(
+                            fixture.measure::<false>(
                                 &label,
                                 &format!("gdf/{suffix}"),
                                 name == "target",
