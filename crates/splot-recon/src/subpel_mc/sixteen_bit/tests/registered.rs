@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+#[cfg(target_arch = "x86_64")]
+use super::super::avx2 as native;
+#[cfg(target_arch = "aarch64")]
+use super::super::neon as native;
 use super::super::*;
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
 use crate::subpel_mc::tests::{
@@ -72,65 +76,38 @@ fn kernel_timing_word_interpolation() {
         },
     );
     #[cfg(target_arch = "aarch64")]
-    if let Some(neon) = backend.neon_token() {
-        let fixture = Fixture {
-            source: KernelSource::NativeSimd("neon"),
-            ..fixture
-        };
-        register(
-            "neon",
-            &fixture,
-            &input,
-            [
-                "subpel.word.predict-lanes.neon",
-                "subpel.word.compound-cell.neon",
-            ],
-            |block, sink| {
-                neon::predict(neon, block, sink);
-            },
-            |blocks, output, stride, _| {
-                neon::compound_cell(neon, blocks, (i32::from(WEIGHT), MAX), output, stride);
-            },
-        );
-        register_cell_routes(
-            "neon",
-            &fixture,
-            &input,
-            |views, windows, output, stride| {
-                neon::compound_windows(neon, views, windows, [BOUNDS; 2], CLIP, output, stride)
-            },
-            |planes, shape, cells| neon::program(neon, planes, shape, cells, CLIP),
-        );
-    }
+    let native_token = backend.neon_token().map(|token| ("neon", token));
     #[cfg(target_arch = "x86_64")]
-    if let Some(avx2) = backend.avx2_token() {
+    let native_token = backend.avx2_token().map(|token| ("avx2", token));
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if let Some((isa, token)) = native_token {
         let fixture = Fixture {
-            source: KernelSource::NativeSimd("avx2"),
+            source: KernelSource::NativeSimd(isa),
             ..fixture
         };
         register(
-            "avx2",
+            isa,
             &fixture,
             &input,
             [
-                "subpel.word.predict-lanes.avx2",
-                "subpel.word.compound-cell.avx2",
+                &format!("subpel.word.predict-lanes.{isa}"),
+                &format!("subpel.word.compound-cell.{isa}"),
             ],
             |block, sink| {
-                avx2::predict(avx2, block, sink);
+                native::predict(token, block, sink);
             },
             |blocks, output, stride, _| {
-                avx2::compound_cell(avx2, blocks, (i32::from(WEIGHT), MAX), output, stride);
+                native::compound_cell(token, blocks, CLIP, output, stride);
             },
         );
         register_cell_routes(
-            "avx2",
+            isa,
             &fixture,
             &input,
             |views, windows, output, stride| {
-                avx2::compound_windows(avx2, views, windows, [BOUNDS; 2], CLIP, output, stride)
+                native::compound_windows(token, views, windows, [BOUNDS; 2], CLIP, output, stride)
             },
-            |planes, shape, cells| avx2::program(avx2, planes, shape, cells, CLIP),
+            |planes, shape, cells| native::program(token, planes, shape, cells, CLIP),
         );
     }
 }
