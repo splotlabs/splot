@@ -33,12 +33,16 @@ locally. CI runs registered fuzz-target smoke jobs separately.
 
 ## Isolated SIMD kernels
 
-Export catalogs from clean checkouts of the same revision. Join them for discovery only.
+List the available kernels and their implementation types. Select a case to verify and time it on this host.
 
 ```sh
-python3 scripts/kernel-suite.py list --snapshot --suite splot_recon > ../native.json
-python3 scripts/kernel-suite.py list --catalog ../arm.json --catalog ../x86.json --alternatives --json
+python3 scripts/kernel-suite.py list
+CASE=encode/8/diff_mask/16/simd
+python3 scripts/kernel-suite.py verify --suite splot_encode --case "$CASE" --exact
+python3 scripts/kernel-suite.py time --suite splot_encode --case "$CASE" --exact
 ```
+
+Use `list --alternatives` to find implementations with matching inputs. Export native catalogs with `list --snapshot` from clean checkouts of the same revision. Join them with `list --catalog ../arm.json --catalog ../x86.json --alternatives`.
 
 ### Compare release implementations and revisions
 
@@ -83,12 +87,7 @@ pairs. At least five pairs in each repeat must favor the same side across all
 repeats. Each absolute paired median must exceed the 90th percentile of absolute
 A/A changes. Report reset-only cases separately. Identical copies in one executable remain controls across policies.
 
-For legacy fixtures, check parity and compare the same case in each executable.
-
-```sh
-python3 scripts/compare-kernels.py "$BEFORE" "$AFTER" \
-  --test "$TEST" --case "$CASE" --cpu-time --control
-```
+For legacy fixtures, check parity first. Run `python3 scripts/compare-kernels.py "$BEFORE" "$AFTER" --test "$TEST" --case "$CASE" --cpu-time --control` to compare the same case in each executable.
 
 Check the pinned 8-bit and 10-bit streams in [the conformance guide](CONFORMANCE.md).
 Compare `decode --output-format hash` at 1 and 12 threads before claiming a
