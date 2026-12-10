@@ -123,6 +123,10 @@ mod selection {
         }
 
         #[inline]
+        #[expect(
+            clippy::unused_self,
+            reason = "the receiver proves CPU feature admission"
+        )]
         pub(in crate::subpel_mc) fn run<J: Job>(&self, t: Neon, job: J) -> J::Output {
             SelectedFamily(Self::FAMILY).run(t, job)
         }
