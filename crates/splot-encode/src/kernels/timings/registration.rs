@@ -266,17 +266,18 @@ mod transform;
 mod wiener_cases;
 
 pub(super) fn register(depth: BitDepth) {
-    let source = super::samples(4096, depth, 1);
-    let prediction = super::samples(4096, depth, 7);
+    let source = super::samples(8 * 1280, depth, 1);
+    let prediction = super::samples(8 * 1440, depth, 7);
     let residual: Vec<_> = source
         .iter()
         .zip(&prediction)
+        .take(4096)
         .map(|(&x, &y)| i32::from(x) - i32::from(y))
         .collect();
+    distortion_cases(depth, &source, &prediction);
     let (source, prediction) = (&source[..2048], &prediction[..2048]);
     let coefficients = &residual[..256];
     let reverse: Vec<_> = coefficients.iter().copied().rev().collect();
-    distortion_cases(depth, source, prediction);
     diff_masks(depth, source, prediction);
     mask_moment_cases(depth, &source[..256], coefficients, &reverse);
     cctx_cases(depth, coefficients, &reverse);
@@ -348,7 +349,13 @@ fn distortion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                 &[16]
             };
             for &count in counts {
-                sad_row(depth, source, prediction, dims, stride, count);
+                sad_row(
+                    depth,
+                    (source, stride),
+                    (prediction, stride + 16),
+                    dims,
+                    count,
+                );
             }
         }
     }
@@ -373,18 +380,28 @@ fn distortion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         pair!(case, "encoder-sse-row", || (), |kernel, ()| kernel
             .sse_row(black_box(src), black_box(pred)));
     }
+    let dims = BlockDims::new(8, 8).unwrap();
+    let full_resolution = (5, 1280, 1440);
+    let quarter_resolution = (17, 368, 368);
+    for (count, stride, pred_stride) in [full_resolution, quarter_resolution] {
+        sad_row(
+            depth,
+            (source, stride),
+            (prediction, pred_stride),
+            dims,
+            count,
+        );
+    }
 }
 
 fn sad_row(
     depth: BitDepth,
-    src: &[u16],
-    pred: &[u16],
+    (src, stride): (&[u16], usize),
+    (pred, pred_stride): (&[u16], usize),
     dims: BlockDims,
-    stride: usize,
     count: usize,
 ) {
     let (width, height) = (dims.width(), dims.height());
-    let pred_stride = stride + 16;
     let src = &src[..(height - 1) * stride + width];
     let pred = &pred[..(height - 1) * pred_stride + width + count.next_multiple_of(8) - 1];
     let mut name = format!("sad_row/{width}");
