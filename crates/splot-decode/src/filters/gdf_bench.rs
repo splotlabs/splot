@@ -341,7 +341,17 @@ fn tile_expected<T: ReconSample>(samples: &[u16], block: &GdfBlock, initial: &[T
 }
 
 fn scratch_bytes(scratch: &simd::ClassScratch) -> impl Iterator<Item = u8> + '_ {
-    let (reference, qp, scale, depth) = scratch.table_key.unwrap();
+    let key = scratch
+        .table_key
+        .into_iter()
+        .flat_map(|(reference, qp, scale, depth)| {
+            (reference as u64)
+                .to_le_bytes()
+                .into_iter()
+                .chain((qp as u64).to_le_bytes())
+                .chain(scale.to_le_bytes())
+                .chain([depth.bits()])
+        });
     scratch
         .grads
         .iter()
@@ -355,10 +365,7 @@ fn scratch_bytes(scratch: &simd::ClassScratch) -> impl Iterator<Item = u8> + '_ 
                 .chain(&scratch.table)
                 .map(|&x| x as u8),
         )
-        .chain((reference as u64).to_le_bytes())
-        .chain((qp as u64).to_le_bytes())
-        .chain(scale.to_le_bytes())
-        .chain([depth.bits()])
+        .chain(key)
 }
 
 pub(super) fn tile<T: simd::GdfSample + ReconSample>(depth: BitDepth) {
@@ -452,6 +459,9 @@ fn tile_case<T: simd::GdfSample + ReconSample>(depth: BitDepth, width: usize, co
                 "from band gradients",
                 &state,
             );
+            if cold {
+                scratch.table_key = None;
+            }
             let fixture = Fixture {
                 workload_id: label,
                 descriptor: &descriptor,
@@ -480,16 +490,28 @@ fn tile_case<T: simd::GdfSample + ReconSample>(depth: BitDepth, width: usize, co
                         check_output(&output.0, &expected, label, implementation, pattern);
                     } else {
                         let expected = tile_expected(&samples.0, &block, &initial.0);
-                        let expected_table = cold.then(|| scratch.table.clone());
+                        let errors = &GDF_INTER_ERROR[block.ref_dst_idx - 1][block.qp_idx];
                         if cold {
-                            let used = GDF_INTER_ERROR[block.ref_dst_idx - 1][block.qp_idx].len();
-                            scratch.table[..used].fill(i8::MIN);
+                            scratch.table[..errors.len()].fill(i8::MIN);
                         }
                         run(&samples.0, &mut output.0, &mut scratch).unwrap();
-                        if let Some(expected_table) = expected_table {
+                        if cold {
+                            assert_eq!(scratch.table.len(), 1 << 16);
+                            for (i, &value) in scratch.table.iter().enumerate() {
+                                let error = errors.get(i).copied().unwrap_or(0);
+                                let residual = round2_signed_i32(
+                                    error * block.pix_scale,
+                                    12 - u32::from(depth.bits()),
+                                );
+                                assert_eq!(
+                                    i32::from(value),
+                                    residual,
+                                    "{label} residual table entry {i}"
+                                );
+                            }
                             assert_eq!(
-                                scratch.table, expected_table,
-                                "{label} table initialization"
+                                scratch.table_key,
+                                Some((block.ref_dst_idx, block.qp_idx, block.pix_scale, depth))
                             );
                         }
                         let previous: Vec<_> = scratch_bytes(&scratch).collect();
