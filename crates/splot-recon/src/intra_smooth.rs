@@ -9,7 +9,7 @@ use splot_core::simd::SimdBackend;
 use crate::intra_dc_math::{
     IntraLaneSample, validate_intra_edge_samples, validate_output_shape, validate_sample_type,
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 use crate::math::round2_i32;
 use crate::{
     BitDepth, CurrentFrameWorkspace, IntraRectBlockSize, PlaneId, ReconError, ReconSample, Result,
@@ -733,8 +733,13 @@ pub(crate) fn publish_rows<'a, T: Copy, const N: usize>(
     rows
 }
 
-#[cfg(test)]
-pub(crate) fn predict_smooth_sample<T: ReconSample>(
+#[cfg(any(test, feature = "test-oracle"))]
+/// Evaluates the scalar formula for a smooth prediction sample.
+///
+/// # Errors
+/// Returns an error if the prediction falls outside the sample range.
+#[doc(hidden)]
+pub fn predict_smooth_sample<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     mode: IntraSmoothMode,
@@ -756,7 +761,7 @@ pub(crate) fn predict_smooth_sample<T: ReconSample>(
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SmoothSampleEdges<T: ReconSample> {
     pub(crate) left: T,
@@ -765,14 +770,14 @@ pub(crate) struct SmoothSampleEdges<T: ReconSample> {
     pub(crate) top_right: T,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SmoothSamplePosition {
     pub(crate) row: usize,
     pub(crate) column: usize,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 pub(crate) fn predict_smooth_sample_values<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,

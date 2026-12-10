@@ -7,6 +7,9 @@
 #[path = "../../../tests/perf/kernel_timing.rs"]
 mod kernel_timing;
 
+#[path = "recon_filter_kernels/prediction.rs"]
+mod prediction;
+
 #[path = "recon_filter_kernels/workspace.rs"]
 mod workspace;
 
@@ -18,6 +21,10 @@ use std::hint::black_box;
 use kernel_timing::measure;
 use splot_core::simd::ResolvedBackend;
 
+#[allow(
+    dead_code,
+    reason = "The shared helper also serves suites that only need the resolved backend."
+)]
 #[path = "../../../tests/perf/kernel_backend.rs"]
 mod common;
 use splot_recon::*;
@@ -55,24 +62,17 @@ fn measure_warm_scratch(label: &str, mut run: impl FnMut()) {
     measure(label, run);
 }
 
-/// The in-place IBP, average and edge filter cases include a copy of the original
-/// samples. The `restore_samples` selector measures that copy at the same length.
-fn intra<T: ReconSample + SummedSample + AtlasSample>(
+fn shared_reconstruction<T: ReconSample + SummedSample + AtlasSample>(
     host: ResolvedBackend,
     depth: BitDepth,
     log: u8,
 ) {
     let backend = host.backend();
-    let kernels = KernelSelection::of(host);
-    let size = IntraRectBlockSize::new(log, log).unwrap();
-    let w = size.width();
+    let w = 1 << log;
     let n = w * w;
     let input = samples::<T>(n + 16, depth);
     let left = &input[..w];
-    let above = &input[w..2 * w];
     let mut out = vec![T::default(); n];
-    let colors = std::array::from_fn(|i| input[i].to_u16());
-    let map: Vec<_> = input[..n].iter().map(|x| (x.to_u16() & 7) as u8).collect();
     let label = |name| format!("recon/{name}/{}bit/{w}x{w}", depth.bits());
     macro_rules! time {
         ($name:expr, $body:expr) => {
@@ -81,172 +81,6 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
             });
         };
     }
-    time!(
-        "paeth",
-        predict_intra_paeth_rect_into_with(
-            backend,
-            kernels,
-            depth,
-            size,
-            IntraPaethEdges::new(left, above, input[0]),
-            black_box(&mut out),
-            w
-        )
-        .unwrap()
-    );
-    time!(
-        "smooth",
-        predict_intra_smooth_rect_into_with(
-            backend,
-            depth,
-            size,
-            IntraSmoothMode::Smooth,
-            IntraSmoothEdges::new(&input[..=w], &input[w..=2 * w]),
-            black_box(&mut out),
-            w
-        )
-        .unwrap()
-    );
-    time!(
-        "palette",
-        predict_intra_palette_into_with(backend, kernels, &colors, &map, black_box(&mut out))
-            .unwrap()
-    );
-    time!(
-        "ibp_dc",
-        predict_intra_ibp_dc_rect_into_with(
-            backend,
-            depth,
-            size,
-            IntraDcEdges::both(left, above),
-            black_box(&mut out),
-            w
-        )
-        .unwrap()
-    );
-    let primary = &input[7..7 + n];
-    measure(&label("ibp_dr"), || {
-        restore_samples(&mut out, primary);
-        apply_ibp_dr_blend_rect_with(backend, size, 45, black_box(&mut out), &input[..n]).unwrap();
-    });
-    time!(
-        "dip",
-        predict_intra_dip_rect_into_with(
-            backend,
-            depth,
-            size,
-            0,
-            false,
-            IntraDipEdges::new(left, above, input[0]),
-            black_box(&mut out),
-            w
-        )
-        .unwrap()
-    );
-    time!(
-        "directional",
-        predict_intra_directional_angle_rect_into_with(
-            backend,
-            depth,
-            size,
-            IntraDirectionalAngle::D67,
-            IntraDirectionalAngleEdges::above(&input[..2 * w]),
-            black_box(&mut out),
-            w
-        )
-        .unwrap()
-    );
-    time!(
-        "directional_idif",
-        predict_intra_directional_angle_rect_one_sided_idif_into_with(
-            backend,
-            depth,
-            size,
-            IntraDirectionalAngle::D67,
-            IntraDirectionalAngleIdifEdges::above(&input[..2 * w + 4]),
-            black_box(&mut out),
-            w
-        )
-        .unwrap()
-    );
-    let diagonal = &input[..2 * w];
-    let mut padded_diagonal = vec![diagonal[0]; 2];
-    padded_diagonal.extend_from_slice(diagonal);
-    padded_diagonal.extend_from_slice(&[diagonal[2 * w - 1]; 2]);
-    let expected: Vec<_> = (0..n)
-        .map(|i| diagonal[1 + i / w + i % w].to_u16())
-        .collect();
-    for idif in [false, true] {
-        let run = |out: &mut [T]| {
-            if idif {
-                predict_intra_directional_angle_rect_one_sided_idif_into_with(
-                    backend,
-                    depth,
-                    size,
-                    IntraDirectionalAngle::D45,
-                    IntraDirectionalAngleIdifEdges::above(&padded_diagonal),
-                    out,
-                    w,
-                )
-                .unwrap();
-            } else {
-                predict_intra_directional_angle_rect_into_with(
-                    backend,
-                    depth,
-                    size,
-                    IntraDirectionalAngle::D45,
-                    IntraDirectionalAngleEdges::above(diagonal),
-                    out,
-                    w,
-                )
-                .unwrap();
-            }
-        };
-        prime_output(&mut out, &expected);
-        run(&mut out);
-        check_output(&out, &expected);
-        let name = if idif {
-            "directional_d45_idif"
-        } else {
-            "directional_d45"
-        };
-        measure(&label(name), || run(black_box(&mut out)));
-    }
-    time!(
-        "middle",
-        predict_intra_middle_directional_angle_rect_into_with(
-            backend,
-            depth,
-            size,
-            IntraMiddleDirectionalAngle::D113,
-            IntraMiddleDirectionalAngleEdges::both(&input[..=w], &input[w..=2 * w]),
-            black_box(&mut out),
-            w
-        )
-        .unwrap()
-    );
-    time!(
-        "middle_idif",
-        predict_intra_middle_directional_angle_rect_idif_into_with(
-            backend,
-            depth,
-            size,
-            IntraMiddleDirectionalAngle::D113,
-            IntraMiddleDirectionalAngleIdifEdges::both(&input[..w + 4], &input[w..2 * w + 4]),
-            black_box(&mut out),
-            w
-        )
-        .unwrap()
-    );
-    measure(&label("average"), || {
-        restore_samples(&mut out, primary);
-        average_intra_predictions_with(backend, black_box(&mut out), &input[..n]).unwrap();
-    });
-    let edge = &mut out[..w];
-    measure(&label("edge_filter"), || {
-        restore_samples(edge, above);
-        apply_intra_edge_filter_with(backend, black_box(&mut *edge), w, 2).unwrap();
-    });
     for (name, decimate) in [("sum", false), ("sum_every_second", true)] {
         time!(name, sum_samples_with(backend, black_box(left), decimate));
     }
@@ -259,7 +93,6 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
         reconstruct_add_residual_with(backend, &input[..n], &residual, depth, black_box(&mut out))
             .unwrap()
     );
-    let alpha: Vec<_> = input[..n].iter().map(|v| v.to_u16() as u8).collect();
     time!(
         "atlas_resize",
         T::nearest_atlas_row(
@@ -272,117 +105,6 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
         )
         .unwrap()
     );
-    let mask: Vec<_> = alpha.iter().map(|v| v & 63).collect();
-    let preds: Vec<_> = input.iter().map(|v| i32::from(v.to_u16()) * 16).collect();
-    let planes = [&preds[..n], &preds[7..7 + n]];
-    time!(
-        "mask_wide",
-        blend_mask_wide_with(
-            backend,
-            black_box(&mut out),
-            w,
-            planes,
-            &mask,
-            (w, w),
-            depth
-        )
-    );
-    time!(
-        "diff_wide",
-        blend_diff_weighted_wide_with(
-            backend,
-            black_box(&mut out),
-            w,
-            planes,
-            (w, w),
-            (false, depth),
-            None
-        )
-    );
-    if let Some(bytes) = T::u8_slice_mut(&mut out) {
-        let preds: Vec<_> = preds.iter().map(|&v| v as i16).collect();
-        let planes = [&preds[..n], &preds[7..7 + n]];
-        time!(
-            "mask_u8",
-            blend_mask_u8_with(backend, black_box(bytes), w, planes, &mask, (w, w))
-        );
-        time!(
-            "diff_u8",
-            blend_diff_weighted_u8_with(backend, black_box(bytes), w, planes, (w, w), false, None)
-        );
-    }
-    let q3: Vec<_> = input.iter().map(|v| (v.to_u16() * 8) as i16).collect();
-    let edge = MhccpEdge {
-        linear: &q3[..w],
-        centre: &q3[1..=w],
-    };
-    let target: Vec<_> = input[..w].iter().map(|v| v.to_u16()).collect();
-    time!(
-        "mhccp_derive",
-        derive_mhccp_params_with(
-            backend,
-            black_box([edge; 2]),
-            [[target.as_slice(); 2]; 2],
-            depth
-        )
-    );
-    let linear = &q3[..n];
-    let centre = &q3[1..=n];
-    let narrow = [1 << 15, -(1 << 14), 1 << 15];
-    let wide_coeff = 1 << (29 - depth.bits());
-    let wide = [wide_coeff, -wide_coeff, 1 << 15];
-    let second = [-(1 << 15), 1 << 16, 1 << 16];
-    let second_predictor = MhccpPredictor::new(second, depth);
-    let mut v_out = vec![T::default(); n];
-    let expected = |params: [i32; 3]| {
-        let mid = 1 << (depth.bits() - 1);
-        linear
-            .iter()
-            .zip(centre)
-            .map(|(&linear, &centre)| {
-                let centre = i32::from(centre >> 3);
-                let square = (centre * centre + mid) >> depth.bits();
-                let terms = [i32::from(linear >> 3), square, mid];
-                let expected = params.into_iter().zip(terms).fold(0_i32, |sum, (p, term)| {
-                    sum.saturating_add(mul_fixed32_adapt(p, term, MHCCP_BITS))
-                });
-                expected.clamp(0, i32::from(depth.max_sample())) as u16
-            })
-            .collect::<Vec<_>>()
-    };
-    let expected_v = expected(second);
-    for (params, single_label, pair_label) in [
-        (narrow, "mhccp_predict", "mhccp_predict_pair"),
-        (wide, "mhccp_predict_wide", "mhccp_predict_pair_wide"),
-    ] {
-        let predictor = MhccpPredictor::new(params, depth);
-        let single = |out: &mut [T]| {
-            assert!(predictor.predict_block_with(backend, linear, centre, w, out, w));
-        };
-        let expected_u = expected(params);
-        prime_output(&mut out, &expected_u);
-        single(&mut out);
-        check_output(&out, &expected_u);
-        measure(&label(single_label), || single(black_box(&mut out)));
-        let pair = |u: &mut [T], v: &mut [T]| {
-            assert!(MhccpPredictor::predict_planes_with(
-                backend,
-                [&predictor, &second_predictor],
-                linear,
-                centre,
-                w,
-                [(u, w), (v, w)],
-            ));
-        };
-        prime_output(&mut out, &expected_u);
-        prime_output(&mut v_out, &expected_v);
-        pair(&mut out, &mut v_out);
-        check_output(&out, &expected_u);
-        check_output(&v_out, &expected_v);
-        measure(&label(pair_label), || {
-            pair(black_box(&mut out), black_box(&mut v_out));
-        });
-    }
 }
 
 /// Atlas alpha includes restoring the original canvas each call. The `restore_samples`
@@ -1009,7 +731,9 @@ fn wiener<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usize) {
 #[test]
 #[ignore = "isolated kernel timing"]
 fn reconstruction_filters() {
-    let host = common::selected_backend();
+    let (policy, host) = common::policy_and_backend();
+    prediction::run::<u8>(policy, host, BitDepth::Eight);
+    prediction::run::<u16>(policy, host, BitDepth::Ten);
     atlas::<u8>(host, BitDepth::Eight);
     atlas::<u16>(host, BitDepth::Ten);
     atlas_enlargement::<u8>(host, BitDepth::Eight);
@@ -1017,8 +741,8 @@ fn reconstruction_filters() {
     atlas_shrink::run::<u8>(host, BitDepth::Eight);
     atlas_shrink::run::<u16>(host, BitDepth::Ten);
     for log in [3, 4] {
-        intra::<u8>(host, BitDepth::Eight, log);
-        intra::<u16>(host, BitDepth::Ten, log);
+        shared_reconstruction::<u8>(host, BitDepth::Eight, log);
+        shared_reconstruction::<u16>(host, BitDepth::Ten, log);
     }
     filtering::<u8>(host, BitDepth::Eight);
     filtering::<u16>(host, BitDepth::Ten);

@@ -76,6 +76,8 @@ mod pc_wiener;
 mod plane;
 mod plane_buf;
 mod plane_pool;
+#[cfg(any(test, feature = "test-oracle"))]
+pub use mhccp::mhccp_spec_params;
 pub use mhccp::{
     MHCCP_BITS, MhccpEdge, MhccpPredictor, PredictedSample, derive_mhccp_params_with,
     mul_fixed32_adapt,
@@ -172,6 +174,8 @@ pub use intra_directional_angle::{
 pub use intra_edge_filter::apply_intra_edge_filter_with;
 pub use intra_ibp_angular::apply_ibp_dr_blend_rect_with;
 pub use intra_ibp_dc::predict_intra_ibp_dc_rect_into_with;
+#[cfg(any(test, feature = "test-oracle"))]
+pub use intra_smooth::predict_smooth_sample;
 pub use intra_smooth::{
     IntraSmoothEdges, IntraSmoothFrameRequest, IntraSmoothMode, predict_intra_smooth_rect_into_with,
 };
