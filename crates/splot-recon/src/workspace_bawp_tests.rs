@@ -25,7 +25,7 @@ fn check<T: ReconSample>(
         &mut output,
         |output| {
             black_box(&mut *output).copy_from_slice(black_box(initial)); // splot-copy-ok: Restore the same BAWP input for each timed call.
-            run(&mut output[1..1 + span]);
+            run(&mut output[1..=span]);
         },
         |output, ()| {
             assert!(

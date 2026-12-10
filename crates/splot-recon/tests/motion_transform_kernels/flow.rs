@@ -154,7 +154,7 @@ fn packed((policy, resolved): Selection, depth: BitDepth, words: &[u16]) {
             &label,
             &fixture,
             &mut (),
-            |_| run(threshold),
+            |()| run(threshold),
             |(), output| {
                 let [a, b] = pair.each_ref().map(|rows| rows.as_flattened());
                 let sad = a

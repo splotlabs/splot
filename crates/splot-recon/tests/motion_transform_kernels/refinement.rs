@@ -217,10 +217,10 @@ fn tip<T: ReconSample>(
     p: SubpelPredictParams,
     view: &PlaneSlice<'_, T>,
 ) {
-    let backend = selection.1.backend();
-    let isa = backend.kind().as_str();
     const STRIDE: usize = 15;
     const AREA: usize = 12 * STRIDE + 2;
+    let backend = selection.1.backend();
+    let isa = backend.kind().as_str();
     let label = format!("tip/{}/overlap-12x12-pair", depth.bits());
     if selected_case(&label) {
         let first = SubpelPredictParams { w: 12, h: 12, ..p };
