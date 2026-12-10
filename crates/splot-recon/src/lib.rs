@@ -62,6 +62,8 @@ mod intra_directional_angle;
 mod intra_edge_filter;
 mod intra_ibp_angular;
 mod intra_ibp_dc;
+#[cfg(test)]
+mod intra_ibp_dc_oracle;
 mod intra_smooth;
 mod inverse_transform;
 mod inverse_transform_2d;

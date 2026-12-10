@@ -6,61 +6,13 @@ use super::{
     KernelSource, ResolvedBackend, direction, kernel_timing, qualify, restore_samples,
     sample_bytes, samples,
 };
+use crate::intra_ibp_dc_oracle::spec_dc;
 use direction::check_block;
 use direction::tables::DR_INTRA_DERIVATIVE;
 use splot_recon::*;
 
 #[path = "../../src/intra_dip_oracle.rs"]
 mod dip_oracle;
-
-pub(super) fn dc_reference<T: ReconSample>(
-    depth: BitDepth,
-    size: IntraRectBlockSize,
-    left: Option<&[T]>,
-    above: Option<&[T]>,
-    ibp: bool,
-) -> Vec<u16> {
-    let (w, h) = (size.width(), size.height());
-    let count = left.map_or(0, <[T]>::len) + above.map_or(0, <[T]>::len);
-    let sum: usize = left
-        .into_iter()
-        .chain(above)
-        .flatten()
-        .map(|x| usize::from(x.to_u16()))
-        .sum();
-    let dc = (sum + count / 2)
-        .checked_div(count)
-        .map_or(1 << (depth.bits() - 1), |value| value as u16);
-    let blend = |sample, position, len| {
-        let weights: &[u16] = match len {
-            8 => &[86, 107],
-            16 => &[77, 90, 102, 115],
-            _ => unreachable!(),
-        };
-        let weight = u32::from(weights[position]);
-        ((u32::from(dc) * weight + u32::from(sample) * (128 - weight) + 64) / 128) as u16
-    };
-    (0..w * h)
-        .map(|i| {
-            let (x, y) = (i % w, i / w);
-            if ibp {
-                if let Some(above) = above
-                    && y < h / 4
-                    && (w >= h || left.is_none() || x >= w / 4)
-                {
-                    return blend(above[x].to_u16(), y, h);
-                }
-                if let Some(left) = left
-                    && x < w / 4
-                    && (w < h || above.is_none() || y >= h / 4)
-                {
-                    return blend(left[y].to_u16(), x, w);
-                }
-            }
-            dc
-        })
-        .collect()
-}
 
 fn dip<T: ReconSample>(
     host: ResolvedBackend,
@@ -181,7 +133,7 @@ pub(super) fn blocks<T: ReconSample>(
         r#"{"left":true,"above":true}"#,
         sample_bytes(left).chain(sample_bytes(above)),
         ("predict_intra_ibp_dc_rect_into_with", generic, true),
-        &dc_reference(depth, size, Some(left), Some(above), true),
+        &spec_dc(depth, size, IntraDcEdges::both(left, above), true),
         |out| {
             predict_intra_ibp_dc_rect_into_with(
                 backend,

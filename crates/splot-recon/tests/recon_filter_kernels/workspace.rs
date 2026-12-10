@@ -372,11 +372,10 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
             } else {
                 Vec::new()
             };
-            let values = super::intra_fixture::dc_reference(
+            let values = crate::intra_ibp_dc_oracle::spec_dc(
                 depth,
                 block,
-                left.then_some(&left_samples),
-                top,
+                IntraDcEdges::new(left.then_some(&left_samples), top),
                 ibp,
             );
             let backing = surface.samples(plane).unwrap();

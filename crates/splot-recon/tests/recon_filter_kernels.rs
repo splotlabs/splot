@@ -16,6 +16,9 @@ mod direction;
 #[path = "recon_filter_kernels/intra.rs"]
 mod intra_fixture;
 
+#[path = "../src/intra_ibp_dc_oracle.rs"]
+mod intra_ibp_dc_oracle;
+
 #[path = "recon_filter_kernels/mhccp.rs"]
 mod mhccp;
 
