@@ -6,6 +6,8 @@ use crate::error::ReconError;
 use crate::math::round2_i32;
 
 mod byte_lanes;
+#[cfg(target_arch = "aarch64")]
+mod byte_put;
 mod refinemv_windows;
 
 pub(crate) fn blend_compound_average_weighted_sample(

@@ -8,7 +8,7 @@
     reason = "enters the dot-product kernels on a CPU detected to have them"
 )]
 
-use super::{ByteOut, Compound, Programs, Strip, Strips, Windows};
+use super::{Block, ByteOut, Compound, Programs, Strip, Strips, Windows};
 use core::arch::aarch64::{int8x16_t, int32x4_t, uint8x16_t};
 use fearless_simd::Neon;
 
@@ -24,38 +24,97 @@ pub(super) trait Job {
     unsafe fn usdot(self, t: Neon) -> Self::Output; // SAFETY: caller verified i8mm.
 }
 
-#[allow(clippy::inline_always, reason = "one dispatch per kernel call")]
-#[inline(always)]
-pub(super) fn run<J: Job>(t: Neon, job: J) -> J::Output {
-    dispatch(
-        t,
-        job,
-        #[cfg(test)]
-        |_| (),
-    )
-}
+mod selection {
+    use super::{Job, families};
+    use fearless_simd::Neon;
 
-#[allow(clippy::inline_always, reason = "one dispatch per kernel call")]
-#[inline(always)]
-fn dispatch<J: Job>(t: Neon, job: J, #[cfg(test)] observe: impl FnOnce(&'static str)) -> J::Output {
-    if !std::arch::is_aarch64_feature_detected!("dotprod") || families() == 0 {
-        #[cfg(test)]
-        observe("mla");
-        return job.mla(t);
+    #[cfg(test)]
+    use super::super::{Block, Put, Strip};
+    #[cfg(test)]
+    use super::strip_usdot_wins;
+
+    #[inline(always)]
+    #[expect(clippy::inline_always, reason = "one dispatch per kernel call")]
+    pub(in crate::subpel_mc) fn run<J: Job>(t: Neon, job: J) -> J::Output {
+        select(families(), || job.usdot_wins()).run(t, job)
     }
-    let i8mm = job.usdot_wins() && std::arch::is_aarch64_feature_detected!("i8mm");
-    // SAFETY: the CPU has `FEAT_DotProd`, and with `i8mm` `FEAT_I8MM`, detected above.
-    unsafe {
-        if i8mm && families() > 1 {
-            #[cfg(test)]
-            observe("usdot");
-            job.usdot(t)
+
+    struct SelectedFamily(Family);
+
+    #[inline(always)]
+    #[expect(clippy::inline_always, reason = "one dispatch per kernel call")]
+    fn select(cap: u8, usdot_wins: impl FnOnce() -> bool) -> SelectedFamily {
+        let family = if !std::arch::is_aarch64_feature_detected!("dotprod") || cap == 0 {
+            Family::Mla
+        } else if usdot_wins() && std::arch::is_aarch64_feature_detected!("i8mm") && cap > 1 {
+            Family::Usdot
         } else {
-            #[cfg(test)]
-            observe("sdot");
-            job.sdot(t)
-        }
+            Family::Sdot
+        };
+        SelectedFamily(family)
     }
+
+    macro_rules! register {
+        ($($family:ident = $cap:literal => $call:ident),+ $(,)?) => {
+            #[derive(Clone, Copy, Eq, PartialEq)]
+            #[repr(u8)]
+            enum Family { $($family = $cap),+ }
+
+            impl SelectedFamily {
+                #[inline(always)]
+                #[allow(clippy::inline_always, reason = "keep direct calls to each job method")]
+                fn run<J: Job>(&self, t: Neon, job: J) -> J::Output {
+                    // SAFETY: select checks the CPU features for the chosen job method.
+                    unsafe { match self.0 { $(Family::$family => job.$call(t)),+ } }
+                }
+            }
+
+            #[cfg(test)]
+            impl Family {
+                const fn implementation(self) -> &'static str {
+                    match self { $(Self::$family => concat!("subpel.byte.neon.", stringify!($call))),+ }
+                }
+            }
+
+            #[cfg(test)]
+            pub(in crate::subpel_mc) fn for_each_byte_put(
+                block: &Block<'_, u8>,
+                t: Neon,
+                stride: usize,
+                cases: &mut impl BytePutCases,
+            ) {
+                $(if select($cap, || strip_usdot_wins(block)).0 == Family::$family {
+                    cases.case(Family::$family.implementation(), |output| {
+                        SelectedFamily(Family::$family).run(t, Strip(block, &mut Put { output, stride }));
+                    });
+                })+
+            }
+        };
+    }
+
+    register! { Mla = 0 => mla, Sdot = 1 => sdot, Usdot = 2 => usdot }
+
+    #[cfg(test)]
+    pub(in crate::subpel_mc) trait BytePutCases {
+        fn case(&mut self, implementation: &'static str, put: impl FnMut(&mut [u8]));
+    }
+
+    #[cfg(test)]
+    pub(in crate::subpel_mc) fn byte_put_implementation(block: &Block<'_, u8>) -> &'static str {
+        select(families(), || strip_usdot_wins(block))
+            .0
+            .implementation()
+    }
+}
+pub(super) use selection::run;
+#[cfg(test)]
+pub(in crate::subpel_mc) use selection::{
+    BytePutCases, byte_put_implementation, for_each_byte_put,
+};
+
+#[inline]
+fn strip_usdot_wins(block: &Block<'_, u8>) -> bool {
+    block.horizontal.is_some() && block.w >= 8
 }
 
 #[inline]
@@ -84,7 +143,7 @@ impl<O: ByteOut> Job for Strip<'_, '_, O> {
 
     #[inline]
     fn usdot_wins(&self) -> bool {
-        self.0.horizontal.is_some() && self.0.w >= 8
+        strip_usdot_wins(self.0)
     }
 
     #[inline]
@@ -285,11 +344,29 @@ const fn families() -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Strip, dispatch, families, with_family_cap};
-    use crate::subpel_mc::{InterpolationFilter, block::Window, rows::Put};
+    use super::super::put;
+    use super::{
+        BytePutCases, byte_put_implementation, families, for_each_byte_put, with_family_cap,
+    };
+    use crate::subpel_mc::{InterpolationFilter, block::Window};
 
     #[test]
     fn neon_dot_family_dispatch() {
+        struct CheckPuts<'a> {
+            reference: &'a [u8; 64],
+            available: Vec<&'static str>,
+        }
+
+        impl BytePutCases for CheckPuts<'_> {
+            fn case(&mut self, implementation: &'static str, mut put: impl FnMut(&mut [u8])) {
+                let mut output = [0; 64];
+                put(&mut output);
+                assert_eq!(&output, self.reference);
+                assert!(!self.available.contains(&implementation));
+                self.available.push(implementation);
+            }
+        }
+
         let backend = crate::test_backend();
         let neon = backend.neon_token().unwrap();
         let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
@@ -307,18 +384,12 @@ mod tests {
                     _ => "sdot",
                 };
                 let mut output = [0_u8; 64];
-                let mut observed = None;
-                with_family_cap(cap, || {
-                    let mut put = Put {
-                        output: &mut output,
-                        stride: 8,
-                    };
-                    dispatch(neon, Strip(&block, &mut put), |family| {
-                        observed = Some(family);
-                    });
+                let implementation = with_family_cap(cap, || {
+                    assert!(put(neon, &block, &mut output, 8));
+                    byte_put_implementation(&block)
                 });
-                let observed = observed.unwrap();
-                assert_eq!(observed, expected);
+                let family = implementation.strip_prefix("subpel.byte.neon.").unwrap();
+                assert_eq!(family, expected);
                 assert_eq!(families(), saved);
                 if cap == 0 {
                     assert!(output.iter().any(|&pixel| pixel != 0));
@@ -326,11 +397,20 @@ mod tests {
                 }
                 assert_eq!(output, reference);
                 println!(
-                    "backend={} shape={shape} cap={cap} requested_max={requested} observed_dispatch={observed} fallback={} dotprod={dotprod} i8mm={i8mm}",
+                    "backend={} shape={shape} cap={cap} requested_max={requested} selected_family={family} fallback={} dotprod={dotprod} i8mm={i8mm}",
                     backend.kind().as_str(),
-                    observed != requested,
+                    family != requested,
                 );
             }
+            let mut check = CheckPuts {
+                reference: &reference,
+                available: Vec::new(),
+            };
+            for_each_byte_put(&block, neon, 8, &mut check);
+            assert_eq!(
+                check.available.len(),
+                1 + usize::from(dotprod) + usize::from(dotprod && i8mm && shape == "horizontal")
+            );
         }
     }
 }

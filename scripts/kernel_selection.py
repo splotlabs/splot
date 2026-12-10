@@ -60,8 +60,10 @@ def select_rows(cases, mode, read_case):
 
 def text_row(row):
     mode = row["mode"]
-    if mode in ("list", "verify", "smoke"):
-        value = {"list": "kernel case", "verify": "parity passed", "smoke": "smoke passed"}[mode]
+    if mode == "list":
+        value = row["implementation"]
+    elif mode in ("verify", "smoke"):
+        value = "parity passed" if mode == "verify" else "smoke passed"
     else:
         calls = row["calls_per_batch"]
         samples = [batch / calls for batch in row["batch_ns"]]
