@@ -69,14 +69,11 @@ fn run<const F: usize>((policy, resolved): (SimdPolicy, ResolvedBackend), luma: 
                 reference[1][row + 1] = sample(x - 2, y + 2 * row, row == 0, false);
             }
         }
-        let measure = |label: &str, kernel: Luma420Kernel<'_, F>| {
-            let rows = match kernel.rows {
-                Luma420Rows::Rows => "rows",
-                Luma420Rows::Pairs(_) => "pairs",
-                #[cfg(target_arch = "x86_64")]
-                Luma420Rows::Narrow(_) => "narrow",
-            };
-            let implementation = format!("cfl.luma420.{rows}.{isa}");
+        macro_rules! measure {
+            ($label:expr, $rows:literal, $apply:ident $(, $arg:expr)*) => {{
+                let label = $label;
+                let rows = $rows;
+                let implementation = format!("cfl.luma420.{rows}.{isa}");
             let fixture = Fixture {
                 workload_id: &workload,
                 descriptor: &descriptor,
@@ -93,7 +90,8 @@ fn run<const F: usize>((policy, resolved): (SimdPolicy, ResolvedBackend), luma: 
                 &fixture,
                 &mut initial,
                 |[output, left]| {
-                    kernel.apply(
+                    selected.$apply(
+                        $($arg,)*
                         with_left.then_some(&mut left[1..height + 1]),
                         &mut output[1..output_len + 1],
                     )
@@ -103,17 +101,18 @@ fn run<const F: usize>((policy, resolved): (SimdPolicy, ResolvedBackend), luma: 
                     assert_eq!(*got, reference, "Check CfL luma and guards for {label}");
                 },
             );
-        };
-        measure(&workload, selected);
-        if !matches!(selected.rows, Luma420Rows::Rows) {
-            measure(
-                &format!("{workload}/rows"),
-                Luma420Kernel {
-                    rows: Luma420Rows::Rows,
-                    ..selected
-                },
-            );
+            }};
         }
+        match selected.rows {
+            Luma420Rows::Rows => {
+                measure!(&workload, "rows", apply_rows);
+                continue;
+            }
+            Luma420Rows::Pairs(rows) => measure!(&workload, "pairs", apply_pairs, rows),
+            #[cfg(target_arch = "x86_64")]
+            Luma420Rows::Narrow(source) => measure!(&workload, "narrow", apply_narrow, source),
+        }
+        measure!(&format!("{workload}/rows"), "rows", apply_rows);
     }
 }
 
@@ -121,10 +120,9 @@ fn run<const F: usize>((policy, resolved): (SimdPolicy, ResolvedBackend), luma: 
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_cfl_luma420() {
     let selection = crate::kernel_backend::policy_and_backend();
-    let mut seed = 193u32;
+    let mut seed = 193;
     let samples = std::array::from_fn::<_, { STRIDE * STRIDE }, _>(|_| {
-        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        (seed >> 16) as u8
+        super::super::cfl::lcg(&mut seed) as u8
     });
     run::<0>(selection, &samples);
     run::<1>(selection, &samples);

@@ -252,49 +252,84 @@ impl<'a, const F: usize> Luma420Kernel<'a, F> {
     }
 
     #[inline]
-    fn apply(self, mut left: Option<&mut [i16]>, out: &mut [i16]) -> bool {
+    fn apply(self, left: Option<&mut [i16]>, out: &mut [i16]) -> bool {
+        match self.rows {
+            Luma420Rows::Rows => self.apply_rows(left, out),
+            Luma420Rows::Pairs(rows) => self.apply_pairs(rows, left, out),
+            #[cfg(target_arch = "x86_64")]
+            Luma420Rows::Narrow(source) => self.apply_narrow(source, left, out),
+        }
+    }
+
+    #[inline]
+    fn apply_rows(self, mut left: Option<&mut [i16]>, out: &mut [i16]) -> bool {
         let Self {
             token,
             luma,
             block,
             clamp_groups,
             lane_left,
-            rows,
+            ..
         } = self;
-        match rows {
-            #[cfg(target_arch = "x86_64")]
-            Luma420Rows::Narrow(source) => {
-                luma_420_narrow_f2(token, clamp_groups & 1 != 0, source, block, out);
-            }
-            Luma420Rows::Pairs(rows) => {
-                let Some(left) = left.as_deref_mut() else {
-                    return false;
-                };
-                #[cfg(target_arch = "aarch64")]
-                neon::luma_420_pairs::<F>(token, clamp_groups, rows, block, left, out);
-                #[cfg(target_arch = "x86_64")]
-                if F == 0 {
-                    luma_420_pairs_f0(token, clamp_groups, rows, block, left, out);
-                } else {
-                    luma_420_pairs_f1(token, clamp_groups, rows, block, left, out);
-                }
-            }
-            Luma420Rows::Rows => {
-                let lane_out = left.as_deref_mut().filter(|_| lane_left);
-                #[cfg(target_arch = "aarch64")]
-                neon::luma_420_rows::<F>(token, clamp_groups, luma, block, lane_out, out);
-                #[cfg(target_arch = "x86_64")]
-                match F {
-                    0 => luma_420_rows_f0(token, clamp_groups, luma, block, lane_out, out),
-                    1 => luma_420_rows_f1(token, clamp_groups, luma, block, lane_out, out),
-                    _ => luma_420_rows_f2(token, clamp_groups, luma, block, lane_out, out),
-                }
-            }
+        let lane_out = left.as_deref_mut().filter(|_| lane_left);
+        #[cfg(target_arch = "aarch64")]
+        neon::luma_420_rows::<F>(token, clamp_groups, luma, block, lane_out, out);
+        #[cfg(target_arch = "x86_64")]
+        match F {
+            0 => luma_420_rows_f0(token, clamp_groups, luma, block, lane_out, out),
+            1 => luma_420_rows_f1(token, clamp_groups, luma, block, lane_out, out),
+            _ => luma_420_rows_f2(token, clamp_groups, luma, block, lane_out, out),
         }
-        if let Some(left) = left.filter(|_| !lane_left) {
-            left_420(token, luma, &block, CFL_FILTERS_420[F], left);
+        self.finish_left(left);
+        true
+    }
+
+    #[inline]
+    fn apply_pairs(self, rows: &[u8], left: Option<&mut [i16]>, out: &mut [i16]) -> bool {
+        let Some(left) = left else {
+            return false;
+        };
+        let Self {
+            token,
+            block,
+            clamp_groups,
+            ..
+        } = self;
+        #[cfg(target_arch = "aarch64")]
+        neon::luma_420_pairs::<F>(token, clamp_groups, rows, block, left, out);
+        #[cfg(target_arch = "x86_64")]
+        if F == 0 {
+            luma_420_pairs_f0(token, clamp_groups, rows, block, left, out);
+        } else {
+            luma_420_pairs_f1(token, clamp_groups, rows, block, left, out);
         }
         true
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn apply_narrow(
+        self,
+        source: (&[u8; 16], &[u8]),
+        left: Option<&mut [i16]>,
+        out: &mut [i16],
+    ) -> bool {
+        luma_420_narrow_f2(
+            self.token,
+            self.clamp_groups & 1 != 0,
+            source,
+            self.block,
+            out,
+        );
+        self.finish_left(left);
+        true
+    }
+
+    #[inline]
+    fn finish_left(self, left: Option<&mut [i16]>) {
+        if let Some(left) = left.filter(|_| !self.lane_left) {
+            left_420(self.token, self.luma, &self.block, CFL_FILTERS_420[F], left);
+        }
     }
 }
 

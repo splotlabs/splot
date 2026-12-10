@@ -613,13 +613,6 @@ fn mhccp_rejects_reference_origin_outside_frame() {
     ));
 }
 
-fn lcg(state: &mut u64) -> usize {
-    *state = state
-        .wrapping_mul(6_364_136_223_846_793_005)
-        .wrapping_add(1_442_695_040_888_963_407);
-    (*state >> 33) as usize
-}
-
 fn random_frame_10bit(state: &mut u64, width: usize, height: usize) -> CurrentFrameWorkspace<u16> {
     let mut frame = workspace_10bit_420(width, height);
     for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {

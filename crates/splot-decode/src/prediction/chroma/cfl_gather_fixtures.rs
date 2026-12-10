@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+use crate::kernel_timing::{KernelSource, fingerprint};
+use crate::test_support::check_kernel;
 use splot_core::simd::{ResolvedBackend, SimdPolicy};
 
 const GUARD: i16 = -12345;
@@ -49,7 +50,7 @@ pub(super) fn gather_cases<T: ReconSample + CflLaneSample>(depth: BitDepth) {
 }
 
 fn gather<T: ReconSample + CflLaneSample, const F: usize>(
-    (policy, resolved): (SimdPolicy, ResolvedBackend),
+    (_, resolved): (SimdPolicy, ResolvedBackend),
     frame: &CurrentFrameWorkspace<T>,
     block: CflBlock,
     filter: usize,
@@ -78,7 +79,7 @@ fn gather<T: ReconSample + CflLaneSample, const F: usize>(
     let planes = [(PlaneId::U, coeffs.view(&[]), neighbours)];
     let len = width * (height + 1) + 8;
     let descriptor = format!(
-        r#"{{"version":1,"parity":true,"operation":"cfl-luma-gather","pixel_format":"{format:?}","filter":{filter},"bit_depth":{},"sample_bytes":{},"source_shape":[{},{}],"source_stride":{},"coordinates":[{x},{y}],"shape":[{width},{height}],"above":{above},"left":{left},"scratch_len":{len},"guard":{GUARD},"sb_mib":{}}}"#,
+        r#"{{"version":1,"parity":true,"operation":"cfl-luma-gather","timed_work":"gather-pipeline","pixel_format":"{format:?}","filter":{filter},"bit_depth":{},"sample_bytes":{},"source_shape":[{},{}],"source_stride":{},"coordinates":[{x},{y}],"shape":[{width},{height}],"above":{above},"left":{left},"scratch_len":{len},"guard":{GUARD},"sb_mib":{}}}"#,
         bit_depth.bits(),
         size_of::<T>(),
         plane.storage_size().width(),
@@ -87,20 +88,11 @@ fn gather<T: ReconSample + CflLaneSample, const F: usize>(
         block.sb_mib,
     );
     let backend = resolved.backend();
-    let fixture = Fixture {
-        workload_id: &label,
-        descriptor: &descriptor,
-        input_fingerprint: fingerprint(
-            descriptor
-                .bytes()
-                .chain(input.iter().flat_map(|x| x.to_u16().to_le_bytes())),
-        ),
-        requested_policy: policy.as_str(),
-        resolved_backend: resolved.name(),
-        implementation: "cfl.gather-pipeline",
-        source: KernelSource::Composite,
-        production_dispatch: true,
-    };
+    let input_fingerprint = fingerprint(
+        descriptor
+            .bytes()
+            .chain(input.iter().flat_map(|x| x.to_u16().to_le_bytes())),
+    );
     let mut state = (
         CflLumaEdges {
             above: [GUARD; MAX_CFL_AXIS],
@@ -109,18 +101,18 @@ fn gather<T: ReconSample + CflLaneSample, const F: usize>(
         vec![GUARD; len],
     );
     splot_core::with_simd!(backend, simd => {
-        checked_case(
-            &label, &fixture, &mut state,
+        check_kernel(
+            &label, &descriptor, input_fingerprint, ("cfl.gather-pipeline", KernelSource::Composite, true), &mut state,
             |(edges, scratch)| edges.gather(backend, simd, &luma, &planes, block, scratch).unwrap(),
-            |(edges, scratch), start| check_gather(&label, &luma, block, edges, scratch, start),
+            |(edges, scratch), start| check_gather(&label, frame, (block, filter), edges, scratch, start),
         );
     });
 }
 
-fn check_gather<P: CflLaneSample, const F: usize>(
+fn check_gather<T: ReconSample>(
     label: &str,
-    luma: &CflLuma<'_, P, F>,
-    block: CflBlock,
+    frame: &CurrentFrameWorkspace<T>,
+    (block, filter): (CflBlock, usize),
     edges: &CflLumaEdges,
     ac: &[i16],
     start: usize,
@@ -133,8 +125,40 @@ fn check_gather<P: CflLaneSample, const F: usize>(
         sb_mib,
         ..
     } = block;
-    let max_x = luma.plane.width - 1;
-    let max_y = luma.plane.height - 1;
+    let format = frame.info().pixel_format();
+    let plane = frame.plane(PlaneId::Y).unwrap();
+    let (sub_x, sub_y) = (format.subsampling_x(), format.subsampling_y());
+    let max_x = plane.storage_size().width() - 1;
+    let max_y = plane.storage_size().height() - 1;
+    let weights = match format {
+        PixelFormat::Yuv420 => CFL_FILTERS_420[filter],
+        PixelFormat::Yuv422 => [[0; 3], CFL_FILTERS_422[filter], [0; 3]],
+        _ => [[0; 3], [0, 8, 0], [0; 3]],
+    };
+    let coordinate =
+        |value: usize, shift: u8, max: usize| (value << shift).min(max & !((1 << shift) - 1));
+    let sample = |cx, cy, clamp_x, clamp_y, minimum_y| -> i16 {
+        let lx = coordinate(cx, sub_x, max_x);
+        let ly = coordinate(cy, sub_y, max_y);
+        let left = if clamp_x { lx } else { lx.saturating_sub(1) };
+        let top = if clamp_y { ly } else { ly.saturating_sub(1) };
+        let columns = [left, lx, (lx + 1).min(max_x)];
+        let rows = [top, ly, (ly + 1).min(max_y)];
+        rows.into_iter()
+            .zip(weights)
+            .map(|(row, weights)| {
+                let row = row.max(minimum_y).min(max_y);
+                columns
+                    .into_iter()
+                    .zip(weights)
+                    .map(|(col, weight)| {
+                        let value = plane.samples()[row * plane.stride_samples() + col].to_u16();
+                        i32::from(value) * weight
+                    })
+                    .sum::<i32>()
+            })
+            .sum::<i32>() as i16
+    };
     assert!(
         start == 0 || (start == width && y > 0),
         "{label} offset {start}"
@@ -142,28 +166,30 @@ fn check_gather<P: CflLaneSample, const F: usize>(
     let mut above = [GUARD; MAX_CFL_AXIS];
     let mut left = [GUARD; MAX_CFL_AXIS];
     if y > 0 {
-        let min_y = cfl_above_min_luma_ref_y(y, sb_mib, luma.pixel_format);
-        let rows = luma.row(y - 1, false, min_y).unwrap();
+        let sb_height = sb_mib * 4;
+        let min_y = (((y << sub_y) / sb_height) * sb_height).saturating_sub(1);
         for (col, value) in above[..width].iter_mut().enumerate() {
-            *value = luma.q3(&rows, x + col, col == 0) as i16;
+            *value = sample(x + col, y - 1, col == 0, false, min_y);
         }
     }
     for (row, actual) in ac[start..][..width * height]
         .chunks_exact(width)
         .enumerate()
     {
-        let ly = clamped_cfl_luma_coordinate(y + row, luma.sub_y, max_y);
-        let rows = luma
-            .row(y + row, row == 0 || ly.is_multiple_of(64), None)
-            .unwrap();
+        let ly = coordinate(y + row, sub_y, max_y);
         for (col, &value) in actual.iter().enumerate() {
-            let lx = clamped_cfl_luma_coordinate(x + col, luma.sub_x, max_x);
-            let expected = luma.q3(&rows, x + col, col == 0 || lx.is_multiple_of(64));
-            assert_eq!(i32::from(value), expected, "{label} luma ({col}, {row})");
+            let lx = coordinate(x + col, sub_x, max_x);
+            let expected = sample(
+                x + col,
+                y + row,
+                col == 0 || lx.is_multiple_of(64),
+                row == 0 || ly.is_multiple_of(64),
+                0,
+            );
+            assert_eq!(value, expected, "{label} luma ({col}, {row})");
         }
         if x > 0 {
-            let rows = luma.row(y + row, row == 0, None).unwrap();
-            left[row] = luma.q3(&rows, x - 1, false) as i16;
+            left[row] = sample(x - 1, y + row, false, row == 0, 0);
         }
     }
     assert_eq!(edges.above, above, "{label} above edge");
@@ -178,7 +204,7 @@ fn check_gather<P: CflLaneSample, const F: usize>(
 }
 
 pub(super) fn model_case<T: ReconSample>(depth: BitDepth) {
-    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let (_, resolved) = crate::kernel_backend::policy_and_backend();
     let backend = resolved.backend();
     let mask = depth.max_sample();
     let line = |seed: u16| -> [T; 16] {
@@ -210,22 +236,14 @@ pub(super) fn model_case<T: ReconSample>(depth: BitDepth) {
             )
             .chain(u.iter().chain(&v).flat_map(|x| x.to_u16().to_le_bytes())),
     );
-    let fixture = Fixture {
-        workload_id: &label,
-        descriptor: &descriptor,
-        input_fingerprint,
-        requested_policy: policy.as_str(),
-        resolved_backend: resolved.name(),
-        implementation: "cfl.models.dc-and-alpha",
-        source: KernelSource::Composite,
-        production_dispatch: true,
-    };
     let expected = planes
         .map(|plane| scalar_models(&edges, Some(plane), Some(plane), block, neighbours, true).1);
     let initial = (edges.above, edges.left);
-    checked_case(
+    check_kernel(
         &label,
-        &fixture,
+        &descriptor,
+        input_fingerprint,
+        ("cfl.models.dc-and-alpha", KernelSource::Composite, true),
         &mut edges,
         |edges| {
             edges

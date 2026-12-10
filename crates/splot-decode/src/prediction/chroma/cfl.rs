@@ -604,6 +604,7 @@ enum CflBlockKernel {
 }
 
 impl CflBlockKernel {
+    #[inline]
     fn select<T: ReconSample>(backend: SimdBackend, model: [i32; 4], length: usize) -> Self {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if (T::MAX_VALUE > 255 || model[3] == 255)
@@ -618,6 +619,7 @@ impl CflBlockKernel {
         Self::Rows(backend)
     }
 
+    #[inline]
     fn apply<T: ReconSample>(
         self,
         model: [i32; 4],
@@ -672,6 +674,7 @@ enum CflPairKernel {
 }
 
 impl CflPairKernel {
+    #[inline]
     fn select<T: ReconSample>(
         backend: SimdBackend,
         models: [[i32; 4]; 2],
@@ -705,6 +708,7 @@ impl CflPairKernel {
         Self::Blocks(backend)
     }
 
+    #[inline]
     fn apply<T: ReconSample>(
         self,
         models: [[i32; 4]; 2],
@@ -1999,6 +2003,14 @@ const fn cfl_filter_index(cfl_ds_filter_index: u8) -> Option<usize> {
         2 => Some(2),
         _ => None,
     }
+}
+
+#[cfg(test)]
+pub(super) fn lcg(state: &mut u64) -> usize {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    (*state >> 33) as usize
 }
 
 #[cfg(test)]

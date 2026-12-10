@@ -1,11 +1,46 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::{CflBlockKernel, CflPairKernel, ReconSample, cfl_predict};
+use super::{
+    CflBlockKernel, CflPairKernel, ReconSample, cfl_predict, cfl_predict_block, cfl_predict_rows,
+};
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use super::{cfl_predict_pair_u8, cfl_predict_pair_u16, cfl_predict_u8, cfl_predict_u16};
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
 use splot_core::simd::{ResolvedBackend, SimdPolicy};
 
 const GUARD: u16 = 165;
+
+fn check<T: ReconSample, const N: usize>(
+    label: &str,
+    fixture: &Fixture<'_>,
+    mut outputs: [&mut [T]; N],
+    reference: [&[u16]; N],
+    mut run: impl FnMut([&mut [T]; N]),
+) {
+    checked_case(
+        label,
+        fixture,
+        &mut outputs,
+        |outputs| {
+            run(outputs.each_mut().map(|output| {
+                let len = output.len();
+                &mut output[1..len - 1]
+            }))
+        },
+        |outputs, ()| {
+            for (got, want) in outputs.iter().zip(reference) {
+                assert_eq!(got.len(), want.len());
+                assert!(
+                    got.iter()
+                        .zip(want)
+                        .all(|(sample, value)| sample.to_u16() == *value),
+                    "Check CfL prediction and guards for {label}",
+                );
+            }
+        },
+    );
+}
 
 pub(super) fn run<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBackend), max: i32) {
     let backend = resolved.backend();
@@ -65,15 +100,6 @@ pub(super) fn run<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBacke
             size_of::<T>(),
             (max as u32).count_ones()
         );
-        let check = |got: &[T], want: &[u16]| {
-            assert_eq!(got.len(), want.len());
-            assert!(
-                got.iter()
-                    .zip(want)
-                    .all(|(sample, value)| sample.to_u16() == *value)
-            );
-        };
-
         let selected = CflBlockKernel::select::<T>(backend, models[0], luma.len());
         let workload = format!("cfl/single/{max}/{shape}");
         let descriptor = format!(
@@ -88,7 +114,9 @@ pub(super) fn run<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBacke
         );
         let single = |label: &str, kernel| {
             let (kind, source) = match kernel {
-                CflBlockKernel::Rows(_) => ("rows", KernelSource::GenericSimd(isa)),
+                CflBlockKernel::Rows(level) => {
+                    ("rows", KernelSource::generic(level.kind().as_str()))
+                }
                 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
                 CflBlockKernel::Native(_) => ("native", KernelSource::NativeSimd(isa)),
             };
@@ -103,17 +131,35 @@ pub(super) fn run<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBacke
                 source,
                 production_dispatch: false,
             };
-            checked_case(
-                label,
-                &fixture,
-                &mut initial[0].clone(),
-                |output| {
-                    kernel
-                        .apply(models[0], &luma, width, &mut output[1..len - 1], stride)
-                        .unwrap()
-                },
-                |output, ()| check(output, &reference[0]),
-            );
+            let mut output = initial[0].clone();
+            let want: [&[u16]; 1] = [&reference[0]];
+            match kernel {
+                CflBlockKernel::Rows(level) => splot_core::with_simd!(level, simd => {
+                    if let Some(out) = T::u16_slice_mut(&mut output) {
+                        check(label, &fixture, [out], want, |[out]| {
+                            cfl_predict_rows(simd, models[0], &luma, width, out, stride);
+                        });
+                    } else {
+                        let out = T::u8_slice_mut(&mut output).unwrap();
+                        check(label, &fixture, [out], want, |[out]| {
+                            cfl_predict_rows(simd, models[0], &luma, width, out, stride);
+                        });
+                    }
+                }),
+                #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                CflBlockKernel::Native(token) => {
+                    if let Some(out) = T::u16_slice_mut(&mut output) {
+                        check(label, &fixture, [out], want, |[out]| {
+                            cfl_predict_u16(token, models[0], &luma, width, out, stride);
+                        });
+                    } else {
+                        let out = T::u8_slice_mut(&mut output).unwrap();
+                        check(label, &fixture, [out], want, |[out]| {
+                            cfl_predict_u8(token, models[0], &luma, width, out, stride);
+                        });
+                    }
+                }
+            }
         };
         single(&workload, selected);
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -155,26 +201,30 @@ pub(super) fn run<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBacke
                 source,
                 production_dispatch: false,
             };
-            checked_case(
-                label,
-                &fixture,
-                &mut initial.clone(),
-                |[u, v]| {
-                    kernel
-                        .apply(
-                            models,
-                            &luma,
-                            width,
-                            [(&mut u[1..len - 1], stride), (&mut v[1..len - 1], stride)],
-                        )
-                        .unwrap()
-                },
-                |output, ()| {
-                    for (got, want) in output.iter().zip(&reference) {
-                        check(got, want);
+            let [mut u, mut v] = initial.clone();
+            let want = reference.each_ref().map(Vec::as_slice);
+            match kernel {
+                CflPairKernel::Blocks(level) => {
+                    check(label, &fixture, [&mut u, &mut v], want, |[u, v]| {
+                        cfl_predict_block(level, models[0], &luma, width, u, stride).unwrap();
+                        cfl_predict_block(level, models[1], &luma, width, v, stride).unwrap();
+                    });
+                }
+                #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                CflPairKernel::Native(token) => {
+                    if let (Some(u), Some(v)) = (T::u16_slice_mut(&mut u), T::u16_slice_mut(&mut v))
+                    {
+                        check(label, &fixture, [u, v], want, |out| {
+                            cfl_predict_pair_u16(token, models, &luma, width, out, [stride; 2]);
+                        });
+                    } else {
+                        let outputs = [&mut u, &mut v].map(|out| T::u8_slice_mut(out).unwrap());
+                        check(label, &fixture, outputs, want, |out| {
+                            cfl_predict_pair_u8(token, models, &luma, width, out, [stride; 2]);
+                        });
                     }
-                },
-            );
+                }
+            }
         };
         pair(&workload, selected);
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
