@@ -282,9 +282,36 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
             8 * size_of::<T>(),
         );
         let guard = T::try_from_u16(7).unwrap();
+        let verify_init = || {
+            let mut out: SegmentOutput<T> = ([guard; 320], [guard; 80], [guard; 80]);
+            if std::env::var_os("SPLOT_KERNEL_VERIFY").is_some() {
+                let (ey, eu, ev) =
+                    reference_segment(words.each_ref().map(Vec::as_slice), &strengths, blocks);
+                for (b, block) in blocks.into_iter().enumerate() {
+                    if block.luma {
+                        for r in 0..8 {
+                            for c in 0..8 {
+                                let at = r * 40 + 8 * b + c;
+                                out.0[at] = T::try_from_u16(ey[at] ^ 1).unwrap();
+                            }
+                        }
+                    }
+                    if block.chroma {
+                        for r in 0..4 {
+                            for c in 0..4 {
+                                let at = r * 20 + 4 * b + c;
+                                out.1[at] = T::try_from_u16(eu[at] ^ 1).unwrap();
+                                out.2[at] = T::try_from_u16(ev[at] ^ 1).unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
         macro_rules! register {
             ($simd:ident, $quads:expr, $bounds:expr, $name:literal, $isa:expr, $source:expr) => {{
-                let mut out: SegmentOutput<T> = ([guard; 320], [guard; 80], [guard; 80]);
+                let mut out = verify_init();
                 let alias = (mask == "all" && selected_route(backend, $name)).then(|| {
                     match (depth, PACKED, spread) {
                         (8, true, _) => format!("recon/cdef_segment_bytes/32x8/{depth}bit"),

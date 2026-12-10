@@ -215,6 +215,8 @@ def read_catalogs(paths, suites, declarations=None):
                 origin["affinity_cpus"] = source["affinity_cpus"]
             selectors = set()
             for row in catalog["cases"]:
+                if isinstance(row, dict) and "producer" in row:
+                    raise ValueError("Unexpected nested producer metadata in catalog case.")
                 validate_identity(row)
                 validate_catalog_isa(row, source["target"])
                 validate_declared_rows([row], declarations, default_target=source["target"])

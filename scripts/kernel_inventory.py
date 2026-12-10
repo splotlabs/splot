@@ -290,6 +290,10 @@ def evaluate_runnable(decl, producer, resolved_backend):
 
 def _producer_key(row):
     producer = row.get("producer") or {}
+    host_features = producer.get("host_features")
+    features_key = None if host_features is None else tuple(sorted(host_features.items()))
+    affinity = producer.get("affinity_cpus")
+    affinity_key = None if affinity is None else tuple(affinity)
     return (
         row.get("suite") or "unknown",
         producer.get("target") or "unknown",
@@ -298,6 +302,8 @@ def _producer_key(row):
         producer.get("profile") or "unknown",
         row.get("requested_policy") or "unknown",
         row.get("resolved_backend") or "unknown",
+        features_key,
+        affinity_key,
     )
 
 
@@ -326,10 +332,10 @@ def build_inventory(rows, declarations, *, verified_rows=()):
         by_producer.setdefault(key, []).append(row)
 
     entries = []
-    for key in sorted(by_producer):
+    for key in sorted(by_producer, key=lambda item: tuple("" if v is None else str(v) for v in item)):
         group = by_producer[key]
         producer = group[0].get("producer") or {}
-        suite, target, binary, cpu, profile, requested_policy, resolved_backend = key
+        suite, target, binary, cpu, profile, requested_policy, resolved_backend, _, _ = key
         for decl in declarations:
             if suite != "unknown" and decl["suite"] != suite:
                 continue
@@ -366,6 +372,17 @@ def build_inventory(rows, declarations, *, verified_rows=()):
                 coverage = "missing"
             else:
                 coverage = "unknown"
+            producer_out = {
+                "target": target,
+                "binary_sha256": binary,
+                "cpu": list(cpu),
+                "profile": profile,
+                "requested_policy": requested_policy,
+                "resolved_backend": resolved_backend,
+                "host_features": producer.get("host_features"),
+            }
+            if "affinity_cpus" in producer:
+                producer_out["affinity_cpus"] = producer["affinity_cpus"]
             entries.append({
                 "suite": decl["suite"],
                 "operation": op,
@@ -373,15 +390,7 @@ def build_inventory(rows, declarations, *, verified_rows=()):
                 "target": decl["target"],
                 "required_features": decl["required_features"],
                 "constraints": decl["constraints"],
-                "producer": {
-                    "target": target,
-                    "binary_sha256": binary,
-                    "cpu": list(cpu),
-                    "profile": profile,
-                    "requested_policy": requested_policy,
-                    "resolved_backend": resolved_backend,
-                    "host_features": producer.get("host_features"),
-                },
+                "producer": producer_out,
                 "compiled": compiled,
                 "runnable": runnable,
                 "coverage": coverage,

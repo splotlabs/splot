@@ -8,7 +8,9 @@ use super::*;
 #[path = "oracle.rs"]
 mod oracle;
 
-use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
+use crate::kernel_timing::{
+    Fixture, KernelSource, fingerprint, measure_case, selected_case, verify_case,
+};
 use crate::restoration_test_pattern::pattern_plane;
 use oracle::{
     classify_params, scalar_classify_grid, scalar_filter_block, scalar_skip_sum, skip_run,
@@ -181,7 +183,7 @@ fn kernel_timing_pc_wiener_rows() {
     );
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = backend.avx2_token() {
-        checked_case(
+        crate::kernel_timing::checked_case(
             &format!("{WORK}/packed"),
             &fixture,
             &mut [GUARD; H * STRIDE + 2],
@@ -256,14 +258,22 @@ fn time_skip_sums(
     run(&mut scratch);
     let capacity = scratch.capacity();
     scratch.fill(GUARD);
-    checked_case(&label, &fixture, &mut scratch, run, |scratch, suffix| {
-        assert_eq!(scratch.capacity(), capacity);
-        assert_eq!(suffix, stride * cells);
+    if verify_case(&label, &fixture, || {
+        let sums = tx_skip::window_sums(
+            backend,
+            params,
+            cells,
+            cells,
+            true,
+            &mut |run| Ok(skip_run(&skip, skip_stride, run)),
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(sums.len(), stride * cells);
         let fetched = PcWienerClassifyParams {
             block_end_x: w,
             ..*params
         };
-        let sums = &scratch[scratch.len() - suffix..];
         for (i, &sum) in sums.iter().enumerate() {
             let column = i % stride;
             let row = i / stride;
@@ -275,6 +285,12 @@ fn time_skip_sums(
                 "cell {column}, {row}"
             );
         }
+        assert_eq!(scratch.capacity(), capacity);
+    }) {
+        return;
+    }
+    measure_case(&label, &fixture, || {
+        std::hint::black_box(run(std::hint::black_box(&mut scratch)));
     });
 }
 

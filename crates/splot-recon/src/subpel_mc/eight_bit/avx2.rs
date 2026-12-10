@@ -957,23 +957,23 @@ mod tests {
         let Some(token) = crate::test_backend().avx2_token() else {
             return;
         };
-        let (src_w, src_h) = (15usize, 24usize);
+        let (src_w, src_h) = (12usize, 16usize);
         let input: Vec<u8> = (0..src_w * src_h)
             .map(|i| ((i * 73 + (i / src_w) * 29) & 0xff) as u8)
             .collect();
         let words: Vec<u16> = input.iter().copied().map(u16::from).collect();
         let mut params = full_pel_params(
-            InterpolationFilter::EightTap,
-            8,
-            8,
+            InterpolationFilter::Bilinear,
+            4,
+            4,
             3,
-            8,
+            4,
             src_w as i32,
             src_h as i32,
         );
         params.start_x += 320;
         params.start_y += 640;
-        let window = Window::new(params.interp, 8, 8, [params.start_x, params.start_y]);
+        let window = Window::new(params.interp, 4, 4, [params.start_x, params.start_y]);
         let origin = window
             .origin(
                 [src_w, src_w, src_h, input.len()],
@@ -982,14 +982,14 @@ mod tests {
             .unwrap();
         let block = window.block(&input, src_w, origin);
         assert!(admits_put_cell(&block));
-        let mut cell_out = [0xa5u8; 64];
-        assert!(!put_cell(token, &block, &mut cell_out, 8));
+        let mut cell_out = [0xa5u8; 16];
+        assert!(!put_cell(token, &block, &mut cell_out, 4));
         assert_eq!(
-            selected_byte_put(token, &block, 8).map(|entry| entry.id),
+            selected_byte_put(token, &block, 4).map(|entry| entry.id),
             Some("subpel.byte-put.strips.avx2")
         );
-        let mut out = [0xa5u8; 64];
-        assert!(put(token, &block, &mut out, 8));
+        let mut out = [0xa5u8; 16];
+        assert!(put(token, &block, &mut out, 4));
         let expected: Vec<u8> = reference_subpel(&words, src_w, src_h, &params)
             .into_iter()
             .map(|v| u8::try_from(v).unwrap())

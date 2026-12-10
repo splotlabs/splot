@@ -187,7 +187,7 @@ def main():
     suites = {name: test for name, test in SUITES.items() if name in targets}
     def build(targets):
         command = build_command(args.profile, targets)
-        if args.snapshot:
+        if args.snapshot or args.inventory:
             command.extend(["--target", source["target"]])
         records = subprocess.check_output(command, cwd=root, text=True)
         return executables(records, targets, source["artifacts"]) if args.snapshot else executables(records, targets)
@@ -289,6 +289,7 @@ def main():
                         "profile": source["profile"],
                         "host_features": source.get("host_features"),
                         "binary_sha256": source["binaries"][row["suite"]],
+                        **({"affinity_cpus": source["affinity_cpus"]} if "affinity_cpus" in source else {}),
                     },
                 }
                 for row in catalog

@@ -190,7 +190,7 @@ mod selection {
                 variant: "usdot",
                 isa: "neon+dotprod+i8mm",
                 features: ["neon", "dotprod", "i8mm"],
-                constraints: "horizontal filtered byte motion; w>=8 strips or w>=16 compound",
+                constraints: "direct: horizontal filtered w>=8; production prefers w>=8 strips/programs, w>=16 compound, 8x8 2d windows",
                 method: usdot,
             },
         ]

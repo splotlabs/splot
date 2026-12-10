@@ -354,11 +354,98 @@ class KernelInventoryTest(unittest.TestCase):
             self.assertEqual(by_id["subpel.byte-put.cell.avx2"]["coverage"], "covered")
             self.assertEqual(by_id["subpel.byte-put.strips.avx2"]["coverage"], "missing")
 
-            # Tamper body ID to an ARM declared body while keeping x86 ISA -> must still reject.
+            # Tamper body ID to an ARM declared body while keeping x86 ISA -> must still reject,
+            # even if a forged nested producer field is injected into the case.
             catalog["cases"][0]["implementation"] = "subpel.byte.neon.sdot"
             path.write_text(json.dumps(catalog))
             with self.assertRaisesRegex(ValueError, "subpel.byte.neon.sdot.*x86_64-unknown-linux-gnu"):
                 list(read_catalogs([path], {"splot_recon"}))
+            catalog["cases"][0]["producer"] = {"target": "aarch64-apple-darwin"}
+            path.write_text(json.dumps(catalog))
+            with self.assertRaisesRegex(ValueError, "nested producer metadata"):
+                list(read_catalogs([path], {"splot_recon"}))
+
+    def test_distinct_host_features_and_affinity_stay_separate_regardless_of_order(self):
+        arm = "aarch64-unknown-linux-gnu"
+        binary = "9" * 64
+        with_i8mm = _row(
+            "subpel/8/16x16/horizontal/byte-put/sdot",
+            "subpel/8/16x16/horizontal/byte-put",
+            "subpel.byte.neon.sdot",
+            target=arm,
+            binary=binary,
+            isa="neon+dotprod",
+            backend="neon",
+            host_features={"neon": True, "dotprod": True, "i8mm": True},
+        )
+        with_i8mm["producer"]["affinity_cpus"] = [0, 1]
+        without_i8mm = _row(
+            "subpel/8/16x16/horizontal/byte-put/sdot",
+            "subpel/8/16x16/horizontal/byte-put",
+            "subpel.byte.neon.sdot",
+            target=arm,
+            binary=binary,
+            isa="neon+dotprod",
+            backend="neon",
+            host_features={"neon": True, "dotprod": True, "i8mm": False},
+        )
+        without_i8mm["producer"]["affinity_cpus"] = [2, 3]
+        for order in ([with_i8mm, without_i8mm], [without_i8mm, with_i8mm]):
+            usdot = [
+                e for e in build_inventory(order, self.declarations)
+                if e["body_id"] == "subpel.byte.neon.usdot"
+            ]
+            self.assertEqual(len(usdot), 2)
+            by_i8mm = {e["producer"]["host_features"]["i8mm"]: e for e in usdot}
+            self.assertEqual(by_i8mm[True]["coverage"], "missing")
+            self.assertEqual(by_i8mm[True]["producer"]["affinity_cpus"], [0, 1])
+            self.assertEqual(by_i8mm[False]["coverage"], "not-runnable")
+            self.assertEqual(by_i8mm[False]["producer"]["affinity_cpus"], [2, 3])
+
+    def test_live_inventory_builds_with_explicit_native_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "splot_recon"
+            binary.write_bytes(b"bin")
+            main = runpy.run_path(str(ROOT / "scripts/kernel-suite.py"))["main"]
+            args = ["kernel-suite.py", "list", "--inventory", "--suite", "splot_recon", "--json"]
+            seen_commands = []
+
+            def fake_check_output(cmd, **_kwargs):
+                seen_commands.append(cmd)
+                return json.dumps({
+                    "reason": "compiler-artifact",
+                    "executable": str(binary),
+                    "target": {"name": "splot_recon"},
+                    "profile": {"test": True},
+                })
+
+            row = catalog_case(
+                "subpel/8/16x16/horizontal/byte-put/mla",
+                "subpel.byte.neon.mla",
+                workload_id="subpel/8/16x16/horizontal/byte-put",
+                resolved_backend="neon",
+                implementation_kind="native-simd",
+                implementation_isa="neon",
+            )
+            source = {
+                "target": "aarch64-apple-darwin",
+                "cpu": ["Apple"],
+                "rustc": "rustc 1.100.0",
+                "host_features": {"neon": True, "dotprod": False, "i8mm": False},
+            }
+            stream = io.StringIO()
+            with (
+                patch.object(sys, "argv", args),
+                patch("subprocess.check_output", side_effect=fake_check_output),
+                patch("kernel_catalog.host_info", return_value=source),
+                patch.dict(main.__globals__, run_suite=lambda *_a, **_kw: [row]),
+                contextlib.redirect_stdout(stream),
+            ):
+                main()
+            self.assertEqual(len(seen_commands), 1)
+            self.assertIn("--target", seen_commands[0])
+            idx = seen_commands[0].index("--target")
+            self.assertEqual(seen_commands[0][idx + 1], "aarch64-apple-darwin")
 
     def test_adding_one_rust_declaration_surfaces_without_cli_edits(self):
         with tempfile.TemporaryDirectory() as directory:
