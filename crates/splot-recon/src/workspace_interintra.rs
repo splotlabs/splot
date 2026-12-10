@@ -693,8 +693,7 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             rows,
             (stride, width),
             (alpha, beta, max_sample),
-        );
-        Ok(())
+        )
     }
 }
 
