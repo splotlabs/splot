@@ -3,32 +3,41 @@
 
 use super::{palette_kernel, *};
 use crate::intra_basic::{IntraPaethEdges, paeth_kernel, predict_intra_paeth_rect_into_with};
+#[cfg(target_arch = "x86_64")]
+use crate::intra_smooth::smooth_avx2_token;
+use crate::intra_smooth::{
+    IntraSmoothEdges, IntraSmoothMode, predict_intra_smooth_rect_into_with, predict_smooth_sample,
+};
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
 use crate::wide_kernels::PredictionKernel;
 use splot_core::simd::{ResolvedBackend, SimdPolicy};
 
 const GUARD: u16 = 165;
 
-fn case<T: ReconSample, R: PartialEq + core::fmt::Debug>(
-    (policy, resolved): (SimdPolicy, ResolvedBackend),
-    label: &str,
-    descriptor: &str,
-    kernel: PredictionKernel,
-    input: impl IntoIterator<Item = u16>,
-    (expected, result): (&[u16], R),
-    run: impl FnMut(&mut [T]) -> R,
-) {
+fn table_source(kernel: PredictionKernel) -> (&'static str, KernelSource<'static>) {
     #[cfg(not(target_arch = "x86_64"))]
-    let PredictionKernel::Generic(backend) = kernel;
-    #[cfg(not(target_arch = "x86_64"))]
-    let (path, source) = ("fearless", KernelSource::generic(backend.kind().as_str()));
+    {
+        let PredictionKernel::Generic(backend) = kernel;
+        ("fearless", KernelSource::generic(backend.kind().as_str()))
+    }
     #[cfg(target_arch = "x86_64")]
-    let (path, source) = match kernel {
+    match kernel {
         PredictionKernel::Generic(backend) => {
             ("fearless", KernelSource::generic(backend.kind().as_str()))
         }
         PredictionKernel::Wide(_) => ("wide-table", KernelSource::NativeSimd("avx512")),
-    };
+    }
+}
+
+fn case<T: ReconSample, R: PartialEq + core::fmt::Debug>(
+    (policy, resolved): (SimdPolicy, ResolvedBackend),
+    label: &str,
+    descriptor: &str,
+    (path, source): (&str, KernelSource<'_>),
+    input: impl IntoIterator<Item = u16>,
+    (expected, result): (&[u16], R),
+    run: impl FnMut(&mut [T]) -> R,
+) {
     let operation = label.split('/').nth(1).unwrap();
     let implementation = format!("{operation}.{}.{path}", T::TYPE_NAME);
     let initial: Vec<_> = expected
@@ -71,6 +80,66 @@ fn case<T: ReconSample, R: PartialEq + core::fmt::Debug>(
             );
         },
     );
+}
+
+fn smooth<T: ReconSample>(
+    selection @ (_, resolved): (SimdPolicy, ResolvedBackend),
+    depth: BitDepth,
+    size: IntraRectBlockSize,
+    input: &[u16],
+) {
+    let (width, height) = (size.width(), size.height());
+    let backend = resolved.backend();
+    let route = ("fearless", KernelSource::generic(backend.kind().as_str()));
+    #[cfg(target_arch = "x86_64")]
+    let route = if smooth_avx2_token::<T>(backend).is_some() {
+        ("byte", KernelSource::NativeSimd("avx2"))
+    } else {
+        route
+    };
+    let [left, above] = [&input[..=height], &input[height..=height + width]].map(|edge| {
+        edge.iter()
+            .map(|&v| T::try_from_u16(v).unwrap())
+            .collect::<Vec<_>>()
+    });
+    let edges = IntraSmoothEdges::new(&left, &above);
+    let modes = [
+        ("smooth", IntraSmoothMode::Smooth),
+        ("smooth_h", IntraSmoothMode::SmoothHorizontal),
+        ("smooth_v", IntraSmoothMode::SmoothVertical),
+    ];
+    let n = width * height;
+    for &(name, mode) in &modes[..if width == 16 { modes.len() } else { 1 }] {
+        let label = format!("recon/{name}/{}bit/{width}x{height}", depth.bits());
+        let descriptor = format!(
+            r#"{{"version":1,"parity":true,"operation":"smooth","mode":"{mode:?}","bit_depth":{},"sample_bytes":{},"shape":[{width},{height}],"stride":{width},"offset":1,"guard":{GUARD},"active_seed":"expected-xor-1","timed_work":"production-entry"}}"#,
+            depth.bits(),
+            size_of::<T>(),
+        );
+        let mut reference = vec![GUARD; n + 2];
+        for (i, dst) in reference[1..=n].iter_mut().enumerate() {
+            *dst = predict_smooth_sample(depth, size, mode, edges, i / width, i % width)
+                .unwrap()
+                .to_u16();
+        }
+        case::<T, _>(
+            selection,
+            &label,
+            &descriptor,
+            route,
+            input[..=height]
+                .iter()
+                .chain(&input[height..=height + width])
+                .copied(),
+            (&reference, ()),
+            |output| {
+                predict_intra_smooth_rect_into_with(
+                    backend, depth, size, mode, edges, output, width,
+                )
+                .unwrap()
+            },
+        );
+    }
 }
 
 fn run<T: ReconSample>(selection @ (_, resolved): (SimdPolicy, ResolvedBackend), depth: BitDepth) {
@@ -119,7 +188,7 @@ fn run<T: ReconSample>(selection @ (_, resolved): (SimdPolicy, ResolvedBackend),
                 selection,
                 &label,
                 &descriptor,
-                paeth_kernel(backend, kernels, size),
+                table_source(paeth_kernel(backend, kernels, size)),
                 input[..width + height]
                     .iter()
                     .copied()
@@ -140,6 +209,10 @@ fn run<T: ReconSample>(selection @ (_, resolved): (SimdPolicy, ResolvedBackend),
             );
         }
 
+        if matches!((width, height), (8, 8) | (16, 16)) {
+            smooth::<T>(selection, depth, size, &input);
+        }
+
         if width == height {
             let colors: [u16; 8] = input[..8].try_into().unwrap();
             let map: Vec<_> = input[..n].iter().map(|p| (p & 7) as u8).collect();
@@ -157,7 +230,7 @@ fn run<T: ReconSample>(selection @ (_, resolved): (SimdPolicy, ResolvedBackend),
                 selection,
                 &label,
                 &descriptor,
-                palette_kernel(backend, kernels, map.len()),
+                table_source(palette_kernel(backend, kernels, map.len())),
                 colors.into_iter().chain(map.iter().map(|&x| u16::from(x))),
                 (&reference, *map.iter().max().unwrap()),
                 |output| {

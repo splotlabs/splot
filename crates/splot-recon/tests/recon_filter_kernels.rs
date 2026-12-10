@@ -83,19 +83,6 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
         };
     }
     time!(
-        "smooth",
-        predict_intra_smooth_rect_into_with(
-            backend,
-            depth,
-            size,
-            IntraSmoothMode::Smooth,
-            IntraSmoothEdges::new(&input[..=w], &input[w..=2 * w]),
-            black_box(&mut out),
-            w
-        )
-        .unwrap()
-    );
-    time!(
         "ibp_dc",
         predict_intra_ibp_dc_rect_into_with(
             backend,
