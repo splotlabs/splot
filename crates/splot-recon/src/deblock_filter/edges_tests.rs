@@ -132,6 +132,133 @@ fn kernel_timing_horizontal_run() {
     time_deblock::<false>();
 }
 
+fn edge_bytes(edge: DeblockEdge) -> [u8; 8] {
+    let [q0, q1] = edge.q_thr().to_le_bytes();
+    let [s0, s1] = edge.side().to_le_bytes();
+    [
+        q0,
+        q1,
+        s0,
+        s1,
+        edge.max_width_neg() as u8,
+        edge.max_width_pos() as u8,
+        u8::from(edge.prev_lossless()),
+        u8::from(edge.curr_lossless()),
+    ]
+}
+
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_deblock_edges() {
+    time_edges::<u8>(BitDepth::Eight);
+    time_edges::<u16>(BitDepth::Ten);
+}
+
+fn time_edges<T: ReconSample>(depth: BitDepth) {
+    use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+
+    const STRIDE: usize = 32;
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let backend = resolved.backend();
+    let isa = backend.kind().as_str();
+    let block: [u16; STRIDE * STRIDE] = core::array::from_fn(|i| {
+        let (x, y) = (i % STRIDE, i / STRIDE);
+        ((64 + x / 8 + y / 8 + 4 * usize::from(x >= 8) + 4 * usize::from(y >= 8)) as u16)
+            << (depth.bits() - 8)
+    });
+    let source = block.map(|v| T::try_from_u16(v).unwrap());
+    let edges = |n, p, l, r| DeblockEdge::new(192, 24, n, p, l, r).unwrap();
+    let uniform = [edges(8, 8, false, false); 8];
+    let mixed = [
+        (1, 1),
+        (2, 3),
+        (3, 3),
+        (1, 3),
+        (3, 4),
+        (4, 6),
+        (6, 8),
+        (8, 8),
+    ]
+    .map(|(n, p)| edges(n, p, false, false));
+    let lossless = core::array::from_fn(|i| edges(8, 8, i % 2 == 0, i % 2 == 1));
+    let disabled = [DeblockEdge::NONE; 8];
+    for (direction, across, along) in [("horizontal", STRIDE, 1), ("vertical", 1, STRIDE)] {
+        let call = if across == STRIDE {
+            deblock_horizontal_edges_with
+        } else {
+            deblock_vertical_edges_with
+        };
+        let first = REACH * across;
+        let native = isa == "avx2" && (across == STRIDE || depth == BitDepth::Eight);
+        for (kind, run) in [
+            ("restore", &uniform),
+            ("disabled", &disabled),
+            ("mixed_restore", &mixed),
+            ("lossless_restore", &lossless),
+        ] {
+            let restore = kind != "disabled";
+            let label = format!("recon/deblock_{direction}_{kind}/32/{}bit", depth.bits());
+            let desc = format!(
+                r#"{{"version":1,"parity":true,"bit_depth":{},"storage_bits":{},"stride":{STRIDE},"first":{first},"segments":8,"orientation":"{direction}","case":"{kind}","restore":{restore}}}"#,
+                depth.bits(),
+                size_of::<T>() * 8,
+            );
+            let (implementation, source_kind) = if !restore {
+                ("deblock.disabled".to_owned(), KernelSource::Control)
+            } else if native {
+                (
+                    format!("deblock.{direction}.native.avx2"),
+                    KernelSource::NativeSimd("avx2"),
+                )
+            } else {
+                (
+                    format!("deblock.{direction}.generic.{isa}"),
+                    KernelSource::generic(isa),
+                )
+            };
+            checked_case(
+                &label,
+                &Fixture {
+                    workload_id: &label,
+                    descriptor: &desc,
+                    input_fingerprint: fingerprint(
+                        block
+                            .iter()
+                            .flat_map(|&v| v.to_le_bytes())
+                            .chain(run.iter().copied().flat_map(edge_bytes)),
+                    ),
+                    requested_policy: policy.as_str(),
+                    resolved_backend: resolved.name(),
+                    implementation: &implementation,
+                    source: source_kind,
+                    production_dispatch: true,
+                },
+                &mut { source },
+                |out| {
+                    if restore {
+                        out.copy_from_slice(std::hint::black_box(&source)); // splot-copy-ok: Restore deblock input for each call.
+                    }
+                    call(backend, out, STRIDE, first, run, depth).unwrap();
+                },
+                |out, ()| {
+                    let mut expected = block;
+                    for (i, &edge) in run.iter().enumerate() {
+                        reference(
+                            &mut expected,
+                            first + i * LINES * along,
+                            across,
+                            along,
+                            edge,
+                            depth,
+                        );
+                    }
+                    assert!(out.iter().map(|&v| v.to_u16()).eq(expected));
+                },
+            );
+        }
+    }
+}
+
 fn time_deblock<const VERTICAL: bool>() {
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
 
@@ -180,22 +307,12 @@ fn time_deblock<const VERTICAL: bool>() {
                     depth.bits(),
                 )
             };
-            let hash = fingerprint(original.iter().flat_map(|&n| n.to_le_bytes()).chain(
-                edges.iter().flat_map(|&edge| {
-                    let [q0, q1] = edge.q_thr().to_le_bytes();
-                    let [s0, s1] = edge.side().to_le_bytes();
-                    [
-                        q0,
-                        q1,
-                        s0,
-                        s1,
-                        edge.max_width_neg() as u8,
-                        edge.max_width_pos() as u8,
-                        u8::from(edge.prev_lossless()),
-                        u8::from(edge.curr_lossless()),
-                    ]
-                }),
-            ));
+            let hash = fingerprint(
+                original
+                    .iter()
+                    .flat_map(|&n| n.to_le_bytes())
+                    .chain(edges.iter().copied().flat_map(edge_bytes)),
+            );
             macro_rules! register {
                 ($sample:ty, $name:literal, $id:expr, $source:expr, $work:literal, $want:ident, $run:expr) => {{
                     let src: Vec<_> = original.iter().map(|&v| v as $sample).collect();

@@ -7,6 +7,16 @@ use super::*;
 
 use crate::restoration_test_pattern::pattern_plane;
 
+pub(super) fn reference_luma<T: ReconSample>(
+    out: &mut [T],
+    params: &WienerNsLumaFilter<'_>,
+    rows: &[&[T]],
+) {
+    let r = WIENER_NS_LUMA_TAP_RADIUS as isize;
+    wiener_ns_filter_luma_block(out, params, |x, y| rows[(y + r) as usize][(x + r) as usize])
+        .unwrap();
+}
+
 #[test]
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_wiener_luma() {
@@ -14,7 +24,7 @@ fn kernel_timing_wiener_luma() {
     time_luma::<u16>(BitDepth::Ten);
 }
 
-fn time_luma<T: ReconSample>(depth: BitDepth) {
+fn time_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
 
     const R: usize = WIENER_NS_LUMA_TAP_RADIUS;
@@ -124,15 +134,8 @@ fn time_luma<T: ReconSample>(depth: BitDepth) {
                         subclasses: mixed.then_some(&classes),
                         ..params
                     };
-                    wiener_ns_filter_luma_block(&mut expected, &oracle, |x, y| {
-                        rows[(y + R as isize) as usize][(x + R as isize) as usize]
-                    })
-                    .unwrap();
-                    assert!(
-                        out.iter()
-                            .zip(&expected)
-                            .all(|(&a, &b)| a.to_u16() == b.to_u16())
-                    );
+                    reference_luma(&mut expected, &oracle, rows);
+                    assert_eq!(out, &expected);
                 },
             );
         }
@@ -174,10 +177,7 @@ fn check_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
             };
             let mut ref_out = vec![T::default(); h * stride];
             let mut got_out = vec![T::default(); h * stride];
-            wiener_ns_filter_luma_block(&mut ref_out, &params_uniform, |x, y| {
-                rows[(y + R as isize) as usize][(x + R as isize) as usize]
-            })
-            .unwrap();
+            reference_luma(&mut ref_out, &params_uniform, &rows);
             wiener_ns_filter_luma_block_padded_into(
                 &mut got_out,
                 &params_uniform,
@@ -194,10 +194,7 @@ fn check_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
             };
             ref_out.fill(T::default());
             got_out.fill(T::default());
-            wiener_ns_filter_luma_block(&mut ref_out, &params_cls, |x, y| {
-                rows[(y + R as isize) as usize][(x + R as isize) as usize]
-            })
-            .unwrap();
+            reference_luma(&mut ref_out, &params_cls, &rows);
             wiener_ns_filter_luma_block_padded_into(
                 &mut got_out,
                 &params_cls,

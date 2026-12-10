@@ -924,7 +924,7 @@ fn filter_chroma_padded_simd<O: ChromaOutputSample, T: ReconSample + LumaSimdSou
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = backend.avx2_token()
         && (8..16).contains(&params.width)
-        && filter_chroma_narrow_avx2(token, output, params, chroma, luma_ds, max_sample)
+        && filter_chroma_avx2::<_, _, true>(token, output, params, chroma, luma_ds, max_sample)
     {
         return;
     }
@@ -953,7 +953,7 @@ fn filter_chroma_block<O: ChromaOutputSample, T: ReconSample + LumaSimdSource>(
     }
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
-        return filter_chroma_block_avx2(t, output, params, chroma, luma, max_sample);
+        return filter_chroma_avx2::<_, _, false>(t, output, params, chroma, luma, max_sample);
     }
     let _ = (backend, output, params, chroma, luma, max_sample);
     false
@@ -998,32 +998,7 @@ fn filter_chroma_block_neon<O: ChromaOutputSample, T: LumaSimdSource>(
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn filter_chroma_block_avx2<O: ChromaOutputSample, T: LumaSimdSource>(
-    token: fearless_simd::Avx2,
-    output: &mut [O],
-    params: &WienerNsChromaFilter<'_>,
-    chroma: &[&[T]],
-    luma: &[&[u16]],
-    max_sample: u16,
-) -> bool {
-    let size = (params.width, params.height);
-    let pairs = (
-        &avx2::pair_vectors(token, params.coeffs),
-        params.reads_luma(),
-    );
-    let target = (output, params.output_stride);
-    if let Some(chroma) = T::u8_table(chroma) {
-        return avx2::filter_block(token, target, size, (chroma, luma), pairs, max_sample);
-    }
-    if let Some(chroma) = T::u16_table(chroma) {
-        return avx2::filter_block(token, target, size, (chroma, luma), pairs, max_sample);
-    }
-    false
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn filter_chroma_narrow_avx2<O: ChromaOutputSample, T: LumaSimdSource>(
+fn filter_chroma_avx2<O: ChromaOutputSample, T: LumaSimdSource, const NARROW: bool>(
     token: fearless_simd::Avx2,
     output: &mut [O],
     params: &WienerNsChromaFilter<'_>,
@@ -1032,11 +1007,27 @@ fn filter_chroma_narrow_avx2<O: ChromaOutputSample, T: LumaSimdSource>(
     max_sample: u16,
 ) -> bool {
     let vectors = &avx2::pair_vectors(token, params.coeffs);
+    macro_rules! filter {
+        ($chroma:ident) => {
+            if NARROW {
+                filter_chroma_narrow(token, output, params, $chroma, luma, vectors, max_sample)
+            } else {
+                avx2::filter_block(
+                    token,
+                    (output, params.output_stride),
+                    (params.width, params.height),
+                    ($chroma, luma),
+                    (vectors, params.reads_luma()),
+                    max_sample,
+                )
+            }
+        };
+    }
     if let Some(chroma) = T::u8_table(chroma) {
-        return filter_chroma_narrow(token, output, params, chroma, luma, vectors, max_sample);
+        return filter!(chroma);
     }
     if let Some(chroma) = T::u16_table(chroma) {
-        return filter_chroma_narrow(token, output, params, chroma, luma, vectors, max_sample);
+        return filter!(chroma);
     }
     false
 }

@@ -389,7 +389,7 @@ mod tests {
     fn kernel_timing_wiener_luma_packed_rows() {
         use super::super::{
             WienerNsLumaFilter, WienerNsLumaScratch, filter_luma_cell_groups, prepare_luma_padded,
-            wiener_ns_filter_luma_block,
+            tests::reference_luma,
         };
         use crate::BitDepth;
         use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
@@ -452,10 +452,7 @@ mod tests {
         .unwrap();
         assert!(context.eight_bit);
         let mut expected = [GUARD; H * STRIDE + 2];
-        wiener_ns_filter_luma_block(&mut expected[1..], &filter, |x, y| {
-            rows[(y + R as isize) as usize][(x + R as isize) as usize]
-        })
-        .unwrap();
+        reference_luma(&mut expected[1..], &filter, &rows);
         let hash = fingerprint(
             samples
                 .iter()

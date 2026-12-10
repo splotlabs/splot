@@ -1436,6 +1436,8 @@ fn store_quad<E: Copy>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::oracle::reference_sample;
+    use super::super::tests::{checked_alias, selected_route};
     use super::*;
 
     fn noise(len: usize, seed: u32, value: impl Fn(u32) -> u16) -> Vec<u16> {
@@ -1459,41 +1461,20 @@ mod tests {
         (w, h): (usize, usize),
         filter: &CdefBlockFilter,
     ) -> Vec<u16> {
-        let at = |x: isize, y: isize| CdefTap {
-            value: i32::from(plane[y as usize * stride + x as usize]),
-            available: true,
-        };
-        let mut out = Vec::with_capacity(w * h);
-        for i in 0..h {
-            for j in 0..w {
-                let (px, py) = ((x + j) as isize, (y + i) as isize);
-                let fetch = |dir: usize, k: usize, sign: isize| {
-                    let [dy, dx] = CDEF_DIRECTIONS[dir & 7][k];
-                    at(px + sign * dx as isize, py + sign * dy as isize)
-                };
-                let mut taps = CdefSampleTaps {
-                    center: at(px, py).value,
-                    primary: [[at(px, py); 2]; 2],
-                    secondary: [[[at(px, py); 2]; 2]; 2],
-                };
-                for k in 0..2 {
-                    for (si, sign) in [-1isize, 1].into_iter().enumerate() {
-                        taps.primary[k][si] = fetch(filter.dir, k, sign);
-                        for (di, off) in [6usize, 2].into_iter().enumerate() {
-                            taps.secondary[k][si][di] = fetch(filter.dir + off, k, sign);
+        (0..h)
+            .flat_map(|i| {
+                (0..w).map(move |j| {
+                    reference_sample(filter, |dy, dx| {
+                        let px = (x + j).wrapping_add_signed(dx);
+                        let py = (y + i).wrapping_add_signed(dy);
+                        CdefTap {
+                            value: i32::from(plane[py * stride + px]),
+                            available: true,
                         }
-                    }
-                }
-                out.push(cdef_filter_sample(
-                    &taps,
-                    filter.pri_str,
-                    filter.sec_str,
-                    filter.damping,
-                    filter.coeff_shift,
-                ) as u16);
-            }
-        }
-        out
+                    }) as u16
+                })
+            })
+            .collect()
     }
 
     #[test]
@@ -1648,6 +1629,18 @@ mod tests {
         ));
     }
 
+    macro_rules! time_segment_routes {
+        ($backend:ident, $register:ident) => {{
+            use crate::kernel_timing::KernelSource;
+            let isa = $backend.kind().as_str();
+            splot_core::with_simd!($backend, simd => $register!(simd, Ordered, Reduced, "generic", isa, KernelSource::generic(isa)));
+            #[cfg(target_arch = "x86_64")]
+            if let Some(token) = $backend.avx2_token() {
+                splot_core::in_scope!(token, $register!(token, InLane, MinPos, "native", "avx2", KernelSource::NativeSimd("avx2")));
+            }
+        }};
+    }
+
     #[test]
     #[ignore = "isolated kernel timing"]
     fn kernel_timing_cdef_segment() {
@@ -1665,7 +1658,7 @@ mod tests {
         depth: u8,
         spread: u16,
     ) {
-        use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+        use crate::kernel_timing::{Fixture, fingerprint};
 
         let backend = resolved.backend();
         let base = ((1u16 << depth) - 1 - spread) / 2;
@@ -1725,10 +1718,20 @@ mod tests {
             );
             let guard = T::try_from_u16(7).unwrap();
             macro_rules! register {
-                ($simd:ident, $quads:expr, $name:literal, $isa:expr, $source:expr) => {{
+                ($simd:ident, $quads:expr, $bounds:expr, $name:literal, $isa:expr, $source:expr) => {{
                     let mut out: SegmentOutput<T> = ([guard; 320], [guard; 80], [guard; 80]);
-                    checked_case(
+                    let alias = (mask == "all" && selected_route(backend, $name)).then(|| {
+                        match (depth, PACKED, spread) {
+                            (8, true, _) => "recon/cdef_segment_bytes/32x8/8bit".to_owned(),
+                            (10, false, 127 | 255) => {
+                                format!("recon/cdef_segment_rebased/10bit/spread{spread}/32x8")
+                            }
+                            _ => format!("recon/cdef_segment/32x8/{depth}bit"),
+                        }
+                    });
+                    checked_alias(
                         &format!("{workload}/{}", $name),
+                        alias,
                         &Fixture {
                             workload_id: &workload,
                             descriptor: &descriptor,
@@ -1765,21 +1768,7 @@ mod tests {
                     );
                 }};
             }
-            let isa = backend.kind().as_str();
-            splot_core::with_simd!(backend, simd => register!(simd, Ordered, "generic", isa, KernelSource::generic(isa)));
-            #[cfg(target_arch = "x86_64")]
-            if let Some(token) = backend.avx2_token() {
-                splot_core::in_scope!(
-                    token,
-                    register!(
-                        token,
-                        InLane,
-                        "native",
-                        "avx2",
-                        KernelSource::NativeSimd("avx2")
-                    )
-                );
-            }
+            time_segment_routes!(backend, register);
         }
     }
 
@@ -1791,10 +1780,9 @@ mod tests {
         spread: u16,
         hash: u64,
     ) {
-        use crate::kernel_timing::{Fixture, KernelSource, checked_case};
+        use crate::kernel_timing::Fixture;
 
         let backend = resolved.backend();
-        let isa = backend.kind().as_str();
         let packing = if PACKED { "packed" } else { "padded" };
         let expected_y: [u16; LUMA_SEGMENT_AREA] = core::array::from_fn(|i| {
             if i < 36 * 12 {
@@ -1829,7 +1817,7 @@ mod tests {
             range(0).max(range(1))
         });
         macro_rules! register {
-            ($simd:ident, $bounds:expr, $name:literal, $isa:expr, $source:expr) => {{
+            ($simd:ident, $quads:expr, $bounds:expr, $name:literal, $isa:expr, $source:expr) => {{
                 macro_rules! measure {
                     ($plane:literal, $state:expr, $run:expr, $check:expr) => {{
                         let workload = format!("recon/cdef-gather/{depth}bit/{packing}/spread{spread}/{}", $plane);
@@ -1837,8 +1825,16 @@ mod tests {
                             r#"{{"version":1,"parity":true,"bit_depth":{depth},"storage_bits":{},"luma_stride":48,"chroma_stride":24,"luma_origin":[4,3],"chroma_origin":[3,3],"luma_window":[36,12],"chroma_window":[20,8],"spread":{spread},"prepared":"{packing}","planes":"{}"}}"#,
                             8 * size_of::<T>(), $plane
                         );
-                        checked_case(
-                            &format!("{workload}/{}", $name),
+                        let legacy = match ($plane, PACKED) {
+                            ("luma", false) => Some("cdef_gather/32x8"),
+                            ("luma", true) => Some("cdef_gather_bytes/32x8"),
+                            ("pair", false) => Some("cdef_gather_pair/16x4"),
+                            _ => None,
+                        };
+                        let alias = legacy.filter(|_| spread == (1 << depth) - 1 && selected_route(backend, $name))
+                            .map(|case| format!("recon/{case}/{depth}bit"));
+                        checked_alias(
+                            &format!("{workload}/{}", $name), alias,
                             &Fixture {
                                 workload_id: &workload, descriptor: &descriptor, input_fingerprint: hash,
                                 requested_policy: policy.as_str(), resolved_backend: resolved.name(),
@@ -1890,20 +1886,7 @@ mod tests {
                 });
             }};
         }
-        splot_core::with_simd!(backend, simd => register!(simd, Reduced, "generic", isa, KernelSource::generic(isa)));
-        #[cfg(target_arch = "x86_64")]
-        if let Some(token) = backend.avx2_token() {
-            splot_core::in_scope!(
-                token,
-                register!(
-                    token,
-                    MinPos,
-                    "native",
-                    "avx2",
-                    KernelSource::NativeSimd("avx2")
-                )
-            );
-        }
+        time_segment_routes!(backend, register);
     }
 
     fn reference_segment(

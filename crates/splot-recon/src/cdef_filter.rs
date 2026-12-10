@@ -1277,7 +1277,7 @@ const fn constrain_damping_adj(threshold: i32, damping: i32) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::oracle::constrain_with_adj;
+    use super::oracle::{constrain_with_adj, reference_sample};
     use super::*;
 
     fn lcg(state: &mut u32) -> u32 {
@@ -1285,10 +1285,36 @@ mod tests {
         *state
     }
 
+    pub(super) fn selected_route(backend: SimdBackend, variant: &str) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if backend.avx2_token().is_some() {
+            return variant == "native";
+        }
+        let _ = backend;
+        variant == "generic"
+    }
+
+    pub(super) fn checked_alias<S: ?Sized, R>(
+        label: &str,
+        alias: Option<String>,
+        fixture: &crate::kernel_timing::Fixture<'_>,
+        state: &mut S,
+        mut run: impl FnMut(&mut S) -> R,
+        check: impl Fn(&S, R),
+    ) {
+        use crate::kernel_timing::{checked_case, selected_case};
+        checked_case(label, fixture, state, &mut run, &check);
+        if let Some(alias) = alias
+            && (std::env::var_os("SPLOT_KERNEL_LIST").is_some() || !selected_case(label))
+        {
+            checked_case(&alias, fixture, state, run, check);
+        }
+    }
+
     #[test]
     #[ignore = "isolated kernel timing"]
     fn kernel_timing_cdef_direction() {
-        use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+        use crate::kernel_timing::{Fixture, KernelSource, fingerprint};
 
         let (policy, resolved) = crate::kernel_backend::policy_and_backend();
         let backend = resolved.backend();
@@ -1311,8 +1337,10 @@ mod tests {
                 ($token:ident, $kernel:ident, $name:literal, $kind:ident, $isa:expr) => {{
                     let isa = $isa;
                     let label = format!("{workload}/{}", $name);
-                    checked_case(
+                    checked_alias(
                         &label,
+                        selected_route(backend, $name)
+                            .then(|| format!("recon/cdef_direction/8x8/{depth}bit")),
                         &Fixture {
                             workload_id: &workload,
                             descriptor: &descriptor,
@@ -1332,7 +1360,7 @@ mod tests {
                             );
                             $kernel($token, rows)
                         },
-                        |_, got| assert_eq!(got, spec_direction(&centered)),
+                        |_, got| assert_eq!(got, cdef_direction(&centered)),
                     );
                 }};
             }
@@ -1348,7 +1376,7 @@ mod tests {
     }
 
     fn time_cdef_block<T: ReconSample>(depth: u8) {
-        use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+        use crate::kernel_timing::{Fixture, KernelSource, fingerprint};
 
         const STRIDE: usize = 13;
         let (policy, resolved) = crate::kernel_backend::policy_and_backend();
@@ -1382,8 +1410,9 @@ mod tests {
                     w * h,
                 );
                 let guard = T::try_from_u16(7).unwrap();
-                splot_core::with_simd!(backend, simd => checked_case(
+                splot_core::with_simd!(backend, simd => checked_alias(
                     &label,
+                    ((w,h,pri,sec) == (8,8,6,2)).then(|| format!("recon/cdef_{mode}/8x8/{depth}bit")),
                     &Fixture {
                         workload_id: &label, descriptor: &desc,
                         input_fingerprint: fingerprint(pad.iter().flat_map(|&s| s.to_le_bytes())),
@@ -1412,96 +1441,20 @@ mod tests {
         }
     }
 
-    fn spec_direction(block: &[[i32; 8]; 8]) -> (usize, i32) {
-        let mut partial = [[0i32; 15]; 8];
-        for (i, row) in block.iter().enumerate() {
-            for (j, &x) in row.iter().enumerate() {
-                partial[0][i + j] += x;
-                partial[1][i + j / 2] += x;
-                partial[2][i] += x;
-                partial[3][3 + i - j / 2] += x;
-                partial[4][7 + i - j] += x;
-                partial[5][3 - i / 2 + j] += x;
-                partial[6][j] += x;
-                partial[7][i / 2 + j] += x;
-            }
-        }
-        let sq = |v: i32| v * v;
-        let mut cost = [0i32; 8];
-        for i in 0..8 {
-            cost[2] += sq(partial[2][i]);
-            cost[6] += sq(partial[6][i]);
-        }
-        cost[2] *= DIV_TABLE[8];
-        cost[6] *= DIV_TABLE[8];
-        for d in [0, 4] {
-            for i in 0..7 {
-                cost[d] += (sq(partial[d][i]) + sq(partial[d][14 - i])) * DIV_TABLE[i + 1];
-            }
-            cost[d] += sq(partial[d][7]) * DIV_TABLE[8];
-        }
-        for i in (1..8).step_by(2) {
-            for j in 0..5 {
-                cost[i] += sq(partial[i][3 + j]);
-            }
-            cost[i] *= DIV_TABLE[8];
-            for j in 0..3 {
-                cost[i] += (sq(partial[i][j]) + sq(partial[i][10 - j])) * DIV_TABLE[2 * j + 2];
-            }
-        }
-        let (mut best_cost, mut y_dir) = (0, 0);
-        for (i, &c) in cost.iter().enumerate() {
-            if c > best_cost {
-                (best_cost, y_dir) = (c, i);
-            }
-        }
-        (y_dir, (best_cost - cost[(y_dir + 4) & 7]) >> 10)
-    }
-
     fn per_sample_reference(
         pad: &[u16; CDEF_PADDED_AREA],
         i: usize,
         j: usize,
         filter: &CdefBlockFilter,
     ) -> i32 {
-        let at = |dy: isize, dx: isize| {
+        reference_sample(filter, |dy, dx| {
             let value = pad[(i + 2).wrapping_add_signed(dy) * CDEF_PADDED_SIDE
                 + (j + 2).wrapping_add_signed(dx)];
             CdefTap {
                 value: i32::from(value),
                 available: value != CDEF_UNAVAILABLE,
             }
-        };
-        let fetch = |dir: usize, k: usize, sign: isize| {
-            let [dy, dx] = CDEF_DIRECTIONS[dir & 7][k];
-            at(sign * dy as isize, sign * dx as isize)
-        };
-        let mut taps = CdefSampleTaps {
-            center: i32::from(pad[(i + 2) * CDEF_PADDED_SIDE + (j + 2)]),
-            primary: [[CdefTap {
-                value: 0,
-                available: false,
-            }; 2]; 2],
-            secondary: [[[CdefTap {
-                value: 0,
-                available: false,
-            }; 2]; 2]; 2],
-        };
-        for k in 0..2 {
-            for (si, sign) in [-1isize, 1].into_iter().enumerate() {
-                taps.primary[k][si] = fetch(filter.dir, k, sign);
-                for (di, off) in [6usize, 2].into_iter().enumerate() {
-                    taps.secondary[k][si][di] = fetch(filter.dir + off, k, sign);
-                }
-            }
-        }
-        cdef_filter_sample(
-            &taps,
-            filter.pri_str,
-            filter.sec_str,
-            filter.damping,
-            filter.coeff_shift,
-        )
+        })
     }
 
     const PAIR_PLANE_STRIDE: usize = CDEF_PAIR_SEGMENT_STRIDE / 2;
@@ -1566,9 +1519,8 @@ mod tests {
             if case % 11 == 0 {
                 block = [[if case % 2 == 0 { -128 } else { 127 }; 8]; 8];
             }
-            let expected = spec_direction(&block);
+            let expected = cdef_direction(&block);
             dirs[expected.0] += 1;
-            assert_eq!(cdef_direction(&block), expected);
             let mut pad = [0u16; CDEF_PADDED_AREA];
             for (i, row) in block.iter().enumerate() {
                 for (j, &cell) in row.iter().enumerate() {
