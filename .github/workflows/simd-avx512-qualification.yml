@@ -52,7 +52,7 @@ jobs:
           bin=$(awk -F '\t' '$1 == "splot_recon" && NF == 2 { print $2 }' "$RUNNER_TEMP/wide-build.log")
           test -x "$bin"
           printf '%s\n' "$bin" > "$RUNNER_TEMP/wide-binary"
-          grain=film_grain::tests::rows::row_kernels_match_scalar_oracle_across_lengths_and_tables
+          grain=film_grain::tests::registered::rows::row_kernels_match_scalar_oracle_across_lengths_and_tables
           "$bin" "$grain" --list --exact | grep -Fx "$grain: test"
           "$bin" "$grain" --exact
           "$bin" wide_tests::wide_

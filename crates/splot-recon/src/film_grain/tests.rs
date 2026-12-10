@@ -9,17 +9,53 @@ use splot_core::types::ObuType;
 use super::template::tests::scalar_templates;
 use super::{
     ActiveFilmGrain, GrainBlock, GrainGeometry, SCALING_LUT_LEN, Stripe, apply_film_grain,
-    apply_film_grain_into_with, fill_stripe, init_scaling_lut, output_ranges, plane_axis_lengths,
-    round2, scale_lut, scaling_points_for_plane, stripe_count, stripe_row_slice,
+    apply_film_grain_into_with, init_scaling_lut, output_ranges, plane_axis_lengths, round2,
+    scale_lut, scaling_points_for_plane, stripe_count, stripe_row_slice,
 };
 use crate::{
     BitDepth, DecodedFrame, DecodedFrameInfo, FramePlanes, OutputIndex, PixelFormat, Plane,
     PlaneRect, PlaneSize, ReconSample,
 };
 
+mod registered;
 #[cfg(target_arch = "x86_64")]
 mod registered_wide;
-mod rows;
+
+pub(super) fn build_model(
+    rng: &mut TestRng,
+    lag: u8,
+    pts: [bool; 3],
+    from_luma: bool,
+    fill: u8,
+) -> FilmGrainModel {
+    let mut m = film_grain_model();
+    (m.ar_coeff_lag, m.chroma_scaling_from_luma) = (lag, from_luma);
+    (m.num_y_points, m.num_cb_points, m.num_cr_points) =
+        (pts[0].into(), pts[1].into(), pts[2].into());
+    m.grain_scale_shift = (rng.next() % 4) as u8;
+    let ytaps = 2 * usize::from(lag) * (usize::from(lag) + 1);
+    let mut coeffs = |active: bool, count: usize| -> Vec<i32> {
+        (0..if active { count } else { 0 })
+            .map(|i| match fill {
+                0 => (rng.next() % 256) as i32 - 128,
+                1 => {
+                    if i & 1 == 0 {
+                        -128
+                    } else {
+                        127
+                    }
+                }
+                2 => 127,
+                _ => -128,
+            })
+            .collect()
+    };
+    let ctaps = ytaps + usize::from(pts[0]);
+    m.ar_coeffs_y = coeffs(pts[0], ytaps);
+    m.ar_coeffs_cb = coeffs(pts[1] || from_luma, ctaps);
+    m.ar_coeffs_cr = coeffs(pts[2] || from_luma, ctaps);
+    m
+}
 
 pub(super) struct TestRng(pub(super) u64);
 
@@ -122,6 +158,70 @@ fn output_samples<T: ReconSample>(f: &DecodedFrame<T>) -> Vec<u16> {
         .collect()
 }
 
+fn reference_stripe(
+    stripe: &mut Stripe,
+    line: usize,
+    geometry: &GrainGeometry,
+    active: [bool; 3],
+    grain: &ActiveFilmGrain<'_>,
+    templates: &super::GrainTemplates,
+) {
+    let large = usize::from(grain.model.film_grain_block_size);
+    let width = 16 << large;
+    let line_seed = line * (width / 16);
+    let seed = (((line_seed * 37 + 178) & 255) << 8) | ((line_seed * 173 + 105) & 255);
+    let mut register = grain.grain_seed ^ seed as u16;
+    let mut clock = || {
+        let bit = ((register & 0x100b).count_ones() & 1) as u16;
+        register = (register >> 1) | (bit << 15);
+        usize::from(register >> 7)
+    };
+    let mut offset = || {
+        let value = clock();
+        for _ in 0..3 {
+            clock();
+        }
+        (value * (3 - large)) >> 6
+    };
+    let bound = 1 << (geometry.bit_depth - 1);
+    for left in (0..geometry.widths[0]).step_by(width) {
+        let (y, x) = (offset(), offset());
+        for (p, &enabled) in active[..stripe.plane_count].iter().enumerate() {
+            if !enabled {
+                continue;
+            }
+            let sx = if p == 0 { 0 } else { geometry.sub_x };
+            let sy = if p == 0 { 0 } else { geometry.sub_y };
+            let (src, pitch) = match p {
+                0 => (&templates.y, super::LUMA_GRAIN_WIDTH),
+                1 => (&templates.cb, templates.chroma_width),
+                _ => (&templates.cr, templates.chroma_width),
+            };
+            let top = if sy == 0 { 9 + 2 * y } else { 6 + y };
+            let start = if sx == 0 { 9 + 2 * x } else { 6 + x };
+            let stride = stripe.widths[p];
+            let dst = stripe.plane_mut(p);
+            for row in 0..(width + 2) >> sy {
+                for col in 0..(width + 2) >> sx {
+                    let slot = &mut dst[row * stride + (left >> sx) + col];
+                    let sample = src[(top + row) * pitch + start + col];
+                    *slot = if grain.model.overlap_flag && left > 0 && col < 2 >> sx {
+                        let (old, new) = match (sx, col) {
+                            (1, _) => (23, 22),
+                            (0, 0) => (27, 17),
+                            _ => (17, 27),
+                        };
+                        round2(i32::from(*slot) * old + i32::from(sample) * new, 5)
+                            .clamp(-bound, bound - 1) as i16
+                    } else {
+                        sample
+                    };
+                }
+            }
+        }
+    }
+}
+
 fn reference_output<T: ReconSample>(
     frame: &DecodedFrame<T>,
     model: &FilmGrainModel,
@@ -156,9 +256,7 @@ fn reference_output<T: ReconSample>(
     let mut noise: Vec<Vec<Vec<i32>>> = (0..np).map(|_| Vec::new()).collect();
     for ln in 0..stripe_count(h, luma_size) {
         let cur = ln & 1;
-        splot_core::with_simd!(crate::test_backend(), simd => {
-            fill_stripe(simd, &mut stripes[cur], ln, &geom, [true; 3], luma_size, &grain, &templates, range);
-        });
+        reference_stripe(&mut stripes[cur], ln, &geom, [true; 3], &grain, &templates);
         for (p, n) in noise.iter_mut().enumerate() {
             let sy = if p > 0 { sub_y } else { 0 };
             let shift = 4 + usize::from(model.film_grain_block_size) - sy;

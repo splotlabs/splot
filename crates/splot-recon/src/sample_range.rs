@@ -261,45 +261,205 @@ mod tests {
     #[test]
     #[ignore = "isolated kernel timing"]
     fn kernel_timing_sample_peak() {
-        use crate::{BitDepth, ReconError, reconstruct_add_residual_with};
         use std::hint::black_box;
 
-        let backend = crate::kernel_backend::selected_backend().backend();
-        let depth = BitDepth::Ten;
+        use crate::kernel_timing::{
+            Fixture, KernelSource, checked_case, fingerprint, selected_case,
+        };
+
+        let (policy, host) = crate::kernel_backend::policy_and_backend();
+        let backend = host.backend();
+        let depth = crate::BitDepth::Ten;
         let max = depth.max_sample();
         for len in [7, 16, 65] {
-            let mut input: Vec<u16> = (0..len).map(|i| (i as u16 * 13) & max).collect();
-            let residual = vec![0; len];
-            let mut output = vec![0; len];
-            for (name, last) in [("at-limit", max), ("over-limit", max + 1)] {
-                input[len - 1] = last;
-                let invalid = input.iter().position(|&sample| sample > max);
-                assert_eq!(
-                    u16_samples_exceed_with(backend, &input, max),
-                    invalid.is_some()
-                );
-                let reconstructed =
-                    reconstruct_add_residual_with(backend, &input, &residual, depth, &mut output);
-                if let Some(_index) = invalid {
-                    assert!(matches!(
-                        reconstructed,
-                        Err(ReconError::SampleValueUnsupportedStorage { .. })
-                    ));
-                } else {
-                    reconstructed.unwrap();
-                    assert_eq!(output, input);
+            for (name, index, changed) in [
+                ("at-limit", len - 1, max),
+                ("over-limit", len - 1, max + 1),
+                ("early-over-limit", 0, max + 1),
+            ] {
+                let label = format!("recon/sample_peak/10bit/{len}/{name}");
+                if !selected_case(&label) {
+                    continue;
                 }
-                crate::kernel_timing::measure(
-                    &format!("recon/sample_peak/10bit/{len}/{name}"),
-                    || {
-                        black_box(u16_samples_exceed_with(
-                            backend,
-                            black_box(&input),
-                            black_box(max),
-                        ));
+                let mut input: Vec<u16> = (0..len).map(|i| (i as u16 * 13) & max).collect();
+                input[index] = changed;
+                let descriptor = format!(
+                    r#"{{"version":1,"parity":true,"bit_depth":10,"samples":{len},"pixels_per_call":{len},"maximum":{max},"changed_index":{index},"changed_sample":{changed}}}"#
+                );
+                let implementation = format!("sample.peak.words.{}", backend.kind().as_str());
+                let fixture = Fixture {
+                    workload_id: &label,
+                    descriptor: &descriptor,
+                    input_fingerprint: fingerprint(
+                        input.iter().flat_map(|sample| sample.to_le_bytes()),
+                    ),
+                    requested_policy: policy.as_str(),
+                    resolved_backend: host.name(),
+                    implementation: &implementation,
+                    source: KernelSource::GenericSimd(host.backend().kind().as_str()),
+                    production_dispatch: true,
+                };
+                checked_case(
+                    &label,
+                    &fixture,
+                    &mut (),
+                    |()| u16_samples_exceed_with(backend, black_box(&input), black_box(max)),
+                    |(), invalid| assert_eq!(invalid, input.iter().any(|&sample| sample > max)),
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated kernel timing"]
+    fn kernel_timing_sample_sums() {
+        use crate::kernel_timing::{
+            Fixture, KernelSource, checked_case, fingerprint, selected_case,
+        };
+        use std::hint::black_box;
+
+        fn sample_sum<T: SummedSample>(samples: &[T], name: &str, values: &[i32]) {
+            let (policy, host) = crate::kernel_backend::policy_and_backend();
+            for every_second in [false, true] {
+                let mode = if every_second { "every-second" } else { "all" };
+                let len = samples.len();
+                let label = format!("recon/sample_sum/{name}/{len}/{mode}");
+                if !selected_case(&label) {
+                    continue;
+                }
+                let implementation =
+                    format!("sample.sum.{name}.{}", host.backend().kind().as_str());
+                let descriptor = format!(
+                    r#"{{"version":1,"parity":true,"sample_type":"{name}","samples":{len},"pixels_per_call":{len},"every_second":{every_second}}}"#
+                );
+                let fixture = Fixture {
+                    workload_id: &label,
+                    descriptor: &descriptor,
+                    input_fingerprint: fingerprint(
+                        values.iter().flat_map(|sample| sample.to_le_bytes()),
+                    ),
+                    requested_policy: policy.as_str(),
+                    resolved_backend: host.name(),
+                    implementation: &implementation,
+                    source: KernelSource::GenericSimd(host.backend().kind().as_str()),
+                    production_dispatch: true,
+                };
+                checked_case(
+                    &label,
+                    &fixture,
+                    &mut (),
+                    |()| sum_samples_with(host.backend(), black_box(samples), every_second),
+                    |(), got| {
+                        let want: u32 = values
+                            .iter()
+                            .step_by(1 + usize::from(every_second))
+                            .map(|&v| u32::try_from(v).unwrap())
+                            .sum();
+                        assert_eq!(got, want);
                     },
                 );
             }
+        }
+
+        for len in [17, 1919] {
+            let words: Vec<u16> = (0..len).map(|i| ((i * 193 + 37) & 1023) as u16).collect();
+            let signed: Vec<i16> = words.iter().map(|&v| v as i16).collect();
+            let bytes: Vec<u8> = words.iter().map(|&v| v as u8).collect();
+            sample_sum(
+                &words,
+                "u16",
+                &words.iter().copied().map(i32::from).collect::<Vec<_>>(),
+            );
+            sample_sum(
+                &signed,
+                "i16",
+                &signed.iter().copied().map(i32::from).collect::<Vec<_>>(),
+            );
+            sample_sum(
+                &bytes,
+                "u8",
+                &bytes.iter().copied().map(i32::from).collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated kernel timing"]
+    fn kernel_timing_checked_rows() {
+        use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+        use std::hint::black_box;
+
+        const WIDTH: usize = 65;
+        const STRIDE: usize = WIDTH + 7;
+        let (policy, host) = crate::kernel_backend::policy_and_backend();
+        let depth = crate::BitDepth::Ten;
+        let max = depth.max_sample();
+        for (case, invalid) in [
+            ("valid", None),
+            ("early-error", Some(0)),
+            ("late-error", Some(2)),
+        ] {
+            let mut input = [[max + 1; STRIDE]; 3];
+            for (row, samples) in input.iter_mut().enumerate() {
+                for (col, value) in samples[..WIDTH].iter_mut().enumerate() {
+                    *value = ((17 * row + 13 * col) as u16) & max;
+                }
+            }
+            if let Some(row) = invalid {
+                input[row][WIDTH - 1] = max + 1;
+            }
+            let rows = [&input[0][..WIDTH], &input[1][..WIDTH], &input[2][..WIDTH]];
+            let label = format!("recon/checked_rows/10bit/{WIDTH}x3/{case}");
+            let implementation = format!(
+                "sample.checked-rows.{}.{}",
+                if invalid.is_some() {
+                    "report-index"
+                } else {
+                    "valid"
+                },
+                host.backend().kind()
+            );
+            let descriptor = format!(
+                r#"{{"version":1,"parity":true,"bit_depth":10,"shape":[{WIDTH},3],"source_stride":{STRIDE},"padding_sample":{},"case":"{case}"}}"#,
+                max + 1
+            );
+            let fixture = Fixture {
+                workload_id: &label,
+                descriptor: &descriptor,
+                input_fingerprint: fingerprint(
+                    input.iter().flatten().flat_map(|x| x.to_le_bytes()),
+                ),
+                requested_policy: policy.as_str(),
+                resolved_backend: host.name(),
+                implementation: &implementation,
+                source: if invalid.is_some() {
+                    KernelSource::Composite
+                } else {
+                    KernelSource::GenericSimd(host.backend().kind().as_str())
+                },
+                production_dispatch: true,
+            };
+            checked_case(
+                &label,
+                &fixture,
+                &mut (),
+                |()| CheckedRows::new_with(host.backend(), black_box(&rows), depth),
+                |(), got| {
+                    let first_invalid = rows
+                        .iter()
+                        .flat_map(|row| row.iter())
+                        .position(|&x| x > max);
+                    if let Some(index) = first_invalid {
+                        assert!(matches!(
+                            got,
+                            Err(ReconError::SampleOutOfRange { sample_index, value, max: limit, .. })
+                                if sample_index == index && value == max + 1 && limit == max
+                        ));
+                    } else {
+                        assert_eq!(got.unwrap().rows(), rows);
+                    }
+                },
+            );
         }
     }
 
