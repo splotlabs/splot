@@ -88,12 +88,6 @@ fn predict_u8(
 
 #[expect(clippy::inline_always, reason = "measured put hot path")]
 #[inline(always)]
-pub(super) fn put(backend: SimdBackend, block: &Block<'_, u8>, output: &mut [u8], stride: usize) {
-    put_observed(backend, block, output, stride, &mut ());
-}
-
-#[expect(clippy::inline_always, reason = "measured put hot path")]
-#[inline(always)]
 pub(super) fn put_observed(
     backend: SimdBackend,
     block: &Block<'_, u8>,
@@ -126,21 +120,33 @@ pub(super) fn put_pair(
     backend: SimdBackend,
     blocks: [&Block<'_, u8>; 2],
     mut outputs: [(&mut [u8], usize); 2],
+    observer: &mut impl ObserveRoute,
 ) {
     let filtered = blocks[0].horizontal.is_some() || blocks[0].vertical.is_some();
     if filtered && fits(blocks[0]) {
         kernel_or!(
             backend,
-            put_pair(blocks, outputs.each_mut().map(|(o, s)| (&mut **o, *s))),
-            for (block, (output, stride)) in blocks.into_iter().zip(outputs) {
-                super::portable::predict_staged(backend, block, &mut Sink::Put { output, stride });
+            put_pair(
+                blocks,
+                outputs.each_mut().map(|(o, s)| (&mut **o, *s)),
+                observer
+            ),
+            {
+                observer.kernel("subpel.byte.portable");
+                for (block, (output, stride)) in blocks.into_iter().zip(outputs) {
+                    super::portable::predict_staged(
+                        backend,
+                        block,
+                        &mut Sink::Put { output, stride },
+                    );
+                }
             }
         );
         return;
     }
     let [(first, first_stride), (second, second_stride)] = outputs;
-    put(backend, blocks[0], first, first_stride);
-    put(backend, blocks[1], second, second_stride);
+    put_observed(backend, blocks[0], first, first_stride, observer);
+    put_observed(backend, blocks[1], second, second_stride, observer);
 }
 
 #[inline(never)]
@@ -228,50 +234,62 @@ fn compound_many<const P: usize>(
     pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
     mut outputs: [(&mut [u8], usize); P],
+    observer: &mut impl ObserveRoute,
 ) {
-    let run_staged = |pairs: [[&Block<'_, u8>; 2]; P], outputs: [(&mut [u8], usize); P]| {
-        for (blocks, (output, stride)) in pairs.into_iter().zip(outputs) {
-            let _ = block::two_pass(backend, blocks, (forward, 255), output, stride);
-        }
-    };
+    let run_staged =
+        |pairs: [[&Block<'_, u8>; 2]; P], outputs: [(&mut [u8], usize); P], observer: &mut _| {
+            for (blocks, (output, stride)) in pairs.into_iter().zip(outputs) {
+                let _ = block::two_pass(backend, blocks, (forward, 255), output, stride, observer);
+            }
+        };
     match path(pairs[0]) {
         Path::Cell => kernel_or!(
             backend,
             compound_cell(
                 pairs,
                 forward,
-                outputs.each_mut().map(|(o, s)| (&mut **o, *s))
+                outputs.each_mut().map(|(o, s)| (&mut **o, *s)),
+                observer
             ),
-            run_staged(pairs, outputs)
+            run_staged(pairs, outputs, observer)
         ),
         Path::Strips => kernel_or!(
             backend,
             compound_strips(
                 pairs,
                 forward,
-                outputs.each_mut().map(|(o, s)| (&mut **o, *s))
+                outputs.each_mut().map(|(o, s)| (&mut **o, *s)),
+                observer
             ),
-            run_staged(pairs, outputs)
+            run_staged(pairs, outputs, observer)
         ),
         Path::Fullpel if P == 1 => {
             let (output, stride) = (&mut *outputs[0].0, outputs[0].1);
             kernel_or!(
                 backend,
-                compound_fullpel(pairs[0], forward, output, stride),
+                compound_fullpel(pairs[0], forward, output, stride, observer),
                 {
-                    let _ = block::two_pass(backend, pairs[0], (forward, 255), output, stride);
+                    let _ = block::two_pass(
+                        backend,
+                        pairs[0],
+                        (forward, 255),
+                        output,
+                        stride,
+                        observer,
+                    );
                 }
             );
         }
         Path::Fullpel => {
             for (blocks, (output, stride)) in pairs.into_iter().zip(outputs) {
-                compound(backend, blocks, forward, output, stride);
+                compound_observed(backend, blocks, forward, output, stride, observer);
             }
         }
-        Path::Staged => run_staged(pairs, outputs),
+        Path::Staged => run_staged(pairs, outputs, observer),
     }
 }
 
+#[cfg(test)]
 pub(super) fn compound(
     backend: SimdBackend,
     blocks: [&Block<'_, u8>; 2],
@@ -279,19 +297,32 @@ pub(super) fn compound(
     output: &mut [u8],
     stride: usize,
 ) {
-    compound_many(backend, [blocks], forward, [(output, stride)]);
+    compound_observed(backend, blocks, forward, output, stride, &mut ());
+}
+
+pub(super) fn compound_observed(
+    backend: SimdBackend,
+    blocks: [&Block<'_, u8>; 2],
+    forward: i32,
+    output: &mut [u8],
+    stride: usize,
+    observer: &mut impl ObserveRoute,
+) {
+    compound_many(backend, [blocks], forward, [(output, stride)], observer);
 }
 
 #[inline]
-pub(super) fn compound_pair(
+pub(super) fn compound_pair_observed(
     backend: SimdBackend,
     pairs: [[&Block<'_, u8>; 2]; 2],
     forward: i32,
     outputs: [(&mut [u8], usize); 2],
+    observer: &mut impl ObserveRoute,
 ) {
-    compound_many(backend, pairs, forward, outputs);
+    compound_many(backend, pairs, forward, outputs, observer);
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(super) fn compound_windows(
     backend: SimdBackend,
     views: [&PlaneSlice<'_, u8>; 2],
@@ -300,17 +331,26 @@ pub(super) fn compound_windows(
     forward: i32,
     output: &mut [u8],
     stride: usize,
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
-        return avx2::compound_windows(t, views, windows, bounds, forward, output, stride);
+        let written = avx2::compound_windows(t, views, windows, bounds, forward, output, stride);
+        if written {
+            observer.kernel("subpel.byte.avx2.compound-window");
+        }
+        return written;
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(t) = backend.neon_token() {
-        return neon::compound_windows(t, views, windows, bounds, forward, output, stride);
+        return neon::compound_windows(
+            t, views, windows, bounds, forward, output, stride, observer,
+        );
     }
     let clip = (forward, u16::from(u8::MAX));
-    block::copied(backend, views, windows, bounds, clip, output, stride)
+    block::copied(
+        backend, views, windows, bounds, clip, output, stride, observer,
+    )
 }
 
 pub(super) fn program(

@@ -576,19 +576,6 @@ impl Window {
 }
 #[expect(clippy::inline_always)]
 #[inline(always)]
-pub(super) fn with_block<T: Sample, Res>(
-    backend: splot_core::simd::SimdBackend,
-    window: &Window,
-    view: &PlaneSlice<'_, T>,
-    bounds: [i32; 4],
-    slot: usize,
-    f: impl FnOnce(&Block<'_, T>) -> Res,
-) -> Option<Res> {
-    with_block_route(backend, window, view, bounds, slot, |block, _| f(block))
-}
-
-#[expect(clippy::inline_always)]
-#[inline(always)]
 pub(super) fn with_block_route<T: Sample, Res>(
     backend: splot_core::simd::SimdBackend,
     window: &Window,
@@ -714,15 +701,6 @@ pub(super) fn with_stage<R>(
 
 const PUT_STAGE: usize = 23 * 16 + 64;
 
-pub(super) fn kernels<T: Sample>(
-    backend: splot_core::simd::SimdBackend,
-    block: &Block<'_, T>,
-    sink: &mut Sink<'_>,
-    scratch: Option<&mut [i16]>,
-) {
-    kernels_observed(backend, block, sink, scratch, &mut ());
-}
-
 pub(super) fn kernels_observed<T: Sample>(
     backend: splot_core::simd::SimdBackend,
     block: &Block<'_, T>,
@@ -770,6 +748,7 @@ pub(super) fn is_cell(
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn compound<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     references: [&PlaneSlice<'_, T>; 2],
@@ -778,6 +757,7 @@ pub(super) fn compound<T: Sample, O: ReconSample>(
     clip: (i32, u16),
     output: &mut [O],
     stride: usize,
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     let place = |window: &Window, view: &PlaneSlice<'_, T>, bounds: [i32; 4]| {
         window.origin(view.geometry(), bounds)
@@ -796,13 +776,17 @@ pub(super) fn compound<T: Sample, O: ReconSample>(
             references[1].stride_samples(),
             second,
         );
-        return compound_blocks(backend, [&first, &second], clip, output, stride);
+        observer.window("direct");
+        return compound_blocks(backend, [&first, &second], clip, output, stride, observer);
     }
-    compound_emulated(backend, references, windows, bounds, clip, output, stride)
+    compound_emulated(
+        backend, references, windows, bounds, clip, output, stride, observer,
+    )
 }
 
 #[cold]
 #[inline(never)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn compound_emulated<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     references: [&PlaneSlice<'_, T>; 2],
@@ -811,12 +795,14 @@ pub(super) fn compound_emulated<T: Sample, O: ReconSample>(
     clip: (i32, u16),
     output: &mut [O],
     stride: usize,
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     if let (Some(a), Some(b)) = (
         windows[0].direct_padded_block(references[0], bounds[0]),
         windows[1].direct_padded_block(references[1], bounds[1]),
     ) {
-        return compound_blocks(backend, [&a, &b], clip, output, stride);
+        observer.window("padded");
+        return compound_blocks(backend, [&a, &b], clip, output, stride, observer);
     }
     let cell = windows.iter().all(|window| {
         window.w == windows[0].w
@@ -836,13 +822,17 @@ pub(super) fn compound_emulated<T: Sample, O: ReconSample>(
             clip,
             &mut *output,
             stride,
+            observer,
         )
     {
         return true;
     }
-    copied(backend, references, &windows, bounds, clip, output, stride)
+    copied(
+        backend, references, &windows, bounds, clip, output, stride, observer,
+    )
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(super) fn copied<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     references: [&PlaneSlice<'_, T>; 2],
@@ -851,21 +841,37 @@ pub(super) fn copied<T: Sample, O: ReconSample>(
     clip: (i32, u16),
     output: &mut [O],
     stride: usize,
+    observer: &mut impl ObserveRoute,
 ) -> bool {
-    with_block(backend, &windows[0], references[0], bounds[0], 0, |first| {
-        with_block(
-            backend,
-            &windows[1],
-            references[1],
-            bounds[1],
-            1,
-            |second| compound_blocks(backend, [first, second], clip, output, stride),
-        )
-    })
+    with_block_route(
+        backend,
+        &windows[0],
+        references[0],
+        bounds[0],
+        0,
+        |first, first_window| {
+            with_block_route(
+                backend,
+                &windows[1],
+                references[1],
+                bounds[1],
+                1,
+                |second, second_window| {
+                    observer.window(match (first_window, second_window) {
+                        ("emulated", _) | (_, "emulated") => "emulated",
+                        ("padded", _) | (_, "padded") => "padded",
+                        _ => "direct",
+                    });
+                    compound_blocks(backend, [first, second], clip, output, stride, observer)
+                },
+            )
+        },
+    )
     .flatten()
     .unwrap_or(false)
 }
 
+#[expect(clippy::too_many_arguments)]
 fn clamped_cell<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     references: [&PlaneSlice<'_, T>; 2],
@@ -874,14 +880,16 @@ fn clamped_cell<T: Sample, O: ReconSample>(
     clip: (i32, u16),
     output: &mut [O],
     stride: usize,
+    observer: &mut impl ObserveRoute,
 ) -> bool {
+    observer.window("clamped-cell");
     if let ([Some(first), Some(second)], Some(output)) = (
         references.map(PlaneSlice::as_u8),
         O::u8_slice_mut(&mut *output),
     ) {
         let views = [&first, &second];
         return super::eight_bit::compound_windows(
-            backend, views, windows, bounds, clip.0, output, stride,
+            backend, views, windows, bounds, clip.0, output, stride, observer,
         );
     }
     if let ([Some(first), Some(second)], Some(output)) = (
@@ -890,7 +898,7 @@ fn clamped_cell<T: Sample, O: ReconSample>(
     ) {
         let views = [&first, &second];
         return super::sixteen_bit::compound_windows(
-            backend, views, windows, bounds, clip, output, stride,
+            backend, views, windows, bounds, clip, output, stride, observer,
         );
     }
     false
@@ -904,6 +912,7 @@ pub(super) fn compound_blocks<T: Sample, O: ReconSample>(
     (forward, max): (i32, u16),
     output: &mut [O],
     stride: usize,
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     let (w, h) = (blocks[0].w, blocks[0].h);
     let still = blocks
@@ -927,10 +936,18 @@ pub(super) fn compound_blocks<T: Sample, O: ReconSample>(
                 stride,
             )
         {
+            observer.kernel("subpel.byte.portable.fullpel-cell");
             return true;
         }
         let blocks = [blocks[0].with_source(first), blocks[1].with_source(second)];
-        super::eight_bit::compound(backend, [&blocks[0], &blocks[1]], forward, output, stride);
+        super::eight_bit::compound_observed(
+            backend,
+            [&blocks[0], &blocks[1]],
+            forward,
+            output,
+            stride,
+            observer,
+        );
         return true;
     }
     if let (Some(first), Some(second), Some(output)) = (
@@ -949,6 +966,7 @@ pub(super) fn compound_blocks<T: Sample, O: ReconSample>(
                 stride,
             )
         {
+            observer.kernel("subpel.word.portable.fullpel-cell");
             return true;
         }
         if still || w * h <= 64 {
@@ -964,14 +982,22 @@ pub(super) fn compound_blocks<T: Sample, O: ReconSample>(
                     output,
                     stride,
                 );
+                observer.kernel("subpel.word.portable.fullpel-pair");
                 return true;
             }
-            if super::sixteen_bit::compound(backend, blocks, (forward, max), output, stride) {
+            if super::sixteen_bit::compound(
+                backend,
+                blocks,
+                (forward, max),
+                output,
+                stride,
+                observer,
+            ) {
                 return true;
             }
         }
     }
-    two_pass(backend, blocks, (forward, max), output, stride)
+    two_pass(backend, blocks, (forward, max), output, stride, observer)
 }
 
 #[inline(never)]
@@ -981,13 +1007,14 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
     (forward, max): (i32, u16),
     output: &mut [O],
     stride: usize,
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     let (w, h) = (blocks[0].w, blocks[0].h);
     if T::u8_slice(blocks[0].source).is_some()
         && let Some(output) = O::u8_slice_mut(&mut *output)
     {
         return with_compound_pred0_narrow(w * h, |pred0| {
-            kernels(
+            kernels_observed(
                 backend,
                 blocks[0],
                 &mut Sink::PrepNarrow {
@@ -995,6 +1022,7 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
                     stride: w,
                 },
                 None,
+                observer,
             );
             let mut sink = Sink::AverageNarrow {
                 pred0,
@@ -1002,12 +1030,12 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
                 output,
                 stride,
             };
-            kernels(backend, blocks[1], &mut sink, None);
+            kernels_observed(backend, blocks[1], &mut sink, None, observer);
             true
         });
     }
     with_compound_pred0(w * h, |pred0| {
-        kernels(
+        kernels_observed(
             backend,
             blocks[0],
             &mut Sink::Prep {
@@ -1015,6 +1043,7 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
                 stride: w,
             },
             None,
+            observer,
         );
         let pred0 = &*pred0;
         let mut sink = if let Some(output) = O::u8_slice_mut(&mut *output) {
@@ -1035,7 +1064,7 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
         } else {
             return false;
         };
-        kernels(backend, blocks[1], &mut sink, None);
+        kernels_observed(backend, blocks[1], &mut sink, None, observer);
         true
     })
 }

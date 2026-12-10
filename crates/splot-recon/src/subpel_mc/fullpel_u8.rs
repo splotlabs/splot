@@ -42,12 +42,26 @@ pub fn subpel_put_block_with<T: ReconSample>(
     (view, luma): (&PlaneSlice<'_, T>, UnscaledPut),
     chroma: Option<([&PlaneSlice<'_, T>; 2], UnscaledPut)>,
 ) -> [bool; 2] {
+    put_frame_observed(backend, surface, interp, (view, luma), chroma, &mut ())
+}
+
+#[inline]
+pub(super) fn put_frame_observed<T: ReconSample>(
+    backend: SimdBackend,
+    surface: &mut crate::CurrentFrameSurface<'_, '_, T>,
+    interp: InterpolationFilter,
+    (view, luma): (&PlaneSlice<'_, T>, UnscaledPut),
+    chroma: Option<([&PlaneSlice<'_, T>; 2], UnscaledPut)>,
+    observer: &mut impl ObserveRoute,
+) -> [bool; 2] {
     let max = surface.info().bit_depth().max_sample();
     let luma_put = luma.window(interp).is_some_and(|(window, bounds)| {
         surface
             .rect_mut(crate::PlaneId::Y, luma.rect)
             .is_some_and(|(output, stride)| {
-                put_window(backend, &window, bounds, view, max, output, stride)
+                put_window(
+                    backend, &window, bounds, view, max, output, stride, observer,
+                )
             })
     });
     let chroma_put = chroma.is_some_and(|([u, v], put)| {
@@ -57,13 +71,21 @@ pub fn subpel_put_block_with<T: ReconSample>(
         surface
             .chroma_rects_mut(put.rect)
             .is_some_and(|[u_out, v_out]| {
-                put_pair(backend, &window, bounds, [u, v], max, [u_out, v_out])
+                put_pair(
+                    backend,
+                    &window,
+                    bounds,
+                    [u, v],
+                    max,
+                    [u_out, v_out],
+                    observer,
+                )
             })
     });
     [luma_put, chroma_put]
 }
 
-type Views<'a, 'b, T> = [&'a PlaneSlice<'b, T>; 2];
+pub(super) type Views<'a, 'b, T> = [&'a PlaneSlice<'b, T>; 2];
 
 /// The COMPOUND_AVERAGE of an unscaled block from two references using `backend`.
 #[inline]
@@ -75,6 +97,27 @@ pub fn subpel_compound_block_with<T: ReconSample>(
     (views, luma): (Views<'_, '_, T>, [UnscaledPut; 2]),
     chroma: Option<([Views<'_, '_, T>; 2], [UnscaledPut; 2])>,
 ) -> [bool; 2] {
+    compound_frame_observed(
+        backend,
+        surface,
+        interp,
+        cwp_weight,
+        (views, luma),
+        chroma,
+        &mut (),
+    )
+}
+
+#[inline]
+pub(super) fn compound_frame_observed<T: ReconSample>(
+    backend: SimdBackend,
+    surface: &mut crate::CurrentFrameSurface<'_, '_, T>,
+    interp: InterpolationFilter,
+    cwp_weight: i16,
+    (views, luma): (Views<'_, '_, T>, [UnscaledPut; 2]),
+    chroma: Option<([Views<'_, '_, T>; 2], [UnscaledPut; 2])>,
+    observer: &mut impl ObserveRoute,
+) -> [bool; 2] {
     let clip = (
         i32::from(cwp_weight),
         surface.info().bit_depth().max_sample(),
@@ -83,7 +126,9 @@ pub fn subpel_compound_block_with<T: ReconSample>(
         surface
             .rect_mut(crate::PlaneId::Y, luma[0].rect)
             .is_some_and(|(output, stride)| {
-                compound_windows(backend, views, windows, bounds, clip, output, stride)
+                compound_windows(
+                    backend, views, windows, bounds, clip, output, stride, observer,
+                )
             })
     });
     let chroma_put = chroma.is_some_and(|([u, v], puts)| {
@@ -92,7 +137,9 @@ pub fn subpel_compound_block_with<T: ReconSample>(
         };
         surface
             .chroma_rects_mut(puts[0].rect)
-            .is_some_and(|outputs| compound_pair(backend, [u, v], windows, bounds, clip, outputs))
+            .is_some_and(|outputs| {
+                compound_pair(backend, [u, v], windows, bounds, clip, outputs, observer)
+            })
     });
     [luma_put, chroma_put]
 }
@@ -116,6 +163,7 @@ fn compound_pair<T: ReconSample>(
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
     [(u_out, u_stride), (v_out, v_stride)]: [(&mut [T], usize); 2],
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     let filtered = windows
         .iter()
@@ -142,12 +190,19 @@ fn compound_pair<T: ReconSample>(
             let bv0 = first.block(v0, v[0].stride_samples(), oc);
             let bv1 = second.block(v1, v[1].stride_samples(), od);
             let outputs = [(u8_u, u_stride), (u8_v, v_stride)];
-            super::eight_bit::compound_pair(backend, [[&bu0, &bu1], [&bv0, &bv1]], clip.0, outputs);
+            observer.window("direct");
+            super::eight_bit::compound_pair_observed(
+                backend,
+                [[&bu0, &bu1], [&bv0, &bv1]],
+                clip.0,
+                outputs,
+                observer,
+            );
             return true;
         }
     }
-    compound_windows(backend, u, windows, bounds, clip, u_out, u_stride)
-        && compound_windows(backend, v, windows, bounds, clip, v_out, v_stride)
+    compound_windows(backend, u, windows, bounds, clip, u_out, u_stride, observer)
+        && compound_windows(backend, v, windows, bounds, clip, v_out, v_stride, observer)
 }
 
 #[expect(clippy::inline_always)]
@@ -159,6 +214,7 @@ fn put_pair<T: ReconSample>(
     views: [&PlaneSlice<'_, T>; 2],
     max: u16,
     [(first, first_stride), (second, second_stride)]: [(&mut [T], usize); 2],
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     if let (Some(u_s), Some(v_s), Some(first), Some(second)) = (
         T::u8_slice(views[0].samples()),
@@ -173,23 +229,34 @@ fn put_pair<T: ReconSample>(
             window.block(u_s, views[0].stride_samples(), u_origin),
             window.block(v_s, views[1].stride_samples(), v_origin),
         ];
+        observer.window("direct");
         super::eight_bit::put_pair(
             backend,
             [&blocks[0], &blocks[1]],
             [(first, first_stride), (second, second_stride)],
+            observer,
         );
         return true;
     }
-    put_window(backend, window, bounds, views[0], max, first, first_stride)
-        && put_window(
-            backend,
-            window,
-            bounds,
-            views[1],
-            max,
-            second,
-            second_stride,
-        )
+    put_window(
+        backend,
+        window,
+        bounds,
+        views[0],
+        max,
+        first,
+        first_stride,
+        observer,
+    ) && put_window(
+        backend,
+        window,
+        bounds,
+        views[1],
+        max,
+        second,
+        second_stride,
+        observer,
+    )
 }
 
 #[inline]
@@ -199,15 +266,14 @@ fn put_wide(
     output: &mut [u16],
     stride: usize,
     max: u16,
+    observer: &mut impl ObserveRoute,
 ) {
     let sink = &mut Sink::PutWide {
         output,
         stride,
         max,
     };
-    if !super::sixteen_bit::predict(backend, block, sink) {
-        block::portable(backend, block, sink, None);
-    }
+    block::kernels_observed(backend, block, sink, None, observer);
 }
 
 #[expect(clippy::inline_always)]
@@ -220,6 +286,7 @@ fn put_window<T: ReconSample>(
     max: u16,
     output: &mut [T],
     stride: usize,
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     let in_place = window.origin(view.geometry(), bounds);
     if let (Some(origin), Some(samples), Some(output)) = (
@@ -228,7 +295,8 @@ fn put_window<T: ReconSample>(
         T::u8_slice_mut(&mut *output),
     ) {
         let block = window.block(samples, view.stride_samples(), origin);
-        super::eight_bit::put(backend, &block, output, stride);
+        observer.window("direct");
+        super::eight_bit::put_observed(backend, &block, output, stride, observer);
         return true;
     }
     if let (Some(origin), Some(samples), Some(output)) = (
@@ -237,10 +305,14 @@ fn put_window<T: ReconSample>(
         T::u16_slice_mut(&mut *output),
     ) {
         let block = window.block(samples, view.stride_samples(), origin);
-        put_wide(backend, &block, output, stride, max);
+        observer.window("direct");
+        put_wide(backend, &block, output, stride, max, observer);
         return true;
     }
-    in_place.is_none() && put_emulated(backend, *window, bounds, view, max, output, stride)
+    in_place.is_none()
+        && put_emulated(
+            backend, *window, bounds, view, max, output, stride, observer,
+        )
 }
 
 #[cold]
@@ -253,18 +325,21 @@ fn put_emulated<T: ReconSample>(
     max: u16,
     output: &mut [T],
     stride: usize,
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     if let (Some(view), Some(output)) = (view.as_u8(), T::u8_slice_mut(&mut *output)) {
-        return block::with_block(backend, &window, &view, bounds, 0, |block| {
-            super::eight_bit::put(backend, block, output, stride);
+        return block::with_block_route(backend, &window, &view, bounds, 0, |block, source| {
+            observer.window(source);
+            super::eight_bit::put_observed(backend, block, output, stride, observer);
         })
         .is_some();
     }
     let (Some(view), Some(output)) = (view.as_u16(), T::u16_slice_mut(output)) else {
         return false;
     };
-    block::with_block(backend, &window, &view, bounds, 0, |block| {
-        put_wide(backend, block, output, stride, max);
+    block::with_block_route(backend, &window, &view, bounds, 0, |block, source| {
+        observer.window(source);
+        put_wide(backend, block, output, stride, max, observer);
     })
     .is_some()
 }

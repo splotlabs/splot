@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use super::super::fullpel_u8::{Views, compound_frame_observed, put_frame_observed};
 use super::super::{
-    CompoundPredictor, SubpelPredictParams, predict_compound_average,
-    predict_compound_intermediate, predict_strided,
+    CompoundPredictor, InterpolationFilter, SubpelPredictParams, UnscaledPut,
+    predict_compound_average, predict_compound_intermediate, predict_compound_pair,
+    predict_strided,
 };
 use super::ObserveRoute;
-use crate::{PlaneSlice, ReconSample, Result};
+use crate::{CurrentFrameSurface, PlaneSlice, ReconSample, Result};
 use splot_core::simd::SimdBackend;
 
 /// Implementation and source window observed during one subpixel prediction.
@@ -47,6 +49,18 @@ impl Default for RouteProbe {
 }
 
 impl RouteProbe {
+    fn capture<T>(run: impl FnOnce(&mut Self) -> T) -> (T, Self) {
+        let mut probe = Self::default();
+        let output = run(&mut probe);
+        (output, probe)
+    }
+
+    fn checked_single(run: impl FnOnce(&mut Self) -> Result<()>) -> Result<Option<SubpelRoute>> {
+        let (output, probe) = Self::capture(run);
+        output?;
+        Ok(probe.single())
+    }
+
     fn single(self) -> Option<SubpelRoute> {
         match self.routes.as_slice() {
             [route] => Some(*route),
@@ -87,16 +101,9 @@ pub fn subpel_predict_block_strided_route_with<T: ReconSample, O: ReconSample>(
     output: &mut [O],
     output_stride: usize,
 ) -> Result<Option<SubpelRoute>> {
-    let mut probe = RouteProbe::default();
-    predict_strided(
-        backend,
-        reference,
-        params,
-        output,
-        output_stride,
-        &mut probe,
-    )?;
-    Ok(probe.single())
+    RouteProbe::checked_single(|probe| {
+        predict_strided(backend, reference, params, output, output_stride, probe)
+    })
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -196,17 +203,17 @@ pub fn subpel_predict_block_compound_intermediate_route_with<
     output: &mut [P],
     output_stride: usize,
 ) -> Result<Option<SubpelRoute>> {
-    let mut probe = RouteProbe::default();
-    predict_compound_intermediate(
-        backend,
-        reference,
-        params,
-        scratch,
-        output,
-        output_stride,
-        &mut probe,
-    )?;
-    Ok(probe.single())
+    RouteProbe::checked_single(|probe| {
+        predict_compound_intermediate(
+            backend,
+            reference,
+            params,
+            scratch,
+            output,
+            output_stride,
+            probe,
+        )
+    })
 }
 
 /// Blends a compound predictor and reports its implementation when it runs.
@@ -228,17 +235,76 @@ pub fn subpel_predict_block_compound_average_route_with<
     output: &mut [O],
     output_stride: usize,
 ) -> Result<Option<SubpelRoute>> {
-    let mut probe = RouteProbe::default();
-    predict_compound_average(
-        backend,
-        reference,
-        params,
-        pred0,
-        cwp_weight,
-        scratch,
-        output,
-        output_stride,
-        &mut probe,
-    )?;
-    Ok(probe.single())
+    RouteProbe::checked_single(|probe| {
+        predict_compound_average(
+            backend,
+            reference,
+            params,
+            pred0,
+            cwp_weight,
+            scratch,
+            output,
+            output_stride,
+            probe,
+        )
+    })
+}
+
+/// Writes one compound pair and reports the distinct implementation routes in call order.
+/// # Errors
+/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::too_many_arguments)]
+pub fn subpel_predict_block_compound_pair_route_with<T: ReconSample, O: ReconSample>(
+    backend: SimdBackend,
+    reference0: &PlaneSlice<'_, T>,
+    params0: &SubpelPredictParams,
+    reference1: &PlaneSlice<'_, T>,
+    params1: &SubpelPredictParams,
+    cwp_weight: i16,
+    output: &mut [O],
+    output_stride: usize,
+) -> Result<(bool, Vec<SubpelRoute>)> {
+    let (result, probe) = RouteProbe::capture(|probe| {
+        predict_compound_pair(
+            backend,
+            reference0,
+            params0,
+            reference1,
+            params1,
+            cwp_weight,
+            output,
+            output_stride,
+            probe,
+        )
+    });
+    Ok((result?, probe.routes))
+}
+
+/// Writes a frame prediction and reports the distinct implementation routes in call order.
+pub fn subpel_put_block_route_with<T: ReconSample>(
+    backend: SimdBackend,
+    surface: &mut CurrentFrameSurface<'_, '_, T>,
+    interp: InterpolationFilter,
+    luma: (&PlaneSlice<'_, T>, UnscaledPut),
+    chroma: Option<([&PlaneSlice<'_, T>; 2], UnscaledPut)>,
+) -> ([bool; 2], Vec<SubpelRoute>) {
+    let (result, probe) = RouteProbe::capture(|probe| {
+        put_frame_observed(backend, surface, interp, luma, chroma, probe)
+    });
+    (result, probe.routes)
+}
+
+/// Writes a frame compound prediction and reports the distinct implementation routes in call order.
+pub fn subpel_compound_block_route_with<T: ReconSample>(
+    backend: SimdBackend,
+    surface: &mut CurrentFrameSurface<'_, '_, T>,
+    interp: InterpolationFilter,
+    cwp_weight: i16,
+    luma: (Views<'_, '_, T>, [UnscaledPut; 2]),
+    chroma: Option<([Views<'_, '_, T>; 2], [UnscaledPut; 2])>,
+) -> ([bool; 2], Vec<SubpelRoute>) {
+    let (result, probe) = RouteProbe::capture(|probe| {
+        compound_frame_observed(backend, surface, interp, cwp_weight, luma, chroma, probe)
+    });
+    (result, probe.routes)
 }

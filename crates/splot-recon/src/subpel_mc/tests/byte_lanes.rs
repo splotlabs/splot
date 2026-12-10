@@ -880,13 +880,20 @@ fn check_byte_lanes() {
                         (&prep[1], &narrow[1], &put[1], &wide[1])
                     );
                     let mut direct = [vec![7u8; out_s * h], vec![7u8; out_s * h]];
-                    eight_bit::put(crate::test_backend(), &block, &mut direct[0], out_s);
+                    eight_bit::put_observed(
+                        crate::test_backend(),
+                        &block,
+                        &mut direct[0],
+                        out_s,
+                        &mut (),
+                    );
                     assert_eq!(direct[0], put[0]);
                     let [a, b] = &mut direct;
                     eight_bit::put_pair(
                         crate::test_backend(),
                         [&block, &block],
                         [(&mut a[..], out_s), (&mut b[..], out_s)],
+                        &mut (),
                     );
                     assert_eq!(direct, [put[0].clone(), put[0].clone()]);
                     let other = block::Block {

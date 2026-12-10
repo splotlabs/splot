@@ -68,6 +68,7 @@ pub(super) fn compound_at<P: CellSample>(
             clip,
             output,
             stride,
+            &mut (),
         )
 }
 
@@ -446,6 +447,7 @@ pub(super) fn cell_by_cell<P: CellSample>(
                 clip,
                 output,
                 stride,
+                &mut (),
             ) {
                 written[index / 64 % 4] |= 1 << (index % 64);
             }

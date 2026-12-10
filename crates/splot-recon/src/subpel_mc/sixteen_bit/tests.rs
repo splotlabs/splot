@@ -235,6 +235,7 @@ fn neon_compound_matches_portable() {
                                 (forward, max),
                                 &mut output,
                                 stride,
+                                &mut (),
                             );
                         let cell = [&first, &second]
                             .iter()

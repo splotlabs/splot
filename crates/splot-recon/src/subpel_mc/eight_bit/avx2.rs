@@ -61,12 +61,13 @@ pub(super) fn put_pair(
     t: Avx2,
     blocks: [&Block<'_, u8>; 2],
     outputs: [(&mut [u8], usize); 2],
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     if !fits(blocks[0]) || !fits(blocks[1]) {
         return false;
     }
     for (block, (output, stride)) in blocks.into_iter().zip(outputs) {
-        let _ = put(t, block, output, stride, &mut ());
+        let _ = put(t, block, output, stride, observer);
     }
     true
 }
@@ -76,13 +77,14 @@ pub(super) fn compound_cell<const P: usize>(
     pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
     outputs: [(&mut [u8], usize); P],
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     let mut handled = true;
     for (blocks, (output, stride)) in pairs.into_iter().zip(outputs) {
         let size = blocks[0].w;
-        if !cell::compound(t, blocks, size, forward, &mut *output, stride)
-            && !compound_fullpel(t, blocks, forward, output, stride)
-        {
+        if cell::compound(t, blocks, size, forward, &mut *output, stride) {
+            observer.kernel("subpel.byte.avx2.compound-cell");
+        } else if !compound_fullpel(t, blocks, forward, output, stride, observer) {
             handled = false;
         }
     }
@@ -95,6 +97,7 @@ pub(super) fn compound_fullpel(
     forward: i32,
     output: &mut [u8],
     stride: usize,
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     if !fits(blocks[0]) || !fits(blocks[1]) {
         return false;
@@ -107,6 +110,7 @@ pub(super) fn compound_fullpel(
             compound_on(t, blocks, forward, pred0, output, stride);
         });
     }
+    observer.kernel("subpel.byte.avx2.staged-pair");
     true
 }
 
@@ -115,6 +119,7 @@ pub(super) fn compound_strips<const P: usize>(
     pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
     outputs: [(&mut [u8], usize); P],
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     if !pairs
         .iter()
@@ -123,7 +128,7 @@ pub(super) fn compound_strips<const P: usize>(
         return false;
     }
     for (blocks, (output, stride)) in pairs.into_iter().zip(outputs) {
-        let _ = compound_fullpel(t, blocks, forward, output, stride);
+        let _ = compound_fullpel(t, blocks, forward, output, stride, observer);
     }
     true
 }

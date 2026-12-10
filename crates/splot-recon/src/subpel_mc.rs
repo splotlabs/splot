@@ -53,9 +53,11 @@ pub use refinemv_window::{REFINEMV_SEARCH_AREA, refinemv_search_windows_with};
 use route::ObserveRoute;
 #[cfg(feature = "test-oracle")]
 pub use route::probe::{
-    SubpelRoute, subpel_predict_bilinear_u8_route_with,
+    SubpelRoute, subpel_compound_block_route_with, subpel_predict_bilinear_u8_route_with,
     subpel_predict_block_compound_average_route_with,
-    subpel_predict_block_compound_intermediate_route_with, subpel_predict_block_strided_route_with,
+    subpel_predict_block_compound_intermediate_route_with,
+    subpel_predict_block_compound_pair_route_with, subpel_predict_block_strided_route_with,
+    subpel_put_block_route_with,
 };
 #[cfg(all(feature = "test-oracle", target_arch = "aarch64"))]
 pub use route::probe::{
@@ -741,6 +743,32 @@ pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
     output: &mut [O],
     output_stride: usize,
 ) -> Result<bool> {
+    predict_compound_pair(
+        backend,
+        reference0,
+        params0,
+        reference1,
+        params1,
+        cwp_weight,
+        output,
+        output_stride,
+        &mut (),
+    )
+}
+
+#[inline]
+#[expect(clippy::too_many_arguments)]
+fn predict_compound_pair<T: ReconSample, O: ReconSample>(
+    backend: SimdBackend,
+    reference0: &PlaneSlice<'_, T>,
+    params0: &SubpelPredictParams,
+    reference1: &PlaneSlice<'_, T>,
+    params1: &SubpelPredictParams,
+    cwp_weight: i16,
+    output: &mut [O],
+    output_stride: usize,
+    observer: &mut impl ObserveRoute,
+) -> Result<bool> {
     crate::intra_dc_math::validate_sample_type::<O>(params0.bit_depth)?;
     if !fast_admitted(params0, params1) {
         return Ok(false);
@@ -758,11 +786,13 @@ pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
         clip,
         output,
         output_stride,
+        observer,
     ))
 }
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
+#[expect(clippy::too_many_arguments)]
 fn compound_windows<T: ReconSample, O: ReconSample>(
     backend: SimdBackend,
     references: [&PlaneSlice<'_, T>; 2],
@@ -771,6 +801,7 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
     clip: (i32, u16),
     output: &mut [O],
     output_stride: usize,
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     if let (Some(o0), Some(o1)) = (
         windows[0].origin(references[0].geometry(), bounds[0]),
@@ -782,7 +813,15 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
         ) {
             let b0 = windows[0].block(s0, references[0].stride_samples(), o0);
             let b1 = windows[1].block(s1, references[1].stride_samples(), o1);
-            return block::compound_blocks(backend, [&b0, &b1], clip, output, output_stride);
+            observer.window("direct");
+            return block::compound_blocks(
+                backend,
+                [&b0, &b1],
+                clip,
+                output,
+                output_stride,
+                observer,
+            );
         }
         if let (Some(s0), Some(s1)) = (
             T::u16_slice(references[0].samples()),
@@ -790,7 +829,15 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
         ) {
             let b0 = windows[0].block(s0, references[0].stride_samples(), o0);
             let b1 = windows[1].block(s1, references[1].stride_samples(), o1);
-            return block::compound_blocks(backend, [&b0, &b1], clip, output, output_stride);
+            observer.window("direct");
+            return block::compound_blocks(
+                backend,
+                [&b0, &b1],
+                clip,
+                output,
+                output_stride,
+                observer,
+            );
         }
     }
     compound_windows_emulated(
@@ -801,11 +848,13 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
         clip,
         output,
         output_stride,
+        observer,
     )
 }
 
 #[cold]
 #[inline(never)]
+#[expect(clippy::too_many_arguments)]
 fn compound_windows_emulated<T: ReconSample, O: ReconSample>(
     backend: SimdBackend,
     references: [&PlaneSlice<'_, T>; 2],
@@ -814,6 +863,7 @@ fn compound_windows_emulated<T: ReconSample, O: ReconSample>(
     clip: (i32, u16),
     output: &mut [O],
     output_stride: usize,
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     if let [Some(first), Some(second)] = references.map(PlaneSlice::as_u8) {
         block::compound_emulated(
@@ -824,6 +874,7 @@ fn compound_windows_emulated<T: ReconSample, O: ReconSample>(
             clip,
             output,
             output_stride,
+            observer,
         )
     } else if let [Some(first), Some(second)] = references.map(PlaneSlice::as_u16) {
         block::compound_emulated(
@@ -834,6 +885,7 @@ fn compound_windows_emulated<T: ReconSample, O: ReconSample>(
             clip,
             output,
             output_stride,
+            observer,
         )
     } else {
         false

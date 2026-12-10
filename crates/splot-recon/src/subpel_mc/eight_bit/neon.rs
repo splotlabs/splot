@@ -375,11 +375,17 @@ pub(in crate::subpel_mc) fn compound_windows(
     forward: i32,
     output: &mut [u8],
     stride: usize,
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     let references = views.map(|view| (view.samples(), view.geometry()));
     let windows = [&windows[0], &windows[1]];
     let job = Windows(references, windows, bounds, forward, output, stride);
-    dot::run(t, job)
+    let mut family = "";
+    let written = dot::dispatch(t, job, observer.family_cap(), |route| family = route);
+    if written {
+        observer.kernel(family);
+    }
+    written
 }
 
 pub(in crate::subpel_mc) struct Programs<'a, 'b>(Program<'a, 'b>, usize, &'a mut Written);
@@ -516,6 +522,7 @@ pub(in crate::subpel_mc) fn put_pair(
     t: Neon,
     blocks: [&Block<'_, u8>; 2],
     [(first, first_stride), (second, second_stride)]: [(&mut [u8], usize); 2],
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     let first = &mut Put {
         output: first,
@@ -525,9 +532,12 @@ pub(in crate::subpel_mc) fn put_pair(
         output: second,
         stride: second_stride,
     };
-    dot::run(
+    observer.kernel("subpel.byte.neon.paired-put");
+    dot::dispatch(
         t,
         Strips([Strip(blocks[0], first), Strip(blocks[1], second)]),
+        observer.family_cap(),
+        |route| observer.kernel(route),
     );
     true
 }
@@ -538,8 +548,15 @@ pub(in crate::subpel_mc) fn compound_cell<const P: usize>(
     pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
     outputs: [(&mut [u8], usize); P],
+    observer: &mut impl ObserveRoute,
 ) -> bool {
-    dot::run(t, Compound::<true, P>(pairs, forward, outputs));
+    observer.kernel("subpel.byte.neon.compound-cell");
+    dot::dispatch(
+        t,
+        Compound::<true, P>(pairs, forward, outputs),
+        observer.family_cap(),
+        |route| observer.kernel(route),
+    );
     true
 }
 
@@ -550,8 +567,10 @@ pub(in crate::subpel_mc) fn compound_fullpel(
     forward: i32,
     output: &mut [u8],
     stride: usize,
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     fullpel_pair(t, blocks, forward, output, stride);
+    observer.kernel("subpel.byte.neon.fullpel-pair");
     true
 }
 
@@ -574,8 +593,15 @@ pub(in crate::subpel_mc) fn compound_strips<const P: usize>(
     pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
     outputs: [(&mut [u8], usize); P],
+    observer: &mut impl ObserveRoute,
 ) -> bool {
-    dot::run(t, Compound::<false, P>(pairs, forward, outputs));
+    observer.kernel("subpel.byte.neon.compound-strips");
+    dot::dispatch(
+        t,
+        Compound::<false, P>(pairs, forward, outputs),
+        observer.family_cap(),
+        |route| observer.kernel(route),
+    );
     true
 }
 

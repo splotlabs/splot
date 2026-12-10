@@ -35,7 +35,8 @@ fn fits<T>(block: &Block<'_, T>) -> bool {
     (block.w == 4 && block.h.is_multiple_of(2)) || block.w >= 8
 }
 
-pub(super) fn predict<T: ReconSample>(
+#[cfg(test)]
+fn predict<T: ReconSample>(
     backend: SimdBackend,
     block: &Block<'_, T>,
     sink: &mut Sink<'_>,
@@ -94,13 +95,14 @@ pub(super) fn compound(
     clip: (i32, u16),
     output: &mut [u16],
     stride: usize,
+    observer: &mut impl ObserveRoute,
 ) -> bool {
     let (w, h) = (blocks[0].w, blocks[0].h);
     let cell = |b: &Block<'_, u16>| b.w == w && b.h == h && is_cell(w, h, b.horizontal, b.vertical);
     if !(cell(blocks[0]) && cell(blocks[1])) {
         return false;
     }
-    compound_cell(backend, blocks, clip, output, stride);
+    compound_cell(backend, blocks, clip, output, stride, observer);
     true
 }
 
@@ -111,15 +113,28 @@ fn compound_cell(
     clip: (i32, u16),
     output: &mut [u16],
     stride: usize,
+    observer: &mut impl ObserveRoute,
 ) {
-    dispatch!(backend, compound_cell(blocks, clip, output, stride), {
-        let len = blocks.map(block::stage_needed);
-        block::with_stage(len[0].max(len[1]), None, |stage| {
-            super::portable::compound_u16(backend, blocks, clip.0, clip.1, stage, output, stride);
-        });
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = backend.avx2_token() {
+        avx2::compound_cell(t, blocks, clip, output, stride);
+        observer.kernel("subpel.word.avx2.compound-cell");
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(t) = backend.neon_token() {
+        neon::compound_cell(t, blocks, clip, output, stride);
+        observer.kernel("subpel.word.neon.compound-cell");
+        return;
+    }
+    let len = blocks.map(block::stage_needed);
+    block::with_stage(len[0].max(len[1]), None, |stage| {
+        super::portable::compound_u16(backend, blocks, clip.0, clip.1, stage, output, stride);
     });
+    observer.kernel("subpel.word.portable.compound-cell");
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(super) fn compound_windows(
     backend: SimdBackend,
     views: [&PlaneSlice<'_, u16>; 2],
@@ -128,11 +143,26 @@ pub(super) fn compound_windows(
     clip: (i32, u16),
     output: &mut [u16],
     stride: usize,
+    observer: &mut impl ObserveRoute,
 ) -> bool {
-    dispatch!(
-        backend,
-        compound_windows(views, windows, bounds, clip, output, stride),
-        block::copied(backend, views, windows, bounds, clip, output, stride)
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = backend.avx2_token() {
+        let written = avx2::compound_windows(t, views, windows, bounds, clip, output, stride);
+        if written {
+            observer.kernel("subpel.word.avx2.compound-window");
+        }
+        return written;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(t) = backend.neon_token() {
+        let written = neon::compound_windows(t, views, windows, bounds, clip, output, stride);
+        if written {
+            observer.kernel("subpel.word.neon.compound-window");
+        }
+        return written;
+    }
+    block::copied(
+        backend, views, windows, bounds, clip, output, stride, observer,
     )
 }
 

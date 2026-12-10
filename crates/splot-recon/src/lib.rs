@@ -254,9 +254,11 @@ pub use subpel_mc::{
 #[cfg(feature = "test-oracle")]
 #[doc(hidden)]
 pub use subpel_mc::{
-    SubpelRoute, subpel_predict_bilinear_u8_route_with,
+    SubpelRoute, subpel_compound_block_route_with, subpel_predict_bilinear_u8_route_with,
     subpel_predict_block_compound_average_route_with,
-    subpel_predict_block_compound_intermediate_route_with, subpel_predict_block_strided_route_with,
+    subpel_predict_block_compound_intermediate_route_with,
+    subpel_predict_block_compound_pair_route_with, subpel_predict_block_strided_route_with,
+    subpel_put_block_route_with,
 };
 #[cfg(all(feature = "test-oracle", target_arch = "aarch64"))]
 #[doc(hidden)]
