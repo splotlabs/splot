@@ -359,15 +359,20 @@ pub(super) fn program(
     shape: (usize, usize),
     cells: &[Cell],
     clip: (i32, u16),
+    observer: &mut impl ObserveRoute,
 ) -> Written {
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
-        return avx2::program(t, planes, shape, cells, clip);
+        let written = avx2::program(t, planes, shape, cells, clip);
+        if written != [[0; 4]; 2] {
+            observer.kernel("subpel.byte.avx2.cell-program");
+        }
+        return written;
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(t) = backend.neon_token() {
-        return neon::program(t, planes, shape, cells, clip);
+        return neon::program(t, planes, shape, cells, clip, observer);
     }
-    let _ = (backend, planes, shape, cells, clip);
+    let _ = (backend, planes, shape, cells, clip, observer);
     [[0; 4]; 2]
 }

@@ -367,6 +367,7 @@ pub(in crate::subpel_mc) struct Windows<'a, 'b>(
 );
 
 #[inline]
+#[expect(clippy::too_many_arguments)]
 pub(in crate::subpel_mc) fn compound_windows(
     t: Neon,
     views: [&PlaneSlice<'_, u8>; 2],
@@ -397,6 +398,7 @@ pub(in crate::subpel_mc) fn program(
     (filter, size): (usize, usize),
     cells: &[Cell],
     (forward, _): (i32, u16),
+    observer: &mut impl ObserveRoute,
 ) -> Written {
     let mut written = [[0; 4]; 2];
     let Some((views, ..)) = &planes[0] else {
@@ -418,7 +420,17 @@ pub(in crate::subpel_mc) fn program(
         cells,
         forward,
     };
-    dot::run(t, Programs(program, size, &mut written));
+    let mut family = "";
+    dot::dispatch(
+        t,
+        Programs(program, size, &mut written),
+        observer.family_cap(),
+        |route| family = route,
+    );
+    if written != [[0; 4]; 2] {
+        observer.kernel("subpel.byte.neon.cell-program");
+        observer.kernel(family);
+    }
     written
 }
 

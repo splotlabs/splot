@@ -17,20 +17,6 @@ mod neon;
 #[cfg(test)]
 mod tests;
 
-macro_rules! dispatch {
-    ($backend:expr, $f:ident($($arg:expr),* $(,)?), $fallback:expr) => {{
-        #[cfg(target_arch = "x86_64")]
-        if let Some(t) = $backend.avx2_token() {
-            return avx2::$f(t, $($arg),*);
-        }
-        #[cfg(target_arch = "aarch64")]
-        if let Some(t) = $backend.neon_token() {
-            return neon::$f(t, $($arg),*);
-        }
-        $fallback
-    }};
-}
-
 fn fits<T>(block: &Block<'_, T>) -> bool {
     (block.w == 4 && block.h.is_multiple_of(2)) || block.w >= 8
 }
@@ -172,9 +158,24 @@ pub(super) fn program(
     shape: (usize, usize),
     cells: &[Cell],
     clip: (i32, u16),
+    observer: &mut impl ObserveRoute,
 ) -> Written {
-    dispatch!(backend, program(planes, shape, cells, clip), {
-        let _ = (backend, planes, shape, cells, clip);
-        [[0; 4]; 2]
-    })
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = backend.avx2_token() {
+        let written = avx2::program(t, planes, shape, cells, clip);
+        if written != [[0; 4]; 2] {
+            observer.kernel("subpel.word.avx2.cell-program");
+        }
+        return written;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(t) = backend.neon_token() {
+        let written = neon::program(t, planes, shape, cells, clip);
+        if written != [[0; 4]; 2] {
+            observer.kernel("subpel.word.neon.cell-program");
+        }
+        return written;
+    }
+    let _ = (backend, planes, shape, cells, clip, observer);
+    [[0; 4]; 2]
 }

@@ -53,8 +53,8 @@ pub use refinemv_window::{REFINEMV_SEARCH_AREA, refinemv_search_windows_with};
 use route::ObserveRoute;
 #[cfg(feature = "test-oracle")]
 pub use route::probe::{
-    SubpelRoute, subpel_compound_block_route_with, subpel_predict_bilinear_u8_route_with,
-    subpel_predict_block_compound_average_route_with,
+    SubpelRoute, subpel_compound_block_route_with, subpel_compound_cells_route_with,
+    subpel_predict_bilinear_u8_route_with, subpel_predict_block_compound_average_route_with,
     subpel_predict_block_compound_intermediate_route_with,
     subpel_predict_block_compound_pair_route_with, subpel_predict_block_strided_route_with,
     subpel_put_block_route_with,

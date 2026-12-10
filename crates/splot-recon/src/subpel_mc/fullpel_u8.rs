@@ -278,6 +278,7 @@ fn put_wide(
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
+#[expect(clippy::too_many_arguments)]
 fn put_window<T: ReconSample>(
     backend: SimdBackend,
     window: &block::Window,
@@ -317,6 +318,7 @@ fn put_window<T: ReconSample>(
 
 #[cold]
 #[inline(never)]
+#[expect(clippy::too_many_arguments)]
 fn put_emulated<T: ReconSample>(
     backend: SimdBackend,
     window: block::Window,

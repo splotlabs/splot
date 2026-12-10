@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use super::super::cell::{CellPlane, Written, compound_cells_observed};
 use super::super::fullpel_u8::{Views, compound_frame_observed, put_frame_observed};
 use super::super::{
-    CompoundPredictor, InterpolationFilter, SubpelPredictParams, UnscaledPut,
+    CompoundCells, CompoundPredictor, InterpolationFilter, SubpelPredictParams, UnscaledPut,
     predict_compound_average, predict_compound_intermediate, predict_compound_pair,
     predict_strided,
 };
 use super::ObserveRoute;
-use crate::{CurrentFrameSurface, PlaneSlice, ReconSample, Result};
+use crate::{BitDepth, CurrentFrameSurface, PlaneSlice, ReconSample, Result};
 use splot_core::simd::SimdBackend;
 
 /// Implementation and source window observed during one subpixel prediction.
@@ -49,20 +50,20 @@ impl Default for RouteProbe {
 }
 
 impl RouteProbe {
-    fn capture<T>(run: impl FnOnce(&mut Self) -> T) -> (T, Self) {
+    fn capture<T>(run: impl FnOnce(&mut Self) -> T) -> (T, Vec<SubpelRoute>) {
         let mut probe = Self::default();
         let output = run(&mut probe);
-        (output, probe)
+        (output, probe.routes)
     }
 
     fn checked_single(run: impl FnOnce(&mut Self) -> Result<()>) -> Result<Option<SubpelRoute>> {
-        let (output, probe) = Self::capture(run);
+        let (output, routes) = Self::capture(run);
         output?;
-        Ok(probe.single())
+        Ok(Self::single(&routes))
     }
 
-    fn single(self) -> Option<SubpelRoute> {
-        match self.routes.as_slice() {
+    fn single(routes: &[SubpelRoute]) -> Option<SubpelRoute> {
+        match routes {
             [route] => Some(*route),
             _ => None,
         }
@@ -170,7 +171,7 @@ pub fn subpel_predict_block_strided_capped_route_with<
         output_stride,
         &mut probe,
     )?;
-    Ok(probe.single())
+    Ok(RouteProbe::single(&probe.routes))
 }
 
 /// Writes one bilinear byte-to-word prediction and reports its implementation when it runs.
@@ -185,7 +186,7 @@ pub fn subpel_predict_bilinear_u8_route_with<T: ReconSample>(
     super::super::search_window::predict_bilinear_u8(
         backend, view, params, output, stride, &mut probe,
     );
-    probe.single()
+    RouteProbe::single(&probe.routes)
 }
 
 /// Writes one compound intermediate and reports its implementation when it runs.
@@ -264,7 +265,7 @@ pub fn subpel_predict_block_compound_pair_route_with<T: ReconSample, O: ReconSam
     output: &mut [O],
     output_stride: usize,
 ) -> Result<(bool, Vec<SubpelRoute>)> {
-    let (result, probe) = RouteProbe::capture(|probe| {
+    let (result, routes) = RouteProbe::capture(|probe| {
         predict_compound_pair(
             backend,
             reference0,
@@ -277,7 +278,7 @@ pub fn subpel_predict_block_compound_pair_route_with<T: ReconSample, O: ReconSam
             probe,
         )
     });
-    Ok((result?, probe.routes))
+    Ok((result?, routes))
 }
 
 /// Writes a frame prediction and reports the distinct implementation routes in call order.
@@ -288,10 +289,7 @@ pub fn subpel_put_block_route_with<T: ReconSample>(
     luma: (&PlaneSlice<'_, T>, UnscaledPut),
     chroma: Option<([&PlaneSlice<'_, T>; 2], UnscaledPut)>,
 ) -> ([bool; 2], Vec<SubpelRoute>) {
-    let (result, probe) = RouteProbe::capture(|probe| {
-        put_frame_observed(backend, surface, interp, luma, chroma, probe)
-    });
-    (result, probe.routes)
+    RouteProbe::capture(|probe| put_frame_observed(backend, surface, interp, luma, chroma, probe))
 }
 
 /// Writes a frame compound prediction and reports the distinct implementation routes in call order.
@@ -303,8 +301,21 @@ pub fn subpel_compound_block_route_with<T: ReconSample>(
     luma: (Views<'_, '_, T>, [UnscaledPut; 2]),
     chroma: Option<([Views<'_, '_, T>; 2], [UnscaledPut; 2])>,
 ) -> ([bool; 2], Vec<SubpelRoute>) {
-    let (result, probe) = RouteProbe::capture(|probe| {
+    RouteProbe::capture(|probe| {
         compound_frame_observed(backend, surface, interp, cwp_weight, luma, chroma, probe)
-    });
-    (result, probe.routes)
+    })
+}
+
+/// Writes a cell program and reports the distinct implementation routes in call order.
+pub fn subpel_compound_cells_route_with<T: ReconSample, O: ReconSample>(
+    backend: SimdBackend,
+    planes: [Option<CellPlane<'_, '_, T, O>>; 2],
+    interp: InterpolationFilter,
+    size: usize,
+    cells: &mut CompoundCells,
+    clip: (i16, BitDepth),
+) -> (Written, Vec<SubpelRoute>) {
+    RouteProbe::capture(|probe| {
+        compound_cells_observed(backend, planes, interp, size, cells, clip, probe)
+    })
 }

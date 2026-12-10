@@ -4,7 +4,7 @@
 //! Fused § 7.13.3.18 prediction of 4x4 and 8x8 compound cells.
 
 use super::block::{self, Window};
-use super::{CellPlacement, InterpolationFilter};
+use super::{CellPlacement, InterpolationFilter, ObserveRoute};
 use crate::PlaneSlice;
 use crate::format::ReconSample;
 use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u32x4, u64x2};
@@ -17,6 +17,7 @@ pub(super) trait CellSample: block::Sample {
         shape: (usize, usize),
         cells: &[Cell],
         clip: (i32, u16),
+        observer: &mut impl ObserveRoute,
     ) -> Written;
 }
 
@@ -28,8 +29,9 @@ impl CellSample for u8 {
         shape: (usize, usize),
         cells: &[Cell],
         clip: (i32, u16),
+        observer: &mut impl ObserveRoute,
     ) -> Written {
-        super::eight_bit::program(backend, planes, shape, cells, clip)
+        super::eight_bit::program(backend, planes, shape, cells, clip, observer)
     }
 }
 
@@ -41,8 +43,9 @@ impl CellSample for u16 {
         shape: (usize, usize),
         cells: &[Cell],
         clip: (i32, u16),
+        observer: &mut impl ObserveRoute,
     ) -> Written {
-        super::sixteen_bit::program(backend, planes, shape, cells, clip)
+        super::sixteen_bit::program(backend, planes, shape, cells, clip, observer)
     }
 }
 
@@ -322,7 +325,7 @@ impl CompoundCells {
     }
 }
 
-type CellPlane<'a, 'b, T, O> = (&'a [PlaneSlice<'b, T>; 2], &'a mut [O], usize);
+pub(super) type CellPlane<'a, 'b, T, O> = (&'a [PlaneSlice<'b, T>; 2], &'a mut [O], usize);
 pub(super) type Plane<'a, 'b, P> = ([PlaneSlice<'b, P>; 2], &'a mut [P], usize);
 pub(super) type Written = [[u64; PROGRAM_CELLS / 64]; 2];
 pub(super) type Cell = ([u32; 2], [CellPlacement; 2]);
@@ -344,11 +347,24 @@ pub(crate) fn subpel_compound_cells<T: ReconSample, O: ReconSample>(
 #[inline]
 pub fn subpel_compound_cells_with<T: ReconSample, O: ReconSample>(
     backend: SimdBackend,
+    planes: [Option<CellPlane<'_, '_, T, O>>; 2],
+    interp: InterpolationFilter,
+    size: usize,
+    cells: &mut CompoundCells,
+    clip: (i16, crate::format::BitDepth),
+) -> Written {
+    compound_cells_observed(backend, planes, interp, size, cells, clip, &mut ())
+}
+
+#[inline]
+pub(super) fn compound_cells_observed<T: ReconSample, O: ReconSample>(
+    backend: SimdBackend,
     mut planes: [Option<CellPlane<'_, '_, T, O>>; 2],
     interp: InterpolationFilter,
     size: usize,
     cells: &mut CompoundCells,
     (cwp_weight, bit_depth): (i16, crate::format::BitDepth),
+    observer: &mut impl ObserveRoute,
 ) -> Written {
     if size != 4 && size != 8 {
         return [[0; PROGRAM_CELLS / 64]; 2];
@@ -362,7 +378,7 @@ pub fn subpel_compound_cells_with<T: ReconSample, O: ReconSample>(
                 (*stride >= size).then_some((views, O::$as_out(output)?, *stride))
             });
             by_geometry(planes, |planes| {
-                program(backend, planes, interp, size, cells, clip)
+                program(backend, planes, interp, size, cells, clip, observer)
             })
         }};
     }
@@ -404,12 +420,22 @@ fn program<P: CellSample>(
     size: usize,
     cells: &CompoundCells,
     clip: (i32, u16),
+    observer: &mut impl ObserveRoute,
 ) -> Written {
     let filter = usize::from(interp.pass_index(size as u32));
     let len = cells.len.min(PROGRAM_CELLS);
     let cells = &cells.cells[..len];
-    let written = P::program(backend, &mut planes, (filter, size), cells, clip);
-    cell_by_cell(backend, &mut planes, (filter, size), cells, clip, written)
+    observer.window("cell-program");
+    let written = P::program(backend, &mut planes, (filter, size), cells, clip, observer);
+    cell_by_cell(
+        backend,
+        &mut planes,
+        (filter, size),
+        cells,
+        clip,
+        written,
+        observer,
+    )
 }
 
 pub(super) fn cell_by_cell<P: CellSample>(
@@ -419,6 +445,7 @@ pub(super) fn cell_by_cell<P: CellSample>(
     cells: &[Cell],
     clip: (i32, u16),
     mut written: Written,
+    observer: &mut impl ObserveRoute,
 ) -> Written {
     for (index, &([row, col], placements)) in cells.iter().enumerate() {
         if written[0][index / 64 % 4] & 1 << (index % 64) != 0 {
@@ -447,7 +474,7 @@ pub(super) fn cell_by_cell<P: CellSample>(
                 clip,
                 output,
                 stride,
-                &mut (),
+                observer,
             ) {
                 written[index / 64 % 4] |= 1 << (index % 64);
             }

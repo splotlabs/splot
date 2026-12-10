@@ -26,12 +26,6 @@ pub(super) trait Job {
 
 #[allow(clippy::inline_always, reason = "one dispatch per kernel call")]
 #[inline(always)]
-pub(super) fn run<J: Job>(t: Neon, job: J) -> J::Output {
-    dispatch(t, job, 2, |_| ())
-}
-
-#[allow(clippy::inline_always, reason = "one dispatch per kernel call")]
-#[inline(always)]
 pub(super) fn dispatch<J: Job>(
     t: Neon,
     job: J,
