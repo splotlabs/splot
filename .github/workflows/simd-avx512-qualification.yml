@@ -24,6 +24,10 @@ on:
         type: choice
         options: [auto, sse2, avx2, avx512]
         default: auto
+      wide_comparison:
+        description: Compare this exact selector with AVX2 and AVX-512
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -77,3 +81,13 @@ jobs:
               total += sum(ids.values())
               print(f'{suite}: {len(rows)} listed, {sum(ids.values())} checked; ' + json.dumps(ids, sort_keys=True))
           assert total, 'No workloads had a parity check'
+      - name: Compare one exact selector in the same release executable
+        if: inputs.wide_comparison
+        env:
+          AUDIT_SUITE: ${{ inputs.suites }}
+          AUDIT_SELECTOR: ${{ inputs.prefix }}
+        run: |
+          grep -qw avx512f /proc/cpuinfo
+          python3 scripts/kernel-suite.py compare --suite "$AUDIT_SUITE" --case "$AUDIT_SELECTOR" \
+            --before-backend avx2 --after-backend avx512 --pairs 6 --repeats 2 --control --out "$RUNNER_TEMP/paired-control"
+          python3 scripts/kernel-suite.py report "$RUNNER_TEMP/paired-control"
