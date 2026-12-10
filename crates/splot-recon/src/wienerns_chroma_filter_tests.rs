@@ -73,12 +73,11 @@ fn time_chroma<T: ReconSample + LumaSimdSource + ChromaOutputSample>(depth: BitD
             format!("/filter{ds}")
         };
         let label = format!("recon/{name}/{}bit/{w}x{h}{suffix}", depth.bits());
-        if !selected_case(&label)
-            && !(work == "bound"
-                && ["generic", "native"]
-                    .iter()
-                    .any(|name| selected_case(&format!("{label}/{name}"))))
-        {
+        let bound_selected = work == "bound"
+            && ["generic", "native"]
+                .iter()
+                .any(|name| selected_case(&format!("{label}/{name}")));
+        if !(selected_case(&label) || bound_selected) {
             continue;
         }
         let cw = w + 2 * R;

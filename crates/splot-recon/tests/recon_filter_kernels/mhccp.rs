@@ -151,7 +151,7 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usi
                     centre,
                     w,
                     [(&mut u[1..=n], w), (&mut v[1..=n], w)],
-                ))
+                ));
             },
             |[u, v]| {
                 check_output(u, &expected_u);

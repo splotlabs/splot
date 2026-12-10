@@ -131,7 +131,7 @@ fn smooth<T: ReconSample>(
                 predict_intra_smooth_rect_into_with(
                     backend, depth, size, mode, edges, output, width,
                 )
-                .unwrap()
+                .unwrap();
             },
         );
     }
@@ -199,7 +199,7 @@ fn run<T: ReconSample>(selection @ (_, resolved): (SimdPolicy, ResolvedBackend),
                         output,
                         width,
                     )
-                    .unwrap()
+                    .unwrap();
                 },
             );
         }
@@ -212,7 +212,7 @@ fn run<T: ReconSample>(selection @ (_, resolved): (SimdPolicy, ResolvedBackend),
             let colors: [u16; 8] = input[..8].try_into().unwrap();
             let map: Vec<_> = input[..n].iter().map(|p| (p & 7) as u8).collect();
             let mut reference = vec![GUARD; n + 2];
-            for (sample, &index) in reference[1..n + 1].iter_mut().zip(&map) {
+            for (sample, &index) in reference[1..=n].iter_mut().zip(&map) {
                 *sample = colors[usize::from(index)];
             }
             let label = format!("recon/palette/{}bit/{width}x{height}", depth.bits());

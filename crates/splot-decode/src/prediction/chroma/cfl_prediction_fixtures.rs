@@ -26,7 +26,7 @@ fn check<T: ReconSample, const N: usize>(
             run(outputs.each_mut().map(|output| {
                 let len = output.len();
                 &mut output[1..len - 1]
-            }))
+            }));
         },
         |outputs, ()| {
             for (got, want) in outputs.iter().zip(reference) {

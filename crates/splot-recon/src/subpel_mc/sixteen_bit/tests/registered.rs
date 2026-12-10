@@ -81,7 +81,7 @@ fn kernel_timing_word_interpolation() {
             params: p,
         };
         case.sinks("shared", &fixture, |sink| {
-            portable::predict_staged(backend, black_box(&block), sink)
+            portable::predict_staged(backend, black_box(&block), sink);
         });
         #[cfg(target_arch = "aarch64")]
         if let Some(neon) = backend.neon_token() {
@@ -91,7 +91,7 @@ fn kernel_timing_word_interpolation() {
                 ..fixture
             };
             case.sinks("neon", &fixture, |sink| {
-                neon::predict(neon, black_box(&block), sink)
+                neon::predict(neon, black_box(&block), sink);
             });
         }
         #[cfg(target_arch = "x86_64")]

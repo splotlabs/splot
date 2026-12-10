@@ -34,13 +34,13 @@ pub(super) fn gather_cases<T: ReconSample + CflLaneSample>(depth: BitDepth) {
             for filter in 0..3 {
                 match (format, filter) {
                     (PixelFormat::Yuv420, 0) => {
-                        gather::<T, 0>(selection, &frame, block, filter, suffix)
+                        gather::<T, 0>(selection, &frame, block, filter, suffix);
                     }
                     (PixelFormat::Yuv420, 1) => {
-                        gather::<T, 1>(selection, &frame, block, filter, suffix)
+                        gather::<T, 1>(selection, &frame, block, filter, suffix);
                     }
                     (PixelFormat::Yuv420, 2) => {
-                        gather::<T, 2>(selection, &frame, block, filter, suffix)
+                        gather::<T, 2>(selection, &frame, block, filter, suffix);
                     }
                     _ => gather::<T, RUNTIME_WEIGHTS>(selection, &frame, block, filter, suffix),
                 }

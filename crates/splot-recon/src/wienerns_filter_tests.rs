@@ -52,7 +52,7 @@ fn time_luma<T: ReconSample>(depth: BitDepth) {
                 height: w,
                 output_stride: stride,
                 bit_depth: depth,
-                coeffs_by_class: &coeffs[..1 + usize::from(mixed)],
+                coeffs_by_class: &coeffs[..=usize::from(mixed)],
                 subclasses: None,
             };
             let label = format!("recon/{name}/{}bit/{w}x{w}", depth.bits());

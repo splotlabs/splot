@@ -443,7 +443,7 @@ fn time_pc_wiener<T: ReconSample>(depth: BitDepth) {
                 &mut vec![guard; stride * w],
                 |out| {
                     pc_wiener_filter_block_padded_with(backend, out, &params, (checked, col))
-                        .unwrap()
+                        .unwrap();
                 },
                 |out, ()| {
                     let mut expected = vec![guard; stride * w];
