@@ -704,7 +704,7 @@ fearless_simd::kernel!(
         token: Avx2,
         rows: &mut [u8],
         stride: usize,
-        (width, kind): (usize, BawpByteRows),
+        geometry: (usize, BawpByteRows),
         alpha: i16,
         beta: i32,
     ) {
@@ -715,6 +715,7 @@ fearless_simd::kernel!(
             _mm256_permute4x64_epi64, _mm256_set1_epi32, _mm256_srai_epi32,
         };
         use fearless_simd::{SimdFrom, u8x16};
+        let (width, kind) = geometry;
         let alpha = _mm256_set1_epi32(i32::from(alpha as u16));
         let beta = _mm256_set1_epi32(beta);
         let scale = |samples: __m128i| -> [u8; 16] {
