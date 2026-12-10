@@ -109,7 +109,7 @@ fn dip<T: ReconSample>(
                 out,
                 w,
             )
-            .unwrap()
+            .unwrap();
         },
     );
 }
@@ -121,12 +121,12 @@ fn angular<T: ReconSample>(
     input: &[T],
 ) {
     direction::check_derivatives();
-    let w = size.width();
-    let n = size.sample_count();
-    let (primary, secondary) = (&input[7..7 + n], &input[..n]);
-    let expected: Vec<_> = (0..n)
+    let width = size.width();
+    let count = size.sample_count();
+    let (primary, secondary) = (&input[7..7 + count], &input[..count]);
+    let expected: Vec<_> = (0..count)
         .map(|i| {
-            let (x, y) = (i % w, i / w);
+            let (x, y) = (i % width, i / width);
             let (row, column, index) = if angle < 90 {
                 (y, x, 90 - angle)
             } else {
@@ -146,7 +146,7 @@ fn angular<T: ReconSample>(
     check_block(
         host,
         (name, depth, size),
-        w,
+        width,
         &format!(r#"{{"angle":{angle},"reset":"copy-primary"}}"#),
         sample_bytes(primary).chain(sample_bytes(secondary)),
         (
@@ -190,7 +190,7 @@ pub(super) fn blocks<T: ReconSample>(
                 out,
                 w,
             )
-            .unwrap()
+            .unwrap();
         },
     );
     angular(host, ("ibp_dr", depth, size), 45, input);
@@ -291,7 +291,7 @@ pub(super) fn extra<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
                 *out,
                 ((5 * u32::from(left) + 6 * u32::from(corner) + 5 * u32::from(above) + 8) / 16)
                     as u16
-            )
+            );
         },
     );
 }
