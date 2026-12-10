@@ -217,6 +217,11 @@ pub use secondary_transform::{
 /// transform block's built-in quantizer-matrix region without depending on
 /// `splot-tables` directly.
 pub use splot_tables::tables::quantizer::QM_OFFSET;
+#[cfg(feature = "test-oracle")]
+#[doc(hidden)]
+pub use subpel_mc::oracle::{
+    blend_compound_average_weighted_sample, reference_subpel, reference_subpel_compound,
+};
 pub use subpel_mc::{
     BilinearOverlapCarry, CellPlacement, CompoundCells, CompoundPredictor, InterpolationFilter,
     REFINEMV_NEIGHBORS, REFINEMV_SEARCH_AREA, SubpelPredictParams, UnscaledPut,

@@ -24,6 +24,8 @@ mod block;
 mod cell;
 mod eight_bit;
 mod fullpel_u8;
+#[cfg(any(test, feature = "test-oracle"))]
+pub(crate) mod oracle;
 mod portable;
 mod refinemv_window;
 #[cfg_attr(

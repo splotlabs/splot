@@ -96,24 +96,47 @@ fn compound<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
         }
         let mut dst = vec![T::try_from_u16(165).unwrap(); expected.len()];
         let label = format!("subpel/{}/{size}x{size}/{case}", depth.bits());
-        let mut run = || {
-            assert!(
-                subpel_predict_block_compound_average_fast_validated_strided_into_with(
-                    backend,
-                    black_box(&view),
-                    black_box(&first),
-                    black_box(&view),
-                    black_box(&second),
-                    weight as i16,
-                    black_box(&mut dst[1..]),
-                    stride,
-                )
-                .unwrap()
-            );
-        };
-        run();
-        measure(&label, run);
-        check_samples(&label, &dst, &expected);
+        if !kernel_timing::selected_case(&label) {
+            continue;
+        }
+        let descriptor = format!(
+            r#"{{"version":1,"operation":"compound-pair","bit_depth":{},"shape":[{size},{size}],"source_shape":[64,64],"strides":[64,{stride}],"destination_offset":1,"guard":165,"seed":{SAMPLE_SEED},"filter":"bilinear","start_q10":[[{},{}],[{},{}]],"step_q10":[1024,1024],"bounds":[0,0,63,63],"forward_weight":{weight},"mutable_state":"overwrite","pixels_per_call":{},"parity":true}}"#,
+            depth.bits(),
+            first.start_x,
+            first.start_y,
+            second.start_x,
+            second.start_y,
+            size * size
+        );
+        let hash = kernel_timing::fingerprint(
+            pixels
+                .iter()
+                .flat_map(|v| v.to_u16().to_le_bytes())
+                .chain(descriptor.bytes()),
+        );
+        checked_motion(
+            &label,
+            &descriptor,
+            hash,
+            "unknown",
+            &mut dst,
+            |out| {
+                assert!(
+                    subpel_predict_block_compound_average_fast_validated_strided_into_with(
+                        backend,
+                        black_box(&view),
+                        black_box(&first),
+                        black_box(&view),
+                        black_box(&second),
+                        weight as i16,
+                        black_box(&mut out[1..]),
+                        stride
+                    )
+                    .unwrap()
+                );
+            },
+            |out| check_samples(&label, out, &expected),
+        );
     }
 }
 
@@ -132,73 +155,125 @@ fn frame_blocks<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
     let views: [[_; 2]; 3] = std::array::from_fn(|p| {
         [0, 1].map(|r| PlaneSlice::from_contiguous(&planes[2 * p + r], SIDE, SIDE).unwrap())
     });
-    let [luma, chroma_u, chroma_v] = views.each_ref().map(<[_; 2]>::each_ref);
-    let info = DecodedFrameInfo::new(
-        OutputIndex::new(0),
-        depth,
-        PixelFormat::Yuv444,
-        PlaneSize::new(SIDE, SIDE).unwrap(),
-        PlaneRect::new(0, 0, SIDE, SIDE).unwrap(),
-    )
-    .unwrap();
-    for (size, compound) in [(16, false), (8, true), (16, true)] {
+    let [luma_refs, chroma_u, chroma_v] = views.each_ref().map(<[_; 2]>::each_ref);
+    for (size, compound, halfpel, format) in [
+        (16, false, true, PixelFormat::Yuv444),
+        (8, true, true, PixelFormat::Yuv444),
+        (16, true, true, PixelFormat::Yuv444),
+        (16, false, false, PixelFormat::Yuv444),
+        (16, true, true, PixelFormat::Yuv420),
+    ] {
         let case = if compound { "compound" } else { "put" };
+        let sampling = if format == PixelFormat::Yuv420 {
+            "yuv420"
+        } else {
+            "yuv444"
+        };
+        let phase = if halfpel { "halfpel" } else { "fullpel" };
         let label = format!(
-            "subpel/{}/{size}x{size}/yuv444-halfpel-{case}",
+            "subpel/{}/{size}x{size}/{sampling}-{phase}-{case}",
             depth.bits()
         );
+        if !kernel_timing::selected_case(&label) {
+            continue;
+        }
+        let info = DecodedFrameInfo::new(
+            OutputIndex::new(0),
+            depth,
+            format,
+            PlaneSize::new(SIDE, SIDE).unwrap(),
+            PlaneRect::new(0, 0, SIDE, SIDE).unwrap(),
+        )
+        .unwrap();
         let rect = PlaneRect::new(3, 2, size, size).unwrap();
-        let puts = [4, 6].map(|x| UnscaledPut {
-            rect,
-            start: [(x << 10) + 512, 4 << 10],
-            last: [SIDE as i32 - 1; 2],
-        });
+        let chroma_rect = if format == PixelFormat::Yuv420 {
+            PlaneRect::new(1, 1, size / 2, size / 2).unwrap()
+        } else {
+            rect
+        };
+        let positions = [4, 6].map(|x| [(x << 10) + if halfpel { 512 } else { 0 }, 4 << 10]);
+        let puts = |rect| {
+            positions.map(|start| UnscaledPut {
+                rect,
+                start,
+                last: [SIDE as i32 - 1; 2],
+            })
+        };
+        let luma = puts(rect);
+        let chroma = puts(chroma_rect);
         let mut workspace =
             CurrentFrameWorkspace::<T>::new(info, T::try_from_u16(165).unwrap()).unwrap();
-        let mut surface = CurrentFrameSurface::Frame(&mut workspace);
+        let layouts = [PlaneId::Y, PlaneId::U, PlaneId::V]
+            .map(|id| workspace.plane(id).unwrap().stride_samples());
+        let descriptor = format!(
+            r#"{{"version":1,"operation":"frame-{case}","bit_depth":{},"format":"{sampling}","source_shape":[24,24],"source_stride":24,"destination_strides":{layouts:?},"luma_rect":[3,2,{size},{size}],"chroma_rect":[{},{},{},{}],"start_q10":{positions:?},"step_q10":[1024,1024],"filter":"bilinear","forward_weight":8,"guard":165,"seed":{SAMPLE_SEED},"mutable_state":"overwrite","pixels_per_call":{},"parity":true}}"#,
+            depth.bits(),
+            chroma_rect.x(),
+            chroma_rect.y(),
+            chroma_rect.width(),
+            chroma_rect.height(),
+            size * size + 2 * chroma_rect.width() * chroma_rect.height()
+        );
+        let hash = kernel_timing::fingerprint(
+            planes[..6]
+                .iter()
+                .flatten()
+                .flat_map(|v| v.to_u16().to_le_bytes())
+                .chain(descriptor.bytes()),
+        );
         let interp = InterpolationFilter::Bilinear;
-        let mut run = || {
-            let written = if compound {
-                subpel_compound_block_with(
-                    backend,
-                    black_box(&mut surface),
-                    interp,
-                    8,
-                    (luma, black_box(puts)),
-                    Some(([chroma_u, chroma_v], black_box(puts))),
-                )
-            } else {
-                subpel_put_block_with(
-                    backend,
-                    black_box(&mut surface),
-                    interp,
-                    (luma[0], black_box(puts[0])),
-                    Some(([chroma_u[0], chroma_v[0]], black_box(puts[0]))),
-                )
-            };
-            assert_eq!(written, [true; 2]);
-        };
-        run();
-        measure(&label, run);
-        for (p, id) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
-            let plane = workspace.plane(id).unwrap();
-            let mut expected = vec![165; plane.samples().len()];
-            for y in 0..size {
-                for x in 0..size {
-                    let sum = |r: usize| {
-                        let at = (4 + y) * SIDE + 4 + 2 * r + x;
-                        let src = &planes[2 * p + r];
-                        src[at].to_u16() + src[at + 1].to_u16()
-                    };
-                    let value = if compound {
-                        (sum(0) + sum(1) + 2) / 4
-                    } else {
-                        sum(0).div_ceil(2)
-                    };
-                    expected[(rect.y() + y) * plane.stride_samples() + rect.x() + x] = value;
+        checked_motion(
+            &label,
+            &descriptor,
+            hash,
+            "unknown",
+            &mut workspace,
+            |workspace| {
+                let mut surface = CurrentFrameSurface::Frame(workspace);
+                let written = if compound {
+                    subpel_compound_block_with(
+                        backend,
+                        black_box(&mut surface),
+                        interp,
+                        8,
+                        (luma_refs, black_box(luma)),
+                        Some(([chroma_u, chroma_v], black_box(chroma))),
+                    )
+                } else {
+                    subpel_put_block_with(
+                        backend,
+                        black_box(&mut surface),
+                        interp,
+                        (luma_refs[0], black_box(luma[0])),
+                        Some(([chroma_u[0], chroma_v[0]], black_box(chroma[0]))),
+                    )
+                };
+                assert_eq!(written, [true; 2]);
+            },
+            |workspace| {
+                for (p, id) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
+                    let plane = workspace.plane(id).unwrap();
+                    let target = if p == 0 { rect } else { chroma_rect };
+                    let mut expected = vec![165; plane.samples().len()];
+                    for y in 0..target.height() {
+                        for x in 0..target.width() {
+                            let sum = |r: usize| {
+                                let at = (4 + y) * SIDE + 4 + 2 * r + x;
+                                let src = &planes[2 * p + r];
+                                src[at].to_u16() + src[at + usize::from(halfpel)].to_u16()
+                            };
+                            let value = if compound {
+                                (sum(0) + sum(1) + 2) / 4
+                            } else {
+                                sum(0).div_ceil(2)
+                            };
+                            expected[(target.y() + y) * plane.stride_samples() + target.x() + x] =
+                                value;
+                        }
+                    }
+                    check_samples(&label, plane.samples(), &expected);
                 }
-            }
-            check_samples(&format!("{label}/{id:?}"), plane.samples(), &expected);
-        }
+            },
+        );
     }
 }
