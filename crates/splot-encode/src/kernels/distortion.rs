@@ -336,10 +336,8 @@ pub(super) fn sad_row_scalar(
 }
 
 /// [`sad_row_scalar`] with 8 candidates per lane group: each source sample
-/// is splat against 8 consecutive candidate samples. Lanes across candidates
-/// only beat lanes across a row in 4-wide blocks with enough candidates, so
-/// other calls, and slices that do not hold every row, take one SAD per
-/// candidate.
+/// is splat against 8 consecutive candidate samples. Blocks outside the
+/// preferred shapes and slices without full lane loads take one SAD per candidate.
 pub(super) fn sad_row_simd(
     src: &[u16],
     src_stride: usize,
@@ -357,7 +355,8 @@ const SAD_ROW_LANES: usize = 8;
 
 #[inline]
 fn prefer_candidate_lanes(dims: BlockDims, candidates: usize) -> bool {
-    dims.width() == 4 && candidates >= 6
+    (dims.width() == 4 && candidates >= 6)
+        || (dims.width() == 8 && dims.height() == 8 && matches!(candidates, 5 | 17))
 }
 
 #[inline]
