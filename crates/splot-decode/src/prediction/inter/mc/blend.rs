@@ -84,69 +84,6 @@ pub(super) fn blend_compound_average<T: ReconSample>(
     )
 }
 
-pub(super) fn clip_samples_into<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    samples: &[i32],
-    max_sample: i32,
-    output: &mut [T],
-) {
-    splot_core::with_simd!(backend, simd => {
-        let clip = |samples: &[i32; 8]| {
-            let half = |lanes: &[i32]| i32x4::from_slice(simd, lanes).clamp(0, max_sample).bitcast::<u32x4<_>>();
-            half(&samples[..4]).narrow(half(&samples[4..]))
-        };
-        let samples = samples.as_chunks::<8>().0.iter();
-        if let Some(output) = T::u8_slice_mut(output) {
-            for (output, samples) in output.as_chunks_mut::<8>().0.iter_mut().zip(samples) {
-                let values = clip(samples);
-                *output = *values.narrow(values).to_array().first_chunk::<8>().unwrap_or(&[0; 8]);
-            }
-        } else if let Some(output) = T::u16_slice_mut(output) {
-            for (output, samples) in output.as_chunks_mut::<8>().0.iter_mut().zip(samples) {
-                *output = clip(samples).to_array();
-            }
-        }
-    });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clipped_samples_match_the_sample_clip() {
-        fn check<T: ReconSample>(max_sample: i32) {
-            let vals = [
-                i32::MIN,
-                -70_000,
-                -1,
-                0,
-                1,
-                254,
-                255,
-                256,
-                1023,
-                1024,
-                70_000,
-                i32::MAX,
-            ];
-            let samples: Vec<i32> = (0..64)
-                .map(|i| vals[i % vals.len()] + (i as i32 % 3) * i32::from(i > 60))
-                .collect();
-            for len in [16, 64] {
-                let mut out = vec![T::default(); len];
-                crate::test_support::with_auto_backend!(b => clip_samples_into(b, &samples[..len], max_sample, &mut out));
-                for (got, &s) in out.iter().zip(&samples) {
-                    assert_eq!(i32::from(got.to_u16()), s.clamp(0, max_sample));
-                }
-            }
-        }
-        check::<u8>(255);
-        check::<u16>(255);
-        check::<u16>(1023);
-    }
-}
-
 #[expect(clippy::too_many_arguments)]
 pub(super) fn blend_nonuniform_implicit_mask<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,

@@ -55,34 +55,34 @@ fn row_kernels_match_scalar_oracle_across_lengths_and_tables() {
                         let sc = scale_lut(&coarse, i32::from(s), depth);
                         (i32::from(s) + round2(sc * i32::from(n), params.shift)).clamp(params.min, params.max) as u16
                     }).collect();
-                    let mut got16 = src16.clone();
+                    let mut got16 = vec![0u16; len];
                     match &lut.table {
                         ScaleTable::Wide { planes, tail } => {
-                            add_wide_scale_noise_row(simd, &mut got16, Some(&idx), &noise, planes, *tail, depth, params).unwrap();
+                            add_wide_scale_noise_row(simd, &mut got16, &src16, Some(&idx), &noise, planes, *tail, depth, params).unwrap();
                         }
                         _ => {
-                            add_luma_noise_row(simd, &mut got16, &lut, &noise, params).unwrap();
+                            add_luma_noise_row(simd, &mut got16, &src16, &lut, &noise, params).unwrap();
                         }
                     }
                     assert_eq!(got16, want_out, "u16 depth={depth} len={len}");
                     if depth == 8 {
                         let src8: Vec<u8> = src16.iter().map(|&v| v as u8).collect();
-                        let mut got8 = src8.clone();
+                        let mut got8 = vec![0u8; len];
                         match &lut.table {
                             ScaleTable::Wide { planes, tail } => {
-                                add_wide_scale_noise_row(simd, &mut got8, None, &noise, planes, *tail, depth, params).unwrap();
+                                add_wide_scale_noise_row(simd, &mut got8, &src8, None, &noise, planes, *tail, depth, params).unwrap();
                             }
                             _ => {
-                                add_luma_noise_row(simd, &mut got8, &lut, &noise, params).unwrap();
+                                add_luma_noise_row(simd, &mut got8, &src8, &lut, &noise, params).unwrap();
                             }
                         }
                         assert!(got8.iter().map(|&v| u16::from(v)).eq(want_out.iter().copied()));
-                        let mut add8 = src8;
+                        let mut add8 = vec![0u8; len];
                         let sc8: Vec<i16> = want_scale.iter().map(|&v| v.clamp(0, 255)).collect();
-                        let want_add8: Vec<u8> = add8.iter().zip(&sc8).zip(&noise).map(|((&s, &sc), &n)| {
+                        let want_add8: Vec<u8> = src8.iter().zip(&sc8).zip(&noise).map(|((&s, &sc), &n)| {
                             (i32::from(s) + round2(i32::from(sc) * i32::from(n), params.shift)).clamp(0, 255) as u8
                         }).collect();
-                        add_noise_row::<_, _, false>(simd, &mut add8, &sc8, &noise, params).unwrap();
+                        add_noise_row::<_, _, false>(simd, &mut add8, &src8, &sc8, &noise, params).unwrap();
                         assert_eq!(add8, want_add8);
                     }
                 }
@@ -110,8 +110,9 @@ fn row_kernels_match_scalar_oracle_across_lengths_and_tables() {
             }
         }
         let mut short = [0u8; 4];
+        let src_short = [0u8; 4];
         let bad = NoiseParams { shift: 8, min: 0, max: 300, extra_bits: 0 };
-        assert!(matches!(add_noise_row::<_, _, false>(simd, &mut short, &[1; 4], &[1; 4], bad), Err(ReconError::SampleValueUnsupportedStorage { .. })));
+        assert!(matches!(add_noise_row::<_, _, false>(simd, &mut short, &src_short, &[1; 4], &[1; 4], bad), Err(ReconError::SampleValueUnsupportedStorage { .. })));
         let mut idx = [0i16; 4];
         assert!(matches!(chroma_index_row(simd, &mut idx, &[0u8; 4], &[0u8; 6], 1, None, 8), Err(ReconError::BufferLengthMismatch { .. })));
     });

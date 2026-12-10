@@ -57,25 +57,6 @@ pub(crate) const fn tx_partition_type_array(reduced: bool) -> TileCdfArray {
     }
 }
 
-fn avg_cdf_row<const N: usize>(
-    cdf: &mut [u16; N],
-    tile_cdf: &[u16; N],
-    tile_num: u32,
-    num_log2: u8,
-) {
-    if tile_num == 0 {
-        for value in &mut cdf[..N - 2] {
-            *value = CDF_PROB_SCALE as u16;
-        }
-        cdf[N - 2] = tile_cdf[N - 2] % COUNT_STEP;
-    }
-    let shift = u32::from(num_log2);
-    for i in 0..N - 2 {
-        cdf[i] -= ((CDF_PROB_SCALE - u32::from(tile_cdf[i])) >> shift) as u16;
-    }
-    cdf[N - 2] += (tile_cdf[N - 2] >> CDF_COUNT_SHIFT >> shift) * COUNT_STEP;
-}
-
 const COUNT_STEP: u16 = 1 << CDF_COUNT_SHIFT;
 
 /// Sets the use count of a row's adaptation state.
@@ -105,8 +86,23 @@ fn avg_cdf_rows<const N: usize>(
     tile_num: u32,
     num_log2: u8,
 ) {
-    for (frame_row, tile_row) in frame.iter_mut().zip(tile) {
-        avg_cdf_row(frame_row, tile_row, tile_num, num_log2);
+    let shift = u32::from(num_log2);
+    if tile_num == 0 {
+        for (cdf, tile_cdf) in frame.iter_mut().zip(tile) {
+            for i in 0..N - 2 {
+                cdf[i] =
+                    (CDF_PROB_SCALE - ((CDF_PROB_SCALE - u32::from(tile_cdf[i])) >> shift)) as u16;
+            }
+            cdf[N - 2] = tile_cdf[N - 2] % COUNT_STEP
+                + (tile_cdf[N - 2] >> CDF_COUNT_SHIFT >> shift) * COUNT_STEP;
+        }
+        return;
+    }
+    for (cdf, tile_cdf) in frame.iter_mut().zip(tile) {
+        for i in 0..N - 2 {
+            cdf[i] -= ((CDF_PROB_SCALE - u32::from(tile_cdf[i])) >> shift) as u16;
+        }
+        cdf[N - 2] += (tile_cdf[N - 2] >> CDF_COUNT_SHIFT >> shift) * COUNT_STEP;
     }
 }
 

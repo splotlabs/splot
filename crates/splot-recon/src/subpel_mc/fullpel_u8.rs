@@ -206,7 +206,7 @@ fn put_wide(
         max,
     };
     if !super::sixteen_bit::predict(backend, block, sink) {
-        block::kernels(backend, block, sink, None);
+        block::portable(backend, block, sink, None);
     }
 }
 

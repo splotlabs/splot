@@ -830,43 +830,48 @@ fn extended_warp_units_share_only_their_own_reference_box() {
             last_y: scaling.last_y,
             bit_depth: BitDepth::Eight,
         };
-        let mut seen = vec![false; (w / 4) * (h / 4)];
-        ext_warp_units(
-            params,
-            rect,
-            plane,
-            [w, h],
-            frame,
-            scaling,
-            |bounded, i4, j4| {
-                let expected = ext_warp_unit_bounds(
-                    rect,
-                    plane,
-                    params.warp_params,
-                    (x + (j4 & !1) * 4) as i32,
-                    (y + (i4 & !1) * 4) as i32,
-                    w.min(8) as i32,
-                    h.min(8) as i32,
-                    sub_x,
-                    sub_y,
-                    frame,
-                    scaling,
-                );
-                assert_eq!(
-                    (
-                        bounded.first_x,
-                        bounded.first_y,
-                        bounded.last_x,
-                        bounded.last_y
-                    ),
-                    expected
-                );
-                assert!(!core::mem::replace(&mut seen[i4 * (w / 4) + j4], true));
-                Ok::<_, core::convert::Infallible>(())
-            },
+        let bounds = ext_warp_bounds(&params, rect, plane, [w, h], frame, scaling);
+        let plane_ref = splot_recon::Plane::from_vec(
+            splot_recon::PlaneSize::new(32, 32).unwrap(),
+            32,
+            PlaneRect::new(0, 0, 32, 32).unwrap(),
+            (0..32 * 32).map(|i| ((i * 37) % 256) as u8).collect(),
         )
         .unwrap();
-        assert!(seen.iter().all(|&u| u));
+        let view = plane_ref.as_plane_ref();
+        let mut got = vec![0i32; w * h];
+        let mut want = vec![0i32; w * h];
+        crate::test_support::with_auto_backend!(backend => {
+            ext_warp_predict_block_with(
+                backend,
+                &view,
+                &params,
+                [w, h],
+                &bounds,
+                ExtWarpOutput::Compound(&mut got),
+            )
+            .unwrap();
+            for i4 in 0..h / 4 {
+                for j4 in 0..w / 4 {
+                    let [first_x, first_y, last_x, last_y] = bounds((j4 & !1) * 4, (i4 & !1) * 4);
+                    let bounded = WarpPredictBlockParams {
+                        first_x,
+                        first_y,
+                        last_x,
+                        last_y,
+                        ..params
+                    };
+                    let unit = splot_recon::ext_warp_predict_unit_with(
+                        backend, &view, &bounded, i4, j4, true,
+                    )
+                    .unwrap();
+                    for r in 0..4 {
+                        want[(i4 * 4 + r) * w + j4 * 4..][..4].copy_from_slice(&unit[r * 4..][..4]);
+                    }
+                }
+            }
+        });
+        assert_eq!(got, want);
     }
 }
 

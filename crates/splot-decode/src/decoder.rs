@@ -533,6 +533,7 @@ pub struct Decoder {
     shared: Arc<Shared>,
     limits: DecodeLimits,
     selected_backend: SelectedBackend,
+    buffers: Vec<Arc<Vec<u8>>>,
     /// Joined by [`Decoder::drop`], which waits for the driver to stop.
     driver: Option<std::thread::JoinHandle<()>>,
 }
@@ -550,7 +551,6 @@ struct Shared {
 struct State {
     input: VecDeque<SourceUnit>,
     input_capacity: usize,
-    buffers: Vec<Arc<Vec<u8>>>,
     output: VecDeque<Picture>,
     output_capacity: usize,
     sent_bytes: u64,
@@ -798,7 +798,6 @@ impl Decoder {
             state: Mutex::new(State {
                 input,
                 input_capacity: capacity,
-                buffers: Vec::new(),
                 output,
                 output_capacity: capacity,
                 sent_bytes: 0,
@@ -836,6 +835,7 @@ impl Decoder {
             shared,
             limits: settings.limits,
             selected_backend,
+            buffers: Vec::new(),
             driver: Some(driver),
         })
     }
@@ -851,23 +851,29 @@ impl Decoder {
     /// # Errors
     /// Returns the decode error that ended the session, [`DecoderStateError::Failed`] after that error was returned, [`DecoderStateError::Draining`] after [`Self::drain`], or [`DecodeError::Limit`] when the unit takes the input past [`DecodeLimitName::MaxInputBytes`].
     pub fn send_data(&mut self, data: &[u8], props: DataProps) -> Result<SendStatus> {
+        let (base, sent) = {
+            let mut state = self.shared.state.lock();
+            state.take_failure()?;
+            if state.draining || !matches!(state.outcome, Outcome::Running) {
+                return Err(DecoderStateError::Draining.into());
+            }
+            if state.input.len() >= state.input_capacity {
+                return Ok(SendStatus::Full);
+            }
+            if data.is_empty() {
+                state.settle = Settle::Idle;
+                return Ok(SendStatus::Accepted);
+            }
+            let base = state.sent_bytes;
+            let sent = base.saturating_add(data.len() as u64);
+            self.limits.ensure(DecodeLimitName::MaxInputBytes, sent)?;
+            (base, sent)
+        };
+        let bytes = UnitBytes::new(fill_buffer(&mut self.buffers, data), base);
         let mut state = self.shared.state.lock();
         state.take_failure()?;
-        if state.draining || !matches!(state.outcome, Outcome::Running) {
-            return Err(DecoderStateError::Draining.into());
-        }
-        if state.input.len() >= state.input_capacity {
-            return Ok(SendStatus::Full);
-        }
         state.settle = Settle::Idle;
-        if data.is_empty() {
-            return Ok(SendStatus::Accepted);
-        }
-        let base = state.sent_bytes;
-        let sent = base.saturating_add(data.len() as u64);
-        self.limits.ensure(DecodeLimitName::MaxInputBytes, sent)?;
         state.sent_bytes = sent;
-        let bytes = UnitBytes::new(fill_buffer(&mut state.buffers, data), base);
         state.input.push_back(SourceUnit {
             bytes,
             ivf_frame: None,

@@ -416,4 +416,59 @@ fn ext_warp_and_validation_match_oracle() {
     warp_predict_block_into_with(crate::test_backend(), &partial, &clamped, false, &mut want)
         .unwrap();
     assert_eq!(out, want);
+
+    let mut clipped = [0u8; 32];
+    assert!(matches!(
+        ext_warp_predict_block_with(
+            crate::test_backend(),
+            &partial,
+            &partial_params,
+            [6, 4],
+            |_, _| [0, 0, 31, 31],
+            ExtWarpOutput::Compound(&mut [0i32; 24]),
+        ),
+        Err(ReconError::InvalidParameter { .. })
+    ));
+    assert!(matches!(
+        ext_warp_predict_block_with(
+            crate::test_backend(),
+            &partial,
+            &partial_params,
+            [4, 4],
+            |_, _| [8, 0, 7, 15],
+            ExtWarpOutput::Clipped {
+                output: &mut clipped,
+                stride: 4,
+            },
+        ),
+        Err(ReconError::InvalidBounds { .. })
+    ));
+    assert!(matches!(
+        ext_warp_predict_block_with(
+            crate::test_backend(),
+            &partial,
+            &partial_params,
+            [8, 4],
+            |_, _| [0, 0, 31, 31],
+            ExtWarpOutput::Clipped {
+                output: &mut clipped,
+                stride: 4,
+            },
+        ),
+        Err(ReconError::StrideTooSmall { .. })
+    ));
+    assert!(matches!(
+        ext_warp_predict_block_with(
+            crate::test_backend(),
+            &partial,
+            &partial_params,
+            [4, 4],
+            |_, _| [0, 0, 31, 31],
+            ExtWarpOutput::Clipped {
+                output: &mut clipped[..16],
+                stride: usize::MAX,
+            },
+        ),
+        Err(ReconError::ArithmeticOverflow { .. })
+    ));
 }

@@ -420,7 +420,7 @@ impl WaitState {
 
     fn wake_driver(&self) {
         let driver = &self.driver.0;
-        if driver.parked.load(Ordering::SeqCst) {
+        if driver.parked.load(Ordering::Acquire) {
             let lock = driver.lock.lock();
             driver.changed.notify_all();
             drop(lock);
@@ -617,7 +617,7 @@ impl<W: FrameWork + Clone> Core<W> {
 
     /// Drops `snapshot` when the list changed since it was taken; whether that dropped the last handle on the old list, which may release a finished frame the driver waits for.
     fn drop_stale(&self, snapshot: &mut Snapshot<W>) -> bool {
-        snapshot.epoch != self.wait.epoch.0.load(Ordering::SeqCst)
+        snapshot.epoch != self.wait.epoch.0.load(Ordering::Acquire)
             && snapshot.frames.take().and_then(Arc::into_inner).is_some()
     }
 
@@ -642,8 +642,8 @@ impl<W: FrameWork + Clone> Core<W> {
         });
         drop(snapshot);
         fence(Ordering::SeqCst);
-        if shot.stale.load(Ordering::SeqCst) {
-            shot.stale.store(false, Ordering::SeqCst);
+        if shot.stale.load(Ordering::Acquire) {
+            shot.stale.store(false, Ordering::Release);
             released |= self.drop_stale(&mut shot.snapshot.lock());
         }
         if released {
@@ -657,6 +657,10 @@ impl<W: FrameWork + Clone> Core<W> {
     fn dispatch(&self, from: Option<usize>) {
         fence(Ordering::SeqCst);
         self.wait.wake_driver();
+        self.dispatch_workers(from);
+    }
+
+    fn dispatch_workers(&self, from: Option<usize>) {
         if self.wait.first_idle().is_none() {
             return;
         }
@@ -678,11 +682,11 @@ impl<W: FrameWork + Clone> Core<W> {
     }
 
     fn take_ready(&self) -> Option<Job<W>> {
-        if self.wait.queued.0.load(Ordering::SeqCst) == 0 {
+        if self.wait.queued.0.load(Ordering::Acquire) == 0 {
             return None;
         }
         let job = self.ready.0.lock().pop_front()?;
-        self.wait.queued.0.fetch_sub(1, Ordering::SeqCst);
+        self.wait.queued.0.fetch_sub(1, Ordering::Release);
         Some(job)
     }
 
@@ -690,7 +694,7 @@ impl<W: FrameWork + Clone> Core<W> {
     fn next_job(&self, index: usize, slot: &Slot<W>) -> Option<Job<W>> {
         loop {
             if let Some(job) = self.take_ready().or_else(|| self.scan(slot)) {
-                self.dispatch(Some(index));
+                self.dispatch_workers(Some(index));
                 return Some(job);
             }
             self.wait.set_idle(index);
@@ -698,12 +702,12 @@ impl<W: FrameWork + Clone> Core<W> {
             if let Some(job) = self.take_ready().or_else(|| self.scan(slot)) {
                 if self.wait.leave_idle(index) {
                     self.wait.awake(index);
-                    self.dispatch(Some(index));
+                    self.dispatch_workers(Some(index));
                 }
                 return Some(job);
             }
             while self.wait.is_idle(index) {
-                if self.wait.shutdown.0.load(Ordering::SeqCst) {
+                if self.wait.shutdown.0.load(Ordering::Acquire) {
                     return None;
                 }
                 std::thread::park();
@@ -722,6 +726,7 @@ impl<W: FrameWork + Clone> Core<W> {
 
     #[inline(never)]
     fn finish_job(&self, frame: W) {
+        let epoch = self.wait.epoch.0.load(Ordering::Acquire);
         let done = frame.done();
         drop(frame);
         if done {
@@ -729,9 +734,14 @@ impl<W: FrameWork + Clone> Core<W> {
                 let finished = live.iter().take_while(|frame| frame.done()).count();
                 live.drain(..finished);
             });
+            fence(Ordering::SeqCst);
+            self.wait.wake_driver();
+            return;
         }
         fence(Ordering::SeqCst);
-        self.wait.wake_driver();
+        if self.wait.epoch.0.load(Ordering::SeqCst) != epoch {
+            self.wait.wake_driver();
+        }
     }
 
     #[inline]
@@ -921,7 +931,7 @@ impl<W: FrameWork + Clone + 'static> RowScheduler<W> {
         self.core.frames.0.lock().live.len()
     }
 
-    /// Blocks the driver until `ready()` holds. `ready` is re-checked after every publication and every worker's drop of a frame handle.
+    /// Blocks the driver until `ready()` holds. `ready` is re-checked after every publication, every frame completion, and every last-handle drop.
     pub fn wait(&self, mut ready: impl FnMut() -> bool) {
         bind(&self.core, None);
         self.core.wait.wait(&mut ready);
@@ -1390,6 +1400,8 @@ mod tests {
             }
             if claim.row.is_multiple_of(2) {
                 self.mark_ready(claim.row + 1);
+            } else {
+                self.wake.notify();
             }
             self.stage.finish(claim.row);
         }

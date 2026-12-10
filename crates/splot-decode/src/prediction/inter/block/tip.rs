@@ -1284,20 +1284,28 @@ impl<T: ReconSample> TipOutputStages<T> {
         Ok(())
     }
 
-    pub(crate) fn finish(self) -> Result<(TipOutputScratch, TemporalMvContext)> {
+    pub(crate) fn check_complete(&self) -> Result<()> {
+        if self.folded.load(core::sync::atomic::Ordering::Acquire) != self.output.rects.len() {
+            return Err(DecodeHeaderStateError::IncompleteTipOutput.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_spares(self) -> (TipOutputScratch, TemporalMvContext) {
         let Self {
             temporal,
             mut output,
             mut motion,
-            folded,
             ..
         } = self;
-        if folded.into_inner() != output.rects.len() {
-            return Err(DecodeHeaderStateError::IncompleteTipOutput.into());
-        }
         motion.retire();
         output.motion = Some(motion);
-        Ok((output, temporal))
+        (output, temporal)
+    }
+
+    pub(crate) fn finish(self) -> Result<(TipOutputScratch, TemporalMvContext)> {
+        self.check_complete()?;
+        Ok(self.into_spares())
     }
 }
 

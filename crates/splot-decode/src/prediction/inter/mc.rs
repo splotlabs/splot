@@ -4,10 +4,10 @@
 #[cfg(test)]
 use splot_recon::BitDepth;
 use splot_recon::{
-    CellPlacement, CurrentFrameSurface, CurrentFrameWorkspace, DecodedFrameInfo,
+    CellPlacement, CurrentFrameSurface, CurrentFrameWorkspace, DecodedFrameInfo, ExtWarpOutput,
     InterpolationFilter, PixelFormat, PlaneId, PlaneRect, PlaneSlice, PreparedWarpPrediction,
     ReconError, ReconSample, SubpelPredictParams, UnscaledPut, WARPED_BLOCK_SIZE,
-    WarpPredictBlockParams, ext_warp_predict_unit_with,
+    WarpPredictBlockParams, ext_warp_predict_block_with,
     subpel_predict_12x12_bilinear_overlap_into_with,
     subpel_predict_block_compound_average_fast_validated_strided_into_with,
     subpel_predict_block_compound_average_strided_into_with,
@@ -32,7 +32,7 @@ mod compound_average;
 mod compound_mask;
 mod optflow;
 mod refinemv;
-use blend::{blend_compound_average, clip_samples_into};
+use blend::blend_compound_average;
 use optflow::MotionCell;
 pub use optflow::RefinedUnits;
 pub(crate) use optflow::{
@@ -50,16 +50,6 @@ pub(crate) const fn mc_planes(pixel_format: PixelFormat) -> [(PlaneId, u32, u32)
     ]
 }
 pub const CWP_EQUAL: i16 = 8;
-
-fn clip_and_pack_warp_samples<T: ReconSample, const N: usize>(
-    backend: splot_core::simd::SimdBackend,
-    samples: &[i32; N],
-    max_sample: i32,
-) -> [T; N] {
-    let mut packed = [T::default(); N];
-    clip_samples_into(backend, samples, max_sample, &mut packed);
-    packed
-}
 
 pub(super) const fn optflow_unit_size(luma_w: usize, luma_h: usize) -> usize {
     if luma_w <= 8 && luma_h <= 8 { 4 } else { 8 }
@@ -834,35 +824,16 @@ fn predict_warp_plane<T: ReconSample>(
     )?;
     let Some(prepared) = prepared else {
         let frame = sink.info().storage_luma_size();
-        let max_sample = i32::from(bit_depth.max_sample());
         let block_rect = PlaneRect::new(plane_x, plane_y, block_w, block_h)?;
         return write_plane(backend, sink, plane, block_rect, |output, stride| {
-            let actual = output.len();
-            ext_warp_units(
-                params,
-                rect,
-                plane,
+            Ok(ext_warp_predict_block_with(
+                backend,
+                &view,
+                &params,
                 [block_w, block_h],
-                frame,
-                scaling,
-                |params, i4, j4| {
-                    let predicted =
-                        ext_warp_predict_unit_with(backend, &view, params, i4, j4, false)?;
-                    let packed: [T; 16] =
-                        clip_and_pack_warp_samples(backend, &predicted, max_sample);
-                    for (row, packed) in packed.as_chunks::<4>().0.iter().enumerate() {
-                        let start = (i4 * 4 + row) * stride + j4 * 4;
-                        *output
-                            .get_mut(start..)
-                            .and_then(<[T]>::first_chunk_mut::<4>)
-                            .ok_or(ReconError::BufferLengthMismatch {
-                                expected: start + 4,
-                                actual,
-                            })? = *packed;
-                    }
-                    Ok(())
-                },
-            )
+                ext_warp_bounds(&params, rect, plane, [block_w, block_h], frame, scaling),
+                ExtWarpOutput::Clipped { output, stride },
+            )?)
         });
     };
     let visible_w = block_w.min(destination_width.saturating_sub(plane_x));
@@ -1335,74 +1306,24 @@ fn compound_ref_intermediate<T: ReconSample>(
         offset,
     )?;
     if let Some(prepared) = prepared {
-        for local_y in (0..block_h).step_by(WARPED_BLOCK_SIZE) {
-            for local_x in (0..block_w).step_by(WARPED_BLOCK_SIZE) {
-                let mut predicted = [0i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE];
-                prepared.predict_block_into_with(
-                    backend,
-                    &view,
-                    (plane_x + local_x) as i32,
-                    (plane_y + local_y) as i32,
-                    true,
-                    &mut predicted,
-                )?;
-                let write_w = (block_w - local_x).min(WARPED_BLOCK_SIZE);
-                let write_h = (block_h - local_y).min(WARPED_BLOCK_SIZE);
-                write_compound_section(
-                    samples,
-                    block_w,
-                    local_x,
-                    local_y,
-                    &predicted,
-                    WARPED_BLOCK_SIZE,
-                    write_w,
-                    write_h,
-                )?;
-            }
-        }
+        prepared.predict_compound_into_with(
+            backend,
+            &view,
+            [plane_x, plane_y, block_w, block_h],
+            samples,
+        )?;
     } else {
-        ext_warp_units(
-            params,
-            rect,
-            plane,
+        let frame = info.storage_luma_size();
+        ext_warp_predict_block_with(
+            backend,
+            &view,
+            &params,
             [block_w, block_h],
-            info.storage_luma_size(),
-            scaling,
-            |params, i4, j4| {
-                let predicted = ext_warp_predict_unit_with(backend, &view, params, i4, j4, true)?;
-                write_compound_section(samples, block_w, j4 * 4, i4 * 4, &predicted, 4, 4, 4)
-            },
+            ext_warp_bounds(&params, rect, plane, [block_w, block_h], frame, scaling),
+            ExtWarpOutput::Compound(samples),
         )?;
     }
     Ok(scaling)
-}
-
-#[expect(clippy::too_many_arguments)]
-fn write_compound_section(
-    dst: &mut [i32],
-    dst_w: usize,
-    x: usize,
-    y: usize,
-    src: &[i32],
-    src_stride: usize,
-    w: usize,
-    h: usize,
-) -> splot_recon::Result<()> {
-    for row in 0..h {
-        let start = (y + row) * dst_w + x;
-        let actual = dst.len();
-        let (Some(src), Some(dst)) = (
-            src.get(row * src_stride..).and_then(|src| src.get(..w)),
-            dst.get_mut(start..).and_then(|dst| dst.get_mut(..w)),
-        ) else {
-            return Err(ReconError::BufferLengthMismatch {
-                expected: start + w,
-                actual,
-            });
-        };
-        dst.copy_from_slice(src); // splot-copy-ok: publish one predicted section row into the compound intermediate
-    }
-    Ok(())
 }
 
 #[inline]
@@ -1435,46 +1356,36 @@ fn compound_average_weights_are_uniform(
 
 const INTER_POST_ROUND: u32 = 4;
 
-fn ext_warp_units<E>(
-    params: WarpPredictBlockParams,
+fn ext_warp_bounds(
+    params: &WarpPredictBlockParams,
     rect: McBlockRect,
     plane: PlaneId,
     [width, height]: [usize; 2],
     frame: splot_recon::PlaneSize,
     scaling: PlaneScaling,
-    mut visit: impl FnMut(&WarpPredictBlockParams, usize, usize) -> core::result::Result<(), E>,
-) -> core::result::Result<(), E> {
-    let (columns, rows) = (width / 4, height / 4);
-    for top in (0..rows).step_by(2) {
-        for left in (0..columns).step_by(2) {
-            let (first_x, first_y, last_x, last_y) = ext_warp_unit_bounds(
-                rect,
-                plane,
-                params.warp_params,
-                params.block_x + (left * 4) as i32,
-                params.block_y + (top * 4) as i32,
-                width.min(8) as i32,
-                height.min(8) as i32,
-                u32::from(params.subsampling_x),
-                u32::from(params.subsampling_y),
-                frame,
-                scaling,
-            );
-            let bounded = WarpPredictBlockParams {
-                first_x,
-                first_y,
-                last_x,
-                last_y,
-                ..params
-            };
-            for i4 in top..(top + 2).min(rows) {
-                for j4 in left..(left + 2).min(columns) {
-                    visit(&bounded, i4, j4)?;
-                }
-            }
-        }
+) -> impl Fn(usize, usize) -> [i32; 4] {
+    let warp_params = params.warp_params;
+    let (block_x, block_y) = (params.block_x, params.block_y);
+    let (sub_x, sub_y) = (
+        u32::from(params.subsampling_x),
+        u32::from(params.subsampling_y),
+    );
+    move |left, top| {
+        let (fx, fy, lx, ly) = ext_warp_unit_bounds(
+            rect,
+            plane,
+            warp_params,
+            block_x + left as i32,
+            block_y + top as i32,
+            width.min(8) as i32,
+            height.min(8) as i32,
+            sub_x,
+            sub_y,
+            frame,
+            scaling,
+        );
+        [fx, fy, lx, ly]
     }
-    Ok(())
 }
 
 #[expect(clippy::too_many_arguments)]

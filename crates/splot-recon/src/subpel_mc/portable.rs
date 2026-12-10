@@ -323,6 +323,15 @@ fn scaled_with<S: Simd, T: Lanes>(
         };
         let fold =
             |a: i32x4<S>, b: i32x4<S>| simd.unzip_low_i32x4(a, b) + simd.unzip_high_i32x4(a, b);
+        let mut col_plan = [(0u16, 0u8); super::MAX_BLOCK_DIM];
+        for (c, slot) in col_plan.iter_mut().take(w).enumerate() {
+            let p = scaled_position(start_x, step_x, c);
+            *slot = (
+                ((p >> SCALE_SUBPEL_BITS) - origin) as u16,
+                ((p >> 6) & SUBPEL_MASK) as u8,
+            );
+        }
+        let last_col = col_plan[w - 1];
         for (r, row_out) in stage.chunks_exact_mut(w).enumerate().take(rows) {
             let ref_row = ((start_y >> SCALE_SUBPEL_BITS) + r as i32 - 3).clamp(first_y, last_y);
             let source = usize::try_from(ref_row)
@@ -345,11 +354,14 @@ fn scaled_with<S: Simd, T: Lanes>(
             widen_line_to_i16(simd, inner, &mut line[left..right]);
             for c in (0..w).step_by(4) {
                 let dot = |lane: usize| {
-                    let p = scaled_position(start_x, step_x, (c + lane).min(w - 1));
-                    let taps = &h_taps[((p >> 6) & SUBPEL_MASK) as usize];
-                    let at = ((p >> SCALE_SUBPEL_BITS) - origin) as usize;
+                    let (at, phase) = col_plan
+                        .get(c + lane)
+                        .filter(|_| c + lane < w)
+                        .copied()
+                        .unwrap_or(last_col);
+                    let taps = &h_taps[usize::from(phase)];
                     simd.pairwise_dot_product_i16x8(
-                        load(line, at),
+                        load(line, usize::from(at)),
                         i16x8::load_array_ref(simd, taps),
                     )
                 };

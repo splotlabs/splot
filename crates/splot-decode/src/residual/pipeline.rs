@@ -154,6 +154,7 @@ struct ResidualPlanePlan {
     txb_skip_fsc_mode: bool,
     zero_corners: bool,
     defer_reconstruction: bool,
+    tx_partitioned: bool,
     reconstruction_tx_type: Option<u8>,
     reconstruction: ResidualReconstructionPlan,
 }

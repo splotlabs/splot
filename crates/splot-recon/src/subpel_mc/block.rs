@@ -466,10 +466,9 @@ impl Window {
                 let plans = [plan(0), plan(1)];
                 self.copy_rows::<S, T, 2, PADDED>(simd, view, rows, stride, storage, plans)
             }
-            chunks => (0..chunks).try_for_each(|chunk| {
-                let plans = [plan(chunk)];
-                self.copy_rows::<S, T, 1, PADDED>(simd, view, rows, stride, storage, plans)
-            }),
+            chunks => {
+                self.copy_rows_wide::<S, T, PADDED>(simd, view, rows, stride, storage, chunks, plan)
+            }
         }
     }
 
@@ -513,6 +512,63 @@ impl Window {
         let edge = gather(last_y)?;
         for line in lines {
             put(line, edge);
+        }
+        Some(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments)]
+    fn copy_rows_wide<S: Simd, T: Sample, const PADDED: bool>(
+        &self,
+        simd: S,
+        view: &PlaneSlice<'_, T>,
+        [first_y, last_y]: [i32; 2],
+        stride: usize,
+        storage: &mut [T],
+        chunks: usize,
+        plan: impl Fn(usize) -> (usize, usize, u8x16<S>),
+    ) -> Option<()> {
+        let mut plans = [(0usize, 0usize, u8x16::splat(simd, 0)); 8];
+        for start in (0..chunks).step_by(plans.len()) {
+            let count = (chunks - start).min(plans.len());
+            for (i, slot) in plans[..count].iter_mut().enumerate() {
+                *slot = plan(start + i);
+            }
+            let slice = &plans[..count];
+            let copy_row = |y: i32, line: &mut [T]| -> Option<()> {
+                let row = y as usize * view.stride_samples();
+                for &(offset, at, indices) in slice {
+                    let bytes = T::bytes::<S, PADDED>(simd, view.samples(), row + offset)?;
+                    T::put_bytes(line, at, simd.swizzle_dyn_u8x16(bytes, indices));
+                }
+                Some(())
+            };
+            let mut lines = storage
+                .chunks_exact_mut(stride)
+                .take(usize::from(self.rows));
+            let above = (first_y - self.row).clamp(0, i32::from(self.rows));
+            let inside = (last_y + 1 - self.row).clamp(above, i32::from(self.rows)) - above;
+            let row_width = slice
+                .last()
+                .map_or(0, |&(_, at, _)| at + 16 / size_of::<T>())
+                .min(stride);
+            if above > 0 {
+                let first = lines.next()?;
+                copy_row(first_y, first)?;
+                for line in lines.by_ref().take(above as usize - 1) {
+                    line[..row_width].copy_from_slice(&first[..row_width]); // splot-copy-ok: replicate top emulated border row
+                }
+            }
+            for (y, line) in (self.row + above..).zip(lines.by_ref().take(inside as usize)) {
+                copy_row(y, line)?;
+            }
+            if let Some(first) = lines.next() {
+                copy_row(last_y, first)?;
+                for line in lines {
+                    line[..row_width].copy_from_slice(&first[..row_width]); // splot-copy-ok: replicate bottom emulated border row
+                }
+            }
         }
         Some(())
     }
@@ -565,25 +621,12 @@ pub(super) fn predict<T: ReconSample>(
 ) {
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    fn dispatch_depth<S: Sample>(
+    fn dispatch_scaled<S: Sample>(
         backend: splot_core::simd::SimdBackend,
         view: &PlaneSlice<'_, S>,
         params: &SubpelPredictParams,
         sink: &mut Sink<'_>,
-        scratch: Option<&mut [i16]>,
     ) {
-        if params.step_x == 1 << SCALE_SUBPEL_BITS && params.step_y == 1 << SCALE_SUBPEL_BITS {
-            let window = Window::new(
-                params.interp,
-                params.w,
-                params.h,
-                [params.start_x, params.start_y],
-            );
-            with_block(backend, &window, view, params.bounds(), 0, |block| {
-                kernels(backend, block, sink, scratch);
-            });
-            return;
-        }
         let params = &plane_bounded(view, params);
         let rows = super::validate_subpel_params(params).unwrap_or(0);
         with_subpel_intermediate(super::portable::scaled_stage(rows, params.w), |stage| {
@@ -600,7 +643,8 @@ pub(super) fn predict<T: ReconSample>(
             params.h,
             [params.start_x, params.start_y],
         );
-        if let Some(origin) = window.origin(reference.geometry(), params.bounds()) {
+        let bounds = params.bounds();
+        if let Some(origin) = window.origin(reference.geometry(), bounds) {
             if let Some(src) = T::u8_slice(reference.samples()) {
                 let blk = window.block(src, reference.stride_samples(), origin);
                 kernels(backend, &blk, &mut sink, scratch);
@@ -612,11 +656,21 @@ pub(super) fn predict<T: ReconSample>(
                 return;
             }
         }
+        if let Some(view) = reference.as_u8() {
+            emulated(backend, window, &view, bounds, 0, |block| {
+                kernels(backend, block, &mut sink, scratch);
+            });
+        } else if let Some(view) = reference.as_u16() {
+            emulated(backend, window, &view, bounds, 0, |block| {
+                kernels(backend, block, &mut sink, scratch);
+            });
+        }
+        return;
     }
     if let Some(view) = reference.as_u8() {
-        dispatch_depth(backend, &view, params, &mut sink, scratch);
+        dispatch_scaled(backend, &view, params, &mut sink);
     } else if let Some(view) = reference.as_u16() {
-        dispatch_depth(backend, &view, params, &mut sink, scratch);
+        dispatch_scaled(backend, &view, params, &mut sink);
     }
 }
 
@@ -646,6 +700,17 @@ pub(super) fn kernels<T: Sample>(
     {
         return;
     }
+    portable(backend, block, sink, scratch);
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn portable<T: Sample>(
+    backend: splot_core::simd::SimdBackend,
+    block: &Block<'_, T>,
+    sink: &mut Sink<'_>,
+    scratch: Option<&mut [i16]>,
+) {
     with_stage(stage_needed(block), scratch, |stage| {
         super::portable::predict(backend, block, sink, stage);
     });

@@ -535,8 +535,11 @@ impl LinearCfl<'_> {
             .edges
             .plane_chroma_model(backend, &chroma, self.block, neighbours, derive);
         let model = self.model(plane_id, edges?);
-        staged.clear();
-        staged.resize(width * height, T::default());
+        let staged_len = width * height;
+        if staged.len() < staged_len {
+            staged.resize(staged_len, T::default());
+        }
+        let staged = &mut staged[..staged_len];
         cfl_predict_block(backend, model, self.luma, width, staged, width)?;
         commit_intra_prediction(
             backend, workspace, coeffs, staged, plane_id, x, y, size, qindex, false, None, None,
@@ -746,7 +749,8 @@ impl CflLumaEdges {
             ..
         } = block;
         let has_left = x > 0 && planes.iter().any(|plane| plane.2.has_left());
-        if y > 0
+        if size_of::<P>() == 1
+            && y > 0
             && x % 32 + width <= 32
             && height <= MAX_CFL_AXIS
             && planes.iter().any(|plane| plane.2.has_above())
@@ -1188,7 +1192,6 @@ impl MhccpGeometry {
                 body,
             ))
         {
-            body.fill(0);
             for (r, out) in body.chunks_exact_mut(w).take(rows_in).enumerate() {
                 luma_plane.q3_run(
                     simd,
@@ -1198,6 +1201,12 @@ impl MhccpGeometry {
                     false,
                     &mut out[..cols_in],
                 );
+                if cols_in < w {
+                    out[cols_in..].fill(0);
+                }
+            }
+            if rows_in < h {
+                body[rows_in * w..].fill(0);
             }
         }
         if mh_dir == 1 {
