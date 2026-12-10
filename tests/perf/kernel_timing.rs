@@ -3,6 +3,37 @@
 
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy)]
+#[allow(
+    dead_code,
+    reason = "Each test executable exercises different kernel sources."
+)]
+pub enum KernelSource<'a> {
+    GenericSimd(&'a str),
+    NativeSimd(&'a str),
+    Packed,
+    Scalar,
+    Reference,
+    Control,
+    Composite,
+    Unknown,
+}
+
+impl KernelSource<'_> {
+    fn fields(&self) -> (&str, &str) {
+        match self {
+            Self::GenericSimd(isa) => ("generic-simd", isa),
+            Self::NativeSimd(isa) => ("native-simd", isa),
+            Self::Packed => ("packed", ""),
+            Self::Scalar => ("scalar", ""),
+            Self::Reference => ("reference", ""),
+            Self::Control => ("control", ""),
+            Self::Composite => ("composite", ""),
+            Self::Unknown => ("unknown", ""),
+        }
+    }
+}
+
 pub struct Fixture<'a> {
     pub workload_id: &'a str,
     pub descriptor: &'a str,
@@ -10,6 +41,7 @@ pub struct Fixture<'a> {
     pub requested_policy: &'a str,
     pub resolved_backend: &'a str,
     pub implementation: &'a str,
+    pub source: KernelSource<'a>,
     pub production_dispatch: bool,
 }
 
@@ -45,7 +77,15 @@ fn record(label: &str, fixture: Option<&Fixture<'_>>, mode: &str, result: &str) 
             )
         },
     );
-    println!("SPLOT_KERNEL_RECORD\t{suite}\t{label}\t{metadata}\t{mode}\t{result}");
+    if std::env::var("SPLOT_KERNEL_JSON").as_deref() == Ok("2") {
+        let source = fixture.map_or(KernelSource::Unknown, |f| f.source);
+        let (kind, isa) = source.fields();
+        println!(
+            "SPLOT_KERNEL_RECORD_V2\t{suite}\t{label}\t{metadata}\t{kind}\t{isa}\t{mode}\t{result}"
+        );
+    } else {
+        println!("SPLOT_KERNEL_RECORD\t{suite}\t{label}\t{metadata}\t{mode}\t{result}");
+    }
 }
 
 pub fn selected_case(label: &str) -> bool {

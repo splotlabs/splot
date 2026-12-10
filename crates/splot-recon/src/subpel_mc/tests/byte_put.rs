@@ -4,7 +4,7 @@
 use super::{
     InterpolationFilter, block::Window, eight_bit::neon, full_pel_params, lcg, reference_subpel,
 };
-use crate::kernel_timing::{Fixture, fingerprint, measure_case, verify_case};
+use crate::kernel_timing::{Fixture, KernelSource, fingerprint, measure_case, verify_case};
 use std::hint::black_box;
 
 const SIDE: usize = 16;
@@ -98,6 +98,7 @@ fn kernel_timing_byte_put() {
             requested_policy: policy.as_str(),
             resolved_backend: resolved.name(),
             implementation: neon::dot::byte_put_implementation(&block),
+            source: KernelSource::NativeSimd("neon"),
             production_dispatch: true,
         };
         let variant = if x == 0 {

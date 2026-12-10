@@ -23,6 +23,8 @@ import sys
 import tempfile
 import tomllib
 
+from kernel_records import source_name
+
 
 SCHEMA = 1
 REPORT_MARKER = ".splot-kernel-report-v1"
@@ -476,6 +478,8 @@ def summary(metadata, rows):
             if workload := metadata["workloads"][side]:
                 line += (f", `{workload['selector']}`, `{workload['implementation']}` "
                          f"({workload['requested_policy']} → {workload['resolved_backend']})")
+                if "implementation_kind" in workload:
+                    line += f", source {source_name(workload)}"
                 if workload["production_dispatch"]:
                     line += ", production dispatch"
             lines.append(line + ".")

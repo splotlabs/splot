@@ -15,13 +15,15 @@ import statistics
 import subprocess
 import sys
 
+from kernel_records import source_name
 from kernel_stats import (CPU_UNIT, MAX_CALLS, MIN_CPU_NS, SIDES, SOFTWARE_UNIT,
                           WALL_UNIT, check_calls, comparable, fixed_value, order,
                           same_implementation, summarize)
 
 
 IDENTITY = ("suite", "test", "selector", "workload_id", "descriptor", "input_fingerprint",
-            "requested_policy", "resolved_backend", "implementation", "production_dispatch")
+            "requested_policy", "resolved_backend", "implementation", "production_dispatch",
+            "implementation_kind", "implementation_isa")
 
 
 def checked(result):
@@ -48,7 +50,7 @@ class Fixture:
         if exact or legacy_exact:
             self.env["SPLOT_KERNEL_EXACT"] = "1"
         if exact:
-            self.env["SPLOT_KERNEL_JSON"] = "1"
+            self.env["SPLOT_KERNEL_JSON"] = "2"
 
     def execute(self, command=None, **options):
         env = {**self.env, **options}
@@ -387,7 +389,7 @@ def main():
         identity = next(row["contract"] for row in observations if row["side"] == side)
         print(f"{side}: {identity['selector']}  policy {identity['requested_policy']}"
               f"  backend {identity['resolved_backend']}  implementation {identity['implementation']}"
-              f"  production dispatch {identity['production_dispatch']}")
+              f"  source {source_name(identity)}  production dispatch {identity['production_dispatch']}")
     for result in results:
         print(f"{result['case']}  {result['verdict']}  ({result['rounds']} complete rounds)")
         print(f"before {result['before']:.2f} {result['unit']}  after {result['after']:.2f} {result['unit']}"

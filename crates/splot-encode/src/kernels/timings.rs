@@ -15,7 +15,7 @@ use splot_recon::{
 };
 
 use super::*;
-use kernel_timing::{Fixture, fingerprint, measure_case, selected_case, verify_case};
+use kernel_timing::{Fixture, KernelSource, fingerprint, measure_case, selected_case, verify_case};
 
 const MASK_LENGTHS: [usize; 9] = [7, 8, 9, 15, 16, 17, 64, 256, 1024];
 
@@ -67,7 +67,8 @@ fn time_diff_mask(depth: BitDepth, implementation: &str, src: &[u16], pred: &[u1
         len * 5
     )
     .replace('\n', "");
-    let resolved = match fearless_simd::Level::baseline() {
+    let level = fearless_simd::Level::baseline();
+    let resolved = match level {
         #[cfg(target_arch = "aarch64")]
         fearless_simd::Level::Neon(_) => "neon",
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -78,6 +79,9 @@ fn time_diff_mask(depth: BitDepth, implementation: &str, src: &[u16], pred: &[u1
         fearless_simd::Level::Sse4_2(_) => "sse4.2",
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         fearless_simd::Level::Sse2(_) => "sse2",
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        fearless_simd::Level::WasmSimd128(_) => "simd128",
+        _ if level.is_fallback() => "fallback",
         _ => "unknown",
     };
     let workload_id = format!("encode/{}/diff_mask/{len}", depth.bits());
@@ -91,6 +95,11 @@ fn time_diff_mask(depth: BitDepth, implementation: &str, src: &[u16], pred: &[u1
                 .chain(out.iter().copied()),
         ),
         implementation: "encoder-diff-mask",
+        source: match resolved {
+            "fallback" => KernelSource::Scalar,
+            "unknown" => KernelSource::Unknown,
+            isa => KernelSource::GenericSimd(isa),
+        },
         requested_policy: "auto",
         resolved_backend: resolved,
         production_dispatch: false,

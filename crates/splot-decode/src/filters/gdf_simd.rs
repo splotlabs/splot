@@ -765,6 +765,9 @@ pub(super) fn sym_rows_portable<O: GdfSample>(
 }
 
 #[cfg(test)]
+use crate::kernel_timing::KernelSource;
+
+#[cfg(test)]
 pub(super) type BoundRows<'a> =
     dyn Fn(&Window<'_>, [&mut [u16; 16]; 2], &[GdfClass; 8], &GdfBlock, &GdfSymParams) + 'a;
 
@@ -772,15 +775,16 @@ pub(super) type BoundRows<'a> =
 pub(super) fn with_bound_rows(
     backend: splot_core::simd::SimdBackend,
     target: bool,
-    measure: impl FnOnce(&str, &BoundRows<'_>),
+    measure: impl FnOnce(&str, KernelSource<'_>, &BoundRows<'_>),
 ) {
     fn bind<S: Simd, P: RowPairs<S>>(
         simd: S,
         pairs: P,
         name: &str,
-        measure: impl FnOnce(&str, &BoundRows<'_>),
+        source: KernelSource<'_>,
+        measure: impl FnOnce(&str, KernelSource<'_>, &BoundRows<'_>),
     ) {
-        measure(name, &|window, output, classes, block, params| {
+        measure(name, source, &|window, output, classes, block, params| {
             let lanes = i32x8::from_slice(simd, &classes.map(|class| class.0));
             pairs.rows(simd, window, output, lanes, (block, params));
         });
@@ -788,12 +792,25 @@ pub(super) fn with_bound_rows(
 
     #[cfg(target_arch = "x86_64")]
     if target && let Some((avx2, pairs)) = target_row_pairs(backend) {
-        return splot_core::in_scope!(avx2, bind(avx2, pairs, "gdf.inlane.avx2", measure));
+        return splot_core::in_scope!(
+            avx2,
+            bind(
+                avx2,
+                pairs,
+                "gdf.inlane.avx2",
+                KernelSource::NativeSimd("avx2"),
+                measure
+            )
+        );
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = target;
     let name = format!("gdf.fearless.{}", backend.kind());
-    splot_core::with_simd!(backend, simd => bind(simd, Rough, &name, measure));
+    let source = match backend.kind() {
+        splot_core::simd::SelectedBackend::Fallback => KernelSource::Scalar,
+        isa => KernelSource::GenericSimd(isa.as_str()),
+    };
+    splot_core::with_simd!(backend, simd => bind(simd, Rough, &name, source, measure));
 }
 
 #[expect(clippy::too_many_arguments)]

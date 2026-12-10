@@ -55,6 +55,9 @@ def same_implementation(before, after):
     implementation = before["implementation"]
     if implementation in (None, "unknown") or implementation != after["implementation"]:
         return False
+    if (before.get("implementation_kind", "unknown") != after.get("implementation_kind", "unknown")
+            or before.get("implementation_isa") != after.get("implementation_isa")):
+        return False
     if before["production_dispatch"] != after["production_dispatch"]:
         return False
     return (before["resolved_backend"] == after["resolved_backend"]

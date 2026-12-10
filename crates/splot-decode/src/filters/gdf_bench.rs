@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::kernel_backend::policy_and_backend;
-use crate::kernel_timing::{Fixture, fingerprint, measure_case, selected_case, verify_case};
+use crate::kernel_timing::{
+    Fixture, KernelSource, fingerprint, measure_case, selected_case, verify_case,
+};
 use std::hint::black_box;
 
 const SEED: u32 = 0x475d_f021;
@@ -115,12 +117,8 @@ impl RowFixture<'_> {
             return;
         }
         let (policy, resolved) = policy_and_backend();
-        simd::with_bound_rows(resolved.backend(), target, |implementation, kernel| {
-            let implementation = if RESET_ONLY {
-                "copy-only"
-            } else {
-                implementation
-            };
+        simd::with_bound_rows(resolved.backend(), target, |name, kind, kernel| {
+            let implementation = if RESET_ONLY { "copy-only" } else { name };
             let block = &self.block;
             let params = GdfSymParams::new(block);
             let initial = initial_output::<u16, ROW_OUTPUT>(block);
@@ -173,6 +171,11 @@ impl RowFixture<'_> {
                         .chain(initial.0.iter().flat_map(|x| x.to_le_bytes())),
                 ),
                 implementation,
+                source: if RESET_ONLY {
+                    KernelSource::Control
+                } else {
+                    kind
+                },
                 requested_policy: policy.as_str(),
                 resolved_backend: resolved.name(),
                 production_dispatch: false,
@@ -350,7 +353,7 @@ pub(super) fn tile<T: simd::GdfSample + ReconSample>(depth: BitDepth) {
         if !selected_case(label) {
             continue;
         }
-        simd::with_bound_rows(resolved.backend(), true, |rows, _| {
+        simd::with_bound_rows(resolved.backend(), true, |rows, _, _| {
             let implementation = if reset_only { "copy-only" } else { rows };
             let state = format!(
                 "copy guarded {} output per call, reuse warm scratch",
@@ -376,6 +379,11 @@ pub(super) fn tile<T: simd::GdfSample + ReconSample>(depth: BitDepth) {
                         .chain(scratch_bytes(&scratch)),
                 ),
                 implementation,
+                source: if reset_only {
+                    KernelSource::Control
+                } else {
+                    KernelSource::Composite
+                },
                 requested_policy: policy.as_str(),
                 resolved_backend: resolved.name(),
                 production_dispatch: !reset_only,

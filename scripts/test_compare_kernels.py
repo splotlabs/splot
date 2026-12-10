@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from kernel_stats import CPU_UNIT, MAX_CALLS, SIDES, comparable, fixed_value, order, summarize
+from kernel_stats import CPU_UNIT, MAX_CALLS, SIDES, comparable, fixed_value, order, same_implementation, summarize
 
 
 spec = importlib.util.spec_from_file_location("compare_kernels", Path(__file__).with_name("compare-kernels.py"))
@@ -65,6 +65,17 @@ class PairedTimingTests(unittest.TestCase):
             row["same_implementation"] = True
             row["contract"]["implementation"] = "neon"
         self.assertEqual(summarize(rows, True, 6, 2)[0]["verdict"], "control")
+
+    def test_source_changes_distinguish_implementations_on_one_backend(self):
+        old = observations(lambda *_: 100)[0]["contract"]
+        unknown = dict(old, implementation_kind="unknown", implementation_isa=None)
+        self.assertTrue(same_implementation(old, unknown))
+        native = dict(old, implementation_kind="native-simd", implementation_isa="avx2")
+        generic = dict(native, implementation_kind="generic-simd")
+        for other in (generic, dict(native, implementation_isa="sse2"), unknown):
+            comparable(native, other)
+            self.assertFalse(same_implementation(native, other))
+        self.assertTrue(same_implementation(native, native.copy()))
 
     def test_order_drift_outlier_and_under_sampling(self):
         result = self.stats(lambda _r, _p, _s, pos: 100 + 5 * pos)

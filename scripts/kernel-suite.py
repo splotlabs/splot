@@ -107,7 +107,7 @@ def main():
     command = build_command(args.profile, suites)
     records = subprocess.check_output(command, cwd=root, text=True)
     binaries = executables(records, suites)
-    env = {**os.environ, "SPLOT_KERNEL": args.case, "SPLOT_KERNEL_JSON": "1"}
+    env = {**os.environ, "SPLOT_KERNEL": args.case, "SPLOT_KERNEL_JSON": "2"}
     for key in ("SPLOT_KERNEL_LIST", "SPLOT_KERNEL_SMOKE", "SPLOT_KERNEL_SCREEN", "SPLOT_KERNEL_CALLS",
                 "SPLOT_KERNEL_VERIFY", "SPLOT_KERNEL_EXACT"):
         env.pop(key, None)
