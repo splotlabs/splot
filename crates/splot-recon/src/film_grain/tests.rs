@@ -144,7 +144,7 @@ fn reference_stripe(
         for _ in 0..3 {
             clock();
         }
-        value * (3 - large) >> 6
+        (value * (3 - large)) >> 6
     };
     let bound = 1 << (geometry.bit_depth - 1);
     for left in (0..geometry.widths[0]).step_by(width) {

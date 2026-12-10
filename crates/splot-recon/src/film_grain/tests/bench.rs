@@ -34,16 +34,8 @@ impl Work {
         }
     }
 
-    fn measure<S, R>(
-        &self,
-        selection: Selection,
-        label: &str,
-        route: &str,
-        state: &mut S,
-        run: impl FnMut(&mut S) -> R,
-        verify: impl FnOnce(&S, R),
-    ) {
-        let fixture = Fixture {
+    fn fixture<'a>(&'a self, selection: Selection, route: &'a str) -> Fixture<'a> {
+        Fixture {
             workload_id: &self.id,
             descriptor: &self.descriptor,
             input_fingerprint: self.input,
@@ -51,13 +43,49 @@ impl Work {
             resolved_backend: selection.1.name(),
             implementation: route,
             production_dispatch: self.production_dispatch,
-        };
-        checked_case(label, &fixture, state, run, verify);
+        }
     }
 }
 
 fn model_fingerprint(model: &FilmGrainModel) -> u64 {
-    fingerprint(format!("{model:?}").bytes().chain(SEED.to_le_bytes()))
+    let mut bytes = SEED.to_le_bytes().to_vec();
+    bytes.extend([
+        model.chroma_scaling_from_luma.into(),
+        model.num_y_points,
+        model.num_cb_points,
+        model.num_cr_points,
+        model.grain_scaling_minus_8,
+        model.ar_coeff_lag,
+        model.ar_coeff_shift_minus_6,
+        model.grain_scale_shift,
+        model.overlap_flag.into(),
+        model.clip_to_restricted_range.into(),
+        model.mc_identity.into(),
+        model.film_grain_block_size.into(),
+    ]);
+    for points in [&model.point_y, &model.point_cb, &model.point_cr] {
+        bytes.extend((points.len() as u64).to_le_bytes());
+        for p in points {
+            bytes.extend(p.value.to_le_bytes());
+            bytes.extend(p.scaling.to_le_bytes());
+        }
+    }
+    for coeffs in [&model.ar_coeffs_y, &model.ar_coeffs_cb, &model.ar_coeffs_cr] {
+        bytes.extend((coeffs.len() as u64).to_le_bytes());
+        bytes.extend(coeffs.iter().flat_map(|x| x.to_le_bytes()));
+    }
+    for v in [
+        model.cb_mult.map(u16::from),
+        model.cb_luma_mult.map(u16::from),
+        model.cb_offset,
+        model.cr_mult.map(u16::from),
+        model.cr_luma_mult.map(u16::from),
+        model.cr_offset,
+    ] {
+        bytes.push(v.is_some().into());
+        bytes.extend(v.unwrap_or_default().to_le_bytes());
+    }
+    fingerprint(bytes)
 }
 
 fn range(depth: u8) -> (i32, i32) {
@@ -113,10 +141,9 @@ fn templates<S: Simd>(simd: S, selection: Selection, depth: u8) {
             );
             let work = Work::new(label.clone(), depth, &layout, input);
             let route = format!("film-grain.template.{}", selection.1.backend().kind());
-            work.measure(
-                selection,
+            checked_case(
                 &label,
-                &route,
+                &work.fixture(selection, &route),
                 &mut out,
                 |out| {
                     if cold {
@@ -192,10 +219,9 @@ fn stripes<S: Simd>(simd: S, selection: Selection, depth: u8) {
         );
         let work = Work::new(label.clone(), depth, &layout, input);
         let route = format!("film-grain.stripe.{}", selection.1.backend().kind());
-        work.measure(
-            selection,
+        checked_case(
             &label,
-            &route,
+            &work.fixture(selection, &route),
             &mut out,
             |out| {
                 fill_stripe(
@@ -294,12 +320,50 @@ fn frame<T: ReconSample>(selection: Selection, depth: BitDepth) {
     let mut work = Work::new(label.clone(), bits, &layout, input);
     work.production_dispatch = true;
     let kernels = crate::KernelSelection::of(selection.1);
-    // The full frame includes several dispatches. The row fixtures identify their selected bodies.
-    let route = "film-grain.apply-frame";
-    work.measure(
-        selection,
+    let kind = selection.1.backend().kind();
+    #[cfg(target_arch = "x86_64")]
+    let wide = kernels.wide().is_some() && bits <= 10;
+    #[cfg(not(target_arch = "x86_64"))]
+    let wide = false;
+    let grain = ActiveFilmGrain {
+        model: &model,
+        grain_seed: SEED,
+    };
+    let (_, y_max, c_max) = output_ranges(&grain, bits);
+    let paths = [0, 1, 2].map(|p| {
+        use crate::film_grain::{ScaleTable, plane_noise};
+        let Some(noise) = plane_noise(&model, p, bits, y_max, c_max) else {
+            return String::from("copy");
+        };
+        let (table, avx512) = match noise.lut.table {
+            ScaleTable::Flat(_) => ("flat", wide && p != 0),
+            ScaleTable::Bytes { packed, .. } => (
+                if packed.is_some() && (p != 0 || !wide) {
+                    "packed"
+                } else {
+                    "bytes"
+                },
+                wide,
+            ),
+            ScaleTable::Wide { .. } => ("wide-table", false),
+        };
+        let apply = if avx512 { "avx512" } else { kind.as_str() };
+        if p > 0 && table != "wide-table" {
+            format!("scale-{table}-{kind}+noise-{apply}")
+        } else {
+            format!("{table}-{apply}")
+        }
+    });
+    let route = format!(
+        "film-grain.frame.{kind}.{}.y-{}.cb-{}.cr-{}",
+        T::TYPE_NAME,
+        paths[0],
+        paths[1],
+        paths[2]
+    );
+    checked_case(
         &label,
-        route,
+        &work.fixture(selection, &route),
         &mut (),
         |()| {
             apply_film_grain_into_with(

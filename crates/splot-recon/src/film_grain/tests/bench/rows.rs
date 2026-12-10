@@ -7,7 +7,7 @@ use crate::film_grain::{
     scale::{add_luma_noise_row, add_wide_scale_noise_row, scale_index_row},
 };
 
-pub(super) fn guarded<T: Copy + std::fmt::Debug + Eq>(
+pub(super) fn guarded<T: Copy + std::fmt::Debug + Eq + Into<i64>>(
     work: &Work,
     selection: Selection,
     label: &str,
@@ -21,21 +21,17 @@ pub(super) fn guarded<T: Copy + std::fmt::Debug + Eq>(
     }
     let len = want.len();
     let mut dst = vec![guard; len + 2];
-    let guarded_work = Work {
-        id: work.id.clone(),
-        descriptor: work.descriptor.clone(),
-        input: fingerprint(
-            work.input
-                .to_le_bytes()
-                .into_iter()
-                .chain(format!("{guard:?}:{}", dst.len()).bytes()),
-        ),
-        production_dispatch: false,
-    };
-    guarded_work.measure(
-        selection,
+    let mut fixture = work.fixture(selection, route);
+    fixture.input_fingerprint = fingerprint(
+        work.input
+            .to_le_bytes()
+            .into_iter()
+            .chain(guard.into().to_le_bytes())
+            .chain((dst.len() as u64).to_le_bytes()),
+    );
+    checked_case(
         label,
-        route,
+        &fixture,
         &mut dst,
         |dst| run(black_box(&mut dst[1..=len])),
         |dst, result| {
@@ -50,7 +46,7 @@ pub(super) fn guarded<T: Copy + std::fmt::Debug + Eq>(
     );
 }
 
-pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq>(
+pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>>(
     simd: S,
     selection: Selection,
     depth: u8,
