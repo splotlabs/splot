@@ -5,10 +5,20 @@ run-name: Grain policy on ${{ inputs.vendor }}
 on:
   workflow_dispatch:
     inputs:
+      base:
+        description: Baseline revision
+        required: true
+      revision:
+        description: Candidate revision
+        required: true
+      check:
+        description: Run the fast project gate and the tests of the changed crates
+        type: boolean
+        default: false
       vendor:
         description: Required native CPU vendor
         type: choice
-        options: [GenuineIntel, AuthenticAMD]
+        options: [Any, GenuineIntel, AuthenticAMD]
         required: true
 defaults:
   run:
@@ -25,15 +35,22 @@ jobs:
           REQUIRED_VENDOR: ${{ inputs.vendor }}
         run: |
           lscpu
-          grep -Eq "^vendor_id[[:space:]]*:[[:space:]]*$REQUIRED_VENDOR$" /proc/cpuinfo
+          if [[ "$REQUIRED_VENDOR" != Any ]]; then
+            grep -Eq "^vendor_id[[:space:]]*:[[:space:]]*$REQUIRED_VENDOR$" /proc/cpuinfo
+          fi
           grep -qw avx512f /proc/cpuinfo
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          path: audit
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.revision }}
           path: candidate
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: e0c0369a2e5eb0340b4901dac004c527be55a1a0
+          ref: ${{ inputs.base }}
           path: baseline
           persist-credentials: false
       - name: Build both production release CLIs
@@ -46,9 +63,17 @@ jobs:
           for checkout in baseline candidate; do
             git -C "$checkout" rev-parse HEAD >> results/revisions
             sha256sum "$checkout/target/release/splot" >> results/binaries
+            stat -c '%s %n' "$checkout/target/release/splot" >> results/sizes
+            size -A "$checkout/target/release/splot" >> results/sections
           done
           lscpu > results/cpu
           rustc -vV > results/rustc
+      - name: Check the project and run the changed crate tests
+        if: ${{ inputs.check }}
+        working-directory: candidate
+        run: |
+          cargo xtask ci --fast
+          cargo test --profile ci-release --locked -p splot-recon -p splot-decode --lib
       - name: Fetch and verify the frozen EwoutH streams
         run: python3 candidate/scripts/prepare-simd-ewouth.py "$RUNNER_TEMP/ewouth"
       - name: Verify the full displayed pictures for both decoders and thread counts
@@ -65,7 +90,7 @@ jobs:
             done
           done < "$RUNNER_TEMP/ewouth/simd-cases.tsv"
       - name: Time the full grain stream and its control
-        run: python3 candidate/scripts/qualify-grain-ab.py "$RUNNER_TEMP/ewouth" | tee results/timings.jsonl
+        run: python3 audit/scripts/qualify-grain-ab.py "$RUNNER_TEMP/ewouth" | tee results/timings.jsonl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
