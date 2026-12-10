@@ -250,7 +250,7 @@ impl<'a, const L: usize> ReadInput<'a, L> {
     fn case(
         &self,
         label: &str,
-        (name, word_state): (&str, &str),
+        name: &str,
         contexts: &[u8; 32],
         entry: &(String, KernelSource<'static>),
         dispatch: bool,
@@ -263,7 +263,7 @@ impl<'a, const L: usize> ReadInput<'a, L> {
         }
         let workload = format!("cdf/read-32/{n}/{name}/update={update}");
         let desc = format!(
-            r#"{{"version":1,"parity":true,"operation":"cdf-read","word_state":"{word_state}","arity":{n},"row_entries":{L},"rows":2,"storage":"u16","probability_bits":15,"guard_each_side":1,"seed":51,"pattern":"affine-byte-197","payload_bytes":64,"contexts":"{name}","symbols_per_call":32,"update":{update},"mutable_state":"restore decoder and rows","cache_mode":"hot"}}"#
+            r#"{{"version":1,"parity":true,"operation":"cdf-read","word_state":"empty-at-entry","arity":{n},"row_entries":{L},"rows":2,"storage":"u16","probability_bits":15,"guard_each_side":1,"seed":51,"pattern":"affine-byte-197","payload_bytes":64,"contexts":"{name}","symbols_per_call":32,"update":{update},"mutable_state":"restore decoder and rows","cache_mode":"hot"}}"#
         );
         let digest = fingerprint(
             self.data
@@ -338,7 +338,7 @@ fn reads_of<const N: usize, const L: usize>(requested: &str) {
         let path = ReadPath::select::<N>();
         input.case(
             &format!("cdf/trusted-32/{N}/update={update}"),
-            ("repeated", "row-only"),
+            "repeated",
             &repeated,
             &path.identity::<N>(update),
             true,
@@ -349,7 +349,7 @@ fn reads_of<const N: usize, const L: usize>(requested: &str) {
             let early = ReadPath::EarlyExit;
             input.case(
                 &label("early-exit"),
-                ("repeated", "row-only"),
+                "repeated",
                 &repeated,
                 &early.identity::<N>(update),
                 false,
@@ -359,7 +359,7 @@ fn reads_of<const N: usize, const L: usize>(requested: &str) {
                 let word = ReadPath::Word;
                 input.case(
                     &label("word"),
-                    ("repeated", "row-only"),
+                    "repeated",
                     &repeated,
                     &word.identity::<N>(update),
                     false,
@@ -371,7 +371,7 @@ fn reads_of<const N: usize, const L: usize>(requested: &str) {
                 let lanes = ReadPath::Lanes(token);
                 input.case(
                     &label("lanes"),
-                    ("repeated", "row-only"),
+                    "repeated",
                     &repeated,
                     &lanes.identity::<N>(update),
                     false,
@@ -383,7 +383,7 @@ fn reads_of<const N: usize, const L: usize>(requested: &str) {
             for (name, contexts) in [("repeated", &repeated), ("changing", &changing)] {
                 input.case(
                     &format!("cdf/carried-32/{N}/{name}/update={update}"),
-                    (name, "reuse-on-context-hit"),
+                    name,
                     contexts,
                     &("cdf.packed-word.carry".into(), KernelSource::Packed),
                     false,
@@ -391,7 +391,7 @@ fn reads_of<const N: usize, const L: usize>(requested: &str) {
                 );
                 input.case(
                     &format!("cdf/reload-32/{N}/{name}/update={update}"),
-                    (name, "reload-each-read"),
+                    name,
                     contexts,
                     &("cdf.packed-word.reload".into(), KernelSource::Packed),
                     false,
