@@ -1255,7 +1255,6 @@ fn internal_deps(
     );
     let mut dev = direct_dependency_names(manifest, workspace_deps, &["dev-dependencies"]);
     if name == "splot-recon" {
-        // Integration tests enable the crate's own test-oracle feature.
         dev.retain(|dep| dep != name);
     }
     deps.extend(dev);
