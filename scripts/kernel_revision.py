@@ -156,10 +156,13 @@ def previous_report(directory):
     marker = directory / REPORT_MARKER
     if marker.is_dir() and not marker.is_symlink():
         return True
+    metadata_path, raw_path = directory / "metadata.json", directory / "raw.jsonl"
     try:
-        metadata = load((directory / "metadata.json").read_bytes())
+        if not all(stat.S_ISREG(path.lstat().st_mode) for path in (metadata_path, raw_path)):
+            return False
+        metadata = load(metadata_path.read_bytes())
         return (metadata["version"] == SCHEMA and "started_at" in metadata
-                and metadata["raw_sha256"] == file_digest(directory / "raw.jsonl"))
+                and metadata["raw_sha256"] == file_digest(raw_path))
     except (OSError, ValueError, TypeError, KeyError):
         return False
 
@@ -187,6 +190,17 @@ def check_snapshot_links(snapshot):
 def dirty_snapshot(root, destination, out, excluded_reports):
     if resolve(root, "HEAD") != resolve(destination, "HEAD"):
         raise ValueError("HEAD changed before the snapshot. Repeat the command.")
+    for entry in git(root, "ls-files", "-v", "-z", "--cached").split(b"\0"):
+        tag, _, name = entry.partition(b" ")
+        if tag == b"s":
+            flags = "assume-unchanged and skip-worktree"
+        elif tag == b"S":
+            flags = "skip-worktree"
+        elif tag.islower():
+            flags = "assume-unchanged"
+        else:
+            continue
+        raise ValueError(f"Clear {flags} for {os.fsdecode(name)} before you use --dirty.")
     patch = git(root, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "HEAD")
     if patch:
         git(destination, "apply", "--binary", "--whitespace=nowarn", data=patch)

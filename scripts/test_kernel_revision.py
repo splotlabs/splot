@@ -16,12 +16,17 @@ import kernel_revision as runner
 
 class KernelRevisionTest(unittest.TestCase):
     def setUp(self):
+        config = patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
+        config.start()
+        self.addCleanup(config.stop)
+        for key in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"):
+            os.environ.pop(key, None)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
         self.repo = self.root / "source"
         self.repo.mkdir()
-        runner.git(self.repo, "init", "--quiet")
+        runner.git(self.repo, "init", "--quiet", "--template=")
         (self.repo / "tracked").write_text("committed\n")
         runner.git(self.repo, "add", "tracked")
         runner.git(
@@ -60,6 +65,48 @@ class KernelRevisionTest(unittest.TestCase):
         self.assertEqual(fingerprint[0], fingerprint[1])
         self.assertEqual(runner.git(self.repo, "status", "--porcelain"), before)
         self.assertEqual(runner.git(self.repo, "show", ":tracked"), b"staged\n")
+
+    def test_previous_report_checks_both_file_types_before_reading(self):
+        for kind in ("fifo", "symlink"):
+            for name in ("metadata.json", "raw.jsonl"):
+                with self.subTest(kind=kind, name=name):
+                    report = self.root / f"{kind}-{name}"
+                    report.mkdir()
+                    (report / "raw.jsonl").write_bytes(b"")
+                    runner.write_json(report / "metadata.json", {
+                        "version": runner.SCHEMA, "started_at": "fixture",
+                        "raw_sha256": runner.digest(b""),
+                    })
+                    path = report / name
+                    target = path.rename(report / "original")
+                    if kind == "fifo":
+                        os.mkfifo(path)
+                    else:
+                        path.symlink_to(target)
+                    unexpected = AssertionError("Previous report detection tried to read the files.")
+                    with patch.object(Path, "read_bytes", side_effect=unexpected), \
+                            patch.object(runner, "file_digest", side_effect=unexpected):
+                        self.assertFalse(runner.previous_report(report))
+
+    def test_dirty_snapshot_rejects_index_flags_that_hide_edits(self):
+        (self.repo / "untracked").write_text("ordinary input")
+        source = self.repo / "tracked"
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                runner.git(self.repo, "update-index", f"--{flag}", "tracked")
+                try:
+                    source.write_text(f"edit hidden by {flag}")
+                    original_index = runner.git(self.repo, "ls-files", "-v")
+                    destination = self.root / flag
+                    runner.checkout(self.repo, destination, self.revision)
+                    with self.assertRaisesRegex(ValueError, flag):
+                        runner.dirty_snapshot(self.repo, destination, self.root / "report", [])
+                    self.assertEqual(source.read_text(), f"edit hidden by {flag}")
+                    self.assertEqual(runner.git(self.repo, "ls-files", "-v"), original_index)
+                    self.assertFalse((destination / "untracked").exists())
+                finally:
+                    runner.git(self.repo, "update-index", f"--no-{flag}", "tracked")
+                    source.write_text("committed\n")
 
     def test_dirty_snapshot_keeps_internal_links_and_rejects_external_targets(self):
         external = self.root / "external"
