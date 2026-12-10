@@ -19,6 +19,10 @@ on:
         description: Verify registered decoder, reconstruction, and encoder cases at both x86 build floors
         type: boolean
         default: false
+      screen:
+        description: Screen direct pairs by wall time on the project build floor
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        floor: ${{ fromJSON((inputs.groups || inputs.comparisons != '') && '["project", "sse2"]' || '["project"]') }}
+        floor: ${{ fromJSON((inputs.groups || (inputs.comparisons != '' && !inputs.screen)) && '["project", "sse2"]' || '["project"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -92,6 +96,7 @@ jobs:
         env:
           AUDIT_REVISION: ${{ inputs.revision }}
           AUDIT_FLOOR: ${{ matrix.floor }}
+          AUDIT_PROFILE: ${{ matrix.floor == 'project' && inputs.comparisons != '' && 'release' || 'ci-release' }}
           RUST_MIN_STACK: '16777216'
         run: |
           import collections, hashlib, importlib.util, json, os, pathlib, subprocess, sys
@@ -100,6 +105,7 @@ jobs:
           revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
           assert revision == os.environ['AUDIT_REVISION'], 'Use the full commit SHA.'
           floor = os.environ['AUDIT_FLOOR']
+          profile = os.environ['AUDIT_PROFILE']
           if floor == 'sse2':
               os.environ['RUSTFLAGS'] = '-C target-cpu=x86-64'
           primary = 'sse2' if floor == 'sse2' else 'avx2'
@@ -108,9 +114,10 @@ jobs:
           spec = importlib.util.spec_from_file_location('kernel_cli', 'scripts/kernel-suite.py')
           cli = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(cli)
-          names = ['splot_decode', 'splot_recon', 'recon_filter_kernels', 'motion_transform_kernels', 'splot_encode']
+          names = ['splot_core', 'splot_decode', 'splot_recon', 'recon_filter_kernels',
+                   'motion_transform_kernels', 'splot_encode']
           suites = {name: cli.SUITES[name] for name in names}
-          cargo = subprocess.check_output(cli.build_command('ci-release', suites), text=True)
+          cargo = subprocess.check_output(cli.build_command(profile, suites), text=True)
           binaries = cli.executables(cargo, suites)
           probe = cli.run_suite(binaries['splot_recon'], 'splot_recon',
                                 suites['splot_recon'], env, root, 'list')
@@ -127,23 +134,32 @@ jobs:
           for name, executable in binaries.items():
               with open(executable, 'rb') as binary:
                   digests[name] = hashlib.file_digest(binary, 'sha256').hexdigest()
-          manifest = dict(revision=revision, profile='ci-release', floor=floor,
-                          policies=policies, auto_backend=auto, binaries=digests)
+          manifest = dict(revision=revision, profile=profile, floor=floor, policies=policies,
+                          auto_backend=auto, binaries=digests, executables=binaries)
           (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
           print(json.dumps(manifest), flush=True)
-          required = {'splot_decode': ('cdef/', 'gdf/', 'ccso/', 'deblock/', 'cfl/', 'tip/', 'refinemv/'),
+          required = {'splot_core': ('cdf/trusted-early-exit-32/',),
+                      'splot_decode': ('cdef/', 'gdf/', 'ccso/', 'deblock/', 'cfl/', 'tip/', 'refinemv/'),
                       'splot_recon': ('recon/bawp/', 'recon/clip_add_bytes/', 'film-grain/', 'subpel/'),
                       'motion_transform_kernels': ('warp/', 'ist/', 'optflow/')}
           direct = ('optflow/8/packed8-sad/direct-avx2',
                     'warp/8/sheared/compound/direct-interior',
-                    'subpel/10/4x8/horizontal/word/put/avx2')
+                    'subpel/10/4x8/horizontal/word/put/avx2',
+                    'subpel/8/8x8/2d/byte-put/cell',
+                    'subpel/8/8x8/2d/byte-put/strips',
+                    'subpel/8/8x8/2d/compound-direct/cell',
+                    'subpel/8/8x8/2d/compound-direct/strips',
+                    'subpel/8/8x8/2d-bilinear/bilinear-u8-u16/avx2',
+                    'subpel/8/16x16/2d-bilinear/bilinear-u8-u16/avx2')
           encoder_cases = ('encode/8/mask_moments/16', 'encode/8/cctx_stats/64')
           encoder_source = ('generic-simd', 'sse2') if floor == 'sse2' else ('native-simd', 'avx2')
           failed = []
           for suite, test in suites.items():
               binary = binaries[suite]
               seen = set()
-              for policy in (['auto'] if suite == 'splot_encode' else policies):
+              suite_policies = (['auto'] if suite == 'splot_encode' else
+                                [primary] if suite == 'splot_core' else policies)
+              for policy in suite_policies:
                   policy_env = {**env, 'SPLOT_SIMD': policy}
                   listed = cli.run_suite(binary, suite, test, policy_env, root, 'list')
                   rows = [row for row in listed if (row['descriptor'] or {}).get('parity')]
@@ -209,13 +225,15 @@ jobs:
               (out / 'failures.json').write_text(json.dumps(failed, indent=2) + '\n')
               raise SystemExit(f'Failed {len(failed)} exact checks or required groups.')
       - name: Verify and compare exact kernels
-        if: inputs.comparisons != '' && !inputs.groups
+        if: always() && inputs.comparisons != '' && (!inputs.groups || matrix.floor == 'project')
         shell: python
         env:
           AUDIT_REVISION: ${{ inputs.revision }}
           AUDIT_SUITE: ${{ inputs.suite }}
           AUDIT_COMPARISONS: ${{ inputs.comparisons }}
           AUDIT_FLOOR: ${{ matrix.floor }}
+          AUDIT_GROUPS: ${{ inputs.groups }}
+          AUDIT_SCREEN: ${{ inputs.screen }}
           RUST_MIN_STACK: '16777216'
         run: |
           import hashlib, importlib.util, json, os, pathlib, re, subprocess, sys
@@ -224,24 +242,37 @@ jobs:
           if revision != os.environ['AUDIT_REVISION']:
               raise SystemExit('Use the full commit SHA.')
           floor = os.environ['AUDIT_FLOOR']
+          grouped = os.environ['AUDIT_GROUPS'] == 'true'
+          screen = os.environ['AUDIT_SCREEN'] == 'true'
           comparisons = json.loads(os.environ['AUDIT_COMPARISONS'])[floor]
+          if not screen:
+              comparisons = [(os.environ['AUDIT_SUITE'], *row) for row in comparisons]
           if not 1 <= len(comparisons) <= 24:
               raise SystemExit('Supply one to 24 comparison pairs per build floor.')
-          for before, before_policy, after, after_policy in comparisons:
-              if any(not re.fullmatch(r'[a-zA-Z0-9._/-]+', case) for case in (before, after)):
+          for _, before, before_policy, after, after_policy in comparisons:
+              if any(not re.fullmatch(r'[a-zA-Z0-9._/=-]+', case) for case in (before, after)):
                   raise SystemExit('Supply complete case selectors.')
-              if not {before_policy, after_policy} <= {'sse2', 'avx2', 'avx512'}:
-                  raise SystemExit('Supply SSE2, AVX2, or AVX-512 policies.')
+              if not {before_policy, after_policy} <= {'auto', 'sse2', 'avx2', 'avx512'}:
+                  raise SystemExit('Supply auto, SSE2, AVX2, or AVX-512 policies.')
+              if screen and before_policy != after_policy:
+                  raise SystemExit('Use the same SIMD policy for both direct selectors.')
           if floor == 'sse2':
               os.environ['RUSTFLAGS'] = '-C target-cpu=x86-64'
           sys.path.insert(0, 'scripts')
           spec = importlib.util.spec_from_file_location('kernel_cli', 'scripts/kernel-suite.py')
           cli = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(cli)
-          suite = os.environ['AUDIT_SUITE']
-          suites = {suite: cli.SUITES[suite]}
-          cargo = subprocess.check_output(cli.build_command('release', suites), text=True)
-          binary = pathlib.Path(cli.executables(cargo, suites)[suite]).resolve()
+          suites = {row[0]: cli.SUITES[row[0]] for row in comparisons}
+          output = pathlib.Path(os.environ['RUNNER_TEMP']) / 'kernel-pairs'
+          if grouped:
+              build = json.loads((output / 'manifest.json').read_text())
+              assert build['revision'] == revision and build['profile'] == 'release'
+              binaries = build['executables']
+              out = output / 'pairs'
+          else:
+              cargo = subprocess.check_output(cli.build_command('release', suites), text=True)
+              binaries = cli.executables(cargo, suites)
+              out = output
 
           from kernel_linux import cpu_info
 
@@ -249,43 +280,37 @@ jobs:
           os.sched_setaffinity(0, {cpu})
           if os.sched_getaffinity(0) != {cpu}:
               raise SystemExit('The process CPU affinity differs from the selected CPU.')
-          models, _ = cpu_info({str(cpu)})
+          models, features = cpu_info({str(cpu)})
           root = pathlib.Path.cwd()
-          probe = comparisons[0][0]
-          env = {**os.environ, 'SPLOT_SIMD': 'auto', 'SPLOT_KERNEL_JSON': '2',
-                 'SPLOT_KERNEL': probe, 'SPLOT_KERNEL_EXACT': '1'}
-          row, = cli.run_suite(str(binary), suite, suites[suite], env, root, 'list')
-          auto_backend = row['resolved_backend']
-          out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'kernel-pairs'
           out.mkdir()
-          with binary.open('rb') as exe:
-              digest = hashlib.file_digest(exe, 'sha256').hexdigest()
+          digests = {}
+          for suite in suites:
+              with open(binaries[suite], 'rb') as exe:
+                  digests[suite] = hashlib.file_digest(exe, 'sha256').hexdigest()
+              if grouped:
+                  assert digests[suite] == build['binaries'][suite]
           manifest = dict(revision=revision, profile='release', floor=floor,
-                          suite=suite, binary_sha256=digest, cpu=cpu, cpu_model=models,
-                          auto_backend=auto_backend,
+                          binary_sha256=digests, cpu=cpu, cpu_model=models, cpu_features=features,
+                          metric='wall' if screen else 'child CPU',
                           comparisons=comparisons)
           (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
           print(json.dumps(manifest), flush=True)
-          policies = {policy for row in comparisons for policy in (row[1], row[3])}
-          for policy in sorted(policies | {'auto'}):
-              if policy == 'avx512' and auto_backend != 'avx512':
-                  continue
-              env = {**os.environ, 'SPLOT_SIMD': policy, 'SPLOT_KERNEL_JSON': '2'}
-              rows = cli.run_suite(str(binary), suite, suites[suite], env, root, 'list')
-              (out / f'catalog-{policy}.json').write_text(json.dumps(rows, indent=2) + '\n')
           errors = []
           completed = 0
-          for i, (before, before_policy, after, after_policy) in enumerate(comparisons, 1):
+          for i, (suite, before, before_policy, after, after_policy) in enumerate(comparisons, 1):
               print(f'{i}. {before} ({before_policy}) to {after} ({after_policy})', flush=True)
-              if 'avx512' in (before_policy, after_policy) and auto_backend != 'avx512':
-                  print(f'AVX-512 policy unavailable. Auto selected {auto_backend}.', flush=True)
+              if 'avx512' in (before_policy, after_policy) and 'avx512f' not in features:
+                  print('This CPU does not expose AVX-512F.', flush=True)
                   continue
+              binary = str(pathlib.Path(binaries[suite]).resolve())
               command = [sys.executable, 'scripts/compare-kernels.py', '--suite', suite,
-                         '--test', suites[suite], '--before-case', before, '--after-case', after,
+                         '--test', suites[suite], f'--before-case={before}', f'--after-case={after}',
                          '--before-backend', before_policy, '--after-backend', after_policy,
-                         '--pairs', '6', '--repeats', '2', '--control', '--cpu-time',
-                         '--calls', '1000000', '--raw-file', str(out / f'{i:02}.jsonl'),
-                         '--host-file', str(out / f'{i:02}.host.json'), str(binary), str(binary)]
+                         '--pairs', '6', '--repeats', '2', '--control',
+                         '--raw-file', str(out / f'{i:02}.jsonl'),
+                         '--host-file', str(out / f'{i:02}.host.json'), binary, binary]
+              if not screen:
+                  command.extend(['--cpu-time', '--calls', '1000000'])
               run = subprocess.run(command, text=True, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT)
               (out / f'{i:02}.log').write_text(run.stdout)
