@@ -107,47 +107,57 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
             })
             .collect()
     };
+    let input_for = |luma: &[T]| {
+        fingerprint(
+            src.iter()
+                .chain(luma)
+                .flat_map(|x| x.to_u16().to_le_bytes())
+                .chain(noise.iter().flat_map(|x| x.to_le_bytes())),
+        )
+    };
+    let row_layout = |luma_len| {
+        format!(
+            r#""shape":[{n},1],"sample_type":"{storage}","strides_samples":[{n},{luma_len}],"input_offsets":[0,0],"output_offset":1,"guards":2,"pattern":"lcg","shift":8,"mix":[23,-19,{}],"mutable_state":"overwrite active output","pixels_per_call":{n}"#,
+            mix.offset
+        )
+    };
     let index = indices(1);
-    if !timing {
-        let mut direct = vec![i16::MIN; n];
-        chroma_index_row(simd, &mut direct, &src, &luma[..n], 0, Some(mix), depth).unwrap();
-        assert_eq!(direct, indices(0));
+    let direct = indices(0);
+    for (geometry, sub, luma, expected) in [
+        ("420", 1, &luma[..], &index),
+        ("444", 0, &luma[..n], &direct),
+    ] {
+        let work = Work::new(
+            format!("film-grain/chroma-index/{depth}bit/{storage}/{geometry}/{n}"),
+            depth,
+            &row_layout(luma.len()),
+            input_for(luma),
+        );
+        guarded(
+            timing,
+            &work,
+            selection,
+            (
+                &format!("film-grain.chroma-index.{storage}.{kind}"),
+                KernelSource::generic(kind.as_str()),
+            ),
+            expected,
+            i16::MIN,
+            |dst| {
+                chroma_index_row(
+                    simd,
+                    dst,
+                    black_box(&src),
+                    black_box(luma),
+                    black_box(sub),
+                    Some(mix),
+                    depth,
+                )
+            },
+        );
     }
-    let input = fingerprint(
-        src.iter()
-            .chain(&luma)
-            .flat_map(|x| x.to_u16().to_le_bytes())
-            .chain(noise.iter().flat_map(|x| x.to_le_bytes())),
-    );
-    let layout = format!(
-        r#""shape":[{n},1],"sample_type":"{storage}","strides_samples":[{n},{}],"input_offsets":[0,0],"output_offset":1,"guards":2,"pattern":"lcg","shift":8,"mix":[23,-19,{}],"mutable_state":"overwrite active output","pixels_per_call":{n}"#,
-        luma.len(),
-        mix.offset
-    );
-    let label = format!("film-grain/chroma-index/{depth}bit/{storage}/420/{n}");
-    let work = Work::new(label.clone(), depth, &layout, input);
-    guarded(
-        timing,
-        &work,
-        selection,
-        (
-            &format!("film-grain.chroma-index.{kind}"),
-            KernelSource::generic(kind.as_str()),
-        ),
-        &index,
-        i16::MIN,
-        |dst| {
-            chroma_index_row(
-                simd,
-                dst,
-                black_box(&src),
-                black_box(&luma),
-                1,
-                Some(mix),
-                depth,
-            )
-        },
-    );
+    let input = input_for(&luma);
+    let layout = row_layout(luma.len());
     let guard = T::try_from_u16(T::MAX_VALUE).unwrap();
     for spec in ["flat", "bytes", "packed", "wide"] {
         if (spec == "packed" && depth == 8) || (timing && n < 64 && spec != "bytes") {
@@ -247,7 +257,7 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
                         &work,
                         selection,
                         (
-                            &format!("film-grain.{}.{kind}", $operation),
+                            &format!("film-grain.{}.{storage}.{kind}", $operation),
                             KernelSource::generic(kind.as_str()),
                         ),
                         &expected,
