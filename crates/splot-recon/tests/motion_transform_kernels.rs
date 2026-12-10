@@ -10,6 +10,8 @@ mod blocks;
 mod coefficients;
 #[path = "../../../tests/perf/kernel_backend.rs"]
 mod common;
+#[path = "motion_transform_kernels/flow.rs"]
+mod flow;
 #[path = "../../../tests/perf/kernel_timing.rs"]
 mod kernel_timing;
 #[path = "motion_transform_kernels/matrix.rs"]
@@ -409,88 +411,17 @@ fn warp<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
     });
 }
 
-fn flow<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
-    let pixels = samples::<T>(depth);
-    let mut scratch = OptflowScratch::default();
-    for (size, unit) in [(8, 4), (8, 8), (16, 8), (32, 8)] {
-        measure(
-            &format!("optflow/{}/{size}x{size}/unit{unit}", depth.bits()),
-            || {
-                black_box(
-                    derive_optflow_mv_deltas_into_with(
-                        backend,
-                        black_box([&pixels, &pixels]),
-                        [0, 65],
-                        64,
-                        [size, size],
-                        unit,
-                        depth,
-                        [-1, 1],
-                        &mut scratch,
-                    )
-                    .unwrap(),
-                );
-            },
-        );
-    }
-    if let Some(words) = T::u16_slice(&pixels) {
-        let rows = std::array::from_fn(|r| {
-            std::array::from_fn(|y| std::array::from_fn(|x| words[(y + r) * 64 + x + r]))
-        });
-        measure("optflow/10/packed8", || {
-            black_box(
-                optflow_unit_8x8_u16_with(backend, black_box(rows), depth, [-1, 1], None).unwrap(),
-            );
-        });
-        let mut close = rows[0];
-        for row in &mut close[..5] {
-            row[0] ^= 4;
-        }
-        let pair = [rows[0], close];
-        let probe = |threshold| {
-            optflow_unit_8x8_u16_with(backend, black_box(pair), depth, [-1, 1], Some(threshold))
-                .unwrap()
-        };
-        assert!(probe(5).is_some());
-        assert!(probe(6).is_none());
-        measure("optflow/10/packed8-sad-only", || {
-            black_box(probe(6));
-        });
-    } else if let Some(bytes) = T::u8_slice(&pixels) {
-        let rows = std::array::from_fn(|r| {
-            std::array::from_fn(|y| {
-                u64::from_le_bytes(std::array::from_fn(|x| bytes[(y + r) * 64 + x + r]))
-            })
-        });
-        measure("optflow/8/packed8", || {
-            black_box(optflow_unit_8x8_u8_with(backend, black_box(rows), [-1, 1], None).unwrap());
-        });
-        let mut close = rows[0];
-        for row in &mut close[..5] {
-            *row ^= 1;
-        }
-        let pair = [rows[0], close];
-        let probe = |threshold| {
-            optflow_unit_8x8_u8_with(backend, black_box(pair), [-1, 1], Some(threshold)).unwrap()
-        };
-        assert!(probe(5).is_some());
-        assert!(probe(6).is_none());
-        measure("optflow/8/packed8-sad-only", || {
-            black_box(probe(6));
-        });
-    }
-}
-
 #[test]
 #[ignore = "isolated kernel timing"]
 fn motion() {
-    let backend = selected_backend().backend();
+    let selection = policy_and_backend();
+    let backend = selection.1.backend();
     subpel::<u8>(backend, BitDepth::Eight);
     subpel::<u16>(backend, BitDepth::Ten);
     warp::<u8>(backend, BitDepth::Eight);
     warp::<u16>(backend, BitDepth::Ten);
-    flow::<u8>(backend, BitDepth::Eight);
-    flow::<u16>(backend, BitDepth::Ten);
+    flow::flow::<u8>(selection, BitDepth::Eight);
+    flow::flow::<u16>(selection, BitDepth::Ten);
 }
 
 /// Exercises both IST coefficient representations and the transposed output map
