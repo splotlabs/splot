@@ -66,8 +66,8 @@ Compare results within one host and core class.
 
 A negative paired change means the candidate took less time. For a repeatable
 change, require at least two fresh repeats of six balanced pairs. Require the
-same direction in at least five pairs and a paired median beyond the measured
-A/A noise in each repeat.
+same direction in at least five pairs in each repeat. Also require each repeat's
+absolute paired median to exceed the 90th percentile of the absolute A/A changes.
 To compare saved executables for a legacy fixture, use
 `compare-kernels.py BEFORE AFTER --test TEST --case CASE --cpu-time --control`.
 Run the family's parity tests and use the exact same fixture at both revisions.
@@ -144,7 +144,7 @@ xcrun xctrace record --template 'CPU Counters' --output kernel.trace \
   --launch -- "$BIN" "$TEST" --exact --ignored --nocapture --test-threads=1
 ```
 
-If the timing uses a forced backend, set the same backend variable with `--env`.
+If the timing uses a forced backend, set the same `SPLOT_SIMD` with `--env`.
 If the counters or template are unavailable, use an installed CPU Profiler or
 Time Profiler template to find hot addresses. Open the trace in Instruments.
 Find the test process and the hot stack frames, or export the `time-profile`
