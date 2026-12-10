@@ -14,6 +14,18 @@ use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
 use crate::{BitDepth, IntraRectBlockSize, ReconSample};
 use splot_core::simd::{ResolvedBackend, SimdPolicy};
 
+fn check<T: ReconSample>(out: &[T], expected: &[u16], guard: u16) {
+    let len = expected.len();
+    assert_eq!(out[0].to_u16(), guard);
+    assert_eq!(out[len + 1].to_u16(), guard);
+    assert!(
+        out[1..=len]
+            .iter()
+            .map(|x| x.to_u16())
+            .eq(expected.iter().copied())
+    );
+}
+
 fn lines<T: ReconSample + LineSample>(
     (policy, resolved): (SimdPolicy, ResolvedBackend),
     depth: BitDepth,
@@ -22,7 +34,6 @@ fn lines<T: ReconSample + LineSample>(
     let isa = backend.kind().as_str();
     let angle = IntraDirectionalAngle::D67;
     let size = IntraRectBlockSize::new(5, 4).unwrap();
-    // Use the first D67 row. The shorter spans use prefixes of this same line.
     let index = i32::from(DR_INTRA_DERIVATIVE[usize::from(angle.p_angle())]);
     let shift = directional_shift(index);
     let base = (index >> 6) as usize;
@@ -41,21 +52,14 @@ fn lines<T: ReconSample + LineSample>(
             .collect();
         let padded = PaddedEdge::new(&edge, usize::from(!idif), max).unwrap();
         let first = base + usize::from(idif);
-        let expected = one_sided_oracle(depth, size, angle, &edge, idif, 0);
+        let expected_block = one_sided_oracle(depth, size, angle, &edge, idif, 0);
         for len in [13, 16, 24, 32] {
             let window = &padded.samples[first..first + len + OVER_READ];
-            let mut reference = vec![guard; len + 2];
-            reference[1..=len].copy_from_slice(&expected[..len]);
-            let mut initial = reference.clone();
-            for out in &mut initial[1..=len] {
-                *out ^= 1;
-            }
-            let initial: Vec<T> = initial
+            let expected = &expected_block[..len];
+            let mut output: Vec<T> = [guard]
                 .into_iter()
-                .map(|x| T::try_from_u16(x).unwrap())
-                .collect();
-            let reference: Vec<T> = reference
-                .into_iter()
+                .chain(expected.iter().map(|&x| x ^ 1))
+                .chain([guard])
                 .map(|x| T::try_from_u16(x).unwrap())
                 .collect();
             let workload = format!("recon/directional-line/{bits}bit/{name}/{len}");
@@ -67,12 +71,12 @@ fn lines<T: ReconSample + LineSample>(
             let input_fingerprint = fingerprint(
                 window
                     .iter()
-                    .chain(&initial)
+                    .chain(&output)
                     .flat_map(|x| x.to_u16().to_le_bytes())
                     .chain(taps.map(|tap| tap as u8)),
             );
             macro_rules! register {
-                ($variant:literal, $implementation:expr, $source:expr, $initial:expr, $reference:expr, $run:expr) => {
+                ($variant:literal, $implementation:expr, $source:expr, $output:expr, $run:expr) => {
                     checked_case(
                         &format!("{workload}/{}", $variant),
                         &Fixture {
@@ -85,22 +89,26 @@ fn lines<T: ReconSample + LineSample>(
                             source: $source,
                             production_dispatch: false,
                         },
-                        $initial.to_vec().as_mut_slice(),
+                        &mut *$output,
                         $run,
-                        |out, ()| assert_eq!(out, $reference),
+                        |out, ()| check(out, expected, guard),
                     )
                 };
             }
             let generic = KernelSource::generic(isa);
             if let Some(window) = T::u8_slice(window) {
-                let initial = T::u8_slice(&initial).unwrap();
-                let reference = T::u8_slice(&reference).unwrap();
+                let output = T::u8_slice_mut(&mut output).unwrap();
                 splot_core::with_simd!(backend, simd => {
                     register!("generic", &format!("directional.line-lanes.u8.{isa}"),
-                        generic, initial, reference, |out| line_lanes(simd, window, taps, &mut out[1..=len]));
+                        generic, output, |out| line_lanes(simd, window, taps, &mut out[1..=len]));
                 });
                 #[cfg(target_arch = "x86_64")]
                 if let Some(token) = backend.avx2_token() {
+                    output[0] = guard as u8;
+                    output[len + 1] = guard as u8;
+                    for (dst, &want) in output[1..=len].iter_mut().zip(expected) {
+                        *dst = (want as u8) ^ 1;
+                    }
                     let [pair01, pair23] = pack_avx2_taps(taps);
                     let source = KernelSource::NativeSimd("avx2");
                     if short_avx2_line(len) {
@@ -108,8 +116,7 @@ fn lines<T: ReconSample + LineSample>(
                             "avx2",
                             "directional.short-line.avx2",
                             source,
-                            initial,
-                            reference,
+                            output,
                             |out| {
                                 short_line_avx2(token, window, pair01, pair23, &mut out[1..=len]);
                             }
@@ -119,8 +126,7 @@ fn lines<T: ReconSample + LineSample>(
                             "avx2",
                             "directional.full-line.avx2",
                             source,
-                            initial,
-                            reference,
+                            output,
                             |out| {
                                 full_line_avx2(token, window, pair01, pair23, &mut out[1..=len]);
                             }
@@ -129,17 +135,16 @@ fn lines<T: ReconSample + LineSample>(
                 }
             } else {
                 let window = T::u16_slice(window).unwrap();
-                let initial = T::u16_slice(&initial).unwrap();
-                let reference = T::u16_slice(&reference).unwrap();
+                let output = T::u16_slice_mut(&mut output).unwrap();
                 splot_core::with_simd!(backend, simd => {
                     if idif {
                         register!("generic", &format!("directional.line-lanes.u16.{isa}"),
-                            generic, initial, reference,
+                            generic, output,
                             |out| line_lanes_u16(simd, window, taps, max, &mut out[1..=len]));
                     } else {
                         let weights = bilinear_weights_u16(taps);
                         register!("generic", &format!("directional.bilinear-lanes.u16.{isa}"),
-                            generic, initial, reference,
+                            generic, output,
                             |out| bilinear_lanes_u16(simd, window, weights, &mut out[1..=len]));
                     }
                 });
