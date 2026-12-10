@@ -62,6 +62,10 @@ manages core placement. Compare within one host and core class. Repeat with
 `--cpu-time` for process CPU time. Add `--perf-stat` or `--macos-counters`
 on the respective host for separate counter runs.
 
+`kernel-suite.py compare` runs one build and measurement session at a time
+per cache directory. Keep other builds and measurements idle when using
+separate caches, saved executables, or a profiler.
+
 A negative change means faster. Require two repeats of six balanced pairs.
 Within each repeat, require five pairs in the same direction and an absolute
 paired median above the 90th percentile of absolute A/A changes. Report the
