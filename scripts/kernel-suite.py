@@ -103,15 +103,16 @@ def main():
     views.add_argument("--alternatives", action="store_true", help="group comparable implementations in list output")
     views.add_argument("--implementations", action="store_true", help="list implementation IDs and examples with parity checks")
     views.add_argument("--implementation", metavar="ID", help="list every case with this exact implementation ID")
+    views.add_argument("--inventory", action="store_true", help="audit declared kernel bodies against discovered or saved cases")
     catalogs = parser.add_mutually_exclusive_group()
     catalogs.add_argument("--snapshot", action="store_true", help="export discovery with native build provenance")
     catalogs.add_argument("--catalog", type=Path, action="append", help="list saved snapshots offline; repeat to join")
     args = parser.parse_args()
-    grouped = args.alternatives or args.implementations
+    grouped = args.alternatives or args.implementations or args.inventory
     if args.implementation is not None and args.mode != "list":
         parser.error("Use --implementation with list.")
     if grouped and (args.mode != "list" or args.selection or args.snapshot):
-        parser.error("Use --alternatives or --implementations with list, without --selection or --snapshot.")
+        parser.error("Use --alternatives, --implementations or --inventory with list, without --selection or --snapshot.")
     if args.selection and (args.case or args.exact):
         parser.error("--selection cannot be used with --case or --exact")
     if args.exact and not args.case:
@@ -129,7 +130,19 @@ def main():
         )
 
     def show_groups(rows):
-        if args.implementations:
+        if args.inventory:
+            from kernel_inventory import build_inventory, load_declarations, text_inventory
+
+            declarations = load_declarations(root)
+            groups = build_inventory(rows, declarations)
+            if args.case:
+                groups = [
+                    entry for entry in groups
+                    if (entry["body_id"] == args.case or entry["operation"] == args.case
+                        if args.exact else (args.case in entry["body_id"] or args.case in entry["operation"]))
+                ]
+            format_group = text_inventory
+        elif args.implementations:
             groups, format_group = implementations(filter(matches, rows)), text_implementation
         else:
             groups, format_group = alternative_groups(rows, args.case, args.exact), text_alternatives
@@ -161,6 +174,13 @@ def main():
             source = producer(root, args.profile)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             raise SystemExit(str(error)) from error
+    elif args.inventory:
+        from kernel_catalog import binary_digests, host_info
+
+        try:
+            source = {**host_info(root), "profile": args.profile}
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            raise SystemExit(str(error)) from error
 
     selected = selection(root, args.selection, SUITES, args.suite) if args.selection else []
     targets = {case.suite for case in selected} or ({args.suite} if args.suite else SUITES.keys())
@@ -173,17 +193,17 @@ def main():
         return executables(records, targets, source["artifacts"]) if args.snapshot else executables(records, targets)
 
     binaries = build(suites)
-    if args.snapshot:
+    if args.snapshot or args.inventory:
         try:
             source["binaries"] = binary_digests(binaries)
         except OSError as error:
             raise SystemExit(str(error)) from error
-    env = {**os.environ, "SPLOT_KERNEL": "" if args.alternatives else args.case, "SPLOT_KERNEL_JSON": "2"}
+    env = {**os.environ, "SPLOT_KERNEL": "" if (args.alternatives or args.inventory) else args.case, "SPLOT_KERNEL_JSON": "2"}
     for key in ("SPLOT_KERNEL_LIST", "SPLOT_KERNEL_SMOKE", "SPLOT_KERNEL_SCREEN", "SPLOT_KERNEL_CALLS",
                 "SPLOT_KERNEL_VERIFY", "SPLOT_KERNEL_EXACT"):
         env.pop(key, None)
     env.setdefault("RUST_MIN_STACK", "16777216")
-    if args.exact and not args.alternatives:
+    if args.exact and not (args.alternatives or args.inventory):
         env["SPLOT_KERNEL_EXACT"] = "1"
 
     discovered = {}
@@ -259,7 +279,24 @@ def main():
             raise SystemExit(str(error)) from error
         return
     if grouped:
-        show_groups(catalog)
+        if args.inventory:
+            catalog = [
+                {
+                    **row,
+                    "producer": {
+                        "target": source["target"],
+                        "cpu": source["cpu"],
+                        "profile": source["profile"],
+                        "host_features": source.get("host_features"),
+                        "binary_sha256": source["binaries"][row["suite"]],
+                    },
+                }
+                for row in catalog
+            ]
+        try:
+            show_groups(catalog)
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
         return
     if not labels and args.implementation is None:
         raise SystemExit(f"No kernel labels matched {args.case!r}")

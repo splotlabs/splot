@@ -12,6 +12,7 @@ import tomllib
 
 from pathlib import Path
 
+from kernel_inventory import load_declarations, validate_declared_rows
 from kernel_provenance import dump, file_digest, load
 from kernel_records import validate_identity
 
@@ -66,9 +67,7 @@ _CPU_FLAGS = {
 }
 
 
-def producer(root, profile):
-    from kernel_revision import config_hashes
-
+def host_info(root):
     rustc = subprocess.check_output([os.environ.get("RUSTC", "rustc"), "-vV"], cwd=root, text=True).strip()
     match = re.search(r"^host: (\S+)$", rustc, re.MULTILINE)
     arch = platform.machine().lower()
@@ -99,10 +98,17 @@ def producer(root, profile):
         cpu = [platform.processor()]
     if not cpu or not all(cpu):
         raise ValueError("Cannot identify the CPU for this catalog.")
+    return {**host, "target": match[1], "cpu": cpu, "rustc": rustc}
+
+
+def producer(root, profile):
+    from kernel_revision import config_hashes
+
+    host = host_info(root)
     return {
-        **host, "revision": clean_revision(root), "target": match[1], "cpu": cpu,
-        "profile": profile, "rustc": rustc, "artifacts": {},
-        "config_sha256": config_hashes(root), "overrides": build_overrides(root, match[1]),
+        **host, "revision": clean_revision(root),
+        "profile": profile, "artifacts": {},
+        "config_sha256": config_hashes(root), "overrides": build_overrides(root, host["target"]),
     }
 
 
@@ -174,7 +180,9 @@ def validate_catalog_isa(row, target):
         raise ValueError(f"{row['selector']}: ISA {isa!r} is incompatible with producer target {target!r}.")
 
 
-def read_catalogs(paths, suites):
+def read_catalogs(paths, suites, declarations=None):
+    if declarations is None:
+        declarations = load_declarations(Path(__file__).resolve().parents[1])
     revision = None
     seen = set()
     for path in paths:
@@ -209,6 +217,7 @@ def read_catalogs(paths, suites):
             for row in catalog["cases"]:
                 validate_identity(row)
                 validate_catalog_isa(row, source["target"])
+                validate_declared_rows([row], declarations, default_target=source["target"])
                 if row["mode"] != "list" or row["suite"] not in source["binaries"]:
                     raise ValueError("Expected a discovery record with a producer binary.")
                 key = (row["suite"], row["selector"])
