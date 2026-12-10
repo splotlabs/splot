@@ -48,6 +48,10 @@ code before parity checks, with access to your account's files and credentials.
 Build and run untrusted revisions in an isolated environment. Use a new output
 directory per run.
 
+With `--dirty`, the snapshot skips `metadata.json`, `raw.jsonl`, `summary.md`,
+`replay.txt`, and `diagnostics.log` in recognized report directories. The new
+report's `diagnostics.log` lists the skipped paths. Store ordinary inputs elsewhere.
+
 ```sh
 for depth in Eight Ten; do
   python3 scripts/kernel-suite.py compare --suite splot_decode \
