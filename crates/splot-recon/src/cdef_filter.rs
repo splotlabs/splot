@@ -1180,7 +1180,7 @@ fn cdef_publish_block<S: SimdToken, T: ReconSample>(
             if let Some(out) = T::u8_slice_mut(&mut *out) {
                 let mut lanes = u16x8::load_array(simd, *lanes);
                 if unfiltered {
-                    let group = u16x8::splat(simd, if w == 4 { 4 } else { 8 });
+                    let group = u16x8::splat(simd, w as u16);
                     let lane = u16x8::load_array(simd, [0, 1, 2, 3, 4, 5, 6, 7]);
                     lanes = lane.simd_lt(group).select(lanes, u16x8::splat(simd, 0));
                     if simd.any_true_mask16x8(lanes.simd_gt(u16x8::splat(simd, 255))) {
@@ -1594,6 +1594,36 @@ mod tests {
                 cdef_direction_padded_with(crate::test_backend(), &pad, shift),
                 cdef_direction(&block)
             );
+        }
+    }
+
+    #[test]
+    fn unfiltered_partial_byte_block_ignores_padding() {
+        let mut pad = [CDEF_UNAVAILABLE; CDEF_PADDED_AREA];
+        let (w, h) = (5, 6);
+        for r in 0..h {
+            let first = (r + 2) * CDEF_PADDED_SIDE + 2;
+            pad[first..first + w].fill(42);
+        }
+        let filter = CdefBlockFilter {
+            pri_str: 0,
+            sec_str: 0,
+            damping: 4,
+            dir: 0,
+            coeff_shift: 0,
+        };
+        let mut out = [7u8; 8 * 8];
+        assert!(cdef_filter_block_boundary_to_valid_stride_with(
+            crate::test_backend(),
+            &pad,
+            w,
+            h,
+            &filter,
+            &mut out,
+            8
+        ));
+        for (i, &got) in out.iter().enumerate() {
+            assert_eq!(got, if i / 8 < h && i % 8 < w { 42 } else { 7 });
         }
     }
 
