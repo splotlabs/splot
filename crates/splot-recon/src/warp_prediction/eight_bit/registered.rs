@@ -234,7 +234,7 @@ fn kernel_timing_avx2_clipped_byte_warp_section() {
             assert_eq!(
                 output.unwrap().as_flattened(),
                 &oracle::section(&reference, &params, 7)
-            )
+            );
         },
     );
 }
