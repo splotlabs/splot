@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 name: Native x86 kernel qualification
-run-name: Native x86 qualification ${{ inputs.revision || '3216776878406a113c25752b889561123d7aab5d' }}
+run-name: Native x86 representative direct screen ${{ inputs.revision || '3216776878406a113c25752b889561123d7aab5d' }}
 on:
   push:
     branches: [codex/2363-x86-audit]
@@ -33,7 +33,7 @@ env:
   FINAL_CATALOG_REVISION: 3216776878406a113c25752b889561123d7aab5d
 jobs:
   compare:
-    if: github.event_name == 'push' || inputs.suite != 'release'
+    if: github.event_name == 'workflow_dispatch' && inputs.suite != 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -446,4 +446,30 @@ jobs:
         with:
           name: native-x86-optflow-sse2
           path: ${{ runner.temp }}/optflow-sse2.jsonl
+          if-no-files-found: warn
+  representative-screen:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.FINAL_CATALOG_REVISION }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: audit-scripts
+          persist-credentials: false
+      - name: Compare exact release alternatives
+        env:
+          RUST_MIN_STACK: '16777216'
+        run: |
+          python3 audit-scripts/scripts/audit-native-x86.py --screen-only "$RUNNER_TEMP/representative-screen"
+      - name: Save representative timing evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-x86-representative-screen
+          path: ${{ runner.temp }}/representative-screen
           if-no-files-found: warn

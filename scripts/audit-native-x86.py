@@ -4,6 +4,7 @@
 """Collect final native release evidence for the registered kernels."""
 
 import collections
+import hashlib
 import importlib.util
 import itertools
 import json
@@ -141,6 +142,60 @@ def compare(out, index, suite, before, after, a, b, policy):
     return result.returncode
 
 
+def screen_final(out):
+    plan = json.loads(Path(__file__).with_name("audit-native-x86-plan.json").read_text())
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    assert revision == plan["revision"]
+    out.mkdir()
+    suites = {name: cli.SUITES[name] for name in sorted({p["suite"] for p in plan["pairs"]})}
+    binaries = build_fixtures(ROOT, suites)
+    rows = list(discover(binaries, lambda suite: ["auto" if suite == "splot_encode" else "avx2"]))
+    with (out / "release-inventory.jsonl").open("w") as evidence:
+        for row in rows:
+            print(json.dumps(row), file=evidence)
+    from kernel_selection import preferred_rows
+
+    identities = {(row["suite"], row["selector"]): row for row in preferred_rows(rows)}
+    cpu = min(os.sched_getaffinity(0))
+    os.sched_setaffinity(0, {cpu})
+    assert os.sched_getaffinity(0) == {cpu}
+    models, features = cpu_info({str(cpu)})
+    same_cpu = models == plan["historical_cpu_model"] and features == plan["historical_cpu_features"]
+    manifest = dict(revision=revision, profile="release", cpu=cpu, cpu_model=models, cpu_features=features,
+                    rustc=subprocess.check_output(["rustc", "-vV"], text=True).strip(),
+                    binaries={suite: file_digest(path) for suite, path in binaries.items()})
+    write_json(out / "manifest.json", manifest)
+    keys = ("suite", "selector", "workload_id", "descriptor", "input_fingerprint",
+            "implementation", "implementation_kind", "implementation_isa", "production_dispatch")
+
+    def digest(row):
+        return hashlib.sha256(json.dumps([row[key] for key in keys], sort_keys=True).encode()).hexdigest()
+
+    with (out / "decisions.jsonl").open("w") as evidence:
+        errors = []
+        for i, pair in enumerate(plan["pairs"], 1):
+            suite, before, after = (pair[key] for key in ("suite", "before", "after"))
+            a, b = [identities[suite, selector] for selector in (before, after)]
+            assert direct(a) and direct(b) and implementation_source(a) != implementation_source(b)
+            for key in ("workload_id", "descriptor", "input_fingerprint", "requested_policy"):
+                assert a[key] == b[key], f"{before} and {after} differ in {key}."
+            prior = pair.get("prior")
+            reuse = same_cpu and prior and [digest(a), digest(b)] == prior["side_sha256"]
+            status = "reused" if reuse else "timed"
+            print(f"{i:02} {status} {before} / {after}", flush=True)
+            if not reuse and compare(out, i, suite, before, after, binaries[suite], binaries[suite],
+                                     a["requested_policy"]):
+                errors.append(i)
+                status = "failed"
+            row = {**pair, "number": i, "status": status}
+            if reuse:
+                row["historical_run"] = plan["historical_run"]
+                row["historical_revision"] = plan["historical_revision"]
+            print(json.dumps(row), file=evidence, flush=True)
+        if errors:
+            raise SystemExit(f"Comparison errors in logs {errors}.")
+
+
 def check_stream(out, clip, binaries):
     def command(binary, mode):
         return [str(binary), "decode", "--threads=1", "--skip-film-grain",
@@ -273,4 +328,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1] == "--screen-only":
+        screen_final(Path(sys.argv[2]).resolve())
+    else:
+        main()
