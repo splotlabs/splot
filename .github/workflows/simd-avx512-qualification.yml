@@ -10,7 +10,7 @@ on:
         description: Reviewed Splot commit SHA
         required: true
       suite:
-        description: Kernel suite, or all for the complete native snapshot
+        description: Kernel suite, all for the full snapshot, or release for the final screen
         required: true
       comparisons:
         description: Compare selector and policy pairs, or leave empty for snapshot only
@@ -23,15 +23,12 @@ on:
         description: Screen direct pairs by wall time on the project build floor
         type: boolean
         default: false
-      main_revision:
-        description: Exact main SHA for the final native release comparison
-        required: false
 
 permissions:
   contents: read
 jobs:
   compare:
-    if: inputs.main_revision == ''
+    if: inputs.suite != 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -354,7 +351,7 @@ jobs:
           path: ${{ runner.temp }}/kernel-pairs
           if-no-files-found: warn
   final-release:
-    if: inputs.main_revision != ''
+    if: inputs.suite == 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
@@ -364,7 +361,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.main_revision }}
+          ref: 69780fd5ec63a8838126ca8cc8467c2f9a28e401
           path: audit-main
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -374,17 +371,16 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.workflow_sha }}
+          ref: ${{ github.sha }}
           path: audit-scripts
           persist-credentials: false
       - name: Screen native release kernels and decode two streams
         env:
           AUDIT_REVISION: ${{ inputs.revision }}
-          AUDIT_MAIN: ${{ inputs.main_revision }}
           RUST_MIN_STACK: '16777216'
         run: |
           test "$(git rev-parse HEAD)" = "$AUDIT_REVISION"
-          test "$(git -C audit-main rev-parse HEAD)" = "$AUDIT_MAIN"
+          test "$(git -C audit-main rev-parse HEAD)" = 69780fd5ec63a8838126ca8cc8467c2f9a28e401
           lscpu
           python3 audit-scripts/scripts/audit-native-x86.py audit-main audit-wrapper "$RUNNER_TEMP/native-release"
       - name: Save release screening and stream evidence
