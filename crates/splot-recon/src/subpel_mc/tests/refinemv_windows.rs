@@ -467,11 +467,13 @@ fn check_window<T: ReconSample>(
         output.as_mut_slice(),
         |out| run(&mut out[1..=area]),
         |out, ()| {
-            let mut expected = vec![GUARD; out.len()];
+            let reference = reference_subpel(words, STRIDE, STRIDE, p);
             let written = area - p.w;
-            expected[1..=written]
-                .copy_from_slice(&reference_subpel(words, STRIDE, STRIDE, p)[..written]);
-            assert_eq!(out.iter().map(|s| s.to_u16()).collect::<Vec<_>>(), expected);
+            assert_eq!(out[0].to_u16(), GUARD);
+            for (i, sample) in out[1..=written].iter().enumerate() {
+                assert_eq!(sample.to_u16(), reference[i], "sample {i}");
+            }
+            assert!(out[written + 1..].iter().all(|s| s.to_u16() == GUARD));
         },
     );
 }
@@ -513,20 +515,15 @@ fn planned_cases<P: ReconSample, T: Copy>(
     let bits = depth.bits();
     let words = plane(3, [STRIDE; 3], depth.max_sample());
     let pixels: Vec<_> = words.iter().map(|&s| P::try_from_u16(s).unwrap()).collect();
-    let input_bytes: Vec<_> = if let Some(bytes) = P::u8_slice(&pixels) {
-        bytes.to_vec()
-    } else {
-        words.iter().flat_map(|s| s.to_le_bytes()).collect()
-    };
     let view = PlaneSlice::from_contiguous(&pixels, STRIDE, STRIDE).unwrap();
     let implementation = format!("refinemv.{}.planned-window.{body}", P::TYPE_NAME);
     for size @ [w, h] in [[16, 16], [16, 24], [24, 16], [24, 24]] {
         let p = window_params(size, [-5, 2], [3, 9], [STRIDE; 2], depth);
         let plan = refinemv_window::plan(&view, &p, lanes).unwrap();
         let input = fingerprint(
-            input_bytes
+            pixels
                 .iter()
-                .copied()
+                .flat_map(|s| s.to_u16().to_le_bytes().into_iter().take(size_of::<P>()))
                 .chain(plan.rows.into_iter().flat_map(i32::to_le_bytes))
                 .chain(plan.stride.to_le_bytes())
                 .chain(plan.loads.into_iter().flatten().flat_map(i32::to_le_bytes))
