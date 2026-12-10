@@ -1125,7 +1125,7 @@ fn check_dependency_direction(root: &Path) -> Result<()> {
         let name = manifest_package_name(&manifest)
             .with_context(|| format!("{} has no [package].name", manifest_path.display()))?;
         let permitted = allowed_internal_deps(&name).unwrap_or(&[]);
-        for dependency in internal_deps(&manifest, &workspace_deps) {
+        for dependency in internal_deps(&name, &manifest, &workspace_deps) {
             if !permitted.contains(&dependency.as_str()) {
                 violations.push(format!(
                     "{name} must not depend on internal crate {dependency}"
@@ -1242,15 +1242,27 @@ pub(crate) fn workspace_dep_names(root_manifest: &toml::Table) -> HashMap<String
     map
 }
 
-fn internal_deps(manifest: &toml::Table, workspace_deps: &HashMap<String, String>) -> Vec<String> {
-    concurrency_policy::direct_dependency_names(
+fn internal_deps(
+    name: &str,
+    manifest: &toml::Table,
+    workspace_deps: &HashMap<String, String>,
+) -> Vec<String> {
+    use concurrency_policy::direct_dependency_names;
+    let mut deps = direct_dependency_names(
         manifest,
         workspace_deps,
-        &["dependencies", "dev-dependencies", "build-dependencies"],
-    )
-    .into_iter()
-    .filter(|name| is_internal_crate(name))
-    .collect()
+        &["dependencies", "build-dependencies"],
+    );
+    let mut dev = direct_dependency_names(manifest, workspace_deps, &["dev-dependencies"]);
+    if name == "splot-recon" {
+        // Integration tests enable the crate's own test-oracle feature.
+        dev.retain(|dep| dep != name);
+    }
+    deps.extend(dev);
+    deps.retain(|dep| is_internal_crate(dep));
+    deps.sort();
+    deps.dedup();
+    deps
 }
 
 /// Resolves a dependency's real crate name: a local `package = "..."` rename, then a workspace-inherited alias (`x.workspace = true`, resolved via the root `[workspace.dependencies]`), else the dependency key itself.
@@ -1372,6 +1384,17 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn recon_self_dependency_only_applies_to_tests() -> Result<()> {
+        for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            let manifest =
+                format!("[{table}]\noracle = {{ package = 'splot-recon', path = '.' }}").parse()?;
+            let deps = internal_deps("splot-recon", &manifest, &HashMap::new());
+            assert_eq!(deps.is_empty(), table == "dev-dependencies");
+        }
+        Ok(())
+    }
+
     #[test]
     fn dependency_direction_allows_recon_core_and_tables_only() -> Result<()> {
         let Some(recon_deps) = allowed_internal_deps("splot-recon") else {
