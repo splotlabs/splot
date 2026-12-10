@@ -12,6 +12,7 @@ use crate::KernelSelection;
 use crate::intra_dc_math::{
     IntraLaneSample, validate_intra_edge_samples, validate_output_shape, validate_sample_type,
 };
+use crate::wide_kernels::PredictionKernel;
 use crate::{BitDepth, IntraRectBlockSize, ReconError, ReconSample, Result};
 
 /// Caller-provided prepared edge samples for AV2 §7.13.2.2 basic prediction.
@@ -44,6 +45,15 @@ impl<'a, T: ReconSample> IntraPaethEdges<'a, T> {
 }
 
 #[inline]
+pub(crate) fn paeth_kernel(
+    backend: SimdBackend,
+    kernels: KernelSelection,
+    size: IntraRectBlockSize,
+) -> PredictionKernel {
+    PredictionKernel::select(backend, kernels, size.width() >= 32)
+}
+
+#[inline]
 #[expect(clippy::too_many_arguments)]
 fn run_paeth<O: IntraLaneSample>(
     backend: SimdBackend,
@@ -55,14 +65,13 @@ fn run_paeth<O: IntraLaneSample>(
     output: &mut [O],
     stride_samples: usize,
 ) {
-    #[cfg(target_arch = "x86_64")]
-    if size.width() >= 32
-        && let Some(wide) = kernels.wide()
-    {
-        return O::wide_paeth(wide)(size, (left, above, top_left), output, stride_samples);
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
+    let backend = match paeth_kernel(backend, kernels, size) {
+        PredictionKernel::Generic(backend) => backend,
+        #[cfg(target_arch = "x86_64")]
+        PredictionKernel::Wide(wide) => {
+            return O::wide_paeth(wide)(size, (left, above, top_left), output, stride_samples);
+        }
+    };
     splot_core::with_simd!(backend, simd => {
         paeth_rows(
             simd,

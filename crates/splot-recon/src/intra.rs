@@ -9,6 +9,7 @@ use crate::intra_dc_math::{
     fill_dc_rect_into, predict_intra_dc_rect_value_from_sums, validate_dc_edge,
     validate_sample_type,
 };
+use crate::wide_kernels::PredictionKernel;
 #[cfg(target_arch = "x86_64")]
 use crate::wide_kernels::{PaletteFn, WideKernels};
 use crate::{BitDepth, ReconError, ReconSample, Result};
@@ -149,6 +150,15 @@ pub fn predict_intra_dc_rect_into<T: ReconSample>(
 }
 
 #[inline]
+pub(crate) fn palette_kernel(
+    backend: SimdBackend,
+    kernels: KernelSelection,
+    len: usize,
+) -> PredictionKernel {
+    PredictionKernel::select(backend, kernels, len.is_multiple_of(64))
+}
+
+#[inline]
 fn run_palette<P: PaletteSample>(
     backend: SimdBackend,
     kernels: KernelSelection,
@@ -157,14 +167,11 @@ fn run_palette<P: PaletteSample>(
     map: &[u8],
     output: &mut [P],
 ) -> u8 {
-    #[cfg(target_arch = "x86_64")]
-    if map.len().is_multiple_of(64)
-        && let Some(wide) = kernels.wide()
-    {
-        return P::wide_palette(wide)(low, high, map, output);
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
+    let backend = match palette_kernel(backend, kernels, map.len()) {
+        PredictionKernel::Generic(backend) => backend,
+        #[cfg(target_arch = "x86_64")]
+        PredictionKernel::Wide(wide) => return P::wide_palette(wide)(low, high, map, output),
+    };
     splot_core::with_simd!(backend, simd => palette_lanes(simd, low, high, map, output))
 }
 
@@ -602,3 +609,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "intra_public_tests.rs"]
+mod public_prediction;

@@ -67,7 +67,6 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
     log: u8,
 ) {
     let backend = host.backend();
-    let kernels = KernelSelection::of(host);
     let size = IntraRectBlockSize::new(log, log).unwrap();
     let w = size.width();
     let n = w * w;
@@ -75,8 +74,6 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
     let left = &input[..w];
     let above = &input[w..2 * w];
     let mut out = vec![T::default(); n];
-    let colors = std::array::from_fn(|i| input[i].to_u16());
-    let map: Vec<_> = input[..n].iter().map(|x| (x.to_u16() & 7) as u8).collect();
     let label = |name| format!("recon/{name}/{}bit/{w}x{w}", depth.bits());
     macro_rules! time {
         ($name:expr, $body:expr) => {
@@ -85,19 +82,6 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
             });
         };
     }
-    time!(
-        "paeth",
-        predict_intra_paeth_rect_into_with(
-            backend,
-            kernels,
-            depth,
-            size,
-            IntraPaethEdges::new(left, above, input[0]),
-            black_box(&mut out),
-            w
-        )
-        .unwrap()
-    );
     time!(
         "smooth",
         predict_intra_smooth_rect_into_with(
@@ -110,11 +94,6 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
             w
         )
         .unwrap()
-    );
-    time!(
-        "palette",
-        predict_intra_palette_into_with(backend, kernels, &colors, &map, black_box(&mut out))
-            .unwrap()
     );
     time!(
         "ibp_dc",

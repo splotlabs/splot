@@ -144,6 +144,29 @@ impl KernelSelection {
     }
 }
 
+pub(crate) enum PredictionKernel {
+    Generic(splot_core::simd::SimdBackend),
+    #[cfg(target_arch = "x86_64")]
+    Wide(&'static WideKernels),
+}
+
+impl PredictionKernel {
+    #[inline]
+    pub(crate) fn select(
+        backend: splot_core::simd::SimdBackend,
+        kernels: KernelSelection,
+        wide_eligible: bool,
+    ) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if wide_eligible && let Some(wide) = kernels.wide() {
+            return Self::Wide(wide);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (kernels, wide_eligible);
+        Self::Generic(backend)
+    }
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) mod test_support {
     use fearless_simd::{Avx512, Level};
