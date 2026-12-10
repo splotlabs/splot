@@ -50,6 +50,17 @@ def comparable(before, after):
             raise ValueError(f"The two fixtures differ or lack {key}.")
 
 
+def same_implementation(before, after):
+    """Compare implementation identities after the workload and binary match."""
+    implementation = before["implementation"]
+    if implementation in (None, "unknown") or implementation != after["implementation"]:
+        return False
+    if before["production_dispatch"] != after["production_dispatch"]:
+        return False
+    return (before["resolved_backend"] == after["resolved_backend"]
+            or (implementation == "copy-only" and before["production_dispatch"] is False))
+
+
 def percentile(values, fraction):
     """Use the nearest-rank definition for measured observations."""
     return sorted(values)[math.ceil(len(values) * fraction) - 1]
