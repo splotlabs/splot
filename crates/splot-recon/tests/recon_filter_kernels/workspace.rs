@@ -69,24 +69,21 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
             .apply_bawp_rect_with(backend, plane, rect, 200, 12_800)
             .unwrap();
     });
-    let mut target = CurrentFrameSurface::Frame(&mut surface);
-    let storage = target.plane_storage_size(plane).unwrap();
-    let full = PlaneRect::new(0, 0, storage.width(), storage.height()).unwrap();
-    let (_, stride) = target.rect_mut(plane, full).unwrap();
+    let storage = surface.plane(plane).unwrap().storage_size();
+    let stride = surface.plane(plane).unwrap().stride_samples();
+    let backing = surface.samples(plane).unwrap().to_vec();
     let max = depth.max_sample();
     let fill = input[0].to_u16();
-    let check = |rows: PlaneRefRows<'_, T>, values: &[u16], delta: u16| {
-        assert_eq!(rows.len(), storage.height());
-        for (row, samples) in rows.enumerate() {
-            assert_eq!(samples.len(), storage.width());
-            for (column, sample) in samples.iter().enumerate() {
-                let want = if column < w && row < w {
-                    values[row * w + column] + delta
-                } else {
-                    fill
-                };
-                assert_eq!(sample.to_u16(), want);
-            }
+    let check = |samples: &[T], values: &[u16], delta: u16| {
+        assert_eq!(samples.len(), backing.len());
+        for (index, (got, original)) in samples.iter().zip(&backing).enumerate() {
+            let (row, column) = (index / stride, index % stride);
+            let want = if column < w && row < w {
+                values[row * w + column] + delta
+            } else {
+                original.to_u16()
+            };
+            assert_eq!(got.to_u16(), want);
         }
     };
     let descriptor = format!(
@@ -100,7 +97,7 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
         host,
         &label("write_u16"),
         &descriptor,
-        sample_bytes(&words),
+        sample_bytes(&words).chain(sample_bytes(&backing)),
         if depth == BitDepth::Eight {
             "surface.checked-word-to-byte"
         } else {
@@ -108,7 +105,7 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
         },
         &mut surface,
         restore,
-        |surface| check(surface.rect_rows(plane, full).unwrap(), &words, 0),
+        |surface| check(surface.samples(plane).unwrap(), &words, 0),
     );
     let mut target = CurrentFrameSurface::Frame(&mut surface);
     let initial: Vec<_> = words.iter().map(|&v| v.min(max - 3)).collect();
@@ -138,13 +135,16 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
         host,
         &label("constant_residual"),
         &descriptor,
-        sample_bytes(&initial),
+        sample_bytes(&initial).chain(sample_bytes(&backing)),
         implementation,
         &mut state,
         run,
         |state| {
             assert_eq!(state.1, -3);
-            check(state.0.rect_rows(plane, full).unwrap(), &initial, 3);
+            let CurrentFrameSurface::Frame(workspace) = &state.0 else {
+                unreachable!()
+            };
+            check(workspace.samples(plane).unwrap(), &initial, 3);
 
             let mut workspace = CurrentFrameWorkspace::new(frame, input[0]).unwrap();
             let mut workspace = CurrentFrameSurface::Frame(&mut workspace);
@@ -155,7 +155,10 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
             let mut reversed = (workspace, -3);
             run(&mut reversed);
             assert_eq!(reversed.1, 3);
-            check(reversed.0.rect_rows(plane, full).unwrap(), &initial, 0);
+            let CurrentFrameSurface::Frame(workspace) = reversed.0 else {
+                unreachable!()
+            };
+            check(workspace.samples(plane).unwrap(), &initial, 0);
         },
     );
     surface
@@ -219,11 +222,11 @@ pub(super) fn clipped<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
     let plane = PlaneId::Y;
     let fill = T::try_from_u16(17).unwrap();
     let mut surface = CurrentFrameWorkspace::new(frame, fill).unwrap();
-    let mut target = CurrentFrameSurface::Frame(&mut surface);
-    let storage = target.plane_storage_size(plane).unwrap();
+    let backing = surface.samples(plane).unwrap().to_vec();
+    let storage = surface.plane(plane).unwrap().storage_size();
+    let target_stride = surface.plane(plane).unwrap().stride_samples();
     let (width, height) = (storage.width(), storage.height());
-    let full = PlaneRect::new(0, 0, width, height).unwrap();
-    let (_, target_stride) = target.rect_mut(plane, full).unwrap();
+    let mut target = CurrentFrameSurface::Frame(&mut surface);
     let (x, y, stride) = (width - 5, 1, 11);
     let rect = PlaneRect::new(x, y, 8, 4).unwrap();
     let max = depth.max_sample();
@@ -236,20 +239,22 @@ pub(super) fn clipped<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
         )
     };
     let check = |target: &CurrentFrameSurface<'_, '_, T>, changes: Option<&[u16]>| {
-        let rows = target.rect_rows(plane, full).unwrap();
-        assert_eq!(rows.len(), height);
-        for (row, samples) in rows.enumerate() {
-            for (column, sample) in samples.iter().enumerate() {
-                let expected = if let Some(changes) = changes
-                    && (y..y + 4).contains(&row)
-                    && column >= x
-                {
-                    changes[(row - y) * stride + column - x]
-                } else {
-                    17
-                };
-                assert_eq!(sample.to_u16(), expected, "row {row}, column {column}");
-            }
+        let CurrentFrameSurface::Frame(workspace) = target else {
+            unreachable!()
+        };
+        let samples = workspace.samples(plane).unwrap();
+        assert_eq!(samples.len(), backing.len());
+        for (index, (sample, original)) in samples.iter().zip(&backing).enumerate() {
+            let (row, column) = (index / target_stride, index % target_stride);
+            let expected = if let Some(changes) = changes
+                && (y..y + 4).contains(&row)
+                && (x..width).contains(&column)
+            {
+                changes[(row - y) * stride + column - x]
+            } else {
+                original.to_u16()
+            };
+            assert_eq!(sample.to_u16(), expected, "row {row}, column {column}");
         }
     };
     for invalid in [true, false] {
@@ -271,7 +276,7 @@ pub(super) fn clipped<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
             host,
             &label(name),
             &descriptor(if invalid { "invalid" } else { "valid" }),
-            sample_bytes(&words),
+            sample_bytes(&words).chain(sample_bytes(&backing)),
             implementation,
             &mut target,
             |target| {
@@ -301,7 +306,9 @@ pub(super) fn clipped<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
         host,
         &label("add_residual_rows"),
         &descriptor("restore words then add"),
-        sample_bytes(&valid).chain(residual.iter().flat_map(|sample| sample.to_le_bytes())),
+        sample_bytes(&valid)
+            .chain(sample_bytes(&backing))
+            .chain(residual.iter().flat_map(|sample| sample.to_le_bytes())),
         if depth == BitDepth::Eight {
             "surface.residual-rows.bytes"
         } else {
