@@ -120,9 +120,20 @@ def comparable_case(row):
             and (row["descriptor"] or {}).get("parity") is True)
 
 
+def comparable_rows(rows):
+    """Use the typed source when two records describe the same observation."""
+    observations = {}
+    for row in rows:
+        fields = {k: v for k, v in row.items() if k not in ("implementation_kind", "implementation_isa")}
+        observations.setdefault(dump(fields), []).append(row)
+    for versions in observations.values():
+        typed = [row for row in versions if implementation_source(row)[1] != "unknown"]
+        yield from filter(comparable_case, typed or versions)
+
+
 def implementations(rows):
     groups = {}
-    for row in filter(comparable_case, rows):
+    for row in comparable_rows(rows):
         key = dump((row["suite"], implementation_source(row), row.get("producer")))
         groups.setdefault(key, []).append(row)
     for _, cases in sorted(groups.items()):
@@ -154,14 +165,16 @@ def text_implementation(row):
 
 def alternative_groups(rows, case="", exact=False):
     groups = {}
-    for row in filter(comparable_case, rows):
+    for row in comparable_rows(rows):
         key = (row["suite"], *workload_identity(row))
         groups.setdefault(key, []).append(row)
     for (suite, *_), group in sorted(groups.items()):
         if not any(row["selector"] == case if exact else case in row["selector"] for row in group):
             continue
-        if len({implementation_source(row) for row in group}) < 2:
-            continue
+        if len({row["implementation"] for row in group}) == 1:
+            sources = {source for source in map(implementation_source, group) if source[1] != "unknown"}
+            if len(sources) < 2:
+                continue
         fields = ("implementation", "selector", "test", "requested_policy", "resolved_backend",
                   "production_dispatch")
         options = sorted(group, key=lambda row: tuple(row[field] for field in fields))

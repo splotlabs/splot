@@ -11,7 +11,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from kernel_selection import Case, alternative_groups, resolve_exact, select_rows, selection, text_alternatives
+from kernel_selection import Case, alternative_groups, implementations, resolve_exact, select_rows, selection, text_alternatives
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -178,6 +178,22 @@ class KernelAlternativesTest(unittest.TestCase):
     def test_aliases_do_not_establish_an_alternative(self):
         rows = [catalog_case("a", "same"), catalog_case("b", "same", production_dispatch=True)]
         self.assertEqual(list(alternative_groups(rows)), [])
+
+    def test_legacy_and_typed_film_grain_records_are_one_choice(self):
+        label = "film-grain/apply-luma/8bit/u8/bytes/65"
+        old = catalog_case(label, "film-grain.luma.bytes.avx2", workload_id=label,
+                           test="film_grain::tests::registered::kernel_timing_film_grain",
+                           requested_policy="avx2", resolved_backend="avx2",
+                           input_fingerprint="fnv1a64:2060399ebd1c1dd1")
+        typed = dict(old, implementation_kind="generic-simd", implementation_isa="avx2")
+        for rows in ([old, typed], [typed, old]):
+            self.assertEqual(list(alternative_groups(rows)), [])
+            self.assertEqual(list(implementations(rows)), list(implementations([typed])))
+        unknown, = implementations([old])
+        self.assertEqual(unknown["implementation_kind"], "unknown")
+        other_host = dict(old, producer={"target": "x86_64-unknown-linux-gnu"})
+        self.assertEqual(list(alternative_groups([typed, other_host])), [])
+        self.assertEqual(len(list(implementations([typed, other_host]))), 2)
 
     def test_v2_body_identity_distinguishes_isa_and_kind(self):
         rows = [
