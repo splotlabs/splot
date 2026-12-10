@@ -233,8 +233,9 @@ pub use transform_params::{
 };
 pub use views::{FrameRef, PlaneMut, PlaneRef, PlaneRefRows, PlaneSlice};
 pub use warp_prediction::{
-    IDENTITY_WARP_PARAMS, PreparedWarpPrediction, WARPED_BLOCK_SIZE, WarpPredictBlockParams,
-    ext_warp_predict_unit_with, warp_predict_block_into_with, warp_shear_is_valid,
+    ExtWarpOutput, IDENTITY_WARP_PARAMS, PreparedWarpPrediction, WARPED_BLOCK_SIZE,
+    WarpPredictBlockParams, ext_warp_predict_block_with, ext_warp_predict_unit_with,
+    warp_predict_block_into_with, warp_shear_is_valid,
 };
 pub use wide_kernels::KernelSelection;
 pub use wienerns_chroma_filter::{

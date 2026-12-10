@@ -7,7 +7,7 @@ use super::{CurrentFramePlane, CurrentFrameWorkspace, checked_sample_block_rect}
 #[cfg(target_arch = "x86_64")]
 use crate::intra_smooth::publish_rows;
 use crate::{IntraRectBlockSize, PlaneId, ReconError, ReconSample, Result};
-use fearless_simd::{Simd, i32x4, i32x8, i32x16, prelude::*, u8x16, u16x8};
+use fearless_simd::{Simd, i32x4, prelude::*, u8x16, u16x8, u32x4};
 use splot_core::simd::SimdBackend;
 
 #[cfg(target_arch = "x86_64")]
@@ -24,37 +24,56 @@ fn apply_bawp_simd<S: Simd, T: ReconSample>(
     (stride, width): (usize, usize),
     (alpha, beta, max_sample): (i16, i32, i32),
 ) {
-    macro_rules! scale_lanes {
-        ($lanes:expr) => {{
-            let lanes = $lanes;
-            let orig = lanes.map(i32::from);
-            let scaled = bawp_scale(simd, orig, alpha, beta, max_sample);
-            *lanes = scaled.map(|value| value as _);
-        }};
-    }
-    macro_rules! scale_rows {
-        ($rows:expr, $lanes:literal) => {
-            for row in $rows.chunks_mut(stride) {
-                let row = row.get_mut(..width).unwrap_or_default();
-                for lanes in row.as_chunks_mut::<$lanes>().0 {
-                    scale_lanes!(lanes);
+    let alpha = i32::from(alpha);
+    let scale4 = |v: i32x4<S>| ((v * alpha + beta) >> 8).max(0).min(max_sample);
+    let scale8 = |v: u16x8<S>| -> u16x8<S> {
+        let (lo, hi) = v.widen();
+        let lo: u32x4<S> = scale4(lo.bitcast()).bitcast();
+        let hi: u32x4<S> = scale4(hi.bitcast()).bitcast();
+        lo.narrow(hi)
+    };
+    if let Some(rows) = T::u8_slice_mut(rows) {
+        for row in rows.chunks_mut(stride) {
+            let row = row.get_mut(..width).unwrap_or_default();
+            match width % 16 {
+                0 => {
+                    for chunk in row.as_chunks_mut::<16>().0 {
+                        let (lo, hi) = u8x16::load_array_ref(simd, chunk).widen();
+                        scale8(lo).narrow(scale8(hi)).store_array(chunk);
+                    }
+                }
+                8 => {
+                    for chunk in row.as_chunks_mut::<8>().0 {
+                        let mut padded = [0u8; 16];
+                        padded[..8].copy_from_slice(chunk); // splot-copy-ok: pad 8-sample BAWP row chunk
+                        let (lo, _) = u8x16::load_array(simd, padded).widen();
+                        let scaled = scale8(lo);
+                        let packed: [u8; 16] = scaled.narrow(scaled).into();
+                        chunk.copy_from_slice(&packed[..8]); // splot-copy-ok: write 8-sample BAWP row chunk
+                    }
+                }
+                _ => {
+                    for chunk in row.as_chunks_mut::<4>().0 {
+                        let orig = i32x4::load_array(simd, chunk.map(i32::from));
+                        *chunk = scale4(orig).to_array().map(|v| v as u8);
+                    }
                 }
             }
-        };
-    }
-    macro_rules! scale_by_width {
-        ($rows:expr) => {
-            match width % 16 {
-                0 => scale_rows!($rows, 16),
-                8 => scale_rows!($rows, 8),
-                _ => scale_rows!($rows, 4),
-            }
-        };
-    }
-    if let Some(rows) = T::u8_slice_mut(rows) {
-        scale_by_width!(rows);
+        }
     } else if let Some(rows) = T::u16_slice_mut(rows) {
-        scale_by_width!(rows);
+        for row in rows.chunks_mut(stride) {
+            let row = row.get_mut(..width).unwrap_or_default();
+            if width.is_multiple_of(8) {
+                for chunk in row.as_chunks_mut::<8>().0 {
+                    scale8(u16x8::load_array_ref(simd, chunk)).store_array(chunk);
+                }
+            } else {
+                for chunk in row.as_chunks_mut::<4>().0 {
+                    let orig = i32x4::load_array(simd, chunk.map(i32::from));
+                    *chunk = scale4(orig).to_array().map(|v| v as u16);
+                }
+            }
+        }
     }
 }
 
@@ -442,23 +461,32 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             let rows = wedge_mask_rows(luma_width, luma_height, wedge_index, false)?;
             return self.blend_interintra(backend, rect, w, intra, rows.map(|row| (row, 0)));
         }
-        let mut mask = [0; 32 * 64];
-        let mask = mask.get_mut(..w * h).ok_or_else(short)?;
-        wedge_mask_into_with(
-            backend,
-            mask,
-            (w, h),
-            (luma_width, luma_height),
-            wedge,
-            (sub_x, sub_y),
-        )?;
-        self.blend_interintra(
-            backend,
-            rect,
-            w,
-            intra,
-            mask.chunks_exact(w).map(|row| (row, 0)),
-        )
+        let area = w * h;
+        let mut run = |mask: &mut [u8]| -> Result<()> {
+            wedge_mask_into_with(
+                backend,
+                mask,
+                (w, h),
+                (luma_width, luma_height),
+                wedge,
+                (sub_x, sub_y),
+            )?;
+            self.blend_interintra(
+                backend,
+                rect,
+                w,
+                intra,
+                mask.chunks_exact(w).map(|row| (row, 0)),
+            )
+        };
+        if area <= 256 {
+            let mut small = [0; 256];
+            run(&mut small[..area])
+        } else {
+            let mut mask = [0; 32 * 64];
+            let mask = mask.get_mut(..area).ok_or_else(short)?;
+            run(mask)
+        }
     }
 
     fn blend_interintra<'m>(
@@ -704,40 +732,6 @@ fearless_simd::kernel!(
         }
     }
 );
-
-#[inline]
-fn bawp_scale<S: Simd, const N: usize>(
-    simd: S,
-    orig: [i32; N],
-    alpha: i16,
-    beta: i32,
-    max: i32,
-) -> [i32; N] {
-    let scale8 = |orig: &[i32; 8]| {
-        let lanes = i32x8::load_array_ref(simd, orig);
-        ((lanes * i32::from(alpha) + beta) >> 8)
-            .max(0)
-            .min(max)
-            .to_array()
-    };
-    let mut out = [0; N];
-    if let (Some(orig), Some(slot)) = (orig.first_chunk::<16>(), out.first_chunk_mut::<16>()) {
-        let lanes = i32x16::load_array_ref(simd, orig);
-        *slot = ((lanes * i32::from(alpha) + beta) >> 8)
-            .max(0)
-            .min(max)
-            .to_array();
-    } else if let (Some(orig), Some(slot)) = (orig.first_chunk::<8>(), out.first_chunk_mut::<8>()) {
-        *slot = scale8(orig);
-    } else if let (Some(orig), Some(slot)) = (orig.first_chunk::<4>(), out.first_chunk_mut::<4>()) {
-        let lanes = i32x4::load_array_ref(simd, orig);
-        *slot = ((lanes * i32::from(alpha) + beta) >> 8)
-            .max(0)
-            .min(max)
-            .to_array();
-    }
-    out
-}
 
 #[cfg(test)]
 mod tests {
