@@ -725,7 +725,12 @@ mod tests {
                         &mut out,
                         |out| {
                             let output = clip_add_u8(
-                                simd, token, black_box(&prediction), black_box(&residual), 255,
+                                simd,
+                                #[cfg(target_arch = "x86_64")]
+                                token,
+                                black_box(&prediction),
+                                black_box(&residual),
+                                255,
                             );
                             out[1..=N].copy_from_slice(&output);
                         },

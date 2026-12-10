@@ -280,7 +280,7 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
                             depth,
                             params,
                         )
-                    })
+                    });
                 }
                 (true, _) => apply_case!("chroma.noise", |dst| {
                     add_noise_row::<_, _, false>(
