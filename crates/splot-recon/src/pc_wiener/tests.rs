@@ -234,7 +234,7 @@ fn kernel_timing_pc_wiener_rows() {
         source: KernelSource::Composite,
         production_dispatch: false,
     };
-    let check = |out: &[u8; H * STRIDE + 2], wrote| {
+    let check = |out: &[u8; H * STRIDE + 2], wrote: bool| {
         assert!(wrote);
         assert_eq!(*out, expected);
     };
