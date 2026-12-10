@@ -9,6 +9,10 @@ on:
       revision:
         description: Reviewed source commit
         required: true
+      stream_policy:
+        description: Compare the two fixed policies on the seven frozen streams
+        type: boolean
+        default: false
       selector:
         description: Registered case substring
         default: wide/
@@ -45,7 +49,16 @@ jobs:
           ref: ${{ inputs.revision }}
           persist-credentials: false
 
+      - name: Compare both fixed policies on the seven frozen streams
+        if: ${{ inputs.stream_policy }}
+        env:
+          SPLOT_TIMING_PAIRS: 6
+        run: |
+          python3 scripts/prepare-simd-ewouth.py "$RUNNER_TEMP/ewouth"
+          export SPLOT_EWOUTH_CASES="$RUNNER_TEMP/ewouth/simd-cases.tsv"
+          cargo test --release --locked -p splot-decode --test simd_backend_parity frozen_ewouth_streaming_parity -- --ignored --exact --nocapture
       - name: Verify registered AVX-512 kernels and their generic counterparts
+        if: ${{ !inputs.stream_policy }}
         env:
           CASE_SELECTOR: ${{ inputs.selector }}
           SPLOT_SIMD: avx512
@@ -77,6 +90,7 @@ jobs:
           done < "$RUNNER_TEMP/wide-cases"
 
       - name: Compare registered generic and AVX-512 implementations on one core
+        if: ${{ !inputs.stream_policy }}
         run: |
           read -r bin < "$RUNNER_TEMP/wide-binary"
           mkdir "$RUNNER_TEMP/wide-results"
