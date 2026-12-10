@@ -33,8 +33,7 @@ locally. CI runs registered fuzz-target smoke jobs separately.
 
 ## Isolated SIMD kernels
 
-Use `list` to find a suite and selector. Use `verify` to check the selected
-workload against its reference. Use `screen` for a short timing run.
+List cases, verify the reference output, then screen one selector.
 
 ```sh
 python3 scripts/kernel-suite.py list --suite splot_decode --case gdf --json
@@ -43,17 +42,13 @@ python3 scripts/kernel-suite.py verify --suite splot_decode --case "$CASE" --exa
 python3 scripts/kernel-suite.py screen --suite splot_decode --case "$CASE" --exact
 ```
 
-To check a family, omit `--exact` and supply part of its selector.
-To check a whole suite, omit `--case` as well. Each selected case must pass
-its own correctness check. Use `compare` below to measure a change.
+For a family, omit `--exact` and give part of the selector. For a suite, omit `--case` too.
 
 ### Compare release implementations and revisions
 
-Use comparable commits for `BASE` and `HEAD`. Build only trusted revisions on
-the benchmark host. Cargo uses each revision's configuration and runs build
-code before parity checks, with access to your account's files and credentials.
-Build and run untrusted revisions in an isolated environment. Use a new output
-directory per run.
+Use comparable commits for `BASE` and `HEAD` and a new directory per run.
+Cargo executes each revision's build code before verification with access to your files and credentials.
+Build and run untrusted revisions in an isolated environment.
 
 With `--dirty`, the snapshot skips `metadata.json`, `raw.jsonl`, `summary.md`,
 `replay.txt`, and `diagnostics.log` in recognized report directories. The new
@@ -76,14 +71,11 @@ python3 scripts/kernel-suite.py compare --suite splot_decode \
 python3 scripts/kernel-suite.py report gdf-revisions
 ```
 
-On Intel Linux, add `--core-class p --cpu "$CPU"`. On Apple silicon, macOS
-manages core placement. Compare within one host and core class. Repeat with
-`--cpu-time` for process CPU time. Add `--perf-stat` or `--macos-counters`
-on the respective host for separate counter runs.
-
-`kernel-suite.py compare` runs one build and measurement session at a time
-per cache directory. Keep other builds and measurements idle when using
-separate caches, saved executables, or a profiler.
+On Intel Linux, add `--core-class p --cpu "$CPU"`. On Apple silicon, macOS manages core placement.
+Compare within one host and core class. Use `--cpu-time` for process CPU time.
+Use `--perf-stat` on Linux or `--macos-counters` on macOS for separate counter runs.
+Each cache permits one comparison session at a time. When using separate caches,
+saved executables, or a profiler, keep other builds and measurements idle.
 
 A negative change means faster. Require at least two repeats of six balanced
 pairs. At least five pairs in each repeat must favor the same side across all
