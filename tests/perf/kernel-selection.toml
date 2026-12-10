@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+[[group]]
+suite = "splot_decode"
+test = "filters::gdf::wide_tests::kernel_timing_gdf"
+quick = [
+    "gdf/portable/mixed/Eight/16x2/range-160",
+    "gdf/target/mixed/Eight/16x2/range-160",
+    "gdf/portable/mixed/Ten/16x2/range-160",
+    "gdf/target/mixed/Ten/16x2/range-160",
+    "gdf/target/mixed/Eight/16x2",
+    "gdf/target/mixed/Ten/16x2",
+    "gdf/target/uniform/Eight/16x2",
+    "gdf/target/uniform/Ten/16x2",
+    "gdf/target/mixed/Eight/16x2/flat",
+    "gdf/target/mixed/Ten/16x2/flat",
+]
+wider = [
+    "gdf/portable/mixed/Eight/16x2",
+    "gdf/portable/mixed/Ten/16x2",
+    "gdf/portable/uniform/Eight/16x2",
+    "gdf/portable/uniform/Ten/16x2",
+    "gdf/portable/mixed/Eight/16x2/flat",
+    "gdf/portable/mixed/Ten/16x2/flat",
+]
+
+[[group]]
+suite = "splot_decode"
+test = "filters::gdf::wide_tests::kernel_timing_gdf_tile"
+quick = ["gdf/filter-run/Eight/64x8", "gdf/filter-run/Ten/64x8"]
+wider = []
+
+[[group]]
+suite = "motion_transform_kernels"
+test = "matrix::rectangular_subpel"
+quick = [
+    "subpel/8/4x16/horizontal-compact",
+    "subpel/10/4x16/horizontal-compact",
+    "subpel/8/8x32/horizontal-border-frame1984-rotate32",
+    "subpel/10/8x32/horizontal-border-frame1984-rotate32",
+]
+wider = [
+    "subpel/8/8x32/horizontal-frame1920",
+    "subpel/10/8x32/horizontal-frame1920",
+    "subpel/8/8x32/horizontal-border-frame1984",
+    "subpel/10/8x32/horizontal-border-frame1984",
+    "subpel/8/64x64/horizontal-frame1984",
+    "subpel/10/64x64/horizontal-frame1984",
+]
+
+[[group]]
+suite = "motion_transform_kernels"
+test = "residual"
+quick = [
+    "transform/8/32x32/restore-prediction",
+    "transform/8/32x32/add-dc",
+    "transform/8/32x32/add-sparse",
+    "transform/8/32x32/add-dense",
+    "transform/8/32x32/add-zero",
+    "transform/10/32x32/restore-prediction",
+    "transform/10/32x32/add-dc",
+    "transform/10/32x32/add-sparse",
+    "transform/10/32x32/add-dense",
+    "transform/10/32x32/add-zero",
+    "transform/10/32x32/add-saturation",
+]
+wider = [
+    "transform/8/4x4/add-dense",
+    "transform/10/4x4/add-dense",
+    "transform/8/8x8/add-dense",
+    "transform/10/8x8/add-dense",
+    "transform/8/16x16/add-prefix",
+    "transform/10/16x16/add-prefix",
+]
+
+[[group]]
+suite = "splot_encode"
+test = "kernels::timings::encoder_kernel_timings"
+quick = [
+    "encode/8/diff_mask/15/simd",
+    "encode/8/diff_mask/16/simd",
+    "encode/8/diff_mask/17/simd",
+    "encode/10/diff_mask/15/simd",
+    "encode/10/diff_mask/16/simd",
+    "encode/10/diff_mask/17/simd",
+]
+wider = [
+    "encode/8/diff_mask/7/simd",
+    "encode/8/diff_mask/8/simd",
+    "encode/8/diff_mask/9/simd",
+    "encode/8/diff_mask/256/simd",
+    "encode/10/diff_mask/7/simd",
+    "encode/10/diff_mask/8/simd",
+    "encode/10/diff_mask/9/simd",
+    "encode/10/diff_mask/256/simd",
+]
