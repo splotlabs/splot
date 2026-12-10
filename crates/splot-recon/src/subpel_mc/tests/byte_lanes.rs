@@ -47,18 +47,6 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
             }
         }
     }
-    let best_scalar = |sad: &dyn Fn(i32, i32) -> u32, sw: usize, sh: usize, allow: bool| {
-        let c = sad(0, 0);
-        let (mut best, mut bs) = ((0, 0), if allow { c - (c >> 3) } else { u32::MAX });
-        if !allow || bs >= (2 * sw * sh) as u32 {
-            for &(dy, dx) in &REFINEMV_NEIGHBORS {
-                if sad(dy, dx) < bs {
-                    (best, bs) = ((dx, dy), sad(dy, dx));
-                }
-            }
-        }
-        best
-    };
     for seed in 0..15usize {
         let noise = |i: usize, salt: usize| ((i * 37 + i / 5 + seed * salt) % 256) as u8;
         let wins: [Vec<u8>; 2] = match seed {
@@ -83,22 +71,9 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
         };
         for (sw, sh) in [(12, 12), (12, 20), (20, 12), (20, 20)] {
             let st = sw + 4;
-            let sad = |dy: i32, dx: i32| -> u32 {
-                (0..sh)
-                    .step_by(2)
-                    .flat_map(|r| (0..sw).map(move |c| (r, c)))
-                    .map(|(r, c)| {
-                        u32::from(
-                            wins[0][((2 + dy) as usize + r) * st + (2 + dx) as usize + c].abs_diff(
-                                wins[1][((2 - dy) as usize + r) * st + (2 - dx) as usize + c],
-                            ),
-                        )
-                    })
-                    .sum()
-            };
             let pair = [&wins[0][..], &wins[1][..]];
             for allow in [false, true] {
-                let best = best_scalar(&sad, sw, sh, allow);
+                let best = super::refinemv_windows::scalar_search(pair, [st, sh + 4], allow, 0).0;
                 assert_eq!(
                     refinemv_window::search_bytes(crate::test_backend(), pair, [st, sh], allow),
                     best
@@ -131,22 +106,6 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
             };
             for (sw, sh) in [(12, 12), (12, 20), (20, 12), (20, 20)] {
                 let (st, shift) = (sw + 4, u32::from(bd.bits() - 8));
-                let sad = |dy: i32, dx: i32| -> u32 {
-                    let tot: u32 = (0..sh)
-                        .step_by(2)
-                        .flat_map(|r| (0..sw).map(move |c| (r, c)))
-                        .map(|(r, c)| {
-                            u32::from(
-                                wins[0][((2 + dy) as usize + r) * st + (2 + dx) as usize + c]
-                                    .abs_diff(
-                                        wins[1]
-                                            [((2 - dy) as usize + r) * st + (2 - dx) as usize + c],
-                                    ),
-                            )
-                        })
-                        .sum();
-                    tot >> shift
-                };
                 let pair = [&wins[0][..st * (sh + 4)], &wins[1][..]];
                 for allow in [false, true] {
                     assert_eq!(
@@ -157,7 +116,7 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
                             allow,
                             shift
                         ),
-                        best_scalar(&sad, sw, sh, allow)
+                        super::refinemv_windows::scalar_search(pair, [st, sh + 4], allow, shift).0
                     );
                 }
             }

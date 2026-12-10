@@ -35,8 +35,8 @@ fn window_params(
     }
 }
 
-fn scalar_search(
-    windows: [&[u16]; 2],
+pub(super) fn scalar_search<T: Copy + Into<u16>>(
+    windows: [&[T]; 2],
     [w, h]: [usize; 2],
     allow_center: bool,
     shift: u32,
@@ -48,7 +48,10 @@ fn scalar_search(
             .map(|(r, c)| {
                 u32::from(
                     windows[0][((2 + dy) as usize + r) * w + (2 + dx) as usize + c]
-                        .abs_diff(windows[1][((2 - dy) as usize + r) * w + (2 - dx) as usize + c]),
+                        .into()
+                        .abs_diff(
+                            windows[1][((2 - dy) as usize + r) * w + (2 - dx) as usize + c].into(),
+                        ),
                 )
             })
             .sum();
@@ -63,8 +66,9 @@ fn scalar_search(
         }
     }
     for &(dy, dx) in &REFINEMV_NEIGHBORS {
-        if sad(dx, dy) < best_sad {
-            (best, best_sad) = ((dx, dy), sad(dx, dy));
+        let candidate = sad(dx, dy);
+        if candidate < best_sad {
+            (best, best_sad) = ((dx, dy), candidate);
         }
     }
     (best, false)
@@ -341,4 +345,125 @@ fn search_windows_ties_extremes_and_contract_rejections() {
         )
         .is_some()
     );
+}
+
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_refinemv_bytes() {
+    use crate::kernel_timing::KernelSource;
+
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let backend = resolved.backend();
+    let selection = (policy.as_str(), resolved.name());
+    let isa = backend.kind().as_str();
+    splot_core::with_simd!(backend, simd => {
+        byte_cases(selection, ("generic", &format!("generic.{isa}"), KernelSource::generic(isa)), simd,
+            search_window::generic::window, search_window::generic::search);
+    });
+    #[cfg(target_arch = "aarch64")]
+    if let Some(t) = backend.neon_token() {
+        byte_cases(
+            selection,
+            ("neon", "neon", KernelSource::NativeSimd("neon")),
+            t,
+            search_window::neon::window,
+            search_window::neon::search,
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = backend.avx2_token() {
+        byte_cases(
+            selection,
+            ("avx2", "avx2", KernelSource::NativeSimd("avx2")),
+            t,
+            search_window::avx2::window,
+            search_window::avx2::search,
+        );
+    }
+}
+
+fn byte_cases<T: Copy>(
+    (policy, resolved): (&str, &str),
+    (variant, body, source): (&str, &str, crate::kernel_timing::KernelSource<'_>),
+    token: T,
+    window: impl Fn(T, &[u8], [usize; 2], [usize; 2], [u8; 2], &mut [u8]),
+    search: impl Fn(T, [&[u8]; 2], [usize; 2], bool) -> (i32, i32),
+) {
+    use crate::kernel_timing::{Fixture, checked_case, fingerprint};
+    use std::hint::black_box;
+
+    const STRIDE: usize = 40;
+    const GUARD: u8 = 165;
+    let words = plane(3, [STRIDE; 3], 255);
+    let bytes: Vec<_> = words.iter().map(|&s| s as u8).collect();
+    for size @ [w, h] in [[16, 16], [16, 24], [24, 16], [24, 24]] {
+        let workload = format!("refinemv/8/window-{w}x{h}");
+        let descriptor = format!(
+            r#"{{"version":1,"parity":true,"bit_depth":8,"shape":[{w},{h}],"source_shape":[40,40],"stride":{STRIDE},"origin":[6,3],"phase":[3,9],"seed":3,"guard":{GUARD},"pixels_per_call":{}}}"#,
+            w * (h - 1)
+        );
+        let implementation = format!("refinemv.byte.window.{body}");
+        let fixture = Fixture {
+            workload_id: &workload,
+            descriptor: &descriptor,
+            input_fingerprint: fingerprint(bytes.iter().copied()),
+            requested_policy: policy,
+            resolved_backend: resolved,
+            implementation: &implementation,
+            source,
+            production_dispatch: false,
+        };
+        let area = w * h;
+        let at = [3 * STRIDE + 6, STRIDE];
+        let mut output = vec![GUARD; area + 2];
+        checked_case(
+            &format!("{workload}/{variant}"),
+            &fixture,
+            output.as_mut_slice(),
+            |out| {
+                let (src, at, size, phases) = black_box((bytes.as_slice(), at, size, [3, 9]));
+                window(token, src, at, size, phases, &mut out[1..=area])
+            },
+            |out, ()| {
+                let p = window_params(size, [5, 2], [3, 9], [STRIDE; 2], BitDepth::Eight);
+                let reference = reference_subpel(&words, STRIDE, STRIDE, &p);
+                let mut expected = vec![GUARD; out.len()];
+                for (dst, &sample) in expected[1..=w * (h - 1)].iter_mut().zip(&reference) {
+                    *dst = sample as u8;
+                }
+                assert_eq!(out, expected);
+            },
+        );
+        let windows = [3, 11].map(|seed| {
+            plane(seed, [w, h, w], 255)
+                .into_iter()
+                .map(|s| s as u8)
+                .collect::<Vec<_>>()
+        });
+        for (case, second, allow) in [("neighbors", 1, false), ("center", 0, true)] {
+            let pair = [windows[0].as_slice(), windows[second].as_slice()];
+            let workload = format!("refinemv/8/prepared-{case}-{w}x{h}");
+            let implementation = format!("refinemv.byte.search.{body}");
+            let descriptor = format!(
+                r#"{{"version":1,"parity":true,"bit_depth":8,"shape":[{w},{h}],"stride":{w},"input":"prepared-byte-windows","row_step":2,"allow_center":{allow}}}"#
+            );
+            let fixture = Fixture {
+                workload_id: &workload,
+                descriptor: &descriptor,
+                implementation: &implementation,
+                input_fingerprint: fingerprint(pair.into_iter().flatten().copied()),
+                ..fixture
+            };
+            checked_case(
+                &format!("{workload}/{variant}"),
+                &fixture,
+                &mut (),
+                |()| {
+                    let (inputs, geometry, allow) = black_box((pair, [w, h - 4], allow));
+                    search(token, inputs, geometry, allow)
+                },
+                |(), offset| assert_eq!(offset, scalar_search(pair, size, allow, 0).0),
+            );
+        }
+    }
 }

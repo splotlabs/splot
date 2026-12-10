@@ -330,7 +330,7 @@ pub(super) mod avx2 {
 
     fearless_simd::kernel!(
         #[inline]
-        pub(super) fn window(
+        pub(in crate::subpel_mc) fn window(
             t: Avx2,
             source: &[u8],
             at: [usize; 2],
@@ -1004,7 +1004,7 @@ pub(super) mod neon {
 
     fearless_simd::kernel!(
         #[inline]
-        pub(super) fn window(
+        pub(in crate::subpel_mc) fn window(
             t: Neon,
             source: &[u8],
             at: [usize; 2],
