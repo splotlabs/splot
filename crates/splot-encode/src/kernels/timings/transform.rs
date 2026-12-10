@@ -88,11 +88,12 @@ fn lossless(depth: BitDepth, residual: &[i32; 16]) {
 }
 
 fn secondary(depth: BitDepth, coefficients: &[i32]) {
+    use TransformClass::{Horizontal, TwoD, Vertical};
+
     let clipped: Vec<_> = coefficients[..64]
         .iter()
         .map(|&value| value * 4096)
         .collect();
-    use TransformClass::{Horizontal, TwoD, Vertical};
     for (name, w, h, n, kernel, tx_type, transpose, pattern, scan) in [
         ("forward_ist", 8, 8, 20, 1, 2, false, "seeded", TwoD),
         ("forward_ist/4x4", 4, 4, 8, 0, 1, false, "seeded", TwoD),
