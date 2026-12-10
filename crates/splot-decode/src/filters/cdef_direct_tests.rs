@@ -913,7 +913,7 @@ fn kernel_timing_flat() {
 
     fn window<T: ReconSample>(frame: &CurrentFrameWorkspace<T>, depth: &str, pattern: &str) {
         let plane = FramePlane::new(frame, PlaneId::Y).unwrap();
-        let resolved = crate::kernel_backend::selected_backend();
+        let resolved = crate::kernel_backend::policy_and_backend().1;
         let backend = resolved.backend();
         let label = format!("cdef/flat-window/{depth}/{pattern}");
         let descriptor = format!(
@@ -974,7 +974,7 @@ fn measure_padded_flat<
     use crate::kernel_timing::{KernelSource, fingerprint};
     use std::hint::black_box;
 
-    let resolved = crate::kernel_backend::selected_backend();
+    let resolved = crate::kernel_backend::policy_and_backend().1;
     let backend = resolved.backend();
     let mut pad = [u16::MAX; CDEF_PADDED_AREA];
     for row in pad.chunks_exact_mut(STRIDE).take(ROWS) {
@@ -1027,7 +1027,7 @@ fn kernel_timing_chroma_gather() {
                 .collect()
         };
         let (u, v) = (samples(0), samples(131));
-        let resolved = crate::kernel_backend::selected_backend();
+        let resolved = crate::kernel_backend::policy_and_backend().1;
         let backend = resolved.backend();
         for (base, suffix) in [(3, ""), (8, "/right-edge")] {
             let label = format!("cdef/chroma-gather/{max}{suffix}");

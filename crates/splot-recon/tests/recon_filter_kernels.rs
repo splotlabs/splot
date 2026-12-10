@@ -330,7 +330,7 @@ fn atlas_enlargement<T: AtlasSample>(host: ResolvedBackend, depth: BitDepth) {
 #[test]
 #[ignore = "isolated kernel timing"]
 fn reconstruction_filters() {
-    let host = common::selected_backend();
+    let host = common::policy_and_backend().1;
     compound::extra::<u8>(host, BitDepth::Eight);
     compound::extra::<u16>(host, BitDepth::Ten);
     direction::extra::<u8>(host, BitDepth::Eight);

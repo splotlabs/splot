@@ -741,7 +741,7 @@ fn kernel_timing_ccso() {
                 };
                 let offsets = edge.then_some((left.as_slice(), right.as_slice()));
                 let label = format!("ccso/{name}/{depth:?}/sub{sub}/{width}");
-                let resolved = crate::kernel_backend::selected_backend();
+                let resolved = crate::kernel_backend::policy_and_backend().1;
                 let backend = resolved.backend();
                 for reset_only in [false, true] {
                     let operation = if reset_only {

@@ -528,7 +528,7 @@ fn measure_source_tile<T: ReconSample>(depth: BitDepth, width: usize, clipped: b
             *value = sample.to_u16() << (10 - depth.bits());
         }
     }
-    let resolved = crate::kernel_backend::selected_backend();
+    let resolved = crate::kernel_backend::policy_and_backend().1;
     let backend = resolved.backend();
     let run = |output: &mut [u16]| {
         let cdef = black_box(samples.as_slice());

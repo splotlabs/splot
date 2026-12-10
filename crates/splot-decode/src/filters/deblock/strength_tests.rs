@@ -184,7 +184,7 @@ fn kernel_timing_strengths() {
             }
         }
     }
-    let resolved = crate::kernel_backend::selected_backend();
+    let resolved = crate::kernel_backend::policy_and_backend().1;
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         splot_core::with_simd!(resolved.backend(), simd => cases(simd, depth, resolved));
     }
