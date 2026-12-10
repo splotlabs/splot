@@ -7,16 +7,26 @@ use kernel_timing::{fingerprint, selected_case};
 
 const GUARD: u16 = 165;
 
-fn bilinear<T: ReconSample>(pixels: &[T], p: &SubpelPredictParams, x: usize, y: usize) -> u16 {
-    let (left, top) = ((p.start_x >> 10) + x as i32, (p.start_y >> 10) + y as i32);
-    let [h, v] = [p.start_x, p.start_y].map(|start| ((start >> 6) & 15) as u32);
+fn bilinear<T: ReconSample>(
+    pixels: &[T],
+    params: &SubpelPredictParams,
+    column: usize,
+    row: usize,
+) -> u16 {
+    let (left, top) = (
+        (params.start_x >> 10) + column as i32,
+        (params.start_y >> 10) + row as i32,
+    );
+    let [horizontal_phase, vertical_phase] =
+        [params.start_x, params.start_y].map(|start| ((start >> 6) & 15) as u32);
     let at = |x: i32, y: i32| {
-        let x = x.clamp(p.first_x, p.last_x) as usize;
-        let y = y.clamp(p.first_y, p.last_y) as usize;
+        let x = x.clamp(params.first_x, params.last_x) as usize;
+        let y = y.clamp(params.first_y, params.last_y) as usize;
         u32::from(pixels[y * 64 + x].to_u16())
     };
-    let horizontal = |y| at(left, y) * (16 - h) + at(left + 1, y) * h;
-    ((horizontal(top) * (16 - v) + horizontal(top + 1) * v + 128) >> 8) as u16
+    let horizontal = |y| at(left, y) * (16 - horizontal_phase) + at(left + 1, y) * horizontal_phase;
+    ((horizontal(top) * (16 - vertical_phase) + horizontal(top + 1) * vertical_phase + 128) >> 8)
+        as u16
 }
 
 fn search_oracle(windows: &[[u16; REFINEMV_SEARCH_AREA]; 2], size: usize, shift: u8) -> (i32, i32) {
