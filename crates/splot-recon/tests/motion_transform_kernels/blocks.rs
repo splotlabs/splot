@@ -105,6 +105,63 @@ fn rectangular_add<T: ReconSample>(
 
 #[test]
 #[ignore = "isolated kernel timing"]
+fn checked_word_prediction() {
+    use kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
+    let (policy, resolved) = policy_and_backend();
+    let shape = InverseTransformAdd::new(0, 2, 3, false).unwrap();
+    for (name, last) in [("at-limit", 255u16), ("over-limit", 256)] {
+        let label = format!("transform/8/4x8/put-word-prediction/{name}");
+        if !selected_case(&label) {
+            continue;
+        }
+        let mut prediction: [u16; 32] = std::array::from_fn(|i| (i * 43 % 251) as u16);
+        prediction[31] = last;
+        let mut out = [0x5aa5; 58];
+        let desc = format!(
+            r#"{{"version":1,"parity":true,"shape":[4,8],"bit_depth":8,"sample_type":"u16","destination_offset":1,"stride":7,"range_limit":255,"last_sample":{last},"guard":23205,"blocks_per_call":1,"prediction_samples":32}}"#
+        );
+        let fixture = Fixture {
+            workload_id: &label,
+            descriptor: &desc,
+            input_fingerprint: fingerprint(
+                prediction.iter().chain(&out).flat_map(|x| x.to_le_bytes()),
+            ),
+            implementation: "transform.put-prediction-with",
+            source: KernelSource::Composite,
+            requested_policy: policy.as_str(),
+            resolved_backend: resolved.name(),
+            production_dispatch: true,
+        };
+        checked_case(
+            &label,
+            &fixture,
+            &mut out,
+            |out| {
+                shape.put_prediction_with(
+                    resolved.backend(),
+                    black_box(&prediction),
+                    BitDepth::Eight,
+                    &mut out[1..],
+                    7,
+                )
+            },
+            |out, accepted| {
+                let valid = prediction.iter().all(|&x| x <= 255);
+                let mut expected = [0x5aa5; 58];
+                if valid {
+                    for (i, &sample) in prediction.iter().enumerate() {
+                        expected[1 + i / 4 * 7 + i % 4] = sample;
+                    }
+                }
+                assert_eq!(accepted, valid, "{label}");
+                assert_eq!(out, &expected, "{label}");
+            },
+        );
+    }
+}
+
+#[test]
+#[ignore = "isolated kernel timing"]
 fn compound_blocks() {
     let backend = selected_backend().backend();
     compound::<u8>(backend, BitDepth::Eight);
