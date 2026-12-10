@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 use crate::{PlaneBuf, plane_buf};
 const MAX_SPARE_BUFFERS: usize = 48;
+const MAX_GRAIN_SCRATCH: usize = 4;
 
 const MIN_POOLED_SAMPLES: usize = 1 << 14;
 
@@ -15,7 +16,7 @@ const MIN_POOLED_SAMPLES: usize = 1 << 14;
 pub struct PlanePool {
     eight: Mutex<Vec<PlaneBuf<u8>>>,
     ten: Mutex<Vec<PlaneBuf<u16>>>,
-    grain: Mutex<Option<crate::film_grain::FilmGrainScratch>>,
+    grain: Mutex<Vec<crate::film_grain::FilmGrainScratch>>,
 }
 
 impl core::fmt::Debug for PlanePool {
@@ -63,13 +64,15 @@ impl PlanePool {
         self.grain
             .lock()
             .ok()
-            .and_then(|mut slot| slot.take())
+            .and_then(|mut spares| spares.pop())
             .unwrap_or_default()
     }
 
     pub(crate) fn recycle_grain(&self, scratch: crate::film_grain::FilmGrainScratch) {
-        if let Ok(mut slot) = self.grain.lock() {
-            *slot = Some(scratch);
+        if let Ok(mut spares) = self.grain.lock()
+            && spares.len() < MAX_GRAIN_SCRATCH
+        {
+            spares.push(scratch);
         }
     }
 }
