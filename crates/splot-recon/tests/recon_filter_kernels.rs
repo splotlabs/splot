@@ -10,6 +10,9 @@ mod kernel_timing;
 #[path = "recon_filter_kernels/compound.rs"]
 mod compound;
 
+#[path = "recon_filter_kernels/direction.rs"]
+mod direction;
+
 #[path = "recon_filter_kernels/mhccp.rs"]
 mod mhccp;
 
@@ -114,101 +117,7 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
         )
         .unwrap()
     );
-    time!(
-        "directional",
-        predict_intra_directional_angle_rect_into_with(
-            backend,
-            depth,
-            size,
-            IntraDirectionalAngle::D67,
-            IntraDirectionalAngleEdges::above(&input[..2 * w]),
-            black_box(&mut out),
-            w
-        )
-        .unwrap()
-    );
-    time!(
-        "directional_idif",
-        predict_intra_directional_angle_rect_one_sided_idif_into_with(
-            backend,
-            depth,
-            size,
-            IntraDirectionalAngle::D67,
-            IntraDirectionalAngleIdifEdges::above(&input[..2 * w + 4]),
-            black_box(&mut out),
-            w
-        )
-        .unwrap()
-    );
-    let diagonal = &input[..2 * w];
-    let mut padded_diagonal = vec![diagonal[0]; 2];
-    padded_diagonal.extend_from_slice(diagonal);
-    padded_diagonal.extend_from_slice(&[diagonal[2 * w - 1]; 2]);
-    let expected: Vec<_> = (0..n)
-        .map(|i| diagonal[1 + i / w + i % w].to_u16())
-        .collect();
-    for idif in [false, true] {
-        let run = |out: &mut [T]| {
-            if idif {
-                predict_intra_directional_angle_rect_one_sided_idif_into_with(
-                    backend,
-                    depth,
-                    size,
-                    IntraDirectionalAngle::D45,
-                    IntraDirectionalAngleIdifEdges::above(&padded_diagonal),
-                    out,
-                    w,
-                )
-                .unwrap();
-            } else {
-                predict_intra_directional_angle_rect_into_with(
-                    backend,
-                    depth,
-                    size,
-                    IntraDirectionalAngle::D45,
-                    IntraDirectionalAngleEdges::above(diagonal),
-                    out,
-                    w,
-                )
-                .unwrap();
-            }
-        };
-        prime_output(&mut out, &expected);
-        run(&mut out);
-        check_output(&out, &expected);
-        let name = if idif {
-            "directional_d45_idif"
-        } else {
-            "directional_d45"
-        };
-        measure(&label(name), || run(black_box(&mut out)));
-    }
-    time!(
-        "middle",
-        predict_intra_middle_directional_angle_rect_into_with(
-            backend,
-            depth,
-            size,
-            IntraMiddleDirectionalAngle::D113,
-            IntraMiddleDirectionalAngleEdges::both(&input[..=w], &input[w..=2 * w]),
-            black_box(&mut out),
-            w
-        )
-        .unwrap()
-    );
-    time!(
-        "middle_idif",
-        predict_intra_middle_directional_angle_rect_idif_into_with(
-            backend,
-            depth,
-            size,
-            IntraMiddleDirectionalAngle::D113,
-            IntraMiddleDirectionalAngleIdifEdges::both(&input[..w + 4], &input[w..2 * w + 4]),
-            black_box(&mut out),
-            w
-        )
-        .unwrap()
-    );
+    direction::blocks(host, depth, size, &input);
     measure(&label("average"), || {
         restore_samples(&mut out, primary);
         average_intra_predictions_with(backend, black_box(&mut out), &input[..n]).unwrap();
@@ -745,6 +654,8 @@ fn reconstruction_filters() {
     let host = common::selected_backend();
     compound::extra::<u8>(host, BitDepth::Eight);
     compound::extra::<u16>(host, BitDepth::Ten);
+    direction::extra::<u8>(host, BitDepth::Eight);
+    direction::extra::<u16>(host, BitDepth::Ten);
     for count in [4, 8, 17] {
         let residual: Vec<i32> = (0..count).map(|i| [-3000, 0, 3000][i % 3]).collect();
         residual_case(
