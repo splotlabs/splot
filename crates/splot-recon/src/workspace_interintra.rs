@@ -25,7 +25,6 @@ enum BawpKernel {
     Avx2(fearless_simd::Avx2, BawpByteRows),
 }
 
-// Bind the ISA token and native geometry before applying the row kernel.
 macro_rules! with_bawp_kernel {
     ($kernel:expr, $apply:ident => $body:expr) => {
         match $kernel {
@@ -85,16 +84,6 @@ impl BawpKernel {
         #[cfg(not(target_arch = "x86_64"))]
         let _ = (width, height, max, T::MAX_VALUE);
         Self::Generic(backend)
-    }
-
-    #[inline]
-    fn apply<T: ReconSample>(
-        self,
-        rows: &mut [T],
-        (stride, width): (usize, usize),
-        (alpha, beta, max): (i16, i32, i32),
-    ) -> Result<()> {
-        with_bawp_kernel!(self, apply => apply(rows, (stride, width), (alpha, beta, max)))
     }
 }
 
@@ -712,11 +701,8 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             .samples
             .get_mut(first..first + (height - 1) * stride + width)
             .ok_or_else(short)?;
-        BawpKernel::select::<T>(backend, width, height, max_sample).apply(
-            rows,
-            (stride, width),
-            (alpha, beta, max_sample),
-        )
+        let kernel = BawpKernel::select::<T>(backend, width, height, max_sample);
+        with_bawp_kernel!(kernel, apply => apply(rows, (stride, width), (alpha, beta, max_sample)))
     }
 }
 
