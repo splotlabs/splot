@@ -11,6 +11,11 @@ on:
       revision:
         description: Candidate revision
         required: true
+      streams:
+        description: Workload group to time
+        type: choice
+        options: [grain, palette]
+        default: grain
       check:
         description: Run the fast project gate and the tests of the changed crates
         type: boolean
@@ -106,8 +111,10 @@ jobs:
               printf '%s\t%s\t%s\t%s\n' "$name" "$checkout" "$threads" "$raw" | tee -a results/verified.tsv
             done
           done
-      - name: Time the full grain stream and its control
-        run: python3 audit/scripts/qualify-grain-ab.py "$RUNNER_TEMP/ewouth" | tee results/timings.jsonl
+      - name: Time the selected full streams
+        env:
+          STREAM_GROUP: ${{ inputs.streams }}
+        run: python3 audit/scripts/qualify-grain-ab.py "$RUNNER_TEMP/ewouth" "$STREAM_GROUP" | tee results/timings.jsonl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

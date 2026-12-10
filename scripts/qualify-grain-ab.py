@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-"""Time two full release builds on the grain stream and its matched control."""
+"""Time two full release builds on the same input streams."""
 
 import json
 import pathlib
@@ -13,8 +13,13 @@ from kernel_stats import order
 
 root = pathlib.Path(sys.argv[1])
 bins = [pathlib.Path(build, "target/release/splot") for build in ("baseline", "candidate", "baseline")]
-for name in ("Noise_Ocean_1920x1080_60fps_filmgrain_qp135_130f.ivf",
-             "Noise_Ocean_1920x1080_60fps_qp135_130f.ivf"):
+streams = {
+    "grain": ("Noise_Ocean_1920x1080_60fps_filmgrain_qp135_130f.ivf",
+              "Noise_Ocean_1920x1080_60fps_qp135_130f.ivf"),
+    "palette": ("Slides1_1920x1080_30fps_8bit_420_screen_qp135_130f.ivf",
+                "DOTA2_1920x1080_60_8bit_420_qp135_130f.ivf"),
+}
+for name in streams[sys.argv[2]]:
     for threads in (1, 7, 12):
         args = ["decode", root / name, "--output-format", "null", "--threads", str(threads),
                 "--frame-delay", str(min(threads, 4))]
