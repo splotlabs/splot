@@ -9,14 +9,12 @@ use std::hint::black_box;
 #[path = "../../../../tests/perf/kernel_timing.rs"]
 pub(super) mod kernel_timing;
 
-use splot_recon::{
-    BitDepth, InverseTransform1dType, InverseTransform2dDim, SecondaryInverseTransform,
-    TransformClass, secondary_transform_layout,
-};
+use splot_recon::BitDepth;
 
 use super::*;
-mod case;
+pub(super) mod case;
 mod search;
+mod transform;
 
 fn measure<T>(label: &str, mut run: impl FnMut() -> T) {
     kernel_timing::measure(label, || {
@@ -39,14 +37,6 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
     let pred = samples(2048, depth, 7);
     let source_row = &src[..256];
     let prediction_row = &pred[..256];
-    let coefficients: Vec<_> = source_row
-        .iter()
-        .zip(prediction_row)
-        .map(|(&a, &b)| i32::from(a) - i32::from(b))
-        .collect();
-    let other_coefficients: Vec<_> = coefficients.iter().copied().rev().collect();
-    let mut ints = [0; 256];
-    let mut levels = ints;
     let mut words = [0u32; 256];
     let mut half = [0u16; 256];
     macro_rules! time {
@@ -57,103 +47,6 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
             );
         };
     }
-    let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
-    let tx = ForwardTransform2d::new(4, 4, dct, dct, depth).unwrap();
-    time!(
-        "forward_transform_2d",
-        kernels
-            .forward_transform_2d(&tx, &coefficients, &mut ints)
-            .unwrap()
-    );
-    let small_tx = ForwardTransform2d::new(2, 2, dct, dct, depth).unwrap();
-    time!(
-        "forward_transform_2d/4x4",
-        kernels
-            .forward_transform_2d(&small_tx, &coefficients[..16], &mut ints[..16])
-            .unwrap()
-    );
-    let quantizer = Quantizer::new(160, 240, 2, depth, 96).unwrap();
-    time!(
-        "quantize",
-        kernels
-            .quantize(&quantizer, &coefficients, &mut levels, &mut ints)
-            .unwrap()
-    );
-    time!(
-        "quantize_error",
-        kernels
-            .quantize_error(&quantizer, &coefficients, &mut levels, &mut ints)
-            .unwrap()
-    );
-    let zeros = [0; 256];
-    time!(
-        "quantize/zero",
-        kernels
-            .quantize(&quantizer, &zeros, &mut levels, &mut ints)
-            .unwrap()
-    );
-    time!(
-        "quantize_error/zero",
-        kernels
-            .quantize_error(&quantizer, &zeros, &mut levels, &mut ints)
-            .unwrap()
-    );
-    let weights = std::array::from_fn::<_, 256, _>(|i| 24 + (i % 24) as u8);
-    let quantizer = quantizer.with_weights(Some(&weights)).unwrap();
-    time!(
-        "quantize_weighted",
-        kernels
-            .quantize(&quantizer, &coefficients, &mut levels, &mut ints)
-            .unwrap()
-    );
-    time!(
-        "quantize_error_weighted",
-        kernels
-            .quantize_error(&quantizer, &coefficients, &mut levels, &mut ints)
-            .unwrap()
-    );
-    let layout = secondary_transform_layout(&SecondaryInverseTransform {
-        w: 8,
-        h: 8,
-        n: 20,
-        kernel: 1,
-        sec_tx_type: 2,
-        primary_scan_class: TransformClass::TwoD,
-        transpose: false,
-        bit_depth: depth,
-    })
-    .unwrap();
-    time!("forward_ist", {
-        ints.copy_from_slice(&coefficients);
-        kernels.forward_ist(&layout, &mut ints).unwrap();
-    });
-    time!(
-        "cctx_stats",
-        kernels.cctx_stats(&coefficients, &other_coefficients)
-    );
-    for (name, len) in [("cctx_stats/64", 64), ("cctx_stats/60", 60)] {
-        time!(
-            name,
-            kernels.cctx_stats(&coefficients[..len], &other_coefficients[..len])
-        );
-    }
-    for (name, len) in [("cctx_rotate", 256), ("cctx_rotate/60", 60)] {
-        time!(name, {
-            ints[..len].copy_from_slice(&coefficients[..len]);
-            levels[..len].copy_from_slice(&other_coefficients[..len]);
-            kernels.cctx_rotate(&mut ints[..len], &mut levels[..len], [181, 181]);
-        });
-    }
-    let branches = tcq::Branches {
-        dist: std::array::from_fn(|i| std::array::from_fn(|j| u64::from(source_row[8 * i + j]))),
-        rate: std::array::from_fn(|i| {
-            std::array::from_fn(|j| u32::from(prediction_row[8 * i + j]))
-        }),
-    };
-    time!(
-        "tcq_step",
-        kernels.tcq_step(&[80; tcq::STATES], &branches, 300)
-    );
     let errors = std::array::from_fn(|i| u32::from(source_row[i]));
     let distances = std::array::from_fn(|i| u32::from(prediction_row[i]));
     let mut weights = [0; 16];
@@ -241,17 +134,6 @@ fn standalone(depth: BitDepth) {
                 (12 - bits, max),
                 black_box(&mut sums)
             )
-        );
-    }
-    let residual = std::array::from_fn(|i| target[i]);
-    for direction in [
-        None,
-        Some(splot_recon::DpcmDirection::Horizontal),
-        Some(splot_recon::DpcmDirection::Vertical),
-    ] {
-        time!(
-            &format!("forward_lossless_4x4/{direction:?}"),
-            forward_lossless_4x4(black_box(&residual), black_box(direction))
         );
     }
     let mut features_out = Vec::with_capacity(256);
@@ -347,6 +229,7 @@ fn standalone(depth: BitDepth) {
 fn encoder_kernel_timings() {
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         search::measure_all(depth);
+        transform::measure_all(depth);
         dispatched(depth, kernels(), "simd");
         dispatched(depth, &ScalarKernels, "reference");
         standalone(depth);

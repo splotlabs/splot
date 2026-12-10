@@ -338,31 +338,44 @@ proptest! {
 fn encoder_kernel_timings_pair_sum() {
     use std::hint::black_box;
 
-    use super::super::timings::kernel_timing;
+    use super::super::timings::case::{Case, Inputs};
 
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
         for (lw, lh) in [(6, 4), (2, 6), (3, 6), (4, 6), (5, 6), (6, 6)] {
             let tx = ForwardTransform2d::new(lw, lh, dct, dct, depth).unwrap();
             let input = Residuals(7).block(1 << (lw + lh), u32::from(depth.bits()));
-            let mut out = vec![0; tx.coeff_width() * tx.coeff_height()];
-            for (name, fun) in [
-                (
-                    "simd",
-                    pair_sum_simd as fn(&ForwardTransform2d, &[i32], &mut [i32]),
-                ),
-                ("reference", pair_sum_scalar),
-            ] {
-                let label = format!(
-                    "encode/{}/pair_sum/{}x{}/{name}",
-                    depth.bits(),
-                    1 << lw,
-                    1 << lh
-                );
-                kernel_timing::measure(&label, || {
-                    fun(black_box(&tx), black_box(&input), black_box(&mut out));
-                });
-            }
+            let (w, h) = (1 << lw, 1 << lh);
+            let (cw, ch) = (tx.coeff_width(), tx.coeff_height());
+            let count = cw * ch;
+            let axes = if w == cw {
+                "rows"
+            } else if h == ch {
+                "columns"
+            } else {
+                "rows-and-columns"
+            };
+            let implementation = if w == cw {
+                if w == 4 {
+                    "encoder-pair-sum-rows-four-lane"
+                } else {
+                    "encoder-pair-sum-rows-eight-lane"
+                }
+            } else if h == ch {
+                "encoder-pair-sum-columns"
+            } else {
+                "encoder-pair-sum-rows-and-columns"
+            };
+            let initial = || vec![i32::MAX; count + 1];
+            Case::new(
+                depth, &format!("pair_sum/{w}x{h}"), "pair-sum",
+                format_args!(r#""shape":[{w},{h}],"coefficient_shape":[{cw},{ch}],"axes":"{axes}","sample_bytes":4,"offsets":[0,0],"units":"samples","seed":7,"guard":{},"mutable_state":"overwrite","blocks_per_call":1,"pixels_per_call":{}"#, i32::MAX, w * h),
+                Inputs::default().add(&input).add(&initial()),
+            )
+            .pair(implementation, initial,
+                |out| pair_sum_scalar(&tx, black_box(&input), &mut out[..count]),
+                |out| pair_sum_simd(&tx, black_box(&input), &mut out[..count]),
+            );
         }
     }
 }

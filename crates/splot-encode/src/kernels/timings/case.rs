@@ -9,7 +9,7 @@ use splot_recon::BitDepth;
 
 use super::kernel_timing::{Fixture, fingerprint, measure_case, selected_case, verify_case};
 
-pub(super) fn baseline_name() -> &'static str {
+pub(in crate::kernels) fn baseline_name() -> &'static str {
     match Level::baseline() {
         #[cfg(target_arch = "aarch64")]
         Level::Neon(_) => "neon",
@@ -25,7 +25,7 @@ pub(super) fn baseline_name() -> &'static str {
     }
 }
 
-pub(super) fn require_build_baseline(label: &str) {
+pub(in crate::kernels) fn require_build_baseline(label: &str) {
     let policy = std::env::var("SPLOT_SIMD").unwrap_or_else(|_| String::from("auto"));
     assert_eq!(
         policy, "auto",
@@ -34,9 +34,9 @@ pub(super) fn require_build_baseline(label: &str) {
 }
 
 #[derive(Default)]
-pub(super) struct Inputs(Vec<u8>);
+pub(in crate::kernels) struct Inputs(Vec<u8>);
 
-pub(super) trait FixtureSample: Copy {
+pub(in crate::kernels) trait FixtureSample: Copy {
     fn append(self, bytes: &mut Vec<u8>);
 }
 
@@ -55,7 +55,7 @@ macro_rules! fixture_sample {
 fixture_sample!(u8, u16, i16, u32, i32, u64);
 
 impl Inputs {
-    pub(super) fn add<T: FixtureSample>(mut self, values: &[T]) -> Self {
+    pub(in crate::kernels) fn add<T: FixtureSample>(mut self, values: &[T]) -> Self {
         (values.len() as u64).append(&mut self.0);
         for &value in values {
             value.append(&mut self.0);
@@ -64,14 +64,14 @@ impl Inputs {
     }
 }
 
-pub(super) struct Case {
+pub(in crate::kernels) struct Case {
     workload_id: String,
     descriptor: String,
     fingerprint: u64,
 }
 
 impl Case {
-    pub(super) fn new(
+    pub(in crate::kernels) fn new(
         depth: BitDepth,
         selector: &str,
         operation: &str,
@@ -90,7 +90,7 @@ impl Case {
         }
     }
 
-    pub(super) fn pair<State: PartialEq + Debug, Output: PartialEq + Debug>(
+    pub(in crate::kernels) fn pair<State: PartialEq + Debug, Output: PartialEq + Debug>(
         &self,
         implementation: &str,
         initial: impl Fn() -> State,
@@ -101,13 +101,35 @@ impl Case {
         self.variant("/reference", "scalar-reference", &initial, &simd, &oracle);
     }
 
-    pub(super) fn variant<State: PartialEq + Debug, Output: PartialEq + Debug>(
+    pub(in crate::kernels) fn variant<State: PartialEq + Debug, Output: PartialEq + Debug>(
         &self,
         suffix: &str,
         implementation: &str,
         initial: impl Fn() -> State,
         oracle: impl Fn(&mut State) -> Output,
         run: impl Fn(&mut State) -> Output,
+    ) {
+        self.checked(
+            suffix,
+            implementation,
+            &initial,
+            &run,
+            |label, state, actual| {
+                let mut expected = initial();
+                let want = oracle(&mut expected);
+                assert_eq!(actual, want, "{label}, return value");
+                assert_eq!(*state, expected, "{label}, output state");
+            },
+        );
+    }
+
+    pub(in crate::kernels) fn checked<State, Output>(
+        &self,
+        suffix: &str,
+        implementation: &str,
+        initial: impl Fn() -> State,
+        run: impl Fn(&mut State) -> Output,
+        check: impl Fn(&str, &State, Output),
     ) {
         let label = format!("{}{suffix}", self.workload_id);
         if !selected_case(&label) {
@@ -126,11 +148,8 @@ impl Case {
         if verify_case(&label, &fixture, || {
             require_build_baseline(&label);
             for _ in 0..2 {
-                let mut expected = initial();
-                let want = oracle(&mut expected);
                 let actual = run(&mut state);
-                assert_eq!(actual, want, "{label}, return value");
-                assert_eq!(state, expected, "{label}, output state");
+                check(&label, &state, actual);
             }
         }) {
             return;

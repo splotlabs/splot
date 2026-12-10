@@ -31,16 +31,16 @@ pub(crate) fn stats_scalar(u: &[i32], v: &[i32]) -> [i64; 3] {
 
 /// [`stats_scalar`] in four `i64` lanes.
 pub(crate) fn stats_simd(u: &[i32], v: &[i32]) -> [i64; 3] {
-    dispatch!(Level::baseline(), simd => stats_kernel(simd, u, v))
+    dispatch!(Level::baseline(), simd => stats_kernel::<_, true>(simd, u, v))
 }
 
 #[inline]
-fn stats_kernel<S: Simd>(simd: S, u: &[i32], v: &[i32]) -> [i64; 3] {
+fn stats_kernel<S: Simd, const SPECIALIZED: bool>(simd: S, u: &[i32], v: &[i32]) -> [i64; 3] {
     let len = u.len().min(v.len());
     let (u, v) = (&u[..len], &v[..len]);
     let (u_chunks, v_chunks) = (u.as_chunks::<LANES>().0, v.as_chunks::<LANES>().0);
     #[cfg(target_arch = "x86_64")]
-    let sums = match simd.level().as_avx2() {
+    let sums = match simd.level().as_avx2().filter(|_| SPECIALIZED) {
         Some(avx2) => chunk_stats_avx2(avx2, u_chunks, v_chunks),
         None => chunk_stats(simd, u_chunks, v_chunks),
     };
@@ -61,6 +61,32 @@ fn stats_kernel<S: Simd>(simd: S, u: &[i32], v: &[i32]) -> [i64; 3] {
         *sum += (lo + hi).reduce_sum();
     }
     sums
+}
+
+#[cfg(test)]
+pub(super) fn stats_baseline_generic(u: &[i32], v: &[i32]) -> [i64; 3] {
+    dispatch!(Level::baseline(), simd => stats_kernel::<_, false>(simd, u, v))
+}
+
+#[cfg(test)]
+pub(super) fn stats_implementation(count: usize) -> &'static str {
+    if cfg!(target_arch = "x86_64") && baseline_has_avx2() && count >= LANES {
+        if count.is_multiple_of(LANES) {
+            "encoder-cctx-stats-avx2"
+        } else {
+            "encoder-cctx-stats-avx2-with-generic-tail"
+        }
+    } else {
+        "encoder-cctx-stats-generic"
+    }
+}
+
+#[cfg(test)]
+fn baseline_has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return Level::baseline().as_avx2().is_some();
+    #[cfg(not(target_arch = "x86_64"))]
+    false
 }
 
 /// [`stats_scalar`] of whole eight-lane chunks.
