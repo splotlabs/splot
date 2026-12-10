@@ -7,6 +7,9 @@
 #[path = "../../../tests/perf/kernel_timing.rs"]
 mod kernel_timing;
 
+#[path = "recon_filter_kernels/compound.rs"]
+mod compound;
+
 #[path = "recon_filter_kernels/mhccp.rs"]
 mod mhccp;
 
@@ -248,7 +251,6 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
         .map(|v| i32::from(v.to_u16()) - 128)
         .collect();
     residual_case(host, depth, &label("add_residual"), &input[..n], &residual);
-    let alpha: Vec<_> = input[..n].iter().map(|v| v.to_u16() as u8).collect();
     nearest(
         host,
         depth,
@@ -260,45 +262,7 @@ fn intra<T: ReconSample + SummedSample + AtlasSample>(
         1,
         n,
     );
-    let mask: Vec<_> = alpha.iter().map(|v| v & 63).collect();
-    let preds: Vec<_> = input.iter().map(|v| i32::from(v.to_u16()) * 16).collect();
-    let planes = [&preds[..n], &preds[7..7 + n]];
-    time!(
-        "mask_wide",
-        blend_mask_wide_with(
-            backend,
-            black_box(&mut out),
-            w,
-            planes,
-            &mask,
-            (w, w),
-            depth
-        )
-    );
-    time!(
-        "diff_wide",
-        blend_diff_weighted_wide_with(
-            backend,
-            black_box(&mut out),
-            w,
-            planes,
-            (w, w),
-            (false, depth),
-            None
-        )
-    );
-    if let Some(bytes) = T::u8_slice_mut(&mut out) {
-        let preds: Vec<_> = preds.iter().map(|&v| v as i16).collect();
-        let planes = [&preds[..n], &preds[7..7 + n]];
-        time!(
-            "mask_u8",
-            blend_mask_u8_with(backend, black_box(bytes), w, planes, &mask, (w, w))
-        );
-        time!(
-            "diff_u8",
-            blend_diff_weighted_u8_with(backend, black_box(bytes), w, planes, (w, w), false, None)
-        );
-    }
+    compound::run(host, depth, (w, w, w), &input, false);
     mhccp::run(host, depth, w, &input);
 }
 
@@ -779,6 +743,8 @@ fn filtering<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
 #[ignore = "isolated kernel timing"]
 fn reconstruction_filters() {
     let host = common::selected_backend();
+    compound::extra::<u8>(host, BitDepth::Eight);
+    compound::extra::<u16>(host, BitDepth::Ten);
     for count in [4, 8, 17] {
         let residual: Vec<i32> = (0..count).map(|i| [-3000, 0, 3000][i % 3]).collect();
         residual_case(
