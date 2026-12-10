@@ -103,6 +103,8 @@ pub use blend_mask::{
     blend_diff_weighted_u8_with, blend_diff_weighted_wide_with, blend_mask_u8_with,
     blend_mask_wide_with,
 };
+#[cfg(feature = "test-oracle")]
+pub use cdef_filter::cdef_filter_segment_trace_with;
 pub use cdef_filter::{
     CDEF_DIRECTIONS, CDEF_PADDED_AREA, CDEF_PADDED_SIDE, CDEF_PAIR_OUTPUT,
     CDEF_PAIR_SEGMENT_STRIDE, CDEF_PAIR_STRIDE, CDEF_SEGMENT_BLOCKS, CDEF_SEGMENT_STRIDE,
@@ -113,7 +115,9 @@ pub use cdef_filter::{
     cdef_filter_segment_with, cdef_publish_chroma_pair_with,
 };
 #[cfg(any(test, feature = "test-oracle"))]
-pub use cdef_filter::{CdefSampleTaps, CdefTap, cdef_direction, cdef_filter_sample};
+pub use cdef_filter::{
+    CdefSampleTaps, CdefTap, cdef_direction, cdef_direction_scalar, cdef_filter_sample,
+};
 pub use coefficient_scan::{
     TransformClass, coefficient_scan_position, coefficient_scan_slice, tx_class,
 };

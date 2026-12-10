@@ -158,6 +158,17 @@ impl CdefLumaSegment {
     pub fn range(&self, block: usize) -> Option<[u16; 2]> {
         self.ranges.get(block).copied()
     }
+
+    /// Reads the logical tap window row for a byte-only gather check.
+    #[cfg(feature = "test-oracle")]
+    pub fn packed_window_row(&self, block: usize, row: usize) -> Option<[u16; 12]> {
+        let start = row.checked_mul(LUMA_BYTE_STRIDE)?;
+        let bytes = self
+            .padded_block_bytes(block)?
+            .get(start..)?
+            .first_chunk::<12>()?;
+        Some(bytes.map(|sample| u16::from(sample ^ 0x80)))
+    }
 }
 
 /// The tap rows of one row segment of both chroma planes, interleaved as for `cdef_filter_block_chroma_pair_with` at `CDEF_PAIR_SEGMENT_STRIDE` lanes per row, and for each 4x4 block the larger of its two planes' window ranges (greatest minus least sample).
@@ -254,6 +265,17 @@ impl CdefPairSegment {
     #[inline]
     pub fn range(&self, block: usize) -> Option<u16> {
         self.ranges.get(block).copied()
+    }
+
+    /// Reads the interleaved tap window row for a byte-only gather check.
+    #[cfg(feature = "test-oracle")]
+    pub fn packed_window_row(&self, block: usize, row: usize) -> Option<[u16; 16]> {
+        let start = row.checked_mul(LUMA_BYTE_STRIDE)?;
+        let bytes = self
+            .padded_block_bytes(block)?
+            .get(start..)?
+            .first_chunk::<16>()?;
+        Some(bytes.map(|sample| u16::from(sample ^ 0x80)))
     }
 }
 
@@ -827,7 +849,15 @@ pub(crate) fn cdef_filter_block_segment<T: crate::ReconSample>(
     let backend = crate::test_backend();
     #[cfg(target_arch = "x86_64")]
     if let Some(avx2) = backend.avx2_token() {
-        return luma_segment_with(avx2, InLane, pad, range, plan, (out, out_stride));
+        return luma_segment_with(
+            avx2,
+            InLane,
+            pad,
+            range,
+            plan,
+            (out, out_stride),
+            &mut |_| {},
+        );
     }
     splot_core::with_simd!(backend, simd => luma_segment_with(
         simd,
@@ -836,6 +866,7 @@ pub(crate) fn cdef_filter_block_segment<T: crate::ReconSample>(
         range,
         plan,
         (out, out_stride),
+        &mut |_| {},
     ))
 }
 
@@ -850,6 +881,7 @@ fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
     range: Option<[u16; 2]>,
     plan: &CdefFilterPlan,
     (out, out_stride): (&mut [T], usize),
+    observe: &mut impl FnMut(&'static str),
 ) -> bool {
     const SPAN: usize = 7 * CDEF_SEGMENT_STRIDE + 8;
     const AREA: usize = CDEF_SEGMENT_BLOCK_AREA;
@@ -860,6 +892,7 @@ fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
     let filter = &plan.filter;
     let args = (pad, 8, filter, starts, &mut *out, out_stride);
     let Some([base, max]) = range else {
+        observe("y.block");
         return cdef_filter_block_rows::<S, _, 8, false, STRIDE, 2, 8, SPAN, AREA>(
             simd,
             args,
@@ -884,11 +917,18 @@ fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
         };
     }
     match plan.mode(range) {
-        CDEF_LINEAR => return clamped!(false),
-        CDEF_CLAMPED => return clamped!(true),
+        CDEF_LINEAR => {
+            observe("y.linear");
+            return clamped!(false);
+        }
+        CDEF_CLAMPED => {
+            observe("y.clamped");
+            return clamped!(true);
+        }
         _ => {}
     }
     if let (Some(bytes), true) = (bytes, plan.wide8) {
+        observe("y.wide-byte");
         return cdef_by_families!(
             filter,
             cdef_filter_rows_wide8::<S, Q, _, STRIDE, 2, 8, SPAN8, AREA8, CDEF_GENERAL>(
@@ -918,6 +958,7 @@ fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
     }
     if range <= 255 && plan.u8_lanes {
         if !Q::QUAD || filter.sec_str >= 32 {
+            observe("y.byte-with-base");
             return cdef_by_families!(
                 filter,
                 cdef_filter_rows_8bit::<S, _, 8, STRIDE, 2, 8, SPAN, AREA>(simd, args, base),
@@ -926,14 +967,22 @@ fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
             .is_some();
         }
         return if range <= 127 {
+            observe("y.quad-signed");
             quad!(QUAD_SIGNED, base)
         } else {
+            observe("y.quad-rebased");
             quad!(QUAD_REBASED, base)
         };
     }
     if Q::QUAD && plan.quad_diffs {
+        observe("y.quad-diff");
         return quad!(QUAD_DIFFS, 0);
     }
+    observe(if filter.coeff_shift > 0 && plan.i8_diffs {
+        "y.block-diff8"
+    } else {
+        "y.block-words"
+    });
     cdef_filter_block_rows::<S, _, 8, false, STRIDE, 2, 8, SPAN, AREA>(simd, args, plan.i8_diffs)
         .is_some()
 }
@@ -946,6 +995,7 @@ fn luma_wide8_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
     range: i32,
     plan: &CdefFilterPlan,
     out: (&mut [T], usize),
+    observe: &mut impl FnMut(&'static str),
 ) -> bool {
     const STRIDE: usize = LUMA_BYTE_STRIDE;
     const SPAN8: usize = LUMA_BYTE_SPAN;
@@ -967,9 +1017,18 @@ fn luma_wide8_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
         };
     }
     match plan.mode(range) {
-        CDEF_LINEAR => run!(CDEF_LINEAR),
-        CDEF_CLAMPED => run!(CDEF_CLAMPED),
-        _ => run!(CDEF_GENERAL),
+        CDEF_LINEAR => {
+            observe("y.packed-linear");
+            run!(CDEF_LINEAR)
+        }
+        CDEF_CLAMPED => {
+            observe("y.packed-clamped");
+            run!(CDEF_CLAMPED)
+        }
+        _ => {
+            observe("y.packed-general");
+            run!(CDEF_GENERAL)
+        }
     }
     .is_some()
 }
@@ -1181,6 +1240,41 @@ pub fn cdef_filter_segment_with<T: crate::ReconSample>(
     fill_flat: [bool; 3],
     output: CdefSegmentOutput<'_, T>,
 ) -> bool {
+    filter_segment(
+        backend,
+        segment,
+        unit,
+        blocks,
+        fill_flat,
+        output,
+        &mut |_| {},
+    )
+}
+
+/// Runs the production CDEF segment and records its selected routes for fixture verification.
+#[cfg(feature = "test-oracle")]
+pub fn cdef_filter_segment_trace_with<T: crate::ReconSample>(
+    backend: SimdBackend,
+    segment: &CdefLumaSegment,
+    unit: &CdefUnitFilters,
+    blocks: [CdefSegmentBlock; CDEF_SEGMENT_BLOCKS],
+    fill_flat: [bool; 3],
+    output: CdefSegmentOutput<'_, T>,
+    observe: &mut impl FnMut(&'static str),
+) -> bool {
+    filter_segment(backend, segment, unit, blocks, fill_flat, output, observe)
+}
+
+#[inline]
+fn filter_segment<T: crate::ReconSample>(
+    backend: SimdBackend,
+    segment: &CdefLumaSegment,
+    unit: &CdefUnitFilters,
+    blocks: [CdefSegmentBlock; CDEF_SEGMENT_BLOCKS],
+    fill_flat: [bool; 3],
+    output: CdefSegmentOutput<'_, T>,
+    observe: &mut impl FnMut(&'static str),
+) -> bool {
     let bytes = !segment.has_pad
         && size_of::<T>() == 1
         && output
@@ -1188,37 +1282,49 @@ pub fn cdef_filter_segment_with<T: crate::ReconSample>(
             .as_ref()
             .is_none_or(|(pair, _)| pair.bytes_only && pair.has_bytes);
     if bytes {
-        segment_backend::<T, true>(backend, segment, unit, blocks, fill_flat, output)
+        segment_backend::<T, true, _>(backend, segment, unit, blocks, fill_flat, output, observe)
     } else {
-        segment_backend::<T, false>(backend, segment, unit, blocks, fill_flat, output)
+        segment_backend::<T, false, _>(backend, segment, unit, blocks, fill_flat, output, observe)
     }
 }
 
 /// [`segment_with`] on `backend`; `BYTES` compiles the loop for a bytes-only
 /// 8-bit segment without the padded `u16` paths.
 #[inline(never)]
-fn segment_backend<T: crate::ReconSample, const BYTES: bool>(
+fn segment_backend<T: crate::ReconSample, const BYTES: bool, F: FnMut(&'static str)>(
     backend: SimdBackend,
     segment: &CdefLumaSegment,
     unit: &CdefUnitFilters,
     blocks: [CdefSegmentBlock; CDEF_SEGMENT_BLOCKS],
     fill_flat: [bool; 3],
     output: CdefSegmentOutput<'_, T>,
+    observe: &mut F,
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     if let Some(avx2) = backend.avx2_token() {
+        observe("avx2.in-lane");
         return splot_core::in_scope!(
             avx2,
-            segment_with::<_, _, _, BYTES>(avx2, InLane, segment, unit, blocks, fill_flat, output)
+            segment_with::<_, _, _, BYTES, _>(
+                avx2, InLane, segment, unit, blocks, fill_flat, output, observe
+            )
         );
     }
-    splot_core::with_simd!(backend, simd => segment_with::<_, _, _, BYTES>(
-        simd, Ordered, segment, unit, blocks, fill_flat, output,
+    observe("fearless.ordered");
+    splot_core::with_simd!(backend, simd => segment_with::<_, _, _, BYTES, _>(
+        simd, Ordered, segment, unit, blocks, fill_flat, output, observe,
     ))
 }
 
 #[inline(always)]
-fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTES: bool>(
+#[expect(clippy::too_many_arguments)]
+fn segment_with<
+    S: SimdToken,
+    Q: QuadLanes<S>,
+    T: crate::ReconSample,
+    const BYTES: bool,
+    F: FnMut(&'static str),
+>(
     simd: S,
     quads: Q,
     segment: &CdefLumaSegment,
@@ -1226,6 +1332,7 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTE
     blocks: [CdefSegmentBlock; CDEF_SEGMENT_BLOCKS],
     fill_flat: [bool; 3],
     ((luma_out, luma_stride), mut chroma): CdefSegmentOutput<'_, T>,
+    observe: &mut F,
 ) -> bool {
     const WIDTH: usize = 8 * CDEF_SEGMENT_BLOCKS;
     let fits = |len: usize, stride: usize, rows: usize, width: usize| {
@@ -1283,6 +1390,7 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTE
                 return false;
             };
             let written = if luma_flat {
+                observe("y.flat");
                 !fill_flat[0] || fill_rows(out, luma_stride, 8, least).is_some()
             } else if let (true, Some(luma)) = (padded, luma) {
                 luma_segment_with(
@@ -1292,10 +1400,19 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTE
                     Some([least, greatest]),
                     &y_plan,
                     (out, luma_stride),
+                    observe,
                 )
             } else {
                 let range = i32::from(greatest) - i32::from(least);
-                luma_wide8_with(simd, quads, packed, range, &y_plan, (out, luma_stride))
+                luma_wide8_with(
+                    simd,
+                    quads,
+                    packed,
+                    range,
+                    &y_plan,
+                    (out, luma_stride),
+                    observe,
+                )
             };
             if !written {
                 return false;
@@ -1315,6 +1432,7 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTE
             return false;
         };
         let written = if let Some(bytes) = pair.padded_block_bytes(block) {
+            observe("uv.packed");
             filter_byte_pair(
                 simd,
                 quads,
@@ -1329,9 +1447,11 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTE
                 return false;
             };
             if range == 0 {
+                observe("uv.flat");
                 (!fill_flat[1] || fill_rows(u, *u_stride, 4, pad[0]).is_some())
                     && (!fill_flat[2] || fill_rows(v, *v_stride, 4, pad[1]).is_some())
             } else {
+                observe("uv.padded");
                 let mut output = [0u16; CDEF_PAIR_OUTPUT];
                 pair_segment_with(
                     simd,

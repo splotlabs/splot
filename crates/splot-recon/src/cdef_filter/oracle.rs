@@ -5,7 +5,7 @@
 
 use fearless_simd::{SimdBase, i16x8};
 
-use super::{cdef_direction_rows, cdef_primary_taps, constrain_damping_adj};
+use super::{DIV_TABLE, cdef_direction_rows, cdef_primary_taps, constrain_damping_adj};
 
 /// One CDEF directional neighbour fetched by the caller's `cdef_get_at`.
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +38,53 @@ pub fn cdef_direction(block: &[[i32; 8]; 8]) -> (usize, i32) {
         simd,
         rows.map(|row| i16x8::from_slice(simd, &row)),
     ))
+}
+
+/// Scalar AV2 § 7.18.2 direction and variance for a centered 8×8 block.
+pub fn cdef_direction_scalar(block: &[[i32; 8]; 8]) -> (usize, i32) {
+    let mut partial = [[0i32; 15]; 8];
+    for (i, row) in block.iter().enumerate() {
+        for (j, &x) in row.iter().enumerate() {
+            partial[0][i + j] += x;
+            partial[1][i + j / 2] += x;
+            partial[2][i] += x;
+            partial[3][3 + i - j / 2] += x;
+            partial[4][7 + i - j] += x;
+            partial[5][3 - i / 2 + j] += x;
+            partial[6][j] += x;
+            partial[7][i / 2 + j] += x;
+        }
+    }
+    let sq = |v: i32| v * v;
+    let mut cost = [0i32; 8];
+    for i in 0..8 {
+        cost[2] += sq(partial[2][i]);
+        cost[6] += sq(partial[6][i]);
+    }
+    cost[2] *= DIV_TABLE[8];
+    cost[6] *= DIV_TABLE[8];
+    for d in [0, 4] {
+        for i in 0..7 {
+            cost[d] += (sq(partial[d][i]) + sq(partial[d][14 - i])) * DIV_TABLE[i + 1];
+        }
+        cost[d] += sq(partial[d][7]) * DIV_TABLE[8];
+    }
+    for i in (1..8).step_by(2) {
+        for j in 0..5 {
+            cost[i] += sq(partial[i][3 + j]);
+        }
+        cost[i] *= DIV_TABLE[8];
+        for j in 0..3 {
+            cost[i] += (sq(partial[i][j]) + sq(partial[i][10 - j])) * DIV_TABLE[2 * j + 2];
+        }
+    }
+    let (mut best_cost, mut y_dir) = (0, 0);
+    for (i, &c) in cost.iter().enumerate() {
+        if c > best_cost {
+            (best_cost, y_dir) = (c, i);
+        }
+    }
+    (y_dir, (best_cost - cost[(y_dir + 4) & 7]) >> 10)
 }
 
 /// AV2 § 7.18.3 per-sample CDEF filter oracle.
