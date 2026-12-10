@@ -210,7 +210,11 @@ fn kernel_timing_pc_wiener() {
 #[test]
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_pc_wiener_rows() {
-    use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+    #[cfg(target_arch = "x86_64")]
+    use crate::kernel_timing::checked_case;
+    use crate::kernel_timing::fingerprint;
+    use crate::kernel_timing::{Fixture, KernelSource};
+    use lr_madd::row_fixture::{Rows, checked_word_rows};
 
     const W: usize = 32;
     const H: usize = 4;
@@ -246,22 +250,28 @@ fn kernel_timing_pc_wiener_rows() {
         input_fingerprint: fingerprint(input.iter().copied().chain(cells)),
         requested_policy: policy.as_str(),
         resolved_backend: resolved.name(),
-        implementation: "pc-wiener.rows.word-groups",
-        source: KernelSource::Composite,
+        implementation: "pc-wiener.rows.packed.avx2",
+        source: KernelSource::NativeSimd("avx2"),
         production_dispatch: false,
-    };
-    let check = |out: &[u8; H * STRIDE + 2], wrote: bool| {
-        assert!(wrote);
-        assert_eq!(*out, expected);
     };
     let classes = lr_madd::Classes::Cells {
         cells: &cells,
         table: prepared.classes,
     };
-    checked_case(
-        &format!("{WORK}/word"),
+    checked_word_rows::<PcTaps, PC_WIENER_WINDOW_ROWS, 22>(
+        backend,
+        "pc-wiener.rows",
+        &Rows {
+            window: &rows,
+            classes,
+            width: W,
+            height: H,
+            stride: STRIDE,
+            max_sample: prepared.max_sample,
+        },
         &fixture,
-        &mut [GUARD; H * STRIDE + 2],
+        &desc,
+        &expected,
         |out| {
             lr_madd::filter_run::<PcTaps, _, _, PC_WIENER_WINDOW_ROWS, 22>(
                 backend,
@@ -273,17 +283,12 @@ fn kernel_timing_pc_wiener_rows() {
                 prepared.max_sample,
             )
         },
-        check,
     );
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = backend.avx2_token() {
         checked_case(
             &format!("{WORK}/packed"),
-            &Fixture {
-                implementation: "pc-wiener.rows.packed.avx2",
-                source: KernelSource::NativeSimd("avx2"),
-                ..fixture
-            },
+            &fixture,
             &mut [GUARD; H * STRIDE + 2],
             |out| {
                 bytes::filter_groups(
@@ -295,7 +300,10 @@ fn kernel_timing_pc_wiener_rows() {
                     (&mut out[1..], STRIDE),
                 ) == W
             },
-            check,
+            |out, wrote| {
+                assert!(wrote);
+                assert_eq!(*out, expected);
+            },
         );
     }
 }

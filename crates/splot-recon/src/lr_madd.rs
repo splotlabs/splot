@@ -10,34 +10,12 @@ use splot_core::simd::SimdBackend;
 
 use crate::wienerns_filter::{LumaSimdOutput, LumaSimdSource};
 
-#[expect(
-    clippy::inline_always,
-    reason = "preserves constant propagation and avoids per-chunk LR dispatch calls"
-)]
-#[inline(always)]
-pub(crate) fn in_lane(backend: SimdBackend) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        backend.avx2_token().is_some()
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = backend;
-        false
-    }
-}
-
 pub(crate) type MaddPattern = [i16; 8];
 
 pub(crate) type MaddWeights = [[i16; 16]; 2];
 
 #[inline]
-pub(crate) fn arrange_into(in_lane: bool, weights: &mut MaddWeights, cells: [&MaddPattern; 4]) {
-    let [a, b, c, d] = if in_lane {
-        [cells[0], cells[2], cells[1], cells[3]]
-    } else {
-        cells
-    };
+fn arrange_into(weights: &mut MaddWeights, [a, b, c, d]: [&MaddPattern; 4]) {
     #[cfg(not(target_arch = "x86_64"))]
     {
         weights[0] = [
@@ -101,21 +79,34 @@ pub(crate) fn run_weights<F: TapPairs>(
     backend: SimdBackend,
     classes: [&LaneClass; 4],
 ) -> [MaddWeights; 9] {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(t) = backend.avx2_token() {
-        return in_lane_weights(t, classes, F::TAPS.len() / 2);
-    }
-    pattern_weights::<F>(in_lane(backend), classes)
+    let _ = backend;
+    run_weights_with_token::<F>(
+        #[cfg(target_arch = "x86_64")]
+        backend.avx2_token(),
+        classes,
+    )
 }
 
 #[inline]
-fn pattern_weights<F: TapPairs>(in_lane: bool, classes: [&LaneClass; 4]) -> [MaddWeights; 9] {
+fn run_weights_with_token<F: TapPairs>(
+    #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
+    classes: [&LaneClass; 4],
+) -> [MaddWeights; 9] {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = avx2 {
+        return in_lane_weights(t, classes, F::TAPS.len() / 2);
+    }
+    pattern_weights::<F>(classes)
+}
+
+#[inline]
+fn pattern_weights<F: TapPairs>(classes: [&LaneClass; 4]) -> [MaddWeights; 9] {
     let pairs = F::TAPS.len() / 2;
     let mut weights = [[[0; 16]; 2]; 9];
     for (pair, weights) in weights.iter_mut().enumerate().take(pairs + 1) {
         let cells: [MaddPattern; 4] =
             core::array::from_fn(|cell| pattern(classes[cell], pairs, pair));
-        arrange_into(in_lane, weights, cells.each_ref());
+        arrange_into(weights, cells.each_ref());
     }
     weights
 }
@@ -188,30 +179,56 @@ pub(crate) fn filter_run<
     max_sample: u16,
 ) -> bool {
     #[cfg(target_arch = "aarch64")]
-    if let Some(t) = backend.neon_token() {
-        let (window, out) = (T::lane_rows(window), O::lanes_mut(output));
-        return F::by_lane(t, window, rows, span, classes, (out, stride), max_sample);
+    {
+        filter_run_neon::<F, T, O>(
+            backend.token(),
+            window,
+            rows,
+            span,
+            classes,
+            (output, stride),
+            max_sample,
+        )
     }
-    filter_run_groups::<F, T, O, ROWS, REACH>(
-        backend,
-        window,
+    #[cfg(not(target_arch = "aarch64"))]
+    splot_core::with_simd!(backend, simd => filter_run_groups::<_, F, T, O, ROWS, REACH>(
+        simd, window, rows, span, classes, (output, stride), max_sample,
+    ))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn filter_run_neon<F: TapPairs, T: LumaSimdSource, O: LumaSimdOutput>(
+    token: fearless_simd::Neon,
+    window: &[&[T]],
+    rows: usize,
+    span: (usize, usize),
+    classes: Classes<'_>,
+    (output, stride): (&mut [O], usize),
+    max_sample: u16,
+) -> bool {
+    F::by_lane(
+        token,
+        T::lane_rows(window),
         rows,
         span,
         classes,
-        (output, stride),
+        (O::lanes_mut(output), stride),
         max_sample,
     )
 }
 
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[inline]
 fn filter_run_groups<
+    S: Simd,
     F: TapPairs,
     T: LumaSimdSource,
     O: LumaSimdOutput,
     const ROWS: usize,
     const REACH: usize,
 >(
-    backend: SimdBackend,
+    simd: S,
     window: &[&[T]],
     rows: usize,
     (x, end): (usize, usize),
@@ -219,118 +236,208 @@ fn filter_run_groups<
     (output, stride): (&mut [O], usize),
     max_sample: u16,
 ) -> bool {
-    splot_core::in_scope!(backend, {
-        const MAX_ROWS: usize = 16;
-        let pairs = F::TAPS.len() / 2;
-        let span = end.saturating_sub(x) & !15;
-        if span == 0 || rows == 0 {
-            return true;
+    const MAX_ROWS: usize = 16;
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = simd.level().as_avx2();
+    let weights_for = |classes| {
+        run_weights_with_token::<F>(
+            #[cfg(target_arch = "x86_64")]
+            avx2,
+            classes,
+        )
+    };
+    let pairs = F::TAPS.len() / 2;
+    let span = end.saturating_sub(x) & !15;
+    if span == 0 || rows == 0 {
+        return true;
+    }
+    let need = rows + ROWS - 1;
+    let reach = span + REACH - 16;
+    let Some(first) = window.first().and_then(|row| row.get(x..x + reach)) else {
+        return false;
+    };
+    if need > MAX_ROWS || window.len() < need {
+        return false;
+    }
+    let mut source = [first; MAX_ROWS];
+    for (slot, row) in source.iter_mut().zip(window).take(need) {
+        match row.get(x..x + reach) {
+            Some(row) => *slot = row,
+            None => return false,
         }
-        let need = rows + ROWS - 1;
-        let reach = span + REACH - 16;
-        let Some(first) = window.first().and_then(|row| row.get(x..x + reach)) else {
+    }
+    let mut targets: [&mut [O]; MAX_ROWS] = Default::default();
+    let mut rest = output;
+    for (r, slot) in targets.iter_mut().enumerate().take(rows) {
+        let skip = if r == 0 {
+            Some(x)
+        } else {
+            stride.checked_sub(span)
+        };
+        let Some(after) = skip
+            .and_then(|skip| rest.get_mut(skip..))
+            .filter(|after| after.len() >= span)
+        else {
             return false;
         };
-        if need > MAX_ROWS || window.len() < need {
+        (*slot, rest) = after.split_at_mut(span);
+    }
+    let uniform = match classes {
+        Classes::Uniform(class) => Some(weights_for([class; 4])),
+        Classes::Cells { .. } => None,
+    };
+    for (index, col) in (0..span).step_by(16).enumerate() {
+        let cell_weights;
+        let weights = match &uniform {
+            Some(weights) => weights,
+            None => match classes.group(index) {
+                Some(cells) => {
+                    cell_weights = weights_for(cells);
+                    &cell_weights
+                }
+                None => return false,
+            },
+        };
+        let Some(head) = first.get(col..).and_then(<[T]>::first_chunk::<REACH>) else {
             return false;
-        }
-        let mut source = [first; MAX_ROWS];
-        for (slot, row) in source.iter_mut().zip(window).take(need) {
-            match row.get(x..x + reach) {
+        };
+        let mut group = [head; MAX_ROWS];
+        for (slot, row) in group.iter_mut().zip(&source).take(need) {
+            match row.get(col..).and_then(<[T]>::first_chunk::<REACH>) {
                 Some(row) => *slot = row,
                 None => return false,
             }
         }
-        let mut targets: [&mut [O]; MAX_ROWS] = Default::default();
-        let mut rest = output;
-        for (r, slot) in targets.iter_mut().enumerate().take(rows) {
-            let skip = if r == 0 {
-                Some(x)
-            } else {
-                stride.checked_sub(span)
-            };
-            let Some(after) = skip
-                .and_then(|skip| rest.get_mut(skip..))
-                .filter(|after| after.len() >= span)
-            else {
-                return false;
-            };
-            (*slot, rest) = after.split_at_mut(span);
-        }
-        let uniform = match classes {
-            Classes::Uniform(class) => Some(run_weights::<F>(backend, [class; 4])),
-            Classes::Cells { .. } => None,
-        };
-        for (index, col) in (0..span).step_by(16).enumerate() {
-            let cell_weights;
-            let weights = match &uniform {
-                Some(weights) => weights,
-                None => match classes.group(index) {
-                    Some(cells) => {
-                        cell_weights = run_weights::<F>(backend, cells);
-                        &cell_weights
+        let mut r = 0;
+        while r < rows {
+            #[cfg(target_arch = "x86_64")]
+            if r + 1 < rows
+                && let Some(token) = avx2
+                && let Some(values) = group.get(r..need).and_then(|window| {
+                    let weights = &weights[..=pairs];
+                    if uniform.is_some() {
+                        F::avx2::<T, 2, REACH, true>(token, window, weights, max_sample)
+                    } else {
+                        F::avx2::<T, 2, REACH, false>(token, window, weights, max_sample)
                     }
-                    None => return false,
-                },
-            };
-            let Some(head) = first.get(col..).and_then(<[T]>::first_chunk::<REACH>) else {
-                return false;
-            };
-            let mut group = [head; MAX_ROWS];
-            for (slot, row) in group.iter_mut().zip(&source).take(need) {
-                match row.get(col..).and_then(<[T]>::first_chunk::<REACH>) {
-                    Some(row) => *slot = row,
-                    None => return false,
-                }
-            }
-            let mut r = 0;
-            while r < rows {
-                #[cfg(target_arch = "x86_64")]
-                if r + 1 < rows
-                    && let Some(token) = backend.avx2_token()
-                    && let Some(values) = group.get(r..need).and_then(|window| {
-                        let weights = &weights[..=pairs];
-                        if uniform.is_some() {
-                            F::avx2::<T, 2, REACH, true>(token, window, weights, max_sample)
-                        } else {
-                            F::avx2::<T, 2, REACH, false>(token, window, weights, max_sample)
-                        }
-                    })
-                {
-                    let Ok(pair) = targets.get_disjoint_mut([r, r + 1]) else {
-                        return false;
-                    };
-                    for (values, target) in values.into_iter().zip(pair) {
-                        let Some(target) = target.get_mut(col..).and_then(<[O]>::first_chunk_mut)
-                        else {
-                            return false;
-                        };
-                        <O as LumaSimdOutput>::store16(token, values, target);
-                    }
-                    r += 2;
-                    continue;
-                }
-                let (Some(rows_of), Some(target)) = (
-                    group.get(r..).and_then(<[_]>::first_chunk::<ROWS>),
-                    targets
-                        .get_mut(r)
-                        .and_then(|target| target.get_mut(col..))
-                        .and_then(<[O]>::first_chunk_mut::<16>),
-                ) else {
+                })
+            {
+                let Ok(pair) = targets.get_disjoint_mut([r, r + 1]) else {
                     return false;
                 };
-                filter16_store::<F, T, O, ROWS, REACH>(
-                    backend,
-                    rows_of,
-                    &weights[..=pairs],
-                    max_sample,
-                    target,
-                );
-                r += 1;
+                for (values, target) in values.into_iter().zip(pair) {
+                    let Some(target) = target.get_mut(col..).and_then(<[O]>::first_chunk_mut)
+                    else {
+                        return false;
+                    };
+                    <O as LumaSimdOutput>::store16(token, values, target);
+                }
+                r += 2;
+                continue;
             }
+            let (Some(rows_of), Some(target)) = (
+                group.get(r..).and_then(<[_]>::first_chunk::<ROWS>),
+                targets
+                    .get_mut(r)
+                    .and_then(|target| target.get_mut(col..))
+                    .and_then(<[O]>::first_chunk_mut::<16>),
+            ) else {
+                return false;
+            };
+            filter16_store_lanes::<_, F, T, O, ROWS, REACH>(
+                simd,
+                rows_of,
+                &weights[..=pairs],
+                max_sample,
+                target,
+            );
+            r += 1;
         }
-        true
-    })
+    }
+    true
+}
+
+#[cfg(test)]
+pub(crate) mod row_fixture {
+    use super::*;
+    use crate::kernel_timing::{Fixture, KernelSource, checked_case};
+
+    pub(crate) struct Rows<'a> {
+        pub window: &'a [&'a [u8]],
+        pub classes: Classes<'a>,
+        pub width: usize,
+        pub height: usize,
+        pub stride: usize,
+        pub max_sample: u16,
+    }
+
+    pub(crate) fn checked_word_rows<F: TapPairs, const WINDOW: usize, const REACH: usize>(
+        backend: SimdBackend,
+        name: &str,
+        rows: &Rows<'_>,
+        fixture: &Fixture<'_>,
+        legacy_descriptor: &str,
+        expected: &[u8],
+        legacy: impl FnMut(&mut [u8]) -> bool,
+    ) {
+        let isa = backend.kind().as_str();
+        let (selector, route, source) = match isa {
+            "neon" => ("word-neon", "by-lane.neon", KernelSource::NativeSimd(isa)),
+            "avx2" => ("word-avx2", "groups.avx2", KernelSource::NativeSimd(isa)),
+            _ => ("word-generic", isa, KernelSource::generic(isa)),
+        };
+        let work = fixture.workload_id;
+        let mut output = vec![expected[0]; expected.len()];
+        let check = |out: &[u8], wrote: bool| {
+            assert!(wrote);
+            assert_eq!(out, expected);
+        };
+        checked_case(
+            &format!("{work}/word"),
+            &Fixture {
+                descriptor: legacy_descriptor,
+                implementation: &format!("{name}.word.dispatch.{route}"),
+                source,
+                production_dispatch: true,
+                ..*fixture
+            },
+            &mut output[..],
+            legacy,
+            check,
+        );
+
+        let direct = Fixture {
+            implementation: &format!("{name}.word.{route}"),
+            source,
+            production_dispatch: false,
+            ..*fixture
+        };
+        let selector = format!("{work}/{selector}");
+        output.fill(expected[0]);
+        // Select the SIMD token before the measurement loop starts.
+        splot_core::with_simd!(backend, simd => checked_case(
+            &selector,
+            &direct,
+            &mut output[..],
+            |out| {
+                let span = (0, rows.width);
+                let out = (&mut out[1..], rows.stride);
+                #[cfg(target_arch = "aarch64")]
+                {
+                    filter_run_neon::<F, _, _>(
+                        simd, rows.window, rows.height, span, rows.classes, out, rows.max_sample,
+                    )
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    filter_run_groups::<_, F, _, _, WINDOW, REACH>(
+                        simd, rows.window, rows.height, span, rows.classes, out, rows.max_sample,
+                    )
+                }
+            },
+            check,
+        ));
+    }
 }
 
 pub(crate) trait TapPairs {
@@ -429,17 +536,39 @@ pub(crate) fn filter16_store<
     max_sample: u16,
     output: &mut [O; 16],
 ) {
+    splot_core::with_simd!(backend, simd => {
+        filter16_store_lanes::<_, F, T, O, ROWS, REACH>(simd, window, weights, max_sample, output);
+    });
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "The row kernel must inline into its group loop."
+)]
+#[inline(always)]
+fn filter16_store_lanes<
+    S: Simd,
+    F: TapPairs,
+    T: LumaSimdSource,
+    O: LumaSimdOutput,
+    const ROWS: usize,
+    const REACH: usize,
+>(
+    simd: S,
+    window: &[&[T; REACH]; ROWS],
+    weights: &[MaddWeights],
+    max_sample: u16,
+    output: &mut [O; 16],
+) {
     #[cfg(target_arch = "x86_64")]
-    if let Some(token) = backend.avx2_token()
+    if let Some(token) = simd.level().as_avx2()
         && let Some([values]) = F::avx2::<T, 1, REACH, false>(token, window, weights, max_sample)
     {
         <O as LumaSimdOutput>::store16(token, values, output);
         return;
     }
-    splot_core::with_simd!(backend, simd => {
-        let values = portable::<_, F, T, ROWS, REACH>(simd, window, weights, max_sample);
-        <O as LumaSimdOutput>::store16(simd, values, output);
-    });
+    let values = portable::<_, F, T, ROWS, REACH>(simd, window, weights, max_sample);
+    <O as LumaSimdOutput>::store16(simd, values, output);
 }
 
 #[expect(
@@ -1000,9 +1129,13 @@ mod tests {
                 core::array::from_fn(|_| (core::array::from_fn(|_| next()), next()));
             let cells = classes.each_ref();
             let in_lane = in_lane_weights(t, cells, pairs);
-            assert_eq!(in_lane, pattern_weights::<F>(true, cells));
+            let [left0, left1, right0, right1] = cells;
+            assert_eq!(
+                in_lane,
+                pattern_weights::<F>([left0, right0, left1, right1])
+            );
             if cells[1] != cells[2] {
-                assert_ne!(pattern_weights::<F>(false, cells), in_lane);
+                assert_ne!(pattern_weights::<F>(cells), in_lane);
             }
         }
     }
@@ -1086,15 +1219,17 @@ mod backend_tests {
                 max_sample,
             ));
             let mut grp_out16 = vec![0u16; rows * stride];
-            assert!(filter_run_groups::<SmallTaps, u16, u16, 3, 18>(
-                backend,
-                &win16,
-                rows,
-                (0, width),
-                cls,
-                (&mut grp_out16, stride),
-                max_sample,
-            ));
+            assert!(
+                splot_core::with_simd!(backend, simd => filter_run_groups::<_, SmallTaps, u16, u16, 3, 18>(
+                    simd,
+                    &win16,
+                    rows,
+                    (0, width),
+                    cls,
+                    (&mut grp_out16, stride),
+                    max_sample,
+                ))
+            );
             assert_eq!(out16, grp_out16);
             let group_w = run_weights::<SmallTaps>(
                 backend,
@@ -1114,10 +1249,8 @@ mod backend_tests {
                 &mut direct16,
             );
             assert_eq!(&out16[16..32], &direct16);
-            let portable_w = pattern_weights::<SmallTaps>(
-                false,
-                [&classes[3], &classes[0], &classes[2], &classes[1]],
-            );
+            let portable_w =
+                pattern_weights::<SmallTaps>([&classes[3], &classes[0], &classes[2], &classes[1]]);
             let port_vals = fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
                 portable::<_, SmallTaps, u16, 3, 18>(
                     simd,

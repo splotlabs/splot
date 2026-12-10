@@ -388,11 +388,15 @@ mod tests {
     #[ignore = "isolated kernel timing"]
     fn kernel_timing_wiener_luma_packed_rows() {
         use super::super::{
-            WienerNsLumaFilter, WienerNsLumaScratch, filter_luma_cell_groups, prepare_luma_padded,
-            tests::reference_luma,
+            CELL_REACH, LUMA_WINDOW_ROWS, LumaTaps, WienerNsLumaFilter, WienerNsLumaScratch,
+            filter_luma_cell_groups, prepare_luma_padded, tests::reference_luma,
         };
         use crate::BitDepth;
         use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+        use crate::lr_madd::{
+            Classes,
+            row_fixture::{Rows, checked_word_rows},
+        };
         use crate::restoration_test_pattern::pattern_plane;
 
         const W: usize = 32;
@@ -404,9 +408,6 @@ mod tests {
         const LABEL: &str = "recon/wiener-ns-luma/8bit/32x4/packed-cells";
         let (policy, resolved) = crate::kernel_backend::policy_and_backend();
         let backend = resolved.backend();
-        let Some(token) = packed_token(backend) else {
-            return;
-        };
         let (implementation, source) = if cfg!(target_arch = "x86_64") {
             (
                 "wiener.ns.luma.packed.avx2",
@@ -450,7 +451,6 @@ mod tests {
             &mut prepared,
         )
         .unwrap();
-        assert!(context.eight_bit);
         let mut expected = [GUARD; H * STRIDE + 2];
         reference_luma(&mut expected[1..], &filter, &rows);
         let hash = fingerprint(
@@ -474,36 +474,48 @@ mod tests {
             source,
             production_dispatch: false,
         };
-        let check = |out: &[u8; H * STRIDE + 2], width| {
-            assert_eq!(width, W);
-            assert_eq!(*out, expected);
-        };
-        checked_case(
-            LABEL,
+        if let Some(token) = packed_token(backend) {
+            assert!(context.eight_bit);
+            checked_case(
+                LABEL,
+                &fixture,
+                &mut [GUARD; H * STRIDE + 2],
+                |out| {
+                    packed_rows(
+                        token,
+                        &prepared.eight_bit,
+                        &mut out[1..],
+                        STRIDE,
+                        (0, H, 0),
+                        W,
+                        layout,
+                        &flat,
+                    )
+                },
+                |out, width| {
+                    assert_eq!(width, W);
+                    assert_eq!(*out, expected);
+                },
+            );
+        }
+        let grouped_desc = desc.replace("prepared-rows", "group-and-filter-rows");
+        checked_word_rows::<LumaTaps, LUMA_WINDOW_ROWS, CELL_REACH>(
+            backend,
+            "wiener.ns.luma",
+            &Rows {
+                window: &rows,
+                classes: Classes::Cells {
+                    cells: &cells,
+                    table: &prepared.prepared_classes,
+                },
+                width: W,
+                height: H,
+                stride: STRIDE,
+                max_sample: context.max_sample,
+            },
             &fixture,
-            &mut [GUARD; H * STRIDE + 2],
-            |out| {
-                packed_rows(
-                    token,
-                    &prepared.eight_bit,
-                    &mut out[1..],
-                    STRIDE,
-                    (0, H, 0),
-                    W,
-                    layout,
-                    &flat,
-                )
-            },
-            check,
-        );
-        checked_case(
-            &format!("{LABEL}/word"),
-            &Fixture {
-                implementation: "wiener.ns.luma.word-groups",
-                source: KernelSource::Composite,
-                ..fixture
-            },
-            &mut [GUARD; H * STRIDE + 2],
+            &grouped_desc,
+            &expected,
             |out| {
                 filter_luma_cell_groups(
                     backend,
@@ -517,8 +529,8 @@ mod tests {
                     (context.max_sample, &flat),
                 )
                 .unwrap()
+                    == W
             },
-            check,
         );
     }
 
