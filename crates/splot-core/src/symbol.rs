@@ -540,6 +540,10 @@ const LOWER_LANES: [u64; 8] = {
     lanes
 };
 
+const fn trusted_uses_word<const N: usize>() -> bool {
+    N >= 3 && N <= 6 && !cfg!(target_arch = "x86_64")
+}
+
 /// The entries of an `N`-ary row that its word holds, entry `i` in lane `i`: the whole row up to four entries.
 const fn word_entries<const N: usize>() -> usize {
     if N < 4 { N + 1 } else { 4 }
@@ -1309,7 +1313,7 @@ impl<'a> SymbolDecoder<'a> {
             return 0;
         }
         self.ensure_buffered(15);
-        if (3..=6).contains(&N) && !cfg!(target_arch = "x86_64") {
+        if trusted_uses_word::<N>() {
             return self
                 .read_trusted_word::<N>(cdf, row_word::<N>(cdf), update)
                 .0;

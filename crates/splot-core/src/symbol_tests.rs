@@ -647,92 +647,18 @@ fn compacted_trusted_rate_matches_spec_for_all_u16_states() {
     }
 }
 
+#[path = "symbol_timing.rs"]
+mod timing;
+
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_cdf() {
-    use crate::kernel_timing::measure;
-    use std::hint::black_box;
-    fn row<const N: usize>(token: LaneToken) {
-        let cdf: [u16; 9] = core::array::from_fn(|i| {
-            if i < N - 1 {
-                (32768 * (i + 1) / N) as u16
-            } else {
-                0
-            }
-        });
-        let mut adapted = cdf;
-        let mut symbol = 0;
-        measure(&format!("cdf/adapt/{N}"), || {
-            u16::adapt_probabilities(black_box(&mut adapted[..=N]), N, 4, black_box(symbol));
-            black_box(&adapted);
-            symbol = N - 1 - symbol;
-        });
-        for update in [false, true] {
-            let mut out = cdf;
-            measure(&format!("cdf/search/{N}/update={update}"), || {
-                let (symbol, cur, prev, value, below) =
-                    row_search_lanes::<N>(token, black_box(&cdf[..=N]), black_box(12000), 50000);
-                if update {
-                    adapt_lanes::<N>(token, black_box(&mut out[..=N]), value, below, 4);
-                    black_box(&out);
-                }
-                black_box((symbol, cur, prev));
-            });
-        }
-    }
-    if let Some(token) = lane_token() {
-        row::<3>(token);
-        row::<4>(token);
-        row::<5>(token);
-        row::<6>(token);
-        row::<7>(token);
-        row::<8>(token);
-    }
+    timing::row_cases();
 }
 
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_trusted_cdf() {
-    use crate::kernel_timing::measure;
-    use std::hint::black_box;
-    fn row<const L: usize>(data: &[u8]) {
-        let n = L - 1;
-        let initial: [u16; L] = core::array::from_fn(|i| {
-            if i + 1 < n {
-                (32768 * (i + 1) / n) as u16
-            } else {
-                0
-            }
-        });
-        for mode in [CdfUpdateMode::Enabled, CdfUpdateMode::Disabled] {
-            let config = SymbolDecoderConfig::new().with_cdf_update_mode(mode);
-            let decoder = SymbolDecoder::with_config(data, config).unwrap();
-            let decode = |mut decoder: SymbolDecoder<'_>, mut cdf: [u16; L]| {
-                let symbols: [u32; 32] = core::array::from_fn(|_| decoder.read_trusted(&mut cdf));
-                (symbols, cdf, decoder.consumed_bits())
-            };
-            let mut reference = decoder.clone();
-            let mut expected = initial.map(i32::from);
-            let symbols = core::array::from_fn(|_| {
-                u32::from(reference.read_symbol(&mut expected).unwrap().get())
-            });
-            let (actual, cdf, bits) = decode(decoder.clone(), initial);
-            assert_eq!(actual, symbols);
-            assert_eq!(cdf.map(i32::from), expected);
-            assert_eq!(bits, reference.consumed_bits());
-            let update = mode == CdfUpdateMode::Enabled;
-            measure(&format!("cdf/trusted-32/{n}/update={update}"), || {
-                black_box(decode(black_box(decoder.clone()), black_box(initial)));
-            });
-        }
-    }
-    let data: [u8; 64] = core::array::from_fn(|i| (i * 197 + 51) as u8);
-    row::<3>(&data);
-    row::<4>(&data);
-    row::<5>(&data);
-    row::<6>(&data);
-    row::<7>(&data);
-    row::<8>(&data);
-    row::<9>(&data);
+    timing::read_cases();
 }

@@ -77,6 +77,7 @@ pub fn verify_case(label: &str, fixture: &Fixture<'_>, verify: impl FnOnce()) ->
     true
 }
 
+#[allow(dead_code, reason = "Some test suites use only verified fixtures.")]
 pub fn measure(label: &str, run: impl FnMut()) {
     measure_case(label, None, run);
 }
