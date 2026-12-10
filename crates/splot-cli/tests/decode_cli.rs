@@ -101,8 +101,8 @@ fn gdf_trace_counts_disjoint_row_pairs_across_workers() {
         assert_eq!(row["fallback"], false);
         calls += row["calls"].as_u64().unwrap();
     }
-    // Both top units and just one bottom unit enable GDF. The first stripe ends at row 56.
-    assert_eq!(calls * 16 * 2, 128 * 56 + 64 * 72);
+    let enabled_samples = 128 * 56 + 64 * 72;
+    assert_eq!(calls * 16 * 2, enabled_samples);
 }
 
 #[cfg(unix)]
