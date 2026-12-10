@@ -123,42 +123,60 @@ fn reference(
 #[test]
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_vertical_band() {
+    time_deblock::<true>();
+}
+
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_horizontal_run() {
+    time_deblock::<false>();
+}
+
+fn time_deblock<const VERTICAL: bool>() {
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
 
-    const STRIDE: usize = 32;
-    const FIRST: usize = STRIDE + REACH;
-    const LIVE: [bool; 3] = [true, false, true];
+    let (operation, stride, first, live) = if VERTICAL {
+        ("vertical-band", 32, 32 + REACH, &[true, false, true][..])
+    } else {
+        ("horizontal-run", 48, 48 * REACH + 3, &[true][..])
+    };
+    let (across, along) = if VERTICAL { (1, stride) } else { (stride, 1) };
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
     let backend = resolved.backend();
     for (depth, storage) in [(BitDepth::Eight, 8), (BitDepth::Ten, 16)] {
         for segments in [5, 9] {
             let max = i32::from(depth.max_sample());
             let mut rng = Noise(0xc924_5241);
-            let original = plane(&mut rng, STRIDE * (segments * LINES + 2), max);
-            let edges: Vec<_> = (0..segments * LIVE.len())
+            let rows = if VERTICAL {
+                segments * LINES + 2
+            } else {
+                2 * REACH + 2
+            };
+            let original = plane(&mut rng, stride * rows, max);
+            let edges: Vec<_> = (0..segments * live.len())
                 .map(|_| random_edge(&mut rng, max, REACH))
                 .collect();
             let mut expected = original.clone();
             for segment in 0..segments {
-                for (col, &live) in LIVE.iter().enumerate() {
-                    if live {
+                for (col, &active) in live.iter().enumerate() {
+                    if active {
                         reference(
                             &mut expected,
-                            FIRST + LINES * (segment * STRIDE + col),
-                            1,
-                            STRIDE,
-                            edges[segment * LIVE.len() + col],
+                            first + LINES * (segment * along + col),
+                            across,
+                            along,
+                            edges[segment * live.len() + col],
                             depth,
                         );
                     }
                 }
             }
             assert_ne!(expected, original);
-            let runs = (edges.as_slice(), segments, LIVE.len());
-            let workload = format!("recon/deblock-vertical-band/{}bit/{segments}", depth.bits());
+            let runs = (edges.as_slice(), segments, live.len());
+            let workload = format!("recon/deblock-{operation}/{}bit/{segments}", depth.bits());
             let descriptor = |work| {
                 format!(
-                    r#"{{"version":1,"parity":true,"bit_depth":{},"storage_bits":{storage},"stride":{STRIDE},"first":{FIRST},"segments":{segments},"live":[true,false,true],"timed_work":"{work}"}}"#,
+                    r#"{{"version":1,"parity":true,"bit_depth":{},"storage_bits":{storage},"stride":{stride},"first":{first},"segments":{segments},"live":{live:?},"timed_work":"{work}"}}"#,
                     depth.bits(),
                 )
             };
@@ -206,18 +224,26 @@ fn kernel_timing_vertical_band() {
                 }};
             }
             let isa = backend.kind().as_str();
-            let generic = format!("deblock.vertical-band.generic.{isa}");
+            let generic = format!("deblock.{operation}.generic.{isa}");
             macro_rules! portable {
                 ($sample:ty) => {{
                     splot_core::with_simd!(backend, simd => register!(
                         $sample, "generic", &generic, KernelSource::generic(isa),
                         "restore-and-filter", expected,
-                        |out| band_lanes(simd, out, STRIDE, FIRST, runs, &LIVE, max as i16, ramp_step)
+                        |out| {
+                            if VERTICAL {
+                                band_lanes(simd, out, stride, first, runs, live, max as i16, ramp_step);
+                            } else {
+                                run_with_simd::<_, _, false>(simd, out, stride, first, runs, max as i16, ramp_step);
+                            }
+                        }
                     ));
                     register!($sample, "restore", "copy-only", KernelSource::Control,
                         "restore", original, |_| ());
                 }};
             }
+            #[cfg(target_arch = "x86_64")]
+            let native = format!("deblock.{operation}.native.avx2");
             if depth == BitDepth::Eight {
                 portable!(u8);
                 #[cfg(target_arch = "x86_64")]
@@ -225,15 +251,33 @@ fn kernel_timing_vertical_band() {
                     register!(
                         u8,
                         "native",
-                        "deblock.vertical-band.native.avx2",
+                        &native,
                         KernelSource::NativeSimd("avx2"),
                         "restore-and-filter",
                         expected,
-                        |out| avx2_u8::band(token, out, STRIDE, FIRST, runs, &LIVE)
+                        |out| {
+                            if VERTICAL {
+                                avx2_u8::band(token, out, stride, first, runs, live);
+                            } else {
+                                avx2_u8::horizontal_run(token, out, stride, first, &edges);
+                            }
+                        }
                     );
                 }
             } else {
                 portable!(u16);
+                #[cfg(target_arch = "x86_64")]
+                if !VERTICAL && let Some(token) = backend.avx2_token() {
+                    register!(
+                        u16,
+                        "native",
+                        &native,
+                        KernelSource::NativeSimd("avx2"),
+                        "restore-and-filter",
+                        expected,
+                        |out| horizontal_words_avx2(token, out, stride, first, runs, max as i16)
+                    );
+                }
             }
         }
     }

@@ -363,15 +363,7 @@ pub fn deblock_horizontal_edges_with<T: ReconSample>(
     } else if let Some(samples) = T::u16_slice_mut(samples) {
         #[cfg(target_arch = "x86_64")]
         if let Some(token) = backend.avx2_token() {
-            run_chunks::<u16, false>(
-                samples,
-                stride,
-                first,
-                runs,
-                |samples, stride, at, chunk| {
-                    horizontal_u16_avx2(token, samples, stride, at, chunk, max_sample);
-                },
-            );
+            horizontal_words_avx2(token, samples, stride, first, runs, max_sample);
             return Ok(());
         }
         splot_core::with_simd!(backend, simd => {
@@ -559,6 +551,27 @@ fn run_with_simd<S: Simd, E: EdgeSample, const VERTICAL: bool>(
         runs,
         |samples, stride, at, chunk| {
             portable_chunk::<S, E, VERTICAL>(simd, samples, stride, at, chunk, max_sample, step);
+        },
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn horizontal_words_avx2(
+    token: fearless_simd::Avx2,
+    samples: &mut [u16],
+    stride: usize,
+    first: usize,
+    runs: (&[DeblockEdge], usize, usize),
+    max_sample: i16,
+) {
+    run_chunks::<u16, false>(
+        samples,
+        stride,
+        first,
+        runs,
+        |samples, stride, at, chunk| {
+            horizontal_u16_avx2(token, samples, stride, at, chunk, max_sample);
         },
     );
 }
