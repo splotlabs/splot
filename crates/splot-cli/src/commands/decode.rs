@@ -684,9 +684,21 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
         target,
         DecodeOutputTarget::Y4m { path } | DecodeOutputTarget::Raw { path } if is_stdout_path(path)
     );
+    #[cfg(feature = "kernel-trace")]
+    let trace = std::env::var_os("SPLOT_GDF_TRACE")
+        .map(|path| splot_decode::kernel_trace::GdfTrace::start().map(|capture| (path, capture)))
+        .transpose()?;
     let Some(report) =
         decode_to_target(&context, &target, input, &args.input, &options, args.json)?
     else {
+        #[cfg(feature = "kernel-trace")]
+        if let Some((path, capture)) = trace {
+            drop(context);
+            let path = Path::new(&path);
+            let file = File::create_new(path)
+                .with_context(|| format!("failed to create GDF trace {}", path.display()))?;
+            capture.write(BufWriter::new(file))?;
+        }
         return Ok(ExitCode::SUCCESS);
     };
     if args.json {

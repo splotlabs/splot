@@ -658,10 +658,12 @@ fn slot_rows_with<W: WindowRows, R: RowSink>(
     });
     let flat = range == 0;
     if flat && params.keeps_flat && (classes >> 2).simd_eq(i32x8::splat(simd, 0)).all_true() {
+        trace_gdf_path!(InLane, "flat-keep");
         sink.keep(simd);
         return;
     }
     if flat {
+        trace_gdf_path!(InLane, "flat");
         let bias = &params.bias;
         let init = [
             unpack_blocks(simd, i32x8::splat(simd, bias[0])),
@@ -681,7 +683,8 @@ fn slot_rows_with<W: WindowRows, R: RowSink>(
     );
     let clipped = params.slot.mixed_groups;
     macro_rules! rows {
-        ($tier:ident, $swap_transpose:literal) => {{
+        ($tier:ident, $swap_transpose:literal, $path:literal) => {{
+            trace_gdf_path!(InLane, $path);
             let pos = row_index::<W, 0, $tier, $swap_transpose>(
                 simd, window, &masks, &gradient, clipped, params,
             );
@@ -693,11 +696,11 @@ fn slot_rows_with<W: WindowRows, R: RowSink>(
         }};
     }
     match (range == ROUGH, masks.0.simd_eq(zero).all_true()) {
-        (false, _) if range <= params.slot.linear_bound => rows!(LINEAR, true),
-        (false, true) => rows!(MIXED, false),
-        (false, false) => rows!(MIXED, true),
-        (true, true) => rows!(CLIPPED, false),
-        (true, false) => rows!(CLIPPED, true),
+        (false, _) if range <= params.slot.linear_bound => rows!(LINEAR, true, "linear"),
+        (false, true) => rows!(MIXED, false, "mixed-no-transpose"),
+        (false, false) => rows!(MIXED, true, "mixed"),
+        (true, true) => rows!(CLIPPED, false, "clipped-no-transpose"),
+        (true, false) => rows!(CLIPPED, true, "clipped"),
     }
 }
 

@@ -16,6 +16,7 @@ publish.workspace = true
 default = []
 block-evidence = ["splot-core/entropy-observation"]
 fuzzing = []
+kernel-trace = []
 
 [[test]]
 name = "block_evidence"

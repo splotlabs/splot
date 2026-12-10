@@ -19,6 +19,9 @@ workspace = true
 name = "splot"
 path = "src/main.rs"
 
+[features]
+kernel-trace = ["splot-decode/kernel-trace"]
+
 [dependencies]
 splot-core.workspace = true
 splot-decode.workspace = true

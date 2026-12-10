@@ -15,6 +15,16 @@ use splot_recon::math::round2_signed_i32;
 #[cfg(test)]
 use crate::Result;
 
+macro_rules! trace_gdf_path {
+    ($implementation:ident, $path:expr) => {
+        #[cfg(feature = "kernel-trace")]
+        crate::kernel_trace::select_gdf_path(
+            crate::kernel_trace::RowKernel::$implementation,
+            $path,
+        );
+    };
+}
+
 #[cfg(target_arch = "x86_64")]
 #[path = "gdf_inlane.rs"]
 mod inlane;
@@ -497,7 +507,8 @@ fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
         };
         let mut pos = [[0; 16]; 2];
         macro_rules! halves {
-            ($clip:literal, $comb:literal, $sums:expr) => {{
+            ($clip:literal, $comb:literal, $sums:expr, $path:literal) => {{
+                trace_gdf_path!(Fearless, $path);
                 let state = (&mut pos, params);
                 rough_half::<S, W, 0, $clip, $comb>(
                     simd,
@@ -518,13 +529,14 @@ fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
         }
         match (clipped != 0, range > LINEAR_RANGE) {
             _ if range == 0 => {
+                trace_gdf_path!(Fearless, "flat");
                 for half in 0..2 {
                     let first = rough_index(simd, init(half, &sums), parity[half], params);
                     first.store_slice(&mut pos[0][8 * half..8 * half + 8]);
                 }
                 pos[1] = pos[0];
             }
-            (true, true) => halves!(true, true, &sums),
+            (true, true) => halves!(true, true, &sums, "combined-clipped"),
             (true, false) => {
                 let offsets = ((classes & 3) * 0x0404_0404 + 0x0302_0100).bitcast::<u8x32<S>>();
                 let sums = core::array::from_fn(|sum| {
@@ -532,10 +544,10 @@ fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
                     let offset = simd.swizzle_dyn_within_blocks_u8x32(table, offsets);
                     sums[sum] + offset.bitcast::<i32x8<S>>()
                 });
-                halves!(true, false, &sums);
+                halves!(true, false, &sums, "linear-clipped");
             }
-            (false, true) => halves!(false, true, &sums),
-            (false, false) => halves!(false, false, &sums),
+            (false, true) => halves!(false, true, &sums, "combined"),
+            (false, false) => halves!(false, false, &sums, "linear"),
         }
         sink.row(simd, 0, &pos[0], block);
         sink.row(simd, 1, &pos[1], block);
@@ -662,6 +674,7 @@ fn sym_rows_with<S: Simd, W: WindowRows, R: RowSink>(
         simd.reduce_max_u16x16(high) - simd.reduce_min_u16x16(low)
     });
     if range == 0 && params.keeps_flat && (classes >> 2).simd_eq(i32x8::splat(simd, 0)).all_true() {
+        trace_gdf_path!(Fearless, "flat-keep");
         let mut sink = sink;
         sink.keep(simd);
         return;
@@ -830,6 +843,8 @@ pub(super) fn sym_rows_narrow<O: GdfSample>(
         block,
         params,
     );
+    #[cfg(feature = "kernel-trace")]
+    record_row(backend, block, width, lane_classes.map(|class| class.0));
     top.copy_from_slice(&output[0][..width]);
     bottom.copy_from_slice(&output[1][..width]);
     Some(())
@@ -1206,6 +1221,8 @@ fn filter_run_with<S: Simd, P: RowPairs<S>, O: GdfSample>(
                 classes,
                 (block, &params.sym),
             );
+            #[cfg(feature = "kernel-trace")]
+            record_row(backend, block, 16, classes.to_array());
         }
         let start = (2 * row_pair * block.base_stride).checked_add(block.x)?;
         let (top, bottom) = output
@@ -1232,6 +1249,35 @@ fn filter_run_with<S: Simd, P: RowPairs<S>, O: GdfSample>(
         }
     }
     Some(())
+}
+
+#[cfg(feature = "kernel-trace")]
+fn record_row(
+    backend: splot_core::simd::SimdBackend,
+    block: &GdfBlock,
+    width: usize,
+    classes: [i32; 8],
+) {
+    use crate::kernel_trace::Row;
+    let narrow = width < 16;
+    crate::kernel_trace::record_gdf_row(
+        backend.kind(),
+        Row {
+            bit_depth: block.bit_depth.bits(),
+            width,
+            source_stride: if narrow { 28 } else { TILE_STRIDE },
+            output_stride: if narrow {
+                16
+            } else {
+                ClassScratch::error_row(block.width)
+            },
+            plane_stride: block.base_stride,
+            uniform: classes.iter().all(|c| c & 3 == classes[0] & 3),
+            ref_dst_idx: block.ref_dst_idx,
+            qp_idx: block.qp_idx,
+            pix_scale: block.pix_scale,
+        },
+    );
 }
 
 #[cfg(test)]

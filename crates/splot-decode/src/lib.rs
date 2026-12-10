@@ -60,6 +60,8 @@ mod filters;
 #[path = "../../../fuzz/decode_tile_payload_harness.rs"]
 pub mod fuzzing;
 pub mod hash_report;
+#[cfg(feature = "kernel-trace")]
+pub mod kernel_trace;
 mod output;
 mod pipeline;
 #[doc(hidden)]
