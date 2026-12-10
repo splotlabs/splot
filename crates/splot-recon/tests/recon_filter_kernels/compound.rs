@@ -156,7 +156,7 @@ pub(super) fn run<T: ReconSample>(
                         byte_preds,
                         &supplied,
                         (w, h),
-                    ))
+                    ));
                 }
                 (false, Weight::Mask) => {
                     check!("blend_mask_wide_with", |out, _mask| blend_mask_wide_with(
@@ -167,7 +167,7 @@ pub(super) fn run<T: ReconSample>(
                         &supplied,
                         (w, h),
                         depth,
-                    ))
+                    ));
                 }
                 (true, Weight::Diff(_)) => check!("blend_diff_weighted_u8_with", |out, mask| {
                     blend_diff_weighted_u8_with(
@@ -178,7 +178,7 @@ pub(super) fn run<T: ReconSample>(
                         (w, h),
                         invert,
                         mask,
-                    )
+                    );
                 }),
                 (false, Weight::Diff(_)) => check!("blend_diff_weighted_wide_with", |out, mask| {
                     blend_diff_weighted_wide_with(
@@ -189,7 +189,7 @@ pub(super) fn run<T: ReconSample>(
                         (w, h),
                         (invert, depth),
                         mask,
-                    )
+                    );
                 }),
             }
         }
