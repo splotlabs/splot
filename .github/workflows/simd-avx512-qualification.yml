@@ -2,8 +2,11 @@
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 name: Native x86 kernel qualification
-run-name: Native x86 qualification ${{ inputs.revision }}
+run-name: Native x86 encoder SAD row qualification
 on:
+  push:
+    branches: [codex/2363-x86-sad-audit]
+    paths: [.github/workflows/simd-avx512-qualification.yml]
   workflow_dispatch:
     inputs:
       revision:
@@ -37,13 +40,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.revision }}
+          ref: ${{ inputs.revision || 'f3d0f4b85fb5692b208c365744d0dc47847e4d4a' }}
           persist-credentials: false
       - run: |
           lscpu
           rustup show active-toolchain || rustup toolchain install
       - name: Save and verify the native catalog
-        if: inputs.comparisons == '' && !inputs.groups
+        if: github.event_name == 'workflow_dispatch' && inputs.comparisons == '' && !inputs.groups
         shell: python
         env:
           AUDIT_REVISION: ${{ inputs.revision }}
@@ -246,15 +249,20 @@ jobs:
               (out / 'failures.json').write_text(json.dumps(failed, indent=2) + '\n')
               raise SystemExit(f'Failed {len(failed)} exact checks or required groups.')
       - name: Verify and compare exact kernels
-        if: always() && inputs.comparisons != '' && (!inputs.groups || matrix.floor == 'project')
+        if: github.event_name == 'push' || (inputs.comparisons != '' && (!inputs.groups || matrix.floor == 'project'))
         shell: python
         env:
-          AUDIT_REVISION: ${{ inputs.revision }}
+          AUDIT_REVISION: ${{ inputs.revision || 'f3d0f4b85fb5692b208c365744d0dc47847e4d4a' }}
           AUDIT_SUITE: ${{ inputs.suite }}
-          AUDIT_COMPARISONS: ${{ inputs.comparisons }}
+          AUDIT_COMPARISONS: >-
+            ${{ inputs.comparisons || '{"project":[
+            ["splot_encode","encode/8/sad_row/8/5-candidates/by-block","auto","encode/8/sad_row/8/5-candidates/candidates","auto"],
+            ["splot_encode","encode/8/sad_row/8/17-candidates/by-block","auto","encode/8/sad_row/8/17-candidates/candidates","auto"],
+            ["splot_encode","encode/10/sad_row/8/5-candidates/by-block","auto","encode/10/sad_row/8/5-candidates/candidates","auto"],
+            ["splot_encode","encode/10/sad_row/8/17-candidates/by-block","auto","encode/10/sad_row/8/17-candidates/candidates","auto"]]}' }}
           AUDIT_FLOOR: ${{ matrix.floor }}
           AUDIT_GROUPS: ${{ inputs.groups }}
-          AUDIT_SCREEN: ${{ inputs.screen }}
+          AUDIT_SCREEN: ${{ inputs.screen || github.event_name == 'push' }}
           RUST_MIN_STACK: '16777216'
         run: |
           import hashlib, importlib.util, json, os, pathlib, re, subprocess, sys
