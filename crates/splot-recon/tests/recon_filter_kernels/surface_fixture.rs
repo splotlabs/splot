@@ -4,6 +4,9 @@
 use super::{
     AtlasSample, BitDepth, ResolvedBackend, black_box, check_output, kernel_timing, prime_output,
 };
+#[path = "../../src/atlas_nearest_route.rs"]
+mod geometry;
+use geometry::{NearestRoute, nearest_route};
 use kernel_timing::{Fixture, checked_case, fingerprint, selected_case};
 
 #[expect(
@@ -66,7 +69,12 @@ pub(super) fn nearest<T: AtlasSample>(
     }
     let row = &source[source_offset..];
     let source_width = row.len() as u64;
-    let implementation = splot_recon::atlas_nearest_route(source_width as u32, width, step);
+    let implementation = match nearest_route(source_width as u32, width, step) {
+        NearestRoute::Copy => "atlas.nearest.native-copy",
+        NearestRoute::Unzip => "atlas.nearest.unzip",
+        NearestRoute::Shuffle => "atlas.nearest.shuffle",
+        NearestRoute::Gather => "atlas.nearest.gather-shuffle",
+    };
     let expected: Vec<_> = (0..count)
         .map(|i| {
             let x = u64::from(first) + i as u64 * u64::from(step);

@@ -8,6 +8,10 @@ use splot_core::simd::SimdBackend;
 
 use crate::{ReconError, ReconSample, Result, intra_dc_math::IntraLaneSample};
 
+#[path = "atlas_nearest_route.rs"]
+mod geometry;
+use geometry::{NearestRoute, nearest_route};
+
 /// Samples from the visible part of an alpha plane row.
 #[derive(Clone, Copy, Debug)]
 pub enum AtlasAlphaRow<'a> {
@@ -15,47 +19,6 @@ pub enum AtlasAlphaRow<'a> {
     Eight(&'a [u8]),
     /// Ten-bit samples in the low ten bits of each word.
     Ten(&'a [u16]),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NearestRoute {
-    Copy,
-    Unzip,
-    Shuffle,
-    Gather,
-}
-
-#[inline]
-fn nearest_route(source: u32, width: u32, step: u32) -> NearestRoute {
-    if width == source {
-        return if step == 1 {
-            NearestRoute::Copy
-        } else {
-            NearestRoute::Unzip
-        };
-    }
-    if u64::from(step) * u64::from(source) <= u64::from(width) {
-        NearestRoute::Shuffle
-    } else {
-        NearestRoute::Gather
-    }
-}
-
-#[cfg(feature = "test-oracle")]
-/// Reports the nearest-row body selected by the production geometry.
-pub fn atlas_nearest_route(source: u32, width: u32, step: u32) -> &'static str {
-    match nearest_route(source, width, step) {
-        NearestRoute::Copy => "atlas.nearest.native-copy",
-        NearestRoute::Unzip => "atlas.nearest.unzip",
-        NearestRoute::Shuffle => {
-            if (8 * u64::from(step) * u64::from(source)).is_multiple_of(u64::from(width)) {
-                "atlas.nearest.fixed-shuffle"
-            } else {
-                "atlas.nearest.phase-shuffle"
-            }
-        }
-        NearestRoute::Gather => "atlas.nearest.gather-shuffle",
-    }
 }
 
 /// Decoded samples that support atlas composition.

@@ -378,7 +378,7 @@ mod tests {
                         let want: u32 = values
                             .iter()
                             .step_by(1 + usize::from(every_second))
-                            .map(|&v| u32::from(v as u16))
+                            .map(|&v| u32::try_from(v).unwrap())
                             .sum();
                         assert_eq!(got, want);
                     },
@@ -388,7 +388,7 @@ mod tests {
 
         for len in [17, 1919] {
             let words: Vec<u16> = (0..len).map(|i| ((i * 193 + 37) & 1023) as u16).collect();
-            let signed: Vec<i16> = words.iter().map(|&v| v as i16 - 512).collect();
+            let signed: Vec<i16> = words.iter().map(|&v| v as i16).collect();
             let bytes: Vec<u8> = words.iter().map(|&v| v as u8).collect();
             sample_sum(
                 &words,

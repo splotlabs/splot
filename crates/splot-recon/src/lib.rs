@@ -37,9 +37,6 @@ mod kernel_backend;
 #[path = "../../../tests/perf/kernel_timing.rs"]
 mod kernel_timing;
 
-#[cfg(feature = "test-oracle")]
-pub use atlas_blend::atlas_nearest_route;
-
 mod atlas_blend;
 mod blend_mask;
 mod cdef_filter;
