@@ -378,17 +378,8 @@ fn exercise_cells(
 
 #[cfg(target_arch = "aarch64")]
 fn exercise_pair(case: &MotionCase<'_>, t: Neon, blocks: [&Block<'_, u8>; 2], pixels: [&[u16]; 2]) {
-    let [w, h] = case.dimensions;
     let stride = case.stride;
-    let [first, second] = pixels.map(|plane| {
-        guarded(
-            w,
-            h,
-            stride,
-            BYTE_GUARD,
-            plane.iter().map(|&x| u8::try_from(x).unwrap()),
-        )
-    });
+    let [first, second] = pixels.map(|plane| case.pixels(plane));
     let split = first.len() - 1;
     let expected = [first, second].concat();
     let [left, right] = black_box(blocks);
