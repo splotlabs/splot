@@ -11,9 +11,9 @@ use crate::PlaneSlice;
 use core::arch::x86_64::*;
 use fearless_simd::{Avx2, SimdBase, SimdFrom, i16x8, i16x16, i32x4, i32x8, u8x16, u8x32, u16x16};
 
-mod cell;
+pub(in crate::subpel_mc) mod cell;
 
-fn fits<T>(block: &Block<'_, T>) -> bool {
+pub(in crate::subpel_mc) fn fits<T>(block: &Block<'_, T>) -> bool {
     block.w >= 16 || (block.h.is_multiple_of(2) && (block.w == 4 || block.w >= 8))
 }
 
@@ -26,12 +26,16 @@ pub(super) fn predict(t: Avx2, block: &Block<'_, u8>, sink: &mut Sink<'_>) -> bo
     }
 }
 
-pub(super) fn put(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
+#[inline]
+pub(in crate::subpel_mc) fn admits_put_cell(block: &Block<'_, u8>) -> bool {
     let size = block.w;
     let filtered = block.horizontal.is_some() || block.vertical.is_some();
     let narrow = size == 4 && block.horizontal.is_some_and(|taps| taps.count > 2);
-    let cell = block.h == size && (size == 4 || size == 8) && filtered && !narrow;
-    if cell && cell::put(t, block, size, output, stride) {
+    block.h == size && (size == 4 || size == 8) && filtered && !narrow
+}
+
+pub(super) fn put(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
+    if admits_put_cell(block) && cell::put(t, block, block.w, output, stride) {
         return true;
     }
     if fits(block) {
@@ -297,14 +301,19 @@ fearless_simd::kernel!(
 
 fearless_simd::kernel!(
     #[inline]
-    fn put_on(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) {
+    pub(in crate::subpel_mc) fn put_on(
+        t: Avx2,
+        block: &Block<'_, u8>,
+        output: &mut [u8],
+        stride: usize,
+    ) {
         strips(t, block, &mut Put { output, stride });
     }
 );
 
 fearless_simd::kernel!(
     #[inline]
-    fn compound_on(
+    pub(in crate::subpel_mc) fn compound_on(
         t: Avx2,
         blocks: [&Block<'_, u8>; 2],
         forward: i32,

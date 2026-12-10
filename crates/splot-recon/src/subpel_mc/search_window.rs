@@ -126,7 +126,7 @@ pub fn subpel_predict_bilinear_u8_with<T: ReconSample>(
 type PreparedBilinearU8<'a> = (&'a [u8], ([usize; 2], [usize; 2]), [u8; 2]);
 
 #[inline]
-fn prepare_bilinear_u8<'a, T: ReconSample>(
+pub(super) fn prepare_bilinear_u8<'a, T: ReconSample>(
     view: &PlaneSlice<'a, T>,
     params: &SubpelPredictParams,
     output: &[u16],
@@ -441,7 +441,7 @@ pub(super) mod avx2 {
 
     fearless_simd::kernel!(
         #[inline]
-        pub(super) fn block(
+        pub(in crate::subpel_mc) fn block(
             t: Avx2,
             source: &[u8],
             geometry: ([usize; 2], [usize; 2]),
