@@ -442,7 +442,8 @@ impl InverseTransformAdd {
         (dst, stride): (&mut [T], usize),
         scratch: &mut InverseTransformAddScratch,
     ) -> bool {
-        self.fits(dst.len(), stride)
+        coefficients.len() <= self.w() * self.h()
+            && self.fits(dst.len(), stride)
             && self.run_add(
                 backend,
                 self.transform8(dequant, depth),

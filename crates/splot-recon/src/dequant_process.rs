@@ -385,9 +385,10 @@ pub fn qm_weighted_quantizer(q: u32, m: i32) -> u32 {
 /// Computes the scalar dequantization reference for the supplied coefficient prefix.
 ///
 /// # Errors
-/// Returns an error when the quantization matrix does not cover the prefix.
+/// Returns an error on invalid parameters or a short quantization matrix.
 pub fn reference_dequantize(p: &DequantBlockParams, quant: &[i32]) -> Result<Vec<i32>> {
     let (tw, th) = (p.tx_width, p.tx_height);
+    dequant_block_prefix(p, quant.len(), tw.saturating_mul(th))?;
     quant
         .iter()
         .enumerate()

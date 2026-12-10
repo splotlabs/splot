@@ -800,10 +800,7 @@ mod wide_tests;
 /// Computes the secondary transform with scalar sums and the original tables.
 ///
 /// # Errors
-/// Returns an error if the scan rejects the shape.
-///
-/// # Panics
-/// Panics if the fixture does not supply valid parameters and a full block.
+/// Returns an error on invalid parameters, geometry, or storage.
 #[expect(clippy::many_single_char_names)]
 pub fn reference_secondary_transform(
     dequant: &mut [i32],
@@ -815,16 +812,16 @@ pub fn reference_secondary_transform(
     } else {
         (IST_4X4_WIDTH, 2u32, 4usize)
     };
-    let scan = crate::coefficient_scan::coefficient_scan_slice(p.w, p.h, p.primary_scan_class)?;
-    let coefs: Vec<i64> = scan[..p.n]
+    let (scan, bound) = validated(p, dequant.len(), dequant.len())?;
+    let prefix = scan.get(..p.n).ok_or(ReconError::InvalidParameter {
+        context: "SecondaryTransformInvalidParams",
+    })?;
+    let coefs: Vec<i64> = prefix
         .iter()
         .map(|&pos| i64::from(dequant[pos as usize]))
         .collect();
     dequant.fill(0);
-    let (stx, bound) = (
-        p.sec_tx_type - 1,
-        1i64 << (u32::from(p.bit_depth.bits()) + 7),
-    );
+    let (stx, bound) = (p.sec_tx_type - 1, i64::from(bound));
     for i in 0..kw {
         let t: i64 = coefs
             .iter()

@@ -528,3 +528,64 @@ pub(super) fn extra_cases(selection: Selection) {
         }
     }
 }
+
+#[test]
+fn invalid_transform_fixture_inputs_return_errors() {
+    let backend = selected_backend().backend();
+    let depth = BitDepth::Eight;
+    let mut dst = [165u8; 16];
+    let mut scratch = [[0; 1024]; 2];
+    let add = InverseTransformAdd::new(0, 2, 2, false).unwrap();
+    assert!(!add.add_shared_for_fixture(
+        backend,
+        &[1; 17],
+        (None, depth),
+        (&mut dst, 4),
+        &mut scratch
+    ));
+    assert_eq!(dst, [165; 16]);
+
+    let outer = InverseTransform2dOuter::resolve(0, 2, 2, false, false, depth, None).unwrap();
+    assert!(
+        transform_oracle::outer(
+            &InverseTransform2dOuter {
+                log2_width: 63,
+                ..outer
+            },
+            &[1]
+        )
+        .is_err()
+    );
+
+    let params = DequantBlockParams {
+        dc_quant: 192,
+        ac_quant: 224,
+        tx_width: 0,
+        tx_height: 4,
+        dq_denom: 4,
+        bit_depth: depth,
+        qm: Some(QmDequant {
+            seg_level: 0,
+            plane_is_chroma: false,
+            qm_offset: 0,
+            user: None,
+        }),
+    };
+    assert!(transform_oracle::reference_dequantize(&params, &[1]).is_err());
+
+    let secondary = SecondaryInverseTransform {
+        w: 4,
+        h: 4,
+        n: 17,
+        kernel: 0,
+        sec_tx_type: 1,
+        primary_scan_class: TransformClass::TwoD,
+        transpose: false,
+        bit_depth: depth,
+    };
+    let mut coefficients = [7; 16];
+    assert!(
+        transform_oracle::reference_secondary_transform(&mut coefficients, &secondary).is_err()
+    );
+    assert_eq!(coefficients, [7; 16]);
+}

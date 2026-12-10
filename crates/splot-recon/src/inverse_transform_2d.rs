@@ -222,9 +222,7 @@ fn transpose_4x4<S: Simd>(simd: S, [r0, r1, r2, r3]: [i32x4<S>; 4]) -> [i32x4<S>
 }
 
 #[cfg(any(test, feature = "test-oracle"))]
-use crate::inverse_transform::{
-    inverse_identity_transform, inverse_transform_1d, inverse_walsh_hadamard,
-};
+use crate::inverse_transform::{inverse_identity_transform, inverse_walsh_hadamard};
 
 #[cfg(any(test, feature = "test-oracle"))]
 #[expect(clippy::too_many_arguments)]
@@ -255,14 +253,75 @@ fn run_1d(
             inverse_identity_transform(src, scale, shift, col_tx, bit_depth, out)
         }
         InverseTransform2dDim::Kernel(t) => {
-            inverse_transform_1d(src, t, shift, col_tx, bit_depth, out)
+            reference_matrix_pass(src, out, t, (shift, col_tx, bit_depth))
         }
     }
 }
 
 #[cfg(any(test, feature = "test-oracle"))]
+fn reference_matrix_pass(
+    src: &[i32],
+    out: &mut [i32],
+    tx: InverseTransform1dType,
+    shift: (u8, bool, BitDepth),
+) -> Result<()> {
+    use InverseTransform1dType::{Adst, Dct, Ddtx, Fddt, Fdst};
+    use splot_tables::tables::transform_1d::*;
+
+    match (src.len(), tx) {
+        (4, Dct) => reference_matrix(src, out, &DCT_KERNEL4, false, shift),
+        (4, Adst) => reference_matrix(src, out, &ADST_KERNEL4, false, shift),
+        (4, Fdst | Ddtx | Fddt) => reference_matrix(src, out, &FDST_KERNEL4, false, shift),
+        (8, Dct) => reference_matrix(src, out, &DCT_KERNEL8, false, shift),
+        (8, Adst) => reference_matrix(src, out, &ADST_KERNEL8, false, shift),
+        (8, Fdst) => reference_matrix(src, out, &FDST_KERNEL8, false, shift),
+        (8, Ddtx | Fddt) => reference_matrix(src, out, &DDTX_KERNEL8, tx == Fddt, shift),
+        (16, Dct) => reference_matrix(src, out, &DCT_KERNEL16, false, shift),
+        (16, Adst) => reference_matrix(src, out, &ADST_KERNEL16, false, shift),
+        (16, Fdst) => reference_matrix(src, out, &FDST_KERNEL16, false, shift),
+        (16, Ddtx | Fddt) => reference_matrix(src, out, &DDTX_KERNEL16, tx == Fddt, shift),
+        (32, _) => reference_matrix(src, out, &DCT_KERNEL32, false, shift),
+        _ => {
+            return Err(ReconError::InvalidParameter {
+                context: "InvalidInverseTransformSize",
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "test-oracle"))]
+fn reference_matrix<const N: usize>(
+    src: &[i32],
+    out: &mut [i32],
+    matrix: &[[i32; N]; N],
+    reversed: bool,
+    (shift, col_pass, depth): (u8, bool, BitDepth),
+) {
+    let input_bound = 1 << (depth.bits() + 7);
+    let output_bound = if col_pass {
+        1 << depth.bits()
+    } else {
+        i64::from(input_bound)
+    };
+    let shift = shift.min(31);
+    let rounding = if shift == 0 { 0 } else { 1i64 << (shift - 1) };
+    for (column, dst) in out.iter_mut().take(N).enumerate() {
+        let col = if reversed { N - 1 - column } else { column };
+        let sum: i64 = src
+            .iter()
+            .zip(matrix)
+            .map(|(&input, row)| {
+                i64::from(input.clamp(-input_bound, input_bound - 1)) * i64::from(row[col])
+            })
+            .sum();
+        *dst = ((sum + rounding) >> shift).clamp(-output_bound, output_bound - 1) as i32;
+    }
+}
+
+#[cfg(any(test, feature = "test-oracle"))]
 fn round2_2896(x: i32) -> i32 {
-    (x * 2896 + (1 << 11)) >> 12
+    x.wrapping_mul(2896).wrapping_add(1 << 11) >> 12
 }
 
 #[cfg(any(test, feature = "test-oracle"))]
