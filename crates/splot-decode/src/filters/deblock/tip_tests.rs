@@ -103,3 +103,22 @@ fn tip_deblocking_runs_match_per_edge_filter() {
     tip_runs_match_per_edge_filter::<u8>(BitDepth::Eight);
     tip_runs_match_per_edge_filter::<u16>(BitDepth::Ten);
 }
+
+#[test]
+fn tip_chroma_threshold_uses_the_unclipped_quantizer_sum() {
+    for (depth, max_q, q_thr, side_at_max_q, side_at_max_q_plus_eight, side_at_table_end) in [
+        (BitDepth::Eight, 255, 120, 40, 43, 52),
+        (BitDepth::Ten, 303, 480, 160, 170, 210),
+    ] {
+        assert_eq!(tip_strength(max_q, 0, depth), (q_thr, side_at_max_q));
+        assert_eq!(
+            tip_strength(max_q, 8, depth),
+            (q_thr, side_at_max_q_plus_eight)
+        );
+        assert_eq!(tip_strength(5, -9, depth), (0, 0));
+        assert_eq!(
+            tip_strength(u32::MAX, i32::MAX, depth),
+            (q_thr, side_at_table_end)
+        );
+    }
+}
