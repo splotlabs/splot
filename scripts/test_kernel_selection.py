@@ -263,6 +263,35 @@ class KernelAlternativesTest(unittest.TestCase):
             "implementation_isa": "neon", "production_dispatch": False, "case_count": 3,
         })
 
+    def test_implementation_filter_lists_each_matching_case_live_and_offline(self):
+        main = runpy.run_path(str(ROOT / "scripts/kernel-suite.py"))["main"]
+        body = "subpel.byte.neon.sdot"
+        rows = [
+            catalog_case("put/16x16", body), catalog_case("compound/16x16", body),
+            catalog_case("put/16x8", body), catalog_case("other/16x16", body + ".extra"),
+            catalog_case("other-suite/16x16", body, suite="splot_core"),
+        ]
+
+        def discover(binary, suite, test, env, root, mode):
+            return [r for r in rows if r["suite"] == suite and env["SPLOT_KERNEL"] in r["selector"]]
+
+        for offline in (False, True):
+            with self.subTest(offline=offline):
+                args = ["kernel-suite.py", "list", "--implementation", body, "--suite", "splot_recon",
+                        "--case", "16x16", "--json"]
+                if offline:
+                    args.extend(["--catalog", "cases.json"])
+                output = io.StringIO()
+                with (patch.object(sys, "argv", args), patch("subprocess.check_output"),
+                      patch.dict(main.__globals__, run_suite=discover,
+                                 executables=lambda _, suites: dict.fromkeys(suites, "test")),
+                      patch("kernel_catalog.read_catalogs", return_value=[dict(r, producer={}) for r in rows]),
+                      contextlib.redirect_stdout(output)):
+                    main()
+                records = list(map(json.loads, output.getvalue().splitlines()))
+                self.assertEqual([(r["case"] if offline else r)["selector"] for r in records],
+                                 ["put/16x16", "compound/16x16"])
+
     def test_group_verification_rejects_a_source_change_after_listing(self):
         main = runpy.run_path(str(ROOT / "scripts/kernel-suite.py"))["main"]
         args = ["kernel-suite.py", "verify", "--suite", "splot_recon", "--case", "target"]

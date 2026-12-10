@@ -100,11 +100,14 @@ def main():
     views = parser.add_mutually_exclusive_group()
     views.add_argument("--alternatives", action="store_true", help="group comparable implementations in list output")
     views.add_argument("--implementations", action="store_true", help="list implementation IDs and examples with parity checks")
+    views.add_argument("--implementation", metavar="ID", help="list every case with this exact implementation ID")
     catalogs = parser.add_mutually_exclusive_group()
     catalogs.add_argument("--snapshot", action="store_true", help="export discovery with native build provenance")
     catalogs.add_argument("--catalog", type=Path, action="append", help="list saved snapshots offline; repeat to join")
     args = parser.parse_args()
     grouped = args.alternatives or args.implementations
+    if args.implementation is not None and args.mode != "list":
+        parser.error("Use --implementation with list.")
     if grouped and (args.mode != "list" or args.selection or args.snapshot):
         parser.error("Use --alternatives or --implementations with list, without --selection or --snapshot.")
     if args.selection and (args.case or args.exact):
@@ -115,8 +118,11 @@ def main():
         if args.mode != "list" or args.selection or args.binaries:
             parser.error("Use --snapshot and --catalog with list, without --selection or --binaries.")
 
+    def matches_id(row):
+        return args.implementation is None or row["implementation"] == args.implementation
+
     def matches(row):
-        return (not args.suite or row["suite"] == args.suite) and (
+        return matches_id(row) and (not args.suite or row["suite"] == args.suite) and (
             row["selector"] == args.case if args.exact else args.case in row["selector"]
         )
 
@@ -213,7 +219,8 @@ def main():
             }
             return run_suite(binaries[case.suite], case.suite, case.test, exact_env, root, mode, exact_test=True)
 
-        for row in select_rows(selected, args.mode, read_selected_case, discovered=discovered):
+        rows = select_rows(selected, args.mode, read_selected_case, discovered=discovered)
+        for row in filter(matches_id, rows):
             print(json.dumps(row) if args.json else text_row(row), flush=True)
         return
     labels = set()
@@ -225,6 +232,7 @@ def main():
         rows = run_suite(binary, target, test, env, root, args.mode)
         if not args.case and not rows:
             raise SystemExit(f"{target}: no kernel labels reported")
+        rows = filter(matches_id, rows)
         if grouped or args.snapshot:
             catalog.extend(rows)
             continue
@@ -243,7 +251,7 @@ def main():
     if grouped:
         show_groups(catalog)
         return
-    if not labels:
+    if not labels and args.implementation is None:
         raise SystemExit(f"No kernel labels matched {args.case!r}")
 
 

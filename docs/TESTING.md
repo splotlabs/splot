@@ -33,7 +33,7 @@ locally. CI runs registered fuzz-target smoke jobs separately.
 
 ## Isolated SIMD kernels
 
-List implementations and their case counts. For a saved entry, use its host, build flags, Cargo profile, and requested SIMD policy.
+Use `list --implementation ID` to see every matching selector. Reproduce saved results with the same host, build flags, profile, and SIMD policy.
 
 ```sh
 export SPLOT_SIMD=auto
