@@ -131,7 +131,7 @@ pub(super) fn register(depth: BitDepth, source: &[u16]) {
 
 fn feature_case(
     depth: BitDepth,
-    name: &str,
+    name: &'static str,
     suffix: &str,
     rows: &[&[u16]],
     oracle: impl Fn(&mut Vec<i32>),

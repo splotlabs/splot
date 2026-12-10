@@ -56,6 +56,7 @@ impl<'a> From<&'a str> for Implementation<'a> {
 
 pub(in crate::kernels) struct Workload<F> {
     id: String,
+    operation: &'static str,
     descriptor: String,
     input_fingerprint: LazyCell<u64, F>,
 }
@@ -64,13 +65,14 @@ impl<F: FnOnce() -> u64> Workload<F> {
     pub(in crate::kernels) fn new(
         depth: BitDepth,
         name: &str,
-        operation: &str,
+        operation: &'static str,
         fields: Arguments<'_>,
         digest: F,
     ) -> Self {
         let depth = depth.bits();
         Self {
             id: format!("encode/{depth}/{name}"),
+            operation,
             descriptor: format!(
                 r#"{{"version":1,"parity":true,"bit_depth":{depth},"operation":"{operation}","cache_mode":"repeated",{fields}}}"#
             ),
@@ -159,9 +161,10 @@ impl<F: FnOnce() -> u64> Workload<F> {
         simd: impl Fn(&mut S) -> R,
     ) {
         let implementation = implementation.into();
+        let reference_id = format!("scalar-reference.{}", self.operation);
         let reference = Implementation {
             boundary: implementation.boundary,
-            ..Implementation::new("scalar-reference", KernelSource::Reference)
+            ..Implementation::new(&reference_id, KernelSource::Reference)
         };
         self.variant("simd", implementation, &initial, &simd, &scalar);
         self.variant("reference", reference, &initial, &scalar, &simd);
