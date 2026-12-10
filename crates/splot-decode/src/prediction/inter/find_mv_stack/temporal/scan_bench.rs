@@ -170,7 +170,7 @@ fn chunk_case<S: Simd, const TRACKED: bool>(
     let tracked = TRACKED;
     let suffix = if count == CHUNK { "" } else { "/partial" };
     let label = format!("temporal/chunk/step{step}/tracked={tracked}{suffix}");
-    let band = tracked.then_some(BandGeometry {
+    let band = BandGeometry {
         row_base: 0,
         width8: WIDTH,
         height8: HEIGHT,
@@ -178,7 +178,7 @@ fn chunk_case<S: Simd, const TRACKED: bool>(
         unit_size8: 8,
         col_offset8: if step == 1 { 4 } else { 8 },
         reference_count: 4,
-    });
+    };
     let geometry = LaneGeometry::new(
         step,
         8,
@@ -188,7 +188,7 @@ fn chunk_case<S: Simd, const TRACKED: bool>(
             height8: HEIGHT,
             row_base: 0,
         },
-        band,
+        tracked.then_some(band),
         tracked,
     )
     .unwrap();
@@ -237,97 +237,22 @@ fn chunk_case<S: Simd, const TRACKED: bool>(
             )
         },
         |lanes, walk| {
-            let mut expected_walk = 0;
-            for (i, &sample) in stored.iter().step_by(step).enumerate() {
-                let input = TemporalMotionCell::load(sample);
-                let x = 32 + i * step;
-                let mv = uncompress_tmvp_mv(input.mvs[0]);
-                let (projected, position) = match input.ref_indices[0] {
-                    reference @ (0 | 1) => {
-                        let p = project_tmvp_mv(mv, 2, if reference == 0 { 6 } else { 3 });
-                        (
-                            p,
-                            sampled_temporal_position(8, x, p, step, 8, (WIDTH, HEIGHT)),
-                        )
-                    }
-                    _ => (MotionVector::ZERO, None),
-                };
-                let intersect = tracked && input.ref_indices[0] <= 2 && x < WIDTH;
-                if position.is_none() && !intersect {
-                    continue;
-                }
-                expected_walk |= 1u64 << i;
-                let lane = |field: usize| lanes.ints[field].as_flattened()[i];
-                assert_eq!((lane(MV), lane(MV + 1)), (mv.row, mv.col), "{label} MV {i}");
-                assert_eq!(
-                    lanes.refs.as_flattened()[i],
-                    input.ref_indices[0],
-                    "{label} reference {i}"
-                );
-                if let Some((py, px)) = position {
-                    assert_eq!(
-                        lane(OUTPUT_CELL) as usize,
-                        py * WIDTH + px,
-                        "{label} output {i}"
-                    );
-                    if tracked {
-                        assert_eq!(
-                            (lane(PROJECTED), lane(PROJECTED + 1)),
-                            (projected.row, projected.col),
-                            "{label} projection {i}"
-                        );
-                        assert_eq!(
-                            (lane(POSITION), lane(POSITION + 1)),
-                            (py as i32, px as i32),
-                            "{label} position {i}"
-                        );
-                        assert_eq!(
-                            lane(TRAJECTORY_CELL) as usize,
-                            py * WIDTH + px,
-                            "{label} trajectory {i}"
-                        );
-                    }
-                }
-                if tracked {
-                    let bits = lanes.bits.as_flattened()[i];
-                    assert_eq!(
-                        bits & PROJECT != 0,
-                        position.is_some(),
-                        "{label} projects {i}"
-                    );
-                    assert_eq!(bits & INTERSECT != 0, intersect, "{label} intersects {i}");
-                    assert_eq!(
-                        bits & OBSERVE != 0,
-                        position.is_some() && x < WIDTH,
-                        "{label} observation {i}"
-                    );
-                    let end = super::super::project_no_constraint(8, mv.row, HEIGHT)
-                        .zip(super::super::project_no_constraint(x, mv.col, WIDTH))
-                        .map(|(y, x)| (y & !(step - 1), x & !(step - 1)));
-                    if let Some((ey, ex)) = end {
-                        assert_eq!(
-                            lane(END_CELL) as usize,
-                            ey * WIDTH + ex,
-                            "{label} end cell {i}"
-                        );
-                    }
-                    assert_eq!(
-                        bits & REVERSE != 0,
-                        end.is_some_and(|(ey, _)| ey / 8 == 1),
-                        "{label} reverse {i}"
-                    );
-                    if let Some((py, px)) = position {
-                        let pad = if step == 1 { 4 } else { 8 };
-                        let (top, left) = (py & !7, px & !7);
-                        let publish = end.is_some_and(|(ey, ex)| {
-                            (top..top + 8).contains(&ey)
-                                && (left.saturating_sub(pad)..left + 8 + pad).contains(&ex)
-                        });
-                        assert_eq!(bits & END_WRITE != 0, publish, "{label} end write {i}");
-                    }
-                }
-            }
-            assert_eq!(walk, expected_walk, "{label} live lanes");
+            tests::check_chunk::<TRACKED>(
+                (lanes, walk),
+                stored.iter().copied().map(TemporalMotionCell::load),
+                0,
+                [8, 32],
+                step,
+                (band, 0),
+                |reference, mv| {
+                    let projected = match reference {
+                        0 => Some(project_tmvp_mv(mv, 2, 6)),
+                        1 => Some(project_tmvp_mv(mv, 2, 3)),
+                        _ => None,
+                    };
+                    (projected, reference <= 2)
+                },
+            );
         },
     );
 }
