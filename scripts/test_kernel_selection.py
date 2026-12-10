@@ -10,7 +10,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from kernel_selection import Case, alternative_groups, select_rows, selection, text_alternatives
+from kernel_selection import Case, alternative_groups, resolve_exact, select_rows, selection, text_alternatives
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,6 +49,36 @@ class KernelSelectionTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "Check its parity fixture"):
             list(select_rows([case], "list", lambda c, mode: [{**read(c, mode)[0], "descriptor": {}}]))
 
+    def test_exact_cli_routes_a_moved_selector_to_its_owning_test(self):
+        main = runpy.run_path(str(ROOT / "scripts/kernel-suite.py"))["main"]
+        label = "recon/wiener_ns_luma/8bit/16x16"
+        args = ["kernel-suite.py", "verify", "--suite", "recon_filter_kernels", "--case", label, "--exact", "--json"]
+        owner = "wienerns_filter::tests::kernel_timing_wiener_luma"
+        attempts = []
+
+        def discover(binary, suite, test, env, root, mode, *, exact_test=False):
+            attempts.append((suite, mode))
+            self.assertEqual(env["SPLOT_KERNEL"], label)
+            self.assertEqual(env["SPLOT_KERNEL_EXACT"], "1")
+            if suite == "recon_filter_kernels":
+                return []
+            self.assertEqual(suite, "splot_recon")
+            if mode != "list":
+                self.assertEqual(test, owner)
+                self.assertTrue(exact_test)
+            return [catalog_case(label, "verified-body", test=owner, mode=mode)]
+
+        stream = io.StringIO()
+        with (patch.object(sys, "argv", args), patch("subprocess.check_output"),
+              patch.dict(main.__globals__, run_suite=discover,
+                         executables=lambda _, suites: dict.fromkeys(suites, "test")),
+              contextlib.redirect_stdout(stream)):
+            main()
+        self.assertEqual(attempts, [("recon_filter_kernels", "list"), ("splot_recon", "list"),
+                                   ("splot_recon", "verify")])
+        self.assertEqual(json.loads(stream.getvalue())["suite"], "splot_recon")
+
+
 
 def catalog_case(selector, implementation, **fields):
     return {
@@ -58,6 +88,25 @@ def catalog_case(selector, implementation, **fields):
         "resolved_backend": "neon", "requested_policy": "auto", "mode": "list",
         **fields,
     }
+
+
+class KernelSuiteOwnershipTest(unittest.TestCase):
+    def test_fallback_is_exact_and_keeps_original_suite_precedence(self):
+        previous = "recon_filter_kernels"
+        label = "recon/wiener_ns_luma/8bit/16x16"
+        relocated = catalog_case(label, "current", test="wienerns_filter::tests::kernel_timing_wiener_luma")
+        original = dict(relocated, suite=previous, test="reconstruction_filters")
+        unrelated = dict(relocated, test="unrelated::kernel_timing_wiener_luma")
+        for rows, expected in (([original], original), ([], relocated)):
+            by_suite = {previous: rows, "splot_recon": [relocated]}
+            self.assertEqual(resolve_exact(previous, label, by_suite.__getitem__), expected)
+        self.assertIsNone(resolve_exact(previous, label, {previous: [], "splot_recon": [unrelated]}.__getitem__))
+        self.assertIsNone(resolve_exact(previous, "other/selector", {previous: []}.__getitem__))
+        legacy = dict(original, descriptor=None)
+        by_suite = {previous: [legacy], "splot_recon": [relocated]}
+        self.assertEqual(resolve_exact(previous, label, by_suite.__getitem__), legacy)
+        self.assertEqual(resolve_exact(previous, label, by_suite.__getitem__, verify=True), relocated)
+
 
 
 class KernelAlternativesTest(unittest.TestCase):

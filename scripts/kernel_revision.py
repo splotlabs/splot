@@ -25,6 +25,7 @@ import tomllib
 
 from kernel_provenance import dump, file_digest, load
 from kernel_records import source_name
+from kernel_selection import moved_suite, resolve_exact, suite_owns_case
 
 
 SCHEMA = 1
@@ -340,7 +341,7 @@ def build_suite(source, suite, test, argv, revision, fingerprint, cache, tempora
     record = read_cache(entry, key) if reusable else None
     if record is None:
         # Change only the target directory. Cargo still resolves the repo config.
-        target = temporary / (source.name + "-target")
+        target = temporary / (source.name + "-" + suite + "-target")
         build_argv = [*argv, "--target-dir", str(target)]
         status, output, log = command(build_argv, source, check=False)
         log = log.decode(errors="replace")
@@ -383,12 +384,24 @@ def build_suite(source, suite, test, argv, revision, fingerprint, cache, tempora
     return entry / "artifact", {**provenance, **record}
 
 
-def check_builds(before, after):
+def check_builds(before, after, before_suite=None, after_suite=None):
     for name in ("rustc", "cargo", "profile", "profile_settings", "config_sha256", "lock_sha256",
                  "environment", "target", "codegen_flags", "features"):
         if before[name] != after[name]:
             raise ValueError(f"The builds differ in {name}. Use comparable build inputs.")
-    if before.get("dependency_features") != after.get("dependency_features"):
+    dependencies = [build.get("dependency_features") for build in (before, after)]
+    if dependencies[0] != dependencies[1] and {before_suite, after_suite} == {
+        "recon_filter_kernels", "splot_recon"
+    } and all(entries is not None for entries in dependencies):
+        # The integration test links the regular library. The library test already records
+        # those selected features above, so only that exact dependency entry can differ.
+        side = 0 if before_suite == "recon_filter_kernels" else 1
+        features = [before["features"]]
+        dependencies[side] = [
+            [package, variants] for package, variants in dependencies[side]
+            if not (package.startswith("path+$SOURCE/crates/splot-recon#") and variants == features)
+        ]
+    if dependencies[0] != dependencies[1]:
         raise ValueError("The builds differ in dependency features. Use comparable build inputs.")
 
 
@@ -457,6 +470,8 @@ def summary(metadata, rows):
             if workload := metadata["workloads"][side]:
                 line += (f", `{workload['selector']}`, `{workload['implementation']}` "
                          f"({workload['requested_policy']} → {workload['resolved_backend']})")
+                if workload["suite"] != metadata["measurement"]["suite"]:
+                    line += f", suite `{workload['suite']}`"
                 if "implementation_kind" in workload:
                     line += f", source {source_name(workload)}"
                 if workload["production_dispatch"]:
@@ -521,7 +536,6 @@ def validated_rows(metadata, raw):
                 or build["revision"] != sha or not re.fullmatch(r"[0-9a-f]{64}", build["binary_sha256"])
                 or build["profile"] != "release"):
             raise ValueError(f"Invalid release build provenance for {side}.")
-    check_builds(before, after)
     workloads = selected_workloads(metadata, records)
     if workloads != metadata["workloads"]:
         raise ValueError("The recorded workloads differ from the selected workloads.")
@@ -532,6 +546,8 @@ def validated_rows(metadata, raw):
         validate_identity(a, require_parity=True)
         validate_identity(b, require_parity=True)
         comparable(a, b)
+    check_builds(before, after, before.get("suite") if legacy else a["suite"],
+                 after.get("suite") if legacy else b["suite"])
     same = (not legacy and before["binary_sha256"] == after["binary_sha256"]
             and same_implementation(a, b))
     # Identical copies across backends can also carry a consistent false flag.
@@ -564,7 +580,8 @@ def validated_rows(metadata, raw):
                 if not matches:
                     raise ValueError("The saved counter provider differs from the selected option.")
         if workload := workloads[side]:
-            if (workload["suite"] != options["suite"]
+            if (not suite_owns_case(options["suite"], workload)
+                    or metadata["builds"][side].get("suite", workload["suite"]) != workload["suite"]
                     or workload["requested_policy"] != (options[side + "_backend"] or "auto")):
                 raise ValueError("The fixture suite or policy differs from the selected options.")
     if prior_copy:
@@ -718,7 +735,7 @@ def comparison_flags(args):
     return flags
 
 
-def compare(args, root, test, build_command, executables):
+def compare(args, root, test, build_command, executables, discover_suite=None):
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "splot/kernel-suite"
     cache = cache.resolve()
     temporary_parent = Path(tempfile.gettempdir()).resolve()
@@ -781,17 +798,15 @@ def compare(args, root, test, build_command, executables):
             metadata["revisions"] = {"before": base, "after": head}
             argv = [*build_command("release", {args.suite: test}), "-vv"]
             metadata["build_plan"] = argv
-            binaries = {}
+            binaries, routes, builds = {}, {}, {}
             with locked_cache(cache):
                 for side, revision in (("before", base), ("after", head)):
                     stage = f"{side} build"
                     dirty = side == "after" and args.dirty
-                    if side == "after" and revision == base and not dirty:
-                        binaries[side] = binaries["before"]
-                        metadata["builds"][side] = metadata["builds"]["before"]
-                        continue
-                    source = temporary / side
-                    checkout(root, source, revision)
+                    same_checkout = side == "after" and revision == base and not dirty
+                    source = temporary / ("before" if same_checkout else side)
+                    if not same_checkout:
+                        checkout(root, source, revision)
                     fingerprint = None
                     if dirty:
                         excluded = []
@@ -803,20 +818,58 @@ def compare(args, root, test, build_command, executables):
                         if args.expect_dirty and args.expect_dirty != fingerprint:
                             raise ValueError("The dirty snapshot does not match --expect-dirty.")
                         replay = replay.rstrip() + " --expect-dirty " + fingerprint + "\n"
-                    else:
+                    elif not same_checkout:
                         check_snapshot_links(source)
-                    binaries[side], metadata["builds"][side] = build_suite(
-                        source, args.suite, test, argv, revision, fingerprint, cache, temporary,
-                        diagnostics, portable, executables,
-                    )
+
+                    def build(target):
+                        target_test = test if target == args.suite else "kernel_timing_"
+                        key = source, target
+                        if key not in builds:
+                            target_argv = [*build_command("release", {target: target_test}), "-vv"]
+                            builds[key] = build_suite(
+                                source, target, target_test, target_argv, revision, fingerprint, cache,
+                                temporary, diagnostics, portable, executables,
+                            )
+                        return builds[key]
+
+                    route = args.suite, test
+                    selector = metadata["measurement"][side + "_case"]
+                    if discover_suite and moved_suite(args.suite, selector):
+                        env = {key: value for key, value in os.environ.items() if not key.startswith("SPLOT_KERNEL")}
+                        env.update(SPLOT_KERNEL=selector, SPLOT_KERNEL_EXACT="1", SPLOT_KERNEL_JSON="2")
+                        env.setdefault("RUST_MIN_STACK", "16777216")
+                        if backend := metadata["measurement"][side + "_backend"]:
+                            env["SPLOT_SIMD"] = backend
+
+                        def discover(target):
+                            binary, _ = build(target)
+                            target_test = test if target == args.suite else "kernel_timing_"
+                            return discover_suite(str(binary), target, target_test, env, source, "list")
+
+                        case = resolve_exact(args.suite, selector, discover, verify=not args.legacy)
+                        if not args.legacy:
+                            if case is None:
+                                raise ValueError(f"No kernel labels matched {selector!r}.")
+                            if not (case["descriptor"] or {}).get("parity"):
+                                raise ValueError(f"{selector} lacks a verified workload. Use --legacy for legacy timing.")
+                        if case is not None:
+                            route = case["suite"], case["test"]
+
+                    routes[side] = route
+                    binaries[side], provenance = build(route[0])
+                    metadata["builds"][side] = {**provenance, "suite": route[0]}
                 stage = "build compatibility"
-                check_builds(metadata["builds"]["before"], metadata["builds"]["after"])
+                check_builds(metadata["builds"]["before"], metadata["builds"]["after"],
+                             routes["before"][0], routes["after"][0])
                 stage = "comparison"
                 host_report = temporary / "host.json"
                 status, result, log = command([
                     sys.executable, str(root / "scripts/compare-kernels.py"),
-                    str(binaries["before"]), str(binaries["after"]), "--test", test,
-                    "--suite", args.suite, "--raw-file", str(temporary_raw),
+                    str(binaries["before"]), str(binaries["after"]), "--test", routes["before"][1],
+                    "--suite", routes["before"][0],
+                    *(["--after-test", routes["after"][1]] if routes["after"][1] != routes["before"][1] else []),
+                    *(["--after-suite", routes["after"][0]] if routes["after"][0] != routes["before"][0] else []),
+                    "--raw-file", str(temporary_raw),
                     "--host-file", str(host_report), *flags,
                     *(["--legacy-exact"] if args.legacy else []),
                 ], root, check=False)
@@ -865,7 +918,7 @@ def compare(args, root, test, build_command, executables):
     return {"complete": 0, "failed": 1, "interrupted": 130}[metadata["status"]]
 
 
-def main(root, suites, build_command, executables, argv):
+def main(root, suites, build_command, executables, argv, discover_suite=None):
     args = arguments(suites, argv)
 
     def interrupted(*_):
@@ -883,7 +936,7 @@ def main(root, suites, build_command, executables, argv):
             print(dump(Portable(root, root, root, root).value(native)))
             placement = native.get("placement")
             return int(isinstance(placement, dict) and placement.get("status") == "unknown")
-        return compare(args, root, suites[args.suite], build_command, executables)
+        return compare(args, root, suites[args.suite], build_command, executables, discover_suite)
     except KeyboardInterrupt:
         return 130
     except (OSError, ValueError, KeyError, TypeError, ImportError) as error:

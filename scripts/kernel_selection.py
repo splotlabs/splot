@@ -39,6 +39,49 @@ def selection(root, name, suites, suite_filter=None):
     return chosen
 
 
+# These crate-local libtests own cases that moved from reconstruction_filters.
+_RECON_FILTER_TESTS = frozenset({
+    "cdef_filter::segment::tests::kernel_timing_cdef_pair",
+    "cdef_filter::segment::tests::kernel_timing_cdef_segment",
+    "cdef_filter::tests::kernel_timing_cdef_block",
+    "cdef_filter::tests::kernel_timing_cdef_direction",
+    "deblock_filter::edges::tests::kernel_timing_deblock_edges",
+    "intra::public_prediction::kernel_timing_public_intra",
+    "pc_wiener::tests::kernel_timing_pc_wiener",
+    "wienerns_chroma_filter::tests::kernel_timing_wiener_chroma",
+    "wienerns_filter::tests::kernel_timing_wiener_luma",
+    "workspace::workspace_interintra::bawp_tests::kernel_timing_bawp",
+})
+
+
+def moved_suite(suite, selector):
+    if suite == "recon_filter_kernels" and selector.startswith("recon/"):
+        return "splot_recon"
+    return None
+
+
+def suite_owns_case(suite, row):
+    return row["suite"] == suite or (
+        row["suite"] == moved_suite(suite, row["selector"])
+        and row["test"] in _RECON_FILTER_TESTS
+    )
+
+
+def resolve_exact(suite, selector, discover, *, verify=False):
+    rows = discover(suite)
+    if len(rows) > 1:
+        raise ValueError(f"Expected one exact kernel selector {selector!r}.")
+    if (not rows or verify and not (rows[0]["descriptor"] or {}).get("parity")) and (
+        fallback := moved_suite(suite, selector)
+    ):
+        moved = [row for row in discover(fallback) if suite_owns_case(suite, row)]
+        if len(moved) > 1:
+            raise ValueError(f"Expected one exact kernel selector {selector!r}.")
+        if moved and (not rows or (moved[0]["descriptor"] or {}).get("parity")):
+            return moved[0]
+    return next(iter(rows), None)
+
+
 def require_same_identity(before, after):
     for key, value in before.items():
         if key != "mode" and after.get(key) != value:

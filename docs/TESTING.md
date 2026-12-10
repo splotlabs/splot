@@ -171,7 +171,7 @@ Identify unsampled code as static evidence.
 
 ### Common workload selection
 
-Use `verify --suite splot_recon --case byte-put` to verify every matching case on this host. Add `--exact` with a full label to verify one case.
+Use `verify --suite splot_recon --case byte-put` to verify every matching case on this host. Add `--exact` with a full label to verify one case. Exact requests with old `recon_filter_kernels` labels can resolve to the test that now owns the case.
 Use the same quick selection and compare its input fingerprints on Apple Silicon and Intel Linux.
 
 ```sh

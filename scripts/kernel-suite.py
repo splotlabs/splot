@@ -12,7 +12,10 @@ import subprocess
 import sys
 
 from kernel_records import records as kernel_records
-from kernel_selection import Case, alternative_groups, require_same_identity, select_rows, selection, text_alternatives, text_row
+from kernel_selection import (
+    Case, alternative_groups, moved_suite, require_same_identity, resolve_exact,
+    select_rows, selection, text_alternatives, text_row,
+)
 
 
 SUITES = {
@@ -80,7 +83,7 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] in ("compare", "report", "preflight"):
         import kernel_revision
 
-        return kernel_revision.main(root, SUITES, build_command, executables, sys.argv[1:])
+        return kernel_revision.main(root, SUITES, build_command, executables, sys.argv[1:], run_suite)
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog="Use compare for paired measurements, report to read saved results, or preflight to check the host. "
@@ -189,15 +192,38 @@ def main():
                 require_same_identity(discovered[case], row)
             print(json.dumps(row) if args.json else text_row(row), flush=True)
         return
+    routed = None
     if args.exact and not args.alternatives:
         env["SPLOT_KERNEL_EXACT"] = "1"
+        if args.suite and moved_suite(args.suite, args.case) and not args.snapshot:
+            def discover(target):
+                test = SUITES[target]
+                if target not in binaries:
+                    extra = subprocess.check_output(build_command(args.profile, {target: test}), cwd=root, text=True)
+                    binaries.update(executables(extra, {target: test}))
+                return run_suite(binaries[target], target, test, env, root, "list")
+
+            try:
+                routed = resolve_exact(args.suite, args.case, discover, verify=args.mode == "verify")
+            except ValueError as error:
+                raise SystemExit(str(error)) from error
+            if routed is None:
+                raise SystemExit(f"No kernel labels matched {args.case!r}")
+            suites = {routed["suite"]: routed["test"]}
     labels = set()
     catalog = []
     for target, test in suites.items():
         binary = binaries[target]
         if args.binaries:
             print(f"{target}\t{binary}", file=sys.stderr)
-        rows = run_suite(binary, target, test, env, root, args.mode)
+        if routed:
+            rows = ([routed] if args.mode == "list"
+                    else run_suite(binary, target, test, env, root, args.mode, exact_test=True))
+            if len(rows) != 1:
+                raise SystemExit(f"Expected one exact kernel selector {args.case!r}.")
+            require_same_identity(routed, rows[0])
+        else:
+            rows = run_suite(binary, target, test, env, root, args.mode)
         if not args.case and not rows:
             raise SystemExit(f"{target}: no kernel labels reported")
         if args.alternatives or args.snapshot:

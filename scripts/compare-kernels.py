@@ -223,6 +223,8 @@ def parse_args():
     parser.add_argument("after", type=Path)
     parser.add_argument("--suite", help="check the suite identity reported by each exact selector")
     parser.add_argument("--test", required=True, help="libtest name or substring")
+    parser.add_argument("--after-test", help=argparse.SUPPRESS)
+    parser.add_argument("--after-suite", help=argparse.SUPPRESS)
     parser.add_argument("--case", help="legacy mode: select identical labels by substring")
     parser.add_argument("--legacy", action="store_true", help="use --case for older binaries")
     parser.add_argument("--legacy-exact", action="store_true", help=argparse.SUPPRESS)
@@ -292,11 +294,13 @@ def measure_comparison(args, binaries, stream, metadata):
     metadata.update(host)
     exact = args.case is None
     selectors = [args.before_case, args.after_case] if exact else [args.case] * 2
-    fixtures = [Fixture(path, args.test, selector, backend, exact, pin, legacy_exact=args.legacy_exact)
-                for path, selector, backend in zip(binaries, selectors, backends)]
+    tests = [args.test, args.after_test or args.test]
+    suites = [args.suite, args.after_suite or args.suite]
+    fixtures = [Fixture(path, test, selector, backend, exact, pin, legacy_exact=args.legacy_exact)
+                for path, test, selector, backend in zip(binaries, tests, selectors, backends)]
     if exact:
-        for fixture in fixtures:
-            fixture.discover(args.suite)
+        for fixture, suite in zip(fixtures, suites):
+            fixture.discover(suite)
         a, b = [f.identity for f in fixtures]
         comparable(a, b)
         for fixture in fixtures:
