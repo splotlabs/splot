@@ -110,13 +110,13 @@ struct RowFixture<'a> {
 }
 
 impl RowFixture<'_> {
-    fn measure(&self, label: &str, workload: &str, target: bool, reset_only: bool) {
+    fn measure<const RESET_ONLY: bool>(&self, label: &str, workload: &str, target: bool) {
         if !selected_case(label) {
             return;
         }
         let (policy, resolved) = policy_and_backend();
         simd::with_bound_rows(resolved.backend(), target, |implementation, kernel| {
-            let implementation = if reset_only {
+            let implementation = if RESET_ONLY {
                 "copy-only"
             } else {
                 implementation
@@ -127,11 +127,11 @@ impl RowFixture<'_> {
             let mut output = Aligned(initial.0);
             let run = |window: &[&[u16; 28]; WINDOW_ROWS], output: &mut [u16; ROW_OUTPUT]| {
                 output.copy_from_slice(black_box(&initial.0));
-                if !reset_only {
-                    let (a, b) = output.split_at_mut(block.base_stride);
+                if !RESET_ONLY {
+                    let (a, b) = output.split_at_mut(ROW_OUTPUT / 2);
                     kernel(
                         black_box(window),
-                        output_pair(a, b, block.x).unwrap(),
+                        output_pair(a, b, INSET).unwrap(),
                         black_box(&self.classes),
                         block,
                         &params,
@@ -149,7 +149,7 @@ impl RowFixture<'_> {
             let rows = source_rows(&source, ORIGIN, 28).unwrap();
             let window = window_at(&rows, 0).unwrap();
             let descriptor = descriptor::<u16>(
-                if reset_only {
+                if RESET_ONLY {
                     "reset-output"
                 } else {
                     "gdf-sym-rows"
@@ -189,7 +189,7 @@ impl RowFixture<'_> {
                         origin_x: 0,
                         origin_y: 0,
                     };
-                    let expected = if reset_only {
+                    let expected = if RESET_ONLY {
                         initial.0.to_vec()
                     } else {
                         scalar_output(&source, ORIGIN, &self.classes, block, &initial.0)
@@ -238,17 +238,16 @@ pub(super) fn rows() {
                         class,
                     };
                     for name in ["target", "portable", "reset"] {
-                        let workload = if name == "reset" {
-                            format!("gdf/reset/{suffix}")
+                        let label = format!("gdf/{name}/{suffix}");
+                        if name == "reset" {
+                            fixture.measure::<true>(&label, &label, false);
                         } else {
-                            format!("gdf/{suffix}")
-                        };
-                        fixture.measure(
-                            &format!("gdf/{name}/{suffix}"),
-                            &workload,
-                            name == "target",
-                            name == "reset",
-                        );
+                            fixture.measure::<false>(
+                                &label,
+                                &format!("gdf/{suffix}"),
+                                name == "target",
+                            );
+                        }
                     }
                 }
             }
