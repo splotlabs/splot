@@ -44,7 +44,7 @@ class KernelSelectionTest(unittest.TestCase):
                 "input_fingerprint": "changed" if mode == "time" else "original",
             }]
 
-        with self.assertRaisesRegex(SystemExit, "changed after verification"):
+        with self.assertRaisesRegex(SystemExit, "changed after verify"):
             list(select_rows([case], "time", read))
         with self.assertRaisesRegex(SystemExit, "Check its parity fixture"):
             list(select_rows([case], "list", lambda c, mode: [{**read(c, mode)[0], "descriptor": {}}]))
@@ -126,6 +126,22 @@ class KernelAlternativesTest(unittest.TestCase):
             main()
         group = json.loads(stream.getvalue())
         self.assertEqual([row["selector"] for row in group["alternatives"]], ["target", "reference"])
+
+    def test_group_verification_rejects_a_source_change_after_listing(self):
+        main = runpy.run_path(str(ROOT / "scripts/kernel-suite.py"))["main"]
+        args = ["kernel-suite.py", "verify", "--suite", "splot_recon", "--case", "target"]
+
+        def discover(binary, suite, test, env, root, mode, *, exact_test=False):
+            if mode == "list":
+                return [catalog_case("target", "neon-dot", implementation_kind="native-simd")]
+            self.assertTrue(exact_test)
+            return [catalog_case("target", "neon-dot", mode=mode, implementation_kind="generic-simd")]
+
+        with (patch.object(sys, "argv", args), patch("subprocess.check_output"),
+              patch.dict(main.__globals__, run_suite=discover,
+                         executables=lambda *_: {"splot_recon": "recon-test"}),
+              self.assertRaisesRegex(SystemExit, "implementation_kind.*changed after list")):
+            main()
 
 
 if __name__ == "__main__":

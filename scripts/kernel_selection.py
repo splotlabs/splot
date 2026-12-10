@@ -39,6 +39,12 @@ def selection(root, name, suites, suite_filter=None):
     return chosen
 
 
+def require_same_identity(before, after):
+    for key, value in before.items():
+        if key != "mode" and after.get(key) != value:
+            raise SystemExit(f"The {key} of {before['selector']} changed after {before['mode']}.")
+
+
 def select_rows(cases, mode, read_case):
     def checked(case, operation):
         rows = read_case(case, operation)
@@ -55,9 +61,7 @@ def select_rows(cases, mode, read_case):
     verified = [checked(case, "verify") for case in cases]
     for case, before in zip(cases, verified):
         row = checked(case, mode)
-        for key, value in before.items():
-            if key != "mode" and row.get(key) != value:
-                raise SystemExit(f"The {key} of {case.selector} changed after verification.")
+        require_same_identity(before, row)
         yield row
 
 

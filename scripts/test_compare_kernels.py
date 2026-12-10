@@ -34,7 +34,8 @@ def observations(values, pairs=6, repeats=2):
                                 descriptor=dict(version=1, parity=True, seed=42, stride=16, pixels_per_call=32,
                                                 blocks_per_call=1),
                                 requested_policy="auto", resolved_backend="neon", implementation=selector,
-                                production_dispatch=False)
+                                production_dispatch=False, implementation_kind="native-simd",
+                                implementation_isa="neon")
                 rows.append(dict(schema_version=1, case="gdf", contract=identity, same_implementation=False,
                                  selector=selector, unit="ns/call", repeat=repeat+1, round=pair+1,
                                  position=pos, side=SIDES[side], value=value, calls=128, batch_ns=[value*128]*9))
@@ -68,6 +69,7 @@ class PairedTimingTests(unittest.TestCase):
 
     def test_source_changes_distinguish_implementations_on_one_backend(self):
         old = observations(lambda *_: 100)[0]["contract"]
+        del old["implementation_kind"], old["implementation_isa"]
         unknown = dict(old, implementation_kind="unknown", implementation_isa=None)
         self.assertTrue(same_implementation(old, unknown))
         native = dict(old, implementation_kind="native-simd", implementation_isa="avx2")
@@ -76,6 +78,38 @@ class PairedTimingTests(unittest.TestCase):
             comparable(native, other)
             self.assertFalse(same_implementation(native, other))
         self.assertTrue(same_implementation(native, native.copy()))
+
+    def test_unknown_source_limits_verdict_to_same_named_operation(self):
+        for baseline, candidate, verdict in (
+            ("operation", "operation", "gain"),
+            ("operation", "other", "inconclusive"),
+            ("unknown", "operation", "inconclusive"),
+        ):
+            with self.subTest(baseline=baseline, candidate=candidate):
+                rows = observations(lambda _r, _p, side, _pos: (100, 80, 100)[side])
+                for row in rows:
+                    identity = row["contract"]
+                    if row["side"] == "after":
+                        identity["implementation"] = candidate
+                    else:
+                        identity["implementation"] = baseline
+                        del identity["implementation_kind"], identity["implementation_isa"]
+                result, = summarize(rows, True, 6, 2)
+                self.assertEqual(result["verdict"], verdict)
+                if verdict == "gain":
+                    self.assertIn("measured operation", result["reason"])
+
+    def test_control_implementations_cannot_earn_a_gain(self):
+        for fields in ({"implementation_kind": "control", "implementation_isa": None},
+                       {"implementation": "copy-only", "implementation_kind": "unknown",
+                        "implementation_isa": None}):
+            with self.subTest(fields=fields):
+                rows = observations(lambda _r, _p, side, _pos: (100, 80, 100)[side])
+                for row in rows:
+                    if row["side"] == "after":
+                        row["contract"].update(fields)
+                result, = summarize(rows, True, 6, 2)
+                self.assertEqual(result["verdict"], "control")
 
     def test_order_drift_outlier_and_under_sampling(self):
         result = self.stats(lambda _r, _p, _s, pos: 100 + 5 * pos)

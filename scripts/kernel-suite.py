@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 from kernel_records import records as kernel_records
-from kernel_selection import Case, alternative_groups, select_rows, selection, text_alternatives, text_row
+from kernel_selection import Case, alternative_groups, require_same_identity, select_rows, selection, text_alternatives, text_row
 
 
 SUITES = {
@@ -154,6 +154,7 @@ def main():
                 "SPLOT_KERNEL_VERIFY", "SPLOT_KERNEL_EXACT"):
         env.pop(key, None)
     env.setdefault("RUST_MIN_STACK", "16777216")
+    discovered = {}
     if args.mode == "verify" and not args.exact and not selected:
         seen = set()
         for target, test in suites.items():
@@ -164,7 +165,9 @@ def main():
                 if not (row["descriptor"] or {}).get("parity"):
                     raise SystemExit(f"No correctness check for {target} / {label}")
                 seen.add(label)
-                selected.append(Case(target, row["test"], label))
+                case = Case(target, row["test"], label)
+                discovered[case] = row
+                selected.append(case)
         if not selected:
             raise SystemExit(f"No kernel labels matched {args.case!r}")
     if selected:
@@ -181,6 +184,9 @@ def main():
             return run_suite(binaries[case.suite], case.suite, case.test, exact_env, root, mode, exact_test=True)
 
         for row in select_rows(selected, args.mode, read_selected_case):
+            case = Case(row["suite"], row["test"], row["selector"])
+            if case in discovered:
+                require_same_identity(discovered[case], row)
             print(json.dumps(row) if args.json else text_row(row), flush=True)
         return
     if args.exact and not args.alternatives:

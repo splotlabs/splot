@@ -101,10 +101,20 @@ def validate_sample(record):
 def verdict(rows, changes, noise, pairs, repeats):
     if rows[0]["contract"] is None:
         return "exploratory", "Legacy labels do not establish equal work."
-    if any(row["contract"]["implementation"] in (None, "unknown") for row in rows):
+    identities = [row["contract"] for row in rows]
+    if any(identity.get("implementation_kind") == "control"
+           or identity["implementation"] == "copy-only" for identity in identities):
+        return "control", "The comparison includes a control implementation."
+    if any(identity["implementation"] in (None, "unknown") for identity in identities):
         return "inconclusive", "The fixture could not identify the implementation."
     if rows[0]["same_implementation"]:
         return "control", "Both sides use the same binary and implementation."
+    unknown_source = any(implementation_source(identity)[1] == "unknown" for identity in identities)
+    if unknown_source and len({
+        (identity["implementation"], identity["resolved_backend"], identity["production_dispatch"])
+        for identity in identities
+    }) > 1:
+        return "inconclusive", "An unknown source kind prevents attribution to different implementations."
     if noise is None or repeats < 2 or pairs % 6:
         return "inconclusive", "Use an A/A control and at least two repeats of complete six-round cycles."
     directions = set()
@@ -116,7 +126,10 @@ def verdict(rows, changes, noise, pairs, repeats):
         directions.add("gain" if effect < 0 else "loss")
     if len(directions) != 1:
         return "inconclusive", "Independent repeats have opposite directions."
-    return directions.pop(), "Each repeat exceeds the A/A noise in the same direction."
+    reason = "Each repeat exceeds the A/A noise in the same direction."
+    if unknown_source:
+        reason += " The source kind is unknown. This verdict applies to the measured operation."
+    return directions.pop(), reason
 
 
 def paired_summary(samples, rows, pairs, repeats):
