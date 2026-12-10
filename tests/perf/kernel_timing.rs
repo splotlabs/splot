@@ -102,13 +102,18 @@ fn record(label: &str, fixture: &Fixture<'_>, mode: &str, result: &str) {
 }
 
 pub fn selected_case(label: &str) -> bool {
-    let filter = std::env::var("SPLOT_KERNEL").unwrap_or_default();
-    if std::env::var_os("SPLOT_KERNEL_EXACT").is_some()
-        || std::env::var_os("SPLOT_KERNEL_CALLS").is_some()
-    {
+    static FILTER: std::sync::OnceLock<(String, bool)> = std::sync::OnceLock::new();
+    let (filter, exact) = FILTER.get_or_init(|| {
+        (
+            std::env::var("SPLOT_KERNEL").unwrap_or_default(),
+            std::env::var_os("SPLOT_KERNEL_EXACT").is_some()
+                || std::env::var_os("SPLOT_KERNEL_CALLS").is_some(),
+        )
+    });
+    if *exact {
         label == filter
     } else {
-        label.contains(&filter)
+        label.contains(filter.as_str())
     }
 }
 

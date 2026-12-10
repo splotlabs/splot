@@ -4,7 +4,7 @@
 //! Public-entry PC-Wiener classification and filtering fixtures in a normal library consumer.
 
 use super::common;
-use super::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+use super::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
 use crate::pc_wiener_oracle::{
     classify_params, scalar_classify_grid, scalar_filter_block, skip_run,
 };
@@ -72,33 +72,37 @@ pub(super) fn run<T: ReconSample + Eq + core::fmt::Debug>(host: ResolvedBackend,
             .unwrap();
         };
         let label = format!("recon/pc_wiener_classify/{}bit/{w}x{w}", depth.bits());
-        let descriptor = desc(
-            "warm-classify",
-            &format!(
-                r#","quantizer":{q},"filter_set":{set},"source_origin":[{origin},{origin}],"skip_stride":{skip_stride}"#
-            ),
-        );
-        let mut state = (Vec::new(), PcWienerClassifyScratch::default());
-        classify(&mut state);
-        state.0.clear();
-        checked_case(
-            &label,
-            &Fixture {
-                workload_id: &label,
-                descriptor: &descriptor,
-                input_fingerprint: fingerprint(sample_bytes().chain(skip.iter().copied())),
-                implementation: "pc-wiener.classify",
-                ..fixture
-            },
-            &mut state,
-            classify,
-            |(classes, _), ()| {
-                assert_eq!(
-                    classes,
-                    &scalar_classify_grid(&rows, &params, (cells, cells), &skip, table)
-                );
-            },
-        );
+        if selected_case(&label) {
+            let descriptor = desc(
+                "warm-classify",
+                &format!(
+                    r#","quantizer":{q},"filter_set":{set},"source_origin":[{origin},{origin}],"skip_stride":{skip_stride}"#
+                ),
+            );
+            let mut state = (Vec::new(), PcWienerClassifyScratch::default());
+            if std::env::var_os("SPLOT_KERNEL_LIST").is_none() {
+                classify(&mut state);
+                state.0.clear();
+            }
+            checked_case(
+                &label,
+                &Fixture {
+                    workload_id: &label,
+                    descriptor: &descriptor,
+                    input_fingerprint: fingerprint(sample_bytes().chain(skip.iter().copied())),
+                    implementation: "pc-wiener.classify",
+                    ..fixture
+                },
+                &mut state,
+                classify,
+                |(classes, _), ()| {
+                    assert_eq!(
+                        classes,
+                        &scalar_classify_grid(&rows, &params, (cells, cells), &skip, table)
+                    );
+                },
+            );
+        }
 
         let stride = w + 5;
         let col = RC - RF;

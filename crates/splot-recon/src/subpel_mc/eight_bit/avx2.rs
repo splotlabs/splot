@@ -957,7 +957,6 @@ mod tests {
         let Some(token) = crate::test_backend().avx2_token() else {
             return;
         };
-        // Stride 15 admits cell::put via admits_put_cell, then cell::put declines (stride < 16).
         let (src_w, src_h) = (15usize, 24usize);
         let input: Vec<u8> = (0..src_w * src_h)
             .map(|i| ((i * 73 + (i / src_w) * 29) & 0xff) as u8)
