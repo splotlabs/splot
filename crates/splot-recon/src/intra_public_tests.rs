@@ -9,23 +9,18 @@ use crate::intra_smooth::{
     IntraSmoothEdges, IntraSmoothMode, predict_intra_smooth_rect_into_with, predict_smooth_sample,
 };
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
-use crate::wide_kernels::PredictionKernel;
 use splot_core::simd::{ResolvedBackend, SimdPolicy};
 
 const GUARD: u16 = 165;
 
-fn table_source(kernel: PredictionKernel) -> (&'static str, KernelSource<'static>) {
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let PredictionKernel::Generic(backend) = kernel;
+fn table_source(
+    backend: SimdBackend,
+    selection: KernelSelection,
+) -> (&'static str, KernelSource<'static>) {
+    if selection == KernelSelection::default() {
         ("fearless", KernelSource::generic(backend.kind().as_str()))
-    }
-    #[cfg(target_arch = "x86_64")]
-    match kernel {
-        PredictionKernel::Generic(backend) => {
-            ("fearless", KernelSource::generic(backend.kind().as_str()))
-        }
-        PredictionKernel::Wide(_) => ("wide-table", KernelSource::NativeSimd("avx512")),
+    } else {
+        ("wide-table", KernelSource::generic("avx512"))
     }
 }
 
@@ -188,7 +183,7 @@ fn run<T: ReconSample>(selection @ (_, resolved): (SimdPolicy, ResolvedBackend),
                 selection,
                 &label,
                 &descriptor,
-                table_source(paeth_kernel(backend, kernels, size)),
+                table_source(backend, paeth_kernel(kernels, size)),
                 input[..width + height]
                     .iter()
                     .copied()
@@ -230,7 +225,7 @@ fn run<T: ReconSample>(selection @ (_, resolved): (SimdPolicy, ResolvedBackend),
                 selection,
                 &label,
                 &descriptor,
-                table_source(palette_kernel(backend, kernels, map.len())),
+                table_source(backend, palette_kernel(kernels, map.len())),
                 colors.into_iter().chain(map.iter().map(|&x| u16::from(x))),
                 (&reference, *map.iter().max().unwrap()),
                 |output| {
