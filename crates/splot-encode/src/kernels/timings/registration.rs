@@ -223,6 +223,20 @@ mod wiener_cases;
 
 pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     distortion_cases(depth, source, prediction);
+    // Strides for an interior search on a 1280-wide frame. The 5-candidate
+    // row is full-resolution. The 17-candidate row is quarter-resolution.
+    for (count, stride, pred_stride) in [(5, 1280, 1440), (17, 368, 368)] {
+        let dims = BlockDims::new(8, 8).unwrap();
+        let source = super::samples(8 * stride, depth, 1);
+        let prediction = super::samples(8 * pred_stride, depth, 7);
+        sad_row(
+            depth,
+            (&source, stride),
+            (&prediction, pred_stride),
+            dims,
+            count,
+        );
+    }
     diff_masks(depth, source, prediction);
     let (a, b) = (&source[..256], &prediction[..256]);
     let coefficients: Vec<_> = a
@@ -301,7 +315,13 @@ fn distortion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                 &[16]
             };
             for &count in counts {
-                sad_row(depth, source, prediction, dims, stride, count);
+                sad_row(
+                    depth,
+                    (source, stride),
+                    (prediction, stride + 16),
+                    dims,
+                    count,
+                );
             }
         }
     }
@@ -330,14 +350,12 @@ fn distortion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
 
 fn sad_row(
     depth: BitDepth,
-    src: &[u16],
-    pred: &[u16],
+    (src, stride): (&[u16], usize),
+    (pred, pred_stride): (&[u16], usize),
     dims: BlockDims,
-    stride: usize,
     count: usize,
 ) {
     let (width, height) = (dims.width(), dims.height());
-    let pred_stride = stride + 16;
     let src = &src[..(height - 1) * stride + width];
     let pred = &pred[..(height - 1) * pred_stride + width + count.next_multiple_of(8) - 1];
     let mut name = format!("sad_row/{width}");
