@@ -34,8 +34,7 @@ fn reference_subpel_values(
                 + c.clamp(0, ref_w as i32 - 1) as usize],
         )
     };
-    // Select the specification table independently of production dispatch.
-    let filter = |dimension: usize| match (p.interp, dimension <= 4) {
+    let spec_table = |dimension: usize| match (p.interp, dimension <= 4) {
         (InterpolationFilter::EightTap, false) => 0,
         (InterpolationFilter::EightTapSmooth, false) => 1,
         (InterpolationFilter::EightTapSharp, false) => 2,
@@ -43,7 +42,7 @@ fn reference_subpel_values(
         (InterpolationFilter::EightTap | InterpolationFilter::EightTapSharp, true) => 4,
         (InterpolationFilter::EightTapSmooth, true) => 5,
     };
-    let (hf, vf) = (filter(p.w), filter(p.h));
+    let (hf, vf) = (spec_table(p.w), spec_table(p.h));
     let mut inter = vec![0i64; inter_h * p.w];
     for r in 0..inter_h {
         let rr = ((p.start_y >> 10) + r as i32 - 3).clamp(p.first_y, p.last_y);
