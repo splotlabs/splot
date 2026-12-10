@@ -111,12 +111,21 @@ impl<P: PaletteSample + crate::ReconSample + Eq + core::fmt::Debug>
             if words { 10 } else { 8 },
             P::MAX_VALUE
         );
-        let map = indices.as_slice();
+        let arguments = || black_box((low, high, indices.as_slice()));
         splot_core::with_simd!(row.backend(), simd => row.compare(
             ("128", &layout), input, initial,
-            |out| palette_lanes(simd, low, high, black_box(map), &mut out[1..129]),
-            entry.map(|f| move |out: &mut [P; 130]| f(low, high, black_box(map), &mut out[1..129])),
-            |out, max| {assert_eq!(out, &expected); assert_eq!(max, 7)},
+            |output| {
+                let (low, high, indices) = arguments();
+                palette_lanes(simd, low, high, indices, &mut output[1..129])
+            },
+            entry.map(|call| move |output: &mut [P; 130]| {
+                let (low, high, indices) = arguments();
+                call(low, high, indices, &mut output[1..129])
+            }),
+            |output, max| {
+                assert_eq!(output, &expected);
+                assert_eq!(max, 7);
+            },
         ));
     }
 }
