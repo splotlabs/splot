@@ -238,9 +238,9 @@ pub(super) fn register_nearest(
     if let Some(mids) = mids {
         dispatch!(Level::baseline(), token => {
             match mids {
-                PaletteMidpoints::Pair(mid) => case.bound(PAIR, &initial,
+                PaletteMidpoints::Pair(mid) => case.prepared(PAIR, &initial,
                     |dst| map_sorted_palette(token, black_box(values), &mut dst[..n], black_box([mid])), scalar),
-                PaletteMidpoints::Sorted { mids, count } => case.bound(SORTED, &initial,
+                PaletteMidpoints::Sorted { mids, count } => case.prepared(SORTED, &initial,
                     |dst| map_sorted_palette(token, black_box(values), &mut dst[..n], black_box(&mids[..count])), scalar),
             }
             case.bound(DISTANCE, initial,

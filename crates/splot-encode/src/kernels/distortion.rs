@@ -239,7 +239,7 @@ macro_rules! register_block_reduction {
             });
             if let Some(blocks) = packed {
                 dispatch!(Level::baseline(), token => {
-                    case.bound(PACKED, || (), |()| $packed(token, *black_box(&blocks)), scalar);
+                    case.prepared(PACKED, || (), |()| $packed(token, *black_box(&blocks)), scalar);
                     case.bound(ROWS, || (), |()| {
                         $rows(token, black_box(src), stride, black_box(pred), stride, dims)
                     }, scalar);
