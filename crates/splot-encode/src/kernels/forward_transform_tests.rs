@@ -370,7 +370,7 @@ fn encoder_kernel_timings_pair_sum() {
             Case::new(
                 depth, &format!("pair_sum/{w}x{h}"), "pair-sum",
                 format_args!(r#""shape":[{w},{h}],"coefficient_shape":[{cw},{ch}],"axes":"{axes}","sample_bytes":4,"offsets":[0,0],"units":"samples","seed":7,"guard":{},"mutable_state":"overwrite","blocks_per_call":1,"pixels_per_call":{}"#, i32::MAX, w * h),
-                Inputs::default().add(&input).add(&initial()),
+                || Inputs::default().add(&input).add(&initial()),
             )
             .pair(implementation, initial,
                 |out| pair_sum_scalar(&tx, black_box(&input), &mut out[..count]),

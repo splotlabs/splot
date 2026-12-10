@@ -125,7 +125,7 @@ fn distortion(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                 Case::new(
                     depth, &format!("{}/{shape}", stringify!($name)), stringify!($name),
                     format_args!(r#""shape":[{w},{h}],"strides":[{stride},{reference_stride}],"offsets":[{offset},{offset}],"units":"samples","sample_bytes":2,"seeds":[1,7],"blocks_per_call":1,"pixels_per_call":{pixels}"#),
-                    Inputs::default().add(src).add(pred),
+                    || Inputs::default().add(src).add(pred),
                 )
                 .pair($implementation, || (),
                     |()| scalar.$name(black_box(src), stride, black_box(pred), reference_stride, dims),
@@ -144,7 +144,7 @@ fn distortion(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         Case::new(
             depth, &format!("residual/{shape}"), "residual",
             format_args!(r#""shape":[{w},{h}],"strides":[{stride},{reference_stride},{w}],"offsets":[{offset},{offset},0],"units":"samples","sample_bytes":2,"out_sample_bytes":4,"seeds":[1,7],"guard":{guard},"mutable_state":"overwrite","blocks_per_call":1,"pixels_per_call":{pixels}"#),
-            Inputs::default().add(src).add(pred).add(&residual()),
+            || Inputs::default().add(src).add(pred).add(&residual()),
         )
         .pair("encoder-residual", residual,
             |out| scalar.residual(black_box(src), stride, black_box(pred), reference_stride, dims, out),
@@ -172,7 +172,7 @@ fn distortion(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             Case::new(
                 depth, &name, "sad-row",
                 format_args!(r#""shape":[{w},{h}],"strides":[{stride},{pred_stride}],"offsets":[0,0,0],"units":"samples","sample_bytes":2,"seeds":[1,7],"guard":{},"mutable_state":"overwrite","candidate_count":{count},"pixels_per_call":{}"#, u32::MAX, pixels * count),
-                Inputs::default().add(src).add(pred).add(&out()),
+                || Inputs::default().add(src).add(pred).add(&out()),
             )
             .pair(implementation, out,
                 |out| scalar.sad_row(black_box(src), stride, black_box(pred), pred_stride, dims, &mut out[..count]),
@@ -192,7 +192,7 @@ fn distortion(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         Case::new(
             depth, name, "sse-row",
             format_args!(r#""sample_count":{width},"sample_bytes":2,"offsets":[0,0],"units":"samples","seeds":[1,7],"pixels_per_call":{width}"#),
-            Inputs::default().add(a).add(b),
+            || Inputs::default().add(a).add(b),
         )
         .pair(
             "encoder-sse-row", || (),
@@ -231,7 +231,7 @@ fn compound(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         Case::new(
             depth, &stem("compound_terms"), "compound-terms",
             format_args!(r#""sample_count":{len},"sample_bytes":2,"output_samples_per_array":257,"offsets":[0,0,1],"units":"samples","seeds":[1,7],"guard":{guard},"mutable_state":"overwrite","pixels_per_call":{len}"#),
-            Inputs::default().add(s).add(p0).add(p1).add(&out()[0]).add(&out()[1]),
+            || Inputs::default().add(s).add(p0).add(p1).add(&out()[0]).add(&out()[1]),
         )
         .pair("encoder-compound-terms", out,
             |[de, ee]| ScalarKernels.compound_terms(black_box(s), (black_box(p0), black_box(p1)), de, ee),
@@ -245,7 +245,7 @@ fn compound(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             format_args!(
                 r#""sample_count":{len},"mask_bytes":1,"coefficient_bytes":4,"offsets":[0,0,0],"units":"samples","pattern":"seeded-residual-and-reverse","seeds":[1,7],"pixels_per_call":{len}"#
             ),
-            Inputs::default().add(m).add(&coefficients).add(&reversed),
+            || Inputs::default().add(m).add(&coefficients).add(&reversed),
         );
         let reference = |_: &mut ()| {
             ScalarKernels.mask_moments(black_box(m), black_box(&coefficients), black_box(&reversed))
@@ -287,7 +287,7 @@ fn palette(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         Case::new(
             depth, name, "block-colours",
             format_args!(r#""sample_count":{len},"sample_bytes":2,"offsets":[0],"units":"samples","pattern":"{pattern}","seed":1,"limit":8,"pixels_per_call":{len}"#),
-            Inputs::default().add(block),
+            || Inputs::default().add(block),
         )
         .pair("encoder-block-colours", || (),
             |()| ScalarKernels.block_colours(black_box(block), 8),
@@ -342,7 +342,7 @@ fn nearest(
     Case::new(
         depth, name, "nearest-colours",
         format_args!(r#""sample_count":{len},"palette_count":{colors_count},"sample_bytes":2,"output_sample_bytes":1,"offsets":[0,0,0],"units":"samples","palette_pattern":"{pattern}","seeds":[1,7],"guard":255,"mutable_state":"overwrite","pixels_per_call":{len}"#),
-        Inputs::default().add(samples).add(colors).add(&out()),
+        || Inputs::default().add(samples).add(colors).add(&out()),
     )
     .pair(implementation, out,
         |out| ScalarKernels.nearest_colours(black_box(samples), black_box(colors), out),
@@ -365,7 +365,7 @@ fn hash_and_cfl(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         Case::new(
             depth, &stem("row_hashes"), "row-hashes",
             format_args!(r#""column_count":{columns},"input_samples":{},"sample_bytes":2,"out_sample_bytes":4,"offsets":[0,0],"units":"samples","seed":1,"guard":{},"mutable_state":"overwrite""#, row.len(), u32::MAX),
-            Inputs::default().add(row).add(&out()),
+            || Inputs::default().add(row).add(&out()),
         )
         .pair("encoder-row-hashes", out,
             |out| ScalarKernels.row_hashes(black_box(row), out),
@@ -413,11 +413,12 @@ fn hash_and_cfl(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             &source[1..=luma_width],
         ];
         let out = || vec![i32::MIN; width + 1];
-        let inputs = luma
-            .into_iter()
-            .fold(Inputs::default(), Inputs::add)
-            .add(weights.as_flattened())
-            .add(&out());
+        let inputs = || {
+            luma.into_iter()
+                .fold(Inputs::default(), Inputs::add)
+                .add(weights.as_flattened())
+                .add(&out())
+        };
         Case::new(
             depth, name, "cfl-downsample",
             format_args!(r#""luma_shape":[{luma_width},3],"chroma_samples":{width},"filter":"{filter}","sample_bytes":2,"output_sample_bytes":4,"offsets":[0,0,1,0],"units":"samples","seeds":[1,7],"guard":{},"mutable_state":"overwrite","pixels_per_call":{width}"#, i32::MIN),
@@ -432,10 +433,11 @@ fn hash_and_cfl(depth: BitDepth, source: &[u16], prediction: &[u16]) {
 
 fn column_hash(depth: BitDepth, name: &str, rows: [&[u32]; 8], columns: usize, pattern: &str) {
     let out = || vec![u32::MAX; columns + 1];
-    let inputs = rows
-        .into_iter()
-        .fold(Inputs::default(), Inputs::add)
-        .add(&out());
+    let inputs = || {
+        rows.into_iter()
+            .fold(Inputs::default(), Inputs::add)
+            .add(&out())
+    };
     Case::new(
         depth, name, "column-hashes",
         format_args!(r#""shape":[{columns},8],"word_bytes":4,"offsets":[0,0],"units":"samples","pattern":"{pattern}","seed":1,"guard":{},"mutable_state":"overwrite""#, u32::MAX),
@@ -463,7 +465,7 @@ fn rounded_half(depth: BitDepth) {
         Case::new(
             depth, name, "rounded-half-row",
             format_args!(r#""input_samples_per_row":{len},"output_samples":{count},"sample_bytes":2,"offsets":[0,0,0],"units":"samples","seeds":[1,17],"guard":{},"mutable_state":"overwrite","pixels_per_call":{count}"#, u16::MAX),
-            Inputs::default().add(src).add(pred).add(&out()),
+            || Inputs::default().add(src).add(pred).add(&out()),
         )
         .variant("", "encoder-rounded-half-row", out,
             |out| {
@@ -500,10 +502,12 @@ fn hme(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                 r#""grid":[{cols},{rows}],"block_shape":[8,8],"strides":[{stride},{reference_stride}],"candidate_count":4,"sample_bytes":1,"offsets":[0,0,0],"units":"samples","seeds":[1,7],"guard":{},"mutable_state":"overwrite","blocks_per_call":{blocks},"pixels_per_call":{pixels}"#,
                 u32::MAX
             ),
-            Inputs::default()
-                .add(&source)
-                .add(&prediction)
-                .add(out().as_flattened()),
+            || {
+                Inputs::default()
+                    .add(&source)
+                    .add(&prediction)
+                    .add(out().as_flattened())
+            },
         );
         let implementation = if cols == 1 {
             "encoder-hme-single-sad"
@@ -539,7 +543,7 @@ fn hme(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     Case::new(
         depth, "sad_quads", "sad-quads",
         format_args!(r#""grid":[4,4],"output_grid":[2,2],"candidate_count":4,"seeds":[1,7],"guard":{},"mutable_state":"overwrite""#, u32::MAX),
-        Inputs::default().add(sads.as_flattened()).add(quads().as_flattened()),
+        || Inputs::default().add(sads.as_flattened()).add(quads().as_flattened()),
     )
     .pair("encoder-sad-quads", quads,
         |out| ScalarKernels.sad_quads(black_box(&sads), 4, &mut out[..4]),
@@ -561,7 +565,7 @@ fn hme(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         Case::new(
             depth, name, "downscale-row",
             format_args!(r#""input_samples_per_row":{},"output_samples":{len},"sample_bytes":1,"offsets":[0,0,0],"units":"samples","seeds":[1,7],"guard":255,"mutable_state":"overwrite","pixels_per_call":{len}"#, 2 * len),
-            Inputs::default().add(a).add(b).add(&out()),
+            || Inputs::default().add(a).add(b).add(&out()),
         )
         .pair("encoder-downscale-row", out,
             |out| ScalarKernels.downscale_row(black_box(a), black_box(b), &mut out[..len]),
@@ -606,7 +610,7 @@ fn best_motion(depth: BitDepth, sads: &[[u32; 4]; 16], mixed: bool) {
     Case::new(
         depth, name, "keep-best",
         format_args!(r#""blocks_per_call":16,"candidate_count":4,"motion":[7,-2],"seeds":[1,7],"pattern":"{pattern}","mutable_state":"restore-prior-winners","copy_control":"encode/{}/{name}/restore""#, depth.bits()),
-        state(&prior, state(&initial(), Inputs::default().add(sads.as_flattened()))),
+        || state(&prior, state(&initial(), Inputs::default().add(sads.as_flattened()))),
     )
     .pair("encoder-keep-best", initial,
         |out| { reset(out); ScalarKernels.keep_best(black_box(sads), [7, -2], &mut out[..16]); },
@@ -617,7 +621,7 @@ fn best_motion(depth: BitDepth, sads: &[[u32; 4]; 16], mixed: bool) {
         &format!("{name}/restore"),
         "restore-motion",
         format_args!(r#""blocks_per_call":16,"pattern":"{pattern}","mutable_state":"copy-only""#),
-        state(&prior, state(&initial(), Inputs::default())),
+        || state(&prior, state(&initial(), Inputs::default())),
     )
     .variant(
         "",

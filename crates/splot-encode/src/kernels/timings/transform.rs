@@ -50,7 +50,7 @@ fn forward(depth: BitDepth, coefficients: &[i32]) {
         Case::new(
             depth, name, "forward-transform-2d",
             format_args!(r#""shape":[{w},{h}],"coefficient_shape":[{cw},{ch}],"transform":"{kind}","scratch":"{scratch}","sample_bytes":4,"offsets":[0,0],"units":"samples","seeds":[1,7],"guard":{},"mutable_state":"overwrite","blocks_per_call":1,"pixels_per_call":{}"#, i32::MAX, w * h),
-            Inputs::default().add(residual).add(&out()),
+            || Inputs::default().add(residual).add(&out()),
         )
         .pair(
             if paired { "encoder-forward-paired" } else if w == 4 { "encoder-forward-four-lane" } else { "encoder-forward-eight-lane" },
@@ -73,7 +73,7 @@ fn lossless(depth: BitDepth, residual: &[i32; 16]) {
         Case::new(
             depth, &selector, "forward-lossless",
             format_args!(r#""shape":[4,4],"transform":"walsh-hadamard","dpcm":"{dpcm:?}","sample_bytes":4,"seeds":[1,17],"blocks_per_call":1,"pixels_per_call":16"#),
-            Inputs::default().add(residual),
+            || Inputs::default().add(residual),
         )
         .checked("", "encoder-forward-walsh-hadamard", || (),
             |()| forward_lossless_4x4(black_box(residual), dpcm),
@@ -113,7 +113,7 @@ fn secondary(depth: BitDepth, coefficients: &[i32]) {
         Case::new(
             depth, name, "forward-ist",
             format_args!(r#""shape":[{w},{h}],"coefficient_storage":{count},"count":{n},"kernel":{kernel},"secondary_type":{tx_type},"transpose":{transpose},"scan_class":"2d","seeds":[1,7],"guard":{},"mutable_state":"restore-coefficients","blocks_per_call":1,"copy_control":"encode/{}/{restore_control}""#, i32::MAX, depth.bits()),
-            inputs(),
+            inputs,
         )
         .pair("encoder-forward-ist", initial,
             |out| { reset(out); ScalarKernels.forward_ist(black_box(&layout), &mut out[..count]) },
@@ -122,7 +122,7 @@ fn secondary(depth: BitDepth, coefficients: &[i32]) {
         Case::new(
             depth, &restore_control, "restore-coefficients",
             format_args!(r#""coefficient_storage":{count},"seeds":[1,7],"guard":{},"mutable_state":"copy-only","blocks_per_call":1"#, i32::MAX),
-            inputs(),
+            inputs,
         )
         .variant("", "copy-only", initial,
             |out| { for (target, &value) in out.iter_mut().zip(reference) { *target = value; } },
@@ -163,7 +163,7 @@ fn quantize(depth: BitDepth, coefficients: &[i32]) {
                 Case::new(
                     depth, &format!("{}{suffix}", stringify!($name)), stringify!($name),
                     format_args!(r#""coefficient_count":{count},"dc_quant":160,"ac_quant":240,"dq_denom":2,"rounding_q8":96,"weight_count":{},"sample_bytes":4,"offsets":[0,0,0],"units":"coefficients","pattern":"{pattern}","seeds":[1,7],"guard":{guard},"mutable_state":"overwrite""#, weights.len()),
-                    Inputs::default().add(coeffs).add(weights).add(&initial()[0]).add(&initial()[1]),
+                    || Inputs::default().add(coeffs).add(weights).add(&initial()[0]).add(&initial()[1]),
                 )
                 .pair(concat!("encoder-", stringify!($name)), initial,
                     |[levels, dequant]| ScalarKernels.$name(&q, black_box(coeffs), &mut levels[..count], &mut dequant[..count]),
@@ -209,7 +209,7 @@ fn trellis(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         Case::new(
             depth, name, "tcq-step",
             format_args!(r#""state_count":{},"slots_per_state":3,"lambda":{lambda},"pattern":"{pattern}","seeds":[1,7]"#, tcq::STATES),
-            Inputs::default().add(&prev).add(branches.dist.as_flattened()).add(branches.rate.as_flattened()),
+            || Inputs::default().add(&prev).add(branches.dist.as_flattened()).add(branches.rate.as_flattened()),
         )
         .pair("encoder-tcq-step", || (),
             |()| ScalarKernels.tcq_step(black_box(&prev), black_box(&branches), lambda),
@@ -234,7 +234,7 @@ fn cctx(depth: BitDepth, coefficients: &[i32]) {
             format_args!(
                 r#""coefficient_count":{count},"sample_bytes":4,"offsets":[0,0],"units":"coefficients","pattern":"seeded-residual-and-reverse","seeds":[1,7]"#
             ),
-            Inputs::default().add(u).add(v),
+            || Inputs::default().add(u).add(v),
         );
         let oracle = |_: &mut ()| ScalarKernels.cctx_stats(black_box(u), black_box(v));
         case.pair(
@@ -275,7 +275,7 @@ fn cctx(depth: BitDepth, coefficients: &[i32]) {
         Case::new(
             depth, name, "cctx-rotate",
             format_args!(r#""coefficient_count":{count},"sample_bytes":4,"offsets":[0,0],"units":"coefficients","rotation":[181,181],"pattern":"seeded-residual-and-reverse","seeds":[1,7],"guard":{guard},"mutable_state":"restore-coefficients","copy_control":"encode/{}/{name}/restore""#, depth.bits()),
-            inputs(),
+            inputs,
         )
         .pair("encoder-cctx-rotate", initial,
             |out| {
@@ -292,7 +292,7 @@ fn cctx(depth: BitDepth, coefficients: &[i32]) {
         Case::new(
             depth, &format!("{name}/restore"), "restore-cctx-coefficients",
             format_args!(r#""coefficient_count":{count},"sample_bytes":4,"seeds":[1,7],"guard":{guard},"mutable_state":"copy-only""#),
-            inputs(),
+            inputs,
         )
         .variant("", "copy-only", initial,
             |[dst_u, dst_v]| {
