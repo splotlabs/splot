@@ -102,8 +102,8 @@ jobs:
           floor = os.environ['AUDIT_FLOOR']
           if floor == 'sse2':
               os.environ['RUSTFLAGS'] = '-C target-cpu=x86-64'
-          policy = 'sse2' if floor == 'sse2' else 'avx2'
-          env = {**os.environ, 'SPLOT_SIMD': policy, 'SPLOT_KERNEL_JSON': '2'}
+          primary = 'sse2' if floor == 'sse2' else 'avx2'
+          env = {**os.environ, 'SPLOT_SIMD': 'auto', 'SPLOT_KERNEL_JSON': '2'}
           sys.path.insert(0, 'scripts')
           spec = importlib.util.spec_from_file_location('kernel_cli', 'scripts/kernel-suite.py')
           cli = importlib.util.module_from_spec(spec)
@@ -112,6 +112,14 @@ jobs:
           suites = {name: cli.SUITES[name] for name in names}
           cargo = subprocess.check_output(cli.build_command('ci-release', suites), text=True)
           binaries = cli.executables(cargo, suites)
+          probe = cli.run_suite(binaries['splot_recon'], 'splot_recon',
+                                suites['splot_recon'], env, root, 'list')
+          auto, = {row['resolved_backend'] for row in probe if row['workload_id']}
+          policies = [primary]
+          if primary == 'sse2' and auto in ('avx2', 'avx512'):
+              policies.append('avx2')
+          if auto == 'avx512':
+              policies.append('avx512')
           out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'kernel-pairs'
           out.mkdir()
           digests = {}
@@ -119,44 +127,66 @@ jobs:
               with open(executable, 'rb') as binary:
                   digests[name] = hashlib.file_digest(binary, 'sha256').hexdigest()
           manifest = dict(revision=revision, profile='ci-release', floor=floor,
-                          policy=policy, binaries=digests)
+                          policies=policies, auto_backend=auto, binaries=digests)
           (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
           print(json.dumps(manifest), flush=True)
-          required = {'splot_decode': ('cdef/', 'gdf/', 'ccso/', 'deblock/'),
-                      'splot_recon': ('recon/bawp/', 'recon/clip_add_bytes/', 'film-grain/')}
+          required = {'splot_decode': ('cdef/', 'gdf/', 'ccso/', 'deblock/', 'cfl/', 'tip/', 'refinemv/'),
+                      'splot_recon': ('recon/bawp/', 'recon/clip_add_bytes/', 'film-grain/', 'subpel/'),
+                      'motion_transform_kernels': ('warp/', 'ist/', 'optflow/')}
+          direct = ('optflow/8/packed8-sad/direct-avx2',
+                    'warp/8/sheared/compound/direct-interior',
+                    'subpel/10/4x8/horizontal/word/put/avx2')
           failed = []
           for suite, test in suites.items():
               binary = binaries[suite]
-              listed = cli.run_suite(binary, suite, test, env, root, 'list')
-              rows = [row for row in listed if (row['descriptor'] or {}).get('parity')]
-              if not rows:
-                  failed.append(f'{suite}: no registered cases')
-              for prefix in required.get(suite, ()):
-                  if not any(row['selector'].startswith(prefix) for row in rows):
-                      failed.append(f'{suite}: no registered {prefix} cases')
-              checked = []
-              with (out / f'{suite}.jsonl').open('w') as destination:
-                  for row in rows:
-                      label = row['selector']
-                      exact = {**env, 'SPLOT_KERNEL_EXACT': '1', 'SPLOT_KERNEL': label}
-                      try:
-                          verified, = cli.run_suite(binary, suite, row['test'], exact, root,
-                                                    'verify', exact_test=True)
-                          assert verified == {**row, 'mode': 'verify'}, 'Fixture identity changed.'
-                      except (SystemExit, ValueError, AssertionError) as error:
-                          message = f'{suite} / {label}: {error}'
-                          failed.append(message)
-                          print(message, flush=True)
-                          continue
-                      print(json.dumps(verified), file=destination)
-                      checked.append(verified)
-              ids = collections.Counter(
-                  (row['implementation'], row['implementation_kind'], row['implementation_isa'])
-                  for row in checked
-              )
-              print(f'{suite}: {len(listed)} listed, {len(rows)} registered, {len(checked)} verified', flush=True)
-              for (implementation, kind, isa), count in sorted(ids.items(), key=lambda item: repr(item[0])):
-                  print(implementation, kind, isa, count)
+              seen = set()
+              for policy in policies:
+                  policy_env = {**env, 'SPLOT_SIMD': policy}
+                  listed = cli.run_suite(binary, suite, test, policy_env, root, 'list')
+                  rows = [row for row in listed if (row['descriptor'] or {}).get('parity')]
+                  for prefix in required.get(suite, ()):
+                      if not any(row['selector'].startswith(prefix) for row in rows):
+                          failed.append(f'{suite} ({policy}): no registered {prefix} cases')
+                  if suite == 'splot_recon':
+                      identities = {row['selector']: row['implementation_isa'] for row in rows}
+                      for label in direct:
+                          eligible = (label not in identities if policy == 'sse2'
+                                      else identities.get(label) == 'avx2')
+                          if not eligible:
+                              failed.append(f'{policy}: unexpected eligibility for {label}')
+                  if not rows:
+                      failed.append(f'{suite} ({policy}): no registered cases')
+                  checked = []
+                  with (out / f'{suite}-{policy}.jsonl').open('w') as destination:
+                      for row in rows:
+                          label = row['selector']
+                          identity = tuple(row[key] for key in ('test', 'selector', 'workload_id',
+                                           'input_fingerprint', 'implementation',
+                                           'implementation_kind', 'implementation_isa'))
+                          identity += (json.dumps(row['descriptor'], sort_keys=True),)
+                          if identity in seen:
+                              continue
+                          seen.add(identity)
+                          exact = {**policy_env, 'SPLOT_KERNEL_EXACT': '1', 'SPLOT_KERNEL': label}
+                          try:
+                              verified, = cli.run_suite(binary, suite, row['test'], exact, root,
+                                                        'verify', exact_test=True)
+                              assert verified == {**row, 'mode': 'verify'}, 'Fixture identity changed.'
+                          except (SystemExit, ValueError, AssertionError) as error:
+                              message = f'{suite} ({policy}) / {label}: {error}'
+                              failed.append(message)
+                              print(message, flush=True)
+                              continue
+                          print(json.dumps(verified), file=destination)
+                          checked.append(verified)
+                  ids = collections.Counter(
+                      (row['implementation'], row['implementation_kind'], row['implementation_isa'])
+                      for row in checked
+                  )
+                  print(f'{suite} ({policy}): {len(listed)} listed, {len(rows)} registered, '
+                        f'{len(checked)} new identities verified', flush=True)
+                  for (implementation, kind, isa), count in sorted(ids.items(), key=lambda item: repr(item[0])):
+                      print(implementation, kind, isa, count)
           if failed:
               (out / 'failures.json').write_text(json.dumps(failed, indent=2) + '\n')
               raise SystemExit(f'Failed {len(failed)} exact checks or required groups.')
