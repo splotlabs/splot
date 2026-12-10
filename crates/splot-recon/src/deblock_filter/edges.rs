@@ -279,18 +279,31 @@ fn band<E: EdgeSample>(
     samples: &mut [E],
     stride: usize,
     first: usize,
-    (edges, segments, edge_stride): (&[DeblockEdge], usize, usize),
+    runs: (&[DeblockEdge], usize, usize),
     live: &[bool],
     max_sample: i16,
 ) {
-    splot_core::with_simd!(backend, simd => {
-        for (column, _) in live.iter().enumerate().filter(|(_, live)| **live) {
-            let column_edges = edges.get(column..).unwrap_or_default();
-            let first = first + LINES * column;
-            let runs = (column_edges, segments, edge_stride);
-            run_with_simd::<_, E, true>(simd, samples, stride, first, runs, max_sample, ramp_step);
-        }
-    });
+    splot_core::with_simd!(backend, simd => band_lanes(simd, samples, stride, first, runs, live, max_sample, ramp_step));
+}
+
+#[inline]
+#[expect(clippy::too_many_arguments)]
+fn band_lanes<S: Simd, E: EdgeSample>(
+    simd: S,
+    samples: &mut [E],
+    stride: usize,
+    first: usize,
+    (edges, segments, edge_stride): (&[DeblockEdge], usize, usize),
+    live: &[bool],
+    max_sample: i16,
+    step: impl portable::Step<S>,
+) {
+    for (column, _) in live.iter().enumerate().filter(|(_, live)| **live) {
+        let column_edges = edges.get(column..).unwrap_or_default();
+        let first = first + LINES * column;
+        let runs = (column_edges, segments, edge_stride);
+        run_with_simd::<_, E, true>(simd, samples, stride, first, runs, max_sample, step);
+    }
 }
 
 #[cfg(test)]

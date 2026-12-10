@@ -120,6 +120,125 @@ fn reference(
     width
 }
 
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_vertical_band() {
+    use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+
+    const STRIDE: usize = 32;
+    const FIRST: usize = STRIDE + REACH;
+    const LIVE: [bool; 3] = [true, false, true];
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let backend = resolved.backend();
+    for (depth, storage) in [(BitDepth::Eight, 8), (BitDepth::Ten, 16)] {
+        for segments in [5, 9] {
+            let max = i32::from(depth.max_sample());
+            let mut rng = Noise(0xc924_5241);
+            let original = plane(&mut rng, STRIDE * (segments * LINES + 2), max);
+            let edges: Vec<_> = (0..segments * LIVE.len())
+                .map(|_| random_edge(&mut rng, max, REACH))
+                .collect();
+            let mut expected = original.clone();
+            for segment in 0..segments {
+                for (col, &live) in LIVE.iter().enumerate() {
+                    if live {
+                        reference(
+                            &mut expected,
+                            FIRST + LINES * (segment * STRIDE + col),
+                            1,
+                            STRIDE,
+                            edges[segment * LIVE.len() + col],
+                            depth,
+                        );
+                    }
+                }
+            }
+            assert_ne!(expected, original);
+            let runs = (edges.as_slice(), segments, LIVE.len());
+            let workload = format!("recon/deblock-vertical-band/{}bit/{segments}", depth.bits());
+            let descriptor = |work| {
+                format!(
+                    r#"{{"version":1,"parity":true,"bit_depth":{},"storage_bits":{storage},"stride":{STRIDE},"first":{FIRST},"segments":{segments},"live":[true,false,true],"timed_work":"{work}"}}"#,
+                    depth.bits(),
+                )
+            };
+            let hash = fingerprint(original.iter().flat_map(|&n| n.to_le_bytes()).chain(
+                edges.iter().flat_map(|&edge| {
+                    let [q0, q1] = edge.q_thr().to_le_bytes();
+                    let [s0, s1] = edge.side().to_le_bytes();
+                    [
+                        q0,
+                        q1,
+                        s0,
+                        s1,
+                        edge.max_width_neg() as u8,
+                        edge.max_width_pos() as u8,
+                        u8::from(edge.prev_lossless()),
+                        u8::from(edge.curr_lossless()),
+                    ]
+                }),
+            ));
+            macro_rules! register {
+                ($sample:ty, $name:literal, $id:expr, $source:expr, $work:literal, $want:ident, $run:expr) => {{
+                    let src: Vec<_> = original.iter().map(|&v| v as $sample).collect();
+                    let mut out = vec![0 as $sample; src.len()];
+                    checked_case(
+                        &format!("{workload}/{}", $name),
+                        &Fixture {
+                            workload_id: &workload,
+                            descriptor: &descriptor($work),
+                            input_fingerprint: hash,
+                            requested_policy: policy.as_str(),
+                            resolved_backend: resolved.name(),
+                            implementation: $id,
+                            source: $source,
+                            production_dispatch: false,
+                        },
+                        out.as_mut_slice(),
+                        |out| {
+                            out.copy_from_slice(std::hint::black_box(&src));
+                            $run(out);
+                        },
+                        |out, ()| {
+                            assert!(out.iter().map(|&v| v.to_u16()).eq($want.iter().copied()))
+                        },
+                    );
+                }};
+            }
+            let isa = backend.kind().as_str();
+            let generic = format!("deblock.vertical-band.generic.{isa}");
+            macro_rules! portable {
+                ($sample:ty) => {{
+                    splot_core::with_simd!(backend, simd => register!(
+                        $sample, "generic", &generic, KernelSource::GenericSimd(isa),
+                        "restore-and-filter", expected,
+                        |out| band_lanes(simd, out, STRIDE, FIRST, runs, &LIVE, max as i16, ramp_step)
+                    ));
+                    register!($sample, "restore", "copy-only", KernelSource::Control,
+                        "restore", original, |_| ());
+                }};
+            }
+            if depth == BitDepth::Eight {
+                portable!(u8);
+                #[cfg(target_arch = "x86_64")]
+                if let Some(token) = backend.avx2_token() {
+                    register!(
+                        u8,
+                        "native",
+                        "deblock.vertical-band.native.avx2",
+                        KernelSource::NativeSimd("avx2"),
+                        "restore-and-filter",
+                        expected,
+                        |out| avx2_u8::band(token, out, STRIDE, FIRST, runs, &LIVE)
+                    );
+                }
+            } else {
+                portable!(u16);
+            }
+        }
+    }
+}
+
 fn check_portable(
     orig: &[u16],
     stride: usize,
