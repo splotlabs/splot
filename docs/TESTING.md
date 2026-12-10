@@ -52,7 +52,9 @@ With `--dirty`, the snapshot skips `metadata.json`, `raw.jsonl`, `summary.md`,
 `replay.txt`, and `diagnostics.log` in recognized report directories. The new
 report's `diagnostics.log` lists the skipped paths. Store ordinary inputs elsewhere.
 Keep the cache and temporary files outside the source checkout.
-Set `XDG_CACHE_HOME` and `TMPDIR` if necessary.
+Set `XDG_CACHE_HOME` and `TMPDIR` if necessary. The runner executes cached
+binaries. Use a private cache and parent directory with write access only for
+trusted users. Reuse a cache only if you trust its contents.
 
 ```sh
 for depth in Eight Ten; do
@@ -76,10 +78,10 @@ on the respective host for separate counter runs.
 per cache directory. Keep other builds and measurements idle when using
 separate caches, saved executables, or a profiler.
 
-A negative change means faster. Require two repeats of six balanced pairs.
-Within each repeat, require five pairs in the same direction and an absolute
-paired median above the 90th percentile of absolute A/A changes. Report the
-reset-only case (for example, `gdf/reset/mixed/Eight/16x2`) separately.
+A negative change means faster. Require at least two repeats of six balanced
+pairs. At least five pairs in each repeat must favor the same side across all
+repeats. Each absolute paired median must exceed the 90th percentile of absolute
+A/A changes. Report reset-only cases separately, for example `gdf/reset/mixed/Eight/16x2`.
 
 For legacy fixtures, check parity and compare the same case in each executable.
 
@@ -185,7 +187,7 @@ keeps its own selector, depth, and result.
 
 | Family | Quick selection | Wider selection |
 | --- | --- | --- |
-| GDF | Both depths, 16×2 mixed classes with a reduced or full range, uniform classes with a full range, flat input, and a 64×8 active filter run | More portable and target pairs for 16×2 |
+| GDF | Both depths, 16×2 mixed classes with a reduced or full range, uniform classes with a full range, flat input, and a 64×8 active filter run | Six portable 16×2 cases that complement the quick target cases |
 | Motion compensation | Both depths, 4×16 compact interior and 8×32 clamped border with a one-sample offset and 1,984-sample pitch | 1,920-sample interior, repeated 1,984-sample border, and 64×64 interior |
 | Inverse transform | Both depths, 32×32 DC, sparse, dense, and zero skip, plus the copy control and a 10-bit input above the narrow limit | 4×4 and 8×8 dense blocks and 16×16 coefficient prefixes |
 | Encoder difference mask | Both depths, 15, 16, and 17 `u16` input samples | 7, 8, 9, and 256 samples |
