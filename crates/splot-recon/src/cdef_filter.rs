@@ -1340,6 +1340,78 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "isolated kernel timing"]
+    fn kernel_timing_cdef_block() {
+        time_cdef_block::<u8>(8);
+        time_cdef_block::<u16>(10);
+    }
+
+    fn time_cdef_block<T: ReconSample>(depth: u8) {
+        use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+
+        const STRIDE: usize = 13;
+        let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+        let backend = resolved.backend();
+        let isa = backend.kind().as_str();
+        let shift = u32::from(depth - 8);
+        for (boundary, w, h) in [(false, 8, 8), (true, 8, 8), (true, 5, 6)] {
+            let mut rng = 0x2545_f491;
+            let pad: [u16; CDEF_PADDED_AREA] = core::array::from_fn(|i| {
+                let (r, c) = (i / CDEF_PADDED_SIDE, i % CDEF_PADDED_SIDE);
+                if boundary && (r < 2 || c < 2 || r >= h + 2 || c >= w + 2) {
+                    CDEF_UNAVAILABLE
+                } else {
+                    (lcg(&mut rng) >> (32 - depth)) as u16
+                }
+            });
+            let mode = if boundary { "boundary" } else { "interior" };
+            for (pri, sec) in [(6, 2), (6, 0), (0, 2), (0, 0)] {
+                let filter = CdefBlockFilter {
+                    pri_str: pri << shift,
+                    sec_str: sec << shift,
+                    damping: 4 + shift as i32,
+                    dir: 3,
+                    coeff_shift: shift,
+                };
+                let label = format!("recon/cdef-block/{depth}bit/{mode}/{w}x{h}/{pri}-{sec}");
+                let desc = format!(
+                    r#"{{"version":1,"parity":true,"bit_depth":{depth},"storage_bits":{},"width":{w},"height":{h},"output_stride":{STRIDE},"source_stride":{CDEF_PADDED_SIDE},"boundary":{boundary},"primary":{pri},"secondary":{sec},"direction":3,"damping":{},"guard":7,"pixels_per_call":{}}}"#,
+                    8 * size_of::<T>(),
+                    filter.damping,
+                    w * h,
+                );
+                let guard = T::try_from_u16(7).unwrap();
+                splot_core::with_simd!(backend, simd => checked_case(
+                    &label,
+                    &Fixture {
+                        workload_id: &label, descriptor: &desc,
+                        input_fingerprint: fingerprint(pad.iter().flat_map(|&s| s.to_le_bytes())),
+                        requested_policy: policy.as_str(), resolved_backend: resolved.name(),
+                        implementation: &format!("cdef.block.{mode}.{isa}"),
+                        source: KernelSource::generic(isa), production_dispatch: false,
+                    },
+                    &mut [guard; STRIDE * 8],
+                    |out| {
+                        if boundary {
+                            cdef_filter_block_to_valid_stride_simd::<_, _, true>(simd, &pad, w, h, &filter, out, STRIDE)
+                        } else {
+                            cdef_filter_block_to_valid_stride_simd::<_, _, false>(simd, &pad, w, h, &filter, out, STRIDE)
+                        }
+                    },
+                    |out, wrote| {
+                        assert!(wrote);
+                        for (i, &got) in out.iter().enumerate() {
+                            let (r, c) = (i / STRIDE, i % STRIDE);
+                            let want = if r < h && c < w { per_sample_reference(&pad, r, c, &filter) } else { 7 };
+                            assert_eq!(i32::from(got.to_u16()), want);
+                        }
+                    },
+                ));
+            }
+        }
+    }
+
     fn spec_direction(block: &[[i32; 8]; 8]) -> (usize, i32) {
         let mut partial = [[0i32; 15]; 8];
         for (i, row) in block.iter().enumerate() {
