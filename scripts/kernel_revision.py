@@ -551,7 +551,7 @@ def validated_rows(metadata, raw):
         comparable(a, b)
     same = (not legacy and before["binary_sha256"] == after["binary_sha256"]
             and same_implementation(a, b))
-    # Older reports marked cross-backend copies as different implementations.
+    # Identical copies across backends can also carry a consistent false flag.
     prior_copy = (same and a["resolved_backend"] != b["resolved_backend"]
                   and records[0]["same_implementation"] is False)
     recorded_same = same and not prior_copy
