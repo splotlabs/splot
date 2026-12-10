@@ -53,7 +53,7 @@ mod selection {
     }
 
     macro_rules! register {
-        ($d:tt; $($family:ident = $cap:literal => $call:ident),+ $(,)?) => {
+        ($d:tt; $($family:ident = $cap:literal => $call:ident, $isa:literal);+ $(;)?) => {
             #[derive(Clone, Copy, Eq, PartialEq)]
             #[repr(u8)]
             enum Family { $($family = $cap),+ }
@@ -69,8 +69,14 @@ mod selection {
 
             #[cfg(test)]
             impl Family {
-                const fn implementation(self) -> &'static str {
-                    match self { $(Self::$family => concat!("subpel.byte.neon.", stringify!($call))),+ }
+                const fn info(self) -> FamilyInfo {
+                    match self {
+                        $(Self::$family => FamilyInfo {
+                            implementation: concat!("subpel.byte.neon.", stringify!($call)),
+                            variant: stringify!($call),
+                            isa: $isa,
+                        }),+
+                    }
                 }
             }
 
@@ -84,8 +90,8 @@ mod selection {
                     match CAP { $($cap => Family::$family,)+ _ => unreachable!() }
                 }
 
-                pub(in crate::subpel_mc) const fn implementation(&self) -> &'static str {
-                    Self::family().implementation()
+                pub(in crate::subpel_mc) const fn info(&self) -> FamilyInfo {
+                    Self::family().info()
                 }
 
                 #[inline]
@@ -96,9 +102,9 @@ mod selection {
 
             #[cfg(test)]
             macro_rules! for_each_registered {
-                ($d job:expr, |$d implementation:ident, $d family:ident| $d body:block) => {
+                ($d job:expr, |$d info:ident, $d family:ident| $d body:block) => {
                     $(if let Some($d family) = $d crate::subpel_mc::eight_bit::neon::dot::DirectFamily::<$cap>::admit($d job) {
-                        let $d implementation = $d family.implementation();
+                        let $d info = $d family.info();
                         $d body
                     })+
                 };
@@ -109,22 +115,41 @@ mod selection {
         };
     }
 
-    register! { $; Mla = 0 => mla, Sdot = 1 => sdot, Usdot = 2 => usdot }
+    register! {
+        $;
+        Mla = 0 => mla, "neon";
+        Sdot = 1 => sdot, "neon+dotprod";
+        Usdot = 2 => usdot, "neon+dotprod+i8mm";
+    }
+
+    #[cfg(test)]
+    #[derive(Clone, Copy)]
+    pub(in crate::subpel_mc) struct FamilyInfo {
+        pub(in crate::subpel_mc) implementation: &'static str,
+        pub(in crate::subpel_mc) variant: &'static str,
+        pub(in crate::subpel_mc) isa: &'static str,
+    }
 
     #[cfg(test)]
     pub(in crate::subpel_mc) struct DirectFamily<const CAP: u8>(());
 
     #[cfg(test)]
-    pub(in crate::subpel_mc) fn implementation(job: &impl Job) -> &'static str {
+    pub(in crate::subpel_mc) fn family_info(job: &impl Job) -> FamilyInfo {
         if job.direct_rank() == 0 {
-            return "subpel.byte.neon.shared";
+            return FamilyInfo {
+                implementation: "subpel.byte.neon.shared",
+                variant: "shared",
+                isa: "neon",
+            };
         }
-        select(families(), || job.usdot_wins()).0.implementation()
+        select(families(), || job.usdot_wins()).0.info()
     }
 }
 pub(super) use selection::run;
 #[cfg(test)]
-pub(in crate::subpel_mc) use selection::{DirectFamily, for_each_registered, implementation};
+pub(in crate::subpel_mc) use selection::{
+    DirectFamily, FamilyInfo, family_info, for_each_registered,
+};
 
 #[cfg(test)]
 fn rank(w: usize, horizontal: bool) -> u8 {
@@ -420,7 +445,7 @@ const fn families() -> u8 {
 #[cfg(test)]
 mod tests {
     use super::super::{Put, Strip, put};
-    use super::{families, for_each_registered, implementation, with_family_cap};
+    use super::{families, family_info, for_each_registered, with_family_cap};
     use crate::subpel_mc::{InterpolationFilter, block::Window};
 
     #[test]
@@ -450,11 +475,11 @@ mod tests {
                     _ => "sdot",
                 };
                 let mut output = [0_u8; 64];
-                let implementation = with_family_cap(cap, || {
+                let info = with_family_cap(cap, || {
                     assert!(put(neon, &block, &mut output, 8));
-                    implementation(job)
+                    family_info(job)
                 });
-                let family = implementation.strip_prefix("subpel.byte.neon.").unwrap();
+                let family = info.variant;
                 assert_eq!(family, expected);
                 assert_eq!(families(), saved);
                 if cap == 0 {
@@ -469,7 +494,7 @@ mod tests {
                 );
             }
             let mut available = Vec::new();
-            for_each_registered!(job, |name, family| {
+            for_each_registered!(job, |info, family| {
                 let mut output = [0; 64];
                 family.run(
                     neon,
@@ -482,8 +507,8 @@ mod tests {
                     ),
                 );
                 assert_eq!(output, reference);
-                assert!(!available.contains(&name));
-                available.push(name);
+                assert!(!available.contains(&info.implementation));
+                available.push(info.implementation);
             });
             assert_eq!(
                 available.len(),

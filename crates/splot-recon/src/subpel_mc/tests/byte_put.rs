@@ -10,7 +10,7 @@ use super::{
 };
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
 use fearless_simd::Neon;
-use neon::dot::{for_each_registered, implementation};
+use neon::dot::{FamilyInfo, family_info, for_each_registered};
 use std::{fmt::Debug, hint::black_box};
 
 const SOURCE: usize = 64;
@@ -53,7 +53,7 @@ impl MotionCase<'_> {
     fn check<T: Copy + Debug + Eq, R: Debug + Eq>(
         &self,
         operation: &str,
-        (variant, implementation, dispatch): (&str, &str, bool),
+        (variant, info, dispatch): (&str, FamilyInfo, bool),
         (expected, result): (&[T], R),
         mut call: impl FnMut(&mut [T]) -> R,
     ) {
@@ -99,8 +99,8 @@ impl MotionCase<'_> {
             input_fingerprint: self.signature,
             requested_policy: self.policy,
             resolved_backend: self.backend,
-            implementation,
-            source: KernelSource::NativeSimd("neon"),
+            implementation: info.implementation,
+            source: KernelSource::NativeSimd(info.isa),
             production_dispatch: dispatch,
         };
         let mut output = vec![expected[0]; expected.len()];
@@ -150,7 +150,7 @@ fn exercise_strips(
     };
     case.check(
         "byte-put",
-        (dispatch, implementation(job), true),
+        (dispatch, family_info(job), true),
         (&bytes, true),
         |output| neon::put(t, black_box(block), output, stride),
     );
@@ -179,8 +179,8 @@ fn exercise_strips(
             .unwrap()
         }),
     );
-    for_each_registered!(job, |id, family| {
-        let variant = (id.rsplit('.').next().unwrap(), id, false);
+    for_each_registered!(job, |info, family| {
+        let variant = (info.variant, info, false);
         macro_rules! strip_case {
             ($name:literal, $expected:ident, |$out:ident| $sink:expr) => {
                 case.check($name, variant, (&$expected, ()), |$out| {
@@ -252,25 +252,25 @@ fn exercise_compound<const CELL: bool>(
             neon::compound_strips(t, [blocks], FORWARD, [(output, stride)])
         }
     };
-    let id = implementation(job);
+    let info = family_info(job);
     case.check(
         operation,
-        ("dispatch", id, true),
+        ("dispatch", info, true),
         (&expected, true),
         dispatch,
     );
-    if id.rsplit('.').next() == Some("usdot") {
+    if info.variant == "usdot" {
         neon::dot::with_family_cap(1, || {
             case.check(
                 operation,
-                ("dispatch-sdot", implementation(job), true),
+                ("dispatch-sdot", family_info(job), true),
                 (&expected, true),
                 dispatch,
             );
         });
     }
-    for_each_registered!(job, |id, family| {
-        let variant = (id.rsplit('.').next().unwrap(), id, false);
+    for_each_registered!(job, |info, family| {
+        let variant = (info.variant, info, false);
         case.check(operation, variant, (&expected, ()), |output| {
             family.run(
                 t,
@@ -294,8 +294,8 @@ fn exercise_cells(
     let windows = [&windows[0], &windows[1]];
     let refs = [(source, GEOMETRY); 2];
     let job = &neon::Windows(refs, windows, [BOUNDS; 2], FORWARD, &mut [], stride);
-    for_each_registered!(job, |id, family| {
-        let variant = (id.rsplit('.').next().unwrap(), id, false);
+    for_each_registered!(job, |info, family| {
+        let variant = (info.variant, info, false);
         case.check("cell-windows", variant, (expected, true), |output| {
             family.run(
                 t,
@@ -315,8 +315,8 @@ fn exercise_cells(
     };
     let mut admission_written = [[0; 4]; 2];
     let job = &neon::Programs(neon::Program { ..program }, 8, &mut admission_written);
-    for_each_registered!(job, |id, family| {
-        let variant = (id.rsplit('.').next().unwrap(), id, false);
+    for_each_registered!(job, |info, family| {
+        let variant = (info.variant, info, false);
         case.check(
             "cell-program",
             variant,
@@ -349,15 +349,24 @@ fn exercise_pair(case: &MotionCase<'_>, t: Neon, blocks: [&Block<'_, u8>; 2], pi
     let split = first.len() - 1;
     let expected = [first, second].concat();
     let [left, right] = black_box(blocks);
-    let job = &neon::Strip(
-        left,
-        &mut Put::<u8> {
-            output: &mut [],
-            stride,
-        },
-    );
-    for_each_registered!(job, |id, family| {
-        let variant = (id.rsplit('.').next().unwrap(), id, false);
+    let job = &neon::Strips([
+        neon::Strip(
+            left,
+            &mut Put::<u8> {
+                output: &mut [],
+                stride,
+            },
+        ),
+        neon::Strip(
+            right,
+            &mut Put::<u8> {
+                output: &mut [],
+                stride,
+            },
+        ),
+    ]);
+    for_each_registered!(job, |info, family| {
+        let variant = (info.variant, info, false);
         case.check("paired-put", variant, (&expected, ()), |out| {
             let (first, second) = out.split_at_mut(split);
             family.run(
