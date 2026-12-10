@@ -412,7 +412,9 @@ def summary(metadata, rows):
         power_mode = macos.get("power_mode")
         if power_mode is not None:
             power = f"{power or 'source unavailable'}, mode {power_mode}"
-        lines.append(f"- {host['os']} {host['release']} on {cpu}. Placement {policy}. "
+        system = (f"macOS {macos['os_version']}" if macos.get("os_version")
+                  else f"{host['os']} {host['release']}")
+        lines.append(f"- {system} on {cpu}. Placement {policy}. "
                      f"Power context {power or 'unavailable'}.")
         lines.append("- Whole-decode status **unmeasured here**.")
     lines.extend(["", "See `metadata.json` for provenance and `replay.txt` for the replay command.", ""])
@@ -506,10 +508,17 @@ def review(paths):
                                         "qos_policy", "launcher_nice", "power_source", "power_mode")],
         )
 
+    def workload_identity(metadata):
+        return [
+            tuple(metadata["workloads"][side][key] for key in
+                  ("suite", "selector", "workload_id", "input_fingerprint", "descriptor", "requested_policy"))
+            for side in ("before", "after")
+        ]
+
     if (
         host_identity(first) != host_identity(second)
         or first["measurement"] != second["measurement"]
-        or first["workloads"] != second["workloads"]
+        or workload_identity(first) != workload_identity(second)
     ):
         raise ValueError("Report machine, measurement options, or workload identity differs.")
     for side in ("before", "after"):
@@ -602,6 +611,8 @@ def comparison_flags(args):
         value = getattr(args, name)
         if name.endswith("_backend") and value is None:
             value = os.environ.get("SPLOT_SIMD")
+        if name == "instructions" and value is not None:
+            value = value.resolve()
         if value is not None:
             flags.extend(["--" + name.replace("_", "-"), str(value)])
     if args.legacy:
