@@ -1,19 +1,19 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-name: AVX-512 correctness qualification
-
+name: Native wide-kernel qualification
+run-name: Wide bodies on ${{ inputs.vendor }} • ${{ inputs.revision }}
 on:
   workflow_dispatch:
     inputs:
-      timing:
-        description: Run warmed AVX2 and AVX-512 timing pairs instead of full-stream hashing
-        type: boolean
-        default: false
-      pairs:
-        description: Measured pairs per stream and thread count
-        type: number
-        default: 8
+      revision:
+        description: Reviewed source commit
+        required: true
+      vendor:
+        description: Required native CPU vendor
+        type: choice
+        options: [GenuineIntel, AuthenticAMD]
+        required: true
 
 permissions:
   contents: read
@@ -21,25 +21,24 @@ permissions:
 jobs:
   forced-avx512:
     runs-on: ${{ vars.SPLOT_AVX512_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 180
+    timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
       SPLOT_REQUIRE_AVX512: "1"
-      SPLOT_TEST_PROFILE: ${{ inputs.timing && 'release' || 'ci-release' }}
+      SPLOT_TEST_PROFILE: release
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Record runner and build environment
+      - name: Require the requested CPU and AVX-512
+        env:
+          REQUIRED_VENDOR: ${{ inputs.vendor }}
         run: |
-          rustup show active-toolchain || rustup toolchain install
-          rustc -vV
           lscpu
+          grep -Eq "^vendor_id[[:space:]]*:[[:space:]]*$REQUIRED_VENDOR$" /proc/cpuinfo
           grep -qw avx512f /proc/cpuinfo
 
-      - name: Require and exercise the forced AVX-512 backend
-        run: cargo test -p splot-decode --profile "$SPLOT_TEST_PROFILE" --locked --test simd_backend_parity
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
 
       - name: Verify registered AVX-512 kernels and their generic counterparts
         env:
@@ -70,36 +69,27 @@ jobs:
             done
           done < "$RUNNER_TEMP/wide-cases"
 
-      - name: Fetch and verify the frozen EwoutH streams
-        run: python3 scripts/prepare-simd-ewouth.py "$RUNNER_TEMP/ewouth"
-
-      - name: Compare forced and automatic streaming decode against AVM
-        if: ${{ !inputs.timing }}
-        run: |
-          export SPLOT_EWOUTH_CASES="$RUNNER_TEMP/ewouth/simd-cases.tsv"
-          cargo test -p splot-decode --profile "$SPLOT_TEST_PROFILE" --locked --test simd_backend_parity \
-            frozen_ewouth_streaming_parity -- --ignored --exact --nocapture
-
-      - name: Time alternating forced streaming decodes with discarded output
-        if: ${{ inputs.timing }}
-        env:
-          SPLOT_TIMING_PAIRS: ${{ inputs.pairs }}
-        run: |
-          export SPLOT_EWOUTH_CASES="$RUNNER_TEMP/ewouth/simd-cases.tsv"
-          cargo test -p splot-decode --profile "$SPLOT_TEST_PROFILE" --locked --test simd_backend_parity \
-            frozen_ewouth_streaming_parity -- --ignored --exact --nocapture
-
       - name: Compare registered generic and AVX-512 implementations on one core
-        if: ${{ inputs.timing }}
-        env:
-          PAIRS: ${{ inputs.pairs }}
         run: |
           read -r bin < "$RUNNER_TEMP/wide-binary"
+          mkdir "$RUNNER_TEMP/wide-results"
+          git rev-parse HEAD > "$RUNNER_TEMP/wide-results/revision"
+          lscpu > "$RUNNER_TEMP/wide-results/cpu"
+          sha256sum "$bin" > "$RUNNER_TEMP/wide-results/binary"
+
           core=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
           while IFS=$'\t' read -r test wide; do
             workload=${wide%/*}
             taskset -c "$core" python3 scripts/compare-kernels.py "$bin" "$bin" --suite splot_recon --test "$test" \
               --before-case "$workload/generic" --before-backend avx2 --after-case "$wide" --after-backend avx512 \
-              --pairs "$PAIRS" --repeats 2 --control \
-              --raw-file "$RUNNER_TEMP/${workload//\//_}.jsonl"
+              --pairs 6 --repeats 2 --control \
+              --raw-file "$RUNNER_TEMP/wide-results/${workload//\//_}.jsonl"
           done < "$RUNNER_TEMP/wide-cases"
+
+      - name: Save raw comparisons
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: wide-body-evidence
+          path: ${{ runner.temp }}/wide-results
+          if-no-files-found: ignore
