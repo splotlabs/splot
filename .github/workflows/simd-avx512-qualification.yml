@@ -73,12 +73,23 @@ jobs:
           done
           lscpu > results/cpu
           rustc -vV > results/rustc
-      - name: Check the project and run the changed crate tests
+      - name: Check the project
+        id: quality
         if: ${{ inputs.check }}
+        continue-on-error: true
         working-directory: candidate
+        run: cargo xtask ci --fast
+      - name: Test reconstruction and decoding, and verify public palette selection
+        id: tests
+        if: ${{ inputs.check }}
+        continue-on-error: true
+        working-directory: candidate
+        env:
+          SPLOT_SIMD: avx512
+          RUST_MIN_STACK: 16777216
         run: |
-          cargo xtask ci --fast
           cargo test --profile ci-release --locked -p splot-recon -p splot-decode --lib
+          python3 scripts/kernel-suite.py verify --profile ci-release --suite splot_recon --case recon/palette --json > ../results/public-palette.jsonl
       - name: Fetch and verify the frozen EwoutH streams
         run: python3 candidate/scripts/prepare-simd-ewouth.py "$RUNNER_TEMP/ewouth"
       - name: Verify the full displayed pictures for both decoders and thread counts
@@ -121,3 +132,6 @@ jobs:
           name: grain-policy-evidence
           path: results
           if-no-files-found: ignore
+      - name: Require each requested project check to pass
+        if: ${{ always() && inputs.check && (steps.quality.outcome != 'success' || steps.tests.outcome != 'success') }}
+        run: exit 1
