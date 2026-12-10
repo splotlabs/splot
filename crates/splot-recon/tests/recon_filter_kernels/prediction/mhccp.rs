@@ -23,8 +23,12 @@ pub(super) fn blocks<T: ReconSample>(bench: Bench, size: IntraRectBlockSize, inp
         linear: &q3[..w],
         centre: &q3[1..=w],
     };
-    let target: Vec<_> = words(&input[..w]).map(|v| v as u16).collect();
-    let chroma = [[target.as_slice(); 2]; 2];
+    let targets = [&input[..w], &input[w..2 * w]].map(|edge| {
+        edge.iter()
+            .map(|sample| sample.to_u16())
+            .collect::<Vec<_>>()
+    });
+    let chroma = targets.each_ref().map(|plane| [plane.as_slice(); 2]);
     let layout = format!(
         r#"{{"edge_lengths":[{w},{w}],"planes":2,"input_fractional_bits":3,"output_coefficients":6}}"#
     );
@@ -49,13 +53,13 @@ pub(super) fn blocks<T: ReconSample>(bench: Bench, size: IntraRectBlockSize, inp
         |(), actual| {
             // AV2 § 7.13.7 statistics and the AVM 1.0.0-638-ga1ec4594d9 solver.
             let expected = match (depth, w) {
-                (BitDepth::Eight, 8) => [65_468, -6, 61],
-                (BitDepth::Eight, 16) => [65_086, 40, 378],
-                (BitDepth::Ten, 8) => [65_432, -39, 154],
-                (BitDepth::Ten, 16) => [65_485, 6, 52],
+                (BitDepth::Eight, 8) => [[65_468, -6, 61], [4_621, 20_173, 47_963]],
+                (BitDepth::Eight, 16) => [[65_086, 40, 378], [12_169, -845, 58_157]],
+                (BitDepth::Ten, 8) => [[65_432, -39, 154], [-1_886, 897, 53_493]],
+                (BitDepth::Ten, 16) => [[65_485, 6, 52], [17_993, 1_012, 33_830]],
                 _ => unreachable!(),
             };
-            assert_eq!(actual, [expected; 2]);
+            assert_eq!(actual, expected);
         },
     );
     let (linear, centre) = (&q3[..n], &q3[1..=n]);
@@ -108,11 +112,21 @@ pub(super) fn blocks<T: ReconSample>(bench: Bench, size: IntraRectBlockSize, inp
             r#"{{"predictors":[{params:?},{second:?}],"input_fractional_bits":3,"sample_bytes":{},"strides":[{w},{w}],"offset":{OFFSET},"guard":{GUARD}}}"#,
             size_of::<T>()
         );
-        bench.case(pair, size).run(
+        let case = bench.case(pair, size);
+        let mut state = [guarded::<T>(n), guarded::<T>(n)];
+        let reference = case
+            .verifying()
+            .then(|| [expected(params), expected(second)]);
+        if let Some(want) = &reference {
+            for (output, want) in state.iter_mut().zip(want) {
+                prime_block(output, w, w, want);
+            }
+        }
+        case.run(
             &route,
             &layout,
             inputs(),
-            [guarded::<T>(n), guarded::<T>(n)],
+            state,
             |[u, v]| {
                 MhccpPredictor::predict_planes_with(
                     backend,
@@ -125,8 +139,9 @@ pub(super) fn blocks<T: ReconSample>(bench: Bench, size: IntraRectBlockSize, inp
             },
             |[u, v], written| {
                 assert!(written);
-                check_block(u, w, w, &expected(params));
-                check_block(v, w, w, &expected(second));
+                let [want_u, want_v] = reference.unwrap();
+                check_block(u, w, w, &want_u);
+                check_block(v, w, w, &want_v);
             },
         );
     }

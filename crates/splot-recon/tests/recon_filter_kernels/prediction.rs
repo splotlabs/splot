@@ -60,6 +60,24 @@ struct Case {
 }
 
 impl Case {
+    fn verifying(&self) -> bool {
+        std::env::var_os("SPLOT_KERNEL_VERIFY").is_some() && selected_case(&self.label)
+    }
+
+    fn accepts_auto_dispatch(&self) -> bool {
+        if self.bench.policy == SimdPolicy::Auto {
+            return true;
+        }
+        let exact = std::env::var_os("SPLOT_KERNEL_EXACT").is_some()
+            || std::env::var_os("SPLOT_KERNEL_CALLS").is_some();
+        assert!(
+            !exact || !selected_case(&self.label),
+            "Use SPLOT_SIMD=auto for {}.",
+            self.label,
+        );
+        false
+    }
+
     fn run<S, R>(
         &self,
         implementation: &str,
@@ -114,15 +132,20 @@ impl Case {
             size_of::<T>()
         );
         let (w, h) = (self.width, self.height);
+        let mut output = guarded::<T>(stride * h);
+        let expected = self.verifying().then(expected);
+        if let Some((want, _)) = &expected {
+            prime_block(&mut output, w, stride, want);
+        }
         let mut run = run;
         self.run(
             implementation,
             &layout,
             input,
-            guarded::<T>(stride * h),
+            output,
             |output| run(payload(output)),
             |output, result| {
-                let (want, want_result) = expected();
+                let (want, want_result) = expected.unwrap();
                 assert_eq!(result, want_result, "{}", self.label);
                 check_block(output, w, stride, &want);
             },
@@ -139,6 +162,16 @@ fn payload<T>(buffer: &mut [T]) -> &mut [T] {
     &mut buffer[OFFSET..end]
 }
 
+fn prime_block<T: ReconSample>(buffer: &mut [T], width: usize, stride: usize, expected: &[u16]) {
+    let rows = payload(buffer).chunks_exact_mut(stride);
+    assert_eq!(rows.len() * width, expected.len());
+    for (row, want) in rows.zip(expected.chunks_exact(width)) {
+        for (sample, &value) in row.iter_mut().zip(want) {
+            *sample = T::try_from_u16(value ^ 1).unwrap();
+        }
+    }
+}
+
 fn check_block<T: ReconSample>(buffer: &[T], width: usize, stride: usize, expected: &[u16]) {
     assert_eq!(buffer[0].to_u16(), GUARD, "Check the leading guard");
     let end = buffer.len() - 1;
@@ -151,6 +184,14 @@ fn check_block<T: ReconSample>(buffer: &[T], width: usize, stride: usize, expect
         }
         assert!(row[width..].iter().all(|sample| sample.to_u16() == GUARD));
     }
+}
+
+#[test]
+#[should_panic(expected = "Check sample (0, 0)")]
+fn parity_requires_a_write_when_the_expected_sample_equals_the_guard() {
+    let mut buffer = guarded::<u8>(3);
+    prime_block(&mut buffer, 1, 3, &[GUARD]);
+    check_block(&buffer, 1, 3, &[GUARD]);
 }
 
 fn words<T: ReconSample>(samples: &[T]) -> impl Iterator<Item = i32> {

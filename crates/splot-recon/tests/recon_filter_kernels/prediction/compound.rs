@@ -120,15 +120,33 @@ fn diff_case<T: ReconSample>(
         r#"{{"sample_bytes":{},"destination_stride":{stride},"mask_stride":{mask_stride},"mask_subsampling":[{sx},{sy}],"emits_mask":{inv},"invert":{inv},"fractional_bits":4,"offset":{OFFSET},"guard":{GUARD}}}"#,
         size_of::<T>(),
     );
-    let route = if narrow { "diff.i16" } else { "diff.i32" };
-    bench.case(name, size).run(
-        &bench.generic(route),
+    let storage = if narrow { "i16" } else { "i32" };
+    let mask_loop = match sub {
+        None => "no-mask",
+        Some((0, 0)) => "mask444",
+        Some((1, 0)) => "mask422",
+        Some(_) => "mask420",
+    };
+    let route = bench.generic(&format!("diff.{storage}.{mask_loop}"));
+    let case = bench.case(name, size);
+    let mut state = (
+        guarded::<T>(stride * h),
+        guarded::<u8>(mask_stride * mask_h),
+    );
+    let weight = |i| preds.weight(bench.depth, i, inv);
+    let expected = case.verifying().then(|| {
+        (0..w * h)
+            .map(|i| preds.blend(bench.depth, i, weight(i)))
+            .collect::<Vec<_>>()
+    });
+    if let Some(want) = &expected {
+        prime_block(&mut state.0, w, stride, want);
+    }
+    case.run(
+        &route,
         &layout,
         preds.inputs(),
-        (
-            guarded::<T>(stride * h),
-            guarded::<u8>(mask_stride * mask_h),
-        ),
+        state,
         |(out, mask)| {
             let mask = sub.map(|sub| (payload(mask), mask_stride, sub));
             if narrow {
@@ -154,11 +172,7 @@ fn diff_case<T: ReconSample>(
             }
         },
         |(out, mask), ()| {
-            let weight = |i| preds.weight(bench.depth, i, inv);
-            let want: Vec<_> = (0..w * h)
-                .map(|i| preds.blend(bench.depth, i, weight(i)))
-                .collect();
-            check_block(out, w, stride, &want);
+            check_block(out, w, stride, &expected.unwrap());
             let mut expected = vec![GUARD; mask_w * mask_h];
             if inv {
                 for (i, dst) in expected.iter_mut().enumerate() {

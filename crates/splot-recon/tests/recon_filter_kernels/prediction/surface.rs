@@ -232,7 +232,11 @@ fn inter<T: ReconSample>(
                 && (active_w.is_multiple_of(16)
                     || matches!(active_w, 4 | 8) && active_h.is_multiple_of(16 / active_w)) =>
         {
-            "bawp.byte.avx2".to_string()
+            if active_w.is_multiple_of(16) {
+                "bawp.byte.avx2".to_string()
+            } else {
+                "bawp.byte-packed-rows.avx2".to_string()
+            }
         }
         Blend::Bawp => bench.generic("bawp"),
         Blend::Wedge(0, _) => bench.generic("interintra.wedge-luma"),
@@ -506,6 +510,13 @@ pub(super) fn run<T: ReconSample>(bench: Bench) {
         ("bawp_clipped", Blend::Bawp),
         size,
         (20, 15),
+        (12, 8),
+    );
+    inter::<T>(
+        bench,
+        ("bawp_clipped_packed", Blend::Bawp),
+        size,
+        (20, 16),
         (12, 8),
     );
     inter::<T>(

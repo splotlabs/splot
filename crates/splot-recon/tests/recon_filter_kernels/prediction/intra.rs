@@ -397,7 +397,7 @@ pub(super) fn additional<T: ReconSample>(bench: Bench) {
     palette(bench, rect(2, 2), &input);
 
     let input = samples::<T>(65, bench.depth);
-    bench.case("edge_corner", rect(2, 2)).run(
+    bench.shape("edge_corner", (1, 1)).run(
         "edge-corner.scalar",
         r#"{"inputs":3,"outputs":1}"#,
         words(&input[..3]),
@@ -429,40 +429,52 @@ pub(super) fn additional<T: ReconSample>(bench: Bench) {
             .unwrap()
             .kind()
             .as_str();
-        bench.case(&format!("{name}_value"), size).run(
-            &format!("dc.edge-sums.fearless.{sums_backend}+scalar-divide"),
-            r#"{"output":"value"}"#,
-            words(&input[..h]).chain(words(&input[1..=w])),
-            (),
-            |()| {
-                if subsample {
-                    predict_intra_dc_subsampled_rect_value(bench.depth, size, black_box(edges))
-                        .unwrap()
-                        .to_u16()
-                } else {
-                    predict_intra_dc_rect_value(bench.depth, size, black_box(edges))
-                        .unwrap()
-                        .to_u16()
-                }
-            },
-            |(), actual| assert_eq!(actual, dc),
-        );
-        let stride = w + 3;
-        bench.case(name, size).block(
-            &format!("dc.edge-sums.fearless.{sums_backend}+scalar-divide-and-fill"),
-            stride,
-            r#""both-edges""#,
-            words(&input[..h]).chain(words(&input[1..=w])),
-            |out| {
-                if subsample {
-                    predict_intra_dc_subsampled_rect_into(bench.depth, size, edges, out, stride)
+        let value_case = bench.case(&format!("{name}_value"), size);
+        let block_case = bench.case(name, size);
+        if value_case.accepts_auto_dispatch() {
+            value_case.run(
+                &format!("dc.edge-sums.fearless.{sums_backend}+scalar-divide"),
+                r#"{"output":"value"}"#,
+                words(&input[..h]).chain(words(&input[1..=w])),
+                (),
+                |()| {
+                    if subsample {
+                        predict_intra_dc_subsampled_rect_value(bench.depth, size, black_box(edges))
+                            .unwrap()
+                            .to_u16()
+                    } else {
+                        predict_intra_dc_rect_value(bench.depth, size, black_box(edges))
+                            .unwrap()
+                            .to_u16()
+                    }
+                },
+                |(), actual| assert_eq!(actual, dc),
+            );
+        }
+        if block_case.accepts_auto_dispatch() {
+            let stride = w + 3;
+            block_case.block(
+                &format!("dc.edge-sums.fearless.{sums_backend}+scalar-divide-and-fill"),
+                stride,
+                r#""both-edges""#,
+                words(&input[..h]).chain(words(&input[1..=w])),
+                |out| {
+                    if subsample {
+                        predict_intra_dc_subsampled_rect_into(
+                            bench.depth,
+                            size,
+                            edges,
+                            out,
+                            stride,
+                        )
                         .unwrap();
-                } else {
-                    predict_intra_dc_rect_into(bench.depth, size, edges, out, stride).unwrap();
-                }
-            },
-            || (vec![dc; w * h], ()),
-        );
+                    } else {
+                        predict_intra_dc_rect_into(bench.depth, size, edges, out, stride).unwrap();
+                    }
+                },
+                || (vec![dc; w * h], ()),
+            );
+        }
         if subsample {
             bench.case("dc_from_edge_sums", size).run(
                 "dc-from-edge-sums.scalar",
