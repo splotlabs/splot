@@ -478,7 +478,8 @@ fn tile_case<T: simd::GdfSample + ReconSample>(depth: BitDepth, width: usize, co
                         let expected = tile_expected(&samples.0, &block, &initial.0);
                         let expected_table = cold.then(|| scratch.table.clone());
                         if cold {
-                            scratch.table.fill(i8::MIN);
+                            let used = GDF_INTER_ERROR[block.ref_dst_idx - 1][block.qp_idx].len();
+                            scratch.table[..used].fill(i8::MIN);
                         }
                         run(&samples.0, &mut output.0, &mut scratch).unwrap();
                         if let Some(expected_table) = expected_table {
