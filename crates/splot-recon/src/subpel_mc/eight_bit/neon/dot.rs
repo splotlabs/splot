@@ -483,10 +483,12 @@ mod tests {
             "mla"
         }
 
+        /// Safety: The probe returns a label and executes no SDOT instruction.
         unsafe fn sdot(self, _: Neon) -> Self::Output {
             "sdot"
         }
 
+        /// Safety: The probe returns a label and executes no USDOT instruction.
         unsafe fn usdot(self, _: Neon) -> Self::Output {
             "usdot"
         }
