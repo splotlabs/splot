@@ -33,13 +33,14 @@ locally. CI runs registered fuzz-target smoke jobs separately.
 
 ## Isolated SIMD kernels
 
-List implementations with parity checks and their case counts. Use the example selector and suite to verify and time a case.
+List implementations and their case counts. For a saved entry, use its host, build flags, Cargo profile, and requested SIMD policy.
 
 ```sh
-python3 scripts/kernel-suite.py list --implementations
-CASE=encode/8/diff_mask/16/simd
-python3 scripts/kernel-suite.py verify --suite splot_encode --case "$CASE" --exact
-python3 scripts/kernel-suite.py time --suite splot_encode --case "$CASE" --exact
+export SPLOT_SIMD=auto
+PROFILE=release CASE=encode/8/diff_mask/16/simd
+python3 scripts/kernel-suite.py list --implementations --profile "$PROFILE"
+python3 scripts/kernel-suite.py verify --profile "$PROFILE" --suite splot_encode --case "$CASE" --exact
+python3 scripts/kernel-suite.py time --profile "$PROFILE" --suite splot_encode --case "$CASE" --exact
 ```
 
 Use `list --alternatives` for matching inputs. Export catalogs with `list --snapshot` from clean checkouts of the same revision. Pass each file with `--catalog` to either view. Saved results identify the native producer.
