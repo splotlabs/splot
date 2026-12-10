@@ -81,6 +81,28 @@ pub fn measure(label: &str, run: impl FnMut()) {
     measure_case(label, None, run);
 }
 
+#[allow(
+    dead_code,
+    reason = "The test suites share this file and use different fixture types."
+)]
+pub fn checked_case<S: ?Sized, R>(
+    label: &str,
+    fixture: &Fixture<'_>,
+    state: &mut S,
+    mut run: impl FnMut(&mut S) -> R,
+    check: impl FnOnce(&S, R),
+) {
+    if verify_case(label, fixture, || {
+        let result = run(state);
+        check(state, result);
+    }) {
+        return;
+    }
+    measure_case(label, Some(fixture), || {
+        std::hint::black_box(run(std::hint::black_box(&mut *state)));
+    });
+}
+
 pub fn measure_case(label: &str, fixture: Option<&Fixture<'_>>, mut run: impl FnMut()) {
     if !selected_case(label) {
         return;
