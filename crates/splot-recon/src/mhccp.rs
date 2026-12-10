@@ -626,51 +626,6 @@ fn ceil_log2_usize(value: usize) -> u32 {
         .map_or(0, |log| log + 1)
 }
 
-/// The § 7.13.7 statistics and normalization sample by sample, then the
-/// shared § 7.13.8 solve.
-#[doc(hidden)]
-#[cfg(any(test, feature = "test-oracle"))]
-pub fn mhccp_spec_params(
-    edges: [(&[i16], &[i16]); 2],
-    chroma: &[[&[u16]; 2]],
-    bit_depth: BitDepth,
-) -> Vec<[i32; 3]> {
-    let bits = u32::from(bit_depth.bits());
-    let mid = 1i32 << (bits - 1);
-    chroma
-        .iter()
-        .map(|plane| {
-            let mut equations = NormalEquations::default();
-            let mut count = 0usize;
-            for (e, (linear, centre)) in edges.iter().enumerate() {
-                for (k, (&linear, &centre)) in linear.iter().zip(*centre).enumerate() {
-                    let centre = i32::from(centre >> 3);
-                    let v = [i32::from(linear >> 3), (centre * centre + mid) >> bits, mid];
-                    let target = i32::from(plane[e][k]);
-                    for i0 in 0..3 {
-                        for i1 in i0..3 {
-                            equations.ata[i0][i1] =
-                                equations.ata[i0][i1].wrapping_add(v[i0] * v[i1]);
-                        }
-                        equations.b[i0] = equations.b[i0].wrapping_add(v[i0] * target);
-                    }
-                    count += 1;
-                }
-            }
-            if count == 0 {
-                return None;
-            }
-            let shift = MHCCP_BITS as i32 + 6 - 2 * bits as i32 - ceil_log2_usize(count) as i32;
-            equations.apply_matrix_shift(shift);
-            Some(equations)
-        })
-        .map(|equations| match equations {
-            Some(equations) => solve_mhccp(&[equations], bit_depth)[0],
-            None => [0, 0, 1 << MHCCP_BITS],
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -686,6 +641,53 @@ mod tests {
     /// Q3 luma of `CflRef[0]` value `v`, with random fraction bits.
     fn q3(v: u32, state: &mut u64) -> i16 {
         (8 * v + lcg(state) % 8) as i16
+    }
+
+    /// The § 7.13.7 statistics and normalization sample by sample, then the
+    /// shared § 7.13.8 solve.
+    fn spec_params(
+        edges: [(&[i16], &[i16]); 2],
+        chroma: &[[&[u16]; 2]],
+        bit_depth: BitDepth,
+    ) -> Vec<[i32; 3]> {
+        let bits = u32::from(bit_depth.bits());
+        let mid = 1i32 << (bits - 1);
+        chroma
+            .iter()
+            .map(|plane| {
+                let mut equations = NormalEquations::default();
+                let mut count = 0usize;
+                for (e, (linear, centre)) in edges.iter().enumerate() {
+                    for (k, (&linear, &centre)) in linear.iter().zip(*centre).enumerate() {
+                        let centre = i32::from(centre >> 3);
+                        let v = [
+                            i32::from(linear >> 3),
+                            round2_i32(centre * centre, bits),
+                            mid,
+                        ];
+                        let target = i32::from(plane[e][k]);
+                        for i0 in 0..3 {
+                            for i1 in i0..3 {
+                                equations.ata[i0][i1] =
+                                    equations.ata[i0][i1].wrapping_add(v[i0] * v[i1]);
+                            }
+                            equations.b[i0] = equations.b[i0].wrapping_add(v[i0] * target);
+                        }
+                        count += 1;
+                    }
+                }
+                if count == 0 {
+                    return None;
+                }
+                let shift = MHCCP_BITS as i32 + 6 - 2 * bits as i32 - ceil_log2_usize(count) as i32;
+                equations.apply_matrix_shift(shift);
+                Some(equations)
+            })
+            .map(|equations| match equations {
+                Some(equations) => solve_mhccp(&[equations], bit_depth)[0],
+                None => [0, 0, 1 << MHCCP_BITS],
+            })
+            .collect()
     }
 
     #[test]
@@ -761,7 +763,7 @@ mod tests {
                     [planes[0], planes[1]],
                     bit_depth,
                 );
-                let spec = mhccp_spec_params(
+                let spec = spec_params(
                     [0, 1].map(|e| (luma[e][0].as_slice(), luma[e][1].as_slice())),
                     &planes,
                     bit_depth,

@@ -8,6 +8,26 @@ mod oracle;
 #[path = "../../../src/intra_directional_tables.rs"]
 pub(super) mod tables;
 
+pub(super) fn check_derivatives() {
+    // AV2 § 9.2 Dr_Intra_Derivative, serialized as little-endian i32 values.
+    let derivatives = tables::DR_INTRA_DERIVATIVE
+        .into_iter()
+        .flat_map(|value| i32::from(value).to_le_bytes());
+    assert_eq!(fingerprint(derivatives), 0xe308_1a25_69ae_a2b2);
+}
+
+fn check_tables(idif: bool) {
+    check_derivatives();
+    if idif {
+        // AV2 § 7.13.2.8 Dr_Interp_Filter, serialized as little-endian i32 values.
+        let taps = tables::DR_INTERP_FILTER
+            .into_iter()
+            .flatten()
+            .flat_map(i32::to_le_bytes);
+        assert_eq!(fingerprint(taps), 0x8fa9_a0e0_200c_9c9d);
+    }
+}
+
 fn line_route<T: ReconSample>(bench: Bench, size: IntraRectBlockSize, angle: u16) -> String {
     if angle == 45 {
         return "directional.diagonal-copy".to_string();
@@ -101,6 +121,7 @@ fn one_sided<T: ReconSample>(
             }
         },
         || {
+            check_tables(idif);
             (
                 oracle::one_sided_oracle(bench.depth, size, angle, edge, idif, mrl),
                 (),
@@ -166,6 +187,7 @@ fn middle<T: ReconSample>(
             }
         },
         || {
+            check_tables(idif);
             (
                 oracle::middle_oracle(bench.depth, size, angle, left, above, idif, mrl),
                 (),

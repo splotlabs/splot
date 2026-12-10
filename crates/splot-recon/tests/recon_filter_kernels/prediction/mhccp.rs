@@ -3,6 +3,17 @@
 
 use super::*;
 
+// AV2 § 7.13.6 adapts the factors before multiplication and rounds by magnitude.
+fn fixed_product(a: i32, b: i32) -> i32 {
+    let extra_bits =
+        (a.unsigned_abs().bit_width() + b.unsigned_abs().bit_width()).saturating_sub(29);
+    let half = extra_bits / 2;
+    let product = (a >> half) * (b >> (extra_bits - half));
+    let fractional_bits = MHCCP_BITS - extra_bits;
+    let magnitude = (product.abs() + (1 << (fractional_bits - 1))) >> fractional_bits;
+    product.signum() * magnitude
+}
+
 pub(super) fn blocks<T: ReconSample>(bench: Bench, size: IntraRectBlockSize, input: &[T]) {
     let (w, n) = (size.width(), size.sample_count());
     let backend = bench.host.backend();
@@ -36,10 +47,15 @@ pub(super) fn blocks<T: ReconSample>(bench: Bench, size: IntraRectBlockSize, inp
         (),
         |()| derive_mhccp_params_with(backend, [edge; 2], chroma, depth),
         |(), actual| {
-            assert_eq!(
-                actual.as_slice(),
-                mhccp_spec_params([(edge.linear, edge.centre); 2], &chroma, depth)
-            );
+            // AV2 § 7.13.7 statistics and the AVM 1.0.0-638-ga1ec4594d9 solver.
+            let expected = match (depth, w) {
+                (BitDepth::Eight, 8) => [65_468, -6, 61],
+                (BitDepth::Eight, 16) => [65_086, 40, 378],
+                (BitDepth::Ten, 8) => [65_432, -39, 154],
+                (BitDepth::Ten, 16) => [65_485, 6, 52],
+                _ => unreachable!(),
+            };
+            assert_eq!(actual, [expected; 2]);
         },
     );
     let (linear, centre) = (&q3[..n], &q3[1..=n]);
@@ -57,7 +73,7 @@ pub(super) fn blocks<T: ReconSample>(bench: Bench, size: IntraRectBlockSize, inp
                 let square = (centre * centre + mid) >> depth.bits();
                 let terms = [i32::from(linear >> 3), square, mid];
                 let prediction = params.into_iter().zip(terms).fold(0_i32, |sum, (p, term)| {
-                    sum.saturating_add(mul_fixed32_adapt(p, term, MHCCP_BITS))
+                    sum.saturating_add(fixed_product(p, term))
                 });
                 prediction.clamp(0, i32::from(depth.max_sample())) as u16
             })

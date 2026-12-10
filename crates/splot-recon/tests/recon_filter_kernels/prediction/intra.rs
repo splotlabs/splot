@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::directional::tables::DR_INTRA_DERIVATIVE;
+use super::directional::{check_derivatives, tables::DR_INTRA_DERIVATIVE};
 use super::*;
 use crate::{black_box, restore_samples};
 
 #[path = "../../../src/intra_dip_oracle.rs"]
 mod dip_oracle;
+
+#[path = "../../../src/intra_smooth_oracle.rs"]
+mod smooth_oracle;
 
 fn paeth<T: ReconSample>(
     bench: Bench,
@@ -104,7 +107,7 @@ pub(super) fn smooth_reference<T: ReconSample>(
 ) -> Vec<u16> {
     let edges = IntraSmoothEdges::new(left, above);
     raster(size.width(), size.height(), |x, y| {
-        predict_smooth_sample(depth, size, mode, edges, y, x)
+        smooth_oracle::predict_smooth_sample(depth, size, mode, edges, y, x)
             .unwrap()
             .to_u16()
     })
@@ -212,6 +215,13 @@ fn dip<T: ReconSample>(
         || {
             let left: Vec<_> = words(left).map(|v| v as u16).collect();
             let above: Vec<_> = words(above).map(|v| v as u16).collect();
+            // AV2 § 9.8 Dip_Weights, serialized as little-endian i32 values.
+            let weights = splot_tables::tables::loop_restoration::DIP_WEIGHTS
+                .iter()
+                .flatten()
+                .flatten()
+                .flat_map(|&weight| weight.to_le_bytes());
+            assert_eq!(fingerprint(weights), 0x186c_8744_778d_b9ad);
             let prediction = dip_oracle::spec_dip(
                 (w, h, i32::from(bench.depth.max_sample())),
                 (mode, transpose),
@@ -245,6 +255,7 @@ fn angular_blend<T: ReconSample>(
                 .unwrap();
         },
         || {
+            check_derivatives();
             let values = raster(w, h, |x, y| {
                 let (row, column, index) = if angle < 90 {
                     (y, x, 90 - angle)
@@ -253,9 +264,12 @@ fn angular_blend<T: ReconSample>(
                 };
                 let distance =
                     (column as u64 + 1) * u64::from(DR_INTRA_DERIVATIVE[usize::from(index)]);
-                let (shift, scale) = resolve_divisor((row as u64 + 1) * 64 + distance).unwrap();
-                let weight =
-                    ((distance * u64::from(scale) + (1 << (shift - 8))) >> (shift - 7)) as u32;
+                let divisor = (row as u64 + 1) * 64 + distance;
+                let exponent = divisor.ilog2();
+                let mantissa = ((divisor * 128 + (1 << (exponent - 1))) >> exponent).min(256);
+                let scale = (65_536 + mantissa / 2) / mantissa;
+                let shift = exponent + 2;
+                let weight = ((distance * scale + (1 << (shift - 1))) >> shift) as u32;
                 let [first, second] =
                     [primary, secondary].map(|src| u32::from(src[y * w + x].to_u16()));
                 ((first * weight + second * (128 - weight) + 64) / 128) as u16
@@ -411,15 +425,12 @@ pub(super) fn additional<T: ReconSample>(bench: Bench) {
         let above: u32 = words(&input[1..=w]).step_by(step).map(|v| v as u32).sum();
         let count = (h + w / step) as u32;
         let dc = ((left + above + count / 2) / count) as u16;
-        let route = format!(
-            "dc-edge-sums+fill.fearless.{}",
-            splot_core::simd::SimdBackend::auto()
-                .unwrap()
-                .kind()
-                .as_str()
-        );
+        let sums_backend = splot_core::simd::SimdBackend::auto()
+            .unwrap()
+            .kind()
+            .as_str();
         bench.case(&format!("{name}_value"), size).run(
-            &route,
+            &format!("dc.edge-sums.fearless.{sums_backend}+scalar-divide"),
             r#"{"output":"value"}"#,
             words(&input[..h]).chain(words(&input[1..=w])),
             (),
@@ -438,7 +449,7 @@ pub(super) fn additional<T: ReconSample>(bench: Bench) {
         );
         let stride = w + 3;
         bench.case(name, size).block(
-            &route,
+            &format!("dc.edge-sums.fearless.{sums_backend}+scalar-divide-and-fill"),
             stride,
             r#""both-edges""#,
             words(&input[..h]).chain(words(&input[1..=w])),
