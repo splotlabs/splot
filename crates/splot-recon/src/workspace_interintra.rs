@@ -7,7 +7,7 @@ use super::{CurrentFramePlane, CurrentFrameWorkspace, checked_sample_block_rect}
 #[cfg(target_arch = "x86_64")]
 use crate::intra_smooth::publish_rows;
 use crate::{IntraRectBlockSize, PlaneId, ReconError, ReconSample, Result};
-use fearless_simd::{Simd, i32x4, prelude::*, u8x16, u16x8, u32x4};
+use fearless_simd::{Simd, i32x4, i32x8, prelude::*, u8x16, u16x8, u32x8};
 use splot_core::simd::SimdBackend;
 
 #[cfg(target_arch = "x86_64")]
@@ -28,8 +28,12 @@ fn apply_bawp_simd<S: Simd, T: ReconSample>(
     let scale4 = |v: i32x4<S>| ((v * alpha + beta) >> 8).max(0).min(max_sample);
     let scale8 = |v: u16x8<S>| -> u16x8<S> {
         let (lo, hi) = v.widen();
-        let lo: u32x4<S> = scale4(lo.bitcast()).bitcast();
-        let hi: u32x4<S> = scale4(hi.bitcast()).bitcast();
+        let wide: i32x8<S> = simd.combine_u32x4(lo, hi).bitcast();
+        let scaled: u32x8<S> = ((wide * alpha + beta) >> 8)
+            .max(0)
+            .min(max_sample)
+            .bitcast();
+        let (lo, hi) = simd.split_u32x8(scaled);
         lo.narrow(hi)
     };
     if let Some(rows) = T::u8_slice_mut(rows) {

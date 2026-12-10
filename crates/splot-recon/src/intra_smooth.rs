@@ -276,51 +276,31 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
                     output,
                     stride,
                 );
-                return Ok::<_, ReconError>(());
+            } else {
+                predict_smooth_fallback(backend, request, &mut left, left_len, output, stride);
             }
-            let mut fill = [T::default(); MAX_SMOOTH_SIDE];
-            let (above, corners) = frame_edges(request, &mut left, left_len, above, &mut fill);
-            predict_edges(
-                backend,
-                request.size,
-                request.mode,
-                &left,
-                above,
-                corners,
-                output,
-                stride,
-            );
             Ok::<_, ReconError>(())
         })?;
         Ok(predicted.is_some())
     }
 }
 
-#[inline]
-fn frame_edges<'a, T: ReconSample>(
+#[cold]
+#[inline(never)]
+fn predict_smooth_fallback<T: ReconSample>(
+    backend: SimdBackend,
     request: IntraSmoothFrameRequest,
     left: &mut [T; LANE_LEN],
     left_len: usize,
-    above: &'a [T],
-    fill: &'a mut [T; MAX_SMOOTH_SIDE],
-) -> (&'a [T], [T; 2]) {
-    let (width, height) = (request.size.width(), request.size.height());
+    output: &mut [T],
+    stride: usize,
+) {
+    let height = request.size.height();
     let half = 1u16 << (request.bit_depth.bits() - 1);
     let fallback = |value: u16| T::try_from_u16(value).unwrap_or_default();
     let have_left = left_len >= height;
     if have_left && (left_len == height || !request.below_left) {
         left[height] = left[height - 1];
-    }
-    if above.len() >= width {
-        if !have_left {
-            left[..=height].fill(above[0]);
-        }
-        let right = if request.above_right && above.len() > width {
-            above[width]
-        } else {
-            above[width - 1]
-        };
-        return (above, [right, left[height]]);
     }
     if !have_left {
         left[..=height].fill(fallback(half + 1));
@@ -330,8 +310,17 @@ fn frame_edges<'a, T: ReconSample>(
     } else {
         fallback(half - 1)
     };
-    fill.fill(sample);
-    (fill, [sample, left[height]])
+    let fill = [sample; MAX_SMOOTH_SIDE];
+    predict_edges(
+        backend,
+        request.size,
+        request.mode,
+        left,
+        &fill,
+        [sample, left[height]],
+        output,
+        stride,
+    );
 }
 
 #[expect(clippy::too_many_arguments)]

@@ -165,13 +165,12 @@ fn dequantize_groups<S: Simd>(
     let (groups, tail) = quant.as_chunks::<8>();
     let (out_groups, out_half) = out.as_chunks_mut::<8>();
     let (coded, rest) = out_groups.split_at_mut(groups.len());
-    let ac = params.ac_quant;
-    let first_q = u32x8::load_array(simd, [params.dc_quant, ac, ac, ac, ac, ac, ac, ac]);
-    let ac_q = u32x8::splat(simd, ac);
     if params.qm.is_none() {
         if let (Some((out0, out_rest)), Some((q0, q_rest))) =
             (coded.split_first_mut(), groups.split_first())
         {
+            let ac = params.ac_quant;
+            let first_q = u32x8::load_array(simd, [params.dc_quant, ac, ac, ac, ac, ac, ac, ac]);
             *out0 = dequant_lanes(
                 simd,
                 i32x8::load_array(simd, *q0),
@@ -180,15 +179,18 @@ fn dequantize_groups<S: Simd>(
                 bound,
             )
             .into();
-            for (out, &quant) in out_rest.iter_mut().zip(q_rest) {
-                *out = dequant_lanes(
-                    simd,
-                    i32x8::load_array(simd, quant),
-                    ac_q,
-                    denom_shift,
-                    bound,
-                )
-                .into();
+            if !out_rest.is_empty() {
+                let ac_q = u32x8::splat(simd, ac);
+                for (out, &quant) in out_rest.iter_mut().zip(q_rest) {
+                    *out = dequant_lanes(
+                        simd,
+                        i32x8::load_array(simd, quant),
+                        ac_q,
+                        denom_shift,
+                        bound,
+                    )
+                    .into();
+                }
             }
         }
     } else {

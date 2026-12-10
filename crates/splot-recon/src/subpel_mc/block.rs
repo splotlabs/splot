@@ -529,7 +529,7 @@ impl Window {
         chunks: usize,
         plan: impl Fn(usize) -> (usize, usize, u8x16<S>),
     ) -> Option<()> {
-        let mut plans = [(0usize, 0usize, u8x16::splat(simd, 0)); 36];
+        let mut plans = [(0usize, 0usize, u8x16::splat(simd, 0)); 8];
         for start in (0..chunks).step_by(plans.len()) {
             let count = (chunks - start).min(plans.len());
             for (i, slot) in plans[..count].iter_mut().enumerate() {
@@ -700,6 +700,17 @@ pub(super) fn kernels<T: Sample>(
     {
         return;
     }
+    portable(backend, block, sink, scratch);
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn portable<T: Sample>(
+    backend: splot_core::simd::SimdBackend,
+    block: &Block<'_, T>,
+    sink: &mut Sink<'_>,
+    scratch: Option<&mut [i16]>,
+) {
     with_stage(stage_needed(block), scratch, |stage| {
         super::portable::predict(backend, block, sink, stage);
     });

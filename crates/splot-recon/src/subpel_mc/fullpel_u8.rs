@@ -205,7 +205,9 @@ fn put_wide(
         stride,
         max,
     };
-    block::kernels(backend, block, sink, None);
+    if !super::sixteen_bit::predict(backend, block, sink) {
+        block::portable(backend, block, sink, None);
+    }
 }
 
 #[expect(clippy::inline_always)]
