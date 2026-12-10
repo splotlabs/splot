@@ -88,17 +88,21 @@ def require_same_identity(before, after):
             raise SystemExit(f"The {key} of {before['selector']} changed after {before['mode']}.")
 
 
-def select_rows(cases, mode, read_case):
+def select_rows(cases, mode, read_case, *, discovered=None):
     def checked(case, operation):
-        rows = read_case(case, operation)
+        before = discovered.get(case) if discovered else None
+        rows = [before] if before and operation == "list" else read_case(case, operation)
         if len(rows) != 1 or tuple(rows[0][k] for k in ("suite", "test", "selector")) != case:
             raise SystemExit(f"Expected one exact fixture for {case.suite} / {case.test} / {case.selector}.")
         row, = rows
-        if row["mode"] != operation or (row["descriptor"] or {}).get("parity") is not True:
+        parity_required = operation not in ("list", "smoke") or before is None
+        if row["mode"] != operation or (parity_required and (row["descriptor"] or {}).get("parity") is not True):
             raise SystemExit(f"Invalid {operation} record for {case.selector}. Check its parity fixture.")
+        if before:
+            require_same_identity(before, row)
         return row
 
-    if mode in ("list", "verify"):
+    if mode in ("list", "verify") or (mode == "smoke" and discovered):
         yield from (checked(case, mode) for case in cases)
         return
     verified = [checked(case, "verify") for case in cases]

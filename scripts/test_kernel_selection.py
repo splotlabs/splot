@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import runpy
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -78,6 +79,47 @@ class KernelSelectionTest(unittest.TestCase):
                                    ("splot_recon", "verify")])
         self.assertEqual(json.loads(stream.getvalue())["suite"], "splot_recon")
 
+
+    def test_scoped_timing_does_not_run_after_failed_parity(self):
+        main = runpy.run_path(str(ROOT / "scripts/kernel-suite.py"))["main"]
+        label = "recon/example/8bit"
+        test = "test_module::kernel_timing_example"
+        payload = "\t".join([
+            "SPLOT_KERNEL_RECORD_V2", "splot_recon", label, label,
+            '{"version":1,"parity":true}', "fnv1a64:0000000000000001", "auto", "neon",
+            "example", "true", "generic-simd", "neon", "list", "",
+        ])
+
+        for mode in ("time", "screen"):
+            for exact in (False, True):
+                with self.subTest(mode=mode, exact=exact):
+                    args = ["kernel-suite.py", mode, "--suite", "splot_recon",
+                            "--case", label if exact else "recon/example"]
+                    if exact:
+                        args.append("--exact")
+                    operations = []
+
+                    def run(command, *, env, **_kwargs):
+                        if env.get("SPLOT_KERNEL_LIST"):
+                            operations.append("list")
+                            return subprocess.CompletedProcess(command, 0, stdout=f"test {test} ... {payload}\nok\n")
+                        self.assertEqual(env.get("SPLOT_KERNEL_VERIFY"), "1")
+                        self.assertEqual(env["SPLOT_KERNEL"], label)
+                        self.assertEqual(env["SPLOT_KERNEL_EXACT"], "1")
+                        self.assertIn("--exact", command)
+                        self.assertNotIn("SPLOT_KERNEL_SCREEN", env)
+                        operations.append("verify")
+                        return subprocess.CompletedProcess(command, 101, stdout="fixture result differs")
+
+                    output = io.StringIO()
+                    with (patch.object(sys, "argv", args), patch("subprocess.check_output"),
+                          patch("subprocess.run", side_effect=run),
+                          patch.dict(main.__globals__, executables=lambda _, suites: dict.fromkeys(suites, "test")),
+                          contextlib.redirect_stdout(output),
+                          self.assertRaisesRegex(SystemExit, "fixture result differs")):
+                        main()
+                    self.assertEqual(operations, ["list", "verify"])
+                    self.assertEqual(output.getvalue(), "")
 
 
 def catalog_case(selector, implementation, **fields):
