@@ -142,15 +142,20 @@ pub(crate) fn mask_moments_scalar(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 
 /// [`mask_moments_scalar`] in eight lanes, sixteen mask samples per load. Every product is of two values
 /// that fit `i32` (`m·m` is below `2^16`), so it is one widening multiply.
 pub(crate) fn mask_moments_simd(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3] {
-    dispatch!(Level::baseline(), simd => mask_moments_kernel(simd, mask, de, ee))
+    dispatch!(Level::baseline(), simd => mask_moments_kernel::<_, true>(simd, mask, de, ee))
 }
 
 #[inline]
-fn mask_moments_kernel<S: Simd>(simd: S, mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3] {
+fn mask_moments_kernel<S: Simd, const SPECIALIZED: bool>(
+    simd: S,
+    mask: &[u8],
+    de: &[i32],
+    ee: &[i32],
+) -> [i64; 3] {
     let len = mask.len().min(de.len()).min(ee.len());
     let (mask, de, ee) = (&mask[..len], &de[..len], &ee[..len]);
     #[cfg(target_arch = "x86_64")]
-    if let Some(avx2) = simd.level().as_avx2() {
+    if SPECIALIZED && let Some(avx2) = simd.level().as_avx2() {
         return mask_moments_avx2(avx2, mask, de, ee);
     }
     let mut acc = [i64x4::splat(simd, 0); 3];
@@ -202,6 +207,20 @@ fn mask_moments_kernel<S: Simd>(simd: S, mask: &[u8], de: &[i32], ee: &[i32]) ->
         }
     }
     acc.map(SimdBase::reduce_sum)
+}
+
+#[cfg(test)]
+pub(super) fn mask_moments_implementation() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    if Level::baseline().as_avx2().is_some() {
+        return "encoder-mask-moments-avx2";
+    }
+    "encoder-mask-moments-generic"
+}
+
+#[cfg(test)]
+pub(super) fn mask_moments_baseline_generic(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3] {
+    dispatch!(Level::baseline(), simd => mask_moments_kernel::<_, false>(simd, mask, de, ee))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -389,7 +408,9 @@ mod tests {
             de in prop::collection::vec(any::<i32>(), 0..80),
             ee in prop::collection::vec(any::<i32>(), 0..80),
         ) {
-            prop_assert_eq!(mask_moments_scalar(&mask, &de, &ee), mask_moments_simd(&mask, &de, &ee));
+            let expected = mask_moments_scalar(&mask, &de, &ee);
+            prop_assert_eq!(mask_moments_simd(&mask, &de, &ee), expected);
+            prop_assert_eq!(mask_moments_baseline_generic(&mask, &de, &ee), expected);
         }
 
         /// The squared error of an explicit `m / 64` blend equals the moment

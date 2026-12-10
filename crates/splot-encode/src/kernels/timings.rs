@@ -15,9 +15,8 @@ use splot_recon::{
 };
 
 use super::*;
-use kernel_timing::{Fixture, fingerprint, measure_case, selected_case, verify_case};
-
-const MASK_LENGTHS: [usize; 9] = [7, 8, 9, 15, 16, 17, 64, 256, 1024];
+mod case;
+mod search;
 
 fn measure<T>(label: &str, mut run: impl FnMut() -> T) {
     kernel_timing::measure(label, || {
@@ -32,83 +31,6 @@ fn samples(len: usize, depth: BitDepth, mut state: u32) -> Vec<u16> {
             (state >> (32 - depth.bits())) as u16
         })
         .collect()
-}
-
-fn check_diff_mask(label: &str, src: &[u16], pred: &[u16], shift: u32) {
-    let [mut reference, mut actual] = std::array::from_fn(|_| vec![255; src.len() + 1]);
-    ScalarKernels.diff_mask(src, pred, shift, &mut reference);
-    compound::diff_mask_simd(src, pred, shift, &mut actual);
-    for (i, (&value, &want)) in actual.iter().zip(&reference).enumerate() {
-        assert_eq!(value, want, "{label}, storage offset {i}");
-    }
-}
-
-fn time_diff_mask(depth: BitDepth, implementation: &str, src: &[u16], pred: &[u16]) {
-    let len = src.len();
-    let shift = u32::from(depth.bits()) - 8;
-    let label = format!("encode/{}/diff_mask/{len}/{implementation}", depth.bits());
-    if !selected_case(&label) {
-        return;
-    }
-    let mut out = vec![255; len + 1];
-    if implementation == "reference" {
-        measure_case(&label, None, || {
-            compound::diff_mask_scalar(black_box(src), black_box(pred), shift, black_box(&mut out));
-            black_box(&out);
-        });
-        return;
-    }
-    let descriptor = format!(
-        r#"{{"version":1,"operation":"encoder-diff-mask","bit_depth":{},"sample_count":{len},
-        "input_sample_bytes":2,"output_sample_bytes":1,"offsets":[0,0,0],"units":"samples",
-        "pattern":"lcg","seeds":[1,7],"shift":{shift},"guard":255,"cache_mode":"repeated",
-        "mutable_state":"overwrite","logical_bytes_per_call":{},"pixels_per_call":{len},"parity":true}}"#,
-        depth.bits(),
-        len * 5
-    )
-    .replace('\n', "");
-    let resolved = match fearless_simd::Level::baseline() {
-        #[cfg(target_arch = "aarch64")]
-        fearless_simd::Level::Neon(_) => "neon",
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        fearless_simd::Level::Avx512(_) => "avx512",
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        fearless_simd::Level::Avx2(_) => "avx2",
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        fearless_simd::Level::Sse4_2(_) => "sse4.2",
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        fearless_simd::Level::Sse2(_) => "sse2",
-        _ => "unknown",
-    };
-    let workload_id = format!("encode/{}/diff_mask/{len}", depth.bits());
-    let fixture = Fixture {
-        workload_id: &workload_id,
-        descriptor: &descriptor,
-        input_fingerprint: fingerprint(
-            src.iter()
-                .chain(pred)
-                .flat_map(|v| v.to_le_bytes())
-                .chain(out.iter().copied()),
-        ),
-        implementation: "encoder-diff-mask",
-        requested_policy: "auto",
-        resolved_backend: resolved,
-        production_dispatch: false,
-    };
-    if verify_case(&label, &fixture, || {
-        let policy = std::env::var("SPLOT_SIMD").unwrap_or_else(|_| String::from("auto"));
-        assert_eq!(
-            policy, "auto",
-            "The {label} fixture uses the build baseline. Select auto."
-        );
-        check_diff_mask(&label, src, pred, shift);
-    }) {
-        return;
-    }
-    measure_case(&label, Some(&fixture), || {
-        compound::diff_mask_simd(black_box(src), black_box(pred), shift, black_box(&mut out));
-        black_box(&out);
-    });
 }
 
 fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &str) {
@@ -126,7 +48,6 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
     let mut ints = [0; 256];
     let mut levels = ints;
     let mut words = [0u32; 256];
-    let mut bytes = [0u8; 256];
     let mut half = [0u16; 256];
     macro_rules! time {
         ($name:expr, $body:expr) => {
@@ -135,37 +56,6 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
                 || $body,
             );
         };
-    }
-    for side in [4, 8, 32] {
-        let dims = BlockDims::new(side, side).unwrap();
-        let stride = side + 5;
-        let mut out = vec![0; side * side];
-        time!(
-            &format!("sad/{side}"),
-            kernels.sad(&src, stride, &pred, stride, dims)
-        );
-        time!(
-            &format!("sse/{side}"),
-            kernels.sse(&src, stride, &pred, stride, dims)
-        );
-        time!(
-            &format!("satd/{side}"),
-            kernels.satd(&src, stride, &pred, stride, dims)
-        );
-        time!(
-            &format!("residual/{side}"),
-            kernels.residual(&src, stride, &pred, stride, dims, &mut out)
-        );
-        time!(
-            &format!("sad_row/{side}"),
-            kernels.sad_row(&src, stride, &pred, stride + 16, dims, &mut words[..16])
-        );
-    }
-    for (name, width) in [("sse_row", 256), ("sse_row/136", 136), ("sse_row/9", 9)] {
-        time!(
-            name,
-            kernels.sse_row(&source_row[..width], &prediction_row[..width])
-        );
     }
     let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
     let tx = ForwardTransform2d::new(4, 4, dct, dct, depth).unwrap();
@@ -237,27 +127,6 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
         ints.copy_from_slice(&coefficients);
         kernels.forward_ist(&layout, &mut ints).unwrap();
     });
-    for (name, len) in [("compound_terms", 256), ("compound_terms/60", 60)] {
-        time!(
-            name,
-            kernels.compound_terms(
-                &source_row[..len],
-                (prediction_row, &src[1..257]),
-                &mut ints,
-                &mut levels
-            )
-        );
-    }
-    let mask: Vec<_> = source_row.iter().map(|x| (x % 65) as u8).collect();
-    for (name, len) in [("mask_moments", 256), ("mask_moments/60", 60)] {
-        time!(
-            name,
-            kernels.mask_moments(&mask[..len], &coefficients, &other_coefficients)
-        );
-    }
-    for len in MASK_LENGTHS {
-        time_diff_mask(depth, implementation, &src[..len], &pred[..len]);
-    }
     time!(
         "cctx_stats",
         kernels.cctx_stats(&coefficients, &other_coefficients)
@@ -275,74 +144,6 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
             kernels.cctx_rotate(&mut ints[..len], &mut levels[..len], [181, 181]);
         });
     }
-    for (name, len) in [("block_colours/many", 64), ("block_colours/many/60", 60)] {
-        time!(name, kernels.block_colours(&source_row[..len], 8));
-    }
-    let four_colours = source_row[..64]
-        .iter()
-        .map(|x| (x % 4) * 63)
-        .collect::<Vec<_>>();
-    time!(
-        "block_colours/four",
-        kernels.block_colours(&four_colours, 8)
-    );
-    for (name, len) in [("nearest_colours", 256), ("nearest_colours/17", 17)] {
-        time!(
-            name,
-            kernels.nearest_colours(&source_row[..len], &prediction_row[..8], &mut bytes)
-        );
-    }
-    for count in [2, 4, 8] {
-        let palette: Vec<_> = (0..count)
-            .map(|i| (i as u32 * u32::from(depth.max_sample()) / (count - 1) as u32) as u16)
-            .collect();
-        for len in [15, 16, 17, 64, 256] {
-            time!(
-                &format!("nearest_colours/sorted{count}/{len}"),
-                kernels.nearest_colours(&source_row[..len], &palette, &mut bytes[..len])
-            );
-        }
-    }
-    let rows: Vec<_> = src.iter().map(|&x| u32::from(x)).collect();
-    for (columns, row_case, column_case) in [
-        (256, "row_hashes", "column_hashes"),
-        (57, "row_hashes/57", "column_hashes/57"),
-        (5, "row_hashes/5", "column_hashes/5"),
-    ] {
-        let hash_rows = std::array::from_fn(|i| &rows[i * columns..][..columns]);
-        time!(
-            row_case,
-            kernels.row_hashes(&src[..columns + 7], &mut words[..columns])
-        );
-        time!(
-            column_case,
-            kernels.column_hashes(hash_rows, &mut words[..columns])
-        );
-    }
-    for (name, chroma_width, weights) in [
-        ("cfl_downsample", 128, &[[1, 2, 1]; 3]),
-        (
-            "cfl_downsample/31",
-            31,
-            &crate::encoder_syntax::CFL_FILTERS_420[1],
-        ),
-        (
-            "cfl_downsample/4",
-            4,
-            &crate::encoder_syntax::CFL_FILTERS_420[1],
-        ),
-    ] {
-        let luma_width = 2 * chroma_width;
-        let luma_rows = [
-            &src[..luma_width],
-            &pred[..luma_width],
-            &src[1..=luma_width],
-        ];
-        time!(
-            name,
-            kernels.cfl_downsample(weights, luma_rows, &mut ints[..chroma_width])
-        );
-    }
     let branches = tcq::Branches {
         dist: std::array::from_fn(|i| std::array::from_fn(|j| u64::from(source_row[8 * i + j]))),
         rate: std::array::from_fn(|i| {
@@ -353,37 +154,6 @@ fn dispatched(depth: BitDepth, kernels: &dyn EncoderKernels, implementation: &st
         "tcq_step",
         kernels.tcq_step(&[80; tcq::STATES], &branches, 300)
     );
-    if depth == BitDepth::Eight {
-        let plane: Vec<_> = src.iter().map(|&x| x as u8).collect();
-        let reference: Vec<_> = pred.iter().map(|&x| x as u8).collect();
-        let mut sads = [[0; 4]; 16];
-        time!(
-            "sad8x8_x4",
-            kernels.sad8x8_x4((&plane, 32), (&reference, 35), 4, &mut sads)
-        );
-        time!(
-            "sad8x8_x4/one_column",
-            kernels.sad8x8_x4((&plane, 8), (&reference, 11), 1, &mut sads[..1])
-        );
-        kernels.sad8x8_x4((&plane, 32), (&reference, 35), 4, &mut sads);
-        let mut sums = [[0; 4]; 4];
-        time!("sad_quads", kernels.sad_quads(&sads, 4, &mut sums));
-        let mut best = [motion::Motion::NONE; 16];
-        time!("keep_best", {
-            best.fill(motion::Motion::NONE);
-            kernels.keep_best(&sads, [7, -2], &mut best);
-        });
-        for (name, len) in [
-            ("downscale_row", 256),
-            ("downscale_row/100", 100),
-            ("downscale_row/9", 9),
-        ] {
-            time!(
-                name,
-                kernels.downscale_row(&plane[..2 * len], &reference[..2 * len], &mut bytes)
-            );
-        }
-    }
     let errors = std::array::from_fn(|i| u32::from(source_row[i]));
     let distances = std::array::from_fn(|i| u32::from(prediction_row[i]));
     let mut weights = [0; 16];
@@ -484,11 +254,6 @@ fn standalone(depth: BitDepth) {
             forward_lossless_4x4(black_box(&residual), black_box(direction))
         );
     }
-    let mut half = [0; 128];
-    time!(
-        "rounded_half_row",
-        motion::rounded_half_row(black_box(&source), &reference, black_box(&mut half))
-    );
     let mut features_out = Vec::with_capacity(256);
     for (width, pair_case, difference_case) in [
         (256, "wiener_pair_features", "wiener_differences"),
@@ -581,24 +346,9 @@ fn standalone(depth: BitDepth) {
 #[ignore = "isolated kernel timings"]
 fn encoder_kernel_timings() {
     for depth in [BitDepth::Eight, BitDepth::Ten] {
+        search::measure_all(depth);
         dispatched(depth, kernels(), "simd");
         dispatched(depth, &ScalarKernels, "reference");
         standalone(depth);
-    }
-}
-
-#[test]
-fn diff_mask_matches_reference_at_timing_sizes() {
-    for depth in [BitDepth::Eight, BitDepth::Ten] {
-        let mut source = samples(1024, depth, 1);
-        let mut prediction = samples(1024, depth, 7);
-        let max = (1u16 << depth.bits()) - 1;
-        source[..4].copy_from_slice(&[0, max, max, 0]);
-        prediction[..4].copy_from_slice(&[max, 0, max, 0]);
-        let shift = u32::from(depth.bits()) - 8;
-        for len in MASK_LENGTHS {
-            let label = format!("{depth:?}, {len} samples");
-            check_diff_mask(&label, &source[..len], &prediction[..len], shift);
-        }
     }
 }
