@@ -594,7 +594,9 @@ pub(super) fn cells<T: ReconSample + Eq + Debug>(
         );
         let masks = [[15, 0, 0, 0], [if paired { 3 } else { 0 }, 0, 0, 0]];
         assert_eq!(written, masks);
-        output.iter_mut().for_each(|plane| plane.fill(guard));
+        for plane in &mut output {
+            plane.fill(guard);
+        }
         let implementation = routes(&paths);
         let fixture = motion_fixture(&label, &descriptor, hash, &implementation, true);
         kernel_timing::checked_case(
