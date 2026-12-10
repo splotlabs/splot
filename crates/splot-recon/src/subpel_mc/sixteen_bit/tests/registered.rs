@@ -263,6 +263,7 @@ fn register(
             );
         }
     }
+    // The integer row calls the cell directly. Block dispatch tries the shared full-pel cell first.
     for (mode, offsets) in [
         ("integer", [[0, 0]; 2]),
         ("fractional", [[320, 640], [192, 384]]),
