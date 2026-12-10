@@ -583,7 +583,7 @@ pub fn ext_warp_predict_block_with<T: ReconSample>(
         });
     }
     let (round1, max_sample) = match &target {
-        ExtWarpOutput::Clipped { stride, .. } => {
+        ExtWarpOutput::Clipped { output, stride } => {
             crate::intra_dc_math::validate_sample_type::<T>(params.bit_depth)?;
             if *stride < width {
                 return Err(ReconError::StrideTooSmall {
@@ -591,12 +591,39 @@ pub fn ext_warp_predict_block_with<T: ReconSample>(
                     storage_width: width,
                 });
             }
+            if width > 0 && height > 0 {
+                let needed = (height - 1)
+                    .checked_mul(*stride)
+                    .and_then(|rows| rows.checked_add(width))
+                    .ok_or(ReconError::ArithmeticOverflow {
+                        context: "extended-warp output span",
+                    })?;
+                if needed > output.len() {
+                    return Err(ReconError::BufferLengthMismatch {
+                        expected: needed,
+                        actual: output.len(),
+                    });
+                }
+            }
             (
                 INTER_ROUND1_NON_COMPOUND,
                 params.bit_depth.max_sample() as i16,
             )
         }
-        ExtWarpOutput::Compound(_) => (INTER_ROUND1_COMPOUND, 0),
+        ExtWarpOutput::Compound(samples) => {
+            let needed = width
+                .checked_mul(height)
+                .ok_or(ReconError::ArithmeticOverflow {
+                    context: "extended-warp compound output span",
+                })?;
+            if needed > samples.len() {
+                return Err(ReconError::BufferLengthMismatch {
+                    expected: needed,
+                    actual: samples.len(),
+                });
+            }
+            (INTER_ROUND1_COMPOUND, 0)
+        }
     };
     let (columns, rows) = (width / 4, height / 4);
     splot_core::with_simd!(backend, simd => {

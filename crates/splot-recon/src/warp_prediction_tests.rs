@@ -457,4 +457,18 @@ fn ext_warp_and_validation_match_oracle() {
         ),
         Err(ReconError::StrideTooSmall { .. })
     ));
+    assert!(matches!(
+        ext_warp_predict_block_with(
+            crate::test_backend(),
+            &partial,
+            &partial_params,
+            [4, 4],
+            |_, _| [0, 0, 31, 31],
+            ExtWarpOutput::Clipped {
+                output: &mut clipped[..16],
+                stride: usize::MAX,
+            },
+        ),
+        Err(ReconError::ArithmeticOverflow { .. })
+    ));
 }
