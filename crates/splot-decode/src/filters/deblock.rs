@@ -825,7 +825,7 @@ pub(crate) fn deblock_tip_frame<T: ReconSample>(
             _ => 0,
         };
         let (q_thr, side) = adaptive_strength(
-            q_clamped(quant.base_q_idx, quant_delta, bit_depth),
+            quant.base_q_idx.saturating_add_signed(quant_delta),
             bit_depth,
         );
         let stride = view.stride_samples();
