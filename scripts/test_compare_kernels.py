@@ -131,6 +131,29 @@ class PairedTimingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "u32"):
             runner.calibrate([Fixture(0)], MAX_CALLS)
 
+    def test_partial_counters_preserve_available_metric_and_validate_the_raw_output(self):
+        import kernel_macos
+
+        def count(n):
+            raw = f"{n * 100} instructions retired"
+            events = kernel_macos.parse_time(raw)
+            status, reason = kernel_macos.event_summary(events)
+            return dict(method=kernel_macos.METHOD, scope="process", raw=raw, events=events,
+                        status=status, reason=reason)
+
+        rows = observations(lambda *_: 100)
+        for row in rows:
+            n, twice = count(100), count(200)
+            row["hardware"] = {"N": n, "2N": twice, "order": ["2N", "N"], "calls": 100,
+                               "delta": kernel_macos.counter_delta(n, twice, 100)}
+        counters = summarize(rows, True, 6, 2)[0]["hardware"]
+        self.assertEqual(counters["status"], "unavailable")
+        self.assertEqual(counters["instructions_per_call"]["before"], 100)
+        self.assertNotIn("ipc", counters)
+        rows[0]["hardware"]["N"]["raw"] = "5000 instructions retired"
+        with self.assertRaisesRegex(ValueError, "counter output"):
+            summarize(rows, True, 6, 2)
+
     def test_legacy_backend_belongs_to_measured_test(self):
         f = runner.Fixture(Path("binary"), "filter", "job", "neon", False, {})
         sections = ("test first ... backend neon\nok\n"

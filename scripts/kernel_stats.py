@@ -3,6 +3,7 @@
 
 """Validate paired kernel observations and summarize complete rounds."""
 
+import json
 import math
 from statistics import median
 
@@ -41,7 +42,9 @@ def fixed_value(total_n, total_2n, calls, unit):
 
 def comparable(before, after):
     for key in ("workload_id", "input_fingerprint", "descriptor"):
-        if not before.get(key) or before[key] != after.get(key):
+        left = json.dumps(before.get(key), sort_keys=True, allow_nan=False)
+        right = json.dumps(after.get(key), sort_keys=True, allow_nan=False)
+        if not before.get(key) or left != right:
             raise ValueError(f"The two fixtures differ or lack {key}.")
 
 
@@ -97,6 +100,7 @@ def counter_summary(sides, rows, pairs, repeats):
     if any("hardware" not in row for row in rows):
         raise ValueError("Missing hardware counter record.")
     first_count = None
+    scopes = set()
     deltas = []
     for row in rows:
         record = row["hardware"]
@@ -109,6 +113,9 @@ def counter_summary(sides, rows, pairs, repeats):
                 raise ValueError("The fixed-work counter call count or order changed.")
             first_count = count
             n, twice = record["N"], record["2N"]
+            for item in (n, twice):
+                if item.get("events") and isinstance(item["events"], dict):
+                    scopes.add((item.get("method"), item.get("scope"), item.get("pmu")))
             if n.get("method") == "macos_time_l":
                 import kernel_macos as provider
                 for item in (n, twice):
@@ -117,7 +124,7 @@ def counter_summary(sides, rows, pairs, repeats):
             else:
                 import kernel_linux as provider
                 for item in (n, twice):
-                    if item.get("events") and item.get("raw") is not None:
+                    if isinstance(item.get("events"), dict) and item["events"]:
                         parsed = provider.parse_perf(item["raw"], item["pmu"])
                         if parsed["events"] != item["events"]:
                             raise ValueError("The saved perf events differ from the counter output.")
@@ -126,6 +133,8 @@ def counter_summary(sides, rows, pairs, repeats):
         elif delta["status"] != "unavailable":
             raise ValueError("A hardware counter result requires two raw totals.")
         deltas.append(delta)
+    if len(scopes) > 1:
+        raise ValueError("The hardware counter method, scope or PMU changed between runs.")
     bad = [delta for delta in deltas if delta["status"] != "ok"]
     status = "invalid" if any(d["status"] == "invalid" for d in bad) else "unavailable"
     result = {"status": status if bad else "ok", "reasons": sorted({d["reason"] for d in bad})}

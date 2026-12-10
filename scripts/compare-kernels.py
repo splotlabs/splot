@@ -62,7 +62,8 @@ class Fixture:
         if (not self.identity["workload_id"] or not self.identity["descriptor"]
                 or not self.identity["input_fingerprint"]):
             raise ValueError(f"{self.selector} lacks a verified workload. Use --case for legacy timing.")
-        if self.backend and self.identity["requested_policy"] != self.backend:
+        if self.backend and (self.identity["requested_policy"] != self.backend or
+                             self.backend != "auto" and self.identity["resolved_backend"] != self.backend):
             raise ValueError(f"The fixture did not confirm the requested policy {self.backend}.")
         self.command[1] = self.identity["test"]
         self.command.append("--exact")
@@ -351,6 +352,11 @@ def main():
                       f"{result['change_pct']:+.1f}%\t{interval(result['range_pct'])}")
             print(output + ("\t" + interval(result["aa_range_pct"]) if args.control else ""))
         return
+    for side in ("before", "after"):
+        identity = next(row["contract"] for row in observations if row["side"] == side)
+        print(f"{side}: {identity['selector']}  policy {identity['requested_policy']}"
+              f"  backend {identity['resolved_backend']}  implementation {identity['implementation']}"
+              f"  production dispatch {identity['production_dispatch']}")
     for result in results:
         print(f"{result['case']}  {result['verdict']}  ({result['rounds']} complete rounds)")
         print(f"before {result['before']:.2f} {result['unit']}  after {result['after']:.2f} {result['unit']}"
