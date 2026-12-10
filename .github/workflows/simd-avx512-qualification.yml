@@ -23,11 +23,15 @@ on:
         description: Screen direct pairs by wall time on the project build floor
         type: boolean
         default: false
+      main_revision:
+        description: Exact main SHA for the final native release comparison
+        required: false
 
 permissions:
   contents: read
 jobs:
   compare:
+    if: inputs.main_revision == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -348,4 +352,45 @@ jobs:
         with:
           name: native-x86-${{ matrix.floor }}
           path: ${{ runner.temp }}/kernel-pairs
+          if-no-files-found: warn
+  final-release:
+    if: inputs.main_revision != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.main_revision }}
+          path: audit-main
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2da57c963b709ebfc621b238336bf0697466fd87
+          path: audit-wrapper
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: audit-scripts
+          persist-credentials: false
+      - name: Screen native release kernels and decode two streams
+        env:
+          AUDIT_REVISION: ${{ inputs.revision }}
+          AUDIT_MAIN: ${{ inputs.main_revision }}
+          RUST_MIN_STACK: '16777216'
+        run: |
+          test "$(git rev-parse HEAD)" = "$AUDIT_REVISION"
+          test "$(git -C audit-main rev-parse HEAD)" = "$AUDIT_MAIN"
+          lscpu
+          python3 audit-scripts/scripts/audit-native-x86.py audit-main audit-wrapper "$RUNNER_TEMP/native-release"
+      - name: Save release screening and stream evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-x86-release
+          path: ${{ runner.temp }}/native-release
           if-no-files-found: warn
