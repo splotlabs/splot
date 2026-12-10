@@ -76,7 +76,7 @@ impl<'a, T: ReconSample> Source<'a, T> {
     #[expect(clippy::too_many_arguments)]
     fn check<O: Copy + Debug + Eq>(
         &self,
-        label: &str,
+        (label, workload_id): (&str, &str),
         params: &[SubpelPredictParams],
         weight: i16,
         dst_stride: usize,
@@ -90,8 +90,9 @@ impl<'a, T: ReconSample> Source<'a, T> {
         let h = expected.len() / dst_stride;
         let predictions = params.iter().map(geometry).collect::<Vec<_>>().join(",");
         let descriptor = format!(
-            r#"{{"version":1,"operation":"{label}","bit_depth":{},"source_shape":[64,64],"source_stride":64,"destination_shape":[{dst_stride},{h}],"destination_stride":{dst_stride},"destination_offset":1,"guard":{GUARD},"output_bytes_per_sample":{},"seed":{SAMPLE_SEED},"predictions":[{predictions}],"forward_weight":{weight},"mutable_state":"overwrite","pixels_per_call":{},"parity":true}}"#,
+            r#"{{"version":1,"operation":"{workload_id}","bit_depth":{},"source_shape":[64,64],"source_stride":64,"destination_shape":[{dst_stride},{h}],"destination_stride":{dst_stride},"destination_offset":1,"guard":{GUARD},"source_bytes_per_sample":{},"output_bytes_per_sample":{},"seed":{SAMPLE_SEED},"predictions":[{predictions}],"forward_weight":{weight},"mutable_state":"overwrite","pixels_per_call":{},"parity":true}}"#,
             p.bit_depth.bits(),
+            size_of::<T>(),
             size_of::<O>(),
             expected.len()
         );
@@ -105,19 +106,69 @@ impl<'a, T: ReconSample> Source<'a, T> {
         let mut output = vec![guard; expected.len() + 2];
         let implementation = probe(&mut output[1..]);
         output.fill(guard);
-        checked_motion(
-            label,
+        let fixture = motion_fixture(
+            workload_id,
             &descriptor,
             hash,
             &implementation,
+            label == workload_id,
+        );
+        kernel_timing::checked_case(
+            label,
+            &fixture,
             &mut output,
             |dst| run(&mut dst[1..]),
-            |dst| {
+            |dst, ()| {
                 assert_eq!(dst[0], guard, "{label}: leading guard");
                 assert_eq!(dst.last(), Some(&guard), "{label}: trailing guard");
                 assert_eq!(&dst[1..dst.len() - 1], expected, "{label}");
             },
         );
+    }
+}
+
+fn put<T: ReconSample + Eq + Debug>(source: &Source<'_, T>, label: &str, p: SubpelPredictParams) {
+    if !selected_case(label) {
+        return;
+    }
+    source.check(
+        (label, label),
+        &[p],
+        0,
+        p.w,
+        T::try_from_u16(GUARD).unwrap(),
+        &source.put(&p),
+        &[],
+        |out| {
+            implementation(
+                subpel_predict_block_strided_route_with(source.backend, source.view, &p, out, p.w)
+                    .unwrap(),
+            )
+        },
+        |out| {
+            subpel_predict_block_strided_into_with(
+                source.backend,
+                black_box(source.view),
+                black_box(&p),
+                out,
+                p.w,
+            )
+            .unwrap()
+        },
+    );
+}
+
+pub(super) fn byte_depth_in_words(backend: SimdBackend) {
+    let label = "subpel/8/16x16/horizontal-word-storage";
+    if selected_case(label) {
+        let depth = BitDepth::Eight;
+        let pixels = samples::<u16>(depth);
+        let view = PlaneSlice::from_contiguous(&pixels, 64, 64).unwrap();
+        let p = SubpelPredictParams {
+            start_y: 12288,
+            ..predict_params(depth, 16)
+        };
+        put(&Source::new(backend, &pixels, &view), label, p);
     }
 }
 
@@ -139,6 +190,7 @@ pub(super) fn square<T: ReconSample + Eq + Debug>(
             ("two-pass", base.start_x, base.start_y, 1024, 1024, regular),
             ("scaled", base.start_x, base.start_y, 1100, 1024, regular),
             ("border", -320, -640, 1024, 1024, regular),
+            ("cropped", base.start_x, base.start_y, 1024, 1024, regular),
             ("scaled-vertical", 12288, base.start_y, 1024, 1100, regular),
             (
                 "scaled-both",
@@ -166,10 +218,21 @@ pub(super) fn square<T: ReconSample + Eq + Debug>(
             ),
         ] {
             let label = format!("{prefix}/{case}");
-            if !selected_case(&label) {
+            if (matches!(case, "smooth" | "sharp") && !matches!(size, 4 | 16))
+                || ((case.starts_with("scaled-") || case == "cropped") && size != 16)
+            {
                 continue;
             }
+            let bounds = if case == "cropped" {
+                [14, 15, 24, 25]
+            } else {
+                [0, 0, 63, 63]
+            };
             let p = SubpelPredictParams {
+                first_x: bounds[0],
+                first_y: bounds[1],
+                last_x: bounds[2],
+                last_y: bounds[3],
                 start_x: x,
                 start_y: y,
                 step_x: sx,
@@ -177,32 +240,13 @@ pub(super) fn square<T: ReconSample + Eq + Debug>(
                 interp,
                 ..base
             };
-            let expected = source.put(&p);
-            source.check(
-                &label,
-                &[p],
-                0,
-                size,
-                T::try_from_u16(GUARD).unwrap(),
-                &expected,
-                &[],
-                |out| {
-                    implementation(
-                        subpel_predict_block_strided_route_with(backend, view, &p, out, size)
-                            .unwrap(),
-                    )
-                },
-                |out| {
-                    subpel_predict_block_strided_into_with(
-                        backend,
-                        black_box(view),
-                        black_box(&p),
-                        out,
-                        size,
-                    )
-                    .unwrap();
-                },
-            );
+            #[cfg(target_arch = "aarch64")]
+            if depth == BitDepth::Eight && size == 16 && matches!(case, "horizontal" | "vertical") {
+                capped_put::<0, T>(&source, &label, &p, "mla");
+                capped_put::<1, T>(&source, &label, &p, "sdot");
+                capped_put::<2, T>(&source, &label, &p, "usdot");
+            }
+            put(&source, &label, p);
         }
         let other = SubpelPredictParams {
             start_x: base.start_x + 256,
@@ -240,7 +284,7 @@ pub(super) fn square<T: ReconSample + Eq + Debug>(
             }
             let expected = source.blend(&a, &b, weight);
             source.check(
-                &label,
+                (&label, &label),
                 &[a, b],
                 weight,
                 size,
@@ -272,6 +316,50 @@ pub(super) fn square<T: ReconSample + Eq + Debug>(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+fn capped_put<const CAP: u8, T: ReconSample + Eq + Debug>(
+    source: &Source<'_, T>,
+    workload: &str,
+    p: &SubpelPredictParams,
+    family: &str,
+) {
+    let label = format!("{workload}/cap-{family}");
+    if !selected_case(&label) {
+        return;
+    }
+    source.check(
+        (&label, workload),
+        &[*p],
+        0,
+        p.w,
+        T::try_from_u16(GUARD).unwrap(),
+        &source.put(p),
+        &[],
+        |out| {
+            implementation(
+                subpel_predict_block_strided_capped_route_with::<CAP, T, T>(
+                    source.backend,
+                    source.view,
+                    p,
+                    out,
+                    p.w,
+                )
+                .unwrap(),
+            )
+        },
+        |out| {
+            subpel_predict_block_strided_capped_with::<CAP, T, T>(
+                source.backend,
+                black_box(source.view),
+                black_box(p),
+                out,
+                p.w,
+            )
+            .unwrap()
+        },
+    );
+}
+
 fn intermediate<T: ReconSample + Eq + Debug, P: CompoundPredictor + TryFrom<i32> + Eq + Debug>(
     source: &Source<'_, T>,
     prefix: &str,
@@ -293,7 +381,7 @@ fn intermediate<T: ReconSample + Eq + Debug, P: CompoundPredictor + TryFrom<i32>
     };
     if selected_case(&label) {
         source.check(
-            &label,
+            (&label, &label),
             &[base],
             0,
             size,
@@ -327,6 +415,9 @@ fn intermediate<T: ReconSample + Eq + Debug, P: CompoundPredictor + TryFrom<i32>
         );
     }
     for (name, weight) in [("compound-average", 8), ("compound-weighted", 6)] {
+        if weight != 8 && size != 8 {
+            continue;
+        }
         let label = format!("{prefix}/{name}{suffix}");
         if !selected_case(&label) {
             continue;
@@ -337,7 +428,7 @@ fn intermediate<T: ReconSample + Eq + Debug, P: CompoundPredictor + TryFrom<i32>
             .map(|&v| P::try_from(v).unwrap())
             .collect();
         source.check(
-            &label,
+            (&label, &label),
             &[other, base],
             weight,
             size,
@@ -389,14 +480,18 @@ pub(super) fn bilinear<T: ReconSample>(
     let source = Source::new(backend, pixels, view);
     let expected = reference_subpel(&source.words, 64, 64, p);
     source.check(
-        label,
+        (label, label),
         &[*p],
         0,
         16,
         GUARD,
         &expected,
         &[],
-        |_| String::from("unknown"),
+        |out| {
+            implementation(subpel_predict_bilinear_u8_route_with(
+                backend, view, p, out, 16,
+            ))
+        },
         |out| {
             assert!(subpel_predict_bilinear_u8_with(
                 backend,
@@ -444,7 +539,7 @@ pub(super) fn cells<T: ReconSample + Eq + Debug>(
             .collect();
         let views = [*view; 2];
         source.check(
-            &label,
+            (&label, &label),
             &[a, b],
             8,
             side,

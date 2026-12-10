@@ -42,17 +42,27 @@ fn checked_motion<O: ?Sized>(
     run: impl FnMut(&mut O),
     check: impl FnOnce(&O),
 ) {
+    let fixture = motion_fixture(label, descriptor, input_fingerprint, implementation, true);
+    kernel_timing::checked_case(label, &fixture, output, run, |out, ()| check(out));
+}
+
+fn motion_fixture<'a>(
+    workload_id: &'a str,
+    descriptor: &'a str,
+    input_fingerprint: u64,
+    implementation: &'a str,
+    production_dispatch: bool,
+) -> kernel_timing::Fixture<'a> {
     let (policy, resolved) = common::policy_and_backend();
-    let fixture = kernel_timing::Fixture {
-        workload_id: label,
+    kernel_timing::Fixture {
+        workload_id,
         descriptor,
         input_fingerprint,
         requested_policy: policy.as_str(),
         resolved_backend: resolved.name(),
         implementation,
-        production_dispatch: true,
-    };
-    kernel_timing::checked_case(label, &fixture, output, run, |out, ()| check(out));
+        production_dispatch,
+    }
 }
 
 fn quantized_samples(depth: BitDepth) -> Vec<i32> {
@@ -342,6 +352,7 @@ fn motion() {
     let backend = selected_backend().backend();
     subpel::<u8>(backend, BitDepth::Eight);
     subpel::<u16>(backend, BitDepth::Ten);
+    interpolation::byte_depth_in_words(backend);
     warp::<u8>(backend, BitDepth::Eight);
     warp::<u16>(backend, BitDepth::Ten);
     flow::<u8>(backend, BitDepth::Eight);

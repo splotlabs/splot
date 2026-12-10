@@ -40,6 +40,18 @@ python3 scripts/kernel-suite.py list --suite splot_decode --case gdf --json
 python3 scripts/kernel-suite.py screen --suite splot_decode --case gdf
 ```
 
+On AArch64, compare two dot-product families on the same interpolation input.
+The selector sets the highest permitted family. The result records the family
+that actually ran. For example, vertical interpolation can select SDOT under
+a USDOT cap.
+
+```sh
+python3 scripts/kernel-suite.py compare --suite motion_transform_kernels \
+  --before-case subpel/8/16x16/horizontal/cap-mla \
+  --after-case subpel/8/16x16/horizontal/cap-usdot --control \
+  --pairs 6 --repeats 2 --out ../subpel-family-results
+```
+
 ### Compare release implementations and revisions
 
 Use comparable commits for `BASE` and `HEAD`. Build only trusted revisions on
