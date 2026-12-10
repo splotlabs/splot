@@ -61,12 +61,19 @@ fn forward(depth: BitDepth, residual: &[i32]) {
                 )
             },
         );
-        pair!(
-            case,
-            Implementation::from(id).production(),
-            initial,
-            |kernel, dst| kernel.forward_transform_2d(&tx, black_box(residual), &mut dst[..count])
-        );
+        let ready = || {
+            if tx.pairs_samples() {
+                kernels()
+                    .forward_transform_2d(&tx, residual, &mut vec![0; count])
+                    .unwrap();
+            }
+            initial()
+        };
+        pair!(case, id, ready, |kernel, dst| {
+            kernel
+                .forward_transform_2d(&tx, black_box(residual), &mut dst[..count])
+                .unwrap();
+        });
     }
 }
 
@@ -111,6 +118,7 @@ fn lossless(depth: BitDepth, source: &[u16]) {
 fn quantize(depth: BitDepth, coefficients: &[i32]) {
     let weights = std::array::from_fn::<_, 256, _>(|i| 24 + (i % 24) as u8);
     let zeros = [0; 256];
+    let rounding_q8 = 96;
     for (suffix, values, w) in [
         ("", coefficients, &[][..]),
         ("/zero", &zeros[..], &[][..]),
@@ -121,7 +129,7 @@ fn quantize(depth: BitDepth, coefficients: &[i32]) {
         ("_weighted/9/short", &coefficients[..9], &weights[..7]),
     ] {
         let len = values.len();
-        let quantizer = Quantizer::new(160, 240, 2, depth, 96)
+        let quantizer = Quantizer::new(160, 240, 2, depth, rounding_q8)
             .unwrap()
             .with_weights((!w.is_empty()).then_some(w))
             .unwrap();
@@ -140,8 +148,8 @@ fn quantize(depth: BitDepth, coefficients: &[i32]) {
             ($method:ident, $id:literal) => {{
                 let op = stringify!($method);
                 let case = Workload::new(depth, &format!("{op}{suffix}"), op,
-                    format_args!(r#""coefficients":{len},"sample_bytes":4,"guards":{},"weights":{},"q_dc":160,"q_ac":240,"denom":2,"bound":96,"seeds":[1,7]"#, i32::MAX, w.len()), digest);
-                pair!(case, $id, initial, |kernel, [levels, dequant]| kernel.$method(&quantizer, black_box(values), &mut levels[..len], &mut dequant[..len]));
+                    format_args!(r#""coefficients":{len},"sample_bytes":4,"guards":{},"weights":{},"q_dc":160,"q_ac":240,"denom":2,"rounding_q8":{rounding_q8},"seeds":[1,7]"#, i32::MAX, w.len()), digest);
+                pair!(case, $id, initial, |kernel, [levels, dequant]| kernel.$method(&quantizer, black_box(values), &mut levels[..len], &mut dequant[..len]).unwrap());
             }};
         }
         quantizer_case!(quantize, "encoder-quantize");
@@ -214,7 +222,9 @@ fn ist(depth: BitDepth, coefficients: &[i32]) {
         );
         pair!(case, "encoder-forward-ist", initial, |kernel, dst| {
             reset(dst);
-            kernel.forward_ist(black_box(&layout), &mut dst[..len])
+            kernel
+                .forward_ist(black_box(&layout), &mut dst[..len])
+                .unwrap();
         });
         case.restore_control("restore-ist-input", &fields, digest, initial, reset, || {
             values.iter().copied().chain([i32::MAX]).collect()

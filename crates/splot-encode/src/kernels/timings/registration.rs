@@ -225,7 +225,7 @@ impl<F: FnOnce() -> u64> Workload<F> {
 
 macro_rules! pair {
     ($case:expr, $id:expr, $initial:expr, |$kernel:ident, $state:pat_param| $body:expr) => {
-        $case.pair(
+        $case.entry(
             $id,
             $initial,
             |$state| {
