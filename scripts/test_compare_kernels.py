@@ -3,7 +3,12 @@
 
 import copy
 import importlib.util
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from kernel_stats import CPU_UNIT, MAX_CALLS, SIDES, comparable, fixed_value, order, summarize
@@ -134,6 +139,52 @@ class PairedTimingTests(unittest.TestCase):
             f.legacy(sections)
         f.backend = "avx2"
         self.assertEqual(f.legacy(sections)["job"]["calls"], 64)
+
+
+class ExactCommandTests(unittest.TestCase):
+    def test_exact_command_runs_parity_before_timing(self):
+        # A libtest stand-in records process order and can inject a parity failure.
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            fixture = folder / "fixture"
+            fixture.write_text("""#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+env = os.environ
+case = env["SPLOT_KERNEL"]
+mode = "list" if "SPLOT_KERNEL_LIST" in env else "verify" if "SPLOT_KERNEL_VERIFY" in env else "time"
+with Path(env["TEST_ACTIVITY"]).open("a") as out:
+    print(mode, case, file=out)
+if mode != "list" and ("--exact" not in sys.argv or sys.argv[1] != "filters::pilot"):
+    sys.exit(1)
+if mode == "verify" and env.get("TEST_FAIL") == case:
+    print("Mismatch in guarded output.")
+    sys.exit(1)
+descriptor = json.dumps(dict(version=1, parity=True, pixels_per_call=32))
+fields = ["SPLOT_KERNEL_RECORD", "splot_decode", case, "job", descriptor, "fnv1a64:0000000000000001",
+          "auto", "neon", case, "false", mode]
+fields += ["4", json.dumps([400] * 9)] if mode == "time" else [""]
+print("test filters::pilot ... " + chr(9).join(fields))
+print("ok")
+""")
+            fixture.chmod(0o700)
+            log = folder / "activity"
+            raw = folder / "raw.jsonl"
+            cmd = [sys.executable, runner.__file__, fixture, fixture, "--test", "pilot",
+                   "--before-case", "a", "--after-case", "b", "--pairs", "2", "--raw-file", raw]
+            env = dict(os.environ, TEST_ACTIVITY=str(log))
+            failed = subprocess.run(cmd, text=True, capture_output=True, env=dict(env, TEST_FAIL="b"))
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("Mismatch in guarded output", failed.stderr)
+            self.assertEqual(log.read_text().splitlines(), ["list a", "list b", "verify a", "verify b"])
+            completed = subprocess.run(cmd, text=True, capture_output=True, env=env)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            rows = [json.loads(line) for line in raw.read_text().splitlines()]
+            self.assertEqual([r["side"] for r in rows], ["before", "after", "after", "before"])
+            self.assertEqual(summarize(rows, False, 2, 1)[0]["verdict"], "inconclusive")
 
 
 if __name__ == "__main__":

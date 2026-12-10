@@ -42,6 +42,7 @@ class Fixture:
         self.backend = backend
         self.identity = None
         self.pin = pin
+        self.observed_backends = set()
         if exact:
             self.env.update(SPLOT_KERNEL_JSON="1", SPLOT_KERNEL_EXACT="1")
 
@@ -82,6 +83,7 @@ class Fixture:
             if not labels:
                 continue
             active = sorted(set(re.findall(r"^backend (\w+)$", section, re.MULTILINE)))
+            self.observed_backends.update(active)
             if self.backend and (len(active) != 1 or self.backend not in ("auto", active[0])):
                 raise ValueError(f"The measured test did not confirm backend {self.backend}. It reported {active}.")
             if fixed and labels != [self.selector]:
@@ -179,7 +181,10 @@ def setup_host(args, binaries):
     if args.macos_counters and "macos" not in host:
         host["counter_reason"] = "macOS process counters require macOS."
     if "linux" in host and (args.cpu is not None or args.core_class):
-        print(f"Linux placement: {host['linux']['placement']}", file=sys.stderr)
+        placement = host["linux"]["placement"]
+        if placement["status"] != "selected":
+            raise ValueError(f"Cannot use the requested Linux placement. {placement.get('reason', '')}")
+        print(f"Linux placement: {placement}", file=sys.stderr)
     if (args.cpu is not None or args.core_class) and "linux" not in host:
         raise ValueError("Core selection requires Linux.")
     return host, pin, collector, setup
@@ -244,6 +249,9 @@ def parse_args():
 
 def run_comparison(args):
     binaries = [args.before.resolve(), args.after.resolve()]
+    outputs = [p.resolve() for p in (args.raw_file, args.host_file) if p]
+    if len(set(outputs)) != len(outputs) or any(p in binaries for p in outputs):
+        raise ValueError("Use separate paths for raw data, host data and both input binaries.")
     backends = [args.before_backend, args.after_backend]
     host, pin, collector, setup = setup_host(args, binaries)
     exact = args.case is None
@@ -287,6 +295,7 @@ def run_comparison(args):
             for pair in range(args.pairs):
                 for position, side in enumerate(order(pair, args.control), 1):
                     fixture = fixtures[side]
+                    fixture.observed_backends.clear()
                     reverse = (repeat + pair + (side == 1)) % 2 == 1
                     if unit == WALL_UNIT:
                         samples = fixture.wall()
@@ -300,6 +309,8 @@ def run_comparison(args):
                         row = dict(schema_version=1, case=name, selector=fixture.selector if exact else name,
                                    contract=fixture.identity, same_implementation=same, unit=unit,
                                    repeat=repeat + 1, round=pair + 1, position=position, side=SIDES[side], **sample)
+                        if not exact:
+                            row["reported_backends"] = sorted(fixture.observed_backends)
                         if want_hw:
                             row["hardware"] = hardware_pair(fixture, calls, reverse, collector, host, setup)
                         observations.append(row)
@@ -330,6 +341,16 @@ def main():
         results = summarize(observations, args.control, args.pairs, args.repeats)
     except (ValueError, KeyError, TypeError, OSError, ZeroDivisionError, subprocess.SubprocessError) as err:
         raise SystemExit(f"Kernel comparison failed: {err}") from None
+    if args.case is not None:
+        unit = results[0]["unit"]
+        print(f"case\tbefore {unit}\tafter {unit}\tpaired change\tpaired range" + ("\tA/A range" if args.control else ""))
+        for result in results:
+            def interval(bounds):
+                return f"[{bounds[0]:+.1f}%, {bounds[1]:+.1f}%]"
+            output = (f"{result['case']}\t{result['before']:.2f}\t{result['after']:.2f}\t"
+                      f"{result['change_pct']:+.1f}%\t{interval(result['range_pct'])}")
+            print(output + ("\t" + interval(result["aa_range_pct"]) if args.control else ""))
+        return
     for result in results:
         print(f"{result['case']}  {result['verdict']}  ({result['rounds']} complete rounds)")
         print(f"before {result['before']:.2f} {result['unit']}  after {result['after']:.2f} {result['unit']}"
