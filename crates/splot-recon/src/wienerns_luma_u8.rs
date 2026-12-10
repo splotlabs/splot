@@ -499,10 +499,10 @@ mod tests {
             );
         }
         let grouped_desc = desc.replace("prepared-rows", "group-and-filter-rows");
-        checked_word_rows::<LumaTaps, LUMA_WINDOW_ROWS, CELL_REACH>(
+        checked_word_rows::<LumaTaps, LUMA_WINDOW_ROWS, CELL_REACH, _>(
             backend,
             "wiener.ns.luma",
-            &Rows {
+            || Rows {
                 window: &rows,
                 classes: Classes::Cells {
                     cells: &cells,

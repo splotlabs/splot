@@ -265,21 +265,21 @@ fn kernel_timing_pc_wiener_rows() {
         source: KernelSource::NativeSimd("avx2"),
         production_dispatch: false,
     };
-    let classes = lr_madd::Classes::Cells {
-        cells: &cells,
-        table: prepared.classes,
+    let word_rows = || Rows {
+        window: &rows,
+        classes: lr_madd::Classes::Cells {
+            cells: &cells,
+            table: prepared.classes,
+        },
+        width: W,
+        height: H,
+        stride: STRIDE,
+        max_sample: prepared.max_sample,
     };
-    checked_word_rows::<PcTaps, PC_WIENER_WINDOW_ROWS, 22>(
+    checked_word_rows::<PcTaps, PC_WIENER_WINDOW_ROWS, 22, _>(
         backend,
         "pc-wiener.rows",
-        &Rows {
-            window: &rows,
-            classes,
-            width: W,
-            height: H,
-            stride: STRIDE,
-            max_sample: prepared.max_sample,
-        },
+        word_rows,
         &fixture,
         &desc,
         &expected,
@@ -289,7 +289,7 @@ fn kernel_timing_pc_wiener_rows() {
                 &rows,
                 H,
                 (0, W),
-                classes,
+                word_rows().classes,
                 (&mut out[1..], STRIDE),
                 prepared.max_sample,
             )
