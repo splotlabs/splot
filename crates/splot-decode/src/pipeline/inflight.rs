@@ -213,6 +213,10 @@ impl<T: ReconSample> RefFrameSlot<T> {
     }
 
     pub(crate) fn is_settled(&self) -> bool {
+        self.cell.is_set()
+    }
+
+    pub(crate) fn is_terminal(&self) -> bool {
         self.cell.is_set() && self.progress().is_none_or(FrameProgress::is_terminal)
     }
 
@@ -331,6 +335,13 @@ impl PipelineFrameSlot {
         match self {
             Self::Eight(slot) => slot.is_settled(),
             Self::Ten(slot) => slot.is_settled(),
+        }
+    }
+
+    pub(crate) fn is_terminal(&self) -> bool {
+        match self {
+            Self::Eight(slot) => slot.is_terminal(),
+            Self::Ten(slot) => slot.is_terminal(),
         }
     }
 
