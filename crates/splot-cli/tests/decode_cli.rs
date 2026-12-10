@@ -105,6 +105,50 @@ fn gdf_trace_counts_disjoint_row_pairs_across_workers() {
     assert_eq!(calls * 16 * 2, enabled_samples);
 }
 
+#[cfg(all(unix, feature = "kernel-trace"))]
+#[test]
+fn failed_gdf_trace_flush_leaves_destination_available_for_retry() {
+    let dir = temp_dir("trace-retry");
+    let path = dir.join("trace.json");
+    let input = conformance_vector("syn-gdf-per-block-intra-128x128-q120.ivf");
+    let args = [
+        "decode",
+        "--output-format",
+        "null",
+        "--threads",
+        "1",
+        input.to_str().unwrap(),
+    ];
+    let binary = env!("CARGO_BIN_EXE_splot");
+    let run = |cmd: &mut std::process::Command| {
+        cmd.args(args)
+            .env("SPLOT_GDF_TRACE", &path)
+            .output()
+            .unwrap()
+    };
+    let failed = run(std::process::Command::new("sh").args([
+        "-c",
+        r#"trap '' XFSZ && ulimit -f 0 && exec "$@""#,
+        "sh",
+        binary,
+    ]));
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("failed to publish GDF trace"));
+    assert!(read_dir_names(&dir).is_empty());
+
+    assert!(
+        run(&mut std::process::Command::new(binary))
+            .status
+            .success()
+    );
+    std::fs::write(&path, b"prior trace").unwrap();
+    let collision = run(&mut std::process::Command::new(binary));
+    assert!(!collision.status.success());
+    assert_eq!(std::fs::read(&path).unwrap(), b"prior trace");
+    assert_eq!(read_dir_names(&dir), ["trace.json"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn decode_accepts_an_explicit_atlas_at_random_access() {

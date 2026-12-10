@@ -3,7 +3,7 @@
 
 //! `splot decode` — experimental decoder for the currently supported AV2 subset.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read as _, Write as _};
 use std::num::NonZeroU64;
@@ -695,9 +695,8 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
         if let Some((path, capture)) = trace {
             drop(context);
             let path = Path::new(&path);
-            let file = File::create_new(path)
-                .with_context(|| format!("failed to create GDF trace {}", path.display()))?;
-            capture.finish(BufWriter::new(file))?;
+            publish_gdf_trace(path, capture)
+                .with_context(|| format!("failed to publish GDF trace {}", path.display()))?;
         }
         return Ok(ExitCode::SUCCESS);
     };
@@ -720,6 +719,25 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
         render_text_diagnostic(&report, output_format)?;
     }
     Ok(ExitCode::from(1))
+}
+
+#[cfg(feature = "kernel-trace")]
+fn publish_gdf_trace(path: &Path, capture: splot_decode::kernel_trace::GdfTrace) -> Result<()> {
+    let name = path
+        .file_name()
+        .context("GDF trace path needs a file name")?;
+    let (file, temp_path) =
+        create_temp_file(path.parent().unwrap_or_else(|| Path::new(".")), name, "gdf")?;
+    let result = capture
+        .finish(BufWriter::new(file))
+        .and_then(|()| fs::hard_link(&temp_path, path));
+    fs::remove_file(&temp_path).with_context(|| {
+        format!(
+            "failed to remove temporary GDF trace {}",
+            temp_path.display()
+        )
+    })?;
+    Ok(result?)
 }
 
 /// Decodes `input` into `target`; a decode failure comes back as its report.
@@ -896,7 +914,9 @@ impl<'a> AtomicOutput<'a> {
 
     fn ensure_file(&mut self) -> core::result::Result<(), DecodeError> {
         if self.file.is_none() {
-            let (file, temp_path) = create_temp_file(self.parent, self.final_name, self.artifact)?;
+            let (file, temp_path) =
+                create_temp_file(self.parent, self.final_name, self.artifact.temp_label)
+                    .map_err(|source| output_io(self.artifact.create_temp_operation, source))?;
             self.file = Some(BufWriter::new(file));
             self.temp_path = Some(temp_path);
         }
@@ -1039,16 +1059,15 @@ fn output_parent_and_name(
     Ok((parent, file_name))
 }
 
-fn create_temp_file(
-    parent: &Path,
-    final_name: &OsStr,
-    artifact: OutputArtifact,
-) -> core::result::Result<(File, PathBuf), DecodeError> {
+fn create_temp_file(parent: &Path, final_name: &OsStr, label: &str) -> io::Result<(File, PathBuf)> {
     let nonce = OUTPUT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut last_collision = None;
     for attempt in 0..64 {
-        let temp_name = temp_file_name(artifact, nonce, attempt);
-        if temp_name == final_name {
+        let temp_name = format!(
+            ".splot-decode-{label}-{}-{nonce}-{attempt}.tmp",
+            std::process::id()
+        );
+        if OsStr::new(&temp_name) == final_name {
             continue;
         }
         let temp_path = parent.join(temp_name);
@@ -1061,32 +1080,15 @@ fn create_temp_file(
             Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
                 last_collision = Some(source);
             }
-            Err(source) => {
-                return Err(output_io(artifact.create_temp_operation, source));
-            }
+            Err(source) => return Err(source),
         }
     }
-    Err(output_io(
-        artifact.create_temp_operation,
-        last_collision.unwrap_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "could not allocate a unique {} temporary output name",
-                    artifact.path_name
-                ),
-            )
-        }),
-    ))
-}
-
-fn temp_file_name(artifact: OutputArtifact, nonce: usize, attempt: usize) -> OsString {
-    format!(
-        ".splot-decode-{}-{}-{nonce}-{attempt}.tmp",
-        artifact.temp_label,
-        std::process::id()
-    )
-    .into()
+    Err(last_collision.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("could not allocate a unique {label} temporary output name"),
+        )
+    }))
 }
 
 fn cleanup_temp_file<E: From<DecodeError>>(path: &Path, artifact: OutputArtifact, error: E) -> E {
