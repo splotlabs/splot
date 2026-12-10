@@ -150,7 +150,7 @@ pub fn predict_intra_dc_rect_into<T: ReconSample>(
 
 #[inline]
 pub(crate) fn palette_kernel(kernels: KernelSelection, len: usize) -> KernelSelection {
-    if len.is_multiple_of(64) {
+    if len > 128 && len.is_multiple_of(64) {
         kernels
     } else {
         KernelSelection::default()
