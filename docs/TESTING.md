@@ -43,7 +43,7 @@ python3 scripts/kernel-suite.py verify --profile "$PROFILE" --suite splot_encode
 python3 scripts/kernel-suite.py time --profile "$PROFILE" --suite splot_encode --case "$CASE" --exact
 ```
 
-Use `list --alternatives` for matching inputs. Export catalogs with `list --snapshot` from clean checkouts of the same revision. Pass each file with `--catalog` to either view. Saved results identify the native producer.
+Use `list --alternatives` for matching inputs. Export catalogs with `list --snapshot` from clean checkouts of the same revision. Pass each file with `--catalog` to either view. V2 records Cargo artifact profiles, features, build overrides, and config hashes. Private or unrecognized flag values have hashes. Keep custom configs for replay. V1 omits these settings.
 
 ### Compare release implementations and revisions
 

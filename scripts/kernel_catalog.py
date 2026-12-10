@@ -8,6 +8,7 @@ import platform
 import re
 import subprocess
 import sys
+import tomllib
 
 from pathlib import Path
 
@@ -27,7 +28,40 @@ def clean_revision(root):
     return git("rev-parse", "HEAD")
 
 
+# Only these compiler values and Cargo profile options can appear as plain text in an export.
+_CODEGEN = r"(?:target-cpu|target-feature|opt-level|debuginfo|codegen-units|lto|embed-bitcode|panic|strip|overflow-checks|debug-assertions)"
+_FLAGS = re.compile(rf"(?:-C *{_CODEGEN}=[A-Za-z0-9_.,+\-]+(?: +|$))*")
+_PROFILE_OPTION = r"(?:BUILD_OVERRIDE_)?(?:OPT_LEVEL|DEBUG|SPLIT_DEBUGINFO|STRIP|DEBUG_ASSERTIONS|OVERFLOW_CHECKS|LTO|PANIC|INCREMENTAL|CODEGEN_UNITS|RPATH)"
+
+
+def public_override(key, value):
+    if key.endswith("RUSTFLAGS"):
+        flags = value.replace("\x1f", " ") if key == "CARGO_ENCODED_RUSTFLAGS" else value
+        return _FLAGS.fullmatch(flags)
+    return re.fullmatch(r"[0-9]+|s|z|true|false|none|limited|full|line-(?:tables|directives)-only|"
+                        r"off|thin|fat|packed|unpacked|debuginfo|symbols|abort|unwind", value)
+
+
+def build_overrides(root, target):
+    from kernel_revision import digest
+
+    profiles = tomllib.loads((root / "Cargo.toml").read_text()).get("profile", {})
+    names = {p.upper().replace("-", "_") for p in ("bench", "dev", "release", "test", *profiles)}
+    pattern = re.compile(rf"CARGO_PROFILE_(?:{'|'.join(map(re.escape, names))})_{_PROFILE_OPTION}")
+    flag_names = ("CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS")
+    first = next((name for name in flag_names if name in os.environ), None)
+    target_flags = "CARGO_TARGET_" + target.upper().replace("-", "_") + "_RUSTFLAGS"
+    flags = {first} if first else {"CARGO_BUILD_RUSTFLAGS", target_flags}
+    settings = {}
+    for key, value in os.environ.items():
+        if key in flags or key == "CARGO_INCREMENTAL" or pattern.fullmatch(key):
+            settings[key] = value if public_override(key, value) else "sha256:" + digest(value.encode())
+    return settings
+
+
 def producer(root, profile):
+    from kernel_revision import config_hashes
+
     rustc = subprocess.check_output([os.environ.get("RUSTC", "rustc"), "-vV"], cwd=root, text=True).strip()
     match = re.search(r"^host: (\S+)$", rustc, re.MULTILINE)
     arch = platform.machine().lower()
@@ -50,7 +84,8 @@ def producer(root, profile):
         raise ValueError("Cannot identify the CPU for this catalog.")
     return {
         "revision": clean_revision(root), "target": match[1], "cpu": cpu,
-        "profile": profile, "rustc": rustc,
+        "profile": profile, "rustc": rustc, "artifacts": {},
+        "config_sha256": config_hashes(root), "overrides": build_overrides(root, match[1]),
     }
 
 
@@ -63,7 +98,32 @@ def snapshot(root, source, binaries, rows):
         raise ValueError("The source revision changed during discovery. Repeat the command.")
     if binary_digests(binaries) != source["binaries"]:
         raise ValueError("A suite binary changed during discovery. Repeat the command.")
-    return {"version": 1, "producer": source, "cases": rows}
+    return {"version": 2, "producer": source, "cases": rows}
+
+
+def validate_build(source):
+    target = source["target"].upper().replace("-", "_")
+    allowed = {"RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS",
+               "CARGO_INCREMENTAL", f"CARGO_TARGET_{target}_RUSTFLAGS"}
+    if (not isinstance(source["config_sha256"], list)
+            or not all(re.fullmatch(r"[0-9a-f]{64}", item) for item in source["config_sha256"])
+            or not isinstance(source["overrides"], dict)
+            or any(key not in allowed and not re.fullmatch(rf"CARGO_PROFILE_[A-Z0-9_]+_{_PROFILE_OPTION}", key)
+                   for key in source["overrides"])
+            or not all(isinstance(value, str) and (re.fullmatch(r"sha256:[0-9a-f]{64}", value)
+                                                   or public_override(key, value))
+                       for key, value in source["overrides"].items())
+            or not isinstance(source["artifacts"], dict) or source["artifacts"].keys() != source["binaries"].keys()):
+        raise ValueError("Invalid catalog build settings.")
+    for artifact in source["artifacts"].values():
+        profile = artifact["profile"]
+        if (not isinstance(artifact["features"], list) or not all(isinstance(v, str) for v in artifact["features"])
+                or profile["opt_level"] not in ("0", "1", "2", "3", "s", "z")
+                or type(profile["debuginfo"]) not in (int, str, type(None))
+                or profile["debuginfo"] not in (0, 1, 2, None, "line-directives-only", "line-tables-only")
+                or type(profile["debug_assertions"]) is not bool or type(profile["overflow_checks"]) is not bool
+                or profile["test"] is not True):
+            raise ValueError("Invalid Cargo artifact profile or features.")
 
 
 def read_catalogs(paths, suites):
@@ -75,7 +135,7 @@ def read_catalogs(paths, suites):
                 raise ValueError("Use a regular catalog file.")
             catalog = load(path.read_bytes())
             source = catalog["producer"]
-            if (type(catalog["version"]) is not int or catalog["version"] != 1
+            if (type(catalog["version"]) is not int or catalog["version"] not in (1, 2)
                     or not isinstance(catalog["cases"], list)
                     or not isinstance(source["cpu"], list) or not source["cpu"]
                     or not all(isinstance(part, str) and part.strip() for part in source["cpu"])
@@ -87,6 +147,8 @@ def read_catalogs(paths, suites):
                     or any(suite not in suites or not re.fullmatch(r"[0-9a-f]{64}", digest)
                            for suite, digest in source["binaries"].items())):
                 raise ValueError("Invalid catalog provenance.")
+            if catalog["version"] == 2:
+                validate_build(source)
             if revision is not None and revision != source["revision"]:
                 raise ValueError("Use catalogs from the same source revision.")
             revision = source["revision"]
@@ -101,7 +163,11 @@ def read_catalogs(paths, suites):
                     raise ValueError(f"Duplicate kernel selector in {row['suite']}: {row['selector']}")
                 selectors.add(key)
                 binary = source["binaries"][row["suite"]]
-                result = {**row, "producer": {**origin, "binary_sha256": binary}}
+                details = {**origin, "binary_sha256": binary}
+                if catalog["version"] == 2:
+                    details.update(config_sha256=source["config_sha256"], overrides=source["overrides"],
+                                   artifact=source["artifacts"][row["suite"]])
+                result = {**row, "producer": details}
                 identity = dump(result)
                 if identity not in seen:
                     seen.add(identity)

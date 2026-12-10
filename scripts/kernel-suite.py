@@ -28,7 +28,7 @@ SUITES = {
 }
 
 
-def executables(records, suites):
+def executables(records, suites, artifacts=None):
     found = {}
     for line in records.splitlines():
         record = json.loads(line)
@@ -39,6 +39,8 @@ def executables(records, suites):
         name = record["target"]["name"]
         if record["profile"]["test"] and name in suites:
             found[name] = record["executable"]
+            if artifacts is not None:
+                artifacts[name] = {key: record[key] for key in ("profile", "features")}
     missing = suites.keys() - found.keys()
     if missing:
         raise SystemExit(f"Missing test executables: {', '.join(sorted(missing))}")
@@ -168,7 +170,7 @@ def main():
         if args.snapshot:
             command.extend(["--target", source["target"]])
         records = subprocess.check_output(command, cwd=root, text=True)
-        return executables(records, targets)
+        return executables(records, targets, source["artifacts"]) if args.snapshot else executables(records, targets)
 
     binaries = build(suites)
     if args.snapshot:

@@ -4,6 +4,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import sys
@@ -11,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from kernel_catalog import read_catalogs
+from kernel_catalog import build_overrides, read_catalogs
 from test_kernel_selection import ROOT, catalog_case
 
 
@@ -96,10 +97,28 @@ class KernelCatalogTest(unittest.TestCase):
         self.assertEqual(kinds("--catalog", str(typed)), [None, "control"])
         self.assertEqual(kinds("--catalog", str(typed), "--implementation", "copy-only"), ["control"])
 
+    def test_snapshot_records_selected_build_overrides_without_secrets_or_paths(self):
+        target = "x86_64-unknown-linux-gnu"
+        encoded = "CARGO_ENCODED_RUSTFLAGS"
+        with patch.dict(os.environ, {"RUSTFLAGS": "-C target-cpu=x86-64", "CARGO_PROFILE_RELEASE_LTO": "thin",
+                                    "CARGO_REGISTRY_TOKEN": "private"}, clear=True):
+            self.assertEqual(build_overrides(ROOT, target),
+                             {"RUSTFLAGS": "-C target-cpu=x86-64", "CARGO_PROFILE_RELEASE_LTO": "thin"})
+            os.environ[encoded] = "-C\x1ftarget-feature=+avx2"
+            self.assertEqual(build_overrides(ROOT, target),
+                             {encoded: os.environ[encoded], "CARGO_PROFILE_RELEASE_LTO": "thin"})
+            os.environ[encoded] = "-L\x1f/private/project"
+            self.assertRegex(build_overrides(ROOT, target)[encoded], r"^sha256:[0-9a-f]{64}$")
+
     def test_snapshot_binds_the_binary_that_supplied_the_cases(self):
         main = runpy.run_path(str(ROOT / "scripts/kernel-suite.py"))["main"]
         binary = self.root / "fixture"
-        source = {"revision": "a" * 40, "target": "aarch64-apple-darwin"}
+        source = {"revision": "a" * 40, "target": "aarch64-apple-darwin", "cpu": ["Apple"],
+                  "profile": "release", "rustc": "rustc 1.100.0", "config_sha256": ["b" * 64],
+                  "artifacts": {}, "overrides": {"RUSTFLAGS": "-C target-cpu=apple-m2"}}
+        profile = dict(opt_level="3", debuginfo=0, debug_assertions=False, overflow_checks=False, test=True)
+        record = {"reason": "compiler-artifact", "executable": str(binary), "target": {"name": "splot_recon"},
+                  "fresh": True, "profile": profile, "features": ["default"]}
         rows = [catalog_case("default", "neon")]
         args = ["kernel-suite.py", "list", "--snapshot", "--suite", "splot_recon"]
 
@@ -113,10 +132,10 @@ class KernelCatalogTest(unittest.TestCase):
             binary.write_bytes(b"fixture")
             output = io.StringIO()
             with (self.subTest(changed=changed), patch.object(sys, "argv", args),
-                  patch("subprocess.check_output"), patch("kernel_catalog.producer", return_value=source.copy()),
+                  patch("subprocess.check_output", return_value=json.dumps(record)),
+                  patch("kernel_catalog.producer", return_value=source.copy()),
                   patch("kernel_catalog.clean_revision", return_value=source["revision"]),
-                  patch.dict(main.__globals__, run_suite=discover,
-                             executables=lambda *_: {"splot_recon": binary}), contextlib.redirect_stdout(output)):
+                  patch.dict(main.__globals__, run_suite=discover), contextlib.redirect_stdout(output)):
                 if changed:
                     with self.assertRaisesRegex(SystemExit, "binary changed during discovery"):
                         main()
@@ -124,6 +143,16 @@ class KernelCatalogTest(unittest.TestCase):
                 else:
                     main()
                     result = json.loads(output.getvalue())
+                    path = self.root / "snapshot.json"
+                    path.write_text(output.getvalue())
+                    origin = next(read_catalogs([path], {"splot_recon"}))["producer"]
+                    self.assertEqual(origin["artifact"], {"profile": profile, "features": ["default"]})
+                    self.assertEqual(origin["overrides"], source["overrides"])
+                    self.assertEqual(origin["config_sha256"], source["config_sha256"])
+                    result["producer"]["artifacts"]["splot_recon"]["profile"]["test"] = False
+                    path.write_text(json.dumps(result))
+                    with self.assertRaisesRegex(ValueError, "artifact profile"):
+                        list(read_catalogs([path], {"splot_recon"}))
                     self.assertEqual(result["cases"], rows)
                     self.assertEqual(result["producer"]["binaries"]["splot_recon"],
                                      "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d")
