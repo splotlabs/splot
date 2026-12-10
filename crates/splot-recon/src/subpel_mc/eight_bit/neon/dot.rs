@@ -27,20 +27,26 @@ pub(super) trait Job {
 #[allow(clippy::inline_always, reason = "one dispatch per kernel call")]
 #[inline(always)]
 pub(super) fn run<J: Job>(t: Neon, job: J) -> J::Output {
-    dispatch(t, job, |_| ())
+    dispatch(t, job, 2, |_| ())
 }
 
 #[allow(clippy::inline_always, reason = "one dispatch per kernel call")]
 #[inline(always)]
-pub(super) fn dispatch<J: Job>(t: Neon, job: J, observe: impl FnOnce(&'static str)) -> J::Output {
-    if !std::arch::is_aarch64_feature_detected!("dotprod") || families() == 0 {
+pub(super) fn dispatch<J: Job>(
+    t: Neon,
+    job: J,
+    cap: u8,
+    observe: impl FnOnce(&'static str),
+) -> J::Output {
+    let cap = families().min(cap);
+    if !std::arch::is_aarch64_feature_detected!("dotprod") || cap == 0 {
         observe("subpel.byte.neon.mla");
         return job.mla(t);
     }
     let i8mm = job.usdot_wins() && std::arch::is_aarch64_feature_detected!("i8mm");
     // SAFETY: the CPU has `FEAT_DotProd`, and with `i8mm` `FEAT_I8MM`, detected above.
     unsafe {
-        if i8mm && families() > 1 {
+        if i8mm && cap > 1 {
             observe("subpel.byte.neon.usdot");
             job.usdot(t)
         } else {
@@ -305,7 +311,7 @@ mod tests {
                         output: &mut output,
                         stride: 8,
                     };
-                    dispatch(neon, Strip(&block, &mut put), |family| {
+                    dispatch(neon, Strip(&block, &mut put), 2, |family| {
                         observed = Some(family);
                     });
                 });

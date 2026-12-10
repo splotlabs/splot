@@ -234,9 +234,16 @@ pub use subpel_mc::{
     subpel_predict_block_strided_into_with, subpel_put_block_with,
 };
 #[cfg(feature = "test-oracle")]
+#[doc(hidden)]
 pub use subpel_mc::{
-    SubpelRoute, subpel_predict_block_compound_average_route_with,
+    SubpelRoute, subpel_predict_bilinear_u8_route_with,
+    subpel_predict_block_compound_average_route_with,
     subpel_predict_block_compound_intermediate_route_with, subpel_predict_block_strided_route_with,
+};
+#[cfg(all(feature = "test-oracle", target_arch = "aarch64"))]
+#[doc(hidden)]
+pub use subpel_mc::{
+    subpel_predict_block_strided_capped_route_with, subpel_predict_block_strided_capped_with,
 };
 pub use transform_params::{
     TransformPass, dpcm_direction, get_transform_1d_type, transform_shift, tx_size_index,

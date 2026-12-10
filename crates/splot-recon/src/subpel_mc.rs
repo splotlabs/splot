@@ -50,9 +50,14 @@ pub(crate) use refinemv_window::refinemv_search_windows;
 pub use refinemv_window::{REFINEMV_SEARCH_AREA, refinemv_search_windows_with};
 use route::ObserveRoute;
 #[cfg(feature = "test-oracle")]
-pub use route::{
-    SubpelRoute, subpel_predict_block_compound_average_route_with,
+pub use route::probe::{
+    SubpelRoute, subpel_predict_bilinear_u8_route_with,
+    subpel_predict_block_compound_average_route_with,
     subpel_predict_block_compound_intermediate_route_with, subpel_predict_block_strided_route_with,
+};
+#[cfg(all(feature = "test-oracle", target_arch = "aarch64"))]
+pub use route::probe::{
+    subpel_predict_block_strided_capped_route_with, subpel_predict_block_strided_capped_with,
 };
 pub use search_window::{
     REFINEMV_NEIGHBORS, refinemv_area_sad_u8_with, subpel_predict_bilinear_u8_with,

@@ -108,18 +108,33 @@ pub fn subpel_predict_bilinear_u8_with<T: ReconSample>(
     output: &mut [u16],
     stride: usize,
 ) -> bool {
+    predict_bilinear_u8(backend, view, params, output, stride, &mut ())
+}
+
+#[inline]
+pub(super) fn predict_bilinear_u8<T: ReconSample>(
+    backend: SimdBackend,
+    view: &PlaneSlice<'_, T>,
+    params: &SubpelPredictParams,
+    output: &mut [u16],
+    stride: usize,
+    observer: &mut impl super::ObserveRoute,
+) -> bool {
     let Some((samples, geometry, phases)) = prepare_bilinear_u8(view, params, output, stride)
     else {
         return false;
     };
+    observer.window("direct");
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
         avx2::block(t, samples, geometry, phases, output, stride);
+        observer.kernel("subpel.bilinear.byte-to-word.avx2");
         return true;
     }
     splot_core::with_simd!(backend, simd => {
         generic::block(simd, samples, geometry, phases, output, stride);
     });
+    observer.kernel("subpel.bilinear.byte-to-word.portable");
     true
 }
 

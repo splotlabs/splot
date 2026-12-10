@@ -425,9 +425,12 @@ pub(in crate::subpel_mc) fn predict(
 ) -> bool {
     macro_rules! strip {
         ($output:expr) => {
-            dot::dispatch(t, Strip(block, &mut $output), |route| {
-                observer.kernel(route)
-            });
+            dot::dispatch(
+                t,
+                Strip(block, &mut $output),
+                observer.family_cap(),
+                |route| observer.kernel(route),
+            );
         };
     }
     let w = block.w;
@@ -499,9 +502,12 @@ pub(in crate::subpel_mc) fn put(
     stride: usize,
     observer: &mut impl ObserveRoute,
 ) -> bool {
-    dot::dispatch(t, Strip(block, &mut Put { output, stride }), |route| {
-        observer.kernel(route)
-    });
+    dot::dispatch(
+        t,
+        Strip(block, &mut Put { output, stride }),
+        observer.family_cap(),
+        |route| observer.kernel(route),
+    );
     true
 }
 
