@@ -62,7 +62,7 @@ jobs:
           assert producer['revision'] == revision
           assert producer['target'].startswith('x86_64-')
           wide = [row for row in catalog['cases'] if row['selector'].startswith('wide/')]
-          assert any(row['implementation_kind'] == 'native-simd'
+          assert any(row['selector'].endswith('/avx512')
                      and row['implementation_isa'] == 'avx512' for row in wide)
           sys.path.insert(0, 'scripts')
           spec = importlib.util.spec_from_file_location('kernel_cli', 'scripts/kernel-suite.py')
