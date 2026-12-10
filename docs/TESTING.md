@@ -96,11 +96,19 @@ test -x "$BIN"
 
 export SPLOT_KERNEL="$CASE" SPLOT_KERNEL_CALLS="$CALLS"
 export SPLOT_KERNEL_EXACT=1 SPLOT_KERNEL_JSON=1 RUST_MIN_STACK=16777216
-unset SPLOT_KERNEL_LIST SPLOT_KERNEL_SCREEN SPLOT_KERNEL_SMOKE
+unset SPLOT_KERNEL_LIST SPLOT_KERNEL_SCREEN SPLOT_KERNEL_SMOKE SPLOT_KERNEL_VERIFY
 "$BIN" "$TEST" --exact --ignored --nocapture --test-threads=1 > kernel-run.log
-PYTHONPATH=scripts python3 -c \
-  'import sys; from kernel_records import exact_record; print(exact_record(sys.stdin.read(), sys.argv[1], "splot_decode", sys.argv[2]))' \
-  "$CASE" "$TEST" < kernel-run.log
+PYTHONPATH=scripts python3 - "$CASE" "$TEST" "$CALLS" <<'PY'
+import sys
+from pathlib import Path
+from kernel_records import exact_record
+
+case, test, calls = sys.argv[1:]
+row = exact_record(Path("kernel-run.log").read_text(), case, "splot_decode", test)
+if row.get("calls") != int(calls):
+    raise SystemExit("Incorrect fixed call count.")
+print(row)
+PY
 ```
 
 Check the one result record for the case and implementation. Use the same
