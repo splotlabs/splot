@@ -27,15 +27,11 @@ impl GrainPlanes {
         write_eight: impl FnOnce(&mut C, &DecodedFrame<u8>) -> Result<()>,
         write_ten: impl FnOnce(&mut C, &DecodedFrame<u16>) -> Result<()>,
     ) -> Result<()> {
-        let (backend, kernels, pool) = (
-            session.backend().backend(),
-            session.kernels(),
-            session.planes(),
-        );
+        let backend = session.backend().backend();
+        let pool = session.planes();
         match frame {
             PipelineDecodedFrame::Eight(frame) => write_display(
                 backend,
-                kernels,
                 frame.get(),
                 grain,
                 &mut self.eight,
@@ -44,7 +40,6 @@ impl GrainPlanes {
             ),
             PipelineDecodedFrame::Ten(frame) => write_display(
                 backend,
-                kernels,
                 frame.get(),
                 grain,
                 &mut self.ten,
@@ -55,17 +50,16 @@ impl GrainPlanes {
     }
 }
 
-/// Applies `grain` to `frame` into `spare` using `backend` and the wider kernels of `kernels`.
+/// Applies `grain` to `frame` into `spare` using `backend`.
 pub(crate) fn apply<T: ReconSample>(
     backend: SimdBackend,
-    kernels: splot_recon::KernelSelection,
     frame: &DecodedFrame<T>,
     grain: &ActiveFilmGrain,
     spare: FramePlaneSamples<T>,
 ) -> Result<DecodedFrame<T>> {
     Ok(splot_recon::apply_film_grain_into_with(
         backend,
-        kernels,
+        splot_recon::KernelSelection::default(),
         frame,
         &grain.model,
         grain.grain_seed,
@@ -76,7 +70,6 @@ pub(crate) fn apply<T: ReconSample>(
 /// Gives `write` the displayed form of `frame`: the frame itself, or a grained copy in the `spare` planes, which keep its storage for the next frame.
 fn write_display<T: ReconSample>(
     backend: SimdBackend,
-    kernels: splot_recon::KernelSelection,
     frame: &DecodedFrame<T>,
     grain: Option<&ActiveFilmGrain>,
     spare: &mut FramePlaneSamples<T>,
@@ -88,7 +81,6 @@ fn write_display<T: ReconSample>(
     };
     let grained = apply(
         backend,
-        kernels,
         frame,
         grain,
         core::mem::take(spare).with_pool(pool),

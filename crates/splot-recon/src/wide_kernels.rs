@@ -19,14 +19,6 @@ pub(crate) type PaethFn<O> = fn(IntraRectBlockSize, (&[O], &[O], u16), &mut [O],
 pub(crate) type PaletteFn<O> = fn([u8; 16], Option<[u8; 16]>, &[u8], &mut [O]) -> u8;
 
 #[cfg(target_arch = "x86_64")]
-pub(crate) type GrainFn<O> =
-    fn(&mut [O], &[O], &[i16], &[i16], crate::film_grain::NoiseParams) -> crate::Result<()>;
-
-#[cfg(target_arch = "x86_64")]
-pub(crate) type LumaGrainFn<O> =
-    fn(&mut [O], &[O], &[u8; 256], &[i16], crate::film_grain::NoiseParams) -> crate::Result<()>;
-
-#[cfg(target_arch = "x86_64")]
 pub(crate) type IstSumsFn = fn(
     &[[i16; 2 * crate::secondary_transform::IST_8X8_WIDTH];
          crate::secondary_transform::IST_8X8_HEIGHT / 2],
@@ -74,14 +66,6 @@ wide_kernels! {
     paeth_u16(size, edges, output, stride): PaethFn<u16> => crate::intra_basic::paeth_rows_wide;
     palette_u8(low, high, map, output): PaletteFn<u8> => crate::intra::palette_lanes_wide;
     palette_u16(low, high, map, output): PaletteFn<u16> => crate::intra::palette_lanes_wide;
-    grain_u8(dst, src, scale, noise, params): GrainFn<u8> =>
-        crate::film_grain::add_noise_row::<_, _, true>;
-    grain_u16(dst, src, scale, noise, params): GrainFn<u16> =>
-        crate::film_grain::add_noise_row::<_, _, true>;
-    luma_grain_u8(dst, src, table, noise, params): LumaGrainFn<u8> =>
-        crate::film_grain::add_luma_noise_u8::<_, true>;
-    luma_grain_u16(dst, src, table, noise, params): LumaGrainFn<u16> =>
-        crate::film_grain::add_luma_noise_u16::<_, true>;
     ist_8x8_sums(pairs, coefs, wide): IstSumsFn => crate::secondary_transform::ist_8x8_sums_wide;
 }
 
