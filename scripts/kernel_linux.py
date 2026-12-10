@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 CPU_ROOT = Path("/sys/devices/system/cpu")
@@ -241,7 +242,7 @@ def parse_perf(output, pmu):
                          "unit": unit or event, "running_ns": running_ns, "running_percent": running_percent}
         if count in ("<not supported>", "<not counted>"):
             unavailable.append(f"Perf reports {label!r} as {count}.")
-        elif not count.isdecimal() or unit not in ("", event) or not running_ns or running_percent is None:
+        elif not events[event]["count"] or unit not in ("", event) or not running_ns or running_percent is None:
             invalid.append(f"Perf event {label!r} lacks a valid count or running time.")
         elif running_percent != 100:
             invalid.append(f"Perf event {label!r} ran for {running_percent}% of its enabled time. Check multiplexing.")
@@ -261,19 +262,27 @@ def collect(command, env, host, setup):
         return None, setup
     events = "{" + ",".join(setup["events"]) + "}"
     try:
-        process = subprocess.run([setup["executable"], "stat", "--no-scale", "--no-big-num", "-x", ";",
-                                  "-e", events, "--", *command], capture_output=True, text=True,
-                                 env={**env, "LC_ALL": "C", "PERF_CONFIG": "/dev/null"}, **pin_options(host))
+        with tempfile.TemporaryFile(mode="w+") as log:
+            fd = log.fileno()
+            process = subprocess.run([setup["executable"], "stat", "--no-scale", "--no-big-num", "-x", ";",
+                                      "--log-fd", str(fd), "-e", events, "--", *command],
+                                     capture_output=True, text=True, pass_fds=(fd,),
+                                     env={**env, "LC_ALL": "C", "PERF_CONFIG": "/dev/null"}, **pin_options(host))
+            log.seek(0)
+            output = log.read()
     except (OSError, subprocess.SubprocessError) as error:
         return None, {"status": "unavailable", "reason": "Perf could not start the pinned child.",
                       "diagnostics": str(error)}
-    record = parse_perf(process.stderr, setup["pmu"])
+    record = parse_perf(output, setup["pmu"])
     if process.returncode:
+        if record["status"] == "ok" or re.search(r"^running [0-9]+ tests?$", process.stdout, re.MULTILINE):
+            return process, {**record, "status": "invalid", "exit_status": process.returncode,
+                             "reason": "The instrumented test child failed."}
         reason = "Perf exited before it delivered a successful sample."
-        if re.search(r"permission|perf_event_paranoid|access to performance", process.stderr, re.IGNORECASE):
+        if re.search(r"permission|perf_event_paranoid|access to performance", output + process.stderr, re.IGNORECASE):
             reason = "Linux denied access to the requested perf events."
         return None, {**record, "status": "unavailable", "exit_status": process.returncode,
-                      "reason": reason}
+                      "reason": reason, "diagnostics": process.stderr}
     return process, record
 
 

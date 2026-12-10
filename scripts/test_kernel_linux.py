@@ -98,6 +98,10 @@ class AffinityTests(unittest.TestCase):
 
 
 class PerfTests(unittest.TestCase):
+    setup = {"status": "ready", "pmu": "cpu_core", "executable": "/usr/bin/perf",
+             "events": ["cpu_core/cycles/u", "cpu_core/instructions/u"]}
+    host = {"placement": {"status": "selected", "cpu": 8, "core_class": "p"}}
+
     def test_counters_and_deltas(self):
         for pmu in linux.PMUS.values():
             with self.subTest(pmu=pmu):
@@ -117,10 +121,10 @@ class PerfTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(linux.parse_perf(value, "cpu_core")["status"], "invalid")
 
-    def test_multiplexed_or_unmatched_events(self):
+    def test_multiplexed_unmatched_or_zero_events(self):
         partial = perf_sample(percent="99.00")
         mismatched = perf_sample().replace("129930;100.00;;", "122000;100.00;;")
-        for value in (partial, mismatched):
+        for value in (partial, mismatched, perf_sample(0, 0), perf_sample(instructions=0)):
             with self.subTest(value=value):
                 self.assertEqual(linux.parse_perf(value, "cpu_core")["status"], "invalid")
 
@@ -131,19 +135,40 @@ class PerfTests(unittest.TestCase):
                 self.assertEqual(record["status"], "unavailable")
                 self.assertIsNone(record["events"]["cycles"]["count"])
         child = subprocess.CompletedProcess([], 255, "", "No permission to enable cycles event.")
-        setup = {"status": "ready", "pmu": "cpu_core", "executable": "/usr/bin/perf",
-                 "events": ["cpu_core/cycles/u", "cpu_core/instructions/u"]}
-        host = {"placement": {"status": "selected", "cpu": 8, "core_class": "p"}}
         with patch.object(linux.subprocess, "run", return_value=child) as run:
-            process, record = linux.collect(["/release/kernel", "--exact"], {}, host, setup)
+            process, record = linux.collect(["/release/kernel", "--exact"], {}, self.host, self.setup)
         command = run.call_args.args[0]
         self.assertEqual(command[-4:], ["{cpu_core/cycles/u,cpu_core/instructions/u}", "--", "/release/kernel", "--exact"])
         self.assertIsNone(process)
         self.assertIn("denied access", record["reason"])
-        self.assertIn("No permission", record["raw"])
+        self.assertIn("No permission", record["diagnostics"])
         with patch.object(linux.shutil, "which", return_value=None):
-            missing = linux.perf_setup(host)
-        self.assertEqual(linux.collect([], {}, host, missing), (None, missing))
+            missing = linux.perf_setup(self.host)
+        self.assertEqual(linux.collect([], {}, self.host, missing), (None, missing))
+
+    def test_perf_log_excludes_child_diagnostics(self):
+        sample = perf_sample()
+        child = subprocess.CompletedProcess([], 0, "running 1 test\n", "child;warning;detail;1;100\n")
+
+        def stat(command, *, pass_fds, **_):
+            self.assertEqual(command[command.index("--log-fd") + 1], str(pass_fds[0]))
+            with os.fdopen(os.dup(pass_fds[0]), "w") as log:
+                log.write(sample)
+            return child
+
+        with patch.object(linux.subprocess, "run", side_effect=stat):
+            process, record = linux.collect(["/release/kernel"], {}, self.host, self.setup)
+        self.assertIs(process, child)
+        self.assertEqual(record["status"], "ok")
+        self.assertEqual(record["raw"], sample)
+
+    def test_failed_libtest_preserves_exit_and_output(self):
+        child = subprocess.CompletedProcess([], 101, "\nrunning 1 test\ntest fixture ... FAILED\n", "panic")
+        with patch.object(linux.subprocess, "run", return_value=child):
+            process, record = linux.collect(["/release/kernel"], {}, self.host, self.setup)
+        self.assertIs(process, child)
+        self.assertEqual(record["status"], "invalid")
+        self.assertEqual(record["exit_status"], 101)
 
 
 if __name__ == "__main__":
