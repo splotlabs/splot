@@ -444,33 +444,77 @@ fn shared_add<T: ReconSample>(backend: SimdBackend, shape: InverseTransformAdd, 
     );
 }
 
+#[derive(Clone, Copy)]
+struct AddWorkload<'a> {
+    shape: InverseTransformAdd,
+    depth: BitDepth,
+    variant: &'static str,
+    coefficients: &'a [i32],
+    bound_residual: Option<i32>,
+    stride: usize,
+}
+
 fn add_case<T: ReconSample>(
     name: &str,
     shape: InverseTransformAdd,
     depth: BitDepth,
+    implementation: (&str, KernelSource<'_>),
+    run: impl FnMut(&[i32], &mut [T], &mut InverseTransformAddScratch) -> bool,
+) {
+    const AREA: usize = ADD_SIDE * ADD_SIDE;
+    let coefficients: [i32; AREA] = std::array::from_fn(|i| (i * 43 % 251) as i32 - 125);
+    let work = AddWorkload {
+        shape,
+        depth,
+        variant: "direct-add",
+        coefficients: &coefficients,
+        bound_residual: None,
+        stride: ADD_SIDE,
+    };
+    add_workload(name, work, implementation, run);
+}
+
+fn add_workload<T: ReconSample>(
+    name: &str,
+    work: AddWorkload<'_>,
     (implementation, source): (&str, KernelSource<'_>),
     mut run: impl FnMut(&[i32], &mut [T], &mut InverseTransformAddScratch) -> bool,
 ) {
-    const AREA: usize = ADD_SIDE * ADD_SIDE;
-    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let transform = shape.transform8(None, depth);
-    let coefs: [i32; AREA] = std::array::from_fn(|i| (i * 43 % 251) as i32 - 125);
-    let initial: [T; AREA + 2] =
-        std::array::from_fn(|i| T::try_from_u16((i * 61) as u16 & depth.max_sample()).unwrap());
-    let workload = format!("transform/{}/16x16/direct-add", depth.bits());
+    let AddWorkload {
+        shape,
+        depth,
+        variant,
+        coefficients,
+        bound_residual,
+        stride,
+    } = work;
+    let (w, h) = (shape.w(), shape.h());
+    let workload = format!("transform/{}/{w}x{h}/{variant}", depth.bits());
     let label = format!("{workload}/{name}");
     if !selected_case(&label) {
         return;
     }
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let transform = shape.transform8(None, depth);
+    let initial: Vec<T> = (0..stride * h + 2)
+        .map(|i| T::try_from_u16((i * 61) as u16 & depth.max_sample()).unwrap())
+        .collect();
+    let extra = match (variant, bound_residual) {
+        ("direct-add", _) => String::new(),
+        (_, Some(value)) => format!(r#","destination_stride":{stride},"bound_residual":{value}"#),
+        (_, None) => format!(r#","destination_stride":{stride}"#),
+    };
     let desc = format!(
-        r#"{{"version":1,"parity":true,"bit_depth":{},"shape":[16,16],"row":"dct","column":"dct","coefficient_count":256,"sample_bytes":{},"destination_offset":1,"mutable_state":"restore prediction","pixels_per_call":256,"blocks_per_call":1}}"#,
+        r#"{{"version":1,"parity":true,"bit_depth":{},"shape":[{w},{h}],"row":"dct","column":"dct","coefficient_count":{},"sample_bytes":{},"destination_offset":1,"mutable_state":"restore prediction","pixels_per_call":{},"blocks_per_call":1{extra}}}"#,
         depth.bits(),
-        size_of::<T>()
+        coefficients.len(),
+        size_of::<T>(),
+        w * h,
     );
     let fixture = Fixture {
         workload_id: &workload,
         descriptor: &desc,
-        input_fingerprint: add_fingerprint(&coefs, &initial, &[]),
+        input_fingerprint: add_fingerprint(coefficients, &initial, bound_residual.as_slice()),
         implementation,
         source,
         requested_policy: policy.as_str(),
@@ -482,8 +526,115 @@ fn add_case<T: ReconSample>(
         &label,
         &fixture,
         &initial,
-        (ADD_SIDE, ADD_SIDE, depth.max_sample()),
-        |dst| run(black_box(&coefs), dst, &mut scratch),
-        || scalar_residual(transform, &coefs),
+        (w, stride, depth.max_sample()),
+        |dst| run(black_box(coefficients), dst, &mut scratch),
+        || scalar_residual(transform, coefficients),
     );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_neon_small_flat_add() {
+    let (_, resolved) = crate::kernel_backend::policy_and_backend();
+    let backend = resolved.backend();
+    let Some(token) = backend.neon_token() else {
+        return;
+    };
+    let neon_source = KernelSource::NativeSimd("neon");
+    let shared_source = KernelSource::generic(backend.kind().as_str());
+    let small: [i32; 32] = std::array::from_fn(|i| (i * 43 % 251) as i32 - 125);
+    let dc = [1024];
+    for (width, variant, coefficients) in [
+        (2, "direct-small-add", small.as_slice()),
+        (3, "direct-flat-add", dc.as_slice()),
+    ] {
+        let shape = InverseTransformAdd::new(0, width, 3, false).unwrap();
+        let depth = BitDepth::Eight;
+        let stride = shape.w() + 3;
+        let work = AddWorkload {
+            shape,
+            depth,
+            variant,
+            coefficients,
+            bound_residual: None,
+            stride,
+        };
+        let transform = shape.transform8(None, depth);
+        add_workload::<u8>(
+            "shared",
+            work,
+            ("transform.run-add.neon", shared_source),
+            |q, dst, scratch| {
+                shape.run_add(
+                    backend,
+                    transform,
+                    (q, shape.w(), false),
+                    dst,
+                    stride,
+                    scratch,
+                )
+            },
+        );
+        if coefficients.len() == 1 {
+            add_workload(
+                "neon",
+                work,
+                ("transform.neon.add-flat", neon_source),
+                |q, dst, _| {
+                    neon::add_flat(token, shape, (q[0], None), (dst, stride));
+                    true
+                },
+            );
+        } else {
+            add_workload(
+                "neon",
+                work,
+                ("transform.neon.add-small", neon_source),
+                |q, dst, _| {
+                    neon::add_small(token, shape, (q, None), (dst, stride));
+                    true
+                },
+            );
+        }
+    }
+
+    for width in [2, 3] {
+        let shape = InverseTransformAdd::new(0, width, 3, false).unwrap();
+        let depth = BitDepth::Ten;
+        let stride = shape.w() + 3;
+        let value = shape.flat_residual(&dc, None, depth).unwrap();
+        let work = AddWorkload {
+            shape,
+            depth,
+            variant: "direct-flat-words",
+            coefficients: &dc,
+            bound_residual: Some(value),
+            stride,
+        };
+        add_workload(
+            "shared",
+            work,
+            ("transform.constant-add.words.neon", shared_source),
+            |_, dst, _| {
+                crate::reconstruct::add_constant_u16_rows_with(
+                    backend,
+                    dst,
+                    (0, stride, shape.w(), shape.h()),
+                    black_box(value),
+                    depth.max_sample(),
+                );
+                true
+            },
+        );
+        add_workload(
+            "neon",
+            work,
+            ("transform.neon.add-flat-words", neon_source),
+            |_, dst, _| {
+                neon::add_flat_words(token, shape, black_box(value), (dst, stride, depth));
+                true
+            },
+        );
+    }
 }
