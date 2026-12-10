@@ -433,7 +433,7 @@ fn parity_detects_a_corrupt_sample() {
     let expected = [10_u16; ROW_OUTPUT];
     let mut actual = expected;
     actual[INSET] += 1;
-    check_output(&actual, &expected, "gdf/test", "fault", "measured");
+    check_output(&actual, &expected, "fault injection", "fault", "measured");
 }
 
 #[test]
@@ -442,5 +442,5 @@ fn parity_detects_a_corrupt_guard() {
     let expected = [0xa5_u16; ROW_OUTPUT];
     let mut actual = expected;
     actual[INSET - 1] += 1;
-    check_output(&actual, &expected, "gdf/test", "fault", "measured");
+    check_output(&actual, &expected, "fault injection", "fault", "measured");
 }
