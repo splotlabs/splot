@@ -24,12 +24,12 @@ fn sample<T: ReconSample>(
     i32::from(plane.row(y)[x].to_u16())
 }
 
+/// Predicts an 8×8 section using the fixed models’ AV2 reduced shear values.
 pub(crate) fn section<T: ReconSample>(
     plane: &PlaneSlice<'_, T>,
     p: &WarpPredictBlockParams,
     shift: u32,
 ) -> [i32; 64] {
-    // These are the AV2 reduced shear values of the three fixed linear models.
     let [alpha, beta, gamma, delta] = match p.warp_params {
         [_, _, 65_536, 0, 0, 65_536] => [0; 4],
         [_, _, 65_792, 0, 192, 65_536] => [256, 0, 192, 0],

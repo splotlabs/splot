@@ -7,7 +7,7 @@ use splot_recon::{
     BitDepth, MHCCP_BITS, MhccpEdge, MhccpPredictor, ReconSample, derive_mhccp_params_with,
 };
 
-// AV2 § 7.13.6 adapts the factors before multiplication and rounds by magnitude.
+/// Scalar fixed-point multiplication from AV2 § 7.13.6.
 fn fixed_product(a: i32, b: i32) -> i32 {
     let extra_bits =
         (a.unsigned_abs().bit_width() + b.unsigned_abs().bit_width()).saturating_sub(29);
@@ -50,7 +50,6 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usi
                 derive_mhccp_params_with(backend, [edge; 2], [[target.as_slice(); 2]; 2], depth);
         },
         |coefficients| {
-            // Expected coefficients from AVM 1.0.0-638-ga1ec4594d9.
             let expected = match (depth, w) {
                 (BitDepth::Eight, 8) => [65_468, -6, 61],
                 (BitDepth::Eight, 16) => [65_086, 40, 378],
@@ -58,7 +57,7 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usi
                 (BitDepth::Ten, 16) => [65_485, 6, 52],
                 _ => unreachable!(),
             };
-            assert_eq!(*coefficients, [expected; 2]);
+            assert_eq!(*coefficients, [expected; 2], "AVM 1.0.0-638-ga1ec4594d9");
         },
     );
 
@@ -127,7 +126,6 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth, w: usi
             |u| assert!(predictor.predict_block_with(backend, linear, centre, w, &mut u[1..=n], w)),
             |u| check_output(u, &expected_u),
         );
-        // Start the pair from the same deterministic destination contents on every invocation of this test.
         prime_output(&mut u[1..=n], &expected_u[1..=n]);
         let descriptor = format!(
             r#"{{"version":1,"parity":true,{layout},"predictors":[{params:?},{second:?}]}}"#
