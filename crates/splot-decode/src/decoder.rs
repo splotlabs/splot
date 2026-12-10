@@ -257,7 +257,6 @@ pub struct Picture {
     embedded_layer_id: EmbeddedLayerId,
     temporal_layer_id: TemporalLayerId,
     backend: SimdBackend,
-    kernels: splot_recon::KernelSelection,
 }
 
 #[derive(Debug)]
@@ -277,13 +276,12 @@ impl Samples {
     fn apply_grain(
         &self,
         backend: SimdBackend,
-        kernels: splot_recon::KernelSelection,
         grain: Option<&ActiveFilmGrain>,
         pool: Option<&Arc<PlanePool>>,
     ) -> Result<Self> {
         Ok(match self {
-            Self::Eight(f) => Self::Eight(display(backend, kernels, f.share(), grain, pool)?),
-            Self::Ten(f) => Self::Ten(display(backend, kernels, f.share(), grain, pool)?),
+            Self::Eight(f) => Self::Eight(display(backend, f.share(), grain, pool)?),
+            Self::Ten(f) => Self::Ten(display(backend, f.share(), grain, pool)?),
         })
     }
 }
@@ -322,15 +320,15 @@ impl Picture {
         session: &DecodeSession,
         options: &DecodeOptions,
     ) -> Result<Self> {
-        let (backend, kernels) = (session.backend().backend(), session.kernels());
+        let backend = session.backend().backend();
         let pool = session.planes();
         let grain = frame.output_grain(options);
         let samples = match frame.ready_frame()? {
             PipelineDecodedFrame::Eight(frame) => {
-                Samples::Eight(display(backend, kernels, frame, grain, pool.as_ref())?)
+                Samples::Eight(display(backend, frame, grain, pool.as_ref())?)
             }
             PipelineDecodedFrame::Ten(frame) => {
-                Samples::Ten(display(backend, kernels, frame, grain, pool.as_ref())?)
+                Samples::Ten(display(backend, frame, grain, pool.as_ref())?)
             }
         };
         let metadata = &frame.output_effects.metadata;
@@ -343,7 +341,6 @@ impl Picture {
             embedded_layer_id: frame.embedded_layer_id,
             temporal_layer_id: frame.temporal_layer_id,
             backend,
-            kernels,
             info: samples.info(),
             samples: Some(samples),
             props: frame.props,
@@ -383,7 +380,6 @@ impl Picture {
             .map(|s| {
                 s.apply_grain(
                     self.backend,
-                    self.kernels,
                     self.pending_grain.as_ref(),
                     self.pool.as_ref(),
                 )
@@ -405,7 +401,6 @@ impl Picture {
             embedded_layer_id: self.embedded_layer_id,
             temporal_layer_id: self.temporal_layer_id,
             backend: self.backend,
-            kernels: self.kernels,
         })
     }
     picture_getters! {
@@ -481,7 +476,6 @@ impl Drop for Picture {
 /// The displayed form of `frame`: grain goes into planes from the decoder's pool, which the picture gives them back to when the caller drops it.
 fn display<T: ReconSample>(
     backend: SimdBackend,
-    kernels: splot_recon::KernelSelection,
     frame: SharedFrame<T>,
     grain: Option<&ActiveFilmGrain>,
     pool: Option<&Arc<PlanePool>>,
@@ -490,7 +484,7 @@ fn display<T: ReconSample>(
         return Ok(frame);
     };
     let spare = FramePlaneSamples::default().with_pool(pool);
-    let grained = crate::output::film_grain::apply(backend, kernels, frame.get(), grain, spare)?;
+    let grained = crate::output::film_grain::apply(backend, frame.get(), grain, spare)?;
     Ok(SharedFrame::new(grained))
 }
 

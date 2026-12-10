@@ -52,9 +52,11 @@ jobs:
           bin=$(awk -F '\t' '$1 == "splot_recon" && NF == 2 { print $2 }' "$RUNNER_TEMP/wide-build.log")
           test -x "$bin"
           printf '%s\n' "$bin" > "$RUNNER_TEMP/wide-binary"
-          grain=film_grain::tests::registered::rows::row_kernels_match_scalar_oracle_across_lengths_and_tables
-          "$bin" "$grain" --list --exact | grep -Fx "$grain: test"
-          "$bin" "$grain" --exact
+          for grain in film_grain::tests::registered::rows::row_kernels_match_scalar_oracle_across_lengths_and_tables \
+                       film_grain::tests::rows::full_and_partial_noise_rows_match_the_scalar_oracle; do
+            "$bin" "$grain" --list --exact | grep -Fx "$grain: test"
+            "$bin" "$grain" --exact
+          done
           "$bin" wide_tests::wide_
           jq -ers 'map(select(.selector | endswith("/avx512")))[] | [.test, .selector] | @tsv' \
             "$RUNNER_TEMP/wide.jsonl" > "$RUNNER_TEMP/wide-cases"

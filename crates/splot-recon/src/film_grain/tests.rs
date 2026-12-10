@@ -18,8 +18,7 @@ use crate::{
 };
 
 mod registered;
-#[cfg(target_arch = "x86_64")]
-mod registered_wide;
+mod rows;
 
 pub(super) fn build_model(
     rng: &mut TestRng,

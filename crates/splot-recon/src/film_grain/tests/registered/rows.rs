@@ -283,7 +283,7 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
                     });
                 }
                 (true, _) => apply_case!("chroma.noise", |dst| {
-                    add_noise_row::<_, _, false>(
+                    add_noise_row(
                         simd,
                         dst,
                         black_box(&src),
@@ -309,7 +309,7 @@ fn row_kernels_match_scalar_oracle_across_lengths_and_tables() {
         let mut bytes = [0; 4];
         let bad = NoiseParams { shift: 8, min: 0, max: 300, extra_bits: 0 };
         assert!(matches!(
-            add_noise_row::<_, _, false>(simd, &mut bytes, &[0u8; 4], &[1; 4], &[1; 4], bad),
+            add_noise_row(simd, &mut bytes, &[0u8; 4], &[1; 4], &[1; 4], bad),
             Err(crate::ReconError::SampleValueUnsupportedStorage { .. })
         ));
         assert!(matches!(

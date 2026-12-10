@@ -15,8 +15,6 @@ use crate::{
 mod scale;
 mod template;
 use scale::{add_luma_noise_row, add_wide_scale_noise_row, scale_index_row};
-#[cfg(target_arch = "x86_64")]
-pub(crate) use scale::{add_luma_noise_u8, add_luma_noise_u16};
 use template::{GrainTemplates, generate_grain};
 
 const LUMA_GRAIN_WIDTH: usize = 82;
@@ -55,53 +53,15 @@ pub fn apply_film_grain<T: ReconSample>(
 #[inline(never)]
 pub fn apply_film_grain_into_with<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    kernels: crate::KernelSelection,
+    _kernels: crate::KernelSelection,
     frame: &DecodedFrame<T>,
     model: &FilmGrainModel,
     grain_seed: u16,
     spare: FramePlaneSamples<T>,
 ) -> Result<DecodedFrame<T>> {
-    #[cfg(target_arch = "x86_64")]
-    let wide = kernels.wide().filter(|_| frame.bit_depth().bits() <= 10);
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
-    splot_core::with_simd!(backend, simd => {
-        let add_noise = |dst: &mut [T], src: &[T], scale: &[i16], noise: &[i16], params| {
-            #[cfg(target_arch = "x86_64")]
-            if let Some(wide) = wide {
-                if let (Some(dst), Some(src)) = (T::u8_slice_mut(dst), T::u8_slice(src)) {
-                    return (wide.grain_u8)(dst, src, scale, noise, params);
-                }
-                if let (Some(dst), Some(src)) = (T::u16_slice_mut(dst), T::u16_slice(src)) {
-                    return (wide.grain_u16)(dst, src, scale, noise, params);
-                }
-            }
-            add_noise_row::<_, _, false>(simd, dst, src, scale, noise, params)
-        };
-        let add_luma_noise = |dst: &mut [T], src: &[T], lut: &ScaleLut, noise: &[i16], params| {
-            #[cfg(target_arch = "x86_64")]
-            if let Some(wide) = wide
-                && let ScaleTable::Bytes { table, .. } = &lut.table
-            {
-                if let (Some(dst), Some(src)) = (T::u8_slice_mut(dst), T::u8_slice(src)) {
-                    return (wide.luma_grain_u8)(dst, src, table, noise, params);
-                }
-                if let (Some(dst), Some(src)) = (T::u16_slice_mut(dst), T::u16_slice(src)) {
-                    return (wide.luma_grain_u16)(dst, src, table, noise, params);
-                }
-            }
-            add_luma_noise_row(simd, dst, src, lut, noise, params)
-        };
-        apply_film_grain_simd(
-            simd,
-            frame,
-            model,
-            grain_seed,
-            spare,
-            add_noise,
-            add_luma_noise,
-        )
-    })
+    splot_core::with_simd!(backend, simd =>
+        apply_film_grain_simd(simd, frame, model, grain_seed, spare)
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -147,8 +107,6 @@ fn apply_film_grain_simd<S: Simd, T: ReconSample>(
     model: &FilmGrainModel,
     grain_seed: u16,
     mut spare: FramePlaneSamples<T>,
-    add_noise: impl Fn(&mut [T], &[T], &[i16], &[i16], NoiseParams) -> Result<()>,
-    add_luma_noise: impl Fn(&mut [T], &[T], &ScaleLut, &[i16], NoiseParams) -> Result<()>,
 ) -> Result<DecodedFrame<T>> {
     let grain = ActiveFilmGrain { model, grain_seed };
     let visible = frame.visible_luma_rect();
@@ -181,16 +139,8 @@ fn apply_film_grain_simd<S: Simd, T: ReconSample>(
             SourcePlane::from_plane(plane, geometry.widths[index], geometry.heights[index])?;
         num_planes += 1;
     }
-    let mut outputs = synthesize(
-        simd,
-        &sources[..num_planes],
-        &geometry,
-        &grain,
-        &mut spare,
-        add_noise,
-        add_luma_noise,
-    )?
-    .into_iter();
+    let mut outputs =
+        synthesize(simd, &sources[..num_planes], &geometry, &grain, &mut spare)?.into_iter();
 
     let info = DecodedFrameInfo::new(
         frame.output_index(),
@@ -318,8 +268,6 @@ fn synthesize<S: Simd, T: ReconSample>(
     geometry: &GrainGeometry,
     grain: &ActiveFilmGrain<'_>,
     spare: &mut FramePlaneSamples<T>,
-    add_noise: impl Fn(&mut [T], &[T], &[i16], &[i16], NoiseParams) -> Result<()>,
-    add_luma_noise: impl Fn(&mut [T], &[T], &ScaleLut, &[i16], NoiseParams) -> Result<()>,
 ) -> Result<Vec<GrainDestination<T>>> {
     let model = grain.model;
     let bit_depth = geometry.bit_depth;
@@ -452,7 +400,7 @@ fn synthesize<S: Simd, T: ReconSample>(
                     let output = outputs[plane].row_mut(row, plane_width);
                     let lut = &plane_noise.lut;
                     if plane == 0 {
-                        add_luma_noise(output, src, lut, noise_row, params)?;
+                        add_luma_noise_row(simd, output, src, lut, noise_row, params)?;
                         continue;
                     }
                     let luma = sources[0].row(row << geometry.sub_y);
@@ -470,7 +418,7 @@ fn synthesize<S: Simd, T: ReconSample>(
                         ScaleTable::Flat(_) | ScaleTable::Bytes { .. } => {
                             let scale = &mut scratch.scale[..plane_width];
                             scale_index_row(simd, scale, index, lut);
-                            add_noise(output, src, scale, noise_row, params)?;
+                            add_noise_row(simd, output, src, scale, noise_row, params)?;
                         }
                         ScaleTable::Wide { planes, tail } => {
                             add_wide_scale_noise_row(
@@ -802,7 +750,7 @@ fn chroma_index_lanes<S: Simd, L: GrainLanes>(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct NoiseParams {
+struct NoiseParams {
     shift: u8,
     min: i32,
     max: i32,
@@ -825,7 +773,7 @@ fn validate_noise_max<T: ReconSample>(max: i32) -> Result<()> {
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-pub(crate) fn add_noise_row<S: Simd, T: ReconSample, const WIDE: bool>(
+fn add_noise_row<S: Simd, T: ReconSample>(
     simd: S,
     dst: &mut [T],
     src: &[T],
@@ -835,9 +783,9 @@ pub(crate) fn add_noise_row<S: Simd, T: ReconSample, const WIDE: bool>(
 ) -> Result<()> {
     validate_noise_max::<T>(params.max)?;
     if let (Some(dst), Some(src)) = (T::u8_slice_mut(dst), T::u8_slice(src)) {
-        add_noise_lanes::<_, _, WIDE>(simd, dst, src, scale, noise, params);
+        add_noise_lanes(simd, dst, src, scale, noise, params);
     } else if let (Some(dst), Some(src)) = (T::u16_slice_mut(dst), T::u16_slice(src)) {
-        add_noise_lanes::<_, _, WIDE>(simd, dst, src, scale, noise, params);
+        add_noise_lanes(simd, dst, src, scale, noise, params);
     }
     Ok(())
 }
@@ -865,7 +813,7 @@ where
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn add_noise_lanes<S: Simd, L: GrainLanes, const WIDE: bool>(
+fn add_noise_lanes<S: Simd, L: GrainLanes>(
     simd: S,
     dst: &mut [L],
     src: &[L],
@@ -876,21 +824,14 @@ fn add_noise_lanes<S: Simd, L: GrainLanes, const WIDE: bool>(
     splot_core::in_scope!(simd, {
         let group = |samples: &[L; 32], scale: &[i16; 32], noise: &[i16; 32]| {
             let (orig_low, orig_high) = L::load32(simd, samples);
-            if WIDE {
-                let orig = simd.combine_i16x16(orig_low, orig_high);
-                let scale = i16x32::load_array_ref(simd, scale);
-                let noise = i16x32::load_array_ref(simd, noise);
-                simd.split_i16x32(add_noise_vector(simd, orig, scale, noise, params))
-            } else {
-                let split =
-                    |values: &[i16; 32]| simd.split_i16x32(i16x32::load_array_ref(simd, values));
-                let (scale_low, scale_high) = split(scale);
-                let (noise_low, noise_high) = split(noise);
-                (
-                    add_noise_vector(simd, orig_low, scale_low, noise_low, params),
-                    add_noise_vector(simd, orig_high, scale_high, noise_high, params),
-                )
-            }
+            let split =
+                |values: &[i16; 32]| simd.split_i16x32(i16x32::load_array_ref(simd, values));
+            let (scale_low, scale_high) = split(scale);
+            let (noise_low, noise_high) = split(noise);
+            (
+                add_noise_vector(simd, orig_low, scale_low, noise_low, params),
+                add_noise_vector(simd, orig_high, scale_high, noise_high, params),
+            )
         };
         let len = dst.len().min(src.len()).min(scale.len()).min(noise.len());
         let (dst, src, scale, noise) = (&mut dst[..len], &src[..len], &scale[..len], &noise[..len]);
