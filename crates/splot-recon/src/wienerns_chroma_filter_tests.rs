@@ -152,6 +152,8 @@ fn time_chroma<T: LumaSimdSource + ChromaOutputSample + Eq + core::fmt::Debug>(d
             wiener_ns_chroma_luma_window_with(backend, &window, &lrows, &mut scratch).unwrap();
         }
         if work == "downsample" {
+            // Detect missing writes without changing the warm allocation.
+            scratch.luma_ds.fill(depth.max_sample() + 1);
             checked_case(
                 &label,
                 &fixture,

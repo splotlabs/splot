@@ -376,9 +376,9 @@ pub(crate) mod row_fixture {
         name: &str,
         rows: &Rows<'_>,
         fixture: &Fixture<'_>,
-        legacy_descriptor: &str,
+        word_descriptor: &str,
         expected: &[u8],
-        legacy: impl FnMut(&mut [u8]) -> bool,
+        word_wrapper: impl FnMut(&mut [u8]) -> bool,
     ) {
         let isa = backend.kind().as_str();
         let (selector, route, source) = match isa {
@@ -392,17 +392,18 @@ pub(crate) mod row_fixture {
             assert!(wrote);
             assert_eq!(out, expected);
         };
+        // This wrapper enters the word path directly. It skips packed selection.
         checked_case(
             &format!("{work}/word"),
             &Fixture {
-                descriptor: legacy_descriptor,
+                descriptor: word_descriptor,
                 implementation: &format!("{name}.word.dispatch.{route}"),
                 source,
-                production_dispatch: true,
+                production_dispatch: false,
                 ..*fixture
             },
             &mut output[..],
-            legacy,
+            word_wrapper,
             check,
         );
 

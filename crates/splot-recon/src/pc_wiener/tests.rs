@@ -374,6 +374,8 @@ fn time_pc_wiener<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
         );
         let mut state = (Vec::new(), PcWienerClassifyScratch::default());
         classify(&mut state);
+        // Keep the warm scratch and capacity. The next call must write the grid.
+        state.0.clear();
         checked_case(
             &label,
             &Fixture {
