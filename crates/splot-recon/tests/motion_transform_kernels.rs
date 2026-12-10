@@ -6,6 +6,8 @@
 
 #[path = "motion_transform_kernels/blocks.rs"]
 mod blocks;
+#[path = "motion_transform_kernels/coefficients.rs"]
+mod coefficients;
 #[path = "../../../tests/perf/kernel_backend.rs"]
 mod common;
 #[path = "../../../tests/perf/kernel_timing.rs"]
@@ -555,9 +557,8 @@ fn transforms<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), depth: B
     let coefs = quantized_samples(depth);
     let prediction = samples::<T>(depth);
     let mut dst = vec![T::default(); prediction.len()];
-    let quant: Vec<_> = (0..1024).map(|i| i % 255 - 123).collect();
+    coefficients::run(selection, depth, &coefs);
     let mut dequant = [0; 1024];
-    let mut chroma = [0; 1024];
     let mut residual = [0; 4096];
     let mut scratch = [[0; 1024]; 2];
     let flat = FlatDequant::new(192, 224, 4).unwrap();
@@ -619,72 +620,6 @@ fn transforms<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), depth: B
                     w,
                     &mut scratch
                 ));
-            });
-        }
-        let params = DequantBlockParams {
-            dc_quant: 192,
-            ac_quant: 224,
-            tx_width: w,
-            tx_height: w,
-            dq_denom: 4,
-            bit_depth: depth,
-            qm: None,
-        };
-        for (name, qm) in [
-            ("flat", None),
-            (
-                "builtin",
-                Some(QmDequant {
-                    seg_level: 0,
-                    plane_is_chroma: false,
-                    qm_offset: usize::try_from(QM_OFFSET[tx_size_index(log, log).unwrap()])
-                        .unwrap(),
-                    user: None,
-                }),
-            ),
-            (
-                "user",
-                Some(QmDequant {
-                    seg_level: 0,
-                    plane_is_chroma: false,
-                    qm_offset: 0,
-                    user: Some(QmUserPlane {
-                        width: 8,
-                        height: 8,
-                        values: (1..=64).collect(),
-                    }),
-                }),
-            ),
-        ] {
-            let mut params = DequantBlockParams {
-                qm,
-                ..params.clone()
-            };
-            measure(&format!("dequant/{}/{w}x{w}/{name}", depth.bits()), || {
-                black_box(
-                    dequantize_block_with(
-                        backend,
-                        black_box(&params),
-                        black_box(&quant[..area - 3]),
-                        black_box(&mut dequant[..area]),
-                    )
-                    .unwrap(),
-                );
-            });
-            if let Some(qm) = &mut params.qm {
-                qm.plane_is_chroma = true;
-            }
-            measure(&format!("cctx/{}/{w}x{w}/{name}", depth.bits()), || {
-                black_box(
-                    dequantize_cctx_pair_with(
-                        backend,
-                        black_box([&params; 2]),
-                        black_box([&coefs[..area - 3], &coefs[1..area / 2]]),
-                        CCTX_MTX[1],
-                        black_box([&mut dequant[..area], &mut chroma[..area]]),
-                    )
-                    .unwrap(),
-                );
             });
         }
         let params = SecondaryInverseTransform {
