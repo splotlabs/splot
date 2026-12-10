@@ -414,7 +414,6 @@ pub(crate) mod row_fixture {
         };
         let selector = format!("{work}/{selector}");
         output.fill(expected[0]);
-        // Select the SIMD token before the measurement loop starts.
         splot_core::with_simd!(backend, simd => checked_case(
             &selector,
             &direct,
