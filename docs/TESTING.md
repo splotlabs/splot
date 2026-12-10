@@ -60,6 +60,7 @@ python3 scripts/kernel-suite.py report gdf-revisions
 
 Set `BASE` and `HEAD` to commits with comparable fixtures. On Intel Linux,
 add `--core-class p --cpu "$CPU"` and select a P-core as described below.
+Repeat with `--cpu-time` to measure process CPU time per call.
 Use `--perf-stat` on Linux or `--macos-counters` on macOS to collect counters
 in separate child executions. On Apple silicon, macOS manages core placement.
 Compare results within one host and core class.
@@ -68,6 +69,10 @@ A negative paired change means the candidate took less time. For a repeatable
 change, require at least two fresh repeats of six balanced pairs. Require the
 same direction in at least five pairs in each repeat. Also require each repeat's
 absolute paired median to exceed the 90th percentile of the absolute A/A changes.
+The A/A control repeats the full baseline to estimate noise. Measure a separate
+reset-only case, such as `gdf/reset/mixed/Eight/16x2`, to estimate copy cost.
+Report the full and reset-only times separately.
+
 To compare saved executables for a legacy fixture, use
 `compare-kernels.py BEFORE AFTER --test TEST --case CASE --cpu-time --control`.
 Run the family's parity tests and use the exact same fixture at both revisions.
