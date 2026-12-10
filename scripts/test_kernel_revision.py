@@ -500,6 +500,24 @@ sys.exit(runner.main(Path({str(self.repo)!r}), {{"fixture": "test"}}, build, Non
         with self.assertRaisesRegex(ValueError, "duplicate fields"):
             runner.load('{"round":1,"round":2}')
 
+        raw[-1]["position"] = 2
+        for workload in workloads.values():
+            workload["implementation"] = "copy-only"
+        workloads["after"]["requested_policy"] = "avx2"
+        workloads["after"]["resolved_backend"] = "avx2"
+        metadata["measurement"]["after_backend"] = "avx2"
+        for recorded_same in (False, True):
+            with self.subTest(recorded_same=recorded_same):
+                for record in raw:
+                    record["same_implementation"] = recorded_same
+                save()
+                self.assertEqual(runner.load_report(self.root)[1][0]["verdict"], "control")
+
+        metadata["builds"]["after"] = {**build, "binary_sha256": "1" * 64}
+        save()
+        with self.assertRaisesRegex(ValueError, "identity differs from report provenance"):
+            runner.load_report(self.root)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -524,7 +524,8 @@ def validated_rows(metadata, raw):
     if metadata["status"] in ("failed", "interrupted"):
         return []
     from kernel_macos import METHOD as MACOS_METHOD
-    from kernel_stats import CPU_UNIT, SOFTWARE_UNIT, WALL_UNIT, summarize
+    from kernel_records import validate_identity
+    from kernel_stats import CPU_UNIT, SOFTWARE_UNIT, WALL_UNIT, comparable, same_implementation, summarize
 
     options = metadata["measurement"]
     legacy = metadata["legacy"]
@@ -544,11 +545,16 @@ def validated_rows(metadata, raw):
     if any((workload is None) != legacy for workload in workloads.values()):
         raise ValueError("The fixture contract differs from the report mode.")
     a, b = workloads["before"], workloads["after"]
-    same = bool(
-        not legacy and before["binary_sha256"] == after["binary_sha256"]
-        and a["implementation"] not in (None, "unknown")
-        and all(a[key] == b[key] for key in ("implementation", "resolved_backend", "production_dispatch"))
-    )
+    if not legacy:
+        validate_identity(a, require_parity=True)
+        validate_identity(b, require_parity=True)
+        comparable(a, b)
+    same = (not legacy and before["binary_sha256"] == after["binary_sha256"]
+            and same_implementation(a, b))
+    # Identical copies across backends can also carry a consistent false flag.
+    prior_copy = (same and a["resolved_backend"] != b["resolved_backend"]
+                  and records[0]["same_implementation"] is False)
+    recorded_same = same and not prior_copy
     unit = SOFTWARE_UNIT if options["instructions"] else CPU_UNIT if options["cpu_time"] else WALL_UNIT
     hardware = options["perf_stat"] or options["macos_counters"]
     if options["perf_stat"] and options["macos_counters"]:
@@ -556,7 +562,7 @@ def validated_rows(metadata, raw):
     for record in records:
         side = "before" if record["side"] == "control" else record["side"]
         if (record["unit"] != unit or record["selector"] != options[side + "_case"]
-                or record["contract"] != workloads[side] or record["same_implementation"] is not same
+                or record["contract"] != workloads[side] or record["same_implementation"] is not recorded_same
                 or ("hardware" in record) != hardware):
             raise ValueError("Observation identity differs from report provenance.")
         if hardware:
@@ -578,6 +584,9 @@ def validated_rows(metadata, raw):
             if (workload["suite"] != options["suite"]
                     or workload["requested_policy"] != (options[side + "_backend"] or "auto")):
                 raise ValueError("The fixture suite or policy differs from the selected options.")
+    if prior_copy:
+        for record in records:
+            record["same_implementation"] = True
     return summarize(records, options["control"], options["pairs"], options["repeats"])
 
 

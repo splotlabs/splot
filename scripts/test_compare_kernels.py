@@ -280,6 +280,62 @@ class ExactCommandTests(unittest.TestCase):
                 self.assertIn("File exists", result.stderr)
                 self.assertEqual(fixture.read_bytes(), b"untouched")
 
+    def test_exact_copy_control_across_resolved_backends(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            fixture = folder / "fixture"
+            fixture.write_text("""#!/usr/bin/env python3
+import json
+import os
+
+case = os.environ["SPLOT_KERNEL"]
+policy = os.environ["SPLOT_SIMD"]
+mode = "list" if "SPLOT_KERNEL_LIST" in os.environ else "verify" if "SPLOT_KERNEL_VERIFY" in os.environ else "time"
+fingerprint = "fnv1a64:0000000000000002" if case == "changed" else "fnv1a64:0000000000000001"
+descriptor = json.dumps(dict(version=1, parity=True, operation="reset-output", pixels_per_call=32))
+fields = ["SPLOT_KERNEL_RECORD", "splot_decode", case, "reset", descriptor, fingerprint,
+          policy, policy, "copy-only", "false", mode]
+value = 400 if policy == "sse2" else 320
+fields += ["4", json.dumps([value] * 9)] if mode == "time" else [""]
+print("test filters::pilot ... " + chr(9).join(fields))
+print("ok")
+""")
+            fixture.chmod(0o700)
+            raw = folder / "copy.jsonl"
+            cmd = [sys.executable, runner.__file__, fixture, fixture, "--test", "pilot",
+                   "--before-case", "copy", "--after-case", "copy", "--before-backend", "sse2",
+                   "--after-backend", "avx2", "--pairs", "6", "--repeats", "2", "--control",
+                   "--raw-file", raw]
+            result = subprocess.run(cmd, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = [json.loads(line) for line in raw.read_text().splitlines()]
+            self.assertEqual({row["contract"]["resolved_backend"] for row in rows}, {"sse2", "avx2"})
+            stats = summarize(rows, True, 6, 2)[0]
+            self.assertAlmostEqual(stats["change_pct"], -20)
+            self.assertEqual(stats["aa_noise_pct"], 0)
+            self.assertEqual(stats["verdict"], "control")
+            self.assertEqual(stats["after_per_pixel"], 2.5)
+
+            different = folder / "different"
+            different.write_text(fixture.read_text() + "\n# Separate binary content.\n")
+            different.chmod(0o700)
+            raw.unlink()
+            cmd[3] = different
+            cmd[cmd.index("--pairs") + 1] = "2"
+            cmd[cmd.index("--repeats") + 1] = "1"
+            result = subprocess.run(cmd, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(all(not json.loads(line)["same_implementation"]
+                                for line in raw.read_text().splitlines()))
+
+            raw.unlink()
+            cmd[3] = fixture
+            cmd[cmd.index("--after-case") + 1] = "changed"
+            result = subprocess.run(cmd, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("input_fingerprint", result.stderr)
+            self.assertEqual(raw.read_bytes(), b"")
+
     def test_exact_command_runs_parity_before_timing(self):
         # A libtest stand-in records process order and can inject a parity failure.
         with tempfile.TemporaryDirectory() as work:
