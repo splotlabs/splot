@@ -21,12 +21,7 @@ pub(super) fn measure_all(depth: BitDepth) {
     forward(depth, &coefficients);
     secondary(depth, &coefficients[..256]);
     quantize(depth, &coefficients[..256]);
-    cctx(
-        depth,
-        &coefficients[..256],
-        &source[..64],
-        &prediction[..64],
-    );
+    cctx(depth, &coefficients[..256]);
     trellis(depth, &source, &prediction);
 
     let reference = samples(16, depth, 17);
@@ -97,11 +92,54 @@ fn secondary(depth: BitDepth, coefficients: &[i32]) {
         .iter()
         .map(|&value| value * 4096)
         .collect();
-    for (name, w, h, n, kernel, tx_type, transpose, pattern) in [
-        ("forward_ist", 8, 8, 20, 1, 2, false, "seeded"),
-        ("forward_ist/4x4", 4, 4, 8, 0, 1, false, "seeded"),
-        ("forward_ist/8x8/transposed", 8, 8, 20, 1, 2, true, "seeded"),
-        ("forward_ist/8x8/clipped", 8, 8, 20, 1, 2, false, "clipped"),
+    use TransformClass::{Horizontal, TwoD, Vertical};
+    for (name, w, h, n, kernel, tx_type, transpose, pattern, scan) in [
+        ("forward_ist", 8, 8, 20, 1, 2, false, "seeded", TwoD),
+        ("forward_ist/4x4", 4, 4, 8, 0, 1, false, "seeded", TwoD),
+        (
+            "forward_ist/8x8/transposed",
+            8,
+            8,
+            20,
+            1,
+            2,
+            true,
+            "seeded",
+            TwoD,
+        ),
+        (
+            "forward_ist/8x8/clipped",
+            8,
+            8,
+            20,
+            1,
+            2,
+            false,
+            "clipped",
+            TwoD,
+        ),
+        (
+            "forward_ist/8x8/horizontal",
+            8,
+            8,
+            20,
+            1,
+            2,
+            false,
+            "seeded",
+            Horizontal,
+        ),
+        (
+            "forward_ist/8x8/vertical",
+            8,
+            8,
+            20,
+            1,
+            2,
+            false,
+            "seeded",
+            Vertical,
+        ),
     ] {
         let layout = secondary_transform_layout(&SecondaryInverseTransform {
             w,
@@ -109,7 +147,7 @@ fn secondary(depth: BitDepth, coefficients: &[i32]) {
             n,
             kernel,
             sec_tx_type: tx_type,
-            primary_scan_class: TransformClass::TwoD,
+            primary_scan_class: scan,
             transpose,
             bit_depth: depth,
         })
@@ -126,7 +164,7 @@ fn secondary(depth: BitDepth, coefficients: &[i32]) {
         let inputs = || Inputs::default().add(reference).add(&initial());
         Case::new(
             depth, name, "forward-ist",
-            format_args!(r#""shape":[{w},{h}],"coefficient_storage":{count},"count":{n},"kernel":{kernel},"secondary_type":{tx_type},"transpose":{transpose},"scan_class":"2d","pattern":"{pattern}","seeds":[1,7],"guard":{},"mutable_state":"restore-coefficients","blocks_per_call":1,"copy_control":"encode/{}/{restore_control}""#, i32::MAX, depth.bits()),
+            format_args!(r#""shape":[{w},{h}],"coefficient_storage":{count},"count":{n},"kernel":{kernel},"secondary_type":{tx_type},"transpose":{transpose},"scan_class":"{scan:?}","pattern":"{pattern}","seeds":[1,7],"guard":{},"mutable_state":"restore-coefficients","blocks_per_call":1,"copy_control":"encode/{}/{restore_control}""#, i32::MAX, depth.bits()),
             inputs,
         )
         .pair("encoder-forward-ist", initial,
@@ -232,7 +270,7 @@ fn trellis(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     }
 }
 
-fn cctx(depth: BitDepth, coefficients: &[i32], luma: &[u16], chroma: &[u16]) {
+fn cctx(depth: BitDepth, coefficients: &[i32]) {
     let reverse: Vec<_> = coefficients.iter().copied().rev().collect();
     for count in [256, 64, 60, 7, 8, 9] {
         let stem = if count == 256 {
@@ -248,14 +286,45 @@ fn cctx(depth: BitDepth, coefficients: &[i32], luma: &[u16], chroma: &[u16]) {
             "seeded-residual-and-reverse",
         );
     }
-    let downsampled: Vec<_> = luma.iter().map(|&sample| i32::from(sample) * 8).collect();
-    let chroma: Vec<_> = chroma.iter().map(|&sample| i32::from(sample)).collect();
+    let frame = crate::cfl_filter::sited_frame(crate::PixelFormat::Yuv420, 1, depth);
+    let [luma, u, _] = frame.planes();
+    let [luma_size, chroma_size, _] = frame.plane_sizes() else {
+        unreachable!("The fixture uses three planes");
+    };
+    let row = |y: usize| &luma[y * luma_size.width()..][..luma_size.width()];
+    let weights = crate::encoder_syntax::CFL_FILTERS_420[1];
+    let (mut downsampled, mut chroma) = ([0; 64], [0; 64]);
+    for (y, (dst, c)) in downsampled
+        .chunks_exact_mut(8)
+        .zip(chroma.chunks_exact_mut(8))
+        .enumerate()
+    {
+        let at = 2 * y;
+        let rows = [row(at.saturating_sub(1)), row(at), row(at + 1)];
+        ScalarKernels.cfl_downsample(&weights, rows, dst);
+        for (sample, &value) in c.iter_mut().zip(&u[y * chroma_size.width()..][..8]) {
+            *sample = i32::from(value);
+        }
+    }
     cctx_stats(
         depth,
         "cctx_stats/64/cfl-fit",
         &downsampled,
         &chroma,
-        "cfl-fit",
+        "sited-420-filter-1-u-block",
+    );
+    let extremes = [
+        i32::from(depth.max_sample()) * 256,
+        -i32::from(depth.max_sample()) * 256,
+    ];
+    let u: [i32; 9] = std::array::from_fn(|i| extremes[i % 2]);
+    let v: [i32; 9] = std::array::from_fn(|i| extremes[usize::from(i.is_multiple_of(3))]);
+    cctx_stats(
+        depth,
+        "cctx_stats/9/extremes",
+        &u,
+        &v,
+        "signed-coefficient-extremes",
     );
     for (name, count) in [
         ("cctx_rotate", 256),
@@ -317,7 +386,7 @@ fn cctx_stats(depth: BitDepth, stem: &str, u: &[i32], v: &[i32], pattern: &str) 
         stem,
         "cctx-stats",
         format_args!(
-            r#""coefficient_count":{count},"sample_bytes":4,"offsets":[0,0],"units":"coefficients","pattern":"{pattern}","seeds":[1,7]"#
+            r#""coefficient_count":{count},"sample_bytes":4,"offsets":[0,0],"units":"coefficients","pattern":"{pattern}""#
         ),
         || Inputs::default().add(u).add(v),
     );
