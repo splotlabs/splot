@@ -726,3 +726,7 @@ mod neon {
         })
     }
 }
+
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[path = "eight_bit/registered.rs"]
+mod registered;

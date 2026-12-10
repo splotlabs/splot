@@ -123,7 +123,12 @@ fn reference_subpel_values(
     out
 }
 
-fn reference_subpel(s: &[u16], rw: usize, rh: usize, p: &SubpelPredictParams) -> Vec<u16> {
+pub(super) fn reference_subpel(
+    s: &[u16],
+    rw: usize,
+    rh: usize,
+    p: &SubpelPredictParams,
+) -> Vec<u16> {
     let max = i64::from(p.bit_depth.max_sample());
     reference_subpel_values(s, rw, rh, p, INTER_ROUND1_NON_COMPOUND)
         .into_iter()
@@ -131,7 +136,12 @@ fn reference_subpel(s: &[u16], rw: usize, rh: usize, p: &SubpelPredictParams) ->
         .collect()
 }
 
-fn reference_subpel_compound(s: &[u16], rw: usize, rh: usize, p: &SubpelPredictParams) -> Vec<i32> {
+pub(super) fn reference_subpel_compound(
+    s: &[u16],
+    rw: usize,
+    rh: usize,
+    p: &SubpelPredictParams,
+) -> Vec<i32> {
     reference_subpel_values(s, rw, rh, p, INTER_ROUND1_COMPOUND)
         .into_iter()
         .map(|v| v as i32)

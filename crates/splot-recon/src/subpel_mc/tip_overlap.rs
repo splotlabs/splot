@@ -160,6 +160,12 @@ pub fn bilinear_blend_rows<S: Simd, T: ReconSample>(
         let blended = neon_blend_rows(neon, top.to_array(), bottom.to_array(), v);
         return u16x8::load_array(top.simd, blended);
     }
+    word_blend_rows(top, bottom, v)
+}
+
+#[expect(clippy::inline_always)]
+#[inline(always)]
+fn word_blend_rows<S: Simd>(top: u16x8<S>, bottom: u16x8<S>, v: u16) -> u16x8<S> {
     let (top, bottom, v) = (
         top.bitcast::<i16x8<S>>(),
         bottom.bitcast::<i16x8<S>>(),
@@ -464,3 +470,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tip_overlap/registered.rs"]
+mod registered;
