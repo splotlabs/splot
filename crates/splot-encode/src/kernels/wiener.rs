@@ -317,12 +317,6 @@ impl<const N: usize> WienerClassAccumulator<N> {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn return_fixture_storage(&mut self, mut storage: Vec<usize>) {
-        storage.clear();
-        self.touched = storage;
-    }
-
     /// Accumulates the rows `features[k]` and `target`, whose samples
     /// `4 * i .. 4 * i + 4` have class `cells[i]`, into the lanes; a final
     /// cell adds the samples the whole cells do not cover.

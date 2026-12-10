@@ -273,13 +273,6 @@ fn class_equations(
     };
     let rows: [[&[i32]; 16]; 64] =
         std::array::from_fn(|y| std::array::from_fn(|i| &features[i][y * 64..][..width]));
-    let initial = || {
-        (
-            WienerClassAccumulator::<16>::new(count, bound),
-            dirty_stats(),
-            Vec::with_capacity(1024),
-        )
-    };
     let fields = format!(
         r#""width":{width},"height":64,"stride":64,"classes":{count},"pattern":"{name}","product_bound":{bound}"#
     );
@@ -288,7 +281,7 @@ fn class_equations(
         &format!("wiener_class/{name}"),
         "wiener-class-equations",
         format_args!(
-            r#"{fields},"includes_flush":true,"pixels_per_call":{},"copy_control":"encode/{}/wiener_class/{name}/restore""#,
+            r#"{fields},"includes_flush":true,"initial_touched_capacity":0,"pixels_per_call":{},"copy_control":"encode/{}/wiener_class/{name}/restore""#,
             width * 64,
             depth.bits()
         ),
@@ -308,10 +301,14 @@ fn class_equations(
     case.checked(
         "",
         "encoder-wiener-class-equations",
-        initial,
-        |(acc, stats, storage)| {
+        || {
+            (
+                WienerClassAccumulator::<16>::new(count, bound),
+                dirty_stats(),
+            )
+        },
+        |(acc, stats)| {
             restore(stats);
-            acc.return_fixture_storage(core::mem::take(storage));
             for (y, features) in rows.iter().enumerate() {
                 acc.add(
                     black_box(features),
@@ -320,9 +317,9 @@ fn class_equations(
                     stats,
                 );
             }
-            *storage = acc.flush(stats);
+            acc.flush(stats)
         },
-        |label, (_, stats, storage), ()| {
+        |label, (_, stats), classes_written| {
             let mut expected = initial_stats();
             for (y, features) in rows.iter().enumerate() {
                 for (cell, target) in target[y * 64..][..width].chunks(4).enumerate() {
@@ -336,13 +333,8 @@ fn class_equations(
             }
             assert_eq!(stats, &expected, "{label}, class equations");
             assert!(
-                storage.iter().eq(touched.iter()),
+                classes_written.iter().eq(touched.iter()),
                 "{label}, touched classes"
-            );
-            assert_eq!(
-                storage.capacity(),
-                1024,
-                "{label}, touched storage capacity"
             );
         },
     );
