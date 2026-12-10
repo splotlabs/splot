@@ -195,13 +195,13 @@ pub(super) fn sad_simd(
     dispatch!(Level::baseline(), simd => sad_kernel(simd, src, src_stride, pred, pred_stride, dims))
 }
 
-/// Loads a complete strided 4×4 block into contiguous lanes.
+/// Gets the four rows of a complete strided 4×4 block.
 #[inline]
-fn block_4x4(samples: &[u16], stride: usize) -> Option<[[u16; 4]; 4]> {
+fn block_4x4(samples: &[u16], stride: usize) -> Option<[&[u16; 4]; 4]> {
     if stride < 4 {
         return None;
     }
-    let row = |offset: usize| samples.get(offset..)?.first_chunk::<4>().copied();
+    let row = |offset: usize| samples.get(offset..)?.first_chunk::<4>();
     Some([
         row(0)?,
         row(stride)?,
@@ -210,23 +210,34 @@ fn block_4x4(samples: &[u16], stride: usize) -> Option<[[u16; 4]; 4]> {
     ])
 }
 
+pub(super) type PackedBlocks<'a> = [[&'a [u16; 4]; 4]; 2];
+
 #[inline]
-fn diff_4x4<S: Simd>(
-    simd: S,
-    src: &[u16],
+pub(super) fn blocks_4x4<'a>(
+    src: &'a [u16],
     src_stride: usize,
-    pred: &[u16],
+    pred: &'a [u16],
     pred_stride: usize,
     dims: BlockDims,
-) -> Option<(u32x8<S>, u32x8<S>)> {
+) -> Option<PackedBlocks<'a>> {
     if dims.width() != 4 || dims.height() != 4 {
         return None;
     }
-    let a = block_4x4(src, src_stride)?;
-    let b = block_4x4(pred, pred_stride)?;
+    Some([block_4x4(src, src_stride)?, block_4x4(pred, pred_stride)?])
+}
+
+#[inline]
+fn diff_4x4<S: Simd>(simd: S, blocks: PackedBlocks<'_>) -> (u32x8<S>, u32x8<S>) {
+    let [a, b] = blocks.map(|rows| rows.map(|&row| row));
     let a = u16x16::from_slice(simd, a.as_flattened());
     let b = u16x16::from_slice(simd, b.as_flattened());
-    Some((a.max(b) - a.min(b)).widen())
+    (a.max(b) - a.min(b)).widen()
+}
+
+#[inline]
+pub(super) fn sad_packed_4x4<S: Simd>(simd: S, blocks: PackedBlocks<'_>) -> u32 {
+    let (lo, hi) = diff_4x4(simd, blocks);
+    (lo + hi).reduce_sum()
 }
 
 /// The sum of `|d|` in 8 `u32` lanes.
@@ -239,9 +250,22 @@ fn sad_kernel<S: Simd>(
     pred_stride: usize,
     dims: BlockDims,
 ) -> u32 {
-    if let Some((lo, hi)) = diff_4x4(simd, src, src_stride, pred, pred_stride, dims) {
-        return (lo + hi).reduce_sum();
+    if let Some(blocks) = blocks_4x4(src, src_stride, pred, pred_stride, dims) {
+        sad_packed_4x4(simd, blocks)
+    } else {
+        sad_rows(simd, src, src_stride, pred, pred_stride, dims)
     }
+}
+
+#[inline]
+pub(super) fn sad_rows<S: Simd>(
+    simd: S,
+    src: &[u16],
+    src_stride: usize,
+    pred: &[u16],
+    pred_stride: usize,
+    dims: BlockDims,
+) -> u32 {
     let mut acc = u32x8::splat(simd, 0);
     for_each_row_pair(src, src_stride, pred, pred_stride, dims, |a, b| {
         row_abs_diff(simd, a, b, |d| acc += d);
@@ -289,6 +313,39 @@ pub(super) fn sad_row_simd(
     });
 }
 
+const SAD_ROW_LANES: usize = 8;
+
+#[inline]
+pub(super) fn sad_row_uses_candidate_lanes(
+    src: &[u16],
+    src_stride: usize,
+    pred: &[u16],
+    pred_stride: usize,
+    dims: BlockDims,
+    candidates: usize,
+) -> bool {
+    dims.width() == 4
+        && candidates >= 6
+        && sad_row_candidate_lanes_fit(src, src_stride, pred, pred_stride, dims, candidates)
+}
+
+#[inline]
+pub(super) fn sad_row_candidate_lanes_fit(
+    src: &[u16],
+    src_stride: usize,
+    pred: &[u16],
+    pred_stride: usize,
+    dims: BlockDims,
+    candidates: usize,
+) -> bool {
+    let (w, h) = (dims.width(), dims.height());
+    src_stride >= w
+        && pred_stride >= w
+        && src.len() >= (h - 1) * src_stride + w
+        && pred.len()
+            >= (h - 1) * pred_stride + w + candidates.div_ceil(SAD_ROW_LANES) * SAD_ROW_LANES - 1
+}
+
 #[inline]
 fn sad_row_kernel<S: Simd>(
     simd: S,
@@ -299,27 +356,47 @@ fn sad_row_kernel<S: Simd>(
     dims: BlockDims,
     out: &mut [u32],
 ) {
-    const L: usize = 8;
-    let (w, h) = (dims.width(), dims.height());
-    let full = w == 4
-        && out.len() >= 6
-        && src_stride >= w
-        && pred_stride >= w
-        && src.len() >= (h - 1) * src_stride + w
-        && pred.len() >= (h - 1) * pred_stride + w + out.len().div_ceil(L) * L - 1;
-    if !full {
-        for (k, out) in out.iter_mut().enumerate() {
-            *out = sad_kernel(
-                simd,
-                src,
-                src_stride,
-                pred.get(k..).unwrap_or_default(),
-                pred_stride,
-                dims,
-            );
-        }
-        return;
+    if sad_row_uses_candidate_lanes(src, src_stride, pred, pred_stride, dims, out.len()) {
+        sad_row_candidates(simd, src, src_stride, pred, pred_stride, dims, out);
+    } else {
+        sad_row_by_block(simd, src, src_stride, pred, pred_stride, dims, out);
     }
+}
+
+#[inline]
+pub(super) fn sad_row_by_block<S: Simd>(
+    simd: S,
+    src: &[u16],
+    src_stride: usize,
+    pred: &[u16],
+    pred_stride: usize,
+    dims: BlockDims,
+    out: &mut [u32],
+) {
+    for (k, out) in out.iter_mut().enumerate() {
+        *out = sad_kernel(
+            simd,
+            src,
+            src_stride,
+            pred.get(k..).unwrap_or_default(),
+            pred_stride,
+            dims,
+        );
+    }
+}
+
+#[inline]
+pub(super) fn sad_row_candidates<S: Simd>(
+    simd: S,
+    src: &[u16],
+    src_stride: usize,
+    pred: &[u16],
+    pred_stride: usize,
+    dims: BlockDims,
+    out: &mut [u32],
+) {
+    const L: usize = SAD_ROW_LANES;
+    let (w, h) = (dims.width(), dims.height());
     for (group, out) in out.chunks_mut(L).enumerate() {
         let mut acc = u32x8::splat(simd, 0);
         for y in 0..h {
@@ -346,18 +423,37 @@ pub(super) fn sse_simd(
     dims: BlockDims,
 ) -> u64 {
     dispatch!(Level::baseline(), simd => {
-        if let Some((lo, hi)) = diff_4x4(simd, src, src_stride, pred, pred_stride, dims) {
-            let mut sum = u64x4::splat(simd, 0);
-            add_squares(&mut sum, lo);
-            add_squares(&mut sum, hi);
-            return sum.reduce_sum();
+        if let Some(blocks) = blocks_4x4(src, src_stride, pred, pred_stride, dims) {
+            sse_packed_4x4(simd, blocks)
+        } else {
+            sse_rows(simd, src, src_stride, pred, pred_stride, dims)
         }
-        let mut acc = u64x4::splat(simd, 0);
-        for_each_row_pair(src, src_stride, pred, pred_stride, dims, |a, b| {
-            row_abs_diff(simd, a, b, |d| add_squares(&mut acc, d));
-        });
-        acc.reduce_sum()
     })
+}
+
+#[inline]
+pub(super) fn sse_packed_4x4<S: Simd>(simd: S, blocks: PackedBlocks<'_>) -> u64 {
+    let (lo, hi) = diff_4x4(simd, blocks);
+    let mut sum = u64x4::splat(simd, 0);
+    add_squares(&mut sum, lo);
+    add_squares(&mut sum, hi);
+    sum.reduce_sum()
+}
+
+#[inline]
+pub(super) fn sse_rows<S: Simd>(
+    simd: S,
+    src: &[u16],
+    src_stride: usize,
+    pred: &[u16],
+    pred_stride: usize,
+    dims: BlockDims,
+) -> u64 {
+    let mut acc = u64x4::splat(simd, 0);
+    for_each_row_pair(src, src_stride, pred, pred_stride, dims, |a, b| {
+        row_abs_diff(simd, a, b, |d| add_squares(&mut acc, d));
+    });
+    acc.reduce_sum()
 }
 
 #[cfg(test)]
@@ -510,7 +606,7 @@ fn residual_kernel<S: Simd>(
 }
 
 /// The SATD tile side for `dims`: 8 when both sides allow it, else 4.
-fn satd_tile(dims: BlockDims) -> usize {
+pub(super) fn satd_tile(dims: BlockDims) -> usize {
     if dims.width() >= 8 && dims.height() >= 8 {
         8
     } else {

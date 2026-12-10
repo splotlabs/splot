@@ -192,30 +192,70 @@ fn nearest_kernel<S: Simd>(simd: S, samples: &[u16], colors: &[u16], out: &mut [
         return;
     }
     let first = colors[0];
-    let rest = &colors[1..];
-    if len > 2
-        && let [second] = rest
+    let mids = if use_palette_midpoints(len) {
+        palette_midpoints(colors)
+    } else {
+        None
+    };
+    match mids {
+        Some(PaletteMidpoints::Pair(mid)) => map_sorted_palette(simd, samples, out, [mid]),
+        Some(PaletteMidpoints::Sorted { mids, count }) => {
+            map_sorted_palette(simd, samples, out, &mids[..count]);
+        }
+        None => nearest_distances(simd, samples, first, &colors[1..], out),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PaletteMidpoints {
+    Pair(u16),
+    Sorted { mids: [u16; 7], count: usize },
+}
+
+#[inline]
+pub(super) const fn use_palette_midpoints(len: usize) -> bool {
+    len > 2
+}
+
+#[inline]
+pub(super) fn palette_midpoints(colors: &[u16]) -> Option<PaletteMidpoints> {
+    if colors.len() < 2 {
+        return None;
+    }
+    let (&first, rest) = colors.split_first()?;
+    if let [second] = rest
         && first < *second
     {
-        map_sorted_palette(simd, samples, out, [first.midpoint(*second)]);
-        return;
+        return Some(PaletteMidpoints::Pair(first.midpoint(*second)));
     }
     let mut mids = [0; 7];
-    if len > 2
-        && let Some(mids) = mids.get_mut(..rest.len())
-        && colors.windows(2).zip(mids.iter_mut()).all(|(pair, mid)| {
+    let dst = mids.get_mut(..rest.len())?;
+    colors
+        .windows(2)
+        .zip(dst)
+        .all(|(pair, mid)| {
             *mid = pair[0].midpoint(pair[1]);
             pair[0] < pair[1]
         })
-    {
-        map_sorted_palette(simd, samples, out, mids);
-        return;
-    }
+        .then_some(PaletteMidpoints::Sorted {
+            mids,
+            count: rest.len(),
+        })
+}
+
+#[inline]
+pub(super) fn nearest_distances<S: Simd>(
+    simd: S,
+    samples: &[u16],
+    first: u16,
+    rest: &[u16],
+    out: &mut [u8],
+) {
     let mut outs = out.chunks_exact_mut(16);
     for (chunk, out) in samples.chunks_exact(16).zip(&mut outs) {
         nearest_group(simd, u16x16::from_slice(simd, chunk), first, rest).store_slice(out);
     }
-    if !len.is_multiple_of(16) {
+    if !samples.len().is_multiple_of(16) {
         let v = load_last_u16x16(simd, samples);
         store_last(out, &nearest_group(simd, v, first, rest).into());
     }
@@ -244,7 +284,7 @@ fn nearest_group<S: Simd>(simd: S, v: u16x16<S>, first: u16, rest: &[u16]) -> u8
 
 #[inline]
 /// Counts crossed palette midpoints, retaining the lower index on ties.
-fn map_sorted_palette<S: Simd>(
+pub(super) fn map_sorted_palette<S: Simd>(
     simd: S,
     samples: &[u16],
     out: &mut [u8],

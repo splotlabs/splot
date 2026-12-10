@@ -338,31 +338,42 @@ proptest! {
 fn encoder_kernel_timings_pair_sum() {
     use std::hint::black_box;
 
-    use super::super::timings::kernel_timing;
+    use super::super::timings::{kernel_timing::fingerprint, registration::Workload};
 
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
         for (lw, lh) in [(6, 4), (2, 6), (3, 6), (4, 6), (5, 6), (6, 6)] {
             let tx = ForwardTransform2d::new(lw, lh, dct, dct, depth).unwrap();
             let input = Residuals(7).block(1 << (lw + lh), u32::from(depth.bits()));
-            let mut out = vec![0; tx.coeff_width() * tx.coeff_height()];
-            for (name, fun) in [
-                (
-                    "simd",
-                    pair_sum_simd as fn(&ForwardTransform2d, &[i32], &mut [i32]),
+            let [w, h] = [1 << lw, 1 << lh];
+            let [cw, ch] = [tx.coeff_width(), tx.coeff_height()];
+            let count = cw * ch;
+            let initial = || vec![i32::MAX; count + 1];
+            let case = Workload::new(
+                depth,
+                &format!("pair_sum/{w}x{h}"),
+                "pair-sum",
+                format_args!(
+                    r#""shape":[{w},{h}],"coefficient_shape":[{cw},{ch}],"sample_bytes":4,"seed":7,"guard":{},"blocks_per_call":1,"pixels_per_call":{}"#,
+                    i32::MAX,
+                    w * h
                 ),
-                ("reference", pair_sum_scalar),
-            ] {
-                let label = format!(
-                    "encode/{}/pair_sum/{}x{}/{name}",
-                    depth.bits(),
-                    1 << lw,
-                    1 << lh
-                );
-                kernel_timing::measure(&label, || {
-                    fun(black_box(&tx), black_box(&input), black_box(&mut out));
-                });
-            }
+                || {
+                    fingerprint(
+                        input
+                            .iter()
+                            .copied()
+                            .chain(initial())
+                            .flat_map(i32::to_le_bytes),
+                    )
+                },
+            );
+            case.pair(
+                "encoder-pair-sum",
+                initial,
+                |dst| pair_sum_scalar(&tx, black_box(&input), &mut dst[..count]),
+                |dst| pair_sum_simd(&tx, black_box(&input), &mut dst[..count]),
+            );
         }
     }
 }

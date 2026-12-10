@@ -217,6 +217,11 @@ impl ForwardTransform2d {
         })
     }
 
+    #[inline]
+    pub(super) const fn pairs_samples(&self) -> bool {
+        self.pair_width || self.pair_height
+    }
+
     /// The coefficient block width (`Min(32, Tx_Width)`).
     pub(crate) fn coeff_width(&self) -> usize {
         1 << self.log2_width
@@ -423,7 +428,7 @@ pub(super) fn forward_simd(
     coeffs: &mut [i32],
 ) -> Result<(), KernelError> {
     tx.check_buffers(residual, coeffs)?;
-    if tx.pair_width || tx.pair_height {
+    if tx.pairs_samples() {
         forward_paired_simd(tx, residual, coeffs);
     } else {
         dispatch!(Level::baseline(), simd => forward_kernel(simd, tx, residual, coeffs));

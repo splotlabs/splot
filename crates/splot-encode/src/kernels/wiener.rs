@@ -39,6 +39,29 @@ impl WienerStats {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn seed_fixture(&mut self) {
+        self.a[0] = 1;
+        self.b[0] = 1;
+        self.samples = 1;
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_bytes(&self) -> impl Iterator<Item = u8> + '_ {
+        self.a
+            .iter()
+            .chain(&self.b)
+            .flat_map(|x| x.to_le_bytes())
+            .chain(self.samples.to_le_bytes())
+    }
+
+    #[cfg(test)]
+    pub(super) fn restore_fixture(&mut self) {
+        self.a.fill(0);
+        self.b.fill(0);
+        self.samples = 0;
+    }
+
     /// The coefficient count.
     pub(crate) fn len(&self) -> usize {
         self.b.len()
@@ -294,6 +317,12 @@ impl<const N: usize> WienerClassAccumulator<N> {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn return_fixture_storage(&mut self, mut storage: Vec<usize>) {
+        storage.clear();
+        self.touched = storage;
+    }
+
     /// Accumulates the rows `features[k]` and `target`, whose samples
     /// `4 * i .. 4 * i + 4` have class `cells[i]`, into the lanes; a final
     /// cell adds the samples the whole cells do not cover.
@@ -461,7 +490,12 @@ fn feature_rows<F: Feature<K>, const K: usize>(rows: [&[u16]; K], out: &mut Vec<
 }
 
 #[cfg(test)]
-fn pair_features_scalar(plus: &[u16], minus: &[u16], centre: &[u16], out: &mut Vec<i32>) {
+pub(super) fn pair_features_scalar(
+    plus: &[u16],
+    minus: &[u16],
+    centre: &[u16],
+    out: &mut Vec<i32>,
+) {
     out.clear();
     out.extend(
         plus.iter()
@@ -477,7 +511,7 @@ pub(crate) fn differences(a: &[u16], b: &[u16], out: &mut Vec<i32>) {
 }
 
 #[cfg(test)]
-fn differences_scalar(a: &[u16], b: &[u16], out: &mut Vec<i32>) {
+pub(super) fn differences_scalar(a: &[u16], b: &[u16], out: &mut Vec<i32>) {
     out.clear();
     out.extend(a.iter().zip(b).map(|(&a, &b)| i32::from(a) - i32::from(b)));
 }

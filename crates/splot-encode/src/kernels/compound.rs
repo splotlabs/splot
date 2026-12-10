@@ -16,8 +16,8 @@ use fearless_simd::{
 #[cfg(target_arch = "x86_64")]
 use super::pack_top_u8_8;
 use super::{
-    fresh_lanes, load_last_i32x8, load_last_u8x16, load_last_u16_as_i32, load_u16_as_i32,
-    store_last,
+    WideProducts, fresh_lanes, load_last_i32x8, load_last_u8x16, load_last_u16_as_i32,
+    load_u16_as_i32, store_last,
 };
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::{Avx2, SimdInto as _};
@@ -142,17 +142,34 @@ pub(crate) fn mask_moments_scalar(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 
 /// [`mask_moments_scalar`] in eight lanes, sixteen mask samples per load. Every product is of two values
 /// that fit `i32` (`m·m` is below `2^16`), so it is one widening multiply.
 pub(crate) fn mask_moments_simd(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3] {
-    dispatch!(Level::baseline(), simd => mask_moments_kernel(simd, mask, de, ee))
+    dispatch!(Level::baseline(), simd => mask_moments_kernel(simd, WideProducts::for_level(simd.level()), mask, de, ee))
 }
 
 #[inline]
-fn mask_moments_kernel<S: Simd>(simd: S, mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3] {
+fn mask_moments_kernel<S: Simd>(
+    simd: S,
+    products: WideProducts,
+    mask: &[u8],
+    de: &[i32],
+    ee: &[i32],
+) -> [i64; 3] {
     let len = mask.len().min(de.len()).min(ee.len());
     let (mask, de, ee) = (&mask[..len], &de[..len], &ee[..len]);
-    #[cfg(target_arch = "x86_64")]
-    if let Some(avx2) = simd.level().as_avx2() {
-        return mask_moments_avx2(avx2, mask, de, ee);
+    match products {
+        WideProducts::Generic => mask_moments_generic(simd, mask, de, ee),
+        #[cfg(target_arch = "x86_64")]
+        WideProducts::Avx2(avx2) => mask_moments_avx2(avx2, mask, de, ee),
     }
+}
+
+#[inline]
+pub(super) fn mask_moments_generic<S: Simd>(
+    simd: S,
+    mask: &[u8],
+    de: &[i32],
+    ee: &[i32],
+) -> [i64; 3] {
+    let len = mask.len();
     let mut acc = [i64x4::splat(simd, 0); 3];
     let mut add = |m: u16x8<S>, d: i32x8<S>, e: i32x8<S>, keep: i32x8<S>| {
         let (low, high) = m.widen();
@@ -202,6 +219,11 @@ fn mask_moments_kernel<S: Simd>(simd: S, mask: &[u8], de: &[i32], ee: &[i32]) ->
         }
     }
     acc.map(SimdBase::reduce_sum)
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(super) fn mask_moments_native(avx2: Avx2, mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3] {
+    mask_moments_avx2(avx2, mask, de, ee)
 }
 
 #[cfg(target_arch = "x86_64")]
