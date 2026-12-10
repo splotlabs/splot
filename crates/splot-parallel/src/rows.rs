@@ -132,13 +132,13 @@ struct Core<W> {
 impl<W: FrameWork + Clone + 'static> WakeTarget for Core<W> {
     #[inline]
     fn wake_workers(&self, count: usize) {
-        let budget = self.idle.wake_budget(count);
+        let (budget, in_transit) = self.idle.wake_budget(count);
         if budget == 0 {
             return;
         }
         let mut epoch = 0u64;
         let mut list = None;
-        self.dispatch_ready(budget, &mut epoch, &mut list);
+        self.dispatch_ready(budget, in_transit, &mut epoch, &mut list);
         self.drop_list(list);
     }
 
@@ -171,9 +171,16 @@ impl<W: FrameWork + Clone> Core<W> {
         }
     }
 
-    fn dispatch_ready(&self, budget: usize, epoch: &mut u64, cached: &mut Option<LiveList<W>>) {
+    fn dispatch_ready(
+        &self,
+        budget: usize,
+        in_transit: usize,
+        epoch: &mut u64,
+        cached: &mut Option<LiveList<W>>,
+    ) {
         let queued = self.handoff_len.0.load(Ordering::Acquire);
-        let need_scan = budget.saturating_sub(queued);
+        let unmatched_queued = queued.saturating_sub(in_transit);
+        let need_scan = budget.saturating_sub(unmatched_queued);
         let mut claimed = 0usize;
         if need_scan == 1 {
             if let Some(job) = self.scan_live(epoch, cached) {
@@ -195,9 +202,9 @@ impl<W: FrameWork + Clone> Core<W> {
                 self.handoff_len.0.fetch_add(claimed, Ordering::Release);
             }
         }
-        let to_wake = queued.min(budget).saturating_add(claimed);
+        let to_wake = unmatched_queued.min(budget).saturating_add(claimed);
         if to_wake > 0 {
-            self.idle.wake_many(to_wake);
+            self.idle.unpark_direct(to_wake);
         }
     }
 
@@ -425,9 +432,9 @@ impl<W: FrameWork + Clone> Core<W> {
             };
             if let Some((work, claim, tracker)) = claimed {
                 if baton > 0 {
-                    let budget = self.idle.wake_budget(baton);
+                    let (budget, in_transit) = self.idle.wake_budget(baton);
                     if budget > 0 {
-                        self.dispatch_ready(budget, &mut local_epoch, &mut local_list);
+                        self.dispatch_ready(budget, in_transit, &mut local_epoch, &mut local_list);
                     }
                 }
                 if local_epoch != self.list_epoch.0.load(Ordering::Relaxed) {
@@ -672,6 +679,25 @@ mod tests {
         });
         burst.stage.set_rows(4);
         sched.push(Arc::clone(&burst));
+        sched.wait(|| Arc::strong_count(&burst) == 1);
+        assert_eq!(burst.ran.load(Ordering::Acquire), 4);
+    }
+
+    #[test]
+    fn overlapping_notify_many_wakes_all_four_workers() {
+        let sched = RowScheduler::<Arc<BarrierBurst>>::new(threads(4)).unwrap();
+        wait_until_parked(&sched, 4);
+        let burst = Arc::new(BarrierBurst {
+            stage: ParallelStage::new(),
+            barrier: Arc::new(Barrier::new(4)),
+            ran: AtomicUsize::new(0),
+        });
+        sched.push(Arc::clone(&burst));
+        wait_until_parked(&sched, 4);
+        burst.stage.set_rows(4);
+        let wake = sched.wake();
+        wake.notify_many(2);
+        wake.notify_many(4);
         sched.wait(|| Arc::strong_count(&burst) == 1);
         assert_eq!(burst.ran.load(Ordering::Acquire), 4);
     }

@@ -862,10 +862,12 @@ mod tests {
 
     #[test]
     fn secondary_panic_payload_drop_panic_does_not_hang_pool() {
-        struct PanicOnDrop;
+        struct PanicOnDrop(u8);
         impl Drop for PanicOnDrop {
             fn drop(&mut self) {
-                panic!("drop of secondary payload");
+                if self.0 > 0 {
+                    std::panic::panic_any(PanicOnDrop(self.0 - 1));
+                }
             }
         }
         let pool = WorkerPool::new(ThreadCount::from(2usize)).unwrap();
@@ -873,11 +875,15 @@ mod tests {
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pool.map_range(2, |_| {
                 gate.wait();
-                std::panic::panic_any(PanicOnDrop);
+                std::panic::panic_any(PanicOnDrop(2));
             })
         }));
         let payload = caught.expect_err("panic must propagate");
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
+        if let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            drop(payload);
+        })) {
+            core::mem::forget(nested);
+        }
         assert_eq!(pool.map_range(2, |i| i + 1), vec![1, 2]);
     }
 }

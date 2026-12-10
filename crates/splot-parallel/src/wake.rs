@@ -277,27 +277,60 @@ impl IdleWake {
         self.shutdown.0.load(Ordering::Acquire)
     }
 
-    /// Bumps `work_epoch` and returns how many parked workers can accept pre-claimed jobs beyond `in_transit`.
+    /// Bumps `work_epoch` and returns `(budget, in_transit)` for a pre-claiming scheduler.
     #[inline]
-    pub(crate) fn wake_budget(&self, count: usize) -> usize {
+    pub(crate) fn wake_budget(&self, count: usize) -> (usize, usize) {
         if count == 0 {
-            return 0;
+            return (0, 0);
         }
         self.work_epoch.0.fetch_add(1, Ordering::SeqCst);
         let (parked, _, _) = unpack_counts(self.counts_mirror.0.load(Ordering::SeqCst));
         if parked == 0 {
-            return 0;
+            return (0, 0);
         }
         let mut st = self.state.0.lock();
         if st.parked == 0 {
-            return 0;
+            return (0, 0);
         }
         if count <= st.in_transit {
             st.baton = (st.baton + 1).min(st.parked);
             st.publish(&self.counts_mirror.0);
-            return 0;
+            return (0, st.in_transit);
         }
-        (count - st.in_transit).min(st.parked)
+        ((count - st.in_transit).min(st.parked), st.in_transit)
+    }
+
+    /// Unparks up to `count` parked workers directly after jobs have already been pre-claimed for them.
+    #[cold]
+    pub(crate) fn unpark_direct(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.work_epoch.0.fetch_add(1, Ordering::SeqCst);
+        let (parked, _, _) = unpack_counts(self.counts_mirror.0.load(Ordering::SeqCst));
+        if parked == 0 {
+            return;
+        }
+        let mut inline = [0usize; INLINE_UNPARK_BATCH];
+        let mut inline_len = 0usize;
+        let mut overflow = Vec::new();
+        {
+            let mut st = self.state.0.lock();
+            let need = count.min(st.parked);
+            if need == 0 {
+                return;
+            }
+            Self::claim_idle_locked(
+                &mut st,
+                &self.tickets,
+                &self.counts_mirror.0,
+                need,
+                &mut inline,
+                &mut inline_len,
+                &mut overflow,
+            );
+        }
+        self.unpark_indices(&inline[..inline_len], &overflow);
     }
 
     /// Signals new work and unparks up to `count` additional parked workers beyond those already in transit.

@@ -880,8 +880,9 @@ impl<T: SplitSample> SplitFrame<T> {
                     RESOLVE => self.resolve_ready(claim.row),
                     _ => false,
                 };
-                if ready_again {
-                    self.wake.notify_many(1);
+                let to_wake = unlocked + usize::from(ready_again);
+                if to_wake > 0 {
+                    self.wake.notify_many(to_wake);
                 }
                 break;
             }

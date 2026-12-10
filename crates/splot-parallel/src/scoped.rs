@@ -70,8 +70,10 @@ impl RunGuard<'_> {
                 }
             };
             self.0.panicked.store(true, Ordering::Release);
-            if let Some(extra) = discarded {
-                let _ = catch_unwind(AssertUnwindSafe(move || drop(extra)));
+            if let Some(extra) = discarded
+                && let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(extra)))
+            {
+                core::mem::forget(nested);
             }
             return false;
         }
