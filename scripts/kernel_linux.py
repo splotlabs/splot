@@ -55,15 +55,21 @@ def read_int(path):
 
 def cpu_info(eligible):
     models = set()
-    features = []
+    features = {}
     for block in (read(Path("/proc/cpuinfo")) or "").split("\n\n"):
         fields = dict(tuple(part.strip() for part in line.split(":", 1))
                       for line in block.splitlines() if ":" in line)
-        if fields.get("model name"):
-            models.add(fields["model name"])
-        if fields.get("processor", "") in eligible:
-            features.append(set(fields.get("flags", fields.get("Features", "")).split()))
-    return sorted(models), sorted(set.intersection(*features)) if features else []
+        processor = fields.get("processor")
+        if processor in eligible:
+            if fields.get("model name"):
+                models.add(fields["model name"])
+            elif fields.get("CPU implementer") and fields.get("CPU part"):
+                models.add(f"ARM implementer {fields['CPU implementer']} part {fields['CPU part']}")
+            flags = fields.get("flags") or fields.get("Features")
+            if flags:
+                features[processor] = set(flags.split())
+    common = set.intersection(*features.values()) if features and features.keys() == eligible else None
+    return sorted(models), sorted(common) if common is not None else None
 
 
 def core_location(core_class, cpu, eligible, topology):
@@ -121,7 +127,7 @@ def preflight(core_class=None, cpu=None):
     placement = core_location(core_class, cpu, eligible, topology)
     models, features = cpu_info(set(map(str, eligible)))
     return {"platform": platform.system(), "architecture": platform.machine(), "kernel": platform.release(),
-            "cpu_model": models, "available_features": features, "allowed_cpus": allowed, "online_cpus": online,
+            "cpu_model": models, "available_features": features or [], "allowed_cpus": allowed, "online_cpus": online,
             "eligible_cpus": {kind: sorted(eligible & set(cpus)) for kind, cpus in topology.items()},
             "topology": topology, "topology_source": str(PMU_ROOT), "placement": placement,
             "power": power_snapshot(placement.get("cpu")),

@@ -29,6 +29,18 @@ def sysctl(name):
     return probe("/usr/sbin/sysctl", "-n", name)
 
 
+def sysctl_flag(key):
+    return {"0": False, "1": True}.get(sysctl(key))
+
+
+def arm_features():
+    return {name: sysctl_flag(key) for name, key in (
+        ("neon", "hw.optional.neon"),
+        ("dotprod", "hw.optional.arm.FEAT_DotProd"),
+        ("i8mm", "hw.optional.arm.FEAT_I8MM"),
+    )}
+
+
 def qualification_reasons(context):
     reasons = []
     if context["chip"] != "Apple M2 Max":
@@ -58,12 +70,6 @@ def preflight(binaries, cwd=None):
     """Record host context and check the architecture of each supplied binary."""
     if platform.system() != "Darwin":
         return dict(status="unavailable", reasons=["Run this preflight on macOS."])
-    flags = {"0": False, "1": True}
-    features = {name: flags.get(sysctl(key)) for name, key in (
-        ("neon", "hw.optional.neon"),
-        ("dotprod", "hw.optional.arm.FEAT_DotProd"),
-        ("i8mm", "hw.optional.arm.FEAT_I8MM"),
-    )}
     archs = {}
     for side, binary in binaries.items():
         kind = probe("/usr/bin/file", "-Lb", "--", str(binary)) or ""
@@ -76,11 +82,11 @@ def preflight(binaries, cwd=None):
         os_version=probe("/usr/bin/sw_vers", "-productVersion"),
         os_build=probe("/usr/bin/sw_vers", "-buildVersion"),
         process_arch=platform.machine(),
-        translated=flags.get(sysctl("sysctl.proc_translated")),
+        translated=sysctl_flag("sysctl.proc_translated"),
         binary_architectures=archs,
         qualification_scope="comparison" if binaries else "host",
         toolchain=probe("rustc", "-vV", cwd=cwd),
-        host_features=features,
+        host_features=arm_features(),
         worker_count=1,
         qos_policy="inherited without an override",
         launcher_nice=os.getpriority(os.PRIO_PROCESS, 0),

@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from kernel_catalog import build_overrides, read_catalogs
+from kernel_catalog import build_overrides, producer, read_catalogs, snapshot
 from test_kernel_selection import ROOT, catalog_case
 
 
@@ -126,6 +126,46 @@ class KernelCatalogTest(unittest.TestCase):
         self.assertEqual(kinds("--implementation", "copy-only"), [None])
         self.assertEqual(kinds("--catalog", str(typed)), [None, "control"])
         self.assertEqual(kinds("--catalog", str(typed), "--implementation", "copy-only"), ["control"])
+
+    def test_linux_host_features_use_effective_affinity(self):
+        target = "aarch64-unknown-linux-gnu"
+        cpuinfo = ("processor: 0\nmodel name: excluded\nFeatures: asimd\n\n"
+                   "processor: 1\nCPU implementer: 0x41\nCPU part: 0xd0b\nFeatures: asimd asimddp i8mm\n\n"
+                   "processor: 2\nCPU implementer: 0x41\nCPU part: 0xd0b\nFeatures: asimd asimddp")
+        with (patch.object(sys, "platform", "linux"), patch("platform.machine", return_value="aarch64"),
+              patch.object(os, "sched_getaffinity", create=True, return_value={1, 2}),
+              patch("kernel_linux.read", return_value=cpuinfo) as read,
+              patch("subprocess.check_output", return_value="host: " + target),
+              patch("kernel_catalog.clean_revision", return_value="a" * 40),
+              patch("kernel_revision.config_hashes", return_value=[])):
+            result = producer(ROOT, "release")
+            self.assertEqual(result["cpu"], ["ARM implementer 0x41 part 0xd0b"])
+            self.assertEqual(result["affinity_cpus"], [1, 2])
+            self.assertEqual(result["host_features"], {"neon": True, "dotprod": True, "i8mm": False})
+            read.return_value = cpuinfo.split("\n\nprocessor: 2")[0]
+            self.assertEqual(set(producer(ROOT, "release")["host_features"].values()), {None})
+            with patch.object(os, "sched_getaffinity", return_value={1}):
+                with self.assertRaisesRegex(ValueError, "CPU affinity changed"):
+                    snapshot(ROOT, result, {}, [])
+
+    def test_catalog_feature_evidence_and_unknown_history(self):
+        path = self.save("cpu.json", "x86_64-unknown-linux-gnu", "Intel", "same-id", "linux")
+        def source():
+            return next(read_catalogs([path], {"splot_recon"}))["producer"]
+
+        self.assertIsNone(source()["host_features"])
+        catalog = json.loads(path.read_text())
+        flags = {"sse2": True, "avx2": True, "avx512f": False, "popcnt": None}
+        catalog["producer"].update(host_features=flags, affinity_cpus=[1, 5])
+        path.write_text(json.dumps(catalog))
+        self.assertEqual(source()["host_features"], flags)
+        self.assertEqual(source()["affinity_cpus"], [1, 5])
+        for overrides in ({"host_features": {"avx2": 1}}, {"host_features": {"i8mm": True}},
+                          {"affinity_cpus": [True]}, {"affinity_cpus": [5, 5]}):
+            with self.subTest(overrides=overrides):
+                path.write_text(json.dumps({**catalog, "producer": {**catalog["producer"], **overrides}}))
+                with self.assertRaisesRegex(ValueError, "Invalid catalog CPU"):
+                    source()
 
     def test_snapshot_records_selected_build_overrides_without_secrets_or_paths(self):
         target = "x86_64-unknown-linux-gnu"

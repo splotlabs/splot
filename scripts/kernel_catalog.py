@@ -59,6 +59,13 @@ def build_overrides(root, target):
     return settings
 
 
+# Individual OS flags. The stronger fearless_simd level is established by its Rust token.
+_CPU_FLAGS = {
+    "aarch64": {"neon": "asimd", "dotprod": "asimddp", "i8mm": "i8mm"},
+    "x86_64": {name: name for name in ("sse2", "popcnt", "avx2", "avx512f")},
+}
+
+
 def producer(root, profile):
     from kernel_revision import config_hashes
 
@@ -68,22 +75,32 @@ def producer(root, profile):
     arch = {"arm64": "aarch64", "amd64": "x86_64"}.get(arch, arch)
     if not match or match[1].split("-", 1)[0] != arch:
         raise ValueError("Use a Rust toolchain for the native CPU architecture.")
+    host = {}
     if sys.platform == "linux":
         from kernel_linux import cpu_info
 
-        cpu, _ = cpu_info(set())
+        affinity = sorted(os.sched_getaffinity(0))
+        cpu, flags = cpu_info(set(map(str, affinity)))
+        host["affinity_cpus"] = affinity
+        host["host_features"] = {name: (flag in flags if flags is not None else None)
+                                 for name, flag in _CPU_FLAGS.get(arch, {}).items()}
     elif sys.platform == "darwin":
-        from kernel_macos import sysctl
+        from kernel_macos import arm_features, sysctl, sysctl_flag
 
         if sysctl("sysctl.proc_translated") == "1":
             raise ValueError("Run catalog discovery from a native process.")
         cpu = [sysctl("machdep.cpu.brand_string")]
+        if arch == "aarch64":
+            host["host_features"] = arm_features()
+        elif arch == "x86_64":
+            host["host_features"] = {name: sysctl_flag("hw.optional." + ("avx2_0" if name == "avx2" else name))
+                                     for name in _CPU_FLAGS[arch]}
     else:
         cpu = [platform.processor()]
     if not cpu or not all(cpu):
         raise ValueError("Cannot identify the CPU for this catalog.")
     return {
-        "revision": clean_revision(root), "target": match[1], "cpu": cpu,
+        **host, "revision": clean_revision(root), "target": match[1], "cpu": cpu,
         "profile": profile, "rustc": rustc, "artifacts": {},
         "config_sha256": config_hashes(root), "overrides": build_overrides(root, match[1]),
     }
@@ -96,9 +113,26 @@ def binary_digests(binaries):
 def snapshot(root, source, binaries, rows):
     if clean_revision(root) != source["revision"]:
         raise ValueError("The source revision changed during discovery. Repeat the command.")
+    if "affinity_cpus" in source and sorted(os.sched_getaffinity(0)) != source["affinity_cpus"]:
+        raise ValueError("The CPU affinity changed during discovery. Repeat the command.")
     if binary_digests(binaries) != source["binaries"]:
         raise ValueError("A suite binary changed during discovery. Repeat the command.")
     return {"version": 2, "producer": source, "cases": rows}
+
+
+def validate_host(source):
+    arch = source["target"].split("-", 1)[0]
+    affinity = source.get("affinity_cpus")
+    if "affinity_cpus" in source and (
+            "-linux-" not in source["target"] or not isinstance(affinity, list) or not affinity
+            or not all(type(cpu) is int and cpu >= 0 for cpu in affinity) or affinity != sorted(set(affinity))):
+        raise ValueError("Invalid catalog CPU affinity.")
+    if "host_features" in source:
+        flags = source["host_features"]
+        if (not isinstance(flags, dict) or not flags.keys() <= _CPU_FLAGS.get(arch, {}).keys()
+                or any(value is not None and type(value) is not bool for value in flags.values())
+                or ("-linux-" in source["target"] and affinity is None)):
+            raise ValueError("Invalid catalog CPU feature evidence.")
 
 
 def validate_build(source):
@@ -161,12 +195,16 @@ def read_catalogs(paths, suites):
                     or any(suite not in suites or not re.fullmatch(r"[0-9a-f]{64}", digest)
                            for suite, digest in source["binaries"].items())):
                 raise ValueError("Invalid catalog provenance.")
+            validate_host(source)
             if catalog["version"] == 2:
                 validate_build(source)
             if revision is not None and revision != source["revision"]:
                 raise ValueError("Use catalogs from the same source revision.")
             revision = source["revision"]
             origin = {key: source[key] for key in ("revision", "target", "cpu", "profile", "rustc")}
+            origin["host_features"] = source.get("host_features")
+            if "affinity_cpus" in source:
+                origin["affinity_cpus"] = source["affinity_cpus"]
             selectors = set()
             for row in catalog["cases"]:
                 validate_identity(row)
