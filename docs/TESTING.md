@@ -80,7 +80,7 @@ saved executables, or a profiler, keep other builds and measurements idle.
 A negative change means faster. Require at least two repeats of six balanced
 pairs. At least five pairs in each repeat must favor the same side across all
 repeats. Each absolute paired median must exceed the 90th percentile of absolute
-A/A changes. Report reset-only cases separately, for example `gdf/reset/mixed/Eight/16x2`.
+A/A changes. Report reset-only cases separately. Identical copies in one executable remain controls across policies.
 
 For legacy fixtures, check parity and compare the same case in each executable.
 
