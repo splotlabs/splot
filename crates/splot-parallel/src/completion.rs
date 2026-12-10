@@ -7,7 +7,7 @@ use parking_lot::{Condvar, Mutex};
 use std::sync::OnceLock;
 use std::sync::atomic::{Ordering, fence};
 
-/// A write-once slot a driver can wait on. Publishing wakes the row scheduler the publishing thread works for and every parked waiter.
+/// A write-once slot a driver or worker can observe. Publishing wakes any parked direct waiter and signals one idle worker on the bound row scheduler.
 #[derive(Debug)]
 pub struct CompletionCell<V> {
     value: OnceLock<V>,
@@ -52,32 +52,33 @@ impl<V> CompletionCell<V> {
         }
     }
 
-    /// Publishes a value and wakes every observer.
+    /// Publishes a value and wakes every observer, including the bound row scheduler.
     ///
     /// # Errors
     /// Returns the given value unchanged if the cell was already set.
     pub fn set(&self, value: V) -> Result<(), V> {
         self.value.set(value)?;
         fence(Ordering::SeqCst);
-        crate::rows::wake_bound();
+        crate::wake::wake_bound_one(true);
         if let Some(wait) = self.wait.get() {
             let parked = wait.parked.lock();
             if *parked != 0 {
                 wait.cond.notify_all();
             }
-            drop(parked);
         }
         Ok(())
     }
 
     /// Returns the value without blocking.
     #[must_use]
+    #[inline]
     pub fn get(&self) -> Option<&V> {
         self.value.get()
     }
 
     /// Whether the value was published.
     #[must_use]
+    #[inline]
     pub fn is_set(&self) -> bool {
         self.value.get().is_some()
     }

@@ -41,7 +41,6 @@ use std::cell::OnceCell;
 use std::sync::Arc;
 
 use splot_parallel::WorkerPool;
-use splot_parallel::prelude::*;
 use splot_recon::BitDepth;
 
 use crate::frame::SourceFrame;
@@ -220,7 +219,7 @@ fn filter(
         filter_row(centre, neighbours, decay, subsampling, by, &mut out)
     };
     let sse = match pool {
-        Some(pool) => pool.install(|| strips.into_par_iter().map(row).sum()),
+        Some(pool) => pool.sum_u64(strips, row),
         None => strips.into_iter().map(row).sum(),
     };
     (planes, sse)

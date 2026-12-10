@@ -244,10 +244,26 @@ pub(in crate::pipeline) fn reclaim_unowned_frames_with(
         let Some(frame) = frames.entries[slot_index].frame.as_ref() else {
             continue;
         };
+        if !frame.frame.is_alias()
+            || retention.retains(frame_index)
+            || emission.holds(frame_index)
+            || ring.holds(frame_index)
+            || !frame.frame.is_terminal()
+        {
+            continue;
+        }
+        frames.entries[slot_index].frame = None;
+        retention.forget(frame_index);
+    }
+    for slot_index in 0..frames.entries.len() {
+        let frame_index = frames.entries[slot_index].index;
+        let Some(frame) = frames.entries[slot_index].frame.as_ref() else {
+            continue;
+        };
         if retention.retains(frame_index)
             || emission.holds(frame_index)
             || ring.holds(frame_index)
-            || !frame.frame.is_settled()
+            || !frame.frame.is_terminal()
             || !frame.frame.is_sole_handle()
         {
             continue;
@@ -1335,10 +1351,7 @@ fn decode_frames_in_order(
                             display,
                             ..source.provenance
                         },
-                        frame: inflight::PipelineFrameSlot::completed_recycled(
-                            source.wait_ready_frame()?,
-                            frames,
-                        )?,
+                        frame: source.frame.alias(),
                     };
                     let ordering = sef_core.display_order_hint().ok_or_else(|| {
                         unsupported_at(

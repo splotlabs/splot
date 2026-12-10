@@ -231,6 +231,15 @@ impl RetainedDecode {
 
     pub(super) fn begin(&mut self) {
         for entry in &mut self.frames.entries {
+            if entry
+                .frame
+                .as_ref()
+                .is_some_and(|frame| frame.frame.is_alias())
+            {
+                entry.frame = None;
+            }
+        }
+        for entry in &mut self.frames.entries {
             if let Some(frame) = entry.frame.take() {
                 entry.retired = Some(self.ring.keep_frame_planes(frame.frame));
             }

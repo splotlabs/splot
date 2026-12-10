@@ -69,7 +69,7 @@ Toolchain: stable Rust 1.100.0, edition 2024, resolver 3. Fuzzing uses nightly.
 
 ```text
 crates/splot-core      AV2 bitstream model + parsers -> splot-tables
-crates/splot-parallel  Rayon worker pool; no splot-* dependency
+crates/splot-parallel  owned worker pool + row scheduler; no splot-* dependency
 crates/splot-tables    dependency-free generated AV2 § 9 tables
 crates/splot-recon     reconstruction primitives -> splot-core, splot-tables
 crates/splot-decode    decode planning/runtime -> splot-core, splot-parallel, splot-recon
@@ -162,8 +162,8 @@ Generated status markdown is not committed; render it on demand.
 - Every `.rs` file starts with the PolyForm SPDX header.
 - Rust source files target <=1000 physical lines; hard cap is 2500.
 - `unsafe_code = "forbid"` workspace-wide, except the reviewed blocks in
-  `splot-decode`, the `splot-recon` plane allocator and the `splot-capi` C ABI
-  (`deny` plus module `allow`).
+  `splot-decode`, `splot-parallel` scoped task dispatch, the `splot-recon`
+  plane allocator and the `splot-capi` C ABI (`deny` plus module `allow`).
 - Waive a lint with `#[expect(lint, reason = "...")]` on the smallest item;
   delete an expectation that is no longer fulfilled. `#[allow]` is only for a
   waiver that cannot hold in every build: target- or cfg-gated code, macro

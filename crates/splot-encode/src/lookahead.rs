@@ -18,7 +18,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use splot_parallel::WorkerPool;
-use splot_parallel::prelude::*;
 
 use crate::config::Config;
 use crate::frame::SourceFrame;
@@ -434,8 +433,8 @@ fn map_pairs<T: Send, R: Send>(
     f: impl Fn(T) -> R + Send + Sync,
 ) -> Vec<R> {
     match pool {
-        Some(pool) if items.len() > 1 => pool.install(|| items.into_par_iter().map(f).collect()),
-        _ => items.into_iter().map(f).collect(),
+        Some(pool) => pool.map(items, f),
+        None => items.into_iter().map(f).collect(),
     }
 }
 

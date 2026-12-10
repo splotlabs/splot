@@ -1,31 +1,37 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! `splot-parallel` — the approved concurrency primitives for splot codec runtime code.
+//! `splot-parallel` — owned concurrency primitives for splot codec runtime code.
 //!
-//! `splot` uses exactly one data-parallel engine (Rayon, via a *local* owned [`WorkerPool`]). This crate depends on no other `splot-*` crate. It does not use the global Rayon pool, `build_global`, unbounded channels, or any async runtime.
+//! `splot-parallel` provides two zero-external-pool schedulers backed by one shared multi-worker
+//! wakeup engine:
+//! - [`WorkerPool`]: owned fork-join (`map`, `map_range`, `try_map`, `try_map_range`, `sum_u64`,
+//!   `install`) and wavefront DAG (`run_dag`) pool with nested work-helping and inline fast paths
+//!   for callers already on a worker-sized stack.
+//! - [`RowScheduler`]: oldest-frame-first superblock-row scheduler with batch wakeup, lock-free
+//!   [`Stage`], [`ParallelStage`], and [`StripeStage`] cursors, and [`WatermarkCell`] /
+//!   [`CompletionCell`] readiness primitives.
 //!
-//! Downstream codec crates write data-parallel loops with the [`prelude`] (the curated Rayon parallel-iterator traits) **inside** [`WorkerPool::install`], so work runs on the configured pool rather than Rayon's global pool. See the [`prelude`] docs and `docs/ARCHITECTURE.md` for the required pattern.
-//!
-//! The decoder runs its frames on the [`RowScheduler`]: dedicated worker threads that claim rows of in-flight frames oldest first, reading readiness from the frames' own counters and the [`WatermarkCell`] / [`CompletionCell`] values their references publish.
-//!
-//! Licensed under PolyForm Noncommercial 1.0.0; commercial use requires a separate written license from Bartosz Tomczyk.
+//! Licensed under PolyForm Noncommercial 1.0.0; commercial use requires a separate written license
+//! from Bartosz Tomczyk.
+
 pub mod completion;
 pub mod error;
 pub mod frame_delay;
 pub mod pool;
-pub mod prelude;
 pub mod rows;
+mod scoped;
+pub mod stage;
 pub mod thread_count;
+mod wake;
 pub mod watermark;
 
 pub use completion::CompletionCell;
 pub use error::{FrameDelayParseError, ParallelError, ThreadCountParseError};
 pub use frame_delay::FrameDelay;
 pub use pool::WorkerPool;
-pub use rows::{
-    Claim, FrameWork, ParallelStage, RowScheduler, RowWake, Stage, WorkerLoop, run_on_thread,
-    spawn_thread,
-};
+pub use rows::{Claim, FrameWork, RowScheduler, RowWake, WorkerLoop};
+pub use stage::{ParallelStage, Stage, StripeStage};
 pub use thread_count::ThreadCount;
+pub use wake::{run_on_thread, spawn_thread};
 pub use watermark::WatermarkCell;

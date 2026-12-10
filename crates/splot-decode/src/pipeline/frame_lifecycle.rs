@@ -134,6 +134,7 @@ impl PipelineFrame {
         self.frame.ready()
     }
 
+    #[cfg(feature = "block-evidence")]
     pub(crate) fn wait_ready_frame(&self) -> Result<PipelineDecodedFrame> {
         self.frame.wait_ready()
     }

@@ -25,7 +25,6 @@ use splot_core::headers::sequence::{
 };
 use splot_core::types::ExtendedLayerId;
 use splot_parallel::WorkerPool;
-use splot_parallel::prelude::*;
 use splot_recon::{
     BitDepth, CCTX_MTX, DequantBlockParams, PixelFormat, PlaneId, secondary_transform_layout,
 };
@@ -1593,10 +1592,7 @@ pub(crate) fn map_tiles<T: Send, R: Send>(
     f: impl Fn(T) -> Result<R> + Send + Sync,
 ) -> Result<Vec<R>> {
     match pool {
-        Some(pool) => pool
-            .install(|| items.into_par_iter().map(f).collect::<Vec<_>>())
-            .into_iter()
-            .collect(),
+        Some(pool) => pool.try_map(items, f),
         None => items.into_iter().map(f).collect(),
     }
 }

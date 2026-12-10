@@ -20,7 +20,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use splot_core::tile::InlineVec;
 use splot_parallel::WorkerPool;
-use splot_parallel::prelude::Scope;
 
 use crate::encoder_syntax::SuperblockEdge;
 use crate::error::{Error, Result};
@@ -287,79 +286,27 @@ fn run_graph(
         return Ok(());
     };
     let mut succs: Vec<InlineVec<usize, 2>> = vec![InlineVec::default(); preds.len()];
+    let mut in_degrees = Vec::with_capacity(preds.len());
     for (index, preds) in preds.iter().enumerate() {
+        in_degrees.push(preds.len());
         for &pred in preds {
-            succs[pred].push(index).ok_or(Error::Unsupported {
+            let slot = succs.get_mut(pred).ok_or(Error::Unsupported {
+                what: "a wavefront predecessor out of bounds",
+            })?;
+            slot.push(index).ok_or(Error::Unsupported {
                 what: "a wavefront node with more than two successors",
             })?;
         }
     }
-    let roots = preds
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.is_empty())
-        .map(|(i, _)| i);
-    let graph = Graph {
-        waiting: preds.iter().map(|p| AtomicUsize::new(p.len())).collect(),
-        succs,
+    pool.run_dag(
+        &in_degrees,
+        |index| succs[index].iter().copied(),
         node,
         after_spawn,
-        stopped: AtomicBool::new(false),
-        failed: Mutex::new(None),
-    };
-    pool.scope(|scope| {
-        for root in roots {
-            graph.spawn(scope, root);
-        }
-    });
-    graph
-        .failed
-        .into_inner()
-        .map_err(|_| poisoned())?
-        .map_or(Ok(()), Err)
-}
-
-struct Graph<F, D> {
-    waiting: Vec<AtomicUsize>,
-    succs: Vec<InlineVec<usize, 2>>,
-    node: F,
-    after_spawn: D,
-    stopped: AtomicBool,
-    failed: Mutex<Option<Error>>,
-}
-
-impl<F: Fn(usize) -> Result<()> + Sync, D: Fn() -> Result<()> + Sync> Graph<F, D> {
-    fn record_error(&self, error: Error) {
-        self.stopped.store(true, Ordering::Release);
-        if let Ok(mut failed) = self.failed.lock() {
-            failed.get_or_insert(error);
-        }
-    }
-
-    fn spawn<'a>(&'a self, scope: &Scope<'a>, index: usize) {
-        scope.spawn(move |scope| {
-            if self.stopped.load(Ordering::Acquire) {
-                return;
-            }
-            if let Err(error) = (self.node)(index) {
-                self.record_error(error);
-                return;
-            }
-            if self.stopped.load(Ordering::Acquire) {
-                return;
-            }
-            for &succ in self.succs[index].iter().rev() {
-                if self.waiting[succ].fetch_sub(1, Ordering::AcqRel) == 1 {
-                    self.spawn(scope, succ);
-                }
-            }
-            if !self.stopped.load(Ordering::Acquire)
-                && let Err(error) = (self.after_spawn)()
-            {
-                self.record_error(error);
-            }
-        });
-    }
+        || Error::Unsupported {
+            what: "a cyclic wavefront graph",
+        },
+    )
 }
 
 fn slots<T>(count: usize) -> Vec<Mutex<Option<T>>> {
@@ -484,5 +431,17 @@ mod tests {
         let pool = WorkerPool::new(4usize.into()).unwrap();
         let result = run_graph(Some(&pool), &preds, |_| Ok(()), || Err(poisoned()));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn graph_rejects_cycles_and_out_of_bounds_predecessors() {
+        let cyclic = [InlineVec::from_array(0, [1]), InlineVec::from_array(0, [0])];
+        for threads in [None, Some(1), Some(4)] {
+            let pool = threads.map(|n: usize| WorkerPool::new(n.into()).unwrap());
+            assert!(run_graph(pool.as_ref(), &cyclic, |_| Ok(()), || Ok(())).is_err());
+        }
+        let oob = [InlineVec::from_array(0, [5])];
+        let pool = WorkerPool::new(2usize.into()).unwrap();
+        assert!(run_graph(Some(&pool), &oob, |_| Ok(()), || Ok(())).is_err());
     }
 }

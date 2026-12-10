@@ -142,6 +142,29 @@ fn settled_samples_do_not_finish_the_wait_before_terminal_publication() {
 }
 
 #[test]
+fn aliased_slot_waits_for_terminal_publication() {
+    let frame = decoded_frame(8, 4);
+    let (slot, writer) = RefFrameSlot::pending(frame.info()).expect("pending slot");
+    let alias = slot.alias();
+    assert!(alias.aliased);
+    assert!(
+        slot.cell
+            .set(SlotValue::Ready(SharedFrame::new(frame)))
+            .is_ok()
+    );
+    assert!(alias.is_settled());
+    assert!(!alias.is_terminal());
+    let publisher = Arc::clone(&writer.progress);
+    let thread =
+        splot_parallel::spawn_thread("alias-publisher", move || publisher.publish_terminal(true))
+            .expect("publisher thread");
+    assert!(alias.wait_settled().is_ok());
+    assert!(alias.is_terminal());
+    thread.join().expect("publisher joins");
+    drop(writer);
+}
+
+#[test]
 fn settled_failure_does_not_finish_the_wait_before_terminal_publication() {
     let (slot, writer) =
         RefFrameSlot::<u8>::pending(decoded_frame(8, 4).info()).expect("pending slot");
