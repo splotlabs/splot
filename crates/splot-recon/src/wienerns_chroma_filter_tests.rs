@@ -14,7 +14,7 @@ fn kernel_timing_wiener_chroma() {
     time_chroma::<u16>(BitDepth::Ten);
 }
 
-fn time_chroma<T: ReconSample>(depth: BitDepth) {
+fn time_chroma<T: ReconSample + LumaSimdSource + ChromaOutputSample>(depth: BitDepth) {
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
 
     const R: usize = WIENER_NS_CHROMA_TAP_RADIUS;
@@ -61,7 +61,11 @@ fn time_chroma<T: ReconSample>(depth: BitDepth) {
                     ("wiener_ns_chroma_reuse_luma", 1, 1, 0, ds, true, "reuse"),
                 ),
             ]
-        }));
+        }))
+        .chain(
+            [(13, 7), (32, 32)]
+                .map(|(w, h)| (w, h, ("wiener_ns_chroma_bound", 1, 1, 4, 0, true, "bound"))),
+        );
     for (w, h, (name, sx, sy, origin, ds, reads_luma, work)) in cases {
         let suffix = if work == "filter" {
             String::new()
@@ -69,7 +73,12 @@ fn time_chroma<T: ReconSample>(depth: BitDepth) {
             format!("/filter{ds}")
         };
         let label = format!("recon/{name}/{}bit/{w}x{h}{suffix}", depth.bits());
-        if !selected_case(&label) {
+        if !selected_case(&label)
+            && !(work == "bound"
+                && ["generic", "native"]
+                    .iter()
+                    .any(|name| selected_case(&format!("{label}/{name}"))))
+        {
             continue;
         }
         let cw = w + 2 * R;
@@ -166,6 +175,70 @@ fn time_chroma<T: ReconSample>(depth: BitDepth) {
             continue;
         }
         let guard = T::try_from_u16(7).unwrap();
+        let check = |out: &[T]| {
+            let mut expected = vec![guard; stride * h];
+            wiener_ns_filter_chroma_block(
+                &mut expected,
+                &params,
+                |x, y| sample(&crows, x - origin, y - origin),
+                src_luma,
+            )
+            .unwrap();
+            assert!(
+                out.iter()
+                    .zip(&expected)
+                    .all(|(&a, &b)| a.to_u16() == b.to_u16())
+            );
+        };
+        if work == "bound" {
+            let luma_rows: Vec<_> = scratch.luma_ds.chunks_exact(cw).collect();
+            let max = depth.max_sample();
+            macro_rules! register {
+                ($name:literal,$isa:expr,$source:expr,$run:expr) => {
+                    checked_case(
+                        &format!("{label}/{}", $name),
+                        &Fixture {
+                            implementation: &format!("wiener.ns.chroma.{}.{}", $name, $isa),
+                            source: $source,
+                            production_dispatch: false,
+                            ..fixture
+                        },
+                        vec![guard; stride * h].as_mut_slice(),
+                        $run,
+                        |out, wrote| {
+                            assert!(wrote);
+                            check(out);
+                        },
+                    );
+                };
+            }
+            let isa = backend.kind().as_str();
+            splot_core::with_simd!(backend, simd => {
+                register!("generic", isa, KernelSource::generic(isa), |out| {
+                    filter_chroma_lanes8(simd, out, &params, &crows, &luma_rows, max);
+                    true
+                });
+            });
+            #[cfg(target_arch = "aarch64")]
+            if w >= 16
+                && let Some(token) = backend.neon_token()
+            {
+                register!("native", "neon", KernelSource::NativeSimd("neon"), |out| {
+                    filter_chroma_block_neon(token, out, &params, &crows, &luma_rows, max)
+                });
+            }
+            #[cfg(target_arch = "x86_64")]
+            if let Some(token) = backend.avx2_token() {
+                register!("native", "avx2", KernelSource::NativeSimd("avx2"), |out| {
+                    if w >= 16 {
+                        filter_chroma_block_avx2(token, out, &params, &crows, &luma_rows, max)
+                    } else {
+                        filter_chroma_narrow_avx2(token, out, &params, &crows, &luma_rows, max)
+                    }
+                });
+            }
+            continue;
+        }
         let mut state = (vec![guard; stride * h], scratch);
         let run = |(out, scratch): &mut (Vec<T>, WienerNsChromaScratch)| {
             if work == "reuse" {
@@ -190,21 +263,7 @@ fn time_chroma<T: ReconSample>(depth: BitDepth) {
         };
         run(&mut state);
         state.0.fill(guard);
-        checked_case(&label, &fixture, &mut state, run, |(out, _), ()| {
-            let mut expected = vec![guard; stride * h];
-            wiener_ns_filter_chroma_block(
-                &mut expected,
-                &params,
-                |x, y| sample(&crows, x - origin, y - origin),
-                src_luma,
-            )
-            .unwrap();
-            assert!(
-                out.iter()
-                    .zip(&expected)
-                    .all(|(&a, &b)| a.to_u16() == b.to_u16())
-            );
-        });
+        checked_case(&label, &fixture, &mut state, run, |(out, _), ()| check(out));
     }
 }
 

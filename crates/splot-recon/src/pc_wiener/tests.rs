@@ -191,6 +191,99 @@ fn kernel_timing_pc_wiener() {
     time_pc_wiener::<u16>(BitDepth::Ten);
 }
 
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_pc_wiener_rows() {
+    use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+
+    const W: usize = 32;
+    const H: usize = 4;
+    const R: usize = PC_WIENER_FILTER_TAP_RADIUS;
+    const PAD: usize = W + 2 * R;
+    const STRIDE: usize = W + 3;
+    const GUARD: u8 = 0xa5;
+    const WORK: &str = "recon/pc-wiener-rows/8bit/32x4";
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let backend = resolved.backend();
+    let input = pattern_plane::<u8>(PAD, H + 2 * R, BitDepth::Eight, 3, 0x517c_c1b7_2722_0a95);
+    let rows: [&[u8]; H + 2 * R] = core::array::from_fn(|i| &input[i * PAD..(i + 1) * PAD]);
+    let cells = [1, 2, 3, 4, 5, 6, 7, 1];
+    let params = PcWienerFilter {
+        width: W,
+        height: H,
+        output_stride: STRIDE,
+        bit_depth: BitDepth::Eight,
+        filter_set_index: 0,
+        subclasses: &cells,
+    };
+    let mut expected = [GUARD; H * STRIDE + 2];
+    scalar_filter_block(&mut expected[1..], &params, &rows, 0);
+    let prepared =
+        prepare_pc_wiener_padded_filter(expected.len() - 1, &params, (&rows, 0)).unwrap();
+    let desc = format!(
+        r#"{{"version":1,"parity":true,"bit_depth":8,"storage_bits":8,"width":{W},"height":{H},"source_stride":{PAD},"output_stride":{STRIDE},"output_offset":1,"guard":{GUARD},"filter_set":0,"pixels_per_call":{},"timed_work":"prepared-rows"}}"#,
+        W * H,
+    );
+    let fixture = Fixture {
+        workload_id: WORK,
+        descriptor: &desc,
+        input_fingerprint: fingerprint(input.iter().copied().chain(cells)),
+        requested_policy: policy.as_str(),
+        resolved_backend: resolved.name(),
+        implementation: "pc-wiener.rows.word-groups",
+        source: KernelSource::Composite,
+        production_dispatch: false,
+    };
+    let check = |out: &[u8; H * STRIDE + 2], wrote| {
+        assert!(wrote);
+        assert_eq!(*out, expected);
+    };
+    let classes = lr_madd::Classes::Cells {
+        cells: &cells,
+        table: prepared.classes,
+    };
+    checked_case(
+        &format!("{WORK}/word"),
+        &fixture,
+        &mut [GUARD; H * STRIDE + 2],
+        |out| {
+            lr_madd::filter_run::<PcTaps, _, _, PC_WIENER_WINDOW_ROWS, 22>(
+                backend,
+                &rows,
+                H,
+                (0, W),
+                classes,
+                (&mut out[1..], STRIDE),
+                prepared.max_sample,
+            )
+        },
+        check,
+    );
+    #[cfg(target_arch = "x86_64")]
+    if let Some(token) = backend.avx2_token() {
+        checked_case(
+            &format!("{WORK}/packed"),
+            &Fixture {
+                implementation: "pc-wiener.rows.packed.avx2",
+                source: KernelSource::NativeSimd("avx2"),
+                ..fixture
+            },
+            &mut [GUARD; H * STRIDE + 2],
+            |out| {
+                bytes::filter_groups(
+                    token,
+                    &rows,
+                    H,
+                    (0, W),
+                    (&cells, &bytes::BYTE_CLASSES[0]),
+                    (&mut out[1..], STRIDE),
+                ) == W
+            },
+            check,
+        );
+    }
+}
+
 fn time_pc_wiener<T: ReconSample>(depth: BitDepth) {
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
 
