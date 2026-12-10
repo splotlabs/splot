@@ -42,23 +42,22 @@ def executables(records, suites):
     return found
 
 
-def test_output(binary, target, test, env, root, exact_test):
+def run_suite(binary, target, test, env, root, mode, *, exact_test=False):
     cmd = [binary, test, "--ignored", "--nocapture", "--test-threads=1"]
     if exact_test:
         cmd.append("--exact")
+    if mode != "time":
+        env = {**env, "SPLOT_KERNEL_" + mode.upper(): "1"}
     result = subprocess.run(cmd, cwd=root, env=env, text=True, stdout=subprocess.PIPE)
     if result.returncode:
         raise SystemExit(result.stdout or f"{binary} exited with status {result.returncode}")
     if re.search(r"^running 0 tests$", result.stdout, re.MULTILINE):
         raise SystemExit(f"{target}: no ignored tests matched {test!r}")
-    return result.stdout
-
-
-def run_suite(binary, target, test, env, root, *, exact_test=False):
-    stdout = test_output(binary, target, test, env, root, exact_test)
-    rows = kernel_records(stdout, suite=target, test=test if exact_test else None)
+    rows = kernel_records(result.stdout, suite=target, test=test if exact_test else None)
     if env.get("SPLOT_KERNEL_EXACT") and any(row["selector"] != env["SPLOT_KERNEL"] for row in rows):
         raise SystemExit(f"{target}: a kernel record did not match the exact selector")
+    if any(row["mode"] != mode for row in rows):
+        raise SystemExit(f"{target}: a kernel record did not match mode {mode!r}")
     return rows
 
 
@@ -82,7 +81,11 @@ def main():
         import kernel_revision
 
         return kernel_revision.main(root, SUITES, build_command, executables, sys.argv[1:])
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Use compare for paired measurements, report to read saved results, or preflight to check the host. "
+               "Use --help after a command to see its options.",
+    )
     parser.add_argument("mode", choices=("list", "smoke", "screen", "time", "verify"))
     parser.add_argument("--suite", choices=SUITES, help="build and run only this suite")
     parser.add_argument("--case", default="", help="select case labels containing this text")
@@ -104,9 +107,9 @@ def main():
     command = build_command(args.profile, suites)
     records = subprocess.check_output(command, cwd=root, text=True)
     binaries = executables(records, suites)
-    env = {**os.environ, "SPLOT_KERNEL": args.case}
+    env = {**os.environ, "SPLOT_KERNEL": args.case, "SPLOT_KERNEL_JSON": "1"}
     for key in ("SPLOT_KERNEL_LIST", "SPLOT_KERNEL_SMOKE", "SPLOT_KERNEL_SCREEN", "SPLOT_KERNEL_CALLS",
-                "SPLOT_KERNEL_JSON", "SPLOT_KERNEL_VERIFY", "SPLOT_KERNEL_EXACT"):
+                "SPLOT_KERNEL_VERIFY", "SPLOT_KERNEL_EXACT"):
         env.pop(key, None)
     env.setdefault("RUST_MIN_STACK", "16777216")
     if selected:
@@ -117,46 +120,30 @@ def main():
         def read_selected_case(case, mode):
             exact_env = {
                 **env,
-                "SPLOT_KERNEL_JSON": "1",
                 "SPLOT_KERNEL_EXACT": "1",
                 "SPLOT_KERNEL": case.selector,
             }
-            if mode != "time":
-                exact_env["SPLOT_KERNEL_" + mode.upper()] = "1"
-            return run_suite(binaries[case.suite], case.suite, case.test, exact_env, root, exact_test=True)
+            return run_suite(binaries[case.suite], case.suite, case.test, exact_env, root, mode, exact_test=True)
 
         for row in select_rows(selected, args.mode, read_selected_case):
             print(json.dumps(row) if args.json else text_row(row), flush=True)
         return
-    if args.json or args.mode == "verify":
-        env["SPLOT_KERNEL_JSON"] = "1"
     if args.exact:
         env["SPLOT_KERNEL_EXACT"] = "1"
-    if args.mode in ("list", "smoke", "screen", "verify"):
-        env["SPLOT_KERNEL_" + args.mode.upper()] = "1"
     labels = set()
     for target, test in suites.items():
         binary = binaries[target]
         if args.binaries:
             print(f"{target}\t{binary}", file=sys.stderr)
-        if args.json or args.mode == "verify":
-            rows = run_suite(binary, target, test, env, root)
-            if any(row["mode"] != args.mode for row in rows):
-                raise SystemExit(f"{target}: a kernel record did not match mode {args.mode!r}")
-            cases = ((row["selector"], json.dumps(row) if args.json
-                      else f"{target}\t{row['selector']}\tparity passed") for row in rows)
-        else:
-            stdout = test_output(binary, target, test, env, root, False)
-            matches = re.findall(r"(\S+)\t(kernel case|smoke passed|[0-9.]+ ns/call[^\n]*)", stdout)
-            cases = ((selector, f"{target}\t{selector}\t{value}") for selector, value in matches)
-        previous_count = len(labels)
-        for selector, output in cases:
+        rows = run_suite(binary, target, test, env, root, args.mode)
+        if not args.case and not rows:
+            raise SystemExit(f"{target}: no kernel labels reported")
+        for row in rows:
+            selector = row["selector"]
             if selector in labels:
                 raise SystemExit(f"Duplicate kernel label: {selector}")
             labels.add(selector)
-            print(output, flush=True)
-        if not args.case and len(labels) == previous_count:
-            raise SystemExit(f"{target}: no kernel labels reported")
+            print(json.dumps(row) if args.json else text_row(row), flush=True)
     if not labels:
         raise SystemExit(f"No kernel labels matched {args.case!r}")
 
