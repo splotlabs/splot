@@ -25,6 +25,7 @@ import tomllib
 
 
 SCHEMA = 1
+REPORT_MARKER = ".splot-kernel-report-v1"
 REPORT_FILES = {"metadata.json", "raw.jsonl", "summary.md", "replay.txt", "diagnostics.log"}
 BACKENDS = ("auto", "sse2", "avx2", "avx512", "neon")
 BUILD_ENV = re.compile(
@@ -110,22 +111,38 @@ class Portable:
             if value := os.environ.get(key):
                 self.private.add(value)
 
-    def text(self, value):
+    def path_text(self, value):
         for path, replacement in sorted(self.paths.items(), key=lambda item: -len(item[0])):
             value = value.replace(path, replacement)
         value = re.sub(r"/(?:Users|home)/[^/\s'\"]+", "$HOME", value)
-        value = re.sub(r"(://)[^/\s]+@", r"\1", value)
+        return re.sub(r"(://)[^/\s]+@", r"\1", value)
+
+    def text(self, value):
+        value = self.path_text(value)
         for private in sorted(self.private - {""}, key=lambda item: -len(item)):
             value = re.sub(rf"(?<![\w-]){re.escape(private)}(?![\w-])", "<redacted>", value)
         return value
 
-    def value(self, value):
+    def value(self, value, redact=None):
         if isinstance(value, dict):
-            return {key: self.value(item) for key, item in value.items()}
+            result = {}
+            for key, item in value.items():
+                if key in {"contract", "workloads", "measurement"}:
+                    result[key] = item
+                    continue
+                transform = redact
+                if key in {"diagnostic", "diagnostics", "reason", "reasons", "warnings",
+                           "counter_reason", "executable", "topology_source"}:
+                    transform = self.text
+                elif key in {"raw", "environment", "codegen_flags", "dependency_features",
+                             "command", "build_plan"}:
+                    transform = self.path_text
+                result[key] = self.value(item, transform)
+            return result
         if isinstance(value, list):
-            return [self.value(item) for item in value]
-        if isinstance(value, str):
-            return self.text(value)
+            return [self.value(item, redact) for item in value]
+        if isinstance(value, str) and redact:
+            return redact(value)
         return value
 
 
@@ -136,12 +153,35 @@ def checkout(root, destination, revision):
 
 
 def previous_report(directory):
+    marker = directory / REPORT_MARKER
+    if marker.is_dir() and not marker.is_symlink():
+        return True
     try:
         metadata = load((directory / "metadata.json").read_bytes())
         return (metadata["version"] == SCHEMA and "started_at" in metadata
                 and metadata["raw_sha256"] == file_digest(directory / "raw.jsonl"))
     except (OSError, ValueError, TypeError, KeyError):
         return False
+
+
+def check_snapshot_links(snapshot):
+    metadata = snapshot / ".git"
+    for folder, subdirs, files in os.walk(snapshot):
+        if Path(folder) == snapshot and ".git" in subdirs:
+            subdirs.remove(".git")
+        for name in (*subdirs, *files):
+            link = Path(folder) / name
+            if not link.is_symlink():
+                continue
+            relative = Path(os.readlink(link))
+            if relative.is_absolute() or not Path(os.path.abspath(link.parent / relative)).is_relative_to(snapshot):
+                raise ValueError(f"Link {link.relative_to(snapshot)} must stay inside the snapshot.")
+            try:
+                target = link.resolve(strict=True)
+            except (OSError, RuntimeError):
+                target = None
+            if target is None or not target.is_relative_to(snapshot) or target.is_relative_to(metadata):
+                raise ValueError(f"Link {link.relative_to(snapshot)} must point to a file or directory in the snapshot.")
 
 
 def dirty_snapshot(root, destination, out):
@@ -166,6 +206,8 @@ def dirty_snapshot(root, destination, out):
         if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
             raise ValueError(f"The snapshot cannot copy {path}. Use a regular file or symbolic link.")
         target = destination / path
+        if not target.parent.resolve().is_relative_to(destination):
+            raise ValueError(f"The parent of {path} is outside the snapshot.")
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target, follow_symlinks=False)
         sha = digest(os.fsencode(os.readlink(target))) if stat.S_ISLNK(mode) else file_digest(target)
@@ -174,6 +216,7 @@ def dirty_snapshot(root, destination, out):
         raise ValueError("The checkout is clean. Omit --dirty.")
     if resolve(root, "HEAD") != resolve(destination, "HEAD"):
         raise ValueError("HEAD changed during the snapshot. Repeat the command.")
+    check_snapshot_links(destination)
     return digest(dump([digest(patch), manifest]).encode())
 
 
@@ -312,7 +355,7 @@ def build_suite(source, suite, test, argv, revision, fingerprint, cache, tempora
                 "target": target_triple, "codegen_flags": flags, "features": sorted(features),
                 "dependency_features": [[name, sorted(map(list, groups))]
                                         for name, groups in sorted(dependency_features.items())],
-                "command": portable.value(build_argv),
+                "command": portable.value(build_argv, portable.path_text),
             }
             write_json(staging / "build.json", record)
             os.replace(staging / "artifact", entry / "artifact")
@@ -441,6 +484,7 @@ def validated_rows(metadata, raw):
     records = [load(line) for line in raw.splitlines()]
     if metadata["status"] in ("failed", "interrupted"):
         return []
+    from kernel_macos import METHOD as MACOS_METHOD
     from kernel_stats import CPU_UNIT, SOFTWARE_UNIT, WALL_UNIT, summarize
 
     options = metadata["measurement"]
@@ -468,12 +512,29 @@ def validated_rows(metadata, raw):
     )
     unit = SOFTWARE_UNIT if options["instructions"] else CPU_UNIT if options["cpu_time"] else WALL_UNIT
     hardware = options["perf_stat"] or options["macos_counters"]
+    if options["perf_stat"] and options["macos_counters"]:
+        raise ValueError("Select one hardware counter provider.")
     for record in records:
         side = "before" if record["side"] == "control" else record["side"]
         if (record["unit"] != unit or record["selector"] != options[side + "_case"]
                 or record["contract"] != workloads[side] or record["same_implementation"] is not same
                 or ("hardware" in record) != hardware):
             raise ValueError("Observation identity differs from report provenance.")
+        if hardware:
+            capture = record["hardware"]
+            for name in ("N", "2N"):
+                if name not in capture:
+                    continue
+                sample = capture[name]
+                if not isinstance(sample, dict):
+                    raise ValueError("Invalid saved counter totals.")
+                method = sample.get("method")
+                if options["macos_counters"]:
+                    matches = method == MACOS_METHOD
+                else:
+                    matches = method is None and ("pmu" in sample or sample.get("status") == "unavailable")
+                if not matches:
+                    raise ValueError("The saved counter provider differs from the selected option.")
         if workload := workloads[side]:
             if (workload["suite"] != options["suite"]
                     or workload["requested_policy"] != (options[side + "_backend"] or "auto")):
@@ -592,11 +653,12 @@ def arguments(suites, argv):
 
 def options(args):
     tool = args.instructions.resolve() if args.instructions else None
+    default_backend = os.environ.get("SPLOT_SIMD") or "auto"
     return {
         "suite": args.suite, "before_case": args.before_case or args.case,
         "after_case": args.after_case or args.case,
-        "before_backend": args.before_backend or os.environ.get("SPLOT_SIMD"),
-        "after_backend": args.after_backend or os.environ.get("SPLOT_SIMD"), "pairs": args.pairs, "repeats": args.repeats,
+        "before_backend": args.before_backend or default_backend,
+        "after_backend": args.after_backend or default_backend, "pairs": args.pairs, "repeats": args.repeats,
         "calls": args.calls, "control": args.control, "cpu_time": args.cpu_time,
         "instructions": file_digest(tool) if tool else None, "cpu": args.cpu,
         "core_class": args.core_class, "perf_stat": args.perf_stat,
@@ -612,7 +674,7 @@ def comparison_flags(args):
     for name in ("before_backend", "after_backend", "instructions", "core_class", "cpu"):
         value = getattr(args, name)
         if name.endswith("_backend") and value is None:
-            value = os.environ.get("SPLOT_SIMD")
+            value = os.environ.get("SPLOT_SIMD") or "auto"
         if name == "instructions" and value is not None:
             value = value.resolve()
         if value is not None:
@@ -628,6 +690,8 @@ def comparison_flags(args):
 def compare(args, root, test, build_command, executables):
     out = args.out.resolve()
     out.mkdir(parents=True, mode=0o700)
+    # An empty directory marks the report before the first file can reach the source snapshot.
+    (out / REPORT_MARKER).mkdir()
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "splot/kernel-suite"
     cache = cache.resolve()
     metadata = {
@@ -677,6 +741,8 @@ def compare(args, root, test, build_command, executables):
                     source = temporary / side
                     checkout(root, source, revision)
                     fingerprint = dirty_snapshot(root, source, out) if dirty else None
+                    if not dirty:
+                        check_snapshot_links(source)
                     if dirty:
                         if args.expect_dirty and args.expect_dirty != fingerprint:
                             raise ValueError("The dirty snapshot does not match --expect-dirty.")
@@ -694,6 +760,7 @@ def compare(args, root, test, build_command, executables):
                     str(binaries["before"]), str(binaries["after"]), "--test", test,
                     "--suite", args.suite, "--raw-file", str(temporary_raw),
                     "--host-file", str(host_report), *flags,
+                    *(["--legacy-exact"] if args.legacy else []),
                 ], root, check=False)
                 diagnostics.write(portable.text(log.decode(errors="replace")))
                 diagnostics.write(portable.text(result.decode(errors="replace")))
@@ -717,7 +784,7 @@ def compare(args, root, test, build_command, executables):
         except StopIteration:
             metadata["reason"] = f"The {stage} did not return the required record."
         except (OSError, ValueError, KeyError, TypeError, SystemExit) as error:
-            metadata["reason"] = portable.text(f"The {stage} failed. {error}")
+            metadata["reason"] = f"The {stage} failed. {error}"
         finally:
             if metadata["status"] != "complete" and temporary_raw.is_file():
                 rows, raw_parts = [], []
@@ -734,7 +801,7 @@ def compare(args, root, test, build_command, executables):
             metadata["raw_sha256"] = digest(raw)
             (out / "raw.jsonl").write_bytes(raw)
             write_json(out / "metadata.json", metadata)
-            (out / "replay.txt").write_text(portable.text(replay))
+            (out / "replay.txt").write_text(replay)
             (out / "summary.md").write_text(summary(metadata, rows))
     print(summary(metadata, rows), file=sys.stderr if metadata["status"] != "complete" else sys.stdout)
     return {"complete": 0, "failed": 1, "interrupted": 130}[metadata["status"]]

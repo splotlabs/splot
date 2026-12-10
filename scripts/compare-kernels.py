@@ -30,7 +30,7 @@ def checked(result):
 
 
 class Fixture:
-    def __init__(self, binary, test, selector, backend, exact, pin):
+    def __init__(self, binary, test, selector, backend, exact, pin, legacy_exact=False):
         self.binary = binary.resolve()
         self.command = [str(self.binary), test, "--ignored", "--nocapture", "--test-threads=1"]
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("SPLOT_KERNEL")}
@@ -43,8 +43,11 @@ class Fixture:
         self.identity = None
         self.pin = pin
         self.observed_backends = set()
+        self.legacy_exact = legacy_exact
+        if exact or legacy_exact:
+            self.env["SPLOT_KERNEL_EXACT"] = "1"
         if exact:
-            self.env.update(SPLOT_KERNEL_JSON="1", SPLOT_KERNEL_EXACT="1")
+            self.env["SPLOT_KERNEL_JSON"] = "1"
 
     def execute(self, command=None, **options):
         env = {**self.env, **options}
@@ -80,12 +83,15 @@ class Fixture:
         result = {}
         for section in re.split(r"^test [^\n]+? \.\.\. ", stdout, flags=re.MULTILINE):
             timings = re.findall(r"(\S+)\t([0-9.]+) ns/call\t[^\n]*?([0-9]+) calls/batch", section)
+            if self.legacy_exact and not fixed:
+                timings = [timing for timing in timings if timing[0] == self.selector]
             labels = re.findall(r"(\S+)\tfixed calls", section) if fixed else [r[0] for r in timings]
             if not labels:
                 continue
             active = sorted(set(re.findall(r"^backend (\w+)$", section, re.MULTILINE)))
             self.observed_backends.update(active)
-            if self.backend and (len(active) != 1 or self.backend not in ("auto", active[0])):
+            unobserved_auto = self.legacy_exact and self.backend == "auto" and not active
+            if self.backend and not unobserved_auto and (len(active) != 1 or self.backend not in ("auto", active[0])):
                 raise ValueError(f"The measured test did not confirm backend {self.backend}. It reported {active}.")
             if fixed and labels != [self.selector]:
                 raise ValueError(f"Fixed work requires one exact selector. The test reported {labels}.")
@@ -216,6 +222,7 @@ def parse_args():
     parser.add_argument("--test", required=True, help="libtest name or substring")
     parser.add_argument("--case", help="legacy mode: select identical labels by substring")
     parser.add_argument("--legacy", action="store_true", help="use --case for older binaries")
+    parser.add_argument("--legacy-exact", action="store_true", help=argparse.SUPPRESS)
     for side in ("before", "after"):
         parser.add_argument(f"--{side}-case", help=f"exact {side} selector with fixture verification")
         parser.add_argument(f"--{side}-backend", choices=("auto", "sse2", "avx2", "avx512", "neon"))
@@ -237,7 +244,7 @@ def parse_args():
     hardware.add_argument("--macos-counters", action="store_true", help="collect macOS process counters in separate runs")
     args = parser.parse_args()
     if args.case is None:
-        if not args.before_case or not args.after_case or args.legacy:
+        if not args.before_case or not args.after_case or args.legacy or args.legacy_exact:
             parser.error("Supply both exact selectors, or use --case for legacy timing.")
     elif args.before_case or args.after_case:
         parser.error("Use --case alone or supply both exact selectors.")
@@ -282,7 +289,7 @@ def measure_comparison(args, binaries, stream, metadata):
     metadata.update(host)
     exact = args.case is None
     selectors = [args.before_case, args.after_case] if exact else [args.case] * 2
-    fixtures = [Fixture(path, args.test, selector, backend, exact, pin)
+    fixtures = [Fixture(path, args.test, selector, backend, exact, pin, legacy_exact=args.legacy_exact)
                 for path, selector, backend in zip(binaries, selectors, backends)]
     if exact:
         for fixture in fixtures:

@@ -204,6 +204,18 @@ class PairedTimingTests(unittest.TestCase):
         self.assertEqual(f.legacy(sections)["job"]["calls"], 64)
 
 
+    def test_legacy_revision_wall_records_only_the_exact_label(self):
+        exact = runner.Fixture(Path("binary"), "filter", "job", "auto", False, {}, legacy_exact=True)
+        direct = runner.Fixture(Path("binary"), "filter", "job", None, False, {})
+        output = ("job\t100.33 ns/call\t[90, 110]\t64 calls/batch\n"
+                  "job/flat\t200.00 ns/call\t[190, 210]\t64 calls/batch\n")
+        self.assertEqual(set(exact.legacy(output)), {"job"})
+        self.assertEqual(set(direct.legacy(output)), {"job", "job/flat"})
+        self.assertEqual(exact.env["SPLOT_KERNEL_EXACT"], "1")
+        with self.assertRaisesRegex(ValueError, "one exact selector"):
+            exact.legacy("job\tfixed calls\njob/flat\tfixed calls", fixed=True)
+
+
 class ExactCommandTests(unittest.TestCase):
     def test_both_outputs_must_be_available_before_measurement(self):
         with tempfile.TemporaryDirectory() as work:

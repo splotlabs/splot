@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import kernel_revision as runner
 
@@ -60,6 +61,59 @@ class KernelRevisionTest(unittest.TestCase):
         self.assertEqual(runner.git(self.repo, "status", "--porcelain"), before)
         self.assertEqual(runner.git(self.repo, "show", ":tracked"), b"staged\n")
 
+    def test_dirty_snapshot_keeps_internal_links_and_rejects_external_targets(self):
+        external = self.root / "external"
+        external.write_text("outside")
+        link = self.repo / "dependency"
+        link.symlink_to("tracked")
+
+        def snapshot(name):
+            destination = self.root / name
+            runner.checkout(self.repo, destination, self.revision)
+            return runner.dirty_snapshot(self.repo, destination, self.root / "report")
+
+        first = snapshot("first")
+        (self.repo / "tracked").write_text("different")
+        self.assertNotEqual(first, snapshot("second"))
+        link.unlink()
+        link.symlink_to(external)
+        with self.assertRaisesRegex(ValueError, "must stay inside the snapshot"):
+            snapshot("untracked-external")
+        runner.git(self.repo, "add", "dependency")
+        with self.assertRaisesRegex(ValueError, "must stay inside the snapshot"):
+            snapshot("tracked-external")
+        self.assertEqual(external.read_text(), "outside")
+
+    def test_dirty_snapshot_skips_an_interrupted_report_but_keeps_other_files(self):
+        report = self.repo / "results"
+        report.mkdir()
+        (report / "user-file").write_text("local input")
+
+        def snapshot(name):
+            destination = self.root / name
+            runner.checkout(self.repo, destination, self.revision)
+            fingerprint = runner.dirty_snapshot(self.repo, destination, self.root / "new-report")
+            self.assertEqual((destination / "results" / "user-file").read_text(), "local input")
+            self.assertFalse((destination / "results" / "diagnostics.log").exists())
+            return fingerprint
+
+        before = snapshot("before")
+        (report / runner.REPORT_MARKER).mkdir()
+        (report / "diagnostics.log").write_text("Partial diagnostics")
+        self.assertEqual(before, snapshot("after"))
+
+    def test_replay_flags_record_effective_backend(self):
+        args = runner.arguments({"fixture": "test"}, [
+            "compare", "--suite", "fixture", "--case", "example", "--out", "report",
+            "--after-backend", "avx2",
+        ])
+        for environment, expected in (({}, "auto"), ({"SPLOT_SIMD": "neon"}, "neon")):
+            with patch.dict(os.environ, environment, clear=True):
+                flags = runner.comparison_flags(args)
+                self.assertEqual(flags[flags.index("--before-backend") + 1], expected)
+                self.assertEqual(flags[flags.index("--after-backend") + 1], "avx2")
+                self.assertEqual(runner.options(args)["before_backend"], expected)
+
     def test_cache_rejects_replaced_binary(self):
         entry = self.root / "cache"
         entry.mkdir()
@@ -100,12 +154,15 @@ sys.exit(runner.main(Path({str(self.repo)!r}), {{"fixture": "test"}}, build, Non
 """
         result = subprocess.run(
             [sys.executable, "-c", code], capture_output=True, timeout=10,
-            env={**os.environ, "XDG_CACHE_HOME": str(self.root / "cache")},
+            env={**os.environ, "XDG_CACHE_HOME": str(self.root / "cache"), "SPLOT_SIMD": "",
+                 "LOGNAME": "interrupted", "HOSTNAME": "auto"},
         )
         self.assertEqual(result.returncode, 130, result.stderr.decode())
         metadata, rows = runner.load_report(self.root / "report")
         self.assertEqual((metadata["status"], rows), ("interrupted", []))
         self.assertIn("before build", metadata["reason"])
+        self.assertIn("--before-backend auto --after-backend auto",
+                      (self.root / "report" / "replay.txt").read_text())
         self.assertEqual(runner.git(self.repo, "status", "--porcelain"), b"")
         self.assertEqual(len(runner.git(self.repo, "worktree", "list").splitlines()), 1)
 
@@ -118,11 +175,22 @@ sys.exit(runner.main(Path({str(self.repo)!r}), {{"fixture": "test"}}, build, Non
         with self.assertRaisesRegex(ValueError, "differ in codegen_flags"):
             runner.check_builds(build, {**build, "codegen_flags": ["target-cpu=native"]})
         portable = runner.Portable(self.repo, self.root / "cache", self.root / "report", self.root)
-        portable.private = {"user", "private.host"}
+        portable.private = {"user", "private.host", "auto", "complete", "cycles"}
         self.assertEqual(
             portable.text(f"{self.repo}/file /home/another/file user@private.host"),
             "$REPO/file $HOME/file <redacted>@<redacted>",
         )
+        self.assertEqual(portable.value({
+            "status": "complete", "suite": "auto", "selector": "auto",
+            "contract": {"requested_policy": "auto"},
+            "hardware": {"N": {"raw": "1;cycles;cpu_core/cycles/u"}},
+            "executable": str(self.repo / "binary"), "reason": "Private user at private.host",
+        }), {
+            "status": "complete", "suite": "auto", "selector": "auto",
+            "contract": {"requested_policy": "auto"},
+            "hardware": {"N": {"raw": "1;cycles;cpu_core/cycles/u"}},
+            "executable": "$REPO/binary", "reason": "Private <redacted> at <redacted>",
+        })
 
     def test_offline_round_trip_and_invalid_records(self):
         from kernel_stats import order
@@ -200,6 +268,22 @@ sys.exit(runner.main(Path({str(self.repo)!r}), {{"fixture": "test"}}, build, Non
         with self.assertRaisesRegex(ValueError, "suite or policy"):
             runner.load_report(self.root)
         metadata["measurement"]["before_backend"] = "auto"
+        for kind, wrong_sample in (
+            ("perf_stat", {"method": "macos_time_l"}),
+            ("macos_counters", {"pmu": "cpu_core"}),
+        ):
+            metadata["measurement"][kind] = True
+            for record in raw:
+                record["hardware"] = {"delta": {"status": "unavailable", "reason": "Unavailable."}}
+            save()
+            self.assertEqual(runner.load_report(self.root)[1][0]["hardware"]["status"], "unavailable")
+            raw[0]["hardware"]["N"] = wrong_sample
+            save()
+            with self.assertRaisesRegex(ValueError, "counter provider"):
+                runner.load_report(self.root)
+            metadata["measurement"][kind] = False
+        for record in raw:
+            del record["hardware"]
         raw[-1]["position"] = 1
         save()
         with self.assertRaises(ValueError):
