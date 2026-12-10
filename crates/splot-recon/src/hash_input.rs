@@ -289,6 +289,66 @@ fn fill_sample_bytes_simd<S: fearless_simd::Simd, T: ReconSample>(
 
 #[test]
 #[ignore = "isolated kernel timing"]
+fn kernel_timing_output_bytes() {
+    use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+    use std::hint::black_box;
+
+    let (policy, host) = crate::kernel_backend::policy_and_backend();
+    for width in [17, 1919, 4097] {
+        let stride = width + 9;
+        let label = format!("recon/output_bytes/8bit/{width}x3");
+        let source: Vec<u8> = (0..3 * stride).map(|i| (i * 193 + 37) as u8).collect();
+        let descriptor = format!(
+            r#"{{"version":1,"parity":true,"bit_depth":8,"shape":[{width},3],"source_stride":{stride},"source_offset_samples":1,"pixels_per_call":{},"timed_work":"borrow visible byte chunks"}}"#,
+            3 * width
+        );
+        let fixture = Fixture {
+            workload_id: &label,
+            descriptor: &descriptor,
+            input_fingerprint: fingerprint(source.iter().copied()),
+            requested_policy: policy.as_str(),
+            resolved_backend: host.name(),
+            implementation: "output.bytes-direct",
+            source: KernelSource::Scalar,
+            production_dispatch: true,
+        };
+        let guard = (usize::MAX, usize::MAX);
+        checked_case(
+            &label,
+            &fixture,
+            &mut [guard; 8],
+            |spans| {
+                let mut next = 1;
+                for row in source.chunks_exact(stride) {
+                    for_each_sample_byte_chunk(
+                        BitDepth::Eight,
+                        &black_box(row)[1..=width],
+                        |bytes| {
+                            spans[next] = (bytes.as_ptr() as usize, bytes.len());
+                            next += 1;
+                        },
+                    );
+                }
+                next
+            },
+            |spans, end| {
+                let mut expected = Vec::new();
+                for row in source.chunks_exact(stride) {
+                    expected.push((row[1..].as_ptr() as usize, width.min(4096)));
+                    if width > 4096 {
+                        expected.push((row[4097..].as_ptr() as usize, width - 4096));
+                    }
+                }
+                assert_eq!(&spans[1..end], &expected);
+                assert_eq!(spans[0], guard);
+                assert!(spans[end..].iter().all(|span| *span == guard));
+            },
+        );
+    }
+}
+
+#[test]
+#[ignore = "isolated kernel timing"]
 fn kernel_timing_output_words() {
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
     use std::hint::black_box;

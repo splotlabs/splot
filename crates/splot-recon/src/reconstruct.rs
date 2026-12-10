@@ -668,6 +668,78 @@ fn add_residual_lanes<S: Simd, const LANES: usize>(
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "isolated kernel timing"]
+    fn kernel_timing_clip_add_bytes() {
+        use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+        use splot_core::simd::{ResolvedBackend, SimdPolicy};
+        use std::hint::black_box;
+
+        fn lanes<const N: usize>((policy, host): (SimdPolicy, ResolvedBackend)) {
+            let prediction: [u8; N] = std::array::from_fn(|i| (17 * i + 37) as u8);
+            let residual: [i32; N] =
+                std::array::from_fn(|i| [i32::MIN, -257, -11, 0, 29, 255, 701, i32::MAX][i % 8]);
+            let expected: [u8; N] = std::array::from_fn(|i| {
+                (i64::from(prediction[i]) + i64::from(residual[i])).clamp(0, 255) as u8
+            });
+            let id = format!("recon/clip_add_bytes/8bit/{N}");
+            let descriptor = format!(
+                r#"{{"version":1,"parity":true,"bit_depth":8,"pixels_per_call":{N},"output_offset_samples":1,"output_guard":165}}"#
+            );
+            let mut out = vec![0xa5; N + 2];
+            let avx2 = host.backend().avx2_token();
+            splot_core::with_simd!(host.backend(), simd => {
+                for (variant, token) in [("generic", None), ("native", avx2)] {
+                    if variant == "native" && token.is_none() {
+                        continue;
+                    }
+                    let source = if token.is_some() {
+                        KernelSource::NativeSimd("avx2")
+                    } else {
+                        KernelSource::GenericSimd(host.backend().kind().as_str())
+                    };
+                    let label = format!("{id}/{variant}");
+                    let implementation = format!(
+                        "residual.clip-add-u8x{N}.{variant}.{}",
+                        host.backend().kind()
+                    );
+                    let fixture = Fixture {
+                        workload_id: &id,
+                        descriptor: &descriptor,
+                        input_fingerprint: fingerprint(prediction.into_iter().chain(
+                            residual.iter().flat_map(|x| x.to_le_bytes()),
+                        )),
+                        requested_policy: policy.as_str(),
+                        resolved_backend: host.name(),
+                        implementation: &implementation,
+                        source,
+                        production_dispatch: false,
+                    };
+                    checked_case(
+                        &label,
+                        &fixture,
+                        &mut out,
+                        |out| {
+                            let output = clip_add_u8(
+                                simd, token, black_box(&prediction), black_box(&residual), 255,
+                            );
+                            out[1..=N].copy_from_slice(&output);
+                        },
+                        |out, ()| {
+                            assert_eq!(&out[1..=N], &expected);
+                            assert_eq!((out[0], out[N + 1]), (0xa5, 0xa5));
+                        },
+                    );
+                }
+            });
+        }
+
+        let selection = crate::kernel_backend::policy_and_backend();
+        lanes::<8>(selection);
+        lanes::<16>(selection);
+    }
     use super::*;
 
     #[test]
