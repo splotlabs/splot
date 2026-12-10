@@ -11,14 +11,14 @@
 use core::num::NonZeroUsize;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 
 use crate::error::ParallelError;
 pub use crate::stage::{ParallelStage, Stage, StripeStage};
-use crate::wake::{BoundWaker, IdleWake, Line, WaitOutcome, bind_waker};
+use crate::wake::{IdleWake, Line, WaitOutcome, WaitSignal, WakeTarget, bind_waker};
 
 /// One row of one stage, chosen by [`FrameWork::claim`] and run by [`FrameWork::run`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,46 +61,15 @@ impl<W: FrameWork + ?Sized> FrameWork for Arc<W> {
     }
 }
 
-#[derive(Debug, Default)]
-struct DriverWait {
-    parked: AtomicBool,
-    lock: Mutex<()>,
-    changed: Condvar,
-}
+/// Handle that wakes one scheduler's workers and its driver with claim-verified handoff.
+#[derive(Clone)]
+pub struct RowWake(Option<Arc<dyn WakeTarget>>);
 
-impl DriverWait {
-    #[inline]
-    fn wake(&self) {
-        if self.parked.load(Ordering::Acquire) {
-            let lock = self.lock.lock();
-            self.changed.notify_all();
-            drop(lock);
-        }
-    }
-
-    fn wait(&self, ready: &mut dyn FnMut() -> bool) {
-        while !ready() {
-            let mut lock = self.lock.lock();
-            self.parked.store(true, Ordering::SeqCst);
-            fence(Ordering::SeqCst);
-            if !ready() {
-                self.changed.wait(&mut lock);
-            }
-            self.parked.store(false, Ordering::Release);
-            drop(lock);
-        }
+impl core::fmt::Debug for RowWake {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("RowWake").field(&self.0.is_some()).finish()
     }
 }
-
-#[derive(Debug)]
-struct WakeHandle {
-    idle: Arc<IdleWake>,
-    driver: Arc<DriverWait>,
-}
-
-/// Handle that wakes one scheduler's workers and its driver without dynamic dispatch.
-#[derive(Clone, Debug)]
-pub struct RowWake(Option<Arc<WakeHandle>>);
 
 impl RowWake {
     /// A wake with no workers, for single-thread execution.
@@ -109,26 +78,21 @@ impl RowWake {
         Self(None)
     }
 
-    /// Wakes one idle worker, and notifies a parked driver.
+    /// Wakes one idle worker when ready work exists, and notifies a parked driver.
     #[inline]
     pub fn notify(&self) {
-        if let Some(handle) = &self.0 {
-            handle.idle.wake_many(1);
-            handle.driver.wake();
+        if let Some(target) = &self.0 {
+            target.wake_workers(1);
+            target.wake_driver();
         }
     }
 
-    /// Wakes up to `count` idle workers in one parallel batch.
+    /// Claims and wakes up to `count` idle workers in one parallel batch.
     #[inline]
     pub fn notify_many(&self, count: usize) {
-        if let Some(handle) = &self.0 {
-            handle.idle.wake_many(count);
+        if let Some(target) = &self.0 {
+            target.wake_workers(count);
         }
-    }
-
-    #[cfg(test)]
-    fn parked_workers(&self) -> usize {
-        self.0.as_ref().map_or(0, |h| h.idle.parked_workers())
     }
 }
 
@@ -161,16 +125,26 @@ struct Core<W> {
     handoff: Line<Mutex<VecDeque<ClaimedJob<W>>>>,
     handoff_len: Line<AtomicUsize>,
     parked_lists: Box<[ParkedList<W>]>,
-    wake: Arc<WakeHandle>,
+    idle: IdleWake,
+    driver: WaitSignal,
 }
 
-impl<W: FrameWork + Clone + 'static> BoundWaker for Core<W> {
+impl<W: FrameWork + Clone + 'static> WakeTarget for Core<W> {
     #[inline]
-    fn wake_on_publish(&self) {
-        if !self.wake.idle.check_publish_wake() {
+    fn wake_workers(&self, count: usize) {
+        let budget = self.idle.wake_budget(count);
+        if budget == 0 {
             return;
         }
-        self.handoff_one_ready();
+        let mut epoch = 0u64;
+        let mut list = None;
+        self.dispatch_ready(budget, &mut epoch, &mut list);
+        self.drop_list(list);
+    }
+
+    #[inline]
+    fn wake_driver(&self) {
+        self.driver.wake();
     }
 }
 
@@ -192,22 +166,38 @@ impl<W: FrameWork + Clone> Core<W> {
             handoff: Line(Mutex::new(VecDeque::with_capacity(workers.max(4)))),
             handoff_len: Line(AtomicUsize::new(0)),
             parked_lists: (0..workers).map(|_| Line(Mutex::new((0, None)))).collect(),
-            wake: Arc::new(WakeHandle {
-                idle: Arc::new(IdleWake::new(workers)),
-                driver: Arc::new(DriverWait::default()),
-            }),
+            idle: IdleWake::new(workers),
+            driver: WaitSignal::default(),
         }
     }
 
-    fn handoff_one_ready(&self) {
-        let mut epoch = 0u64;
-        let mut list = None;
-        let claimed = self.scan(&mut epoch, &mut list);
-        self.drop_list(list);
-        if let Some(job) = claimed {
-            self.handoff.0.lock().push_back(job);
-            self.handoff_len.0.fetch_add(1, Ordering::Release);
-            self.wake.idle.wake_many(1);
+    fn dispatch_ready(&self, budget: usize, epoch: &mut u64, cached: &mut Option<LiveList<W>>) {
+        let queued = self.handoff_len.0.load(Ordering::Acquire);
+        let need_scan = budget.saturating_sub(queued);
+        let mut claimed = 0usize;
+        if need_scan == 1 {
+            if let Some(job) = self.scan_live(epoch, cached) {
+                self.handoff.0.lock().push_back(job);
+                self.handoff_len.0.fetch_add(1, Ordering::Release);
+                claimed = 1;
+            }
+        } else if need_scan > 1 {
+            let mut batch = Vec::with_capacity(need_scan.min(8));
+            for _ in 0..need_scan {
+                let Some(job) = self.scan_live(epoch, cached) else {
+                    break;
+                };
+                batch.push(job);
+            }
+            claimed = batch.len();
+            if claimed > 0 {
+                self.handoff.0.lock().extend(batch);
+                self.handoff_len.0.fetch_add(claimed, Ordering::Release);
+            }
+        }
+        let to_wake = queued.min(budget).saturating_add(claimed);
+        if to_wake > 0 {
+            self.idle.wake_many(to_wake);
         }
     }
 
@@ -232,8 +222,7 @@ impl<W: FrameWork + Clone> Core<W> {
                 table.spare = Some(Arc::new(vec));
             }
             drop(table);
-            fence(Ordering::SeqCst);
-            self.wake.driver.wake();
+            self.driver.wake();
         }
     }
 
@@ -266,9 +255,15 @@ impl<W: FrameWork + Clone> Core<W> {
     }
 
     fn scan(&self, epoch: &mut u64, cached: &mut Option<LiveList<W>>) -> Option<ClaimedJob<W>> {
-        if let Some(job) = self.take_handoff() {
-            return Some(job);
-        }
+        self.take_handoff()
+            .or_else(|| self.scan_live(epoch, cached))
+    }
+
+    fn scan_live(
+        &self,
+        epoch: &mut u64,
+        cached: &mut Option<LiveList<W>>,
+    ) -> Option<ClaimedJob<W>> {
         let live = self.refresh_snapshot(epoch, cached)?;
         let picked = live
             .iter()
@@ -367,8 +362,7 @@ impl<W: FrameWork + Clone> Core<W> {
                 }
             }
         }
-        fence(Ordering::SeqCst);
-        self.wake.driver.wake();
+        self.driver.wake();
     }
 
     #[inline]
@@ -413,24 +407,28 @@ impl<W: FrameWork + Clone> Core<W> {
     }
 
     fn worker(&self, index: usize, execute: &mut impl FnMut(&W, Claim, usize)) {
-        self.wake.idle.register_current(index);
+        self.idle.register_current(index);
         let mut local_epoch = 0u64;
         let mut local_list: Option<LiveList<W>> = None;
         let mut from_wake = false;
         loop {
-            let seen = self.wake.idle.epoch();
+            let seen = self.idle.epoch();
             if from_wake {
-                self.wake.idle.finish_transit();
+                self.idle.finish_transit();
             }
             let claimed = self.scan(&mut local_epoch, &mut local_list);
-            let just_woke = from_wake;
-            if from_wake {
-                self.wake.idle.complete_baton(claimed.is_some());
+            let baton = if from_wake {
                 from_wake = false;
-            }
+                self.idle.take_baton(claimed.is_some())
+            } else {
+                0
+            };
             if let Some((work, claim, tracker)) = claimed {
-                if just_woke && self.wake.idle.can_cascade() {
-                    self.handoff_one_ready();
+                if baton > 0 {
+                    let budget = self.idle.wake_budget(baton);
+                    if budget > 0 {
+                        self.dispatch_ready(budget, &mut local_epoch, &mut local_list);
+                    }
                 }
                 if local_epoch != self.list_epoch.0.load(Ordering::Relaxed) {
                     let old = local_list.take();
@@ -460,10 +458,7 @@ impl<W: FrameWork + Clone> Core<W> {
                 let old = local_list.take();
                 self.drop_list(old);
             }
-            let outcome = self
-                .wake
-                .idle
-                .wait_for_work(index, seen, || self.wake.driver.wake());
+            let outcome = self.idle.wait_for_work(index, seen, || self.driver.wake());
             if let Some(parked_slot) = self.parked_lists.get(index) {
                 let (saved_epoch, saved_list) = core::mem::take(&mut *parked_slot.0.lock());
                 local_epoch = saved_epoch;
@@ -541,7 +536,6 @@ impl<W: FrameWork + Clone + 'static> RowScheduler<W> {
     {
         let core = Arc::new(Core::new(threads.get()));
         let workers = core
-            .wake
             .idle
             .spawn_workers(threads.get(), "splot-row", |index| {
                 let core = Arc::clone(&core);
@@ -555,19 +549,19 @@ impl<W: FrameWork + Clone + 'static> RowScheduler<W> {
     #[must_use]
     #[inline]
     pub fn wake(&self) -> RowWake {
-        RowWake(Some(Arc::clone(&self.core.wake)))
+        RowWake(Some(Arc::clone(&self.core) as Arc<dyn WakeTarget>))
     }
 
     /// Adds the newest frame. Its rows run after every older frame's ready rows.
     pub fn push(&self, frame: W) {
         bind_waker(&self.core);
         self.core.push_frame(frame);
-        self.core.wake.idle.wake_many(1);
+        self.core.wake_workers(self.workers.len());
     }
 
     #[cfg(test)]
     pub(crate) fn parked_workers(&self) -> usize {
-        self.core.wake.idle.parked_workers()
+        self.core.idle.parked_workers()
     }
 
     #[cfg(test)]
@@ -582,7 +576,7 @@ impl<W: FrameWork + Clone + 'static> RowScheduler<W> {
             return;
         }
         self.core.sweep_stale_parked();
-        self.core.wake.driver.wait(&mut ready);
+        self.core.driver.wait_while(|| !ready());
     }
 
     /// The number of worker threads.
@@ -595,7 +589,7 @@ impl<W: FrameWork + Clone + 'static> RowScheduler<W> {
 
 impl<W: FrameWork + Clone + 'static> Drop for RowScheduler<W> {
     fn drop(&mut self) {
-        self.core.wake.idle.stop(&self.workers);
+        self.core.idle.stop(&self.workers);
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -795,7 +789,7 @@ mod tests {
         sched_b.wait(|| Arc::strong_count(&frame_b) == 1);
         assert_eq!(log_a.lock().len(), 4);
         assert_eq!(log_b.lock().len(), 4);
-        assert!(sched_a.wake().parked_workers() <= 2);
+        assert!(sched_a.parked_workers() <= 2);
     }
 
     #[test]

@@ -13,7 +13,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
+
+use crate::wake::WaitSignal;
 
 /// Provenance-preserving type-erased pointer to a `Sync` stack closure `&F`.
 #[derive(Clone, Copy)]
@@ -38,9 +40,42 @@ pub(crate) struct ScopedTask {
     /// Starts at `1` while open; `0` is absorbing and excludes all future entrants.
     runners: AtomicUsize,
     panicked: AtomicBool,
-    done_lock: Mutex<()>,
-    done_cv: Condvar,
+    done: WaitSignal,
     panic: Mutex<Option<Box<dyn Any + Send + 'static>>>,
+}
+
+/// Active entrant lease keeping the caller's stack frame pinned until dropped.
+pub(crate) struct RunGuard<'a>(&'a ScopedTask);
+
+impl RunGuard<'_> {
+    /// Invokes the scoped closure for `index`, returning `false` if this or an earlier call panicked.
+    #[inline]
+    pub(crate) fn call(&self, index: usize) -> bool {
+        if self.0.panicked() {
+            return false;
+        }
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: `RunGuard` incremented `runners` from a non-zero open count, so `CloseGuard`
+            // cannot return until `Drop` below decrements `runners` to `0`.
+            unsafe { (self.0.call)(self.0.data, index) };
+        }));
+        if let Err(payload) = outcome {
+            let mut slot = self.0.panic.lock();
+            if slot.is_none() {
+                *slot = Some(payload);
+            }
+            self.0.panicked.store(true, Ordering::Release);
+            return false;
+        }
+        !self.0.panicked()
+    }
+}
+
+impl Drop for RunGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.leave();
+    }
 }
 
 impl ScopedTask {
@@ -54,8 +89,7 @@ impl ScopedTask {
             call: call_indexed::<F>,
             runners: AtomicUsize::new(1),
             panicked: AtomicBool::new(false),
-            done_lock: Mutex::new(()),
-            done_cv: Condvar::new(),
+            done: WaitSignal::default(),
             panic: Mutex::new(None),
         });
         let guard = CloseGuard(&task);
@@ -64,36 +98,18 @@ impl ScopedTask {
         out
     }
 
-    /// Runs `index` if the scope is still open and no earlier entrant panicked.
+    /// Acquires one active-runner lease if the scope is still open and has not panicked.
     #[inline]
-    pub(crate) fn run(&self, index: usize) -> bool {
+    pub(crate) fn enter(&self) -> Option<RunGuard<'_>> {
         if self.panicked() {
-            return false;
+            return None;
         }
-        if self
-            .runners
+        self.runners
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n > 0).then_some(n + 1)
             })
-            .is_err()
-        {
-            return false;
-        }
-        let outcome = catch_unwind(AssertUnwindSafe(|| {
-            // SAFETY: `runners` was incremented from a non-zero open count, so `CloseGuard`
-            // cannot return until `leave()` below decrements `runners` to `0`.
-            unsafe { (self.call)(self.data, index) };
-        }));
-        if let Err(payload) = outcome {
-            let mut slot = self.panic.lock();
-            if slot.is_none() {
-                *slot = Some(payload);
-            }
-            self.panicked.store(true, Ordering::Release);
-        }
-        let ok = !self.panicked();
-        self.leave();
-        ok
+            .ok()?;
+        Some(RunGuard(self))
     }
 
     #[inline]
@@ -101,23 +117,19 @@ impl ScopedTask {
         self.panicked.load(Ordering::Acquire)
     }
 
+    #[inline]
     fn leave(&self) {
         if self.runners.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let lock = self.done_lock.lock();
-            self.done_cv.notify_all();
-            drop(lock);
+            self.done.wake();
         }
     }
 
     fn close_and_wait(&self) {
         let abort = AbortOnUnwind;
+        self.panicked.store(true, Ordering::Release);
         self.leave();
-        if self.runners.load(Ordering::Acquire) != 0 {
-            let mut lock = self.done_lock.lock();
-            while self.runners.load(Ordering::Acquire) != 0 {
-                self.done_cv.wait(&mut lock);
-            }
-        }
+        self.done
+            .wait_while(|| self.runners.load(Ordering::Acquire) != 0);
         core::mem::forget(abort);
     }
 }

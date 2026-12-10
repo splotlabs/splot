@@ -331,6 +331,7 @@ impl PipelineFrameSlot {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_settled(&self) -> bool {
         match self {
             Self::Eight(slot) => slot.is_settled(),

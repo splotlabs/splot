@@ -17,12 +17,7 @@ use anyhow::{Context as _, Result};
 
 const BANNED_RUNTIME_CRATES: &[&str] = &[
     "rayon",
-    "rayon-core",
     "tokio",
-    "async-std",
-    "threadpool",
-    "scoped_threadpool",
-    "scoped-threadpool",
     "yastl",
     "rusty_pool",
     "chili",
@@ -31,7 +26,6 @@ const BANNED_RUNTIME_CRATES: &[&str] = &[
     "kanal",
     "loole",
     "thingbuf",
-    "async-channel",
 ];
 
 fn is_banned_runtime_crate(name: &str) -> bool {

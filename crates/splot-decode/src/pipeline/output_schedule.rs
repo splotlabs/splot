@@ -50,7 +50,7 @@ impl EmissionQueue {
     ) -> Result<()> {
         while let Some(&frame_index) = self.pending.front() {
             let frame = frames.get(frame_index).ok_or_else(missing_display_frame)?;
-            if !wait && !frame.frame.is_settled() {
+            if !wait && !frame.frame.is_terminal() {
                 break;
             }
             frame.wait_settled()?;

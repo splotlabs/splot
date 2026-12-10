@@ -10,12 +10,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
-use parking_lot::{Condvar, Mutex, RwLock};
+use parking_lot::{Mutex, RwLock};
 
 use crate::error::ParallelError;
 use crate::scoped::ScopedTask;
 use crate::thread_count::ThreadCount;
-use crate::wake::{IdleWake, Line, WaitOutcome, on_worker_stack};
+use crate::wake::{IdleWake, Line, WaitOutcome, WaitSignal, on_worker_stack};
 
 thread_local! {
     static CURRENT_POOL: Cell<usize> = const { Cell::new(0) };
@@ -38,8 +38,7 @@ struct PoolJob {
     /// Remaining items for `Linear`, or `queued + executing` nodes for `Dag`.
     in_flight: Line<AtomicUsize>,
     done: AtomicBool,
-    done_lock: Mutex<()>,
-    done_cv: Condvar,
+    finished: WaitSignal,
 }
 
 impl PoolJob {
@@ -52,8 +51,7 @@ impl PoolJob {
             task,
             in_flight: Line(AtomicUsize::new(len)),
             done: AtomicBool::new(len == 0),
-            done_lock: Mutex::new(()),
-            done_cv: Condvar::new(),
+            finished: WaitSignal::default(),
         })
     }
 
@@ -67,8 +65,7 @@ impl PoolJob {
             task,
             in_flight: Line(AtomicUsize::new(count)),
             done: AtomicBool::new(count == 0),
-            done_lock: Mutex::new(()),
-            done_cv: Condvar::new(),
+            finished: WaitSignal::default(),
         })
     }
 
@@ -77,61 +74,85 @@ impl PoolJob {
         self.done.load(Ordering::Acquire)
     }
 
-    fn finish_one(&self, core: &PoolCore) {
-        if self.in_flight.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+    #[inline]
+    fn finish_n(&self, n: usize, core: &PoolCore) {
+        if n != 0 && self.in_flight.0.fetch_sub(n, Ordering::AcqRel) == n {
             self.done.store(true, Ordering::Release);
-            let lock = self.done_lock.lock();
-            self.done_cv.notify_all();
-            drop(lock);
-            core.notify_helpers();
+            self.finished.wake();
+            core.helpers.wake();
         }
     }
 
-    fn step(&self, core: &PoolCore) -> bool {
+    /// Drains items from this job under one `ScopedTask` lease until exhausted or `jobs_epoch` changes.
+    fn drain(&self, core: &PoolCore, seen_jobs_epoch: Option<u64>) -> bool {
         if self.is_done() {
             return false;
         }
         match &self.kind {
             JobKind::Linear { next, len } => {
-                let cur = next.0.load(Ordering::Relaxed);
-                if cur >= *len {
-                    return false;
-                }
-                let idx = next.0.fetch_add(1, Ordering::Relaxed);
-                if idx >= *len {
-                    return false;
-                }
-                if !self.task.run(idx) {
-                    loop {
-                        let skip = next.0.fetch_add(1, Ordering::Relaxed);
-                        if skip >= *len {
-                            break;
+                let mut local_done = 0usize;
+                let mut guard = self.task.enter();
+                while !self.is_done() {
+                    if let Some(expected) = seen_jobs_epoch
+                        && local_done > 0
+                        && core.jobs_epoch.0.load(Ordering::Relaxed) != expected
+                    {
+                        break;
+                    }
+                    let cur = next.0.load(Ordering::Relaxed);
+                    if cur >= *len {
+                        break;
+                    }
+                    let idx = next.0.fetch_add(1, Ordering::Relaxed);
+                    if idx >= *len {
+                        break;
+                    }
+                    local_done += 1;
+                    let ok = guard.as_ref().is_some_and(|g| g.call(idx));
+                    if !ok {
+                        guard = None;
+                        let skipped = next.0.fetch_max(*len, Ordering::AcqRel);
+                        if skipped < *len {
+                            local_done += *len - skipped;
                         }
-                        self.finish_one(core);
+                        break;
                     }
                 }
-                self.finish_one(core);
-                true
+                drop(guard);
+                self.finish_n(local_done, core);
+                local_done > 0
             }
             JobKind::Dag { queue, queued } => {
-                if queued.load(Ordering::Acquire) == 0 {
-                    return false;
-                }
-                let Some(node) = ({
-                    let mut q = queue.lock();
-                    let popped = q.pop_front();
-                    if popped.is_some() {
-                        queued.fetch_sub(1, Ordering::Release);
+                let mut ran = false;
+                let guard = self.task.enter();
+                while !self.is_done() {
+                    if let Some(expected) = seen_jobs_epoch
+                        && ran
+                        && core.jobs_epoch.0.load(Ordering::Relaxed) != expected
+                    {
+                        break;
                     }
-                    popped
-                }) else {
-                    return false;
-                };
-                if !self.task.panicked() {
-                    let _ = self.task.run(node);
+                    if queued.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                    let Some(node) = ({
+                        let mut q = queue.lock();
+                        let popped = q.pop_front();
+                        if popped.is_some() {
+                            queued.fetch_sub(1, Ordering::Release);
+                        }
+                        popped
+                    }) else {
+                        break;
+                    };
+                    ran = true;
+                    if let Some(g) = guard.as_ref() {
+                        let _ = g.call(node);
+                    }
+                    self.finish_n(1, core);
                 }
-                self.finish_one(core);
-                true
+                drop(guard);
+                ran
             }
         }
     }
@@ -145,34 +166,22 @@ impl PoolJob {
     }
 
     fn wait_done(&self) {
-        if self.is_done() {
-            return;
-        }
-        let mut lock = self.done_lock.lock();
-        while !self.is_done() {
-            self.done_cv.wait(&mut lock);
-        }
+        self.finished.wait_while(|| !self.is_done());
     }
 }
 
 struct PoolCore {
     wake: Arc<IdleWake>,
+    jobs_epoch: Line<AtomicU64>,
     jobs: RwLock<Vec<Arc<PoolJob>>>,
-    helper_lock: Mutex<()>,
-    helper_cv: Condvar,
+    helpers: WaitSignal,
 }
 
 impl PoolCore {
-    #[inline]
-    fn notify_helpers(&self) {
-        let lock = self.helper_lock.lock();
-        self.helper_cv.notify_all();
-        drop(lock);
-    }
-
-    fn step_any(&self) -> bool {
+    fn drain_any(&self) -> bool {
         let mut skip = 0usize;
         loop {
+            let epoch = self.jobs_epoch.0.load(Ordering::Acquire);
             let candidate = {
                 let jobs = self.jobs.read();
                 jobs.iter()
@@ -184,7 +193,7 @@ impl PoolCore {
             let Some(job) = candidate else {
                 return false;
             };
-            if job.step(self) {
+            if job.drain(self, Some(epoch)) {
                 return true;
             }
             skip += 1;
@@ -200,7 +209,7 @@ impl PoolCore {
             if from_wake {
                 self.wake.finish_transit();
             }
-            let ran = self.step_any();
+            let ran = self.drain_any();
             if from_wake {
                 self.wake.complete_baton(ran);
                 from_wake = false;
@@ -260,9 +269,9 @@ impl WorkerPool {
         let wake = Arc::new(IdleWake::new(threads.get()));
         let core = Arc::new(PoolCore {
             wake: Arc::clone(&wake),
+            jobs_epoch: Line(AtomicU64::new(1)),
             jobs: RwLock::new(Vec::with_capacity(4)),
-            helper_lock: Mutex::new(()),
-            helper_cv: Condvar::new(),
+            helpers: WaitSignal::default(),
         });
         let workers = wake.spawn_workers(threads.get(), "splot-worker", |index| {
             let core = Arc::clone(&core);
@@ -297,7 +306,7 @@ impl WorkerPool {
         }
         let core = &self.inner.core;
         core.jobs.write().push(Arc::clone(job));
-        core.notify_helpers();
+        core.jobs_epoch.0.fetch_add(1, Ordering::Release);
         let in_pool = self.is_pool_worker();
         let to_wake = if in_pool {
             wake_hint.saturating_sub(1)
@@ -306,29 +315,33 @@ impl WorkerPool {
         }
         .min(self.threads.get());
         core.wake.wake_many(to_wake);
+        core.helpers.wake();
         if in_pool {
             while !job.is_done() {
-                if job.step(core) || core.step_any() {
+                if job.drain(core, None) || core.drain_any() {
                     continue;
                 }
                 let seen = core.wake.epoch();
+                let seen_jobs = core.jobs_epoch.0.load(Ordering::Acquire);
                 let mut woke = false;
                 for _ in 0..32 {
                     std::hint::spin_loop();
-                    if job.is_done() || core.wake.epoch() != seen {
+                    if job.is_done()
+                        || core.wake.epoch() != seen
+                        || core.jobs_epoch.0.load(Ordering::Acquire) != seen_jobs
+                    {
                         woke = true;
                         break;
                     }
                 }
-                if woke || job.step(core) || core.step_any() {
+                if woke || job.drain(core, None) || core.drain_any() {
                     continue;
                 }
-                let mut lock = core.helper_lock.lock();
-                if !job.is_done() && core.wake.epoch() == seen {
-                    let _ = core
-                        .helper_cv
-                        .wait_for(&mut lock, core::time::Duration::from_micros(50));
-                }
+                core.helpers.wait_once_if(|| {
+                    !job.is_done()
+                        && core.wake.epoch() == seen
+                        && core.jobs_epoch.0.load(Ordering::Acquire) == seen_jobs
+                });
             }
         } else {
             job.wait_done();
@@ -337,7 +350,8 @@ impl WorkerPool {
         core.jobs
             .write()
             .retain(|entry| !core::ptr::eq(Arc::as_ptr(entry), ptr));
-        core.notify_helpers();
+        core.jobs_epoch.0.fetch_add(1, Ordering::Release);
+        core.helpers.wake();
     }
 
     /// Runs `f` on a worker-sized stack owned by this pool.
@@ -597,7 +611,7 @@ impl WorkerPool {
                 }
                 if spawned > 0 {
                     self.inner.core.wake.wake_many(spawned);
-                    self.inner.core.notify_helpers();
+                    self.inner.core.helpers.wake();
                 }
                 if !stopped.load(Ordering::Acquire)
                     && let Err(err) = after_node()

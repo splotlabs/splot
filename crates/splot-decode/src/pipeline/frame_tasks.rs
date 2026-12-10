@@ -592,7 +592,7 @@ impl<T: SplitSample> SplitFrame<T> {
     }
 
     fn frontier_ready(&self, row: usize) -> bool {
-        row < self.closed_rows.load(Ordering::Acquire)
+        row < self.closed_rows.load(Ordering::SeqCst)
             && (row + 1 < self.stages[FRONTIER].rows() || self.attached.load(Ordering::SeqCst))
     }
 
@@ -638,7 +638,7 @@ impl<T: SplitSample> SplitFrame<T> {
             false
         };
         self.closed_rows
-            .fetch_max(progress.frontier_rows.end, Ordering::AcqRel);
+            .fetch_max(progress.frontier_rows.end, Ordering::SeqCst);
         if oldest_advanced
             || (live_before >= self.parse_budget && self.buffers.live_units() < self.parse_budget)
         {
@@ -771,12 +771,22 @@ impl<T: SplitSample> SplitFrame<T> {
         }) {
             return Some(claim(PREPARE, row));
         }
-        if let Some(next) = self.claim_attach() {
-            return Some(next);
+        if let Some(row) = self.stages[ATTACH].claim(|_| {
+            self.parse_done.load(Ordering::SeqCst)
+                && self.prepared.load(Ordering::SeqCst)
+                && self
+                    .entropy
+                    .get()
+                    .is_none_or(inter::EntropyDependencies::ccso_settled)
+        }) {
+            return Some(claim(ATTACH, row));
         }
         let recon = self.recon.get()?;
-        if let Some(next) = self.claim_project(recon) {
-            return Some(next);
+        if let Some(row) = self
+            .project
+            .claim(|band| band <= self.stages[RESOLVE].next() + 1 && recon.resolve_ready(band))
+        {
+            return Some(claim(PROJECT, row));
         }
         if let Some(row) = self.stages[RESOLVE].claim(|band| self.resolve_ready(band)) {
             return Some(claim(RESOLVE, row));
@@ -793,43 +803,17 @@ impl<T: SplitSample> SplitFrame<T> {
         if let Some(row) = self.claim_precompute(recon) {
             return Some(claim(PRECOMPUTE, row));
         }
-        self.claim_output()
-    }
-
-    fn done(&self) -> bool {
-        self.failed.load(Ordering::Acquire) || self.stages[OUTPUT].is_finished()
-    }
-
-    fn claim_attach(&self) -> Option<Claim> {
-        self.stages[ATTACH]
-            .claim(|_| {
-                self.parse_done.load(Ordering::SeqCst)
-                    && self.prepared.load(Ordering::SeqCst)
-                    && self
-                        .entropy
-                        .get()
-                        .is_none_or(inter::EntropyDependencies::ccso_settled)
-            })
-            .map(|row| Claim { stage: ATTACH, row })
-    }
-
-    fn claim_project(&self, recon: &ScheduledTileRecon<T>) -> Option<Claim> {
-        self.project
-            .claim(|band| band <= self.stages[RESOLVE].next() + 1 && recon.resolve_ready(band))
-            .map(|row| Claim {
-                stage: PROJECT,
-                row,
-            })
-    }
-
-    fn claim_output(&self) -> Option<Claim> {
         self.stages[OUTPUT]
             .claim(|_| {
                 self.output_ready.load(Ordering::Acquire)
                     && self.stages[FRONTIER].is_finished()
                     && self.filter.is_finished()
             })
-            .map(|row| Claim { stage: OUTPUT, row })
+            .map(|row| claim(OUTPUT, row))
+    }
+
+    fn done(&self) -> bool {
+        self.failed.load(Ordering::Acquire) || self.stages[OUTPUT].is_finished()
     }
 
     fn run_with_backend(&self, backend: SimdBackend, mut claim: Claim, worker: usize) {
@@ -873,38 +857,20 @@ impl<T: SplitSample> SplitFrame<T> {
                 }
                 _ => self.output().map(|()| true),
             };
-            let completed = match outcome {
-                Ok(done) => done,
-                Err(error) => {
-                    match claim.stage {
-                        PRECOMPUTE => self.precompute.finish(claim.row),
-                        TILE => self.tiles.finish(claim.row),
-                        PROJECT => self.project.finish(claim.row),
-                        FILTER => self.filter.finish(),
-                        stage => self.stages[stage].finish(claim.row),
-                    }
-                    self.fail(error);
-                    break;
-                }
-            };
+            let completed = matches!(outcome, Ok(true));
+            let finish_stage = !matches!(outcome, Ok(false));
             match claim.stage {
                 PRECOMPUTE => self.precompute.finish(claim.row),
-                TILE => {
-                    if completed {
-                        self.tiles.finish(claim.row);
-                    } else {
-                        self.tiles.retry(claim.row);
-                    }
-                }
+                TILE if finish_stage => self.tiles.finish(claim.row),
+                TILE => self.tiles.retry(claim.row),
                 PROJECT => self.project.finish(claim.row),
                 FILTER => self.filter.finish(),
-                stage => {
-                    if completed {
-                        self.stages[stage].finish(claim.row);
-                    } else {
-                        self.stages[stage].retry(claim.row);
-                    }
-                }
+                stage if finish_stage => self.stages[stage].finish(claim.row),
+                stage => self.stages[stage].retry(claim.row),
+            }
+            if let Err(error) = outcome {
+                self.fail(error);
+                break;
             }
             if !completed {
                 let ready_again = match claim.stage {
@@ -966,17 +932,10 @@ impl<T: SplitSample> SplitFrame<T> {
                     }),
                 _ => None,
             };
-            let wake_others = if next.is_some() {
-                match claim.stage {
-                    PRECOMPUTE => unlocked,
-                    PROJECT | RESOLVE | FRONTIER => unlocked.saturating_sub(1),
-                    COMMIT => usize::from(self.precompute.is_done(claim.row + 1)),
-                    _ => 0,
-                }
-            } else if claim.stage == COMMIT {
-                usize::from(self.precompute.is_done(claim.row + 1))
-            } else {
-                unlocked
+            let wake_others = match (claim.stage, next.is_some()) {
+                (PROJECT | RESOLVE, true) => unlocked.saturating_sub(1),
+                (COMMIT, _) => usize::from(self.precompute.is_done(claim.row + 1)),
+                _ => unlocked,
             };
             if wake_others > 0 {
                 self.wake.notify_many(wake_others);

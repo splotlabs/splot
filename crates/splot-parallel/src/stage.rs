@@ -347,8 +347,9 @@ impl ParallelStage {
         if done_words[w].load(Ordering::Acquire) & mask != 0 {
             return;
         }
-        if pending_words[w].fetch_or(mask, Ordering::SeqCst) & mask == 0 {
-            self.claims.0.count.fetch_add(1, Ordering::SeqCst);
+        self.claims.0.count.fetch_add(1, Ordering::SeqCst);
+        if pending_words[w].fetch_or(mask, Ordering::SeqCst) & mask != 0 {
+            self.claims.0.count.fetch_sub(1, Ordering::SeqCst);
         }
     }
 

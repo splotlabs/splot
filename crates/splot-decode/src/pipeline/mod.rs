@@ -263,7 +263,7 @@ pub(in crate::pipeline) fn reclaim_unowned_frames_with(
         if retention.retains(frame_index)
             || emission.holds(frame_index)
             || ring.holds(frame_index)
-            || !frame.frame.is_settled()
+            || !frame.frame.is_terminal()
             || !frame.frame.is_sole_handle()
         {
             continue;

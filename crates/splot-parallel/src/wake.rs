@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Shared cache-line padding, 16 MiB thread spawners, and multi-worker idle bitmask wakeup.
+//! Shared cache-line padding, 16 MiB thread spawners, wait signals, and multi-worker idle bitmask wakeup.
 
 use core::num::NonZeroUsize;
 use std::cell::{Cell, RefCell};
 use std::panic::resume_unwind;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, OnceLock};
 use std::thread::{JoinHandle, Thread};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::error::ParallelError;
 
@@ -20,18 +20,75 @@ pub(crate) const WORKER_STACK_SIZE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_SPIN_TRIES: usize = 16;
 const INLINE_UNPARK_BATCH: usize = 16;
 
+const COUNT_MASK: u64 = (1u64 << 20) - 1;
+
+#[inline]
+const fn pack_counts(parked: usize, in_transit: usize, baton: usize) -> u64 {
+    let p = (parked as u64) & COUNT_MASK;
+    let t = (in_transit as u64) & COUNT_MASK;
+    let b = (baton as u64) & COUNT_MASK;
+    p | (t << 20) | (b << 40)
+}
+
+#[inline]
+const fn unpack_counts(bits: u64) -> (usize, usize, usize) {
+    (
+        (bits & COUNT_MASK) as usize,
+        ((bits >> 20) & COUNT_MASK) as usize,
+        ((bits >> 40) & COUNT_MASK) as usize,
+    )
+}
+
 /// Pads `T` to its own 128-byte cache line so neighbour writes do not invalidate it across cores.
 #[derive(Debug, Default)]
 #[repr(align(128))]
 pub(crate) struct Line<T>(pub(crate) T);
 
-pub(crate) trait BoundWaker: Send + Sync {
-    fn wake_on_publish(&self);
+/// Condvar signal with an atomic parked-waiter fast path so uncontended wakes take no lock.
+#[derive(Debug, Default)]
+pub(crate) struct WaitSignal {
+    parked: AtomicUsize,
+    lock: Mutex<()>,
+    changed: Condvar,
+}
+
+impl WaitSignal {
+    #[inline]
+    pub(crate) fn wake(&self) {
+        fence(Ordering::SeqCst);
+        if self.parked.load(Ordering::SeqCst) != 0 {
+            let lock = self.lock.lock();
+            self.changed.notify_all();
+            drop(lock);
+        }
+    }
+
+    pub(crate) fn wait_while(&self, mut should_wait: impl FnMut() -> bool) {
+        while should_wait() {
+            self.wait_once_if(&mut should_wait);
+        }
+    }
+
+    pub(crate) fn wait_once_if(&self, should_wait: impl FnOnce() -> bool) {
+        let mut lock = self.lock.lock();
+        self.parked.fetch_add(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        if should_wait() {
+            self.changed.wait(&mut lock);
+        }
+        self.parked.fetch_sub(1, Ordering::Release);
+        drop(lock);
+    }
+}
+
+pub(crate) trait WakeTarget: Send + Sync {
+    fn wake_workers(&self, count: usize);
+    fn wake_driver(&self);
 }
 
 thread_local! {
     static HAS_WORKER_STACK: Cell<bool> = const { Cell::new(false) };
-    static BOUND_WAKE: RefCell<Option<(usize, Arc<dyn BoundWaker>)>> = const { RefCell::new(None) };
+    static BOUND_WAKE: RefCell<Option<(usize, Arc<dyn WakeTarget>)>> = const { RefCell::new(None) };
 }
 
 /// Whether the current thread runs on a worker-sized stack.
@@ -109,6 +166,16 @@ struct WakeState {
     baton: usize,
 }
 
+impl WakeState {
+    #[inline]
+    fn publish(&self, mirror: &AtomicU64) {
+        mirror.store(
+            pack_counts(self.parked, self.in_transit, self.baton),
+            Ordering::SeqCst,
+        );
+    }
+}
+
 struct StartingWorkers<'a> {
     wake: &'a IdleWake,
     workers: Vec<JoinHandle<()>>,
@@ -126,7 +193,7 @@ impl Drop for StartingWorkers<'_> {
 #[derive(Debug)]
 pub(crate) struct IdleWake {
     work_epoch: Line<AtomicU64>,
-    parked_mirror: Line<AtomicUsize>,
+    counts_mirror: Line<AtomicU64>,
     shutdown: Line<AtomicBool>,
     state: Line<Mutex<WakeState>>,
     spin_tries: usize,
@@ -151,7 +218,7 @@ impl IdleWake {
         };
         Self {
             work_epoch: Line(AtomicU64::new(1)),
-            parked_mirror: Line(AtomicUsize::new(0)),
+            counts_mirror: Line(AtomicU64::new(0)),
             shutdown: Line(AtomicBool::new(false)),
             state: Line(Mutex::new(WakeState {
                 idle: vec![0u64; workers.div_ceil(64)].into_boxed_slice(),
@@ -165,7 +232,7 @@ impl IdleWake {
         }
     }
 
-    /// Spawns `threads` worker threads named `{prefix}-{index}`, stopping and joining already-started workers if any spawn fails or panics.
+    /// Spawns `threads` worker threads named `{prefix}-{index}`, stopping already-started workers if any spawn fails or panics.
     pub(crate) fn spawn_workers(
         &self,
         threads: usize,
@@ -202,30 +269,27 @@ impl IdleWake {
         self.shutdown.0.load(Ordering::Acquire)
     }
 
+    /// Bumps `work_epoch` and returns how many parked workers can accept pre-claimed jobs beyond `in_transit`.
     #[inline]
-    pub(crate) fn check_publish_wake(&self) -> bool {
+    pub(crate) fn wake_budget(&self, count: usize) -> usize {
+        if count == 0 {
+            return 0;
+        }
         self.work_epoch.0.fetch_add(1, Ordering::SeqCst);
-        if self.parked_mirror.0.load(Ordering::SeqCst) == 0 {
-            return false;
+        let (parked, _, _) = unpack_counts(self.counts_mirror.0.load(Ordering::SeqCst));
+        if parked == 0 {
+            return 0;
         }
         let mut st = self.state.0.lock();
         if st.parked == 0 {
-            return false;
+            return 0;
         }
-        if st.in_transit > 0 {
+        if count <= st.in_transit {
             st.baton = (st.baton + 1).min(st.parked);
-            return false;
+            st.publish(&self.counts_mirror.0);
+            return 0;
         }
-        true
-    }
-
-    #[inline]
-    pub(crate) fn can_cascade(&self) -> bool {
-        if self.parked_mirror.0.load(Ordering::Acquire) == 0 {
-            return false;
-        }
-        let st = self.state.0.lock();
-        st.parked > 0 && st.in_transit == 0
+        (count - st.in_transit).min(st.parked)
     }
 
     /// Signals new work and unparks up to `count` additional parked workers beyond those already in transit.
@@ -235,7 +299,8 @@ impl IdleWake {
             return;
         }
         self.work_epoch.0.fetch_add(1, Ordering::SeqCst);
-        if self.parked_mirror.0.load(Ordering::SeqCst) == 0 {
+        let (parked, _, _) = unpack_counts(self.counts_mirror.0.load(Ordering::SeqCst));
+        if parked == 0 {
             return;
         }
         self.wake_slow(count);
@@ -253,13 +318,14 @@ impl IdleWake {
             }
             if count <= st.in_transit {
                 st.baton = (st.baton + 1).min(st.parked);
+                st.publish(&self.counts_mirror.0);
                 return;
             }
             let need = (count - st.in_transit).min(st.parked);
             Self::claim_idle_locked(
                 &mut st,
                 &self.tickets,
-                &self.parked_mirror.0,
+                &self.counts_mirror.0,
                 need,
                 &mut inline,
                 &mut inline_len,
@@ -273,42 +339,43 @@ impl IdleWake {
     pub(crate) fn finish_transit(&self) {
         let mut st = self.state.0.lock();
         st.in_transit = st.in_transit.saturating_sub(1);
+        st.publish(&self.counts_mirror.0);
     }
 
+    /// Drains any pending baton count without unparking so a pre-claiming scheduler can probe first.
+    #[inline]
+    pub(crate) fn take_baton(&self, claimed_work: bool) -> usize {
+        let (_, _, baton) = unpack_counts(self.counts_mirror.0.load(Ordering::Acquire));
+        if baton == 0 {
+            return 0;
+        }
+        let mut st = self.state.0.lock();
+        if claimed_work {
+            let extra = core::mem::replace(&mut st.baton, 0);
+            st.publish(&self.counts_mirror.0);
+            extra.min(st.parked)
+        } else {
+            if st.in_transit == 0 && st.baton != 0 {
+                st.baton = 0;
+                st.publish(&self.counts_mirror.0);
+            }
+            0
+        }
+    }
+
+    /// Completes a woken worker's baton handoff by unparking queued baton count directly.
     #[inline]
     pub(crate) fn complete_baton(&self, claimed_work: bool) {
-        let mut inline = [0usize; INLINE_UNPARK_BATCH];
-        let mut inline_len = 0usize;
-        let mut overflow = Vec::new();
-        {
-            let mut st = self.state.0.lock();
-            if claimed_work {
-                let extra = core::mem::replace(&mut st.baton, 0);
-                let need = extra.min(st.parked);
-                if need > 0 {
-                    Self::claim_idle_locked(
-                        &mut st,
-                        &self.tickets,
-                        &self.parked_mirror.0,
-                        need,
-                        &mut inline,
-                        &mut inline_len,
-                        &mut overflow,
-                    );
-                }
-            } else if st.in_transit == 0 {
-                st.baton = 0;
-            }
-        }
-        if inline_len > 0 {
-            self.unpark_indices(&inline[..inline_len], &overflow);
+        let extra = self.take_baton(claimed_work);
+        if extra > 0 {
+            self.wake_slow(extra);
         }
     }
 
     fn claim_idle_locked(
         st: &mut WakeState,
         tickets: &[AtomicBool],
-        mirror: &AtomicUsize,
+        mirror: &AtomicU64,
         mut count: usize,
         inline: &mut [usize; INLINE_UNPARK_BATCH],
         inline_len: &mut usize,
@@ -345,7 +412,7 @@ impl IdleWake {
         }
         st.parked -= woken;
         st.in_transit += woken;
-        mirror.store(st.parked, Ordering::SeqCst);
+        st.publish(mirror);
     }
 
     fn unpark_indices(&self, inline: &[usize], overflow: &[usize]) {
@@ -384,12 +451,12 @@ impl IdleWake {
                 return WaitOutcome::Shutdown;
             }
             st.parked += 1;
-            self.parked_mirror.0.store(st.parked, Ordering::SeqCst);
+            st.publish(&self.counts_mirror.0);
             if self.work_epoch.0.load(Ordering::SeqCst) != seen
                 || self.shutdown.0.load(Ordering::SeqCst)
             {
                 st.parked -= 1;
-                self.parked_mirror.0.store(st.parked, Ordering::SeqCst);
+                st.publish(&self.counts_mirror.0);
                 return if self.is_shutdown() {
                     WaitOutcome::Shutdown
                 } else {
@@ -408,11 +475,11 @@ impl IdleWake {
                         *word &= !bit;
                     }
                     st.parked = st.parked.saturating_sub(1);
-                    self.parked_mirror.0.store(st.parked, Ordering::SeqCst);
                     ticket.store(false, Ordering::Release);
                 } else {
                     st.in_transit = st.in_transit.saturating_sub(1);
                 }
+                st.publish(&self.counts_mirror.0);
                 return WaitOutcome::Shutdown;
             }
             std::thread::park();
@@ -445,7 +512,7 @@ impl IdleWake {
             st.parked = st.parked.saturating_sub(cleared);
             st.in_transit += cleared;
             st.baton = 0;
-            self.parked_mirror.0.store(st.parked, Ordering::SeqCst);
+            st.publish(&self.counts_mirror.0);
         }
         for handle in handles {
             handle.thread().unpark();
@@ -476,11 +543,11 @@ fn take_lowest_bits(bits: u64, count: usize) -> u64 {
     taken
 }
 
-pub(crate) fn bind_waker<T: BoundWaker + 'static>(core: &Arc<T>) {
+pub(crate) fn bind_waker<T: WakeTarget + 'static>(core: &Arc<T>) {
     let id = Arc::as_ptr(core).addr();
     BOUND_WAKE.with_borrow_mut(|slot| {
         if slot.as_ref().is_none_or(|(held_id, _)| *held_id != id) {
-            let waker: Arc<dyn BoundWaker> = Arc::clone(core) as Arc<dyn BoundWaker>;
+            let waker: Arc<dyn WakeTarget> = Arc::clone(core) as Arc<dyn WakeTarget>;
             *slot = Some((id, waker));
         }
     });
@@ -493,7 +560,7 @@ pub(crate) fn wake_bound_one() {
     }
     BOUND_WAKE.with_borrow(|slot| {
         if let Some((_, waker)) = slot {
-            waker.wake_on_publish();
+            waker.wake_workers(1);
         }
     });
 }
