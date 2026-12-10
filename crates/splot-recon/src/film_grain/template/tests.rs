@@ -126,7 +126,7 @@ pub(in crate::film_grain) fn scalar_templates(
     }
 }
 
-fn build_model(
+pub(in crate::film_grain) fn build_model(
     rng: &mut TestRng,
     lag: u8,
     pts: [bool; 3],
