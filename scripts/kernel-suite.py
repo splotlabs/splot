@@ -11,6 +11,8 @@ import re
 import subprocess
 import sys
 
+from kernel_records import records as kernel_records
+
 
 SUITES = {
     "splot_core": "kernel_timing_",
@@ -39,14 +41,37 @@ def executables(records, suites):
     return found
 
 
+def test_output(binary, target, test, env, root, exact_test):
+    cmd = [binary, test, "--ignored", "--nocapture", "--test-threads=1"]
+    if exact_test:
+        cmd.append("--exact")
+    result = subprocess.run(cmd, cwd=root, env=env, text=True, stdout=subprocess.PIPE)
+    if result.returncode:
+        raise SystemExit(result.stdout or f"{binary} exited with status {result.returncode}")
+    if re.search(r"^running 0 tests$", result.stdout, re.MULTILINE):
+        raise SystemExit(f"{target}: no ignored tests matched {test!r}")
+    return result.stdout
+
+
+def run_suite(binary, target, test, env, root, *, exact_test=False):
+    stdout = test_output(binary, target, test, env, root, exact_test)
+    return kernel_records(stdout, suite=target, test=test if exact_test else None)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("list", "smoke", "screen", "time"))
+    parser.add_argument("mode", choices=("list", "smoke", "screen", "time", "verify"))
     parser.add_argument("--suite", choices=SUITES, help="build and run only this suite")
     parser.add_argument("--case", default="", help="select case labels containing this text")
     parser.add_argument("--profile", default="release", help="Cargo profile when building the suites")
     parser.add_argument("--binaries", action="store_true", help="also print the executable paths")
+    parser.add_argument("--json", action="store_true", help="print one JSON record per case")
+    parser.add_argument("--exact", action="store_true", help="match the complete case selector")
     args = parser.parse_args()
+    if args.exact and not args.case:
+        parser.error("--exact requires --case")
+    if args.mode == "verify" and not args.exact:
+        parser.error("verify requires --exact and --case")
     root = Path(__file__).resolve().parents[1]
     suites = {args.suite: SUITES[args.suite]} if args.suite else SUITES
     command = ["cargo", "test", "--no-run", "--locked", "--profile", args.profile,
@@ -62,9 +87,14 @@ def main():
     records = subprocess.check_output(command, cwd=root, text=True)
     binaries = executables(records, suites)
     env = {**os.environ, "SPLOT_KERNEL": args.case}
-    for key in ("SPLOT_KERNEL_LIST", "SPLOT_KERNEL_SMOKE", "SPLOT_KERNEL_SCREEN", "SPLOT_KERNEL_CALLS"):
+    for key in ("SPLOT_KERNEL_LIST", "SPLOT_KERNEL_SMOKE", "SPLOT_KERNEL_SCREEN", "SPLOT_KERNEL_CALLS",
+                "SPLOT_KERNEL_JSON", "SPLOT_KERNEL_VERIFY", "SPLOT_KERNEL_EXACT"):
         env.pop(key, None)
-    if args.mode in ("list", "smoke", "screen"):
+    if args.json or args.mode == "verify":
+        env["SPLOT_KERNEL_JSON"] = "1"
+    if args.exact:
+        env["SPLOT_KERNEL_EXACT"] = "1"
+    if args.mode in ("list", "smoke", "screen", "verify"):
         env["SPLOT_KERNEL_" + args.mode.upper()] = "1"
     env.setdefault("RUST_MIN_STACK", "16777216")
     labels = set()
@@ -72,19 +102,20 @@ def main():
         binary = binaries[target]
         if args.binaries:
             print(f"{target}\t{binary}", file=sys.stderr)
-        cmd = [binary, test, "--ignored", "--nocapture", "--test-threads=1"]
-        result = subprocess.run(cmd, cwd=root, env=env, text=True, stdout=subprocess.PIPE)
-        if result.returncode:
-            raise SystemExit(result.stdout or f"{binary} exited with status {result.returncode}")
-        if re.search(r"^running 0 tests$", result.stdout, re.MULTILINE):
-            raise SystemExit(f"{target}: no ignored tests matched {test!r}")
+        if args.json or args.mode == "verify":
+            rows = run_suite(binary, target, test, env, root)
+            cases = ((row["selector"], json.dumps(row) if args.json
+                      else f"{target}\t{row['selector']}\tparity passed") for row in rows)
+        else:
+            stdout = test_output(binary, target, test, env, root, False)
+            matches = re.findall(r"(\S+)\t(kernel case|smoke passed|[0-9.]+ ns/call[^\n]*)", stdout)
+            cases = ((selector, f"{target}\t{selector}\t{value}") for selector, value in matches)
         previous_count = len(labels)
-        for match in re.finditer(r"(\S+)\t(kernel case|smoke passed|[0-9.]+ ns/call[^\n]*)", result.stdout):
-            label, value = match.groups()
-            if label in labels:
-                raise SystemExit(f"Duplicate kernel label: {label}")
-            labels.add(label)
-            print(f"{target}\t{label}\t{value}", flush=True)
+        for selector, output in cases:
+            if selector in labels:
+                raise SystemExit(f"Duplicate kernel label: {selector}")
+            labels.add(selector)
+            print(output, flush=True)
         if not args.case and len(labels) == previous_count:
             raise SystemExit(f"{target}: no kernel labels reported")
     if not labels:

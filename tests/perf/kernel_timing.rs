@@ -3,35 +3,123 @@
 
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
-pub fn measure(label: &str, mut run: impl FnMut()) {
+pub struct Fixture<'a> {
+    pub workload_id: &'a str,
+    pub descriptor: &'a str,
+    pub input_fingerprint: u64,
+    pub requested_policy: &'a str,
+    pub resolved_backend: &'a str,
+    pub implementation: &'a str,
+    pub production_dispatch: bool,
+}
+
+pub fn fingerprint(bytes: impl IntoIterator<Item = u8>) -> u64 {
+    bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+#[test]
+fn fixture_fingerprint_uses_fnv1a64() {
+    assert_eq!(fingerprint(*b"hello"), 0xa430_d846_80aa_bd0b);
+}
+
+fn record(label: &str, fixture: Option<&Fixture<'_>>, mode: &str, result: &str) {
+    let suite = env!("CARGO_CRATE_NAME");
+    let metadata = fixture.map_or_else(
+        || "\t\t\tunknown\tunknown\tunknown\t".to_string(),
+        |f| {
+            assert!(
+                !f.descriptor.contains(['\t', '\n', '\r']),
+                "Use a single JSON line for the descriptor of {label}"
+            );
+            format!(
+                "{}\t{}\tfnv1a64:{:016x}\t{}\t{}\t{}\t{}",
+                f.workload_id,
+                f.descriptor,
+                f.input_fingerprint,
+                f.requested_policy,
+                f.resolved_backend,
+                f.implementation,
+                f.production_dispatch
+            )
+        },
+    );
+    println!("SPLOT_KERNEL_RECORD\t{suite}\t{label}\t{metadata}\t{mode}\t{result}");
+}
+
+pub fn selected_case(label: &str) -> bool {
     let filter = std::env::var("SPLOT_KERNEL").unwrap_or_default();
+    if std::env::var_os("SPLOT_KERNEL_EXACT").is_some()
+        || std::env::var_os("SPLOT_KERNEL_CALLS").is_some()
+    {
+        label == filter
+    } else {
+        label.contains(&filter)
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "This test module also builds in suites without a fixture oracle."
+)]
+pub fn verify_case(label: &str, fixture: &Fixture<'_>, verify: impl FnOnce()) -> bool {
+    if std::env::var_os("SPLOT_KERNEL_VERIFY").is_none() || !selected_case(label) {
+        return false;
+    }
+    assert!(
+        std::env::var_os("SPLOT_KERNEL_JSON").is_some()
+            && std::env::var_os("SPLOT_KERNEL_EXACT").is_some(),
+        "Verification requires the exact selector and machine output"
+    );
+    verify();
+    record(label, Some(fixture), "verify", "");
+    true
+}
+
+pub fn measure(label: &str, run: impl FnMut()) {
+    measure_case(label, None, run);
+}
+
+pub fn measure_case(label: &str, fixture: Option<&Fixture<'_>>, mut run: impl FnMut()) {
+    if !selected_case(label) {
+        return;
+    }
+    let machine = std::env::var_os("SPLOT_KERNEL_JSON").is_some();
     if std::env::var_os("SPLOT_KERNEL_LIST").is_some() {
-        if label.contains(&filter) {
+        if machine {
+            record(label, fixture, "list", "");
+        } else {
             println!("{label}\tkernel case");
         }
         return;
     }
+    assert!(
+        std::env::var_os("SPLOT_KERNEL_VERIFY").is_none(),
+        "The fixture {label} has no parity check"
+    );
     if let Ok(value) = std::env::var("SPLOT_KERNEL_CALLS") {
-        if label != filter {
-            return;
-        }
         let count: u32 = value
             .parse()
-            .expect("SPLOT_KERNEL_CALLS must be a positive u32");
+            .expect("Specify a positive u32 in SPLOT_KERNEL_CALLS");
         assert!(count > 0, "SPLOT_KERNEL_CALLS must be positive");
         for _ in 0..count {
             run();
         }
-        println!("{label}\tfixed calls");
-        return;
-    }
-    if !label.contains(&filter) {
+        if machine {
+            record(label, fixture, "fixed", &count.to_string());
+        } else {
+            println!("{label}\tfixed calls");
+        }
         return;
     }
     if std::env::var_os("SPLOT_KERNEL_SMOKE").is_some() {
         run();
-        println!("{label}\tsmoke passed");
+        if machine {
+            record(label, fixture, "smoke", "");
+        } else {
+            println!("{label}\tsmoke passed");
+        }
         return;
     }
     let mut batch = |count| {
@@ -41,7 +129,8 @@ pub fn measure(label: &str, mut run: impl FnMut()) {
         }
         start.elapsed()
     };
-    let (batch_time, warmup_time) = if std::env::var_os("SPLOT_KERNEL_SCREEN").is_some() {
+    let screen = std::env::var_os("SPLOT_KERNEL_SCREEN").is_some();
+    let (batch_time, warmup_time) = if screen {
         (Duration::from_micros(100), Duration::from_millis(1))
     } else {
         (Duration::from_millis(5), Duration::from_millis(30))
@@ -54,13 +143,21 @@ pub fn measure(label: &str, mut run: impl FnMut()) {
     while warmup.elapsed() < warmup_time {
         batch(count);
     }
-    let mut samples = [0.0; 9];
-    for sample in &mut samples {
-        *sample = batch(count).as_secs_f64() * 1e9 / f64::from(count);
+    let samples: [Duration; 9] = std::array::from_fn(|_| batch(count));
+    if machine {
+        let nanos = samples.map(|sample| sample.as_nanos());
+        record(
+            label,
+            fixture,
+            if screen { "screen" } else { "time" },
+            &format!("{count}\t{nanos:?}"),
+        );
+    } else {
+        let mut samples = samples.map(|sample| sample.as_secs_f64() * 1e9 / f64::from(count));
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "{label}\t{:.2} ns/call\t[{:.2}, {:.2}]\t{count} calls/batch",
+            samples[4], samples[0], samples[8]
+        );
     }
-    samples.sort_by(f64::total_cmp);
-    println!(
-        "{label}\t{:.2} ns/call\t[{:.2}, {:.2}]\t{count} calls/batch",
-        samples[4], samples[0], samples[8]
-    );
 }
