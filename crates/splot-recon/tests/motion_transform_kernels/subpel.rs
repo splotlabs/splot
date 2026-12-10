@@ -14,6 +14,18 @@ pub(super) fn implementation(route: Option<SubpelRoute>) -> String {
     format!("{}/{}", route.implementation(), route.source_window())
 }
 
+pub(super) fn routes(paths: &[SubpelRoute]) -> String {
+    assert!(
+        !paths.is_empty(),
+        "The interpolation fixture must execute a kernel"
+    );
+    paths
+        .iter()
+        .map(|&route| implementation(Some(route)))
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 fn geometry(p: &SubpelPredictParams) -> String {
     format!(
         r#"{{"filter":"{:?}","shape":[{},{}],"start_q10":[{},{}],"step_q10":[{},{}],"bounds":[{},{},{},{}]}}"#,
@@ -291,7 +303,14 @@ pub(super) fn square<T: ReconSample + Eq + Debug>(
                 T::try_from_u16(GUARD).unwrap(),
                 &expected,
                 &[],
-                |_| String::from("unknown"),
+                |out| {
+                    let (written, paths) = subpel_predict_block_compound_pair_route_with(
+                        backend, view, &a, view, &b, weight, out, size,
+                    )
+                    .unwrap();
+                    assert!(written);
+                    routes(&paths)
+                },
                 |out| {
                     assert!(
                         subpel_predict_block_compound_average_fast_validated_strided_into_with(
@@ -512,52 +531,105 @@ pub(super) fn cells<T: ReconSample + Eq + Debug>(
     params: [&SubpelPredictParams; 2],
 ) {
     let source = Source::new(backend, pixels, view);
-    for size in [4, 8] {
-        let label = format!("subpel/{}/cells{size}-four", depth.bits());
+    for (size, paired) in [(4, false), (8, false), (8, true)] {
+        let case = if paired { "paired-partial" } else { "four" };
+        let label = format!("subpel/{}/cells{size}-{case}", depth.bits());
         if !selected_case(&label) {
             continue;
         }
-        let [a, b] = params.map(|p| SubpelPredictParams {
-            interp: InterpolationFilter::EightTap,
-            w: size,
-            h: size,
-            ..*p
-        });
+        let side = size * 2;
+        let area = side * side;
+        let guard = T::try_from_u16(GUARD).unwrap();
+        let mut output = [vec![guard; area + 2], vec![guard; area + 2]];
+        let mut expected = output.clone();
+        let positions = [[0, 0], [0, size], [size, 0], [size, size]];
         let mut cells = CompoundCells::default();
-        for row in [0, size] {
-            for col in [0, size] {
-                assert!(cells.push(
-                    [row, col],
-                    [a, b].map(|p| ([p.start_x, p.start_y], [0, 0, 63, 63]))
-                ));
+        let mut inputs = Vec::new();
+        for (index, [row, col]) in positions.into_iter().enumerate() {
+            let pair = params.map(|p| SubpelPredictParams {
+                interp: InterpolationFilter::EightTap,
+                w: size,
+                h: size,
+                start_x: p.start_x + if paired { index as i32 * 320 } else { 0 },
+                ..*p
+            });
+            assert!(cells.push(
+                [row, col],
+                pair.map(|p| ([p.start_x, p.start_y], [0, 0, 63, 63]))
+            ));
+            inputs.extend(pair.iter().map(geometry));
+            let samples = source.blend(&pair[0], &pair[1], 8);
+            for (p, plane) in expected.iter_mut().enumerate() {
+                if p == 1 && (!paired || row != 0) {
+                    continue;
+                }
+                for (y, line) in samples.chunks_exact(size).enumerate() {
+                    let at = 1 + (row + y) * side + col;
+                    plane[at..at + size].copy_from_slice(line);
+                }
             }
         }
-        let cell = source.blend(&a, &b, 8);
-        let side = size * 2;
-        let expected: Vec<_> = (0..side * side)
-            .map(|i| cell[(i / side % size) * size + i % size])
-            .collect();
+        let descriptor = format!(
+            r#"{{"version":1,"operation":"compound-cells","bit_depth":{},"source_shape":[64,64],"source_stride":64,"destination_stride":{side},"destination_offset":1,"destination_spans":[{area},{}],"cell_size":{size},"positions":{positions:?},"predictions":[{}],"forward_weight":8,"guard":{GUARD},"seed":{SAMPLE_SEED},"mutable_state":"overwrite","pixels_per_call":{},"parity":true}}"#,
+            depth.bits(),
+            if paired { area / 2 } else { 0 },
+            inputs.join(","),
+            area + if paired { area / 2 } else { 0 }
+        );
+        let hash = fingerprint(
+            source
+                .words
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .chain(descriptor.bytes()),
+        );
         let views = [*view; 2];
-        source.check(
-            (&label, &label),
-            &[a, b],
-            8,
-            side,
-            T::try_from_u16(GUARD).unwrap(),
-            &expected,
-            &[],
-            |_| String::from("unknown"),
-            |out| {
-                let written = subpel_compound_cells_with(
+        let (written, paths) = subpel_compound_cells_route_with(
+            backend,
+            cell_planes(&views, &mut output, side, paired),
+            InterpolationFilter::EightTap,
+            size,
+            &mut cells,
+            (8, depth),
+        );
+        let masks = [[15, 0, 0, 0], [if paired { 3 } else { 0 }, 0, 0, 0]];
+        assert_eq!(written, masks);
+        output.iter_mut().for_each(|plane| plane.fill(guard));
+        let implementation = routes(&paths);
+        let fixture = motion_fixture(&label, &descriptor, hash, &implementation, true);
+        kernel_timing::checked_case(
+            &label,
+            &fixture,
+            &mut output,
+            |dst| {
+                subpel_compound_cells_with(
                     backend,
-                    [Some((black_box(&views), out, side)), None],
+                    cell_planes(&views, dst, side, paired),
                     InterpolationFilter::EightTap,
                     size,
                     black_box(&mut cells),
                     (8, depth),
-                );
-                assert_eq!(written, [[15, 0, 0, 0], [0; 4]]);
+                )
+            },
+            |dst, written| {
+                assert_eq!(written, masks, "{label}");
+                assert_eq!(dst, &expected, "{label}");
             },
         );
     }
+}
+
+type CellOutput<'a, 'v, T> = Option<(&'a [PlaneSlice<'v, T>; 2], &'a mut [T], usize)>;
+
+fn cell_planes<'a, 'v, T: ReconSample>(
+    views: &'a [PlaneSlice<'v, T>; 2],
+    [first, second]: &'a mut [Vec<T>; 2],
+    side: usize,
+    paired: bool,
+) -> [CellOutput<'a, 'v, T>; 2] {
+    let area = side * side;
+    [
+        Some((views, &mut first[1..=area], side)),
+        paired.then(|| (views, &mut second[1..=area / 2], side)),
+    ]
 }

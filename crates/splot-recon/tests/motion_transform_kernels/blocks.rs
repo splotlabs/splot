@@ -114,11 +114,24 @@ fn compound<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
                 .flat_map(|v| v.to_u16().to_le_bytes())
                 .chain(descriptor.bytes()),
         );
+        let (written, paths) = subpel_predict_block_compound_pair_route_with(
+            backend,
+            &view,
+            &first,
+            &view,
+            &second,
+            weight as i16,
+            &mut dst[1..],
+            stride,
+        )
+        .unwrap();
+        assert!(written);
+        dst.fill(T::try_from_u16(165).unwrap());
         checked_motion(
             &label,
             &descriptor,
             hash,
-            "unknown",
+            &interpolation::routes(&paths),
             &mut dst,
             |out| {
                 assert!(
@@ -222,11 +235,33 @@ fn frame_blocks<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
                 .chain(descriptor.bytes()),
         );
         let interp = InterpolationFilter::Bilinear;
+        let mut probe =
+            CurrentFrameWorkspace::<T>::new(info, T::try_from_u16(165).unwrap()).unwrap();
+        let mut surface = CurrentFrameSurface::Frame(&mut probe);
+        let (written, paths) = if compound {
+            subpel_compound_block_route_with(
+                backend,
+                &mut surface,
+                interp,
+                8,
+                (luma_refs, luma),
+                Some(([chroma_u, chroma_v], chroma)),
+            )
+        } else {
+            subpel_put_block_route_with(
+                backend,
+                &mut surface,
+                interp,
+                (luma_refs[0], luma[0]),
+                Some(([chroma_u[0], chroma_v[0]], chroma[0])),
+            )
+        };
+        assert_eq!(written, [true; 2]);
         checked_motion(
             &label,
             &descriptor,
             hash,
-            "unknown",
+            &interpolation::routes(&paths),
             &mut workspace,
             |workspace| {
                 let mut surface = CurrentFrameSurface::Frame(workspace);
