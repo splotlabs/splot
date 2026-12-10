@@ -11,10 +11,10 @@ fn wedge_weight(
     index: usize,
     invert: bool,
 ) -> u16 {
-    // AV2 § 7.13.3.27 codebook entries 1 and 7.
     let (xc, yc, dx, dy) = if index == 1 {
         (6, 4, 32, 0)
     } else {
+        assert_eq!(index, 7, "AV2 § 7.13.3.27 fixture codebook entry");
         (4, 4, 32, -16)
     };
     let coord =
