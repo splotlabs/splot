@@ -89,6 +89,23 @@ jobs:
               done
             done
           done < "$RUNNER_TEMP/ewouth/simd-cases.tsv"
+      - name: Verify the checked-in 10-bit grain stream
+        run: |
+          name=syn-3frame-filmgrain-inter-64x64-10bit
+          input="candidate/tests/conformance/vectors/valid/$name.ivf"
+          read -r ivf raw < <(python3 -c 'import sys,tomllib
+          with open("candidate/tests/conformance/decoder-oracle.toml", "rb") as f:
+              row = next(r for r in tomllib.load(f)["fixture"] if r["id"] == sys.argv[1])
+          print(row["ivf_sha256"], row["avm_raw_sha256"])' "$name")
+          echo "$ivf  $input" | sha256sum -c
+          for checkout in baseline candidate; do
+            for threads in 1 12; do
+              depth=$((threads < 4 ? threads : 4))
+              observed=$("$checkout/target/release/splot" decode "$input" --threads "$threads" --frame-delay "$depth" --output-format raw -o - | sha256sum)
+              test "${observed%% *}" = "$raw"
+              printf '%s\t%s\t%s\t%s\n' "$name" "$checkout" "$threads" "$raw" | tee -a results/verified.tsv
+            done
+          done
       - name: Time the full grain stream and its control
         run: python3 audit/scripts/qualify-grain-ab.py "$RUNNER_TEMP/ewouth" | tee results/timings.jsonl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
