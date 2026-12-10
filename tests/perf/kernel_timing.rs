@@ -117,6 +117,7 @@ pub fn verify_case(label: &str, fixture: &Fixture<'_>, verify: impl FnOnce()) ->
     true
 }
 
+#[allow(dead_code, reason = "Only suites with legacy cases use this helper.")]
 pub fn measure(label: &str, run: impl FnMut()) {
     measure_case(label, None, run);
 }
