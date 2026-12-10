@@ -577,9 +577,20 @@ pub fn ext_warp_predict_block_with<T: ReconSample>(
     mut target: ExtWarpOutput<'_, T>,
 ) -> Result<()> {
     validate_params(params)?;
-    let (round1, max_sample) = match target {
-        ExtWarpOutput::Clipped { .. } => {
+    if !width.is_multiple_of(4) || !height.is_multiple_of(4) {
+        return Err(ReconError::InvalidParameter {
+            context: "extended-warp block size",
+        });
+    }
+    let (round1, max_sample) = match &target {
+        ExtWarpOutput::Clipped { stride, .. } => {
             crate::intra_dc_math::validate_sample_type::<T>(params.bit_depth)?;
+            if *stride < width {
+                return Err(ReconError::StrideTooSmall {
+                    stride_samples: *stride,
+                    storage_width: width,
+                });
+            }
             (
                 INTER_ROUND1_NON_COMPOUND,
                 params.bit_depth.max_sample() as i16,
@@ -592,6 +603,11 @@ pub fn ext_warp_predict_block_with<T: ReconSample>(
         for top in (0..rows).step_by(2) {
             for left in (0..columns).step_by(2) {
                 let [first_x, first_y, last_x, last_y] = bounds(left * 4, top * 4);
+                if first_x > last_x || first_y > last_y {
+                    return Err(ReconError::InvalidBounds {
+                        context: "WarpReferenceBounds",
+                    });
+                }
                 let bounded = WarpPredictBlockParams {
                     first_x,
                     first_y,

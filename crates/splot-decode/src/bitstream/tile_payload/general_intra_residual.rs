@@ -198,60 +198,29 @@ impl Drop for FrameQuantizerDeltasScope {
 }
 
 /// The § 7.14.2 `(get_dc_quant, get_ac_quant)` of `plane` at `qindex` under
-/// the installed frame deltas, cached per plane, and the optional § 7.14.4
-/// block QM `(seg_level, plane_idx)` from one TLS lookup.
+/// the installed frame deltas, cached per plane.
 #[inline]
-pub(super) fn current_quantizers_and_qm_level(
-    plane: PlaneId,
-    qindex: u32,
-    bit_depth: BitDepth,
-    plane_tx_type: usize,
-    tw: usize,
-    th: usize,
-) -> ((u32, u32), Option<(usize, usize)>) {
+pub(super) fn current_quantizers(plane: PlaneId, qindex: u32, bit_depth: BitDepth) -> (u32, u32) {
     let key = qindex.wrapping_add(1) & 0xFF_FFFF | u32::from(bit_depth.bits()) << 24;
-    let plane_idx = match plane {
+    let index = match plane {
         PlaneId::Y => 0,
         PlaneId::U => 1,
         PlaneId::V => 2,
     };
     FRAME_QUANTIZER_TLS.with(|tls| {
-        let slot = &tls.cache[plane_idx];
+        let slot = &tls.cache[index];
         let [cached, dc, ac] = slot.get();
-        let quantizers = if cached == key && qindex < 0xFF_FFFF {
-            (dc, ac)
-        } else {
-            let deltas = tls.deltas.get();
-            let (dc, ac) = (
-                dc_quantizer(plane, qindex, deltas, bit_depth),
-                ac_quantizer(plane, qindex, deltas, bit_depth),
-            );
-            slot.set([key, dc, ac]);
-            (dc, ac)
-        };
-        let qm = tls.qm.get().and_then(|levels| {
-            if plane_tx_type >= IDTX {
-                return None;
-            }
-            let seg_level = usize::from(if tw > 8 || th > 8 {
-                levels.levels_gt8[plane_idx]
-            } else {
-                let segment_id = tls.segment_id.get();
-                levels
-                    .levels_le8
-                    .get(segment_id)
-                    .map_or(NUM_CUSTOM_QMS as u8, |level| level[plane_idx])
-            });
-            (seg_level < NUM_CUSTOM_QMS).then_some((seg_level, plane_idx))
-        });
-        (quantizers, qm)
+        if cached == key && qindex < 0xFF_FFFF {
+            return (dc, ac);
+        }
+        let deltas = tls.deltas.get();
+        let (dc, ac) = (
+            dc_quantizer(plane, qindex, deltas, bit_depth),
+            ac_quantizer(plane, qindex, deltas, bit_depth),
+        );
+        slot.set([key, dc, ac]);
+        (dc, ac)
     })
-}
-
-#[cfg(test)]
-#[inline]
-pub(super) fn current_quantizers(plane: PlaneId, qindex: u32, bit_depth: BitDepth) -> (u32, u32) {
-    current_quantizers_and_qm_level(plane, qindex, bit_depth, IDTX, 0, 0).0
 }
 frame_cell_scope!(FrameQmScope, qm, Option<QmFrameLevels>);
 frame_cell_scope!(FrameQmSegmentScope, segment_id, usize);
@@ -316,15 +285,48 @@ impl FrameQuantizerSnapshot {
     }
 }
 
+/// The § 7.14.4 `segLvl` of a `tw x th` block of `plane_id` and its plane
+/// index, `None` when the block takes the flat dequantization (`useQm == 0`).
 #[inline]
-fn resolve_block_qm_from_level(
-    level: Option<(usize, usize)>,
+fn block_qm_level(
+    plane_id: PlaneId,
+    plane_tx_type: usize,
+    tw: usize,
+    th: usize,
+) -> Option<(usize, usize)> {
+    FRAME_QUANTIZER_TLS.with(|tls| {
+        let levels = tls.qm.get()?;
+        if plane_tx_type >= IDTX {
+            return None;
+        }
+        let plane_idx = match plane_id {
+            PlaneId::Y => 0,
+            PlaneId::U => 1,
+            PlaneId::V => 2,
+        };
+        let seg_level = usize::from(if tw > 8 || th > 8 {
+            levels.levels_gt8[plane_idx]
+        } else {
+            let segment_id = tls.segment_id.get();
+            levels
+                .levels_le8
+                .get(segment_id)
+                .map_or(NUM_CUSTOM_QMS as u8, |level| level[plane_idx])
+        });
+        (seg_level < NUM_CUSTOM_QMS).then_some((seg_level, plane_idx))
+    })
+}
+
+#[inline]
+fn resolve_block_qm(
+    plane_id: PlaneId,
+    plane_tx_type: usize,
     tw: usize,
     th: usize,
     log2_width: u32,
     log2_height: u32,
 ) -> Option<QmDequant> {
-    let (seg_level, plane_idx) = level?;
+    let (seg_level, plane_idx) = block_qm_level(plane_id, plane_tx_type, tw, th)?;
     let tx_sz = tx_size_index(log2_width, log2_height).ok()?;
     let qm_offset = usize::try_from(*QM_OFFSET.get(tx_sz)?).ok()?;
     let transform = match tw.cmp(&th) {
@@ -346,21 +348,6 @@ fn resolve_block_qm_from_level(
         qm_offset,
         user,
     })
-}
-
-#[cfg(test)]
-#[inline]
-fn resolve_block_qm(
-    plane_id: PlaneId,
-    plane_tx_type: usize,
-    tw: usize,
-    th: usize,
-    log2_width: u32,
-    log2_height: u32,
-) -> Option<QmDequant> {
-    let (_, level) =
-        current_quantizers_and_qm_level(plane_id, 0, BitDepth::Eight, plane_tx_type, tw, th);
-    resolve_block_qm_from_level(level, tw, th, log2_width, log2_height)
 }
 
 #[cfg(feature = "block-evidence")]

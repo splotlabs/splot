@@ -424,21 +424,6 @@ impl TileCdfSubset {
                     (ctx, Ctx)
                 )
             }
-            TileCdfSelector::UseWienerNs => read_row(symbols, rows.use_wiener_ns()),
-            TileCdfSelector::UsePcWiener => read_row(symbols, rows.use_pc_wiener()),
-            TileCdfSelector::FlexRestorationType { tool, plane } => read_cdf!(
-                rows.flex_restoration_type(),
-                TileCdfArray::FlexRestorationType,
-                (tool, Tool),
-                (plane, Plane)
-            ),
-            TileCdfSelector::WienerNsLength { plane_ctx } => read_cdf!(
-                rows.wiener_ns_length(),
-                TileCdfArray::WienerNsLength,
-                (plane_ctx, PlaneCtx)
-            ),
-            TileCdfSelector::WienerNsUvSym => read_row(symbols, rows.wiener_ns_uv_sym()),
-            TileCdfSelector::WienerNsBase => read_row(symbols, rows.wiener_ns_base()),
             selector => {
                 return self
                     .read_block_symbol_trace(selector, symbols)

@@ -460,64 +460,114 @@ impl Window {
             (offset / size, chunk * per, indices)
         };
         let rows = [first_y, last_y];
-        let chunks = usize::from(self.columns).div_ceil(per);
-        let mut plans = [(0usize, 0usize, u8x16::splat(simd, 0)); 36];
-        for start in (0..chunks).step_by(plans.len()) {
-            let count = (chunks - start).min(plans.len());
-            for (i, slot) in plans[..count].iter_mut().enumerate() {
-                *slot = plan(start + i);
+        match usize::from(self.columns).div_ceil(per) {
+            1 => self.copy_rows::<S, T, 1, PADDED>(simd, view, rows, stride, storage, [plan(0)]),
+            2 => {
+                let plans = [plan(0), plan(1)];
+                self.copy_rows::<S, T, 2, PADDED>(simd, view, rows, stride, storage, plans)
             }
-            self.copy_rows::<S, T, PADDED>(simd, view, rows, stride, storage, &plans[..count])?;
+            chunks => {
+                self.copy_rows_wide::<S, T, PADDED>(simd, view, rows, stride, storage, chunks, plan)
+            }
         }
-        Some(())
     }
 
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    fn copy_rows<S: Simd, T: Sample, const PADDED: bool>(
+    fn copy_rows<S: Simd, T: Sample, const C: usize, const PADDED: bool>(
         &self,
         simd: S,
         view: &PlaneSlice<'_, T>,
         [first_y, last_y]: [i32; 2],
         stride: usize,
         storage: &mut [T],
-        plans: &[(usize, usize, u8x16<S>)],
+        plans: [(usize, usize, u8x16<S>); C],
     ) -> Option<()> {
-        let copy_row = |y: i32, line: &mut [T]| -> Option<()> {
+        let gather = |y: i32| -> Option<[u8x16<S>; C]> {
             let row = y as usize * view.stride_samples();
-            for &(offset, at, indices) in plans {
+            let mut values = [u8x16::splat(simd, 0); C];
+            for (value, &(offset, _, indices)) in values.iter_mut().zip(&plans) {
                 let bytes = T::bytes::<S, PADDED>(simd, view.samples(), row + offset)?;
-                T::put_bytes(line, at, simd.swizzle_dyn_u8x16(bytes, indices));
+                *value = simd.swizzle_dyn_u8x16(bytes, indices);
             }
-            Some(())
+            Some(values)
+        };
+        let put = |line: &mut [T], values: [u8x16<S>; C]| {
+            for (&(_, at, _), value) in plans.iter().zip(values) {
+                T::put_bytes(line, at, value);
+            }
         };
         let mut lines = storage
             .chunks_exact_mut(stride)
             .take(usize::from(self.rows));
         let above = (first_y - self.row).clamp(0, i32::from(self.rows));
         let inside = (last_y + 1 - self.row).clamp(above, i32::from(self.rows)) - above;
-        if above > 0 {
-            let first = lines.next()?;
-            copy_row(first_y, first)?;
-            let row_width = plans
-                .last()
-                .map_or(0, |&(_, at, _)| at + 16 / size_of::<T>());
-            let row_width = row_width.min(stride);
-            for line in lines.by_ref().take(above as usize - 1) {
-                line[..row_width].copy_from_slice(&first[..row_width]); // splot-copy-ok: replicate top emulated border row
-            }
+        let edge = gather(first_y)?;
+        for line in lines.by_ref().take(above as usize) {
+            put(line, edge);
         }
         for (y, line) in (self.row + above..).zip(lines.by_ref().take(inside as usize)) {
-            copy_row(y, line)?;
+            put(line, gather(y)?);
         }
-        if let Some(first) = lines.next() {
-            copy_row(last_y, first)?;
-            let row_width = plans
+        let edge = gather(last_y)?;
+        for line in lines {
+            put(line, edge);
+        }
+        Some(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments)]
+    fn copy_rows_wide<S: Simd, T: Sample, const PADDED: bool>(
+        &self,
+        simd: S,
+        view: &PlaneSlice<'_, T>,
+        [first_y, last_y]: [i32; 2],
+        stride: usize,
+        storage: &mut [T],
+        chunks: usize,
+        plan: impl Fn(usize) -> (usize, usize, u8x16<S>),
+    ) -> Option<()> {
+        let mut plans = [(0usize, 0usize, u8x16::splat(simd, 0)); 36];
+        for start in (0..chunks).step_by(plans.len()) {
+            let count = (chunks - start).min(plans.len());
+            for (i, slot) in plans[..count].iter_mut().enumerate() {
+                *slot = plan(start + i);
+            }
+            let slice = &plans[..count];
+            let copy_row = |y: i32, line: &mut [T]| -> Option<()> {
+                let row = y as usize * view.stride_samples();
+                for &(offset, at, indices) in slice {
+                    let bytes = T::bytes::<S, PADDED>(simd, view.samples(), row + offset)?;
+                    T::put_bytes(line, at, simd.swizzle_dyn_u8x16(bytes, indices));
+                }
+                Some(())
+            };
+            let mut lines = storage
+                .chunks_exact_mut(stride)
+                .take(usize::from(self.rows));
+            let above = (first_y - self.row).clamp(0, i32::from(self.rows));
+            let inside = (last_y + 1 - self.row).clamp(above, i32::from(self.rows)) - above;
+            let row_width = slice
                 .last()
-                .map_or(0, |&(_, at, _)| at + 16 / size_of::<T>());
-            let row_width = row_width.min(stride);
-            for line in lines {
-                line[..row_width].copy_from_slice(&first[..row_width]); // splot-copy-ok: replicate bottom emulated border row
+                .map_or(0, |&(_, at, _)| at + 16 / size_of::<T>())
+                .min(stride);
+            if above > 0 {
+                let first = lines.next()?;
+                copy_row(first_y, first)?;
+                for line in lines.by_ref().take(above as usize - 1) {
+                    line[..row_width].copy_from_slice(&first[..row_width]); // splot-copy-ok: replicate top emulated border row
+                }
+            }
+            for (y, line) in (self.row + above..).zip(lines.by_ref().take(inside as usize)) {
+                copy_row(y, line)?;
+            }
+            if let Some(first) = lines.next() {
+                copy_row(last_y, first)?;
+                for line in lines {
+                    line[..row_width].copy_from_slice(&first[..row_width]); // splot-copy-ok: replicate bottom emulated border row
+                }
             }
         }
         Some(())
