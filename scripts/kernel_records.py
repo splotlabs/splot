@@ -13,6 +13,10 @@ def source_name(row):
     return f"{kind} ({isa})" if isa else kind
 
 
+def confirms_policy(row, policy):
+    return row["requested_policy"] == policy and (policy == "auto" or row["resolved_backend"] == policy)
+
+
 def validate_identity(row, require_parity=False):
     if not isinstance(row, dict):
         raise ValueError("Invalid fixture contract.")

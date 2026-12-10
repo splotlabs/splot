@@ -522,7 +522,7 @@ def validated_rows(metadata, raw):
     if metadata["status"] in ("failed", "interrupted"):
         return []
     from kernel_macos import METHOD as MACOS_METHOD
-    from kernel_records import validate_identity
+    from kernel_records import confirms_policy, validate_identity
     from kernel_stats import CPU_UNIT, SOFTWARE_UNIT, WALL_UNIT, comparable, same_implementation, summarize
 
     options = metadata["measurement"]
@@ -582,7 +582,7 @@ def validated_rows(metadata, raw):
         if workload := workloads[side]:
             if (not suite_owns_case(options["suite"], workload)
                     or metadata["builds"][side].get("suite", workload["suite"]) != workload["suite"]
-                    or workload["requested_policy"] != (options[side + "_backend"] or "auto")):
+                    or not confirms_policy(workload, options[side + "_backend"] or "auto")):
                 raise ValueError("The fixture suite or policy differs from the selected options.")
     if prior_copy:
         for record in records:

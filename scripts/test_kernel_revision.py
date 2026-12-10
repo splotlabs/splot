@@ -522,6 +522,14 @@ sys.exit(runner.main(Path({str(self.repo)!r}), {{"fixture": "test"}}, build, Non
         save()
         with self.assertRaisesRegex(ValueError, "suite or policy"):
             runner.load_report(self.root)
+        workloads["before"]["requested_policy"] = "neon"
+        save()
+        runner.load_report(self.root)
+        workloads["before"]["resolved_backend"] = "avx2"
+        save()
+        with self.assertRaisesRegex(ValueError, "suite or policy"):
+            runner.load_report(self.root)
+        workloads["before"].update(requested_policy="auto", resolved_backend="neon")
         metadata["measurement"]["before_backend"] = "auto"
         for kind, wrong_sample in (
             ("perf_stat", {"method": "macos_time_l"}),

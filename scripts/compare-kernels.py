@@ -15,7 +15,7 @@ import statistics
 import subprocess
 import sys
 
-from kernel_records import source_name
+from kernel_records import confirms_policy, source_name
 from kernel_stats import (CPU_UNIT, MAX_CALLS, MIN_CPU_NS, SIDES, SOFTWARE_UNIT,
                           WALL_UNIT, check_calls, comparable, fixed_value, order,
                           same_implementation, summarize)
@@ -68,8 +68,7 @@ class Fixture:
         if (not self.identity["workload_id"] or not self.identity["descriptor"]
                 or not self.identity["input_fingerprint"]):
             raise ValueError(f"{self.selector} lacks a verified workload. Use --case for legacy timing.")
-        if self.backend and (self.identity["requested_policy"] != self.backend or
-                             self.backend != "auto" and self.identity["resolved_backend"] != self.backend):
+        if self.backend and not confirms_policy(self.identity, self.backend):
             raise ValueError(f"The fixture did not confirm the requested policy {self.backend}.")
         self.command[1] = self.identity["test"]
         self.command.append("--exact")
