@@ -7,6 +7,7 @@ import statistics
 import tomllib
 from typing import NamedTuple
 
+from kernel_provenance import dump
 from kernel_records import source_name
 from kernel_stats import implementation_source, workload_identity
 
@@ -112,15 +113,48 @@ def select_rows(cases, mode, read_case, *, discovered=None):
         yield row
 
 
+def comparable_case(row):
+    implementation, kind, _ = implementation_source(row)
+    return (implementation not in ("unknown", "copy-only") and kind != "control"
+            and row["workload_id"] and row["input_fingerprint"]
+            and (row["descriptor"] or {}).get("parity") is True)
+
+
+def implementations(rows):
+    groups = {}
+    for row in filter(comparable_case, rows):
+        key = dump((row["suite"], implementation_source(row), row.get("producer")))
+        groups.setdefault(key, []).append(row)
+    for _, cases in sorted(groups.items()):
+        sample = min(cases, key=lambda row: (row["selector"], row["requested_policy"] != "auto",
+                                             row["requested_policy"]))
+        implementation, kind, isa = implementation_source(sample)
+        result = {
+            "suite": sample["suite"], "selector": sample["selector"],
+            "requested_policy": sample["requested_policy"],
+            "implementation": implementation, "implementation_kind": kind,
+            "implementation_isa": isa, "case_count": len({row["selector"] for row in cases}),
+        }
+        if "producer" in sample:
+            result["producer"] = sample["producer"]
+        yield result
+
+
+def text_implementation(row):
+    count = row["case_count"]
+    noun = "case" if count == 1 else "cases"
+    text = (f"{row['suite']}\t{row['selector']}\t{row['implementation']}\t{source_name(row)}\t"
+            f"{count} {noun}\tpolicy {row['requested_policy']}")
+    if "producer" in row:
+        from kernel_catalog import text_producer
+
+        text += "\t" + text_producer(row["producer"]) + f" / {row['producer']['profile']}"
+    return text
+
+
 def alternative_groups(rows, case="", exact=False):
     groups = {}
-    for row in rows:
-        descriptor = row["descriptor"]
-        implementation, kind, _ = implementation_source(row)
-        if (implementation in ("unknown", "copy-only") or kind == "control"
-                or not row["workload_id"] or not row["input_fingerprint"]
-                or not descriptor or descriptor.get("parity") is not True):
-            continue
+    for row in filter(comparable_case, rows):
         key = (row["suite"], *workload_identity(row))
         groups.setdefault(key, []).append(row)
     for (suite, *_), group in sorted(groups.items()):

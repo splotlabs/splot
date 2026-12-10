@@ -218,6 +218,33 @@ class KernelAlternativesTest(unittest.TestCase):
         group = json.loads(stream.getvalue())
         self.assertEqual([row["selector"] for row in group["alternatives"]], ["target", "reference"])
 
+    def test_implementation_listing_includes_singletons_and_counts_selectors(self):
+        main = runpy.run_path(str(ROOT / "scripts/kernel-suite.py"))["main"]
+        args = ["kernel-suite.py", "list", "--implementations", "--suite", "splot_recon",
+                "--case", "family/", "--json"]
+        rows = [
+            catalog_case("family/shape2", "vector", implementation_kind="generic-simd", implementation_isa="neon"),
+            catalog_case("family/shape1", "vector", implementation_kind="generic-simd", implementation_isa="neon"),
+            catalog_case("family/reference", "scalar", implementation_kind="reference"),
+            catalog_case("family/reset", "reset", implementation_kind="control"),
+            catalog_case("family/unverified", "unverified", descriptor={"version": 1}),
+            catalog_case("outside", "outside", implementation_kind="scalar"),
+        ]
+        output = io.StringIO()
+        with (patch.object(sys, "argv", args), patch("subprocess.check_output"),
+              patch.dict(main.__globals__, run_suite=lambda *_: rows,
+                         executables=lambda _, suites: dict.fromkeys(suites, "test")),
+              contextlib.redirect_stdout(output)):
+            main()
+        by_id = {row["implementation"]: row for row in map(json.loads, output.getvalue().splitlines())}
+        self.assertEqual(set(by_id), {"scalar", "vector"})
+        self.assertEqual(by_id["scalar"]["case_count"], 1)
+        self.assertEqual(by_id["vector"], {
+            "suite": "splot_recon", "selector": "family/shape1", "requested_policy": "auto",
+            "implementation": "vector", "implementation_kind": "generic-simd",
+            "implementation_isa": "neon", "case_count": 2,
+        })
+
     def test_group_verification_rejects_a_source_change_after_listing(self):
         main = runpy.run_path(str(ROOT / "scripts/kernel-suite.py"))["main"]
         args = ["kernel-suite.py", "verify", "--suite", "splot_recon", "--case", "target"]

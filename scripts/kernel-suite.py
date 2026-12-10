@@ -13,8 +13,8 @@ import sys
 
 from kernel_records import records as kernel_records
 from kernel_selection import (
-    Case, alternative_groups, moved_suite, resolve_exact,
-    select_rows, selection, text_alternatives, text_row,
+    Case, alternative_groups, implementations, moved_suite, resolve_exact,
+    select_rows, selection, text_alternatives, text_implementation, text_row,
 )
 
 
@@ -94,32 +94,39 @@ def main():
     parser.add_argument("--case", default="", help="select case labels containing this text")
     parser.add_argument("--profile", default="release", help="Cargo profile when building the suites")
     parser.add_argument("--binaries", action="store_true", help="also print the executable paths")
-    parser.add_argument("--json", action="store_true", help="print one JSON record per case")
+    parser.add_argument("--json", action="store_true", help="print JSON records")
     parser.add_argument("--exact", action="store_true", help="match the complete case selector")
     parser.add_argument("--selection", choices=("quick", "wider"), help="run a named fixture selection")
-    parser.add_argument("--alternatives", action="store_true", help="group comparable implementations in list output")
+    views = parser.add_mutually_exclusive_group()
+    views.add_argument("--alternatives", action="store_true", help="group comparable implementations in list output")
+    views.add_argument("--implementations", action="store_true", help="list implementation IDs and examples with parity checks")
     catalogs = parser.add_mutually_exclusive_group()
     catalogs.add_argument("--snapshot", action="store_true", help="export discovery with native build provenance")
     catalogs.add_argument("--catalog", type=Path, action="append", help="list saved snapshots offline; repeat to join")
     args = parser.parse_args()
-    if args.alternatives and (args.mode != "list" or args.selection):
-        parser.error("--alternatives requires list without --selection")
+    grouped = args.alternatives or args.implementations
+    if grouped and (args.mode != "list" or args.selection or args.snapshot):
+        parser.error("Use --alternatives or --implementations with list, without --selection or --snapshot.")
     if args.selection and (args.case or args.exact):
         parser.error("--selection cannot be used with --case or --exact")
     if args.exact and not args.case:
         parser.error("--exact requires --case")
     if args.snapshot or args.catalog:
-        if args.mode != "list" or args.selection or args.binaries or (args.snapshot and args.alternatives):
-            parser.error("Use --snapshot and --catalog only with list. Use --alternatives with --catalog.")
-
-    def show_alternatives(rows):
-        for group in alternative_groups(rows, args.case, args.exact):
-            print(json.dumps(group) if args.json else text_alternatives(group), flush=True)
+        if args.mode != "list" or args.selection or args.binaries:
+            parser.error("Use --snapshot and --catalog with list, without --selection or --binaries.")
 
     def matches(row):
         return (not args.suite or row["suite"] == args.suite) and (
             row["selector"] == args.case if args.exact else args.case in row["selector"]
         )
+
+    def show_groups(rows):
+        if args.implementations:
+            groups, format_group = implementations(filter(matches, rows)), text_implementation
+        else:
+            groups, format_group = alternative_groups(rows, args.case, args.exact), text_alternatives
+        for group in groups:
+            print(json.dumps(group) if args.json else format_group(group), flush=True)
 
     if args.catalog:
         from kernel_catalog import read_catalogs, text_producer
@@ -128,8 +135,8 @@ def main():
             rows = list(read_catalogs(args.catalog, SUITES))
         except ValueError as error:
             raise SystemExit(str(error)) from error
-        if args.alternatives:
-            show_alternatives(row for row in rows if not args.suite or row["suite"] == args.suite)
+        if grouped:
+            show_groups(row for row in rows if not args.suite or row["suite"] == args.suite)
         else:
             for row in filter(matches, rows):
                 source = row.pop("producer")
@@ -165,7 +172,7 @@ def main():
 
     discovered = {}
     check_parity = args.mode == "verify" or (args.mode in ("time", "screen") and bool(args.case))
-    if not selected and not (args.snapshot or args.alternatives) and (args.exact or check_parity):
+    if not selected and not (args.snapshot or grouped) and (args.exact or check_parity):
         def discover(target):
             test = SUITES[target]
             if target not in binaries:
@@ -218,7 +225,7 @@ def main():
         rows = run_suite(binary, target, test, env, root, args.mode)
         if not args.case and not rows:
             raise SystemExit(f"{target}: no kernel labels reported")
-        if args.alternatives or args.snapshot:
+        if grouped or args.snapshot:
             catalog.extend(rows)
             continue
         for row in rows:
@@ -233,8 +240,8 @@ def main():
         except (OSError, ValueError) as error:
             raise SystemExit(str(error)) from error
         return
-    if args.alternatives:
-        show_alternatives(catalog)
+    if grouped:
+        show_groups(catalog)
         return
     if not labels:
         raise SystemExit(f"No kernel labels matched {args.case!r}")
