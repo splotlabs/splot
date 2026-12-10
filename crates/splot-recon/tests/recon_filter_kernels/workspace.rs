@@ -81,6 +81,84 @@ fn wedge_masks(host: ResolvedBackend, depth: BitDepth) {
     }
 }
 
+fn clipped_wedge<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
+    let (x, y, w, h) = (12, 8, 16, 16);
+    let extent = PlaneRect::new(0, 0, 40, 32).unwrap();
+    let frame = DecodedFrameInfo::new(
+        OutputIndex::new(0),
+        depth,
+        PixelFormat::Yuv420,
+        PlaneSize::new(40, 32).unwrap(),
+        extent,
+    )
+    .unwrap();
+    let backend = host.backend();
+    let plane = PlaneId::U;
+    let guard = 165;
+    let mut surface = CurrentFrameWorkspace::new(frame, T::try_from_u16(guard).unwrap()).unwrap();
+    let size = IntraRectBlockSize::new(4, 4).unwrap();
+    let requested = PlaneRect::new(x, y, w, h).unwrap();
+    let target = surface.plane(plane).unwrap();
+    let stride = target.stride_samples();
+    let (active_w, active_h) = (
+        target.storage_size().width() - x,
+        target.storage_size().height() - y,
+    );
+    let words = samples::<u16>(w * h, depth);
+    let intra: Vec<_> = words
+        .iter()
+        .rev()
+        .map(|&word| T::try_from_u16(word).unwrap())
+        .collect();
+    let mut expected = vec![guard; target.samples().len()];
+    for row in 0..active_h {
+        for col in 0..active_w {
+            let i = row * w + col;
+            let weight = u32::from(wedge_weight((32, 32), (col, row), (1, 1), 7, false));
+            let sum = weight * u32::from(intra[i].to_u16()) + (64 - weight) * u32::from(words[i]);
+            expected[(y + row) * stride + x + col] = ((sum + 32) >> 6) as u16;
+        }
+    }
+    let bits = depth.bits();
+    let descriptor = format!(
+        r#"{{"version":1,"parity":true,"bit_depth":{bits},"shape":[{w},{h}],"active_shape":[{active_w},{active_h}],"plane":"U","surface":[40,32],"stride":{stride},"origin":[{x},{y}],"wedge_index":7,"subsampling":[1,1],"guard":{guard},"reset":"write-u16"}}"#,
+    );
+    qualify(
+        host,
+        &format!("recon/interintra_wedge420_clipped/{bits}bit/{w}x{h}"),
+        &descriptor,
+        sample_bytes(&words).chain(sample_bytes(&intra)),
+        (
+            "CurrentFrameWorkspace::blend_wedge_interintra_rect_with",
+            KernelSource::Composite,
+            true,
+        ),
+        &mut surface,
+        |surface| {
+            CurrentFrameSurface::Frame(surface)
+                .write_u16_rect_with(backend, plane, requested, &words, w)
+                .unwrap();
+            surface
+                .blend_wedge_interintra_rect_with(
+                    backend, plane, x, y, size, 32, 32, 7, 1, 1, &intra,
+                )
+                .unwrap();
+        },
+        |surface| {
+            super::check_output(surface.samples(plane).unwrap(), &expected);
+            for untouched in [PlaneId::Y, PlaneId::V] {
+                assert!(
+                    surface
+                        .samples(untouched)
+                        .unwrap()
+                        .iter()
+                        .all(|sample| sample.to_u16() == guard)
+                );
+            }
+        },
+    );
+}
+
 /// Interintra includes restoring the fixed inter predictor. The `write_u16`
 /// case measures the identical write alone. Constant residual alternates between
 /// two in-range blocks by applying equal and opposite deltas.
@@ -102,6 +180,7 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
     let label = |name| format!("recon/{name}/{}bit/{w}x{w}", depth.bits());
     let plane = PlaneId::Y;
     wedge_masks(host, depth);
+    clipped_wedge::<T>(host, depth);
     let intra: Vec<_> = input.iter().rev().copied().collect();
     let words: Vec<_> = input.iter().map(|x| x.to_u16()).collect();
     let restore = |surface: &mut CurrentFrameWorkspace<T>| {
