@@ -370,13 +370,10 @@ fn word_and_lane_read<const N: usize>(
     (lane, lane_row): (&mut SymbolDecoder<'_>, &mut [u16]),
     update: bool,
 ) -> (u32, u32) {
-    word.ensure_buffered(15);
-    let initial = row_word::<N>(word_row);
-    let from_word = word.read_trusted_word::<N>(word_row, initial, update).0;
-    lane.ensure_buffered(15);
-    let value = (lane.dif >> SV_SHIFT) as u32;
-    let from_lanes = lane.read_trusted_lanes::<N>(token, lane_row, value, update);
-    (from_word, from_lanes)
+    (
+        word.read_selected::<N>(word_row, update, ReadPath::Word),
+        lane.read_selected::<N>(lane_row, update, ReadPath::Lanes(token)),
+    )
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
