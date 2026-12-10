@@ -120,6 +120,34 @@ fn filter_both_ways<const W: usize, const WIN: usize>(
     (filtered, scalar)
 }
 
+fn scalar_output<T: ReconSample>(
+    source: &GdfSource<'_>,
+    origin: (usize, usize),
+    classes: &[GdfClass],
+    block: &GdfBlock,
+    initial: &[T],
+) -> Vec<u16> {
+    let base: Vec<_> = initial.iter().map(|x| x.to_u16()).collect();
+    let mut expected = base.clone();
+    let offsets = gdf_tap_offsets(source.stride).unwrap();
+    for row in 0..block.height {
+        for col in 0..block.width {
+            let class = classes[(row / 2) * (block.width / 2) + col / 2];
+            expected[row * block.base_stride + block.x + col] = gdf_sample(
+                &base,
+                source,
+                &offsets,
+                block,
+                row,
+                col,
+                (origin.0 + col, origin.1 + row),
+                class,
+            );
+        }
+    }
+    expected
+}
+
 /// Class patterns of eight class blocks: each class alone, then mixes.
 fn class_patterns() -> [[u8; 8]; 7] {
     [
@@ -290,24 +318,8 @@ fn segment_columns_with_two_wide_tail_match_scalar_samples() {
     let base: Vec<u16> = (0..width * height)
         .map(|index| ((index * 61) % 255) as u16)
         .collect();
-    let tap_offsets = gdf_tap_offsets(stride).expect("valid tap offsets");
     let origin = (GDF_READ_RADIUS, GDF_READ_RADIUS);
-    let mut expected = base.clone();
-    for row in 0..height {
-        for col in 0..width {
-            let position = (origin.0 + col, origin.1 + row);
-            expected[row * width + col] = gdf_sample(
-                &base,
-                &source,
-                &tap_offsets,
-                &block,
-                row,
-                col,
-                position,
-                classes[col >> 1],
-            );
-        }
-    }
+    let expected = scalar_output(&source, origin, &classes, &block, &base);
     let mut actual = base;
     let result = compute_enabled_segment(&source, &mut actual, &classes, &block, origin, 0..width);
     assert!(result.is_ok());
@@ -395,24 +407,7 @@ fn filter_run_matches_scalar_samples_with_band_classes() {
         let base: Vec<u16> = (0..width * height)
             .map(|index| ((index * 61) % (usize::from(max_sample) + 1)) as u16)
             .collect();
-        let tap_offsets = gdf_tap_offsets(stride).expect("valid tap offsets");
-        let mut expected = base.clone();
-        for row in 0..height {
-            for col in 0..width {
-                let position = (ORIGIN.0 + col, ORIGIN.1 + row);
-                let class = classes[(row >> 1) * (width >> 1) + (col >> 1)];
-                expected[row * width + col] = gdf_sample(
-                    &base,
-                    &source,
-                    &tap_offsets,
-                    &block,
-                    row,
-                    col,
-                    position,
-                    class,
-                );
-            }
-        }
+        let expected = scalar_output(&source, ORIGIN, &classes, &block, &base);
         let mut bytes: Vec<u8> = base.iter().map(|&sample| sample as u8).collect();
         let halo_cols = width + 2 * TAP_REACH;
         let halo_rows = height + 2 * TAP_REACH;
@@ -453,96 +448,20 @@ fn filter_run_matches_scalar_samples_with_band_classes() {
     }
 }
 
+#[path = "gdf_bench.rs"]
+mod bench;
+
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_gdf() {
-    use crate::kernel_timing::measure;
-    use std::hint::black_box;
-
-    for (depth, (case, spread)) in [BitDepth::Eight, BitDepth::Ten]
-        .into_iter()
-        .flat_map(|depth| [(3, ""), (8, "/range-160")].map(|source| (depth, source)))
-    {
-        let (samples, stride) = test_source(16, depth.max_sample(), case);
-        let source = GdfSource {
-            samples: &samples,
-            stride,
-            origin_x: 0,
-            origin_y: 0,
-        };
-        let rows = source_rows(&source, ORIGIN, 28).unwrap();
-        let window = window_at::<28>(&rows, 0).unwrap();
-        for (table, (ref_dst_idx, qp_idx)) in [("", (1, 2)), ("/table-2-5", (2, 5))] {
-            let block = test_block(16, depth, ref_dst_idx, qp_idx);
-            let params = GdfSymParams::new(&block);
-            for (class, pattern) in [("uniform", [0; 8]), ("mixed", [0, 1, 2, 3, 3, 2, 1, 0])] {
-                let classes = pattern.map(|c| GdfClass::new(c, 381));
-                for (name, kernel) in [("target", Kernel::Target), ("portable", Kernel::Portable)] {
-                    let backend = crate::kernel_backend::selected_backend().backend();
-
-                    let mut out = [[0; 16]; 2];
-                    let label = format!("gdf/{name}/{class}/{depth:?}/16x2{table}{spread}");
-                    measure(&label, || {
-                        let [a, b] = black_box(&mut out);
-                        kernel.run(
-                            backend,
-                            black_box(&window),
-                            [a, b],
-                            black_box(&classes),
-                            &block,
-                            &params,
-                        );
-                    });
-                }
-            }
-        }
-    }
+    bench::rows();
 }
 
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_gdf_tile() {
-    use crate::kernel_timing::measure;
-    use std::hint::black_box;
-
-    fn tile<T: simd::GdfSample>(depth: BitDepth) {
-        let (width, height) = (64, 8);
-        let block = GdfBlock {
-            height,
-            frame_height: height,
-            ..test_block(width, depth, 1, 2)
-        };
-        let params = simd::RunParams::new(&block);
-        let tile: Vec<_> = (0..simd::TILE_STRIDE * (height + 2 * TAP_REACH))
-            .map(|i| (i * 73 + 37) as u16 & depth.max_sample())
-            .collect();
-        let mut scratch = simd::ClassScratch::default();
-        scratch.grads.resize(
-            2 * simd::ClassScratch::chunks(width / 2),
-            Default::default(),
-        );
-        scratch
-            .errors
-            .resize(2 * simd::ClassScratch::error_row(width), 0);
-        let mut output = vec![T::default(); width * height];
-        let backend = crate::kernel_backend::selected_backend().backend();
-
-        let mut run = || {
-            simd::filter_run(
-                backend,
-                black_box(&tile),
-                (&block, &params),
-                black_box(&mut output),
-                &mut scratch,
-            )
-        };
-        assert!(run().is_some());
-        measure(&format!("gdf/filter-run/{depth:?}/64x8"), || {
-            black_box(run());
-        });
-    }
-    tile::<u8>(BitDepth::Eight);
-    tile::<u16>(BitDepth::Ten);
+    bench::tile::<u8>(BitDepth::Eight);
+    bench::tile::<u16>(BitDepth::Ten);
     for width in [2, 4, 64] {
         measure_source_tile::<u8>(BitDepth::Eight, width);
         measure_source_tile::<u16>(BitDepth::Ten, width);
