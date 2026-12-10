@@ -204,7 +204,7 @@ fn atlas<T: AtlasSample>(host: ResolvedBackend, depth: BitDepth) {
             |out| {
                 check_guarded_rows(out, (width, 1, width), guard.to_u16(), |i, _| {
                     canvas[i].to_u16()
-                })
+                });
             },
         );
         let alpha8 = samples::<u8>(width, BitDepth::Eight);
