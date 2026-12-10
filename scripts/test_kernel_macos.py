@@ -90,6 +90,23 @@ class MacosCounters(unittest.TestCase):
         self.assertEqual(record["status"], "invalid")
         self.assertIn("test child", record["reason"])
 
+    @patch.object(macos.subprocess, "run")
+    def test_keep_completed_child_when_report_is_unreadable(self, run):
+        def capture(command, **_options):
+            Path(command[3]).mkdir()
+            return run.return_value
+
+        run.side_effect = capture
+        for returncode, output in ((0, "fixed work"), (101, "test fixture ... FAILED")):
+            with self.subTest(returncode=returncode):
+                result = subprocess.CompletedProcess([], returncode, output, "child diagnostic")
+                run.return_value = result
+                process, record = macos.collect(["/build/runner"], {}, PREFLIGHT, None)
+                self.assertIs(process, result)
+                self.assertEqual(record["status"], "unavailable")
+                self.assertEqual(record["diagnostic"], "child diagnostic")
+                self.assertIn("report", record["reason"])
+
 
 class MacosPreflight(unittest.TestCase):
     def setUp(self):

@@ -130,6 +130,7 @@ def collect(command, env, preflight, _setup):
         reasons = preflight.get("reasons", []) if preflight else []
         return None, dict(record, status="unavailable",
                           reason=" ".join(reasons) or "Run the macOS preflight with both test binaries.")
+    result = None
     try:
         with tempfile.TemporaryDirectory() as work:
             output = Path(work) / "time.txt"
@@ -138,6 +139,9 @@ def collect(command, env, preflight, _setup):
             if output.exists():
                 record["raw"] = output.read_text(encoding="utf-8", errors="replace")
     except OSError as error:
+        if result is not None:
+            return result, dict(record, status="unavailable", diagnostic=result.stderr,
+                                reason=f"Cannot collect the {TIME} report ({error.strerror}).")
         return None, dict(record, status="unavailable", reason=f"Cannot run {TIME} ({error.strerror}).")
     if result.returncode:
         child_failed = (record["raw"] or result.stdout or "command terminated abnormally" in result.stderr)
