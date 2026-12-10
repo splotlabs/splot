@@ -343,11 +343,18 @@ fn frame_smooth<T: ReconSample>(
             .unwrap();
         let stride = state.plane(plane).unwrap().stride_samples();
         let backing = state.samples(plane).unwrap();
-        let mut reference: Vec<_> = backing.iter().map(|p| p.to_u16()).collect();
-        for (row, want) in expected.chunks_exact(8).enumerate() {
-            let start = (y + row) * stride + x;
-            reference[start..start + 8].copy_from_slice(want);
-        }
+        let reference: Vec<_> = backing
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                let (row, col) = (i / stride, i % stride);
+                if (y..y + 8).contains(&row) && (x..x + 8).contains(&col) {
+                    expected[(row - y) * 8 + col - x]
+                } else {
+                    value.to_u16()
+                }
+            })
+            .collect();
         let label = format!("recon/{name}/{bits}bit/8x8");
         let descriptor = format!(
             r#"{{"version":1,"parity":true,"timed_work":"production-entry","mode":"Smooth","bit_depth":{bits},"shape":[8,8],"surface":[{w},{h}],"stride":{stride},"origin":[{x},{y}],"left":{left},"above":{above},"extend_edges":{extend},"guard":{GUARD},"initial":"reference-xor-1"}}"#,
