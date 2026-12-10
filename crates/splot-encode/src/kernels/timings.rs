@@ -37,7 +37,7 @@ fn samples(len: usize, depth: BitDepth, mut state: u32) -> Vec<u16> {
 fn check_diff_mask(label: &str, src: &[u16], pred: &[u16], shift: u32) {
     let mut reference = vec![255; src.len() + 1];
     let mut actual = reference.clone();
-    compound::diff_mask_scalar(src, pred, shift, &mut reference);
+    ScalarKernels.diff_mask(src, pred, shift, &mut reference);
     compound::diff_mask_simd(src, pred, shift, &mut actual);
     for (i, (&value, &want)) in actual.iter().zip(&reference).enumerate() {
         assert_eq!(value, want, "{label}, storage offset {i}");
