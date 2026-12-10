@@ -264,42 +264,147 @@ mod tests {
         use crate::{BitDepth, ReconError, reconstruct_add_residual_with};
         use std::hint::black_box;
 
-        let backend = crate::kernel_backend::selected_backend().backend();
+        use crate::kernel_timing::{
+            Fixture, fingerprint, measure_case, selected_case, verify_case,
+        };
+
+        let (policy, host) = crate::kernel_backend::policy_and_backend();
+        let backend = host.backend();
         let depth = BitDepth::Ten;
         let max = depth.max_sample();
         for len in [7, 16, 65] {
-            let mut input: Vec<u16> = (0..len).map(|i| (i as u16 * 13) & max).collect();
             let residual = vec![0; len];
-            let mut output = vec![0; len];
-            for (name, last) in [("at-limit", max), ("over-limit", max + 1)] {
-                input[len - 1] = last;
-                let invalid = input.iter().position(|&sample| sample > max);
-                assert_eq!(
-                    u16_samples_exceed_with(backend, &input, max),
-                    invalid.is_some()
-                );
-                let reconstructed =
-                    reconstruct_add_residual_with(backend, &input, &residual, depth, &mut output);
-                if let Some(_index) = invalid {
-                    assert!(matches!(
-                        reconstructed,
-                        Err(ReconError::SampleValueUnsupportedStorage { .. })
-                    ));
-                } else {
-                    reconstructed.unwrap();
-                    assert_eq!(output, input);
+            let mut output = vec![u16::MAX; len + 2];
+            for (name, index, changed) in [
+                ("at-limit", len - 1, max),
+                ("over-limit", len - 1, max + 1),
+                ("early-over-limit", 0, max + 1),
+            ] {
+                let label = format!("recon/sample_peak/10bit/{len}/{name}");
+                if !selected_case(&label) {
+                    continue;
                 }
-                crate::kernel_timing::measure(
-                    &format!("recon/sample_peak/10bit/{len}/{name}"),
-                    || {
-                        black_box(u16_samples_exceed_with(
-                            backend,
-                            black_box(&input),
-                            black_box(max),
+                let mut input: Vec<u16> = (0..len).map(|i| (i as u16 * 13) & max).collect();
+                input[index] = changed;
+                let descriptor = format!(
+                    r#"{{"version":1,"parity":true,"bit_depth":10,"samples":{len},"maximum":{max},"changed_index":{index},"changed_sample":{changed}}}"#
+                );
+                let implementation = format!("sample.peak.words.{}", backend.kind().as_str());
+                let fixture = Fixture {
+                    workload_id: &label,
+                    descriptor: &descriptor,
+                    input_fingerprint: fingerprint(
+                        input.iter().flat_map(|sample| sample.to_le_bytes()),
+                    ),
+                    requested_policy: policy.as_str(),
+                    resolved_backend: host.name(),
+                    implementation: &implementation,
+                    production_dispatch: true,
+                };
+                if verify_case(&label, &fixture, || {
+                    let invalid = input.iter().any(|&sample| sample > max);
+                    assert_eq!(u16_samples_exceed_with(backend, &input, max), invalid);
+                    output.fill(u16::MAX);
+                    let reconstructed = reconstruct_add_residual_with(
+                        backend,
+                        &input,
+                        &residual,
+                        depth,
+                        &mut output[1..=len],
+                    );
+                    if invalid {
+                        assert!(matches!(
+                            reconstructed,
+                            Err(ReconError::SampleValueUnsupportedStorage { .. })
                         ));
+                        assert!(output[1..=len].iter().all(|&sample| sample == u16::MAX));
+                    } else {
+                        reconstructed.unwrap();
+                        assert_eq!(output[1..=len], input);
+                    }
+                    assert_eq!(output[0], u16::MAX);
+                    assert_eq!(output[len + 1], u16::MAX);
+                }) {
+                    continue;
+                }
+                measure_case(&label, Some(&fixture), || {
+                    black_box(u16_samples_exceed_with(
+                        backend,
+                        black_box(&input),
+                        black_box(max),
+                    ));
+                });
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated kernel timing"]
+    fn kernel_timing_sample_sums() {
+        use crate::kernel_timing::{Fixture, checked_case, fingerprint, selected_case};
+        use std::hint::black_box;
+
+        fn sample_sum<T: SummedSample>(samples: &[T], name: &str, values: &[i32]) {
+            let (policy, host) = crate::kernel_backend::policy_and_backend();
+            for every_second in [false, true] {
+                let mode = if every_second { "every-second" } else { "all" };
+                let len = samples.len();
+                let label = format!("recon/sample_sum/{name}/{len}/{mode}");
+                if !selected_case(&label) {
+                    continue;
+                }
+                let implementation =
+                    format!("sample.sum.{name}.{}", host.backend().kind().as_str());
+                let descriptor = format!(
+                    r#"{{"version":1,"parity":true,"sample_type":"{name}","samples":{len},"every_second":{every_second}}}"#
+                );
+                let fixture = Fixture {
+                    workload_id: &label,
+                    descriptor: &descriptor,
+                    input_fingerprint: fingerprint(
+                        values.iter().flat_map(|sample| sample.to_le_bytes()),
+                    ),
+                    requested_policy: policy.as_str(),
+                    resolved_backend: host.name(),
+                    implementation: &implementation,
+                    production_dispatch: true,
+                };
+                checked_case(
+                    &label,
+                    &fixture,
+                    &mut (),
+                    |()| sum_samples_with(host.backend(), black_box(samples), every_second),
+                    |(), got| {
+                        let want: u32 = values
+                            .iter()
+                            .step_by(1 + usize::from(every_second))
+                            .map(|&v| u32::from(v as u16))
+                            .sum();
+                        assert_eq!(got, want);
                     },
                 );
             }
+        }
+
+        for len in [17, 1919] {
+            let words: Vec<u16> = (0..len).map(|i| ((i * 193 + 37) & 1023) as u16).collect();
+            let signed: Vec<i16> = words.iter().map(|&v| v as i16 - 512).collect();
+            let bytes: Vec<u8> = words.iter().map(|&v| v as u8).collect();
+            sample_sum(
+                &words,
+                "u16",
+                &words.iter().copied().map(i32::from).collect::<Vec<_>>(),
+            );
+            sample_sum(
+                &signed,
+                "i16",
+                &signed.iter().copied().map(i32::from).collect::<Vec<_>>(),
+            );
+            sample_sum(
+                &bytes,
+                "u8",
+                &bytes.iter().copied().map(i32::from).collect::<Vec<_>>(),
+            );
         }
     }
 

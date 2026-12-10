@@ -338,7 +338,7 @@ fn kernel_timing_output_words() {
             let run = |out: &mut [u8]| {
                 splot_core::with_simd!(host.backend(), simd => {
                     for (src, dst) in source.chunks_exact(stride).zip(out.chunks_exact_mut(pitch)) {
-                        fill_sample_bytes_simd(simd, depth, &black_box(src)[1..1 + width], &mut dst[3..]);
+                        fill_sample_bytes_simd(simd, depth, &black_box(src)[1..=width], &mut dst[3..]);
                     }
                 });
             };
@@ -353,9 +353,8 @@ fn kernel_timing_output_words() {
                         .chunks_exact(stride)
                         .zip(expected.chunks_exact_mut(pitch))
                     {
-                        for (sample, pixel) in src[1..1 + width]
-                            .iter()
-                            .zip(dst[3..].chunks_exact_mut(bytes))
+                        for (sample, pixel) in
+                            src[1..=width].iter().zip(dst[3..].chunks_exact_mut(bytes))
                         {
                             pixel.copy_from_slice(&sample.to_le_bytes()[..bytes]);
                         }

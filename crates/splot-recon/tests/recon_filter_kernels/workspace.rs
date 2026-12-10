@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::{ResolvedBackend, black_box, measure, samples};
+use super::{ResolvedBackend, black_box, measure, qualify, sample_bytes, samples};
 use splot_recon::*;
 
 /// Interintra and BAWP include restoring the fixed inter predictor. The `write_u16`
@@ -69,22 +69,95 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
             .apply_bawp_rect_with(backend, plane, rect, 200, 12_800)
             .unwrap();
     });
-    measure(&label("write_u16"), || restore(&mut surface));
     let mut target = CurrentFrameSurface::Frame(&mut surface);
-    let initial: Vec<_> = words
-        .iter()
-        .map(|&v| v.min(depth.max_sample() - 3))
-        .collect();
+    let storage = target.plane_storage_size(plane).unwrap();
+    let full = PlaneRect::new(0, 0, storage.width(), storage.height()).unwrap();
+    let (_, stride) = target.rect_mut(plane, full).unwrap();
+    let max = depth.max_sample();
+    let fill = input[0].to_u16();
+    let check = |rows: PlaneRefRows<'_, T>, values: &[u16], delta: u16| {
+        assert_eq!(rows.len(), storage.height());
+        for (row, samples) in rows.enumerate() {
+            assert_eq!(samples.len(), storage.width());
+            for (column, sample) in samples.iter().enumerate() {
+                let want = if column < w && row < w {
+                    values[row * w + column] + delta
+                } else {
+                    fill
+                };
+                assert_eq!(sample.to_u16(), want);
+            }
+        }
+    };
+    let descriptor = format!(
+        r#"{{"version":1,"parity":true,"bit_depth":{},"width":{w},"height":{w},"source_stride":{w},"target_stride":{stride},"storage_width":{},"storage_height":{},"initial_sample":{fill},"samples":{}}}"#,
+        depth.bits(),
+        storage.width(),
+        storage.height(),
+        w * w
+    );
+    qualify(
+        host,
+        &label("write_u16"),
+        &descriptor,
+        sample_bytes(&words),
+        if depth == BitDepth::Eight {
+            "surface.checked-word-to-byte"
+        } else {
+            "surface.checked-word-copy"
+        },
+        &mut surface,
+        restore,
+        |surface| check(surface.rect_rows(plane, full).unwrap(), &words, 0),
+    );
+    let mut target = CurrentFrameSurface::Frame(&mut surface);
+    let initial: Vec<_> = words.iter().map(|&v| v.min(max - 3)).collect();
     target
         .write_u16_rect_with(backend, plane, rect, &initial, w)
         .unwrap();
-    let mut residual = 3;
-    measure(&label("constant_residual"), || {
-        black_box(&mut target)
-            .add_constant_residual_rect_block_with(backend, plane, 0, 0, size, residual)
+    let mut state = (target, 3);
+    let implementation = if depth == BitDepth::Eight {
+        "surface.constant-residual.bytes"
+    } else {
+        "surface.constant-residual.words"
+    };
+    let run = |(target, residual): &mut (CurrentFrameSurface<'_, '_, T>, i32)| {
+        target
+            .add_constant_residual_rect_block_with(backend, plane, 0, 0, size, *residual)
             .unwrap();
-        residual = -residual;
-    });
+        *residual = -*residual;
+    };
+    let descriptor = format!(
+        r#"{{"version":1,"parity":true,"bit_depth":{},"width":{w},"height":{w},"target_stride":{stride},"storage_width":{},"storage_height":{},"initial_sample":{fill},"samples":{},"initial_delta":3,"alternates":true}}"#,
+        depth.bits(),
+        storage.width(),
+        storage.height(),
+        w * w
+    );
+    qualify(
+        host,
+        &label("constant_residual"),
+        &descriptor,
+        sample_bytes(&initial),
+        implementation,
+        &mut state,
+        run,
+        |state| {
+            assert_eq!(state.1, -3);
+            check(state.0.rect_rows(plane, full).unwrap(), &initial, 3);
+
+            let mut workspace = CurrentFrameWorkspace::new(frame, input[0]).unwrap();
+            let mut workspace = CurrentFrameSurface::Frame(&mut workspace);
+            let above: Vec<_> = initial.iter().map(|&v| v + 3).collect();
+            workspace
+                .write_u16_rect_with(backend, plane, rect, &above, w)
+                .unwrap();
+            let mut reversed = (workspace, -3);
+            run(&mut reversed);
+            assert_eq!(reversed.1, 3);
+            check(reversed.0.rect_rows(plane, full).unwrap(), &initial, 0);
+        },
+    );
     surface
         .write_rect_with(backend, plane, rect, &input, w)
         .unwrap();
@@ -130,4 +203,119 @@ pub(super) fn run<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
             run(black_box(&mut surface));
         });
     }
+}
+
+pub(super) fn clipped<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
+    let backend = host.backend();
+    let visible = PlaneRect::new(0, 0, 39, 9).unwrap();
+    let frame = DecodedFrameInfo::new(
+        OutputIndex::new(0),
+        depth,
+        PixelFormat::Monochrome,
+        PlaneSize::new(39, 9).unwrap(),
+        visible,
+    )
+    .unwrap();
+    let plane = PlaneId::Y;
+    let fill = T::try_from_u16(17).unwrap();
+    let mut surface = CurrentFrameWorkspace::new(frame, fill).unwrap();
+    let mut target = CurrentFrameSurface::Frame(&mut surface);
+    let storage = target.plane_storage_size(plane).unwrap();
+    let (width, height) = (storage.width(), storage.height());
+    let full = PlaneRect::new(0, 0, width, height).unwrap();
+    let (_, target_stride) = target.rect_mut(plane, full).unwrap();
+    let (x, y, stride) = (width - 5, 1, 11);
+    let rect = PlaneRect::new(x, y, 8, 4).unwrap();
+    let max = depth.max_sample();
+    let valid: Vec<u16> = (0..4 * stride).map(|i| (i as u16 * 19) & max).collect();
+    let label = |name| format!("recon/{name}/{}bit/8x4-clipped-to-5x4", depth.bits());
+    let descriptor = |state: &str| {
+        format!(
+            r#"{{"version":1,"parity":true,"bit_depth":{},"width":8,"height":4,"store_width":5,"source_stride":{stride},"storage_width":{width},"storage_height":{height},"target_stride":{target_stride},"x":{x},"y":{y},"initial_sample":17,"state":"{state}"}}"#,
+            depth.bits()
+        )
+    };
+    let check = |target: &CurrentFrameSurface<'_, '_, T>, changes: Option<&[u16]>| {
+        let rows = target.rect_rows(plane, full).unwrap();
+        assert_eq!(rows.len(), height);
+        for (row, samples) in rows.enumerate() {
+            for (column, sample) in samples.iter().enumerate() {
+                let expected = if let Some(changes) = changes
+                    && (y..y + 4).contains(&row)
+                    && column >= x
+                {
+                    changes[(row - y) * stride + column - x]
+                } else {
+                    17
+                };
+                assert_eq!(sample.to_u16(), expected, "row {row}, column {column}");
+            }
+        }
+    };
+    for invalid in [true, false] {
+        let mut words = valid.clone();
+        let name = if invalid {
+            words[0] = max + 1;
+            "write_u16_no_write"
+        } else {
+            "write_u16"
+        };
+        let implementation = if invalid {
+            "surface.sample-reject"
+        } else if depth == BitDepth::Eight {
+            "surface.checked-word-to-byte"
+        } else {
+            "surface.checked-word-copy"
+        };
+        qualify(
+            host,
+            &label(name),
+            &descriptor(if invalid { "invalid" } else { "valid" }),
+            sample_bytes(&words),
+            implementation,
+            &mut target,
+            |target| {
+                let result =
+                    target.write_u16_rect_with(backend, plane, rect, black_box(&words), stride);
+                if invalid {
+                    assert!(result.is_err());
+                } else {
+                    result.unwrap();
+                }
+            },
+            |target| check(target, (!invalid).then_some(&words)),
+        );
+    }
+
+    let size = IntraRectBlockSize::new(3, 2).unwrap();
+    let residual: Vec<_> = (0..32).map(|i| [-2048i32, 0, 2048][i % 3]).collect();
+    let mut expected = valid.clone();
+    for row in 0..4 {
+        for column in 0..5 {
+            let at = row * stride + column;
+            expected[at] =
+                (i32::from(valid[at]) + residual[row * 8 + column]).clamp(0, i32::from(max)) as u16;
+        }
+    }
+    qualify(
+        host,
+        &label("add_residual_rows"),
+        &descriptor("restore words then add"),
+        sample_bytes(&valid).chain(residual.iter().flat_map(|sample| sample.to_le_bytes())),
+        if depth == BitDepth::Eight {
+            "surface.residual-rows.bytes"
+        } else {
+            "surface.residual-rows.words"
+        },
+        &mut target,
+        |target| {
+            target
+                .write_u16_rect_with(backend, plane, rect, black_box(&valid), stride)
+                .unwrap();
+            target
+                .add_residual_rect_block_with(backend, plane, x, y, size, black_box(&residual))
+                .unwrap();
+        },
+        |target| check(target, Some(&expected)),
+    );
 }

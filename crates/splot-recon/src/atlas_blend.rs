@@ -17,6 +17,47 @@ pub enum AtlasAlphaRow<'a> {
     Ten(&'a [u16]),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NearestRoute {
+    Copy,
+    Unzip,
+    Shuffle,
+    Gather,
+}
+
+#[inline]
+fn nearest_route(source: u32, width: u32, step: u32) -> NearestRoute {
+    if width == source {
+        return if step == 1 {
+            NearestRoute::Copy
+        } else {
+            NearestRoute::Unzip
+        };
+    }
+    if u64::from(step) * u64::from(source) <= u64::from(width) {
+        NearestRoute::Shuffle
+    } else {
+        NearestRoute::Gather
+    }
+}
+
+#[cfg(feature = "test-oracle")]
+/// Reports the nearest-row body selected by the production geometry.
+pub fn atlas_nearest_route(source: u32, width: u32, step: u32) -> &'static str {
+    match nearest_route(source, width, step) {
+        NearestRoute::Copy => "atlas.nearest.native-copy",
+        NearestRoute::Unzip => "atlas.nearest.unzip",
+        NearestRoute::Shuffle => {
+            if (8 * u64::from(step) * u64::from(source)).is_multiple_of(u64::from(width)) {
+                "atlas.nearest.fixed-shuffle"
+            } else {
+                "atlas.nearest.phase-shuffle"
+            }
+        }
+        NearestRoute::Gather => "atlas.nearest.gather-shuffle",
+    }
+}
+
 /// Decoded samples that support atlas composition.
 pub trait AtlasSample: ReconSample {
     /// Blends aligned texture and alpha rows into the destination with Annex D.5 rounding.
@@ -98,19 +139,20 @@ impl<T: IntraLaneSample> AtlasSample for T {
                 actual: available,
             });
         }
-        if width == source_width && step == 1 {
+        let route = nearest_route(source_width, width, step);
+        if route == NearestRoute::Copy {
             out.copy_from_slice(&source[first as usize..][..out.len()]); // splot-copy-ok: place a native row in the presentation canvas
             return Ok(());
         }
         splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
-            if width == source_width && step == 2 {
+            if route == NearestRoute::Unzip {
                 for (group, out) in out.chunks_mut(8).enumerate() {
                     let start = first as usize + group * 16;
                     let lo = load(simd, &source[start..]);
                     let hi = load(simd, source.get(start + 8..).unwrap_or(&[]));
                     store(simd, simd.unzip_low_u16x8(lo, hi), out);
                 }
-            } else if u64::from(step) * u64::from(source_width) <= u64::from(width) {
+            } else if route == NearestRoute::Shuffle {
                 let width = u64::from(width);
                 let delta = u64::from(step) * u64::from(source_width);
                 let mut offsets = [0u32; 8];
