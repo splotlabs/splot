@@ -5,38 +5,7 @@
 
 use super::*;
 
-fn pattern_plane<T: ReconSample>(
-    w: usize,
-    h: usize,
-    depth: BitDepth,
-    kind: u8,
-    salt: u64,
-) -> Vec<T> {
-    let max = depth.max_sample();
-    let mut state = 0x2545_f491_4f6c_dd1du64 ^ salt ^ ((w as u64) << 12) ^ u64::from(kind);
-    (0..w * h)
-        .map(|i| {
-            let v = match kind {
-                0 => 0,
-                1 => max,
-                2 => {
-                    if (i + (i / w)).is_multiple_of(2) {
-                        0
-                    } else {
-                        max
-                    }
-                }
-                _ => {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    (state as u16) % (max + 1)
-                }
-            };
-            T::try_from_u16(v).unwrap()
-        })
-        .collect()
-}
+use crate::restoration_test_pattern::pattern_plane;
 
 fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
     const R: usize = WIENER_NS_CHROMA_TAP_RADIUS;
@@ -58,8 +27,11 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                 let origin_x = 4usize;
                 let origin_y = 4usize;
                 for kind in 0..4u8 {
-                    let cbuf = pattern_plane::<T>(cpw, cph, depth, kind, 1);
-                    let lbuf = pattern_plane::<T>(lpw, lph, depth, kind, 2);
+                    let seed = 0x2545_f491_4f6c_dd1d;
+                    let cbuf =
+                        pattern_plane::<T>(cpw, cph, depth, kind, seed ^ 1 ^ ((cpw as u64) << 12));
+                    let lbuf =
+                        pattern_plane::<T>(lpw, lph, depth, kind, seed ^ 2 ^ ((lpw as u64) << 12));
                     let crows: Vec<&[T]> = cbuf.chunks_exact(cpw).collect();
                     let lrows: Vec<&[T]> = lbuf.chunks_exact(lpw).collect();
                     let luma_origin_x = (origin_x as isize - R as isize) << sub_x;

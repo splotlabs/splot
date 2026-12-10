@@ -5,32 +5,7 @@
 
 use super::*;
 
-fn pattern_plane<T: ReconSample>(w: usize, h: usize, depth: BitDepth, kind: u8) -> Vec<T> {
-    let max = depth.max_sample();
-    let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ ((w as u64) << 12) ^ u64::from(kind);
-    (0..w * h)
-        .map(|i| {
-            let v = match kind {
-                0 => 0,
-                1 => max,
-                2 => {
-                    if (i + (i / w)).is_multiple_of(2) {
-                        0
-                    } else {
-                        max
-                    }
-                }
-                _ => {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    (state as u16) % (max + 1)
-                }
-            };
-            T::try_from_u16(v).unwrap()
-        })
-        .collect()
-}
+use crate::restoration_test_pattern::pattern_plane;
 
 fn check_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
     const R: usize = WIENER_NS_LUMA_TAP_RADIUS;
@@ -54,7 +29,8 @@ fn check_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
             })
             .collect();
         for kind in 0..4u8 {
-            let buf = pattern_plane::<T>(pw, ph, depth, kind);
+            let seed = 0x9e37_79b9_7f4a_7c15 ^ ((pw as u64) << 12);
+            let buf = pattern_plane::<T>(pw, ph, depth, kind, seed);
             let rows: Vec<&[T]> = buf.chunks_exact(pw).collect();
             let params_uniform = WienerNsLumaFilter {
                 width: w,

@@ -5,33 +5,7 @@
 
 use super::*;
 
-fn pattern_plane<T: ReconSample>(w: usize, h: usize, depth: BitDepth, kind: u8) -> Vec<T> {
-    let max = depth.max_sample();
-    let mut state =
-        0x517c_c1b7_2722_0a95u64 ^ ((w as u64) << 16) ^ ((h as u64) << 8) ^ u64::from(kind);
-    (0..w * h)
-        .map(|i| {
-            let v = match kind {
-                0 => 0,
-                1 => max,
-                2 => {
-                    if (i + (i / w)).is_multiple_of(2) {
-                        0
-                    } else {
-                        max
-                    }
-                }
-                _ => {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    (state as u16) % (max + 1)
-                }
-            };
-            T::try_from_u16(v).unwrap()
-        })
-        .collect()
-}
+use crate::restoration_test_pattern::pattern_plane;
 
 #[expect(clippy::too_many_arguments)]
 fn scalar_classify_cell<T: ReconSample>(
@@ -131,7 +105,9 @@ fn check_classify_and_filter<T: ReconSample + Eq + core::fmt::Debug>(depth: BitD
         let pad_cls_w = w + 2 * R_CLS + 4;
         let pad_cls_h = h + 2 * R_CLS + 4;
         for kind in 0..4u8 {
-            let buf = pattern_plane::<T>(pad_cls_w, pad_cls_h, depth, kind);
+            let seed =
+                0x517c_c1b7_2722_0a95 ^ ((pad_cls_w as u64) << 16) ^ ((pad_cls_h as u64) << 8);
+            let buf = pattern_plane::<T>(pad_cls_w, pad_cls_h, depth, kind, seed);
             let rows: Vec<&[T]> = buf.chunks_exact(pad_cls_w).collect();
             let params = PcWienerClassifyParams {
                 x: 0,

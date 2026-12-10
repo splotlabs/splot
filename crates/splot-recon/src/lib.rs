@@ -85,6 +85,8 @@ pub use plane_pool::PlanePool;
 mod reconstruct;
 mod reconstruct_block;
 mod reference;
+#[cfg(test)]
+mod restoration_test_pattern;
 mod sample_range;
 pub use sample_range::{CheckedRows, SummedSample, sum_samples_with};
 mod secondary_transform;
