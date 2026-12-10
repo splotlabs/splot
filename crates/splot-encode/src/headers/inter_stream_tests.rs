@@ -2274,6 +2274,7 @@ fn switch_and_ras_headers_parse_back() {
         tools: EncoderToolFlags {
             ref_frame_mvs: true,
             tip: true,
+            df_sub_pu: true,
             long_term_frame_id_bits,
             ..EncoderToolFlags::default()
         },
@@ -2349,6 +2350,14 @@ fn switch_and_ras_headers_parse_back() {
         assert_eq!(inter.ref_frame_idx[..], *map, "{obu_type:?}");
         assert_eq!(inter.primary_ref_frame, Some(7), "{obu_type:?}");
         assert_eq!(inter.use_ref_frame_mvs, Some(false), "{obu_type:?}");
+        assert!(
+            !core
+                .deblocking_filter_params
+                .as_ref()
+                .unwrap()
+                .allow_df_sub_pu,
+            "{obu_type:?}"
+        );
         let lists_id = obu_type == ObuType::RasFrame;
         assert_eq!(
             core.ref_long_term_ids,
@@ -2387,6 +2396,13 @@ fn switch_and_ras_headers_parse_back() {
     };
     assert!(bad(InterFrameParams {
         leading: true,
+        ..switch
+    }));
+    assert!(bad(InterFrameParams {
+        filters: FrameFilterParams {
+            deblocking_sub_pu: true,
+            ..FrameFilterParams::default()
+        },
         ..switch
     }));
     assert!(bad(ras_of(2, 0b1000)));

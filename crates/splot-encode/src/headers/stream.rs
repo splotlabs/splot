@@ -1795,7 +1795,13 @@ pub(super) fn write_quant_and_filters(
         mi_row_starts: &row_starts.0,
     };
     let num_refs = lr_refs.num_ref_frames;
-    write_filter_params(w, seq, filters, (lr_refs, gdf), (frame_is_intra, lossless))?;
+    write_filter_params(
+        w,
+        seq,
+        filters,
+        (lr_refs, gdf),
+        (frame_is_intra, switch_frame, lossless),
+    )?;
     if seq
         .filter
         .as_ref()
@@ -1867,16 +1873,16 @@ fn write_ccso_reuse(
 
 /// § 5.18.5.2 `deblocking_filter_params()`, § 5.18.7.9 `gdf_params()`,
 /// § 5.18.7.10 `cdef_params()`, and § 5.18.7.11 `lr_params()` of `filters`.
-/// The encoder codes every frame that is not intra as `INTER_FRAME`. A single
-/// picture infers `gdf_frame_enable` and `cdef_frame_enable`: off GDF codes
-/// `gdf_per_block = 1` with every `use_gdf = 0`, and off CDEF codes one zero
-/// strength set at damping 3.
+/// Only `INTER_FRAME` (`!frame_is_intra && !switch_frame`) codes
+/// `allow_df_sub_pu` (§ 5.18.5.2). A single picture infers `gdf_frame_enable`
+/// and `cdef_frame_enable`: off GDF codes `gdf_per_block = 1` with every
+/// `use_gdf = 0`, and off CDEF codes one zero strength set at damping 3.
 fn write_filter_params(
     w: &mut BitWriter,
     seq: &SequenceHeader,
     filters: &FrameFilterParams,
     (lr_refs, gdf_geometry): (LrReferenceFilters<'_>, GdfGeometry<'_>),
-    (frame_is_intra, lossless): (bool, bool),
+    (frame_is_intra, switch_frame, lossless): (bool, bool, bool),
 ) -> Result<(), WriteError> {
     let num_planes = seq.num_planes();
     let delta = filters.deblocking_delta_q;
@@ -1895,7 +1901,8 @@ fn write_filter_params(
         .as_ref()
         .ok_or(WriteError::NonCanonicalFrameHeader { what: "sequence" })?
         .enable_df_sub_pu
-        && !frame_is_intra;
+        && !frame_is_intra
+        && !switch_frame;
     write_deblocking_filter_params(
         w,
         &deblocking,
