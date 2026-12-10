@@ -27,15 +27,32 @@ pub(super) trait Job {
 #[allow(clippy::inline_always, reason = "one dispatch per kernel call")]
 #[inline(always)]
 pub(super) fn run<J: Job>(t: Neon, job: J) -> J::Output {
+    dispatch(
+        t,
+        job,
+        #[cfg(test)]
+        |_| (),
+    )
+}
+
+#[allow(clippy::inline_always, reason = "one dispatch per kernel call")]
+#[inline(always)]
+fn dispatch<J: Job>(t: Neon, job: J, #[cfg(test)] observe: impl FnOnce(&'static str)) -> J::Output {
     if !std::arch::is_aarch64_feature_detected!("dotprod") || families() == 0 {
+        #[cfg(test)]
+        observe("mla");
         return job.mla(t);
     }
     let i8mm = job.usdot_wins() && std::arch::is_aarch64_feature_detected!("i8mm");
     // SAFETY: the CPU has `FEAT_DotProd`, and with `i8mm` `FEAT_I8MM`, detected above.
     unsafe {
         if i8mm && families() > 1 {
+            #[cfg(test)]
+            observe("usdot");
             job.usdot(t)
         } else {
+            #[cfg(test)]
+            observe("sdot");
             job.sdot(t)
         }
     }
@@ -237,8 +254,23 @@ impl Job for Programs<'_, '_> {
 std::thread_local! {
     /// The kernel families this test thread may run past multiply-accumulates:
     /// 0, 1 (`sdot`) or 2 (`sdot` and `usdot`).
-    pub(in crate::subpel_mc) static FAMILIES: core::cell::Cell<u8> =
-        const { core::cell::Cell::new(2) };
+    static FAMILIES: core::cell::Cell<u8> = const { core::cell::Cell::new(2) };
+}
+
+#[cfg(test)]
+pub(in crate::subpel_mc) fn with_family_cap<T>(cap: u8, test: impl FnOnce() -> T) -> T {
+    struct Restore<'a>(&'a core::cell::Cell<u8>, u8);
+
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    FAMILIES.with(|families| {
+        let _restore = Restore(families, families.replace(cap));
+        test()
+    })
 }
 
 #[cfg(test)]
@@ -249,4 +281,56 @@ fn families() -> u8 {
 #[cfg(not(test))]
 const fn families() -> u8 {
     2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Strip, dispatch, families, with_family_cap};
+    use crate::subpel_mc::{InterpolationFilter, block::Window, rows::Put};
+
+    #[test]
+    fn neon_dot_family_dispatch() {
+        let backend = crate::test_backend();
+        let neon = backend.neon_token().unwrap();
+        let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
+        let i8mm = std::arch::is_aarch64_feature_detected!("i8mm");
+        let samples: [u8; 32 * 16] = core::array::from_fn(|i| (i * 73 + i / 32 * 29) as u8);
+        let saved = families();
+        for (shape, start) in [("horizontal", [64, 0]), ("vertical", [0, 64])] {
+            let window = Window::new(InterpolationFilter::EightTap, 8, 8, start);
+            let block = window.block(&samples, 32, 0);
+            let mut reference = [0; 64];
+            for (cap, requested) in [(0, "mla"), (1, "sdot"), (2, "usdot")] {
+                let expected = match (cap, dotprod, i8mm, shape) {
+                    (0, _, _, _) | (_, false, _, _) => "mla",
+                    (2, true, true, "horizontal") => "usdot",
+                    _ => "sdot",
+                };
+                let mut output = [0_u8; 64];
+                let mut observed = None;
+                with_family_cap(cap, || {
+                    let mut put = Put {
+                        output: &mut output,
+                        stride: 8,
+                    };
+                    dispatch(neon, Strip(&block, &mut put), |family| {
+                        observed = Some(family);
+                    });
+                });
+                let observed = observed.unwrap();
+                assert_eq!(observed, expected);
+                assert_eq!(families(), saved);
+                if cap == 0 {
+                    assert!(output.iter().any(|&pixel| pixel != 0));
+                    reference = output;
+                }
+                assert_eq!(output, reference);
+                println!(
+                    "backend={} shape={shape} cap={cap} requested_max={requested} observed_dispatch={observed} fallback={} dotprod={dotprod} i8mm={i8mm}",
+                    backend.kind().as_str(),
+                    observed != requested,
+                );
+            }
+        }
+    }
 }

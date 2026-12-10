@@ -647,11 +647,9 @@ fn byte_lanes_and_register_cells_match_oracles() {
         let i8mm = dot && std::arch::is_aarch64_feature_detected!("i8mm");
         for families in [0, 1, 2] {
             if families == 0 || (families == 1 && dot) || i8mm {
-                eight_bit::neon::dot::FAMILIES.with(|cap| cap.set(families));
-                check_byte_lanes();
+                eight_bit::neon::dot::with_family_cap(families, check_byte_lanes);
             }
         }
-        eight_bit::neon::dot::FAMILIES.with(|cap| cap.set(2));
     }
     #[cfg(not(target_arch = "aarch64"))]
     check_byte_lanes();
