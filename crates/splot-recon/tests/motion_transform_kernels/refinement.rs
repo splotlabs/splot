@@ -164,7 +164,7 @@ pub(super) fn refinement<T: ReconSample>(backend: SimdBackend, depth: BitDepth) 
                         black_box([&view; 2]),
                         [[12, 12], [13, 13]],
                         [n, n],
-                    ))
+                    ));
                 },
                 |output| {
                     let want = (0..n)
@@ -183,13 +183,13 @@ pub(super) fn refinement<T: ReconSample>(backend: SimdBackend, depth: BitDepth) 
     tip(backend, depth, &pixels, input, p, &view);
 }
 
-fn tip<'a, T: ReconSample>(
+fn tip<T: ReconSample>(
     backend: SimdBackend,
     depth: BitDepth,
     pixels: &[T],
     input: u64,
     p: SubpelPredictParams,
-    view: &PlaneSlice<'a, T>,
+    view: &PlaneSlice<'_, T>,
 ) {
     const STRIDE: usize = 15;
     const AREA: usize = 12 * STRIDE + 2;
@@ -290,7 +290,7 @@ fn tip<'a, T: ReconSample>(
                     + u32::from(rows[1][i]) * 11
                     + 128)
                     >> 8) as u16)
-            )
+            );
         },
     );
 }

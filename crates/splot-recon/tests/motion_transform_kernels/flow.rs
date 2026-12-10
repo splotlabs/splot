@@ -66,7 +66,7 @@ pub(super) fn flow<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
                         DISTANCES,
                     )
                     .unwrap()
-                )
+                );
             },
         );
     }

@@ -116,7 +116,7 @@ impl<T: ReconSample> WarpFixture<'_, T> {
                             black_box(&mut dst[1..65]),
                             8,
                         )
-                        .unwrap()
+                        .unwrap();
                 },
                 |actual| {
                     let mut expected = [GUARD; 66];
@@ -154,7 +154,7 @@ impl<T: ReconSample> WarpFixture<'_, T> {
                             true,
                             black_box(dst[1..].first_chunk_mut::<64>().unwrap()),
                         )
-                        .unwrap()
+                        .unwrap();
                 },
                 |actual| {
                     let mut expected = [WARP_GUARD; 66];
@@ -205,7 +205,7 @@ impl<T: ReconSample> WarpFixture<'_, T> {
                         [0, 0, W, H],
                         black_box(&mut dst[1..]),
                     )
-                    .unwrap()
+                    .unwrap();
             },
             |actual| {
                 let mut expected = [WARP_GUARD; W * H + 2];
@@ -248,14 +248,14 @@ impl<T: ReconSample> WarpFixture<'_, T> {
                         false,
                     )
                     .unwrap(),
-                )
+                );
             },
             |output| {
                 assert_eq!(
                     *output,
                     scalar_ext_warp(&self.view, p, 0, 0, false),
                     "{label}"
-                )
+                );
             },
         );
     }
@@ -310,7 +310,7 @@ impl<T: ReconSample> WarpFixture<'_, T> {
                             stride: STRIDE,
                         },
                     )
-                    .unwrap()
+                    .unwrap();
                 },
                 |actual| {
                     let mut expected = [GUARD; H * STRIDE + 2];
@@ -343,11 +343,11 @@ impl<T: ReconSample> WarpFixture<'_, T> {
                         bounds,
                         ExtWarpOutput::Compound(black_box(&mut dst[1..])),
                     )
-                    .unwrap()
+                    .unwrap();
                 },
                 |actual| {
                     let mut expected = [WARP_GUARD; W * H + 2];
-                    for (dst, row) in expected[1..W * H + 1]
+                    for (dst, row) in expected[1..=W * H]
                         .as_chunks_mut::<W>()
                         .0
                         .iter_mut()
