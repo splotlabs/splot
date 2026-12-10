@@ -65,7 +65,7 @@ fn wedge_masks(host: ResolvedBackend, depth: BitDepth) {
                     (index, sign),
                     (sx, sy),
                 )
-                .unwrap()
+                .unwrap();
             },
             |mask| {
                 let mut expected = vec![u16::from(guard); mask.len()];
@@ -113,9 +113,10 @@ fn clipped_wedge<T: ReconSample>(host: ResolvedBackend, depth: BitDepth) {
     let mut expected = vec![guard; target.samples().len()];
     for row in 0..active_h {
         for col in 0..active_w {
-            let i = row * w + col;
+            let index = row * w + col;
             let weight = u32::from(wedge_weight((32, 32), (col, row), (1, 1), 7, false));
-            let sum = weight * u32::from(intra[i].to_u16()) + (64 - weight) * u32::from(words[i]);
+            let sum =
+                weight * u32::from(intra[index].to_u16()) + (64 - weight) * u32::from(words[index]);
             expected[(y + row) * stride + x + col] = ((sum + 32) >> 6) as u16;
         }
     }
