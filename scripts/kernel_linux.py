@@ -9,7 +9,6 @@ import platform
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 
 
@@ -162,13 +161,20 @@ def busy_percent(start, end, names):
 
 
 def activity_start(host):
-    return {"power": power_snapshot(host["placement"].get("cpu")), "jiffies": cpu_snapshot()}
+    placement = host["placement"]
+    target = placement.get("cpu")
+    siblings = placement.get("smt_siblings", [])
+    if target is None and len(host["allowed_cpus"]) == 1:
+        target = host["allowed_cpus"][0]
+        siblings = read_cpu_list(CPU_ROOT / f"cpu{target}" / "topology/thread_siblings_list")
+    return {"cpu": target, "smt_siblings": siblings, "power": power_snapshot(target), "jiffies": cpu_snapshot()}
 
 
 def activity_end(host, start):
-    placement = host["placement"]
-    target = placement.get("cpu")
-    names = ["cpu", *(f"cpu{cpu}" for cpu in placement.get("smt_siblings", []))]
+    target = start["cpu"]
+    siblings = start["smt_siblings"]
+    cpus = sorted({target, *siblings}) if target is not None else []
+    names = ["cpu", *(f"cpu{cpu}" for cpu in cpus)]
     stop = activity_start(host)
     busy = busy_percent(start["jiffies"], stop["jiffies"], names)
     warnings = []
@@ -180,22 +186,9 @@ def activity_end(host, start):
     throttle = {key: after[key] - before[key] for key in before.keys() & after.keys()}
     if any(value > 0 for value in throttle.values()):
         warnings.append("Linux recorded thermal throttling during the comparison.")
-    return {"busy_percent": busy, "power_before": start["power"], "power_after": stop["power"],
+    return {"cpu": target, "smt_siblings": siblings, "busy_percent": busy,
+            "power_before": start["power"], "power_after": stop["power"],
             "throttle_count_delta": throttle, "warnings": warnings}
-
-
-def report_activity(start):
-    """Print activity for the legacy comparator, including external affinity."""
-    names = ["cpu"]
-    if hasattr(os, "sched_getaffinity"):
-        affinity = sorted(os.sched_getaffinity(0))
-        print(f"CPU affinity {affinity}", file=sys.stderr)
-        if len(affinity) == 1:
-            cpu = affinity[0]
-            siblings = read_cpu_list(CPU_ROOT / f"cpu{cpu}" / "topology/thread_siblings_list")
-            names.extend(f"cpu{index}" for index in sorted({cpu, *siblings}))
-    for name, percent in busy_percent(start, cpu_snapshot(), names).items():
-        print(f"{name} busy during comparison {percent:.1f}%", file=sys.stderr)
 
 
 def perf_setup(host):
@@ -210,7 +203,7 @@ def perf_setup(host):
     if not executable:
         return {**result, "reason": "Linux perf is unavailable. Check that perf is on PATH."}
     try:
-        version = subprocess.run([executable, "--version"], capture_output=True, text=True, check=True)
+        version = subprocess.run([executable, "--version"], shell=False, capture_output=True, text=True, check=True)
     except (OSError, subprocess.CalledProcessError) as error:
         return {**result, "reason": "Linux perf could not report its version.",
                 "diagnostics": getattr(error, "stderr", None) or str(error)}
@@ -266,7 +259,7 @@ def collect(command, env, host, setup):
             fd = log.fileno()
             process = subprocess.run([setup["executable"], "stat", "--no-scale", "--no-big-num", "-x", ";",
                                       "--log-fd", str(fd), "-e", events, "--", *command],
-                                     capture_output=True, text=True, pass_fds=(fd,),
+                                     shell=False, capture_output=True, text=True, pass_fds=(fd,),
                                      env={**env, "LC_ALL": "C", "PERF_CONFIG": "/dev/null"}, **pin_options(host))
             log.seek(0)
             output = log.read()

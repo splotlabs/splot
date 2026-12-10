@@ -72,7 +72,7 @@ class PlacementTests(unittest.TestCase):
 
     def test_activity_warns_on_sibling_load_and_throttling(self):
         host = linux.preflight("p")
-        before = {"power": {"thermal_throttle": {"core_throttle_count": 1}},
+        before = {"cpu": 8, "smt_siblings": [4, 8], "power": {"thermal_throttle": {"core_throttle_count": 1}},
                   "jiffies": {"cpu4": [0] * 8}}
         after = {"power": {"thermal_throttle": {"core_throttle_count": 2}},
                  "jiffies": {"cpu4": [3, 0, 0, 1, 0, 0, 0, 0]}}
@@ -81,6 +81,20 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(activity["busy_percent"], {"cpu4": 75.0})
         self.assertEqual(activity["throttle_count_delta"], {"core_throttle_count": 1})
         self.assertEqual(len(activity["warnings"]), 2)
+
+    def test_activity_uses_inherited_single_cpu_without_qualifying_placement(self):
+        with patch.object(linux.os, "sched_getaffinity", return_value={8}):
+            host = linux.preflight()
+        idle = [0] * 8
+        busy = [1, 0, 0, 0, 0, 0, 0, 0]
+        with patch.object(linux, "cpu_snapshot", side_effect=[{"cpu4": idle, "cpu8": idle},
+                                                            {"cpu4": busy, "cpu8": busy}]):
+            activity = linux.activity_end(host, linux.activity_start(host))
+        self.assertEqual(host["placement"]["status"], "unrequested")
+        self.assertEqual(linux.pin_options(host), {})
+        self.assertEqual(activity["cpu"], 8)
+        self.assertEqual(activity["smt_siblings"], [4, 8])
+        self.assertEqual(activity["busy_percent"], {"cpu4": 100, "cpu8": 100})
 
 
 class AffinityTests(unittest.TestCase):
@@ -135,16 +149,29 @@ class PerfTests(unittest.TestCase):
                 self.assertEqual(record["status"], "unavailable")
                 self.assertIsNone(record["events"]["cycles"]["count"])
         child = subprocess.CompletedProcess([], 255, "", "No permission to enable cycles event.")
+        selector = "an exact test with spaces; one argument"
         with patch.object(linux.subprocess, "run", return_value=child) as run:
-            process, record = linux.collect(["/release/kernel", "--exact"], {}, self.host, self.setup)
+            process, record = linux.collect(["/release/kernel", selector, "--exact"], {}, self.host, self.setup)
         command = run.call_args.args[0]
-        self.assertEqual(command[-4:], ["{cpu_core/cycles/u,cpu_core/instructions/u}", "--", "/release/kernel", "--exact"])
+        self.assertEqual(command[-5:], ["{cpu_core/cycles/u,cpu_core/instructions/u}", "--",
+                                       "/release/kernel", selector, "--exact"])
+        self.assertIs(run.call_args.kwargs["shell"], False)
         self.assertIsNone(process)
         self.assertIn("denied access", record["reason"])
         self.assertIn("No permission", record["diagnostics"])
         with patch.object(linux.shutil, "which", return_value=None):
             missing = linux.perf_setup(self.host)
         self.assertEqual(linux.collect([], {}, self.host, missing), (None, missing))
+
+    def test_perf_version_uses_only_the_selected_executable(self):
+        executable = "/local tools/perf"
+        child = subprocess.CompletedProcess([], 0, "perf version 6.12.0\n", "")
+        with (patch.object(linux.shutil, "which", return_value=executable),
+              patch.object(linux.subprocess, "run", return_value=child) as run):
+            setup = linux.perf_setup(self.host)
+        self.assertEqual(setup["version"], "perf version 6.12.0")
+        self.assertEqual(run.call_args.args[0], [executable, "--version"])
+        self.assertIs(run.call_args.kwargs["shell"], False)
 
     def test_perf_log_excludes_child_diagnostics(self):
         sample = perf_sample()
