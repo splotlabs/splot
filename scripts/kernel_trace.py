@@ -61,7 +61,8 @@ padded calls in the denominator. Overlapping tile timings are ineligible.
 
 Positive savings mean the target was faster. Each term is calls per output
 frame times (portable minus target median ns/call). Identical implementations
-contribute zero. Inspect each A/A verdict for noise. Ordinary null ns/frame is
+contribute zero. A mapped case with an inconclusive verdict leaves the aggregate
+estimate unset. Individual projections retain their A/A noise and verdict. Ordinary null ns/frame is
 an absolute whole-process time. To measure a wall-time change, alternate the
 two ordinary release implementations with identical input, placement, window
 and thread count and check their frame hashes. Unmeasured stages, cache state
@@ -252,7 +253,8 @@ def measured_case(path, trace, binary, pin):
         "portable_selector": before["selector"], "target_selector": after["selector"],
         "portable_implementation": before["implementation"], "target_implementation": after["implementation"],
         "portable_path": paths[0], "target_path": paths[1], "raw_sha256": meta["raw_sha256"],
-        "verdict": row["verdict"], "before_ns_call": row["before"], "after_ns_call": row["after"],
+        "verdict": row["verdict"], "reason": row["reason"], "aa_noise_pct": row["aa_noise_pct"],
+        "before_ns_call": row["before"], "after_ns_call": row["after"],
     }
 
 
@@ -292,13 +294,16 @@ def rank(trace, cases):
             saving = 0
         case["estimated_saving_ns_frame"] = saving * case["calls"] / frames
     mapped = sum(c["calls"] for c in cases)
+    inconclusive = sum(c["calls"] for c in cases if c["verdict"] == "inconclusive")
     total = mapped + sum(unmapped.values())
     return {
         "revision": trace["revision"], "host": trace["host"], "stream_sha256": trace["stream_sha256"],
         "window": trace["window"], "trace_version": histogram["version"],
         "total_row_calls": total, "mapped_calls": mapped,
         "mapped_fraction": mapped / total if total else None, "unmapped_calls": unmapped,
-        "estimated_saving_ns_frame": sum(c["estimated_saving_ns_frame"] for c in cases) if mapped else None,
+        "inconclusive_mapped_calls": inconclusive,
+        "estimated_saving_ns_frame": (sum(c["estimated_saving_ns_frame"] for c in cases)
+                                      if mapped and not inconclusive else None),
         "ordinary_null_wall_ns_frame": statistics.median(wall) / frames,
         "row_bins_by_frequency": assignments,
         "ranking": sorted(cases, key=lambda c: (-c["estimated_saving_ns_frame"], c["case"])),

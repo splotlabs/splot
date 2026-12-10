@@ -44,6 +44,12 @@ class GdfRankingTests(unittest.TestCase):
         self.assertIsNone(rank(self.trace, [{**self.case, "target_implementation": "gdf.fearless.neon"}])
                           ["estimated_saving_ns_frame"])
 
+    def test_inconclusive_timing_keeps_coverage_but_cannot_support_a_total(self):
+        result = rank(self.trace, [{**self.case, "verdict": "inconclusive"}])
+        self.assertEqual(result["inconclusive_mapped_calls"], result["mapped_calls"])
+        self.assertEqual(result["ranking"][0]["estimated_saving_ns_frame"], 15)
+        self.assertIsNone(result["estimated_saving_ns_frame"])
+
     def test_comparison_requires_matching_compiler_flags_but_allows_independent_build_directories(self):
         context = dict.fromkeys(("rustc", "cargo", "profile_settings", "config_sha256", "lock_sha256"))
         def build(target, flags):
