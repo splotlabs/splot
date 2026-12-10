@@ -10,7 +10,7 @@ on:
         description: Reviewed Splot commit SHA
         required: true
       suite:
-        description: Kernel suite
+        description: Kernel suite, or all for the complete native snapshot
         required: true
       comparisons:
         description: Compare selector and policy pairs, or leave empty for snapshot only
@@ -48,7 +48,6 @@ jobs:
         env:
           AUDIT_REVISION: ${{ inputs.revision }}
           AUDIT_SUITE: ${{ inputs.suite }}
-          SPLOT_SIMD: avx512
           SPLOT_KERNEL_JSON: '2'
           RUST_MIN_STACK: '16777216'
         run: |
@@ -57,39 +56,61 @@ jobs:
           root = pathlib.Path.cwd()
           revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
           assert revision == os.environ['AUDIT_REVISION'], 'Use the full commit SHA.'
-          suite = os.environ['AUDIT_SUITE']
+          selection = os.environ['AUDIT_SUITE']
+          full = selection == 'all'
+          os.environ['SPLOT_SIMD'] = 'auto' if full else 'avx512'
           profile = 'ci-release'
           out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'kernel-pairs'
           out.mkdir()
+          command = [sys.executable, 'scripts/kernel-suite.py', 'list',
+                     '--profile', profile, '--snapshot']
+          if not full:
+              command.extend(['--suite', selection])
           with (out / 'catalog-linux.json').open('w') as destination:
-              subprocess.run([sys.executable, 'scripts/kernel-suite.py', 'list',
-                              '--suite', suite, '--profile', profile, '--snapshot'],
-                             stdout=destination, check=True)
+              subprocess.run(command, stdout=destination, check=True)
           catalog = json.loads((out / 'catalog-linux.json').read_text())
           producer = catalog['producer']
           assert producer['revision'] == revision
           assert producer['target'].startswith('x86_64-')
-          wide = [row for row in catalog['cases'] if row['selector'].startswith('wide/')]
-          assert any(row['selector'].endswith('/avx512')
-                     and row['implementation_isa'] == 'avx512' for row in wide)
+          rows = catalog['cases']
+          if not full:
+              rows = [row for row in rows if row['selector'].startswith('wide/')]
+              assert any(row['selector'].endswith('/avx512')
+                         and row['implementation_isa'] == 'avx512' for row in rows)
           sys.path.insert(0, 'scripts')
           spec = importlib.util.spec_from_file_location('kernel_cli', 'scripts/kernel-suite.py')
           cli = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(cli)
-          suites = {suite: cli.SUITES[suite]}
+          suites = cli.SUITES if full else {selection: cli.SUITES[selection]}
+          assert set(suites) == set(producer['binaries'])
           command = cli.build_command(profile, suites) + ['--target', producer['target']]
           cargo = subprocess.check_output(command, text=True)
-          binary = cli.executables(cargo, suites)[suite]
-          with open(binary, 'rb') as exe:
-              assert hashlib.file_digest(exe, 'sha256').hexdigest() == producer['binaries'][suite]
-          with (out / 'wide-verify.jsonl').open('w') as evidence:
-              for row in wide:
+          binaries = cli.executables(cargo, suites)
+          for suite, binary in binaries.items():
+              with open(binary, 'rb') as exe:
+                  assert hashlib.file_digest(exe, 'sha256').hexdigest() == producer['binaries'][suite]
+          failures = []
+          checked = 0
+          with (out / ('verify.jsonl' if full else 'wide-verify.jsonl')).open('w') as evidence:
+              for row in rows:
+                  suite = row['suite']
+                  if not (row['descriptor'] or {}).get('parity'):
+                      failures.append(f'{suite} / {row["selector"]}: missing parity contract')
+                      continue
                   env = {**os.environ, 'SPLOT_KERNEL_EXACT': '1', 'SPLOT_KERNEL': row['selector']}
-                  verified, = cli.run_suite(binary, suite, row['test'], env, root, 'verify', exact_test=True)
-                  assert verified == {**row, 'mode': 'verify'}, row
+                  try:
+                      verified, = cli.run_suite(binaries[suite], suite, row['test'], env, root,
+                                                'verify', exact_test=True)
+                      assert verified == {**row, 'mode': 'verify'}, 'Fixture identity changed.'
+                  except (SystemExit, ValueError, AssertionError) as error:
+                      failures.append(f'{suite} / {row["selector"]}: {error}')
+                      continue
                   print(json.dumps(verified), file=evidence)
-                  print(row['selector'], row['implementation_kind'], row['implementation_isa'])
-          print(f'Checked {len(wide)} listed wide cases. Catalog contains {len(catalog["cases"])} cases.')
+                  checked += 1
+          print(f'Checked {checked} of {len(rows)} selected cases. Catalog contains {len(catalog["cases"])} cases.')
+          if failures or not checked:
+              (out / 'failures.json').write_text(json.dumps(failures, indent=2) + '\n')
+              raise SystemExit(f'Failed {len(failures)} exact checks or contracts.')
       - name: Verify native kernel groups
         if: inputs.groups
         shell: python
