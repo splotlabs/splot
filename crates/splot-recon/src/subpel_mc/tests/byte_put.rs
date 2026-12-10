@@ -3,14 +3,11 @@
 
 use super::{
     BitDepth, InterpolationFilter, blend_compound_average_weighted_sample,
-    block::{Block, Window},
+    block::{Block, Sink, Window},
     full_pel_params, lcg, reference_subpel, reference_subpel_compound,
 };
 #[cfg(target_arch = "aarch64")]
-use super::{
-    eight_bit::neon,
-    rows::{Average, Prep, Put},
-};
+use super::{eight_bit::neon, rows::Put};
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
 #[cfg(target_arch = "aarch64")]
 use fearless_simd::Neon;
@@ -148,6 +145,10 @@ impl MotionCase<'_> {
             w * h * (1 + usize::from(pair)),
             if operation == "byte-put" {
                 String::new()
+            } else if operation.ends_with("-average") {
+                format!(
+                    r#", "operation":"{operation}","forward":{FORWARD},"pred0_order":"reverse-raster""#
+                )
             } else if operation == "bilinear-u8-u16" {
                 format!(
                     r#", "operation":"{operation}","source_type":"u8","destination_type":"u16""#
@@ -190,7 +191,6 @@ fn exercise_strips(
     extra: bool,
 ) {
     let block = black_box(block);
-    let [w, h] = case.dimensions;
     let stride = case.stride;
     let bytes = case.pixels(pixels);
     let job = &neon::Strip(
@@ -215,56 +215,92 @@ fn exercise_strips(
     if vertical {
         return;
     }
-    let words = guarded(w, h, stride, u16::MAX, pixels.iter().copied());
-    let prep = guarded(w, h, stride, i32::MIN, predictions.iter().copied());
-    let narrow: Vec<_> = predictions
-        .iter()
-        .map(|&value| i16::try_from(value).unwrap())
-        .collect();
-    let narrow_prep = guarded(w, h, stride, i16::MIN, narrow.iter().copied());
-    let average = guarded(
-        w,
-        h,
-        stride,
-        BYTE_GUARD,
-        predictions.iter().map(|&value| {
-            u8::try_from(blend_compound_average_weighted_sample(
-                value,
-                value,
-                BitDepth::Eight,
-                FORWARD as i16,
-            ))
-            .unwrap()
-        }),
-    );
     for_each_registered!(job, |info, family| {
         let variant = (info.variant, info, false);
-        macro_rules! strip_case {
-            ($name:literal, $expected:ident, |$out:ident| $sink:expr) => {
-                case.check($name, variant, (&$expected, ()), |$out| {
-                    family.run(t, neon::Strip(block, &mut $sink))
-                });
-            };
-        }
-        strip_case!("byte-put", bytes, |output| Put { output, stride });
+        case.check("byte-put", variant, (&bytes, ()), |output| {
+            family.run(t, neon::Strip(block, &mut Put { output, stride }));
+        });
         if extra {
-            strip_case!("word-put", words, |output| Put { output, stride });
-            strip_case!("wide-prep", prep, |output| Prep { output, stride });
-            strip_case!("narrow-prep", narrow_prep, |output| Prep { output, stride });
-            strip_case!("wide-average", average, |output| Average {
-                pred0: predictions,
-                w,
-                forward: FORWARD,
-                output,
-                stride
-            });
-            strip_case!("narrow-average", average, |output| Average {
-                pred0: &narrow,
-                w,
-                forward: FORWARD,
-                output,
-                stride
-            });
+            exercise_sinks(
+                case,
+                pixels,
+                predictions,
+                (info.variant, info.isa),
+                |_| info.implementation.to_owned(),
+                |sink| {
+                    super::eight_bit::with_byte_sink!(sink, block.w, |out| family
+                        .run(t, neon::Strip(block, out)));
+                },
+            );
+        }
+    });
+}
+
+fn exercise_sinks(
+    case: &MotionCase<'_>,
+    pixels: &[u16],
+    predictions: &[i32],
+    (variant, isa): (&str, &str),
+    implementation: impl Fn(&str) -> String,
+    mut run: impl FnMut(&mut Sink<'_>),
+) {
+    let [w, h] = case.dimensions;
+    let stride = case.stride;
+    macro_rules! sink_case {
+        ($fixture:expr, $name:literal, $expected:expr, |$output:ident| $sink:expr) => {
+            $fixture.measure(
+                $name,
+                (variant, &implementation($name), false),
+                KernelSource::NativeSimd(isa),
+                (&$expected, ()),
+                |$output| run(&mut $sink),
+            );
+        };
+    }
+    let words = guarded(w, h, stride, u16::MAX, pixels.iter().copied());
+    let prep = guarded(w, h, stride, i32::MIN, predictions.iter().copied());
+    let narrow = |&v: &i32| i16::try_from(v).unwrap();
+    let prep_narrow = guarded(w, h, stride, i16::MIN, predictions.iter().map(narrow));
+    let pred0: Vec<_> = predictions.iter().rev().copied().collect();
+    let pred0_narrow: Vec<_> = pred0.iter().map(narrow).collect();
+    let average = case.compound_pixels([&pred0, predictions]);
+    sink_case!(case, "word-put", words, |output| Sink::PutWide {
+        output,
+        stride,
+        max: 255
+    });
+    sink_case!(case, "wide-prep", prep, |output| Sink::Prep {
+        output,
+        stride
+    });
+    sink_case!(case, "narrow-prep", prep_narrow, |output| {
+        Sink::PrepNarrow { output, stride }
+    });
+    let with_pred0 = |hash: u64| MotionCase {
+        signature: fingerprint(
+            case.signature
+                .to_le_bytes()
+                .into_iter()
+                .chain(hash.to_le_bytes()),
+        ),
+        ..*case
+    };
+    let wide = with_pred0(fingerprint(pred0.iter().flat_map(|x| x.to_le_bytes())));
+    let narrow = with_pred0(fingerprint(
+        pred0_narrow.iter().flat_map(|x| x.to_le_bytes()),
+    ));
+    sink_case!(wide, "wide-average", average, |output| Sink::Average {
+        pred0: &pred0,
+        forward: FORWARD,
+        output,
+        stride
+    });
+    sink_case!(narrow, "narrow-average", average, |output| {
+        Sink::AverageNarrow {
+            pred0: &pred0_narrow,
+            forward: FORWARD,
+            output,
+            stride,
         }
     });
 }
@@ -515,7 +551,14 @@ fn kernel_timing_byte_put() {
                 let blocks = [&block, &other];
                 let predictions = [preds.as_slice(), other_preds.as_slice()];
                 #[cfg(target_arch = "x86_64")]
-                x86::cells(&case, resolved.backend(), blocks, &pixels, predictions);
+                x86::cells(
+                    &case,
+                    resolved.backend(),
+                    blocks,
+                    &pixels,
+                    predictions,
+                    &words,
+                );
                 #[cfg(target_arch = "aarch64")]
                 {
                     let windows = [case.phase, [p.start_x, p.start_y]]

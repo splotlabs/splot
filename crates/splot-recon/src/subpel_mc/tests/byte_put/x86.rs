@@ -17,6 +17,7 @@ pub(super) fn cells(
     blocks: [&Block<'_, u8>; 2],
     pixels: &[u16],
     predictions: [&[i32]; 2],
+    words: &[u16],
 ) {
     let [first, _] = blocks;
     let [w, h] = case.dimensions;
@@ -36,6 +37,14 @@ pub(super) fn cells(
         return;
     };
     assert!(blocks.iter().all(|b| eight_bit::fits(b) && avx2::fits(b)));
+    exercise_sinks(
+        case,
+        pixels,
+        predictions[0],
+        ("avx2", "avx2"),
+        |sink| format!("subpel.{sink}.strips.avx2"),
+        |sink| avx2::predict_on(token, black_box(first), sink),
+    );
     assert!(avx2::admits_put_cell(first));
     let source = KernelSource::NativeSimd("avx2");
     case.measure(
@@ -80,6 +89,70 @@ pub(super) fn cells(
                 output,
                 stride,
             );
+        },
+    );
+    clamped_cells(case, token, first.source, words);
+}
+
+fn clamped_cells(case: &MotionCase<'_>, token: fearless_simd::Avx2, input: &[u8], words: &[u16]) {
+    let [w, h] = case.dimensions;
+    let filter = InterpolationFilter::EightTap;
+    let [_, y] = case.phase;
+    let starts = [[320, y], [320 + SECOND_X, y]];
+    let case = MotionCase {
+        label: &format!("subpel/8/{w}x{h}/2d-clamped"),
+        direction: "2d-clamped",
+        phase: starts[0],
+        ..*case
+    };
+    let view = PlaneSlice::from_contiguous(input, SOURCE, SOURCE).unwrap();
+    let windows = starts.map(|start| Window::new(filter, w, h, start));
+    assert!(
+        windows
+            .iter()
+            .all(|window| window.origin(GEOMETRY, BOUNDS).is_none()
+                && window.direct_padded_block(&view, BOUNDS).is_none())
+    );
+    let predictions = starts.map(|[x, y]| {
+        let mut p = full_pel_params(filter, w, h, 0, 0, SOURCE as i32, SOURCE as i32);
+        p.start_x = x;
+        p.start_y = y;
+        reference_subpel_compound(words, SOURCE, SOURCE, &p)
+    });
+    let expected = case.compound_pixels(predictions.each_ref().map(Vec::as_slice));
+    let stride = case.stride;
+    let source = KernelSource::NativeSimd("avx2");
+    case.measure(
+        "cell-windows",
+        ("avx2", "subpel.cell-windows.avx2", false),
+        source,
+        (&expected, true),
+        |output| {
+            avx2::cell::compound_windows(
+                token,
+                [&view; 2],
+                black_box(&windows),
+                [BOUNDS; 2],
+                FORWARD,
+                output,
+                stride,
+            )
+        },
+    );
+    let cells = [([0, 0], starts.map(|start| (start, BOUNDS)))];
+    case.measure(
+        "cell-program",
+        ("avx2", "subpel.cell-program.avx2", false),
+        source,
+        (&expected, [[1, 0, 0, 0], [0; 4]]),
+        |output| {
+            avx2::cell::program(
+                token,
+                &mut [Some(([view; 2], output, stride)), None],
+                (usize::from(filter.pass_index(u32::from(windows[0].w))), w),
+                black_box(&cells),
+                (FORWARD, 255),
+            )
         },
     );
 }

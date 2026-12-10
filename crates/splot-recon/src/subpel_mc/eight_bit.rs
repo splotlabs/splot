@@ -9,6 +9,65 @@ use crate::PlaneSlice;
 use crate::format::ReconSample;
 use splot_core::simd::SimdBackend;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! with_byte_sink {
+    ($sink:expr, $w:expr, |$out:ident| $run:expr) => {{
+        use $crate::subpel_mc::block::Sink;
+        use $crate::subpel_mc::rows::{Average, Prep, Put};
+        macro_rules! apply {
+            ($row:expr) => {{
+                let $out = &mut $row;
+                $run
+            }};
+        }
+        match $sink {
+            Sink::Put { output, stride } => apply!(Put {
+                output,
+                stride: *stride
+            }),
+            Sink::PutWide { output, stride, .. } => apply!(Put {
+                output,
+                stride: *stride
+            }),
+            Sink::Prep { output, stride } => apply!(Prep {
+                output,
+                stride: *stride
+            }),
+            Sink::PrepNarrow { output, stride } => apply!(Prep {
+                output,
+                stride: *stride
+            }),
+            Sink::Average {
+                pred0,
+                forward,
+                output,
+                stride,
+            } => apply!(Average {
+                pred0,
+                w: $w,
+                forward: *forward,
+                output,
+                stride: *stride,
+            }),
+            Sink::AverageNarrow {
+                pred0,
+                forward,
+                output,
+                stride,
+            } => apply!(Average {
+                pred0,
+                w: $w,
+                forward: *forward,
+                output,
+                stride: *stride,
+            }),
+            Sink::AverageWide { .. } => {}
+        }
+    }};
+}
+#[cfg(all(test, target_arch = "aarch64"))]
+pub(super) use with_byte_sink;
+
 #[cfg(target_arch = "x86_64")]
 pub(super) mod avx2;
 #[cfg(target_arch = "aarch64")]
