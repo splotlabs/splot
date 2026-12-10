@@ -4,6 +4,8 @@
 //! One-call refine-MV search windows against general prediction and scalar search.
 
 use super::*;
+use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+use std::hint::black_box;
 
 fn plane(seed: u32, [w, h, stride]: [usize; 3], max: u16) -> Vec<u16> {
     let mut state = seed.wrapping_mul(2_654_435_761) | 1;
@@ -350,8 +352,6 @@ fn search_windows_ties_extremes_and_contract_rejections() {
 #[test]
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_refinemv_bytes() {
-    use crate::kernel_timing::KernelSource;
-
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
     let backend = resolved.backend();
     let selection = (policy.as_str(), resolved.name());
@@ -382,18 +382,17 @@ fn kernel_timing_refinemv_bytes() {
     }
 }
 
+const STRIDE: usize = 40;
+const GUARD: u16 = 165;
+type Variant<'a> = (&'a str, &'a str, KernelSource<'a>);
+
 fn byte_cases<T: Copy>(
     (policy, resolved): (&str, &str),
-    (variant, body, source): (&str, &str, crate::kernel_timing::KernelSource<'_>),
+    (variant, body, source): Variant<'_>,
     token: T,
     window: impl Fn(T, &[u8], [usize; 2], [usize; 2], [u8; 2], &mut [u8]),
     search: impl Fn(T, [&[u8]; 2], [usize; 2], bool) -> (i32, i32),
 ) {
-    use crate::kernel_timing::{Fixture, checked_case, fingerprint};
-    use std::hint::black_box;
-
-    const STRIDE: usize = 40;
-    const GUARD: u8 = 165;
     let words = plane(3, [STRIDE; 3], 255);
     let bytes: Vec<_> = words.iter().map(|&s| s as u8).collect();
     for size @ [w, h] in [[16, 16], [16, 24], [24, 16], [24, 24]] {
@@ -413,27 +412,12 @@ fn byte_cases<T: Copy>(
             source,
             production_dispatch: false,
         };
-        let area = w * h;
-        let at = [3 * STRIDE + 6, STRIDE];
-        let mut output = vec![GUARD; area + 2];
-        checked_case(
-            &format!("{workload}/{variant}"),
-            &fixture,
-            output.as_mut_slice(),
-            |out| {
-                let (src, at, size, phases) = black_box((bytes.as_slice(), at, size, [3, 9]));
-                window(token, src, at, size, phases, &mut out[1..=area])
-            },
-            |out, ()| {
-                let p = window_params(size, [5, 2], [3, 9], [STRIDE; 2], BitDepth::Eight);
-                let reference = reference_subpel(&words, STRIDE, STRIDE, &p);
-                let mut expected = vec![GUARD; out.len()];
-                for (dst, &sample) in expected[1..=w * (h - 1)].iter_mut().zip(&reference) {
-                    *dst = sample as u8;
-                }
-                assert_eq!(out, expected);
-            },
-        );
+        let p = window_params(size, [5, 2], [3, 9], [STRIDE; 2], BitDepth::Eight);
+        check_window(&fixture, variant, &words, &p, |out| {
+            let at = [3 * STRIDE + 6, STRIDE];
+            let (src, at, size, phases) = black_box((bytes.as_slice(), at, size, [3, 9]));
+            window(token, src, at, size, phases, out);
+        });
         let windows = [3, 11].map(|seed| {
             plane(seed, [w, h, w], 255)
                 .into_iter()
@@ -465,5 +449,118 @@ fn byte_cases<T: Copy>(
                 |(), offset| assert_eq!(offset, scalar_search(pair, size, allow, 0).0),
             );
         }
+    }
+}
+
+fn check_window<T: ReconSample>(
+    fixture: &Fixture<'_>,
+    variant: &str,
+    words: &[u16],
+    p: &SubpelPredictParams,
+    mut run: impl FnMut(&mut [T]),
+) {
+    let area = p.w * p.h;
+    let mut output = vec![T::try_from_u16(GUARD).unwrap(); area + 2];
+    checked_case(
+        &format!("{}/{variant}", fixture.workload_id),
+        fixture,
+        output.as_mut_slice(),
+        |out| run(&mut out[1..=area]),
+        |out, ()| {
+            let mut expected = vec![GUARD; out.len()];
+            let written = area - p.w;
+            expected[1..=written]
+                .copy_from_slice(&reference_subpel(words, STRIDE, STRIDE, p)[..written]);
+            assert_eq!(out.iter().map(|s| s.to_u16()).collect::<Vec<_>>(), expected);
+        },
+    );
+}
+
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_refinemv_planned_windows() {
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let backend = resolved.backend();
+    let selection = (policy.as_str(), resolved.name());
+    let isa = backend.kind().as_str();
+    let body = format!("generic.{isa}");
+    splot_core::with_simd!(backend, simd => {
+        let variant = ("generic", body.as_str(), KernelSource::generic(isa));
+        planned_cases::<u8, _>(selection, variant, simd, refinemv_window::generic::window);
+        let source = if cfg!(target_arch = "aarch64") { KernelSource::Composite } else { variant.2 };
+        planned_cases::<u16, _>(selection, ("generic", &body, source), simd, refinemv_window::generic::window);
+    });
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = backend.avx2_token() {
+        let variant = ("avx2", "avx2", KernelSource::NativeSimd("avx2"));
+        planned_cases(selection, variant, t, refinemv_window::avx2::window_u8);
+        planned_cases(selection, variant, t, refinemv_window::avx2::window_u16);
+    }
+}
+
+fn planned_cases<P: ReconSample, T: Copy>(
+    (policy, resolved): (&str, &str),
+    (variant, body, source): Variant<'_>,
+    token: T,
+    window: impl Fn(T, &[P], &refinemv_window::Plan, [usize; 2], &mut [P]),
+) {
+    let byte = P::MAX_VALUE == 255;
+    let (depth, lanes) = if byte {
+        (BitDepth::Eight, 16)
+    } else {
+        (BitDepth::Ten, 8)
+    };
+    let bits = depth.bits();
+    let words = plane(3, [STRIDE; 3], depth.max_sample());
+    let pixels: Vec<_> = words.iter().map(|&s| P::try_from_u16(s).unwrap()).collect();
+    let input_bytes: Vec<_> = if let Some(bytes) = P::u8_slice(&pixels) {
+        bytes.to_vec()
+    } else {
+        words.iter().flat_map(|s| s.to_le_bytes()).collect()
+    };
+    let view = PlaneSlice::from_contiguous(&pixels, STRIDE, STRIDE).unwrap();
+    let implementation = format!("refinemv.{}.planned-window.{body}", P::TYPE_NAME);
+    for size @ [w, h] in [[16, 16], [16, 24], [24, 16], [24, 24]] {
+        let p = window_params(size, [-5, 2], [3, 9], [STRIDE; 2], depth);
+        let plan = refinemv_window::plan(&view, &p, lanes).unwrap();
+        let input = fingerprint(
+            input_bytes
+                .iter()
+                .copied()
+                .chain(plan.rows.into_iter().flat_map(i32::to_le_bytes))
+                .chain(plan.stride.to_le_bytes())
+                .chain(plan.loads.into_iter().flatten().flat_map(i32::to_le_bytes))
+                .chain(
+                    plan.taps
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|tap| tap as u8),
+                )
+                .chain(plan.phases),
+        );
+        let workload = format!("refinemv/{bits}/planned-window-{w}x{h}");
+        let descriptor = format!(
+            r#"{{"version":1,"parity":true,"bit_depth":{bits},"shape":[{w},{h}],"source_shape":[40,40],"stride":{STRIDE},"start":[-5,2],"phase":[3,9],"clip":[{},{},{},{}],"seed":3,"guard":{GUARD},"pixels_per_call":{}}}"#,
+            p.first_x,
+            p.first_y,
+            p.last_x,
+            p.last_y,
+            w * (h - 1)
+        );
+        let fixture = Fixture {
+            workload_id: &workload,
+            descriptor: &descriptor,
+            input_fingerprint: input,
+            requested_policy: policy,
+            resolved_backend: resolved,
+            implementation: &implementation,
+            source,
+            production_dispatch: false,
+        };
+        check_window(&fixture, variant, &words, &p, |out| {
+            let (src, plan, size) = black_box((pixels.as_slice(), &plan, size));
+            window(token, src, plan, size, out);
+        });
     }
 }

@@ -482,7 +482,7 @@ pub(super) mod generic {
 }
 
 #[cfg(target_arch = "x86_64")]
-mod avx2 {
+pub(super) mod avx2 {
     use super::Plan;
     use core::arch::x86_64::*;
     use fearless_simd::{Avx2, SimdBase, SimdFrom, u8x16, u16x8, u16x16};
@@ -491,7 +491,7 @@ mod avx2 {
 
     fearless_simd::kernel!(
         #[inline]
-        pub(super) fn window_u8(
+        pub(in crate::subpel_mc) fn window_u8(
             t: Avx2,
             source: &[u8],
             plan: &Plan,
@@ -589,7 +589,7 @@ mod avx2 {
 
     fearless_simd::kernel!(
         #[inline]
-        pub(super) fn window_u16(
+        pub(in crate::subpel_mc) fn window_u16(
             t: Avx2,
             source: &[u16],
             plan: &Plan,
