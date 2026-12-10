@@ -100,7 +100,7 @@ impl MotionCase<'_> {
     ) {
         self.measure(
             operation,
-            (variant, info.implementation, dispatch),
+            (variant, &info.implementation(), dispatch),
             KernelSource::NativeSimd(info.isa),
             (expected, result),
             call,
@@ -231,7 +231,7 @@ fn exercise_strips(
                 pixels,
                 predictions,
                 (info.variant, info.isa),
-                |_| info.implementation.to_owned(),
+                |operation| format!("subpel.{operation}.strips.neon.{}", info.variant),
                 |sink| {
                     super::eight_bit::with_byte_sink!(sink, block.w, |out| family
                         .run(t, neon::Strip(block, out)));

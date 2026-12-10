@@ -15,6 +15,9 @@ use fearless_simd::Neon;
 pub(in crate::subpel_mc) trait Job {
     type Output;
 
+    #[cfg(test)]
+    const CALLABLE: &'static str;
+
     fn usdot_wins(&self) -> bool;
 
     #[cfg(test)]
@@ -69,10 +72,10 @@ mod selection {
 
             #[cfg(test)]
             impl Family {
-                const fn info(self) -> FamilyInfo {
+                const fn info(self, callable: &'static str) -> FamilyInfo {
                     match self {
                         $(Self::$family => FamilyInfo {
-                            implementation: concat!("subpel.byte.neon.", stringify!($call)),
+                            callable,
                             variant: stringify!($call),
                             isa: $isa,
                         }),+
@@ -90,8 +93,8 @@ mod selection {
                     match CAP { $($cap => Family::$family,)+ _ => unreachable!() }
                 }
 
-                pub(in crate::subpel_mc) const fn info(&self) -> FamilyInfo {
-                    Self::family().info()
+                pub(in crate::subpel_mc) fn info(&self, job: &impl Job) -> FamilyInfo {
+                    info_for(job, Self::family())
                 }
 
                 #[inline]
@@ -102,12 +105,13 @@ mod selection {
 
             #[cfg(test)]
             macro_rules! for_each_registered {
-                ($d job:expr, |$d info:ident, $d family:ident| $d body:block) => {
-                    $(if let Some($d family) = $d crate::subpel_mc::eight_bit::neon::dot::DirectFamily::<$cap>::admit($d job) {
-                        let $d info = $d family.info();
+                ($d job:expr, |$d info:ident, $d family:ident| $d body:block) => {{
+                    let job = $d job;
+                    $(if let Some($d family) = $d crate::subpel_mc::eight_bit::neon::dot::DirectFamily::<$cap>::admit(job) {
+                        let $d info = $d family.info(job);
                         $d body
                     })+
-                };
+                }};
             }
 
             #[cfg(test)]
@@ -125,9 +129,16 @@ mod selection {
     #[cfg(test)]
     #[derive(Clone, Copy)]
     pub(in crate::subpel_mc) struct FamilyInfo {
-        pub(in crate::subpel_mc) implementation: &'static str,
+        callable: &'static str,
         pub(in crate::subpel_mc) variant: &'static str,
         pub(in crate::subpel_mc) isa: &'static str,
+    }
+
+    #[cfg(test)]
+    impl FamilyInfo {
+        pub(in crate::subpel_mc) fn implementation(self) -> String {
+            format!("{}.{}", self.callable, self.variant)
+        }
     }
 
     #[cfg(test)]
@@ -135,14 +146,19 @@ mod selection {
 
     #[cfg(test)]
     pub(in crate::subpel_mc) fn family_info(job: &impl Job) -> FamilyInfo {
+        info_for(job, select(families(), || job.usdot_wins()).0)
+    }
+
+    #[cfg(test)]
+    fn info_for<J: Job>(job: &J, family: Family) -> FamilyInfo {
         if job.direct_rank() == 0 {
             return FamilyInfo {
-                implementation: "subpel.byte.neon.shared",
+                callable: J::CALLABLE,
                 variant: "shared",
                 isa: "neon",
             };
         }
-        select(families(), || job.usdot_wins()).0.info()
+        family.info(J::CALLABLE)
     }
 }
 pub(super) use selection::run;
@@ -196,6 +212,9 @@ pub(super) fn usdot_lane<const L: usize>(
 impl<O: ByteOut> Job for Strip<'_, '_, O> {
     type Output = ();
 
+    #[cfg(test)]
+    const CALLABLE: &'static str = "subpel.byte.neon";
+
     #[inline]
     fn usdot_wins(&self) -> bool {
         strip_usdot_wins(self.0)
@@ -226,6 +245,9 @@ impl<O: ByteOut> Job for Strip<'_, '_, O> {
 
 impl<O: ByteOut> Job for Strips<'_, '_, O> {
     type Output = ();
+
+    #[cfg(test)]
+    const CALLABLE: &'static str = "subpel.paired-put.neon";
 
     #[inline]
     fn usdot_wins(&self) -> bool {
@@ -263,6 +285,13 @@ impl<O: ByteOut> Job for Strips<'_, '_, O> {
 
 impl<const CELL: bool, const P: usize> Job for Compound<'_, '_, CELL, P> {
     type Output = ();
+
+    #[cfg(test)]
+    const CALLABLE: &'static str = if CELL {
+        "subpel.compound-cell.neon"
+    } else {
+        "subpel.compound-strips.neon"
+    };
 
     #[inline]
     fn usdot_wins(&self) -> bool {
@@ -317,6 +346,9 @@ impl<const CELL: bool, const P: usize> Job for Compound<'_, '_, CELL, P> {
 impl Job for Windows<'_, '_> {
     type Output = bool;
 
+    #[cfg(test)]
+    const CALLABLE: &'static str = "subpel.cell-windows.neon";
+
     #[inline]
     fn usdot_wins(&self) -> bool {
         self.1
@@ -361,6 +393,9 @@ impl Job for Windows<'_, '_> {
 
 impl Job for Programs<'_, '_> {
     type Output = ();
+
+    #[cfg(test)]
+    const CALLABLE: &'static str = "subpel.cell-program.neon";
 
     #[inline]
     fn usdot_wins(&self) -> bool {
@@ -507,8 +542,10 @@ mod tests {
                     ),
                 );
                 assert_eq!(output, reference);
-                assert!(!available.contains(&info.implementation));
-                available.push(info.implementation);
+                let implementation = info.implementation();
+                assert_eq!(implementation, format!("subpel.byte.neon.{}", info.variant));
+                assert!(!available.contains(&implementation));
+                available.push(implementation);
             });
             assert_eq!(
                 available.len(),
