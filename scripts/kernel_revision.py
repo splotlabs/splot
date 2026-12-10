@@ -692,11 +692,10 @@ def compare(args, root, test, build_command, executables):
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "splot/kernel-suite"
     cache = cache.resolve()
     temporary_parent = Path(tempfile.gettempdir()).resolve()
-    if args.dirty:
-        checkout_root = root.resolve()
-        for variable, directory in (("XDG_CACHE_HOME", cache), ("TMPDIR", temporary_parent)):
-            if directory.is_relative_to(checkout_root):
-                raise ValueError(f"Set {variable} to a directory outside the source checkout for --dirty.")
+    checkout_root = root.resolve()
+    for variable, directory in (("XDG_CACHE_HOME", cache), ("TMPDIR", temporary_parent)):
+        if directory.is_relative_to(checkout_root):
+            raise ValueError(f"Set {variable} to a directory outside the source checkout for kernel-suite.py compare.")
     out = args.out.resolve()
     out.mkdir(parents=True, mode=0o700)
     # An empty directory marks the report before the first file can reach the source snapshot.

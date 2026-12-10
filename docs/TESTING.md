@@ -51,7 +51,7 @@ directory per run.
 With `--dirty`, the snapshot skips `metadata.json`, `raw.jsonl`, `summary.md`,
 `replay.txt`, and `diagnostics.log` in recognized report directories. The new
 report's `diagnostics.log` lists the skipped paths. Store ordinary inputs elsewhere.
-For `--dirty`, keep the cache and temporary files outside the source checkout.
+Keep the cache and temporary files outside the source checkout.
 Set `XDG_CACHE_HOME` and `TMPDIR` if necessary.
 
 ```sh

@@ -137,7 +137,7 @@ class KernelRevisionTest(unittest.TestCase):
         self.assertIn("Excluded reserved report file previous/summary.md",
                       (out / "diagnostics.log").read_text())
 
-    def test_compare_rejects_in_checkout_storage_only_for_dirty_runs(self):
+    def test_compare_rejects_in_checkout_storage_for_clean_and_dirty_runs(self):
         for variable in ("XDG_CACHE_HOME", "TMPDIR"):
             with self.subTest(variable=variable):
                 storage = self.repo / variable
@@ -156,17 +156,16 @@ class KernelRevisionTest(unittest.TestCase):
                 with patch.dict(os.environ, environment), patch.object(tempfile, "tempdir", None), \
                         patch.object(runner, "build_suite", side_effect=KeyboardInterrupt) as build, \
                         redirect_stderr(io.StringIO()):
-                    with self.assertRaisesRegex(ValueError, f"Set {variable}.*outside the source checkout"):
-                        runner.compare(args, self.repo, "test", lambda *_: [], None)
-                    self.assertFalse(args.out.exists())
-                    self.assertEqual(list(storage.iterdir()), [neighbor])
-                    self.assertEqual(neighbor.read_text(), "Keep this input")
-                    build.assert_not_called()
-
-                    args.dirty = False
-                    args.out = self.root / f"{variable}-clean-report"
-                    self.assertEqual(runner.compare(args, self.repo, "test", lambda *_: [], None), 130)
-                    build.assert_called_once()
+                    for dirty in (True, False):
+                        with self.subTest(dirty=dirty):
+                            args.dirty = dirty
+                            args.out = self.root / f"{variable}-{dirty}-report"
+                            with self.assertRaisesRegex(ValueError, f"Set {variable}.*outside the source checkout"):
+                                runner.compare(args, self.repo, "test", lambda *_: [], None)
+                            self.assertFalse(args.out.exists())
+                            self.assertEqual(list(storage.iterdir()), [neighbor])
+                            self.assertEqual(neighbor.read_text(), "Keep this input")
+                            build.assert_not_called()
 
     def test_replay_flags_record_effective_backend(self):
         args = runner.arguments({"fixture": "test"}, [
