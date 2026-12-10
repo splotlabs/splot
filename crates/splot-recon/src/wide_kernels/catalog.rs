@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::{KernelSelection, WideKernels};
-use crate::kernel_timing::{Fixture, checked_case};
+use crate::kernel_timing::{Fixture, KernelSource, checked_case};
 use splot_core::simd::{ResolvedBackend, SimdPolicy};
 
 pub(super) type Selection = (SimdPolicy, ResolvedBackend);
@@ -33,20 +33,21 @@ impl Row {
         let workload = format!("wide/{}/{shape}", self.field);
         let descriptor = format!(r#"{{"version":1,"parity":true,{layout}}}"#);
         let measure = |mode: &str| format!("{workload}/{mode}");
-        let fixture = |implementation| Fixture {
+        let fixture = |implementation, isa| Fixture {
             workload_id: &workload,
             descriptor: &descriptor,
             input_fingerprint: fingerprint,
             requested_policy: self.selection.0.as_str(),
             resolved_backend: self.selection.1.name(),
             implementation,
+            source: KernelSource::GenericSimd(isa),
             production_dispatch: false,
         };
         let narrow_id = format!("wide.{}.generic.{}", self.field, self.backend().kind());
         let wide_id = format!("wide.{}.avx512", self.field);
         checked_case(
             &measure("generic"),
-            &fixture(&narrow_id),
+            &fixture(&narrow_id, self.backend().kind().as_str()),
             &mut initial.clone(),
             generic,
             &check,
@@ -55,7 +56,7 @@ impl Row {
             let mut state = initial;
             checked_case(
                 &measure("avx512"),
-                &fixture(&wide_id),
+                &fixture(&wide_id, "avx512"),
                 &mut state,
                 wide,
                 check,
