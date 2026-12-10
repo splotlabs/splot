@@ -185,15 +185,72 @@ pub(super) fn sse_scalar(
         .sum()
 }
 
-pub(super) fn sad_simd(
-    src: &[u16],
-    src_stride: usize,
-    pred: &[u16],
-    pred_stride: usize,
-    dims: BlockDims,
-) -> u32 {
-    dispatch!(Level::baseline(), simd => sad_kernel(simd, src, src_stride, pred, pred_stride, dims))
+macro_rules! register_block_reduction {
+    ($method:ident, $entry:ident, $kernel:ident, $register:ident: $result:ty, $packed:ident, $rows:ident) => {
+        pub(super) fn $entry(
+            src: &[u16],
+            src_stride: usize,
+            pred: &[u16],
+            pred_stride: usize,
+            dims: BlockDims,
+        ) -> $result {
+            dispatch!(Level::baseline(), token => {
+                $kernel(token, src, src_stride, pred, pred_stride, dims)
+            })
+        }
+
+        #[inline]
+        fn $kernel<S: Simd>(
+            token: S,
+            src: &[u16],
+            src_stride: usize,
+            pred: &[u16],
+            pred_stride: usize,
+            dims: BlockDims,
+        ) -> $result {
+            if let Some(blocks) = blocks_4x4(src, src_stride, pred, pred_stride, dims) {
+                $packed(token, blocks)
+            } else {
+                $rows(token, src, src_stride, pred, pred_stride, dims)
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn $register(
+            case: &super::timings::registration::Workload<impl FnOnce() -> u64>,
+            src: &[u16],
+            stride: usize,
+            pred: &[u16],
+            dims: BlockDims,
+        ) {
+            use super::{EncoderKernels as _, ScalarKernels, kernels};
+            use std::hint::black_box;
+
+            const PACKED: (&str, &str) = (
+                "packed4x4",
+                concat!("encoder-", stringify!($method), "-packed4x4"),
+            );
+            const ROWS: (&str, &str) = ("rows", concat!("encoder-", stringify!($method), "-rows"));
+            let packed = blocks_4x4(src, stride, pred, stride, dims);
+            let entry = if packed.is_some() { PACKED } else { ROWS };
+            let scalar = |(): &mut ()| ScalarKernels.$method(src, stride, pred, stride, dims);
+            case.entry(entry.1, || (), scalar, |()| {
+                kernels().$method(black_box(src), stride, black_box(pred), stride, dims)
+            });
+            if let Some(blocks) = packed {
+                dispatch!(Level::baseline(), token => {
+                    case.bound(PACKED, || (), |()| $packed(token, *black_box(&blocks)), scalar);
+                    case.bound(ROWS, || (), |()| {
+                        $rows(token, black_box(src), stride, black_box(pred), stride, dims)
+                    }, scalar);
+                });
+            }
+        }
+    };
 }
+
+register_block_reduction!(sad, sad_simd, sad_kernel, register_sad: u32, sad_packed_4x4, sad_rows);
+register_block_reduction!(sse, sse_simd, sse_kernel, register_sse: u64, sse_packed_4x4, sse_rows);
 
 /// Gets the four rows of a complete strided 4×4 block.
 #[inline]
@@ -210,10 +267,10 @@ fn block_4x4(samples: &[u16], stride: usize) -> Option<[&[u16; 4]; 4]> {
     ])
 }
 
-pub(super) type PackedBlocks<'a> = [[&'a [u16; 4]; 4]; 2];
+type PackedBlocks<'a> = [[&'a [u16; 4]; 4]; 2];
 
 #[inline]
-pub(super) fn blocks_4x4<'a>(
+fn blocks_4x4<'a>(
     src: &'a [u16],
     src_stride: usize,
     pred: &'a [u16],
@@ -235,30 +292,13 @@ fn diff_4x4<S: Simd>(simd: S, blocks: PackedBlocks<'_>) -> (u32x8<S>, u32x8<S>) 
 }
 
 #[inline]
-pub(super) fn sad_packed_4x4<S: Simd>(simd: S, blocks: PackedBlocks<'_>) -> u32 {
+fn sad_packed_4x4<S: Simd>(simd: S, blocks: PackedBlocks<'_>) -> u32 {
     let (lo, hi) = diff_4x4(simd, blocks);
     (lo + hi).reduce_sum()
 }
 
-/// The sum of `|d|` in 8 `u32` lanes.
 #[inline]
-fn sad_kernel<S: Simd>(
-    simd: S,
-    src: &[u16],
-    src_stride: usize,
-    pred: &[u16],
-    pred_stride: usize,
-    dims: BlockDims,
-) -> u32 {
-    if let Some(blocks) = blocks_4x4(src, src_stride, pred, pred_stride, dims) {
-        sad_packed_4x4(simd, blocks)
-    } else {
-        sad_rows(simd, src, src_stride, pred, pred_stride, dims)
-    }
-}
-
-#[inline]
-pub(super) fn sad_rows<S: Simd>(
+fn sad_rows<S: Simd>(
     simd: S,
     src: &[u16],
     src_stride: usize,
@@ -316,21 +356,12 @@ pub(super) fn sad_row_simd(
 const SAD_ROW_LANES: usize = 8;
 
 #[inline]
-pub(super) fn sad_row_uses_candidate_lanes(
-    src: &[u16],
-    src_stride: usize,
-    pred: &[u16],
-    pred_stride: usize,
-    dims: BlockDims,
-    candidates: usize,
-) -> bool {
-    dims.width() == 4
-        && candidates >= 6
-        && sad_row_candidate_lanes_fit(src, src_stride, pred, pred_stride, dims, candidates)
+fn prefer_candidate_lanes(dims: BlockDims, candidates: usize) -> bool {
+    dims.width() == 4 && candidates >= 6
 }
 
 #[inline]
-pub(super) fn sad_row_candidate_lanes_fit(
+fn sad_row_candidate_lanes_fit(
     src: &[u16],
     src_stride: usize,
     pred: &[u16],
@@ -356,15 +387,62 @@ fn sad_row_kernel<S: Simd>(
     dims: BlockDims,
     out: &mut [u32],
 ) {
-    if sad_row_uses_candidate_lanes(src, src_stride, pred, pred_stride, dims, out.len()) {
+    if prefer_candidate_lanes(dims, out.len())
+        && sad_row_candidate_lanes_fit(src, src_stride, pred, pred_stride, dims, out.len())
+    {
         sad_row_candidates(simd, src, src_stride, pred, pred_stride, dims, out);
     } else {
         sad_row_by_block(simd, src, src_stride, pred, pred_stride, dims, out);
     }
 }
 
+#[cfg(test)]
+pub(super) fn register_sad_row(
+    case: &super::timings::registration::Workload<impl FnOnce() -> u64>,
+    (src, stride): (&[u16], usize),
+    (pred, pred_stride): (&[u16], usize),
+    dims: BlockDims,
+    count: usize,
+    initial: impl Fn() -> Vec<u32>,
+) {
+    use super::{EncoderKernels as _, ScalarKernels, kernels};
+    use std::hint::black_box;
+
+    const LANES: (&str, &str) = ("candidates", "encoder-sad-row-candidates");
+    const BLOCKS: (&str, &str) = ("by-block", "encoder-sad-row-by-block");
+    let admitted = sad_row_candidate_lanes_fit(src, stride, pred, pred_stride, dims, count);
+    let scalar = |dst: &mut Vec<u32>| {
+        ScalarKernels.sad_row(src, stride, pred, pred_stride, dims, &mut dst[..count]);
+    };
+    case.entry(
+        if admitted && prefer_candidate_lanes(dims, count) {
+            LANES.1
+        } else {
+            BLOCKS.1
+        },
+        &initial,
+        scalar,
+        |dst| {
+            kernels().sad_row(
+                black_box(src),
+                stride,
+                black_box(pred),
+                pred_stride,
+                dims,
+                &mut dst[..count],
+            );
+        },
+    );
+    if admitted {
+        dispatch!(Level::baseline(), token => {
+            case.bound(LANES, &initial, |dst| sad_row_candidates(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);
+            case.bound(BLOCKS, &initial, |dst| sad_row_by_block(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);
+        });
+    }
+}
+
 #[inline]
-pub(super) fn sad_row_by_block<S: Simd>(
+fn sad_row_by_block<S: Simd>(
     simd: S,
     src: &[u16],
     src_stride: usize,
@@ -386,7 +464,7 @@ pub(super) fn sad_row_by_block<S: Simd>(
 }
 
 #[inline]
-pub(super) fn sad_row_candidates<S: Simd>(
+fn sad_row_candidates<S: Simd>(
     simd: S,
     src: &[u16],
     src_stride: usize,
@@ -415,24 +493,8 @@ pub(super) fn sad_row_candidates<S: Simd>(
     }
 }
 
-pub(super) fn sse_simd(
-    src: &[u16],
-    src_stride: usize,
-    pred: &[u16],
-    pred_stride: usize,
-    dims: BlockDims,
-) -> u64 {
-    dispatch!(Level::baseline(), simd => {
-        if let Some(blocks) = blocks_4x4(src, src_stride, pred, pred_stride, dims) {
-            sse_packed_4x4(simd, blocks)
-        } else {
-            sse_rows(simd, src, src_stride, pred, pred_stride, dims)
-        }
-    })
-}
-
 #[inline]
-pub(super) fn sse_packed_4x4<S: Simd>(simd: S, blocks: PackedBlocks<'_>) -> u64 {
+fn sse_packed_4x4<S: Simd>(simd: S, blocks: PackedBlocks<'_>) -> u64 {
     let (lo, hi) = diff_4x4(simd, blocks);
     let mut sum = u64x4::splat(simd, 0);
     add_squares(&mut sum, lo);
@@ -441,7 +503,7 @@ pub(super) fn sse_packed_4x4<S: Simd>(simd: S, blocks: PackedBlocks<'_>) -> u64 
 }
 
 #[inline]
-pub(super) fn sse_rows<S: Simd>(
+fn sse_rows<S: Simd>(
     simd: S,
     src: &[u16],
     src_stride: usize,

@@ -107,8 +107,6 @@ fn palette(depth: BitDepth, source: &[u16], prediction: &[u16]) {
 }
 
 fn nearest(depth: BitDepth, suffix: &str, values: &[u16], palette: &[u16]) {
-    use colours::PaletteMidpoints;
-
     let n = values.len();
     let initial = || vec![u8::MAX; n + 1];
     let case = Workload::new(
@@ -129,39 +127,7 @@ fn nearest(depth: BitDepth, suffix: &str, values: &[u16], palette: &[u16]) {
             )
         },
     );
-    let mids = colours::palette_midpoints(palette);
-    let id = match mids {
-        Some(PaletteMidpoints::Pair(_)) => "encoder-palette-midpoint",
-        Some(PaletteMidpoints::Sorted { .. }) => "encoder-palette-midpoints",
-        None => "encoder-palette-distance",
-    };
-    let entry = if colours::use_palette_midpoints(n) {
-        id
-    } else {
-        "encoder-palette-distance"
-    };
-    pair!(
-        case,
-        Implementation::from(entry).production(),
-        initial,
-        |kernel, dst| {
-            kernel.nearest_colours(black_box(values), black_box(palette), &mut dst[..n]);
-        }
-    );
-    if let Some(mids) = mids {
-        let scalar =
-            |dst: &mut Vec<u8>| ScalarKernels.nearest_colours(values, palette, &mut dst[..n]);
-        dispatch!(Level::baseline(), token => {
-            match mids {
-                PaletteMidpoints::Pair(mid) => case.variant("midpoints", Implementation::from(id).bound(build_backend()), initial,
-                    |dst| colours::map_sorted_palette(token, black_box(values), &mut dst[..n], black_box([mid])), scalar),
-                PaletteMidpoints::Sorted { mids, count } => case.variant("midpoints", Implementation::from(id).bound(build_backend()), initial,
-                    |dst| colours::map_sorted_palette(token, black_box(values), &mut dst[..n], black_box(&mids[..count])), scalar),
-            }
-            case.variant("distance", Implementation::from("encoder-palette-distance").bound(build_backend()), initial,
-                |dst| colours::nearest_distances(token, black_box(values), black_box(palette[0]), black_box(&palette[1..]), &mut dst[..n]), scalar);
-        });
-    }
+    colours::register_nearest(&case, values, palette, initial);
 }
 
 fn hashes(depth: BitDepth, source: &[u16]) {

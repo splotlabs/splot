@@ -206,19 +206,62 @@ fn nearest_kernel<S: Simd>(simd: S, samples: &[u16], colors: &[u16], out: &mut [
     }
 }
 
+#[cfg(test)]
+pub(super) fn register_nearest(
+    case: &super::timings::registration::Workload<impl FnOnce() -> u64>,
+    values: &[u16],
+    palette: &[u16],
+    initial: impl Fn() -> Vec<u8>,
+) {
+    use super::{EncoderKernels as _, ScalarKernels, kernels};
+    use std::hint::black_box;
+
+    const PAIR: (&str, &str) = ("midpoints", "encoder-palette-midpoint");
+    const SORTED: (&str, &str) = ("midpoints", "encoder-palette-midpoints");
+    const DISTANCE: (&str, &str) = ("distance", "encoder-palette-distance");
+    let n = values.len();
+    let mids = palette_midpoints(palette);
+    let route = match mids {
+        Some(PaletteMidpoints::Pair(_)) => PAIR,
+        Some(PaletteMidpoints::Sorted { .. }) => SORTED,
+        None => DISTANCE,
+    };
+    let entry = if use_palette_midpoints(n) {
+        route.1
+    } else {
+        DISTANCE.1
+    };
+    let scalar = |dst: &mut Vec<u8>| ScalarKernels.nearest_colours(values, palette, &mut dst[..n]);
+    case.entry(entry, &initial, scalar, |dst| {
+        kernels().nearest_colours(black_box(values), black_box(palette), &mut dst[..n]);
+    });
+    if let Some(mids) = mids {
+        dispatch!(Level::baseline(), token => {
+            match mids {
+                PaletteMidpoints::Pair(mid) => case.bound(PAIR, &initial,
+                    |dst| map_sorted_palette(token, black_box(values), &mut dst[..n], black_box([mid])), scalar),
+                PaletteMidpoints::Sorted { mids, count } => case.bound(SORTED, &initial,
+                    |dst| map_sorted_palette(token, black_box(values), &mut dst[..n], black_box(&mids[..count])), scalar),
+            }
+            case.bound(DISTANCE, initial,
+                |dst| nearest_distances(token, black_box(values), black_box(palette[0]), black_box(&palette[1..]), &mut dst[..n]), scalar);
+        });
+    }
+}
+
 #[derive(Clone, Copy)]
-pub(super) enum PaletteMidpoints {
+enum PaletteMidpoints {
     Pair(u16),
     Sorted { mids: [u16; 7], count: usize },
 }
 
 #[inline]
-pub(super) const fn use_palette_midpoints(len: usize) -> bool {
+const fn use_palette_midpoints(len: usize) -> bool {
     len > 2
 }
 
 #[inline]
-pub(super) fn palette_midpoints(colors: &[u16]) -> Option<PaletteMidpoints> {
+fn palette_midpoints(colors: &[u16]) -> Option<PaletteMidpoints> {
     if colors.len() < 2 {
         return None;
     }
@@ -244,13 +287,7 @@ pub(super) fn palette_midpoints(colors: &[u16]) -> Option<PaletteMidpoints> {
 }
 
 #[inline]
-pub(super) fn nearest_distances<S: Simd>(
-    simd: S,
-    samples: &[u16],
-    first: u16,
-    rest: &[u16],
-    out: &mut [u8],
-) {
+fn nearest_distances<S: Simd>(simd: S, samples: &[u16], first: u16, rest: &[u16], out: &mut [u8]) {
     let mut outs = out.chunks_exact_mut(16);
     for (chunk, out) in samples.chunks_exact(16).zip(&mut outs) {
         nearest_group(simd, u16x16::from_slice(simd, chunk), first, rest).store_slice(out);
@@ -284,7 +321,7 @@ fn nearest_group<S: Simd>(simd: S, v: u16x16<S>, first: u16, rest: &[u16]) -> u8
 
 #[inline]
 /// Counts crossed palette midpoints, retaining the lower index on ties.
-pub(super) fn map_sorted_palette<S: Simd>(
+fn map_sorted_palette<S: Simd>(
     simd: S,
     samples: &[u16],
     out: &mut [u8],

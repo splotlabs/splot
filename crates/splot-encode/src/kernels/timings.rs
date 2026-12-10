@@ -31,15 +31,6 @@ fn samples(len: usize, depth: BitDepth, mut state: u32) -> Vec<u16> {
         .collect()
 }
 
-fn check_diff_mask(label: &str, src: &[u16], pred: &[u16], shift: u32) {
-    let [mut reference, mut actual] = std::array::from_fn(|_| vec![255; src.len() + 1]);
-    ScalarKernels.diff_mask(src, pred, shift, &mut reference);
-    compound::diff_mask_simd(src, pred, shift, &mut actual);
-    for (i, (&value, &want)) in actual.iter().zip(&reference).enumerate() {
-        assert_eq!(value, want, "{label}, storage offset {i}");
-    }
-}
-
 fn build_backend() -> &'static str {
     let level = fearless_simd::Level::baseline();
     match level {
@@ -65,21 +56,5 @@ fn build_backend() -> &'static str {
 fn encoder_kernel_timings() {
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         registration::register(depth, &samples(2048, depth, 1), &samples(2048, depth, 7));
-    }
-}
-
-#[test]
-fn diff_mask_matches_reference_at_timing_sizes() {
-    for depth in [BitDepth::Eight, BitDepth::Ten] {
-        let mut source = samples(1024, depth, 1);
-        let mut prediction = samples(1024, depth, 7);
-        let max = (1u16 << depth.bits()) - 1;
-        source[..4].copy_from_slice(&[0, max, max, 0]);
-        prediction[..4].copy_from_slice(&[max, 0, max, 0]);
-        let shift = u32::from(depth.bits()) - 8;
-        for len in MASK_LENGTHS {
-            let label = format!("{depth:?}, {len} samples");
-            check_diff_mask(&label, &source[..len], &prediction[..len], shift);
-        }
     }
 }

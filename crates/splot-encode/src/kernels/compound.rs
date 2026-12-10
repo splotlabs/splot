@@ -356,16 +356,19 @@ mod tests {
 
     #[test]
     fn diff_mask_writes_only_the_common_prefix() {
-        let a: [u16; 96] = core::array::from_fn(|i| (i * 73 % 1024) as u16);
-        let b: [u16; 96] = core::array::from_fn(|i| (1023 - i * 31 % 1024) as u16);
-        for n in 0..=96 {
-            for (p0, p1, out_len) in [
-                (&a[..n], &b[..], 96),
-                (&a[..], &b[..n], 96),
-                (&a[..], &b[..], n),
-            ] {
-                for shift in [0, 2] {
-                    let mut expected = [0xff; 96];
+        for shift in [0, 2] {
+            let max = (256u16 << shift) - 1;
+            let mut a: [u16; 1024] = core::array::from_fn(|i| (i * 73) as u16 & max);
+            let mut b: [u16; 1024] = core::array::from_fn(|i| max - ((i * 31) as u16 & max));
+            a[..4].copy_from_slice(&[0, max, max, 0]);
+            b[..4].copy_from_slice(&[max, 0, max, 0]);
+            for n in (0..=96).chain([256, 1024]) {
+                for (p0, p1, out_len) in [
+                    (&a[..n], &b[..], a.len()),
+                    (&a[..], &b[..n], b.len()),
+                    (&a[..], &b[..], n),
+                ] {
+                    let mut expected = [0xff; 1025];
                     let mut actual = expected;
                     diff_mask_scalar(p0, p1, shift, &mut expected[..out_len]);
                     diff_mask_simd(p0, p1, shift, &mut actual[..out_len]);

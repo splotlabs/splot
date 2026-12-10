@@ -166,6 +166,37 @@ impl<F: FnOnce() -> u64> Workload<F> {
         self.variant("simd", implementation, &initial, &simd, &scalar);
         self.variant("reference", reference, &initial, &scalar, &simd);
     }
+
+    pub(in crate::kernels) fn entry<S: Debug + PartialEq, R: Debug + PartialEq>(
+        &self,
+        implementation: &str,
+        initial: impl Fn() -> S,
+        scalar: impl Fn(&mut S) -> R,
+        simd: impl Fn(&mut S) -> R,
+    ) {
+        self.pair(
+            Implementation::from(implementation).production(),
+            initial,
+            scalar,
+            simd,
+        );
+    }
+
+    pub(in crate::kernels) fn bound<S: Debug + PartialEq, R: Debug + PartialEq>(
+        &self,
+        (name, implementation): (&str, &str),
+        initial: impl Fn() -> S,
+        run: impl Fn(&mut S) -> R,
+        oracle: impl Fn(&mut S) -> R,
+    ) {
+        self.variant(
+            name,
+            Implementation::from(implementation).bound(build_backend()),
+            initial,
+            run,
+            oracle,
+        );
+    }
 }
 
 macro_rules! pair {
@@ -224,7 +255,6 @@ fn distortion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         let fields = format!(
             r#""shape":[{width},{height}],"strides":[{stride},{stride}],"sample_bytes":2,"offsets":[{offset},{offset}],"blocks_per_call":1,"pixels_per_call":{pixels},"seeds":[1,7]"#
         );
-        let packed = distortion::blocks_4x4(src, stride, pred, stride, dims);
         let tile = distortion::satd_tile(dims);
         let workload = |op| {
             Workload::new(
@@ -235,33 +265,18 @@ fn distortion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                 || fingerprint(input()),
             )
         };
-        macro_rules! reduce {
-            ($method:ident, $route:expr $(, $packed_fun:ident, $rows_fun:ident)?) => {{
-                let op = stringify!($method);
-                let id = format!("encoder-{op}-{}", $route);
-                let case = workload(op);
-                pair!(case, Implementation::from(id.as_str()).production(), || (), |kernel, ()| {
-                    kernel.$method(black_box(src), stride, black_box(pred), stride, dims)
-                });
-                $(if let Some(blocks) = packed {
-                    let scalar = |(): &mut ()| ScalarKernels.$method(src, stride, pred, stride, dims);
-                    dispatch!(Level::baseline(), token => {
-                        case.variant("packed4x4", Implementation::from(concat!("encoder-", stringify!($method), "-packed4x4")).bound(build_backend()), || (),
-                            |()| distortion::$packed_fun(token, *black_box(&blocks)), scalar);
-                        case.variant("rows", Implementation::from(concat!("encoder-", stringify!($method), "-rows")).bound(build_backend()), || (),
-                            |()| distortion::$rows_fun(token, black_box(src), stride, black_box(pred), stride, dims), scalar);
-                    });
-                })?
-            }};
-        }
-        let block = if packed.is_some() {
-            "packed4x4"
-        } else {
-            "rows"
-        };
-        reduce!(sad, block, sad_packed_4x4, sad_rows);
-        reduce!(sse, block, sse_packed_4x4, sse_rows);
-        reduce!(satd, if tile == 4 { "tile4" } else { "tile8" });
+        distortion::register_sad(&workload("sad"), src, stride, pred, dims);
+        distortion::register_sse(&workload("sse"), src, stride, pred, dims);
+        workload("satd").entry(
+            if tile == 4 {
+                "encoder-satd-tile4"
+            } else {
+                "encoder-satd-tile8"
+            },
+            || (),
+            |()| ScalarKernels.satd(src, stride, pred, stride, dims),
+            |()| kernels().satd(black_box(src), stride, black_box(pred), stride, dims),
+        );
         let out = || vec![i32::MAX; pixels + 1];
         let residual = Workload::new(
             depth,
@@ -330,13 +345,6 @@ fn sad_row(
         use std::fmt::Write as _;
         write!(&mut name, "/{count}-candidates").unwrap();
     }
-    let candidate_lanes =
-        distortion::sad_row_uses_candidate_lanes(src, stride, pred, pred_stride, dims, count);
-    let id = if candidate_lanes {
-        "encoder-sad-row-candidates"
-    } else {
-        "encoder-sad-row-by-block"
-    };
     let out = || vec![u32::MAX; count + 1];
     let case = Workload::new(
         depth,
@@ -356,30 +364,7 @@ fn sad_row(
             )
         },
     );
-    pair!(
-        case,
-        Implementation::from(id).production(),
-        out,
-        |kernel, dst| kernel.sad_row(
-            black_box(src),
-            stride,
-            black_box(pred),
-            pred_stride,
-            dims,
-            &mut dst[..count]
-        )
-    );
-    if distortion::sad_row_candidate_lanes_fit(src, stride, pred, pred_stride, dims, count) {
-        let scalar = |dst: &mut Vec<u32>| {
-            ScalarKernels.sad_row(src, stride, pred, pred_stride, dims, &mut dst[..count]);
-        };
-        dispatch!(Level::baseline(), token => {
-            case.variant("candidates", Implementation::from("encoder-sad-row-candidates").bound(build_backend()), out,
-                |dst| distortion::sad_row_candidates(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);
-            case.variant("by-block", Implementation::from("encoder-sad-row-by-block").bound(build_backend()), out,
-                |dst| distortion::sad_row_by_block(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);
-        });
-    }
+    distortion::register_sad_row(&case, (src, stride), (pred, pred_stride), dims, count, out);
 }
 
 fn mask_moment_id(products: WideProducts) -> Implementation<'static> {
