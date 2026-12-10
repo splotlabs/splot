@@ -66,7 +66,7 @@ def preflight(binaries, cwd=None):
     )}
     archs = {}
     for side, binary in binaries.items():
-        kind = probe("/usr/bin/file", "-Lb", str(binary)) or ""
+        kind = probe("/usr/bin/file", "-Lb", "--", str(binary)) or ""
         match = re.fullmatch(r"Mach-O 64-bit executable (\w+)", kind)
         archs[side] = match[1] if match else None
     data = dict(
