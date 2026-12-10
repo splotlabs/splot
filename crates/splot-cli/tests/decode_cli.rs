@@ -62,6 +62,49 @@ fn decode_hash_json(path: &Path, threads: &str, frame_delay: &str) -> serde_json
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+#[cfg(feature = "kernel-trace")]
+#[test]
+fn gdf_trace_counts_disjoint_row_pairs_across_workers() {
+    let input = conformance_vector("syn-gdf-per-block-intra-128x128-q120.ivf");
+    let trace = |threads| {
+        let path = temp_output("json");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_splot"))
+            .args([
+                "decode",
+                "--output-format",
+                "hash",
+                "--json",
+                "--threads",
+                threads,
+            ])
+            .arg(&input)
+            .env("SPLOT_GDF_TRACE", &path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let data = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&data).unwrap()
+    };
+    let single = trace("1");
+    assert_eq!(single, trace("3"));
+    assert_eq!(single["dropped_calls"], 0);
+    let mut calls = 0;
+    for row in single["rows"].as_array().unwrap() {
+        assert_eq!(row["bit_depth"], 8);
+        assert_eq!(row["width"], 16);
+        assert_eq!(row["height"], 2);
+        assert_eq!(row["fallback"], false);
+        calls += row["calls"].as_u64().unwrap();
+    }
+    // Both top units and just one bottom unit enable GDF. The first stripe ends at row 56.
+    assert_eq!(calls * 16 * 2, 128 * 56 + 64 * 72);
+}
+
 #[cfg(unix)]
 #[test]
 fn decode_accepts_an_explicit_atlas_at_random_access() {

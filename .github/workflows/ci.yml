@@ -213,7 +213,7 @@ jobs:
       - name: Test splot-cli and encoder doctests
         if: matrix.shard == 'cli'
         run: |
-          cargo test -p splot-cli --all-targets --locked
+          cargo test -p splot-cli --all-targets --locked --features kernel-trace
           cargo test -p splot-cli -p splot-encode --doc --locked
 
   decode-release:

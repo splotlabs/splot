@@ -697,7 +697,7 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
             let path = Path::new(&path);
             let file = File::create_new(path)
                 .with_context(|| format!("failed to create GDF trace {}", path.display()))?;
-            capture.write(BufWriter::new(file))?;
+            capture.finish(BufWriter::new(file))?;
         }
         return Ok(ExitCode::SUCCESS);
     };

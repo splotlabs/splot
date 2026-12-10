@@ -122,7 +122,9 @@ pub(crate) fn record_gdf_row(backend: SelectedBackend, row: Row) {
 }
 
 /// A process-wide capture. Its rows include work on every decoder worker until drop.
-pub struct GdfTrace(());
+pub struct GdfTrace {
+    active: bool,
+}
 
 impl GdfTrace {
     /// Starts an empty capture, or fails if a capture already owns the process.
@@ -138,25 +140,28 @@ impl GdfTrace {
             ));
         }
         *active = Some(Histogram::default());
-        Ok(Self(()))
+        Ok(Self { active: true })
     }
 
     /// Writes the bounded, versioned JSON histogram after decode workers finish.
     ///
     /// # Errors
     /// Returns an error if the output cannot be written.
-    pub fn write(&self, out: impl Write) -> io::Result<()> {
-        ACTIVE
+    pub fn finish(mut self, out: impl Write) -> io::Result<()> {
+        self.active = false;
+        let histogram = ACTIVE
             .lock()
-            .as_ref()
-            .ok_or_else(|| io::Error::other("GDF trace is inactive"))?
-            .write(out)
+            .take()
+            .ok_or_else(|| io::Error::other("GDF trace is inactive"))?;
+        histogram.write(out)
     }
 }
 
 impl Drop for GdfTrace {
     fn drop(&mut self) {
-        *ACTIVE.lock() = None;
+        if self.active {
+            *ACTIVE.lock() = None;
+        }
     }
 }
 

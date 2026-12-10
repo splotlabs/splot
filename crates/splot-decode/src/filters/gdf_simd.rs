@@ -1272,7 +1272,10 @@ fn record_row(
                 ClassScratch::error_row(block.width)
             },
             plane_stride: block.base_stride,
-            uniform: classes.iter().all(|c| c & 3 == classes[0] & 3),
+            uniform: classes
+                .iter()
+                .take(width.div_ceil(2))
+                .all(|c| c & 3 == classes[0] & 3),
             ref_dst_idx: block.ref_dst_idx,
             qp_idx: block.qp_idx,
             pix_scale: block.pix_scale,
