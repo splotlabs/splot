@@ -55,7 +55,10 @@ def test_output(binary, target, test, env, root, exact_test):
 
 def run_suite(binary, target, test, env, root, *, exact_test=False):
     stdout = test_output(binary, target, test, env, root, exact_test)
-    return kernel_records(stdout, suite=target, test=test if exact_test else None)
+    rows = kernel_records(stdout, suite=target, test=test if exact_test else None)
+    if env.get("SPLOT_KERNEL_EXACT") and any(row["selector"] != env["SPLOT_KERNEL"] for row in rows):
+        raise SystemExit(f"{target}: a kernel record did not match the exact selector")
+    return rows
 
 
 def main():
@@ -104,6 +107,8 @@ def main():
             print(f"{target}\t{binary}", file=sys.stderr)
         if args.json or args.mode == "verify":
             rows = run_suite(binary, target, test, env, root)
+            if any(row["mode"] != args.mode for row in rows):
+                raise SystemExit(f"{target}: a kernel record did not match mode {args.mode!r}")
             cases = ((row["selector"], json.dumps(row) if args.json
                       else f"{target}\t{row['selector']}\tparity passed") for row in rows)
         else:
