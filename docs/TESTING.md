@@ -42,7 +42,11 @@ python3 scripts/kernel-suite.py screen --suite splot_decode --case gdf
 
 ### Compare release implementations and revisions
 
-Use comparable commits for `BASE` and `HEAD`. Use a new output directory per run.
+Use comparable commits for `BASE` and `HEAD`. Build only trusted revisions on
+the benchmark host. Cargo uses each revision's configuration and runs build
+code before parity checks, with access to your account's files and credentials.
+Build and run untrusted revisions in an isolated environment. Use a new output
+directory per run.
 
 ```sh
 for depth in Eight Ten; do
