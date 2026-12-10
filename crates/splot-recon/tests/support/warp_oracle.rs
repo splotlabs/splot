@@ -4,9 +4,14 @@
 use crate::{PlaneSlice, ReconSample, WarpPredictBlockParams};
 use splot_core::tables::warp_filter::{EXT_WARPED_FILTERS, WARPED_FILTERS};
 
-fn project(params: &WarpPredictBlockParams, x: i32, y: i32) -> [i32; 2] {
-    let [tx, ty, xx, xy, yx, yy] = params.warp_params;
-    [tx + xx * x + xy * y, ty + yx * x + yy * y]
+fn project(p: &WarpPredictBlockParams, x: i32, y: i32) -> [i64; 2] {
+    let [tx, ty, xx, xy, yx, yy] = p.warp_params.map(i64::from);
+    let x = i64::from(x) << p.subsampling_x;
+    let y = i64::from(y) << p.subsampling_y;
+    [
+        (tx + xx * x + xy * y) >> p.subsampling_x,
+        (ty + yx * x + yy * y) >> p.subsampling_y,
+    ]
 }
 
 fn round(value: i32, shift: u32) -> i32 {
@@ -21,7 +26,7 @@ fn sample<T: ReconSample>(
 ) -> i32 {
     let x = x.clamp(p.first_x, p.last_x) as usize;
     let y = y.clamp(p.first_y, p.last_y) as usize;
-    i32::from(plane.row(y)[x].to_u16())
+    i32::from(plane.row(y.min(plane.height() - 1))[x.min(plane.width() - 1)].to_u16())
 }
 
 /// Predicts an 8×8 section using the fixed models’ AV2 reduced shear values.
@@ -30,7 +35,7 @@ pub(crate) fn section<T: ReconSample>(
     p: &WarpPredictBlockParams,
     shift: u32,
 ) -> [i32; 64] {
-    let [alpha, beta, gamma, delta] = match p.warp_params {
+    let shear = match p.warp_params {
         [_, _, 65_536, 0, 0, 65_536] => [0; 4],
         [_, _, 65_792, 0, 192, 65_536] => [256, 0, 192, 0],
         [_, _, scale_x, cross_x, cross_y, scale_y] => {
@@ -41,9 +46,18 @@ pub(crate) fn section<T: ReconSample>(
             [704, -896, 1088, -576]
         }
     };
-    let [x, y] = project(p, p.block_x + 4, p.block_y + 4);
-    let [ix, iy] = [x >> 16, y >> 16];
-    let [fx, fy] = [x & 65_535, y & 65_535];
+    section_with_shear(plane, p, shift, shear)
+}
+
+pub(crate) fn section_with_shear<T: ReconSample>(
+    plane: &PlaneSlice<'_, T>,
+    p: &WarpPredictBlockParams,
+    shift: u32,
+    [alpha, beta, gamma, delta]: [i32; 4],
+) -> [i32; 64] {
+    let center = project(p, p.block_x + 4, p.block_y + 4);
+    let [ix, iy] = center.map(|q| (q >> 16) as i32);
+    let [fx, fy] = center.map(|q| (q & 65_535) as i32);
     let kernel = |phase| &WARPED_FILTERS[(192 + round(phase, 10)) as usize];
     let intermediate: [[i32; 8]; 15] = std::array::from_fn(|r| {
         let dy = r as i32 - 7;
@@ -72,10 +86,6 @@ pub(crate) fn section<T: ReconSample>(
     })
 }
 
-#[allow(
-    dead_code,
-    reason = "The byte section suite uses the affine oracle only."
-)]
 pub(crate) fn extended<T: ReconSample>(
     plane: &PlaneSlice<'_, T>,
     p: &WarpPredictBlockParams,
@@ -88,18 +98,19 @@ pub(crate) fn extended<T: ReconSample>(
         p.block_x + (col * 4 + 2) as i32,
         p.block_y + (row * 4 + 2) as i32,
     );
-    let [sx, sy] = [p.reference_scale_x, p.reference_scale_y].map(|scale| {
-        assert!(
-            matches!(scale, 16_384 | 32_768),
-            "Use a unit or double-scale fixture."
-        );
-        scale / 16_384
-    });
-    let phase = |q| &EXT_WARPED_FILTERS[round(q & 65_535, 10) as usize];
+    let axis = |center, scale: i32| {
+        let scaled: i64 = (center - 2 * 65_536) * i64::from(scale);
+        let origin = scaled.signum() * ((scaled.abs() + 8192) >> 14);
+        let step = ((i64::from(scale) + 8) >> 4) << 6;
+        (origin, step)
+    };
+    let (left, dx) = axis(x, p.reference_scale_x);
+    let (top, dy) = axis(y, p.reference_scale_y);
+    let phase = |q: i64| &EXT_WARPED_FILTERS[(((q & 65_535) + 512) >> 10) as usize];
     std::array::from_fn(|i| {
-        let qx = (x + ((i % 4) as i32 - 2) * 65_536) * sx;
-        let qy = (y + ((i / 4) as i32 - 2) * 65_536) * sy;
-        let [ix, iy] = [(qx >> 16) - 2, (qy >> 16) - 2];
+        let qx = left + (i % 4) as i64 * dx;
+        let qy = top + (i / 4) as i64 * dy;
+        let [ix, iy] = [qx, qy].map(|q| (q >> 16) as i32 - 2);
         let horizontal = |r| {
             let value = phase(qx)
                 .iter()

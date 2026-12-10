@@ -5,7 +5,8 @@ use super::*;
 use crate::BitDepth;
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
 use crate::warp_prediction::{
-    INTER_ROUND1_NON_COMPOUND, interior_warp_source_origin, project_section_center, setup_shear,
+    INTER_ROUND1_NON_COMPOUND, interior_warp_source_origin, oracle, project_section_center,
+    setup_shear,
 };
 use std::hint::black_box;
 
@@ -13,9 +14,6 @@ use std::hint::black_box;
 use avx2 as native;
 #[cfg(target_arch = "aarch64")]
 use neon as native;
-
-#[path = "../../../tests/support/warp_oracle.rs"]
-mod oracle;
 
 const LABEL: &str = "warp/8/sheared/compound/direct-interior";
 const MODEL: [i32; 6] = [20_480, 12_288, 66_236, -900, 1100, 64_936];
