@@ -105,14 +105,22 @@ jobs:
           out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'kernel-pairs'
           out.mkdir()
           groups = [('splot_core', '', 'cdf'), ('splot_decode', 'cdef/', 'cdef'),
-                    ('splot_decode', 'gdf/', 'gdf'), ('splot_recon', 'recon/bawp/', 'bawp')]
+                    ('splot_recon', 'recon/bawp/', 'bawp')]
+          groups[2:2] = [('splot_decode', f'gdf/{part}/', f'gdf-{part}')
+                         for part in ('target', 'portable', 'reset', 'filter-run', 'reset-filter-run')]
+          failed = []
           for suite, prefix, name in groups:
               command = [sys.executable, 'scripts/kernel-suite.py', 'verify',
                          '--suite', suite, '--profile', 'ci-release', '--json', '--binaries']
               if prefix:
                   command.extend(['--case', prefix])
-              text = subprocess.check_output(command, text=True)
+              result = subprocess.run(command, stdout=subprocess.PIPE, text=True)
+              text = result.stdout
               (out / f'{name}.jsonl').write_text(text)
+              if result.returncode:
+                  failed.append(name)
+                  print(text, end='')
+                  continue
               rows = [json.loads(line) for line in text.splitlines()]
               assert rows and all(row['suite'] == suite and row['mode'] == 'verify' for row in rows)
               ids = collections.Counter(
@@ -122,6 +130,8 @@ jobs:
               print(f'{suite} {name} verified {len(rows)} exact selectors')
               for (implementation, kind, isa), count in sorted(ids.items(), key=lambda item: repr(item[0])):
                   print(implementation, kind, isa, count)
+          if failed:
+              raise SystemExit(f'Failed groups: {", ".join(failed)}.')
       - name: Verify and compare exact kernels
         if: inputs.comparisons != '' && !inputs.groups
         shell: python
