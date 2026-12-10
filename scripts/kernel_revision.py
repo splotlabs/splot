@@ -632,6 +632,7 @@ def arguments(suites, argv):
     modeset = compare.add_mutually_exclusive_group()
     modeset.add_argument("--cpu-time", action="store_true")
     modeset.add_argument("--instructions", type=Path, metavar="CLIENT")
+    compare.add_argument("--expect-client", metavar="SHA256", help="check the DynamoRIO client before the build")
     hardware = compare.add_mutually_exclusive_group()
     hardware.add_argument("--perf-stat", action="store_true")
     hardware.add_argument("--macos-counters", action="store_true")
@@ -661,13 +662,14 @@ def arguments(suites, argv):
             parser.error("Legacy mode requires --case.")
         if args.dirty and not args.base:
             parser.error("Dirty mode requires --base.")
+        if args.expect_client and not args.instructions:
+            parser.error("--expect-client requires --instructions.")
         if args.expect_dirty and not args.dirty:
             parser.error("--expect-dirty requires --dirty.")
     return args
 
 
-def options(args):
-    tool = args.instructions.resolve() if args.instructions else None
+def options(args, client):
     default_backend = os.environ.get("SPLOT_SIMD") or "auto"
     return {
         "suite": args.suite, "before_case": args.before_case or args.case,
@@ -675,7 +677,7 @@ def options(args):
         "before_backend": args.before_backend or default_backend,
         "after_backend": args.after_backend or default_backend, "pairs": args.pairs, "repeats": args.repeats,
         "calls": args.calls, "control": args.control, "cpu_time": args.cpu_time,
-        "instructions": file_digest(tool) if tool else None, "cpu": args.cpu,
+        "instructions": file_digest(client) if client else None, "cpu": args.cpu,
         "core_class": args.core_class, "perf_stat": args.perf_stat,
         "macos_counters": args.macos_counters,
     }
@@ -686,12 +688,10 @@ def comparison_flags(args):
     for name in ("control", "cpu_time", "legacy", "perf_stat", "macos_counters"):
         if getattr(args, name):
             flags.append("--" + name.replace("_", "-"))
-    for name in ("before_backend", "after_backend", "instructions", "core_class", "cpu"):
+    for name in ("before_backend", "after_backend", "core_class", "cpu"):
         value = getattr(args, name)
         if name.endswith("_backend") and value is None:
             value = os.environ.get("SPLOT_SIMD") or "auto"
-        if name == "instructions" and value is not None:
-            value = value.resolve()
         if value is not None:
             flags.extend(["--" + name.replace("_", "-"), str(value)])
     if args.legacy:
@@ -728,7 +728,16 @@ def compare(args, root, test, build_command, executables):
         portable = Portable(root, cache, out, temporary)
         stage = "setup"
         try:
-            metadata["measurement"] = options(args)
+            client = None
+            if args.instructions:
+                client_dir = temporary / "dynamorio-client"
+                client_dir.mkdir()
+                client = client_dir / args.instructions.name
+                shutil.copyfile(args.instructions, client)
+            metadata["measurement"] = options(args, client)
+            client_digest = metadata["measurement"]["instructions"]
+            if args.expect_client and client_digest != args.expect_client:
+                raise ValueError("The DynamoRIO client does not match --expect-client.")
             uname = os.uname()
             metadata["host"] = {"os": uname.sysname, "release": uname.release, "arch": uname.machine}
             head = resolve(root, args.head)
@@ -739,8 +748,15 @@ def compare(args, root, test, build_command, executables):
                 raise ValueError("Set --base when you specify --head.")
             flags = comparison_flags(args)
             replay_flags = flags.copy()
-            if args.instructions:
-                replay_flags[replay_flags.index("--instructions") + 1] = "PATH_TO_DYNAMORIO_CLIENT"
+            if client:
+                flags.extend(["--instructions", str(client)])
+                original = args.instructions.absolute()
+                replay_path = "PATH_TO_DYNAMORIO_CLIENT"
+                if original.is_relative_to(checkout_root):
+                    relative = original.relative_to(checkout_root)
+                    if ".." not in relative.parts and portable.text(str(relative)) == str(relative):
+                        replay_path = str(relative)
+                replay_flags.extend(["--instructions", replay_path, "--expect-client", client_digest])
             replay = shlex.join([
                 "python3", "scripts/kernel-suite.py", "compare", "--suite", args.suite,
                 "--out", "kernel-replay", "--base", base, "--head", head,

@@ -224,7 +224,44 @@ class KernelRevisionTest(unittest.TestCase):
                 flags = runner.comparison_flags(args)
                 self.assertEqual(flags[flags.index("--before-backend") + 1], expected)
                 self.assertEqual(flags[flags.index("--after-backend") + 1], "avx2")
-                self.assertEqual(runner.options(args)["before_backend"], expected)
+                self.assertEqual(runner.options(args, None)["before_backend"], expected)
+
+    def test_instruction_comparison_uses_the_recorded_client_after_replacement(self):
+        client = self.repo / "client.so"
+        client.write_bytes(b"selected client")
+        out = self.root / "report"
+        args = runner.arguments({"fixture": "test"}, [
+            "compare", "--suite", "fixture", "--case", "example", "--out", str(out),
+            "--instructions", str(client),
+        ])
+        command = runner.command
+        sampled = []
+
+        def run(argv, cwd, **kwargs):
+            if "--instructions" not in argv:
+                return command(argv, cwd, **kwargs)
+            copy = Path(argv[argv.index("--instructions") + 1])
+            self.assertNotEqual(copy, client)
+            for replacement in (b"new client", b"another client"):
+                client.write_bytes(replacement)
+                sampled.append(runner.file_digest(copy))
+            return 1, b"", b"End of test measurement."
+
+        environment = {"XDG_CACHE_HOME": str(self.root / "cache")}
+        with patch.dict(os.environ, environment), patch.object(runner, "command", side_effect=run), \
+                patch.object(runner, "build_suite", return_value=(self.root / "binary", {})) as build, \
+                patch.object(runner, "check_builds"), redirect_stderr(io.StringIO()):
+            self.assertEqual(runner.compare(args, self.repo, "test", lambda *_: [], None), 1)
+            metadata = runner.load((out / "metadata.json").read_text())
+            expected = runner.digest(b"selected client")
+            self.assertEqual(sampled, [expected, expected])
+            self.assertEqual(metadata["measurement"]["instructions"], expected)
+            self.assertIn(f"--instructions client.so --expect-client {expected}", (out / "replay.txt").read_text())
+            args.out = self.root / "repeat"
+            args.expect_client = expected
+            self.assertEqual(runner.compare(args, self.repo, "test", lambda *_: [], None), 1)
+            self.assertIn("does not match --expect-client", runner.load((args.out / "metadata.json").read_text())["reason"])
+            build.assert_called_once()
 
     def test_cache_rejects_replaced_binary(self):
         entry = self.root / "cache"
