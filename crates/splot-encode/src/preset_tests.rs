@@ -613,6 +613,75 @@ fn ext_segmentation_with_primary_ref_choose_encodes_and_decodes() {
     assert_eq!(decoded.len(), 4 * (24 * 16 + 2 * 12 * 8));
 }
 
+/// Preset 0 enables `df_sub_pu`, `ccso_reuse`, `global_motion_predict`, and
+/// `primary_ref_choose`; `switch_frames = 1` codes `OBU_SWITCH` / `OBU_RAS_FRAME`
+/// frames that omit `allow_df_sub_pu` (§ 5.18.5.2) and CCSO reuse flags
+/// (§ 5.18.7.12), and the stream encodes and decodes cleanly.
+#[test]
+fn preset_zero_with_switch_frames_encodes_and_decodes() {
+    use splot_core::types::ObuType;
+    for (expected_obu, overrides) in [
+        (ObuType::Switch, &[("switch_frames", "1")][..]),
+        (
+            ObuType::Switch,
+            &[("switch_frames", "1"), ("loop_filter_search", "0")][..],
+        ),
+        (
+            ObuType::Switch,
+            &[("switch_frames", "1"), ("switch_type", "2")][..],
+        ),
+        (
+            ObuType::RasFrame,
+            &[
+                ("switch_frames", "1"),
+                ("switch_type", "1"),
+                ("long_term_id_bits", "3"),
+            ][..],
+        ),
+    ] {
+        let mut config = Config::new(24, 16);
+        config.preset = Preset::new(0).unwrap();
+        config.threads = splot_parallel::ThreadCount::from_count_or_auto(1);
+        config.preset_overrides = overrides
+            .iter()
+            .map(|&(k, v)| (k.into(), v.into()))
+            .collect();
+        let mut encoder = Encoder::new(config.clone()).unwrap();
+        for pts in 0..4 {
+            let luma = (0..24 * 16).map(|i| ((i * 37 + i / 24 * 91 + pts * 13) % 97) as u16 + 60);
+            let planes = [luma.collect(), vec![128; 12 * 8], vec![120; 12 * 8]];
+            encoder
+                .send_frame(SourceFrame::new(&config, pts as u64, planes).unwrap())
+                .unwrap();
+        }
+        encoder.flush().unwrap();
+        let mut stream = Vec::new();
+        while let Some(packet) = encoder.receive_packet().unwrap() {
+            stream.extend_from_slice(&packet.data);
+        }
+        let parsed = splot_core::annexb::parse_annex_b_obus_partial(&stream);
+        assert!(
+            parsed
+                .obus
+                .iter()
+                .any(|obu| obu.header.obu_type == expected_obu),
+            "{overrides:?}: missing {expected_obu:?}"
+        );
+        let ctx = splot_decode::DecodeContext::new(splot_decode::DecodeRuntimeConfig::new(
+            splot_parallel::ThreadCount::from(1),
+        ))
+        .unwrap();
+        let mut decoded = Vec::new();
+        ctx.decode_raw_bytes(
+            &stream,
+            splot_decode::DecodeOptions::default(),
+            &mut decoded,
+        )
+        .unwrap();
+        assert_eq!(decoded.len(), 4 * (24 * 16 + 2 * 12 * 8), "{overrides:?}");
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 

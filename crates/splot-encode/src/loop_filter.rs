@@ -26,7 +26,7 @@ use crate::encoder_syntax::{
 };
 use crate::headers::FrameFilterParams;
 use splot_core::headers::frame::{
-    CdefStrengthSet, CdefStrengthSets, FrameHeaderCore, MAX_CDEF_STRENGTH_SETS,
+    CdefStrengthSet, CdefStrengthSets, FrameHeaderCore, FrameType, MAX_CDEF_STRENGTH_SETS,
     RESTRICTED_ORDER_HINT,
 };
 use splot_core::headers::sequence::{CdefOnSkipTxfm, SequenceHeader, SuperblockSize};
@@ -790,7 +790,7 @@ impl Search<'_> {
             ..FrameFilterParams::default()
         };
         let sub_pu = self.seq.inter.is_some_and(|i| i.enable_df_sub_pu)
-            && self.first_pass.frame_is_intra != Some(true);
+            && self.first_pass.frame_type == Some(FrameType::Inter);
         if preset.loop_filter_search == 0 || self.fast_level >= 3 {
             return Ok(FrameFilterParams {
                 deblocking_sub_pu: sub_pu,
