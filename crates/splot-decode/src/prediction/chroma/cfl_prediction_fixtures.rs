@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::{
-    CflBlockKernel, CflPairKernel, ReconSample, cfl_predict, cfl_predict_block, cfl_predict_rows,
-};
+use super::{CflBlockKernel, CflPairKernel, ReconSample, cfl_predict, cfl_predict_rows};
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use super::{cfl_predict_pair_u8, cfl_predict_pair_u16, cfl_predict_u8, cfl_predict_u16};
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
@@ -96,7 +94,7 @@ pub(super) fn run<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBacke
         });
         let shape = format!("{width}x{height}{alpha_mode}");
         let layout = format!(
-            r#""shape":[{width},{height}],"sample_bytes":{},"luma_stride":{width},"destination_stride":{stride},"destination_offset":1,"destination_len":{len},"timed_work":"bound-kernel","guard":{GUARD},"bit_depth":{}"#,
+            r#""shape":[{width},{height}],"sample_bytes":{},"luma_stride":{width},"destination_stride":{stride},"destination_offset":1,"destination_len":{len},"destination_state":"overwrite-only","timed_work":"bound-kernel","guard":{GUARD},"bit_depth":{}"#,
             size_of::<T>(),
             (max as u32).count_ones()
         );
@@ -109,8 +107,7 @@ pub(super) fn run<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBacke
         let input_fingerprint = fingerprint(
             descriptor
                 .bytes()
-                .chain(luma.iter().flat_map(|x| x.to_le_bytes()))
-                .chain(initial[0].iter().flat_map(|x| x.to_u16().to_le_bytes())),
+                .chain(luma.iter().flat_map(|x| x.to_le_bytes())),
         );
         let single = |label: &str, kernel| {
             let (kind, source) = match kernel {
@@ -176,13 +173,7 @@ pub(super) fn run<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBacke
         let input_fingerprint = fingerprint(
             descriptor
                 .bytes()
-                .chain(luma.iter().flat_map(|x| x.to_le_bytes()))
-                .chain(
-                    initial
-                        .iter()
-                        .flatten()
-                        .flat_map(|x| x.to_u16().to_le_bytes()),
-                ),
+                .chain(luma.iter().flat_map(|x| x.to_le_bytes())),
         );
         let pair = |label: &str, kernel| {
             let (kind, source) = match kernel {
@@ -205,9 +196,11 @@ pub(super) fn run<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBacke
             let want = reference.each_ref().map(Vec::as_slice);
             match kernel {
                 CflPairKernel::Blocks(level) => {
+                    let [u_kernel, v_kernel] =
+                        models.map(|model| CflBlockKernel::select::<T>(level, model, luma.len()));
                     check(label, &fixture, [&mut u, &mut v], want, |[u, v]| {
-                        cfl_predict_block(level, models[0], &luma, width, u, stride).unwrap();
-                        cfl_predict_block(level, models[1], &luma, width, v, stride).unwrap();
+                        u_kernel.apply(models[0], &luma, width, u, stride).unwrap();
+                        v_kernel.apply(models[1], &luma, width, v, stride).unwrap();
                     });
                 }
                 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
