@@ -479,7 +479,6 @@ fn measure_source_tile<T: ReconSample>(depth: BitDepth, width: usize, clipped: b
     }
     let frame_width = if clipped { width } else { width + 16 };
     let frame_height = if clipped { 60 } else { 24 };
-    // The final four rows follow the first 56-row restoration stripe.
     let stripe_start = if clipped { 56 } else { 0 };
     let block = GdfBlock {
         x: if clipped { 0 } else { 8 },

@@ -685,9 +685,8 @@ mod tests {
             });
             let id = format!("recon/clip_add_bytes/8bit/{N}");
             let descriptor = format!(
-                r#"{{"version":1,"parity":true,"bit_depth":8,"pixels_per_call":{N},"output_offset_samples":1,"output_guard":165}}"#
+                r#"{{"version":1,"parity":true,"bit_depth":8,"pixels_per_call":{N},"output":"returned-array"}}"#
             );
-            let mut out = vec![0xa5; N + 2];
             #[cfg(target_arch = "x86_64")]
             let avx2 = host.backend().avx2_token();
             #[cfg(not(target_arch = "x86_64"))]
@@ -722,22 +721,18 @@ mod tests {
                     checked_case(
                         &label,
                         &fixture,
-                        &mut out,
-                        |out| {
-                            let output = clip_add_u8(
+                        &mut (),
+                        |()| {
+                            clip_add_u8(
                                 simd,
                                 #[cfg(target_arch = "x86_64")]
                                 token,
                                 black_box(&prediction),
                                 black_box(&residual),
                                 255,
-                            );
-                            out[1..=N].copy_from_slice(&output);
+                            )
                         },
-                        |out, ()| {
-                            assert_eq!(&out[1..=N], &expected);
-                            assert_eq!((out[0], out[N + 1]), (0xa5, 0xa5));
-                        },
+                        |(), output| assert_eq!(output, expected),
                     );
                 }
             });

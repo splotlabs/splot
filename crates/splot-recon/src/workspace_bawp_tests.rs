@@ -18,13 +18,13 @@ fn check<T: ReconSample>(
     span: usize,
     mut run: impl FnMut(&mut [T]),
 ) {
-    let mut output = initial.to_vec();
+    let mut output = vec![initial[0]; initial.len()];
     checked_case(
         label,
         fixture,
         &mut output,
         |output| {
-            black_box(&mut *output).copy_from_slice(black_box(initial));
+            black_box(&mut *output).copy_from_slice(black_box(initial)); // splot-copy-ok: Restore the same BAWP input for each timed call.
             run(&mut output[1..1 + span]);
         },
         |output, ()| {

@@ -12,7 +12,7 @@ fn msb(value: i64) -> i32 {
     value.abs().checked_ilog2().unwrap_or(0) as i32
 }
 
-// § 7.13.3.22. The rounded quotient gives every entry of Div_Lut.
+/// Computes the § 7.13.3.22 Div_Lut entry with its rounding rule.
 fn reciprocal(denominator: i64) -> (i64, i32) {
     if denominator == 1 {
         return (1, 0);
@@ -39,7 +39,7 @@ fn approximate_quotient(numerator: i64, (inverse, shift): (i64, i32)) -> i64 {
     numerator.signum() * quotient
 }
 
-// § 7.13.3.12. Solve the normal equations in widened arithmetic.
+/// Solves the § 7.13.3.12 normal equations in widened arithmetic.
 fn displacement(sums: [i64; 5], distances: [i64; 2]) -> [[i32; 2]; 2] {
     let bits = sums.map(|value| 1 + msb(value));
     let product_bits =

@@ -196,7 +196,7 @@ fn kernel_timing_vertical_band() {
                         },
                         out.as_mut_slice(),
                         |out| {
-                            out.copy_from_slice(std::hint::black_box(&src));
+                            out.copy_from_slice(std::hint::black_box(&src)); // splot-copy-ok: Restore the input band for each deblock call and its copy control.
                             $run(out);
                         },
                         |out, ()| {
