@@ -294,7 +294,7 @@ mod tests {
     use super::*;
 
     /// The raster pass of § 7.10.3 as written, one sample at a time.
-    fn fill_tip_holes_scalar(planes: &mut TipPlanes, rows: usize, cols: usize) {
+    pub(super) fn fill_tip_holes_scalar(planes: &mut TipPlanes, rows: usize, cols: usize) {
         for row in 1..=rows {
             for col in 1..=cols {
                 let index = row * TIP_GRID + col;
@@ -412,7 +412,7 @@ mod tests {
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_tip_holes() {
-    use crate::kernel_timing::measure;
+    use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
     use std::hint::black_box;
 
     let mut seed: TipPlanes = [[0; TIP_GRID * TIP_GRID]; 3];
@@ -426,23 +426,59 @@ fn kernel_timing_tip_holes() {
             }
         }
     }
-    let backend = crate::kernel_backend::selected_backend().backend();
-    splot_core::with_simd!(backend, simd => {
-        measure("tip/hole-fill-with-reset", || {
-            let mut field = *black_box(&seed);
-            fill_tip_holes(simd, &mut field, MAX_TIP_UNIT8, MAX_TIP_UNIT8);
-            black_box(&field);
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let backend = resolved.backend();
+    let id = format!("tip.fill-holes.{}", backend.kind());
+    for reset in [false, true] {
+        let label = if reset {
+            "tip/hole-fill-reset-only"
+        } else {
+            "tip/hole-fill-with-reset"
+        };
+        let descriptor = format!(
+            r#"{{"version":1,"operation":"tip.fill-holes","reset_only":{reset},"shape":[16,16],"stride":{TIP_GRID},"sample_type":"i32","samples_per_call":256,"parity":true}}"#
+        );
+        let fixture = Fixture {
+            workload_id: label,
+            descriptor: &descriptor,
+            input_fingerprint: fingerprint(seed.iter().flatten().flat_map(|x| x.to_le_bytes())),
+            implementation: if reset { "copy-only" } else { &id },
+            source: if reset {
+                KernelSource::Control
+            } else {
+                KernelSource::Composite
+            },
+            requested_policy: policy.as_str(),
+            resolved_backend: resolved.name(),
+            production_dispatch: false,
+        };
+        let mut field = [[i32::MIN; TIP_GRID * TIP_GRID]; 3];
+        let check = |got: &TipPlanes, ()| {
+            let mut expected = seed;
+            if !reset {
+                tests::fill_tip_holes_scalar(&mut expected, MAX_TIP_UNIT8, MAX_TIP_UNIT8);
+            }
+            assert_eq!(got, &expected, "{label}");
+        };
+        splot_core::with_simd!(backend, simd => {
+            checked_case(label, &fixture, &mut field, |field| {
+                *field = *black_box(&seed);
+                if !reset {
+                    fill_tip_holes(simd, field, MAX_TIP_UNIT8, MAX_TIP_UNIT8);
+                }
+            }, check);
         });
-    });
+    }
 }
 
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_tip_prepare() {
-    use crate::kernel_timing::measure;
+    use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
     use std::hint::black_box;
 
-    let backend = crate::kernel_backend::selected_backend().backend();
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let backend = resolved.backend();
     let references = TipReferencePair {
         past_ref: 0,
         future_ref: 1,
@@ -450,28 +486,85 @@ fn kernel_timing_tip_prepare() {
         future_offset: 2,
         ref_offset: 4,
     };
-    let seed: Vec<_> = (0..256i16)
-        .map(|i| ProjectedTemporalMotionCell {
-            valid: i % 5 != 0,
-            ref_offset: 1 + i % 12,
-            mv: [(i * 13) % 512 - 256, (i * 19) % 512 - 256],
-        })
-        .collect();
-    let mut field = ProjectedTemporalMotionField {
-        width8: 16,
-        height8: 16,
-        cells: seed.clone(),
-    };
-    for (step, unit) in [(1, 8), (1, 16), (2, 16)] {
-        for holes in [false, true] {
-            measure(
-                &format!("tip/prepare-with-reset/step{step}/unit{unit}/holes={holes}"),
-                || {
-                    field.cells.copy_from_slice(black_box(&seed));
-                    prepare_tip_field(backend, &mut field, references, step, unit, holes).unwrap();
-                    black_box(field.cells.as_slice());
-                },
-            );
+    for (width, height, suffix) in [(16, 16, ""), (13, 9, "/partial")] {
+        let seed = ProjectedTemporalMotionField {
+            width8: width,
+            height8: height,
+            cells: (0..(width * height) as i16)
+                .map(|i| ProjectedTemporalMotionCell {
+                    valid: i % 5 != 0,
+                    ref_offset: 1 + i % 12,
+                    mv: [(i * 13) % 512 - 256, (i * 19) % 512 - 256],
+                })
+                .collect(),
+        };
+        let digest = fingerprint(seed.cells.iter().flat_map(|cell| {
+            [u8::from(cell.valid)]
+                .into_iter()
+                .chain(cell.ref_offset.to_le_bytes())
+                .chain(cell.mv.into_iter().flat_map(i16::to_le_bytes))
+        }));
+        for (step, unit) in [(1, 8), (1, 16), (2, 16)] {
+            for holes in [false, true] {
+                for reset in [false, true] {
+                    if reset && (holes || step != 1 || unit != 8) {
+                        continue;
+                    }
+                    let label = if reset {
+                        format!("tip/prepare-reset-only/{width}x{height}")
+                    } else {
+                        format!(
+                            "tip/prepare-with-reset/step{step}/unit{unit}/holes={holes}{suffix}"
+                        )
+                    };
+                    let route = format!("tip.prepare.step{step}.unit{unit}.{}", backend.kind());
+                    let descriptor = format!(
+                        r#"{{"version":1,"operation":"tip.prepare","shape":[{width},{height}],"step":{step},"unit":{unit},"holes":{holes},"reset_only":{reset},"ref_offset":4,"samples_per_call":{},"parity":true}}"#,
+                        width * height
+                    );
+                    let fixture = Fixture {
+                        workload_id: &label,
+                        descriptor: &descriptor,
+                        input_fingerprint: digest,
+                        implementation: if reset { "copy-only" } else { &route },
+                        source: if reset {
+                            KernelSource::Control
+                        } else {
+                            KernelSource::Composite
+                        },
+                        requested_policy: policy.as_str(),
+                        resolved_backend: resolved.name(),
+                        production_dispatch: !reset,
+                    };
+                    let mut field = seed.clone();
+                    field.cells.fill(ProjectedTemporalMotionCell::default());
+                    checked_case(
+                        &label,
+                        &fixture,
+                        &mut field,
+                        |f| {
+                            f.cells.copy_from_slice(black_box(&seed.cells));
+                            if !reset {
+                                prepare_tip_field(backend, f, references, step, unit, holes)
+                                    .unwrap();
+                            }
+                        },
+                        |got, ()| {
+                            let mut expected = seed.clone();
+                            if !reset {
+                                super::tests::reference_prepare_tip_field(
+                                    &mut expected,
+                                    references,
+                                    step,
+                                    unit,
+                                    holes,
+                                );
+                            }
+                            assert_eq!(got, &expected, "{label}");
+                        },
+                    );
+                }
+            }
         }
     }
 }

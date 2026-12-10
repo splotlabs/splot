@@ -521,20 +521,64 @@ mod tests;
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_bawp() {
-    use crate::kernel_timing::measure;
+    use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
     use std::hint::black_box;
 
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let backend = resolved.backend();
+    let id = format!("bawp.template-stats.{}", backend.kind());
     for max in [255, 1023] {
         let samples = |bias: usize| core::array::from_fn(|i| ((bias + 73 * i) % (max + 1)) as u16);
-        let pairs = TemplatePairs {
-            above: [samples(0), samples(37)],
-            left: [samples(75), samples(112)],
-            up: (16, 1),
-            count: 32,
-        };
-        let backend = crate::kernel_backend::selected_backend().backend();
-        measure(&format!("bawp/stats/{max}"), || {
-            black_box(black_box(&pairs).stats(backend));
-        });
+        for (len, step, left, suffix) in [(16, 1, 16, ""), (8, 2, 4, "/short-step2")] {
+            let count = len / step + left;
+            let mut pairs = TemplatePairs {
+                above: [samples(0), samples(37)],
+                left: [samples(75), samples(112)],
+                up: (len, step),
+                count: count as i32,
+            };
+            for side in &mut pairs.left {
+                side[left..].fill(0);
+            }
+            let label = format!("bawp/stats/{max}{suffix}");
+            let descriptor = format!(
+                r#"{{"version":1,"operation":"bawp.template-stats","max_sample":{max},"sample_type":"u16","above_len":{len},"above_step":{step},"left_count":{left},"samples_per_call":{count},"parity":true}}"#
+            );
+            let fixture = Fixture {
+                workload_id: &label,
+                descriptor: &descriptor,
+                input_fingerprint: fingerprint(
+                    pairs
+                        .above
+                        .iter()
+                        .chain(&pairs.left)
+                        .flatten()
+                        .flat_map(|x| x.to_le_bytes())
+                        .chain(pairs.count.to_le_bytes()),
+                ),
+                implementation: &id,
+                source: match backend.kind() {
+                    splot_core::simd::SelectedBackend::Fallback => KernelSource::Scalar,
+                    isa => KernelSource::GenericSimd(isa.as_str()),
+                },
+                requested_policy: policy.as_str(),
+                resolved_backend: resolved.name(),
+                production_dispatch: true,
+            };
+            checked_case(
+                &label,
+                &fixture,
+                &mut (),
+                |()| black_box(&pairs).stats(backend),
+                |(), got| {
+                    let expected =
+                        tests::oracle_stats([(len, len / step), (left, left)], |arm, i| {
+                            let rows = if arm == 0 { &pairs.above } else { &pairs.left };
+                            (rows[0][i], rows[1][i])
+                        });
+                    assert_eq!(got, expected, "{label}");
+                },
+            );
+        }
     }
 }

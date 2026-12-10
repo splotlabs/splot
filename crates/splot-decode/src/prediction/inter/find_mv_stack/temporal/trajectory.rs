@@ -81,6 +81,15 @@ pub(super) struct TrajectoryPositions {
 }
 
 impl TrajectoryPositions {
+    #[cfg(test)]
+    pub(super) fn phase_positions(self, epoch: u8) -> [Option<Position>; 3] {
+        core::array::from_fn(|i| {
+            (self.epoch == epoch && self.mask & (1 << i) != 0)
+                .then(|| self.phases[i].unpack())
+                .flatten()
+        })
+    }
+
     const EMPTY: Self = Self {
         phases: [PackedPosition::INVALID; 3],
         mask: 0,

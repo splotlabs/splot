@@ -44,7 +44,7 @@ fn template_counts_follow_the_clamped_size_table() {
 
 /// The § 7.13.3.25 sums of the oracle: every `(reference, current)` pair of
 /// both arms added one at a time.
-fn oracle_stats(
+pub(super) fn oracle_stats(
     arms: [(usize, usize); 2],
     pair: impl Fn(usize, usize) -> (u16, u16),
 ) -> TemplateStats {
