@@ -392,7 +392,6 @@ pub(crate) mod row_fixture {
             assert!(wrote);
             assert_eq!(out, expected);
         };
-        // This wrapper enters the word path directly. It skips packed selection.
         checked_case(
             &format!("{work}/word"),
             &Fixture {
