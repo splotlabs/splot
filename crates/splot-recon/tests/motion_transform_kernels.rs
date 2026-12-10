@@ -10,21 +10,39 @@ mod blocks;
 mod common;
 #[path = "../../../tests/perf/kernel_timing.rs"]
 mod kernel_timing;
+#[path = "motion_transform_kernels/matrix.rs"]
+mod matrix;
 
 use common::selected_backend;
 use kernel_timing::measure;
-use splot_core::simd::SimdBackend;
+use splot_core::simd::{ResolvedBackend, SimdBackend};
 use splot_recon::*;
 use std::hint::black_box;
 
+const SAMPLE_SEED: u32 = 0x1234_5678;
+
 fn samples<T: ReconSample>(depth: BitDepth) -> Vec<T> {
-    let mut state = 0x1234_5678u32;
-    (0..64 * 64)
-        .map(|_| {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            T::try_from_u16((state >> 16) as u16 & depth.max_sample()).unwrap()
-        })
+    let mut state = SAMPLE_SEED;
+    (0..64 * 64).map(|_| sample(&mut state, depth)).collect()
+}
+
+fn sample<T: ReconSample>(state: &mut u32, depth: BitDepth) -> T {
+    *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    T::try_from_u16((*state >> 16) as u16 & depth.max_sample()).unwrap()
+}
+
+fn quantized_samples(depth: BitDepth) -> Vec<i32> {
+    samples::<u16>(depth)
+        .iter()
+        .map(|&v| i32::from(v) - i32::from(depth.max_sample() / 2))
         .collect()
+}
+
+fn check_samples<T: ReconSample>(label: &str, actual: &[T], expected: &[u16]) {
+    assert_eq!(actual.len(), expected.len(), "{label}");
+    for (i, (&value, &want)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(value.to_u16(), want, "{label}, storage offset {i}");
+    }
 }
 
 fn predict_params(bit_depth: BitDepth, size: usize) -> SubpelPredictParams {
@@ -531,11 +549,9 @@ fn ist_layouts(backend: SimdBackend, kernels: KernelSelection, params: Secondary
 }
 
 /// Timed additions restore the active input block. The copy-only case measures that cost.
-fn transforms<T: ReconSample>(backend: SimdBackend, kernels: KernelSelection, depth: BitDepth) {
-    let coefs: Vec<_> = samples::<u16>(depth)
-        .iter()
-        .map(|&v| i32::from(v) - i32::from(depth.max_sample() / 2))
-        .collect();
+fn transforms<T: ReconSample>(resolved: ResolvedBackend, depth: BitDepth) {
+    let (backend, kernels) = (resolved.backend(), KernelSelection::of(resolved));
+    let coefs = quantized_samples(depth);
     let prediction = samples::<T>(depth);
     let mut dst = vec![T::default(); prediction.len()];
     let quant: Vec<_> = (0..1024).map(|i| i % 255 - 123).collect();
@@ -580,23 +596,7 @@ fn transforms<T: ReconSample>(backend: SimdBackend, kernels: KernelSelection, de
         let prediction = &prediction[..w * w];
         let dst = &mut dst[..prediction.len()];
         let restore = |out: &mut [T]| out.copy_from_slice(black_box(prediction));
-        measure(&format!("{prefix}/restore-prediction"), || {
-            restore(black_box(dst));
-            black_box(&*dst);
-        });
-        for (case, len) in [("dc", 1), ("prefix", w + 1), ("dense", area)] {
-            measure(&format!("{prefix}/add-{case}"), || {
-                restore(dst);
-                assert!(add.add_with(
-                    backend,
-                    black_box(&coefs[..len]),
-                    (Some(flat), depth),
-                    black_box(&mut *dst),
-                    w,
-                    &mut scratch
-                ));
-            });
-        }
+        matrix::transform_adds(resolved, depth, w, &coefs[..area], prediction, false);
         for (name, ty, ddt) in [
             ("identity", 9, false),
             ("adst", 3, false),
@@ -734,7 +734,6 @@ fn transforms<T: ReconSample>(backend: SimdBackend, kernels: KernelSelection, de
 #[ignore = "isolated kernel timing"]
 fn residual() {
     let resolved = selected_backend();
-    let kernels = KernelSelection::of(resolved);
-    transforms::<u8>(resolved.backend(), kernels, BitDepth::Eight);
-    transforms::<u16>(resolved.backend(), kernels, BitDepth::Ten);
+    transforms::<u8>(resolved, BitDepth::Eight);
+    transforms::<u16>(resolved, BitDepth::Ten);
 }

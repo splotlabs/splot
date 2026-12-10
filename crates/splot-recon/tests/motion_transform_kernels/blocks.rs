@@ -58,13 +58,6 @@ fn rectangular_add<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
     }
 }
 
-fn check_samples<T: ReconSample>(label: &str, actual: &[T], expected: &[u16]) {
-    assert_eq!(actual.len(), expected.len());
-    for (i, (&sample, &want)) in actual.iter().zip(expected).enumerate() {
-        assert_eq!(sample.to_u16(), want, "{label}, storage offset {i}");
-    }
-}
-
 #[test]
 #[ignore = "isolated kernel timing"]
 fn compound_blocks() {

@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 from kernel_records import records as kernel_records
+from kernel_selection import select_rows, selection, text_row
 
 
 SUITES = {
@@ -89,12 +90,17 @@ def main():
     parser.add_argument("--binaries", action="store_true", help="also print the executable paths")
     parser.add_argument("--json", action="store_true", help="print one JSON record per case")
     parser.add_argument("--exact", action="store_true", help="match the complete case selector")
+    parser.add_argument("--selection", choices=("quick", "wider"), help="run a named fixture selection")
     args = parser.parse_args()
+    if args.selection and (args.case or args.exact):
+        parser.error("--selection cannot be used with --case or --exact")
     if args.exact and not args.case:
         parser.error("--exact requires --case")
-    if args.mode == "verify" and not args.exact:
-        parser.error("verify requires --exact and --case")
-    suites = {args.suite: SUITES[args.suite]} if args.suite else SUITES
+    if args.mode == "verify" and not (args.exact or args.selection):
+        parser.error("verify requires --selection or an exact case")
+    selected = selection(root, args.selection, SUITES, args.suite) if args.selection else []
+    targets = {case.suite for case in selected} or ({args.suite} if args.suite else SUITES.keys())
+    suites = {name: test for name, test in SUITES.items() if name in targets}
     command = build_command(args.profile, suites)
     records = subprocess.check_output(command, cwd=root, text=True)
     binaries = executables(records, suites)
@@ -102,13 +108,32 @@ def main():
     for key in ("SPLOT_KERNEL_LIST", "SPLOT_KERNEL_SMOKE", "SPLOT_KERNEL_SCREEN", "SPLOT_KERNEL_CALLS",
                 "SPLOT_KERNEL_JSON", "SPLOT_KERNEL_VERIFY", "SPLOT_KERNEL_EXACT"):
         env.pop(key, None)
+    env.setdefault("RUST_MIN_STACK", "16777216")
+    if selected:
+        if args.binaries:
+            for target, binary in binaries.items():
+                print(f"{target}\t{binary}", file=sys.stderr)
+
+        def read_selected_case(case, mode):
+            exact_env = {
+                **env,
+                "SPLOT_KERNEL_JSON": "1",
+                "SPLOT_KERNEL_EXACT": "1",
+                "SPLOT_KERNEL": case.selector,
+            }
+            if mode != "time":
+                exact_env["SPLOT_KERNEL_" + mode.upper()] = "1"
+            return run_suite(binaries[case.suite], case.suite, case.test, exact_env, root, exact_test=True)
+
+        for row in select_rows(selected, args.mode, read_selected_case):
+            print(json.dumps(row) if args.json else text_row(row), flush=True)
+        return
     if args.json or args.mode == "verify":
         env["SPLOT_KERNEL_JSON"] = "1"
     if args.exact:
         env["SPLOT_KERNEL_EXACT"] = "1"
     if args.mode in ("list", "smoke", "screen", "verify"):
         env["SPLOT_KERNEL_" + args.mode.upper()] = "1"
-    env.setdefault("RUST_MIN_STACK", "16777216")
     labels = set()
     for target, test in suites.items():
         binary = binaries[target]

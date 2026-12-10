@@ -50,6 +50,36 @@ taskset -c "$CPU" python3 scripts/compare-kernels.py "$BEFORE" "$AFTER" \
 
 The runner subtracts scheduled CPU time for N calls from 2N calls. Increase N if the difference is below 100 ms. Report the paired change alongside the A/A range. Use `screen` for fast candidate selection and run the family's scalar parity tests before claiming a gain.
 
+### Common workload selection
+
+List the cases in `tests/perf/kernel-selection.toml`, then time the same
+selection on Apple Silicon and Intel Linux. Compare the JSON input fingerprints.
+
+```sh
+python3 scripts/kernel-suite.py list --selection quick --json
+python3 scripts/kernel-suite.py time --selection quick --json
+python3 scripts/kernel-suite.py time --selection wider --json
+```
+
+The quick selection has 33 cases. Allow 5–10 seconds per host after the release
+build. The wider selection adds 26 cases and runs independently. The runner
+checks parity for all selected cases before it starts a timed run. Each row
+keeps its own selector, depth, and result.
+
+| Family | Quick selection | Wider selection |
+| --- | --- | --- |
+| GDF | Both depths, 16×2 mixed classes with a reduced or full range, uniform classes with a full range, flat input, and a 64×8 active filter run | More portable and target pairs for 16×2 |
+| Motion compensation | Both depths, 4×16 compact interior and 8×32 clamped border with a one-sample offset and 1,984-sample pitch | 1,920-sample interior, repeated 1,984-sample border, and 64×64 interior |
+| Inverse transform | Both depths, 32×32 DC, sparse, dense, and zero skip, plus the copy control and a 10-bit input above the narrow limit | 4×4 and 8×8 dense blocks and 16×16 coefficient prefixes |
+| Encoder difference mask | Both depths, 15, 16, and 17 `u16` input samples | 7, 8, 9, and 256 samples |
+
+The 8×32 rotating case advances through 32 independent input and destination
+pairs in order. The JSON gives logical sample bytes and initialized buffer spans.
+Logical bytes exclude row padding, scratch, and CPU cache traffic. The repeated
+case uses the same layout with one pair. This selection omits scaled motion,
+compound prediction, and transforms with a 64-sample side. Active transform
+adds include the prediction copy. The zero case measures the add call alone.
+
 ## Proof
 
 When a feature stage becomes `done`, record proof in
