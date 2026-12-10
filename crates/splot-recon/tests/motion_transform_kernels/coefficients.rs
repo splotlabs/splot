@@ -159,21 +159,28 @@ fn run_case<const N: usize>(
     );
 }
 
-fn oracle_dequantize(p: &DequantBlockParams, i: usize, coefficient: i32) -> i32 {
-    let (w, h) = (p.tx_width, p.tx_height);
-    let mut q = u64::from(if i == 0 { p.dc_quant } else { p.ac_quant });
-    if let Some(qm) = &p.qm {
+fn oracle_dequantize(params: &DequantBlockParams, index: usize, coefficient: i32) -> i32 {
+    let (width, height) = (params.tx_width, params.tx_height);
+    let mut quant = u64::from(if index == 0 {
+        params.dc_quant
+    } else {
+        params.ac_quant
+    });
+    if let Some(qm) = &params.qm {
         let weight = match &qm.user {
-            Some(user) if w == h => user.values[(i / w * 8 / h) * user.width + i % w * 8 / w],
-            Some(user) => user.values[i],
+            Some(user) if width == height => {
+                user.values[(index / width * 8 / height) * user.width + index % width * 8 / width]
+            }
+            Some(user) => user.values[index],
             None => {
-                QUANTIZER_MATRIX[qm.seg_level][usize::from(qm.plane_is_chroma)][qm.qm_offset + i]
+                QUANTIZER_MATRIX[qm.seg_level][usize::from(qm.plane_is_chroma)]
+                    [qm.qm_offset + index]
             }
         };
-        q = ((q * u64::from(weight) + 16) / 32).min(u64::from(u32::MAX));
+        quant = ((quant * u64::from(weight) + 16) / 32).min(u64::from(u32::MAX));
     }
-    let product = (u64::from(coefficient.unsigned_abs()) * q) % (1 << 24);
-    let value = i32::try_from((product + 4) / 8 / u64::from(p.dq_denom)).unwrap();
-    let bound = 1 << (7 + p.bit_depth.bits());
+    let product = (u64::from(coefficient.unsigned_abs()) * quant) % (1 << 24);
+    let value = i32::try_from((product + 4) / 8 / u64::from(params.dq_denom)).unwrap();
+    let bound = 1 << (7 + params.bit_depth.bits());
     (coefficient.signum() * value).clamp(-bound, bound - 1)
 }
