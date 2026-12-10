@@ -27,23 +27,109 @@ pub(super) fn predict(t: Avx2, block: &Block<'_, u8>, sink: &mut Sink<'_>) -> bo
 }
 
 #[inline]
-pub(in crate::subpel_mc) fn admits_put_cell(block: &Block<'_, u8>) -> bool {
+fn admits_put_cell(block: &Block<'_, u8>) -> bool {
     let size = block.w;
     let filtered = block.horizontal.is_some() || block.vertical.is_some();
     let narrow = size == 4 && block.horizontal.is_some_and(|taps| taps.count > 2);
     block.h == size && (size == 4 || size == 8) && filtered && !narrow
 }
 
-pub(super) fn put(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
-    if admits_put_cell(block) && cell::put(t, block, block.w, output, stride) {
-        return true;
-    }
-    if fits(block) {
-        put_on(t, block, output, stride);
-        true
-    } else {
-        false
-    }
+#[expect(
+    clippy::inline_always,
+    reason = "preserve direct cell call in byte put"
+)]
+#[inline(always)]
+fn put_cell(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
+    cell::put(t, block, block.w, output, stride)
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "preserve direct strip call in byte put"
+)]
+#[inline(always)]
+fn put_strips(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
+    put_on(t, block, output, stride);
+    true
+}
+
+#[cfg(test)]
+pub(in crate::subpel_mc) struct BytePutEntry {
+    pub(in crate::subpel_mc) variant: &'static str,
+    pub(in crate::subpel_mc) id: &'static str,
+    pub(in crate::subpel_mc) isa: &'static str,
+    pub(in crate::subpel_mc) required_features: &'static [&'static str],
+    pub(in crate::subpel_mc) constraints: &'static str,
+    pub(in crate::subpel_mc) admits: fn(&Block<'_, u8>) -> bool,
+    pub(in crate::subpel_mc) call: fn(Avx2, &Block<'_, u8>, &mut [u8], usize) -> bool,
+}
+
+macro_rules! declare_byte_put {
+    ($(
+        $variant:literal => {
+            id: $id:literal,
+            isa: $isa:literal,
+            features: [$($feature:literal),+ $(,)?],
+            constraints: $constraints:literal,
+            admits: $admits:expr,
+            call: $call:expr $(,)?
+        }
+    ),+ $(,)?) => {
+        pub(in crate::subpel_mc) fn put(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
+            $(
+                if ($admits)(block) && ($call)(t, block, output, stride) {
+                    return true;
+                }
+            )+
+            false
+        }
+
+        #[cfg(test)]
+        pub(in crate::subpel_mc) const BYTE_PUT_KERNELS: &[BytePutEntry] = &[
+            $(
+                BytePutEntry {
+                    variant: $variant,
+                    id: $id,
+                    isa: $isa,
+                    required_features: &[$($feature),+],
+                    constraints: $constraints,
+                    admits: $admits,
+                    call: $call,
+                },
+            )+
+        ];
+    };
+}
+
+declare_byte_put! {
+    "cell" => {
+        id: "subpel.byte-put.cell.avx2",
+        isa: "avx2",
+        features: ["avx2"],
+        constraints: "4x4|8x8 filtered; w=4 requires h_taps<=2; cell may decline",
+        admits: admits_put_cell,
+        call: put_cell,
+    },
+    "strips" => {
+        id: "subpel.byte-put.strips.avx2",
+        isa: "avx2",
+        features: ["avx2"],
+        constraints: "w>=16 or (even h and (w==4 or w>=8))",
+        admits: fits,
+        call: put_strips,
+    },
+}
+
+#[cfg(test)]
+pub(in crate::subpel_mc) fn selected_byte_put(
+    t: Avx2,
+    block: &Block<'_, u8>,
+    stride: usize,
+) -> Option<&'static BytePutEntry> {
+    let mut scratch = vec![0u8; block.h * stride];
+    BYTE_PUT_KERNELS
+        .iter()
+        .find(|entry| (entry.admits)(block) && (entry.call)(t, block, &mut scratch, stride))
 }
 
 pub(super) fn put_pair(
@@ -220,12 +306,7 @@ fearless_simd::kernel!(
 
 fearless_simd::kernel!(
     #[inline]
-    pub(in crate::subpel_mc) fn put_on(
-        t: Avx2,
-        block: &Block<'_, u8>,
-        output: &mut [u8],
-        stride: usize,
-    ) {
+    fn put_on(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) {
         strips(t, block, &mut Put { output, stride });
     }
 );
@@ -847,5 +928,73 @@ pub(in crate::subpel_mc) fn store_rows<const W: usize, S: RowStart>(
                 u8x16::<Avx2>::simd_from(t, lanes).store_array(slot);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::subpel_mc::InterpolationFilter;
+    use crate::subpel_mc::tests::{full_pel_params, reference_subpel};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn declared_byte_put_entries_are_unique_and_fall_through_on_cell_decline() {
+        let mut variants = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        for entry in BYTE_PUT_KERNELS {
+            assert!(!entry.variant.is_empty());
+            assert!(!entry.id.is_empty());
+            assert!(!entry.required_features.is_empty());
+            assert!(!entry.constraints.is_empty());
+            assert!(
+                variants.insert(entry.variant),
+                "duplicate variant {}",
+                entry.variant
+            );
+            assert!(ids.insert(entry.id), "duplicate id {}", entry.id);
+        }
+        let Some(token) = crate::test_backend().avx2_token() else {
+            return;
+        };
+        // Stride 15 admits cell::put via admits_put_cell, then cell::put declines (stride < 16).
+        let (src_w, src_h) = (15usize, 24usize);
+        let input: Vec<u8> = (0..src_w * src_h)
+            .map(|i| ((i * 73 + (i / src_w) * 29) & 0xff) as u8)
+            .collect();
+        let words: Vec<u16> = input.iter().copied().map(u16::from).collect();
+        let mut params = full_pel_params(
+            InterpolationFilter::EightTap,
+            8,
+            8,
+            3,
+            8,
+            src_w as i32,
+            src_h as i32,
+        );
+        params.start_x += 320;
+        params.start_y += 640;
+        let window = Window::new(params.interp, 8, 8, [params.start_x, params.start_y]);
+        let origin = window
+            .origin(
+                [src_w, src_w, src_h, input.len()],
+                [0, 0, src_w as i32 - 1, src_h as i32 - 1],
+            )
+            .unwrap();
+        let block = window.block(&input, src_w, origin);
+        assert!(admits_put_cell(&block));
+        let mut cell_out = [0xa5u8; 64];
+        assert!(!put_cell(token, &block, &mut cell_out, 8));
+        assert_eq!(
+            selected_byte_put(token, &block, 8).map(|entry| entry.id),
+            Some("subpel.byte-put.strips.avx2")
+        );
+        let mut out = [0xa5u8; 64];
+        assert!(put(token, &block, &mut out, 8));
+        let expected: Vec<u8> = reference_subpel(&words, src_w, src_h, &params)
+            .into_iter()
+            .map(|v| u8::try_from(v).unwrap())
+            .collect();
+        assert_eq!(out.as_slice(), expected.as_slice());
     }
 }

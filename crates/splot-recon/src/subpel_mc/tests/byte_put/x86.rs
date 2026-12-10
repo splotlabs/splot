@@ -34,6 +34,13 @@ pub(super) fn cells(
         |output| portable::run(simd, black_box(first), &mut Sink::Put { output, stride }, &mut stage),
     ));
     let Some(token) = backend.avx2_token() else {
+        case.measure(
+            "byte-put",
+            ("dispatch", &generic, true),
+            KernelSource::generic(isa),
+            (&expected, ()),
+            |output| eight_bit::put(backend, black_box(first), output, stride),
+        );
         return;
     };
     assert!(blocks.iter().all(|b| eight_bit::fits(b) && avx2::fits(b)));
@@ -45,22 +52,27 @@ pub(super) fn cells(
         |sink| format!("subpel.{sink}.strips.avx2"),
         |sink| avx2::predict_on(token, black_box(first), sink),
     );
-    assert!(avx2::admits_put_cell(first));
-    let source = KernelSource::NativeSimd("avx2");
+    let chosen = avx2::selected_byte_put(token, first, stride)
+        .expect("8x8 2d byte-put must select an AVX2 kernel");
     case.measure(
         "byte-put",
-        ("cell", "subpel.byte-put.cell.avx2", false),
-        source,
+        ("dispatch", chosen.id, true),
+        KernelSource::NativeSimd(chosen.isa),
         (&expected, true),
-        |output| avx2::cell::put(token, black_box(first), w, output, stride),
+        |output| avx2::put(token, black_box(first), output, stride),
     );
-    case.measure(
-        "byte-put",
-        ("strips", "subpel.byte-put.strips.avx2", false),
-        source,
-        (&expected, ()),
-        |output| avx2::put_on(token, black_box(first), output, stride),
-    );
+    for entry in avx2::BYTE_PUT_KERNELS {
+        if (entry.admits)(first) {
+            case.measure(
+                "byte-put",
+                (entry.variant, entry.id, false),
+                KernelSource::NativeSimd(entry.isa),
+                (&expected, true),
+                |output| (entry.call)(token, black_box(first), output, stride),
+            );
+        }
+    }
+    let source = KernelSource::NativeSimd("avx2");
     assert!(
         blocks
             .iter()
