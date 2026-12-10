@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 name: Native x86 kernel qualification
-run-name: Native x86 qualification ${{ inputs.revision || '072875ff4c1f9608cc67f78fa5e12857a540bb6d' }}
+run-name: Native x86 qualification ${{ inputs.revision || '7346299f68ea45e6bd3fb2cbac271c7b89edeb77' }}
 on:
   push:
     branches: [codex/2363-x86-audit]
@@ -29,9 +29,11 @@ on:
 
 permissions:
   contents: read
+env:
+  FINAL_CATALOG_REVISION: 7346299f68ea45e6bd3fb2cbac271c7b89edeb77
 jobs:
   compare:
-    if: github.event_name == 'workflow_dispatch' && inputs.suite != 'release'
+    if: github.event_name == 'push' || inputs.suite != 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -41,7 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.revision }}
+          ref: ${{ inputs.revision || env.FINAL_CATALOG_REVISION }}
           persist-credentials: false
       - run: |
           lscpu
@@ -50,8 +52,9 @@ jobs:
         if: inputs.comparisons == '' && !inputs.groups
         shell: python
         env:
-          AUDIT_REVISION: ${{ inputs.revision }}
-          AUDIT_SUITE: ${{ inputs.suite }}
+          AUDIT_REVISION: ${{ inputs.revision || env.FINAL_CATALOG_REVISION }}
+          AUDIT_SUITE: ${{ inputs.suite || 'all' }}
+          AUDIT_FINAL: ${{ github.event_name == 'push' }}
           SPLOT_KERNEL_JSON: '2'
           RUST_MIN_STACK: '16777216'
         run: |
@@ -76,6 +79,10 @@ jobs:
           producer = catalog['producer']
           assert producer['revision'] == revision
           assert producer['target'].startswith('x86_64-')
+          final = os.environ['AUDIT_FINAL'] == 'true'
+          if final:
+              assert catalog['version'] == 2 and producer['config_sha256']
+              assert set(producer['artifacts']) == set(producer['binaries'])
           rows = catalog['cases']
           if not full:
               rows = [row for row in rows if row['selector'].startswith('wide/')]
@@ -115,6 +122,16 @@ jobs:
           if failures or not checked:
               (out / 'failures.json').write_text(json.dumps(failures, indent=2) + '\n')
               raise SystemExit(f'Failed {len(failures)} exact checks or contracts.')
+          if final:
+              suite = 'motion_transform_kernels'
+              selector = 'optflow/8/packed8-sad-only'
+              expected, = [row for row in rows if row['suite'] == suite and row['selector'] == selector]
+              env = {**os.environ, 'SPLOT_SIMD': 'avx2', 'SPLOT_KERNEL_EXACT': '1', 'SPLOT_KERNEL': selector}
+              row, = cli.run_suite(binaries[suite], suite, expected['test'], env, root, 'verify', exact_test=True)
+              assert row['implementation'] == 'optflow.packed8.sad-stop.avx2'
+              assert row['implementation_kind'] == 'native-simd' and row['implementation_isa'] == 'avx2'
+              assert row['resolved_backend'] == 'avx2' and row['input_fingerprint'] == expected['input_fingerprint']
+              (out / 'optflow-avx2.jsonl').write_text(json.dumps(row) + '\n')
       - name: Verify native kernel groups
         if: inputs.groups
         shell: python
@@ -354,7 +371,7 @@ jobs:
           path: ${{ runner.temp }}/kernel-pairs
           if-no-files-found: warn
   final-release:
-    if: github.event_name == 'push' || inputs.suite == 'release'
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
@@ -392,4 +409,31 @@ jobs:
         with:
           name: native-x86-release
           path: ${{ runner.temp }}/native-release
+          if-no-files-found: warn
+  optflow-sse2:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.FINAL_CATALOG_REVISION }}
+          persist-credentials: false
+      - name: Verify the SSE2 optical-flow route
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64 -C link-arg=-Wl,-z,pack-relative-relocs
+          SPLOT_SIMD: sse2
+        run: |
+          test "$(git rev-parse HEAD)" = "$FINAL_CATALOG_REVISION"
+          lscpu
+          rustc -vV
+          python3 scripts/kernel-suite.py verify --profile ci-release --suite motion_transform_kernels \
+            --case optflow/8/packed8-sad-only --exact --json > "$RUNNER_TEMP/optflow-sse2.jsonl"
+          python3 -c 'import json,sys;r=json.load(open(sys.argv[1]));assert r["implementation"]=="optflow.packed8.lane-sad.sse2";assert (r["implementation_kind"],r["implementation_isa"],r["resolved_backend"])==("generic-simd","sse2","sse2");print(r)' "$RUNNER_TEMP/optflow-sse2.jsonl"
+      - name: Save SSE2 route evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-x86-optflow-sse2
+          path: ${{ runner.temp }}/optflow-sse2.jsonl
           if-no-files-found: warn
