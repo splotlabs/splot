@@ -133,13 +133,18 @@ fn reference_stripe(
     let width = 16 << large;
     let line_seed = line * (width / 16);
     let seed = (((line_seed * 37 + 178) & 255) << 8) | ((line_seed * 173 + 105) & 255);
-    let mut rng = super::GrainRng::new(grain.grain_seed ^ seed as u16);
+    let mut register = grain.grain_seed ^ seed as u16;
+    let mut clock = || {
+        let bit = ((register & 0x100b).count_ones() & 1) as u16;
+        register = (register >> 1) | (bit << 15);
+        usize::from(register >> 7)
+    };
     let mut offset = || {
-        let value = (rng.get(9) * (3 - large)) >> 6;
+        let value = clock();
         for _ in 0..3 {
-            rng.get(1);
+            clock();
         }
-        value
+        value * (3 - large) >> 6
     };
     let bound = 1 << (geometry.bit_depth - 1);
     for left in (0..geometry.widths[0]).step_by(width) {

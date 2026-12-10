@@ -96,13 +96,22 @@ fn templates<S: Simd>(simd: S, selection: Selection, depth: u8) {
                 r#""luma_shape":[82,73],"chroma_shape":[{cw},{ch}],"strides_samples":[82,{cw},{cw}],"subsampling":[{sub},{sub}],"lag":{lag},"planes":"{planes}","scratch":"{allocation}","mutable_state":"replace three complete planes","samples_per_call":{}"#,
                 82 * 73 + 2 * cw * ch
             );
-            let work = Work::new(label.clone(), depth, &layout, model_fingerprint(&model));
             let mut out = GrainTemplates::default();
             if !cold {
                 out.y = vec![i16::MIN; 82 * 73];
                 out.cb = vec![i16::MIN; cw * ch];
                 out.cr = vec![i16::MIN; cw * ch];
             }
+            let input = fingerprint(
+                model_fingerprint(&model).to_le_bytes().into_iter().chain(
+                    out.y
+                        .iter()
+                        .chain(&out.cb)
+                        .chain(&out.cr)
+                        .flat_map(|x| x.to_le_bytes()),
+                ),
+            );
+            let work = Work::new(label.clone(), depth, &layout, input);
             let route = format!("film-grain.template.{}", selection.1.backend().kind());
             work.measure(
                 selection,
