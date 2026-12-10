@@ -55,44 +55,152 @@ mod selection {
         SelectedFamily(family)
     }
 
-    #[derive(Clone, Copy, Eq, PartialEq)]
-    enum Family {
-        Mla,
-        Sdot,
-        Usdot,
+    #[cfg(test)]
+    #[derive(Clone, Copy)]
+    pub(in crate::subpel_mc) struct NeonFamilyDecl {
+        pub(in crate::subpel_mc) cap: u8,
+        pub(in crate::subpel_mc) variant: &'static str,
+        pub(in crate::subpel_mc) isa: &'static str,
+        pub(in crate::subpel_mc) required_features: &'static [&'static str],
+        pub(in crate::subpel_mc) constraints: &'static str,
     }
 
-    impl SelectedFamily {
-        #[inline(always)]
-        #[expect(clippy::inline_always, reason = "keep direct calls to each job method")]
-        fn run<J: Job>(&self, t: Neon, job: J) -> J::Output {
-            // SAFETY: select checks the CPU features before production or direct test use.
-            unsafe {
-                match self.0 {
-                    Family::Mla => job.mla(t),
-                    Family::Sdot => job.sdot(t),
-                    Family::Usdot => job.usdot(t),
+    macro_rules! declare_neon_families {
+        (
+            shared: {
+                variant: $shared_variant:literal,
+                isa: $shared_isa:literal,
+                features: [$($shared_feat:literal),+ $(,)?],
+                constraints: $shared_constraints:literal $(,)?
+            },
+            families: [
+                $(
+                    $name:ident => {
+                        cap: $cap:literal,
+                        variant: $variant:literal,
+                        isa: $isa:literal,
+                        features: [$($feat:literal),+ $(,)?],
+                        constraints: $constraints:literal,
+                        method: $method:ident $(,)?
+                    }
+                ),+ $(,)?
+            ]
+        ) => {
+            #[derive(Clone, Copy, Eq, PartialEq)]
+            enum Family {
+                $($name,)+
+            }
+
+            impl SelectedFamily {
+                #[inline(always)]
+                #[allow(clippy::inline_always, reason = "keep direct calls to each job method")]
+                fn run<J: Job>(&self, t: Neon, job: J) -> J::Output {
+                    // SAFETY: select checks the CPU features before production or direct test use.
+                    unsafe {
+                        match self.0 {
+                            $(Family::$name => job.$method(t),)+
+                        }
+                    }
                 }
             }
-        }
-    }
 
-    #[cfg(test)]
-    macro_rules! for_each_registered {
-        ($job:expr, |$info:ident, $family:ident| $body:block) => {
-            for_each_registered!($job, |$info, $family| $body; 0, 1, 2)
+            #[cfg(test)]
+            pub(in crate::subpel_mc) const NEON_SHARED_FAMILY: NeonFamilyDecl = NeonFamilyDecl {
+                cap: 0,
+                variant: $shared_variant,
+                isa: $shared_isa,
+                required_features: &[$($shared_feat),+],
+                constraints: $shared_constraints,
+            };
+
+            #[cfg(test)]
+            pub(in crate::subpel_mc) const NEON_FAMILIES: &[NeonFamilyDecl] = &[
+                $(
+                    NeonFamilyDecl {
+                        cap: $cap,
+                        variant: $variant,
+                        isa: $isa,
+                        required_features: &[$($feat),+],
+                        constraints: $constraints,
+                    },
+                )+
+            ];
+
+            #[cfg(test)]
+            impl<const CAP: u8> DirectFamily<CAP> {
+                const FAMILY: Family = [$(Family::$name),+][CAP as usize];
+            }
+
+            #[cfg(test)]
+            fn info_for<J: Job>(job: &J, family: Family) -> FamilyInfo {
+                let (variant, isa) = if job.direct_rank() == 0 {
+                    ($shared_variant, $shared_isa)
+                } else {
+                    match family {
+                        $(Family::$name => ($variant, $isa),)+
+                    }
+                };
+                FamilyInfo {
+                    callable: J::CALLABLE,
+                    variant,
+                    isa,
+                }
+            }
+
+            #[cfg(test)]
+            macro_rules! for_each_registered {
+                ($job:expr, |$info:ident, $family:ident| $body:block) => {{
+                    let job = $job;
+                    $(if let Some(($family, $info)) =
+                        $crate::subpel_mc::eight_bit::neon::dot::DirectFamily::<$cap>::admit(job)
+                    {
+                        $body
+                    })+
+                }};
+            }
         };
-        ($job:expr, |$info:ident, $family:ident| $body:block; $($cap:literal),+) => {{
-            let job = $job;
-            $(if let Some(($family, $info)) =
-                $crate::subpel_mc::eight_bit::neon::dot::DirectFamily::<$cap>::admit(job)
-            {
-                $body
-            })+
-        }};
+    }
+
+    declare_neon_families! {
+        shared: {
+            variant: "shared",
+            isa: "neon",
+            features: ["neon"],
+            constraints: "vertical-only byte motion; shared across dot families",
+        },
+        families: [
+            Mla => {
+                cap: 0,
+                variant: "mla",
+                isa: "neon",
+                features: ["neon"],
+                constraints: "horizontal filtered byte motion; fallback without dotprod",
+                method: mla,
+            },
+            Sdot => {
+                cap: 1,
+                variant: "sdot",
+                isa: "neon+dotprod",
+                features: ["neon", "dotprod"],
+                constraints: "horizontal filtered byte motion; dotprod baseline",
+                method: sdot,
+            },
+            Usdot => {
+                cap: 2,
+                variant: "usdot",
+                isa: "neon+dotprod+i8mm",
+                features: ["neon", "dotprod", "i8mm"],
+                constraints: "horizontal filtered byte motion; w>=8 strips or w>=16 compound",
+                method: usdot,
+            },
+        ]
     }
 
     #[cfg(test)]
+    #[allow(
+        clippy::single_component_path_imports,
+        reason = "re-export macro from selection module"
+    )]
     pub(in crate::subpel_mc) use for_each_registered;
 
     #[cfg(test)]
@@ -115,8 +223,6 @@ mod selection {
 
     #[cfg(test)]
     impl<const CAP: u8> DirectFamily<CAP> {
-        const FAMILY: Family = [Family::Mla, Family::Sdot, Family::Usdot][CAP as usize];
-
         pub(in crate::subpel_mc) fn admit(job: &impl Job) -> Option<(Self, FamilyInfo)> {
             (CAP <= job.direct_rank() && select(CAP, || true).0 == Self::FAMILY)
                 .then(|| (Self(()), info_for(job, Self::FAMILY)))
@@ -136,26 +242,11 @@ mod selection {
     pub(in crate::subpel_mc) fn family_info(job: &impl Job) -> FamilyInfo {
         info_for(job, select(families(), || job.usdot_wins()).0)
     }
-
-    #[cfg(test)]
-    fn info_for<J: Job>(job: &J, family: Family) -> FamilyInfo {
-        let (variant, isa) = match family {
-            _ if job.direct_rank() == 0 => ("shared", "neon"),
-            Family::Mla => ("mla", "neon"),
-            Family::Sdot => ("sdot", "neon+dotprod"),
-            Family::Usdot => ("usdot", "neon+dotprod+i8mm"),
-        };
-        FamilyInfo {
-            callable: J::CALLABLE,
-            variant,
-            isa,
-        }
-    }
 }
 pub(super) use selection::run;
 #[cfg(test)]
 pub(in crate::subpel_mc) use selection::{
-    DirectFamily, FamilyInfo, family_info, for_each_registered,
+    DirectFamily, FamilyInfo, NEON_FAMILIES, NEON_SHARED_FAMILY, family_info, for_each_registered,
 };
 
 #[cfg(test)]
@@ -466,7 +557,10 @@ const fn families() -> u8 {
 #[cfg(test)]
 mod tests {
     use super::super::{Put, Strip, put};
-    use super::{Job, Neon, families, family_info, for_each_registered, run, with_family_cap};
+    use super::{
+        Job, NEON_FAMILIES, NEON_SHARED_FAMILY, Neon, families, family_info, for_each_registered,
+        run, with_family_cap,
+    };
     use crate::subpel_mc::{InterpolationFilter, block::Window};
 
     struct FamilyProbe<'a, J>(&'a J);
@@ -500,6 +594,15 @@ mod tests {
 
     #[test]
     fn neon_dot_family_dispatch() {
+        assert!(!NEON_SHARED_FAMILY.required_features.is_empty());
+        assert!(!NEON_SHARED_FAMILY.constraints.is_empty());
+        for (index, decl) in NEON_FAMILIES.iter().enumerate() {
+            assert_eq!(usize::from(decl.cap), index);
+            assert!(!decl.variant.is_empty());
+            assert!(!decl.isa.is_empty());
+            assert!(!decl.required_features.is_empty());
+            assert!(!decl.constraints.is_empty());
+        }
         let backend = crate::test_backend();
         let neon = backend.neon_token().unwrap();
         let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
