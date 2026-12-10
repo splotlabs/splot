@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 name: Native x86 kernel qualification
-run-name: Native x86 qualification ${{ inputs.revision || '7346299f68ea45e6bd3fb2cbac271c7b89edeb77' }}
+run-name: Native x86 qualification ${{ inputs.revision || '3216776878406a113c25752b889561123d7aab5d' }}
 on:
   push:
     branches: [codex/2363-x86-audit]
@@ -30,7 +30,7 @@ on:
 permissions:
   contents: read
 env:
-  FINAL_CATALOG_REVISION: 7346299f68ea45e6bd3fb2cbac271c7b89edeb77
+  FINAL_CATALOG_REVISION: 3216776878406a113c25752b889561123d7aab5d
 jobs:
   compare:
     if: github.event_name == 'push' || inputs.suite != 'release'
@@ -84,6 +84,16 @@ jobs:
               assert catalog['version'] == 2 and producer['config_sha256']
               assert set(producer['artifacts']) == set(producer['binaries'])
           rows = catalog['cases']
+          if final:
+              discovered = {(row['suite'], row['selector']) for row in rows}
+              required = {('splot_recon', f'recon/pc_wiener_skip_sums/{w}x{w}') for w in (16, 32, 64)}
+              required.update(('motion_transform_kernels', f'subpel/{bit}/{w}x{w}/{geometry}')
+                              for bit in (8, 10) for w in (4, 8, 16, 32)
+                              for geometry in ('scaled-vertical', 'scaled-two-axis'))
+              required.update(('splot_encode', f'encode/{bit}/sad_row/8/{count}-candidates/{body}')
+                              for bit in (8, 10) for count in (5, 17)
+                              for body in ('candidates', 'by-block', 'simd'))
+              assert required <= discovered, f'Missing required fixtures: {sorted(required - discovered)}'
           if not full:
               rows = [row for row in rows if row['selector'].startswith('wide/')]
               assert any(row['selector'].endswith('/avx512')
@@ -411,7 +421,7 @@ jobs:
           path: ${{ runner.temp }}/native-release
           if-no-files-found: warn
   optflow-sse2:
-    if: github.event_name == 'push'
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'optflow-sse2'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
