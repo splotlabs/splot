@@ -462,8 +462,35 @@ const fn families() -> u8 {
 #[cfg(test)]
 mod tests {
     use super::super::{Put, Strip, put};
-    use super::{families, family_info, for_each_registered, with_family_cap};
+    use super::{Job, Neon, families, family_info, for_each_registered, run, with_family_cap};
     use crate::subpel_mc::{InterpolationFilter, block::Window};
+
+    struct FamilyProbe<'a, J>(&'a J);
+
+    impl<J: Job> Job for FamilyProbe<'_, J> {
+        type Output = &'static str;
+        const CALLABLE: &'static str = J::CALLABLE;
+
+        fn usdot_wins(&self) -> bool {
+            self.0.usdot_wins()
+        }
+
+        fn direct_rank(&self) -> u8 {
+            self.0.direct_rank()
+        }
+
+        fn mla(self, _: Neon) -> Self::Output {
+            "mla"
+        }
+
+        unsafe fn sdot(self, _: Neon) -> Self::Output {
+            "sdot"
+        }
+
+        unsafe fn usdot(self, _: Neon) -> Self::Output {
+            "usdot"
+        }
+    }
 
     #[test]
     fn neon_dot_family_dispatch() {
@@ -486,18 +513,25 @@ mod tests {
             );
             for (cap, requested) in [(0, "mla"), (1, "sdot"), (2, "usdot")] {
                 let expected = match (cap, dotprod, i8mm, shape) {
-                    (_, _, _, "vertical") => "shared",
                     (0, _, _, _) | (_, false, _, _) => "mla",
                     (2, true, true, "horizontal") => "usdot",
                     _ => "sdot",
                 };
                 let mut output = [0_u8; 64];
-                let info = with_family_cap(cap, || {
+                let (selected, info) = with_family_cap(cap, || {
                     assert!(put(neon, &block, &mut output, 8));
-                    family_info(job)
+                    (run(neon, FamilyProbe(job)), family_info(job))
                 });
                 let family = info.variant;
-                assert_eq!(family, expected);
+                assert_eq!(selected, expected);
+                assert_eq!(
+                    family,
+                    if shape == "vertical" {
+                        "shared"
+                    } else {
+                        expected
+                    }
+                );
                 assert_eq!(families(), saved);
                 if cap == 0 {
                     assert!(output.iter().any(|&pixel| pixel != 0));
@@ -505,9 +539,9 @@ mod tests {
                 }
                 assert_eq!(output, reference);
                 println!(
-                    "backend={} shape={shape} cap={cap} requested_max={requested} selected_family={family} fallback={} dotprod={dotprod} i8mm={i8mm}",
+                    "backend={} shape={shape} cap={cap} requested_max={requested} selected_family={selected} implementation_family={family} fallback={} dotprod={dotprod} i8mm={i8mm}",
                     backend.kind().as_str(),
-                    family != requested,
+                    selected != requested,
                 );
             }
             let mut available = Vec::new();

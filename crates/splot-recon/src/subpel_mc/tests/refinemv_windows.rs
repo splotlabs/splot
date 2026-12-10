@@ -4,7 +4,7 @@
 //! One-call refine-MV search windows against general prediction and scalar search.
 
 use super::*;
-use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
 use std::hint::black_box;
 
 fn plane(seed: u32, [w, h, stride]: [usize; 3], max: u16) -> Vec<u16> {
@@ -459,16 +459,28 @@ fn check_window<T: ReconSample>(
     p: &SubpelPredictParams,
     mut run: impl FnMut(&mut [T]),
 ) {
+    let label = format!("{}/{variant}", fixture.workload_id);
+    if !selected_case(&label) {
+        return;
+    }
     let area = p.w * p.h;
+    let written = area - p.w;
     let mut output = vec![T::try_from_u16(GUARD).unwrap(); area + 2];
+    let reference = std::env::var_os("SPLOT_KERNEL_VERIFY")
+        .is_some()
+        .then(|| reference_subpel(words, STRIDE, STRIDE, p));
+    if let Some(reference) = &reference {
+        for (sample, &value) in output[1..=written].iter_mut().zip(reference) {
+            *sample = T::try_from_u16(value ^ 1).unwrap();
+        }
+    }
     checked_case(
-        &format!("{}/{variant}", fixture.workload_id),
+        &label,
         fixture,
         output.as_mut_slice(),
         |out| run(&mut out[1..=area]),
         |out, ()| {
-            let reference = reference_subpel(words, STRIDE, STRIDE, p);
-            let written = area - p.w;
+            let reference = reference.unwrap();
             assert_eq!(out[0].to_u16(), GUARD);
             for (i, sample) in out[1..=written].iter().enumerate() {
                 assert_eq!(sample.to_u16(), reference[i], "sample {i}");

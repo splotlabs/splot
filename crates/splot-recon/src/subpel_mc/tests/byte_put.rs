@@ -13,7 +13,7 @@ use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
 use fearless_simd::Neon;
 #[cfg(target_arch = "aarch64")]
 use neon::dot::{FamilyInfo, family_info, for_each_registered};
-use std::{fmt::Debug, hint::black_box};
+use std::{fmt::Debug, hint::black_box, ops::BitXor};
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
@@ -91,7 +91,7 @@ impl MotionCase<'_> {
     }
 
     #[cfg(target_arch = "aarch64")]
-    fn check<T: Copy + Debug + Eq, R: Debug + Eq>(
+    fn check<T: Copy + Debug + Eq + From<u8> + BitXor<Output = T>, R: Debug + Eq>(
         &self,
         operation: &str,
         (variant, info, dispatch): (&str, FamilyInfo, bool),
@@ -107,7 +107,7 @@ impl MotionCase<'_> {
         );
     }
 
-    fn measure<T: Copy + Debug + Eq, R: Debug + Eq>(
+    fn measure<T: Copy + Debug + Eq + From<u8> + BitXor<Output = T>, R: Debug + Eq>(
         &self,
         operation: &str,
         (variant, implementation, dispatch): (&str, &str, bool),
@@ -124,15 +124,6 @@ impl MotionCase<'_> {
         let [x, y] = self.phase;
         let stride = self.stride;
         let filter = self.filter;
-        let timed_work = if dispatch && operation == "byte-put" {
-            "production-put"
-        } else if dispatch {
-            "production-motion"
-        } else if operation == "byte-put" {
-            "bound-put"
-        } else {
-            "bound-motion"
-        };
         let direction = self.direction;
         let guard = expected[0];
         let pair = operation == "paired-put";
@@ -143,7 +134,7 @@ impl MotionCase<'_> {
             String::new()
         };
         let descriptor = format!(
-            r#"{{"version":1,"parity":true,"bit_depth":8,"shape":[{w},{h}],"direction":"{direction}","filter":"{filter}","source_shape":[{SOURCE},{SOURCE}],"source_stride":{SOURCE},"start_q10":[{x},{y}],"destination_stride":{stride},"destination_offset":1,"seed":193,"guard":{guard:?},"pixels_per_call":{},"timed_work":"{timed_work}"{}}}"#,
+            r#"{{"version":1,"parity":true,"bit_depth":8,"shape":[{w},{h}],"direction":"{direction}","filter":"{filter}","source_shape":[{SOURCE},{SOURCE}],"source_stride":{SOURCE},"start_q10":[{x},{y}],"destination_stride":{stride},"destination_offset":1,"seed":193,"guard":{guard:?},"pixels_per_call":{}{}}}"#,
             w * h * (1 + usize::from(pair)),
             if operation == "byte-put" {
                 String::new()
@@ -172,7 +163,24 @@ impl MotionCase<'_> {
             source,
             production_dispatch: dispatch,
         };
-        let mut output = vec![expected[0]; expected.len()];
+        let mut output = vec![guard; expected.len()];
+        if std::env::var_os("SPLOT_KERNEL_VERIFY").is_some() {
+            let area = h * stride;
+            let plane = area + 2;
+            for (dst, want) in output
+                .chunks_exact_mut(plane)
+                .zip(expected.chunks_exact(plane))
+            {
+                for (dst, want) in dst[1..=area]
+                    .chunks_exact_mut(stride)
+                    .zip(want[1..=area].chunks_exact(stride))
+                {
+                    for (dst, &sample) in dst[..w].iter_mut().zip(&want[..w]) {
+                        *dst = sample ^ T::from(1);
+                    }
+                }
+            }
+        }
         checked_case(
             &label,
             &fixture,
