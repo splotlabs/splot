@@ -824,10 +824,10 @@ pub(crate) fn deblock_tip_frame<T: ReconSample>(
             2 => quant.delta_q_v_ac + base_uv_ac_delta_q,
             _ => 0,
         };
-        let (q_thr, side) = adaptive_strength(
-            q_clamped(quant.base_q_idx, quant_delta, bit_depth),
-            bit_depth,
-        );
+        let base_filter_level = i32::try_from(quant.base_q_idx)
+            .map_err(|_| DeblockError::SampleFilter)?
+            .saturating_add(quant_delta);
+        let (q_thr, side) = adaptive_strength(base_filter_level, bit_depth);
         let stride = view.stride_samples();
         let mut band = PlaneBand::plane(view.samples_mut(), stride, width, height);
         let mut plane_ctx = PlaneCtx::new(&mut band)?;
@@ -1480,9 +1480,10 @@ fn on_sub_pu_edge<const PASS: usize>(
 const GATHER_HALF: usize = 8;
 const DF_DELTA_SCALE: i32 = 8;
 
-fn deblock_level(qindex: u32, quant_delta: i32, df_delta_q: i32, bit_depth: BitDepth) -> u32 {
-    q_clamped(qindex, quant_delta, bit_depth)
-        .saturating_add_signed(df_delta_q.saturating_mul(DF_DELTA_SCALE))
+fn deblock_level(qindex: u32, quant_delta: i32, df_delta_q: i32, bit_depth: BitDepth) -> i32 {
+    i32::try_from(q_clamped(qindex, quant_delta, bit_depth))
+        .unwrap_or(i32::MAX)
+        .saturating_add(df_delta_q.saturating_mul(DF_DELTA_SCALE))
 }
 
 fn q_clamped(qindex: u32, delta: i32, bit_depth: BitDepth) -> u32 {
@@ -1496,10 +1497,14 @@ fn q_clamped(qindex: u32, delta: i32, bit_depth: BitDepth) -> u32 {
 }
 
 #[inline]
-fn adaptive_strength(lvl: u32, bit_depth: BitDepth) -> (i32, i32) {
+fn adaptive_strength(lvl: i32, bit_depth: BitDepth) -> (i32, i32) {
+    let (q_lvl, side_lvl) = match u32::try_from(lvl) {
+        Ok(non_neg) => (non_neg, non_neg),
+        Err(_) => (1, 0),
+    };
     deblock_adaptive_filter_strength(
-        lvl,
-        SIDE_THRESHOLDS[deblock_side_threshold_index(lvl, bit_depth)],
+        q_lvl,
+        SIDE_THRESHOLDS[deblock_side_threshold_index(side_lvl, bit_depth)],
         bit_depth,
     )
 }

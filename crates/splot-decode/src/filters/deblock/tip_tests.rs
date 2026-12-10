@@ -15,7 +15,7 @@ fn per_edge_tip_plane<T: ReconSample>(
 ) {
     let sub = usize::from(plane != 0);
     let unit = luma_unit_size >> sub;
-    let (q_thr, side) = adaptive_strength(q_clamped(200, 0, bit_depth), bit_depth);
+    let (q_thr, side) = adaptive_strength(200, bit_depth);
     with_plane_ctx(ws, plane_index_to_id(plane), |ctx| {
         let (width, height) = (ctx.width, ctx.height);
         let max_widths = deblock_filter_max_width(unit, plane != 0, false);
@@ -102,4 +102,20 @@ fn tip_runs_match_per_edge_filter<T: ReconSample>(bit_depth: BitDepth) {
 fn tip_deblocking_runs_match_per_edge_filter() {
     tip_runs_match_per_edge_filter::<u8>(BitDepth::Eight);
     tip_runs_match_per_edge_filter::<u16>(BitDepth::Ten);
+}
+
+#[test]
+fn signed_adaptive_strength_follows_unclamped_tip_and_negative_filter_levels() {
+    assert_eq!(
+        adaptive_strength(-5, BitDepth::Eight),
+        deblock_adaptive_filter_strength(1, SIDE_THRESHOLDS[0], BitDepth::Eight),
+    );
+    assert_eq!(
+        adaptive_strength(0, BitDepth::Eight),
+        deblock_adaptive_filter_strength(0, SIDE_THRESHOLDS[0], BitDepth::Eight),
+    );
+    assert_ne!(
+        adaptive_strength(275, BitDepth::Eight).1,
+        adaptive_strength(255, BitDepth::Eight).1,
+    );
 }
