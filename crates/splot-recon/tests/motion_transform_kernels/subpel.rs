@@ -153,7 +153,7 @@ fn put<T: ReconSample + Eq + Debug>(source: &Source<'_, T>, label: &str, p: Subp
                 out,
                 p.w,
             )
-            .unwrap()
+            .unwrap();
         },
     );
 }
@@ -355,7 +355,7 @@ fn capped_put<const CAP: u8, T: ReconSample + Eq + Debug>(
                 out,
                 p.w,
             )
-            .unwrap()
+            .unwrap();
         },
     );
 }
