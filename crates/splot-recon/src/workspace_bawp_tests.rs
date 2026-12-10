@@ -4,12 +4,40 @@
 use std::hint::black_box;
 
 #[cfg(target_arch = "x86_64")]
-use super::BawpByteRows;
-use super::{BawpKernel, ReconSample};
+use super::{BawpByteRows, bawp_u8_avx2};
+use super::{BawpKernel, ReconSample, apply_bawp_simd};
 use crate::BitDepth;
 use crate::kernel_backend::policy_and_backend;
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
 use splot_core::simd::{ResolvedBackend, SimdPolicy};
+
+fn check<T: ReconSample>(
+    label: &str,
+    fixture: &Fixture<'_>,
+    [initial, expected]: [&[T]; 2],
+    span: usize,
+    mut run: impl FnMut(&mut [T]),
+) {
+    let mut output = initial.to_vec();
+    checked_case(
+        label,
+        fixture,
+        &mut output,
+        |output| {
+            black_box(&mut *output).copy_from_slice(black_box(initial));
+            run(&mut output[1..1 + span]);
+        },
+        |output, ()| {
+            assert!(
+                output
+                    .iter()
+                    .zip(expected)
+                    .all(|(got, want)| got.to_u16() == want.to_u16()),
+                "Check BAWP output and guards for {label}"
+            );
+        },
+    );
+}
 
 fn workloads<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBackend), depth: BitDepth) {
     let backend = resolved.backend();
@@ -44,64 +72,47 @@ fn workloads<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBackend), 
                 .bytes()
                 .chain(original.iter().flat_map(|x| x.to_u16().to_le_bytes())),
         );
-        let selected = BawpKernel::select::<T>(backend, width, height, max);
-        let run = |label: &str, kernel| {
-            let (route, source) = match kernel {
-                BawpKernel::Generic(simd) => (
-                    format!("bawp.fearless.{}", simd.kind()),
-                    KernelSource::generic(simd.kind().as_str()),
-                ),
-                #[cfg(target_arch = "x86_64")]
-                BawpKernel::Avx2(_, kind) => {
-                    let route = match kind {
-                        BawpByteRows::Four => "bawp.packed4.avx2",
-                        BawpByteRows::Eight => "bawp.packed8.avx2",
-                        BawpByteRows::Wide => "bawp.rows.avx2",
-                    };
-                    (route.to_owned(), KernelSource::NativeSimd("avx2"))
-                }
-            };
-            let fixture = Fixture {
-                workload_id: &workload,
-                descriptor: &descriptor,
-                input_fingerprint,
-                requested_policy: policy.as_str(),
-                resolved_backend: resolved.name(),
-                implementation: &route,
-                source,
-                production_dispatch: false,
-            };
-            let mut output = original.clone();
-            checked_case(
-                label,
-                &fixture,
-                &mut output,
-                |output| {
-                    black_box(&mut *output).copy_from_slice(black_box(&original));
-                    kernel
-                        .apply(
-                            &mut output[1..1 + stride * height],
-                            (stride, width),
-                            (alpha, beta, max),
-                        )
-                        .unwrap();
-                },
-                |output, ()| {
-                    assert!(
-                        output
-                            .iter()
-                            .zip(&expected)
-                            .all(|(got, want)| got.to_u16() == want.to_u16()),
-                        "Check BAWP output and guards for {label}"
-                    );
-                },
-            );
+        let generic_id = format!("bawp.fearless.{}", backend.kind());
+        let generic = Fixture {
+            workload_id: &workload,
+            descriptor: &descriptor,
+            input_fingerprint,
+            requested_policy: policy.as_str(),
+            resolved_backend: resolved.name(),
+            implementation: &generic_id,
+            source: KernelSource::generic(backend.kind().as_str()),
+            production_dispatch: false,
         };
-        run(&workload, selected);
-        #[cfg(target_arch = "x86_64")]
-        if matches!(selected, BawpKernel::Avx2(..)) {
-            run(&format!("{workload}/generic"), BawpKernel::Generic(backend));
+        let span = (height - 1) * stride + width;
+        let mut generic_label = workload.clone();
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = &mut generic_label;
+        match BawpKernel::select::<T>(backend, width, height, max) {
+            BawpKernel::Generic(_) => {}
+            #[cfg(target_arch = "x86_64")]
+            BawpKernel::Avx2(token, kind) => {
+                let implementation = match kind {
+                    BawpByteRows::Four => "bawp.packed4.avx2",
+                    BawpByteRows::Eight => "bawp.packed8.avx2",
+                    BawpByteRows::Wide => "bawp.rows.avx2",
+                };
+                let native = Fixture {
+                    implementation,
+                    source: KernelSource::NativeSimd("avx2"),
+                    ..generic
+                };
+                let inputs = [&original, &expected].map(|samples| T::u8_slice(samples).unwrap());
+                check(&workload, &native, inputs, span, |rows| {
+                    bawp_u8_avx2(token, rows, stride, (width, kind), alpha, beta);
+                });
+                generic_label.push_str("/generic");
+            }
         }
+        splot_core::with_simd!(backend, simd => {
+            check(&generic_label, &generic, [&original, &expected], span, |rows| {
+                apply_bawp_simd(simd, rows, (stride, width), (alpha, beta, max));
+            });
+        });
     }
 }
 
