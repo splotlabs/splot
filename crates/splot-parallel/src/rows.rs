@@ -537,7 +537,7 @@ impl<W: FrameWork + Clone + 'static> RowScheduler<W> {
         let core = Arc::new(Core::new(threads.get()));
         let workers = core
             .idle
-            .spawn_workers(threads.get(), "splot-row", |index| {
+            .spawn_workers(threads.get(), "splot-row", false, |index| {
                 let core = Arc::clone(&core);
                 let start = start.clone();
                 Box::new(move || start(WorkerLoop { core, index }))
@@ -846,5 +846,22 @@ mod tests {
             scheduler.wait(|| Arc::strong_count(slot) == 1);
         }
         assert_eq!(scheduler.in_flight(), 0);
+    }
+
+    #[test]
+    fn driver_wait_wakes_on_completion_cell_with_empty_live_list() {
+        let scheduler = Arc::new(RowScheduler::<Arc<Chain>>::new(threads(2)).unwrap());
+        wait_until_parked(&scheduler, 2);
+        let cell = Arc::new(crate::CompletionCell::<usize>::new());
+        let sched_bg = Arc::clone(&scheduler);
+        let cell_bg = Arc::clone(&cell);
+        let setter = std::thread::spawn(move || {
+            sched_bg.wait(|| true);
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(cell_bg.set(7).is_ok());
+        });
+        scheduler.wait(|| cell.is_set());
+        setter.join().unwrap();
+        assert_eq!(cell.get().copied(), Some(7));
     }
 }

@@ -60,11 +60,19 @@ impl RunGuard<'_> {
             unsafe { (self.0.call)(self.0.data, index) };
         }));
         if let Err(payload) = outcome {
-            let mut slot = self.0.panic.lock();
-            if slot.is_none() {
-                *slot = Some(payload);
-            }
+            let discarded = {
+                let mut slot = self.0.panic.lock();
+                if slot.is_none() {
+                    *slot = Some(payload);
+                    None
+                } else {
+                    Some(payload)
+                }
+            };
             self.0.panicked.store(true, Ordering::Release);
+            if let Some(extra) = discarded {
+                let _ = catch_unwind(AssertUnwindSafe(move || drop(extra)));
+            }
             return false;
         }
         !self.0.panicked()

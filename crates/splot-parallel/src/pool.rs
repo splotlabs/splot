@@ -3,11 +3,11 @@
 
 //! Owned fork-join and wavefront-DAG worker pool ([`WorkerPool`]).
 
-use core::cell::Cell;
 use core::num::NonZeroUsize;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::thread::JoinHandle;
 
 use parking_lot::{Mutex, RwLock};
@@ -18,7 +18,19 @@ use crate::thread_count::ThreadCount;
 use crate::wake::{IdleWake, Line, WaitOutcome, WaitSignal, on_worker_stack};
 
 thread_local! {
-    static CURRENT_POOL: Cell<usize> = const { Cell::new(0) };
+    static CURRENT_POOL: RefCell<Option<Weak<PoolCore>>> = const { RefCell::new(None) };
+}
+
+fn current_pool_core() -> Option<Arc<PoolCore>> {
+    CURRENT_POOL.with_borrow(|slot| slot.as_ref().and_then(Weak::upgrade))
+}
+
+struct PoolWorkerGuard;
+
+impl Drop for PoolWorkerGuard {
+    fn drop(&mut self) {
+        CURRENT_POOL.with_borrow_mut(|slot| *slot = None);
+    }
 }
 
 enum JobKind {
@@ -39,10 +51,11 @@ struct PoolJob {
     in_flight: Line<AtomicUsize>,
     done: AtomicBool,
     finished: WaitSignal,
+    caller_core: Option<Weak<PoolCore>>,
 }
 
 impl PoolJob {
-    fn linear(len: usize, task: Arc<ScopedTask>) -> Arc<Self> {
+    fn linear(len: usize, task: Arc<ScopedTask>, caller_core: Option<Weak<PoolCore>>) -> Arc<Self> {
         Arc::new(Self {
             kind: JobKind::Linear {
                 next: Line(AtomicUsize::new(0)),
@@ -52,10 +65,15 @@ impl PoolJob {
             in_flight: Line(AtomicUsize::new(len)),
             done: AtomicBool::new(len == 0),
             finished: WaitSignal::default(),
+            caller_core,
         })
     }
 
-    fn dag(roots: VecDeque<usize>, task: Arc<ScopedTask>) -> Arc<Self> {
+    fn dag(
+        roots: VecDeque<usize>,
+        task: Arc<ScopedTask>,
+        caller_core: Option<Weak<PoolCore>>,
+    ) -> Arc<Self> {
         let count = roots.len();
         Arc::new(Self {
             kind: JobKind::Dag {
@@ -66,6 +84,7 @@ impl PoolJob {
             in_flight: Line(AtomicUsize::new(count)),
             done: AtomicBool::new(count == 0),
             finished: WaitSignal::default(),
+            caller_core,
         })
     }
 
@@ -80,6 +99,9 @@ impl PoolJob {
             self.done.store(true, Ordering::Release);
             self.finished.wake();
             core.helpers.wake();
+            if let Some(caller) = self.caller_core.as_ref().and_then(Weak::upgrade) {
+                caller.helpers.wake();
+            }
         }
     }
 
@@ -179,29 +201,41 @@ struct PoolCore {
 
 impl PoolCore {
     fn drain_any(&self) -> bool {
-        let mut skip = 0usize;
-        loop {
-            let epoch = self.jobs_epoch.0.load(Ordering::Acquire);
-            let candidate = {
-                let jobs = self.jobs.read();
-                jobs.iter()
-                    .rev()
-                    .filter(|job| !job.is_done())
-                    .nth(skip)
-                    .cloned()
-            };
-            let Some(job) = candidate else {
+        let epoch = self.jobs_epoch.0.load(Ordering::Acquire);
+        let first = {
+            let jobs = self.jobs.read();
+            if jobs.is_empty() {
                 return false;
-            };
-            if job.drain(self, Some(epoch)) {
+            }
+            jobs.iter().rev().find(|job| !job.is_done()).cloned()
+        };
+        let Some(first_job) = first else {
+            return false;
+        };
+        if first_job.drain(self, Some(epoch)) {
+            return true;
+        }
+        let first_ptr = Arc::as_ptr(&first_job);
+        let fallback_epoch = self.jobs_epoch.0.load(Ordering::Acquire);
+        let snapshot: Vec<Arc<PoolJob>> = {
+            let jobs = self.jobs.read();
+            jobs.iter()
+                .rev()
+                .filter(|job| !job.is_done() && !core::ptr::eq(Arc::as_ptr(job), first_ptr))
+                .cloned()
+                .collect()
+        };
+        for job in snapshot {
+            if job.drain(self, Some(fallback_epoch)) {
                 return true;
             }
-            skip += 1;
         }
+        false
     }
 
     fn worker_loop(self: &Arc<Self>, index: usize) {
-        CURRENT_POOL.set(Arc::as_ptr(self).addr());
+        CURRENT_POOL.with_borrow_mut(|slot| *slot = Some(Arc::downgrade(self)));
+        let _worker_guard = PoolWorkerGuard;
         self.wake.register_current(index);
         let mut from_wake = false;
         loop {
@@ -273,7 +307,7 @@ impl WorkerPool {
             jobs: RwLock::new(Vec::with_capacity(4)),
             helpers: WaitSignal::default(),
         });
-        let workers = wake.spawn_workers(threads.get(), "splot-worker", |index| {
+        let workers = wake.spawn_workers(threads.get(), "splot-worker", true, |index| {
             let core = Arc::clone(&core);
             Box::new(move || core.worker_loop(index))
         })?;
@@ -292,7 +326,15 @@ impl WorkerPool {
 
     #[inline]
     fn is_pool_worker(&self) -> bool {
-        CURRENT_POOL.get() == Arc::as_ptr(&self.inner.core).addr()
+        CURRENT_POOL.with_borrow(|slot| {
+            slot.as_ref()
+                .is_some_and(|weak| core::ptr::eq(weak.as_ptr(), Arc::as_ptr(&self.inner.core)))
+        })
+    }
+
+    fn foreign_caller_core(&self) -> Option<Weak<PoolCore>> {
+        let caller = current_pool_core()?;
+        (!Arc::ptr_eq(&caller, &self.inner.core)).then(|| Arc::downgrade(&caller))
     }
 
     #[inline]
@@ -308,6 +350,7 @@ impl WorkerPool {
         core.jobs.write().push(Arc::clone(job));
         core.jobs_epoch.0.fetch_add(1, Ordering::Release);
         let in_pool = self.is_pool_worker();
+        let foreign_core = (!in_pool).then(current_pool_core).flatten();
         let to_wake = if in_pool {
             wake_hint.saturating_sub(1)
         } else {
@@ -317,32 +360,9 @@ impl WorkerPool {
         core.wake.wake_many(to_wake);
         core.helpers.wake();
         if in_pool {
-            while !job.is_done() {
-                if job.drain(core, None) || core.drain_any() {
-                    continue;
-                }
-                let seen = core.wake.epoch();
-                let seen_jobs = core.jobs_epoch.0.load(Ordering::Acquire);
-                let mut woke = false;
-                for _ in 0..32 {
-                    std::hint::spin_loop();
-                    if job.is_done()
-                        || core.wake.epoch() != seen
-                        || core.jobs_epoch.0.load(Ordering::Acquire) != seen_jobs
-                    {
-                        woke = true;
-                        break;
-                    }
-                }
-                if woke || job.drain(core, None) || core.drain_any() {
-                    continue;
-                }
-                core.helpers.wait_once_if(|| {
-                    !job.is_done()
-                        && core.wake.epoch() == seen
-                        && core.jobs_epoch.0.load(Ordering::Acquire) == seen_jobs
-                });
-            }
+            Self::help_until_done(job, core, Some(job));
+        } else if let Some(own_core) = foreign_core {
+            Self::help_until_done(job, &own_core, None);
         } else {
             job.wait_done();
         }
@@ -352,6 +372,35 @@ impl WorkerPool {
             .retain(|entry| !core::ptr::eq(Arc::as_ptr(entry), ptr));
         core.jobs_epoch.0.fetch_add(1, Ordering::Release);
         core.helpers.wake();
+    }
+
+    fn help_until_done(job: &PoolJob, help_core: &PoolCore, direct: Option<&PoolJob>) {
+        while !job.is_done() {
+            if direct.is_some_and(|j| j.drain(help_core, None)) || help_core.drain_any() {
+                continue;
+            }
+            let seen = help_core.wake.epoch();
+            let seen_jobs = help_core.jobs_epoch.0.load(Ordering::Acquire);
+            let mut woke = false;
+            for _ in 0..32 {
+                std::hint::spin_loop();
+                if job.is_done()
+                    || help_core.wake.epoch() != seen
+                    || help_core.jobs_epoch.0.load(Ordering::Acquire) != seen_jobs
+                {
+                    woke = true;
+                    break;
+                }
+            }
+            if woke || direct.is_some_and(|j| j.drain(help_core, None)) || help_core.drain_any() {
+                continue;
+            }
+            help_core.helpers.wait_once_if(|| {
+                !job.is_done()
+                    && help_core.wake.epoch() == seen
+                    && help_core.jobs_epoch.0.load(Ordering::Acquire) == seen_jobs
+            });
+        }
     }
 
     /// Runs `f` on a worker-sized stack owned by this pool.
@@ -372,7 +421,7 @@ impl WorkerPool {
             *output.lock() = Some(f());
         };
         ScopedTask::with(&run, |task| {
-            let job = PoolJob::linear(1, Arc::clone(task));
+            let job = PoolJob::linear(1, Arc::clone(task), self.foreign_caller_core());
             self.execute_job(&job, 1);
         });
         let Some(res) = output.into_inner() else {
@@ -433,7 +482,7 @@ impl WorkerPool {
             *slots[idx].lock() = Some(outcome);
         };
         ScopedTask::with(&run, |task| {
-            let job = PoolJob::linear(len, Arc::clone(task));
+            let job = PoolJob::linear(len, Arc::clone(task), self.foreign_caller_core());
             self.execute_job(&job, len);
         });
         let mut out = Vec::with_capacity(len);
@@ -496,7 +545,7 @@ impl WorkerPool {
             total.0.fetch_add(f(item), Ordering::Relaxed);
         };
         ScopedTask::with(&run, |task| {
-            let job = PoolJob::linear(len, Arc::clone(task));
+            let job = PoolJob::linear(len, Arc::clone(task), self.foreign_caller_core());
             self.execute_job(&job, len);
         });
         total.0.into_inner()
@@ -626,7 +675,7 @@ impl WorkerPool {
             }
         };
         ScopedTask::with(&run, |task| {
-            let job = PoolJob::dag(roots, Arc::clone(task));
+            let job = PoolJob::dag(roots, Arc::clone(task), self.foreign_caller_core());
             let _ = job_slot.set(Arc::clone(&job));
             self.execute_job(&job, initial_roots);
         });
@@ -797,5 +846,38 @@ mod tests {
         }));
         assert!(caught.is_err());
         assert_eq!(pool.map_range(4, |i| i + 1), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn cross_pool_install_does_not_deadlock() {
+        let pool_a = WorkerPool::new(ThreadCount::from(2usize)).unwrap();
+        let pool_b = WorkerPool::new(ThreadCount::from(2usize)).unwrap();
+        let gate = Barrier::new(2);
+        let out = pool_a.map_range(2, |i| {
+            gate.wait();
+            pool_b.install(|| pool_a.install(|| i * 10 + 1))
+        });
+        assert_eq!(out, vec![1, 11]);
+    }
+
+    #[test]
+    fn secondary_panic_payload_drop_panic_does_not_hang_pool() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("drop of secondary payload");
+            }
+        }
+        let pool = WorkerPool::new(ThreadCount::from(2usize)).unwrap();
+        let gate = Barrier::new(2);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.map_range(2, |_| {
+                gate.wait();
+                std::panic::panic_any(PanicOnDrop);
+            })
+        }));
+        let payload = caught.expect_err("panic must propagate");
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
+        assert_eq!(pool.map_range(2, |i| i + 1), vec![1, 2]);
     }
 }

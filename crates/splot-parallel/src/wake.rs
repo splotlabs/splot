@@ -179,12 +179,18 @@ impl WakeState {
 struct StartingWorkers<'a> {
     wake: &'a IdleWake,
     workers: Vec<JoinHandle<()>>,
+    join_on_drop: bool,
 }
 
 impl Drop for StartingWorkers<'_> {
     fn drop(&mut self) {
         if !self.workers.is_empty() {
             self.wake.stop(&self.workers);
+            if self.join_on_drop {
+                for worker in self.workers.drain(..) {
+                    let _ = worker.join();
+                }
+            }
         }
     }
 }
@@ -232,16 +238,18 @@ impl IdleWake {
         }
     }
 
-    /// Spawns `threads` worker threads named `{prefix}-{index}`, stopping already-started workers if any spawn fails or panics.
+    /// Spawns `threads` worker threads named `{prefix}-{index}`, stopping (and optionally joining) already-started workers if any spawn fails or panics.
     pub(crate) fn spawn_workers(
         &self,
         threads: usize,
         prefix: &str,
+        join_on_drop: bool,
         mut make_body: impl FnMut(usize) -> Box<dyn FnOnce() + Send>,
     ) -> Result<Vec<JoinHandle<()>>, ParallelError> {
         let mut starting = StartingWorkers {
             wake: self,
             workers: Vec::with_capacity(threads),
+            join_on_drop,
         };
         for index in 0..threads {
             let body = make_body(index);
@@ -554,12 +562,15 @@ pub(crate) fn bind_waker<T: WakeTarget + 'static>(core: &Arc<T>) {
 }
 
 #[inline]
-pub(crate) fn wake_bound_one() {
+pub(crate) fn wake_bound_one(wake_driver: bool) {
     if LIVE_WAKES.load(Ordering::Relaxed) == 0 {
         return;
     }
     BOUND_WAKE.with_borrow(|slot| {
         if let Some((_, waker)) = slot {
+            if wake_driver {
+                waker.wake_driver();
+            }
             waker.wake_workers(1);
         }
     });

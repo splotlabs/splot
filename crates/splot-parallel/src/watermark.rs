@@ -41,7 +41,7 @@ impl WatermarkCell {
     #[inline]
     pub fn publish(&self, value: usize) {
         if self.value.fetch_max(value, Ordering::SeqCst) < value {
-            crate::wake::wake_bound_one();
+            crate::wake::wake_bound_one(false);
         }
     }
 }

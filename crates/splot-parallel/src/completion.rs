@@ -59,7 +59,7 @@ impl<V> CompletionCell<V> {
     pub fn set(&self, value: V) -> Result<(), V> {
         self.value.set(value)?;
         fence(Ordering::SeqCst);
-        crate::wake::wake_bound_one();
+        crate::wake::wake_bound_one(true);
         if let Some(wait) = self.wait.get() {
             let parked = wait.parked.lock();
             if *parked != 0 {
