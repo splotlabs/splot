@@ -21,7 +21,12 @@ pub(super) fn measure_all(depth: BitDepth) {
     forward(depth, &coefficients);
     secondary(depth, &coefficients[..256]);
     quantize(depth, &coefficients[..256]);
-    cctx(depth, &coefficients[..256]);
+    cctx(
+        depth,
+        &coefficients[..256],
+        &source[..64],
+        &prediction[..64],
+    );
     trellis(depth, &source, &prediction);
 
     let reference = samples(16, depth, 17);
@@ -88,10 +93,15 @@ fn lossless(depth: BitDepth, residual: &[i32; 16]) {
 }
 
 fn secondary(depth: BitDepth, coefficients: &[i32]) {
-    for (name, w, h, n, kernel, tx_type, transpose) in [
-        ("forward_ist", 8, 8, 20, 1, 2, false),
-        ("forward_ist/4x4", 4, 4, 8, 0, 1, false),
-        ("forward_ist/8x8/transposed", 8, 8, 20, 1, 2, true),
+    let clipped: Vec<_> = coefficients[..64]
+        .iter()
+        .map(|&value| value * 4096)
+        .collect();
+    for (name, w, h, n, kernel, tx_type, transpose, pattern) in [
+        ("forward_ist", 8, 8, 20, 1, 2, false, "seeded"),
+        ("forward_ist/4x4", 4, 4, 8, 0, 1, false, "seeded"),
+        ("forward_ist/8x8/transposed", 8, 8, 20, 1, 2, true, "seeded"),
+        ("forward_ist/8x8/clipped", 8, 8, 20, 1, 2, false, "clipped"),
     ] {
         let layout = secondary_transform_layout(&SecondaryInverseTransform {
             w,
@@ -106,13 +116,17 @@ fn secondary(depth: BitDepth, coefficients: &[i32]) {
         .unwrap();
         let count = if name == "forward_ist" { 256 } else { w * h };
         let initial = || vec![i32::MAX; count + 1];
-        let reference = &coefficients[..count];
+        let reference = if pattern == "clipped" {
+            &clipped[..count]
+        } else {
+            &coefficients[..count]
+        };
         let reset = |out: &mut Vec<i32>| out[..count].copy_from_slice(black_box(reference));
         let restore_control = format!("{name}/restore");
         let inputs = || Inputs::default().add(reference).add(&initial());
         Case::new(
             depth, name, "forward-ist",
-            format_args!(r#""shape":[{w},{h}],"coefficient_storage":{count},"count":{n},"kernel":{kernel},"secondary_type":{tx_type},"transpose":{transpose},"scan_class":"2d","seeds":[1,7],"guard":{},"mutable_state":"restore-coefficients","blocks_per_call":1,"copy_control":"encode/{}/{restore_control}""#, i32::MAX, depth.bits()),
+            format_args!(r#""shape":[{w},{h}],"coefficient_storage":{count},"count":{n},"kernel":{kernel},"secondary_type":{tx_type},"transpose":{transpose},"scan_class":"2d","pattern":"{pattern}","seeds":[1,7],"guard":{},"mutable_state":"restore-coefficients","blocks_per_call":1,"copy_control":"encode/{}/{restore_control}""#, i32::MAX, depth.bits()),
             inputs,
         )
         .pair("encoder-forward-ist", initial,
@@ -218,7 +232,7 @@ fn trellis(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     }
 }
 
-fn cctx(depth: BitDepth, coefficients: &[i32]) {
+fn cctx(depth: BitDepth, coefficients: &[i32], luma: &[u16], chroma: &[u16]) {
     let reverse: Vec<_> = coefficients.iter().copied().rev().collect();
     for count in [256, 64, 60, 7, 8, 9] {
         let stem = if count == 256 {
@@ -226,31 +240,23 @@ fn cctx(depth: BitDepth, coefficients: &[i32]) {
         } else {
             format!("cctx_stats/{count}")
         };
-        let (u, v) = (&coefficients[..count], &reverse[..count]);
-        let case = Case::new(
+        cctx_stats(
             depth,
             &stem,
-            "cctx-stats",
-            format_args!(
-                r#""coefficient_count":{count},"sample_bytes":4,"offsets":[0,0],"units":"coefficients","pattern":"seeded-residual-and-reverse","seeds":[1,7]"#
-            ),
-            || Inputs::default().add(u).add(v),
-        );
-        let oracle = |_: &mut ()| ScalarKernels.cctx_stats(black_box(u), black_box(v));
-        case.pair(
-            cctx::stats_implementation(count),
-            || (),
-            oracle,
-            |()| kernels().cctx_stats(black_box(u), black_box(v)),
-        );
-        case.variant(
-            "/generic",
-            "encoder-cctx-stats-generic",
-            || (),
-            oracle,
-            |()| cctx::stats_baseline_generic(black_box(u), black_box(v)),
+            &coefficients[..count],
+            &reverse[..count],
+            "seeded-residual-and-reverse",
         );
     }
+    let downsampled: Vec<_> = luma.iter().map(|&sample| i32::from(sample) * 8).collect();
+    let chroma: Vec<_> = chroma.iter().map(|&sample| i32::from(sample)).collect();
+    cctx_stats(
+        depth,
+        "cctx_stats/64/cfl-fit",
+        &downsampled,
+        &chroma,
+        "cfl-fit",
+    );
     for (name, count) in [
         ("cctx_rotate", 256),
         ("cctx_rotate/60", 60),
@@ -302,4 +308,31 @@ fn cctx(depth: BitDepth, coefficients: &[i32]) {
             reset,
         );
     }
+}
+
+fn cctx_stats(depth: BitDepth, stem: &str, u: &[i32], v: &[i32], pattern: &str) {
+    let count = u.len();
+    let case = Case::new(
+        depth,
+        stem,
+        "cctx-stats",
+        format_args!(
+            r#""coefficient_count":{count},"sample_bytes":4,"offsets":[0,0],"units":"coefficients","pattern":"{pattern}","seeds":[1,7]"#
+        ),
+        || Inputs::default().add(u).add(v),
+    );
+    let oracle = |(): &mut ()| ScalarKernels.cctx_stats(black_box(u), black_box(v));
+    case.pair(
+        cctx::stats_implementation(count),
+        || (),
+        oracle,
+        |()| kernels().cctx_stats(black_box(u), black_box(v)),
+    );
+    case.variant(
+        "/generic",
+        "encoder-cctx-stats-generic",
+        || (),
+        oracle,
+        |()| cctx::stats_baseline_generic(black_box(u), black_box(v)),
+    );
 }
