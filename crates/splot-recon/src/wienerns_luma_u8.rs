@@ -174,7 +174,7 @@ impl EightBitLuma {
         coeffs_by_class: &[[i16; WIENER_NS_LUMA_COEFFS]],
         layout: LumaSubclassLayout<'_>,
     ) -> bool {
-        if !kernel_available(backend)
+        if packed_token(backend).is_none()
             || width < MIN_WIDTH
             || coeffs_by_class.len() > MAX_CLASSES
             || matches!(layout, LumaSubclassLayout::Samples(_))
@@ -218,22 +218,9 @@ impl EightBitLuma {
         layout: LumaSubclassLayout<'_>,
         flat: &FlatChunks<WIENER_NS_LUMA_TAP_RADIUS>,
     ) -> usize {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(token) = backend.avx2_token() {
-            return avx2::filter_cell_rows(
-                token,
-                self,
-                output,
-                output_stride,
-                (first, end, origin),
-                width,
-                layout,
-                flat,
-            );
-        }
-        #[cfg(target_arch = "aarch64")]
-        if let Some(token) = backend.neon_token() {
-            return paired::filter_cell_rows(
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if let Some(token) = packed_token(backend) {
+            return packed_rows(
                 token,
                 self,
                 output,
@@ -264,19 +251,31 @@ const MIN_WIDTH: usize = LANES;
 #[cfg(not(target_arch = "x86_64"))]
 const MIN_WIDTH: usize = 16;
 
-fn kernel_available(backend: SimdBackend) -> bool {
+#[cfg(target_arch = "x86_64")]
+type PackedToken = fearless_simd::Avx2;
+#[cfg(target_arch = "aarch64")]
+type PackedToken = fearless_simd::Neon;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+type PackedToken = core::convert::Infallible;
+
+#[cfg(target_arch = "x86_64")]
+use avx2::filter_cell_rows as packed_rows;
+#[cfg(target_arch = "aarch64")]
+use paired::filter_cell_rows as packed_rows;
+
+fn packed_token(backend: SimdBackend) -> Option<PackedToken> {
     #[cfg(target_arch = "x86_64")]
     {
-        backend.avx2_token().is_some()
+        backend.avx2_token()
     }
     #[cfg(target_arch = "aarch64")]
     {
-        backend.neon_token().is_some()
+        backend.neon_token()
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = backend;
-        false
+        None
     }
 }
 
@@ -384,6 +383,110 @@ mod tests {
     use super::*;
     use crate::test_backend;
 
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "isolated kernel timing"]
+    fn kernel_timing_wiener_luma_packed_rows() {
+        use super::super::{WienerNsLumaFilter, wiener_ns_filter_luma_block};
+        use crate::BitDepth;
+        use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+        use crate::restoration_test_pattern::pattern_plane;
+
+        const W: usize = 32;
+        const H: usize = 4;
+        const R: usize = WIENER_NS_LUMA_TAP_RADIUS;
+        const STRIDE: usize = W + 3;
+        const PAD: usize = W + 2 * R;
+        const GUARD: u8 = 0xa5;
+        const LABEL: &str = "recon/wiener-ns-luma/8bit/32x4/packed-cells";
+        let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+        let backend = resolved.backend();
+        let Some(token) = packed_token(backend) else {
+            return;
+        };
+        let (implementation, source) = if cfg!(target_arch = "x86_64") {
+            (
+                "wiener.ns.luma.packed.avx2",
+                KernelSource::NativeSimd("avx2"),
+            )
+        } else {
+            (
+                "wiener.ns.luma.paired.neon",
+                KernelSource::GenericSimd("neon"),
+            )
+        };
+        let depth = BitDepth::Eight;
+        let samples = pattern_plane::<u8>(PAD, H + 2 * R, depth, 3, 0x9e37_79b9_7f4a_7c15);
+        let rows: Vec<_> = samples.chunks_exact(PAD).collect();
+        let coeffs = [[1; WIENER_NS_LUMA_COEFFS], [-2; WIENER_NS_LUMA_COEFFS]];
+        let cells = [0, 1, 0, 1, 0, 1, 0, 1];
+        let by_sample: [usize; W * H] = core::array::from_fn(|i| usize::from(cells[i % W / 4]));
+        let layout = LumaSubclassLayout::Cells {
+            values: &cells,
+            cols: cells.len(),
+        };
+        let mut packed = EightBitLuma::default();
+        assert!(packed.prepare(backend, W, &coeffs, layout));
+        assert!(packed.stage(backend, |i| rows.get(i).copied(), W, H));
+        let mut flat = FlatChunks::new();
+        flat.update(backend, &rows, 0, W);
+        assert!(!flat.any());
+
+        let filter = WienerNsLumaFilter {
+            width: W,
+            height: H,
+            output_stride: STRIDE,
+            bit_depth: depth,
+            coeffs_by_class: &coeffs,
+            subclasses: Some(&by_sample),
+        };
+        let mut expected = [GUARD; H * STRIDE + 2];
+        wiener_ns_filter_luma_block(&mut expected[1..], &filter, |x, y| {
+            rows[(y + R as isize) as usize][(x + R as isize) as usize]
+        })
+        .unwrap();
+        let hash = fingerprint(
+            samples
+                .into_iter()
+                .chain(cells)
+                .chain(coeffs.into_iter().flatten().flat_map(i16::to_le_bytes)),
+        );
+        let desc = format!(
+            r#"{{"version":1,"parity":true,"bit_depth":8,"storage_bits":8,"width":{W},"height":{H},"source_stride":{PAD},"tap_radius":{R},"destination_stride":{STRIDE},"destination_offset":1,"guard":{GUARD},"pixels_per_call":{},"timed_work":"packed-rows"}}"#,
+            W * H,
+        );
+        checked_case(
+            LABEL,
+            &Fixture {
+                workload_id: LABEL,
+                descriptor: &desc,
+                input_fingerprint: hash,
+                requested_policy: policy.as_str(),
+                resolved_backend: resolved.name(),
+                implementation,
+                source,
+                production_dispatch: false,
+            },
+            &mut [GUARD; H * STRIDE + 2],
+            |out| {
+                packed_rows(
+                    token,
+                    &packed,
+                    &mut out[1..],
+                    STRIDE,
+                    (0, H, 0),
+                    W,
+                    layout,
+                    &flat,
+                )
+            },
+            |out, width| {
+                assert_eq!(width, W);
+                assert_eq!(*out, expected);
+            },
+        );
+    }
+
     /// Rows of every width 1..=64, in range and with one sample above 255
     /// at each position, narrow like the per-sample `as u8` oracle.
     #[test]
@@ -478,7 +581,7 @@ mod tests {
             let prepared = luma.prepare(test_backend(), width, &coeffs, layout);
             #[cfg(target_arch = "aarch64")]
             assert!(prepared, "case {case}");
-            if case == 1 && kernel_available(test_backend()) {
+            if case == 1 && packed_token(test_backend()).is_some() {
                 assert!(prepared);
             }
             if !prepared {
