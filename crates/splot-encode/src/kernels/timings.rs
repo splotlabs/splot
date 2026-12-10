@@ -95,11 +95,7 @@ fn time_diff_mask(depth: BitDepth, implementation: &str, src: &[u16], pred: &[u1
                 .chain(out.iter().copied()),
         ),
         implementation: "encoder-diff-mask",
-        source: match resolved {
-            "fallback" => KernelSource::Scalar,
-            "unknown" => KernelSource::Unknown,
-            isa => KernelSource::GenericSimd(isa),
-        },
+        source: KernelSource::generic(resolved),
         requested_policy: "auto",
         resolved_backend: resolved,
         production_dispatch: false,

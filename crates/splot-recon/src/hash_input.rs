@@ -336,7 +336,7 @@ fn kernel_timing_output_words() {
                 requested_policy: policy.as_str(),
                 resolved_backend: host.name(),
                 implementation: &implementation,
-                source: KernelSource::GenericSimd(host.backend().kind().as_str()),
+                source: KernelSource::generic(host.backend().kind().as_str()),
                 production_dispatch: false,
             };
             let check = |got: &[u8], ()| {

@@ -19,7 +19,15 @@ pub enum KernelSource<'a> {
     Unknown,
 }
 
-impl KernelSource<'_> {
+impl<'a> KernelSource<'a> {
+    pub fn generic(isa: &'a str) -> Self {
+        match isa {
+            "fallback" => Self::Scalar,
+            "unknown" => Self::Unknown,
+            _ => Self::GenericSimd(isa),
+        }
+    }
+
     fn fields(&self) -> (&str, &str) {
         match self {
             Self::GenericSimd(isa) => ("generic-simd", isa),
@@ -31,6 +39,17 @@ impl KernelSource<'_> {
             Self::Composite => ("composite", ""),
             Self::Unknown => ("unknown", ""),
         }
+    }
+}
+
+#[test]
+fn generic_source_records_the_bound_level() {
+    for (isa, expected) in [
+        ("avx2", ("generic-simd", "avx2")),
+        ("fallback", ("scalar", "")),
+        ("unknown", ("unknown", "")),
+    ] {
+        assert_eq!(KernelSource::generic(isa).fields(), expected);
     }
 }
 

@@ -40,7 +40,7 @@ impl Row {
             requested_policy: self.selection.0.as_str(),
             resolved_backend: self.selection.1.name(),
             implementation,
-            source: KernelSource::GenericSimd(isa),
+            source: KernelSource::generic(isa),
             production_dispatch: false,
         };
         let narrow_id = format!("wide.{}.generic.{}", self.field, self.backend().kind());

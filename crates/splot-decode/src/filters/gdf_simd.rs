@@ -806,10 +806,7 @@ pub(super) fn with_bound_rows(
     #[cfg(not(target_arch = "x86_64"))]
     let _ = target;
     let name = format!("gdf.fearless.{}", backend.kind());
-    let source = match backend.kind() {
-        splot_core::simd::SelectedBackend::Fallback => KernelSource::Scalar,
-        isa => KernelSource::GenericSimd(isa.as_str()),
-    };
+    let source = KernelSource::generic(backend.kind().as_str());
     splot_core::with_simd!(backend, simd => bind(simd, Rough, &name, source, measure));
 }
 
