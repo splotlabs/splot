@@ -1,105 +1,74 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
-
-name: AVX-512 correctness qualification
-
+name: Native grain policy comparison
+run-name: Grain policy on ${{ inputs.vendor }}
 on:
   workflow_dispatch:
     inputs:
-      timing:
-        description: Run warmed AVX2 and AVX-512 timing pairs instead of full-stream hashing
-        type: boolean
-        default: false
-      pairs:
-        description: Measured pairs per stream and thread count
-        type: number
-        default: 8
-
+      vendor:
+        description: Required native CPU vendor
+        type: choice
+        options: [GenuineIntel, AuthenticAMD]
+        required: true
+defaults:
+  run:
+    shell: bash
 permissions:
   contents: read
-
 jobs:
-  forced-avx512:
+  compare:
     runs-on: ${{ vars.SPLOT_AVX512_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 180
-    env:
-      CARGO_INCREMENTAL: "0"
-      SPLOT_REQUIRE_AVX512: "1"
-      SPLOT_TEST_PROFILE: ${{ inputs.timing && 'release' || 'ci-release' }}
+    timeout-minutes: 150
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Record runner and build environment
+      - name: Require the requested CPU and AVX-512
+        env:
+          REQUIRED_VENDOR: ${{ inputs.vendor }}
         run: |
-          rustup show active-toolchain || rustup toolchain install
-          rustc -vV
           lscpu
+          grep -Eq "^vendor_id[[:space:]]*:[[:space:]]*$REQUIRED_VENDOR$" /proc/cpuinfo
           grep -qw avx512f /proc/cpuinfo
-
-      - name: Require and exercise the forced AVX-512 backend
-        run: cargo test -p splot-decode --profile "$SPLOT_TEST_PROFILE" --locked --test simd_backend_parity
-
-      - name: Verify registered AVX-512 kernels and their generic counterparts
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e0c0369a2e5eb0340b4901dac004c527be55a1a0
+          path: baseline
+          persist-credentials: false
+      - name: Build both production release CLIs
         env:
-          SPLOT_SIMD: avx512
-          RUST_MIN_STACK: 16777216
+          CARGO_INCREMENTAL: "0"
         run: |
-          options=(--suite splot_recon --profile "$SPLOT_TEST_PROFILE")
-          python3 scripts/kernel-suite.py list "${options[@]}" --case wide/ --json --binaries \
-            > "$RUNNER_TEMP/wide.jsonl" 2> "$RUNNER_TEMP/wide-build.log" || { cat "$RUNNER_TEMP/wide-build.log" >&2; exit 1; }
-          bin=$(awk -F '\t' '$1 == "splot_recon" && NF == 2 { print $2 }' "$RUNNER_TEMP/wide-build.log")
-          test -x "$bin"
-          printf '%s\n' "$bin" > "$RUNNER_TEMP/wide-binary"
-          grain=film_grain::tests::rows::row_kernels_match_scalar_oracle_across_lengths_and_tables
-          "$bin" "$grain" --list --exact | grep -Fx "$grain: test"
-          "$bin" "$grain" --exact
-          "$bin" wide_tests::wide_
-          jq -ers 'map(select(.selector | endswith("/avx512")))[] | [.test, .selector] | @tsv' \
-            "$RUNNER_TEMP/wide.jsonl" > "$RUNNER_TEMP/wide-cases"
-          set -o pipefail
-          export SPLOT_KERNEL_JSON=1 SPLOT_KERNEL_EXACT=1 SPLOT_KERNEL_VERIFY=1
-          while IFS=$'\t' read -r test wide; do
-            for selector in "${wide%/*}/generic" "$wide"; do
-              SPLOT_KERNEL="$selector" "$bin" "$test" --exact --ignored --nocapture --test-threads=1 | \
-                PYTHONPATH=scripts python3 -c 'import sys; from kernel_records import exact_record
-          row = exact_record(sys.stdin.read(), sys.argv[1], "splot_recon", sys.argv[2])
-          if row["mode"] != "verify": raise SystemExit("Expected exact verification.")
-          print(row["selector"], row["implementation"])' "$selector" "$test"
-            done
-          done < "$RUNNER_TEMP/wide-cases"
-
+          (cd baseline && cargo fast)
+          (cd candidate && cargo fast)
+          mkdir results
+          for checkout in baseline candidate; do
+            git -C "$checkout" rev-parse HEAD >> results/revisions
+            sha256sum "$checkout/target/release/splot" >> results/binaries
+          done
+          lscpu > results/cpu
+          rustc -vV > results/rustc
       - name: Fetch and verify the frozen EwoutH streams
-        run: python3 scripts/prepare-simd-ewouth.py "$RUNNER_TEMP/ewouth"
-
-      - name: Compare forced and automatic streaming decode against AVM
-        if: ${{ !inputs.timing }}
+        run: python3 candidate/scripts/prepare-simd-ewouth.py "$RUNNER_TEMP/ewouth"
+      - name: Verify the full displayed pictures for both decoders and thread counts
         run: |
-          export SPLOT_EWOUTH_CASES="$RUNNER_TEMP/ewouth/simd-cases.tsv"
-          cargo test -p splot-decode --profile "$SPLOT_TEST_PROFILE" --locked --test simd_backend_parity \
-            frozen_ewouth_streaming_parity -- --ignored --exact --nocapture
-
-      - name: Time alternating forced streaming decodes with discarded output
-        if: ${{ inputs.timing }}
-        env:
-          SPLOT_TIMING_PAIRS: ${{ inputs.pairs }}
-        run: |
-          export SPLOT_EWOUTH_CASES="$RUNNER_TEMP/ewouth/simd-cases.tsv"
-          cargo test -p splot-decode --profile "$SPLOT_TEST_PROFILE" --locked --test simd_backend_parity \
-            frozen_ewouth_streaming_parity -- --ignored --exact --nocapture
-
-      - name: Compare registered generic and AVX-512 implementations on one core
-        if: ${{ inputs.timing }}
-        env:
-          PAIRS: ${{ inputs.pairs }}
-        run: |
-          read -r bin < "$RUNNER_TEMP/wide-binary"
-          core=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
-          while IFS=$'\t' read -r test wide; do
-            workload=${wide%/*}
-            taskset -c "$core" python3 scripts/compare-kernels.py "$bin" "$bin" --suite splot_recon --test "$test" \
-              --before-case "$workload/generic" --before-backend avx2 --after-case "$wide" --after-backend avx512 \
-              --pairs "$PAIRS" --repeats 2 --control \
-              --raw-file "$RUNNER_TEMP/${workload//\//_}.jsonl"
-          done < "$RUNNER_TEMP/wide-cases"
+          while IFS=$'\t' read -r name digest frames size; do
+            for checkout in baseline candidate; do
+              for threads in 1 12; do
+                depth=$((threads < 4 ? threads : 4))
+                bin="$checkout/target/release/splot"
+                observed=$("$bin" decode "$RUNNER_TEMP/ewouth/$name" --threads "$threads" --frame-delay "$depth" --output-format raw -o - | sha256sum)
+                test "${observed%% *}" = "$digest"
+                printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$checkout" "$threads" "$digest" "$frames" "$size" | tee -a results/verified.tsv
+              done
+            done
+          done < "$RUNNER_TEMP/ewouth/simd-cases.tsv"
+      - name: Time the full grain stream and its control
+        run: python3 candidate/scripts/qualify-grain-ab.py "$RUNNER_TEMP/ewouth" | tee results/timings.jsonl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: grain-policy-evidence
+          path: results
+          if-no-files-found: ignore

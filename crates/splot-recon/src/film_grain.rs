@@ -55,51 +55,21 @@ pub fn apply_film_grain<T: ReconSample>(
 #[inline(never)]
 pub fn apply_film_grain_into_with<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    kernels: crate::KernelSelection,
+    _kernels: crate::KernelSelection,
     frame: &DecodedFrame<T>,
     model: &FilmGrainModel,
     grain_seed: u16,
     spare: FramePlaneSamples<T>,
 ) -> Result<DecodedFrame<T>> {
-    #[cfg(target_arch = "x86_64")]
-    let wide = kernels.wide().filter(|_| frame.bit_depth().bits() <= 10);
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
     splot_core::with_simd!(backend, simd => {
-        let add_noise = |dst: &mut [T], src: &[T], scale: &[i16], noise: &[i16], params| {
-            #[cfg(target_arch = "x86_64")]
-            if let Some(wide) = wide {
-                if let (Some(dst), Some(src)) = (T::u8_slice_mut(dst), T::u8_slice(src)) {
-                    return (wide.grain_u8)(dst, src, scale, noise, params);
-                }
-                if let (Some(dst), Some(src)) = (T::u16_slice_mut(dst), T::u16_slice(src)) {
-                    return (wide.grain_u16)(dst, src, scale, noise, params);
-                }
-            }
-            add_noise_row::<_, _, false>(simd, dst, src, scale, noise, params)
-        };
-        let add_luma_noise = |dst: &mut [T], src: &[T], lut: &ScaleLut, noise: &[i16], params| {
-            #[cfg(target_arch = "x86_64")]
-            if let Some(wide) = wide
-                && let ScaleTable::Bytes { table, .. } = &lut.table
-            {
-                if let (Some(dst), Some(src)) = (T::u8_slice_mut(dst), T::u8_slice(src)) {
-                    return (wide.luma_grain_u8)(dst, src, table, noise, params);
-                }
-                if let (Some(dst), Some(src)) = (T::u16_slice_mut(dst), T::u16_slice(src)) {
-                    return (wide.luma_grain_u16)(dst, src, table, noise, params);
-                }
-            }
-            add_luma_noise_row(simd, dst, src, lut, noise, params)
-        };
         apply_film_grain_simd(
             simd,
             frame,
             model,
             grain_seed,
             spare,
-            add_noise,
-            add_luma_noise,
+            |dst, src, scale, noise, params| add_noise_row::<_, _, false>(simd, dst, src, scale, noise, params),
+            |dst, src, lut, noise, params| add_luma_noise_row(simd, dst, src, lut, noise, params),
         )
     })
 }
