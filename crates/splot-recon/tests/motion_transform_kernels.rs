@@ -12,12 +12,16 @@ mod coefficients;
 mod common;
 #[path = "motion_transform_kernels/flow.rs"]
 mod flow;
+#[path = "motion_transform_kernels/ist.rs"]
+mod ist;
 #[path = "../../../tests/perf/kernel_timing.rs"]
 mod kernel_timing;
 #[path = "motion_transform_kernels/matrix.rs"]
 mod matrix;
 #[path = "motion_transform_kernels/refinement.rs"]
 mod refinement;
+#[path = "motion_transform_kernels/residual.rs"]
+mod residual;
 
 use common::{policy_and_backend, selected_backend};
 use kernel_timing::measure;
@@ -362,75 +366,28 @@ fn motion() {
     refinement::refinement::<u16>(selection, BitDepth::Ten);
 }
 
-/// Exercises both IST coefficient representations and the transposed output map
-/// on each of the small and large kernel tables.
-fn ist_layouts(backend: SimdBackend, kernels: KernelSelection, params: SecondaryInverseTransform) {
-    let w = params.w;
-    let area = w * w;
-    for wide in [false, true] {
-        if wide && params.bit_depth == BitDepth::Eight {
-            continue;
-        }
-        let quant: [i32; 32] = std::array::from_fn(|i| {
-            let value = if wide { 7000 } else { 100 } + 11 * i as i32;
-            if i % 2 == 0 { value } else { -value }
-        });
-        let dc = dequant_coefficient(quant[0], 192, 4, params.bit_depth);
-        assert_eq!(i16::try_from(dc).is_err(), wide);
-        let prefix = format!("ist/{}/{w}x{w}", params.bit_depth.bits());
-        let mut plain = [0; 64];
-        let mut out = [0; 64];
-        for transpose in [false, true] {
-            let params = SecondaryInverseTransform {
-                transpose,
-                ..params
-            };
-            let run = |out: &mut [i32]| {
-                secondary_inverse_transform_scan_with(
-                    backend,
-                    kernels,
-                    black_box(&quant[..params.n]),
-                    (192, 224, 4),
-                    black_box(&params),
-                    out,
-                )
-                .unwrap()
-            };
-            run(&mut out[..area]);
-            if transpose {
-                for (i, &v) in plain[..area].iter().enumerate() {
-                    assert_eq!(v, out[(i % w) * w + i / w]);
-                }
-                assert_ne!(out[..area], plain[..area]);
-            } else {
-                plain = out;
-            }
-            let name = match (wide, transpose) {
-                (false, false) => continue,
-                (false, true) => "scan-transposed",
-                (true, false) => "scan-wide",
-                (true, true) => "scan-wide-transposed",
-            };
-            measure(&format!("{prefix}/{name}"), || {
-                black_box(run(&mut out[..area]));
-                black_box(&out[..area]);
-            });
-        }
-    }
-}
-
 /// Timed additions restore the active input block. The copy-only case measures that cost.
 fn transforms<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), depth: BitDepth) {
-    let (_, resolved) = selection;
-    let (backend, kernels) = (resolved.backend(), KernelSelection::of(resolved));
     let coefs = quantized_samples(depth);
+    for [w, h] in [[64usize, 8usize], [8, 64], [16, 8], [8, 16]] {
+        let params =
+            InverseTransform2dOuter::resolve(0, w.ilog2(), h.ilog2(), false, false, depth, None)
+                .unwrap();
+        let label = format!("transform/{}/{w}x{h}/dct", depth.bits());
+        residual::case(&label, selection, &params, &coefs[..w.min(32) * h.min(32)]);
+    }
+    for (name, direction) in [
+        ("post-dpcm-h", DpcmDirection::Horizontal),
+        ("post-dpcm-v", DpcmDirection::Vertical),
+    ] {
+        let params =
+            InverseTransform2dOuter::resolve(0, 3, 3, false, false, depth, Some(direction))
+                .unwrap();
+        let label = format!("transform/{}/8x8/{name}", depth.bits());
+        residual::case(&label, selection, &params, &coefs[..16]);
+    }
     let prediction = samples::<T>(depth);
-    let mut dst = vec![T::default(); prediction.len()];
     coefficients::run(selection, depth, &coefs);
-    let mut dequant = [0; 1024];
-    let mut residual = [0; 4096];
-    let mut scratch = [[0; 1024]; 2];
-    let flat = FlatDequant::new(192, 224, 4).unwrap();
     for log in 2u32..=6 {
         let w = 1usize << log;
         let size = w.min(32);
@@ -450,88 +407,19 @@ fn transforms<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), depth: B
             let params =
                 InverseTransform2dOuter::resolve(ty, log, log, false, lossless, depth, dpcm)
                     .unwrap();
-            measure(&format!("{prefix}/{case}"), || {
-                inverse_transform_2d_outer_with_scratch_and_backend(
-                    backend,
-                    black_box(&params),
-                    black_box(&coefs[..area]),
-                    black_box(&mut residual[..w * w]),
-                    &mut scratch[0],
-                )
-                .unwrap();
-            });
+            residual::case(
+                &format!("{prefix}/{case}"),
+                selection,
+                &params,
+                &coefs[..area],
+            );
         }
-        let Some(add) = InverseTransformAdd::new(0, log, log, false) else {
+        if w > 32 {
             continue;
-        };
+        }
         let prediction = &prediction[..w * w];
-        let dst = &mut dst[..prediction.len()];
-        let restore = |out: &mut [T]| out.copy_from_slice(black_box(prediction));
         matrix::transform_adds(selection, depth, w, &coefs[..area], prediction, false);
-        for (name, ty, ddt) in [
-            ("identity", 9, false),
-            ("adst", 3, false),
-            ("fdst", 6, false),
-            ("ddtx", 3, true),
-            ("fddt", 6, true),
-        ] {
-            if w > 16 || (ddt && w == 4) {
-                continue;
-            }
-            let add = InverseTransformAdd::new(ty, log, log, ddt).unwrap();
-            measure(&format!("{prefix}/add-{name}"), || {
-                restore(dst);
-                assert!(add.add_with(
-                    backend,
-                    black_box(&coefs[..area]),
-                    (Some(flat), depth),
-                    black_box(&mut *dst),
-                    w,
-                    &mut scratch
-                ));
-            });
-        }
-        let params = SecondaryInverseTransform {
-            w,
-            h: w,
-            n: if w == 4 { 8 } else { 32 },
-            kernel: 0,
-            sec_tx_type: 1,
-            primary_scan_class: TransformClass::TwoD,
-            transpose: false,
-            bit_depth: depth,
-        };
-        if w <= 8 {
-            ist_layouts(backend, kernels, params);
-        }
-        measure(&format!("ist/{}/{w}x{w}/scan", depth.bits()), || {
-            black_box(
-                secondary_inverse_transform_scan_with(
-                    backend,
-                    kernels,
-                    black_box(&coefs[..params.n]),
-                    (192, 224, 4),
-                    black_box(&params),
-                    black_box(&mut dequant[..area]),
-                )
-                .unwrap(),
-            );
-        });
-        measure(&format!("ist/{}/{w}x{w}/add", depth.bits()), || {
-            restore(dst);
-            assert!(
-                add.add_secondary_quant_with(
-                    backend,
-                    kernels,
-                    ((192, 224, 4), black_box(&params)),
-                    SecondaryQuant::Scan(black_box(&coefs[..params.n])),
-                    &mut dequant[..area],
-                    (black_box(&mut *dst), w),
-                    &mut scratch
-                )
-                .unwrap()
-            );
-        });
+        ist::run(selection, depth, w, &coefs[..area], prediction);
     }
 }
 

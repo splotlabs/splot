@@ -19,12 +19,17 @@ const RESIDUAL_4X8: [i32; 32] = [
 #[test]
 #[ignore = "isolated kernel timing"]
 fn rectangular_dct() {
-    let backend = selected_backend().backend();
-    rectangular_add::<u8>(backend, BitDepth::Eight);
-    rectangular_add::<u16>(backend, BitDepth::Ten);
+    let selection = policy_and_backend();
+    rectangular_add::<u8>(selection, BitDepth::Eight);
+    rectangular_add::<u16>(selection, BitDepth::Ten);
 }
 
-fn rectangular_add<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
+fn rectangular_add<T: ReconSample>(
+    (policy, resolved): (SimdPolicy, ResolvedBackend),
+    depth: BitDepth,
+) {
+    use kernel_timing::{Fixture, checked_case, fingerprint, selected_case};
+    let backend = resolved.backend();
     let quant: [i32; 32] = std::array::from_fn(|i| (i as i32 * 23 + 5) % 41 - 20);
     let flat = FlatDequant::new(96, 224, 1).unwrap();
     let max = depth.max_sample();
@@ -41,20 +46,60 @@ fn rectangular_add<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
         }
         let mut dst = vec![T::try_from_u16(165).unwrap(); expected.len()];
         let label = format!("transform/{}/{w}x{h}/add-onto-dct", depth.bits());
-        let mut run = || {
-            assert!(add.add_onto_with(
-                backend,
-                black_box(&prediction),
-                black_box(&quant),
-                (Some(flat), depth),
-                black_box(&mut dst[1..]),
-                stride,
-                &mut scratch,
-            ));
+        if !selected_case(&label) {
+            continue;
+        }
+        let descriptor = format!(
+            concat!(
+                "{{\"version\":1,\"operation\":\"inverse-transform-add-onto\",\"bit_depth\":{},",
+                "\"shape\":[{w},{h}],\"strides\":[{stride}],\"offsets\":[1],\"units\":\"samples\",",
+                "\"sample_bytes\":{},\"coefficient_count\":32,\"dc_quant\":96,\"ac_quant\":224,\"dq_denom\":1,",
+                "\"guard\":165,\"mutable_state\":\"copy-before-add\",\"cache_mode\":\"repeated\",",
+                "\"blocks_per_call\":1,\"pixels_per_call\":32,\"parity\":true}}"
+            ),
+            depth.bits(),
+            size_of::<T>(),
+            w = w,
+            h = h,
+            stride = stride
+        );
+        let fixture = Fixture {
+            workload_id: &label,
+            descriptor: &descriptor,
+            input_fingerprint: fingerprint(
+                quant.iter().flat_map(|v| v.to_le_bytes()).chain(
+                    prediction
+                        .iter()
+                        .chain(&dst)
+                        .flat_map(|v| v.to_u16().to_le_bytes()),
+                ),
+            ),
+            requested_policy: policy.as_str(),
+            resolved_backend: resolved.name(),
+            implementation: "transform.add-onto-with",
+            source: kernel_timing::KernelSource::Composite,
+            production_dispatch: true,
         };
-        run();
-        measure(&label, run);
-        check_samples(&label, &dst, &expected);
+        checked_case(
+            &label,
+            &fixture,
+            &mut dst[..],
+            |dst| {
+                add.add_onto_with(
+                    backend,
+                    black_box(&prediction),
+                    black_box(&quant),
+                    (Some(flat), depth),
+                    black_box(&mut dst[1..]),
+                    stride,
+                    &mut scratch,
+                )
+            },
+            |dst, added| {
+                assert!(added, "{label}: add declined");
+                check_samples(&label, dst, &expected);
+            },
+        );
     }
 }
 
