@@ -49,7 +49,8 @@ def command(args, cwd, *, env=None, data=None, check=True):
     try:
         # Defer interruption until Popen transfers ownership of the process group.
         for signum in (signal.SIGINT, signal.SIGTERM):
-            previous[signum] = signal.signal(signum, interrupt)
+            if signal.getsignal(signum) != signal.SIG_IGN:
+                previous[signum] = signal.signal(signum, interrupt)
         with subprocess.Popen(
             args, cwd=cwd, env=env, stdin=subprocess.PIPE if data is not None else None,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
@@ -878,7 +879,9 @@ def main(root, suites, build_command, executables, argv):
     def interrupted(*_):
         raise KeyboardInterrupt
 
-    signal.signal(signal.SIGTERM, interrupted)
+    previous = signal.getsignal(signal.SIGTERM)
+    if previous != signal.SIG_IGN:
+        signal.signal(signal.SIGTERM, interrupted)
     try:
         if args.mode == "report":
             review(args.paths)
@@ -894,3 +897,6 @@ def main(root, suites, build_command, executables, argv):
     except (OSError, ValueError, KeyError, TypeError, ImportError) as error:
         print(f"Kernel suite error. {error}", file=sys.stderr)
         return 1
+    finally:
+        if previous != signal.SIG_IGN:
+            signal.signal(signal.SIGTERM, previous)

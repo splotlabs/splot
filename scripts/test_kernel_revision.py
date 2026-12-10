@@ -356,6 +356,25 @@ sys.exit(runner.main(Path({str(self.repo)!r}), {{"fixture": "test"}}, build, Non
         output = runner.command([sys.executable, "-c", code], self.repo)[1]
         self.assertEqual([int(value) for value in output.split()], mask)
 
+    def test_cli_preserves_inherited_ignored_signals(self):
+        code = ("import signal\n"
+                "for n in (signal.SIGINT, signal.SIGTERM):\n"
+                "    print(signal.getsignal(n) == signal.SIG_IGN)\n")
+
+        def compare(*_):
+            self.assertEqual(runner.command([sys.executable, "-c", code], self.repo)[1], b"True\nTrue\n")
+            return 0
+
+        previous = {n: signal.signal(n, signal.SIG_IGN) for n in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            with patch.object(runner, "compare", compare):
+                self.assertEqual(runner.main(self.repo, {"fixture": "test"}, None, None, [
+                    "compare", "--suite", "fixture", "--case", "example", "--out", str(self.root / "out"),
+                ]), 0)
+        finally:
+            for n, handler in previous.items():
+                signal.signal(n, handler)
+
     def test_build_compatibility_and_redaction(self):
         build = dict.fromkeys((
             "rustc", "cargo", "profile", "profile_settings", "config_sha256", "lock_sha256",
