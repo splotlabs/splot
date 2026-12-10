@@ -16,7 +16,7 @@ on:
         description: Compare selector and policy pairs, or leave empty for snapshot only
         required: false
       groups:
-        description: Verify registered decode and reconstruction cases at both x86 build floors
+        description: Verify registered decoder, reconstruction, and encoder cases at both x86 build floors
         type: boolean
         default: false
 
@@ -108,13 +108,14 @@ jobs:
           spec = importlib.util.spec_from_file_location('kernel_cli', 'scripts/kernel-suite.py')
           cli = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(cli)
-          names = ['splot_decode', 'splot_recon', 'recon_filter_kernels', 'motion_transform_kernels']
+          names = ['splot_decode', 'splot_recon', 'recon_filter_kernels', 'motion_transform_kernels', 'splot_encode']
           suites = {name: cli.SUITES[name] for name in names}
           cargo = subprocess.check_output(cli.build_command('ci-release', suites), text=True)
           binaries = cli.executables(cargo, suites)
           probe = cli.run_suite(binaries['splot_recon'], 'splot_recon',
                                 suites['splot_recon'], env, root, 'list')
-          auto, = {row['resolved_backend'] for row in probe if row['workload_id']}
+          resolved = {row['resolved_backend'] for row in probe if row['workload_id']}
+          auto = next(level for level in ('avx512', 'avx2', 'sse2') if level in resolved)
           policies = [primary]
           if primary == 'sse2' and auto in ('avx2', 'avx512'):
               policies.append('avx2')
@@ -136,11 +137,13 @@ jobs:
           direct = ('optflow/8/packed8-sad/direct-avx2',
                     'warp/8/sheared/compound/direct-interior',
                     'subpel/10/4x8/horizontal/word/put/avx2')
+          encoder_cases = ('encode/8/mask_moments/16', 'encode/8/cctx_stats/64')
+          encoder_source = ('generic-simd', 'sse2') if floor == 'sse2' else ('native-simd', 'avx2')
           failed = []
           for suite, test in suites.items():
               binary = binaries[suite]
               seen = set()
-              for policy in policies:
+              for policy in (['auto'] if suite == 'splot_encode' else policies):
                   policy_env = {**env, 'SPLOT_SIMD': policy}
                   listed = cli.run_suite(binary, suite, test, policy_env, root, 'list')
                   rows = [row for row in listed if (row['descriptor'] or {}).get('parity')]
@@ -154,6 +157,21 @@ jobs:
                                       else identities.get(label) == 'avx2')
                           if not eligible:
                               failed.append(f'{policy}: unexpected eligibility for {label}')
+                  if suite == 'splot_encode':
+                      identities = {row['selector']: row for row in rows}
+                      assert 'encode/8/cctx_stats/7/avx2' not in identities
+                      assert 'encode/8/cctx_stats/7/generic' in identities
+                      for prefix in encoder_cases:
+                          for variant, bounds, source in (
+                              ('simd', True, encoder_source),
+                              ('generic', False, ('generic-simd', primary)),
+                              ('avx2', False, ('native-simd', 'avx2')),
+                          ):
+                              label = f'{prefix}/{variant}'
+                              row = identities.get(label)
+                              if (row is None or row['production_dispatch'] != bounds or
+                                      (row['implementation_kind'], row['implementation_isa']) != source):
+                                  failed.append(f'{floor}: unexpected encoder route for {label}')
                   if not rows:
                       failed.append(f'{suite} ({policy}): no registered cases')
                   checked = []
