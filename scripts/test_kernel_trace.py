@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from kernel_trace import bins, comparable_build, rank
 
@@ -56,6 +58,14 @@ class GdfRankingTests(unittest.TestCase):
             return comparable_build({**context, "environment": {"CARGO_TARGET_DIR": target, "RUSTFLAGS": flags}})
         self.assertEqual(build("/a", "-C target-cpu=native"), build("/b", "-C target-cpu=native"))
         self.assertNotEqual(build("/a", "-C target-cpu=native"), build("/a", "-C target-cpu=x86-64-v3"))
+
+    def test_collect_uses_comparison_path_aliases_for_compiler_environment(self):
+        from kernel_trace import build_context
+        context = dict.fromkeys(("rustc", "cargo", "profile_settings", "config_sha256", "lock_sha256"))
+        context["environment"] = {"RUSTC_WRAPPER": str(Path.home() / ".cargo/bin/sccache")}
+        with patch("kernel_trace.cache_context", return_value=(None, context, False)):
+            self.assertEqual(build_context("a" * 40)["compiler_environment"]["RUSTC_WRAPPER"],
+                             "$HOME/.cargo/bin/sccache")
 
     def test_rejects_overlapping_measurements_and_duplicate_or_invalid_trace_bins(self):
         with self.assertRaisesRegex(ValueError, "Ambiguous"):

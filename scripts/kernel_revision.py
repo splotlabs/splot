@@ -124,11 +124,10 @@ def write_json(path, value):
 
 
 class Portable:
-    def __init__(self, root, cache, out, temporary):
-        self.paths = {
-            str(Path.home()): "$HOME", str(root): "$REPO", str(cache): "$CACHE",
-            str(out): "$OUT", str(temporary): "$BUILD",
-        }
+    def __init__(self, root, cache, out=None, temporary=None):
+        paths = ((Path.home(), "$HOME"), (root, "$REPO"), (cache, "$CACHE"),
+                 (out, "$OUT"), (temporary, "$BUILD"))
+        self.paths = {str(path): alias for path, alias in paths if path is not None}
         hostname = socket.gethostname()
         self.private = {getpass.getuser(), hostname, hostname.split(".")[0]}
         for key in ("USER", "LOGNAME", "USERNAME", "HOSTNAME", "COMPUTERNAME"):
@@ -728,9 +727,12 @@ def comparison_flags(args):
     return flags
 
 
+def kernel_cache():
+    return (Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "splot/kernel-suite").resolve()
+
+
 def compare(args, root, test, build_command, executables):
-    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "splot/kernel-suite"
-    cache = cache.resolve()
+    cache = kernel_cache()
     temporary_parent = Path(tempfile.gettempdir()).resolve()
     checkout_root = root.resolve()
     for variable, directory in (("XDG_CACHE_HOME", cache), ("TMPDIR", temporary_parent)):

@@ -15,7 +15,7 @@ import tempfile
 import time
 
 from kernel_records import exact_record
-from kernel_revision import (cache_context, digest, dump, file_digest, git, host_identity, load, load_report,
+from kernel_revision import (Portable, cache_context, digest, dump, file_digest, git, host_identity, kernel_cache, load, load_report,
                              preflight, resolve)
 from kernel_stats import WALL_UNIT
 
@@ -90,7 +90,7 @@ def comparable_build(context):
 
 def build_context(revision):
     _, context, _ = cache_context(ROOT, [], revision, None)
-    return comparable_build(context)
+    return comparable_build(Portable(ROOT, kernel_cache()).value(context))
 
 
 def executable(package, *, trace, test=False):
