@@ -263,8 +263,7 @@ fn register(
             );
         }
     }
-    // The integer row calls the cell directly. Block dispatch tries the shared full-pel cell first.
-    for (mode, offsets) in [
+    for (phase, offsets) in [
         ("integer", [[0, 0]; 2]),
         ("fractional", [[320, 640], [192, 384]]),
     ] {
@@ -281,7 +280,7 @@ fn register(
         )));
         let lengths = blocks.each_ref().map(block::stage_needed);
         let mut stage = vec![0; lengths[0].max(lengths[1])];
-        let workload = format!("subpel/10/8x8/word-compound-cell/{mode}");
+        let workload = format!("subpel/10/8x8/word-compound-cell/{phase}");
         let fixture = Fixture {
             implementation: pair_id,
             ..*base
