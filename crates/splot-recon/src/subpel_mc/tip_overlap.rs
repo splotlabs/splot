@@ -21,6 +21,17 @@ impl<T: ReconSample> Default for BilinearOverlapCarry<'_, T> {
     }
 }
 
+#[cfg(feature = "test-oracle")]
+/// Returns the carried geometry and all samples for exact fixture checks.
+pub fn tip_carry_fixture_state<'a, T: ReconSample>(
+    carry: &'a BilinearOverlapCarry<'_, T>,
+) -> (Option<[i32; 4]>, &'a [[u16; 8]; 12]) {
+    (
+        carry.source.map(|(_, _, geometry)| geometry),
+        &carry.columns,
+    )
+}
+
 /// Predicts an unscaled 12x12 bilinear block whose every tap lies inside both the clip bounds and the plane, so no sample is clamped, writing it at `stride` using caller-selected `backend`; returns `Ok(false)` without writing for any other block.
 /// # Errors
 /// Returns an error on invalid parameters, geometry, or storage.
@@ -32,6 +43,27 @@ pub fn subpel_predict_12x12_bilinear_overlap_into_with<'a, T: ReconSample>(
     stride: usize,
     carry: &mut BilinearOverlapCarry<'a, T>,
 ) -> Result<bool> {
+    tip_overlap_observed(
+        backend,
+        reference,
+        params,
+        output,
+        stride,
+        carry,
+        &mut |_| {},
+    )
+}
+
+#[inline]
+fn tip_overlap_observed<'a, T: ReconSample>(
+    backend: SimdBackend,
+    reference: &PlaneSlice<'a, T>,
+    params: &SubpelPredictParams,
+    output: &mut [u16],
+    stride: usize,
+    carry: &mut BilinearOverlapCarry<'a, T>,
+    observe: &mut impl FnMut(&'static str),
+) -> Result<bool> {
     let Some((window, output, geometry, ref_stride, reuse)) =
         prepare_12x12_overlap(reference, params, output, stride, carry)?
     else {
@@ -41,13 +73,42 @@ pub fn subpel_predict_12x12_bilinear_overlap_into_with<'a, T: ReconSample>(
     let block = (window, ref_stride, output, stride, &mut carry.columns);
     splot_core::with_simd!(backend, simd => {
         if reuse {
+            observe("tip.overlap.fearless-reuse");
             bilinear_12x12_block::<_, T, true>(simd, block, (h_phase, v_phase));
         } else {
+            observe("tip.overlap.fearless-fresh");
             bilinear_12x12_block::<_, T, false>(simd, block, (h_phase, v_phase));
         }
     });
     carry.source = Some((reference.samples(), ref_stride, geometry));
     Ok(true)
+}
+
+#[cfg(feature = "test-oracle")]
+/// Returns the observed paths for a pair of overlapping predictions.
+pub fn tip_overlap_fixture_paths<T: ReconSample>(
+    backend: SimdBackend,
+    reference: &PlaneSlice<'_, T>,
+    params: [SubpelPredictParams; 2],
+    stride: usize,
+) -> Result<Option<String>> {
+    let mut routes = Vec::new();
+    let mut output = vec![0; 12 * stride];
+    let mut carry = BilinearOverlapCarry::default();
+    for params in params {
+        if !tip_overlap_observed(
+            backend,
+            reference,
+            &params,
+            &mut output,
+            stride,
+            &mut carry,
+            &mut |route| routes.push(route),
+        )? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(routes.join("+")))
 }
 
 #[inline]
@@ -151,15 +212,29 @@ pub fn bilinear_blend_rows<S: Simd, T: ReconSample>(
     bottom: u16x8<S>,
     v: u16,
 ) -> u16x8<S> {
+    blend_rows_observed::<S, T>(top, bottom, v, &mut |_| {})
+}
+
+#[expect(clippy::inline_always)]
+#[inline(always)]
+fn blend_rows_observed<S: Simd, T: ReconSample>(
+    top: u16x8<S>,
+    bottom: u16x8<S>,
+    v: u16,
+    observe: &mut impl FnMut(&'static str),
+) -> u16x8<S> {
     if u8::try_from(T::MAX_VALUE).is_ok() {
+        observe("tip.row-blend.byte-fearless");
         return (top * (16 - v) + bottom * v + 128) >> 8;
     }
     const { assert!(16 * BitDepth::Ten.max_sample() as i32 <= i16::MAX as i32 / 2) };
     #[cfg(target_arch = "aarch64")]
     if let Some(neon) = top.simd.level().as_neon() {
+        observe("tip.row-blend.word-neon");
         let blended = neon_blend_rows(neon, top.to_array(), bottom.to_array(), v);
         return u16x8::load_array(top.simd, blended);
     }
+    observe("tip.row-blend.word-fearless");
     let (top, bottom, v) = (
         top.bitcast::<i16x8<S>>(),
         bottom.bitcast::<i16x8<S>>(),
@@ -168,6 +243,22 @@ pub fn bilinear_blend_rows<S: Simd, T: ReconSample>(
     let delta = bottom - top;
     let scaled = (delta >> 4) * v + (((delta & 15) * v) >> 4);
     ((top + scaled + 8) >> 4).bitcast()
+}
+
+#[cfg(feature = "test-oracle")]
+/// Returns the body observed for the prepared-row blend.
+#[must_use]
+pub fn tip_row_blend_fixture_path<T: ReconSample>(
+    backend: SimdBackend,
+    rows: [[u16; 8]; 2],
+    phase: u16,
+) -> &'static str {
+    let mut path = "unknown";
+    splot_core::with_simd!(backend, simd => {
+        let [a, b] = rows.map(|row| u16x8::load_array(simd, row));
+        let _ = blend_rows_observed::<_, T>(a, b, phase, &mut |route| path = route);
+    });
+    path
 }
 
 #[cfg(target_arch = "aarch64")]

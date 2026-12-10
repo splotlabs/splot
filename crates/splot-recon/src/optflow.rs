@@ -24,6 +24,12 @@ pub struct OptflowScratch {
     deltas: Vec<[[i32; 2]; 2]>,
 }
 
+#[cfg(feature = "test-oracle")]
+/// Returns the complete displacement state written to the fixture scratch.
+pub fn optflow_scratch_deltas(scratch: &OptflowScratch) -> &[[[i32; 2]; 2]] {
+    &scratch.deltas
+}
+
 #[cfg(test)]
 pub(crate) fn derive_optflow_mv_deltas(
     pred0: &[u16],
@@ -154,19 +160,65 @@ pub fn derive_optflow_mv_deltas_into_with<'a, P: ReconSample>(
     distances: [i32; 2],
     scratch: &'a mut OptflowScratch,
 ) -> Result<&'a [[[i32; 2]; 2]]> {
+    strided_deltas_observed(
+        backend,
+        (preds, starts, stride, [width, height], unit_size),
+        bit_depth,
+        distances,
+        scratch,
+        &mut |_| {},
+    )
+}
+
+#[cfg(feature = "test-oracle")]
+/// Returns the tile arithmetic paths selected for the fixture.
+#[expect(clippy::too_many_arguments)]
+pub fn optflow_strided_fixture_paths<P: ReconSample>(
+    backend: SimdBackend,
+    preds: [&[P]; 2],
+    starts: [usize; 2],
+    stride: usize,
+    shape: [usize; 2],
+    unit: usize,
+    depth: BitDepth,
+    distances: [i32; 2],
+) -> Result<String> {
+    let mut routes = Vec::new();
+    strided_deltas_observed(
+        backend,
+        (preds, starts, stride, shape, unit),
+        depth,
+        distances,
+        &mut OptflowScratch::default(),
+        &mut |route| routes.push(route),
+    )?;
+    routes.dedup();
+    Ok(routes.join("+"))
+}
+
+#[inline]
+fn strided_deltas_observed<'a, P: ReconSample>(
+    backend: SimdBackend,
+    block: Block<'_, P>,
+    bit_depth: BitDepth,
+    distances: [i32; 2],
+    scratch: &'a mut OptflowScratch,
+    observe: &mut impl FnMut(&'static str),
+) -> Result<&'a [[[i32; 2]; 2]]> {
+    let (preds, starts, stride, shape, unit_size) = block;
     let Some(weights) = prepare_optflow_deltas(
         preds,
         starts,
-        (stride, [width, height], unit_size),
+        (stride, shape, unit_size),
         bit_depth,
         distances,
         scratch,
     )?
     else {
+        observe("optflow.strided.zero-distance");
         return Ok(&scratch.deltas);
     };
-    let block = (preds, starts, stride, [width, height], unit_size);
-    if let Err(error) = splot_core::with_simd!(backend, simd => block_deltas(simd, block, weights, &mut scratch.deltas))
+    if let Err(error) = splot_core::with_simd!(backend, simd => block_deltas(simd, block, weights, &mut scratch.deltas, observe))
     {
         scratch.deltas.clear();
         return Err(error);
@@ -191,6 +243,7 @@ fn block_deltas<S: Simd, P: ReconSample>(
     (preds, starts, stride, [width, height], unit_size): Block<'_, P>,
     weights: Weights,
     deltas: &mut [[[i32; 2]; 2]],
+    observe: &mut impl FnMut(&'static str),
 ) -> Result<()> {
     splot_core::in_scope!(simd, {
         let shift = unit_size.trailing_zeros();
@@ -202,10 +255,38 @@ fn block_deltas<S: Simd, P: ReconSample>(
                 let tile = (preds, starts.map(|start| start + y * stride + x), stride);
                 let size = [width - x, height - y].map(|size| size.min(GRADIENT_UNIT));
                 let sums = match size {
-                    [16, 16] => tile_sums::<S, P, 16, 16>(simd, tile, weights),
-                    [16, _] => tile_sums::<S, P, 16, 8>(simd, tile, weights),
-                    [_, 16] => tile_sums::<S, P, 8, 16>(simd, tile, weights),
-                    _ => tile_8x8(simd, tile, weights, unit_size == 4),
+                    [16, 16] => {
+                        observe(if cfg!(target_arch = "x86_64") {
+                            "optflow.strided.tile16x16.x86-paired-sums"
+                        } else {
+                            "optflow.strided.tile16x16.fearless-sums"
+                        });
+                        tile_sums::<S, P, 16, 16>(simd, tile, weights)
+                    }
+                    [16, _] => {
+                        observe(if cfg!(target_arch = "x86_64") {
+                            "optflow.strided.tile16x8.x86-paired-sums"
+                        } else {
+                            "optflow.strided.tile16x8.fearless-sums"
+                        });
+                        tile_sums::<S, P, 16, 8>(simd, tile, weights)
+                    }
+                    [_, 16] => {
+                        observe(if cfg!(target_arch = "x86_64") {
+                            "optflow.strided.tile8x16.x86-paired-sums"
+                        } else {
+                            "optflow.strided.tile8x16.fearless-sums"
+                        });
+                        tile_sums::<S, P, 8, 16>(simd, tile, weights)
+                    }
+                    _ => {
+                        observe(if cfg!(target_arch = "x86_64") {
+                            "optflow.strided.tile8x8.x86-paired-sums"
+                        } else {
+                            "optflow.strided.tile8x8.fearless-sums"
+                        });
+                        tile_8x8(simd, tile, weights, unit_size == 4)
+                    }
                 };
                 let [tile_columns, tile_rows] = size.map(|size| size >> shift);
                 for row in 0..tile_rows {
@@ -403,12 +484,23 @@ pub fn optflow_unit_8x8_u8_with(
     distances: [i32; 2],
     sad_threshold: Option<u32>,
 ) -> Result<Option<[[i32; 2]; 2]>> {
+    packed_byte_observed(backend, rows, distances, sad_threshold, &mut |_| {})
+}
+
+#[inline]
+fn packed_byte_observed(
+    backend: SimdBackend,
+    rows: [[u64; 8]; 2],
+    distances: [i32; 2],
+    sad_threshold: Option<u32>,
+    observe: &mut impl FnMut(&'static str),
+) -> Result<Option<[[i32; 2]; 2]>> {
     let reduced = if distances.contains(&0) {
         [0; 2]
     } else {
         reduce_distances(distances)
     };
-    splot_core::with_simd!(backend, simd => unit_8x8(simd, &rows, reduced, sad_threshold.unwrap_or(0)))
+    splot_core::with_simd!(backend, simd => unit_8x8(simd, &rows, reduced, sad_threshold.unwrap_or(0), observe))
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -418,6 +510,7 @@ fn unit_8x8<S: Simd>(
     rows: &[[u64; 8]; 2],
     distances: [i32; 2],
     sad_threshold: u32,
+    observe: &mut impl FnMut(&'static str),
 ) -> Result<Option<[[i32; 2]; 2]>> {
     let widen = |rows: &[u64; 8]| -> [i16x8<S>; 8] {
         let mut lanes = [i16x8::splat(simd, 0); 8];
@@ -438,6 +531,7 @@ fn unit_8x8<S: Simd>(
     let sad = difference
         .iter()
         .fold(i16x8::splat(simd, 0), |sum, row| sum + row.abs());
+    observe("optflow.packed-byte.fearless-sad");
     if u32::from(sad.reduce_sum().unsigned_abs()) < sad_threshold {
         return Ok(None);
     }
@@ -446,6 +540,7 @@ fn unit_8x8<S: Simd>(
     }
     let [near, far] = distances.map(|distance| distance as i16);
     let weighted = core::array::from_fn(|row| first[row] * near - second[row] * far);
+    observe("optflow.packed-byte.fearless-solve");
     solve_sums(
         whole_8x8(rows_8x8_sums(simd, &weighted, &difference)),
         distances,
@@ -465,11 +560,30 @@ pub fn optflow_unit_8x8_u16_with(
     distances: [i32; 2],
     sad_threshold: Option<u32>,
 ) -> Result<Option<[[i32; 2]; 2]>> {
+    packed_word_observed(
+        backend,
+        rows,
+        bit_depth,
+        distances,
+        sad_threshold,
+        &mut |_| {},
+    )
+}
+
+#[inline]
+fn packed_word_observed(
+    backend: SimdBackend,
+    rows: [[[u16; 8]; 8]; 2],
+    bit_depth: BitDepth,
+    distances: [i32; 2],
+    sad_threshold: Option<u32>,
+    observe: &mut impl FnMut(&'static str),
+) -> Result<Option<[[i32; 2]; 2]>> {
     let threshold = sad_threshold.unwrap_or(0);
     let downshift = u32::from(bit_depth.bits().saturating_sub(8));
     let max = bit_depth.max_sample();
     splot_core::with_simd!(backend, simd => {
-        unit_8x8_u16_simd(simd, &rows, downshift, max, distances, threshold)
+        unit_8x8_u16_simd(simd, &rows, downshift, max, distances, threshold, observe)
     })
 }
 
@@ -481,6 +595,7 @@ fn unit_8x8_u16_simd<S: Simd>(
     max: u16,
     distances: [i32; 2],
     threshold: u32,
+    observe: &mut impl FnMut(&'static str),
 ) -> Result<Option<[[i32; 2]; 2]>> {
     let load = |rows: &[[u16; 8]; 8]| -> [u16x16<S>; 4] {
         let pairs = rows.as_flattened().as_chunks::<16>().0;
@@ -498,6 +613,7 @@ fn unit_8x8_u16_simd<S: Simd>(
             sum + (a.cast_signed() - b.cast_signed()).unsigned_abs()
         })
         .reduce_sum();
+    observe("optflow.packed-word.fearless-sad");
     if u32::from(sad) >> downshift < threshold {
         return Ok(None);
     }
@@ -517,7 +633,32 @@ fn unit_8x8_u16_simd<S: Simd>(
     if unchanged(simd, &difference) {
         return Ok(Some([[0; 2]; 2]));
     }
+    observe(if cfg!(target_arch = "x86_64") {
+        "optflow.packed-word.x86-paired-solve"
+    } else {
+        "optflow.packed-word.fearless-solve"
+    });
     solve_sums(whole_8x8(pair_sums(simd, weighted, difference)), distances).map(Some)
+}
+
+#[cfg(feature = "test-oracle")]
+/// Returns the SAD and solve paths executed by a packed optical-flow fixture.
+pub fn optflow_packed_fixture_paths(
+    backend: SimdBackend,
+    rows: [[[u16; 8]; 8]; 2],
+    bit_depth: BitDepth,
+    distances: [i32; 2],
+    threshold: Option<u32>,
+) -> Result<String> {
+    let mut routes = Vec::new();
+    let mut observe = |route| routes.push(route);
+    if bit_depth == BitDepth::Eight {
+        let bytes = rows.map(|rows| rows.map(|row| u64::from_le_bytes(row.map(|x| x as u8))));
+        packed_byte_observed(backend, bytes, distances, threshold, &mut observe)?;
+    } else {
+        packed_word_observed(backend, rows, bit_depth, distances, threshold, &mut observe)?;
+    }
+    Ok(routes.join("+"))
 }
 
 #[inline]
@@ -834,15 +975,19 @@ fn msb(value: u32) -> u32 {
     u32::BITS - 1 - value.max(1).leading_zeros()
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "test-oracle"))]
+pub(crate) mod tests {
 
     use super::*;
 
     /// § 7.13.3.9 to § 7.13.3.12 per sample, as the specification writes
     /// them: the deltas of every `n` x `n` unit of a `w` x `h` block whose
     /// predictions start at `starts` with rows `stride` apart.
-    fn spec_deltas(
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unwrap_used, reason = "reference inputs must be valid")
+    )]
+    pub fn spec_deltas(
         preds: [&[u16]; 2],
         starts: [usize; 2],
         stride: usize,

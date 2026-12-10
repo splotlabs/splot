@@ -3,6 +3,7 @@
 
 use super::*;
 
+#[cfg(test)]
 fn default_params(block_x: i32, block_y: i32, ref_w: i32, ref_h: i32) -> WarpPredictBlockParams {
     WarpPredictBlockParams {
         warp_params: IDENTITY_WARP_PARAMS,
@@ -20,7 +21,12 @@ fn default_params(block_x: i32, block_y: i32, ref_w: i32, ref_h: i32) -> WarpPre
     }
 }
 
-fn reference_warp_rounded(
+/// Scalar reference for the samples of one prepared warp section.
+#[cfg_attr(
+    not(test),
+    expect(clippy::unwrap_used, reason = "reference inputs must be valid")
+)]
+pub fn reference_warp_rounded(
     samples: &[u16],
     ref_w: usize,
     ref_h: usize,
@@ -83,6 +89,7 @@ fn reference_warp_rounded(
     out
 }
 
+#[cfg(test)]
 fn fill_plane(len: usize, max: u16, kind: usize, seed: &mut u32) -> Vec<u16> {
     (0..len)
         .map(|i| match kind {
@@ -103,7 +110,8 @@ fn fill_plane(len: usize, max: u16, kind: usize, seed: &mut u32) -> Vec<u16> {
         .collect()
 }
 
-fn scalar_ext_warp<T: ReconSample>(
+/// Scalar reference for one extended warp unit.
+pub fn scalar_ext_warp<T: ReconSample>(
     reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
     i4: usize,
@@ -471,4 +479,61 @@ fn ext_warp_and_validation_match_oracle() {
         ),
         Err(ReconError::ArithmeticOverflow { .. })
     ));
+}
+
+#[cfg(feature = "test-oracle")]
+/// Returns the routes observed in the prepared warp fixture in section order.
+pub fn prepared_warp_fixture_path<T: ReconSample>(
+    backend: SimdBackend,
+    view: &PlaneSlice<'_, T>,
+    params: &WarpPredictBlockParams,
+    [width, height]: [usize; 2],
+    clipped: bool,
+) -> Result<String> {
+    let prepared = PreparedWarpPrediction::new(params)?;
+    let block = [
+        params.block_x as usize,
+        params.block_y as usize,
+        width,
+        height,
+    ];
+    let mut routes = Vec::new();
+    let mut observe = |route| routes.push(route);
+    if clipped {
+        let mut output = vec![T::default(); width * height];
+        prepared.predict_clipped_observed(
+            backend,
+            view,
+            block,
+            &mut output,
+            width,
+            &mut observe,
+        )?;
+    } else if [width, height] == [8, 8] {
+        let mut output = [0; 64];
+        prepared.predict_section_observed(
+            backend,
+            view,
+            params.block_x,
+            params.block_y,
+            true,
+            &mut output,
+            &mut observe,
+        )?;
+    } else {
+        let mut output = vec![0; width * height];
+        prepared.predict_compound_observed(backend, view, block, &mut output, &mut observe)?;
+    }
+    Ok(routes.join("+"))
+}
+
+#[cfg(feature = "test-oracle")]
+/// Returns the extended warp lane body selected by the scale factors.
+#[must_use]
+pub fn extended_warp_fixture_path(params: &WarpPredictBlockParams) -> &'static str {
+    if ext_warp_scaled(params) {
+        "warp.extended.fearless-scaled"
+    } else {
+        "warp.extended.fearless-unscaled"
+    }
 }

@@ -123,6 +123,7 @@ impl PreparedWarpPrediction {
     /// Writes one 8x8 section using the prepared affine-warp setup and `backend`.
     /// # Errors
     /// Returns an error on invalid parameters, geometry, or storage.
+    #[inline]
     pub fn predict_block_into_with<T: ReconSample>(
         &self,
         backend: SimdBackend,
@@ -131,6 +132,32 @@ impl PreparedWarpPrediction {
         block_y: i32,
         is_compound: bool,
         output: &mut [i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE],
+    ) -> Result<()> {
+        self.predict_section_observed(
+            backend,
+            reference,
+            block_x,
+            block_y,
+            is_compound,
+            output,
+            &mut |_| {},
+        )
+    }
+
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test observer preserves the production arguments"
+    )]
+    fn predict_section_observed<T: ReconSample>(
+        &self,
+        backend: SimdBackend,
+        reference: &PlaneSlice<'_, T>,
+        block_x: i32,
+        block_y: i32,
+        is_compound: bool,
+        output: &mut [i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE],
+        observe: &mut impl FnMut(&'static str),
     ) -> Result<()> {
         let params = WarpPredictBlockParams {
             block_x,
@@ -151,10 +178,10 @@ impl PreparedWarpPrediction {
                 &params,
                 &self.shear,
                 round1,
-                |row, rounded| {
+                (|row, rounded| {
                     rounded.store_array(&mut rows[row]);
                     Ok(())
-                },
+                }, observe),
             )
         })
     }
@@ -179,12 +206,25 @@ impl PreparedWarpPrediction {
     /// Predicts a compound `width` x `height` block into packed `output` (`width * height` samples) using `backend`.
     /// # Errors
     /// Returns an error on invalid parameters, geometry, or storage.
+    #[inline]
     pub fn predict_compound_into_with<T: ReconSample>(
+        &self,
+        backend: SimdBackend,
+        reference: &PlaneSlice<'_, T>,
+        block: [usize; 4],
+        output: &mut [i32],
+    ) -> Result<()> {
+        self.predict_compound_observed(backend, reference, block, output, &mut |_| {})
+    }
+
+    #[inline]
+    fn predict_compound_observed<T: ReconSample>(
         &self,
         backend: SimdBackend,
         reference: &PlaneSlice<'_, T>,
         [x, y, width, height]: [usize; 4],
         output: &mut [i32],
+        observe: &mut impl FnMut(&'static str),
     ) -> Result<()> {
         let fits = |start: usize, len: usize| {
             start
@@ -221,7 +261,7 @@ impl PreparedWarpPrediction {
                         &params,
                         &self.shear,
                         INTER_ROUND1_COMPOUND,
-                        |row, rounded| {
+                        (|row, rounded| {
                             if row < section_h {
                                 let start = (local_y + row) * width + local_x;
                                 let dst = &mut output[start..start + section_w];
@@ -232,7 +272,7 @@ impl PreparedWarpPrediction {
                                 }
                             }
                             Ok(())
-                        },
+                        }, &mut *observe),
                     )?;
                 }
             }
@@ -243,13 +283,27 @@ impl PreparedWarpPrediction {
     /// Predicts a non-compound `width` x `height` block into strided `output` using `backend`.
     /// # Errors
     /// Returns an error on invalid parameters, geometry, or storage.
+    #[inline]
     pub fn predict_clipped_into_with<T: ReconSample>(
+        &self,
+        backend: SimdBackend,
+        reference: &PlaneSlice<'_, T>,
+        block: [usize; 4],
+        output: &mut [T],
+        stride: usize,
+    ) -> Result<()> {
+        self.predict_clipped_observed(backend, reference, block, output, stride, &mut |_| {})
+    }
+
+    #[inline]
+    fn predict_clipped_observed<T: ReconSample>(
         &self,
         backend: SimdBackend,
         reference: &PlaneSlice<'_, T>,
         [x, y, width, height]: [usize; 4],
         output: &mut [T],
         stride: usize,
+        observe: &mut impl FnMut(&'static str),
     ) -> Result<()> {
         crate::intra_dc_math::validate_sample_type::<T>(self.params.bit_depth)?;
         let fits = |start: usize, len: usize| {
@@ -281,7 +335,7 @@ impl PreparedWarpPrediction {
         let max_sample = self.params.bit_depth.max_sample() as i16;
         let block = [x, y, width, height];
         splot_core::with_simd!(backend, simd => {
-            self.clipped_sections(backend, simd, reference, block, (output, stride), max_sample)
+            self.clipped_sections(backend, simd, reference, block, (output, stride), (max_sample, observe))
         })
     }
 
@@ -293,7 +347,7 @@ impl PreparedWarpPrediction {
         reference: &PlaneSlice<'_, T>,
         [x, y, width, height]: [usize; 4],
         (output, stride): (&mut [T], usize),
-        max_sample: i16,
+        (max_sample, observe): (i16, &mut impl FnMut(&'static str)),
     ) -> Result<()> {
         splot_core::in_scope!(simd, {
             if self.translation_two_tap_into(
@@ -304,6 +358,7 @@ impl PreparedWarpPrediction {
                 stride,
                 max_sample,
             )? {
+                observe("warp.fearless.translation-two-tap");
                 return Ok(());
             }
             for local_y in (0..height).step_by(WARPED_BLOCK_SIZE) {
@@ -330,6 +385,11 @@ impl PreparedWarpPrediction {
                 };
                 for (section, local_x) in (0..width).step_by(WARPED_BLOCK_SIZE).enumerate() {
                     if section < 64 && written >> section & 1 != 0 {
+                        observe(match backend.kind() {
+                            splot_core::simd::SelectedBackend::Avx2 => "warp.avx2.byte-row-put",
+                            splot_core::simd::SelectedBackend::Neon => "warp.neon.byte-row-put",
+                            _ => "warp.byte-row-put",
+                        });
                         continue;
                     }
                     let params = WarpPredictBlockParams {
@@ -362,7 +422,7 @@ impl PreparedWarpPrediction {
                         &params,
                         &self.shear,
                         INTER_ROUND1_NON_COMPOUND,
-                        store,
+                        (store, &mut *observe),
                     )?;
                 }
             }
@@ -720,6 +780,12 @@ pub fn ext_warp_predict_unit_with<T: ReconSample>(
 }
 
 #[inline]
+fn ext_warp_scaled(params: &WarpPredictBlockParams) -> bool {
+    params.reference_scale_x != 1 << REF_SCALE_SHIFT
+        || params.reference_scale_y != 1 << REF_SCALE_SHIFT
+}
+
+#[inline]
 fn ext_warp_predict_unit_simd<S: Simd, T: ReconSample>(
     simd: S,
     reference: &PlaneSlice<'_, T>,
@@ -737,9 +803,7 @@ fn ext_warp_predict_unit_simd<S: Simd, T: ReconSample>(
     let (dst_x, dst_y) =
         project_pair(&params.warp_params, src_x, src_y, "extended-warp projected")?;
     let (mut x4, mut y4) = (dst_x >> sub_x, dst_y >> sub_y);
-    if params.reference_scale_x != 1 << REF_SCALE_SHIFT
-        || params.reference_scale_y != 1 << REF_SCALE_SHIFT
-    {
+    if ext_warp_scaled(params) {
         let scale_coord = |coord: i64, scale: i32, context: &'static str| -> Result<i64> {
             let scaled = coord
                 .checked_sub(2 << WARPEDMODEL_PREC_BITS)
@@ -979,13 +1043,22 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
     params: &WarpPredictBlockParams,
     shear: &Shear,
     round1: u32,
-    store: impl FnMut(usize, i32x8<S>) -> Result<()>,
+    (store, observe): (
+        impl FnMut(usize, i32x8<S>) -> Result<()>,
+        &mut impl FnMut(&'static str),
+    ),
 ) -> Result<()> {
     let projected = project_section_center(params)?;
     let origin = interior_warp_source_origin(reference, params, &projected);
     if !(shear.alpha == 0 && shear.beta == 0 && two_tap_phase(projected.sx4).is_some())
         && let Some(rows) = eight_bit::section(
-            backend, reference, shear, &projected, origin, params, round1,
+            backend,
+            reference,
+            shear,
+            &projected,
+            origin,
+            params,
+            (round1, &mut *observe),
         )
     {
         let mut store = store;
@@ -1021,6 +1094,7 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
                 && shear.beta == 0
                 && let Some(high) = two_tap_phase(projected.sx4)
             {
+                observe("warp.fearless.two-tap-section");
                 for row in row_range {
                     let line = &samples[base + row * stride..];
                     let load = {
@@ -1030,6 +1104,7 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
                     intermediate[row] = two_tap_horizontal(load, TWO_TAP_FIRST, high).into();
                 }
             } else if shear.alpha != 0 && shear.beta == 0 {
+                observe("warp.fearless.row-invariant-section");
                 let weights = column_weights(
                     simd,
                     splot_core::simd::lanes_from_fn(
@@ -1043,6 +1118,7 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
                     intermediate[row] = round_intermediate(sum).to_array();
                 }
             } else {
+                observe("warp.fearless.direct-section");
                 for row in row_range {
                     let sx = projected.sx4 + shear.beta * (row as i32 - 7);
                     let span = warp_span(simd, &samples[base + row * stride..], 0);
@@ -1051,6 +1127,7 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
             }
         });
     } else {
+        observe("warp.fearless.clamped-section");
         build_intermediate(
             simd,
             reference,
@@ -1062,8 +1139,10 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
         );
     }
     if let Some(high) = vertical_two_tap {
+        observe("warp.fearless.vertical-two-tap");
         return two_tap_output(simd, high, &intermediate, round1, store);
     }
+    observe("warp.fearless.vertical-eight-tap");
     build_output(simd, shear, &projected, &intermediate, round1, store)
 }
 
@@ -1833,6 +1912,6 @@ fn warp_product(left: i32, middle: i32, right: i32, context: &'static str) -> Re
     i64::try_from(product).map_err(|_| ReconError::ArithmeticOverflow { context })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-oracle"))]
 #[path = "warp_prediction_tests.rs"]
-mod tests;
+pub(crate) mod tests;

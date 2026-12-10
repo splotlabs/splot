@@ -24,9 +24,11 @@ pub(super) fn unit_8x8<S: Simd>(
     rows: &[[u64; 8]; 2],
     distances: [i32; 2],
     sad_threshold: u32,
+    observe: &mut impl FnMut(&'static str),
 ) -> Result<Option<[[i32; 2]; 2]>> {
     let avx2 = simd.level().as_avx2();
     if let Some(avx2) = avx2 {
+        observe("optflow.packed-byte.avx2-sad");
         if sad_8x8(avx2, rows) < sad_threshold {
             return Ok(None);
         }
@@ -37,6 +39,7 @@ pub(super) fn unit_8x8<S: Simd>(
     let [first, second] = rows.each_ref().map(|rows| byte_rows(simd, rows));
     let difference: [i16x16<S>; 4] = core::array::from_fn(|pair| first[pair] - second[pair]);
     if avx2.is_none() {
+        observe("optflow.packed-byte.fearless-sad");
         let lanes = difference
             .iter()
             .fold(i16x16::splat(simd, 0), |sum, pair| sum + pair.abs());
@@ -49,6 +52,7 @@ pub(super) fn unit_8x8<S: Simd>(
     }
     let [near, far] = distances.map(|distance| distance as i16);
     let weighted = core::array::from_fn(|pair| first[pair] * near - second[pair] * far);
+    observe("optflow.packed-byte.x86-paired-solve");
     solve_sums(whole_8x8(sums(simd, weighted, difference)), distances).map(Some)
 }
 

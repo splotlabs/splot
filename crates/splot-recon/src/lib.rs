@@ -92,6 +92,24 @@ mod subpel_mc;
 mod transform_params;
 mod views;
 mod warp_prediction;
+
+#[cfg(feature = "test-oracle")]
+#[doc(hidden)]
+pub use optflow::{
+    optflow_packed_fixture_paths, optflow_scratch_deltas, optflow_strided_fixture_paths,
+    tests::spec_deltas as reference_optflow_deltas,
+};
+#[cfg(feature = "test-oracle")]
+#[doc(hidden)]
+pub use subpel_mc::{
+    refinemv_fixture_paths, tip_carry_fixture_state, tip_overlap_fixture_paths,
+    tip_row_blend_fixture_path,
+};
+#[cfg(feature = "test-oracle")]
+#[doc(hidden)]
+pub use warp_prediction::tests::{
+    extended_warp_fixture_path, prepared_warp_fixture_path, reference_warp_rounded, scalar_ext_warp,
+};
 mod wide_kernels;
 mod wienerns_chroma_filter;
 mod wienerns_filter;

@@ -45,6 +45,8 @@ use block::Sink;
 pub(crate) use cell::subpel_compound_cells;
 pub use cell::{CompoundCells, subpel_compound_cells_with};
 pub use fullpel_u8::{UnscaledPut, subpel_compound_block_with, subpel_put_block_with};
+#[cfg(feature = "test-oracle")]
+pub use refinemv_window::refinemv_fixture_paths;
 #[cfg(test)]
 pub(crate) use refinemv_window::refinemv_search_windows;
 pub use refinemv_window::{REFINEMV_SEARCH_AREA, refinemv_search_windows_with};
@@ -64,6 +66,10 @@ pub use search_window::{
 };
 pub use tip_overlap::{
     BilinearOverlapCarry, bilinear_blend_rows, subpel_predict_12x12_bilinear_overlap_into_with,
+};
+#[cfg(feature = "test-oracle")]
+pub use tip_overlap::{
+    tip_carry_fixture_state, tip_overlap_fixture_paths, tip_row_blend_fixture_path,
 };
 
 const SCALE_SUBPEL_BITS: u32 = 10;

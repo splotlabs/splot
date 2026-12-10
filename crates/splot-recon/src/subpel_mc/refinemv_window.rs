@@ -38,6 +38,50 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: ReconSample>(
     bit_depth: BitDepth,
     windows: [&mut [P; REFINEMV_SEARCH_AREA]; 2],
 ) -> Option<(i32, i32)> {
+    refine_windows(
+        backend,
+        views,
+        params,
+        allow_center,
+        bit_depth,
+        windows,
+        &mut |_| {},
+    )
+}
+
+#[cfg(feature = "test-oracle")]
+/// Returns the selected window and search routes for the fixture.
+pub fn refinemv_fixture_paths<T: ReconSample>(
+    backend: SimdBackend,
+    view: &PlaneSlice<'_, T>,
+    params: [&SubpelPredictParams; 2],
+    allow_center: bool,
+    bit_depth: BitDepth,
+    windows: [&mut [T; REFINEMV_SEARCH_AREA]; 2],
+) -> Option<String> {
+    let mut routes = Vec::new();
+    refine_windows(
+        backend,
+        [view; 2],
+        params,
+        allow_center,
+        bit_depth,
+        windows,
+        &mut |route| routes.push(route),
+    )?;
+    Some(routes.join("+"))
+}
+
+#[inline]
+fn refine_windows<T: ReconSample, P: ReconSample>(
+    backend: SimdBackend,
+    views: [&PlaneSlice<'_, T>; 2],
+    params: [&SubpelPredictParams; 2],
+    allow_center: bool,
+    bit_depth: BitDepth,
+    windows: [&mut [P; REFINEMV_SEARCH_AREA]; 2],
+    observe: &mut impl FnMut(&'static str),
+) -> Option<(i32, i32)> {
     let size = [params[0].w, params[0].h];
     let bytes = T::u8_slice(&[]).is_some();
     if !matches!(size, [16 | 24, 16 | 24])
@@ -59,7 +103,9 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: ReconSample>(
             predict_centre(backend, view, params, size, window)?;
         }
         let words = [&first[..], &second[..]].map(|w| P::u16_slice(w).unwrap_or_default());
+        observe("refinemv.word.bilinear-center-fearless-sad");
         if centre_ends_search(backend, words, geometry, shift)? {
+            observe("refinemv.center-exit");
             return Some((0, 0));
         }
     }
@@ -69,17 +115,31 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: ReconSample>(
         .zip([&mut *first, &mut *second])
     {
         if let Some(output) = P::u8_slice_mut(window)
-            && search_window::subpel_predict_bilinear_search_window_u8(
-                backend, view, params, output,
+            && search_window::bilinear_search_window_u8_observed(
+                backend, view, params, output, observe,
             )
         {
             continue;
         }
-        predict_window(backend, view, &plan(view, params, lanes)?, size, window);
+        predict_window_observed(
+            backend,
+            view,
+            &plan(view, params, lanes)?,
+            size,
+            window,
+            observe,
+        );
     }
     if let (Some(a), Some(b)) = (P::u8_slice(&first[..]), P::u8_slice(&second[..])) {
-        return Some(search_bytes(backend, [a, b], geometry, allow_center));
+        return Some(search_bytes_observed(
+            backend,
+            [a, b],
+            geometry,
+            allow_center,
+            observe,
+        ));
     }
+    observe("refinemv.word.fearless-search");
     Some(search_words(
         backend,
         [P::u16_slice(&first[..])?, P::u16_slice(&second[..])?],
@@ -139,20 +199,35 @@ pub(super) fn search_words(
     })
 }
 
+#[cfg(test)]
 pub(super) fn search_bytes(
     backend: SimdBackend,
     windows: [&[u8]; 2],
     geometry: [usize; 2],
     allow_center: bool,
 ) -> (i32, i32) {
+    search_bytes_observed(backend, windows, geometry, allow_center, &mut |_| {})
+}
+
+#[inline]
+fn search_bytes_observed(
+    backend: SimdBackend,
+    windows: [&[u8]; 2],
+    geometry: [usize; 2],
+    allow_center: bool,
+    observe: &mut impl FnMut(&'static str),
+) -> (i32, i32) {
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
+        observe("refinemv.byte.avx2-search");
         return search_window::avx2::search(t, windows, geometry, allow_center);
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(t) = backend.neon_token() {
+        observe("refinemv.byte.neon-search");
         return search_window::neon::search(t, windows, geometry, allow_center);
     }
+    observe("refinemv.byte.fearless-search");
     splot_core::with_simd!(
         backend,
         simd => search_window::generic::search(simd, windows, geometry, allow_center)
@@ -270,6 +345,7 @@ pub(super) fn plan<T: ReconSample>(
     })
 }
 
+#[cfg(test)]
 pub(super) fn predict_window<T: ReconSample, P: ReconSample>(
     backend: SimdBackend,
     view: &PlaneSlice<'_, T>,
@@ -277,20 +353,39 @@ pub(super) fn predict_window<T: ReconSample, P: ReconSample>(
     size: [usize; 2],
     window: &mut [P],
 ) {
+    predict_window_observed(backend, view, plan, size, window, &mut |_| {});
+}
+
+#[inline]
+fn predict_window_observed<T: ReconSample, P: ReconSample>(
+    backend: SimdBackend,
+    view: &PlaneSlice<'_, T>,
+    plan: &Plan,
+    size: [usize; 2],
+    window: &mut [P],
+    observe: &mut impl FnMut(&'static str),
+) {
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
         if let (Some(source), Some(output)) = (T::u8_slice(view.samples()), P::u8_slice_mut(window))
         {
+            observe("refinemv.byte.avx2-clamped-window");
             avx2::window_u8(t, source, plan, size, output);
             return;
         }
         if let (Some(source), Some(output)) =
             (T::u16_slice(view.samples()), P::u16_slice_mut(window))
         {
+            observe("refinemv.word.avx2-window");
             avx2::window_u16(t, source, plan, size, output);
             return;
         }
     }
+    observe(if T::u8_slice(&[]).is_some() {
+        "refinemv.byte.fearless-clamped-window"
+    } else {
+        "refinemv.word.fearless-window"
+    });
     splot_core::with_simd!(backend, simd => {
         generic::window(simd, view.samples(), plan, size, window);
     });

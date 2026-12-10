@@ -6,11 +6,23 @@
 use super::*;
 
 #[must_use]
+#[cfg(test)]
 pub(super) fn subpel_predict_bilinear_search_window_u8<T: ReconSample>(
     backend: SimdBackend,
     view: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u8],
+) -> bool {
+    bilinear_search_window_u8_observed(backend, view, params, output, &mut |_| {})
+}
+
+#[inline]
+pub(super) fn bilinear_search_window_u8_observed<T: ReconSample>(
+    backend: SimdBackend,
+    view: &PlaneSlice<'_, T>,
+    params: &SubpelPredictParams,
+    output: &mut [u8],
+    observe: &mut impl FnMut(&'static str),
 ) -> bool {
     let (w, h) = (params.w, params.h);
     let (x0, y0) = (
@@ -58,6 +70,7 @@ pub(super) fn subpel_predict_bilinear_search_window_u8<T: ReconSample>(
     let at = [origin, stride];
     let phases = phases(params);
     if phases == [0, 0] {
+        observe("copy-only");
         let source = &source[origin..];
         if w == 16 {
             copy_fullpel_rows::<16>(source, stride, h, output);
@@ -68,15 +81,18 @@ pub(super) fn subpel_predict_bilinear_search_window_u8<T: ReconSample>(
     }
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
+        observe("refinemv.byte.avx2-window");
         avx2::window(t, source, at, [w, h], phases, output);
         return true;
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(t) = backend.neon_token() {
+        observe("refinemv.byte.neon-window");
         neon::window(t, source, at, [w, h], phases, output);
         return true;
     }
     splot_core::with_simd!(backend, simd => {
+        observe("refinemv.byte.fearless-window");
         generic::window(simd, source, at, [w, h], phases, output);
     });
     true

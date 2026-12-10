@@ -118,7 +118,7 @@ pub(super) fn section<T: ReconSample>(
     projected: &ProjectedCenter,
     origin: Option<(usize, usize)>,
     params: &WarpPredictBlockParams,
-    round1: u32,
+    (round1, observe): (u32, &mut impl FnMut(&'static str)),
 ) -> Option<[[i32; 8]; 8]> {
     let shear = [shear.alpha, shear.beta, shear.gamma, shear.delta];
     let phases = [projected.sx4, projected.sy4];
@@ -126,17 +126,25 @@ pub(super) fn section<T: ReconSample>(
     if let Some(token) = backend.avx2_token() {
         let reference = reference.as_u8()?;
         if let Some(window) = Window::resolve(&reference, origin, projected, params) {
+            observe("warp.avx2.byte-direct-section");
             return Some(avx2::section(token, &window, shear, phases, round1));
         }
-        return avx2::clipped(token, &reference, params, projected, shear, phases, round1);
+        let border = avx2::clipped(token, &reference, params, projected, shear, phases, round1);
+        if border.is_some() {
+            observe("warp.avx2.byte-border-section");
+        }
+        return border;
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(token) = backend.neon_token() {
         let reference = reference.as_u8()?;
         let window = Window::resolve(&reference, origin, projected, params)?;
+        observe("warp.neon.byte-direct-section");
         return Some(neon::section(token, &window, shear, phases, round1));
     }
-    let _ = (backend, reference, shear, phases, origin, params, round1);
+    let _ = (
+        backend, reference, shear, phases, origin, params, round1, observe,
+    );
     None
 }
 

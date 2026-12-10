@@ -8,12 +8,18 @@
 mod blocks;
 #[path = "../../../tests/perf/kernel_backend.rs"]
 mod common;
+#[path = "motion_transform_kernels/flow.rs"]
+mod flow;
 #[path = "motion_transform_kernels/subpel.rs"]
 mod interpolation;
 #[path = "../../../tests/perf/kernel_timing.rs"]
 mod kernel_timing;
 #[path = "motion_transform_kernels/matrix.rs"]
 mod matrix;
+#[path = "motion_transform_kernels/refinement.rs"]
+mod refinement;
+#[path = "motion_transform_kernels/warp.rs"]
+mod warp;
 
 use common::{policy_and_backend, selected_backend};
 use kernel_timing::measure;
@@ -100,7 +106,6 @@ fn subpel<T: ReconSample + Eq + std::fmt::Debug>(backend: SimdBackend, depth: Bi
     let pixels = samples::<T>(depth);
     let view = PlaneSlice::from_contiguous(&pixels, 64, 64).unwrap();
     interpolation::square(backend, depth, &pixels, &view);
-    let mut wide = [0u16; 32 * 32];
     let p = SubpelPredictParams {
         interp: InterpolationFilter::Bilinear,
         ..predict_params(depth, 16)
@@ -109,241 +114,10 @@ fn subpel<T: ReconSample + Eq + std::fmt::Debug>(backend: SimdBackend, depth: Bi
         start_x: p.start_x + 1200,
         ..p
     };
-    let mut windows = [[T::default(); REFINEMV_SEARCH_AREA]; 2];
-    let [first, second] = &mut windows;
-    for size in [16, 24] {
-        let near = SubpelPredictParams {
-            w: size,
-            h: size,
-            first_x: 13,
-            first_y: 13,
-            last_x: 11 + size as i32,
-            last_y: 11 + size as i32,
-            ..p
-        };
-        let far = SubpelPredictParams {
-            start_x: near.start_x + 256,
-            ..near
-        };
-        for (case, other, centre) in [("search", far, false), ("centre", near, true)] {
-            measure(&format!("refinemv/{}/{case}{size}", depth.bits()), || {
-                black_box(
-                    refinemv_search_windows_with(
-                        backend,
-                        black_box([&view; 2]),
-                        black_box([&near, &other]),
-                        centre,
-                        depth,
-                        [first, second],
-                    )
-                    .unwrap(),
-                );
-            });
-        }
-    }
-    let mut carry = BilinearOverlapCarry::default();
-    let overlap = SubpelPredictParams { w: 12, h: 12, ..p };
-    let adjacent = SubpelPredictParams {
-        start_x: p.start_x + (8 << 10),
-        ..overlap
-    };
-    measure(&format!("tip/{}/overlap-12x12-pair", depth.bits()), || {
-        for params in [&overlap, &adjacent] {
-            assert!(
-                subpel_predict_12x12_bilinear_overlap_into_with(
-                    backend,
-                    black_box(&view),
-                    black_box(params),
-                    black_box(&mut wide),
-                    12,
-                    &mut carry
-                )
-                .unwrap()
-            );
-        }
-    });
     if depth == BitDepth::Eight {
         interpolation::bilinear(backend, &pixels, &view, &p);
-        for size in [12, 20] {
-            measure(&format!("refinemv/8/sad{size}"), || {
-                black_box(
-                    refinemv_area_sad_u8_with(
-                        backend,
-                        black_box([&view; 2]),
-                        [[12, 12], [13, 13]],
-                        [size, size],
-                    )
-                    .unwrap(),
-                );
-            });
-        }
     }
     interpolation::cells(backend, depth, &pixels, &view, [&p, &p1]);
-}
-
-fn warp<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
-    let pixels = samples::<T>(depth);
-    let view = PlaneSlice::from_contiguous(&pixels, 64, 64).unwrap();
-    let mut out = [T::default(); 64];
-    let mut intermediate = [0; 64];
-    let unit = IDENTITY_WARP_PARAMS[2];
-    for (name, model, pos) in [
-        ("translation", [20480, 12288, unit, 0, 0, unit], 16),
-        ("two-tap", [unit + 511, 65_535, unit, 0, 0, unit], 16),
-        (
-            "row-invariant",
-            [unit, -2 * unit, unit + 256, 0, 192, unit],
-            16,
-        ),
-        (
-            "sheared",
-            [20480, 12288, unit + 700, -900, 1100, unit - 600],
-            16,
-        ),
-        (
-            "border",
-            [20480, 12288, unit + 700, -900, 1100, unit - 600],
-            0,
-        ),
-    ] {
-        let p = WarpPredictBlockParams {
-            warp_params: model,
-            block_x: pos,
-            block_y: pos,
-            subsampling_x: 0,
-            subsampling_y: 0,
-            reference_scale_x: 1 << 14,
-            reference_scale_y: 1 << 14,
-            first_x: 0,
-            first_y: 0,
-            last_x: 63,
-            last_y: 63,
-            bit_depth: depth,
-        };
-        let prepared = PreparedWarpPrediction::new(&p).unwrap();
-        let prefix = format!("warp/{}/{name}", depth.bits());
-        measure(&format!("{prefix}/clipped"), || {
-            prepared
-                .predict_clipped_into_with(
-                    backend,
-                    black_box(&view),
-                    [pos as usize, pos as usize, 8, 8],
-                    black_box(&mut out),
-                    8,
-                )
-                .unwrap();
-        });
-        measure(&format!("{prefix}/compound"), || {
-            prepared
-                .predict_block_into_with(
-                    backend,
-                    black_box(&view),
-                    pos,
-                    pos,
-                    true,
-                    black_box(&mut intermediate),
-                )
-                .unwrap();
-        });
-        measure(&format!("{prefix}/extended"), || {
-            black_box(
-                ext_warp_predict_unit_with(backend, black_box(&view), black_box(&p), 0, 0, false)
-                    .unwrap(),
-            );
-        });
-    }
-    let scaled = WarpPredictBlockParams {
-        warp_params: IDENTITY_WARP_PARAMS,
-        block_x: 0,
-        block_y: 0,
-        subsampling_x: 0,
-        subsampling_y: 0,
-        reference_scale_x: 2 << 14,
-        reference_scale_y: 2 << 14,
-        first_x: 0,
-        first_y: 0,
-        last_x: 63,
-        last_y: 63,
-        bit_depth: depth,
-    };
-    measure(&format!("warp/{}/scaled/extended", depth.bits()), || {
-        black_box(
-            ext_warp_predict_unit_with(backend, black_box(&view), black_box(&scaled), 0, 0, false)
-                .unwrap(),
-        );
-    });
-}
-
-fn flow<T: ReconSample>(backend: SimdBackend, depth: BitDepth) {
-    let pixels = samples::<T>(depth);
-    let mut scratch = OptflowScratch::default();
-    for (size, unit) in [(8, 4), (8, 8), (16, 8), (32, 8)] {
-        measure(
-            &format!("optflow/{}/{size}x{size}/unit{unit}", depth.bits()),
-            || {
-                black_box(
-                    derive_optflow_mv_deltas_into_with(
-                        backend,
-                        black_box([&pixels, &pixels]),
-                        [0, 65],
-                        64,
-                        [size, size],
-                        unit,
-                        depth,
-                        [-1, 1],
-                        &mut scratch,
-                    )
-                    .unwrap(),
-                );
-            },
-        );
-    }
-    if let Some(words) = T::u16_slice(&pixels) {
-        let rows = std::array::from_fn(|r| {
-            std::array::from_fn(|y| std::array::from_fn(|x| words[(y + r) * 64 + x + r]))
-        });
-        measure("optflow/10/packed8", || {
-            black_box(
-                optflow_unit_8x8_u16_with(backend, black_box(rows), depth, [-1, 1], None).unwrap(),
-            );
-        });
-        let mut close = rows[0];
-        for row in &mut close[..5] {
-            row[0] ^= 4;
-        }
-        let pair = [rows[0], close];
-        let probe = |threshold| {
-            optflow_unit_8x8_u16_with(backend, black_box(pair), depth, [-1, 1], Some(threshold))
-                .unwrap()
-        };
-        assert!(probe(5).is_some());
-        assert!(probe(6).is_none());
-        measure("optflow/10/packed8-sad-only", || {
-            black_box(probe(6));
-        });
-    } else if let Some(bytes) = T::u8_slice(&pixels) {
-        let rows = std::array::from_fn(|r| {
-            std::array::from_fn(|y| {
-                u64::from_le_bytes(std::array::from_fn(|x| bytes[(y + r) * 64 + x + r]))
-            })
-        });
-        measure("optflow/8/packed8", || {
-            black_box(optflow_unit_8x8_u8_with(backend, black_box(rows), [-1, 1], None).unwrap());
-        });
-        let mut close = rows[0];
-        for row in &mut close[..5] {
-            *row ^= 1;
-        }
-        let pair = [rows[0], close];
-        let probe = |threshold| {
-            optflow_unit_8x8_u8_with(backend, black_box(pair), [-1, 1], Some(threshold)).unwrap()
-        };
-        assert!(probe(5).is_some());
-        assert!(probe(6).is_none());
-        measure("optflow/8/packed8-sad-only", || {
-            black_box(probe(6));
-        });
-    }
 }
 
 #[test]
@@ -353,10 +127,12 @@ fn motion() {
     subpel::<u8>(backend, BitDepth::Eight);
     subpel::<u16>(backend, BitDepth::Ten);
     interpolation::byte_depth_in_words(backend);
-    warp::<u8>(backend, BitDepth::Eight);
-    warp::<u16>(backend, BitDepth::Ten);
-    flow::<u8>(backend, BitDepth::Eight);
-    flow::<u16>(backend, BitDepth::Ten);
+    refinement::refinement::<u8>(backend, BitDepth::Eight);
+    refinement::refinement::<u16>(backend, BitDepth::Ten);
+    warp::warp::<u8>(backend, BitDepth::Eight);
+    warp::warp::<u16>(backend, BitDepth::Ten);
+    flow::flow::<u8>(backend, BitDepth::Eight);
+    flow::flow::<u16>(backend, BitDepth::Ten);
 }
 
 /// Exercises both IST coefficient representations and the transposed output map
