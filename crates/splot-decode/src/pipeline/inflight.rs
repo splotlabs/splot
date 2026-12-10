@@ -213,7 +213,7 @@ impl<T: ReconSample> RefFrameSlot<T> {
     }
 
     pub(crate) fn is_settled(&self) -> bool {
-        self.cell.is_set()
+        self.cell.is_set() && self.progress().is_none_or(FrameProgress::is_terminal)
     }
 
     pub(crate) const fn info(&self) -> DecodedFrameInfo {

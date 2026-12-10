@@ -11,23 +11,33 @@
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use parking_lot::{Condvar, Mutex};
 
-unsafe fn call_indexed<F: Fn(usize) + Sync>(data: usize, index: usize) {
-    // SAFETY: `CloseGuard` keeps `F` alive on the caller's stack until `runners`
-    // reaches its absorbing `0` state and every active call has returned.
-    let f = unsafe { &*(data as *const F) };
+/// Provenance-preserving type-erased pointer to a `Sync` stack closure `&F`.
+#[derive(Clone, Copy)]
+struct ClosurePtr(*const ());
+
+// SAFETY: `ClosurePtr` is only constructed from `&F` where `F: Fn(usize) + Sync`, so `&F: Send + Sync`.
+unsafe impl Send for ClosurePtr {}
+// SAFETY: Shared access across worker threads invokes `F::call(&F, usize)`, which `F: Sync` permits.
+unsafe impl Sync for ClosurePtr {}
+
+unsafe fn call_indexed<F: Fn(usize) + Sync>(data: ClosurePtr, index: usize) {
+    // SAFETY: `data` preserves the provenance of `core::ptr::from_ref(f)`, and `CloseGuard` keeps
+    // `f` alive on the caller's stack until `runners` reaches its absorbing `0` state.
+    let f = unsafe { &*data.0.cast::<F>() };
     f(index);
 }
 
 /// A stack-borrowed `Fn(usize) + Sync` guarded by an absorbing active-runner latch.
 pub(crate) struct ScopedTask {
-    data: usize,
-    call: unsafe fn(usize, usize),
+    data: ClosurePtr,
+    call: unsafe fn(ClosurePtr, usize),
     /// Starts at `1` while open; `0` is absorbing and excludes all future entrants.
     runners: AtomicUsize,
+    panicked: AtomicBool,
     done_lock: Mutex<()>,
     done_cv: Condvar,
     panic: Mutex<Option<Box<dyn Any + Send + 'static>>>,
@@ -40,9 +50,10 @@ impl ScopedTask {
         F: Fn(usize) + Sync,
     {
         let task = Arc::new(Self {
-            data: core::ptr::from_ref(f).addr(),
+            data: ClosurePtr(core::ptr::from_ref(f).cast::<()>()),
             call: call_indexed::<F>,
             runners: AtomicUsize::new(1),
+            panicked: AtomicBool::new(false),
             done_lock: Mutex::new(()),
             done_cv: Condvar::new(),
             panic: Mutex::new(None),
@@ -56,6 +67,9 @@ impl ScopedTask {
     /// Runs `index` if the scope is still open and no earlier entrant panicked.
     #[inline]
     pub(crate) fn run(&self, index: usize) -> bool {
+        if self.panicked() {
+            return false;
+        }
         if self
             .runners
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -67,7 +81,7 @@ impl ScopedTask {
         }
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             // SAFETY: `runners` was incremented from a non-zero open count, so `CloseGuard`
-            // cannot return until the matching `leave()` below decrements `runners` to `0`.
+            // cannot return until `leave()` below decrements `runners` to `0`.
             unsafe { (self.call)(self.data, index) };
         }));
         if let Err(payload) = outcome {
@@ -75,15 +89,16 @@ impl ScopedTask {
             if slot.is_none() {
                 *slot = Some(payload);
             }
+            self.panicked.store(true, Ordering::Release);
         }
-        let ok = self.panic.lock().is_none();
+        let ok = !self.panicked();
         self.leave();
         ok
     }
 
     #[inline]
     pub(crate) fn panicked(&self) -> bool {
-        self.panic.lock().is_some()
+        self.panicked.load(Ordering::Acquire)
     }
 
     fn leave(&self) {

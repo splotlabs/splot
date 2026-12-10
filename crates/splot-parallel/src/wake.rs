@@ -5,9 +5,12 @@
 
 use core::num::NonZeroUsize;
 use std::cell::{Cell, RefCell};
+use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{JoinHandle, Thread};
+
+use parking_lot::Mutex;
 
 use crate::error::ParallelError;
 
@@ -15,6 +18,7 @@ use crate::error::ParallelError;
 pub(crate) const WORKER_STACK_SIZE_BYTES: usize = 16 * 1024 * 1024;
 
 const DEFAULT_SPIN_TRIES: usize = 16;
+const INLINE_UNPARK_BATCH: usize = 16;
 
 /// Pads `T` to its own 128-byte cache line so neighbour writes do not invalidate it across cores.
 #[derive(Debug, Default)]
@@ -63,7 +67,8 @@ pub fn spawn_thread(
 /// Runs `body` to completion on a thread with the worker stack size and returns its result.
 ///
 /// # Errors
-/// Returns [`ParallelError::ThreadSpawn`] when the thread cannot start.
+/// Returns [`ParallelError::ThreadSpawn`] when the thread cannot start. Panics thrown by `body`
+/// unwind on the calling thread.
 pub fn run_on_thread<R: Send>(
     name: &str,
     body: impl FnOnce() -> R + Send,
@@ -80,9 +85,10 @@ pub fn run_on_thread<R: Send>(
             .map_err(|error| ParallelError::ThreadSpawn {
                 message: error.to_string(),
             })?;
-        thread.join().map_err(|_| ParallelError::ThreadSpawn {
-            message: "the thread panicked".to_owned(),
-        })
+        match thread.join() {
+            Ok(out) => Ok(out),
+            Err(payload) => resume_unwind(payload),
+        }
     })
 }
 
@@ -95,16 +101,36 @@ pub(crate) enum WaitOutcome {
     Shutdown,
 }
 
+#[derive(Debug)]
+struct WakeState {
+    idle: Box<[u64]>,
+    parked: usize,
+    in_transit: usize,
+    baton: usize,
+}
+
+struct StartingWorkers<'a> {
+    wake: &'a IdleWake,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl Drop for StartingWorkers<'_> {
+    fn drop(&mut self) {
+        if !self.workers.is_empty() {
+            self.wake.stop(&self.workers);
+        }
+    }
+}
+
 /// Multi-worker idle bitmask and work-epoch park/unpark state shared by `WorkerPool` and `RowScheduler`.
 #[derive(Debug)]
 pub(crate) struct IdleWake {
     work_epoch: Line<AtomicU64>,
-    parked_count: Line<AtomicUsize>,
-    in_transit: Line<AtomicUsize>,
-    baton: Line<AtomicUsize>,
+    parked_mirror: Line<AtomicUsize>,
     shutdown: Line<AtomicBool>,
+    state: Line<Mutex<WakeState>>,
     spin_tries: usize,
-    idle: Box<[Line<AtomicU64>]>,
+    tickets: Box<[AtomicBool]>,
     threads: Box<[OnceLock<Thread>]>,
 }
 
@@ -125,14 +151,38 @@ impl IdleWake {
         };
         Self {
             work_epoch: Line(AtomicU64::new(1)),
-            parked_count: Line(AtomicUsize::new(0)),
-            in_transit: Line(AtomicUsize::new(0)),
-            baton: Line(AtomicUsize::new(0)),
+            parked_mirror: Line(AtomicUsize::new(0)),
             shutdown: Line(AtomicBool::new(false)),
+            state: Line(Mutex::new(WakeState {
+                idle: vec![0u64; workers.div_ceil(64)].into_boxed_slice(),
+                parked: 0,
+                in_transit: 0,
+                baton: 0,
+            })),
             spin_tries,
-            idle: (0..workers.div_ceil(64)).map(|_| Line::default()).collect(),
+            tickets: (0..workers).map(|_| AtomicBool::new(false)).collect(),
             threads: (0..workers).map(|_| OnceLock::new()).collect(),
         }
+    }
+
+    /// Spawns `threads` worker threads named `{prefix}-{index}`, stopping and joining already-started workers if any spawn fails or panics.
+    pub(crate) fn spawn_workers(
+        &self,
+        threads: usize,
+        prefix: &str,
+        mut make_body: impl FnMut(usize) -> Box<dyn FnOnce() + Send>,
+    ) -> Result<Vec<JoinHandle<()>>, ParallelError> {
+        let mut starting = StartingWorkers {
+            wake: self,
+            workers: Vec::with_capacity(threads),
+        };
+        for index in 0..threads {
+            let body = make_body(index);
+            starting
+                .workers
+                .push(spawn_thread(&format!("{prefix}-{index}"), body)?);
+        }
+        Ok(core::mem::take(&mut starting.workers))
     }
 
     #[inline]
@@ -155,20 +205,27 @@ impl IdleWake {
     #[inline]
     pub(crate) fn check_publish_wake(&self) -> bool {
         self.work_epoch.0.fetch_add(1, Ordering::SeqCst);
-        let parked = self.parked_count.0.load(Ordering::SeqCst);
-        if parked == 0 {
+        if self.parked_mirror.0.load(Ordering::SeqCst) == 0 {
             return false;
         }
-        if self.in_transit.0.load(Ordering::SeqCst) > 0 {
-            let _ = self
-                .baton
-                .0
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    (cur < parked).then_some((cur + 1).min(parked))
-                });
+        let mut st = self.state.0.lock();
+        if st.parked == 0 {
+            return false;
+        }
+        if st.in_transit > 0 {
+            st.baton = (st.baton + 1).min(st.parked);
             return false;
         }
         true
+    }
+
+    #[inline]
+    pub(crate) fn can_cascade(&self) -> bool {
+        if self.parked_mirror.0.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let st = self.state.0.lock();
+        st.parked > 0 && st.in_transit == 0
     }
 
     /// Signals new work and unparks up to `count` additional parked workers beyond those already in transit.
@@ -178,76 +235,123 @@ impl IdleWake {
             return;
         }
         self.work_epoch.0.fetch_add(1, Ordering::SeqCst);
-        let parked = self.parked_count.0.load(Ordering::SeqCst);
-        if parked == 0 {
+        if self.parked_mirror.0.load(Ordering::SeqCst) == 0 {
             return;
         }
-        let transit = self.in_transit.0.load(Ordering::SeqCst);
-        if count > transit {
-            let mut need = count - transit;
-            self.unpark_up_to(&mut need);
-        } else {
-            let _ = self
-                .baton
-                .0
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    (cur < parked).then_some((cur + 1).min(parked))
-                });
+        self.wake_slow(count);
+    }
+
+    #[cold]
+    fn wake_slow(&self, count: usize) {
+        let mut inline = [0usize; INLINE_UNPARK_BATCH];
+        let mut inline_len = 0usize;
+        let mut overflow = Vec::new();
+        {
+            let mut st = self.state.0.lock();
+            if st.parked == 0 {
+                return;
+            }
+            if count <= st.in_transit {
+                st.baton = (st.baton + 1).min(st.parked);
+                return;
+            }
+            let need = (count - st.in_transit).min(st.parked);
+            Self::claim_idle_locked(
+                &mut st,
+                &self.tickets,
+                &self.parked_mirror.0,
+                need,
+                &mut inline,
+                &mut inline_len,
+                &mut overflow,
+            );
         }
+        self.unpark_indices(&inline[..inline_len], &overflow);
     }
 
     #[inline]
     pub(crate) fn finish_transit(&self) {
-        self.in_transit.0.fetch_sub(1, Ordering::SeqCst);
+        let mut st = self.state.0.lock();
+        st.in_transit = st.in_transit.saturating_sub(1);
     }
 
     #[inline]
     pub(crate) fn complete_baton(&self, claimed_work: bool) {
-        if claimed_work {
-            let mut extra = self.baton.0.swap(0, Ordering::AcqRel);
-            if extra > 0 && self.parked_count.0.load(Ordering::Acquire) > 0 {
-                self.unpark_up_to(&mut extra);
+        let mut inline = [0usize; INLINE_UNPARK_BATCH];
+        let mut inline_len = 0usize;
+        let mut overflow = Vec::new();
+        {
+            let mut st = self.state.0.lock();
+            if claimed_work {
+                let extra = core::mem::replace(&mut st.baton, 0);
+                let need = extra.min(st.parked);
+                if need > 0 {
+                    Self::claim_idle_locked(
+                        &mut st,
+                        &self.tickets,
+                        &self.parked_mirror.0,
+                        need,
+                        &mut inline,
+                        &mut inline_len,
+                        &mut overflow,
+                    );
+                }
+            } else if st.in_transit == 0 {
+                st.baton = 0;
             }
-        } else if self.in_transit.0.load(Ordering::Acquire) == 0 {
-            self.baton.0.store(0, Ordering::Release);
+        }
+        if inline_len > 0 {
+            self.unpark_indices(&inline[..inline_len], &overflow);
         }
     }
 
-    #[cold]
-    fn unpark_up_to(&self, count: &mut usize) {
-        for (word_idx, word) in self.idle.iter().enumerate() {
-            if *count == 0 {
+    fn claim_idle_locked(
+        st: &mut WakeState,
+        tickets: &[AtomicBool],
+        mirror: &AtomicUsize,
+        mut count: usize,
+        inline: &mut [usize; INLINE_UNPARK_BATCH],
+        inline_len: &mut usize,
+        overflow: &mut Vec<usize>,
+    ) {
+        let mut woken = 0usize;
+        for (word_idx, word) in st.idle.iter_mut().enumerate() {
+            if count == 0 {
                 break;
             }
-            let mut taken = 0u64;
-            let _ = word
-                .0
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |bits| {
-                    if bits == 0 {
-                        taken = 0;
-                        return None;
-                    }
-                    taken = take_lowest_bits(bits, *count);
-                    Some(bits & !taken)
-                });
-            if taken == 0 {
+            if *word == 0 {
                 continue;
             }
-            let woken = taken.count_ones() as usize;
-            self.in_transit.0.fetch_add(woken, Ordering::SeqCst);
-            self.parked_count.0.fetch_sub(woken, Ordering::SeqCst);
-            *count = count.saturating_sub(woken);
+            let taken = take_lowest_bits(*word, count);
+            *word &= !taken;
+            let n = taken.count_ones() as usize;
+            count -= n;
+            woken += n;
             let mut rem = taken;
             while rem != 0 {
                 let bit = rem.trailing_zeros() as usize;
                 rem &= rem - 1;
-                if let Some(thread) = self
-                    .threads
-                    .get(word_idx * 64 + bit)
-                    .and_then(OnceLock::get)
-                {
-                    thread.unpark();
+                let idx = word_idx * 64 + bit;
+                if let Some(ticket) = tickets.get(idx) {
+                    ticket.store(false, Ordering::Release);
                 }
+                if *inline_len < INLINE_UNPARK_BATCH {
+                    inline[*inline_len] = idx;
+                    *inline_len += 1;
+                } else {
+                    overflow.push(idx);
+                }
+            }
+        }
+        st.parked -= woken;
+        st.in_transit += woken;
+        mirror.store(st.parked, Ordering::SeqCst);
+    }
+
+    fn unpark_indices(&self, inline: &[usize], overflow: &[usize]) {
+        for &idx in inline.iter().chain(overflow.iter()) {
+            if let Some(thread) = self.threads.get(idx).and_then(OnceLock::get) {
+                thread.unpark();
             }
         }
     }
@@ -269,38 +373,45 @@ impl IdleWake {
                 };
             }
         }
-        let Some(word) = self.idle.get(worker / 64) else {
+        let Some(ticket) = self.tickets.get(worker) else {
             return WaitOutcome::Shutdown;
         };
+        let word_idx = worker / 64;
         let bit = 1u64 << (worker % 64);
-        self.parked_count.0.fetch_add(1, Ordering::SeqCst);
-        word.0.fetch_or(bit, Ordering::SeqCst);
-        if self.work_epoch.0.load(Ordering::SeqCst) != seen
-            || self.shutdown.0.load(Ordering::SeqCst)
         {
-            let self_cleared = word.0.fetch_and(!bit, Ordering::SeqCst) & bit != 0;
-            if self_cleared {
-                self.parked_count.0.fetch_sub(1, Ordering::SeqCst);
+            let mut st = self.state.0.lock();
+            if word_idx >= st.idle.len() {
+                return WaitOutcome::Shutdown;
+            }
+            st.parked += 1;
+            self.parked_mirror.0.store(st.parked, Ordering::SeqCst);
+            if self.work_epoch.0.load(Ordering::SeqCst) != seen
+                || self.shutdown.0.load(Ordering::SeqCst)
+            {
+                st.parked -= 1;
+                self.parked_mirror.0.store(st.parked, Ordering::SeqCst);
                 return if self.is_shutdown() {
                     WaitOutcome::Shutdown
                 } else {
                     WaitOutcome::Spun
                 };
             }
-            return if self.is_shutdown() {
-                self.finish_transit();
-                WaitOutcome::Shutdown
-            } else {
-                WaitOutcome::Woken
-            };
+            st.idle[word_idx] |= bit;
+            ticket.store(true, Ordering::Release);
         }
         before_park();
-        while word.0.load(Ordering::Acquire) & bit != 0 {
+        while ticket.load(Ordering::Acquire) {
             if self.is_shutdown() {
-                if word.0.fetch_and(!bit, Ordering::SeqCst) & bit != 0 {
-                    self.parked_count.0.fetch_sub(1, Ordering::SeqCst);
+                let mut st = self.state.0.lock();
+                if ticket.load(Ordering::Relaxed) {
+                    if let Some(word) = st.idle.get_mut(word_idx) {
+                        *word &= !bit;
+                    }
+                    st.parked = st.parked.saturating_sub(1);
+                    self.parked_mirror.0.store(st.parked, Ordering::SeqCst);
+                    ticket.store(false, Ordering::Release);
                 } else {
-                    self.finish_transit();
+                    st.in_transit = st.in_transit.saturating_sub(1);
                 }
                 return WaitOutcome::Shutdown;
             }
@@ -317,12 +428,24 @@ impl IdleWake {
     pub(crate) fn stop(&self, handles: &[JoinHandle<()>]) {
         self.shutdown.0.store(true, Ordering::SeqCst);
         self.work_epoch.0.fetch_add(1, Ordering::SeqCst);
-        for word in &self.idle {
-            let cleared = word.0.swap(0, Ordering::SeqCst).count_ones() as usize;
-            if cleared != 0 {
-                self.in_transit.0.fetch_add(cleared, Ordering::SeqCst);
-                self.parked_count.0.fetch_sub(cleared, Ordering::SeqCst);
+        {
+            let mut st = self.state.0.lock();
+            let mut cleared = 0usize;
+            for (word_idx, word) in st.idle.iter_mut().enumerate() {
+                let mut rem = core::mem::replace(word, 0);
+                cleared += rem.count_ones() as usize;
+                while rem != 0 {
+                    let bit = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    if let Some(ticket) = self.tickets.get(word_idx * 64 + bit) {
+                        ticket.store(false, Ordering::Release);
+                    }
+                }
             }
+            st.parked = st.parked.saturating_sub(cleared);
+            st.in_transit += cleared;
+            st.baton = 0;
+            self.parked_mirror.0.store(st.parked, Ordering::SeqCst);
         }
         for handle in handles {
             handle.thread().unpark();
@@ -331,10 +454,7 @@ impl IdleWake {
 
     #[cfg(test)]
     pub(crate) fn parked_workers(&self) -> usize {
-        self.idle
-            .iter()
-            .map(|word| word.0.load(Ordering::SeqCst).count_ones() as usize)
-            .sum()
+        self.state.0.lock().parked
     }
 }
 
@@ -376,4 +496,24 @@ pub(crate) fn wake_bound_one() {
             waker.wake_on_publish();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_on_thread_propagates_body_panic_instead_of_spawn_error() {
+        let caught = std::panic::catch_unwind(|| {
+            let _ = run_on_thread("splot-panic-test", || -> () {
+                panic!("boom-on-worker-stack");
+            });
+        });
+        let err = caught.expect_err("panic must unwind out of run_on_thread");
+        let msg = err
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| err.downcast_ref::<String>().map(String::as_str));
+        assert_eq!(msg, Some("boom-on-worker-stack"));
+    }
 }

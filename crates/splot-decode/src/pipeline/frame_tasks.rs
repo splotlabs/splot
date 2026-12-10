@@ -906,7 +906,22 @@ impl<T: SplitSample> SplitFrame<T> {
                     }
                 }
             }
-            if claim.stage == PROJECT {
+            if !completed {
+                let ready_again = match claim.stage {
+                    PARSE | TILE => {
+                        !self.failed.load(Ordering::Acquire) && self.parse_budget_allows()
+                    }
+                    RESOLVE => self.resolve_ready(claim.row),
+                    _ => false,
+                };
+                if ready_again {
+                    self.wake.notify_many(1);
+                }
+                break;
+            }
+            if claim.stage == ATTACH {
+                unlocked = usize::from(self.frontier_ready(self.stages[FRONTIER].next()));
+            } else if claim.stage == PROJECT {
                 let next_proj = claim.row + 1;
                 let proj_ready = next_proj < self.project.rows()
                     && next_proj <= self.stages[RESOLVE].next() + 1
@@ -919,35 +934,14 @@ impl<T: SplitSample> SplitFrame<T> {
                     && !self.precompute.is_done(next_batch)
                     && self.recon.get().is_some_and(|r| r.batch_ready(next_batch));
                 unlocked = usize::from(sibling_ready);
+            } else if claim.stage == FILTER && self.filter.is_finished() {
+                unlocked = usize::from(
+                    self.output_ready.load(Ordering::Acquire)
+                        && self.stages[FRONTIER].is_finished(),
+                );
             }
             let next = match claim.stage {
-                PARSE | TILE if !completed => self.claim_critical(),
-                PREPARE => self
-                    .recon
-                    .get()
-                    .and_then(|recon| {
-                        self.claim_project(recon).or_else(|| {
-                            self.claim_precompute(recon).map(|row| Claim {
-                                stage: PRECOMPUTE,
-                                row,
-                            })
-                        })
-                    })
-                    .or_else(|| self.claim_attach()),
-                ATTACH => self.stages[FRONTIER]
-                    .claim(|row| self.frontier_ready(row))
-                    .map(|row| Claim {
-                        stage: FRONTIER,
-                        row,
-                    }),
                 PROJECT => self.stages[RESOLVE]
-                    .claim(|band| self.resolve_ready(band))
-                    .map(|row| Claim {
-                        stage: RESOLVE,
-                        row,
-                    })
-                    .or_else(|| self.recon.get().and_then(|recon| self.claim_project(recon))),
-                RESOLVE if !completed => self.stages[RESOLVE]
                     .claim(|band| self.resolve_ready(band))
                     .map(|row| Claim {
                         stage: RESOLVE,
@@ -960,65 +954,27 @@ impl<T: SplitSample> SplitFrame<T> {
                     .map(|row| Claim {
                         stage: PRECOMPUTE,
                         row,
-                    })
-                    .or_else(|| {
-                        self.stages[RESOLVE]
-                            .claim(|band| self.resolve_ready(band))
-                            .map(|row| Claim {
-                                stage: RESOLVE,
-                                row,
-                            })
-                    })
-                    .or_else(|| self.recon.get().and_then(|recon| self.claim_project(recon))),
+                    }),
                 PRECOMPUTE => self.stages[COMMIT]
                     .claim(|batch| batch == claim.row)
-                    .map(|row| Claim { stage: COMMIT, row })
-                    .or_else(|| {
-                        self.recon
-                            .get()
-                            .and_then(|recon| self.claim_precompute(recon))
-                            .map(|row| Claim {
-                                stage: PRECOMPUTE,
-                                row,
-                            })
-                    }),
+                    .map(|row| Claim { stage: COMMIT, row }),
                 COMMIT | FRONTIER => self.stages[FRONTIER]
                     .claim(|row| self.frontier_ready(row))
                     .map(|row| Claim {
                         stage: FRONTIER,
                         row,
-                    })
-                    .or_else(|| {
-                        self.stages[COMMIT]
-                            .claim(|batch| self.precompute.is_done(batch))
-                            .map(|row| Claim { stage: COMMIT, row })
-                    })
-                    .or_else(|| {
-                        if claim.stage == FRONTIER {
-                            self.filter
-                                .claim()
-                                .map(|row| Claim { stage: FILTER, row })
-                                .or_else(|| self.claim_output())
-                        } else {
-                            None
-                        }
                     }),
-                FILTER => self
-                    .filter
-                    .claim()
-                    .map(|row| Claim { stage: FILTER, row })
-                    .or_else(|| self.claim_output()),
                 _ => None,
             };
-            let wake_others = if let Some(next_claim) = next {
+            let wake_others = if next.is_some() {
                 match claim.stage {
-                    PRECOMPUTE if next_claim.stage == COMMIT => unlocked,
-                    PREPARE | PROJECT | RESOLVE | FRONTIER | PRECOMPUTE => {
-                        unlocked.saturating_sub(1)
-                    }
+                    PRECOMPUTE => unlocked,
+                    PROJECT | RESOLVE | FRONTIER => unlocked.saturating_sub(1),
                     COMMIT => usize::from(self.precompute.is_done(claim.row + 1)),
                     _ => 0,
                 }
+            } else if claim.stage == COMMIT {
+                usize::from(self.precompute.is_done(claim.row + 1))
             } else {
                 unlocked
             };
@@ -1443,16 +1399,13 @@ impl<T: SplitSample> TipFrame<T> {
                 break;
             }
             let next = match claim.stage {
-                TIP_INIT => self.claim(),
                 TIP_PROJECT => self.claim_band(),
-                TIP_BAND => self.claim_band().or_else(|| self.claim_finish()),
+                TIP_BAND => self.claim_finish(),
                 _ => None,
             };
             if claim.stage == TIP_PROJECT {
                 self.wake.notify_many(1 + usize::from(next.is_some()));
-            } else if claim.stage == TIP_BAND
-                && next.is_some_and(|next_claim| next_claim.stage == TIP_BAND)
-            {
+            } else if claim.stage == TIP_BAND && next.is_none() && !self.bands.is_finished() {
                 self.wake.notify_many(1);
             }
             match next {
@@ -1639,32 +1592,34 @@ impl<T: SplitSample> FinishFrame<T> {
         }
         self.wake.notify();
     }
-    fn run_with_backend(&self, backend: SimdBackend, mut claim: Claim, _worker: usize) {
-        loop {
-            let outcome = match claim.stage {
-                FINISH_INIT => self.init(),
-                FINISH_ADVANCE => self.advance(backend, claim.row),
-                FINISH_FILTER => {
-                    run_filter_stripe(backend, &self.filter_jobs, &self.filter_error, claim.row)
-                }
-                _ => self.output(),
-            };
-            if claim.stage == FINISH_FILTER {
-                self.filter.finish();
-            } else {
-                self.stages[claim.stage].finish(claim.row);
+    fn run_with_backend(&self, backend: SimdBackend, claim: Claim, _worker: usize) {
+        let outcome = match claim.stage {
+            FINISH_INIT => self.init(),
+            FINISH_ADVANCE => self.advance(backend, claim.row),
+            FINISH_FILTER => {
+                run_filter_stripe(backend, &self.filter_jobs, &self.filter_error, claim.row)
             }
-            if let Err(error) = outcome {
-                self.fail(error);
-                break;
+            _ => self.output(),
+        };
+        if claim.stage == FINISH_FILTER {
+            self.filter.finish();
+        } else {
+            self.stages[claim.stage].finish(claim.row);
+        }
+        if let Err(error) = outcome {
+            self.fail(error);
+            return;
+        }
+        let notify = match claim.stage {
+            FINISH_INIT => 1,
+            FINISH_ADVANCE => 1 + usize::from(!self.stages[FINISH_ADVANCE].is_finished()),
+            FINISH_FILTER => {
+                usize::from(self.filter.is_finished() && self.stages[FINISH_ADVANCE].is_finished())
             }
-            if claim.stage == FINISH_ADVANCE {
-                self.wake.notify_many(1);
-            }
-            match self.claim() {
-                Some(next) => claim = next,
-                None => break,
-            }
+            _ => 0,
+        };
+        if notify > 0 {
+            self.wake.notify_many(notify);
         }
     }
 

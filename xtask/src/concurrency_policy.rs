@@ -22,18 +22,32 @@ const BANNED_RUNTIME_CRATES: &[&str] = &[
     "async-std",
     "threadpool",
     "scoped_threadpool",
+    "scoped-threadpool",
+    "yastl",
+    "rusty_pool",
+    "chili",
+    "forte",
     "flume",
+    "kanal",
+    "loole",
+    "thingbuf",
     "async-channel",
 ];
 
 fn is_banned_runtime_crate(name: &str) -> bool {
     BANNED_RUNTIME_CRATES.contains(&name)
+        || name.starts_with("rayon-")
+        || name.starts_with("tokio-")
         || name == "futures"
         || name.starts_with("futures-")
         || name == "smol"
+        || name.starts_with("smol-")
         || name.starts_with("async-")
         || name == "crossbeam"
         || name.starts_with("crossbeam-")
+        || name.contains("threadpool")
+        || name.contains("thread-pool")
+        || name.contains("thread_pool")
 }
 
 const PARALLEL_CRATE: &str = "splot-parallel";
@@ -370,8 +384,16 @@ mod tests {
     fn async_and_pool_crates_are_banned() {
         for banned in [
             "tokio",
+            "tokio-uring",
             "threadpool",
+            "scoped_threadpool",
+            "scoped-threadpool",
+            "fast_thread_pool",
+            "yastl",
+            "chili",
+            "kanal",
             "smol",
+            "smol-macros",
             "async-executor",
             "futures",
             "futures-channel",

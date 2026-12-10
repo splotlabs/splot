@@ -58,9 +58,9 @@ impl<V> CompletionCell<V> {
     /// Returns the given value unchanged if the cell was already set.
     pub fn set(&self, value: V) -> Result<(), V> {
         self.value.set(value)?;
+        fence(Ordering::SeqCst);
         crate::wake::wake_bound_one();
         if let Some(wait) = self.wait.get() {
-            fence(Ordering::SeqCst);
             let parked = wait.parked.lock();
             if *parked != 0 {
                 wait.cond.notify_all();

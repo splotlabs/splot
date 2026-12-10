@@ -377,6 +377,9 @@ impl<T: ReconSample> FrameProgress<T> {
         });
         let _ = self.terminal_published.set(());
     }
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.terminal_published.is_set()
+    }
     pub(crate) fn wait_terminal(&self) {
         let () = self.terminal_published.wait();
     }

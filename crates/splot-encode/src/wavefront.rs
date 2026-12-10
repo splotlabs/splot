@@ -290,7 +290,10 @@ fn run_graph(
     for (index, preds) in preds.iter().enumerate() {
         in_degrees.push(preds.len());
         for &pred in preds {
-            succs[pred].push(index).ok_or(Error::Unsupported {
+            let slot = succs.get_mut(pred).ok_or(Error::Unsupported {
+                what: "a wavefront predecessor out of bounds",
+            })?;
+            slot.push(index).ok_or(Error::Unsupported {
                 what: "a wavefront node with more than two successors",
             })?;
         }
@@ -300,6 +303,9 @@ fn run_graph(
         |index| succs[index].iter().copied(),
         node,
         after_spawn,
+        || Error::Unsupported {
+            what: "a cyclic wavefront graph",
+        },
     )
 }
 
@@ -425,5 +431,17 @@ mod tests {
         let pool = WorkerPool::new(4usize.into()).unwrap();
         let result = run_graph(Some(&pool), &preds, |_| Ok(()), || Err(poisoned()));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn graph_rejects_cycles_and_out_of_bounds_predecessors() {
+        let cyclic = [InlineVec::from_array(0, [1]), InlineVec::from_array(0, [0])];
+        for threads in [None, Some(1), Some(4)] {
+            let pool = threads.map(|n: usize| WorkerPool::new(n.into()).unwrap());
+            assert!(run_graph(pool.as_ref(), &cyclic, |_| Ok(()), || Ok(())).is_err());
+        }
+        let oob = [InlineVec::from_array(0, [5])];
+        let pool = WorkerPool::new(2usize.into()).unwrap();
+        assert!(run_graph(Some(&pool), &oob, |_| Ok(()), || Ok(())).is_err());
     }
 }
