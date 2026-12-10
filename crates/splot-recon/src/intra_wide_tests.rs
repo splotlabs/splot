@@ -56,7 +56,7 @@ impl<P: PaletteSample + crate::ReconSample + Eq + core::fmt::Debug>
         let words = P::MAX_VALUE > 255;
         let (low, high) = tables(&COLORS);
         let high = words.then_some(high);
-        for length in [64, 128, 256, 1024, 4096] {
+        for length in [64, 128, 192, 256, 1024, 4096] {
             let indices = map(length, 8);
             let input = crate::kernel_timing::fingerprint(
                 indices
