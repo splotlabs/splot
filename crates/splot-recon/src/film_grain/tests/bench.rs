@@ -48,7 +48,8 @@ impl Work {
 }
 
 fn model_fingerprint(model: &FilmGrainModel) -> u64 {
-    let mut bytes = SEED.to_le_bytes().to_vec();
+    let mut bytes = Vec::new();
+    bytes.extend(SEED.to_le_bytes());
     bytes.extend([
         model.chroma_scaling_from_luma.into(),
         model.num_y_points,
@@ -99,13 +100,7 @@ fn templates<S: Simd>(simd: S, selection: Selection, depth: u8) {
         (2, 1, [true; 3]),
         (3, 1, [true, false, false]),
     ] {
-        let model = super::super::template::tests::build_model(
-            &mut TestRng(u64::from(SEED)),
-            lag,
-            mask,
-            false,
-            0,
-        );
+        let model = build_model(&mut TestRng(u64::from(SEED)), lag, mask, false, 0);
         let grain = ActiveFilmGrain {
             model: &model,
             grain_seed: SEED,
@@ -219,28 +214,31 @@ fn stripes<S: Simd>(simd: S, selection: Selection, depth: u8) {
         );
         let work = Work::new(label.clone(), depth, &layout, input);
         let route = format!("film-grain.stripe.{}", selection.1.backend().kind());
+        let run = |out: &mut Stripe| {
+            fill_stripe(
+                simd,
+                black_box(out),
+                1,
+                &geom,
+                active,
+                width,
+                &grain,
+                black_box(&src),
+                range(depth),
+            );
+        };
         checked_case(
             &label,
             &work.fixture(selection, &route),
             &mut out,
-            |out| {
-                fill_stripe(
-                    simd,
-                    black_box(out),
-                    1,
-                    &geom,
-                    active,
-                    width,
-                    &grain,
-                    black_box(&src),
-                    range(depth),
-                );
-            },
+            run,
             |out, ()| {
                 let mut want = Stripe::new(&geom.widths, width, 1, 1);
                 want.samples.fill(i16::MIN);
                 reference_stripe(&mut want, 1, &geom, active, &grain, &src);
                 assert_eq!(out.samples, want.samples, "{label}");
+                run(&mut want);
+                assert_eq!(out.samples, want.samples, "{label}: repeated stripe");
                 assert_eq!(
                     (out.offsets, out.widths, out.plane_count),
                     (want.offsets, want.widths, want.plane_count)

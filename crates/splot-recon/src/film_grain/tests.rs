@@ -49,6 +49,42 @@ pub(super) fn film_grain_model() -> FilmGrainModel {
     grain.models[0].model.clone()
 }
 
+pub(super) fn build_model(
+    rng: &mut TestRng,
+    lag: u8,
+    pts: [bool; 3],
+    from_luma: bool,
+    fill: u8,
+) -> FilmGrainModel {
+    let mut m = film_grain_model();
+    (m.ar_coeff_lag, m.chroma_scaling_from_luma) = (lag, from_luma);
+    (m.num_y_points, m.num_cb_points, m.num_cr_points) =
+        (pts[0].into(), pts[1].into(), pts[2].into());
+    m.grain_scale_shift = (rng.next() % 4) as u8;
+    let ytaps = 2 * usize::from(lag) * (usize::from(lag) + 1);
+    let mut coeffs = |active: bool, count: usize| -> Vec<i32> {
+        (0..if active { count } else { 0 })
+            .map(|i| match fill {
+                0 => (rng.next() % 256) as i32 - 128,
+                1 => {
+                    if i & 1 == 0 {
+                        -128
+                    } else {
+                        127
+                    }
+                }
+                2 => 127,
+                _ => -128,
+            })
+            .collect()
+    };
+    let ctaps = ytaps + usize::from(pts[0]);
+    m.ar_coeffs_y = coeffs(pts[0], ytaps);
+    m.ar_coeffs_cb = coeffs(pts[1] || from_luma, ctaps);
+    m.ar_coeffs_cr = coeffs(pts[2] || from_luma, ctaps);
+    m
+}
+
 fn plane<T: ReconSample>(w: usize, h: usize, samples: Vec<T>) -> Plane<T> {
     Plane::from_vec(
         PlaneSize::new(w, h).unwrap(),

@@ -145,31 +145,28 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
             .iter()
             .map(|&i| scale_lut(&coarse, i32::from(i), depth) as i16)
             .collect();
-        let lut_bytes: Vec<u8> = match &lut.table {
-            ScaleTable::Flat(value) => vec![*value],
+        let lookup = match &lut.table {
+            ScaleTable::Flat(value) => fingerprint([*value]),
             ScaleTable::Bytes { table, packed } => {
-                let mut bytes = table.to_vec();
-                if let Some(p) = packed {
-                    bytes.extend(p.bytes);
-                    bytes.extend(p.min_s.to_le_bytes());
-                    bytes.extend(p.min_d.to_le_bytes());
-                    bytes.push(p.s_bits);
-                }
-                bytes
+                fingerprint(table.iter().copied().chain(packed.iter().flat_map(|p| {
+                    p.bytes
+                        .iter()
+                        .copied()
+                        .chain(p.min_s.to_le_bytes())
+                        .chain(p.min_d.to_le_bytes())
+                        .chain([p.s_bits])
+                })))
             }
-            ScaleTable::Wide { planes, tail } => planes
-                .iter()
-                .flatten()
-                .copied()
-                .chain(tail.to_le_bytes())
-                .collect(),
+            ScaleTable::Wide { planes, tail } => {
+                fingerprint(planes.iter().flatten().copied().chain(tail.to_le_bytes()))
+            }
         };
         let input = fingerprint(
             input
                 .to_le_bytes()
                 .into_iter()
                 .chain(coarse.iter().flat_map(|x| x.to_le_bytes()))
-                .chain(lut_bytes)
+                .chain(lookup.to_le_bytes())
                 .chain(index.iter().chain(&scale).flat_map(|v| v.to_le_bytes())),
         );
         let make = |op| {

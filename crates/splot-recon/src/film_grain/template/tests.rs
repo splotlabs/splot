@@ -2,12 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use fearless_simd::{Level, Simd};
-use splot_core::headers::film_grain::FilmGrainModel;
 use splot_core::tables::conversion::GAUSSIAN_SEQUENCE;
 
 use super::{GrainTemplates, generate_grain};
 use crate::ReconError;
-use crate::film_grain::tests::{TestRng, film_grain_model};
+use crate::film_grain::tests::{TestRng, build_model};
 use crate::film_grain::{
     ActiveFilmGrain, GrainRng, LUMA_GRAIN_BASE, LUMA_GRAIN_HEIGHT, LUMA_GRAIN_WIDTH, round2,
 };
@@ -124,42 +123,6 @@ pub(in crate::film_grain) fn scalar_templates(
         cr: narrow(cr),
         chroma_width: cw,
     }
-}
-
-pub(in crate::film_grain) fn build_model(
-    rng: &mut TestRng,
-    lag: u8,
-    pts: [bool; 3],
-    from_luma: bool,
-    fill: u8,
-) -> FilmGrainModel {
-    let mut m = film_grain_model();
-    (m.ar_coeff_lag, m.chroma_scaling_from_luma) = (lag, from_luma);
-    (m.num_y_points, m.num_cb_points, m.num_cr_points) =
-        (pts[0].into(), pts[1].into(), pts[2].into());
-    m.grain_scale_shift = (rng.next() % 4) as u8;
-    let ytaps = 2 * usize::from(lag) * (usize::from(lag) + 1);
-    let mut coeffs = |active: bool, count: usize| -> Vec<i32> {
-        (0..if active { count } else { 0 })
-            .map(|i| match fill {
-                0 => (rng.next() % 256) as i32 - 128,
-                1 => {
-                    if i & 1 == 0 {
-                        -128
-                    } else {
-                        127
-                    }
-                }
-                2 => 127,
-                _ => -128,
-            })
-            .collect()
-    };
-    let ctaps = ytaps + usize::from(pts[0]);
-    m.ar_coeffs_y = coeffs(pts[0], ytaps);
-    m.ar_coeffs_cb = coeffs(pts[1] || from_luma, ctaps);
-    m.ar_coeffs_cr = coeffs(pts[2] || from_luma, ctaps);
-    m
 }
 
 fn templates_match_scalar<S: Simd>(simd: S) {
