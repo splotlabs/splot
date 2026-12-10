@@ -158,21 +158,6 @@ pub(crate) mod test_support {
         );
         native
     }
-
-    /// Prints twelve alternating rounds of the two timings after one warm-up
-    /// of each, as `label,round,narrow,wide`.
-    pub(crate) fn alternate(label: &str, narrow: impl Fn() -> f64, wide: impl Fn() -> f64) {
-        let _ = (narrow(), wide());
-        for round in 0..12 {
-            let (narrow, wide) = if round % 2 == 0 {
-                (narrow(), wide())
-            } else {
-                let wide = wide();
-                (narrow(), wide)
-            };
-            println!("{label},{},{narrow:.2},{wide:.2}", round + 1);
-        }
-    }
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]

@@ -13,16 +13,16 @@ use crate::wide_kernels::{
 use std::hint::black_box;
 
 struct GrainRow<T> {
-    src: [T; 65],
-    noise: [i16; 65],
-    scales: [i16; 65],
+    src: Vec<T>,
+    noise: Vec<i16>,
+    scales: Vec<i16>,
     table: [u8; 256],
     params: NoiseParams,
-    expected: [T; 67],
+    expected: Vec<T>,
 }
 
 impl<T: ReconSample + Eq + core::fmt::Debug> GrainRow<T> {
-    fn new() -> Self {
+    fn new(length: usize) -> Self {
         let depth = if T::MAX_VALUE == 255 { 8 } else { 10 };
         let max = (1 << depth) - 1;
         let params = NoiseParams {
@@ -32,20 +32,27 @@ impl<T: ReconSample + Eq + core::fmt::Debug> GrainRow<T> {
             extra_bits: depth - 8,
         };
         let mut rng = TestRng(0xfeed_face_cafe_babe);
-        let src = std::array::from_fn(|i| {
-            T::try_from_u16(match i % 5 {
-                0 => 0,
-                1 => max as u16,
-                _ => (rng.next() as u16) & max as u16,
+        let src: Vec<_> = (0..length)
+            .map(|i| {
+                T::try_from_u16(match i % 5 {
+                    0 => 0,
+                    1 => max as u16,
+                    _ => (rng.next() as u16) & max as u16,
+                })
+                .unwrap()
             })
-            .unwrap()
-        });
-        let noise = std::array::from_fn(|_| (rng.next() as i16 & max as i16) - (1 << (depth - 1)));
+            .collect();
+        let noise: Vec<_> = (0..length)
+            .map(|_| (rng.next() as i16 & max as i16) - (1 << (depth - 1)))
+            .collect();
         let table = std::array::from_fn(|i| (17 * i + 31) as u8);
         let coarse: [i32; SCALING_LUT_LEN] = std::array::from_fn(|i| i32::from(table[i.min(255)]));
-        let scales = src.map(|x| scale_lut(&coarse, i32::from(x.to_u16()), depth) as i16);
-        let mut expected = [T::try_from_u16(T::MAX_VALUE).unwrap(); 67];
-        for i in 0..65 {
+        let scales: Vec<_> = src
+            .iter()
+            .map(|x| scale_lut(&coarse, i32::from(x.to_u16()), depth) as i16)
+            .collect();
+        let mut expected = vec![T::try_from_u16(T::MAX_VALUE).unwrap(); length + 2];
+        for i in 0..length {
             let value =
                 i32::from(src[i].to_u16()) + round2(i32::from(scales[i]) * i32::from(noise[i]), 8);
             expected[i + 1] = T::try_from_u16(value.clamp(0, max) as u16).unwrap();
@@ -75,26 +82,28 @@ impl<T: ReconSample + Eq + core::fmt::Debug> GrainRow<T> {
                 .chain(self.noise.iter().flat_map(|x| x.to_le_bytes()))
                 .chain(scale_bytes),
         );
+        let length = self.src.len();
         let layout = format!(
-            r#""sample_type":"{}","bit_depth":{},"shape":[65],"shift":8,"clip":[0,{}],"destination_offset":1,"destination_length":67,"guard":{},"samples_per_call":65"#,
+            r#""sample_type":"{}","bit_depth":{},"shape":[{length}],"shift":8,"clip":[0,{}],"destination_offset":1,"destination_length":{},"guard":{},"samples_per_call":{length}"#,
             T::TYPE_NAME,
             self.params.extra_bits + 8,
             self.params.max,
+            self.expected.len(),
             T::MAX_VALUE
         );
         let inputs = (&self.src[..], scale, &self.noise[..], self.params);
         row.compare(
-            ("65", &layout),
+            (&length.to_string(), &layout),
             input,
-            [self.expected[0]; 67],
+            vec![self.expected[0]; self.expected.len()],
             |output| {
                 let (src, scale, noise, params) = black_box(inputs);
-                generic(&mut output[1..66], src, scale, noise, params)
+                generic(&mut output[1..=length], src, scale, noise, params)
             },
             wide.map(|call| {
-                move |output: &mut [T; 67]| {
+                move |output: &mut Vec<T>| {
                     let (src, scale, noise, params) = black_box(inputs);
-                    call(&mut output[1..66], src, scale, noise, params)
+                    call(&mut output[1..=length], src, scale, noise, params)
                 }
             }),
             |output, result| {
@@ -109,12 +118,14 @@ type FilmGrainCall<T, Scale> = fn(&mut [T], &[T], &Scale, &[i16], NoiseParams) -
 
 impl<T: ReconSample + Eq + core::fmt::Debug> RegisteredFixture for GrainFn<T> {
     fn cases(row: &Row, entry: Option<Self>) {
-        let data = GrainRow::new();
-        splot_core::with_simd!(row.backend(), simd => data.compare(row, &data.scales[..],
-            data.scales.iter().flat_map(|scale| scale.to_le_bytes()),
-            |dst, src, scales, noise, params| add_noise_row::<_, _, false>(simd, dst, src, scales, noise, params),
-            entry,
-        ));
+        for length in [65, 1920] {
+            let data = GrainRow::new(length);
+            splot_core::with_simd!(row.backend(), simd => data.compare(row, &data.scales[..],
+                data.scales.iter().flat_map(|scale| scale.to_le_bytes()),
+                |dst, src, scales, noise, params| add_noise_row::<_, _, false>(simd, dst, src, scales, noise, params),
+                entry,
+            ));
+        }
     }
 }
 
@@ -122,7 +133,7 @@ macro_rules! luma_fixture {
     ($sample:ty, $narrow:ident) => {
         impl RegisteredFixture for LumaGrainFn<$sample> {
             fn cases(row: &Row, entry: Option<Self>) {
-                let data = GrainRow::new();
+                let data = GrainRow::new(65);
                 splot_core::with_simd!(row.backend(), simd => data.compare(row, &data.table,
                     data.table.iter().copied(),
                     |dst, src, table, noise, params| $narrow::<_, false>(simd, dst, src, table, noise, params),
