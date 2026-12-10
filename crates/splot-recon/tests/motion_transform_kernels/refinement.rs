@@ -28,14 +28,6 @@ fn fixture<'a>(
     }
 }
 
-fn generic_source(isa: &str) -> KernelSource<'_> {
-    if isa == "fallback" {
-        KernelSource::Scalar
-    } else {
-        KernelSource::GenericSimd(isa)
-    }
-}
-
 fn bilinear<T: ReconSample>(
     pixels: &[T],
     params: &SubpelPredictParams,
@@ -185,7 +177,7 @@ pub(super) fn refinement<T: ReconSample>(selection: Selection, depth: BitDepth) 
                 &descriptor,
                 input,
                 &implementation,
-                generic_source(isa),
+                KernelSource::generic(isa),
             );
             let mut output = None;
             checked_case(
@@ -298,10 +290,10 @@ fn tip<T: ReconSample>(
         depth.bits()
     );
     let implementation = format!("tip.blend-u{}.{}", depth.bits(), isa);
-    let source = if depth == BitDepth::Ten && isa == "neon" {
-        KernelSource::NativeSimd(isa)
+    let source = if depth == BitDepth::Eight {
+        KernelSource::generic(isa)
     } else {
-        generic_source(isa)
+        KernelSource::Composite
     };
     let fixture = fixture(
         selection,

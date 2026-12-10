@@ -114,8 +114,8 @@ fn packed((policy, resolved): Selection, depth: BitDepth, words: &[u16]) {
         let byte_input = depth == BitDepth::Eight;
         let isa = backend.kind().as_str();
         let (body, source) = if early {
-            if byte_input && isa == "avx2" {
-                ("byte-sad", KernelSource::NativeSimd(isa))
+            if byte_input && cfg!(target_arch = "x86_64") {
+                ("sad-stop", KernelSource::Composite)
             } else {
                 ("lane-sad", KernelSource::generic(isa))
             }
