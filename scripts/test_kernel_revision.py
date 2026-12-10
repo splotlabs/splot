@@ -5,6 +5,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -314,6 +315,46 @@ sys.exit(runner.main(Path({str(self.repo)!r}), {{"fixture": "test"}}, build, Non
                       (self.root / "report" / "replay.txt").read_text())
         self.assertEqual(runner.git(self.repo, "status", "--porcelain"), b"")
         self.assertEqual(len(runner.git(self.repo, "worktree", "list").splitlines()), 1)
+
+    def test_interruption_during_launch_reaps_child_before_unlocking(self):
+        launch = subprocess.Popen
+        stop = os.killpg
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signum=signum):
+                process = None
+
+                def interrupted_launch(*args, **kwargs):
+                    nonlocal process
+                    process = launch(*args, **kwargs)
+                    signal.raise_signal(signum)
+                    return process
+
+                def interrupted_cleanup(group, stop_signal):
+                    self.assertEqual((group, stop_signal), (process.pid, signal.SIGKILL))
+                    signal.raise_signal(signum)
+                    stop(group, stop_signal)
+
+                previous = signal.signal(signum, signal.default_int_handler)
+                try:
+                    with runner.locked_cache(self.root / "cache"):
+                        with patch.object(runner.subprocess, "Popen", interrupted_launch), \
+                                patch.object(runner.os, "killpg", interrupted_cleanup), \
+                                self.assertRaises(KeyboardInterrupt):
+                            runner.command([sys.executable, "-c", "import time; time.sleep(20)"], self.repo)
+                        self.assertEqual(process.returncode, -signal.SIGKILL)
+                    self.assertIs(signal.getsignal(signum), signal.default_int_handler)
+                finally:
+                    signal.signal(signum, previous)
+                    if process is not None:
+                        with process:
+                            if process.poll() is None:
+                                os.killpg(process.pid, signal.SIGKILL)
+
+    def test_command_preserves_child_signal_mask(self):
+        code = "import signal; print(' '.join(str(n) for n in sorted(signal.pthread_sigmask(signal.SIG_BLOCK, []))))"
+        mask = sorted(signal.pthread_sigmask(signal.SIG_BLOCK, []))
+        output = runner.command([sys.executable, "-c", code], self.repo)[1]
+        self.assertEqual([int(value) for value in output.split()], mask)
 
     def test_build_compatibility_and_redaction(self):
         build = dict.fromkeys((

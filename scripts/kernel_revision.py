@@ -36,23 +36,46 @@ BUILD_SECRETS = re.compile(r"TOKEN|SECRET|PASSWORD|CREDENTIAL|PROXY", re.IGNOREC
 
 
 def command(args, cwd, *, env=None, data=None, check=True):
-    # A private process group lets interruption stop Cargo and its children together.
-    with subprocess.Popen(
-        args, cwd=cwd, env=env, stdin=subprocess.PIPE if data is not None else None,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-    ) as process:
-        try:
-            stdout, stderr = process.communicate(data)
-        except BaseException:
+    pending = waiting = False
+
+    def interrupt(*_):
+        nonlocal pending, waiting
+        pending = True
+        if waiting:
+            waiting = False
+            raise KeyboardInterrupt
+
+    previous = {}
+    try:
+        # Defer interruption until Popen transfers ownership of the process group.
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous[signum] = signal.signal(signum, interrupt)
+        with subprocess.Popen(
+            args, cwd=cwd, env=env, stdin=subprocess.PIPE if data is not None else None,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+        ) as process:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait()
-            raise
-        if check and process.returncode:
-            raise subprocess.CalledProcessError(process.returncode, args, stdout, stderr)
-        return process.returncode, stdout, stderr
+                waiting = True
+                if pending:
+                    raise KeyboardInterrupt
+                stdout, stderr = process.communicate(data)
+                waiting = False
+            except BaseException:
+                waiting = False
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+                raise
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    if pending:
+        raise KeyboardInterrupt
+    if check and process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, args, stdout, stderr)
+    return process.returncode, stdout, stderr
 
 
 def git(root, *args, data=None):
