@@ -5,149 +5,14 @@
 
 use super::*;
 
+#[path = "oracle.rs"]
+mod oracle;
+
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
 use crate::restoration_test_pattern::pattern_plane;
-
-fn scalar_skip_sum(
-    params: &PcWienerClassifyParams,
-    [cx, cy]: [isize; 2],
-    skip_grid: &[u8],
-    skip_w: usize,
-) -> u8 {
-    let blk_x0 = ((cx as usize) >> 6) << 6;
-    let blk_x1 = (blk_x0 + 63).min(params.block_end_x);
-    let mut sum = 0;
-    for dy in -1..5 {
-        let sy = ((cy + dy).clamp(
-            params.luma_stripe_start_y as isize,
-            params.luma_stripe_end_y as isize,
-        ) as usize)
-            .clamp(params.tile_start_y, params.tile_end_y)
-            >> 2;
-        for dx in -1..5 {
-            let sx = ((cx + dx).clamp(blk_x0 as isize, blk_x1 as isize) as usize) >> 2;
-            sum += skip_grid[sy * skip_w + sx];
-        }
-    }
-    sum
-}
-
-#[expect(clippy::too_many_arguments)]
-fn scalar_classify_cell<T: ReconSample>(
-    rows: &[&[T]],
-    origin: isize,
-    params: &PcWienerClassifyParams,
-    cx: isize,
-    cy: isize,
-    skip_grid: &[u8],
-    skip_w: usize,
-    subclasses: &[u8; PC_WIENER_LUT_CLASSES],
-) -> u8 {
-    let at = |x: isize, y: isize| -> i32 {
-        i32::from(rows[(y - origin) as usize][(x - origin) as usize].to_u16())
-    };
-    let mut f = [0i32; PC_WIENER_NUM_FEATURES];
-    for dy in -1..5isize {
-        for dx in -1..5isize {
-            let fx = (cx + dx).min(params.block_end_x as isize + 2);
-            let fy = cy + dy;
-            let c = at(fx, fy);
-            f[1] += (at(fx, fy - 1) + at(fx, fy + 1) - 2 * c).abs();
-            f[2] += (at(fx + 1, fy - 1) + at(fx - 1, fy + 1) - 2 * c).abs();
-            f[3] += (at(fx - 1, fy - 1) + at(fx + 1, fy + 1) - 2 * c).abs();
-        }
-    }
-    let scale_shift = u32::from(params.bit_depth.bits() - 8);
-    let offsets = qval_tx_skip_offsets(
-        params.base_q_idx,
-        i32::from(scalar_skip_sum(params, [cx, cy], skip_grid, skip_w))
-            * PC_WIENER_NORMALIZER[PC_WIENER_NUM_FEATURES],
-        params.bit_depth,
-    )
-    .unwrap();
-    let mut lut_input = 0usize;
-    for i in 0..PC_WIENER_NUM_FEATURES {
-        let nf = round2_i32(f[i] * PC_WIENER_NORMALIZER[i], scale_shift);
-        let q = (round2_signed_i32(nf + offsets[i], PC_WIENER_PREC_FEATURE).clamp(0, 255) >> 5)
-            as usize;
-        lut_input += q << (9 - 3 * i);
-    }
-    subclasses[usize::from(PC_WIENER_LUT_TO_CLASS[lut_input])]
-}
-
-fn scalar_filter_block<T: ReconSample>(
-    out: &mut [T],
-    params: &PcWienerFilter<'_>,
-    rows: &[&[T]],
-    col_off: usize,
-) {
-    const R: isize = PC_WIENER_FILTER_TAP_RADIUS as isize;
-    let filters = &PC_WIENER_FILTERS[params.filter_set_index];
-    let sub_cols = params.width.div_ceil(PC_WIENER_BLOCK_SIZE);
-    let max = i32::from(params.bit_depth.max_sample());
-    let at = |x: isize, y: isize| -> i32 {
-        i32::from(rows[(y + R) as usize][col_off + (x + R) as usize].to_u16())
-    };
-    for r in 0..params.height {
-        for c in 0..params.width {
-            let cls = usize::from(params.subclasses[(r / 4) * sub_cols + c / 4]);
-            let coeffs = &filters[cls];
-            let center = at(c as isize, r as isize);
-            let mut sum = (center << PC_WIENER_PREC_BITS) + center * coeffs[12];
-            for (&(dy, dx), &coeff) in PC_WIENER_CONFIG.iter().zip(coeffs) {
-                sum += (at(c as isize + dx, r as isize + dy)
-                    + at(c as isize - dx, r as isize - dy))
-                    * coeff;
-            }
-            let sample = round2_i32(sum, PC_WIENER_PREC_BITS).clamp(0, max) as u16;
-            out[r * params.output_stride + c] = T::try_from_u16(sample).unwrap();
-        }
-    }
-}
-
-fn classify_params(
-    w: usize,
-    h: usize,
-    bit_depth: BitDepth,
-    base_q_idx: u32,
-) -> PcWienerClassifyParams {
-    PcWienerClassifyParams {
-        x: 0,
-        y: 0,
-        bit_depth,
-        base_q_idx,
-        block_start_x: 0,
-        block_end_x: w + 8,
-        luma_stripe_start_y: 0,
-        luma_stripe_end_y: h + 8,
-        tile_start_y: 0,
-        tile_end_y: h + 8,
-    }
-}
-
-fn scalar_classify_grid<T: ReconSample>(
-    rows: &[&[T]],
-    params: &PcWienerClassifyParams,
-    (cols, height): (usize, usize),
-    skip: &[u8],
-    table: &[u8; PC_WIENER_LUT_CLASSES],
-) -> Vec<u8> {
-    let origin = -(PC_WIENER_CLASSIFY_READ_RADIUS as isize);
-    (0..cols * height)
-        .map(|i| {
-            scalar_classify_cell(
-                rows,
-                origin,
-                params,
-                (4 * (i % cols)) as isize,
-                (4 * (i / cols)) as isize,
-                skip,
-                cols + 4,
-                table,
-            )
-        })
-        .collect()
-}
+use oracle::{
+    classify_params, scalar_classify_grid, scalar_filter_block, scalar_skip_sum, skip_run,
+};
 
 fn check_classify_and_filter<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
     const R_CLS: usize = PC_WIENER_CLASSIFY_READ_RADIUS;
@@ -218,8 +83,27 @@ fn check_classify_and_filter<T: ReconSample + Eq + core::fmt::Debug>(depth: BitD
 #[test]
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_pc_wiener() {
-    time_pc_wiener::<u8>(BitDepth::Eight);
-    time_pc_wiener::<u16>(BitDepth::Ten);
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let backend = resolved.backend();
+    let fixture = Fixture {
+        workload_id: "",
+        descriptor: "",
+        input_fingerprint: 0,
+        requested_policy: policy.as_str(),
+        resolved_backend: resolved.name(),
+        implementation: "",
+        source: KernelSource::Composite,
+        production_dispatch: true,
+    };
+    for w in [16usize, 32, 64] {
+        let cells = w / PC_WIENER_BLOCK_SIZE;
+        let params = classify_params(w, w, BitDepth::Eight, 110);
+        let skip_stride = cells + 4;
+        let skip: Vec<u8> = (0..skip_stride * skip_stride)
+            .map(|i| (i & 1) as u8)
+            .collect();
+        time_skip_sums(backend, &params, cells, skip_stride, &skip, &fixture);
+    }
 }
 
 #[test]
@@ -319,11 +203,6 @@ fn kernel_timing_pc_wiener_rows() {
     }
 }
 
-fn skip_run(grid: &[u8], stride: usize, run: PcWienerTxSkipRun) -> &[u8] {
-    let start = run.row * stride + run.col;
-    &grid[start..start + run.len]
-}
-
 fn time_skip_sums(
     backend: SimdBackend,
     params: &PcWienerClassifyParams,
@@ -397,151 +276,6 @@ fn time_skip_sums(
             );
         }
     });
-}
-
-fn time_pc_wiener<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
-    const RC: usize = PC_WIENER_CLASSIFY_READ_RADIUS;
-    const RF: usize = PC_WIENER_FILTER_TAP_RADIUS;
-    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.backend();
-    let set = 0;
-    let table = pc_wiener_subclass_table(PC_WIENER_FULL_CLASSES, set).unwrap();
-    for w in [16usize, 32, 64] {
-        let cells = w / PC_WIENER_BLOCK_SIZE;
-        let dim = w + 2 * RC + 4;
-        let input = pattern_plane::<T>(dim, dim, depth, 3, 0x517c_c1b7_2722_0a95);
-        let rows: Vec<_> = input.chunks_exact(dim).collect();
-        let checked = CheckedRows::new_with(backend, &rows, depth).unwrap();
-        let sample_bytes = || input.iter().flat_map(|&s| s.to_u16().to_le_bytes());
-        let desc = |work: &str, extra: &str| {
-            format!(
-                r#"{{"version":1,"parity":true,"bit_depth":{},"storage_bits":{},"width":{w},"height":{w},"source_stride":{dim},"timed_work":"{work}"{extra}}}"#,
-                depth.bits(),
-                8 * size_of::<T>(),
-            )
-        };
-        let fixture = Fixture {
-            workload_id: "",
-            descriptor: "",
-            input_fingerprint: 0,
-            requested_policy: policy.as_str(),
-            resolved_backend: resolved.name(),
-            implementation: "",
-            source: KernelSource::Composite,
-            production_dispatch: true,
-        };
-        let q = 110;
-        let params = classify_params(w, w, depth, q);
-        let skip_stride = cells + 4;
-        let skip: Vec<u8> = (0..skip_stride * skip_stride)
-            .map(|i| (i & 1) as u8)
-            .collect();
-        if depth == BitDepth::Eight {
-            time_skip_sums(backend, &params, cells, skip_stride, &skip, &fixture);
-        }
-        let origin = -(RC as isize);
-        let classify = |(classes, scratch): &mut (Vec<u8>, PcWienerClassifyScratch)| {
-            pc_wiener_classify_grid_padded_classes_into_with(
-                backend,
-                &params,
-                cells,
-                cells,
-                (checked, 0, origin, origin),
-                |run| Ok(skip_run(&skip, skip_stride, run)),
-                table,
-                scratch,
-                classes,
-            )
-            .unwrap();
-        };
-        let label = format!("recon/pc_wiener_classify/{}bit/{w}x{w}", depth.bits());
-        let descriptor = desc(
-            "warm-classify",
-            &format!(
-                r#","quantizer":{q},"filter_set":{set},"source_origin":[{origin},{origin}],"skip_stride":{skip_stride}"#
-            ),
-        );
-        let mut state = (Vec::new(), PcWienerClassifyScratch::default());
-        classify(&mut state);
-        state.0.clear();
-        checked_case(
-            &label,
-            &Fixture {
-                workload_id: &label,
-                descriptor: &descriptor,
-                input_fingerprint: fingerprint(sample_bytes().chain(skip.iter().copied())),
-                implementation: "pc-wiener.classify",
-                ..fixture
-            },
-            &mut state,
-            classify,
-            |(classes, _), ()| {
-                assert_eq!(
-                    classes,
-                    &scalar_classify_grid(&rows, &params, (cells, cells), &skip, table)
-                );
-            },
-        );
-
-        let stride = w + 5;
-        let col = RC - RF;
-        let flt_rows = &rows[col..col + w + 2 * RF];
-        let checked = CheckedRows::new_with(backend, flt_rows, depth).unwrap();
-        let patterns: &[(&str, u8)] = if w == 64 {
-            &[("/fitting", 1), ("/one-wide-cell", 0)]
-        } else {
-            &[("", 0)]
-        };
-        for &(name, first) in patterns {
-            let classes: Vec<u8> = (0..cells * cells)
-                .map(|i| {
-                    if i % cells == 0 {
-                        first
-                    } else {
-                        1 + (i % 7) as u8
-                    }
-                })
-                .collect();
-            let params = PcWienerFilter {
-                width: w,
-                height: w,
-                output_stride: stride,
-                bit_depth: depth,
-                filter_set_index: set,
-                subclasses: &classes,
-            };
-            let label = format!("recon/pc_wiener_filter/{}bit/{w}x{w}{name}", depth.bits());
-            let descriptor = desc(
-                "filter",
-                &format!(
-                    r#","filter_set":{set},"source_offset":[{col},{col}],"output_stride":{stride},"guard":7,"pixels_per_call":{}"#,
-                    w * w
-                ),
-            );
-            let hash = fingerprint(sample_bytes().chain(classes.iter().copied()));
-            let guard = T::try_from_u16(7).unwrap();
-            checked_case(
-                &label,
-                &Fixture {
-                    workload_id: &label,
-                    descriptor: &descriptor,
-                    input_fingerprint: hash,
-                    implementation: "pc-wiener.filter",
-                    ..fixture
-                },
-                &mut vec![guard; stride * w],
-                |out| {
-                    pc_wiener_filter_block_padded_with(backend, out, &params, (checked, col))
-                        .unwrap();
-                },
-                |out, ()| {
-                    let mut expected = vec![guard; stride * w];
-                    scalar_filter_block(&mut expected, &params, flt_rows, col);
-                    assert_eq!(out, &expected);
-                },
-            );
-        }
-    }
 }
 
 #[test]

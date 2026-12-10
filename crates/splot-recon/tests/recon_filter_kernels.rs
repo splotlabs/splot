@@ -22,6 +22,15 @@ mod intra_ibp_dc_oracle;
 #[path = "recon_filter_kernels/mhccp.rs"]
 mod mhccp;
 
+#[path = "recon_filter_kernels/pc_wiener.rs"]
+mod pc_wiener;
+
+#[path = "../src/pc_wiener/oracle.rs"]
+mod pc_wiener_oracle;
+
+#[path = "../src/restoration_test_pattern.rs"]
+mod restoration_test_pattern;
+
 #[path = "recon_filter_kernels/workspace.rs"]
 mod workspace;
 
@@ -359,4 +368,6 @@ fn reconstruction_filters() {
     workspace::run::<u16>(host, BitDepth::Ten);
     workspace::clipped::<u8>(host, BitDepth::Eight);
     workspace::clipped::<u16>(host, BitDepth::Ten);
+    pc_wiener::run::<u8>(host, BitDepth::Eight);
+    pc_wiener::run::<u16>(host, BitDepth::Ten);
 }
