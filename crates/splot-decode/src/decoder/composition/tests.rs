@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
+
+mod registered_atlas;
 use splot_core::headers::atlas_segment::AtlasMultistreamSegment;
 use splot_core::simd::{SimdPolicy, resolve_backend};
 use splot_recon::{AtlasSample, ReconSample};
@@ -861,40 +863,50 @@ fn filtered_clipping_chroma_shifts_and_cross_depth_alpha_match_full_segment_poli
     }
 }
 
-#[test]
-fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
+const ATLAS_ALPHA_8: &[u8] = include_bytes!(
+    "../../../../../tests/conformance/vectors/valid/syn-atlas-alpha-paired-8bit.obu"
+);
+const ATLAS_SIDE_BY_SIDE_10: &[u8] = include_bytes!(
+    "../../../../../tests/conformance/vectors/valid/syn-atlas-multistream-side-by-side-10bit.obu"
+);
+
+fn decode_atlas_fixture(bytes: &[u8], policy: SimdPolicy) -> Vec<Picture> {
     use splot_core::stream_reader::TemporalUnitReader;
     use splot_parallel::ThreadCount;
-    let stream8 = include_bytes!(
-        "../../../../../tests/conformance/vectors/valid/syn-atlas-alpha-paired-8bit.obu"
-    );
-    let stream10 = include_bytes!(
-        "../../../../../tests/conformance/vectors/valid/syn-atlas-multistream-side-by-side-10bit.obu"
-    );
-    let decode = |bytes: &[u8]| -> Vec<Picture> {
-        let mut decoder = crate::Decoder::new(
-            crate::DecoderSettings::default().with_threads(ThreadCount::from(1usize)),
-        )
-        .unwrap();
-        let mut units = TemporalUnitReader::new(bytes);
-        let mut pics = Vec::new();
-        let mut pts = 0i64;
-        while let Some(unit) = units.next_temporal_unit().unwrap() {
-            let props = crate::DataProps::default().with_pts(pts);
-            pts += 1;
-            let _ = decoder.send_data(unit.bytes, props).unwrap();
-            while let Some(p) = decoder.get_picture().unwrap() {
-                pics.push(p);
+
+    let mut decoder = crate::Decoder::new(
+        crate::DecoderSettings::default()
+            .with_threads(ThreadCount::from(1usize))
+            .with_simd_policy(policy),
+    )
+    .unwrap();
+    let mut units = TemporalUnitReader::new(bytes);
+    let mut pictures = Vec::new();
+    let mut pts = 0i64;
+    while let Some(unit) = units.next_temporal_unit().unwrap() {
+        let props = crate::DataProps::default().with_pts(pts);
+        pts += 1;
+        loop {
+            let status = decoder.send_data(unit.bytes, props).unwrap();
+            while let Some(picture) = decoder.get_picture().unwrap() {
+                pictures.push(picture);
+            }
+            if status != crate::SendStatus::Full {
+                break;
             }
         }
-        decoder.drain();
-        while let Some(p) = decoder.get_picture().unwrap() {
-            pics.push(p);
-        }
-        pics
-    };
-    let pics8 = decode(stream8);
-    let pics10 = decode(stream10);
+    }
+    decoder.drain();
+    while let Some(picture) = decoder.get_picture().unwrap() {
+        pictures.push(picture);
+    }
+    pictures
+}
+
+#[test]
+fn compositor_filter_changes_limits_and_reconfiguration_stay_bounded() {
+    let pics8 = decode_atlas_fixture(ATLAS_ALPHA_8, SimdPolicy::Auto);
+    let pics10 = decode_atlas_fixture(ATLAS_SIDE_BY_SIDE_10, SimdPolicy::Auto);
     let layout8 = pics8[0]
         .atlas_associations()
         .iter()
@@ -1106,31 +1118,7 @@ fn spline36_downscale_antialiasing_and_fractional_oracle_match_reference() {
 
 #[test]
 fn prepare_filtered_releases_oversized_canvas_when_transient_plan_memory_exceeds_limit() {
-    use splot_core::stream_reader::TemporalUnitReader;
-    use splot_parallel::ThreadCount;
-    let stream8 = include_bytes!(
-        "../../../../../tests/conformance/vectors/valid/syn-atlas-alpha-paired-8bit.obu"
-    );
-    let mut decoder = crate::Decoder::new(
-        crate::DecoderSettings::default().with_threads(ThreadCount::from(1usize)),
-    )
-    .unwrap();
-    let mut units = TemporalUnitReader::new(stream8.as_slice());
-    let mut pics = Vec::new();
-    let mut pts = 0i64;
-    while let Some(unit) = units.next_temporal_unit().unwrap() {
-        let _ = decoder
-            .send_data(unit.bytes, crate::DataProps::default().with_pts(pts))
-            .unwrap();
-        pts += 1;
-        while let Some(p) = decoder.get_picture().unwrap() {
-            pics.push(p);
-        }
-    }
-    decoder.drain();
-    while let Some(p) = decoder.get_picture().unwrap() {
-        pics.push(p);
-    }
+    let pics = decode_atlas_fixture(ATLAS_ALPHA_8, SimdPolicy::Auto);
     let layout = pics[0]
         .atlas_associations()
         .iter()
