@@ -121,6 +121,8 @@ def counter_summary(sides, rows, pairs, repeats):
         if "N" in record or "2N" in record:
             count = record["calls"]
             check_calls(count)
+            if row["unit"] == CPU_UNIT and row["calls"] != count:
+                raise ValueError("The hardware and CPU time measurements must use the same fixed call count.")
             if (first_count is not None and count != first_count
                     or record["order"] not in (["N", "2N"], ["2N", "N"])):
                 raise ValueError("The fixed-work counter call count or order changed.")

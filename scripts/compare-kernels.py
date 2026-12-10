@@ -249,25 +249,34 @@ def parse_args():
 
 
 def run_comparison(args):
+    binaries = [args.before.resolve(), args.after.resolve()]
+    outputs = [p.resolve() for p in (args.raw_file, args.host_file) if p]
+    if len(set(outputs)) != len(outputs) or any(p in binaries for p in outputs):
+        raise ValueError("Use separate paths for raw data, host data and both input binaries.")
     with ExitStack() as files:
         def reserve(path):
             return files.enter_context(path.open("x", encoding="utf-8")) if path else None
 
         stream = reserve(args.raw_file)
-        host_output = reserve(args.host_file)
+        try:
+            host_output = reserve(args.host_file)
+        except BaseException:
+            if stream:
+                try:
+                    if os.path.samestat(os.fstat(stream.fileno()), args.raw_file.lstat()):
+                        args.raw_file.unlink()
+                except FileNotFoundError:
+                    pass
+            raise
         metadata = {}
         try:
-            return measure_comparison(args, stream, metadata)
+            return measure_comparison(args, binaries, stream, metadata)
         finally:
             if host_output:
                 print(json.dumps(metadata, indent=2), file=host_output)
 
 
-def measure_comparison(args, stream, metadata):
-    binaries = [args.before.resolve(), args.after.resolve()]
-    outputs = [p.resolve() for p in (args.raw_file, args.host_file) if p]
-    if len(set(outputs)) != len(outputs) or any(p in binaries for p in outputs):
-        raise ValueError("Use separate paths for raw data, host data and both input binaries.")
+def measure_comparison(args, binaries, stream, metadata):
     backends = [args.before_backend, args.after_backend]
     host, pin, collector, setup = setup_host(args, binaries)
     metadata.update(host)
@@ -320,10 +329,10 @@ def measure_comparison(args, stream, metadata):
                     name = fixture.identity["workload_id"] if exact else fixture.selector
                     samples = {name: dict(value=value, total_N=totals["N"], total_2N=totals["2N"],
                                           calls=calls, fixed_order=list(totals))}
+                run = dict(repeat=repeat + 1, round=pair + 1, position=position, side=SIDES[side], unit=unit)
                 for name, sample in samples.items():
                     row = dict(schema_version=1, case=name, selector=fixture.selector if exact else name,
-                               contract=fixture.identity, same_implementation=same, unit=unit,
-                               repeat=repeat + 1, round=pair + 1, position=position, side=SIDES[side], **sample)
+                               contract=fixture.identity, same_implementation=same, **run, **sample)
                     if not exact:
                         row["reported_backends"] = sorted(fixture.observed_backends)
                     if want_hw:
@@ -331,12 +340,16 @@ def measure_comparison(args, stream, metadata):
                     observations.append(row)
                     if stream:
                         print(json.dumps(row, allow_nan=False), file=stream, flush=True)
-                    if args.raw:
-                        legacy_raw = dict(binary=str(fixture.binary), requested_backend=fixture.backend,
-                                          per_call={name: row["value"]}, total_N=None, total_2N=None)
-                        if unit != WALL_UNIT:
-                            legacy_raw.update(total_N={name: row["total_N"]}, total_2N={name: row["total_2N"]})
-                        print(json.dumps({**row, **legacy_raw}), file=sys.stderr)
+                if args.raw:
+                    raw = dict(row if exact else run, binary=str(fixture.binary), requested_backend=fixture.backend,
+                               per_call={name: sample["value"] for name, sample in samples.items()},
+                               total_N=None, total_2N=None)
+                    if not exact:
+                        raw.update(reported_backends=sorted(fixture.observed_backends), calls=None)
+                    if unit != WALL_UNIT:
+                        raw.update(calls=calls, total_N={name: sample["total_N"] for name, sample in samples.items()},
+                                   total_2N={name: sample["total_2N"] for name, sample in samples.items()})
+                    print(json.dumps(raw, allow_nan=False), file=sys.stderr)
     if "linux" in host:
         metadata["activity"] = kernel_linux.activity_end(host["linux"], start)
         print(json.dumps(metadata["activity"]), file=sys.stderr)
@@ -375,10 +388,12 @@ def main():
               f"  paired median {result['change_pct']:+.2f}%  range {result['range_pct']}")
         if result['aa_noise_pct'] is not None:
             print(f"A/A absolute p90 {result['aa_noise_pct']:.2f}%  range {result['aa_range_pct']}")
-        for suffix, label in (("per_block", "ns/block"), ("per_pixel", "ns/pixel"), ("mpx_s", "Mpx/s"),
-                              ("per_sample", "ns/sample"), ("per_coefficient", "ns/coefficient")):
-            if "before_" + suffix in result:
-                print(f"{label}  before {result['before_' + suffix]:.3g}  after {result['after_' + suffix]:.3g}")
+        for work in ("block", "pixel", "sample", "coefficient"):
+            if f"before_per_{work}" in result:
+                label = result["unit"].replace("call", work)
+                print(f"{label}  before {result[f'before_per_{work}']:.3g}  after {result[f'after_per_{work}']:.3g}")
+        if "before_mpx_s" in result:
+            print(f"Mpx/s  before {result['before_mpx_s']:.3g}  after {result['after_mpx_s']:.3g}")
         if args.best_case and "before_p10" in result:
             print(f"p10  before {result['before_p10']:.2f}  after {result['after_p10']:.2f}"
                   f"  minimum  before {result['before_min']:.2f}  after {result['after_min']:.2f}")

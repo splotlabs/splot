@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 import copy
+from contextlib import redirect_stdout
+import io
 import importlib.util
 import json
 import os
@@ -10,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from kernel_stats import CPU_UNIT, MAX_CALLS, SIDES, comparable, fixed_value, order, summarize
 
@@ -41,6 +44,10 @@ def observations(values, pairs=6, repeats=2):
 class PairedTimingTests(unittest.TestCase):
     def stats(self, values, pairs=6, repeats=2):
         return summarize(observations(values, pairs, repeats), True, pairs, repeats)[0]
+
+    def test_control_rounds_cover_all_six_orders(self):
+        expected = {(0, 1, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0), (0, 2, 1), (1, 0, 2)}
+        self.assertEqual({order(i, True) for i in range(6)}, expected)
 
     def test_gain_loss_and_work_units(self):
         for value, verdict in [(80, "gain"), (120, "loss"), (100, "inconclusive")]:
@@ -177,6 +184,12 @@ class PairedTimingTests(unittest.TestCase):
         self.assertEqual(counters["status"], "unavailable")
         self.assertEqual(counters["instructions_per_call"]["before"], 100)
         self.assertNotIn("ipc", counters)
+        cpu_rows = copy.deepcopy(rows)
+        for row in cpu_rows:
+            row.update(unit=CPU_UNIT, calls=128, total_N=200_000_000, total_2N=328_000_000,
+                       fixed_order=["N", "2N"], value=1_000_000)
+        with self.assertRaisesRegex(ValueError, "same fixed call count"):
+            summarize(cpu_rows, True, 6, 2)
         rows[0]["hardware"]["N"]["raw"] = "5000 instructions retired"
         with self.assertRaisesRegex(ValueError, "counter output"):
             summarize(rows, True, 6, 2)
@@ -192,6 +205,54 @@ class PairedTimingTests(unittest.TestCase):
 
 
 class ExactCommandTests(unittest.TestCase):
+    def test_both_outputs_must_be_available_before_measurement(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            raw = folder / "raw.jsonl"
+            host = folder / "host.json"
+            host.write_text("existing")
+            cmd = [sys.executable, runner.__file__, folder / "binary", folder / "binary",
+                   "--test", "unused", "--case", "unused", "--raw-file", raw, "--host-file"]
+            for second in (host, raw):
+                result = subprocess.run([*cmd, second], text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(raw.exists())
+                self.assertEqual(host.read_text(), "existing")
+
+    def test_legacy_raw_groups_labels_but_jsonl_keeps_each_observation(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            fixture = folder / "fixture"
+            fixture.write_text("#!/usr/bin/env python3\n"
+                               "print('test family ... backend neon')\n"
+                               "for label in ['job/1', 'job/2']:\n"
+                               "    print(label, '100.00 ns/call', '[98, 102]', '64 calls/batch', sep=chr(9))\n")
+            fixture.chmod(0o700)
+            raw = folder / "raw.jsonl"
+            cmd = [sys.executable, runner.__file__, fixture, fixture, "--test", "family", "--pairs", "2",
+                   "--case", "job/", "--raw", "--raw-file", raw]
+            result = subprocess.run(cmd, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            grouped = [json.loads(line) for line in result.stderr.splitlines() if '"per_call"' in line]
+            self.assertEqual(len(grouped), 4)
+            self.assertTrue(all(r["per_call"] == {"job/1": 100, "job/2": 100} for r in grouped))
+            self.assertTrue(all(r["calls"] is None and r["reported_backends"] == ["neon"] for r in grouped))
+            self.assertEqual(len(raw.read_text().splitlines()), 8)
+
+    def test_cpu_derived_units_in_command_output(self):
+        rows = observations(lambda *_: 100, pairs=2, repeats=1)
+        for row in rows:
+            row.update(unit=CPU_UNIT, calls=128, total_N=200_000_000, total_2N=328_000_000,
+                       fixed_order=["N", "2N"], value=1_000_000)
+        argv = ["compare", "a", "b", "--test", "test", "--before-case", "a", "--after-case", "b",
+                "--control", "--pairs", "2", "--cpu-time"]
+        output = io.StringIO()
+        with patch.object(sys, "argv", argv), patch.object(runner, "run_comparison", return_value=rows), redirect_stdout(output):
+            runner.main()
+        self.assertIn("CPU ns/pixel ", output.getvalue())
+        self.assertIn("CPU ns/block ", output.getvalue())
+        self.assertNotIn("Mpx/s", output.getvalue())
+
     def test_output_must_be_new_even_when_it_links_to_an_input(self):
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
