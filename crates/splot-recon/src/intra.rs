@@ -155,7 +155,7 @@ pub(crate) fn palette_kernel(
     kernels: KernelSelection,
     len: usize,
 ) -> PredictionKernel {
-    PredictionKernel::select(backend, kernels, len.is_multiple_of(64))
+    PredictionKernel::select(backend, kernels, len > 128 && len.is_multiple_of(64))
 }
 
 #[inline]
