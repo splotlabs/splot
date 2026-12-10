@@ -12,13 +12,13 @@ mod oracle;
 pub(super) mod tables;
 
 pub(super) fn check_derivatives() {
-    // AV2 § 9.2 Dr_Intra_Derivative, serialized as little-endian i32 values.
     let values = tables::DR_INTRA_DERIVATIVE
         .into_iter()
         .flat_map(|x| i32::from(x).to_le_bytes());
     assert_eq!(
         super::kernel_timing::fingerprint(values),
-        0xe308_1a25_69ae_a2b2
+        0xe308_1a25_69ae_a2b2,
+        "AV2 § 9.2 Dr_Intra_Derivative"
     );
 }
 
@@ -192,14 +192,14 @@ pub(super) fn blocks<T: ReconSample>(
     input: &[T],
 ) {
     check_derivatives();
-    // AV2 § 7.13.2.8 Dr_Interp_Filter, serialized as little-endian i32 values.
     let taps = tables::DR_INTERP_FILTER
         .into_iter()
         .flatten()
         .flat_map(i32::to_le_bytes);
     assert_eq!(
         super::kernel_timing::fingerprint(taps),
-        0x8fa9_a0e0_200c_9c9d
+        0x8fa9_a0e0_200c_9c9d,
+        "AV2 § 7.13.2.8 Dr_Interp_Filter"
     );
     let w = size.width();
     let shape = (depth, size, w);
