@@ -65,9 +65,12 @@ fn run_paeth<O: IntraLaneSample>(
     output: &mut [O],
     stride_samples: usize,
 ) {
-    let backend = match paeth_kernel(backend, kernels, size) {
+    let kernel = paeth_kernel(backend, kernels, size);
+    #[cfg(not(target_arch = "x86_64"))]
+    let PredictionKernel::Generic(backend) = kernel;
+    #[cfg(target_arch = "x86_64")]
+    let backend = match kernel {
         PredictionKernel::Generic(backend) => backend,
-        #[cfg(target_arch = "x86_64")]
         PredictionKernel::Wide(wide) => {
             return O::wide_paeth(wide)(size, (left, above, top_left), output, stride_samples);
         }

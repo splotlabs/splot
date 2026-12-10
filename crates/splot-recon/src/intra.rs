@@ -167,9 +167,12 @@ fn run_palette<P: PaletteSample>(
     map: &[u8],
     output: &mut [P],
 ) -> u8 {
-    let backend = match palette_kernel(backend, kernels, map.len()) {
+    let kernel = palette_kernel(backend, kernels, map.len());
+    #[cfg(not(target_arch = "x86_64"))]
+    let PredictionKernel::Generic(backend) = kernel;
+    #[cfg(target_arch = "x86_64")]
+    let backend = match kernel {
         PredictionKernel::Generic(backend) => backend,
-        #[cfg(target_arch = "x86_64")]
         PredictionKernel::Wide(wide) => return P::wide_palette(wide)(low, high, map, output),
     };
     splot_core::with_simd!(backend, simd => palette_lanes(simd, low, high, map, output))

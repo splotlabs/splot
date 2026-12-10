@@ -18,12 +18,15 @@ fn case<T: ReconSample, R: PartialEq + core::fmt::Debug>(
     (expected, result): (&[u16], R),
     run: impl FnMut(&mut [T]) -> R,
 ) {
+    #[cfg(not(target_arch = "x86_64"))]
+    let PredictionKernel::Generic(backend) = kernel;
+    #[cfg(not(target_arch = "x86_64"))]
+    let (path, source) = ("fearless", KernelSource::generic(backend.kind().as_str()));
+    #[cfg(target_arch = "x86_64")]
     let (path, source) = match kernel {
-        PredictionKernel::Generic(backend) => (
-            "fearless",
-            KernelSource::GenericSimd(backend.kind().as_str()),
-        ),
-        #[cfg(target_arch = "x86_64")]
+        PredictionKernel::Generic(backend) => {
+            ("fearless", KernelSource::generic(backend.kind().as_str()))
+        }
         PredictionKernel::Wide(_) => ("wide-table", KernelSource::NativeSimd("avx512")),
     };
     let operation = label.split('/').nth(1).unwrap();
