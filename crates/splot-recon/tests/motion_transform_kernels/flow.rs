@@ -116,10 +116,8 @@ fn packed((policy, resolved): Selection, depth: BitDepth, words: &[u16]) {
         let (body, source) = if early {
             if byte_input && isa == "avx2" {
                 ("byte-sad", KernelSource::NativeSimd(isa))
-            } else if isa == "fallback" {
-                ("lane-sad", KernelSource::Scalar)
             } else {
-                ("lane-sad", KernelSource::GenericSimd(isa))
+                ("lane-sad", KernelSource::generic(isa))
             }
         } else if cfg!(target_arch = "x86_64") {
             ("row-pairs-solve", KernelSource::Composite)

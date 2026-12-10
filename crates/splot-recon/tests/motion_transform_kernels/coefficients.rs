@@ -120,11 +120,7 @@ fn run_case<const N: usize>(
         requested_policy: policy.as_str(),
         resolved_backend: resolved.name(),
         implementation: &implementation,
-        source: if isa == "fallback" {
-            KernelSource::Scalar
-        } else {
-            KernelSource::GenericSimd(isa)
-        },
+        source: KernelSource::generic(isa),
         production_dispatch: true,
     };
     checked_case(

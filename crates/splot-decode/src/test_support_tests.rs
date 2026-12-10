@@ -190,16 +190,6 @@ pub(crate) fn minimal_intra_sequence_and_core() -> (
     (seq, core)
 }
 
-pub(crate) fn generic_source(
-    isa: splot_core::simd::SelectedBackend,
-) -> crate::kernel_timing::KernelSource<'static> {
-    use crate::kernel_timing::KernelSource;
-    match isa {
-        splot_core::simd::SelectedBackend::Fallback => KernelSource::Scalar,
-        _ => KernelSource::GenericSimd(isa.as_str()),
-    }
-}
-
 /// Checks the mutable output of one decoder workload with the method used by its measured call.
 pub(crate) fn check_kernel<S: ?Sized, R>(
     label: &str,

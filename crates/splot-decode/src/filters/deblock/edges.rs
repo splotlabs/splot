@@ -1113,7 +1113,7 @@ fn measure_decisions<S: Simd, const PLANE: usize, const PASS: usize>(
     ),
     count: usize,
 ) {
-    use crate::kernel_timing::fingerprint;
+    use crate::kernel_timing::{KernelSource, fingerprint};
     use std::hint::black_box;
 
     let plane = if PLANE == 0 { "luma" } else { "chroma" };
@@ -1184,7 +1184,7 @@ fn measure_decisions<S: Simd, const PLANE: usize, const PASS: usize>(
         ),
         (
             &id,
-            crate::test_support::generic_source(resolved.backend().kind()),
+            KernelSource::generic(resolved.backend().kind().as_str()),
             false,
         ),
         &mut (),

@@ -49,7 +49,7 @@ fn workloads<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBackend), 
             let (route, source) = match kernel {
                 BawpKernel::Generic(simd) => (
                     format!("bawp.fearless.{}", simd.kind()),
-                    KernelSource::GenericSimd(simd.kind().as_str()),
+                    KernelSource::generic(simd.kind().as_str()),
                 ),
                 #[cfg(target_arch = "x86_64")]
                 BawpKernel::Avx2(_, kind) => {

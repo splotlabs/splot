@@ -789,7 +789,7 @@ fn kernel_timing_ccso() {
                             if reset_only {
                                 KernelSource::Control
                             } else {
-                                crate::test_support::generic_source(backend.kind())
+                                KernelSource::generic(backend.kind().as_str())
                             },
                             !reset_only,
                         ),

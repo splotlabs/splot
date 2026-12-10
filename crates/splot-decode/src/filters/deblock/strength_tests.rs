@@ -111,7 +111,7 @@ fn lane_strengths_keep_to_15_bits() {
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_strengths() {
-    use crate::kernel_timing::fingerprint;
+    use crate::kernel_timing::{KernelSource, fingerprint};
     use std::hint::black_box;
 
     fn cases<S: Simd>(simd: S, depth: BitDepth, resolved: splot_core::simd::ResolvedBackend) {
@@ -166,7 +166,7 @@ fn kernel_timing_strengths() {
                     ),
                     (
                         &id,
-                        crate::test_support::generic_source(resolved.backend().kind()),
+                        KernelSource::generic(resolved.backend().kind().as_str()),
                         false,
                     ),
                     &mut strengths,

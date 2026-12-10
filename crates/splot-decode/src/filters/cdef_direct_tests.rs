@@ -908,7 +908,7 @@ fn segment_path_matches_per_block_path_on(spread: usize) {
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_flat() {
-    use crate::kernel_timing::fingerprint;
+    use crate::kernel_timing::{KernelSource, fingerprint};
     use std::hint::black_box;
 
     fn window<T: ReconSample>(frame: &CurrentFrameWorkspace<T>, depth: &str, pattern: &str) {
@@ -933,7 +933,7 @@ fn kernel_timing_flat() {
             ),
             (
                 &id,
-                crate::test_support::generic_source(backend.kind()),
+                KernelSource::generic(backend.kind().as_str()),
                 true,
             ),
             &mut (),
@@ -975,7 +975,7 @@ fn measure_padded_flat<
 >(
     layout: &str,
 ) {
-    use crate::kernel_timing::fingerprint;
+    use crate::kernel_timing::{KernelSource, fingerprint};
     use std::hint::black_box;
 
     let resolved = crate::kernel_backend::selected_backend();
@@ -1012,7 +1012,7 @@ fn measure_padded_flat<
             fingerprint(pad.iter().flat_map(|x| x.to_le_bytes())),
             (
                 &id,
-                crate::test_support::generic_source(backend.kind()),
+                KernelSource::generic(backend.kind().as_str()),
                 true,
             ),
             &mut (),
@@ -1025,7 +1025,7 @@ fn measure_padded_flat<
 #[test]
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_chroma_gather() {
-    use crate::kernel_timing::fingerprint;
+    use crate::kernel_timing::{KernelSource, fingerprint};
     use std::hint::black_box;
 
     fn gather<T: ReconSample>(max: u16) {
@@ -1057,7 +1057,7 @@ fn kernel_timing_chroma_gather() {
                 ),
                 (
                     &id,
-                    crate::test_support::generic_source(backend.kind()),
+                    KernelSource::generic(backend.kind().as_str()),
                     true,
                 ),
                 &mut pad,
