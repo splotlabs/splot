@@ -98,8 +98,8 @@ jobs:
           core=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
           while IFS=$'\t' read -r test wide; do
             workload=${wide%/*}
-            python3 scripts/compare-kernels.py "$bin" "$bin" --suite splot_recon --test "$test" \
+            taskset -c "$core" python3 scripts/compare-kernels.py "$bin" "$bin" --suite splot_recon --test "$test" \
               --before-case "$workload/generic" --before-backend avx2 --after-case "$wide" --after-backend avx512 \
-              --pairs "$PAIRS" --repeats 2 --control --cpu "$core" \
+              --pairs "$PAIRS" --repeats 2 --control \
               --raw-file "$RUNNER_TEMP/${workload//\//_}.jsonl"
           done < "$RUNNER_TEMP/wide-cases"
