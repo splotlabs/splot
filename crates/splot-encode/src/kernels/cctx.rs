@@ -70,7 +70,7 @@ pub(super) fn stats_baseline_generic(u: &[i32], v: &[i32]) -> [i64; 3] {
 
 #[cfg(test)]
 pub(super) fn stats_implementation(count: usize) -> &'static str {
-    if cfg!(target_arch = "x86_64") && baseline_has_avx2() && count >= LANES {
+    if baseline_has_avx2() && count >= LANES {
         if count.is_multiple_of(LANES) {
             "encoder-cctx-stats-avx2"
         } else {
@@ -84,9 +84,13 @@ pub(super) fn stats_implementation(count: usize) -> &'static str {
 #[cfg(test)]
 fn baseline_has_avx2() -> bool {
     #[cfg(target_arch = "x86_64")]
-    return Level::baseline().as_avx2().is_some();
+    {
+        Level::baseline().as_avx2().is_some()
+    }
     #[cfg(not(target_arch = "x86_64"))]
-    false
+    {
+        false
+    }
 }
 
 /// [`stats_scalar`] of whole eight-lane chunks.
@@ -238,7 +242,9 @@ mod tests {
             v in prop::collection::vec(-40_000i32..5_000_000, 0..70),
             rotation in 0..6usize,
         ) {
-            prop_assert_eq!(stats_scalar(&u, &v), stats_simd(&u, &v));
+            let expected = stats_scalar(&u, &v);
+            prop_assert_eq!(stats_simd(&u, &v), expected);
+            prop_assert_eq!(stats_baseline_generic(&u, &v), expected);
             let len = u.len().min(v.len());
             let (mut su, mut sv) = (u[..len].to_vec(), v[..len].to_vec());
             let (mut vu, mut vv) = (su.clone(), sv.clone());
