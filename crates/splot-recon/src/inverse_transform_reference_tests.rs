@@ -72,7 +72,7 @@ fn pass(params: &InverseTransform2d, src: &[i32], out: &mut [i32], column: bool)
             inverse_identity_transform(src, scale, shift, column, params.bit_depth, out).unwrap();
         }
         InverseTransform2dDim::Kernel(kind) => {
-            inverse_transform_1d(src, kind, shift, column, params.bit_depth, out).unwrap()
+            inverse_transform_1d(src, kind, shift, column, params.bit_depth, out).unwrap();
         }
     }
 }
