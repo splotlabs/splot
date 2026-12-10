@@ -25,6 +25,45 @@ enum BawpKernel {
     Avx2(fearless_simd::Avx2, BawpByteRows),
 }
 
+// Bind the ISA token and native geometry before applying the row kernel.
+macro_rules! with_bawp_kernel {
+    ($kernel:expr, $apply:ident => $body:expr) => {
+        match $kernel {
+            BawpKernel::Generic(backend) => splot_core::with_simd!(backend, simd => {
+                let $apply = |rows: &mut [_], geometry, model| -> $crate::Result<()> {
+                    apply_bawp_simd(simd, rows, geometry, model);
+                    Ok(())
+                };
+                $body
+            }),
+            #[cfg(target_arch = "x86_64")]
+            BawpKernel::Avx2(token, kind) => {
+                let $apply = |rows: &mut [_], (stride, width), (alpha, beta, _)| {
+                    apply_bawp_avx2(token, kind, rows, (stride, width), (alpha, beta))
+                };
+                $body
+            }
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn apply_bawp_avx2<T: ReconSample>(
+    token: fearless_simd::Avx2,
+    kind: BawpByteRows,
+    rows: &mut [T],
+    (stride, width): (usize, usize),
+    (alpha, beta): (i16, i32),
+) -> Result<()> {
+    let bytes = T::u8_slice_mut(rows).ok_or(ReconError::SampleTypeUnsupportedBitDepth {
+        sample_type: T::TYPE_NAME,
+        bit_depth: crate::BitDepth::Eight,
+    })?;
+    bawp_u8_avx2(token, bytes, stride, (width, kind), alpha, beta);
+    Ok(())
+}
+
 impl BawpKernel {
     #[inline]
     fn select<T: ReconSample>(backend: SimdBackend, width: usize, height: usize, max: i32) -> Self {
@@ -55,23 +94,7 @@ impl BawpKernel {
         (stride, width): (usize, usize),
         (alpha, beta, max): (i16, i32, i32),
     ) -> Result<()> {
-        let backend = match self {
-            Self::Generic(backend) => backend,
-            #[cfg(target_arch = "x86_64")]
-            Self::Avx2(token, kind) => {
-                let bytes =
-                    T::u8_slice_mut(rows).ok_or(ReconError::SampleTypeUnsupportedBitDepth {
-                        sample_type: T::TYPE_NAME,
-                        bit_depth: crate::BitDepth::Eight,
-                    })?;
-                bawp_u8_avx2(token, bytes, stride, (width, kind), alpha, beta);
-                return Ok(());
-            }
-        };
-        splot_core::with_simd!(backend, simd => {
-            apply_bawp_simd(simd, rows, (stride, width), (alpha, beta, max));
-        });
-        Ok(())
+        with_bawp_kernel!(self, apply => apply(rows, (stride, width), (alpha, beta, max)))
     }
 }
 

@@ -4,7 +4,7 @@
 use std::hint::black_box;
 
 #[cfg(target_arch = "x86_64")]
-use super::{BawpByteRows, bawp_u8_avx2};
+use super::{BawpByteRows, apply_bawp_avx2};
 use super::{BawpKernel, ReconSample, apply_bawp_simd};
 use crate::BitDepth;
 use crate::kernel_backend::policy_and_backend;
@@ -84,13 +84,19 @@ fn workloads<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBackend), 
             production_dispatch: false,
         };
         let span = (height - 1) * stride + width;
-        let mut generic_label = workload.clone();
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = &mut generic_label;
-        match BawpKernel::select::<T>(backend, width, height, max) {
-            BawpKernel::Generic(_) => {}
+        let generic_only = BawpKernel::Generic(backend);
+        let selected = BawpKernel::select::<T>(backend, width, height, max);
+        let measure = |label: &str, kernel, fixture: &Fixture<'_>| {
+            with_bawp_kernel!(kernel, apply => {
+                check(label, fixture, [&original, &expected], span, |rows| {
+                    apply(rows, (stride, width), (alpha, beta, max)).unwrap();
+                });
+            });
+        };
+        match selected {
+            BawpKernel::Generic(_) => measure(&workload, generic_only, &generic),
             #[cfg(target_arch = "x86_64")]
-            BawpKernel::Avx2(token, kind) => {
+            BawpKernel::Avx2(_, kind) => {
                 let implementation = match kind {
                     BawpByteRows::Four => "bawp.packed4.avx2",
                     BawpByteRows::Eight => "bawp.packed8.avx2",
@@ -101,18 +107,10 @@ fn workloads<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBackend), 
                     source: KernelSource::NativeSimd("avx2"),
                     ..generic
                 };
-                let inputs = [&original, &expected].map(|samples| T::u8_slice(samples).unwrap());
-                check(&workload, &native, inputs, span, |rows| {
-                    bawp_u8_avx2(token, rows, stride, (width, kind), alpha, beta);
-                });
-                generic_label.push_str("/generic");
+                measure(&workload, selected, &native);
+                measure(&format!("{workload}/generic"), generic_only, &generic);
             }
         }
-        splot_core::with_simd!(backend, simd => {
-            check(&generic_label, &generic, [&original, &expected], span, |rows| {
-                apply_bawp_simd(simd, rows, (stride, width), (alpha, beta, max));
-            });
-        });
     }
 }
 
