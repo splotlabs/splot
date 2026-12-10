@@ -202,7 +202,7 @@ fn transpose_4x4<S: Simd>(simd: S, [r0, r1, r2, r3]: [i32x4<S>; 4]) -> [i32x4<S>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::inverse_transform::{
         inverse_identity_transform, inverse_transform_1d, inverse_walsh_hadamard,
@@ -270,7 +270,7 @@ mod tests {
         }
     }
 
-    fn reference_transform_2d(
+    pub(crate) fn reference_transform_2d(
         p: &InverseTransform2d,
         dequant: &[i32],
         residual: &mut [i32],

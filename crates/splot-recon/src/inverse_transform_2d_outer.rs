@@ -773,3 +773,7 @@ mod tests {
 #[cfg(test)]
 #[path = "inverse_transform_2d_outer_add_tests.rs"]
 mod add_tests;
+
+#[cfg(test)]
+#[path = "inverse_transform_2d_outer_kernel_tests.rs"]
+mod kernel_tests;

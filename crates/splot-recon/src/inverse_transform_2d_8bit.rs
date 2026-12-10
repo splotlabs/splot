@@ -1544,3 +1544,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "inverse_transform_2d_8bit/tests/registered.rs"]
+mod registered;

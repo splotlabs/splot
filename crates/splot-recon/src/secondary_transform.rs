@@ -984,3 +984,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "secondary_transform_small_tests.rs"]
+mod small_kernel_tests;
