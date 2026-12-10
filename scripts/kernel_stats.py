@@ -3,9 +3,10 @@
 
 """Validate paired kernel observations and summarize complete rounds."""
 
-import json
 import math
 from statistics import median
+
+from kernel_provenance import dump
 
 from kernel_records import validate_identity
 
@@ -42,21 +43,27 @@ def fixed_value(total_n, total_2n, calls, unit):
     return delta / calls
 
 
+WORKLOAD_FIELDS = ("workload_id", "input_fingerprint", "descriptor")
+
+
+def workload_identity(row):
+    return tuple(dump(row.get(field)) for field in WORKLOAD_FIELDS)
+
+
 def comparable(before, after):
-    for key in ("workload_id", "input_fingerprint", "descriptor"):
-        left = json.dumps(before.get(key), sort_keys=True, allow_nan=False)
-        right = json.dumps(after.get(key), sort_keys=True, allow_nan=False)
+    for key, left, right in zip(WORKLOAD_FIELDS, workload_identity(before), workload_identity(after)):
         if not before.get(key) or left != right:
             raise ValueError(f"The two fixtures differ or lack {key}.")
+
+
+def implementation_source(row):
+    return row["implementation"], row.get("implementation_kind", "unknown"), row.get("implementation_isa")
 
 
 def same_implementation(before, after):
     """Compare implementation identities after the workload and binary match."""
     implementation = before["implementation"]
-    if implementation in (None, "unknown") or implementation != after["implementation"]:
-        return False
-    if (before.get("implementation_kind", "unknown") != after.get("implementation_kind", "unknown")
-            or before.get("implementation_isa") != after.get("implementation_isa")):
+    if implementation in (None, "unknown") or implementation_source(before) != implementation_source(after):
         return False
     if before["production_dispatch"] != after["production_dispatch"]:
         return False
@@ -227,9 +234,9 @@ def summarize(records, control, pairs, repeats):
         unit = before["unit"]
         for side in sides:
             reference = side[0] if side[0]["side"] != "control" else before
-            expected = json.dumps(reference["contract"], allow_nan=False, sort_keys=True)
+            expected = dump(reference["contract"])
             for row in side:
-                observed = json.dumps(row["contract"], allow_nan=False, sort_keys=True)
+                observed = dump(row["contract"])
                 if (observed != expected or row["selector"] != reference["selector"]
                         or row["unit"] != unit or row["same_implementation"] != before["same_implementation"]):
                     raise ValueError("Fixture identity or unit changed during a comparison.")

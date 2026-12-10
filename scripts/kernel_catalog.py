@@ -3,14 +3,15 @@
 
 """Save or read native kernel discovery records with build provenance."""
 
-import hashlib
-import json
 import os
 import platform
 import re
 import subprocess
 import sys
 
+from pathlib import Path
+
+from kernel_provenance import dump, file_digest, load
 from kernel_records import validate_identity
 
 
@@ -56,10 +57,7 @@ def producer(root, profile):
 def snapshot(root, source, binaries, rows):
     if clean_revision(root) != source["revision"]:
         raise ValueError("The source revision changed during discovery. Repeat the command.")
-    digests = {}
-    for suite, binary in binaries.items():
-        with open(binary, "rb") as stream:
-            digests[suite] = hashlib.file_digest(stream, "sha256").hexdigest()
+    digests = {suite: file_digest(Path(binary)) for suite, binary in binaries.items()}
     return {"version": 1, "producer": {**source, "binaries": digests}, "cases": rows}
 
 
@@ -70,7 +68,7 @@ def read_catalogs(paths, suites):
         try:
             if not path.is_file():
                 raise ValueError("Use a regular catalog file.")
-            catalog = json.loads(path.read_text(encoding="utf-8"))
+            catalog = load(path.read_bytes())
             source = catalog["producer"]
             if (type(catalog["version"]) is not int or catalog["version"] != 1
                     or not isinstance(catalog["cases"], list)
@@ -87,14 +85,14 @@ def read_catalogs(paths, suites):
             if revision is not None and revision != source["revision"]:
                 raise ValueError("Use catalogs from the same source revision.")
             revision = source["revision"]
+            origin = {key: source[key] for key in ("revision", "target", "cpu", "profile", "rustc")}
             for row in catalog["cases"]:
                 validate_identity(row)
                 if row["mode"] != "list" or row["suite"] not in source["binaries"]:
                     raise ValueError("Expected a discovery record with a producer binary.")
                 binary = source["binaries"][row["suite"]]
-                origin = {key: source[key] for key in ("revision", "target", "cpu", "profile", "rustc")}
                 result = {**row, "producer": {**origin, "binary_sha256": binary}}
-                identity = json.dumps(result, sort_keys=True, allow_nan=False)
+                identity = dump(result)
                 if identity not in seen:
                     seen.add(identity)
                     yield result

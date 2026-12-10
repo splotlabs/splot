@@ -3,12 +3,12 @@
 
 """Select exact fixtures from the common kernel workload manifest."""
 
-import json
 import statistics
 import tomllib
 from typing import NamedTuple
 
 from kernel_records import source_name
+from kernel_stats import implementation_source, workload_identity
 
 
 class Case(NamedTuple):
@@ -65,29 +65,33 @@ def alternative_groups(rows, case="", exact=False):
     groups = {}
     for row in rows:
         descriptor = row["descriptor"]
-        if (row["implementation"] in ("unknown", "copy-only")
+        implementation, kind, _ = implementation_source(row)
+        if (implementation in ("unknown", "copy-only") or kind == "control"
                 or not row["workload_id"] or not row["input_fingerprint"]
                 or not descriptor or descriptor.get("parity") is not True):
             continue
-        key = (row["suite"], row["workload_id"],
-               json.dumps(descriptor, sort_keys=True, allow_nan=False),
-               row["input_fingerprint"])
+        key = (row["suite"], *workload_identity(row))
         groups.setdefault(key, []).append(row)
-    for (suite, workload, _, fingerprint), group in sorted(groups.items()):
+    for (suite, *_), group in sorted(groups.items()):
         if not any(row["selector"] == case if exact else case in row["selector"] for row in group):
             continue
-        if len({row["implementation"] for row in group}) < 2:
+        if len({implementation_source(row) for row in group}) < 2:
             continue
         fields = ("implementation", "selector", "test", "requested_policy", "resolved_backend",
                   "production_dispatch")
         options = sorted(group, key=lambda row: tuple(row[field] for field in fields))
+        alternatives = []
+        for row in options:
+            _, kind, isa = implementation_source(row)
+            result = {field: row[field] for field in fields}
+            result.update(implementation_kind=kind, implementation_isa=isa)
+            if "producer" in row:
+                result["producer"] = row["producer"]
+            alternatives.append(result)
         yield {
             "suite": suite,
-            "workload_id": workload,
-            "descriptor": group[0]["descriptor"],
-            "input_fingerprint": fingerprint,
-            "alternatives": [{field: row[field] for field in (*fields, "producer") if field in row}
-                             for row in options],
+            **{field: group[0][field] for field in ("workload_id", "descriptor", "input_fingerprint")},
+            "alternatives": alternatives,
         }
 
 
@@ -101,7 +105,7 @@ def text_alternatives(group):
 
             boundary += "\t" + text_producer(row["producer"])
         lines.append(
-            f"  {row['implementation']}\t{row['selector']}\t{row['test']}\t"
+            f"  {row['implementation']}\t{source_name(row)}\t{row['selector']}\t{row['test']}\t"
             f"{row['resolved_backend']}\t{boundary}"
         )
     return "\n".join(lines)

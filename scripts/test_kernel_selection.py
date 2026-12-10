@@ -72,6 +72,7 @@ class KernelAlternativesTest(unittest.TestCase):
             catalog_case("changed-input", "other", input_fingerprint="fnv1a64:0000000000000001"),
             catalog_case("no-parity", "other", descriptor={"version": 1, "parity": False}),
             catalog_case("copy", "copy-only"),
+            catalog_case("reset", "different-reset-id", implementation_kind="control"),
             catalog_case("unknown", "unknown"),
         ]
         group, = alternative_groups(rows, "target", exact=True)
@@ -86,6 +87,21 @@ class KernelAlternativesTest(unittest.TestCase):
     def test_aliases_do_not_establish_an_alternative(self):
         rows = [catalog_case("a", "same"), catalog_case("b", "same", production_dispatch=True)]
         self.assertEqual(list(alternative_groups(rows)), [])
+
+    def test_v2_body_identity_distinguishes_isa_and_kind(self):
+        rows = [
+            catalog_case("avx2", "generic-name", implementation_kind="generic-simd",
+                         implementation_isa="avx2", resolved_backend="avx2"),
+            catalog_case("neon", "generic-name", implementation_kind="generic-simd",
+                         implementation_isa="neon"),
+            catalog_case("oracle", "generic-name", implementation_kind="reference"),
+        ]
+        group, = alternative_groups(rows)
+        self.assertEqual(
+            [(row["implementation_kind"], row["implementation_isa"]) for row in group["alternatives"]],
+            [("generic-simd", "avx2"), ("generic-simd", "neon"), ("reference", None)],
+        )
+        self.assertIn("generic-simd (avx2)", text_alternatives(group))
 
     def test_cli_discovers_siblings_before_filtering(self):
         main = runpy.run_path(str(ROOT / "scripts/kernel-suite.py"))["main"]

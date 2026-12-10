@@ -27,13 +27,15 @@ class KernelCatalogTest(unittest.TestCase):
             "target": target, "cpu": [cpu], "revision": revision, "profile": "release",
             "rustc": "rustc 1.100.0", "binaries": {"splot_recon": "b" * 64},
         }
-        case = catalog_case(selector, implementation, resolved_backend=target.split("-", 1)[0])
+        isa = "neon" if target.startswith("aarch64") else "avx2"
+        case = catalog_case(selector, implementation, resolved_backend=isa,
+                            implementation_kind="generic-simd", implementation_isa=isa)
         path.write_text(json.dumps({"version": 1, "producer": source, "cases": [case]}))
         return path
 
     def test_offline_alternatives_preserve_native_origins(self):
-        x86 = self.save("x86.json", "x86_64-unknown-linux-gnu", "Intel", "x86-avx2", "linux")
-        arm = self.save("arm.json", "aarch64-apple-darwin", "Apple", "arm-neon", "mac")
+        x86 = self.save("x86.json", "x86_64-unknown-linux-gnu", "Intel", "same-id", "linux")
+        arm = self.save("arm.json", "aarch64-apple-darwin", "Apple", "same-id", "mac")
         main = runpy.run_path(str(ROOT / "scripts/kernel-suite.py"))["main"]
         args = ["kernel-suite.py", "list", "--catalog", str(x86), "--catalog", str(arm),
                 "--catalog", str(arm), "--alternatives", "--case", "linux", "--json"]
@@ -43,8 +45,9 @@ class KernelCatalogTest(unittest.TestCase):
             main()
         group = json.loads(stream.getvalue())
         self.assertEqual(
-            [(row["selector"], row["producer"]["target"]) for row in group["alternatives"]],
-            [("mac", "aarch64-apple-darwin"), ("linux", "x86_64-unknown-linux-gnu")],
+            [(row["selector"], row["implementation_isa"], row["producer"]["target"])
+             for row in group["alternatives"]],
+            [("linux", "avx2", "x86_64-unknown-linux-gnu"), ("mac", "neon", "aarch64-apple-darwin")],
         )
 
     def test_rejects_mixed_revisions_and_bad_origin(self):

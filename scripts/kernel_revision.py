@@ -23,6 +23,7 @@ import sys
 import tempfile
 import tomllib
 
+from kernel_provenance import dump, file_digest, load
 from kernel_records import source_name
 
 
@@ -97,28 +98,6 @@ def resolve(root, revision):
 
 def digest(value):
     return hashlib.sha256(value).hexdigest()
-
-
-def file_digest(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def dump(value):
-    return json.dumps(value, allow_nan=False, sort_keys=True)
-
-
-def load(text):
-    def pairs(fields):
-        value = dict(fields)
-        if len(value) != len(fields):
-            raise ValueError("JSON object contains duplicate fields.")
-        return value
-
-    def constant(name):
-        raise ValueError(f"Invalid JSON number {name}.")
-
-    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
 
 
 def write_json(path, value):
