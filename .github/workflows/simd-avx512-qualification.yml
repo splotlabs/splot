@@ -74,13 +74,20 @@ jobs:
           os.sched_setaffinity(0, {cpu})
           if os.sched_getaffinity(0) != {cpu}:
               raise SystemExit('The process CPU affinity differs from the selected CPU.')
-          models, features = cpu_info({str(cpu)})
+          models, _ = cpu_info({str(cpu)})
+          root = pathlib.Path.cwd()
+          probe = comparisons[0][0]
+          env = {**os.environ, 'SPLOT_SIMD': 'auto', 'SPLOT_KERNEL_JSON': '1',
+                 'SPLOT_KERNEL': probe, 'SPLOT_KERNEL_EXACT': '1'}
+          row, = cli.run_suite(str(binary), suite, suites[suite], env, root, 'list')
+          auto_backend = row['resolved_backend']
           out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'kernel-pairs'
           out.mkdir()
           with binary.open('rb') as exe:
               digest = hashlib.file_digest(exe, 'sha256').hexdigest()
           manifest = dict(revision=revision, profile='release', floor=floor,
                           suite=suite, binary_sha256=digest, cpu=cpu, cpu_model=models,
+                          auto_backend=auto_backend,
                           comparisons=comparisons)
           (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
           print(json.dumps(manifest), flush=True)
@@ -88,8 +95,8 @@ jobs:
           completed = 0
           for i, (before, before_policy, after, after_policy) in enumerate(comparisons, 1):
               print(f'{i}. {before} ({before_policy}) to {after} ({after_policy})', flush=True)
-              if 'avx512' in (before_policy, after_policy) and 'avx512f' not in features:
-                  print('This CPU does not support AVX-512F.', flush=True)
+              if 'avx512' in (before_policy, after_policy) and auto_backend != 'avx512':
+                  print(f'AVX-512 policy unavailable. Auto selected {auto_backend}.', flush=True)
                   continue
               command = [sys.executable, 'scripts/compare-kernels.py', '--suite', suite,
                          '--test', suites[suite], '--before-case', before, '--after-case', after,
