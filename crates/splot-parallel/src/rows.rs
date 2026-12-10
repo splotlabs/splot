@@ -729,17 +729,17 @@ impl<W: FrameWork + Clone> Core<W> {
         let epoch = self.wait.epoch.0.load(Ordering::Acquire);
         let done = frame.done();
         drop(frame);
-        let mut wake = done;
         if done {
             self.change(|live| {
                 let finished = live.iter().take_while(|frame| frame.done()).count();
                 live.drain(..finished);
             });
-        } else if self.wait.epoch.0.load(Ordering::Acquire) != epoch {
-            wake = true;
-        }
-        if wake {
             fence(Ordering::SeqCst);
+            self.wait.wake_driver();
+            return;
+        }
+        fence(Ordering::SeqCst);
+        if self.wait.epoch.0.load(Ordering::SeqCst) != epoch {
             self.wait.wake_driver();
         }
     }
