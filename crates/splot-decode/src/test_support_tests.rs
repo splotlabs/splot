@@ -189,3 +189,41 @@ pub(crate) fn minimal_intra_sequence_and_core() -> (
     .unwrap();
     (seq, core)
 }
+
+pub(crate) fn generic_source(
+    isa: splot_core::simd::SelectedBackend,
+) -> crate::kernel_timing::KernelSource<'static> {
+    use crate::kernel_timing::KernelSource;
+    match isa {
+        splot_core::simd::SelectedBackend::Fallback => KernelSource::Scalar,
+        _ => KernelSource::GenericSimd(isa.as_str()),
+    }
+}
+
+/// Checks the mutable output of one decoder workload with the method used by its measured call.
+pub(crate) fn check_kernel<S: ?Sized, R>(
+    label: &str,
+    descriptor: &str,
+    input_fingerprint: u64,
+    (implementation, source, production_dispatch): (
+        &str,
+        crate::kernel_timing::KernelSource<'_>,
+        bool,
+    ),
+    state: &mut S,
+    run: impl FnMut(&mut S) -> R,
+    check: impl FnOnce(&S, R),
+) {
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let fixture = crate::kernel_timing::Fixture {
+        workload_id: label,
+        descriptor,
+        input_fingerprint,
+        requested_policy: policy.as_str(),
+        resolved_backend: resolved.name(),
+        implementation,
+        source,
+        production_dispatch,
+    };
+    crate::kernel_timing::checked_case(label, &fixture, state, run, check);
+}
