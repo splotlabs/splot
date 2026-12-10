@@ -369,7 +369,6 @@ pub(crate) mod row_fixture {
             _ => ("word-generic", isa, KernelSource::generic(isa)),
         };
         let work = fixture.workload_id;
-        // Keep the destination length known through the timing barrier.
         let mut output = [expected[0]; N];
         let check = |out: &[u8; N], wrote: bool| {
             assert!(wrote);
@@ -416,7 +415,6 @@ pub(crate) mod row_fixture {
         #[cfg(not(target_arch = "aarch64"))]
         let run = |out: &mut [u8; N]| {
             let rows = word_rows();
-            // The backend is already selected. The group can check its token internally.
             filter_run_groups::<F, _, _, WINDOW, REACH>(
                 backend,
                 rows.window,
