@@ -360,6 +360,85 @@ impl TileCdfSubset {
                 (is_inter, IsInter),
                 (tx_size_sqr, TxSizeSqr)
             ),
+            TileCdfSelector::SegIdExtFlag { ctx } => {
+                read_cdf!(
+                    tile.seg_id_ext_flag(),
+                    TileCdfArray::SegIdExtFlag,
+                    (ctx, Ctx)
+                )
+            }
+            TileCdfSelector::SegmentId { ctx, ext } => read_cdf!(
+                if ext {
+                    tile.segment_id_ext()
+                } else {
+                    tile.segment_id()
+                },
+                TileCdfArray::SegmentId,
+                (ctx, Ctx)
+            ),
+            TileCdfSelector::SegmentIdPredicted { ctx } => read_cdf!(
+                tile.segment_id_predicted(),
+                TileCdfArray::SegmentIdPredicted,
+                (ctx, Ctx)
+            ),
+            TileCdfSelector::IsWarp { ctx } => {
+                read_cdf!(rows.is_warp(), TileCdfArray::IsWarp, (ctx, Ctx))
+            }
+            TileCdfSelector::WarpMv => read_row(symbols, rows.warp_mv()),
+            TileCdfSelector::WarpIdx { ctx } => {
+                read_cdf!(rows.warp_idx(), TileCdfArray::WarpIdx, (ctx, Ctx))
+            }
+            TileCdfSelector::WarpWithMvd => read_row(symbols, rows.warp_with_mvd()),
+            TileCdfSelector::WarpPrecision { block_size } => read_cdf!(
+                rows.warp_precision(),
+                TileCdfArray::WarpPrecision,
+                (block_size, BlockSize)
+            ),
+            TileCdfSelector::WarpDeltaParamLow { index_type } => read_cdf!(
+                rows.warp_delta_param_low(),
+                TileCdfArray::WarpDeltaParamLow,
+                (index_type, IndexType)
+            ),
+            TileCdfSelector::WarpDeltaParamHigh { index_type } => read_cdf!(
+                rows.warp_delta_param_high(),
+                TileCdfArray::WarpDeltaParamHigh,
+                (index_type, IndexType)
+            ),
+            TileCdfSelector::WarpDeltaParamSign => read_row(symbols, rows.warp_delta_param_sign()),
+            TileCdfSelector::WarpInterIntra { bsize_group } => read_cdf!(
+                rows.warp_inter_intra(),
+                TileCdfArray::WarpInterIntra,
+                (bsize_group, BsizeGroup)
+            ),
+            TileCdfSelector::WedgeInterIntra => read_row(symbols, rows.wedge_inter_intra()),
+            TileCdfSelector::WedgeQuad => read_row(symbols, rows.wedge_quad()),
+            TileCdfSelector::WedgeAngle { quad } => {
+                read_cdf!(rows.wedge_angle(), TileCdfArray::WedgeAngle, (quad, Quad))
+            }
+            TileCdfSelector::WedgeDist1 => read_row(symbols, rows.wedge_dist1()),
+            TileCdfSelector::WedgeDist2 => read_row(symbols, rows.wedge_dist2()),
+            TileCdfSelector::IdentityRowY { ctx } => {
+                read_cdf!(
+                    rows.identity_row_y(),
+                    TileCdfArray::IdentityRowY,
+                    (ctx, Ctx)
+                )
+            }
+            TileCdfSelector::UseWienerNs => read_row(symbols, rows.use_wiener_ns()),
+            TileCdfSelector::UsePcWiener => read_row(symbols, rows.use_pc_wiener()),
+            TileCdfSelector::FlexRestorationType { tool, plane } => read_cdf!(
+                rows.flex_restoration_type(),
+                TileCdfArray::FlexRestorationType,
+                (tool, Tool),
+                (plane, Plane)
+            ),
+            TileCdfSelector::WienerNsLength { plane_ctx } => read_cdf!(
+                rows.wiener_ns_length(),
+                TileCdfArray::WienerNsLength,
+                (plane_ctx, PlaneCtx)
+            ),
+            TileCdfSelector::WienerNsUvSym => read_row(symbols, rows.wiener_ns_uv_sym()),
+            TileCdfSelector::WienerNsBase => read_row(symbols, rows.wiener_ns_base()),
             selector => {
                 return self
                     .read_block_symbol_trace(selector, symbols)

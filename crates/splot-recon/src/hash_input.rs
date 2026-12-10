@@ -16,6 +16,16 @@ const SHA256_DIGEST_BYTES: usize = 32;
 const BYTE_STREAM_ID: &str = "av2-output-samples-v1";
 const VARIANT_ID: &str = "raw_intermediate_output";
 
+macro_rules! with_hash_simd {
+    ($simd:ident => $body:expr) => {
+        if let Some(backend) = crate::auto_backend() {
+            splot_core::with_simd!(backend, $simd => $body)
+        } else {
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), $simd => $body)
+        }
+    };
+}
+
 /// Repository-owned decoded-frame hash digest.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct DecodedFrameHash([u8; SHA256_DIGEST_BYTES]);
@@ -110,11 +120,29 @@ impl<'a, T: ReconSample> DecodedFrameHashInput<'a, T> {
     pub fn compute_hash(&self) -> DecodedFrameHash {
         let mut hasher = Sha256::new();
         let bit_depth = self.frame.bit_depth();
-        for plane in self.planes() {
-            for row in plane.visible_rows() {
-                for_each_sample_byte_chunk(bit_depth, row, |bytes| hasher.update(bytes));
+        if bit_depth == BitDepth::Eight && T::u8_slice(&[]).is_some() {
+            for plane in self.planes() {
+                for row in plane.visible_rows() {
+                    if let Some(bytes) = T::u8_slice(row) {
+                        hasher.update(bytes);
+                    }
+                }
             }
+            return DecodedFrameHash(hasher.finalize().into());
         }
+        with_hash_simd!(simd => {
+            let bytes_per_sample = bytes_per_sample(bit_depth);
+            let mut chunk = [0u8; 4096];
+            for plane in self.planes() {
+                for row in plane.visible_rows() {
+                    for samples in row.chunks(chunk.len() / bytes_per_sample) {
+                        let filled = &mut chunk[..samples.len() * bytes_per_sample];
+                        fill_sample_bytes_simd(simd, bit_depth, samples, filled);
+                        hasher.update(filled);
+                    }
+                }
+            }
+        });
         DecodedFrameHash(hasher.finalize().into())
     }
 
@@ -170,46 +198,36 @@ pub fn write_visible_plane<T: ReconSample, W: Write + ?Sized>(
     let bytes_per_sample = bytes_per_sample(bit_depth);
     let mut batch = [0u8; 16 * 1024];
     let mut filled = 0;
-    for row in plane.visible_rows() {
-        for samples in row.chunks(batch.len() / bytes_per_sample) {
-            let len = samples.len() * bytes_per_sample;
-            if filled + len > batch.len() {
-                writer.write_all(&batch[..filled])?;
-                filled = 0;
+    if bit_depth == BitDepth::Eight && T::u8_slice(&[]).is_some() {
+        for row in plane.visible_rows() {
+            let Some(bytes) = T::u8_slice(row) else {
+                continue;
+            };
+            for chunk in bytes.chunks(batch.len()) {
+                if filled + chunk.len() > batch.len() {
+                    writer.write_all(&batch[..filled])?;
+                    filled = 0;
+                }
+                batch[filled..filled + chunk.len()].copy_from_slice(chunk); // splot-copy-ok: batch 8-bit plane rows for output writer
+                filled += chunk.len();
             }
-            fill_sample_bytes(bit_depth, samples, &mut batch[filled..filled + len]);
-            filled += len;
         }
+        return writer.write_all(&batch[..filled]);
     }
-    writer.write_all(&batch[..filled])
-}
-
-fn fill_sample_bytes<T: ReconSample>(bit_depth: BitDepth, row: &[T], row_bytes: &mut [u8]) {
-    fill_sample_bytes_with_backend(crate::auto_backend(), bit_depth, row, row_bytes);
-}
-
-fn fill_sample_bytes_with_backend<T: ReconSample>(
-    backend: Option<splot_core::simd::SimdBackend>,
-    bit_depth: BitDepth,
-    row: &[T],
-    row_bytes: &mut [u8],
-) {
-    if bit_depth == BitDepth::Eight
-        && let Some(u8_row) = T::u8_slice(row)
-    {
-        let len = u8_row.len().min(row_bytes.len());
-        row_bytes[..len].copy_from_slice(&u8_row[..len]); // splot-copy-ok: serialize 8-bit samples into output byte stream
-        return;
-    }
-    if let Some(backend) = backend {
-        splot_core::with_simd!(backend, simd => {
-            fill_sample_bytes_simd(simd, bit_depth, row, row_bytes);
-        });
-    } else {
-        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-            fill_sample_bytes_simd(simd, bit_depth, row, row_bytes);
-        });
-    }
+    with_hash_simd!(simd => {
+        for row in plane.visible_rows() {
+            for samples in row.chunks(batch.len() / bytes_per_sample) {
+                let len = samples.len() * bytes_per_sample;
+                if filled + len > batch.len() {
+                    writer.write_all(&batch[..filled])?;
+                    filled = 0;
+                }
+                fill_sample_bytes_simd(simd, bit_depth, samples, &mut batch[filled..filled + len]);
+                filled += len;
+            }
+        }
+        writer.write_all(&batch[..filled])
+    })
 }
 
 #[inline]
@@ -284,11 +302,13 @@ pub fn for_each_sample_byte_chunk<T: ReconSample>(
     }
     let bytes_per_sample = bytes_per_sample(bit_depth);
     let mut chunk = [0u8; CHUNK_BYTES];
-    for samples in samples.chunks(chunk.len() / bytes_per_sample) {
-        let filled = &mut chunk[..samples.len() * bytes_per_sample];
-        fill_sample_bytes(bit_depth, samples, filled);
-        update(filled);
-    }
+    with_hash_simd!(simd => {
+        for samples in samples.chunks(chunk.len() / bytes_per_sample) {
+            let filled = &mut chunk[..samples.len() * bytes_per_sample];
+            fill_sample_bytes_simd(simd, bit_depth, samples, filled);
+            update(filled);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -600,13 +620,23 @@ mod tests {
                     };
                     for backend in [crate::auto_backend(), None] {
                         let mut got = vec![0xaa; words.len() * bytes_per_sample(depth)];
-                        fill_sample_bytes_with_backend(backend, depth, &words, &mut got);
+                        if let Some(backend) = backend {
+                            splot_core::with_simd!(backend, simd => {
+                                fill_sample_bytes_simd(simd, depth, &words, &mut got);
+                            });
+                        } else {
+                            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                                fill_sample_bytes_simd(simd, depth, &words, &mut got);
+                            });
+                        }
                         assert_eq!(got, want, "{depth:?} len={len}");
                     }
                     if depth == BitDepth::Eight {
                         let bytes: Vec<u8> = words.iter().map(|&v| v as u8).collect();
-                        let mut got = vec![0xaa; len];
-                        fill_sample_bytes(BitDepth::Eight, &bytes, &mut got);
+                        let mut got = Vec::new();
+                        for_each_sample_byte_chunk(BitDepth::Eight, &bytes, |chunk| {
+                            got.extend(chunk.iter().copied());
+                        });
                         assert_eq!(got, bytes);
                     }
                 }
