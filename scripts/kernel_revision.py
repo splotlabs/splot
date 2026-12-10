@@ -184,7 +184,7 @@ def check_snapshot_links(snapshot):
                 raise ValueError(f"Link {link.relative_to(snapshot)} must point to a file or directory in the snapshot.")
 
 
-def dirty_snapshot(root, destination, session_directories, excluded_reports):
+def dirty_snapshot(root, destination, out, excluded_reports):
     if resolve(root, "HEAD") != resolve(destination, "HEAD"):
         raise ValueError("HEAD changed before the snapshot. Repeat the command.")
     patch = git(root, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "HEAD")
@@ -195,7 +195,7 @@ def dirty_snapshot(root, destination, session_directories, excluded_reports):
     for name in filter(None, untracked):
         path = Path(os.fsdecode(name))
         source = root / path
-        if any(source.is_relative_to(directory) for directory in session_directories):
+        if source.is_relative_to(out):
             continue
         if source.name in REPORT_FILES:
             if source.parent not in reports:
@@ -691,8 +691,12 @@ def comparison_flags(args):
 def compare(args, root, test, build_command, executables):
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "splot/kernel-suite"
     cache = cache.resolve()
-    if args.dirty and cache.is_relative_to(root.resolve()):
-        raise ValueError("Set XDG_CACHE_HOME to a directory outside the source checkout for --dirty.")
+    temporary_parent = Path(tempfile.gettempdir()).resolve()
+    if args.dirty:
+        checkout_root = root.resolve()
+        for variable, directory in (("XDG_CACHE_HOME", cache), ("TMPDIR", temporary_parent)):
+            if directory.is_relative_to(checkout_root):
+                raise ValueError(f"Set {variable} to a directory outside the source checkout for --dirty.")
     out = args.out.resolve()
     out.mkdir(parents=True, mode=0o700)
     # An empty directory marks the report before the first file can reach the source snapshot.
@@ -704,9 +708,9 @@ def compare(args, root, test, build_command, executables):
     rows = []
     replay = "Resolve the setup error before you repeat the command.\n"
     raw = b""
-    with tempfile.TemporaryDirectory(prefix="splot-kernel-") as directory, \
+    with tempfile.TemporaryDirectory(prefix="splot-kernel-", dir=temporary_parent) as directory, \
             (out / "diagnostics.log").open("w", encoding="utf-8") as diagnostics:
-        temporary = Path(directory).resolve()
+        temporary = Path(directory)
         temporary_raw = temporary / "raw.jsonl"
         portable = Portable(root, cache, out, temporary)
         stage = "setup"
@@ -747,7 +751,7 @@ def compare(args, root, test, build_command, executables):
                     if dirty:
                         excluded = []
                         try:
-                            fingerprint = dirty_snapshot(root, source, (out, temporary), excluded)
+                            fingerprint = dirty_snapshot(root, source, out, excluded)
                         finally:
                             for path in excluded:
                                 diagnostics.write(portable.text(f"Excluded reserved report file {path}.\n"))

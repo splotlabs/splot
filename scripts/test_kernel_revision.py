@@ -42,7 +42,7 @@ class KernelRevisionTest(unittest.TestCase):
         for name in ("first", "second"):
             destination = self.root / name
             runner.checkout(self.repo, destination, self.revision)
-            fingerprint.append(runner.dirty_snapshot(self.repo, destination, (self.root / "report",), []))
+            fingerprint.append(runner.dirty_snapshot(self.repo, destination, self.root / "report", []))
             self.assertEqual((destination / "tracked").read_text(), "working\n")
             self.assertEqual((destination / "untracked").read_text(), "new fixture\n")
             if name == "first":
@@ -70,7 +70,7 @@ class KernelRevisionTest(unittest.TestCase):
         def snapshot(name):
             destination = self.root / name
             runner.checkout(self.repo, destination, self.revision)
-            return runner.dirty_snapshot(self.repo, destination, (self.root / "report",), [])
+            return runner.dirty_snapshot(self.repo, destination, self.root / "report", [])
 
         first = snapshot("first")
         (self.repo / "tracked").write_text("different")
@@ -92,7 +92,7 @@ class KernelRevisionTest(unittest.TestCase):
         def snapshot(name):
             destination = self.root / name
             runner.checkout(self.repo, destination, self.revision)
-            fingerprint = runner.dirty_snapshot(self.repo, destination, (self.root / "new-report",), [])
+            fingerprint = runner.dirty_snapshot(self.repo, destination, self.root / "new-report", [])
             self.assertEqual((destination / "results" / "user-file").read_text(), "local input")
             self.assertFalse((destination / "results" / "diagnostics.log").exists())
             return fingerprint
@@ -103,9 +103,8 @@ class KernelRevisionTest(unittest.TestCase):
         self.assertEqual(before, snapshot("after"))
 
     def test_dirty_compare_uses_canonical_tmpdir_and_lists_reserved_files(self):
-        actual = self.repo / "actual"
+        actual = self.root / "actual"
         actual.mkdir()
-        (actual / "input").write_text("Keep input beside temporary files")
         alias = self.root / "alias"
         alias.symlink_to(actual, target_is_directory=True)
         previous = self.repo / "previous"
@@ -122,7 +121,6 @@ class KernelRevisionTest(unittest.TestCase):
         def build(source, *rest):
             if source.name == "after":
                 self.assertEqual(source, source.resolve())
-                self.assertEqual([item.name for item in (source / "actual").iterdir()], ["input"])
                 self.assertEqual((source / "previous" / "input").read_text(), "Keep this file")
                 self.assertFalse((source / "previous" / "summary.md").exists())
                 raise KeyboardInterrupt
@@ -139,29 +137,36 @@ class KernelRevisionTest(unittest.TestCase):
         self.assertIn("Excluded reserved report file previous/summary.md",
                       (out / "diagnostics.log").read_text())
 
-    def test_compare_rejects_an_in_checkout_cache_only_for_dirty_runs(self):
-        cache_home = self.repo / "cache-home"
-        cache_home.mkdir()
-        alias = self.root / "cache-alias"
-        alias.symlink_to(cache_home, target_is_directory=True)
-        args = runner.arguments({"fixture": "test"}, [
-            "compare", "--suite", "fixture", "--case", "example", "--base", "HEAD",
-            "--dirty", "--out", str(self.root / "dirty-report"),
-        ])
+    def test_compare_rejects_in_checkout_storage_only_for_dirty_runs(self):
+        for variable in ("XDG_CACHE_HOME", "TMPDIR"):
+            with self.subTest(variable=variable):
+                storage = self.repo / variable
+                storage.mkdir()
+                neighbor = storage / "input"
+                neighbor.write_text("Keep this input")
+                alias = self.root / variable
+                alias.symlink_to(storage, target_is_directory=True)
+                args = runner.arguments({"fixture": "test"}, [
+                    "compare", "--suite", "fixture", "--case", "example", "--base", "HEAD",
+                    "--dirty", "--out", str(self.root / f"{variable}-dirty-report"),
+                ])
+                environment = {"XDG_CACHE_HOME": str(self.root / "cache"), "TMPDIR": str(self.root)}
+                environment[variable] = str(alias)
 
-        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(alias)}), \
-                patch.object(runner, "build_suite", side_effect=KeyboardInterrupt) as build, \
-                redirect_stderr(io.StringIO()):
-            with self.assertRaisesRegex(ValueError, "Set XDG_CACHE_HOME.*outside the source checkout"):
-                runner.compare(args, self.repo, "test", lambda *_: [], None)
-            self.assertFalse(args.out.exists())
-            self.assertEqual(list(cache_home.iterdir()), [])
-            build.assert_not_called()
+                with patch.dict(os.environ, environment), patch.object(tempfile, "tempdir", None), \
+                        patch.object(runner, "build_suite", side_effect=KeyboardInterrupt) as build, \
+                        redirect_stderr(io.StringIO()):
+                    with self.assertRaisesRegex(ValueError, f"Set {variable}.*outside the source checkout"):
+                        runner.compare(args, self.repo, "test", lambda *_: [], None)
+                    self.assertFalse(args.out.exists())
+                    self.assertEqual(list(storage.iterdir()), [neighbor])
+                    self.assertEqual(neighbor.read_text(), "Keep this input")
+                    build.assert_not_called()
 
-            args.dirty = False
-            args.out = self.root / "clean-report"
-            self.assertEqual(runner.compare(args, self.repo, "test", lambda *_: [], None), 130)
-            build.assert_called_once()
+                    args.dirty = False
+                    args.out = self.root / f"{variable}-clean-report"
+                    self.assertEqual(runner.compare(args, self.repo, "test", lambda *_: [], None), 130)
+                    build.assert_called_once()
 
     def test_replay_flags_record_effective_backend(self):
         args = runner.arguments({"fixture": "test"}, [
