@@ -271,13 +271,14 @@ fn tip<T: ReconSample>(
     } else {
         KernelSource::Composite
     };
-    let fixture = production_fixture(
+    let mut fixture = production_fixture(
         selection,
         &label,
         &descriptor,
         fingerprint(rows.iter().flatten().flat_map(|v| v.to_le_bytes())),
         (&implementation, source),
     );
+    fixture.production_dispatch = depth != BitDepth::Eight;
     let mut output = [0; 8];
     checked_case(
         &label,

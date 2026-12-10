@@ -263,19 +263,21 @@ fn add_case<T: ReconSample>(
         &mut (output, coefficients),
         |(out, coeff)| {
             out[1..=w * h].copy_from_slice(black_box(prediction));
-            add.add_secondary_quant_with(
-                backend,
-                kernels,
-                setup,
-                black_box(quant),
-                black_box(&mut coeff[1..=w * h]),
-                (black_box(&mut out[1..=w * h]), w),
-                &mut scratch,
-            )
-            .unwrap()
+            assert!(
+                add.add_secondary_quant_with(
+                    backend,
+                    kernels,
+                    setup,
+                    black_box(quant),
+                    black_box(&mut coeff[1..=w * h]),
+                    (black_box(&mut out[1..=w * h]), w),
+                    &mut scratch,
+                )
+                .unwrap(),
+                "{label}: add declined"
+            );
         },
-        |(out, coeff), added| {
-            assert!(added, "{label}: add declined");
+        |(out, coeff), ()| {
             let dequant = reference(coefs, params);
             let primary = InverseTransform2dOuter::resolve(
                 primary,

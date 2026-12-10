@@ -13,6 +13,7 @@ pub(super) fn run(selection: Selection, depth: BitDepth, coefs: &[i32]) {
     let backend = selection.1.backend();
     for (w, h) in [(4usize, 4usize), (8, 8), (16, 16), (32, 32), (16, 8)] {
         let area = w * h;
+        let count = area - 3 - if w == h { 0 } else { w };
         let (qw, qh) = if w == h { (8, 8) } else { (w, h) };
         let qm_offset =
             usize::try_from(QM_OFFSET[tx_size_index(w.ilog2(), h.ilog2()).unwrap()]).unwrap();
@@ -50,7 +51,7 @@ pub(super) fn run(selection: Selection, depth: BitDepth, coefs: &[i32]) {
                 bit_depth: depth,
                 qm,
             };
-            let source = [&quant[..area - 3]];
+            let source = [&quant[..count]];
             run_case(selection, &params, matrix, source, None, |[out]| {
                 dequantize_block_with(backend, black_box(&params), black_box(source[0]), out)
                     .unwrap()
@@ -58,7 +59,7 @@ pub(super) fn run(selection: Selection, depth: BitDepth, coefs: &[i32]) {
             if let Some(qm) = &mut params.qm {
                 qm.plane_is_chroma = true;
             }
-            let source = [&coefs[..area - 3], &coefs[1..area / 2]];
+            let source = [&coefs[..count], &coefs[1..area / 2]];
             let rotation = if w == h { CCTX_MTX[1] } else { CCTX_MTX[3] };
             run_case(selection, &params, matrix, source, Some(rotation), |out| {
                 dequantize_cctx_pair_with(

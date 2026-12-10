@@ -28,11 +28,7 @@ pub(super) fn flow<T: ReconSample>(selection: Selection, depth: BitDepth) {
             continue;
         }
         let tile = if w == 8 && h == 8 {
-            if cfg!(target_arch = "x86_64") {
-                "row-pairs"
-            } else {
-                "rows"
-            }
+            "row-pairs"
         } else {
             "rolling-rows"
         };
@@ -108,8 +104,8 @@ fn packed((policy, resolved): Selection, depth: BitDepth, words: &[u16]) {
         let byte_input = depth == BitDepth::Eight;
         let isa = backend.kind().as_str();
         let (body, source) = if early {
-            if byte_input && cfg!(target_arch = "x86_64") {
-                ("sad-stop", KernelSource::Composite)
+            if byte_input && isa == "avx2" {
+                ("sad-stop", KernelSource::NativeSimd(isa))
             } else {
                 ("lane-sad", KernelSource::generic(isa))
             }

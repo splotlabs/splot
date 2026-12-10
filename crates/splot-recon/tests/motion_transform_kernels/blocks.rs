@@ -7,6 +7,7 @@
 
 use super::*;
 use kernel_timing::{checked_case, fingerprint, selected_case};
+use std::fmt::Debug;
 
 const RESIDUAL_8X4: [i32; 32] = [
     18, -65, -21, 36, -52, 43, -31, 4, 9, 21, 2, 8, 7, 1, 15, -28, 11, -13, 11, 2, 5, 9, -4, 39,
@@ -16,6 +17,24 @@ const RESIDUAL_4X8: [i32; 32] = [
     23, 12, -48, 3, -4, 6, 17, -33, -1, 25, -24, 5, -33, 23, -9, -156, 37, -52, 57, -21, 4, -16,
     27, 40, 31, 4, 4, 11, -53, -48, 57, -15,
 ];
+
+fn checked_block<S: ?Sized, R: Debug + Eq>(
+    label: &str,
+    fixture: &Fixture<'_>,
+    state: &mut S,
+    run: impl FnMut(&mut S) -> R,
+    (expected, check): (R, impl Fn(&S)),
+) {
+    checked_case(label, fixture, state, run, |state, actual| {
+        assert_eq!(actual, expected, "{label}: unexpected result");
+        check(state);
+    });
+    if std::env::var_os("SPLOT_KERNEL_LIST").is_none()
+        && std::env::var_os("SPLOT_KERNEL_VERIFY").is_none()
+    {
+        check(state);
+    }
+}
 
 #[test]
 #[ignore = "isolated kernel timing"]
@@ -77,7 +96,7 @@ fn rectangular_add<T: ReconSample>(
             ),
             ("transform.add-onto-with", KernelSource::Composite),
         );
-        checked_case(
+        checked_block(
             &label,
             &fixture,
             &mut dst[..],
@@ -92,10 +111,7 @@ fn rectangular_add<T: ReconSample>(
                     &mut scratch,
                 )
             },
-            |dst, added| {
-                assert!(added, "{label}: add declined");
-                check_samples(&label, dst, &expected);
-            },
+            (true, |dst| check_samples(&label, dst, &expected)),
         );
     }
 }
@@ -210,7 +226,7 @@ fn compound<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), depth: Bit
             digest,
             (&implementation, KernelSource::Composite),
         );
-        checked_case(
+        checked_block(
             &label,
             &fixture,
             &mut dst[..],
@@ -229,7 +245,7 @@ fn compound<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), depth: Bit
                     .unwrap()
                 );
             },
-            |dst, ()| check_samples(&label, dst, &expected),
+            ((), |dst| check_samples(&label, dst, &expected)),
         );
     }
 }
@@ -298,7 +314,7 @@ fn frame_blocks<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), depth:
             digest,
             (&implementation, KernelSource::Composite),
         );
-        checked_case(
+        checked_block(
             &label,
             &fixture,
             &mut workspace,
@@ -323,8 +339,7 @@ fn frame_blocks<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), depth:
                     )
                 }
             },
-            |workspace, written| {
-                assert_eq!(written, [true; 2]);
+            ([true; 2], |workspace| {
                 for (p, id) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
                     let plane = workspace.plane(id).unwrap();
                     let mut expected = vec![165; plane.samples().len()];
@@ -346,7 +361,7 @@ fn frame_blocks<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), depth:
                     }
                     check_samples(&format!("{label}/{id:?}"), plane.samples(), &expected);
                 }
-            },
+            }),
         );
     }
 }
