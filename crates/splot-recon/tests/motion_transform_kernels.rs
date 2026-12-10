@@ -35,8 +35,7 @@ mod warp;
 #[path = "../src/inverse_transform_reference_tests.rs"]
 mod transform_reference;
 
-use common::{policy_and_backend, selected_backend};
-use kernel_timing::measure;
+use common::policy_and_backend;
 use splot_core::simd::{ResolvedBackend, SimdBackend, SimdPolicy};
 use splot_recon::*;
 use std::hint::black_box;

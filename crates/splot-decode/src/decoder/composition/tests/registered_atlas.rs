@@ -121,7 +121,7 @@ fn kernel_timing_atlas_compositor() {
         }) {
             continue;
         }
-        measure_case(id, Some(&fixture), || {
+        measure_case(id, &fixture, || {
             compose(black_box(&mut compositor), black_box(&groups), |output| {
                 black_box(output);
             });

@@ -31,7 +31,7 @@ use surface_fixture::{nearest, qualify, sample_bytes};
 
 use std::hint::black_box;
 
-use kernel_timing::{KernelSource, measure};
+use kernel_timing::KernelSource;
 use splot_core::simd::ResolvedBackend;
 
 #[path = "../../../tests/perf/kernel_backend.rs"]

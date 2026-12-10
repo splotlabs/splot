@@ -81,7 +81,7 @@ pub(super) fn flow<T: ReconSample>(selection: Selection, depth: BitDepth) {
             run(Some(&expected));
             run(Some(&expected));
         }) {
-            measure_case(&label, Some(&fixture), || run(None));
+            measure_case(&label, &fixture, || run(None));
         }
     }
     packed(selection, depth, &words);

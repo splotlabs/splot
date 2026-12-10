@@ -11,7 +11,7 @@ use std::hint::black_box;
 #[path = "../../../../tests/perf/kernel_timing.rs"]
 #[allow(
     dead_code,
-    reason = "The shared helper also contains legacy timing support."
+    reason = "Each test target uses a subset of the shared timing helpers."
 )]
 pub(super) mod kernel_timing;
 

@@ -75,30 +75,24 @@ fn fixture_fingerprint_uses_fnv1a64() {
     assert_eq!(fingerprint(*b"hello"), 0xa430_d846_80aa_bd0b);
 }
 
-fn record(label: &str, fixture: Option<&Fixture<'_>>, mode: &str, result: &str) {
+fn record(label: &str, fixture: &Fixture<'_>, mode: &str, result: &str) {
     let suite = env!("CARGO_CRATE_NAME");
-    let metadata = fixture.map_or_else(
-        || "\t\t\tunknown\tunknown\tunknown\t".to_string(),
-        |f| {
-            assert!(
-                !f.descriptor.contains(['\t', '\n', '\r']),
-                "Use a single JSON line for the descriptor of {label}"
-            );
-            format!(
-                "{}\t{}\tfnv1a64:{:016x}\t{}\t{}\t{}\t{}",
-                f.workload_id,
-                f.descriptor,
-                f.input_fingerprint,
-                f.requested_policy,
-                f.resolved_backend,
-                f.implementation,
-                f.production_dispatch
-            )
-        },
+    assert!(
+        !fixture.descriptor.contains(['\t', '\n', '\r']),
+        "Use a single JSON line for the descriptor of {label}"
+    );
+    let metadata = format!(
+        "{}\t{}\tfnv1a64:{:016x}\t{}\t{}\t{}\t{}",
+        fixture.workload_id,
+        fixture.descriptor,
+        fixture.input_fingerprint,
+        fixture.requested_policy,
+        fixture.resolved_backend,
+        fixture.implementation,
+        fixture.production_dispatch
     );
     if std::env::var("SPLOT_KERNEL_JSON").as_deref() == Ok("2") {
-        let source = fixture.map_or(KernelSource::Unknown, |f| f.source);
-        let (kind, isa) = source.fields();
+        let (kind, isa) = fixture.source.fields();
         println!(
             "SPLOT_KERNEL_RECORD_V2\t{suite}\t{label}\t{metadata}\t{kind}\t{isa}\t{mode}\t{result}"
         );
@@ -118,10 +112,6 @@ pub fn selected_case(label: &str) -> bool {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "This test module also builds in suites without a fixture oracle."
-)]
 pub fn verify_case(label: &str, fixture: &Fixture<'_>, verify: impl FnOnce()) -> bool {
     if std::env::var_os("SPLOT_KERNEL_VERIFY").is_none() || !selected_case(label) {
         return false;
@@ -132,13 +122,8 @@ pub fn verify_case(label: &str, fixture: &Fixture<'_>, verify: impl FnOnce()) ->
         "Verification requires the exact selector and machine output"
     );
     verify();
-    record(label, Some(fixture), "verify", "");
+    record(label, fixture, "verify", "");
     true
-}
-
-#[allow(dead_code, reason = "Only suites with legacy cases use this helper.")]
-pub fn measure(label: &str, run: impl FnMut()) {
-    measure_case(label, None, run);
 }
 
 #[allow(
@@ -158,12 +143,12 @@ pub fn checked_case<S: ?Sized, R>(
     }) {
         return;
     }
-    measure_case(label, Some(fixture), || {
+    measure_case(label, fixture, || {
         std::hint::black_box(run(std::hint::black_box(&mut *state)));
     });
 }
 
-pub fn measure_case(label: &str, fixture: Option<&Fixture<'_>>, mut run: impl FnMut()) {
+pub fn measure_case(label: &str, fixture: &Fixture<'_>, mut run: impl FnMut()) {
     if !selected_case(label) {
         return;
     }

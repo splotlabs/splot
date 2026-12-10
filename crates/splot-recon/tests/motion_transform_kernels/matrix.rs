@@ -193,7 +193,7 @@ fn rectangular_motion<T: ReconSample>(
             continue;
         }
         let mut index = 0;
-        measure_case(&label, Some(&fixture), || {
+        measure_case(&label, &fixture, || {
             let _ = black_box(run(&views[index], &mut outputs[index]));
             index = (index + 1) & (blocks - 1);
         });
@@ -385,7 +385,7 @@ pub(super) fn transform_adds<T: ReconSample>(
         if verify_case(&label, &fixture, verify) {
             continue;
         }
-        measure_case(&label, Some(&fixture), || {
+        measure_case(&label, &fixture, || {
             black_box(run(&mut dst));
         });
     }

@@ -242,7 +242,7 @@ impl RowFixture<'_> {
             }) {
                 return;
             }
-            measure_case(label, Some(&fixture), || {
+            measure_case(label, &fixture, || {
                 run(&window, black_box(&mut output.0));
             });
         });
@@ -534,12 +534,12 @@ fn tile_case<T: simd::GdfSample + ReconSample>(depth: BitDepth, width: usize, co
                 return;
             }
             if reset_only {
-                measure_case(label, Some(&fixture), || {
+                measure_case(label, &fixture, || {
                     output.0.copy_from_slice(black_box(&initial.0));
                     black_box(&mut output.0);
                 });
             } else {
-                measure_case(label, Some(&fixture), || {
+                measure_case(label, &fixture, || {
                     black_box(run(&tile.0, &mut output.0, &mut scratch));
                 });
             }
