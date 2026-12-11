@@ -95,7 +95,7 @@ pub struct WienerNsLumaFilter<'a> {
     pub bit_depth: BitDepth,
     /// Per-class luma coefficient sets.
     pub coeffs_by_class: &'a [[i16; WIENER_NS_LUMA_COEFFS]],
-    /// Per-cell subclass ids; `None` selects the uniform layout.
+    /// Row-major per-sample subclass ids; `None` selects the uniform layout.
     pub subclasses: Option<&'a [usize]>,
 }
 

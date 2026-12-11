@@ -48,9 +48,9 @@ const WIENER_FILTERS_420: [[[u16; 2]; 2]; 2] = [[[1, 1], [1, 1]], [[2, 0], [2, 0
 /// Caller-resolved parameters for AV2 § 7.20.3 chroma Wiener NS filtering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WienerNsChromaFilter<'a> {
-    /// Block origin x in luma samples.
+    /// Block origin x in chroma-plane samples.
     pub x: usize,
-    /// Block origin y in luma samples.
+    /// Block origin y in chroma-plane samples.
     pub y: usize,
     /// Block width in samples.
     pub width: usize,
@@ -79,9 +79,9 @@ pub struct WienerNsChromaFilter<'a> {
 /// Subset of `WienerNsChromaFilter` governing § 7.20.3 `get_luma_sample`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WienerNsChromaLumaWindow {
-    /// Block origin x in luma samples.
+    /// Block origin x in chroma-plane samples.
     pub x: usize,
-    /// Block origin y in luma samples.
+    /// Block origin y in chroma-plane samples.
     pub y: usize,
     /// Block width in samples.
     pub width: usize,
