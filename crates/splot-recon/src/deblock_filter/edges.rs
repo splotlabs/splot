@@ -759,7 +759,7 @@ fn portable_class<S: Simd, E: EdgeSample, const VERTICAL: bool, const WIDEST: us
                 return;
             }
         }
-        let Some((width, ramp)) = decide(simd, &rows, edges, WIDEST) else {
+        let Some((width, ramp)) = decide(simd, |j| rows[j], edges, WIDEST) else {
             return;
         };
         let narrow = width <= REACH / 2;
@@ -787,17 +787,18 @@ fn portable_class<S: Simd, E: EdgeSample, const VERTICAL: bool, const WIDEST: us
         }
         return;
     }
-    let (mut halves, mut sides) = ([[zero; ROWS]; 2], [zero; ROWS]);
+    let mut halves = [[zero; ROWS]; 2];
     for j in REACH - read..REACH + read {
         (halves[0][j], halves[1][j]) = simd.split_i16x16(E::load16(simd, samples, j * stride));
     }
     if still(simd, &halves[0]) && still(simd, &halves[1]) {
         return;
     }
-    for j in REACH - read..REACH + read {
-        sides[j] = portable::sides(simd, halves[0][j], halves[1][j]);
-    }
-    let Some((width, ramp)) = decide(simd, &sides, edges, WIDEST) else {
+    let sides = {
+        #[inline(always)]
+        |j: usize| portable::sides(simd, halves[0][j], halves[1][j])
+    };
+    let Some((width, ramp)) = decide(simd, sides, edges, WIDEST) else {
         return;
     };
     let ramp = HALF_SEGMENTS.map(|segments| ramp.spread(simd, &segments));
@@ -1051,7 +1052,7 @@ mod portable {
     #[inline(always)]
     pub(super) fn decide<S: Simd>(
         simd: S,
-        sides: &[i16x8<S>; ROWS],
+        sides: impl Fn(usize) -> i16x8<S>,
         edges: &[DeblockEdge; SEGMENTS],
         widest: usize,
     ) -> Option<(usize, Ramp<S>)> {
@@ -1073,7 +1074,7 @@ mod portable {
             let flags = pick(&field(6, 7));
             let e = {
                 #[inline(always)]
-                |j: isize| sides[(REACH as isize + j) as usize]
+                |j: isize| sides((REACH as isize + j) as usize)
             };
             let splat = {
                 #[inline(always)]
