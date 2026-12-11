@@ -47,37 +47,59 @@ const WIENER_FILTERS_420: [[[u16; 2]; 2]; 2] = [[[1, 1], [1, 1]], [[2, 0], [2, 0
 
 /// Caller-resolved parameters for AV2 § 7.20.3 chroma Wiener NS filtering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(missing_docs)]
 pub struct WienerNsChromaFilter<'a> {
+    /// Block origin x in luma samples.
     pub x: usize,
+    /// Block origin y in luma samples.
     pub y: usize,
+    /// Block width in samples.
     pub width: usize,
+    /// Block height in samples.
     pub height: usize,
+    /// Stride of the output rows in samples.
     pub output_stride: usize,
+    /// Sample bit depth.
     pub bit_depth: BitDepth,
+    /// Chroma Wiener NS coefficients.
     pub coeffs: &'a [i16; WIENER_NS_CHROMA_COEFFS],
+    /// Horizontal chroma subsampling shift.
     pub subsampling_x: u8,
+    /// Vertical chroma subsampling shift.
     pub subsampling_y: u8,
+    /// First luma column of the source area.
     pub luma_start_x: usize,
+    /// Last luma column of the source area (inclusive).
     pub luma_end_x: usize,
+    /// Frame height in mi rows.
     pub mi_rows: usize,
+    /// CFL downsampled-filter index (0..=3).
     pub cfl_ds_filter_index: u8,
 }
 
 /// Subset of `WienerNsChromaFilter` governing § 7.20.3 `get_luma_sample`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(missing_docs)]
 pub struct WienerNsChromaLumaWindow {
+    /// Block origin x in luma samples.
     pub x: usize,
+    /// Block origin y in luma samples.
     pub y: usize,
+    /// Block width in samples.
     pub width: usize,
+    /// Block height in samples.
     pub height: usize,
+    /// Sample bit depth.
     pub bit_depth: BitDepth,
+    /// Horizontal chroma subsampling shift.
     pub subsampling_x: u8,
+    /// Vertical chroma subsampling shift.
     pub subsampling_y: u8,
+    /// First luma column of the source area.
     pub luma_start_x: usize,
+    /// Last luma column of the source area (inclusive).
     pub luma_end_x: usize,
+    /// Frame height in mi rows.
     pub mi_rows: usize,
+    /// CFL downsampled-filter index (0..=3).
     pub cfl_ds_filter_index: u8,
 }
 
