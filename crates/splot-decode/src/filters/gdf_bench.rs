@@ -253,6 +253,7 @@ pub(super) fn rows() {
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         for (case, spread, pattern) in [
             (3, "", "full-range"),
+            (9, "/range-400", "mid-range"),
             (8, "/range-160", "narrow-range"),
             (1, "/flat", "flat"),
         ] {
