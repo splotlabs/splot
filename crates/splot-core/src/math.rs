@@ -7,7 +7,7 @@ const fn round2_i128(value: i128, n: u32) -> i128 {
     if n == 0 {
         value
     } else if n >= i128::BITS {
-        value >> (i128::BITS - 1)
+        0
     } else {
         (value + (1i128 << (n - 1))) >> n
     }
@@ -120,6 +120,8 @@ mod tests {
         assert_eq!(round2(i64::MIN, 1), -(1 << 62)); // widened add, no overflow
         assert_eq!(round2(0, 64), 0); // shift >= width saturates, no panic
         assert_eq!(round2(i64::MAX, 200), 0); // shift >= i128 width saturates
+        assert_eq!(round2(-1, 128), 0);
+        assert_eq!(round2(-1, 200), 0);
     }
 
     #[test]
