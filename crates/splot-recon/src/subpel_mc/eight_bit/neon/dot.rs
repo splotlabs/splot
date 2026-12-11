@@ -190,7 +190,7 @@ mod selection {
                 variant: "usdot",
                 isa: "neon+dotprod+i8mm",
                 features: ["neon", "dotprod", "i8mm"],
-                constraints: "direct: horizontal filtered w>=8; production prefers w>=8 strips/programs, w>=16 compound, 8x8 2d windows",
+                constraints: "direct: horizontal filtered w>=8; production prefers w>=8 strips/programs/compound strips, 8x8 windows",
                 method: usdot,
             },
         ]
@@ -372,7 +372,7 @@ impl<const CELL: bool, const P: usize> Job for Compound<'_, '_, CELL, P> {
 
     #[inline]
     fn usdot_wins(&self) -> bool {
-        self.0[0][0].w >= 16 && self.0[0][0].horizontal.is_some()
+        !CELL && self.0[0][0].w >= 8 && self.0[0][0].horizontal.is_some()
     }
 
     #[cfg(test)]
@@ -430,7 +430,7 @@ impl Job for Windows<'_, '_> {
     fn usdot_wins(&self) -> bool {
         self.1
             .iter()
-            .all(|window| window.w == 8 && window.horizontal.is_some() && window.vertical.is_some())
+            .all(|window| window.w == 8 && window.horizontal.is_some())
     }
 
     #[cfg(test)]
