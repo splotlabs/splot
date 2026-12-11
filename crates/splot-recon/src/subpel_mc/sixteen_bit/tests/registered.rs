@@ -301,7 +301,7 @@ fn register_cell_routes(
     mut program: impl FnMut(&mut [Option<Plane<'_, '_, u16>>; 2], (usize, usize), &[Cell]) -> Written,
 ) {
     const SIZE: usize = 8;
-    let filter = InterpolationFilter::Bilinear;
+    let filter = InterpolationFilter::EightTap;
     let clamped = [
         params(filter, [SIZE; 2], [-2, 12], [320, 640]),
         params(filter, [SIZE; 2], [16, 20], [192, 384]),
