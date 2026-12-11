@@ -390,12 +390,14 @@ trait EdgeSample: Copy + Default {
         samples: &[Self],
         stride: usize,
         lines: &[usize; 8],
+        at: usize,
     ) -> [i16x8<S>; 8];
     fn store_columns<S: Simd>(
         simd: S,
         samples: &mut [Self],
         stride: usize,
         lines: &[usize; 8],
+        at: usize,
         columns: [i16x8<S>; 8],
     );
 }
@@ -424,14 +426,15 @@ impl EdgeSample for u8 {
         samples: &[Self],
         stride: usize,
         lines: &[usize; 8],
+        at: usize,
     ) -> [i16x8<S>; 8] {
         let columns = portable::transpose_bytes(
             simd,
             [
-                line_pair(simd, samples, stride, [lines[0], lines[2]]),
-                line_pair(simd, samples, stride, [lines[1], lines[3]]),
-                line_pair(simd, samples, stride, [lines[4], lines[6]]),
-                line_pair(simd, samples, stride, [lines[5], lines[7]]),
+                line_pair(simd, samples, stride, at, [lines[0], lines[2]]),
+                line_pair(simd, samples, stride, at, [lines[1], lines[3]]),
+                line_pair(simd, samples, stride, at, [lines[4], lines[6]]),
+                line_pair(simd, samples, stride, at, [lines[5], lines[7]]),
             ],
         );
         let mut out = [i16x8::splat(simd, 0); 8];
@@ -449,6 +452,7 @@ impl EdgeSample for u8 {
         samples: &mut [Self],
         stride: usize,
         lines: &[usize; 8],
+        at: usize,
         columns: [i16x8<S>; 8],
     ) {
         let narrow = |a: i16x8<S>, b: i16x8<S>| simd.narrow_u16x8(a.bitcast(), b.bitcast());
@@ -464,23 +468,26 @@ impl EdgeSample for u8 {
         );
         for (k, bytes) in rows.into_iter().enumerate() {
             let bytes = bytes.to_array();
-            let (a, b) = (
-                lines[2 * k] * stride + REACH / 2,
-                lines[2 * k + 1] * stride + REACH / 2,
-            );
-            samples[a..a + 8].copy_from_slice(&bytes[..8]); // splot-copy-ok: a vector half into one line
-            samples[b..b + 8].copy_from_slice(&bytes[8..]); // splot-copy-ok: a vector half into one line
+            let (a, b) = (lines[2 * k] * stride, lines[2 * k + 1] * stride);
+            samples[a..a + ROWS][at..at + 8].copy_from_slice(&bytes[..8]); // splot-copy-ok: a vector half into one line
+            samples[b..b + ROWS][at..at + 8].copy_from_slice(&bytes[8..]); // splot-copy-ok: a vector half into one line
         }
     }
 }
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn line_pair<S: Simd>(simd: S, samples: &[u8], stride: usize, pair: [usize; 2]) -> u8x16<S> {
+fn line_pair<S: Simd>(
+    simd: S,
+    samples: &[u8],
+    stride: usize,
+    at: usize,
+    pair: [usize; 2],
+) -> u8x16<S> {
     let mut bytes = [0; LANES];
     for (half, line) in bytes.chunks_exact_mut(8).zip(pair) {
-        let at = line * stride + REACH / 2;
-        half.copy_from_slice(&samples[at..at + 8]); // splot-copy-ok: one line into a vector half
+        let line = &samples[line * stride..line * stride + ROWS];
+        half.copy_from_slice(&line[at..at + 8]); // splot-copy-ok: one line into a vector half
     }
     u8x16::from_slice(simd, &bytes)
 }
@@ -507,11 +514,12 @@ impl EdgeSample for u16 {
         samples: &[Self],
         stride: usize,
         lines: &[usize; 8],
+        at: usize,
     ) -> [i16x8<S>; 8] {
         let mut rows = [i16x8::splat(simd, 0); 8];
         for (row, &line) in rows.iter_mut().zip(lines) {
-            let at = line * stride + REACH / 2;
-            *row = u16x8::from_slice(simd, &samples[at..at + 8]).bitcast();
+            let line = &samples[line * stride..line * stride + ROWS];
+            *row = u16x8::from_slice(simd, &line[at..at + 8]).bitcast();
         }
         portable::transpose8(simd, rows)
     }
@@ -523,13 +531,14 @@ impl EdgeSample for u16 {
         samples: &mut [Self],
         stride: usize,
         lines: &[usize; 8],
+        at: usize,
         columns: [i16x8<S>; 8],
     ) {
         for (values, &line) in portable::transpose8(simd, columns).into_iter().zip(lines) {
-            let at = line * stride + REACH / 2;
+            let line = &mut samples[line * stride..line * stride + ROWS];
             values
                 .bitcast::<u16x8<S>>()
-                .store_slice(&mut samples[at..at + 8]);
+                .store_slice(&mut line[at..at + 8]);
         }
     }
 }
@@ -710,12 +719,12 @@ fn portable_chunk<S: Simd, E: EdgeSample, const VERTICAL: bool>(
         let Ok(stride) = u32::try_from(stride).map(|stride| stride as usize) else {
             return;
         };
-        let Some(samples) = samples.get_mut(origin..) else {
+        let Some(samples) = samples
+            .get_mut(origin..)
+            .and_then(|samples| samples.get_mut(..(ROWS - 1) * stride + ROWS))
+        else {
             return;
         };
-        if samples.len() < (ROWS - 1) * stride + ROWS {
-            return;
-        }
         let chunk = (samples, stride, edges, max_sample, step);
         match edges
             .iter()
@@ -978,23 +987,20 @@ mod portable {
         rows: &mut [i16x8<S>; ROWS],
         wide: bool,
     ) {
-        let zero = i16x8::splat(simd, 0);
-        let (mut low, mut high) = ([zero; 8], [zero; 8]);
+        let mut block = {
+            #[inline(always)]
+            |at: usize| {
+                let columns = E::load_columns(simd, samples, stride, lines, at);
+                for (row, values) in rows[at..].iter_mut().zip(columns) {
+                    *row = values;
+                }
+            }
+        };
         if wide {
-            for (k, &line) in lines.iter().enumerate() {
-                (low[k], high[k]) = simd.split_i16x16(E::load16(simd, samples, line * stride));
-            }
-            let (low, high) = (transpose8(simd, low), transpose8(simd, high));
-            for (j, (low, high)) in low.into_iter().zip(high).enumerate() {
-                (rows[j], rows[REACH + j]) = (low, high);
-            }
+            block(0);
+            block(REACH);
         } else {
-            for (row, values) in rows[REACH / 2..]
-                .iter_mut()
-                .zip(E::load_columns(simd, samples, stride, lines))
-            {
-                *row = values;
-            }
+            block(REACH / 2);
         }
     }
 
@@ -1008,19 +1014,18 @@ mod portable {
         rows: &[i16x8<S>; ROWS],
         wide: bool,
     ) {
-        let block = |at: usize| core::array::from_fn(|k| rows[at + k]);
-        if wide {
-            let (low, high) = (transpose8(simd, block(0)), transpose8(simd, block(REACH)));
-            for (k, &line) in lines.iter().enumerate() {
-                E::store16(
-                    simd,
-                    samples,
-                    line * stride,
-                    simd.combine_i16x8(low[k], high[k]),
-                );
+        let mut block = {
+            #[inline(always)]
+            |at: usize| {
+                let columns = core::array::from_fn(|k| rows[at + k]);
+                E::store_columns(simd, samples, stride, lines, at, columns);
             }
+        };
+        if wide {
+            block(0);
+            block(REACH);
         } else {
-            E::store_columns(simd, samples, stride, lines, block(REACH / 2));
+            block(REACH / 2);
         }
     }
 
