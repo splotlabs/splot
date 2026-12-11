@@ -299,25 +299,18 @@ fn dequantize<const DENOM: bool>(v: int32x4_t, q2_8: uint32x4_t, denom: int32x4_
 
 macro_rules! load_chunks {
     ($t:ident, $coeffs:expr, $mode:expr, $sink:expr, |$a:ident, $b:ident, $dc:ident| $f:expr) => {{
-        let (coeffs, (first, skip)): (&[i32], (bool, bool)) = ($coeffs, $mode);
+        let (coeffs, first): (&[i32], bool) = ($coeffs, $mode);
         let full = coeffs.as_chunks::<8>().0;
-        let quiet = |(a, b): (int32x4_t, int32x4_t)| {
-            skip && vmaxvq_u32(vreinterpretq_u32_s32(vorrq_s32(a, b))) == 0
-        };
         for (i, lanes) in full.iter().enumerate() {
             let (($a, $b), $dc) = (split8($t, lanes), first && i == 0);
-            if !quiet(($a, $b)) {
-                $sink(i, $f);
-            }
+            $sink(i, $f);
         }
         if coeffs.len() % 8 == 0 {
             full.len()
         } else {
             let i = full.len();
             let (($a, $b), $dc) = (load_tail($t, coeffs, 8 * i), first && i == 0);
-            if !quiet(($a, $b)) {
-                $sink(i, $f);
-            }
+            $sink(i, $f);
             i + 1
         }
     }};
@@ -326,14 +319,13 @@ macro_rules! load_chunks {
 /// Returns the chunk count and the lane maxima of `|input|`, which reach `i16::MAX` where an input saturated.
 #[inline]
 #[target_feature(enable = "neon")]
-fn load_prefix<const SKIP: bool>(
+fn load_prefix(
     t: Neon,
     coeffs: &[i32],
     (dequant, rescale): (Option<FlatDequant>, bool),
     first: bool,
     mut sink: impl FnMut(usize, int16x8_t),
 ) -> (usize, int16x8_t) {
-    let first = (first, SKIP);
     let narrow = |a, b| vqmovn_high_s32(vqmovn_s32(a), b);
     let mut largest = vdupq_n_s16(0);
     let mut fit = |v: int16x8_t| {
@@ -385,7 +377,7 @@ macro_rules! load_rows {
         ) = ($input, $load, $geometry, $out);
         if in_w == w {
             let (chunks, largest) =
-                load_prefix::<false>($t, coeffs, load, true, |i, v| put16($t, out, 8 * i, v));
+                load_prefix($t, coeffs, load, true, |i, v| put16($t, out, 8 * i, v));
             for i in chunks..(coded * w).div_ceil(8) {
                 put16($t, out, 8 * i, vdupq_n_s16(0));
             }
@@ -395,7 +387,7 @@ macro_rules! load_rows {
             for r in 0..coded {
                 let row = coeffs.get(r * in_w..).unwrap_or_default();
                 let row = row.get(..in_w).unwrap_or(row);
-                let (chunks, row_largest) = load_prefix::<false>($t, row, load, r == 0, |i, v| {
+                let (chunks, row_largest) = load_prefix($t, row, load, r == 0, |i, v| {
                     put16($t, out, r * w + 8 * i, v);
                 });
                 largest = vmaxq_s16(largest, row_largest);
@@ -593,18 +585,6 @@ fn transform<const WORDS: bool, D, A: Add>(
             add(at / w * stride + at % w, None, v);
         }
     };
-    if let (false, Pass::Identity(row_scale), Pass::Identity(col_scale), true) =
-        (WORDS, row, col, in_w == w)
-    {
-        let load = (dequant, shape.rescale);
-        load_prefix::<true>(t, coeffs, load, true, |i, v| {
-            packed(
-                8 * i,
-                scale(scale(v, row_scale, row_shift), col_scale, col_shift),
-            );
-        });
-        return Ok(());
-    }
     if (w, h, in_w) == (8, 8, 8) {
         let shifts = (row_shift, col_shift);
         return block8::<WORDS>(
@@ -632,6 +612,19 @@ fn transform<const WORDS: bool, D, A: Add>(
     );
     if WORDS && !unsaturated(&[largest]) {
         return Err(0);
+    }
+    if let (Pass::Identity(row_scale), Pass::Identity(col_scale)) = (row, col) {
+        let (largest, shift) = (i32::from(vmaxvq_s16(largest)), shape.row_shift);
+        if WORDS
+            && (largest * i32::from(row_scale) + (1 << (shift - 1))) >> shift > i32::from(i16::MAX)
+        {
+            return Err(0);
+        }
+        for at in (0..coded * w).step_by(8) {
+            let y = scale(get16(t, inputs, at), row_scale, row_shift);
+            packed(at, scale(y, col_scale, col_shift));
+        }
+        return Ok(());
     }
     let geometry = (coded, w);
     if let (false, Pass::Identity(col_scale)) = (WORDS, col) {
@@ -683,7 +676,7 @@ fn small<const WORDS: bool>(
     let shift = |s: u8| vdupq_n_s32(-i32::from(s));
     let shifts = (shift(shape.row_shift), shift(shape.col_shift));
     let mut x = [vdupq_n_s16(0); 4];
-    let (_, largest) = load_prefix::<false>(t, coeffs, (dequant, shape.rescale), true, |i, v| {
+    let (_, largest) = load_prefix(t, coeffs, (dequant, shape.rescale), true, |i, v| {
         x[i % 4] = v;
     });
     if WORDS && !unsaturated(&[largest]) {

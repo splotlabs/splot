@@ -23,7 +23,7 @@ pub(super) fn block8<const WORDS: bool>(
 ) -> bool {
     let zero = vdupq_n_s16(0);
     let mut inputs = [zero; 8];
-    let (coded, largest) = load_prefix::<false>(t, coeffs, load, true, |i, v| inputs[i % 8] = v);
+    let (coded, largest) = load_prefix(t, coeffs, load, true, |i, v| inputs[i % 8] = v);
     macro_rules! rows {
         (|$x:ident| $kernel:expr) => {
             core::array::from_fn(|r| {
