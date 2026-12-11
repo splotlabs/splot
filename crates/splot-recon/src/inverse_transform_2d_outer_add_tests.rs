@@ -213,11 +213,10 @@ fn fused_and_deep_add_match_residual_path() {
                     bit_depth: bd,
                     qm: None,
                 };
-                // `|q| * quant >= 2^24` wraps in the § 7.14.4 product: `(1 << 22) + 1` and `i32::MIN` dequantize to small values.
-                let wrapping = [(1 << 22) + 1, i32::MAX, i32::MIN];
+                let wraps_past_24_bits = [(1 << 22) + 1, i32::MAX, i32::MIN];
                 for (mag, quiet) in [3, 900, 8191, 32_767, 32_768, 131_071]
                     .into_iter()
-                    .chain(wrapping)
+                    .chain(wraps_past_24_bits)
                     .flat_map(|m| [(m, 0), (m, 2 * w)])
                 {
                     let quant: Vec<i32> = (0..w * h.min(3))
