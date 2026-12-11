@@ -641,7 +641,8 @@ mod neon {
         let columns: [uint8x16_t; 4] = COLUMN_PAIRS.map(|lanes| u8x16::load_array(t, lanes).into());
         let (sign, bias) = (vdupq_n_u8(0x80), vdupq_n_s32(128 * 128));
         let (column_step, row_step) = (step(alpha), step(beta));
-        let mut row_key = key(sx4.wrapping_sub(7 * beta).wrapping_sub(4 * alpha));
+        let mut row_key =
+            core::hint::black_box(key(sx4.wrapping_sub(7 * beta).wrapping_sub(4 * alpha)));
         let horizontal: [int16x8_t; 15] = core::array::from_fn(|row| {
             let first = row_key;
             row_key = row_key.wrapping_add(row_step);
@@ -679,7 +680,8 @@ mod neon {
             [vzip1q_s16(a, b), vzip2q_s16(a, b)]
         });
         let (column_step, row_step) = (step(gamma), step(delta));
-        let mut row_key = key(sy4.wrapping_sub(4 * delta).wrapping_sub(4 * gamma));
+        let mut row_key =
+            core::hint::black_box(key(sy4.wrapping_sub(4 * delta).wrapping_sub(4 * gamma)));
         core::array::from_fn(|row| {
             let first = row_key;
             row_key = row_key.wrapping_add(row_step);
