@@ -1523,7 +1523,7 @@ mod tests {
                 bit_depth: BitDepth::Eight,
             };
             let scan = crate::coefficient_scan_slice(w, h, sec.primary_scan_class).unwrap();
-            for (prefix, denom) in [(0, 1), (1, 2), (7, 3), (sec.n, 8)] {
+            for (prefix, denom) in [(0, 1), (1, 2), (7, 4), (sec.n, 8)] {
                 let compact: Vec<_> = (0..prefix).map(|i| i as i32 * 7 - 31).collect();
                 let mut raster = vec![0; w * h];
                 for (&value, &pos) in compact.iter().zip(scan) {

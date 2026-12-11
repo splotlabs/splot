@@ -375,17 +375,16 @@ fn dequantized_inputs_with(
             dst.copy_from_slice(values); // splot-copy-ok: scan-ordered inputs go directly into the dequantization lanes.
         }
     }
-    if dq_denom.is_power_of_two() && scan.first() == Some(&0) {
-        let shift = dq_denom.trailing_zeros();
-        splot_core::with_simd!(backend, simd => {
-            dequant_ist_pow2(simd, &mut coefs, params.n, (dc_quant, ac_quant, shift), bound);
+    let dq_denom = dq_denom.max(1);
+    if !dq_denom.is_power_of_two() {
+        return Err(ReconError::InvalidParameter {
+            context: "InvalidDequantDenominator",
         });
-    } else {
-        for (slot, &pos) in coefs[..params.n].iter_mut().zip(scan) {
-            let q2 = if pos == 0 { dc_quant } else { ac_quant };
-            *slot = crate::dequant_coefficient(*slot, q2, dq_denom, params.bit_depth);
-        }
     }
+    let shift = dq_denom.trailing_zeros();
+    splot_core::with_simd!(backend, simd => {
+        dequant_ist_pow2(simd, &mut coefs, params.n, (dc_quant, ac_quant, shift), bound);
+    });
     Ok(coefs)
 }
 
@@ -919,6 +918,17 @@ mod tests {
             )
             .unwrap();
             assert_eq!((tf, tl, tp, tql, tq), (cf, cl, cp, cql, cq));
+            assert!(matches!(
+                secondary_inverse_transform_quant_with(
+                    backend,
+                    kernels,
+                    SecondaryQuant::Raster(&quant),
+                    (96, 144, 3),
+                    &p,
+                    SecondaryOutput::Full(&mut vec![0; w * h]),
+                ),
+                Err(ReconError::InvalidParameter { .. })
+            ));
             if w >= 16 {
                 let crl = secondary_inverse_transform_quant_with(
                     crate::test_backend(),
