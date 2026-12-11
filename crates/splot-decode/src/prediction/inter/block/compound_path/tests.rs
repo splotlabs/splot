@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use splot_core::symbol::{CdfUpdateMode, Symbol, SymbolDecoderConfig};
+use crate::bitstream::tile_payload::symbol_decoder;
+use splot_core::symbol::{CdfUpdateMode, Symbol};
 use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 
 use super::*;
@@ -96,15 +97,6 @@ fn encode_wedge_compound_blend() -> Vec<u8> {
     .unwrap();
     encoder.write_bool(true).unwrap();
     encoder.finish().unwrap().into_bytes()
-}
-
-fn symbol_decoder(payload: &[u8]) -> SymbolDecoder<'_> {
-    SymbolDecoder::with_base_and_config(
-        payload,
-        TILE_OFFSET,
-        SymbolDecoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Enabled),
-    )
-    .unwrap()
 }
 
 fn compound_motion_grid_and_block(
@@ -619,7 +611,7 @@ fn encode_compound_flag(selector: TileCdfSelector, enabled: bool) -> Vec<u8> {
 fn compound_blend_reads_wedge_index_and_sign() {
     let payload = encode_wedge_compound_blend();
     let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, TILE_OFFSET, CdfUpdateMode::Enabled);
 
     let blend = read_compound_blend_syntax(
         &mut tile,
@@ -659,7 +651,7 @@ fn compound_refinement_forces_average_without_blend_symbols() {
     ] {
         let payload = encode_wedge_compound_blend();
         let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-        let mut symbols = symbol_decoder(&payload);
+        let mut symbols = symbol_decoder(&payload, TILE_OFFSET, CdfUpdateMode::Enabled);
         let before = symbols.checkpoint();
 
         let blend = read_compound_blend_syntax(
@@ -691,7 +683,7 @@ fn compound_refinement_forces_average_without_blend_symbols() {
 fn compound_optflow_forces_sharp_interp_without_symbols() {
     let payload = encode_compound_flag(TileCdfSelector::UseLocalWarp { ctx: 0 }, false);
     let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, TILE_OFFSET, CdfUpdateMode::Enabled);
     let before = symbols.checkpoint();
 
     let interp = resolve_compound_interp_filter(
@@ -731,7 +723,7 @@ fn compound_simple_motion_consumes_local_warp_gate() {
     let ctx = neighbour_ctx.use_local_warp_ctx();
     let payload = encode_compound_flag(TileCdfSelector::UseLocalWarp { ctx }, false);
     let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, TILE_OFFSET, CdfUpdateMode::Enabled);
 
     let local_warp =
         read_compound_motion_mode_syntax(&mut tile, &mut symbols, true, &neighbour_ctx);
@@ -746,7 +738,7 @@ fn compound_local_warp_symbol_reports_localwarp_when_set() {
     let ctx = neighbour_ctx.use_local_warp_ctx();
     let payload = encode_compound_flag(TileCdfSelector::UseLocalWarp { ctx }, true);
     let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, TILE_OFFSET, CdfUpdateMode::Enabled);
 
     let local_warp =
         read_compound_motion_mode_syntax(&mut tile, &mut symbols, true, &neighbour_ctx);
@@ -1195,7 +1187,7 @@ fn switchable_refinemv_reads_both_values_at_the_optflow_context() {
     for enabled in [false, true] {
         let payload = encode_compound_flag(TileCdfSelector::UseRefinemv { ctx: 8 }, enabled);
         let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-        let mut symbols = symbol_decoder(&payload);
+        let mut symbols = symbol_decoder(&payload, TILE_OFFSET, CdfUpdateMode::Enabled);
 
         let use_refinemv =
             read_compound_use_refinemv_syntax(&mut tile, &mut symbols, CompoundMode::NearNew, true);
@@ -1209,7 +1201,7 @@ fn switchable_refinemv_reads_both_values_at_the_optflow_context() {
 fn switchable_refinemv_context_drops_one_past_global_for_optflow() {
     let payload = encode_compound_flag(TileCdfSelector::UseRefinemv { ctx: 10 }, true);
     let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, TILE_OFFSET, CdfUpdateMode::Enabled);
 
     let use_refinemv =
         read_compound_use_refinemv_syntax(&mut tile, &mut symbols, CompoundMode::NewNew, true);
@@ -1219,7 +1211,7 @@ fn switchable_refinemv_context_drops_one_past_global_for_optflow() {
 
     let payload = encode_compound_flag(TileCdfSelector::UseRefinemv { ctx: 6 }, false);
     let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, TILE_OFFSET, CdfUpdateMode::Enabled);
 
     let use_refinemv =
         read_compound_use_refinemv_syntax(&mut tile, &mut symbols, CompoundMode::JointNew, false);

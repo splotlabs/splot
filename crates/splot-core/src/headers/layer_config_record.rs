@@ -64,7 +64,7 @@ pub struct LcrGlobalInfo {
     /// `lcr_global_reserved_zero_5bits` (`f(5)`).
     pub reserved_zero_5bits: u8,
     /// `lcr_aggregate_info()` (AV2 § 5.8.3), present when [`Self::aggregate_info_present`].
-    pub aggregate_info: Option<LcrAggregateInfo>,
+    pub aggregate_info: Option<crate::headers::AggregateInfo>,
     /// `lcr_seq_profile_tier_level_info()` per xlayer in [`Self::xlayer_map`], present when [`Self::seq_ptl_info_present`].
     pub seq_ptl_infos: Vec<LcrSeqProfileTierLevelInfo>,
     /// `lcr_global_payload()` per xlayer in [`Self::xlayer_map`], present when [`Self::global_payload_present`].
@@ -118,9 +118,6 @@ impl LcrLocalInfo {
                 .is_some_and(|p| p.reserved_2bits != 0)
     }
 }
-
-/// `lcr_aggregate_info()` (AV2 v1.0.0 § 5.8.3).
-pub type LcrAggregateInfo = crate::headers::AggregateInfo;
 
 /// `lcr_seq_profile_tier_level_info(i)` (AV2 v1.0.0 § 5.8.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -426,7 +423,7 @@ const LCR_PTL_FIELDS: [&str; 5] = [
 
 fn parse_lcr_aggregate_info<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
-) -> Result<LcrAggregateInfo> {
+) -> Result<crate::headers::AggregateInfo> {
     crate::headers::parse_aggregate_info_fields(sr, "lcr_aggregate_info", "5.8.3", LCR_AGG_FIELDS)
 }
 

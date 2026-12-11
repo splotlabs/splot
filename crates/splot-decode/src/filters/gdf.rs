@@ -1759,9 +1759,9 @@ mod tests {
                 let reach = TAP_REACH as isize;
                 for y in y as isize - reach..(y + height) as isize + reach {
                     for x in tile.x as isize - reach..(tile.x + tile.width) as isize + reach {
-                        let at =
-                            splot_recon::loop_restoration_source_sample(PlaneId::Y, x, y, &bounds)
-                                .expect("source sample");
+                        let at = splot_recon::LoopRestorationPlaneBounds::new(PlaneId::Y, &bounds)
+                            .expect("valid bounds")
+                            .sample(x, y);
                         let expected =
                             select(at.source)[at.y * frame_width + at.x].to_u16() << shift;
                         assert_eq!(

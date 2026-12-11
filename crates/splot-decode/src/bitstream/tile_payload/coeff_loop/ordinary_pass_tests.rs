@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use crate::bitstream::tile_payload::{symbol_decoder, write_symbol};
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::span::ByteOffset;
-use splot_core::symbol::{CdfUpdateMode, Symbol, SymbolDecoder, SymbolDecoderConfig};
+use splot_core::symbol::{CdfUpdateMode, SymbolDecoder};
 use splot_core::symbol_encoder::SymbolEncoder;
 
 use super::super::super::cdf::{CoeffCdfSelector, FrameCdfSubset, TileCdfSelector, TileCdfSubset};
@@ -14,28 +15,6 @@ use super::super::{TX_GEOMETRY, read_nonzero_coeff_block_start};
 use super::geometry::CoeffOrdinaryBranchTxSetBaseConfig;
 
 const TX_4X4: usize = 0;
-
-fn symbol_decoder(payload: &[u8]) -> SymbolDecoder<'_> {
-    SymbolDecoder::with_base_and_config(
-        payload,
-        ByteOffset::new(0),
-        SymbolDecoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Enabled),
-    )
-    .unwrap()
-}
-
-fn write_symbol(
-    tile: &mut TileCdfSubset,
-    encoder: &mut SymbolEncoder,
-    selector: TileCdfSelector,
-    symbol: u8,
-) {
-    tile.with_row_mut(selector, |row| {
-        encoder.write_symbol_u16(row, Symbol::new(symbol))
-    })
-    .unwrap()
-    .unwrap();
-}
 
 fn read_start(tile: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>) -> NonZeroCoeffBlockStart {
     read_nonzero_coeff_block_start(tile, symbols, &TX_GEOMETRY[TX_4X4], 0, false).unwrap()
@@ -185,7 +164,7 @@ fn encode_start_only() -> Vec<u8> {
 fn staged_ordinary_live_path_reads_base_br_sign_quant_and_commits() {
     let (payload, expected_tile) = encode_lossless_extended_quant();
     let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let start = read_start(&mut tile, &mut symbols);
     let mut state =
         TileCoeffContextState::new_for_tile_chroma(0..4, 0..4, ChromaFormatIdc::Yuv444).unwrap();
@@ -219,7 +198,7 @@ fn staged_ordinary_live_path_applies_evolving_tcq_state() {
     let mut default_tile = FrameCdfSubset::from_defaults().tile_copy();
     let (payload, mut expected_tile) = encode_evolving_tcq_levels();
     let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let start = read_start(&mut tile, &mut symbols);
     let mut state =
         TileCoeffContextState::new_for_tile_chroma(0..4, 0..4, ChromaFormatIdc::Yuv444).unwrap();
@@ -276,7 +255,7 @@ fn staged_ordinary_preflights_plane_and_bounds_without_consumption() {
     for (plane, quant_len) in [(1, 16), (0, 17)] {
         let payload = encode_start_only();
         let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-        let mut symbols = symbol_decoder(&payload);
+        let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Enabled);
         let start = read_start(&mut tile, &mut symbols);
         let tile_before = tile.clone();
         let checkpoint = symbols.checkpoint();

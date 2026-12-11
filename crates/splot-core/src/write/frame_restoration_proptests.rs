@@ -3,20 +3,18 @@
 
 #[cfg(test)]
 mod proptests {
+    use crate::test_bits::reader_at_zero;
     use super::*;
-    use crate::bitio::BitReader;
+    
     use crate::headers::frame::{
         CcsoPlaneParams, LrPlaneParams, parse_ccso_params, parse_lr_params,
     };
     use crate::headers::sequence::{ChromaFormatIdc, SuperblockSize};
-    use crate::span::ByteOffset;
+    
     use crate::test_support::base_seq;
     use proptest::prelude::*;
     fn pack(bits: &[bool]) -> Vec<u8> {
         crate::test_bits::Bits::pack_padded(bits, 16)
-    }
-    fn reader(bytes: &[u8]) -> BitReader<'_> {
-        BitReader::new(bytes, ByteOffset::new(0))
     }
     fn arbitrary_sb_size() -> impl Strategy<Value = SuperblockSize> {
         prop_oneof![Just(SuperblockSize::Block64x64), Just(SuperblockSize::Block128x128), Just(SuperblockSize::Block256x256)]
@@ -44,10 +42,10 @@ mod proptests {
             };
             let geometry = LrGeometry::new(sb_size, chroma);
             let packed = pack(&bits);
-            if let Ok(params) = parse_lr_params(&mut reader(&packed), coded_lossless, num_planes, &filter, geometry) {
+            if let Ok(params) = parse_lr_params(&mut reader_at_zero(&packed), coded_lossless, num_planes, &filter, geometry) {
                 let mut w = BitWriter::new();
                 write_lr_params(&mut w, &params, coded_lossless, num_planes, &filter, geometry).unwrap();
-                prop_assert_eq!(parse_lr_params(&mut reader(&w.into_bytes()), coded_lossless, num_planes, &filter, geometry).unwrap(), params);
+                prop_assert_eq!(parse_lr_params(&mut reader_at_zero(&w.into_bytes()), coded_lossless, num_planes, &filter, geometry).unwrap(), params);
             }
         }
         #[test]
@@ -93,10 +91,10 @@ mod proptests {
             seq.general.chroma_format_idc = if mono { ChromaFormatIdc::Monochrome } else { ChromaFormatIdc::Yuv420 };
             seq.filter.as_mut().unwrap().enable_ccso = enable_ccso;
             let packed = pack(&bits);
-            if let Ok(params) = parse_ccso_params(&mut reader(&packed), coded_lossless, &seq) {
+            if let Ok(params) = parse_ccso_params(&mut reader_at_zero(&packed), coded_lossless, &seq) {
                 let mut w = BitWriter::new();
                 write_ccso_params(&mut w, &params, coded_lossless, &seq).unwrap();
-                prop_assert_eq!(parse_ccso_params(&mut reader(&w.into_bytes()), coded_lossless, &seq).unwrap(), params);
+                prop_assert_eq!(parse_ccso_params(&mut reader_at_zero(&w.into_bytes()), coded_lossless, &seq).unwrap(), params);
             }
         }
         #[test]

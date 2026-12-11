@@ -28,7 +28,7 @@ use crate::progress::Progress;
 use crate::rate_control::{
     Cbr, ConstantQp, Crf, DecoderBuffer, FramePlanInfo, FrameType, RateController, Vbr, max_qindex,
 };
-use crate::stats::{FrameStats, psnr, ssim};
+use crate::stats::{FrameStats, psnr};
 use crate::tpl;
 use crate::trace::{
     Capture, CommittedFrame, DecisionTrace, DecisionTraceRequest, DecisionTraceStop, FrameAttempt,
@@ -1354,7 +1354,6 @@ impl Encoder {
         {
             return Err(Error::ReconSizeMismatch);
         }
-        let luma_width = frame.plane_sizes()[0].width();
         let stats = FrameStats {
             frame_index: gop_frame.frame_index,
             pts: frame.pts(),
@@ -1363,7 +1362,6 @@ impl Encoder {
             psnr_y: psnr(source_y, recon_y, bit_depth),
             psnr_u: psnr(source_u, recon_u, bit_depth),
             psnr_v: psnr(source_v, recon_v, bit_depth),
-            ssim_y: Some(ssim(source_y, recon_y, luma_width, bit_depth)),
         };
         if gop_frame.mlayer == splot_core::types::EmbeddedLayerId::BASE {
             self.rate_control.update(&stats);

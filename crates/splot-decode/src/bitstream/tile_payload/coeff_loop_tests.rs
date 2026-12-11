@@ -1,24 +1,16 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use crate::bitstream::tile_payload::symbol_decoder;
 use splot_core::Error as CoreError;
 use splot_core::error::SymbolDecoderErrorKind;
 use splot_core::span::ByteOffset;
-use splot_core::symbol::{CdfUpdateMode, Symbol, SymbolDecoder, SymbolDecoderConfig};
+use splot_core::symbol::{CdfUpdateMode, Symbol};
 use splot_core::symbol_encoder::SymbolEncoder;
 
 use super::super::cdf::block_read::BlockSymbolTraceReadError;
 use super::super::cdf::{FrameCdfSubset, TileCdfError, TileCdfSelector};
 use super::*;
-
-fn symbol_decoder(payload: &[u8], base: ByteOffset, mode: CdfUpdateMode) -> SymbolDecoder<'_> {
-    SymbolDecoder::with_base_and_config(
-        payload,
-        base,
-        SymbolDecoderConfig::new().with_cdf_update_mode(mode),
-    )
-    .unwrap()
-}
 
 fn encode_refined_eob() -> (Vec<u8>, TileCdfSubset) {
     let mut tile = FrameCdfSubset::from_defaults().tile_copy();

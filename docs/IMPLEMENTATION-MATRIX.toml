@@ -4825,7 +4825,7 @@ module = "crates/splot-encode/src/encoder.rs"
 change_id = "encoder-context-receive-packet"
 owner = "encoder"
 risk = "low"
-notes = "Encoder::receive_packet returns one Annex B temporal unit per output frame: the hidden frames coded since the last packet and one shown or show-existing frame, with the output pts and frame type and the FrameStats (bits, PSNR, SSIM) of each coded frame. The frame coder is ENC-INTRA-KEYFRAME-DC with ENC-INTER-FRAME-HEADERS. Encoder::start_decision_trace captures a bounded trace of the decisions of selected frames: each coding of a frame with its quantizer, measured bits and buffer room, partition and mode trials with their rate, distortion and outcome, and the committed partition nodes under the identity of decoder block evidence. A capture does not change the packets."
+notes = "Encoder::receive_packet returns one Annex B temporal unit per output frame: the hidden frames coded since the last packet and one shown or show-existing frame, with the output pts and frame type and the FrameStats (bits, PSNR) of each coded frame. The frame coder is ENC-INTRA-KEYFRAME-DC with ENC-INTER-FRAME-HEADERS. Encoder::start_decision_trace captures a bounded trace of the decisions of selected frames: each coding of a frame with its quantizer, measured bits and buffer room, partition and mode trials with their rate, distortion and outcome, and the committed partition nodes under the identity of decoder block evidence. A capture does not change the packets."
 
 [feature.status]
 mapped = "done"

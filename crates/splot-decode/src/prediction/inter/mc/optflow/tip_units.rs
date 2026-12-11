@@ -123,25 +123,27 @@ fn search_tip_units<T: ReconSample>(
     offset: ByteOffset,
 ) -> Result<()> {
     let mut luma = LumaReference::pair(sink.info(), block, offset);
-    for (index, &mvs) in candidates.iter().enumerate() {
-        let rect = McBlockRect::from_luma_rect(
-            block.rect.luma_x + index % columns * unit_size,
-            block.rect.luma_y + index / columns * unit_size,
-            unit_size,
-            unit_size,
-        );
-        cells.push(MotionCell::from_refinemv(if block.search_refinemv {
-            super::super::refinemv::search_unit(
-                backend,
-                &mut luma,
-                (rect, mvs, !block.refinemv_switchable),
-                &mut search.windows,
-                &mut search.predictions,
-            )?
-            .0
-        } else {
-            mvs
-        }));
+    for (row, row_candidates) in candidates.chunks(columns).enumerate() {
+        for (col, &mvs) in row_candidates.iter().enumerate() {
+            let rect = McBlockRect::from_luma_rect(
+                block.rect.luma_x + col * unit_size,
+                block.rect.luma_y + row * unit_size,
+                unit_size,
+                unit_size,
+            );
+            cells.push(MotionCell::from_refinemv(if block.search_refinemv {
+                super::super::refinemv::search_unit(
+                    backend,
+                    &mut luma,
+                    (rect, mvs, !block.refinemv_switchable),
+                    &mut search.windows,
+                    &mut search.predictions,
+                )?
+                .0
+            } else {
+                mvs
+            }));
+        }
     }
     Ok(())
 }

@@ -19,6 +19,18 @@ pub(crate) const fn plane_subsampling(chroma: ChromaFormatIdc, plane: PlaneId) -
     }
 }
 
+pub(crate) const fn plane_subsampling_idx(
+    plane: usize,
+    subsampling_x: usize,
+    subsampling_y: usize,
+) -> (usize, usize) {
+    if plane == 0 {
+        (0, 0)
+    } else {
+        (subsampling_x, subsampling_y)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct BlockRect {
     row4: u16,

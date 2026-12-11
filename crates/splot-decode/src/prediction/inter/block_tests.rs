@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use crate::bitstream::tile_payload::try_write_symbol as write_symbol;
 use crate::reference::buffer::RefSlots;
 use splot_core::error::SymbolCdfErrorKind;
 use splot_core::headers::sequence::{DrlReorder, SuperblockSize};
 use splot_core::span::{BitOffset, ByteOffset};
-use splot_core::symbol::{CdfUpdateMode, Symbol, SymbolDecoder, SymbolDecoderConfig};
+use splot_core::symbol::{CdfUpdateMode, SymbolDecoder, SymbolDecoderConfig};
 use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, InterIntraMode,
@@ -1135,18 +1136,6 @@ fn interintra_scratch_reuses_pixel_and_fallback_edge_storage() -> TestResult {
     })?;
 
     assert_eq!(scratch.storage_identity(), warmed);
-    Ok(())
-}
-
-fn write_symbol(
-    tile: &mut crate::bitstream::tile_payload::TileCdfSubset,
-    encoder: &mut SymbolEncoder,
-    selector: TileCdfSelector,
-    value: u8,
-) -> TestResult {
-    tile.with_row_mut(selector, |row| {
-        encoder.write_symbol_u16(row, Symbol::new(value))
-    })??;
     Ok(())
 }
 

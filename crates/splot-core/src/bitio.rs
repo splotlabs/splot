@@ -190,6 +190,19 @@ impl<'a> BitReader<'a> {
         Ok(self.read_bits(n)? as u8)
     }
 
+    /// Skips `n` bits, reading them in 32-bit chunks.
+    ///
+    /// # Errors
+    /// Returns [`Error::UnexpectedEof`] at end of input, with the reader positioned at end of input.
+    pub fn skip_bits(&mut self, mut n: u64) -> Result<()> {
+        while n > 0 {
+            let chunk = n.min(32) as u32;
+            self.read_bits(chunk)?;
+            n -= u64::from(chunk);
+        }
+        Ok(())
+    }
+
     /// Reads an AV2 `su(n)` signed integer descriptor (AV2 v1.0.0 § 4.11.7).
     ///
     /// # Errors

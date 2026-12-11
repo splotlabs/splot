@@ -13,8 +13,9 @@ use super::{
     DecodeLimits, SymbolDecoder, TilePartitionBounds, TilePartitionCall, TilePartitionFrameFacts,
     TilePartitionLoopRestorationPlaneTool, TilePartitionLoopRestorationState,
     TilePartitionTraversalError, checked_add, checked_mul, checked_mul_shifted, checked_shl,
-    checked_sub, plane_range_for_tree_type, plane_subsampling,
+    checked_sub, plane_range_for_tree_type,
 };
+use crate::tile::block_context::plane_subsampling_idx;
 
 pub(super) const MI_SIZE: usize = 4;
 const LR_BANK_SIZE: usize = 4;
@@ -161,7 +162,11 @@ fn read_lr_units_for_plane(
     lr_activity: &mut WienerNsLrUnitActivity,
     limits: DecodeLimits,
 ) -> Result<(), TilePartitionTraversalError> {
-    let (sub_x, sub_y) = plane_subsampling(frame, plane);
+    let (sub_x, sub_y) = plane_subsampling_idx(
+        plane,
+        usize::from(frame.subsampling_x),
+        usize::from(frame.subsampling_y),
+    );
     let (rows, cols) = lr_unit_ranges(plane, unit_size, frame, call, tile_bounds, w, h)?;
     for unit_row in rows {
         for unit_col in cols.clone() {
@@ -247,7 +252,11 @@ fn lr_unit_ranges(
             TilePartitionTraversalError::InvalidLoopRestorationUnitSize { plane, unit_size },
         );
     }
-    let (sub_x, sub_y) = plane_subsampling(frame, plane);
+    let (sub_x, sub_y) = plane_subsampling_idx(
+        plane,
+        usize::from(frame.subsampling_x),
+        usize::from(frame.subsampling_y),
+    );
     let sample_step_x = MI_SIZE >> sub_x;
     let sample_step_y = MI_SIZE >> sub_y;
 
@@ -359,7 +368,11 @@ pub fn pc_wiener_unit_source_blocks(
     let TilePartitionLoopRestorationState::Frame(lr) = frame.loop_restoration else {
         return Ok(Vec::new());
     };
-    let (sub_x, sub_y) = plane_subsampling(frame, plane);
+    let (sub_x, sub_y) = plane_subsampling_idx(
+        plane,
+        usize::from(frame.subsampling_x),
+        usize::from(frame.subsampling_y),
+    );
     let mut activity = WienerNsLrUnitActivity::default();
     record_active_wiener_ns_source_blocks_for_unit(
         LrSourceBlockDerivation {

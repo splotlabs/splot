@@ -1,23 +1,15 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use crate::bitstream::tile_payload::symbol_decoder;
 use splot_core::span::ByteOffset;
-use splot_core::symbol::{CdfUpdateMode, Symbol, SymbolDecoder, SymbolDecoderConfig};
+use splot_core::symbol::{CdfUpdateMode, Symbol};
 use splot_core::symbol_encoder::SymbolEncoder;
 
 use super::read_single_ref;
 use crate::bitstream::tile_payload::{FrameCdfSubset, TileCdfSelector, TileCdfSubset};
 
 const REFS_PER_FRAME: usize = 7;
-
-fn symbol_decoder(payload: &[u8]) -> SymbolDecoder<'_> {
-    SymbolDecoder::with_base_and_config(
-        payload,
-        ByteOffset::new(0),
-        SymbolDecoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Enabled),
-    )
-    .unwrap()
-}
 
 fn encode_single_ref(
     tile: &mut TileCdfSubset,
@@ -74,7 +66,7 @@ fn single_ref_selection_roundtrips_through_symbol_encoder_for_every_value() {
         let (mut enc_tile, bytes) = encode_selection(num_total_refs, &contexts, selection);
 
         let mut dec_tile = FrameCdfSubset::from_defaults().tile_copy();
-        let mut symbols = symbol_decoder(&bytes);
+        let mut symbols = symbol_decoder(&bytes, ByteOffset::new(0), CdfUpdateMode::Enabled);
         let decoded = read_single_ref(&mut dec_tile, &mut symbols, num_total_refs, |i| contexts[i]);
 
         assert_eq!(
@@ -106,7 +98,7 @@ fn single_ref_roundtrips_across_num_total_refs_and_distinct_contexts() {
             let (_, bytes) = encode_selection(num_total_refs, &contexts, selection);
 
             let mut dec_tile = FrameCdfSubset::from_defaults().tile_copy();
-            let mut symbols = symbol_decoder(&bytes);
+            let mut symbols = symbol_decoder(&bytes, ByteOffset::new(0), CdfUpdateMode::Enabled);
             let decoded =
                 read_single_ref(&mut dec_tile, &mut symbols, num_total_refs, |i| contexts[i]);
 
@@ -128,7 +120,7 @@ fn single_ref_context_indexing_is_load_bearing() {
     let (_, bytes) = encode_selection(num_total_refs, &encode_contexts, selection);
 
     let mut dec_tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&bytes);
+    let mut symbols = symbol_decoder(&bytes, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let decoded = read_single_ref(&mut dec_tile, &mut symbols, num_total_refs, |i| {
         encode_contexts[i]
     });
@@ -138,7 +130,7 @@ fn single_ref_context_indexing_is_load_bearing() {
     let mut wrong_contexts = encode_contexts;
     wrong_contexts[2] = 0;
     let mut dec_tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&bytes);
+    let mut symbols = symbol_decoder(&bytes, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let wrong = read_single_ref(&mut dec_tile, &mut symbols, num_total_refs, |i| {
         wrong_contexts[i]
     });
@@ -153,7 +145,7 @@ fn single_ref_context_indexing_is_load_bearing() {
 fn single_ref_num_total_refs_one_returns_zero_without_reading() {
     let mut dec_tile = FrameCdfSubset::from_defaults().tile_copy();
     let payload = [0x80u8, 0x00];
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let before = symbols.consumed_bits();
     let selection = read_single_ref(&mut dec_tile, &mut symbols, 1, |_| 0);
     assert_eq!(selection, 0, "NumTotalRefs == 1 -> RefFrame[0] == 0");
@@ -164,7 +156,7 @@ fn single_ref_num_total_refs_one_returns_zero_without_reading() {
 fn single_ref_zero_refs_reads_nothing() {
     let mut dec_tile = FrameCdfSubset::from_defaults().tile_copy();
     let payload = [0x80u8, 0x00];
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let before = symbols.consumed_bits();
     assert_eq!(read_single_ref(&mut dec_tile, &mut symbols, 0, |_| 0), 0);
     assert_eq!(symbols.consumed_bits(), before);
@@ -174,7 +166,7 @@ fn single_ref_zero_refs_reads_nothing() {
 fn single_ref_out_of_range_context_is_a_typed_error_not_a_panic() {
     let mut dec_tile = FrameCdfSubset::from_defaults().tile_copy();
     let payload = [0x80u8, 0x00, 0x00];
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Enabled);
     assert!(read_single_ref(&mut dec_tile, &mut symbols, 2, |_| 3) < 2);
 }
 
@@ -182,7 +174,7 @@ fn single_ref_out_of_range_context_is_a_typed_error_not_a_panic() {
 fn single_ref_short_buffer_does_not_panic() {
     let mut dec_tile = FrameCdfSubset::from_defaults().tile_copy();
     let payload = [0x00u8];
-    let mut symbols = symbol_decoder(&payload);
+    let mut symbols = symbol_decoder(&payload, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let contexts = distinct_contexts(6);
     let selection = read_single_ref(&mut dec_tile, &mut symbols, REFS_PER_FRAME, |i| contexts[i]);
     assert!(selection < REFS_PER_FRAME);

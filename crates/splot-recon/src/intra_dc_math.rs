@@ -447,16 +447,7 @@ pub(crate) fn resolve_division(num: i32, den: i32, shift: u8) -> i16 {
 }
 
 pub(crate) fn round2_u32(value: u32, shift: u8) -> u32 {
-    let shift = u32::from(shift);
-    if shift == 0 {
-        value
-    } else if shift < u32::BITS {
-        (value >> shift) + ((value >> (shift - 1)) & 1)
-    } else if shift == u32::BITS {
-        value >> (u32::BITS - 1)
-    } else {
-        0
-    }
+    splot_core::math::round2_unsigned(u64::from(value), u32::from(shift)) as u32
 }
 
 /// AV2 §7.13.2.9 / §7.13.2.12 `resolve_divisor(D)`: decomposes `D` so that `1/D ≈ scale / 2^shift`, returning `(shift, scale)` with `scale` at `DIV_LUT_PREC_BITS` precision.

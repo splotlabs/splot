@@ -3,17 +3,15 @@
 
 #[cfg(test)]
 mod tests {
+    use crate::test_bits::reader_at_zero;
     use super::*;
-    use crate::bitio::BitReader;
+    
     use crate::headers::frame::restoration::MAX_LR_PLANES;
     use crate::headers::frame::{parse_ccso_params, parse_lr_params};
     use crate::headers::sequence::{ChromaFormatIdc, SuperblockSize};
-    use crate::span::ByteOffset;
+    
     use crate::test_bits::Bits;
     use crate::test_support::base_seq;
-    fn reader(bytes: &[u8]) -> BitReader<'_> {
-        BitReader::new(bytes, ByteOffset::new(0))
-    }
     fn restoration_enabled() -> SequenceFilterConfig {
         SequenceFilterConfig {
             enable_restoration: true,
@@ -45,7 +43,7 @@ mod tests {
         let g128 = geom(SuperblockSize::Block128x128, ChromaFormatIdc::Yuv420);
         let mut disabled = restoration_enabled();
         disabled.enable_restoration = false;
-        let empty = parse_lr_params(&mut reader(&[]), false, 3, &disabled, g128).unwrap();
+        let empty = parse_lr_params(&mut reader_at_zero(&[]), false, 3, &disabled, g128).unwrap();
         let mut w = BitWriter::new();
         write_lr_params(&mut w, &empty, false, 3, &disabled, g128).unwrap();
         assert_eq!(w.bit_len(), 0);
@@ -53,10 +51,10 @@ mod tests {
         let mut b_both = Bits::default(); b_both.ns(3, 4); b_both.bit(0); b_both.ns(1, 2); b_both.bit(0); b_both.ns(0, 2); b_both.bit(1); b_both.bit(1);
         let mut b_mono = Bits::default(); b_mono.ns(1, 4); b_mono.bit(1);
         for (bits, n, g) in [(b_none, 3u8, g128), (b_both, 3, g128), (b_mono, 1, geom(SuperblockSize::Block128x128, ChromaFormatIdc::Monochrome))] {
-            let params = parse_lr_params(&mut reader(&bits.into_bytes()), false, n, &restoration_enabled(), g).unwrap();
+            let params = parse_lr_params(&mut reader_at_zero(&bits.into_bytes()), false, n, &restoration_enabled(), g).unwrap();
             let mut w = BitWriter::new();
             write_lr_params(&mut w, &params, false, n, &restoration_enabled(), g).unwrap();
-            assert_eq!(parse_lr_params(&mut reader(&w.into_bytes()), false, n, &restoration_enabled(), g).unwrap(), params);
+            assert_eq!(parse_lr_params(&mut reader_at_zero(&w.into_bytes()), false, n, &restoration_enabled(), g).unwrap(), params);
         }
         assert_lr_rejected(&lr_params(false, vec![lr_plane(FrameRestorationType::None)], [256, 128, 128]), 3, g128, "lr_num_planes");
         assert_lr_rejected(&lr_params(true, vec![lr_plane(FrameRestorationType::None), lr_plane(FrameRestorationType::PcWiener), lr_plane(FrameRestorationType::None)], [64, 32, 32]), 3, g128, "lr_tool_index");
@@ -80,10 +78,10 @@ mod tests {
         for _ in 0..4 { b_full.tu(3, 7); }
         b_full.raw("00");
         for bits in [b_bo, b_full] {
-            let parsed = parse_ccso_params(&mut reader(&bits.into_bytes()), false, &seq).unwrap();
+            let parsed = parse_ccso_params(&mut reader_at_zero(&bits.into_bytes()), false, &seq).unwrap();
             let mut w = BitWriter::new();
             write_ccso_params(&mut w, &parsed, false, &seq).unwrap();
-            assert_eq!(parse_ccso_params(&mut reader(&w.into_bytes()), false, &seq).unwrap(), parsed);
+            assert_eq!(parse_ccso_params(&mut reader_at_zero(&w.into_bytes()), false, &seq).unwrap(), parsed);
         }
         let mut w = BitWriter::new();
         assert!(write_ccso_params(&mut w, &disabled_params, false, &seq).is_err() && w.bit_len() == 0);

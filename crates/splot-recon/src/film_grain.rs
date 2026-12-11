@@ -1205,11 +1205,7 @@ fn scale_lut(lut: &[i32; SCALING_LUT_LEN], index: i32, bit_depth: u8) -> i32 {
 
 #[cfg(test)]
 fn round2(value: i32, shift: u8) -> i32 {
-    if shift == 0 {
-        value
-    } else {
-        (value + (1_i32 << (shift - 1))) >> shift
-    }
+    crate::math::round2_i32(value, u32::from(shift))
 }
 
 struct GrainRng {

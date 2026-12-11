@@ -4,13 +4,11 @@
 
 #[cfg(test)]
 mod tests {
+    use crate::test_bits::reader_at_zero;
     use super::*;
-    use crate::bitio::BitReader;
+    
     use crate::headers::frame::{parse_film_grain_config, parse_intra_tail, read_tx_mode};
-    use crate::span::ByteOffset;
-    fn reader(bytes: &[u8]) -> BitReader<'_> {
-        BitReader::new(bytes, ByteOffset::new(0))
-    }
+    
     fn base_input() -> FrameTailInput {
         FrameTailInput {
             coded_lossless: false,
@@ -25,7 +23,7 @@ mod tests {
         let mut writer = BitWriter::new();
         write_tx_mode(&mut writer, TxMode::Only4x4, true).unwrap();
         assert_eq!(writer.bit_len(), 0);
-        assert_eq!(read_tx_mode(&mut reader(&[]), true).unwrap(), TxMode::Only4x4);
+        assert_eq!(read_tx_mode(&mut reader_at_zero(&[]), true).unwrap(), TxMode::Only4x4);
     }
     #[test]
     fn tx_mode_largest_and_select_round_trip() {
@@ -33,7 +31,7 @@ mod tests {
             let mut writer = BitWriter::new();
             write_tx_mode(&mut writer, mode, false).unwrap();
             let bytes = writer.into_bytes();
-            assert_eq!(read_tx_mode(&mut reader(&bytes), false).unwrap(), mode);
+            assert_eq!(read_tx_mode(&mut reader_at_zero(&bytes), false).unwrap(), mode);
         }
     }
     #[test]
@@ -58,7 +56,7 @@ mod tests {
         let mut writer = BitWriter::new();
         write_film_grain_config(&mut writer, &fg, &input).unwrap();
         let bytes = writer.into_bytes();
-        let reparsed = parse_film_grain_config(&mut reader(&bytes), &input).unwrap();
+        let reparsed = parse_film_grain_config(&mut reader_at_zero(&bytes), &input).unwrap();
         assert_eq!(reparsed, fg);
     }
     #[test]
@@ -214,7 +212,7 @@ mod tests {
         let mut writer = BitWriter::new();
         write_intra_tail(&mut writer, tail, &input).unwrap();
         let bytes = writer.into_bytes();
-        let reparsed = parse_intra_tail(&mut reader(&bytes), &input).unwrap();
+        let reparsed = parse_intra_tail(&mut reader_at_zero(&bytes), &input).unwrap();
         assert_eq!(&reparsed, tail);
     }
     fn base_tail() -> FrameHeaderTail {

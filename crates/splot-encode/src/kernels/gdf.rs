@@ -21,14 +21,7 @@ const LANES: usize = 8;
 /// `Round2Signed(err * scale, shift)` (§ 4.7).
 #[cfg(test)]
 fn residual(err: i32, scale: i32, shift: u32) -> i32 {
-    let value = err * scale;
-    if shift == 0 {
-        value
-    } else if value >= 0 {
-        (value + (1 << (shift - 1))) >> shift
-    } else {
-        -((-value + (1 << (shift - 1))) >> shift)
-    }
+    splot_recon::math::round2_signed_i32(err * scale, shift)
 }
 
 /// Adds `(sample - src)^2` of `lr` (index 0) and of GDF at scales 1 to 4

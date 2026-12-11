@@ -268,11 +268,11 @@ pub(super) fn lowered_pred_mv(
 #[cfg(test)]
 mod tests {
 
-    use splot_core::symbol::{CdfUpdateMode, Symbol, SymbolDecoderConfig};
+    use splot_core::symbol::{CdfUpdateMode, Symbol};
     use splot_core::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig};
 
     use super::*;
-    use crate::bitstream::tile_payload::FrameCdfSubset;
+    use crate::bitstream::tile_payload::{FrameCdfSubset, symbol_decoder};
 
     const TILE_OFFSET: ByteOffset = ByteOffset::new(0);
 
@@ -306,20 +306,11 @@ mod tests {
         encode_indexed_symbols(sequence, |idx| TileCdfSelector::TipDrlMode { idx })
     }
 
-    fn symbol_decoder(payload: &[u8]) -> SymbolDecoder<'_> {
-        SymbolDecoder::with_base_and_config(
-            payload,
-            TILE_OFFSET,
-            SymbolDecoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Enabled),
-        )
-        .unwrap()
-    }
-
     #[test]
     fn drl_idx_from_skips_prefix_indices() {
         let payload = encode_drl_symbols(&[(2, 0)]);
         let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-        let mut symbols = symbol_decoder(&payload);
+        let mut symbols = symbol_decoder(&payload, TILE_OFFSET, CdfUpdateMode::Enabled);
 
         let idx = read_drl_idx_from(&mut tile, &mut symbols, 0, 3, 2);
 
@@ -330,7 +321,7 @@ mod tests {
     fn drl_idx_from_continues_after_one_symbol() {
         let payload = encode_drl_symbols(&[(1, 1), (2, 0)]);
         let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-        let mut symbols = symbol_decoder(&payload);
+        let mut symbols = symbol_decoder(&payload, TILE_OFFSET, CdfUpdateMode::Enabled);
 
         let idx = read_drl_idx_from(&mut tile, &mut symbols, 0, 3, 1);
 
@@ -341,7 +332,7 @@ mod tests {
     fn drl_idx_from_at_cap_reads_no_symbol() {
         let payload = encode_drl_symbols(&[]);
         let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-        let mut symbols = symbol_decoder(&payload);
+        let mut symbols = symbol_decoder(&payload, TILE_OFFSET, CdfUpdateMode::Enabled);
 
         let idx = read_drl_idx_from(&mut tile, &mut symbols, 0, 3, 4);
 
@@ -353,7 +344,7 @@ mod tests {
         reader: fn(&mut TileCdfSubset, &mut SymbolDecoder<'_>, u32, ByteOffset) -> Result<usize>,
     ) {
         let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-        let mut symbols = symbol_decoder(payload);
+        let mut symbols = symbol_decoder(payload, TILE_OFFSET, CdfUpdateMode::Enabled);
 
         let idx = reader(&mut tile, &mut symbols, 3, TILE_OFFSET).unwrap();
 

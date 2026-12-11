@@ -428,9 +428,9 @@ pub struct TipFramePlan {
 #[derive(Debug)]
 struct TipBlockPlan {
     plan: TipReferencePlan,
+    columns: usize,
     unit_size: usize,
     unit_count: usize,
-    block_w: usize,
     block_h: usize,
     batch_rect: mc::McBlockRect,
     batch_has_chroma: bool,
@@ -439,12 +439,8 @@ struct TipBlockPlan {
 }
 
 impl TipBlockPlan {
-    const fn columns(&self) -> usize {
-        self.block_w / self.unit_size
-    }
-
     const fn unit_rect(&self, index: usize) -> mc::McBlockRect {
-        let (columns, size) = (self.columns(), self.unit_size);
+        let (columns, size) = (self.columns, self.unit_size);
         mc::McBlockRect::from_luma_rect(
             self.batch_rect.luma_x + index % columns * size,
             self.batch_rect.luma_y + index / columns * size,
@@ -621,9 +617,9 @@ impl TipFramePlan {
         );
         Ok(TipBlockPlan {
             plan,
+            columns: block_w / unit_size,
             unit_size,
             unit_count,
-            block_w,
             block_h,
             batch_rect: mc::McBlockRect {
                 luma_x: placed.luma_x(),
@@ -659,7 +655,7 @@ fn batch_candidates(
         let candidate = temporal
             .tip_candidate_row(y8 + row * step, placed.block.mv)
             .ok_or(DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-        for column in 0..plan.columns() {
+        for column in 0..plan.columns {
             unit_mvs.push(
                 candidate(x8 + column * step)
                     .ok_or(DecodeHeaderStateError::InvalidInterTemporalMotionState)?,
@@ -725,7 +721,7 @@ pub(super) fn predict_block<T: ReconSample>(
         field: "TIP compound batch",
     })?;
     let prediction = held.prediction(&plan.plan, &frame.scalings);
-    let grid = (plan.columns(), plan.unit_size);
+    let grid = (plan.columns, plan.unit_size);
     let Some(block) = prediction
         .block_params(&plan.batch_unit(first))
         .into_compound()
@@ -791,7 +787,7 @@ fn push_batch_records(
             context: "compound motion-grid lookup",
         })
     };
-    let columns = plan.columns();
+    let columns = plan.columns;
     for row_start in (0..plan.unit_count).step_by(columns.max(1)) {
         let mut run = (row_start, stored(row_start)?);
         for index in row_start + 1..=row_start + columns {
