@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## [0.5.0](https://github.com/splotlabs/splot/compare/v0.4.0...v0.5.0) - 2026-12-10
+
+### Added
+
+- *(perf)* register SIMD kernels for individual verification and measurement ([#2363](https://github.com/splotlabs/splot/pull/2363))
+- *(perf)* qualify paired SIMD kernel measurements ([#2333](https://github.com/splotlabs/splot/pull/2333))
+
+### Fixed
+
+- *(decode)* keep TIP chroma deblocking level unclamped above MaxQ ([#2366](https://github.com/splotlabs/splot/pull/2366))
+- *(encode)* omit allow_df_sub_pu and CCSO reuse on switch frames ([#2334](https://github.com/splotlabs/splot/pull/2334))
+
+### Other
+
+- *(parallel)* unify runtime without rayon and scale decode/encode ([#2365](https://github.com/splotlabs/splot/pull/2365))
+- *(deps)* update locked crates to their newest compatible versions ([#2309](https://github.com/splotlabs/splot/pull/2309))
+- *(decode)* address decode-path audit follow-ups ([#2332](https://github.com/splotlabs/splot/pull/2332))
+- *(decode)* decode-path audit optimizations (LR, CDEF, deblock, residual, intra, scheduling) ([#2311](https://github.com/splotlabs/splot/pull/2311))
+
 ## [0.4.0](https://github.com/splotlabs/splot/compare/v0.3.0...v0.4.0) - 2026-12-09
 
 ### Added
