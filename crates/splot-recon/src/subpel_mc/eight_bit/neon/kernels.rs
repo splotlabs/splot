@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The kernels of one horizontal-sum form, defined by `kernels` in `super::mla` and `super::sdot`.
+//! The kernels of one horizontal-sum form, defined by `kernels` in `super::mla`, `super::sdot` and `super::usdot`. A shape without a horizontal pass is the one of `super::mla` in every form.
 
 macro_rules! kernels {
     ($features:literal) => {
@@ -23,7 +23,7 @@ macro_rules! kernels {
         /// sums or samples kept in a register ring for the vertical pass.
         #[inline(never)]
         #[target_feature(enable = $features)]
-        fn strip_block<const H: usize, const V: usize, const N: usize, O: ByteOut>(
+        pub(super) fn strip_block<const H: usize, const V: usize, const N: usize, O: ByteOut>(
             t: Neon,
             block: &Block<'_, u8>,
             out: &mut O,
@@ -105,7 +105,7 @@ macro_rules! kernels {
         /// which no tap weighs.
         #[inline(never)]
         #[target_feature(enable = $features)]
-        fn pair_block<const H: usize, const V: usize, O: ByteOut>(
+        pub(super) fn pair_block<const H: usize, const V: usize, O: ByteOut>(
             t: Neon,
             block: &Block<'_, u8>,
             out: &mut O,
@@ -330,7 +330,7 @@ macro_rules! kernels {
         /// passes have `H` and `V` tap pairs.
         #[inline(never)]
         #[target_feature(enable = $features)]
-        fn cell_groups<const W: usize, const H: usize, const V: usize, const C: bool>(
+        pub(super) fn cell_groups<const W: usize, const H: usize, const V: usize, const C: bool>(
             t: Neon,
             source: &[u8],
             (base, stride): (usize, usize),

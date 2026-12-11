@@ -254,13 +254,16 @@ impl<P: Pred> ByteOut for Average<'_, P, u8> {
 macro_rules! strip_shapes {
     ($key:expr, $f:ident::<$o:ident> $args:tt) => {
         strip_shapes!(@ $key, $f $o $args, [
-            0 0 0 8, 1 0 1 8, 2 0 2 8, 3 0 3 8, 4 0 4 8, 5 2 0 8, 6 2 1 8, 7 2 2 8, 8 2 3 8,
-            9 2 4 8, 10 4 0 8, 11 4 1 8, 12 4 2 8, 13 4 3 8, 14 4 4 8, 15 0 0 16, 16 0 1 16,
-            17 0 2 16, 18 0 3 16, 19 0 4 16, 20 2 0 16, 25 4 0 16
+            0 0 8, 1 1 8, 2 2 8, 3 3 8, 4 4 8, 15 0 16, 16 1 16, 17 2 16, 18 3 16, 19 4 16
+        ], [
+            5 2 0 8, 6 2 1 8, 7 2 2 8, 8 2 3 8, 9 2 4 8, 10 4 0 8, 11 4 1 8, 12 4 2 8, 13 4 3 8,
+            14 4 4 8, 20 2 0 16, 25 4 0 16
         ])
     };
-    (@ $key:expr, $f:ident $o:ident $args:tt, [$($k:literal $hh:literal $vv:literal $n:literal),*]) => {
+    (@ $key:expr, $f:ident $o:ident $args:tt, [$($k0:literal $v0:literal $n0:literal),*],
+        [$($k:literal $hh:literal $vv:literal $n:literal),*]) => {
         match $key {
+            $($k0 => super::mla::$f::<0, $v0, $n0, $o> $args,)*
             $($k => $f::<$hh, $vv, $n, $o> $args,)*
             _ => {}
         }
@@ -269,11 +272,12 @@ macro_rules! strip_shapes {
 
 macro_rules! pair_shapes {
     ($key:expr, $f:ident::<$o:ident> $args:tt) => {
-        pair_shapes!(@ $key, $f $o $args,
-            [0 0 0, 1 0 1, 2 0 2, 3 0 3, 4 0 4, 5 2 0, 6 2 1, 7 2 2, 8 2 3, 9 2 4])
+        pair_shapes!(@ $key, $f $o $args, [0 0, 1 1, 2 2, 3 3, 4 4], [5 2 0, 6 2 1, 7 2 2, 8 2 3, 9 2 4])
     };
-    (@ $key:expr, $f:ident $o:ident $args:tt, [$($k:literal $hh:literal $vv:literal),*]) => {
+    (@ $key:expr, $f:ident $o:ident $args:tt, [$($k0:literal $v0:literal),*],
+        [$($k:literal $hh:literal $vv:literal),*]) => {
         match $key {
+            $($k0 => super::mla::$f::<0, $v0, $o> $args,)*
             $($k => $f::<$hh, $vv, $o> $args,)*
             _ => {}
         }
@@ -283,17 +287,19 @@ macro_rules! pair_shapes {
 macro_rules! cells {
     ($h:expr, $v:expr, $c:expr, $args:tt) => {
         if W == 4 {
-            cells!(@ 3 * $h + $v, $c, $args, [0 0 0, 1 0 1, 2 0 2, 3 1 0, 4 1 1, 5 1 2, 6 2 0, 7 2 1, 8 2 2])
+            cells!(@ 3 * $h + $v, $c, $args, [0 0, 1 1, 2 2], [3 1 0, 4 1 1, 5 1 2, 6 2 0, 7 2 1, 8 2 2])
         } else {
-            cells!(@ 5 * $h + $v, $c, $args, [
-                0 0 0, 1 0 1, 2 0 2, 3 0 3, 4 0 4, 5 1 0, 6 1 1, 7 1 2, 8 1 3, 9 1 4, 10 2 0,
-                11 2 1, 12 2 2, 13 2 3, 14 2 4, 15 3 0, 16 3 1, 17 3 2, 18 3 3, 19 3 4, 20 4 0,
-                21 4 1, 22 4 2, 23 4 3, 24 4 4
+            cells!(@ 5 * $h + $v, $c, $args, [0 0, 1 1, 2 2, 3 3, 4 4], [
+                5 1 0, 6 1 1, 7 1 2, 8 1 3, 9 1 4, 10 2 0, 11 2 1, 12 2 2, 13 2 3, 14 2 4, 15 3 0,
+                16 3 1, 17 3 2, 18 3 3, 19 3 4, 20 4 0, 21 4 1, 22 4 2, 23 4 3, 24 4 4
             ])
         }
     };
-    (@ $key:expr, $c:expr, $args:tt, [$($k:literal $hh:literal $vv:literal),*]) => {
+    (@ $key:expr, $c:expr, $args:tt, [$($k0:literal $v0:literal),*],
+        [$($k:literal $hh:literal $vv:literal),*]) => {
         match ($key, $c) {
+            $(($k0, false) => super::mla::cell_groups::<W, 0, $v0, false> $args,)*
+            $(($k0, true) => super::mla::cell_groups::<W, 0, $v0, true> $args,)*
             $(($k, false) => cell_groups::<W, $hh, $vv, false> $args,)*
             $(($k, true) => cell_groups::<W, $hh, $vv, true> $args,)*
             _ => [vdupq_n_s16(0); W],
