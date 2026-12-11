@@ -196,7 +196,3 @@ fn cdf_rows_valid<const N: usize>(rows: &[[u16; N]]) -> bool {
             && row[N - 2] >> CDF_COUNT_SHIFT <= 32
     })
 }
-
-pub(crate) const fn floor_log2(value: u32) -> u32 {
-    u32::BITS - 1 - value.leading_zeros()
-}

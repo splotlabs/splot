@@ -51,8 +51,9 @@ pub(in crate::bitstream::tile_payload::cdf) use self::util::{
     avg_cdf_store, blend_cdf_store, scale_cdf_store,
 };
 use self::util::{
-    checked_context, checked_plane, checked_square_split_plane, floor_log2, tx_partition_type_array,
+    checked_context, checked_plane, checked_square_split_plane, tx_partition_type_array,
 };
+use splot_core::headers::frame::floor_log2_u32;
 pub(crate) const CDF_PROB_SCALE: u32 = 1 << 15;
 pub(crate) const DO_SPLIT_PLANE_CONTEXTS: usize = 2;
 pub(crate) const DO_SQUARE_SPLIT_VALID_PLANE_CONTEXTS: usize = 1;
@@ -956,7 +957,7 @@ pub fn tile_cdf_save_policy(
         });
     }
 
-    let num_log2 = floor_log2(tile_count).min(3) as u8;
+    let num_log2 = floor_log2_u32(tile_count).min(3) as u8;
     let mut copy_cdf = false;
     let mut avg_cdf = false;
     if input.enable_avg_cdf && input.avg_cdf_type {

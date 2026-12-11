@@ -135,7 +135,11 @@ impl TileBlockDecodedState {
     }
 
     pub(crate) const fn subsampling(&self, plane: usize) -> (usize, usize) {
-        plane_subsampling(plane, self.subsampling_x, self.subsampling_y)
+        crate::tile::block_context::plane_subsampling_idx(
+            plane,
+            self.subsampling_x,
+            self.subsampling_y,
+        )
     }
 
     #[inline]
@@ -288,18 +292,6 @@ impl TileBlockDecodedState {
     #[inline]
     pub fn raw_rows_mut(&mut self, plane: usize) -> &mut [u64] {
         &mut self.rows[plane]
-    }
-}
-
-const fn plane_subsampling(
-    plane: usize,
-    subsampling_x: usize,
-    subsampling_y: usize,
-) -> (usize, usize) {
-    if plane == 0 {
-        (0, 0)
-    } else {
-        (subsampling_x, subsampling_y)
     }
 }
 

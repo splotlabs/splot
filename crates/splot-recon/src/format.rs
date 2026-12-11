@@ -96,6 +96,15 @@ impl PixelFormat {
         }
     }
 
+    /// Returns the `(subsampling_x, subsampling_y)` shift for `plane`; luma is never subsampled.
+    #[must_use]
+    pub const fn plane_subsampling(self, plane: PlaneId) -> (u8, u8) {
+        match plane {
+            PlaneId::Y => (0, 0),
+            PlaneId::U | PlaneId::V => (self.subsampling_x(), self.subsampling_y()),
+        }
+    }
+
     /// Returns the stable label of decode hash reports: `monochrome`, `yuv420`, `yuv422` or `yuv444`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {

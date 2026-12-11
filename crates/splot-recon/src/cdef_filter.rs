@@ -11,6 +11,7 @@ use fearless_simd::{
 };
 
 use crate::ReconSample;
+use splot_core::headers::frame::floor_log2_u32;
 use splot_core::simd::SimdBackend;
 
 const DIV_TABLE: [i32; 9] = [0, 840, 420, 280, 210, 168, 140, 120, 105];
@@ -37,10 +38,6 @@ pub const CDEF_UV_DIR: [[[usize; 8]; 2]; 2] = [
     [[0, 1, 2, 3, 4, 5, 6, 7], [1, 2, 2, 2, 3, 4, 6, 0]],
     [[7, 0, 2, 4, 5, 6, 6, 6], [0, 1, 2, 3, 4, 5, 6, 7]],
 ];
-
-const fn floor_log2(x: u32) -> u32 {
-    if x == 0 { 0 } else { x.ilog2() }
-}
 
 macro_rules! with_direction_kernel {
     ($backend:ident, $all:literal, $call:ident) => {{
@@ -329,7 +326,7 @@ pub(crate) fn cdef_constrain(diff: i32, threshold: i32, damping: i32) -> i32 {
     if threshold == 0 {
         return 0;
     }
-    let damping_adj = (damping - floor_log2(threshold as u32) as i32).max(0);
+    let damping_adj = (damping - floor_log2_u32(threshold as u32) as i32).max(0);
     let abs = diff.abs();
     let magnitude = (threshold - (abs >> damping_adj)).clamp(0, abs);
     if diff < 0 { -magnitude } else { magnitude }
@@ -1271,7 +1268,7 @@ const fn constrain_damping_adj(threshold: i32, damping: i32) -> i32 {
     if threshold == 0 {
         return 0;
     }
-    let adj = damping - floor_log2(threshold as u32) as i32;
+    let adj = damping - floor_log2_u32(threshold as u32) as i32;
     if adj < 0 { 0 } else { adj }
 }
 

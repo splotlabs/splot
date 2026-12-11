@@ -46,6 +46,13 @@ pub const fn floor_log2(x: u64) -> u32 {
     if x < 2 { 0 } else { x.ilog2() }
 }
 
+/// `FloorLog2(x)` (AV2 v1.0.0 § 4.7) for `u32`, with `FloorLog2(0) == 0`.
+#[inline]
+#[must_use]
+pub const fn floor_log2_u32(x: u32) -> u32 {
+    if x < 2 { 0 } else { x.ilog2() }
+}
+
 #[cfg(test)]
 pub(crate) fn parse_frame_size(
     reader: &mut BitReader<'_>,
@@ -126,6 +133,11 @@ mod tests {
         assert_eq!(floor_log2(2), 1);
         assert_eq!(floor_log2(4096), 12);
         assert_eq!(floor_log2(4095), 11);
+        assert_eq!(floor_log2_u32(0), 0);
+        assert_eq!(floor_log2_u32(1), 0);
+        assert_eq!(floor_log2_u32(2), 1);
+        assert_eq!(floor_log2_u32(4096), 12);
+        assert_eq!(floor_log2_u32(u32::MAX), 31);
     }
     #[test]
     fn frame_size_override_reads_explicit_width_and_height() {

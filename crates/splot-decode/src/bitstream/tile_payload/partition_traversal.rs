@@ -719,17 +719,6 @@ fn plane_range_for_tree_type(tree_type: PartitionTreeType, num_planes: usize) ->
     }
 }
 
-fn plane_subsampling(frame: TilePartitionFrameFacts, plane: usize) -> (usize, usize) {
-    if plane == 0 {
-        (0, 0)
-    } else {
-        (
-            usize::from(frame.subsampling_x),
-            usize::from(frame.subsampling_y),
-        )
-    }
-}
-
 /// Adds tile coordinates. These hot helpers use `let ... else` rather than
 /// `ok_or`, whose eager error value runs its drop glue even on success.
 pub(crate) fn checked_add(
