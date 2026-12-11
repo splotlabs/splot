@@ -1379,7 +1379,7 @@ impl<'a> SymbolDecoder<'a> {
         symbol as u32
     }
 
-    /// [`Self::read_trusted_arity`] for rows of three to six symbols, all in general registers (the fifth probability of a six-symbol row on its own): the boundaries are independent products of the range, so the symbol and its interval are selects instead of a vector round trip, and the § 8.2.6 step adapts the row as one word.
+    /// [`Self::read_trusted_arity`] for rows of three to six symbols, all in general registers (the fifth probability of a six-symbol row on its own): the boundaries are independent products of the range, two to a multiply because a boundary of a valid row stays below 32 bits, so the symbol and its interval are selects instead of a vector round trip, and the § 8.2.6 step adapts the row as one word.
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     fn read_trusted_word<const N: usize>(
@@ -1391,9 +1391,16 @@ impl<'a> SymbolDecoder<'a> {
         let gap = (u64::from(CDF_PROB_SCALE) * LANES).wrapping_sub(word);
         let r12 = (self.range_hi >> 24) << 12;
         let mut boundaries = [0u32; 6];
-        for (i, boundary) in boundaries.iter_mut().enumerate().take((N - 1).min(4)) {
-            let pp = ((gap >> (16 * i + 3)) as u32 & 0x1ff0) | PROB_INC_U32[N - 2][i];
-            *boundary = r12.wrapping_mul(pp) & 0xfff8_0000;
+        for first in 0..2 {
+            let pair = |low: u32, high: u32| {
+                let high = if first + 2 < (N - 1).min(4) { high } else { 0 };
+                u64::from(low) | u64::from(high) << 32
+            };
+            let pp = (gap >> (16 * first + 3)) & pair(0x1ff0, 0x1ff0)
+                | pair(PROB_INC_U32[N - 2][first], PROB_INC_U32[N - 2][first + 2]);
+            let products = pp.wrapping_mul(u64::from(r12)) & pair(0xfff8_0000, 0xfff8_0000);
+            boundaries[first] = products as u32;
+            boundaries[first + 2] = (products >> 32) as u32;
         }
         let fifth = if N == 6 { u32::from(cdf[4]) } else { 0 };
         let fifth_gap = CDF_PROB_SCALE.wrapping_sub(fifth);
