@@ -23,7 +23,7 @@ pub(super) fn block8<const WORDS: bool>(
 ) -> bool {
     let zero = vdupq_n_s16(0);
     let mut inputs = [zero; 8];
-    let coded = load_prefix::<false>(t, coeffs, load, true, |i, v| inputs[i % 8] = v);
+    let (coded, largest) = load_prefix::<false>(t, coeffs, load, true, |i, v| inputs[i % 8] = v);
     macro_rules! rows {
         (|$x:ident| $kernel:expr) => {
             core::array::from_fn(|r| {
@@ -42,7 +42,7 @@ pub(super) fn block8<const WORDS: bool>(
         Pass::Eight(k) => rows!(|x| eight!(t, k, x)),
         _ => rows!(|x| dct8!(t, &DCT_TABLES, [x])),
     };
-    if WORDS && !unsaturated(&y[..coded]) {
+    if WORDS && !(unsaturated(&[largest]) && unsaturated(&y[..coded])) {
         return false;
     }
     let mut put = |o: usize, [lo, hi]: [int32x4_t; 2]| add(o * stride, narrow(lo, hi, col_shift));
