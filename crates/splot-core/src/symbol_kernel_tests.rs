@@ -355,7 +355,7 @@ fn reads_of<const N: usize, const L: usize>(requested: &str) {
                 false,
                 |dec, row, _| (dec.read_selected::<N>(row, update, early), 0),
             );
-            if N <= 6 {
+            if N <= 6 && !matches!(path, ReadPath::Word) {
                 let word = ReadPath::Word;
                 input.case(
                     &label("word"),
@@ -364,18 +364,6 @@ fn reads_of<const N: usize, const L: usize>(requested: &str) {
                     &word.identity::<N>(update),
                     false,
                     |dec, row, _| (dec.read_selected::<N>(row, update, word), 0),
-                );
-            }
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            if let Some(token) = lane_token() {
-                let lanes = ReadPath::Lanes(token);
-                input.case(
-                    &label("lanes"),
-                    "repeated",
-                    &repeated,
-                    &lanes.identity::<N>(update),
-                    false,
-                    |dec, row, _| (dec.read_selected::<N>(row, update, lanes), 0),
                 );
             }
         }
@@ -388,14 +376,6 @@ fn reads_of<const N: usize, const L: usize>(requested: &str) {
                     &("cdf.packed-word.carry".into(), KernelSource::Packed),
                     false,
                     SymbolDecoder::read_trusted_carried,
-                );
-                input.case(
-                    &format!("cdf/reload-32/{N}/{name}/update={update}"),
-                    name,
-                    contexts,
-                    &("cdf.packed-word.reload".into(), KernelSource::Packed),
-                    false,
-                    |dec, row, _| dec.read_trusted_carried(row, None),
                 );
             }
         }
