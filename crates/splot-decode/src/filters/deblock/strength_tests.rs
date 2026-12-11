@@ -31,10 +31,7 @@ fn assert_groups_match<S: Simd>(simd: S, cache: &StrengthCache, groups: &[Sides]
 }
 
 fn lcg(state: &mut u64) -> usize {
-    *state = state
-        .wrapping_mul(6_364_136_223_846_793_005)
-        .wrapping_add(1_442_695_040_888_963_407);
-    (*state >> 33) as usize
+    crate::test_support::lcg_next(state) as usize
 }
 
 /// `qindex` values past both bit depths' `MaxQ`, at it and at zero.

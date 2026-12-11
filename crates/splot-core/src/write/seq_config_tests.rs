@@ -3,18 +3,16 @@
 
 #[cfg(test)]
 mod tests {
+    use crate::test_bits::reader_at_zero;
     use super::*;
-    use crate::bitio::BitReader;
+    
     use crate::headers::sequence::{
         parse_sequence_inter_config, parse_sequence_intra_config, parse_sequence_partition_config,
         parse_sequence_scc_config, parse_sequence_segment_config,
         parse_sequence_transform_quant_entropy_config,
     };
-    use crate::span::ByteOffset;
+    
     use crate::test_bits::Bits;
-    fn reader(bytes: &[u8]) -> BitReader<'_> {
-        BitReader::new(bytes, ByteOffset::new(0))
-    }
     #[test]
     fn partition_config_round_trip_and_rejects() {
         type Mutate = fn(&mut SequencePartitionConfig);
@@ -26,13 +24,13 @@ mod tests {
             let mut b = Bits::default();
             b.raw(raw);
             let data = b.into_bytes();
-            let cfg = parse_sequence_partition_config(&mut reader(&data), mono, single).unwrap();
+            let cfg = parse_sequence_partition_config(&mut reader_at_zero(&data), mono, single).unwrap();
             let mut w = BitWriter::new();
             write_sequence_partition_config(&mut w, &cfg, mono, single).unwrap();
             let out = w.into_bytes();
             assert_eq!(out, data);
             assert_eq!(
-                parse_sequence_partition_config(&mut reader(&out), mono, single).unwrap(),
+                parse_sequence_partition_config(&mut reader_at_zero(&out), mono, single).unwrap(),
                 cfg
             );
         }
@@ -79,11 +77,11 @@ mod tests {
     fn segment_and_intra_configs_round_trip_and_rejects() {
         let mut b = Bits::default();
         b.bit(0); // enable_segmentation = 0
-        let seg_off = parse_sequence_segment_config(&mut reader(&b.into_bytes())).unwrap();
+        let seg_off = parse_sequence_segment_config(&mut reader_at_zero(&b.into_bytes())).unwrap();
         let mut w = BitWriter::new();
         write_sequence_segment_config(&mut w, &seg_off).unwrap();
         assert_eq!(
-            parse_sequence_segment_config(&mut reader(&w.into_bytes())).unwrap(),
+            parse_sequence_segment_config(&mut reader_at_zero(&w.into_bytes())).unwrap(),
             seg_off
         );
         let mut bad_seg = seg_off;
@@ -95,15 +93,15 @@ mod tests {
             let mut b = Bits::default();
             b.raw(raw);
             let data = b.into_bytes();
-            let cfg = parse_sequence_intra_config(&mut reader(&data), mono).unwrap();
+            let cfg = parse_sequence_intra_config(&mut reader_at_zero(&data), mono).unwrap();
             let mut w = BitWriter::new();
             write_sequence_intra_config(&mut w, &cfg, mono).unwrap();
             assert_eq!(
-                parse_sequence_intra_config(&mut reader(&w.into_bytes()), mono).unwrap(),
+                parse_sequence_intra_config(&mut reader_at_zero(&w.into_bytes()), mono).unwrap(),
                 cfg
             );
         }
-        let mut bad_intra = parse_sequence_intra_config(&mut reader(&[0u8; 4]), true).unwrap();
+        let mut bad_intra = parse_sequence_intra_config(&mut reader_at_zero(&[0u8; 4]), true).unwrap();
         bad_intra.cfl_ds_filter_index = 1;
         let mut w = BitWriter::new();
         assert!(write_sequence_intra_config(&mut w, &bad_intra, true).is_err());
@@ -112,36 +110,36 @@ mod tests {
     #[test]
     fn inter_scc_and_tq_configs_round_trip_and_rejects() {
         for single in [true, false] {
-            let cfg = parse_sequence_inter_config(&mut reader(&[0u8; 16]), single).unwrap();
+            let cfg = parse_sequence_inter_config(&mut reader_at_zero(&[0u8; 16]), single).unwrap();
             let mut w = BitWriter::new();
             write_sequence_inter_config(&mut w, &cfg, single).unwrap();
             assert_eq!(
-                parse_sequence_inter_config(&mut reader(&w.into_bytes()), single).unwrap(),
+                parse_sequence_inter_config(&mut reader_at_zero(&w.into_bytes()), single).unwrap(),
                 cfg
             );
         }
-        let mut bad_inter = parse_sequence_inter_config(&mut reader(&[0u8; 16]), false).unwrap();
+        let mut bad_inter = parse_sequence_inter_config(&mut reader_at_zero(&[0u8; 16]), false).unwrap();
         bad_inter.order_hint_bits = 0;
         let mut w = BitWriter::new();
         assert!(write_sequence_inter_config(&mut w, &bad_inter, false).is_err());
         assert_eq!(w.bit_len(), 0);
         for single in [true, false] {
-            let cfg = parse_sequence_scc_config(&mut reader(&[0u8; 4]), single).unwrap();
+            let cfg = parse_sequence_scc_config(&mut reader_at_zero(&[0u8; 4]), single).unwrap();
             let mut w = BitWriter::new();
             write_sequence_scc_config(&mut w, &cfg, single).unwrap();
             assert_eq!(
-                parse_sequence_scc_config(&mut reader(&w.into_bytes()), single).unwrap(),
+                parse_sequence_scc_config(&mut reader_at_zero(&w.into_bytes()), single).unwrap(),
                 cfg
             );
         }
-        let mut bad_scc = parse_sequence_scc_config(&mut reader(&[0u8; 4]), false).unwrap();
+        let mut bad_scc = parse_sequence_scc_config(&mut reader_at_zero(&[0u8; 4]), false).unwrap();
         bad_scc.seq_force_screen_content_tools = 3;
         let mut w = BitWriter::new();
         assert!(write_sequence_scc_config(&mut w, &bad_scc, false).is_err());
         assert_eq!(w.bit_len(), 0);
         for (mono, single) in [(true, true), (false, false)] {
             let cfg = parse_sequence_transform_quant_entropy_config(
-                &mut reader(&[0u8; 12]),
+                &mut reader_at_zero(&[0u8; 12]),
                 mono,
                 single,
             )
@@ -150,7 +148,7 @@ mod tests {
             write_sequence_transform_quant_entropy_config(&mut w, &cfg, mono, single).unwrap();
             assert_eq!(
                 parse_sequence_transform_quant_entropy_config(
-                    &mut reader(&w.into_bytes()),
+                    &mut reader_at_zero(&w.into_bytes()),
                     mono,
                     single
                 )
@@ -159,7 +157,7 @@ mod tests {
             );
         }
         let mut bad_tq =
-            parse_sequence_transform_quant_entropy_config(&mut reader(&[0u8; 12]), true, true)
+            parse_sequence_transform_quant_entropy_config(&mut reader_at_zero(&[0u8; 12]), true, true)
                 .unwrap();
         bad_tq.enable_cctx = true;
         let mut w = BitWriter::new();
@@ -171,17 +169,15 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     use super::*;
-    use crate::bitio::BitReader;
+    
+    use crate::test_bits::reader_at_zero;
     use crate::headers::sequence::{
         parse_sequence_inter_config, parse_sequence_intra_config, parse_sequence_partition_config,
         parse_sequence_scc_config, parse_sequence_segment_config,
         parse_sequence_transform_quant_entropy_config,
     };
-    use crate::span::ByteOffset;
+    
     use proptest::prelude::*;
-    fn reader(bytes: &[u8]) -> BitReader<'_> {
-        BitReader::new(bytes, ByteOffset::new(0))
-    }
     proptest! {
         #[test]
         fn roundtrip_partition(
@@ -189,12 +185,12 @@ mod proptests {
             mono in any::<bool>(),
             single in any::<bool>(),
         ) {
-            if let Ok(config) = parse_sequence_partition_config(&mut reader(&bytes), mono, single) {
+            if let Ok(config) = parse_sequence_partition_config(&mut reader_at_zero(&bytes), mono, single) {
                 let mut w = BitWriter::new();
                 write_sequence_partition_config(&mut w, &config, mono, single).unwrap();
                 let out = w.into_bytes();
                 let reparsed =
-                    parse_sequence_partition_config(&mut reader(&out), mono, single).unwrap();
+                    parse_sequence_partition_config(&mut reader_at_zero(&out), mono, single).unwrap();
                 prop_assert_eq!(&reparsed, &config);
                 let mut w2 = BitWriter::new();
                 write_sequence_partition_config(&mut w2, &reparsed, mono, single).unwrap();
@@ -203,11 +199,11 @@ mod proptests {
         }
         #[test]
         fn roundtrip_segment(bytes in proptest::collection::vec(any::<u8>(), 0..16)) {
-            if let Ok(config) = parse_sequence_segment_config(&mut reader(&bytes)) {
+            if let Ok(config) = parse_sequence_segment_config(&mut reader_at_zero(&bytes)) {
                 let mut w = BitWriter::new();
                 write_sequence_segment_config(&mut w, &config).unwrap();
                 let out = w.into_bytes();
-                let reparsed = parse_sequence_segment_config(&mut reader(&out)).unwrap();
+                let reparsed = parse_sequence_segment_config(&mut reader_at_zero(&out)).unwrap();
                 prop_assert_eq!(&reparsed, &config);
                 let mut w2 = BitWriter::new();
                 write_sequence_segment_config(&mut w2, &reparsed).unwrap();
@@ -219,11 +215,11 @@ mod proptests {
             bytes in proptest::collection::vec(any::<u8>(), 0..4),
             mono in any::<bool>(),
         ) {
-            if let Ok(config) = parse_sequence_intra_config(&mut reader(&bytes), mono) {
+            if let Ok(config) = parse_sequence_intra_config(&mut reader_at_zero(&bytes), mono) {
                 let mut w = BitWriter::new();
                 write_sequence_intra_config(&mut w, &config, mono).unwrap();
                 let out = w.into_bytes();
-                let reparsed = parse_sequence_intra_config(&mut reader(&out), mono).unwrap();
+                let reparsed = parse_sequence_intra_config(&mut reader_at_zero(&out), mono).unwrap();
                 prop_assert_eq!(&reparsed, &config);
                 let mut w2 = BitWriter::new();
                 write_sequence_intra_config(&mut w2, &reparsed, mono).unwrap();
@@ -235,11 +231,11 @@ mod proptests {
             bytes in proptest::collection::vec(any::<u8>(), 0..16),
             single in any::<bool>(),
         ) {
-            if let Ok(config) = parse_sequence_inter_config(&mut reader(&bytes), single) {
+            if let Ok(config) = parse_sequence_inter_config(&mut reader_at_zero(&bytes), single) {
                 let mut w = BitWriter::new();
                 write_sequence_inter_config(&mut w, &config, single).unwrap();
                 let out = w.into_bytes();
-                let reparsed = parse_sequence_inter_config(&mut reader(&out), single).unwrap();
+                let reparsed = parse_sequence_inter_config(&mut reader_at_zero(&out), single).unwrap();
                 prop_assert_eq!(&reparsed, &config);
                 let mut w2 = BitWriter::new();
                 write_sequence_inter_config(&mut w2, &reparsed, single).unwrap();
@@ -251,11 +247,11 @@ mod proptests {
             bytes in proptest::collection::vec(any::<u8>(), 0..4),
             single in any::<bool>(),
         ) {
-            if let Ok(config) = parse_sequence_scc_config(&mut reader(&bytes), single) {
+            if let Ok(config) = parse_sequence_scc_config(&mut reader_at_zero(&bytes), single) {
                 let mut w = BitWriter::new();
                 write_sequence_scc_config(&mut w, &config, single).unwrap();
                 let out = w.into_bytes();
-                let reparsed = parse_sequence_scc_config(&mut reader(&out), single).unwrap();
+                let reparsed = parse_sequence_scc_config(&mut reader_at_zero(&out), single).unwrap();
                 prop_assert_eq!(&reparsed, &config);
                 let mut w2 = BitWriter::new();
                 write_sequence_scc_config(&mut w2, &reparsed, single).unwrap();
@@ -269,14 +265,14 @@ mod proptests {
             single in any::<bool>(),
         ) {
             if let Ok(config) =
-                parse_sequence_transform_quant_entropy_config(&mut reader(&bytes), mono, single)
+                parse_sequence_transform_quant_entropy_config(&mut reader_at_zero(&bytes), mono, single)
             {
                 let mut w = BitWriter::new();
                 write_sequence_transform_quant_entropy_config(&mut w, &config, mono, single)
                     .unwrap();
                 let out = w.into_bytes();
                 let reparsed = parse_sequence_transform_quant_entropy_config(
-                    &mut reader(&out),
+                    &mut reader_at_zero(&out),
                     mono,
                     single,
                 )

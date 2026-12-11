@@ -652,11 +652,9 @@ fn invalid_subexp_value(reader: &BitReader<'_>) -> crate::error::Error {
 mod tests {
     use super::*;
     use crate::error::Error;
-    use crate::span::ByteOffset;
+
     use crate::test_bits::Bits;
-    fn reader(bytes: &[u8]) -> BitReader<'_> {
-        BitReader::new(bytes, ByteOffset::new(0))
-    }
+    use crate::test_bits::reader_at_zero;
     #[test]
     fn inverse_recenter_hand_vectors() {
         assert_eq!(inverse_recenter(0, 0), 0);
@@ -671,7 +669,7 @@ mod tests {
         let mut bits = Bits::default();
         bits.raw("101");
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         assert_eq!(decode_subexp(&mut r, 10, 3).unwrap(), 5);
         assert_eq!(r.consumed_bits(), 3);
     }
@@ -680,7 +678,7 @@ mod tests {
         let mut bits = Bits::default();
         bits.raw("0110");
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         assert_eq!(decode_subexp(&mut r, 100, 3).unwrap(), 6);
         assert_eq!(r.consumed_bits(), 4);
     }
@@ -689,13 +687,13 @@ mod tests {
         let mut bits = Bits::default();
         bits.raw("10010");
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         assert_eq!(decode_subexp(&mut r, 100, 3).unwrap(), 10);
         assert_eq!(r.consumed_bits(), 5);
     }
     #[test]
     fn decode_subexp_zero_numsyms_is_invalid_ns_not_panic() {
-        let mut r = reader(&[0xFF]);
+        let mut r = reader_at_zero(&[0xFF]);
         assert!(matches!(
             decode_subexp(&mut r, 0, 3),
             Err(Error::InvalidNs { .. })
@@ -703,7 +701,7 @@ mod tests {
     }
     #[test]
     fn decode_subexp_eof_is_error() {
-        let mut r = reader(&[]);
+        let mut r = reader_at_zero(&[]);
         assert!(matches!(
             decode_subexp(&mut r, 100, 3),
             Err(Error::UnexpectedEof { .. })
@@ -714,7 +712,7 @@ mod tests {
         let mut bits = Bits::default();
         bits.raw("01");
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         assert_eq!(decode_unsigned_subexp_with_ref(&mut r, 9, 4, 1).unwrap(), 3);
     }
     #[test]
@@ -722,7 +720,7 @@ mod tests {
         let mut bits = Bits::default();
         bits.raw("100");
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         assert_eq!(decode_unsigned_subexp_with_ref(&mut r, 9, 8, 1).unwrap(), 6);
     }
     #[test]
@@ -730,7 +728,7 @@ mod tests {
         let mut bits = Bits::default();
         bits.raw("01");
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         assert_eq!(
             decode_signed_subexp_with_ref(&mut r, -4, 5, 0, 1).unwrap(),
             -1
@@ -741,7 +739,7 @@ mod tests {
         let mut bits = Bits::default();
         bits.raw("01");
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         let value = decode_signed_subexp_with_ref(&mut r, 10, 15, 10, 1).unwrap();
         assert_eq!(value, 11);
         assert!((10..15).contains(&value));
@@ -751,7 +749,7 @@ mod tests {
         let mut bits = Bits::default();
         bits.raw("0001");
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         assert_eq!(read_global_param(&mut r, 0, 0).unwrap(), -8192);
         assert_eq!(r.consumed_bits(), 4);
     }
@@ -760,7 +758,7 @@ mod tests {
         let mut bits = Bits::default();
         bits.raw("0000");
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         assert_eq!(
             read_global_param(&mut r, 2, 1i32 << WARPEDMODEL_PREC_BITS).unwrap(),
             65536
@@ -769,7 +767,7 @@ mod tests {
     }
     #[test]
     fn read_global_param_eof_is_error() {
-        let mut r = reader(&[]);
+        let mut r = reader_at_zero(&[]);
         assert!(matches!(
             read_global_param(&mut r, 0, 0),
             Err(Error::UnexpectedEof { .. })
@@ -793,7 +791,7 @@ mod tests {
         let mut coded = Bits::default();
         coded.raw(bits);
         let data = coded.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         parse_global_motion_params(
             &mut r,
             &GlobalMotionInput {
@@ -834,7 +832,7 @@ mod tests {
         ref_state.slots[0] = super::super::ref_state::RefSlotState::Valid(
             super::super::ref_state::RefSlotFacts::minimal(64, 64, u32::MAX),
         );
-        let mut r = reader(&[0b1000_0000]);
+        let mut r = reader_at_zero(&[0b1000_0000]);
         let error = parse_global_motion_params(
             &mut r,
             &GlobalMotionInput {
@@ -876,7 +874,7 @@ mod tests {
         let mut coded = Bits::default();
         coded.raw("10110000000000000000");
         let data = coded.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         let parsed = parse_global_motion_params(
             &mut r,
             &GlobalMotionInput {
@@ -902,7 +900,7 @@ mod tests {
         let mut facts = super::super::ref_state::RefSlotFacts::minimal(64, 64, 1);
         facts.num_total_refs = 3;
         ref_state.slots[0] = super::super::ref_state::RefSlotState::Valid(facts);
-        let mut r = reader(&[0b1001_1100]);
+        let mut r = reader_at_zero(&[0b1001_1100]);
         let error = parse_global_motion_params(
             &mut r,
             &GlobalMotionInput {
@@ -934,7 +932,7 @@ mod tests {
             saved_hints,
             super::super::ref_state::IDENTITY_GLOBAL_MOTION.2,
         );
-        let mut r = reader(&[0b1000_0000]);
+        let mut r = reader_at_zero(&[0b1000_0000]);
         let error = parse_global_motion_params(
             &mut r,
             &GlobalMotionInput {
@@ -968,7 +966,7 @@ mod tests {
     #[test]
     fn zero_total_refs_completes_without_stop() {
         let input = base_input(&[]);
-        let mut r = reader(&[0b1000_0000]);
+        let mut r = reader_at_zero(&[0b1000_0000]);
         let gm = parse_global_motion_params(&mut r, &input).unwrap();
         assert!(gm.use_global_motion);
         assert_eq!(gm.our_ref, Some(0));
@@ -979,21 +977,21 @@ mod tests {
     }
     #[test]
     fn signed_subexp_extreme_bounds_do_not_panic() {
-        let mut r = reader(&[0x00, 0x00, 0x00, 0x00]);
+        let mut r = reader_at_zero(&[0x00, 0x00, 0x00, 0x00]);
         let _ = decode_signed_subexp_with_ref(&mut r, i32::MIN, i32::MAX, 0, 1);
     }
     #[test]
     fn unsigned_subexp_extreme_recenter_does_not_panic() {
-        let mut r = reader(&[0x00, 0x00, 0x00, 0x00]);
+        let mut r = reader_at_zero(&[0x00, 0x00, 0x00, 0x00]);
         let _ = decode_unsigned_subexp_with_ref(&mut r, i32::MAX, i32::MAX - 1, 1);
-        let mut r2 = reader(&[0x00, 0x00, 0x00, 0x00]);
+        let mut r2 = reader_at_zero(&[0x00, 0x00, 0x00, 0x00]);
         let _ = decode_unsigned_subexp_with_ref(&mut r2, 8, i32::MIN, 1);
     }
     #[test]
     fn intra_returns_identity_no_bits() {
         let mut input = base_input(&[0, 1]);
         input.frame_is_intra = true;
-        let mut r = reader(&[0xFF]);
+        let mut r = reader_at_zero(&[0xFF]);
         let gm = parse_global_motion_params(&mut r, &input).unwrap();
         assert!(!gm.use_global_motion);
         assert_eq!(gm.our_ref, None);
@@ -1005,7 +1003,7 @@ mod tests {
     fn disabled_returns_identity_no_bits() {
         let mut input = base_input(&[0, 1]);
         input.enable_global_motion = false;
-        let mut r = reader(&[0xFF]);
+        let mut r = reader_at_zero(&[0xFF]);
         let gm = parse_global_motion_params(&mut r, &input).unwrap();
         assert!(!gm.use_global_motion);
         assert_eq!(gm.stop, None);
@@ -1016,7 +1014,7 @@ mod tests {
         let mut bits = Bits::default();
         bits.bit(0);
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         let gm = parse_global_motion_params(&mut r, &base_input(&[0, 1])).unwrap();
         assert!(!gm.use_global_motion);
         assert_eq!(gm.our_ref, None);
@@ -1028,7 +1026,7 @@ mod tests {
         let mut bits = Bits::default();
         bits.raw("111");
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         let gm = parse_global_motion_params(&mut r, &base_input(&[0, 1])).unwrap();
         assert!(gm.use_global_motion);
         assert_eq!(gm.our_ref, Some(2));
@@ -1040,7 +1038,7 @@ mod tests {
         let mut bits = Bits::default();
         bits.raw("10");
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         let gm = parse_global_motion_params(&mut r, &base_input(&[3, 5])).unwrap();
         assert!(gm.use_global_motion);
         assert_eq!(gm.our_ref, Some(0));
@@ -1054,7 +1052,7 @@ mod tests {
         let mut bits = Bits::default();
         bits.bit(1);
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         let gm = parse_global_motion_params(&mut r, &input).unwrap();
         assert!(gm.use_global_motion);
         assert_eq!(gm.our_ref, Some(3)); // == NumTotalRefs, no ns read
@@ -1066,21 +1064,21 @@ mod tests {
         let mut bits = Bits::default();
         bits.raw("11");
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         let gm = parse_global_motion_params(&mut r, &base_input(&[4])).unwrap();
         assert_eq!(gm.our_ref, Some(1));
         assert_eq!(gm.stop, Some(GlobalMotionStop::OrderHintsUnmodeled));
         let mut bits = Bits::default();
         bits.raw("10");
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         let gm = parse_global_motion_params(&mut r, &base_input(&[4])).unwrap();
         assert_eq!(gm.our_ref, Some(0));
         assert_eq!(gm.stop, Some(GlobalMotionStop::RefNumTotalRefsUnmodeled));
     }
     #[test]
     fn eof_before_use_global_motion_is_error() {
-        let mut r = reader(&[]);
+        let mut r = reader_at_zero(&[]);
         assert!(matches!(
             parse_global_motion_params(&mut r, &base_input(&[0, 1])),
             Err(Error::UnexpectedEof { .. })
@@ -1091,7 +1089,7 @@ mod tests {
         let mut bits = Bits::default();
         crate::test_bits::tbits! { bits; f(0, 7), bit(1) }
         let data = bits.into_bytes(); // exactly 1 byte
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         r.read_bits(7).unwrap(); // consume the pad; reader now at bit 7
         let input = base_input(&[0, 1, 2, 3, 4, 5, 6]); // NumTotalRefs=7 -> our_ref ns(8)
         assert!(matches!(
@@ -1104,7 +1102,7 @@ mod tests {
         let mut bits = Bits::default();
         bits.raw("111");
         let data = bits.into_bytes();
-        let mut r = reader(&data);
+        let mut r = reader_at_zero(&data);
         let gm = parse_global_motion_params(&mut r, &base_input(&[0, 1])).unwrap();
         assert_eq!(gm.references.len(), REFS_PER_FRAME);
         for reference in &gm.references {

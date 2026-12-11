@@ -3,28 +3,26 @@
 
 #[cfg(test)]
 mod proptests {
+    use crate::test_bits::reader_at_zero;
     use super::*;
-    use crate::bitio::BitReader;
+    
     use crate::headers::frame::{
         QmSetLevels, parse_delta_q_params, parse_lossless_info, parse_quantization_params,
         parse_setup_qm_params, read_delta_q,
     };
     use crate::segment::{SEG_LVL_MAX, SegmentFeature};
-    use crate::span::ByteOffset;
+    
     use crate::test_support::arbitrary_quant_seq;
     use proptest::prelude::*;
     fn pack(bits: &[bool]) -> Vec<u8> {
         crate::test_bits::Bits::pack_padded(bits, 8)
-    }
-    fn reader(bytes: &[u8]) -> BitReader<'_> {
-        BitReader::new(bytes, ByteOffset::new(0))
     }
     proptest! {
         #[test]
         fn read_delta_q_round_trips(value in -64i32..=63) {
             let mut w = BitWriter::new();
             write_read_delta_q(&mut w, value).unwrap();
-            prop_assert_eq!(read_delta_q(&mut reader(&w.into_bytes())).unwrap(), value);
+            prop_assert_eq!(read_delta_q(&mut reader_at_zero(&w.into_bytes())).unwrap(), value);
         }
         #[test]
         fn quantization_params_round_trips(
@@ -33,10 +31,10 @@ mod proptests {
             bits in proptest::collection::vec(any::<bool>(), 0..40),
         ) {
             let packed = pack(&bits);
-            if let Ok(params) = parse_quantization_params(&mut reader(&packed), &seq, tip) {
+            if let Ok(params) = parse_quantization_params(&mut reader_at_zero(&packed), &seq, tip) {
                 let mut w = BitWriter::new();
                 write_quantization_params(&mut w, &params, &seq, tip).unwrap();
-                prop_assert_eq!(parse_quantization_params(&mut reader(&w.into_bytes()), &seq, tip).unwrap(), params);
+                prop_assert_eq!(parse_quantization_params(&mut reader_at_zero(&w.into_bytes()), &seq, tip).unwrap(), params);
             }
         }
         #[test]
@@ -46,10 +44,10 @@ mod proptests {
             bits in proptest::collection::vec(any::<bool>(), 0..40),
         ) {
             let packed = pack(&bits);
-            if let Ok(qm) = parse_setup_qm_params(&mut reader(&packed), &seq, seg_enabled) {
+            if let Ok(qm) = parse_setup_qm_params(&mut reader_at_zero(&packed), &seq, seg_enabled) {
                 let mut w = BitWriter::new();
                 write_setup_qm_params(&mut w, &qm, &seq, seg_enabled).unwrap();
-                prop_assert_eq!(parse_setup_qm_params(&mut reader(&w.into_bytes()), &seq, seg_enabled).unwrap(), qm);
+                prop_assert_eq!(parse_setup_qm_params(&mut reader_at_zero(&w.into_bytes()), &seq, seg_enabled).unwrap(), qm);
             }
         }
         #[test]
@@ -58,10 +56,10 @@ mod proptests {
             bits in proptest::collection::vec(any::<bool>(), 0..8),
         ) {
             let packed = pack(&bits);
-            if let Ok(dq) = parse_delta_q_params(&mut reader(&packed), base_q_idx) {
+            if let Ok(dq) = parse_delta_q_params(&mut reader_at_zero(&packed), base_q_idx) {
                 let mut w = BitWriter::new();
                 write_delta_q_params(&mut w, &dq, base_q_idx).unwrap();
-                prop_assert_eq!(parse_delta_q_params(&mut reader(&w.into_bytes()), base_q_idx).unwrap(), dq);
+                prop_assert_eq!(parse_delta_q_params(&mut reader_at_zero(&w.into_bytes()), base_q_idx).unwrap(), dq);
             }
         }
         #[test]
@@ -103,10 +101,10 @@ mod proptests {
             };
             segmentation.features[0][0] = SegmentFeature { enabled: alt_q.0, data: alt_q.1 };
             let packed = pack(&bits);
-            if let Ok(info) = parse_lossless_info(&mut reader(&packed), &seq, &quantization, &qm, &delta_q, &segmentation, max_segments) {
+            if let Ok(info) = parse_lossless_info(&mut reader_at_zero(&packed), &seq, &quantization, &qm, &delta_q, &segmentation, max_segments) {
                 let mut w = BitWriter::new();
                 write_lossless_info(&mut w, &info, &seq, &quantization, &qm, &delta_q, &segmentation, max_segments).unwrap();
-                let reparsed = parse_lossless_info(&mut reader(&w.into_bytes()), &seq, &quantization, &qm, &delta_q, &segmentation, max_segments).unwrap();
+                let reparsed = parse_lossless_info(&mut reader_at_zero(&w.into_bytes()), &seq, &quantization, &qm, &delta_q, &segmentation, max_segments).unwrap();
                 prop_assert_eq!(reparsed, info);
             }
         }

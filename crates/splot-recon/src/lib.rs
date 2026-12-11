@@ -22,6 +22,15 @@ pub(crate) fn test_backend() -> splot_core::simd::SimdBackend {
     auto_backend().expect("supported host SIMD backend")
 }
 
+/// Advances the shared test LCG and returns its top 31 bits.
+#[cfg(test)]
+pub(crate) fn lcg_next(state: &mut u64) -> u64 {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    *state >> 33
+}
+
 /// Runs `$body` with the active test SIMD token bound to `$simd`.
 #[cfg(test)]
 macro_rules! baseline_simd {

@@ -3,22 +3,20 @@
 
 #[cfg(test)]
 mod proptests {
+    use crate::test_bits::reader_at_zero;
     use super::*;
-    use crate::bitio::BitReader;
+    
     use crate::headers::frame::{
         CdefStrengthSet, CdefStrengthSets, MAX_CDEF_STRENGTH_SETS, parse_cdef_params,
         parse_deblocking_filter_params, parse_gdf_params,
     };
     use crate::headers::sequence::{ChromaFormatIdc, SequenceHeaderId, SuperblockSize};
     use crate::hls::MfhId;
-    use crate::span::ByteOffset;
+    
     use crate::test_support::base_seq;
     use proptest::prelude::*;
     fn pack(bits: &[bool]) -> Vec<u8> {
         crate::test_bits::Bits::pack_padded(bits, 8)
-    }
-    fn reader(bytes: &[u8]) -> BitReader<'_> {
-        BitReader::new(bytes, ByteOffset::new(0))
     }
     fn arbitrary_skip_txfm() -> impl Strategy<Value = CdefOnSkipTxfm> {
         prop_oneof![Just(CdefOnSkipTxfm::Adaptive), Just(CdefOnSkipTxfm::AlwaysOn), Just(CdefOnSkipTxfm::Disabled)]
@@ -45,10 +43,10 @@ mod proptests {
         ) {
             let rec = mfh_from(mfh);
             let packed = pack(&bits);
-            if let Ok(params) = parse_deblocking_filter_params(&mut reader(&packed), coded_lossless, num_planes, df_par_bits_minus_2, false, rec.as_ref()) {
+            if let Ok(params) = parse_deblocking_filter_params(&mut reader_at_zero(&packed), coded_lossless, num_planes, df_par_bits_minus_2, false, rec.as_ref()) {
                 let mut w = BitWriter::new();
                 write_deblocking_filter_params(&mut w, &params, coded_lossless, num_planes, df_par_bits_minus_2, false, rec.as_ref()).unwrap();
-                prop_assert_eq!(parse_deblocking_filter_params(&mut reader(&w.into_bytes()), coded_lossless, num_planes, df_par_bits_minus_2, false, rec.as_ref()).unwrap(), params);
+                prop_assert_eq!(parse_deblocking_filter_params(&mut reader_at_zero(&w.into_bytes()), coded_lossless, num_planes, df_par_bits_minus_2, false, rec.as_ref()).unwrap(), params);
             }
         }
         #[test]
@@ -80,10 +78,10 @@ mod proptests {
             f.enable_cdef = true; f.enable_gdf = enable_gdf; f.gdf_unit_matches_sb_size = gdf_unit_matches_sb_size; f.disable_loopfilters_across_tiles = disable_loopfilters_across_tiles;
             let geometry = GdfGeometry { sb_size, mi_cols, mi_rows, tile_cols, tile_rows, mi_col_starts: &col_starts, mi_row_starts: &row_starts };
             let packed = pack(&bits);
-            if let Ok(params) = parse_gdf_params(&mut reader(&packed), coded_lossless, &seq, geometry) {
+            if let Ok(params) = parse_gdf_params(&mut reader_at_zero(&packed), coded_lossless, &seq, geometry) {
                 let mut w = BitWriter::new();
                 write_gdf_params(&mut w, &params, coded_lossless, &seq, geometry).unwrap();
-                prop_assert_eq!(parse_gdf_params(&mut reader(&w.into_bytes()), coded_lossless, &seq, geometry).unwrap(), params);
+                prop_assert_eq!(parse_gdf_params(&mut reader_at_zero(&w.into_bytes()), coded_lossless, &seq, geometry).unwrap(), params);
             }
         }
         #[test]
@@ -118,10 +116,10 @@ mod proptests {
             let f = seq.filter.as_mut().unwrap();
             f.enable_cdef = enable_cdef; f.cdef_on_skip_txfm = cdef_on_skip_txfm;
             let packed = pack(&bits);
-            if let Ok(params) = parse_cdef_params(&mut reader(&packed), coded_lossless, &seq) {
+            if let Ok(params) = parse_cdef_params(&mut reader_at_zero(&packed), coded_lossless, &seq) {
                 let mut w = BitWriter::new();
                 write_cdef_params(&mut w, &params, coded_lossless, &seq).unwrap();
-                prop_assert_eq!(parse_cdef_params(&mut reader(&w.into_bytes()), coded_lossless, &seq).unwrap(), params);
+                prop_assert_eq!(parse_cdef_params(&mut reader_at_zero(&w.into_bytes()), coded_lossless, &seq).unwrap(), params);
             }
         }
         #[test]

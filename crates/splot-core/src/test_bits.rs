@@ -119,3 +119,8 @@ macro_rules! tbits {
     ($b:ident; $($m:ident($($arg:expr),*)),+ $(,)?) => {{ $( $b.$m($($arg),*); )+ }};
 }
 pub(crate) use tbits;
+
+/// A `BitReader` over `bytes` starting at offset 0.
+pub(crate) fn reader_at_zero(bytes: &[u8]) -> crate::bitio::BitReader<'_> {
+    crate::bitio::BitReader::new(bytes, crate::span::ByteOffset::new(0))
+}
