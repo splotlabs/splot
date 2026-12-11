@@ -801,7 +801,6 @@ fn portable_class<S: Simd, E: EdgeSample, const VERTICAL: bool, const WIDEST: us
         return;
     };
     let ramp = HALF_SEGMENTS.map(|segments| ramp.spread(simd, &segments));
-    let step = portable::ramp_step;
     if filter::<S, WIDEST, 2>(simd, &mut halves, ramp, width, max_sample, step) {
         let [low, high] = halves;
         for j in 0..WIDEST {
@@ -888,6 +887,7 @@ mod portable {
 
     impl<S: Simd, F: Fn(S, i16x8<S>, i16x8<S>) -> i16x8<S> + Copy> Step<S> for F {}
 
+    #[cfg(any(test, not(target_arch = "aarch64")))]
     #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn ramp_step<S: Simd>(simd: S, delta: i16x8<S>, weight: i16x8<S>) -> i16x8<S> {
