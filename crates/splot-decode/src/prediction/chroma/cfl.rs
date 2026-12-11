@@ -625,10 +625,10 @@ impl CflBlockKernel {
         model: [i32; 4],
         luma: &[i16],
         width: usize,
+        height: usize,
         out: &mut [T],
         stride: usize,
     ) -> core::result::Result<(), GeneralIntraResidualError> {
-        let height = luma.len() / width.max(1);
         if !((width == 4 && height.is_multiple_of(2)) || (width > 0 && width.is_multiple_of(8)))
             || (height.max(1) - 1) * stride + width > out.len()
         {
@@ -680,9 +680,9 @@ impl CflPairKernel {
         models: [[i32; 4]; 2],
         length: usize,
         width: usize,
+        height: usize,
         [(u_len, u_stride), (v_len, v_stride)]: [(usize, usize); 2],
     ) -> Self {
-        let height = length / width.max(1);
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if width > 0
             && length.is_multiple_of(16)
@@ -714,6 +714,7 @@ impl CflPairKernel {
         models: [[i32; 4]; 2],
         luma: &[i16],
         width: usize,
+        height: usize,
         [(u, u_stride), (v, v_stride)]: [(&mut [T], usize); 2],
     ) -> core::result::Result<(), GeneralIntraResidualError> {
         match self {
@@ -731,8 +732,8 @@ impl CflPairKernel {
                 Ok(())
             }
             Self::Blocks(backend) => {
-                cfl_predict_block(backend, models[0], luma, width, u, u_stride)?;
-                cfl_predict_block(backend, models[1], luma, width, v, v_stride)
+                apply_cfl_block(backend, models[0], luma, width, height, u, u_stride)?;
+                apply_cfl_block(backend, models[1], luma, width, height, v, v_stride)
             }
         }
     }
@@ -748,8 +749,9 @@ fn cfl_predict_pair<T: ReconSample>(
     let layout = output
         .each_ref()
         .map(|(samples, stride)| (samples.len(), *stride));
-    CflPairKernel::select::<T>(backend, models, luma.len(), width, layout)
-        .apply(models, luma, width, output)
+    let height = luma.len() / width.max(1);
+    CflPairKernel::select::<T>(backend, models, luma.len(), width, height, layout)
+        .apply(models, luma, width, height, output)
 }
 
 fn cfl_predict_block<T: ReconSample>(
@@ -760,7 +762,28 @@ fn cfl_predict_block<T: ReconSample>(
     out: &mut [T],
     stride: usize,
 ) -> core::result::Result<(), GeneralIntraResidualError> {
-    CflBlockKernel::select::<T>(backend, model, luma.len()).apply(model, luma, width, out, stride)
+    apply_cfl_block(
+        backend,
+        model,
+        luma,
+        width,
+        luma.len() / width.max(1),
+        out,
+        stride,
+    )
+}
+
+fn apply_cfl_block<T: ReconSample>(
+    backend: SimdBackend,
+    model: [i32; 4],
+    luma: &[i16],
+    width: usize,
+    height: usize,
+    out: &mut [T],
+    stride: usize,
+) -> core::result::Result<(), GeneralIntraResidualError> {
+    CflBlockKernel::select::<T>(backend, model, luma.len())
+        .apply(model, luma, width, height, out, stride)
 }
 
 #[cfg(test)]
