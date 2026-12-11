@@ -1,21 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use crate::bitstream::tile_payload::symbol_decoder;
 use splot_core::span::ByteOffset;
-use splot_core::symbol::{CdfUpdateMode, Symbol, SymbolDecoder, SymbolDecoderConfig};
+use splot_core::symbol::{CdfUpdateMode, Symbol, SymbolDecoder};
 use splot_core::symbol_encoder::SymbolEncoder;
 
 use super::*;
 use crate::bitstream::tile_payload::{FrameCdfSubset, TileCdfSelector, TileCdfSubset};
-
-fn symbol_decoder(payload: &[u8]) -> SymbolDecoder<'_> {
-    SymbolDecoder::with_base_and_config(
-        payload,
-        ByteOffset::new(0),
-        SymbolDecoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Enabled),
-    )
-    .unwrap()
-}
 
 fn encode_symbol(
     tile: &mut TileCdfSubset,
@@ -74,7 +66,7 @@ fn compound_average_syntax_roundtrips_through_symbol_encoder() {
     let bytes = encoder.finish().unwrap().into_bytes();
 
     let mut dec_tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&bytes);
+    let mut symbols = symbol_decoder(&bytes, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let syntax =
         read_compound_average_syntax(&mut dec_tile, &mut symbols, default_input(), 1).unwrap();
 
@@ -125,7 +117,7 @@ fn non_joint_new_mv_modes_roundtrip_through_symbol_encoder() {
         let bytes = encoder.finish().unwrap().into_bytes();
 
         let mut dec_tile = FrameCdfSubset::from_defaults().tile_copy();
-        let mut symbols = symbol_decoder(&bytes);
+        let mut symbols = symbol_decoder(&bytes, ByteOffset::new(0), CdfUpdateMode::Enabled);
         let syntax =
             read_compound_average_syntax(&mut dec_tile, &mut symbols, default_input(), 1).unwrap();
 
@@ -186,7 +178,7 @@ fn compound_average_reads_is_joint_context_zero() {
 
     let input = default_input();
     let mut dec_tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&bytes);
+    let mut symbols = symbol_decoder(&bytes, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let syntax = read_compound_average_syntax(&mut dec_tile, &mut symbols, input, 0).unwrap();
 
     assert_eq!(syntax.y_mode, CompoundMode::NearNear);
@@ -239,7 +231,7 @@ fn compound_average_reads_same_ref_compound_ref_symbols() {
     let mut input = default_input();
     input.num_same_ref_compound = 2;
     let mut dec_tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&bytes);
+    let mut symbols = symbol_decoder(&bytes, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let syntax = read_compound_average_syntax(&mut dec_tile, &mut symbols, input, 1).unwrap();
 
     assert_eq!(syntax.ref_frame0, 0);
@@ -292,7 +284,7 @@ fn compound_reference_pair_roundtrips_three_ranked_refs() {
     input.num_total_refs = 3;
     input.num_same_ref_compound = 2;
     let mut dec_tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&bytes);
+    let mut symbols = symbol_decoder(&bytes, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let pair = read_compound_reference_pair(&mut dec_tile, &mut symbols, input).unwrap();
 
     assert_eq!(pair, (0, 1));
@@ -321,7 +313,7 @@ fn compound_average_reads_same_reference_mode_symbol() {
     input.num_total_refs = 1;
     input.num_same_ref_compound = 2;
     let mut dec_tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&bytes);
+    let mut symbols = symbol_decoder(&bytes, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let syntax = read_compound_average_syntax(&mut dec_tile, &mut symbols, input, 1).unwrap();
 
     assert_eq!(syntax.ref_frame0, 0);
@@ -360,7 +352,7 @@ fn same_reference_compound_mode_mapping_is_complete() {
         );
         let bytes = encoder.finish().unwrap().into_bytes();
         let mut dec_tile = FrameCdfSubset::from_defaults().tile_copy();
-        let mut symbols = symbol_decoder(&bytes);
+        let mut symbols = symbol_decoder(&bytes, ByteOffset::new(0), CdfUpdateMode::Enabled);
 
         let syntax = read_compound_mode_syntax(&mut dec_tile, &mut symbols, (0, 0), 0, 0);
 
@@ -395,7 +387,7 @@ fn compound_average_accepts_joint_mode_without_non_joint_symbol() {
     let bytes = encoder.finish().unwrap().into_bytes();
 
     let mut dec_tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&bytes);
+    let mut symbols = symbol_decoder(&bytes, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let syntax =
         read_compound_average_syntax(&mut dec_tile, &mut symbols, default_input(), 1).unwrap();
 
@@ -424,7 +416,7 @@ fn compound_average_reads_global_global_mode() {
     let bytes = encoder.finish().unwrap().into_bytes();
 
     let mut dec_tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&bytes);
+    let mut symbols = symbol_decoder(&bytes, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let syntax =
         read_compound_average_syntax(&mut dec_tile, &mut symbols, default_input(), 1).unwrap();
 
@@ -452,7 +444,7 @@ fn compound_average_does_not_gate_residual_geometry_before_reading_symbols() {
     let bytes = encoder.finish().unwrap().into_bytes();
 
     let mut dec_tile = FrameCdfSubset::from_defaults().tile_copy();
-    let mut symbols = symbol_decoder(&bytes);
+    let mut symbols = symbol_decoder(&bytes, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let before = symbols.symbol_count();
     let result = read_compound_average_syntax(&mut dec_tile, &mut symbols, default_input(), 1);
 

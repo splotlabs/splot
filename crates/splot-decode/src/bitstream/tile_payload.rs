@@ -134,7 +134,9 @@ pub use partition_traversal::{
     TilePartitionTraversalError, WienerNsLrSourceBlock, WienerNsLrUnitFilter,
 };
 #[cfg(test)]
-pub(crate) use test_support::encode_symbol_sequence;
+pub(crate) use test_support::{
+    encode_symbol_sequence, symbol_decoder, try_write_symbol, write_symbol,
+};
 pub use tile_frontier::{
     GeneralIntraMultiblockCursor, GeneralIntraMultiblockError, TilePartitionFrontierError,
     bridge_partition_frame_facts,
