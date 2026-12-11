@@ -412,7 +412,6 @@ fn stats(frame_index: u64, qp: u16, bits: u64) -> FrameStats {
         psnr_y: 0.0,
         psnr_u: 0.0,
         psnr_v: 0.0,
-        ssim_y: None,
     }
 }
 

@@ -7,45 +7,43 @@ use crate::{PlaneId, ReconError, Result};
 
 /// Source frame selected by AV2 § 7.20.2 for a loop-restoration sample.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(missing_docs)]
 pub enum LoopRestorationSource {
+    /// Loop-restoration input from the current frame (outside the CDEF stripe).
     CurrFrame,
+    /// Loop-restoration input from the CDEF-filtered frame (inside the stripe).
     CdefFrame,
 }
 
 /// Caller-resolved luma-coordinate bounds for AV2 § 7.20.2 source samples.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(missing_docs)]
 pub struct LoopRestorationSourceBounds {
+    /// First luma column of the source area.
     pub luma_start_x: usize,
+    /// Last luma column of the source area (inclusive).
     pub luma_end_x: usize,
+    /// First luma row of the source area.
     pub luma_start_y: usize,
+    /// Last luma row of the source area (inclusive).
     pub luma_end_y: usize,
+    /// First luma row mapped to the CDEF frame.
     pub luma_stripe_start_y: usize,
+    /// Last luma row mapped to the CDEF frame (inclusive).
     pub luma_stripe_end_y: usize,
+    /// Horizontal chroma subsampling shift (0 or 1).
     pub subsampling_x: u8,
+    /// Vertical chroma subsampling shift (0 or 1).
     pub subsampling_y: u8,
 }
 
 /// Resolved AV2 § 7.20.2 source sample location.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(missing_docs)]
 pub struct LoopRestorationSourceSample {
+    /// Resolved sample x in plane coordinates.
     pub x: usize,
+    /// Resolved sample y in plane coordinates.
     pub y: usize,
+    /// Frame the sample is read from.
     pub source: LoopRestorationSource,
-}
-
-/// Resolves the AV2 § 7.20.2 loop-restoration source sample.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
-pub fn loop_restoration_source_sample(
-    plane: PlaneId,
-    x: isize,
-    y: isize,
-    bounds: &LoopRestorationSourceBounds,
-) -> Result<LoopRestorationSourceSample> {
-    Ok(LoopRestorationPlaneBounds::new(plane, bounds)?.sample(x, y))
 }
 
 /// `LoopRestorationSourceBounds` validated and shifted into one plane's coordinates.
@@ -184,7 +182,9 @@ mod tests {
             (PlaneId::U, 10, 31, 10, 29, LoopRestorationSource::CurrFrame),
         ];
         for (plane, x, y, ex, ey, src) in cases {
-            let got = loop_restoration_source_sample(plane, x, y, &BOUNDS_420).unwrap();
+            let got = LoopRestorationPlaneBounds::new(plane, &BOUNDS_420)
+                .unwrap()
+                .sample(x, y);
             assert_eq!(
                 got,
                 LoopRestorationSourceSample {
@@ -209,7 +209,7 @@ mod tests {
             ..BOUNDS_420
         };
         assert!(matches!(
-            loop_restoration_source_sample(PlaneId::U, 0, 0, &bad_sub),
+            LoopRestorationPlaneBounds::new(PlaneId::U, &bad_sub).map(|b| b.sample(0, 0)),
             Err(ReconError::InvalidParameter { .. })
         ));
         let bad_x = LoopRestorationSourceBounds {
@@ -218,7 +218,7 @@ mod tests {
             ..BOUNDS_420
         };
         assert!(matches!(
-            loop_restoration_source_sample(PlaneId::Y, 0, 0, &bad_x),
+            LoopRestorationPlaneBounds::new(PlaneId::Y, &bad_x).map(|b| b.sample(0, 0)),
             Err(ReconError::InvalidBounds { .. })
         ));
         let bad_stripe = LoopRestorationSourceBounds {
@@ -226,7 +226,7 @@ mod tests {
             ..BOUNDS_420
         };
         assert!(matches!(
-            loop_restoration_source_sample(PlaneId::Y, 0, 0, &bad_stripe),
+            LoopRestorationPlaneBounds::new(PlaneId::Y, &bad_stripe).map(|b| b.sample(0, 0)),
             Err(ReconError::InvalidBounds { .. })
         ));
     }

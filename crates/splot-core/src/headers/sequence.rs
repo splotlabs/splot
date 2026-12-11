@@ -823,31 +823,6 @@ impl SequenceHeader {
             unimplemented_at: None,
         })
     }
-
-    /// Builds a minimal single-picture intra sequence header for tests and tools.
-    #[must_use]
-    pub fn minimal_intra_single_picture(
-        max_frame_width: u32,
-        max_frame_height: u32,
-    ) -> Option<Self> {
-        let mut seq = Self::minimal_intra(max_frame_width, max_frame_height)?;
-        seq.general.single_picture_header_flag = true;
-        seq.general.still_picture = true;
-        seq.general.monotonic_output_order_flag = true;
-        if let Some(inter) = seq.inter.as_mut() {
-            inter.order_hint_bits = 0;
-            inter.num_ref_frames = 2;
-        }
-        if let Some(scc) = seq.screen_content.as_mut() {
-            scc.seq_force_screen_content_tools = 2;
-            scc.seq_force_integer_mv = 2;
-        }
-        if let Some(tq) = seq.transform_quant_entropy.as_mut() {
-            tq.enable_avg_cdf = true;
-            tq.avg_cdf_type = 1;
-        }
-        Some(seq)
-    }
 }
 
 /// Parses the full `sequence_header_obu()` syntax, including the child config structures (AV2 v1.0.0 § 5.4.1).

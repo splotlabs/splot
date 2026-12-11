@@ -7,12 +7,13 @@
 
 use crate::headers::inter_stream::annexb_obu;
 use crate::headers::stream::EncoderHeaderError;
+use splot_core::headers::AggregateInfo;
 use splot_core::headers::atlas_segment::{
     AtlasLabelSegmentInfo, AtlasModeInfo, AtlasMultistreamInfo, AtlasMultistreamSegment,
     AtlasSegment, AtlasSegmentMode,
 };
 use splot_core::headers::layer_config_record::{
-    LayerConfigurationRecord, LcrAggregateInfo, LcrGlobalInfo, LcrSeqProfileTierLevelInfo,
+    LayerConfigurationRecord, LcrGlobalInfo, LcrSeqProfileTierLevelInfo,
 };
 use splot_core::headers::operating_point_set::{
     OperatingPointPayload, OperatingPointSet, OpsAggregateInfo, OpsMlayerInfo, OpsMlayerSource,
@@ -238,7 +239,7 @@ pub fn encode_global_lcr_obu(
             reserved_2bits: 0,
         })
         .collect();
-    let aggregate_info = (!desc.profile_idc.is_configurable()).then(|| LcrAggregateInfo {
+    let aggregate_info = (!desc.profile_idc.is_configurable()).then(|| AggregateInfo {
         config_idc: config_idc_for_profile(desc.profile_idc),
         aggregate_level_idx: desc.level_idx.get(),
         max_tier_flag: desc.tier == Tier::High,
