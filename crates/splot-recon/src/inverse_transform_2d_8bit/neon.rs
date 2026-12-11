@@ -808,7 +808,8 @@ fearless_simd::kernel!(
             return true;
         }
         if matches!(shape.passes.1, Pass::Identity(_)) {
-            dst.fill(0);
+            let coded = coeffs.len().div_ceil(w).min(h);
+            dst.get_mut(coded * w..).unwrap_or_default().fill(0);
         }
         let bound = 1i16 << bit_depth.bits();
         let (min, max) = (vdupq_n_s16(-bound), vdupq_n_s16(bound - 1));
