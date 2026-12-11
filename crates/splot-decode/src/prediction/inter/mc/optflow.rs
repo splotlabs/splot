@@ -630,6 +630,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         let origin = [prediction.plane_x, prediction.plane_y].map(|v| (v as i32) << 4);
         let mut bounds = prediction.scalings.map(|s| [0, 0, s.last_x, s.last_y]);
         let (runs, luma, columns) = (RUNS && self.fullpel_runs, views[1].is_none(), self.columns);
+        let row_len = block_w / W;
         for cell_row in 0..block_h / H {
             let row = cell_row * H;
             let mut merged = [0, u64::from(RUNS && luma).wrapping_neg()];
@@ -654,17 +655,17 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                 merged = [merged[0] | found[0], merged[1] | found[1]];
             }
             let row_base = cell_row * columns;
-            let row_cells = self.cells.get(row_base..row_base + block_w / W).ok_or(
+            let row_cells = self.cells.get(row_base..row_base + row_len).ok_or(
                 ReconError::ArithmeticOverflow {
                     context: "motion-grid cell lookup",
                 },
             )?;
             let row_candidates = if TIP {
-                self.candidates
-                    .get(row_base..row_base + block_w / W)
-                    .ok_or(ReconError::ArithmeticOverflow {
+                self.candidates.get(row_base..row_base + row_len).ok_or(
+                    ReconError::ArithmeticOverflow {
                         context: "motion-grid candidate lookup",
-                    })?
+                    },
+                )?
             } else {
                 &[]
             };
@@ -780,23 +781,24 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         };
         let origin = [prediction.plane_x, prediction.plane_y].map(|v| (v as i32) << 4);
         let mut bounds = prediction.scalings.map(|s| [0, 0, s.last_x, s.last_y]);
+        let row_len = block_w / w;
         for cell_row in 0..block_h / h {
             let row = cell_row * h;
             if row >= visible[1] {
                 break;
             }
             let row_base = cell_row * self.columns;
-            let row_cells = self.cells.get(row_base..row_base + block_w / w).ok_or(
+            let row_cells = self.cells.get(row_base..row_base + row_len).ok_or(
                 ReconError::ArithmeticOverflow {
                     context: "motion-grid cell lookup",
                 },
             )?;
             let row_candidates = if tip {
-                self.candidates
-                    .get(row_base..row_base + block_w / w)
-                    .ok_or(ReconError::ArithmeticOverflow {
+                self.candidates.get(row_base..row_base + row_len).ok_or(
+                    ReconError::ArithmeticOverflow {
                         context: "motion-grid candidate lookup",
-                    })?
+                    },
+                )?
             } else {
                 &[]
             };
