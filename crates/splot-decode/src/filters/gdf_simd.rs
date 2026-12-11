@@ -3,7 +3,7 @@
 
 use fearless_simd::{
     Simd, SimdIntWiden, i8x16, i8x32, i16x8, i16x16, i32x8, mask16x8, prelude::*, u8x16, u8x32,
-    u16x8, u16x16, u64x4,
+    u16x8, u16x16,
 };
 
 use splot_core::tables::loop_restoration::{
@@ -727,7 +727,16 @@ impl RowSink for ErrorRows<'_> {
     #[inline(always)]
     fn row<S: Simd>(&mut self, simd: S, row: usize, pos: &[u16; 16], _block: &GdfBlock) {
         if let Some(errors) = self.0.get_mut(row) {
-            let pos = u16x16::from_slice(simd, pos).bitcast::<u64x4<S>>();
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                _ = simd;
+                for (error, &pos) in errors.iter_mut().zip(pos) {
+                    *error = self.1[usize::from(pos)];
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            let pos = u16x16::from_slice(simd, pos).bitcast::<fearless_simd::u64x4<S>>();
+            #[cfg(target_arch = "aarch64")]
             for (errors, pos) in errors
                 .as_chunks_mut::<8>()
                 .0
