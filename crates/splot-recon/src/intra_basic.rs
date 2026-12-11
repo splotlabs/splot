@@ -85,8 +85,7 @@ fn run_paeth<O: IntraLaneSample>(
 }
 
 /// Writes rectangular AV2 §7.13.2.2 basic/PAETH prediction into caller storage using caller-selected `backend` and `kernels`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_paeth_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
     kernels: KernelSelection,

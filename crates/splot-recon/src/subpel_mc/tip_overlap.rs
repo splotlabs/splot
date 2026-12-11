@@ -22,8 +22,7 @@ impl<T: ReconSample> Default for BilinearOverlapCarry<'_, T> {
 }
 
 /// Predicts an unscaled 12x12 bilinear block whose every tap lies inside both the clip bounds and the plane, so no sample is clamped, writing it at `stride` using caller-selected `backend`; returns `Ok(false)` without writing for any other block.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn subpel_predict_12x12_bilinear_overlap_into_with<'a, T: ReconSample>(
     backend: SimdBackend,
     reference: &PlaneSlice<'a, T>,

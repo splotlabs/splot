@@ -36,8 +36,7 @@ impl PlaneSize {
     };
 
     /// Creates a positive plane size.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub const fn new(width: usize, height: usize) -> Result<Self> {
         match check_dimensions(width, height, "plane width", "plane height") {
             Ok((width, height)) => Ok(Self { width, height }),
@@ -78,8 +77,7 @@ impl PlaneRect {
     };
 
     /// Creates a positive visible rectangle.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub const fn new(x: usize, y: usize, width: usize, height: usize) -> Result<Self> {
         match check_dimensions(width, height, "visible width", "visible height") {
             Ok((width, height)) => Ok(Self {
@@ -139,8 +137,7 @@ impl PlaneRect {
     }
 
     /// Validates that this rectangle is fully inside `storage`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn ensure_within(self, storage: PlaneSize) -> Result<()> {
         if self.is_within(storage) {
             Ok(())

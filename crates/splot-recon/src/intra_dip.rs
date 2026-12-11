@@ -70,9 +70,8 @@ pub(crate) fn predict_intra_dip_rect_into<T: ReconSample>(
 }
 
 /// Writes rectangular DIP intra prediction into caller storage using `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[expect(clippy::too_many_arguments)]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_dip_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
     bit_depth: BitDepth,

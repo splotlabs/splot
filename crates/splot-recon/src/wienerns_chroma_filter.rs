@@ -239,9 +239,8 @@ pub(crate) fn wiener_ns_filter_chroma_block_padded_into<O: ReconSample, T: Recon
 }
 
 /// Applies chroma Wiener NS filtering from padded `(chroma_rows, col)` and optional luma rows.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn wiener_ns_filter_chroma_block_padded_into_with<O: ReconSample, T: ReconSample>(
     backend: SimdBackend,
     output: &mut [O],
@@ -391,8 +390,7 @@ fn prepare_chroma_padded<T: ReconSample>(
 }
 
 /// The § 7.20.3 `get_luma_sample` value at every position of the padded chroma window.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn wiener_ns_chroma_luma_window_with<'s, T: ReconSample>(
     backend: SimdBackend,
     window: &WienerNsChromaLumaWindow,

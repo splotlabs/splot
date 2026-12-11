@@ -65,8 +65,7 @@ const TX_SIZE_LOG2_DIMS: [(u32, u32); 25] = [
 ];
 
 /// Returns the AV2 § 7.15.4 `(rowShift, colShift)` down-shifts for a transform block of original (unadjusted) base-2 log dimensions `(log2_width, log2_height)` — i.e. `(Transform_ShifttxSz, Transform_ShifttxSz)` for the `txSz` whose `(Tx_Width_Log2, Tx_Height_Log2)` equals the requested shape (`07-decoding-process.md#s-7-15-4`).
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub const fn transform_shift(log2_width: u32, log2_height: u32) -> Result<(u8, u8)> {
     match tx_size_index(log2_width, log2_height) {
         Ok(index) => Ok(TRANSFORM_SHIFT[index]),
@@ -75,8 +74,7 @@ pub const fn transform_shift(log2_width: u32, log2_height: u32) -> Result<(u8, u
 }
 
 /// The `TX_SIZES_ALL` ordinal `txSz` whose `(Tx_Width_Log2, Tx_Height_Log2)` equals `(log2_width, log2_height)`, for indexing per-`txSz` § 9 tables such as `Qm_Offset`txSz`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub const fn tx_size_index(log2_width: u32, log2_height: u32) -> Result<usize> {
     let (w, h) = (
         log2_width.wrapping_sub(2) as usize,
@@ -149,8 +147,7 @@ const TRANSFORM_1D_TYPE: [[InverseTransform2dDim; 2]; 16] = [
 ];
 
 /// Returns the AV2 § 7.15.4 1D transform type for the `pass` pass of a transform block, i.e. `get_transform_1d_type(dir, sz)` = `Transform_1d_TypePlaneTxType` with the `useDdt` substitution (`07-decoding-process.md#s-7-15-4`).
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub const fn get_transform_1d_type(
     plane_tx_type: usize,
     pass: TransformPass,

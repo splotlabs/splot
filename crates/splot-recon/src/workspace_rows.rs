@@ -16,8 +16,7 @@ use splot_core::simd::SimdBackend;
 
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// Creates a workspace over recycled plane storage without initializing samples.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn new_recycled(info: DecodedFrameInfo, kernels: crate::KernelSelection) -> Result<Self> {
         Self::with_planes(
             info,
@@ -29,8 +28,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     /// Creates a workspace over retired plane buffers with explicit border-extension policy (`false` skips border extension on non-reference show-only frames while keeping uniform pool layout).
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn new_recycled_for_frame(
         info: DecodedFrameInfo,
         kernels: crate::KernelSelection,
@@ -41,8 +39,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     /// Creates a band: each plane stores the rows of one `luma_rows` tall superblock row plus the one row above it, from row 0.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn new_band(
         info: DecodedFrameInfo,
         kernels: crate::KernelSelection,
@@ -85,8 +82,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     /// A band over full-width plane rows another owner lends: each plane's rows start at plane row `origin_y`, and the band keeps `scratch`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn lend_band(
         info: DecodedFrameInfo,
         kernels: crate::KernelSelection,
@@ -162,8 +158,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
 
 impl<'storage, T: ReconSample> CurrentFrameRect<'storage, T> {
     /// The rectangle over full-width plane bands `(samples, stride)` the caller holds exclusively, for a decode that selected `kernels`: each band holds exactly the plane rows of `luma_rect` or of its chroma rectangle.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn from_bands(
         info: DecodedFrameInfo,
         kernels: crate::KernelSelection,
@@ -287,8 +282,7 @@ impl<T: ReconSample> CurrentFramePlane<T> {
     }
 
     /// Plane rows `start..end`, which must all be stored.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn rows(&self, start: usize, end: usize) -> Result<&[T]> {
         let (stride, rows) = (self.stride_samples(), end.saturating_sub(start));
         let local = self.band_row(start, rows)?;
@@ -298,9 +292,8 @@ impl<T: ReconSample> CurrentFramePlane<T> {
 
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// Runs `write` over the exclusive destination rows of one block rectangle as a `PlaneMut`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn with_rect_block_rows_mut<R, E>(
         &mut self,
         plane: PlaneId,
@@ -428,9 +421,8 @@ impl<T: ReconSample> IntraBlockFrame<'_, T> {
     }
 
     /// Predicts an AV2 § 7.13.2.10 DC or IBP-DC block in place using caller-selected `backend`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn predict_dc_with(
         &mut self,
         backend: SimdBackend,
@@ -446,9 +438,8 @@ impl<T: ReconSample> IntraBlockFrame<'_, T> {
 
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// Runs `predict` over one block and the stored samples around it.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn with_intra_block_frame<R, E>(
         &mut self,
         plane: PlaneId,
@@ -467,9 +458,8 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     /// `Self::with_intra_block_frame` over the U and V blocks at the same position at once.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn with_intra_chroma_frames<R, E>(
         &mut self,
         x: usize,

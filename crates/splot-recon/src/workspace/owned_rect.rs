@@ -141,8 +141,7 @@ impl<T: ReconSample> OwnedFrameRect<T> {
     }
 
     /// Allocates one tightly packed rectangular reconstruction target for a decode that selected `kernels`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn new(
         info: DecodedFrameInfo,
         kernels: crate::KernelSelection,
@@ -173,8 +172,7 @@ impl<T: ReconSample> OwnedFrameRect<T> {
     }
 
     /// Points this rectangle's storage at another region of the same frame.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn retarget(&mut self, luma_rect: PlaneRect) -> Result<()> {
         let (y, u, v) = Self::regions(self.info, luma_rect)?;
         let total = v.or(u).map_or_else(|| y.end(), |last| last.end());
@@ -199,8 +197,7 @@ impl<T: ReconSample> OwnedFrameRect<T> {
     }
 
     /// Lays this rectangle out over another one, keeping the sample storage.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn reshape(
         &mut self,
         info: DecodedFrameInfo,
@@ -284,8 +281,7 @@ impl<T: ReconSample> OwnedFrameRect<T> {
     }
 
     /// Publishes this completed rectangle into its matching frame workspace.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn publish_into(&self, workspace: &mut CurrentFrameWorkspace<T>) -> Result<()> {
         for (region, target) in [
             (Some(self.y), Some(&mut workspace.y)),

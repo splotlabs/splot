@@ -65,8 +65,7 @@ pub struct ExternalAtlases {
 
 impl ExternalAtlases {
     /// Supplies one Annex B length-delimited atlas OBU.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn insert(&mut self, obu: &[u8], base_offset: ByteOffset) -> Result<()> {
         if base_offset.get().checked_add(obu.len() as u64).is_none() {
             return Err(invalid(

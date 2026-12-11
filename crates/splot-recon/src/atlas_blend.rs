@@ -20,8 +20,7 @@ pub enum AtlasAlphaRow<'a> {
 /// Decoded samples that support atlas composition.
 pub trait AtlasSample: ReconSample {
     /// Blends aligned texture and alpha rows into the destination with Annex D.5 rounding.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     fn blend_atlas_row(
         backend: SimdBackend,
         canvas: &mut [Self],
@@ -30,8 +29,7 @@ pub trait AtlasSample: ReconSample {
     ) -> Result<()>;
 
     /// Resamples one clipped run by selecting the sample at floor(x * source width / target width).
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     fn nearest_atlas_row(
         backend: SimdBackend,
         out: &mut [Self],

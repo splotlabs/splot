@@ -99,8 +99,7 @@ impl<T: ReconSample> IntraPredictionScratch<T> {
     }
 
     /// Takes one prediction buffer of `sample_count` samples from this scratch owner.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn take_buffer(
         &mut self,
         slot: IntraPredictionScratchBuffer,
@@ -304,8 +303,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
     }
 
     /// Returns the complete frame-plane storage size.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn plane_storage_size(&self, plane: PlaneId) -> Result<PlaneSize> {
         match self {
             Self::Frame(workspace) => Ok(workspace.plane(plane)?.storage_size()),
@@ -315,8 +313,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
     }
 
     /// Iterates over a checked target-local rectangle using global coordinates.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn rect_rows(&self, plane: PlaneId, rect: PlaneRect) -> Result<PlaneRefRows<'_, T>> {
         match self {
             Self::Frame(workspace) => workspace.rect_rows(plane, rect),
@@ -394,8 +391,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
     }
 
     /// Writes row-strided samples into a checked target rectangle using caller-selected `backend`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn write_rect_with(
         &mut self,
         backend: SimdBackend,
@@ -418,8 +414,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
     }
 
     /// Writes row-strided `u16` prediction samples directly into this surface using caller-selected `backend`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn write_u16_rect_with(
         &mut self,
         backend: SimdBackend,
@@ -455,8 +450,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
     }
 
     /// Runs `write` over contiguous storage for one exact target rectangle, or `Ok(None)` if clipped.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn with_contiguous_rect_mut<R>(
         &mut self,
         plane: PlaneId,
@@ -517,8 +511,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
     }
 
     /// Writes one contiguous rectangular prediction block using caller-selected `backend`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn write_rect_block_with(
         &mut self,
         backend: SimdBackend,
@@ -551,9 +544,8 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
     }
 
     /// Adds a contiguous signed residual block directly to reconstructed samples using caller-selected `backend`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn add_residual_rect_block_with(
         &mut self,
         backend: SimdBackend,
@@ -571,8 +563,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
     }
 
     /// The samples of a residual block from its origin and their row stride, for a reconstruction added in place, after the same checks as `Self::add_residual_rect_block_with`; `None` when the block overhangs storage.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn residual_rect_mut(
         &mut self,
         plane: PlaneId,
@@ -596,9 +587,8 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
     }
 
     /// Adds an adjusted-size signed residual block directly to reconstructed samples using caller-selected `backend`, applying the AV2 § 7.15.4 sample duplication for a 64-sample transform side while writing.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn add_adjusted_residual_rect_block_with(
         &mut self,
         backend: SimdBackend,
@@ -629,9 +619,8 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
     }
 
     /// Adds one constant signed residual directly to a rectangular block using caller-selected `backend`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn add_constant_residual_rect_block_with(
         &mut self,
         backend: SimdBackend,
@@ -728,8 +717,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     /// Creates a workspace from decoded-frame metadata and an initial fill.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn new(info: DecodedFrameInfo, fill: T) -> Result<Self> {
         validate_sample_value(PlaneId::Y, 0, fill, info.bit_depth().max_sample())?;
         Self::with_planes(
@@ -788,16 +776,14 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     /// Returns an immutable workspace plane by identifier.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn plane(&self, plane: PlaneId) -> Result<&CurrentFramePlane<T>> {
         select_plane(plane, &self.y, self.u.as_ref(), self.v.as_ref())
     }
 
     /// Borrows the workspace as an immutable `FrameRef` without copying.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn as_frame_ref(&self) -> Result<FrameRef<'_, T>> {
         let (y, u, v) = map_planes(
             &self.y,
@@ -809,8 +795,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     /// Borrows all present planes mutably as disjoint `PlaneMut` views without copying.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn planes_mut(&mut self) -> Result<[Option<PlaneMut<'_, T>>; 3]> {
         let (y, u, v) = map_planes(
             &mut self.y,
@@ -832,8 +817,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     /// Returns all backing samples for `plane`, including padding if present.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn samples(&self, plane: PlaneId) -> Result<&[T]> {
         let plane = self.plane(plane)?;
         plane.band_row(0, plane.storage_size.height())?;
@@ -841,23 +825,20 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     /// Returns the single already-reconstructed sample at `(x, y)` in `plane`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn reconstructed_sample(&self, plane: PlaneId, x: usize, y: usize) -> Result<T> {
         self.plane(plane)?.reconstructed_sample(x, y)
     }
 
     /// Iterates over a checked rectangular region in `plane`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn rect_rows(&self, plane: PlaneId, rect: PlaneRect) -> Result<PlaneRefRows<'_, T>> {
         self.plane(plane)?.rect_rows(rect)
     }
 
     /// Writes a single already-reconstructed sample at `(x, y)` in `plane`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn set_reconstructed_sample(
         &mut self,
         plane: PlaneId,
@@ -869,8 +850,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     /// Fills a checked rectangular region in `plane` with `sample`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn fill_rect(&mut self, plane: PlaneId, rect: PlaneRect, sample: T) -> Result<()> {
         let max_sample = self.info.bit_depth().max_sample();
         let target = self.plane_mut(plane)?;
@@ -896,8 +876,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     /// Writes a checked rectangular region in `plane` from row-strided samples using caller-selected `backend`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn write_rect_with(
         &mut self,
         backend: SimdBackend,
@@ -912,8 +891,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     /// Copies an already reconstructed source rectangle within one workspace plane in place.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn copy_rect_within_plane(
         &mut self,
         plane: PlaneId,
@@ -979,8 +957,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     /// Writes a contiguous rectangular prediction block into `plane` using caller-selected `backend`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn write_rect_block_with(
         &mut self,
         backend: SimdBackend,
@@ -1000,8 +977,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     /// Takes a reusable, initialized intra-prediction buffer from this workspace.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn take_intra_prediction_buffer(
         &mut self,
         slot: IntraPredictionScratchBuffer,
@@ -1027,22 +1003,19 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     /// Freezes the workspace into an immutable decoded frame.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn freeze(mut self) -> Result<DecodedFrame<T>> {
         self.freeze_planes(true, false)
     }
 
     /// `Self::freeze` without the sample-range scan, for a decoder workspace: every AV2 writer ends in `Clip1` or copies in-range samples.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn freeze_in_place_clamped(&mut self) -> Result<DecodedFrame<T>> {
         self.freeze_planes(false, false)
     }
 
     /// `Self::freeze_in_place_clamped` when `preextended` already populated every plane's padded borders.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn freeze_in_place_clamped_with_borders(
         &mut self,
         preextended: bool,
@@ -1051,8 +1024,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     /// Borrows each present plane's raw padded backing parts for disjoint stripe publication.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn padded_planes_mut(&mut self) -> Result<[Option<PaddedPlaneMut<T>>; 3]> {
         fn part<T: ReconSample>(plane: &mut CurrentFramePlane<T>) -> Result<PaddedPlaneMut<T>> {
             plane.ensure_whole_plane()?;
@@ -1268,9 +1240,8 @@ impl<T: ReconSample> CurrentFramePlane<T> {
     }
 
     /// Returns the already-reconstructed sample at `(x, y)` in this plane.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn reconstructed_sample(&self, x: usize, y: usize) -> Result<T> {
         if x >= self.storage_size.width() || y >= self.storage_size.height() {
             return Err(ReconError::WorkspaceRectOutOfBounds {
@@ -1284,8 +1255,7 @@ impl<T: ReconSample> CurrentFramePlane<T> {
     }
 
     /// Borrows this plane's storage as an immutable `PlaneSlice` without copying.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn as_plane_ref(&self) -> Result<PlaneSlice<'_, T>> {
         self.ensure_whole_plane()?;
         Ok(PlaneSlice::from_parts(
@@ -1320,8 +1290,7 @@ impl<T: ReconSample> CurrentFramePlane<T> {
     }
 
     /// Iterates over a checked rectangular region in this plane.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn rect_rows(&self, rect: PlaneRect) -> Result<PlaneRefRows<'_, T>> {
         self.ensure_rect(rect)?;
         let local = PlaneRect::new(

@@ -59,8 +59,7 @@ pub struct LoopRestorationPlaneBounds {
 
 impl LoopRestorationPlaneBounds {
     /// Resolves `bounds` for `plane`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn new(plane: PlaneId, bounds: &LoopRestorationSourceBounds) -> Result<Self> {
         if bounds.subsampling_x > 1 || bounds.subsampling_y > 1 {
             return Err(ReconError::InvalidParameter {

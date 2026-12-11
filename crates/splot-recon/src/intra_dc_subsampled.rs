@@ -11,8 +11,7 @@ use crate::intra_dc_math::{
 use crate::{BitDepth, ReconError, ReconSample, Result};
 
 /// Computes the constant sample value for AV2 §7.13.2.11 subsampled DC prediction.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_dc_subsampled_rect_value<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
@@ -33,8 +32,7 @@ pub fn predict_intra_dc_subsampled_rect_value<T: ReconSample>(
 }
 
 /// The AV2 § 7.13.2.10 DC value of a block from the sums of its available edges, each edge summed over every `subsampled_step(len)`-th sample (§ 7.13.2.11 for an axis over 32).
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_dc_value_from_edge_sums<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
@@ -93,8 +91,7 @@ pub(crate) fn predict_intra_dc_subsampled_rect_value_from_sums<T: ReconSample>(
 }
 
 /// Writes AV2 §7.13.2.11 subsampled DC prediction into caller-owned storage.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_dc_subsampled_rect_into<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,

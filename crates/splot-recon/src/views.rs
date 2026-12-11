@@ -82,8 +82,7 @@ pub type PlaneRef<'a, T> = PlaneSlice<'a, T>;
 
 impl<'a, T: ReconSample> PlaneSlice<'a, T> {
     /// Borrows `samples` as an immutable plane view over `visible_rect`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn new(samples: &'a [T], stride_samples: usize, visible_rect: PlaneRect) -> Result<Self> {
         let storage_size = validate_plane_view(samples.len(), stride_samples, visible_rect)?;
         Ok(Self::from_parts(
@@ -95,9 +94,8 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
     }
 
     /// Borrows a contiguous row-major `width * height` sample buffer.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn from_contiguous(samples: &'a [T], width: usize, height: usize) -> Result<Self> {
         let expected = width
             .checked_mul(height)
@@ -114,9 +112,8 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
     }
 
     /// Borrows `height` rows of `width` samples spaced `stride` samples apart.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn from_strided(
         samples: &'a [T],
         stride: usize,
@@ -139,9 +136,8 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
     }
 
     /// Borrows a full-geometry plane backed by an already-published padded buffer.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn from_published_padded(
         backing: &'a [T],
         coded_origin: usize,
@@ -571,8 +567,7 @@ pub struct PlaneMut<'a, T: ReconSample> {
 
 impl<'a, T: ReconSample> PlaneMut<'a, T> {
     /// Borrows `samples` as an exclusive plane view.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn new(
         samples: &'a mut [T],
         stride_samples: usize,
@@ -662,9 +657,8 @@ impl<'a, T: ReconSample> PlaneMut<'a, T> {
     }
 
     /// Adds `residual` to `prediction` and writes `Clip1`-clamped samples into this block target.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
     #[inline]
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn add_block_residual_with(
         &mut self,
         backend: SimdBackend,
@@ -743,8 +737,7 @@ pub struct FrameRef<'a, T: ReconSample> {
 
 impl<'a, T: ReconSample> FrameRef<'a, T> {
     /// Builds a frame view after validating plane presence and visible geometry.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn new(
         info: DecodedFrameInfo,
         y: PlaneSlice<'a, T>,

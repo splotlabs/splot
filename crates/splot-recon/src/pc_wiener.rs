@@ -866,8 +866,7 @@ pub const fn pc_wiener_filter_set_index(base_q_idx: u32) -> usize {
 }
 
 /// Returns the full-class to filter-subclass map for one filter configuration.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn pc_wiener_subclass_table(
     num_classes: usize,
     filter_set_index: usize,

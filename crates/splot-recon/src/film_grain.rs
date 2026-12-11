@@ -27,8 +27,7 @@ struct ActiveFilmGrain<'a> {
 }
 
 /// Applies AV2 § 7.21.7 display film grain to a decoded frame using the runtime-selected SIMD backend.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn apply_film_grain<T: ReconSample>(
     frame: &DecodedFrame<T>,
     model: &FilmGrainModel,
@@ -48,9 +47,8 @@ pub fn apply_film_grain<T: ReconSample>(
 }
 
 /// `apply_film_grain` using the caller's startup-selected static SIMD backend `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[inline(never)]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn apply_film_grain_into_with<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     _kernels: crate::KernelSelection,

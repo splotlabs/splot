@@ -71,8 +71,7 @@ pub struct SecondaryTransformLayout {
 }
 
 /// The § 7.15.3 layout of `params`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn secondary_transform_layout(
     params: &SecondaryInverseTransform,
 ) -> Result<SecondaryTransformLayout> {
@@ -142,9 +141,8 @@ pub(crate) fn secondary_inverse_transform(
 }
 
 /// Applies the AV2 § 7.15.3 secondary inverse transform to `dequant` using caller-selected `backend` and the wider kernels of `kernels`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn secondary_inverse_transform_with(
     backend: SimdBackend,
     kernels: KernelSelection,
@@ -225,9 +223,8 @@ pub(crate) fn secondary_inverse_transform_quant_with(
 }
 
 /// Applies flat dequantization and the secondary inverse transform to a primary-scan prefix.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn secondary_inverse_transform_scan_with(
     backend: SimdBackend,
     kernels: KernelSelection,

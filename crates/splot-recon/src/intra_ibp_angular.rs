@@ -142,8 +142,7 @@ fn blend_with_backend<O: IntraLaneSample>(
 }
 
 /// Blends opposite-zone directional predictions in place using caller-selected `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn apply_ibp_dr_blend_rect_with<T: ReconSample>(
     backend: SimdBackend,
     size: IntraRectBlockSize,
