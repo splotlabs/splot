@@ -1245,6 +1245,28 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTE
         return false;
     }
     let shift = unit.luma[0].filter.coeff_shift;
+    let padded = !BYTES && segment.has_pad;
+    let has_chroma = chroma.is_some();
+    // All searches run first: they overlap, and no filter waits for its tap offsets.
+    let mut directions = [(0, 0); CDEF_SEGMENT_BLOCKS];
+    for (block, filters) in blocks.into_iter().enumerate() {
+        let [least, greatest] = segment.ranges[block];
+        let flat = filters.luma && unit.luma_active && least == greatest;
+        let filtered = filters.luma || (has_chroma && filters.chroma);
+        if !unit.directions || flat || !filtered {
+            continue;
+        }
+        directions[block] = if let (true, Some(luma)) = (padded, segment.scratch(block)) {
+            quads.direction(
+                simd,
+                cdef_direction_input::<_, CDEF_SEGMENT_STRIDE, _>(simd, luma, shift),
+            )
+        } else if let Some(bytes) = segment.padded_block_bytes(block) {
+            quads.direction(simd, direction_byte_rows(simd, bytes))
+        } else {
+            return false;
+        };
+    }
     for (block, filters) in blocks.into_iter().enumerate() {
         let chroma_block = chroma.as_mut().filter(|_| filters.chroma);
         if !filters.luma && chroma_block.is_none() {
@@ -1259,24 +1281,9 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTE
             (false, Some(luma)) => Some(luma),
             (false, None) => return false,
         };
-        let padded = !BYTES && segment.has_pad;
         let use_range = filters.luma && unit.luma_active;
         let luma_flat = use_range && least == greatest;
-        let (y_dir, var) = if !unit.directions || luma_flat {
-            (0, 0)
-        } else if padded {
-            let Some(luma) = luma else {
-                return false;
-            };
-            quads.direction(
-                simd,
-                cdef_direction_input::<_, CDEF_SEGMENT_STRIDE, _>(simd, luma, shift),
-            )
-        } else if let Some(bytes) = packed {
-            quads.direction(simd, direction_byte_rows(simd, bytes))
-        } else {
-            return false;
-        };
+        let (y_dir, var) = directions[block];
         let [y_plan, uv_plan] = unit.block(y_dir, var);
         if filters.luma && (y_plan.filter.pri_str != 0 || y_plan.filter.sec_str != 0) {
             let Some(out) = luma_out.get_mut(8 * block..) else {
