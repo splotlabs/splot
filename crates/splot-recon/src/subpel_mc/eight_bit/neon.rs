@@ -560,25 +560,21 @@ mod kernels;
 
 mod mla {
     use super::*;
-    use super::{mla_line as hline, pair_sums as hpair, row_sums_of as hrow, weights as taps};
+    use super::{mla_line as hline, mla_row as hrow, pair_sums as hpair, weights as taps};
 
     super::kernels::kernels!("neon");
 }
 
 mod usdot {
     use super::*;
-    use super::{
-        dot_pair_sums as hpair, dot_taps as taps, usdot_line as hline, usdot_row_sums as hrow,
-    };
+    use super::{dot_pair_sums as hpair, dot_taps as taps, usdot_line as hline, usdot_row as hrow};
 
     super::kernels::kernels!("neon,dotprod,i8mm");
 }
 
 mod sdot {
     use super::*;
-    use super::{
-        dot_line as hline, dot_pair_sums as hpair, dot_row_sums as hrow, dot_taps as taps,
-    };
+    use super::{dot_line as hline, dot_pair_sums as hpair, dot_row as hrow, dot_taps as taps};
 
     super::kernels::kernels!("neon,dotprod");
 }
@@ -625,8 +621,8 @@ fn dot_windows<const K: usize>() -> uint8x16_t {
 
 #[inline]
 #[target_feature(enable = "neon,dotprod")]
-fn dot_row_sums<const P: usize>(bytes: uint8x16_t, taps: int8x16_t) -> int16x8_t {
-    dot_line::<P, 8>(bytes, bytes, taps, 0)[0]
+fn dot_row<const P: usize>(bytes: uint8x16_t, taps: int8x16_t) -> int16x8_t {
+    vshrq_n_s16::<2>(dot_line::<P, 8>(bytes, bytes, taps, 2)[0])
 }
 
 #[inline]
@@ -691,8 +687,8 @@ fn dot_pair_sums(a: uint8x8_t, b: uint8x8_t, taps: int8x16_t, bias: i32) -> int1
 
 #[inline]
 #[target_feature(enable = "neon,i8mm")]
-fn usdot_row_sums<const P: usize>(bytes: uint8x16_t, taps: int8x16_t) -> int16x8_t {
-    usdot_line::<P, 8>(bytes, bytes, taps, 0)[0]
+fn usdot_row<const P: usize>(bytes: uint8x16_t, taps: int8x16_t) -> int16x8_t {
+    vshrq_n_s16::<2>(usdot_line::<P, 8>(bytes, bytes, taps, 2)[0])
 }
 
 #[inline]
@@ -703,7 +699,8 @@ fn usdot_line<const P: usize, const N: usize>(
     taps: int8x16_t,
     bias: i32,
 ) -> [int16x8_t; 2] {
-    let bias = vdupq_n_s32(bias);
+    // The packing drops the high half, which keeps the bias out of `movi` range and in a register.
+    let bias = vdupq_n_s32(bias | 1 << 16);
     let windows = [dot_windows::<0>(), dot_windows::<1>(), dot_windows::<2>()];
     let a = windows.map(|window| vqtbl1q_u8(a, window));
     let sum = |first: uint8x16_t, second: uint8x16_t| {
@@ -997,6 +994,12 @@ pub(in crate::subpel_mc) fn sums32<const P: usize>(
         vmull_high_laneq_s16::<0>(x, weights),
     );
     neon_tap_sums!(P, first, tap, weights, mac)
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn mla_row<const P: usize>(bytes: uint8x16_t, weights: int16x8_t) -> int16x8_t {
+    vrshrq_n_s16::<2>(row_sums_of::<P>(bytes, weights))
 }
 
 #[inline]

@@ -370,7 +370,7 @@ macro_rules! kernels {
                 unroll!(row < rows, [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14] => {
                     let bytes = load16(at(row));
                     lines[row] = if H > 0 {
-                        vrshrq_n_s16::<2>(hrow::<H>(bytes, h_weights))
+                        hrow::<H>(bytes, h_weights)
                     } else {
                         widen(vget_low_u8(bytes))
                     };
