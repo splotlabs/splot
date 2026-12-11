@@ -5,6 +5,7 @@
 
 use crate::bitio::BitReader;
 use crate::error::{GlobalMotionErrorKind, Result};
+use crate::math::{round2_signed, round2_unsigned};
 use crate::syntax::{SyntaxDescriptor, SyntaxObserver, SyntaxReader, SyntaxValue};
 
 use super::get_ref_frames::{RESTRICTED_OH, RESTRICTED_ORDER_HINT, get_relative_dist};
@@ -494,25 +495,6 @@ fn resolve_positive_divisor(denominator: u32) -> (u32, i64) {
     let divisor = 128 + index;
     let factor = (65_536 + divisor / 2) / divisor;
     (n + 9, factor as i64)
-}
-
-const fn round2_unsigned(value: u64, shift: u32) -> u64 {
-    if shift == 0 {
-        value
-    } else {
-        (value + (1u64 << (shift - 1))) >> shift
-    }
-}
-
-fn round2_signed(value: i64, shift: u32) -> i64 {
-    let value = i128::from(value);
-    let magnitude = if value < 0 { -value } else { value };
-    let rounded = if shift == 0 {
-        magnitude
-    } else {
-        (magnitude + (1i128 << (shift - 1))) >> shift
-    };
-    (if value < 0 { -rounded } else { rounded }) as i64
 }
 
 fn invalid_global_motion(
