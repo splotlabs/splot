@@ -378,13 +378,14 @@ fn early_exit_search<T: CdfStorage, const N: usize>(
     dif: u64,
     range_hi: u32,
 ) -> (usize, u32, u32) {
-    let r8 = range_hi >> 24;
+    let r12 = (range_hi >> 24) << 12;
+    let value = (dif >> 32) as u32;
     let mut prev = range_hi;
     for symbol in 0..N - 1 {
-        let f = CDF_PROB_SCALE.saturating_sub(cdf[symbol].to_u32());
-        let pp = ((f >> EC_PROB_SHIFT) << 4) + PROB_INC_U32[N - 2][symbol];
-        let cur = ((r8 * pp) >> 7) << 19;
-        if dif >= u64::from(cur) << 32 {
+        let f = CDF_PROB_SCALE.wrapping_sub(cdf[symbol].to_u32());
+        let pp = ((f >> (EC_PROB_SHIFT - 4)) & 0x1ff0) | PROB_INC_U32[N - 2][symbol];
+        let cur = r12.wrapping_mul(pp) & 0xfff8_0000;
+        if value >= cur {
             return (symbol, cur, prev);
         }
         prev = cur;
