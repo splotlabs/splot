@@ -439,13 +439,18 @@ fn cell<const W: usize, const H: usize, const V: usize, const C: bool>(
         let mut lines = [vdupq_n_s16(0); 15];
         unroll!(row < rows, [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14] => {
             if H > 0 {
-                let (mut a, mut b) = load16(t, source, at(row));
-                if C {
+                let (low, high) = if C {
+                    let (a, b) = load16(t, source, at(row));
                     let table = uint8x16x2_t(vreinterpretq_u8_s16(a), vreinterpretq_u8_s16(b));
-                    a = vreinterpretq_s16_u8(vqtbl2q_u8(table, gather[0]));
-                    b = vreinterpretq_s16_u8(vqtbl2q_u8(table, gather[1]));
-                }
-                let (low, high) = sums32::<H>(h_weights, |k| slide(a, b, k));
+                    let a = vreinterpretq_s16_u8(vqtbl2q_u8(table, gather[0]));
+                    let b = vreinterpretq_s16_u8(vqtbl2q_u8(table, gather[1]));
+                    sums32::<H>(h_weights, |k| slide(a, b, k))
+                } else {
+                    source.get(at(row)..).and_then(<[u16]>::first_chunk::<16>).map_or(
+                        (vdupq_n_s32(0), vdupq_n_s32(0)),
+                        |row| sums32::<H>(h_weights, |k| shifted(t, row, k)),
+                    )
+                };
                 if V > 0 {
                     lines[row] = vrshrn_high_n_s32::<3>(vrshrn_n_s32::<3>(low), high);
                 } else {
@@ -759,6 +764,12 @@ fn row8(t: Neon, row: &[u16]) -> Option<int16x8_t> {
 
 #[inline]
 #[target_feature(enable = "neon")]
+fn shifted(t: Neon, row: &[u16; 16], k: usize) -> int16x8_t {
+    vreinterpretq_s16_u16(u16x8::from_slice(t, &row[k..k + 8]).into())
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
 fn row16(t: Neon, row: &[u16]) -> Option<(int16x8_t, int16x8_t)> {
     let [a, b] = row.first_chunk::<16>()?.as_chunks::<8>().0 else {
         return None;
@@ -851,11 +862,12 @@ fn horizontal<const W: usize, const P: usize, O: WordOut>(
         return;
     }
     let line = |row: &[u16]| -> Option<Sums> {
-        let (a, b) = row16(t, row)?;
+        let row = row.first_chunk::<16>()?;
+        let tap = |k| shifted(t, row, k);
         Some(if P == 1 {
-            widen(bilinear(a, slide(a, b, 1), eighths))
+            widen(bilinear(tap(0), tap(1), eighths))
         } else {
-            round(sums32::<P>(weights, |k| slide(a, b, k)), round0)
+            round(sums32::<P>(weights, tap), round0)
         })
     };
     let emit = |r: O::Row<'_>, x: Sums| store::<O>(t, clip, (r, None), narrow::<4>(x), x);
@@ -944,8 +956,8 @@ fn two_pass<const W: usize, const H: usize, const V: usize, O: WordOut>(
         return;
     }
     let line = |row: &[u16]| {
-        let (a, b) = row16(t, row)?;
-        Some(narrow3(sums32::<H>(h_weights, |k| slide(a, b, k))))
+        let row = row.first_chunk::<16>()?;
+        Some(narrow3(sums32::<H>(h_weights, |k| shifted(t, row, k))))
     };
     let vertical = |phase, ring: &[int16x8_t; 8], next| {
         sums32::<V>(v_weights, |k| ring_tap::<V>(phase, ring, next, k))
