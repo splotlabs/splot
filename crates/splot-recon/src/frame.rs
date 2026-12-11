@@ -24,8 +24,7 @@ pub struct DecodedFrameInfo {
 
 impl DecodedFrameInfo {
     /// Creates decoded output frame metadata after validating crop geometry.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn new(
         output_index: OutputIndex,
         bit_depth: BitDepth,
@@ -67,8 +66,7 @@ impl DecodedFrameInfo {
     }
 
     /// Sets reconstruction storage dimensions without changing the header size or crop.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn with_storage_luma_size(mut self, storage: PlaneSize) -> Result<Self> {
         PlaneRect::new(
             0,
@@ -218,8 +216,7 @@ pub struct DecodedFrame<T: ReconSample> {
 
 impl<T: ReconSample> DecodedFrame<T> {
     /// Creates a decoded output frame after validating AV2-derived invariants.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn try_new(info: DecodedFrameInfo, planes: FramePlanes<T>) -> Result<Self> {
         Self::validate(info, &planes, true)?;
         Ok(Self { info, planes })

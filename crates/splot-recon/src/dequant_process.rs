@@ -111,9 +111,8 @@ pub(crate) fn dequantize_block(
 }
 
 /// AV2 § 7.14.4 dequantization over a `tx_width * tx_height` row-major transform block using caller-selected `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn dequantize_block_with(
     backend: SimdBackend,
     params: &DequantBlockParams,

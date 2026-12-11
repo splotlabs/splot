@@ -37,9 +37,8 @@ pub(crate) fn reconstruct_transform_block_residual<T: ReconSample>(
 }
 
 /// Reconstructs one transform block from its decoded quantized coefficients using `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[expect(clippy::too_many_arguments)]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn reconstruct_transform_block_residual_with<T: ReconSample>(
     backend: SimdBackend,
     prediction: &[T],
@@ -65,9 +64,8 @@ pub fn reconstruct_transform_block_residual_with<T: ReconSample>(
 }
 
 /// Reconstructs one transform block with an optional AV2 § 7.15.3 secondary inverse transform using `backend` and the wider kernels of `kernels`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[expect(clippy::too_many_arguments)]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn reconstruct_transform_block_residual_with_secondary_and_backend<T: ReconSample>(
     backend: SimdBackend,
     kernels: crate::KernelSelection,
@@ -105,9 +103,8 @@ pub fn reconstruct_transform_block_residual_with_secondary_and_backend<T: ReconS
 }
 
 /// Runs AV2 § 7.14.4 dequantization of `quant` into `dequant`, then the optional § 7.15.3 secondary inverse transform, using `backend` and `kernels`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn dequantize_with_secondary_and_backend(
     backend: SimdBackend,
     kernels: crate::KernelSelection,

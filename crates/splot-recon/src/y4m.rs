@@ -57,8 +57,7 @@ pub struct Y4mFrameRate {
 
 impl Y4mFrameRate {
     /// Creates a Y4M frame rate.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn new(numerator: u32, denominator: u32) -> Y4mResult<Self> {
         match (NonZeroU32::new(numerator), NonZeroU32::new(denominator)) {
             (Some(numerator), Some(denominator)) => Ok(Self {
@@ -216,8 +215,7 @@ impl Y4mStreamHeader {
     }
 
     /// Writes the serialized Y4M stream header.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn write_to<W: Write + ?Sized>(&self, writer: &mut W) -> Y4mResult<()> {
         let size = self.frame_format.visible_luma_size();
         writeln!(
@@ -248,8 +246,7 @@ impl Y4mFrameHeader {
     }
 
     /// Writes the serialized Y4M frame header.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn write_to<W: Write + ?Sized>(&self, writer: &mut W) -> Y4mResult<()> {
         writer.write_all(self.as_bytes())?;
         Ok(())
@@ -266,8 +263,7 @@ pub struct Y4mWriter<W: Write> {
 
 impl<W: Write> Y4mWriter<W> {
     /// Writes the stream header and creates a Y4M writer.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn new(mut writer: W, stream_header: Y4mStreamHeader) -> Y4mResult<Self> {
         stream_header.write_to(&mut writer)?;
         Ok(Self {
@@ -278,8 +274,7 @@ impl<W: Write> Y4mWriter<W> {
     }
 
     /// Derives the stream format from `frame`, writes the stream header, and creates a Y4M writer.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn from_frame<T: ReconSample>(
         writer: W,
         frame: &DecodedFrame<T>,
@@ -294,16 +289,14 @@ impl<W: Write> Y4mWriter<W> {
     }
 
     /// Flushes the wrapped writer.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn flush(&mut self) -> Y4mResult<()> {
         self.writer.flush()?;
         Ok(())
     }
 
     /// Appends one decoded frame to the stream, rejecting format mismatches before writing.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn write_frame<T: ReconSample>(&mut self, frame: &DecodedFrame<T>) -> Y4mResult<()> {
         let actual = Y4mFrameFormat::from_frame(frame);
         let expected = self.frame_format;

@@ -193,8 +193,7 @@ pub(crate) fn deblock_vertical_edges<T: ReconSample>(
 }
 
 /// Filters the vertical edges (§ 7.17.1 pass 0) of `edges.len()` segments stacked down one column using caller-selected `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn deblock_vertical_edges_with<T: ReconSample>(
     backend: SimdBackend,
     samples: &mut [T],
@@ -216,9 +215,8 @@ pub fn deblock_vertical_edges_with<T: ReconSample>(
 }
 
 /// Filters a vertical edge band over `live.len()` columns 4 samples apart using caller-selected `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[expect(clippy::too_many_arguments)]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn deblock_vertical_edge_band_with<T: ReconSample>(
     backend: SimdBackend,
     samples: &mut [T],
@@ -325,8 +323,7 @@ pub(crate) fn deblock_horizontal_edges<T: ReconSample>(
 }
 
 /// Filters the horizontal edges (§ 7.17.1 pass 1) of `edges.len()` segments side by side along one row using caller-selected `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn deblock_horizontal_edges_with<T: ReconSample>(
     backend: SimdBackend,
     samples: &mut [T],

@@ -23,9 +23,8 @@ pub const CCTX_MTX: [[i32; 2]; 6] = [
 ];
 
 /// AV2 § 7.14.6 dequantized coefficients of a cross-chroma pair: the § 7.14.4 `Dequant` blocks of U and V (`params`, `quant` and `out` in that order), rotated by `rotation`, the pair's `CCTX_MTX` row.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn dequantize_cctx_pair_with(
     backend: SimdBackend,
     params: [&DequantBlockParams; 2],

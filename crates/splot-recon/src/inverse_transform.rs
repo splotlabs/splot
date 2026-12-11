@@ -27,8 +27,7 @@ pub enum InverseTransform1dType {
 }
 
 /// Applies the AV2 § 7.15.2.1 1D inverse transform to `src`, writing `out`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn inverse_transform_1d(
     src: &[i32],
     tx_type: InverseTransform1dType,

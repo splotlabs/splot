@@ -326,8 +326,7 @@ fn wedge_mask_window(
 }
 
 /// The rows of the § 7.13.3.27 wedge mask of a `luma_width x luma_height` block, `luma_width` weights each.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn wedge_mask_rows(
     luma_width: usize,
     luma_height: usize,
@@ -340,8 +339,7 @@ pub fn wedge_mask_rows(
 }
 
 /// The 8x8 unit at luma `(x, y)` of the § 7.13.3.27 wedge mask of a `luma_width x luma_height` block, row by row.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn wedge_mask_unit(
     luma_width: usize,
     luma_height: usize,
@@ -367,9 +365,8 @@ pub fn wedge_mask_unit(
 }
 
 /// Writes the wedge mask of a `luma` block for a `w x h` plane block, as § 7.13.3.30 subsamples it by `(sub_x, sub_y)`, into the packed `mask` using caller-selected `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn wedge_mask_into_with(
     backend: SimdBackend,
     mask: &mut [u8],
@@ -404,9 +401,8 @@ pub fn wedge_mask_into_with(
 
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// Blends caller-supplied intra prediction samples over the in-storage inter prediction with the AV2 § 7.13.3.29 smooth-interintra mask using caller-selected `backend`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
     #[expect(clippy::too_many_arguments)]
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn blend_smooth_interintra_rect_with(
         &mut self,
         backend: SimdBackend,
@@ -422,9 +418,8 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     }
 
     /// Blends caller-supplied intra prediction samples over the in-storage inter prediction with the AV2 § 7.13.3.27 wedge mask and § 7.13.3.30 interintra blend using caller-selected `backend`.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
     #[expect(clippy::too_many_arguments)]
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn blend_wedge_interintra_rect_with(
         &mut self,
         backend: SimdBackend,
@@ -657,8 +652,7 @@ fn blend_interintra_u16<S: Simd>(
 
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
     /// AV2 § 7.13.3.25 block adaptive weighted prediction application using caller-selected `backend`: `CurrFrame = Clip1((orig * alpha + beta) >> 8)` in place over the rect, dropping frame-edge overhang like the reconstruction writes.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn apply_bawp_rect_with(
         &mut self,
         backend: SimdBackend,

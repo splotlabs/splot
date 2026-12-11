@@ -29,8 +29,7 @@ impl IntraCardinalDirection {
 }
 
 /// Writes AV2 §7.13.2.8 pAngle 90/180 prediction into caller storage.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_cardinal_directional_rect_into<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,

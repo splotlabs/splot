@@ -119,9 +119,8 @@ pub const fn coefficient_scan_position(
 }
 
 /// Returns the AV2 § 5.20.7.30 `get_scan(txSz, txClass)` coefficient scan order for a `w * h` transform block as a borrowed table (`05-syntax-structures.md` `#s-5-20-7-30`).
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
 #[inline]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn coefficient_scan_slice(w: usize, h: usize, class: TransformClass) -> Result<&'static [u16]> {
     let invalid = || ReconError::InvalidParameter {
         context: "InvalidScanShape",

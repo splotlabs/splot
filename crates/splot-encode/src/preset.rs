@@ -19,12 +19,8 @@ use crate::rate_control::FrameType;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PresetParams {
     /// log2 of the smallest square block size searched (2 = 4x4), per frame
-    /// kind. p9 searches 16x16 and up on mid and leaf frames, so the p9 and
-    /// p10 steps split the old p9 to p10 step (paris f10: p9 +6.10% BD-rate
-    /// at 0.79x instructions, p10 +22.49% at 0.51x, both against the old
-    /// p9). Key frames search 4xN from p0 to p6 and 8xN from p7 to p10
-    /// (2026-11-20, keyint 30): p6 CRF -0.56% BD-rate at 1.03x (flat qp
-    /// -0.11%), p10 CRF -3.28% at 1.06x (flat qp -2.22%); p7 to p9 lose.
+    /// kind. p9 searches 16x16 and up on mid and leaf frames. Key frames
+    /// search 4xN from p0 to p6 and 8xN from p7 to p10.
     pub min_block_log2: Levels<u8>,
     /// log2 of the largest square block size searched (7 = 128x128); `8`
     /// also codes 256x256 superblocks in frames at least `sb256_min_height`
@@ -42,43 +38,27 @@ pub struct PresetParams {
     /// best-ranked first: in key (intra) frames the intra search, in the
     /// other frame kinds the intra shortlist of a leaf in an inter frame.
     pub intra_modes: Levels<u8>,
-    /// Partition search skips a block's remaining partitions once its unsplit
-    /// cost does not exceed the best split cost so far, per frame kind. p1
-    /// exits on leaf frames only: paris f10 +0.84% BD-rate at 0.80x the p0
-    /// instructions, half of the p0 to p2 BD step (p2 exits everywhere).
+    /// Partition search skips a block's remaining partitions once its
+    /// unsplit cost does not exceed the best split cost so far, per frame
+    /// kind. p1 exits on leaf frames only.
     pub partition_early_exit: Levels<bool>,
     /// After its `NONE` trial, a block tries no other partition when the
     /// `NONE` leaf codes no coefficient, or when its distortion per sample
-    /// is at most `(level * sqrt(lambda) / 16)^2` and its rate per sample at
-    /// most `level / 256` bits, per frame kind; `0` is off. `1` at p0-p6,
-    /// `4` at p7-p10, against the search with neither the breakout nor the
-    /// RD budget: p6 paris f30 -1.85% BD-rate at 0.70x instructions, niklas
-    /// f10 +0.39% at 0.80x (`4`: +1.87% at 0.75x, so p6 keeps `1`); p10
-    /// niklas `4` +1.06% at 0.76x (`1,1,1,4`: +0.54% at 0.82x), paris f30
-    /// -1.17% at 0.70x. Levels from 8 up lose more than the ladder buys.
+    /// is at most `(level * sqrt(lambda) / 16)^2` and its rate per sample
+    /// at most `level / 256` bits, per frame kind; `0` is off. `1` at
+    /// p0-p6, `4` at p7-p10.
     pub none_breakout: Levels<u8>,
     /// The largest log2 luma area (`log2 w + log2 h`) of a block whose
-    /// `NONE` leaf with no coefficient ends the search under `none_breakout`,
-    /// per frame kind; a larger skip leaf still tries the other partitions.
-    /// `255` at any size. `10` (blocks under 64x32) on mid and leaf frames
-    /// at p0-p8 (2026-11-21, CRF against 255): p6 paris f30 -1.49% at 1.060x
-    /// instructions, niklas f30 -0.83% at 1.053x, rush_hour_444 f60 -0.26%
-    /// at 1.050x, park_joy f10 -0.04%; p4 paris f30 -5.08% at 1.101x, p5
-    /// -5.89% at 1.094x (full first-pass window); p8 paris -2.77% at
-    /// 1.065x, niklas -0.65% at 1.015x. p10 (paris -2.34% at 1.115x, niklas
-    /// -0.78% at 1.039x) sits at the ladder edge and keeps `255`. Flat qp
-    /// p6: paris +0.87%, rush_hour +0.51%, niklas 0.00%.
+    /// `NONE` leaf with no coefficient ends the search under
+    /// `none_breakout`, per frame kind; a larger skip leaf still tries the
+    /// other partitions. `255` at any size. `10` (blocks under 64x32) on
+    /// mid and leaf frames at p0-p8.
     pub breakout_area: Levels<u8>,
     /// A block that a second partition path reaches codes the choice its
     /// first search found, with one final trial, per frame kind: `1` when
-    /// that choice is inter, `2` any choice, `0` searches it again. Reused
-    /// intra choices carry the loss: paris and park_joy p6 f10 lost +0.39%
-    /// and +1.21% at 0.80x and 0.77x instructions with `2` in every frame,
-    /// +0.24% and +0.97% with `2` in key frames alone, -0.09% and +0.17%
-    /// at 0.83x with `1`.
+    /// that choice is inter, `2` any choice, `0` searches it again.
     pub leaf_reuse: Levels<u8>,
-    /// Rate-distortion optimized quantization. On in every row: off at p7-p10
-    /// lost 8-9% BD-rate on paris f10 at the same instruction count.
+    /// Rate-distortion optimized quantization. On in every row.
     pub rdoq: bool,
     /// RDOQ also quantizes the identity and 1D transform types outside mode
     /// trials; off, they take the deadzone quantizer.
@@ -94,20 +74,16 @@ pub struct PresetParams {
     /// in every row: its gain per CPU does not beat the next slower row.
     pub parity_hiding: bool,
     /// The frames that quantize with TCQ (`allow_tcq`); they code no parity
-    /// hiding. Key and base frames in every row: its BD-rate per CPU beats
-    /// the next slower row at every measured preset, and TCQ on the upper
-    /// mini-GOP layers loses.
+    /// hiding. Key and base frames in every row.
     pub tcq: Levels<bool>,
     /// The final trial of each leaf in the partition search runs the TCQ
     /// trellis; off, it prices TCQ blocks as plain levels and only the frame
     /// write runs the trellis. Mode trials always price plain levels.
     pub tcq_search_trellis: bool,
     /// The luma transform-type search and the luma trial before the chroma
-    /// search run the TCQ trellis; off, they price TCQ blocks as plain levels.
-    /// On from p0 to p6 (2026-11-20, keyint 30, park_joy, paris f30,
-    /// niklas): p6 CRF -0.58% BD-rate at 1.06x instructions, p5 -1.32%, p4
-    /// -1.05%; p6 flat qp about neutral to slightly worse (+0.90%, +0.52%,
-    /// -0.45%). It acts on the TCQ frames only (key and base).
+    /// search run the TCQ trellis; off, they price TCQ blocks as plain
+    /// levels. On from p0 to p6. It acts on the TCQ frames only (key and
+    /// base).
     pub tcq_type_trellis: bool,
     /// The candidates of a mode, transform-partition or leaf choice that
     /// get a full trial, with RDOQ and the transform-type search: `0` gives
@@ -116,11 +92,10 @@ pub struct PresetParams {
     /// MDS1 ranks every candidate by the deadzone trial and this many of
     /// the best get the full trial (MDS2) that decides.
     pub full_trials: u8,
-    /// Luma transform-type search depth: depth `d` tries the first `2 * d + 1`
-    /// types a block offers, most probable first. `0` codes every intra luma
-    /// block with `DCT_DCT` and signals no type (`reduced_tx_set = 2`). `8`
-    /// at p0 (p0 batch 1, see [`Self::warp`]); alone p0 measured paris f30
-    /// -0.22%, rush_hour_444 f60 -0.88%, niklas f10 -0.39%, park_joy f10 -0.81%.
+    /// Luma transform-type search depth: depth `d` tries the first `2 * d +
+    /// 1` types a block offers, most probable first. `0` codes every intra
+    /// luma block with `DCT_DCT` and signals no type (`reduced_tx_set =
+    /// 2`). `8` at p0 (p0 batch 1, see [`Self::warp`]).
     pub tx_type_depth: u8,
     /// Luma types per block that get the exact trial: `0` tries every offered
     /// type; `k` ranks the offered types by the plain deadzone levels (error in
@@ -144,9 +119,7 @@ pub struct PresetParams {
     /// `2` when `tx_type_depth` is `0`, else `0`.
     pub reduced_tx_set: u8,
     /// Luma transform-partition search (`TX_MODE_SELECT`); off codes every
-    /// block with its largest transform (`TX_MODE_LARGEST`). Off from p8
-    /// (paris p6 f10: +2.99% BD-rate at 0.77x CPU), so p6, p7 and p8 step
-    /// more evenly.
+    /// block with its largest transform (`TX_MODE_LARGEST`). Off from p8.
     pub tx_partition_search: Levels<bool>,
     /// Full-pel motion search radius in luma samples. The search clamps it
     /// to 32 samples at its coarsest (quarter) level, so values from 128 up
@@ -166,11 +139,10 @@ pub struct PresetParams {
     /// open-loop SAD per sample of its square is at most this value the
     /// coarse full-pel window shrinks to one sample. `0` adds no seeds.
     pub me_seeds: u8,
-    /// Compound skip by open-loop SAD: a leaf skips the compound search when
-    /// one reference with lookahead motion predicts its square with a mean
-    /// open-loop SAD per sample of at most this value / 16. `0` is off.
-    /// 16 at p0-p4 and 24 at p5-p10 (2026-10-31): 48 lost paris p6 +0.92%
-    /// over 30 frames at 0.84x CPU; 24 measured +0.29% at 0.87x.
+    /// Compound skip by open-loop SAD: a leaf skips the compound search
+    /// when one reference with lookahead motion predicts its square with a
+    /// mean open-loop SAD per sample of at most this value / 16. `0` is
+    /// off. 16 at p0-p4 and 24 at p5-p10.
     pub compound_skip_sad: u8,
     /// Open-loop HME and coarse-pyramid reference pruning margin, in 1/16:
     /// references whose coarse SAD exceeds `best_sad + (best_sad * margin) / 16`
@@ -207,36 +179,24 @@ pub struct PresetParams {
     pub fast_filter_search: Levels<u8>,
     /// Frames per mini-GOP, `1..=32`: `1` codes every frame shown (IPPP);
     /// larger sizes code the last frame first as a hidden alt-ref and the
-    /// frames between hierarchically. `8` in every row (2026-11-01, CRF,
-    /// keyint 64, vs main 8de875fa1): p6 paris f30 -4.21% (16: -3.69%, 32:
-    /// -3.58%) at 0.94x CPU; p9 niklas f60 -1.31% (16: -1.27%, 32: +0.08%);
-    /// p10 paris f30 -31.27% against IPPP at 0.90x CPU.
+    /// frames between hierarchically. `8` in every row.
     pub mini_gop_size: u8,
     /// The mini-GOP of VBR and CBR, at most `mini_gop_size`: their rate
-    /// controllers pick one base qindex per mini-GOP, and niklas p9 VBR
-    /// missed its targets by up to +3.3% with mini-GOPs of 8 (+29..36% with
-    /// 32, within 1% with 2). It can go once they re-plan within a mini-GOP.
+    /// controllers pick one base qindex per mini-GOP.
     pub bitrate_mini_gop_size: u8,
     /// Frames the lookahead analyses before the next mini-GOP is coded, at
-    /// least `mini_gop_size`; scene cuts and the temporal model see this far.
-    /// 8 in every row (2026-11-20, CRF, 8 vs 16 at p3): paris f30 -1.52%,
-    /// niklas f10 -0.71%, park_joy f10 +0.03%, and p0 paris f10 -2.13%; with
-    /// 16 the frame offsets of base frames reach their bound and take
-    /// 24-36% more bits. Flat qp prefers 16 (p3 mean +0.41%, p0 paris -0.53%
-    /// for 8); the rows follow CRF, the default mode.
+    /// least `mini_gop_size`; scene cuts and the temporal model see this
+    /// far. 8 in every row.
     pub lookahead_frames: u8,
     /// Strength in percent of the block-level temporal model: each
     /// superblock's qindex and lambda move with the importance of its
     /// lookahead blocks over the frame's, coded as `delta_q`. `0` is off.
-    /// `100` in every row (2026-10-26, CRF, vs main 9ec81da32): p6 niklas
-    /// f30 Y -0.86%, paris f30 -1.92%, park_joy f10 +0.06% at 0.95-1.0x CPU.
+    /// `100` in every row.
     pub tpl_delta_q: u8,
     /// SSIM adaptive quantization in percent: each superblock moves its
     /// lambda and qindex by this share of the SSIM weight of its 16x16 luma
-    /// blocks against the frame (`tpl::ssim_lambda_log2`). `0` in every row;
-    /// `Tune::Ssim` and `Tune::Vq` set 30 (p6 against `Tune::Psnr` at 30:
-    /// niklas SSIM-BD -2.70% for PSNR-BD +2.95%; 50 gave -2.75% for +7.61%,
-    /// and 200 lost 7% SSIM-BD on paris).
+    /// blocks against the frame (`tpl::ssim_lambda_log2`). `0` in every
+    /// row; `Tune::Ssim` and `Tune::Vq` set 30.
     pub ssim_aq: u8,
     /// Segmentation (§ 5.18.7.1), `0..=2`: `0` off; `1` codes a source
     /// activity map of 4 `SEG_LVL_ALT_Q` segments; `2` enables
@@ -248,31 +208,22 @@ pub struct PresetParams {
     /// Temporal filtering, `0..=8` per frame kind, `0` off; the lookahead
     /// reads it at the normal coefficient level. Key frames: the most later
     /// neighbours that a key frame is filtered from before it is coded; the
-    /// lookahead bounds them. Base frames: the most neighbours per side of a
-    /// hidden mini-GOP base frame, which its show-existing frame outputs
+    /// lookahead bounds them. Base frames: the most neighbours per side of
+    /// a hidden mini-GOP base frame, which its show-existing frame outputs
     /// filtered. Mid and leaf frames are not filtered. Key frames: `4` in
-    /// every row (2026-10-31, p6 vs main 5530d5de2): paris f30 -1.37%,
-    /// niklas f30 +0.11% (-0.28% before the two-pass partition decision),
-    /// park_joy f10 -0.04% at 0.99-1.01x CPU; vs 336b8b726: paris p2
-    /// -1.60%, park_joy p0 +0.64%, p8 +0.53%; off at p9 lost paris f10
-    /// +1.52% for 0.98x CPU. Base frames: off in every row (2026-10-31):
-    /// with two per side at strength 25 on top of the key frames, paris p6
-    /// f30 went from -1.74% to -1.42%; the filtered frame is shown without an
-    /// overlay frame.
+    /// every row. Base frames: off in every row.
     pub tf_frames: Levels<u8>,
     /// The strength of `tf_frames` in percent per frame kind: it scales the
     /// weight decay, so larger values keep more of the neighbours. `0` is
     /// off.
     pub tf_strength: Levels<u8>,
     /// The qindex decrease a key frame takes besides its TPL offset in
-    /// `--crf` and bitrate modes, per resolution class (the key-frame cell is
-    /// read); constant-qp mode ignores it. `4` on SD key frames at p0-p8
-    /// (6:1:1 PSNR at p6: paris -0.72%, rush_hour_444 -0.61%, park_joy
-    /// -0.28%); `6` lost park_joy +0.35%, and `4` at 720p lost niklas +0.14%.
+    /// `--crf` and bitrate modes, per resolution class (the key-frame cell
+    /// is read); constant-qp mode ignores it. `4` on SD key frames at
+    /// p0-p8.
     pub key_qindex_boost: Levels<u8>,
     /// `delta_q_res` of a frame with superblock qindex offsets: the qindex
-    /// moves in steps of `1 << delta_q_res`, `0..=3`. `1` in every row:
-    /// `2` lost 0.8% on park_joy p6 and gained 0.5% on paris.
+    /// moves in steps of `1 << delta_q_res`, `0..=3`. `1` in every row.
     pub delta_q_res: u8,
     /// `DeltaQYDc` of every frame (§ 5.18.6.1), `-64..=63`; non-zero codes
     /// `equal_ac_dc_q = 0` with `y_dc_delta_q_enabled` (§ 5.4.8). `0` in
@@ -287,12 +238,12 @@ pub struct PresetParams {
     pub v_delta_q: i8,
     /// Compound candidates of an inter leaf that get a full RD trial, best
     /// prediction SATD first; skip-mode candidates are tried besides them.
-    /// `0` codes neither compound nor skip-mode blocks. At least `1` in every
-    /// row: `0` at p9 cost niklas f10 +9.8% BD-rate for 0.85x instructions.
+    /// `0` codes neither compound nor skip-mode blocks. At least `1` in
+    /// every row.
     pub compound_candidates: u8,
     /// References whose pairs the compound search takes, closest first by
-    /// the § 7.7 ranking, `1..=7` (`REFS_PER_FRAME`, § 3). `3` in every row:
-    /// `7` lost at p0 (2026-11-21, paris f10: Y +0.13%, 6:1:1 +0.16%).
+    /// the § 7.7 ranking, `1..=7` (`REFS_PER_FRAME`, § 3). `3` in every
+    /// row.
     pub compound_refs: u8,
     /// `jmvd_scale_mode` values a `JOINT_NEWMV` candidate tries, `1..=5`
     /// (`JOINT_NEWMV_SCALE_FACTOR_CNT`, § 3). `5` at p0; `1` (scale 0 only)
@@ -300,7 +251,7 @@ pub struct PresetParams {
     pub jmvd_scales: u8,
     /// Same-reference compound pairs also try `NEAR_NEWMV` and `NEW_NEWMV`
     /// (§ 5.20.7.6 `compound_mode_same_refs`), not only `NEAR_NEARMV`. Off
-    /// in every row: on lost at p0 (2026-11-21, paris f10: Y +0.13%).
+    /// in every row.
     pub same_ref_modes: bool,
     /// With adaptive MVD (`mvd_tools[0]`), each compound `NEWMV` trial also
     /// tries `use_amvd` (§ 5.20.7.6 `allow_amvd_mode`), `JOINT_NEWMV` with
@@ -414,9 +365,7 @@ pub struct PresetParams {
     pub seq_tile_info: u8,
     /// `enable_short_refresh_frame_flags`: inter frames code the one slot
     /// they refresh, or none, in `frame_to_refresh` (§ 5.18.2). On in every
-    /// row: p0 with p0 batch 1 (see [`Self::warp`]); p1..p10 on 2026-11-22
-    /// (paris f6, niklas f3, rush_hour_444 f4, CRF 32: the same decoded
-    /// frames in 0 to 5 fewer bytes per stream).
+    /// row: p0 with p0 batch 1 (see [`Self::warp`]); p1..p10 on.
     pub short_refresh: bool,
     /// Quantizer matrices (`using_qmatrix`, § 5.18.6.2), `0..=4`: `0` off; `1`
     /// (`[10, 14]`), `2` (`[5, 9]`) and `3` (`[0, 14]`) select built-in
@@ -465,16 +414,11 @@ pub struct PresetParams {
     /// alone, and searches a block only within this many binary partition
     /// levels of them; `255` searches every partition. Frames of at most
     /// 480p search 1 level on mid frames and 2 on base and leaf frames from
-    /// p6, with `mds0_budgets` 2,1,1 on inter frames and leaf `motion_range`
-    /// 24, `intra_modes` 2 and `leaf_reuse` 2 (2026-11-20, CRF p6 against
-    /// main): paris f30 -1.42% BD-rate at 0.767x instructions, park_joy f10
-    /// -0.85% at 0.797x. 720p keeps the old cells: niklas f10 lost +2.76%
-    /// at 0.924x with mid 1, and the rest without it +0.43% at 0.926x.
-    /// p10 searches 1 level, with `mds0_budgets` 1,1,1, inter-frame
-    /// `intra_modes` 1, `leaf_reuse` 2, `motion_range` 8 and
-    /// `gdf_candidates` 4 (2026-11-21, CRF, 6:1:1 BD-rate against main): paris
-    /// f30 +0.35% at 0.792x instructions, niklas f30 +4.56% at 0.615x,
-    /// rush_hour_444 f60 +1.97% at 0.769x, park_joy f10 +2.84% at 0.731x.
+    /// p6, with `mds0_budgets` 2,1,1 on inter frames and leaf
+    /// `motion_range` 24, `intra_modes` 2 and `leaf_reuse` 2. 720p keeps
+    /// the old cells. p10 searches 1 level, with `mds0_budgets` 1,1,1,
+    /// inter-frame `intra_modes` 1, `leaf_reuse` 2, `motion_range` 8 and
+    /// `gdf_candidates` 4.
     pub pd_window: Levels<u8>,
     /// The first pass charges each square this many bits besides its
     /// open-loop SAD.
@@ -495,8 +439,7 @@ pub struct PresetParams {
     pub ref_intra_refresh: u8,
     /// Semi-decoupled partitioning (`enable_sdp`): each 64x64 node of an
     /// intra frame searches its luma tree on luma alone, then a chroma tree
-    /// of `sdp_chroma_search`. On in every row: intra frames gain luma
-    /// BD-rate, with mixed YUV, at 0.62x to 0.87x of their CPU (2026-10-26).
+    /// of `sdp_chroma_search`. On in every row.
     pub sdp: bool,
     /// The SDP chroma tree search, `0..=1`: `0` searches only the merges of
     /// the luma tree, `1` every partition the chroma node allows (§ 5.20.3.2).
@@ -577,12 +520,7 @@ pub struct PresetParams {
     /// p0; off in p1..p10.
     pub intra_ist_rd: bool,
     /// A chroma pair in a leaf's final trial tries the CCTX rotation that
-    /// leaves V the least energy; off disables `enable_cctx`. On at p0-p8
-    /// (2026-11-21, CRF against off, luma / U / V / 6:1:1 BD-rate): p6 paris
-    /// f30 -0.27 / -2.92 / -1.79 / -0.71% at 1.005x instructions, niklas f30
-    /// -0.07 / -1.89 / -2.13 / -0.39%, rush_hour_444 f60 +0.07 / -1.84 /
-    /// -1.83 / -0.27%, park_joy f10 +0.10 / -0.82 / -2.91 / -0.19%; p3 paris
-    /// +0.18 / -0.83 / -4.26 / -0.42%, p8 -0.04 / -1.04 / -1.22 / -0.28%.
+    /// leaves V the least energy; off disables `enable_cctx`. On at p0-p8.
     pub cctx: bool,
     /// CCTX rotations a chroma pair compares by RD, least V energy first; `1`
     /// tries the best one only when it leaves less than the smaller plain
@@ -695,16 +633,11 @@ pub struct PresetParams {
     pub inter_tx_split: u8,
     /// GDF `(gdf_pic_qc_idx, gdf_pic_scale_idx)` pairs the filter search
     /// tries per frame; `0` disables GDF in the sequence. All 16 in every
-    /// row: fewer pairs lost BD-rate, and each pair costs one filter-chain
-    /// run (paris -1.35% Y at p6, -1.28% Y at p10 for +3% CPU).
+    /// row: each pair costs one filter-chain run.
     pub gdf_candidates: u8,
     /// The CDEF search also tries the frame with CDEF on skipped transform
-    /// blocks (`cdef_on_skip_txfm_frame_enable`) and keeps the cheaper. On at
-    /// p0 (p0 batch 2; 6:1:1 BD-rate, CRF 20..44, keyint 30, main 0616c379f,
-    /// 2026-11-27): paris f30 -0.14%, rush_hour_444 f60 -0.11%, niklas f10
-    /// -0.16%, park_joy f10 -0.08%, flat qp 85..190 paris -0.00% and
-    /// rush_hour -0.11%. Off in the other rows: p6 paris Y -0.04%, park_joy
-    /// Y +0.42%.
+    /// blocks (`cdef_on_skip_txfm_frame_enable`) and keeps the cheaper. On
+    /// at p0 (p0 batch 2). Off in the other rows.
     pub cdef_on_skip: bool,
     /// With `loop_filter_search`, deblocking also moves the vertical and then
     /// the horizontal luma `DfDeltaQ` alone, or turns one direction off,
@@ -719,13 +652,11 @@ pub struct PresetParams {
     /// (always without the deblock search).
     pub df_sub_pu: bool,
     /// `enable_inter_ddt`: inter ADST and FDST sides of length 8 or 16
-    /// transform with the DDT kernels. On at p0; off in p1..p10 (p6 measured
-    /// park_joy -0.00%, niklas +0.03%).
+    /// transform with the DDT kernels. On at p0; off in p1..p10.
     pub inter_ddt: bool,
     /// `enable_inter_ist`: in a leaf's final trial, a `DCT_DCT` inter luma
     /// block of at least 16x16 ranks the three secondary kernels by kept
-    /// energy and gives the best one an RD trial. On at p0; off in p1..p10
-    /// (p6 measured park_joy -0.06%, paris +0.34%).
+    /// energy and gives the best one an RD trial. On at p0; off in p1..p10.
     pub inter_ist: bool,
     /// With `inter_ist`, an inter luma block gives an RD trial to every
     /// kernel in place of the one that keeps the most energy.
@@ -736,12 +667,11 @@ pub struct PresetParams {
     /// frame's `tip_global_wtd_index` by the luma SSE of the TIP prediction
     /// over every other 64x64 block.
     pub tip: u8,
-    /// TIP output (`disable_tip_output = 0`), `0..=200`: with `tip`, a shown
-    /// non-reference frame with a TIP reference pair codes an
-    /// `OBU_REGULAR_TIP` `TIP_FRAME_AS_OUTPUT` frame when the RD cost of the
-    /// TIP output times 100 is at most this value times the RD cost of the
-    /// frame coded normally; `0` is off. `100` in every row (2026-10-26):
-    /// p6 measured park_joy -0.19%, paris -0.12%, niklas 0.00%.
+    /// TIP output (`disable_tip_output = 0`), `0..=200`: with `tip`, a
+    /// shown non-reference frame with a TIP reference pair codes an
+    /// `OBU_REGULAR_TIP` `TIP_FRAME_AS_OUTPUT` frame when the RD cost of
+    /// the TIP output times 100 is at most this value times the RD cost of
+    /// the frame coded normally; `0` is off. `100` in every row.
     pub tip_output: u8,
     /// TIP output frame search, `0..=2`: `0` codes zero global MV, the sharp
     /// filter and no TIP deblocking; `1` also tries the regular and smooth
@@ -766,10 +696,8 @@ pub struct PresetParams {
     pub tip_hole_fill_choose: bool,
     /// Optical-flow refinement (`enable_opfl_refine = REFINE_AUTO`): inter
     /// frames with a past and a future reference code `REFINE_SWITCHABLE`,
-    /// so compound blocks may code `use_optflow`; others code `REFINE_NONE`.
-    /// On at p0-p9 (2026-10-30): p6 measured park_joy -0.05%, paris -0.92%,
-    /// niklas -0.22%. On in every row: off at p9 lost paris f10 +2.75% for
-    /// 0.98x CPU.
+    /// so compound blocks may code `use_optflow`; others code
+    /// `REFINE_NONE`. On at p0-p9.
     pub opfl: bool,
     /// With `opfl`, inter frames code `opfl_refine_type = REFINE_ALL`
     /// instead of `REFINE_SWITCHABLE`: every compound block that allows it
@@ -786,64 +714,45 @@ pub struct PresetParams {
     pub optflow_typed_rank: bool,
     /// Decoder-side vector refinement (`enable_refinemv`): compound blocks
     /// with a past and a future reference may code `use_refinemv`. On at p0
-    /// (p0 batch 1, see [`Self::warp`]); alone p0 measured paris -0.31%,
-    /// rush_hour -0.09%, niklas +0.02%, park_joy -0.71%, flat qp -0.02%. Off
-    /// in the other rows (2026-10-30): alone it measured niklas +0.23% at p6,
-    /// largely from the refinement the decoder infers on `NEAR_NEARMV` blocks.
+    /// (p0 batch 1, see [`Self::warp`]). Off in the other rows.
     pub refinemv: bool,
     /// TIP refinement (`enable_tip_refinemv`): with `tip` and `opfl` or
     /// `refinemv`, TIP blocks and TIP output frames refine their projected
     /// vectors, and frames with a past and a future reference code no TIP
-    /// weight; the `tip = 2` weight search is skipped. On at p0-p9
-    /// (2026-10-30): p6 measured park_joy -0.92%, paris -0.86%, niklas
-    /// -0.12% over OPFL alone; on wherever `opfl` is.
+    /// weight; the `tip = 2` weight search is skipped. On at p0-p9; on
+    /// wherever `opfl` is.
     pub tip_refinemv: bool,
     /// Warped motion (`seq_enabled_motion_modes` `LOCALWARP`, `DELTAWARP`,
     /// `EXTENDWARP`), `0..=2`: inter frames of a layer that picks warp code
-    /// `allow_warpmv_mode`, and a leaf gives this many warp models of its best
-    /// translational reference an RD trial when their luma SATD plus rate beats
-    /// its `NEWMV`. `2` at p0 with p0 batch 1 (2026-11-22: `warp` 2,
-    /// `tx_type_depth` 8, `refinemv`, `short_refresh` and `compound_types` 2
-    /// together, CRF 20..44 and flat qp 85..190, keyint 30, 6:1:1 BD-rate
-    /// against main): paris f30 -1.50%, rush_hour_444 f60 -1.39%, niklas f10
-    /// -0.80%, park_joy f10 -0.47%, paris flat qp -0.90%, at 1.242x / 1.166x /
-    /// 1.202x / 1.263x instructions. Alone p0 measured paris -0.61%, rush_hour
-    /// -0.08%, niklas -0.14%, park_joy -0.04%, flat qp -0.44%. Off in the other
-    /// rows (2026-10-30): at `1` p6 measured paris -0.57%, park_joy +0.63%,
-    /// niklas +0.02% at about +9% CPU.
+    /// `allow_warpmv_mode`, and a leaf gives this many warp models of its
+    /// best translational reference an RD trial when their luma SATD plus
+    /// rate beats its `NEWMV`. `2` at p0 with p0 batch 1. Off in the other
+    /// rows.
     pub warp: u8,
     /// Global motion (`enable_global_motion`), `0..=2`: inter frames code
     /// `use_global_motion` with the models the lookahead estimates; `2`
-    /// estimates `ROTZOOM` and `AFFINE` models (§ 5.18.9.1) from quarter-sample
-    /// vectors and keeps one only where its § 7.13.3.19 block warp beats the zero
-    /// model and the best translation by its parameter bits. `2` at p0; `0` in
-    /// p1..p10 (at `1`, p6 measured paris +0.01%, niklas +0.00%, park_joy
-    /// +0.49%).
+    /// estimates `ROTZOOM` and `AFFINE` models (§ 5.18.9.1) from quarter-
+    /// sample vectors and keeps one only where its § 7.13.3.19 block warp
+    /// beats the zero model and the best translation by its parameter bits.
+    /// `2` at p0; `0` in p1..p10.
     pub global_motion: u8,
     /// With `global_motion`, inter frames code the `our_ref` and `their_ref`
     /// (§ 5.18.9.1) of the fewest parameter bits; off, `our_ref =
     /// NumTotalRefs` predicts every model from the identity.
     pub global_motion_predict: bool,
-    /// Compound types beyond `COMPOUND_AVERAGE`, `0..=2`: `1` searches wedge
-    /// and difference-weighted masks (`enable_masked_compound`), `2` also
-    /// `cwp_idx` weights (`enable_cwp`). `1` on p1-p8, the rows that search
-    /// masked compound (2026-10-30, p6 vs main): park_joy -5.70%, paris -0.82%,
-    /// niklas -1.04% for 11% more CPU. `2` at p0 (p0 batch 1, see
-    /// [`Self::warp`]); alone p0 measured paris -0.01%, rush_hour -0.07%,
-    /// niklas -0.57%, park_joy -0.21%, flat qp paris +0.34%, rush_hour +0.17%.
+    /// Compound types beyond `COMPOUND_AVERAGE`, `0..=2`: `1` searches
+    /// wedge and difference-weighted masks (`enable_masked_compound`), `2`
+    /// also `cwp_idx` weights (`enable_cwp`). `1` on p1-p8, the rows that
+    /// search masked compound. `2` at p0 (p0 batch 1, see [`Self::warp`]).
     pub compound_types: u8,
-    /// `enable_imp_msk_bld`: `COMPOUND_AVERAGE` and TIP blocks blend with the
-    /// implicit mask the decoder derives, and the compound shortlist scores
-    /// that blend. Off in every row (2026-10-30): on alone it measured
-    /// park_joy +1.26%, paris +0.20% at p6 while the shortlist scored the
-    /// plain average.
+    /// `enable_imp_msk_bld`: `COMPOUND_AVERAGE` and TIP blocks blend with
+    /// the implicit mask the decoder derives, and the compound shortlist
+    /// scores that blend. Off in every row.
     pub implicit_mask: bool,
     /// Inter-intra (`seq_enabled_motion_modes[INTERINTRA]`): the cheapest
     /// single-reference `NEWMV` of a leaf adds its best smooth-mask
-    /// `interintra_mode` by luma SATD, and with `interintra_search` its best
-    /// wedge inter-intra, to the RD trials. On at p0; off in p1..p10 (at p6
-    /// it measured park_joy +0.39% Y, -0.05% YUV, and paris +0.13% Y for 3%
-    /// more CPU).
+    /// `interintra_mode` by luma SATD, and with `interintra_search` its
+    /// best wedge inter-intra, to the RD trials. On at p0; off in p1..p10.
     pub interintra: bool,
     /// With `interintra`, the leaf also tries its best wedge inter-intra
     /// (`wedge_interintra`, § 5.20.7.15) in the RD trials, `0..=1`. `1` at p0;
@@ -852,14 +761,12 @@ pub struct PresetParams {
     /// Block adaptive weighted prediction (`enable_bawp`, every inter frame
     /// codes `allow_bawp = 1`): the cheapest single-reference `NEWMV` of a
     /// leaf adds its best BAWP scale by luma SATD to the RD trials. On at
-    /// p0-p6 (2026-10-30, p6 vs main): park_joy -0.28%, paris -0.11%, niklas
-    /// -0.26% for about 3% more CPU; p7-p10 are not measured.
+    /// p0-p6.
     pub bawp: bool,
     /// BAWP variants past the luma-ranked scale of the cheapest `NEWMV`,
     /// `0..=2`: `1` adds that scale without chroma weighting
-    /// (`use_bawp_chroma = 0`), `2` also tries BAWP on every single-reference
-    /// `NEARMV` candidate (§ 5.20.7.6). `0` in every row: `1` lost at p0
-    /// (2026-11-21, paris f10: Y +0.03%, 6:1:1 +0.10%).
+    /// (`use_bawp_chroma = 0`), `2` also tries BAWP on every single-
+    /// reference `NEARMV` candidate (§ 5.20.7.6). `0` in every row.
     pub bawp_search: u8,
     /// TIP blocks also try `NEWMV` (`tip_pred_mode = 1`, § 5.20.7.6): a
     /// pattern search scored by the decoder's TIP prediction. On at p0; off in
@@ -884,20 +791,17 @@ pub struct PresetParams {
     /// planes, and its distortion per luma sample is at most
     /// `(level / 64) * lambda`.
     pub skip_early_breakout: Levels<u8>,
-    /// Psychovisual RD in percent: the trial distortion of a luma block adds
-    /// its AC-energy loss (`PaddedSource::ac_loss`). `0` in every row;
-    /// `Tune::Vq` sets 50 (alone it costs SSIM: paris p6 SSIM-BD +0.11% at
-    /// 50, +0.78% at 100).
+    /// Psychovisual RD in percent: the trial distortion of a luma block
+    /// adds its AC-energy loss (`PaddedSource::ac_loss`). `0` in every row;
+    /// `Tune::Vq` sets 50.
     pub psy_rd: u8,
-    /// Wavefront search: the superblocks of one tile search in parallel, each
-    /// once its left and top-right neighbours are committed, and price from
-    /// CDFs averaged three to one from those two neighbours; one writer codes
-    /// them in raster order with the exact CDFs. Superblock qindex targets
-    /// stay on the `delta_q_res` steps of `base_q_idx`, where each row starts.
-    /// Off searches in raster order from the exact running CDFs. On at
-    /// p6-p10 (2026-11-21, vs main 3eb69b1ed, CRF, 30 frames): p6 niklas
-    /// +0.24% BD, paris -0.04% at 0.998-1.006x instructions, for 2.05x wall
-    /// time at 8 threads on niklas (single-frame waves searched serially).
+    /// Wavefront search: the superblocks of one tile search in parallel,
+    /// each once its left and top-right neighbours are committed, and price
+    /// from CDFs averaged three to one from those two neighbours; one
+    /// writer codes them in raster order with the exact CDFs. Superblock
+    /// qindex targets stay on the `delta_q_res` steps of `base_q_idx`,
+    /// where each row starts. Off searches in raster order from the exact
+    /// running CDFs. On at p6-p10.
     pub wavefront: bool,
 }
 
@@ -2145,11 +2049,9 @@ preset_table! {
 }
 
 /// [`PRESETS`] with the screen-content tools on and SDP off, for a sequence
-/// whose first frame looks like screen content. SDP off: desktop_credits p6
-/// measured Y +0.34% intra and +2.30% inter with it (screendata -0.24% and
-/// -0.91%, 2026-10-26). `none_breakout` off: it is not measured on screen
-/// content, where it ends blocks before their IntraBC leaves. `leaf_reuse`
-/// off: not measured on screen content.
+/// whose first frame looks like screen content. `none_breakout` off: it
+/// ends blocks before their IntraBC leaves on screen content. `leaf_reuse`
+/// off on screen content.
 pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
     let mut rows = PRESETS;
     let mut i = 0;

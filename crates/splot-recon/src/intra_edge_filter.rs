@@ -25,8 +25,7 @@ pub(crate) fn apply_intra_edge_filter<T: ReconSample>(
 }
 
 /// AV2 §7.13.2.18 Intra edge filter process using caller-selected `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn apply_intra_edge_filter_with<T: ReconSample>(
     backend: SimdBackend,
     edge: &mut [T],

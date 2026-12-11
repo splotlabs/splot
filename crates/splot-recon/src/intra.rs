@@ -29,8 +29,7 @@ pub struct IntraRectBlockSize {
 
 impl IntraRectBlockSize {
     /// Creates a rectangular block size from AV2 transform-size log2 dimensions.
-    /// # Errors
-    /// Returns an error on invalid parameters, geometry, or storage.
+    #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub const fn new(log2_width: u8, log2_height: u8) -> Result<Self> {
         if log2_width < MIN_RECT_BLOCK_LOG2
             || log2_width > MAX_RECT_BLOCK_LOG2
@@ -119,8 +118,7 @@ impl<'a, T: ReconSample> IntraDcEdges<'a, T> {
 }
 
 /// Computes the constant sample value for rectangular AV2 §7.13.2.10 DC prediction.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_dc_rect_value<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
@@ -134,8 +132,7 @@ pub fn predict_intra_dc_rect_value<T: ReconSample>(
 }
 
 /// Writes rectangular AV2 §7.13.2.10 DC prediction into caller-owned storage.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_dc_rect_into<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
@@ -177,8 +174,7 @@ fn run_palette<P: PaletteSample>(
 }
 
 /// Writes the § 7.11.4 palette prediction `output`i` = colors[map`i`]` using caller-selected `backend` and `kernels`, returning the largest color index.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_palette_into_with<T: ReconSample>(
     backend: SimdBackend,
     kernels: KernelSelection,
@@ -330,8 +326,7 @@ pub(crate) fn palette_lanes_wide<S: Simd, P: PaletteSample>(
 }
 
 /// Replaces `primary` with the rounded average `(primary + secondary + 1) >> 1` of two predictions of the same length, a multiple of 16, using `backend`.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn average_intra_predictions_with<T: ReconSample>(
     backend: SimdBackend,
     primary: &mut [T],

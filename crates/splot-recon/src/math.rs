@@ -11,8 +11,7 @@ pub use splot_core::math::{
 };
 
 /// AV2 `approx_divide(num, den)` via the shared §7.13.2.9 `resolve_divisor` implementation.
-/// # Errors
-/// Returns an error on invalid parameters, geometry, or storage.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn approx_divide(num: u32, den: u32) -> Result<u16> {
     crate::intra_dc_math::approx_divide(num, den)
 }
