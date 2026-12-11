@@ -750,35 +750,6 @@ fearless_simd::kernel!(
 
 fearless_simd::kernel!(
     #[inline(never)]
-    pub(super) fn add_flat_words(
-        t: Neon,
-        shape: InverseTransformAdd,
-        residual: i32,
-        target: (&mut [u16], usize, BitDepth),
-    ) {
-        let (dst, stride, bit_depth) = target;
-        let (w, h) = (shape.w(), shape.h());
-        let (v, max) = (
-            vdupq_n_s16(residual as i16),
-            vdupq_n_u16(bit_depth.max_sample()),
-        );
-        if w == 4 {
-            let mut add = words(t, dst, max);
-            for r in (0..h).step_by(2) {
-                add(r * stride, Some(stride), v);
-            }
-            return;
-        }
-        for row in dst.chunks_mut(stride.max(1)).take(h) {
-            for out in row.get_mut(..w).unwrap_or_default().as_chunks_mut::<8>().0 {
-                clip_words(t, out, v, max);
-            }
-        }
-    }
-);
-
-fearless_simd::kernel!(
-    #[inline(never)]
     pub(super) fn add_words(
         t: Neon,
         shape: InverseTransformAdd,
