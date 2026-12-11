@@ -3,20 +3,15 @@
 
 //! Eight-bit § 7.20.3 luma Wiener NS filtering in byte lanes.
 
-#[cfg(target_arch = "aarch64")]
-use super::WIENER_NS_CONFIG_Y_PAIRS;
 use super::{FlatChunks, LumaSubclassLayout, WIENER_NS_LUMA_COEFFS, WIENER_NS_LUMA_TAP_RADIUS};
 use splot_core::simd::SimdBackend;
 
-#[cfg(target_arch = "x86_64")]
 const UNITS: usize = 14;
-#[cfg(target_arch = "x86_64")]
 const LANES: usize = 32;
 const MAX_CLASSES: usize = 16;
 pub(crate) const STAGE_STRIDE: usize = 3 * 512 / 2 + 2 * WIENER_NS_LUMA_TAP_RADIUS;
 const GROUP_ROWS: usize = 12;
 
-#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 enum Weight {
     Coeff(usize),
@@ -24,10 +19,8 @@ enum Weight {
     LowerCenter,
 }
 
-#[cfg(target_arch = "x86_64")]
 use Weight::{Coeff, LowerCenter, UpperCenter};
 
-#[cfg(target_arch = "x86_64")]
 const UNIT_WEIGHTS: [[Weight; 2]; UNITS] = [
     [Coeff(6), Coeff(2)],
     [Coeff(8), Coeff(4)],
@@ -45,10 +38,8 @@ const UNIT_WEIGHTS: [[Weight; 2]; UNITS] = [
     [Coeff(3), Coeff(3)],
 ];
 
-#[cfg(target_arch = "x86_64")]
 type UnitWeights = [[i8; 2]; UNITS];
 
-#[cfg(target_arch = "x86_64")]
 pub(super) fn unit_weights(coeffs: &[i16; WIENER_NS_LUMA_COEFFS]) -> Option<UnitWeights> {
     let coeffs = coeffs.map(i32::from);
     let (positive, negative) = coeffs
@@ -72,47 +63,11 @@ pub(super) fn unit_weights(coeffs: &[i16; WIENER_NS_LUMA_COEFFS]) -> Option<Unit
     Some(weights)
 }
 
-#[cfg(target_arch = "x86_64")]
-type ClassWeights = UnitWeights;
-#[cfg(target_arch = "x86_64")]
-use unit_weights as class_weights;
-#[cfg(not(target_arch = "x86_64"))]
-type ClassWeights = PairWeights;
-#[cfg(not(target_arch = "x86_64"))]
-use pair_weights as class_weights;
-
-#[cfg(not(target_arch = "x86_64"))]
-const PAIR_ORDER: [usize; WIENER_NS_LUMA_COEFFS] =
-    [0, 6, 7, 8, 1, 9, 10, 11, 2, 3, 12, 13, 4, 5, 14, 15];
-
-#[cfg(not(target_arch = "x86_64"))]
-type PairWeights = [i16; WIENER_NS_LUMA_COEFFS + 1];
-
-#[cfg(not(target_arch = "x86_64"))]
-pub(super) fn pair_weights(coeffs: &[i16; WIENER_NS_LUMA_COEFFS]) -> Option<PairWeights> {
-    let mut weights = [0; WIENER_NS_LUMA_COEFFS + 1];
-    for (slots, group) in weights.chunks_exact_mut(4).zip(PAIR_ORDER.chunks_exact(4)) {
-        let (mut positive, mut negative) = (0, 0);
-        for (slot, &j) in slots.iter_mut().zip(group) {
-            *slot = coeffs[j];
-            positive += i32::from(coeffs[j]).max(0);
-            negative -= i32::from(coeffs[j]).min(0);
-        }
-        if positive.max(negative) > 64 {
-            return None;
-        }
-    }
-    let sum: i32 = coeffs.iter().map(|&c| i32::from(c)).sum();
-    weights[WIENER_NS_LUMA_COEFFS] = i16::try_from(128 - 2 * sum).ok()?;
-    Some(weights)
-}
-
 #[derive(Debug, Default)]
 pub(super) struct EightBitLuma {
     staged: Vec<[u8; STAGE_STRIDE]>,
-    classes: Vec<ClassWeights>,
+    classes: Vec<UnitWeights>,
     prepared: Vec<[i16; WIENER_NS_LUMA_COEFFS]>,
-    #[cfg(target_arch = "x86_64")]
     tables: [[u8; 2 * MAX_CLASSES]; UNITS],
 }
 
@@ -175,7 +130,7 @@ impl EightBitLuma {
         layout: LumaSubclassLayout<'_>,
     ) -> bool {
         if packed_token(backend).is_none()
-            || width < MIN_WIDTH
+            || width < LANES
             || coeffs_by_class.len() > MAX_CLASSES
             || matches!(layout, LumaSubclassLayout::Samples(_))
         {
@@ -188,20 +143,17 @@ impl EightBitLuma {
         self.prepared.extend_from_slice(coeffs_by_class); // splot-copy-ok: weight-cache key, not samples
         self.classes.clear();
         for coeffs in coeffs_by_class {
-            let Some(weights) = class_weights(coeffs) else {
+            let Some(weights) = unit_weights(coeffs) else {
                 self.classes.clear();
                 return false;
             };
             self.classes.push(weights);
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            for (class, weights) in self.classes.iter().enumerate() {
-                for (unit, pair) in weights.iter().enumerate() {
-                    let [first, second] = pair.map(|w| w as u8);
-                    self.tables[unit][2 * class] = first;
-                    self.tables[unit][2 * class + 1] = second;
-                }
+        for (class, weights) in self.classes.iter().enumerate() {
+            for (unit, pair) in weights.iter().enumerate() {
+                let [first, second] = pair.map(|w| w as u8);
+                self.tables[unit][2 * class] = first;
+                self.tables[unit][2 * class + 1] = second;
             }
         }
         true
@@ -218,7 +170,7 @@ impl EightBitLuma {
         layout: LumaSubclassLayout<'_>,
         flat: &FlatChunks<WIENER_NS_LUMA_TAP_RADIUS>,
     ) -> usize {
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
         if let Some(token) = packed_token(backend) {
             return packed_rows(
                 token,
@@ -232,6 +184,7 @@ impl EightBitLuma {
             );
         }
         let _ = (
+            self,
             backend,
             output,
             output_stride,
@@ -247,32 +200,19 @@ impl EightBitLuma {
 }
 
 #[cfg(target_arch = "x86_64")]
-const MIN_WIDTH: usize = LANES;
-#[cfg(not(target_arch = "x86_64"))]
-const MIN_WIDTH: usize = 16;
-
-#[cfg(target_arch = "x86_64")]
 type PackedToken = fearless_simd::Avx2;
-#[cfg(target_arch = "aarch64")]
-type PackedToken = fearless_simd::Neon;
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(target_arch = "x86_64"))]
 type PackedToken = core::convert::Infallible;
 
 #[cfg(target_arch = "x86_64")]
 use avx2::filter_cell_rows as packed_rows;
-#[cfg(target_arch = "aarch64")]
-use paired::filter_cell_rows as packed_rows;
 
 fn packed_token(backend: SimdBackend) -> Option<PackedToken> {
     #[cfg(target_arch = "x86_64")]
     {
         backend.avx2_token()
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        backend.neon_token()
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = backend;
         None
@@ -315,6 +255,7 @@ fn narrow_row_lanes<S: fearless_simd::Simd>(simd: S, staged: &mut [u8], row: &[u
 }
 
 pub(crate) trait ByteLaneOutput: Copy {
+    #[cfg(target_arch = "x86_64")]
     fn store16<S: fearless_simd::Simd>(
         simd: S,
         bytes: fearless_simd::u8x16<S>,
@@ -340,6 +281,7 @@ pub(crate) trait ByteLaneOutput: Copy {
 }
 
 impl ByteLaneOutput for u8 {
+    #[cfg(target_arch = "x86_64")]
     #[inline]
     fn store16<S: fearless_simd::Simd>(
         _simd: S,
@@ -363,6 +305,7 @@ impl ByteLaneOutput for u8 {
 }
 
 impl ByteLaneOutput for u16 {
+    #[cfg(target_arch = "x86_64")]
     #[inline]
     fn store16<S: fearless_simd::Simd>(
         _simd: S,
@@ -630,180 +573,5 @@ mod avx2 {
             x += LANES;
         }
         x
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-mod paired {
-    use fearless_simd::{Simd, i16x8, i32x4, prelude::*, u8x16};
-
-    use super::{
-        ByteLaneOutput, EightBitLuma, FlatChunks, GROUP_ROWS, LumaSubclassLayout, PAIR_ORDER,
-        PairWeights, STAGE_STRIDE, WIENER_NS_CONFIG_Y_PAIRS, WIENER_NS_LUMA_COEFFS,
-        WIENER_NS_LUMA_TAP_RADIUS,
-    };
-
-    const LANES: usize = 16;
-    const R: usize = WIENER_NS_LUMA_TAP_RADIUS;
-    const REACH: usize = LANES + 2 * R;
-    const SLOTS: usize = WIENER_NS_LUMA_COEFFS + 1;
-    type Row = [u8; STAGE_STRIDE];
-
-    #[allow(
-        clippy::inline_always,
-        reason = "the row kernel must inline into its row loop"
-    )]
-    #[inline(always)]
-    fn filter_row<S: Simd>(
-        simd: S,
-        rows: &[Row; 9],
-        x: usize,
-        weight: &impl Fn(usize, usize) -> i16x8<S>,
-    ) -> u8x16<S> {
-        let x = x.min(STAGE_STRIDE - REACH);
-        let window: [&[u8; REACH]; 9] = rows.each_ref().map(|row| {
-            row.get(x..)
-                .and_then(<[u8]>::first_chunk::<REACH>)
-                .unwrap_or(&[0; REACH])
-        });
-        let load = |dy: isize, dx: isize| {
-            let row = window[R.wrapping_add_signed(dy)];
-            u8x16::load_array_ref(
-                simd,
-                row[R.wrapping_add_signed(dx)..]
-                    .first_chunk::<LANES>()
-                    .unwrap_or(&[0; LANES]),
-            )
-        };
-        let mut groups = [i16x8::splat(simd, 0); 8];
-        // A literal slot makes every tap offset a constant.
-        macro_rules! pairs {
-            ($($slot:literal)*) => {$({
-                const TAP: (isize, isize, usize) = WIENER_NS_CONFIG_Y_PAIRS[PAIR_ORDER[$slot]];
-                let (low, high) = load(TAP.0, TAP.1).widening_add(load(-TAP.0, -TAP.1));
-                groups[$slot / 4 * 2] += low.bitcast::<i16x8<S>>() * weight($slot, 0);
-                groups[$slot / 4 * 2 + 1] += high.bitcast::<i16x8<S>>() * weight($slot, 1);
-            })*};
-        }
-        pairs!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
-        let (center_low, center_high) = load(0, 0).widen();
-        let half = |half: usize, center: i16x8<S>| {
-            let (g0, g1) = groups[half].widening_add(groups[2 + half]);
-            let (g2, g3) = groups[4 + half].widening_add(groups[6 + half]);
-            let (m0, m1) = center.widening_mul(weight(WIENER_NS_LUMA_COEFFS, half));
-            let round = i32x4::splat(simd, 64);
-            let value = simd
-                .saturating_narrow_i32x4((g0 + g2 + m0 + round) >> 7, (g1 + g3 + m1 + round) >> 7)
-                .max(i16x8::splat(simd, 0));
-            value.bitcast()
-        };
-        simd.saturating_narrow_u16x8(
-            half(0, center_low.bitcast()),
-            half(1, center_high.bitcast()),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn filter_cell_rows<S: Simd, O: ByteLaneOutput>(
-        simd: S,
-        luma: &EightBitLuma,
-        output: &mut [O],
-        output_stride: usize,
-        (first, end, origin): (usize, usize, usize),
-        width: usize,
-        layout: LumaSubclassLayout<'_>,
-        flat: &FlatChunks<WIENER_NS_LUMA_TAP_RADIUS>,
-    ) -> usize {
-        let Some(group) = luma
-            .staged
-            .get(first..)
-            .and_then(<[Row]>::first_chunk::<GROUP_ROWS>)
-        else {
-            return 0;
-        };
-        let rows = (first, end, origin);
-        let mut x = 0;
-        while x + LANES <= width && x + REACH <= STAGE_STRIDE {
-            if let Some(value) = flat.chunk_value(x / 32) {
-                let value = u8::try_from(value).unwrap_or(u8::MAX);
-                for r in first..end {
-                    let Some(target) = output
-                        .get_mut((r - origin) * output_stride + x..)
-                        .and_then(<[O]>::first_chunk_mut::<LANES>)
-                    else {
-                        return x;
-                    };
-                    O::store16(simd, u8x16::splat(simd, value), target);
-                }
-                x += LANES;
-                continue;
-            }
-            let cells: [Option<&PairWeights>; 4] = match layout {
-                LumaSubclassLayout::Uniform => [luma.classes.first(); 4],
-                LumaSubclassLayout::Cells { values, cols } => {
-                    let Some(cells) = values
-                        .get((first / 4) * cols + x / 4..)
-                        .and_then(<[u8]>::first_chunk::<4>)
-                    else {
-                        break;
-                    };
-                    cells.map(|class| luma.classes.get(usize::from(class)))
-                }
-                LumaSubclassLayout::Samples(_) => break,
-            };
-            let [Some(c0), Some(c1), Some(c2), Some(c3)] = cells else {
-                break;
-            };
-            let uniform = core::ptr::eq(c0, c1) && core::ptr::eq(c1, c2) && core::ptr::eq(c2, c3);
-            let done = if uniform {
-                let weight = |slot: usize, _| i16x8::splat(simd, c0[slot]);
-                filter_rows(simd, group, (output, output_stride), rows, x, &weight)
-            } else {
-                let cells = [c0, c1, c2, c3];
-                let mixed: [[[i16; 8]; 2]; SLOTS] = core::array::from_fn(|slot| {
-                    core::array::from_fn(|half| {
-                        core::array::from_fn(|lane| cells[2 * half + lane / 4][slot])
-                    })
-                });
-                let weight =
-                    |slot: usize, half: usize| i16x8::load_array_ref(simd, &mixed[slot][half]);
-                filter_rows(simd, group, (output, output_stride), rows, x, &weight)
-            };
-            if !done {
-                return x;
-            }
-            x += LANES;
-        }
-        x
-    }
-
-    #[allow(
-        clippy::inline_always,
-        reason = "the weights must stay in registers across the rows"
-    )]
-    #[inline(always)]
-    fn filter_rows<S: Simd, O: ByteLaneOutput>(
-        simd: S,
-        group: &[Row; GROUP_ROWS],
-        (output, output_stride): (&mut [O], usize),
-        (first, end, origin): (usize, usize, usize),
-        x: usize,
-        weight: &impl Fn(usize, usize) -> i16x8<S>,
-    ) -> bool {
-        let weights: [[i16x8<S>; 2]; SLOTS] =
-            core::array::from_fn(|slot| [weight(slot, 0), weight(slot, 1)]);
-        let weight = |slot: usize, half: usize| weights[slot][half];
-        for r in first..end {
-            let (Some(rows), Some(target)) = (
-                group.get(r - first..).and_then(<[Row]>::first_chunk::<9>),
-                output
-                    .get_mut((r - origin) * output_stride + x..)
-                    .and_then(<[O]>::first_chunk_mut::<LANES>),
-            ) else {
-                return false;
-            };
-            O::store16(simd, filter_row(simd, rows, x, &weight), target);
-        }
-        true
     }
 }

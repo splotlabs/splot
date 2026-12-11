@@ -5,7 +5,6 @@ use super::super::WIENER_NS_CONFIG_Y_PAIRS;
 use super::*;
 use crate::test_backend;
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[test]
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_wiener_luma_packed_rows() {
@@ -14,7 +13,7 @@ fn kernel_timing_wiener_luma_packed_rows() {
         filter_luma_cell_groups, prepare_luma_padded, tests::reference_luma,
     };
     use crate::BitDepth;
-    use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+    use crate::kernel_timing::{Fixture, KernelSource, fingerprint};
     use crate::lr_madd::{
         Classes,
         row_fixture::{Rows, checked_word_rows},
@@ -30,17 +29,6 @@ fn kernel_timing_wiener_luma_packed_rows() {
     const LABEL: &str = "recon/wiener-ns-luma/8bit/32x4/packed-cells";
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
     let backend = resolved.backend();
-    let (implementation, source) = if cfg!(target_arch = "x86_64") {
-        (
-            "wiener.ns.luma.packed.avx2",
-            KernelSource::NativeSimd("avx2"),
-        )
-    } else {
-        (
-            "wiener.ns.luma.paired.neon",
-            KernelSource::GenericSimd("neon"),
-        )
-    };
     let depth = BitDepth::Eight;
     let samples = pattern_plane::<u8>(PAD, H + 2 * R, depth, 3, 0x9e37_79b9_7f4a_7c15);
     let rows: [&[u8]; H + 2 * R] = core::array::from_fn(|i| &samples[i * PAD..(i + 1) * PAD]);
@@ -92,13 +80,14 @@ fn kernel_timing_wiener_luma_packed_rows() {
         input_fingerprint: hash,
         requested_policy: policy.as_str(),
         resolved_backend: resolved.name(),
-        implementation,
-        source,
+        implementation: "wiener.ns.luma.packed.avx2",
+        source: KernelSource::NativeSimd("avx2"),
         production_dispatch: false,
     };
+    #[cfg(target_arch = "x86_64")]
     if let Some(token) = packed_token(backend) {
         assert!(context.eight_bit);
-        checked_case(
+        crate::kernel_timing::checked_case(
             LABEL,
             &fixture,
             &mut [GUARD; H * STRIDE + 2],
@@ -182,8 +171,7 @@ fn narrow_row_matches_the_sample_oracle() {
 }
 
 /// Every vector the kernel fills holds the § 7.20.3 sum of its class,
-/// for random and extreme classes, cell maps, samples, and widths. On
-/// aarch64 every class prepares and every whole vector is filled.
+/// for random and extreme classes, cell maps, samples, and widths.
 #[test]
 fn kernel_vectors_match_the_scalar_sum() {
     const MIN: [i16; WIENER_NS_LUMA_COEFFS] = [
@@ -199,7 +187,6 @@ fn kernel_vectors_match_the_scalar_sum() {
     };
     let r = WIENER_NS_LUMA_TAP_RADIUS;
     let mut luma = EightBitLuma::default();
-    let mut filled = 0;
     for case in 0..60 {
         let width = [16, 32, 48, 64, 80, 40, 128][case % 7];
         let height = 1 + next(12) as usize;
@@ -248,8 +235,6 @@ fn kernel_vectors_match_the_scalar_sum() {
             height
         ));
         let prepared = luma.prepare(test_backend(), width, &coeffs, layout);
-        #[cfg(target_arch = "aarch64")]
-        assert!(prepared, "case {case}");
         if case == 1 && packed_token(test_backend()).is_some() {
             assert!(prepared);
         }
@@ -268,12 +253,9 @@ fn kernel_vectors_match_the_scalar_sum() {
                 layout,
                 &FlatChunks::new(),
             );
-            #[cfg(target_arch = "aarch64")]
-            assert_eq!(done, width / 16 * 16, "case {case}");
             if case == 1 {
                 assert_eq!(done, width);
             }
-            filled += done;
             for y in first..end {
                 for x in 0..done {
                     let class = match layout {
@@ -299,7 +281,4 @@ fn kernel_vectors_match_the_scalar_sum() {
             }
         }
     }
-    #[cfg(target_arch = "aarch64")]
-    assert!(filled > 0);
-    let _ = filled;
 }
