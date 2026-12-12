@@ -3,6 +3,7 @@
 
 """Derive and validate the architecture kernel inventory from Rust family declarations."""
 
+from itertools import chain
 from pathlib import Path
 import re
 
@@ -24,14 +25,6 @@ _ARM_POLICY_FEATURES = {
 }
 _HOST_FEATURE_KEY = {
     "avx512": "avx512f",
-}
-_NEON_CALLABLE_OP = {
-    "subpel.byte.neon": "subpel.byte-put",
-    "subpel.paired-put.neon": "subpel.paired-put",
-    "subpel.compound-cell.neon": "subpel.compound-cell",
-    "subpel.compound-strips.neon": "subpel.compound-strips",
-    "subpel.cell-windows.neon": "subpel.cell-windows",
-    "subpel.cell-program.neon": "subpel.cell-program",
 }
 
 
@@ -119,7 +112,6 @@ def _parse_neon_byte_put(root):
     )
     if not shared_match:
         raise ValueError(f"Missing shared declaration in {_NEON_BYTE_PUT}.")
-    shared_variant, shared_isa, shared_features, shared_constraints = shared_match.groups()
     family_pattern = re.compile(
         r'\w+\s*=>\s*\{\s*'
         r'cap:\s*\d+,\s*'
@@ -130,10 +122,7 @@ def _parse_neon_byte_put(root):
         r'method:\s*\w+,?\s*\}',
         re.DOTALL,
     )
-    families = [
-        (variant, isa, _parse_string_list(features), constraints)
-        for variant, isa, features, constraints in family_pattern.findall(body)
-    ]
+    families = family_pattern.findall(body)
     if not families:
         raise ValueError(f"No NEON families found in {_NEON_BYTE_PUT}.")
     callables = []
@@ -143,8 +132,12 @@ def _parse_neon_byte_put(root):
         raise ValueError(f"No NEON Job callables found in {_NEON_BYTE_PUT}.")
     entries = []
     for callable_name in dict.fromkeys(callables):
-        operation = _NEON_CALLABLE_OP.get(callable_name, callable_name.removesuffix(".neon"))
-        for variant, isa, features, constraints in families:
+        operation = callable_name.removesuffix(".neon")
+        variants = families
+        if callable_name == "subpel.byte.neon":
+            operation = "subpel.byte-put"
+            variants = [*families, shared_match.groups()]
+        for variant, isa, features, constraints in variants:
             entries.append({
                 "family": "subpel.byte-put.neon",
                 "operation": operation,
@@ -152,21 +145,8 @@ def _parse_neon_byte_put(root):
                 "body_id": f"{callable_name}.{variant}",
                 "target": "aarch64",
                 "isa": isa,
-                "required_features": list(features),
+                "required_features": _parse_string_list(features),
                 "constraints": constraints,
-                "suite": "splot_recon",
-                "source_file": str(_NEON_BYTE_PUT),
-            })
-        if callable_name == "subpel.byte.neon":
-            entries.append({
-                "family": "subpel.byte-put.neon",
-                "operation": operation,
-                "variant": shared_variant,
-                "body_id": f"{callable_name}.{shared_variant}",
-                "target": "aarch64",
-                "isa": shared_isa,
-                "required_features": _parse_string_list(shared_features),
-                "constraints": shared_constraints,
                 "suite": "splot_recon",
                 "source_file": str(_NEON_BYTE_PUT),
             })
@@ -220,9 +200,7 @@ def operation_for_workload(workload_id):
             return f"subpel.{op}"
         return None
     if workload_id.startswith("wide/"):
-        parts = workload_id.split("/")
-        if len(parts) >= 2:
-            return f"wide.{parts[1]}"
+        return f"wide.{workload_id.split('/', 2)[1]}"
     return None
 
 
@@ -281,9 +259,7 @@ def evaluate_runnable(decl, producer, resolved_backend):
             return True, False
         if flag is None:
             saw_unknown = True
-    if saw_unknown:
-        return True, "unknown"
-    if policy_ok is None:
+    if saw_unknown or policy_ok is None:
         return True, "unknown"
     return True, True
 
@@ -310,8 +286,8 @@ def _producer_key(row):
 def build_inventory(rows, declarations, *, verified_rows=()):
     rows = list(rows)
     validate_declared_rows(rows, declarations)
-    verified_by_key = {}
-    for row in (*rows, *verified_rows):
+    verified = set()
+    for row in chain(rows, verified_rows):
         if row.get("mode") != "verify":
             continue
         producer = row.get("producer") or {}
@@ -324,7 +300,7 @@ def build_inventory(rows, declarations, *, verified_rows=()):
             binary,
             row.get("implementation"),
         )
-        verified_by_key.setdefault(key, set()).add(binary)
+        verified.add(key)
 
     by_producer = {}
     for row in rows:
@@ -336,32 +312,34 @@ def build_inventory(rows, declarations, *, verified_rows=()):
         group = by_producer[key]
         producer = group[0].get("producer") or {}
         suite, target, binary, cpu, profile, requested_policy, resolved_backend, _, _ = key
-        for decl in declarations:
-            if suite != "unknown" and decl["suite"] != suite:
-                continue
+        bodies = [decl for decl in declarations if suite == "unknown" or decl["suite"] == suite]
+        if not bodies:
+            continue
+        cases = {}
+        workloads = {}
+        for row in group:
+            impl = row["implementation"]
+            if (row["descriptor"] or {}).get("parity") is True:
+                cases.setdefault(impl, []).append(row["selector"])
+            workload = row.get("workload_id")
+            if workload:
+                choices = workloads.setdefault(workload, [])
+                if row.get("production_dispatch") is True:
+                    choices.append(impl)
+        dispatch = {}
+        for workload in sorted(workloads):
+            op = operation_for_workload(workload)
+            if op is not None:
+                choices = sorted(set(workloads[workload]))
+                dispatch.setdefault(op, {})[workload] = (
+                    choices[0] if len(choices) == 1 else choices or "unknown"
+                )
+
+        for decl in bodies:
             compiled, runnable = evaluate_runnable(decl, producer, resolved_backend)
             op = decl["operation"]
-            op_rows = [row for row in group if operation_for_workload(row.get("workload_id")) == op]
-            body_rows = [
-                row for row in group
-                if row["implementation"] == decl["body_id"]
-                and (row["descriptor"] or {}).get("parity") is True
-            ]
-            exact_cases = sorted({row["selector"] for row in body_rows})
-            workloads = sorted({row["workload_id"] for row in op_rows if row.get("workload_id")})
-            production_chosen = {}
-            for workload in workloads:
-                dispatched = sorted({
-                    row["implementation"] for row in op_rows
-                    if row.get("workload_id") == workload and row.get("production_dispatch") is True
-                })
-                if not dispatched:
-                    production_chosen[workload] = "unknown"
-                elif len(dispatched) == 1:
-                    production_chosen[workload] = dispatched[0]
-                else:
-                    production_chosen[workload] = dispatched
-            verified = sorted(verified_by_key.get((suite, target, binary, decl["body_id"]), ()))
+            exact_cases = sorted(set(cases.get(decl["body_id"], ())))
+            is_verified = (suite, target, binary, decl["body_id"]) in verified
             if compiled is False:
                 coverage = "not-compiled"
             elif runnable is False:
@@ -395,8 +373,8 @@ def build_inventory(rows, declarations, *, verified_rows=()):
                 "runnable": runnable,
                 "coverage": coverage,
                 "exact_cases": exact_cases,
-                "production_chosen": production_chosen or "unknown",
-                "verified_binaries": verified if verified else "unknown",
+                "production_chosen": dispatch.get(op, "unknown"),
+                "verified_binaries": [binary] if is_verified else "unknown",
             })
     return entries
 

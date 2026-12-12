@@ -21,20 +21,15 @@ from kernel_inventory import (
 from test_kernel_selection import ROOT, catalog_case
 
 
-def _producer(target, binary, *, cpu="CPU", host_features=None, profile="release"):
-    return {
-        "target": target,
-        "binary_sha256": binary,
-        "cpu": [cpu],
-        "profile": profile,
-        "host_features": host_features,
-    }
+BYTE_PUT = "subpel/8/8x8/2d/byte-put"
+HORIZONTAL = "subpel/8/16x16/horizontal/byte-put"
+VERTICAL = "subpel/8/16x16/vertical/byte-put"
 
 
-def _row(selector, workload, impl, *, target, binary, isa=None, kind="native-simd",
+def _row(workload, case, impl, *, target, binary, isa=None, kind="native-simd",
          policy="auto", backend="avx2", dispatch=False, host_features=None, mode="list"):
-    row = catalog_case(
-        selector,
+    return catalog_case(
+        f"{workload}/{case}",
         impl,
         workload_id=workload,
         requested_policy=policy,
@@ -43,9 +38,14 @@ def _row(selector, workload, impl, *, target, binary, isa=None, kind="native-sim
         implementation_kind=kind,
         implementation_isa=isa,
         mode=mode,
+        producer={
+            "target": target,
+            "binary_sha256": binary,
+            "cpu": ["CPU"],
+            "profile": "release",
+            "host_features": host_features,
+        },
     )
-    row["producer"] = _producer(target, binary, host_features=host_features)
-    return row
 
 
 class KernelInventoryTest(unittest.TestCase):
@@ -73,29 +73,13 @@ class KernelInventoryTest(unittest.TestCase):
     def test_rejects_arm_body_id_and_undeclared_direct_body_under_x86_producer(self):
         x86 = "x86_64-unknown-linux-gnu"
         binary = "a" * 64
-        arm_id_on_x86 = _row(
-            "subpel/8/8x8/2d/byte-put/forged",
-            "subpel/8/8x8/2d/byte-put",
-            "subpel.byte.neon.sdot",
-            target=x86,
-            binary=binary,
-            isa="avx2",
-            backend="avx2",
-        )
-        with self.assertRaisesRegex(ValueError, "aarch64.*x86_64-unknown-linux-gnu"):
-            validate_declared_rows([arm_id_on_x86], self.declarations)
-
-        undeclared = _row(
-            "subpel/8/8x8/2d/byte-put/shadow",
-            "subpel/8/8x8/2d/byte-put",
-            "subpel.byte-put.shadow.avx2",
-            target=x86,
-            binary=binary,
-            isa="avx2",
-            backend="avx2",
-        )
-        with self.assertRaisesRegex(ValueError, "not declared for 'subpel.byte-put'"):
-            validate_declared_rows([undeclared], self.declarations)
+        for case, impl, error in (
+            ("forged", "subpel.byte.neon.sdot", "aarch64.*x86_64-unknown-linux-gnu"),
+            ("shadow", "subpel.byte-put.shadow.avx2", "not declared for 'subpel.byte-put'"),
+        ):
+            row = _row(BYTE_PUT, case, impl, target=x86, binary=binary, isa="avx2")
+            with self.assertRaisesRegex(ValueError, error):
+                validate_declared_rows([row], self.declarations)
 
         # Generic SIMD portable, reference, copy-only controls and non-migrated x86 operations stay accepted.
         for workload, kind, impl, isa in (
@@ -104,16 +88,7 @@ class KernelInventoryTest(unittest.TestCase):
             ("subpel/8/8x8/2d/byte-put", "control", "copy-only", None),
             ("subpel/8/8x8/2d-clamped/cell-windows", "native-simd", "subpel.cell-windows.avx2", "avx2"),
         ):
-            row = _row(
-                f"{workload}/{kind}",
-                workload,
-                impl,
-                target=x86,
-                binary=binary,
-                isa=isa,
-                kind=kind,
-                backend="avx2",
-            )
+            row = _row(workload, kind, impl, target=x86, binary=binary, isa=isa, kind=kind)
             validate_declared_rows([row], self.declarations)
 
     def test_avx2_forced_on_avx512_cpu_marks_wide_not_runnable_and_spots_missing_body(self):
@@ -122,28 +97,11 @@ class KernelInventoryTest(unittest.TestCase):
         features = {"sse2": True, "popcnt": True, "avx2": True, "avx512f": True}
         rows = [
             _row(
-                "subpel/8/8x8/2d/byte-put/dispatch",
-                "subpel/8/8x8/2d/byte-put",
-                "subpel.byte-put.cell.avx2",
-                target=x86,
-                binary=binary,
-                isa="avx2",
-                policy="avx2",
-                backend="avx2",
-                dispatch=True,
-                host_features=features,
-            ),
-            _row(
-                "subpel/8/8x8/2d/byte-put/cell",
-                "subpel/8/8x8/2d/byte-put",
-                "subpel.byte-put.cell.avx2",
-                target=x86,
-                binary=binary,
-                isa="avx2",
-                policy="avx2",
-                backend="avx2",
-                host_features=features,
-            ),
+                BYTE_PUT, case, "subpel.byte-put.cell.avx2",
+                target=x86, binary=binary, host_features=features,
+                isa="avx2", policy="avx2", dispatch=dispatch,
+            )
+            for case, dispatch in (("dispatch", True), ("cell", False))
         ]
         inv = {e["body_id"]: e for e in build_inventory(rows, self.declarations)}
         cell = inv["subpel.byte-put.cell.avx2"]
@@ -177,47 +135,16 @@ class KernelInventoryTest(unittest.TestCase):
         features = {"neon": True, "dotprod": True, "i8mm": False}
         rows = [
             _row(
-                "subpel/8/16x16/horizontal/byte-put/dispatch",
-                "subpel/8/16x16/horizontal/byte-put",
-                "subpel.byte.neon.sdot",
-                target=arm,
-                binary=binary,
-                isa="neon+dotprod",
-                backend="neon",
-                dispatch=True,
-                host_features=features,
-            ),
-            _row(
-                "subpel/8/16x16/horizontal/byte-put/mla",
-                "subpel/8/16x16/horizontal/byte-put",
-                "subpel.byte.neon.mla",
-                target=arm,
-                binary=binary,
-                isa="neon",
-                backend="neon",
-                host_features=features,
-            ),
-            _row(
-                "subpel/8/16x16/horizontal/byte-put/sdot",
-                "subpel/8/16x16/horizontal/byte-put",
-                "subpel.byte.neon.sdot",
-                target=arm,
-                binary=binary,
-                isa="neon+dotprod",
-                backend="neon",
-                host_features=features,
-            ),
-            _row(
-                "subpel/8/16x16/vertical/byte-put/fallback-control",
-                "subpel/8/16x16/vertical/byte-put",
-                "subpel.byte.neon.shared",
-                target=arm,
-                binary=binary,
-                isa="neon",
-                backend="neon",
-                dispatch=True,
-                host_features=features,
-            ),
+                workload, case, impl,
+                target=arm, binary=binary, host_features=features,
+                backend="neon", isa=isa, dispatch=dispatch,
+            )
+            for workload, case, impl, isa, dispatch in (
+                (HORIZONTAL, "dispatch", "subpel.byte.neon.sdot", "neon+dotprod", True),
+                (HORIZONTAL, "mla", "subpel.byte.neon.mla", "neon", False),
+                (HORIZONTAL, "sdot", "subpel.byte.neon.sdot", "neon+dotprod", False),
+                (VERTICAL, "fallback-control", "subpel.byte.neon.shared", "neon", True),
+            )
         ]
         verified = [dict(rows[2], mode="verify")]
         inv = {e["body_id"]: e for e in build_inventory(rows, self.declarations, verified_rows=verified)}
@@ -243,16 +170,8 @@ class KernelInventoryTest(unittest.TestCase):
         arm = "aarch64-apple-darwin"
         binary = "3" * 64
         rows = [
-            _row(
-                "subpel/8/16x16/horizontal/byte-put/mla",
-                "subpel/8/16x16/horizontal/byte-put",
-                "subpel.byte.neon.mla",
-                target=arm,
-                binary=binary,
-                isa="neon",
-                backend="neon",
-                host_features=None,
-            ),
+            _row(HORIZONTAL, "mla", "subpel.byte.neon.mla",
+                 target=arm, binary=binary, backend="neon", isa="neon", host_features=None),
         ]
         inv = {e["body_id"]: e for e in build_inventory(rows, self.declarations)}
         self.assertEqual(inv["subpel.byte.neon.mla"]["runnable"], "unknown")
@@ -267,38 +186,18 @@ class KernelInventoryTest(unittest.TestCase):
         arm_bin_b = "6" * 64
         rows = [
             _row(
-                "subpel/8/8x8/2d/byte-put/cell",
-                "subpel/8/8x8/2d/byte-put",
-                "subpel.byte-put.cell.avx2",
-                target="x86_64-unknown-linux-gnu",
-                binary=x86_bin,
-                isa="avx2",
-                backend="avx2",
+                BYTE_PUT, "cell", "subpel.byte-put.cell.avx2",
+                target="x86_64-unknown-linux-gnu", binary=x86_bin, isa="avx2",
                 host_features={"sse2": True, "popcnt": True, "avx2": True, "avx512f": False},
             ),
-            _row(
-                "subpel/8/16x16/horizontal/byte-put/sdot",
-                "subpel/8/16x16/horizontal/byte-put",
-                "subpel.byte.neon.sdot",
-                target="aarch64-apple-darwin",
-                binary=arm_bin_a,
-                isa="neon+dotprod",
-                backend="neon",
-                host_features={"neon": True, "dotprod": True, "i8mm": True},
-                mode="verify",
-            ),
-            _row(
-                "subpel/8/16x16/horizontal/byte-put/sdot",
-                "subpel/8/16x16/horizontal/byte-put",
-                "subpel.byte.neon.sdot",
-                target="aarch64-apple-darwin",
-                binary=arm_bin_b,
-                isa="neon+dotprod",
-                backend="neon",
-                host_features={"neon": True, "dotprod": True, "i8mm": True},
-                mode="list",
-            ),
         ]
+        for binary, mode in ((arm_bin_a, "verify"), (arm_bin_b, "list")):
+            rows.append(_row(
+                HORIZONTAL, "sdot", "subpel.byte.neon.sdot",
+                target="aarch64-apple-darwin", binary=binary, mode=mode,
+                isa="neon+dotprod", backend="neon",
+                host_features={"neon": True, "dotprod": True, "i8mm": True},
+            ))
         entries = build_inventory(rows, self.declarations)
         sdot_by_bin = {
             e["producer"]["binary_sha256"]: e
@@ -368,29 +267,16 @@ class KernelInventoryTest(unittest.TestCase):
     def test_distinct_host_features_and_affinity_stay_separate_regardless_of_order(self):
         arm = "aarch64-unknown-linux-gnu"
         binary = "9" * 64
-        with_i8mm = _row(
-            "subpel/8/16x16/horizontal/byte-put/sdot",
-            "subpel/8/16x16/horizontal/byte-put",
-            "subpel.byte.neon.sdot",
-            target=arm,
-            binary=binary,
-            isa="neon+dotprod",
-            backend="neon",
-            host_features={"neon": True, "dotprod": True, "i8mm": True},
-        )
-        with_i8mm["producer"]["affinity_cpus"] = [0, 1]
-        without_i8mm = _row(
-            "subpel/8/16x16/horizontal/byte-put/sdot",
-            "subpel/8/16x16/horizontal/byte-put",
-            "subpel.byte.neon.sdot",
-            target=arm,
-            binary=binary,
-            isa="neon+dotprod",
-            backend="neon",
-            host_features={"neon": True, "dotprod": True, "i8mm": False},
-        )
-        without_i8mm["producer"]["affinity_cpus"] = [2, 3]
-        for order in ([with_i8mm, without_i8mm], [without_i8mm, with_i8mm]):
+        rows = []
+        for i8mm, cpus in ((True, [0, 1]), (False, [2, 3])):
+            row = _row(
+                HORIZONTAL, "sdot", "subpel.byte.neon.sdot",
+                target=arm, binary=binary, isa="neon+dotprod", backend="neon",
+                host_features={"neon": True, "dotprod": True, "i8mm": i8mm},
+            )
+            row["producer"]["affinity_cpus"] = cpus
+            rows.append(row)
+        for order in (rows, rows[::-1]):
             usdot = [
                 e for e in build_inventory(order, self.declarations)
                 if e["body_id"] == "subpel.byte.neon.usdot"
@@ -477,16 +363,8 @@ class KernelInventoryTest(unittest.TestCase):
             x86 = "x86_64-unknown-linux-gnu"
             features = {"sse2": True, "popcnt": True, "avx2": True, "avx512f": False}
             rows = [
-                _row(
-                    "subpel/8/8x8/2d/byte-put/cell",
-                    "subpel/8/8x8/2d/byte-put",
-                    "subpel.byte-put.cell.avx2",
-                    target=x86,
-                    binary="7" * 64,
-                    isa="avx2",
-                    backend="avx2",
-                    host_features=features,
-                ),
+                _row(BYTE_PUT, "cell", "subpel.byte-put.cell.avx2",
+                     target=x86, binary="7" * 64, isa="avx2", host_features=features),
             ]
             inv = {e["body_id"]: e for e in build_inventory(rows, decls)}
             self.assertEqual(inv["subpel.byte-put.trial.avx2"]["coverage"], "missing")

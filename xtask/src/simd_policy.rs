@@ -10,7 +10,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::concurrency_policy::{SourceLine, collect_source_lines};
+use crate::concurrency_policy::{SourceLine, scan_source_lines};
 
 /// Crate paths governed by the startup-only decoder SIMD policy.
 const DECODER_RUNTIME_CRATE_PREFIXES: &[&str] = &[
@@ -78,12 +78,12 @@ pub(crate) fn evaluate_simd_policy(sources: &[SourceLine]) -> Vec<SimdViolation>
         if !decoder_runtime && !shared_recon {
             continue;
         }
-        let code = line.text.split("//").next().unwrap_or(line.text.as_str());
+        let code = line.text.split("//").next().unwrap_or(line.text);
         if line.path != RUNTIME_PROBE_ALLOWLIST {
             for &needle in RUNTIME_PROBE_NEEDLES {
                 if (decoder_runtime || needle == "Level::new") && code.contains(needle) {
                     violations.push(SimdViolation {
-                        path: line.path.clone(),
+                        path: line.path.to_owned(),
                         line_no: line.line_no,
                         needle,
                         message: "probe CPU features only in crates/splot-core/src/simd.rs and propagate `SimdBackend` statically",
@@ -99,7 +99,7 @@ pub(crate) fn evaluate_simd_policy(sources: &[SourceLine]) -> Vec<SimdViolation>
                     && (line.path == BASELINE_DISPATCH_ALLOWLIST || build_floor);
                 if code.contains(needle) && !baseline_allowed {
                     violations.push(SimdViolation {
-                        path: line.path.clone(),
+                        path: line.path.to_owned(),
                         line_no: line.line_no,
                         needle,
                         message: "accept a generic `SimdBackend` or explicit token from startup instead of ambient/per-call dispatch",
@@ -118,19 +118,25 @@ pub(crate) fn evaluate_simd_policy(sources: &[SourceLine]) -> Vec<SimdViolation>
 /// # Errors
 /// Returns an error if workspace sources cannot be collected or any violation is found.
 pub(crate) fn check_simd_policy(root: &Path) -> Result<()> {
-    let sources = collect_source_lines(root)?;
-    let violations = evaluate_simd_policy(&sources);
-    crate::util::report_policy_violations("check-simd-policy", &violations)
+    let mut violations = Vec::new();
+    crate::util::visit_crate_sources(
+        root,
+        |_| true,
+        |path, text| {
+            violations.extend(evaluate_simd_policy(&scan_source_lines(path, text)));
+        },
+    )?;
+    crate::util::report_policy_violations("check-simd-policy", violations)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn src(path: &str, line_no: usize, text: &str, in_test: bool) -> SourceLine {
+    fn src<'a>(path: &'a str, line_no: usize, text: &'a str, in_test: bool) -> SourceLine<'a> {
         SourceLine {
-            path: path.to_owned(),
+            path,
             line_no,
-            text: text.to_owned(),
+            text,
             in_test,
         }
     }
