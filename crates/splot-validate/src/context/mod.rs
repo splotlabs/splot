@@ -72,6 +72,8 @@ use self::temporal_unit::*;
 
 pub(super) use splot_core::hls_state::payload_fingerprint;
 
+type ReportedChecks = BTreeSet<(&'static str, u64, u64, u64, u64)>;
+type ReportedDependencies = BTreeMap<u64, BTreeSet<(&'static str, u64, u64, u64)>>;
 type LayerFrameHeaderCopyRecords = [[Option<FrameHeaderCopyRecord>; 4]; 8];
 
 #[derive(Debug, Default)]
@@ -89,8 +91,8 @@ pub(crate) struct ValidatorContext {
     temporal_unit: TemporalUnitState,
     cvs: CvsTracker,
     frames_seen_in_tu: XLayerSet,
-    emitted_once: BTreeSet<(&'static str, u64, u64, u64, u64)>,
-    dep_emitted: BTreeMap<u64, BTreeSet<(&'static str, u64, u64, u64)>>,
+    emitted_once: ReportedChecks,
+    dep_emitted: ReportedDependencies,
     frame_confirmed_xlayers: XLayerSet,
     lcr_associations: BTreeMap<(ExtendedLayerId, SequenceHeaderId), LcrAssociation>,
     global_lcr_group_start: Option<u64>,

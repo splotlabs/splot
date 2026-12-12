@@ -5,6 +5,9 @@
 
 #![expect(clippy::unwrap_used, clippy::panic)]
 
+mod common;
+
+use common::append_picture_raw;
 use std::collections::HashSet;
 
 use splot_core::stream_reader::TemporalUnitReader;
@@ -15,8 +18,8 @@ use splot_decode::block_evidence::{
 };
 use splot_decode::encoder_syntax::TxType;
 use splot_decode::{
-    BitDepth, DataProps, Decoder, DecoderSettings, FrameDelay, Picture, PictureSamples, PlaneId,
-    PlaneRect, SendStatus, ThreadCount,
+    BitDepth, DataProps, Decoder, DecoderSettings, FrameDelay, PlaneId, PlaneRect, SendStatus,
+    ThreadCount,
 };
 
 const TWO_TILES: &[u8] =
@@ -35,24 +38,6 @@ fn rect(x: usize, y: usize, width: usize, height: usize) -> PlaneRect {
 fn request(token: u64, region: Option<PlaneRect>, limit: usize) -> BlockEvidenceRequest {
     BlockEvidenceRequest::new(move |obu| obu.user_data == token, region, limit, usize::MAX)
         .with_kind(BlockEvidenceKind::Transforms)
-}
-
-fn raw_samples(picture: &Picture, bytes: &mut Vec<u8>) {
-    for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-        match picture.plane(plane) {
-            Some(PictureSamples::Eight(plane)) => {
-                for row in plane.visible_rows() {
-                    bytes.extend_from_slice(row);
-                }
-            }
-            Some(PictureSamples::Ten(plane)) => {
-                for sample in plane.visible_rows().flatten() {
-                    bytes.extend_from_slice(&sample.to_le_bytes());
-                }
-            }
-            None => {}
-        }
-    }
 }
 
 fn decode(
@@ -79,14 +64,14 @@ fn decode(
         let props = DataProps::default().with_user_data(token);
         while decoder.send_data(unit.bytes, props).unwrap() == SendStatus::Full {
             while let Some(picture) = decoder.get_picture().unwrap() {
-                raw_samples(&picture, &mut bytes);
+                append_picture_raw(&picture, &mut bytes);
             }
         }
         token += 1;
     }
     decoder.drain();
     while let Some(picture) = decoder.get_picture().unwrap() {
-        raw_samples(&picture, &mut bytes);
+        append_picture_raw(&picture, &mut bytes);
     }
     (bytes, capture.map(|capture| capture.take().unwrap()))
 }

@@ -39,15 +39,11 @@ mod search_window;
 mod sixteen_bit;
 mod tip_overlap;
 use block::Sink;
-#[cfg(test)]
-pub(crate) use cell::subpel_compound_cells;
 pub use cell::{CompoundCells, subpel_compound_cells_with};
 #[cfg(target_arch = "aarch64")]
 pub(crate) use eight_bit::neon::dot;
 use filters::{NUM_FILTER_TYPES, NUM_PHASES, NUM_TAPS, SUBPEL_FILTERS};
 pub use fullpel_u8::{UnscaledPut, subpel_compound_block_with, subpel_put_block_with};
-#[cfg(test)]
-pub(crate) use refinemv_window::refinemv_search_windows;
 pub use refinemv_window::{REFINEMV_SEARCH_AREA, refinemv_search_windows_with};
 pub use search_window::{
     REFINEMV_NEIGHBORS, refinemv_area_sad_u8_with, subpel_predict_bilinear_u8_with,
@@ -155,17 +151,8 @@ pub(crate) fn subpel_predict_block<T: ReconSample>(
 ) -> Result<Vec<u16>> {
     validate_subpel_params(params)?;
     let mut output = vec![0; params.w * params.h];
-    subpel_predict_block_strided_into(reference, params, &mut output, params.w)?;
+    subpel_predict_block_into_with(crate::test_backend(), reference, params, &mut output)?;
     Ok(output)
-}
-
-#[cfg(test)]
-pub(crate) fn subpel_predict_block_into<T: ReconSample>(
-    reference: &PlaneSlice<'_, T>,
-    params: &SubpelPredictParams,
-    output: &mut [u16],
-) -> Result<()> {
-    subpel_predict_block_strided_into(reference, params, output, params.w)
 }
 
 /// Writes one single-reference prediction into contiguous `u16` storage using `backend`.
@@ -177,22 +164,6 @@ pub fn subpel_predict_block_into_with<T: ReconSample>(
     output: &mut [u16],
 ) -> Result<()> {
     subpel_predict_block_strided_into_with(backend, reference, params, output, params.w)
-}
-
-#[cfg(test)]
-pub(crate) fn subpel_predict_block_strided_into<T: ReconSample, O: ReconSample>(
-    reference: &PlaneSlice<'_, T>,
-    params: &SubpelPredictParams,
-    output: &mut [O],
-    output_stride: usize,
-) -> Result<()> {
-    subpel_predict_block_strided_into_with(
-        crate::test_backend(),
-        reference,
-        params,
-        output,
-        output_stride,
-    )
 }
 
 /// Writes one single-reference prediction into row-strided `O` storage using `backend`.
@@ -297,7 +268,8 @@ pub(crate) fn subpel_predict_block_compound_intermediate<T: ReconSample>(
 ) -> Result<Vec<i32>> {
     validate_subpel_params(params)?;
     let mut output = vec![0; params.w * params.h];
-    subpel_predict_block_compound_intermediate_into(
+    subpel_predict_block_compound_intermediate_into_with(
+        crate::test_backend(),
         reference,
         params,
         None,
@@ -305,27 +277,6 @@ pub(crate) fn subpel_predict_block_compound_intermediate<T: ReconSample>(
         params.w,
     )?;
     Ok(output)
-}
-
-#[cfg(test)]
-pub(crate) fn subpel_predict_block_compound_intermediate_into<
-    T: ReconSample,
-    P: CompoundPredictor,
->(
-    reference: &PlaneSlice<'_, T>,
-    params: &SubpelPredictParams,
-    scratch: Option<&mut [i16]>,
-    output: &mut [P],
-    output_stride: usize,
-) -> Result<()> {
-    subpel_predict_block_compound_intermediate_into_with(
-        crate::test_backend(),
-        reference,
-        params,
-        scratch,
-        output,
-        output_stride,
-    )
 }
 
 /// Writes one compound intermediate predictor into strided storage using `backend`.
@@ -492,33 +443,6 @@ pub fn subpel_predict_block_compound_average_strided_into_with<
     Ok(())
 }
 
-#[cfg(test)]
-#[doc(hidden)]
-#[inline]
-pub(crate) fn subpel_predict_block_compound_average_fast_validated_strided_into<
-    T: ReconSample,
-    O: ReconSample,
->(
-    reference0: &PlaneSlice<'_, T>,
-    params0: &SubpelPredictParams,
-    reference1: &PlaneSlice<'_, T>,
-    params1: &SubpelPredictParams,
-    cwp_weight: i16,
-    output: &mut [O],
-    output_stride: usize,
-) -> Result<bool> {
-    subpel_predict_block_compound_average_fast_validated_strided_into_with(
-        crate::test_backend(),
-        reference0,
-        params0,
-        reference1,
-        params1,
-        cwp_weight,
-        output,
-        output_stride,
-    )
-}
-
 /// Fast compound dispatch for unscaled blocks using `backend`.
 #[doc(hidden)]
 #[inline]
@@ -676,6 +600,7 @@ pub(crate) fn subpel_compound_cell<T: ReconSample, O: ReconSample>(
     output: &mut [O],
     stride: usize,
 ) -> bool {
+    let backend = crate::test_backend();
     let forward = i32::from(cwp_weight);
     let fits = stride >= size
         && size
@@ -690,14 +615,7 @@ pub(crate) fn subpel_compound_cell<T: ReconSample, O: ReconSample>(
     {
         let references = [&first, &second];
         return cell::compound_at(
-            crate::test_backend(),
-            references,
-            interp,
-            size,
-            placements,
-            clip,
-            output,
-            stride,
+            backend, references, interp, size, placements, clip, output, stride,
         );
     }
     let ([Some(first), Some(second)], Some(output)) =
@@ -706,7 +624,7 @@ pub(crate) fn subpel_compound_cell<T: ReconSample, O: ReconSample>(
         return false;
     };
     cell::compound_at(
-        crate::test_backend(),
+        backend,
         [&first, &second],
         interp,
         size,

@@ -7,11 +7,9 @@
 
 mod common;
 use common::{
-    conformance_vector, empty_avmenc_ivf, read_dir_names, splot, temp_dir, temp_input, temp_output,
-    temp_path,
+    PLANABLE_CLOSED_LOOP_KEY, conformance_vector, empty_avmenc_ivf, read_dir_names, splot,
+    temp_dir, temp_input, temp_output, temp_path,
 };
-
-const PLANABLE_CLOSED_LOOP_KEY: &[u8] = &[0x01, 0x10];
 
 fn expected_minimal_y4m() -> Vec<u8> {
     let mut bytes = b"YUV4MPEG2 W64 H64 F30:1 Ip A0:0 C420\nFRAME\n".to_vec();
@@ -95,33 +93,7 @@ fn decode_out_of_tier_y4m_json_mode_emits_unsupported_feature_object() {
 
 #[test]
 fn decode_y4m_source_error_wins_before_missing_output_parent() {
-    let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-    let root = temp_dir("source-error-before-output-root");
-    let missing_parent = root.join("missing");
-    let output = missing_parent.join("out.y4m");
-    let out = splot(&[
-        "decode",
-        "--json",
-        "--output-format",
-        "y4m",
-        input.to_str().unwrap(),
-        "-o",
-        output.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(out.stderr.is_empty(), "stderr was not empty");
-    assert!(
-        !missing_parent.exists(),
-        "decode created the missing parent"
-    );
-    assert!(!output.exists(), "decode created the requested output");
-    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(json["rule_id"], "decode/unsupported-feature");
-    assert_eq!(json["severity"], "Error");
-    assert_eq!(json["spec_section"], "7.1");
-    assert_eq!(json["detail_kind"], "unsupported_feature");
-    assert_eq!(json["unsupported_reason"], "unexpected_obu_order");
-    assert_eq!(json["output_format"], "y4m");
+    common::assert_source_error_first("y4m");
 }
 
 #[test]
@@ -143,14 +115,7 @@ fn decode_explicit_y4m_output_format_matches_implicit_no_touch_behavior() {
     let output = temp_output("y4m");
     let original_output = b"explicit y4m output sentinel";
     std::fs::write(&output, original_output).expect("write temporary output sentinel");
-    let out = splot(&[
-        "decode",
-        "--output-format",
-        "y4m",
-        input.to_str().unwrap(),
-        "-o",
-        output.to_str().unwrap(),
-    ]);
+    let out = common::decode_file("y4m", &input, &output, &[]);
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -165,20 +130,8 @@ fn decode_explicit_y4m_output_format_matches_implicit_no_touch_behavior() {
 
 #[test]
 fn decode_explicit_y4m_success_for_minimal_fixture() {
-    let input = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
-    let output = temp_output("y4m");
-    let out = splot(&[
-        "decode",
-        "--output-format",
-        "y4m",
-        input.to_str().unwrap(),
-        "-o",
-        output.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(0));
-    assert!(out.stdout.is_empty(), "stdout was not empty");
-    assert!(out.stderr.is_empty(), "stderr was not empty");
-    assert_eq!(std::fs::read(&output).unwrap(), expected_minimal_y4m());
+    let bytes = common::decoded_fixture("syn-flat-intra-64x64-minimal.ivf", "y4m", &[]);
+    assert_eq!(bytes, expected_minimal_y4m());
 }
 
 #[test]
@@ -340,14 +293,7 @@ fn decode_y4m_success_replaces_existing_output_and_cleans_temp_file() {
     let output = dir.join("out.y4m");
     std::fs::write(&output, b"old y4m bytes").expect("write temporary output sentinel");
     let before_entries = read_dir_names(&dir);
-    let out = splot(&[
-        "decode",
-        "--output-format",
-        "y4m",
-        input.to_str().unwrap(),
-        "-o",
-        output.to_str().unwrap(),
-    ]);
+    let out = common::decode_file("y4m", &input, &output, &[]);
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     assert!(out.stderr.is_empty(), "stderr was not empty");
@@ -359,14 +305,7 @@ fn decode_y4m_success_replaces_existing_output_and_cleans_temp_file() {
 #[test]
 fn decode_y4m_writes_to_null_device() {
     let input = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
-    let out = splot(&[
-        "decode",
-        "--output-format",
-        "y4m",
-        input.to_str().unwrap(),
-        "-o",
-        "/dev/null",
-    ]);
+    let out = common::decode_file("y4m", &input, std::path::Path::new("/dev/null"), &[]);
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty(), "stdout was not empty");
     assert!(out.stderr.is_empty(), "stderr was not empty");
@@ -469,139 +408,36 @@ exec "$1" decode --output-format y4m "$2" -o "$out"
 
 #[test]
 fn decode_y4m_outputs_are_thread_deterministic() {
-    let input = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
-    let decode = |threads| {
-        let output = temp_output("y4m");
-        let out = splot(&[
-            "decode",
-            "--output-format",
-            "y4m",
-            "--threads",
-            threads,
-            input.to_str().unwrap(),
-            "-o",
-            output.to_str().unwrap(),
-        ]);
-        assert_eq!(out.status.code(), Some(0), "threads={threads}");
-        assert!(out.stdout.is_empty(), "stdout was not empty for {threads}");
-        assert!(out.stderr.is_empty(), "stderr was not empty for {threads}");
-        std::fs::read(&output).unwrap()
-    };
     let expected = expected_minimal_y4m();
-    assert_eq!(decode("1"), expected);
-    assert_eq!(decode("auto"), expected);
-    assert_eq!(decode("2"), expected);
+    for value in ["1", "2", "auto"] {
+        let bytes = common::decoded_fixture(
+            "syn-flat-intra-64x64-minimal.ivf",
+            "y4m",
+            &["--threads", value],
+        );
+        assert_eq!(bytes, expected, "thread={value}");
+    }
 }
 
 #[test]
 fn decode_y4m_outputs_are_frame_delay_deterministic() {
-    let input = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
-    let decode = |frame_delay| {
-        let output = temp_output("y4m");
-        let out = splot(&[
-            "decode",
-            "--output-format",
-            "y4m",
-            "--threads",
-            "4",
-            "--frame-delay",
-            frame_delay,
-            input.to_str().unwrap(),
-            "-o",
-            output.to_str().unwrap(),
-        ]);
-        assert_eq!(out.status.code(), Some(0), "frame_delay={frame_delay}");
-        assert!(
-            out.stdout.is_empty(),
-            "stdout was not empty for {frame_delay}"
-        );
-        assert!(
-            out.stderr.is_empty(),
-            "stderr was not empty for {frame_delay}"
-        );
-        std::fs::read(&output).unwrap()
-    };
     let expected = expected_minimal_y4m();
-    assert_eq!(decode("1"), expected);
-    assert_eq!(decode("2"), expected);
-    assert_eq!(decode("auto"), expected);
+    for value in ["1", "2", "auto"] {
+        let bytes = common::decoded_fixture(
+            "syn-flat-intra-64x64-minimal.ivf",
+            "y4m",
+            &["--threads", "4", "--frame-delay", value],
+        );
+        assert_eq!(bytes, expected, "frame_delay={value}");
+    }
 }
 
 #[test]
 fn decode_y4m_missing_output_parent_emits_output_error_json() {
-    let input = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
-    let dir = temp_dir("missing-output-parent-root");
-    let missing_parent = dir.join("missing");
-    let output = missing_parent.join("out.y4m");
-    let out = splot(&[
-        "decode",
-        "--json",
-        "--output-format",
-        "y4m",
-        input.to_str().unwrap(),
-        "-o",
-        output.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(out.stderr.is_empty(), "stderr was not empty");
-    assert!(
-        !missing_parent.exists(),
-        "decode created the missing parent"
-    );
-    assert!(!output.exists(), "decode created the requested output");
-    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(json["rule_id"], "decode/output-error");
-    assert_eq!(json["severity"], "Error");
-    assert_eq!(json["spec_section"], "");
-    assert_eq!(json["detail_kind"], "output_error");
-    assert_eq!(json["output_format"], "y4m");
-    assert_eq!(json["output_operation"], "create_y4m_temp_file");
-    assert_eq!(json["output_source_kind"], "io");
-    assert!(
-        !json["output_source_message"]
-            .as_str()
-            .unwrap()
-            .contains(".splot-decode-y4m-"),
-        "diagnostic leaked temp path suffix: {json}"
-    );
+    common::assert_output_error("y4m", "create_y4m_temp_file");
 }
 
 #[test]
 fn decode_y4m_directory_output_path_emits_output_error_text_and_cleans_temp_file() {
-    let input = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
-    let parent = temp_dir("directory-output-parent");
-    let output = parent.join("already-dir.y4m");
-    std::fs::create_dir(&output).expect("create directory at output path");
-    let before_entries = read_dir_names(&parent);
-    let out = splot(&[
-        "decode",
-        "--output-format",
-        "y4m",
-        input.to_str().unwrap(),
-        "-o",
-        output.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty(), "stdout was not empty");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    for expected in [
-        "rule_id: decode/output-error",
-        "severity: Error",
-        "spec_section: ",
-        "detail_kind: output_error",
-        "output_operation: rename_y4m_output",
-        "output_source_kind: io",
-        "output_format: y4m",
-    ] {
-        assert!(
-            stderr.contains(expected),
-            "stderr did not contain {expected:?}: {stderr}"
-        );
-    }
-    assert!(
-        !stderr.contains(".splot-decode-y4m-"),
-        "diagnostic leaked temp path suffix: {stderr}"
-    );
-    assert!(output.is_dir(), "directory output path was replaced");
-    assert_eq!(read_dir_names(&parent), before_entries);
+    common::assert_output_directory_preserved("y4m", "rename_y4m_output");
 }

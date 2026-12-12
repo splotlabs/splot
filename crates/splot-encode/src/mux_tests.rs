@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use std::collections::BTreeMap;
 use std::num::NonZeroU32;
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
 
 use super::*;
-use crate::encoder::{CodedFrame, FrameCoder};
-use crate::gop::GopFrame;
-use crate::intra_frame::IntraFrameCoder;
-use crate::test_support::{assert_same_samples, avm_decoder, raw_bytes};
-use crate::{BitDepth, Config, Encoder, PixelFormat, Preset, RateControlMode, SourceFrame};
+use crate::test_support::{
+    assert_same_samples, avm_decode_annexb, avm_decoder, decode_with_options, encode_base_layer,
+};
+use crate::{BitDepth, Config, PixelFormat, Preset, RateControlMode, SourceFrame};
 use splot_core::annexb::parse_annex_b_obus;
 use splot_core::headers::atlas_segment::{AtlasModeInfo, AtlasSegmentMode};
 use splot_core::headers::content_interpretation::ContentInterpretation;
@@ -20,9 +16,9 @@ use splot_core::headers::sequence::TimingInfo;
 use splot_core::stream_reader::TemporalUnitReader;
 use splot_core::types::{GLOBAL_XLAYER_ID, ObuType};
 use splot_decode::{
-    AtlasCompositor, DataProps, DecodeContext, DecodeLimits, DecodeOptions, DecodeRuntimeConfig,
-    Decoder, DecoderSettings, ExtendedLayerSelection, OperatingPointSelection, Picture,
-    PictureSamples, PlaneId, SendStatus, ThreadCount,
+    AtlasCompositor, DataProps, DecodeLimits, DecodeOptions, Decoder, DecoderSettings,
+    ExtendedLayerSelection, OperatingPointSelection, Picture, PictureSamples, PlaneId, SendStatus,
+    ThreadCount,
 };
 
 fn pattern_source(cfg: &Config, index: u32, seed: u32) -> SourceFrame {
@@ -49,100 +45,12 @@ fn pattern_source(cfg: &Config, index: u32, seed: u32) -> SourceFrame {
     SourceFrame::new(cfg, u64::from(index), planes).unwrap()
 }
 
-struct RecordingCoder {
-    coder: IntraFrameCoder,
-    bit_depth: BitDepth,
-    recons: Arc<Mutex<BTreeMap<u64, Vec<u8>>>>,
-}
-
-impl FrameCoder for RecordingCoder {
-    fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
-        let coded = self.coder.encode_wave(wave)?;
-        for ((_, plan, _), frame) in wave.iter().zip(&coded) {
-            if plan.mlayer == EmbeddedLayerId::BASE {
-                let bytes = raw_bytes(frame.recon.iter().map(Vec::as_slice), self.bit_depth);
-                self.recons
-                    .lock()
-                    .unwrap()
-                    .insert(plan.display_index, bytes);
-            }
-        }
-        Ok(coded)
-    }
-    fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
-        self.coder.commit(frame)
-    }
-    fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
-        self.coder.start_wave(first)
-    }
-    fn show_existing_frame(
-        &mut self,
-        slot: u32,
-        order_hint: Option<u32>,
-        flags: crate::gop::ShowExistingFlags,
-        display_index: u64,
-    ) -> Result<Vec<u8>> {
-        self.coder
-            .show_existing_frame(slot, order_hint, flags, display_index)
-    }
-    fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
-        self.coder.set_block_importance(importance);
-    }
-    fn pool(&self) -> Option<splot_parallel::WorkerPool> {
-        self.coder.pool()
-    }
-    fn set_open_loop_motion(&mut self, motion: crate::lookahead::OpenLoopMotion) {
-        self.coder.set_open_loop_motion(motion);
-    }
-    fn start_sequence(&mut self, first: crate::grain::GrainInput<'_>) -> Result<()> {
-        self.coder.start_sequence(first)
-    }
-    fn start_grain_wave(&mut self) {
-        self.coder.start_grain_wave();
-    }
-    fn prepare_frame_grain(
-        &mut self,
-        input: crate::grain::GrainInput<'_>,
-        plan: &GopFrame,
-    ) -> Result<()> {
-        self.coder.prepare_frame_grain(input, plan)
-    }
-    fn prepare_sef_grain(
-        &mut self,
-        input: crate::grain::GrainInput<'_>,
-        slot: u32,
-        leading: bool,
-    ) -> Result<()> {
-        self.coder.prepare_sef_grain(input, slot, leading)
-    }
-    fn set_decision_trace(&mut self, spec: Option<crate::trace::FrameSpec>) {
-        self.coder.set_decision_trace(spec);
-    }
-}
-
 fn encode_stream(cfg: &Config, frames: u32, seed: u32) -> (Vec<u8>, Vec<Vec<u8>>) {
     let mut cfg = cfg.clone();
     cfg.threads = ThreadCount::from(1);
-    let recons: Arc<Mutex<BTreeMap<u64, Vec<u8>>>> = Arc::default();
-    let coder = RecordingCoder {
-        coder: IntraFrameCoder::new(&cfg).unwrap(),
-        bit_depth: cfg.bit_depth,
-        recons: Arc::clone(&recons),
-    };
-    let mut enc = Encoder::with_coder(cfg.clone(), Box::new(coder)).unwrap();
-    let mut annexb = Vec::new();
-    for i in 0..frames {
-        enc.send_frame(pattern_source(&cfg, i, seed)).unwrap();
-        while let Some(pkt) = enc.receive_packet().unwrap() {
-            annexb.extend_from_slice(&pkt.data);
-        }
-    }
-    enc.flush().unwrap();
-    while let Some(pkt) = enc.receive_packet().unwrap() {
-        annexb.extend_from_slice(&pkt.data);
-    }
-    let ordered: Vec<Vec<u8>> = recons.lock().unwrap().values().cloned().collect();
-    (annexb, ordered)
+    let (units, recons) =
+        encode_base_layer(&cfg, (0..frames).map(|i| pattern_source(&cfg, i, seed)));
+    (units.concat(), recons)
 }
 
 fn quick_config(
@@ -159,13 +67,6 @@ fn quick_config(
     cfg.rate_control = RateControlMode::ConstantQp { qp: 100 };
     cfg.keyint = NonZeroU32::new(keyint).unwrap();
     cfg
-}
-
-fn decode_selected(annexb: &[u8], opts: &DecodeOptions) -> Vec<u8> {
-    let ctx = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1))).unwrap();
-    let mut out = Vec::new();
-    ctx.decode_raw_bytes(annexb, *opts, &mut out).unwrap();
-    out
 }
 
 fn decode_pictures(annexb: &[u8]) -> Vec<Picture> {
@@ -668,12 +569,12 @@ fn mux_two_and_three_streams_decode_exact_and_compose() {
 
         let exp_a: Vec<u8> = recon_a.iter().flatten().copied().collect();
         let exp_b: Vec<u8> = recon_b.iter().flatten().copied().collect();
-        let dec_3 = decode_selected(
+        let dec_3 = decode_with_options(
             &muxed,
             &DecodeOptions::DEFAULT
                 .with_extended_layer_selection(ExtendedLayerSelection::OutputMask(1 << 3)),
         );
-        let dec_7 = decode_selected(
+        let dec_7 = decode_with_options(
             &muxed,
             &DecodeOptions::DEFAULT
                 .with_extended_layer_selection(ExtendedLayerSelection::OutputMask(1 << 7)),
@@ -682,7 +583,7 @@ fn mux_two_and_three_streams_decode_exact_and_compose() {
         assert_same_samples(&dec_7, &exp_b, "xlayer 7");
 
         if opts.layer_records >= 2 {
-            let op_1 = decode_selected(
+            let op_1 = decode_with_options(
                 &muxed,
                 &DecodeOptions::DEFAULT.with_operating_point_selection(
                     OperatingPointSelection::Global {
@@ -691,7 +592,7 @@ fn mux_two_and_three_streams_decode_exact_and_compose() {
                     },
                 ),
             );
-            let op_2 = decode_selected(
+            let op_2 = decode_with_options(
                 &muxed,
                 &DecodeOptions::DEFAULT.with_operating_point_selection(
                     OperatingPointSelection::Global {
@@ -785,7 +686,7 @@ fn mux_two_and_three_streams_decode_exact_and_compose() {
     assert_eq!(g3.global_config_record_id, 2);
     for (xlayer, recon) in [(0u8, r0), (2u8, r1), (5u8, r2)] {
         let exp: Vec<u8> = recon.into_iter().flatten().collect();
-        let dec = decode_selected(
+        let dec = decode_with_options(
             &mux3,
             &DecodeOptions::DEFAULT
                 .with_extended_layer_selection(ExtendedLayerSelection::OutputMask(1 << xlayer)),
@@ -817,7 +718,7 @@ fn mux_four_and_eight_streams_structure_and_decode() {
     )
     .unwrap();
     for xlayer in [1u8, 5, 12, 20] {
-        let dec = decode_selected(
+        let dec = decode_with_options(
             &mux4,
             &DecodeOptions::DEFAULT
                 .with_extended_layer_selection(ExtendedLayerSelection::OutputMask(1 << xlayer)),
@@ -1222,37 +1123,6 @@ fn mux_timing_and_truncated_frame_checks() {
     ));
 }
 
-fn avm_decode_annexb(
-    avmdec: &std::path::Path,
-    annexb: &[u8],
-    bit_depth: BitDepth,
-    name: &str,
-    extra_args: &[&str],
-) -> Vec<u8> {
-    let work = std::env::temp_dir().join(format!("splot-mux-avm-{}", std::process::id()));
-    std::fs::create_dir_all(&work).unwrap();
-    let input = work.join(format!("{name}.obu"));
-    let output = work.join(format!("{name}.yuv"));
-    std::fs::write(&input, annexb).unwrap();
-    let out = Command::new(avmdec)
-        .arg(&input)
-        .arg("--rawvideo")
-        .arg(format!("--output-bit-depth={}", bit_depth.bits()))
-        .args(extra_args)
-        .arg("-o")
-        .arg(&output)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "avmdec failed on {name} {extra_args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    std::fs::read(&output).unwrap()
-}
-
 #[test]
 #[ignore = "requires SPLOT_AVM_DECODER=<avm>/build/avmdec"]
 fn avm_decodes_multistream_mux_all_layers_and_select_ops() {
@@ -1317,7 +1187,7 @@ fn avm_decodes_multistream_mux_all_layers_and_select_ops() {
         &["--select-ops=0,1"],
     );
     assert_same_samples(&avm_op1, &exp_a, "avm 2-stream --select-ops=0,1");
-    let splot_op1 = decode_selected(
+    let splot_op1 = decode_with_options(
         &mux2,
         &DecodeOptions::DEFAULT.with_operating_point_selection(OperatingPointSelection::Global {
             ops_id: 0,
@@ -1334,7 +1204,7 @@ fn avm_decodes_multistream_mux_all_layers_and_select_ops() {
         &["--select-ops=0,2"],
     );
     assert_same_samples(&avm_op2, &exp_b, "avm 2-stream --select-ops=0,2");
-    let splot_op2 = decode_selected(
+    let splot_op2 = decode_with_options(
         &mux2,
         &DecodeOptions::DEFAULT.with_operating_point_selection(OperatingPointSelection::Global {
             ops_id: 0,
@@ -1390,7 +1260,7 @@ fn avm_decodes_multistream_mux_all_layers_and_select_ops() {
             &[&arg],
         );
         assert_same_samples(&avm_op, &exp, &format!("avm 3-stream 10-bit {arg}"));
-        let splot_op = decode_selected(
+        let splot_op = decode_with_options(
             &mux3,
             &DecodeOptions::DEFAULT.with_operating_point_selection(
                 OperatingPointSelection::Global {

@@ -300,8 +300,8 @@ mod tests {
             ..full_pel_params(InterpolationFilter::Bilinear, 12, 12, x, 8, 48, 40)
         };
         let mut expected = vec![0; 144];
-        subpel_predict_block_into(&view, &unit(16), &mut expected).unwrap();
         let backend = crate::test_backend();
+        subpel_predict_block_into_with(backend, &view, &unit(16), &mut expected).unwrap();
         for poison in [false, true] {
             let (mut out, mut carry) = (vec![0; 11 * 16 + 12], BilinearOverlapCarry::default());
             assert!(
@@ -366,15 +366,11 @@ mod tests {
         (view, params): (PlaneSlice<'a, T>, SubpelPredictParams),
         poison: bool,
     ) -> Vec<u16> {
+        let backend = crate::test_backend();
         let (mut carry, mut out) = (BilinearOverlapCarry::default(), vec![0; 11 * 16 + 12]);
         for (v, p) in setup {
             subpel_predict_12x12_bilinear_overlap_into_with(
-                crate::test_backend(),
-                v,
-                p,
-                &mut out,
-                16,
-                &mut carry,
+                backend, v, p, &mut out, 16, &mut carry,
             )
             .unwrap();
         }
@@ -384,12 +380,7 @@ mod tests {
         out.fill(0x5a5a);
         assert!(
             subpel_predict_12x12_bilinear_overlap_into_with(
-                crate::test_backend(),
-                &view,
-                &params,
-                &mut out,
-                16,
-                &mut carry
+                backend, &view, &params, &mut out, 16, &mut carry
             )
             .unwrap()
         );
@@ -399,6 +390,7 @@ mod tests {
     }
 
     fn check_bilinear_12x12<T: ReconSample>(samples: &[T], copy: &[T], bd: BitDepth) {
+        let backend = crate::test_backend();
         let pl = |s, st| PlaneSlice::from_published_strided(s, st, 40, 40, 30).unwrap();
         let (view, copied, restrided) = (pl(samples, 48), pl(copy, 48), pl(samples, 47));
         for (hp, vp) in (0..16).flat_map(|h| (0..16).map(move |v| (h, v))) {
@@ -430,12 +422,7 @@ mod tests {
                 let (mut out, mut carry) = ([0; 11 * 16 + 12], BilinearOverlapCarry::default());
                 assert!(
                     !subpel_predict_12x12_bilinear_overlap_into_with(
-                        crate::test_backend(),
-                        &view,
-                        p,
-                        &mut out,
-                        16,
-                        &mut carry
+                        backend, &view, p, &mut out, 16, &mut carry
                     )
                     .unwrap()
                 );
@@ -462,7 +449,7 @@ mod tests {
                 (&left, (restrided, u(15, 8)), false),
             ] {
                 let mut exp = vec![0; 144];
-                subpel_predict_block_into(&query.0, &query.1, &mut exp).unwrap();
+                subpel_predict_block_into_with(backend, &query.0, &query.1, &mut exp).unwrap();
                 assert_eq!(carried_12x12(setup, query, false), exp);
                 assert_eq!(carried_12x12(setup, query, true) != exp, reuse);
             }

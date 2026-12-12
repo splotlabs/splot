@@ -10,10 +10,6 @@ use crate::intra_dc_math::{
 };
 use crate::{BitDepth, IntraRectBlockSize, ReconError, ReconSample, Result};
 
-#[cfg(test)]
-use crate::intra_edge_filter::INTRA_EDGE_KERNEL;
-#[cfg(test)]
-pub(crate) use crate::intra_edge_filter::apply_intra_edge_filter;
 pub use crate::intra_edge_filter::filter_intra_edge_corner;
 
 const ANGLE_D45: u16 = 45;
@@ -271,26 +267,6 @@ impl<'a, T: ReconSample> IntraDirectionalAngleIdifEdges<'a, T> {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn predict_intra_directional_angle_rect_into<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraDirectionalAngle,
-    edges: IntraDirectionalAngleEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_directional_angle_rect_into_with(
-        crate::test_backend(),
-        bit_depth,
-        size,
-        angle,
-        edges,
-        output,
-        stride_samples,
-    )
-}
-
 /// Writes a supported one-sided AV2 §7.13.2.8 directional prediction into caller storage using caller-selected `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_directional_angle_rect_into_with<T: ReconSample>(
@@ -309,26 +285,6 @@ pub fn predict_intra_directional_angle_rect_into_with<T: ReconSample>(
         size,
         angle,
         edge,
-        output,
-        stride_samples,
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn predict_intra_middle_directional_angle_rect_into<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraMiddleDirectionalAngle,
-    edges: IntraMiddleDirectionalAngleEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_middle_directional_angle_rect_into_with(
-        crate::test_backend(),
-        bit_depth,
-        size,
-        angle,
-        edges,
         output,
         stride_samples,
     )
@@ -417,26 +373,6 @@ pub fn predict_intra_middle_directional_angle_rect_idif_mrl_into_with<T: ReconSa
     )
 }
 
-#[cfg(test)]
-pub(crate) fn predict_intra_directional_angle_rect_one_sided_idif_into<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraDirectionalAngle,
-    edges: IntraDirectionalAngleIdifEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_directional_angle_rect_one_sided_idif_into_with(
-        crate::test_backend(),
-        bit_depth,
-        size,
-        angle,
-        edges,
-        output,
-        stride_samples,
-    )
-}
-
 /// Writes a supported luma IDIF one-sided AV2 §7.13.2.8 directional prediction into caller storage using caller-selected `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_directional_angle_rect_one_sided_idif_into_with<T: ReconSample>(
@@ -455,28 +391,6 @@ pub fn predict_intra_directional_angle_rect_one_sided_idif_into_with<T: ReconSam
         angle,
         edges,
         0,
-        output,
-        stride_samples,
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn predict_intra_directional_angle_rect_one_sided_idif_mrl_into<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraDirectionalAngle,
-    edges: IntraDirectionalAngleIdifEdges<'_, T>,
-    mrl_index: usize,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with(
-        crate::test_backend(),
-        bit_depth,
-        size,
-        angle,
-        edges,
-        mrl_index,
         output,
         stride_samples,
     )

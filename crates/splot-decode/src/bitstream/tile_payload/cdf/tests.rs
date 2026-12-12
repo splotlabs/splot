@@ -1000,16 +1000,23 @@ fn cdf_save_policy_matches_spec() {
     ));
 }
 
-#[test]
-fn saved_copy_and_average_are_exact_for_supported_subset() {
-    let frame = FrameCdfSubset::from_defaults();
+fn tile_with_updated_rows(frame: &FrameCdfSubset, chroma_count: u16) -> TileCdfSubset {
     let mut tile = frame.tile_copy();
-    tile.rows.do_split()[0][0] = [20_000, 7 + (4 << 7), 0];
+    let chroma_row = [
+        20_000,
+        21_000,
+        22_000,
+        23_000,
+        24_000,
+        25_000,
+        26_000,
+        11 + (chroma_count << 7),
+        0,
+    ];
     tile.rows.do_ext_partition()[0][4] = [22_000, 5 + (8 << 7), 0];
     tile.rows.do_square_split()[0][0] = [21_000, 6 + (2 << 7), 0];
     tile.rows.rect_type()[1][63] = [24_000, 3 + (16 << 7), 0];
     tile.rows.do_uneven_4way_partition()[0][8] = [23_000, 4 + (12 << 7), 0];
-    *tile.rows.block.y_mode_set() = [20_000, 21_000, 22_000, 9 + (8 << 7), 0];
     tile.rows.block.y_mode_index()[0] = [
         20_000,
         21_000,
@@ -1027,29 +1034,9 @@ fn saved_copy_and_average_are_exact_for_supported_subset() {
     *tile.rows.block.jmvd_adaptive_scale_mode() = [20_000, 21_000, 11 + (12 << 7), 0];
     tile.rows.block.use_optflow()[0] = [25_000, 31 + (12 << 7), 0];
     tile.rows.block.coeff.txb_skip()[0][0][0] = [25_000, 13 + (20 << 7), 0];
-    tile.rows.block.uv_mode_cfl_not_allowed()[0] = [
-        20_000,
-        21_000,
-        22_000,
-        23_000,
-        24_000,
-        25_000,
-        26_000,
-        11 + (12 << 7),
-        0,
-    ];
+    tile.rows.block.uv_mode_cfl_not_allowed()[0] = chroma_row;
     *tile.rows.block.cfl_index() = [25_500, 13 + (20 << 7), 0];
-    *tile.rows.block.cfl_sign() = [
-        20_000,
-        21_000,
-        22_000,
-        23_000,
-        24_000,
-        25_000,
-        26_000,
-        11 + (12 << 7),
-        0,
-    ];
+    *tile.rows.block.cfl_sign() = chroma_row;
     tile.rows.block.cfl_alpha()[4] = [
         20_100,
         21_100,
@@ -1058,17 +1045,11 @@ fn saved_copy_and_average_are_exact_for_supported_subset() {
         24_100,
         25_100,
         26_100,
-        11 + (12 << 7),
+        11 + (chroma_count << 7),
         0,
     ];
     *tile.rows.block.cfl_mhccp() = [26_000, 14 + (24 << 7), 0];
-    tile.rows.block.cfl_mh_dir()[2] = [20_000, 21_000, 22 + (9 << 7), 0];
     tile.rows.block.coeff.v_txb_skip()[3] = [26_000, 14 + (24 << 7), 0];
-    tile.rows.block.coeff.coeff_base()[2][3][1] = [20_000, 21_000, 22_000, 9 + (8 << 7), 0];
-    tile.rows.block.coeff.coeff_base_idtx()[2][3] = [20_000, 21_000, 22_000, 9 + (8 << 7), 0];
-    tile.rows.block.coeff.idtx_sign()[2][3] = [20_000, 9 + (8 << 7), 0];
-    *tile.rows.intrabc_mode() = [25_500, 13 + (20 << 7), 0];
-    *tile.rows.intrabc_precision() = [26_000, 14 + (24 << 7), 0];
     tile.rows.mrl_index()[1] = [20_000, 21_000, 22_000, 23 + (20 << 7), 0];
     tile.rows.mrl_sec_index()[2] = [20_000, 21 + (20 << 7), 0];
     *tile.rows.block.cctx_type() = [
@@ -1081,6 +1062,21 @@ fn saved_copy_and_average_are_exact_for_supported_subset() {
         26 + (20 << 7),
         0,
     ];
+    tile
+}
+
+#[test]
+fn saved_copy_and_average_are_exact_for_supported_subset() {
+    let frame = FrameCdfSubset::from_defaults();
+    let mut tile = tile_with_updated_rows(&frame, 12);
+    tile.rows.do_split()[0][0] = [20_000, 7 + (4 << 7), 0];
+    *tile.rows.block.y_mode_set() = [20_000, 21_000, 22_000, 9 + (8 << 7), 0];
+    tile.rows.block.cfl_mh_dir()[2] = [20_000, 21_000, 22 + (9 << 7), 0];
+    tile.rows.block.coeff.coeff_base()[2][3][1] = [20_000, 21_000, 22_000, 9 + (8 << 7), 0];
+    tile.rows.block.coeff.coeff_base_idtx()[2][3] = [20_000, 21_000, 22_000, 9 + (8 << 7), 0];
+    tile.rows.block.coeff.idtx_sign()[2][3] = [20_000, 9 + (8 << 7), 0];
+    *tile.rows.intrabc_mode() = [25_500, 13 + (20 << 7), 0];
+    *tile.rows.intrabc_precision() = [26_000, 14 + (24 << 7), 0];
 
     let mut saved = Some(SavedCdfSubset::from_frame(&frame));
     SavedCdfSubset::apply_completed_tile(
@@ -1108,103 +1104,53 @@ fn saved_copy_and_average_are_exact_for_supported_subset() {
             avg_cdf: true,
         },
     );
+    let rows = &mut saved.as_mut().unwrap().rows;
+    let averaged_modes = [
+        29_576,
+        29_826,
+        30_076,
+        30_326,
+        30_576,
+        30_826,
+        31_076,
+        11 + (3 << 7),
+        0,
+    ];
+    assert_eq!(rows.do_split()[0][0], [29_576, 7 + (1 << 7), 0]);
+    assert_eq!(rows.do_ext_partition()[0][4], [30_076, 5 + (2 << 7), 0]);
+    assert_eq!(rows.do_square_split()[0][0], [29_826, 6, 0]);
+    assert_eq!(rows.rect_type()[1][63], [30_576, 3 + (4 << 7), 0]);
     assert_eq!(
-        saved.as_mut().unwrap().rows.do_split()[0][0],
-        [29_576, 7 + (1 << 7), 0]
-    );
-    assert_eq!(
-        saved.as_mut().unwrap().rows.do_ext_partition()[0][4],
-        [30_076, 5 + (2 << 7), 0]
-    );
-    assert_eq!(
-        saved.as_mut().unwrap().rows.do_square_split()[0][0],
-        [29_826, 6, 0]
-    );
-    assert_eq!(
-        saved.as_mut().unwrap().rows.rect_type()[1][63],
-        [30_576, 3 + (4 << 7), 0]
-    );
-    assert_eq!(
-        saved.as_mut().unwrap().rows.do_uneven_4way_partition()[0][8],
+        rows.do_uneven_4way_partition()[0][8],
         [30_326, 4 + (3 << 7), 0]
     );
     assert_eq!(
-        *saved.as_mut().unwrap().rows.block.y_mode_set(),
+        *rows.block.y_mode_set(),
         [29_576, 29_826, 30_076, 9 + (2 << 7), 0]
     );
+    assert_eq!(rows.block.y_mode_index()[0], averaged_modes);
     assert_eq!(
-        saved.as_mut().unwrap().rows.block.y_mode_index()[0],
-        [
-            29_576,
-            29_826,
-            30_076,
-            30_326,
-            30_576,
-            30_826,
-            31_076,
-            11 + (3 << 7),
-            0
-        ]
-    );
-    assert_eq!(
-        saved.as_mut().unwrap().rows.block.y_mode_offset()[0],
+        rows.block.y_mode_offset()[0],
         [29_576, 29_826, 30_076, 30_326, 30_576, 11 + (3 << 7), 0]
     );
     assert_eq!(
-        *saved.as_mut().unwrap().rows.block.jmvd_scale_mode(),
+        *rows.block.jmvd_scale_mode(),
         [29_576, 29_826, 30_076, 30_326, 11 + (3 << 7), 0]
     );
     assert_eq!(
-        *saved
-            .as_mut()
-            .unwrap()
-            .rows
-            .block
-            .jmvd_adaptive_scale_mode(),
+        *rows.block.jmvd_adaptive_scale_mode(),
         [29_576, 29_826, 11 + (3 << 7), 0]
     );
+    assert_eq!(rows.block.use_optflow()[0], [30_826, 31 + (3 << 7), 0]);
     assert_eq!(
-        saved.as_mut().unwrap().rows.block.use_optflow()[0],
-        [30_826, 31 + (3 << 7), 0]
-    );
-    assert_eq!(
-        saved.as_mut().unwrap().rows.block.coeff.txb_skip()[0][0][0],
+        rows.block.coeff.txb_skip()[0][0][0],
         [30_826, 13 + (5 << 7), 0]
     );
+    assert_eq!(rows.block.uv_mode_cfl_not_allowed()[0], averaged_modes);
+    assert_eq!(*rows.block.cfl_index(), [30_951, 13 + (5 << 7), 0]);
+    assert_eq!(*rows.block.cfl_sign(), averaged_modes);
     assert_eq!(
-        saved.as_mut().unwrap().rows.block.uv_mode_cfl_not_allowed()[0],
-        [
-            29_576,
-            29_826,
-            30_076,
-            30_326,
-            30_576,
-            30_826,
-            31_076,
-            11 + (3 << 7),
-            0
-        ]
-    );
-    assert_eq!(
-        *saved.as_mut().unwrap().rows.block.cfl_index(),
-        [30_951, 13 + (5 << 7), 0]
-    );
-    assert_eq!(
-        *saved.as_mut().unwrap().rows.block.cfl_sign(),
-        [
-            29_576,
-            29_826,
-            30_076,
-            30_326,
-            30_576,
-            30_826,
-            31_076,
-            11 + (3 << 7),
-            0
-        ]
-    );
-    assert_eq!(
-        saved.as_mut().unwrap().rows.block.cfl_alpha()[4],
+        rows.block.cfl_alpha()[4],
         [
             29_601,
             29_851,
@@ -1217,48 +1163,33 @@ fn saved_copy_and_average_are_exact_for_supported_subset() {
             0
         ]
     );
+    assert_eq!(*rows.block.cfl_mhccp(), [31_076, 14 + (6 << 7), 0]);
     assert_eq!(
-        *saved.as_mut().unwrap().rows.block.cfl_mhccp(),
-        [31_076, 14 + (6 << 7), 0]
-    );
-    assert_eq!(
-        saved.as_mut().unwrap().rows.block.cfl_mh_dir()[2],
+        rows.block.cfl_mh_dir()[2],
         [29_576, 29_826, 22 + (2 << 7), 0]
     );
+    assert_eq!(rows.block.coeff.v_txb_skip()[3], [31_076, 14 + (6 << 7), 0]);
     assert_eq!(
-        saved.as_mut().unwrap().rows.block.coeff.v_txb_skip()[3],
-        [31_076, 14 + (6 << 7), 0]
-    );
-    assert_eq!(
-        saved.as_mut().unwrap().rows.block.coeff.coeff_base()[2][3][1],
+        rows.block.coeff.coeff_base()[2][3][1],
         [29_576, 29_826, 30_076, 9 + (2 << 7), 0]
     );
     assert_eq!(
-        saved.as_mut().unwrap().rows.block.coeff.coeff_base_idtx()[2][3],
+        rows.block.coeff.coeff_base_idtx()[2][3],
         [29_576, 29_826, 30_076, 9 + (2 << 7), 0]
     );
     assert_eq!(
-        saved.as_mut().unwrap().rows.block.coeff.idtx_sign()[2][3],
+        rows.block.coeff.idtx_sign()[2][3],
         [29_576, 9 + (2 << 7), 0]
     );
+    assert_eq!(*rows.intrabc_mode(), [30_951, 13 + (5 << 7), 0]);
+    assert_eq!(*rows.intrabc_precision(), [31_076, 14 + (6 << 7), 0]);
     assert_eq!(
-        *saved.as_mut().unwrap().rows.intrabc_mode(),
-        [30_951, 13 + (5 << 7), 0]
-    );
-    assert_eq!(
-        *saved.as_mut().unwrap().rows.intrabc_precision(),
-        [31_076, 14 + (6 << 7), 0]
-    );
-    assert_eq!(
-        saved.as_mut().unwrap().rows.mrl_index()[1],
+        rows.mrl_index()[1],
         [29_576, 29_826, 30_076, 23 + (5 << 7), 0]
     );
+    assert_eq!(rows.mrl_sec_index()[2], [29_576, 21 + (5 << 7), 0]);
     assert_eq!(
-        saved.as_mut().unwrap().rows.mrl_sec_index()[2],
-        [29_576, 21 + (5 << 7), 0]
-    );
-    assert_eq!(
-        *saved.as_mut().unwrap().rows.block.cctx_type(),
+        *rows.block.cctx_type(),
         [
             29_576,
             29_826,
@@ -1312,87 +1243,18 @@ fn disabled_cdf_update_keeps_saved_subset_at_initial_rows() {
 #[test]
 fn frame_end_update_copies_saved_rows_and_scales_counts() {
     let frame = FrameCdfSubset::from_defaults();
-    let mut tile = frame.tile_copy();
+    let mut tile = tile_with_updated_rows(&frame, 16);
     tile.rows.do_split()[0][0] = [20_000, 7 + (20 << 7), 0];
-    tile.rows.do_ext_partition()[0][4] = [22_000, 5 + (8 << 7), 0];
-    tile.rows.do_square_split()[0][0] = [21_000, 6 + (2 << 7), 0];
-    tile.rows.rect_type()[1][63] = [24_000, 3 + (16 << 7), 0];
-    tile.rows.do_uneven_4way_partition()[0][8] = [23_000, 4 + (12 << 7), 0];
     *tile.rows.block.y_mode_set() = [20_000, 21_000, 22_000, 9 + (20 << 7), 0];
-    tile.rows.block.y_mode_index()[0] = [
-        20_000,
-        21_000,
-        22_000,
-        23_000,
-        24_000,
-        25_000,
-        26_000,
-        11 + (12 << 7),
-        0,
-    ];
-    tile.rows.block.y_mode_offset()[0] =
-        [20_000, 21_000, 22_000, 23_000, 24_000, 11 + (12 << 7), 0];
-    *tile.rows.block.jmvd_scale_mode() = [20_000, 21_000, 22_000, 23_000, 11 + (12 << 7), 0];
-    *tile.rows.block.jmvd_adaptive_scale_mode() = [20_000, 21_000, 11 + (12 << 7), 0];
-    tile.rows.block.use_optflow()[0] = [25_000, 31 + (12 << 7), 0];
-    tile.rows.block.coeff.txb_skip()[0][0][0] = [25_000, 13 + (20 << 7), 0];
-    tile.rows.block.uv_mode_cfl_not_allowed()[0] = [
-        20_000,
-        21_000,
-        22_000,
-        23_000,
-        24_000,
-        25_000,
-        26_000,
-        11 + (16 << 7),
-        0,
-    ];
-    *tile.rows.block.cfl_index() = [25_500, 13 + (20 << 7), 0];
-    *tile.rows.block.cfl_sign() = [
-        20_000,
-        21_000,
-        22_000,
-        23_000,
-        24_000,
-        25_000,
-        26_000,
-        11 + (16 << 7),
-        0,
-    ];
-    tile.rows.block.cfl_alpha()[4] = [
-        20_100,
-        21_100,
-        22_100,
-        23_100,
-        24_100,
-        25_100,
-        26_100,
-        11 + (16 << 7),
-        0,
-    ];
-    *tile.rows.block.cfl_mhccp() = [26_000, 14 + (24 << 7), 0];
     tile.rows.block.cfl_mh_dir()[2] = [20_000, 21_000, 22 + (20 << 7), 0];
-    tile.rows.block.coeff.v_txb_skip()[3] = [26_000, 14 + (24 << 7), 0];
     tile.rows.block.coeff.coeff_base()[2][3][1] = [20_000, 21_000, 22_000, 9 + (20 << 7), 0];
     tile.rows.block.coeff.coeff_base_bob()[2][1] = [20_000, 21_000, 9 + (20 << 7), 0];
     tile.rows.block.coeff.coeff_br_idtx()[2][3] = [20_000, 21_000, 22_000, 9 + (20 << 7), 0];
     tile.rows.block.coeff.idtx_sign()[2][3] = [20_000, 9 + (20 << 7), 0];
-    tile.rows.mrl_index()[1] = [20_000, 21_000, 22_000, 23 + (20 << 7), 0];
-    tile.rows.mrl_sec_index()[2] = [20_000, 21 + (20 << 7), 0];
     tile.rows.seg_id_ext_flag()[0] = [20_000, 32 << CDF_COUNT_SHIFT, 0];
     tile.rows.segment_id()[2][7] = 32 << CDF_COUNT_SHIFT;
     tile.rows.segment_id_ext()[1][7] = 20 << CDF_COUNT_SHIFT;
     tile.rows.segment_id_predicted()[0] = [21_000, 20 << CDF_COUNT_SHIFT, 0];
-    *tile.rows.block.cctx_type() = [
-        20_000,
-        21_000,
-        22_000,
-        23_000,
-        24_000,
-        25_000,
-        26 + (20 << 7),
-        0,
-    ];
 
     let mut saved = Some(SavedCdfSubset::from_frame(&frame));
     SavedCdfSubset::apply_completed_tile(
@@ -1470,35 +1332,23 @@ fn frame_end_update_copies_saved_rows_and_scales_counts() {
         frame.rows.block.coeff.txb_skip()[0][0][0],
         [25_000, 13 + (15 << 7), 0]
     );
+    let updated_chroma = [
+        20_000,
+        21_000,
+        22_000,
+        23_000,
+        24_000,
+        25_000,
+        26_000,
+        11 + (12 << 7),
+        0,
+    ];
     assert_eq!(
         frame.rows.block.uv_mode_cfl_not_allowed()[0],
-        [
-            20_000,
-            21_000,
-            22_000,
-            23_000,
-            24_000,
-            25_000,
-            26_000,
-            11 + (12 << 7),
-            0
-        ]
+        updated_chroma
     );
     assert_eq!(*frame.rows.block.cfl_index(), [25_500, 13 + (15 << 7), 0]);
-    assert_eq!(
-        *frame.rows.block.cfl_sign(),
-        [
-            20_000,
-            21_000,
-            22_000,
-            23_000,
-            24_000,
-            25_000,
-            26_000,
-            11 + (12 << 7),
-            0
-        ]
-    );
+    assert_eq!(*frame.rows.block.cfl_sign(), updated_chroma);
     assert_eq!(
         frame.rows.block.cfl_alpha()[4],
         [

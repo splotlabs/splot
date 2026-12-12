@@ -698,7 +698,7 @@ fn embedded_and_extended_layer_planning_and_filtering() {
             DecodePlannedObuRole::UnselectedLayer,
         ]
     );
-    let filter = ActiveLayerFilter::new(
+    let filter = LayerDependencyFilter::new(
         TemporalLayerSelection::Target(TemporalLayerId::from_bits(1)),
         EmbeddedLayerSelection::Target(EmbeddedLayerId::from_bits(1)),
     );

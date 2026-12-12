@@ -15,122 +15,15 @@ use splot_core::headers::frame::{
 use splot_core::headers::sequence::parse_sequence_header;
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
-use splot_parallel::ThreadCount;
 use splot_recon::{BitDepth, PixelFormat};
 
 use crate::config::{Config, RateControlMode, TileLayout, scale_dimensions};
-use crate::encoder::{Encoder, FrameCoder};
-use crate::frame::SourceFrame;
-use crate::gop::{GopPlanner, GopStep};
-use crate::intra_frame::IntraFrameCoder;
+use crate::encoder::Encoder;
 use crate::preset::Preset;
 use crate::test_support::{
-    assert_same_samples, avm_decode_variable_sizes, avm_decoder, decode, raw_bytes,
+    EncodedRun, all_filters_config, assert_same_samples, avm_decode_variable_sizes, avm_decoder,
+    check_resize_threads, decode, encode_ippp_with_recon, encode_units, moving_frames,
 };
-
-fn moving_frames(config: &Config, count: usize) -> Vec<SourceFrame> {
-    let sizes = config.plane_sizes().unwrap();
-    let max_val = (1u32 << config.bit_depth.bits()) - 1;
-    let shift = config.bit_depth.bits() - 8;
-    (0..count)
-        .map(|f| {
-            let mut planes: [Vec<u16>; 3] = Default::default();
-            for (p, (out, &size)) in planes.iter_mut().zip(&sizes).enumerate() {
-                let (w, h) = (size.width(), size.height());
-                let mut data = Vec::with_capacity(w * h);
-                for y in 0..h {
-                    for x in 0..w {
-                        let sx = x.wrapping_add(f * 3) as u32;
-                        let sy = y.wrapping_add(f * 2) as u32;
-                        let wave =
-                            ((sx * 7 + sy * 11 + (sx ^ sy) * 3 + (p as u32) * 37) % 220) + 16;
-                        data.push(((wave << shift).min(max_val)) as u16);
-                    }
-                }
-                *out = data;
-            }
-            SourceFrame::new(config, f as u64, planes).unwrap()
-        })
-        .collect()
-}
-
-fn encode_units(config: &Config, frames: Vec<SourceFrame>) -> Vec<Vec<u8>> {
-    let mut encoder = Encoder::new(config.clone()).unwrap();
-    let mut units = Vec::new();
-    for frame in frames {
-        encoder.send_frame(frame).unwrap();
-        while let Some(pkt) = encoder.receive_packet().unwrap() {
-            units.push(pkt.data);
-        }
-    }
-    encoder.flush().unwrap();
-    while let Some(pkt) = encoder.receive_packet().unwrap() {
-        units.push(pkt.data);
-    }
-    units
-}
-
-struct EncodedBridgeRun {
-    units: Vec<Vec<u8>>,
-    recons: Vec<Vec<u8>>,
-    dims: Vec<(u32, u32)>,
-}
-
-fn encode_ippp_with_bridge_recon(
-    config: &Config,
-    frames: &[SourceFrame],
-    qp: u16,
-) -> EncodedBridgeRun {
-    let [normal, screen] = config.validated_presets(|_, _| {}).unwrap();
-    let mut coder =
-        IntraFrameCoder::from_presets(config, &normal, normal.screen_detect.then_some(&screen), 0)
-            .unwrap();
-    let mut planner = GopPlanner::new(config.keyint, 1);
-    let mut units = Vec::new();
-    let mut recons = Vec::new();
-    let mut dims = Vec::new();
-    for (idx, frame) in frames.iter().enumerate() {
-        let steps = planner.plan(1).unwrap();
-        let &[GopStep::Code(mut plan)] = steps.as_slice() else {
-            panic!("expected single IPPP code step");
-        };
-        let (width, height) = config
-            .scheduled_dimensions(idx as u64)
-            .unwrap_or((config.width, config.height));
-        let resized;
-        let coded_source = if (width, height) != (config.width, config.height) {
-            resized = frame.resized_to(width, height, config).unwrap();
-            &resized
-        } else {
-            frame
-        };
-        let mut tu = coder
-            .emit_bridges(&mut plan, FrameSize::new(width, height), 0)
-            .unwrap();
-        let mut coded = coder
-            .encode_wave(&[(coded_source, plan, qp)])
-            .unwrap()
-            .pop()
-            .unwrap();
-        coder.commit(&mut coded).unwrap();
-        tu.extend_from_slice(&coded.temporal_unit);
-        let [plane_y, plane_u, plane_v] = &coded.recon;
-        let recon_bytes = raw_bytes(
-            [plane_y.as_slice(), plane_u.as_slice(), plane_v.as_slice()]
-                .into_iter()
-                .filter(|p| !p.is_empty()),
-            config.bit_depth,
-        );
-        units.push(tu);
-        recons.push(recon_bytes);
-        dims.push((width, height));
-    }
-    EncodedBridgeRun {
-        units,
-        recons,
-        dims,
-    }
-}
 
 /// Parses every `OBU_BRIDGE_FRAME` and coded frame in an Annex B stream and
 /// returns `(bridge_sizes, coded_sizes)`.
@@ -232,27 +125,8 @@ fn all_filters_bridge_config(
     chroma: PixelFormat,
     schedule: Vec<u8>,
 ) -> Config {
-    let mut config = Config::new(width, height);
-    config.bit_depth = bit_depth;
-    config.chroma = chroma;
-    config.preset = Preset::new(9).unwrap();
-    config.rate_control = RateControlMode::ConstantQp { qp: 100 };
-    config.resize_schedule = schedule;
+    let mut config = all_filters_config(width, height, bit_depth, chroma, schedule);
     config.bridge_frames = true;
-    config.preset_overrides = vec![
-        ("mini_gop_size".to_owned(), "1".to_owned()),
-        ("bitrate_mini_gop_size".to_owned(), "1".to_owned()),
-        ("loop_filter_search".to_owned(), "1".to_owned()),
-        ("cdef_strengths".to_owned(), "2".to_owned()),
-        ("ccso_candidates".to_owned(), "1".to_owned()),
-        ("gdf_candidates".to_owned(), "1".to_owned()),
-        ("lr_unit_sizes".to_owned(), "1".to_owned()),
-        ("wiener_ns".to_owned(), "1".to_owned()),
-        ("wiener_ns_chroma".to_owned(), "1".to_owned()),
-        ("mv_prediction".to_owned(), "true".to_owned()),
-        ("compound_candidates".to_owned(), "2".to_owned()),
-        ("warp".to_owned(), "1".to_owned()),
-    ];
     config
 }
 
@@ -267,11 +141,11 @@ fn bridge_frames_step_down_over_2x_and_match_splot_decode_with_all_filters() {
         schedule.clone(),
     );
     let frames = moving_frames(&config, 5);
-    let EncodedBridgeRun {
+    let EncodedRun {
         units,
         recons,
         dims,
-    } = encode_ippp_with_bridge_recon(&config, &frames, 100);
+    } = encode_ippp_with_recon(&config, &frames, 100);
     let annexb: Vec<u8> = units.concat();
 
     let (bridges, coded) = parse_stream_headers(&annexb);
@@ -310,8 +184,7 @@ fn bridge_frames_10bit_and_444_over_256px_match_splot_decode() {
         let mut config = all_filters_bridge_config(272, 144, bit_depth, chroma, schedule);
         config.preset = Preset::new(8).unwrap();
         let frames = moving_frames(&config, 4);
-        let EncodedBridgeRun { units, recons, .. } =
-            encode_ippp_with_bridge_recon(&config, &frames, 110);
+        let EncodedRun { units, recons, .. } = encode_ippp_with_recon(&config, &frames, 110);
         let annexb: Vec<u8> = units.concat();
         let (bridges, coded) = parse_stream_headers(&annexb);
         assert!(!bridges.is_empty(), "{label} must emit bridge frames");
@@ -334,23 +207,8 @@ fn bridge_frames_is_byte_identical_across_1_2_and_8_threads_and_mini_gop() {
     base.resize_schedule = vec![8, 20, 24, 16, 8];
     base.bridge_frames = true;
 
-    let frames = moving_frames(&base, 6);
-    let mut outputs = Vec::new();
-    for threads in [1usize, 2, 8] {
-        let mut cfg = base.clone();
-        cfg.threads = ThreadCount::from(threads);
-        let annexb: Vec<u8> = encode_units(&cfg, frames.clone()).concat();
-        outputs.push(annexb);
-    }
-    assert_eq!(
-        outputs[0], outputs[1],
-        "1 vs 2 threads must be byte-identical"
-    );
-    assert_eq!(
-        outputs[0], outputs[2],
-        "1 vs 8 threads must be byte-identical"
-    );
-    let parsed = parse_annex_b_obus_partial(&outputs[0]);
+    let stream = check_resize_threads(&base);
+    let parsed = parse_annex_b_obus_partial(&stream);
     assert!(parsed.error.is_none());
     let bridge_count = parsed
         .obus
@@ -358,7 +216,7 @@ fn bridge_frames_is_byte_identical_across_1_2_and_8_threads_and_mini_gop() {
         .filter(|obu| obu.header.obu_type == ObuType::BridgeFrame)
         .count();
     assert!(bridge_count > 0, "mini-GOP stream must emit bridge frames");
-    let decoded = decode(&outputs[0]);
+    let decoded = decode(&stream);
     assert!(!decoded.is_empty());
 }
 
@@ -478,11 +336,11 @@ fn bridge_frames_matches_avm_decoder_bit_for_bit() {
         let count = schedule.len();
         let config = all_filters_bridge_config(w, h, bit_depth, chroma, schedule);
         let frames = moving_frames(&config, count);
-        let EncodedBridgeRun {
+        let EncodedRun {
             units,
             recons,
             dims,
-        } = encode_ippp_with_bridge_recon(&config, &frames, 100);
+        } = encode_ippp_with_recon(&config, &frames, 100);
         let annexb: Vec<u8> = units.concat();
         let (bridges, _) = parse_stream_headers(&annexb);
         assert!(!bridges.is_empty(), "{name} must emit bridge frames");

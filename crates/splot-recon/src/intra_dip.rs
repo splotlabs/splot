@@ -47,28 +47,6 @@ impl<'a, T: ReconSample> IntraDipEdges<'a, T> {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn predict_intra_dip_rect_into<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    dip_mode: usize,
-    dip_transpose: bool,
-    edges: IntraDipEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_dip_rect_into_with(
-        crate::test_backend(),
-        bit_depth,
-        size,
-        dip_mode,
-        dip_transpose,
-        edges,
-        output,
-        stride_samples,
-    )
-}
-
 /// Writes rectangular DIP intra prediction into caller storage using `backend`.
 #[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
@@ -421,7 +399,8 @@ mod tests {
                         for tr in [false, true] {
                             let st = w + 3;
                             let mut out = vec![sent; st * h];
-                            predict_intra_dip_rect_into(
+                            predict_intra_dip_rect_into_with(
+                                crate::test_backend(),
                                 bd,
                                 size,
                                 mode,
@@ -450,6 +429,7 @@ mod tests {
                 }
             }
         }
+        let backend = crate::test_backend();
         check::<u8>(BitDepth::Eight);
         check::<u16>(BitDepth::Ten);
 
@@ -467,7 +447,8 @@ mod tests {
                 let (fl, fa) = (ext(&left, ll), ext(&above, al));
                 for mode in [0, 3, 5] {
                     let (mut short, mut full) = (vec![0u8; w * h], vec![0u8; w * h]);
-                    predict_intra_dip_rect_into(
+                    predict_intra_dip_rect_into_with(
+                        backend,
                         BitDepth::Eight,
                         size,
                         mode,
@@ -477,7 +458,8 @@ mod tests {
                         w,
                     )
                     .unwrap();
-                    predict_intra_dip_rect_into(
+                    predict_intra_dip_rect_into_with(
+                        backend,
                         BitDepth::Eight,
                         size,
                         mode,
@@ -492,7 +474,8 @@ mod tests {
             }
         }
         assert_eq!(
-            predict_intra_dip_rect_into(
+            predict_intra_dip_rect_into_with(
+                backend,
                 BitDepth::Eight,
                 rs(3, 3),
                 DIP_MODE_COUNT,
@@ -506,7 +489,8 @@ mod tests {
             })
         );
         assert!(matches!(
-            predict_intra_dip_rect_into(
+            predict_intra_dip_rect_into_with(
+                backend,
                 BitDepth::Eight,
                 rs(3, 3),
                 0,

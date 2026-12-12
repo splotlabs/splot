@@ -156,23 +156,6 @@ impl PreparedWarpPrediction {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn predict_clipped_into<T: ReconSample>(
-        &self,
-        reference: &PlaneSlice<'_, T>,
-        [x, y, width, height]: [usize; 4],
-        output: &mut [T],
-        stride: usize,
-    ) -> Result<()> {
-        self.predict_clipped_into_with(
-            crate::test_backend(),
-            reference,
-            [x, y, width, height],
-            output,
-            stride,
-        )
-    }
-
     /// Predicts a compound `width` x `height` block into packed `output` (`width * height` samples) using `backend`.
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn predict_compound_into_with<T: ReconSample>(
@@ -527,24 +510,6 @@ const MAX_EXT_WARP_INTERMEDIATE_ROWS: usize = 64;
 #[must_use]
 pub fn warp_shear_is_valid(warp_params: [i32; 6]) -> bool {
     setup_shear(warp_params).is_ok()
-}
-
-#[cfg(test)]
-pub(crate) fn ext_warp_predict_unit<T: ReconSample>(
-    reference: &PlaneSlice<'_, T>,
-    params: &WarpPredictBlockParams,
-    i4: usize,
-    j4: usize,
-    is_compound: bool,
-) -> Result<[i32; 16]> {
-    ext_warp_predict_unit_with(
-        crate::test_backend(),
-        reference,
-        params,
-        i4,
-        j4,
-        is_compound,
-    )
 }
 
 /// Output destination for [`ext_warp_predict_block_with`].
@@ -925,23 +890,6 @@ fn ext_warp_predict_scaled<S: Simd, T: ReconSample>(
         }
         out
     }))
-}
-
-#[cfg(test)]
-pub(crate) fn warp_predict_block<T: ReconSample>(
-    reference: &PlaneSlice<'_, T>,
-    params: &WarpPredictBlockParams,
-    is_compound: bool,
-) -> Result<Vec<i32>> {
-    let mut output = [0i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE];
-    warp_predict_block_into_with(
-        crate::test_backend(),
-        reference,
-        params,
-        is_compound,
-        &mut output,
-    )?;
-    Ok(output.into())
 }
 
 /// Writes one AV2 § 7.13.3.19 block-warp prediction into `output` using `backend`.

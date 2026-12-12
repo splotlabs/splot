@@ -326,18 +326,6 @@ pub(super) type Plane<'a, 'b, P> = ([PlaneSlice<'b, P>; 2], &'a mut [P], usize);
 pub(super) type Written = [[u64; PROGRAM_CELLS / 64]; 2];
 pub(super) type Cell = ([u32; 2], [CellPlacement; 2]);
 
-#[cfg(test)]
-#[inline]
-pub(crate) fn subpel_compound_cells<T: ReconSample, O: ReconSample>(
-    planes: [Option<CellPlane<'_, '_, T, O>>; 2],
-    interp: InterpolationFilter,
-    size: usize,
-    cells: &mut CompoundCells,
-    clip: (i16, crate::format::BitDepth),
-) -> Written {
-    subpel_compound_cells_with(crate::test_backend(), planes, interp, size, cells, clip)
-}
-
 /// Runs a `CompoundCells` program of `size`-square cells into each plane using `backend`.
 #[doc(hidden)]
 #[inline]

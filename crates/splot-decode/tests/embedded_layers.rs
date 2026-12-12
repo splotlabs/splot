@@ -407,7 +407,7 @@ fn chunked_annex_b_streaming_and_thread_widths_match_batch() {
                 let mut chunked_raw = Vec::new();
                 context(1, 2)
                     .decode_raw_reader(
-                        ChunkedReader::new(fixture, chunk_size),
+                        ChunkedReader::new(fixture, &[chunk_size]),
                         options,
                         &mut chunked_raw,
                     )

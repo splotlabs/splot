@@ -124,7 +124,7 @@ pub(crate) fn collect_frames_from_plan<R: Send>(
             &session,
             OutputProgress::Buffered,
             |_| Ok(()),
-            |frame, _| {
+            |frame, _, _| {
                 collected.push(collect(frame)?);
                 Ok(())
             },
@@ -164,7 +164,7 @@ pub(crate) fn collect_bru_lr_audit(
                 &session,
                 OutputProgress::Buffered,
                 |_| Ok(()),
-                |frame, _| {
+                |frame, _, _| {
                     if let Some(header) = frame.ccso_header.as_ref() {
                         frames.push(BruLrAuditFrame {
                             header: Arc::clone(header),
@@ -186,18 +186,15 @@ pub(crate) fn emit_frames(
     options: &DecodeOptions,
     session: &DecodeSession,
     progress: OutputProgress,
-    preflight: impl FnOnce(Option<IvfHeader>) -> Result<()> + Send,
-    mut emit: impl FnMut(&PipelineFrame, PipelineDecodedFrame) -> Result<()> + Send,
+    mut preflight: impl FnMut(Option<IvfHeader>) -> Result<()>,
+    mut emit: impl FnMut(
+        &PipelineFrame,
+        PipelineDecodedFrame,
+        &Arc<splot_recon::PlanePool>,
+    ) -> Result<()>,
 ) -> Result<()> {
-    let mut preflight = Some(preflight);
-    let mut preflight = |header| match preflight.take() {
-        Some(preflight) => preflight(header),
-        None => Ok(()),
-    };
-    let pipeline_capacity = session
-        .frame_delay()
-        .min(NonZeroUsize::new(session.threads()).unwrap_or(NonZeroUsize::MIN));
-    let mut retained = session.take(pipeline_capacity);
+    let mut retained = session.take();
+    let pool = Arc::clone(retained.ring.planes());
     retained.begin();
     let decoded = drive_frames(
         source,
@@ -205,40 +202,15 @@ pub(crate) fn emit_frames(
         &mut retained,
         session,
         &mut preflight,
-        EmissionQueue::new(session, progress, &mut emit),
+        EmissionQueue::new(session, pool, progress, &mut emit),
     );
     session.keep(retained);
     decoded
 }
 
-pub(in crate::pipeline) trait FrameRetention {
-    fn retains(&self, frame_index: usize) -> bool;
-    fn forget(&mut self, frame_index: usize);
-}
-
-impl FrameRetention for XLayerTable {
-    fn retains(&self, frame_index: usize) -> bool {
-        XLayerTable::retains(self, frame_index)
-    }
-
-    fn forget(&mut self, frame_index: usize) {
-        XLayerTable::forget(self, frame_index);
-    }
-}
-
 fn reclaim_unowned_frames(
     frames: &mut FrameStore,
     xlayers: &mut XLayerTable,
-    emission: &EmissionQueue<'_>,
-    ring: &mut inflight::InflightRing,
-    retained_frame_bytes: &mut u64,
-) -> Result<()> {
-    reclaim_unowned_frames_with(frames, xlayers, emission, ring, retained_frame_bytes)
-}
-
-pub(in crate::pipeline) fn reclaim_unowned_frames_with(
-    frames: &mut FrameStore,
-    retention: &mut impl FrameRetention,
     emission: &EmissionQueue<'_>,
     ring: &mut inflight::InflightRing,
     retained_frame_bytes: &mut u64,
@@ -249,7 +221,7 @@ pub(in crate::pipeline) fn reclaim_unowned_frames_with(
             continue;
         };
         if !frame.frame.is_alias()
-            || retention.retains(frame_index)
+            || xlayers.retains(frame_index)
             || emission.holds(frame_index)
             || ring.holds(frame_index)
             || !frame.frame.is_terminal()
@@ -257,14 +229,14 @@ pub(in crate::pipeline) fn reclaim_unowned_frames_with(
             continue;
         }
         frames.entries[slot_index].frame = None;
-        retention.forget(frame_index);
+        xlayers.forget(frame_index);
     }
     for slot_index in 0..frames.entries.len() {
         let frame_index = frames.entries[slot_index].index;
         let Some(frame) = frames.entries[slot_index].frame.as_ref() else {
             continue;
         };
-        if retention.retains(frame_index)
+        if xlayers.retains(frame_index)
             || emission.holds(frame_index)
             || ring.holds(frame_index)
             || !frame.frame.is_terminal()
@@ -299,7 +271,7 @@ pub(in crate::pipeline) fn reclaim_unowned_frames_with(
                     "decode pipeline live-frame byte accounting underflowed",
                 )
             })?;
-        retention.forget(frame_index);
+        xlayers.forget(frame_index);
         frames.entries[slot_index].retired = Some(ring.keep_frame_planes(frame.frame));
     }
     Ok(())

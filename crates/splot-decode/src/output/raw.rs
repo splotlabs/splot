@@ -28,13 +28,13 @@ pub(crate) fn write_raw_stream_from_plan(
         session,
         progress,
         |_| Ok(()),
-        |output, frame| {
+        |output, frame, pool| {
             super::track_flat_output_xlayer(&mut seen_xlayer, output.extended_layer_id)?;
             match &frame {
                 PipelineDecodedFrame::Eight(f) => write_raw_frame(f.get(), writer)?,
                 PipelineDecodedFrame::Ten(f) => write_raw_frame(f.get(), writer)?,
             }
-            frame.recycle_display(output, options, session);
+            frame.recycle_display(output, options, pool);
             Ok(())
         },
     )
@@ -51,8 +51,8 @@ pub(crate) fn discard_raw_stream_from_plan(
         session,
         crate::pipeline::OutputProgress::Buffered,
         |_| Ok(()),
-        |output, frame| {
-            frame.recycle_display(output, options, session);
+        |output, frame, pool| {
+            frame.recycle_display(output, options, pool);
             Ok(())
         },
     )

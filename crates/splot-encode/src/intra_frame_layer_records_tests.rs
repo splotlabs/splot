@@ -4,6 +4,7 @@
 use super::*;
 use crate::Packet;
 use crate::test_support::avm_decode_with_args;
+use crate::test_support::{decode_local_op, frames_up_to, output_tlayers};
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
 use splot_core::headers::layer_config_record::{
@@ -12,55 +13,10 @@ use splot_core::headers::layer_config_record::{
 use splot_core::headers::operating_point_set::{OpsMlayerSource, parse_operating_point_set};
 use splot_core::headers::sequence::{LevelIdx, ProfileIdc, Tier, parse_sequence_header};
 use splot_core::obu::finish_obu_payload;
-use splot_core::types::{ExtendedLayerId, ObuType};
-use splot_decode::{DecodeContext, DecodeOptions, DecodeRuntimeConfig, OperatingPointSelection};
+use splot_core::types::ObuType;
 use splot_parallel::ThreadCount;
 
 const FRAMES: u32 = 26;
-
-const fn codes_frame(obu_type: ObuType) -> bool {
-    obu_type.is_tile_group() || obu_type.is_tip_frame() || obu_type.is_sef()
-}
-
-fn decode_operating_point(units: &[u8], op_index: u8) -> Vec<u8> {
-    let ctx = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1))).unwrap();
-    let selection = OperatingPointSelection::Local {
-        xlayer_id: ExtendedLayerId::from_bits(0),
-        ops_id: 0,
-        op_index,
-    };
-    let options = DecodeOptions::default().with_operating_point_selection(selection);
-    let mut out = Vec::new();
-    ctx.decode_raw_bytes(units, options, &mut out).unwrap();
-    out
-}
-
-fn output_tlayers(packets: &[Packet]) -> Vec<u8> {
-    let mut by_pts: Vec<(u64, u8)> = packets
-        .iter()
-        .map(|packet| {
-            let parsed = parse_annex_b_obus_partial(&packet.data);
-            let last = parsed
-                .obus
-                .iter()
-                .rfind(|obu| codes_frame(obu.header.obu_type))
-                .unwrap();
-            (packet.pts, last.header.temporal_layer_id.get())
-        })
-        .collect();
-    by_pts.sort_unstable();
-    by_pts.into_iter().map(|(_, tlayer)| tlayer).collect()
-}
-
-fn frames_up_to(expected: &[u8], tlayers: &[u8], n: u8) -> Vec<u8> {
-    let frame_bytes = expected.len() / tlayers.len();
-    expected
-        .chunks(frame_bytes)
-        .zip(tlayers)
-        .filter(|&(_, &tlayer)| tlayer <= n)
-        .flat_map(|(frame, _)| frame.iter().copied())
-        .collect()
-}
 
 fn assert_key_prefix_and_ptl(packets: &[Packet], mode: u8, max_tlayer_id: u8) {
     let mut key_count = 0usize;
@@ -207,7 +163,7 @@ fn layer_records_streams_decode_and_match_operating_points() {
             for n in 0..=max_tlayer {
                 let want = frames_up_to(&expected, &tlayers, n);
                 assert_same_samples(
-                    &decode_operating_point(&units, n),
+                    &decode_local_op(&units, n),
                     &want,
                     &format!("{chroma:?} {bit_depth:?} local:0:0:{n}"),
                 );
@@ -317,7 +273,7 @@ fn avm_decodes_layer_records_and_local_operating_points() {
             let tlayers = output_tlayers(&packets);
             for n in 0..=max_tlayer {
                 let want = frames_up_to(&expected, &tlayers, n);
-                let splot_out = decode_operating_point(&full, n);
+                let splot_out = decode_local_op(&full, n);
                 let arg = format!("--select-local-ops=0,0,{n}");
                 let avm_out = avm_decode_with_args(
                     &avmdec,

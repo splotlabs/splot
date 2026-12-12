@@ -3,16 +3,14 @@
 
 use super::*;
 use crate::Packet;
+use crate::test_support::{
+    codes_frame, decode_local_op, decode_with_options, frames_up_to, output_tlayers,
+};
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::types::{ObuType, TemporalLayerId};
 use splot_decode::TemporalLayerSelection;
 
 const FRAMES: u32 = 26;
-
-/// A tile group, TIP or show-existing frame OBU: an OBU that codes a frame.
-const fn codes_frame(obu_type: ObuType) -> bool {
-    obu_type.is_tile_group() || obu_type.is_tip_frame() || obu_type.is_sef()
-}
 
 /// `(chroma, bit depth, max_tlayer_id)`: mini-GOPs of 8 have depths 0..=3.
 const TLAYER_CASES: [(PixelFormat, BitDepth, u8); 3] = [
@@ -74,47 +72,12 @@ fn sub_bitstream(packets: &[Packet], n: u8) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// The temporal layer of each output frame in display order: the layer of the
-/// tile group or show-existing frame that outputs it, the last frame OBU of
-/// its packet.
-fn output_tlayers(packets: &[Packet]) -> Vec<u8> {
-    let mut by_pts: Vec<(u64, u8)> = packets
-        .iter()
-        .map(|packet| {
-            let parsed = parse_annex_b_obus_partial(&packet.data);
-            let last = parsed
-                .obus
-                .iter()
-                .rfind(|obu| codes_frame(obu.header.obu_type))
-                .unwrap();
-            (packet.pts, last.header.temporal_layer_id.get())
-        })
-        .collect();
-    by_pts.sort_unstable();
-    by_pts.into_iter().map(|(_, tlayer)| tlayer).collect()
-}
-
 /// The raw splot output of `units` that decodes temporal layers `selection`.
 fn decode_layers(units: &[u8], selection: TemporalLayerSelection) -> Vec<u8> {
-    let threads = splot_parallel::ThreadCount::from(1);
-    let ctx = splot_decode::DecodeContext::new(splot_decode::DecodeRuntimeConfig::new(threads));
-    let options = splot_decode::DecodeOptions::default().with_temporal_layer_selection(selection);
-    let mut out = Vec::new();
-    ctx.unwrap()
-        .decode_raw_bytes(units, options, &mut out)
-        .unwrap();
-    out
-}
-
-/// The frames of `expected` whose temporal layer is at most `n`.
-fn frames_up_to(expected: &[u8], tlayers: &[u8], n: u8) -> Vec<u8> {
-    let frame_bytes = expected.len() / tlayers.len();
-    expected
-        .chunks(frame_bytes)
-        .zip(tlayers)
-        .filter(|&(_, &tlayer)| tlayer <= n)
-        .flat_map(|(frame, _)| frame.iter().copied())
-        .collect()
+    decode_with_options(
+        units,
+        &splot_decode::DecodeOptions::default().with_temporal_layer_selection(selection),
+    )
 }
 
 /// With `max_tlayer_id` the frames code `obu_tlayer_id = min(depth,
@@ -357,22 +320,6 @@ fn explicit_tlayer_stream(
     config.frame_metadata.timecode = true;
     let (packets, expected) = carry::encoder_packets(&config, FRAMES, panning_frame);
     (config, packets, expected)
-}
-
-/// Decodes `units` with `local:0:0:op_index` operating point selection.
-fn decode_local_op(units: &[u8], op_index: u8) -> Vec<u8> {
-    let threads = splot_parallel::ThreadCount::from(1);
-    let ctx =
-        splot_decode::DecodeContext::new(splot_decode::DecodeRuntimeConfig::new(threads)).unwrap();
-    let selection = splot_decode::OperatingPointSelection::Local {
-        xlayer_id: splot_core::types::ExtendedLayerId::from_bits(0),
-        ops_id: 0,
-        op_index,
-    };
-    let options = splot_decode::DecodeOptions::default().with_operating_point_selection(selection);
-    let mut out = Vec::new();
-    ctx.decode_raw_bytes(units, options, &mut out).unwrap();
-    out
 }
 
 /// Asserts that every non-empty TU in every sub-bitstream `0..=max_tlayer_id`

@@ -4,11 +4,10 @@
 //! Frequency-domain Wiener pre-denoiser (`--denoise-noise-level 0..50`) and
 //! residual film grain coding stream tests.
 
+use super::grain_streams::{decode_pictures, encode_units, grain_updates};
 use super::*;
 use crate::config::FilmGrainBlockSize;
-use crate::encoder::{Encoder, Packet};
-use splot_core::types::ObuType;
-use splot_decode::{DataProps, Decoder, DecoderSettings, Picture, SendStatus};
+use splot_decode::Picture;
 use splot_recon::apply_film_grain;
 
 /// A textured scene with additive seeded noise of half-range `half_range` (on
@@ -62,67 +61,15 @@ fn noisy_scene_frame(config: &Config, seed: u32, half_range: i32, correlated: bo
     SourceFrame::new(config, u64::from(seed), planes).unwrap()
 }
 
-fn encode_packets(config: &Config, frames: Vec<SourceFrame>) -> Vec<Packet> {
-    let mut encoder = Encoder::new(config.clone()).unwrap();
-    for frame in frames {
-        encoder.send_frame(frame).unwrap();
-    }
-    encoder.flush().unwrap();
-    let mut packets = Vec::new();
-    while let Some(packet) = encoder.receive_packet().unwrap() {
-        packets.push(packet);
-    }
-    packets
-}
-
-fn encode_units(config: &Config, frames: Vec<SourceFrame>) -> Vec<Vec<u8>> {
-    encode_packets(config, frames)
+fn grain_models(units: &[Vec<u8>]) -> Vec<(u8, splot_core::headers::film_grain::FilmGrainModel)> {
+    grain_updates(units)
         .into_iter()
-        .map(|p| p.data)
+        .map(|(_, update)| (update.slot, update.model))
         .collect()
 }
 
-fn grain_models(units: &[Vec<u8>]) -> Vec<(u8, splot_core::headers::film_grain::FilmGrainModel)> {
-    use splot_core::bitio::BitReader;
-    use splot_core::headers::film_grain::parse_film_grain;
-    use splot_core::span::ByteOffset;
-
-    let bytes = units.concat();
-    let parsed = splot_core::annexb::parse_annex_b_obus_partial(&bytes);
-    assert!(parsed.error.is_none());
-    let mut models = Vec::new();
-    for obu in &parsed.obus {
-        if obu.header.obu_type == ObuType::FilmGrain {
-            let mut reader = BitReader::new(obu.payload, ByteOffset::new(0));
-            let fg = parse_film_grain(&mut reader).unwrap();
-            for update in fg.models {
-                models.push((update.slot, update.model));
-            }
-        }
-    }
-    models
-}
-
-fn decode_pictures(units: &[Vec<u8>], skip_grain: bool) -> Vec<Picture> {
-    let mut decoder =
-        Decoder::new(DecoderSettings::default().with_skip_film_grain(skip_grain)).unwrap();
-    let mut pictures = Vec::new();
-    for unit in units {
-        while decoder.send_data(unit, DataProps::default()).unwrap() == SendStatus::Full {
-            pictures.extend(core::iter::from_fn(|| decoder.get_picture().unwrap()));
-        }
-    }
-    decoder.drain();
-    pictures.extend(core::iter::from_fn(|| decoder.get_picture().unwrap()));
-    pictures
-}
-
 fn apply_and_pack(pictures: &[Picture]) -> Vec<u8> {
-    let applied: Vec<Picture> = pictures
-        .iter()
-        .map(|pic| pic.apply_film_grain().unwrap())
-        .collect();
-    grain_streams::picture_bytes(&applied)
+    grain_streams::picture_bytes(&grain_streams::with_grain(pictures))
 }
 
 /// Standalone `--denoise-noise-level 20` saves meaningful bits compared to
@@ -231,9 +178,7 @@ fn denoise_streams_save_bits_decode_to_recon_plus_grain_and_stay_thread_determin
         cfg.denoise_noise_level = 20;
         let units = encode_units(
             &cfg,
-            (0..4)
-                .map(|i| noisy_scene_frame(&cfg, 30 + i as u32, 9, false))
-                .collect(),
+            (0..4).map(|i| noisy_scene_frame(&cfg, 30 + i as u32, 9, false)),
         );
         assert!(
             !grain_models(&units).is_empty(),
@@ -256,9 +201,7 @@ fn denoise_combines_with_modes_slot_updates_and_single_picture() {
     modes_cfg.film_grain_overlap = true;
     let modes_units = encode_units(
         &modes_cfg,
-        (0..4)
-            .map(|i| noisy_scene_frame(&modes_cfg, 50 + i as u32, 8, false))
-            .collect(),
+        (0..4).map(|i| noisy_scene_frame(&modes_cfg, 50 + i as u32, 8, false)),
     );
     let models = grain_models(&modes_units);
     assert_eq!(models.len(), 1);
@@ -316,10 +259,7 @@ fn denoise_combines_with_modes_slot_updates_and_single_picture() {
     let mut still_cfg = config(128, 96, BitDepth::Eight, 8, 120);
     still_cfg.single_picture = true;
     still_cfg.denoise_noise_level = 20;
-    let noisy_still = encode_units(
-        &still_cfg,
-        vec![noisy_scene_frame(&still_cfg, 91, 9, false)],
-    );
+    let noisy_still = encode_units(&still_cfg, [noisy_scene_frame(&still_cfg, 91, 9, false)]);
     assert_eq!(grain_models(&noisy_still).len(), 1);
     assert_eq!(decode(&noisy_still.concat()).len(), 128 * 96 * 3 / 2);
 
@@ -329,7 +269,7 @@ fn denoise_combines_with_modes_slot_updates_and_single_picture() {
         vec![128u16; 64 * 48],
     ];
     let clean_frame = SourceFrame::new(&still_cfg, 0, flat_planes).unwrap();
-    let clean_still = encode_units(&still_cfg, vec![clean_frame]);
+    let clean_still = encode_units(&still_cfg, [clean_frame]);
     assert!(grain_models(&clean_still).is_empty());
     assert_eq!(decode(&clean_still.concat()).len(), 128 * 96 * 3 / 2);
 }

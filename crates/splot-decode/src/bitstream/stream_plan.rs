@@ -43,29 +43,18 @@ impl TemporalLayerSelection {
     pub const BASE_ONLY: Self = Self::Target(TemporalLayerId::BASE);
     pub(crate) const fn validate(self) -> Result<()> {
         match self {
-            Self::All => Ok(()),
-            Self::Target(target) => {
-                if target.get() > 3 {
-                    Err(DecodeError::InvalidTemporalSelection {
-                        reason: "temporal layer target must be within 0..=3",
-                    })
-                } else {
-                    Ok(())
-                }
+            Self::Target(target) if target.get() > 3 => {
+                Err(DecodeError::InvalidTemporalSelection {
+                    reason: "temporal layer target must be within 0..=3",
+                })
             }
-            Self::OutputMask(mask) => {
-                if mask == 0 {
-                    Err(DecodeError::InvalidTemporalSelection {
-                        reason: "temporal output mask must select at least one temporal layer",
-                    })
-                } else if mask > 0x0F {
-                    Err(DecodeError::InvalidTemporalSelection {
-                        reason: "temporal output mask must only set bits within 0..=3",
-                    })
-                } else {
-                    Ok(())
-                }
-            }
+            Self::OutputMask(0) => Err(DecodeError::InvalidTemporalSelection {
+                reason: "temporal output mask must select at least one temporal layer",
+            }),
+            Self::OutputMask(mask) if mask > 0x0F => Err(DecodeError::InvalidTemporalSelection {
+                reason: "temporal output mask must only set bits within 0..=3",
+            }),
+            _ => Ok(()),
         }
     }
     pub(crate) const fn requested_output_mask(self) -> u8 {
@@ -169,8 +158,6 @@ impl ExtendedLayerSelection {
 
 #[derive(Clone, Copy, Debug)]
 struct LayerDependencyFilter {
-    temporal: TemporalLayerSelection,
-    embedded: EmbeddedLayerSelection,
     max_mlayer_id: EmbeddedLayerId,
     mlayer_dependency_map: MLayerDependencyMap,
     max_tlayer_id: TemporalLayerId,
@@ -180,30 +167,21 @@ struct LayerDependencyFilter {
 }
 
 impl LayerDependencyFilter {
-    fn default_output_tlayer_masks(
-        temporal: TemporalLayerSelection,
-        embedded: EmbeddedLayerSelection,
-    ) -> [u8; 8] {
+    fn new(temporal: TemporalLayerSelection, embedded: EmbeddedLayerSelection) -> Self {
         let output_m_mask = embedded.requested_output_mask();
         let output_t_mask = temporal.requested_output_mask();
-        let mut masks = [0u8; 8];
-        for (m, slot) in masks.iter_mut().enumerate() {
-            if (output_m_mask & (1u8 << m)) != 0 {
-                *slot = output_t_mask;
+        let output_tlayer_masks = std::array::from_fn(|m| {
+            if output_m_mask & (1u8 << m) != 0 {
+                output_t_mask
+            } else {
+                0
             }
-        }
-        masks
-    }
-
-    fn new(temporal: TemporalLayerSelection, embedded: EmbeddedLayerSelection) -> Self {
+        });
         let max_mlayer_id = EmbeddedLayerId::from_bits(7);
         let max_tlayer_id = TemporalLayerId::from_bits(3);
         let mlayer_dependency_map = MLayerDependencyMap::default_for(max_mlayer_id);
         let tlayer_dependency_map = TLayerDependencyMap::default_for(max_tlayer_id, max_mlayer_id);
-        let output_tlayer_masks = Self::default_output_tlayer_masks(temporal, embedded);
         let mut filter = Self {
-            temporal,
-            embedded,
             max_mlayer_id,
             mlayer_dependency_map,
             max_tlayer_id,
@@ -217,11 +195,6 @@ impl LayerDependencyFilter {
 
     fn set_output_tlayer_masks(&mut self, masks: [u8; 8]) {
         self.output_tlayer_masks = masks;
-        self.recompute_masks();
-    }
-
-    fn reset_default_output_masks(&mut self) {
-        self.output_tlayer_masks = Self::default_output_tlayer_masks(self.temporal, self.embedded);
         self.recompute_masks();
     }
 
@@ -262,99 +235,90 @@ impl LayerDependencyFilter {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ActiveLayerFilter {
-    extended: ExtendedLayerSelection,
-    default_filter: LayerDependencyFilter,
+struct LayerFilters {
+    default: LayerDependencyFilter,
     first: Option<(ExtendedLayerId, LayerDependencyFilter)>,
     rest: Vec<(ExtendedLayerId, LayerDependencyFilter)>,
-    ops: Option<Box<OperatingPointTracker>>,
 }
 
-impl ActiveLayerFilter {
-    #[cfg(test)]
-    pub(crate) fn new(temporal: TemporalLayerSelection, embedded: EmbeddedLayerSelection) -> Self {
-        Self::new_with_selections(
-            temporal,
-            embedded,
-            ExtendedLayerSelection::All,
-            OperatingPointSelection::None,
-        )
+impl LayerFilters {
+    fn get(&self, xlayer: ExtendedLayerId) -> &LayerDependencyFilter {
+        self.first
+            .iter()
+            .chain(&self.rest)
+            .find(|(id, _)| *id == xlayer)
+            .map_or(&self.default, |(_, filter)| filter)
     }
 
-    fn new_with_selections(
-        temporal: TemporalLayerSelection,
-        embedded: EmbeddedLayerSelection,
-        extended: ExtendedLayerSelection,
-        operating_point: OperatingPointSelection,
-    ) -> Self {
-        Self {
-            extended,
-            default_filter: LayerDependencyFilter::new(temporal, embedded),
-            first: None,
-            rest: Vec::new(),
-            ops: (!operating_point.is_none())
-                .then(|| Box::new(OperatingPointTracker::from_valid_selection(operating_point))),
-        }
-    }
-    pub(crate) fn from_options(options: &DecodeOptions) -> Self {
-        Self::new_with_selections(
-            options.temporal_layer_selection(),
-            options.embedded_layer_selection(),
-            options.extended_layer_selection(),
-            options.operating_point_selection(),
-        )
-    }
-    pub(crate) const fn selection(&self) -> TemporalLayerSelection {
-        self.default_filter.temporal
-    }
-    pub(crate) const fn embedded_selection(&self) -> EmbeddedLayerSelection {
-        self.default_filter.embedded
-    }
-    pub(crate) const fn extended_selection(&self) -> ExtendedLayerSelection {
-        self.extended
-    }
-    pub(crate) const fn extended_filtering_disabled(&self) -> bool {
-        matches!(self.extended, ExtendedLayerSelection::All) && self.ops.is_none()
-    }
-    pub(crate) fn is_xlayer_selected(&self, xlayer: ExtendedLayerId) -> bool {
-        if let Some(ops) = &self.ops {
-            ops.is_xlayer_selected(xlayer)
-        } else {
-            self.extended.is_xlayer_selected(xlayer)
-        }
-    }
-
-    fn filter_for(&self, xlayer: ExtendedLayerId) -> &LayerDependencyFilter {
-        if let Some((first_id, filter)) = &self.first {
-            if *first_id == xlayer {
-                return filter;
-            }
-            if let Some((_, filter)) = self.rest.iter().find(|(id, _)| *id == xlayer) {
-                return filter;
-            }
-        }
-        &self.default_filter
-    }
-
-    fn filter_for_mut(&mut self, xlayer: ExtendedLayerId) -> &mut LayerDependencyFilter {
-        let default = self.default_filter;
-        let first = self.first.get_or_insert((xlayer, default));
+    fn get_or_insert(&mut self, xlayer: ExtendedLayerId) -> &mut LayerDependencyFilter {
+        let first = self.first.get_or_insert((xlayer, self.default));
         if first.0 == xlayer {
             return &mut first.1;
         }
         if let Some(index) = self.rest.iter().position(|(id, _)| *id == xlayer) {
             return &mut self.rest[index].1;
         }
-        self.rest.push((xlayer, default));
-        let len = self.rest.len();
-        &mut self.rest[len - 1].1
+        &mut self.rest.push_mut((xlayer, self.default)).1
     }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveLayerFilter {
+    selection: DecodeLayerSelection,
+    layers: LayerFilters,
+    ops: Option<Box<OperatingPointTracker>>,
+}
+
+impl ActiveLayerFilter {
+    pub(crate) fn from_options(options: &DecodeOptions) -> Self {
+        let temporal = options.temporal_layer_selection();
+        let embedded = options.embedded_layer_selection();
+        let operating_point = options.operating_point_selection();
+        Self {
+            selection: DecodeLayerSelection::BASE
+                .with_temporal_selection(temporal)
+                .with_embedded_selection(embedded)
+                .with_extended_selection(options.extended_layer_selection()),
+            layers: LayerFilters {
+                default: LayerDependencyFilter::new(temporal, embedded),
+                first: None,
+                rest: Vec::new(),
+            },
+            ops: (!operating_point.is_none())
+                .then(|| Box::new(OperatingPointTracker::from_valid_selection(operating_point))),
+        }
+    }
+
+    pub(crate) const fn extended_filtering_disabled(&self) -> bool {
+        matches!(
+            self.selection.extended_selection,
+            ExtendedLayerSelection::All
+        ) && self.ops.is_none()
+    }
+    pub(crate) fn is_xlayer_selected(&self, xlayer: ExtendedLayerId) -> bool {
+        if let Some(ops) = &self.ops {
+            ops.is_xlayer_selected(xlayer)
+        } else {
+            self.selection.extended_selection.is_xlayer_selected(xlayer)
+        }
+    }
+
     pub(crate) fn observe_envelope(&mut self, envelope: ObuEnvelope<'_>) -> Result<()> {
         if OperatingPointTracker::accepts(&envelope)
             && let Some(ops) = &mut self.ops
         {
             ops.apply_obu(envelope)?;
-            self.sync_ops_masks();
+            if let Some(entries) = ops.resolved_entries() {
+                for &(xlayer, masks) in entries {
+                    self.layers
+                        .get_or_insert(xlayer)
+                        .set_output_tlayer_masks(masks);
+                }
+            } else {
+                for (_, filter) in self.layers.first.iter_mut().chain(&mut self.layers.rest) {
+                    filter.set_output_tlayer_masks(self.layers.default.output_tlayer_masks);
+                }
+            }
             return Ok(());
         }
         if envelope.header.obu_type != ObuType::SequenceHeader
@@ -366,36 +330,19 @@ impl ActiveLayerFilter {
         }
         let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());
         if let Ok(general) = parse_sequence_header_general(&mut reader) {
-            self.filter_for_mut(envelope.header.extended_layer_id)
+            self.layers
+                .get_or_insert(envelope.header.extended_layer_id)
                 .apply_sequence_general(&general);
         }
         Ok(())
     }
 
-    fn sync_ops_masks(&mut self) {
-        let Some(ops) = self.ops.as_deref() else {
-            return;
-        };
-        if !ops.is_resolved() {
-            if let Some((_, filter)) = &mut self.first {
-                filter.reset_default_output_masks();
-            }
-            for (_, filter) in &mut self.rest {
-                filter.reset_default_output_masks();
-            }
-            return;
-        }
-        let entries: Vec<(ExtendedLayerId, [u8; 8])> = ops.resolved_entries().to_vec();
-        for (xlayer, masks) in entries {
-            self.filter_for_mut(xlayer).set_output_tlayer_masks(masks);
-        }
-    }
-    pub(crate) fn check_operating_point_for_frame(
-        &mut self,
+    fn check_operating_point_for_frame(
+        &self,
         xlayer: ExtendedLayerId,
         offset: ByteOffset,
     ) -> Result<()> {
-        let Some(ops) = &mut self.ops else {
+        let Some(ops) = &self.ops else {
             return Ok(());
         };
         if ops.should_fail_unavailable_frame(xlayer) {
@@ -417,44 +364,6 @@ impl ActiveLayerFilter {
         Ok(())
     }
 
-    #[cfg(test)]
-    const fn default_or_first(&self) -> &LayerDependencyFilter {
-        match &self.first {
-            Some((_, filter)) => filter,
-            None => &self.default_filter,
-        }
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn is_layer_selected(
-        &self,
-        mlayer: EmbeddedLayerId,
-        tlayer: TemporalLayerId,
-    ) -> bool {
-        self.default_or_first().is_layer_selected(mlayer, tlayer)
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn is_layer_output(
-        &self,
-        mlayer: EmbeddedLayerId,
-        tlayer: TemporalLayerId,
-    ) -> bool {
-        self.default_or_first().is_layer_output(mlayer, tlayer)
-    }
-
-    #[must_use]
-    pub(crate) fn is_layer_selected_for(
-        &self,
-        xlayer: ExtendedLayerId,
-        mlayer: EmbeddedLayerId,
-        tlayer: TemporalLayerId,
-    ) -> bool {
-        self.filter_for(xlayer).is_layer_selected(mlayer, tlayer)
-    }
-
     #[must_use]
     pub(crate) fn is_layer_output_for(
         &self,
@@ -462,7 +371,7 @@ impl ActiveLayerFilter {
         mlayer: EmbeddedLayerId,
         tlayer: TemporalLayerId,
     ) -> bool {
-        self.is_xlayer_selected(xlayer) && self.filter_for(xlayer).is_layer_output(mlayer, tlayer)
+        self.is_xlayer_selected(xlayer) && self.layers.get(xlayer).is_layer_output(mlayer, tlayer)
     }
 
     #[must_use]
@@ -477,15 +386,11 @@ impl ActiveLayerFilter {
         } else if !self.is_xlayer_selected(header.extended_layer_id) {
             return false;
         }
-        if header.obu_type.requires_base_temporal_and_embedded_layer() {
-            true
-        } else {
-            self.is_layer_selected_for(
-                header.extended_layer_id,
-                header.embedded_layer_id,
-                header.temporal_layer_id,
-            )
-        }
+        header.obu_type.requires_base_temporal_and_embedded_layer()
+            || self
+                .layers
+                .get(header.extended_layer_id)
+                .is_layer_selected(header.embedded_layer_id, header.temporal_layer_id)
     }
 }
 
@@ -1211,11 +1116,8 @@ impl PlanBuilder {
                 extended_layer_id: self
                     .first_selected_xlayer
                     .unwrap_or(DecodeLayerSelection::BASE.extended_layer_id),
-                ..DecodeLayerSelection::BASE
-            }
-            .with_temporal_selection(self.layer_filter.selection())
-            .with_embedded_selection(self.layer_filter.embedded_selection())
-            .with_extended_selection(self.layer_filter.extended_selection()),
+                ..self.layer_filter.selection
+            },
             input_len_bytes: self.input_len_bytes,
             obu_count: self.obus.len() as u64,
             obus: self.obus,
@@ -1285,18 +1187,7 @@ fn classify_obu(
     if is_coded_frame_obu(obu_type) {
         layer_filter.check_operating_point_for_frame(header.extended_layer_id, envelope.offset)?;
     }
-    if header.extended_layer_id != GLOBAL_XLAYER_ID
-        && !layer_filter.is_xlayer_selected(header.extended_layer_id)
-    {
-        return Ok(DecodePlannedObuRole::UnselectedLayer);
-    }
-    if !obu_type.requires_base_temporal_and_embedded_layer()
-        && !layer_filter.is_layer_selected_for(
-            header.extended_layer_id,
-            header.embedded_layer_id,
-            header.temporal_layer_id,
-        )
-    {
+    if !layer_filter.is_obu_selected(header) {
         return Ok(DecodePlannedObuRole::UnselectedLayer);
     }
     match header.obu_type {

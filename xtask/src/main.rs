@@ -1124,17 +1124,14 @@ fn verify_spec_mirror_dir(
 }
 
 fn check_dependency_direction(root: &Path) -> Result<()> {
-    let root_manifest = read_manifest(&root.join("Cargo.toml"))?;
-    let workspace_deps = workspace_dep_names(&root_manifest);
     let mut violations = Vec::new();
-    for member in workspace_members(root)? {
-        let manifest_path = root.join(&member).join("Cargo.toml");
-        let manifest = read_manifest(&manifest_path)?;
-        let name = manifest_package_name(&manifest)
-            .with_context(|| format!("{} has no [package].name", manifest_path.display()))?;
+    for krate in concurrency_policy::collect_crate_manifest_info(root)? {
+        let name = krate.name;
         let permitted = allowed_internal_deps(&name).unwrap_or(&[]);
-        for dependency in internal_deps(&manifest, &workspace_deps) {
-            if !permitted.contains(&dependency.as_str()) {
+        for dependency in krate.direct_deps {
+            if allowed_internal_deps(&dependency).is_some()
+                && !permitted.contains(&dependency.as_str())
+            {
                 violations.push(format!(
                     "{name} must not depend on internal crate {dependency}"
                 ));
@@ -1194,42 +1191,6 @@ fn allowed_internal_deps(name: &str) -> Option<&'static [&'static str]> {
         .map(|(_, deps)| *deps)
 }
 
-/// Returns `true` if `name` is one of this workspace's internal crates.
-fn is_internal_crate(name: &str) -> bool {
-    INTERNAL_DEP_RULES
-        .iter()
-        .any(|(crate_name, _)| *crate_name == name)
-}
-
-pub(crate) fn workspace_members(root: &Path) -> Result<Vec<String>> {
-    let manifest = read_manifest(&root.join("Cargo.toml"))?;
-    let members = manifest
-        .get("workspace")
-        .and_then(|workspace| workspace.get("members"))
-        .and_then(toml::Value::as_array)
-        .ok_or_else(|| anyhow!("workspace manifest has no members array"))?;
-    let mut out = Vec::new();
-    for value in members {
-        let member = value
-            .as_str()
-            .ok_or_else(|| anyhow!("workspace member is not a string"))?;
-        out.push(member.to_owned());
-    }
-    Ok(out)
-}
-
-pub(crate) fn read_manifest(path: &Path) -> Result<toml::Table> {
-    crate::util::load_toml(path)
-}
-
-fn manifest_package_name(manifest: &toml::Table) -> Option<String> {
-    manifest
-        .get("package")?
-        .get("name")?
-        .as_str()
-        .map(str::to_owned)
-}
-
 /// Maps each `[workspace.dependencies]` alias to the real crate name it resolves to (honoring a `package = "..."` rename), for resolving `x.workspace = true`.
 pub(crate) fn workspace_dep_names(root_manifest: &toml::Table) -> HashMap<String, String> {
     let mut map = HashMap::new();
@@ -1248,17 +1209,6 @@ pub(crate) fn workspace_dep_names(root_manifest: &toml::Table) -> HashMap<String
         }
     }
     map
-}
-
-fn internal_deps(manifest: &toml::Table, workspace_deps: &HashMap<String, String>) -> Vec<String> {
-    concurrency_policy::direct_dependency_names(
-        manifest,
-        workspace_deps,
-        &["dependencies", "dev-dependencies", "build-dependencies"],
-    )
-    .into_iter()
-    .filter(|name| is_internal_crate(name))
-    .collect()
 }
 
 /// Resolves a dependency's real crate name: a local `package = "..."` rename, then a workspace-inherited alias (`x.workspace = true`, resolved via the root `[workspace.dependencies]`), else the dependency key itself.

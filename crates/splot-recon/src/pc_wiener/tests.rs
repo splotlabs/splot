@@ -19,6 +19,7 @@ use oracle::{
 fn check_classify_and_filter<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
     const R_CLS: usize = PC_WIENER_CLASSIFY_READ_RADIUS;
     const R_FLT: usize = PC_WIENER_FILTER_TAP_RADIUS;
+    let backend = crate::test_backend();
     let mut cls_scratch = PcWienerClassifyScratch::default();
     let mut cls_sub = Vec::new();
     let base_q_idx = 128;
@@ -41,11 +42,13 @@ fn check_classify_and_filter<T: ReconSample + Eq + core::fmt::Debug>(depth: BitD
                 .map(|i| ((i + usize::from(kind)) & 1) as u8)
                 .collect();
             let origin = -(R_CLS as isize);
-            let sub = pc_wiener_classify_grid_padded_classes_into(
+            let checked = CheckedRows::new_with(backend, &rows, depth).unwrap();
+            let sub = pc_wiener_classify_grid_padded_classes_into_with(
+                backend,
                 &params,
                 cell_cols,
                 cell_rows,
-                (&rows, 0, origin, origin),
+                (checked, 0, origin, origin),
                 |run| {
                     let r = run.row.min(cell_rows + 3);
                     let c = run.col.min(cell_cols + 3);

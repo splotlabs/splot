@@ -113,6 +113,12 @@ pub(crate) struct GopFrame {
     pub(crate) switch: Option<SwitchKind>,
 }
 
+impl GopFrame {
+    fn first_refresh_slot(&self) -> Option<u32> {
+        (self.refresh_frame_flags != 0).then(|| self.refresh_frame_flags.trailing_zeros())
+    }
+}
+
 /// The OBU type of a switch frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SwitchKind {
@@ -573,22 +579,13 @@ impl GopPlanner {
             }
             self.cuts.retain(|&cut| cut > first);
             self.scheduled_key = first + self.keyint;
-            if self.repack_hidden() {
-                steps.push(self.code(first, FrameType::Key, false, 0, true)?);
-                self.pending_sef = Some(PendingSef {
-                    slot: 0,
-                    display_index: first,
-                    order_hint: None,
-                    leading: false,
-                });
-            } else {
-                let base = self.code(first, FrameType::Key, true, 0, false)?;
-                steps.push(base);
-                if self.embedded_layers > 1
-                    && let GopStep::Code(frame) = base
-                {
-                    steps.push(self.code_embedded_layer1(&frame)?);
-                }
+            let hidden = self.repack_hidden();
+            let base = self.code(first, FrameType::Key, !hidden, 0, hidden)?;
+            steps.push(GopStep::Code(base));
+            if hidden {
+                self.defer_hidden(0, first);
+            } else if self.embedded_layers > 1 {
+                steps.push(self.code_embedded_layer1(&base)?);
             }
             anchor = first;
         } else if self.switch_barrier_next() {
@@ -635,35 +632,18 @@ impl GopPlanner {
     fn place(&mut self, lo: u64, hi: u64, layer: u8, steps: &mut Vec<GopStep>) -> Result<()> {
         if hi - lo == 1 {
             if layer == 0 && self.repack_hidden() {
-                let step = self.code(hi, FrameType::Inter, false, 0, true)?;
-                let slot = match step {
-                    GopStep::Code(frame) if frame.refresh_frame_flags != 0 => {
-                        frame.refresh_frame_flags.trailing_zeros()
-                    }
-                    _ => {
-                        return Err(Error::Unsupported {
-                            what: "a layer-0 frame without a reference slot",
-                        });
-                    }
-                };
-                steps.push(step);
+                let slot =
+                    self.code_hidden_inter(hi, steps, "a layer-0 frame without a reference slot")?;
                 self.flush_pending_sef(steps);
-                self.pending_sef = Some(PendingSef {
-                    slot,
-                    display_index: hi,
-                    order_hint: None,
-                    leading: self.leading(hi),
-                });
+                self.defer_hidden(slot, hi);
                 return Ok(());
             }
             self.flush_pending_sef(steps);
             let keep_slot = hi + 1 == self.last_display;
             let base = self.code(hi, FrameType::Inter, true, layer, keep_slot)?;
-            steps.push(base);
-            if self.embedded_layers > 1
-                && let GopStep::Code(frame) = base
-            {
-                steps.push(self.code_embedded_layer1(&frame)?);
+            steps.push(GopStep::Code(base));
+            if self.embedded_layers > 1 {
+                steps.push(self.code_embedded_layer1(&base)?);
             }
             return Ok(());
         }
@@ -672,43 +652,74 @@ impl GopPlanner {
         } else {
             FrameType::Inter
         };
-        steps.push(self.code(hi, frame_type, false, layer, true)?);
+        let frame = self.code(hi, frame_type, false, layer, true)?;
+        steps.push(GopStep::Code(frame));
         self.fill(lo, hi, layer + 1, steps)?;
         self.flush_pending_sef(steps);
-        let slot = self
-            .slots
+        let slot = self.hidden_slot(hi)?;
+        if self.repack_hidden() {
+            self.defer_hidden(slot, hi);
+        } else {
+            self.show_hidden(slot, hi, true, steps);
+        }
+        Ok(())
+    }
+
+    fn code_hidden_inter(
+        &mut self,
+        display: u64,
+        steps: &mut Vec<GopStep>,
+        missing_slot: &'static str,
+    ) -> Result<u32> {
+        let frame = self.code(display, FrameType::Inter, false, 0, true)?;
+        let slot = frame
+            .first_refresh_slot()
+            .ok_or(Error::Unsupported { what: missing_slot })?;
+        steps.push(GopStep::Code(frame));
+        Ok(slot)
+    }
+
+    fn hidden_slot(&self, display: u64) -> Result<u32> {
+        self.slots
             .iter()
-            .enumerate()
-            .find_map(|(slot, held)| {
-                held.filter(|held| held.display_index == hi && held.awaiting_show)
-                    .map(|_| slot as u32)
+            .position(|held| {
+                held.is_some_and(|held| held.display_index == display && held.awaiting_show)
             })
+            .map(|slot| slot as u32)
             .ok_or(Error::Unsupported {
                 what: "a show-existing frame of an evicted frame",
-            })?;
-        if self.repack_hidden() {
-            self.pending_sef = Some(PendingSef {
-                slot,
-                display_index: hi,
-                order_hint: None,
-                leading: self.leading(hi),
-            });
-            return Ok(());
-        }
+            })
+    }
+
+    fn defer_hidden(&mut self, slot: u32, display_index: u64) {
+        self.pending_sef = Some(PendingSef {
+            slot,
+            display_index,
+            order_hint: None,
+            leading: self.leading(display_index),
+        });
+    }
+
+    fn show_hidden(
+        &mut self,
+        slot: u32,
+        display_index: u64,
+        opens_temporal_unit: bool,
+        steps: &mut Vec<GopStep>,
+    ) {
         if let Some(held) = self.slots[slot as usize].as_mut() {
             held.awaiting_show = false;
         }
         if !self.implicit_output {
             steps.push(GopStep::ShowExisting {
                 slot,
-                display_index: hi,
+                display_index,
                 order_hint: None,
-                leading: self.leading(hi),
-                opens_temporal_unit: true,
+                leading: self.leading(display_index),
+                opens_temporal_unit,
             });
         }
         self.after_output = true;
-        Ok(())
     }
 
     /// Codes the frames between the coded frames `lo` and `hi` from `layer` on.
@@ -728,7 +739,7 @@ impl GopPlanner {
         show_frame: bool,
         layer: u8,
         keep_slot: bool,
-    ) -> Result<GopStep> {
+    ) -> Result<GopFrame> {
         let open_loop = self.open_loop_display == Some(display_index);
         let switch = (frame_type == FrameType::Inter && layer == 0)
             .then(|| core::mem::take(&mut self.switch_next))
@@ -816,7 +827,7 @@ impl GopPlanner {
         };
         self.next_frame += 1;
         self.after_output = closes_temporal_unit;
-        Ok(GopStep::Code(frame))
+        Ok(frame)
     }
 
     /// Codes the embedded quality refinement layer (`obu_mlayer_id = 1`) for
@@ -841,9 +852,7 @@ impl GopPlanner {
             })
             .min()
             .map(|(_, index)| index)
-            .or_else(|| {
-                (base.refresh_frame_flags != 0).then(|| base.refresh_frame_flags.trailing_zeros())
-            });
+            .or_else(|| base.first_refresh_slot());
         self.slots[slot] = Some(Slot {
             display_index: base.display_index,
             layer: 0,
@@ -881,7 +890,7 @@ impl GopPlanner {
     /// it refreshes stays valid (§ 7.23).
     #[cold]
     #[inline(never)]
-    fn code_ras(&mut self, display_index: u64, show_frame: bool) -> Result<GopStep> {
+    fn code_ras(&mut self, display_index: u64, show_frame: bool) -> Result<GopFrame> {
         let key_slot = self.key_slot().ok_or(Error::Unsupported {
             what: "a RAS frame without its key frame",
         })?;
@@ -925,7 +934,7 @@ impl GopPlanner {
         };
         self.next_frame += 1;
         self.after_output = show_frame || self.implicit_output;
-        Ok(GopStep::Code(frame))
+        Ok(frame)
     }
 
     /// Makes every held slot a restricted reference before the restricted

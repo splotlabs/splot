@@ -83,41 +83,34 @@ fn frame_decode_geometry_maps_impossible_inputs_to_typed_state_errors() {
 
 #[test]
 fn inter_frame_validation_requires_compound_tool_facts() {
-    {
-        let run = || -> Result<()> {
-            let (mut sequence, mut core, _) =
-                parse_inter_core_for_validation(TWO_FRAME_INTER_FIXTURE)?;
-            core.inter
-                .as_mut()
-                .expect("fixture inter core has control region")
-                .opfl_refine_type = None;
-            let error = super::super::validate_inter_frame_core(&core, &sequence)
-                .expect_err("missing optical-flow refinement type must stay fail-closed");
-            assert!(matches!(
-                error,
-                DecodeError::HeaderState {
-                    source: DecodeHeaderStateError::IncompleteInterFrameTools
-                }
-            ));
+    let (mut sequence, mut core, _) =
+        parse_inter_core_for_validation(TWO_FRAME_INTER_FIXTURE).expect("inter core");
+    core.inter
+        .as_mut()
+        .expect("fixture inter core has control region")
+        .opfl_refine_type = None;
+    let error = super::super::validate_inter_frame_core(&core, &sequence)
+        .expect_err("missing optical-flow refinement type must stay fail-closed");
+    assert!(matches!(
+        error,
+        DecodeError::HeaderState {
+            source: DecodeHeaderStateError::IncompleteInterFrameTools
+        }
+    ));
 
-            core.inter
-                .as_mut()
-                .expect("fixture inter core has control region")
-                .opfl_refine_type = Some(0);
-            sequence.inter = None;
-            let error = super::super::validate_inter_frame_core(&core, &sequence)
-                .expect_err("missing sequence inter tools must stay fail-closed");
-            assert!(matches!(
-                error,
-                DecodeError::HeaderState {
-                    source: DecodeHeaderStateError::IncompleteInterFrameTools
-                }
-            ));
-            Ok(())
-        };
-        run()
-    }
-    .unwrap();
+    core.inter
+        .as_mut()
+        .expect("fixture inter core has control region")
+        .opfl_refine_type = Some(0);
+    sequence.inter = None;
+    let error = super::super::validate_inter_frame_core(&core, &sequence)
+        .expect_err("missing sequence inter tools must stay fail-closed");
+    assert!(matches!(
+        error,
+        DecodeError::HeaderState {
+            source: DecodeHeaderStateError::IncompleteInterFrameTools
+        }
+    ));
 }
 
 #[test]
@@ -1670,6 +1663,33 @@ pub(super) fn repack_frame_obu(
     out
 }
 
+pub(super) fn assert_truncated_bru_payload(fixture: &[u8], kind: &str) {
+    let truncated = repack_frame_obu(fixture, 3, |payload| payload[..payload.len() / 2].to_vec());
+    let err = crate::pipeline::decode_frames_from_plan(&truncated, &DecodeOptions::default())
+        .err()
+        .unwrap_or_else(|| panic!("truncated {kind} tile payload must fail"));
+    assert!(
+        matches!(err, DecodeError::MalformedSource { .. }),
+        "expected MalformedSource for truncated {kind} tile payload, got {err}"
+    );
+}
+
+pub(super) fn assert_corrupt_bru_payload(fixture: &[u8], kind: &str) {
+    let flipped = repack_frame_obu(fixture, 3, |payload| {
+        let mut copy = payload.to_vec();
+        let last = copy.len() - 1;
+        copy[last] ^= 0xFF;
+        if last > 2 {
+            copy[last - 2] ^= 0x5A;
+        }
+        copy
+    });
+    assert!(
+        crate::pipeline::decode_frames_from_plan(&flipped, &DecodeOptions::default()).is_err(),
+        "corrupted {kind} tile payload must fail closed without panicking"
+    );
+}
+
 fn inspect_bru_refresh_fixture(
     bytes: &[u8],
     expected_frames: usize,
@@ -2374,27 +2394,7 @@ fn bru_lr_corrupt_and_truncated_tile_payloads_fail_closed() {
         )
         .as_slice(),
     ] {
-        let truncated =
-            repack_frame_obu(fixture, 3, |payload| payload[..payload.len() / 2].to_vec());
-        let err = crate::pipeline::decode_frames_from_plan(&truncated, &DecodeOptions::default())
-            .expect_err("truncated BRU+LR tile payload must fail");
-        assert!(
-            matches!(err, DecodeError::MalformedSource { .. }),
-            "expected MalformedSource for truncated BRU+LR tile payload, got {err}"
-        );
-
-        let flipped = repack_frame_obu(fixture, 3, |payload| {
-            let mut copy = payload.to_vec();
-            let last = copy.len() - 1;
-            copy[last] ^= 0xFF;
-            if last > 2 {
-                copy[last - 2] ^= 0x5A;
-            }
-            copy
-        });
-        assert!(
-            crate::pipeline::decode_frames_from_plan(&flipped, &DecodeOptions::default()).is_err(),
-            "corrupted BRU+LR tile payload must fail closed without panicking"
-        );
+        assert_truncated_bru_payload(fixture, "BRU+LR");
+        assert_corrupt_bru_payload(fixture, "BRU+LR");
     }
 }

@@ -113,24 +113,9 @@ impl GopPlanner {
         if self.switch_kind == SwitchKind::Restricted {
             self.restrict(anchor);
         }
-        let step = self.code(first, FrameType::Inter, false, 0, true)?;
-        let slot = match step {
-            GopStep::Code(frame) if frame.refresh_frame_flags != 0 => {
-                frame.refresh_frame_flags.trailing_zeros()
-            }
-            _ => {
-                return Err(Error::Unsupported {
-                    what: "a switch frame without a reference slot",
-                });
-            }
-        };
-        steps.push(step);
-        self.pending_sef = Some(PendingSef {
-            slot,
-            display_index: first,
-            order_hint: None,
-            leading: false,
-        });
+        let slot =
+            self.code_hidden_inter(first, steps, "a switch frame without a reference slot")?;
+        self.defer_hidden(slot, first);
         Ok(())
     }
 
@@ -229,28 +214,8 @@ impl GopPlanner {
             .ok_or(Error::Unsupported {
                 what: "a repeat without a coded frame",
             })?;
-        self.after_output = true;
         self.next_display = first + 1;
-        let order_hint = Some((first - self.hint_base) as u32);
-        if self.repack_hidden() {
-            if let Some(held) = self.slots[slot as usize].as_mut() {
-                held.awaiting_show = true;
-            }
-            self.pending_sef = Some(PendingSef {
-                slot,
-                display_index: first,
-                order_hint,
-                leading: false,
-            });
-        } else {
-            steps.push(GopStep::ShowExisting {
-                slot,
-                display_index: first,
-                order_hint,
-                leading: false,
-                opens_temporal_unit: true,
-            });
-        }
+        self.emit_repeats(slot, first..self.next_display, &mut steps);
         Ok(steps)
     }
 
@@ -292,54 +257,26 @@ impl GopPlanner {
         let has_repeats = display + 1 < next_coded;
         if hi - lo == 1 {
             if layer == 0 && self.repack_hidden() {
-                let step = self.code(display, FrameType::Inter, false, 0, true)?;
-                let slot = match step {
-                    GopStep::Code(frame) if frame.refresh_frame_flags != 0 => {
-                        frame.refresh_frame_flags.trailing_zeros()
-                    }
-                    _ => {
-                        return Err(Error::Unsupported {
-                            what: "a layer-0 frame without a reference slot",
-                        });
-                    }
-                };
-                steps.push(step);
+                let slot = self.code_hidden_inter(
+                    display,
+                    steps,
+                    "a layer-0 frame without a reference slot",
+                )?;
                 self.flush_pending_sef(steps);
                 if has_repeats {
-                    if let Some(held) = self.slots[slot as usize].as_mut() {
-                        held.awaiting_show = false;
-                    }
-                    steps.push(GopStep::ShowExisting {
-                        slot,
-                        display_index: display,
-                        order_hint: None,
-                        leading: self.leading(display),
-                        opens_temporal_unit: true,
-                    });
-                    self.after_output = true;
+                    self.show_hidden(slot, display, true, steps);
                     self.emit_repeats(slot, (display + 1)..next_coded, steps);
                 } else {
-                    self.pending_sef = Some(PendingSef {
-                        slot,
-                        display_index: display,
-                        order_hint: None,
-                        leading: self.leading(display),
-                    });
+                    self.defer_hidden(slot, display);
                 }
                 return Ok(());
             }
             self.flush_pending_sef(steps);
             let keep_slot = hi + 1 == coded.len() || has_repeats;
-            let step = self.code(display, FrameType::Inter, true, layer, keep_slot)?;
-            let slot = match step {
-                GopStep::Code(frame) if frame.refresh_frame_flags != 0 => {
-                    Some(frame.refresh_frame_flags.trailing_zeros())
-                }
-                _ => None,
-            };
-            steps.push(step);
+            let frame = self.code(display, FrameType::Inter, true, layer, keep_slot)?;
+            steps.push(GopStep::Code(frame));
             if has_repeats {
-                let slot = slot.ok_or(Error::Unsupported {
+                let slot = frame.first_refresh_slot().ok_or(Error::Unsupported {
                     what: "a repeat of a frame without a reference slot",
                 })?;
                 self.emit_repeats(slot, (display + 1)..next_coded, steps);
@@ -351,42 +288,16 @@ impl GopPlanner {
         } else {
             FrameType::Inter
         };
-        steps.push(self.code(display, frame_type, false, layer, true)?);
+        let frame = self.code(display, frame_type, false, layer, true)?;
+        steps.push(GopStep::Code(frame));
         self.fill_coded(coded, last, lo, hi, layer + 1, steps)?;
         self.flush_pending_sef(steps);
-        let slot = self
-            .slots
-            .iter()
-            .enumerate()
-            .find_map(|(slot, held)| {
-                held.filter(|held| held.display_index == display && held.awaiting_show)
-                    .map(|_| slot as u32)
-            })
-            .ok_or(Error::Unsupported {
-                what: "a show-existing frame of an evicted frame",
-            })?;
+        let slot = self.hidden_slot(display)?;
         if self.repack_hidden() && !has_repeats {
-            self.pending_sef = Some(PendingSef {
-                slot,
-                display_index: display,
-                order_hint: None,
-                leading: self.leading(display),
-            });
+            self.defer_hidden(slot, display);
             return Ok(());
         }
-        if let Some(held) = self.slots[slot as usize].as_mut() {
-            held.awaiting_show = false;
-        }
-        if !self.implicit_output {
-            steps.push(GopStep::ShowExisting {
-                slot,
-                display_index: display,
-                order_hint: None,
-                leading: self.leading(display),
-                opens_temporal_unit: self.after_output,
-            });
-        }
-        self.after_output = true;
+        self.show_hidden(slot, display, self.after_output, steps);
         if has_repeats {
             self.emit_repeats(slot, (display + 1)..next_coded, steps);
         }

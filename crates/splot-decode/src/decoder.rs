@@ -30,9 +30,7 @@ use crate::bitstream::byte_stream::{SourceUnit, UnitBytes, UnitSource, fill_buff
 use crate::block_evidence::{BlockEvidenceCapture, BlockEvidenceRequest, BlockEvidenceState};
 use crate::error::{DecodeError, DecoderStateError, Result};
 use crate::pipeline::frame_store::{CodedFrameObserver, DecodeObserver};
-use crate::pipeline::{
-    ActiveFilmGrain, DecodeSession, PipelineDecodedFrame as Samples, PipelineFrame,
-};
+use crate::pipeline::{ActiveFilmGrain, DecodeSession, PipelineDecodedFrame, PipelineFrame};
 use crate::{
     DecodeLimitName, DecodeLimits, DecodeOptions, EmbeddedLayerId, EmbeddedLayerSelection,
     ExtendedLayerId, ExtendedLayerSelection, OperatingPointSelection, TemporalLayerSelection,
@@ -242,14 +240,14 @@ pub enum FilmGrainState {
 /// A decoded picture.
 #[derive(Debug)]
 pub struct Picture {
-    samples: Option<Samples>,
+    samples: Option<PipelineDecodedFrame>,
     info: DecodedFrameInfo,
     props: DataProps,
     provenance: PictureProvenance,
     content_interpretation: Option<ContentInterpretation>,
     metadata: Option<Arc<[MetadataUnit]>>,
     atlas: Vec<crate::AtlasAssociation>,
-    pool: Option<Arc<PlanePool>>,
+    pool: Arc<PlanePool>,
     has_film_grain: bool,
     /// The grain the stream signals for this picture and the samples lack.
     pending_grain: Option<ActiveFilmGrain>,
@@ -260,7 +258,7 @@ pub struct Picture {
     backend: SimdBackend,
 }
 
-impl Samples {
+impl PipelineDecodedFrame {
     fn info(&self) -> DecodedFrameInfo {
         match self {
             Self::Eight(frame) => frame.info(),
@@ -300,12 +298,11 @@ pub enum PictureSamples<'a> {
 impl Picture {
     fn new(
         frame: &PipelineFrame,
-        samples: Samples,
-        session: &DecodeSession,
+        samples: PipelineDecodedFrame,
+        backend: SimdBackend,
+        pool: &Arc<PlanePool>,
         options: &DecodeOptions,
     ) -> Self {
-        let backend = session.backend().backend();
-        let pool = session.planes();
         let grain = frame.output_grain(options);
         let metadata = &frame.output_effects.metadata;
         Self {
@@ -324,7 +321,7 @@ impl Picture {
             content_interpretation: frame.output_effects.content_interpretation,
             atlas: frame.output_effects.atlas.clone(),
             metadata: (!metadata.is_empty()).then(|| Arc::from(metadata.as_slice())),
-            pool,
+            pool: Arc::clone(pool),
             has_film_grain: frame.display_grain.is_some(),
             pending_grain: match grain {
                 Some(_) => None,
@@ -353,16 +350,12 @@ impl Picture {
         let samples = self
             .samples
             .as_ref()
-            .map(|s| {
-                s.apply_grain(
-                    self.backend,
-                    self.pending_grain.as_ref(),
-                    self.pool.as_ref(),
-                )
-            })
+            .map(|s| s.apply_grain(self.backend, self.pending_grain.as_ref(), &self.pool))
             .transpose()?;
         Ok(Self {
-            info: samples.as_ref().map_or(self.info, Samples::info),
+            info: samples
+                .as_ref()
+                .map_or(self.info, PipelineDecodedFrame::info),
             samples,
             props: self.props,
             provenance: self.provenance,
@@ -410,8 +403,8 @@ impl Picture {
     #[must_use]
     pub fn decoded_frame(&self) -> Option<PictureFrame<'_>> {
         Some(match self.samples.as_ref()? {
-            Samples::Eight(frame) => PictureFrame::Eight(frame.get()),
-            Samples::Ten(frame) => PictureFrame::Ten(frame.get()),
+            PipelineDecodedFrame::Eight(frame) => PictureFrame::Eight(frame.get()),
+            PipelineDecodedFrame::Ten(frame) => PictureFrame::Ten(frame.get()),
         })
     }
 
@@ -419,8 +412,12 @@ impl Picture {
     #[must_use]
     pub fn plane(&self, plane: PlaneId) -> Option<PictureSamples<'_>> {
         Some(match self.samples.as_ref()? {
-            Samples::Eight(frame) => PictureSamples::Eight(frame.plane(plane)?.as_plane_ref()),
-            Samples::Ten(frame) => PictureSamples::Ten(frame.plane(plane)?.as_plane_ref()),
+            PipelineDecodedFrame::Eight(frame) => {
+                PictureSamples::Eight(frame.plane(plane)?.as_plane_ref())
+            }
+            PipelineDecodedFrame::Ten(frame) => {
+                PictureSamples::Ten(frame.plane(plane)?.as_plane_ref())
+            }
         })
     }
 
@@ -439,10 +436,10 @@ impl Picture {
 
 impl Drop for Picture {
     fn drop(&mut self) {
-        let (Some(samples), Some(pool)) = (self.samples.take(), self.pool.as_ref()) else {
+        let Some(samples) = self.samples.take() else {
             return;
         };
-        samples.recycle(pool);
+        samples.recycle(&self.pool);
     }
 }
 
@@ -620,10 +617,14 @@ fn run_driver_session(launch: DriverLaunch) {
             &session,
             crate::pipeline::OutputProgress::Buffered,
             |_| Ok(()),
-            |frame, samples| {
-                guard
-                    .0
-                    .push_picture(Picture::new(frame, samples, &session, &options));
+            |frame, samples, pool| {
+                guard.0.push_picture(Picture::new(
+                    frame,
+                    samples,
+                    session.backend().backend(),
+                    pool,
+                    &options,
+                ));
                 Ok(())
             },
         );

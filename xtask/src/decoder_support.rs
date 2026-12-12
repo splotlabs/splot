@@ -12,14 +12,16 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail};
+#[cfg(test)]
+use anyhow::Context as _;
+use anyhow::{Result, bail};
 use serde::Deserialize;
 
 #[cfg(test)]
 use crate::util::temp_root;
 use crate::util::{
     count_by, is_valid_feature_id, is_windows_absolute_path, load_toml, md_escape,
-    md_list_cell as list_cell, tokenized,
+    md_list_cell as list_cell, write_report,
 };
 
 /// Repo-relative path of the canonical decoder support matrix.
@@ -64,32 +66,20 @@ pub(crate) fn run_decoder_support(
     format: DecoderSupportFormat,
     output: Option<PathBuf>,
 ) -> Result<()> {
-    let matrix = load_matrix(root)?;
-    let checked = validate_matrix(matrix)?;
+    let checked = load_matrix(root)?;
     let rendered = match format {
         DecoderSupportFormat::Markdown => render_markdown(&checked),
     };
-    if let Some(path) = output {
-        std::fs::write(&path, &rendered)
-            .with_context(|| format!("failed to write {}", path.display()))?;
-        eprintln!(
-            "decoder-support: wrote {} row(s) to {}",
-            checked.rows.len(),
-            path.display()
-        );
-    } else {
-        print!("{rendered}");
-        if !rendered.ends_with('\n') {
-            println!();
-        }
-    }
-    Ok(())
+    write_report(
+        &rendered,
+        output,
+        format_args!("decoder-support: wrote {} row(s) to", checked.rows.len()),
+    )
 }
 
 /// Implements `cargo xtask check-decoder-support`.
 pub(crate) fn run_check_decoder_support(root: &Path) -> Result<()> {
-    let matrix = load_matrix(root)?;
-    let checked = validate_matrix(matrix)?;
+    let checked = load_matrix(root)?;
     eprintln!(
         "check-decoder-support: ok ({} row(s); {STATUS_DOC_PATH} is generated on demand)",
         checked.rows.len()
@@ -146,8 +136,8 @@ struct CheckedRow {
     reference_evidence: Vec<String>,
 }
 
-fn load_matrix(root: &Path) -> Result<Matrix> {
-    load_toml(&root.join(MATRIX_PATH))
+fn load_matrix(root: &Path) -> Result<CheckedMatrix> {
+    validate_matrix(load_toml(&root.join(MATRIX_PATH))?)
 }
 
 #[cfg(test)]
@@ -523,41 +513,29 @@ fn mentions_external_decoder(value: &str) -> bool {
         .any(|token| lower.contains(token))
 }
 
-fn reference_decoder_path(value: &str) -> Option<String> {
-    path_fragments(value).into_iter().find(|fragment| {
-        let lower = fragment.to_ascii_lowercase();
-        looks_absolute_path(fragment)
-            && EXTERNAL_DECODER_TOKENS
-                .iter()
-                .any(|decoder| lower.contains(decoder))
-    })
-}
-
-fn local_absolute_path(value: &str) -> Option<String> {
+fn reference_decoder_path(value: &str) -> Option<&str> {
     path_fragments(value)
-        .into_iter()
-        .find(|fragment| looks_local_absolute_path(fragment))
+        .find(|fragment| looks_absolute_path(fragment) && mentions_external_decoder(fragment))
 }
 
-fn path_fragments(value: &str) -> Vec<String> {
-    tokenized(value)
-        .into_iter()
+fn local_absolute_path(value: &str) -> Option<&str> {
+    path_fragments(value)
+        .find(|fragment| fragment.starts_with("file://") || looks_absolute_path(fragment))
+}
+
+fn path_fragments(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | '<' | '>'))
+        .map(|token| token.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '.')))
+        .filter(|token| !token.is_empty())
         .flat_map(|token| {
-            let mut fragments = vec![token.clone()];
-            fragments.extend(
+            std::iter::once(token).chain(
                 token
                     .split('=')
                     .skip(1)
-                    .map(str::to_owned)
                     .filter(|fragment| !fragment.is_empty()),
-            );
-            fragments
+            )
         })
-        .collect()
-}
-
-fn looks_local_absolute_path(token: &str) -> bool {
-    token.starts_with("file://") || looks_absolute_path(token)
 }
 
 fn looks_absolute_path(token: &str) -> bool {

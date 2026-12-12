@@ -1458,13 +1458,20 @@ mod tests {
 
     fn luma_segment(samples: &[u16; 12 * CDEF_SEGMENT_STRIDE]) -> CdefLumaSegment {
         let mut s = CdefLumaSegment::default();
-        assert!(s.gather(samples, CDEF_SEGMENT_STRIDE, CDEF_SEGMENT_STRIDE, (2, 2)));
+        assert!(s.gather_with(
+            crate::test_backend(),
+            samples,
+            CDEF_SEGMENT_STRIDE,
+            CDEF_SEGMENT_STRIDE,
+            (2, 2)
+        ));
         s
     }
 
     fn pair_segment(planes: &[[u16; 8 * PAIR_PLANE_STRIDE]; 2]) -> CdefPairSegment {
         let mut s = CdefPairSegment::default();
-        assert!(s.gather(
+        assert!(s.gather_with(
+            crate::test_backend(),
             &planes[0],
             &planes[1],
             PAIR_PLANE_STRIDE,
@@ -1476,6 +1483,7 @@ mod tests {
 
     #[test]
     fn direction_constrain_and_tables_match_spec() {
+        let backend = crate::test_backend();
         assert_eq!(cdef_direction(&[[0; 8]; 8]), (0, 0));
         assert_eq!(CDEF_UV_DIR[1][1], [0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(CDEF_UV_DIR[0][1][1], 2);
@@ -1524,10 +1532,7 @@ mod tests {
                     pad[(i + 2) * CDEF_PADDED_SIDE + j + 2] = (cell + 128) as u16;
                 }
             }
-            assert_eq!(
-                cdef_direction_padded_with(crate::test_backend(), &pad, 0),
-                expected
-            );
+            assert_eq!(cdef_direction_padded_with(backend, &pad, 0), expected);
         }
         assert!(dirs.iter().all(|&c| c > 0));
         for shift in [0u32, 2, 4] {
@@ -1540,7 +1545,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                cdef_direction_padded_with(crate::test_backend(), &pad, shift),
+                cdef_direction_padded_with(backend, &pad, shift),
                 cdef_direction(&block)
             );
         }
@@ -1578,6 +1583,7 @@ mod tests {
 
     #[test]
     fn block_interior_boundary_and_partial_match_oracle() {
+        let backend = crate::test_backend();
         let mut state = 0x1234_5678u32;
         for (shift, max_s) in [(0u32, 255u32), (2, 1023), (4, 4095)] {
             for pattern in 0..4u32 {
@@ -1608,13 +1614,7 @@ mod tests {
                         for (w, h) in [(8, 8), (4, 8), (4, 4)] {
                             let mut out = [u16::MAX; 104];
                             assert!(cdef_filter_block_interior_to_valid_stride_with(
-                                crate::test_backend(),
-                                &pad,
-                                w,
-                                h,
-                                &filter,
-                                &mut out,
-                                13,
+                                backend, &pad, w, h, &filter, &mut out, 13,
                             ));
                             for i in 0..h {
                                 for j in 0..w {
@@ -1651,13 +1651,7 @@ mod tests {
                     };
                     let mut out = [u16::MAX; 80];
                     assert!(cdef_filter_block_boundary_to_valid_stride_with(
-                        crate::test_backend(),
-                        &pad,
-                        w,
-                        h,
-                        &filter,
-                        &mut out,
-                        10,
+                        backend, &pad, w, h, &filter, &mut out, 10,
                     ));
                     for (idx, &sample) in out.iter().enumerate() {
                         let (r, c) = (idx / 10, idx % 10);
@@ -1675,6 +1669,7 @@ mod tests {
 
     #[test]
     fn chroma_pair_segments_rebased_and_saturated_match_oracle() -> Result<(), &'static str> {
+        let backend = crate::test_backend();
         for (starts, span, window) in [
             (
                 CDEF_TAP_STARTS,
@@ -1727,11 +1722,9 @@ mod tests {
                 }
                 assert_eq!(
                     cdef_direction_with_stride::<CDEF_SEGMENT_STRIDE, CDEF_SEGMENT_BLOCK_AREA>(
-                        crate::test_backend(),
-                        lb,
-                        shift
+                        backend, lb, shift
                     ),
-                    cdef_direction_padded_with(crate::test_backend(), &single, shift)
+                    cdef_direction_padded_with(backend, &single, shift)
                 );
                 for dir in 0..8 {
                     for (pri, sec) in [(0, 0), (12, 0), (0, 8), (12, 8), (5, 3)] {
@@ -1744,13 +1737,7 @@ mod tests {
                         };
                         let (mut want, mut got) = ([0u16; 80], [0u16; 80]);
                         assert!(cdef_filter_block_interior_to_valid_stride_with(
-                            crate::test_backend(),
-                            &single,
-                            8,
-                            8,
-                            &filter,
-                            &mut want,
-                            10
+                            backend, &single, 8, 8, &filter, &mut want, 10
                         ));
                         for use_range in [false, true] {
                             assert!(cdef_filter_block_segment(
@@ -1763,11 +1750,7 @@ mod tests {
                             &pair, block, &filter, &mut pg
                         ));
                         assert!(cdef_filter_block_chroma_pair_with(
-                            crate::test_backend(),
-                            &sp,
-                            4,
-                            &filter,
-                            &mut pw
+                            backend, &sp, 4, &filter, &mut pw
                         ));
                         assert_eq!(pg, pw);
                     }

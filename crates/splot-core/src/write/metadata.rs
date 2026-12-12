@@ -4,11 +4,13 @@
 //! AV2 metadata-OBU **writers** (`ENC-BITSTREAM-WRITER`) — the exact inverses of the § 5.17 metadata parsers in [`crate::headers::metadata`]:
 
 #[cfg(test)]
-use crate::headers::metadata::{BandUnits, BandingComponent, BandingHintsDetail, VaryingBandUnits};
+use crate::headers::metadata::{
+    BandUnits, BandingComponent, BandingHintsDetail, MetadataItutT35, VaryingBandUnits,
+};
 use crate::headers::metadata::{
     MetadataBandingHints, MetadataDecodedFrameHash, MetadataGroupObu, MetadataGroupUnit,
-    MetadataHdrMdcv, MetadataItutT35, MetadataPayload, MetadataScanType, MetadataShortObu,
-    MetadataTimecode, MetadataType, MetadataUnit,
+    MetadataHdrMdcv, MetadataPayload, MetadataScanType, MetadataShortObu, MetadataTimecode,
+    MetadataType, MetadataUnit,
 };
 use crate::types::ExtendedLayerId;
 use crate::write::bit_writer::BitWriter;
@@ -62,40 +64,38 @@ pub fn write_metadata_short_obu(
     obu: &MetadataShortObu,
     passthrough: &[u8],
 ) -> WriteResult<()> {
-    if !writer.is_byte_aligned() {
-        return Err(WriteError::WriterNotByteAligned);
-    }
-    ensure_meta(
-        obu.muh_layer_idc < F3_MAX_PLUS_1 && obu.muh_persistence_idc < F3_MAX_PLUS_1,
-        "muh_field_domain",
-    )?;
-    check_canonical_metadata_type(obu.metadata_type)?;
-    ensure_meta(
-        obu.muh_cancel_flag != obu.unit.is_some(),
-        "short_cancel_unit",
-    )?;
-    if obu.muh_cancel_flag {
-        ensure_meta(passthrough.is_empty(), "passthrough_len")?;
-    }
-    let mut scratch = BitWriter::new();
-    scratch.write_flag(obu.metadata_is_suffix)?;
-    scratch.write_bits_u8(obu.muh_layer_idc, 3)?;
-    scratch.write_flag(obu.muh_cancel_flag)?;
-    scratch.write_bits_u8(obu.muh_persistence_idc, 3)?;
-    write_leb128_with_len(
-        &mut scratch,
-        obu.metadata_type.value(),
-        usize::from(obu.metadata_type_leb128_bytes),
-        "metadata_type_leb_len",
-    )?;
-    if let Some(unit) = obu.unit.as_ref() {
+    writer.draft_aligned(|writer| {
         ensure_meta(
-            unit.metadata_type == obu.metadata_type,
-            "type_payload_mismatch",
+            obu.muh_layer_idc < F3_MAX_PLUS_1 && obu.muh_persistence_idc < F3_MAX_PLUS_1,
+            "muh_field_domain",
         )?;
-        write_metadata_unit(&mut scratch, unit, passthrough)?;
-    }
-    writer.append(&scratch)
+        check_canonical_metadata_type(obu.metadata_type)?;
+        ensure_meta(
+            obu.muh_cancel_flag != obu.unit.is_some(),
+            "short_cancel_unit",
+        )?;
+        if obu.muh_cancel_flag {
+            ensure_meta(passthrough.is_empty(), "passthrough_len")?;
+        }
+        writer.write_flag(obu.metadata_is_suffix)?;
+        writer.write_bits_u8(obu.muh_layer_idc, 3)?;
+        writer.write_flag(obu.muh_cancel_flag)?;
+        writer.write_bits_u8(obu.muh_persistence_idc, 3)?;
+        write_leb128_with_len(
+            writer,
+            obu.metadata_type.value(),
+            usize::from(obu.metadata_type_leb128_bytes),
+            "metadata_type_leb_len",
+        )?;
+        if let Some(unit) = obu.unit.as_ref() {
+            ensure_meta(
+                unit.metadata_type == obu.metadata_type,
+                "type_payload_mismatch",
+            )?;
+            write_metadata_unit(writer, unit, passthrough)?;
+        }
+        Ok(())
+    })
 }
 
 /// Writes `metadata_group_obu()` (AV2 v1.0.0 § 5.17.3, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-3`), the inverse of [`crate::headers::metadata::parse_metadata_group`].
@@ -108,36 +108,39 @@ pub fn write_metadata_group_obu(
     obu_xlayer_id: ExtendedLayerId,
     passthrough: &[&[u8]],
 ) -> WriteResult<()> {
-    if !writer.is_byte_aligned() {
-        return Err(WriteError::WriterNotByteAligned);
-    }
-    ensure_meta(
-        passthrough.len() == obu.units.len(),
-        "group_passthrough_count",
-    )?;
-    ensure_meta(!obu.units.is_empty(), "group_unit_count")?;
-    let cnt_minus_1 = (obu.units.len() - 1) as u64;
-    ensure_meta(
-        cnt_minus_1 < u64::from(METADATA_UNIT_CNT_MAX),
-        "group_unit_count",
-    )?;
-    ensure_meta(
-        obu.metadata_necessity_idc < F2_MAX_PLUS_1 && obu.metadata_application_id < F5_MAX_PLUS_1,
-        "group_header_domain",
-    )?;
-    let mut scratch = BitWriter::new();
-    scratch.write_flag(obu.metadata_is_suffix)?;
-    scratch.write_bits_u8(obu.metadata_necessity_idc, 2)?;
-    scratch.write_bits_u8(obu.metadata_application_id, 5)?;
-    scratch.write_leb128(cnt_minus_1 as u32)?;
-    for (unit, &unit_passthrough) in obu.units.iter().zip(passthrough.iter()) {
-        write_metadata_group_unit(&mut scratch, unit, obu_xlayer_id, unit_passthrough)?;
-    }
-    writer.append(&scratch)
+    writer.draft_aligned(|writer| {
+        ensure_meta(
+            passthrough.len() == obu.units.len(),
+            "group_passthrough_count",
+        )?;
+        ensure_meta(!obu.units.is_empty(), "group_unit_count")?;
+        let cnt_minus_1 = (obu.units.len() - 1) as u64;
+        ensure_meta(
+            cnt_minus_1 < u64::from(METADATA_UNIT_CNT_MAX),
+            "group_unit_count",
+        )?;
+        ensure_meta(
+            obu.metadata_necessity_idc < F2_MAX_PLUS_1
+                && obu.metadata_application_id < F5_MAX_PLUS_1,
+            "group_header_domain",
+        )?;
+        writer.write_flag(obu.metadata_is_suffix)?;
+        writer.write_bits_u8(obu.metadata_necessity_idc, 2)?;
+        writer.write_bits_u8(obu.metadata_application_id, 5)?;
+        writer.write_leb128(cnt_minus_1 as u32)?;
+        for (unit, &unit_passthrough) in obu.units.iter().zip(passthrough.iter()) {
+            write_metadata_group_unit(writer, unit, obu_xlayer_id, unit_passthrough)?;
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn metadata_unit_passthrough_len(unit: &MetadataUnit) -> usize {
-    match &unit.payload {
+    metadata_passthrough_len(&unit.payload)
+}
+
+fn metadata_passthrough_len(payload: &MetadataPayload) -> usize {
+    match payload {
         MetadataPayload::ItutT35(p) => p.payload_len,
         MetadataPayload::IccProfile(p) => p.payload_len,
         MetadataPayload::UserDataUnregistered(p) => p.payload_len,
@@ -245,7 +248,9 @@ fn write_group_unit_body(
         unit.unit.as_ref(),
     )
     else {
-        return ensure_meta(false, "group_noncancel_fields").map(|()| unreachable!());
+        return Err(WriteError::NonCanonicalMetadata {
+            what: "group_noncancel_fields",
+        });
     };
     ensure_meta(
         muh_layer_idc < F3_MAX_PLUS_1
@@ -285,7 +290,10 @@ fn write_group_unit_body(
     scratch.write_bits_u8(muh_persistence_idc, 3)?;
     scratch.write_bits_u8(muh_priority, 8)?;
     scratch.write_bits_u8(muh_reserved_zero_2bits, 2)?;
-    write_layer_maps(scratch, unit, muh_layer_idc, obu_xlayer_id)?;
+    if let Some(map) = unit.muh_xlayer_map {
+        scratch.write_bits(map, 32)?;
+    }
+    scratch.write_le(&unit.muh_mlayer_maps)?;
     scratch.write_zero_bits((unit.header_extension_len as u64).saturating_mul(8));
     write_metadata_unit(scratch, metadata_unit, passthrough)
 }
@@ -321,21 +329,6 @@ fn check_layer_maps(
     }
 }
 
-fn write_layer_maps(
-    scratch: &mut BitWriter,
-    unit: &MetadataGroupUnit,
-    muh_layer_idc: u8,
-    obu_xlayer_id: ExtendedLayerId,
-) -> WriteResult<()> {
-    if muh_layer_idc != LAYER_VALUES {
-        return Ok(());
-    }
-    if obu_xlayer_id.is_global() {
-        scratch.write_bits(unit.muh_xlayer_map.unwrap_or(0), 32)?;
-    }
-    scratch.write_le(&unit.muh_mlayer_maps)
-}
-
 /// Writes `metadata_unit(metadataPayloadSize)` (AV2 v1.0.0 § 5.17.1, `docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-17-1`) plus the § 6.16.1 `metadata_unit_remaining_bit` zero padding to the declared `payload_size`, the inverse of `parse_metadata_unit`.
 ///
 /// # Errors
@@ -346,14 +339,15 @@ pub fn write_metadata_unit(
     passthrough: &[u8],
 ) -> WriteResult<()> {
     check_unit_type_and_size(unit)?;
-    let mut scratch = BitWriter::new();
-    write_metadata_payload(&mut scratch, &unit.payload, passthrough)?;
-    let typed_bits = scratch.bit_len();
-    let target_bits = (unit.payload_size as u64).saturating_mul(8);
-    ensure_meta(typed_bits <= target_bits, "payload_overflows_size")?;
-    writer.append(&scratch)?;
-    writer.write_zero_bits(target_bits - typed_bits);
-    Ok(())
+    writer.draft(|writer| {
+        let start = writer.bit_len();
+        write_metadata_payload(writer, &unit.payload, passthrough)?;
+        let typed_bits = writer.bit_len() - start;
+        let target_bits = (unit.payload_size as u64).saturating_mul(8);
+        ensure_meta(typed_bits <= target_bits, "payload_overflows_size")?;
+        writer.write_zero_bits(target_bits - typed_bits);
+        Ok(())
+    })
 }
 
 fn check_unit_type_and_size(unit: &MetadataUnit) -> WriteResult<()> {
@@ -393,59 +387,42 @@ pub fn write_metadata_payload(
     payload: &MetadataPayload,
     passthrough: &[u8],
 ) -> WriteResult<()> {
+    if let MetadataPayload::ItutT35(p) = payload {
+        ensure_meta(
+            (p.itu_t_t35_country_code == 0xFF) == p.itu_t_t35_country_code_extension_byte.is_some(),
+            "itut_t35_extension",
+        )?;
+    }
+    ensure_meta(
+        passthrough.len() == metadata_passthrough_len(payload),
+        "passthrough_len",
+    )?;
     match payload {
         MetadataPayload::HdrCll(p) => {
-            require_empty_passthrough(passthrough)?;
             writer.write_bits(u32::from(p.max_cll), 16)?;
             writer.write_bits(u32::from(p.max_fall), 16)
         }
-        MetadataPayload::HdrMdcv(p) => {
-            require_empty_passthrough(passthrough)?;
-            write_hdr_mdcv(writer, p)
-        }
-        MetadataPayload::ItutT35(p) => write_itut_t35(writer, p, passthrough),
-        MetadataPayload::Timecode(p) => {
-            require_empty_passthrough(passthrough)?;
-            write_timecode(writer, p)
-        }
-        MetadataPayload::DecodedFrameHash(p) => {
-            require_empty_passthrough(passthrough)?;
-            write_decoded_frame_hash(writer, p)
-        }
-        MetadataPayload::BandingHints(p) => {
-            require_empty_passthrough(passthrough)?;
-            write_banding_hints(writer, p)
-        }
-        MetadataPayload::IccProfile(p) => {
-            require_passthrough_len(passthrough, p.payload_len)?;
+        MetadataPayload::HdrMdcv(p) => write_hdr_mdcv(writer, p),
+        MetadataPayload::ItutT35(p) => {
+            writer.write_bits_u8(p.itu_t_t35_country_code, 8)?;
+            if let Some(ext) = p.itu_t_t35_country_code_extension_byte {
+                writer.write_bits_u8(ext, 8)?;
+            }
             writer.write_le(passthrough)
         }
-        MetadataPayload::ScanType(p) => {
-            require_empty_passthrough(passthrough)?;
-            write_scan_type(writer, *p)
+        MetadataPayload::Timecode(p) => write_timecode(writer, p),
+        MetadataPayload::DecodedFrameHash(p) => write_decoded_frame_hash(writer, p),
+        MetadataPayload::BandingHints(p) => write_banding_hints(writer, p),
+        MetadataPayload::IccProfile(_) | MetadataPayload::UnknownRaw(_) => {
+            writer.write_le(passthrough)
         }
-        MetadataPayload::TemporalPointInfo(p) => {
-            require_empty_passthrough(passthrough)?;
-            writer.write_leb128(p.frame_presentation_time)
-        }
+        MetadataPayload::ScanType(p) => write_scan_type(writer, *p),
+        MetadataPayload::TemporalPointInfo(p) => writer.write_leb128(p.frame_presentation_time),
         MetadataPayload::UserDataUnregistered(p) => {
-            require_passthrough_len(passthrough, p.payload_len)?;
             writer.write_le(&p.uuid_iso_iec_11578)?;
             writer.write_le(passthrough)
         }
-        MetadataPayload::UnknownRaw(p) => {
-            require_passthrough_len(passthrough, p.raw_len)?;
-            writer.write_le(passthrough)
-        }
     }
-}
-
-fn require_empty_passthrough(passthrough: &[u8]) -> WriteResult<()> {
-    ensure_meta(passthrough.is_empty(), "passthrough_len")
-}
-
-fn require_passthrough_len(passthrough: &[u8], expected: usize) -> WriteResult<()> {
-    ensure_meta(passthrough.len() == expected, "passthrough_len")
 }
 
 fn write_hdr_mdcv(writer: &mut BitWriter, p: &MetadataHdrMdcv) -> WriteResult<()> {
@@ -457,23 +434,6 @@ fn write_hdr_mdcv(writer: &mut BitWriter, p: &MetadataHdrMdcv) -> WriteResult<()
     writer.write_bits(u32::from(p.white_point_chromaticity_y), 16)?;
     writer.write_bits(p.luminance_max, 32)?;
     writer.write_bits(p.luminance_min, 32)
-}
-
-fn write_itut_t35(
-    writer: &mut BitWriter,
-    p: &MetadataItutT35,
-    passthrough: &[u8],
-) -> WriteResult<()> {
-    ensure_meta(
-        (p.itu_t_t35_country_code == 0xFF) == p.itu_t_t35_country_code_extension_byte.is_some(),
-        "itut_t35_extension",
-    )?;
-    require_passthrough_len(passthrough, p.payload_len)?;
-    writer.write_bits_u8(p.itu_t_t35_country_code, 8)?;
-    if let Some(ext) = p.itu_t_t35_country_code_extension_byte {
-        writer.write_bits_u8(ext, 8)?;
-    }
-    writer.write_le(passthrough)
 }
 
 fn write_timecode(writer: &mut BitWriter, p: &MetadataTimecode) -> WriteResult<()> {

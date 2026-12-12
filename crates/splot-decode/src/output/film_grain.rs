@@ -3,7 +3,7 @@
 
 //! AV2 § 7.21.7 display film-grain output adapter.
 
-use crate::pipeline::{ActiveFilmGrain, DecodeSession, PipelineDecodedFrame, PipelineFrame};
+use crate::pipeline::{ActiveFilmGrain, PipelineDecodedFrame, PipelineFrame};
 use crate::{DecodeOptions, Result};
 use splot_core::simd::SimdBackend;
 use splot_recon::{FramePlaneSamples, PlanePool, ReconSample, SharedFrame};
@@ -14,7 +14,7 @@ impl PipelineDecodedFrame {
         &self,
         backend: SimdBackend,
         grain: Option<&ActiveFilmGrain>,
-        pool: Option<&Arc<PlanePool>>,
+        pool: &Arc<PlanePool>,
     ) -> Result<Self> {
         Ok(match self {
             Self::Eight(f) => Self::Eight(display(backend, f, grain, pool)?),
@@ -26,12 +26,10 @@ impl PipelineDecodedFrame {
         self,
         output: &PipelineFrame,
         options: &DecodeOptions,
-        session: &DecodeSession,
+        pool: &Arc<PlanePool>,
     ) {
-        if output.output_grain(options).is_some()
-            && let Some(pool) = session.planes()
-        {
-            self.recycle(&pool);
+        if output.output_grain(options).is_some() {
+            self.recycle(pool);
         }
     }
 
@@ -47,12 +45,12 @@ fn display<T: ReconSample>(
     backend: SimdBackend,
     frame: &SharedFrame<T>,
     grain: Option<&ActiveFilmGrain>,
-    pool: Option<&Arc<PlanePool>>,
+    pool: &Arc<PlanePool>,
 ) -> Result<SharedFrame<T>> {
     let Some(grain) = grain else {
         return Ok(frame.share());
     };
-    let spare = FramePlaneSamples::default().with_pool(pool);
+    let spare = FramePlaneSamples::default().with_pool(Some(pool));
     let grained = splot_recon::apply_film_grain_into_with(
         backend,
         splot_recon::KernelSelection::default(),

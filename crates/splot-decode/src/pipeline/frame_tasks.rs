@@ -166,7 +166,7 @@ pub(crate) struct GrainTask {
     stage: Stage,
     source: Mutex<Option<PipelineFrameSlot>>,
     grain: super::ActiveFilmGrain,
-    pool: Option<Arc<splot_recon::PlanePool>>,
+    pool: Arc<splot_recon::PlanePool>,
     output: Mutex<Option<Result<super::PipelineDecodedFrame>>>,
 }
 
@@ -175,7 +175,7 @@ impl GrainTask {
         rows: &DecoderRowScheduler,
         frame: &PipelineFrame,
         grain: &super::ActiveFilmGrain,
-        pool: Option<Arc<splot_recon::PlanePool>>,
+        pool: Arc<splot_recon::PlanePool>,
     ) -> Arc<Self> {
         let task = Arc::new(Self {
             stage: Stage::new(1),
@@ -204,9 +204,7 @@ impl GrainTask {
         let result = source
             .ok_or_else(super::missing_display_frame)
             .and_then(|slot| slot.ready())
-            .and_then(|samples| {
-                samples.apply_grain(backend, Some(&self.grain), self.pool.as_ref())
-            });
+            .and_then(|samples| samples.apply_grain(backend, Some(&self.grain), &self.pool));
         *self.output.lock() = Some(result);
         self.stage.finish(claim.row);
     }

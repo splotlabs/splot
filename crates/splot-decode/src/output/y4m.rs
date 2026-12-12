@@ -33,7 +33,7 @@ pub(crate) fn write_y4m_stream_to_writer(
         session,
         progress,
         |header| preflight_y4m_source(header, frame_rate_override),
-        |output, frame| {
+        |output, frame, pool| {
             super::track_flat_output_xlayer(&mut seen_xlayer, output.extended_layer_id)?;
             let rate = output.frame_rate;
             let frame_rate = || {
@@ -53,7 +53,7 @@ pub(crate) fn write_y4m_stream_to_writer(
                     write_y4m_frame(&mut writer, &mut target, f.get(), frame_rate)?;
                 }
             }
-            frame.recycle_display(output, options, session);
+            frame.recycle_display(output, options, pool);
             Ok(())
         },
     )?;
@@ -88,7 +88,7 @@ fn write_y4m_frame<'w, T: ReconSample>(
     frame: &DecodedFrame<T>,
     frame_rate: impl FnOnce() -> std::result::Result<Y4mFrameRate, Y4mError>,
 ) -> Result<()> {
-    let mut active = if let Some(active) = writer.take() {
+    let active = if let Some(active) = writer.as_mut() {
         active
     } else {
         let output = output.take().ok_or_else(|| {
@@ -98,10 +98,10 @@ fn write_y4m_frame<'w, T: ReconSample>(
             )
         })?;
         let frame_rate = frame_rate().map_err(map_y4m_writer_error)?;
-        Y4mWriter::from_frame(output, frame, frame_rate).map_err(map_y4m_writer_error)?
+        writer
+            .insert(Y4mWriter::from_frame(output, frame, frame_rate).map_err(map_y4m_writer_error)?)
     };
     active.write_frame(frame).map_err(map_y4m_writer_error)?;
-    *writer = Some(active);
     Ok(())
 }
 
@@ -112,12 +112,6 @@ fn map_y4m_writer_error(source: Y4mError) -> DecodeOutputError {
         }
         source => DecodeOutputError::y4m(DecodeOutputOperation::SerializeY4m, source),
     }
-}
-
-fn preflight_y4m_header(header: IvfHeader) -> Result<()> {
-    Y4mFrameRate::new(header.timebase_denominator, header.timebase_numerator)
-        .map_err(|source| DecodeOutputError::y4m(DecodeOutputOperation::SerializeY4m, source))?;
-    Ok(())
 }
 
 fn preflight_y4m_source(
@@ -133,7 +127,9 @@ fn preflight_y4m_source(
             "Y4M output for raw Annex B requires a caller-provided frame rate",
         )
     })?;
-    preflight_y4m_header(header)
+    Y4mFrameRate::new(header.timebase_denominator, header.timebase_numerator)
+        .map_err(map_y4m_writer_error)?;
+    Ok(())
 }
 
 #[cfg(test)]

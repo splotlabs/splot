@@ -8,7 +8,7 @@ use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::{BitDepthIdc, SequenceHeader};
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ObuType};
-use splot_recon::BitDepth;
+use splot_recon::{BitDepth, PlanePool};
 
 use crate::error::Result;
 use crate::support::pipeline_limits::{checked_add, decoded_frame_storage_budget};
@@ -18,7 +18,8 @@ use super::frame_tasks::GrainTask;
 use super::{DecodeSession, PipelineDecodedFrame};
 use std::sync::Arc;
 
-type EmitFrame<'a> = dyn FnMut(&PipelineFrame, PipelineDecodedFrame) -> Result<()> + 'a;
+type EmitFrame<'a> =
+    dyn FnMut(&PipelineFrame, PipelineDecodedFrame, &Arc<PlanePool>) -> Result<()> + 'a;
 
 struct PendingOutput {
     index: usize,
@@ -36,6 +37,7 @@ pub(super) struct EmissionQueue<'a> {
     failed: bool,
     pending: std::collections::VecDeque<PendingOutput>,
     session: &'a DecodeSession,
+    pool: Arc<PlanePool>,
     emit: &'a mut EmitFrame<'a>,
 }
 
@@ -58,12 +60,14 @@ impl Drop for EmissionQueue<'_> {
 impl<'a> EmissionQueue<'a> {
     pub(super) fn new(
         session: &'a DecodeSession,
+        pool: Arc<PlanePool>,
         progress: OutputProgress,
         emit: &'a mut EmitFrame<'a>,
     ) -> Self {
         Self {
             pending: std::collections::VecDeque::new(),
             session,
+            pool,
             progress,
             failed: false,
             emit,
@@ -115,7 +119,7 @@ impl<'a> EmissionQueue<'a> {
             } else {
                 frame.ready_frame()?
             };
-            (self.emit)(frame, samples)?;
+            (self.emit)(frame, samples, &self.pool)?;
             self.pending.pop_front();
         }
         Ok(())
@@ -168,7 +172,7 @@ pub(super) fn charge_emitted_outputs(
                         rows,
                         frame,
                         grain,
-                        queue.session.planes(),
+                        Arc::clone(&queue.pool),
                     ))
                 }
                 (Some(grain), _) => {
@@ -177,9 +181,9 @@ pub(super) fn charge_emitted_outputs(
                     let samples = frame.ready_frame()?.apply_grain(
                         queue.session.backend().backend(),
                         Some(grain),
-                        queue.session.planes().as_ref(),
+                        &queue.pool,
                     )?;
-                    (queue.emit)(frame, samples)?;
+                    (queue.emit)(frame, samples, &queue.pool)?;
                     continue;
                 }
             };
@@ -685,11 +689,16 @@ mod tests {
         let frames = FrameStore::from(vec![Some(grain_frame())]);
         let session = parallel_session();
         let mut emitted = false;
-        let mut emit = |_: &PipelineFrame, _| {
+        let mut emit = |_: &PipelineFrame, _, _: &Arc<PlanePool>| {
             emitted = true;
             Ok(())
         };
-        let mut queue = EmissionQueue::new(&session, OutputProgress::BeforeRead, &mut emit);
+        let mut queue = EmissionQueue::new(
+            &session,
+            Arc::default(),
+            OutputProgress::BeforeRead,
+            &mut emit,
+        );
         charge_emitted_outputs(&DecodeOptions::default(), &frames, 1, &mut queue, &[0]).unwrap();
         drop(queue);
         assert!(emitted);
@@ -701,7 +710,7 @@ mod tests {
             let frames = FrameStore::from(vec![Some(grain_frame())]);
             let session = parallel_session();
             let mut attempts = 0;
-            let mut emit = |_: &PipelineFrame, _| {
+            let mut emit = |_: &PipelineFrame, _, _: &Arc<PlanePool>| {
                 attempts += 1;
                 if fail {
                     Err(missing_display_frame())
@@ -709,7 +718,12 @@ mod tests {
                     Ok(())
                 }
             };
-            let mut queue = EmissionQueue::new(&session, OutputProgress::InMemory, &mut emit);
+            let mut queue = EmissionQueue::new(
+                &session,
+                Arc::default(),
+                OutputProgress::InMemory,
+                &mut emit,
+            );
             let result =
                 charge_emitted_outputs(&DecodeOptions::default(), &frames, 1, &mut queue, &[0]);
             let finished = queue.finish_input_error(&frames);
@@ -727,8 +741,13 @@ mod tests {
         frame.frame = PipelineFrameSlot::Eight(slot);
         let frames = FrameStore::from(vec![Some(frame)]);
         let session = parallel_session();
-        let mut emit = |_: &PipelineFrame, _| panic!("unsettled frame emitted");
-        let mut queue = EmissionQueue::new(&session, OutputProgress::Buffered, &mut emit);
+        let mut emit = |_: &PipelineFrame, _, _: &Arc<PlanePool>| panic!("unsettled frame emitted");
+        let mut queue = EmissionQueue::new(
+            &session,
+            Arc::default(),
+            OutputProgress::Buffered,
+            &mut emit,
+        );
         charge_emitted_outputs(&DecodeOptions::default(), &frames, 1, &mut queue, &[0]).unwrap();
         let task = Arc::clone(queue.pending[0].grain.as_ref().unwrap());
         assert!(!task.done());
@@ -751,11 +770,16 @@ mod tests {
         scheduler.emitted_count = 2;
         let session = test_session();
         let mut widths = Vec::new();
-        let mut emit = |frame: &PipelineFrame, _| {
+        let mut emit = |frame: &PipelineFrame, _, _: &Arc<PlanePool>| {
             widths.push(frame.frame.info().coded_luma_size().width());
             Ok(())
         };
-        let mut queue = EmissionQueue::new(&session, OutputProgress::Buffered, &mut emit);
+        let mut queue = EmissionQueue::new(
+            &session,
+            Arc::default(),
+            OutputProgress::Buffered,
+            &mut emit,
+        );
         let result = charge_emitted_outputs(
             &options,
             &frames,
@@ -835,18 +859,6 @@ mod tests {
             assert_eq!(scheduler.emitted_count, next + 1);
         }
     }
-    struct SingleLayerRetention<'a> {
-        reference: &'a crate::reference::buffer::RuntimeReferenceBuffer,
-        scheduler: &'a mut OutputScheduler,
-    }
-    impl crate::pipeline::FrameRetention for SingleLayerRetention<'_> {
-        fn retains(&self, frame_index: usize) -> bool {
-            self.reference.retains(frame_index) || self.scheduler.retains(frame_index)
-        }
-        fn forget(&mut self, frame_index: usize) {
-            self.scheduler.forget(frame_index);
-        }
-    }
     #[test]
     fn emitted_sample_aliases_retire_without_losing_live_byte_accounting() {
         let source = settled_frame(8, FrameOutputEffects::empty()).unwrap();
@@ -854,12 +866,30 @@ mod tests {
         let source_bytes = retained_bytes;
         let external = source.frame.ready().unwrap();
         let mut frames = FrameStore::from(vec![Some(source), None]);
-        let reference = crate::reference::buffer::RuntimeReferenceBuffer::new(1).unwrap();
-        let mut scheduler = OutputScheduler::new(1);
-        scheduler.pending[0] = Some((0, 0));
+        let mut layers =
+            crate::pipeline::XLayerTable::new(crate::ExternalAtlases::default(), false);
+        let id = splot_core::types::ExtendedLayerId::from_bits(0);
+        let location = crate::PictureProvenance::TEST.sequence_header;
+        layers
+            .init_layer(
+                id,
+                &[],
+                crate::test_support::minimal_intra_sequence_and_core().0,
+                location.offset,
+                location,
+                1,
+                false,
+            )
+            .unwrap();
+        layers.get_mut(id).unwrap().scheduler.pending[0] = Some((0, 0));
         let session = test_session();
-        let mut emit = |_: &PipelineFrame, _| Ok(());
-        let queue = EmissionQueue::new(&session, OutputProgress::Buffered, &mut emit);
+        let mut emit = |_: &PipelineFrame, _, _: &Arc<PlanePool>| Ok(());
+        let queue = EmissionQueue::new(
+            &session,
+            Arc::default(),
+            OutputProgress::Buffered,
+            &mut emit,
+        );
         let mut ring = crate::pipeline::inflight::InflightRing::new(
             core::num::NonZeroUsize::MIN,
             crate::support::decode_buffers::DecodeBuffers::new(),
@@ -871,13 +901,9 @@ mod tests {
                 PipelineFrameSlot::completed(frames.get(0).unwrap().frame.ready().unwrap());
             assert_eq!(retained_decoded_frame_bytes(&alias).unwrap(), 0);
             frames.entries[1].frame = Some(alias);
-            let mut retention = SingleLayerRetention {
-                reference: &reference,
-                scheduler: &mut scheduler,
-            };
-            crate::pipeline::reclaim_unowned_frames_with(
+            crate::pipeline::reclaim_unowned_frames(
                 &mut frames,
-                &mut retention,
+                &mut layers,
                 &queue,
                 &mut ring,
                 &mut retained_bytes,
@@ -886,14 +912,10 @@ mod tests {
             assert!(frames.get(1).is_none());
             assert_eq!(retained_bytes, source_bytes);
         }
-        scheduler.pending[0] = None;
-        let mut retention = SingleLayerRetention {
-            reference: &reference,
-            scheduler: &mut scheduler,
-        };
-        crate::pipeline::reclaim_unowned_frames_with(
+        layers.get_mut(id).unwrap().scheduler.pending[0] = None;
+        crate::pipeline::reclaim_unowned_frames(
             &mut frames,
-            &mut retention,
+            &mut layers,
             &queue,
             &mut ring,
             &mut retained_bytes,
@@ -904,9 +926,9 @@ mod tests {
             "external samples still need accounting"
         );
         drop(external);
-        crate::pipeline::reclaim_unowned_frames_with(
+        crate::pipeline::reclaim_unowned_frames(
             &mut frames,
-            &mut retention,
+            &mut layers,
             &queue,
             &mut ring,
             &mut retained_bytes,

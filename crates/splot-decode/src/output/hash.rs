@@ -21,34 +21,22 @@ pub(crate) fn decode_hash_report_from_plan(
     resolved_threads: NonZeroUsize,
     session: &crate::pipeline::DecodeSession,
 ) -> Result<DecodeHashReport> {
-    let report_frames = decode_hash_frames(source, options, session)?;
-    Ok(DecodeHashReport::raw_intermediate_output(
-        resolved_threads.to_string(),
-        report_frames,
-    ))
-}
-
-/// Hashes each decoded frame as the driver emits it.
-fn decode_hash_frames(
-    source: &mut dyn UnitSource,
-    options: &DecodeOptions,
-    session: &crate::pipeline::DecodeSession,
-) -> Result<Vec<DecodeHashFrame>> {
     let mut completed = Vec::new();
-    let mut emitted = 0u64;
     crate::pipeline::emit_frames(
         source,
         &options.with_skip_film_grain(true),
         session,
         crate::pipeline::OutputProgress::Buffered,
         |_| Ok(()),
-        |output, frame| {
-            completed.push(hash_pipeline_frame(output, frame, emitted));
-            emitted += 1;
+        |output, frame, _| {
+            completed.push(hash_pipeline_frame(output, frame, completed.len() as u64));
             Ok(())
         },
     )?;
-    Ok(completed)
+    Ok(DecodeHashReport::raw_intermediate_output(
+        resolved_threads.to_string(),
+        completed,
+    ))
 }
 
 /// Hashes one emitted frame, recording `emitted` as its report row index.
@@ -58,23 +46,17 @@ fn hash_pipeline_frame(
     emitted: u64,
 ) -> DecodeHashFrame {
     match frame {
-        PipelineDecodedFrame::Eight(frame) => {
-            let hash = DecodedFrameHashInput::new(frame.get()).compute_hash();
-            hash_frame_from_decoded(frame.get(), hash.to_hex(), emitted, output)
-        }
-        PipelineDecodedFrame::Ten(frame) => {
-            let hash = DecodedFrameHashInput::new(frame.get()).compute_hash();
-            hash_frame_from_decoded(frame.get(), hash.to_hex(), emitted, output)
-        }
+        PipelineDecodedFrame::Eight(frame) => hash_frame_from_decoded(frame.get(), emitted, output),
+        PipelineDecodedFrame::Ten(frame) => hash_frame_from_decoded(frame.get(), emitted, output),
     }
 }
 
 fn hash_frame_from_decoded<T: ReconSample>(
     frame: &DecodedFrame<T>,
-    digest_hex: String,
     emitted: u64,
     output: &crate::pipeline::PipelineFrame,
 ) -> DecodeHashFrame {
+    let digest_hex = DecodedFrameHashInput::new(frame).compute_hash().to_hex();
     let visible = frame.visible_luma_rect();
     let chroma = frame
         .pixel_format()

@@ -85,24 +85,6 @@ pub fn predict_intra_ibp_dc_rect_into_with<T: ReconSample>(
     })
 }
 
-#[cfg(test)]
-pub(crate) fn predict_intra_ibp_dc_rect_into<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    edges: IntraDcEdges<'_, T>,
-    pred: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_ibp_dc_rect_into_with(
-        crate::test_backend(),
-        bit_depth,
-        size,
-        edges,
-        pred,
-        stride_samples,
-    )
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct DcFrameBlock {
     pub(crate) size: IntraRectBlockSize,
@@ -400,7 +382,15 @@ mod tests {
         stride: usize,
     ) -> Vec<u16> {
         let mut pred = vec![T::try_from_u16(7).unwrap(); stride * size.height()];
-        predict_intra_ibp_dc_rect_into(bd, size, edges, &mut pred, stride).unwrap();
+        predict_intra_ibp_dc_rect_into_with(
+            crate::test_backend(),
+            bd,
+            size,
+            edges,
+            &mut pred,
+            stride,
+        )
+        .unwrap();
         pred.chunks(stride)
             .flat_map(|r| {
                 assert!(r[size.width()..].iter().all(|s| s.to_u16() == 7));
@@ -411,6 +401,7 @@ mod tests {
 
     #[test]
     fn ibp_dc_matches_spec_and_rejects_invalid_inputs() {
+        let backend = crate::test_backend();
         let mut state = 0x0bad_5eed_u64;
         let mut next = |max: u16| {
             state = state
@@ -459,7 +450,8 @@ mod tests {
         let mut p8 = [9u8; 16];
         let mut p16 = [9u16; 16];
         assert!(matches!(
-            predict_intra_ibp_dc_rect_into(
+            predict_intra_ibp_dc_rect_into_with(
+                backend,
                 BitDepth::Eight,
                 s2,
                 IntraDcEdges::left(&[1u8, 2, 3]),
@@ -469,7 +461,8 @@ mod tests {
             Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert!(matches!(
-            predict_intra_ibp_dc_rect_into(
+            predict_intra_ibp_dc_rect_into_with(
+                backend,
                 BitDepth::Eight,
                 s2,
                 IntraDcEdges::above(&[1u16, 2, 300, 4]),
@@ -479,7 +472,8 @@ mod tests {
             Err(ReconError::SampleOutOfRange { .. })
         ));
         assert!(matches!(
-            predict_intra_ibp_dc_rect_into(
+            predict_intra_ibp_dc_rect_into_with(
+                backend,
                 BitDepth::Ten,
                 s2,
                 IntraDcEdges::above(&[1u8; 4]),
@@ -492,7 +486,8 @@ mod tests {
             })
         ));
         assert!(matches!(
-            predict_intra_ibp_dc_rect_into(
+            predict_intra_ibp_dc_rect_into_with(
+                backend,
                 BitDepth::Eight,
                 s2,
                 IntraDcEdges::above(&[1u8; 4]),
@@ -502,7 +497,8 @@ mod tests {
             Err(ReconError::StrideTooSmall { .. })
         ));
         assert!(matches!(
-            predict_intra_ibp_dc_rect_into(
+            predict_intra_ibp_dc_rect_into_with(
+                backend,
                 BitDepth::Eight,
                 s2,
                 IntraDcEdges::above(&[1u8; 4]),
@@ -512,7 +508,8 @@ mod tests {
             Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert!(matches!(
-            predict_intra_ibp_dc_rect_into(
+            predict_intra_ibp_dc_rect_into_with(
+                backend,
                 BitDepth::Eight,
                 s2,
                 IntraDcEdges::above(&[1u8; 4]),

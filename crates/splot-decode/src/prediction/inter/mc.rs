@@ -595,34 +595,40 @@ pub(super) fn predict_compound_into<T: ReconSample>(
         return Ok(());
     }
     let info = sink.info();
-    for (plane, sub_x, sub_y) in mc_planes(info.pixel_format()) {
-        if plane != PlaneId::Y && !block.has_chroma {
-            continue;
-        }
-        if plane != PlaneId::Y && block.sub8x8_chroma {
-            predict_plane(
-                backend,
-                sink,
-                block.reference0,
-                plane,
-                block.rect,
-                block.mv0,
-                block.interp,
-                sub_x,
-                sub_y,
-                offset,
-            )?;
-            continue;
-        }
-        let (plane_x, plane_y, block_w, block_h) = block.rect.plane_rect(plane, sub_x, sub_y);
-        let rect = PlaneRect::new(plane_x, plane_y, block_w, block_h)?;
-        write_plane(backend, sink, plane, rect, |output, stride| {
-            predict_compound_plane_output(
-                backend, info, block, plane, sub_x, sub_y, offset, output, stride,
-            )
-        })?;
-    }
-    Ok(())
+    with_compound_predictions(|buffers| {
+        motion_compensate_planes(sink, block.has_chroma, |sink, plane, sub_x, sub_y| {
+            if plane != PlaneId::Y && block.sub8x8_chroma {
+                return predict_plane(
+                    backend,
+                    sink,
+                    block.reference0,
+                    plane,
+                    block.rect,
+                    block.mv0,
+                    block.interp,
+                    sub_x,
+                    sub_y,
+                    offset,
+                );
+            }
+            let (x, y, w, h) = block.rect.plane_rect(plane, sub_x, sub_y);
+            let rect = PlaneRect::new(x, y, w, h)?;
+            write_plane(backend, sink, plane, rect, |output, stride| {
+                predict_compound_plane_output(
+                    backend,
+                    info,
+                    block,
+                    plane,
+                    rect,
+                    (sub_x, sub_y),
+                    offset,
+                    buffers,
+                    output,
+                    stride,
+                )
+            })
+        })
+    })
 }
 
 fn motion_compensate_single_warp_block_into<T: ReconSample>(
@@ -861,9 +867,10 @@ fn predict_compound_plane_output<T: ReconSample>(
     info: DecodedFrameInfo,
     block: &CompoundMcBlock<'_, T>,
     plane: PlaneId,
-    sub_x: u32,
-    sub_y: u32,
+    target: PlaneRect,
+    (sub_x, sub_y): (u32, u32),
     offset: ByteOffset,
+    [first, second]: &mut [Vec<i32>; 2],
     samples: &mut [T],
     stride: usize,
 ) -> Result<()> {
@@ -871,17 +878,40 @@ fn predict_compound_plane_output<T: ReconSample>(
     let frame_w = storage_luma_size.width().div_ceil(1 << sub_x);
     let frame_h = storage_luma_size.height().div_ceil(1 << sub_y);
     let blend = block.blend;
-    let prediction =
-        compound_warp_plane_prediction(backend, info, block, plane, sub_x, sub_y, offset)?;
-    let (pred0, pred1) = prediction.predictions();
+    let (block_w, block_h) = (target.width(), target.height());
+    let len = block_w
+        .checked_mul(block_h)
+        .ok_or(ReconError::ArithmeticOverflow {
+            context: "compound prediction sample count",
+        })?;
+    let run = |reference, warp, mv, samples: &mut [i32]| {
+        compound_ref_intermediate(
+            backend,
+            info,
+            reference,
+            plane,
+            block.rect,
+            target,
+            warp,
+            mv,
+            block.interp,
+            (sub_x, sub_y),
+            offset,
+            samples,
+        )
+    };
+    let pred0 = grown(first, len);
+    let pred1 = grown(second, len);
+    let scaling0 = run(block.reference0, block.warp_params[0], block.mv0, pred0)?;
+    let scaling1 = run(block.reference1, block.warp_params[1], block.mv1, pred1)?;
     if !matches!(blend, CompoundBlend::Average { .. }) {
         let [_, (_, chroma_x, chroma_y), _] = mc_planes(info.pixel_format());
         let layout = compound_mask::PlaneLayout {
             plane,
-            size: (prediction.block_w, prediction.block_h),
+            size: (block_w, block_h),
             sub: (sub_x, sub_y),
             chroma_sub: (chroma_x, chroma_y),
-            scalings: [prediction.scaling0, prediction.scaling1],
+            scalings: [scaling0, scaling1],
             frame: (frame_w, frame_h),
         };
         let output = (samples, stride);
@@ -900,11 +930,11 @@ fn predict_compound_plane_output<T: ReconSample>(
         pred0,
         pred1,
         info.bit_depth(),
-        prediction.block_w,
-        prediction.block_h,
+        block_w,
+        block_h,
         blend,
-        prediction.scaling0,
-        prediction.scaling1,
+        scaling0,
+        scaling1,
         frame_w,
         frame_h,
         samples,
@@ -1001,15 +1031,6 @@ fn predict_compound_average_pred0_into<T: ReconSample>(
     )
 }
 
-struct CompoundPlanePrediction {
-    pred0: Vec<i32>,
-    pred1: Vec<i32>,
-    block_w: usize,
-    block_h: usize,
-    scaling0: PlaneScaling,
-    scaling1: PlaneScaling,
-}
-
 #[derive(Default)]
 pub(crate) struct McScratch {
     compound_predictions: [Vec<i32>; 2],
@@ -1068,51 +1089,18 @@ std::thread_local! {
         const { std::cell::RefCell::new([None, None]) };
 }
 
-fn take_compound_prediction_buffers(len: usize) -> [Vec<i32>; 2] {
-    COMPOUND_PREDICTION_BUFFERS.with(|slot| {
-        let mut buffers = slot.take().unwrap_or_default();
-        for buffer in &mut buffers {
-            if buffer.len() < len {
-                buffer.resize(len, 0);
-            }
-        }
-        buffers
-    })
+fn with_compound_predictions<R>(predict: impl FnOnce(&mut [Vec<i32>; 2]) -> R) -> R {
+    let mut buffers = COMPOUND_PREDICTION_BUFFERS.take().unwrap_or_default();
+    let result = predict(&mut buffers);
+    COMPOUND_PREDICTION_BUFFERS.set(Some(buffers));
+    result
 }
 
 fn with_compound_primary_prediction<R>(
     len: usize,
     predict: impl FnOnce(&mut [i32]) -> splot_recon::Result<R>,
 ) -> splot_recon::Result<R> {
-    COMPOUND_PREDICTION_BUFFERS.with(|slot| {
-        let mut buffers = slot.take().unwrap_or_default();
-        if buffers[0].len() < len {
-            buffers[0].resize(len, 0);
-        }
-        let result = predict(&mut buffers[0][..len]);
-        slot.set(Some(buffers));
-        result
-    })
-}
-
-impl CompoundPlanePrediction {
-    fn predictions(&self) -> (&[i32], &[i32]) {
-        let len = self.block_w * self.block_h;
-        (
-            self.pred0.get(..len).unwrap_or_default(),
-            self.pred1.get(..len).unwrap_or_default(),
-        )
-    }
-}
-
-impl Drop for CompoundPlanePrediction {
-    fn drop(&mut self) {
-        let buffers = [
-            core::mem::take(&mut self.pred0),
-            core::mem::take(&mut self.pred1),
-        ];
-        COMPOUND_PREDICTION_BUFFERS.with(|slot| slot.set(Some(buffers)));
-    }
+    with_compound_predictions(|buffers| predict(grown(&mut buffers[0], len)))
 }
 
 struct CompoundSubpelPlane<'a, T: ReconSample> {
@@ -1201,60 +1189,6 @@ fn translational_compound_plane<'a, T: ReconSample>(
     Ok(TranslationalCompoundPlane { plane, params })
 }
 
-fn compound_warp_plane_prediction<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    info: DecodedFrameInfo,
-    block: &CompoundMcBlock<'_, T>,
-    plane: PlaneId,
-    sub_x: u32,
-    sub_y: u32,
-    offset: ByteOffset,
-) -> Result<CompoundPlanePrediction> {
-    let (_, _, block_w, block_h) = block.rect.plane_rect(plane, sub_x, sub_y);
-    let sample_count = block_w
-        .checked_mul(block_h)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "compound prediction sample count",
-        })?;
-    let [mut pred0, mut pred1] = take_compound_prediction_buffers(sample_count);
-    let run = |reference, warp, mv, samples: &mut [i32]| {
-        compound_ref_intermediate(
-            backend,
-            info,
-            reference,
-            plane,
-            block.rect,
-            warp,
-            mv,
-            block.interp,
-            sub_x,
-            sub_y,
-            offset,
-            samples,
-        )
-    };
-    let scaling0 = run(
-        block.reference0,
-        block.warp_params[0],
-        block.mv0,
-        &mut pred0[..sample_count],
-    )?;
-    let scaling1 = run(
-        block.reference1,
-        block.warp_params[1],
-        block.mv1,
-        &mut pred1[..sample_count],
-    )?;
-    Ok(CompoundPlanePrediction {
-        pred0,
-        pred1,
-        block_w,
-        block_h,
-        scaling0,
-        scaling1,
-    })
-}
-
 #[expect(clippy::too_many_arguments)]
 fn compound_ref_intermediate<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
@@ -1262,15 +1196,16 @@ fn compound_ref_intermediate<T: ReconSample>(
     reference: ReferenceSamples<'_, T>,
     plane: PlaneId,
     rect: McBlockRect,
+    target: PlaneRect,
     warp_params: Option<[i32; 6]>,
     mv: MotionVector,
     interp: InterpolationFilter,
-    sub_x: u32,
-    sub_y: u32,
+    (sub_x, sub_y): (u32, u32),
     offset: ByteOffset,
     samples: &mut [i32],
 ) -> Result<PlaneScaling> {
-    let (plane_x, plane_y, block_w, block_h) = rect.plane_rect(plane, sub_x, sub_y);
+    let (plane_x, plane_y) = (target.x(), target.y());
+    let (block_w, block_h) = (target.width(), target.height());
     let bit_depth = info.bit_depth();
     let scaling = reference.scaling(plane).with_mv(
         plane_x as i32,

@@ -79,6 +79,7 @@ const FILTERS: [InterpolationFilter; 4] = [
 
 #[test]
 fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
+    let backend = crate::test_backend();
     assert_eq!(SUBPEL_FILTERS.len(), 6);
     for f in &SUBPEL_FILTERS {
         assert_eq!(f[0], [0, 0, 0, 128, 0, 0, 0, 0]);
@@ -101,7 +102,7 @@ fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
         bit_depth: BitDepth::Ten,
         ..full_pel_params(InterpolationFilter::EightTap, 10, 3, 2, 1, 16, 8)
     };
-    subpel_predict_block_into(&vbig, &pc, &mut out).unwrap();
+    subpel_predict_block_into_with(backend, &vbig, &pc, &mut out).unwrap();
     assert_eq!(
         (&out[..30], &out[30..]),
         (&[1023; 30][..], &[u16::MAX; 2][..])
@@ -150,7 +151,7 @@ fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
                 bit_depth: BitDepth::Ten,
             };
             let mut got = vec![0; 256];
-            subpel_predict_block_into(&bview, &p, &mut got).unwrap();
+            subpel_predict_block_into_with(backend, &bview, &p, &mut got).unwrap();
             assert_eq!(got, reference_subpel(&bsamples, 32, 32, &p));
         }
     }
@@ -242,6 +243,7 @@ fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
 
 #[test]
 fn strided_published_vertical_only_and_u8_paths_match_oracle() {
+    let backend = crate::test_backend();
     let mut state = 0x1357_9bdf_2468_ace0u64;
     let (rw, rh, stride) = (16usize, 12usize, 23usize);
     let flat_s: Vec<u16> = (0..rw * rh)
@@ -354,15 +356,19 @@ fn strided_published_vertical_only_and_u8_paths_match_oracle() {
                     };
                     let (st, oracle) = (w + 5, reference_subpel(&wide, uw, uh, &p));
                     let (mut exp, mut comp) = (vec![u16::MAX; st * h + 3], vec![0i32; w * h]);
-                    subpel_predict_block_strided_into(&uview, &p, &mut exp, st).unwrap();
-                    subpel_predict_block_compound_intermediate_into(&uview, &p, None, &mut comp, w)
+                    subpel_predict_block_strided_into_with(backend, &uview, &p, &mut exp, st)
                         .unwrap();
+                    subpel_predict_block_compound_intermediate_into_with(
+                        backend, &uview, &p, None, &mut comp, w,
+                    )
+                    .unwrap();
                     assert_eq!(comp, reference_subpel_compound(&wide, uw, uh, &p));
                     let mut act: Vec<u8> = (0..exp.len())
                         .map(|i| (i as u8).wrapping_mul(37).wrapping_add(0x5a))
                         .collect();
                     let before = act.clone();
-                    subpel_predict_block_strided_into(&uview, &p, &mut act, st).unwrap();
+                    subpel_predict_block_strided_into_with(backend, &uview, &p, &mut act, st)
+                        .unwrap();
                     for r in 0..h {
                         let er = &exp[r * st..r * st + w];
                         assert_eq!(er, &oracle[r * w..(r + 1) * w]);
@@ -440,35 +446,56 @@ fn strided_published_vertical_only_and_u8_paths_match_oracle() {
 
 #[test]
 fn compound_and_validation_match_oracle() {
+    let backend = crate::test_backend();
     let u8v = PlaneSlice::from_contiguous(&[91u8; 1024], 32, 32).unwrap();
     let u16s = vec![80u16; 256];
     let u16v = PlaneSlice::from_contiguous(&u16s, 16, 16).unwrap();
     let valid = full_pel_params(InterpolationFilter::EightTap, 17, 3, 2, 2, 32, 32);
     let mut o8 = vec![0xa5u8; 128];
     assert!(matches!(
-        subpel_predict_block_strided_into(&u8v, &SubpelPredictParams { w: 0, ..valid }, &mut o8, 0),
+        subpel_predict_block_strided_into_with(
+            backend,
+            &u8v,
+            &SubpelPredictParams { w: 0, ..valid },
+            &mut o8,
+            0
+        ),
         Err(ReconError::ZeroDimension { .. })
     ));
     assert!(matches!(
-        subpel_predict_block_strided_into(&u8v, &valid, &mut o8, valid.w - 1),
+        subpel_predict_block_strided_into_with(backend, &u8v, &valid, &mut o8, valid.w - 1),
         Err(ReconError::StrideTooSmall { .. })
     ));
     assert!(matches!(
-        subpel_predict_block_strided_into(&u8v, &valid, &mut o8[..49], valid.w + 5),
+        subpel_predict_block_strided_into_with(backend, &u8v, &valid, &mut o8[..49], valid.w + 5),
         Err(ReconError::BufferLengthMismatch { .. })
     ));
     assert!(o8.iter().all(|&s| s == 0xa5));
     let p4 = full_pel_params(InterpolationFilter::EightTap, 4, 4, 2, 2, 16, 16);
     assert!(matches!(
-        subpel_predict_block_into(&u16v, &p4, &mut [u16::MAX; 15]),
+        subpel_predict_block_into_with(backend, &u16v, &p4, &mut [u16::MAX; 15]),
         Err(ReconError::BufferLengthMismatch { .. })
     ));
     assert!(matches!(
-        subpel_predict_block_compound_intermediate_into(&u16v, &p4, None, &mut [-1i32; 64], 3),
+        subpel_predict_block_compound_intermediate_into_with(
+            backend,
+            &u16v,
+            &p4,
+            None,
+            &mut [-1i32; 64],
+            3
+        ),
         Err(ReconError::StrideTooSmall { .. })
     ));
     assert!(matches!(
-        subpel_predict_block_compound_intermediate_into(&u16v, &p4, None, &mut [-1i32; 24], 7),
+        subpel_predict_block_compound_intermediate_into_with(
+            backend,
+            &u16v,
+            &p4,
+            None,
+            &mut [-1i32; 24],
+            7
+        ),
         Err(ReconError::BufferLengthMismatch { .. })
     ));
     for bad in [
@@ -549,8 +576,15 @@ fn compound_and_validation_match_oracle() {
             vec![0i16; slen],
             vec![i32::MIN; 30],
         );
-        subpel_predict_block_compound_intermediate_into(&v16, &p, Some(&mut scr), &mut out, 7)
-            .unwrap();
+        subpel_predict_block_compound_intermediate_into_with(
+            backend,
+            &v16,
+            &p,
+            Some(&mut scr),
+            &mut out,
+            7,
+        )
+        .unwrap();
         for r in 0..4 {
             assert_eq!(&out[r * 7..r * 7 + 4], &want[r * 4..r * 4 + 4]);
             assert!(out[r * 7 + 4..(r + 1) * 7].iter().all(|&s| s == i32::MIN));
@@ -606,14 +640,7 @@ fn compound_and_validation_match_oracle() {
                     let want = blend_compound_average_weighted(&pred0, &pred1, bd, weight).unwrap();
                     let mut out = vec![u16::MAX; stride * h + 2];
                     subpel_predict_block_compound_average_strided_into_with(
-                        crate::test_backend(),
-                        &v16,
-                        &pd,
-                        &pred0,
-                        weight,
-                        None,
-                        &mut out,
-                        stride,
+                        backend, &v16, &pd, &pred0, weight, None, &mut out, stride,
                     )
                     .unwrap();
                     for r in 0..h {
@@ -634,32 +661,18 @@ fn compound_and_validation_match_oracle() {
                             vec![u8::MAX; stride * h],
                             vec![u8::MAX; stride * h],
                         );
-                        subpel_predict_block_compound_intermediate_into(
-                            &v8, &pd, None, &mut ni, stride,
+                        subpel_predict_block_compound_intermediate_into_with(
+                            backend, &v8, &pd, None, &mut ni, stride,
                         )
                         .unwrap();
                         let want8 = blend_compound_average_weighted(&pred0_8, &pred1_8, bd, weight)
                             .unwrap();
                         subpel_predict_block_compound_average_strided_into_with(
-                            crate::test_backend(),
-                            &v8,
-                            &pd,
-                            &pred0_8,
-                            weight,
-                            None,
-                            &mut o8,
-                            stride,
+                            backend, &v8, &pd, &pred0_8, weight, None, &mut o8, stride,
                         )
                         .unwrap();
                         subpel_predict_block_compound_average_strided_into_with(
-                            crate::test_backend(),
-                            &v8,
-                            &pd,
-                            &pred0_n,
-                            weight,
-                            None,
-                            &mut o8n,
-                            stride,
+                            backend, &v8, &pd, &pred0_n, weight, None, &mut o8n, stride,
                         )
                         .unwrap();
                         for r in 0..h {
@@ -701,7 +714,8 @@ fn compound_and_validation_match_oracle() {
     };
     let vbig = PlaneSlice::from_contiguous(&[40_000u16; 9], 9, 1).unwrap();
     assert!(
-        subpel_predict_block_compound_average_fast_validated_strided_into(
+        subpel_predict_block_compound_average_fast_validated_strided_into_with(
+            backend,
             &vbig,
             &pbig,
             &vbig,
@@ -730,8 +744,8 @@ fn compound_and_validation_match_oracle() {
     ] {
         let mut out = vec![u16::MAX; 128];
         assert_eq!(
-            subpel_predict_block_compound_average_fast_validated_strided_into(
-                &vf0, &base, &vf1, &other, 8, &mut out, 16
+            subpel_predict_block_compound_average_fast_validated_strided_into_with(
+                backend, &vf0, &base, &vf1, &other, 8, &mut out, 16
             ),
             Ok(false)
         );
@@ -792,8 +806,15 @@ fn check_fast<T: ReconSample>(s0: &[T], s1: &[T], bd: BitDepth) {
                     let sent = T::try_from_u16(bd.max_sample()).unwrap();
                     let mut out = vec![sent; stride * h];
                     assert!(
-                        subpel_predict_block_compound_average_fast_validated_strided_into(
-                            &v0, &p0, &v1, &p1, weight, &mut out, stride
+                        subpel_predict_block_compound_average_fast_validated_strided_into_with(
+                            crate::test_backend(),
+                            &v0,
+                            &p0,
+                            &v1,
+                            &p1,
+                            weight,
+                            &mut out,
+                            stride
                         )
                         .unwrap()
                     );

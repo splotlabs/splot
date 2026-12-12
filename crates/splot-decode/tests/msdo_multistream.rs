@@ -622,7 +622,7 @@ fn streaming_chunks_1b_7b_and_flush_recovery() {
         for threads in [1usize, 3, 12] {
             for chunk_size in [1usize, 7] {
                 let actual = context(threads, 2)
-                    .decode_hash_report_reader(ChunkedReader::new(bytes, chunk_size), opts)
+                    .decode_hash_report_reader(ChunkedReader::new(bytes, &[chunk_size]), opts)
                     .unwrap();
                 assert_eq!(
                     actual.frames, expected.frames,

@@ -14,118 +14,14 @@ use splot_core::headers::frame::{
 use splot_core::headers::sequence::parse_sequence_header;
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
-use splot_parallel::ThreadCount;
 use splot_recon::{BitDepth, PixelFormat};
 
 use crate::config::{Config, RateControlMode, TileLayout, scale_dimensions};
-use crate::encoder::{Encoder, FrameCoder};
-use crate::frame::SourceFrame;
-use crate::gop::{GopPlanner, GopStep};
-use crate::intra_frame::IntraFrameCoder;
 use crate::preset::Preset;
 use crate::test_support::{
-    assert_same_samples, avm_decode_variable_sizes, avm_decoder, decode, raw_bytes,
+    EncodedRun, all_filters_config, assert_same_samples, avm_decode_variable_sizes, avm_decoder,
+    check_resize_threads, decode, encode_ippp_with_recon, encode_units, moving_frames,
 };
-
-/// Rich moving test pattern so inter prediction, motion search, and all loop filters engage.
-fn moving_frames(config: &Config, count: usize) -> Vec<SourceFrame> {
-    let sizes = config.plane_sizes().unwrap();
-    let max_val = (1u32 << config.bit_depth.bits()) - 1;
-    let shift = config.bit_depth.bits() - 8;
-    (0..count)
-        .map(|f| {
-            let mut planes: [Vec<u16>; 3] = Default::default();
-            for (p, (out, &size)) in planes.iter_mut().zip(&sizes).enumerate() {
-                let (w, h) = (size.width(), size.height());
-                let mut data = Vec::with_capacity(w * h);
-                for y in 0..h {
-                    for x in 0..w {
-                        let sx = x.wrapping_add(f * 3) as u32;
-                        let sy = y.wrapping_add(f * 2) as u32;
-                        let wave =
-                            ((sx * 7 + sy * 11 + (sx ^ sy) * 3 + (p as u32) * 37) % 220) + 16;
-                        data.push(((wave << shift).min(max_val)) as u16);
-                    }
-                }
-                *out = data;
-            }
-            SourceFrame::new(config, f as u64, planes).unwrap()
-        })
-        .collect()
-}
-
-/// Encodes `frames` through `Encoder` and collects the Annex B temporal units.
-fn encode_units(config: &Config, frames: Vec<SourceFrame>) -> Vec<Vec<u8>> {
-    let mut encoder = Encoder::new(config.clone()).unwrap();
-    let mut units = Vec::new();
-    for frame in frames {
-        encoder.send_frame(frame).unwrap();
-        while let Some(pkt) = encoder.receive_packet().unwrap() {
-            units.push(pkt.data);
-        }
-    }
-    encoder.flush().unwrap();
-    while let Some(pkt) = encoder.receive_packet().unwrap() {
-        units.push(pkt.data);
-    }
-    units
-}
-
-struct EncodedRun {
-    units: Vec<Vec<u8>>,
-    recons: Vec<Vec<u8>>,
-    dims: Vec<(u32, u32)>,
-}
-
-/// Encodes `frames` with `IntraFrameCoder` directly in IPPP coding order so we capture
-/// exact per-frame encoder reconstructions alongside the Annex B units.
-fn encode_ippp_with_recon(config: &Config, frames: &[SourceFrame], qp: u16) -> EncodedRun {
-    let [normal, screen] = config.validated_presets(|_, _| {}).unwrap();
-    let mut coder =
-        IntraFrameCoder::from_presets(config, &normal, normal.screen_detect.then_some(&screen), 0)
-            .unwrap();
-    let mut planner = GopPlanner::new(config.keyint, 1);
-    let mut units = Vec::new();
-    let mut recons = Vec::new();
-    let mut dims = Vec::new();
-    for (idx, frame) in frames.iter().enumerate() {
-        let steps = planner.plan(1).unwrap();
-        let [GopStep::Code(plan)] = steps.as_slice() else {
-            panic!("expected single IPPP code step");
-        };
-        let (width, height) = config
-            .scheduled_dimensions(idx as u64)
-            .unwrap_or((config.width, config.height));
-        let resized;
-        let coded_source = if (width, height) != (config.width, config.height) {
-            resized = frame.resized_to(width, height, config).unwrap();
-            &resized
-        } else {
-            frame
-        };
-        let mut coded = coder
-            .encode_wave(&[(coded_source, *plan, qp)])
-            .unwrap()
-            .pop()
-            .unwrap();
-        coder.commit(&mut coded).unwrap();
-        let [plane_y, plane_u, plane_v] = &coded.recon;
-        let recon_bytes = raw_bytes(
-            [plane_y.as_slice(), plane_u.as_slice(), plane_v.as_slice()]
-                .into_iter()
-                .filter(|p| !p.is_empty()),
-            config.bit_depth,
-        );
-        units.push(coded.temporal_unit);
-        recons.push(recon_bytes);
-        dims.push((width, height));
-    }
-    EncodedRun {
-        units,
-        recons,
-        dims,
-    }
-}
 
 /// Parses every frame header in an IPPP Annex B stream and returns `(override_flag, frame_size)`.
 fn parsed_frame_sizes(annexb: &[u8]) -> Vec<(bool, FrameSize)> {
@@ -181,37 +77,6 @@ fn parsed_frame_sizes(annexb: &[u8]) -> Vec<(bool, FrameSize)> {
         }
     }
     out
-}
-
-/// Builds a config with all in-loop filters (deblock, CDEF, CCSO, GDF, LR) enabled.
-fn all_filters_config(
-    width: u32,
-    height: u32,
-    bit_depth: BitDepth,
-    chroma: PixelFormat,
-    schedule: Vec<u8>,
-) -> Config {
-    let mut config = Config::new(width, height);
-    config.bit_depth = bit_depth;
-    config.chroma = chroma;
-    config.preset = Preset::new(9).unwrap();
-    config.rate_control = RateControlMode::ConstantQp { qp: 100 };
-    config.resize_schedule = schedule;
-    config.preset_overrides = vec![
-        ("mini_gop_size".to_owned(), "1".to_owned()),
-        ("bitrate_mini_gop_size".to_owned(), "1".to_owned()),
-        ("loop_filter_search".to_owned(), "1".to_owned()),
-        ("cdef_strengths".to_owned(), "2".to_owned()),
-        ("ccso_candidates".to_owned(), "1".to_owned()),
-        ("gdf_candidates".to_owned(), "1".to_owned()),
-        ("lr_unit_sizes".to_owned(), "1".to_owned()),
-        ("wiener_ns".to_owned(), "1".to_owned()),
-        ("wiener_ns_chroma".to_owned(), "1".to_owned()),
-        ("mv_prediction".to_owned(), "true".to_owned()),
-        ("compound_candidates".to_owned(), "2".to_owned()),
-        ("warp".to_owned(), "1".to_owned()),
-    ];
-    config
 }
 
 #[test]
@@ -300,23 +165,8 @@ fn resize_schedule_is_byte_identical_across_1_2_and_8_threads_and_mini_gop() {
     };
     base.resize_schedule = vec![8, 12, 16, 12, 8];
 
-    let frames = moving_frames(&base, 6);
-    let mut outputs = Vec::new();
-    for threads in [1usize, 2, 8] {
-        let mut cfg = base.clone();
-        cfg.threads = ThreadCount::from(threads);
-        let annexb: Vec<u8> = encode_units(&cfg, frames.clone()).concat();
-        outputs.push(annexb);
-    }
-    assert_eq!(
-        outputs[0], outputs[1],
-        "1 vs 2 threads must be byte-identical"
-    );
-    assert_eq!(
-        outputs[0], outputs[2],
-        "1 vs 8 threads must be byte-identical"
-    );
-    let decoded = decode(&outputs[0]);
+    let stream = check_resize_threads(&base);
+    let decoded = decode(&stream);
     assert!(!decoded.is_empty());
 }
 
