@@ -10,6 +10,9 @@ use splot_recon::{
 
 use crate::pipeline::frame_progress::{FrameProgress, FrontierRows};
 
+#[path = "../tests/common/sha256.rs"]
+pub(crate) mod sha256;
+
 pub(crate) fn test_backend() -> splot_core::simd::SimdBackend {
     splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
         .expect("auto backend")

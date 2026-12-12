@@ -11,9 +11,6 @@ use crate::{
 };
 use std::hint::black_box;
 
-#[path = "../../../../tests/common/sha256.rs"]
-mod sha256;
-
 fn compose(
     compositor: &mut AtlasCompositor,
     groups: &[(&AtlasLayout, [&Picture; 2])],
@@ -122,7 +119,7 @@ fn kernel_timing_atlas_compositor() {
                 raw.len(),
                 frames * 144 * 64 * 3 / if depth == BitDepth::Eight { 2 } else { 1 }
             );
-            assert_eq!(sha256::sha256_hex(&raw), sha);
+            assert_eq!(crate::test_support::sha256::sha256_hex(&raw), sha);
         }) {
             continue;
         }

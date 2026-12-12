@@ -21,9 +21,6 @@ use crate::{
     OUTPUT_ERROR_RULE_ID, TemporalLayerSelection,
 };
 
-#[path = "../../tests/common/sha256.rs"]
-mod sha256;
-
 const MONO_FIXTURE: &[u8] =
     include_bytes!("../../../../tests/conformance/vectors/valid/syn-mono-intra-64x64.ivf");
 const PALETTE_FIXTURE: &[u8] = include_bytes!(
@@ -489,7 +486,10 @@ fn queued_grain_survives_writer_failure_and_context_reuse() {
         ),
     ] {
         let expected = collect_raw(&context(ThreadCount::from(1usize)), input).unwrap();
-        assert_eq!(sha256::sha256_hex(&expected), avm_raw_sha256);
+        assert_eq!(
+            crate::test_support::sha256::sha256_hex(&expected),
+            avm_raw_sha256
+        );
         let decoder = context(ThreadCount::from(3usize));
         let error = decoder
             .decode_raw_bytes(input, DecodeOptions::default(), &mut [0u8; 1][..])
