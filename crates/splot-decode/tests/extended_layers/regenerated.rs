@@ -54,7 +54,7 @@ fn independently_encoded_layers_match_avm_across_reset_and_sparse_updates() {
                 let mut selected = Vec::new();
                 context(threads, 2)
                     .decode_raw_reader(
-                        ChunkedReader::new(input, 7),
+                        ChunkedReader::new(input, &[7]),
                         DecodeOptions::default().with_extended_layer_selection(
                             ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(layer)),
                         ),

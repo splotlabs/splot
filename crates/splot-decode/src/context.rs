@@ -86,14 +86,6 @@ impl DecodeContext {
         plan_byte_stream(bytes, &options)
     }
 
-    fn run<T>(
-        reader: &mut (dyn Read + Send),
-        options: &DecodeOptions,
-        decode: impl FnOnce(&mut dyn UnitSource) -> Result<T>,
-    ) -> Result<T> {
-        decode(&mut ReaderUnits::new(reader, options.limits()))
-    }
-
     fn write_stream(
         &self,
         reader: &mut (dyn Read + Send),
@@ -101,9 +93,8 @@ impl DecodeContext {
         writer: &mut (dyn std::io::Write + Send),
         write: StreamWriter,
     ) -> Result<()> {
-        Self::run(reader, options, |source| {
-            write(source, options, &self.session, writer)
-        })
+        let mut source = ReaderUnits::new(reader, options.limits());
+        write(&mut source, options, &self.session, writer)
     }
 
     /// [`Self::decode_hash_report_reader`] over in-memory bytes.
@@ -127,14 +118,13 @@ impl DecodeContext {
         mut reader: R,
         options: DecodeOptions,
     ) -> Result<DecodeHashReport> {
-        Self::run(&mut reader, &options, |source| {
-            crate::output::hash::decode_hash_report_from_plan(
-                source,
-                &options,
-                self.threads(),
-                &self.session,
-            )
-        })
+        let mut source = ReaderUnits::new(&mut reader, options.limits());
+        crate::output::hash::decode_hash_report_from_plan(
+            &mut source,
+            &options,
+            self.threads(),
+            &self.session,
+        )
     }
 
     /// Decodes the supported envelope and discards each displayed frame.
@@ -146,9 +136,8 @@ impl DecodeContext {
         mut reader: R,
         options: DecodeOptions,
     ) -> Result<()> {
-        Self::run(&mut reader, &options, |source| {
-            crate::output::raw::discard_raw_stream_from_plan(source, &options, &self.session)
-        })
+        let mut source = ReaderUnits::new(&mut reader, options.limits());
+        crate::output::raw::discard_raw_stream_from_plan(&mut source, &options, &self.session)
     }
 
     /// [`Self::decode_raw_reader`] over in-memory bytes.

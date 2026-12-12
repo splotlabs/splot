@@ -35,7 +35,8 @@ pub(crate) fn derive_optflow_mv_deltas(
     distances: [i32; 2],
 ) -> Result<Vec<[[i32; 2]; 2]>> {
     let mut scratch = OptflowScratch::default();
-    derive_optflow_mv_deltas_into(
+    derive_optflow_mv_deltas_into_with(
+        crate::test_backend(),
         [pred0, pred1],
         [0; 2],
         width,
@@ -45,7 +46,7 @@ pub(crate) fn derive_optflow_mv_deltas(
         distances,
         &mut scratch,
     )?;
-    Ok(core::mem::take(&mut scratch.deltas))
+    Ok(scratch.deltas)
 }
 
 #[inline]
@@ -112,31 +113,6 @@ fn prepare_optflow_deltas<P: ReconSample>(
         weights.downshift = 0;
     }
     Ok(Some(weights))
-}
-
-#[cfg(test)]
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn derive_optflow_mv_deltas_into<'a, P: ReconSample>(
-    preds: [&[P]; 2],
-    starts: [usize; 2],
-    stride: usize,
-    [width, height]: [usize; 2],
-    unit_size: usize,
-    bit_depth: BitDepth,
-    distances: [i32; 2],
-    scratch: &'a mut OptflowScratch,
-) -> Result<&'a [[[i32; 2]; 2]]> {
-    derive_optflow_mv_deltas_into_with(
-        crate::test_backend(),
-        preds,
-        starts,
-        stride,
-        [width, height],
-        unit_size,
-        bit_depth,
-        distances,
-        scratch,
-    )
 }
 
 /// Derives AV2 § 7.13.3.9 optical-flow deltas for each `unit_size` square using `backend`.
@@ -845,6 +821,7 @@ mod tests {
     /// 0 / max alternating, flat and out-of-range samples.
     #[test]
     fn fused_units_match_the_spec_oracle() {
+        let backend = crate::test_backend();
         let shapes = [
             (8, 8, 4),
             (8, 8, 8),
@@ -909,7 +886,8 @@ mod tests {
                             let context = format!(
                                 "{bit_depth:?} {shape_w}x{shape_h}/{n} {first}/{second} {distances:?} {stride}"
                             );
-                            let got = derive_optflow_mv_deltas_into(
+                            let got = derive_optflow_mv_deltas_into_with(
+                                backend,
                                 [&words[0][..], &words[1][..]],
                                 starts,
                                 stride,
@@ -929,7 +907,8 @@ mod tests {
                                     .map(|&sample| sample.min(255) as u8)
                                     .collect::<Vec<u8>>()
                             });
-                            let got = derive_optflow_mv_deltas_into(
+                            let got = derive_optflow_mv_deltas_into_with(
+                                backend,
                                 [&bytes[0][..], &bytes[1][..]],
                                 starts,
                                 stride,
@@ -949,6 +928,7 @@ mod tests {
 
     #[test]
     fn unit_8x8_u8_and_u16_match_strided_derivation() {
+        let backend = crate::test_backend();
         let fills: [fn(usize, u16) -> u16; 6] = [
             |i, m| ((i * 73 + i / 13 * 29 + (i * i) % 7) as u16) & m,
             |i, m| if (i + i / 13) % 3 == 0 { m } else { 0 },
@@ -980,23 +960,13 @@ mod tests {
                                     u64::from_le_bytes(core::array::from_fn(|c| p[r * 8 + c] as u8))
                                 })
                             });
-                            optflow_unit_8x8_u8_with(
-                                crate::test_backend(),
-                                rows,
-                                distances,
-                                threshold,
-                            )
-                            .unwrap()
+                            optflow_unit_8x8_u8_with(backend, rows, distances, threshold).unwrap()
                         } else {
                             let rows = [&a, &b].map(|p| {
                                 core::array::from_fn(|r| core::array::from_fn(|c| p[r * 8 + c]))
                             });
                             optflow_unit_8x8_u16_with(
-                                crate::test_backend(),
-                                rows,
-                                bit_depth,
-                                distances,
-                                threshold,
+                                backend, rows, bit_depth, distances, threshold,
                             )
                             .unwrap()
                         };
@@ -1012,6 +982,7 @@ mod tests {
 
     #[test]
     fn optflow_weighted_diff_invariants_and_validation() {
+        let backend = crate::test_backend();
         let (left, right) = (
             [0, 1023, 1, 512, 1023, 7, 0, 333],
             [1023, 0, 2, 511, 1023, 9, 0, 1000],
@@ -1041,8 +1012,9 @@ mod tests {
             derive_optflow_mv_deltas(&flat, &flat, 8, 8, 8, BitDepth::Eight, [3, -3]).unwrap(),
             vec![[[0; 2]; 2]]
         );
-        assert_eq!(
-            derive_optflow_mv_deltas_into(
+        let run = |scratch: &mut OptflowScratch| {
+            let deltas = derive_optflow_mv_deltas_into_with(
+                backend,
                 [&flat[..]; 2],
                 [0; 2],
                 8,
@@ -1050,29 +1022,14 @@ mod tests {
                 4,
                 BitDepth::Eight,
                 [1, -2],
-                &mut scratch
+                scratch,
             )
-            .unwrap()
-            .len(),
-            4
-        );
-        let ptr = scratch.deltas.as_ptr();
-        assert_eq!(
-            derive_optflow_mv_deltas_into(
-                [&flat[..]; 2],
-                [0; 2],
-                8,
-                [8, 8],
-                4,
-                BitDepth::Eight,
-                [1, -2],
-                &mut scratch
-            )
-            .unwrap()
-            .len(),
-            4
-        );
-        assert_eq!(scratch.deltas.as_ptr(), ptr);
+            .unwrap();
+            assert_eq!(deltas.len(), 4);
+            scratch.deltas.as_ptr()
+        };
+        let ptr = run(&mut scratch);
+        assert_eq!(run(&mut scratch), ptr);
         let (ramp, base): (Vec<u16>, Vec<u16>) = (
             (0..64).map(|i| 100 + (i % 8) as u16).collect(),
             vec![100u16; 64],
@@ -1109,7 +1066,8 @@ mod tests {
             (&p[..], 16, [8, 8], 2),
         ] {
             assert!(
-                derive_optflow_mv_deltas_into(
+                derive_optflow_mv_deltas_into_with(
+                    backend,
                     [pred0, &p[..]],
                     [0; 2],
                     stride,

@@ -529,10 +529,6 @@ fn frame_tile_count_limit_uses_grid_not_current_group_len() {
 
 #[test]
 fn minimal_tier_admission_and_rejections_are_structured() {
-    (minimal_tier_admission_and_rejections_are_structured_inner)();
-}
-
-fn minimal_tier_admission_and_rejections_are_structured_inner() {
     let payload = [0x80];
     let framing = one_tile_framing(&payload);
     let open_loop_key = TileFrameFacts::new(ObuType::OpenLoopKey, true, true, 0, false);

@@ -653,18 +653,6 @@ mod tests {
             assert_eq!(scheduler.emitted_count, next + 1);
         }
     }
-    struct SingleLayerRetention<'a> {
-        reference: &'a crate::reference::buffer::RuntimeReferenceBuffer,
-        scheduler: &'a mut OutputScheduler,
-    }
-    impl crate::pipeline::FrameRetention for SingleLayerRetention<'_> {
-        fn retains(&self, frame_index: usize) -> bool {
-            self.reference.retains(frame_index) || self.scheduler.retains(frame_index)
-        }
-        fn forget(&mut self, frame_index: usize) {
-            self.scheduler.forget(frame_index);
-        }
-    }
     #[test]
     fn emitted_sample_aliases_retire_without_losing_live_byte_accounting() {
         let source = settled_frame(8, FrameOutputEffects::empty()).unwrap();
@@ -672,9 +660,22 @@ mod tests {
         let source_bytes = retained_bytes;
         let external = source.frame.ready().unwrap();
         let mut frames = FrameStore::from(vec![Some(source), None]);
-        let reference = crate::reference::buffer::RuntimeReferenceBuffer::new(1).unwrap();
-        let mut scheduler = OutputScheduler::new(1);
-        scheduler.pending[0] = Some((0, 0));
+        let mut layers =
+            crate::pipeline::XLayerTable::new(crate::ExternalAtlases::default(), false);
+        let id = splot_core::types::ExtendedLayerId::from_bits(0);
+        let location = crate::PictureProvenance::TEST.sequence_header;
+        layers
+            .init_layer(
+                id,
+                &[],
+                crate::test_support::minimal_intra_sequence_and_core().0,
+                location.offset,
+                location,
+                1,
+                false,
+            )
+            .unwrap();
+        layers.get_mut(id).unwrap().scheduler.pending[0] = Some((0, 0));
         let queue = EmissionQueue::default();
         let mut ring = crate::pipeline::inflight::InflightRing::new(
             core::num::NonZeroUsize::MIN,
@@ -687,13 +688,9 @@ mod tests {
                 PipelineFrameSlot::completed(frames.get(0).unwrap().frame.ready().unwrap());
             assert_eq!(retained_decoded_frame_bytes(&alias).unwrap(), 0);
             frames.entries[1].frame = Some(alias);
-            let mut retention = SingleLayerRetention {
-                reference: &reference,
-                scheduler: &mut scheduler,
-            };
-            crate::pipeline::reclaim_unowned_frames_with(
+            crate::pipeline::reclaim_unowned_frames(
                 &mut frames,
-                &mut retention,
+                &mut layers,
                 &queue,
                 &mut ring,
                 &mut retained_bytes,
@@ -702,14 +699,10 @@ mod tests {
             assert!(frames.get(1).is_none());
             assert_eq!(retained_bytes, source_bytes);
         }
-        scheduler.pending[0] = None;
-        let mut retention = SingleLayerRetention {
-            reference: &reference,
-            scheduler: &mut scheduler,
-        };
-        crate::pipeline::reclaim_unowned_frames_with(
+        layers.get_mut(id).unwrap().scheduler.pending[0] = None;
+        crate::pipeline::reclaim_unowned_frames(
             &mut frames,
-            &mut retention,
+            &mut layers,
             &queue,
             &mut ring,
             &mut retained_bytes,
@@ -720,9 +713,9 @@ mod tests {
             "external samples still need accounting"
         );
         drop(external);
-        crate::pipeline::reclaim_unowned_frames_with(
+        crate::pipeline::reclaim_unowned_frames(
             &mut frames,
-            &mut retention,
+            &mut layers,
             &queue,
             &mut ring,
             &mut retained_bytes,

@@ -569,6 +569,7 @@ mod tests {
     /// predictions and residuals including the `i32` extremes.
     #[test]
     fn write_through_matches_the_buffered_reference_for_every_shape() {
+        let backend = crate::test_backend();
         let mut rng = Rng(0x2f6e_2b1c_9d4a_1357);
         for log2_width in 2..=6u8 {
             for log2_height in 2..=6u8 {
@@ -589,17 +590,12 @@ mod tests {
                 reconstruct_add_residual(&wide, &residual, BitDepth::Ten, &mut expected).unwrap();
                 let mut reference = workspace::<u16>(BitDepth::Ten, frame_width, frame_height, 0);
                 reference
-                    .write_rect_block(PlaneId::Y, x, y, size, &expected)
+                    .write_rect_block_with(backend, PlaneId::Y, x, y, size, &expected)
                     .unwrap();
                 let mut actual = workspace::<u16>(BitDepth::Ten, frame_width, frame_height, 0);
                 let written: Option<()> = actual
                     .with_rect_block_rows_mut(PlaneId::Y, x, y, size, |rows| {
-                        rows.add_block_residual_with(
-                            crate::test_backend(),
-                            BitDepth::Ten,
-                            &wide,
-                            &residual,
-                        )
+                        rows.add_block_residual_with(backend, BitDepth::Ten, &wide, &residual)
                     })
                     .unwrap();
                 assert!(written.is_some(), "{size:?} 10-bit must write through");
@@ -611,17 +607,12 @@ mod tests {
                     .unwrap();
                 let mut reference = workspace::<u8>(BitDepth::Eight, frame_width, frame_height, 0);
                 reference
-                    .write_rect_block(PlaneId::Y, x, y, size, &expected)
+                    .write_rect_block_with(backend, PlaneId::Y, x, y, size, &expected)
                     .unwrap();
                 let mut actual = workspace::<u8>(BitDepth::Eight, frame_width, frame_height, 0);
                 let written: Option<()> = actual
                     .with_rect_block_rows_mut(PlaneId::Y, x, y, size, |rows| {
-                        rows.add_block_residual_with(
-                            crate::test_backend(),
-                            BitDepth::Eight,
-                            &narrow,
-                            &residual,
-                        )
+                        rows.add_block_residual_with(backend, BitDepth::Eight, &narrow, &residual)
                     })
                     .unwrap();
                 assert!(written.is_some(), "{size:?} 8-bit must write through");
@@ -654,17 +645,13 @@ mod tests {
     /// changes, so the frame is untouched on failure.
     #[test]
     fn rejected_inputs_leave_the_plane_unchanged() {
+        let backend = crate::test_backend();
         let size = block(2, 2);
         let mut ws = workspace::<u16>(BitDepth::Ten, 16, 16, 5);
         let untouched = workspace::<u16>(BitDepth::Ten, 16, 16, 5);
 
         let outside = ws.with_rect_block_rows_mut(PlaneId::Y, 20, 20, size, |rows| {
-            rows.add_block_residual_with(
-                crate::test_backend(),
-                BitDepth::Ten,
-                &[0u16; 16],
-                &[1; 16],
-            )
+            rows.add_block_residual_with(backend, BitDepth::Ten, &[0u16; 16], &[1; 16])
         });
         assert!(matches!(
             outside,
@@ -673,7 +660,7 @@ mod tests {
         assert_same_plane(&ws, &untouched, "out-of-frame origin");
 
         let short = ws.with_rect_block_rows_mut(PlaneId::Y, 4, 4, size, |rows| {
-            rows.add_block_residual_with(crate::test_backend(), BitDepth::Ten, &[0u16; 8], &[1; 8])
+            rows.add_block_residual_with(backend, BitDepth::Ten, &[0u16; 8], &[1; 8])
         });
         assert!(matches!(
             short,
@@ -685,12 +672,7 @@ mod tests {
         assert_same_plane(&ws, &untouched, "short prediction");
 
         let out_of_range = ws.with_rect_block_rows_mut(PlaneId::Y, 4, 4, size, |rows| {
-            rows.add_block_residual_with(
-                crate::test_backend(),
-                BitDepth::Ten,
-                &[2000u16; 16],
-                &[1; 16],
-            )
+            rows.add_block_residual_with(backend, BitDepth::Ten, &[2000u16; 16], &[1; 16])
         });
         assert!(matches!(
             out_of_range,

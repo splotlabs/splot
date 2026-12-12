@@ -422,7 +422,7 @@ fn streaming_chunks_thread_counts_and_flush_recovery() {
         for chunk_size in [1usize, 7] {
             let report = context(threads, 2)
                 .decode_hash_report_reader(
-                    ChunkedReader::new(XLAYER3_7_ISOLATION, chunk_size),
+                    ChunkedReader::new(XLAYER3_7_ISOLATION, &[chunk_size]),
                     DecodeOptions::DEFAULT,
                 )
                 .unwrap();
@@ -434,7 +434,7 @@ fn streaming_chunks_thread_counts_and_flush_recovery() {
                 let mut raw = Vec::new();
                 context(threads, 2)
                     .decode_raw_reader(
-                        ChunkedReader::new(XLAYER3_7_ISOLATION, chunk_size),
+                        ChunkedReader::new(XLAYER3_7_ISOLATION, &[chunk_size]),
                         DecodeOptions::default().with_extended_layer_selection(
                             ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(xlayer)),
                         ),

@@ -3,51 +3,55 @@
 
 //! AV2 § 7.21.7 display film-grain output adapter.
 
+use std::sync::Arc;
+
 use splot_core::simd::SimdBackend;
-use splot_recon::{DecodedFrame, FramePlaneSamples, ReconSample};
+use splot_recon::{DecodedFrame, FramePlaneSamples, PlanePool, ReconSample};
 
-use crate::Result;
 use crate::pipeline::{ActiveFilmGrain, PipelineDecodedFrame};
+use crate::{PictureFrame, Result};
 
-/// The grained planes of the last displayed frame, kept for the next one.
+/// Keep the last grained frame at each bit depth to reuse its planes.
 #[derive(Default)]
 pub(crate) struct GrainPlanes {
-    eight: FramePlaneSamples<u8>,
-    ten: FramePlaneSamples<u16>,
+    eight: Option<DecodedFrame<u8>>,
+    ten: Option<DecodedFrame<u16>>,
 }
 
 impl GrainPlanes {
-    /// Dispatches display film-grain output across 8-bit and 10-bit pipeline frames.
-    pub(crate) fn write_display<C: ?Sized>(
-        &mut self,
-        session: &crate::pipeline::DecodeSession,
-        frame: &PipelineDecodedFrame,
+    pub(crate) fn display<'a>(
+        &'a mut self,
+        backend: SimdBackend,
+        frame: &'a PipelineDecodedFrame,
         grain: Option<&ActiveFilmGrain>,
-        ctx: &mut C,
-        write_eight: impl FnOnce(&mut C, &DecodedFrame<u8>) -> Result<()>,
-        write_ten: impl FnOnce(&mut C, &DecodedFrame<u16>) -> Result<()>,
-    ) -> Result<()> {
-        let backend = session.backend().backend();
-        let pool = session.planes();
-        match frame {
-            PipelineDecodedFrame::Eight(frame) => write_display(
-                backend,
-                frame.get(),
-                grain,
-                &mut self.eight,
-                pool.as_ref(),
-                |d| write_eight(ctx, d),
-            ),
-            PipelineDecodedFrame::Ten(frame) => write_display(
-                backend,
-                frame.get(),
-                grain,
-                &mut self.ten,
-                pool.as_ref(),
-                |d| write_ten(ctx, d),
-            ),
-        }
+        pool: &Arc<PlanePool>,
+    ) -> Result<PictureFrame<'a>> {
+        Ok(match frame {
+            PipelineDecodedFrame::Eight(frame) => {
+                PictureFrame::Eight(display(backend, frame, grain, &mut self.eight, pool)?)
+            }
+            PipelineDecodedFrame::Ten(frame) => {
+                PictureFrame::Ten(display(backend, frame, grain, &mut self.ten, pool)?)
+            }
+        })
     }
+}
+
+fn display<'a, T: ReconSample>(
+    backend: SimdBackend,
+    frame: &'a DecodedFrame<T>,
+    grain: Option<&ActiveFilmGrain>,
+    previous: &'a mut Option<DecodedFrame<T>>,
+    pool: &Arc<PlanePool>,
+) -> Result<&'a DecodedFrame<T>> {
+    let Some(grain) = grain else {
+        return Ok(frame);
+    };
+    let spare = previous
+        .take()
+        .map(DecodedFrame::into_plane_samples)
+        .unwrap_or_default();
+    Ok(previous.insert(apply(backend, frame, grain, spare.with_pool(Some(pool)))?))
 }
 
 /// Applies `grain` to `frame` into `spare` using `backend`.
@@ -65,27 +69,4 @@ pub(crate) fn apply<T: ReconSample>(
         grain.grain_seed,
         spare,
     )?)
-}
-
-/// Gives `write` the displayed form of `frame`: the frame itself, or a grained copy in the `spare` planes, which keep its storage for the next frame.
-fn write_display<T: ReconSample>(
-    backend: SimdBackend,
-    frame: &DecodedFrame<T>,
-    grain: Option<&ActiveFilmGrain>,
-    spare: &mut FramePlaneSamples<T>,
-    pool: Option<&std::sync::Arc<splot_recon::PlanePool>>,
-    write: impl FnOnce(&DecodedFrame<T>) -> Result<()>,
-) -> Result<()> {
-    let Some(grain) = grain else {
-        return write(frame);
-    };
-    let grained = apply(
-        backend,
-        frame,
-        grain,
-        core::mem::take(spare).with_pool(pool),
-    )?;
-    let written = write(&grained);
-    *spare = grained.into_plane_samples();
-    written
 }

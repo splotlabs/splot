@@ -47,45 +47,27 @@ pub enum OperatingPointSelection {
 
 impl OperatingPointSelection {
     pub(crate) const fn validate(self) -> Result<()> {
-        match self {
-            Self::None => Ok(()),
-            Self::Global { ops_id, op_index } => {
-                if ops_id > MAX_OPS_ID {
-                    return Err(DecodeError::InvalidOperatingPointSelection {
-                        reason: "operating point set id must be within 0..=15",
-                    });
-                }
-                if op_index > MAX_OP_INDEX {
-                    return Err(DecodeError::InvalidOperatingPointSelection {
-                        reason: "operating point index must be within 0..=6",
-                    });
-                }
-                Ok(())
-            }
-            Self::Local {
-                xlayer_id,
-                ops_id,
-                op_index,
-            } => {
-                if xlayer_id.get() > 30 {
-                    return Err(DecodeError::InvalidOperatingPointSelection {
-                        reason: "local operating point extended layer must be within 0..=30",
-                    });
-                }
-                if ops_id > MAX_OPS_ID {
-                    return Err(DecodeError::InvalidOperatingPointSelection {
-                        reason: "operating point set id must be within 0..=15",
-                    });
-                }
-                if op_index > MAX_OP_INDEX {
-                    return Err(DecodeError::InvalidOperatingPointSelection {
-                        reason: "operating point index must be within 0..=6",
-                    });
-                }
-                Ok(())
-            }
+        let Some((xlayer_id, ops_id, op_index)) = self.target() else {
+            return Ok(());
+        };
+        if matches!(self, Self::Local { .. }) && xlayer_id.get() > 30 {
+            return Err(DecodeError::InvalidOperatingPointSelection {
+                reason: "local operating point extended layer must be within 0..=30",
+            });
         }
+        if ops_id > MAX_OPS_ID {
+            return Err(DecodeError::InvalidOperatingPointSelection {
+                reason: "operating point set id must be within 0..=15",
+            });
+        }
+        if op_index > MAX_OP_INDEX {
+            return Err(DecodeError::InvalidOperatingPointSelection {
+                reason: "operating point index must be within 0..=6",
+            });
+        }
+        Ok(())
     }
+
     pub(crate) fn validate_with(
         self,
         temporal: TemporalLayerSelection,
@@ -93,7 +75,7 @@ impl OperatingPointSelection {
         extended: ExtendedLayerSelection,
     ) -> Result<()> {
         self.validate()?;
-        if !matches!(self, Self::None)
+        if !self.is_none()
             && (!matches!(temporal, TemporalLayerSelection::All)
                 || !matches!(embedded, EmbeddedLayerSelection::All)
                 || !matches!(extended, ExtendedLayerSelection::All))
@@ -122,9 +104,9 @@ impl OperatingPointSelection {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ResolvedOpsTarget {
-    pub(crate) xlayer_mask: u32,
-    pub(crate) per_xlayer: Vec<(ExtendedLayerId, [u8; 8])>,
+struct ResolvedOpsTarget {
+    xlayer_mask: u32,
+    per_xlayer: Vec<(ExtendedLayerId, [u8; 8])>,
 }
 
 /// Resolves operating point membership as OPS OBUs activate, change, or reset (AV2 § 6.10.2 and § 6.10.7).
@@ -207,9 +189,6 @@ impl OperatingPointTracker {
             unavailable_reason: Some("requested operating point is not present before frames"),
         }
     }
-    pub(crate) const fn is_resolved(&self) -> bool {
-        self.resolved.is_some()
-    }
     pub(crate) const fn ever_resolved(&self) -> bool {
         self.ever_resolved
     }
@@ -221,10 +200,7 @@ impl OperatingPointTracker {
         if let Some(resolved) = &self.resolved {
             return (resolved.xlayer_mask & (1u32 << id)) != 0;
         }
-        match self.selection {
-            OperatingPointSelection::Local { .. } => true,
-            OperatingPointSelection::Global { .. } | OperatingPointSelection::None => false,
-        }
+        matches!(self.selection, OperatingPointSelection::Local { .. })
     }
     pub(crate) fn should_fail_unavailable_frame(&self, xlayer: ExtendedLayerId) -> bool {
         if self.resolved.is_some() {
@@ -245,10 +221,8 @@ impl OperatingPointTracker {
             issue: DecodeSourceIssue::frame_unit_conformance(offset, None, "6.10.1", message),
         }
     }
-    pub(crate) fn resolved_entries(&self) -> &[(ExtendedLayerId, [u8; 8])] {
-        self.resolved
-            .as_ref()
-            .map_or(&[][..], |resolved| &resolved.per_xlayer)
+    pub(crate) fn resolved_entries(&self) -> Option<&[(ExtendedLayerId, [u8; 8])]> {
+        Some(&self.resolved.as_ref()?.per_xlayer)
     }
     pub(crate) fn apply_obu(&mut self, envelope: ObuEnvelope<'_>) -> Result<()> {
         let mut reader = BitReader::new(envelope.payload, envelope.payload_offset());

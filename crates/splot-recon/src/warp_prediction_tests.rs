@@ -51,6 +51,7 @@ fn warp_sections_clipped_blocks_and_models_match_oracle() {
 }
 
 fn sections_match_oracle() {
+    let backend = crate::test_backend();
     assert_eq!(WARPED_FILTERS.len(), 449);
     assert_eq!(warped_filter_row(0).len(), WARP_FILTER_TAPS);
     assert!(warp_shear_is_valid(IDENTITY_WARP_PARAMS));
@@ -108,11 +109,20 @@ fn sections_match_oracle() {
                         INTER_ROUND1_NON_COMPOUND
                     };
                     let want = oracle::section_with_shear(&view16, &params, round1, shear);
-                    let got = warp_predict_block(&view16, &params, is_compound).unwrap();
+                    let mut got = [0; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE];
+                    warp_predict_block_into_with(backend, &view16, &params, is_compound, &mut got)
+                        .unwrap();
                     assert_eq!(got, want, "{bd:?} kind={kind} m={mi} ({bx},{by})");
                     if let Some(p8) = &plane8 {
-                        let got8 =
-                            warp_predict_block(&p8.as_plane_ref(), &params, is_compound).unwrap();
+                        let mut got8 = [0; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE];
+                        warp_predict_block_into_with(
+                            backend,
+                            &p8.as_plane_ref(),
+                            &params,
+                            is_compound,
+                            &mut got8,
+                        )
+                        .unwrap();
                         assert_eq!(got8, want);
                     }
                 }
@@ -123,8 +133,14 @@ fn sections_match_oracle() {
                 for (bw, bh) in [(8usize, 8usize), (16, 16), (24, 12), (12, 10)] {
                     let stride = bw + 3;
                     let mut out = vec![0u16; stride * bh];
-                    prep.predict_clipped_into(&view16, [4, 4, bw, bh], &mut out, stride)
-                        .unwrap();
+                    prep.predict_clipped_into_with(
+                        backend,
+                        &view16,
+                        [4, 4, bw, bh],
+                        &mut out,
+                        stride,
+                    )
+                    .unwrap();
                     for sy in (0..bh).step_by(8) {
                         for sx in (0..bw).step_by(8) {
                             let sp = WarpPredictBlockParams {
@@ -148,7 +164,8 @@ fn sections_match_oracle() {
                     }
                     if let Some(p8) = &plane8 {
                         let mut o8 = vec![0u8; stride * bh];
-                        prep.predict_clipped_into(
+                        prep.predict_clipped_into_with(
+                            backend,
                             &p8.as_plane_ref(),
                             [4, 4, bw, bh],
                             &mut o8,
@@ -169,6 +186,7 @@ fn sections_match_oracle() {
 
 #[test]
 fn ext_warp_and_validation_match_oracle() {
+    let backend = crate::test_backend();
     let mut seed = 0x55aa_99ccu32;
     let (rw, rh) = (32usize, 32usize);
     for bd in [BitDepth::Eight, BitDepth::Ten] {
@@ -193,7 +211,8 @@ fn ext_warp_and_validation_match_oracle() {
                 params.reference_scale_y = sy;
                 params.bit_depth = bd;
                 for compound in [false, true] {
-                    let got = ext_warp_predict_unit(&view, &params, 1, 1, compound).unwrap();
+                    let got = ext_warp_predict_unit_with(backend, &view, &params, 1, 1, compound)
+                        .unwrap();
                     let shift = if compound {
                         INTER_ROUND1_COMPOUND
                     } else {
@@ -232,11 +251,11 @@ fn ext_warp_and_validation_match_oracle() {
     .unwrap();
     let mut o = [0u8; 64];
     assert!(
-        prep.predict_clipped_into(&p.as_plane_ref(), [0, 0, 8, 8], &mut o, 4)
+        prep.predict_clipped_into_with(backend, &p.as_plane_ref(), [0, 0, 8, 8], &mut o, 4)
             .is_err()
     );
     assert!(
-        prep.predict_clipped_into(&p.as_plane_ref(), [0, 0, 8, 8], &mut o[..63], 8)
+        prep.predict_clipped_into_with(backend, &p.as_plane_ref(), [0, 0, 8, 8], &mut o[..63], 8)
             .is_err()
     );
     let partial_buf: Vec<u8> = (0..24 * 16).map(|i| ((i * 7 + 3) % 251) as u8).collect();
@@ -244,25 +263,17 @@ fn ext_warp_and_validation_match_oracle() {
     let mut partial_params = default_params(8, 8, 24, 32);
     partial_params.bit_depth = BitDepth::Eight;
     let mut out = [0i32; 64];
-    warp_predict_block_into_with(
-        crate::test_backend(),
-        &partial,
-        &partial_params,
-        false,
-        &mut out,
-    )
-    .unwrap();
+    warp_predict_block_into_with(backend, &partial, &partial_params, false, &mut out).unwrap();
     let mut clamped = partial_params;
     clamped.last_y = 15;
     let mut want = [0i32; 64];
-    warp_predict_block_into_with(crate::test_backend(), &partial, &clamped, false, &mut want)
-        .unwrap();
+    warp_predict_block_into_with(backend, &partial, &clamped, false, &mut want).unwrap();
     assert_eq!(out, want);
 
     let mut clipped = [0u8; 32];
     assert!(matches!(
         ext_warp_predict_block_with(
-            crate::test_backend(),
+            backend,
             &partial,
             &partial_params,
             [6, 4],
@@ -273,7 +284,7 @@ fn ext_warp_and_validation_match_oracle() {
     ));
     assert!(matches!(
         ext_warp_predict_block_with(
-            crate::test_backend(),
+            backend,
             &partial,
             &partial_params,
             [4, 4],
@@ -287,7 +298,7 @@ fn ext_warp_and_validation_match_oracle() {
     ));
     assert!(matches!(
         ext_warp_predict_block_with(
-            crate::test_backend(),
+            backend,
             &partial,
             &partial_params,
             [8, 4],
@@ -301,7 +312,7 @@ fn ext_warp_and_validation_match_oracle() {
     ));
     assert!(matches!(
         ext_warp_predict_block_with(
-            crate::test_backend(),
+            backend,
             &partial,
             &partial_params,
             [4, 4],

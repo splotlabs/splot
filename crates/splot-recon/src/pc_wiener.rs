@@ -144,42 +144,6 @@ pub struct PcWienerFilter<'a> {
     pub subclasses: &'a [u8],
 }
 
-#[cfg(test)]
-#[expect(clippy::too_many_arguments)]
-#[inline]
-pub(crate) fn pc_wiener_classify_grid_padded_classes_into<'a, 'g, T, FT>(
-    params: &PcWienerClassifyParams,
-    cell_cols: usize,
-    cell_rows: usize,
-    source: (&[&[T]], usize, isize, isize),
-    tx_skip: FT,
-    subclasses: &'static [u8; PC_WIENER_LUT_CLASSES],
-    scratch: &mut PcWienerClassifyScratch,
-    output: &'a mut Vec<u8>,
-) -> Result<&'a [u8]>
-where
-    T: ReconSample,
-    FT: FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
-{
-    let (rows, col, origin_x, origin_y) = source;
-    pc_wiener_classify_grid_padded_classes_into_with(
-        crate::test_backend(),
-        params,
-        cell_cols,
-        cell_rows,
-        (
-            CheckedRows::new_with(crate::test_backend(), rows, params.bit_depth)?,
-            col,
-            origin_x,
-            origin_y,
-        ),
-        tx_skip,
-        subclasses,
-        scratch,
-        output,
-    )
-}
-
 /// Executes padded PC-Wiener classification on range-checked `source` rows using startup-selected `backend`.
 /// # Errors
 /// Returns an error on invalid parameters, geometry, or storage, or when `source` was checked against another bit depth.
@@ -935,8 +899,9 @@ pub(crate) fn pc_wiener_filter_block_padded<T: ReconSample>(
     params: &PcWienerFilter<'_>,
     source: (&[&[T]], usize),
 ) -> Result<()> {
-    let rows = CheckedRows::new_with(crate::test_backend(), source.0, params.bit_depth)?;
-    pc_wiener_filter_block_padded_with(crate::test_backend(), output, params, (rows, source.1))
+    let backend = crate::test_backend();
+    let rows = CheckedRows::new_with(backend, source.0, params.bit_depth)?;
+    pc_wiener_filter_block_padded_with(backend, output, params, (rows, source.1))
 }
 
 /// Applies the fixed AV2 § 7.20.4 PC-Wiener filter from padded range-checked rows `(rows, col)`.

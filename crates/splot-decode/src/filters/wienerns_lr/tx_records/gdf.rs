@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use splot_core::headers::frame::{FrameHeaderCore, GdfGeometry, gdf_block_size};
-use splot_core::headers::sequence::{SequenceHeader, SuperblockSize};
+use splot_core::headers::sequence::SequenceHeader;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::SymbolDecoder;
 use std::ops::Range;
@@ -47,12 +47,9 @@ impl GdfState {
             .map_err(|_| gdf_allocation_error())?;
         values.resize(len, 2);
         Ok(Self {
-            active: self.active,
-            block_size: self.block_size,
-            gdf_size4_mask: self.gdf_size4_mask,
-            gdf_size4_shift: self.gdf_size4_shift,
             window,
             values,
+            ..*self
         })
     }
 
@@ -72,10 +69,7 @@ impl GdfState {
         let filter = sequence.filter.as_ref().ok_or_else(gdf_state_error)?;
         let partition = sequence.partition.as_ref().ok_or_else(gdf_state_error)?;
         let frame_is_intra = core.frame_is_intra.ok_or_else(gdf_state_error)?;
-        let sb_size = match (frame_is_intra, partition.seq_sb_size()) {
-            (true, SuperblockSize::Block256x256) => SuperblockSize::Block128x128,
-            (_, s) => s,
-        };
+        let sb_size = partition.frame_sb_size(frame_is_intra);
         let tile = core.tile_info.as_ref().ok_or_else(gdf_state_error)?;
         let geometry = GdfGeometry {
             sb_size,
@@ -88,11 +82,11 @@ impl GdfState {
         };
         let block_size = usize::try_from(gdf_block_size(filter.gdf_unit_matches_sb_size, geometry))
             .map_err(|_| gdf_state_error())?;
-        let sb_size4 = crate::tile::frame_superblock_h4(partition.seq_sb_size(), frame_is_intra);
-        let unit_mi = block_size
-            .checked_div(4)
-            .filter(|&v| v != 0 && v.is_power_of_two() && v.is_multiple_of(sb_size4))
-            .ok_or_else(gdf_state_error)?;
+        let sb_size4 = splot_core::tile::num_4x4_blocks_wide(sb_size) as usize;
+        let unit_mi = block_size / 4;
+        if !unit_mi.is_power_of_two() || !unit_mi.is_multiple_of(sb_size4) {
+            return Err(gdf_state_error());
+        }
         let window = UnitWindow::frame(mi_rows.div_ceil(unit_mi), mi_cols.div_ceil(unit_mi));
         let cells = window.len().ok_or_else(gdf_state_error)?;
         Ok(Self {

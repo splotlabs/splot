@@ -54,26 +54,6 @@ impl<'a, T: ReconSample> IntraSmoothEdges<'a, T> {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn predict_intra_smooth_rect_into<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    mode: IntraSmoothMode,
-    edges: IntraSmoothEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_smooth_rect_into_with(
-        crate::test_backend(),
-        bit_depth,
-        size,
-        mode,
-        edges,
-        output,
-        stride_samples,
-    )
-}
-
 /// Writes rectangular AV2 §7.13.2.13 smooth prediction into caller storage using caller-selected `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_smooth_rect_into_with<T: ReconSample>(
@@ -899,6 +879,7 @@ mod tests {
 
     #[test]
     fn smooth_golden_vectors_stride_and_validation() {
+        let backend = crate::test_backend();
         let (left, above) = ([20u8, 40, 60, 80, 100], [10u8, 30, 50, 70, 90]);
         for (mode, want) in [
             (
@@ -921,7 +902,8 @@ mod tests {
             ),
         ] {
             let mut out = [99u8; 24];
-            predict_intra_smooth_rect_into(
+            predict_intra_smooth_rect_into_with(
+                backend,
                 BitDepth::Eight,
                 rs(2, 2),
                 mode,
@@ -938,7 +920,8 @@ mod tests {
         let mut o8 = [9u8; 16];
         for (l, a) in [(&[1u8; 4][..], &[1u8; 5][..]), (&[1; 5], &[1; 4])] {
             assert!(matches!(
-                predict_intra_smooth_rect_into(
+                predict_intra_smooth_rect_into_with(
+                    backend,
                     BitDepth::Eight,
                     rs(2, 2),
                     IntraSmoothMode::Smooth,
@@ -953,7 +936,8 @@ mod tests {
         let mut o16 = [0u16; 16];
         for (l, a) in [([1, 300, 1, 1, 1], [1; 5]), ([1; 5], [1, 1, 1, 1, 300])] {
             assert!(matches!(
-                predict_intra_smooth_rect_into(
+                predict_intra_smooth_rect_into_with(
+                    backend,
                     BitDepth::Eight,
                     rs(2, 2),
                     IntraSmoothMode::Smooth,
@@ -980,7 +964,8 @@ mod tests {
             Err(ReconError::InvalidBounds { .. })
         ));
         assert!(matches!(
-            predict_intra_smooth_rect_into(
+            predict_intra_smooth_rect_into_with(
+                backend,
                 BitDepth::Ten,
                 rs(2, 2),
                 IntraSmoothMode::Smooth,
@@ -994,7 +979,8 @@ mod tests {
             })
         ));
         assert!(matches!(
-            predict_intra_smooth_rect_into(
+            predict_intra_smooth_rect_into_with(
+                backend,
                 BitDepth::Eight,
                 rs(2, 2),
                 IntraSmoothMode::Smooth,
@@ -1005,7 +991,8 @@ mod tests {
             Err(ReconError::StrideTooSmall { .. })
         ));
         assert!(matches!(
-            predict_intra_smooth_rect_into(
+            predict_intra_smooth_rect_into_with(
+                backend,
                 BitDepth::Eight,
                 rs(2, 2),
                 IntraSmoothMode::Smooth,
@@ -1016,7 +1003,8 @@ mod tests {
             Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert!(matches!(
-            predict_intra_smooth_rect_into(
+            predict_intra_smooth_rect_into_with(
+                backend,
                 BitDepth::Eight,
                 rs(6, 6),
                 IntraSmoothMode::Smooth,
@@ -1032,6 +1020,7 @@ mod tests {
 
     #[test]
     fn u16_lane_groups_match_the_per_sample_reference() {
+        let backend = crate::test_backend();
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move || {
             state ^= state << 13;
@@ -1064,7 +1053,8 @@ mod tests {
                     ] {
                         let stride = size.width() + 3;
                         let mut actual = vec![0u16; stride * size.height()];
-                        predict_intra_smooth_rect_into(
+                        predict_intra_smooth_rect_into_with(
+                            backend,
                             bd,
                             size,
                             mode,
@@ -1093,7 +1083,8 @@ mod tests {
                                 above.iter().map(|&v| v as u8).collect(),
                             );
                             let mut n = vec![0u8; actual.len()];
-                            predict_intra_smooth_rect_into(
+                            predict_intra_smooth_rect_into_with(
+                                backend,
                                 bd,
                                 size,
                                 mode,

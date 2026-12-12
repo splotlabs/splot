@@ -77,13 +77,11 @@ impl<'payload> GeneralIntraMultiblockCursor<SymbolDecoder<'payload>> {
         lr_records: TileTraversalStorage,
     ) -> Result<Self, TilePartitionFrontierError> {
         let frame = minimal_partition_frame_facts(sequence, core)?;
-        let (mi_rows, mi_cols) = frame_mi_dimensions(core)?;
         let tile_rows = work_unit.mi_row_range().start as usize
-            ..(work_unit.mi_row_range().end as usize).min(mi_rows);
+            ..(work_unit.mi_row_range().end as usize).min(frame.mi_rows());
         let tile_cols = work_unit.mi_col_range().start as usize
-            ..(work_unit.mi_col_range().end as usize).min(mi_cols);
-        let mi_size_state =
-            TileMiSizeState::new_for_tile(tile_rows.clone(), tile_cols.clone(), frame.sb_size())?;
+            ..(work_unit.mi_col_range().end as usize).min(frame.mi_cols());
+        let mi_size_state = TileMiSizeState::new_for_tile(tile_rows, tile_cols, frame.sb_size())?;
         let tree = GeneralIntraPartitionTreeCursor::new_with_bytes(
             work_unit, tile_bytes, frame, limits, lr_records,
         )?;
@@ -171,7 +169,7 @@ pub fn minimal_partition_frame_facts(
         .ok_or(TilePartitionFrontierError::MissingFact { fact: "lr_params" })?;
     let loop_restoration = loop_restoration_state(lr_params, num_planes);
 
-    let sb_size_index = frame_sb_size_index(partition.seq_sb_size(), frame_is_intra);
+    let sb_size_index = frame_sb_size_index(partition.frame_sb_size(frame_is_intra));
 
     Ok(TilePartitionFrameFacts::new(
         mi_rows,
@@ -209,7 +207,7 @@ pub fn bridge_partition_frame_facts(
     TilePartitionFrameFacts::new(
         mi_rows,
         mi_cols,
-        frame_sb_size_index(partition.seq_sb_size(), frame_is_intra),
+        frame_sb_size_index(partition.frame_sb_size(frame_is_intra)),
         num_planes,
         subsampling_x,
         subsampling_y,
@@ -272,7 +270,7 @@ fn loop_restoration_state(lr: &LrParams, num_planes: usize) -> TilePartitionLoop
     }
 }
 
-pub(crate) fn frame_mi_dimensions(
+fn frame_mi_dimensions(
     core: &FrameHeaderCore,
 ) -> Result<(usize, usize), TilePartitionFrontierError> {
     let tile_info = core
@@ -301,13 +299,11 @@ pub(crate) fn frame_mi_dimensions(
     Ok((mi_rows, mi_cols))
 }
 
-fn frame_sb_size_index(seq_sb_size: SuperblockSize, frame_is_intra: bool) -> usize {
-    match (seq_sb_size, frame_is_intra) {
-        (SuperblockSize::Block256x256, true) | (SuperblockSize::Block128x128, _) => {
-            BLOCK_128X128_INDEX
-        }
-        (SuperblockSize::Block256x256, false) => BLOCK_256X256_INDEX,
-        (SuperblockSize::Block64x64, _) => BLOCK_64X64_INDEX,
+fn frame_sb_size_index(size: SuperblockSize) -> usize {
+    match size {
+        SuperblockSize::Block64x64 => BLOCK_64X64_INDEX,
+        SuperblockSize::Block128x128 => BLOCK_128X128_INDEX,
+        SuperblockSize::Block256x256 => BLOCK_256X256_INDEX,
     }
 }
 

@@ -44,10 +44,11 @@ fn reference_block(
 
 #[test]
 fn gather_bounds_and_rejections() {
+    let backend = crate::test_backend();
     let (width, stride) = (44, 48);
     let samples = noise(stride * 14, 0x2468_ace1, |s| (s >> 22) as u16);
     let mut luma = CdefLumaSegment::default();
-    assert!(luma.gather(&samples, width, stride, (4, 3)));
+    assert!(luma.gather_with(backend, &samples, width, stride, (4, 3)));
     for block in 0..CDEF_SEGMENT_BLOCKS {
         let win = (1..13).flat_map(|y| {
             let s = y * stride + 2 + 8 * block;
@@ -60,7 +61,7 @@ fn gather_bounds_and_rejections() {
         .map(|i| 300 + ((i % 24) * (i % 24)) as u16)
         .collect();
     let mut pair = CdefPairSegment::default();
-    assert!(pair.gather(&u, &v, 24, 24, (3, 3)));
+    assert!(pair.gather_with(backend, &u, &v, 24, 24, (3, 3)));
     for block in 0..CDEF_SEGMENT_BLOCKS {
         let pr = |p: &[u16]| {
             let [lo, hi] = window_bounds((1..9).flat_map(|y| {
@@ -78,13 +79,13 @@ fn gather_bounds_and_rejections() {
         (width, (4, 3), 405),
         (usize::MAX, (usize::MAX, 3), samples.len()),
     ] {
-        assert!(!luma.gather(&samples[..len], lw, stride, origin));
+        assert!(!luma.gather_with(backend, &samples[..len], lw, stride, origin));
         assert_eq!(luma.range(3), Some([0, u16::MAX]));
-        assert!(!pair.gather(&samples, &samples[..len], 24, stride, origin));
+        assert!(!pair.gather_with(backend, &samples, &samples[..len], 24, stride, origin));
         assert_eq!(pair.range(3), Some(u16::MAX));
     }
-    assert!(!luma.gather(&samples, width, width - 1, (4, 3)));
-    assert!(!pair.gather(&samples, &samples, 24, 23, (3, 3)));
+    assert!(!luma.gather_with(backend, &samples, width, width - 1, (4, 3)));
+    assert!(!pair.gather_with(backend, &samples, &samples, 24, 23, (3, 3)));
     let f = CdefBlockFilter {
         pri_str: 4,
         sec_str: 2,
@@ -529,6 +530,7 @@ fn reference_segment(
 
 #[test]
 fn segment_and_bytes_only_filter_match_per_sample_oracle() {
+    let backend = crate::test_backend();
     let (width, stride) = (44, 48);
     let sets = [
         (4, 2, 3, 1, 4),
@@ -574,9 +576,10 @@ fn segment_and_bytes_only_filter_match_per_sample_oracle() {
                 let blocks = pat.map(|(luma, chroma)| CdefSegmentBlock { luma, chroma });
                 let want = reference_segment([&luma, &u, &v], &st, blocks);
                 let (mut o, mut ou, mut ov) = ([7u16; 40 * 8], [7u16; 20 * 4], [7u16; 20 * 4]);
-                assert!(seg.gather(&luma, width, stride, (4, 3)));
-                assert!(pair.gather(&u, &v, 22, 24, (3, 3)));
-                assert!(cdef_filter_segment(
+                assert!(seg.gather_with(backend, &luma, width, stride, (4, 3)));
+                assert!(pair.gather_with(backend, &u, &v, 22, 24, (3, 3)));
+                assert!(cdef_filter_segment_with(
+                    backend,
                     &seg,
                     &unit,
                     blocks,
@@ -586,22 +589,10 @@ fn segment_and_bytes_only_filter_match_per_sample_oracle() {
                 assert_eq!((o, ou, ov), want);
                 if shift == 0 {
                     let (mut o8, mut u8o, mut v8o) = ([7u8; 40 * 8], [7u8; 20 * 4], [7u8; 20 * 4]);
-                    assert!(seg.gather_bytes_with(
-                        crate::test_backend(),
-                        &l8,
-                        width,
-                        stride,
-                        (4, 3)
-                    ));
-                    assert!(pair.gather_bytes_with(
-                        crate::test_backend(),
-                        &u8_,
-                        &v8,
-                        22,
-                        24,
-                        (3, 3)
-                    ));
-                    assert!(cdef_filter_segment(
+                    assert!(seg.gather_bytes_with(backend, &l8, width, stride, (4, 3)));
+                    assert!(pair.gather_bytes_with(backend, &u8_, &v8, 22, 24, (3, 3)));
+                    assert!(cdef_filter_segment_with(
+                        backend,
                         &seg,
                         &unit,
                         blocks,
@@ -657,7 +648,7 @@ fn u8_quad_and_filter_plan_modes_match_oracle() {
             })
             .collect();
         let mut seg = CdefLumaSegment::default();
-        assert!(seg.gather(&luma, 44, 48, (4, 3)));
+        assert!(seg.gather_with(crate::test_backend(), &luma, 44, 48, (4, 3)));
         for (pri_str, sec_str, damping) in [(4, 2, 4), (21, 0, 5), (0, 10, 6), (12, 8, 5)] {
             let f = CdefBlockFilter {
                 pri_str,
