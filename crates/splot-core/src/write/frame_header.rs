@@ -31,10 +31,7 @@ pub fn write_frame_header_prefix(
         if prefix.is_regular != derive_is_regular(prefix.obu_type) {
             return reject("is_regular");
         }
-        // `startCVS = obu_type == OBU_CLOSED_LOOP_KEY && FirstPictureInTU`. The derivation
-        // consults `FirstPictureInTU` only for a CLK, so every non-CLK type is `Some(false)`;
-        // a CLK may be `Some(true)`, `Some(false)`, or `None` (the input was withheld), none of
-        // which affects a written bit.
+        // Only a closed-loop key can start a CVS, even when the first-picture flag is unknown.
         if prefix.obu_type != ObuType::ClosedLoopKey && prefix.starts_cvs != Some(false) {
             return reject("starts_cvs");
         }

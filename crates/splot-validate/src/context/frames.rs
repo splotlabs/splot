@@ -128,8 +128,6 @@ impl ValidatorContext {
                 core: None,
             };
         };
-        // The resolved prefix fixes the sequence and MFH for this body. The tile
-        // group flag precedes the frame header and does not count toward its size.
         let mut core = init_core_from_prefix(&prefix, obu_type, first_picture_in_tu);
         let parsed = if active_sequence.is_core_ready() {
             parse_core_body_in_layers(

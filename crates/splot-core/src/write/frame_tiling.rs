@@ -146,8 +146,6 @@ pub fn write_tile_info(
                     reject_fh(!valid_tile_starts(&sb_col_starts, sb_cols), "mi_col_starts")?;
                     reject_fh(!valid_tile_starts(&sb_row_starts, sb_rows), "mi_row_starts")?;
                 }
-                // The writer checks the grid, spacing, counts, coverage and log2 values.
-                // Compare the original MI starts below to catch rounding and a wrong end.
                 write_tile_params(w, params, &sb_col_starts, &sb_row_starts, &input)?;
                 (sb_col_starts, sb_row_starts, shift2)
             };

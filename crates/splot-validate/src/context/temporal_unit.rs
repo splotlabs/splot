@@ -672,8 +672,7 @@ impl RapReplayTracker {
         for pending in &self.pending_this_tu {
             let layer = pending.governing_xlayer;
             let senders = pending.this_tu_resend_xlayers;
-            // Each governing RAP makes its own layer decodable. Global resends
-            // are always visible. A dropped leading unit needs no reference.
+            // Each governing RAP makes its own layer decodable. Global resends are always visible.
             if senders.contains(layer) || senders.contains(GLOBAL_XLAYER_ID) {
                 continue;
             }
@@ -709,8 +708,7 @@ impl RapReplayTracker {
             }
         }
         self.pending_this_tu.clear();
-        // Promote resends only after all references saw their own in-unit snapshot.
-        // No future RAP can use a resend that predates the first RAP.
+        // Publish resends after all references have used their own snapshot for this unit.
         if !self.rap_history_any.is_empty() {
             for (&key, &senders) in &self.resent_this_tu {
                 self.resend_events

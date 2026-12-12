@@ -265,8 +265,6 @@ pub fn mux_streams(streams: &[MuxStream<'_>], options: &MuxOptions) -> Result<Ve
     };
     let td_obu = encode_temporal_delimiter_obu().map_err(coding("temporal delimiter"))?;
 
-    // Allow room for layer extensions and wider length fields. Repeated inputs
-    // can alias, so their combined size need not fit in a single allocation.
     let capacity = ordered
         .iter()
         .zip(&parsed)
