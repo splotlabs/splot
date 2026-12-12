@@ -64,6 +64,7 @@ macro_rules! jval_enum {
 
 jval_enum!(
     Leaf(serde_json::Value),
+    Label(&'static str),
     Obj(JsonObj),
     Arr(Vec<JsonObj>),
     Header(ObuHeader),
@@ -82,12 +83,7 @@ struct JsonObj(Vec<(&'static str, JVal)>);
 
 impl Serialize for JsonObj {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap as _;
-        let mut map = serializer.serialize_map(Some(self.0.len()))?;
-        for (k, v) in &self.0 {
-            map.serialize_entry(k, v)?;
-        }
-        map.end()
+        serializer.collect_map(self.0.iter().map(|(key, value)| (*key, value)))
     }
 }
 
@@ -181,7 +177,7 @@ fn inspect_record(
     }
     jobj_push!(obj;
         ?@"frame_header_prefix": frame_prefix.as_ref().map(|p| jobj! {
-            "payload_kind": "frame_header_prefix", "prefix_status": "activation_fields_only",
+            @"payload_kind": "frame_header_prefix", @"prefix_status": "activation_fields_only",
             "cur_mfh_id": p.cur_mfh_id.get(),
             ?"seq_header_id_in_frame_header": p.seq_header_id_in_frame_header,
             ?"referenced_sequence_header_id": p.referenced_sequence_header_id.map(SequenceHeaderId::get),
@@ -457,9 +453,9 @@ fn inspect_frame_views(
             }
         }
         Some(jobj! {
-            "payload_kind": "tile_group_structure", "num_tiles": layout.num_tiles,
+            @"payload_kind": "tile_group_structure", "num_tiles": layout.num_tiles,
             "tile_start_and_end_present_flag": s.tile_start_and_end_present_flag,
-            "tg_start": s.tg_start, "tg_end": s.tg_end, "status": s.outcome.label(),
+            "tg_start": s.tg_start, "tg_end": s.tg_end, @"status": s.outcome.label(),
             ?"header_bytes": s.header_bytes, ?"payload_size": s.payload_size,
             [@]"tile_framing": tile_framing, ?"tile_framing_defect": tile_framing_defect
         })
@@ -479,7 +475,7 @@ fn frame_header_copy_view(
         return None;
     }
     Some(jobj! {
-        "payload_kind": "frame_header_copy",
+        @"payload_kind": "frame_header_copy",
         "copy_region_start_byte": obu.payload_offset().saturating_add(g.consumed_bits / 8).get(),
         "copy_region_start_bit": (g.consumed_bits % 8) as u8,
         "compared": false
@@ -488,10 +484,10 @@ fn frame_header_copy_view(
 
 fn frame_header_core_view(core: &FrameHeaderCore) -> JsonObj {
     jobj! {
-        "payload_kind": "frame_header_core", "status": core.status.label(),
+        @"payload_kind": "frame_header_core", @"status": core.status.label(),
         "cur_mfh_id": core.cur_mfh_id.get(), ?"seq_header_id": core.seq_header_id_in_frame_header,
         ?"show_existing_frame": core.show_existing_frame,
-        ?"frame_type": core.frame_type.map(FrameType::label), ?"frame_is_intra": core.frame_is_intra,
+        ?@"frame_type": core.frame_type.map(FrameType::label), ?"frame_is_intra": core.frame_is_intra,
         ?"immediate_output_frame": core.immediate_output_frame,
         ?"implicit_output_frame": core.implicit_output_frame,
         ?"order_hint_lsb": core.order_hint_lsb, ?"refresh_frame_flags": core.refresh_frame_flags,
@@ -537,7 +533,7 @@ fn frame_header_core_view(core: &FrameHeaderCore) -> JsonObj {
         ?@"gdf": core.gdf_params, ?@"cdef": core.cdef_params,
         ?@"lr": core.lr_params.as_ref().map(|p| {
             let planes: Vec<_> = p.planes.iter().map(|pl| jobj! {
-                "restoration_type": pl.restoration_type.label(),
+                @"restoration_type": pl.restoration_type.label(),
                 "frame_filters_on": pl.frame_filters_on, ?"num_filter_classes": pl.num_filter_classes,
                 ?@"frame_filter_bank": pl.frame_filter_bank.map(Box::new)
             }).collect();
@@ -554,15 +550,15 @@ fn frame_header_core_view(core: &FrameHeaderCore) -> JsonObj {
             jobj! { ?"ccso_frame_flag": p.ccso_frame_flag, [@]"planes": planes }
         }),
         ?@"intra_tail": core.intra_tail.as_ref().map(|t| jobj! {
-            "tx_mode": t.tx_mode.label(), "reference_select": t.reference_select,
+            @"tx_mode": t.tx_mode.label(), "reference_select": t.reference_select,
             "skip_mode_present": t.skip_mode_present, "allow_bawp": t.allow_bawp,
             "allow_warpmv_mode": t.allow_warpmv_mode, "reduced_tx_set": t.reduced_tx_set,
             "use_global_motion": t.use_global_motion, @"film_grain": t.film_grain
         }),
         ?@"sef_film_grain": core.sef_film_grain,
-        ?"sef_trailing_bits": core.sef_trailing_bits.map(SefTrailingBits::label),
+        ?@"sef_trailing_bits": core.sef_trailing_bits.map(SefTrailingBits::label),
         ?@"inter": core.inter.as_ref().map(|i| jobj! {
-            ?"stop": i.stop.map(InterStop::label),
+            ?@"stop": i.stop.map(InterStop::label),
             ?"signal_primary_ref_frame": i.signal_primary_ref_frame,
             ?"disable_cross_frame_cdf_init": i.disable_cross_frame_cdf_init,
             ?"primary_ref_frame": i.primary_ref_frame,
@@ -572,10 +568,10 @@ fn frame_header_core_view(core: &FrameHeaderCore) -> JsonObj {
             ?@"frame_size": i.frame_size, ?"use_bru": i.use_bru, ?"bru_ref": i.bru_ref,
             ?"bru_inactive": i.bru_inactive, ?"use_ref_frame_mvs": i.use_ref_frame_mvs,
             ?"tmvp_sample_step_minus_1": i.tmvp_sample_step_minus_1,
-            ?"tip_frame_mode": i.tip_frame_mode.map(TipFrameMode::label),
+            ?@"tip_frame_mode": i.tip_frame_mode.map(TipFrameMode::label),
             ?"max_drl_bits_minus_1": i.max_drl_bits_minus_1,
-            ?"mv_precision": i.mv_precision.map(MvPrecision::label),
-            ?"interpolation_filter": i.interpolation_filter.map(InterpolationFilter::label),
+            ?@"mv_precision": i.mv_precision.map(MvPrecision::label),
+            ?@"interpolation_filter": i.interpolation_filter.map(InterpolationFilter::label),
             ?"frame_enabled_motion_modes": i.frame_enabled_motion_modes,
             ?"disable_cdf_update": i.disable_cdf_update,
             "has_invalid_ref_frame_idx": i.has_invalid_ref_frame_idx
@@ -589,22 +585,22 @@ fn inspect_payload_status(
 ) -> JsonObj {
     match payload {
         Ok(PayloadStatus::Parsed(p)) => jobj! {
-            "status": "parsed", "syntax": p.syntax_name(), "feature": p.feature_id()
+            @"status": "parsed", @"syntax": p.syntax_name(), @"feature": p.feature_id()
         },
-        Ok(PayloadStatus::Opaque(_)) => jobj! { "status": "opaque" },
+        Ok(PayloadStatus::Opaque(_)) => jobj! { @"status": "opaque" },
         Ok(PayloadStatus::PrefixParsed {
             prefix,
             blocked_on,
             feature,
         }) => jobj! {
-            "status": "prefix_parsed_awaiting_state", "syntax": prefix.label(),
-            "feature": feature, "blocked_on": blocked_on
+            @"status": "prefix_parsed_awaiting_state", @"syntax": prefix.label(),
+            @"feature": *feature, @"blocked_on": *blocked_on
         },
         Ok(PayloadStatus::Unimplemented { feature, .. }) => jobj! {
-            "status": "unimplemented", "feature": feature
+            @"status": "unimplemented", @"feature": *feature
         },
         Err(e) => jobj! {
-            "status": "invalid", "feature": "AV2-5.2.1-OBU-DISPATCH", "error": e.to_string()
+            @"status": "invalid", @"feature": "AV2-5.2.1-OBU-DISPATCH", "error": e.to_string()
         },
     }
 }
@@ -632,41 +628,30 @@ impl Serialize for InspectRecords<'_> {
         let mut sequences: [Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize] = Default::default();
         let mut multi_frame_headers = MfhSlotTable::default();
         let mut index = 0usize;
-        match self.0 {
-            ParsedBitstream::AnnexB(parsed) => {
-                let mut seq = serializer.serialize_seq(Some(parsed.obus.len()))?;
-                for obu in &parsed.obus {
-                    seq.serialize_element(&inspect_record(
-                        index,
-                        obu,
-                        &mut sequences,
-                        &mut multi_frame_headers,
-                        None,
-                        None,
-                    ))?;
-                    index += 1;
-                }
-                seq.end()
+        let mut seq = serializer.serialize_seq(None)?;
+        let mut emit = |obus: &[ObuEnvelope<'_>], header, frame| -> Result<(), S::Error> {
+            for obu in obus {
+                seq.serialize_element(&inspect_record(
+                    index,
+                    obu,
+                    &mut sequences,
+                    &mut multi_frame_headers,
+                    header,
+                    frame,
+                ))?;
+                index += 1;
             }
+            Ok(())
+        };
+        match self.0 {
+            ParsedBitstream::AnnexB(parsed) => emit(&parsed.obus, None, None)?,
             ParsedBitstream::Ivf(parsed) => {
-                let total: usize = parsed.frames.iter().map(|f| f.obus.len()).sum();
-                let mut seq = serializer.serialize_seq(Some(total))?;
                 for frame in &parsed.frames {
-                    for obu in &frame.obus {
-                        seq.serialize_element(&inspect_record(
-                            index,
-                            obu,
-                            &mut sequences,
-                            &mut multi_frame_headers,
-                            parsed.header,
-                            Some(frame.frame),
-                        ))?;
-                        index += 1;
-                    }
+                    emit(&frame.obus, parsed.header, Some(frame.frame))?;
                 }
-                seq.end()
             }
         }
+        seq.end()
     }
 }
 
