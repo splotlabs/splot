@@ -33,6 +33,7 @@ impl ValidatorContext {
     pub(super) fn observe_frame_bearing_obu(
         &mut self,
         obu: &ObuEnvelope<'_>,
+        first_picture_in_tu: bool,
         options: &ValidationOptions,
         report: &mut ValidationReport,
     ) -> ObservedFrame {
@@ -40,9 +41,17 @@ impl ValidatorContext {
             return ObservedFrame::default();
         }
         let is_first_tile_group = Self::frame_is_first_tile_group(obu);
-        let first_picture_in_tu = self.first_picture_in_tu(obu.header.extended_layer_id);
         self.frames_seen_in_tu.insert(obu.header.extended_layer_id);
-        let Some(prefix) = parse_frame_prefix(obu, first_picture_in_tu) else {
+        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
+        let obu_type = obu.header.obu_type;
+        let prefix = if obu_type.is_tile_group() {
+            parse_tile_group_prefix(&mut reader, obu_type, Some(first_picture_in_tu))
+                .ok()
+                .and_then(|group| group.frame_header)
+        } else {
+            parse_frame_header_prefix(&mut reader, obu_type, Some(first_picture_in_tu)).ok()
+        };
+        let Some(prefix) = prefix else {
             return ObservedFrame {
                 is_first_tile_group,
                 core: None,
@@ -112,51 +121,45 @@ impl ValidatorContext {
                 first_picture_in_tu,
             );
         }
-        let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-        let parsed_core = if let Some(active_sequence) = self.hls.sequence_header(xlayer, seq_id) {
-            let mfh_record = self.hls.frame_mfh_record(xlayer, prefix.cur_mfh_id, seq_id);
-            let reference_buffer = self.reference_state.known_for(xlayer);
-            Some(parse_frame_core(
+        let Some(active_sequence) = self.hls.sequence_header(xlayer, seq_id) else {
+            self.apply_qm_reset_for_frame(obu, first_picture_in_tu, Some(seq_id), None);
+            return ObservedFrame {
+                is_first_tile_group,
+                core: None,
+            };
+        };
+        // The resolved prefix fixes the sequence and MFH for this body. The tile
+        // group flag precedes the frame header and does not count toward its size.
+        let mut core = init_core_from_prefix(&prefix, obu_type, first_picture_in_tu);
+        let parsed = if active_sequence.is_core_ready() {
+            parse_core_body_in_layers(
                 &mut reader,
-                obu.header,
-                first_picture_in_tu,
+                &mut core,
                 active_sequence,
-                mfh_record,
-                reference_buffer,
-            ))
+                self.hls.frame_mfh_record(xlayer, prefix.cur_mfh_id, seq_id),
+                self.reference_state.known_for(xlayer),
+                obu.header.embedded_layer_id,
+                obu.header.temporal_layer_id,
+            )
         } else {
-            None
+            Ok(())
         };
-        let verified_core_matches = parsed_core
-            .as_ref()
-            .and_then(|res| res.as_ref().ok().and_then(Option::as_ref))
-            .is_some_and(|core| {
-                let referenced = if core.cur_mfh_id.is_zero() {
-                    core.referenced_sequence_header_id
-                } else {
-                    self.hls
-                        .frame_mfh_record(xlayer, prefix.cur_mfh_id, seq_id)
-                        .map(|record| record.mfh_seq_header_id)
-                };
-                referenced == Some(seq_id)
-            });
-        let core_for_qm = if verified_core_matches {
-            parsed_core
-                .as_ref()
-                .and_then(|res| res.as_ref().ok().and_then(Option::as_ref))
-        } else {
-            None
-        };
-        self.apply_qm_reset_for_frame(obu, first_picture_in_tu, Some(seq_id), core_for_qm);
+        core.consumed_bits = reader.consumed_bits() - u64::from(obu_type.is_tile_group());
+        let parsed = parsed.map(|()| &core);
+        self.apply_qm_reset_for_frame(
+            obu,
+            first_picture_in_tu,
+            Some(seq_id),
+            parsed.as_ref().ok().copied(),
+        );
         let mut rap_refs = FrameRapReferences::default();
-        if let Some(parsed) = parsed_core.as_ref()
-            && let Some(state) = self.hls.layer(xlayer)
+        if let Some(state) = self.hls.layer(xlayer)
             && let Some(stored) = &state.sequences[usize::from(seq_id.get())]
         {
             let mfh_record = self.hls.frame_mfh_record(xlayer, prefix.cur_mfh_id, seq_id);
             rap_refs = frame_header_core_checks(
                 obu,
-                parsed.as_ref().map(Option::as_ref),
+                parsed.as_ref().copied(),
                 &mut reader,
                 &stored.header,
                 mfh_record,
@@ -178,14 +181,9 @@ impl ValidatorContext {
             qm_mask &= qm_mask - 1;
             self.note_rap_reference(RapHlsKey::QmLevel { xlayer, level }, xlayer, obu.offset);
         }
-        let core = if verified_core_matches {
-            parsed_core.and_then(|res| res.ok().flatten())
-        } else {
-            None
-        };
         ObservedFrame {
             is_first_tile_group,
-            core,
+            core: parsed.is_ok().then_some(core),
         }
     }
 
@@ -380,7 +378,7 @@ pub(super) struct FrameRapReferences {
 #[expect(clippy::too_many_arguments)]
 pub(super) fn frame_header_core_checks(
     obu: &ObuEnvelope<'_>,
-    parsed: Result<Option<&FrameHeaderCore>, &Error>,
+    parsed: Result<&FrameHeaderCore, &Error>,
     reader: &mut BitReader<'_>,
     active_sequence: &SequenceHeader,
     mfh_record: Option<&MultiFrameHeaderRecord>,
@@ -428,9 +426,9 @@ pub(super) fn frame_header_core_checks(
         }
         (w, h)
     });
-    allocations.check_frame(parsed.ok().flatten(), active_sequence, obu, report);
+    allocations.check_frame(parsed.ok(), active_sequence, obu, report);
     let core = match parsed {
-        Ok(Some(core)) => core,
+        Ok(core) => core,
         Err(Error::InvalidTileParams { kind, .. }) => {
             let rule = match kind {
                 TileParamsErrorKind::TileColsOutOfRange => "frame-header/tile-cols-out-of-range",
@@ -439,7 +437,7 @@ pub(super) fn frame_header_core_checks(
             report.err(rule, "6.17.7.2", off, kind.to_string());
             return FrameRapReferences::default();
         }
-        Ok(None) | Err(_) => return FrameRapReferences::default(),
+        Err(_) => return FrameRapReferences::default(),
     };
     if core.status.is_truncated_in_modeled_region() {
         report.err("frame-header/truncated-frame-header", "6.2.1", off, format!("the OBU payload ends inside the frame header before mandatory frame_header_info() syntax (§5.18.2) could be read (parse stopped: {}); the §6.2.1 OBU payload must contain every mandatory frame-header syntax element", core.status.label()));
@@ -837,46 +835,4 @@ pub(super) fn frame_leadingness(obu_type: ObuType) -> Leadingness {
         | ObuType::BridgeFrame => Leadingness::Regular,
         _ => Leadingness::Indeterminate,
     }
-}
-
-pub(super) fn parse_frame_prefix(
-    obu: &ObuEnvelope<'_>,
-    first_picture_in_tu: bool,
-) -> Option<FrameHeaderPrefix> {
-    let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-    if obu.header.obu_type.is_tile_group() {
-        parse_tile_group_prefix(&mut reader, obu.header.obu_type, Some(first_picture_in_tu))
-            .ok()
-            .and_then(|tile_group| tile_group.frame_header)
-    } else {
-        parse_frame_header_prefix(&mut reader, obu.header.obu_type, Some(first_picture_in_tu)).ok()
-    }
-}
-
-pub(super) fn parse_frame_core(
-    reader: &mut BitReader<'_>,
-    header: ObuHeader,
-    first_picture_in_tu: bool,
-    active_sequence: &SequenceHeader,
-    mfh_record: Option<&MultiFrameHeaderRecord>,
-    reference_state: Option<&ReferenceHeaderState>,
-) -> splot_core::Result<Option<FrameHeaderCore>> {
-    let obu_type = header.obu_type;
-    if obu_type.is_tile_group() {
-        if reader.read_bit()? == 0 {
-            return Ok(None);
-        }
-    } else if !is_frame_bearing(obu_type) {
-        return Ok(None);
-    }
-    let input = FrameHeaderParseInput {
-        obu_type,
-        obu_mlayer_id: header.embedded_layer_id,
-        obu_tlayer_id: header.temporal_layer_id,
-        first_picture_in_tu,
-        active_sequence: Some(active_sequence),
-        mfh_record,
-        reference_state,
-    };
-    parse_frame_header_core(reader, &input).map(Some)
 }
