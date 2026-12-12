@@ -286,40 +286,6 @@ pub(super) fn usdot_lane<const L: usize>(
     acc
 }
 
-impl Job for crate::warp_prediction::WarpSums<'_, '_> {
-    type Output = [[int32x4_t; 2]; 8];
-
-    #[cfg(test)]
-    const CALLABLE: &'static str = "warp.byte.neon";
-
-    #[inline]
-    fn usdot_wins(&self) -> bool {
-        false
-    }
-
-    #[cfg(test)]
-    fn direct_rank(&self) -> u8 {
-        1
-    }
-
-    #[inline]
-    fn mla(self, t: Neon) -> Self::Output {
-        self.baseline(t)
-    }
-
-    /// Safety: caller verified dotprod.
-    #[target_feature(enable = "neon,dotprod")]
-    unsafe fn sdot(self, t: Neon) -> Self::Output {
-        self.dot(t)
-    }
-
-    /// Safety: caller verified i8mm.
-    #[target_feature(enable = "neon,dotprod,i8mm")]
-    unsafe fn usdot(self, t: Neon) -> Self::Output {
-        self.dot(t)
-    }
-}
-
 impl<O: ByteOut> Job for Strip<'_, '_, O> {
     type Output = ();
 

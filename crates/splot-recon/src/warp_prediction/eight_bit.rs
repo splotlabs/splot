@@ -555,7 +555,7 @@ mod avx2 {
 }
 
 #[cfg(target_arch = "aarch64")]
-pub(super) mod neon {
+mod neon {
     use super::{
         EVEN_ODD, NATURAL, Placed, WARPED_TAPS, WARPEDDIFF_PREC_BITS, Window, key, sections, tap,
     };
@@ -646,18 +646,12 @@ pub(super) mod neon {
 
     const WINDOWS: [[u8; 16]; 3] = [window(0), window(4), window(8)];
 
-    pub(crate) struct Sums<'a, 'w>(&'a Window<'w>, [i32; 4], [i32; 2]);
+    struct Sums<'a, 'w>(&'a Window<'w>, [i32; 4], [i32; 2]);
 
     impl Sums<'_, '_> {
         #[inline]
-        pub(crate) fn baseline(self, t: Neon) -> [[int32x4_t; 2]; 8] {
-            let Self(window, shear, phases) = self;
-            mla_sums(t, window, shear, phases)
-        }
-
-        #[inline]
         #[target_feature(enable = "neon,dotprod")]
-        pub(crate) fn dot(self, t: Neon) -> [[int32x4_t; 2]; 8] {
+        fn dot(self, t: Neon) -> [[int32x4_t; 2]; 8] {
             let Self(window, shear, phases) = self;
             vertical(
                 t,
@@ -665,6 +659,45 @@ pub(super) mod neon {
                 shear,
                 phases[1],
             )
+        }
+    }
+
+    #[allow(
+        unsafe_code,
+        reason = "the dot-product selection enters these methods on a CPU detected to have the feature"
+    )]
+    impl dot::Job for Sums<'_, '_> {
+        type Output = [[int32x4_t; 2]; 8];
+
+        #[cfg(test)]
+        const CALLABLE: &'static str = "warp.byte.neon";
+
+        #[inline]
+        fn usdot_wins(&self) -> bool {
+            false
+        }
+
+        #[cfg(test)]
+        fn direct_rank(&self) -> u8 {
+            1
+        }
+
+        #[inline]
+        fn mla(self, t: Neon) -> Self::Output {
+            let Self(window, shear, phases) = self;
+            mla_sums(t, window, shear, phases)
+        }
+
+        /// Safety: caller verified dotprod.
+        #[target_feature(enable = "neon,dotprod")]
+        unsafe fn sdot(self, t: Neon) -> Self::Output {
+            self.dot(t)
+        }
+
+        /// Safety: caller verified i8mm.
+        #[target_feature(enable = "neon,dotprod,i8mm")]
+        unsafe fn usdot(self, t: Neon) -> Self::Output {
+            self.dot(t)
         }
     }
 

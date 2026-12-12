@@ -19,8 +19,6 @@ use crate::math::round2;
 use crate::math::{round2_i32, round2_signed, round2_signed_i32};
 
 mod eight_bit;
-#[cfg(target_arch = "aarch64")]
-pub(crate) use eight_bit::neon::Sums as WarpSums;
 mod ext_unit;
 
 /// AV2 § 7.13.3.19 block-warp predictor side length in samples.
