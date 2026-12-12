@@ -18,7 +18,6 @@ pub(crate) fn write_raw_stream_from_plan(
     source: &mut dyn UnitSource,
     options: &DecodeOptions,
     session: &crate::pipeline::DecodeSession,
-    progress: crate::pipeline::OutputProgress,
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
     let mut seen_xlayer = None;
@@ -26,7 +25,7 @@ pub(crate) fn write_raw_stream_from_plan(
         source,
         options,
         session,
-        progress,
+        crate::pipeline::OutputProgress::writer(options),
         |_| Ok(()),
         |output, frame, pool| {
             super::track_flat_output_xlayer(&mut seen_xlayer, output.extended_layer_id)?;

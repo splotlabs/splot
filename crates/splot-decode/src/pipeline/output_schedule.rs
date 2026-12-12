@@ -28,8 +28,18 @@ struct PendingOutput {
 
 pub(crate) enum OutputProgress {
     BeforeRead,
-    InMemory,
+    Independent,
     Buffered,
+}
+
+impl OutputProgress {
+    pub(crate) fn writer(options: &DecodeOptions) -> Self {
+        if options.independent_input() {
+            Self::Independent
+        } else {
+            Self::BeforeRead
+        }
+    }
 }
 
 pub(super) struct EmissionQueue<'a> {
@@ -75,7 +85,7 @@ impl<'a> EmissionQueue<'a> {
     }
 
     pub(super) fn finish_input_error(&mut self, frames: &FrameStore) -> Result<()> {
-        if !self.failed && matches!(self.progress, OutputProgress::InMemory) {
+        if !self.failed && matches!(self.progress, OutputProgress::Independent) {
             self.progress = OutputProgress::BeforeRead;
             self.drain_settled(frames)?;
         }
@@ -696,7 +706,7 @@ mod tests {
         let mut queue = EmissionQueue::new(
             &session,
             Arc::default(),
-            OutputProgress::BeforeRead,
+            OutputProgress::writer(&DecodeOptions::default()),
             &mut emit,
         );
         charge_emitted_outputs(&DecodeOptions::default(), &frames, 1, &mut queue, &[0]).unwrap();
@@ -705,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    fn in_memory_input_failure_preserves_settled_output_without_retrying_a_writer() {
+    fn independent_input_failure_preserves_settled_output_without_retrying_a_writer() {
         for fail in [false, true] {
             let frames = FrameStore::from(vec![Some(grain_frame())]);
             let session = parallel_session();
@@ -721,7 +731,7 @@ mod tests {
             let mut queue = EmissionQueue::new(
                 &session,
                 Arc::default(),
-                OutputProgress::InMemory,
+                OutputProgress::writer(&DecodeOptions::default().with_independent_input(true)),
                 &mut emit,
             );
             let result =

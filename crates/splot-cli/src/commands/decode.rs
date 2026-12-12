@@ -601,6 +601,12 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
     let input = File::open(&args.input)
         .map(BufReader::new)
         .with_context(|| format!("failed to read input file: {}", args.input.display()))?;
+    let options = options.with_independent_input(
+        matches!(
+            output_format,
+            DecodeOutputFormat::Raw | DecodeOutputFormat::Y4m
+        ) && input.get_ref().metadata().is_ok_and(|info| info.is_file()),
+    );
     let context = DecodeContext::new(
         DecodeRuntimeConfig::new(args.threads).with_frame_delay(args.frame_delay),
     )?;

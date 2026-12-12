@@ -82,6 +82,7 @@ pub struct DecodeOptions {
     output_frame_limit: Option<NonZeroU64>,
     y4m_frame_rate_override: Option<Y4mFrameRate>,
     skip_film_grain: bool,
+    independent_input: bool,
     temporal_layer_selection: TemporalLayerSelection,
     embedded_layer_selection: EmbeddedLayerSelection,
     extended_layer_selection: ExtendedLayerSelection,
@@ -100,6 +101,7 @@ impl DecodeOptions {
             output_frame_limit: None,
             y4m_frame_rate_override: None,
             skip_film_grain: false,
+            independent_input: false,
             temporal_layer_selection: TemporalLayerSelection::All,
             embedded_layer_selection: EmbeddedLayerSelection::All,
             extended_layer_selection: ExtendedLayerSelection::All,
@@ -116,6 +118,7 @@ impl DecodeOptions {
         output_frame_limit, with_output_frame_limit, Option<NonZeroU64>, "Returns the optional caller-requested output-frame limit.", "Returns a copy with an optional caller-requested output-frame limit.";
         y4m_frame_rate_override, with_y4m_frame_rate_override, Option<Y4mFrameRate>, "Returns the optional caller-provided Y4M frame-rate override.", "Returns a copy with an optional caller-provided Y4M frame-rate override.";
         skip_film_grain, with_skip_film_grain, bool, "Returns whether output leaves out film grain synthesis.", "Returns a copy that outputs frames with (`false`, the default) or without (`true`) the film grain of AV2 § 7.21.7.";
+        independent_input, with_independent_input, bool, "Returns whether the reader can advance independently of output.", "Allows raw and Y4M readers to read ahead while display grain finishes. Enable only if reads never depend on the writer making progress. Defaults to `false`. Byte slices always allow read-ahead.";
         temporal_layer_selection, with_temporal_layer_selection, TemporalLayerSelection, "Returns the caller-requested temporal-layer selection policy.", "Returns a copy with the requested temporal-layer selection policy.";
         embedded_layer_selection, with_embedded_layer_selection, EmbeddedLayerSelection, "Returns the caller-requested embedded-layer selection policy.", "Returns a copy with the requested embedded-layer selection policy.";
         extended_layer_selection, with_extended_layer_selection, ExtendedLayerSelection, "Returns the caller-requested extended-layer selection policy.", "Returns a copy with the requested extended-layer selection policy.";
