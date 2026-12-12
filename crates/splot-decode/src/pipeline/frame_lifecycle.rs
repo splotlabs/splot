@@ -44,6 +44,7 @@ pub(crate) fn effective_allow_screen_content_tools(core: &FrameHeaderCore) -> bo
         .unwrap_or(false)
 }
 
+#[derive(Debug)]
 pub(crate) enum PipelineDecodedFrame {
     Eight(SharedFrame<u8>),
     Ten(SharedFrame<u16>),

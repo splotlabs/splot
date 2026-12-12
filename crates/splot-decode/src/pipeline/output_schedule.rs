@@ -14,54 +14,71 @@ use crate::error::Result;
 use crate::support::pipeline_limits::{checked_add, decoded_frame_storage_budget};
 use crate::{DecodeLimitName, DecodeOptions};
 
-#[derive(Default)]
-pub(super) struct EmissionQueue {
-    pending: std::collections::VecDeque<usize>,
+use super::frame_tasks::GrainTask;
+use super::{DecodeSession, PipelineDecodedFrame};
+use std::sync::Arc;
+
+pub(super) type EmitFrame<'a> = dyn FnMut(&PipelineFrame, PipelineDecodedFrame) -> Result<()> + 'a;
+
+struct PendingOutput {
+    index: usize,
+    grain: Option<Arc<GrainTask>>,
 }
 
-impl EmissionQueue {
+pub(super) struct EmissionQueue<'a> {
+    pending: std::collections::VecDeque<PendingOutput>,
+    session: &'a DecodeSession,
+    emit: &'a mut EmitFrame<'a>,
+}
+
+impl<'a> EmissionQueue<'a> {
+    pub(super) fn new(session: &'a DecodeSession, emit: &'a mut EmitFrame<'a>) -> Self {
+        Self {
+            pending: std::collections::VecDeque::new(),
+            session,
+            emit,
+        }
+    }
+
     pub(super) fn holds(&self, frame_index: usize) -> bool {
-        self.pending.contains(&frame_index)
+        self.pending.iter().any(|entry| entry.index == frame_index)
     }
 
-    fn push(&mut self, frame_index: usize) {
-        self.pending.push_back(frame_index);
-    }
-    pub(super) fn drain_settled(
-        &mut self,
-        frames: &FrameStore,
-        emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
-    ) -> Result<()> {
-        self.drain(frames, emit, false)
-    }
-    pub(super) fn flush(
-        &mut self,
-        frames: &FrameStore,
-        emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
-    ) -> Result<()> {
-        self.drain(frames, emit, true)
+    pub(super) fn drain_settled(&mut self, frames: &FrameStore) -> Result<()> {
+        self.drain(frames, usize::MAX)
     }
 
-    fn drain(
-        &mut self,
-        frames: &FrameStore,
-        emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
-        wait: bool,
-    ) -> Result<()> {
-        while let Some(&frame_index) = self.pending.front() {
-            let frame = frames.get(frame_index).ok_or_else(missing_display_frame)?;
+    pub(super) fn flush(&mut self, frames: &FrameStore) -> Result<()> {
+        self.drain(frames, 0)
+    }
+
+    fn drain(&mut self, frames: &FrameStore, max_pending: usize) -> Result<()> {
+        while let Some(entry) = self.pending.front() {
+            let wait = self.pending.len() > max_pending;
+            let frame = frames.get(entry.index).ok_or_else(missing_display_frame)?;
             if !wait && !frame.frame.is_terminal() {
                 break;
             }
             frame.wait_settled()?;
-            emit(frame)?;
+            let samples = if let Some(task) = &entry.grain {
+                if !wait && !task.done() {
+                    break;
+                }
+                if let Some(rows) = self.session.rows() {
+                    rows.wait(|| task.done());
+                }
+                task.take()?
+            } else {
+                frame.ready_frame()?
+            };
+            (self.emit)(frame, samples)?;
             self.pending.pop_front();
         }
         Ok(())
     }
 }
 
-fn missing_display_frame() -> crate::error::DecodeError {
+pub(super) fn missing_display_frame() -> crate::error::DecodeError {
     unsupported(
         "displayed_frame_index_unavailable",
         None,
@@ -73,9 +90,8 @@ pub(super) fn charge_emitted_outputs(
     options: &DecodeOptions,
     frames: &FrameStore,
     emitted_count: usize,
-    queue: &mut EmissionQueue,
+    queue: &mut EmissionQueue<'_>,
     newly: &[usize],
-    emit: &mut dyn FnMut(&PipelineFrame) -> Result<()>,
 ) -> Result<()> {
     if !newly.is_empty() {
         let requested = options
@@ -88,13 +104,45 @@ pub(super) fn charge_emitted_outputs(
             if (first_new + offset) as u64 >= requested {
                 break;
             }
-            queue.drain_settled(frames, emit)?;
+            queue.drain_settled(frames)?;
             let frame = frames.get(frame_index).ok_or_else(missing_display_frame)?;
-            frame.validate_output_effects()?;
-            queue.push(frame_index);
+            if let Err(error) = frame.validate_output_effects() {
+                queue.flush(frames)?;
+                return Err(error);
+            }
+            let grain = match (frame.output_grain(options), queue.session.rows()) {
+                (None, _) => None,
+                (Some(grain), Some(rows)) => {
+                    let depth = queue.session.frame_delay().get().min(rows.threads());
+                    if queue.pending.len() >= depth {
+                        queue.drain(frames, depth - 1)?;
+                    }
+                    Some(GrainTask::schedule(
+                        rows,
+                        frame,
+                        grain,
+                        queue.session.planes(),
+                    ))
+                }
+                (Some(grain), None) => {
+                    queue.flush(frames)?;
+                    frame.wait_settled()?;
+                    let samples = frame.ready_frame()?.apply_grain(
+                        queue.session.backend().backend(),
+                        Some(grain),
+                        queue.session.planes().as_ref(),
+                    )?;
+                    (queue.emit)(frame, samples)?;
+                    continue;
+                }
+            };
+            queue.pending.push_back(PendingOutput {
+                index: frame_index,
+                grain,
+            });
         }
     }
-    queue.drain_settled(frames, emit)
+    queue.drain_settled(frames)
 }
 
 pub(super) fn output_frame_limit_reached(
@@ -558,6 +606,14 @@ mod tests {
         }];
         effects
     }
+    fn test_session() -> DecodeSession {
+        DecodeSession::new(
+            core::num::NonZeroUsize::MIN,
+            None,
+            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap(),
+        )
+    }
+
     #[test]
     fn a_refused_frame_does_not_suppress_the_frames_scheduled_ahead_of_it()
     -> core::result::Result<(), &'static str> {
@@ -569,18 +625,19 @@ mod tests {
         let mut scheduler = OutputScheduler::new(2);
         scheduler.emitted = vec![0, 1];
         scheduler.emitted_count = 2;
-        let mut queue = EmissionQueue::default();
+        let session = test_session();
         let mut widths = Vec::new();
+        let mut emit = |frame: &PipelineFrame, _| {
+            widths.push(frame.frame.info().coded_luma_size().width());
+            Ok(())
+        };
+        let mut queue = EmissionQueue::new(&session, &mut emit);
         let result = charge_emitted_outputs(
             &options,
             &frames,
             scheduler.emitted_count,
             &mut queue,
             &[0, 1],
-            &mut |frame| {
-                widths.push(frame.frame.info().coded_luma_size().width());
-                Ok(())
-            },
         );
         assert!(result.is_err(), "the refused frame still fails the stream");
         assert_eq!(
@@ -675,7 +732,9 @@ mod tests {
         let reference = crate::reference::buffer::RuntimeReferenceBuffer::new(1).unwrap();
         let mut scheduler = OutputScheduler::new(1);
         scheduler.pending[0] = Some((0, 0));
-        let queue = EmissionQueue::default();
+        let session = test_session();
+        let mut emit = |_: &PipelineFrame, _| Ok(());
+        let queue = EmissionQueue::new(&session, &mut emit);
         let mut ring = crate::pipeline::inflight::InflightRing::new(
             core::num::NonZeroUsize::MIN,
             crate::support::decode_buffers::DecodeBuffers::new(),

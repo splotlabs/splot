@@ -155,8 +155,7 @@ fn bru_gdf_corrupt_truncated_and_missing_ref_fail_closed() {
         let truncated =
             repack_frame_obu(fixture, 3, |payload| payload[..payload.len() / 2].to_vec());
         let err = crate::pipeline::decode_frames_from_plan(&truncated, &DecodeOptions::default())
-            .err()
-            .expect("truncated BRU+GDF tile payload must fail");
+            .expect_err("truncated BRU+GDF tile payload must fail");
         assert!(
             matches!(err, DecodeError::MalformedSource { .. }),
             "expected MalformedSource for truncated BRU+GDF tile payload, got {err}"

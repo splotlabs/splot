@@ -38,11 +38,11 @@ fn decode_hash_frames(
     let mut emitted = 0u64;
     crate::pipeline::emit_frames(
         source,
-        options,
+        &options.with_skip_film_grain(true),
         session,
         |_| Ok(()),
-        |output| {
-            completed.push(hash_pipeline_frame(output, emitted)?);
+        |output, frame| {
+            completed.push(hash_pipeline_frame(output, frame, emitted));
             emitted += 1;
             Ok(())
         },
@@ -53,9 +53,10 @@ fn decode_hash_frames(
 /// Hashes one emitted frame, recording `emitted` as its report row index.
 fn hash_pipeline_frame(
     output: &crate::pipeline::PipelineFrame,
+    frame: PipelineDecodedFrame,
     emitted: u64,
-) -> Result<DecodeHashFrame> {
-    Ok(match output.ready_frame()? {
+) -> DecodeHashFrame {
+    match frame {
         PipelineDecodedFrame::Eight(frame) => {
             let hash = DecodedFrameHashInput::new(frame.get()).compute_hash();
             hash_frame_from_decoded(frame.get(), hash.to_hex(), emitted, output)
@@ -64,7 +65,7 @@ fn hash_pipeline_frame(
             let hash = DecodedFrameHashInput::new(frame.get()).compute_hash();
             hash_frame_from_decoded(frame.get(), hash.to_hex(), emitted, output)
         }
-    })
+    }
 }
 
 fn hash_frame_from_decoded<T: ReconSample>(

@@ -13,7 +13,6 @@ use splot_recon::{BitDepth, DecodedFrame, ReconSample, Y4mError, Y4mFrameRate, Y
 use crate::DecodeOptions;
 use crate::bitstream::byte_stream::UnitSource;
 use crate::error::{DecodeOutputError, DecodeOutputOperation, Result};
-use crate::output::film_grain::GrainPlanes;
 use crate::pipeline::PipelineDecodedFrame;
 
 pub(crate) fn write_y4m_stream_to_writer(
@@ -27,35 +26,33 @@ pub(crate) fn write_y4m_stream_to_writer(
     let mut sample_bit_depth = None;
     let mut seen_xlayer = None;
     let frame_rate_override = options.y4m_frame_rate_override();
-    let mut spare = GrainPlanes::default();
     crate::pipeline::emit_frames(
         source,
         options,
         session,
         |header| preflight_y4m_source(header, frame_rate_override),
-        |output| {
+        |output, frame| {
             super::track_flat_output_xlayer(&mut seen_xlayer, output.extended_layer_id)?;
             let rate = output.frame_rate;
             let frame_rate = || {
                 frame_rate_override
                     .map_or_else(|| Y4mFrameRate::new(rate.numerator, rate.denominator), Ok)
             };
-            let frame = output.ready_frame()?;
             let bit_depth = match &frame {
                 PipelineDecodedFrame::Eight(_) => BitDepth::Eight,
                 PipelineDecodedFrame::Ten(_) => BitDepth::Ten,
             };
             ensure_y4m_sample_bit_depth(&mut sample_bit_depth, bit_depth)?;
-            let grain = output.output_grain(options);
-            let mut y4m = (&mut writer, &mut target);
-            spare.write_display(
-                session,
-                &frame,
-                grain,
-                &mut y4m,
-                |(writer, target), display| write_y4m_frame(writer, target, display, frame_rate),
-                |(writer, target), display| write_y4m_frame(writer, target, display, frame_rate),
-            )
+            match &frame {
+                PipelineDecodedFrame::Eight(f) => {
+                    write_y4m_frame(&mut writer, &mut target, f.get(), frame_rate)?;
+                }
+                PipelineDecodedFrame::Ten(f) => {
+                    write_y4m_frame(&mut writer, &mut target, f.get(), frame_rate)?;
+                }
+            }
+            frame.recycle_display(output, options, session);
+            Ok(())
         },
     )?;
     let mut writer = writer.ok_or_else(|| {

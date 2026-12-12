@@ -468,3 +468,23 @@ fn caller_writer_io_error_maps_to_raw_output_diagnostic() {
     assert_eq!(details.source_kind, "io");
     assert!(details.source_message.contains("closed writer"));
 }
+
+#[test]
+fn queued_grain_survives_writer_failure_and_context_reuse() {
+    for input in [
+        &include_bytes!(
+            "../../../../tests/conformance/vectors/valid/syn-bru-inactive-filmgrain-8bit.ivf"
+        )[..],
+        &include_bytes!(
+            "../../../../tests/conformance/vectors/valid/syn-3frame-filmgrain-inter-64x64-10bit.ivf"
+        )[..],
+    ] {
+        let expected = collect_raw(&context(ThreadCount::from(1usize)), input).unwrap();
+        let decoder = context(ThreadCount::from(3usize));
+        let error = decoder
+            .decode_raw_bytes(input, DecodeOptions::default(), &mut [0u8; 1][..])
+            .unwrap_err();
+        assert!(matches!(error, DecodeError::Output { .. }));
+        assert_eq!(collect_raw(&decoder, input).unwrap(), expected);
+    }
+}

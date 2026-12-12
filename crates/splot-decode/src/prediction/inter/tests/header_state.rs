@@ -2377,8 +2377,7 @@ fn bru_lr_corrupt_and_truncated_tile_payloads_fail_closed() {
         let truncated =
             repack_frame_obu(fixture, 3, |payload| payload[..payload.len() / 2].to_vec());
         let err = crate::pipeline::decode_frames_from_plan(&truncated, &DecodeOptions::default())
-            .err()
-            .expect("truncated BRU+LR tile payload must fail");
+            .expect_err("truncated BRU+LR tile payload must fail");
         assert!(
             matches!(err, DecodeError::MalformedSource { .. }),
             "expected MalformedSource for truncated BRU+LR tile payload, got {err}"

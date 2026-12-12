@@ -102,8 +102,8 @@ fn white_noise<S: Simd>(simd: S, noise: &mut Vec<i16>, seed: Option<u16>, len: u
     let rounding = (1 << shift) >> 1;
     let mut sixteen = || {
         for known in [16, 20, 24, 28] {
-            let taps = window >> (known - 16);
-            window |= ((taps ^ (taps >> 1) ^ (taps >> 3) ^ (taps >> 12)) & 0xf) << known;
+            let state = (window >> (known - 16)) as u16;
+            window |= u32::from(super::advance_four(state) >> 12) << known;
         }
         let gaussian = |first_bits: u32x8<S>| {
             let numbers = (u32x8::splat(simd, window) >> first_bits).to_array();

@@ -107,6 +107,7 @@ pub(crate) enum DecoderWork {
     Tip16(Arc<TipFrame<u16>>),
     Finish8(Arc<FinishFrame<u8>>),
     Finish16(Arc<FinishFrame<u16>>),
+    Grain(Arc<GrainTask>),
 }
 
 const _: () = assert!(core::mem::size_of::<DecoderWork>() <= 2 * core::mem::size_of::<usize>());
@@ -122,6 +123,7 @@ macro_rules! delegate_work {
             DecoderWork::Tip16($inner) => $body,
             DecoderWork::Finish8($inner) => $body,
             DecoderWork::Finish16($inner) => $body,
+            DecoderWork::Grain($inner) => $body,
         }
     };
 }
@@ -137,7 +139,7 @@ impl FrameWork for DecoderWork {
             Self::Split16(frame) => frame.claim_critical(),
             Self::Tip8(frame) => frame.claim_critical(),
             Self::Tip16(frame) => frame.claim_critical(),
-            Self::Finish8(_) | Self::Finish16(_) => None,
+            Self::Finish8(_) | Self::Finish16(_) | Self::Grain(_) => None,
         }
     }
 
@@ -157,6 +159,67 @@ impl DecoderWork {
     #[inline]
     pub(crate) fn run_with_backend(&self, backend: SimdBackend, claim: Claim, worker: usize) {
         delegate_work!(self, frame => frame.run_with_backend(backend, claim, worker));
+    }
+}
+
+pub(crate) struct GrainTask {
+    stage: Stage,
+    source: Mutex<Option<PipelineFrameSlot>>,
+    grain: super::ActiveFilmGrain,
+    pool: Option<Arc<splot_recon::PlanePool>>,
+    output: Mutex<Option<Result<super::PipelineDecodedFrame>>>,
+}
+
+impl GrainTask {
+    pub(super) fn schedule(
+        rows: &DecoderRowScheduler,
+        frame: &PipelineFrame,
+        grain: &super::ActiveFilmGrain,
+        pool: Option<Arc<splot_recon::PlanePool>>,
+    ) -> Arc<Self> {
+        let task = Arc::new(Self {
+            stage: Stage::new(1),
+            source: Mutex::new(Some(frame.frame.alias())),
+            grain: grain.clone(),
+            pool,
+            output: Mutex::new(None),
+        });
+        rows.push(DecoderWork::Grain(Arc::clone(&task)));
+        task
+    }
+
+    fn claim(&self) -> Option<Claim> {
+        self.stage
+            .claim(|_| {
+                self.source
+                    .lock()
+                    .as_ref()
+                    .is_some_and(PipelineFrameSlot::is_terminal)
+            })
+            .map(|row| Claim { stage: OUTPUT, row })
+    }
+
+    fn run_with_backend(&self, backend: SimdBackend, claim: Claim, _: usize) {
+        let source = self.source.lock().take();
+        let result = source
+            .ok_or_else(super::missing_display_frame)
+            .and_then(|slot| slot.ready())
+            .and_then(|samples| {
+                samples.apply_grain(backend, Some(&self.grain), self.pool.as_ref())
+            });
+        *self.output.lock() = Some(result);
+        self.stage.finish(claim.row);
+    }
+
+    pub(super) fn done(&self) -> bool {
+        self.stage.is_finished()
+    }
+
+    pub(super) fn take(&self) -> Result<super::PipelineDecodedFrame> {
+        self.output
+            .lock()
+            .take()
+            .ok_or_else(super::missing_display_frame)?
     }
 }
 
