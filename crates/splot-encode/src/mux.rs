@@ -13,6 +13,8 @@
 //! inputs must carry single-layer coded extended layer units without global
 //! prefix metadata or pre-existing global descriptors.
 
+use std::collections::VecDeque;
+
 use crate::headers::{
     MultistreamDescriptor, MultistreamSubStreamInfo, build_msdo, encode_global_lcr_obu,
     encode_global_ops_obus, encode_msdo_obu, encode_multistream_atlas_obu,
@@ -22,8 +24,8 @@ use splot_core::annexb::{ObuEnvelope, parse_annex_b_obus};
 use splot_core::bitio::BitReader;
 use splot_core::headers::content_interpretation::{ColorPrimariesTriple, DerivedColorInfo};
 use splot_core::headers::frame::{
-    FrameHeaderParseInput, FrameHeaderParseStatus, FrameType, RefSlotFacts, ReferenceHeaderState,
-    SefTrailingBits, parse_frame_header_core, parse_frame_header_prefix,
+    FrameHeaderParseStatus, FrameType, RefSlotFacts, ReferenceHeaderState, SefTrailingBits,
+    init_core_from_prefix, is_key_or_switch, parse_core_body_in_layers, parse_frame_header_prefix,
 };
 use splot_core::headers::layer_config_record::LayerConfigurationRecord;
 use splot_core::headers::sequence::{
@@ -31,7 +33,7 @@ use splot_core::headers::sequence::{
     SequenceHeader, SequenceHeaderId, Tier, TimingInfo,
 };
 use splot_core::headers::tile_group::parse_tile_group_prefix;
-use splot_core::hls::{MAX_MFH_NUM, MfhId, MultiFrameHeaderRecord};
+use splot_core::hls_state::ancillary::MfhSlotTable;
 use splot_core::level::level_rate_limits;
 use splot_core::obu::{ObuHeader, ParsedObu, PayloadStatus};
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, TemporalLayerId};
@@ -40,7 +42,6 @@ use splot_core::write::{BitWriter, write_annexb_obu, write_complete_obu, write_o
 use crate::error::{Error, Result, coding};
 
 const SEQ_SLOTS: usize = MAX_SEQ_NUM as usize;
-const MFH_SLOTS: usize = MAX_MFH_NUM as usize;
 const REF_SLOTS: usize = MAX_REF_FRAMES;
 
 /// One independent Annex B AV2 sub-stream supplied to [`mux_streams`].
@@ -78,11 +79,34 @@ struct TuDoh {
     output_hints: Vec<(u8, Option<u32>)>,
 }
 
+#[derive(Default)]
+struct MuxHeaders {
+    sequences: VecDeque<Box<SequenceHeader>>,
+    latest: [Option<usize>; SEQ_SLOTS],
+    active: Option<SequenceHeaderId>,
+    mfhs: MfhSlotTable,
+}
+
+impl MuxHeaders {
+    fn save(&mut self, seq: Box<SequenceHeader>) {
+        let id = seq.general.seq_header_id;
+        self.active.get_or_insert(id);
+        self.latest[usize::from(id.get())] = Some(self.sequences.len());
+        self.sequences.push_back(seq);
+    }
+
+    fn sequence(&self, id: SequenceHeaderId) -> Option<&SequenceHeader> {
+        self.sequences
+            .get(self.latest[usize::from(id.get())]?)
+            .map(Box::as_ref)
+    }
+}
+
 struct ParsedSubStream<'a> {
     xlayer: ExtendedLayerId,
     obus: Vec<ObuEnvelope<'a>>,
     tu_ranges: Vec<(usize, usize)>,
-    all_sequences: Vec<SequenceHeader>,
+    sequences: VecDeque<Box<SequenceHeader>>,
     per_tu_has_rap: Vec<bool>,
     per_tu_dims: Vec<(u32, u32)>,
     per_tu_doh: Vec<TuDoh>,
@@ -240,18 +264,27 @@ pub fn mux_streams(streams: &[MuxStream<'_>], options: &MuxOptions) -> Result<Ve
     };
     let td_obu = encode_temporal_delimiter_obu().map_err(coding("temporal delimiter"))?;
 
-    let mut seen_local_lcrs = vec![0u8; parsed.len()];
-    let mut out = Vec::new();
+    // Allow room for layer extensions and wider length fields. Repeated inputs
+    // can alias, so their combined size need not fit in a single allocation.
+    let capacity = ordered
+        .iter()
+        .zip(&parsed)
+        .try_fold(0usize, |n, (stream, sub)| {
+            n.checked_add(stream.data.len())?
+                .checked_add(2 * sub.obus.len())
+        });
+    let mut out =
+        BitWriter::with_capacity(capacity.filter(|&n| n <= isize::MAX as usize).unwrap_or(0));
     for tu_idx in 0..tu_count {
-        out.extend_from_slice(&td_obu);
+        out.write_le(&td_obu).map_err(coding("global OBU"))?;
         let is_key_tu = tu_idx == 0 || parsed.iter().any(|s| s.per_tu_has_rap[tu_idx]);
         if is_key_tu {
-            out.extend_from_slice(&msdo_obu);
+            out.write_le(&msdo_obu).map_err(coding("global OBU"))?;
             if let Some(lcr) = &global_lcr_obu {
-                out.extend_from_slice(lcr);
+                out.write_le(lcr).map_err(coding("global OBU"))?;
             }
             for ops in &global_ops_obus {
-                out.extend_from_slice(ops);
+                out.write_le(ops).map_err(coding("global OBU"))?;
             }
             if options.atlas {
                 for (slot, sub) in desc.sub_streams.iter_mut().zip(&parsed) {
@@ -261,22 +294,14 @@ pub fn mux_streams(streams: &[MuxStream<'_>], options: &MuxOptions) -> Result<Ve
                 }
                 let atlas_obu =
                     encode_multistream_atlas_obu(&desc).map_err(coding("multistream atlas"))?;
-                out.extend_from_slice(&atlas_obu);
+                out.write_le(&atlas_obu).map_err(coding("global OBU"))?;
             }
         }
-        for (sub, seen_lcr) in parsed.iter().zip(&mut seen_local_lcrs) {
-            let (start, end) = sub.tu_ranges[tu_idx];
-            write_celu_obus(
-                &mut out,
-                sub.xlayer,
-                &sub.obus[start..end],
-                seen_lcr,
-                global_lcr_id,
-                *options,
-            )?;
+        for sub in &mut parsed {
+            write_celu_obus(&mut out, sub, tu_idx, global_lcr_id, *options)?;
         }
     }
-    Ok(out)
+    Ok(out.into_bytes())
 }
 
 #[cold]
@@ -290,23 +315,22 @@ fn parse_sub_stream<'a>(
     if stream.data.is_empty() {
         return Err(mux_err(xlayer_u8, "input bitstream is empty"));
     }
-    let raw_obus = parse_annex_b_obus(stream.data).map_err(|err| Error::MuxInputInvalid {
+    let obus = parse_annex_b_obus(stream.data).map_err(|err| Error::MuxInputInvalid {
         xlayer: xlayer_u8,
         what: format!("invalid Annex B bitstream: {err}"),
     })?;
-    if raw_obus.is_empty() || raw_obus[0].header.obu_type != ObuType::TemporalDelimiter {
+    if obus.is_empty() || obus[0].header.obu_type != ObuType::TemporalDelimiter {
         return Err(mux_err(
             xlayer_u8,
             "Annex B input must start with OBU_TEMPORAL_DELIMITER",
         ));
     }
 
-    let mut obus: Vec<ObuEnvelope<'a>> = Vec::with_capacity(raw_obus.len());
     let mut tu_ranges: Vec<(usize, usize)> = Vec::new();
-    let mut current_start: Option<usize> = None;
+    let mut start = 0;
     let mut source_xlayer: Option<u8> = None;
 
-    for obu in raw_obus {
+    for (i, obu) in obus.iter().enumerate() {
         if obu.header.obu_type == ObuType::TemporalDelimiter {
             if !obu.header.extended_layer_id.is_global() {
                 return Err(mux_err(
@@ -314,16 +338,16 @@ fn parse_sub_stream<'a>(
                     "OBU_TEMPORAL_DELIMITER must use global extended layer 31",
                 ));
             }
-            if let Some(start) = current_start {
-                if start == obus.len() {
+            if i != 0 {
+                if start == i {
                     return Err(mux_err(
                         xlayer_u8,
                         "sub-stream contains an empty temporal unit",
                     ));
                 }
-                tu_ranges.push((start, obus.len()));
+                tu_ranges.push((start, i));
             }
-            current_start = Some(obus.len());
+            start = i + 1;
             continue;
         }
         if obu.header.obu_type == ObuType::Msdo {
@@ -357,27 +381,16 @@ fn parse_sub_stream<'a>(
                 source_xlayer = Some(src_id);
             }
         }
-        obus.push(obu);
     }
-    if let Some(start) = current_start {
-        if start == obus.len() {
-            return Err(mux_err(
-                xlayer_u8,
-                "sub-stream contains an empty temporal unit",
-            ));
-        }
-        tu_ranges.push((start, obus.len()));
+    if start == obus.len() {
+        return Err(mux_err(
+            xlayer_u8,
+            "sub-stream contains an empty temporal unit",
+        ));
     }
-    if tu_ranges.is_empty() {
-        return Err(mux_err(xlayer_u8, "sub-stream contains no temporal units"));
-    }
+    tu_ranges.push((start, obus.len()));
 
-    let mut sequences: Box<[Option<SequenceHeader>; SEQ_SLOTS]> =
-        Box::new(core::array::from_fn(|_| None));
-    let mut mfhs: Box<[Option<MultiFrameHeaderRecord>; MFH_SLOTS]> =
-        Box::new(core::array::from_fn(|_| None));
-    let mut active_seq_id: Option<usize> = None;
-    let mut all_sequences = Vec::new();
+    let mut headers = MuxHeaders::default();
     let mut per_tu_has_rap = Vec::with_capacity(tu_ranges.len());
     let mut per_tu_dims = Vec::with_capacity(tu_ranges.len());
     let mut per_tu_doh = Vec::with_capacity(tu_ranges.len());
@@ -446,10 +459,9 @@ fn parse_sub_stream<'a>(
                         xlayer: xlayer_u8,
                         what: format!("invalid sequence header: {err}"),
                     })?;
-                    let PayloadStatus::Parsed(ParsedObu::SequenceHeader(seq)) = parsed else {
+                    let PayloadStatus::Parsed(ParsedObu::SequenceHeader(mut seq)) = parsed else {
                         return Err(mux_err(xlayer_u8, "failed to parse sequence header"));
                     };
-                    let seq = *seq;
                     if seq.general.single_picture_header_flag {
                         return Err(mux_err(
                             xlayer_u8,
@@ -504,18 +516,17 @@ fn parse_sub_stream<'a>(
                                 ),
                             });
                         }
+                        // Bind this occurrence now. A later local LCR cannot satisfy it.
+                        seq.general.seq_lcr_id = LcrId::from_bits(0);
                         needs_direct_global_lcr = true;
                     }
-                    max_profile = max_profile.max(seq.general.seq_profile_idc);
+                    max_profile = combined_profile(max_profile, seq.general.seq_profile_idc);
                     max_level = max_level.max(seq.general.seq_level_idx);
                     max_tier = max_tier.max(seq.general.seq_tier);
                     max_mlayer_id = max_mlayer_id.max(seq.general.max_mlayer_id);
                     max_tlayer_id = max_tlayer_id.max(seq.general.max_tlayer_id);
                     max_mlayer_count = max_mlayer_count.max(seq.general.seq_max_mlayer_count.get());
-                    let id = usize::from(seq.general.seq_header_id.get());
-                    active_seq_id.get_or_insert(id);
-                    all_sequences.push(seq.clone());
-                    sequences[id] = Some(seq);
+                    headers.save(seq);
                     has_seq = true;
                 }
                 ObuType::ContentInterpretation => {
@@ -542,28 +553,15 @@ fn parse_sub_stream<'a>(
                     let PayloadStatus::Parsed(ParsedObu::MultiFrameHeader(mfh)) = parsed else {
                         return Err(mux_err(xlayer_u8, "failed to parse multi-frame header OBU"));
                     };
-                    let mfh_seq_header_id = SequenceHeaderId::try_new(mfh.mfh_seq_header_id)
-                        .ok_or_else(|| mux_err(xlayer_u8, "MFH seq_header_id out of range"))?;
-                    let raw_id = u32::try_from(mfh.mfh_id())
-                        .map_err(|_| mux_err(xlayer_u8, "MFH id overflows u32"))?;
-                    let mfh_id = MfhId::from_raw(raw_id);
-                    if !mfh_id.in_range() {
+                    if !mfh.seq_header_id_in_range() {
+                        return Err(mux_err(xlayer_u8, "MFH seq_header_id out of range"));
+                    }
+                    if mfh.mfh_id() > u64::from(u32::MAX) {
+                        return Err(mux_err(xlayer_u8, "MFH id overflows u32"));
+                    }
+                    if headers.mfhs.save_from_obu(obu, &mfh).is_none() {
                         return Err(mux_err(xlayer_u8, "MFH id out of range"));
                     }
-                    mfhs[mfh_id.get() as usize] = Some(MultiFrameHeaderRecord {
-                        mfh_id,
-                        mfh_seq_header_id,
-                        mfh_tlayer_id: obu.header.temporal_layer_id,
-                        mfh_mlayer_id: obu.header.embedded_layer_id,
-                        mfh_frame_size: mfh.mfh_frame_size,
-                        mfh_seg_info_present_flag: mfh.mfh_seg_info_present_flag,
-                        mfh_ext_seg_flag: mfh.mfh_ext_seg_flag,
-                        mfh_allow_seg_info_change: mfh.mfh_allow_seg_info_change,
-                        mfh_segment_info: mfh.segment_info,
-                        mfh_deblocking_filter_update: mfh.mfh_deblocking_filter_update,
-                        mfh_apply_deblocking_filter: mfh.mfh_apply_deblocking_filter,
-                        offset: obu.offset,
-                    });
                 }
                 obu_type if is_frame_bearing(obu_type) => {
                     let is_first = if obu_type.is_tile_group() {
@@ -576,9 +574,7 @@ fn parse_sub_stream<'a>(
                             obu,
                             xlayer_u8,
                             first_picture_in_tu,
-                            &sequences,
-                            &mfhs,
-                            &mut active_seq_id,
+                            &mut headers,
                             &mut ref_order,
                             &mut observed_max_tiles,
                             &mut observed_max_tile_cols,
@@ -605,8 +601,9 @@ fn parse_sub_stream<'a>(
                 what: format!("temporal unit {tu_idx} has no coded output frame unit (§ 7.3.6)"),
             });
         }
-        let active = active_seq_id
-            .and_then(|id| sequences[id].as_ref())
+        let active = headers
+            .active
+            .and_then(|id| headers.sequence(id))
             .ok_or_else(|| mux_err(xlayer_u8, "no active sequence header"))?;
         let presence = active.general.mlayer_dependency_map.presence_map();
         let declared = core::array::from_fn(|l| active_ci[l].is_some());
@@ -642,7 +639,7 @@ fn parse_sub_stream<'a>(
         xlayer,
         obus,
         tu_ranges,
-        all_sequences,
+        sequences: headers.sequences,
         per_tu_has_rap,
         per_tu_dims,
         per_tu_doh,
@@ -692,9 +689,7 @@ fn inspect_frame_obu(
     obu: &ObuEnvelope<'_>,
     xlayer_u8: u8,
     first_picture_in_tu: bool,
-    sequences: &[Option<SequenceHeader>; SEQ_SLOTS],
-    mfhs: &[Option<MultiFrameHeaderRecord>; MFH_SLOTS],
-    active_seq_id: &mut Option<usize>,
+    headers: &mut MuxHeaders,
     ref_order: &mut ReferenceHeaderState,
     observed_max_tiles: &mut u32,
     observed_max_tile_cols: &mut u32,
@@ -702,9 +697,9 @@ fn inspect_frame_obu(
     tu_doh: &mut TuDoh,
 ) -> Result<()> {
     let obu_type = obu.header.obu_type;
-    let mut prefix_reader = BitReader::new(obu.payload, obu.payload_offset());
+    let mut reader = BitReader::new(obu.payload, obu.payload_offset());
     let prefix = if obu_type.is_tile_group() {
-        parse_tile_group_prefix(&mut prefix_reader, obu_type, Some(first_picture_in_tu))
+        parse_tile_group_prefix(&mut reader, obu_type, Some(first_picture_in_tu))
             .map_err(|err| Error::MuxInputInvalid {
                 xlayer: xlayer_u8,
                 what: format!("invalid tile-group prefix: {err}"),
@@ -712,45 +707,31 @@ fn inspect_frame_obu(
             .frame_header
             .ok_or_else(|| mux_err(xlayer_u8, "first tile group missing frame header prefix"))?
     } else {
-        parse_frame_header_prefix(&mut prefix_reader, obu_type, Some(first_picture_in_tu)).map_err(
+        parse_frame_header_prefix(&mut reader, obu_type, Some(first_picture_in_tu)).map_err(
             |err| Error::MuxInputInvalid {
                 xlayer: xlayer_u8,
                 what: format!("invalid frame header prefix: {err}"),
             },
         )?
     };
-    let mfh_record = if prefix.cur_mfh_id.is_zero() {
-        None
-    } else {
-        let idx = prefix.cur_mfh_id.get() as usize;
-        Some(
-            mfhs.get(idx)
-                .and_then(Option::as_ref)
-                .ok_or_else(|| mux_err(xlayer_u8, "frame references unavailable MFH"))?,
-        )
-    };
-    let seq_id = if prefix.cur_mfh_id.is_zero() {
-        prefix
+    let (seq_id, mfh_record) = if prefix.cur_mfh_id.is_zero() {
+        let id = prefix
             .referenced_sequence_header_id
-            .map(|id| usize::from(id.get()))
-            .or(*active_seq_id)
+            .or(headers.active)
+            .ok_or_else(|| mux_err(xlayer_u8, "frame header has no active sequence header"))?;
+        (id, None)
     } else {
-        mfh_record.map(|rec| usize::from(rec.mfh_seq_header_id.get()))
-    }
-    .ok_or_else(|| mux_err(xlayer_u8, "frame header has no active sequence header"))?;
-    let seq = sequences
-        .get(seq_id)
-        .and_then(Option::as_ref)
+        let record = headers
+            .mfhs
+            .get(prefix.cur_mfh_id)
+            .ok_or_else(|| mux_err(xlayer_u8, "frame references unavailable MFH"))?;
+        (record.mfh_seq_header_id, Some(record))
+    };
+    headers.active = Some(seq_id);
+    let seq = headers
+        .sequence(seq_id)
         .ok_or_else(|| mux_err(xlayer_u8, "frame references unavailable sequence header"))?;
-    *active_seq_id = Some(seq_id);
 
-    let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-    if obu_type.is_tile_group() {
-        let _ = reader.read_bit().map_err(|err| Error::MuxInputInvalid {
-            xlayer: xlayer_u8,
-            what: format!("truncated tile group OBU: {err}"),
-        })?;
-    }
     let num_refs = seq.inter.as_ref().map_or(8usize, |inter| {
         usize::from(inter.num_ref_frames).min(REF_SLOTS)
     });
@@ -760,20 +741,22 @@ fn inspect_frame_obu(
         ref_order.num_ref_frames = num_refs as u8;
     }
     ref_order.prepare_for_frame(obu_type, first_picture_in_tu);
-    let input = FrameHeaderParseInput {
-        obu_type,
-        obu_mlayer_id: obu.header.embedded_layer_id,
-        obu_tlayer_id: obu.header.temporal_layer_id,
-        first_picture_in_tu,
-        active_sequence: Some(seq),
-        mfh_record,
-        reference_state: Some(ref_order),
-    };
-    let core =
-        parse_frame_header_core(&mut reader, &input).map_err(|err| Error::MuxInputInvalid {
+    let mut core = init_core_from_prefix(&prefix, obu_type, first_picture_in_tu);
+    if seq.is_core_ready() {
+        parse_core_body_in_layers(
+            &mut reader,
+            &mut core,
+            seq,
+            mfh_record,
+            Some(ref_order),
+            obu.header.embedded_layer_id,
+            obu.header.temporal_layer_id,
+        )
+        .map_err(|err| Error::MuxInputInvalid {
             xlayer: xlayer_u8,
             what: format!("invalid frame header: {err}"),
         })?;
+    }
     if core.status.is_truncated_in_modeled_region() {
         return Err(mux_err(xlayer_u8, "truncated frame header"));
     }
@@ -804,7 +787,7 @@ fn inspect_frame_obu(
     let oh_bits = seq.inter.as_ref().map_or(0, |inter| inter.order_hint_bits);
     tu_doh.order_hint_bits.get_or_insert(oh_bits);
 
-    if matches!(obu_type, ObuType::LeadingSef | ObuType::RegularSef) {
+    if obu_type.is_sef() {
         let valid_facts = core
             .frame_to_show_map_idx
             .and_then(|idx| usize::try_from(idx).ok())
@@ -843,7 +826,7 @@ fn inspect_frame_obu(
         ReferenceHeaderState::effective_quantizer(Some(ref_order), &core),
     ) {
         let frame_type = core.frame_type.unwrap_or(FrameType::Key);
-        let is_key_or_switch = matches!(frame_type, FrameType::Key | FrameType::Switch);
+        let is_key_or_switch = is_key_or_switch(frame_type);
         let (num_total_refs, saved_hints, saved_gm) = core.saved_global_motion_state();
         let facts = RefSlotFacts {
             order_hint: full,
@@ -947,58 +930,34 @@ fn verify_doh_alignment(streams: &[ParsedSubStream<'_>], tu_count: usize) -> Res
     Ok(())
 }
 
+fn combined_profile(a: ProfileIdc, b: ProfileIdc) -> ProfileIdc {
+    use ProfileIdc::{Main422Ip1, Main444Ip1};
+    match (a, b) {
+        (Main422Ip1, Main444Ip1) | (Main444Ip1, Main422Ip1) => ProfileIdc::Configurable,
+        _ => a.max(b),
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn build_descriptor(
     streams: &[ParsedSubStream<'_>],
     doh_constraint: bool,
 ) -> MultistreamDescriptor {
-    let mut has_422_profile = false;
-    let mut has_444_profile = false;
+    let mut profile_idc = ProfileIdc::Main420Ip0;
     let mut has_embedded = false;
-    let mut max_profile_raw = 0u8;
-    let mut max_level_raw = 0u8;
-    let mut any_max_params = false;
+    let mut min_level = 0;
     let mut tier = Tier::Main;
-
     let mut sub_streams = Vec::with_capacity(streams.len());
     for sub in streams {
-        let mut sub_has_422 = false;
-        let mut sub_has_444 = false;
-        for seq in &sub.all_sequences {
-            match seq.general.seq_profile_idc.get() {
-                3 => {
-                    sub_has_422 = true;
-                    has_422_profile = true;
-                }
-                4 => {
-                    sub_has_444 = true;
-                    has_444_profile = true;
-                }
-                _ => {}
-            }
-        }
-        let sub_profile = if sub_has_422 && sub_has_444 {
-            ProfileIdc::Configurable
-        } else {
-            sub.max_profile
-        };
-        if sub.max_mlayer_id.get() > 0 {
-            has_embedded = true;
-        }
-        max_profile_raw = max_profile_raw.max(sub_profile.get());
-        if sub.max_level.get() == 31 {
-            any_max_params = true;
-        } else {
-            max_level_raw = max_level_raw.max(sub.max_level.get());
-        }
-        if sub.max_tier == Tier::High {
-            tier = Tier::High;
-        }
+        has_embedded |= sub.max_mlayer_id.get() > 0;
+        profile_idc = combined_profile(profile_idc, sub.max_profile);
+        min_level = min_level.max(sub.max_level.get());
+        tier = tier.max(sub.max_tier);
         let (width, height) = sub.per_tu_dims[0];
         sub_streams.push(MultistreamSubStreamInfo {
             xlayer: sub.xlayer,
-            max_profile: sub_profile,
+            max_profile: sub.max_profile,
             max_level: sub.max_level,
             max_tier: sub.max_tier,
             max_mlayer_id: sub.max_mlayer_id,
@@ -1009,17 +968,13 @@ fn build_descriptor(
         });
     }
 
-    let profile_idc = if max_profile_raw == 31 || (has_422_profile && has_444_profile) {
-        ProfileIdc::Configurable
-    } else if has_embedded {
-        if max_profile_raw <= 2 {
+    if has_embedded {
+        profile_idc = if profile_idc <= ProfileIdc::Main420Ip2 {
             ProfileIdc::Main420Ip2
         } else {
             ProfileIdc::Configurable
-        }
-    } else {
-        ProfileIdc::from_bits(max_profile_raw)
-    };
+        };
+    }
 
     let mut desc = MultistreamDescriptor {
         profile_idc,
@@ -1029,20 +984,16 @@ fn build_descriptor(
         sub_streams,
     };
 
-    if !any_max_params {
-        let start = if tier == Tier::High {
-            max_level_raw.max(4)
-        } else {
-            max_level_raw
-        };
-        for cand in start..=21 {
-            desc.level_idx = LevelIdx::from_bits(cand);
-            if msdo_level_fits(&desc, streams) {
-                return desc;
-            }
-        }
-        desc.level_idx = LevelIdx::from_bits(31);
+    if tier == Tier::High {
+        min_level = min_level.max(4);
     }
+    for level in min_level..=21 {
+        desc.level_idx = LevelIdx::from_bits(level);
+        if msdo_level_fits(&desc, streams) {
+            return desc;
+        }
+    }
+    desc.level_idx = LevelIdx::from_bits(31);
     desc
 }
 
@@ -1140,7 +1091,7 @@ fn msdo_level_fits(desc: &MultistreamDescriptor, streams: &[ParsedSubStream<'_>]
         if total_display_rate > agg_rates.max_display_rate {
             return false;
         }
-        for seq in &sub.all_sequences {
+        for seq in &sub.sequences {
             let level = seq.general.seq_level_idx.get();
             let Some(alloc) = msdo.frame_level_limits(level, sub.xlayer) else {
                 return false;
@@ -1164,15 +1115,15 @@ fn msdo_level_fits(desc: &MultistreamDescriptor, streams: &[ParsedSubStream<'_>]
 #[cold]
 #[inline(never)]
 fn write_celu_obus(
-    out: &mut Vec<u8>,
-    xlayer: ExtendedLayerId,
-    obus: &[ObuEnvelope<'_>],
-    seen_local_lcr_ids: &mut u8,
+    writer: &mut BitWriter,
+    sub: &mut ParsedSubStream<'_>,
+    tu_idx: usize,
     global_lcr_id: u8,
     options: MuxOptions,
 ) -> Result<()> {
-    let mut writer = BitWriter::new();
-    for obu in obus {
+    let xlayer = sub.xlayer;
+    let (start, end) = sub.tu_ranges[tu_idx];
+    for obu in &sub.obus[start..end] {
         let has_header_extension = xlayer.get() > 0 || obu.header.embedded_layer_id.get() > 0;
         let header = ObuHeader {
             has_header_extension,
@@ -1184,16 +1135,11 @@ fn write_celu_obus(
         };
         match obu.header.obu_type {
             ObuType::SequenceHeader if options.layer_records >= 1 => {
-                let PayloadStatus::Parsed(ParsedObu::SequenceHeader(mut seq)) =
-                    obu.payload_status().map_err(|err| Error::MuxInputInvalid {
-                        xlayer: xlayer.get(),
-                        what: format!("invalid sequence header: {err}"),
-                    })?
-                else {
-                    return Err(mux_err(xlayer.get(), "failed to parse sequence header"));
-                };
-                let lcr_id = seq.general.seq_lcr_id.get();
-                if lcr_id == 0 || (*seen_local_lcr_ids & (1u8 << lcr_id)) == 0 {
+                let mut seq = sub
+                    .sequences
+                    .pop_front()
+                    .ok_or_else(|| mux_err(xlayer.get(), "failed to parse sequence header"))?;
+                if seq.general.seq_lcr_id.get() == 0 {
                     seq.general.seq_lcr_id = LcrId::from_bits(global_lcr_id);
                 }
                 let mut payload = BitWriter::new();
@@ -1204,7 +1150,7 @@ fn write_celu_obus(
                     &[],
                 )
                 .map_err(coding("sequence header rewrite"))?;
-                write_annexb_obu(&mut writer, &header, &payload.into_bytes())
+                write_annexb_obu(writer, &header, &payload.into_bytes())
                     .map_err(coding("sequence header framing"))?;
             }
             ObuType::LayerConfigurationRecord => {
@@ -1217,7 +1163,6 @@ fn write_celu_obus(
                     return Err(mux_err(xlayer.get(), "failed to parse local LCR"));
                 };
                 if let LayerConfigurationRecord::Local(local) = &mut *record {
-                    *seen_local_lcr_ids |= 1u8 << local.local_id;
                     local.xlayer_id = xlayer.get();
                     local.global_id = if options.layer_records >= 1 {
                         global_lcr_id
@@ -1245,25 +1190,19 @@ fn write_celu_obus(
                     .map_err(coding("local lcr bytes"))?;
             }
             _ => {
-                write_annexb_obu(&mut writer, &header, obu.payload)
+                write_annexb_obu(writer, &header, obu.payload)
                     .map_err(coding("celu obu framing"))?;
             }
         }
     }
-    out.extend_from_slice(&writer.into_bytes());
     Ok(())
 }
 
-const fn is_frame_bearing(obu_type: ObuType) -> bool {
+fn is_frame_bearing(obu_type: ObuType) -> bool {
     obu_type.is_tile_group()
-        || matches!(
-            obu_type,
-            ObuType::LeadingSef
-                | ObuType::RegularSef
-                | ObuType::LeadingTip
-                | ObuType::RegularTip
-                | ObuType::BridgeFrame
-        )
+        || obu_type.is_sef()
+        || obu_type.is_tip_frame()
+        || obu_type == ObuType::BridgeFrame
 }
 
 #[cold]
