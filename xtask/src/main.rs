@@ -74,6 +74,12 @@ struct Cli {
     command: Task,
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum CiGroup {
+    Checks,
+    Tests,
+}
+
 #[derive(Subcommand, Debug)]
 enum Task {
     /// Run the local acceptance pipeline (fmt, clippy, build, test, repo checks).
@@ -81,6 +87,9 @@ enum Task {
         /// Only fmt, clippy and the in-process repo checks; GitHub CI runs the rest.
         #[arg(long)]
         fast: bool,
+        /// Run one CI group. Checks include the separate block-evidence build.
+        #[arg(long, conflicts_with = "fast")]
+        only: Option<CiGroup>,
         /// Exclude a package from tests and doctests when a separate CI job runs them.
         #[arg(long, value_name = "PACKAGE")]
         exclude_tests: Vec<String>,
@@ -223,6 +232,9 @@ enum Task {
         /// Sample a release encode and print the SIMD share of kernel samples.
         #[arg(long)]
         coverage: bool,
+        /// Run the three DynamoRIO samples on separate CPUs.
+        #[arg(long, conflicts_with_all = ["coverage", "bless"])]
+        parallel: bool,
         /// Wall-time runs per row; the fastest is kept.
         #[arg(long, default_value_t = 3)]
         runs: usize,
@@ -264,8 +276,11 @@ enum Task {
     },
     /// Run the networked cargo-deny advisory check (requires `cargo-deny`).
     Audit,
-    /// Build the release `splot` binary and check its size against the target budget.
-    CheckBinarySize,
+    /// Build and check both release artifacts or one selected artifact.
+    CheckBinarySize {
+        #[arg(long)]
+        artifact: Option<binary_size::Artifact>,
+    },
 }
 
 /// Subcommands of `cargo xtask decoder-fixtures`.
@@ -282,8 +297,9 @@ fn main() -> Result<()> {
     match cli.command {
         Task::Ci {
             fast,
+            only,
             exclude_tests,
-        } => run_ci(fast, &exclude_tests),
+        } => run_ci(fast, only, &exclude_tests),
         Task::CheckConventionalCommits { rev_range } => {
             check_conventional_commits(&workspace_root()?, rev_range.as_deref())
         }
@@ -359,12 +375,14 @@ fn main() -> Result<()> {
         Task::EncodePerf {
             bless,
             coverage,
+            parallel,
             runs,
         } => encode_perf::run_encode_perf(
             &workspace_root()?,
             &encode_perf::EncodePerfOptions {
                 bless,
                 coverage,
+                parallel,
                 runs,
             },
         ),
@@ -392,15 +410,40 @@ fn main() -> Result<()> {
         ),
         Task::Fuzz { time } => run_fuzz(time),
         Task::Audit => run_audit(),
-        Task::CheckBinarySize => binary_size::check_binary_size(&workspace_root()?),
+        Task::CheckBinarySize { artifact } => {
+            binary_size::check_binary_size(&workspace_root()?, artifact)
+        }
     }
 }
 
-fn run_ci(fast: bool, exclude_tests: &[String]) -> Result<()> {
+fn run_ci(fast: bool, only: Option<CiGroup>, exclude_tests: &[String]) -> Result<()> {
+    if only != Some(CiGroup::Tests) {
+        run_checks(fast, exclude_tests)?;
+    }
+    if !fast && only != Some(CiGroup::Checks) {
+        run_workspace_tests(exclude_tests)?;
+    }
+    eprintln!("ci: selected checks passed");
+    Ok(())
+}
+
+fn run_workspace_tests(exclude_tests: &[String]) -> Result<()> {
     let exclude: Vec<_> = exclude_tests
         .iter()
         .flat_map(|package| ["--exclude", package.as_str()])
         .collect();
+    run_cargo(
+        &[
+            &["test", "--workspace", "--all-targets", "--locked"][..],
+            &exclude,
+        ]
+        .concat(),
+    )?;
+    run_cargo(&[&["test", "--doc", "--workspace", "--locked"][..], &exclude].concat())?;
+    check_capi_example(&workspace_root()?, &exclude)
+}
+
+fn run_checks(fast: bool, exclude_tests: &[String]) -> Result<()> {
     run_cargo(&["fmt", "--all", "--", "--check"])?;
     run_cargo(&[
         "clippy",
@@ -413,13 +456,6 @@ fn run_ci(fast: bool, exclude_tests: &[String]) -> Result<()> {
         "warnings",
     ])?;
     if !fast {
-        run_cargo(
-            &[
-                &["test", "--workspace", "--all-targets", "--locked"][..],
-                &exclude,
-            ]
-            .concat(),
-        )?;
         if !exclude_tests
             .iter()
             .any(|package| package == "splot-decode")
@@ -447,7 +483,6 @@ fn run_ci(fast: bool, exclude_tests: &[String]) -> Result<()> {
                 "profile.dev.package.splot-decode.opt-level=0",
             ])?;
         }
-        run_cargo(&[&["test", "--doc", "--workspace", "--locked"][..], &exclude].concat())?;
         run_cargo_with_env(
             &[("RUSTDOCFLAGS", "-D warnings")],
             &["doc", "--workspace", "--no-deps", "--locked"],
@@ -477,12 +512,6 @@ fn run_ci(fast: bool, exclude_tests: &[String]) -> Result<()> {
     fixtures::check_fixtures(&root)?;
     dupehound::check_duplication(&root)?;
     doc_budget::check_doc_budget(&root)?;
-    if fast {
-        eprintln!("ci --fast: passed; tests, rustdoc, external tools and the C ABI run in full CI");
-        return Ok(());
-    }
-    check_capi_example(&root, &exclude)?;
-    eprintln!("ci: all checks passed");
     Ok(())
 }
 

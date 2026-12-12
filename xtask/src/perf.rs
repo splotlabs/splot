@@ -12,7 +12,7 @@
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
@@ -262,50 +262,89 @@ fn build_base(root: &Path, sha: &str) -> Result<PathBuf> {
     crate::conformance::build_splot_binary(&tree, true)
 }
 
-/// Runs `splot` with `args` under the counting client [`RUNS`] times and returns the smallest executed-instruction count.
-pub(crate) fn measure_instructions(
+/// Keep the same CPU for all base and head measurements.
+pub(crate) fn measure_runs(
     drrun: &Path,
     client: &Path,
     splot: &Path,
     args: &[OsString],
+) -> Result<Vec<u64>> {
+    (0..RUNS)
+        .map(|_| {
+            let output = count_command(drrun, client, splot, args, 0).output()?;
+            instruction_count(&output, args)
+        })
+        .collect()
+}
+
+pub(crate) fn measure_parallel(
+    drrun: &Path,
+    client: &Path,
+    splot: &Path,
+    args_for_run: impl Fn(usize) -> Vec<OsString>,
 ) -> Result<u64> {
-    min(&measure_runs(drrun, client, splot, args)?)
+    let children: Vec<_> = (0..RUNS)
+        .map(|cpu| {
+            let args = args_for_run(cpu);
+            let child = count_command(drrun, client, splot, &args, cpu)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn();
+            (args, child)
+        })
+        .collect();
+    // Reap every process before reporting any failure.
+    let results: Vec<_> = children
+        .into_iter()
+        .map(|(args, child)| {
+            let output = child
+                .context("failed to spawn taskset with drrun")?
+                .wait_with_output()?;
+            instruction_count(&output, &args)
+        })
+        .collect();
+    min(&results.into_iter().collect::<Result<Vec<_>>>()?)
 }
 
-/// Runs `splot` with `args` under the counting client [`RUNS`] times and returns every executed-instruction count.
-fn measure_runs(drrun: &Path, client: &Path, splot: &Path, args: &[OsString]) -> Result<Vec<u64>> {
-    let mut counts = Vec::with_capacity(RUNS);
-    for _ in 0..RUNS {
-        let output = Command::new("taskset")
-            .args(["--cpu-list", "0"])
-            .arg(drrun)
-            .arg("-c")
-            .arg(client)
-            .arg("--")
-            .arg(splot)
-            .args(args)
-            .output()
-            .context("failed to spawn taskset with drrun")?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let lines: Vec<&str> = stderr.lines().collect();
-            let tail = lines[lines.len().saturating_sub(40)..].join("\n");
-            bail!(
-                "DynamoRIO run failed for {args:?} ({}):\n{tail}",
-                output.status
-            );
-        }
-        let count = parse_inscount(&String::from_utf8_lossy(&output.stdout))
-            .with_context(|| format!("inscount output for {args:?}"))?;
-        if count == 0 {
-            bail!("DynamoRIO counted 0 instructions for {args:?}");
-        }
-        counts.push(count);
+fn count_command(
+    drrun: &Path,
+    client: &Path,
+    splot: &Path,
+    args: &[OsString],
+    cpu: usize,
+) -> Command {
+    let mut command = Command::new("taskset");
+    command
+        .arg("--cpu-list")
+        .arg(cpu.to_string())
+        .arg(drrun)
+        .arg("-c")
+        .arg(client)
+        .arg("--")
+        .arg(splot)
+        .args(args);
+    command
+}
+
+fn instruction_count(output: &Output, args: &[OsString]) -> Result<u64> {
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<&str> = stderr.lines().collect();
+        let tail = lines[lines.len().saturating_sub(40)..].join("\n");
+        bail!(
+            "DynamoRIO run failed for {args:?} ({}):\n{tail}",
+            output.status
+        );
     }
-    Ok(counts)
+    let count = parse_inscount(&String::from_utf8_lossy(&output.stdout))
+        .with_context(|| format!("inscount output for {args:?}"))?;
+    if count == 0 {
+        bail!("DynamoRIO counted 0 instructions for {args:?}");
+    }
+    Ok(count)
 }
 
-fn min(counts: &[u64]) -> Result<u64> {
+pub(crate) fn min(counts: &[u64]) -> Result<u64> {
     counts
         .iter()
         .copied()

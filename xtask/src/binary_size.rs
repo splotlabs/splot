@@ -25,9 +25,35 @@ struct Budgets {
     capi_budget: BTreeMap<String, u64>,
 }
 
-/// Builds the release CLI and C ABI artifacts and checks their sizes against the host budgets.
-pub(crate) fn check_binary_size(root: &Path) -> Result<()> {
-    let cli_path = crate::conformance::build_splot_binary(root, true)?;
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Artifact {
+    Cli,
+    Capi,
+}
+
+pub(crate) fn check_binary_size(root: &Path, artifact: Option<Artifact>) -> Result<()> {
+    let text = std::fs::read_to_string(root.join(BUDGET_REL))
+        .with_context(|| format!("failed to read {BUDGET_REL}"))?;
+    let budgets: Budgets =
+        toml::from_str(&text).with_context(|| format!("failed to parse {BUDGET_REL}"))?;
+    let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    if artifact != Some(Artifact::Capi) {
+        let cli = crate::conformance::build_splot_binary(root, true)?;
+        check_artifact("splot", &cli, budgets.budget.get(&target).copied(), &target)?;
+    }
+    if artifact != Some(Artifact::Cli) {
+        let capi = build_capi(root)?;
+        check_artifact(
+            "libsplot_capi",
+            &capi,
+            budgets.capi_budget.get(&target).copied(),
+            &target,
+        )?;
+    }
+    Ok(())
+}
+
+fn build_capi(root: &Path) -> Result<PathBuf> {
     let status = Command::new(env!("CARGO"))
         .current_dir(root)
         .args(["build", "--release", "-p", "splot-capi", "--locked"])
@@ -39,30 +65,12 @@ pub(crate) fn check_binary_size(root: &Path) -> Result<()> {
     let release_dir = std::env::var_os("CARGO_TARGET_DIR")
         .map_or_else(|| root.join("target"), PathBuf::from)
         .join("release");
-    let text = std::fs::read_to_string(root.join(BUDGET_REL))
-        .with_context(|| format!("failed to read {BUDGET_REL}"))?;
-    let budgets: Budgets =
-        toml::from_str(&text).with_context(|| format!("failed to parse {BUDGET_REL}"))?;
-    let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
     let capi_filename = format!(
         "{}splot_capi{}",
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     );
-    let capi_path = release_dir.join(capi_filename);
-    check_artifact(
-        "splot",
-        &cli_path,
-        budgets.budget.get(&target).copied(),
-        &target,
-    )?;
-    check_artifact(
-        "libsplot_capi",
-        &capi_path,
-        budgets.capi_budget.get(&target).copied(),
-        &target,
-    )?;
-    Ok(())
+    Ok(release_dir.join(capi_filename))
 }
 
 fn check_artifact(artifact: &str, path: &Path, budget: Option<u64>, target: &str) -> Result<()> {

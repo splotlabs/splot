@@ -26,15 +26,18 @@ jobs:
   ci:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &full-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Install pinned Rust toolchain
+      - &rust
+        name: Install pinned Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
-      - id: cargo-cache
+      - &cargo-cache
+        id: cargo-cache
         name: Restore cargo registry, git, and third-party target
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -89,7 +92,28 @@ jobs:
             cargo xtask check-conventional-commits "$PUSH_COMMIT_RANGE"
           fi
 
-      - run: cargo xtask ci --exclude-tests splot-encode --exclude-tests splot-cli
+      - run: cargo xtask ci --only checks
+
+  workspace-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *rust
+      - *cargo-cache
+      # The C example and doctests reuse the test build.
+      - &test-profile
+        name: Configure the decoder test build
+        run: |
+          cat >> "$HOME/.cargo/config.toml" <<'EOF'
+          profile.dev.package.splot-core.opt-level = 0
+          profile.dev.package.splot-parallel.opt-level = 0
+          profile.dev.package.splot-recon.opt-level = 0
+          profile.dev.package.splot-decode.opt-level = 0
+          EOF
+      - run: cargo xtask ci --only tests --exclude-tests splot-encode --exclude-tests splot-cli
 
       # Checkout gives the sources new mtimes, so workspace crates compile again. Keep third-party artifacts only.
       - name: Remove workspace artifacts before the cache save
@@ -118,12 +142,8 @@ jobs:
     env:
       RUSTFLAGS: -C target-cpu=x86-64 -C link-arg=-Wl,-z,pack-relative-relocs
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install pinned Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+      - *checkout
+      - *rust
 
       - id: cargo-cache
         name: Restore cargo registry, git, and third-party target
@@ -140,15 +160,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
+      - *test-profile
       - name: Test
-        # Compiling these crates at the dev profile's opt-level 2, with each
-        # kernel built for both levels, is most of the job; the tests run in seconds.
-        run: >-
-          cargo test --locked -p splot-core -p splot-recon -p splot-decode --lib --test simd_backend_parity
-          --config 'profile.dev.package.splot-core.opt-level=0'
-          --config 'profile.dev.package.splot-parallel.opt-level=0'
-          --config 'profile.dev.package.splot-recon.opt-level=0'
-          --config 'profile.dev.package.splot-decode.opt-level=0'
+        run: cargo test --locked -p splot-core -p splot-recon -p splot-decode --lib --test simd_backend_parity
 
       # Checkout gives the sources new mtimes, so workspace crates compile again. Keep third-party artifacts only.
       - name: Remove workspace artifacts before the cache save
@@ -167,67 +181,95 @@ jobs:
             target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
-  # Each shard builds both encoder test targets. Reuse the first build for
-  # encoder doctests. The CLI is binary-only and uses different decoder features.
-  test-encode:
-    name: ${{ matrix.shard == 'cli' && 'test-cli' || format('test-encode ({0})', matrix.shard) }}
+  # CLI tests select different decoder features from the encoder tests.
+  test-cli:
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *rust
+      - *cargo-cache
+      - run: cargo test -p splot-cli --all-targets --locked
+
+  build-encoder-tests:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, cli]
+        profile: [test, ci-release]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *checkout
+      - *rust
+
+      - name: Build encoder tests
+        env:
+          PROFILE: ${{ matrix.profile }}
+        shell: bash
+        run: |
+          targets=--all-targets
+          if [[ "$PROFILE" == ci-release ]]; then targets=--lib; fi
+          mkdir "$RUNNER_TEMP/tests"
+          cargo test -p splot-encode --locked "$targets" --profile "$PROFILE" --no-run --message-format=json-render-diagnostics |
+            jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable) | .executable' |
+            xargs -r -d '\n' cp -t "$RUNNER_TEMP/tests"
+
+      - name: Test encoder documentation
+        if: matrix.profile == 'test'
+        run: cargo test -p splot-encode --doc --locked
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          persist-credentials: false
+          name: encoder-${{ matrix.profile }}
+          path: ${{ runner.temp }}/tests
+          if-no-files-found: error
+          retention-days: 1
 
-      - name: Install pinned Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+  test-encode:
+    needs: build-encoder-tests
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - *checkout
 
-      - name: Restore cargo registry, git, and third-party target
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-v3-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-v3-
+          name: encoder-test
+          path: ${{ runner.temp }}/tests
 
-      - name: Test splot-encode
-        if: matrix.shard != 'cli'
+      - &encoder-shard
+        name: Run encoder tests
+        working-directory: crates/splot-encode
         env:
           SHARD: ${{ matrix.shard }}
           JOBS: ${{ strategy.job-total }}
+          RUST_MIN_STACK: "16777216"
         shell: bash
         run: |
-          cargo_args=(test -p splot-encode --all-targets --locked)
-          cargo "${cargo_args[@]}" -- --list --format terse |
-            awk -F ': ' '$2 != "test" && $2 != "benchmark" { exit 1 } { print $1 }' |
+          filters=()
+          flags=()
+          if [[ -n "${SPLOT_AVM_DECODER:-}" ]]; then
+            filters=(avm --ignored)
+            flags=(--ignored)
+          fi
+          chmod +x "$RUNNER_TEMP"/tests/*
+          for binary in "$RUNNER_TEMP"/tests/*; do
+            "$binary" "${filters[@]}" --list --format terse || exit 1
+          done | awk -F ': ' '$2 != "test" && $2 != "benchmark" { exit 1 } { print $1 }' |
             LC_ALL=C sort -u |
-            awk -v shard="$SHARD" -v count="$((JOBS - 1))" '(NR - 1) % count == shard - 1' > "$RUNNER_TEMP/encoder-shard"
+            awk -v shard="$SHARD" -v count="$JOBS" '(NR - 1) % count == shard - 1' > "$RUNNER_TEMP/encoder-shard"
           mapfile -t tests < "$RUNNER_TEMP/encoder-shard"
           (( ${#tests[@]} > 0 ))
-          cargo "${cargo_args[@]}" -- --exact "${tests[@]}"
-
-      - name: Test encoder documentation
-        if: matrix.shard == 1
-        run: cargo test -p splot-encode --doc --locked
-
-      - name: Test splot-cli
-        if: matrix.shard == 'cli'
-        run: cargo test -p splot-cli --all-targets --locked
+          for binary in "$RUNNER_TEMP"/tests/*; do
+            "$binary" "${flags[@]}" --exact "${tests[@]}"
+          done
 
   decode-release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install pinned Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+      - *checkout
+      - *rust
 
       # No cargo cache: third-party crates take about 12 s of a release build.
       - run: cargo test -p splot-decode --profile ci-release --lib --locked
@@ -237,15 +279,32 @@ jobs:
           python3 scripts/kernel-suite.py list --profile ci-release --suite splot_decode --case gdf/portable/mixed/Eight/16x2 --exact --json
           python3 scripts/kernel-suite.py verify --profile ci-release --suite splot_decode --case gdf/portable/mixed/Eight/16x2 --exact --json
 
-  ewouth-av2-samples:
+  build-sample-decoder:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *checkout
+      - *rust
+      - run: cargo build --profile ci-release -p splot-cli --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          persist-credentials: false
+          name: sample-decoder
+          path: target/ci-release/splot
+          if-no-files-found: error
+          retention-days: 1
 
-      - name: Install pinned Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+  ewouth-av2-samples:
+    needs: build-sample-decoder
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        threads: [1, 7]
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sample-decoder
+          path: target/ci-release
 
       - name: Clone pinned AV2 samples
         env:
@@ -255,27 +314,31 @@ jobs:
           git clone --no-checkout https://github.com/EwoutH/AV2.git "$TEST_DATA_DIR"
           git -C "$TEST_DATA_DIR" checkout --detach "$revision"
 
-      - name: Build splot
-        run: cargo build --profile ci-release -p splot-cli --locked
-
       - name: Verify complete sample output against AVM hashes
         env:
           TEST_DATA_DIR: ${{ runner.temp }}/ewouth-av2
-        run: python3 scripts/check-external-vectors.py ewouth-av2 "$TEST_DATA_DIR" --splot target/ci-release/splot --parallel
+          THREADS: ${{ matrix.threads }}
+        run: |
+          chmod +x target/ci-release/splot
+          python3 scripts/check-external-vectors.py ewouth-av2 "$TEST_DATA_DIR" --splot target/ci-release/splot --parallel --threads "$THREADS"
 
   encoder-avm-oracle:
+    needs: build-encoder-tests
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     runs-on: ubuntu-latest
     env:
       AVM_REV: 01803db6afa5a0616702a3814fc5934ab9e99adf
       # Decoder-only portable C build: no encoder, TFLite, tests or assembler.
       AVM_CMAKE_FLAGS: -DCMAKE_BUILD_TYPE=Release -DAVM_TARGET_CPU=generic -DCONFIG_AV2_ENCODER=0 -DENABLE_DOCS=0 -DENABLE_EXAMPLES=0 -DENABLE_TESTS=0 -DENABLE_TOOLS=0
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
-
-      - name: Install pinned Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+          name: encoder-ci-release
+          path: ${{ runner.temp }}/tests
 
       - id: avm-flags
         name: Hash AVM build flags
@@ -302,16 +365,14 @@ jobs:
           cmake --build "$AVM_BUILD" --target avmdec -j "$(nproc)"
           cp "$AVM_BUILD/avmdec" "$HOME/avmdec"
 
-      - name: Decode encoder output with AVM
-        run: SPLOT_AVM_DECODER="$HOME/avmdec" cargo test --profile ci-release -p splot-encode --lib avm --locked -- --ignored
+      - run: echo "SPLOT_AVM_DECODER=$HOME/avmdec" >> "$GITHUB_ENV"
+      - *encoder-shard
 
   # Advisories are informational because the database changes independently of PRs.
   supply-chain:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
 
       - name: cargo-deny (bans, licenses, sources)
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
@@ -333,9 +394,7 @@ jobs:
     outputs:
       groups: ${{ steps.list.outputs.groups }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
       # One job per group of required features: it builds the splot crates once.
       - id: list
         name: Group the fuzz targets by required features
@@ -359,19 +418,18 @@ jobs:
   fuzz:
     name: fuzz (${{ matrix.features }})
     needs: fuzz-list
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.fuzz-list.outputs.groups) }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
 
       # Corpus generation uses the pinned toolchain; fuzzing uses rolling nightly.
-      - name: Install pinned Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+      - *rust
 
       - name: Install nightly toolchain
         run: rustup toolchain install nightly --profile minimal
@@ -403,7 +461,7 @@ jobs:
         run: |
           read -r -a fuzz_targets <<< "$TARGETS"
           # shellcheck disable=SC2016
-          printf '%s\n' "${fuzz_targets[@]}" | xargs -r -n 1 -P 2 bash -o pipefail -c '
+          printf '%s\n' "${fuzz_targets[@]}" | xargs -r -n 1 -P "$(nproc)" bash -o pipefail -c '
             target=$1
             echo "=== fuzz $target ==="
             if ! cargo +nightly fuzz run "$target" --no-default-features --features "$FEATURES" \
@@ -447,12 +505,8 @@ jobs:
   coverage:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install pinned toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+      - *checkout
+      - *rust
 
       - name: Add llvm-tools-preview
         run: rustup component add llvm-tools-preview
@@ -515,6 +569,13 @@ jobs:
             target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
+  capi-size:
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *rust
+      - run: cargo xtask check-binary-size --artifact capi
+
   perf:
     runs-on: ubuntu-latest
     env:
@@ -522,17 +583,12 @@ jobs:
       DYNAMORIO_ASSET: DynamoRIO-Linux-11.3.0.tar.gz
       DYNAMORIO_SHA256: ae02049df5c4daeb82d4087aaa0d38bf58cdd26b38fb6042dccf27cbc32ceed9
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
-      - name: Install pinned toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+      - *full-checkout
+      - *rust
 
       # The gates below reuse the release CLI built by the size check.
-      - name: Build release artifacts and check binary sizes
-        run: cargo xtask check-binary-size
+      - name: Build the release CLI and check its size
+        run: cargo xtask check-binary-size --artifact cli
 
       - name: Verify upstream AVM corpus hashes (dav2d test data)
         env:
@@ -587,4 +643,4 @@ jobs:
           key: perf-splot-${{ github.sha }}
 
       - name: Encode instruction-count regression gate
-        run: cargo xtask encode-perf --runs 1
+        run: cargo xtask encode-perf --runs 1 --parallel
