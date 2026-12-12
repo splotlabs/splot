@@ -273,9 +273,10 @@ pub fn mux_streams(streams: &[MuxStream<'_>], options: &MuxOptions) -> Result<Ve
         .try_fold(0usize, |n, (stream, sub)| {
             n.checked_add(stream.data.len())?
                 .checked_add(2 * sub.obus.len())
-        });
-    let mut out =
-        BitWriter::with_capacity(capacity.filter(|&n| n <= isize::MAX as usize).unwrap_or(0));
+        })
+        .filter(|&n| isize::try_from(n).is_ok())
+        .unwrap_or(0);
+    let mut out = BitWriter::with_capacity(capacity);
     for tu_idx in 0..tu_count {
         out.write_le(&td_obu).map_err(coding("global OBU"))?;
         let is_key_tu = tu_idx == 0 || parsed.iter().any(|s| s.units[tu_idx].has_rap);
