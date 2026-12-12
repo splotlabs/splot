@@ -42,6 +42,7 @@ use core::ptr;
 use std::sync::Arc;
 
 use splot_core::headers::content_interpretation::DerivedColorInfo;
+use splot_core::hls_state::ops::{MAX_OP_INDEX, MAX_OPS_ID};
 use splot_core::types::ExtendedLayerId;
 use splot_decode::{
     DataProps, DecodeError, Decoder, DecoderSettings, EmbeddedLayerSelection,
@@ -142,8 +143,6 @@ const SCOPE_NONE: u8 = SplotOperatingPointScope::None as u8;
 const SCOPE_GLOBAL: u8 = SplotOperatingPointScope::Global as u8;
 const SCOPE_LOCAL: u8 = SplotOperatingPointScope::Local as u8;
 const MAX_XLAYER_ID: u8 = 30;
-const MAX_OPS_ID: u8 = 15;
-const MAX_OP_INDEX: u8 = 6;
 const INVALID_OPERATING_POINT: SplotOperatingPoint = SplotOperatingPoint {
     scope: u8::MAX,
     xlayer_id: 0,
@@ -471,12 +470,7 @@ pub unsafe extern "C" fn splot_decoder_error(decoder: *const SplotDecoder) -> *c
 /// Returns the canonical `None` `SplotOperatingPoint` selection (all bytes zero).
 #[unsafe(no_mangle)]
 pub extern "C" fn splot_op_none() -> SplotOperatingPoint {
-    SplotOperatingPoint {
-        scope: SCOPE_NONE,
-        xlayer_id: 0,
-        ops_id: 0,
-        index: 0,
-    }
+    SplotOperatingPoint::default()
 }
 
 /// Selects operating point `index` (`0..=6`) from global OPS `ops_id` (`0..=15`).
@@ -626,40 +620,23 @@ fn open_decoder(
         || settings.embedded_output_mask != 0
         || settings.extended_output_mask != 0;
     let op = settings.operating_point;
+    if op.ops_id > MAX_OPS_ID
+        || op.index > MAX_OP_INDEX
+        || (has_output_masks && op.scope != SCOPE_NONE)
+    {
+        return SPLOT_EINVAL;
+    }
     let operating_point_selection = match op.scope {
-        SCOPE_NONE => {
-            if op.xlayer_id != 0 || op.ops_id != 0 || op.index != 0 {
-                return SPLOT_EINVAL;
-            }
-            OperatingPointSelection::None
-        }
-        SCOPE_GLOBAL => {
-            if has_output_masks
-                || op.xlayer_id != 0
-                || op.ops_id > MAX_OPS_ID
-                || op.index > MAX_OP_INDEX
-            {
-                return SPLOT_EINVAL;
-            }
-            OperatingPointSelection::Global {
-                ops_id: op.ops_id,
-                op_index: op.index,
-            }
-        }
-        SCOPE_LOCAL => {
-            if has_output_masks
-                || op.xlayer_id > MAX_XLAYER_ID
-                || op.ops_id > MAX_OPS_ID
-                || op.index > MAX_OP_INDEX
-            {
-                return SPLOT_EINVAL;
-            }
-            OperatingPointSelection::Local {
-                xlayer_id: ExtendedLayerId::from_bits(op.xlayer_id),
-                ops_id: op.ops_id,
-                op_index: op.index,
-            }
-        }
+        SCOPE_NONE if op == splot_op_none() => OperatingPointSelection::None,
+        SCOPE_GLOBAL if op.xlayer_id == 0 => OperatingPointSelection::Global {
+            ops_id: op.ops_id,
+            op_index: op.index,
+        },
+        SCOPE_LOCAL if op.xlayer_id <= MAX_XLAYER_ID => OperatingPointSelection::Local {
+            xlayer_id: ExtendedLayerId::from_bits(op.xlayer_id),
+            ops_id: op.ops_id,
+            op_index: op.index,
+        },
         _ => return SPLOT_EINVAL,
     };
     let temporal_selection = if settings.temporal_output_mask != 0 {

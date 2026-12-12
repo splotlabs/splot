@@ -10,11 +10,10 @@ use std::process::Output;
 
 mod common;
 use common::{
-    conformance_vector, empty_avmenc_ivf, read_dir_names, splot, temp_dir, temp_input, temp_output,
-    temp_path,
+    PLANABLE_CLOSED_LOOP_KEY, conformance_vector, empty_avmenc_ivf, read_dir_names, splot,
+    temp_dir, temp_input, temp_output, temp_path,
 };
 
-const PLANABLE_CLOSED_LOOP_KEY: &[u8] = &[0x01, 0x10];
 const INVALID_MSDO_LAYER_SCOPE: &[u8] = &[0x02, 0xD0, 0x03];
 const MALFORMED_ANNEX_B: &[u8] = &[0x05, 0x10];
 const LOCAL_DECODER_MISSION_ENV: &str = "SPLOT_LOCAL_DECODER_MISSION_IVF";
@@ -405,23 +404,7 @@ fn general_intra_fixtures_decode_to_distinct_pinned_hashes() {
 
 #[test]
 fn decode_two_frame_inter_fixture_decodes_both_frames_bit_exact() {
-    let input = conformance_vector("syn-2frame-inter-64x64.ivf");
-    let output = temp_output("yuv");
-    let out = splot(&[
-        "decode",
-        "--output-format",
-        "raw",
-        input.to_str().unwrap(),
-        "-o",
-        output.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "the two-frame inter fixture must decode successfully: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let decoded = std::fs::read(&output).expect("decoded raw output");
+    let decoded = common::decoded_fixture("syn-2frame-inter-64x64.ivf", "raw", &[]);
     assert_eq!(decoded.len(), 12288, "two flat 8-bit 4:2:0 64x64 frames");
     let frame_bytes = 6144;
     let (frame0, frame1) = decoded.split_at(frame_bytes);
@@ -433,23 +416,7 @@ fn decode_two_frame_inter_fixture_decodes_both_frames_bit_exact() {
 
 #[test]
 fn decode_two_frame_inter_residual_fixture_decodes_bit_exact() {
-    let input = conformance_vector("syn-2frame-inter-residual-64x64.ivf");
-    let output = temp_output("yuv");
-    let out = splot(&[
-        "decode",
-        "--output-format",
-        "raw",
-        input.to_str().unwrap(),
-        "-o",
-        output.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "the inter-residual fixture must decode successfully: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let decoded = std::fs::read(&output).expect("decoded raw output");
+    let decoded = common::decoded_fixture("syn-2frame-inter-residual-64x64.ivf", "raw", &[]);
     assert_eq!(decoded.len(), 12288, "two 8-bit 4:2:0 64x64 frames");
     let frame_bytes = 6144;
     let (frame0, frame1) = decoded.split_at(frame_bytes);
@@ -476,23 +443,7 @@ fn decode_two_frame_inter_residual_fixture_decodes_bit_exact() {
 
 #[test]
 fn decode_two_frame_inter_mvstack_fixture_decodes_bit_exact() {
-    let input = conformance_vector("syn-2frame-inter-mvstack-64x64.ivf");
-    let output = temp_output("yuv");
-    let out = splot(&[
-        "decode",
-        "--output-format",
-        "raw",
-        input.to_str().unwrap(),
-        "-o",
-        output.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "the multi-block inter fixture must decode successfully: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let decoded = std::fs::read(&output).expect("decoded raw output");
+    let decoded = common::decoded_fixture("syn-2frame-inter-mvstack-64x64.ivf", "raw", &[]);
     assert_eq!(decoded.len(), 12288, "two 8-bit 4:2:0 64x64 frames");
     let frame_bytes = 6144;
     let (frame0, frame1) = decoded.split_at(frame_bytes);
@@ -510,23 +461,7 @@ fn decode_two_frame_inter_mvstack_fixture_decodes_bit_exact() {
 
 #[test]
 fn decode_multi_sb_inter_fixture_decodes_bit_exact() {
-    let input = conformance_vector("syn-2sb-inter-128x64-q80.ivf");
-    let output = temp_output("yuv");
-    let out = splot(&[
-        "decode",
-        "--output-format",
-        "raw",
-        input.to_str().unwrap(),
-        "-o",
-        output.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "the multi-superblock inter fixture must decode successfully: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let decoded = std::fs::read(&output).expect("decoded raw output");
+    let decoded = common::decoded_fixture("syn-2sb-inter-128x64-q80.ivf", "raw", &[]);
     assert_eq!(decoded.len(), 24576, "two 8-bit 4:2:0 128x64 frames");
     let frame_bytes = 12288;
     let (frame0, frame1) = decoded.split_at(frame_bytes);
@@ -545,45 +480,13 @@ fn decode_multi_sb_inter_fixture_decodes_bit_exact() {
 
 #[test]
 fn decode_grid_inter_fixture_decodes_both_frames() {
-    let input = conformance_vector("syn-grid-inter-128x128-q80.ivf");
-    let output = temp_output("yuv");
-    let out = splot(&[
-        "decode",
-        "--output-format",
-        "raw",
-        input.to_str().unwrap(),
-        "-o",
-        output.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "the 2-D-grid inter fixture must decode successfully: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let decoded = std::fs::read(&output).expect("decoded raw output");
+    let decoded = common::decoded_fixture("syn-grid-inter-128x128-q80.ivf", "raw", &[]);
     assert_eq!(decoded.len(), 49152, "two 8-bit 4:2:0 128x128 frames");
 }
 
 #[test]
 fn decode_distinct_mv_inter_fixture_decodes_bit_exact() {
-    let input = conformance_vector("syn-2frame-inter-mvorder-64x64.ivf");
-    let output = temp_output("yuv");
-    let out = splot(&[
-        "decode",
-        "--output-format",
-        "raw",
-        input.to_str().unwrap(),
-        "-o",
-        output.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "the distinct-MV inter fixture must decode successfully: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let decoded = std::fs::read(&output).expect("decoded raw output");
+    let decoded = common::decoded_fixture("syn-2frame-inter-mvorder-64x64.ivf", "raw", &[]);
     assert_eq!(decoded.len(), 12288, "two 8-bit 4:2:0 64x64 frames");
     let frame_bytes = 6144;
     let (frame0, frame1) = decoded.split_at(frame_bytes);
@@ -601,23 +504,7 @@ fn decode_distinct_mv_inter_fixture_decodes_bit_exact() {
 
 #[test]
 fn decode_multiref_three_frame_fixture_is_bit_exact() {
-    let input = conformance_vector("syn-3frame-multiref-64x64.ivf");
-    let output = temp_output("yuv");
-    let out = splot(&[
-        "decode",
-        "--output-format",
-        "raw",
-        input.to_str().unwrap(),
-        "-o",
-        output.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "the multi-reference 3-frame fixture must decode successfully: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let decoded = std::fs::read(&output).expect("decoded raw output");
+    let decoded = common::decoded_fixture("syn-3frame-multiref-64x64.ivf", "raw", &[]);
     assert_eq!(decoded.len(), 18432, "three flat 8-bit 4:2:0 64x64 frames");
     let frame_bytes = 6144;
     let frame0 = &decoded[..frame_bytes];
@@ -647,23 +534,7 @@ fn decode_multiref_three_frame_fixture_is_bit_exact() {
 
 #[test]
 fn decode_compound_average_three_frame_fixture_is_bit_exact() {
-    let input = conformance_vector("syn-3frame-compound-average-64x64.ivf");
-    let output = temp_output("yuv");
-    let out = splot(&[
-        "decode",
-        "--output-format",
-        "raw",
-        input.to_str().unwrap(),
-        "-o",
-        output.to_str().unwrap(),
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "the compound-average 3-frame fixture must decode successfully: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let decoded = std::fs::read(&output).expect("decoded raw output");
+    let decoded = common::decoded_fixture("syn-3frame-compound-average-64x64.ivf", "raw", &[]);
     assert_eq!(decoded.len(), 18432, "three 8-bit 4:2:0 64x64 frames");
     let frame_bytes = 6144;
     let frame0 = &decoded[..frame_bytes];
@@ -932,42 +803,33 @@ fn decode_without_output_selection_is_usage_error() {
     );
 }
 
-#[test]
-fn decode_threads_fixed_is_accepted_emits_unsupported() {
+fn check_decode_policy(flag: &str, value: &str, expected_code: i32) {
     let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
     let out = splot(&[
         "decode",
-        "--threads",
-        "8",
+        flag,
+        value,
         "--output-format",
         "hash",
-        input.to_str().unwrap(),
+        input.to_str().expect("UTF-8 input path"),
     ]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(expected_code));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
+    assert_eq!(
         stderr.contains("decode/unsupported-feature"),
+        expected_code == 1,
         "stderr was: {stderr}"
     );
 }
 
 #[test]
+fn decode_threads_fixed_is_accepted_emits_unsupported() {
+    check_decode_policy("--threads", "8", 1);
+}
+
+#[test]
 fn decode_threads_auto_is_accepted() {
-    let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-    let out = splot(&[
-        "decode",
-        "--threads",
-        "auto",
-        "--output-format",
-        "hash",
-        input.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("decode/unsupported-feature"),
-        "stderr was: {stderr}"
-    );
+    check_decode_policy("--threads", "auto", 1);
 }
 
 #[test]
@@ -994,78 +856,22 @@ fn decode_thread_policies_emit_same_json_diagnostic() {
 
 #[test]
 fn decode_threads_invalid_is_usage_error() {
-    let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-    let out = splot(&[
-        "decode",
-        "--threads",
-        "nope",
-        "--output-format",
-        "hash",
-        input.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !stderr.contains("decode/unsupported-feature"),
-        "stderr was: {stderr}"
-    );
+    check_decode_policy("--threads", "nope", 2);
 }
 
 #[test]
 fn decode_frame_delay_fixed_is_accepted_emits_unsupported() {
-    let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-    let out = splot(&[
-        "decode",
-        "--frame-delay",
-        "2",
-        "--output-format",
-        "hash",
-        input.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("decode/unsupported-feature"),
-        "stderr was: {stderr}"
-    );
+    check_decode_policy("--frame-delay", "2", 1);
 }
 
 #[test]
 fn decode_frame_delay_auto_is_accepted() {
-    let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-    let out = splot(&[
-        "decode",
-        "--frame-delay",
-        "auto",
-        "--output-format",
-        "hash",
-        input.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("decode/unsupported-feature"),
-        "stderr was: {stderr}"
-    );
+    check_decode_policy("--frame-delay", "auto", 1);
 }
 
 #[test]
 fn decode_frame_delay_invalid_is_usage_error() {
-    let input = temp_input("av2", PLANABLE_CLOSED_LOOP_KEY);
-    let out = splot(&[
-        "decode",
-        "--frame-delay",
-        "bogus",
-        "--output-format",
-        "hash",
-        input.to_str().unwrap(),
-    ]);
-    assert_eq!(out.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !stderr.contains("decode/unsupported-feature"),
-        "stderr was: {stderr}"
-    );
+    check_decode_policy("--frame-delay", "bogus", 2);
 }
 
 struct RawFrameGeometry {

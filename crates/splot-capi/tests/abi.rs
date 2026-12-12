@@ -957,63 +957,70 @@ fn a_decode_error_ends_the_session() {
     }
 }
 
+fn decode_layers(
+    stream_units: &[Vec<u8>],
+    configure: impl FnOnce(&mut SplotSettings),
+    mut inspect: impl FnMut(&SplotPicture),
+) {
+    let mut settings = core::mem::MaybeUninit::<SplotSettings>::uninit();
+    let mut decoder = ptr::null_mut();
+    unsafe {
+        splot_default_settings(settings.as_mut_ptr());
+        let mut settings = settings.assume_init();
+        settings.n_threads = 1;
+        configure(&mut settings);
+        assert_eq!(splot_open(&raw mut decoder, &raw const settings), SPLOT_OK);
+        let mut take = |decoder: *mut SplotDecoder| loop {
+            let mut picture = core::mem::zeroed::<SplotPicture>();
+            match splot_get_picture(decoder, &raw mut picture) {
+                SPLOT_OK => {
+                    inspect(&picture);
+                    splot_picture_unref(&raw mut picture);
+                }
+                SPLOT_EAGAIN | SPLOT_EOF => break,
+                error => panic!("splot_get_picture failed: {error}"),
+            }
+        };
+        for unit in stream_units {
+            loop {
+                match splot_send_data(decoder, unit.as_ptr(), unit.len(), ptr::null()) {
+                    SPLOT_OK => break,
+                    SPLOT_EAGAIN => take(decoder),
+                    error => panic!("splot_send_data failed: {error}"),
+                }
+            }
+            take(decoder);
+        }
+        splot_drain(decoder);
+        take(decoder);
+        splot_close(&raw mut decoder);
+    }
+}
+
 #[test]
 fn temporal_layer_and_output_mask_match_batch_decoder_and_report_layer_ids() {
     const DEP_8BIT: &[u8] =
         include_bytes!("../../../tests/conformance/vectors/valid/syn-tlayer2-dependent-8bit.ivf");
     let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).unwrap();
-    for (configure, selection, expected_tlayers) in [
+    let stream_units = units(DEP_8BIT);
+    for (mask, selection, expected_tlayers) in [
+        (1, splot_decode::TemporalLayerSelection::BASE_ONLY, [0, 0]),
         (
-            (|settings: &mut SplotSettings| {
-                settings.temporal_output_mask = 1;
-            }) as fn(&mut SplotSettings),
-            splot_decode::TemporalLayerSelection::BASE_ONLY,
-            [0u8, 0u8],
-        ),
-        (
-            (|settings: &mut SplotSettings| {
-                settings.temporal_output_mask = 2;
-            }) as fn(&mut SplotSettings),
+            2,
             splot_decode::TemporalLayerSelection::OutputMask(2),
-            [1u8, 1u8],
+            [1, 1],
         ),
     ] {
-        let mut settings = core::mem::MaybeUninit::<SplotSettings>::uninit();
-        let mut decoder = ptr::null_mut();
         let mut raw = Vec::new();
         let mut seen_tlayers = Vec::new();
-        unsafe {
-            splot_default_settings(settings.as_mut_ptr());
-            let mut settings = settings.assume_init();
-            settings.n_threads = 1;
-            configure(&mut settings);
-            assert_eq!(splot_open(&raw mut decoder, &raw const settings), SPLOT_OK);
-            let mut take = |decoder: *mut SplotDecoder| loop {
-                let mut picture = core::mem::zeroed::<SplotPicture>();
-                match splot_get_picture(decoder, &raw mut picture) {
-                    SPLOT_OK => {
-                        append(&picture, &mut raw);
-                        seen_tlayers.push(picture.temporal_layer_id);
-                        splot_picture_unref(&raw mut picture);
-                    }
-                    SPLOT_EAGAIN | SPLOT_EOF => break,
-                    error => panic!("splot_get_picture failed: {error}"),
-                }
-            };
-            for unit in units(DEP_8BIT) {
-                loop {
-                    match splot_send_data(decoder, unit.as_ptr(), unit.len(), ptr::null()) {
-                        SPLOT_OK => break,
-                        SPLOT_EAGAIN => take(decoder),
-                        error => panic!("splot_send_data failed: {error}"),
-                    }
-                }
-                take(decoder);
-            }
-            splot_drain(decoder);
-            take(decoder);
-            splot_close(&raw mut decoder);
-        }
+        decode_layers(
+            &stream_units,
+            |settings| settings.temporal_output_mask = mask,
+            |picture| {
+                append(picture, &mut raw);
+                seen_tlayers.push(picture.temporal_layer_id);
+            },
+        );
         assert_eq!(seen_tlayers, expected_tlayers);
         let mut expected = Vec::new();
         context
@@ -1059,49 +1066,19 @@ fn derived_sef_reports_the_reference_layers_to_the_c_host() {
 
 fn check_embedded_output_masks(fixture: &[u8], cases: &[(u8, &[u8])]) {
     let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).unwrap();
-    let mut reader = TemporalUnitReader::new(fixture);
-    let mut stream_units = Vec::new();
-    while let Some(unit) = reader.next_temporal_unit().unwrap() {
-        stream_units.push(unit.bytes.to_vec());
-    }
+    let stream_units = units(fixture);
     for &(mask, expected_mlayers) in cases {
-        let mut settings = core::mem::MaybeUninit::<SplotSettings>::uninit();
-        let mut decoder = ptr::null_mut();
         let mut raw = Vec::new();
         let mut seen_mlayers = Vec::new();
-        unsafe {
-            splot_default_settings(settings.as_mut_ptr());
-            let mut settings = settings.assume_init();
-            settings.n_threads = 1;
-            settings.embedded_output_mask = mask;
-            assert_eq!(splot_open(&raw mut decoder, &raw const settings), SPLOT_OK);
-            let mut take = |decoder: *mut SplotDecoder| loop {
-                let mut picture = core::mem::zeroed::<SplotPicture>();
-                match splot_get_picture(decoder, &raw mut picture) {
-                    SPLOT_OK => {
-                        append(&picture, &mut raw);
-                        seen_mlayers.push(picture.embedded_layer_id);
-                        assert_eq!(picture.temporal_layer_id, 0);
-                        splot_picture_unref(&raw mut picture);
-                    }
-                    SPLOT_EAGAIN | SPLOT_EOF => break,
-                    error => panic!("splot_get_picture failed: {error}"),
-                }
-            };
-            for unit in &stream_units {
-                loop {
-                    match splot_send_data(decoder, unit.as_ptr(), unit.len(), ptr::null()) {
-                        SPLOT_OK => break,
-                        SPLOT_EAGAIN => take(decoder),
-                        error => panic!("splot_send_data failed: {error}"),
-                    }
-                }
-                take(decoder);
-            }
-            splot_drain(decoder);
-            take(decoder);
-            splot_close(&raw mut decoder);
-        }
+        decode_layers(
+            &stream_units,
+            |settings| settings.embedded_output_mask = mask,
+            |picture| {
+                append(picture, &mut raw);
+                seen_mlayers.push(picture.embedded_layer_id);
+                assert_eq!(picture.temporal_layer_id, 0);
+            },
+        );
         assert_eq!(seen_mlayers, expected_mlayers);
         let selection = if mask == 0 {
             splot_decode::EmbeddedLayerSelection::All
@@ -1126,11 +1103,7 @@ fn extended_output_mask_matches_batch_decoder_and_reports_extended_layer_ids() {
         "../../../tests/conformance/vectors/valid/syn-xlayer3-7-global-lcr-isolation.obu"
     );
     let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).unwrap();
-    let mut reader = TemporalUnitReader::new(XLAYER_ISO);
-    let mut stream_units = Vec::new();
-    while let Some(unit) = reader.next_temporal_unit().unwrap() {
-        stream_units.push(unit.bytes.to_vec());
-    }
+    let stream_units = units(XLAYER_ISO);
     let mut invalid_settings = core::mem::MaybeUninit::<SplotSettings>::uninit();
     unsafe {
         splot_default_settings(invalid_settings.as_mut_ptr());
@@ -1148,77 +1121,38 @@ fn extended_output_mask_matches_batch_decoder_and_reports_extended_layer_ids() {
         (1u32 << 7, vec![7u8, 7, 7, 7]),
         ((1u32 << 3) | (1u32 << 7), vec![3u8, 7, 3, 7, 3, 7, 3, 7]),
     ] {
-        let mut settings = core::mem::MaybeUninit::<SplotSettings>::uninit();
-        let mut decoder = ptr::null_mut();
         let mut raw_x3 = Vec::new();
         let mut raw_x7 = Vec::new();
         let mut seen_xlayers = Vec::new();
-        unsafe {
-            splot_default_settings(settings.as_mut_ptr());
-            let mut settings = settings.assume_init();
-            settings.n_threads = 1;
-            settings.extended_output_mask = mask;
-            assert_eq!(splot_open(&raw mut decoder, &raw const settings), SPLOT_OK);
-            let mut take = |decoder: *mut SplotDecoder| loop {
-                let mut picture = core::mem::zeroed::<SplotPicture>();
-                match splot_get_picture(decoder, &raw mut picture) {
-                    SPLOT_OK => {
-                        match picture.extended_layer_id {
-                            3 => append(&picture, &mut raw_x3),
-                            7 => append(&picture, &mut raw_x7),
-                            other => panic!("unexpected extended_layer_id {other}"),
-                        }
-                        seen_xlayers.push(picture.extended_layer_id);
-                        splot_picture_unref(&raw mut picture);
-                    }
-                    SPLOT_EAGAIN | SPLOT_EOF => break,
-                    error => panic!("splot_get_picture failed: {error}"),
+        decode_layers(
+            &stream_units,
+            |settings| settings.extended_output_mask = mask,
+            |picture| {
+                match picture.extended_layer_id {
+                    3 => append(picture, &mut raw_x3),
+                    7 => append(picture, &mut raw_x7),
+                    other => panic!("unexpected extended_layer_id {other}"),
                 }
-            };
-            for unit in &stream_units {
-                loop {
-                    match splot_send_data(decoder, unit.as_ptr(), unit.len(), ptr::null()) {
-                        SPLOT_OK => break,
-                        SPLOT_EAGAIN => take(decoder),
-                        error => panic!("splot_send_data failed: {error}"),
-                    }
-                }
-                take(decoder);
-            }
-            splot_drain(decoder);
-            take(decoder);
-            splot_close(&raw mut decoder);
-        }
+                seen_xlayers.push(picture.extended_layer_id);
+            },
+        );
         assert_eq!(seen_xlayers, expected_xlayers);
-        if expected_xlayers.contains(&3) {
-            let mut expected = Vec::new();
-            context
-                .decode_raw_bytes(
-                    XLAYER_ISO,
-                    DecodeOptions::default().with_extended_layer_selection(
-                        splot_decode::ExtendedLayerSelection::OutputMask(1 << 3),
-                    ),
-                    &mut expected,
-                )
-                .unwrap();
-            assert_eq!(raw_x3, expected);
-        } else {
-            assert!(raw_x3.is_empty());
-        }
-        if expected_xlayers.contains(&7) {
-            let mut expected = Vec::new();
-            context
-                .decode_raw_bytes(
-                    XLAYER_ISO,
-                    DecodeOptions::default().with_extended_layer_selection(
-                        splot_decode::ExtendedLayerSelection::OutputMask(1 << 7),
-                    ),
-                    &mut expected,
-                )
-                .unwrap();
-            assert_eq!(raw_x7, expected);
-        } else {
-            assert!(raw_x7.is_empty());
+        for (layer, raw) in [(3, raw_x3), (7, raw_x7)] {
+            if expected_xlayers.contains(&layer) {
+                let mut expected = Vec::new();
+                context
+                    .decode_raw_bytes(
+                        XLAYER_ISO,
+                        DecodeOptions::default().with_extended_layer_selection(
+                            splot_decode::ExtendedLayerSelection::OutputMask(1 << layer),
+                        ),
+                        &mut expected,
+                    )
+                    .unwrap();
+                assert_eq!(raw, expected, "extended layer {layer}");
+            } else {
+                assert!(raw.is_empty());
+            }
         }
     }
 }
@@ -1291,11 +1225,7 @@ fn operating_point_selection_matches_batch_decoder_and_rejects_invalid() {
     const MSDO_OPS: &[u8] =
         include_bytes!("../../../tests/conformance/vectors/valid/syn-msdo-ops-random-access.obu");
     let context = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).unwrap();
-    let mut reader = TemporalUnitReader::new(MSDO_OPS);
-    let mut stream_units = Vec::new();
-    while let Some(unit) = reader.next_temporal_unit().unwrap() {
-        stream_units.push(unit.bytes.to_vec());
-    }
+    let stream_units = units(MSDO_OPS);
     let canonical_none = SplotOperatingPoint {
         scope: SplotOperatingPointScope::None as u8,
         xlayer_id: 0,
@@ -1328,138 +1258,64 @@ fn operating_point_selection_matches_batch_decoder_and_rejects_invalid() {
         assert_eq!(invalid, canonical_invalid);
         assert_ne!(invalid, canonical_none);
     }
-    let mut invalid_cases: Vec<(SplotOperatingPoint, u8, u8, u32)> = vec![
-        (
-            SplotOperatingPoint {
-                scope: 0,
-                xlayer_id: 1,
-                ops_id: 0,
-                index: 0,
-            },
-            0,
-            0,
-            0,
-        ),
-        (
-            SplotOperatingPoint {
-                scope: 0,
-                xlayer_id: 0,
-                ops_id: 1,
-                index: 0,
-            },
-            0,
-            0,
-            0,
-        ),
-        (
-            SplotOperatingPoint {
-                scope: 0,
-                xlayer_id: 0,
-                ops_id: 0,
-                index: 1,
-            },
-            0,
-            0,
-            0,
-        ),
-        (
-            SplotOperatingPoint {
-                scope: 3,
-                xlayer_id: 0,
-                ops_id: 0,
-                index: 0,
-            },
-            0,
-            0,
-            0,
-        ),
-        (
-            SplotOperatingPoint {
-                scope: u8::MAX,
-                xlayer_id: 0,
-                ops_id: 0,
-                index: 0,
-            },
-            0,
-            0,
-            0,
-        ),
-        (
-            SplotOperatingPoint {
-                scope: 1,
-                xlayer_id: 1,
-                ops_id: 0,
-                index: 0,
-            },
-            0,
-            0,
-            0,
-        ),
-        (
-            SplotOperatingPoint {
-                scope: 1,
-                xlayer_id: 0,
-                ops_id: 16,
-                index: 0,
-            },
-            0,
-            0,
-            0,
-        ),
-        (
-            SplotOperatingPoint {
-                scope: 1,
-                xlayer_id: 0,
-                ops_id: 0,
-                index: 7,
-            },
-            0,
-            0,
-            0,
-        ),
-        (
-            SplotOperatingPoint {
-                scope: 2,
-                xlayer_id: 31,
-                ops_id: 0,
-                index: 0,
-            },
-            0,
-            0,
-            0,
-        ),
-        (
-            SplotOperatingPoint {
-                scope: 2,
-                xlayer_id: 0,
-                ops_id: 16,
-                index: 0,
-            },
-            0,
-            0,
-            0,
-        ),
-        (
-            SplotOperatingPoint {
-                scope: 2,
-                xlayer_id: 0,
-                ops_id: 0,
-                index: 7,
-            },
-            0,
-            0,
-            0,
-        ),
-        (splot_op_global(0, 1), 1, 0, 0),
-        (splot_op_global(0, 1), 0, 1, 0),
-        (splot_op_global(0, 1), 0, 0, 1u32 << 3),
-        (splot_op_local(3, 2, 0), 1, 0, 0),
-        (splot_op_local(3, 2, 0), 0, 1, 0),
-        (splot_op_local(3, 2, 0), 0, 0, 1u32 << 3),
+    let invalid_fields = [
+        SplotOperatingPoint {
+            xlayer_id: 1,
+            ..canonical_none
+        },
+        SplotOperatingPoint {
+            ops_id: 1,
+            ..canonical_none
+        },
+        SplotOperatingPoint {
+            index: 1,
+            ..canonical_none
+        },
+        SplotOperatingPoint {
+            scope: 3,
+            ..canonical_none
+        },
+        canonical_invalid,
+        SplotOperatingPoint {
+            scope: 1,
+            xlayer_id: 1,
+            ..canonical_none
+        },
+        SplotOperatingPoint {
+            scope: 1,
+            ops_id: 16,
+            ..canonical_none
+        },
+        SplotOperatingPoint {
+            scope: 1,
+            index: 7,
+            ..canonical_none
+        },
+        SplotOperatingPoint {
+            scope: 2,
+            xlayer_id: 31,
+            ..canonical_none
+        },
+        SplotOperatingPoint {
+            scope: 2,
+            ops_id: 16,
+            ..canonical_none
+        },
+        SplotOperatingPoint {
+            scope: 2,
+            index: 7,
+            ..canonical_none
+        },
     ];
-    for invalid in invalid_constructed {
-        invalid_cases.push((invalid, 0, 0, 0));
-    }
+    let invalid_cases = invalid_fields
+        .into_iter()
+        .chain(invalid_constructed)
+        .map(|op| (op, 0, 0, 0))
+        .chain(
+            [splot_op_global(0, 1), splot_op_local(3, 2, 0)]
+                .into_iter()
+                .flat_map(|op| [(op, 1, 0, 0), (op, 0, 1, 0), (op, 0, 0, 1u32 << 3)]),
+        );
     unsafe {
         let zeroed_op = core::mem::zeroed::<SplotOperatingPoint>();
         assert_eq!(zeroed_op, canonical_none);
@@ -1600,56 +1456,30 @@ fn operating_point_selection_matches_batch_decoder_and_rejects_invalid() {
             Some(vec![3u8, 7, 7, 3, 7, 7, 3, 7, 7]),
         ),
     ] {
-        let mut s_uninit = core::mem::MaybeUninit::<SplotSettings>::uninit();
-        let mut decoder = ptr::null_mut();
-        let mut raw_x3 = Vec::new();
-        let mut raw_x7 = Vec::new();
+        let mut x3_bytes = 0;
+        let mut x7_bytes = 0;
         let mut seen_xlayers = Vec::new();
         let mut c_frames = Vec::new();
-        unsafe {
-            splot_default_settings(s_uninit.as_mut_ptr());
-            let mut settings = s_uninit.assume_init();
-            settings.n_threads = 1;
-            settings.operating_point = operating_point;
-            assert_eq!(splot_open(&raw mut decoder, &raw const settings), SPLOT_OK);
-            let mut take = |decoder: *mut SplotDecoder| loop {
-                let mut picture = core::mem::zeroed::<SplotPicture>();
-                match splot_get_picture(decoder, &raw mut picture) {
-                    SPLOT_OK => {
-                        let mut frame_raw = Vec::new();
-                        append(&picture, &mut frame_raw);
-                        match picture.extended_layer_id {
-                            3 => raw_x3.extend_from_slice(&frame_raw),
-                            7 => raw_x7.extend_from_slice(&frame_raw),
-                            other => panic!("unexpected extended_layer_id {other}"),
-                        }
-                        seen_xlayers.push(picture.extended_layer_id);
-                        c_frames.push((
-                            picture.extended_layer_id,
-                            picture.embedded_layer_id,
-                            picture.temporal_layer_id,
-                            frame_raw,
-                        ));
-                        splot_picture_unref(&raw mut picture);
-                    }
-                    SPLOT_EAGAIN | SPLOT_EOF => break,
-                    error => panic!("splot_get_picture failed: {error}"),
+        decode_layers(
+            &stream_units,
+            |settings| settings.operating_point = operating_point,
+            |picture| {
+                let mut frame_raw = Vec::new();
+                append(picture, &mut frame_raw);
+                match picture.extended_layer_id {
+                    3 => x3_bytes += frame_raw.len(),
+                    7 => x7_bytes += frame_raw.len(),
+                    other => panic!("unexpected extended_layer_id {other}"),
                 }
-            };
-            for unit in &stream_units {
-                loop {
-                    match splot_send_data(decoder, unit.as_ptr(), unit.len(), ptr::null()) {
-                        SPLOT_OK => break,
-                        SPLOT_EAGAIN => take(decoder),
-                        error => panic!("splot_send_data failed: {error}"),
-                    }
-                }
-                take(decoder);
-            }
-            splot_drain(decoder);
-            take(decoder);
-            splot_close(&raw mut decoder);
-        }
+                seen_xlayers.push(picture.extended_layer_id);
+                c_frames.push((
+                    picture.extended_layer_id,
+                    picture.embedded_layer_id,
+                    picture.temporal_layer_id,
+                    frame_raw,
+                ));
+            },
+        );
         if let Some(expected_xlayers) = expected_xlayers {
             assert_eq!(seen_xlayers, expected_xlayers);
         } else {
@@ -1663,16 +1493,12 @@ fn operating_point_selection_matches_batch_decoder_and_rejects_invalid() {
             )
             .unwrap();
         assert_eq!(report.frames.len(), seen_xlayers.len());
-        if !raw_x7.is_empty() {
-            let x7_frames = seen_xlayers
+        for (layer, bytes, width) in [(3, x3_bytes, 64), (7, x7_bytes, 80)] {
+            let count = seen_xlayers
                 .iter()
-                .fold(0usize, |acc, &x| acc + usize::from(x == 7));
-            assert_eq!(raw_x7.len(), x7_frames * 80 * 64 * 3 / 2);
+                .fold(0usize, |n, &id| n + usize::from(id == layer));
+            assert_eq!(bytes, count * width * 64 * 3 / 2);
         }
-        let x3_frames = seen_xlayers
-            .iter()
-            .fold(0usize, |acc, &x| acc + usize::from(x == 3));
-        assert_eq!(raw_x3.len(), x3_frames * 64 * 64 * 3 / 2);
     }
 }
 

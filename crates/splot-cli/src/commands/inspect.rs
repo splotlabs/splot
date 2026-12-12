@@ -54,22 +54,17 @@ pub(crate) struct InspectArgs {
 
 macro_rules! jval_enum {
     ($($var:ident($ty:ty)),* $(,)?) => {
-        enum JVal { Leaf(serde_json::Value), Arr(Vec<Self>), $($var($ty)),* }
-        impl Serialize for JVal {
-            fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-                match self {
-                    Self::Leaf(v) => v.serialize(s),
-                    Self::Arr(v) => v.serialize(s),
-                    $(Self::$var(v) => v.serialize(s)),*
-                }
-            }
-        }
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum JVal { $($var($ty)),* }
         $(impl From<$ty> for JVal { fn from(v: $ty) -> Self { Self::$var(v) } })*
     };
 }
 
 jval_enum!(
+    Leaf(serde_json::Value),
     Obj(JsonObj),
+    Arr(Vec<JsonObj>),
     Header(ObuHeader),
     Atlas(Box<AtlasSegmentView>),
     FrameSize(FrameSize),
@@ -81,12 +76,6 @@ jval_enum!(
     Wiener(Box<WienerNsFrameFilterBank>),
     QmLevels(Vec<QmSetLevels>),
 );
-
-impl From<Vec<JsonObj>> for JVal {
-    fn from(v: Vec<JsonObj>) -> Self {
-        Self::Arr(v.into_iter().map(Self::Obj).collect())
-    }
-}
 
 struct JsonObj(Vec<(&'static str, JVal)>);
 
@@ -617,7 +606,7 @@ fn frame_header_core_view(core: &FrameHeaderCore) -> JsonObj {
             ?"max_drl_bits_minus_1": i.max_drl_bits_minus_1,
             ?"mv_precision": i.mv_precision.map(MvPrecision::label),
             ?"interpolation_filter": i.interpolation_filter.map(InterpolationFilter::label),
-            ?"frame_enabled_motion_modes": i.frame_enabled_motion_modes.map(|m| m.to_vec()),
+            ?"frame_enabled_motion_modes": i.frame_enabled_motion_modes,
             ?"disable_cdf_update": i.disable_cdf_update,
             "has_invalid_ref_frame_idx": i.has_invalid_ref_frame_idx
         }),
@@ -628,38 +617,26 @@ fn frame_header_core_view(core: &FrameHeaderCore) -> JsonObj {
 fn inspect_payload_status(
     payload: &splot_core::error::Result<PayloadStatus<'_, ParsedObu>>,
 ) -> JsonObj {
-    let (status, syntax, feature, blocked_on, error) = match payload {
-        Ok(PayloadStatus::Parsed(p)) => (
-            "parsed",
-            Some(p.syntax_name()),
-            Some(p.feature_id()),
-            None,
-            None,
-        ),
-        Ok(PayloadStatus::Opaque(_)) => ("opaque", None, None, None, None),
+    match payload {
+        Ok(PayloadStatus::Parsed(p)) => jobj! {
+            "status": "parsed", "syntax": p.syntax_name(), "feature": p.feature_id()
+        },
+        Ok(PayloadStatus::Opaque(_)) => jobj! { "status": "opaque" },
         Ok(PayloadStatus::PrefixParsed {
             prefix,
             blocked_on,
             feature,
-        }) => (
-            "prefix_parsed_awaiting_state",
-            Some(prefix.label()),
-            Some(*feature),
-            Some(*blocked_on),
-            None,
-        ),
-        Ok(PayloadStatus::Unimplemented { feature, .. }) => {
-            ("unimplemented", None, Some(*feature), None, None)
-        }
-        Err(e) => (
-            "invalid",
-            None,
-            Some("AV2-5.2.1-OBU-DISPATCH"),
-            None,
-            Some(e.to_string()),
-        ),
-    };
-    jobj! { "status": status, ?"syntax": syntax, ?"feature": feature, ?"blocked_on": blocked_on, ?"error": error }
+        }) => jobj! {
+            "status": "prefix_parsed_awaiting_state", "syntax": prefix.label(),
+            "feature": feature, "blocked_on": blocked_on
+        },
+        Ok(PayloadStatus::Unimplemented { feature, .. }) => jobj! {
+            "status": "unimplemented", "feature": feature
+        },
+        Err(e) => jobj! {
+            "status": "invalid", "feature": "AV2-5.2.1-OBU-DISPATCH", "error": e.to_string()
+        },
+    }
 }
 
 pub(crate) fn run(args: &InspectArgs) -> Result<ExitCode> {

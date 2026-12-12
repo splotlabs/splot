@@ -17,6 +17,21 @@ const YUV420: (usize, usize) = (1, 1);
 const YUV422: (usize, usize) = (1, 0);
 const YUV444: (usize, usize) = (0, 0);
 
+#[track_caller]
+fn splot_ok(args: &[&str]) -> std::process::Output {
+    let output = splot(args);
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    output
+}
+
+#[track_caller]
+fn decode_raw(input: &str, output: &str, flags: &[&str]) {
+    let mut args = vec!["decode", input];
+    args.extend_from_slice(flags);
+    args.extend(["--output", output, "--output-format", "raw"]);
+    splot_ok(&args);
+}
+
 fn plane_sizes((sub_x, sub_y): (usize, usize)) -> [(usize, usize); 3] {
     let chroma = (WIDTH >> sub_x, HEIGHT >> sub_y);
     [(WIDTH, HEIGHT), chroma, chroma]
@@ -80,8 +95,7 @@ fn round_trip(bits: u32, subsampling: (usize, usize), rate_control: &[&str]) {
     );
     let mut args = vec!["encode", input_s, "-o", ivf_s, "--keyint", "4", "--stats"];
     args.extend(rate_control);
-    let encode = splot(&args);
-    assert!(encode.status.success(), "{encode:?}");
+    let encode = splot_ok(&args);
     let stats = String::from_utf8(encode.stdout).unwrap();
     let mut reported = [[f64::NAN; 3]; FRAMES];
     for line in stats.lines().skip(1) {
@@ -90,10 +104,8 @@ fn round_trip(bits: u32, subsampling: (usize, usize), rate_control: &[&str]) {
             core::array::from_fn(|plane| fields[4 + plane].parse().unwrap());
     }
     assert_eq!(stats.lines().count(), FRAMES + 1, "{stats}");
-    let validate = splot(&["validate", "--strict", ivf_s]);
-    assert!(validate.status.success(), "{validate:?}");
-    let decode = splot(&["decode", ivf_s, "--output", raw_s, "--output-format", "raw"]);
-    assert!(decode.status.success(), "{decode:?}");
+    splot_ok(&["validate", "--strict", ivf_s]);
+    decode_raw(ivf_s, raw_s, &[]);
     let bytes = std::fs::read(&raw).unwrap();
     let decoded: Vec<u16> = if bits == 8 {
         bytes.iter().map(|&b| u16::from(b)).collect()
@@ -251,12 +263,9 @@ fn still_pictures_validate_and_decode() {
             ivf.to_str().unwrap(),
             raw.to_str().unwrap(),
         );
-        let encode = splot(&["encode", input_s, "-o", ivf_s, "--qp", "90", "--still"]);
-        assert!(encode.status.success(), "{encode:?}");
-        let validate = splot(&["validate", "--strict", ivf_s]);
-        assert!(validate.status.success(), "{validate:?}");
-        let decode = splot(&["decode", ivf_s, "--output", raw_s, "--output-format", "raw"]);
-        assert!(decode.status.success(), "{decode:?}");
+        splot_ok(&["encode", input_s, "-o", ivf_s, "--qp", "90", "--still"]);
+        splot_ok(&["validate", "--strict", ivf_s]);
+        decode_raw(ivf_s, raw_s, &[]);
         let samples: usize = plane_sizes(subsampling).iter().map(|(w, h)| w * h).sum();
         let bytes_per_sample = if bits == 8 { 1 } else { 2 };
         assert_eq!(
@@ -284,7 +293,7 @@ fn implicit_output_clips_decode_in_input_order() {
     ];
     args.extend(["--keyint", "4"]);
     args.extend(flags);
-    assert!(splot(&args).status.success());
+    splot_ok(&args);
     let bytes = std::fs::read(&ivf).unwrap();
     let (mut at, mut pts) = (32, Vec::new());
     while at + 12 <= bytes.len() {
@@ -327,8 +336,7 @@ fn avm_decodes_annexb_output_like_the_ivf_output() {
             "--output-format",
             format,
         ];
-        let encode = splot(&args);
-        assert!(encode.status.success(), "{encode:?}");
+        splot_ok(&args);
     }
     for (stream, raw) in streams.iter().zip(&raws) {
         let status = std::process::Command::new(&avmdec)
@@ -360,11 +368,9 @@ fn annexb_output_is_the_ivf_payloads_without_the_container() {
     );
     let paths = [&input, &ivf, &obu, &raw_ivf, &raw_obu].map(|path| path.to_str().unwrap());
     let [input_s, ivf_s, obu_s, raw_ivf_s, raw_obu_s] = paths;
-    let encode = splot(&["encode", input_s, "-o", ivf_s, "--qp", "90"]);
-    assert!(encode.status.success(), "{encode:?}");
+    splot_ok(&["encode", input_s, "-o", ivf_s, "--qp", "90"]);
     let annexb = ["--qp", "90", "--output-format", "annexb"];
-    let encode = splot(&[&["encode", input_s, "-o", obu_s][..], &annexb].concat());
-    assert!(encode.status.success(), "{encode:?}");
+    splot_ok(&[&["encode", input_s, "-o", obu_s][..], &annexb].concat());
     let (ivf_bytes, obu_bytes) = (std::fs::read(&ivf).unwrap(), std::fs::read(&obu).unwrap());
     let mut payloads = Vec::new();
     let mut at = 32;
@@ -374,11 +380,9 @@ fn annexb_output_is_the_ivf_payloads_without_the_container() {
         at += 12 + size;
     }
     assert_eq!(obu_bytes, payloads);
-    let validate = splot(&["validate", "--strict", obu_s]);
-    assert!(validate.status.success(), "{validate:?}");
+    splot_ok(&["validate", "--strict", obu_s]);
     for (stream, raw) in [(ivf_s, raw_ivf_s), (obu_s, raw_obu_s)] {
-        let decode = splot(&["decode", stream, "--output", raw, "--output-format", "raw"]);
-        assert!(decode.status.success(), "{decode:?}");
+        decode_raw(stream, raw, &[]);
     }
     assert_eq!(
         std::fs::read(&raw_obu).unwrap(),
@@ -400,8 +404,7 @@ fn low_delay_clips_code_every_frame_in_input_order() {
         args.push(ivf.to_str().unwrap());
         args.extend(["--keyint", "16", "--stats"]);
         args.extend(flags);
-        let out = splot(&args);
-        assert!(out.status.success(), "{out:?}");
+        let out = splot_ok(&args);
         let bytes = std::fs::read(&ivf).unwrap();
         let _ = std::fs::remove_file(ivf);
         (String::from_utf8(out.stdout).unwrap(), bytes)
@@ -435,8 +438,7 @@ fn the_default_rate_control_is_crf_20() {
         let mut args = vec!["encode", input.to_str().unwrap(), "-o"];
         args.push(ivf.to_str().unwrap());
         args.extend(flags);
-        let out = splot(&args);
-        assert!(out.status.success(), "{out:?}");
+        splot_ok(&args);
         let bytes = std::fs::read(&ivf).unwrap();
         let _ = std::fs::remove_file(ivf);
         bytes
@@ -464,14 +466,11 @@ fn resized_clips_code_and_decode_at_the_scaled_size() {
         ivf.to_str().unwrap(),
         raw.to_str().unwrap(),
     );
-    let encode = splot(&["encode", input_s, "-o", ivf_s, "--resize-denominator", "16"]);
-    assert!(encode.status.success(), "{encode:?}");
+    splot_ok(&["encode", input_s, "-o", ivf_s, "--resize-denominator", "16"]);
     let header = std::fs::read(&ivf).unwrap();
     assert_eq!(header[12..16], [36, 0, 12, 0]);
-    let validate = splot(&["validate", "--strict", ivf_s]);
-    assert!(validate.status.success(), "{validate:?}");
-    let decode = splot(&["decode", ivf_s, "--output", raw_s, "--output-format", "raw"]);
-    assert!(decode.status.success(), "{decode:?}");
+    splot_ok(&["validate", "--strict", ivf_s]);
+    decode_raw(ivf_s, raw_s, &[]);
     assert_eq!(
         std::fs::read(&raw).unwrap().len(),
         FRAMES * (36 * 12 + 2 * 18 * 6)
@@ -494,7 +493,7 @@ fn resize_schedule_clips_validate_and_decode_at_scheduled_sizes() {
         ivf.to_str().unwrap(),
         raw.to_str().unwrap(),
     );
-    let encode = splot(&[
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -502,13 +501,10 @@ fn resize_schedule_clips_validate_and_decode_at_scheduled_sizes() {
         "--resize-schedule",
         "8,12,16,12,8",
     ]);
-    assert!(encode.status.success(), "{encode:?}");
     let header = std::fs::read(&ivf).unwrap();
     assert_eq!(header[12..16], [72, 0, 24, 0]);
-    let validate = splot(&["validate", "--strict", ivf_s]);
-    assert!(validate.status.success(), "{validate:?}");
-    let decode = splot(&["decode", ivf_s, "--output", raw_s, "--output-format", "raw"]);
-    assert!(decode.status.success(), "{decode:?}");
+    splot_ok(&["validate", "--strict", ivf_s]);
+    decode_raw(ivf_s, raw_s, &[]);
     let frame_bytes = |w: usize, h: usize| w * h + 2 * w.div_ceil(2) * h.div_ceil(2);
     let expected_len = frame_bytes(72, 24)
         + frame_bytes(48, 16)
@@ -549,14 +545,11 @@ fn cropped_clips_decode_to_the_window() {
         ivf.to_str().unwrap(),
         raw.to_str().unwrap(),
     );
-    let encode = splot(&["encode", input_s, "-o", ivf_s, "--crop", "2,5,2,4"]);
-    assert!(encode.status.success(), "{encode:?}");
+    splot_ok(&["encode", input_s, "-o", ivf_s, "--crop", "2,5,2,4"]);
     let header = std::fs::read(&ivf).unwrap();
     assert_eq!(header[12..16], [72, 0, 24, 0]);
-    let validate = splot(&["validate", "--strict", ivf_s]);
-    assert!(validate.status.success(), "{validate:?}");
-    let decode = splot(&["decode", ivf_s, "--output", raw_s, "--output-format", "raw"]);
-    assert!(decode.status.success(), "{decode:?}");
+    splot_ok(&["validate", "--strict", ivf_s]);
+    decode_raw(ivf_s, raw_s, &[]);
     assert_eq!(
         std::fs::read(&raw).unwrap().len(),
         FRAMES * (65 * 18 + 2 * 33 * 9)
@@ -582,12 +575,9 @@ fn cbr_padding_clips_validate_and_decode() {
         raw.to_str().unwrap(),
     );
     let cbr = ["--bitrate", "500", "--rc", "cbr", "--cbr-padding"];
-    let encode = splot(&[&["encode", input_s, "-o", ivf_s][..], &cbr].concat());
-    assert!(encode.status.success(), "{encode:?}");
-    let validate = splot(&["validate", "--strict", ivf_s]);
-    assert!(validate.status.success(), "{validate:?}");
-    let decode = splot(&["decode", ivf_s, "--output", raw_s, "--output-format", "raw"]);
-    assert!(decode.status.success(), "{decode:?}");
+    splot_ok(&[&["encode", input_s, "-o", ivf_s][..], &cbr].concat());
+    splot_ok(&["validate", "--strict", ivf_s]);
+    decode_raw(ivf_s, raw_s, &[]);
     assert_eq!(
         std::fs::read(&raw).unwrap().len(),
         FRAMES * (72 * 24 + 2 * 36 * 12)
@@ -621,7 +611,7 @@ fn film_grain_modes_validate_and_decode() {
         ivf.to_str().unwrap(),
         raw.to_str().unwrap(),
     );
-    let encode = splot(&[
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -633,11 +623,8 @@ fn film_grain_modes_validate_and_decode() {
         "--matrix-coefficients",
         "0",
     ]);
-    assert!(encode.status.success(), "{encode:?}");
-    let validate = splot(&["validate", "--strict", ivf_s]);
-    assert!(validate.status.success(), "{validate:?}");
-    let inspect = splot(&["inspect", "--json", ivf_s]);
-    assert!(inspect.status.success(), "{inspect:?}");
+    splot_ok(&["validate", "--strict", ivf_s]);
+    let inspect = splot_ok(&["inspect", "--json", ivf_s]);
     let json = String::from_utf8(inspect.stdout).unwrap();
     assert!(json.contains("\"overlap_flag\": true"), "{json}");
     assert!(
@@ -645,8 +632,7 @@ fn film_grain_modes_validate_and_decode() {
         "{json}"
     );
     assert!(json.contains("\"film_grain_block_size\": true"), "{json}");
-    let decode = splot(&["decode", ivf_s, "--output", raw_s, "--output-format", "raw"]);
-    assert!(decode.status.success(), "{decode:?}");
+    decode_raw(ivf_s, raw_s, &[]);
     assert_eq!(std::fs::read(&raw).unwrap().len(), FRAMES * 3 * 72 * 40);
     for bad_args in [
         &["encode", input_s, "-o", ivf_s, "--film-grain-overlap"][..],
@@ -702,7 +688,7 @@ fn film_grain_update_validates_and_decodes() {
         ivf_tl.to_str().unwrap(),
         raw.to_str().unwrap(),
     );
-    let encode = splot(&[
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -712,21 +698,17 @@ fn film_grain_update_validates_and_decodes() {
         "--film-grain",
         "--film-grain-update",
     ]);
-    assert!(encode.status.success(), "{encode:?}");
-    let validate = splot(&["validate", "--strict", ivf_s]);
-    assert!(validate.status.success(), "{validate:?}");
-    let inspect = splot(&["inspect", "--json", ivf_s]);
-    assert!(inspect.status.success(), "{inspect:?}");
+    splot_ok(&["validate", "--strict", ivf_s]);
+    let inspect = splot_ok(&["inspect", "--json", ivf_s]);
     let json = String::from_utf8(inspect.stdout).unwrap();
     assert!(json.contains("\"slot\": 0"), "{json}");
     assert!(json.contains("\"slot\": 1"), "{json}");
-    let decode = splot(&["decode", ivf_s, "--output", raw_s, "--output-format", "raw"]);
-    assert!(decode.status.success(), "{decode:?}");
+    decode_raw(ivf_s, raw_s, &[]);
     assert_eq!(
         std::fs::read(&raw).unwrap().len(),
         amps.len() * frame_samples
     );
-    let encode_tl = splot(&[
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -740,9 +722,7 @@ fn film_grain_update_validates_and_decodes() {
         "--preset-set",
         "implicit_output=true",
     ]);
-    assert!(encode_tl.status.success(), "{encode_tl:?}");
-    let validate_tl = splot(&["validate", "--strict", ivf_tl_s]);
-    assert!(validate_tl.status.success(), "{validate_tl:?}");
+    splot_ok(&["validate", "--strict", ivf_tl_s]);
     for bad_args in [
         &["encode", input_s, "-o", ivf_s, "--film-grain-update"][..],
         &[
@@ -792,7 +772,7 @@ fn denoise_noise_level_validates_and_decodes() {
         ivf_upd.to_str().unwrap(),
         raw.to_str().unwrap(),
     );
-    let enc_fg = splot(&[
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -803,8 +783,7 @@ fn denoise_noise_level_validates_and_decodes() {
         "32",
         "--film-grain",
     ]);
-    assert!(enc_fg.status.success(), "{enc_fg:?}");
-    let enc_dn = splot(&[
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -816,28 +795,17 @@ fn denoise_noise_level_validates_and_decodes() {
         "--denoise-noise-level",
         "20",
     ]);
-    assert!(enc_dn.status.success(), "{enc_dn:?}");
     assert!(
         std::fs::metadata(&ivf_dn).unwrap().len() < std::fs::metadata(&ivf_fg).unwrap().len(),
         "denoised IVF should be smaller than non-denoised --film-grain"
     );
-    let validate = splot(&["validate", "--strict", ivf_dn_s]);
-    assert!(validate.status.success(), "{validate:?}");
-    let inspect = splot(&["inspect", "--json", ivf_dn_s]);
-    assert!(inspect.status.success(), "{inspect:?}");
+    splot_ok(&["validate", "--strict", ivf_dn_s]);
+    let inspect = splot_ok(&["inspect", "--json", ivf_dn_s]);
     let json = String::from_utf8(inspect.stdout).unwrap();
     assert!(json.contains("\"slot\": 0"), "{json}");
-    let decode = splot(&[
-        "decode",
-        ivf_dn_s,
-        "--output",
-        raw_s,
-        "--output-format",
-        "raw",
-    ]);
-    assert!(decode.status.success(), "{decode:?}");
+    decode_raw(ivf_dn_s, raw_s, &[]);
     assert_eq!(std::fs::read(&raw).unwrap().len(), FRAMES * frame_samples);
-    let enc_upd = splot(&[
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -853,8 +821,7 @@ fn denoise_noise_level_validates_and_decodes() {
         "--film-grain-block-size",
         "32",
     ]);
-    assert!(enc_upd.status.success(), "{enc_upd:?}");
-    assert!(splot(&["validate", "--strict", ivf_upd_s]).status.success());
+    splot_ok(&["validate", "--strict", ivf_upd_s]);
     let bad_level = splot(&[
         "encode",
         input_s,
@@ -874,7 +841,7 @@ fn denoise_noise_level_validates_and_decodes() {
         "--lossless",
     ]);
     assert!(!bad_lossless.status.success(), "{bad_lossless:?}");
-    let ok_lossless_zero = splot(&[
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -885,8 +852,7 @@ fn denoise_noise_level_validates_and_decodes() {
         "0",
         "--lossless",
     ]);
-    assert!(ok_lossless_zero.status.success(), "{ok_lossless_zero:?}");
-    let ok_fg_zero = splot(&[
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -899,7 +865,6 @@ fn denoise_noise_level_validates_and_decodes() {
         "--denoise-noise-level",
         "0",
     ]);
-    assert!(ok_fg_zero.status.success(), "{ok_fg_zero:?}");
     for bad_zero in [
         &[
             "encode",
@@ -971,7 +936,7 @@ fn byte_identical_across_thread_counts(subsampling: (usize, usize)) {
         for threads in ["1", "3"] {
             let ivf = temp_output("ivf");
             let ivf_s = ivf.to_str().unwrap();
-            let encode = splot(&[
+            splot_ok(&[
                 "encode",
                 input_s,
                 "-o",
@@ -987,7 +952,6 @@ fn byte_identical_across_thread_counts(subsampling: (usize, usize)) {
                 "--threads",
                 threads,
             ]);
-            assert!(encode.status.success(), "{encode:?}");
             streams.push((threads, std::fs::read(&ivf).unwrap()));
             let _ = std::fs::remove_file(ivf);
         }
@@ -1094,9 +1058,8 @@ fn content_flags_write_a_content_interpretation_obu() {
     let mut args = vec!["encode", input.to_str().unwrap(), "-o"];
     args.extend([ivf.to_str().unwrap(), "--keyint", "4"]);
     args.extend(flags);
-    assert!(splot(&args).status.success());
-    let inspect = splot(&["inspect", "--json", ivf.to_str().unwrap()]);
-    assert!(inspect.status.success(), "{inspect:?}");
+    splot_ok(&args);
+    let inspect = splot_ok(&["inspect", "--json", ivf.to_str().unwrap()]);
     let json = String::from_utf8(inspect.stdout).unwrap();
     let described = json.matches("\"color_description_present\": true").count();
     assert_eq!(described, FRAMES.div_ceil(4), "{json}");
@@ -1161,8 +1124,7 @@ fn metadata_files_write_metadata_obus() {
     for args in [vec!["inspect", "--json"], vec!["validate", "--strict"]] {
         let mut args = args;
         args.push(ivf.to_str().unwrap());
-        let output = splot(&args);
-        assert!(output.status.success(), "{output:?}");
+        let output = splot_ok(&args);
         if args[0] == "inspect" {
             let json = String::from_utf8(output.stdout).unwrap();
             for name in [
@@ -1221,8 +1183,7 @@ fn frame_metadata_flags_write_metadata_obus() {
     for args in [vec!["inspect", "--json"], vec!["validate", "--strict"]] {
         let mut args = args;
         args.push(ivf.to_str().unwrap());
-        let output = splot(&args);
-        assert!(output.status.success(), "{output:?}");
+        let output = splot_ok(&args);
         if args[0] == "inspect" {
             let json = String::from_utf8(output.stdout).unwrap();
             for name in [
@@ -1285,12 +1246,10 @@ fn layer_records_streams_validate_strict_and_select_operating_points() {
     ] {
         let mut args = vec!["encode", input_s, "-o", ivf_s];
         args.extend_from_slice(extra);
-        let enc = splot(&args);
-        assert!(enc.status.success(), "{extra:?}: {enc:?}");
-        let val = splot(&["validate", "--strict", ivf_s]);
-        assert!(val.status.success(), "{extra:?}: {val:?}");
+        splot_ok(&args);
+        splot_ok(&["validate", "--strict", ivf_s]);
     }
-    let enc = splot(&[
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -1304,53 +1263,20 @@ fn layer_records_streams_validate_strict_and_select_operating_points() {
         "--preset-set",
         "implicit_output=true",
     ]);
-    assert!(enc.status.success(), "{enc:?}");
-    let val = splot(&["validate", "--strict", ivf_s]);
-    assert!(val.status.success(), "{val:?}");
+    splot_ok(&["validate", "--strict", ivf_s]);
     let raw_ref = temp_output("yuv");
     let raw_ref_s = raw_ref.to_str().unwrap();
-    let full = splot(&[
-        "decode",
-        ivf_s,
-        "--output",
-        raw_ref_s,
-        "--output-format",
-        "raw",
-    ]);
-    assert!(full.status.success(), "default decode: {full:?}");
+    decode_raw(ivf_s, raw_ref_s, &[]);
     let full_bytes = std::fs::read(&raw_ref).unwrap();
     assert_eq!(full_bytes.len(), frames * frame_bytes);
     let mut sizes = Vec::new();
     for n in 0..=2u8 {
         let op = format!("local:0:0:{n}");
-        let dec = splot(&[
-            "decode",
-            ivf_s,
-            "--operating-point",
-            &op,
-            "--output",
-            raw_s,
-            "--output-format",
-            "raw",
-        ]);
-        assert!(dec.status.success(), "{op}: {dec:?}");
+        decode_raw(ivf_s, raw_s, &["--operating-point", &op]);
         let op_bytes = std::fs::read(&raw).unwrap();
         assert_eq!(op_bytes.len() % frame_bytes, 0, "{op}: partial frame");
         let layer = n.to_string();
-        let ref_dec = splot(&[
-            "decode",
-            ivf_s,
-            "--temporal-layer",
-            &layer,
-            "--output",
-            raw_ref_s,
-            "--output-format",
-            "raw",
-        ]);
-        assert!(
-            ref_dec.status.success(),
-            "--temporal-layer {n}: {ref_dec:?}"
-        );
+        decode_raw(ivf_s, raw_ref_s, &["--temporal-layer", &layer]);
         let ref_bytes = std::fs::read(&raw_ref).unwrap();
         assert_eq!(
             op_bytes, ref_bytes,
@@ -1397,7 +1323,7 @@ fn embedded_layers_streams_validate_strict_and_select_layers() {
         raw_ml1.to_str().unwrap(),
         raw_all.to_str().unwrap(),
     );
-    let enc = splot(&[
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -1413,48 +1339,16 @@ fn embedded_layers_streams_validate_strict_and_select_layers() {
         "--frame-hash",
         "frame",
     ]);
-    assert!(enc.status.success(), "{enc:?}");
-    let val = splot(&["validate", "--strict", obu_s]);
-    assert!(val.status.success(), "{val:?}");
+    splot_ok(&["validate", "--strict", obu_s]);
     let frame_bytes: usize = plane_sizes(YUV420).into_iter().map(|(w, h)| w * h).sum();
-    let dec_ml0 = splot(&[
-        "decode",
-        obu_s,
-        "--embedded-layer",
-        "0",
-        "--output",
-        raw_ml0_s,
-        "--output-format",
-        "raw",
-    ]);
-    assert!(dec_ml0.status.success(), "{dec_ml0:?}");
+    decode_raw(obu_s, raw_ml0_s, &["--embedded-layer", "0"]);
     let ml0_bytes = std::fs::read(&raw_ml0).unwrap();
     assert_eq!(ml0_bytes.len(), frames * frame_bytes);
-    let dec_ml1 = splot(&[
-        "decode",
-        obu_s,
-        "--embedded-layer",
-        "1",
-        "--output",
-        raw_ml1_s,
-        "--output-format",
-        "raw",
-    ]);
-    assert!(dec_ml1.status.success(), "{dec_ml1:?}");
+    decode_raw(obu_s, raw_ml1_s, &["--embedded-layer", "1"]);
     let ml1_bytes = std::fs::read(&raw_ml1).unwrap();
     assert_eq!(ml1_bytes.len(), frames * frame_bytes);
     assert_ne!(ml1_bytes, ml0_bytes, "ML1 output must differ from ML0");
-    let dec_all = splot(&[
-        "decode",
-        obu_s,
-        "--embedded-layer",
-        "all",
-        "--output",
-        raw_all_s,
-        "--output-format",
-        "raw",
-    ]);
-    assert!(dec_all.status.success(), "{dec_all:?}");
+    decode_raw(obu_s, raw_all_s, &["--embedded-layer", "all"]);
     let all_bytes = std::fs::read(&raw_all).unwrap();
     assert_eq!(all_bytes.len(), frames * 2 * frame_bytes);
     for (tu, pair) in all_bytes.chunks_exact(frame_bytes * 2).enumerate() {
@@ -1514,7 +1408,7 @@ fn extended_layer_streams_validate_strict_and_decode_selected_layer() {
         raw_obu.to_str().unwrap(),
         raw_ivf.to_str().unwrap(),
     );
-    let enc_obu = splot(&[
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -1528,26 +1422,13 @@ fn extended_layer_streams_validate_strict_and_decode_selected_layer() {
         "--preset-set",
         "layer_records=2",
     ]);
-    assert!(enc_obu.status.success(), "{enc_obu:?}");
-    let val_obu = splot(&["validate", "--strict", obu_s]);
-    assert!(val_obu.status.success(), "{val_obu:?}");
-    let inspect_obu = splot(&["inspect", "--json", obu_s]);
-    assert!(inspect_obu.status.success(), "{inspect_obu:?}");
+    splot_ok(&["validate", "--strict", obu_s]);
+    let inspect_obu = splot_ok(&["inspect", "--json", obu_s]);
     let json = String::from_utf8(inspect_obu.stdout).unwrap();
     assert!(json.contains("\"extended_layer_id\": 3"), "{json}");
     assert!(json.contains("\"extended_layer_id\": 31"), "{json}");
     let frame_bytes: usize = plane_sizes(YUV420).into_iter().map(|(w, h)| w * h).sum();
-    let dec_obu = splot(&[
-        "decode",
-        obu_s,
-        "--extended-layer",
-        "3",
-        "--output",
-        raw_obu_s,
-        "--output-format",
-        "raw",
-    ]);
-    assert!(dec_obu.status.success(), "{dec_obu:?}");
+    decode_raw(obu_s, raw_obu_s, &["--extended-layer", "3"]);
     let obu_pixels = std::fs::read(&raw_obu).unwrap();
     assert_eq!(obu_pixels.len(), frames * frame_bytes);
     let missing = splot(&[
@@ -1561,7 +1442,7 @@ fn extended_layer_streams_validate_strict_and_decode_selected_layer() {
         "raw",
     ]);
     assert!(!missing.status.success(), "xlayer 0 must be absent");
-    let enc_ivf = splot(&[
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -1573,22 +1454,10 @@ fn extended_layer_streams_validate_strict_and_decode_selected_layer() {
         "--preset-set",
         "layer_records=2",
     ]);
-    assert!(enc_ivf.status.success(), "{enc_ivf:?}");
-    let val_ivf = splot(&["validate", "--strict", ivf_s]);
-    assert!(val_ivf.status.success(), "{val_ivf:?}");
-    let dec_ivf = splot(&[
-        "decode",
-        ivf_s,
-        "--extended-layer",
-        "3",
-        "--output",
-        raw_ivf_s,
-        "--output-format",
-        "raw",
-    ]);
-    assert!(dec_ivf.status.success(), "{dec_ivf:?}");
+    splot_ok(&["validate", "--strict", ivf_s]);
+    decode_raw(ivf_s, raw_ivf_s, &["--extended-layer", "3"]);
     assert_eq!(std::fs::read(&raw_ivf).unwrap(), obu_pixels);
-    let enc_ml = splot(&[
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -1604,10 +1473,8 @@ fn extended_layer_streams_validate_strict_and_decode_selected_layer() {
         "--preset-set",
         "layer_records=2",
     ]);
-    assert!(enc_ml.status.success(), "{enc_ml:?}");
-    let val_ml = splot(&["validate", "--strict", obu_s]);
-    assert!(val_ml.status.success(), "{val_ml:?}");
-    let enc_pad = splot(&[
+    splot_ok(&["validate", "--strict", obu_s]);
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -1624,9 +1491,7 @@ fn extended_layer_streams_validate_strict_and_decode_selected_layer() {
         "cbr",
         "--cbr-padding",
     ]);
-    assert!(enc_pad.status.success(), "{enc_pad:?}");
-    let val_pad = splot(&["validate", "--strict", obu_s]);
-    assert!(val_pad.status.success(), "{val_pad:?}");
+    splot_ok(&["validate", "--strict", obu_s]);
     for bad in [
         &["encode", input_s, "-o", obu_s, "--extended-layer", "31"][..],
         &[
@@ -1669,7 +1534,7 @@ fn single_atlas_streams_validate_strict_inspect_and_decode() {
         obu.to_str().unwrap(),
         raw.to_str().unwrap(),
     );
-    let enc = splot(&[
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -1682,11 +1547,8 @@ fn single_atlas_streams_validate_strict_inspect_and_decode() {
         "--preset-set",
         "layer_records=2",
     ]);
-    assert!(enc.status.success(), "{enc:?}");
-    let val = splot(&["validate", "--strict", obu_s]);
-    assert!(val.status.success(), "{val:?}");
-    let inspect = splot(&["inspect", "--json", obu_s]);
-    assert!(inspect.status.success(), "{inspect:?}");
+    splot_ok(&["validate", "--strict", obu_s]);
+    let inspect = splot_ok(&["inspect", "--json", obu_s]);
     let json = String::from_utf8(inspect.stdout).unwrap();
     assert_eq!(
         json.matches("\"syntax\": \"atlas_segment_info_obu\"")
@@ -1695,8 +1557,7 @@ fn single_atlas_streams_validate_strict_inspect_and_decode() {
         "{json}"
     );
     assert!(json.contains("\"mode\": 2"), "{json}");
-    let dec = splot(&["decode", obu_s, "--output", raw_s, "--output-format", "raw"]);
-    assert!(dec.status.success(), "{dec:?}");
+    decode_raw(obu_s, raw_s, &[]);
     let frame_bytes: usize = plane_sizes(YUV420).into_iter().map(|(w, h)| w * h).sum();
     assert_eq!(std::fs::read(&raw).unwrap().len(), frames * frame_bytes);
     for path in [input, obu, raw] {
@@ -1715,7 +1576,7 @@ fn explicit_output_temporal_layers_validate_strict_and_select_operating_points()
     let raw_ref = temp_output("yuv");
     let [input_s, obu_s, sub_s, raw_s, raw_ref_s] =
         [&input, &obu, &sub_obu, &raw, &raw_ref].map(|p| p.to_str().unwrap());
-    let encode = splot(&[
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -1733,9 +1594,7 @@ fn explicit_output_temporal_layers_validate_strict_and_select_operating_points()
         "--preset-set",
         "layer_records=2",
     ]);
-    assert!(encode.status.success(), "{encode:?}");
-    let validate = splot(&["validate", "--strict", obu_s]);
-    assert!(validate.status.success(), "strict validate: {validate:?}");
+    splot_ok(&["validate", "--strict", obu_s]);
     let bytes = std::fs::read(&obu).unwrap();
     let parsed = splot_core::annexb::parse_annex_b_obus_partial(&bytes);
     assert!(parsed.error.is_none());
@@ -1765,33 +1624,11 @@ fn explicit_output_temporal_layers_validate_strict_and_select_operating_points()
             }
         }
         std::fs::write(&sub_obu, w.into_bytes()).unwrap();
-        let val_sub = splot(&["validate", "--strict", sub_s]);
-        assert!(
-            val_sub.status.success(),
-            "strict validate sub {n}: {val_sub:?}"
-        );
+        splot_ok(&["validate", "--strict", sub_s]);
         let op = format!("local:0:0:{n}");
-        let dec = splot(&[
-            "decode",
-            obu_s,
-            "--operating-point",
-            &op,
-            "--output",
-            raw_s,
-            "--output-format",
-            "raw",
-        ]);
-        assert!(dec.status.success(), "{op}: {dec:?}");
+        decode_raw(obu_s, raw_s, &["--operating-point", &op]);
         let op_bytes = std::fs::read(&raw).unwrap();
-        let sub_dec = splot(&[
-            "decode",
-            sub_s,
-            "--output",
-            raw_ref_s,
-            "--output-format",
-            "raw",
-        ]);
-        assert!(sub_dec.status.success(), "sub {n}: {sub_dec:?}");
+        decode_raw(sub_s, raw_ref_s, &[]);
         let sub_bytes = std::fs::read(&raw_ref).unwrap();
         assert_eq!(op_bytes, sub_bytes, "op {n} vs sub {n}");
         sizes.push(op_bytes.len() / frame_bytes);
@@ -1831,7 +1668,7 @@ fn sequence_change_cli_annexb_validates_strict_and_ivf_refuses_dim_change() {
     assert!(!bad_ivf.status.success(), "{bad_ivf:?}");
     let stderr = String::from_utf8_lossy(&bad_ivf.stderr);
     assert!(stderr.contains("--output-format annexb"), "{stderr}");
-    let ok_ivf = splot(&[
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -1843,9 +1680,7 @@ fn sequence_change_cli_annexb_validates_strict_and_ivf_refuses_dim_change() {
         "--sequence-change",
         "4:72x24",
     ]);
-    assert!(ok_ivf.status.success(), "{ok_ivf:?}");
-    let val_ivf = splot(&["validate", "--strict", ivf_same_s]);
-    assert!(val_ivf.status.success(), "strict validate ivf: {val_ivf:?}");
+    splot_ok(&["validate", "--strict", ivf_same_s]);
     let ivf_bytes = std::fs::read(&ivf_same).unwrap();
     let mut cursor = 32usize;
     let mut seq_ids = Vec::new();
@@ -1906,7 +1741,7 @@ fn sequence_change_cli_annexb_validates_strict_and_ivf_refuses_dim_change() {
         !bad_crop_out.exists(),
         "preflight validation must fail before creating output"
     );
-    let encode = splot(&[
+    splot_ok(&[
         "encode",
         input_s,
         "-o",
@@ -1918,14 +1753,8 @@ fn sequence_change_cli_annexb_validates_strict_and_ivf_refuses_dim_change() {
         "--sequence-change",
         "4:48x24",
     ]);
-    assert!(encode.status.success(), "{encode:?}");
-    let validate = splot(&["validate", "--strict", obu_s]);
-    assert!(
-        validate.status.success(),
-        "strict validate annexb: {validate:?}"
-    );
-    let decode = splot(&["decode", obu_s, "--output", raw_s, "--output-format", "raw"]);
-    assert!(decode.status.success(), "{decode:?}");
+    splot_ok(&["validate", "--strict", obu_s]);
+    decode_raw(obu_s, raw_s, &[]);
     let decoded = std::fs::read(&raw).unwrap();
     let expected_len = 4 * (WIDTH * HEIGHT * 3 / 2) + 4 * (48 * 24 * 3 / 2);
     assert_eq!(decoded.len(), expected_len);
@@ -1938,10 +1767,9 @@ fn sequence_change_cli_annexb_validates_strict_and_ivf_refuses_dim_change() {
 fn multistream_mux_validates_strict_decodes_and_composes() {
     let frames = 6usize;
     let (y4m_a, _) = synthetic_y4m(8, YUV420, frames);
-    let (y4m_b, _) = synthetic_y4m(8, YUV420, frames);
     let (y4m_short, _) = synthetic_y4m(8, YUV420, 3);
     let in_a = temp_input("y4m", &y4m_a);
-    let in_b = temp_input("y4m", &y4m_b);
+    let in_b = temp_input("y4m", &y4m_a);
     let in_short = temp_input("y4m", &y4m_short);
     let obu_a = temp_output("obu");
     let obu_b = temp_output("obu");
@@ -1977,7 +1805,7 @@ fn multistream_mux_validates_strict_decodes_and_composes() {
         (in_b_s, obu_b_s, "120"),
         (in_short_s, obu_short_s, "100"),
     ] {
-        let enc = splot(&[
+        splot_ok(&[
             "encode",
             inp,
             "-o",
@@ -1991,39 +1819,14 @@ fn multistream_mux_validates_strict_decodes_and_composes() {
             "--keyint",
             "3",
         ]);
-        assert!(enc.status.success(), "{enc:?}");
     }
-    assert!(
-        splot(&[
-            "decode",
-            obu_a_s,
-            "--output",
-            raw_a_s,
-            "--output-format",
-            "raw"
-        ])
-        .status
-        .success()
-    );
-    assert!(
-        splot(&[
-            "decode",
-            obu_b_s,
-            "--output",
-            raw_b_s,
-            "--output-format",
-            "raw"
-        ])
-        .status
-        .success()
-    );
+    decode_raw(obu_a_s, raw_a_s, &[]);
+    decode_raw(obu_b_s, raw_b_s, &[]);
     let ref_a = std::fs::read(&raw_a).unwrap();
     let ref_b = std::fs::read(&raw_b).unwrap();
-    let run_msdo = splot(&["mux", obu_a_s, obu_b_s, "-o", mux_msdo_s]);
-    assert!(run_msdo.status.success(), "{run_msdo:?}");
-    let val_msdo = splot(&["validate", "--strict", mux_msdo_s]);
-    assert!(val_msdo.status.success(), "{val_msdo:?}");
-    let run_atlas = splot(&[
+    splot_ok(&["mux", obu_a_s, obu_b_s, "-o", mux_msdo_s]);
+    splot_ok(&["validate", "--strict", mux_msdo_s]);
+    splot_ok(&[
         "mux",
         obu_a_s,
         obu_b_s,
@@ -2033,10 +1836,8 @@ fn multistream_mux_validates_strict_decodes_and_composes() {
         "0,1",
         "--atlas",
     ]);
-    assert!(run_atlas.status.success(), "{run_atlas:?}");
-    let val_atlas = splot(&["validate", "--strict", mux_atlas_only_s]);
-    assert!(val_atlas.status.success(), "{val_atlas:?}");
-    let run_full = splot(&[
+    splot_ok(&["validate", "--strict", mux_atlas_only_s]);
+    splot_ok(&[
         "mux",
         obu_a_s,
         obu_b_s,
@@ -2049,72 +1850,17 @@ fn multistream_mux_validates_strict_decodes_and_composes() {
         "--atlas",
         "--doh-constraint",
     ]);
-    assert!(run_full.status.success(), "{run_full:?}");
-    let val_full = splot(&["validate", "--strict", mux_full_s]);
-    assert!(val_full.status.success(), "{val_full:?}");
-    assert!(
-        splot(&[
-            "decode",
-            mux_full_s,
-            "--extended-layer",
-            "3",
-            "--output",
-            raw_x3_s,
-            "--output-format",
-            "raw",
-        ])
-        .status
-        .success()
-    );
-    assert!(
-        splot(&[
-            "decode",
-            mux_full_s,
-            "--extended-layer",
-            "7",
-            "--output",
-            raw_x7_s,
-            "--output-format",
-            "raw",
-        ])
-        .status
-        .success()
-    );
+    splot_ok(&["validate", "--strict", mux_full_s]);
+    decode_raw(mux_full_s, raw_x3_s, &["--extended-layer", "3"]);
+    decode_raw(mux_full_s, raw_x7_s, &["--extended-layer", "7"]);
     assert_eq!(std::fs::read(&raw_x3).unwrap(), ref_a);
     assert_eq!(std::fs::read(&raw_x7).unwrap(), ref_b);
-    assert!(
-        splot(&[
-            "decode",
-            mux_full_s,
-            "--operating-point",
-            "global:0:1",
-            "--output",
-            raw_op1_s,
-            "--output-format",
-            "raw",
-        ])
-        .status
-        .success()
-    );
-    assert!(
-        splot(&[
-            "decode",
-            mux_full_s,
-            "--operating-point",
-            "global:0:2",
-            "--output",
-            raw_op2_s,
-            "--output-format",
-            "raw",
-        ])
-        .status
-        .success()
-    );
+    decode_raw(mux_full_s, raw_op1_s, &["--operating-point", "global:0:1"]);
+    decode_raw(mux_full_s, raw_op2_s, &["--operating-point", "global:0:2"]);
     assert_eq!(std::fs::read(&raw_op1).unwrap(), ref_a);
     assert_eq!(std::fs::read(&raw_op2).unwrap(), ref_b);
     for stream_s in [mux_atlas_only_s, mux_full_s] {
-        let comp = splot(&["compose", stream_s, "-o", composed_s]);
-        assert!(comp.status.success(), "{comp:?}");
+        splot_ok(&["compose", stream_s, "-o", composed_s]);
         let comp_bytes = std::fs::read(&composed).unwrap();
         let (w, h) = (WIDTH, HEIGHT);
         let cw = w / 2;
@@ -2162,37 +1908,22 @@ fn multistream_mux_validates_strict_decodes_and_composes() {
     let raw_10_x5 = temp_output("yuv");
     let [in_10_s, obu_10_s, mux_10_s, raw_10_ref_s, raw_10_x5_s] =
         [&in_10, &obu_10, &mux_10, &raw_10_ref, &raw_10_x5].map(|p| p.to_str().unwrap());
-    assert!(
-        splot(&[
-            "encode",
-            in_10_s,
-            "-o",
-            obu_10_s,
-            "--output-format",
-            "annexb",
-            "--preset",
-            "10",
-            "--qp",
-            "100",
-            "--keyint",
-            "3",
-        ])
-        .status
-        .success()
-    );
-    assert!(
-        splot(&[
-            "decode",
-            obu_10_s,
-            "--output",
-            raw_10_ref_s,
-            "--output-format",
-            "raw",
-        ])
-        .status
-        .success()
-    );
-    let run_3 = splot(&[
+    splot_ok(&[
+        "encode",
+        in_10_s,
+        "-o",
+        obu_10_s,
+        "--output-format",
+        "annexb",
+        "--preset",
+        "10",
+        "--qp",
+        "100",
+        "--keyint",
+        "3",
+    ]);
+    decode_raw(obu_10_s, raw_10_ref_s, &[]);
+    splot_ok(&[
         "mux",
         obu_10_s,
         obu_10_s,
@@ -2206,23 +1937,8 @@ fn multistream_mux_validates_strict_decodes_and_composes() {
         "--atlas",
         "--doh-constraint",
     ]);
-    assert!(run_3.status.success(), "{run_3:?}");
-    let val_3 = splot(&["validate", "--strict", mux_10_s]);
-    assert!(val_3.status.success(), "{val_3:?}");
-    assert!(
-        splot(&[
-            "decode",
-            mux_10_s,
-            "--extended-layer",
-            "5",
-            "--output",
-            raw_10_x5_s,
-            "--output-format",
-            "raw",
-        ])
-        .status
-        .success()
-    );
+    splot_ok(&["validate", "--strict", mux_10_s]);
+    decode_raw(mux_10_s, raw_10_x5_s, &["--extended-layer", "5"]);
     assert_eq!(
         std::fs::read(&raw_10_x5).unwrap(),
         std::fs::read(&raw_10_ref).unwrap()
