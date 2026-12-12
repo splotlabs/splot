@@ -826,7 +826,7 @@ mod tests {
         assert_eq!(frames.entries[1].index, 1);
         assert!(frames.entries[1].frame.is_some());
         drop(first);
-        assert!(frames.has_space());
+        assert_eq!(frames.try_reserve(), Some(0));
     }
     #[test]
     fn streaming_slots_reuse_storage_without_reusing_frame_identity_or_output_count() {
@@ -841,7 +841,7 @@ mod tests {
                 .unwrap();
             scheduler.emit(index, &mut newly);
         }
-        assert!(!frames.has_space());
+        assert_eq!(frames.try_reserve(), None);
         for retired in 0..1024 {
             assert!(
                 frames
@@ -851,7 +851,7 @@ mod tests {
             );
             scheduler.forget(retired);
             let next = frames.len();
-            let reserved = frames.reserve().unwrap();
+            let reserved = frames.try_reserve().unwrap();
             assert_eq!(frames.reserve().unwrap(), reserved);
             frames
                 .push(settled_frame(8, FrameOutputEffects::empty()).unwrap())
@@ -871,10 +871,11 @@ mod tests {
     #[test]
     fn emitted_sample_aliases_retire_without_losing_live_byte_accounting() {
         let source = settled_frame(8, FrameOutputEffects::empty()).unwrap();
-        let mut retained_bytes = retained_decoded_frame_bytes(&source).unwrap();
-        let source_bytes = retained_bytes;
+        let source_bytes = retained_decoded_frame_bytes(&source).unwrap();
+        assert_eq!(source_bytes, source.byte_len().unwrap() as u64);
         let external = source.frame.ready().unwrap();
         let mut frames = FrameStore::from(vec![Some(source), None]);
+        frames.retained_bytes = source_bytes;
         let mut layers =
             crate::pipeline::XLayerTable::new(crate::ExternalAtlases::default(), false);
         let id = splot_core::types::ExtendedLayerId::from_bits(0);
@@ -899,7 +900,7 @@ mod tests {
             OutputProgress::Buffered,
             &mut emit,
         );
-        let mut ring = crate::pipeline::inflight::InflightRing::new(
+        let ring = crate::pipeline::inflight::InflightRing::new(
             core::num::NonZeroUsize::MIN,
             crate::support::decode_buffers::DecodeBuffers::new(),
             1,
@@ -910,41 +911,58 @@ mod tests {
                 PipelineFrameSlot::completed(frames.get(0).unwrap().frame.ready().unwrap());
             assert_eq!(retained_decoded_frame_bytes(&alias).unwrap(), 0);
             frames.entries[1].frame = Some(alias);
-            crate::pipeline::reclaim_unowned_frames(
-                &mut frames,
-                &mut layers,
-                &queue,
-                &mut ring,
-                &mut retained_bytes,
-            )
-            .unwrap();
+            crate::pipeline::reclaim_unowned_frames(&mut frames, &mut layers, &queue, &ring)
+                .unwrap();
             assert!(frames.get(1).is_none());
-            assert_eq!(retained_bytes, source_bytes);
+            assert_eq!(frames.retained_bytes, source_bytes);
         }
         layers.get_mut(id).unwrap().scheduler.pending[0] = None;
-        crate::pipeline::reclaim_unowned_frames(
-            &mut frames,
-            &mut layers,
-            &queue,
-            &mut ring,
-            &mut retained_bytes,
-        )
-        .unwrap();
+        crate::pipeline::reclaim_unowned_frames(&mut frames, &mut layers, &queue, &ring).unwrap();
         assert!(
             frames.get(0).is_some(),
             "external samples still need accounting"
         );
         drop(external);
-        crate::pipeline::reclaim_unowned_frames(
-            &mut frames,
-            &mut layers,
-            &queue,
-            &mut ring,
-            &mut retained_bytes,
-        )
-        .unwrap();
+        crate::pipeline::reclaim_unowned_frames(&mut frames, &mut layers, &queue, &ring).unwrap();
         assert!(frames.entries.iter().all(|entry| entry.frame.is_none()));
-        assert_eq!(retained_bytes, 0);
+        assert_eq!(frames.retained_bytes, 0);
+    }
+    #[test]
+    fn queued_show_existing_frame_keeps_the_source_charge_until_emission() {
+        let source = settled_frame(8, FrameOutputEffects::empty()).unwrap();
+        let source_bytes = source.byte_len().unwrap() as u64;
+        let mut alias = settled_frame(8, FrameOutputEffects::empty()).unwrap();
+        alias.frame = source.frame.alias();
+        assert_eq!(retained_decoded_frame_bytes(&alias).unwrap(), 0);
+        let mut frames = FrameStore::from(vec![Some(source), Some(alias)]);
+        frames.retained_bytes = source_bytes;
+        let mut layers =
+            crate::pipeline::XLayerTable::new(crate::ExternalAtlases::default(), false);
+        let ring = crate::pipeline::inflight::InflightRing::new(
+            core::num::NonZeroUsize::MIN,
+            crate::support::decode_buffers::DecodeBuffers::new(),
+            1,
+        );
+        let session = test_session();
+        let mut emit = |_: &PipelineFrame, _, _: &Arc<PlanePool>| Ok(());
+        let mut queue = EmissionQueue::new(
+            &session,
+            Arc::default(),
+            OutputProgress::Buffered,
+            &mut emit,
+        );
+        queue.pending.push_back(PendingOutput {
+            index: 1,
+            grain: None,
+        });
+        crate::pipeline::reclaim_unowned_frames(&mut frames, &mut layers, &queue, &ring).unwrap();
+        assert!(frames.get(0).is_some());
+        assert_eq!(frames.retained_bytes, source_bytes);
+
+        queue.drain_settled(&frames).unwrap();
+        crate::pipeline::reclaim_unowned_frames(&mut frames, &mut layers, &queue, &ring).unwrap();
+        assert!(frames.entries.iter().all(|entry| entry.frame.is_none()));
+        assert_eq!(frames.retained_bytes, 0);
     }
     #[test]
     fn new_sequence_flushes_pending_output_and_recreates_slots() {
