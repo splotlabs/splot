@@ -48,4 +48,24 @@ mod tests {
         let mut w = BitWriter::new();
         assert!(write_tile_info(&mut w, &bad_reuse, &seq, FrameSize::new(16, 8), true, false, false).is_err() && w.bit_len() == 0);
     }
+
+    #[test]
+    fn tile_info_rejects_misaligned_starts_and_wrong_end_without_writing() {
+        let seq = base_seq();
+        let size = FrameSize::new(256, 256);
+        let info = parse(&seq, &[0b1100_1110], size, false, false);
+        assert_eq!(info.tile_cols, 2);
+        for index in [1, 2] {
+            let mut invalid = info.clone();
+            invalid.mi_col_starts[index] += 1;
+            let mut writer = BitWriter::new();
+            writer.write_bits(91, 7).unwrap();
+            assert_eq!(
+                write_tile_info(&mut writer, &invalid, &seq, size, true, false, false),
+                Err(WriteError::NonCanonicalFrameHeader { what: "tile_params_summary" })
+            );
+            assert_eq!(writer.bit_len(), 7);
+            assert_eq!(writer.into_bytes(), [182]);
+        }
+    }
 }

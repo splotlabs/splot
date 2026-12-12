@@ -11,6 +11,7 @@ use crate::{BitDepth, Config, PixelFormat, Preset, RateControlMode, SourceFrame}
 use splot_core::annexb::parse_annex_b_obus;
 use splot_core::headers::atlas_segment::{AtlasModeInfo, AtlasSegmentMode};
 use splot_core::headers::content_interpretation::ContentInterpretation;
+use splot_core::headers::frame::{FrameHeaderParseInput, parse_frame_header_core};
 use splot_core::headers::layer_config_record::LayerConfigurationRecord;
 use splot_core::headers::sequence::TimingInfo;
 use splot_core::stream_reader::TemporalUnitReader;
@@ -477,6 +478,57 @@ fn mux_validation_rejects_invalid_inputs() {
         ),
         Err(Error::MuxInputInvalid { xlayer: 1, .. })
     ));
+}
+
+#[test]
+fn mux_keeps_both_profiles_when_a_sequence_id_is_reused() {
+    let source = |chroma| {
+        let cfg = quick_config(64, 64, chroma, BitDepth::Ten, 3);
+        encode_stream(&cfg, 1, 7).0
+    };
+    let a = source(PixelFormat::Yuv422);
+    let b = source(PixelFormat::Yuv444);
+    let mixed = [a.as_slice(), b.as_slice()].concat();
+    let fixed = a.repeat(2);
+    let muxed = mux_streams(
+        &[
+            MuxStream {
+                xlayer: 0,
+                data: &mixed,
+            },
+            MuxStream {
+                xlayer: 1,
+                data: &fixed,
+            },
+        ],
+        &MuxOptions {
+            layer_records: 1,
+            ..MuxOptions::default()
+        },
+    )
+    .unwrap();
+    let obus = parse_annex_b_obus(&muxed).unwrap();
+    let PayloadStatus::Parsed(ParsedObu::Msdo(msdo)) = obus[1].payload_status().unwrap() else {
+        panic!("expected MSDO");
+    };
+    assert_eq!(msdo.multistream_profile_idc, ProfileIdc::Configurable);
+    assert_eq!(msdo.sub_streams[0].sub_stream_max_profile, 31);
+    assert_eq!(msdo.sub_streams[1].sub_stream_max_profile, 3);
+    let profiles: Vec<_> = obus
+        .iter()
+        .filter_map(|obu| {
+            if obu.header.obu_type != ObuType::SequenceHeader {
+                return None;
+            }
+            let PayloadStatus::Parsed(ParsedObu::SequenceHeader(seq)) =
+                obu.payload_status().unwrap()
+            else {
+                panic!("expected sequence header");
+            };
+            Some(seq.general.seq_profile_idc.get())
+        })
+        .collect();
+    assert_eq!(profiles, [3, 3, 4, 3]);
 }
 
 #[test]
@@ -1283,11 +1335,8 @@ fn inspect_frame_obu_preserves_inter_type_ref_count_and_distinct_counters() {
     cfg.preset = Preset::new(10).unwrap();
     cfg.rate_control = RateControlMode::ConstantQp { qp: 100 };
     let (data, _) = encode_stream(&cfg, 3, 7);
-    let mut seqs: [Option<SequenceHeader>; SEQ_SLOTS] = core::array::from_fn(|_| None);
-    let mfhs: [Option<MultiFrameHeaderRecord>; MFH_SLOTS] = core::array::from_fn(|_| None);
-    let mut active = None;
+    let mut headers = MuxFrameState::default();
     let mut ref_order = ReferenceHeaderState::unknown();
-    let (mut max_tiles, mut max_cols) = (0, 0);
     let mut first = true;
     for obu in parse_annex_b_obus(&data).unwrap() {
         match obu.header.obu_type {
@@ -1296,26 +1345,11 @@ fn inspect_frame_obu_preserves_inter_type_ref_count_and_distinct_counters() {
                 if let PayloadStatus::Parsed(ParsedObu::SequenceHeader(s)) =
                     obu.payload_status().unwrap()
                 {
-                    let id = usize::from(s.general.seq_header_id.get());
-                    seqs[id] = Some(*s);
+                    headers.save(s);
                 }
             }
             t if is_frame_bearing(t) => {
-                let (mut dims, mut doh) = (None, TuDoh::default());
-                inspect_frame_obu(
-                    &obu,
-                    0,
-                    first,
-                    &seqs,
-                    &mfhs,
-                    &mut active,
-                    &mut ref_order,
-                    &mut max_tiles,
-                    &mut max_cols,
-                    &mut dims,
-                    &mut doh,
-                )
-                .unwrap();
+                inspect_frame_obu(&obu, 0, first, &mut headers, &mut ref_order).unwrap();
                 first = false;
             }
             _ => {}
@@ -1360,11 +1394,8 @@ fn inspect_frame_obu_applies_restricted_switch_before_tip_quantizer_inference() 
     .unwrap();
 
     for (restricted, expected_q) in [(true, 100u32), (false, 140u32)] {
-        let mut seqs: [Option<SequenceHeader>; SEQ_SLOTS] = core::array::from_fn(|_| None);
-        seqs[usize::from(seq.general.seq_header_id.get())] = Some(seq.clone());
-        let mfhs: [Option<MultiFrameHeaderRecord>; MFH_SLOTS] = core::array::from_fn(|_| None);
-        let mut active = None;
-        let (mut max_tiles, mut max_cols) = (0, 0);
+        let mut headers = MuxFrameState::default();
+        headers.save(Box::new(seq.clone()));
 
         let mut ref_order = ReferenceHeaderState::empty(8);
         let mut slot0 = RefSlotFacts::minimal(64, 64, 11);
@@ -1396,21 +1427,7 @@ fn inspect_frame_obu_applies_restricted_switch_before_tip_quantizer_inference() 
         let switch_bytes =
             encode_inter_frame_obu_with_bru(&switch_hdr, &[&[0x80]], 1, None).unwrap();
         let switch_obu = &parse_annex_b_obus(&switch_bytes).unwrap()[0];
-        let (mut dims, mut doh) = (None, TuDoh::default());
-        inspect_frame_obu(
-            switch_obu,
-            0,
-            true,
-            &seqs,
-            &mfhs,
-            &mut active,
-            &mut ref_order,
-            &mut max_tiles,
-            &mut max_cols,
-            &mut dims,
-            &mut doh,
-        )
-        .unwrap();
+        inspect_frame_obu(switch_obu, 0, true, &mut headers, &mut ref_order).unwrap();
 
         let inter_params = InterFrameParams {
             base_q_idx: 120,
@@ -1422,20 +1439,7 @@ fn inspect_frame_obu_applies_restricted_switch_before_tip_quantizer_inference() 
         let inter_hdr = build_inter_frame_header(&seq, &ref_order, &inter_params).unwrap();
         let inter_bytes = encode_inter_frame_obu_with_bru(&inter_hdr, &[&[0x80]], 1, None).unwrap();
         let inter_obu = &parse_annex_b_obus(&inter_bytes).unwrap()[0];
-        inspect_frame_obu(
-            inter_obu,
-            0,
-            true,
-            &seqs,
-            &mfhs,
-            &mut active,
-            &mut ref_order,
-            &mut max_tiles,
-            &mut max_cols,
-            &mut dims,
-            &mut doh,
-        )
-        .unwrap();
+        inspect_frame_obu(inter_obu, 0, true, &mut headers, &mut ref_order).unwrap();
 
         let tip_params = InterFrameParams {
             order_hint: 10,
@@ -1450,20 +1454,7 @@ fn inspect_frame_obu_applies_restricted_switch_before_tip_quantizer_inference() 
             build_tip_output_frame_header(&seq, &ref_order, &tip_params, tip_refs).unwrap();
         let tip_bytes = encode_tip_output_frame_obu(&tip_hdr).unwrap();
         let tip_obu = &parse_annex_b_obus(&tip_bytes).unwrap()[0];
-        inspect_frame_obu(
-            tip_obu,
-            0,
-            true,
-            &seqs,
-            &mfhs,
-            &mut active,
-            &mut ref_order,
-            &mut max_tiles,
-            &mut max_cols,
-            &mut dims,
-            &mut doh,
-        )
-        .unwrap();
+        inspect_frame_obu(tip_obu, 0, true, &mut headers, &mut ref_order).unwrap();
 
         let tip_facts = ref_order
             .valid_facts(3)

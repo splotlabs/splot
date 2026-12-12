@@ -30,7 +30,8 @@ use splot_core::headers::sequence::{
 use splot_core::headers::tile_group::{
     TileFramingDefect, TileGroupLayout, parse_tile_group_framing, parse_tile_group_structure,
 };
-use splot_core::hls::{MAX_MFH_NUM, MfhId, MultiFrameHeaderRecord, parse_multi_frame_header};
+use splot_core::hls::parse_multi_frame_header;
+use splot_core::hls_state::ancillary::MfhSlotTable;
 use splot_core::ivf::{IvfFrame, IvfHeader};
 use splot_core::obu::{FramePayloadPrefix, ObuHeader, ParsedObu, PayloadStatus};
 use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
@@ -142,7 +143,7 @@ fn inspect_record(
     index: usize,
     obu: &ObuEnvelope<'_>,
     sequences: &mut [Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize],
-    multi_frame_headers: &mut [Option<Box<MultiFrameHeaderRecord>>; MAX_MFH_NUM as usize],
+    multi_frame_headers: &mut MfhSlotTable,
     ivf_header: Option<IvfHeader>,
     ivf_frame: Option<IvfFrame<'_>>,
 ) -> JsonObj {
@@ -198,7 +199,7 @@ fn inspect_syntax(
     parsed: ParsedObu,
     obu: &ObuEnvelope<'_>,
     sequences: &mut [Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize],
-    multi_frame_headers: &mut [Option<Box<MultiFrameHeaderRecord>>; MAX_MFH_NUM as usize],
+    multi_frame_headers: &mut MfhSlotTable,
 ) -> Option<(&'static str, JVal)> {
     let pair = |k, v: JsonObj| Some((k, JVal::Obj(v)));
     match parsed {
@@ -219,33 +220,12 @@ fn inspect_syntax(
                     "film_grain_params_present": seq.film_grain_params_present.is_some()
                 }
             };
-            if let Some(slot) = sequences.get_mut(usize::from(g.seq_header_id.get())) {
-                *slot = Some(seq);
-            }
+            let id = usize::from(g.seq_header_id.get());
+            sequences[id] = Some(seq);
             pair("sequence_header", view)
         }
         ParsedObu::MultiFrameHeader(mfh) => {
-            if mfh.mfh_id_in_range()
-                && mfh.seq_header_id_in_range()
-                && let Some(seq_id) = SequenceHeaderId::try_new(mfh.mfh_seq_header_id)
-                && let Ok(id) = u32::try_from(mfh.mfh_id())
-                && let Some(slot) = multi_frame_headers.get_mut(id as usize)
-            {
-                *slot = Some(Box::new(MultiFrameHeaderRecord {
-                    mfh_id: MfhId::from_raw(id),
-                    mfh_seq_header_id: seq_id,
-                    mfh_tlayer_id: obu.header.temporal_layer_id,
-                    mfh_mlayer_id: obu.header.embedded_layer_id,
-                    mfh_frame_size: mfh.mfh_frame_size,
-                    mfh_seg_info_present_flag: mfh.mfh_seg_info_present_flag,
-                    mfh_ext_seg_flag: mfh.mfh_ext_seg_flag,
-                    mfh_allow_seg_info_change: mfh.mfh_allow_seg_info_change,
-                    mfh_segment_info: mfh.segment_info,
-                    mfh_deblocking_filter_update: mfh.mfh_deblocking_filter_update,
-                    mfh_apply_deblocking_filter: mfh.mfh_apply_deblocking_filter,
-                    offset: obu.offset,
-                }));
-            }
+            multi_frame_headers.save_from_obu(obu, &mfh);
             None
         }
         ParsedObu::AtlasSegment(atlas) => Some((
@@ -409,28 +389,18 @@ fn inspect_frame_views(
     obu: &ObuEnvelope<'_>,
     prefix: Option<&FrameHeaderPrefix>,
     sequences: &[Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize],
-    multi_frame_headers: &[Option<Box<MultiFrameHeaderRecord>>; MAX_MFH_NUM as usize],
+    multi_frame_headers: &MfhSlotTable,
 ) -> (Option<JsonObj>, Option<JsonObj>) {
     let Some(prefix) = prefix else {
         return (None, None);
     };
-    let mfh_record = (!prefix.cur_mfh_id.is_zero() && prefix.cur_mfh_id.in_range())
-        .then(|| {
-            multi_frame_headers
-                .get(prefix.cur_mfh_id.get() as usize)
-                .and_then(Option::as_deref)
-        })
-        .flatten();
+    let mfh_record = multi_frame_headers.get(prefix.cur_mfh_id);
     let active_sequence = if prefix.cur_mfh_id.is_zero() {
         prefix.referenced_sequence_header_id
     } else {
         mfh_record.map(|r| r.mfh_seq_header_id)
     }
-    .and_then(|id| {
-        sequences
-            .get(usize::from(id.get()))
-            .and_then(Option::as_deref)
-    });
+    .and_then(|id| sequences[usize::from(id.get())].as_deref());
     let obu_type = obu.header.obu_type;
     let mut reader = BitReader::new(obu.payload, obu.payload_offset());
     let is_tile_group = obu_type.is_tile_group();
@@ -660,8 +630,7 @@ impl Serialize for InspectRecords<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeSeq as _;
         let mut sequences: [Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize] = Default::default();
-        let mut multi_frame_headers: [Option<Box<MultiFrameHeaderRecord>>; MAX_MFH_NUM as usize] =
-            Default::default();
+        let mut multi_frame_headers = MfhSlotTable::default();
         let mut index = 0usize;
         match self.0 {
             ParsedBitstream::AnnexB(parsed) => {

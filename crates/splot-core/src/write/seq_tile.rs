@@ -203,8 +203,14 @@ pub fn write_tile_params(
             params.sb_cols != grid.sb_cols || params.sb_rows != grid.sb_rows,
             "tile_params_grid",
         )?;
-        check_starts_monotonic(sb_col_starts, grid.sb_cols, "seq_sb_col_starts")?;
-        check_starts_monotonic(sb_row_starts, grid.sb_rows, "seq_sb_row_starts")?;
+        reject_seq(
+            !valid_tile_starts(sb_col_starts, grid.sb_cols),
+            "seq_sb_col_starts",
+        )?;
+        reject_seq(
+            !valid_tile_starts(sb_row_starts, grid.sb_rows),
+            "seq_sb_row_starts",
+        )?;
         reject_seq(
             sb_col_starts.len() != params.tile_cols as usize
                 || sb_row_starts.len() != params.tile_rows as usize,
@@ -226,8 +232,7 @@ pub fn write_tile_params(
                 cols_target,
                 grid.max_log2_tile_cols,
             )?;
-            let cols = uniform_spacing(cols_target, grid.mi_cols, input.uniform_sb_size);
-            let tile_cols_log2 = tile_log2(1, cols.count);
+            let tile_cols_log2 = tile_log2(1, params.tile_cols);
             let min_log2_tile_rows = grid.min_log2_tiles.saturating_sub(tile_cols_log2);
             let rows_target = uniform_axis_log2_target(
                 min_log2_tile_rows,
@@ -238,12 +243,9 @@ pub fn write_tile_params(
                 "seq_sb_row_starts",
             )?;
             write_increment_run(w, min_log2_tile_rows, rows_target, grid.max_log2_tile_rows)?;
-            let rows = uniform_spacing(rows_target, grid.mi_rows, input.uniform_sb_size);
             reject_seq(
-                cols.count != params.tile_cols
-                    || rows.count != params.tile_rows
-                    || tile_cols_log2 != params.tile_cols_log2
-                    || tile_log2(1, rows.count) != params.tile_rows_log2
+                tile_cols_log2 != params.tile_cols_log2
+                    || tile_log2(1, params.tile_rows) != params.tile_rows_log2
                     || !params.covers_cols
                     || !params.covers_rows,
                 "tile_params_uniform",
@@ -387,17 +389,10 @@ fn uniform_axis_log2_target(
         .ok_or(WriteError::NonCanonicalSequenceValue { what })
 }
 
-fn check_starts_monotonic(starts: &[u32], bound: u32, what: &'static str) -> WriteResult<()> {
-    reject_seq(
-        starts.is_empty() || starts[0] != 0 || starts[0] >= bound,
-        what,
-    )?;
-    let mut prev = starts[0];
-    for &start in &starts[1..] {
-        reject_seq(start <= prev || start >= bound, what)?;
-        prev = start;
-    }
-    Ok(())
+pub(super) fn valid_tile_starts(starts: &[u32], bound: u32) -> bool {
+    starts.first() == Some(&0)
+        && starts.last().is_some_and(|&last| last < bound)
+        && starts.windows(2).all(|w| w[1] > w[0])
 }
 
 /// Writes the `sequence_header_obu()` payload (AV2 v1.0.0 § 5.4.1), the inverse of [`crate::headers::sequence::parse_sequence_header`].

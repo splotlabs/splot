@@ -50,6 +50,21 @@ impl QuantizationParams {
             diff_uv_delta: false,
         }
     }
+    pub(crate) fn deltas_non_positive(&self, seq: &SequenceHeader, delta_q: DeltaQParams) -> bool {
+        let base_y_dc = seq.base_y_dc_delta_q();
+        let base_uv_dc = seq.base_uv_dc_delta_q();
+        let base_uv_ac = seq.base_uv_ac_delta_q();
+        !delta_q.delta_q_present
+            && [
+                (self.delta_q_y_dc, base_y_dc),
+                (self.delta_q_u_dc, base_uv_dc),
+                (self.delta_q_v_dc, base_uv_dc),
+                (self.delta_q_u_ac, base_uv_ac),
+                (self.delta_q_v_ac, base_uv_ac),
+            ]
+            .into_iter()
+            .all(|(delta, base)| delta.saturating_add(base) <= 0)
+    }
 }
 
 /// One quantizer-matrix level set `(qm_y[i], qm_u[i], qm_v[i])` parsed by `setup_qm_params()` (AV2 v1.0.0 § 5.18.6.2).
@@ -378,19 +393,7 @@ pub(crate) fn parse_lossless_info_with_reader<O: SyntaxObserver>(
     let mut lossless_array = [false; MAX_SEGMENTS];
     let mut seg_qm_levels = [[0u8; 3]; MAX_SEGMENTS];
     let count = usize::from(max_segments).min(MAX_SEGMENTS);
-    let base_y_dc = seq.base_y_dc_delta_q();
-    let base_uv_dc = seq.base_uv_dc_delta_q();
-    let base_uv_ac = seq.base_uv_ac_delta_q();
-    let deltas_non_positive = !delta_q.delta_q_present
-        && [
-            (quantization.delta_q_y_dc, base_y_dc),
-            (quantization.delta_q_u_dc, base_uv_dc),
-            (quantization.delta_q_v_dc, base_uv_dc),
-            (quantization.delta_q_u_ac, base_uv_ac),
-            (quantization.delta_q_v_ac, base_uv_ac),
-        ]
-        .into_iter()
-        .all(|(delta, base)| delta.saturating_add(base) <= 0);
+    let deltas_non_positive = quantization.deltas_non_positive(seq, delta_q);
     for (segment_id, (lossless, qm_levels)) in lossless_array
         .iter_mut()
         .zip(seg_qm_levels.iter_mut())

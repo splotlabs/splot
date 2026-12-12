@@ -458,7 +458,8 @@ impl ValidatorContext {
             self.resolve_global_lcr_group_agreement(completed_tu_index, options, report);
             self.commit_annex_a_iop_pending(completed_tu_index, options, report);
             self.complete_msdo_temporal_unit(report);
-            self.complete_rap_replay_tu(completed_tu_index, options, report);
+            self.rap_replay
+                .complete_temporal_unit(completed_tu_index, options, report);
             self.frames_seen_in_tu.clear();
             self.frame_unit.reset_temporal_unit(report);
             self.clear_frame_header_copy_records();
@@ -595,7 +596,7 @@ impl RapHlsKey {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RapResendEvent {
     pub(super) tu: u64,
-    pub(super) sending_xlayer: ExtendedLayerId,
+    pub(super) senders: XLayerSet,
     pub(super) tu_has_any_leading: bool,
 }
 
@@ -603,7 +604,6 @@ pub(super) struct RapResendEvent {
 pub(super) struct RapPendingReference {
     pub(super) key: RapHlsKey,
     pub(super) governing_xlayer: ExtendedLayerId,
-    pub(super) promoted_len: usize,
     pub(super) this_tu_resend_xlayers: XLayerSet,
     pub(super) offset: ByteOffset,
 }
@@ -615,10 +615,9 @@ pub(super) struct RapReplayTracker {
     pub(super) pending_this_tu: Vec<RapPendingReference>,
     pub(super) current_tu_rap_xlayers: XLayerSet,
     pub(super) current_tu_leading_xlayers: XLayerSet,
-    pub(super) rap_history: [Option<BTreeMap<u64, bool>>; 32],
+    pub(super) rap_history: [BTreeMap<u64, bool>; 32],
     pub(super) rap_history_any: BTreeMap<u64, bool>,
     pub(super) emitted: BTreeSet<(RapHlsKey, u64)>,
-    governing_anchors_scratch: Vec<u64>,
 }
 
 impl RapReplayTracker {
@@ -637,131 +636,94 @@ impl RapReplayTracker {
         governing_xlayer: ExtendedLayerId,
         offset: ByteOffset,
     ) {
-        let promoted_len = self.resend_events.get(&key).map_or(0, Vec::len);
         let this_tu_resend_xlayers = self.resent_this_tu.get(&key).copied().unwrap_or_default();
         self.pending_this_tu.push(RapPendingReference {
             key,
             governing_xlayer,
-            promoted_len,
             this_tu_resend_xlayers,
             offset,
         });
     }
-    pub(super) fn governing_rap_tus(
-        &self,
-        governing_xlayer: ExtendedLayerId,
-        ref_tu: u64,
-    ) -> impl Iterator<Item = u64> + '_ {
-        let history = if governing_xlayer.is_global() {
-            Some(&self.rap_history_any)
-        } else {
-            self.rap_history[usize::from(governing_xlayer.get())].as_ref()
-        };
-        history
-            .into_iter()
-            .flat_map(move |history| history.range(..=ref_tu).map(|(&tu, _)| tu))
-    }
-    pub(super) fn sender_decodable_at(
-        &self,
-        sending_xlayer: ExtendedLayerId,
-        send_tu: u64,
-        rap_tu: u64,
-    ) -> bool {
-        if sending_xlayer.is_global() {
-            return true;
+    fn event_visible_at(&self, event: &RapResendEvent, rap_tu: u64) -> bool {
+        if event.tu != rap_tu && event.tu_has_any_leading {
+            return false;
         }
-        self.rap_history[usize::from(sending_xlayer.get())]
-            .as_ref()
-            .is_some_and(|history| {
-                history
-                    .range(rap_tu..=send_tu)
-                    .any(|(&rap_t, &rap_t_has_any_leading)| {
-                        rap_t == rap_tu || !rap_t_has_any_leading
-                    })
-            })
+        event.senders.iter().any(|sender| {
+            sender.is_global()
+                || self.rap_history[usize::from(sender.get())]
+                    .range(rap_tu..=event.tu)
+                    .any(|(&tu, &has_leading)| tu == rap_tu || !has_leading)
+        })
     }
-    pub(super) fn event_visible_at(&self, event: RapResendEvent, rap_tu: u64) -> bool {
-        if event.tu == rap_tu {
-            return self.sender_decodable_at(event.sending_xlayer, event.tu, rap_tu);
-        }
-        event.tu > rap_tu
-            && !event.tu_has_any_leading
-            && self.sender_decodable_at(event.sending_xlayer, event.tu, rap_tu)
-    }
-    pub(super) fn anchor_floor(&self) -> Option<u64> {
-        self.rap_history_any.keys().next().copied()
-    }
-    pub(super) fn complete_temporal_unit(&mut self, tu_index: u64) -> Vec<(RapHlsKey, Diagnostic)> {
-        let tu_has_any_leading = !self.current_tu_leading_xlayers.is_empty();
-        for (key, xlayers) in std::mem::take(&mut self.resent_this_tu) {
-            let events = self.resend_events.entry(key).or_default();
-            for sending_xlayer in xlayers.iter() {
-                events.push(RapResendEvent {
-                    tu: tu_index,
-                    sending_xlayer,
-                    tu_has_any_leading,
-                });
-            }
-        }
+
+    pub(super) fn complete_temporal_unit(
+        &mut self,
+        tu_index: u64,
+        options: &ValidationOptions,
+        report: &mut ValidationReport,
+    ) {
+        let has_leading = !self.current_tu_leading_xlayers.is_empty();
         if !self.current_tu_rap_xlayers.is_empty() {
-            self.rap_history_any.insert(tu_index, tu_has_any_leading);
+            self.rap_history_any.insert(tu_index, has_leading);
             for xlayer in self.current_tu_rap_xlayers.iter() {
-                self.rap_history[usize::from(xlayer.get())]
-                    .get_or_insert_default()
-                    .insert(tu_index, tu_has_any_leading);
+                self.rap_history[usize::from(xlayer.get())].insert(tu_index, has_leading);
             }
         }
-        let mut diagnostics = Vec::new();
-        let mut pending_list = std::mem::take(&mut self.pending_this_tu);
-        for pending in pending_list.drain(..) {
-            self.governing_anchors_scratch.clear();
-            let mut anchors = std::mem::take(&mut self.governing_anchors_scratch);
-            anchors.extend(self.governing_rap_tus(pending.governing_xlayer, tu_index));
-            for &rap_tu in &anchors {
-                let reference_unit_drops = tu_index > rap_tu && tu_has_any_leading;
-                if reference_unit_drops {
+        for pending in &self.pending_this_tu {
+            let layer = pending.governing_xlayer;
+            let senders = pending.this_tu_resend_xlayers;
+            // Each governing RAP makes its own layer decodable. Global resends are always visible.
+            if senders.contains(layer) || senders.contains(GLOBAL_XLAYER_ID) {
+                continue;
+            }
+            let history = if layer.is_global() {
+                &self.rap_history_any
+            } else {
+                &self.rap_history[usize::from(layer.get())]
+            };
+            let current = RapResendEvent {
+                tu: tu_index,
+                senders,
+                tu_has_any_leading: has_leading,
+            };
+            let events = self
+                .resend_events
+                .get(&pending.key)
+                .map_or(&[][..], Vec::as_slice);
+            for &rap_tu in history.keys() {
+                if tu_index > rap_tu && has_leading {
                     continue;
                 }
-                let promoted_satisfied =
-                    self.resend_events.get(&pending.key).is_some_and(|events| {
-                        events[..pending.promoted_len]
-                            .iter()
-                            .any(|&event| self.event_visible_at(event, rap_tu))
+                let first = events.partition_point(|event| event.tu < rap_tu);
+                if self.event_visible_at(&current, rap_tu)
+                    || events[first..]
+                        .iter()
+                        .any(|event| self.event_visible_at(event, rap_tu))
+                    || !self.emitted.insert((pending.key, rap_tu))
+                    || rap_replay_suppressed_by_external_hls(pending.key, &options.external_hls)
+                {
+                    continue;
+                }
+                report.push(rap_replay_unavailable(pending.key, rap_tu, pending.offset));
+            }
+        }
+        self.pending_this_tu.clear();
+        // Publish resends after all references have used their own snapshot for this unit.
+        if !self.rap_history_any.is_empty() {
+            for (&key, &senders) in &self.resent_this_tu {
+                self.resend_events
+                    .entry(key)
+                    .or_default()
+                    .push(RapResendEvent {
+                        tu: tu_index,
+                        senders,
+                        tu_has_any_leading: has_leading,
                     });
-                let satisfied = promoted_satisfied
-                    || pending.this_tu_resend_xlayers.iter().any(|sending_xlayer| {
-                        self.event_visible_at(
-                            RapResendEvent {
-                                tu: tu_index,
-                                sending_xlayer,
-                                tu_has_any_leading,
-                            },
-                            rap_tu,
-                        )
-                    });
-                if satisfied {
-                    continue;
-                }
-                if !self.emitted.insert((pending.key, rap_tu)) {
-                    continue;
-                }
-                diagnostics.push((
-                    pending.key,
-                    rap_replay_unavailable(pending.key, rap_tu, pending.offset),
-                ));
             }
-            self.governing_anchors_scratch = anchors;
         }
-        self.pending_this_tu = pending_list;
-        if let Some(floor) = self.anchor_floor() {
-            for events in self.resend_events.values_mut() {
-                events.retain(|event| event.tu >= floor);
-            }
-            self.resend_events.retain(|_, events| !events.is_empty());
-        }
+        self.resent_this_tu.clear();
         self.current_tu_rap_xlayers.clear();
         self.current_tu_leading_xlayers.clear();
-        diagnostics
     }
 }
 
@@ -846,20 +808,6 @@ impl ValidatorContext {
                 xlayer,
                 offset,
             );
-        }
-    }
-    pub(super) fn complete_rap_replay_tu(
-        &mut self,
-        completed_tu_index: u64,
-        options: &ValidationOptions,
-        report: &mut ValidationReport,
-    ) {
-        let diagnostics = self.rap_replay.complete_temporal_unit(completed_tu_index);
-        for (key, diagnostic) in diagnostics {
-            if rap_replay_suppressed_by_external_hls(key, &options.external_hls) {
-                continue;
-            }
-            report.push(diagnostic);
         }
     }
     pub(super) fn note_seq_lcr_rap_reference(&mut self, obu: &ObuEnvelope<'_>, seq_lcr_id: u8) {

@@ -9,75 +9,6 @@ use crate::types::ObuType;
 use crate::write::bit_writer::BitWriter;
 use crate::write::error::{WriteError, WriteResult};
 
-pub(crate) fn check_frame_header_prefix_encodable(prefix: &FrameHeaderPrefix) -> WriteResult<()> {
-    let reject = |what: &'static str| Err(WriteError::NonCanonicalFrameHeader { what });
-    if !prefix.is_first {
-        return reject("is_first");
-    }
-    if prefix.is_key_frame != derive_key_frame(prefix.obu_type) {
-        return reject("is_key_frame");
-    }
-    if prefix.is_bridge != (prefix.obu_type == ObuType::BridgeFrame) {
-        return reject("is_bridge");
-    }
-    if prefix.is_regular != derive_is_regular(prefix.obu_type) {
-        return reject("is_regular");
-    }
-    // `startCVS = obu_type == OBU_CLOSED_LOOP_KEY && FirstPictureInTU`. The derivation
-    // consults `FirstPictureInTU` only for a CLK, so every non-CLK type is `Some(false)`;
-    // a CLK may be `Some(true)`, `Some(false)`, or `None` (the input was withheld), none of
-    // which affects a written bit.
-    if prefix.obu_type != ObuType::ClosedLoopKey && prefix.starts_cvs != Some(false) {
-        return reject("starts_cvs");
-    }
-    if prefix.is_bridge && !prefix.cur_mfh_id.is_zero() {
-        return reject("cur_mfh_id");
-    }
-    let mut expected_bits: u64 = 0;
-    if !prefix.is_bridge {
-        let cur = prefix.cur_mfh_id.get();
-        if cur == u32::MAX {
-            return Err(WriteError::ValueOutOfRange {
-                descriptor: "uvlc",
-                value: i64::from(cur),
-            });
-        }
-        expected_bits += uvlc_bit_len(cur);
-    }
-    if prefix.cur_mfh_id.is_zero() {
-        let Some(raw) = prefix.seq_header_id_in_frame_header else {
-            return reject("seq_header_id_in_frame_header");
-        };
-        if prefix.referenced_sequence_header_id != SequenceHeaderId::try_new(raw) {
-            return reject("referenced_sequence_header_id");
-        }
-        if raw == u32::MAX {
-            return Err(WriteError::ValueOutOfRange {
-                descriptor: "uvlc",
-                value: i64::from(raw),
-            });
-        }
-        expected_bits += uvlc_bit_len(raw);
-    } else {
-        if prefix.seq_header_id_in_frame_header.is_some() {
-            return reject("seq_header_id_in_frame_header");
-        }
-        if prefix.referenced_sequence_header_id.is_some() {
-            return reject("referenced_sequence_header_id");
-        }
-    }
-    if prefix.consumed_bits != expected_bits {
-        return reject("consumed_bits");
-    }
-    Ok(())
-}
-
-fn uvlc_bit_len(value: u32) -> u64 {
-    let m = u64::from(value) + 1;
-    let leading_zeros = 63 - m.leading_zeros() as u64;
-    2 * leading_zeros + 1
-}
-
 /// Writes the § 5.18.2 (`docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-18-2`) frame-header activation prefix, the exact inverse of [`parse_frame_header_prefix`](crate::headers::frame::parse_frame_header_prefix).
 ///
 /// # Errors
@@ -86,20 +17,52 @@ pub fn write_frame_header_prefix(
     writer: &mut BitWriter,
     prefix: &FrameHeaderPrefix,
 ) -> WriteResult<()> {
-    check_frame_header_prefix_encodable(prefix)?;
-    if !prefix.is_bridge {
-        writer.write_uvlc(prefix.cur_mfh_id.get())?;
-    }
-    if prefix.cur_mfh_id.is_zero() {
-        let raw =
-            prefix
-                .seq_header_id_in_frame_header
-                .ok_or(WriteError::NonCanonicalFrameHeader {
-                    what: "seq_header_id_in_frame_header",
-                })?;
-        writer.write_uvlc(raw)?;
-    }
-    Ok(())
+    writer.draft(|w| {
+        let reject = |what: &'static str| Err(WriteError::NonCanonicalFrameHeader { what });
+        if !prefix.is_first {
+            return reject("is_first");
+        }
+        if prefix.is_key_frame != derive_key_frame(prefix.obu_type) {
+            return reject("is_key_frame");
+        }
+        if prefix.is_bridge != (prefix.obu_type == ObuType::BridgeFrame) {
+            return reject("is_bridge");
+        }
+        if prefix.is_regular != derive_is_regular(prefix.obu_type) {
+            return reject("is_regular");
+        }
+        // Only a closed-loop key can start a CVS, even when the first-picture flag is unknown.
+        if prefix.obu_type != ObuType::ClosedLoopKey && prefix.starts_cvs != Some(false) {
+            return reject("starts_cvs");
+        }
+        if prefix.is_bridge && !prefix.cur_mfh_id.is_zero() {
+            return reject("cur_mfh_id");
+        }
+        let start = w.bit_len();
+        if !prefix.is_bridge {
+            w.write_uvlc(prefix.cur_mfh_id.get())?;
+        }
+        if prefix.cur_mfh_id.is_zero() {
+            let Some(raw) = prefix.seq_header_id_in_frame_header else {
+                return reject("seq_header_id_in_frame_header");
+            };
+            if prefix.referenced_sequence_header_id != SequenceHeaderId::try_new(raw) {
+                return reject("referenced_sequence_header_id");
+            }
+            w.write_uvlc(raw)?;
+        } else {
+            if prefix.seq_header_id_in_frame_header.is_some() {
+                return reject("seq_header_id_in_frame_header");
+            }
+            if prefix.referenced_sequence_header_id.is_some() {
+                return reject("referenced_sequence_header_id");
+            }
+        }
+        if prefix.consumed_bits != w.bit_len() - start {
+            return reject("consumed_bits");
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

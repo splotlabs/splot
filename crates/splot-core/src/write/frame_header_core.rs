@@ -3,9 +3,10 @@
 
 //! Composing AV2 **intra frame-header** writer (`ENC-BITSTREAM-WRITER`) — the exact inverse of [`parse_frame_header_core`](crate::headers::frame::parse_frame_header_core) on the path that reaches [`FrameHeaderParseStatus::IntraHeaderComplete`].
 
-use crate::headers::frame::FrameTailInput;
+use crate::headers::frame::info::all_frames_mask;
 use crate::headers::frame::{
-    FrameHeaderCore, FrameHeaderParseStatus, FrameType, GdfGeometry, LrGeometry, ceil_log2,
+    FrameHeaderCore, FrameHeaderParseStatus, FrameTailInput, FrameType, GdfGeometry, LrGeometry,
+    ceil_log2,
 };
 use crate::headers::sequence::SequenceHeader;
 use crate::hls::MultiFrameHeaderRecord;
@@ -27,138 +28,12 @@ use crate::write::frame_segmentation::write_segmentation_params;
 use crate::write::frame_tail::write_intra_tail;
 use crate::write::frame_tiling::write_tile_info;
 
-fn reject<T>(what: &'static str) -> WriteResult<T> {
-    Err(err_fh(what))
-}
-
 fn require<T>(value: Option<T>, what: &'static str) -> WriteResult<T> {
     value.ok_or(err_fh(what))
 }
 
 fn fits_in_f(value: u32, n: u32) -> bool {
-    if n >= u32::BITS {
-        true
-    } else {
-        value < (1u32 << n)
-    }
-}
-
-fn all_frames_mask(num_ref_frames: u32) -> u32 {
-    if num_ref_frames >= u32::BITS {
-        u32::MAX
-    } else {
-        (1u32 << num_ref_frames).wrapping_sub(1)
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum RefreshFlagsArm {
-    /// KEY closed-loop with `max_mlayer_id == 0`: `allFrames` inferred, no bit.
-    InferredAllFrames,
-    /// `frame_to_refresh` `f(CeilLog2(NumRefFrames))` such that `refresh_frame_flags == 1 << frame_to_refresh` (KEY short-refresh arm).
-    ShortKey { frame_to_refresh: u32 },
-    /// `has_refresh_frame_flags` `f(1)` then, when set, `frame_to_refresh` `f(CeilLog2(NumRefFrames))` (INTRA_ONLY short-refresh arm).
-    ShortIntraOnly {
-        has_flags: bool,
-        frame_to_refresh: u32,
-    },
-    /// `refresh_frame_flags` `f(NumRefFrames)` direct (non-short arm).
-    Direct,
-}
-
-fn refresh_flags_arm(
-    seq: &SequenceHeader,
-    obu_type: ObuType,
-    frame_type: FrameType,
-    refresh_frame_flags: u32,
-) -> WriteResult<RefreshFlagsArm> {
-    let inter = seq
-        .inter
-        .as_ref()
-        .ok_or(WriteError::UnwritableSequenceHeader {
-            feature: "AV2-5.4.6-SEQUENCE-INTER-CONFIG",
-        })?;
-    let num_ref_frames = u32::from(inter.num_ref_frames);
-    let bits = ceil_log2(num_ref_frames);
-    let single_bit_index = |flags: u32| -> Option<u32> {
-        if flags == 0 || !flags.is_power_of_two() {
-            return None;
-        }
-        let index = flags.trailing_zeros();
-        if fits_in_f(index, bits) && 1u32.wrapping_shl(index) == flags {
-            Some(index)
-        } else {
-            None
-        }
-    };
-    if frame_type == FrameType::Key {
-        if obu_type == ObuType::ClosedLoopKey && seq.general.max_mlayer_id.get() == 0 {
-            if refresh_frame_flags != all_frames_mask(num_ref_frames) {
-                return reject("refresh_frame_flags");
-            }
-            Ok(RefreshFlagsArm::InferredAllFrames)
-        } else if inter.enable_short_refresh_frame_flags {
-            match single_bit_index(refresh_frame_flags) {
-                Some(frame_to_refresh) => Ok(RefreshFlagsArm::ShortKey { frame_to_refresh }),
-                None => reject("refresh_frame_flags"),
-            }
-        } else if fits_in_f(refresh_frame_flags, num_ref_frames) {
-            Ok(RefreshFlagsArm::Direct)
-        } else {
-            reject("refresh_frame_flags")
-        }
-    } else if inter.enable_short_refresh_frame_flags {
-        if refresh_frame_flags == 0 {
-            Ok(RefreshFlagsArm::ShortIntraOnly {
-                has_flags: false,
-                frame_to_refresh: 0,
-            })
-        } else {
-            match single_bit_index(refresh_frame_flags) {
-                Some(frame_to_refresh) => Ok(RefreshFlagsArm::ShortIntraOnly {
-                    has_flags: true,
-                    frame_to_refresh,
-                }),
-                None => reject("refresh_frame_flags"),
-            }
-        }
-    } else if fits_in_f(refresh_frame_flags, num_ref_frames) {
-        Ok(RefreshFlagsArm::Direct)
-    } else {
-        reject("refresh_frame_flags")
-    }
-}
-
-fn write_refresh_frame_flags(
-    writer: &mut BitWriter,
-    seq: &SequenceHeader,
-    arm: RefreshFlagsArm,
-    refresh_frame_flags: u32,
-) -> WriteResult<()> {
-    let num_ref_frames = u32::from(
-        seq.inter
-            .as_ref()
-            .ok_or(WriteError::UnwritableSequenceHeader {
-                feature: "AV2-5.4.6-SEQUENCE-INTER-CONFIG",
-            })?
-            .num_ref_frames,
-    );
-    let bits = ceil_log2(num_ref_frames);
-    match arm {
-        RefreshFlagsArm::InferredAllFrames => Ok(()),
-        RefreshFlagsArm::ShortKey { frame_to_refresh } => writer.write_bits(frame_to_refresh, bits),
-        RefreshFlagsArm::ShortIntraOnly {
-            has_flags,
-            frame_to_refresh,
-        } => {
-            writer.write_flag(has_flags)?;
-            if has_flags {
-                writer.write_bits(frame_to_refresh, bits)?;
-            }
-            Ok(())
-        }
-        RefreshFlagsArm::Direct => writer.write_bits(refresh_frame_flags, num_ref_frames),
-    }
+    n >= u32::BITS || value < (1u32 << n)
 }
 
 /// Writes the whole intra `frame_header_info()` (AV2 v1.0.0 § 5.18.2).
@@ -225,7 +100,7 @@ pub fn write_frame_header_core(
         let frame_size_override_flag =
             require(core.frame_size_override_flag, "frame_size_override_flag")?;
         let order_hint_lsb = require(core.order_hint_lsb, "order_hint_lsb")?;
-        let refresh_frame_flags = require(core.refresh_frame_flags, "refresh_frame_flags")?;
+        let flags = require(core.refresh_frame_flags, "refresh_frame_flags")?;
         let disable_cdf_update = require(core.disable_cdf_update, "disable_cdf_update")?;
         let frame_size = require(core.frame_size, "frame_size")?;
         let allow_scc = require(
@@ -294,16 +169,7 @@ pub fn write_frame_header_core(
         }
         let prefix = reconstruct_prefix(core)?;
         write_frame_header_prefix(w, &prefix)?;
-        if core.is_bridge {
-            let idx = require(core.bridge_frame_ref_idx, "bridge_frame_ref_idx")?;
-            ensure(
-                fits_in_f(idx, ceil_log2(num_ref_frames)),
-                "bridge_frame_ref_idx",
-            )?;
-            w.write_bits(idx, ceil_log2(num_ref_frames))?;
-        } else {
-            ensure(core.bridge_frame_ref_idx.is_none(), "bridge_frame_ref_idx")?;
-        }
+        ensure(core.bridge_frame_ref_idx.is_none(), "bridge_frame_ref_idx")?;
         let ref_lt_coded = !single_picture
             && matches!(obu_type, ObuType::RasFrame | ObuType::OpenLoopKey)
             && lt_bits != 0;
@@ -322,7 +188,7 @@ pub fn write_frame_header_core(
         } else {
             if !matches!(obu_type, ObuType::ClosedLoopKey | ObuType::OpenLoopKey) {
                 if matches!(obu_type, ObuType::Switch | ObuType::RasFrame) {
-                    return reject("frame_type");
+                    return Err(err_fh("frame_type"));
                 }
                 w.write_bit(0)?;
             }
@@ -360,8 +226,31 @@ pub fn write_frame_header_core(
             w.write_flag(frame_size_override_flag)?;
         }
         w.write_bits(order_hint_lsb, order_hint_bits)?;
-        let refresh_arm = refresh_flags_arm(seq, obu_type, frame_type, refresh_frame_flags)?;
-        write_refresh_frame_flags(w, seq, refresh_arm, refresh_frame_flags)?;
+        if frame_type == FrameType::Key
+            && obu_type == ObuType::ClosedLoopKey
+            && seq.general.max_mlayer_id.get() == 0
+        {
+            ensure(
+                flags == all_frames_mask(num_ref_frames),
+                "refresh_frame_flags",
+            )?;
+        } else if inter.enable_short_refresh_frame_flags {
+            if frame_type == FrameType::IntraOnly {
+                w.write_flag(flags != 0)?;
+            }
+            if frame_type == FrameType::Key || flags != 0 {
+                let bits = ceil_log2(num_ref_frames);
+                let index = flags.trailing_zeros();
+                ensure(
+                    flags.is_power_of_two() && fits_in_f(index, bits),
+                    "refresh_frame_flags",
+                )?;
+                w.write_bits(index, bits)?;
+            }
+        } else {
+            ensure(fits_in_f(flags, num_ref_frames), "refresh_frame_flags")?;
+            w.write_bits(flags, num_ref_frames)?;
+        }
         let default_dims = if core.cur_mfh_id.is_zero() {
             Some((
                 seq.general.max_frame_width.get(),
@@ -409,7 +298,7 @@ pub fn write_frame_header_core(
             coded_lossless,
             seq.num_planes(),
             filter.df_par_bits_minus_2,
-            inter.enable_df_sub_pu && core.frame_type == Some(FrameType::Inter),
+            false,
             mfh,
         )?;
         write_gdf_params(
@@ -455,17 +344,23 @@ fn reconstruct_prefix(
     core: &FrameHeaderCore,
 ) -> WriteResult<crate::headers::frame::FrameHeaderPrefix> {
     use crate::headers::frame::FrameHeaderPrefix;
-    let mut probe = BitWriter::new();
+    let uvlc_bit_len = |value: u32| -> WriteResult<u64> {
+        let code = value.checked_add(1).ok_or(WriteError::ValueOutOfRange {
+            descriptor: "uvlc",
+            value: i64::from(value),
+        })?;
+        Ok(u64::from(2 * code.ilog2() + 1))
+    };
+    let mut consumed_bits = 0;
     if !core.is_bridge {
-        probe.write_uvlc(core.cur_mfh_id.get())?;
+        consumed_bits += uvlc_bit_len(core.cur_mfh_id.get())?;
     }
     if core.cur_mfh_id.is_zero() {
-        probe.write_uvlc(require(
+        consumed_bits += uvlc_bit_len(require(
             core.seq_header_id_in_frame_header,
             "seq_header_id_in_frame_header",
         )?)?;
     }
-    let consumed_bits = probe.bit_len();
     Ok(FrameHeaderPrefix {
         obu_type: core.obu_type,
         is_first: core.is_first,
