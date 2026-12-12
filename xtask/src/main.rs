@@ -437,6 +437,14 @@ fn run_ci(fast: bool, exclude_tests: &[String]) -> Result<()> {
                 "block_chroma_prediction_evidence",
                 "--test",
                 "block_transform_evidence",
+                "--config",
+                "profile.dev.package.splot-core.opt-level=0",
+                "--config",
+                "profile.dev.package.splot-parallel.opt-level=0",
+                "--config",
+                "profile.dev.package.splot-recon.opt-level=0",
+                "--config",
+                "profile.dev.package.splot-decode.opt-level=0",
             ])?;
         }
         run_cargo(&[&["test", "--doc", "--workspace", "--locked"][..], &exclude].concat())?;
