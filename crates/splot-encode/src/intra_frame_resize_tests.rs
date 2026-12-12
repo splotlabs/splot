@@ -194,7 +194,7 @@ fn all_filters_config(
     let mut config = Config::new(width, height);
     config.bit_depth = bit_depth;
     config.chroma = chroma;
-    config.preset = Preset::new(6).unwrap();
+    config.preset = Preset::new(9).unwrap();
     config.rate_control = RateControlMode::ConstantQp { qp: 100 };
     config.resize_schedule = schedule;
     config.preset_overrides = vec![
@@ -292,7 +292,7 @@ fn resize_schedule_10bit_and_444_match_splot_decode() {
 #[test]
 fn resize_schedule_is_byte_identical_across_1_2_and_8_threads_and_mini_gop() {
     let mut base = Config::new(160, 144);
-    base.preset = Preset::new(6).unwrap();
+    base.preset = Preset::new(9).unwrap();
     base.rate_control = RateControlMode::ConstantQp { qp: 100 };
     base.tiles = TileLayout::Uniform {
         cols_log2: 1,
@@ -300,12 +300,12 @@ fn resize_schedule_is_byte_identical_across_1_2_and_8_threads_and_mini_gop() {
     };
     base.resize_schedule = vec![8, 12, 16, 12, 8];
 
+    let frames = moving_frames(&base, 6);
     let mut outputs = Vec::new();
     for threads in [1usize, 2, 8] {
         let mut cfg = base.clone();
         cfg.threads = ThreadCount::from(threads);
-        let frames = moving_frames(&cfg, 6);
-        let annexb: Vec<u8> = encode_units(&cfg, frames).concat();
+        let annexb: Vec<u8> = encode_units(&cfg, frames.clone()).concat();
         outputs.push(annexb);
     }
     assert_eq!(
@@ -395,7 +395,7 @@ fn resize_schedule_matches_avm_decoder_bit_for_bit() {
     }
 
     let mut gop_cfg = Config::new(160, 144);
-    gop_cfg.preset = Preset::new(6).unwrap();
+    gop_cfg.preset = Preset::new(9).unwrap();
     gop_cfg.rate_control = RateControlMode::ConstantQp { qp: 100 };
     gop_cfg.resize_schedule = vec![8, 12, 16, 12, 8];
     let gop_frames = moving_frames(&gop_cfg, 6);

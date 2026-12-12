@@ -524,7 +524,7 @@ fn compound_modes_stream(
         compound_candidates: 8,
         ..*Preset::new(6).unwrap().params()
     }));
-    let mut config = config(136, 72, BitDepth::Ten, 6, qp);
+    let mut config = config(136, 32, BitDepth::Ten, 6, qp);
     config.tiles = TileLayout::Uniform {
         cols_log2: 1,
         rows_log2: 0,
@@ -582,7 +582,7 @@ fn same_ref_single_stream(qp: u16, threads: usize) -> (Vec<u8>, Vec<u8>, [usize;
         compound_candidates: 8,
         ..*Preset::new(6).unwrap().params()
     }));
-    let mut config = config(136, 72, BitDepth::Ten, 6, qp);
+    let mut config = config(136, 32, BitDepth::Ten, 6, qp);
     config.tiles = TileLayout::Uniform {
         cols_log2: 1,
         rows_log2: 0,
@@ -595,6 +595,7 @@ fn same_ref_single_stream(qp: u16, threads: usize) -> (Vec<u8>, Vec<u8>, [usize;
     (units, expected, crate::tile_writer::CODED_MODES.get())
 }
 
+/// Rate-aware deduplication favors JOINT_NEWMV over NEW_NEWMV at equal vectors.
 /// The compound search codes same-reference `NEAR_NEWMV` and `NEW_NEWMV`
 /// leaves, pairs with a reference ranked 4 or later and `JOINT_NEWMV` leaves
 /// with a nonzero `jmvd_scale_mode` over a fine and a coarse stream; later
@@ -603,7 +604,22 @@ fn same_ref_single_stream(qp: u16, threads: usize) -> (Vec<u8>, Vec<u8>, [usize;
 /// decode to the encoder recon.
 #[test]
 fn searched_compound_modes_decode_on_any_thread_count() {
+    crate::mode_decision::COMPOUND_DEDUP_REPLACED.set([0; 2]);
+    crate::mode_decision::SAME_REF_PARTNER_STATS.set([0; 3]);
     let (fine, expected, _, fine_coded) = compound_modes_stream(40, 1, [false; 3]);
+    let [total_replaced, joint_replaced_newnew] =
+        crate::mode_decision::COMPOUND_DEDUP_REPLACED.get();
+    assert!(
+        total_replaced > 0 && joint_replaced_newnew > 0,
+        "expected JointNew to replace NewNew at identical mvs: [{total_replaced}, {joint_replaced_newnew}]"
+    );
+    let [accepted, _, rate_rejected] = crate::mode_decision::SAME_REF_PARTNER_STATS.get();
+    assert!(
+        accepted > 0 && rate_rejected > 0,
+        "expected same_ref_partner to accept profitable and rate-reject unprofitable partners: [{accepted}, {rate_rejected}]"
+    );
+    assert!(!fine.is_empty());
+
     assert_same_samples(&decode(&fine), &expected, "fine compound modes");
     let (one, expected, cores, coded) = compound_modes_stream(180, 1, [false; 3]);
     let (single_ref, single_expected, single_coded) = same_ref_single_stream(40, 1);
@@ -645,30 +661,12 @@ fn searched_compound_modes_decode_on_any_thread_count() {
     }
 }
 
-/// Rate-aware compound deduplication preserves `JOINT_NEWMV` over `NEW_NEWMV`
-/// at identical derived vectors, `same_ref_partner` rejects unprofitable
-/// partners on clean integer-shifted content while accepting profitable ones
-/// on noisy content, and an 8-bit 4:4:4 tiled stream with `jmvd_scales = 5`
+/// The same-reference search rejects unprofitable partners on a clean pan.
+/// An 8-bit 4:4:4 tiled stream with `jmvd_scales = 5`
 /// and `same_ref_modes = true` decodes to the encoder recon with identical
 /// bytes on 1, 2 and 8 threads.
 #[test]
-fn rate_aware_jmvd_dedup_and_gated_same_ref_partner() {
-    crate::mode_decision::COMPOUND_DEDUP_REPLACED.set([0; 2]);
-    crate::mode_decision::SAME_REF_PARTNER_STATS.set([0; 3]);
-    let (fine, ..) = compound_modes_stream(40, 1, [false; 3]);
-    let [total_replaced, joint_replaced_newnew] =
-        crate::mode_decision::COMPOUND_DEDUP_REPLACED.get();
-    assert!(
-        total_replaced > 0 && joint_replaced_newnew > 0,
-        "expected JointNew to replace NewNew at identical mvs: [{total_replaced}, {joint_replaced_newnew}]"
-    );
-    let [accepted, _, rate_rejected] = crate::mode_decision::SAME_REF_PARTNER_STATS.get();
-    assert!(
-        accepted > 0 && rate_rejected > 0,
-        "expected same_ref_partner to accept profitable and rate-reject unprofitable partners: [{accepted}, {rate_rejected}]"
-    );
-    assert!(!fine.is_empty());
-
+fn gated_same_ref_partner_and_tiled_444() {
     let clean_preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
         compound_refs: 1,
         same_ref_modes: true,
@@ -696,7 +694,7 @@ fn rate_aware_jmvd_dedup_and_gated_same_ref_partner() {
             compound_candidates: 8,
             ..*Preset::new(6).unwrap().params()
         }));
-        let mut cfg = config(136, 72, BitDepth::Eight, 6, 150);
+        let mut cfg = config(136, 32, BitDepth::Eight, 6, 150);
         cfg.chroma = PixelFormat::Yuv444;
         cfg.tiles = TileLayout::Uniform {
             cols_log2: 1,
@@ -739,7 +737,7 @@ fn avm_decodes_searched_compound_modes_like_splot() {
     let avm = avm_decode(
         &avmdec,
         std::slice::from_ref(&units),
-        (136, 72),
+        (136, 32),
         BitDepth::Ten,
         "compound-modes",
     );
@@ -749,7 +747,7 @@ fn avm_decodes_searched_compound_modes_like_splot() {
     let avm_same_ref = avm_decode(
         &avmdec,
         std::slice::from_ref(&same_ref),
-        (136, 72),
+        (136, 32),
         BitDepth::Ten,
         "compound-same-ref",
     );

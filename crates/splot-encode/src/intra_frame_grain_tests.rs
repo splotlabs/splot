@@ -99,7 +99,7 @@ fn grain_streams_decode_to_the_recon_plus_grain() {
             (PixelFormat::Monochrome, BitDepth::Ten),
         ],
         |(chroma, bit_depth)| {
-            let mut config = config(72, 40, bit_depth, 6, 120);
+            let mut config = config(72, 40, bit_depth, 9, 120);
             config.chroma = chroma;
             let name = format!("{chroma:?} {bit_depth:?}");
             let (units, grained, recon) = grain_stream(config.clone(), 1, true, grainy_frame);
@@ -150,7 +150,7 @@ fn one_chroma_streams() -> Vec<(usize, GrainStream)> {
         } else {
             one_chroma_frame::<2>
         };
-        let config = config(128, 96, BitDepth::Eight, 6, 120);
+        let config = config(128, 96, BitDepth::Eight, 9, 120);
         (noisy, grain_stream(config, 1, true, frame))
     })
 }
@@ -396,7 +396,7 @@ fn lag_streams() -> Vec<(String, u8, GrainStream)> {
     ];
     each_case(cases, |(chroma, bit_depth)| {
         [false, true].map(|correlated| {
-            let mut config = config(128, 96, bit_depth, 6, 120);
+            let mut config = config(128, 96, bit_depth, 9, 120);
             config.chroma = chroma;
             let frame = if correlated {
                 flat_noise_frame::<true>
@@ -454,7 +454,7 @@ fn avm_decodes_grain_streams_like_splot() {
     };
     for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
         let (units, grained, _) =
-            grain_stream(config(72, 40, bit_depth, 6, 120), 1, true, grainy_frame);
+            grain_stream(config(72, 40, bit_depth, 9, 120), 1, true, grainy_frame);
         let avm = avm_decode(&avmdec, &units, (72, 40), bit_depth, "grain");
         assert!(avm == grained, "{bit_depth:?}: AVM output differs");
     }

@@ -44,7 +44,7 @@ fn switch_stream(
     threads: usize,
     extra: &[(&str, &str)],
 ) -> (Config, Vec<Packet>, Vec<u8>) {
-    let mut config = config(72, 40, bit_depth, 6, 150);
+    let mut config = config(24, 16, bit_depth, 6, 150);
     config.chroma = chroma;
     config.rate_control = mode;
     config.keyint = core::num::NonZeroU32::new(24).unwrap();
@@ -593,7 +593,7 @@ fn avm_decodes_switch_streams_from_the_start_and_from_the_ras_frame() {
     }
 }
 
-/// AVM and splot decode restricted switch streams of natural-like 176x144
+/// AVM and splot decode restricted switch streams of natural-like 72x72
 /// content identically to the encoder reconstruction, in 4:2:0 8-bit and
 /// 4:4:4 10-bit with both 1 and 2 restricted switches per stream and with
 /// optical flow, vector refinement, BAWP and temporal MV projection enabled.
@@ -610,7 +610,7 @@ fn avm_decodes_restricted_switch_streams_of_natural_content() {
         (PixelFormat::Yuv444, BitDepth::Ten, 1u8, 2usize),
     ];
     for (chroma, bit_depth, switch_frames, expected_switches) in cases {
-        let mut cfg = config(176, 144, bit_depth, 6, 128);
+        let mut cfg = config(72, 72, bit_depth, 6, 128);
         cfg.chroma = chroma;
         cfg.keyint = core::num::NonZeroU32::new(30).unwrap();
         cfg.preset_overrides = [

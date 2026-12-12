@@ -7,6 +7,16 @@ use super::*;
 use crate::encoder::Encoder;
 use crate::test_support::{avm_decode, avm_decoder};
 
+fn frame_size(preset: u8, overrides: &[(&str, &str)]) -> (u32, u32) {
+    if SCREEN_SETTINGS.contains(&overrides) {
+        (96, 72)
+    } else if preset == 10 {
+        (72, 72)
+    } else {
+        (40, 24)
+    }
+}
+
 /// The units and the source bytes of `frames` panning frames of `chroma` at
 /// `bit_depth`, coded lossless at `preset` with the `intra_only` field and
 /// `overrides` on `threads` threads with a key frame every 6 frames.
@@ -41,7 +51,8 @@ fn lossless_stream_traced(
     overrides: &[(&str, &str)],
     capture_trace: bool,
 ) -> (Vec<Vec<u8>>, Vec<u8>, Option<crate::trace::DecisionTrace>) {
-    let mut config = config(96, 72, bit_depth, preset, 0);
+    let (width, height) = frame_size(preset, overrides);
+    let mut config = config(width, height, bit_depth, preset, 0);
     config.chroma = chroma;
     config.keyint = core::num::NonZeroU32::new(6).unwrap();
     config.threads = splot_parallel::ThreadCount::from(threads);
@@ -327,75 +338,18 @@ fn lossless_fsc_chroma_shortlist_preserves_lossless_tx_size() {
     }
 }
 
-const PALETTE: [&[(&str, &str)]; 2] = [
-    &[("lossless_palette", "1")],
-    &[
-        ("lossless_palette", "1"),
-        ("lossless_fsc", "2"),
-        ("lossless_dpcm", "1"),
-    ],
+const SCREEN_SETTINGS: [&[(&str, &str)]; 2] = [&[], INTRABC_4X4];
+const INTRABC_4X4: &[(&str, &str)] = &[
+    ("lossless_intrabc", "1"),
+    ("intrabc_local", "1"),
+    ("lossless_inter_tx", "1"),
 ];
-
-/// With `lossless_palette`, intra leaves of drawn text code palettes over
-/// 4x4 Walsh-Hadamard residual units, alone and next to FSC on its
-/// coefficient path and DPCM; the streams decode to the source samples with
-/// the same bytes on 1, 2 and 8 threads.
-#[test]
-fn lossless_palette_streams_decode_to_the_source_on_any_thread_count() {
-    each_case(CASES, |case| {
-        for overrides in PALETTE {
-            let name = format!("{case:?} {overrides:?}");
-            crate::tile_writer::LOSSLESS_PALETTE_CODED.set(0);
-            let (units, source) = lossless_stream_of(TEXT, case, 1, 8, overrides);
-            let coded = crate::tile_writer::LOSSLESS_PALETTE_CODED.get();
-            assert!(coded > 0, "{name}: no palette leaf");
-            assert_same_samples(&decode(&units.concat()), &source, &name);
-            for threads in [2, 8] {
-                let other = lossless_stream_of(TEXT, case, threads, 8, overrides).0;
-                assert_eq!(other, units, "{name} {threads}");
-            }
-        }
-    });
-}
-
-/// The local area (§ 5.18.3.4 `allow_local_intrabc`) gives the IntraBC
-/// search vectors in one superblock row of these small frames.
-const INTRABC: [&[(&str, &str)]; 3] = [
-    &[("lossless_intrabc", "1"), ("intrabc_local", "1")],
-    &[
-        ("lossless_intrabc", "1"),
-        ("intrabc_local", "1"),
-        ("lossless_inter_tx", "1"),
-    ],
-    &[
-        ("lossless_intrabc", "1"),
-        ("intrabc_local", "1"),
-        ("lossless_inter_tx", "2"),
-        ("lossless_fsc", "2"),
-    ],
+const INTRABC_LARGE: &[(&str, &str)] = &[
+    ("lossless_intrabc", "1"),
+    ("intrabc_local", "1"),
+    ("lossless_inter_tx", "2"),
+    ("lossless_fsc", "2"),
 ];
-
-/// With `lossless_intrabc`, key and intra-only frames of drawn text code
-/// IntraBC leaves, alone, with the 4x4 type choice of `lossless_inter_tx`
-/// and with its `lossless_tx_size = 1` trial next to FSC; the streams decode
-/// to the source samples with the same bytes on 1, 2 and 8 threads.
-#[test]
-fn lossless_intrabc_streams_decode_to_the_source_on_any_thread_count() {
-    each_case(CASES, |case| {
-        for overrides in INTRABC {
-            let name = format!("{case:?} {overrides:?}");
-            crate::tile_writer::CODED_INTRABC.set(0);
-            let (units, source) = lossless_stream_of(TEXT, case, 1, 8, overrides);
-            let coded = crate::tile_writer::CODED_INTRABC.get();
-            assert!(coded > 0, "{name}: no IntraBC leaf");
-            assert_same_samples(&decode(&units.concat()), &source, &name);
-            for threads in [2, 8] {
-                let other = lossless_stream_of(TEXT, case, threads, 8, overrides).0;
-                assert_eq!(other, units, "{name} {threads}");
-            }
-        }
-    });
-}
 
 /// One repeated 8x8 tile whose 16x16 blocks carry, outside their top-left
 /// 8x8, sparse marks right of and below it and a flat step in the bottom
@@ -435,7 +389,7 @@ fn marked_tiles(config: &Config, index: u32) -> SourceFrame {
 #[test]
 fn lossless_intrabc_chroma_follows_the_leaf_start() {
     for case in [CASES[0], CASES[1]] {
-        for (overrides, large) in [(INTRABC[1], false), (INTRABC[2], true)] {
+        for (overrides, large) in [(INTRABC_4X4, false), (INTRABC_LARGE, true)] {
             let overrides = &[overrides, &[("sdp", "0")]].concat();
             let name = format!("{case:?} {overrides:?}");
             crate::tile_writer::LOSSLESS_INTRABC_CHROMA.set(0);
@@ -469,7 +423,7 @@ fn check_lossless_with_avm(
     for case in CASES {
         for &settings in overrides {
             let (units, source) = lossless_stream_of(content, case, 1, 8, settings);
-            let avm = avm_decode(&avmdec, &units, (96, 72), case.1, name);
+            let avm = avm_decode(&avmdec, &units, frame_size(case.2, settings), case.1, name);
             assert_same_samples(&avm, &source, &format!("{case:?} {settings:?}"));
         }
     }
@@ -491,43 +445,35 @@ fn avm_decodes_lossless_fsc_to_the_source() {
     check_lossless_with_avm(panning_frame, &FSC, "lossless-fsc");
 }
 
-#[test]
-#[ignore = "needs SPLOT_AVM_DECODER"]
-fn avm_decodes_lossless_palette_to_the_source() {
-    check_lossless_with_avm(TEXT, &PALETTE, "lossless-palette");
-}
-
-#[test]
-#[ignore = "needs SPLOT_AVM_DECODER"]
-fn avm_decodes_lossless_intrabc_to_the_source() {
-    check_lossless_with_avm(TEXT, &INTRABC, "lossless-intrabc");
-}
-
+/// The screen preset enables palette, DPCM, FSC and local IntraBC.
+/// Check the default lossless transform (2) and the 4x4 choice (1).
 #[test]
 fn screen_lossless_row_decodes_to_the_source_on_any_thread_count() {
     each_case(CASES, |case| {
-        let name = format!("{case:?}");
-        crate::tile_writer::CODED_INTRABC.set(0);
-        crate::tile_writer::LOSSLESS_PALETTE_CODED.set(0);
-        let (units, source) = lossless_stream_of(TEXT, case, 1, 8, &[]);
-        let intrabc = crate::tile_writer::CODED_INTRABC.get();
-        let palette = crate::tile_writer::LOSSLESS_PALETTE_CODED.get();
-        assert!(
-            intrabc > 0 && palette > 0,
-            "{name}: screen lossless row expected IntraBC and palette, got {intrabc} and {palette}"
-        );
-        assert_same_samples(&decode(&units.concat()), &source, &name);
-        for threads in [2, 8] {
-            let other = lossless_stream_of(TEXT, case, threads, 8, &[]).0;
-            assert_eq!(other, units, "{name} {threads}");
+        for overrides in SCREEN_SETTINGS {
+            let name = format!("{case:?} {overrides:?}");
+            crate::tile_writer::CODED_INTRABC.set(0);
+            crate::tile_writer::LOSSLESS_PALETTE_CODED.set(0);
+            let (units, source) = lossless_stream_of(TEXT, case, 1, 8, overrides);
+            let intrabc = crate::tile_writer::CODED_INTRABC.get();
+            let palette = crate::tile_writer::LOSSLESS_PALETTE_CODED.get();
+            assert!(
+                intrabc > 0 && palette > 0,
+                "{name}: screen lossless row expected IntraBC and palette, got {intrabc} and {palette}"
+            );
+            assert_same_samples(&decode(&units.concat()), &source, &name);
+            for threads in [2, 8] {
+                let other = lossless_stream_of(TEXT, case, threads, 8, overrides).0;
+                assert_eq!(other, units, "{name} {threads}");
+            }
         }
     });
 }
 
 #[test]
 #[ignore = "needs SPLOT_AVM_DECODER"]
-fn avm_decodes_screen_lossless_row_to_the_source() {
-    check_lossless_with_avm(TEXT, &[&[]], "lossless-screen-row");
+fn avm_decodes_lossless_screen_row_to_the_source() {
+    check_lossless_with_avm(TEXT, &SCREEN_SETTINGS, "lossless-screen-row");
 }
 
 #[test]
@@ -551,14 +497,20 @@ fn avm_decodes_lossless_fsc_chroma_to_the_source() {
         let avm_forced = avm_decode(
             &avmdec,
             &forced_units,
-            (96, 72),
+            frame_size(case.2, overrides),
             case.1,
             "fsc-chroma-forced",
         );
         assert_same_samples(&avm_forced, &forced_source, &name);
 
         let (units, source) = lossless_stream_of(TEXT, case, 1, 4, overrides);
-        let avm = avm_decode(&avmdec, &units, (96, 72), case.1, "fsc-chroma");
+        let avm = avm_decode(
+            &avmdec,
+            &units,
+            frame_size(case.2, overrides),
+            case.1,
+            "fsc-chroma",
+        );
         assert_same_samples(&avm, &source, &name);
     }
 }

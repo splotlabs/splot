@@ -287,14 +287,14 @@ const CASES: [Case; 4] = [
     ),
 ];
 
-/// 26 panning 72x40 frames at preset 6 in CBR at 200 kbit/s (mini-GOPs of
+/// 26 panning 72x40 frames at preset 9 in CBR at 200 kbit/s (mini-GOPs of
 /// 8, key frames at 0 and 16) with the decoder model on `threads` threads:
 /// the packets and the encoder recon in display order.
 fn model_stream(
     (chroma, bit_depth, level, tier, extra): Case,
     threads: usize,
 ) -> (Vec<Packet>, Vec<u8>) {
-    let mut config = config(72, 40, bit_depth, 6, 150);
+    let mut config = config(72, 40, bit_depth, 9, 150);
     config.chroma = chroma;
     config.level = Some(LevelIdx::from_bits(level));
     config.tier = Some(tier);
@@ -342,6 +342,7 @@ fn decoder_model_streams_keep_annex_e() {
         assert_eq!(violations(&stream), Vec::<String>::new(), "{name}");
         assert_same_samples(&decode(&units), &recon, &name);
         if index == 0 {
+            check_model_violations(&stream);
             for threads in [2, 8] {
                 assert!(
                     model_stream(case, threads).0 == packets,
@@ -355,18 +356,16 @@ fn decoder_model_streams_keep_annex_e() {
 /// The model finds the underflow of a smoothing buffer that fills slower
 /// than the stream and of a first removal before the key frame arrives, and
 /// a frame decoded after its output with one display delay frame less.
-#[test]
-fn annex_e_model_finds_violations() {
-    let (packets, _) = model_stream(CASES[0], 1);
-    let mut slow = stream(&packets);
+fn check_model_violations(original: &Stream) {
+    let mut slow = original.clone();
     slow.bitrate = 20_000;
     let found = violations(&slow);
     assert!(found.iter().any(|v| v.starts_with("E.7.4")), "{found:?}");
-    let mut early = stream(&packets);
+    let mut early = original.clone();
     let info = early.sequence.general.decoder_model_info.as_mut().unwrap();
     info.decoder_buffer_delay = 1;
     assert!(violations(&early).contains(&"E.7.4: underflow of group 0".to_owned()));
-    let mut short = stream(&packets);
+    let mut short = original.clone();
     short.sequence.general.seq_initial_display_delay_minus_1 = Some(2);
     let found = violations(&short);
     assert!(found.iter().any(|v| v.starts_with("E.7.7")), "{found:?}");

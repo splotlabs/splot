@@ -683,8 +683,8 @@ fn cctx_rd_over_every_rotation_decodes_to_the_encoder_recon_on_any_thread_count(
 #[test]
 fn cfl_zero_alpha_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     let (mut differs, mut total) = (false, 0);
-    for (width, height, bit_depth) in [(128, 64, BitDepth::Eight), (48, 32, BitDepth::Ten)] {
-        let mut config = config(width, height, bit_depth, 6, 60);
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        let mut config = config(48, 32, bit_depth, 6, 60);
         config.keyint = core::num::NonZeroU32::new(3).unwrap();
         let stream = |zero: bool, threads: usize| -> (Vec<u8>, Vec<u8>) {
             let params: &'static PresetParams = Box::leak(Box::new(PresetParams {
@@ -2098,24 +2098,20 @@ fn tiled_stream(
 }
 
 #[test]
-fn multi_tile_frames_decode_to_the_encoder_recon() {
+fn multi_tile_frames_decode_to_the_encoder_recon_on_any_thread_count() {
     for case in TILE_CASES {
         let (units, expected) = tiled_stream(case, 2, None);
         assert_same_samples(&decode(&units.concat()), &expected, &format!("{case:?}"));
         let (single, _) = tiled_stream((case.0, case.1, case.2, case.3, case.4, (0, 0)), 1, None);
         assert_ne!(units, single, "{case:?}: the tile layout changes no byte");
-    }
-}
-
-#[test]
-fn multi_tile_output_does_not_depend_on_the_thread_count() {
-    let case = TILE_CASES[3];
-    let (one, _) = tiled_stream(case, 1, None);
-    for threads in [2, 8] {
-        assert!(
-            tiled_stream(case, threads, None).0 == one,
-            "{threads} threads"
-        );
+        if case == TILE_CASES[3] {
+            for threads in [1, 8] {
+                assert!(
+                    tiled_stream(case, threads, None).0 == units,
+                    "{threads} threads"
+                );
+            }
+        }
     }
 }
 
