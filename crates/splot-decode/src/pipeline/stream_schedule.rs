@@ -136,7 +136,7 @@ impl<'a> RuntimeStream<'a> {
         if !saw_frame {
             return Ok(None);
         }
-        let flags = validate_tu_multistream_order(buffer)?;
+        let flags = check_unit(buffer, None)?;
         self.retain_selected_obus(buffer);
         Ok(Some(flags))
     }
