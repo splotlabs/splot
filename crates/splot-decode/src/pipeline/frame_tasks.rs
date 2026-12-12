@@ -215,11 +215,15 @@ impl GrainTask {
         self.stage.is_finished()
     }
 
-    pub(super) fn take(&self) -> Result<super::PipelineDecodedFrame> {
-        self.output
-            .lock()
-            .take()
-            .ok_or_else(super::missing_display_frame)?
+    pub(super) fn cancel_pending(&self) {
+        if let Some(row) = self.stage.claim(|_| true) {
+            self.source.lock().take();
+            self.stage.finish(row);
+        }
+    }
+
+    pub(super) fn take(&self) -> Option<Result<super::PipelineDecodedFrame>> {
+        self.output.lock().take()
     }
 }
 

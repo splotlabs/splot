@@ -31,6 +31,22 @@ pub(super) struct EmissionQueue<'a> {
     emit: &'a mut EmitFrame<'a>,
 }
 
+impl Drop for EmissionQueue<'_> {
+    fn drop(&mut self) {
+        let Some(rows) = self.session.rows() else {
+            return;
+        };
+        let tasks = self.pending.iter().filter_map(|entry| entry.grain.as_ref());
+        for task in tasks.clone() {
+            task.cancel_pending();
+        }
+        for task in tasks {
+            rows.wait(|| task.done());
+            drop(task.take());
+        }
+    }
+}
+
 impl<'a> EmissionQueue<'a> {
     pub(super) fn new(session: &'a DecodeSession, emit: &'a mut EmitFrame<'a>) -> Self {
         Self {
@@ -67,7 +83,7 @@ impl<'a> EmissionQueue<'a> {
                 if let Some(rows) = self.session.rows() {
                     rows.wait(|| task.done());
                 }
-                task.take()?
+                task.take().ok_or_else(missing_display_frame)??
             } else {
                 frame.ready_frame()?
             };
@@ -112,7 +128,10 @@ pub(super) fn charge_emitted_outputs(
             }
             let grain = match (frame.output_grain(options), queue.session.rows()) {
                 (None, _) => None,
-                (Some(grain), Some(rows)) => {
+                (Some(grain), Some(rows))
+                    if options.limits().max_reference_store_bytes()
+                        == crate::DecodeLimitThreshold::Unlimited =>
+                {
                     let depth = queue.session.frame_delay().get().min(rows.threads());
                     if queue.pending.len() >= depth {
                         queue.drain(frames, depth - 1)?;
@@ -124,7 +143,7 @@ pub(super) fn charge_emitted_outputs(
                         queue.session.planes(),
                     ))
                 }
-                (Some(grain), None) => {
+                (Some(grain), _) => {
                     queue.flush(frames)?;
                     frame.wait_settled()?;
                     let samples = frame.ready_frame()?.apply_grain(
@@ -615,6 +634,35 @@ mod tests {
     }
 
     #[test]
+    fn dropping_the_queue_cancels_grain_before_its_source_settles() {
+        let mut frame = settled_frame(8, FrameOutputEffects::empty()).unwrap();
+        let (slot, writer) =
+            crate::pipeline::inflight::RefFrameSlot::pending(frame.frame.info()).unwrap();
+        frame.frame = PipelineFrameSlot::Eight(slot);
+        frame.display_grain = Some(crate::pipeline::ActiveFilmGrain {
+            model: Arc::default(),
+            grain_seed: 1,
+        });
+        let frames = FrameStore::from(vec![Some(frame)]);
+        let threads = core::num::NonZeroUsize::new(2).unwrap();
+        let backend = test_session().backend();
+        let session = DecodeSession::new(
+            threads,
+            crate::pipeline::row_scheduler(threads, backend).unwrap(),
+            backend,
+        );
+        let mut emit = |_: &PipelineFrame, _| panic!("unsettled frame emitted");
+        let mut queue = EmissionQueue::new(&session, &mut emit);
+        charge_emitted_outputs(&DecodeOptions::default(), &frames, 1, &mut queue, &[0]).unwrap();
+        let task = Arc::clone(queue.pending[0].grain.as_ref().unwrap());
+        assert!(!task.done());
+        drop(queue);
+        assert!(task.done());
+        drop(writer);
+        assert!(frames.get(0).unwrap().frame.is_sole_handle());
+    }
+
+    #[test]
     fn a_refused_frame_does_not_suppress_the_frames_scheduled_ahead_of_it()
     -> core::result::Result<(), &'static str> {
         let options = DecodeOptions::default();
@@ -640,6 +688,7 @@ mod tests {
             &[0, 1],
         );
         assert!(result.is_err(), "the refused frame still fails the stream");
+        drop(queue);
         assert_eq!(
             widths,
             vec![8],

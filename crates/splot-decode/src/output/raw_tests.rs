@@ -496,5 +496,14 @@ fn queued_grain_survives_writer_failure_and_context_reuse() {
             .unwrap_err();
         assert!(matches!(error, DecodeError::Output { .. }));
         assert_eq!(collect_raw(&decoder, input).unwrap(), expected);
+        let options = DecodeOptions::new(
+            DecodeLimits::default()
+                .with_max_reference_store_bytes(DecodeLimitThreshold::Max(expected.len() as u64)),
+        );
+        let mut bounded = Vec::new();
+        decoder
+            .decode_raw_bytes(input, options, &mut bounded)
+            .unwrap();
+        assert_eq!(bounded, expected);
     }
 }
