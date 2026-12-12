@@ -11,6 +11,7 @@ use crate::DecodeOptions;
 use crate::bitstream::byte_stream::{ReaderUnits, UnitSource, plan_byte_stream};
 use crate::bitstream::stream_plan::DecodeStreamPlan;
 use crate::error::Result;
+use crate::pipeline::OutputProgress;
 use crate::runtime::DecodeRuntimeConfig;
 
 /// A decode context.
@@ -27,6 +28,7 @@ type StreamWriter = fn(
     &mut dyn UnitSource,
     &DecodeOptions,
     &crate::pipeline::DecodeSession,
+    OutputProgress,
     &mut (dyn std::io::Write + Send),
 ) -> Result<()>;
 
@@ -99,10 +101,11 @@ impl DecodeContext {
         reader: &mut (dyn Read + Send),
         options: &DecodeOptions,
         writer: &mut (dyn std::io::Write + Send),
+        progress: OutputProgress,
         write: StreamWriter,
     ) -> Result<()> {
         Self::run(reader, options, |source| {
-            write(source, options, &self.session, writer)
+            write(source, options, &self.session, progress, writer)
         })
     }
 
@@ -157,11 +160,17 @@ impl DecodeContext {
     /// See [`Self::decode_raw_reader`].
     pub fn decode_raw_bytes<W: std::io::Write + Send>(
         &self,
-        bytes: &[u8],
+        mut bytes: &[u8],
         options: DecodeOptions,
-        writer: W,
+        mut writer: W,
     ) -> Result<()> {
-        self.decode_raw_reader(bytes, options, writer)
+        self.write_stream(
+            &mut bytes,
+            &options,
+            &mut writer,
+            OutputProgress::InMemory,
+            crate::output::raw::write_raw_stream_from_plan,
+        )
     }
 
     /// Decodes the supported envelope and streams raw sample bytes.
@@ -178,6 +187,7 @@ impl DecodeContext {
             &mut reader,
             &options,
             &mut writer,
+            OutputProgress::BeforeRead,
             crate::output::raw::write_raw_stream_from_plan,
         )
     }
@@ -188,11 +198,17 @@ impl DecodeContext {
     /// See [`Self::decode_y4m_reader`].
     pub fn decode_y4m_bytes<W: std::io::Write + Send>(
         &self,
-        bytes: &[u8],
+        mut bytes: &[u8],
         options: DecodeOptions,
-        writer: W,
+        mut writer: W,
     ) -> Result<()> {
-        self.decode_y4m_reader(bytes, options, writer)
+        self.write_stream(
+            &mut bytes,
+            &options,
+            &mut writer,
+            OutputProgress::InMemory,
+            crate::output::y4m::write_y4m_stream_to_writer,
+        )
     }
 
     /// Decodes the supported envelope and streams a Y4M stream.
@@ -209,6 +225,7 @@ impl DecodeContext {
             &mut reader,
             &options,
             &mut writer,
+            OutputProgress::BeforeRead,
             crate::output::y4m::write_y4m_stream_to_writer,
         )
     }

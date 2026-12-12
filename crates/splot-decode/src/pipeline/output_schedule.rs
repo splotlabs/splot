@@ -27,11 +27,13 @@ struct PendingOutput {
 
 pub(crate) enum OutputProgress {
     BeforeRead,
+    InMemory,
     Buffered,
 }
 
 pub(super) struct EmissionQueue<'a> {
     progress: OutputProgress,
+    failed: bool,
     pending: std::collections::VecDeque<PendingOutput>,
     session: &'a DecodeSession,
     emit: &'a mut EmitFrame<'a>,
@@ -63,8 +65,17 @@ impl<'a> EmissionQueue<'a> {
             pending: std::collections::VecDeque::new(),
             session,
             progress,
+            failed: false,
             emit,
         }
+    }
+
+    pub(super) fn finish_input_error(&mut self, frames: &FrameStore) -> Result<()> {
+        if !self.failed && matches!(self.progress, OutputProgress::InMemory) {
+            self.progress = OutputProgress::BeforeRead;
+            self.drain_settled(frames)?;
+        }
+        Ok(())
     }
 
     pub(super) fn holds(&self, frame_index: usize) -> bool {
@@ -80,6 +91,12 @@ impl<'a> EmissionQueue<'a> {
     }
 
     fn drain(&mut self, frames: &FrameStore, max_pending: usize) -> Result<()> {
+        let result = self.emit_ready(frames, max_pending);
+        self.failed = result.is_err();
+        result
+    }
+
+    fn emit_ready(&mut self, frames: &FrameStore, max_pending: usize) -> Result<()> {
         while let Some(entry) = self.pending.front() {
             let wait = self.pending.len() > max_pending;
             let frame = frames.get(entry.index).ok_or_else(missing_display_frame)?;
@@ -88,7 +105,7 @@ impl<'a> EmissionQueue<'a> {
             }
             frame.wait_settled()?;
             let samples = if let Some(task) = &entry.grain {
-                if !wait && matches!(self.progress, OutputProgress::Buffered) && !task.done() {
+                if !wait && !matches!(self.progress, OutputProgress::BeforeRead) && !task.done() {
                     break;
                 }
                 if let Some(rows) = self.session.rows() {
@@ -676,6 +693,30 @@ mod tests {
         charge_emitted_outputs(&DecodeOptions::default(), &frames, 1, &mut queue, &[0]).unwrap();
         drop(queue);
         assert!(emitted);
+    }
+
+    #[test]
+    fn in_memory_input_failure_preserves_settled_output_without_retrying_a_writer() {
+        for fail in [false, true] {
+            let frames = FrameStore::from(vec![Some(grain_frame())]);
+            let session = parallel_session();
+            let mut attempts = 0;
+            let mut emit = |_: &PipelineFrame, _| {
+                attempts += 1;
+                if fail {
+                    Err(missing_display_frame())
+                } else {
+                    Ok(())
+                }
+            };
+            let mut queue = EmissionQueue::new(&session, OutputProgress::InMemory, &mut emit);
+            let result =
+                charge_emitted_outputs(&DecodeOptions::default(), &frames, 1, &mut queue, &[0]);
+            let finished = queue.finish_input_error(&frames);
+            assert_eq!(result.and(finished).is_err(), fail);
+            drop(queue);
+            assert_eq!(attempts, 1);
+        }
     }
 
     #[test]

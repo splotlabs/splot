@@ -19,6 +19,7 @@ pub(crate) fn write_y4m_stream_to_writer(
     source: &mut dyn UnitSource,
     options: &DecodeOptions,
     session: &crate::pipeline::DecodeSession,
+    progress: crate::pipeline::OutputProgress,
     output: &mut (dyn Write + Send),
 ) -> Result<()> {
     let mut target = Some(output);
@@ -30,7 +31,7 @@ pub(crate) fn write_y4m_stream_to_writer(
         source,
         options,
         session,
-        crate::pipeline::OutputProgress::BeforeRead,
+        progress,
         |header| preflight_y4m_source(header, frame_rate_override),
         |output, frame| {
             super::track_flat_output_xlayer(&mut seen_xlayer, output.extended_layer_id)?;
