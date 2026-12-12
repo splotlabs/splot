@@ -154,6 +154,14 @@ mod tests {
                     read_obu_header_from_slice(&[byte0, byte1], ByteOffset::new(0)).unwrap();
                 let reparsed =
                     read_obu_header_from_slice(&write_header(header), ByteOffset::new(0)).unwrap();
+                let mut extension = BitWriter::new();
+                write_obu_header_extension(
+                    &mut extension,
+                    header.embedded_layer_id,
+                    header.extended_layer_id,
+                )
+                .unwrap();
+                assert_eq!(extension.into_bytes(), [byte1]);
                 assert_eq!(reparsed, header, "ext mlayer={mlayer} xlayer={xlayer}");
             }
         }
