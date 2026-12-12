@@ -57,7 +57,7 @@ enum CiLayer {
 
 /// Tracks effective CI from ordered AV2 OBU envelopes for one stream.
 pub struct LayerMetadataTracker {
-    context: ValidatorContext,
+    hls: HlsAvailabilityStore,
     options: ValidationOptions,
     active_ci: BTreeMap<ExtendedLayerId, CiEpoch>,
     pending_ci: BTreeMap<(ExtendedLayerId, EmbeddedLayerId), CiLayer>,
@@ -79,8 +79,12 @@ impl LayerMetadataTracker {
     /// Creates an empty tracker with the supplied external HLS options.
     #[must_use]
     pub fn new(options: ValidationOptions) -> Self {
+        let mut hls = HlsAvailabilityStore::default();
+        if let ExternalHlsMode::Objects(objects) = &options.external_hls {
+            hls.load_sequences(objects);
+        }
         Self {
-            context: ValidatorContext::with_options(&options),
+            hls,
             options,
             active_ci: BTreeMap::new(),
             pending_ci: BTreeMap::new(),
@@ -110,7 +114,7 @@ impl LayerMetadataTracker {
                     obu.payload_status()
                 {
                     let id = header.general.seq_header_id;
-                    self.context.hls.layer_mut(xlayer).sequences[usize::from(id.get())] =
+                    self.hls.layer_mut(xlayer).sequences[usize::from(id.get())] =
                         Some(Box::new(StoredSequenceHeader {
                             header: *header,
                             offset: Some(obu.offset),
@@ -122,7 +126,7 @@ impl LayerMetadataTracker {
                 if let Ok(PayloadStatus::Parsed(ParsedObu::MultiFrameHeader(mfh))) =
                     obu.payload_status()
                 {
-                    self.context.hls.save_multi_frame_header(obu, &mfh);
+                    self.hls.save_multi_frame_header(obu, &mfh);
                 }
             }
             ObuType::ContentInterpretation => self.observe_ci(obu),
@@ -182,15 +186,12 @@ impl LayerMetadataTracker {
     fn resolve_rap(&self, obu: &ObuEnvelope<'_>, prefix: &FrameHeaderPrefix) -> Option<Rap> {
         let mut report = ValidationReport::new();
         let id =
-            self.context
+            self.hls
                 .resolve_frame_header_reference(prefix, obu, &self.options, &mut report)?;
         if !report.is_conformant() {
             return None;
         }
-        let sequence = self
-            .context
-            .hls
-            .sequence(obu.header.extended_layer_id, id)?;
+        let sequence = self.hls.sequence(obu.header.extended_layer_id, id)?;
         Some(Rap {
             reset: obu.offset,
             sequence_header: sequence.offset,

@@ -1075,12 +1075,6 @@ pub(super) struct HlsAvailabilityStore {
     pub(super) local_atlases: [u8; 32],
 }
 
-pub(super) enum HlsResolution {
-    Parsed,
-    ExternalDeclaration,
-    Unavailable,
-}
-
 impl HlsAvailabilityStore {
     pub(super) fn layer(&self, xlayer: ExtendedLayerId) -> Option<&LayerHls> {
         self.layers[usize::from(xlayer.get())].as_deref()
@@ -1104,22 +1098,50 @@ impl HlsAvailabilityStore {
     }
     pub(super) fn resolve_sequence_header(
         &self,
-        xlayer: ExtendedLayerId,
         id: u32,
+        obu: &ObuEnvelope<'_>,
         options: &ValidationOptions,
-    ) -> HlsResolution {
-        if SequenceHeaderId::try_new(id)
-            .and_then(|id| self.sequence(xlayer, id))
-            .is_some()
+        report: &mut ValidationReport,
+    ) -> Option<SequenceHeaderId> {
+        if let Some(id) = SequenceHeaderId::try_new(id)
+            && self.sequence(obu.header.extended_layer_id, id).is_some()
         {
-            return HlsResolution::Parsed;
+            return Some(id);
         }
         if let ExternalHlsMode::Provided(set) = &options.external_hls
             && set.has_sequence_header(id)
         {
-            return HlsResolution::ExternalDeclaration;
+            return None;
         }
-        HlsResolution::Unavailable
+        let disabled = matches!(options.external_hls, ExternalHlsMode::Disabled);
+        let external_note = if disabled {
+            " (external HLS is disabled)"
+        } else {
+            " in-band or through the supplied external HLS"
+        };
+        if obu.header.obu_type == ObuType::MultiFrameHeader {
+            report.err(
+                "mfh/sequence-header-unavailable",
+                "7.3.8.6",
+                obu.offset,
+                format!(
+                    "multi-frame header references mfh_seq_header_id {id}, but no sequence header with that id is available{external_note}"
+                ),
+            );
+        } else {
+            report.err(
+                "hls/unavailable-sequence-header",
+                "7.3.8.6",
+                obu.offset,
+                format!(
+                    "frame header references sequence header {id}, but no sequence header with that id is available{external_note}"
+                ),
+            );
+        }
+        if disabled {
+            report.push(external_hls_disabled_advisory(id, obu));
+        }
+        None
     }
     pub(super) fn save_multi_frame_header(
         &mut self,
@@ -1193,10 +1215,7 @@ pub(super) fn external_declares_sequence_header(options: &ValidationOptions) -> 
     }
 }
 
-pub(super) fn external_hls_disabled_advisory(
-    seq_header_id: u32,
-    obu: &ObuEnvelope<'_>,
-) -> Diagnostic {
+fn external_hls_disabled_advisory(seq_header_id: u32, obu: &ObuEnvelope<'_>) -> Diagnostic {
     Diagnostic::warning(
         "hls/external-hls-disabled",
         format!(
@@ -1220,30 +1239,7 @@ impl ValidatorContext {
             return;
         }
         let id = mfh.mfh_seq_header_id;
-        match self
-            .hls
-            .resolve_sequence_header(obu.header.extended_layer_id, id, options)
-        {
-            HlsResolution::Parsed | HlsResolution::ExternalDeclaration => {}
-            HlsResolution::Unavailable => {
-                let external_note = if matches!(options.external_hls, ExternalHlsMode::Disabled) {
-                    " (external HLS is disabled)"
-                } else {
-                    " in-band or through the supplied external HLS"
-                };
-                report.err(
-                    "mfh/sequence-header-unavailable",
-                    "7.3.8.6",
-                    obu.offset,
-                    format!(
-                        "multi-frame header references mfh_seq_header_id {id}, but no sequence header with that id is available{external_note}"
-                    ),
-                );
-                if matches!(options.external_hls, ExternalHlsMode::Disabled) {
-                    report.push(external_hls_disabled_advisory(id, obu));
-                }
-            }
-        }
+        let resolved = self.hls.resolve_sequence_header(id, obu, options, report);
         if !tail_ok {
             return;
         }
@@ -1253,11 +1249,7 @@ impl ValidatorContext {
                 RapHlsKey::MultiFrameHeader(obu.header.extended_layer_id, mfh_id_value),
                 obu.header.extended_layer_id,
             );
-            if matches!(
-                self.hls
-                    .resolve_sequence_header(obu.header.extended_layer_id, id, options),
-                HlsResolution::Parsed
-            ) {
+            if resolved.is_some() {
                 self.note_rap_reference(
                     RapHlsKey::SequenceHeader(obu.header.extended_layer_id, id),
                     obu.header.extended_layer_id,
@@ -1387,20 +1379,26 @@ fn check_snapshot_report(report: ValidationReport) -> Result<(), ExternalHlsErro
     Ok(())
 }
 
-impl ValidatorContext {
-    pub(crate) fn with_options(options: &ValidationOptions) -> Self {
-        let mut context = Self::default();
-        let ExternalHlsMode::Objects(objects) = &options.external_hls else {
-            return context;
-        };
+impl HlsAvailabilityStore {
+    pub(super) fn load_sequences(&mut self, objects: &ExternalHlsObjects) {
         for (&(xlayer, id), header) in &objects.sequences {
-            context.hls.layer_mut(xlayer).sequences[usize::from(id.get())] =
+            self.layer_mut(xlayer).sequences[usize::from(id.get())] =
                 Some(Box::new(StoredSequenceHeader {
                     header: header.header.as_ref().clone(),
                     offset: None,
                     fingerprint: header.fingerprint,
                 }));
         }
+    }
+}
+
+impl ValidatorContext {
+    pub(crate) fn with_options(options: &ValidationOptions) -> Self {
+        let mut context = Self::default();
+        let ExternalHlsMode::Objects(objects) = &options.external_hls else {
+            return context;
+        };
+        context.hls.load_sequences(objects);
         for ops in objects.operating_points.values() {
             context.ops.apply(
                 ops.xlayer_id,

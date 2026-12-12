@@ -57,7 +57,9 @@ impl ValidatorContext {
                 core: None,
             };
         };
-        let resolved = self.resolve_frame_header_reference(&prefix, obu, options, report);
+        let resolved = self
+            .hls
+            .resolve_frame_header_reference(&prefix, obu, options, report);
         self.note_frame_rap_references(&prefix, resolved, obu.header.extended_layer_id, obu.offset);
         let Some(seq_id) = resolved else {
             self.apply_qm_reset_for_frame(obu, first_picture_in_tu, None, None);
@@ -224,6 +226,9 @@ impl ValidatorContext {
             ),
         );
     }
+}
+
+impl HlsAvailabilityStore {
     pub(super) fn resolve_frame_header_reference(
         &self,
         prefix: &FrameHeaderPrefix,
@@ -244,7 +249,7 @@ impl ValidatorContext {
                 );
                 return None;
             }
-            self.resolve_referenced_sequence_header(raw, obu, options, report)
+            self.resolve_sequence_header(raw, obu, options, report)
         } else {
             let cur = prefix.cur_mfh_id;
             if !cur.in_range() {
@@ -259,10 +264,7 @@ impl ValidatorContext {
                 );
                 return None;
             }
-            let Some(record) = self
-                .hls
-                .multi_frame_header(obu.header.extended_layer_id, cur)
-            else {
+            let Some(record) = self.multi_frame_header(obu.header.extended_layer_id, cur) else {
                 // TODO(spec: AV2-7.3.8-HLS-AVAILABILITY): let options declare external MFHs.
                 if !options.has_external_hls() {
                     report.push(frame_header_unavailable_mfh(cur, obu));
@@ -272,11 +274,9 @@ impl ValidatorContext {
             let mfh_mlayer_id = record.mfh_mlayer_id;
             let mfh_tlayer_id = record.mfh_tlayer_id;
             let seq_raw = u32::from(record.mfh_seq_header_id.get());
-            let resolved = self.resolve_referenced_sequence_header(seq_raw, obu, options, report);
+            let resolved = self.resolve_sequence_header(seq_raw, obu, options, report);
             if let Some(seq_id) = resolved
-                && let Some(header) = self
-                    .hls
-                    .sequence_header(obu.header.extended_layer_id, seq_id)
+                && let Some(header) = self.sequence_header(obu.header.extended_layer_id, seq_id)
             {
                 let general = header.general;
                 let frame_mlayer = obu.header.embedded_layer_id;
@@ -323,40 +323,6 @@ impl ValidatorContext {
                 }
             }
             resolved
-        }
-    }
-    pub(super) fn resolve_referenced_sequence_header(
-        &self,
-        seq_header_id: u32,
-        obu: &ObuEnvelope<'_>,
-        options: &ValidationOptions,
-        report: &mut ValidationReport,
-    ) -> Option<SequenceHeaderId> {
-        match self
-            .hls
-            .resolve_sequence_header(obu.header.extended_layer_id, seq_header_id, options)
-        {
-            HlsResolution::Parsed => SequenceHeaderId::try_new(seq_header_id),
-            HlsResolution::ExternalDeclaration => None,
-            HlsResolution::Unavailable => {
-                let external_note = if matches!(options.external_hls, ExternalHlsMode::Disabled) {
-                    " (external HLS is disabled)"
-                } else {
-                    " in-band or through the supplied external HLS"
-                };
-                report.err(
-                    "hls/unavailable-sequence-header",
-                    "7.3.8.6",
-                    obu.offset,
-                    format!(
-                        "frame header references sequence header {seq_header_id}, but no sequence header with that id is available{external_note}"
-                    ),
-                );
-                if matches!(options.external_hls, ExternalHlsMode::Disabled) {
-                    report.push(external_hls_disabled_advisory(seq_header_id, obu));
-                }
-                None
-            }
         }
     }
 }
