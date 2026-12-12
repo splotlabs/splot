@@ -244,7 +244,12 @@ fn skipped_film_grain_is_left_out_and_applied_on_request() {
                     with_grain.planes[0].data == picture.planes[0].data,
                     skip_film_grain == 0
                 );
+                assert_eq!(
+                    with_grain.internal == picture.internal,
+                    skip_film_grain == 0
+                );
                 let mut reapplied = apply_grain(&with_grain);
+                assert_eq!(reapplied.internal, with_grain.internal);
                 assert_eq!(reapplied.film_grain_state, SplotFilmGrainState::Applied);
                 assert_eq!(reapplied.planes[0].data, with_grain.planes[0].data);
                 let provenance = picture.provenance;

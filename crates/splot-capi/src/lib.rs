@@ -869,23 +869,37 @@ unsafe fn take_picture(
     }
 }
 
-/// Validates an empty owning destination `out` and live non-overlapping `source`. Writes the canonical empty picture into `out` when `out` is valid and empty but `source` is null, unaligned, or empty.
+/// Acquires a picture reference. Only pending grain needs new samples.
 ///
 /// # Safety
 /// `out` and `source` satisfy the preconditions of [`splot_picture_ref`] and [`splot_apply_grain`].
-unsafe fn prepare_picture_source(
+unsafe fn acquire_picture(
     out: *mut SplotPicture,
     source: *const SplotPicture,
-) -> Option<*const Picture> {
+    apply_grain: bool,
+) -> c_int {
     if !unsafe { prepare_picture_out(out, source) } {
-        return None;
+        return SPLOT_EINVAL;
     }
     let owner = unsafe { (*source).internal }.cast::<Picture>().cast_const();
     if owner.is_null() {
         unsafe { out.write(SplotPicture::default()) };
-        return None;
+        return SPLOT_EINVAL;
     }
-    Some(owner)
+    let picture = unsafe { &*owner };
+    if apply_grain && picture.film_grain_state() == FilmGrainState::Pending {
+        let Ok(grained) = picture.apply_film_grain() else {
+            unsafe { out.write(SplotPicture::default()) };
+            return SPLOT_EDECODE;
+        };
+        unsafe { out.write(c_picture(grained)) };
+    } else {
+        unsafe {
+            Arc::increment_strong_count(owner);
+            out.write(c_picture_from_owner(owner));
+        }
+    }
+    SPLOT_OK
 }
 
 /// Acquires an independent releasable reference to `source` in `*out`.
@@ -901,14 +915,7 @@ pub unsafe extern "C" fn splot_picture_ref(
     out: *mut SplotPicture,
     source: *const SplotPicture,
 ) -> c_int {
-    let Some(owner) = (unsafe { prepare_picture_source(out, source) }) else {
-        return SPLOT_EINVAL;
-    };
-    unsafe {
-        Arc::increment_strong_count(owner);
-        out.write(c_picture_from_owner(owner));
-    }
-    SPLOT_OK
+    unsafe { acquire_picture(out, source, false) }
 }
 
 /// Stores in the empty owning slot `*out` the picture `picture` with the film grain of AV2 § 7.21.7 applied.
@@ -928,17 +935,7 @@ pub unsafe extern "C" fn splot_apply_grain(
     out: *mut SplotPicture,
     picture: *const SplotPicture,
 ) -> c_int {
-    let Some(owner) = (unsafe { prepare_picture_source(out, picture) }) else {
-        return SPLOT_EINVAL;
-    };
-    let source = unsafe { &*owner };
-    if let Ok(grained) = source.apply_film_grain() {
-        unsafe { out.write(c_picture(grained)) };
-        SPLOT_OK
-    } else {
-        unsafe { out.write(SplotPicture::default()) };
-        SPLOT_EDECODE
-    }
+    unsafe { acquire_picture(out, picture, true) }
 }
 
 /// Reads the 64-byte-aligned backing storage geometry and visible rectangle of `plane` (`0` = Y, `1` = U, `2` = V) for a live `picture`.
