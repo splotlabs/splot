@@ -18,7 +18,6 @@ const MAX_POOLED_ITEMS: usize = 16;
 const MAX_POOLED_BYTES: usize = 16 << 20;
 const MAX_POOL_TOTAL_BYTES: usize = 32 << 20;
 const MAX_POOLED_UNITS: usize = 1024;
-const MAX_UNIT_POOL_BYTES: usize = 32 << 20;
 const MAX_UNIT_BYTES: usize = 2 << 20;
 
 /// Stores `value` into an empty mutex-guarded slot, failing with `err` if already occupied.
@@ -118,11 +117,15 @@ impl<T> BufferPool<T> {
         Some(item)
     }
     pub(crate) fn give(&self, item: T, capacity_bytes: usize) {
-        if capacity_bytes == 0 || capacity_bytes > MAX_POOLED_BYTES {
+        self.give_bounded(item, capacity_bytes, MAX_POOLED_ITEMS, MAX_POOLED_BYTES);
+    }
+
+    fn give_bounded(&self, item: T, capacity_bytes: usize, max_items: usize, max_bytes: usize) {
+        if capacity_bytes == 0 || capacity_bytes > max_bytes {
             return;
         }
         let mut state = self.0.lock();
-        if state.items.len() < MAX_POOLED_ITEMS
+        if state.items.len() < max_items
             && state.total_bytes.saturating_add(capacity_bytes) <= MAX_POOL_TOTAL_BYTES
         {
             state.total_bytes += capacity_bytes;
@@ -145,7 +148,7 @@ pub(crate) struct DecodeBuffers {
     planes: Arc<splot_recon::PlanePool>,
     tile_records: Mutex<FrameFilterRecordCapacities>,
     /// Spent superblock units' row buffers, lent to the next unit parsed.
-    units: Mutex<PoolState<ReconRowBuffers>>,
+    units: BufferPool<ReconRowBuffers>,
     /// Superblock units currently checked out across in-flight frames.
     live_units: AtomicUsize,
     active_commits: ActiveCommitTracker,
@@ -206,22 +209,14 @@ impl DecodeBuffers {
         self.tile_records.lock().cover(reached);
     }
 
-    fn pop_unit_buffers(&self) -> Option<ReconRowBuffers> {
-        let mut state = self.units.lock();
-        let (buffers, bytes) = state.items.pop()?;
-        state.total_bytes = state.total_bytes.saturating_sub(bytes);
-        Some(buffers)
-    }
-
     /// A spent unit's row buffers, if any is free.
-    #[cfg(test)]
     pub(crate) fn take_unit_buffers(&self) -> Option<ReconRowBuffers> {
-        self.pop_unit_buffers()
+        self.units.take()
     }
 
     /// Checks out row buffers for one parsed superblock unit and returns a lease that tracks it as live until committed or dropped.
     pub(crate) fn checkout_unit_buffers(self: &Arc<Self>) -> (ReconRowBuffers, LiveUnitLease) {
-        let buffers = self.pop_unit_buffers().unwrap_or_default();
+        let buffers = self.take_unit_buffers().unwrap_or_default();
         self.live_units.fetch_add(1, Ordering::AcqRel);
         (buffers, LiveUnitLease(Arc::clone(self)))
     }
@@ -250,16 +245,8 @@ impl DecodeBuffers {
     /// Takes back a committed unit's row buffers, dropping empty, oversized, or overflow buffers so a burst cannot pin unbounded memory.
     pub(crate) fn give_unit_buffers(&self, buffers: ReconRowBuffers) {
         let bytes = buffers.allocated_bytes();
-        if bytes == 0 || bytes > MAX_UNIT_BYTES {
-            return;
-        }
-        let mut state = self.units.lock();
-        if state.items.len() < MAX_POOLED_UNITS
-            && state.total_bytes.saturating_add(bytes) <= MAX_UNIT_POOL_BYTES
-        {
-            state.total_bytes += bytes;
-            state.items.push((buffers, bytes));
-        }
+        self.units
+            .give_bounded(buffers, bytes, MAX_POOLED_UNITS, MAX_UNIT_BYTES);
     }
 
     /// Lends the decode's walk temporal state to one walk, or a new one when another walk holds it or there are no decode buffers.

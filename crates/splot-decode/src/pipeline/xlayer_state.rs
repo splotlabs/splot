@@ -1027,16 +1027,13 @@ impl XLayerTable {
         let cmvs_ended =
             starts_cvs_without_msdo && self.has_active_cmvs() && global_lcr_activation.is_none();
         if cmvs_reset || cmvs_ended {
-            let flushed = self.flush_all_outputs_and_invalidate();
-            self.pending_cmvs_flushed.extend(flushed);
-            self.prior_emitted_count = self.total_emitted_count();
-            self.retired.extend(
-                self.first
-                    .take()
-                    .into_iter()
-                    .chain(self.rest.drain(..))
-                    .map(RetiredLayerHls::from),
-            );
+            for mut layer in self.first.take().into_iter().chain(self.rest.drain(..)) {
+                layer
+                    .scheduler
+                    .flush_lower_than(Some(u64::MAX), &mut self.pending_cmvs_flushed);
+                self.prior_emitted_count += layer.scheduler.emitted_count;
+                self.retired.push(layer.into());
+            }
         }
         if cmvs_ended {
             self.global.active_msdo = None;
@@ -1047,14 +1044,6 @@ impl XLayerTable {
         Ok(())
     }
 
-    fn flush_all_outputs_and_invalidate(&mut self) -> Vec<usize> {
-        let mut flushed = Vec::new();
-        for layer in self.iter_mut() {
-            flushed.extend(layer.scheduler.flush_all());
-            layer.reference.invalidate_all();
-        }
-        flushed
-    }
     pub(super) fn should_skip_pre_rap_frame(
         &self,
         xlayer: ExtendedLayerId,
