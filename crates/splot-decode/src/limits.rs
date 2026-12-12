@@ -216,14 +216,7 @@ impl DecodeLimits {
         left: u64,
         right: u64,
     ) -> DecodeLimitResult<DecodeLimitCheck> {
-        let actual = left
-            .checked_mul(right)
-            .ok_or(DecodeLimitError::ArithmeticOverflow {
-                name,
-                op: DecodeLimitOp::Mul,
-                left,
-                right,
-            })?;
+        let actual = crate::support::pipeline_limits::checked_mul(name, left, right)?;
         self.ensure(name, actual)
     }
 
